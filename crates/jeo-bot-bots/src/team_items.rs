@@ -14,13 +14,13 @@ use jeo_bot_agent::worker_router::{
     is_calibrated_tier, stricter_config, RoutePick, RouteTarget, AUTO_LANE,
 };
 use jeo_bot_ai::{CLI_LIMIT, CLI_LOGIN};
-use jeo_bot_policy::decide_delegation;
+use jeo_bot_policy::{decide_delegation, validate_coding_workspace_path};
 use jeo_bot_store::{DelegatedTaskLink, NewTaskInput, StateDb, StoreError};
 use jeo_bot_types::{
-    parse_execution_mode, Acceptance, AccessMode, AgentRole, AttemptOutcome, BotConfig,
-    DelegationItem, DelegationOrigin, DelegationProvenance, DelegationRun, DelegationTaskKind,
-    ExecutionMode, RequestOrigin, RouteReason, TaskActivityEvent, TaskRecord, TaskState,
-    TeamWorker,
+    parse_execution_mode, redact_workspace_display, Acceptance, AccessMode, AgentRole,
+    AttemptOutcome, BotConfig, DelegationItem, DelegationOrigin, DelegationProvenance,
+    DelegationRun, DelegationTaskKind, ExecutionMode, RequestOrigin, RouteReason,
+    TaskActivityEvent, TaskRecord, TaskState, TeamWorker,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -85,6 +85,11 @@ pub(crate) fn ended_with_jeobts(task: &TaskRecord) -> bool {
     }
 }
 
+/// The owner answered the confirmation of a live task with "dry run instead".
+pub(crate) fn chose_dry_run(task: &TaskRecord) -> bool {
+    task.confirm_choice_label.as_deref() == Some(CONFIRM_OPT_DRY_RUN)
+}
+
 /// Judge a finished task by the table in design 3.6. `failure` is the code of its `failure`
 /// event.
 pub(crate) fn judge(task: &TaskRecord, objective: &str, failure: Option<&str>) -> Judgement {
@@ -93,15 +98,17 @@ pub(crate) fn judge(task: &TaskRecord, objective: &str, failure: Option<&str>) -
         code: code.map(str::to_string),
         cool_secs,
     };
-    let dry_choice = task.confirm_choice_label.as_deref() == Some(CONFIRM_OPT_DRY_RUN);
-    let dry = dry_choice || task.dry_run || task.execution_options.dry_run;
+    let dry = task.dry_run || task.execution_options.dry_run;
+    // The owner did not want it done, whatever the test run said.
+    if chose_dry_run(task) && !dry && task.state.is_terminal() {
+        return end(AttemptOutcome::Owner, Some(code::DRY_RUN_CONFIRMED), None);
+    }
     // From here on files may have changed, so nothing is repeated without the owner.
     let coding = task.execution_options.role == Some(AgentRole::Coding) && !dry;
     match task.state {
         TaskState::Done => {
             let answer = task.result_text.as_deref().unwrap_or("");
             match answer_problem(&task.prompt, objective, answer) {
-                None if dry_choice => end(AttemptOutcome::Ok, Some(code::DRY_RUN_CONFIRMED), None),
                 None => end(AttemptOutcome::Ok, None, None),
                 Some(problem) if coding => end(AttemptOutcome::Uncertain, Some(problem), None),
                 Some(problem) => end(AttemptOutcome::BadResult, Some(problem), None),
@@ -119,9 +126,12 @@ pub(crate) fn judge(task: &TaskRecord, objective: &str, failure: Option<&str>) -
             let code = failure.unwrap_or("error");
             match code {
                 // These end a task before anything was started.
-                code::NOT_ALLOWED | code::NOT_ON_TEAM | "bot_paused" | "bot_missing" => {
-                    end(AttemptOutcome::Unavailable, Some(code), None)
-                }
+                code::NOT_ALLOWED
+                | code::NOT_ON_TEAM
+                | code::NO_FOLDER
+                | code::NOT_STARTED
+                | "bot_paused"
+                | "bot_missing" => end(AttemptOutcome::Unavailable, Some(code), None),
                 // Found out before the agent starts, so no file was touched.
                 "not_authenticated" | "not_installed" => end(
                     AttemptOutcome::Unavailable,
@@ -182,6 +192,7 @@ pub(crate) enum StartCheck {
     /// No bot can take the item now. `coding`: it would have to change files.
     Nobody {
         coding: bool,
+        route: Box<RouteReason>,
     },
     /// A bot was found, but there is no room yet.
     Wait,
@@ -246,7 +257,7 @@ impl BotOrchestrator {
         let run = run.filter(|r| !r.state.is_terminal()).ok_or_else(gone)?;
         let today = self
             .team_config()
-            .map_err(|_| stop(code::NOT_ON_TEAM, "the team settings cannot be read"))?;
+            .map_err(|e| stop(code::NOT_ON_TEAM, &e.to_string()))?;
         if link.kind == DelegationTaskKind::Item {
             let coding = task.execution_options.role == Some(AgentRole::Coding);
             let slug = task.bot_slug.as_str();
@@ -262,6 +273,15 @@ impl BotOrchestrator {
                         code::NOT_ALLOWED,
                         "this bot is no longer allowed to change files for the team",
                     ));
+                }
+                let folder = task.execution_options.workspace_override.as_deref();
+                let folder = folder.unwrap_or_default();
+                let forbidden = self.home.forbidden_roots();
+                let forbidden: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
+                if validate_coding_workspace_path(Path::new(folder), &forbidden).is_err() {
+                    let why = reason::NO_FOLDER.text(&run);
+                    let folder = redact_workspace_display(folder);
+                    return Err(stop(code::NO_FOLDER, &format!("{why}{folder}")));
                 }
             } else if !on_team {
                 return Err(stop(
@@ -293,7 +313,10 @@ impl BotOrchestrator {
         let slug = match target {
             RouteTarget::Worker(slug) => slug,
             RouteTarget::Host => run.host_slug.clone(),
-            RouteTarget::Nobody => return Ok(StartCheck::Nobody { coding }),
+            RouteTarget::Nobody => {
+                let route = Box::new(route);
+                return Ok(StartCheck::Nobody { coding, route });
+            }
         };
         // The host is not on the roster. It gets no limit of its own and never codes.
         let host = TeamWorker {
@@ -325,7 +348,7 @@ impl BotOrchestrator {
             detect_confirmation_requirement(&bot, &risk, false, run.dry_run).map(|spec| {
                 ConfirmSpec {
                     question: format!("{}\n\n{prompt}", spec.question),
-                    ..spec
+                    ..spec.without_dry_run()
                 }
             })
         };
@@ -468,13 +491,18 @@ fn item_question(
     if !quoted.is_empty() {
         question += &format!("\nContains text from {}.", quoted.join(", "));
     }
-    ConfirmSpec {
+    let spec = ConfirmSpec {
         question: format!("{question}\n\n{brief}"),
         options: vec![
             CONFIRM_OPT_PROCEED.to_string(),
             CONFIRM_OPT_DRY_RUN.to_string(),
             CONFIRM_OPT_CANCEL.to_string(),
         ],
+    };
+    if coding_agent.is_some() {
+        spec
+    } else {
+        spec.without_dry_run()
     }
 }
 

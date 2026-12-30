@@ -638,3 +638,175 @@ fn stopping_jeobts_does_not_count_as_a_word_of_the_owner() {
     let renamed = t.item(&id, 2);
     assert_eq!(renamed.ask_owner, Some(OwnerQuestion::OutcomeUnknown));
 }
+
+/// The turns the host would see before a new message.
+fn turns_before(t: &Team, session: Option<&str>, after_run: Option<&str>) -> Vec<String> {
+    // The history goes by the time of the messages.
+    thread::sleep(Duration::from_millis(5));
+    let mut chat = chat_to_host("how is it going?");
+    chat.bot_slug = HOST.into();
+    chat.opts.session_id = session.map(str::to_string);
+    chat.opts.ask.after_run = after_run.map(str::to_string);
+    let task = t.orch.submit_task_headless(HOST, &chat.prompt, chat.opts);
+    let history = crate::chat_history::load_chat_history(&t.db(), &task.unwrap());
+    history.into_iter().map(|m| m.content).collect()
+}
+
+#[test]
+fn an_open_run_is_part_of_the_conversation() {
+    const OPEN: &str = "[No answer yet: the team is at work on it]";
+    let t = Team::new();
+    let session = t.session();
+    let start = |request: &str| {
+        thread::sleep(Duration::from_millis(5));
+        let session = Some(session.clone());
+        t.start_with(request, |p| p.session_id = session).unwrap()
+    };
+    let first = start("Look up facts");
+    let at_work = turns_before(&t, Some(&session), None);
+    assert_eq!(at_work, ["Look up facts", OPEN]);
+    assert_eq!(turns_before(&t, None, Some(&first)), at_work);
+
+    // The next plan knows of both, however many turns it may see.
+    let second = start("Write a mail");
+    let third = start("Now the same in Korean");
+    let run = t.db().get_delegation(&third).unwrap().unwrap();
+    let known = t.orch.team_context(&t.db(), &run);
+    assert!(!known.contains("in Korean"), "{known}");
+    assert_eq!(known.matches(OPEN).count(), 2, "{known}");
+    t.orch.cancel_team_run(&second, None).unwrap();
+    let turns = turns_before(&t, Some(&session), None);
+    assert!(
+        turns.contains(&"[No answer: cancelled]".to_string()),
+        "{turns:?}"
+    );
+}
+
+#[test]
+fn sample_text_of_a_run_is_no_answer_in_any_chat() {
+    let t = Team::new();
+    let session = t.session();
+    let mut expected = Vec::new();
+    for sample in [
+        "[dry-run:ana] acknowledged: research the tides",
+        // Several parts without a summary.
+        "@ana: The tides\n[dry-run:ana] acknowledged: research the tides",
+    ] {
+        let run = t.start_with("@ana research the tides", |p| {
+            p.session_id = Some(session.clone());
+            p.dry_run = true;
+        });
+        let id = run.unwrap();
+        let (from, to) = (DelegationState::Planning, DelegationState::Done);
+        t.db()
+            .update_delegation_state(&id, from, to, Some(sample), None)
+            .unwrap();
+        let turn = [
+            "@ana research the tides",
+            "[No answer: this was a test run]",
+        ];
+        assert_eq!(turns_before(&t, None, Some(&id)), turn);
+        expected.extend(turn);
+        let in_session = turns_before(&t, Some(&session), None);
+        assert_eq!(in_session, expected);
+    }
+}
+
+#[test]
+fn a_missing_project_folder_is_named_and_nothing_is_in_doubt() {
+    let t = Team::new();
+    let exec = t.executor();
+    for (request, nothing_changed) in [
+        ("Rename it", "nothing was changed"),
+        ("이름을 바꿔줘", "아무것도 바꾸지 않았습니다"),
+    ] {
+        t.plan(json!([coding(1, "Rename the module")]));
+        let id = t.start(request);
+        let card = t.wait_item(&id, 1, "needs_confirm").task_id.unwrap();
+        let folder = t.dir.join("ws").join("cid");
+        fs::remove_dir_all(&folder).unwrap();
+        exec.confirm_task(card, 0).unwrap();
+        let run = t.wait_end(&id);
+        assert_eq!(t.count("cid"), 0, "no agent was started");
+        assert_eq!(run.state, DelegationState::Failed);
+        assert_eq!(
+            (run.items[0].state.as_str(), run.items[0].attempt),
+            ("failed", 1)
+        );
+        let error = run.error.unwrap();
+        assert!(error.contains(nothing_changed), "{error}");
+        assert!(error.contains("/cid"), "names the folder: {error}");
+        fs::create_dir_all(&folder).unwrap();
+    }
+    exec.shutdown_and_join();
+}
+
+/// The sign-in ended while the card was waiting.
+#[test]
+fn a_coding_agent_that_is_signed_out_leaves_nothing_in_doubt() {
+    let t = Team::new();
+    let exec = t.executor();
+    let signed_out = t.dir.join("signed-out");
+    for (request, nothing_changed) in [
+        ("Rename it", "it could not start, so nothing was changed."),
+        ("이름을 바꿔줘", "시작하지 못해 아무것도 바꾸지 않았습니다."),
+    ] {
+        t.plan(json!([coding(1, "Rename the module")]));
+        let id = t.start(request);
+        let card = t.wait_item(&id, 1, "needs_confirm").task_id.unwrap();
+        fs::write(&signed_out, "").unwrap();
+        exec.confirm_task(card, 0).unwrap();
+        let run = t.wait_end(&id);
+        assert_eq!(t.count("cid"), 0, "no agent was started");
+        assert_eq!(run.state, DelegationState::Failed);
+        assert_eq!(
+            (run.items[0].state.as_str(), run.items[0].attempt),
+            ("failed", 1)
+        );
+        assert!(run.items[0].error.is_some(), "the technical reason");
+        let error = run.error.unwrap();
+        assert!(error.contains(nothing_changed), "{error}");
+        fs::remove_file(&signed_out).unwrap();
+    }
+    exec.shutdown_and_join();
+}
+
+#[test]
+fn korean_reasons_name_the_menu_as_the_korean_page_does() {
+    let t = Team::new();
+    let run = t.run(&t.start("보고서를 써줘"));
+    for reason in [reason::NO_AI, reason::NOT_ROUTED] {
+        let text = reason.text(&run);
+        assert!(text.contains("'프로바이더 · JEV'"), "{text}");
+        assert!(!text.contains("Providers"), "{text}");
+    }
+}
+
+#[test]
+fn a_chat_says_that_the_settings_of_the_team_are_broken() {
+    let t = Team::new();
+    let ask = |bot: &str, model: Option<&str>| {
+        let mut chat = chat_to_host("research the tides");
+        chat.bot_slug = bot.into();
+        chat.opts.ask.model = model.map(str::to_string);
+        match t.orch.submit_chat_or_team(None, chat).unwrap() {
+            ChatOutcome::Task { notice, .. } => notice,
+            ChatOutcome::Run(_) => panic!("no team without settings"),
+        }
+    };
+    let config = t.orch.home.team_config_path();
+    fs::write(&config, "{ broken").unwrap();
+    let notice = ask(HOST, None).unwrap();
+    assert!(
+        notice.starts_with("The team could not take this message, so @boss answers itself (team.json cannot be used (key must be a string"),
+        "{notice}"
+    );
+    // Whoever chose a model did not want the team.
+    assert_eq!(ask(HOST, Some("gpt")), None);
+
+    let error = t.orch.team_config().unwrap_err().to_string();
+    assert!(error.starts_with("team.json cannot be used ("), "{error}");
+    fs::write(&config, r#"{"max_items": 0}"#).unwrap();
+    let error = t.orch.team_config().unwrap_err().to_string();
+    assert!(error.starts_with("team.json cannot be used ("), "{error}");
+}

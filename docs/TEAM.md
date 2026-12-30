@@ -73,7 +73,7 @@ You can also use your own bots. A team can have up to 16 worker bots. The host b
 1. **You write to the host bot**, in the Web UI, the terminal UI or the plain chat.
 2. **JEV may give an opinion.** This is optional and has a short time limit. Without an answer, plain word rules decide. See [JEV](#jev-an-optional-second-opinion).
 3. **The gate decides** who should work:
-   - Small talk, or a request that fits no bot: the host bot answers alone.
+   - Small talk, or a request that fits no bot: the host bot answers alone, unless you name a bot.
    - One job for one bot: that bot gets it. If that bot may change files, the host bot writes a short plan first. The plan says whether files have to change.
    - Several jobs, or a list with two or more lines: the host bot writes a plan with parts.
 4. **Each part gets a bot.** Your rules come first, then the group or the whole team, then the bot that fits best and is free.
@@ -98,13 +98,20 @@ Write its name with `@` in the request. This beats everything else.
 @pixel make the button text clearer
 ```
 
-Name two or more bots, and the host bot makes a plan with them. If the named bot cannot work right now, for example because it is paused, the host bot answers and says so.
+Name two or more bots, and the host bot makes a plan with them. The bots you name get the work. The host bot does not answer instead of them, even if the request is small.
+
+If a named bot cannot work right now, for example because it is paused or switched off in the team, you are told so and why. If none of the named bots can work, the host bot answers. If only some of them got a part, the final answer names the others.
 
 In the plain chat, a message that *starts* with `@pixel` goes straight to that bot, without the team.
 
 ### Words That Fit
 
-Without a name, JeoBts compares the words of your request with the words of each bot. A bot fits from 30% on. When two bots fit about equally well, the one with less work gets it, then the one with the higher priority.
+Without a name, JeoBts compares the words of your request with the words of each bot. A bot fits from 30% on. When two bots fit about equally well, the first difference in this order decides:
+
+1. The bot with less work right now
+2. The bot with the higher priority
+3. The bot that the host bot suggested in its plan
+4. The bot that has waited longest for work
 
 These settings decide it. You find them on the Team page when you open a member.
 
@@ -187,15 +194,23 @@ Before the part starts, you see the coding agent, the folder and the full text t
 | Where you are | How you confirm |
 |---|---|
 | Web UI | Press a button on the card in the chat, or on the **Tasks & Queue** page |
-| Terminal UI | Choose the task and press `1`, `2` or `3` |
+| Terminal UI | Choose the task and press the number of your answer |
 | Plain chat | `/confirm <task id> <n>` |
 | Command line | `jbs tasks confirm <task id> <n>`, then `jbs team show <run> --wait` |
+
+You have three answers:
+
+| Answer | What happens |
+|---|---|
+| "Proceed as requested" | The bot does the part |
+| "Run read-only / dry-run instead" | You see a short sample text. No coding agent starts and no file changes. The part counts as **not done**, and the final answer says so |
+| "Cancel task" | The part is not done |
 
 You confirm the part once, before it starts. After that, the bot may change several files in that folder without asking again.
 
 A bot that may not change files answers in text instead, and the final answer says so.
 
-JeoBts also asks first when a request contains a risky phrase such as `rm -rf`, `drop table`, `force push` or `npm publish`, even if no file would change.
+JeoBts also asks first when a request contains a risky phrase such as `rm -rf`, `drop table`, `force push` or `npm publish`, even if no file would change. A part that changes no files has only two answers: "Proceed as requested" and "Cancel task".
 
 ### Before a Plan or a Step Starts
 
@@ -204,6 +219,8 @@ JeoBts also asks first when a request contains a risky phrase such as `rm -rf`, 
 - **Only before files are changed** (the default)
 - **Before every plan starts**: you see all parts, then press **Start this plan** or run `jbs team approve <run> --wait`
 - **Before every single step**: each part waits for you
+
+When you start a plan, each part stays with the bot you saw there, as long as this bot may still do the part and is free. Otherwise the part goes to another bot. In a [group](#groups) that gives work to the least busy bot or to everyone in turn, the bot is chosen when the part starts.
 
 ### A Question About a Part
 
@@ -396,7 +413,7 @@ Fields you leave out get their default value. A shortened example:
 | `save_to_memory` | `false` (default): bots do not keep team work in their long-term memory |
 | `host_instructions`, `synthesis_instructions` | Your own words for the plan and for the final answer, up to 2,000 characters each |
 
-Do not write passwords or keys into this file. JeoBts refuses to save them. After you edit the file by hand, run `jbs team`: it reports a mistake if there is one.
+Do not write passwords or keys into this file. JeoBts refuses to save them. After you edit the file by hand, run `jbs team`: it reports a mistake if there is one. The chat reports it too.
 
 ## Who Can Reach the Team
 
@@ -423,6 +440,9 @@ There is one more safety rule for Discord and Slack. A person in a channel may w
 | The coder writes text and changes no files | It may not change files, or **Who splits the request** is set to split only lists. See [Before Files Change](#before-files-change) |
 | The coder cannot find your project | It works in another folder, or the folder was renamed. Set yours under **Project folder for code** in the bot editor, or with `jbs edit <bot> --coding-workspace <folder>` |
 | A run stands still | It probably waits for you. Run `jbs team show <run> --wait`, or look at the pages **Team** and **Tasks & Queue** |
+| "nothing was changed, because this project folder cannot be used" | The project folder of the coder was moved, renamed or deleted. Set the right one with `jbs edit <bot> --coding-workspace <folder>`, then ask again |
+| "it could not start, so nothing was changed" | The bot was signed out, or one of its settings no longer fits. Check with `jbs auth status`, sign in with `jbs login`, then ask again |
+| "team.json cannot be used" | There is a mistake in the [settings file](#the-settings-file). The text in brackets says what is wrong. Until you fix it, every bot answers alone |
 | "This page only watches" | This `jbs ui` was started with `--no-executor`, or you use `jbs serve`. Start `jbs ui` without that option |
 | "Too many runs are open" | Finish or cancel runs that wait for you: `jbs team runs`, then `jbs team cancel <run>` |
 | "… could not plan this request, so one bot got all of it" | The host was asked to split the request but gave no usable plan. Ask again, name the bots with `@`, or give the host a stronger model |

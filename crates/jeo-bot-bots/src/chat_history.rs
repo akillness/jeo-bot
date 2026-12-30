@@ -54,13 +54,14 @@ impl Exchange {
             request: task.prompt,
             answer: task.result_text,
         }
-        .without_sample()
+        .without_sample(false)
     }
 
     /// The sample text of a dry run stands where an answer would be, but it is none.
-    fn without_sample(self) -> Self {
+    /// `dry_run`: the answer is known to consist of it.
+    fn without_sample(self, dry_run: bool) -> Self {
         match &self.answer {
-            Some(text) if text.starts_with("[dry-run") => Self {
+            Some(text) if dry_run || text.starts_with("[dry-run") => Self {
                 answer: None,
                 missing: TEST_RUN,
                 ..self
@@ -76,6 +77,7 @@ impl Exchange {
             answer: run.result,
             missing: missing_answer(run.state),
         }
+        .without_sample(run.dry_run)
     }
 
     fn into_messages(self) -> [ChatMessage; 2] {
@@ -174,20 +176,21 @@ fn missing_answer(state: DelegationState) -> &'static str {
     }
 }
 
-/// Finished team runs of a session that began before `before`, newest first.
+/// Team runs of a session that began before `before`, newest first, open ones too.
 fn session_runs(db: &StateDb, session: &str, before: &str, limit: usize) -> Vec<Exchange> {
     let runs = db
-        .list_session_run_exchanges(session, limit)
+        .list_session_run_exchanges(session, before, limit)
         .unwrap_or_default();
     runs.into_iter()
-        .filter(|r| r.created_at.as_str() < before)
-        .map(|r| Exchange {
-            at: r.created_at,
-            request: r.request,
-            answer: r.result,
-            missing: missing_answer(r.state),
+        .map(|r| {
+            Exchange {
+                at: r.created_at,
+                request: r.request,
+                answer: r.result,
+                missing: missing_answer(r.state),
+            }
+            .without_sample(r.dry_run)
         })
-        .map(Exchange::without_sample)
         .collect()
 }
 

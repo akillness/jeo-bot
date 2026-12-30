@@ -426,7 +426,8 @@ impl<'a> RouteCtx<'a> {
         (!members.is_empty()).then_some(Stop::Pool { pool, members })
     }
 
-    /// Fewest tasks first, then the higher priority, then the longest idle.
+    /// Fewest tasks first, then the higher priority, then the longest idle. A suggestion of
+    /// the planner goes before the last of them (`Vote::best`).
     fn order(&self, slug: &str) -> (u32, u8, i64) {
         let priority = self.cfg.worker(slug).map_or(0, |w| w.priority);
         let health = self.now.get(slug).map(|w| &w.health);
@@ -516,6 +517,45 @@ pub fn jev_options(ctx: &RouteCtx<'_>, unit: &Unit) -> Vec<String> {
 /// team, then the host.
 pub fn choose(ctx: &RouteCtx<'_>, unit: &Unit) -> RoutePick {
     choose_from(ctx, unit, ctx.rule(unit), true)
+}
+
+/// The pick the owner was shown for an item, as long as that bot may take the item and is free
+/// now. Groups that share by load or in turns choose afresh at every start.
+pub fn keep_shown(
+    ctx: &RouteCtx<'_>,
+    unit: &Unit,
+    shown: &str,
+    reason: &RouteReason,
+) -> Option<RoutePick> {
+    let coding = ctx.runs_as_coding(unit);
+    let as_text = reason.flags.iter().any(|f| f == FLAG_CODING_AS_TEXT);
+    if unit.mention.is_some() || as_text != (unit.wants_coding == Some(true) && !coding) {
+        return None;
+    }
+    let is_host = shown == ctx.host_name();
+    let takes_turns = |target: &str| {
+        if target == HOST_TARGET || is_host {
+            let same = is_host && target == HOST_TARGET && ctx.host_ok(coding);
+            return same.then_some(false);
+        }
+        let pool = ctx.pool(target)?;
+        let is_free = ctx.state(shown) == WorkerState::Ready
+            && ctx.usable_members(&pool, coding).contains(&shown);
+        let shares = matches!(pool.lb, TeamRouting::LeastBusy | TeamRouting::RoundRobin);
+        is_free.then_some(shares && pool.workers.len() > 1)
+    };
+    // The bot comes from the first target that has it, whatever the targets after it say.
+    let chain = ctx.chain(ctx.rule(unit));
+    let kept = chain.into_iter().find_map(takes_turns) == Some(false);
+    kept.then(|| RoutePick {
+        target: if is_host {
+            RouteTarget::Host
+        } else {
+            RouteTarget::Worker(shown.to_string())
+        },
+        coding: coding && !is_host,
+        reason: reason.clone(),
+    })
 }
 
 /// `first_member` lets a rule hand the unit to its group although no word and no JEV answer
@@ -628,9 +668,18 @@ impl<'a> Vote<'_, 'a> {
         let best = self.members.iter().map(|s| value(s)).fold(0.0, f64::max);
         // A hair less than the band, so that a suggestion (0.60) beats a plain match (0.50).
         let is_equal = |slug: &str| best - value(slug) < NEAR_TIE - 1e-9;
-        (best >= bar)
-            .then(|| self.members.iter().copied().find(|s| is_equal(s)))
-            .flatten()
+        if best < bar {
+            return None;
+        }
+        let first = self.members.iter().copied().find(|s| is_equal(s))?;
+        // Who worked last changes while a plan is carried out; the suggestion does not.
+        let rank = |slug: &str| (self.ctx.order(slug).0, self.ctx.order(slug).1);
+        let suggested = self.suggested.filter(|s| is_equal(s));
+        Some(
+            suggested
+                .filter(|s| rank(s) == rank(first))
+                .unwrap_or(first),
+        )
     }
 
     /// The pick after JEV, its confidence and the evidence.
@@ -738,13 +787,21 @@ impl<'c, 'a> Draft<'c, 'a> {
             self.why.baseline = Some(slug.to_string());
             return self.worker(slug, "mention", 1.0);
         }
+        self.named_are_out(&[slug])
+    }
+
+    /// None of the bots the owner named can work.
+    fn named_are_out(mut self, slugs: &[&str]) -> RoutePick {
+        self.flag(FLAG_REROUTED);
+        let reason = |slug: &&str| format!("@{slug}: {}", self.ctx.candidate_reason(slug, false));
+        let why = slugs.iter().map(reason).collect::<Vec<_>>().join(", ");
         if self.ctx.cfg.fallback_to_host && self.ctx.host_ok(self.coding) {
-            self.flag(FLAG_REROUTED);
-            let why_not = self.ctx.candidate_reason(slug, false);
             let host = self.ctx.host_name();
-            return self.host_because(format!("@{slug}: {why_not}, so @{host} answers"));
+            return self.host_because(format!("{why}, so @{host} answers"));
         }
-        self.nobody()
+        let mut pick = self.nobody();
+        pick.reason.detail = why;
+        pick
     }
 
     fn worker(mut self, slug: &str, source: &str, confidence: f64) -> RoutePick {
@@ -805,14 +862,28 @@ impl<'c, 'a> Draft<'c, 'a> {
         let detail = if let Some(jev) = by_jev {
             let pct = jev.who.get(JEV_NONE).copied().unwrap_or(0.0) * 100.0;
             format!("JEV {pct:.0}% sure that no worker fits, so @{host} answers")
-        } else if somebody_up {
-            format!("no worker matches, so @{host} answers")
         } else if let Some(rule) = self.why.rule.as_ref().filter(|_| first) {
             format!("rule '{rule}' sends this to @{host}")
+        } else if let Some(out) = self.best_is_out() {
+            format!("{out}, so @{host} answers")
+        } else if somebody_up {
+            format!("no worker matches, so @{host} answers")
         } else {
             format!("no worker is ready, so @{host} answers")
         };
         self.host_because(detail)
+    }
+
+    /// The words of one bot fit best, but it cannot take the unit now. Under a rule only the
+    /// bots of the rule count, and it is the rule that says why.
+    fn best_is_out(&self) -> Option<String> {
+        let all = self.why.candidates.iter();
+        let best = all.reduce(|top, c| if c.score > top.score { c } else { top })?;
+        let is_out = best.score >= GATE && !best.eligible && !self.ctx.is_tried(&best.slug);
+        (is_out && self.why.rule.is_none()).then(|| {
+            let (slug, reason) = (&best.slug, &best.reason);
+            format!("the best match @{slug} cannot take it now ({reason})")
+        })
     }
 
     fn host_because(mut self, detail: String) -> RoutePick {
@@ -867,7 +938,8 @@ impl<'c, 'a> Draft<'c, 'a> {
         self.why.detail = if self.coding {
             "no worker may take this coding item right now".to_string()
         } else {
-            "no worker matches".to_string()
+            let out = self.best_is_out();
+            out.unwrap_or_else(|| "no worker matches".to_string())
         };
         RoutePick {
             target: RouteTarget::Nobody,
@@ -884,6 +956,8 @@ pub struct GatePlan {
     pub scores: Vec<Scored>,
     shape: RequestShape,
     source: &'static str,
+    /// Several bots the owner named, when none of them can work.
+    out: Vec<String>,
     /// Bots to offer JEV; empty = do not ask.
     pub ask: Vec<String>,
     /// Also ask JEV whether the request holds several jobs.
@@ -898,8 +972,8 @@ impl GatePlan {
 }
 
 /// First half of the gate: mentions, small talk, lists, several jobs, rules and words.
-/// `mentions` are the enabled workers the owner named, in order. `ctx.scores` and `ctx.jev`
-/// are not used.
+/// `mentions` are the members of the team the owner named, in order, whether they can work or
+/// not. `ctx.scores` and `ctx.jev` are not used.
 pub fn plan_gate(ctx: &RouteCtx<'_>, cards: &[Card], text: &str, mentions: &[String]) -> GatePlan {
     let text = text.trim();
     let mut plan = GatePlan {
@@ -910,6 +984,7 @@ pub fn plan_gate(ctx: &RouteCtx<'_>, cards: &[Card], text: &str, mentions: &[Str
         scores: score(cards, text, &[]),
         shape: RequestShape::Direct,
         source: "nobody_matches",
+        out: Vec::new(),
         ask: Vec::new(),
         ask_parts: false,
     };
@@ -921,8 +996,13 @@ pub fn plan_gate(ctx: &RouteCtx<'_>, cards: &[Card], text: &str, mentions: &[Str
             settle(&mut plan, RequestShape::Single, "mention");
             return plan;
         }
-        _ => {
+        several if several.iter().any(|slug| ctx.is_usable(slug)) => {
             settle(&mut plan, RequestShape::Team, "mention");
+            return plan;
+        }
+        several => {
+            plan.out = several.to_vec();
+            settle(&mut plan, RequestShape::Direct, "mention");
             return plan;
         }
     }
@@ -974,17 +1054,21 @@ pub fn finish_gate(ctx: &RouteCtx<'_>, plan: &GatePlan, parts: Option<f64>) -> G
     if plan.source == "small_talk" || (plan.shape == RequestShape::Team && !dropped) {
         return decision;
     }
-    let rule = ctx.rule(&plan.unit);
     // The default rule picks the group once there is work. By itself it makes none.
     let is_work = plan.source != "nobody_matches";
-    let pick = choose_from(&ctx, &plan.unit, rule, is_work);
+    let pick = if plan.out.is_empty() {
+        choose_from(&ctx, &plan.unit, ctx.rule(&plan.unit), is_work)
+    } else {
+        let out: Vec<&str> = plan.out.iter().map(String::as_str).collect();
+        Draft::new(&ctx, &plan.unit, false).named_are_out(&out)
+    };
     let by_jev = dropped || jev_changed(&pick.reason);
     if by_jev {
         decision.source = "jev".to_string();
     }
     let RouteTarget::Worker(slug) = &pick.target else {
         decision.shape = RequestShape::Direct;
-        decision.route = Some(pick.reason);
+        decision.route = Some(answered_by_host(&ctx, pick));
         return decision;
     };
     if plan.source == "nobody_matches" && !by_jev {
@@ -999,6 +1083,17 @@ pub fn finish_gate(ctx: &RouteCtx<'_>, plan: &GatePlan, parts: Option<f64>) -> G
     }
     decision.route = Some(pick.reason);
     decision
+}
+
+/// The owner is talking to the host, so it answers even where it may not step in for others.
+fn answered_by_host(ctx: &RouteCtx<'_>, pick: RoutePick) -> RouteReason {
+    let mut reason = pick.reason;
+    if pick.target == RouteTarget::Nobody {
+        reason.source = "fallback_host".to_string();
+        reason.flags.retain(|f| f != FLAG_NOBODY);
+        reason.detail += &format!(", so @{} answers", ctx.host_name());
+    }
+    reason
 }
 
 /// JEV made a difference to this pick.

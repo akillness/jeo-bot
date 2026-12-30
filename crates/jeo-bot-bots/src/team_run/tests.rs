@@ -27,7 +27,7 @@ const HOST: &str = "boss";
 const CLI: &str = r#"
 case "$1 $2" in
   --version*) echo 'codex 1.0'; exit 0;;
-  'login status') echo 'Logged in using ChatGPT'; exit 0;;
+  'login status') [ -f "$DIR/signed-out" ] && exit 1; echo 'Logged in using ChatGPT'; exit 0;;
 esac
 in="$DIR/in.$$"
 cat > "$in"
@@ -212,6 +212,22 @@ impl Team {
         };
         change(&mut params);
         Ok(self.orch.start_team_run(params)?.id)
+    }
+
+    /// A chat with the host that has a session.
+    fn session(&self) -> String {
+        let session = self.orch.session_create(CreateSessionParams {
+            title: "Chat".into(),
+            kind: SessionKind::Direct,
+            bot_slug: HOST.into(),
+            room_id: None,
+            channel_name: None,
+            external_thread_id: None,
+            mode: None,
+            thinking: None,
+            workspace: None,
+        });
+        session.unwrap().id
     }
 
     fn run(&self, id: &str) -> DelegationRun {
@@ -761,7 +777,7 @@ fn a_crash_between_two_steps_repeats_nothing() {
     let db = t.db();
     let id = t.start("Two things");
     // The plan was stored, but the run did not get to `running` any more.
-    let items = [team_text::whole_request("Two things").remove(0)];
+    let items = [team_text::whole_request("Two things", &[]).remove(0)];
     db.insert_delegation_items(&id, &items).unwrap();
     assert_eq!(t.step(&id), AdvanceOutcome::Advanced);
     let run = t.run(&id);
@@ -928,20 +944,7 @@ fn team_answers_stay_out_of_long_term_memory_unless_wanted() {
 #[test]
 fn the_chat_remembers_request_and_answer_of_a_run() {
     let t = Team::new();
-    let session = t
-        .orch
-        .session_create(CreateSessionParams {
-            title: "Chat".into(),
-            kind: SessionKind::Direct,
-            bot_slug: HOST.into(),
-            room_id: None,
-            channel_name: None,
-            external_thread_id: None,
-            mode: None,
-            thinking: None,
-            workspace: None,
-        })
-        .unwrap();
+    let session = t.session();
     t.plan(json!([
         part(1, "Find facts", "ana"),
         part(2, "Write", "ben")
@@ -949,12 +952,12 @@ fn the_chat_remembers_request_and_answer_of_a_run() {
     let exec = t.executor();
     let id = t
         .start_with("Collect facts about the moon", |p| {
-            p.session_id = Some(session.id.clone());
+            p.session_id = Some(session.clone());
         })
         .unwrap();
     t.wait_end(&id);
     let mut chat = chat_to_host("thanks!");
-    chat.opts.session_id = Some(session.id.clone());
+    chat.opts.session_id = Some(session.clone());
     let outcome = t.orch.submit_chat_or_team(Some(&exec), chat).unwrap();
     let ChatOutcome::Task { task, notice: None } = outcome else {
         panic!("small talk stays with the host");
@@ -969,7 +972,7 @@ fn the_chat_remembers_request_and_answer_of_a_run() {
     // And the next plan knows the chat.
     let id = t
         .start_with("Now the same for the sun", |p| {
-            p.session_id = Some(session.id);
+            p.session_id = Some(session);
         })
         .unwrap();
     t.wait_end(&id);
@@ -1056,23 +1059,105 @@ fn a_dry_run_answer_to_the_plan_creates_no_items() {
 }
 
 #[test]
-fn a_dry_run_answer_to_an_item_counts_and_is_mentioned() {
+fn a_dry_run_answer_to_an_item_is_no_result() {
     let t = Team::new();
     let exec = t.executor();
     t.plan(json!([
         coding(1, "Rename the module"),
-        part(2, "Write", "ben")
+        part(2, "Write", "ben"),
+        part(3, "Find facts", "ana"),
+        after(part(4, "Describe the new name", "ana"), &[1]),
     ]));
-    let id = t.start("Two things");
+    let id = t.start("Four things");
+    let card = t.task(t.wait_item(&id, 1, "needs_confirm").task_id.unwrap());
+    let labels = [
+        crate::CONFIRM_OPT_PROCEED,
+        crate::CONFIRM_OPT_DRY_RUN,
+        crate::CONFIRM_OPT_CANCEL,
+    ];
+    assert_eq!(card.confirm_options, labels);
+    exec.confirm_task(card.id, 1).unwrap();
+    let run = t.wait_end(&id);
+    assert_eq!(run.state, DelegationState::Done);
+    assert!(run.partial, "{run:#?}");
+    let states: Vec<_> = run.items.iter().map(|i| i.state.as_str()).collect();
+    assert_eq!(states, ["cancelled", "done", "done", "skipped"]);
+    assert_eq!(run.items[0].result, None);
+    assert_eq!(t.count("cid"), 0);
+    // What would have been done stays with the task; nobody takes it for a result.
+    let sample = t.task(card.id).result_text.unwrap();
+    assert!(sample.starts_with("[dry-run]"), "{sample}");
+    assert!(!t.prompts("synthesis")[0].contains("dry-run"));
+    let answer = run.result.unwrap();
+    assert!(
+        answer.contains("Part 1 (@cid): not done, because you chose a dry run."),
+        "{answer}"
+    );
+
+    // Nothing else was asked for.
+    t.plan(json!([coding(1, "Rename the module")]));
+    let id = t.start("모듈 이름을 바꿔줘");
     let card = t.wait_item(&id, 1, "needs_confirm").task_id.unwrap();
     exec.confirm_task(card, 1).unwrap();
     let run = t.wait_end(&id);
-    assert_eq!(run.state, DelegationState::Done);
-    assert_eq!(run.items[0].state, "done");
-    assert_eq!(t.count("cid"), 0);
-    let answer = run.result.unwrap();
-    assert!(answer.contains("Part 1") && answer.contains("nothing was changed"));
+    assert_eq!(run.state, DelegationState::Cancelled);
+    assert_eq!(
+        run.error.as_deref(),
+        Some("시험 실행을 고르셔서 하지 않았습니다")
+    );
     exec.shutdown_and_join();
+}
+
+/// Without a real agent there is nothing to look at in advance, so such a part is done or not.
+#[test]
+fn a_part_that_changes_no_files_offers_no_dry_run() {
+    let t = Team::new();
+    let labels = [crate::CONFIRM_OPT_PROCEED, crate::CONFIRM_OPT_CANCEL];
+    let card_of = |id: &str, ordinal: u32| t.task(t.item(id, ordinal).task_id.unwrap());
+
+    t.save(|cfg| cfg.approval = TeamApproval::EveryItem);
+    let id = t.planned("One thing", json!([part(1, "Find facts", "ana")]));
+    let card = card_of(&id, 1);
+    assert_eq!(card.state, TaskState::NeedsConfirm);
+    assert_eq!(card.confirm_options, labels);
+    t.orch.confirm_task_headless(card.id, 1).unwrap();
+    assert_eq!(t.task(card.id).state, TaskState::Cancelled);
+
+    // The same for a question about a dangerous command in the text of a part.
+    t.save(|cfg| cfg.approval = TeamApproval::CodingOnly);
+    let id = t.planned("One thing", json!([part(1, "Explain rm -rf", "ana")]));
+    let card = card_of(&id, 1);
+    assert!(card.confirm_question.unwrap().contains("rm -rf"));
+    assert_eq!(card.confirm_options, labels);
+}
+
+/// A card from before still has all three answers, and "dry run" means no.
+#[test]
+fn an_old_card_with_a_dry_run_can_still_be_answered() {
+    let t = Team::new();
+    let id = t.planned("One thing", json!([part(1, "Find facts", "ana")]));
+    let card = t.claim().id;
+    let lease = format!("task-run:{card}");
+    t.db().release_lease(&lease).unwrap();
+    let old = [
+        crate::CONFIRM_OPT_PROCEED,
+        crate::CONFIRM_OPT_DRY_RUN,
+        crate::CONFIRM_OPT_CANCEL,
+    ];
+    let old = old.map(str::to_string);
+    let asked = t
+        .db()
+        .request_task_confirmation(card, "Really?", &old, None);
+    asked.unwrap();
+    t.step(&id);
+    assert_eq!(t.item(&id, 1).state, "needs_confirm");
+    t.orch.confirm_task_headless(card, 1).unwrap();
+    t.finish(&t.claim(), "[dry-run:ana] acknowledged: Find facts");
+    t.step(&id);
+    let run = t.run(&id);
+    assert_eq!(run.state, DelegationState::Cancelled);
+    let ana = &run.items[0];
+    assert_eq!((ana.state.as_str(), &ana.result), ("cancelled", &None));
 }
 
 /// Test 18, first half.
@@ -1205,6 +1290,242 @@ fn a_mentioned_bot_that_is_out_is_explained() {
     );
     let notice = ask("@ana 밀물과 썰물을 조사해줘");
     assert!(notice.contains("@ana 봇이 지금 일할 수 없어서"), "{notice}");
+
+    // The same for a bot that gets no work, and where the host may not step in for the team.
+    t.save(|cfg| cfg.workers[1].enabled = false);
+    for host_steps_in in [true, false] {
+        t.save(|cfg| cfg.fallback_to_host = host_steps_in);
+        for (text, expected) in [
+            (
+                "@ana research the tides",
+                "@ana: bot is paused, so @boss answers.",
+            ),
+            (
+                "@ben write a poem",
+                "@ben: switched off in the team, so @boss answers.",
+            ),
+            (
+                "@ben and @ana write a poem",
+                "@ben: switched off in the team, @ana: bot is paused, so @boss answers.",
+            ),
+            (
+                "@ben 시를 써줘",
+                "@ben 봇이 지금 일할 수 없어서(팀에서 꺼짐) @boss 봇이 답합니다.",
+            ),
+            (
+                "@ben @ana 시를 써줘",
+                "@ben, @ana 봇이 지금 일할 수 없어서(@ben: 팀에서 꺼짐, @ana: 일시정지됨) @boss 봇이 답합니다.",
+            ),
+        ] {
+            assert_eq!(ask(text), expected);
+        }
+        // `jbs team route` and the page read this.
+        let shown = t.orch.preview_team_route("@ben write a poem", None);
+        let route = shown.unwrap().gate.route.unwrap();
+        assert_eq!(route.source, "fallback_host");
+        assert_eq!(
+            route.detail,
+            "@ben: switched off in the team, so @boss answers"
+        );
+    }
+}
+
+/// Let the host answer every open question with `reply`, and return what it was asked.
+fn planner_says(t: &Team, id: &str, reply: &Value) -> Vec<String> {
+    let mut asked = Vec::new();
+    loop {
+        t.step(id);
+        if t.run(id).state != DelegationState::Planning {
+            return asked;
+        }
+        let task = t.claim();
+        t.finish(&task, &reply.to_string());
+        asked.push(task.prompt);
+    }
+}
+
+#[test]
+fn a_bot_the_owner_named_does_the_work_whatever_the_planner_wants() {
+    let t = Team::new();
+    let chat = |text: &str| {
+        let sent = t.orch.submit_chat_or_team(None, chat_to_host(text));
+        let ChatOutcome::Run(run) = sent.unwrap() else {
+            panic!("the named bots work: {text}");
+        };
+        run.id
+    };
+    let direct = json!({"mode": "direct", "answer": "The host says hi."});
+    let answers = |id: &str, bots: &[&str]| {
+        for bot in bots {
+            let task = t.claim();
+            assert_eq!(task.bot_slug, *bot);
+            assert_eq!(task.execution_options.role, Some(AgentRole::Chat));
+            assert!(!task.prompt.contains("Others handle"), "{}", task.prompt);
+            t.finish(&task, &format!("{bot} looked at it."));
+        }
+        t.step(id);
+    };
+
+    let id = chat("@cid explain what a.txt is for");
+    let asked = planner_says(&t, &id, &direct);
+    assert_eq!(asked.len(), 2, "the host is asked once more");
+    for prompt in &asked {
+        assert!(
+            prompt.contains("The owner asked for @cid by name."),
+            "{prompt}"
+        );
+    }
+    assert!(
+        asked[1].contains("could not be used: the owner named @cid"),
+        "{}",
+        asked[1]
+    );
+    answers(&id, &["cid"]);
+    let run = t.run(&id);
+    assert_eq!(run.result.as_deref(), Some("cid looked at it."));
+    assert!(run.error.unwrap().contains("could not plan this request"));
+
+    let id = chat("@ana and @ben explain what a.txt is for");
+    planner_says(&t, &id, &direct);
+    answers(&id, &["ana", "ben"]);
+    let summary = t.claim();
+    t.finish(&summary, "Both looked at it.");
+    t.step(&id);
+    let result = t.run(&id).result.unwrap();
+    assert!(
+        result.contains("so each bot you named got all of it"),
+        "{result}"
+    );
+
+    // A plan that gives everything to others is none either, and a question is fine.
+    let id = chat("@ana and @ben explain what a.txt is for");
+    let others = json!({"mode": "delegate", "items": [part(1, "Explain a.txt", "cid")]});
+    assert_eq!(planner_says(&t, &id, &others).len(), 2);
+    let bots: Vec<_> = t
+        .run(&id)
+        .items
+        .into_iter()
+        .filter_map(|i| i.worker_slug)
+        .collect();
+    assert_eq!(bots, ["ana", "ben"]);
+    t.orch.cancel_team_run(&id, None).unwrap();
+    let id = chat("@cid explain what the file is for");
+    let ask = json!({"mode": "ask", "question": "Which file?"});
+    assert_eq!(planner_says(&t, &id, &ask).len(), 1);
+    assert_eq!(t.run(&id).result.as_deref(), Some("Which file?"));
+
+    // Naming a bot is no permission to change files.
+    let id = chat("@cid rename the module");
+    let rename = json!({"mode": "delegate", "items": [coding(1, "Rename the module")]});
+    planner_says(&t, &id, &rename);
+    assert_eq!(t.item(&id, 1).state, "needs_confirm");
+}
+
+#[test]
+fn a_named_bot_without_a_part_is_mentioned_with_the_answer() {
+    let t = Team::new();
+    t.pause("ben", true);
+    let id = t.start("@ana and @ben explain what a.txt is for");
+    let plan = json!({"mode": "delegate", "items": [part(1, "Explain a.txt", "ana")]});
+    let asked = planner_says(&t, &id, &plan);
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].contains("The owner asked for @ana by name."));
+    let task = t.claim();
+    t.finish(&task, "It is a list.");
+    t.step(&id);
+    let run = t.run(&id);
+    assert_eq!(run.result.as_deref(), Some("It is a list."));
+    assert_eq!(
+        run.error.as_deref(),
+        Some("@ben got no part of the work (bot is paused).")
+    );
+
+    // Nobody the owner named can work, so the host may answer by itself.
+    let id = t.start("@ben 이 파일이 무엇인지 알려줘");
+    let direct = json!({"mode": "direct", "answer": "목록입니다."});
+    assert_eq!(planner_says(&t, &id, &direct).len(), 1);
+    let result = t.run(&id).result.unwrap();
+    assert!(result.starts_with("목록입니다."), "{result}");
+    assert!(
+        result.contains("@ben 봇은 맡은 일이 없습니다(일시정지됨)."),
+        "{result}"
+    );
+}
+
+/// One of two bots that the owner named is out. The other one works, whatever the plan says.
+#[test]
+fn the_named_bot_that_can_work_gets_the_work() {
+    let t = Team::new();
+    t.save(|cfg| cfg.workers[1].enabled = false);
+    let request = "@ana and @ben explain what a.txt is for";
+    for reply in [
+        json!({"mode": "direct", "answer": "The host says hi."}),
+        json!({"mode": "delegate", "items": [part(1, "Explain a.txt", "cid")]}),
+        json!({"mode": "delegate", "items": [part(1, "Explain a.txt", "ben")]}),
+    ] {
+        let sent = t.orch.submit_chat_or_team(None, chat_to_host(request));
+        let ChatOutcome::Run(run) = sent.unwrap() else {
+            panic!("ana can work");
+        };
+        assert_eq!(planner_says(&t, &run.id, &reply).len(), 2, "{reply}");
+        let task = t.claim();
+        assert_eq!(task.bot_slug, "ana", "{reply}");
+        t.finish(&task, "It is a list.");
+        t.step(&run.id);
+        let error = t.run(&run.id).error.unwrap();
+        assert!(
+            error.starts_with("@ben got no part of the work (switched off in the team)."),
+            "{error}"
+        );
+        assert!(!error.contains("@ana"), "{error}");
+    }
+
+    // Without a model a line goes to the bot it names.
+    t.save(|cfg| {
+        cfg.workers[1].enabled = true;
+        cfg.planner = TeamPlanner::Rules;
+    });
+    let id = t.start("- @ben look at the first page\n- @ana look at the second page");
+    t.step(&id);
+    let bots = t.run(&id).items.into_iter().map(|i| i.worker_slug.unwrap());
+    assert_eq!(bots.collect::<Vec<_>>(), ["ben", "ana"]);
+}
+
+/// The owner started the team although the bot he names is out.
+#[test]
+fn a_run_says_why_the_named_bot_did_not_do_it() {
+    let t = Team::new();
+    t.pause("ben", true);
+    let plan = json!({"mode": "delegate", "items": [part(1, "Write a poem", "ben")]});
+    let id = t.start("@ben write a poem");
+    planner_says(&t, &id, &plan);
+    let task = t.claim();
+    assert_eq!(task.bot_slug, HOST);
+    t.finish(&task, "Roses are red.");
+    t.step(&id);
+    assert_eq!(
+        t.run(&id).error.as_deref(),
+        Some("Part 1 (@boss): @ben could not do it (bot is paused), so @boss did.")
+    );
+
+    t.save(|cfg| cfg.fallback_to_host = false);
+    for (request, why) in [
+        (
+            "@ben write a poem",
+            "no bot could take it (@ben: bot is paused).",
+        ),
+        (
+            "@ben 시를 써줘",
+            "맡을 수 있는 봇이 없었습니다(@ben: 일시정지됨).",
+        ),
+    ] {
+        let id = t.start(request);
+        planner_says(&t, &id, &plan);
+        let run = t.run(&id);
+        assert_eq!(run.state, DelegationState::Failed);
+        let error = run.error.unwrap();
+        assert!(error.contains(why), "{error}");
+    }
 }
 
 #[test]
@@ -1271,6 +1592,75 @@ fn rules_plan_without_a_model_and_the_owner_can_approve_first() {
     t.orch.approve_team_run(&id).unwrap();
     t.step(&id);
     assert_eq!(t.tasks(&id).len(), 2);
+}
+
+/// Two parts that both writers could do equally well; the second one waits for the first.
+fn approved_plan(t: &Team, suggested: &str) -> (String, String) {
+    let second = json!({"id": 2, "title": "Part 2", "objective": "Write the headline",
+                        "suggested_worker": suggested});
+    let id = t.planned(
+        "Two things",
+        json!([part(1, "Write the text", "ana"), after(second, &[1])]),
+    );
+    assert_eq!(t.run(&id).state, DelegationState::AwaitingApproval);
+    let shown = t.item(&id, 2).worker_slug.unwrap();
+    t.orch.approve_team_run(&id).unwrap();
+    t.step(&id);
+    (id, shown)
+}
+
+/// The owner says yes to a plan with names in it, so these bots do the work.
+#[test]
+fn an_approved_plan_keeps_its_bots() {
+    let t = Team::new();
+    t.save(|cfg| {
+        cfg.approval = TeamApproval::Plan;
+        cfg.workers[0].skills = vec!["headline".into()];
+        cfg.workers[1].skills = vec!["headline".into()];
+    });
+    // Afterwards `ana` has worked last. That would hand the second part to `ben`.
+    for suggested in ["", "ana", "ben"] {
+        let (id, shown) = approved_plan(&t, suggested);
+        let expected = if suggested == "ben" { "ben" } else { "ana" };
+        assert_eq!(shown, expected, "suggested: '{suggested}'");
+        t.finish(&t.claim(), "A text.");
+        t.step(&id);
+        let task = t.claim();
+        assert_eq!(task.bot_slug, shown, "suggested: '{suggested}'");
+        t.finish(&task, "A headline.");
+        t.step(&id);
+        t.finish(&t.claim(), "Both.");
+        t.step(&id);
+        assert_eq!(t.run(&id).state, DelegationState::Done);
+    }
+
+    // Whoever cannot work any more is replaced, and so is a bot that gave no answer.
+    let (id, shown) = approved_plan(&t, "ben");
+    assert_eq!(shown, "ben");
+    t.finish(&t.claim(), "A text.");
+    t.pause("ben", true);
+    t.step(&id);
+    let task = t.claim();
+    assert_eq!(task.bot_slug, "ana");
+    t.pause("ben", false);
+    t.fail(&task, "timeout");
+    t.step(&id);
+    assert_eq!(t.claim().bot_slug, "ben", "not the same bot again");
+}
+
+#[test]
+fn a_group_that_takes_turns_still_does_after_an_approval() {
+    let t = Team::new();
+    t.save(|cfg| {
+        cfg.approval = TeamApproval::Plan;
+        cfg.workers.truncate(2);
+        cfg.routing = jeo_bot_types::TeamRouting::RoundRobin;
+    });
+    let (id, _) = approved_plan(&t, "");
+    let first = t.claim();
+    t.finish(&first, "A text.");
+    t.step(&id);
+    assert_ne!(t.claim().bot_slug, first.bot_slug);
 }
 
 #[test]

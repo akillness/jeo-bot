@@ -3,6 +3,7 @@
 
 use crate::chat_history::load_chat_history;
 use crate::team_coding::{coding_model, coding_question};
+use crate::team_text::code;
 use crate::{team_coordinator, AskOptions, BotOrchestrator, BotsError, CancelToken};
 use jeo_bot_ai::{AiError, ChatResponse};
 use jeo_bot_policy::{
@@ -59,6 +60,15 @@ pub struct SubmitTaskOptions {
 pub struct ConfirmSpec {
     pub question: String,
     pub options: Vec<String>,
+}
+
+impl ConfirmSpec {
+    /// For work that changes no files. There is nothing to try out about it: a dry run would
+    /// only stand in for the answer.
+    pub(crate) fn without_dry_run(mut self) -> Self {
+        self.options.retain(|label| label != CONFIRM_OPT_DRY_RUN);
+        self
+    }
 }
 
 /// Deterministic check for prompts that should pause in `NeedsConfirm` before executing.
@@ -1182,6 +1192,8 @@ fn task_failure_code(err: &BotsError) -> String {
         BotsError::Ai(e) => jeo_bot_ai::failure_code(e),
         BotsError::BotPaused(_) => "bot_paused".to_string(),
         BotsError::Store(StoreError::BotNotFound(_)) => "bot_missing".to_string(),
+        // Settings and sign-ins are checked before anything starts.
+        BotsError::InvalidArg(_) => code::NOT_STARTED.to_string(),
         _ => "error".to_string(),
     }
 }
@@ -2105,6 +2117,8 @@ mod tests {
             Duration::from_secs(5),
         );
         assert_eq!(dry_done.provider.as_deref(), Some("mock"));
+        // It says so itself, and no agent was asked.
+        assert!(dry_done.result_text.unwrap().starts_with("[dry-run"));
 
         exec.shutdown_and_join();
         let _ = fs::remove_dir_all(&dir);

@@ -100,9 +100,16 @@ fn ai_error_text(e: &AiError) -> String {
     }
 }
 
+fn store_error_text(e: &StoreError) -> String {
+    match e {
+        StoreError::TeamFile(_) => e.to_string(),
+        e => format!("store error: {e}"),
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum BotsError {
-    #[error("store error: {0}")]
+    #[error("{}", store_error_text(.0))]
     Store(#[from] StoreError),
     #[error("kg error: {0}")]
     Kg(#[from] KgError),

@@ -6,13 +6,14 @@
 //! run goes on after a crash at any point, and two processes never do a step twice.
 
 use crate::team_items::{
-    acceptance_of, cool_until, ended_with_jeobts, failure_code_of, judge, ItemStart, Judgement,
-    OrderError, StartCheck, TeamTaskOrder,
+    acceptance_of, chose_dry_run, cool_until, ended_with_jeobts, failure_code_of, judge, ItemStart,
+    Judgement, OrderError, StartCheck, TeamTaskOrder,
 };
+use crate::team_router::team_mentions;
 use crate::team_text::reason::{self, Reason};
 use crate::team_text::{self, code, PlanReply, Teammate};
 use crate::team_trouble::is_passing;
-use crate::{BotOrchestrator, BotsError, CONFIRM_OPT_DRY_RUN};
+use crate::{BotOrchestrator, BotsError};
 use chrono::{DateTime, Utc};
 use jeo_bot_agent::worker_router::{
     may_retry, stricter_config, RouteTarget, FLAG_UNKNOWN_SUGGESTION,
@@ -392,6 +393,7 @@ impl BotOrchestrator {
             items,
             strangers: BTreeSet::new(),
         };
+        let whole = || Ok::<_, BotsError>(plan(self.whole_plan(facts)?));
         if !run.items.is_empty() {
             return Ok(Some(Step::Open));
         }
@@ -409,7 +411,7 @@ impl BotOrchestrator {
             .as_ref()
             .is_some_and(|g| g.shape == RequestShape::Single)
         {
-            return Ok(Some(plan(team_text::whole_request(&run.request))));
+            return Ok(Some(whole()?));
         }
         // The text of a dry run is no plan, unless a canned one was given.
         let no_model = || {
@@ -418,16 +420,15 @@ impl BotOrchestrator {
             )
         };
         if run.config.planner == TeamPlanner::Rules || no_model()? {
-            let items = team_text::plan_by_rules(&run.request, facts.cfg.max_items);
+            let named = self.named_bots(run)?;
+            let items = team_text::plan_by_rules(&run.request, &named, facts.cfg.max_items);
             return Ok(Some(plan(items)));
         }
-        // Without a usable plan the whole request becomes one piece of work.
-        let whole = || plan(team_text::whole_request(&run.request));
         let ask_again = |problem| {
             if tasks.len() >= MAX_HOST_TASKS {
-                return Some(whole());
+                return whole().map(Some);
             }
-            facts.has_slot(visit).then_some(Step::AskPlan { problem })
+            Ok(facts.has_slot(visit).then_some(Step::AskPlan { problem }))
         };
         let Some(task) = last else {
             return Ok(facts
@@ -437,24 +438,32 @@ impl BotOrchestrator {
         Ok(match task.state {
             TaskState::Queued | TaskState::Running | TaskState::NeedsConfirm => None,
             // A restart says nothing about the bot, so the plan is asked for once more.
-            _ if ended_with_jeobts(task) => ask_again(None),
+            _ if ended_with_jeobts(task) => ask_again(None)?,
             TaskState::Cancelled => Some(Step::end(
                 DelegationState::Cancelled,
                 reason::PLAN_CANCELLED.text(run),
             )),
-            TaskState::Failed => Some(whole()),
+            TaskState::Failed => Some(whole()?),
             TaskState::Done if chose_dry_run(task) => Some(Step::end(
                 DelegationState::Cancelled,
                 reason::PLAN_WAS_DRY.text(run),
             )),
             TaskState::Done => {
                 let reply = task.result_text.as_deref().unwrap_or("");
-                match team_text::parse_plan(reply, &facts.cfg) {
-                    Ok(PlanReply::Text(text)) => Some(Step::answer(text)),
+                let named = self.named_bots(run)?;
+                let in_request = team_mentions(&run.config, &run.request).len();
+                let reply = team_text::parse_plan(reply, &facts.cfg);
+                match reply.and_then(|r| r.for_named(&named, in_request == 1)) {
+                    Ok(PlanReply::Answer(text)) if in_request > 0 => {
+                        let left = team_text::leftovers_of_direct(run, &self.bots_now(run)?);
+                        Some(Step::answer(team_text::with_footer(&text, &left.footer())))
+                    }
+                    Ok(PlanReply::Answer(text)) => Some(Step::answer(text)),
+                    Ok(PlanReply::Question(text)) => Some(Step::answer(text)),
                     Ok(PlanReply::Items { items, strangers }) => {
                         Some(Step::Plan { items, strangers })
                     }
-                    Err(problem) => ask_again(Some(problem)),
+                    Err(problem) => ask_again(Some(problem))?,
                 }
             }
         })
@@ -502,17 +511,19 @@ impl BotOrchestrator {
             match check {
                 StartCheck::Go(start) => return Ok(Some(Step::StartItem(item.id, start))),
                 // Only live work may ask the owner; a dry run must not wait for anybody.
-                StartCheck::Nobody { coding }
+                StartCheck::Nobody { coding, .. }
                     if coding && !facts.run.dry_run && self.lacks_ai().is_none() =>
                 {
                     return Ok(Some(Step::AskOwner(item.id, OwnerQuestion::NoWorker)))
                 }
-                StartCheck::Nobody { .. } => {
+                StartCheck::Nobody { route, .. } => {
                     // After an attempt its own error says more than "nobody".
                     let last = facts.last_attempt(item).and_then(|a| facts.task(a.task_id));
                     let error = last.and_then(|t| t.error_text.clone());
-                    let why = self.lacks_ai().unwrap_or(reason::NOBODY);
-                    let error = error.unwrap_or_else(|| why.text(&facts.run).to_string());
+                    let error = error.unwrap_or_else(|| match self.lacks_ai() {
+                        Some(why) => why.text(&facts.run).to_string(),
+                        None => team_text::nobody(&facts.run, item, &route),
+                    });
                     return Ok(Some(Step::freeze(item, "failed", error)));
                 }
                 StartCheck::Wait => {}
@@ -537,9 +548,10 @@ impl BotOrchestrator {
             Step::Stuck(_, e) => Err(e),
             Step::AskPlan { problem } => {
                 let Some(host) = self.find_bot(&run.host_slug).ok().flatten() else {
-                    return self.store_plan(db, run, team_text::whole_request(&run.request));
+                    return self.store_plan(db, run, self.whole_plan(facts)?);
                 };
                 let team = self.teammates(run)?;
+                let named = self.named_bots(run)?;
                 let context = self.team_context(db, run);
                 let order = TeamTaskOrder {
                     link: DelegatedTaskLink::Plan,
@@ -547,7 +559,7 @@ impl BotOrchestrator {
                     prompt: team_text::plan_prompt(
                         &run.request,
                         &facts.cfg,
-                        &team,
+                        (&team, &named),
                         &context,
                         problem.as_deref(),
                     ),
@@ -560,7 +572,7 @@ impl BotOrchestrator {
                 };
                 match self.order_team_task(db, facts, order, visit) {
                     Err(e) if self.host_cannot(db, run, &e, now) => {
-                        self.store_plan(db, run, team_text::whole_request(&run.request))
+                        self.store_plan(db, run, self.whole_plan(facts)?)
                     }
                     other => other.map_err(later),
                 }
@@ -654,6 +666,23 @@ impl BotOrchestrator {
             }
             end @ Step::End { .. } => end_run(db, run, end),
         }
+    }
+
+    /// The request as one piece of work, for want of a plan.
+    fn whole_plan(&self, facts: &RunFacts) -> Result<Vec<NewDelegationItem>, BotsError> {
+        let mut named = self.named_bots(&facts.run)?;
+        named.truncate(usize::from(facts.cfg.max_items));
+        Ok(team_text::whole_request(&facts.run.request, &named))
+    }
+
+    /// The bots the owner named that can work now.
+    fn named_bots(&self, run: &DelegationRun) -> Result<Vec<String>, BotsError> {
+        let mut named = team_mentions(&run.config, &run.request);
+        if !named.is_empty() {
+            let team = self.teammates(run)?;
+            named.retain(|slug| team.iter().any(|mate| mate.slug == *slug));
+        }
+        Ok(named)
     }
 
     fn store_plan(
@@ -780,11 +809,6 @@ fn later(e: OrderError) -> BotsError {
     }
 }
 
-/// The owner answered the confirmation of a live task with "dry run instead".
-fn chose_dry_run(task: &TaskRecord) -> bool {
-    task.confirm_choice_label.as_deref() == Some(CONFIRM_OPT_DRY_RUN)
-}
-
 /// What to do about an item whose task has ended, or whose dependency did not finish.
 fn harvest(db: &StateDb, facts: &RunFacts, item: &DelegationItem) -> Option<Step> {
     if item.ask_owner.is_some() {
@@ -821,6 +845,10 @@ fn harvest(db: &StateDb, facts: &RunFacts, item: &DelegationItem) -> Option<Step
         own.unwrap_or_else(|| fallback.text(&facts.run).to_string())
     };
     Some(match outcome {
+        // The sample text of the test run is no result.
+        _ if code == code::DRY_RUN_CONFIRMED => {
+            Step::freeze(item, "cancelled", reason::DRY_RUN.text(&facts.run))
+        }
         AttemptOutcome::Ok => Step::Freeze {
             item: item.id,
             state: "done",
@@ -845,7 +873,14 @@ fn harvest(db: &StateDb, facts: &RunFacts, item: &DelegationItem) -> Option<Step
             };
             let counted: Vec<_> = facts.attempts.iter().filter(counts).collect();
             let own = counted.iter().filter(|a| a.item_id == item.id).count();
-            let again = code != code::NOT_ALLOWED
+            let may_help = match code {
+                code::NOT_ALLOWED | code::NO_FOLDER => false,
+                // For file changes there is often no other bot, and then the reason would be
+                // lost.
+                code::NOT_STARTED => task.execution_options.role != Some(AgentRole::Coding),
+                _ => true,
+            };
+            let again = may_help
                 && may_retry(
                     outcome,
                     false,
@@ -921,18 +956,20 @@ fn leftovers(facts: &RunFacts) -> team_text::Leftovers {
     }
 }
 
-/// The host was asked for a plan and gave none, so one bot did the whole request.
+/// The host was asked for a plan and gave none that could be used, so the whole request was
+/// done in one piece.
 fn had_no_plan(facts: &RunFacts) -> bool {
     let run = &facts.run;
-    let is_whole = matches!(
-        run.items.as_slice(),
-        [only] if only.prompt == run.request && only.state == "done"
-    );
+    let is_whole = run.items.iter().all(|i| i.prompt == run.request)
+        && run.items.iter().any(|i| i.state == "done");
     let plans = facts.tasks_of(DelegationTaskKind::Plan);
     is_whole
         && plans.last().is_some_and(|task| {
             let reply = task.result_text.as_deref().unwrap_or("");
-            task.state != TaskState::Done || team_text::parse_plan(reply, &facts.cfg).is_err()
+            let plan = team_text::parse_plan(reply, &facts.cfg);
+            let is_used = matches!(plan, Ok(PlanReply::Items { items, .. })
+                if items.iter().all(|i| i.prompt == run.request));
+            task.state != TaskState::Done || !is_used
         })
 }
 
@@ -950,8 +987,14 @@ fn finish_items(facts: &RunFacts) -> Step {
         items if done == 0 => {
             if items.iter().all(|i| i.state == "cancelled") {
                 let at_work = Some(code::CANCELLED_AT_WORK);
+                let is_dry = |i: &DelegationItem| {
+                    let error = i.error.as_deref();
+                    error.is_some_and(|e| reason::DRY_RUN.is(e))
+                };
                 let why = if facts.attempts.iter().any(|a| a.code.as_deref() == at_work) {
                     reason::ALL_CANCELLED_AT_WORK
+                } else if items.iter().all(is_dry) {
+                    reason::DRY_RUN
                 } else {
                     reason::ALL_CANCELLED
                 };

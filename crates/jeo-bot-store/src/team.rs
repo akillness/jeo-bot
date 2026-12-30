@@ -137,6 +137,10 @@ trait LeasedConfig: Default + Serialize + DeserializeOwned {
     }
     fn stamp(&mut self) -> &mut String;
     fn audit_detail(&self) -> Value;
+    /// How trouble with the stored file is reported.
+    fn unusable(e: StoreError) -> StoreError {
+        e
+    }
 }
 
 impl LeasedConfig for TeamConfigFile {
@@ -171,6 +175,16 @@ impl LeasedConfig for TeamConfigFile {
             "approval": self.approval.as_str(),
             "group_count": self.pools.len(),
             "rule_count": self.rules.len(),
+        })
+    }
+
+    /// Shown far away from the team's own screens too, so it names the file.
+    fn unusable(e: StoreError) -> StoreError {
+        StoreError::TeamFile(match e {
+            StoreError::Json(e) => e.to_string(),
+            StoreError::Io(e) => e.to_string(),
+            StoreError::InvalidArg(why) => why,
+            e => e.to_string(),
         })
     }
 }
@@ -211,6 +225,10 @@ impl LeasedConfig for HostingConfigFile {
 }
 
 fn read_config<C: LeasedConfig>(path: &Path) -> Result<Option<C>, StoreError> {
+    parse_config(path).map_err(C::unusable)
+}
+
+fn parse_config<C: LeasedConfig>(path: &Path) -> Result<Option<C>, StoreError> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1780,8 +1798,16 @@ mod tests {
 
         // A damaged file is reported, and only an unconditional save replaces it.
         fs::write(t.home.team_config_path(), "{ not json").unwrap();
-        assert!(t.home.load_team_config().is_err());
-        assert!(t.home.save_team_config(&team(), Some("")).is_err());
+        let edited = t.home.update_team_config(|_| Ok(true));
+        for refused in [
+            t.home.load_team_config().map(|_| ()),
+            t.home.save_team_config(&team(), Some("")).map(|_| ()),
+            edited.map(|_| ()),
+        ] {
+            let why = refused.unwrap_err().to_string();
+            let why = why.strip_prefix("team.json cannot be used (").unwrap();
+            assert!(why.starts_with("key must be a string at line 1"), "{why}");
+        }
         t.home.save_team_config(&team(), None).unwrap();
         assert!(t.home.load_team_config().unwrap().is_some());
     }

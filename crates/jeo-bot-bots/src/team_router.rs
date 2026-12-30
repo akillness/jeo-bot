@@ -10,8 +10,8 @@ use crate::team_text::reason::{self, Reason};
 use crate::{BotOrchestrator, BotsError};
 use chrono::Utc;
 use jeo_bot_agent::worker_router::{
-    choose, finish_gate, jev_options, plan_gate, score, stricter_config, worker_health, Card,
-    GatePlan, JevUnit, RouteCtx, RoutePick, RouteTarget, Scored, Unit, WorkerNow, AUTO_LANE,
+    choose, finish_gate, jev_options, keep_shown, plan_gate, score, stricter_config, worker_health,
+    Card, GatePlan, JevUnit, RouteCtx, RoutePick, RouteTarget, Scored, Unit, WorkerNow, AUTO_LANE,
 };
 use jeo_bot_ai::ProviderKind;
 use jeo_bot_policy::extract_room_mentions;
@@ -104,10 +104,10 @@ impl TeamView {
     }
 }
 
-/// The enabled workers a text names, in order. Quotes and code do not count.
-fn team_mentions(cfg: &TeamConfigFile, text: &str) -> Vec<String> {
-    let enabled = cfg.workers.iter().filter(|w| w.enabled);
-    let slugs: Vec<String> = enabled.map(|w| w.slug.clone()).collect();
+/// The members of the team a text names, in order, also those that cannot work. Quotes and
+/// code do not count.
+pub(crate) fn team_mentions(cfg: &TeamConfigFile, text: &str) -> Vec<String> {
+    let slugs: Vec<String> = cfg.workers.iter().map(|w| w.slug.clone()).collect();
     extract_room_mentions(text, &slugs, None)
 }
 
@@ -483,7 +483,7 @@ impl BotOrchestrator {
     }
 
     /// Route every item of a fresh plan, in their order, asking JEV once for all of them. The
-    /// result is what the run card shows; `route_team_item` decides again before each attempt.
+    /// result is what the run card shows; `route_team_item` has the last word at each start.
     /// Store each reason with `set_item_route`: it carries JEV's answer for later attempts.
     pub fn route_team_plan(&self, run: &DelegationRun) -> Result<Vec<RoutePick>, BotsError> {
         let view = self.run_view(run)?;
@@ -533,8 +533,10 @@ impl BotOrchestrator {
     }
 
     /// Choose the bot for the next attempt at an item, with today's team, health and rights.
-    /// Bots that were tried before are out, until the owner says "try again". JEV is not
-    /// asked; its answer from planning counts for the bots that are left.
+    /// The first attempt goes to the bot of the plan, which the owner has seen and maybe
+    /// approved, if that is possible. Bots that were tried before are out, until the owner
+    /// says "try again". JEV is not asked; its answer from planning counts for the bots that
+    /// are left.
     pub fn route_team_item(
         &self,
         run: &DelegationRun,
@@ -551,7 +553,11 @@ impl BotOrchestrator {
             .collect();
         let ctx = view.ctx(run_jev_mode(&view, run), &tried);
         let job = ItemJob::new(&view, run, item);
-        Ok(job.choose(&view.ctx_of_item(&ctx, &job.unit)))
+        let ctx = view.ctx_of_item(&ctx, &job.unit);
+        let shown = item.worker_slug.as_deref().zip(item.route.as_ref());
+        let shown = shown.filter(|_| item.attempt == 0);
+        let kept = shown.and_then(|(slug, why)| keep_shown(&ctx, &job.unit, slug, why));
+        Ok(kept.unwrap_or_else(|| job.choose(&ctx)))
     }
 
     /// The team a run works with: its own settings or today's, whichever is stricter.
@@ -559,6 +565,12 @@ impl BotOrchestrator {
         let mut cfg = stricter_config(&run.config, &self.team_config()?);
         cfg.host_slug = Some(run.host_slug.clone());
         self.team_view(cfg, run.dry_run)
+    }
+
+    /// How the bots of the team are now, seen from the request of a run.
+    pub(crate) fn bots_now(&self, run: &DelegationRun) -> Result<RouteReason, BotsError> {
+        let gate = self.run_team_gate(&self.run_view(run)?, &run.request, JevUse::Never)?;
+        Ok(gate.route)
     }
 
     /// Run a labelled set (`TEAM_ROUTE_SETS`, or a file in the same format) through the gate

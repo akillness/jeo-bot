@@ -811,8 +811,12 @@ fn a_mention_ends_a_rest_but_not_a_block() {
     let got = Case::new(&strict, &now, &[]).pick(&named("tok", None));
     assert_eq!(
         (name(&got), &got.reason.flags[..]),
-        ("nobody", &["nobody".to_string()][..])
+        (
+            "nobody",
+            &["rerouted".to_string(), "nobody".to_string()][..]
+        )
     );
+    assert_eq!(got.reason.detail, "@tok: bot is paused");
 }
 
 #[test]
@@ -954,6 +958,122 @@ fn a_suggestion_is_worth_a_plain_match() {
     let got = go(&[("a", 0.5)], "ghost");
     assert_eq!(name(&got), "a");
     assert_eq!(got.reason.flags, ["unknown_suggestion"]);
+}
+
+#[test]
+fn a_suggestion_decides_a_near_tie_before_the_idle_time() {
+    let mut cfg = team(&["a", "b"]);
+    let unit = Unit {
+        suggested: Some("b".into()),
+        ..text("")
+    };
+    // `b` matches a word less, and one of them has worked last.
+    let scores = [("a", 0.67), ("b", 0.5)];
+    let used = |a: i64, b: i64| -> Now {
+        [("a", a), ("b", b)]
+            .map(|(slug, at)| (slug.into(), state(WorkerState::Ready, 0, None, Some(at))))
+            .into()
+    };
+    for now in [all_ready(&cfg), used(9, 1), used(1, 9)] {
+        let got = Case::new(&cfg, &now, &scores).pick(&unit);
+        assert_eq!(name(&got), "b");
+    }
+    // Work and the owner's priority still count more.
+    let mut busy = all_ready(&cfg);
+    busy.insert("b".into(), state(WorkerState::Ready, 1, None, None));
+    assert_eq!(name(&Case::new(&cfg, &busy, &scores).pick(&unit)), "a");
+    cfg.workers[0].priority = 9;
+    let now = all_ready(&cfg);
+    assert_eq!(name(&Case::new(&cfg, &now, &scores).pick(&unit)), "a");
+}
+
+#[test]
+fn an_item_stays_with_the_bot_the_owner_was_shown() {
+    let mut cfg = team(&["a", "b", "d"]);
+    cfg.workers[2].allow_coding = true;
+    let free = all_ready(&cfg);
+    let reason = RouteReason {
+        source: "skills".into(),
+        detail: "@b matches 'x'".into(),
+        ..RouteReason::default()
+    };
+    let stays = |cfg: &TeamConfigFile, now: &Now, unit: &Unit, shown: &str, why: &RouteReason| {
+        let case = Case::new(cfg, now, &[("a", 0.9)]);
+        let ctx = RouteCtx {
+            cfg,
+            now,
+            host_ready: true,
+            scores: &case.scores,
+            jev: None,
+            mode: Off,
+            tried: &[],
+        };
+        let got = keep_shown(&ctx, unit, shown, why)?;
+        assert_eq!(got.reason, *why, "the card says why");
+        Some((name(&got).to_string(), got.coding))
+    };
+    let is = |slug: &str, coding: bool| Some((slug.to_string(), coding));
+    let job = text("x");
+    assert_eq!(stays(&cfg, &free, &job, "b", &reason), is("b", false));
+    assert_eq!(stays(&cfg, &free, &job, "jeo", &reason), is("host", false));
+    // Busy, resting or switched off: somebody else may take it.
+    for not_free in [
+        WorkerState::Busy,
+        WorkerState::Resting,
+        WorkerState::Cooling,
+        WorkerState::Blocked,
+    ] {
+        let mut now = free.clone();
+        now.insert("b".into(), state(not_free, 1, None, None));
+        assert_eq!(stays(&cfg, &now, &job, "b", &reason), None, "{not_free:?}");
+    }
+    assert_eq!(stays(&cfg, &free, &job, "ghost", &reason), None);
+
+    // File changes stay with a bot that may make them, as long as that holds.
+    let code = Unit {
+        wants_coding: Some(true),
+        ..text("x")
+    };
+    assert_eq!(stays(&cfg, &free, &code, "d", &reason), is("d", true));
+    assert_eq!(stays(&cfg, &free, &code, "b", &reason), None);
+    assert_eq!(stays(&cfg, &free, &code, "jeo", &reason), None);
+    let mut now = free.clone();
+    now.insert("d".into(), state(WorkerState::Ready, 0, None, None));
+    assert_eq!(stays(&cfg, &now, &code, "d", &reason), None, "text only");
+    let mut in_text = reason.clone();
+    in_text.flags = vec![FLAG_CODING_AS_TEXT.into()];
+    assert_eq!(stays(&cfg, &now, &code, "b", &in_text), is("b", false));
+    assert_eq!(stays(&cfg, &free, &code, "b", &in_text), None);
+
+    // Whoever shares by load or in turns decides at the start.
+    for (routing, kept) in [
+        (TeamRouting::Auto, true),
+        (TeamRouting::HostPick, true),
+        (TeamRouting::LeastBusy, false),
+        (TeamRouting::RoundRobin, false),
+    ] {
+        cfg.routing = routing;
+        let got = stays(&cfg, &free, &job, "b", &reason);
+        assert_eq!(got.is_some(), kept, "{routing:?}");
+    }
+    cfg.routing = TeamRouting::Auto;
+    // The host was shown because nobody could take it, and may not step in any more.
+    cfg.fallback_to_host = false;
+    assert_eq!(stays(&cfg, &free, &job, "jeo", &reason), None);
+    // Under a rule only the bots of the rule may do the part.
+    let mut ruled = rules_team();
+    let now = all_ready(&ruled);
+    let contract = text("contract");
+    let got = stays(&ruled, &now, &contract, "dalkak", &reason);
+    assert_eq!(got, None);
+    let got = stays(&ruled, &now, &contract, "tok", &reason);
+    assert_eq!(got, is("tok", false));
+    // A group still shares its work when the rule names the team or one of its bots after it.
+    for then in ["team", "@kkom"] {
+        ruled.rules[0].send_to = vec!["reviewers".into(), then.into()];
+        let got = stays(&ruled, &now, &contract, "kkom", &reason);
+        assert_eq!(got, None, "then {then}");
+    }
 }
 
 #[test]
@@ -1422,6 +1542,36 @@ fn the_gate_when_bots_cannot_work() {
         g.say("이거 요약해줘", &[], None),
         "direct nobody_matches host"
     );
+    let two = &["memo", "tok"];
+    assert_eq!(g.say("이거 요약", two, None), "team mention -");
+    block(&mut g, "tok");
+    // The host answers in any case, and the route names every bot that is out and why.
+    for host_steps_in in [true, false] {
+        g.cfg.fallback_to_host = host_steps_in;
+        for (named, detail) in [
+            (&["memo"][..], "@memo: bot is paused, so @jeo answers"),
+            (
+                &two[..],
+                "@memo: bot is paused, @tok: bot is paused, so @jeo answers",
+            ),
+            (
+                &[],
+                "the best match @memo cannot take it now (bot is paused), so @jeo answers",
+            ),
+        ] {
+            let (_, d) = g.decide("이거 요약", named, None);
+            assert_eq!(d.shape, RequestShape::Direct);
+            let route = d.route.unwrap();
+            assert_eq!(route.source, "fallback_host");
+            assert_eq!(route.detail, detail);
+            let rerouted: &[&str] = if named.is_empty() { &[] } else { &["rerouted"] };
+            assert_eq!(route.flags, rerouted);
+        }
+        let route = g.decide("비밀스러운 부탁 하나 들어줄래", &[], None).1.route;
+        let detail = route.unwrap().detail;
+        assert_eq!(detail, "no worker matches, so @jeo answers");
+    }
+    g.cfg.fallback_to_host = true;
     for w in g.cfg.workers.clone() {
         block(&mut g, &w.slug);
     }

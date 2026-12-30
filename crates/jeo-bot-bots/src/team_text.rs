@@ -5,15 +5,17 @@
 //! nothing in it can name a bot outside the team, a right, a workspace or a mode.
 
 use crate::chat_history::cut;
-use crate::team_router::named_by_owner;
+use crate::team_router::{named_by_owner, team_mentions};
 use crate::team_trouble::plain_error;
 use jeo_bot_agent::worker_router::{list_items, FLAG_CODING_AS_TEXT};
 use jeo_bot_ai::{parse_first_json_object, CLI_LIMIT, CLI_LOGIN};
-use jeo_bot_policy::{escape_prompt_fence, escape_xml_attr, strip_ansi_bidi_and_controls};
+use jeo_bot_policy::{
+    escape_prompt_fence, escape_xml_attr, extract_room_mentions, strip_ansi_bidi_and_controls,
+};
 use jeo_bot_store::{NewDelegationItem, DELEGATION_TEXT_MAX_CHARS};
 use jeo_bot_types::{
     Acceptance, AttemptOutcome, DelegationAttempt, DelegationItem, DelegationRun, RequestLang,
-    RequestShape, TeamConfigFile, MAX_OPEN_TEAM_RUNS, MAX_TEAM_SKILL_CHARS,
+    RequestShape, RouteReason, TeamConfigFile, MAX_OPEN_TEAM_RUNS, MAX_TEAM_SKILL_CHARS,
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -44,6 +46,10 @@ pub(crate) mod code {
     pub(crate) const NO_TIME: &str = "no_time";
     pub(crate) const NOT_ALLOWED: &str = "not_allowed";
     pub(crate) const NOT_ON_TEAM: &str = "not_on_team";
+    /// The folder a bot was to change files in cannot be used.
+    pub(crate) const NO_FOLDER: &str = "no_folder";
+    /// A bot was refused before any model or agent was asked, for example without a sign-in.
+    pub(crate) const NOT_STARTED: &str = "not_started";
     /// The owner chose "Run read-only / dry-run instead" on the confirmation card.
     pub(crate) const DRY_RUN_CONFIRMED: &str = "dry_run_confirmed";
     /// Coding work was cancelled after it had started.
@@ -91,12 +97,14 @@ pub(crate) mod reason {
         NO_TIME: "the time for this run was used up", "이 작업에 정해진 시간이 다 되었습니다";
         NOBODY: "no bot could take it", "맡을 수 있는 봇이 없었습니다";
         NO_AI: "no AI is connected; connect one with `jbs login` or in the Web UI under Providers & JEV",
-            "연결된 AI가 없습니다. `jbs login`이나 웹 화면의 Providers & JEV에서 연결해 주세요";
+            "연결된 AI가 없습니다. `jbs login`이나 웹 화면의 '프로바이더 · JEV'에서 연결해 주세요";
         NOT_ROUTED: "the router does not use the connected AI; choose it with `jbs provider select <name>` or in the Web UI under Providers & JEV",
-            "라우터가 연결된 AI를 쓰지 않습니다. `jbs provider select <이름>`이나 웹 화면의 Providers & JEV에서 골라 주세요";
+            "라우터가 연결된 AI를 쓰지 않습니다. `jbs provider select <이름>`이나 웹 화면의 '프로바이더 · JEV'에서 골라 주세요";
         UNKNOWN: "outcome unknown; files may have changed",
             "어떻게 끝났는지 알 수 없습니다. 파일이 바뀌었을 수 있습니다";
         NOT_STARTED: "could not be started: ", "시작하지 못했습니다: ";
+        NO_FOLDER: "nothing was changed, because this project folder cannot be used: ",
+            "프로젝트 폴더를 쓸 수 없어 아무것도 바꾸지 않았습니다: ";
         CANCELLED: "cancelled", "취소했습니다";
         NOT_RECORDED: "its attempt was not recorded", "실행 기록이 남아 있지 않습니다";
         ECHO: "the answer only repeated the task", "답이 맡긴 내용을 되풀이하기만 했습니다";
@@ -106,6 +114,7 @@ pub(crate) mod reason {
         PLAN_CANCELLED: "the planning step was cancelled", "계획 단계가 취소되었습니다";
         PLAN_WAS_DRY: "you chose a dry run for the planning step, so nothing was planned",
             "계획 단계에서 시험 실행을 고르셔서 계획을 세우지 않았습니다";
+        DRY_RUN: "not done, because you chose a dry run", "시험 실행을 고르셔서 하지 않았습니다";
         ALL_CANCELLED: "every part was cancelled", "모든 작업이 취소되었습니다";
         ALL_CANCELLED_AT_WORK:
             "every part was cancelled; a coding task was running, so files may have changed",
@@ -126,13 +135,45 @@ pub(crate) struct Teammate {
 /// What the host decided to do with a request.
 #[derive(Debug, PartialEq)]
 pub(crate) enum PlanReply {
-    /// The answer, or a question to the owner. Either ends the run.
-    Text(String),
+    /// The host's own answer, which ends the run.
+    Answer(String),
+    /// A question to the owner, which ends the run too.
+    Question(String),
     Items {
         items: Vec<NewDelegationItem>,
         /// Ordinals whose suggested bot is not on the team.
         strangers: BTreeSet<u32>,
     },
+}
+
+impl PlanReply {
+    /// The bots the owner `named` do the work, so the host may neither answer itself nor give
+    /// everything to others. `gets_all`: one bot was named, and every item goes to it anyway.
+    pub(crate) fn for_named(self, named: &[String], gets_all: bool) -> Result<Self, String> {
+        let is_named = |slug: &String| named.contains(slug);
+        let passes_over = match &self {
+            _ if named.is_empty() => false,
+            Self::Answer(_) => true,
+            Self::Question(_) => false,
+            Self::Items { items, .. } => {
+                let mut wanted = items.iter().filter_map(|i| i.suggested_worker.as_ref());
+                !gets_all && !wanted.any(is_named)
+            }
+        };
+        if passes_over {
+            let bots = at_names(named);
+            return Err(format!(
+                "the owner named {bots}, so the mode must be \"delegate\" with items for {bots}"
+            ));
+        }
+        Ok(self)
+    }
+}
+
+/// `@nubi, @kkom`
+fn at_names(slugs: &[String]) -> String {
+    let names: Vec<String> = slugs.iter().map(|s| format!("@{s}")).collect();
+    names.join(", ")
 }
 
 fn one_line(text: &str) -> String {
@@ -154,11 +195,12 @@ fn fenced(tag: &str, attrs: &str, text: &str) -> String {
     format!("<{tag}{attrs}>\n{text}\n</{tag}>")
 }
 
-/// The planner's prompt (design 5.2). `problem` says why the previous reply was unusable.
+/// The planner's prompt (design 5.2). `named` are the bots of the `team` that the owner named.
+/// `problem` says why the previous reply was unusable.
 pub(crate) fn plan_prompt(
     request: &str,
     cfg: &TeamConfigFile,
-    team: &[Teammate],
+    (team, named): (&[Teammate], &[String]),
     context: &str,
     problem: Option<&str>,
 ) -> String {
@@ -182,6 +224,13 @@ pub(crate) fn plan_prompt(
         parts.push(format!(
             "Teammates (suggest one by slug, or leave it out):\n{}",
             lines.join("\n")
+        ));
+    }
+    if !named.is_empty() {
+        parts.push(format!(
+            "The owner asked for {} by name. Every teammate named must do some of the work, however small it is: \
+             do not use \"direct\", and give each of them at least one item, with its slug in \"suggested_worker\".",
+            at_names(named)
         ));
     }
     if !cfg.host_instructions.trim().is_empty() {
@@ -239,12 +288,12 @@ pub(crate) fn parse_plan(reply: &str, cfg: &TeamConfigFile) -> Result<PlanReply,
         if text.is_empty() {
             Err(format!("\"{key}\" is missing"))
         } else {
-            Ok(PlanReply::Text(text))
+            Ok(text)
         }
     };
     match plan.get("mode").and_then(Value::as_str) {
-        Some("direct") => return text_of("answer"),
-        Some("ask") => return text_of("question"),
+        Some("direct") => return text_of("answer").map(PlanReply::Answer),
+        Some("ask") => return text_of("question").map(PlanReply::Question),
         Some("delegate") => {}
         _ => return Err("\"mode\" must be direct, ask or delegate".to_string()),
     }
@@ -352,24 +401,40 @@ fn parse_item(
     Ok((item, one_line(&objective), stranger))
 }
 
-/// The whole request as one piece of work, word for word. It never changes files.
-pub(crate) fn whole_request(request: &str) -> Vec<NewDelegationItem> {
-    vec![plain_item(request)]
+/// The whole request as one piece of work, word for word, or as one for every bot that the
+/// owner `named`. It never changes files.
+pub(crate) fn whole_request(request: &str, named: &[String]) -> Vec<NewDelegationItem> {
+    if named.is_empty() {
+        return vec![plain_item(request)];
+    }
+    let for_bot = |slug: &String| NewDelegationItem {
+        suggested_worker: Some(slug.clone()),
+        ..plain_item(request)
+    };
+    named.iter().map(for_bot).collect()
 }
 
-/// Plan without a model: one item per list line. Lines beyond the limit go into the last
-/// item, so nothing the owner asked for is lost.
-pub(crate) fn plan_by_rules(request: &str, max_items: u8) -> Vec<NewDelegationItem> {
+/// Plan without a model: one item per list line, for the bot of `named` that the line names.
+/// Lines beyond the limit go into the last item, so nothing the owner asked for is lost.
+pub(crate) fn plan_by_rules(
+    request: &str,
+    named: &[String],
+    max_items: u8,
+) -> Vec<NewDelegationItem> {
     let max = usize::from(max_items.max(1));
     let mut lines = list_items(request);
     if lines.len() < 2 {
-        return whole_request(request);
+        return whole_request(request, named);
     }
     if lines.len() > max {
         let rest = lines.split_off(max - 1).join("\n");
         lines.push(rest);
     }
-    lines.iter().map(|line| plain_item(line)).collect()
+    let for_line = |line: &String| NewDelegationItem {
+        suggested_worker: extract_room_mentions(line, named, None).into_iter().next(),
+        ..plain_item(line)
+    };
+    lines.iter().map(for_line).collect()
 }
 
 fn plain_item(text: &str) -> NewDelegationItem {
@@ -402,7 +467,8 @@ pub(crate) fn brief(run: &DelegationRun, item: &DelegationItem, context: &str) -
     let others: Vec<String> = run
         .items
         .iter()
-        .filter(|i| i.id != item.id)
+        // Several bots may have been given the same whole request.
+        .filter(|i| i.id != item.id && i.prompt != item.prompt)
         .map(|i| format!("\"{}\"", quoted_line(&i.title)))
         .collect();
     if others.is_empty() {
@@ -576,10 +642,17 @@ pub(crate) fn could_not_go_on(run: &DelegationRun, why: &str) -> String {
     }
 }
 
-/// Why one bot did everything, although the team was asked.
+/// Why nothing was divided, although the team was asked.
 pub(crate) fn no_plan(run: &DelegationRun) -> String {
     let host = &run.host_slug;
+    let several = run.items.len() > 1;
     match lang(run) {
+        RequestLang::Ko if several => format!(
+            "@{host} 봇이 일을 나누는 계획을 세우지 못해, 지정하신 봇마다 요청 전체를 맡겼습니다. 파일은 바꾸지 않았습니다."
+        ),
+        RequestLang::Other if several => format!(
+            "@{host} could not plan this request, so each bot you named got all of it. They did not change files."
+        ),
         RequestLang::Ko => format!(
             "@{host} 봇이 일을 나누는 계획을 세우지 못해, 요청 전체를 봇 하나에게 맡겼습니다. 파일은 바꾸지 않았습니다."
         ),
@@ -634,16 +707,24 @@ impl ChatNotice<'_> {
         )
     }
 
-    /// The bot the owner named cannot work. `detail` is the route's own explanation, which
-    /// starts with that bot's name.
-    pub(crate) fn mentioned_bot_is_out(&self, detail: &str) -> String {
-        let named = detail.split(':').next().unwrap_or(detail);
+    /// None of the bots the owner named can work. `route` knows why.
+    pub(crate) fn named_bots_are_out(&self, named: &[String], route: &RouteReason) -> String {
+        let why = |slug: &String| in_korean(reason_of(route, slug).unwrap_or_default()).to_string();
+        let why: Vec<String> = match named {
+            [one] => vec![why(one)],
+            several => several
+                .iter()
+                .map(|s| format!("@{s}: {}", why(s)))
+                .collect(),
+        };
         self.say(
             format!(
-                "{named} 봇이 지금 일할 수 없어서 @{} 봇이 답합니다.",
+                "{} 봇이 지금 일할 수 없어서({}) @{} 봇이 답합니다.",
+                at_names(named),
+                why.join(", "),
                 self.host
             ),
-            format!("{detail}."),
+            format!("{}.", route.detail),
         )
     }
 
@@ -659,6 +740,45 @@ impl ChatNotice<'_> {
                 self.host
             ),
         )
+    }
+}
+
+/// What keeps a bot from working, by the router. A bot that had its try could work.
+fn reason_of<'a>(route: &'a RouteReason, slug: &str) -> Option<&'a str> {
+    let found = route.candidates.iter().find(|c| c.slug == slug)?;
+    (!found.eligible && found.reason != "already tried").then_some(found.reason.as_str())
+}
+
+/// The error of an item that no bot could take. `route` knows why the bot the owner named for
+/// it is out.
+pub(crate) fn nobody(run: &DelegationRun, item: &DelegationItem, route: &RouteReason) -> String {
+    let text = reason::NOBODY.text(run);
+    let named = named_by_owner(run, item);
+    let out = named.and_then(|slug| Some((reason_of(route, &slug)?, slug)));
+    match (out, lang(run)) {
+        (Some((why, slug)), RequestLang::Ko) => format!("{text}(@{slug}: {})", in_korean(why)),
+        (Some((why, slug)), RequestLang::Other) => format!("{text} (@{slug}: {why})"),
+        (None, _) => text.to_string(),
+    }
+}
+
+/// Reasons of the router in the words of the Korean page.
+fn in_korean(reason: &str) -> &str {
+    match reason {
+        "bot no longer exists" => "없어진 봇",
+        "switched off in the team" => "팀에서 꺼짐",
+        "bot is paused" => "일시정지됨",
+        "resting after bad results" => "쉬는 중",
+        "its login had trouble, waiting a little" => "로그인 문제로 잠시 쉼",
+        "may not change files" => "파일을 바꿀 수 없음",
+        "unknown provider" => "모르는 모델",
+        "its app is not installed" => "앱이 설치되지 않음",
+        "sign-in needed" => "로그인 필요",
+        "API key missing" => "API 키 없음",
+        "its settings cannot be read" => "설정을 읽을 수 없음",
+        "no AI is connected" => "연결된 AI 없음",
+        "the router does not use the connected AI" => "라우터가 연결된 AI를 쓰지 않음",
+        other => other,
     }
 }
 
@@ -710,7 +830,7 @@ impl Leftovers {
 }
 
 /// Collect what the owner must know, from outcome codes and never from model text. Order:
-/// failed, skipped, unknown; then answered in text, dry run, not checked.
+/// failed, skipped, unknown; then answered in text, not checked.
 pub(crate) fn leftovers(run: &DelegationRun, attempts: &[DelegationAttempt]) -> Leftovers {
     let ko = lang(run) == RequestLang::Ko;
     let mut unfinished: Vec<(u8, String)> = Vec::new();
@@ -733,6 +853,8 @@ pub(crate) fn leftovers(run: &DelegationRun, attempts: &[DelegationAttempt]) -> 
             format!("{}: {why}", headline(run, item, &tried, false)),
         ));
     }
+    let routes = run.items.iter().filter_map(|i| i.route.as_ref());
+    notes.extend(passed_over(run, &routes.collect::<Vec<_>>(), ko).map(|text| (0, text)));
     let sorted = |mut lines: Vec<(u8, String)>| {
         lines.sort_by_key(|(rank, _)| *rank);
         lines.into_iter().map(|(_, text)| text).collect()
@@ -742,6 +864,43 @@ pub(crate) fn leftovers(run: &DelegationRun, attempts: &[DelegationAttempt]) -> 
         notes: sorted(notes),
         lang_ko: ko,
     }
+}
+
+/// The same for a run without items, because the host answered itself. `now` knows how the
+/// bots are.
+pub(crate) fn leftovers_of_direct(run: &DelegationRun, now: &RouteReason) -> Leftovers {
+    let ko = lang(run) == RequestLang::Ko;
+    Leftovers {
+        notes: passed_over(run, &[now], ko).collect(),
+        lang_ko: ko,
+        ..Leftovers::default()
+    }
+}
+
+/// The bots the owner named that no item was for. One of the `routes` may say why.
+fn passed_over<'a>(
+    run: &'a DelegationRun,
+    routes: &'a [&RouteReason],
+    ko: bool,
+) -> impl Iterator<Item = String> + 'a {
+    let mut named = team_mentions(&run.config, &run.request);
+    named.retain(|slug| {
+        let has_it = |i: &DelegationItem| {
+            i.worker_slug.as_ref() == Some(slug) || named_by_owner(run, i).as_ref() == Some(slug)
+        };
+        !run.items.iter().any(has_it)
+    });
+    named.into_iter().map(move |slug| {
+        let why = routes.iter().find_map(|r| reason_of(r, &slug));
+        match (ko, why) {
+            (true, Some(why)) => {
+                format!("@{slug} 봇은 맡은 일이 없습니다({}).", in_korean(why))
+            }
+            (true, None) => format!("@{slug} 봇은 맡은 일이 없습니다."),
+            (false, Some(why)) => format!("@{slug} got no part of the work ({why})."),
+            (false, None) => format!("@{slug} got no part of the work."),
+        }
+    })
 }
 
 /// `Compare prices (@nubi, @jeo)`: the title and who worked on it.
@@ -810,12 +969,16 @@ fn missing(
             "cancelled by you while it was at work. Files may have changed; check the workspace.",
             "작업 중에 취소하셨습니다. 파일이 바뀌었을 수 있으니 작업 폴더를 확인해 주세요.",
         )
+    } else if code == code::DRY_RUN_CONFIRMED {
+        sentence(reason::DRY_RUN)
     } else if item.state == "cancelled" {
         pick("cancelled by you.", "취소하셨습니다.")
     } else if reason::NO_AI.is(error) {
         sentence(reason::NO_AI)
     } else if reason::NOT_ROUTED.is(error) {
         sentence(reason::NOT_ROUTED)
+    } else if code == code::NO_FOLDER || reason::NOBODY.begins(error) {
+        format!("{}.", one_line(error))
     } else if reason::NOT_STARTED.begins(error) {
         pick(
             "it could not be started. The task list of this run shows the reason.",
@@ -847,6 +1010,10 @@ fn failure_text(code: &str, ko: bool) -> String {
         code::NOT_ALLOWED => (
             "it is no longer allowed to change files.",
             "더 이상 파일을 바꿀 수 없게 되어 있습니다.",
+        ),
+        code::NOT_STARTED => (
+            "it could not start, so nothing was changed. Check its sign-in and its settings, then ask once more.",
+            "시작하지 못해 아무것도 바꾸지 않았습니다. 로그인과 설정을 확인한 뒤 한 번 더 요청해 주세요.",
         ),
         code::NOT_ON_TEAM | "bot_paused" | "bot_missing" | "bot_removed" => (
             "the bot is not available any more.",
@@ -910,10 +1077,15 @@ fn note(
     if let Some(named) = named_by_owner(run, item) {
         let worker = worker_of(run, item);
         if named != worker {
+            let why = item.route.as_ref().and_then(|r| reason_of(r, &named));
+            let (en, kor) = match why {
+                Some(why) => (format!(" ({why})"), format!("({})", in_korean(why))),
+                None => (String::new(), String::new()),
+            };
             return pick(
                 0,
-                &format!("@{named} could not do it, so @{worker} did."),
-                &format!("@{named} 봇이 할 수 없어서 @{worker} 봇이 했습니다."),
+                &format!("@{named} could not do it{en}, so @{worker} did."),
+                &format!("@{named} 봇이 할 수 없어서{kor} @{worker} 봇이 했습니다."),
             );
         }
     }
@@ -924,13 +1096,6 @@ fn note(
             0,
             "answered in text, because no bot may change files.",
             "파일을 바꿀 수 있는 봇이 없어 글로만 답했습니다.",
-        );
-    }
-    if last.is_some_and(|a| a.code.as_deref() == Some(code::DRY_RUN_CONFIRMED)) {
-        return pick(
-            1,
-            "you chose a dry run, so nothing was changed.",
-            "시험 실행을 고르셔서 바뀐 것은 없습니다.",
         );
     }
     if item.acceptance == Some(Acceptance::DoesNotHold) {

@@ -2,7 +2,7 @@
 //! route preview, the owner's answers and corrections, and the routing report.
 
 use crate::chat_history::linked_context;
-use crate::team_router::JevUse;
+use crate::team_router::{team_mentions, JevUse};
 use crate::team_text::ChatNotice;
 use crate::{BotOrchestrator, BotsError, StartRunParams, SubmitTaskOptions, TaskExecutor};
 use jeo_bot_agent::worker_router::{is_calibrated_tier, FLAG_REROUTED, JEV_NONE};
@@ -166,15 +166,16 @@ impl BotOrchestrator {
     ) -> Result<TeamTry, BotsError> {
         let alone = Ok(TeamTry::HostAnswers(None));
         let text = chat.prompt.trim();
-        // Broken team settings only matter to the team's own chat, but which bot that is
-        // cannot be told then, so such a message goes to its bot without a word.
-        let Ok(cfg) = self.team_config() else {
-            return alone;
-        };
-        let team_chat = cfg.enabled && cfg.auto_delegate && cfg.is_host(&chat.bot_slug);
+        // Which bot leads the team cannot be told from broken settings, so every bot says that
+        // they are broken.
+        let cfg = self.team_config();
+        let team_chat = cfg.as_ref().map_or(true, |cfg| {
+            cfg.enabled && cfg.auto_delegate && cfg.is_host(&chat.bot_slug)
+        });
         if text.is_empty() || !team_chat || !self.is_plain_chat(chat)? {
             return alone;
         }
+        let cfg = cfg?;
         let dry_run = chat.opts.ask.dry_run || executor.is_some_and(TaskExecutor::is_dry_run);
         let gate = self.team_gate(text, dry_run)?;
         let notice = ChatNotice {
@@ -187,7 +188,7 @@ impl BotOrchestrator {
                 .as_ref()
                 .filter(|r| gate.source == "mention" && r.flags.iter().any(|f| f == FLAG_REROUTED));
             return Ok(TeamTry::HostAnswers(match out {
-                Some(route) => Some(notice.mentioned_bot_is_out(&route.detail)),
+                Some(route) => Some(notice.named_bots_are_out(&team_mentions(&cfg, text), route)),
                 None if gate.source == "limit" => {
                     let waiting = self.home.open_db()?.list_delegations_waiting_for_owner()?;
                     Some(notice.too_many_runs(&waiting))

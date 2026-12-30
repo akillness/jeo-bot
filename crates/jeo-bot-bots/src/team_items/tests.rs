@@ -74,6 +74,7 @@ fn coding_that_went_wrong_is_uncertain_once_it_was_started() {
     // These stop the task before an agent starts.
     assert!(!uncertain(task("failed", coding), Some(code::NOT_ALLOWED)));
     assert!(!uncertain(task("failed", coding), Some("bot_paused")));
+    assert!(!uncertain(task("failed", coding), Some(code::NOT_STARTED)));
     for code in ["not_installed", "not_authenticated"] {
         let got = judge(&task("failed", coding), OBJECTIVE, Some(code));
         assert_eq!(got.outcome, AttemptOutcome::Unavailable, "{code}");
@@ -101,15 +102,25 @@ fn a_cancelled_task_names_who_ended_it() {
 }
 
 #[test]
-fn a_dry_run_answer_is_ok_and_marked() {
-    let done = task("done", |t| {
-        coding(t);
-        t.result_text = Some("[dry-run] would do it".into());
-        t.confirm_choice_label = Some(CONFIRM_OPT_DRY_RUN.into());
-    });
-    let got = judge(&done, OBJECTIVE, None);
-    assert_eq!(got.outcome, AttemptOutcome::Ok);
-    assert_eq!(got.code.as_deref(), Some(code::DRY_RUN_CONFIRMED));
+fn a_dry_run_answer_is_the_owners_no() {
+    let dry = |state: &str, change: fn(&mut TaskRecord)| {
+        let chosen = task(state, |t| {
+            change(t);
+            t.result_text = Some("[dry-run] would do it".into());
+            t.confirm_choice_label = Some(CONFIRM_OPT_DRY_RUN.into());
+        });
+        let got = judge(&chosen, OBJECTIVE, Some("not_authenticated"));
+        (got.outcome, got.code, got.cool_secs)
+    };
+    let no = Some(code::DRY_RUN_CONFIRMED.to_string());
+    let no = (AttemptOutcome::Owner, no, None);
+    for change in [coding, |_: &mut TaskRecord| {}] {
+        assert_eq!(dry("done", change), no);
+        assert_eq!(dry("failed", change), no, "nobody tries it again");
+    }
+    // In a run that is a test from the start, sample text is what counts.
+    let test_run = dry("done", |t| t.dry_run = true);
+    assert_eq!(test_run, (AttemptOutcome::Ok, None, None));
 }
 
 #[test]
