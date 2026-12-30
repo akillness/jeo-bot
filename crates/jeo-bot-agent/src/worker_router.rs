@@ -7,7 +7,7 @@
 mod words;
 
 pub use words::{
-    bots_by_part, content_words, drop_negated, is_small_talk, list_items, request_lang, score,
+    bots_by_part, drop_negated, has_content_words, is_small_talk, list_items, request_lang, score,
     Card, Scored, GATE, NEAR_TIE,
 };
 
@@ -190,6 +190,15 @@ impl JevUnit {
 
     fn p(&self, slug: &str) -> f64 {
         self.who.get(slug).copied().unwrap_or(0.0)
+    }
+
+    /// For a bot. One that is called "none" was never offered.
+    fn p_of_bot(&self, slug: &str) -> f64 {
+        if slug == JEV_NONE {
+            0.0
+        } else {
+            self.p(slug)
+        }
     }
 }
 
@@ -485,7 +494,7 @@ pub fn jev_options(ctx: &RouteCtx<'_>, unit: &Unit) -> Vec<String> {
         ctx.mode,
         JevRuntimeMode::Shadow | JevRuntimeMode::Advisory | JevRuntimeMode::Enforce
     );
-    if !active || unit.mention.is_some() || content_words(&unit.text) < MIN_CONTENT_WORDS {
+    if !active || unit.mention.is_some() || !has_content_words(&unit.text, MIN_CONTENT_WORDS) {
         return Vec::new();
     }
     let coding = ctx.runs_as_coding(unit);
@@ -605,7 +614,7 @@ impl<'a> Vote<'_, 'a> {
     }
 
     fn value_with(&self, slug: &str, jev: Option<&JevUnit>) -> f64 {
-        self.value(slug) + jev.map_or(0.0, |j| JEV_WEIGHT * j.p(slug))
+        self.value(slug) + jev.map_or(0.0, |j| JEV_WEIGHT * j.p_of_bot(slug))
     }
 
     /// The first member that is nearly as good as the best one, if that one is good enough.
@@ -644,8 +653,9 @@ impl<'a> Vote<'_, 'a> {
             };
             return (baseline, sure(baseline, None), Some(evidence));
         };
-        let named = self.members.iter().copied().find(|m| *m == view.top);
         let nobody = view.top == JEV_NONE;
+        let named = self.members.iter().copied();
+        let named = named.filter(|_| !nobody).find(|m| *m == view.top);
         let (chosen, confidence) = match view.weight {
             JevWeight::Nothing => (baseline, sure(baseline, None)),
             JevWeight::Points => {
@@ -965,12 +975,9 @@ pub fn finish_gate(ctx: &RouteCtx<'_>, plan: &GatePlan, parts: Option<f64>) -> G
         return decision;
     }
     let rule = ctx.rule(&plan.unit);
-    let pick = choose_from(
-        &ctx,
-        &plan.unit,
-        rule,
-        rule.is_some_and(|r| !r.when.is_catch_all()),
-    );
+    // The default rule picks the group once there is work. By itself it makes none.
+    let is_work = plan.source != "nobody_matches";
+    let pick = choose_from(&ctx, &plan.unit, rule, is_work);
     let by_jev = dropped || jev_changed(&pick.reason);
     if by_jev {
         decision.source = "jev".to_string();
@@ -1039,9 +1046,16 @@ pub fn stricter_config(run: &TeamConfigFile, today: &TeamConfigFile) -> TeamConf
     out.max_parallel = out.max_parallel.min(today.max_parallel);
     out.max_retries = out.max_retries.min(today.max_retries);
     out.item_timeout_secs = out.item_timeout_secs.min(today.item_timeout_secs);
-    out.use_jev &= today.use_jev;
-    if today.effective_jev_mode() == JevRuntimeMode::Off {
-        out.use_jev = false;
+    let influence = |mode| match mode {
+        JevRuntimeMode::Off => 0,
+        JevRuntimeMode::Shadow => 1,
+        JevRuntimeMode::Advisory => 2,
+        JevRuntimeMode::Enforce => 3,
+    };
+    let jev_today = today.effective_jev_mode();
+    if influence(jev_today) < influence(run.effective_jev_mode()) {
+        out.use_jev = jev_today != JevRuntimeMode::Off;
+        out.jev_mode = jev_today;
     }
     if today.approval == TeamApproval::EveryItem {
         out.approval = TeamApproval::EveryItem;

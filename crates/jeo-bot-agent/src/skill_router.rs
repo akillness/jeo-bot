@@ -66,7 +66,7 @@ const APPROVAL_WORDS: &[&str] = &[
     "부탁해요",
 ];
 
-const STOPWORDS: &[&str] = &[
+pub(crate) const STOPWORDS: &[&str] = &[
     "the",
     "and",
     "for",
@@ -346,7 +346,10 @@ fn strip_ko_suffix_once(token: &str) -> &str {
         "만",
         "랑",
     ];
-    for suffix in SUFFIXES {
+    // Most endings differ in their last syllable, which is quick to compare.
+    let last = token.as_bytes().last_chunk::<3>();
+    let same_end = |suffix: &&&str| suffix.as_bytes().last_chunk::<3>() == last;
+    for suffix in SUFFIXES.iter().filter(same_end) {
         if let Some(stem) = token.strip_suffix(suffix) {
             if stem.chars().count() >= 2 {
                 return stem;
@@ -357,6 +360,10 @@ fn strip_ko_suffix_once(token: &str) -> &str {
 }
 
 pub fn strip_ko_suffix(token: &str) -> &str {
+    // An ending has at least one Korean character and leaves at least two others.
+    if token.is_ascii() || token.chars().nth(2).is_none() {
+        return token;
+    }
     let mut cur = token;
     for _ in 0..2 {
         let next = strip_ko_suffix_once(cur);
