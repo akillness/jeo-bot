@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
 mod auth;
+mod bot_profile;
 mod evolve;
 mod provider;
+mod team;
 mod tui;
 
 use jeo_bot_bots::{
@@ -445,6 +447,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "schedule" => handle_schedule(&orch, rest),
         "memory" => handle_memory(&orch, rest),
         "mcp" => handle_mcp(&orch, rest),
+        "team" => team::handle_team(&orch, rest),
         "evolve" => evolve::handle_evolve(&orch, rest),
         "orch" => handle_orch(&home, rest),
         "ui" => {
@@ -3396,11 +3399,14 @@ fn handle_bot_create(orch: &BotOrchestrator, rest: &[String]) -> Result<(), Stri
             "--orca-account",
             "--thinking",
             "--tools",
+            "--skills",
             "--skills-dir",
+            "--avatar",
+            "--soul-file",
         ],
     )?;
     let positional = first_positional(rest)
-        .ok_or_else(|| "usage: jbs create <slug|name> [--name <display>] [--slug <s>] [--agent <agy|claude|codex|jeo>] [--role chat|coding] [--workspace <dir>] [--coding-workspace <dir>] [--access readonly|worktree-write|full] [--template <id>] [--json]".to_string())?;
+        .ok_or_else(|| "usage: jbs create <slug|name> [--name <display>] [--slug <s>] [--agent <agy|claude|codex|jeo>] [--role chat|coding] [--workspace <dir>] [--coding-workspace <dir>] [--access readonly|worktree-write|full] [--template <id>] [--avatar <id>] [--soul-file <path>] [--json]".to_string())?;
     let explicit_name = flag_value(rest, "--name");
     let explicit_slug = flag_value(rest, "--slug");
     let (name, slug) = match (explicit_name, explicit_slug) {
@@ -3431,12 +3437,18 @@ fn handle_bot_create(orch: &BotOrchestrator, rest: &[String]) -> Result<(), Stri
     let thinking = flag_value(rest, "--thinking")
         .map(|s| ThinkingLevel::from_str(&s))
         .transpose()?;
-    let tools_allow = flag_value(rest, "--tools").map(|s| {
-        s.split(',')
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .collect()
-    });
+    let list = |flag: &str| {
+        flag_value(rest, flag).map(|s| {
+            s.split(',')
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect()
+        })
+    };
+    let tools_allow = list("--tools");
+    let skills_allow = list("--skills");
+    let avatar = bot_profile::avatar(rest)?;
+    let soul = bot_profile::soul(rest)?;
     let skills_dirs_vec = flag_values(rest, "--skills-dir");
     let skills_dirs = if skills_dirs_vec.is_empty() {
         None
@@ -3444,7 +3456,7 @@ fn handle_bot_create(orch: &BotOrchestrator, rest: &[String]) -> Result<(), Stri
         Some(skills_dirs_vec)
     };
     let allow_mcp_in_readonly = has_flag(rest, "--allow-mcp");
-    let bot = orch
+    let mut bot = orch
         .create_bot(CreateBotParams {
             name,
             slug,
@@ -3460,13 +3472,22 @@ fn handle_bot_create(orch: &BotOrchestrator, rest: &[String]) -> Result<(), Stri
             coding_workspace,
             thinking,
             template_id,
-            soul: None,
+            soul,
             tools_allow,
-            skills_allow: None,
+            skills_allow,
             skills_dirs,
             allow_mcp_in_readonly,
         })
         .map_err(|e| e.to_string())?;
+    if avatar.is_some() {
+        let picture = EditBotParams {
+            avatar: Some(avatar),
+            ..EditBotParams::default()
+        };
+        bot = orch
+            .edit_bot(&bot.slug, picture)
+            .map_err(|e| e.to_string())?;
+    }
     if has_flag(rest, "--json") {
         println!("{}", serde_json::to_string_pretty(&bot).unwrap());
     } else {
@@ -3536,10 +3557,13 @@ fn handle_bot_edit(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
             "--tools",
             "--skills",
             "--skills-dir",
+            "--avatar",
+            "--soul-file",
+            "--clear",
         ],
     )?;
     let slug = first_positional(rest).ok_or_else(|| {
-        "usage: jbs edit <slug> [--name <n>] [--access <mode>] [--coding-workspace <dir>] [--pause|--resume] [--model <m>]"
+        "usage: jbs edit <slug> [--name <n>] [--access <mode>] [--coding-workspace <dir>] [--pause|--resume] [--model <m>] [--avatar <id>] [--soul-file <path>] [--clear <avatar|tools|skills|skills-dirs|provider|agent|role>]"
             .to_string()
     })?;
     let paused = if has_flag(rest, "--pause") {
@@ -3609,10 +3633,7 @@ fn handle_bot_edit(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
                         Some(dirs)
                     }
                 },
-                clear_provider: false,
-                clear_agent: false,
-                clear_role: false,
-                ..Default::default()
+                ..bot_profile::edits(rest)?
             },
         )
         .map_err(|e| e.to_string())?;
@@ -3716,6 +3737,15 @@ fn is_value_flag(arg: &str) -> bool {
             | "--token"
             | "--rate-limit"
             | "--mock-reply"
+            | "--avatar"
+            | "--soul-file"
+            | "--clear"
+            | "--use-when"
+            | "--avoid-when"
+            | "--max-parallel"
+            | "--session"
+            | "--mode"
+            | "--file"
     )
 }
 
@@ -3847,13 +3877,16 @@ COMMANDS:
   router init|show|add|remove|test|status|reset-health Manage smart router routes & circuit-breaker health
   bot create|list|show|edit|rm [options]     Manage bot personas (alias for top-level create/list/show/edit/rm)
   create <slug|name> [--name <display>] [--agent <k>] [--role chat|coding] [--thinking <lvl>] [options] Create a bot persona (default: readonly)
+                                             [--avatar <id>] [--soul-file <path>] [--tools a,b] [--skills a,b] [--skills-dir <dir>]
   list [--json]                              List registered bots
   show <slug>                                Show bot config JSON
-  edit <slug> [--thinking <lvl>] [options]   Update bot config or pause/resume
+  edit <slug> [--thinking <lvl>] [options]   Update bot config or pause/resume; [--clear avatar,tools,skills,skills-dirs] goes back to the default
   rm <slug>                                  Remove a bot
   ask <bot> <prompt> [options]               Ask a bot (--provider mock|anthropic|claude-cli|openai|gemini|openrouter|ollama|llama-cpp|vllm|router)
                                              [--profile default|fast|coding|reasoning|cheap|local] [--model <m>] [--thinking auto|off|low|medium|high|max]
                                              [--skills-dir <dir>] [--claude-config-dir <dir>] [--timeout-secs <n>] [--dry-run] [--json]
+  team status|enable|disable|host|add|remove|templates|jev Bot team: one bot leads, the others do what they are good at (see `team help`)
+  team route|run|runs|show|why|approve|resolve|cancel|report|eval Try, run and check team work
   room create|list|post|history|stop         Multi-bot rooms with atomic WAL @mention handoffs
   channel add|list|show|remove|test|send|listen Discord & Slack channels (env-var-only secrets)
   schedule add|list|tick|remove              Cron / interval / once scheduler

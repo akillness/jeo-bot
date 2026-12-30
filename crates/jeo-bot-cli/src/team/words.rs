@@ -1,0 +1,320 @@
+//! Plain sentences and tables for `jbs team`. The sentences are fixed templates, the same as on
+//! the Team page of the Web UI; no model writes them.
+
+use crate::tui::render::sanitize_terminal_text;
+use jeo_bot_bots::BotOrchestrator;
+use jeo_bot_types::{
+    Acceptance, DelegationItem, DelegationRun, DelegationState, GateDecision, JevRouteEvidence,
+    JevRuntimeMode, RouteReason, TeamJevStatus, TeamWorkerOverview, WorkerScore, WorkerState,
+};
+use ratatui::text::Span;
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Bot names by slug. Bots are always shown by name.
+pub(super) struct Names(BTreeMap<String, String>);
+
+impl Names {
+    pub(super) fn load(orch: &BotOrchestrator) -> Self {
+        let bots = orch.list_bots().unwrap_or_default();
+        Self(bots.into_iter().map(|b| (b.slug, b.name)).collect())
+    }
+
+    /// `Ggamji (@ggamji)`, or `@slug` when the bot no longer exists.
+    pub(super) fn bot(&self, slug: &str) -> String {
+        let slug = one_line(slug);
+        match self.0.get(&slug) {
+            Some(name) => format!("{} (@{slug})", one_line(name)),
+            None => format!("@{slug}"),
+        }
+    }
+}
+
+/// Untrusted text on one line.
+pub(super) fn one_line(text: &str) -> String {
+    let clean = sanitize_terminal_text(text);
+    clean.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(super) fn short(text: &str, max_chars: usize) -> String {
+    let line = one_line(text);
+    if line.chars().count() <= max_chars {
+        return line;
+    }
+    let mut out: String = line.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Untrusted text of several lines, moved to the right.
+pub(super) fn indented(text: &str, by: usize) -> String {
+    let pad = " ".repeat(by);
+    let clean = sanitize_terminal_text(text.trim());
+    let lines = clean.lines().map(|l| match l.trim_end() {
+        "" => String::new(),
+        line => format!("{pad}{line}"),
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+pub(super) fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Columns as wide as the terminal shows them; Hangul takes two cells.
+pub(super) fn print_table(head: &[&str], rows: &[Vec<String>]) {
+    let width = |s: &str| Span::raw(s).width();
+    let mut widths: Vec<usize> = head.iter().map(|h| width(h)).collect();
+    for row in rows {
+        for (max, cell) in widths.iter_mut().zip(row) {
+            *max = (*max).max(width(cell));
+        }
+    }
+    let print = |cells: Vec<&str>| {
+        let mut line = String::new();
+        for (cell, max) in cells.iter().zip(&widths) {
+            line.push_str(cell);
+            line.push_str(&" ".repeat(max - width(cell) + 2));
+        }
+        println!("{}", line.trim_end());
+    };
+    print(head.to_vec());
+    for row in rows {
+        print(row.iter().map(String::as_str).collect());
+    }
+}
+
+fn percent(p: f64) -> String {
+    format!("{:.0}%", p * 100.0)
+}
+
+/// The words a pick was made for. The router ends its log line with them: matches 'a', 'b'.
+fn matched_words(detail: &str) -> Option<&str> {
+    let (_, words) = detail.split_once(" matches '")?;
+    words
+        .ends_with('\'')
+        .then(|| &detail[detail.len() - words.len() - 1..])
+}
+
+fn target(name: &str) -> String {
+    match name {
+        "host" => "the host".to_string(),
+        "team" => "the whole team".to_string(),
+        other => one_line(other),
+    }
+}
+
+/// Why `worker` was picked, in one or two sentences.
+pub(super) fn why(route: &RouteReason, worker: &str, host: &str) -> String {
+    let at = |slug: &str| format!("@{}", one_line(if slug == "host" { host } else { slug }));
+    let bot = at(worker);
+    let host_bot = at("host");
+    let source = route.source.as_str();
+    let to_host = source == "fallback_host";
+    let words = matched_words(&route.detail).map(one_line);
+    let mut out: Vec<String> = Vec::new();
+
+    if let Some(rule) = route.rule.as_deref().map(one_line) {
+        // The router keeps no target here; its log line tells whether the rule names the host.
+        out.push(if to_host && route.detail.starts_with("rule '") {
+            format!("Your rule '{rule}' sends this to the host.")
+        } else if to_host {
+            format!("No bot in your rule '{rule}' could take it, so the host {host_bot} does it.")
+        } else if let Some(pool) = &route.pool {
+            format!("Your rule '{rule}' sends this to {}.", target(pool))
+        } else if source == "rule" {
+            format!("Your rule '{rule}' sends this to {bot}.")
+        } else {
+            format!("Your rule '{rule}' applies.")
+        });
+    }
+    let changed = route.jev.as_ref().filter(|j| j.note == "changed_pick");
+    match (source, &words) {
+        // The rule is the whole reason.
+        ("rule", _) => {}
+        ("fallback_host", _) if route.rule.is_some() => {}
+        ("fallback_host", _) => out.push(match changed {
+            Some(jev) => format!(
+                "JEV was {} sure that no bot fits, so the host {host_bot} does it.",
+                percent(jev.p)
+            ),
+            None => format!("No team bot could take it, so the host {host_bot} does it."),
+        }),
+        ("mention", _) => out.push(format!("You asked for {bot}.")),
+        ("skills", Some(words)) => out.push(format!("Picked {bot}: matches {words}.")),
+        ("skills", None) => out.push(format!("Picked {bot}: its words fit best.")),
+        ("profile", Some(words)) => {
+            out.push(format!("Picked {bot}: its description matches {words}."));
+        }
+        ("profile", None) => out.push(format!("Picked {bot}: its description fits.")),
+        ("plan", _) => out.push(format!("Picked {bot}: the host suggested it.")),
+        ("host_pick", _) => out.push(format!("Picked {bot}: the host chose it.")),
+        ("least_busy", _) => out.push(format!("{bot} was the least busy.")),
+        ("round_robin", _) => out.push(format!("It was {bot}'s turn.")),
+        ("least_bad", _) => out.push(format!(
+            "Every bot that fits is resting. {bot} is back first."
+        )),
+        ("jev", _) => {
+            let p = route.jev.as_ref().map_or(route.confidence, |j| j.p);
+            out.push(format!("Picked {bot}: JEV was {} sure.", percent(p)));
+            match route.baseline.as_deref() {
+                Some("host") => out.push("Word rules found nobody.".to_string()),
+                Some(other) if other != worker => {
+                    out.push(format!("Word rules would have picked {}.", at(other)));
+                }
+                _ => {}
+            }
+        }
+        _ => out.push(format!("Picked {bot}.")),
+    }
+    if source != "jev" {
+        out.extend(route.jev.as_ref().and_then(|jev| jev_part(jev, &at)));
+    }
+    out.extend(route.flags.iter().filter_map(|f| flag(f)).map(String::from));
+    out.join(" ")
+}
+
+fn jev_part(jev: &JevRouteEvidence, at: &dyn Fn(&str) -> String) -> Option<String> {
+    let p = percent(jev.p);
+    let pick = jev.pick.as_deref().filter(|p| *p != "none").map(at);
+    Some(match (jev.note.as_str(), pick) {
+        ("agreed", _) => format!("JEV agreed ({p})."),
+        ("outvoted", Some(pick)) => format!("JEV preferred {pick} ({p}), which was not enough."),
+        ("outvoted", None) => format!("JEV found that nobody fits ({p}), which was not enough."),
+        ("unsure", _) => "JEV was not sure.".to_string(),
+        ("not_available", Some(pick)) => {
+            format!("JEV preferred {pick}, but it cannot take work now.")
+        }
+        ("watched", Some(pick)) => format!("JEV only watched. It would have picked {pick}."),
+        ("unavailable", _) => "JEV did not answer, so word rules decided.".to_string(),
+        _ => return None,
+    })
+}
+
+fn flag(flag: &str) -> Option<&'static str> {
+    Some(match flag {
+        "rerouted" => "Another bot was tried or named first.",
+        "coding_as_text" => "It may not change files, so it answers in text.",
+        "panic" => "Too many bots are resting, so rests were ignored.",
+        "unknown_suggestion" => "The host named a bot that is not on the team.",
+        "nobody" => "No bot may take it right now.",
+        _ => return None,
+    })
+}
+
+/// Why the host answers itself, passes the request on or plans team work.
+pub(super) fn gate(gate: &GateDecision) -> String {
+    let why = match gate.source.as_str() {
+        "explicit" => "You started the team yourself.",
+        "mention" => "You named a bot.",
+        "small_talk" => "Small talk stays with the host.",
+        "list" => "Every line of your list becomes one part.",
+        "several_jobs" => "There is more than one job in it.",
+        "one_job" => "It is one job.",
+        "rule" => "One of your rules fits.",
+        "nobody_matches" => "No bot on the team fits, so the host does it.",
+        "jev" => "JEV found one job only.",
+        "may_change_files" => "Files may have to change, so the host plans it first.",
+        "limit" => "Too many runs are open, so the host answers alone.",
+        _ => "",
+    };
+    match gate.parts {
+        Some(p) => format!(
+            "{why} JEV: {} sure that these are several jobs.",
+            percent(p)
+        ),
+        None => why.to_string(),
+    }
+    .trim()
+    .to_string()
+}
+
+/// How well the words of a bot fit one request.
+pub(super) fn fit(c: &WorkerScore) -> String {
+    if c.score > 0.0 {
+        percent(c.score)
+    } else {
+        "-".to_string()
+    }
+}
+
+pub(super) fn jev_mode(mode: JevRuntimeMode) -> &'static str {
+    match mode {
+        JevRuntimeMode::Off => "off",
+        JevRuntimeMode::Shadow => "watch",
+        JevRuntimeMode::Advisory => "assist",
+        JevRuntimeMode::Enforce => "strict",
+    }
+}
+
+pub(super) fn jev_status(jev: &TeamJevStatus) -> String {
+    let mut out = match (jev.mode, jev.effective) {
+        (_, JevRuntimeMode::Off) => return "off, word rules are used".to_string(),
+        (JevRuntimeMode::Enforce, JevRuntimeMode::Advisory) => {
+            "strict (works like assist until this JEV model is calibrated)".to_string()
+        }
+        (mode, _) => jev_mode(mode).to_string(),
+    };
+    out.push_str(match jev.reachable {
+        None => ", not asked yet",
+        Some(true) => ", working",
+        Some(false) => ", not reachable, so word rules are used",
+    });
+    if let (Some(true), Some(ms)) = (jev.reachable, jev.latency_ms) {
+        out.push_str(&format!(", {ms} ms"));
+    }
+    out
+}
+
+/// What a member can do right now.
+pub(super) fn member_status(seen: &TeamWorkerOverview) -> String {
+    let left = seen.health.as_ref().and_then(|h| {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        let secs = h.until? - i64::try_from(now.as_secs()).ok()?;
+        (secs > 0).then(|| match secs {
+            0..=90 => format!(", {secs} s left"),
+            _ => format!(", {} min left", secs.div_euclid(60) + 1),
+        })
+    });
+    let resting = seen.health.as_ref().is_some_and(|h| {
+        matches!(h.state, WorkerState::Resting | WorkerState::Cooling) && !seen.eligible
+    });
+    match left {
+        Some(left) if resting => format!("{}{left}", one_line(&seen.reason)),
+        _ => one_line(&seen.reason),
+    }
+}
+
+pub(super) fn run_state(run: &DelegationRun) -> &'static str {
+    let asks = |i: &DelegationItem| i.state == "needs_confirm" || i.state == "needs_owner";
+    match run.state {
+        DelegationState::Running if run.items.iter().any(asks) => "waiting for you",
+        DelegationState::Planning => "planning",
+        DelegationState::AwaitingApproval => "waiting for you",
+        DelegationState::Running => "working",
+        DelegationState::Synthesizing => "writing the answer",
+        DelegationState::Done if run.partial => "partly done",
+        DelegationState::Done => "done",
+        DelegationState::Failed => "not finished",
+        DelegationState::Cancelled => "cancelled",
+    }
+}
+
+pub(super) fn item_state(state: &str) -> &str {
+    match state {
+        "queued" => "in line",
+        "running" => "working",
+        "needs_confirm" => "needs your OK",
+        "needs_owner" => "needs your answer",
+        "failed" => "not finished",
+        other => other,
+    }
+}
+
+pub(super) fn checks(acceptance: Acceptance) -> &'static str {
+    match acceptance {
+        Acceptance::Holds => "passed",
+        Acceptance::DoesNotHold => "not passed",
+        Acceptance::Unverified => "not checked",
+    }
+}
