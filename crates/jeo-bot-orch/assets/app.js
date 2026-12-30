@@ -3407,6 +3407,13 @@
     }
   }
 
+  /* A room without a session. */
+  function openRoomInChat(roomId) {
+    state.selectedSessionId = null;
+    setActiveView("chat");
+    loadRoomDetail(roomId);
+  }
+
   function openSessionInChat(sessionId) {
     const sess = getSessionById(sessionId);
     if (!sess) return;
@@ -4715,13 +4722,8 @@
       openBtn.addEventListener("click", (function (room) {
         return function () {
           const matching = state.sessions.find(function (s) { return s.kind === "room" && String(s.room_id) === String(room.id); });
-          if (matching) {
-            openSessionInChat(matching.id);
-          } else {
-            state.selectedSessionId = null;
-            setActiveView("chat");
-            loadRoomDetail(room.id);
-          }
+          if (matching) openSessionInChat(matching.id);
+          else openRoomInChat(room.id);
         };
       })(rm));
       acts.appendChild(openBtn);
@@ -5141,7 +5143,8 @@
     if (document.activeElement === dom.chatSessionSelect) return;
     const activeList = state.sessions.filter(function (s) { return s.status !== "archived"; });
     if (activeSess && activeList.indexOf(activeSess) < 0) activeList.unshift(activeSess);
-    const sig = state.lang + "|" + safeStr(state.selectedSessionId) + "|" + activeList.map(function (s) {
+    const room = !activeSess && state.activeRoomDetail ? state.activeRoomDetail.room : null;
+    const sig = state.lang + "|" + safeStr(state.selectedSessionId) + "|" + JSON.stringify(room && [room.id, room.name]) + "|" + activeList.map(function (s) {
       return safeStr(s.id) + "\x1e" + safeStr(s.kind) + "\x1e" + safeStr(s.status) + "\x1e" + safeStr(s.title);
     }).join("\x1f");
     if (state.sessionsBarSig === sig && dom.chatSessionSelect.options.length > 0) return;
@@ -5150,6 +5153,11 @@
     const noneOpt = el("option", "", t("chatNoSessionOpt"));
     noneOpt.value = "";
     dom.chatSessionSelect.appendChild(noneOpt);
+    if (room) {
+      const roomOpt = el("option", "", "[" + kindLabel("room") + "] " + safeStr(room.name));
+      roomOpt.value = "room:" + room.id;
+      dom.chatSessionSelect.appendChild(roomOpt);
+    }
     for (let i = 0; i < activeList.length; i += 1) {
       const s = activeList[i];
       const tag = s.status === "archived" ? t("filterArchived") : kindLabel(s.kind);
@@ -5158,7 +5166,7 @@
       if (String(state.selectedSessionId) === String(s.id)) opt.selected = true;
       dom.chatSessionSelect.appendChild(opt);
     }
-    dom.chatSessionSelect.value = state.selectedSessionId ? String(state.selectedSessionId) : "";
+    dom.chatSessionSelect.value = state.selectedSessionId ? String(state.selectedSessionId) : (room ? "room:" + room.id : "");
     state.sessionsBarSig = sig;
   }
 
@@ -11567,6 +11575,8 @@
         syncSelectors();
         syncCodingWorkspaceDefault();
         renderThread(true);
+      } else if (val.indexOf("room:") === 0) {
+        openRoomInChat(val.slice(5));
       } else {
         openSessionInChat(val);
       }

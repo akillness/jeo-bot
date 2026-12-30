@@ -755,6 +755,55 @@ test("names for screen readers and tooltips follow the language of the page", ()
   assert.ok(Object.values(nodes).every((n) => !HANGUL.test(n.getAttribute("aria-label") ?? "")));
 });
 
+test("an open room has its own entry in the list of the chat", () => {
+  const select = new FakeNode("select");
+  Object.defineProperty(select, "options", { get: () => select.children });
+  const dom = { chatSessionSelect: select, chatSessionKindPill: new FakeNode("span") };
+  const session = { id: 4, kind: "direct", status: "open", title: "notes" };
+  const state = { lang: "en", sessions: [session], selectedSessionId: null, activeRoomDetail: null };
+  const { page, texts } = pageParts([...BASICS, "renderChatSessionBar", "kindLabel", "getActiveSession"], {
+    state, dom, getSessionById: (id) => state.sessions.find((s) => String(s.id) === String(id)) ?? null
+  });
+  const shown = () => { page.renderChatSessionBar(); return select.children.map((o) => o.value); };
+  assert.deepEqual(shown(), ["", "4"]);
+  assert.equal(select.value, "");
+
+  state.activeRoomDetail = { room: { id: "r1", name: "war-room" } };
+  assert.deepEqual(shown(), ["", "room:r1", "4"]);
+  assert.equal(select.value, "room:r1", "the direct thread is not chosen, so it can be chosen");
+  assert.equal(select.children[1].textContent, `[${texts.kindRoom}] war-room`);
+
+  state.activeRoomDetail = null;
+  assert.deepEqual(shown(), ["", "4"]);
+  assert.equal(select.value, "");
+  // The room of a session is that session.
+  state.activeRoomDetail = { room: { id: "r1", name: "war-room" } };
+  state.selectedSessionId = 4;
+  assert.deepEqual(shown(), ["", "4"]);
+  assert.equal(select.value, "4");
+});
+
+test("choosing the direct thread or the room in that list goes there", () => {
+  const source = asset("app.js");
+  const from = source.indexOf('dom.chatSessionSelect.addEventListener("change", ');
+  const handler = source.slice(from, source.indexOf("\n    });", from) + 8);
+  const calls = [];
+  const select = new FakeNode("select");
+  const state = { selectedSessionId: null, activeRoomDetail: { room: { id: "r1" } }, roomFetchSeq: 0 };
+  const { page } = pageParts(["leaveRoom", "openRoomInChat"], {
+    dom: { chatSessionSelect: select }, state, setActiveView: (view) => calls.push(view),
+    loadRoomDetail: (id) => calls.push(`room ${id}`), openSessionInChat: (id) => calls.push(`session ${id}`)
+  });
+  vm.runInContext(handler, page);
+  const choose = (value) => { select.value = value; select.listeners.change(); };
+  choose("");
+  assert.equal(state.activeRoomDetail, null);
+  assert.deepEqual(calls, []);
+  choose("room:r1");
+  choose("4");
+  assert.deepEqual(calls, ["chat", "room r1", "session 4"]);
+});
+
 test("the steps of a run count its parts and do not call that a check", () => {
   const run = {
     state: "done", request: "x", gate: null,
