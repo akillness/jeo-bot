@@ -64,10 +64,10 @@ use jeo_bot_mcp::{
     McpError, McpServerSummary, OpenOntologiesBridge,
 };
 use jeo_bot_policy::{
-    build_bot_child_env, can_session_transition, effective_due_timestamp, extract_room_mentions,
-    hash_normalized_output, is_mcp_allowed, is_minute_bucket_fresh, is_never_read_import_path,
-    is_quiet_reply, plan_tick_batch, redact_and_collapse_single_line, redact_secrets,
-    scan_risk_findings, should_deliver, slugify_bot_name, transition_after_failure,
+    build_bot_child_env, can_session_transition, clean_written_text, effective_due_timestamp,
+    extract_room_mentions, hash_normalized_output, is_mcp_allowed, is_minute_bucket_fresh,
+    is_never_read_import_path, is_quiet_reply, plan_tick_batch, redact_and_collapse_single_line,
+    redact_secrets, scan_risk_findings, should_deliver, slugify_bot_name, transition_after_failure,
     validate_env_var_name, CandidateJob, ChannelPolicyError, CronExpr, CuaSecurityContext,
     RiskFinding, CATCHUP_WINDOW_SECS, DEFAULT_CORE_MEMORY_BUDGET_CHARS,
     DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_RECALL_TOP_K, DEFAULT_SCHEDULER_MAX_CONCURRENT,
@@ -1850,6 +1850,7 @@ impl BotOrchestrator {
         opts: &AskOptions,
         event_key: Option<&str>,
     ) -> Result<RoomPostOutcome, BotsError> {
+        let text = &clean_written_text(text);
         let db = self.home.open_db()?;
         let room = db.get_room(room_id)?;
         let explicit_model = opts
@@ -2111,7 +2112,12 @@ impl BotOrchestrator {
                                                     },
                                                 };
                                                 self.complete_chat(&req)
-                                                    .map(|r| (r.text, r.router_trace))
+                                                    .map(|r| {
+                                                        (
+                                                            clean_written_text(&r.text),
+                                                            r.router_trace,
+                                                        )
+                                                    })
                                                     .map_err(|e| room_turn_error(e, opts.origin))
                                             }
                                         }

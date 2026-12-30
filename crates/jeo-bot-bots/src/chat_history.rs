@@ -3,6 +3,7 @@
 //! Without one, every message names the last task and the last run before it.
 
 use crate::{estimate_tokens, ChatMessage};
+use jeo_bot_policy::clean_written_text;
 use jeo_bot_store::StateDb;
 use jeo_bot_types::{DelegationRun, DelegationState, RoomMessage, TaskRecord, TaskState};
 use std::collections::BTreeSet;
@@ -83,7 +84,7 @@ impl Exchange {
     fn into_messages(self) -> [ChatMessage; 2] {
         let message = |role: &str, content: String| ChatMessage {
             role: role.to_string(),
-            content,
+            content: clean_written_text(&content),
         };
         let answer = self.answer.unwrap_or_else(|| self.missing.to_string());
         [message("user", self.request), message("assistant", answer)]

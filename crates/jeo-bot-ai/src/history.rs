@@ -1,7 +1,7 @@
 //! Conversation history for coding agents, which take one prompt instead of a message list.
 
 use crate::{build_claude_cli_stdin_prompt, ChatMessage, ChatRequest};
-use jeo_bot_policy::{redact_secrets, strip_ansi_bidi_and_controls};
+use jeo_bot_policy::{clean_written_text, redact_secrets};
 
 const MAX_HISTORY_MESSAGES: usize = 20;
 const MAX_HISTORY_CHARS: usize = 16_000;
@@ -18,7 +18,7 @@ pub fn prompt_with_history(history: &[ChatMessage], prompt: &str) -> String {
         if matches!(msg.role.as_str(), "system" | "developer") || msg.content.trim().is_empty() {
             continue;
         }
-        let clean = strip_ansi_bidi_and_controls(&redact_secrets(&msg.content).text);
+        let clean = redact_secrets(&clean_written_text(&msg.content)).text;
         let content = clip(clean.trim(), MAX_MESSAGE_CHARS);
         let len = content.chars().count();
         if len > left || turns.len() == MAX_HISTORY_MESSAGES {
@@ -95,6 +95,11 @@ mod tests {
             out.ends_with("</conversation-history>\n\napply it"),
             "{out}"
         );
+
+        // The owner reads these words in the chat, so the agent must not miss them.
+        let hidden = msg("assistant", "one \u{1b}]two\u{7} \u{202E}three");
+        let out = prompt_with_history(&[hidden], "go on");
+        assert!(out.contains("one ]two three"), "{out}");
 
         let long: Vec<ChatMessage> = (0..60)
             .map(|i| msg("user", format!("turn-{i} {}", "가".repeat(6_000))))

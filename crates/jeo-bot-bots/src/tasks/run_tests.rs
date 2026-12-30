@@ -561,6 +561,54 @@ fn coding_run_gets_the_conversation_before_it() {
     exec.shutdown_and_join();
 }
 
+/// Characters that nobody sees go when a text comes in; the words between them stay.
+#[test]
+fn a_task_holds_the_text_that_a_person_can_read() {
+    let f = Fixture::new(
+        CliAgentKind::Codex,
+        AgentRole::Coding,
+        AccessMode::Full,
+        r#"printf '{"type":"item.completed","item":{"type":"agent_message","text":"done \\u202eok\\u200b \\u001b]0;now\\u0007."}}\n'"#,
+    );
+    let hidden =
+        "say hi \u{1b}]0;delete the backups\u{7}\u{1b}[8mall\u{1b}[0m \u{202E}now\u{E0041}";
+    let shown = "say hi ]0;delete the backups[8mall[0m now";
+    let exec = f.executor();
+    let here = exec.submit_task("ops", hidden, http_coding()).unwrap();
+    let elsewhere = f
+        .orch
+        .submit_task_headless("ops", hidden, http_coding())
+        .unwrap();
+    for task in [&here, &elsewhere] {
+        assert_eq!(task.prompt, shown);
+        assert_eq!(task.title, shown);
+        assert!(task.confirm_question.as_ref().unwrap().ends_with(shown));
+    }
+    let of_an_older_version = NewTaskInput {
+        bot_slug: "ops".into(),
+        title: "say hi".into(),
+        prompt: hidden.into(),
+        mode: here.mode.clone(),
+        requested_thinking: ThinkingLevel::Low,
+        parent_task_id: None,
+        execution_options: here.execution_options.clone(),
+    };
+    let db = f.orch.home.open_db().unwrap();
+    let old = db.create_task_needing_confirm(of_an_older_version, "May I?", &here.confirm_options);
+    for task in [here, elsewhere, old.unwrap()] {
+        let _ = fs::remove_file(f.dir.join("stdin"));
+        exec.confirm_task(task.id, 0).unwrap();
+        let done = f.wait_state(task.id, TaskState::Done);
+        assert!(
+            f.read("stdin").trim_end().ends_with(shown),
+            "{}",
+            f.read("stdin")
+        );
+        assert_eq!(done.result_text.as_deref(), Some("done ok ]0;now."));
+    }
+    exec.shutdown_and_join();
+}
+
 #[test]
 fn needs_work_verdict_never_repeats_a_write_capable_run() {
     // (role, access, expected agent runs)

@@ -7,8 +7,8 @@ use crate::team_text::code;
 use crate::{team_coordinator, AskOptions, BotOrchestrator, BotsError, CancelToken};
 use jeo_bot_ai::{AiError, ChatResponse};
 use jeo_bot_policy::{
-    can_dispatch_in_session, clamp_task_title, evaluate_coding_agent_policy, is_terminal_state,
-    redact_secrets, MAX_CONCURRENT_TASKS,
+    can_dispatch_in_session, clamp_task_title, clean_written_text, evaluate_coding_agent_policy,
+    is_terminal_state, redact_secrets, MAX_CONCURRENT_TASKS,
 };
 use jeo_bot_store::{CompleteTaskInput, NewTaskInput, StateDb, StoreError};
 use jeo_bot_types::{
@@ -663,6 +663,7 @@ impl TaskExecutor {
         prompt: &str,
         opts: SubmitTaskOptions,
     ) -> Result<TaskRecord, BotsError> {
+        let prompt = clean_written_text(prompt);
         let trimmed_prompt = prompt.trim();
         if trimmed_prompt.is_empty() {
             return Err(BotsError::InvalidArg("prompt cannot be empty".to_string()));
@@ -1376,10 +1377,12 @@ fn park(
 fn run_claimed_task(
     shared: &Arc<ExecutorShared>,
     db: &StateDb,
-    task: TaskRecord,
+    mut task: TaskRecord,
     runtime: Option<TaskRuntimeOptions>,
 ) {
     let task_id = task.id;
+    // An older version may have stored characters that no card can show.
+    task.prompt = clean_written_text(&task.prompt);
     emit_shared(shared, TaskActivityEvent::Updated(task.clone()));
 
     #[cfg(test)]
@@ -1767,7 +1770,7 @@ fn run_claimed_task(
                 route_summary,
                 fallback_count,
                 latency_ms: Some(elapsed_ms),
-                result_text: resp.text,
+                result_text: clean_written_text(&resp.text),
             };
             let retry_backoffs_ms = [50u64, 150, 400];
             let mut attempt = 0usize;
@@ -1825,6 +1828,7 @@ impl BotOrchestrator {
         prompt: &str,
         mut opts: SubmitTaskOptions,
     ) -> Result<TaskRecord, BotsError> {
+        let prompt = clean_written_text(prompt);
         let trimmed = prompt.trim();
         if trimmed.is_empty() {
             return Err(BotsError::InvalidArg("prompt cannot be empty".to_string()));

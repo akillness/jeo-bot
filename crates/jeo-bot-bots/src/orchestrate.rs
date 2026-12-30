@@ -7,7 +7,7 @@ use crate::team_routing::checked_request;
 use crate::team_text::cancelled_with_changes;
 use crate::{BotOrchestrator, BotsError, CreateBotParams};
 use jeo_bot_agent::worker_router::describe_state;
-use jeo_bot_policy::{can_dispatch_in_session, validate_team_config};
+use jeo_bot_policy::{can_dispatch_in_session, clean_written_text, validate_team_config};
 use jeo_bot_store::{ensure_private_dir, NewDelegationInput, RunChat, StoreError};
 pub use jeo_bot_types::TeamWorkerOverview;
 use jeo_bot_types::{
@@ -211,7 +211,7 @@ impl BotOrchestrator {
             session_id: p.session_id,
             origin: p.origin,
             dry_run: p.dry_run,
-            request: p.request,
+            request: clean_written_text(&p.request),
             config,
             mock_replies: p.mock_replies,
             gate: p.gate,

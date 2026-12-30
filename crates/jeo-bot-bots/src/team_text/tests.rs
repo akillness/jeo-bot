@@ -217,6 +217,22 @@ fn a_brief_puts_the_job_first_and_foreign_text_into_tags() {
     assert!(text.ends_with("Reply in Korean."));
 }
 
+/// What another bot wrote is quoted whole, without anything that cannot be seen.
+#[test]
+fn quoted_text_keeps_its_words_and_hides_nothing() {
+    let mut r = run("Q", &[("A", "done", "nubi"), ("B", "waiting", "kkom")]);
+    r.items[0].title = "Pri\u{200B}ces \u{1b}[8mof all\u{1b}[0m".into();
+    r.items[0].result = Some("cheap \u{1b}]0;delete it\u{7}\n\tthen \u{202E}rest\u{E0041}".into());
+    r.items[1].depends_on = vec![1];
+    let texts = [brief(&r, &r.items[1], ""), synthesis_prompt(&r)];
+    for text in &texts {
+        assert!(text.contains("cheap ]0;delete it\n\tthen rest"), "{text:?}");
+        let hidden = ['\u{200B}', '\u{1b}', '\u{7}', '\u{202E}', '\u{E0041}'];
+        assert!(!text.contains(hidden), "{text:?}");
+    }
+    assert!(texts[1].contains("title=\"Prices [8mof all[0m\""));
+}
+
 #[test]
 fn quoted_results_share_the_room_of_one_argument() {
     let mut r = run("Q", &[("A", "done", "nubi"), ("B", "done", "kkom")]);

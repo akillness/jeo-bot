@@ -21,7 +21,8 @@ use crate::{
 };
 use chrono::Utc;
 use jeo_bot_policy::{
-    build_bot_child_env, redact_secrets, strip_ansi_bidi_and_controls, validate_agent_model_id,
+    build_bot_child_env, clean_written_text, redact_secrets, strip_ansi_bidi_and_controls,
+    validate_agent_model_id,
 };
 use jeo_bot_types::{
     AgentAuthStatus, AgentModelInfo, AgentRole, AuthSource, CliAgentKind, CodingExecutionPlan,
@@ -475,6 +476,12 @@ fn sanitize_output(raw: &str) -> String {
     redact_secrets(&stripped).text.trim().to_string()
 }
 
+/// The answer of a model out of a JSON reply: no word of it is lost.
+fn sanitize_answer(text: &str) -> String {
+    let clean = clean_written_text(text);
+    redact_secrets(&clean).text.trim().to_string()
+}
+
 fn sanitize_version(raw: &[u8]) -> Option<String> {
     String::from_utf8_lossy(raw)
         .lines()
@@ -819,7 +826,7 @@ fn parse_ndjson_cli_output(
         return Ok(ChatResponse {
             provider: provider_kind,
             model: model_opt.unwrap_or_else(|| fallback_model.to_string()),
-            text: sanitize_output(&text),
+            text: sanitize_answer(&text),
             dry_run: false,
             budget: None,
             router_trace: None,
@@ -2115,7 +2122,7 @@ impl CliAgentAdapter for CodexAdapter {
             });
         }
         let text = extract_codex_output_text(&stdout_s, file_text.as_deref())
-            .map(|t| sanitize_output(&t))
+            .map(|t| sanitize_answer(&t))
             .ok_or_else(|| AiError::BadResponse {
                 provider: "codex-cli",
                 message: "codex exec produced no assistant message".to_string(),
@@ -2220,7 +2227,7 @@ impl CliAgentAdapter for CodexAdapter {
             });
         }
         let text = extract_codex_output_text(&stdout_s, file_text.as_deref())
-            .map(|t| sanitize_output(&t))
+            .map(|t| sanitize_answer(&t))
             .ok_or_else(|| unparsed_exit_zero_err("codex-cli", &out.stderr))?;
         Ok(CliCodingOutput {
             model: model.unwrap_or_else(|| "codex-default".to_string()),
@@ -3438,7 +3445,7 @@ fn parse_generic_cli_output_inner(
             });
         }
         let text = extract_json_text_field(&val)
-            .map(|t| sanitize_output(&t))
+            .map(|t| sanitize_answer(&t))
             .ok_or_else(|| {
                 if is_coding {
                     unparsed_exit_zero_err(provider_label, &out.stderr)

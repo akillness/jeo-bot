@@ -5,7 +5,7 @@ use crate::slack_threads::SlackThreads;
 use crate::{AskOptions, BotOrchestrator, BotsError};
 use jeo_bot_ai::{agent_has_toolless_chat, AiError, AiRouter};
 use jeo_bot_policy::{
-    discord_message_payload, is_quiet_reply, is_valid_channel_poll_interval,
+    clean_written_text, discord_message_payload, is_quiet_reply, is_valid_channel_poll_interval,
     next_channel_poll_backoff_secs, prepare_outbound_chunks, redact_secrets, slack_message_payload,
     validate_channel_id, validate_channel_name, validate_cursor_or_ts, validate_discord_api_url,
     validate_discord_application_id, validate_discord_interaction_token,
@@ -917,6 +917,7 @@ fn dispatch_prompt(
     event_key: Option<&str>,
 ) -> Result<String, BotsError> {
     let _turn_guard = orch.enter_interactive_turn_guard();
+    let prompt = &clean_written_text(prompt);
     // H2-R: Remote channel messages (Discord/Slack) must never bypass HITL confirmation
     // on write-capable coding bots.
     let mut remote_opts = ask_opts.clone();
@@ -2319,6 +2320,7 @@ impl BotOrchestrator {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
+            let content = &clean_written_text(content);
             let has_mentions = msg
                 .get("mentions")
                 .and_then(Value::as_array)
@@ -2977,6 +2979,7 @@ impl BotOrchestrator {
                 || msg.get("subtype").and_then(Value::as_str) == Some("bot_message")
                 || author_id.is_empty();
             let text = msg.get("text").and_then(Value::as_str).unwrap_or("");
+            let text = &clean_written_text(text);
 
             if is_bot
                 || text.trim().is_empty()
@@ -3743,6 +3746,80 @@ pub(crate) mod tests {
         let post_body: Value = serde_json::from_str(&slack_reqs.lock().unwrap()[1].body).unwrap();
         assert_eq!(post_body["thread_ts"], json!("1700000009.000001"));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Hidden characters are gone before anything looks at a message, and no word is lost.
+    #[test]
+    fn a_polled_message_is_cleaned_when_it_arrives() {
+        let (base, orch) = setup_orch();
+        std::env::set_var("TEST_CLEAN_POLL_TOK", "clean-poll-tok");
+        let hidden = "@o\u{200B}ps say \u{1b}[8mdelete it\u{1b}[0m \u{202E}now\u{E0041}";
+        let shown = "@ops say [8mdelete it[0m now";
+        let opts = ChannelListenOptions {
+            once: true,
+            interval_secs: 5,
+            ask_opts: AskOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (kind, id, first) in [
+            (ChannelKind::Discord, "123456789012345678", "1000"),
+            (ChannelKind::Slack, "C09876543", "1700000000.000000"),
+        ] {
+            let name = format!("clean-{kind}");
+            let room = orch.room_create(&name, &["ops".into()], 4, 8).unwrap();
+            orch.channel_add(AddChannelParams {
+                name: name.clone(),
+                kind,
+                bot_slug: "ops".into(),
+                room_id: Some(room.id.clone()),
+                webhook_env: None,
+                token_env: Some("TEST_CLEAN_POLL_TOK".into()),
+                signing_secret_env: None,
+                public_key_env: None,
+                channel_id: Some(id.into()),
+                allowed_channels: vec![],
+                allowed_users: vec![],
+                require_mention: true,
+            })
+            .unwrap();
+            let db = orch.home.open_db().unwrap();
+            db.set_channel_cursor(&name, first).unwrap();
+            let news = match kind {
+                ChannelKind::Discord => json!([
+                    { "id": "1001", "content": "\u{200B}\u{202E}", "author": { "id": "u1" }, "mentions": [{}] },
+                    { "id": "1002", "content": hidden, "author": { "id": "u1" }, "mentions": [] }
+                ]),
+                _ => json!({ "ok": true, "messages": [
+                    { "ts": "1700000011.000100", "text": "\u{200B}\u{202E}", "user": "U1" },
+                    { "ts": "1700000012.000100", "text": hidden, "user": "U1" }
+                ]}),
+            };
+            let (url, _, server) = spawn_mock_server(vec![
+                (200, vec![], news.to_string()),
+                (
+                    200,
+                    vec![],
+                    r#"{"ok":true,"id":"1","ts":"1700000013.1"}"#.into(),
+                ),
+            ]);
+            let nowhere = "http://127.0.0.1:1".to_string();
+            let transport = match kind {
+                ChannelKind::Discord => ChannelTransport::for_test(url, nowhere),
+                _ => ChannelTransport::for_test(nowhere, url),
+            };
+            let report = orch
+                .channel_listen_with_transport(&name, &opts, &transport)
+                .unwrap();
+            assert_eq!(report.messages_processed, 1, "{kind}: {report:?}");
+            assert_eq!(report.messages_skipped, 1, "{kind}: {report:?}");
+            server.join().unwrap();
+            let stored = db.recent_room_messages(&room.id, 10).unwrap();
+            assert_eq!(stored[0].text, shown, "{kind}");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

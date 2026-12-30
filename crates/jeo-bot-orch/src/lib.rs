@@ -13,7 +13,7 @@ pub use ui::{
 
 use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator, BotsError, CancelToken};
 use jeo_bot_policy::{
-    constant_time_eq, is_quiet_reply, redact_secrets, run_policy_verification,
+    clean_written_text, constant_time_eq, is_quiet_reply, redact_secrets, run_policy_verification,
     validate_discord_application_id, validate_discord_interaction_token, verify_discord_signature,
     verify_slack_signature, MAX_CHANNEL_WEBHOOK_BODY_BYTES, MAX_PROXY_REQUEST_BODY_BYTES,
 };
@@ -2348,7 +2348,7 @@ fn handle_slack_events(
         );
     }
 
-    let text = event["text"].as_str().unwrap_or("");
+    let text = clean_written_text(event["text"].as_str().unwrap_or(""));
     let is_im = channel_type == "im";
     let mentioned = event_type == "app_mention"
         || is_im
@@ -2440,7 +2440,7 @@ fn handle_slack_events(
     let room_key = channel.room_id.as_deref().map(room_pool_key);
     let event_channel_bg = event_channel.to_string();
     let user_id_bg = user_id.to_string();
-    let text_bg = text.to_string();
+    let text_bg = text;
     let thread_ts_bg = event["thread_ts"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -2977,7 +2977,7 @@ fn extract_discord_command_prompt(cmd_name: &str, data: &Value) -> String {
     if let Some(opts) = data.get("options").and_then(Value::as_array) {
         for opt in opts {
             if let Some(v) = opt.get("value") {
-                if let Some(s) = v.as_str() {
+                if let Some(s) = v.as_str().map(clean_written_text) {
                     if !s.trim().is_empty() {
                         parts.push(s.trim().to_string());
                     }
@@ -3486,6 +3486,111 @@ mod tests {
         assert!(r10.starts_with("HTTP/1.1 501"));
 
         handle.join().unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The signature is over the bytes as they came; everything after it sees the clean text.
+    #[test]
+    fn a_signed_message_with_hidden_characters_is_checked_first_and_cleaned_then() {
+        use jeo_bot_bots::{AddChannelParams, CreateBotParams};
+        use jeo_bot_policy::compute_slack_signature;
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-orch-clean-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+        let bot = CreateBotParams {
+            name: "sbot".into(),
+            slug: Some("sbot".into()),
+            description: None,
+            access_mode: jeo_bot_types::AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        };
+        orch.create_bot(bot).unwrap();
+        let room = orch.room_create("clean", &["sbot".into()], 4, 8).unwrap();
+        let secret_env = "TEST_ORCH_SLACK_CLEAN_SECRET";
+        let secret = "slack-clean-secret-0123456789";
+        std::env::set_var(secret_env, secret);
+        orch.channel_add(AddChannelParams {
+            name: "slack-clean".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "sbot".into(),
+            room_id: Some(room.id.clone()),
+            webhook_env: None,
+            token_env: None,
+            signing_secret_env: Some(secret_env.into()),
+            public_key_env: None,
+            channel_id: Some("C111111".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: true,
+        })
+        .unwrap();
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some("0123456789abcdef0123456789abcdef".into()),
+            rate_limit_per_min: 100,
+            allow_non_loopback: false,
+            enable_ui: false,
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let server_home = home.clone();
+        let handle = thread::spawn(move || {
+            let _ = serve_with_listener(server_home, listener, token, 100, Some(1));
+        });
+        // The mention is only one once the character inside it is gone.
+        let text = "@s\u{200B}bot say \u{1b}[8mdelete it\u{1b}[0m \u{202E}now\u{E0041}";
+        let body = json!({
+            "type": "event_callback", "event_id": "EvClean",
+            "event": {"type": "message", "channel": "C111111", "user": "U1",
+                      "ts": "1700000001.000100", "text": text},
+        })
+        .to_string();
+        let ts = unix_now_secs().to_string();
+        let signature = compute_slack_signature(secret, &ts, body.as_bytes());
+        let reply = send_post_with_headers(
+            addr,
+            "/v1/channels/slack/events",
+            &[
+                ("X-Slack-Request-Timestamp", &ts),
+                ("X-Slack-Signature", &signature),
+            ],
+            &body,
+        );
+        assert!(reply.contains(r#""accepted":true"#), "{reply}");
+        handle.join().unwrap();
+        let stored = home.open_db().unwrap();
+        let stored = stored.recent_room_messages(&room.id, 10).unwrap();
+        assert_eq!(stored[0].text, "@sbot say [8mdelete it[0m now");
+
+        let options = json!({"options": [
+            {"name": "prompt", "value": "\u{202E}say \u{1b}[8mhi\u{1b}[0m"},
+            {"name": "more", "value": "\u{200B}"},
+        ]});
+        assert_eq!(
+            extract_discord_command_prompt("ask", &options),
+            "say [8mhi[0m"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 

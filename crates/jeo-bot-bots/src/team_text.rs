@@ -10,7 +10,7 @@ use crate::team_trouble::plain_error;
 use jeo_bot_agent::worker_router::{list_items, FLAG_CODING_AS_TEXT};
 use jeo_bot_ai::{parse_first_json_object, CLI_LIMIT, CLI_LOGIN};
 use jeo_bot_policy::{
-    escape_prompt_fence, escape_xml_attr, extract_room_mentions, strip_ansi_bidi_and_controls,
+    clean_written_text, escape_prompt_fence, escape_xml_attr, extract_room_mentions,
 };
 use jeo_bot_store::{NewDelegationItem, DELEGATION_TEXT_MAX_CHARS};
 use jeo_bot_types::{
@@ -177,12 +177,12 @@ fn at_names(slugs: &[String]) -> String {
 }
 
 fn one_line(text: &str) -> String {
-    let clean = strip_ansi_bidi_and_controls(text);
+    let clean = clean_written_text(text);
     clean.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn clean_block(text: &str) -> String {
-    strip_ansi_bidi_and_controls(text).trim().to_string()
+    clean_written_text(text).trim().to_string()
 }
 
 /// Model text on one line inside a prompt.
