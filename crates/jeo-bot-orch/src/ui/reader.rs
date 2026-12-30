@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::net::TcpStream;
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 /// The connection of one Web UI request, and whether its reader is shown folders.
 pub(crate) struct UiStream<'a> {
@@ -106,30 +107,73 @@ fn is_from_channel(card: &Value) -> bool {
     card["from_channel"] == Value::Bool(true)
 }
 
-/// The home folder of the account, the folder of JeoBts and all folders that bots were given, also
-/// under the names that they have without links.
+/// `text` for somebody who is not at this computer, for example for everybody in a channel.
+pub(crate) fn without_folders(home: &BotHome, text: &str) -> String {
+    scrub_ui_text_with_workspaces(text, &own_folders(home))
+}
+
+/// The folder of JeoBts and all folders that bots were given, also under the names that they have
+/// without links. `replace_folders` knows the home folder of the account by itself.
 fn own_folders(home: &BotHome) -> Vec<String> {
     let mut folders = vec![home.root.clone()];
-    let account = ["HOME", "USERPROFILE"]
-        .into_iter()
-        .filter_map(std::env::var_os);
-    folders.extend(account.map(PathBuf::from));
     for bot in home.list_bots().unwrap_or_default() {
         let given = [Some(bot.workspace), bot.coding_workspace].into_iter();
         let given = given.flatten().chain(bot.skills_dirs.unwrap_or_default());
         folders.extend(given.map(PathBuf::from));
     }
+    all_names(folders)
+}
+
+/// The home folder of the account, under all its names. Its last part is the account itself, so
+/// `replace_home` writes `~` for the whole of it.
+pub(super) fn account_homes() -> &'static [String] {
+    static HOMES: OnceLock<Vec<String>> = OnceLock::new();
+    HOMES.get_or_init(|| {
+        let homes = ["HOME", "USERPROFILE"]
+            .into_iter()
+            .filter_map(std::env::var_os);
+        all_names(homes.map(PathBuf::from).collect())
+    })
+}
+
+fn all_names(mut folders: Vec<PathBuf>) -> Vec<String> {
     let real: Vec<PathBuf> = folders.iter().flat_map(std::fs::canonicalize).collect();
     folders.extend(real);
     folders.retain(|f| f.is_absolute() && names_something(f));
-    folders
+    let mut names: Vec<String> = folders
         .iter()
         .map(|f| {
             f.to_string_lossy()
                 .trim_end_matches(['/', '\\'])
                 .to_string()
         })
-        .collect()
+        .collect();
+    names.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    names.dedup();
+    names
+}
+
+/// `~` for each of `homes`, longest first, but not for the start of a longer name:
+/// `/Users/mina` is no part of `/Users/minako`.
+pub(super) fn replace_home(raw: &str, homes: &[String]) -> String {
+    let mut out = raw.to_string();
+    for home in homes {
+        let mut from = 0;
+        while let Some(at) = out[from..].find(home.as_str()).map(|at| from + at) {
+            let mut after = out[at + home.len()..].chars();
+            let goes_on = match after.next() {
+                Some('.') => after.next().is_some_and(char::is_alphanumeric),
+                next => next.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-')),
+            };
+            if goes_on {
+                from = at + home.len();
+            } else {
+                out.replace_range(at..at + home.len(), "~");
+                from = at + 1;
+            }
+        }
+    }
+    out
 }
 
 /// `/` and `/srv` name nobody, and are part of many texts that are no paths.
@@ -171,6 +215,56 @@ mod tests {
             !own.contains("/opt/tools") && !own.contains("bob@"),
             "{own}"
         );
+    }
+
+    #[test]
+    fn the_home_folder_never_shows_the_name_of_the_account() {
+        let homes = ["/nfs/disk/mina", "/home/corp/mina"].map(String::from);
+        for (text, shown) in [
+            ("cannot open /home/corp/mina/a.txt", "cannot open ~/a.txt"),
+            ("in /nfs/disk/mina.", "in ~."),
+            (
+                "PATH=/x:/home/corp/mina:/nfs/disk/mina/bin",
+                "PATH=/x:~:~/bin",
+            ),
+            (r#"{"cwd":"/nfs/disk/mina"}"#, r#"{"cwd":"~"}"#),
+            (
+                "/nfs/disk/minako /nfs/disk/mina.kim /nfs/disk/mina-2/x /nfs/disk/mina_",
+                "/nfs/disk/minako /nfs/disk/mina.kim /nfs/disk/mina-2/x /nfs/disk/mina_",
+            ),
+        ] {
+            assert_eq!(replace_home(text, &homes), shown);
+        }
+    }
+
+    #[test]
+    fn a_home_folder_behind_a_link_is_known_under_both_names() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-orch-homes-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let real = base.join("disk/mina");
+        std::fs::create_dir_all(&real).unwrap();
+        #[cfg(unix)]
+        {
+            let link = base.join("mina");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let homes = all_names(vec![link.clone()]);
+            for folder in [&link, &real.canonicalize().unwrap()] {
+                assert_eq!(
+                    replace_home(&format!("{}/x", folder.display()), &homes),
+                    "~/x"
+                );
+            }
+        }
+        // The scrubber of the task answers uses them, whatever folders the task has.
+        for home in account_homes() {
+            assert_eq!(
+                scrub_ui_text_with_workspaces(&format!("{home}/x"), &[]),
+                "~/x"
+            );
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

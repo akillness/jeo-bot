@@ -44,6 +44,9 @@ impl Texts {
         if let Ok(account) = std::env::var("HOME") {
             if Path::new(&account).components().count() > 2 {
                 names.push(account.clone());
+                // A folder in short form ends with its name, and this one is the account.
+                let name = Path::new(&account).file_name().unwrap_or_default();
+                names.push(format!(".../{}", name.to_string_lossy()));
                 folders.push(account);
             }
         }

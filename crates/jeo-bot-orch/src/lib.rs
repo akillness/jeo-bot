@@ -562,9 +562,9 @@ impl RuntimeIngressConfig {
     }
 }
 
-fn format_sanitized_failure_notice(bot_slug: &str, err: &str) -> String {
+fn format_sanitized_failure_notice(home: &BotHome, bot_slug: &str, err: &str) -> String {
     // Everybody in the channel reads this, so it names no account and no folder of this computer.
-    let redacted = sanitize_agent_text(&redact_secrets(err).text);
+    let redacted = ui::reader::without_folders(home, &redact_secrets(err).text);
     let short: String = redacted.trim().chars().take(180).collect();
     format!("Unable to complete request for '{bot_slug}': {short}")
 }
@@ -2541,7 +2541,8 @@ fn handle_slack_events(
                         );
                     }
                     if has_token && !event_channel_bg.is_empty() {
-                        let notice = format_sanitized_failure_notice(&ch_bg.bot_slug, &err_text);
+                        let notice =
+                            format_sanitized_failure_notice(&home_bg, &ch_bg.bot_slug, &err_text);
                         let _ = send_slack(&notice);
                     }
                     return;
@@ -2926,7 +2927,8 @@ fn handle_discord_interactions(
                         );
                     }
                     // Replace deferred "Thinking..." placeholder with a short sanitized failure notice.
-                    let notice = format_sanitized_failure_notice(&ch_bg.bot_slug, &err_text);
+                    let notice =
+                        format_sanitized_failure_notice(&home_bg, &ch_bg.bot_slug, &err_text);
                     let _ = deliver(&notice);
                 }
             }
@@ -3849,18 +3851,20 @@ mod tests {
 
     #[test]
     fn channels_and_webhook_callers_learn_no_folder_from_an_error() {
-        let notice = format_sanitized_failure_notice("tok", "cannot open /Users/mina/.codex/auth");
-        assert_eq!(
-            notice,
-            "Unable to complete request for 'tok': cannot open ~/.codex/auth"
-        );
-
         let base = std::env::temp_dir().join(format!(
             "jeo-bot-orch-hook-error-{}",
             jeo_bot_store::random_hex(6).unwrap()
         ));
         let home = BotHome::new(base.join("home"));
         home.init().unwrap();
+        let err = format!(
+            "cannot open /Users/mina/.codex/auth in {}",
+            home.root.display()
+        );
+        assert_eq!(
+            format_sanitized_failure_notice(&home, "tok", &err),
+            "Unable to complete request for 'tok': cannot open ~/.codex/auth in .../home"
+        );
         let cfg = ServeConfig {
             host: "127.0.0.1".into(),
             port: 0,

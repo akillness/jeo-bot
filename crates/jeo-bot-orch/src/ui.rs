@@ -63,7 +63,7 @@ mod bot_folders;
 mod chat_links;
 mod host_loops;
 pub(crate) mod hosting;
-mod reader;
+pub(crate) mod reader;
 pub(crate) mod static_assets;
 pub(crate) mod team;
 
@@ -3597,7 +3597,7 @@ fn scrub_tmp_and_var_paths(raw: &str) -> String {
 }
 
 fn replace_folders(raw: &str, workspaces: &[String]) -> String {
-    let mut out = raw.to_string();
+    let mut out = reader::replace_home(raw, reader::account_homes());
     let mut sorted: Vec<String> = workspaces
         .iter()
         .map(|s| s.trim().to_string())
