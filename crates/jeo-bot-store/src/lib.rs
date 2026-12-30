@@ -9894,6 +9894,7 @@ mod tests {
             origin: Some(jeo_bot_types::RequestOrigin::Channel),
             after_run: None,
             delegation: None,
+            card: None,
         };
         let created = db
             .create_task(NewTaskInput {

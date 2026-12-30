@@ -601,6 +601,68 @@ test("the first steps show what is left, lead there and can be hidden", () => {
 
 const HANGUL = /[\uac00-\ud7a3]/;
 
+test("the question before files are changed is in the language of the page", () => {
+  const world = { state: { pendingConfirm: new Set() } };
+  const shown = (task, lang) => pageParts([...BASICS, "confirmText", "confirmChoiceText"], world, lang).page.confirmText(task);
+  const task = {
+    bot_slug: "dalkak",
+    confirm_question: "Confirm coding execution for @dalkak using codex/gpt-5.4 in workspace /w/app: Fix the parser",
+    confirm_card: {
+      kind: "coding", title: "Fix the parser", agent: "codex", model: "gpt-5.4", folder: "/w/app",
+      from_channel: true, text: "Fix the parser\nand look at $& too"
+    }
+  };
+  for (const lang of ["en", "ko"]) {
+    const text = shown(task, lang);
+    const head = text.slice(0, text.indexOf("\n\n"));
+    for (const fact of ["@dalkak", "codex", "gpt-5.4", "/w/app", "Slack", "Fix the parser"]) assert.ok(head.includes(fact), `${lang}: ${fact}`);
+    assert.ok(text.endsWith("\n\nFix the parser\nand look at $& too"), "the text itself comes last and whole");
+    assert.equal(HANGUL.test(head), lang === "ko");
+    assert.ok(!head.includes("Confirm coding"), head);
+    assert.ok(!/[{}]/.test(head), "every placeholder is filled");
+  }
+
+  // The agent may only be known when the part starts.
+  const later = { ...task, confirm_card: { kind: "coding", title: "Fix it", folder: "/w/app", from_bots: ["@nubi", "@tok"] } };
+  const text = shown(later, "ko");
+  assert.ok(!/undefined|null|Slack/.test(text), text);
+  assert.ok(text.includes("@nubi, @tok"));
+
+  const risky = shown({ ...task, confirm_card: { kind: "risky", title: "Clean up", risky: "rm -rf" } }, "ko");
+  assert.match(risky, /rm -rf/);
+  assert.ok(!risky.includes("undefined"), risky);
+
+  // What the page does not know is shown as it came.
+  assert.equal(shown({ ...task, confirm_card: { ...task.confirm_card, kind: "new_kind" } }, "ko"), task.confirm_question);
+  assert.equal(shown({ ...task, confirm_card: undefined }, "ko"), task.confirm_question);
+});
+
+test("the choices of a confirmation are translated and keep their numbers", () => {
+  const sent = [];
+  const world = {
+    state: { pendingConfirm: new Set(), pendingCancel: new Set() }, confirmTask: (...args) => sent.push(args),
+    appendTeamBrief: () => {}
+  };
+  world.document = { createElement: (tag) => new FakeNode(tag), createTextNode: (text) => Object.assign(new FakeNode("#text"), { text }), activeElement: null };
+  const { page } = pageParts([...BASICS, "confirmText", "confirmChoiceText", "buildConfirmCard"], world, "ko");
+  const card = page.buildConfirmCard({
+    id: 5, bot_slug: "dalkak", title: "Fix it", confirm_card: { kind: "coding", title: "Fix it" },
+    confirm_options: ["Proceed as requested", "Run read-only / dry-run instead", "Cancel task", "Ask @kim"]
+  }, false);
+  const buttons = card.all((n) => n.tag === "button" && /^\[?\d/.test(n.textContent));
+  assert.equal(buttons.length, 4);
+  const labels = ["요청대로 진행", "파일은 바꾸지 않고 시험 실행", "작업 취소", "Ask @kim"];
+  buttons.forEach((button, i) => {
+    assert.ok(button.textContent.includes(labels[i]), button.textContent);
+    assert.ok(button.textContent.includes(String(i + 1)));
+    button.click();
+  });
+  assert.deepEqual(sent, [[5, 0], [5, 1], [5, 2], [5, 3]]);
+  // The guide names the first choice with the same words.
+  const readme = readFileSync(new URL("../README.ko.md", import.meta.url), "utf8");
+  assert.ok(readme.includes(`[1] = ${labels[0]}`));
+});
+
 test("a slug that cannot be used is explained at its field", async () => {
   const input = (name, value = "") => Object.assign(new FakeNode("input"), { name, value });
   const dom = {

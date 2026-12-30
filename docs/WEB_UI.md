@@ -59,7 +59,7 @@ The dashboard uses an **Orca-inspired bright light-first framed shell** (default
 - **Mobile-first (`<= 768px`)**: bottom navigation (`Sessions`, `Channels`, `Chat`, `Tasks`, `More`; **Team** and **Providers & JEV** are under `More`), tappable `@bot` topbar pill, `16px` inputs/selects (no iOS zoom), `44px` tap targets, `env(safe-area-inset-*)` padding, single-scroll Chat thread, and collapsible composer `Options` toggle.
 - **Top Bar**: mobile drawer button, active view title + bot/thinking pill, global **Needs you** jump badge (task confirmations + pending skill HITL), live SSE status pill, and Refresh.
 - **Safety & UX highlights**:
-  - `NeedsConfirm` choice buttons show **`1`-based labels (`[1]`, `[2]`, `[3]`)** matching CLI `tasks confirm <id> 1` and TUI `/confirm`, while `POST /api/ui/tasks/<id>/confirm` continues to accept **0-based `choice_index`**.
+  - `NeedsConfirm` choice buttons show **`1`-based labels (`[1]`, `[2]`, `[3]`)** matching CLI `tasks confirm <id> 1` and TUI `/confirm`, while `POST /api/ui/tasks/<id>/confirm` continues to accept **0-based `choice_index`**. The question and its choices are shown in the language of the page. `confirm_card` in the task carries the facts (kind, bot, agent, model, folder, text from a channel or from other bots), next to the English `confirm_question`.
   - Chat composer automatically links `parent_task_id` to the latest completed turn (or explicit **Reply** target; dismiss with `×` or `/new Reset`).
   - Ontology snapshot **Rollback** requires an inline two-step confirmation before posting.
   - Inline SVG icons are built safely via `document.createElementNS("http://www.w3.org/2000/svg", ...)` with zero `innerHTML`, zero inline `<style>`, and native `<progress>` meters.

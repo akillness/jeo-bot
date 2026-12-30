@@ -3691,7 +3691,18 @@ fn sanitize_task_for_ui_with_workspaces(task: &TaskRecord, extra_workspaces: &[S
         .error_text
         .as_deref()
         .map(|s| scrub_ui_text_with_workspaces(s, &workspaces));
-    json!(scrubbed)
+    let card = scrubbed.execution_options.card.take();
+    let mut out = json!(scrubbed);
+    if let Some(card) = card {
+        // The facts of `confirm_question`, so that the page can ask in its own language.
+        let mut facts = json!(card);
+        if card.shows_prompt {
+            facts["text"] = json!(task.prompt);
+        }
+        sanitize_json_strings_with_workspaces(&mut facts, &workspaces);
+        out["confirm_card"] = facts;
+    }
+    out
 }
 
 fn build_sanitized_agents_payload(home: &BotHome, snap: &LoginRouterSnapshot) -> Value {

@@ -336,6 +336,19 @@
       inlineConfirmMorePrefix: "+",
       inlineConfirmMoreSuffix: " more pending → Tasks",
       confirming: "Submitting…",
+      confirmAsk_coding: "May {bot} change files for this task?",
+      confirmAsk_run: "May {bot} do this task?",
+      confirmAsk_risky: "This task names something that is hard to undo: “{risky}”. How should {bot} go on?",
+      confirmAgent: "Agent: {agent} · Model: {model}",
+      confirmAgentLater: "the coding agent that is signed in when it starts",
+      confirmModelOwn: "the default of the agent",
+      confirmFolder: "Folder: {folder}",
+      confirmTitle: "Task: {title}",
+      confirmFromChannel: "Contains text from people in a Slack or Discord channel.",
+      confirmFromBots: "Contains text from {bots}.",
+      confirmOptProceed: "Proceed as requested",
+      confirmOptDryRun: "Run read-only / dry-run instead",
+      confirmOptCancel: "Cancel task",
       viewDetail: "Inspect",
       replyTurn: "Reply",
       parentContinuing: "Continuing from #",
@@ -898,6 +911,19 @@
       inlineConfirmMorePrefix: "외 ",
       inlineConfirmMoreSuffix: "건 승인 대기 → 작업함",
       confirming: "전송 중…",
+      confirmAsk_coding: "{bot} 봇이 이 작업을 하면서 파일을 바꿔도 될까요?",
+      confirmAsk_run: "{bot} 봇이 이 작업을 해도 될까요?",
+      confirmAsk_risky: "이 작업에는 되돌리기 어려운 내용이 있습니다: “{risky}”. {bot} 봇이 어떻게 진행할까요?",
+      confirmAgent: "에이전트: {agent} · 모델: {model}",
+      confirmAgentLater: "시작할 때 로그인되어 있는 코딩 에이전트",
+      confirmModelOwn: "에이전트의 기본 모델",
+      confirmFolder: "폴더: {folder}",
+      confirmTitle: "작업: {title}",
+      confirmFromChannel: "Slack이나 Discord 채널에서 다른 사람이 쓴 글이 들어 있습니다.",
+      confirmFromBots: "다른 봇이 쓴 글이 들어 있습니다: {bots}",
+      confirmOptProceed: "요청대로 진행",
+      confirmOptDryRun: "파일은 바꾸지 않고 시험 실행",
+      confirmOptCancel: "작업 취소",
       viewDetail: "상세",
       replyTurn: "이어가기",
       parentContinuing: "이전 턴에서 이어감 #",
@@ -5098,6 +5124,29 @@
     });
   }
 
+  /* The question of a card in the language of the page, built from the facts of the server. A
+     question without facts is shown as it is. */
+  function confirmText(task) {
+    const card = task.confirm_card;
+    if (!card || !I18N.en["confirmAsk_" + card.kind]) return safeStr(task.confirm_question) || t("needsConfirmHint");
+    const lines = [tf("confirmAsk_" + card.kind, { bot: "@" + safeStr(task.bot_slug), risky: card.risky })];
+    if (card.folder) {
+      lines.push(tf("confirmAgent", { agent: card.agent || t("confirmAgentLater"), model: card.model || t("confirmModelOwn") }));
+      lines.push(tf("confirmFolder", { folder: card.folder }));
+    }
+    // Before the text itself, which may be long and written by a stranger.
+    if (card.from_channel) lines.push(t("confirmFromChannel"));
+    if (card.from_bots) lines.push(tf("confirmFromBots", { bots: card.from_bots.join(", ") }));
+    lines.push(tf("confirmTitle", { title: card.title }));
+    return lines.join("\n") + (card.text ? "\n\n" + card.text : "");
+  }
+
+  /* The choices of JeoBts are stored in English. */
+  function confirmChoiceText(label) {
+    const known = { "Proceed as requested": "confirmOptProceed", "Run read-only / dry-run instead": "confirmOptDryRun", "Cancel task": "confirmOptCancel" };
+    return known[label] ? t(known[label]) : safeStr(label);
+  }
+
   function buildConfirmCard(task, compactMode) {
     const card = el("div", "confirm-card");
     card.setAttribute("tabindex", "-1");
@@ -5130,10 +5179,10 @@
     head.appendChild(headActions);
     card.appendChild(head);
 
-    const qText = task.confirm_question || t("needsConfirmHint");
+    const qText = confirmText(task);
     card.appendChild(el("div", "confirm-question", qText));
     const ctxText = truncate(task.title || task.prompt, 150);
-    if (!compactMode && ctxText && qText.toLowerCase().indexOf(ctxText.toLowerCase()) < 0) {
+    if (!compactMode && !task.confirm_card && ctxText && qText.toLowerCase().indexOf(ctxText.toLowerCase()) < 0) {
       card.appendChild(el("div", "confirm-context", ctxText));
     }
     appendTeamBrief(card, task);
@@ -5150,7 +5199,7 @@
       btn.setAttribute("data-action", "confirm-choice:" + task.id + ":" + idx);
       btn.disabled = busy;
       btn.appendChild(el("span", "choice-idx", "[" + (idx + 1) + "]"));
-      btn.appendChild(document.createTextNode(busy ? t("confirming") : label));
+      btn.appendChild(document.createTextNode(busy ? t("confirming") : confirmChoiceText(label)));
       btn.addEventListener("click", (function (taskId, choiceIndex) {
         return function () { confirmTask(taskId, choiceIndex); };
       })(task.id, idx));
@@ -5452,7 +5501,7 @@
         botBubble.appendChild(el("div", "msg-body is-muted", t("statusCancelled")));
       }
       if (task.state === "needs_confirm") {
-        botBubble.appendChild(el("div", "msg-confirm-note", task.confirm_question || t("needsConfirmHint")));
+        botBubble.appendChild(el("div", "msg-confirm-note", confirmText(task)));
       }
       if (task.error_text) botBubble.appendChild(makeErrorNote(task.error_text));
 
@@ -5781,7 +5830,7 @@
       const cSec = el("div", "detail-section");
       cSec.appendChild(el("h4", "detail-section-title", t("secConfirm")));
       const cBox = el("div", "detail-confirm-box");
-      if (task.confirm_question) cBox.appendChild(el("div", "confirm-question", safeStr(task.confirm_question)));
+      if (task.confirm_question) cBox.appendChild(el("div", "confirm-question", confirmText(task)));
       if (task.state === "needs_confirm" && Array.isArray(task.confirm_options) && task.confirm_options.length > 0) {
         const busy = state.pendingConfirm.has(task.id);
         const choices = el("div", "confirm-choices");
@@ -5793,7 +5842,7 @@
           btn.setAttribute("data-action", "detail-choice:" + task.id + ":" + i);
           btn.disabled = busy;
           btn.appendChild(el("span", "choice-idx", "[" + (i + 1) + "]"));
-          btn.appendChild(document.createTextNode(busy ? t("confirming") : label));
+          btn.appendChild(document.createTextNode(busy ? t("confirming") : confirmChoiceText(label)));
           btn.addEventListener("click", (function (taskId, choiceIndex) {
             return function () { confirmTask(taskId, choiceIndex); };
           })(task.id, i));
@@ -5803,7 +5852,7 @@
       } else if (task.confirm_choice_index !== null && task.confirm_choice_index !== undefined) {
         const idx0 = Number(task.confirm_choice_index);
         const label = task.confirm_choice_label || (Array.isArray(task.confirm_options) ? task.confirm_options[idx0] : "");
-        cBox.appendChild(el("div", "msg-body", t("choiceSelected") + ": [" + (idx0 + 1) + "] " + safeStr(label)));
+        cBox.appendChild(el("div", "msg-body", t("choiceSelected") + ": [" + (idx0 + 1) + "] " + confirmChoiceText(label)));
       }
       cSec.appendChild(cBox);
       dom.detailContent.appendChild(cSec);

@@ -59,7 +59,7 @@ jbs ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR> | --to
 - **모바일 우선 (`<= 768px`)**: 하단 내비게이션(`세션`, `채널`, `대화`, `작업`, `더보기`; **팀**과 **프로바이더 · JEV**는 `더보기` 안에 있음), 탭 가능한 `@bot` 상단 배지, `16px` 입력/선택기(iOS 줌 방지), `44px` 터치 영역, `env(safe-area-inset-*)` 여백, 단일 스크롤 대화 스레드 및 접이식 입력 `옵션` 토글.
 - **상단 바**: 모바일 메뉴 버튼, 현재 뷰 제목 및 봇/사고 배지, 전역 **승인 대기(Needs you)** 바로가기 배지, 실시간 SSE 상태 배지, 새로고침.
 - **보안 및 UX 개선**:
-  - `NeedsConfirm` 버튼은 CLI `tasks confirm <id> 1` 및 TUI `/confirm`과 일치하는 **1부터 시작하는 라벨(`[1]`, `[2]`, `[3]`)**을 표시합니다(REST `POST /api/ui/tasks/<id>/confirm`의 `choice_index`는 기존과 동일하게 0-based).
+  - `NeedsConfirm` 버튼은 CLI `tasks confirm <id> 1` 및 TUI `/confirm`과 일치하는 **1부터 시작하는 라벨(`[1]`, `[2]`, `[3]`)**을 표시합니다(REST `POST /api/ui/tasks/<id>/confirm`의 `choice_index`는 기존과 동일하게 0-based). 질문과 선택지는 화면 언어로 표시됩니다. 작업의 `confirm_card`에는 질문에 필요한 정보(종류, 봇, 에이전트, 모델, 폴더, 채널이나 다른 봇이 쓴 글 포함 여부)가 영어 원문인 `confirm_question`과 함께 들어 있습니다.
   - 대화 입력창은 최근 완료된 턴(또는 명시적 **이어가기** 대상)의 `parent_task_id`를 자동 연결합니다(`×` 또는 `/new 초기화`로 해제).
   - 온톨로지 스냅샷 **롤백**은 오클릭 방지를 위해 인라인 2단계 확인 후에만 전송됩니다.
   - 인라인 SVG 아이콘은 `document.createElementNS("http://www.w3.org/2000/svg", ...)`로 안전하게 생성하며 `innerHTML`·인라인 `<style>` 없이 네이티브 `<progress>` 미터를 사용합니다.

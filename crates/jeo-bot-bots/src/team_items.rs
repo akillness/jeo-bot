@@ -6,7 +6,7 @@ use crate::tasks::{
     ConfirmSpec, CONFIRM_OPT_CANCEL, CONFIRM_OPT_DRY_RUN, CONFIRM_OPT_PROCEED, STOPPED_WITH_JEOBTS,
     TASK_FAILURE_EVENT,
 };
-use crate::team_coding::{coding_question, CodingChoice};
+use crate::team_coding::{agent_words, coding_question, CodingChoice};
 use crate::team_run::{RunFacts, Visit};
 use crate::team_text::{self, answer_problem, code, reason};
 use crate::{AskOptions, BotOrchestrator, BotsError};
@@ -14,13 +14,13 @@ use jeo_bot_agent::worker_router::{
     is_calibrated_tier, stricter_config, RoutePick, RouteTarget, AUTO_LANE,
 };
 use jeo_bot_ai::{CLI_LIMIT, CLI_LOGIN};
-use jeo_bot_policy::decide_delegation;
+use jeo_bot_policy::{clamp_task_title, decide_delegation};
 use jeo_bot_store::{DelegatedTaskLink, NewTaskInput, StateDb, StoreError};
 use jeo_bot_types::{
-    parse_execution_mode, Acceptance, AccessMode, AgentRole, AttemptOutcome, BotConfig,
-    DelegationItem, DelegationOrigin, DelegationProvenance, DelegationRun, DelegationTaskKind,
-    ExecutionMode, RequestOrigin, RouteReason, TaskActivityEvent, TaskRecord, TaskState,
-    TeamWorker,
+    parse_execution_mode, redact_workspace_display, Acceptance, AccessMode, AgentRole,
+    AttemptOutcome, BotConfig, CliAgentKind, ConfirmCard, ConfirmKind, DelegationItem,
+    DelegationOrigin, DelegationProvenance, DelegationRun, DelegationTaskKind, ExecutionMode,
+    RequestOrigin, RouteReason, TaskActivityEvent, TaskRecord, TaskState, TeamWorker,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -318,13 +318,18 @@ impl BotOrchestrator {
                 .and_then(|m| parse_execution_mode(m).ok()),
         };
         let confirm = if gate.needs_confirm() {
-            let agent = choice.map(|c| self.coding_agent_words(&c, &bot));
-            Some(item_question(run, item, &bot, agent.as_deref(), &prompt))
+            let agent = choice.map(|c| self.known_coding_agent(&c, &bot));
+            Some(item_question(run, item, &bot, agent, &prompt))
         } else {
             let risk = item_risk(run, item);
             detect_confirmation_requirement(&bot, &risk, false, run.dry_run).map(|spec| {
                 ConfirmSpec {
                     question: format!("{}\n\n{prompt}", spec.question),
+                    card: ConfirmCard {
+                        title: clamp_task_title(&item.title),
+                        shows_prompt: true,
+                        ..spec.card
+                    },
                     ..spec
                 }
             })
@@ -383,6 +388,7 @@ impl BotOrchestrator {
             mock_replies: mock
                 .map(|text| BTreeMap::from([(bot.slug.clone(), text)]))
                 .unwrap_or_default(),
+            card: order.confirm.as_ref().map(|c| c.card.clone()),
             ..AskOptions::default()
         };
         let mode = resolve_task_target_and_mode(self, bot, &mut ask, order.mode.as_ref())?;
@@ -445,13 +451,23 @@ fn item_question(
     run: &DelegationRun,
     item: &DelegationItem,
     bot: &BotConfig,
-    coding_agent: Option<&str>,
+    coding_agent: Option<(Option<CliAgentKind>, Option<String>)>,
     brief: &str,
 ) -> ConfirmSpec {
+    let mut card = ConfirmCard {
+        title: clamp_task_title(&item.title),
+        shows_prompt: true,
+        ..ConfirmCard::default()
+    };
     let mut question = match coding_agent {
-        Some(agent) => {
+        Some((agent, model)) => {
             let workspace = coding_workspace(bot).to_string_lossy().into_owned();
-            coding_question(&bot.slug, agent, &workspace, &item.title)
+            let words = agent_words(agent, model.as_deref());
+            card.kind = ConfirmKind::Coding;
+            card.agent = agent.map(|a| a.as_str().to_string());
+            card.model = model;
+            card.folder = Some(redact_workspace_display(&workspace));
+            coding_question(&bot.slug, &words, &workspace, &item.title)
         }
         None => format!("Confirm execution for @{}: {}", bot.slug, item.title),
     };
@@ -467,6 +483,7 @@ fn item_question(
     }
     if !quoted.is_empty() {
         question += &format!("\nContains text from {}.", quoted.join(", "));
+        card.from_bots = quoted;
     }
     ConfirmSpec {
         question: format!("{question}\n\n{brief}"),
@@ -475,6 +492,7 @@ fn item_question(
             CONFIRM_OPT_DRY_RUN.to_string(),
             CONFIRM_OPT_CANCEL.to_string(),
         ],
+        card,
     }
 }
 
