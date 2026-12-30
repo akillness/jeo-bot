@@ -473,6 +473,9 @@ fn draw_main(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         frame.render_widget(welcome, area);
         return;
     };
+    if let Some((_, card)) = app.team_card.as_ref().filter(|(id, _)| *id == task.id) {
+        return draw_team_card(frame, area, app, task, card);
+    }
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -543,6 +546,45 @@ fn draw_main(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     }
 }
 
+/// The open team runs take the whole pane: the task behind them has a long prompt that JeoBts
+/// wrote, and the owner has to see what to decide.
+fn draw_team_card(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, task: &TaskRecord, card: &str) {
+    let focused = app.focus == FocusPane::Main && app.modal == ActiveModal::None;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pane_border_style(focused))
+        .title(match app.lang {
+            TuiLang::En => " Team ",
+            TuiLang::Ko => " 팀 ",
+        });
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let confirm = (task.state == TaskState::NeedsConfirm)
+        .then(|| ConfirmCard::new(task, app.confirm_cursor, inner.width));
+    let confirm_h = confirm.as_ref().map_or(0, |c| c.height(inner.height));
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(confirm_h)])
+        .split(inner);
+    let lines = card.lines().map(|line| {
+        let run = !line.starts_with(' ');
+        let style = Style::default().add_modifier(if run {
+            Modifier::BOLD
+        } else {
+            Modifier::empty()
+        });
+        Line::from(Span::styled(sanitize_tui_text(line), style))
+    });
+    let body = Paragraph::new(lines.collect::<Vec<_>>())
+        .wrap(Wrap { trim: false })
+        .scroll((app.body_scroll, 0));
+    frame.render_widget(body, sections[0]);
+    if let Some(confirm) = confirm.filter(|_| confirm_h > 0) {
+        confirm.draw(frame, sections[1], app);
+    }
+}
+
 fn draw_answer_header(frame: &mut Frame<'_>, area: Rect, task: &TaskRecord) {
     let provider = task.provider.as_deref().unwrap_or("-");
     let model = task.model.as_deref().unwrap_or("-");
@@ -591,23 +633,26 @@ fn draw_task_body(
     body_scroll: u16,
     spinner: char,
 ) {
-    let mut lines = vec![Line::from(Span::styled(
-        "Prompt:",
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    ))];
-    for line in sanitize_tui_text(&task.prompt).lines() {
-        lines.push(Line::from(line.to_string()));
-    }
-    if task.prompt.is_empty() {
+    let mut lines = Vec::new();
+    // JeoBts wrote the prompt of a team step, and it can be longer than the screen.
+    if team_answer.is_none() {
         lines.push(Line::from(Span::styled(
-            "(empty)",
-            Style::default().fg(Color::DarkGray),
+            "Prompt:",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
         )));
+        for line in sanitize_tui_text(&task.prompt).lines() {
+            lines.push(Line::from(line.to_string()));
+        }
+        if task.prompt.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "(empty)",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        lines.push(Line::from(""));
     }
-
-    lines.push(Line::from(""));
 
     if let Some(ref ws) = task.execution_options.workspace_override {
         lines.push(Line::from(Span::styled(

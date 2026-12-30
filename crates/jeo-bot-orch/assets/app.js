@@ -5744,7 +5744,7 @@
     if (task.error_text) {
       const errSec = el("div", "detail-section");
       errSec.appendChild(el("h4", "detail-section-title", t("secError")));
-      errSec.appendChild(el("pre", "code-block is-error", saysNoAi(task.error_text) ? t("teamNoAi") : safeStr(task.error_text)));
+      errSec.appendChild(el("pre", "code-block is-error", noAiKeys(task.error_text) ? t(noAiKeys(task.error_text)[0]) : safeStr(task.error_text)));
       dom.detailContent.appendChild(errSec);
     }
 
@@ -7808,6 +7808,8 @@
       teamHostPaused: "{bot} is paused, so the team cannot start anything.",
       teamNoAi: "No AI is connected yet, so no bot can answer. Sign in to one, add an API key or use a local model.",
       teamNoAiGo: "Connect an AI",
+      teamNotRouted: "An AI is connected, but the router does not use it, so no bot can answer. Press \"Set default\" or \"Set Primary\" on the card of that AI.",
+      teamNotRoutedGo: "Choose an AI",
       teamAuto: "Let the host bring in the team during chat",
       teamAutoHint: "Off: the team works only when you start it on this page or in the terminal.",
       teamJev: "JEV helps pick",
@@ -7902,6 +7904,7 @@
       teamReasonKey: "Its API key is missing",
       teamReasonBroken: "Its settings cannot be read",
       teamReasonNoAi: "No AI is connected",
+      teamReasonNotRouted: "The router does not use the connected AI",
       teamReasonNoSkill: "No word matches",
       teamReasonHost: "Leads the team",
       teamReasonNotMember: "Not on the team",
@@ -8185,6 +8188,8 @@
       teamHostPaused: "{bot} 봇이 일시정지 상태라 팀이 일을 시작할 수 없습니다.",
       teamNoAi: "아직 연결된 AI가 없어 봇이 답할 수 없습니다. AI 서비스에 로그인하거나 API 키를 넣거나 로컬 모델을 연결하세요.",
       teamNoAiGo: "AI 연결하기",
+      teamNotRouted: "연결된 AI가 있지만 라우터가 그 AI를 쓰지 않아 봇이 답할 수 없습니다. 그 AI의 카드에서 \"기본 지정\" 또는 \"기본 라우트\"를 누르세요.",
+      teamNotRoutedGo: "AI 고르기",
       teamAuto: "채팅 중에도 대표 봇이 팀을 부르기",
       teamAutoHint: "끄면 이 화면이나 터미널에서 시작할 때만 팀이 움직입니다.",
       teamJev: "봇을 고를 때 JEV 참고하기",
@@ -8279,6 +8284,7 @@
       teamReasonKey: "API 키 없음",
       teamReasonBroken: "설정을 읽을 수 없음",
       teamReasonNoAi: "연결된 AI 없음",
+      teamReasonNotRouted: "라우터가 연결된 AI를 쓰지 않음",
       teamReasonNoSkill: "맞는 단어 없음",
       teamReasonHost: "팀의 대표 봇",
       teamReasonNotMember: "팀원이 아님",
@@ -9110,7 +9116,8 @@
     "sign-in needed": "teamStCoolingOpen",
     "api key missing": "teamReasonKey",
     "its settings cannot be read": "teamReasonBroken",
-    "no ai is connected": "teamReasonNoAi"
+    "no ai is connected": "teamReasonNoAi",
+    "the router does not use the connected ai": "teamReasonNotRouted"
   };
 
   function reasonText(reason) {
@@ -9118,20 +9125,28 @@
     return key ? t(key) : safeStr(reason);
   }
 
-  /* The server words this error for the terminal; here a button leads to the next step. */
-  function saysNoAi(error) {
+  /* The server words these errors for the terminal; here a button leads to the next step.
+     The keys of the text and of its button, or null for any other error. */
+  function noAiKeys(error) {
     const text = safeStr(error);
-    return text.indexOf("no AI is connected") >= 0 || text.indexOf("연결된 AI가 없습니다") >= 0;
+    if (text.indexOf("no AI is connected") >= 0 || text.indexOf("연결된 AI가 없습니다") >= 0) return ["teamNoAi", "teamNoAiGo"];
+    if (text.indexOf("the router does not use") >= 0 || text.indexOf("라우터가 연결된 AI를 쓰지 않습니다") >= 0) return ["teamNotRouted", "teamNotRoutedGo"];
+    return null;
   }
 
-  function connectAiButton(action) {
-    return makeButton(action, "btn-ghost btn-xs", t("teamNoAiGo"), function () { setActiveView("jev"); });
+  function connectAiButton(action, label) {
+    return makeButton(action, "btn-ghost btn-xs", t(label), function () {
+      setActiveView("jev");
+      flushRender();
+      dom.agentsRouterSection.scrollIntoView({ block: "start" });
+    });
   }
 
   function makeErrorNote(error) {
-    if (!saysNoAi(error)) return el("div", "msg-error", safeStr(error));
-    const note = el("div", "msg-error", t("teamNoAi") + " ");
-    note.appendChild(connectAiButton("connect-ai"));
+    const keys = noAiKeys(error);
+    if (!keys) return el("div", "msg-error", safeStr(error));
+    const note = el("div", "msg-error", t(keys[0]) + " ");
+    note.appendChild(connectAiButton("connect-ai", keys[1]));
     return note;
   }
 
@@ -9508,7 +9523,7 @@
     if (!page) return;
     const bots = state.bots.map(function (b) { return [b.slug, b.name, b.avatar, b.access_mode, b.paused]; });
     const openRuns = teamUi.live ? teamUi.live.active_runs : 0;
-    renderTeamPart("team-settings", [cfg.enabled, teamUi.base.enabled, cfg.host_slug, cfg.auto_delegate, cfg.use_jev, cfg.jev_mode, cfg.approval, page.jev, page.jev_elsewhere_off, bots, openRuns, teamHasNoAi()], mine, buildTeamSettings);
+    renderTeamPart("team-settings", [cfg.enabled, teamUi.base.enabled, cfg.host_slug, cfg.auto_delegate, cfg.use_jev, cfg.jev_mode, cfg.approval, page.jev, page.jev_elsewhere_off, bots, openRuns, teamNoAiKeys()], mine, buildTeamSettings);
     renderTeamPart("team-members", [cfg.workers, cfg.host_slug, page.workers, page.no_coding_folder, bots, Array.from(teamUi.starters || [0]), teamUi.busy.has("starters")], mine, buildTeamMembers);
     renderTeamPart("team-try", [teamUi.tryResult, teamUi.tryError, teamUi.tryBusy, teamUi.busy.has("run"), teamUi.base.enabled, isTeamDirty(), page.executor_live, bots], mine, buildTeamTry);
     renderTeamRuns(mine);
@@ -9575,8 +9590,9 @@
     });
   }
 
-  function teamHasNoAi() {
-    return teamUi.page.workers.some(function (w) { return w.in_team && saysNoAi(w.reason); });
+  function teamNoAiKeys() {
+    const found = teamUi.page.workers.find(function (w) { return w.in_team && noAiKeys(w.reason); });
+    return found ? noAiKeys(found.reason) : null;
   }
 
   function buildTeamSettings(box) {
@@ -9607,10 +9623,11 @@
       note.appendChild(resumeButton("team-host-resume", cfg.host_slug, "team-host"));
       box.appendChild(note);
     }
-    if (teamHasNoAi()) {
+    const noAi = teamNoAiKeys();
+    if (noAi) {
       const note = el("div", "alert-banner is-warn team-banner");
-      note.appendChild(el("span", "", t("teamNoAi")));
-      note.appendChild(connectAiButton("team-connect-ai"));
+      note.appendChild(el("span", "", t(noAi[0])));
+      note.appendChild(connectAiButton("team-connect-ai", noAi[1]));
       box.appendChild(note);
     }
     box.appendChild(makeSwitch("team-auto", t("teamAuto"), t("teamAutoHint"), cfg.auto_delegate, function (on) {

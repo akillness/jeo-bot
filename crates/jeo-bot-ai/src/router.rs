@@ -2750,6 +2750,7 @@ fn classify_failure(err: &AiError) -> FailureAction {
         | AiError::NotInstalled { .. }
         | AiError::NotAuthenticated { .. } => FailureAction::FailoverRecordHealth,
         AiError::NoProviderConfigured(_)
+        | AiError::NotRouted(_)
         | AiError::Router(_)
         | AiError::Cancelled { .. }
         | AiError::ToollessChatRequired { .. } => FailureAction::StopNoRetry,
@@ -2816,6 +2817,7 @@ pub fn failure_code(err: &AiError) -> String {
         AiError::NotAuthenticated { .. } => "not_authenticated".to_string(),
         AiError::MissingApiKey(_, _) => "missing_api_key".to_string(),
         AiError::NoProviderConfigured(_) => "no_provider".to_string(),
+        AiError::NotRouted(_) => "not_routed".to_string(),
         AiError::BadResponse { .. } => "bad_response".to_string(),
         AiError::Router(_) => "router_error".to_string(),
         AiError::Cancelled { .. } => "cancelled".to_string(),

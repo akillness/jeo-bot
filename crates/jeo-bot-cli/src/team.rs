@@ -205,11 +205,9 @@ fn status(orch: &BotOrchestrator, args: &[String]) -> CliResult {
         }
         None => println!("Host:       none yet; choose one with `jbs team host <bot>`"),
     }
-    if workers
-        .iter()
-        .any(|w| w.in_team && w.reason == words::NO_AI)
-    {
-        println!("AI:         none connected, so no bot can answer yet: jbs login");
+    let reasons = workers.iter().filter(|w| w.in_team);
+    if let Some(help) = words::ai_help(orch, reasons.map(|w| w.reason.as_str())) {
+        println!("AI:         {help}");
     }
     if cfg.enabled && !cfg.auto_delegate {
         println!("In chat:    the host answers alone; the team works when you start a run");
@@ -417,7 +415,8 @@ fn add(orch: &BotOrchestrator, args: &[String]) -> CliResult {
     if has_flag(args, "--json") {
         return Ok(());
     }
-    for seen in orch.team_worker_overview().map_err(text)? {
+    // Only the access counts here, so nobody waits for a login check.
+    for seen in orch.team_worker_overview_for(true).map_err(text)? {
         let may_change = saved.worker(&seen.slug).is_some_and(|w| w.allow_coding);
         if bots.contains(&seen.slug) && may_change && seen.access == AccessMode::Readonly {
             println!(

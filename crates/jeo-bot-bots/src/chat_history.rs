@@ -4,7 +4,7 @@
 
 use crate::{estimate_tokens, ChatMessage};
 use jeo_bot_store::StateDb;
-use jeo_bot_types::{DelegationRun, DelegationState, TaskRecord, TaskState};
+use jeo_bot_types::{DelegationRun, DelegationState, RoomMessage, TaskRecord, TaskState};
 use std::collections::BTreeSet;
 
 const HISTORY_MAX_MESSAGES: usize = 40;
@@ -14,6 +14,22 @@ const CONTEXT_EXCHANGES: usize = 2;
 const CONTEXT_MAX_CHARS: usize = 4_000;
 /// Longest way back through the messages of a chat without a session.
 const MAX_LINKS: usize = 200;
+
+/// Stands where a dry run left its sample text, which is no answer.
+const TEST_RUN: &str = "[No answer: this was a test run]";
+
+/// The last messages of a room for a prompt, without the sample text of dry runs.
+pub(crate) fn load_room_history(db: &StateDb, room_id: &str, limit: usize) -> Vec<RoomMessage> {
+    let mut messages = db.recent_room_messages(room_id, limit).unwrap_or_default();
+    for message in &mut messages {
+        // Sample text names the bot that sent it, so nothing that the owner wrote matches.
+        let sample = format!("[dry-run:{}", message.sender);
+        if message.text.starts_with(&sample) {
+            message.text = TEST_RUN.to_string();
+        }
+    }
+    messages
+}
 
 /// One question and its answer.
 struct Exchange {
@@ -46,7 +62,7 @@ impl Exchange {
         match &self.answer {
             Some(text) if text.starts_with("[dry-run") => Self {
                 answer: None,
-                missing: "[No answer: this was a test run]",
+                missing: TEST_RUN,
                 ..self
             },
             _ => self,

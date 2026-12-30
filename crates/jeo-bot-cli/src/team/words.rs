@@ -2,7 +2,7 @@
 //! the Team page of the Web UI; no model writes them.
 
 use crate::tui::render::sanitize_terminal_text;
-use jeo_bot_bots::BotOrchestrator;
+use jeo_bot_bots::{BotOrchestrator, NOT_ROUTED, NO_AI};
 use jeo_bot_types::{
     Acceptance, DelegationItem, DelegationRun, DelegationState, GateDecision, JevRouteEvidence,
     JevRuntimeMode, RouteReason, TeamJevStatus, TeamRouteReport, TeamWorkerOverview, WorkerScore,
@@ -333,8 +333,21 @@ pub(super) fn jev_status(jev: &TeamJevStatus, log: &TeamRouteReport) -> String {
     out
 }
 
-/// The reason of a member that would find no AI at all.
-pub(super) const NO_AI: &str = "no AI is connected";
+/// What to do when the bots find no AI, by the reasons they are listed with.
+pub(super) fn ai_help<'a>(
+    orch: &BotOrchestrator,
+    reasons: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    let reason = reasons
+        .into_iter()
+        .find(|r| [NO_AI, NOT_ROUTED].contains(r))?;
+    Some(match orch.unused_ai().filter(|_| reason == NOT_ROUTED) {
+        Some(name) => format!(
+            "{name} is connected, but the router does not use it: jbs provider select {name}"
+        ),
+        None => "none connected, so no bot can answer yet: jbs login".to_string(),
+    })
+}
 
 /// What a member can do right now.
 pub(super) fn member_status(seen: &TeamWorkerOverview) -> String {

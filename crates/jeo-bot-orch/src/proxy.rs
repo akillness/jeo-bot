@@ -14,7 +14,7 @@ use jeo_bot_ai::{
 };
 use jeo_bot_bots::{
     assemble_secretary_prompt_with_kg_and_blocked_skills, estimate_tokens, BotOrchestrator,
-    PromptAssemblyContext,
+    BotsError, PromptAssemblyContext,
 };
 use jeo_bot_policy::{
     redact_secrets, validate_bot_slug, validate_router_model_name, validate_router_provider_name,
@@ -435,15 +435,23 @@ const PROXY_SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 type ProxyExecError = (u16, &'static str, &'static str, &'static str, String);
 type ProxyExecResult = Result<ProxyExecutionOutput, ProxyExecError>;
 
-/// A client can only wait or try again after most failures. Without any AI, the owner has to act
-/// first, so that has its own status and code, the same as for the channel webhooks.
-fn ai_failed(e: AiError) -> ProxyExecError {
-    let text = redact_secrets(&e.to_string()).text;
-    if matches!(e, AiError::NoProviderConfigured(_)) {
-        let (status, code) = (503, "no_provider_configured");
-        return (status, "Service Unavailable", "api_error", code, text);
+/// A client can only wait or try again after most failures. Without an AI that can answer, the
+/// owner has to act first, so that has its own code, the same as for the channel webhooks.
+pub(crate) fn owner_must_act(e: &AiError) -> Option<&'static str> {
+    match e {
+        AiError::NoProviderConfigured(_) => Some("no_provider_configured"),
+        AiError::NotRouted(_) => Some("provider_not_routed"),
+        _ => None,
     }
-    (502, "Bad Gateway", "api_error", "upstream_error", text)
+}
+
+fn ai_failed(orch: &BotOrchestrator, e: AiError) -> ProxyExecError {
+    let e = orch.explain_no_ai(e, RequestOrigin::ApiToken, None);
+    let text = redact_secrets(&e.to_string()).text;
+    match owner_must_act(&e) {
+        Some(code) => (503, "Service Unavailable", "api_error", code, text),
+        None => (502, "Bad Gateway", "api_error", "upstream_error", text),
+    }
 }
 
 fn wait_for_proxy_worker_with_keepalive(
@@ -494,7 +502,8 @@ fn execute_proxy_target(
         .map(|m| m.content.clone())
         .unwrap_or_default();
 
-    let orch = BotOrchestrator::new(home.clone());
+    let orch = runtime.orchestrator(home);
+    let ai_failed = |e| ai_failed(&orch, e);
     let _turn_guard = orch.enter_interactive_turn_guard();
     let mut router = build_router(home, runtime);
     let jev_cfg_opt = orch.load_jev_config().ok();
@@ -695,7 +704,13 @@ fn execute_proxy_target(
                     }
                     a
                 };
-                ai.complete(&req).map_err(ai_failed)?
+                let ai = ai.with_agent_bins(orch.binary_overrides().clone());
+                // Any AI that is connected may answer, as for `jbs ask`.
+                let answer = runtime.orchestrator(home).with_ai(ai).complete_chat(&req);
+                answer.map_err(|e| match e {
+                    BotsError::Ai(e) => ai_failed(e),
+                    e => ai_failed(AiError::Router(e.to_string())),
+                })?
             }
         }
         ProxyTarget::Explicit { provider, model } => {
@@ -1620,6 +1635,8 @@ fn write_sse_event(
 mod tests {
     use super::*;
     use crate::{bind_server, serve_with_runtime, ServeConfig};
+    #[cfg(unix)]
+    use jeo_bot_types::CliAgentKind;
     use jeo_bot_types::{AccessMode, BotConfig, RoutingStrategy};
     use std::fs;
     use std::io::Read;
@@ -2923,9 +2940,6 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// One test puts a signed-in agent on PATH, another needs that there is none.
-    static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[cfg(unix)]
     #[test]
     fn pass5_l9_proxy_direct_cli_bot_uses_active_managed_profile() {
@@ -2967,7 +2981,6 @@ exit 0
         perms.set_mode(0o755);
         fs::set_permissions(&claude_path, perms).unwrap();
 
-        let _alone = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_path = std::env::var_os("PATH");
         let new_path = format!(
             "{}:{}",
@@ -3048,69 +3061,159 @@ exit 0
         let _ = fs::remove_dir_all(&base);
     }
 
-    #[test]
-    fn a_client_gets_503_and_no_made_up_answer_when_no_ai_is_connected() {
-        let _alone = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let base = std::env::temp_dir().join(format!(
-            "jeo-bot-proxy-noai-{}",
-            jeo_bot_store::random_hex(6).unwrap()
-        ));
-        let home = BotHome::new(base.join("home"));
-        let orch = BotOrchestrator::new(home.clone());
-        orch.init().unwrap();
-        orch.install_team_templates(&["nubi".to_string()]).unwrap();
-        let route = default_route_for_provider("openai").unwrap();
-        let model = format!("openai/{}", route.model);
-        let runtime = RuntimeIngressConfig {
-            router_test_env: Some(BTreeMap::new()),
-            ..Default::default()
-        };
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (served, token) = (home.clone(), PROXY_TOKEN.to_string());
-        // One of the calls reads the keys of this machine, so it is left out where there are some.
-        let direct_too = !jeo_bot_bots::has_any_provider_env();
-        let requests = 5 + usize::from(direct_too);
-        let srv = thread::spawn(move || {
-            let _ = serve_with_runtime(served, listener, token, 100, Some(requests), runtime);
-        });
-        let ask = |path: &str, body: Value| {
+    /// A host with the bot @nubi, on a machine where only these agents are signed in. Each of
+    /// them answers "High at noon.".
+    #[cfg(unix)]
+    struct AiHost {
+        base: std::path::PathBuf,
+        home: BotHome,
+        bins: jeo_bot_ai::AgentBinaryOverrides,
+    }
+
+    #[cfg(unix)]
+    impl Drop for AiHost {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[cfg(unix)]
+    impl AiHost {
+        fn new(signed_in: &[CliAgentKind]) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let base = std::env::temp_dir().join(format!(
+                "jeo-bot-proxy-ai-{}",
+                jeo_bot_store::random_hex(6).unwrap()
+            ));
+            let home = BotHome::new(base.join("home"));
+            let orch = BotOrchestrator::new(home.clone());
+            orch.init().unwrap();
+            orch.install_team_templates(&["nubi".to_string()]).unwrap();
+            let app = |name: &str, script: &str| {
+                let path = base.join(name);
+                fs::write(&path, script).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                path.to_string_lossy().into_owned()
+            };
+            let signed_out = app("signed-out", "#!/bin/sh\nexit 1\n");
+            let ready = app(
+                "ready",
+                r#"#!/bin/sh
+case "$1 $2" in
+  "--version "*) echo 1.0; exit 0;;
+  "auth status") echo '{"loggedIn":true,"authMethod":"oauth"}'; exit 0;;
+  "login status") echo 'Logged in using ChatGPT'; exit 0;;
+esac
+echo '{"result":"High at noon.","modelUsage":{"sonnet":{}}}'
+"#,
+            );
+            let mut bins = jeo_bot_ai::AgentBinaryOverrides::default().with_orca_bin(&signed_out);
+            for kind in CliAgentKind::ALL {
+                let app = if signed_in.contains(&kind) {
+                    &ready
+                } else {
+                    &signed_out
+                };
+                bins = bins.with_bin(kind, app);
+            }
+            Self { base, home, bins }
+        }
+
+        fn routes(&self, providers: &[&str]) {
+            let routes = providers.iter().map(|p| default_route_for_provider(p));
+            let cfg = RouterConfig {
+                routes: routes.map(Option::unwrap).collect(),
+                ..Default::default()
+            };
+            self.home.save_router_config(&cfg).unwrap();
+        }
+
+        fn ask(&self, path: &str, body: &Value) -> String {
+            let runtime = RuntimeIngressConfig {
+                router_test_env: Some(BTreeMap::new()),
+                test_agent_bins: Some(self.bins.clone()),
+                ..Default::default()
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (home, token) = (self.home.clone(), PROXY_TOKEN.to_string());
+            let srv = thread::spawn(move || {
+                let _ = serve_with_runtime(home, listener, token, 100, Some(1), runtime);
+            });
             let body = body.to_string();
             let head = format!(
                 "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
                 body.len()
             );
             let got = send_http(addr, &(head + &body));
+            let _ = srv.join();
             assert!(!got.contains("acknowledged"), "{got}");
             got
-        };
-        let chat = |model: &str| json!({ "model": model, "max_tokens": 9, "messages": [{"role": "user", "content": "hi"}] });
+        }
+
+        fn chat(&self, model: &str) -> String {
+            self.ask("/v1/chat/completions", &chat_with(model))
+        }
+
+        /// The program of the owner may ask a bot directly as well.
+        fn direct(&self) -> String {
+            let body = json!({ "bot": "nubi", "prompt": "hi", "dry_run": false });
+            self.ask("/v1/bots", &body)
+        }
+    }
+
+    #[cfg(unix)]
+    fn chat_with(model: &str) -> Value {
+        json!({ "model": model, "max_tokens": 9, "messages": [{"role": "user", "content": "hi"}] })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_client_gets_503_and_no_made_up_answer_when_no_ai_is_connected() {
+        let host = AiHost::new(&[]);
         let refused = |got: &str| {
             assert!(got.starts_with("HTTP/1.1 503 "), "{got}");
             assert!(got.contains("no AI is connected"), "{got}");
         };
-        let by_bot = ask("/v1/chat/completions", chat("bot:nubi"));
+        let by_bot = host.chat("bot:nubi");
         refused(&by_bot);
         assert!(by_bot.contains("no_provider_configured"), "{by_bot}");
-        refused(&ask("/v1/messages", chat("bot:nubi")));
-        // The program of the owner may ask a bot directly as well.
-        if direct_too {
-            let direct = json!({ "bot": "nubi", "prompt": "hi", "dry_run": false });
-            refused(&ask("/v1/bots", direct));
-        }
+        refused(&host.ask("/v1/messages", &chat_with("bot:nubi")));
+        refused(&host.direct());
         // One provider was named, and its key is missing.
-        let named = ask("/v1/chat/completions", chat(&model));
+        let route = default_route_for_provider("openai").unwrap();
+        let named = host.chat(&format!("openai/{}", route.model));
         assert!(named.starts_with("HTTP/1.1 502 "), "{named}");
         // Routes exist, but none of them can answer.
-        home.save_router_config(&RouterConfig {
-            routes: vec![route],
-            ..Default::default()
-        })
-        .unwrap();
-        refused(&ask("/v1/chat/completions", chat("router")));
-        refused(&ask("/v1/chat/completions", chat("bot:nubi")));
-        let _ = srv.join();
-        let _ = fs::remove_dir_all(&base);
+        host.routes(&["openai", "claude-cli"]);
+        refused(&host.chat("router"));
+        refused(&host.chat("bot:nubi"));
+        refused(&host.direct());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bot_answers_with_any_connected_ai_before_there_are_routes() {
+        for ai in [CliAgentKind::Claude, CliAgentKind::Codex] {
+            let host = AiHost::new(&[ai]);
+            for got in [host.chat("bot:nubi"), host.direct()] {
+                assert!(got.starts_with("HTTP/1.1 200 "), "{ai:?}: {got}");
+                assert!(got.contains("High at noon."), "{ai:?}: {got}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_client_hears_that_the_router_leaves_out_the_connected_ai() {
+        let host = AiHost::new(&[CliAgentKind::Claude]);
+        host.routes(&["openai"]);
+        for got in [host.chat("bot:nubi"), host.chat("router"), host.direct()] {
+            assert!(got.starts_with("HTTP/1.1 503 "), "{got}");
+            assert!(got.contains("provider_not_routed"), "{got}");
+            assert!(got.contains("jbs provider select claude-cli"), "{got}");
+            assert!(!got.contains("no AI is connected"), "{got}");
+        }
     }
 
     #[test]

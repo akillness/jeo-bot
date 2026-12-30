@@ -96,6 +96,10 @@ pub(super) fn route(orch: &BotOrchestrator, args: &[String]) -> CliResult {
     if gate.shape != RequestShape::Direct || route.candidates.iter().any(|c| c.score > 0.0) {
         print_candidates(route, &names, "NOW");
     }
+    let reasons = route.candidates.iter().map(|c| c.reason.as_str());
+    if let Some(help) = words::ai_help(orch, reasons) {
+        println!("\nAI: {help}");
+    }
     if !cfg.enabled {
         println!("\nThe team is off, so nothing goes this way yet: jbs team enable");
     }

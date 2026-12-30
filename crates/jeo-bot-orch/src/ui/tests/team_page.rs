@@ -196,17 +196,46 @@ fn every_state_the_server_can_send_has_a_text() {
 /// Without an AI, the page shows the reason in its own language and a way to connect one.
 #[test]
 fn the_page_knows_the_words_for_no_ai() {
-    let error = jeo_bot_ai::AiError::NoProviderConfigured(String::new()).to_string();
-    let reason = "no AI is connected";
-    assert!(error.contains(reason), "{error}");
+    use jeo_bot_ai::AiError;
+    use jeo_bot_bots::{NOT_ROUTED, NO_AI};
+    let not_routed = "the router does not use";
+    let error = AiError::NoProviderConfigured(String::new()).to_string();
+    assert!(error.contains(NO_AI), "{error}");
+    let error = AiError::NotRouted("codex-cli").to_string();
+    assert!(error.contains(not_routed) && NOT_ROUTED.contains(not_routed));
+    assert!(!error.contains(NO_AI) && !NOT_ROUTED.contains(NO_AI));
     for part in [
-        format!("text.indexOf(\"{reason}\") >= 0"),
-        format!("\"{}\": \"teamReasonNoAi\"", reason.to_lowercase()),
+        format!("text.indexOf(\"{NO_AI}\") >= 0 || text.indexOf(\"연결된 AI가 없습니다\") >= 0) return [\"teamNoAi\""),
+        format!("text.indexOf(\"{not_routed}\") >= 0 || text.indexOf(\"라우터가 연결된 AI를 쓰지 않습니다\") >= 0) return [\"teamNotRouted\""),
+        format!("\"{}\": \"teamReasonNoAi\"", NO_AI.to_lowercase()),
+        format!("\"{}\": \"teamReasonNotRouted\"", NOT_ROUTED.to_lowercase()),
         "if (task.error_text) botBubble.appendChild(makeErrorNote(task.error_text));".into(),
-        "note.appendChild(connectAiButton(\"team-connect-ai\"));".into(),
+        "note.appendChild(connectAiButton(\"team-connect-ai\", noAi[1]));".into(),
     ] {
         assert!(UI_APP_JS.contains(&part), "{part} is missing");
     }
+    // The text sends the owner to two buttons, so it has to use their names.
+    for key in ["agentsSetDefault", "providersSetPrimaryBtn"] {
+        let labels = values_of(key);
+        for (text, label) in values_of("teamNotRouted").iter().zip(&labels) {
+            let named = format!("\\\"{label}\\\"");
+            assert!(text.contains(&named), "{label}: {text}");
+        }
+    }
+}
+
+/// The English and the Korean text of a key, as they are written in the page.
+fn values_of(key: &str) -> Vec<&'static str> {
+    let values: Vec<_> = UI_APP_JS
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix(&format!("{key}: \""))?
+                .strip_suffix("\",")
+        })
+        .collect();
+    assert_eq!(values.len(), 2, "{key}: {values:?}");
+    values
 }
 
 /// `team_http.rs` shows that a part moves on without its run. A page that compares only the

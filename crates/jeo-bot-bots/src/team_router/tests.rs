@@ -454,6 +454,7 @@ fn a_good_answer_finds_the_bot_and_is_explained_and_logged() {
     assert_eq!(rows[0].baseline_choice, "memo");
 
     // Looking is free.
+    t.signed_in();
     let before = gateway.calls();
     let seen = t
         .orch

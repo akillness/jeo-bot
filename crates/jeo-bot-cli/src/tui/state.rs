@@ -794,6 +794,9 @@ pub struct TuiApp {
     /// Final answers of team runs, by the task that wrote the last step. They are shown
     /// instead of that task's own text, which lacks the list of unfinished parts.
     pub team_answers: BTreeMap<u64, String>,
+    /// What `/team` shows in the main pane in place of this task: the open runs and what the
+    /// owner can type.
+    pub team_card: Option<(u64, String)>,
     pub selected_task_idx: usize,
     pub tasks_view_idx: usize,
     pub counts: TaskCounts,
@@ -848,6 +851,7 @@ impl TuiApp {
             tasks: Vec::new(),
             task_events: BTreeMap::new(),
             team_answers: BTreeMap::new(),
+            team_card: None,
             selected_task_idx: 0,
             tasks_view_idx: 0,
             counts: TaskCounts::default(),

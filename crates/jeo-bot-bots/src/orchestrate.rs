@@ -115,7 +115,7 @@ impl BotOrchestrator {
         dry_run: bool,
     ) -> Result<Vec<TeamWorkerOverview>, BotsError> {
         if !dry_run {
-            self.look_for_a_first_ai();
+            self.look_for_an_ai();
         }
         let view = self.team_view(self.team_config()?, dry_run)?;
         let cfg = &view.cfg;

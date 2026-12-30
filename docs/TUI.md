@@ -28,6 +28,7 @@
 | `Ctrl+B` | Cycle through registered bots. |
 | `Alt+7..9` | Jump directly to task #7..9 in the sidebar. |
 | `Up` / `Down` | Move task selection (`Sidebar`), confirmation choice (`NeedsConfirm` in `Main` or empty `Input`), or scroll answer body (`Main`). |
+| `PageUp` / `PageDown` | Scroll the main pane, also while you write (`Main`, `Input`). |
 | `Enter` | Submit prompt/slash command (`Input`), select picker item, or confirm exact selected `NeedsConfirm` task (`Main` or empty `Input`). |
 | `x` | Cancel selected non-terminal task (`Sidebar`). |
 | `Esc` | Close active popup, or return focus to `Input`. |
@@ -52,10 +53,10 @@ When [the bot team](./TEAM.md) is on, a normal message to the host bot can start
 - The notice line says "The team works on it", with the number of the run. The parts appear as tasks in the sidebar.
 - A part that changes files waits for you like any other task: choose it and press `1`, `2` or `3`.
 - At the end the notice says `The team is done: #<task> has the answer`. Choose that task to read the whole answer.
-- `/team` shows every open run in the main pane: its parts, what waits for you and what to type. This includes runs that you started on the web page or with `jbs team run`.
+- `/team` shows every open run in the main pane: what waits for you, what to type and the parts. This includes runs that you started on the web page or with `jbs team run`. Scroll with `PageUp` and `PageDown`, and choose another task to leave it.
 - `/team approve` starts a plan, `/team <part> done|retry|stop` answers a question about a part, and `/team cancel` stops the run. If several runs are open, put the run first: `/team <run> cancel`.
 
-**In the plain chat** (`jbs --plain`, or `jbs chat --live`)
+**In the plain chat** (`jbs --plain` or `jbs chat`)
 
 | Command | Action |
 |---|---|

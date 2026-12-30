@@ -92,10 +92,10 @@ use thiserror::Error;
 pub const ROOM_LEASE_TTL_MS: i64 = 10 * 60 * 1_000;
 pub const IMPORT_READ_MAX_BYTES: u64 = 512 * 1024;
 
-/// "No AI is connected" says what to do next, so it stands alone.
+/// An error that says what to do next stands alone.
 fn ai_error_text(e: &AiError) -> String {
     match e {
-        AiError::NoProviderConfigured(_) => e.to_string(),
+        AiError::NoProviderConfigured(_) | AiError::NotRouted(_) => e.to_string(),
         e => format!("ai error: {e}"),
     }
 }
@@ -420,6 +420,12 @@ impl BotOrchestrator {
             .with_home(self.home.clone())
             .with_agent_bins(bins.clone());
         self.binary_overrides = bins;
+        self
+    }
+
+    /// Use this AI router, for a host with its own time limits.
+    pub fn with_ai(mut self, ai: AiRouter) -> Self {
+        self.ai = ai;
         self
     }
 
@@ -1979,7 +1985,7 @@ impl BotOrchestrator {
                 Ok(bot) if bot.paused => Err(BotsError::BotPaused(bot.slug).into()),
                 Ok(bot) => {
                     let origin = room_turn_origin(&db, room_id, opts.origin)?;
-                    let history = db.recent_room_messages(room_id, 64).unwrap_or_default();
+                    let history = chat_history::load_room_history(&db, room_id, 64);
                     let total_messages = db.count_room_messages(room_id).ok();
                     let trigger_text = db
                         .room_message_text(handoff.source_seq)

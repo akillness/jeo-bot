@@ -168,6 +168,10 @@ pub enum AiError {
     /// owner sees starts with the same words; the Web UI recognizes them.
     #[error("no AI is connected, so there is no answer. Connect one with `jbs login` (sign in, API key or local model) or in the Web UI under Providers & JEV. `jbs provider list` shows what is ready.")]
     NoProviderConfigured(String),
+    /// No route of `router.json` can answer, but this provider could. The Web UI recognizes the
+    /// words here as well.
+    #[error("the router does not use {0}, which is connected, and nothing else can answer. To use it, run `jbs provider select {0}`, or open Providers & JEV in the Web UI.")]
+    NotRouted(&'static str),
     #[error("http error from provider '{provider}': {message}")]
     Http {
         provider: &'static str,
@@ -1070,6 +1074,36 @@ impl AiRouter {
             || self.read_env("GEMINI_API_KEY").is_some()
             || self.read_env("GOOGLE_API_KEY").is_some()
             || self.read_env("OPENROUTER_API_KEY").is_some())
+    }
+
+    /// Every API provider with a key and every local server that was set up, whether or not
+    /// `router.json` has a route for it.
+    pub fn connected_api_providers(&self) -> Result<Vec<ProviderKind>, AiError> {
+        let mut out = Vec::new();
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::OpenAi,
+            ProviderKind::Gemini,
+            ProviderKind::OpenRouter,
+        ] {
+            let (key, ..) = self.resolve_api_provider_runtime(kind.as_str(), None, None)?;
+            if key.is_some() {
+                out.push(kind);
+            }
+        }
+        let creds = self.home.as_ref().map(|h| h.load_provider_credentials());
+        let creds = creds.transpose().unwrap_or_default().unwrap_or_default();
+        for (kind, env) in [
+            (ProviderKind::Ollama, "OLLAMA_HOST"),
+            (ProviderKind::LlamaCpp, "LLAMA_CPP_BASE_URL"),
+            (ProviderKind::Vllm, "VLLM_BASE_URL"),
+        ] {
+            let saved = creds.providers.get(kind.as_str());
+            if self.read_env(env).is_some() || saved.is_some_and(|e| e.enabled) {
+                out.push(kind);
+            }
+        }
+        Ok(out)
     }
 
     pub fn has_configured_ollama(&self) -> Result<bool, AiError> {

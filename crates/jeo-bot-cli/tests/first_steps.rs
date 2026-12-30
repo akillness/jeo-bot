@@ -152,4 +152,35 @@ fn a_bare_start_opens_the_host_of_the_team() {
     assert!(typed(&jbs, &[], "/quit\n").contains("@jeo"));
     assert!(typed(&jbs, &["chat"], "/quit\n").contains("[@jeo |"));
     assert!(typed(&jbs, &["chat", "--bot", "memo"], "/quit\n").contains("[@memo |"));
+    let gone = jbs.fails(&["chat", "--bot", "nobody"]);
+    assert!(gone.contains("'@nobody' not found"), "{gone}");
+}
+
+#[test]
+fn a_chat_gives_sample_text_only_when_asked() {
+    let jbs = Jbs::new("chat");
+    jbs.ok(&["create", "nubi"]);
+    let ask = "when is high tide?\n/quit\n";
+    let sample = typed(&jbs, &["chat", "--dry-run"], ask);
+    let first = sample.lines().next().unwrap();
+    assert!(
+        first.starts_with("Test chat with @nubi") && first.contains("sample text"),
+        "{sample}"
+    );
+    assert!(sample.contains("[dry-run:nubi]"), "{sample}");
+
+    // Without an AI there is no answer, and with one a real answer.
+    for (signed_in, args) in [
+        (false, &["chat"][..]),
+        (false, &["chat", "--live"]),
+        (true, &["chat"]),
+    ] {
+        if signed_in {
+            jbs.sign_in_codex();
+        }
+        let said = typed(&jbs, args, ask);
+        assert!(said.starts_with("Chatting live with @nubi"), "{said}");
+        assert!(!said.contains("dry-run"), "{said}");
+        assert_eq!(said.contains("High at noon."), signed_in, "{said}");
+    }
 }
