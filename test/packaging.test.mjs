@@ -502,17 +502,23 @@ test("check-version.mjs names the tag that a skipped release left out", (t) => {
 
 const readWorkflow = (name) => fs.readFileSync(path.join(root, ".github/workflows", name), "utf8");
 
+function jobsOf(workflow) {
+  const [, ...parts] = workflow.slice(workflow.indexOf("\njobs:\n")).split(/^ {2}([\w-]+):\n/m);
+  return parts.flatMap((name, i) => (i % 2 ? [] : [{ name, text: parts[i + 1] }]));
+}
+
+const stepsOf = (job) => job.text.split(/^ {6}- /m).slice(1);
+
 test("a dry run of the release workflow cannot write or sign, and its actions are pinned", () => {
   const workflow = readWorkflow("npm-publish.yml");
-  const [, ...parts] = workflow.slice(workflow.indexOf("\njobs:\n")).split(/^ {2}([\w-]+):\n/m);
-  const jobs = parts.flatMap((name, i) => (i % 2 ? [] : [{ name, text: parts[i + 1] }]));
+  const jobs = jobsOf(workflow);
   // The code of the ref can write outputs and variables, so only the input may decide this.
   const onlyRelease = /^ {4}if: \$\{\{ !inputs\.dry_run \}\}$/m;
   assert.doesNotMatch(workflow, /outputs\.release\b/);
   const guarded = jobs.filter(({ text }) => /: write\b|secrets\.NPM_TOKEN/.test(text));
   assert.deepEqual(guarded.map(({ name }) => name), ["earlier", "draft", "publish-release", "publish-npm"]);
   for (const { name, text } of guarded) assert.match(text, onlyRelease, name);
-  const steps = jobs.filter((job) => !guarded.includes(job)).flatMap(({ text }) => text.split(/^ {6}- /m).slice(1));
+  const steps = jobs.filter((job) => !guarded.includes(job)).flatMap(stepsOf);
   const withSecrets = steps.filter((text) => text.includes("secrets."));
   assert.equal(withSecrets.length, 5);
   for (const text of withSecrets) assert.match(text, /^ {8}if: \$\{\{ !inputs\.dry_run && env\.SIGN == 'true' \}\}$/m);
@@ -525,6 +531,201 @@ test("a dry run of the release workflow cannot write or sign, and its actions ar
   }
   assert.doesNotMatch(workflow, /rust-cache|actions\/cache/);
   assert.equal(workflow.match(/actions\/checkout@/g).length, workflow.match(/persist-credentials: false/g).length);
+});
+
+// A bare repository as "origin", and the steps of the job "plan" with their real text.
+function releaseRepo(t) {
+  const dir = makeTempDir(t, "plan");
+  const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: "1" };
+  const git = (cwd, ...args) => {
+    const identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main"];
+    const res = spawnSync("git", [...identity, ...args], { cwd, env, encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr);
+    return res.stdout.trim();
+  };
+  const origin = path.join(dir, "origin.git");
+  const author = path.join(dir, "author");
+  git(dir, "init", "-q", "--bare", origin);
+  git(dir, "init", "-q", author);
+  git(author, "remote", "add", "origin", origin);
+  fs.mkdirSync(path.join(author, "scripts"));
+  const checkVersion = fs.readFileSync(path.join(root, "scripts/check-version.mjs"), "utf8");
+
+  // Leaves a file when a script of the commit runs.
+  const ran = path.join(dir, "script-of-the-commit-ran");
+  const note = `fs.writeFileSync(${JSON.stringify(ran)}, "");\n`;
+  let files = 0;
+  const commit = ({ version = "0.0.4", script = "", packageJson } = {}) => {
+    const pkg = packageJson ?? JSON.stringify({ name: "jeobts", version });
+    fs.writeFileSync(path.join(author, "package.json"), pkg);
+    fs.writeFileSync(path.join(author, "Cargo.toml"), `[workspace.package]\nversion = "${version}"\n`);
+    fs.writeFileSync(path.join(author, "scripts/check-version.mjs"), checkVersion + note + script);
+    fs.writeFileSync(path.join(author, "change"), String((files += 1)));
+    git(author, "add", ".");
+    git(author, "commit", "-q", "--no-gpg-sign", "-m", `change ${files}`);
+    return git(author, "rev-parse", "HEAD");
+  };
+  const push = (id, ...refs) => git(author, "push", "-q", "--force", "origin", ...refs.map((ref) => `${id}:${ref}`));
+
+  // Like actions/checkout with fetch-depth 0: all branches and tags, and the ref itself.
+  const checkout = (ref) => {
+    const clone = fs.mkdtempSync(path.join(dir, "clone-"));
+    git(clone, "init", "-q");
+    git(clone, "remote", "add", "origin", origin);
+    const refs = ["+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"];
+    git(clone, "fetch", "-q", "origin", ...refs, `+${ref}:refs/remotes/pull/5/merge`);
+    git(clone, "checkout", "-q", "--detach", "refs/remotes/pull/5/merge");
+    return clone;
+  };
+
+  const plan = jobsOf(readWorkflow("npm-publish.yml")).find(({ name }) => name === "plan");
+  const [, ...steps] = stepsOf(plan).map((text) => ({
+    id: text.match(/^ {8}id: (.*)$/m)?.[1],
+    script: text.split(/^ {8}run: \|\n/m)[1]?.replace(/^ {10}/gm, ""),
+  }));
+  // Runs the steps after the checkout and returns what the other jobs get from them.
+  const run = (clone, REF, dryRun) => {
+    fs.rmSync(ran, { force: true });
+    const outputs = {};
+    let result = {};
+    for (const [i, { id = `step-${i}`, script }] of steps.entries()) {
+      const file = path.join(clone, `../output-${path.basename(clone)}-${i}`);
+      fs.writeFileSync(file, "");
+      const vars = { REF, DRY_RUN: String(dryRun), TAG: outputs.plan?.tag, GITHUB_OUTPUT: file };
+      result = spawnSync("bash", ["-e", "-c", script], { cwd: clone, env: { ...env, ...vars }, encoding: "utf8" });
+      outputs[id] = Object.fromEntries(fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => l.split(/=(.*)/s)));
+      if (result.status !== 0) break;
+    }
+    const ok = result.status === 0;
+    return { ok, log: result.stdout + result.stderr, handedOn: ok ? outputs.plan : null, scriptRan: fs.existsSync(ran) };
+  };
+  return { git, author, commit, push, checkout, run };
+}
+
+const refuses = (result, reason) => {
+  assert.equal(result.ok, false, result.log);
+  assert.match(result.log, reason);
+  assert.equal(result.scriptRan, false, "a script of a refused commit ran");
+};
+
+test("a release builds exactly the commit that the tag has on GitHub", { skip }, (t) => {
+  const { git, author, commit, push, checkout, run } = releaseRepo(t);
+  const before = commit({ version: "0.0.3" });
+  const released = commit();
+  const later = commit();
+  push(before, "refs/tags/v0.0.3");
+  push(later, "refs/heads/main");
+
+  refuses(run(checkout(released), "v0.0.4", false), /Push the tag v0\.0\.4 first/);
+  git(author, "tag", "-a", "--no-sign", "-m", "x", "v0.0.4", released);
+  for (const kind of ["annotated", "lightweight"]) {
+    push(kind === "annotated" ? "refs/tags/v0.0.4" : released, "refs/tags/v0.0.4");
+    // The push of a tag, and the two ways to name the tag by hand.
+    for (const ref of ["v0.0.4", "refs/tags/v0.0.4"]) {
+      const result = run(checkout("refs/tags/v0.0.4"), ref, false);
+      assert.deepEqual(result.handedOn, { sha: released, version: "0.0.4", tag: "v0.0.4" }, `${kind} ${result.log}`);
+    }
+  }
+
+  // The tag of this checkout is not the one on GitHub: it was moved here, or there since then.
+  const moved = checkout(later);
+  git(moved, "tag", "-f", "--no-sign", "v0.0.4");
+  refuses(run(moved, "v0.0.4", false), /a release always runs from its tag/);
+  const old = checkout("refs/tags/v0.0.4");
+  push(later, "refs/tags/v0.0.4");
+  refuses(run(old, "v0.0.4", false), /a release always runs from its tag/);
+  push(released, "refs/tags/v0.0.4");
+  // A branch that is called like the tag.
+  push(later, "refs/heads/v0.0.4", "refs/heads/refs/tags/v0.0.4");
+  refuses(run(checkout("refs/heads/v0.0.4"), "v0.0.4", false), /a release always runs from its tag/);
+  for (const ref of ["main", released, "v0.0.3", "v0.0.40"]) {
+    refuses(run(checkout("refs/tags/v0.0.4"), ref, false), /A release needs the ref v0\.0\.4/);
+  }
+  // The rules of check-version.mjs still apply.
+  push(before, "refs/tags/v0.0.5");
+  const result = run(checkout("refs/tags/v0.0.4"), "v0.0.4", false);
+  assert.deepEqual([result.ok, result.scriptRan], [false, false], result.log);
+  assert.match(result.log, /Version check FAILED/);
+});
+
+test("the release workflow runs nothing from a commit that is only in a pull request", { skip }, (t) => {
+  const { git, author, commit, push, checkout, run } = releaseRepo(t);
+  const main = commit();
+  push(commit({ version: "0.0.3" }), "refs/tags/v0.0.3");
+  git(author, "checkout", "-q", "--detach", main);
+  const stranger = commit({ script: "process.exit(0);\n" });
+  push(main, "refs/heads/main");
+  push(stranger, "refs/pull/5/head");
+
+  const branch = run(checkout("refs/heads/main"), "main", true);
+  assert.deepEqual(branch.handedOn, { sha: main, version: "0.0.4", tag: "v0.0.4" }, branch.log);
+  assert.equal(branch.scriptRan, true);
+  assert.deepEqual(run(checkout(main), main, true).handedOn?.sha, main, "a commit on a branch");
+
+  for (const ref of [stranger, "refs/pull/5/head"]) {
+    refuses(run(checkout("refs/pull/5/head"), ref, true), /is not on a branch or tag of this repository/);
+    refuses(run(checkout("refs/pull/5/head"), ref, false), /is not on a branch or tag of this repository/);
+  }
+  // Names in the checkout do not count, only branches and tags that GitHub has.
+  const clone = checkout("refs/pull/5/head");
+  git(clone, "tag", "--no-sign", "v0.0.4");
+  git(clone, "branch", "mine");
+  git(clone, "update-ref", "refs/remotes/origin/gone", stranger);
+  refuses(run(clone, "v0.0.4", false), /is not on a branch or tag of this repository/);
+
+  // Read, and pushed to a branch by somebody who may do that.
+  push(stranger, "refs/heads/try/5");
+  assert.equal(run(checkout("refs/heads/try/5"), "try/5", true).handedOn?.sha, stranger);
+});
+
+test("the code of a commit cannot choose what the other release jobs build", { skip }, (t) => {
+  const { commit, push, checkout, run } = releaseRepo(t);
+  const script = `
+    for (const name of ["GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH"]) {
+      if (process.env[name]) fs.appendFileSync(process.env[name], "sha=${"0".repeat(40)}\\nversion=9.9.9\\ntag=v9.9.9\\n");
+    }
+    fs.writeFileSync("package.json", '{ "version": "9.9.9" }');\n`;
+  push(commit({ version: "0.0.3" }), "refs/tags/v0.0.3");
+  const hostile = commit({ script });
+  push(hostile, "refs/heads/main", "refs/tags/v0.0.4");
+  for (const [ref, dryRun] of [["main", true], ["v0.0.4", false]]) {
+    const result = run(checkout("refs/heads/main"), ref, dryRun);
+    assert.equal(result.scriptRan, true);
+    assert.deepEqual(result.handedOn, { sha: hostile, version: "0.0.4", tag: "v0.0.4" }, result.log);
+  }
+  for (const version of ["9.9.9; id", "0.0.4\nsha=x", "0.0.04", "v0.0.4", "0.0.4-rc.1", "", null, ["0.0.4", 1]]) {
+    push(commit({ packageJson: JSON.stringify({ name: "jeobts", version }) }), "refs/heads/odd");
+    refuses(run(checkout("refs/heads/odd"), "odd", true), /package\.json has no version X\.Y\.Z/);
+  }
+
+  // Only the step before the script writes for the other jobs, and they build exactly its commit.
+  const workflow = readWorkflow("npm-publish.yml");
+  const [plan, ...others] = jobsOf(workflow);
+  const outputs = [...plan.text.matchAll(/^ {6}(\w+): \$\{\{ (.*) \}\}$/gm)].map(([, name, from]) => [name, from]);
+  assert.deepEqual(outputs, ["sha", "version", "tag"].map((name) => [name, `steps.plan.outputs.${name}`]));
+  const steps = stepsOf(plan);
+  assert.equal(steps.length, 3);
+  assert.match(steps[1], /^ {8}id: plan$/m);
+  assert.doesNotMatch(steps[1], /scripts\/|require\(/);
+  assert.match(steps[2], /scripts\/check-version\.mjs/);
+  assert.doesNotMatch(steps[2], /^ {8}id:/m);
+  for (const { name, text } of others) {
+    assert.match(text, /^ {4}needs: (plan|\[plan, .*\])$/m, name);
+    const refs = [...text.matchAll(/^ {10}ref: (.*)$/gm)].map(([, ref]) => ref);
+    assert.deepEqual(refs, ["${{ needs.plan.outputs.sha }}"], name);
+  }
+});
+
+test("a release started by hand is a dry run unless it says otherwise", () => {
+  const workflow = readWorkflow("npm-publish.yml");
+  const input = workflow.split(/^ {6}dry_run:\n/m)[1].split(/^\S/m)[0];
+  assert.match(input, /^ {8}type: boolean\n {8}default: true$/m);
+  const guide = fs.readFileSync(path.join(root, "docs/NPM_RELEASE.md"), "utf8");
+  const commands = guide.match(/gh workflow run npm-publish\.yml.*/g);
+  assert.ok(commands.length >= 2);
+  for (const command of commands) {
+    assert.equal(/ref=v\d/.test(command), command.includes("-f dry_run=false"), command);
+  }
 });
 
 test("a release that somebody cancelled is not started again", { skip }, (t) => {

@@ -30,16 +30,20 @@ The bump itself must also bring the new installation text of `README.md` and `RE
 ### Trying the pipeline
 
 ```bash
-gh workflow run npm-publish.yml --ref my-branch -f ref=my-branch -f dry_run=true
+gh workflow run npm-publish.yml --ref my-branch -f ref=my-branch
 ```
 
-This releases nothing. It runs the code of that ref, so it gets no write access and no signing certificates, and its installers are always unsigned.
+This releases nothing: started by hand, the workflow makes a dry run unless you add `-f dry_run=false`. A dry run cannot write to the repository, and it skips every step that signs or publishes, so its installers are always unsigned.
+
+Still, read the code before you try it. A dry run executes it, and GitHub may hand the signing secrets to the macOS and Windows machines even though the signing steps are skipped.
+
+The branch must be in this repository. The workflow refuses a commit that is only in a pull request or a fork, before it runs anything from it. To try a pull request, read its code first, then push it to a branch here.
 
 ## What the workflow does
 
 `.github/workflows/npm-publish.yml` ("Publish npm package") runs these jobs in order:
 
-1. **plan** checks the version against all tags.
+1. **plan** checks that the commit is on a branch or tag of this repository and, for a release, that it is the commit of the tag on GitHub. Then it checks the version against all tags. All other jobs build exactly the commit that it found.
 2. **earlier** fetches what an earlier run already uploaded for this tag.
 3. **verify** (fmt, clippy, tests, parity, package) and the **builds** run in parallel.
 4. **assemble** pins the SHA-256 of every binary in `bin/native-manifest.json` and packs the npm tarball with it.
@@ -64,17 +68,21 @@ Before it publishes, the workflow checks that the tag still points at the commit
 
 The Linux binaries are built on Ubuntu 22.04 and run on **glibc 2.35 or newer** (Ubuntu 22.04, Debian 12, Fedora 36). `packaging/linux/build-packages.sh` fails if a build needs more. Alpine and other musl systems are not supported.
 
+### Who you have to trust
+
+Anybody who can push branches or tags to this repository. Their code runs in a release and can use the signing certificates and the npm token. They could also change the workflow file in their branch and start that version of it. The checks in **plan** do not protect against these people. They protect against the code of a stranger, for example from a pull request, and against a tag that was moved between the start of a run and its checkout.
+
 ### Running a release again
 
-Use "Re-run failed jobs", or start the workflow for the same tag:
+Use "Re-run failed jobs", or start the workflow for the same tag. Without `dry_run=false` it only makes a dry run:
 
 ```bash
-gh workflow run npm-publish.yml --ref v0.0.4 -f ref=v0.0.4
+gh workflow run npm-publish.yml --ref v0.0.4 -f ref=v0.0.4 -f dry_run=false
 ```
 
 An uploaded asset is never replaced. A new run downloads what is already there, adds only what is missing, and uses the uploaded bytes for the smoke test and npm.
 
-- **A file in the draft is bad**, for example because the smoke test fails: every new run would test the same file again. Delete the draft and start the workflow again. This keeps the tag.
+- **A file in the draft is bad**, for example because the smoke test fails: every new run would test the same file again. Delete the draft and start the workflow again with the command above. This keeps the tag.
 
   ```bash
   gh release delete v0.0.4 --yes
@@ -107,10 +115,11 @@ npm publish https://github.com/akillness/jeo-bot/releases/download/v0.0.4/jeobts
 
 Always publish that tarball. A checkout has no manifest, so a package made from it could not download its binary, and an npm version can never be replaced. `prepublishOnly` refuses such a publish.
 
-**From the workflow**: create a granular access token on npmjs.com (read and write, bypass 2FA). For the first version choose "All packages", because `jeobts` does not exist yet and cannot be selected. Afterwards, replace the token with one for `jeobts` only. Store it and run the workflow again for the tag:
+**From the workflow**: create a granular access token on npmjs.com (read and write, bypass 2FA). For the first version choose "All packages", because `jeobts` does not exist yet and cannot be selected. Afterwards, replace the token with one for `jeobts` only. Store it and [run the release again](#running-a-release-again) for the tag:
 
 ```bash
 gh secret set NPM_TOKEN -R akillness/jeo-bot
+gh workflow run npm-publish.yml -R akillness/jeo-bot --ref v0.0.4 -f ref=v0.0.4 -f dry_run=false
 ```
 
 ## Signing

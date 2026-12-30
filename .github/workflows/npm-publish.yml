@@ -1,10 +1,20 @@
 # Releases JeoBts. Push a tag vX.Y.Z to start it; docs/NPM_RELEASE.md explains the flow.
 # rerun-macos-queue-timeout.yml refers to this workflow by its name.
 #
-# A dry run executes the code of any ref. So every job and step that can write to the repository or
-# sees a secret is skipped then, and nothing here uses a cache that such code could fill for a release.
-# Only the input `dry_run` decides that. Outputs and variables of a job cannot, because the code of the
-# ref may have written them. After the push of a tag the input is empty, which counts as false.
+# Whose code runs here: only commits that are on a branch or tag of this repository. The job "plan"
+# checks that before it runs anything from the commit, and refuses commits that are only in a pull
+# request or a fork. All other jobs check out the commit id that it found. So people who can push
+# branches to this repository are trusted: their code runs, and they could change this file too.
+#
+# A dry run is for code that nobody has released yet. Every job that can write to the repository and
+# every step that uses a secret is skipped then, and nothing here uses a cache that such code could
+# fill for a release. Only the input `dry_run` decides that. Outputs and variables of a job cannot,
+# because the code of the commit may have written them. Without the input it is a dry run; only after
+# the push of a tag the input is empty, which counts as false.
+#
+# That is no wall for the signing secrets: the macOS and Windows builds name them, so GitHub may hand
+# them to those machines although the step that uses them is skipped. A dry run is as safe as the code
+# in it, which is one more reason why "plan" refuses commits of strangers.
 name: Publish npm package
 
 on:
@@ -13,13 +23,13 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Release tag to run again, for example v0.0.4. A dry run also accepts a branch or commit"
+        description: "Release tag to run again, for example v0.0.4. A dry run also accepts a branch of this repository, or a commit on one"
         type: string
         required: true
       dry_run:
-        description: "Build and test everything, but do not touch the GitHub release or npm"
+        description: "Build and test everything, but do not sign, and do not touch the GitHub release or npm. Turn it off to release"
         type: boolean
-        default: false
+        default: true
 
 concurrency:
   group: npm-publish-${{ inputs.ref || github.ref_name }}
@@ -45,29 +55,54 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check version and tag
+      # The other jobs use only what this step writes. It runs nothing from the commit: it reads
+      # package.json as data. That is why it comes before the step that does run a script.
+      - name: Check where the commit comes from
         id: plan
         env:
           REF: ${{ inputs.ref || github.ref_name }}
           DRY_RUN: ${{ inputs.dry_run || false }}
         run: |
           set -euo pipefail
-          version=$(node -p "require('./package.json').version")
+          refuse() {
+            echo "::error::$1"
+            exit 1
+          }
+          commit=$(git rev-parse --verify 'HEAD^{commit}')
+          [[ $commit =~ ^[0-9a-f]{40}$ ]] || refuse "HEAD is not a commit id: $commit"
+
+          # Commits of pull requests are in refs/pull/ on GitHub, also those from a fork.
+          git fetch --quiet --prune --force origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
+          if [ -z "$(git branch --remotes --list 'origin/*' --contains "$commit")$(git tag --contains "$commit")" ]; then
+            refuse "$commit is not on a branch or tag of this repository. Read the code, then push it to a branch here"
+          fi
+
+          version=$(git show "$commit:package.json" | node -p 'JSON.parse(fs.readFileSync(0, "utf8")).version')
+          [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || refuse "package.json has no version X.Y.Z"
           tag="v$version"
+
+          if [ "$DRY_RUN" != true ]; then
+            [ "${REF#refs/tags/}" = "$tag" ] || refuse "A release needs the ref $tag, the version in package.json. To try something else, use dry_run"
+            # The tag as GitHub has it now. An annotated tag has a second line with its commit.
+            released=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | awk -v ref="refs/tags/$tag" '
+              $2 == ref { id = $1 }
+              $2 == ref "^{}" { commit = $1 }
+              END { print (commit != "" ? commit : id) }')
+            [ "$commit" = "$released" ] || refuse "Push the tag $tag first; a release always runs from its tag"
+          fi
+          printf 'sha=%s\nversion=%s\ntag=%s\n' "$commit" "$version" "$tag" | tee -a "$GITHUB_OUTPUT"
+
+      # Runs a script of the commit. Nothing uses an output of this step, and no step may follow it.
+      - name: Check the version against all tags
+        env:
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
           if [ "$DRY_RUN" = true ]; then
             node scripts/check-version.mjs
           else
-            node scripts/check-version.mjs --release-tag "${REF#refs/tags/}"
-            if [ "$(git rev-parse HEAD)" != "$(git rev-parse --verify "refs/tags/$tag^{commit}")" ]; then
-              echo "::error::Push the tag $tag first; a release always runs from its tag"
-              exit 1
-            fi
+            node scripts/check-version.mjs --release-tag "$TAG"
           fi
-          {
-            echo "sha=$(git rev-parse HEAD)"
-            echo "version=$version"
-            echo "tag=$tag"
-          } | tee -a "$GITHUB_OUTPUT"
 
   verify:
     name: Verify (fmt, clippy, tests, parity, package)

@@ -1,5 +1,7 @@
 //! Public origin, pairing, paired-device scope, proxy key and owner confirmation, over HTTP.
 
+mod remote_reader;
+
 use super::*;
 use jeo_bot_types::HostingConfigFile;
 
@@ -1292,5 +1294,271 @@ fn a_paired_device_neither_sees_nor_changes_the_folders_of_a_bot() {
     );
     let resp = s.local("POST", "/api/ui/bots/sec/config", &owner, Some(&body));
     assert_eq!(http_status(&resp), 200, "{resp}");
+    s.stop();
+}
+
+/// Reads what is still coming, and says whether the server ends the stream within a minute.
+fn server_closes(stream: &mut TcpStream) -> bool {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut chunk = [0u8; 4096];
+    while Instant::now() < deadline {
+        match stream.read(&mut chunk) {
+            Ok(0) => return true,
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// What a tunnel sends that rewrites `Host` to the local address.
+fn tunnelled<'a>(more: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut headers = vec![
+        ("X-Forwarded-For", "203.0.113.9"),
+        ("X-Forwarded-Proto", "https"),
+    ];
+    headers.extend(more);
+    headers
+}
+
+#[test]
+fn a_forwarded_request_is_never_local_even_without_a_public_address() {
+    let s = Server::start("forwarded");
+    let owner = s.owner();
+    let bearer = format!("Bearer {}", s.token);
+    let key = format!(
+        "Bearer {}",
+        crate::load_or_create_proxy_key(&s.home).unwrap()
+    );
+    let login = json!({ "token": s.token });
+    let rpc = json!({ "jsonrpc": "2.0", "id": 1, "method": "bots.list", "params": {} });
+
+    for stage in ["never saved", "removed", "broken file"] {
+        match stage {
+            "removed" => {
+                assert_eq!(http_status(&s.set_public(&owner, Some(PUBLIC))), 200);
+                assert_eq!(http_status(&s.set_public(&owner, None)), 200);
+            }
+            "broken file" => fs::write(s.home.root.join("hosting.json"), "{ not json").unwrap(),
+            _ => {}
+        }
+        for forwarded in [
+            ("X-Forwarded-For", "203.0.113.9"),
+            ("x-forwarded-for", ""),
+            ("X-FORWARDED-FOR", "127.0.0.1"),
+            ("Forwarded", "for=203.0.113.9"),
+            ("X-Forwarded-Host", PUBLIC_HOST),
+            ("X-Forwarded-Proto", "https"),
+            ("Via", "1.1 proxy"),
+            ("X-Real-IP", "203.0.113.9"),
+            ("CF-Connecting-IP", "203.0.113.9"),
+        ] {
+            let say = format!("{stage}, {forwarded:?}");
+            // The page and its API, also with the owner's token or cookie.
+            for (method, path, auth, body) in [
+                ("GET", "/", ("Accept", "text/html"), None),
+                ("GET", "/api/ui/state", ("Authorization", &*bearer), None),
+                ("GET", "/api/ui/state", ("Cookie", &*owner.cookie), None),
+                ("GET", "/api/ui/events", ("Cookie", &*owner.cookie), None),
+                ("POST", "/api/ui/auth", ("Accept", "*/*"), Some(&login)),
+            ] {
+                let resp = s.call(method, path, &[forwarded, auth], body);
+                assert_eq!(http_status(&resp), 403, "{say} {path}: {resp}");
+                assert!(set_cookies(&resp).is_empty(), "{resp}");
+                let answer = http_json_body(&resp);
+                assert_eq!(answer["error"], "public_address_not_saved", "{say}");
+                let message = answer["message"].as_str().unwrap();
+                assert!(message.contains("save the public address"), "{message}");
+            }
+            // The rest of the server.
+            for (method, path, token, body) in [
+                ("POST", "/rpc", &bearer, Some(&rpc)),
+                ("GET", "/v1/bots", &bearer, None),
+                ("GET", "/v1/models", &bearer, None),
+                ("GET", "/v1/models", &key, None),
+                ("POST", "/v1/chat/completions", &key, Some(&rpc)),
+                ("POST", "/v1/messages", &key, Some(&rpc)),
+            ] {
+                let resp = s.call(method, path, &[forwarded, ("Authorization", token)], body);
+                assert_eq!(http_status(&resp), 403, "{say} {path}: {resp}");
+                assert!(resp.contains("public_origin_forbidden"), "{say}: {resp}");
+            }
+        }
+        // Programs and browsers on this computer notice nothing.
+        for (method, path, token, body) in [
+            ("GET", "/api/ui/state", &bearer, None),
+            ("GET", "/v1/bots", &bearer, None),
+            ("GET", "/v1/models", &key, None),
+            ("POST", "/rpc", &bearer, Some(&rpc)),
+        ] {
+            let resp = s.call(method, path, &[("Authorization", token)], body);
+            assert_eq!(http_status(&resp), 200, "{stage} {path}: {resp}");
+        }
+        assert_eq!(http_status(&s.call("GET", "/", &[], None)), 200);
+    }
+    // A server that starts with the broken file has no address, and is just as strict.
+    let restarted = hosting::PublicOrigin::resolve(&s.home, None).unwrap();
+    assert_eq!(restarted.current(), None);
+    let headers = BTreeMap::from([("x-forwarded-for".to_string(), String::new())]);
+    assert!(restarted.is_public_request(&headers));
+    s.stop();
+}
+
+#[test]
+fn a_paired_device_is_out_when_the_public_address_is_removed() {
+    let s = Server::start("address-removed");
+    let owner = s.owner();
+    s.set_public(&owner, Some(PUBLIC));
+    let (phone, _) = s.pair(&owner, "phone");
+    let state = |headers: &[(&str, &str)]| {
+        let mut headers = headers.to_vec();
+        headers.push(("Cookie", phone.cookie.as_str()));
+        s.call("GET", "/api/ui/state", &headers, None)
+    };
+    let open_stream = |host: &str, forwarded: &str| {
+        let mut stream = connect_loopback_with_retry(s.addr);
+        write!(
+            stream,
+            "GET /api/ui/events HTTP/1.1\r\nHost: {host}\r\n{forwarded}Cookie: {}\r\n\r\n",
+            phone.cookie
+        )
+        .unwrap();
+        let start = read_sse_until(&mut stream, "event: snapshot", Duration::from_secs(60));
+        assert!(start.contains("event: snapshot"), "{start}");
+        stream
+    };
+    let resp = state(&tunnelled(&[]));
+    assert_eq!(http_status(&resp), 200, "{resp}");
+    assert_eq!(http_json_body(&resp)["is_owner"], false);
+    let here = format!("127.0.0.1:{}", s.addr.port());
+    let streams = [
+        open_stream(PUBLIC_HOST, ""),
+        open_stream(&here, "X-Forwarded-For: 203.0.113.9\r\n"),
+    ];
+
+    assert_eq!(http_status(&s.set_public(&owner, None)), 200);
+    for mut stream in streams {
+        assert!(server_closes(&mut stream), "a stream of the old address");
+    }
+    let resp = state(&tunnelled(&[]));
+    assert_eq!(http_status(&resp), 403, "{resp}");
+    assert_eq!(http_json_body(&resp)["error"], "public_address_not_saved");
+    assert_eq!(http_status(&state(&[("Host", PUBLIC_HOST)])), 403);
+    let mut post = tunnelled(&[("Origin", PUBLIC), ("X-Jeo-Csrf-Token", &phone.csrf)]);
+    post.push(("Cookie", &phone.cookie));
+    let task = json!({ "bot": "sec", "prompt": "hello" });
+    let resp = s.call("POST", "/api/ui/tasks", &post, Some(&task));
+    assert_eq!(http_status(&resp), 403, "{resp}");
+    // A proxy that keeps the old name and adds nothing does not become a local program either.
+    let bearer = format!("Bearer {}", s.token);
+    for path in ["/v1/models", "/v1/bots"] {
+        let old = [("Host", PUBLIC_HOST), ("Authorization", bearer.as_str())];
+        let resp = s.call("GET", path, &old, None);
+        assert_eq!(http_status(&resp), 403, "{path}: {resp}");
+        assert!(resp.contains("invalid_host"), "{resp}");
+    }
+
+    // Saved again, the device is known as before.
+    assert_eq!(http_status(&s.set_public(&owner, Some(PUBLIC))), 200);
+    assert_eq!(http_status(&state(&tunnelled(&[]))), 200);
+    s.stop();
+}
+
+/// Sends the bytes as they are, ends the request and reads until the server closes.
+fn send_bytes(addr: SocketAddr, request: &str) -> String {
+    let mut stream = connect_loopback_with_retry(addr);
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+#[test]
+fn no_spelling_of_a_request_hides_that_it_was_forwarded() {
+    let s = Server::start("spelling");
+    let port = s.addr.port();
+    let rest = format!("Authorization: Bearer {}\r\n", s.token);
+    let get = |line: &str, headers: &str| {
+        send_bytes(s.addr, &format!("GET {line}\r\n{headers}{rest}\r\n"))
+    };
+    let host = format!("Host: 127.0.0.1:{port}\r\n");
+    let plain = get("/v1/bots HTTP/1.1", &host);
+    assert_eq!(http_status(&plain), 200, "{plain}");
+
+    // A proxy may read these lines in another way than this server, so none of them is accepted.
+    for odd in [
+        "X-Pad: a\r\n \r\nX-Forwarded-For: 203.0.113.9\r\n",
+        "X-Pad: a\r\n\t\r\nX-Forwarded-For: 203.0.113.9\r\n",
+        "X-Pad: a\r\n X-Forwarded-For: 203.0.113.9\r\n",
+        "X-Pad: a\n\nX-Forwarded-For: 203.0.113.9\r\n",
+        "X-Pad: a\nX-Forwarded-For: 203.0.113.9\r\n",
+        "X-Pad: a\rX-Forwarded-For: 203.0.113.9\r\n",
+        "X-Forwarded-For : 203.0.113.9\r\n",
+        "X-Forwarded-For\r\n",
+        "X-Forwarded-For\0: 203.0.113.9\r\n",
+        ": 203.0.113.9\r\n",
+    ] {
+        let resp = get("/v1/bots HTTP/1.1", &format!("{host}{odd}"));
+        assert_eq!(http_status(&resp), 400, "{odd:?}: {resp}");
+    }
+    // Cut off before the end of the headers, where the proxy's own header would have come.
+    let cut = send_bytes(s.addr, &format!("GET /v1/bots HTTP/1.1\r\n{host}{rest}"));
+    assert_eq!(http_status(&cut), 400, "{cut}");
+    // Two hosts or origins: which one counts would be a guess.
+    for twice in [&*host, "Host: team.example.ts.net\r\n"] {
+        let resp = get("/v1/bots HTTP/1.1", &format!("{host}{twice}"));
+        assert_eq!(http_status(&resp), 400, "{twice}: {resp}");
+    }
+
+    // These are fine, and count.
+    for forwarded in [
+        "X-Forwarded-For: 127.0.0.1\r\nX-Forwarded-For: 203.0.113.9\r\n",
+        "X-Forwarded-For:\r\n",
+        "x-FORWARDED-for:   \r\n",
+        "Connection: x-forwarded-for\r\nX-Forwarded-For: 203.0.113.9\r\n",
+    ] {
+        for version in ["HTTP/1.1", "HTTP/1.0"] {
+            for host in [&*host, "Host: localhost\r\n", "Host: [::1]\r\n", ""] {
+                let headers = format!("{host}{forwarded}");
+                let resp = get(&format!("/v1/bots {version}"), &headers);
+                assert_eq!(http_status(&resp), 403, "{version} {headers:?}: {resp}");
+                assert!(resp.contains("public_origin_forbidden"), "{resp}");
+                let resp = get(&format!("/api/ui/state {version}"), &headers);
+                assert_eq!(http_status(&resp), 403, "{version} {headers:?}: {resp}");
+            }
+        }
+    }
+    // Without a host name nobody gets to the page or to /rpc.
+    for path in ["/", "/api/ui/state", "/rpc"] {
+        let resp = get(&format!("{path} HTTP/1.0"), "");
+        assert_eq!(http_status(&resp), 403, "{path}: {resp}");
+    }
+    // A whole address in the request line opens nothing.
+    for target in [
+        format!("http://127.0.0.1:{port}/v1/bots"),
+        format!("http://127.0.0.1:{port}/api/ui/state"),
+        format!("http://127.0.0.1:{port}/"),
+        "//127.0.0.1/v1/bots".to_string(),
+    ] {
+        for headers in [host.clone(), format!("{host}X-Forwarded-For: 1\r\n")] {
+            let resp = get(&format!("{target} HTTP/1.1"), &headers);
+            assert!(http_status(&resp) >= 400, "{target}: {resp}");
+        }
+    }
+
+    // One request for each connection: what follows it is never read as a second one.
+    let one = format!("GET /v1/bots HTTP/1.1\r\n{host}{rest}\r\n");
+    let forwarded = format!("GET /healthz HTTP/1.1\r\n{host}X-Forwarded-For: 1\r\n\r\n");
+    let resp = send_bytes(s.addr, &format!("{forwarded}{one}{one}"));
+    assert_eq!(http_status(&resp), 200, "{resp}");
+    assert_eq!(resp.matches("HTTP/1.1 ").count(), 1, "{resp}");
+    assert!(resp.contains("Connection: close"), "{resp}");
     s.stop();
 }
