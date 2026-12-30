@@ -43,6 +43,9 @@ Anybody in a Discord or Slack channel can write to your bot. `JeoBts` therefore 
   jbs edit secretary --agent claude
   ```
 
+- **Signed webhooks need a bot with a fixed AI.** Discord and Slack want an answer within seconds, so there `JeoBts` does not look for a signed-in agent by itself, as it does when it polls. Set the bot to `claude`, `pi`, `jeo` or an API provider as above. The router, or an API key in the environment of `jbs serve`, also works.
+- **A channel that only sends** (just a webhook address) gives no warning, because no bot answers there.
+
 **Channel users can never confirm anything.** Work that changes files waits for you in **Tasks & Queue** or `jbs tasks list`.
 
 **Channel messages never start team work.** The bot of the channel answers alone, also if it is the host of your [team](./WEB_UI.md#team-page).
@@ -54,7 +57,7 @@ What you write in the Web UI counts as yours, so the bot may use every agent the
 - **Chat & Rooms**, with a Discord or Slack session open: the bot answers you in the Web UI. Nothing is posted to the channel.
 - **Ask the bot** on the card of such a session takes your text there.
 - **Post to channel** on the same card posts your text to the channel as it is. The bot is not asked.
-- **Answer new messages** on the same card fetches new channel messages once and lets the bot answer them in the channel. These still count as messages from strangers.
+- **Answer new messages** on the same card fetches new channel messages once and lets the bot answer them in the channel. The first time, it only marks where to start: older messages get no answer. The messages still count as written by strangers.
 
 Programs can ask the bot as you and post its answer to the channel: `POST /api/ui/sessions/<id>/dispatch` with `"action": "ask_and_send"`. Everybody in the channel can read that answer.
 
@@ -106,6 +109,8 @@ jbs channel test ops-slack --dry-run --json
 jbs channel send ops-slack --message "Daily brief" --thread-ts 1700000000.000100
 ```
 
+`--require-mention` skips messages without an `@mention`. It does not check who is mentioned: a message to a colleague counts too. To limit who can write to the bot, use `--allowed-users`.
+
 ## Local Polling vs. Signed Webhook Ingress
 
 Choose **local polling** (`jbs channel listen`) when running locally behind NAT/firewall with no public endpoint. Choose **signed webhook ingress** (`jbs serve`) when exposing `POST /v1/channels/slack/events` or `POST /v1/channels/discord/interactions` behind a TLS reverse proxy or tunnel. `jbs ui` accepts the same two webhook addresses, also on the public address that you set in [Devices & hosting](./HOSTING.md#2-make-it-reachable).
@@ -119,6 +124,8 @@ Choose **local polling** (`jbs channel listen`) when running locally behind NAT/
 | Minimum interval / errors | `CHANNEL_POLL_MIN_INTERVAL_SECS = 5`; transient multi-poll errors warn, sleep & retry (`--once` returns error) | Event-driven; bounded worker pool (`8` workers, queue `64`, FIFO serialized per room, panic-guarded via `catch_unwind`) |
 | Body size / timeout | N/A (outbound GET) | `MAX_CHANNEL_WEBHOOK_BODY_BYTES = 262144` (256 KiB, `413`/`501` slot-released `1 s` drain deadline), `10 s` total request read deadline (`408`) |
 | Reply behavior | Discord `message_reference`; Slack in-thread `thread_ts` | Discord flushes `type: 5` (< 3 s) before releasing worker, then `PATCH .../messages/@original` / overflow `POST` / `DELETE` on `NO_REPLY` / sanitized failure `PATCH` on error; Slack flushes `200 {"ok": true, "accepted": true}` (< 3 s) before releasing worker, then `chat.postMessage` reply or sanitized failure notice |
+
+The first check of a channel only marks where to start. Older messages get no answer.
 
 ```bash
 # Local polling bridge (single poll dry-run or continuous loop)

@@ -17,9 +17,9 @@ JeoBts bots can now work as a team, keep running in the background and be used f
 - **Installers**: `.pkg` for macOS, a setup program for Windows, `.deb` and `.tar.gz` for Linux, and install scripts for all three. Linux ARM64 and Windows ARM64 are new. The installers are not signed yet, so the system asks before the first start.
 - **Bun and npm need no manual download any more**: The first `jbs` fetches the program of the same version once and checks its size and SHA-256. The package still has no `postinstall` script. On macOS and Linux it also works with Bun alone.
 - **Pictures and personality for bots**: The bot editor in the Web UI, and `--avatar`, `--soul-file`, `--skills`, `--tools` and `--clear` on the command line.
-- **Project folder in the bot editor**: Set the project folder and the working folder of a bot in the Web UI, on the computer that runs JeoBts. If you allow a team member to change files and something is missing, the editor opens at that field.
-- **Get started**: The first page of the Web UI leads through three steps: connect an AI, add the starter bots, talk to Jeo. You can hide them.
-- **Early warning for channels**: `jbs channel add`, `jbs channel listen`, `jbs edit` and the channel card in the Web UI say at once when a bot cannot answer in its channel, which agents are the reason, and what to change.
+- **Project folder in the bot editor**: Set the project folder and the working folder of a bot in the Web UI, on the computer that runs JeoBts. If you allow a team member to change files and something is missing, the editor opens at that field. It also says when a stored folder cannot be found any more.
+- **Get started**: The first page of the Web UI leads through three steps: connect an AI, add the starter bots or your own, get a first answer. You can hide them.
+- **Early warning for channels**: `jbs channel add`, `jbs channel listen`, `jbs edit` and the channel card in the Web UI say at once when a bot cannot answer in its channel, which agents are the reason, and what to change. They also say when only signed webhooks are affected, because these need a bot with a fixed AI.
 - **A key for other programs**: `jbs proxy-key` prints a key that opens only the model routes of `jbs serve`. Use it instead of the token in `daemon.token`, which opens everything.
 
 ### Changed
@@ -27,7 +27,7 @@ JeoBts bots can now work as a team, keep running in the background and be used f
 - **People in Discord and Slack channels never chat with an agent that has tools.** Bots answer them through `claude`, `pi`, `jeo` or an API provider. If a bot in a channel is fixed to `codex`, `agy`, `gemini` or `opencode`, give it one of those instead.
 - **Programs cannot confirm for you**: `owner_confirmed` is ignored on `/rpc`. Confirm in the Web UI, the TUI or with `jbs`.
 - **The Web UI opens with the host of your team** and in the language of your browser.
-- **Clearer buttons for channel sessions**: **Post to channel** posts your text, **Ask the bot** takes it to the chat, and **Answer new messages** lets the bot answer in the channel. Several other texts now say what really happens.
+- **Clearer buttons for channel sessions**: **Ask the bot** takes your text to the chat, and so does `Enter`. **Post to channel** posts it for everybody to read, and **Answer new messages** lets the bot answer in the channel. The first time, it only marks where to start. The card explains the buttons, and a room says so when a message calls no bot.
 - **Providers & JEV starts with Connect an AI.** The Korean guides now say "연결 코드" like the page.
 - **The launcher prefers the program of its own version.** Older files in `~/.jeo-bot/bin` no longer win over it. `JEO_BOT_BIN` still does.
 
