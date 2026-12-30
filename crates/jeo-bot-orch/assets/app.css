@@ -1937,6 +1937,12 @@ textarea:focus-visible,
   flex-basis: 100%;
 }
 
+.session-hints {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .session-actions {
   display: flex;
   flex-wrap: wrap;

@@ -1669,7 +1669,7 @@ impl BotOrchestrator {
     ) -> Result<(), BotsError> {
         let bot = self.home.load_bot(&channel.bot_slug)?;
         // Signed webhooks ask this when a message arrives, to refuse it at once. While the
-        // channel is being set up, `channel_problem` tells the owner the same.
+        // channel is being set up, `channel_problems` tells the owner the same.
         // A coding bot outside a room parks a confirmation card and starts no chat agent.
         let parks_coding = bot.role == Some(AgentRole::Coding) && channel.room_id.is_none();
         let pinned_cli = bot
@@ -2058,6 +2058,7 @@ impl BotOrchestrator {
             cursor: cursor.clone(),
             dry_run: opts.dry_run,
             poll_errors: 0,
+            first_poll: false,
         };
 
         loop {
@@ -2251,6 +2252,7 @@ impl BotOrchestrator {
         // First poll with no saved cursor seeds cursor to the latest ID (or "0" on an empty channel)
         // without replying to historical messages.
         if seeding {
+            report.first_poll = true;
             let mut latest: Option<String> = None;
             for msg in &items {
                 let Some(id) = msg
@@ -2711,6 +2713,7 @@ impl BotOrchestrator {
         // First poll with no saved cursor seeds cursor to the latest ts (or "0.0" on an empty channel)
         // without replying to historical messages.
         if seeding {
+            report.first_poll = true;
             let mut latest: Option<String> = None;
             for msg in &items {
                 let Some(ts) = msg
@@ -3628,6 +3631,10 @@ pub(crate) mod tests {
             .channel_listen_with_transport("disc-seed", &opts, &seed_transport)
             .unwrap();
         assert_eq!(seed_r.messages_seen, 2);
+        assert!(
+            seed_r.first_poll,
+            "the owner hears why nothing was answered"
+        );
         assert_eq!(seed_r.messages_processed, 0);
         assert_eq!(seed_r.replies_sent, 0);
         assert_eq!(seed_r.cursor.as_deref(), Some("2002"));
@@ -3645,6 +3652,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(dry_r.messages_processed, 1);
+        assert!(!dry_r.first_poll);
         assert_eq!(dry_r.replies_sent, 0);
         let db = orch.home.open_db().unwrap();
         assert_eq!(

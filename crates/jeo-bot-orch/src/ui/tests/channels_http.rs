@@ -22,20 +22,65 @@ fn a_channel_whose_bot_may_not_answer_strangers_is_saved_with_a_warning() {
         }),
     );
     assert_eq!(status, 201, "a warning never stops saving: {body}");
-    let problem = json!({"code": "agent_not_allowed", "bot": "helper", "agents": ["codex"]});
-    assert_eq!(body["problem"], problem);
+    let problems = json!([
+        {"code": "agent_not_allowed", "bot": "helper", "agents": ["codex"], "ready": []}
+    ]);
+    assert_eq!(body["problems"], problems);
     let (_, body) = server.get("/api/ui/channels");
-    assert_eq!(body["channels"][0]["problem"], problem);
+    assert_eq!(body["channels"][0]["problems"], problems);
 
     // An agent that can answer without tools is fine, and the warning goes away.
     use_agent("agent:claude");
     let (_, body) = server.get("/api/ui/channels");
-    assert_eq!(body["channels"][0]["problem"], Value::Null);
+    assert_eq!(body["channels"][0]["problems"], json!([]));
+
+    // For signed webhooks an automatic bot is not enough, whoever is signed in.
+    use_agent("auto");
+    let secret = json!({ "signing_secret_env": "JEO_TEST_SECRET_THAT_IS_NOT_SET" });
+    let (status, body) = server.post("/api/ui/channels/news/update", &secret);
+    assert_eq!(status, 200, "{body}");
+    // An API key in the environment of the person who runs the tests would do.
+    if !jeo_bot_bots::has_any_provider_env() {
+        assert_eq!(body["problems"][0]["code"], "webhook_needs_ai", "{body}");
+    }
+}
+
+#[test]
+fn a_room_message_says_which_bots_it_calls() {
+    let server = Server::start("room-called");
+    let (status, body) = server.post(
+        "/api/ui/rooms",
+        &json!({ "name": "war room", "members": ["sec"] }),
+    );
+    assert_eq!(status, 201, "{body}");
+    let id = body["room"]["id"].as_str().unwrap().to_string();
+    let session = json!({ "kind": "room", "title": "war room", "room_id": id });
+    let (status, body) = server.post("/api/ui/sessions", &session);
+    assert_eq!(status, 201, "{body}");
+    let session = body["session"]["id"].as_str().unwrap().to_string();
+    // The shown name does not call a bot, only the short one does.
+    for (text, called) in [
+        ("@Security hello", json!([])),
+        ("@sec hello", json!(["sec"])),
+    ] {
+        let body = json!({ "text": text, "dry_run": true });
+        let (status, got) = server.post(&format!("/api/ui/rooms/{id}/post"), &body);
+        assert_eq!((status, &got["called"]), (202, &called), "{text}");
+        let body = json!({ "prompt": text, "dry_run": true });
+        let (status, got) = server.post(&format!("/api/ui/sessions/{session}/dispatch"), &body);
+        assert_eq!((status, &got["called"]), (202, &called), "{text}");
+    }
 }
 
 #[test]
 fn the_page_has_a_text_for_every_channel_problem() {
-    for code in ["agent_not_allowed", "routes_not_allowed", "no_provider"] {
+    for code in [
+        "agent_not_allowed",
+        "routes_not_allowed",
+        "no_routes",
+        "webhook_needs_ai",
+        "no_provider",
+    ] {
         let key = format!("\n      channelProblem_{code}: ");
         assert_eq!(UI_APP_JS.matches(&key).count(), 2, "{code} in EN and KO");
     }

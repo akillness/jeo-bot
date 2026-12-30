@@ -132,12 +132,14 @@ impl Request<'_> {
             "config": config,
             "workers": workers,
             "templates": team_templates(),
-            // Bots that may not change files where they work now, whatever their access is.
+            // Bots that cannot change files where they work now, whatever their access is, and why.
             "no_coding_folder": bots
                 .iter()
-                .filter(|b| !bot_folders::can_code_in_its_folder(&self.orch.home, b))
-                .map(|b| b.slug.as_str())
-                .collect::<Vec<_>>(),
+                .filter_map(|b| {
+                    let gap = bot_folders::coding_folder_gap(&self.orch.home, b)?;
+                    Some((b.slug.clone(), json!(gap)))
+                })
+                .collect::<Map<String, Value>>(),
             "runs": listed_runs(&runs, &bots),
             "executor_live": self.ui_state.executor.is_some(),
             "dry_run": self.ui_state.dry_run,

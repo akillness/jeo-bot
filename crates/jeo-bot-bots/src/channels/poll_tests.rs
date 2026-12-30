@@ -130,6 +130,27 @@ fn a_room_bot_that_cannot_answer_does_not_block_the_channel() {
 }
 
 #[test]
+fn the_first_poll_only_marks_where_to_start_and_says_so() {
+    let (base, orch) = setup_orch();
+    orch.channel_add(channel("slack-first", ChannelKind::Slack, "ops", None))
+        .unwrap();
+    let message = |ts: &str| json!({"ts": ts, "user": "U1", "text": "hello"});
+    let (url, _, server) = spawn_mock_server(vec![
+        ok(json!({"ok": true, "messages": [message("100.000100")]})),
+        ok(json!({"ok": true, "messages": [message("101.000100")]})),
+        ok(json!({"ok": true, "ts": "1.2"})),
+    ]);
+    let first = listen(&orch, "slack-first", 1, &url, AskOptions::default());
+    assert!(first.first_poll);
+    assert_eq!((first.messages_processed, first.replies_sent), (0, 0));
+    let next = listen(&orch, "slack-first", 1, &url, AskOptions::default());
+    assert!(!next.first_poll);
+    assert_eq!((next.messages_processed, next.replies_sent), (1, 1));
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn slack_poll_answers_replies_in_a_thread_it_already_answered() {
     let (base, orch) = setup_orch();
     orch.channel_add(channel("slack-thread", ChannelKind::Slack, "ops", None))

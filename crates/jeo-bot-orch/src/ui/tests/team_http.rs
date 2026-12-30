@@ -608,7 +608,7 @@ fn the_owner_sets_both_folders_of_a_bot_in_the_editor() {
     let (_, got) = server.get("/api/ui/bots/sec");
     assert_eq!(got["folders"]["workspace"], json!(show(&notes)));
     assert_eq!(got["folders"]["coding_workspace"], json!(show(&app)));
-    assert_eq!(got["folders"]["can_code"], true);
+    assert_eq!(got["folders"]["gap"], Value::Null);
     assert_eq!(got["folders"]["locked"], false);
     // Lists go to every open page, so they keep the short form.
     assert_eq!(got["bot"]["coding_workspace"], ".../app");
@@ -729,15 +729,46 @@ fn the_team_page_knows_which_bots_have_no_folder_for_code() {
     let (_, page) = server.get("/api/ui/team");
     assert_eq!(
         page["no_coding_folder"],
-        json!([]),
+        json!({}),
         "a project folder is set"
     );
-    // A folder inside the settings of JeoBts stands for every protected one.
+    let look = |want_gap: Value, want_problems: Value| {
+        let (_, page) = server.get("/api/ui/team");
+        assert_eq!(page["no_coding_folder"]["sec"], want_gap);
+        let (_, got) = server.get("/api/ui/bots/sec");
+        assert_eq!(got["folders"]["gap"], want_gap);
+        assert_eq!(got["folders"]["problems"], want_problems);
+    };
     let mut bot = server.home.load_bot("sec").unwrap();
+    let project = bot.workspace.clone();
+    // A protected folder is fine for chatting, like the one of the starter bots.
+    #[cfg(unix)]
+    {
+        bot.workspace = "/etc".to_string();
+        server.home.save_bot(&bot).unwrap();
+        let fine = json!({ "workspace": null, "coding_workspace": null });
+        look(json!("none"), fine);
+        bot.workspace = project;
+    }
+    // A folder inside the settings of JeoBts stands for every protected one.
     bot.coding_workspace = Some(server.home.root.to_string_lossy().into_owned());
     server.home.save_bot(&bot).unwrap();
-    let (_, page) = server.get("/api/ui/team");
-    assert_eq!(page["no_coding_folder"], json!(["sec"]));
-    let (_, got) = server.get("/api/ui/bots/sec");
-    assert_eq!(got["folders"]["can_code"], false);
+    let protected = json!({ "workspace": null, "coding_workspace": "protected" });
+    look(json!("gone"), protected);
+
+    // The owner renames the project: the editor says what is wrong with the stored folder.
+    let app = server.base.join("app");
+    fs::create_dir_all(&app).unwrap();
+    bot.coding_workspace = Some(app.to_string_lossy().into_owned());
+    let bot = server.home.save_bot(&bot).unwrap();
+    look(
+        Value::Null,
+        json!({ "workspace": null, "coding_workspace": null }),
+    );
+    fs::rename(&app, server.base.join("app-2")).unwrap();
+    let missing = json!({ "workspace": null, "coding_workspace": "missing" });
+    look(json!("gone"), missing);
+    fs::remove_dir_all(&bot.workspace).unwrap();
+    let both = json!({ "workspace": "missing", "coding_workspace": "missing" });
+    look(json!("gone"), both);
 }

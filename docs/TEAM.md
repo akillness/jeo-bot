@@ -171,7 +171,7 @@ A starter bot such as Dalkak is read-only and has no project folder. Its own fol
 
 **In the Web UI**, on the computer that runs JeoBts:
 
-1. On the Team page, open Dalkak and turn on **May change files**. The bot editor opens at the setting that is missing.
+1. On the Team page, open Dalkak and turn on **May change files**. The bot editor opens at the setting that is missing. A paired device shows only a note, because it cannot change bots.
 2. Under **Access**, choose that it may change files. Under **Project folder for code**, enter your folder, for example `~/projects/my-app`. Save.
 3. Save the team too.
 
@@ -421,7 +421,7 @@ There is one more safety rule for Discord and Slack. A person in a channel may w
 | "No AI is connected" | Nothing is signed in, there is no API key and no local model. Run `jbs login`, or press **Connect an AI** on the Team page |
 | "The router does not use the connected AI" | You are signed in, but `router.json` does not name that AI. Run the command that `jbs team` shows, for example `jbs provider select codex-cli`, or press **Choose an AI** on the Team page |
 | The coder writes text and changes no files | It may not change files, or **Who splits the request** is set to split only lists. See [Before Files Change](#before-files-change) |
-| The coder cannot find your project | It works in another folder. Set yours under **Project folder for code** in the bot editor, or with `jbs edit <bot> --coding-workspace <folder>` |
+| The coder cannot find your project | It works in another folder, or the folder was renamed. Set yours under **Project folder for code** in the bot editor, or with `jbs edit <bot> --coding-workspace <folder>` |
 | A run stands still | It probably waits for you. Run `jbs team show <run> --wait`, or look at the pages **Team** and **Tasks & Queue** |
 | "This page only watches" | This `jbs ui` was started with `--no-executor`, or you use `jbs serve`. Start `jbs ui` without that option |
 | "Too many runs are open" | Finish or cancel runs that wait for you: `jbs team runs`, then `jbs team cancel <run>` |

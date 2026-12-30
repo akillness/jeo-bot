@@ -141,11 +141,30 @@ fn whole_path(raw: &str, user_home: Option<&Path>) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-/// Whether this bot could change files where it works now. The folder of the starter bots cannot
-/// be used for that: it lies in a hidden folder of the user.
-pub(crate) fn can_code_in_its_folder(home: &BotHome, bot: &BotConfig) -> bool {
-    let folder = bot.coding_workspace.as_deref().unwrap_or(&bot.workspace);
-    allowed(home, Path::new(folder)).is_some()
+/// Why this bot cannot change files where it works now. `none`: it has no project folder, for
+/// example a starter bot, whose working folder lies in a hidden folder. `gone`: the folder it was
+/// given cannot be used, for example because it was renamed.
+pub(crate) fn coding_folder_gap(home: &BotHome, bot: &BotConfig) -> Option<&'static str> {
+    if bot.coding_workspace.is_some() {
+        return folder_problem(home, bot, CODING).map(|_| "gone");
+    }
+    if folder_problem(home, bot, WORKING).is_some() {
+        return Some("gone");
+    }
+    allowed(home, Path::new(&bot.workspace))
+        .is_none()
+        .then_some("none")
+}
+
+/// What is wrong with a stored folder. The working folder may be a protected one: the bot chats
+/// there, but does not change files.
+fn folder_problem(home: &BotHome, bot: &BotConfig, field: &str) -> Option<&'static str> {
+    let folder = match field {
+        CODING => bot.coding_workspace.as_deref()?,
+        _ => &bot.workspace,
+    };
+    let reason = checked(home, folder).err()?;
+    (field == CODING || reason != "protected").then_some(reason)
 }
 
 /// What the editor shows. `null` for a remote caller: the paths of this computer stay here.
@@ -156,7 +175,11 @@ pub(crate) fn for_editor(home: &BotHome, bot: &BotConfig, is_owner: bool) -> Val
     json!({
         WORKING: shown(&bot.workspace),
         CODING: bot.coding_workspace.as_deref().map(shown),
-        "can_code": can_code_in_its_folder(home, bot),
+        "gap": coding_folder_gap(home, bot),
+        "problems": {
+            WORKING: folder_problem(home, bot, WORKING),
+            CODING: folder_problem(home, bot, CODING),
+        },
         "locked": bot.access_mode == AccessMode::Full,
     })
 }

@@ -46,7 +46,7 @@ jbs ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR> | --to
 - **Language:** the page starts in Korean if your browser is set to Korean, otherwise in English. The button `KO` / `EN` changes it, and the browser remembers your choice.
 - **Look:** `Light`, `Dark` or `Auto`, and `Framed` or `Compact`, at the bottom of the sidebar.
 - **First bot:** the page opens with the bot from `--bot`. Without it, it opens the host of your team, or your first bot if there is no team. The host stands first in the list and has the label "Host".
-- **Get started:** the first page lists three steps: connect an AI, add the starter bots and talk to Jeo. Each has a button that takes you there, and a tick when it is done. The list disappears when all three are done or when you choose **Hide these steps**. Your browser remembers that. Paired devices do not see it.
+- **Get started:** the first page lists three steps: connect an AI, add the starter bots and talk to Jeo. Each has a button that takes you there, and a tick when it is done. Your own bots count as well as the starter bots, and the last step needs a real answer. The list disappears when all three are done or when you choose **Hide these steps**. Your browser remembers that. Paired devices do not see it.
 
 ## Layout & Navigation
 
@@ -120,7 +120,7 @@ Each member has a card with its picture and its state, for example Ready, Busy, 
 | Setting | At first | Meaning |
 |---|---|---|
 | Gets work | On | Off: the bot stays on the team but gets nothing. |
-| May change files | Off | The bot may get parts that change files. You confirm each of these parts before it starts. If the bot is read-only or has no project folder yet, the bot editor opens at the field that is missing. Starter bots need both; see [TEAM.md](./TEAM.md#before-files-change). |
+| May change files | Off | The bot may get parts that change files. You confirm each of these parts before it starts. If the bot is read-only, or its project folder is missing or cannot be found any more, the bot editor opens at that field. You can do this only on the computer that runs JeoBts. Starter bots need both; see [TEAM.md](./TEAM.md#before-files-change). |
 | Good at | Suggested from its description | Words from a request that point to this bot. Type a word and press `Enter`, up to 32. |
 | Job title | Empty | A short name for its role |
 | Ask this bot when, Do not ask it when | Empty | One sentence each. They help the host to plan. |
@@ -200,7 +200,7 @@ Choose **Edit** on a bot card on the **Bot Sessions** page, or **Edit bot** on t
 | Tools, Skills | Default, only the ones you choose, or none |
 | Extra skill folders | You can only stop using them here |
 
-You see and change the two folders only on the computer that runs JeoBts, not on a paired device. The folder must exist. Your home folder itself, hidden folders, `~/Library`, system folders and the folder of JeoBts are refused, also when a link leads there. This is the same check as for `jbs edit <slug> --coding-workspace <folder>`. The folders of a bot with full access can only be changed in the terminal.
+You see and change the two folders only on the computer that runs JeoBts, not on a paired device. The folder must exist. If a stored folder was renamed or its drive is not connected, the editor says so at the field. Your home folder itself, hidden folders, `~/Library`, system folders and the folder of JeoBts are refused, also when a link leads there. This is the same check as for `jbs edit <slug> --coding-workspace <folder>`. The folders of a bot with full access can only be changed in the terminal.
 
 Full access can only be given in the terminal: `jbs edit <slug> --access full`. Be careful with it: a coding bot with full access does not ask before it changes files in its own coding folder when you give it work in the terminal. In the browser, in the team, in channels and in scheduled jobs it still asks. The picture and the personality can be set there too:
 
@@ -297,7 +297,7 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `POST /api/ui/bots/<slug>/pause` · `/remove` | Pauses/resumes or removes a bot (`409` if referenced by channels or sessions). |
 | `GET\|POST /api/ui/sessions` | Lists or creates persistent `bot_sessions` (`direct\|room\|discord\|slack`). |
 | `POST /api/ui/sessions/<id>/update` · `/delete` · `/dispatch` | Updates, deletes, or dispatches a prompt (`direct` task, async `room` post, or Discord/Slack `send`/`ask_and_send`/`poll_once`). A paused or archived session returns `409`. Discord/Slack actions from a paired device or the public address return `403`. |
-| `GET\|POST /api/ui/channels` | Lists (with env readiness, cursor, audit, live listener state) or adds Discord/Slack channels (env-var names only). `problem` says why the bot of a channel cannot answer there, or is `null`. |
+| `GET\|POST /api/ui/channels` | Lists (with env readiness, cursor, audit, live listener state) or adds Discord/Slack channels (env-var names only). `problems` lists the bots that cannot answer there and why; it is empty when all is well. |
 | `POST /api/ui/channels/<name>/update` · `/remove` · `/test` · `/send` · `/reset-cursor` | Cursor-preserving in-place update, remove, probe test, outbound send, and cursor reset. |
 | `POST /api/ui/channels/<name>/listen/start` · `/listen/stop` | Starts or stops a cancellable background `channel_listen_with_stop` polling thread. |
 | `GET\|POST /api/ui/rooms` · `GET /api/ui/rooms/<id>` | Lists, creates, and inspects multi-bot rooms (`room`, `messages`, `handoffs`). |

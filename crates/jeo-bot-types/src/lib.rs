@@ -683,6 +683,10 @@ pub struct ChannelListenReport {
     pub dry_run: bool,
     #[serde(default)]
     pub poll_errors: usize,
+    /// The channel was polled for the first time: older messages only marked where to start
+    /// and got no answer.
+    #[serde(default)]
+    pub first_poll: bool,
 }
 
 #[derive(

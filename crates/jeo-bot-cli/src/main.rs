@@ -584,9 +584,9 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
                 public_origin: flag_value(rest, "--public-origin"),
                 shutdown: host::stop_flag()?,
             };
-            for summary in orch.channel_list().unwrap_or_default() {
-                warn_about_channel(&orch, &summary.channel);
-            }
+            let channels = orch.channel_list().unwrap_or_default();
+            let channels: Vec<_> = channels.into_iter().map(|s| s.channel).collect();
+            warn(orch.channel_warnings(&channels));
             serve_with(home, cfg, options).map_err(|e| e.to_string())
         }
         "service" => host::handle_service(&home, rest),
@@ -729,7 +729,7 @@ fn handle_channel(orch: &BotOrchestrator, args: &[String]) -> Result<(), String>
                 );
                 print_channel_env_status(&summary.channel, &summary.env_status);
             }
-            warn_about_channel(orch, &summary.channel);
+            warn(orch.channel_warnings(&[summary.channel]));
             Ok(())
         }
         "list" => {
@@ -899,7 +899,7 @@ fn handle_channel(orch: &BotOrchestrator, args: &[String]) -> Result<(), String>
             // A dry run asks no AI, and `--provider` replaces the one of the bot.
             if !dry_run && ask_opts.provider.is_none() {
                 if let Ok(summary) = orch.channel_show(&name) {
-                    warn_about_channel(orch, &summary.channel);
+                    warn(orch.channel_polling_warning(&summary.channel));
                 }
             }
             let report = orch
@@ -928,6 +928,11 @@ fn handle_channel(orch: &BotOrchestrator, args: &[String]) -> Result<(), String>
                     report.replies_sent,
                     report.cursor.as_deref().unwrap_or("-")
                 );
+                if report.first_poll && !report.dry_run {
+                    println!(
+                        "This was the first check of the channel, so older messages got no answer. New ones will."
+                    );
+                }
             }
             Ok(())
         }
@@ -935,17 +940,10 @@ fn handle_channel(orch: &BotOrchestrator, args: &[String]) -> Result<(), String>
     }
 }
 
-/// Say it now when the bot of a channel cannot answer strangers, not only when one writes.
-fn warn_about_channel(orch: &BotOrchestrator, channel: &jeo_bot_types::ChannelConfig) {
-    if let Some(problem) = orch.channel_problem_now(channel) {
-        eprintln!("warning: {}", problem.text(&channel.name));
-    }
-}
-
-/// The same after a bot was changed, for every channel it serves.
-fn warn_about_channels_of(orch: &BotOrchestrator, bot: &str) {
-    for (channel, problem) in orch.channel_problems_of_bot(bot) {
-        eprintln!("warning: {}", problem.text(&channel));
+/// For example that the bot of a channel cannot answer strangers, before one writes.
+fn warn(warnings: impl IntoIterator<Item = String>) {
+    for text in warnings {
+        eprintln!("warning: {text}");
     }
 }
 
@@ -3764,7 +3762,7 @@ fn handle_bot_edit(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
             bot.slug, bot.access_mode, bot.paused
         );
     }
-    warn_about_channels_of(orch, &bot.slug);
+    warn(orch.channel_warnings_for_bot(&bot.slug));
     Ok(())
 }
 
@@ -4624,7 +4622,7 @@ fn handle_setup_io<R: BufRead, W: Write>(
                     require_mention: true,
                 })
                 .map_err(|e| e.to_string())?;
-            warn_about_channel(orch, &summary.channel);
+            warn(orch.channel_warnings(std::slice::from_ref(&summary.channel)));
             bound_channel = Some(summary.channel.name);
         }
     }
