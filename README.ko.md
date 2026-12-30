@@ -548,7 +548,7 @@ jbs evolve jev shadow-report
 |---|---|
 | `jbs setup` | 라우터, 사고 수준, 첫 봇을 설정하는 안내 마법사(또는 `--non-interactive --yes`) |
 | `jbs doctor [--json]` | 홈 폴더, 데이터베이스, 라우터, 로그인 상태, 오케스트레이션 백엔드, 정책 미러 점검 |
-| `jbs [--plain\|--no-tui]` / `jbs tui` | 전체 터미널 UI(TTY가 없으면 텍스트 대화로 전환): `Ctrl+M`/`/mode`, `/agents`, `/role`, `/code`, `Ctrl+T` 사고 수준, `NeedsConfirm` 확인함 |
+| `jbs [--plain\|--no-tui]` / `jbs tui` | 전체 터미널 UI(TTY가 없으면 텍스트 대화로 전환): `Ctrl+M`/`/mode`, `/agents`, `/role`, `/code`, `Ctrl+T` 사고 수준, `/team`, `NeedsConfirm` 확인함 |
 | `jbs ui [--bot <slug>] [--port 4789] [--token-file <path>] [--public-origin https://<host>]` | 세션, 대화, 작업, 팀, 채널, 설정을 제공하는 웹 대시보드 |
 | `jbs team [status]` / `jbs team enable\|disable\|host\|add\|remove\|templates\|jev` | 봇 팀 확인 및 설정 |
 | `jbs team route\|run\|runs\|show\|why\|approve\|resolve\|cancel\|correct\|report\|eval` | 팀 작업 미리 보기, 시작, 진행 확인, 평가 |

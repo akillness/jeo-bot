@@ -204,7 +204,7 @@ jbs team add dalkak --allow-coding
 jbs team resolve <run> 2 retry --wait
 ```
 
-일반 텍스트 대화에서는 `/team 2 retry`를 사용합니다. `/team`만 입력하면 진행 중인 실행을 다시 보여 주고, `/team approve`는 계획을 시작합니다.
+터미널 UI와 일반 텍스트 대화에서는 `/team 2 retry`를 사용합니다. `/team`만 입력하면 진행 중인 실행을 보여 주고, `/team approve`는 계획을 시작하며, `/team cancel`은 실행을 멈춥니다.
 
 파일을 바꾸는 작업은 자동으로 다시 실행되지 않습니다. 사용자만 다시 시작할 수 있습니다.
 

@@ -35,7 +35,7 @@
 
 ## 슬래시 명령
 
-`/login [provider]`, `/api [provider]`, `/logout <agent|provider>`, `/provider [list|refresh|config <p>|set <p> ...|unset <p>|test <p>|select <p> [m]]`, `/model`, `/mode`, `/view <1..6|chat|tasks|skills|ontology|agents|cua>`, `/lang <en|ko>`, `/workspace <dir>`, `/dry-run [on|off]`, `/account [list|select <agent> <acct>]`, `/skill <approve|reject|restore> <name>`, `/ontology <rollback <ver>|confirm|cancel>`, `/sync`, `/cua`, `/agents [refresh]`, `/role [chat|coding]`, `/code <prompt>`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
+`/login [provider]`, `/api [provider]`, `/logout <agent|provider>`, `/provider [list|refresh|config <p>|set <p> ...|unset <p>|test <p>|select <p> [m]]`, `/model`, `/mode`, `/view <1..6|chat|tasks|skills|ontology|agents|cua>`, `/lang <en|ko>`, `/workspace <dir>`, `/dry-run [on|off]`, `/account [list|select <agent> <acct>]`, `/skill <approve|reject|restore> <name>`, `/ontology <rollback <ver>|confirm|cancel>`, `/sync`, `/cua`, `/agents [refresh]`, `/role [chat|coding]`, `/code <prompt>`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/team [approve|cancel|<part> done|retry|stop]`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
 
 - `/mode`는 `/model`의 별칭이며, `Ctrl+M` 선택기는 `router:<profile>`과 함께 로그인된 OAuth 모델(`agent:<kind>/<model>`, `[OAuth]` 태그) 및 설정된 API/로컬 프로바이더 모델(`pinned:<provider>/<model>`, `[API]`/`[Local]` 태그, 커스텀 모델 ID 포함)을 동적으로 포함합니다.
 - `/login [provider]`는 통합 `LoginMenu` 모달을 열거나 특정 OAuth CLI 에이전트·API/로컬 프로바이더 로그인을 실행합니다(`gemini`는 Gemini API 설정, `gemini-cli`는 CLI OAuth). `/api [provider]`는 마스킹된 `*` API 키 입력, `Ctrl+S` 저장, `llama-cpp`/`vllm`용 인증 모드 전환(`local`/`stored_key`/`env_var`), 기본 URL, 실시간 테스트를 지원하는 `ProviderConfig` 모달을 엽니다(슬래시 줄의 비밀 플래그는 거부). `/logout <agent|provider>`는 OAuth 에이전트 로그아웃 또는 저장된 API/로컬 프로바이더 항목 제거를 수행합니다.
@@ -52,7 +52,8 @@
 - 알림 줄에 실행 번호와 함께 "The team works on it"이라고 표시됩니다. 각 부분은 사이드바에 작업으로 나타납니다.
 - 파일을 바꾸는 부분은 다른 작업과 마찬가지로 사용자 승인을 기다립니다. 해당 작업을 선택하고 `1`, `2`, `3` 중 하나를 누릅니다.
 - 작업이 끝나면 알림 줄에 `The team is done: #<task> has the answer`라고 표시됩니다. 그 작업을 선택하면 전체 답변을 읽을 수 있습니다.
-- 여기에는 `/team` 명령어가 없습니다. 계획이나 부분이 결정을 기다리면 알림 줄에 다른 터미널에서 실행할 명령어가 표시됩니다. 예를 들어 `jbs team approve <run>`처럼 안내합니다.
+- `/team`을 입력하면 진행 중인 모든 실행이 본문에 나타납니다. 각 부분의 상태, 답을 기다리는 일, 입력할 명령어를 볼 수 있습니다. 웹 화면이나 `jbs team run`으로 시작한 실행도 함께 보입니다.
+- `/team approve`는 계획을 시작하고, `/team <part> done|retry|stop`은 한 부분에 대한 질문에 답하며, `/team cancel`은 실행을 멈춥니다. 여러 실행이 열려 있으면 실행 번호를 먼저 적습니다. 예: `/team <run> cancel`
 
 **일반 텍스트 대화에서** (`jbs --plain` 또는 `jbs chat --live`)
 
@@ -61,6 +62,7 @@
 | `/team` | 진행 중인 팀 실행을 다시 보여 주고 계속 따라갑니다 |
 | `/team approve` | 승인을 기다리는 계획을 시작합니다 |
 | `/team <part> done\|retry\|stop` | 한 부분에 대한 질문에 답합니다 |
+| `/team cancel` | 실행을 멈춥니다 |
 | `/confirm <id> <n>` | 파일을 바꾸는 부분을 승인합니다 |
 
 실행이 끝나면 답변이 출력됩니다. 그 전에 대화를 닫아도 실행은 그대로 유지되며, JeoBts가 다시 실행될 때 이어서 진행됩니다. `@<bot>`으로 시작하는 메시지는 팀을 거치지 않고 그 봇에게 바로 전달됩니다.

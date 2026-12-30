@@ -204,7 +204,7 @@ Sometimes a part stops and needs your decision.
 jbs team resolve <run> 2 retry --wait
 ```
 
-In the plain chat, use `/team 2 retry`. `/team` alone shows the open run again, and `/team approve` starts a plan.
+In the terminal UI and the plain chat, use `/team 2 retry`. `/team` alone shows what is open, `/team approve` starts a plan, and `/team cancel` stops the run.
 
 Work that changes files is never repeated on its own. Only you can start it again.
 

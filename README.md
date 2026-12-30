@@ -548,7 +548,7 @@ Every command works with `jbs`, `jeobts`, or the short alias `jb`. `jbs <command
 |---|---|
 | `jbs setup` | Guided wizard (or `--non-interactive --yes`) for the router, the thinking level and a first bot |
 | `jbs doctor [--json]` | Check home folder, database, router, sign-ins, orchestration backend and policy mirror |
-| `jbs [--plain\|--no-tui]` / `jbs tui` | Full terminal UI (falls back to plain chat without a TTY): `Ctrl+M`/`/mode`, `/agents`, `/role`, `/code`, `Ctrl+T` thinking, `NeedsConfirm` inbox |
+| `jbs [--plain\|--no-tui]` / `jbs tui` | Full terminal UI (falls back to plain chat without a TTY): `Ctrl+M`/`/mode`, `/agents`, `/role`, `/code`, `Ctrl+T` thinking, `/team`, `NeedsConfirm` inbox |
 | `jbs ui [--bot <slug>] [--port 4789] [--token-file <path>] [--public-origin https://<host>]` | Web dashboard with sessions, chat, tasks, team, channels and settings |
 | `jbs team [status]` / `jbs team enable\|disable\|host\|add\|remove\|templates\|jev` | Show and set up the bot team |
 | `jbs team route\|run\|runs\|show\|why\|approve\|resolve\|cancel\|correct\|report\|eval` | Try, start, follow and check team work |

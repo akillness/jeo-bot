@@ -1978,6 +1978,10 @@ fn run_tui_session(
             ));
             Ok(())
         }
+        tui::TuiAction::Team { arg } => {
+            team_runs.command(orch, app, &arg);
+            Ok(())
+        }
         tui::TuiAction::SetMode(mode) => {
             match &mode {
                 ExecutionMode::Auto => {
@@ -2528,7 +2532,7 @@ fn run_tui_session(
         }
         tui::TuiAction::ShowHelp => {
             app.notice = Some(
-                "Alt+1..6/F1..F6 Views | /login | /api | /logout | Ctrl+M Mode | Ctrl+T Think | /lang ko | /quit"
+                "Alt+1..6/F1..F6 Views | /login | /api | /logout | /team | Ctrl+M Mode | Ctrl+T Think | /lang ko | /quit"
                     .to_string(),
             );
             Ok(())
@@ -4073,7 +4077,7 @@ VIEWS & KEYBINDINGS:
 SLASH COMMANDS:
   /login, /api, /logout, /provider, /model, /mode, /view, /lang, /workspace, /dry-run, /account, /skill,
   /ontology, /sync, /cua, /agents, /role, /code, /thinking, /profile, /tasks, /status,
-  /confirm, /cancel, /followup, /new, /bot, /help, /quit"
+  /confirm, /cancel, /team, /followup, /new, /bot, /help, /quit"
     )
 }
 

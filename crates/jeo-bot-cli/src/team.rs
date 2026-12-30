@@ -169,7 +169,7 @@ fn print_saved(args: &[String], saved: &TeamConfigFile, removed: &[String], done
 }
 
 /// Every open run, newest first, however many finished runs came after it.
-fn open_runs(orch: &BotOrchestrator) -> Result<Vec<DelegationRun>, String> {
+pub(crate) fn open_runs(orch: &BotOrchestrator) -> Result<Vec<DelegationRun>, String> {
     let db = orch.home.open_db().map_err(|e| e.to_string())?;
     let mut open = db.list_active_delegations().map_err(|e| e.to_string())?;
     open.reverse();
