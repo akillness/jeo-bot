@@ -281,7 +281,7 @@ fn a_coding_bot_that_chats_over_an_api_codes_with_its_agent() {
     let card = t.wait_item(&id, 1, "needs_confirm").task_id.unwrap();
     let task = t.task(card);
     assert_eq!(task.bot_slug, "cid");
-    assert_eq!(task.mode, "agent:codex");
+    assert_eq!(task.mode, "agent:codex/gpt-5.4");
     let question = task.confirm_question.unwrap();
     assert!(question.contains("using codex/gpt-5.4 in"), "{question}");
     exec.confirm_task(card, 0).unwrap();
@@ -400,6 +400,135 @@ fn a_team_run_after_a_channel_task_carries_its_mark() {
     assert!(!parked.title.contains("[channel]"), "{}", parked.title);
 }
 
+/// A team where Codex and Claude are both signed in and no other agent is there. The coding bot
+/// `cid` names neither of them.
+fn two_agents() -> Team {
+    let mut t = Team::new();
+    let claude = t.dir.join("claude");
+    let says = r#"echo "start claude" >> "$DIR/calls"
+echo "$@" >> "$DIR/claude-args"
+cat > /dev/null
+echo '{"is_error":false,"result":"from claude","modelUsage":{"claude-x":{}}}'"#;
+    let script = format!(
+        "#!/bin/sh\nDIR='{}'\ncase \"$1 $2\" in\n  --version*) echo '2.0.0 (Claude Code)'; exit 0;;\n  'auth status') echo '{{\"loggedIn\":true,\"authMethod\":\"oauth\"}}'; exit 0;;\nesac\n{says}\n",
+        t.dir.display()
+    );
+    fs::write(&claude, script).unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut bins = t
+        .bins
+        .clone()
+        .with_bin(CliAgentKind::Claude, claude.to_string_lossy());
+    for agent in [
+        CliAgentKind::Agy,
+        CliAgentKind::Gemini,
+        CliAgentKind::Jeo,
+        CliAgentKind::OpenCode,
+        CliAgentKind::Pi,
+    ] {
+        let none = t.dir.join(format!("no-{agent}"));
+        bins = bins.with_bin(agent, none.to_string_lossy());
+    }
+    t.bins = bins;
+    t.orch = t.engine();
+    t.edit("cid", |bot| {
+        (bot.agent, bot.provider, bot.model) = (None, None, None);
+    });
+    t.act("cid", "echo \"$@\" >> \"$DIR/args\"");
+    t.plan(json!([coding(1, "Rename the module")]));
+    t
+}
+
+/// The card names an agent and a model, so nothing else changes files after the OK, not even
+/// what the bot is set to by then.
+#[test]
+fn a_coding_part_runs_with_the_agent_of_its_card_or_not_at_all() {
+    let t = two_agents();
+    let status = |agent: &str, logged_in: bool, model: &str| {
+        json!({"agent": agent, "display_name": agent, "installed": true, "logged_in": logged_in,
+               "auth_source": "none", "supports_chat": true, "supports_coding": true,
+               "default_model": model})
+    };
+    let logins: LoginRouterSnapshot = serde_json::from_value(json!({
+        "checked_at": "", "orca_available": false, "logged_in_agents": [],
+        "total_available_models": 0,
+        "agents": [status("claude", false, "claude-x"), status("codex", true, "gpt-5.4")],
+    }))
+    .unwrap();
+    t.orch.runtime_hub().team.remember_logins(&logins);
+    let exec = t.executor();
+    let ask = |signed_out: bool| {
+        t.edit("cid", |bot| {
+            (bot.agent, bot.provider, bot.model) = (None, None, None);
+        });
+        let id = t.start("Rename the module");
+        let task = t.task(t.wait_item(&id, 1, "needs_confirm").task_id.unwrap());
+        let card = task.execution_options.card.unwrap();
+        assert_eq!(card.agent.as_deref(), Some("codex"));
+        assert_eq!(card.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(task.mode, "agent:codex/gpt-5.4");
+        t.edit("cid", |bot| {
+            bot.agent = Some(CliAgentKind::Claude);
+            bot.provider = Some(CliAgentKind::Claude.provider_name().into());
+            bot.model = Some("opus".into());
+        });
+        if signed_out {
+            fs::write(t.dir.join("signed-out"), "").unwrap();
+        }
+        exec.confirm_task(task.id, 0).unwrap();
+        t.wait_end(&id)
+    };
+    let run = ask(false);
+    assert_eq!(run.state, DelegationState::Done, "{run:#?}");
+    assert_eq!((t.count("cid"), t.count("claude")), (1, 0));
+    let args = fs::read_to_string(t.dir.join("args")).unwrap();
+    assert!(args.contains("gpt-5.4") && !args.contains("opus"), "{args}");
+
+    // It is signed out by the time of the OK: another agent must not take its place.
+    let run = ask(true);
+    assert_eq!(run.state, DelegationState::Failed, "{run:#?}");
+    let error = run.error.unwrap();
+    assert!(
+        error.contains("it could not start, so nothing was changed."),
+        "{error}"
+    );
+    assert_eq!((t.count("cid"), t.count("claude")), (1, 0));
+    exec.shutdown_and_join();
+}
+
+/// The card leaves the agent open. Then the settings of the bot stay as they were too: an edit
+/// must not bring in an agent or a model that the owner did not read about.
+#[test]
+fn an_open_choice_does_not_follow_a_later_edit() {
+    for (agent, model) in [
+        (CliAgentKind::Codex, "gpt-edited"),
+        (CliAgentKind::Claude, "opus-edited"),
+    ] {
+        let t = two_agents();
+        let exec = t.executor();
+        let id = t.start("Rename the module");
+        let task = t.task(t.wait_item(&id, 1, "needs_confirm").task_id.unwrap());
+        let question = task.confirm_question.unwrap();
+        let open = "using the coding agent that is signed in when it starts in";
+        assert!(question.contains(open), "{question}");
+        let card = task.execution_options.card.unwrap();
+        assert!(card.agent.is_none() && card.model.is_none(), "{card:?}");
+        t.edit("cid", |bot| {
+            bot.agent = Some(agent);
+            bot.provider = Some(agent.provider_name().into());
+            bot.model = Some(model.into());
+        });
+        exec.confirm_task(task.id, 0).unwrap();
+        let run = t.wait_end(&id);
+        // Claude is the first of the two that are signed in.
+        assert_eq!(run.result.as_deref(), Some("from claude"), "{run:#?}");
+        assert_eq!(t.count("cid"), 0);
+        let args = fs::read_to_string(t.dir.join("claude-args")).unwrap();
+        assert!(!args.contains("edited"), "{args}");
+        exec.shutdown_and_join();
+    }
+}
+
 #[test]
 fn a_card_only_names_an_agent_that_is_known() {
     let t = Team::new();
@@ -411,8 +540,8 @@ fn a_card_only_names_an_agent_that_is_known() {
         });
         let bot = t.orch.show_bot("cid").unwrap();
         let choice = crate::team_coding::CodingChoice::of(&TeamWorker::default(), &bot);
-        let (agent, model) = t.orch.known_coding_agent(&choice, &bot);
-        crate::team_coding::agent_words(agent, model.as_deref())
+        let named = t.orch.named_coding_choice(choice, &bot);
+        crate::team_coding::agent_words(named.agent, named.model.as_deref())
     };
     let codex = Some(CliAgentKind::Codex);
     // Nobody has looked at the logins yet.
@@ -438,7 +567,10 @@ fn a_card_only_names_an_agent_that_is_known() {
     t.orch.runtime_hub().team.remember_logins(&logins);
     assert_eq!(words(None, None, None), "codex/gpt-x");
     assert_eq!(words(None, codex, None), "codex/gpt-x");
-    assert_eq!(words(None, None, Some("some-model")), at_start);
+    assert_eq!(
+        words(None, None, Some("some-model")),
+        format!("{at_start} with some-model")
+    );
 }
 
 #[test]

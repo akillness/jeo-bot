@@ -19,9 +19,9 @@ use jeo_bot_policy::{clamp_task_title, decide_delegation, validate_coding_worksp
 use jeo_bot_store::{DelegatedTaskLink, NewTaskInput, StateDb, StoreError};
 use jeo_bot_types::{
     parse_execution_mode, redact_workspace_display, Acceptance, AccessMode, AgentRole,
-    AttemptOutcome, BotConfig, CliAgentKind, ConfirmCard, ConfirmKind, DelegationItem,
-    DelegationOrigin, DelegationProvenance, DelegationRun, DelegationTaskKind, ExecutionMode,
-    RequestOrigin, RouteReason, TaskActivityEvent, TaskRecord, TaskState, TeamWorker,
+    AttemptOutcome, BotConfig, ConfirmCard, ConfirmKind, DelegationItem, DelegationOrigin,
+    DelegationProvenance, DelegationRun, DelegationTaskKind, ExecutionMode, RequestOrigin,
+    RouteReason, TaskActivityEvent, TaskRecord, TaskState, TeamWorker,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -340,7 +340,16 @@ impl BotOrchestrator {
         let coding = gate.is_coding();
         let context = self.team_context(db, run);
         let prompt = team_text::brief(run, item, &context.text);
-        let choice = coding.then(|| CodingChoice::of(worker, &bot));
+        let choice = coding.then(|| {
+            let choice = CodingChoice::of(worker, &bot);
+            self.named_coding_choice(choice, &bot)
+        });
+        // Without the name on the card another login would be blamed for what happens.
+        let named = choice.as_ref().map(|choice| TeamWorker {
+            mode: Some(choice.mode().to_string()),
+            ..worker.clone()
+        });
+        let lane = self.worker_lane(named.as_ref().unwrap_or(worker), &bot, coding);
         let mode = match &choice {
             Some(choice) => Some(choice.mode()),
             None => worker
@@ -349,8 +358,7 @@ impl BotOrchestrator {
                 .and_then(|m| parse_execution_mode(m).ok()),
         };
         let confirm = if gate.needs_confirm() {
-            let agent = choice.map(|c| self.known_coding_agent(&c, &bot));
-            Some(item_question(run, item, &bot, agent))
+            Some(item_question(run, item, &bot, choice.as_ref()))
         } else {
             let risk = item_risk(run, item);
             detect_confirmation_requirement(&bot, &risk, false, run.dry_run).map(|spec| {
@@ -369,7 +377,7 @@ impl BotOrchestrator {
         }
         keep_flags(&mut route, item);
         Ok(StartCheck::Go(Box::new(ItemStart {
-            lane: self.worker_lane(worker, &bot, coding),
+            lane,
             bot,
             route,
             prompt,
@@ -428,6 +436,7 @@ impl BotOrchestrator {
         let confirm = order.confirm.map(|c| c.with_prompt(&order.prompt, &ask));
         if let Some(confirm) = &confirm {
             ask.card = Some(confirm.card.clone());
+            ask.confirmed_bot = Some(Box::new(bot.clone()));
         }
         let mode = resolve_task_target_and_mode(self, bot, &mut ask, order.mode.as_ref())?;
         let (thinking, _) = self.resolve_thinking_level(None, bot)?;
@@ -489,19 +498,19 @@ fn item_question(
     run: &DelegationRun,
     item: &DelegationItem,
     bot: &BotConfig,
-    coding_agent: Option<(Option<CliAgentKind>, Option<String>)>,
+    coding: Option<&CodingChoice>,
 ) -> ConfirmSpec {
     let mut card = ConfirmCard {
         title: clamp_task_title(&item.title),
         ..ConfirmCard::default()
     };
-    let mut question = match coding_agent {
-        Some((agent, model)) => {
+    let mut question = match coding {
+        Some(CodingChoice { agent, model, .. }) => {
             let workspace = coding_workspace(bot).to_string_lossy().into_owned();
-            let words = agent_words(agent, model.as_deref());
+            let words = agent_words(*agent, model.as_deref());
             card.kind = ConfirmKind::Coding;
             card.agent = agent.map(|a| a.as_str().to_string());
-            card.model = model;
+            card.model = model.clone();
             card.folder = Some(redact_workspace_display(&workspace));
             coding_question(&bot.slug, &words, &workspace, &item.title)
         }

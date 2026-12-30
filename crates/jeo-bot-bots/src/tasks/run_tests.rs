@@ -438,6 +438,145 @@ fn a_confirmed_run_keeps_the_agent_and_the_folder_of_its_card() {
     exec.shutdown_and_join();
 }
 
+/// What a card was made for is what runs, whatever becomes of the bot while the card waits.
+#[test]
+fn a_card_binds_the_role_and_the_rights_of_the_bot() {
+    let f = Fixture::new(
+        CliAgentKind::Codex,
+        AgentRole::Chat,
+        AccessMode::Readonly,
+        &format!("echo \"$@\" >> \"$DIR/args\"\n{CODEX_ANSWER}"),
+    );
+    let exec = f.executor();
+    let task = exec
+        .submit_task("ops", "explain rm -rf build", http_coding())
+        .unwrap();
+    assert_eq!(task.state, TaskState::NeedsConfirm);
+    assert_eq!(task.execution_options.role, Some(AgentRole::Chat));
+    let card = task.execution_options.card.unwrap();
+    assert_eq!(card.kind, ConfirmKind::Risky);
+    assert!(card.agent.is_none() && card.folder.is_none(), "{card:?}");
+    let question = task.confirm_question.unwrap();
+    assert!(question.ends_with("\n\nexplain rm -rf build"), "{question}");
+
+    let edit = crate::EditBotParams {
+        role: Some(AgentRole::Coding),
+        access_mode: Some(AccessMode::Full),
+        model: Some("gpt-5.4-mini".into()),
+        ..Default::default()
+    };
+    f.orch.edit_bot("ops", edit).unwrap();
+    exec.confirm_task(task.id, 0).unwrap();
+    let done = f.wait_state(task.id, TaskState::Done);
+    assert_eq!(done.result_text.as_deref(), Some("from codex"));
+    let args = f.read("args");
+    assert!(args.contains("--sandbox read-only"), "{args}");
+    assert!(!args.contains("gpt-5.4-mini"), "{args}");
+    exec.shutdown_and_join();
+}
+
+/// A card about a risky command says who runs it and where, like every other card for coding.
+#[test]
+fn a_risky_card_of_a_coding_bot_names_and_binds_all_of_it() {
+    let f = Fixture::new(
+        CliAgentKind::Codex,
+        AgentRole::Coding,
+        AccessMode::WorktreeWrite,
+        &format!("pwd >> \"$DIR/folders\"; echo \"$@\" >> \"$DIR/args\"\n{CODEX_ANSWER}"),
+    );
+    let ws = fs::canonicalize(f.dir.join("ws")).unwrap();
+    let other = f.dir.join("other");
+    fs::create_dir_all(&other).unwrap();
+    let edit = |params| f.orch.edit_bot("ops", params).unwrap();
+    edit(crate::EditBotParams {
+        model: Some("gpt-5.4".into()),
+        ..Default::default()
+    });
+    let exec = f.executor();
+    let submit = || {
+        // The owner at the terminal has said yes to coding, but not to such a command.
+        let ask = AskOptions {
+            confirm_owner: true,
+            ..AskOptions::default()
+        };
+        let opts = SubmitTaskOptions {
+            ask,
+            ..SubmitTaskOptions::default()
+        };
+        exec.submit_task("ops", "run rm -rf build", opts).unwrap()
+    };
+    let task = submit();
+    let card = task.execution_options.card.clone().unwrap();
+    assert_eq!(card.kind, ConfirmKind::Risky);
+    assert_eq!(card.agent.as_deref(), Some("codex"));
+    assert_eq!(card.model.as_deref(), Some("gpt-5.4"));
+    let named = format!(
+        "for @ops using codex/gpt-5.4 in workspace {}. ",
+        card.folder.unwrap()
+    );
+    let question = task.confirm_question.clone().unwrap();
+    assert!(question.contains(&named), "{question} without {named}");
+    assert_eq!(task.mode, "agent:codex/gpt-5.4");
+
+    edit(crate::EditBotParams {
+        role: Some(AgentRole::Chat),
+        agent: Some(CliAgentKind::Claude),
+        provider: Some(CliAgentKind::Claude.provider_name().into()),
+        model: Some("opus".into()),
+        coding_workspace: Some(other.to_string_lossy().into_owned()),
+        access_mode: Some(AccessMode::Full),
+        ..Default::default()
+    });
+    exec.confirm_task(task.id, 0).unwrap();
+    let done = f.wait_state(task.id, TaskState::Done);
+    assert_eq!(done.result_text.as_deref(), Some("from codex"));
+    assert_eq!(
+        f.read("folders").trim_end().trim_end_matches('/'),
+        ws.to_string_lossy()
+    );
+    let args = f.read("args");
+    assert!(args.contains("--sandbox workspace-write"), "{args}");
+    assert!(args.contains("gpt-5.4") && !args.contains("opus"), "{args}");
+    exec.shutdown_and_join();
+}
+
+/// The owner may take rights away while a card waits, and the yes does not bring them back.
+#[test]
+fn rights_taken_away_after_the_card_stay_away() {
+    let changes = [
+        crate::EditBotParams {
+            access_mode: Some(AccessMode::Readonly),
+            ..Default::default()
+        },
+        crate::EditBotParams {
+            tools_allow: Some(vec!["read".into()]),
+            ..Default::default()
+        },
+        crate::EditBotParams {
+            paused: Some(true),
+            ..Default::default()
+        },
+    ];
+    for change in changes {
+        let f = Fixture::new(
+            CliAgentKind::Codex,
+            AgentRole::Coding,
+            AccessMode::Full,
+            CODEX_ANSWER,
+        );
+        let exec = f.executor();
+        let task = exec
+            .submit_task("ops", "edit the file", http_coding())
+            .unwrap();
+        let what = format!("{change:?}");
+        f.orch.edit_bot("ops", change).unwrap();
+        exec.confirm_task(task.id, 0).unwrap();
+        let end = f.wait_state(task.id, TaskState::Failed);
+        assert_eq!(f.calls(), 0, "{what}: {end:?}");
+        exec.shutdown_and_join();
+    }
+}
+
 /// A task that turns out to need an OK while it runs gets the same card.
 #[test]
 fn a_card_that_comes_late_binds_the_run_too() {

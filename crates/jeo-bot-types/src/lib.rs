@@ -16,7 +16,10 @@ pub use request_origin::RequestOrigin;
 pub mod team;
 pub use team::*;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// What a bot may do, least first.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum AccessMode {
     #[default]
@@ -162,6 +165,31 @@ pub struct BotConfig {
     pub imported_from: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl BotConfig {
+    /// This bot with the settings that the owner said yes to: `then` is the bot as it was when
+    /// the card was made. Whatever was changed since does not count, except that rights that
+    /// were taken away stay away.
+    pub fn as_confirmed(&self, then: &Self) -> Self {
+        // No list allows everything.
+        let both = |now: &Option<Vec<String>>, then: &Option<Vec<String>>| match (now, then) {
+            (Some(now), Some(then)) => {
+                let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+                let listed = now.iter().filter(|t| then.iter().any(|o| same(t, o)));
+                Some(listed.cloned().collect())
+            }
+            _ => now.as_ref().or(then.as_ref()).cloned(),
+        };
+        Self {
+            access_mode: self.access_mode.min(then.access_mode),
+            tools_allow: both(&self.tools_allow, &then.tools_allow),
+            skills_allow: both(&self.skills_allow, &then.skills_allow),
+            allow_mcp_in_readonly: self.allow_mcp_in_readonly && then.allow_mcp_in_readonly,
+            paused: self.paused,
+            ..then.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1375,6 +1403,9 @@ pub struct TaskExecutionOptions {
     /// What `confirm_question` says, for a page that asks in another language.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card: Option<ConfirmCard>,
+    /// The bot as it was when the card was made; see `BotConfig::as_confirmed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_bot: Option<Box<BotConfig>>,
     /// The conversation before the prompt holds text of people in a Slack or Discord channel.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub after_channel_text: bool,
@@ -1715,6 +1746,50 @@ mod tests {
             r#"{"version":1,"strategy":"task_auto","default_profile":"default","routes":[]}"#;
         let cfg: RouterConfig = serde_json::from_str(legacy).expect("legacy router config");
         assert_eq!(cfg.default_thinking, ThinkingLevel::Auto);
+    }
+
+    #[test]
+    fn a_confirmed_bot_keeps_its_settings_and_loses_rights_only() {
+        let bot = |access: &str, more: serde_json::Value| -> BotConfig {
+            let mut bot = serde_json::json!({
+                "version": 1, "slug": "ops", "name": "Ops", "access_mode": access,
+                "workspace": "/ws", "created_at": "", "updated_at": "",
+            });
+            for (key, value) in more.as_object().unwrap() {
+                bot[key] = value.clone();
+            }
+            serde_json::from_value(bot).unwrap()
+        };
+        let then = bot(
+            "worktree-write",
+            serde_json::json!({
+                "agent": "claude", "model": "sonnet", "role": "coding",
+                "managed_account": "work", "tools_allow": ["coding-agent", "web"],
+            }),
+        );
+        let raised = bot(
+            "full",
+            serde_json::json!({
+                "agent": "codex", "workspace": "/other", "allow_mcp_in_readonly": true,
+                "managed_account": "home", "paused": true,
+            }),
+        );
+        let paused = BotConfig {
+            paused: true,
+            ..then.clone()
+        };
+        assert_eq!(raised.as_confirmed(&then), paused);
+
+        let lowered = bot(
+            "readonly",
+            serde_json::json!({ "tools_allow": ["Web", "shell"] }),
+        );
+        let runs = lowered.as_confirmed(&then);
+        assert_eq!(runs.access_mode, AccessMode::Readonly);
+        assert_eq!(runs.tools_allow, Some(vec!["Web".to_string()]));
+        assert_eq!(runs.agent, Some(CliAgentKind::Claude));
+        // A list that is new takes rights away; a list that is gone gives none back.
+        assert_eq!(then.as_confirmed(&raised).tools_allow, then.tools_allow);
     }
 
     #[test]

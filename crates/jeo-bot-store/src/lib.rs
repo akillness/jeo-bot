@@ -9908,6 +9908,7 @@ mod tests {
             after_run: None,
             delegation: None,
             card: None,
+            confirmed_bot: None,
             after_channel_text: false,
         };
         let created = db

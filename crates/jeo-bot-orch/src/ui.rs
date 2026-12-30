@@ -3679,6 +3679,8 @@ fn sanitize_task_for_ui_with_workspaces(task: &TaskRecord, extra_workspaces: &[S
         .iter()
         .map(|d| redact_workspace_display(d))
         .collect();
+    // Only settings of the bot, with the folders in full.
+    scrubbed.execution_options.confirmed_bot = None;
     scrubbed.confirm_question = scrubbed
         .confirm_question
         .as_deref()

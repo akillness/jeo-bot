@@ -275,6 +275,9 @@ pub struct AskOptions {
     pub after_run: Option<String>,
     /// What the confirmation card of this task says; stored with the task.
     pub card: Option<jeo_bot_types::ConfirmCard>,
+    /// The bot as it was when the card was made. Once the owner has said yes, the task runs
+    /// with these settings; see `BotConfig::as_confirmed`.
+    pub confirmed_bot: Option<Box<BotConfig>>,
     /// The conversation before the prompt holds text of people in a Slack or Discord channel.
     /// Found out when a task is submitted; without it the task never gets such text. A screen
     /// that keeps the conversation itself says it.
@@ -289,6 +292,14 @@ impl AskOptions {
             Instant::now() + Duration::from_secs(secs.clamp(1, jeo_bot_ai::MAX_CLI_TIMEOUT_SECS))
         });
         RunControl::new(self.cancel.or(stop), deadline)
+    }
+
+    /// The bot that answers: `now`, or what the owner confirmed of it.
+    fn bot_to_run(&self, now: BotConfig) -> BotConfig {
+        match &self.confirmed_bot {
+            Some(then) => now.as_confirmed(then),
+            None => now,
+        }
     }
 
     /// Timeout of a single provider call.
@@ -1075,7 +1086,7 @@ impl BotOrchestrator {
     ) -> Result<ChatResponse, BotsError> {
         let _turn_guard = self.enter_interactive_turn_guard();
         let control = opts.run_control(&self.stop);
-        let bot = self.home.load_bot(slug)?;
+        let bot = opts.bot_to_run(self.home.load_bot(slug)?);
         if bot.paused {
             return Err(BotsError::BotPaused(slug.to_string()));
         }
@@ -1206,6 +1217,7 @@ impl BotOrchestrator {
                     inside_task: opts.inside_task,
                     skip_memory_write: opts.skip_memory_write,
                     after_run: opts.after_run.clone(),
+                    confirmed_bot: opts.confirmed_bot.clone(),
                 },
             )?;
             let provider_kind = ProviderKind::from_cli_agent(res.plan.agent);

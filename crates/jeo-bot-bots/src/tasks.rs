@@ -2,9 +2,9 @@
 //! (`tasks` / `task_events`) and the `task_fsm` Rattle mirror.
 
 use crate::chat_history::{load_chat_history, ChatPlace};
-use crate::team_coding::{coding_model, coding_question};
+use crate::team_coding::{agent_words, coding_model, coding_question};
 use crate::team_text::code;
-use crate::{team_coordinator, AskOptions, BotOrchestrator, BotsError, CancelToken};
+use crate::{team_coordinator, AgentError, AskOptions, BotOrchestrator, BotsError, CancelToken};
 use jeo_bot_ai::{AiError, ChatResponse};
 use jeo_bot_policy::{
     can_dispatch_in_session, clamp_task_title, clean_written_text, evaluate_coding_agent_policy,
@@ -107,26 +107,7 @@ pub fn detect_confirmation_requirement(
     explicit_confirm: bool,
     dry_run: bool,
 ) -> Option<ConfirmSpec> {
-    detect_confirmation_requirement_with_context(
-        bot,
-        prompt,
-        explicit_confirm,
-        dry_run,
-        None,
-        None,
-        None,
-    )
-}
-
-pub fn format_coding_confirm_question(
-    bot_slug: &str,
-    agent_label: &str,
-    model_label: &str,
-    workspace: &str,
-    prompt: &str,
-) -> String {
-    let agent = format!("{agent_label}/{model_label}");
-    coding_question(bot_slug, &agent, workspace, prompt)
+    detect_confirmation_requirement_with_context(bot, prompt, explicit_confirm, dry_run, None)
 }
 
 impl BotOrchestrator {
@@ -167,10 +148,10 @@ impl BotOrchestrator {
         (explicit_agent, clean_model)
     }
 
-    /// The card that the owner has to answer before `prompt` runs, if there is one. It binds a
-    /// coding task: the agent, the model and the folder on the card are written into `ask` and
-    /// `mode`, so that a bot that is edited while the card waits runs what was confirmed.
-    /// `risk_text` is searched for risky commands.
+    /// The card that the owner has to answer before `prompt` runs, if there is one. It binds
+    /// the task: the role, the bot as it is now and, for coding, the agent, the model and the
+    /// folder on the card are written into `ask` and `mode`, so that a bot that is edited while
+    /// the card waits runs what was confirmed. `risk_text` is searched for risky commands.
     fn card_for(
         &self,
         bot: &BotConfig,
@@ -179,23 +160,24 @@ impl BotOrchestrator {
         ask: &mut AskOptions,
         mode: &mut String,
     ) -> Option<ConfirmSpec> {
-        let coding = (ask.role.or(bot.role) == Some(AgentRole::Coding)).then(|| {
+        let role = ask.role.or(bot.role).unwrap_or_default();
+        let coding = (role == AgentRole::Coding).then(|| {
             let (agent, model) = self.resolve_effective_coding_card_labels(bot, ask, prompt);
             (agent, model, coding_folder(bot, ask))
         });
-        let agent = coding
-            .as_ref()
-            .map(|(agent, ..)| agent.map_or("auto-coding-cli", CliAgentKind::as_str));
-        let folder = coding.as_ref().map(|(.., folder)| folder.to_string_lossy());
+        let named = coding.as_ref().map(|(agent, model, folder)| {
+            let words = agent_words(*agent, model.as_deref());
+            (words, folder.to_string_lossy())
+        });
         let mut spec = detect_confirmation_requirement_with_context(
             bot,
             risk_text,
             must_ask,
             ask.dry_run,
-            agent,
-            coding.as_ref().and_then(|(_, model, _)| model.as_deref()),
-            folder.as_deref(),
+            named.as_ref().map(|(words, folder)| (&**words, &**folder)),
         )?;
+        ask.role = Some(role);
+        ask.confirmed_bot = Some(Box::new(bot.clone()));
         if let Some((agent, model, folder)) = coding {
             spec.card.agent = agent.map(|a| a.as_str().to_string());
             spec.card.model = model.clone();
@@ -221,33 +203,26 @@ fn coding_folder(bot: &BotConfig, ask: &AskOptions) -> PathBuf {
     ask.workspace_override.clone().unwrap_or_else(own)
 }
 
-pub fn detect_confirmation_requirement_with_context(
+/// `coding` names who changes files, and in which folder.
+fn detect_confirmation_requirement_with_context(
     bot: &BotConfig,
     prompt: &str,
     explicit_confirm: bool,
     dry_run: bool,
-    coding_agent: Option<&str>,
-    coding_model: Option<&str>,
-    coding_workspace: Option<&str>,
+    coding: Option<(&str, &str)>,
 ) -> Option<ConfirmSpec> {
     let mut card = ConfirmCard {
         title: clamp_task_title(prompt),
         ..ConfirmCard::default()
     };
     if explicit_confirm {
-        let question = if coding_agent.is_some() || coding_workspace.is_some() {
+        let question = if let Some((agent, folder)) = coding {
             // A dry run changes no files, so the card must not ask about them.
             card.kind = match dry_run {
                 true => ConfirmKind::Run,
                 false => ConfirmKind::Coding,
             };
-            format_coding_confirm_question(
-                &bot.slug,
-                coding_agent.unwrap_or("coding-agent"),
-                coding_model.unwrap_or("default"),
-                coding_workspace.unwrap_or(&bot.workspace),
-                prompt,
-            )
+            coding_question(&bot.slug, agent, folder, prompt)
         } else {
             format!("Confirm execution for @{}: {}", bot.slug, card.title)
         };
@@ -280,9 +255,14 @@ pub fn detect_confirmation_requirement_with_context(
     let matched = HIGH_RISK_PHRASES.iter().find(|p| lower.contains(*p));
     card.kind = ConfirmKind::Risky;
     card.risky = matched.map(|phrase| phrase.trim().to_string());
+    let using = coding.map(|(agent, folder)| {
+        let folder = redact_workspace_display(folder);
+        format!(" using {agent} in workspace {folder}")
+    });
+    let using = using.unwrap_or_default();
     matched.map(|phrase| ConfirmSpec {
         question: format!(
-            "High-impact action detected ('{phrase}') for @{}. How should this task proceed?",
+            "High-impact action detected ('{phrase}') for @{}{using}. How should this task proceed?",
             bot.slug
         ),
         options: vec![
@@ -321,6 +301,7 @@ pub(crate) fn ask_options_to_persisted(ask: &AskOptions) -> TaskExecutionOptions
         // Filled in by `StateDb::create_delegated_task`.
         delegation: None,
         card: ask.card.clone(),
+        confirmed_bot: ask.confirmed_bot.clone(),
         after_channel_text: ask.after_channel_text,
     }
 }
@@ -1185,6 +1166,7 @@ fn reconstruct_ask_options_from_task(task: &TaskRecord) -> AskOptions {
         confirm_owner: task.execution_options.confirm_owner,
         origin: task.execution_options.origin.unwrap_or_default(),
         after_run: task.execution_options.after_run.clone(),
+        confirmed_bot: task.execution_options.confirmed_bot.clone(),
         after_channel_text: task.execution_options.after_channel_text,
         ..Default::default()
     };
@@ -1239,8 +1221,10 @@ fn task_failure_code(err: &BotsError) -> String {
         BotsError::Ai(e) => jeo_bot_ai::failure_code(e),
         BotsError::BotPaused(_) => "bot_paused".to_string(),
         BotsError::Store(StoreError::BotNotFound(_)) => "bot_missing".to_string(),
-        // Settings and sign-ins are checked before anything starts.
-        BotsError::InvalidArg(_) => code::NOT_STARTED.to_string(),
+        // Settings, sign-ins and rights are checked before anything starts.
+        BotsError::InvalidArg(_) | BotsError::Agent(AgentError::ToolDenied(..)) => {
+            code::NOT_STARTED.to_string()
+        }
         _ => "error".to_string(),
     }
 }
@@ -1455,6 +1439,10 @@ fn run_claimed_task(
                 false,
             )
         }
+    };
+    let bot = match already_confirmed {
+        true => ask_opts.bot_to_run(bot),
+        false => bot,
     };
     // Enforce dry-run floor across both in-memory runtime opts and persisted/executor flags.
     ask_opts.dry_run = ask_opts.dry_run

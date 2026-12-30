@@ -1,6 +1,6 @@
 //! Orca-style Agent Login & Model Router orchestration and dual-role Coding Agent execution.
 
-use crate::{BotOrchestrator, BotsError, SubmitTaskOptions};
+use crate::{BotOrchestrator, BotsError, SubmitTaskOptions, ToolGate};
 use jeo_bot_ai::{
     default_route_for_provider, prompt_with_history, AgentBinaryOverrides, AgentLoginManager,
     AiError, ChatMessage, CliCodingRequest, RunControl, SmartRouterProvider,
@@ -15,10 +15,10 @@ use jeo_bot_policy::{
 use jeo_bot_store::{now_ms, random_hex};
 use jeo_bot_types::{
     mask_email_in_text, reconcile_model_for_status, redact_workspace_display, sanitize_agent_text,
-    AgentAuthStatus, AgentModelInfo, AgentRole, CliAgentKind, CodingExecutionPlan, CodingRunResult,
-    ExecutionMode, JevAttestationTier, JevBackendKind, LoginRouterSnapshot, ManagedAccountEntry,
-    ManagedAccountSummary, OrcaAccountSummary, RequestOrigin, RouterConfig, RouterProfile,
-    RoutingStrategy, ThinkingLevel,
+    AgentAuthStatus, AgentModelInfo, AgentRole, BotConfig, CliAgentKind, CodingExecutionPlan,
+    CodingRunResult, ExecutionMode, JevAttestationTier, JevBackendKind, LoginRouterSnapshot,
+    ManagedAccountEntry, ManagedAccountSummary, OrcaAccountSummary, RequestOrigin, RouterConfig,
+    RouterProfile, RoutingStrategy, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -150,6 +150,8 @@ pub struct CodingRunContext {
     pub skip_memory_write: bool,
     /// See `AskOptions::after_run`; kept with the task that waits for a confirmation.
     pub after_run: Option<String>,
+    /// See `AskOptions::confirmed_bot`.
+    pub confirmed_bot: Option<Box<BotConfig>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1784,9 +1786,10 @@ impl BotOrchestrator {
         let canonical_ws = validate_coding_workspace_path(&opts.workspace, &forbidden_refs)
             .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
 
-        let bot = match opts.bot_slug.as_deref() {
-            Some(slug) => Some(self.home.load_bot(slug)?),
-            None => None,
+        let bot = match (opts.bot_slug.as_deref(), &ctx.confirmed_bot) {
+            (Some(slug), Some(then)) => Some(self.home.load_bot(slug)?.as_confirmed(then)),
+            (Some(slug), None) => Some(self.home.load_bot(slug)?),
+            (None, _) => None,
         };
         if let Some(ref b) = bot {
             if b.paused {
@@ -1826,6 +1829,8 @@ impl BotOrchestrator {
 
         if let Some(ref b) = bot {
             if !opts.dry_run {
+                // `authorize_tool_guarded` knows the bot of today only.
+                ToolGate::default().check_tool(b, "coding-agent")?;
                 let verdict = self.authorize_tool_guarded(
                     &b.slug,
                     "coding-agent",

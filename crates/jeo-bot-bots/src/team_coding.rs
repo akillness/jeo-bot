@@ -36,7 +36,7 @@ pub(crate) fn coding_model(bot: &BotConfig, ask: &AskOptions) -> Option<String> 
 pub(crate) struct CodingChoice {
     /// `None`: whichever agent is signed in when the item starts.
     pub(crate) agent: Option<CliAgentKind>,
-    model: Option<String>,
+    pub(crate) model: Option<String>,
     profile: RouterProfile,
 }
 
@@ -87,9 +87,23 @@ impl CodingChoice {
 }
 
 impl BotOrchestrator {
-    /// The agent and the model that a confirmation card names, from what is known already:
-    /// asking the CLIs takes seconds, and the coordinator must not wait.
-    pub(crate) fn known_coding_agent(
+    /// `choice` with the agent and the model that a confirmation card names, from what is known
+    /// already: asking the CLIs takes seconds, and the coordinator must not wait. What the card
+    /// names is what runs, so the mode of the task comes from here too.
+    pub(crate) fn named_coding_choice(
+        &self,
+        choice: CodingChoice,
+        bot: &BotConfig,
+    ) -> CodingChoice {
+        let (agent, model) = self.known_coding_agent(&choice, bot);
+        CodingChoice {
+            agent,
+            model,
+            ..choice
+        }
+    }
+
+    fn known_coding_agent(
         &self,
         choice: &CodingChoice,
         bot: &BotConfig,
@@ -120,18 +134,22 @@ impl BotOrchestrator {
                     let model = s.default_model.clone().or_else(|| usual(s.agent))?;
                     Some((Some(s.agent), Some(model)))
                 });
-                named.unwrap_or_default()
+                named.unwrap_or((None, choice.model.clone()))
             }
         }
     }
 }
+
+/// How a card names an agent that is not known yet.
+const LATER: &str = "the coding agent that is signed in when it starts";
 
 /// How a card names the agent and the model.
 pub(crate) fn agent_words(agent: Option<CliAgentKind>, model: Option<&str>) -> String {
     match (agent, model) {
         (Some(agent), Some(model)) => format!("{agent}/{model}"),
         (Some(agent), None) => format!("{agent} with its default model"),
-        (None, _) => "the coding agent that is signed in when it starts".to_string(),
+        (None, Some(model)) => format!("{LATER} with {model}"),
+        (None, None) => LATER.to_string(),
     }
 }
 
