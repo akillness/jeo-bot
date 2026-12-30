@@ -8664,7 +8664,7 @@
     if (teamUi.busy.has("starters")) return;
     teamUi.busy.add("starters");
     renderTeamView(true);
-    const res = await apiFetch("/api/ui/team/templates", { method: "POST", body: { ids: ids } });
+    const res = await apiFetch("/api/ui/team/templates", { method: "POST", body: { ids: ids, lang: state.lang === "ko" ? "ko" : "en" } });
     teamUi.busy.delete("starters");
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) {

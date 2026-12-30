@@ -9,8 +9,8 @@ use crate::{first_positional, flag_value, has_flag, positionals, validate_flags}
 use jeo_bot_bots::{parse_team_jev_mode, BotOrchestrator, BotsError};
 use jeo_bot_store::StoreError;
 use jeo_bot_types::{
-    team_template, team_templates, AccessMode, DelegationRun, JevRuntimeMode, TeamApproval,
-    TeamConfigFile, TeamWorker,
+    team_template, team_templates, AccessMode, DelegationRun, JevRuntimeMode, RequestLang,
+    TeamApproval, TeamConfigFile, TeamWorker,
 };
 use serde_json::{json, Value};
 use words::{count, one_line, print_table, short, Names};
@@ -30,8 +30,8 @@ SETTINGS:
       --on | --off                        Gets work or not
       --mode <mode>                       How its work runs, such as router:fast
   jbs team remove <bot>...                Take bots off the team (the bots stay)
-  jbs team templates [install <id>... | install --all] [--json]
-                                          Ready-made starter bots
+  jbs team templates [install <id>... | install --all] [--korean] [--json]
+                                          Ready-made starter bots (--korean: Korean names)
   jbs team jev [off|watch|assist|strict]  How much JEV counts (also: shadow, advisory, enforce)
                                           JEV runs on this computer. If you set it up to use an
                                           online model, your requests are sent there
@@ -442,7 +442,7 @@ fn remove(orch: &BotOrchestrator, args: &[String]) -> CliResult {
 }
 
 fn templates(orch: &BotOrchestrator, args: &[String]) -> CliResult {
-    validate_flags(args, &["--json", "--all"], &[])?;
+    validate_flags(args, &["--json", "--all", "--korean"], &[])?;
     let pos = positionals(args);
     let json_out = has_flag(args, "--json");
     match pos.first().map(String::as_str) {
@@ -500,7 +500,12 @@ fn templates(orch: &BotOrchestrator, args: &[String]) -> CliResult {
             if ids.is_empty() {
                 return Err("name the starter bots, or use --all: jbs team templates".to_string());
             }
-            let saved = orch.install_team_templates(&ids).map_err(text)?;
+            let lang = if has_flag(args, "--korean") {
+                RequestLang::Ko
+            } else {
+                RequestLang::Other
+            };
+            let saved = orch.install_team_templates_in(&ids, lang).map_err(text)?;
             let names = Names::load(orch);
             let list: Vec<String> = ids.iter().map(|id| names.bot(id)).collect();
             let done = format!("Ready on the team: {}", list.join(", "));

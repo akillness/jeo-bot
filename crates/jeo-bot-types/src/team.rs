@@ -931,6 +931,14 @@ pub struct TeamTemplate {
 }
 
 impl TeamTemplate {
+    /// The name the bot gets when somebody adds it in `lang`.
+    pub fn name(&self, lang: RequestLang) -> &'static str {
+        match lang {
+            RequestLang::Ko => self.name_ko,
+            _ => self.name_en,
+        }
+    }
+
     /// The roster entry this template adds to `team.json`.
     pub fn to_worker(&self) -> TeamWorker {
         TeamWorker {

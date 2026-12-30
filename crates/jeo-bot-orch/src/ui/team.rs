@@ -11,7 +11,7 @@ use jeo_bot_bots::{BotOrchestrator, BotsError, ChatOutcome, EditBotParams, Start
 use jeo_bot_store::{BotHome, StateDb, StoreError};
 use jeo_bot_types::{
     team_templates, AccessMode, BotConfig, DelegationOrigin, DelegationRun, ItemAction,
-    JevRuntimeMode, TeamConfigFile,
+    JevRuntimeMode, RequestLang, TeamConfigFile,
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -166,9 +166,18 @@ impl Request<'_> {
         let obj = self.json_body()?;
         let ids = parse_optional_string_list_field(&obj, "ids", self.server_token)
             .map_err(bad_request)?;
+        let lang = match parse_optional_opt_string_field(&obj, "lang", self.server_token)
+            .map_err(bad_request)?
+            .flatten()
+            .as_deref()
+        {
+            None | Some("en") => RequestLang::Other,
+            Some("ko") => RequestLang::Ko,
+            Some(_) => return Err(bad_request("lang must be en or ko")),
+        };
         let config = self
             .orch
-            .install_team_templates(&ids.unwrap_or_default())
+            .install_team_templates_in(&ids.unwrap_or_default(), lang)
             .map_err(map_bots_error)?;
         self.ui_state
             .bot_state_version

@@ -146,8 +146,18 @@ fn a_new_home_shows_a_switched_off_team_and_the_starter_bots() {
     let (_, orch) = server.get("/api/ui/orch");
     assert_eq!(orch["team"]["enabled"], false);
 
-    let (status, got) = server.post("/api/ui/team/templates", &json!({ "ids": ["nobody"] }));
-    assert_eq!(status, 400, "{got}");
+    let ask = |body| server.post("/api/ui/team/templates", &body);
+    assert_eq!(ask(json!({ "ids": ["nobody"] })).0, 400);
+    assert_eq!(ask(json!({ "ids": ["memo"], "lang": "fr" })).0, 400);
+    assert_eq!(ask(json!({ "ids": ["memo"], "lang": "ko" })).0, 200);
+    let (_, state) = server.get("/api/ui/state");
+    let names: Vec<&Value> = state["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| &b["name"])
+        .collect();
+    assert!(names.contains(&&json!("메모")) && names.contains(&&json!("Tok")));
 }
 
 #[test]

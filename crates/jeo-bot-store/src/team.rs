@@ -488,7 +488,7 @@ impl StateDb {
     /// Newest runs first, items included. `limit` is capped at the retention size.
     pub fn list_delegations(&self, limit: usize) -> Result<Vec<DelegationRun>, StoreError> {
         let sql = format!(
-            "SELECT {RUN_COLUMNS} FROM delegations ORDER BY created_at DESC, id DESC LIMIT ?1"
+            "SELECT {RUN_COLUMNS} FROM delegations ORDER BY created_at DESC, rowid DESC LIMIT ?1"
         );
         let capped = limit.min(DELEGATIONS_MAX_TERMINAL_RUNS) as i64;
         let runs = self
@@ -503,7 +503,7 @@ impl StateDb {
     pub fn list_active_delegation_ids(&self) -> Result<Vec<String>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id FROM delegations WHERE state NOT IN ('done','failed','cancelled')
-             ORDER BY created_at, id",
+             ORDER BY created_at, rowid",
         )?;
         let ids = stmt.query_map([], |r| r.get(0))?;
         Ok(ids.collect::<Result<Vec<_>, _>>()?)
@@ -533,7 +533,7 @@ impl StateDb {
                             WHERE i.delegation_id = d.id AND i.ask_owner IS NOT NULL
                               AND i.final_state IS NULL)
              )
-             ORDER BY d.created_at, d.id",
+             ORDER BY d.created_at, d.rowid",
         )?;
         let ids = stmt.query_map([], |r| r.get(0))?;
         Ok(ids.collect::<Result<Vec<_>, _>>()?)
@@ -616,7 +616,7 @@ impl StateDb {
                 conn.execute(
                     "DELETE FROM delegations WHERE id IN (
                         SELECT id FROM delegations WHERE state IN ('done','failed','cancelled')
-                        ORDER BY finished_at DESC, created_at DESC, id DESC LIMIT -1 OFFSET ?1
+                        ORDER BY finished_at DESC, created_at DESC, rowid DESC LIMIT -1 OFFSET ?1
                      )",
                     params![DELEGATIONS_MAX_TERMINAL_RUNS as i64],
                 )?;
@@ -2261,6 +2261,10 @@ mod tests {
             finished.push(run.id);
         }
         let last = db.create_delegation(run_input("last")).unwrap();
+        // Runs of the same millisecond stay in the order they came in; ids are random.
+        db.conn
+            .execute("UPDATE delegations SET created_at = ?1", [&last.created_at])
+            .unwrap();
         db.cancel_delegation(&last.id, None).unwrap();
         let terminal: i64 = db
             .conn

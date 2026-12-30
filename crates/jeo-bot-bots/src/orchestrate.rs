@@ -12,8 +12,8 @@ use jeo_bot_store::{ensure_private_dir, NewDelegationInput, StoreError};
 pub use jeo_bot_types::TeamWorkerOverview;
 use jeo_bot_types::{
     team_template, AccessMode, AgentRole, BotConfig, DelegationOrigin, DelegationRun,
-    DelegationState, GateDecision, RequestShape, RouteReason, TaskState, TeamConfigFile,
-    TeamTemplate, TeamWorker, WorkerState, BOT_AVATAR_IDS,
+    DelegationState, GateDecision, RequestLang, RequestShape, RouteReason, TaskState,
+    TeamConfigFile, TeamTemplate, TeamWorker, WorkerState, BOT_AVATAR_IDS,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -237,6 +237,15 @@ impl BotOrchestrator {
     /// avatar) and put them on the team. `jeo` becomes the host when there is none. Bots
     /// that already exist keep their settings; running this twice changes nothing.
     pub fn install_team_templates(&self, ids: &[String]) -> Result<TeamConfigFile, BotsError> {
+        self.install_team_templates_in(ids, RequestLang::Other)
+    }
+
+    /// The same, with the names the new bots have in `lang`.
+    pub fn install_team_templates_in(
+        &self,
+        ids: &[String],
+        lang: RequestLang,
+    ) -> Result<TeamConfigFile, BotsError> {
         let mut templates: Vec<TeamTemplate> = Vec::with_capacity(ids.len());
         for id in ids {
             let template = team_template(id.trim()).ok_or_else(|| {
@@ -260,7 +269,7 @@ impl BotOrchestrator {
         validate_team_config(&planned).map_err(StoreError::from)?;
         for template in &templates {
             if self.find_bot(template.id)?.is_none() {
-                self.create_template_bot(template, &planned)?;
+                self.create_template_bot(template, &planned, lang)?;
             }
         }
         Ok(self
@@ -280,9 +289,10 @@ impl BotOrchestrator {
         &self,
         template: &TeamTemplate,
         team: &TeamConfigFile,
+        lang: RequestLang,
     ) -> Result<(), BotsError> {
         let bot = self.create_bot(CreateBotParams {
-            name: template.name_en.to_string(),
+            name: template.name(lang).to_string(),
             slug: Some(template.id.to_string()),
             description: Some(template.description.to_string()),
             access_mode: AccessMode::Readonly,
@@ -515,6 +525,21 @@ pub(crate) mod tests {
         let again = t.orch.install_team_templates(&ids(&["jeo", "nubi"]));
         assert_eq!(again.unwrap(), cfg);
         assert_eq!(t.orch.show_bot("nubi").unwrap().name, "My Nubi");
+    }
+
+    #[test]
+    fn starter_bots_get_the_name_of_the_page_language_and_keep_their_slug() {
+        let t = TempOrch::new("names");
+        let tok = ids(&["tok"]);
+        t.orch
+            .install_team_templates_in(&tok, RequestLang::Ko)
+            .unwrap();
+        assert_eq!(t.orch.show_bot("tok").unwrap().name, "톡");
+        // Asking again in English does not rename a bot that is there.
+        t.orch.install_team_templates(&tok).unwrap();
+        assert_eq!(t.orch.show_bot("tok").unwrap().name, "톡");
+        t.orch.install_team_templates(&ids(&["memo"])).unwrap();
+        assert_eq!(t.orch.show_bot("memo").unwrap().name, "Memo");
     }
 
     #[test]

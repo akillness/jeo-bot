@@ -355,7 +355,7 @@ impl StateDb {
         let mut stmt = self.conn.prepare(
             "SELECT request_text, result_text, state, created_at FROM delegations
              WHERE session_id = ?1 AND state IN ('done','failed','cancelled')
-             ORDER BY created_at DESC, id DESC LIMIT ?2",
+             ORDER BY created_at DESC, rowid DESC LIMIT ?2",
         )?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows = stmt.query_map(params![session_id, limit], |r| {
