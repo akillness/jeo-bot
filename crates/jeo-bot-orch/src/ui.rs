@@ -5499,6 +5499,9 @@ fn map_bots_error(err: BotsError) -> (u16, &'static str, String) {
         ),
         BotsError::ChannelPolicy(e) => (400, "Bad Request", e.to_string()),
         BotsError::Channel(msg) => (400, "Bad Request", redact_secrets(&msg).text),
+        e @ BotsError::RoomHandoff { .. } => {
+            (400, "Bad Request", redact_secrets(&e.to_string()).text)
+        }
         BotsError::InvalidArg(msg) => (400, "Bad Request", msg),
         BotsError::BotPaused(s) => (400, "Bad Request", format!("bot '{s}' is paused")),
         other => (500, "Internal Server Error", other.to_string()),
@@ -8892,7 +8895,9 @@ fn handle_ui_sessions_dispatch(
                     Some(crate::room_pool_key(&room_id)),
                     Box::new(move || {
                         let bg_orch = BotOrchestrator::new(home_bg).with_binary_overrides(bins_bg);
-                        let _ = bg_orch.room_post(&room_bg, &sender, &prompt, &ask_opts);
+                        if let Err(e) = bg_orch.room_post(&room_bg, &sender, &prompt, &ask_opts) {
+                            bg_orch.record_room_post_failure(&room_bg, &e);
+                        }
                         orch_ver.fetch_add(1, Ordering::SeqCst);
                     }),
                 )
@@ -10556,7 +10561,9 @@ fn handle_ui_rooms_post(
             Some(crate::room_pool_key(room_id)),
             Box::new(move || {
                 let bg_orch = BotOrchestrator::new(home_bg).with_binary_overrides(bins_bg);
-                let _ = bg_orch.room_post(&room_bg, &sender, &text, &ask_opts);
+                if let Err(e) = bg_orch.room_post(&room_bg, &sender, &text, &ask_opts) {
+                    bg_orch.record_room_post_failure(&room_bg, &e);
+                }
                 orch_ver.fetch_add(1, Ordering::SeqCst);
             }),
         )

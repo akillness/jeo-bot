@@ -11,13 +11,13 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
-const CODEX_ANSWER: &str =
+pub(crate) const CODEX_ANSWER: &str =
     r#"printf '{"type":"item.completed","item":{"type":"agent_message","text":"from codex"}}\n'"#;
 
-struct Fixture {
-    dir: PathBuf,
+pub(crate) struct Fixture {
+    pub(crate) dir: PathBuf,
     bins: AgentBinaryOverrides,
-    orch: BotOrchestrator,
+    pub(crate) orch: BotOrchestrator,
 }
 
 impl Drop for Fixture {
@@ -29,7 +29,12 @@ impl Drop for Fixture {
 impl Fixture {
     /// A bot `ops` on a fake agent. Every run of the agent appends a line to `calls` and its
     /// stdin to `stdin`, and then runs `body` with `$DIR` set to the fixture directory.
-    fn new(agent: CliAgentKind, role: AgentRole, access_mode: AccessMode, body: &str) -> Self {
+    pub(crate) fn new(
+        agent: CliAgentKind,
+        role: AgentRole,
+        access_mode: AccessMode,
+        body: &str,
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!("jeo-bot-run-{}", random_hex(6).unwrap()));
         let ws = dir.join("ws");
         fs::create_dir_all(&ws).unwrap();
@@ -72,7 +77,7 @@ impl Fixture {
         Self { dir, bins, orch }
     }
 
-    fn executor(&self) -> TaskExecutor {
+    pub(crate) fn executor(&self) -> TaskExecutor {
         let orch =
             BotOrchestrator::new(self.orch.home.clone()).with_binary_overrides(self.bins.clone());
         TaskExecutor::start(orch, None).unwrap()
@@ -82,11 +87,11 @@ impl Fixture {
         fs::read_to_string(self.dir.join(name)).unwrap_or_default()
     }
 
-    fn calls(&self) -> usize {
+    pub(crate) fn calls(&self) -> usize {
         self.read("calls").lines().count()
     }
 
-    fn wait(&self, what: &str, ready: impl Fn(&Self) -> bool) {
+    pub(crate) fn wait(&self, what: &str, ready: impl Fn(&Self) -> bool) {
         let end = Instant::now() + Duration::from_secs(15);
         while !ready(self) {
             assert!(Instant::now() < end, "timed out waiting for {what}");

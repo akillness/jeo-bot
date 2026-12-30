@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod engine_state;
+pub use engine_state::*;
 mod team;
 pub use team::*;
 
@@ -3973,6 +3975,10 @@ impl StateDb {
                 params![room_id],
             )?;
             conn.execute(
+                "DELETE FROM state_meta WHERE key GLOB ?1",
+                params![format!("room_event:{room_id}:*")],
+            )?;
+            conn.execute(
                 "DELETE FROM bot_room_members WHERE room_id = ?1",
                 params![room_id],
             )?;
@@ -4175,8 +4181,6 @@ impl StateDb {
         root_human_seq: u64,
     ) -> Result<Option<RoomHandoff>, StoreError> {
         let ts = now_iso();
-        let stale_cutoff = chrono::Utc::now() - chrono::Duration::minutes(10);
-        let stale_cutoff_iso = stale_cutoff.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         self.with_savepoint("sp_claim_handoff", |conn| {
             let stopped: u64 = conn
                 .query_row(
@@ -4186,26 +4190,7 @@ impl StateDb {
                 )
                 .optional()?
                 .ok_or_else(|| StoreError::RoomNotFound(room_id.to_string()))?;
-            conn.execute(
-                "UPDATE bot_room_handoffs
-                 SET status = 'dead_mail', error = 'stale_running_handoff_reaped', updated_at = ?2
-                 WHERE room_id = ?1 AND status = 'running' AND updated_at < ?3",
-                params![room_id, ts, stale_cutoff_iso],
-            )?;
-            conn.execute(
-                "UPDATE bot_room_handoffs
-                 SET status = 'dead_mail', error = 'stale_queued_handoff_reaped', updated_at = ?2
-                 WHERE room_id = ?1
-                   AND status = 'queued'
-                   AND updated_at < ?3
-                   AND NOT EXISTS (
-                       SELECT 1 FROM bot_room_handoffs r
-                       WHERE r.room_id = bot_room_handoffs.room_id
-                         AND r.root_human_seq = bot_room_handoffs.root_human_seq
-                         AND r.status = 'running'
-                   )",
-                params![room_id, ts, stale_cutoff_iso],
-            )?;
+            self.reap_abandoned_handoffs_in_conn(conn, room_id, root_human_seq, &ts)?;
             let row: Option<(String, u64, String, u64, u32, String)> = conn
                 .query_row(
                     "SELECT id, source_seq, to_bot, root_human_seq, hop, created_at
@@ -5589,6 +5574,7 @@ impl StateDb {
     pub fn remove_channel(&self, name: &str) -> Result<bool, StoreError> {
         self.with_savepoint("sp_remove_channel", |conn| {
             let count = conn.execute("DELETE FROM channels WHERE name = ?1", params![name])?;
+            engine_state::delete_slack_threads_in_conn(conn, name)?;
             Ok(count > 0)
         })
     }
@@ -5649,6 +5635,7 @@ impl StateDb {
                 "DELETE FROM channel_cursors WHERE channel_name = ?1",
                 params![name],
             )?;
+            engine_state::delete_slack_threads_in_conn(conn, name)?;
             Ok(deleted > 0)
         })
     }

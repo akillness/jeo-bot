@@ -594,6 +594,8 @@ pub fn bind_server(
 }
 
 pub fn serve_forever(home: BotHome, cfg: ServeConfig) -> Result<(), OrchError> {
+    // This daemon has no task executor, which would do this elsewhere.
+    let _ = BotOrchestrator::new(home.clone()).recover_orphan_room_handoffs();
     if cfg.enable_ui {
         let (listener, addr, token) = ui::resolve_ui_serve_bind(&home, &cfg)?;
         eprintln!(

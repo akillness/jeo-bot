@@ -559,6 +559,7 @@ impl TaskExecutor {
             }
         }
         drop(db);
+        let _ = orch.recover_orphan_room_handoffs();
 
         let shared = Arc::new(ExecutorShared {
             orch,
@@ -887,6 +888,7 @@ fn maybe_recover_stale_tasks(shared: &ExecutorShared) {
     if !should_run {
         return;
     }
+    let _ = shared.orch.recover_orphan_room_handoffs();
     let recovered = {
         let _gate = shared.claim_gate.lock().unwrap_or_else(|e| e.into_inner());
         match shared.orch.home.open_db() {
@@ -3239,4 +3241,4 @@ echo '{{\"result\":\"first draft answer\"}}'\n",
 }
 
 #[cfg(all(test, unix))]
-mod run_tests;
+pub(crate) mod run_tests;

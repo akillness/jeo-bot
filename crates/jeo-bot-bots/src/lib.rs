@@ -10,8 +10,12 @@ pub mod orchestrate;
 pub use orchestrate::*;
 pub mod providers;
 pub use providers::*;
+mod room_run;
+pub use room_run::RoomHandoffFailure;
+use room_run::{HandoffError, RoomRunGuard};
 pub mod router;
 pub use router::*;
+mod slack_threads;
 pub mod tasks;
 pub use tasks::*;
 
@@ -91,6 +95,13 @@ pub enum BotsError {
     Channel(String),
     #[error("channel policy error: {0}")]
     ChannelPolicy(#[from] ChannelPolicyError),
+    /// A bot in a room could not answer. `permanent`: asking again will not help.
+    #[error("room handoff to '{bot}' failed: {message}")]
+    RoomHandoff {
+        bot: String,
+        message: String,
+        permanent: bool,
+    },
     #[error("bot '{0}' is paused")]
     BotPaused(String),
     #[error("invalid argument: {0}")]
@@ -258,6 +269,9 @@ pub struct RoomPostOutcome {
     pub handoffs: Vec<RoomHandoff>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub router_traces: BTreeMap<u64, RouterExecutionTrace>,
+    /// Handoffs that failed during this call, with the kind of failure.
+    #[serde(skip)]
+    pub failures: Vec<RoomHandoffFailure>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1503,6 +1517,7 @@ impl BotOrchestrator {
         Ok(db.list_rooms()?)
     }
 
+    /// The latest `limit` messages of a room, oldest first.
     pub fn room_history(
         &self,
         room_id: &str,
@@ -1510,7 +1525,7 @@ impl BotOrchestrator {
     ) -> Result<(RoomState, Vec<RoomMessage>, Vec<RoomHandoff>), BotsError> {
         let db = self.home.open_db()?;
         let room = db.get_room(room_id)?;
-        let messages = db.room_messages(room_id, limit)?;
+        let messages = db.recent_room_messages(room_id, limit)?;
         let handoffs = db.room_handoffs(room_id)?;
         Ok((room, messages, handoffs))
     }
@@ -1757,6 +1772,20 @@ impl BotOrchestrator {
         text: &str,
         opts: &AskOptions,
     ) -> Result<RoomPostOutcome, BotsError> {
+        self.room_post_event(room_id, sender, text, opts, None)
+    }
+
+    /// `room_post` for a message that may be delivered more than once. With the same
+    /// `event_key` the message is posted once: a repeat asks only bots that failed, and
+    /// returns the stored replies when there are some.
+    pub(crate) fn room_post_event(
+        &self,
+        room_id: &str,
+        sender: &str,
+        text: &str,
+        opts: &AskOptions,
+        event_key: Option<&str>,
+    ) -> Result<RoomPostOutcome, BotsError> {
         let db = self.home.open_db()?;
         let room = db.get_room(room_id)?;
         let explicit_model = opts
@@ -1771,18 +1800,40 @@ impl BotOrchestrator {
                     .to_string(),
             ));
         }
-        let mentions = extract_room_mentions(text, &room.members, Some(sender));
-        let (human_msg, initial_reserved) =
-            db.post_human_message_and_reserve(room_id, sender, text, &mentions)?;
+        let earlier = match event_key {
+            Some(key) => db.room_message_for_event(room_id, key)?,
+            None => None,
+        };
+        let is_repeat = earlier.is_some();
+        let human_msg = match earlier {
+            Some(msg) => msg,
+            None => {
+                let mentions = extract_room_mentions(text, &room.members, Some(sender));
+                db.post_human_message_and_reserve(room_id, sender, text, &mentions)?
+                    .0
+            }
+        };
         let root_human_seq = human_msg.sequence;
+        let run = RoomRunGuard::start(&db, room_id, root_human_seq)?;
         let mut bot_messages = Vec::new();
+        if is_repeat {
+            // We own the message now, so whatever is still open belongs to a dead run.
+            db.fail_open_room_handoffs(room_id, root_human_seq, "room_run_interrupted")?;
+            bot_messages = db.room_replies_to(room_id, root_human_seq)?;
+            if bot_messages.is_empty() {
+                db.requeue_failed_room_handoffs(room_id, root_human_seq)?;
+            }
+        } else if let Some(key) = event_key {
+            db.remember_room_event(room_id, key, root_human_seq)?;
+        }
         let mut router_traces: BTreeMap<u64, RouterExecutionTrace> = BTreeMap::new();
-        let mut all_handoffs: Vec<RoomHandoff> =
-            initial_reserved.into_iter().map(|r| r.handoff).collect();
+        let mut all_handoffs = db.room_handoffs_for(room_id, root_human_seq)?;
+        let mut failures: Vec<RoomHandoffFailure> = Vec::new();
         let mut loop_guard =
             LoopGuard::new(room.max_turns.max(1).saturating_mul(2), DEFAULT_MAX_REPEATS);
 
         loop {
+            run.keep_alive();
             let Some(handoff) = db.claim_next_handoff(room_id, root_human_seq)? else {
                 break;
             };
@@ -1804,6 +1855,7 @@ impl BotOrchestrator {
                     Some(room_id),
                     json!({ "handoff_id": handoff.id, "error": err_msg }),
                 );
+                failures.push(RoomHandoffFailure::permanent(&handoff, &err_msg));
                 let mut failed = handoff;
                 failed.status = HandoffStatus::DeadMail;
                 failed.error = Some(err_msg);
@@ -1812,6 +1864,7 @@ impl BotOrchestrator {
             }
             let lease_key = format!("room-bot:{}:{}", room_id, handoff.to_bot);
             let mut acquired = false;
+            let mut busy_reason = "bot_busy_lease_held".to_string();
             let lease_deadline = std::time::Instant::now() + Duration::from_secs(30);
             let mut lease_attempt = 0u64;
             loop {
@@ -1840,27 +1893,27 @@ impl BotOrchestrator {
                         std::thread::sleep(Duration::from_millis(jitter_ms));
                     }
                     Err(e) => {
-                        let _ = db.fail_handoff(&handoff.id, &e.to_string());
-                        handoff_guard.disarm();
-                        return Err(e.into());
+                        busy_reason = e.to_string();
+                        break;
                     }
                 }
             }
             if !acquired {
-                db.fail_handoff(&handoff.id, "bot_busy_lease_held")?;
+                db.fail_handoff(&handoff.id, &busy_reason)?;
                 handoff_guard.disarm();
+                failures.push(RoomHandoffFailure::temporary(&handoff, &busy_reason));
                 let mut failed = handoff;
                 failed.status = HandoffStatus::DeadMail;
-                failed.error = Some("bot_busy_lease_held".to_string());
+                failed.error = Some(busy_reason);
                 update_handoff_list(&mut all_handoffs, failed);
                 continue;
             }
             let _lease = LeaseGuard::new(&db, lease_key);
 
             let bot_res = self.home.load_bot(&handoff.to_bot);
-            let outcome = match bot_res {
-                Err(e) => Err(e.to_string()),
-                Ok(bot) if bot.paused => Err(format!("bot '{}' is paused", bot.slug)),
+            let outcome: Result<_, HandoffError> = match bot_res {
+                Err(e) => Err(BotsError::from(e).into()),
+                Ok(bot) if bot.paused => Err(BotsError::BotPaused(bot.slug).into()),
                 Ok(bot) => {
                     let history = db.recent_room_messages(room_id, 64).unwrap_or_default();
                     let total_messages = db.count_room_messages(room_id).ok();
@@ -1876,8 +1929,10 @@ impl BotOrchestrator {
                             DEFAULT_RECALL_TOP_K as usize,
                         )
                         .unwrap_or_default();
-                    let sys = match self.blocked_skills_for_prompt(&bot.slug) {
-                        Err(e) => Err(e.to_string()),
+                    let sys: Result<_, HandoffError> = match self
+                        .blocked_skills_for_prompt(&bot.slug)
+                    {
+                        Err(e) => Err(e.into()),
                         Ok(blocked_skills) => assemble_secretary_prompt_with_kg_and_blocked_skills(
                             &self.home,
                             &bot,
@@ -1897,10 +1952,10 @@ impl BotOrchestrator {
                             None,
                             Some(&blocked_skills),
                         )
-                        .map_err(|e| e.to_string()),
+                        .map_err(|e| BotsError::from(e).into()),
                     };
                     match sys {
-                        Err(e) => Err(e.to_string()),
+                        Err(e) => Err(e),
                         Ok(assembled) => {
                             let system_prompt = assembled.system_prompt;
                             let resolved_provider = match opts.provider {
@@ -1912,15 +1967,15 @@ impl BotOrchestrator {
                                     .transpose(),
                             };
                             match resolved_provider {
-                                Err(e) => Err(e),
+                                Err(e) => Err(HandoffError::permanent(e)),
                                 Ok(provider) => {
                                     if provider == Some(ProviderKind::Router)
                                         && explicit_model.is_some()
                                     {
-                                        Err(
+                                        Err(HandoffError::permanent(
                                             "--model cannot be combined with --provider router; use --profile <default|fast|coding|reasoning|cheap|local> or pass --model '' to leave the model unset"
                                                 .to_string(),
-                                        )
+                                        ))
                                     } else {
                                         let req_model = if provider == Some(ProviderKind::Router) {
                                             None
@@ -1931,7 +1986,7 @@ impl BotOrchestrator {
                                             .resolve_thinking_level(opts.thinking, &bot)
                                             .map(|(lvl, _)| lvl)
                                             .unwrap_or(ThinkingLevel::Auto);
-                                        let resolved_profile_dir =
+                                        let resolved_profile_dir: Result<_, BotsError> =
                                             match provider.and_then(ProviderKind::cli_agent) {
                                                 Some(kind) => self
                                                     .resolve_managed_account_profile(
@@ -1940,12 +1995,11 @@ impl BotOrchestrator {
                                                         bot.managed_account.as_deref(),
                                                         None,
                                                     )
-                                                    .map(|(_, p)| p)
-                                                    .map_err(|e| e.to_string()),
+                                                    .map(|(_, p)| p),
                                                 None => Ok(None),
                                             };
                                         match resolved_profile_dir {
-                                            Err(e) => Err(e),
+                                            Err(e) => Err(e.into()),
                                             Ok(profile_dir) => {
                                                 let req = ChatRequest {
                                                     bot_slug: bot.slug.clone(),
@@ -1978,7 +2032,7 @@ impl BotOrchestrator {
                                                 };
                                                 self.complete_chat(&req)
                                                     .map(|r| (r.text, r.router_trace))
-                                                    .map_err(|e| e.to_string())
+                                                    .map_err(HandoffError::from)
                                             }
                                         }
                                     }
@@ -1989,9 +2043,15 @@ impl BotOrchestrator {
                 }
             };
             match outcome {
-                Err(err_msg) => {
+                Err(err) => {
+                    let err_msg = err.message;
                     db.fail_handoff(&handoff.id, &err_msg)?;
                     handoff_guard.disarm();
+                    failures.push(RoomHandoffFailure {
+                        to_bot: handoff.to_bot.clone(),
+                        message: err_msg.clone(),
+                        permanent: err.permanent,
+                    });
                     let mut failed = handoff;
                     failed.status = HandoffStatus::DeadMail;
                     failed.error = Some(err_msg);
@@ -2020,9 +2080,21 @@ impl BotOrchestrator {
                             res
                         }
                         Err(e) => {
-                            let _ = db.fail_handoff(&handoff.id, &e.to_string());
+                            // For example the bot was removed while it answered. The bots
+                            // still waiting for this message must get their turn.
+                            let err = HandoffError::from(BotsError::from(e));
+                            let _ = db.fail_handoff(&handoff.id, &err.message);
                             handoff_guard.disarm();
-                            return Err(e.into());
+                            failures.push(RoomHandoffFailure {
+                                to_bot: handoff.to_bot.clone(),
+                                message: err.message.clone(),
+                                permanent: err.permanent,
+                            });
+                            let mut failed = handoff;
+                            failed.status = HandoffStatus::DeadMail;
+                            failed.error = Some(err.message);
+                            update_handoff_list(&mut all_handoffs, failed);
+                            continue;
                         }
                     };
                     let mut updated = handoff.clone();
@@ -2051,6 +2123,7 @@ impl BotOrchestrator {
             bot_messages,
             handoffs: all_handoffs,
             router_traces,
+            failures,
         })
     }
 

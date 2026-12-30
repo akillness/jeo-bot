@@ -1,6 +1,7 @@
 //! Discord & Slack outbound delivery, local polling bridge (`channel listen`),
 //! and shared dispatch helpers for signed HTTP ingress and scheduled rules.
 
+use crate::slack_threads::SlackThreads;
 use crate::{AskOptions, BotOrchestrator, BotsError};
 use jeo_bot_ai::{agent_has_toolless_chat, AiError, AiRouter};
 use jeo_bot_policy::{
@@ -14,7 +15,7 @@ use jeo_bot_policy::{
 };
 #[cfg(any(test, feature = "test-loopback"))]
 use jeo_bot_policy::{is_exact_loopback_host, parse_http_url_host};
-use jeo_bot_store::{now_iso, StoreError, CHANNEL_EVENTS_MAX_PER_CHANNEL};
+use jeo_bot_store::{now_iso, now_ms, StoreError, CHANNEL_EVENTS_MAX_PER_CHANNEL};
 use jeo_bot_types::{
     AgentRole, ChannelConfig, ChannelEnvStatus, ChannelKind, ChannelListenReport,
     ChannelSendResult, ChannelSummary, CliAgentKind, HandoffStatus, RequestOrigin,
@@ -177,10 +178,13 @@ fn parse_http_status_from_channel_err(msg: &str) -> Option<u16> {
 /// Transient outages (`Io`, `Timeout`, `Dns`, `ConnectionFailed`, HTTP `429`/`5xx`,
 /// `SQLITE_BUSY`) and listener stop signals always return `false`.
 fn is_permanent_poll_error(err: &BotsError, stop: &AtomicBool) -> bool {
-    if stop.load(Ordering::Relaxed) {
-        return false;
-    }
+    !stop.load(Ordering::Relaxed) && is_permanent_error(err)
+}
+
+/// Whether asking again would fail the same way.
+pub(crate) fn is_permanent_error(err: &BotsError) -> bool {
     match err {
+        BotsError::RoomHandoff { permanent, .. } => *permanent,
         BotsError::BotPaused(_) | BotsError::InvalidArg(_) | BotsError::ChannelPolicy(_) => true,
         BotsError::Store(StoreError::InvalidArg(_) | StoreError::BotNotFound(_)) => true,
         BotsError::Store(_) | BotsError::Io(_) => false,
@@ -819,7 +823,7 @@ fn redact_json_value(v: &Value) -> Value {
     }
 }
 
-fn parse_slack_ts_key(ts: &str) -> (u64, u64) {
+pub(crate) fn parse_slack_ts_key(ts: &str) -> (u64, u64) {
     if let Some((s, f)) = ts.split_once('.') {
         (s.parse().unwrap_or(0), f.parse().unwrap_or(0))
     } else {
@@ -855,6 +859,28 @@ pub fn dispatch_channel_prompt(
         prompt,
         ask_opts,
         RequestOrigin::Channel,
+        None,
+    )
+}
+
+/// `dispatch_channel_prompt` for a message that is delivered again after a failure.
+/// `event_key` names the message, so that a room gets it only once.
+fn dispatch_channel_event(
+    orch: &BotOrchestrator,
+    channel: &ChannelConfig,
+    sender: &str,
+    prompt: &str,
+    ask_opts: &AskOptions,
+    event_key: &str,
+) -> Result<String, BotsError> {
+    dispatch_prompt(
+        orch,
+        channel,
+        sender,
+        prompt,
+        ask_opts,
+        RequestOrigin::Channel,
+        Some(event_key),
     )
 }
 
@@ -873,6 +899,7 @@ pub fn dispatch_owner_channel_prompt(
         prompt,
         ask_opts,
         RequestOrigin::OwnerWebUi,
+        None,
     )
 }
 
@@ -883,6 +910,7 @@ fn dispatch_prompt(
     prompt: &str,
     ask_opts: &AskOptions,
     origin: RequestOrigin,
+    event_key: Option<&str>,
 ) -> Result<String, BotsError> {
     let _turn_guard = orch.enter_interactive_turn_guard();
     // H2-R: Remote channel messages (Discord/Slack) must never bypass HITL confirmation
@@ -898,39 +926,45 @@ fn dispatch_prompt(
         } else {
             format!("@{} {prompt}", channel.bot_slug)
         };
-        let out = orch.room_post(room_id, sender, &routed_prompt, &remote_opts)?;
-        // Propagate dead-mail handoff failures rather than disguising them as quiet replies.
-        let primary_dead = out
+        let out = orch.room_post_event(room_id, sender, &routed_prompt, &remote_opts, event_key)?;
+        let primary_failed = out
             .handoffs
             .iter()
             .find(|h| h.to_bot == channel.bot_slug && h.status == HandoffStatus::DeadMail);
-        if let Some(failed) = primary_dead {
-            let reason = failed.error.as_deref().unwrap_or("room_handoff_failed");
-            return Err(BotsError::Channel(format!(
-                "room handoff to '{}' failed: {reason}",
-                failed.to_bot
-            )));
-        }
+        // Propagate dead-mail handoff failures rather than disguising them as quiet replies.
         if out.bot_messages.is_empty() {
-            if let Some(failed) = out
-                .handoffs
-                .iter()
-                .find(|h| h.status == HandoffStatus::DeadMail)
-            {
-                let reason = failed.error.as_deref().unwrap_or("room_handoff_failed");
-                return Err(BotsError::Channel(format!(
-                    "room handoff to '{}' failed: {reason}",
-                    failed.to_bot
-                )));
+            if let Some(failed) = primary_failed.or_else(|| {
+                out.handoffs
+                    .iter()
+                    .find(|h| h.status == HandoffStatus::DeadMail)
+            }) {
+                return Err(BotsError::RoomHandoff {
+                    bot: failed.to_bot.clone(),
+                    message: failed
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "room_handoff_failed".to_string()),
+                    permanent: out
+                        .failures
+                        .iter()
+                        .find(|f| f.to_bot == failed.to_bot)
+                        .is_none_or(|f| f.permanent),
+                });
             }
         }
-        let reply = out
+        // Other bots did answer: deliver that, and say who is missing.
+        let mut lines: Vec<String> = out
             .bot_messages
             .iter()
             .map(|m| format!("[{}] {}", m.sender, m.text))
-            .collect::<Vec<_>>()
-            .join("\n");
-        Ok(reply)
+            .collect();
+        if let Some(failed) = primary_failed {
+            lines.push(format!(
+                "[{}] (could not answer this message)",
+                failed.to_bot
+            ));
+        }
+        Ok(lines.join("\n"))
     } else {
         let resp = orch.ask(&channel.bot_slug, prompt, &remote_opts)?;
         Ok(resp.text)
@@ -2300,12 +2334,13 @@ impl BotOrchestrator {
 
             let event_keys = [id.to_string()];
             ensure_channel_lease(lease_db, lease_key, &cfg.name, lease_ttl_ms)?;
-            let reply = match dispatch_channel_prompt(
+            let reply = match dispatch_channel_event(
                 self,
                 cfg,
                 &format!("discord:{author_id}"),
                 content,
                 &opts.ask_opts,
+                &format!("discord_msg:{channel_id}:{id}"),
             ) {
                 Ok(r) => r,
                 Err(err) => {
@@ -2688,7 +2723,15 @@ impl BotOrchestrator {
             return Ok(());
         }
 
-        // Fetch thread replies for top-level messages with new thread activity.
+        // Fetch thread replies for top-level messages with new thread activity, and for
+        // threads the bot takes part in, whose parents the cursor has already passed.
+        let now_secs = now_ms() / 1000;
+        let mut threads = SlackThreads::load(db, &cfg.name, now_secs)?;
+        let poll_start_cursor = cursor.clone().unwrap_or_default();
+        // Thread replies never move the channel cursor: a top-level message posted between
+        // the two requests would be skipped.
+        let mut thread_replies = BTreeSet::<String>::new();
+        let mut newest_reply = BTreeMap::<String, String>::new();
         if let Some(ref cur) = cursor {
             if !cur.is_empty() && validate_cursor_or_ts(ChannelKind::Slack, cur).is_ok() {
                 let cur_key = parse_slack_ts_key(cur);
@@ -2698,7 +2741,7 @@ impl BotOrchestrator {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .collect();
-                let mut parent_candidates = Vec::<String>::new();
+                let mut parent_candidates = Vec::<(String, String)>::new();
                 let mut seen_parents = BTreeSet::<String>::new();
                 for msg in &items {
                     let reply_count = msg.get("reply_count").and_then(Value::as_u64).unwrap_or(0);
@@ -2721,17 +2764,24 @@ impl BotOrchestrator {
                         continue;
                     }
                     if seen_parents.insert(parent_ts.to_string()) {
-                        parent_candidates.push(parent_ts.to_string());
+                        parent_candidates.push((parent_ts.to_string(), cur.clone()));
+                    }
+                }
+                let turn = now_secs.unsigned_abs() / opts.interval_secs.max(1);
+                for (root, seen) in threads.due(turn) {
+                    // A parent that is in this batch itself was handled just above.
+                    if !merged_seen_ts.contains(&root) && seen_parents.insert(root.clone()) {
+                        parent_candidates.push((root, seen));
                     }
                 }
                 let replies_base = format!(
-                    "{}/conversations.replies?channel={}&limit={SLACK_HISTORY_PAGE_LIMIT}&oldest={}",
+                    "{}/conversations.replies?channel={}&limit={SLACK_HISTORY_PAGE_LIMIT}",
                     transport.slack_api_base.trim_end_matches('/'),
-                    url_encode_query_value(channel_id),
-                    url_encode_query_value(cur)
+                    url_encode_query_value(channel_id)
                 );
                 let mut extra_replies = Vec::<Value>::new();
-                for parent_ts in parent_candidates {
+                for (parent_ts, oldest) in parent_candidates {
+                    let oldest_key = parse_slack_ts_key(&oldest);
                     let mut reply_page_cursor: Option<String> = None;
                     let mut seen_reply_cursors = BTreeSet::<String>::new();
                     for reply_page in 0..MAX_SLACK_REPLIES_PAGES {
@@ -2739,8 +2789,11 @@ impl BotOrchestrator {
                             return Ok(());
                         }
                         ensure_channel_lease(lease_db, lease_key, &cfg.name, lease_ttl_ms)?;
-                        let mut url =
-                            format!("{replies_base}&ts={}", url_encode_query_value(&parent_ts));
+                        let mut url = format!(
+                            "{replies_base}&oldest={}&ts={}",
+                            url_encode_query_value(&oldest),
+                            url_encode_query_value(&parent_ts)
+                        );
                         if let Some(ref next_cur) = reply_page_cursor {
                             url.push_str(&format!("&cursor={}", url_encode_query_value(next_cur)));
                         }
@@ -2780,7 +2833,9 @@ impl BotOrchestrator {
                                 .get("error")
                                 .and_then(Value::as_str)
                                 .unwrap_or("unknown_error");
-                            if !matches!(err_code, "thread_not_found" | "message_not_found") {
+                            if matches!(err_code, "thread_not_found" | "message_not_found") {
+                                threads.forget(&parent_ts);
+                            } else {
                                 eprintln!(
                                     "warning: channel '{}' slack conversations.replies failed for thread {}: {}",
                                     cfg.name, parent_ts, err_code
@@ -2798,9 +2853,14 @@ impl BotOrchestrator {
                                 else {
                                     continue;
                                 };
-                                if reply_ts == parent_ts || parse_slack_ts_key(reply_ts) <= cur_key
+                                if reply_ts == parent_ts
+                                    || parse_slack_ts_key(reply_ts) <= oldest_key
                                 {
                                     continue;
+                                }
+                                let newest = newest_reply.entry(parent_ts.clone()).or_default();
+                                if parse_slack_ts_key(reply_ts) > parse_slack_ts_key(newest) {
+                                    *newest = reply_ts.to_string();
                                 }
                                 let reply_user =
                                     rmsg.get("user").and_then(Value::as_str).unwrap_or("");
@@ -2813,6 +2873,7 @@ impl BotOrchestrator {
                                     continue;
                                 }
                                 if merged_seen_ts.insert(reply_ts.to_string()) {
+                                    thread_replies.insert(reply_ts.to_string());
                                     extra_replies.push(rmsg.clone());
                                 }
                             }
@@ -2866,7 +2927,12 @@ impl BotOrchestrator {
             }
             report.messages_seen += 1;
             let monotonic_cursor = match cursor.as_deref() {
-                Some(cur) if parse_slack_ts_key(cur) > parse_slack_ts_key(ts) => cur.to_string(),
+                Some(cur)
+                    if thread_replies.contains(ts)
+                        || parse_slack_ts_key(cur) > parse_slack_ts_key(ts) =>
+                {
+                    cur.to_string()
+                }
                 _ => ts.to_string(),
             };
             let slack_msg_key = format!("slack_msg:{channel_id}:{ts}");
@@ -2925,6 +2991,16 @@ impl BotOrchestrator {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(ts);
+            if !opts.dry_run && validate_cursor_or_ts(ChannelKind::Slack, reply_thread_ts).is_ok() {
+                // Before the turn: if it fails, a thread reply is found again next time.
+                let start = if reply_thread_ts == ts {
+                    ts
+                } else {
+                    &poll_start_cursor
+                };
+                threads.follow(reply_thread_ts, start, now_secs);
+                threads.save_if_changed(db, &cfg.name)?;
+            }
             if !opts.dry_run {
                 // Atomically claim both Slack dedup keys BEFORE calling the LLM so a concurrent
                 // webhook handler cannot double-reply to the same message.
@@ -2947,12 +3023,13 @@ impl BotOrchestrator {
                 }
                 return Err(err);
             }
-            let reply = match dispatch_channel_prompt(
+            let reply = match dispatch_channel_event(
                 self,
                 cfg,
                 &format!("slack:{author_id}"),
                 text,
                 &opts.ask_opts,
+                &slack_msg_key,
             ) {
                 Ok(r) => r,
                 Err(err) => {
@@ -3101,9 +3178,19 @@ impl BotOrchestrator {
             report.messages_processed += 1;
             report.replies_sent += sent_chunks;
         }
+        // Every reply read above is answered or skipped for good.
+        if !opts.dry_run {
+            for (root, ts) in &newest_reply {
+                threads.mark_seen(root, ts);
+            }
+            threads.save_if_changed(db, &cfg.name)?;
+        }
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod poll_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3122,14 +3209,14 @@ mod tests {
         std::thread::JoinHandle<()>,
     );
 
-    struct RecordedReq {
+    pub(super) struct RecordedReq {
         _method: String,
-        target: String,
+        pub(super) target: String,
         auth: Option<String>,
-        body: String,
+        pub(super) body: String,
     }
 
-    fn spawn_mock_server(responses: Vec<MockResponse>) -> MockServerHandle {
+    pub(super) fn spawn_mock_server(responses: Vec<MockResponse>) -> MockServerHandle {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let recorded = Arc::new(Mutex::new(Vec::new()));
@@ -3233,7 +3320,7 @@ mod tests {
         (format!("http://{addr}"), recorded, handle)
     }
 
-    fn setup_orch() -> (std::path::PathBuf, BotOrchestrator) {
+    pub(super) fn setup_orch() -> (std::path::PathBuf, BotOrchestrator) {
         let base = std::env::temp_dir().join(format!(
             "jeo-bot-ch-test-{}",
             jeo_bot_store::random_hex(6).unwrap()
@@ -5273,7 +5360,8 @@ echo '{{\"result\":\"polled reply\"}}'\n",
 
         assert_eq!(report.messages_processed, 5);
         assert_eq!(report.replies_sent, 5);
-        assert_eq!(report.cursor.as_deref(), Some("104.000100"));
+        // Replies do not move the channel cursor; the thread has its own progress marker.
+        assert_eq!(report.cursor.as_deref(), Some("100.000300"));
 
         let reqs = s_rec.lock().unwrap();
         let targets: Vec<&str> = reqs.iter().map(|r| r.target.as_str()).collect();
