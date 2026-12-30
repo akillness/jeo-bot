@@ -20,9 +20,9 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::Ordering;
 
-/// Newest runs in `GET /api/ui/team`.
+/// Newest runs in `GET /api/ui/team`. Open runs are always in the list, however old they are.
 const TEAM_PAGE_RUNS: usize = 20;
-/// Newest runs in the live payload that every open tab receives.
+/// Newest runs in the live payload that every open tab receives, besides the open ones.
 const TEAM_LIVE_RUNS: usize = 5;
 /// Longest text kept per field in lists of runs. `GET .../runs/<id>` returns everything.
 const LISTED_TEXT_CHARS: usize = 2_000;
@@ -115,8 +115,10 @@ impl Request<'_> {
         let workers = self.orch.team_worker_overview().map_err(map_bots_error)?;
         let runs = self
             .orch
-            .list_team_runs(TEAM_PAGE_RUNS)
-            .map_err(map_bots_error)?;
+            .home
+            .open_db()
+            .and_then(|db| newest_and_open(&db, TEAM_PAGE_RUNS))
+            .map_err(|e| map_bots_error(BotsError::Store(e)))?;
         let bots = self.orch.list_bots().unwrap_or_default();
         ok(json!({
             "config": config,
@@ -309,6 +311,17 @@ fn private_paths(bots: &[BotConfig]) -> Vec<String> {
         .collect()
 }
 
+/// The newest runs, and every run that is still open: one that waits for the owner must not
+/// disappear behind newer ones.
+fn newest_and_open(db: &StateDb, newest: usize) -> Result<Vec<DelegationRun>, StoreError> {
+    let mut runs = db.list_delegations(newest)?;
+    let mut open = db.list_active_delegations()?;
+    open.retain(|run| runs.iter().all(|shown| shown.id != run.id));
+    open.reverse();
+    runs.extend(open);
+    Ok(runs)
+}
+
 fn listed_runs(runs: &[DelegationRun], bots: &[BotConfig]) -> Vec<Value> {
     let paths = private_paths(bots);
     runs.iter()
@@ -352,7 +365,7 @@ fn run_json(run: &DelegationRun, paths: &[String], limit: Option<usize>) -> Valu
 /// The `team` block of the live payload.
 pub(crate) fn live_block(home: &BotHome, db: &StateDb) -> Value {
     let config = home.load_team_config().ok().flatten().unwrap_or_default();
-    let runs = db.list_delegations(TEAM_LIVE_RUNS).unwrap_or_default();
+    let runs = newest_and_open(db, TEAM_LIVE_RUNS).unwrap_or_default();
     let bots = home.list_bots().unwrap_or_default();
     json!({
         "enabled": config.enabled,

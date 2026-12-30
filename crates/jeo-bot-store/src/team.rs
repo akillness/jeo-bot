@@ -509,6 +509,17 @@ impl StateDb {
         Ok(ids.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// The same runs with their items.
+    pub fn list_active_delegations(&self) -> Result<Vec<DelegationRun>, StoreError> {
+        let ids = self.list_active_delegation_ids()?;
+        let runs = ids.iter().map(|id| self.get_delegation(id));
+        Ok(runs
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
     /// Open runs that cannot go on without the owner: a plan to approve, a task to confirm or
     /// an item with a question. Oldest first.
     pub fn list_delegations_waiting_for_owner(&self) -> Result<Vec<String>, StoreError> {
@@ -2260,7 +2271,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(terminal as usize, DELEGATIONS_MAX_TERMINAL_RUNS);
-        assert!(db.get_delegation(&active.id).unwrap().is_some());
+        let open = db.list_active_delegations().unwrap();
+        assert_eq!(open.len(), 1, "an old open run is found behind newer ones");
+        assert_eq!(open[0].id, active.id);
         assert!(db.get_delegation(&last.id).unwrap().is_some());
         assert!(db.get_delegation(&finished[0]).unwrap().is_none());
         assert_eq!(db.list_delegations(3).unwrap().len(), 3);

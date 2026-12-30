@@ -2,6 +2,10 @@
 
 use super::team_demo::{seed, Demo};
 use super::*;
+use jeo_bot_store::NewDelegationInput;
+
+/// As many newer runs as the page lists.
+const TEAM_PAGE_RUNS_IN_TEST: usize = 20;
 
 struct Server {
     base: PathBuf,
@@ -372,6 +376,61 @@ fn every_open_tab_hears_about_a_change_made_elsewhere() {
     let seen = read_sse_until(&mut sse, "event: orch_update", Duration::from_secs(5));
     let update = seen.split("event: orch_update").nth(1).expect(&seen);
     assert!(update.contains("\"active_runs\":4"), "{update}");
+}
+
+#[test]
+fn an_open_run_does_not_disappear_behind_newer_ones() {
+    let (server, demo) = Server::with_demo("team-old-open");
+    let db = server.home.open_db().unwrap();
+    let waiting = db.require_delegation(&demo.approval).unwrap();
+    // Five runs may be open at once, so make room for new ones.
+    for id in [&demo.running, &demo.synthesis] {
+        db.cancel_delegation(id, None).unwrap();
+    }
+    for n in 0..TEAM_PAGE_RUNS_IN_TEST {
+        let run = db
+            .create_delegation(NewDelegationInput {
+                host_slug: "jeo".into(),
+                session_id: None,
+                origin: DelegationOrigin::Cli,
+                dry_run: true,
+                request: format!("newer {n}"),
+                config: waiting.config.clone(),
+                gate: None,
+                mock_replies: BTreeMap::new(),
+            })
+            .unwrap();
+        db.cancel_delegation(&run.id, None).unwrap();
+    }
+    for (what, team) in [
+        ("page", server.get("/api/ui/team").1),
+        ("live", server.get("/api/ui/orch").1["team"].clone()),
+    ] {
+        let runs = team["runs"].as_array().unwrap();
+        for id in [&demo.approval, &demo.confirm, &demo.owner] {
+            let hits = runs.iter().filter(|r| r["id"] == **id).count();
+            assert_eq!(hits, 1, "{what}: a run that waits for the owner");
+        }
+        let finished = runs.iter().filter(|r| r["id"] == demo.mail).count();
+        assert_eq!(finished, 0, "{what}: old finished runs stay out");
+    }
+}
+
+/// The page depends on this: it must look at the parts to see that a run has moved on.
+#[test]
+fn an_answered_part_moves_on_while_its_run_keeps_its_stamp() {
+    let (server, demo) = Server::with_demo("team-part-stamp");
+    let path = format!("/api/ui/team/runs/{}", demo.confirm);
+    let before = server.get(&path).1["run"].clone();
+    assert_eq!(before["items"][1]["state"], "needs_confirm");
+    BotOrchestrator::new(server.home.clone())
+        .confirm_task_headless(demo.confirm_task, 1)
+        .unwrap();
+    let after = server.get(&path).1["run"].clone();
+    assert_ne!(after["items"][1]["state"], "needs_confirm");
+    assert_eq!(after["updated_at"], before["updated_at"]);
+    let stamp = |run: &Value| run["items"][1]["updated_at"].as_str().unwrap().to_string();
+    assert!(stamp(&after) > stamp(&before));
 }
 
 #[test]
