@@ -86,6 +86,8 @@ fn main() {
     }));
     match std::panic::catch_unwind(|| run(&args)) {
         Ok(Ok(())) => {}
+        // `writeln!` gives back what `println!` panics with.
+        Ok(Err(err)) if err == "Broken pipe (os error 32)" => {}
         Ok(Err(err)) => {
             eprintln!("error: {err}");
             std::process::exit(1);

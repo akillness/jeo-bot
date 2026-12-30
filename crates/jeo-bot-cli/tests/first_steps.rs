@@ -361,6 +361,7 @@ fn a_reader_that_closes_the_pipe_ends_the_command_quietly() {
         &["list"],
         &["tasks", "list"],
         &["schedule", "list", "--json"],
+        &["provider", "list"],
     ] {
         let mut child = jbs
             .command(args)
