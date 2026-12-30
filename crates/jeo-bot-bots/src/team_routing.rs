@@ -51,7 +51,8 @@ pub enum ChatOutcome {
 impl BotOrchestrator {
     /// Decide whether the host answers a chat message itself, passes it to one worker or
     /// plans team work. Creates nothing. It may wait up to 300 ms for JEV, and without an
-    /// answer the word rules decide.
+    /// answer the word rules decide. The caller has checked that the team is on and
+    /// `auto_delegate` too; this decides either way, and may show the text to the gateway.
     pub fn decide_team_gate(
         &self,
         text: &str,
