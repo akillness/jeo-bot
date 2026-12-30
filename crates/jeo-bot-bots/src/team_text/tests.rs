@@ -295,7 +295,7 @@ fn the_footer_says_in_order_what_is_missing_and_why() {
 }
 
 #[test]
-fn notes_cover_dry_runs_checks_and_a_replaced_bot() {
+fn notes_cover_checks_and_a_replaced_bot() {
     let note_of = |change: &dyn Fn(&mut DelegationRun), attempts: &[DelegationAttempt]| {
         let mut r = run("Q", &[("Fix", "done", "kkom")]);
         change(&mut r);
@@ -303,11 +303,6 @@ fn notes_cover_dry_runs_checks_and_a_replaced_bot() {
     };
     let coding = |r: &mut DelegationRun| r.items[0].wants_coding = true;
     let ok = |code: &str| [attempt(1, "kkom", AttemptOutcome::Ok, code)];
-    let text = note_of(&coding, &ok(code::DRY_RUN_CONFIRMED));
-    assert_eq!(
-        text,
-        "Fix (@kkom): you chose a dry run, so nothing was changed."
-    );
     assert!(note_of(&coding, &ok("")).contains("nobody has checked"));
     let seen = [attempt(1, "kkom", AttemptOutcome::Uncertain, "error")];
     assert_eq!(

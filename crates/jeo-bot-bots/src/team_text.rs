@@ -110,6 +110,7 @@ pub(crate) mod reason {
         PLAN_CANCELLED: "the planning step was cancelled", "계획 단계가 취소되었습니다";
         PLAN_WAS_DRY: "you chose a dry run for the planning step, so nothing was planned",
             "계획 단계에서 시험 실행을 고르셔서 계획을 세우지 않았습니다";
+        DRY_RUN: "not done, because you chose a dry run", "시험 실행을 고르셔서 하지 않았습니다";
         ALL_CANCELLED: "every part was cancelled", "모든 작업이 취소되었습니다";
         ALL_CANCELLED_AT_WORK:
             "every part was cancelled; a coding task was running, so files may have changed",
@@ -808,7 +809,7 @@ impl Leftovers {
 }
 
 /// Collect what the owner must know, from outcome codes and never from model text. Order:
-/// failed, skipped, unknown; then answered in text, dry run, not checked.
+/// failed, skipped, unknown; then answered in text, not checked.
 pub(crate) fn leftovers(run: &DelegationRun, attempts: &[DelegationAttempt]) -> Leftovers {
     let ko = lang(run) == RequestLang::Ko;
     let mut unfinished: Vec<(u8, String)> = Vec::new();
@@ -932,6 +933,8 @@ fn missing(
             "cancelled by you while it was at work. Files may have changed; check the workspace.",
             "작업 중에 취소하셨습니다. 파일이 바뀌었을 수 있으니 작업 폴더를 확인해 주세요.",
         )
+    } else if code == code::DRY_RUN_CONFIRMED {
+        sentence(reason::DRY_RUN)
     } else if item.state == "cancelled" {
         pick("cancelled by you.", "취소하셨습니다.")
     } else if reason::NO_AI.is(error) {
@@ -1048,13 +1051,6 @@ fn note(
             0,
             "answered in text, because no bot may change files.",
             "파일을 바꿀 수 있는 봇이 없어 글로만 답했습니다.",
-        );
-    }
-    if last.is_some_and(|a| a.code.as_deref() == Some(code::DRY_RUN_CONFIRMED)) {
-        return pick(
-            1,
-            "you chose a dry run, so nothing was changed.",
-            "시험 실행을 고르셔서 바뀐 것은 없습니다.",
         );
     }
     if item.acceptance == Some(Acceptance::DoesNotHold) {

@@ -85,6 +85,11 @@ pub(crate) fn ended_with_jeobts(task: &TaskRecord) -> bool {
     }
 }
 
+/// The owner answered the confirmation of a live task with "dry run instead".
+pub(crate) fn chose_dry_run(task: &TaskRecord) -> bool {
+    task.confirm_choice_label.as_deref() == Some(CONFIRM_OPT_DRY_RUN)
+}
+
 /// Judge a finished task by the table in design 3.6. `failure` is the code of its `failure`
 /// event.
 pub(crate) fn judge(task: &TaskRecord, objective: &str, failure: Option<&str>) -> Judgement {
@@ -93,15 +98,17 @@ pub(crate) fn judge(task: &TaskRecord, objective: &str, failure: Option<&str>) -
         code: code.map(str::to_string),
         cool_secs,
     };
-    let dry_choice = task.confirm_choice_label.as_deref() == Some(CONFIRM_OPT_DRY_RUN);
-    let dry = dry_choice || task.dry_run || task.execution_options.dry_run;
+    let dry = task.dry_run || task.execution_options.dry_run;
+    // The owner did not want it done, whatever the test run said.
+    if chose_dry_run(task) && !dry && task.state.is_terminal() {
+        return end(AttemptOutcome::Owner, Some(code::DRY_RUN_CONFIRMED), None);
+    }
     // From here on files may have changed, so nothing is repeated without the owner.
     let coding = task.execution_options.role == Some(AgentRole::Coding) && !dry;
     match task.state {
         TaskState::Done => {
             let answer = task.result_text.as_deref().unwrap_or("");
             match answer_problem(&task.prompt, objective, answer) {
-                None if dry_choice => end(AttemptOutcome::Ok, Some(code::DRY_RUN_CONFIRMED), None),
                 None => end(AttemptOutcome::Ok, None, None),
                 Some(problem) if coding => end(AttemptOutcome::Uncertain, Some(problem), None),
                 Some(problem) => end(AttemptOutcome::BadResult, Some(problem), None),
@@ -336,7 +343,7 @@ impl BotOrchestrator {
             detect_confirmation_requirement(&bot, &risk, false, run.dry_run).map(|spec| {
                 ConfirmSpec {
                     question: format!("{}\n\n{prompt}", spec.question),
-                    ..spec
+                    ..spec.without_dry_run()
                 }
             })
         };
@@ -479,13 +486,18 @@ fn item_question(
     if !quoted.is_empty() {
         question += &format!("\nContains text from {}.", quoted.join(", "));
     }
-    ConfirmSpec {
+    let spec = ConfirmSpec {
         question: format!("{question}\n\n{brief}"),
         options: vec![
             CONFIRM_OPT_PROCEED.to_string(),
             CONFIRM_OPT_DRY_RUN.to_string(),
             CONFIRM_OPT_CANCEL.to_string(),
         ],
+    };
+    if coding_agent.is_some() {
+        spec
+    } else {
+        spec.without_dry_run()
     }
 }
 

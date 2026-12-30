@@ -6,14 +6,14 @@
 //! run goes on after a crash at any point, and two processes never do a step twice.
 
 use crate::team_items::{
-    acceptance_of, cool_until, ended_with_jeobts, failure_code_of, judge, ItemStart, Judgement,
-    OrderError, StartCheck, TeamTaskOrder,
+    acceptance_of, chose_dry_run, cool_until, ended_with_jeobts, failure_code_of, judge, ItemStart,
+    Judgement, OrderError, StartCheck, TeamTaskOrder,
 };
 use crate::team_router::team_mentions;
 use crate::team_text::reason::{self, Reason};
 use crate::team_text::{self, code, PlanReply, Teammate};
 use crate::team_trouble::is_passing;
-use crate::{BotOrchestrator, BotsError, CONFIRM_OPT_DRY_RUN};
+use crate::{BotOrchestrator, BotsError};
 use chrono::{DateTime, Utc};
 use jeo_bot_agent::worker_router::{
     may_retry, stricter_config, RouteTarget, FLAG_UNKNOWN_SUGGESTION,
@@ -805,11 +805,6 @@ fn later(e: OrderError) -> BotsError {
     }
 }
 
-/// The owner answered the confirmation of a live task with "dry run instead".
-fn chose_dry_run(task: &TaskRecord) -> bool {
-    task.confirm_choice_label.as_deref() == Some(CONFIRM_OPT_DRY_RUN)
-}
-
 /// What to do about an item whose task has ended, or whose dependency did not finish.
 fn harvest(db: &StateDb, facts: &RunFacts, item: &DelegationItem) -> Option<Step> {
     if item.ask_owner.is_some() {
@@ -846,6 +841,10 @@ fn harvest(db: &StateDb, facts: &RunFacts, item: &DelegationItem) -> Option<Step
         own.unwrap_or_else(|| fallback.text(&facts.run).to_string())
     };
     Some(match outcome {
+        // The sample text of the test run is no result.
+        _ if code == code::DRY_RUN_CONFIRMED => {
+            Step::freeze(item, "cancelled", reason::DRY_RUN.text(&facts.run))
+        }
         AttemptOutcome::Ok => Step::Freeze {
             item: item.id,
             state: "done",
@@ -977,8 +976,14 @@ fn finish_items(facts: &RunFacts) -> Step {
         items if done == 0 => {
             if items.iter().all(|i| i.state == "cancelled") {
                 let at_work = Some(code::CANCELLED_AT_WORK);
+                let is_dry = |i: &DelegationItem| {
+                    let error = i.error.as_deref();
+                    error.is_some_and(|e| reason::DRY_RUN.is(e))
+                };
                 let why = if facts.attempts.iter().any(|a| a.code.as_deref() == at_work) {
                     reason::ALL_CANCELLED_AT_WORK
+                } else if items.iter().all(is_dry) {
+                    reason::DRY_RUN
                 } else {
                     reason::ALL_CANCELLED
                 };

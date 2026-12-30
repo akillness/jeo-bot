@@ -61,6 +61,15 @@ pub struct ConfirmSpec {
     pub options: Vec<String>,
 }
 
+impl ConfirmSpec {
+    /// For work that changes no files. There is nothing to try out about it: a dry run would
+    /// only stand in for the answer.
+    pub(crate) fn without_dry_run(mut self) -> Self {
+        self.options.retain(|label| label != CONFIRM_OPT_DRY_RUN);
+        self
+    }
+}
+
 /// Deterministic check for prompts that should pause in `NeedsConfirm` before executing.
 /// Avoids false positives on benign informational questions.
 pub fn detect_confirmation_requirement(
@@ -2105,6 +2114,8 @@ mod tests {
             Duration::from_secs(5),
         );
         assert_eq!(dry_done.provider.as_deref(), Some("mock"));
+        // It says so itself, and no agent was asked.
+        assert!(dry_done.result_text.unwrap().starts_with("[dry-run"));
 
         exec.shutdown_and_join();
         let _ = fs::remove_dir_all(&dir);

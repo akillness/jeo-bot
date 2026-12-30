@@ -1059,23 +1059,105 @@ fn a_dry_run_answer_to_the_plan_creates_no_items() {
 }
 
 #[test]
-fn a_dry_run_answer_to_an_item_counts_and_is_mentioned() {
+fn a_dry_run_answer_to_an_item_is_no_result() {
     let t = Team::new();
     let exec = t.executor();
     t.plan(json!([
         coding(1, "Rename the module"),
-        part(2, "Write", "ben")
+        part(2, "Write", "ben"),
+        part(3, "Find facts", "ana"),
+        after(part(4, "Describe the new name", "ana"), &[1]),
     ]));
-    let id = t.start("Two things");
+    let id = t.start("Four things");
+    let card = t.task(t.wait_item(&id, 1, "needs_confirm").task_id.unwrap());
+    let labels = [
+        crate::CONFIRM_OPT_PROCEED,
+        crate::CONFIRM_OPT_DRY_RUN,
+        crate::CONFIRM_OPT_CANCEL,
+    ];
+    assert_eq!(card.confirm_options, labels);
+    exec.confirm_task(card.id, 1).unwrap();
+    let run = t.wait_end(&id);
+    assert_eq!(run.state, DelegationState::Done);
+    assert!(run.partial, "{run:#?}");
+    let states: Vec<_> = run.items.iter().map(|i| i.state.as_str()).collect();
+    assert_eq!(states, ["cancelled", "done", "done", "skipped"]);
+    assert_eq!(run.items[0].result, None);
+    assert_eq!(t.count("cid"), 0);
+    // What would have been done stays with the task; nobody takes it for a result.
+    let sample = t.task(card.id).result_text.unwrap();
+    assert!(sample.starts_with("[dry-run]"), "{sample}");
+    assert!(!t.prompts("synthesis")[0].contains("dry-run"));
+    let answer = run.result.unwrap();
+    assert!(
+        answer.contains("Part 1 (@cid): not done, because you chose a dry run."),
+        "{answer}"
+    );
+
+    // Nothing else was asked for.
+    t.plan(json!([coding(1, "Rename the module")]));
+    let id = t.start("모듈 이름을 바꿔줘");
     let card = t.wait_item(&id, 1, "needs_confirm").task_id.unwrap();
     exec.confirm_task(card, 1).unwrap();
     let run = t.wait_end(&id);
-    assert_eq!(run.state, DelegationState::Done);
-    assert_eq!(run.items[0].state, "done");
-    assert_eq!(t.count("cid"), 0);
-    let answer = run.result.unwrap();
-    assert!(answer.contains("Part 1") && answer.contains("nothing was changed"));
+    assert_eq!(run.state, DelegationState::Cancelled);
+    assert_eq!(
+        run.error.as_deref(),
+        Some("시험 실행을 고르셔서 하지 않았습니다")
+    );
     exec.shutdown_and_join();
+}
+
+/// Without a real agent there is nothing to look at in advance, so such a part is done or not.
+#[test]
+fn a_part_that_changes_no_files_offers_no_dry_run() {
+    let t = Team::new();
+    let labels = [crate::CONFIRM_OPT_PROCEED, crate::CONFIRM_OPT_CANCEL];
+    let card_of = |id: &str, ordinal: u32| t.task(t.item(id, ordinal).task_id.unwrap());
+
+    t.save(|cfg| cfg.approval = TeamApproval::EveryItem);
+    let id = t.planned("One thing", json!([part(1, "Find facts", "ana")]));
+    let card = card_of(&id, 1);
+    assert_eq!(card.state, TaskState::NeedsConfirm);
+    assert_eq!(card.confirm_options, labels);
+    t.orch.confirm_task_headless(card.id, 1).unwrap();
+    assert_eq!(t.task(card.id).state, TaskState::Cancelled);
+
+    // The same for a question about a dangerous command in the text of a part.
+    t.save(|cfg| cfg.approval = TeamApproval::CodingOnly);
+    let id = t.planned("One thing", json!([part(1, "Explain rm -rf", "ana")]));
+    let card = card_of(&id, 1);
+    assert!(card.confirm_question.unwrap().contains("rm -rf"));
+    assert_eq!(card.confirm_options, labels);
+}
+
+/// A card from before still has all three answers, and "dry run" means no.
+#[test]
+fn an_old_card_with_a_dry_run_can_still_be_answered() {
+    let t = Team::new();
+    let id = t.planned("One thing", json!([part(1, "Find facts", "ana")]));
+    let card = t.claim().id;
+    let lease = format!("task-run:{card}");
+    t.db().release_lease(&lease).unwrap();
+    let old = [
+        crate::CONFIRM_OPT_PROCEED,
+        crate::CONFIRM_OPT_DRY_RUN,
+        crate::CONFIRM_OPT_CANCEL,
+    ];
+    let old = old.map(str::to_string);
+    let asked = t
+        .db()
+        .request_task_confirmation(card, "Really?", &old, None);
+    asked.unwrap();
+    t.step(&id);
+    assert_eq!(t.item(&id, 1).state, "needs_confirm");
+    t.orch.confirm_task_headless(card, 1).unwrap();
+    t.finish(&t.claim(), "[dry-run:ana] acknowledged: Find facts");
+    t.step(&id);
+    let run = t.run(&id);
+    assert_eq!(run.state, DelegationState::Cancelled);
+    let ana = &run.items[0];
+    assert_eq!((ana.state.as_str(), &ana.result), ("cancelled", &None));
 }
 
 /// Test 18, first half.
