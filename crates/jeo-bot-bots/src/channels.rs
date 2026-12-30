@@ -26,6 +26,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod owner_notice;
+pub use owner_notice::ChannelProblem;
+
 pub const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
 pub const SLACK_API_BASE: &str = "https://slack.com/api";
 const MAX_RATE_RETRIES: usize = 3;
@@ -1664,7 +1667,8 @@ impl BotOrchestrator {
         has_provider_env: bool,
     ) -> Result<(), BotsError> {
         let bot = self.home.load_bot(&channel.bot_slug)?;
-        // Tell the owner while the channel is being set up instead of failing each message.
+        // Signed webhooks ask this when a message arrives, to refuse it at once. While the
+        // channel is being set up, `channel_problem` tells the owner the same.
         // A coding bot outside a room parks a confirmation card and starts no chat agent.
         let parks_coding = bot.role == Some(AgentRole::Coding) && channel.room_id.is_none();
         let pinned_cli = bot
