@@ -42,8 +42,6 @@ const NEXT_STEPS: &str = "Next steps:
   2. Add the starter team:  jbs team templates install --all
                             jbs team enable
   3. Open the page:         jbs ui";
-/// What to do when there is no bot to talk to.
-const NO_BOT_YET: &str = "There is no bot yet. Run `jbs setup` in your project folder to create one, or `jbs team templates install --all` for the starter team.";
 /// What `setup` and `router init` say without any AI. They write router.json themselves, which
 /// `--no-sync` leaves to them.
 const CONNECT_AN_AI: &str = "No OAuth or API providers configured yet. Configure either an OAuth CLI agent (`jbs auth login <agy|claude|codex|jeo|gemini|opencode|pi> --no-sync`) or an API/local provider (`jbs provider set <openai|anthropic|gemini|openrouter|ollama|llama-cpp|vllm> --model <id> [--api-key-stdin | --api-key-env <VAR> | --local]`), or pass `--providers <list>`.";
@@ -505,7 +503,8 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
             if let Some(ref slug) = bot {
                 if orch.show_bot(slug).is_err() {
                     return Err(format!(
-                        "bot '@{slug}' not found; run `jbs list` to see available bots or `jbs setup --default-bot {slug}` to create it"
+                        "bot '@{slug}' not found; run `jbs list` to see available bots or `{}` to create it",
+                        to_create(&orch, Some(slug))
                     ));
                 }
             }
@@ -1762,6 +1761,26 @@ fn compute_mode_and_thinking(
     (mode, thinking, src.to_string())
 }
 
+/// The command that creates a bot. `setup` also writes the routes, so it stops when there are some.
+fn to_create(orch: &BotOrchestrator, slug: Option<&str>) -> String {
+    match (orch.home.router_config_path().exists(), slug) {
+        (true, slug) => format!(
+            "jbs create {} --provider router",
+            slug.unwrap_or(DEFAULT_BOT)
+        ),
+        (false, Some(slug)) => format!("jbs setup --default-bot {slug}"),
+        (false, None) => "jbs setup".to_string(),
+    }
+}
+
+/// What to do when there is no bot to talk to.
+fn no_bot_yet(orch: &BotOrchestrator) -> String {
+    format!(
+        "There is no bot yet. Run `{}` in your project folder to create one, or `jbs team templates install --all` for the starter team.",
+        to_create(orch, None)
+    )
+}
+
 /// The bot of `--bot`, if there is one of that name.
 fn named_bot(orch: &BotOrchestrator, args: &[String]) -> Result<Option<String>, String> {
     let Some(slug) = flag_value(args, "--bot") else {
@@ -1769,7 +1788,8 @@ fn named_bot(orch: &BotOrchestrator, args: &[String]) -> Result<Option<String>, 
     };
     if orch.show_bot(&slug).is_err() {
         return Err(format!(
-            "bot '@{slug}' not found; run `jbs list` to see available bots or `jbs setup --default-bot {slug}` to create it"
+            "bot '@{slug}' not found; run `jbs list` to see available bots or `{}` to create it",
+            to_create(orch, Some(&slug))
         ));
     }
     Ok(Some(slug))
@@ -1796,7 +1816,7 @@ fn launch_interactive(
                 println!("Test chat with @{slug} (--dry-run): every answer is sample text")
             }
             Some(slug) => println!("Chatting live with @{slug}"),
-            None => println!("{NO_BOT_YET}"),
+            None => println!("{}", no_bot_yet(orch)),
         }
         run_repl(orch, bot, opts)
     }
@@ -1873,7 +1893,8 @@ fn run_tui_session(
     if let Some(slug) = default_bot {
         if orch.show_bot(slug).is_err() {
             return Err(format!(
-                "bot '@{slug}' not found; run `jbs list` to see available bots or `jbs setup --default-bot {slug}` to create it"
+                "bot '@{slug}' not found; run `jbs list` to see available bots or `{}` to create it",
+                to_create(orch, Some(slug))
             ));
         }
     }
@@ -1917,7 +1938,7 @@ fn run_tui_session(
     }
     refresh_tui_memory(orch, &mut app);
     if !bot_exists {
-        app.notice = Some(NO_BOT_YET.to_string());
+        app.notice = Some(no_bot_yet(orch));
     }
 
     let (ev_tx, ev_rx) = std::sync::mpsc::channel::<TaskActivityEvent>();
@@ -1951,8 +1972,9 @@ fn run_tui_session(
         tui::TuiAction::SubmitPrompt { prompt } => {
             if orch.show_bot(&app.active_bot).is_err() {
                 app.notice = Some(format!(
-                    "Bot '@{}' does not exist; run `jbs setup --default-bot {}` first",
-                    app.active_bot, app.active_bot
+                    "Bot '@{}' does not exist; run `{}` first",
+                    app.active_bot,
+                    to_create(orch, Some(&app.active_bot))
                 ));
                 return Ok(());
             }
@@ -2257,8 +2279,9 @@ fn run_tui_session(
         tui::TuiAction::SubmitCodingPrompt { prompt } => {
             if orch.show_bot(&app.active_bot).is_err() {
                 app.notice = Some(format!(
-                    "Bot '@{}' does not exist; run `jbs setup --default-bot {}` first",
-                    app.active_bot, app.active_bot
+                    "Bot '@{}' does not exist; run `{}` first",
+                    app.active_bot,
+                    to_create(orch, Some(&app.active_bot))
                 ));
                 return Ok(());
             }
@@ -3334,7 +3357,7 @@ fn run_repl_io<R: BufRead, W: Write>(
                 repl_ask(orch, &mut history, target, trimmed, &default_opts);
             }
         } else {
-            println!("{NO_BOT_YET}");
+            println!("{}", no_bot_yet(orch));
         }
     }
     team.close(writer);

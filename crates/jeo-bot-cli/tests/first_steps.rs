@@ -193,6 +193,37 @@ fn a_bare_start_opens_the_host_of_the_team() {
 }
 
 #[test]
+fn the_command_that_creates_the_first_bot_works_after_any_sign_in() {
+    for login in ["auth login codex", "auth login codex --no-sync"] {
+        for (start, slug) in [("chat", "secretary"), ("chat --bot ops", "ops")] {
+            let jbs = Jbs::new("first-bot");
+            jbs.let_codex_sign_in();
+            let words = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
+            let signed_in = jbs.command(&[]).args(words(login)).output().unwrap();
+            assert!(signed_in.status.success());
+            let out = jbs.command(&[]).args(words(start)).output().unwrap();
+            let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+            let shown = said
+                .split('`')
+                .find(|t| ["jbs create", "jbs setup"].iter().any(|c| t.starts_with(c)));
+            let shown = shown.unwrap_or_else(|| panic!("{login}, {start}: {said}"));
+            let mut create = words(shown.strip_prefix("jbs ").unwrap());
+            if create[0] == "setup" {
+                // The terminal is asked for a name; its suggestion is the same one.
+                create.extend(words("--yes --skip-ollama-probe"));
+                if !shown.contains("--default-bot") {
+                    create.extend(words("--default-bot secretary"));
+                }
+            }
+            let out = jbs.command(&[]).args(&create).output().unwrap();
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "{login}, {start}, {shown}: {err}");
+            assert_eq!(jbs.json(&["show", slug])["provider"], "router", "{shown}");
+        }
+    }
+}
+
+#[test]
 fn a_chat_gives_sample_text_only_when_asked() {
     let jbs = Jbs::new("chat");
     jbs.ok(&["create", "nubi"]);
