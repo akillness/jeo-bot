@@ -6,6 +6,8 @@ pub mod channels;
 pub use channels::*;
 pub mod evolve;
 pub use evolve::*;
+pub mod orchestrate;
+pub use orchestrate::*;
 pub mod providers;
 pub use providers::*;
 pub mod router;
@@ -143,9 +145,17 @@ pub struct EditBotParams {
     pub tools_allow: Option<Vec<String>>,
     pub skills_allow: Option<Vec<String>>,
     pub skills_dirs: Option<Vec<String>>,
+    /// Outer `None` keeps the avatar; `Some(None)` or a blank id clears it.
+    pub avatar: Option<Option<String>>,
+    /// New SOUL.md content.
+    pub soul: Option<String>,
     pub clear_provider: bool,
     pub clear_agent: bool,
     pub clear_role: bool,
+    /// Go back to inheriting, instead of saving an empty allow-list or folder list.
+    pub clear_tools_allow: bool,
+    pub clear_skills_allow: bool,
+    pub clear_skills_dirs: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -660,6 +670,7 @@ impl BotOrchestrator {
             slug,
             name: params.name,
             description: params.description.unwrap_or_default(),
+            avatar: None,
             access_mode: params.access_mode,
             workspace: params.workspace.to_string_lossy().to_string(),
             model,
@@ -832,8 +843,27 @@ impl BotOrchestrator {
         if let Some(v) = params.skills_dirs {
             bot.skills_dirs = Some(v);
         }
+        if params.clear_tools_allow {
+            bot.tools_allow = None;
+        }
+        if params.clear_skills_allow {
+            bot.skills_allow = None;
+        }
+        if params.clear_skills_dirs {
+            bot.skills_dirs = None;
+        }
+        if let Some(v) = params.avatar {
+            bot.avatar = v.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+        }
+        if let Some(soul) = &params.soul {
+            jeo_bot_store::validate_soul(soul)?;
+        }
         validate_bot_role_provider_compat(&bot.slug, bot.role, bot.provider.as_deref())?;
-        Ok(self.home.save_bot(&bot)?)
+        let saved = self.home.save_bot(&bot)?;
+        if let Some(soul) = &params.soul {
+            self.home.write_soul(slug, soul)?;
+        }
+        Ok(saved)
     }
 
     pub fn remove_bot(&self, slug: &str) -> Result<(), BotsError> {
@@ -2842,6 +2872,7 @@ impl BotOrchestrator {
                     slug: slug.clone(),
                     name: imported_name,
                     description: imported_desc,
+                    avatar: None,
                     access_mode: AccessMode::Readonly,
                     workspace: ws_target.to_string_lossy().to_string(),
                     model: None,

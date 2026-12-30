@@ -623,6 +623,7 @@ mod tests {
             slug: "cua-bot".into(),
             name: "CUA Bot".into(),
             description: String::new(),
+            avatar: None,
             access_mode: AccessMode::WorktreeWrite,
             workspace: "/tmp".into(),
             model: None,

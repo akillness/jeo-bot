@@ -77,6 +77,8 @@ pub fn is_excluded_code_path(rel_path: &str) -> bool {
         || file_name == "tools.json"
         || file_name == "router.json"
         || file_name == "jev.json"
+        || file_name == "team.json"
+        || file_name == "hosting.json"
         || file_name.ends_with(".pem")
         || file_name.ends_with(".key")
         || file_name.ends_with(".crt")
@@ -762,6 +764,15 @@ impl KgDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_settings_files_are_never_indexed() {
+        for name in ["router.json", "jev.json", "team.json", "hosting.json"] {
+            assert!(is_excluded_code_path(name), "{name}");
+            assert!(is_excluded_code_path(&format!("nested/{name}")), "{name}");
+        }
+        assert!(!is_excluded_code_path("src/team.rs"));
+    }
 
     #[test]
     fn local_code_index_chunking_rrf_boosts_penalties_saturation_and_security() {

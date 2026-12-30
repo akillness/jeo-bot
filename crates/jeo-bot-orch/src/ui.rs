@@ -5462,6 +5462,9 @@ fn map_bots_error(err: BotsError) -> (u16, &'static str, String) {
         BotsError::Store(StoreError::TaskNotFound(id)) => {
             (404, "Not Found", format!("task not found: {id}"))
         }
+        BotsError::Store(StoreError::DelegationNotFound(s)) => {
+            (404, "Not Found", format!("team run not found: {s}"))
+        }
         BotsError::Store(StoreError::ChannelNotFound(s)) => {
             (404, "Not Found", format!("channel not found: {s}"))
         }
@@ -5487,6 +5490,7 @@ fn map_bots_error(err: BotsError) -> (u16, &'static str, String) {
         BotsError::Store(StoreError::Policy(e)) => (400, "Bad Request", e.to_string()),
         BotsError::Store(StoreError::ChannelPolicy(e)) => (400, "Bad Request", e.to_string()),
         BotsError::Store(StoreError::RouterPolicy(e)) => (400, "Bad Request", e.to_string()),
+        BotsError::Store(StoreError::TeamPolicy(e)) => (400, "Bad Request", e.to_string()),
         BotsError::Store(StoreError::CorruptVault(msg)) => (
             500,
             "Internal Server Error",
@@ -6966,6 +6970,7 @@ fn handle_ui_bot_config(
             clear_provider,
             clear_agent,
             clear_role,
+            ..Default::default()
         },
     ) {
         Ok(b) => b,
@@ -14928,6 +14933,7 @@ esac"#,
                 clear_provider: false,
                 clear_agent: false,
                 clear_role: false,
+                ..Default::default()
             },
         )
         .unwrap();

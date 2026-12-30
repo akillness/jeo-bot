@@ -4162,6 +4162,7 @@ exit 0"#,
                         clear_provider: false,
                         clear_agent: false,
                         clear_role: false,
+                        ..Default::default()
                     },
                 )
                 .unwrap();

@@ -548,6 +548,7 @@ mod tests {
             slug: "coder".into(),
             name: "Coder".into(),
             description: String::new(),
+            avatar: None,
             access_mode: AccessMode::Readonly,
             workspace: ws_allowed.to_string_lossy().to_string(),
             model: None,

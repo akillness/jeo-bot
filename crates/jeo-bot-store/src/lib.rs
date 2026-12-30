@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod team;
+pub use team::*;
+
 use chrono::Utc;
 use jeo_bot_policy::{
     assert_no_raw_bot_secrets, available_task_slots, can_enqueue, can_session_transition,
@@ -8,13 +11,13 @@ use jeo_bot_policy::{
     has_binary_magic_bytes, hex_encode, is_never_read_import_path, is_seq_fenced,
     is_terminal_state, is_valid_confirm_choice, lint_skill_content_with_warnings,
     redact_and_collapse_single_line, redact_secrets, redact_secrets_and_pii, scan_risk_findings,
-    sha256_hex, should_trip_circuit_breaker, validate_bot_name, validate_bot_slug,
-    validate_channel_id, validate_channel_name, validate_env_var_name, validate_managed_account_id,
-    validate_managed_account_label, validate_managed_profile_dir_containment,
-    validate_provider_credential_entry, validate_router_config, validate_workspace_path,
-    ChannelPolicyError, HandoffDecision, PolicyGateError, RouterPolicyError, SkillOrigin,
-    TransitionDecision, MAX_CONCURRENT_TASKS, MAX_CONFIRM_OPTIONS, MAX_TASK_QUEUE_DEPTH,
-    SKILL_TOON_MAX_BYTES,
+    sha256_hex, should_trip_circuit_breaker, validate_bot_avatar, validate_bot_name,
+    validate_bot_slug, validate_channel_id, validate_channel_name, validate_env_var_name,
+    validate_managed_account_id, validate_managed_account_label,
+    validate_managed_profile_dir_containment, validate_provider_credential_entry,
+    validate_router_config, validate_workspace_path, ChannelPolicyError, HandoffDecision,
+    PolicyGateError, RouterPolicyError, SkillOrigin, TeamPolicyError, TransitionDecision,
+    MAX_CONCURRENT_TASKS, MAX_CONFIRM_OPTIONS, MAX_TASK_QUEUE_DEPTH, SKILL_TOON_MAX_BYTES,
 };
 use jeo_bot_types::{
     redact_workspace_display, AuditEvent, BotConfig, BotSessionRecord, ChannelConfig, ChannelKind,
@@ -35,8 +38,10 @@ use std::sync::{Mutex, OnceLock};
 use thiserror::Error;
 
 pub const BOT_MEMORY_LINE_CAP: usize = 200;
+/// Matches the largest persona file `jbs import` accepts.
+pub const MAX_SOUL_BYTES: usize = 512 * 1024;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 pub const DEAD_LETTER_EVENTS_MAX_ROWS: usize = 500;
 pub const CHANNEL_EVENTS_MAX_PER_CHANNEL: usize = 5000;
 pub const ROUTER_AUDIT_MAX_ROWS: usize = 2000;
@@ -101,6 +106,8 @@ pub enum StoreError {
     ChannelPolicy(#[from] ChannelPolicyError),
     #[error("router policy error: {0}")]
     RouterPolicy(#[from] RouterPolicyError),
+    #[error("{0}")]
+    TeamPolicy(#[from] TeamPolicyError),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("io error: {0}")]
@@ -125,6 +132,8 @@ pub enum StoreError {
     RuleNotFound(String),
     #[error("task not found: {0}")]
     TaskNotFound(u64),
+    #[error("team run not found: {0}")]
+    DelegationNotFound(String),
     #[error("conflict: {0}")]
     Conflict(String),
     #[error("invalid argument: {0}")]
@@ -390,6 +399,29 @@ fn reclaim_credentials_lock_if_stale(lock_path: &Path, stale_secs: u64) -> bool 
         return false;
     }
     remove_lock_if_nonce_matches(lock_path, inspected.nonce.as_deref(), &inspected_raw)
+}
+
+/// SOUL.md goes into every prompt, so it must be bounded and free of raw secrets.
+pub fn validate_soul(soul: &str) -> Result<(), StoreError> {
+    if soul.len() > MAX_SOUL_BYTES {
+        return Err(StoreError::InvalidArg(format!(
+            "SOUL.md must be at most {} KiB",
+            MAX_SOUL_BYTES / 1024
+        )));
+    }
+    if soul.contains('\0') {
+        return Err(StoreError::InvalidArg(
+            "SOUL.md must be plain text".to_string(),
+        ));
+    }
+    let report = redact_secrets(soul);
+    if report.redacted_lines > 0 || report.dropped_key_blocks > 0 {
+        return Err(StoreError::InvalidArg(
+            "SOUL.md contains something that looks like a password or API key; remove it first"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 pub fn ensure_private_dir(path: &Path) -> Result<(), StoreError> {
@@ -821,12 +853,22 @@ impl BotHome {
     where
         F: FnOnce() -> Result<T, StoreError>,
     {
+        self.with_db_config_lease("accounts-config", "accounts config", op)
+    }
+
+    /// Run `op` while holding the cross-process lease `<prefix>:<home>`, so that a
+    /// read-modify-write of one config file cannot lose another writer's change. Not
+    /// re-entrant, and only for quick file work: the lease lasts 30 seconds.
+    fn with_db_config_lease<T, F>(&self, prefix: &str, label: &str, op: F) -> Result<T, StoreError>
+    where
+        F: FnOnce() -> Result<T, StoreError>,
+    {
         use std::time::{Duration, Instant};
 
         self.init()?;
         let db = self.open_db()?;
         let canon = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
-        let lease_key = format!("accounts-config:{}", canon.to_string_lossy());
+        let lease_key = format!("{prefix}:{}", canon.to_string_lossy());
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut attempt = 0u64;
         loop {
@@ -851,10 +893,9 @@ impl BotHome {
                     if db.is_lease_held_by_current_thread_for_db(&lease_key)
                         || Instant::now() >= deadline
                     {
-                        return Err(StoreError::Conflict(
-                            "accounts config is busy (timed out acquiring accounts-config lease)"
-                                .to_string(),
-                        ));
+                        return Err(StoreError::Conflict(format!(
+                            "{label} is busy (timed out acquiring {prefix} lease)"
+                        )));
                     }
                     attempt = attempt.wrapping_add(1);
                     let tid_hash = {
@@ -1114,6 +1155,10 @@ impl BotHome {
     pub fn create_bot(&self, config: &BotConfig, soul: &str) -> Result<BotConfig, StoreError> {
         validate_bot_slug(&config.slug)?;
         validate_bot_name(&config.name)?;
+        if let Some(avatar) = &config.avatar {
+            validate_bot_avatar(avatar)?;
+        }
+        validate_soul(soul)?;
         let forbidden = self.forbidden_roots();
         let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
         let canonical_ws = validate_workspace_path(Path::new(&config.workspace), &forbidden_refs)?;
@@ -1192,6 +1237,9 @@ impl BotHome {
     pub fn save_bot(&self, config: &BotConfig) -> Result<BotConfig, StoreError> {
         validate_bot_slug(&config.slug)?;
         validate_bot_name(&config.name)?;
+        if let Some(avatar) = &config.avatar {
+            validate_bot_avatar(avatar)?;
+        }
         let dir = self.bot_dir(&config.slug);
         if !dir.exists() {
             return Err(StoreError::BotNotFound(config.slug.clone()));
@@ -1275,6 +1323,8 @@ impl BotHome {
         }
         fs::remove_dir_all(&canon_target)?;
         db.purge_bot_data(slug)?;
+        // Best effort: an unreadable team.json must not leave the bot half removed.
+        let _ = self.drop_bot_from_team(slug);
         let _ = db.append_audit_event("bot", "remove", Some(slug), None, json!({}));
         Ok(())
     }
@@ -1292,6 +1342,22 @@ impl BotHome {
             ));
         }
         Ok(fs::read_to_string(path)?)
+    }
+
+    /// Replace a bot's SOUL.md, with the same checks as `create_bot`.
+    pub fn write_soul(&self, slug: &str, soul: &str) -> Result<(), StoreError> {
+        validate_soul(soul)?;
+        self.load_bot(slug)?;
+        write_private_file(&self.bot_dir(slug).join("SOUL.md"), soul.as_bytes())?;
+        let db = self.open_db()?;
+        let _ = db.append_audit_event(
+            "bot",
+            "edit_soul",
+            Some(slug),
+            None,
+            json!({ "chars": soul.chars().count() }),
+        );
+        Ok(())
     }
 
     pub fn read_memory_md_lines(&self, slug: &str) -> Result<Vec<String>, StoreError> {
@@ -3093,6 +3159,17 @@ impl StateDb {
                 Ok(())
             })?;
         }
+        if version < 9 {
+            self.with_savepoint("sp_migrate_v9", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 9 {
+                    return Ok(());
+                }
+                team::create_v9_schema(conn)?;
+                conn.execute_batch("PRAGMA user_version = 9;")?;
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 
@@ -3429,6 +3506,8 @@ impl StateDb {
                 params![slug],
             )?;
             conn.execute("DELETE FROM bot_automations WHERE slug = ?1", params![slug])?;
+            // Needs the bot's tasks: their results are copied into the runs first.
+            self.detach_bot_from_delegations(conn, slug)?;
             let task_ids: Vec<i64> = {
                 let mut stmt = conn.prepare("SELECT id FROM tasks WHERE bot_slug = ?1")?;
                 let rows = stmt.query_map(params![slug], |r| r.get(0))?;
@@ -8491,6 +8570,7 @@ mod tests {
             slug: "sec".into(),
             name: "Secretary".into(),
             description: "Default secretary".into(),
+            avatar: None,
             access_mode: AccessMode::Readonly,
             workspace: ws.to_string_lossy().to_string(),
             model: None,
@@ -8613,6 +8693,7 @@ mod tests {
             slug: "ops".into(),
             name: "Ops".into(),
             description: "".into(),
+            avatar: None,
             access_mode: AccessMode::Readonly,
             workspace: ws.to_string_lossy().to_string(),
             model: None,
@@ -9611,6 +9692,7 @@ mod tests {
             managed_account: None,
             workspace_override: None,
             confirm_owner: false,
+            delegation: None,
         };
         let created = db
             .create_task(NewTaskInput {
@@ -9650,6 +9732,7 @@ mod tests {
             slug: "sec".into(),
             name: "Secretary".into(),
             description: "Skill loader test".into(),
+            avatar: None,
             access_mode: AccessMode::Readonly,
             workspace: ws.to_string_lossy().to_string(),
             model: None,
@@ -10238,6 +10321,7 @@ mod tests {
             slug: "sec".into(),
             name: "Secretary".into(),
             description: "Forget test".into(),
+            avatar: None,
             access_mode: AccessMode::Readonly,
             workspace: ws.to_string_lossy().to_string(),
             model: None,
@@ -10486,6 +10570,7 @@ mod tests {
             slug: "sec".into(),
             name: "Sec".into(),
             description: "r1".into(),
+            avatar: None,
             access_mode: AccessMode::Readonly,
             workspace: ws.to_string_lossy().to_string(),
             model: None,
@@ -10618,6 +10703,7 @@ mod tests {
             slug: "audit".into(),
             name: "Audit".into(),
             description: "audit".into(),
+            avatar: None,
             access_mode: AccessMode::Readonly,
             workspace: ws.to_string_lossy().to_string(),
             model: None,
@@ -10675,6 +10761,7 @@ mod tests {
             slug: "sec".into(),
             name: "Sec".into(),
             description: "R2-H1 test".into(),
+            avatar: None,
             access_mode: AccessMode::Readonly,
             workspace: ws.to_string_lossy().to_string(),
             model: None,
@@ -11495,7 +11582,7 @@ mod tests {
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 8);
+        assert_eq!(SCHEMA_VERSION, 9);
 
         let expected_indexes = [
             "idx_tasks_created",
@@ -12179,7 +12266,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 8);
+        assert_eq!(ver, SCHEMA_VERSION);
         assert!(db.list_dead_letter_events(None, 20).unwrap().is_empty());
 
         let plan: String = {

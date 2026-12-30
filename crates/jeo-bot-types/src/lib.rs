@@ -11,6 +11,8 @@ pub mod credentials;
 pub use credentials::*;
 pub mod jev;
 pub use jev::*;
+pub mod team;
+pub use team::*;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -116,6 +118,9 @@ pub struct BotConfig {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    /// One of `BOT_AVATAR_IDS`; `None` lets the UI draw initials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
     #[serde(default)]
     pub access_mode: AccessMode,
     pub workspace: String,
@@ -1348,6 +1353,9 @@ pub struct TaskExecutionOptions {
     pub workspace_override: Option<String>,
     #[serde(default)]
     pub confirm_owner: bool,
+    /// Set by the store when the task belongs to a team run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<DelegationProvenance>,
 }
 
 impl TaskExecutionOptions {

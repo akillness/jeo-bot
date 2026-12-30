@@ -224,6 +224,8 @@ fn ask_options_to_persisted(ask: &AskOptions) -> TaskExecutionOptions {
             .as_ref()
             .map(|p| p.to_string_lossy().to_string()),
         confirm_owner: ask.confirm_owner,
+        // Filled in by `StateDb::create_delegated_task`.
+        delegation: None,
     }
 }
 
