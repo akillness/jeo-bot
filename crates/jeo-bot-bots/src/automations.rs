@@ -159,10 +159,34 @@ pub fn run_precheck_command_with_context(
     let resolved_home = home_root
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(jeo_bot_store::BotHome::resolve_default);
-    let ws = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+    let cwd_ws = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+    // L-2: Look up the bot's saved workspace so prechecks launched by a daemon from another cwd
+    // still enforce the bot's own space sandbox and run inside that workspace.
+    let bot_ws: Option<std::path::PathBuf> = bot_slug
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|slug| {
+            jeo_bot_store::BotHome::new(resolved_home.clone())
+                .load_bot(&slug.to_ascii_lowercase())
+                .ok()
+        })
+        .and_then(|cfg| {
+            let s = cfg.workspace.trim();
+            let p = std::path::PathBuf::from(s);
+            if !s.is_empty() && p.is_absolute() && std::fs::symlink_metadata(&p).is_ok() {
+                Some(p)
+            } else {
+                None
+            }
+        });
+    let mut check_paths: Vec<&std::path::Path> = Vec::with_capacity(2);
+    if let Some(ref bw) = bot_ws {
+        check_paths.push(bw.as_path());
+    }
+    check_paths.push(cwd_ws.as_path());
     let space_sb = match jeo_bot_store::resolve_sandbox_mode_for_workspace(
         &resolved_home,
-        &[ws.as_path()],
+        &check_paths,
         bot_slug,
         None,
     ) {
@@ -173,11 +197,12 @@ pub fn run_precheck_command_with_context(
         Ok(cfg) => cfg,
         Err(e) => return (None, format!("precheck refused: {e}"), false),
     };
+    let ws = bot_ws.as_deref().unwrap_or(cwd_ws.as_path());
     let (prog, args, env_final) = if sb_mode != jeo_bot_types::SandboxMode::Off {
         match jeo_bot_store::prepare_sandboxed_command(
             sb_mode,
             sb_egress,
-            &ws,
+            ws,
             &resolved_home,
             &[],
             &[],

@@ -110,8 +110,15 @@ pub fn run_sandboxed_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(dir) = cwd {
-        if dir.is_dir() {
-            cmd.current_dir(dir);
+        // M-1 + L-1: Always run inside the single pre-validated canonical workspace path
+        // when `cwd` targets `workspace` (never re-resolving through a swapped symlink).
+        let eff_dir = if mode != SandboxMode::Off && dir == workspace {
+            prepared.workspace.as_path()
+        } else {
+            dir
+        };
+        if eff_dir.is_dir() {
+            cmd.current_dir(eff_dir);
         }
     }
     #[cfg(unix)]

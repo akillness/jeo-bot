@@ -1427,11 +1427,27 @@ impl BotOrchestrator {
                 jeo_bot_policy::validate_non_symlink_workspace_dir(ov)
                     .map_err(|e| BotsError::InvalidArg(e.to_string()))?
             } else if let Some(ref cw) = bot.coding_workspace {
-                jeo_bot_policy::verify_stored_canonical_workspace(cw, "bot coding workspace")
-                    .map_err(|e| BotsError::InvalidArg(e.to_string()))?
+                let hint = format!(
+                    "jeo-bot edit {} --coding-workspace <absolute-non-symlink-dir>",
+                    bot.slug
+                );
+                jeo_bot_policy::verify_stored_canonical_workspace_with_hint(
+                    cw,
+                    &format!("bot '{}' coding workspace", bot.slug),
+                    Some(&hint),
+                )
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?
             } else {
-                jeo_bot_policy::verify_stored_canonical_workspace(&bot.workspace, "bot workspace")
-                    .map_err(|e| BotsError::InvalidArg(e.to_string()))?
+                let hint = format!(
+                    "jeo-bot edit {} --workspace <absolute-non-symlink-dir>",
+                    bot.slug
+                );
+                jeo_bot_policy::verify_stored_canonical_workspace_with_hint(
+                    &bot.workspace,
+                    &format!("bot '{}' workspace", bot.slug),
+                    Some(&hint),
+                )
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?
             };
             let bot_model_for_coding = if bot
                 .provider
@@ -1590,8 +1606,16 @@ impl BotOrchestrator {
             jeo_bot_policy::validate_non_symlink_workspace_dir(ov)
                 .map_err(|e| BotsError::InvalidArg(e.to_string()))?
         } else {
-            jeo_bot_policy::verify_stored_canonical_workspace(&bot.workspace, "bot workspace")
-                .map_err(|e| BotsError::InvalidArg(e.to_string()))?
+            let hint = format!(
+                "jeo-bot edit {} --workspace <absolute-non-symlink-dir>",
+                bot.slug
+            );
+            jeo_bot_policy::verify_stored_canonical_workspace_with_hint(
+                &bot.workspace,
+                &format!("bot '{}' workspace", bot.slug),
+                Some(&hint),
+            )
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?
         };
         let req = ChatRequest {
             bot_slug: bot.slug.clone(),

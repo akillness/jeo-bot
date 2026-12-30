@@ -211,44 +211,68 @@ fn is_macos_system_root_symlink(prefix: &Path) -> bool {
     }
 }
 
-fn check_no_user_symlinks_in_components(abs_clean: &Path) -> Result<(), SandboxError> {
-    let mut prefix = PathBuf::new();
-    for comp in abs_clean.components() {
-        prefix.push(comp.as_os_str());
-        if matches!(
-            comp,
-            std::path::Component::RootDir | std::path::Component::Prefix(_)
-        ) {
-            continue;
-        }
-        if is_macos_system_root_symlink(&prefix) {
-            continue;
-        }
-        match fs::symlink_metadata(&prefix) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(SandboxError::InvalidPath {
-                        path: abs_clean.to_string_lossy().to_string(),
-                        reason: format!(
-                            "workspace path component '{}' must not be a symlink",
-                            prefix.display()
-                        ),
-                    });
+/// M-1 + L-1: Walks raw path components BEFORE collapsing `..` (`Component::ParentDir`) so
+/// `<ws>/link/..` is caught and refused via `symlink_metadata`, while non-symlink `<ws>/sub/..`
+/// resolves cleanly.
+fn walk_and_reject_user_symlinks_before_collapse(
+    joined: &Path,
+    raw_display: &str,
+) -> Result<PathBuf, SandboxError> {
+    let mut cur = PathBuf::new();
+    let mut missing_seen = false;
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(s) => {
+                cur.push(s);
+                if !missing_seen && !is_macos_system_root_symlink(&cur) {
+                    match fs::symlink_metadata(&cur) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(SandboxError::InvalidPath {
+                                    path: raw_display.to_string(),
+                                    reason: format!(
+                                        "workspace path component '{}' must not be a symlink",
+                                        cur.display()
+                                    ),
+                                });
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            missing_seen = true;
+                        }
+                        Err(e) => {
+                            return Err(SandboxError::InvalidPath {
+                                path: raw_display.to_string(),
+                                reason: format!(
+                                    "failed to inspect workspace path component '{}': {e}",
+                                    cur.display()
+                                ),
+                            });
+                        }
+                    }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-            Err(e) => {
-                return Err(SandboxError::InvalidPath {
-                    path: abs_clean.to_string_lossy().to_string(),
-                    reason: format!(
-                        "failed to inspect workspace path component '{}': {e}",
-                        prefix.display()
-                    ),
-                });
+            std::path::Component::ParentDir => {
+                if missing_seen {
+                    return Err(SandboxError::InvalidPath {
+                        path: raw_display.to_string(),
+                        reason: "cannot traverse '..' through nonexistent workspace component"
+                            .to_string(),
+                    });
+                }
+                if cur.parent().is_some() {
+                    cur.pop();
+                }
             }
         }
     }
-    Ok(())
+    if cur.as_os_str().is_empty() {
+        cur.push("/");
+    }
+    Ok(cur)
 }
 
 #[cfg(unix)]
@@ -269,8 +293,8 @@ fn check_logical_pwd_if_relative(raw: &Path) -> Result<(), SandboxError> {
     };
     if let (Ok(pm), Ok(cm)) = (fs::metadata(&pwd), fs::metadata(&cwd)) {
         if pm.dev() == cm.dev() && pm.ino() == cm.ino() {
-            let logical_abs = lexical_clean_abs_path(&pwd.join(raw))?;
-            check_no_user_symlinks_in_components(&logical_abs)?;
+            let raw_s = raw.to_string_lossy();
+            let _ = walk_and_reject_user_symlinks_before_collapse(&pwd.join(raw), &raw_s)?;
         }
     }
     Ok(())
@@ -316,55 +340,146 @@ pub fn normalize_stored_canonical_path(stored: &str) -> PathBuf {
     out
 }
 
-/// M-1: Single shared non-symlink workspace validator used by every entry point.
-/// Rejects symlinks on the leaf AND every user-controlled parent component, handles
-/// trailing `/` and `/.`, and checks logical `$PWD` for relative paths (including `.`).
+/// M-1 + L-1: Single shared non-symlink workspace validator used by every entry point.
+/// Walks raw components BEFORE collapsing `..` (catching `<ws>/link/..`), checks logical `$PWD`
+/// for relative paths (including `.`), handles trailing `/` and `/.`, and verifies that
+/// `fs::canonicalize(&cleaned)` equals the lexically normalized path (closing lstat->canonicalize TOCTOU).
 pub fn validate_non_symlink_workspace_dir(path: &Path) -> Result<PathBuf, SandboxError> {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
+        return Err(SandboxError::InvalidPath {
+            path: raw.to_string(),
+            reason: "workspace path is empty or contains control characters".to_string(),
+        });
+    }
     check_logical_pwd_if_relative(path)?;
-    let cleaned = lexical_clean_abs_path(path)?;
-    check_no_user_symlinks_in_components(&cleaned)?;
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| SandboxError::InvalidPath {
+                path: raw.to_string(),
+                reason: format!("failed to resolve current directory: {e}"),
+            })?
+            .join(path)
+    };
+    let cleaned = walk_and_reject_user_symlinks_before_collapse(&joined, &raw)?;
+    let expected = normalize_stored_canonical_path(&cleaned.to_string_lossy());
     match fs::symlink_metadata(&cleaned) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(SandboxError::InvalidPath {
-                    path: path.to_string_lossy().to_string(),
+                    path: raw.to_string(),
                     reason: "workspace path must not be a symlink".to_string(),
                 });
             }
             if !meta.is_dir() {
                 return Err(SandboxError::InvalidPath {
-                    path: path.to_string_lossy().to_string(),
+                    path: raw.to_string(),
                     reason: "workspace path must be a directory".to_string(),
                 });
             }
-            fs::canonicalize(&cleaned).map_err(|e| SandboxError::InvalidPath {
-                path: path.to_string_lossy().to_string(),
+            let canon = fs::canonicalize(&cleaned).map_err(|e| SandboxError::InvalidPath {
+                path: raw.to_string(),
                 reason: format!("failed to canonicalize workspace path: {e}"),
-            })
+            })?;
+            if canon != expected {
+                return Err(SandboxError::InvalidPath {
+                    path: raw.to_string(),
+                    reason: format!(
+                        "workspace path changed or traversed a symlink during validation ('{}' != '{}')",
+                        canon.display(),
+                        expected.display()
+                    ),
+                });
+            }
+            Ok(canon)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Ok(resolve_canonical_for_sandbox(&cleaned))
+            let mut missing = Vec::new();
+            let mut anc = cleaned.clone();
+            while fs::symlink_metadata(&anc).is_err() {
+                let Some(name) = anc.file_name().map(|n| n.to_os_string()) else {
+                    break;
+                };
+                missing.push(name);
+                if !anc.pop() {
+                    return Ok(expected);
+                }
+            }
+            let anc_canon = fs::canonicalize(&anc).map_err(|err| SandboxError::InvalidPath {
+                path: raw.to_string(),
+                reason: format!(
+                    "failed to canonicalize workspace ancestor '{}': {err}",
+                    anc.display()
+                ),
+            })?;
+            let anc_expected = normalize_stored_canonical_path(&anc.to_string_lossy());
+            if anc_canon != anc_expected {
+                return Err(SandboxError::InvalidPath {
+                    path: raw.to_string(),
+                    reason: format!(
+                        "workspace ancestor changed or traversed a symlink during validation ('{}' != '{}')",
+                        anc_canon.display(),
+                        anc_expected.display()
+                    ),
+                });
+            }
+            let mut base = anc_canon;
+            for seg in missing.into_iter().rev() {
+                base.push(seg);
+            }
+            Ok(base)
         }
         Err(e) => Err(SandboxError::InvalidPath {
-            path: path.to_string_lossy().to_string(),
+            path: raw.to_string(),
             reason: format!("failed to stat workspace path: {e}"),
         }),
     }
 }
 
-/// M-1: Verifies a stored canonical workspace path against the live filesystem WITHOUT
-/// re-canonicalizing the stored reference, failing closed on any symlink swap or drift.
-pub fn verify_stored_canonical_workspace(
+/// M-1 + L-4: Verifies a stored canonical workspace path against the live filesystem WITHOUT
+/// re-canonicalizing the stored reference, failing closed with an actionable CLI repair hint
+/// on empty/relative/`~`/symlinked/drifted legacy configs (never printing `"!= ''"`).
+pub fn verify_stored_canonical_workspace_with_hint(
     stored: &str,
     label: &str,
+    repair_hint: Option<&str>,
 ) -> Result<PathBuf, SandboxError> {
-    let actual = validate_non_symlink_workspace_dir(Path::new(stored))?;
-    let expected = normalize_stored_canonical_path(stored);
+    let hint_suffix = repair_hint
+        .map(|h| format!(" (repair with: {h})"))
+        .unwrap_or_default();
+    let trimmed = stored.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed.starts_with("~/")
+        || trimmed == "~"
+        || !Path::new(trimmed).is_absolute()
+    {
+        return Err(SandboxError::InvalidPath {
+            path: stored.to_string(),
+            reason: format!(
+                "{label} '{trimmed}' is not an absolute canonical non-symlink path{hint_suffix}"
+            ),
+        });
+    }
+    let actual = validate_non_symlink_workspace_dir(Path::new(trimmed)).map_err(|e| {
+        SandboxError::InvalidPath {
+            path: stored.to_string(),
+            reason: match e {
+                SandboxError::InvalidPath { reason, .. } => {
+                    format!("{label}: {reason}{hint_suffix}")
+                }
+                other => format!("{label}: {other}{hint_suffix}"),
+            },
+        }
+    })?;
+    let expected = normalize_stored_canonical_path(trimmed);
     if actual != expected {
         return Err(SandboxError::InvalidPath {
             path: stored.to_string(),
             reason: format!(
-                "{label} canonical path drifted ('{}' != '{}')",
+                "{label} canonical path drifted ('{}' != '{}'){hint_suffix}",
                 actual.display(),
                 expected.display()
             ),
@@ -373,13 +488,32 @@ pub fn verify_stored_canonical_workspace(
     Ok(actual)
 }
 
-/// H-1 + M-1 + M7 + L-10: Refuses any workspace/worktree path with any symlinked component,
-/// equal to or containing `$JEO_BOT_HOME`, OR equal to or containing `$HOME`.
-pub fn validate_workspace_paths(
+/// M-1 + L-4: Verifies a stored canonical workspace path, emitting an actionable repair hint
+/// if the stored path is relative, starts with `~`, traverses a symlink, or drifted.
+pub fn verify_stored_canonical_workspace(
+    stored: &str,
+    label: &str,
+) -> Result<PathBuf, SandboxError> {
+    verify_stored_canonical_workspace_with_hint(stored, label, None)
+}
+
+/// M-1: Pre-validated canonical paths returned once by `validate_and_resolve_workspace_paths`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedSandboxPaths {
+    pub workspace: PathBuf,
+    pub jeo_bot_home: PathBuf,
+    pub user_home: Option<PathBuf>,
+}
+
+/// M-1 + L-1 + M7 + L-10: Validates and resolves workspace, `JEO_BOT_HOME`, and `HOME` ONCE,
+/// refusing any symlinked workspace component (including pre-collapse `..`), equal to or containing
+/// `$JEO_BOT_HOME`, OR equal to or containing `$HOME`. Callers MUST reuse the returned canonical
+/// paths instead of re-resolving them later.
+pub fn validate_and_resolve_workspace_paths(
     workspace: &Path,
     jeo_bot_home: &Path,
     user_home: Option<&Path>,
-) -> Result<(), SandboxError> {
+) -> Result<ValidatedSandboxPaths, SandboxError> {
     let c_ws = validate_non_symlink_workspace_dir(workspace)?;
     let c_home = resolve_canonical_for_sandbox(jeo_bot_home);
     if c_home.starts_with(&c_ws) {
@@ -391,18 +525,35 @@ pub fn validate_workspace_paths(
             ),
         });
     }
-    if let Some(uh) = user_home.filter(|p| !p.as_os_str().is_empty()) {
-        let c_user = resolve_canonical_for_sandbox(uh);
-        if c_user == c_ws || c_user.starts_with(&c_ws) {
+    let c_user = user_home
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(resolve_canonical_for_sandbox);
+    if let Some(ref cu) = c_user {
+        if cu == &c_ws || cu.starts_with(&c_ws) {
             return Err(SandboxError::InvalidPath {
                 path: workspace.to_string_lossy().to_string(),
                 reason: format!(
                     "workspace must not equal or contain HOME ('{}')",
-                    c_user.display()
+                    cu.display()
                 ),
             });
         }
     }
+    Ok(ValidatedSandboxPaths {
+        workspace: c_ws,
+        jeo_bot_home: c_home,
+        user_home: c_user,
+    })
+}
+
+/// H-1 + M-1 + M7 + L-10: Refuses any workspace/worktree path with any symlinked component,
+/// equal to or containing `$JEO_BOT_HOME`, OR equal to or containing `$HOME`.
+pub fn validate_workspace_paths(
+    workspace: &Path,
+    jeo_bot_home: &Path,
+    user_home: Option<&Path>,
+) -> Result<(), SandboxError> {
+    let _ = validate_and_resolve_workspace_paths(workspace, jeo_bot_home, user_home)?;
     Ok(())
 }
 
@@ -468,10 +619,7 @@ pub fn detect_git_linked_worktree_grants(
     jeo_bot_home: &Path,
     user_home: Option<&Path>,
 ) -> ValidatedGitWorktreePaths {
-    if !is_non_symlink_dir(workspace) {
-        return ValidatedGitWorktreePaths::default();
-    }
-    let Ok(canon_ws) = fs::canonicalize(workspace) else {
+    let Ok(canon_ws) = validate_non_symlink_workspace_dir(workspace) else {
         return ValidatedGitWorktreePaths::default();
     };
     let dot_git = canon_ws.join(".git");
@@ -683,11 +831,31 @@ fn escape_sbpl_regex(s: &str) -> String {
     out
 }
 
-fn push_unique_path_variants(out: &mut BTreeSet<PathBuf>, path: &Path) {
-    out.insert(path.to_path_buf());
-    let canon = resolve_canonical_for_sandbox(path);
-    if canon != path {
-        out.insert(canon);
+/// M-1: Pure lexical alias derivation (ZERO filesystem calls!).
+/// Given an already-canonical path, inserts it plus its macOS `/var`/`/tmp`/`/etc` alias when
+/// it starts with `/private/var`, `/private/tmp`, or `/private/etc` (and vice versa).
+fn push_lexical_macos_aliases(out: &mut BTreeSet<PathBuf>, canon_path: &Path) {
+    out.insert(canon_path.to_path_buf());
+    #[cfg(target_os = "macos")]
+    {
+        for (real, legacy) in [
+            ("/private/var", "/var"),
+            ("/private/tmp", "/tmp"),
+            ("/private/etc", "/etc"),
+        ] {
+            if let Ok(rest) = canon_path.strip_prefix(real) {
+                let mut alias = PathBuf::from(legacy);
+                alias.push(rest);
+                out.insert(alias);
+                return;
+            }
+            if let Ok(rest) = canon_path.strip_prefix(legacy) {
+                let mut alias = PathBuf::from(real);
+                alias.push(rest);
+                out.insert(alias);
+                return;
+            }
+        }
     }
 }
 
@@ -748,26 +916,31 @@ fn collect_existing_chrome_temp_entries(darwin_t: &Path) -> Vec<PathBuf> {
 ///   `spaces/*/browser-profile`, `.config/gh`, `.netrc`, `.npmrc`, `.pypirc`, `.docker/config.json`)
 ///   and Keychain Mach services are denied LAST (Seatbelt evaluates last-match-wins).
 pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxError> {
-    validate_workspace_paths(
+    // M-1 + L-1: Validate & resolve canonical paths ONCE; never re-canonicalize or call
+    // `resolve_canonical_for_sandbox` again on `workspace`, `jeo_bot_home`, `user_home`, or `temp_dir`.
+    let validated = validate_and_resolve_workspace_paths(
         &spec.workspace,
         &spec.jeo_bot_home,
         spec.user_home.as_deref(),
     )?;
+    let canon_tmp = resolve_canonical_for_sandbox(&spec.temp_dir);
 
     let mut ws_variants = BTreeSet::new();
-    push_unique_path_variants(&mut ws_variants, &spec.workspace);
+    push_lexical_macos_aliases(&mut ws_variants, &validated.workspace);
     let mut tmp_variants = BTreeSet::new();
-    push_unique_path_variants(&mut tmp_variants, &spec.temp_dir);
+    push_lexical_macos_aliases(&mut tmp_variants, &canon_tmp);
 
     let mut write_roots = BTreeSet::new();
     write_roots.extend(ws_variants.iter().cloned());
     write_roots.extend(tmp_variants.iter().cloned());
     for p in &spec.extra_write_allow {
-        push_unique_path_variants(&mut write_roots, p);
+        let cp = resolve_canonical_for_sandbox(p);
+        push_lexical_macos_aliases(&mut write_roots, &cp);
     }
     let mut write_literals = BTreeSet::new();
     for p in &spec.extra_write_literal_files {
-        push_unique_path_variants(&mut write_literals, p);
+        let cp = resolve_canonical_for_sandbox(p);
+        push_lexical_macos_aliases(&mut write_literals, &cp);
     }
 
     let mut sb = String::new();
@@ -815,8 +988,8 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
     // Compute whether the sandbox workspace is a per-Space `browser-profile` dir so
     // headless Chrome/Chromium can create its macOS ProcessSingleton socket dir in
     // `DARWIN_USER_TEMP_DIR` while blocking `/private/tmp` & every pre-existing Chrome dir (`L-2`).
-    let canon_ws = resolve_canonical_for_sandbox(&spec.workspace);
-    let canon_home = resolve_canonical_for_sandbox(&spec.jeo_bot_home);
+    let canon_ws = &validated.workspace;
+    let canon_home = &validated.jeo_bot_home;
     let canon_spaces = canon_home.join("spaces");
     let ws_is_own_browser_profile = canon_ws.starts_with(&canon_spaces)
         && canon_ws.file_name().is_some_and(|n| n == "browser-profile")
@@ -896,7 +1069,7 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
     // or `CFFIXED_USER_HOME` (verified empirically on macOS arm64; rc=21 without this rule).
     if let Some(ref dt) = darwin_temp {
         let mut dt_variants = BTreeSet::new();
-        push_unique_path_variants(&mut dt_variants, dt);
+        push_lexical_macos_aliases(&mut dt_variants, dt);
         sb.push_str("(deny file-read-data\n");
         for p in &dt_variants {
             let esc = validate_and_escape_sbpl_path(p)?;
@@ -914,22 +1087,27 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
     let mut secret_literals = BTreeSet::new();
     let mut secret_subpaths = BTreeSet::new();
     let mut home_variants = BTreeSet::new();
-    push_unique_path_variants(&mut home_variants, &spec.jeo_bot_home);
+    push_lexical_macos_aliases(&mut home_variants, &validated.jeo_bot_home);
 
-    for file in JEO_BOT_HOME_SECRET_FILES {
-        let raw = spec.jeo_bot_home.join(file);
-        push_unique_path_variants(&mut secret_literals, &raw);
-        push_unique_path_variants(&mut secret_subpaths, &raw);
-    }
-    if let Some(ref home) = spec.user_home {
-        for dir in USER_HOME_SECRET_DIRS {
-            let raw = home.join(dir);
-            push_unique_path_variants(&mut secret_subpaths, &raw);
+    for hv in &home_variants {
+        for file in JEO_BOT_HOME_SECRET_FILES {
+            let p = hv.join(file);
+            secret_literals.insert(p.clone());
+            secret_subpaths.insert(p);
         }
-        for file in USER_HOME_SECRET_FILES {
-            let raw = home.join(file);
-            push_unique_path_variants(&mut secret_literals, &raw);
-            push_unique_path_variants(&mut secret_subpaths, &raw);
+    }
+    if let Some(ref home) = validated.user_home {
+        let mut user_home_variants = BTreeSet::new();
+        push_lexical_macos_aliases(&mut user_home_variants, home);
+        for uhv in &user_home_variants {
+            for dir in USER_HOME_SECRET_DIRS {
+                secret_subpaths.insert(uhv.join(dir));
+            }
+            for file in USER_HOME_SECRET_FILES {
+                let p = uhv.join(file);
+                secret_literals.insert(p.clone());
+                secret_subpaths.insert(p);
+            }
         }
     }
 
@@ -970,7 +1148,7 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
     if !existing_chrome_entries.is_empty() {
         let mut deny_chrome = BTreeSet::new();
         for p in &existing_chrome_entries {
-            push_unique_path_variants(&mut deny_chrome, p);
+            push_lexical_macos_aliases(&mut deny_chrome, p);
         }
         sb.push_str("(deny file-read* file-write*\n");
         for p in &deny_chrome {
@@ -1058,14 +1236,14 @@ fn collect_existing_jeo_secret_files_and_profiles(jeo_home: &Path) -> (Vec<PathB
 /// Builds safe Linux `bubblewrap` (`bwrap`) CLI arguments isolating PID, `/tmp`, secrets,
 /// and network (`--unshare-net` for both `Deny` AND `LoopbackOnly`, M9).
 pub fn build_bwrap_args(spec: &SandboxSpec) -> Result<Vec<String>, SandboxError> {
-    validate_workspace_paths(
+    let validated = validate_and_resolve_workspace_paths(
         &spec.workspace,
         &spec.jeo_bot_home,
         spec.user_home.as_deref(),
     )?;
-    let ws = resolve_canonical_for_sandbox(&spec.workspace);
+    let ws = validated.workspace;
     let tmp = resolve_canonical_for_sandbox(&spec.temp_dir);
-    let jeo_home = resolve_canonical_for_sandbox(&spec.jeo_bot_home);
+    let jeo_home = validated.jeo_bot_home;
     let _ = validate_and_escape_sbpl_path(&ws)?;
     let _ = validate_and_escape_sbpl_path(&tmp)?;
 
@@ -1729,6 +1907,38 @@ mod tests {
 
         // M-5: parse_env_sandbox_egress_opt distinguishes unset vs invalid
         assert!(parse_env_sandbox_egress_opt().is_ok());
+
+        // Pass 6 L-1: `<ws>/link/..` MUST be refused BEFORE collapsing `..`, while non-symlink
+        // `<ws>/sub/..` still resolves cleanly to canonical `<ws>`.
+        #[cfg(unix)]
+        {
+            let sub = ws.join("sub");
+            fs::create_dir_all(&sub).unwrap();
+            let valid_parent = validate_non_symlink_workspace_dir(&sub.join("..")).unwrap();
+            assert_eq!(valid_parent, fs::canonicalize(&ws).unwrap());
+
+            let evil_link = ws.join("link");
+            std::os::unix::fs::symlink(&launch_agents, &evil_link).unwrap();
+            assert!(
+                validate_non_symlink_workspace_dir(&evil_link.join("..")).is_err(),
+                "<ws>/link/.. must be rejected before collapsing '..'"
+            );
+        }
+
+        // Pass 6 L-4: Legacy relative / `~` workspace gives actionable repair hint (never `!= ''`).
+        for bad in ["", ".", "~/proj", "rel/dir"] {
+            let err = verify_stored_canonical_workspace_with_hint(
+                bad,
+                "bot 'old' workspace",
+                Some("jeo-bot edit old --workspace /abs/dir"),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                !err.contains("!= ''") && err.contains("jeo-bot edit old --workspace"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -1147,9 +1147,14 @@ impl BotOrchestrator {
             if let Some(sp) = db_chk.get_space(&sp_slug.trim().to_ascii_lowercase())? {
                 // M-1: ALWAYS verify the space's stored canonical workspace path (catches parent
                 // symlink swap even when `req.worktree_path` differs or matches via another spelling!).
-                let sp_expected = jeo_bot_policy::verify_stored_canonical_workspace(
+                let sp_hint = format!(
+                    "jeo-bot space update {} --workspace <absolute-non-symlink-dir>",
+                    sp.slug
+                );
+                let sp_expected = jeo_bot_policy::verify_stored_canonical_workspace_with_hint(
                     &sp.workspace_path,
                     &format!("space '{}' workspace", sp.slug),
+                    Some(&sp_hint),
                 )
                 .map_err(|e| BotsError::InvalidArg(e.to_string()))?
                 .to_string_lossy()
@@ -1172,9 +1177,14 @@ impl BotOrchestrator {
                 .unwrap_or_else(|_| wt_path.to_path_buf());
             let bot_norm = jeo_bot_policy::normalize_stored_canonical_path(&bot_cfg.workspace);
             if req_norm == bot_norm {
-                let _ = jeo_bot_policy::verify_stored_canonical_workspace(
+                let bot_hint = format!(
+                    "jeo-bot edit {} --workspace <absolute-non-symlink-dir>",
+                    bot_cfg.slug
+                );
+                let _ = jeo_bot_policy::verify_stored_canonical_workspace_with_hint(
                     &bot_cfg.workspace,
                     &format!("bot '{}' workspace", bot_cfg.slug),
+                    Some(&bot_hint),
                 )
                 .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
             }
@@ -1468,7 +1478,7 @@ impl BotOrchestrator {
                 Ok(prep) => {
                     let mut cmd = Command::new(&prep.program);
                     cmd.args(&prep.args)
-                        .current_dir(&canon_wt_path)
+                        .current_dir(&prep.workspace)
                         .env_clear()
                         .envs(&prep.env)
                         .stdin(Stdio::null())
@@ -1532,7 +1542,7 @@ impl BotOrchestrator {
                                 &prep.program,
                             ])
                             .args(&prep.args)
-                            .current_dir(&canon_wt_path)
+                            .current_dir(&prep.workspace)
                             .env_clear()
                             .envs(&prep.env)
                             .stdin(Stdio::null())

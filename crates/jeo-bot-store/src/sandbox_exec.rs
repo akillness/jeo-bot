@@ -12,8 +12,8 @@ use crate::{ensure_private_dir, random_hex, BotHome};
 use jeo_bot_policy::{
     detect_git_linked_worktree_grants, normalize_stored_canonical_path,
     parse_env_sandbox_egress_opt, parse_env_sandbox_mode, plan_sandbox_execution,
-    resolve_canonical_for_sandbox, validate_bot_slug, validate_workspace_paths, SandboxError,
-    SandboxPlan, SandboxSpec,
+    resolve_canonical_for_sandbox, validate_and_resolve_workspace_paths, validate_bot_slug,
+    SandboxError, SandboxPlan, SandboxSpec,
 };
 use jeo_bot_types::{SandboxDriverKind, SandboxEgressPolicy, SandboxMode};
 use std::collections::BTreeMap;
@@ -48,6 +48,8 @@ pub struct PreparedSandboxCommand {
     pub program: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// M-1 + L-1: Canonical validated workspace path (callers MUST use this for `current_dir`).
+    pub workspace: PathBuf,
     pub temp_dir: PathBuf,
     pub temp_dir_guard: SandboxTempDirGuard,
     pub plan: SandboxPlan,
@@ -196,11 +198,42 @@ pub fn resolve_sandbox_mode_for_workspace(
     let spaces = db
         .list_spaces(true)
         .map_err(|e| SandboxError::InvalidConfig(format!("failed to list spaces: {e}")))?;
-    let canon_paths: Vec<PathBuf> = paths
+    let mut canon_paths: Vec<PathBuf> = paths
         .iter()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| resolve_canonical_for_sandbox(p))
         .collect();
+    // L-2: Always include the bot's saved workspace (and coding_workspace) so daemons/prechecks/MCP
+    // launched from an unrelated cwd still enforce any space owning the bot's workspace!
+    let env_bot = std::env::var("JEO_BOT_TURN_SLUG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let eff_bot = bot_slug
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(env_bot);
+    if let Some(ref bot_raw) = eff_bot {
+        if let Ok(bot_cfg) =
+            BotHome::new(home_root.to_path_buf()).load_bot(&bot_raw.to_ascii_lowercase())
+        {
+            for raw_ws in [
+                Some(bot_cfg.workspace.as_str()),
+                bot_cfg.coding_workspace.as_deref(),
+            ] {
+                if let Some(s) = raw_ws.map(str::trim).filter(|s| !s.is_empty()) {
+                    let p = Path::new(s);
+                    if p.is_absolute() && p != Path::new("/") {
+                        let norm = normalize_stored_canonical_path(s);
+                        if !canon_paths.contains(&norm) {
+                            canon_paths.push(norm);
+                        }
+                    }
+                }
+            }
+        }
+    }
     for sp in spaces {
         let sp_ws = normalize_stored_canonical_path(&sp.workspace_path);
         let owns_path = canon_paths
@@ -282,6 +315,7 @@ pub fn prepare_sandboxed_command(
             program: program.to_string(),
             args: args.to_vec(),
             env,
+            workspace: workspace.to_path_buf(),
             temp_dir,
             temp_dir_guard: SandboxTempDirGuard(None),
             plan: SandboxPlan {
@@ -295,25 +329,31 @@ pub fn prepare_sandboxed_command(
         });
     }
 
-    // M7 + L-10: Reject any workspace equal to or containing `$JEO_BOT_HOME` or `$HOME`.
+    // M-1 + L-1 + M7 + L-10: Validate & resolve canonical paths ONCE (rejects pre-collapse `..`
+    // symlinks and workspaces containing `$JEO_BOT_HOME` / `$HOME`). Reuse these exact paths everywhere!
     let user_home = std::env::var_os("HOME").map(PathBuf::from);
-    validate_workspace_paths(workspace, jeo_bot_home, user_home.as_deref())?;
+    let validated =
+        validate_and_resolve_workspace_paths(workspace, jeo_bot_home, user_home.as_deref())?;
 
     let temp_dir = create_per_run_sandbox_temp_dir()?;
     let temp_guard = SandboxTempDirGuard(Some(temp_dir.clone()));
+    let canon_tmp = resolve_canonical_for_sandbox(&temp_dir);
 
     // M-1: Keep pre-validated canonical linked git worktree paths separate so renderers
     // emit them verbatim without re-canonicalizing (`refs` TOCTOU eliminated!).
-    let validated_git_paths =
-        detect_git_linked_worktree_grants(workspace, jeo_bot_home, user_home.as_deref());
+    let validated_git_paths = detect_git_linked_worktree_grants(
+        &validated.workspace,
+        &validated.jeo_bot_home,
+        validated.user_home.as_deref(),
+    );
 
     let spec = SandboxSpec {
         mode,
         egress,
-        workspace: workspace.to_path_buf(),
-        temp_dir: temp_dir.clone(),
-        jeo_bot_home: jeo_bot_home.to_path_buf(),
-        user_home,
+        workspace: validated.workspace.clone(),
+        temp_dir: canon_tmp.clone(),
+        jeo_bot_home: validated.jeo_bot_home.clone(),
+        user_home: validated.user_home.clone(),
         extra_write_allow: extra_write_allow.to_vec(),
         extra_write_literal_files: extra_write_literal_files.to_vec(),
         validated_git_paths,
@@ -322,7 +362,6 @@ pub fn prepare_sandboxed_command(
 
     let mut env = base_child_env.clone();
     // M8: Point child `TMPDIR` strictly to the per-run sandbox temp directory.
-    let canon_tmp = resolve_canonical_for_sandbox(&temp_dir);
     env.insert(
         "TMPDIR".to_string(),
         canon_tmp.to_string_lossy().to_string(),
@@ -353,7 +392,8 @@ pub fn prepare_sandboxed_command(
         program: eff_prog,
         args: eff_args,
         env,
-        temp_dir,
+        workspace: validated.workspace,
+        temp_dir: canon_tmp,
         temp_dir_guard: temp_guard,
         plan,
     })

@@ -6,7 +6,7 @@ use crate::keychain_relay::{
 };
 use crate::{
     assert_clean_mcp_url, load_bot_tools, probe_http_server_with_headers_and_timeout,
-    probe_stdio_server_with_timeout, validate_server_name, validate_tools_file,
+    probe_stdio_server_with_context, validate_server_name, validate_tools_file,
     verify_pinned_tool_digests_strict, McpError, McpToolDescriptor, MCP_PROBE_TIMEOUT,
 };
 use jeo_bot_policy::{canonical_url_origin, validate_bot_slug};
@@ -203,12 +203,15 @@ pub fn bot_tools_connect<K: SecretKeychain>(
             env_refs,
             tools_allow,
             ..
-        } => probe_stdio_server_with_timeout(
+        } => probe_stdio_server_with_context(
             server_name,
             command,
             args,
             env_refs,
             tools_allow.as_deref(),
+            Some(&home.root),
+            Some(bot_slug),
+            None,
             MCP_PROBE_TIMEOUT,
         ),
         McpServerConfig::Http {

@@ -372,20 +372,42 @@ pub struct BotHome {
 
 impl BotHome {
     pub fn resolve_default() -> PathBuf {
-        if let Ok(v) = std::env::var("JEO_BOT_HOME") {
+        let raw = if let Ok(v) = std::env::var("JEO_BOT_HOME") {
             if !v.trim().is_empty() {
-                return PathBuf::from(v);
+                PathBuf::from(v)
+            } else if let Ok(v2) = std::env::var("JEO_BOTS_HOME") {
+                if !v2.trim().is_empty() {
+                    PathBuf::from(v2)
+                } else {
+                    let home = std::env::var("HOME")
+                        .or_else(|_| std::env::var("USERPROFILE"))
+                        .unwrap_or_else(|_| ".".to_string());
+                    PathBuf::from(home).join(".jeo-bot")
+                }
+            } else {
+                let home = std::env::var("HOME")
+                    .or_else(|_| std::env::var("USERPROFILE"))
+                    .unwrap_or_else(|_| ".".to_string());
+                PathBuf::from(home).join(".jeo-bot")
             }
-        }
-        if let Ok(v) = std::env::var("JEO_BOTS_HOME") {
+        } else if let Ok(v) = std::env::var("JEO_BOTS_HOME") {
             if !v.trim().is_empty() {
-                return PathBuf::from(v);
+                PathBuf::from(v)
+            } else {
+                let home = std::env::var("HOME")
+                    .or_else(|_| std::env::var("USERPROFILE"))
+                    .unwrap_or_else(|_| ".".to_string());
+                PathBuf::from(home).join(".jeo-bot")
             }
-        }
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_else(|_| ".".to_string());
-        PathBuf::from(home).join(".jeo-bot")
+        } else {
+            let home = std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .unwrap_or_else(|_| ".".to_string());
+            PathBuf::from(home).join(".jeo-bot")
+        };
+        // L-4: Canonicalize JEO_BOT_HOME ONCE at startup so symlinked dotfile-manager homes
+        // work cleanly for default space/worktree folders while user workspace symlinks stay rejected.
+        jeo_bot_policy::resolve_canonical_for_sandbox(&raw)
     }
 
     pub fn new(root: PathBuf) -> Self {

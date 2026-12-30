@@ -1044,29 +1044,6 @@ fn validate_stdio_server_config(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_stdio_session(
-    server_name: &str,
-    command: &str,
-    args: &[String],
-    env_refs: &BTreeMap<String, String>,
-    tools_allow: Option<&[String]>,
-    home_root: Option<&std::path::Path>,
-    timeout: Duration,
-) -> Result<StdioSession, McpError> {
-    spawn_stdio_session_with_context(
-        server_name,
-        command,
-        args,
-        env_refs,
-        tools_allow,
-        home_root,
-        None,
-        None,
-        timeout,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 fn spawn_stdio_session_with_context(
     server_name: &str,
     command: &str,
@@ -1085,21 +1062,54 @@ fn spawn_stdio_session_with_context(
     let resolved_home = home_root
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(jeo_bot_store::BotHome::resolve_default);
-    let ws = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+    let cwd_ws = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+    // L-2: Resolve the bot's own workspace (from `bot_slug` or `JEO_BOT_TURN_SLUG`) so MCP stdio
+    // servers launched from an unrelated cwd still enforce the bot's `enforce` space and egress limit.
+    let env_bot = std::env::var("JEO_BOT_TURN_SLUG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let eff_bot = bot_slug
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(env_bot);
+    let bot_ws: Option<std::path::PathBuf> = eff_bot
+        .as_deref()
+        .and_then(|slug| {
+            jeo_bot_store::BotHome::new(resolved_home.clone())
+                .load_bot(&slug.to_ascii_lowercase())
+                .ok()
+        })
+        .and_then(|cfg| {
+            let s = cfg.workspace.trim();
+            let p = std::path::PathBuf::from(s);
+            if !s.is_empty() && p.is_absolute() && std::fs::symlink_metadata(&p).is_ok() {
+                Some(p)
+            } else {
+                None
+            }
+        });
+    let mut check_paths: Vec<&std::path::Path> = Vec::with_capacity(2);
+    if let Some(ref bw) = bot_ws {
+        check_paths.push(bw.as_path());
+    }
+    check_paths.push(cwd_ws.as_path());
     // M-6 + L-2: Honor Space/bot/workspace sandbox mode and fail closed on unknown space or DB errors.
     let space_sb = jeo_bot_store::resolve_sandbox_mode_for_workspace(
         &resolved_home,
-        &[ws.as_path()],
-        bot_slug,
+        &check_paths,
+        eff_bot.as_deref(),
         space_slug,
     )
     .map_err(|e| McpError::Policy(e.to_string()))?;
     let (sb_mode, sb_egress) = jeo_bot_store::resolve_effective_sandbox_config(space_sb)
         .map_err(|e| McpError::Policy(e.to_string()))?;
+    let ws = bot_ws.as_deref().unwrap_or(cwd_ws.as_path());
     let prepared = jeo_bot_store::prepare_sandboxed_command(
         sb_mode,
         sb_egress,
-        &ws,
+        ws,
         &resolved_home,
         &[],
         &[],
@@ -1223,22 +1233,28 @@ fn is_tool_name_allowed(
         .any(|entry| entry == tool_name || entry == &qualified || remote == Some(entry.as_str()))
 }
 
-/// Probe a configured stdio MCP server via JSON-RPC 2.0 `initialize` + `tools/list` with timeout.
-pub fn probe_stdio_server_with_timeout(
+/// Probe a configured stdio MCP server with explicit bot/space/home sandbox context (`L-2`).
+#[allow(clippy::too_many_arguments)]
+pub fn probe_stdio_server_with_context(
     server_name: &str,
     command: &str,
     args: &[String],
     env_refs: &BTreeMap<String, String>,
     tools_allow: Option<&[String]>,
+    home_root: Option<&std::path::Path>,
+    bot_slug: Option<&str>,
+    space_slug: Option<&str>,
     timeout: Duration,
 ) -> Result<Vec<McpToolDescriptor>, McpError> {
-    let mut session = spawn_stdio_session(
+    let mut session = spawn_stdio_session_with_context(
         server_name,
         command,
         args,
         env_refs,
         tools_allow,
-        None,
+        home_root,
+        bot_slug,
+        space_slug,
         timeout,
     )?;
     let result = exchange_initialize_and_list(&mut session, server_name);
@@ -1249,6 +1265,28 @@ pub fn probe_stdio_server_with_timeout(
         descriptors,
         tools_allow,
     ))
+}
+
+/// Probe a configured stdio MCP server via JSON-RPC 2.0 `initialize` + `tools/list` with timeout.
+pub fn probe_stdio_server_with_timeout(
+    server_name: &str,
+    command: &str,
+    args: &[String],
+    env_refs: &BTreeMap<String, String>,
+    tools_allow: Option<&[String]>,
+    timeout: Duration,
+) -> Result<Vec<McpToolDescriptor>, McpError> {
+    probe_stdio_server_with_context(
+        server_name,
+        command,
+        args,
+        env_refs,
+        tools_allow,
+        None,
+        None,
+        None,
+        timeout,
+    )
 }
 
 /// Probe a configured stdio MCP server via JSON-RPC 2.0 `initialize` + `tools/list`.

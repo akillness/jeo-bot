@@ -771,9 +771,10 @@ pub fn worktree_remove(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("managed worktree '{selector}' not found"))?;
     let wt_path = PathBuf::from(&wt.worktree_path);
-    let canon_wt_buf = jeo_bot_policy::verify_stored_canonical_workspace(
+    let canon_wt_buf = jeo_bot_policy::verify_stored_canonical_workspace_with_hint(
         &wt.worktree_path,
         &format!("managed worktree '{}'", wt.id),
+        Some("verify the worktree directory is not a symlink or recreate it via `jeo-bot worktree create`"),
     )
     .map_err(|e| e.to_string())?;
     let canon_wt = canon_wt_buf.to_string_lossy().to_string();
