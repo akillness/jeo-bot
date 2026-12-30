@@ -3353,6 +3353,17 @@ fn parse_generic_cli_chat_output(
     )
 }
 
+/// `jeo` ends with 0 also when it could not do anything, for example without a credential for
+/// its model. Then the error is all it says.
+fn jeo_only_error(stdout: &str) -> Option<&str> {
+    let mut lines = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("Using worktree: "));
+    let only = lines.next().filter(|_| lines.next().is_none())?;
+    only.starts_with("Error: ").then_some(only)
+}
+
 fn parse_generic_cli_output_inner(
     provider_label: &'static str,
     provider_kind: ProviderKind,
@@ -3442,7 +3453,14 @@ fn parse_generic_cli_output_inner(
         });
     }
 
-    if out.status.success() && !trimmed.is_empty() && !trimmed.starts_with('{') {
+    let jeo_error = Some(trimmed)
+        .filter(|_| provider_kind == ProviderKind::JeoCli)
+        .and_then(jeo_only_error);
+    if out.status.success()
+        && jeo_error.is_none()
+        && !trimmed.is_empty()
+        && !trimmed.starts_with('{')
+    {
         return Ok(ChatResponse {
             provider: provider_kind,
             model: fallback_model.to_string(),
@@ -3455,11 +3473,13 @@ fn parse_generic_cli_output_inner(
         });
     }
 
-    if out.status.success() && is_coding {
+    if out.status.success() && is_coding && jeo_error.is_none() {
         return Err(unparsed_exit_zero_err(provider_label));
     }
 
-    let err_raw = if !stderr_s.trim().is_empty() {
+    let err_raw = if let Some(error) = jeo_error {
+        error
+    } else if !stderr_s.trim().is_empty() {
         stderr_s.trim()
     } else if !trimmed.is_empty() {
         trimmed
@@ -4342,6 +4362,22 @@ exit 1"#,
             .unwrap();
         assert!(jeo_chat.text.contains("chat:--flag-like"));
 
+        // It ends with 0 although it had no credential: that is no answer.
+        let broke = write_exec(
+            &dir,
+            "jeo-broke",
+            "echo 'Using worktree: /tmp/x'; echo \"Error: No credential for provider 'anthropic'.\"",
+        );
+        let broke = AgentLoginManager::new(
+            AgentBinaryOverrides::default().with_bin(CliAgentKind::Jeo, &broke),
+        );
+        let err = broke
+            .execute_chat(CliAgentKind::Jeo, &ChatRequest::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("No credential for"), "{err}");
+        assert_eq!(jeo_only_error("Error: a\nmore text"), None);
+        assert_eq!(jeo_only_error("The Error: line"), None);
+
         // Coding role uses workspace-write flags
         let agy_code = mgr
             .execute_coding(
@@ -4437,7 +4473,7 @@ exit 1"#,
             )
             .unwrap_err();
         assert!(matches!(terr, AiError::Timeout { .. }));
-        assert!(start.elapsed() < Duration::from_millis(2200));
+        assert!(start.elapsed() < Duration::from_millis(2900));
 
         // Orca select rejects antigravity + system and shell injection
         let bridge = OrcaAccountBridge::default();

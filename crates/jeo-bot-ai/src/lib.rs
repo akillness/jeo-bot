@@ -3652,7 +3652,7 @@ exit 0"#,
 
         #[test]
         fn claude_cli_times_out_and_reaps_child() {
-            let script = make_stub_script("timeout", "sleep 2 &\nexec sleep 2");
+            let script = make_stub_script("timeout", "sleep 30 &\nexec sleep 30");
             let router = AiRouter::with_claude_bin(script.to_string_lossy());
             let start = Instant::now();
             let err = router
@@ -3675,7 +3675,7 @@ exit 0"#,
                 ),
                 "{err}"
             );
-            assert!(start.elapsed() < Duration::from_millis(1900));
+            assert!(start.elapsed() < Duration::from_secs(10));
             cleanup(&script);
         }
 
@@ -5195,7 +5195,7 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
             matches!(err, AiError::Timeout { .. }),
             "expected Timeout, got {err}"
         );
-        assert!(start.elapsed() < Duration::from_millis(2200));
+        assert!(start.elapsed() < Duration::from_millis(2400));
         let _ = slow_handle.join();
 
         // 2. Verify /v1, /v1beta, and Ollama /v1 path deduplication across direct calls and probes

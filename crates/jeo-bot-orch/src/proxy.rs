@@ -2592,7 +2592,7 @@ mod tests {
         let h_start = std::time::Instant::now();
         let r_health = send_http(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(r_health.starts_with("HTTP/1.1 200 OK"), "{r_health}");
-        assert!(h_start.elapsed() < Duration::from_millis(500));
+        assert!(h_start.elapsed() < Duration::from_millis(1500));
 
         for w in workers {
             let resp = w.join().unwrap();

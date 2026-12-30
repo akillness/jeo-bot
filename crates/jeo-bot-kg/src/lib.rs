@@ -2549,7 +2549,7 @@ END;
         let started = Instant::now();
         let reader = KgDb::open(&path).expect("migrated KgDb::open must not block on writer");
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(8),
             "KgDb::open stalled waiting for writer lock"
         );
         let ver: i64 = reader

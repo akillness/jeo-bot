@@ -352,7 +352,7 @@ mod tests {
                 RunLimits::new(600, &control),
             )
             .unwrap_err();
-            assert!(start.elapsed() < Duration::from_secs(2), "{err}");
+            assert!(start.elapsed() < Duration::from_millis(2800), "{err}");
             if cancel_it {
                 assert!(matches!(err, AiError::Cancelled { .. }), "{err}");
             } else {

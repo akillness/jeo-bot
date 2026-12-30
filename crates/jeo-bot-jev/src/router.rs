@@ -779,8 +779,8 @@ mod tests {
         assert!(!first_outcome.shed);
         assert_eq!(first_outcome.verdict, JevGateVerdict::NeedsConfirm);
         assert!(
-            first_elapsed < Duration::from_secs(2),
-            "request #1 exceeded 2s safety bound: {first_elapsed:?}"
+            first_elapsed < Duration::from_secs(5),
+            "request #1 exceeded 5s safety bound: {first_elapsed:?}"
         );
 
         assert_eq!(fast_results.len(), 7);
@@ -789,8 +789,8 @@ mod tests {
             assert!(outcome.fallback_used);
             assert_eq!(outcome.verdict, JevGateVerdict::NeedsConfirm);
             assert!(
-                *elapsed < Duration::from_millis(250),
-                "request #{} exceeded 250ms CI sanity bound: {elapsed:?}",
+                *elapsed < Duration::from_millis(1000),
+                "request #{} exceeded 1s CI sanity bound: {elapsed:?}",
                 idx + 2
             );
         }

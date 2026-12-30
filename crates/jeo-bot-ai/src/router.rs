@@ -2793,6 +2793,7 @@ pub fn cli_failure_code(message: &str, retryable: bool) -> &'static str {
             "login required",
             "sign in",
             "invalid api key",
+            "no credential for",
         ])
     {
         return CLI_LOGIN;
@@ -4892,6 +4893,10 @@ mod tests {
         for (message, code) in [
             ("Not logged in \u{b7} Please run /login", CLI_LOGIN),
             ("Invalid API key", CLI_LOGIN),
+            (
+                "Error: No credential for provider 'anthropic'. Run 'jeo setup'",
+                CLI_LOGIN,
+            ),
             ("401 Unauthorized: token expired", CLI_LOGIN),
             ("You\u{2019}ve hit your limit \u{b7} resets 3pm", CLI_LIMIT),
             ("403: usage limit reached for your plan", CLI_LIMIT),

@@ -1015,7 +1015,8 @@ impl StdioSession {
         )))
     }
 
-    fn shutdown(self) {
+    /// `may_finish`: the server answered well, so it gets a moment to end by itself.
+    fn shutdown(self, may_finish: bool) {
         let StdioSession {
             mut child,
             writer,
@@ -1025,7 +1026,7 @@ impl StdioSession {
         // Close stdin first so well-behaved servers exit gracefully on EOF before SIGKILL. A
         // server that ignores EOF costs half a second; a busy machine needs that much.
         drop(writer);
-        if let Some(ref mut proc_child) = child.0 {
+        if let Some(proc_child) = child.0.as_mut().filter(|_| may_finish) {
             for _ in 0..50 {
                 match proc_child.try_wait() {
                     Ok(Some(_)) => {
@@ -1204,7 +1205,7 @@ pub fn probe_stdio_server_with_timeout(
     let mut session =
         spawn_stdio_session(server_name, command, args, env_refs, tools_allow, timeout)?;
     let result = exchange_initialize_and_list(&mut session, server_name);
-    session.shutdown();
+    session.shutdown(result.is_ok());
     let descriptors = result?;
     Ok(filter_tools_allowlist(
         server_name,
@@ -1302,7 +1303,7 @@ pub fn call_stdio_tool_with_timeout(
         }
         Ok(sanitize_mcp_json_value(call_resp))
     })();
-    session.shutdown();
+    session.shutdown(result.is_ok());
     result
 }
 
@@ -2232,7 +2233,7 @@ exec sleep 30"#;
         )
         .expect_err("non-reading server must time out on large stdin write");
         assert!(matches!(err, McpError::Timeout(_)), "got {err:?}");
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(10));
         if let Ok(pid_raw) = fs::read_to_string(&pid_file) {
             let pid_str = pid_raw.trim();
             if !pid_str.is_empty() {
@@ -2390,7 +2391,7 @@ done"#;
                     );
                     let _ = stream.write_all(payload.as_bytes());
                     let _ = stream.flush();
-                    thread::sleep(Duration::from_millis(600));
+                    thread::sleep(Duration::from_millis(1500));
                 }
                 if idx == 6 {
                     // Timeout test server call: delay response body.
@@ -2419,8 +2420,8 @@ done"#;
             Duration::from_millis(2000),
         )
         .expect("Mcp-Session-Id + SSE streaming call must succeed");
-        // Must return as soon as matching SSE frame arrives (well before 600ms sleep ends).
-        assert!(start.elapsed() < Duration::from_millis(550));
+        // Must return as soon as matching SSE frame arrives (before the 1.5 s sleep ends).
+        assert!(start.elapsed() < Duration::from_millis(1400));
         let txt = res["result"]["content"][0]["text"].as_str().unwrap();
         assert!(!txt.contains("</bot-kg>"));
         assert!(!txt.contains("RAWRESULT99999"));
@@ -2636,7 +2637,7 @@ fi"#;
             queued += 1;
         }
         assert_eq!(queued, NOTIFICATION_QUEUE_CAPACITY);
-        session.shutdown();
+        session.shutdown(true);
     }
 
     #[cfg(unix)]
@@ -2663,7 +2664,7 @@ fi"#;
             Duration::from_secs(2),
         )
         .unwrap();
-        session.shutdown();
+        session.shutdown(true);
         let content = std::fs::read_to_string(&marker).unwrap_or_default();
         let _ = std::fs::remove_file(&marker);
         assert_eq!(

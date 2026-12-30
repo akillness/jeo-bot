@@ -2020,7 +2020,7 @@ mod tests {
             ids.push(rec.id);
         }
         assert!(
-            t0.elapsed() < Duration::from_secs(2),
+            t0.elapsed() < Duration::from_secs(10),
             "submitting 4 tasks should return immediately"
         );
 

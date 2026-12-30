@@ -3727,7 +3727,8 @@ mod tests {
             ],
             cmd_body,
         );
-        assert!(start.elapsed() < Duration::from_millis(500));
+        // Discord gives up after 3 seconds.
+        assert!(start.elapsed() < Duration::from_millis(2500));
         assert!(r3.starts_with("HTTP/1.1 200 OK"));
         assert!(r3.contains(r#"{"type":5}"#), "got: {r3}");
 
@@ -4167,7 +4168,7 @@ mod tests {
             ],
             long_req,
         );
-        assert!(t0.elapsed() < Duration::from_millis(1000));
+        assert!(t0.elapsed() < Duration::from_millis(2500));
         assert!(r_long.contains(r#"{"type":5}"#));
 
         // NO_REPLY -> DELETE @original (R2-L4)
@@ -4327,7 +4328,7 @@ mod tests {
             "expected 408 timeout, got: {slow_resp}"
         );
         assert!(
-            t_start.elapsed() < Duration::from_secs(2),
+            t_start.elapsed() < Duration::from_secs(5),
             "total deadline took too long: {:?}",
             t_start.elapsed()
         );

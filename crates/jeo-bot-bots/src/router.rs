@@ -283,11 +283,13 @@ impl BotOrchestrator {
                 }
                 let has_local = self.ai.has_configured_local_api_provider()?;
                 let snap = self.auth_status(false, req.claude_config_dir.as_deref());
-                let ready = || {
-                    snap.agents
-                        .iter()
-                        .filter(|a| a.logged_in && a.supports_chat)
-                };
+                // An agent can be signed in to a service that has none of its models; it comes
+                // after those that surely have one.
+                let has_model = |a: &AgentAuthStatus| a.models.iter().any(|m| m.available);
+                let mut signed_in: Vec<_> = snap.agents.iter().collect();
+                signed_in.retain(|a| a.logged_in && a.supports_chat);
+                signed_in.sort_by_key(|a| !has_model(a));
+                let ready = || signed_in.iter().copied();
                 // Agents with tools may only answer the owner. When nothing else could
                 // answer either, picking one of them yields the readable refusal.
                 let picked = ready()
