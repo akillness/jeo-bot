@@ -10,7 +10,9 @@ use jeo_bot_bots::{
     SpaceCreateRequest, SpaceUpdateRequest, VaultCaptureRequest,
 };
 use jeo_bot_kg::KgDb;
-use jeo_bot_mcp::server::mcp_server_tool_definitions;
+use jeo_bot_mcp::server::{
+    load_mcp_server_allow_writes, mcp_server_config_path, mcp_server_tool_definitions,
+};
 use jeo_bot_policy::slack_cards::validate_slack_card;
 use jeo_bot_policy::RATTLE_UPSTREAM_COMMIT;
 use jeo_bot_store::{write_private_file, BotHome};
@@ -285,21 +287,45 @@ fn str_vec(v: &Value, key: &str) -> Option<Vec<String>> {
     })
 }
 
-fn mcp_server_cfg_path(home: &BotHome) -> PathBuf {
-    home.root.join("mcp-server.json")
+fn has_soul_redaction_marker(soul: &str) -> bool {
+    let lower = soul.to_ascii_lowercase();
+    lower.contains("[redacted]") || lower.contains("[line left out:")
+}
+
+fn validate_soul_target_writable(home: &BotHome, slug: &str) -> Result<(), String> {
+    jeo_bot_policy::validate_bot_slug(slug).map_err(|e| e.to_string())?;
+    let dir = home.bot_dir(slug);
+    let dir_meta =
+        fs::symlink_metadata(&dir).map_err(|_| format!("bot '{slug}' directory does not exist"))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err("bot directory must be a regular directory (symlinks rejected)".to_string());
+    }
+    let path = dir.join("SOUL.md");
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err("SOUL.md must be a regular file (symlinks rejected)".to_string());
+        }
+    }
+    Ok(())
 }
 
 fn load_mcp_server_cfg(home: &BotHome) -> Value {
-    let p = mcp_server_cfg_path(home);
-    if let Ok(raw) = fs::read_to_string(&p) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            if v.is_object() {
-                return v;
+    let p = mcp_server_config_path(home);
+    let allow_writes = load_mcp_server_allow_writes(home);
+    if let Ok(meta) = fs::symlink_metadata(&p) {
+        if !meta.file_type().is_symlink() && meta.is_file() {
+            if let Ok(raw) = fs::read_to_string(&p) {
+                if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+                    if v.is_object() {
+                        v["allow_writes"] = json!(allow_writes);
+                        return v;
+                    }
+                }
             }
         }
     }
     json!({
-        "allow_writes": false,
+        "allow_writes": allow_writes,
         "transport": "stdio",
         "bind": "127.0.0.1:4790",
     })
@@ -876,12 +902,17 @@ pub(crate) fn handle_wave45_request(
                 },
                 None => orch.list_bots().ok().and_then(|v| v.into_iter().next()),
             };
-            let (soul, memory_preview_lines) = if let Some(ref b) = bot {
-                let s = home.read_soul(&b.slug).unwrap_or_default();
+            let (soul, soul_redacted, memory_preview_lines) = if let Some(ref b) = bot {
+                let raw = home.read_soul(&b.slug).unwrap_or_default();
+                let red = jeo_bot_policy::redact_secrets(&raw);
+                let redacted = red.text != raw
+                    || red.redacted_lines > 0
+                    || red.dropped_key_blocks > 0
+                    || red.scrubbed_urls > 0;
                 let mem = home.read_memory_md_lines(&b.slug).unwrap_or_default();
-                (s, mem.len())
+                (red.text, redacted, mem.len())
             } else {
-                (String::new(), 0)
+                (String::new(), false, 0)
             };
             (
                 200,
@@ -889,6 +920,7 @@ pub(crate) fn handle_wave45_request(
                 json!({
                     "bot": bot,
                     "soul": soul,
+                    "soul_redacted": soul_redacted,
                     "memory_preview_lines": memory_preview_lines,
                     "templates": templates,
                     "bots": orch.list_bots().unwrap_or_default(),
@@ -909,9 +941,39 @@ pub(crate) fn handle_wave45_request(
                     let Some(ws) = s_opt(&v, "workspace") else {
                         return (400, "Bad Request", json!({ "error": "missing_workspace" }));
                     };
-                    let access_mode = s_opt(&v, "access_mode")
-                        .and_then(|s| AccessMode::from_str(s).ok())
-                        .unwrap_or(AccessMode::Readonly);
+                    let access_mode = match s_opt(&v, "access_mode") {
+                        Some(s) => match AccessMode::from_str(s) {
+                            Ok(m) => m,
+                            Err(e) => return (400, "Bad Request", json!({ "error": e })),
+                        },
+                        None => AccessMode::Readonly,
+                    };
+                    let template_id = match s_opt(&v, "template_id") {
+                        Some(tid) => {
+                            if !BOT_TEMPLATES.iter().any(|(slug, _)| *slug == tid) {
+                                return (
+                                    400,
+                                    "Bad Request",
+                                    json!({ "error": format!("unknown template_id '{tid}'") }),
+                                );
+                            }
+                            Some(tid.to_string())
+                        }
+                        None => None,
+                    };
+                    let soul = match v.get("soul").and_then(Value::as_str) {
+                        Some(st) => {
+                            if has_soul_redaction_marker(st) {
+                                return (
+                                    400,
+                                    "Bad Request",
+                                    json!({ "error": "refusing to save SOUL.md containing redaction markers" }),
+                                );
+                            }
+                            Some(st.to_string())
+                        }
+                        None => None,
+                    };
                     let agent = s_opt(&v, "agent").and_then(|s| CliAgentKind::from_str(s).ok());
                     let role = s_opt(&v, "role").and_then(|s| AgentRole::from_str(s).ok());
                     let thinking =
@@ -930,8 +992,8 @@ pub(crate) fn handle_wave45_request(
                         managed_account: s_opt(&v, "managed_account").map(str::to_string),
                         coding_workspace: s_opt(&v, "coding_workspace").map(str::to_string),
                         thinking,
-                        template_id: s_opt(&v, "template_id").map(str::to_string),
-                        soul: v.get("soul").and_then(Value::as_str).map(str::to_string),
+                        template_id,
+                        soul,
                         tools_allow: str_vec(&v, "tools_allow"),
                         skills_allow: str_vec(&v, "skills_allow"),
                         skills_dirs: str_vec(&v, "skills_dirs"),
@@ -1048,6 +1110,20 @@ pub(crate) fn handle_wave45_request(
                             )
                         }
                     };
+                    // M-3 + L-3: Validate SOUL.md redaction markers and symlink safety BEFORE mutating bot.json!
+                    let soul_update = v.get("soul").and_then(Value::as_str);
+                    if let Some(soul_text) = soul_update {
+                        if has_soul_redaction_marker(soul_text) {
+                            return (
+                                400,
+                                "Bad Request",
+                                json!({ "error": "refusing to save SOUL.md containing redaction markers" }),
+                            );
+                        }
+                        if let Err(e) = validate_soul_target_writable(home, slug) {
+                            return (400, "Bad Request", json!({ "error": e }));
+                        }
+                    }
                     let updated = orch.edit_bot(
                         slug,
                         EditBotParams {
@@ -1100,7 +1176,7 @@ pub(crate) fn handle_wave45_request(
                     );
                     match updated {
                         Ok(bot) => {
-                            if let Some(soul_text) = v.get("soul").and_then(Value::as_str) {
+                            if let Some(soul_text) = soul_update {
                                 if let Err(e) = home.write_soul(&bot.slug, soul_text) {
                                     return (400, "Bad Request", json!({ "error": e.to_string() }));
                                 }
@@ -1108,8 +1184,17 @@ pub(crate) fn handle_wave45_request(
                             if let Some(st) = ctx.ui_state {
                                 st.bot_state_version.fetch_add(1, Ordering::SeqCst);
                             }
-                            let soul = home.read_soul(&bot.slug).unwrap_or_default();
-                            (200, "OK", json!({ "ok": true, "bot": bot, "soul": soul }))
+                            let raw_soul = home.read_soul(&bot.slug).unwrap_or_default();
+                            let red = jeo_bot_policy::redact_secrets(&raw_soul);
+                            let soul_redacted = red.text != raw_soul
+                                || red.redacted_lines > 0
+                                || red.dropped_key_blocks > 0
+                                || red.scrubbed_urls > 0;
+                            (
+                                200,
+                                "OK",
+                                json!({ "ok": true, "bot": bot, "soul": red.text, "soul_redacted": soul_redacted }),
+                            )
                         }
                         Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
                     }
@@ -1421,7 +1506,7 @@ pub(crate) fn handle_wave45_request(
                 }
             }
             let raw = serde_json::to_vec_pretty(&cfg).unwrap_or_default();
-            if let Err(e) = write_private_file(&mcp_server_cfg_path(home), &raw) {
+            if let Err(e) = write_private_file(&mcp_server_config_path(home), &raw) {
                 return (
                     500,
                     "Internal Server Error",
@@ -1897,6 +1982,159 @@ mod tests {
                 && r_snap.contains("allow_loopback_for_test_forbidden_on_http_api"),
             "expected M19 rejection, got: {r_snap}"
         );
+
+        // 6. M-2: visuals path traversal rejected with 400
+        let evil_vis = dir.join("evil").join("visuals");
+        std::fs::create_dir_all(&evil_vis).unwrap();
+        std::fs::write(evil_vis.join("x.html"), "<h1>evil</h1>").unwrap();
+        let r_trav1 = raw_http(
+            addr,
+            &format!(
+                "GET /api/ui/visuals/x.html?bot=../../evil HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
+        );
+        assert!(
+            r_trav1.starts_with("HTTP/1.1 400"),
+            "M-2 rel traversal: {r_trav1}"
+        );
+        let abs_evil = dir.join("evil").to_string_lossy().to_string();
+        let trav2_body = json!({ "bot_slug": abs_evil, "file": "x.html" }).to_string();
+        let r_trav2 = raw_http(
+            addr,
+            &format!(
+                "POST /api/ui/visuals/render HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{trav2_body}",
+                addr.port(),
+                trav2_body.len()
+            ),
+        );
+        assert!(
+            r_trav2.starts_with("HTTP/1.1 400"),
+            "M-2 abs traversal: {r_trav2}"
+        );
+
+        // 7. L-4: create rejects unknown template_id and invalid access_mode
+        let ws_ok = dir.join("ws-bot");
+        std::fs::create_dir_all(&ws_ok).unwrap();
+        let bad_tpl = json!({
+            "action": "create",
+            "name": "BadTpl",
+            "workspace": ws_ok.to_string_lossy(),
+            "template_id": "nonexistent-template"
+        })
+        .to_string();
+        let r_btpl = raw_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/config HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_tpl}",
+                addr.port(),
+                bad_tpl.len()
+            ),
+        );
+        assert!(
+            r_btpl.starts_with("HTTP/1.1 400"),
+            "L-4 bad template: {r_btpl}"
+        );
+        let bad_am = json!({
+            "action": "create",
+            "name": "BadMode",
+            "workspace": ws_ok.to_string_lossy(),
+            "access_mode": "godmode"
+        })
+        .to_string();
+        let r_bam = raw_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/config HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_am}",
+                addr.port(),
+                bad_am.len()
+            ),
+        );
+        assert!(
+            r_bam.starts_with("HTTP/1.1 400"),
+            "L-4 bad access_mode: {r_bam}"
+        );
+
+        // 8. M-3 + L-3: soul_redacted flag, [redacted] rejection, and atomic symlink SOUL rejection
+        let ok_bot = json!({
+            "action": "create",
+            "name": "SafeBot",
+            "slug": "safebot",
+            "workspace": ws_ok.to_string_lossy(),
+            "template_id": "security-auditor"
+        })
+        .to_string();
+        let r_okb = raw_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/config HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_bot}",
+                addr.port(),
+                ok_bot.len()
+            ),
+        );
+        assert!(r_okb.starts_with("HTTP/1.1 200"), "create safebot: {r_okb}");
+        let soul_path = home.bot_dir("safebot").join("SOUL.md");
+        std::fs::write(
+            &soul_path,
+            "# SafeBot\napi_key=sk-proj-1234567890abcdef1234567890abcdef\n",
+        )
+        .unwrap();
+        let r_cfg_get = raw_http(
+            addr,
+            &format!(
+                "GET /api/ui/bots/config?bot=safebot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
+        );
+        assert!(r_cfg_get.starts_with("HTTP/1.1 200"));
+        let cfg_v: Value =
+            serde_json::from_str(r_cfg_get.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(cfg_v["soul_redacted"], json!(true));
+        let red_edit = json!({
+            "action": "edit",
+            "bot_slug": "safebot",
+            "soul": cfg_v["soul"]
+        })
+        .to_string();
+        let r_red = raw_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/config HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{red_edit}",
+                addr.port(),
+                red_edit.len()
+            ),
+        );
+        assert!(
+            r_red.starts_with("HTTP/1.1 400"),
+            "M-3 redacted save: {r_red}"
+        );
+        #[cfg(unix)]
+        {
+            let dec = dir.join("decoy.md");
+            std::fs::write(&dec, "decoy").unwrap();
+            std::fs::remove_file(&soul_path).unwrap();
+            std::os::unix::fs::symlink(&dec, &soul_path).unwrap();
+            let sym_edit = json!({
+                "action": "edit",
+                "bot_slug": "safebot",
+                "name": "MutatedName",
+                "soul": "# clean"
+            })
+            .to_string();
+            let r_sym = raw_http(
+                addr,
+                &format!(
+                    "POST /api/ui/bots/config HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sym_edit}",
+                    addr.port(),
+                    sym_edit.len()
+                ),
+            );
+            assert!(
+                r_sym.starts_with("HTTP/1.1 400"),
+                "L-3 symlink soul: {r_sym}"
+            );
+            assert_eq!(home.load_bot("safebot").unwrap().name, "SafeBot");
+        }
 
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = TcpStream::connect(addr);

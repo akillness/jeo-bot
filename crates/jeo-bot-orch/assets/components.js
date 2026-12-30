@@ -98,6 +98,7 @@ const STATE_MAP = {
   quarantined: { tone: "deny", glyph: "tri" },
   deny: { tone: "deny", glyph: "cross" },
   denied: { tone: "deny", glyph: "cross" },
+  tampered: { tone: "deny", glyph: "cross" },
   failed: { tone: "deny", glyph: "cross" },
   revoked: { tone: "deny", glyph: "cross" },
   refused: { tone: "deny", glyph: "cross" },
@@ -194,10 +195,25 @@ export function createDataTable(columns, rows, onRowClick, emptyNode, selectedKe
     el("tr", {}, columns.map((c) => el("th", { text: c.label }))),
   ]);
   const tbody = el("tbody", {}, rows.map((row) => {
-    const tr = el("tr", {
+    const trAttrs = {
       class: selectedKey && row._key === selectedKey ? "is-selected" : "",
-      onClick: onRowClick ? () => onRowClick(row) : undefined,
-    }, columns.map((c) => {
+    };
+    if (onRowClick) {
+      trAttrs.tabindex = "0";
+      trAttrs.role = "button";
+      trAttrs.onClick = () => onRowClick(row);
+      trAttrs.onKeydown = (e) => {
+        if (e.target !== tr) {
+          const tag = (e.target && e.target.tagName) || "";
+          if (["BUTTON", "INPUT", "SELECT", "TEXTAREA", "A"].includes(tag)) return;
+        }
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onRowClick(row);
+        }
+      };
+    }
+    const tr = el("tr", trAttrs, columns.map((c) => {
       const content = c.render ? c.render(row) : String(row[c.key] ?? "—");
       return el("td", { "data-label": c.label }, content);
     }));
@@ -231,13 +247,35 @@ export function createVisualIframe(visual, theme, large = false) {
   return frame;
 }
 
+export function createLoadingCard(label) {
+  return el("div", { class: "loading-card", role: "status", "aria-live": "polite" }, [
+    el("span", { class: "loading-bar", "aria-hidden": "true" }),
+    el("span", { text: label || t("loading") }),
+  ]);
+}
+
+export function createErrorBanner(message, onRetry) {
+  return el("div", { class: "alert-banner", dataset: { tone: "deny" }, role: "alert" }, [
+    el("span", { text: `${t("actionFailed")}: ${message}` }),
+    onRetry ? el("button", { class: "btn btn-sm", type: "button", text: t("retry"), onClick: onRetry }) : null,
+  ]);
+}
+
 export function showToast(msg, tone = "rust") {
   const container = document.getElementById("toast-container");
   if (!container) return;
   const node = el("div", { class: "toast", dataset: { tone }, role: "status", text: String(msg || "") });
   container.appendChild(node);
+  try {
+    if (container.showPopover && !container.matches(":popover-open")) {
+      container.showPopover();
+    }
+  } catch {}
   window.setTimeout(() => {
     if (node.parentNode) node.parentNode.removeChild(node);
+    if (!container.firstChild) {
+      try { if (container.hidePopover) container.hidePopover(); } catch {}
+    }
   }, 4200);
 }
 

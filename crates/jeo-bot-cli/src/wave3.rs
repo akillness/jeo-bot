@@ -342,14 +342,24 @@ fn handle_plugin_killlist(
 pub(crate) fn handle_mcp_serve(home: &BotHome, rest: &[String]) -> Result<(), String> {
     validate_flags(
         rest,
-        &["--stdio", "--allow-writes"],
+        &["--stdio", "--allow-writes", "--read-only"],
         &["--http", "--token", "--token-env"],
     )?;
+    let flag_allow = has_flag(rest, "--allow-writes");
+    let flag_ro = has_flag(rest, "--read-only");
+    if flag_allow && flag_ro {
+        return Err("--allow-writes and --read-only are mutually exclusive".to_string());
+    }
     let use_stdio = has_flag(rest, "--stdio");
     let http_addr = flag_value(rest, "--http");
-    let opts = McpServerOptions {
-        allow_writes: has_flag(rest, "--allow-writes"),
+    let allow_writes = if flag_allow {
+        true
+    } else if flag_ro {
+        false
+    } else {
+        jeo_bot_mcp::server::load_mcp_server_allow_writes(home)
     };
+    let opts = McpServerOptions { allow_writes };
     match (use_stdio, http_addr) {
         (true, None) => serve_mcp_stdio(home, &opts).map_err(|e| e.to_string()),
         (false, Some(addr)) => {
@@ -366,7 +376,7 @@ pub(crate) fn handle_mcp_serve(home: &BotHome, rest: &[String]) -> Result<(), St
             serve_mcp_http(home.clone(), &addr, tok, opts).map_err(|e| e.to_string())
         }
         _ => Err(
-            "usage: jeo-bot mcp serve (--stdio | --http 127.0.0.1:<port> --token <tok>|--token-env <VAR>) [--allow-writes]"
+            "usage: jeo-bot mcp serve (--stdio | --http 127.0.0.1:<port> --token <tok>|--token-env <VAR>) [--allow-writes | --read-only]"
                 .to_string(),
         ),
     }

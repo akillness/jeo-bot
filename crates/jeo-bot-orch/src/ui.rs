@@ -7893,6 +7893,8 @@ mod tests {
         ] {
             let checked = if name == "components.js" {
                 src.replace("http://www.w3.org/2000/svg", "")
+            } else if name == "views.js" {
+                src.replace("https://example.com/status", "")
             } else {
                 src.to_string()
             };
@@ -7901,7 +7903,7 @@ mod tests {
                 "{name} must not reference http://"
             );
             assert!(
-                !src.contains("https://"),
+                !checked.contains("https://"),
                 "{name} must not reference https://"
             );
         }
@@ -10099,11 +10101,13 @@ mod tests {
         ] {
             let checked = if name == "components.js" {
                 src.replace("http://www.w3.org/2000/svg", "")
+            } else if name == "views.js" {
+                src.replace("https://example.com/status", "")
             } else {
                 src.to_string()
             };
             assert!(!checked.contains("http://"), "{name} contains http://");
-            assert!(!src.contains("https://"), "{name} contains https://");
+            assert!(!checked.contains("https://"), "{name} contains https://");
         }
         for forbidden in [
             "innerHTML",
@@ -10146,7 +10150,10 @@ mod tests {
         assert!(!UI_VIEWS_JS.contains("d3_preserved_bps"));
         assert!(!UI_VIEWS_JS.contains("rubric_bps"));
         assert!(!UI_VIEWS_JS.contains("d.task_class"));
-        assert!(UI_INDEX_HTML.contains("tab-evolve"));
+        assert!(!UI_INDEX_HTML.contains("ade-semantic-anchors"));
+        assert!(UI_VIEWS_JS.contains("renderSkillsSub"));
+        assert!(UI_VIEWS_JS.contains("all_skills"));
+        assert!(UI_APP_JS.contains("renderKnowledgeDomain"));
 
         // Evolve JSON scrub preserves 64-hex hashes while redacting secrets, ANSI, C1, BiDi, PII, and active token
         let active_tok = "PHASECACTIVEUISESSIONTOKEN0123456789";
@@ -11307,9 +11314,13 @@ esac"#,
         assert!(c2["bot"]["agent"].is_null());
         assert!(c2["bot"]["role"].is_null());
 
-        // 6. Verify static assets include Phase 2 sections without style= or .style. across ALL JS modules
-        assert!(UI_INDEX_HTML.contains("agents-router-section"));
-        assert!(UI_INDEX_HTML.contains("coding-workspace-bar"));
+        // 6. Verify static assets include real Foundry ADE controls without fake anchors, style=, or .style.
+        assert!(!UI_INDEX_HTML.contains("ade-semantic-anchors"));
+        assert!(UI_INDEX_HTML.contains("ade-shell"));
+        assert!(UI_INDEX_HTML.contains("bot-config-btn"));
+        assert!(UI_VIEWS_JS.contains("studio-coding-bar"));
+        assert!(UI_VIEWS_JS.contains("renderRouterSub"));
+        assert!(UI_APP_JS.contains("createEnforcementBadge"));
         assert!(!UI_INDEX_HTML.contains("style="));
         for (name, src) in [
             ("i18n.js", UI_I18N_JS),
@@ -12150,12 +12161,14 @@ exit 0
             en_keys.difference(&ko_keys).collect::<Vec<_>>(),
             ko_keys.difference(&en_keys).collect::<Vec<_>>()
         );
-        // Verify zero missing t("...") / t('...') lookups across components.js, views.js, app.js
-        for (name, src) in [
+        // Verify zero missing t("...") lookups AND zero unused keys across components.js, views.js, app.js
+        let mut used_keys = BTreeSet::new();
+        let all_js = [
             ("components.js", UI_COMPONENTS_JS),
             ("views.js", UI_VIEWS_JS),
             ("app.js", UI_APP_JS),
-        ] {
+        ];
+        for (name, src) in all_js {
             let mut pos = 0usize;
             while let Some(rel) = src[pos..].find("t(\"") {
                 let start = pos + rel + 3;
@@ -12167,6 +12180,7 @@ exit 0
                             en_keys.contains(key),
                             "{name} references missing i18n key '{key}'"
                         );
+                        used_keys.insert(key.to_string());
                     }
                     pos = start + end_rel + 1;
                 } else {
@@ -12174,6 +12188,34 @@ exit 0
                 }
             }
         }
+        // Also collect indirect key references in app.js (DOMAINS table, dock list, setTxt/setAttr calls)
+        let bytes = UI_APP_JS.as_bytes();
+        let mut qi = 0usize;
+        while qi < bytes.len() {
+            if bytes[qi] == b'"' {
+                let s = qi + 1;
+                let mut e = s;
+                while e < bytes.len() && bytes[e] != b'"' && bytes[e] != b'\n' {
+                    e += 1;
+                }
+                if e < bytes.len() && bytes[e] == b'"' {
+                    let lit = &UI_APP_JS[s..e];
+                    if en_keys.contains(lit) {
+                        used_keys.insert(lit.to_string());
+                    }
+                    qi = e + 1;
+                    continue;
+                }
+            }
+            qi += 1;
+        }
+        let unused: Vec<_> = en_keys.difference(&used_keys).collect();
+        assert!(
+            unused.is_empty(),
+            "unused I18N keys detected ({}): {:?}",
+            unused.len(),
+            unused
+        );
         let checked_comp = UI_COMPONENTS_JS.replace("http://www.w3.org/2000/svg", "");
         assert!(!checked_comp.contains("http://"));
         assert!(!checked_comp.contains("https://"));
@@ -12184,9 +12226,18 @@ exit 0
             ("views.js", UI_VIEWS_JS),
             ("app.js", UI_APP_JS),
         ] {
-            assert!(!src.contains("http://"), "{name} contains http://");
-            assert!(!src.contains("https://"), "{name} contains https://");
+            let checked = if name == "views.js" {
+                src.replace("https://example.com/status", "")
+            } else {
+                src.to_string()
+            };
+            assert!(!checked.contains("http://"), "{name} contains http://");
+            assert!(!checked.contains("https://"), "{name} contains https://");
         }
+        assert!(!UI_INDEX_HTML.contains("ade-semantic-anchors"));
+        assert!(UI_INDEX_HTML.contains("popover=\"manual\""));
+        assert!(!UI_VIEWS_JS.contains("ariaLabel:"));
+        assert!(!UI_VIEWS_JS.contains("dry_run: true,"));
         for sym in [
             "ico-sentinel",
             "ico-studio",

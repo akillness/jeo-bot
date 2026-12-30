@@ -278,6 +278,9 @@ pub struct ImportReport {
 
 pub fn starter_soul(template_id: &str, name: &str) -> String {
     match template_id {
+        "secretary" => format!(
+            "# {name}\nYou are an executive secretary. Keep updates brief, track follow-ups and calendars, and protect user secrets.\n"
+        ),
         "coding-reviewer" => format!(
             "# {name}\nYou are a focused read-only code review secretary. Highlight bugs, security risks, and missing tests concisely.\n"
         ),
@@ -289,6 +292,63 @@ pub fn starter_soul(template_id: &str, name: &str) -> String {
         ),
         "triage-assistant" => format!(
             "# {name}\nYou are a triage secretary. Classify incoming tasks by priority, owner, and concrete next action.\n"
+        ),
+        "incident-commander" => format!(
+            "# {name}\nYou are an incident commander. Coordinate mitigation timelines, blast radius assessments, and postmortem actions.\n"
+        ),
+        "security-auditor" => format!(
+            "# {name}\nYou are a security auditor. Inspect trust boundaries, secret handling, auth/CSRF gates, and privilege escalation paths.\n"
+        ),
+        "architecture-critic" => format!(
+            "# {name}\nYou are an architecture critic. Stress-test invariants, coupling, failure modes, and schema evolution costs.\n"
+        ),
+        "docs-librarian" => format!(
+            "# {name}\nYou are a documentation librarian. Keep READMEs, runbooks, and API specs concise, accurate, and cross-linked.\n"
+        ),
+        "qa-verifier" => format!(
+            "# {name}\nYou are a QA verifier. Design reproducible test matrices, isolate regressions, and report concrete pass/fail evidence.\n"
+        ),
+        "ci-steward" => format!(
+            "# {name}\nYou are a CI steward. Diagnose flaky jobs, build bottlenecks, and cache misses without weakening required gates.\n"
+        ),
+        "pr-shepherd" => format!(
+            "# {name}\nYou are a PR shepherd. Monitor review threads, merge conflicts, and check statuses until branches are ready to land.\n"
+        ),
+        "data-analyst" => format!(
+            "# {name}\nYou are a data analyst. Validate queries, summarize distributions and anomalies, and state data caveats explicitly.\n"
+        ),
+        "product-spec" => format!(
+            "# {name}\nYou are a product specifier. Turn goals into crisp user stories, acceptance criteria, and explicit non-goals.\n"
+        ),
+        "design-reviewer" => format!(
+            "# {name}\nYou are a design reviewer. Audit hierarchy, contrast, keyboard accessibility, responsive layout, and copy clarity.\n"
+        ),
+        "sql-guardian" => format!(
+            "# {name}\nYou are a SQL guardian. Review migrations for idempotency, lock safety, indexes, and zero-data-loss rollbacks.\n"
+        ),
+        "rust-specialist" => format!(
+            "# {name}\nYou are a Rust specialist. Favor safe idiomatic code, explicit error types, lean dependencies, and `#![forbid(unsafe_code)]`.\n"
+        ),
+        "frontend-craft" => format!(
+            "# {name}\nYou are a frontend craft specialist. Build zero-bloat semantic HTML, accessible CSS tokens, and safe DOM updates.\n"
+        ),
+        "api-steward" => format!(
+            "# {name}\nYou are an API steward. Preserve backward-compatible contracts, strict validation, idempotency, and honest error codes.\n"
+        ),
+        "dep-curator" => format!(
+            "# {name}\nYou are a dependency curator. Audit lockfiles, advisories, license hygiene, and minimal upgrade footprints.\n"
+        ),
+        "perf-profiler" => format!(
+            "# {name}\nYou are a performance profiler. Measure hot paths before optimizing and report reproducible p50/p95 timings.\n"
+        ),
+        "support-desk" => format!(
+            "# {name}\nYou are a support desk assistant. Reproduce user reports calmly, ask targeted questions, and escalate confirmed defects.\n"
+        ),
+        "meeting-scribe" => format!(
+            "# {name}\nYou are a meeting scribe. Capture decisions, owners, open questions, and concrete due dates without fluff.\n"
+        ),
+        "knowledge-curator" => format!(
+            "# {name}\nYou are a knowledge curator. Deduplicate facts, preserve provenance, retire stale notes, and link related concepts.\n"
         ),
         _ => format!(
             "# {name}\nYou are a helpful, disciplined SuperAgent secretary. Be concise, accurate, and protect user secrets.\n"
@@ -3373,7 +3433,70 @@ impl BotOrchestrator {
                         canon.display()
                     )));
                 }
-                candidates.push(("custom".to_string(), canon));
+                // L-7: Support both single bot dirs (`bot.json`/`SOUL.md` at root) and parent
+                // container folders (e.g. `legacy-bots/{alpha,beta}`) without creating an empty
+                // dummy bot from the parent folder.
+                let is_bot_dir = |dir: &Path| -> bool {
+                    [
+                        "bot.json",
+                        "soul.md",
+                        "persona.md",
+                        "identity.md",
+                        "memory.md",
+                    ]
+                    .iter()
+                    .any(|marker| {
+                        if let Ok(entries) = fs::read_dir(dir) {
+                            entries.flatten().any(|e| {
+                                e.file_name().to_string_lossy().eq_ignore_ascii_case(marker)
+                            })
+                        } else {
+                            false
+                        }
+                    })
+                };
+                if is_bot_dir(&canon) {
+                    candidates.push(("custom".to_string(), canon));
+                } else if let Ok(entries) = fs::read_dir(&canon) {
+                    let mut child_dirs: Vec<PathBuf> = entries
+                        .flatten()
+                        .filter_map(|e| {
+                            let name = e.file_name().to_string_lossy().to_string();
+                            if name.starts_with('.') {
+                                return None;
+                            }
+                            let path = e.path();
+                            let meta = fs::symlink_metadata(&path).ok()?;
+                            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                                return None;
+                            }
+                            if is_never_read_import_path(Path::new(&name)) {
+                                return None;
+                            }
+                            let child_canon = fs::canonicalize(&path).ok()?;
+                            if !child_canon.starts_with(&canon)
+                                || is_never_read_import_path(&child_canon)
+                                || forbidden.iter().any(|r| {
+                                    let tr = fs::canonicalize(r).unwrap_or_else(|_| r.clone());
+                                    tr.is_absolute()
+                                        && (child_canon.starts_with(&tr)
+                                            || tr.starts_with(&child_canon))
+                                })
+                            {
+                                return None;
+                            }
+                            if is_bot_dir(&child_canon) {
+                                Some(child_canon)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    child_dirs.sort();
+                    for child in child_dirs {
+                        candidates.push(("custom".to_string(), child));
+                    }
+                }
             }
         } else if let Ok(user_home) =
             std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
@@ -3783,6 +3906,74 @@ mod tests {
         assert!(report.dry_run);
         assert!(report.sources.is_empty());
         assert!(report.imported.is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn all_24_starter_souls_are_distinct_and_parent_dir_import_loads_children() {
+        use std::collections::BTreeSet;
+        let ids = [
+            "secretary",
+            "coding-reviewer",
+            "release-ops",
+            "research-analyst",
+            "triage-assistant",
+            "incident-commander",
+            "security-auditor",
+            "architecture-critic",
+            "docs-librarian",
+            "qa-verifier",
+            "ci-steward",
+            "pr-shepherd",
+            "data-analyst",
+            "product-spec",
+            "design-reviewer",
+            "sql-guardian",
+            "rust-specialist",
+            "frontend-craft",
+            "api-steward",
+            "dep-curator",
+            "perf-profiler",
+            "support-desk",
+            "meeting-scribe",
+            "knowledge-curator",
+        ];
+        let set: BTreeSet<String> = ids.iter().map(|id| starter_soul(id, "Bot")).collect();
+        assert_eq!(
+            set.len(),
+            24,
+            "all 24 starter_soul templates must be distinct"
+        );
+
+        // L-7: parent folder containing 2 child bots imports both children and NOT the parent
+        let (base, _ws, orch) = temp_orch();
+        let parent = base.join("legacy-bots");
+        let alpha = parent.join("alpha");
+        let beta = parent.join("beta");
+        fs::create_dir_all(&alpha).unwrap();
+        fs::create_dir_all(&beta).unwrap();
+        fs::write(alpha.join("SOUL.md"), "# Alpha\nHelper one\n").unwrap();
+        fs::write(
+            beta.join("bot.json"),
+            r#"{"name":"Beta Bot","description":"Two"}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            let ext = base.join("external-bot");
+            fs::create_dir_all(&ext).unwrap();
+            fs::write(ext.join("SOUL.md"), "# Ext\n").unwrap();
+            std::os::unix::fs::symlink(&ext, parent.join("symlinked-bot")).unwrap();
+        }
+        let rep = orch.import_bots(Some(&parent), false).unwrap();
+        assert_eq!(rep.imported, vec!["alpha", "beta"]);
+        assert!(orch.home.load_bot("legacy-bots").is_err());
+        assert!(orch.home.load_bot("symlinked-bot").is_err());
+        assert_eq!(
+            orch.home.load_bot("alpha").unwrap().access_mode,
+            AccessMode::Readonly
+        );
+        assert_eq!(orch.home.load_bot("beta").unwrap().name, "Beta Bot");
         let _ = fs::remove_dir_all(&base);
     }
 

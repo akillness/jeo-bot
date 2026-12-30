@@ -7,7 +7,10 @@ import {
   clearEl,
   createIcon,
   createStateChip,
+  createEnforcementBadge,
   createProvenanceBadge,
+  createLoadingCard,
+  createErrorBanner,
   buildThemedSrcdoc,
   createVisualIframe,
   showToast,
@@ -35,10 +38,38 @@ const DOMAINS = [
   { id: "governance", key: "8", icon: "governance", labelKey: "domGovernance", microKey: "microGovernance", defaultSub: "security", subs: [["security", "subSecurity"], ["vault", "subVault"], ["cua", "subCua"], ["cloud", "subCloud"]] },
 ];
 
+const FALLBACK_TEMPLATES = [
+  ["secretary", "Executive Secretary"],
+  ["coding-reviewer", "Coding Reviewer"],
+  ["release-ops", "Release Ops"],
+  ["research-analyst", "Research Analyst"],
+  ["triage-assistant", "Triage Assistant"],
+  ["incident-commander", "Incident Commander"],
+  ["security-auditor", "Security Auditor"],
+  ["architecture-critic", "Architecture Critic"],
+  ["docs-librarian", "Docs Librarian"],
+  ["qa-verifier", "QA Verifier"],
+  ["ci-steward", "CI Steward"],
+  ["pr-shepherd", "PR Shepherd"],
+  ["data-analyst", "Data Analyst"],
+  ["product-spec", "Product Specifier"],
+  ["design-reviewer", "Design Reviewer"],
+  ["sql-guardian", "SQL Guardian"],
+  ["rust-specialist", "Rust Specialist"],
+  ["frontend-craft", "Frontend Craft"],
+  ["api-steward", "API Steward"],
+  ["dep-curator", "Dependency Curator"],
+  ["perf-profiler", "Perf Profiler"],
+  ["support-desk", "Support Desk"],
+  ["meeting-scribe", "Meeting Scribe"],
+  ["knowledge-curator", "Knowledge Curator"],
+];
+
 const state = {
   domain: "approvals",
   subView: "queue",
   studioRole: "chat",
+  studioDraft: "",
   theme: "light-paper",
   csrfToken: "",
   bots: [],
@@ -53,8 +84,11 @@ const state = {
   sseState: "connecting",
   sseSource: null,
   hiddenGuides: {},
-  lastFocus: null,
+  viewAbort: null,
+  liveRefreshTimer: null,
 };
+
+let renderSeq = 0;
 
 function initTheme() {
   let chosen = "light-paper";
@@ -76,27 +110,32 @@ function applyTheme(theme, persist = true) {
   if (icoUse) icoUse.setAttribute("href", state.theme === "brown-foundry" ? "#ico-theme-paper" : "#ico-theme-foundry");
   const mobIco = document.querySelector("#mobile-theme-btn use");
   if (mobIco) mobIco.setAttribute("href", state.theme === "brown-foundry" ? "#ico-theme-paper" : "#ico-theme-foundry");
-  // Live-sync active theme CSS tokens into all rendered sandboxed ::jeo-visual iframes
   for (const frame of document.querySelectorAll("iframe.visual-frame")) {
     const raw = frame.dataset.rawSrcdoc || "";
     frame.setAttribute("srcdoc", buildThemedSrcdoc(raw, state.theme));
   }
 }
 
-async function api(method, path, body) {
+async function api(method, path, body, opts = {}) {
   const headers = { Accept: "application/json" };
   if (state.csrfToken && method !== "GET") {
     headers["X-Jeo-Csrf-Token"] = state.csrfToken;
   }
-  const opts = { method, headers, credentials: "same-origin" };
+  const fetchOpts = { method, headers, credentials: "same-origin" };
+  if (opts.signal) fetchOpts.signal = opts.signal;
   if (body !== undefined && method !== "GET") {
     headers["Content-Type"] = "application/json";
-    opts.body = JSON.stringify(body);
+    fetchOpts.body = JSON.stringify(body);
   }
   let resp;
   try {
-    resp = await fetch(path, opts);
-  } catch {
+    resp = await fetch(path, fetchOpts);
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      const ae = new Error("aborted");
+      ae.aborted = true;
+      throw ae;
+    }
     throw new Error(t("networkError"));
   }
   if (resp.status === 401) {
@@ -119,6 +158,51 @@ function showAuthModal() {
 function closeAuthModal() {
   const d = document.getElementById("auth-dialog");
   if (d && d.open) d.close();
+}
+
+function clearClientStateOnLogout() {
+  if (state.sseSource) {
+    try { state.sseSource.close(); } catch {}
+    state.sseSource = null;
+  }
+  if (state.viewAbort) {
+    try { state.viewAbort.abort(); } catch {}
+    state.viewAbort = null;
+  }
+  if (state.liveRefreshTimer) {
+    clearTimeout(state.liveRefreshTimer);
+    state.liveRefreshTimer = null;
+  }
+  renderSeq += 1;
+  state.csrfToken = "";
+  state.bots = [];
+  state.tasks = [];
+  state.selectedBot = null;
+  state.studioDraft = "";
+  state.pendingApprovalsCount = 0;
+  state.jevModeLabel = "off";
+  state.kgBytesLabel = "—";
+  state.sseState = "error";
+  const root = document.getElementById("view-root");
+  if (root) clearEl(root);
+  const insp = document.getElementById("inspector-body");
+  if (insp) clearEl(insp);
+  closeInspector();
+  for (const id of ["approval-dialog", "vault-dialog", "confirm-dialog", "reveal-dialog", "rattle-dialog", "palette-dialog", "visual-expand-dialog"]) {
+    const dlg = document.getElementById(id);
+    if (dlg && dlg.open) dlg.close();
+  }
+  renderBotSwitcher();
+  updateHeaderBadges();
+  updateStatusBar();
+}
+
+async function performLogout(allSessions = false) {
+  try {
+    await api("POST", allSessions ? "/api/ui/cloud/logout-all" : "/api/ui/logout", {});
+  } catch {}
+  clearClientStateOnLogout();
+  showAuthModal();
 }
 
 async function reloadState() {
@@ -226,6 +310,13 @@ function renderMobileDock() {
       text: t("vaultCaptureBtn"),
       onClick: () => { try { morePop.hidePopover(); } catch {} openVaultModal(); },
     }));
+    morePop.appendChild(el("button", {
+      class: "menu-item is-danger",
+      type: "button",
+      role: "menuitem",
+      text: t("logoutBtn"),
+      onClick: () => { try { morePop.hidePopover(); } catch {} performLogout(false); },
+    }));
   }
 }
 
@@ -282,7 +373,7 @@ function updateGuidePopover() {
   gp.appendChild(el("div", { class: "view-stack" }, [
     el("strong", { class: "editorial", text: t(dom.labelKey) }),
     el("div", {}, [el("div", { class: "field-label", text: t("guidePurpose") }), el("p", { class: "field-hint", text: t(dom.microKey) })]),
-    el("div", {}, [el("div", { class: "field-label", text: t("guideShortcuts") }), el("p", { class: "mono field-hint", text: "1-8 Domains · [ Rail · ] Inspector · A Approvals · C Vault · T Theme · L EN/KO · ⌘K Palette" })]),
+    el("div", {}, [el("div", { class: "field-label", text: t("guideShortcuts") }), el("p", { class: "mono field-hint", text: t("guideShortcutLine") })]),
   ]));
 }
 
@@ -320,17 +411,21 @@ function updateStatusBar() {
 function syncStaticLabels() {
   document.title = t("appTitle");
   const setTxt = (id, k) => { const n = document.getElementById(id); if (n) n.textContent = t(k); };
+  const setAttr = (id, attr, k) => { const n = document.getElementById(id); if (n) n.setAttribute(attr, t(k)); };
   setTxt("rail-space-heading", "spaceLabel");
+  setTxt("inspector-title", "inspector");
+  setTxt("status-vault-text", "vaultTitle");
   setTxt("auth-title", "unlockTitle");
   setTxt("auth-subtitle", "unlockSubtitle");
   setTxt("auth-token-label", "accessToken");
   setTxt("auth-submit-btn", "unlockBtn");
+  setTxt("approval-modal-title", "approvalsModalTitle");
   setTxt("vault-modal-title", "vaultTitle");
   setTxt("vault-security-note", "vaultSecurityNote");
   setTxt("vault-peek-btn", "vaultHoldPeek");
   setTxt("vault-kind-label", "vaultKindLabel");
   setTxt("vault-scope-label", "vaultScopeLabel");
-  setTxt("vault-space-label", "vaultSpaceLabel");
+  setTxt("vault-space-label", "spaceFieldLabel");
   setTxt("vault-label-label", "vaultLabelLabel");
   setTxt("vault-origin-label", "vaultOriginLabel");
   setTxt("vault-secret-label", "vaultSecretLabel");
@@ -339,12 +434,46 @@ function syncStaticLabels() {
   setTxt("vault-submit-btn", "vaultSealBtn");
   setTxt("rattle-modal-title", "rattleModalTitle");
   setTxt("rattle-done-btn", "close");
+  setTxt("reveal-modal-title", "revealTitle");
   setTxt("reveal-done-btn", "revealDoneBtn");
   setTxt("reveal-copy-btn", "copy");
+  setTxt("confirm-modal-title", "confirmDestructiveTitle");
   setTxt("confirm-cancel-btn", "cancel");
   setTxt("confirm-ok-btn", "confirm");
-  const pi = document.getElementById("palette-input");
-  if (pi) pi.setAttribute("placeholder", t("palettePlaceholder"));
+  setTxt("visual-expand-title", "visualModalTitle");
+
+  setAttr("palette-input", "placeholder", "palettePlaceholder");
+  setAttr("vault-scope", "placeholder", "vaultScopePlaceholder");
+  setAttr("vault-label", "placeholder", "vaultLabelPlaceholder");
+  setAttr("vault-origin", "placeholder", "vaultOriginPlaceholder");
+  setAttr("brand-home-btn", "data-tip", "brandTip");
+  setAttr("brand-home-btn", "aria-label", "brandTip");
+  setAttr("util-vault-btn", "data-tip", "vaultTip");
+  setAttr("util-vault-btn", "aria-label", "vaultTip");
+  setAttr("util-palette-btn", "data-tip", "paletteTip");
+  setAttr("util-palette-btn", "aria-label", "paletteTip");
+  setAttr("util-theme-btn", "data-tip", "themeTip");
+  setAttr("util-theme-btn", "aria-label", "themeTip");
+  setAttr("util-lang-btn", "data-tip", "langTip");
+  setAttr("util-lang-btn", "aria-label", "langTip");
+  setAttr("util-logout-btn", "data-tip", "logoutTip");
+  setAttr("util-logout-btn", "aria-label", "logoutTip");
+  setAttr("bot-select", "aria-label", "activeBotLabel");
+  setAttr("bot-config-btn", "data-tip", "studioBotConfig");
+  setAttr("bot-config-btn", "aria-label", "studioBotConfig");
+  setAttr("mobile-rail-btn", "aria-label", "openSpaceMenu");
+  setAttr("mobile-palette-btn", "aria-label", "paletteTip");
+  setAttr("mobile-theme-btn", "aria-label", "themeTip");
+  setAttr("toggle-rail-btn", "data-tip", "toggleRail");
+  setAttr("toggle-rail-btn", "aria-label", "toggleRail");
+  setAttr("header-approvals-pill", "aria-label", "approvalsPending");
+  setAttr("header-guide-btn", "data-tip", "guideTip");
+  setAttr("header-guide-btn", "aria-label", "guideTip");
+  setAttr("toggle-inspector-btn", "data-tip", "toggleInspector");
+  setAttr("toggle-inspector-btn", "aria-label", "toggleInspector");
+  setAttr("inspector-wide-btn", "data-tip", "toggleWide");
+  setAttr("inspector-wide-btn", "aria-label", "toggleWide");
+  setAttr("inspector-close-btn", "aria-label", "closeInspector");
 }
 
 function openInspector(title, bodyNodes, footNodes = []) {
@@ -375,6 +504,8 @@ function openApprovalModal(rec) {
   const d = document.getElementById("approval-dialog");
   const body = document.getElementById("approval-modal-body");
   const foot = document.getElementById("approval-modal-foot");
+  const errEl = document.getElementById("approval-error");
+  if (errEl) errEl.hidden = true;
   clearEl(body);
   clearEl(foot);
   const scopeSel = el("select", { class: "select" }, [
@@ -383,20 +514,24 @@ function openApprovalModal(rec) {
     el("option", { value: "session", text: t("scopeSession") }),
     el("option", { value: "space", text: t("scopeSpace") }),
   ]);
-  const noteIn = el("input", { class: "input", placeholder: "Optional decision note" });
+  const noteIn = el("input", { class: "input", placeholder: t("decisionNotePlaceholder") });
   if (rec.tainted) body.appendChild(el("div", { class: "alert-banner", dataset: { tone: "deny" }, text: t("taintWarning") }));
   body.appendChild(el("div", { class: "form-row" }, [createStateChip(rec.status || "pending"), createProvenanceBadge(rec.provenance_tier || rec.source_kind, Boolean(rec.tainted))]));
   body.appendChild(el("pre", { class: "code-block", text: `${rec.category || "gate"} (${rec.source_kind || "sentinel"}) · risk ${rec.risk_bps ?? 0} bps\n${rec.title || rec.summary || ""}` }));
   body.appendChild(el("div", { class: "field" }, [el("label", { class: "field-label", text: t("approvalsScope") }), scopeSel]));
   body.appendChild(noteIn);
   const decide = async (decision) => {
+    if (errEl) errEl.hidden = true;
     try {
       await api("POST", "/api/ui/approvals/decide", { id: rec.id, decision, scope: scopeSel.value, note: noteIn.value });
       showToast(t("actionOk"), "verified");
       d.close();
       await reloadState();
       refreshView();
-    } catch (e) { showToast(e.message, "deny"); }
+    } catch (e) {
+      if (errEl) { errEl.textContent = e.message; errEl.hidden = false; }
+      showToast(e.message, "deny");
+    }
   };
   foot.appendChild(el("button", { class: "btn", type: "button", text: t("cancel"), onClick: () => d.close() }));
   foot.appendChild(el("button", { class: "btn btn-danger", type: "button", text: t("approvalsDeny"), onClick: () => decide("deny") }));
@@ -418,26 +553,42 @@ function openVaultModal(preset = {}) {
   if (preset.kind) document.getElementById("vault-kind").value = preset.kind;
   if (preset.scope) document.getElementById("vault-scope").value = preset.scope;
   document.getElementById("vault-space").value = state.selectedSpace || "main";
-  document.getElementById("vault-secret").value = "";
+  const sec = document.getElementById("vault-secret");
+  sec.value = "";
+  sec.type = "password";
   const res = document.getElementById("vault-result");
+  const errEl = document.getElementById("vault-error");
   if (res) res.hidden = true;
+  if (errEl) errEl.hidden = true;
   d.showModal();
 }
 
 function openConfirmModal(title, message, requireReason, onConfirm) {
   const d = document.getElementById("confirm-dialog");
   document.getElementById("confirm-modal-title").textContent = title;
+  const errEl = document.getElementById("confirm-error");
+  if (errEl) errEl.hidden = true;
   const body = document.getElementById("confirm-modal-body");
   clearEl(body);
   body.appendChild(el("p", { text: message }));
-  const reasonIn = el("input", { class: "input", placeholder: t("confirmReasonLabel") });
+  const reasonIn = el("input", { class: "input", placeholder: t("confirmReasonLabel"), required: requireReason ? "required" : undefined });
   if (requireReason) body.appendChild(reasonIn);
   const okBtn = document.getElementById("confirm-ok-btn");
   okBtn.onclick = async () => {
+    if (errEl) errEl.hidden = true;
+    const trimmed = reasonIn.value.trim();
+    if (requireReason && !trimmed) {
+      if (errEl) { errEl.textContent = t("reasonRequiredErr"); errEl.hidden = false; }
+      reasonIn.focus();
+      return;
+    }
     try {
-      await onConfirm(reasonIn.value);
+      await onConfirm(trimmed);
       d.close();
-    } catch (e) { showToast(e.message, "deny"); }
+    } catch (e) {
+      if (errEl) { errEl.textContent = e.message; errEl.hidden = false; }
+      showToast(e.message, "deny");
+    }
   };
   d.showModal();
 }
@@ -448,12 +599,12 @@ async function revealWebhookOnce(hookId) {
   clearEl(body);
   try {
     const res = await api("POST", `/api/ui/webhooks/${encodeURIComponent(hookId)}/reveal`, { hook_id: hookId });
-    const sec = res.secret || res.signing_secret || "(unavailable)";
+    const sec = res.secret || res.signing_secret || "";
     body.appendChild(el("div", { class: "alert-banner", dataset: { tone: "warn" }, text: t("revealWarning") }));
-    const pre = el("pre", { class: "code-block mono", text: sec });
+    const pre = el("pre", { class: "code-block mono", text: sec || "—" });
     body.appendChild(pre);
     document.getElementById("reveal-copy-btn").onclick = () => copyToClipboard(sec);
-    const clearAndClose = () => { clearEl(body); d.close(); };
+    const clearAndClose = () => { clearEl(body); document.getElementById("reveal-copy-btn").onclick = null; d.close(); };
     document.getElementById("reveal-done-btn").onclick = clearAndClose;
     document.getElementById("reveal-close-btn").onclick = clearAndClose;
     d.showModal();
@@ -464,20 +615,27 @@ async function openRattleModal() {
   const d = document.getElementById("rattle-dialog");
   const body = document.getElementById("rattle-modal-body");
   clearEl(body);
-  const data = await api("GET", "/api/ui/security/rattle").catch(() => ({ fsms: [] }));
-  body.appendChild(el("div", { class: "alert-banner" }, [el("span", { text: data.rattle_note || t("rattleHonestNote") })]));
-  body.appendChild(el("div", { class: "rattle-grid" }, (data.fsms || []).map((f) =>
-    el("div", { class: "posture-item" }, [
-      el("div", { class: "form-row" }, [el("strong", { class: "mono", text: f.name }), el("span", { class: "tag mono", text: `${f.states} states` })]),
-      el("span", { class: "field-hint", text: f.invariant }),
-    ])
-  )));
+  body.appendChild(createLoadingCard(t("loading")));
   d.showModal();
+  try {
+    const data = await api("GET", "/api/ui/security/rattle");
+    clearEl(body);
+    body.appendChild(el("div", { class: "alert-banner" }, [el("span", { text: data.rattle_note || t("rattleHonestNote") })]));
+    body.appendChild(el("div", { class: "rattle-grid" }, (data.fsms || []).map((f) =>
+      el("div", { class: "posture-item" }, [
+        el("div", { class: "form-row" }, [el("strong", { class: "mono", text: f.name }), el("span", { class: "tag mono", text: `${f.states} ${t("statesUnit")}` })]),
+        el("span", { class: "field-hint", text: f.invariant }),
+      ])
+    )));
+  } catch (e) {
+    clearEl(body);
+    body.appendChild(createErrorBanner(e.message, () => openRattleModal()));
+  }
 }
 
 function expandVisual(vis) {
   const d = document.getElementById("visual-expand-dialog");
-  document.getElementById("visual-expand-title").textContent = vis.title || vis.file || "Visual";
+  document.getElementById("visual-expand-title").textContent = vis.title || vis.file || t("visualModalTitle");
   const body = document.getElementById("visual-expand-body");
   clearEl(body);
   body.appendChild(createVisualIframe(vis, state.theme, true));
@@ -486,9 +644,21 @@ function expandVisual(vis) {
 
 async function openBotConfigDrawer() {
   const slug = state.selectedBot;
-  const data = await api("GET", `/api/ui/bots/config?bot=${encodeURIComponent(slug || "")}`).catch(() => ({}));
+  openInspector(`${t("studioBotConfig")} · @${slug || "—"}`, [createLoadingCard(t("loading"))]);
+  let data;
+  try {
+    data = await api("GET", `/api/ui/bots/config?bot=${encodeURIComponent(slug || "")}`);
+  } catch (e) {
+    openInspector(`${t("studioBotConfig")} · @${slug || "—"}`, [createErrorBanner(e.message, () => openBotConfigDrawer())]);
+    return;
+  }
   const bot = data.bot || {};
-  const soulIn = el("textarea", { class: "textarea textarea-editorial", value: data.soul || "" });
+  let soulDirty = false;
+  const soulIn = el("textarea", {
+    class: "textarea textarea-editorial",
+    value: data.soul || "",
+    onInput: () => { soulDirty = true; },
+  });
   const amSel = el("select", { class: "select" }, ["readonly", "worktree-write", "full"].map((m) => {
     const o = el("option", { value: m, text: m });
     if (bot.access_mode === m) o.selected = true;
@@ -498,10 +668,13 @@ async function openBotConfigDrawer() {
   const modelIn = el("input", { class: "input mono", value: bot.model || "", placeholder: "model id" });
   openInspector(`${t("studioBotConfig")} · @${bot.slug || slug}`, [
     el("div", { class: "alert-banner" }, [createEnforcementBadge(false), el("span", { text: t("soulPromptNotice") })]),
-    el("div", { class: "field" }, [el("label", { class: "field-label", text: "access_mode" }), amSel]),
+    data.soul_redacted
+      ? el("div", { class: "alert-banner", dataset: { tone: "deny" }, text: t("soulRedactedWarn") })
+      : null,
+    el("div", { class: "field" }, [el("label", { class: "field-label", text: t("accessModeLabel") }), amSel]),
     el("div", { class: "form-grid" }, [
-      el("div", { class: "field" }, [el("label", { class: "field-label", text: "provider" }), provIn]),
-      el("div", { class: "field" }, [el("label", { class: "field-label", text: "model" }), modelIn]),
+      el("div", { class: "field" }, [el("label", { class: "field-label", text: t("providerLabel") }), provIn]),
+      el("div", { class: "field" }, [el("label", { class: "field-label", text: t("modelLabel") }), modelIn]),
     ]),
     el("div", { class: "form-row" }, [
       el("button", {
@@ -523,21 +696,61 @@ async function openBotConfigDrawer() {
     ]),
     el("div", { class: "field" }, [el("label", { class: "field-label", text: "SOUL.md" }), soulIn]),
   ], [
-    el("button", { class: "btn btn-sm", type: "button", text: bot.paused ? t("resume") : t("pause"), onClick: async () => { try { await api("POST", "/api/ui/bots/config", { action: bot.paused ? "resume" : "pause", bot_slug: bot.slug }); await reloadState(); closeInspector(); } catch (e) { showToast(e.message, "deny"); } } }),
-    el("button", { class: "btn btn-sm btn-primary", type: "button", text: t("save"), onClick: async () => { try { await api("POST", "/api/ui/bots/config", { action: "edit", bot_slug: bot.slug, access_mode: amSel.value, soul: soulIn.value }); showToast(t("saveOk"), "verified"); await reloadState(); closeInspector(); } catch (e) { showToast(e.message, "deny"); } } }),
+    el("button", {
+      class: "btn btn-sm",
+      type: "button",
+      text: bot.paused ? t("resume") : t("pause"),
+      onClick: async () => {
+        try {
+          await api("POST", "/api/ui/bots/config", { action: bot.paused ? "resume" : "pause", bot_slug: bot.slug });
+          await reloadState();
+          closeInspector();
+        } catch (e) { showToast(e.message, "deny"); }
+      },
+    }),
+    el("button", {
+      class: "btn btn-sm btn-primary",
+      type: "button",
+      text: t("save"),
+      onClick: async () => {
+        try {
+          const payload = { action: "edit", bot_slug: bot.slug, access_mode: amSel.value };
+          // M-3: send soul ONLY when user actually edited the textarea so redacted previews never clobber SOUL.md!
+          if (soulDirty) payload.soul = soulIn.value;
+          await api("POST", "/api/ui/bots/config", payload);
+          showToast(t("saveOk"), "verified");
+          await reloadState();
+          closeInspector();
+        } catch (e) { showToast(e.message, "deny"); }
+      },
+    }),
   ]);
 }
 
-function openCreateBotDrawer() {
+async function openCreateBotDrawer() {
+  openInspector(t("studioCreateBot"), [createLoadingCard(t("loading"))]);
+  let templates = FALLBACK_TEMPLATES;
+  try {
+    const cfg = await api("GET", "/api/ui/bots/config");
+    if (Array.isArray(cfg.templates) && cfg.templates.length > 0) {
+      templates = cfg.templates.map((tp) =>
+        Array.isArray(tp) ? tp : [tp.id || tp.slug || tp, tp.label || tp.name || tp.id || tp]
+      );
+    }
+  } catch {}
   const nameIn = el("input", { class: "input", placeholder: "Architect" });
   const wsIn = el("input", { class: "input mono", placeholder: "/abs/workspace" });
-  const tplSel = el("select", { class: "select" }, ["secretary", "coding-reviewer", "release-ops", "research-analyst", "security-auditor"].map((x) => el("option", { value: x, text: x })));
-  const importPathIn = el("input", { class: "input mono", placeholder: "/abs/path/to/legacy-bots" });
+  const amSel = el("select", { class: "select" }, ["readonly", "worktree-write", "full"].map((m) => el("option", { value: m, text: m })));
+  const tplSel = el("select", { class: "select" }, templates.map(([id, label]) => el("option", { value: id, text: `${id} — ${label}` })));
+  const importPathIn = el("input", { class: "input mono", placeholder: t("studioImportPlaceholder") });
   const importDryChk = el("input", { type: "checkbox", checked: true });
   openInspector(t("studioCreateBot"), [
-    el("div", { class: "field" }, [el("label", { class: "field-label", text: "Name" }), nameIn]),
-    el("div", { class: "field" }, [el("label", { class: "field-label", text: "Workspace" }), wsIn]),
-    el("div", { class: "field" }, [el("label", { class: "field-label", text: "Template" }), tplSel]),
+    el("div", { class: "field" }, [el("label", { class: "field-label", text: t("nameLabel") }), nameIn]),
+    el("div", { class: "field" }, [el("label", { class: "field-label", text: t("workspaceLabel") }), wsIn]),
+    el("div", { class: "form-grid" }, [
+      el("div", { class: "field" }, [el("label", { class: "field-label", text: t("templateLabel") }), tplSel]),
+      el("div", { class: "field" }, [el("label", { class: "field-label", text: t("accessModeLabel") }), amSel]),
+    ]),
     el("hr", { class: "menu-divider" }),
     el("div", { class: "field" }, [el("label", { class: "field-label", text: t("studioImportBot") }), importPathIn]),
     el("div", { class: "section-bar" }, [
@@ -565,7 +778,13 @@ function openCreateBotDrawer() {
     text: t("create"),
     onClick: async () => {
       try {
-        await api("POST", "/api/ui/bots/config", { action: "create", name: nameIn.value, workspace: wsIn.value, template_id: tplSel.value });
+        await api("POST", "/api/ui/bots/config", {
+          action: "create",
+          name: nameIn.value,
+          workspace: wsIn.value,
+          template_id: tplSel.value,
+          access_mode: amSel.value,
+        });
         showToast(t("saveOk"), "verified");
         await reloadState();
         closeInspector();
@@ -575,6 +794,8 @@ function openCreateBotDrawer() {
 }
 
 function openPalette() {
+  const authDlg = document.getElementById("auth-dialog");
+  if (authDlg && authDlg.open) return;
   const d = document.getElementById("palette-dialog");
   const input = document.getElementById("palette-input");
   const list = document.getElementById("palette-list");
@@ -595,6 +816,7 @@ function openPalette() {
     entries.push({ label: `> ${t("themePaper")} ↔ ${t("themeFoundry")}`, kbd: "T", run: () => applyTheme(state.theme === "light-paper" ? "brown-foundry" : "light-paper") });
     entries.push({ label: `> EN ↔ KO`, kbd: "L", run: () => toggleLang() });
     entries.push({ label: `> ${t("rattleModalTitle")}`, kbd: "", run: () => openRattleModal() });
+    entries.push({ label: `> ${t("logoutBtn")}`, kbd: "", run: () => performLogout(false) });
     return query ? entries.filter((e) => e.label.toLowerCase().includes(query)) : entries.slice(0, 14);
   };
   const renderList = () => {
@@ -647,6 +869,13 @@ function setSubView(subId) {
 }
 
 async function refreshView() {
+  const seq = ++renderSeq;
+  if (state.viewAbort) {
+    try { state.viewAbort.abort(); } catch {}
+  }
+  const controller = new AbortController();
+  state.viewAbort = controller;
+
   const dom = DOMAINS.find((d) => d.id === state.domain) || DOMAINS[0];
   const subPair = dom.subs.find((p) => p[0] === state.subView) || dom.subs[0];
   const titleEl = document.getElementById("canvas-title");
@@ -656,9 +885,13 @@ async function refreshView() {
   const root = document.getElementById("view-root");
   if (!root) return;
   clearEl(root);
+  root.appendChild(createLoadingCard(t("loading")));
+
+  const stage = document.createDocumentFragment();
+  const viewApi = (method, path, body) => api(method, path, body, method === "GET" ? { signal: controller.signal } : {});
   const ctx = {
     state,
-    api,
+    api: viewApi,
     reloadState,
     refreshView,
     setSubView,
@@ -674,21 +907,45 @@ async function refreshView() {
     openCreateBotDrawer,
     updateHeaderBadges,
     showAuthModal,
+    performLogout,
+    isStale: () => seq !== renderSeq,
   };
   try {
-    if (state.domain === "approvals") await renderApprovalsDomain(root, ctx);
-    else if (state.domain === "studio") await renderStudioDomain(root, ctx);
-    else if (state.domain === "orchestrator") await renderOrchestratorDomain(root, ctx);
-    else if (state.domain === "automations") await renderAutomationsDomain(root, ctx);
-    else if (state.domain === "knowledge") await renderKnowledgeDomain(root, ctx);
-    else if (state.domain === "providers") await renderProvidersDomain(root, ctx);
-    else if (state.domain === "connectors") await renderConnectorsDomain(root, ctx);
-    else if (state.domain === "governance") await renderGovernanceDomain(root, ctx);
+    if (state.domain === "approvals") await renderApprovalsDomain(stage, ctx);
+    else if (state.domain === "studio") await renderStudioDomain(stage, ctx);
+    else if (state.domain === "orchestrator") await renderOrchestratorDomain(stage, ctx);
+    else if (state.domain === "automations") await renderAutomationsDomain(stage, ctx);
+    else if (state.domain === "knowledge") await renderKnowledgeDomain(stage, ctx);
+    else if (state.domain === "providers") await renderProvidersDomain(stage, ctx);
+    else if (state.domain === "connectors") await renderConnectorsDomain(stage, ctx);
+    else if (state.domain === "governance") await renderGovernanceDomain(stage, ctx);
+    if (seq !== renderSeq) return;
+    clearEl(root);
+    root.appendChild(stage);
   } catch (err) {
-    root.appendChild(el("div", { class: "alert-banner", dataset: { tone: "deny" }, text: `${t("actionFailed")}: ${err.message}` }));
+    if (seq !== renderSeq || (err && err.aborted)) return;
+    clearEl(root);
+    root.appendChild(createErrorBanner(err.message, () => refreshView()));
   } finally {
-    updateStatusBar();
+    if (seq === renderSeq) updateStatusBar();
   }
+}
+
+function scheduleLiveRefresh(targetDomains, reloadGlobal = false) {
+  if (state.liveRefreshTimer) clearTimeout(state.liveRefreshTimer);
+  state.liveRefreshTimer = setTimeout(async () => {
+    state.liveRefreshTimer = null;
+    if (reloadGlobal) {
+      await reloadState().catch(() => {});
+    }
+    if (targetDomains && !targetDomains.includes(state.domain)) return;
+    const active = document.activeElement;
+    const root = document.getElementById("view-root");
+    if (active && root && root.contains(active) && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)) {
+      return;
+    }
+    refreshView();
+  }, 300);
 }
 
 function connectSse() {
@@ -699,21 +956,29 @@ function connectSse() {
   updateStatusBar();
   src.onopen = () => { state.sseState = "open"; updateStatusBar(); };
   src.onerror = () => { state.sseState = "error"; updateStatusBar(); };
-  const refreshEvents = [
-    "task_update", "needs_confirm", "bot_update", "item_updated", "worker_updated",
-    "automation_fired", "mail_received", "approval_updated", "connector_updated",
-    "webhook_event", "suggestion_created", "memory_updated", "room_updated",
-  ];
-  for (const ev of refreshEvents) {
-    src.addEventListener(ev, () => {
-      if (ev === "needs_confirm" || ev === "approval_updated") reloadState().catch(() => {});
-    });
+  const eventMap = {
+    task_update: { domains: ["studio", "orchestrator"], global: true },
+    needs_confirm: { domains: ["approvals", "orchestrator"], global: true },
+    bot_update: { domains: ["approvals", "studio", "orchestrator", "knowledge", "providers"], global: true },
+    item_updated: { domains: ["approvals"], global: false },
+    worker_updated: { domains: ["orchestrator"], global: false },
+    automation_fired: { domains: ["automations", "approvals"], global: false },
+    mail_received: { domains: ["orchestrator"], global: false },
+    approval_updated: { domains: ["approvals"], global: true },
+    connector_updated: { domains: ["connectors"], global: false },
+    webhook_event: { domains: ["connectors"], global: false },
+    suggestion_created: { domains: ["automations"], global: false },
+    memory_updated: { domains: ["knowledge"], global: false },
+    room_updated: { domains: ["studio"], global: false },
+  };
+  for (const [ev, cfg] of Object.entries(eventMap)) {
+    src.addEventListener(ev, () => scheduleLiveRefresh(cfg.domains, cfg.global));
   }
   src.addEventListener("evolve_update", (e) => {
     try {
       const payload = JSON.parse(e.data || "{}");
       if (payload.bot && payload.bot !== state.selectedBot) return;
-      if (state.domain === "knowledge" || state.domain === "providers") refreshView();
+      scheduleLiveRefresh(["knowledge", "providers", "governance"], false);
     } catch {}
   });
 }
@@ -730,6 +995,7 @@ function bindEvents() {
   on("mobile-theme-btn", "click", () => applyTheme(state.theme === "light-paper" ? "brown-foundry" : "light-paper"));
   on("util-lang-btn", "click", () => toggleLang());
   on("mobile-lang-btn", "click", () => toggleLang());
+  on("util-logout-btn", "click", () => performLogout(false));
   on("header-approvals-pill", "click", () => { state.domain = "approvals"; setSubView("queue"); });
   on("status-rattle-btn", "click", () => openRattleModal());
   on("mobile-telemetry-btn", "click", () => openRattleModal());
@@ -765,6 +1031,27 @@ function bindEvents() {
   on("rattle-close-btn", "click", () => document.getElementById("rattle-dialog").close());
   on("rattle-done-btn", "click", () => document.getElementById("rattle-dialog").close());
   on("visual-expand-close-btn", "click", () => document.getElementById("visual-expand-dialog").close());
+
+  // L-1: Clear sensitive secrets from the DOM whenever reveal/vault dialogs close (Esc, Cancel, Submit)
+  on("reveal-dialog", "close", () => {
+    const body = document.getElementById("reveal-modal-body");
+    if (body) clearEl(body);
+    const copyBtn = document.getElementById("reveal-copy-btn");
+    if (copyBtn) copyBtn.onclick = null;
+  });
+  on("vault-dialog", "close", () => {
+    const sec = document.getElementById("vault-secret");
+    if (sec) { sec.value = ""; sec.type = "password"; }
+    const res = document.getElementById("vault-result");
+    if (res) res.hidden = true;
+    const errEl = document.getElementById("vault-error");
+    if (errEl) errEl.hidden = true;
+  });
+
+  // L-2: Prevent Esc from dismissing the auth dialog while logged out
+  on("auth-dialog", "cancel", (e) => {
+    e.preventDefault();
+  });
 
   const peek = document.getElementById("vault-peek-btn");
   const secIn = document.getElementById("vault-secret");
@@ -811,6 +1098,9 @@ function bindEvents() {
     e.preventDefault();
     const btn = document.getElementById("vault-submit-btn");
     const resEl = document.getElementById("vault-result");
+    const errEl = document.getElementById("vault-error");
+    if (resEl) resEl.hidden = true;
+    if (errEl) errEl.hidden = true;
     btn.disabled = true;
     try {
       const data = await api("POST", "/api/ui/credentials/capture", {
@@ -823,10 +1113,13 @@ function bindEvents() {
         relay_handle: document.getElementById("vault-relay-check").checked,
       });
       document.getElementById("vault-secret").value = "";
-      resEl.textContent = `${t("noSecretsEchoed")} (${data.handle || "vault"})`;
-      resEl.hidden = false;
+      if (resEl) {
+        resEl.textContent = `${t("noSecretsEchoed")} (${data.handle || "vault"})`;
+        resEl.hidden = false;
+      }
       showToast(t("noSecretsEchoed"), "verified");
     } catch (err) {
+      if (errEl) { errEl.textContent = err.message; errEl.hidden = false; }
       showToast(err.message, "deny");
     } finally {
       btn.disabled = false;
@@ -834,13 +1127,16 @@ function bindEvents() {
   });
 
   document.addEventListener("keydown", (e) => {
+    const anyDialogOpen = Boolean(document.querySelector("dialog[open]"));
     const tag = (e.target && e.target.tagName) || "";
     const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(tag) || (e.target && e.target.isContentEditable);
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
-      openPalette();
+      if (!anyDialogOpen) openPalette();
       return;
     }
+    // L-2: Suppress global shortcuts and Escape-closing-inspector whenever any <dialog> is open
+    if (anyDialogOpen) return;
     if (e.key === "Escape") {
       closeInspector();
       const shell = document.getElementById("ade-shell");

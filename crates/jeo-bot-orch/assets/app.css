@@ -1592,17 +1592,24 @@ kbd.kbd {
   margin: 3px 4px;
 }
 
-/* Toasts */
+/* Toasts (Top-Layer manual popover so errors remain visible above <dialog> backdrops) */
 .toast-container {
   position: fixed;
-  right: 14px;
-  bottom: 38px;
+  inset: auto 14px 38px auto;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  overflow: visible;
   display: flex;
   flex-direction: column;
   gap: 6px;
   z-index: var(--z-toast);
   pointer-events: none;
   max-width: min(360px, calc(100vw - 28px));
+}
+.toast-container:not(:popover-open) {
+  display: none;
 }
 .toast {
   pointer-events: auto;
@@ -1617,6 +1624,58 @@ kbd.kbd {
 }
 .toast[data-tone="verified"] { border-left-color: var(--state-verified); }
 .toast[data-tone="deny"] { border-left-color: var(--state-deny); }
+
+.modal-inline-err {
+  margin: 0 14px 8px;
+}
+
+.loading-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+.loading-bar {
+  width: 64px;
+  height: 3px;
+  background: var(--border-strong);
+  position: relative;
+  overflow: hidden;
+  border-radius: 1px;
+}
+.loading-bar::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 40%;
+  background: var(--accent-rust);
+  animation: ade-slide 1s linear infinite;
+}
+@keyframes ade-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(260%); }
+}
+
+.ade-table tr[tabindex="0"] {
+  cursor: pointer;
+}
+.ade-table tr[tabindex="0"]:focus-visible,
+.goal-card[tabindex="0"]:focus-visible {
+  outline: 2px solid var(--accent-rust);
+  outline-offset: -2px;
+}
+.form-row-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
 
 /* Medium Breakpoint (768px - 1279px): Overlay Context Rail & Inspector */
 @media (max-width: 1279px) {
@@ -1761,7 +1820,7 @@ kbd.kbd {
   .kpi-cell:nth-child(even) { border-right: none; }
   .kpi-cell { padding: 7px 10px; }
   .kv-list { grid-template-columns: minmax(0, 1fr); }
-  .toast-container { bottom: 60px; right: 10px; left: 10px; max-width: none; }
+  .toast-container { inset: auto 10px 60px 10px; max-width: none; }
   /* Responsive stacked cards inside data tables on narrow mobile */
   .ade-table, .ade-table tbody, .ade-table tr, .ade-table td {
     display: block;

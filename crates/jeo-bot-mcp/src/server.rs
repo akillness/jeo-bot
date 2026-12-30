@@ -35,6 +35,32 @@ pub struct McpServerOptions {
     pub allow_writes: bool,
 }
 
+/// Canonical path to `<JEO_BOT_HOME>/mcp-server.json` shared by Web UI and `jeo-bot mcp serve`.
+pub fn mcp_server_config_path(home: &BotHome) -> std::path::PathBuf {
+    home.root.join("mcp-server.json")
+}
+
+/// Loads `allow_writes` from `<JEO_BOT_HOME>/mcp-server.json` (fail-closed `false` when missing,
+/// symlinked, unreadable, corrupt, or non-boolean).
+pub fn load_mcp_server_allow_writes(home: &BotHome) -> bool {
+    let path = mcp_server_config_path(home);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    v.get("allow_writes")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// Exported canonical list of MCP server tool definitions for the Web UI (`GET /api/ui/mcp/server`).
 pub fn mcp_server_tool_definitions() -> Value {
     tool_definitions()
@@ -1317,6 +1343,44 @@ mod tests {
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0]["id"], json!(10));
         assert_eq!(arr[1]["id"], json!(11));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_mcp_server_allow_writes_fails_closed_and_reads_config() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-mcp-cfg-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(base.clone());
+        home.init().unwrap();
+        let cfg = mcp_server_config_path(&home);
+
+        // Missing -> false
+        assert!(!load_mcp_server_allow_writes(&home));
+        // Corrupt -> false
+        std::fs::write(&cfg, "{bad json").unwrap();
+        assert!(!load_mcp_server_allow_writes(&home));
+        // Non-boolean -> false
+        std::fs::write(&cfg, r#"{"allow_writes":"true"}"#).unwrap();
+        assert!(!load_mcp_server_allow_writes(&home));
+        // Explicit false -> false
+        std::fs::write(&cfg, r#"{"allow_writes":false}"#).unwrap();
+        assert!(!load_mcp_server_allow_writes(&home));
+        // Explicit true -> true
+        std::fs::write(&cfg, r#"{"allow_writes":true}"#).unwrap();
+        assert!(load_mcp_server_allow_writes(&home));
+
+        // Symlink -> fail closed false
+        #[cfg(unix)]
+        {
+            let target = base.join("other.json");
+            std::fs::write(&target, r#"{"allow_writes":true}"#).unwrap();
+            std::fs::remove_file(&cfg).unwrap();
+            std::os::unix::fs::symlink(&target, &cfg).unwrap();
+            assert!(!load_mcp_server_allow_writes(&home));
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -1016,7 +1016,8 @@ fn collect_existing_chrome_temp_entries(darwin_t: &Path) -> Vec<PathBuf> {
     out
 }
 
-const SECRET_DIR_SCAN_MAX_ENTRIES: usize = 256;
+const SECRET_DIR_SCAN_MAX_SYMLINKS: usize = 256;
+const SECRET_DIR_SCAN_MAX_ENTRIES: usize = 4096;
 const SECRET_DIR_SCAN_MAX_DEPTH: usize = 4;
 const JEO_HOME_DYNAMIC_SECRET_CAP: usize = 256;
 
@@ -1146,7 +1147,8 @@ fn walk_secret_dir_symlink_targets(
     root_usual: &Path,
     dir: &Path,
     depth: usize,
-    budget: &mut usize,
+    entry_budget: &mut usize,
+    symlink_budget: &mut usize,
     visited: &mut BTreeSet<DirVisitKey>,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), SandboxError> {
@@ -1154,19 +1156,27 @@ fn walk_secret_dir_symlink_targets(
         return Ok(());
     };
     for ent in entries.flatten() {
-        if *budget == 0 {
+        if *entry_budget == 0 {
             return Err(SandboxError::InvalidConfig(format!(
-                "secret directory '{}' exceeds sandbox symlink-traversal cap ({} entries); clean up or relocate entries before running sandboxed",
+                "secret directory '{}' exceeds sandbox entry-scan cap ({} entries); clean up or relocate entries before running sandboxed",
                 root_usual.display(),
                 SECRET_DIR_SCAN_MAX_ENTRIES
             )));
         }
-        *budget -= 1;
+        *entry_budget -= 1;
         let path = ent.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
         if meta.file_type().is_symlink() {
+            if *symlink_budget == 0 {
+                return Err(SandboxError::InvalidConfig(format!(
+                    "secret directory '{}' exceeds sandbox symlink-traversal cap ({} symlinks); flatten or relocate symlinks before running sandboxed",
+                    root_usual.display(),
+                    SECRET_DIR_SCAN_MAX_SYMLINKS
+                )));
+            }
+            *symlink_budget -= 1;
             if let Ok(target) = fs::canonicalize(&path) {
                 let is_dir = fs::metadata(&target).is_ok_and(|m| m.is_dir());
                 out.push(target.clone());
@@ -1187,7 +1197,8 @@ fn walk_secret_dir_symlink_targets(
                             root_usual,
                             &target,
                             depth + 1,
-                            budget,
+                            entry_budget,
+                            symlink_budget,
                             visited,
                             out,
                         )?;
@@ -1214,7 +1225,8 @@ fn walk_secret_dir_symlink_targets(
                     root_usual,
                     &path,
                     depth + 1,
-                    budget,
+                    entry_budget,
+                    symlink_budget,
                     visited,
                     out,
                 )?;
@@ -1226,7 +1238,8 @@ fn walk_secret_dir_symlink_targets(
 
 fn collect_secret_dir_targets(usual: &Path) -> Result<Vec<PathBuf>, SandboxError> {
     let mut targets = Vec::new();
-    let mut budget = SECRET_DIR_SCAN_MAX_ENTRIES;
+    let mut entry_budget = SECRET_DIR_SCAN_MAX_ENTRIES;
+    let mut symlink_budget = SECRET_DIR_SCAN_MAX_SYMLINKS;
     let mut visited = BTreeSet::new();
     if let Some(key) = dir_visit_key(usual) {
         visited.insert(key);
@@ -1237,7 +1250,8 @@ fn collect_secret_dir_targets(usual: &Path) -> Result<Vec<PathBuf>, SandboxError
             usual,
             &start_dir,
             0,
-            &mut budget,
+            &mut entry_budget,
+            &mut symlink_budget,
             &mut visited,
             &mut targets,
         )?;
@@ -2703,9 +2717,18 @@ mod tests {
         ));
         let _ = fs::remove_file(&aws);
 
-        // 4. >256 entries in ~/.ssh MUST fail closed with InvalidConfig
-        for i in 0..270 {
+        // 4. L-6: 300 ordinary files in ~/.ssh MUST succeed (only symlinks count toward the 256 symlink cap)
+        for i in 0..300 {
             fs::write(ssh.join(format!("k-{i:03}")), "x").unwrap();
+        }
+        assert!(render_seatbelt_profile(&spec).is_ok());
+        assert!(build_bwrap_args(&spec).is_ok());
+
+        // 5. >256 symlinks in ~/.ssh MUST fail closed with InvalidConfig
+        let sym_target = dotfiles.join("dummy_key");
+        fs::write(&sym_target, "x").unwrap();
+        for i in 0..260 {
+            std::os::unix::fs::symlink(&sym_target, ssh.join(format!("s-{i:03}"))).unwrap();
         }
         assert!(matches!(
             render_seatbelt_profile(&spec),

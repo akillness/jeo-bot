@@ -154,7 +154,7 @@
     </defs>
   </svg>
 
-  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
+  <div id="toast-container" class="toast-container" popover="manual" aria-live="polite" aria-atomic="false"></div>
 
   <!-- 5-Zone Responsive Foundry ADE Shell -->
   <div id="ade-shell" data-rail="open" data-inspector="closed">
@@ -198,6 +198,9 @@
         </button>
         <button id="util-lang-btn" class="rail-btn" type="button" data-tip="Language: EN / KO (L)" data-tip-pos="right" aria-label="Toggle language">
           <svg class="ico"><use href="#ico-lang"></use></svg>
+        </button>
+        <button id="util-logout-btn" class="rail-btn" type="button" data-tip="Logout Session" data-tip-pos="right" aria-label="Logout Session">
+          <svg class="ico"><use href="#ico-exited"></use></svg>
         </button>
       </div>
     </aside>
@@ -302,13 +305,6 @@
     <nav id="mobile-dock" class="mobile-dock" aria-label="Mobile navigation"></nav>
   </div>
 
-  <!-- Hidden semantic parity markers for static invariants (kept inside real ADE structure) -->
-  <div id="ade-semantic-anchors" hidden>
-    <div id="tab-evolve"></div>
-    <div id="agents-router-section"></div>
-    <div id="coding-workspace-bar"></div>
-  </div>
-
   <!-- Native <dialog> Modals -->
   <dialog id="auth-dialog" class="ade-modal" aria-labelledby="auth-title">
     <div class="modal-head">
@@ -340,6 +336,7 @@
       </button>
     </div>
     <div id="approval-modal-body" class="modal-body"></div>
+    <div id="approval-error" class="alert-banner modal-inline-err" data-tone="deny" role="alert" hidden></div>
     <div id="approval-modal-foot" class="modal-foot"></div>
   </dialog>
 
@@ -394,6 +391,7 @@
           <span id="vault-relay-label" class="field-hint">Issue opaque jeo_relay_ handle</span>
         </label>
         <div id="vault-result" class="alert-banner" data-tone="verified" hidden></div>
+        <div id="vault-error" class="alert-banner" data-tone="deny" role="alert" hidden></div>
       </div>
       <div class="modal-foot">
         <button id="vault-cancel-btn" class="btn" type="button">Cancel</button>
@@ -410,6 +408,7 @@
       </button>
     </div>
     <div id="confirm-modal-body" class="modal-body"></div>
+    <div id="confirm-error" class="alert-banner modal-inline-err" data-tone="deny" role="alert" hidden></div>
     <div class="modal-foot">
       <button id="confirm-cancel-btn" class="btn" type="button">Cancel</button>
       <button id="confirm-ok-btn" class="btn btn-danger" type="button">Confirm</button>
