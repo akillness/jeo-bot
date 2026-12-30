@@ -1866,7 +1866,7 @@ mod tests {
             assert!(!home.router_config_path().exists());
         }
 
-        // M3: sync openai -> unset openai (0-route router.json) -> unsynced gemini vault key still works in Auto!
+        // M3: sync openai -> unset openai (0-route router.json) -> another, unsynced vault key still works in Auto!
         orch.provider_set(ProviderSetParams {
             provider: "openai".into(),
             model: Some("gpt-4.1-mini".into()),
@@ -1895,34 +1895,43 @@ mod tests {
             })
             .unwrap();
         assert_eq!(resp.provider, jeo_bot_ai::ProviderKind::Mock);
-        // Live check with zero routes + gemini stored key must NOT fail with "no logged-in agents or available routes"
-        // (it should resolve to gemini and attempt HTTP rather than returning router empty-route error).
+        // Live check with zero routes + a stored key must NOT fail with "no logged-in agents or available routes":
+        // it resolves to that provider and calls it. A mock on this machine stands in for the real host.
         orch.provider_set(ProviderSetParams {
-            provider: "gemini".into(),
-            model: Some("gemini-2.5-flash".into()),
+            provider: "anthropic".into(),
+            model: Some("claude-haiku-4-5".into()),
             auth_source: Some(ApiAuthSource::StoredKey),
-            api_key: Some("AIzaSySYNTHETICGEMINIKEY123456".into()),
+            api_key: Some("sk-ant-SYNTHETICKEY123456".into()),
             api_key_env: None,
             base_url: None,
             enabled: Some(true),
             sync_router: false,
         })
         .unwrap();
-        let live_err = orch
+        let answer = r#"{"content":[{"type":"text","text":"from the mock"}]}"#;
+        let (url, seen, server) =
+            crate::channels::tests::spawn_mock_server(vec![(200, vec![], answer.into())]);
+        let mut live = BotOrchestrator::new(home.clone());
+        live.ai = jeo_bot_ai::AiRouter::new()
+            .with_home(home.clone())
+            .with_test_loopback(true)
+            .with_test_env([("ANTHROPIC_BASE_URL".to_string(), url)].into());
+        let resp = live
             .complete_chat(&ChatRequest {
                 bot_slug: "sec".into(),
                 user_prompt: "ping".into(),
                 dry_run: false,
-                timeout_secs: Some(1),
+                timeout_secs: Some(10),
                 ..Default::default()
             })
-            .unwrap_err()
-            .to_string();
-        assert!(
-            !live_err.contains("no logged-in agents or available routes"),
-            "0-route router.json blocked Auto fallback: {live_err}"
+            .unwrap();
+        assert_eq!(
+            (resp.provider, resp.text.as_str()),
+            (jeo_bot_ai::ProviderKind::Anthropic, "from the mock")
         );
-        orch.provider_unset("gemini", false).unwrap();
+        server.join().unwrap();
+        assert_eq!(seen.lock().unwrap()[0].target, "/v1/messages");
+        orch.provider_unset("anthropic", false).unwrap();
 
         // M4: coding-role bot rejects provider_select with non-CLI API provider.
         orch.provider_set(ProviderSetParams {
