@@ -34,7 +34,7 @@ The wizard performs safe boolean-only local detection (`claude auth status`, pre
 
 1. Initializing `$JEO_BOT_HOME` (`~/.jeo-bot`).
 2. Selecting routing strategy (`task_auto`, `priority`, `cost`, `local_first`) and primary/fallback providers.
-3. Choosing the bot to talk to. It suggests the host of your team, else `secretary`. A new name creates a readonly bot that uses the router, and asks for its project folder. `none` skips this step.
+3. Choosing the bot to talk to. It suggests the host of your team, else `secretary`. A new name creates a readonly bot that uses the router, and asks for its project folder. If a name or a folder cannot be used, the wizard says why and asks again. `none` skips this step.
 4. Optionally binding a Discord or Slack channel using env-var names only.
 5. Writing atomic `0600` `$JEO_BOT_HOME/router.json` and printing the next steps, with the exports for `jbs serve`. This file is written last, so after a failed step you can simply run `jbs setup` again.
 
@@ -108,7 +108,7 @@ All `--json` outputs include non-secret `router_trace` (`selected_provider`, `se
 
 > **Scope & streaming note**: This is a **text-only OpenAI/Anthropic chat proxy**. Non-empty `tools`, `functions`, `tool_choice` / `function_call` (other than `"none"`), `tool` / `function` message roles, and non-text content blocks (`image`, `image_url`, `document`, `tool_use`, `tool_result`, etc.) fail closed with HTTP `400` (`unsupported_feature` / `invalid_request_error`). Multi-turn conversation history is forwarded across HTTP providers and serialized with escaped role fences for `claude-cli`. Setting `stream: true` emits valid **buffered SSE** (a single text delta after the upstream turn completes, not token-by-token streaming or keep-alive heartbeats). Concurrent LLM completion requests (`POST /v1/chat/completions`, `POST /v1/messages`) are capped at `16` slots out of `32` `MAX_CONNS` (returning `503` with a slot-released `1 s` bounded drain when full) so slow completions never starve `GET /v1/models`, `GET /v1/router/status`, `/healthz`, or signed Discord/Slack webhooks.
 
-If no AI is connected, the proxy answers `503` and says so (`no_provider_configured` in `/v1/chat/completions`). It never makes up an answer.
+If no AI is connected, the proxy answers `503` and says so (`no_provider_configured` in `/v1/chat/completions`). If an AI is connected but `router.json` does not use it, the code is `provider_not_routed` and the message names the command that changes this. The proxy never makes up an answer. Without a `router.json`, `bot:<slug>` uses any AI that is connected, the same as `jbs ask`.
 
 Start the loopback proxy:
 

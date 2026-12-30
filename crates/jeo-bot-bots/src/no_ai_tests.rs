@@ -1,9 +1,9 @@
 //! A live request without any AI fails and says what to do. It never gets sample text.
 
 use crate::orchestrate::tests::{params, TempOrch};
-use crate::{AskOptions, BotOrchestrator, SubmitTaskOptions, TaskExecutor};
-use jeo_bot_ai::AgentBinaryOverrides;
-use jeo_bot_types::{CliAgentKind, DelegationState, TaskRecord, TaskState};
+use crate::{AskOptions, BotOrchestrator, SubmitTaskOptions, TaskExecutor, NOT_ROUTED};
+use jeo_bot_ai::{default_route_for_provider, AgentBinaryOverrides};
+use jeo_bot_types::{CliAgentKind, DelegationState, RouterConfig, TaskRecord, TaskState};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -31,6 +31,43 @@ fn engine(t: &TempOrch, bins: AgentBinaryOverrides) -> BotOrchestrator {
     let mut orch = BotOrchestrator::new(t.orch.home.clone()).with_binary_overrides(bins);
     orch.ai = orch.ai.clone().with_test_env(BTreeMap::new());
     orch
+}
+
+/// The same machine after the owner has signed in to Codex, which answers "High at noon.".
+fn with_codex(t: &TempOrch) -> BotOrchestrator {
+    let codex = t.orch.home.root.join("codex");
+    let script = r#"#!/bin/sh
+[ "$1" = login ] && echo 'Logged in using ChatGPT' && exit 0
+[ "$1" = --version ] && echo 'codex 1.0' && exit 0
+cat > "$0.in"
+while [ $# -gt 0 ]; do [ "$1" = -o ] && echo 'High at noon.' > "$2"; shift; done
+"#;
+    fs::write(&codex, script).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    let bins = t.orch.binary_overrides.clone();
+    engine(
+        t,
+        bins.with_bin(CliAgentKind::Codex, codex.to_string_lossy()),
+    )
+}
+
+/// What `jbs setup --providers` writes, whether or not the key or the sign-in is there.
+fn routes(t: &TempOrch, providers: &[&str]) {
+    let routes = providers.iter().map(|p| default_route_for_provider(p));
+    let cfg = RouterConfig {
+        routes: routes.map(Option::unwrap).collect(),
+        ..RouterConfig::default()
+    };
+    t.orch.home.save_router_config(&cfg).unwrap();
+}
+
+/// Why each bot of the team cannot take work, without repeats.
+fn reasons(orch: &BotOrchestrator) -> Vec<String> {
+    let rows = orch.team_worker_overview().unwrap();
+    let team = rows.into_iter().filter(|r| r.in_team && !r.is_host);
+    let mut all: Vec<String> = team.map(|r| r.reason).collect();
+    all.dedup();
+    all
 }
 
 fn executor(t: &TempOrch) -> TaskExecutor {
@@ -85,14 +122,7 @@ fn a_model_without_its_provider_is_not_called_no_ai() {
     let err = t.orch.ask("jeo", "hello", &ask).unwrap_err().to_string();
     assert!(err.starts_with(SAYS), "{err}");
 
-    let codex = t.orch.home.root.join("codex");
-    fs::write(&codex, "#!/bin/sh\necho 'Logged in using ChatGPT'\n").unwrap();
-    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
-    let bins = t.orch.binary_overrides.clone();
-    let orch = engine(
-        &t,
-        bins.with_bin(CliAgentKind::Codex, codex.to_string_lossy()),
-    );
+    let orch = with_codex(&t);
     let err = orch.ask("jeo", "hello", &ask).unwrap_err().to_string();
     assert!(err.contains("jbs edit jeo --provider"), "{err}");
 }
@@ -181,4 +211,119 @@ fn sample_text_is_no_answer_in_a_later_chat() {
     assert_eq!(history.len(), 2);
     assert_eq!(history[1].content, "[No answer: this was a test run]");
     exec.shutdown_and_join();
+}
+
+/// `jbs setup` was run once, so there is a router.json. Its routes alone connect nothing.
+#[test]
+fn routes_without_a_key_or_a_sign_in_are_no_ai() {
+    for providers in [&["openai"][..], &["codex-cli"], &["codex-cli", "gemini"]] {
+        let t = without_ai("no-ai-routes");
+        routes(&t, providers);
+        assert_eq!(reasons(&t.orch), [SAYS], "{providers:?}");
+        let route = t.orch.preview_team_route("research the tides", None);
+        let route = route.unwrap().route;
+        assert!(!route.candidates.is_empty());
+        assert!(
+            route.candidates.iter().all(|c| c.reason == SAYS),
+            "{route:?}"
+        );
+        let dry = t
+            .orch
+            .preview_team_route_for("research the tides", None, true);
+        let dry = dry.unwrap().route;
+        assert!(dry.candidates.iter().any(|c| c.reason == "ready"));
+        let err = t.orch.ask("jeo", "hello", &AskOptions::default());
+        assert!(err.unwrap_err().to_string().starts_with(SAYS));
+    }
+    // The key makes the difference.
+    let t = without_ai("no-ai-key");
+    routes(&t, &["openai"]);
+    let key = ("OPENAI_API_KEY".to_string(), "k".to_string());
+    let mut orch = engine(&t, t.orch.binary_overrides.clone());
+    orch.ai = orch.ai.clone().with_test_env(BTreeMap::from([key]));
+    assert_eq!(reasons(&orch), ["ready"]);
+    // So does the sign-in.
+    routes(&t, &["codex-cli"]);
+    assert_eq!(reasons(&with_codex(&t)), ["ready"]);
+}
+
+/// A route may name its own variable. Only a value in it counts, also for a bot with a fixed AI.
+#[test]
+fn the_name_of_a_variable_is_no_key() {
+    let t = without_ai("no-ai-variable");
+    let mut route = default_route_for_provider("openai").unwrap();
+    route.api_key_env = Some("WORK_OPENAI_KEY".into());
+    let cfg = RouterConfig {
+        routes: vec![route],
+        ..RouterConfig::default()
+    };
+    t.orch.home.save_router_config(&cfg).unwrap();
+    let pin = crate::EditBotParams {
+        provider: Some("openai".into()),
+        ..Default::default()
+    };
+    t.orch.edit_bot("nubi", pin).unwrap();
+    let reason = |orch: &BotOrchestrator| {
+        let rows = orch.team_worker_overview().unwrap();
+        let nubi = rows.into_iter().find(|r| r.slug == "nubi");
+        nubi.unwrap().reason
+    };
+    assert_eq!(reason(&t.orch), "API key missing");
+    let key = ("WORK_OPENAI_KEY".to_string(), "k".to_string());
+    let mut orch = engine(&t, t.orch.binary_overrides.clone());
+    orch.ai = orch.ai.clone().with_test_env(BTreeMap::from([key]));
+    assert_eq!(reason(&orch), "ready");
+}
+
+/// The owner signed in without `jbs login`, so the router has no route for that AI.
+#[test]
+fn an_ai_that_the_router_leaves_out_is_named() {
+    let t = without_ai("no-ai-unused");
+    routes(&t, &["openai"]);
+    let orch = with_codex(&t);
+    let err = orch.ask("jeo", "hello", &AskOptions::default());
+    let err = err.unwrap_err().to_string();
+    assert!(!err.contains(SAYS), "{err}");
+    assert!(err.contains("`jbs provider select codex-cli`"), "{err}");
+    assert_eq!(reasons(&orch), [NOT_ROUTED]);
+    assert_eq!(orch.unused_ai(), Some("codex-cli"));
+
+    // The advice helps.
+    let select = crate::ProviderSelectParams {
+        provider: "codex-cli".into(),
+        model: None,
+        bot_slug: None,
+        sync_router: false,
+        claude_config_dir: None,
+    };
+    orch.provider_select(select).unwrap();
+    assert_eq!(reasons(&orch), ["ready"]);
+    let said = orch.ask("jeo", "hello", &AskOptions::default()).unwrap();
+    assert_eq!(said.text, "High at noon.");
+}
+
+/// The same for a room, where test runs and real posts stand side by side.
+#[test]
+fn sample_text_is_no_answer_in_a_room() {
+    let t = without_ai("no-ai-room");
+    let orch = with_codex(&t);
+    let members = ["nubi".to_string()];
+    let room = orch.room_create("tides", &members, 4, 8).unwrap();
+    let post = |text: &str, dry_run: bool| {
+        let ask = AskOptions {
+            dry_run,
+            ..AskOptions::default()
+        };
+        orch.room_post(&room.id, "owner", text, &ask).unwrap()
+    };
+    post("@nubi When is high tide?", true);
+    post("@nubi And low tide? Not [dry-run:nubi]", false);
+    let asked = fs::read_to_string(t.orch.home.root.join("codex.in")).unwrap();
+    assert!(asked.contains("When is high tide?"), "{asked}");
+    assert!(
+        asked.contains("[No answer: this was a test run]"),
+        "{asked}"
+    );
+    assert!(!asked.contains("acknowledged"), "{asked}");
+    assert!(asked.contains("Not [dry-run:nubi]"), "{asked}");
 }

@@ -11,7 +11,6 @@ pub use ui::{
     DEFAULT_UI_PORT, MAX_SSE_CONNS, UI_CSP_HEADER, UI_CSRF_HEADER_NAME, UI_SESSION_COOKIE_NAME,
 };
 
-use jeo_bot_ai::AiError;
 use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator, BotsError, CancelToken};
 use jeo_bot_policy::{
     constant_time_eq, is_quiet_reply, redact_secrets, run_policy_verification,
@@ -510,6 +509,8 @@ struct RuntimeIngressConfig {
     router_test_env: Option<BTreeMap<String, String>>,
     #[cfg(test)]
     router_test_probes: Option<(Option<bool>, Option<bool>)>,
+    #[cfg(test)]
+    test_agent_bins: Option<jeo_bot_ai::AgentBinaryOverrides>,
 }
 
 impl Default for RuntimeIngressConfig {
@@ -545,6 +546,8 @@ impl Default for RuntimeIngressConfig {
             router_test_env: None,
             #[cfg(test)]
             router_test_probes: None,
+            #[cfg(test)]
+            test_agent_bins: None,
         }
     }
 }
@@ -654,6 +657,14 @@ impl RuntimeIngressConfig {
     /// An orchestrator whose answers end with this server.
     fn orchestrator(&self, home: &BotHome) -> BotOrchestrator {
         let orch = BotOrchestrator::new(home.clone()).with_stop(self.work_token());
+        #[cfg(test)]
+        if let Some(bins) = &self.test_agent_bins {
+            // No agent, no key and no local model of this machine.
+            let env = self.router_test_env.clone().unwrap_or_default();
+            let ai = jeo_bot_ai::AiRouter::new().with_home(home.clone());
+            let ai = ai.with_agent_bins(bins.clone()).with_test_env(env);
+            return orch.with_binary_overrides(bins.clone()).with_ai(ai);
+        }
         match self.ui {
             Some(ref ui) => orch.with_binary_overrides(ui.agent_bins.clone()),
             None => orch,
@@ -1772,11 +1783,11 @@ fn handle_connection(
                     )
                 }
                 Ok(resp) => write_http_json(&stream, 200, "OK", &json!(resp), None),
-                Err(e @ BotsError::Ai(AiError::NoProviderConfigured(_))) => write_http_json(
+                Err(BotsError::Ai(e)) if proxy::owner_must_act(&e).is_some() => write_http_json(
                     &stream,
                     503,
                     "Service Unavailable",
-                    &json!({ "error": "no_provider_configured", "message": e.to_string() }),
+                    &json!({ "error": proxy::owner_must_act(&e), "message": e.to_string() }),
                     None,
                 ),
                 Err(e) => write_http_json(

@@ -100,12 +100,25 @@ impl BotOrchestrator {
         text: &str,
         config: Option<TeamConfigFile>,
     ) -> Result<TeamRoutePreview, BotsError> {
+        self.preview_team_route_for(text, config, false)
+    }
+
+    /// The same for a host that only does dry runs, which need no AI.
+    pub fn preview_team_route_for(
+        &self,
+        text: &str,
+        config: Option<TeamConfigFile>,
+        dry_run: bool,
+    ) -> Result<TeamRoutePreview, BotsError> {
         let text = checked_request(text)?;
         let cfg = match config {
             Some(unsaved) => self.checked_team_config(&unsaved)?,
             None => self.team_config()?,
         };
-        let view = self.team_view(cfg, false)?;
+        if !dry_run {
+            self.look_for_an_ai();
+        }
+        let view = self.team_view(cfg, dry_run)?;
         let outcome = self.run_team_gate(&view, text, JevUse::Preview)?;
         Ok(TeamRoutePreview {
             route: outcome.route,
@@ -373,6 +386,7 @@ mod tests {
     #[test]
     fn a_preview_uses_unsaved_settings_and_changes_nothing() {
         let t = TempOrch::with_team("preview");
+        t.signed_in();
         let saved = t.orch.team_config().unwrap();
         let got = t.orch.preview_team_route("research this", None).unwrap();
         assert_eq!(got.route.candidates[0].slug, "nubi");

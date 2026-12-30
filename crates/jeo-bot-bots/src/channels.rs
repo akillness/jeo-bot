@@ -207,6 +207,7 @@ pub(crate) fn is_permanent_error(err: &BotsError) -> bool {
             | AiError::NotInstalled { .. }
             | AiError::MissingApiKey(..)
             | AiError::NoProviderConfigured(..)
+            | AiError::NotRouted(_)
             | AiError::Router(_) => false,
         },
         BotsError::Channel(msg) => {
@@ -1696,7 +1697,14 @@ impl BotOrchestrator {
             return Ok(());
         }
         if bot.provider.is_none() && !has_provider_env && !router_ready {
-            return Err(BotsError::Ai(AiError::NoProviderConfigured(bot.slug)));
+            let error = AiError::NoProviderConfigured(bot.slug);
+            // The platform waits for an answer, so no login check starts here.
+            let logins = self.runtime_hub().team.recent_logins();
+            return Err(BotsError::Ai(self.or_not_routed(
+                error,
+                jeo_bot_types::RequestOrigin::Channel,
+                logins.as_deref(),
+            )));
         }
         Ok(())
     }

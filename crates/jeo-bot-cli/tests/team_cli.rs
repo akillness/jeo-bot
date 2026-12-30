@@ -24,6 +24,13 @@ impl Jbs {
         jbs
     }
 
+    /// What the owner gets who named this AI in the setup, whether or not it can answer.
+    fn set_up_for(&self, provider: &str) {
+        let args = "setup --yes --force --skip-ollama-probe --providers";
+        let args: Vec<&str> = args.split(' ').chain([provider]).collect();
+        self.ok(&args);
+    }
+
     fn db(&self) -> StateDb {
         BotHome::new(self.base.join("home")).open_db().unwrap()
     }
@@ -188,12 +195,14 @@ fn jev_modes_have_plain_names_and_aliases() {
 #[test]
 fn a_request_can_be_tried_without_running_it() {
     let jbs = Jbs::with_team("route");
+    jbs.sign_in_codex();
     jbs.ok(&["team", "jev", "off"]);
     let named = jbs.ok(&["team", "route", "@memo please have a look"]);
     assert!(named.starts_with("Memo (@memo) takes it.\nYou asked for @memo."));
     let matched = jbs.ok(&["team", "route", "Summarize the meeting notes"]);
     assert!(matched.contains("Picked @memo: matches '"), "{matched}");
     assert!(matched.contains("WORDS FIT"), "{matched}");
+    assert!(matched.contains("ready") && !matched.contains("AI: "));
     let list = jbs.ok(&[
         "team",
         "route",
@@ -493,17 +502,28 @@ fn a_run_can_be_left_to_the_running_app() {
 #[test]
 fn without_an_ai_nothing_is_made_up() {
     let jbs = Jbs::with_team("no-ai");
-    let seen = jbs.ok(&["team"]);
-    assert!(
-        seen.contains("AI:         none connected") && seen.contains("jbs login"),
-        "{seen}"
-    );
-    assert!(
-        seen.contains("no AI is connected") && !seen.contains("ready"),
-        "{seen}"
-    );
-    let rows = jbs.json(&["team", "--json"]);
-    assert_eq!(rows["workers"][0]["reason"], "no AI is connected");
+    // Never set up, set up for a key that is missing, and for an agent that is signed out.
+    for provider in [None, Some("openai"), Some("codex-cli")] {
+        if let Some(name) = provider {
+            jbs.set_up_for(name);
+        }
+        for (args, line) in [
+            (&["team"][..], "AI:         none connected"),
+            (&["team", "route", "research the tides"], "\nAI: none"),
+        ] {
+            let seen = jbs.ok(args);
+            assert!(
+                seen.contains(line) && seen.contains("jbs login"),
+                "{provider:?} {seen}"
+            );
+            assert!(
+                seen.contains("no AI is connected") && !seen.contains("ready"),
+                "{provider:?} {seen}"
+            );
+        }
+        let rows = jbs.json(&["team", "--json"]);
+        assert_eq!(rows["workers"][0]["reason"], "no AI is connected");
+    }
 
     for args in [
         &["ask", "nubi", "look up the tides"][..],
@@ -523,6 +543,33 @@ fn without_an_ai_nothing_is_made_up() {
     }
     let sample = jbs.ok(&["ask", "nubi", "look up the tides", "--dry-run"]);
     assert!(sample.contains("[dry-run:nubi]"), "{sample}");
+}
+
+#[test]
+fn an_ai_that_the_router_leaves_out_is_named() {
+    let jbs = Jbs::with_team("left-out");
+    jbs.set_up_for("openai");
+    jbs.sign_in_codex();
+    let cure = "jbs provider select codex-cli";
+    for args in [&["team"][..], &["team", "route", "research the tides"]] {
+        let seen = jbs.ok(args);
+        assert!(
+            seen.contains("AI: ") && seen.contains(cure) && !seen.contains("none connected"),
+            "{seen}"
+        );
+        assert!(!seen.contains("ready"), "{seen}");
+    }
+    let err = jbs.fails(&["ask", "nubi", "when is high tide?"]);
+    assert!(
+        err.contains(cure) && !err.contains("no AI is connected"),
+        "{err}"
+    );
+
+    jbs.ok(&["provider", "select", "codex-cli"]);
+    let said = jbs.ok(&["ask", "nubi", "when is high tide?"]);
+    assert!(said.contains("High at noon."), "{said}");
+    let seen = jbs.ok(&["team"]);
+    assert!(seen.contains("ready") && !seen.contains("AI: "), "{seen}");
 }
 
 #[test]

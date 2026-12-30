@@ -17,8 +17,8 @@ use jeo_bot_store::RECENT_ATTEMPTS_PER_WORKER;
 use jeo_bot_types::{
     parse_execution_mode, AccessMode, BotConfig, CliAgentKind, DelegationItem, DelegationRun,
     ExecutionMode, GateDecision, JevPriorityLane, JevRuntimeMode, LoginRouterSnapshot,
-    ManagedAccountsFile, RequestShape, RouteReason, TeamConfigFile, TeamWorker, WorkerState,
-    HOST_TARGET,
+    ManagedAccountsFile, RequestOrigin, RequestShape, RouteReason, TeamConfigFile, TeamWorker,
+    WorkerState, HOST_TARGET,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -30,8 +30,6 @@ pub use jeo_bot_agent::worker_router::TEAM_ROUTE_SETS;
 const SYSTEM_ACCOUNT: &str = "system";
 /// A damaged `bot.json` takes that bot out of the team, not the team out of the chat.
 const UNREADABLE_BOT: &str = "its settings cannot be read";
-/// The Team page knows this reason by its words.
-const NO_AI: &str = "no AI is connected";
 
 /// The team as the router sees it at one moment.
 pub(crate) struct TeamView {
@@ -177,6 +175,8 @@ struct ProviderCheck<'a> {
     accounts: ManagedAccountsFile,
     logins: Option<std::sync::Arc<LoginRouterSnapshot>>,
     keys: BTreeMap<&'static str, bool>,
+    /// What keeps the bots without an AI of their own from answering.
+    auto: Option<Option<&'static str>>,
 }
 
 impl<'a> ProviderCheck<'a> {
@@ -186,6 +186,7 @@ impl<'a> ProviderCheck<'a> {
             accounts: orch.home.load_accounts_file().unwrap_or_default(),
             logins: orch.runtime_hub().team.recent_logins(),
             keys: BTreeMap::new(),
+            auto: None,
         }
     }
 
@@ -195,9 +196,7 @@ impl<'a> ProviderCheck<'a> {
         match backend {
             Backend::Auto => {
                 let (orch, logins) = (self.orch, self.logins.as_deref());
-                let missing = || orch.no_ai_connected(logins) == Some(true);
-                let ready = *self.keys.entry(AUTO_LANE).or_insert_with(|| !missing());
-                (!ready).then_some(NO_AI)
+                *self.auto.get_or_insert_with(|| orch.auto_problem(logins))
             }
             Backend::Unknown => Some("unknown provider"),
             Backend::Agent(agent) => {
@@ -213,19 +212,11 @@ impl<'a> ProviderCheck<'a> {
                 (known && !status.logged_in).then_some("sign-in needed")
             }
             Backend::Api(kind) => {
-                let needs_key = matches!(
-                    kind,
-                    ProviderKind::Anthropic
-                        | ProviderKind::OpenAi
-                        | ProviderKind::Gemini
-                        | ProviderKind::OpenRouter
-                );
                 let orch = self.orch;
-                let ready = !needs_key
-                    || *self
-                        .keys
-                        .entry(kind.as_str())
-                        .or_insert_with(|| orch.may_have_api_key(kind));
+                let ready = *self
+                    .keys
+                    .entry(kind.as_str())
+                    .or_insert_with(|| orch.may_answer_with(kind));
                 (!ready).then_some("API key missing")
             }
         }
@@ -262,7 +253,11 @@ impl BotOrchestrator {
     pub(crate) fn why_nobody(&self) -> String {
         let logins = self.runtime_hub().team.recent_logins();
         match self.no_ai_connected(logins.as_deref()) {
-            Some(true) => AiError::NoProviderConfigured(String::new()).to_string(),
+            Some(true) => {
+                let error = AiError::NoProviderConfigured(String::new());
+                let origin = RequestOrigin::LocalOwner;
+                self.explain_no_ai(error, origin, None).to_string()
+            }
             _ => reason::NOBODY.to_string(),
         }
     }
@@ -343,23 +338,6 @@ impl BotOrchestrator {
             });
         }
         Ok(view)
-    }
-
-    /// `false` only when a direct call would certainly fail for lack of a key.
-    pub(crate) fn may_have_api_key(&self, kind: ProviderKind) -> bool {
-        let provider = kind.as_str();
-        match self.ai.resolve_api_provider_runtime(provider, None, None) {
-            Ok((None, _, _)) => {
-                // A route of the smart router may bring its own key.
-                let routes = self.home.load_router_config().ok().flatten();
-                routes.is_some_and(|cfg| {
-                    cfg.routes
-                        .iter()
-                        .any(|r| r.enabled && r.provider == provider && r.api_key_env.is_some())
-                })
-            }
-            _ => true,
-        }
     }
 
     /// The login or account an attempt of this worker runs on: `<agent>:<account>`, a

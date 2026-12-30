@@ -15,7 +15,7 @@ use jeo_bot_policy::{
 };
 use jeo_bot_types::{
     AgentAuthStatus, ApiAuthSource, ApiProviderStatus, CliAgentKind, CostTier, LoginRouterSnapshot,
-    ProviderRouteEntry, RouteDecision, RouterAuditRow, RouterConfig, RouterProfile,
+    ProviderRouteEntry, RequestOrigin, RouteDecision, RouterAuditRow, RouterConfig, RouterProfile,
     RoutingStrategy, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
@@ -121,43 +121,153 @@ fn env_present(name: &str) -> bool {
         .is_some_and(|v| !v.trim().is_empty())
 }
 
+/// Why a bot without an AI of its own cannot answer. The Team page knows both by their words.
+pub const NO_AI: &str = "no AI is connected";
+pub const NOT_ROUTED: &str = "the router does not use the connected AI";
+
+fn kind_of(route: &ProviderRouteEntry) -> Option<ProviderKind> {
+    ProviderKind::from_str(&route.provider).ok()
+}
+
 impl BotOrchestrator {
-    fn enabled_routes(&self) -> Vec<ProviderRouteEntry> {
-        let cfg = self.home.load_router_config().ok().flatten();
+    fn enabled_routes(&self) -> Result<Vec<ProviderRouteEntry>, BotsError> {
+        let cfg = self.home.load_router_config()?;
         let routes = cfg.map(|c| c.routes).unwrap_or_default();
-        routes.into_iter().filter(|r| r.enabled).collect()
+        Ok(routes.into_iter().filter(|r| r.enabled).collect())
+    }
+
+    /// `false` only when a call of this provider would certainly fail for lack of a key.
+    /// `key_env` is the variable that a route names.
+    pub(crate) fn may_have_api_key(&self, kind: ProviderKind, key_env: Option<&str>) -> bool {
+        let needs_key = matches!(
+            kind,
+            ProviderKind::Anthropic
+                | ProviderKind::OpenAi
+                | ProviderKind::Gemini
+                | ProviderKind::OpenRouter
+        );
+        let found = || {
+            self.ai
+                .resolve_api_provider_runtime(kind.as_str(), key_env, None)
+        };
+        !needs_key || !matches!(found(), Ok((None, _, _)))
+    }
+
+    /// The same for a bot that names this provider: a route of the smart router may bring the key.
+    pub(crate) fn may_answer_with(&self, kind: ProviderKind) -> bool {
+        let routes = self.enabled_routes().unwrap_or_default();
+        let mut routes = routes.iter().filter(|r| r.provider == kind.as_str());
+        self.may_have_api_key(kind, None)
+            || routes.any(|r| self.may_have_api_key(kind, r.api_key_env.as_deref()))
     }
 
     /// Whether a bot without a fixed AI would find none, going by the same places as
     /// `complete_chat`. `None` when only a login check could tell; this starts none.
     pub(crate) fn no_ai_connected(&self, logins: Option<&LoginRouterSnapshot>) -> Option<bool> {
-        let routes = self.enabled_routes();
         // What cannot be read counts as connected: the attempt then says what is wrong.
+        let Ok(routes) = self.enabled_routes() else {
+            return Some(false);
+        };
+        let agents: Vec<_> = routes
+            .iter()
+            .filter_map(|r| kind_of(r)?.cli_agent())
+            .collect();
         let other_than_an_agent = if routes.is_empty() {
             self.ai.has_any_ready_cloud_api_provider().unwrap_or(true)
                 || self.ai.has_configured_local_api_provider().unwrap_or(true)
         } else {
-            let kinds = routes.iter().map(|r| ProviderKind::from_str(&r.provider));
-            kinds.flatten().any(|kind| match kind {
-                ProviderKind::Anthropic
-                | ProviderKind::OpenAi
-                | ProviderKind::Gemini
-                | ProviderKind::OpenRouter => self.may_have_api_key(kind),
-                kind => kind.cli_agent().is_none(),
+            routes.iter().any(|r| {
+                kind_of(r).is_some_and(|kind| {
+                    kind.cli_agent().is_none()
+                        && self.may_have_api_key(kind, r.api_key_env.as_deref())
+                })
             })
         };
         if other_than_an_agent {
             return Some(false);
         }
-        let asked = |agent: CliAgentKind| {
-            routes.is_empty() || routes.iter().any(|r| r.provider == agent.provider_name())
-        };
-        let accounts = self.home.load_accounts_file().unwrap_or_default().accounts;
-        if accounts.iter().any(|a| a.last_logged_in && asked(a.agent)) {
-            return Some(false);
+        if !routes.is_empty() && agents.is_empty() {
+            return Some(true);
         }
+        let logins = logins?;
+        let asked = |agent: CliAgentKind| routes.is_empty() || agents.contains(&agent);
         let ready = |a: &AgentAuthStatus| a.logged_in && a.supports_chat && asked(a.agent);
-        logins.map(|snap| !snap.agents.iter().any(ready))
+        // A login check looks at the active account of an agent only.
+        let accounts = self.home.load_accounts_file().unwrap_or_default().accounts;
+        let other_account = accounts
+            .iter()
+            .any(|a| !a.active && a.last_logged_in && asked(a.agent));
+        Some(!other_account && !logins.agents.iter().any(ready))
+    }
+
+    /// What is connected although no enabled route uses it, by the name of its provider.
+    fn unused_ais(&self, logins: Option<&LoginRouterSnapshot>) -> Vec<&'static str> {
+        let used = self.enabled_routes().unwrap_or_default();
+        let agents = logins.into_iter().flat_map(|snap| &snap.agents);
+        let agents = agents
+            .filter(|a| a.logged_in && a.supports_chat)
+            .map(|a| a.agent.provider_name());
+        let api = self.ai.connected_api_providers().unwrap_or_default();
+        agents
+            .chain(api.into_iter().map(|kind| kind.as_str()))
+            .filter(|name| !used.iter().any(|r| r.provider == *name))
+            .collect()
+    }
+
+    /// The first AI that is connected but that the router does not use. Looks at the logins.
+    pub fn unused_ai(&self) -> Option<&'static str> {
+        let logins = self.auth_status(false, None);
+        self.unused_ais(Some(&logins)).into_iter().next()
+    }
+
+    /// Why a bot without a fixed AI cannot answer, in the words of the team.
+    pub(crate) fn auto_problem(
+        &self,
+        logins: Option<&LoginRouterSnapshot>,
+    ) -> Option<&'static str> {
+        (self.no_ai_connected(logins) == Some(true)).then(|| {
+            match self.unused_ais(logins).is_empty() {
+                true => NO_AI,
+                false => NOT_ROUTED,
+            }
+        })
+    }
+
+    /// The smart router knows only its own routes, so "no AI is connected" may be wrong. Then
+    /// name the AI that it leaves out.
+    pub(crate) fn or_not_routed(
+        &self,
+        error: AiError,
+        origin: RequestOrigin,
+        logins: Option<&LoginRouterSnapshot>,
+    ) -> AiError {
+        if !matches!(error, AiError::NoProviderConfigured(_)) {
+            return error;
+        }
+        let unused = self.unused_ais(logins);
+        let allowed = |name: &&&str| jeo_bot_ai::chat_provider_allowed(origin, name);
+        match (unused.iter().find(allowed), unused.first()) {
+            (Some(name), _) => AiError::NotRouted(name),
+            (None, Some(name)) => AiError::Router(format!(
+                "{name} is connected, but it runs tools, so it may not answer prompts from \
+                 {origin}; log in to claude, pi or jeo, or configure an API provider"
+            )),
+            (None, None) => error,
+        }
+    }
+
+    /// `or_not_routed` with a login check, for an answer that has just failed.
+    pub fn explain_no_ai(
+        &self,
+        error: AiError,
+        origin: RequestOrigin,
+        claude_config_dir: Option<&str>,
+    ) -> AiError {
+        if !matches!(error, AiError::NoProviderConfigured(_)) {
+            return error;
+        }
+        let logins = self.auth_status(false, claude_config_dir);
+        self.or_not_routed(error, origin, Some(&logins))
     }
 
     /// A model without its provider can end as "no AI" although one is connected.
@@ -167,7 +277,9 @@ impl BotOrchestrator {
             _ => return error.into(),
         };
         let logins = self.auth_status(false, req.claude_config_dir.as_deref());
-        if self.no_ai_connected(Some(&logins)) != Some(false) {
+        if self.no_ai_connected(Some(&logins)) != Some(false)
+            && self.unused_ais(Some(&logins)).is_empty()
+        {
             return error.into();
         }
         BotsError::InvalidArg(format!(
@@ -177,16 +289,18 @@ impl BotOrchestrator {
         ))
     }
 
-    /// Check the logins once when nothing was ever set up, because a newcomer has to hear that
-    /// no AI is connected before the first request fails. Every other home skips this wait.
-    pub(crate) fn look_for_a_first_ai(&self) {
+    /// Check the logins unless that was done a moment ago, because the owner has to hear that no
+    /// AI is connected before the first request fails. With an API key or a local model that the
+    /// bots can use, nobody waits for this.
+    pub(crate) fn look_for_an_ai(&self) {
         let known = self.runtime_hub().team.recent_logins().is_some();
-        if !known && self.enabled_routes().is_empty() && self.no_ai_connected(None).is_none() {
+        if !known && self.no_ai_connected(None) != Some(false) {
             let _ = self.auth_status(false, None);
         }
     }
 
-    pub(crate) fn complete_chat(&self, req: &ChatRequest) -> Result<ChatResponse, BotsError> {
+    /// Ask the AI that the request, the bot or the router names, else any that is connected.
+    pub fn complete_chat(&self, req: &ChatRequest) -> Result<ChatResponse, BotsError> {
         let should_use_router = if req.provider == Some(ProviderKind::Router) {
             true
         } else if req.provider.is_none() && req.model.is_none() {
@@ -235,7 +349,8 @@ impl BotOrchestrator {
             if let Some(ref advice) = router.take_last_jev_route_advice() {
                 self.record_jev_route_advice_audit(Some(&req.bot_slug), advice);
             }
-            let (resp, decision) = complete_res?;
+            let (resp, decision) = complete_res
+                .map_err(|e| self.explain_no_ai(e, req.origin, req.claude_config_dir.as_deref()))?;
             let base_ms = base_start.elapsed().as_millis() as u64;
             // M4: In Shadow mode, NEVER alter routing/thinking — only log comparison to jev_shadow_log.
             if let Some(ref jev) = shadow_jev {

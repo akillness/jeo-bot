@@ -741,6 +741,10 @@ fn failure_text(code: &str, ko: bool) -> String {
             "no AI is connected. Connect one with `jbs login`.",
             "연결된 AI가 없습니다. `jbs login`으로 연결하세요.",
         ),
+        "not_routed" => (
+            "the router does not use the connected AI. Choose it with `jbs provider select <name>`.",
+            "라우터가 연결된 AI를 쓰지 않습니다. `jbs provider select <이름>`으로 고르세요.",
+        ),
         code::RECOVERED => (
             "JeoBts was restarted before the answer came.",
             "답이 오기 전에 JeoBts가 다시 시작되었습니다.",

@@ -19,16 +19,33 @@ impl Jbs {
         let base =
             std::env::temp_dir().join(format!("jbs-test-{tag}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(base.join("project")).unwrap();
+        fs::create_dir_all(base.join("bin")).unwrap();
+        let jbs = Self { base };
         // Signed-out stand-ins, found before any provider app of this machine.
-        let bin = base.join("bin");
-        fs::create_dir_all(&bin).unwrap();
         for app in [
             "agy", "claude", "codex", "gemini", "jeo", "opencode", "pi", "orca",
         ] {
-            fs::write(bin.join(app), "#!/bin/sh\nexit 1\n").unwrap();
-            fs::set_permissions(bin.join(app), fs::Permissions::from_mode(0o755)).unwrap();
+            jbs.stand_in(app, "exit 1");
         }
-        Self { base }
+        jbs
+    }
+
+    fn stand_in(&self, app: &str, script: &str) {
+        let path = self.base.join("bin").join(app);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// From now on the owner is signed in to Codex, which answers "High at noon.".
+    #[allow(dead_code)] // not every test file needs it
+    pub fn sign_in_codex(&self) {
+        self.stand_in(
+            "codex",
+            r#"[ "$1" = login ] && echo 'Logged in using ChatGPT' && exit 0
+[ "$1" = --version ] && echo 'codex 1.0' && exit 0
+cat > /dev/null
+while [ $# -gt 0 ]; do [ "$1" = -o ] && echo 'High at noon.' > "$2"; shift; done"#,
+        );
     }
 
     pub fn command(&self, args: &[&str]) -> Command {

@@ -200,7 +200,11 @@ impl Request<'_> {
         let config = self.config_field(&obj)?;
         let got = self
             .orch
-            .preview_team_route(&self.text_field(&obj, "text")?, config)
+            .preview_team_route_for(
+                &self.text_field(&obj, "text")?,
+                config,
+                self.ui_state.dry_run,
+            )
             .map_err(map_bots_error)?;
         ok(json!({ "route": got.route, "gate": got.gate }))
     }
