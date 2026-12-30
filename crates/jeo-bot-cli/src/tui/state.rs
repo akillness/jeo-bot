@@ -1,3 +1,4 @@
+use super::render::first_line;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use jeo_bot_bots::{EvolveOverview, SkillHitlAction};
 use jeo_bot_types::{
@@ -1095,7 +1096,7 @@ impl TuiApp {
             }
             TaskActivityEvent::Event(event) => {
                 let task_id = event.task_id;
-                let msg = single_line(&event.message);
+                let msg = first_line(&event.message);
                 let entry = self.task_events.entry(task_id).or_default();
                 entry.push(event);
                 if entry.len() > MAX_EVENTS_PER_TASK {

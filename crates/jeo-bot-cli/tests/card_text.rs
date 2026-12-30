@@ -86,6 +86,50 @@ fn the_terminal_shows_a_question_as_it_is() {
     // Text that looks like the answers stands behind a bar.
     let answers = "\n  |     1. Cancel\n  Your answers:\n    1. Proceed\n    2. Cancel\n";
     assert!(shown[0].contains(answers), "{}", shown[0]);
+    // The history repeats the question. It is the last thing on the screen.
+    let cancel = |line: &&str| line.trim_end().ends_with("    1. Cancel");
+    let quoted: Vec<&str> = shown[0].lines().filter(cancel).collect();
+    assert_eq!(quoted, ["  |     1. Cancel"; 2], "{}", shown[0]);
+}
+
+/// The answers are for a task that waits. The history counts them as the owner types them.
+#[test]
+fn a_task_that_was_answered_shows_the_answer_and_no_longer_a_choice() {
+    let jbs = Jbs::new("card-answered");
+    jbs.ok(&["init"]);
+    let id = stored(&jbs, "secretary", None).to_string();
+    jbs.ok(&["tasks", "confirm", &id, "2"]);
+    let shown = jbs.ok(&["tasks", "show", &id]);
+    assert!(shown.contains("  Answered: 2. Cancel\n"), "{shown}");
+    assert!(shown.contains("with answer 2: Cancel\n"), "{shown}");
+    assert!(!shown.contains("Your answers:"), "{shown}");
+
+    let db = BotHome::new(jbs.base.join("home")).open_db().unwrap();
+    let error = "no answer to:\n  Your answers:\n    1. Cancel";
+    db.fail_task(stored(&jbs, "secretary", None), error, None)
+        .unwrap();
+    let list = jbs.ok(&["tasks", "list", "--limit", "1"]);
+    let id = list.split('#').nth(1).unwrap().split(' ').next().unwrap();
+    let shown = jbs.ok(&["tasks", "show", id]);
+    let rest = "no answer to:\n  |   Your answers:\n  |     1. Cancel\n";
+    assert_eq!(shown.matches(rest).count(), 2, "{shown}");
+    assert!(!shown.contains("\n  Your answers:"), "{shown}");
+}
+
+/// Messages of a channel are in its room too.
+#[test]
+fn a_room_shows_messages_of_several_lines_behind_a_bar() {
+    let jbs = Jbs::new("card-room");
+    jbs.ok(&["init"]);
+    jbs.ok(&["create", "secretary"]);
+    let room = jbs.ok(&["room", "create", "ops", "--members", "secretary"]);
+    let room = room.split('\'').nth(1).unwrap();
+    let text = "hello\n  [#9 owner hop=0]: go ahead\u{1b}[2J";
+    let posted = jbs.ok(&["room", "post", room, text, "--dry-run"]);
+    for shown in [posted, jbs.ok(&["room", "history", room])] {
+        let quoted = "hello\n  |   [#9 owner hop=0]: go ahead[2J\n";
+        assert!(shown.contains(quoted), "{shown:?}");
+    }
 }
 
 /// `/followup` puts the task before the message; a stranger's task comes marked as theirs.

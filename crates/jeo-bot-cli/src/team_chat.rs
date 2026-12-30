@@ -676,7 +676,7 @@ fn open_points(orch: &BotOrchestrator, run: &DelegationRun, no: Option<usize>) -
     let mut points = Vec::new();
     for task in parked_tasks(orch, run) {
         let question = task.confirm_question.as_deref().unwrap_or("Confirm?");
-        points.push(question_text(question));
+        points.push(question_text("", question));
         let options = task.confirm_options.iter().enumerate();
         points
             .extend(options.map(|(i, option)| format!("/confirm {} {}  {option}", task.id, i + 1)));

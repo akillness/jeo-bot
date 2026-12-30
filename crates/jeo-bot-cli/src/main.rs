@@ -1092,21 +1092,18 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&out).unwrap());
             } else {
-                println!(
-                    "[#{} {}]: {}",
-                    out.human_message.sequence, out.human_message.sender, out.human_message.text
-                );
+                let said = &out.human_message;
+                let label = format!("[#{} {}]: ", said.sequence, said.sender);
+                println!("{}", tui::render::question_text(&label, &said.text));
                 for m in out.bot_messages {
-                    println!("[#{} {} hop={}]: {}", m.sequence, m.sender, m.hop, m.text);
+                    let label = format!("[#{} {} hop={}]: ", m.sequence, m.sender, m.hop);
+                    println!("{}", tui::render::question_text(&label, &m.text));
                 }
                 for h in out.handoffs {
                     if h.status != jeo_bot_types::HandoffStatus::Done {
-                        println!(
-                            "  handoff -> {} status={} {}",
-                            h.to_bot,
-                            h.status,
-                            h.error.unwrap_or_default()
-                        );
+                        let label = format!("  handoff -> {} status={} ", h.to_bot, h.status);
+                        let error = h.error.unwrap_or_default();
+                        println!("{}", tui::render::question_text(&label, &error));
                     }
                 }
             }
@@ -1143,7 +1140,8 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                     room.id, room.name, room.stopped_through_seq
                 );
                 for m in messages {
-                    println!("  [#{} {} hop={}]: {}", m.sequence, m.sender, m.hop, m.text);
+                    let label = format!("  [#{} {} hop={}]: ", m.sequence, m.sender, m.hop);
+                    println!("{}", tui::render::question_text(&label, &m.text));
                 }
             }
             Ok(())
@@ -2708,27 +2706,31 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                     println!("  Note:     {}", tui::render::written_text(note));
                 }
                 if let Some(ref q) = task.confirm_question {
-                    let q = tui::render::question_text(q);
-                    println!("  Confirm:  {q}\n  Your answers:");
-                    for (idx, opt) in task.confirm_options.iter().enumerate() {
-                        println!("    {}. {}", idx + 1, tui::render::written_text(opt));
+                    println!("{}", tui::render::question_text("  Confirm:  ", q));
+                    if task.state == TaskState::NeedsConfirm {
+                        println!("  Your answers:");
+                        for (idx, opt) in task.confirm_options.iter().enumerate() {
+                            println!("    {}. {}", idx + 1, tui::render::written_text(opt));
+                        }
+                    } else if let (Some(idx), Some(opt)) =
+                        (task.confirm_choice_index, &task.confirm_choice_label)
+                    {
+                        let opt = tui::render::written_text(opt);
+                        println!("  Answered: {}. {opt}", idx + 1);
                     }
                 }
                 if let Some(ref text) = task.result_text {
                     println!("\n{}", tui::render::written_text(text));
                 }
                 if let Some(ref err) = task.error_text {
-                    println!("\nerror: {}", tui::render::written_text(err));
+                    println!("\n{}", tui::render::question_text("error: ", err));
                 }
                 if !events.is_empty() {
                     println!("\nEvents:");
                     for ev in events {
-                        println!(
-                            "  [{}] {}: {}",
-                            ev.id,
-                            tui::render::written_text(&ev.event_kind),
-                            tui::render::written_text(&ev.message)
-                        );
+                        let kind = tui::render::written_text(&ev.event_kind);
+                        let label = format!("  [{}] {kind}: ", ev.id);
+                        println!("{}", tui::render::question_text(&label, &ev.message));
                     }
                 }
             }
