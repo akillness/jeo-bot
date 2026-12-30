@@ -62,7 +62,7 @@ Leave out `--dry-run` for the real work. Jeo writes the plan, Nubi compares the 
 
 **In the browser**: start `jbs ui`, open the address it prints and sign in with the token below it. Open **Team** (key `9`), add the starter bots, switch on **Use the team** and save.
 
-From then on you can simply write to Jeo, in the browser, with `jbs tui --bot jeo` or with `jbs chat --bot jeo --live`.
+From then on you can simply write to Jeo, in the browser, with `jbs tui --bot jeo` or with `jbs chat --bot jeo`.
 
 | Bot | Korean name | Job | Give it |
 |---|---|---|---|
@@ -206,9 +206,9 @@ jbs doctor
 jbs doctor --json
 ```
 
-> `jbs setup` needs an interactive terminal unless you pass `--yes`, `--non-interactive` or `--dry-run`. It needs `--force` to overwrite an existing `router.json`. **A new bot needs a project folder, and `$HOME` cannot be one**, because it contains `~/.jeo-bot`. Run setup in a project directory or pass `--workspace <dir>`. If the folder cannot be used, setup says so and saves nothing.
+> `jbs setup` needs an interactive terminal unless you pass `--yes`, `--non-interactive` or `--dry-run`. It needs `--force` to overwrite an existing `router.json`. **A new bot needs a project folder, and `$HOME` cannot be one**, because it contains `~/.jeo-bot`. Run setup in a project directory or pass `--workspace <dir>`. If the folder cannot be used, setup says why. The wizard then asks again; with `--yes` it stops and saves nothing.
 
-> Without a connected AI, bots do not answer. You get the error "no AI is connected". Run `jbs login` to sign in, add an API key or use a local model. `jbs provider list` shows what is ready. Only `--dry-run`, and bots whose provider is set to `mock`, give sample text that starts with `[dry-run:`.
+> Without a connected AI, bots do not answer. You get the error "no AI is connected". Run `jbs login` to sign in, add an API key or use a local model. `jbs provider list` shows what is ready. If an AI is connected but the router does not use it, the error names the command that changes this. Only `--dry-run`, and bots whose provider is set to `mock`, give sample text that starts with `[dry-run:`.
 
 ![JeoBts CLI recording: version, doctor, ask, tasks, evolve status, and policy verify](./docs/assets/cli-workflow.gif)
 
@@ -245,7 +245,7 @@ jbs
 jbs tui --bot secretary
 
 # Plain chat (remembers the turns of each bot; type `/new` to start over)
-jbs chat --bot secretary --live --provider router
+jbs chat --bot secretary --provider router
 
 # Task queue, shared by the terminal and the browser; up to 4 tasks run at once
 jbs tasks submit secretary "Summarize release notes" --thinking high --require-confirm
@@ -561,7 +561,7 @@ Every command works with `jbs`, `jeobts`, or the short alias `jb`. `jbs <command
 | `jbs code "<prompt>" [--agent <id>] [--model <id>] [--workspace <dir>] [--dry-run] [--confirm-owner]` | Workspace-scoped coding agent run gated by protected-root checks, `ToolGate`, and `Receipt v2` |
 | `jbs tasks list\|show\|submit\|cancel\|confirm` | Task queue and `NeedsConfirm` inbox (up to 4 tasks at once) |
 | `jbs ask <bot> <prompt>` | Single turn (`--provider`, `--agent`, `--role`, `--workspace`, `--profile`, `--model`, `--thinking`, `--skills-dir`, `--dry-run`, `--json`) |
-| `jbs chat [--bot <slug>] [--live]` | Chat line by line, with commands (`/model /thinking /profile /tasks /team /status /confirm /cancel /followup /new /bot /help /quit`) |
+| `jbs chat [--bot <slug>] [--dry-run]` | Chat line by line, with commands (`/model /thinking /profile /tasks /team /status /confirm /cancel /followup /new /bot /help /quit`) |
 | `jbs router init\|show\|add\|remove\|test\|status\|reset-health` | Manage Smart Router routes & circuit-breaker health |
 | `jbs serve [--host 127.0.0.1] [--port 7878] [--ui] [--public-origin https://<host>]` | Loopback HTTP/JSON-RPC daemon, OpenAI/Anthropic proxy, signed channel ingress, and optional embedded UI |
 | `jbs create\|list\|show\|edit\|rm` | Create and change bots, including `--avatar` and `--soul-file` (readonly by default) |

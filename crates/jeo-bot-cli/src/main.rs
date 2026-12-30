@@ -139,14 +139,7 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             let (default_bot, default_opts) = default_repl_target(&orch);
-            let explicit_bot = flag_value(rest, "--bot");
-            if let Some(ref slug) = explicit_bot {
-                if orch.show_bot(slug).is_err() {
-                    return Err(format!(
-                        "bot '@{slug}' not found; run `jbs list` to see available bots or `jbs setup --default-bot {slug}` to create it"
-                    ));
-                }
-            }
+            let explicit_bot = named_bot(&orch, rest)?;
             let bot = explicit_bot.as_deref().or(default_bot.as_deref());
             let mut opts = parse_ask_options(rest)?;
             if has_flag(rest, "--live") {
@@ -193,11 +186,10 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
                     "--mock-reply",
                 ],
             )?;
-            let bot = flag_value(rest, "--bot").or_else(|| orch.default_bot());
-            let live = has_flag(rest, "--live");
+            let bot = named_bot(&orch, rest)?.or_else(|| orch.default_bot());
             let mut opts = parse_ask_options(rest)?;
-            opts.dry_run = !live;
-            run_repl(&orch, bot.as_deref(), opts)
+            opts.dry_run = !has_flag(rest, "--live") && (opts.dry_run || bot.is_none());
+            launch_interactive(&orch, bot.as_deref(), opts, true, true)
         }
         "doctor" => {
             validate_flags(rest, &["--json"], &["--claude-config-dir"])?;
@@ -1735,6 +1727,19 @@ fn compute_mode_and_thinking(
     (mode, thinking, src.to_string())
 }
 
+/// The bot of `--bot`, if there is one of that name.
+fn named_bot(orch: &BotOrchestrator, args: &[String]) -> Result<Option<String>, String> {
+    let Some(slug) = flag_value(args, "--bot") else {
+        return Ok(None);
+    };
+    if orch.show_bot(&slug).is_err() {
+        return Err(format!(
+            "bot '@{slug}' not found; run `jbs list` to see available bots or `jbs setup --default-bot {slug}` to create it"
+        ));
+    }
+    Ok(Some(slug))
+}
+
 fn launch_interactive(
     orch: &BotOrchestrator,
     bot: Option<&str>,
@@ -1752,6 +1757,9 @@ fn launch_interactive(
         run_tui_session(orch, bot, opts)
     } else {
         match bot {
+            Some(slug) if opts.dry_run => {
+                println!("Test chat with @{slug} (--dry-run): every answer is sample text")
+            }
             Some(slug) => println!("Chatting live with @{slug}"),
             None => println!("{NO_BOT_YET}"),
         }
@@ -3995,7 +4003,7 @@ USAGE:
 
 COMMANDS:
   tui [--bot <slug>] [--live|--dry-run] [--plain|--no-tui] [options] Full interactive terminal UI
-  chat [--bot <slug>] [--live] [--plain|--no-tui] [options] Chat line by line (plain mode)
+  chat [--bot <slug>] [--dry-run] [options] Chat line by line (plain mode)
   tasks list|show|submit|cancel|confirm      Task queue, and the tasks that wait for your OK
   doctor [--claude-config-dir <dir>] [--json] Check environment, Claude CLI, DB, orch, and policy mirror
   init [--json]                              Initialize ~/.jeo-bot registry and SQLite WAL DB
@@ -4089,12 +4097,13 @@ fn print_tui_help() {
     println!("{}", format_tui_help());
 }
 
-fn prompt_line_io<R: BufRead, W: Write>(
+/// Ask one question; an empty answer means `default_val`. `None`: the input has ended.
+fn ask_line<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
     label: &str,
     default_val: &str,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     if default_val.is_empty() {
         write!(writer, "{label}: ").map_err(|e| e.to_string())?;
     } else {
@@ -4102,13 +4111,60 @@ fn prompt_line_io<R: BufRead, W: Write>(
     }
     writer.flush().map_err(|e| e.to_string())?;
     let mut buf = String::new();
-    reader.read_line(&mut buf).map_err(|e| e.to_string())?;
-    let trimmed = buf.trim();
-    if trimmed.is_empty() {
-        Ok(default_val.to_string())
-    } else {
-        Ok(trimmed.to_string())
+    if reader.read_line(&mut buf).map_err(|e| e.to_string())? == 0 {
+        return Ok(None);
     }
+    let trimmed = buf.trim();
+    Ok(Some(if trimmed.is_empty() {
+        default_val.to_string()
+    } else {
+        trimmed.to_string()
+    }))
+}
+
+fn prompt_line_io<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    label: &str,
+    default_val: &str,
+) -> Result<String, String> {
+    let answer = ask_line(reader, writer, label, default_val)?;
+    Ok(answer.unwrap_or_else(|| default_val.to_string()))
+}
+
+const BOT_NAME_HINT: &str = "use small letters, digits and dashes, for example my-bot";
+
+/// Ask which bot to talk to until the name can be used. `none` skips the bot.
+fn ask_bot_name<R: BufRead, W: Write>(
+    orch: &BotOrchestrator,
+    reader: &mut R,
+    writer: &mut W,
+    suggested: &str,
+) -> Result<Option<String>, String> {
+    let label = "Bot to talk to (a new name creates the bot, `none` skips this)";
+    loop {
+        let answer = ask_line(reader, writer, label, suggested)?;
+        let ended = answer.is_none();
+        let name = answer.unwrap_or_else(|| suggested.to_string());
+        if name.eq_ignore_ascii_case("none") {
+            return Ok(None);
+        }
+        match check_bot_name(orch, &name) {
+            Ok(()) => return Ok(Some(name)),
+            Err(e) if ended => return Err(format!("{e}. Nothing was saved.")),
+            Err(e) => writeln!(writer, "  {e}").map_err(|e| e.to_string())?,
+        }
+    }
+}
+
+/// A bot of this name exists, or a new bot can have it.
+fn check_bot_name(orch: &BotOrchestrator, name: &str) -> Result<(), String> {
+    if orch.show_bot(name).is_ok() || jeo_bot_policy::validate_bot_slug(name).is_ok() {
+        return Ok(());
+    }
+    Err(format!(
+        "'{name}' cannot be the name of a bot: {BOT_NAME_HINT}"
+    ))
 }
 
 /// `path` as the project folder of a new bot, or why it cannot be that.
@@ -4116,9 +4172,37 @@ fn project_folder(orch: &BotOrchestrator, path: &Path) -> Result<PathBuf, String
     let roots = orch.home.forbidden_roots();
     let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
     jeo_bot_policy::validate_workspace_path(path, &roots).map_err(|e| {
+        let why = why_no_project_folder(path, &roots).unwrap_or_else(|| e.to_string());
         format!(
-            "a bot needs a project folder, and {} cannot be one: {e}",
+            "a bot needs a project folder, and {} cannot be one: {why}",
             path.display()
+        )
+    })
+}
+
+/// The common reasons in plain words. The first of the `protected` folders is the data of JeoBts.
+fn why_no_project_folder(path: &Path, protected: &[&Path]) -> Option<String> {
+    let Ok(folder) = path.canonicalize() else {
+        return (!path.exists()).then(|| "this folder does not exist".to_string());
+    };
+    if !folder.is_dir() {
+        return Some("this is a file, not a folder".to_string());
+    }
+    let (at, root) = protected
+        .iter()
+        .enumerate()
+        .find(|(_, root)| folder.starts_with(root) || root.starts_with(&folder))?;
+    let place = if root.starts_with(&folder) {
+        "contains"
+    } else {
+        "is inside"
+    };
+    Some(if at == 0 {
+        format!("this folder {place} the data of JeoBts")
+    } else {
+        format!(
+            "this folder {place} {}, which holds private files",
+            root.display()
         )
     })
 }
@@ -4134,17 +4218,19 @@ fn ask_project_folder<R: BufRead, W: Write>(
         Ok(_) => here.display().to_string(),
         Err(_) => String::new(),
     };
+    let label = "Project folder of the bot, not your home folder (the bot reads the files there)";
     loop {
-        let label =
-            "Project folder of the bot, not your home folder (the bot reads the files there)";
-        let typed = prompt_line_io(reader, writer, label, &default)?;
-        if typed.is_empty() {
-            return Err(format!("a bot needs a project folder. {FOLDER_HINT}"));
-        }
-        let path = match (typed.strip_prefix("~/"), std::env::var_os("HOME")) {
-            (Some(rest), Some(home)) => Path::new(&home).join(rest),
-            _ => PathBuf::from(&typed),
+        let typed = match ask_line(reader, writer, label, &default)? {
+            None if default.is_empty() => {
+                return Err(format!("a bot needs a project folder. {FOLDER_HINT}"));
+            }
+            answer => answer.unwrap_or_else(|| default.clone()),
         };
+        if typed.is_empty() {
+            writeln!(writer, "  {TYPE_A_FOLDER}").map_err(|e| e.to_string())?;
+            continue;
+        }
+        let path = from_home(&typed);
         match project_folder(orch, &path) {
             Ok(dir) => return Ok(dir),
             Err(e) => writeln!(writer, "  {e}").map_err(|e| e.to_string())?,
@@ -4152,6 +4238,20 @@ fn ask_project_folder<R: BufRead, W: Write>(
     }
 }
 
+/// A typed path. `~` is the home folder, as in a shell.
+fn from_home(typed: &str) -> PathBuf {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return PathBuf::from(typed);
+    };
+    match typed.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None if typed == "~" => home,
+        None => PathBuf::from(typed),
+    }
+}
+
+const TYPE_A_FOLDER: &str =
+    "a bot needs a project folder. Type the path of a folder that exists, for example ~/my-project";
 const FOLDER_HINT: &str = "Go to the folder of a project and run `jbs setup` again, or add --workspace <dir>. Nothing was saved.";
 
 fn handle_setup(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
@@ -4319,13 +4419,7 @@ fn handle_setup_io<R: BufRead, W: Write>(
         let suggested = default_bot
             .or_else(|| orch.default_bot())
             .unwrap_or_else(|| DEFAULT_BOT.to_string());
-        let bot_in = prompt_line_io(
-            reader,
-            writer,
-            "Bot to talk to (a new name creates the bot, `none` skips this)",
-            &suggested,
-        )?;
-        default_bot = (!bot_in.eq_ignore_ascii_case("none")).then_some(bot_in);
+        default_bot = ask_bot_name(orch, reader, writer, &suggested)?;
         if is_new(&default_bot) && named_folder.is_none() {
             workspace = ask_project_folder(orch, reader, writer, &workspace)?;
         }
@@ -4376,6 +4470,9 @@ fn handle_setup_io<R: BufRead, W: Write>(
         }
     }
 
+    if let Some(name) = &default_bot {
+        check_bot_name(orch, name).map_err(|e| format!("{e}. Nothing was saved."))?;
+    }
     if is_new(&default_bot) {
         workspace = project_folder(orch, &workspace).map_err(|e| format!("{e}. {FOLDER_HINT}"))?;
     }
@@ -5308,21 +5405,72 @@ mod tests {
         let err = setup("secretary", &dir, None).unwrap_err();
         assert!(err.starts_with("a bot needs a project folder"), "{err}");
         assert!(err.ends_with("Nothing was saved."), "{err}");
-        setup("Not a name!", &ws, None).unwrap_err();
+        assert!(
+            err.contains("this folder contains the data of JeoBts"),
+            "{err}"
+        );
+        let err = setup("Not a name!", &ws, None).unwrap_err();
+        let hint = "use small letters, digits and dashes, for example my-bot";
+        assert!(err.contains(hint), "{err}");
+        assert!(err.ends_with("Nothing was saved."), "{err}");
         assert!(!orch.home.router_config_path().exists());
         let text = setup("secretary", &ws, None).expect("the next try needs no --force");
         assert!(text.contains("  jbs ask secretary "), "{text}");
 
         // The wizard asks again until the folder can be used.
         let mut out = Vec::new();
-        let answers = format!("{}\n{}\n", dir.display(), ws.display());
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, "").unwrap();
+        let inside = orch.home.root.join("notes");
+        std::fs::create_dir_all(&inside).unwrap();
+        let answers = format!(
+            "\n{}\n{}\n{}\n{}\n{}\n",
+            dir.display(),
+            inside.display(),
+            dir.join("missing").display(),
+            file.display(),
+            ws.display()
+        );
         let mut typed = io::Cursor::new(answers);
         let folder = ask_project_folder(&orch, &mut typed, &mut out, &dir).unwrap();
         assert_eq!(folder, ws.canonicalize().unwrap());
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("a bot needs a project folder"), "{text}");
+        let mut rest = text.as_str();
+        for answer in [
+            "a bot needs a project folder. Type the path",
+            "cannot be one: this folder contains the data of JeoBts",
+            "cannot be one: this folder is inside the data of JeoBts",
+            "cannot be one: this folder does not exist",
+            "cannot be one: this is a file, not a folder",
+        ] {
+            let at = rest
+                .find(answer)
+                .unwrap_or_else(|| panic!("{answer}: {text}"));
+            rest = &rest[at..];
+        }
         let err = ask_project_folder(&orch, &mut io::empty(), &mut Vec::new(), &dir);
         assert!(err.unwrap_err().ends_with("Nothing was saved."));
+
+        // A name that no bot can have is asked again, before the folder.
+        let mut out = Vec::new();
+        let mut typed = io::Cursor::new("My Bot\nmy-bot\n");
+        let name = ask_bot_name(&orch, &mut typed, &mut out, "secretary").unwrap();
+        assert_eq!(name.as_deref(), Some("my-bot"));
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(&format!("'My Bot' cannot be the name of a bot: {hint}")));
+        assert_eq!(text.matches("Bot to talk to").count(), 2, "{text}");
+        let mut typed = io::Cursor::new("None\n");
+        let name = ask_bot_name(&orch, &mut typed, &mut Vec::new(), "secretary");
+        assert_eq!(name.unwrap(), None);
+        let ended = ask_bot_name(&orch, &mut io::empty(), &mut Vec::new(), "Not a name!");
+        assert!(ended.unwrap_err().ends_with("Nothing was saved."));
+
+        // `~` is the home folder, as in a shell.
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            assert_eq!(from_home("~"), home);
+            assert_eq!(from_home("~/a"), home.join("a"));
+        }
+        assert_eq!(from_home("~a"), PathBuf::from("~a"));
 
         // The host of the team is the bot to talk to.
         orch.install_team_templates(&["jeo".to_string()]).unwrap();

@@ -62,7 +62,7 @@ jbs team run "새 메모 앱으로 옮기는 일을 도와주세요:
 
 **브라우저에서**: `jbs ui`를 실행하고, 출력된 주소를 열어 그 아래에 나온 토큰으로 로그인합니다. **팀**(단축키 `9`)을 엽니다. 기본 봇을 추가한 뒤 **팀 사용**을 켜고 저장합니다.
 
-그다음부터는 브라우저에서, 또는 `jbs tui --bot jeo`나 `jbs chat --bot jeo --live`로 제오에게 바로 메시지를 보내면 됩니다.
+그다음부터는 브라우저에서, 또는 `jbs tui --bot jeo`나 `jbs chat --bot jeo`로 제오에게 바로 메시지를 보내면 됩니다.
 
 | 봇 | 영어 이름 | 역할 | 맡길 일 |
 |---|---|---|---|
@@ -206,9 +206,9 @@ jbs doctor
 jbs doctor --json
 ```
 
-> `--yes`, `--non-interactive`, `--dry-run` 중 하나를 붙이지 않으면 `jbs setup`에는 대화형 터미널이 필요합니다. 기존 `router.json`을 덮어쓰려면 `--force`가 필요합니다. **새 봇에는 프로젝트 폴더가 필요하며 `$HOME`은 쓸 수 없습니다.** `$HOME`에는 `~/.jeo-bot`이 있기 때문입니다. 프로젝트 디렉터리에서 실행하거나 `--workspace <dir>`을 붙입니다. 쓸 수 없는 폴더라면 이유를 알려 주고 아무것도 저장하지 않습니다.
+> `--yes`, `--non-interactive`, `--dry-run` 중 하나를 붙이지 않으면 `jbs setup`에는 대화형 터미널이 필요합니다. 기존 `router.json`을 덮어쓰려면 `--force`가 필요합니다. **새 봇에는 프로젝트 폴더가 필요하며 `$HOME`은 쓸 수 없습니다.** `$HOME`에는 `~/.jeo-bot`이 있기 때문입니다. 프로젝트 디렉터리에서 실행하거나 `--workspace <dir>`을 붙입니다. 쓸 수 없는 폴더라면 이유를 알려 줍니다. 마법사는 다시 묻고, `--yes`를 붙였을 때는 아무것도 저장하지 않고 끝납니다.
 
-> 연결된 AI가 없으면 봇은 답하지 않고 "no AI is connected" 오류가 나옵니다. `jbs login`으로 로그인하거나 API 키를 넣거나 로컬 모델을 연결하세요. `jbs provider list`를 실행하면 준비된 것을 볼 수 있습니다. `[dry-run:`으로 시작하는 예시 문구는 `--dry-run`을 붙였을 때와 프로바이더를 `mock`으로 정한 봇에서만 나옵니다.
+> 연결된 AI가 없으면 봇은 답하지 않고 "no AI is connected" 오류가 나옵니다. `jbs login`으로 로그인하거나 API 키를 넣거나 로컬 모델을 연결하세요. `jbs provider list`를 실행하면 준비된 것을 볼 수 있습니다. 연결된 AI가 있는데 라우터가 쓰지 않는 경우에는 이를 바꾸는 명령어가 오류에 나옵니다. `[dry-run:`으로 시작하는 예시 문구는 `--dry-run`을 붙였을 때와 프로바이더를 `mock`으로 정한 봇에서만 나옵니다.
 
 ![JeoBts CLI 녹화 화면: version, doctor, ask, tasks, evolve status, policy verify](./docs/assets/cli-workflow.gif)
 
@@ -245,7 +245,7 @@ jbs
 jbs tui --bot secretary
 
 # 텍스트 대화 (봇마다 대화를 이어 갑니다. 새로 시작하려면 `/new`를 입력합니다)
-jbs chat --bot secretary --live --provider router
+jbs chat --bot secretary --provider router
 
 # 작업 대기열. 터미널과 브라우저가 함께 쓰며 한 번에 4개까지 실행합니다.
 jbs tasks submit secretary "릴리스 노트를 요약해 주세요" --thinking high --require-confirm
@@ -561,7 +561,7 @@ jbs evolve jev shadow-report
 | `jbs code "<prompt>" [--agent <id>] [--model <id>] [--workspace <dir>] [--dry-run] [--confirm-owner]` | 보호 경로 검사, `ToolGate`, `Receipt v2` 적용 워크스페이스 코딩 에이전트 실행 |
 | `jbs tasks list\|show\|submit\|cancel\|confirm` | 작업 대기열 및 `NeedsConfirm` 확인함(한 번에 최대 4개 작업) |
 | `jbs ask <bot> <prompt>` | 단발 질의 (`--provider`, `--agent`, `--role`, `--workspace`, `--profile`, `--model`, `--thinking`, `--skills-dir`, `--dry-run`, `--json`) |
-| `jbs chat [--bot <slug>] [--live]` | 한 줄씩 주고받는 대화와 명령 (`/model /thinking /profile /tasks /team /status /confirm /cancel /followup /new /bot /help /quit`) |
+| `jbs chat [--bot <slug>] [--dry-run]` | 한 줄씩 주고받는 대화와 명령 (`/model /thinking /profile /tasks /team /status /confirm /cancel /followup /new /bot /help /quit`) |
 | `jbs router init\|show\|add\|remove\|test\|status\|reset-health` | 스마트 라우터 라우트 및 서킷 브레이커 상태 관리 |
 | `jbs serve [--host 127.0.0.1] [--port 7878] [--ui] [--public-origin https://<host>]` | 루프백 HTTP/JSON-RPC 데몬, OpenAI/Anthropic 프록시, 서명 채널 인그레스 및 선택적 내장 UI |
 | `jbs create\|list\|show\|edit\|rm` | 봇 생성 및 변경(`--avatar`, `--soul-file` 포함, 기본값은 읽기 전용) |

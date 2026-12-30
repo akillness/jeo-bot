@@ -24,14 +24,16 @@ JeoBts bots can now work as a team, keep running in the background and be used f
 - **People in Discord and Slack channels never chat with an agent that has tools.** Bots answer them through `claude`, `pi`, `jeo` or an API provider. If a bot in a channel is fixed to `codex`, `agy`, `gemini` or `opencode`, give it one of those instead.
 - **Programs cannot confirm for you**: `owner_confirmed` is ignored on `/rpc`. Confirm in the Web UI, the TUI or with `jbs`.
 - **`jbs`, `jbs chat` and the Web UI open the host of your team** when you name no bot, else `secretary`, else the first bot. The Web UI starts in the language of your browser.
+- **`jbs chat` gives real answers**, as `jbs` does. It needed `--live` before and answered with sample text without it. For a test, add `--dry-run`; the first line then says that every answer is sample text.
 - **The launcher prefers the program of its own version.** Older files in `~/.jeo-bot/bin` no longer win over it. `JEO_BOT_BIN` still does.
 
 ### Fixed
 
-- **Easier first steps**: `jbs init` lists what to do next. `jbs setup` suggests a bot (the host of your team, else `secretary`), asks for its project folder and explains why a folder cannot be used. It writes `router.json` last, so a failed setup leaves nothing behind that needs `--force`.
+- **Easier first steps**: `jbs init` lists what to do next. `jbs setup` suggests a bot (the host of your team, else `secretary`), asks for its project folder and explains why a name or a folder cannot be used. The wizard then asks again instead of ending. It writes `router.json` last, so a failed setup leaves nothing behind that needs `--force`.
 - **Help for every command**: `jbs <command> --help` works everywhere. A request may start with a dash, such as a pasted list, and `--` ends the options.
 - **Honest texts**: `jbs team` says how often JEV was asked in the last 30 days, `jbs service logs` says how to start the service when there is no log yet, and the help no longer calls the policy rules verified. They mirror Rattle specs; no proofs were run.
-- **No made-up answers without an AI**: If nothing is signed in and there is no API key or local model, `jbs ask`, chat, tasks and team runs now fail and say how to connect an AI. Before, they answered with sample text and counted the work as done. `jbs team` and the Team page show it too, and the API of `jbs serve` answers `503`. Sample text from test runs is no longer kept in a bot's memory.
+- **No made-up answers without an AI**: If nothing is signed in and there is no API key or local model, `jbs ask`, chat, tasks and team runs now fail and say how to connect an AI. Before, they answered with sample text and counted the work as done. `jbs team`, `jbs team route` and the Team page show it too, also when `router.json` names an AI whose key or sign-in is missing. The API of `jbs serve` answers `503`. Sample text from test runs is no longer kept in a bot's memory, and a real AI no longer gets it as something that a bot said in a room.
+- **An AI that is connected but not used is named**: If you are signed in to an AI that `router.json` does not name, the error, `jbs team` and the Team page say so and show how to use it. Without a `router.json`, `bot:<slug>` in the API of `jbs serve` uses any connected AI, the same as `jbs ask`.
 - **Cancel and time limits really stop the work**: The agent and the commands it has started are ended, and a cancelled call no longer counts as a provider failure.
 - **Sessions keep their settings**: Chat, coding, room and channel turns use the mode, thinking level and workspace that you set for the session. The message box shows the same values.
 - **Confirming once is enough**: A confirmed task does not ask again and creates no second task.
