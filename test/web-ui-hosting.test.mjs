@@ -934,3 +934,47 @@ test("the editor of a bot shows a starter text in the language of the page", asy
     assert.equal(botEditor.saved.description, half, "nothing counts as changed");
   }
 });
+
+/* The declarations of one CSS rule, the last one that has this selector and this indent. */
+function cssRule(selector, indent = "") {
+  const css = asset("app.css");
+  const from = css.lastIndexOf(`\n${indent}${selector} {\n`);
+  assert.ok(from >= 0, `app.css has no rule ${selector}`);
+  return css.slice(from, css.indexOf(`\n${indent}}`, from));
+}
+
+test("above the chat only the text of a waiting card scrolls, never its answers", () => {
+  const document = { createElement: (tag) => new FakeNode(tag), createTextNode: (text) => Object.assign(new FakeNode("#text"), { text }), activeElement: null };
+  const world = {
+    document, state: { pendingConfirm: new Set(), pendingCancel: new Set() },
+    makeFold: (_key, head) => { const fold = new FakeNode("details"); fold.appendChild(head); return fold; }
+  };
+  const names = [...BASICS, "isChannelTask", "isTeamTask", "quotedBots", "unique", "confirmText", "confirmChoiceText", "appendTeamBrief", "buildConfirmCard"];
+  for (const lang of ["en", "ko"]) {
+    const { page, texts } = pageParts(names, world, lang);
+    const long = "A line of the request.\n".repeat(300);
+    for (const execution_options of [{}, { delegation: { kind: "item" } }]) {
+      const task = {
+        id: 5, bot_slug: "dalkak", prompt: long, execution_options, confirm_options: ["Proceed as requested", "Cancel task"],
+        confirm_card: { kind: "coding", title: "Fix it", folder: "/w/app", text: long }
+      };
+      const card = page.buildConfirmCard(task, true);
+      const [text] = card.all((n) => n.className === "confirm-card-text");
+      const [choices] = card.all((n) => n.className === "confirm-choices");
+      assert.ok(text.textContent.includes(long));
+      if (execution_options.delegation) assert.ok(text.textContent.includes(texts.teamConfirmBrief), "what the bot is told scrolls too");
+      assert.equal(choices.parentNode, card, "the answers are not in the part that scrolls");
+      assert.ok(card.children.indexOf(choices) > card.children.indexOf(text));
+      assert.equal(text.getAttribute("tabindex"), "0", "the keyboard can scroll it");
+      assert.ok(text.getAttribute("aria-label"));
+      assert.equal(page.buildConfirmCard(task, false).all((n) => n.className === "confirm-card-text")[0].getAttribute("tabindex"), null);
+    }
+  }
+  assert.match(cssRule(".inline-confirm-banner .confirm-card-text"), /max-height: clamp\([\s\S]*overflow-y: auto/);
+  assert.match(cssRule(".inline-confirm-banner .confirm-question"), /max-height: none/);
+  // The card gets its room first, and the conversation what is left.
+  for (const indent of ["", "  "]) {
+    assert.doesNotMatch(cssRule(".inline-confirm-banner", indent), /max-height/);
+    assert.match(cssRule(".thread-scroll", indent), /flex: 1 1 0;/);
+  }
+});

@@ -5276,12 +5276,21 @@
     card.appendChild(head);
 
     const qText = confirmText(task);
-    card.appendChild(el("div", "confirm-question", qText));
+    const text = el("div", "confirm-card-text");
+    // Above the chat only this part scrolls, so that the answers below it are always in sight.
+    if (compactMode) {
+      text.setAttribute("tabindex", "0");
+      text.setAttribute("role", "group");
+      text.setAttribute("aria-label", t("secConfirm"));
+      text.setAttribute("data-action", "confirm-text:" + task.id);
+    }
+    text.appendChild(el("div", "confirm-question", qText));
     const ctxText = truncate(task.title || task.prompt, 150);
     if (!compactMode && !task.confirm_card && ctxText && qText.toLowerCase().indexOf(ctxText.toLowerCase()) < 0) {
-      card.appendChild(el("div", "confirm-context", ctxText));
+      text.appendChild(el("div", "confirm-context", ctxText));
     }
-    appendTeamBrief(card, task);
+    appendTeamBrief(text, task);
+    card.appendChild(text);
 
     const choicesWrap = el("div", "confirm-choices");
     const options = Array.isArray(task.confirm_options) ? task.confirm_options : [];
@@ -5507,7 +5516,8 @@
         inner = el("div", "inline-confirm-inner");
         dom.chatConfirmBanner.appendChild(inner);
       }
-      const maxCards = window.innerWidth <= 768 ? 1 : 2;
+      // The answers of every card shown here must fit above the conversation.
+      const maxCards = window.innerWidth <= 768 || window.innerHeight < 1000 ? 1 : 2;
       syncConfirmCards(inner, bannerTasks.slice(0, maxCards), true);
       if (bannerTasks.length > maxCards) {
         const moreBar = el("div", "inline-confirm-more-bar");
