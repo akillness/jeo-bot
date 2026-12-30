@@ -29,7 +29,7 @@ use std::str::FromStr;
 
 mod care;
 mod routing;
-pub use care::RunChat;
+pub use care::{ChatTurn, RunChat};
 use routing::live_team_tasks;
 pub(crate) use routing::{create_v10_schema, create_v11_schema, TeamClaimGate};
 pub use routing::{LiveTeamTask, RunExchange, ITEM_NEEDS_OWNER, RECENT_ATTEMPTS_PER_WORKER};

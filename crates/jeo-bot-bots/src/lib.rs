@@ -1176,6 +1176,7 @@ impl BotOrchestrator {
                     origin: opts.origin,
                     inside_task: opts.inside_task,
                     skip_memory_write: opts.skip_memory_write,
+                    after_run: opts.after_run.clone(),
                 },
             )?;
             let provider_kind = ProviderKind::from_cli_agent(res.plan.agent);

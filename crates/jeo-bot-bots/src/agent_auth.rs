@@ -148,6 +148,8 @@ pub struct CodingRunContext {
     pub inside_task: bool,
     /// See `AskOptions::skip_memory_write`.
     pub skip_memory_write: bool,
+    /// See `AskOptions::after_run`; kept with the task that waits for a confirmation.
+    pub after_run: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1739,6 +1741,20 @@ impl BotOrchestrator {
         self.run_coding_agent_task_with_bins(&self.binary_overrides, prompt, opts)
     }
 
+    /// [`Self::run_coding_agent_task`] for a message of a chat without a session.
+    pub fn run_coding_agent_task_after(
+        &self,
+        after_run: Option<String>,
+        prompt: &str,
+        opts: &CodingTaskOptions,
+    ) -> Result<CodingRunResult, BotsError> {
+        let ctx = CodingRunContext {
+            after_run,
+            ..CodingRunContext::default()
+        };
+        self.run_coding_agent_task_in(&self.binary_overrides, prompt, opts, &ctx)
+    }
+
     pub fn run_coding_agent_task_with_bins(
         &self,
         bins: &AgentBinaryOverrides,
@@ -1921,6 +1937,7 @@ impl BotOrchestrator {
                     timeout_secs: opts.timeout_secs,
                     claude_config_dir: opts.claude_config_dir.clone(),
                     origin: ctx.origin,
+                    after_run: ctx.after_run.clone(),
                     ..Default::default()
                 };
                 ask.dry_run = false;

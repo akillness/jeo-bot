@@ -3,7 +3,7 @@
 use super::*;
 
 /// The starter team, switched on, with `jeo` as its host.
-fn switch_team_on(home: &BotHome) {
+pub(super) fn switch_team_on(home: &BotHome) {
     let orch = BotOrchestrator::new(home.clone());
     let ids = ["jeo", "nubi", "memo"].map(String::from);
     let mut cfg = orch.install_team_templates(&ids).unwrap();
@@ -12,7 +12,7 @@ fn switch_team_on(home: &BotHome) {
     orch.save_team_config(cfg, None).unwrap();
 }
 
-fn wait_for_run(home: &BotHome, id: &str) -> jeo_bot_types::DelegationRun {
+pub(super) fn wait_for_run(home: &BotHome, id: &str) -> jeo_bot_types::DelegationRun {
     let orch = BotOrchestrator::new(home.clone());
     let end = Instant::now() + Duration::from_secs(20);
     loop {

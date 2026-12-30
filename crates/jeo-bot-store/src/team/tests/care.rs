@@ -150,10 +150,7 @@ fn try_again_is_remembered_even_if_nothing_had_run() {
 fn the_latest_run_of_a_chat_respects_a_reset() {
     let t = TempHome::with_team("chat-run");
     let db = t.home.open_db().unwrap();
-    let web = DelegationOrigin::Web;
-    let latest = |after| db.latest_chat_run("host", web, after).unwrap();
-    // The owner started this one on the Team page; it is not part of the chat.
-    db.create_delegation(run_input("by hand")).unwrap();
+    let latest = |after| db.latest_chat_run("host", after).unwrap().map(|run| run.id);
     assert_eq!(latest(0), None);
     let chat = RunChat {
         context: "Owner: my password=hunter2 is weak\nAnswer: yes".into(),
@@ -180,7 +177,29 @@ fn the_latest_run_of_a_chat_respects_a_reset() {
         .unwrap();
     assert_eq!(latest(plan.id - 1).as_ref(), Some(&run.id));
     assert_eq!(latest(plan.id), None, "the chat was reset after the run");
-    let tui = DelegationOrigin::Tui;
-    assert_eq!(db.latest_chat_run("host", tui, 0).unwrap(), None);
-    assert_eq!(db.latest_chat_run("ann", web, 0).unwrap(), None);
+    assert_eq!(db.latest_chat_run("ann", 0).unwrap(), None);
+
+    // The host's own answers: not what it did for the team, and nothing unfinished.
+    let answer = |after| db.latest_chat_answer("host", after).unwrap().map(|t| t.id);
+    let finish = |id: u64| {
+        let claimed = db.claim_next_queued_task_with_lease(1, 60_000, false);
+        assert_eq!(claimed.unwrap().unwrap().id, id);
+        let result = CompleteTaskInput {
+            provider: None,
+            model: None,
+            effective_thinking: None,
+            thinking_note: None,
+            route_summary: None,
+            fallback_count: 0,
+            latency_ms: None,
+            result_text: "done".into(),
+        };
+        db.complete_task(id, result).unwrap();
+    };
+    finish(plan.id);
+    let own = db.create_task(task_for("host")).unwrap();
+    assert_eq!(answer(0), None);
+    finish(own.id);
+    assert_eq!(answer(0), Some(own.id));
+    assert_eq!(answer(own.id), None);
 }
