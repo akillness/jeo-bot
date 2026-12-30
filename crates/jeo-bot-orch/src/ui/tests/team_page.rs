@@ -1,0 +1,143 @@
+//! Static checks of the Team page: both languages, element ids and plain words.
+
+use super::*;
+
+/// The lines `key: "value",` of one language of the team strings.
+fn team_strings(lang: &str) -> std::collections::BTreeMap<String, String> {
+    let start = UI_APP_JS
+        .find("const TEAM_I18N = {")
+        .expect("team strings must exist");
+    let block = &UI_APP_JS[start..];
+    let block = &block[..block.find("\n  };").expect("team strings must close")];
+    let header = format!("\n    {lang}: {{\n");
+    let from = block
+        .find(&header)
+        .unwrap_or_else(|| panic!("no block for {lang}"))
+        + header.len();
+    let part = &block[from..];
+    let part = &part[..part.find("\n    }").expect("language block must close")];
+    let mut out = std::collections::BTreeMap::new();
+    for line in part.lines() {
+        let line = line.trim().trim_end_matches(',');
+        let (key, value) = line
+            .split_once(": ")
+            .unwrap_or_else(|| panic!("one string per line, please: {line}"));
+        assert!(
+            value.len() > 2 && value.starts_with('"') && value.ends_with('"'),
+            "{lang}.{key} must be a non-empty plain string"
+        );
+        let twice = out.insert(key.to_string(), value.to_string());
+        assert!(twice.is_none(), "{lang}.{key} is defined twice");
+    }
+    out
+}
+
+/// The `{name}` placeholders of a string, sorted.
+fn placeholders(value: &str) -> Vec<String> {
+    let mut found: Vec<String> = value
+        .split('{')
+        .skip(1)
+        .filter_map(|rest| rest.split_once('}'))
+        .map(|(name, _)| name.to_string())
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Every string literal that directly follows `call` in the page script.
+fn literals_after(call: &str) -> BTreeSet<String> {
+    UI_APP_JS
+        .match_indices(call)
+        .filter(|(at, _)| {
+            // `t("x")`, but not the end of another name such as `format("x")`.
+            !UI_APP_JS[..*at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        })
+        .filter_map(|(at, _)| UI_APP_JS[at + call.len()..].split_once('"'))
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
+#[test]
+fn team_strings_exist_in_both_languages_with_the_same_placeholders() {
+    let en = team_strings("en");
+    let ko = team_strings("ko");
+    assert!(en.len() > 300, "only {} strings found", en.len());
+    let en_keys: BTreeSet<_> = en.keys().collect();
+    let ko_keys: BTreeSet<_> = ko.keys().collect();
+    assert_eq!(
+        en_keys,
+        ko_keys,
+        "only in one language: {:?}",
+        en_keys.symmetric_difference(&ko_keys).collect::<Vec<_>>()
+    );
+    for (key, value) in &en {
+        assert_eq!(
+            placeholders(value),
+            placeholders(&ko[key]),
+            "{key} has other placeholders in Korean"
+        );
+    }
+}
+
+#[test]
+fn every_team_string_used_by_the_page_is_defined() {
+    let en = team_strings("en");
+    let mut used = literals_after("t(\"");
+    used.extend(literals_after("tf(\""));
+    let ours: Vec<_> = used
+        .iter()
+        .filter(|key| key.starts_with("team") || key.starts_with("botEdit"))
+        // `t("teamRun_" + state)` builds the rest of the name.
+        .filter(|key| !key.ends_with('_'))
+        .collect();
+    assert!(ours.len() > 200, "only {} uses found", ours.len());
+    for key in ours {
+        assert!(en.contains_key(key), "{key} is used but not defined");
+    }
+}
+
+#[test]
+fn team_words_are_plain() {
+    for lang in ["en", "ko"] {
+        for (key, value) in team_strings(lang) {
+            let lower = value.to_lowercase();
+            for word in [
+                "envoy", "cluster", "endpoint", "worker", "upstream", "outlier", "eject", "워커",
+                "클러스터", "엔드포인트", "라우팅", "업스트림",
+            ] {
+                assert!(!lower.contains(word), "{lang}.{key} says '{word}': {value}");
+            }
+            for name in placeholders(&value) {
+                assert!(
+                    name.bytes().all(|b| b.is_ascii_lowercase()),
+                    "{lang}.{key} has an odd placeholder {{{name}}}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn every_element_the_team_script_needs_is_in_the_page_once() {
+    let mut wanted = literals_after("byId(\"");
+    wanted.retain(|id| id.starts_with("team-") || id.starts_with("bot-editor"));
+    wanted.extend(["nav-team", "view-team"].map(String::from));
+    assert!(wanted.len() > 20, "only {} ids found", wanted.len());
+    for id in wanted {
+        // A few elements are made by the script itself.
+        if UI_APP_JS.contains(&format!(".id = \"{id}\"")) {
+            continue;
+        }
+        let count = UI_INDEX_HTML.matches(&format!("id=\"{id}\"")).count();
+        assert_eq!(count, 1, "#{id} must be in index.html exactly once");
+    }
+    let mut seen = BTreeSet::new();
+    for (at, _) in UI_INDEX_HTML.match_indices(" id=\"") {
+        let id = UI_INDEX_HTML[at + 5..].split('"').next().unwrap();
+        assert!(seen.insert(id), "id {id} is used twice in index.html");
+    }
+}

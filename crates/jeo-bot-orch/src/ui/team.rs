@@ -11,11 +11,12 @@ use jeo_bot_bots::{BotOrchestrator, BotsError, ChatOutcome, EditBotParams, Start
 use jeo_bot_store::{BotHome, StateDb, StoreError};
 use jeo_bot_types::{
     team_templates, AccessMode, BotConfig, DelegationOrigin, DelegationRun, ItemAction,
-    TeamConfigFile,
+    JevRuntimeMode, TeamConfigFile,
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::net::TcpStream;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::Ordering;
 
@@ -125,6 +126,11 @@ impl Request<'_> {
             "executor_live": self.ui_state.executor.is_some(),
             "dry_run": self.ui_state.dry_run,
             "jev": self.orch.team_jev_status().map_err(map_bots_error)?,
+            // The switch on the Providers page, which does not count for the team.
+            "jev_elsewhere_off": self
+                .orch
+                .load_jev_config()
+                .is_ok_and(|cfg| cfg.mode == JevRuntimeMode::Off),
             "route_report": self.orch.team_route_report().map_err(map_bots_error)?,
         }))
     }
@@ -426,13 +432,27 @@ fn bot_detail(
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let router = home.load_router_config().ok().flatten();
+    let skill_dirs: Vec<PathBuf> = bot
+        .skills_dirs
+        .iter()
+        .flatten()
+        .map(PathBuf::from)
+        .collect();
+    let skills_known: Vec<String> = home
+        .list_skill_documents(slug, &skill_dirs)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|doc| doc.name)
+        .collect();
     let summary = build_bot_summary(home, &bot, router.as_ref(), 0, &profiles, &resets);
     Ok(json!({
         "bot": summary,
         "soul": soul,
         "soul_editable": survives(&soul),
         "tools_allow": bot.tools_allow,
+        "tools_known": jeo_bot_policy::READONLY_BOT_TOOLS,
         "skills_allow": bot.skills_allow,
+        "skills_known": skills_known,
         "skills_dirs": bot
             .skills_dirs
             .as_ref()

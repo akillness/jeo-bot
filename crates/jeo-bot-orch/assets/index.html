@@ -149,6 +149,14 @@
                 <span class="nav-shortcut" aria-hidden="true">4</span>
               </span>
             </button>
+            <button type="button" id="nav-team" class="nav-item" data-view="team" aria-keyshortcuts="9" title="Team (9)">
+              <span class="nav-item-icon" data-icon="team" aria-hidden="true"></span>
+              <span id="nav-team-label" class="nav-item-label">Team</span>
+              <span class="nav-item-right">
+                <span id="nav-team-badge" class="nav-badge" hidden></span>
+                <span class="nav-shortcut" aria-hidden="true">9</span>
+              </span>
+            </button>
           </div>
 
           <div id="tab-evolve" class="nav-group">
@@ -682,6 +690,54 @@
             <div id="cua-content" class="stack-lg"></div>
           </div>
         </section>
+
+        <!-- ===== Team: begin ===== -->
+        <section id="view-team" class="view-pane view-scroll" hidden aria-labelledby="team-title">
+          <div class="view-container">
+            <div class="view-head">
+              <div>
+                <h2 id="team-title" class="view-title">Team</h2>
+                <p id="team-subtitle" class="view-subtitle"></p>
+              </div>
+            </div>
+            <div id="team-notice" class="team-stack" aria-live="polite"></div>
+            <div id="team-layout" class="team-layout" hidden>
+              <div class="team-column">
+                <section id="team-settings" class="glass-card" aria-labelledby="team-title"></section>
+                <div id="team-activity" class="team-column">
+                  <section id="team-try" class="glass-card"></section>
+                  <section class="team-column is-tight" aria-labelledby="team-runs-title">
+                    <h3 id="team-runs-title" class="card-title">Runs</h3>
+                    <p id="team-runs-empty" class="form-hint" hidden></p>
+                    <div id="team-runs" class="team-runs"></div>
+                    <button id="team-runs-more" class="btn btn-ghost btn-sm" type="button" hidden></button>
+                  </section>
+                </div>
+              </div>
+              <div class="team-column">
+                <section id="team-members" class="glass-card"></section>
+                <details id="team-advanced" class="glass-card team-advanced">
+                  <summary class="team-advanced-head">
+                    <span id="team-advanced-title" class="card-title">Advanced</span>
+                    <span id="team-advanced-hint" class="form-hint"></span>
+                  </summary>
+                  <section id="team-adv-jev" class="team-part"></section>
+                  <section id="team-adv-rules" class="team-part"></section>
+                  <section id="team-adv-groups" class="team-part"></section>
+                  <section id="team-adv-limits" class="team-part"></section>
+                  <section id="team-adv-words" class="team-part"></section>
+                  <section id="team-adv-report" class="team-part"></section>
+                </details>
+              </div>
+            </div>
+            <div id="team-savebar" class="team-savebar" hidden>
+              <span id="team-savebar-text" class="team-savebar-text" role="status"></span>
+              <button id="team-discard" class="btn btn-ghost btn-sm" type="button">Discard changes</button>
+              <button id="team-save" class="btn btn-primary btn-sm" type="button">Save</button>
+            </div>
+          </div>
+        </section>
+        <!-- ===== Team: end ===== -->
       </main>
     </div>
 
@@ -724,5 +780,21 @@
       </div>
     </aside>
   </div>
+
+  <!-- ===== Bot editor: begin ===== -->
+  <dialog id="bot-editor" class="bot-editor" aria-labelledby="bot-editor-title">
+    <form id="bot-editor-form" class="bot-editor-form" autocomplete="off">
+      <h2 id="bot-editor-title" class="card-title"></h2>
+      <div id="bot-editor-body" class="bot-editor-body"></div>
+      <div id="bot-editor-error" class="msg-error" role="alert" hidden></div>
+      <div class="bot-editor-bar">
+        <span id="bot-editor-ask" class="team-savebar-text is-problem" role="status"></span>
+        <button id="bot-editor-cancel" class="btn btn-ghost btn-sm" type="button">Close</button>
+        <button id="bot-editor-drop" class="btn btn-danger btn-sm" type="button" hidden></button>
+        <button id="bot-editor-save" class="btn btn-primary btn-sm" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+  <!-- ===== Bot editor: end ===== -->
 </body>
 </html>

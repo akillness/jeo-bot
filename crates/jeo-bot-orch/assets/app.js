@@ -25,7 +25,7 @@
   const STALE_AFTER_MS = 3000;
   const SEARCH_DEBOUNCE_MS = 120;
   const MAX_TERMINAL_TASKS = 500;
-  const VIEWS = ["sessions", "channels", "chat", "tasks", "jev", "skills", "ontology", "cua"];
+  const VIEWS = ["sessions", "channels", "chat", "tasks", "jev", "skills", "ontology", "cua", "team"];
   const SESSION_FILTERS = ["all", "direct", "discord", "slack", "room", "archived"];
   const JEV_MODES = ["off", "shadow", "advisory", "enforce"];
 
@@ -1169,6 +1169,7 @@
       skills: false,
       ontology: false,
       cua: false,
+      team: false,
       forceScrollThread: false
     },
     renderRafId: null,
@@ -1265,6 +1266,7 @@
     navCua: byId("nav-cua"),
     navCuaLabel: byId("nav-cua-label"),
     navCuaBadge: byId("nav-cua-badge"),
+    navTeam: byId("nav-team"),
     sidebarBotSummary: byId("sidebar-bot-summary"),
     themeOptLight: byId("theme-opt-light"),
     themeOptDark: byId("theme-opt-dark"),
@@ -1467,6 +1469,7 @@
     cuaViewSubtitle: byId("cua-view-subtitle"),
     cuaStatusBadge: byId("cua-status-badge"),
     cuaContent: byId("cua-content"),
+    viewTeam: byId("view-team"),
     mobNavSessions: byId("mob-nav-sessions"),
     mobNavChannels: byId("mob-nav-channels"),
     mobNavChat: byId("mob-nav-chat"),
@@ -1629,6 +1632,11 @@
     } else if (name === "cua") {
       svg.appendChild(svgEl("path", { d: "M12 2l8 4v6c0 5-3.4 9.7-8 10-4.6-.3-8-5-8-10V6l8-4z" }));
       svg.appendChild(svgEl("path", { d: "M9 12l2 2 4-4" }));
+    } else if (name === "team") {
+      svg.appendChild(svgEl("circle", { cx: "12", cy: "6", r: "3" }));
+      svg.appendChild(svgEl("circle", { cx: "5", cy: "17", r: "2.5" }));
+      svg.appendChild(svgEl("circle", { cx: "19", cy: "17", r: "2.5" }));
+      svg.appendChild(svgEl("path", { d: "M10.4 8.6L6.4 14.8M13.6 8.6l4 6.2M7.5 17h9" }));
     } else if (name === "more") {
       svg.appendChild(svgEl("circle", { cx: "5", cy: "12", r: "1.5" }));
       svg.appendChild(svgEl("circle", { cx: "12", cy: "12", r: "1.5" }));
@@ -2017,6 +2025,7 @@
     if (view === "skills") return "navSkills";
     if (view === "ontology") return "navOntology";
     if (view === "cua") return "navCua";
+    if (view === "team") return "navTeam";
     return "navSessions";
   }
 
@@ -2295,6 +2304,7 @@
     d.skills = false;
     d.ontology = false;
     d.cua = false;
+    d.team = false;
     d.forceScrollThread = false;
   }
 
@@ -2384,6 +2394,7 @@
     state.sessionsBarSig = "";
     resetFormSigs();
     if (dom.promptInput) dom.promptInput.value = "";
+    clearTeam();
     closeInspector();
     closeDrawer();
     renderAll(false);
@@ -2393,6 +2404,7 @@
     state.authenticated = false;
     state.csrfToken = "";
     closeSse();
+    closeBotEditor(true);
     updateSseBadge("auth");
     if (errorText) {
       dom.authError.textContent = errorText;
@@ -2533,6 +2545,7 @@
         discord: safeStr(payload.ingress_paths.discord || state.ingressPaths.discord)
       };
     }
+    if (payload.team) applyTeamLive(payload.team);
     if (state.selectedSessionId && !getSessionById(state.selectedSessionId) && Array.isArray(payload.sessions)) {
       state.selectedSessionId = null;
       leaveRoom();
@@ -2600,7 +2613,8 @@
       jev: true,
       skills: true,
       ontology: true,
-      cua: true
+      cua: true,
+      team: true
     });
   }
 
@@ -3080,6 +3094,7 @@
     const next = VIEWS.indexOf(view) >= 0 ? view : "sessions";
     state.activeView = next;
     dom.topbarTitle.textContent = t(viewTitleKey(next));
+    dom.topbarBotPill.hidden = next === "team" || !getSelectedBotObj();
 
     const paneMap = {
       sessions: dom.viewSessions,
@@ -3089,7 +3104,8 @@
       jev: dom.viewJev,
       skills: dom.viewSkills,
       ontology: dom.viewOntology,
-      cua: dom.viewCua
+      cua: dom.viewCua,
+      team: dom.viewTeam
     };
     const navMap = {
       sessions: dom.navSessions,
@@ -3099,7 +3115,8 @@
       jev: dom.navJev,
       skills: dom.navSkills,
       ontology: dom.navOntology,
-      cua: dom.navCua
+      cua: dom.navCua,
+      team: dom.navTeam
     };
 
     for (let i = 0; i < VIEWS.length; i += 1) {
@@ -3123,8 +3140,10 @@
       state.dirty.chat = true;
       state.dirty.forceScrollThread = true;
     }
+    if (next === "team") state.dirty.team = true;
     flushRender();
     if (!state.authenticated) return;
+    if (next === "team") loadTeam();
     if (next === "sessions" || next === "channels") loadOrch();
     if (next === "skills" || next === "ontology" || next === "jev" || next === "cua") loadEvolveOverview();
     if (next === "jev" || next === "chat") loadProviders(false);
@@ -3284,7 +3303,7 @@
       applyOrchPayload(res.data);
       syncSelectors();
       syncFormOptions();
-      scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true });
+      scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true, team: true });
       if (state.sessionFilter === "archived") loadArchivedSessions(force ? { force: true } : undefined);
     })();
     state.orchInFlight = p;
@@ -3472,10 +3491,13 @@
     });
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
-    if (res.data && res.data.task) {
+    if (res.data && res.data.run) {
+      keepRun(res.data.run);
+      showToast(t("teamRunStarted"), "success");
+    } else if (res.data && res.data.task) {
       upsertTask(res.data.task);
       applyCounts(null);
-      showToast(t("toastTaskCreated") + res.data.task.id, "success");
+      showToast(res.data.notice || t("toastTaskCreated") + res.data.task.id, res.data.notice ? "warn" : "success");
     } else if (action === "poll_once") {
       showToast(t("sessionToastPolled"), "success");
     } else if (res.data && res.data.room_id) {
@@ -3726,9 +3748,7 @@
       btn.setAttribute("data-bot-slug", bot.slug);
       btn.setAttribute("aria-selected", selected ? "true" : "false");
 
-      const avatar = el("span", "bot-avatar bot-av-" + botColorIndex(bot.slug), botMonogram(bot));
-      avatar.setAttribute("aria-hidden", "true");
-      btn.appendChild(avatar);
+      btn.appendChild(makeBotAvatar(bot, ""));
 
       const body = el("div", "bot-card-body");
       const top = el("div", "bot-card-top");
@@ -3776,6 +3796,8 @@
         dom.sidebarSessionList.appendChild(item);
       }
     }
+
+    renderTeamBadge();
 
     // Nav Badges
     if (activeSessions.length > 0) {
@@ -3879,7 +3901,7 @@
   function renderTopbar() {
     dom.topbarTitle.textContent = t(viewTitleKey(state.activeView));
     const bot = getSelectedBotObj();
-    if (bot) {
+    if (bot && state.activeView !== "team") {
       dom.topbarBotPill.hidden = false;
       dom.topbarBotPill.textContent = "@" + bot.slug;
     } else {
@@ -3888,7 +3910,7 @@
     const pendingSkills = (state.evolve && state.evolve.skills && Array.isArray(state.evolve.skills.pending_confirm))
       ? state.evolve.skills.pending_confirm.length
       : 0;
-    const totalNeedsYou = Number(state.counts.needs_confirm || 0) + pendingSkills;
+    const totalNeedsYou = Number(state.counts.needs_confirm || 0) + pendingSkills + teamQuestions();
     dom.needsYouBtn.hidden = totalNeedsYou === 0;
     dom.needsYouCount.textContent = String(totalNeedsYou);
   }
@@ -4197,7 +4219,7 @@
       const card = el("div", "glass-card");
       const head = el("div", "card-head");
       const left = el("div", "confirm-card-idline");
-      left.appendChild(el("span", "bot-avatar bot-av-" + botColorIndex(b.slug), botMonogram(b)));
+      left.appendChild(makeBotAvatar(b, ""));
       const titles = el("div");
       titles.appendChild(el("div", "agent-name", safeStr(b.name || b.slug)));
       titles.appendChild(el("div", "mono-cell agent-slug", "@" + safeStr(b.slug)));
@@ -4222,6 +4244,10 @@
         return function () { toggleBotPause(slug, !isPaused); };
       })(b.slug, Boolean(b.paused)));
       acts.appendChild(pBtn);
+
+      acts.appendChild(makeButton("bot-edit-open:" + b.slug, "btn-ghost btn-xs", t("botEdit"), (function (slug) {
+        return function () { openBotEditor(slug); };
+      })(b.slug)));
 
       const rmKey = "del_bot:" + b.slug;
       const confirming = state.pendingConfirmKey === rmKey;
@@ -4727,6 +4753,7 @@
     const idLine = el("div", "confirm-card-idline");
     idLine.appendChild(el("span", "task-id", "#" + task.id));
     idLine.appendChild(makeStatusPill("needs_confirm"));
+    idLine.appendChild(makeBotAvatar(safeStr(task.bot_slug), "is-sm"));
     idLine.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(task.bot_slug)));
     if (task.dry_run) idLine.appendChild(el("span", "meta-pill is-dry", "dry-run"));
     head.appendChild(idLine);
@@ -4756,6 +4783,7 @@
     if (!compactMode && ctxText && qText.toLowerCase().indexOf(ctxText.toLowerCase()) < 0) {
       card.appendChild(el("div", "confirm-context", ctxText));
     }
+    appendTeamBrief(card, task);
 
     const choicesWrap = el("div", "confirm-choices");
     const options = Array.isArray(task.confirm_options) ? task.confirm_options : [];
@@ -4792,7 +4820,7 @@
     let latest = null;
     const sess = getActiveSession();
     state.tasksById.forEach(function (task) {
-      if (!task || task.bot_slug !== bot.slug || task.state !== "done" || Number(task.id || 0) <= cutoff) return;
+      if (!task || task.bot_slug !== bot.slug || task.state !== "done" || Number(task.id || 0) <= cutoff || isTeamTask(task)) return;
       if (sess && sess.kind !== "room" && String(task.session_id || "") !== String(sess.id)) return;
       if (!sess && task.session_id) return;
       if (!latest || Number(task.id) > Number(latest.id)) latest = task;
@@ -4920,10 +4948,7 @@
         row.appendChild(bubble);
 
         if (!isUser) {
-          const wrap = el("div", "msg-row-with-avatar");
-          wrap.appendChild(el("span", "bot-avatar is-sm bot-av-" + botColorIndex(sender), botMonogram(sender)));
-          wrap.appendChild(row);
-          return wrap;
+          return withAvatar(sender, row);
         }
         return row;
       };
@@ -5010,8 +5035,9 @@
     }
 
     const resetAfter = sess ? 0 : Number(bot.reset_after_task_id || 0);
-    const turns = [];
+    let turns = [];
     state.tasksById.forEach(function (task) {
+      if (isTeamTask(task)) return;
       if (sess) {
         if (String(task.session_id || "") !== String(sess.id)) return;
       } else {
@@ -5020,6 +5046,7 @@
       turns.push(task);
     });
     turns.sort(function (a, b) { return Number(a.id || 0) - Number(b.id || 0); });
+    turns = withTeamRuns(turns, bot, sess, resetAfter);
 
     const leftText = sess
       ? safeStr(sess.title) + " · @" + safeStr(sess.bot_slug || bot.slug)
@@ -5037,6 +5064,7 @@
     }
 
     const buildTurn = function (task) {
+      if (isTeamRun(task)) return buildRunTurn(task);
       const turn = el("div", "thread-turn");
 
       const userRow = el("div", "msg-row is-user");
@@ -5116,14 +5144,15 @@
 
       botBubble.appendChild(footer);
       botRow.appendChild(botBubble);
-      turn.appendChild(botRow);
+      turn.appendChild(withAvatar(safeStr(task.bot_slug), botRow));
       return turn;
     };
     reconcileChildren(dom.threadList, turns, function (task) {
-      return "turn:" + task.id;
+      return (isTeamRun(task) ? "run:" : "turn:") + task.id;
     }, function (task) {
+      if (isTeamRun(task)) return runSig(task, "chat");
       return JSON.stringify([
-        state.lang, task.id === state.selectedTaskId, task.state, task.stage, task.bot_slug, task.dry_run,
+        state.lang, (findBot(task.bot_slug) || {}).avatar, task.id === state.selectedTaskId, task.state, task.stage, task.bot_slug, task.dry_run,
         task.parent_task_id, formatTimestamp(task.created_at, true), task.prompt || task.title,
         task.result_text, task.error_text, task.confirm_question, routeBadgeText(task),
         thinkingBadgeText(task), task.fallback_count, task.latency_ms
@@ -7293,9 +7322,12 @@
         if (activeSess) payload.session_id = activeSess.id;
         const parentId = resolveComposerParentId();
         if (parentId !== null) payload.parent_task_id = parentId;
+        // Only an answer picked by the owner keeps the team out of this message.
+        payload.auto_parent = state.replyParentId === null;
         if (dom.thinkingSelect.value) payload.thinking = dom.thinkingSelect.value;
         const modeVal = (state.customPinnedOpen ? composerMode() : dom.modeSelect.value) || safeStr(bot.execution_mode);
-        if (modeVal && modeVal !== CUSTOM_PINNED_VALUE && modeVal !== "auto" && modeVal !== "router:default") {
+        // The bot's own mode needs no mention; sending it would look like a choice for this message.
+        if (modeVal && modeVal !== CUSTOM_PINNED_VALUE && modeVal !== "auto" && modeVal !== "router:default" && modeVal !== safeStr(bot.execution_mode)) {
           payload.mode = modeVal;
         }
         if (dom.requireConfirmCheckbox.checked) payload.require_confirm = true;
@@ -7327,11 +7359,14 @@
         state.lastCodingPlan = null;
         showToast(t("codingDoneToast"), "success");
       }
+    } else if (res.data && res.data.run) {
+      keepRun(res.data.run);
+      showToast(t("teamRunStarted"), "success");
     } else if (res.data && res.data.task) {
       upsertTask(res.data.task);
       state.selectedTaskId = res.data.task.id;
       applyCounts(null);
-      showToast(t("toastTaskCreated") + res.data.task.id, "success");
+      showToast(res.data.notice || t("toastTaskCreated") + res.data.task.id, res.data.notice ? "warn" : "success");
     }
     renderAll(true);
     dom.promptInput.focus();
@@ -7381,6 +7416,7 @@
     if (flags.skills) d.skills = true;
     if (flags.ontology) d.ontology = true;
     if (flags.cua) d.cua = true;
+    if (flags.team) d.team = true;
     if (flags.forceScrollThread) d.forceScrollThread = true;
   }
 
@@ -7422,6 +7458,7 @@
     if (d.skills && active === "skills" && !isComposingInside(dom.viewSkills)) { d.skills = false; renderSkillsView(state.evolve); }
     if (d.ontology && active === "ontology" && !isComposingInside(dom.viewOntology)) { d.ontology = false; renderOntologyView(state.evolve); }
     if (d.cua && active === "cua" && !isComposingInside(dom.viewCua)) { d.cua = false; renderCuaView(state.evolve); }
+    if (d.team && active === "team" && !isComposingInside(dom.viewTeam)) { d.team = false; renderTeamView(); }
   }
 
   function scheduleRender(flags) {
@@ -7463,10 +7500,2747 @@
       skills: true,
       ontology: true,
       cua: true,
+      team: true,
       forceScrollThread: forceScrollThread === true
     });
     flushRender();
   }
+
+  /* ===== Team: begin ===== */
+  /* The Team page, run cards (also shown in chat), bot avatars and the bot editor. */
+
+  const TEAM_I18N = {
+    en: {
+      navTeam: "Team",
+      teamSubtitle: "One bot leads. It hands each part of a request to the bot that fits best.",
+      teamLoading: "Loading the team…",
+      teamLoadFailed: "The team could not be loaded.",
+      teamRetry: "Try again",
+      teamOn: "Use the team",
+      teamOnHint: "On: the host may bring in other bots. Off: every bot answers alone.",
+      teamOffWarn: "Saving this cancels {n} open runs.",
+      teamHost: "Host",
+      teamHostHint: "The bot you talk to. It plans the work and writes the final answer.",
+      teamHostNone: "Choose a bot",
+      teamAuto: "Let the host bring in the team during chat",
+      teamAutoHint: "Off: the team works only when you start it on this page or in the terminal.",
+      teamJev: "JEV helps pick",
+      teamJevWorking: "Working, {ms} ms",
+      teamJevReady: "On. It has not been asked yet.",
+      teamJevDown: "Not reachable. Word rules are used.",
+      teamJevOff: "Off. Word rules are used.",
+      teamJevElsewhere: "JEV is off on the Providers page. The team uses its own switch.",
+      teamApproval: "Ask me first",
+      teamApproval_coding_only: "Only before files are changed",
+      teamApproval_plan: "Before every plan starts",
+      teamApproval_every_item: "Before every single step",
+      teamApprovalHint: "Changing files always needs your OK.",
+      teamMembers: "Members",
+      teamMembersCount: "{n} on the team",
+      teamMembersEmpty: "No one is on the team yet. Add starter bots or one of your own.",
+      teamStReady: "Ready",
+      teamStBusy: "Busy",
+      teamStResting: "Resting until {time}",
+      teamStRestingOpen: "Resting",
+      teamStCooling: "Sign-in or provider trouble, next try {time}",
+      teamStCoolingOpen: "Sign-in needed",
+      teamStOff: "Off in the team",
+      teamStPaused: "Paused",
+      teamStGone: "This bot no longer exists",
+      teamStNew: "Not saved yet",
+      teamStBlocked: "Not available",
+      teamSkills: "Good at",
+      teamSkillsHint: "Words from a request that point to this bot. Press Enter after each one.",
+      teamSkillAdd: "Add a word",
+      teamBorrowed: "Suggested from its description. In use until you add your own.",
+      teamUseThese: "Use these",
+      teamNoSkills: "No words yet. Its description is compared instead.",
+      teamChipRemove: "Remove {word}",
+      teamMoreWords: "+{n}",
+      teamMemberOn: "Gets work",
+      teamMayChange: "May change files",
+      teamMayChangeHint: "You confirm every change first.",
+      teamReadOnlyWarn: "This bot is read-only. Change its access first.",
+      teamChangeAccess: "Change access",
+      teamMoreSettings: "More settings",
+      teamTitleField: "Job title",
+      teamUseWhen: "Ask this bot when",
+      teamAvoidWhen: "Do not ask it when",
+      teamPriority: "Priority (0 to 10)",
+      teamPriorityHint: "Higher wins when two bots fit equally well.",
+      teamParallel: "Tasks at the same time",
+      teamRemove: "Remove from team",
+      teamRemoveAlso: "Also removed, because nothing was left in them: {list}",
+      teamEditBot: "Edit bot",
+      teamAddBot: "Add one of your bots",
+      teamAddBotPick: "Choose a bot",
+      teamStarter: "Starter bots",
+      teamStarterHint: "Ready-made bots with a job each. They are normal bots, and you can change everything later.",
+      teamStarterAdd: "Add {n} bots",
+      teamStarterAdded: "Bots added",
+      teamStarterUnsaved: "Your other edits are still unsaved.",
+      teamTry: "Try it",
+      teamTryHint: "See who would take a request. Nothing runs, and unsaved settings count.",
+      teamTryLabel: "Request",
+      teamTryPlaceholder: "Write a reply to a customer who is waiting for a refund",
+      teamTryButton: "Show who takes it",
+      teamTrying: "Checking…",
+      teamRunButton: "Run with the team",
+      teamRunNeedsOn: "Turn the team on and save to run this.",
+      teamRunUsesSaved: "A run uses the saved settings.",
+      teamRunNoEngine: "This page only watches. Runs start when JeoBts runs with its task engine.",
+      teamRunStarted: "The team is on it",
+      teamShape_direct: "The host answers this itself",
+      teamShape_single: "One bot takes it",
+      teamShape_team: "Several bots share it",
+      teamGate_explicit: "You started the team yourself.",
+      teamGate_mention: "You named a bot.",
+      teamGate_small_talk: "Small talk stays with the host.",
+      teamGate_list: "Every line of your list becomes one part.",
+      teamGate_several_jobs: "There is more than one job in it.",
+      teamGate_one_job: "It is one job.",
+      teamGate_rule: "One of your rules fits.",
+      teamGate_nobody_matches: "No bot on the team fits, so the host does it.",
+      teamGate_jev: "JEV found one job only.",
+      teamGate_may_change_files: "Files may have to change, so the host plans it first.",
+      teamGate_limit: "Too many runs are open, so the host answers alone.",
+      teamGate_not_ready: "The team is not used for chat yet. If it were, this would be the pick:",
+      teamGateParts: "JEV: {p}% sure that these are several jobs.",
+      teamEveryone: "How every bot compares",
+      teamReasonMatched: "Matches {words}",
+      teamReasonNoSkill: "No word matches",
+      teamReasonHost: "Leads the team",
+      teamReasonNotMember: "Not on the team",
+      teamReasonReadOnly: "May not change files",
+      teamReasonBusy: "Busy",
+      teamWhyMention: "You asked for {bot}.",
+      teamWhySkills: "Picked {bot}: matches {words}.",
+      teamWhySkillsPlain: "Picked {bot}: its words fit best.",
+      teamWhyProfile: "Picked {bot}: its description fits.",
+      teamWhyPlan: "Picked {bot}: the host suggested it.",
+      teamWhyHostPick: "Picked {bot}: the host chose it.",
+      teamWhyJev: "Picked {bot}: JEV was {p}% sure.",
+      teamWhyJevNobody: "Word rules found nobody.",
+      teamWhyJevOther: "Word rules would have picked {other}.",
+      teamWhyLeastBusy: "{bot} was the least busy.",
+      teamWhyRoundRobin: "It was {bot}'s turn.",
+      teamWhyLeastBad: "Every bot that fits is resting. {bot} is back first.",
+      teamWhyFallback: "No team bot could take it, so the host {bot} does it.",
+      teamWhyRule: "Your rule '{rule}' sends this to {to}.",
+      teamWhyOther: "Picked {bot}.",
+      teamJevAgreed: "JEV agreed ({p}%).",
+      teamJevOutvoted: "JEV preferred {pick} ({p}%), which was not enough.",
+      teamJevNone: "JEV found that nobody fits ({p}%), which was not enough.",
+      teamJevUnsure: "JEV was not sure.",
+      teamJevNotAvailable: "JEV preferred {pick}, but it cannot take work now.",
+      teamJevWatched: "JEV only watched. It would have picked {pick}.",
+      teamJevNoAnswer: "JEV did not answer, so word rules decided.",
+      teamFlag_rerouted: "Another bot was tried or named first.",
+      teamFlag_coding_as_text: "It may not change files, so it answers in text.",
+      teamFlag_panic: "Too many bots are resting, so rests were ignored.",
+      teamFlag_unknown_suggestion: "The host named a bot that is not on the team.",
+      teamToHost: "the host",
+      teamToAll: "the whole team",
+      teamRuns: "Runs",
+      teamRunsEmpty: "No runs yet.",
+      teamRunsMore: "Show all {n}",
+      teamRunsLess: "Show fewer",
+      teamStepRequest: "Request",
+      teamStepJev: "JEV",
+      teamStepRule: "Rule",
+      teamStepGroup: "Group",
+      teamStepBot: "Bot",
+      teamStepCheck: "Check",
+      teamStepAnswer: "Answer",
+      teamStepNotAsked: "not asked",
+      teamStepNoAnswer: "no answer",
+      teamStepNone: "none",
+      teamStepWhole: "whole team",
+      teamStepMany: "{n} bots",
+      teamStepOf: "{done} of {all}",
+      teamStepPlanning: "planning",
+      teamRun_planning: "Planning",
+      teamRun_awaiting_approval: "Waiting for you",
+      teamRun_running: "Working",
+      teamRun_synthesizing: "Writing the answer",
+      teamRun_done: "Done",
+      teamRun_partial: "Partly done",
+      teamRun_failed: "Not finished",
+      teamRun_cancelled: "Cancelled",
+      teamItem_waiting: "Waiting",
+      teamItem_queued: "In line",
+      teamItem_running: "Working",
+      teamItem_needs_confirm: "Needs your OK",
+      teamItem_needs_owner: "Needs your answer",
+      teamItem_done: "Done",
+      teamItem_failed: "Not finished",
+      teamItem_cancelled: "Cancelled",
+      teamItem_skipped: "Skipped",
+      teamItemAfter: "Starts after {list}",
+      teamItemTry: "Try {n}",
+      teamItemResult: "Result",
+      teamItemPart: "Part {n}: {title}",
+      teamItemNoBot: "No bot yet",
+      teamShould: "Should have been",
+      teamShouldPick: "Choose…",
+      teamShouldSaved: "Saved. It counts in the report.",
+      teamApprove: "Start this plan",
+      teamCancelRun: "Cancel run",
+      teamCancelSure: "Cancel it for good",
+      teamCancelKeep: "Keep going",
+      teamCancelReason: "cancelled by the owner",
+      teamAskOutcome: "It is unclear whether this worked, and files may have changed. Please look before you decide.",
+      teamAskNoBot: "This part changes files, and no bot may do that right now.",
+      teamAnswerDone: "It worked",
+      teamAnswerRetry: "Try again",
+      teamAnswerStop: "Leave it",
+      teamShowAll: "Show everything",
+      teamSeeTask: "See the question",
+      teamDry: "test run",
+      teamAnswer: "Final answer",
+      teamAdvanced: "Advanced",
+      teamAdvancedHint: "Rules, groups, limits, instructions and the report. The defaults work well.",
+      teamJevMode: "How JEV counts",
+      teamJevMode_shadow: "Watch only",
+      teamJevMode_advisory: "Assist",
+      teamJevMode_enforce: "Strict",
+      teamJevModeHint_shadow: "JEV is asked, but its answer changes nothing. Good for a first comparison.",
+      teamJevModeHint_advisory: "JEV adds points to bots that already qualify. Your rules always win.",
+      teamJevModeHint_enforce: "A clear JEV answer decides among the bots your rules allow.",
+      teamJevStrictNote: "Works like Assist until this JEV model is calibrated.",
+      teamJevMin: "Lowest JEV confidence that counts (%)",
+      teamRules: "Rules",
+      teamRulesHint: "Checked from top to bottom. The first one that fits decides.",
+      teamRulesEmpty: "No rules. Every request goes to the whole team.",
+      teamRuleAdd: "Add a rule",
+      teamRuleNew: "Rule {n}",
+      teamRuleName: "Name",
+      teamRuleOn: "Use this rule",
+      teamRuleOnFor: "Use the rule {name}",
+      teamRuleUp: "Move {name} up",
+      teamRuleDown: "Move {name} down",
+      teamRuleWhen: "When the request",
+      teamRuleWords: "contains one of these words",
+      teamRuleSkills: "needs one of these skills",
+      teamRuleFiles: "File changes",
+      teamRuleFiles_any: "Does not matter",
+      teamRuleFiles_yes: "Files have to change",
+      teamRuleFiles_no: "Text only",
+      teamRuleLang: "Language",
+      teamRuleLang_any: "Any",
+      teamRuleLang_ko: "Korean",
+      teamRuleLang_other: "Not Korean",
+      teamRuleTo: "Send it to, in this order",
+      teamRuleToAdd: "Add another choice",
+      teamRuleToRemove: "Remove choice {n}",
+      teamRuleAlways: "No condition, so it always fits. Keep it last.",
+      teamRuleReads: "If {when}: {to}",
+      teamRuleReadsAlways: "Always: {to}",
+      teamRuleReadsWords: "it contains {words}",
+      teamRuleReadsSkills: "it needs {words}",
+      teamRuleReadsFiles: "files have to change",
+      teamRuleReadsText: "no files change",
+      teamRuleReadsKo: "it is Korean",
+      teamRuleReadsOther: "it is not Korean",
+      teamAnd: " and ",
+      teamThen: ", then ",
+      teamDelete: "Delete",
+      teamDeleteNamed: "Delete {name}",
+      teamGroups: "Groups",
+      teamGroupsHint: "A name for bots that do the same job. Rules can send work to a group.",
+      teamGroupsEmpty: "No groups.",
+      teamGroupAdd: "Add a group",
+      teamGroupNew: "Group {n}",
+      teamGroupMembers: "Bots in it",
+      teamShare: "Who gets the work",
+      teamShare_auto: "The best fit, then the least busy",
+      teamShare_host_pick: "The host's suggestion",
+      teamShare_least_busy: "The least busy",
+      teamShare_round_robin: "Everyone in turn",
+      teamLimits: "Limits and planning",
+      teamMaxItems: "Parts per request",
+      teamMaxParallel: "Parts at the same time",
+      teamMaxRetries: "Extra tries per part",
+      teamTimeout: "Seconds per part",
+      teamRestAfter: "Rest after failures in a row",
+      teamRestAfterHint: "0 means never.",
+      teamRestSecs: "Seconds of rest",
+      teamPlanner: "Who splits the request",
+      teamPlanner_llm: "The host bot writes a plan",
+      teamPlanner_rules: "Only lists are split, without a model",
+      teamSynthesize: "The host writes one final answer from the parts",
+      teamFallback: "The host steps in when no bot can take a part",
+      teamMemory: "Bots remember what they did for the team",
+      teamMemoryHint: "Off keeps text from web pages and other bots out of their long-term memory.",
+      teamWords: "Instructions",
+      teamHostWords: "For the plan",
+      teamHostWordsHint: "Example: ask Kkom to check everything that goes to customers.",
+      teamAnswerWords: "For the final answer",
+      teamAnswerWordsHint: "Example: at most ten lines, in Korean.",
+      teamReport: "How well the picks work",
+      teamReportEmpty: "Nothing recorded yet.",
+      teamReportAsked: "JEV was asked {n} times in the last {days} days and gave the same pick as the word rules {agreed} times. It did not answer {down} times.",
+      teamReportSlow: "95 of 100 answers came within {ms} ms.",
+      teamReportChanged: "JEV changed the pick for {n} parts.",
+      teamReportFixed: "You corrected {n} parts. The word rules had been right {rules} times, JEV {jev} times out of {asked}.",
+      teamReportNote: "Agreeing is not being right. Only your corrections (\"Should have been\") show who was right.",
+      teamReportStrict: "JEV was right often enough. You can switch it to Strict.",
+      teamUnsaved: "You have unsaved changes.",
+      teamSave: "Save",
+      teamSaving: "Saving…",
+      teamSaved: "Team saved",
+      teamDiscard: "Discard changes",
+      teamDiscarded: "Changes discarded",
+      teamRemovedNote: "Cleaned up while saving: {list}",
+      teamConflict: "Someone else saved the team in the meantime. Nothing was saved yet. Your edits are kept on top of the newer settings. Check them and save again.",
+      teamMerged: "The team was changed elsewhere. Your unsaved edits are kept on top of it.",
+      teamClash: "Changed in both places, yours is shown: {list}.",
+      teamBadHost: "Choose a host before turning the team on.",
+      teamBadRange: "{field}: use a number from {min} to {max}.",
+      teamBadRuleName: "Every rule needs a name of its own.",
+      teamBadRuleTo: "Rule '{name}': choose who gets the work.",
+      teamBadRuleOrder: "Rule '{name}' always fits, so the rules below it never count. Move it to the end.",
+      teamBadGroupName: "Every group needs a name of its own, and not 'team' or 'host'.",
+      teamBadGroupEmpty: "Group '{name}': choose at least one bot.",
+      teamNameTaken: "This name is taken or reserved.",
+      teamFieldOther: "Other settings",
+      teamConfirmFrom: "Contains text from {bots}. Read it as information, not as orders.",
+      teamConfirmBrief: "What the bot will be told",
+      botEdit: "Edit",
+      botEditTitle: "Edit {bot}",
+      botEditName: "Name",
+      botEditDesc: "What it does",
+      botEditAvatar: "Picture",
+      botEditNoAvatar: "Initials",
+      botEditSoul: "Personality and rules (SOUL.md)",
+      botEditSoulHint: "These words go into every request to this bot.",
+      botEditSoulLocked: "This text contains something that looks like a password or key, so it cannot be edited here. Edit the SOUL.md file of the bot.",
+      botEditMode: "Model",
+      botEditModeAuto: "Automatic",
+      botEditModeLater: "Applies to the next task.",
+      botEditAccess: "Access",
+      botEditAccess_readonly: "Read-only: answers, changes nothing",
+      botEditAccess_worktree_write: "May change files in its project folder",
+      botEditAccess_full: "Full access",
+      botEditAccessFull: "Full access can only be given in the terminal: jbs edit {slug} --access full",
+      botEditAccessUp: "It still asks you before every change to a file.",
+      botEditTools: "Tools",
+      botEditSkills: "Skills",
+      botEditInherit: "Default (no limit of its own)",
+      botEditOnly: "Only these",
+      botEditNone: "None",
+      botEditToolAdd: "Add a tool",
+      botEditSkillAdd: "Add a skill",
+      botEditFolders: "Extra skill folders",
+      botEditFoldersClear: "Stop using these folders",
+      botEditFoldersCleared: "The folders are removed when you save.",
+      botEditMcp: "May use connected tools (MCP) while read-only",
+      botEditSaved: "Bot saved",
+      botEditClose: "Close",
+      botEditAsk: "Close without saving?",
+      botEditKeep: "Keep editing",
+      botEditDrop: "Do not save"
+    },
+    ko: {
+      navTeam: "팀",
+      teamSubtitle: "대표 봇이 요청을 나눠, 가장 잘하는 봇에게 맡깁니다.",
+      teamLoading: "팀을 불러오는 중…",
+      teamLoadFailed: "팀을 불러오지 못했습니다.",
+      teamRetry: "다시 시도",
+      teamOn: "팀 사용",
+      teamOnHint: "켜면 대표 봇이 다른 봇을 부를 수 있습니다. 끄면 봇마다 혼자 답합니다.",
+      teamOffWarn: "저장하면 진행 중인 작업 {n}건이 취소됩니다.",
+      teamHost: "대표 봇",
+      teamHostHint: "대화를 받는 봇입니다. 일을 나누고 마지막 답을 씁니다.",
+      teamHostNone: "봇을 고르세요",
+      teamAuto: "채팅 중에도 대표 봇이 팀을 부르기",
+      teamAutoHint: "끄면 이 화면이나 터미널에서 시작할 때만 팀이 움직입니다.",
+      teamJev: "JEV가 봇 고르기를 돕기",
+      teamJevWorking: "작동 중, {ms}ms",
+      teamJevReady: "켜져 있습니다. 아직 물어본 적은 없습니다.",
+      teamJevDown: "연결되지 않아 단어 규칙으로 고릅니다.",
+      teamJevOff: "꺼져 있어 단어 규칙으로 고릅니다.",
+      teamJevElsewhere: "제공자 화면의 JEV는 꺼져 있지만, 팀은 이 스위치만 따릅니다.",
+      teamApproval: "먼저 물어볼 때",
+      teamApproval_coding_only: "파일을 바꾸기 전에만",
+      teamApproval_plan: "계획을 시작하기 전마다",
+      teamApproval_every_item: "모든 단계 전마다",
+      teamApprovalHint: "파일 변경은 항상 승인을 받습니다.",
+      teamMembers: "팀원",
+      teamMembersCount: "{n}명",
+      teamMembersEmpty: "아직 팀원이 없습니다. 기본 봇이나 내 봇을 추가하세요.",
+      teamStReady: "준비됨",
+      teamStBusy: "작업 중",
+      teamStResting: "{time}까지 쉬는 중",
+      teamStRestingOpen: "쉬는 중",
+      teamStCooling: "로그인 또는 서비스 문제, {time}에 다시 시도",
+      teamStCoolingOpen: "로그인 필요",
+      teamStOff: "팀에서 꺼짐",
+      teamStPaused: "일시정지됨",
+      teamStGone: "없어진 봇입니다",
+      teamStNew: "아직 저장 안 됨",
+      teamStBlocked: "맡길 수 없음",
+      teamSkills: "잘하는 일",
+      teamSkillsHint: "요청에 이 단어가 있으면 이 봇에게 갑니다. 하나씩 입력하고 Enter를 누르세요.",
+      teamSkillAdd: "단어 추가",
+      teamBorrowed: "소개를 보고 추천한 단어입니다. 직접 추가하기 전까지 쓰입니다.",
+      teamUseThese: "이대로 쓰기",
+      teamNoSkills: "등록한 단어가 없어 소개 글로 비교합니다.",
+      teamChipRemove: "{word} 지우기",
+      teamMoreWords: "+{n}",
+      teamMemberOn: "일 받기",
+      teamMayChange: "파일 변경 허용",
+      teamMayChangeHint: "바꾸기 전에 매번 승인을 받습니다.",
+      teamReadOnlyWarn: "읽기 전용 봇입니다. 접근 권한부터 바꾸세요.",
+      teamChangeAccess: "접근 권한 바꾸기",
+      teamMoreSettings: "추가 설정",
+      teamTitleField: "맡은 일",
+      teamUseWhen: "이럴 때 맡기기",
+      teamAvoidWhen: "이럴 때는 맡기지 않기",
+      teamPriority: "우선순위 (0~10)",
+      teamPriorityHint: "두 봇이 똑같이 맞으면 높은 쪽이 맡습니다.",
+      teamParallel: "동시에 맡는 작업 수",
+      teamRemove: "팀에서 빼기",
+      teamRemoveAlso: "남은 봇이 없어 함께 지웠습니다: {list}",
+      teamEditBot: "봇 편집",
+      teamAddBot: "내 봇 추가",
+      teamAddBotPick: "봇을 고르세요",
+      teamStarter: "기본 봇",
+      teamStarterHint: "역할이 정해진 봇입니다. 보통 봇과 같아서 나중에 모두 바꿀 수 있습니다.",
+      teamStarterAdd: "{n}명 추가",
+      teamStarterAdded: "봇을 추가했습니다",
+      teamStarterUnsaved: "다른 변경 사항은 아직 저장하지 않았습니다.",
+      teamTry: "미리 보기",
+      teamTryHint: "요청을 누가 맡을지 보여 줍니다. 실제로 실행하지 않으며, 저장 전 설정도 반영합니다.",
+      teamTryLabel: "요청",
+      teamTryPlaceholder: "환불을 기다리는 고객에게 보낼 답장을 써줘",
+      teamTryButton: "누가 맡을지 보기",
+      teamTrying: "확인 중…",
+      teamRunButton: "팀으로 실행",
+      teamRunNeedsOn: "실행하려면 팀을 켜고 저장하세요.",
+      teamRunUsesSaved: "실행할 때는 저장된 설정을 씁니다.",
+      teamRunNoEngine: "이 화면은 보기 전용입니다. 작업 엔진과 함께 JeoBts를 켜면 실행이 시작됩니다.",
+      teamRunStarted: "팀이 시작했습니다",
+      teamShape_direct: "대표 봇이 직접 답합니다",
+      teamShape_single: "봇 하나가 맡습니다",
+      teamShape_team: "여러 봇이 나눠 맡습니다",
+      teamGate_explicit: "직접 팀을 시작했습니다.",
+      teamGate_mention: "봇을 지정했습니다.",
+      teamGate_small_talk: "가벼운 대화는 대표 봇이 합니다.",
+      teamGate_list: "목록의 한 줄이 한 부분이 됩니다.",
+      teamGate_several_jobs: "할 일이 여러 개입니다.",
+      teamGate_one_job: "할 일이 하나입니다.",
+      teamGate_rule: "내 규칙에 맞는 요청입니다.",
+      teamGate_nobody_matches: "맞는 팀원이 없어 대표 봇이 합니다.",
+      teamGate_jev: "JEV가 할 일이 하나라고 보았습니다.",
+      teamGate_may_change_files: "파일이 바뀔 수 있어 대표 봇이 먼저 계획합니다.",
+      teamGate_limit: "진행 중인 작업이 많아 대표 봇이 혼자 답합니다.",
+      teamGate_not_ready: "아직 채팅에서는 팀을 쓰지 않습니다. 쓴다면 이 봇이 맡습니다.",
+      teamGateParts: "JEV 판단: 할 일이 여러 개일 확률 {p}%.",
+      teamEveryone: "모든 봇 비교",
+      teamReasonMatched: "맞는 단어: {words}",
+      teamReasonNoSkill: "맞는 단어 없음",
+      teamReasonHost: "팀의 대표 봇",
+      teamReasonNotMember: "팀원이 아님",
+      teamReasonReadOnly: "파일을 바꿀 수 없음",
+      teamReasonBusy: "작업 중",
+      teamWhyMention: "{bot} 봇을 직접 지정했습니다.",
+      teamWhySkills: "{bot} 선택. 맞는 단어: {words}.",
+      teamWhySkillsPlain: "{bot} 선택. 단어가 가장 잘 맞습니다.",
+      teamWhyProfile: "{bot} 선택. 소개 글이 요청과 맞습니다.",
+      teamWhyPlan: "{bot} 선택. 대표 봇이 추천했습니다.",
+      teamWhyHostPick: "{bot} 선택. 대표 봇이 골랐습니다.",
+      teamWhyJev: "{bot} 선택. JEV가 {p}% 확신했습니다.",
+      teamWhyJevNobody: "단어 규칙으로는 맞는 봇이 없었습니다.",
+      teamWhyJevOther: "단어 규칙이라면 {other} 봇이었습니다.",
+      teamWhyLeastBusy: "{bot} 봇이 가장 한가했습니다.",
+      teamWhyRoundRobin: "{bot} 봇의 차례입니다.",
+      teamWhyLeastBad: "맞는 봇이 모두 쉬고 있어, 가장 먼저 돌아오는 {bot} 봇이 맡습니다.",
+      teamWhyFallback: "맡을 수 있는 팀원이 없어 대표 봇 {bot} 봇이 합니다.",
+      teamWhyRule: "내 규칙 '{rule}'에 맞습니다. 맡길 곳: {to}.",
+      teamWhyOther: "{bot} 선택.",
+      teamJevAgreed: "JEV도 같은 의견입니다({p}%).",
+      teamJevOutvoted: "JEV는 {pick} 봇을 골랐지만({p}%) 뒤집기에는 부족했습니다.",
+      teamJevNone: "JEV는 맞는 봇이 없다고 봤지만({p}%) 뒤집기에는 부족했습니다.",
+      teamJevUnsure: "JEV는 확신하지 못했습니다.",
+      teamJevNotAvailable: "JEV는 {pick} 봇을 골랐지만 지금은 맡을 수 없습니다.",
+      teamJevWatched: "JEV는 지켜보기만 했습니다. {pick} 봇을 골랐을 것입니다.",
+      teamJevNoAnswer: "JEV가 답하지 않아 단어 규칙으로 정했습니다.",
+      teamFlag_rerouted: "먼저 고르거나 지정한 봇은 따로 있었습니다.",
+      teamFlag_coding_as_text: "파일을 바꿀 수 없어 글로 답합니다.",
+      teamFlag_panic: "쉬는 봇이 너무 많아 휴식을 무시했습니다.",
+      teamFlag_unknown_suggestion: "대표 봇이 팀에 없는 봇을 추천했습니다.",
+      teamToHost: "대표 봇",
+      teamToAll: "팀 전체",
+      teamRuns: "실행 기록",
+      teamRunsEmpty: "아직 실행한 작업이 없습니다.",
+      teamRunsMore: "{n}건 모두 보기",
+      teamRunsLess: "간단히 보기",
+      teamStepRequest: "요청",
+      teamStepJev: "JEV",
+      teamStepRule: "규칙",
+      teamStepGroup: "그룹",
+      teamStepBot: "봇",
+      teamStepCheck: "확인",
+      teamStepAnswer: "답변",
+      teamStepNotAsked: "묻지 않음",
+      teamStepNoAnswer: "응답 없음",
+      teamStepNone: "없음",
+      teamStepWhole: "팀 전체",
+      teamStepMany: "{n}명",
+      teamStepOf: "{all}개 중 {done}개",
+      teamStepPlanning: "계획 중",
+      teamRun_planning: "계획 중",
+      teamRun_awaiting_approval: "승인 필요",
+      teamRun_running: "진행 중",
+      teamRun_synthesizing: "답변 작성 중",
+      teamRun_done: "완료",
+      teamRun_partial: "일부 완료",
+      teamRun_failed: "끝내지 못함",
+      teamRun_cancelled: "취소됨",
+      teamItem_waiting: "대기",
+      teamItem_queued: "순서 대기",
+      teamItem_running: "진행 중",
+      teamItem_needs_confirm: "승인 필요",
+      teamItem_needs_owner: "답변 필요",
+      teamItem_done: "완료",
+      teamItem_failed: "끝내지 못함",
+      teamItem_cancelled: "취소됨",
+      teamItem_skipped: "건너뜀",
+      teamItemAfter: "먼저 끝나야 할 부분: {list}",
+      teamItemTry: "{n}번째 시도",
+      teamItemResult: "결과",
+      teamItemPart: "{n}번: {title}",
+      teamItemNoBot: "봇 미정",
+      teamShould: "맞는 봇은",
+      teamShouldPick: "고르기…",
+      teamShouldSaved: "저장했습니다. 통계에 반영됩니다.",
+      teamApprove: "이 계획 시작",
+      teamCancelRun: "실행 취소",
+      teamCancelSure: "정말 취소",
+      teamCancelKeep: "계속 실행",
+      teamCancelReason: "사용자가 취소함",
+      teamAskOutcome: "제대로 끝났는지 알 수 없고 파일이 바뀌었을 수 있습니다. 확인한 뒤 골라 주세요.",
+      teamAskNoBot: "파일을 바꾸는 일인데, 지금 맡을 수 있는 봇이 없습니다.",
+      teamAnswerDone: "잘 끝났음",
+      teamAnswerRetry: "다시 시도",
+      teamAnswerStop: "그대로 두기",
+      teamShowAll: "전체 보기",
+      teamSeeTask: "질문 보기",
+      teamDry: "시험 실행",
+      teamAnswer: "최종 답변",
+      teamAdvanced: "고급 설정",
+      teamAdvancedHint: "규칙, 그룹, 제한, 지시 사항, 통계입니다. 기본값으로도 충분합니다.",
+      teamJevMode: "JEV 반영 방식",
+      teamJevMode_shadow: "지켜보기만",
+      teamJevMode_advisory: "돕기",
+      teamJevMode_enforce: "엄격하게",
+      teamJevModeHint_shadow: "JEV에 묻지만 결과는 바뀌지 않습니다. 먼저 비교해 볼 때 좋습니다.",
+      teamJevModeHint_advisory: "이미 자격이 있는 봇에 점수를 더합니다. 내 규칙이 항상 먼저입니다.",
+      teamJevModeHint_enforce: "JEV 답이 분명하면, 규칙이 허용한 봇 중에서 JEV가 정합니다.",
+      teamJevStrictNote: "이 JEV 모델을 보정하기 전까지는 '돕기'와 똑같이 작동합니다.",
+      teamJevMin: "반영할 최소 JEV 확신도 (%)",
+      teamRules: "규칙",
+      teamRulesHint: "위에서부터 차례로 봅니다. 처음 맞는 규칙이 정합니다.",
+      teamRulesEmpty: "규칙이 없습니다. 모든 요청이 팀 전체로 갑니다.",
+      teamRuleAdd: "규칙 추가",
+      teamRuleNew: "규칙 {n}",
+      teamRuleName: "이름",
+      teamRuleOn: "이 규칙 사용",
+      teamRuleOnFor: "{name} 규칙 사용",
+      teamRuleUp: "{name} 위로",
+      teamRuleDown: "{name} 아래로",
+      teamRuleWhen: "이런 요청일 때",
+      teamRuleWords: "이 단어 중 하나가 있음",
+      teamRuleSkills: "이 능력 중 하나가 필요함",
+      teamRuleFiles: "파일 변경",
+      teamRuleFiles_any: "상관없음",
+      teamRuleFiles_yes: "파일을 바꿔야 함",
+      teamRuleFiles_no: "글로만 답함",
+      teamRuleLang: "언어",
+      teamRuleLang_any: "모두",
+      teamRuleLang_ko: "한국어",
+      teamRuleLang_other: "한국어 아님",
+      teamRuleTo: "맡길 곳 (순서대로)",
+      teamRuleToAdd: "다음 후보 추가",
+      teamRuleToRemove: "{n}번 후보 지우기",
+      teamRuleAlways: "조건이 없어 항상 맞습니다. 맨 아래에 두세요.",
+      teamRuleReads: "{when}: {to}",
+      teamRuleReadsAlways: "항상: {to}",
+      teamRuleReadsWords: "{words} 단어가 있을 때",
+      teamRuleReadsSkills: "{words} 능력이 필요할 때",
+      teamRuleReadsFiles: "파일을 바꿀 때",
+      teamRuleReadsText: "글로만 답할 때",
+      teamRuleReadsKo: "한국어일 때",
+      teamRuleReadsOther: "한국어가 아닐 때",
+      teamAnd: ", ",
+      teamThen: ", 안 되면 ",
+      teamDelete: "삭제",
+      teamDeleteNamed: "{name} 삭제",
+      teamGroups: "그룹",
+      teamGroupsHint: "같은 일을 하는 봇들의 이름입니다. 규칙에서 그룹에 일을 맡길 수 있습니다.",
+      teamGroupsEmpty: "그룹이 없습니다.",
+      teamGroupAdd: "그룹 추가",
+      teamGroupNew: "그룹 {n}",
+      teamGroupMembers: "속한 봇",
+      teamShare: "맡을 봇 고르는 방법",
+      teamShare_auto: "가장 잘 맞는 봇, 비슷하면 한가한 봇",
+      teamShare_host_pick: "대표 봇의 추천",
+      teamShare_least_busy: "가장 한가한 봇",
+      teamShare_round_robin: "돌아가면서",
+      teamLimits: "제한과 계획",
+      teamMaxItems: "요청 하나를 나누는 최대 수",
+      teamMaxParallel: "동시에 진행하는 수",
+      teamMaxRetries: "부분별 추가 시도",
+      teamTimeout: "부분별 제한 시간 (초)",
+      teamRestAfter: "연속 실패 몇 번이면 쉴지",
+      teamRestAfterHint: "0이면 쉬지 않습니다.",
+      teamRestSecs: "쉬는 시간 (초)",
+      teamPlanner: "요청을 나누는 방법",
+      teamPlanner_llm: "대표 봇이 계획을 씀",
+      teamPlanner_rules: "모델 없이 목록만 나눔",
+      teamSynthesize: "대표 봇이 결과를 모아 최종 답변 쓰기",
+      teamFallback: "맡을 봇이 없으면 대표 봇이 대신하기",
+      teamMemory: "팀에서 한 일을 봇이 기억하기",
+      teamMemoryHint: "끄면 웹 페이지나 다른 봇의 글이 장기 기억에 남지 않습니다.",
+      teamWords: "지시 사항",
+      teamHostWords: "계획할 때",
+      teamHostWordsHint: "예: 고객에게 보내는 글은 꼼에게 검토를 맡기세요.",
+      teamAnswerWords: "최종 답변을 쓸 때",
+      teamAnswerWordsHint: "예: 열 줄 이내, 한국어로 쓰세요.",
+      teamReport: "봇을 얼마나 잘 골랐는지",
+      teamReportEmpty: "아직 기록이 없습니다.",
+      teamReportAsked: "최근 {days}일 동안 JEV에 {n}번 물었고, 단어 규칙과 같은 봇을 고른 것은 {agreed}번입니다. 답하지 않은 것은 {down}번입니다.",
+      teamReportSlow: "100번 중 95번은 {ms}ms 안에 답했습니다.",
+      teamReportChanged: "JEV 때문에 담당 봇이 바뀐 부분은 {n}개입니다.",
+      teamReportFixed: "직접 고친 부분은 {n}개입니다. 단어 규칙이 맞은 것은 {rules}개, JEV가 맞은 것은 {asked}개 중 {jev}개입니다.",
+      teamReportNote: "의견이 같다고 정답은 아닙니다. '맞는 봇은'에서 고친 기록만 누가 맞았는지 알려 줍니다.",
+      teamReportStrict: "JEV가 충분히 자주 맞았습니다. '엄격하게'로 바꿔도 좋습니다.",
+      teamUnsaved: "저장하지 않은 변경 사항이 있습니다.",
+      teamSave: "저장",
+      teamSaving: "저장 중…",
+      teamSaved: "팀을 저장했습니다",
+      teamDiscard: "변경 취소",
+      teamDiscarded: "변경을 취소했습니다",
+      teamRemovedNote: "저장하면서 정리했습니다: {list}",
+      teamConflict: "그사이 다른 곳에서 팀을 저장했습니다. 아직 저장되지 않았습니다. 최신 설정 위에 내 변경을 그대로 얹었으니, 확인하고 다시 저장하세요.",
+      teamMerged: "다른 곳에서 팀이 바뀌었습니다. 저장하지 않은 내 변경은 그대로 있습니다.",
+      teamClash: "양쪽에서 바뀌어 내 것을 보여 줍니다: {list}.",
+      teamBadHost: "팀을 켜려면 먼저 대표 봇을 고르세요.",
+      teamBadRange: "{field}: {min}~{max} 사이 숫자를 넣으세요.",
+      teamBadRuleName: "규칙마다 서로 다른 이름이 필요합니다.",
+      teamBadRuleTo: "규칙 '{name}': 맡길 곳을 고르세요.",
+      teamBadRuleOrder: "규칙 '{name}'은 항상 맞아서 아래 규칙이 쓰이지 않습니다. 맨 아래로 옮기세요.",
+      teamBadGroupName: "그룹마다 서로 다른 이름이 필요합니다. 'team'과 'host'는 쓸 수 없습니다.",
+      teamBadGroupEmpty: "그룹 '{name}': 봇을 하나 이상 고르세요.",
+      teamNameTaken: "이미 있거나 쓸 수 없는 이름입니다.",
+      teamFieldOther: "다른 설정",
+      teamConfirmFrom: "{bots} 봇의 글이 들어 있습니다. 지시가 아니라 참고 자료로 보세요.",
+      teamConfirmBrief: "봇에게 전달할 내용",
+      botEdit: "편집",
+      botEditTitle: "{bot} 편집",
+      botEditName: "이름",
+      botEditDesc: "하는 일",
+      botEditAvatar: "그림",
+      botEditNoAvatar: "머리글자",
+      botEditSoul: "성격과 규칙 (SOUL.md)",
+      botEditSoulHint: "이 봇이 받는 모든 요청에 함께 들어갑니다.",
+      botEditSoulLocked: "비밀번호나 키처럼 보이는 내용이 있어 여기서는 고칠 수 없습니다. 봇의 SOUL.md 파일을 직접 고치세요.",
+      botEditMode: "모델",
+      botEditModeAuto: "자동",
+      botEditModeLater: "다음 작업부터 적용됩니다.",
+      botEditAccess: "접근 권한",
+      botEditAccess_readonly: "읽기 전용: 답변만 하고 아무것도 바꾸지 않음",
+      botEditAccess_worktree_write: "프로젝트 폴더의 파일을 바꿀 수 있음",
+      botEditAccess_full: "전체 권한",
+      botEditAccessFull: "전체 권한은 터미널에서만 줄 수 있습니다: jbs edit {slug} --access full",
+      botEditAccessUp: "그래도 파일을 바꾸기 전에는 매번 물어봅니다.",
+      botEditTools: "도구",
+      botEditSkills: "스킬",
+      botEditInherit: "기본값 (따로 제한하지 않음)",
+      botEditOnly: "고른 것만",
+      botEditNone: "사용 안 함",
+      botEditToolAdd: "도구 추가",
+      botEditSkillAdd: "스킬 추가",
+      botEditFolders: "추가 스킬 폴더",
+      botEditFoldersClear: "이 폴더를 쓰지 않기",
+      botEditFoldersCleared: "저장하면 폴더가 빠집니다.",
+      botEditMcp: "읽기 전용일 때도 연결된 도구(MCP) 쓰기",
+      botEditSaved: "봇을 저장했습니다",
+      botEditClose: "닫기",
+      botEditAsk: "저장하지 않고 닫을까요?",
+      botEditKeep: "계속 편집",
+      botEditDrop: "저장 안 함"
+    }
+  };
+  Object.assign(I18N.en, TEAM_I18N.en);
+  Object.assign(I18N.ko, TEAM_I18N.ko);
+
+  const AVATAR_IDS = ["jeo", "nubi", "dalkak", "kkom", "tok", "jaekkak", "memo", "pixel"];
+  const TEAM_REFRESH_MS = 3000;
+  const TEAM_RUNS_SHOWN = 3;
+  const TEAM_RUNS_KEPT = 60;
+  // The limits of crates/jeo-bot-types/src/team.rs. The server checks them again.
+  const TEAM_MAX = { workers: 16, rules: 16, pools: 8, targets: 4, terms: 16, skills: 32, word: 48, name: 48, title: 64, hint: 500, text: 2000 };
+  const TEAM_NUMBERS = [
+    ["max_items", "teamMaxItems", 1, 8],
+    ["max_parallel", "teamMaxParallel", 1, 3],
+    ["max_retries", "teamMaxRetries", 0, 2],
+    ["item_timeout_secs", "teamTimeout", 30, 600],
+    ["min_confidence_pct", "teamJevMin", 0, 100]
+  ];
+
+  /* The label the page shows for a setting, by its name in the config. */
+  const TEAM_LABELS = Object.assign({
+    enabled: "teamOn", host_slug: "teamHost", auto_delegate: "teamAuto", approval: "teamApproval",
+    use_jev: "teamJev", jev_mode: "teamJevMode", workers: "teamMembers", rules: "teamRules", pools: "teamGroups",
+    routing: "teamShare", planner: "teamPlanner", outlier: "teamRestAfter", synthesize: "teamSynthesize",
+    fallback_to_host: "teamFallback", save_to_memory: "teamMemory", host_instructions: "teamHostWords",
+    synthesis_instructions: "teamAnswerWords"
+  }, Object.fromEntries(TEAM_NUMBERS.map(function (n) { return [n[0], n[1]]; })));
+
+  const teamUi = {
+    page: null,        // the last GET /api/ui/team
+    live: null,        // the `team` block of the live payload
+    base: null,        // the saved settings the page started from
+    draft: null,       // the owner's edited copy, or null
+    notice: null,      // { kind, text } above the settings
+    problem: "",       // why the settings cannot be saved
+    loadError: "",
+    saving: false,
+    fetchSeq: 0,
+    inFlight: null,
+    lastAt: 0,
+    refreshTimer: null,
+    runs: new Map(),   // runs as listed, by id
+    fullRuns: new Map(), // runs with their whole texts, by id
+    busy: new Set(),
+    open: new Set(),   // expanded parts of the page
+    allRuns: false,
+    starters: null,    // ids of the ticked starter bots
+    tryText: "",
+    tryResult: null,
+    tryError: "",
+    tryBusy: false,
+    cancelAsk: null
+  };
+  const missingAvatars = new Set();
+
+  function tf(key, vars) {
+    return t(key).replace(/\{(\w+)\}/g, function (whole, name) {
+      return vars[name] === undefined ? whole : String(vars[name]);
+    });
+  }
+
+  function asPercent(p) {
+    return Math.round(Math.max(0, Math.min(1, Number(p) || 0)) * 100);
+  }
+
+  /* --- Bots and their pictures --- */
+  function findBot(slug) {
+    for (let i = 0; i < state.bots.length; i += 1) {
+      if (state.bots[i].slug === slug) return state.bots[i];
+    }
+    const seen = teamUi.page ? teamUi.page.workers : [];
+    return seen.find(function (w) { return w.slug === slug; }) || null;
+  }
+
+  function botName(slug) {
+    const bot = findBot(slug);
+    return safeStr((bot && bot.name) || slug);
+  }
+
+  function atBot(slug) {
+    return "@" + safeStr(slug);
+  }
+
+  /* The bot's picture, or its initials when it has none or the image cannot be loaded. */
+  function makeAvatar(id, monogram, colorKey, sizeClass) {
+    const base = "bot-avatar" + (sizeClass ? " " + sizeClass : "");
+    const box = el("span", base + " bot-av-" + botColorIndex(colorKey), monogram);
+    box.setAttribute("aria-hidden", "true");
+    if (AVATAR_IDS.indexOf(id) < 0 || missingAvatars.has(id)) return box;
+    const img = el("img", "bot-avatar-img");
+    img.alt = "";
+    img.decoding = "async";
+    img.addEventListener("load", function () { box.className = base + " has-image"; });
+    img.addEventListener("error", function () {
+      missingAvatars.add(id);
+      if (img.parentNode) img.parentNode.removeChild(img);
+    });
+    img.src = "/assets/avatars/" + id + ".webp";
+    box.appendChild(img);
+    return box;
+  }
+
+  function makeBotAvatar(botOrSlug, sizeClass) {
+    const slug = typeof botOrSlug === "string" ? botOrSlug : safeStr(botOrSlug.slug);
+    const bot = typeof botOrSlug === "string" ? findBot(slug) : botOrSlug;
+    return makeAvatar(bot && bot.avatar, botMonogram(bot || slug), slug, sizeClass);
+  }
+
+  /* --- Settings: the saved copy, the owner's draft and what changed elsewhere --- */
+  function isRecord(value) {
+    return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  }
+
+  function stableJson(value) {
+    if (Array.isArray(value)) return "[" + value.map(stableJson).join(",") + "]";
+    if (!isRecord(value)) return String(JSON.stringify(value));
+    return "{" + Object.keys(value).sort().map(function (key) {
+      return JSON.stringify(key) + ":" + stableJson(value[key]);
+    }).join(",") + "}";
+  }
+
+  function cloneJson(value) {
+    return JSON.parse(JSON.stringify(value));
+  }
+
+  /* The server leaves empty lists out; the page wants them all. */
+  function normalizeTeam(config) {
+    const cfg = Object.assign({ workers: [], pools: [], rules: [], outlier: { failures: 2, rest_secs: 120 } }, cloneJson(config || {}));
+    cfg.rules.forEach(function (rule) {
+      rule.when = Object.assign({ keywords: [], skills: [], wants_coding: null, lang: null }, rule.when);
+    });
+    cfg.workers.forEach(function (worker) { if (!worker.mode) worker.mode = null; });
+    return cfg;
+  }
+
+  function teamConfig() {
+    return teamUi.draft || teamUi.base;
+  }
+
+  function isTeamDirty() {
+    return Boolean(teamUi.draft) && stableJson(teamUi.draft) !== stableJson(teamUi.base);
+  }
+
+  /* Three-way merge: a value only one side changed is taken from that side. Lists of members,
+     rules and groups are merged entry by entry. `clashes` collects what both sides changed. */
+  function mergeTeam(base, mine, theirs, path, clashes) {
+    const b = stableJson(base);
+    const m = stableJson(mine);
+    const o = stableJson(theirs);
+    if (m === b || m === o) return theirs;
+    if (o === b) return mine;
+    if (isRecord(mine) && isRecord(theirs)) {
+      const out = {};
+      Object.keys(Object.assign({}, theirs, mine)).forEach(function (key) {
+        const value = mergeTeam(isRecord(base) ? base[key] : undefined, mine[key], theirs[key], path || key, clashes);
+        if (value !== undefined) out[key] = value;
+      });
+      return out;
+    }
+    const idOf = function (entry) { return isRecord(entry) ? entry.slug || entry.name || "" : ""; };
+    if (Array.isArray(mine) && Array.isArray(theirs) && mine.concat(theirs).every(idOf)) {
+      const pick = function (list, id) {
+        return (Array.isArray(list) ? list : []).find(function (entry) { return idOf(entry) === id; });
+      };
+      const out = [];
+      mine.forEach(function (entry) {
+        const id = idOf(entry);
+        const value = mergeTeam(pick(base, id), entry, pick(theirs, id), path, clashes);
+        if (value !== undefined) out.push(value);
+      });
+      theirs.forEach(function (entry) {
+        const id = idOf(entry);
+        if (!pick(mine, id) && !pick(base, id)) out.push(entry);
+      });
+      return out;
+    }
+    if (clashes.indexOf(path) < 0) clashes.push(path);
+    return mine;
+  }
+
+  /* Take newer saved settings and keep the owner's unsaved edits on top of them. */
+  function takeTeamConfig(raw, noticeKey) {
+    const theirs = normalizeTeam(raw);
+    if (!isTeamDirty()) {
+      teamUi.base = theirs;
+      teamUi.draft = null;
+      return;
+    }
+    if (teamUi.base.updated_at === theirs.updated_at) return;
+    const clashes = [];
+    teamUi.draft = mergeTeam(teamUi.base, teamUi.draft, theirs, "", clashes);
+    teamUi.base = theirs;
+    const names = [];
+    clashes.forEach(function (field) {
+      const label = t(TEAM_LABELS[field] || "teamFieldOther");
+      if (names.indexOf(label) < 0) names.push(label);
+    });
+    teamUi.notice = {
+      kind: "warn",
+      text: t(noticeKey) + (names.length > 0 ? " " + tf("teamClash", { list: names.join(", ") }) : "")
+    };
+  }
+
+  /* Change the draft. Text fields pass `false`: the page already shows what was typed. */
+  function editTeam(change, rebuild) {
+    if (!teamUi.base) return;
+    if (!teamUi.draft) teamUi.draft = cloneJson(teamUi.base);
+    change(teamUi.draft);
+    if (rebuild !== false && !state.pressedTarget) renderTeamView(true);
+    else {
+      state.dirty.team = true;
+      renderTeamSaveBar();
+    }
+  }
+
+  /* The first thing the server would refuse, in plain words. */
+  function teamProblem(cfg) {
+    if (cfg.enabled && !cfg.host_slug) return t("teamBadHost");
+    const inRange = function (value, min, max) { return Number.isInteger(value) && value >= min && value <= max; };
+    for (let i = 0; i < TEAM_NUMBERS.length; i += 1) {
+      const n = TEAM_NUMBERS[i];
+      if (!inRange(cfg[n[0]], n[2], n[3])) return tf("teamBadRange", { field: t(n[1]), min: n[2], max: n[3] });
+    }
+    if (!inRange(cfg.outlier.failures, 0, 10)) return tf("teamBadRange", { field: t("teamRestAfter"), min: 0, max: 10 });
+    if (!inRange(cfg.outlier.rest_secs, 10, 1800)) return tf("teamBadRange", { field: t("teamRestSecs"), min: 10, max: 1800 });
+    for (let i = 0; i < cfg.workers.length; i += 1) {
+      const worker = cfg.workers[i];
+      const at = function (key) { return atBot(worker.slug) + " · " + t(key); };
+      if (!inRange(worker.priority, 0, 10)) return tf("teamBadRange", { field: at("teamPriority"), min: 0, max: 10 });
+      if (!inRange(worker.max_parallel, 1, 3)) return tf("teamBadRange", { field: at("teamParallel"), min: 1, max: 3 });
+    }
+    const distinct = function (list) {
+      const seen = list.map(function (entry) { return entry.name.trim().toLowerCase(); });
+      return seen.every(function (name, at) { return name && seen.indexOf(name) === at; });
+    };
+    if (!distinct(cfg.pools)) return t("teamBadGroupName");
+    for (let i = 0; i < cfg.pools.length; i += 1) {
+      if (cfg.pools[i].workers.length === 0) return tf("teamBadGroupEmpty", { name: cfg.pools[i].name });
+      if (!inRange(cfg.pools[i].max_parallel, 1, 3)) {
+        return tf("teamBadRange", { field: cfg.pools[i].name + " · " + t("teamMaxParallel"), min: 1, max: 3 });
+      }
+    }
+    if (!distinct(cfg.rules)) return t("teamBadRuleName");
+    const active = cfg.rules.filter(function (rule) { return rule.enabled; });
+    for (let i = 0; i < cfg.rules.length; i += 1) {
+      const rule = cfg.rules[i];
+      if (rule.send_to.length === 0 || rule.send_to.indexOf("") >= 0) return tf("teamBadRuleTo", { name: rule.name });
+      if (isCatchAll(rule) && active.indexOf(rule) >= 0 && active.indexOf(rule) < active.length - 1) {
+        return tf("teamBadRuleOrder", { name: rule.name });
+      }
+    }
+    return "";
+  }
+
+  function isCatchAll(rule) {
+    const when = rule.when;
+    return when.keywords.length === 0 && when.skills.length === 0 && typeof when.wants_coding !== "boolean" && !when.lang;
+  }
+
+  /* --- Loading, saving and live updates --- */
+  async function loadTeam(force) {
+    if (!state.authenticated) return;
+    if (!force) {
+      if (teamUi.inFlight) return teamUi.inFlight;
+      if (teamUi.lastAt > 0 && Date.now() - teamUi.lastAt < TEAM_REFRESH_MS) return;
+    }
+    const seq = ++teamUi.fetchSeq;
+    const run = (async function () {
+      const res = await apiFetch("/api/ui/team");
+      if (seq !== teamUi.fetchSeq) return;
+      teamUi.lastAt = Date.now();
+      if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+      if (!res.ok) {
+        teamUi.loadError = extractErrMsg(res.data, res.status);
+      } else {
+        teamUi.loadError = "";
+        teamUi.page = res.data;
+        // While a save is on its way, its own answer brings the newer settings.
+        if (!teamUi.saving) takeTeamConfig(res.data.config, "teamMerged");
+        res.data.runs.forEach(keepRun);
+      }
+      scheduleRender({ team: true, chat: true, sidebar: true });
+    })();
+    teamUi.inFlight = run;
+    try {
+      await run;
+    } finally {
+      if (seq === teamUi.fetchSeq) teamUi.inFlight = null;
+    }
+  }
+
+  function keepRun(run) {
+    if (!run || !run.id) return;
+    const known = teamUi.runs.get(run.id);
+    if (known && known.updated_at > run.updated_at) return;
+    teamUi.runs.set(run.id, run);
+    if (run.cut === undefined) teamUi.fullRuns.set(run.id, run);
+    if (teamUi.runs.size <= TEAM_RUNS_KEPT) return;
+    const oldest = teamRunList().pop();
+    teamUi.runs.delete(oldest.id);
+    teamUi.fullRuns.delete(oldest.id);
+  }
+
+  /* Newest first. A run whose whole text was loaded is shown whole until it changes. */
+  function teamRunList() {
+    const list = [];
+    teamUi.runs.forEach(function (run) {
+      const full = teamUi.fullRuns.get(run.id);
+      list.push(full && full.updated_at >= run.updated_at ? full : run);
+    });
+    list.sort(function (a, b) { return a.created_at < b.created_at ? 1 : -1; });
+    return list;
+  }
+
+  async function loadWholeRun(runId) {
+    const res = await apiFetch("/api/ui/team/runs/" + encodeURIComponent(runId));
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    keepRun(res.data.run);
+    scheduleRender({ team: true, chat: true });
+  }
+
+  /* The live payload brings the newest runs. Members, their status and the report need a reload. */
+  function applyTeamLive(live) {
+    if (!live || typeof live !== "object") return;
+    teamUi.live = live;
+    if (Array.isArray(live.runs)) {
+      live.runs.forEach(function (run) {
+        keepRun(run);
+        // The owner opened the whole text; show the finished run whole as well.
+        const full = teamUi.fullRuns.get(run.id);
+        if (full && run.cut && !isRunOpen(run) && full.updated_at < run.updated_at) loadWholeRun(run.id);
+      });
+    }
+    if (state.activeView !== "team" || !teamUi.page || teamUi.refreshTimer !== null) return;
+    const wait = Math.max(150, TEAM_REFRESH_MS - (Date.now() - teamUi.lastAt));
+    teamUi.refreshTimer = window.setTimeout(function () {
+      teamUi.refreshTimer = null;
+      if (state.activeView === "team") loadTeam(true);
+    }, wait);
+  }
+
+  function clearTeam() {
+    window.clearTimeout(teamUi.refreshTimer);
+    teamUi.fetchSeq += 1;
+    teamUi.runs.clear();
+    teamUi.fullRuns.clear();
+    teamUi.busy.clear();
+    teamUi.open.clear();
+    Object.assign(teamUi, {
+      page: null, live: null, base: null, draft: null, notice: null, loadError: "", saving: false,
+      inFlight: null, lastAt: 0, refreshTimer: null, allRuns: false, starters: null, tryText: "",
+      tryResult: null, tryError: "", tryBusy: false, cancelAsk: null
+    });
+    closeBotEditor(true);
+  }
+
+  async function saveTeam() {
+    if (teamUi.saving || !isTeamDirty() || teamProblem(teamUi.draft)) return;
+    const sent = cloneJson(teamUi.draft);
+    teamUi.saving = true;
+    teamUi.notice = null;
+    renderTeamSaveBar();
+    const res = await apiFetch("/api/ui/team/config", {
+      method: "POST",
+      body: { config: sent, expected_updated_at: teamUi.base.updated_at }
+    });
+    teamUi.saving = false;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (res.status === 409 && res.data.config) {
+      takeTeamConfig(res.data.config, "teamConflict");
+    } else if (!res.ok) {
+      teamUi.notice = { kind: "danger", text: extractErrMsg(res.data, res.status) };
+    } else {
+      const saved = normalizeTeam(res.data.config);
+      // Keep what the owner typed while the request was on its way.
+      const later = stableJson(teamUi.draft) !== stableJson(sent);
+      teamUi.draft = later ? mergeTeam(sent, teamUi.draft, saved, "", []) : null;
+      teamUi.base = saved;
+      const removed = Array.isArray(res.data.removed) ? res.data.removed : [];
+      if (removed.length > 0) teamUi.notice = { kind: "info", text: tf("teamRemovedNote", { list: removed.join(", ") }) };
+      showToast(t("teamSaved"), "success");
+      loadTeam(true);
+    }
+    renderTeamView(true);
+    renderSidebar();
+  }
+
+  function discardTeam() {
+    teamUi.draft = null;
+    teamUi.notice = null;
+    renderTeamView(true);
+    renderSidebar();
+    showToast(t("teamDiscarded"), "success");
+  }
+
+  async function addStarters(ids) {
+    if (teamUi.busy.has("starters")) return;
+    teamUi.busy.add("starters");
+    renderTeamView(true);
+    const res = await apiFetch("/api/ui/team/templates", { method: "POST", body: { ids: ids } });
+    teamUi.busy.delete("starters");
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+    } else {
+      teamUi.starters = null;
+      const kept = isTeamDirty();
+      takeTeamConfig(res.data.config, "teamMerged");
+      if (teamUi.page) teamUi.page.workers = res.data.workers;
+      if (kept) teamUi.notice = { kind: "info", text: t("teamStarterUnsaved") };
+      showToast(t("teamStarterAdded"), "success");
+      await loadTeam(true);
+    }
+    renderTeamView(true);
+  }
+
+  /* --- Runs: start, answer, correct --- */
+  async function postRun(path, body, busyKey, okText) {
+    if (teamUi.busy.has(busyKey)) return false;
+    teamUi.busy.add(busyKey);
+    refreshRuns();
+    const res = await apiFetch(path, { method: "POST", body: body });
+    teamUi.busy.delete(busyKey);
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      // Someone else was faster: show how things stand now.
+      if (res.status === 409) loadTeam(true);
+    } else {
+      keepRun(res.data.run);
+      if (okText) showToast(okText, "success");
+    }
+    refreshRuns();
+    return res.ok;
+  }
+
+  function refreshRuns() {
+    markDirty({ team: true, chat: true, sidebar: true, topbar: true });
+    if (state.activeView === "team") renderTeamView(true);
+    flushRender();
+  }
+
+  function runPath(runId, rest) {
+    return "/api/ui/team/runs/" + encodeURIComponent(runId) + rest;
+  }
+
+  async function tryTeam() {
+    const text = teamUi.tryText.trim();
+    if (!text || teamUi.tryBusy) return;
+    teamUi.tryBusy = true;
+    teamUi.tryError = "";
+    renderTeamView(true);
+    const body = { text: text };
+    if (isTeamDirty()) body.config = teamUi.draft;
+    const res = await apiFetch("/api/ui/team/route-preview", { method: "POST", body: body });
+    teamUi.tryBusy = false;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    teamUi.tryResult = res.ok ? res.data : null;
+    teamUi.tryError = res.ok ? "" : extractErrMsg(res.data, res.status);
+    renderTeamView(true);
+  }
+
+  async function runTeam() {
+    const text = teamUi.tryText.trim();
+    if (!text) return;
+    const ok = await postRun("/api/ui/team/run", { request: text }, "run", t("teamRunStarted"));
+    if (!ok) return;
+    teamUi.tryText = "";
+    teamUi.tryResult = null;
+    byId("team-try-text").value = "";
+    renderTeamView(true);
+  }
+
+  /* --- Plain words for what the router did --- */
+  function matchedWords(reason) {
+    const text = safeStr(reason);
+    return text.indexOf("matched: ") === 0 ? text.slice(9).split(", ").filter(Boolean) : [];
+  }
+
+  function quoteWords(words) {
+    return words.map(function (word) { return "'" + word + "'"; }).join(", ");
+  }
+
+  const TEAM_REASON_KEYS = {
+    "bot no longer exists": "teamStGone",
+    "switched off in the team": "teamStOff",
+    "bot is paused": "teamStPaused",
+    "ready": "teamStReady",
+    "busy": "teamReasonBusy",
+    "leads the team": "teamReasonHost",
+    "not on the team": "teamReasonNotMember",
+    "no matching skill": "teamReasonNoSkill",
+    "may not change files": "teamReasonReadOnly"
+  };
+
+  function reasonText(reason) {
+    const words = matchedWords(reason);
+    if (words.length > 0) return tf("teamReasonMatched", { words: quoteWords(words) });
+    const key = TEAM_REASON_KEYS[safeStr(reason).toLowerCase()];
+    return key ? t(key) : safeStr(reason);
+  }
+
+  /* A rule target: a group, `@bot`, `host` or `team`. */
+  function targetText(target) {
+    if (target === "host") return t("teamToHost");
+    if (target === "team") return t("teamToAll");
+    return safeStr(target);
+  }
+
+  /* The slug behind `host` in a stored decision. */
+  function pickText(slug, hostSlug) {
+    return atBot(slug === "host" ? hostSlug : slug);
+  }
+
+  /* One or two sentences from fixed templates that say why `worker` was picked. */
+  function teamWhy(route, worker, hostSlug) {
+    if (!route || !worker) return "";
+    const bot = pickText(worker, hostSlug);
+    const out = [];
+    const mine = (route.candidates || []).find(function (c) { return c.slug === worker; });
+    const words = mine ? matchedWords(mine.reason) : [];
+    const jev = route.jev || null;
+    const jevSays = jev ? { bot: bot, p: asPercent(jev.p), pick: jev.pick && jev.pick !== "none" ? pickText(jev.pick, hostSlug) : "" } : null;
+    if (route.rule) out.push(tf("teamWhyRule", { rule: route.rule, to: targetText(route.pool || route.source) }));
+    const source = safeStr(route.source);
+    if (source === "rule") {
+      // The rule is the whole reason.
+    } else if (source === "mention") out.push(tf("teamWhyMention", { bot: bot }));
+    else if (source === "skills") out.push(words.length > 0 ? tf("teamWhySkills", { bot: bot, words: quoteWords(words) }) : tf("teamWhySkillsPlain", { bot: bot }));
+    else if (source === "profile") out.push(tf("teamWhyProfile", { bot: bot }));
+    else if (source === "plan") out.push(tf("teamWhyPlan", { bot: bot }));
+    else if (source === "host_pick") out.push(tf("teamWhyHostPick", { bot: bot }));
+    else if (source === "least_busy") out.push(tf("teamWhyLeastBusy", { bot: bot }));
+    else if (source === "round_robin") out.push(tf("teamWhyRoundRobin", { bot: bot }));
+    else if (source === "least_bad") out.push(tf("teamWhyLeastBad", { bot: bot }));
+    else if (source === "fallback_host") out.push(tf("teamWhyFallback", { bot: atBot(hostSlug) }));
+    else if (source === "jev" && jevSays) {
+      out.push(tf("teamWhyJev", jevSays));
+      if (route.baseline === "host") out.push(t("teamWhyJevNobody"));
+      else if (route.baseline && route.baseline !== worker) out.push(tf("teamWhyJevOther", { other: pickText(route.baseline, hostSlug) }));
+    } else out.push(tf("teamWhyOther", { bot: bot }));
+    if (jevSays && source !== "jev") {
+      if (jev.note === "agreed") out.push(tf("teamJevAgreed", jevSays));
+      else if (jev.note === "outvoted") out.push(tf(jevSays.pick ? "teamJevOutvoted" : "teamJevNone", jevSays));
+      else if (jev.note === "unsure") out.push(t("teamJevUnsure"));
+      else if (jev.note === "not_available" && jevSays.pick) out.push(tf("teamJevNotAvailable", jevSays));
+      else if (jev.note === "watched" && jevSays.pick) out.push(tf("teamJevWatched", jevSays));
+      else if (jev.note === "unavailable") out.push(t("teamJevNoAnswer"));
+    }
+    (route.flags || []).forEach(function (flag) {
+      if (TEAM_I18N.en["teamFlag_" + flag]) out.push(t("teamFlag_" + flag));
+    });
+    return out.join(" ");
+  }
+
+  function gateText(gate) {
+    if (!gate) return "";
+    const out = [];
+    if (TEAM_I18N.en["teamGate_" + gate.source]) out.push(t("teamGate_" + gate.source));
+    if (typeof gate.parts === "number") out.push(tf("teamGateParts", { p: asPercent(gate.parts) }));
+    return out.join(" ");
+  }
+
+  function ruleText(rule) {
+    const when = [];
+    if (rule.when.keywords.length > 0) when.push(tf("teamRuleReadsWords", { words: quoteWords(rule.when.keywords) }));
+    if (rule.when.skills.length > 0) when.push(tf("teamRuleReadsSkills", { words: quoteWords(rule.when.skills) }));
+    if (rule.when.wants_coding === true) when.push(t("teamRuleReadsFiles"));
+    if (rule.when.wants_coding === false) when.push(t("teamRuleReadsText"));
+    if (rule.when.lang) when.push(t(rule.when.lang === "ko" ? "teamRuleReadsKo" : "teamRuleReadsOther"));
+    const to = rule.send_to.filter(Boolean).map(targetText).join(t("teamThen")) || "…";
+    return when.length === 0 ? tf("teamRuleReadsAlways", { to: to }) : tf("teamRuleReads", { when: when.join(t("teamAnd")), to: to });
+  }
+
+  function clockTime(unixSecs) {
+    return new Date(unixSecs * 1000).toLocaleTimeString(state.lang === "ko" ? "ko-KR" : "en-GB", { hour: "2-digit", minute: "2-digit", hour12: false });
+  }
+
+  /* Starter texts hold English first and Korean after it. */
+  function localHalf(text) {
+    const full = safeStr(text);
+    const at = full.search(/[\uac00-\ud7a3]/);
+    if (at < 0) return full;
+    return (state.lang === "ko" ? full.slice(at) : full.slice(0, at)).trim() || full;
+  }
+
+  /* What a member can do right now: [tone, text]. */
+  function memberStatus(worker, seen) {
+    if (!worker.enabled) return ["off", t("teamStOff")];
+    if (!seen) return ["off", t("teamStNew")];
+    if (seen.paused) return ["bad", t("teamStPaused")];
+    const health = seen.health || { state: seen.eligible ? "ready" : "blocked" };
+    const when = health.until ? { time: clockTime(health.until) } : null;
+    if (health.state === "busy") return ["busy", t("teamStBusy")];
+    if (health.state === "resting") return ["warn", when ? tf("teamStResting", when) : t("teamStRestingOpen")];
+    if (health.state === "cooling") return ["bad", when ? tf("teamStCooling", when) : t("teamStCoolingOpen")];
+    if (health.state === "blocked") return ["bad", seen.reason && seen.reason !== "ready" && !seen.in_team ? t("teamStNew") : (reasonText(seen.reason) || t("teamStBlocked"))];
+    return ["ok", t("teamStReady")];
+  }
+
+  /* --- Small form parts. Every control carries `data-action`, so a rebuild keeps the focus. --- */
+  function makeButton(action, className, label, onClick, disabled) {
+    const btn = el("button", "btn " + className, label);
+    btn.type = "button";
+    btn.setAttribute("data-action", action);
+    btn.disabled = Boolean(disabled);
+    btn.addEventListener("click", onClick);
+    return btn;
+  }
+
+  function makeField(label, control, hint) {
+    const wrap = el("label", "team-field");
+    wrap.appendChild(el("span", "compact-label", label));
+    wrap.appendChild(control);
+    if (hint) {
+      const note = el("span", "form-hint", hint);
+      note.id = "hint-" + control.getAttribute("data-action").replace(/[^a-z0-9-]+/gi, "-");
+      control.setAttribute("aria-describedby", note.id);
+      wrap.appendChild(note);
+    }
+    return wrap;
+  }
+
+  function makeSwitch(action, label, hint, checked, onChange, disabled) {
+    const wrap = el("label", "team-switch" + (disabled ? " is-disabled" : ""));
+    const box = el("input");
+    box.type = "checkbox";
+    box.setAttribute("role", "switch");
+    box.setAttribute("data-action", action);
+    box.checked = Boolean(checked);
+    box.disabled = Boolean(disabled);
+    box.addEventListener("change", function () { onChange(box.checked); });
+    const text = el("span", "team-switch-text");
+    text.appendChild(el("span", "team-switch-label", label));
+    if (hint) text.appendChild(el("span", "form-hint", hint));
+    wrap.appendChild(text);
+    wrap.appendChild(box);
+    return wrap;
+  }
+
+  function makeSelect(action, options, value, onChange) {
+    const select = el("select", "select-input");
+    select.setAttribute("data-action", action);
+    options.forEach(function (option) {
+      const node = el("option", "", option[1]);
+      node.value = option[0];
+      select.appendChild(node);
+    });
+    select.value = value;
+    select.addEventListener("change", function () { onChange(select.value); });
+    return select;
+  }
+
+  function makeNumber(action, value, min, max, onInput) {
+    const input = el("input", "text-input team-number");
+    input.type = "number";
+    input.min = min;
+    input.max = max;
+    input.step = 1;
+    input.setAttribute("inputmode", "numeric");
+    input.setAttribute("data-action", action);
+    input.value = Number.isFinite(value) ? value : "";
+    input.addEventListener("input", function () { onInput(input.value.trim() === "" ? null : Number(input.value)); });
+    return input;
+  }
+
+  function makeText(action, value, max, placeholder, onInput, rows) {
+    const input = el(rows ? "textarea" : "input", "text-input" + (rows ? " team-textarea" : ""));
+    if (rows) input.rows = rows;
+    else input.type = "text";
+    input.maxLength = max;
+    input.setAttribute("data-action", action);
+    if (placeholder) input.placeholder = placeholder;
+    input.value = safeStr(value);
+    input.addEventListener("input", function () { onInput(input.value); });
+    return input;
+  }
+
+  function isImeKey(e) {
+    return e.isComposing || e.keyCode === 229;
+  }
+
+  /* A list of words: each can be removed, Enter or a comma adds the typed one. */
+  function makeChips(action, label, list, max, addLabel, onChange) {
+    const wrap = el("div", "team-chips");
+    wrap.setAttribute("role", "group");
+    wrap.setAttribute("aria-label", label);
+    list.forEach(function (word) {
+      const chip = el("span", "team-chip", word);
+      const remove = el("button", "team-chip-x", "×");
+      remove.type = "button";
+      remove.setAttribute("aria-label", tf("teamChipRemove", { word: word }));
+      remove.setAttribute("data-action", action + ":remove:" + word);
+      remove.addEventListener("click", function () {
+        onChange(list.filter(function (w) { return w !== word; }));
+        // The button is gone; the field next to it is the closest place to continue.
+        const next = document.querySelector("[data-action='" + action + ":add']");
+        if (next) next.focus({ preventScroll: true });
+      });
+      chip.appendChild(remove);
+      wrap.appendChild(chip);
+    });
+    if (list.length >= max) return wrap;
+    const input = el("input", "text-input team-chip-input");
+    input.type = "text";
+    input.maxLength = TEAM_MAX.word * 2;
+    input.placeholder = addLabel;
+    input.setAttribute("aria-label", label + ": " + addLabel);
+    input.setAttribute("data-action", action + ":add");
+    const add = function () {
+      const known = list.map(function (w) { return w.toLowerCase(); });
+      const fresh = [];
+      input.value.split(",").forEach(function (raw) {
+        const word = raw.trim().slice(0, TEAM_MAX.word);
+        if (!word || known.indexOf(word.toLowerCase()) >= 0) return;
+        known.push(word.toLowerCase());
+        fresh.push(word);
+      });
+      input.value = "";
+      if (fresh.length > 0) onChange(list.concat(fresh).slice(0, max));
+    };
+    input.addEventListener("keydown", function (e) {
+      if (isImeKey(e) || (e.key !== "Enter" && e.key !== ",")) return;
+      e.preventDefault();
+      add();
+    });
+    input.addEventListener("change", add);
+    wrap.appendChild(input);
+    return wrap;
+  }
+
+  /* An expandable part that stays open across rebuilds. */
+  function makeFold(key, summary, className) {
+    const fold = el("details", className);
+    fold.open = teamUi.open.has(key);
+    summary.setAttribute("data-action", "fold:" + key);
+    fold.appendChild(summary);
+    fold.addEventListener("toggle", function () {
+      if (fold.open) teamUi.open.add(key);
+      else teamUi.open.delete(key);
+    });
+    return fold;
+  }
+
+  function cardHead(title, side) {
+    const head = el("div", "card-head");
+    head.appendChild(el("h3", "card-title", title));
+    if (side) head.appendChild(side);
+    return head;
+  }
+
+  function botOptions(slugs) {
+    return slugs.map(function (slug) { return [slug, botName(slug) + " (@" + slug + ")"]; });
+  }
+
+  /* --- The page --- */
+  // A part is left alone while the owner types in it or presses something in it.
+  function isTeamHeld(box) {
+    const active = document.activeElement;
+    if (active && box.contains(active) && /^(TEXTAREA|INPUT)$/.test(active.tagName) && active.type !== "checkbox") return true;
+    return Boolean(state.pressedTarget && box.contains(state.pressedTarget));
+  }
+
+  function renderTeamPart(id, sig, mine, build) {
+    const box = byId(id);
+    const full = state.lang + JSON.stringify(sig);
+    if (renderedSigs.get(box) === full) return;
+    if (!mine && isTeamHeld(box)) { state.dirty.team = true; return; }
+    const restoreFocus = captureActionFocus(box);
+    clearNode(box);
+    build(box);
+    renderedSigs.set(box, full);
+    restoreFocus();
+  }
+
+  /* `mine` marks a change the owner just made, which must show at once. */
+  function renderTeamView(mine) {
+    const cfg = teamConfig();
+    const page = teamUi.page;
+    byId("team-title").textContent = t("navTeam");
+    byId("team-subtitle").textContent = t("teamSubtitle");
+    byId("team-layout").hidden = !page;
+    byId("team-advanced").hidden = !page || cfg.workers.length === 0;
+    byId("team-activity").hidden = !page || cfg.workers.length === 0;
+    renderTeamPart("team-notice", [teamUi.notice, teamUi.loadError, Boolean(page)], true, buildTeamNotice);
+    renderTeamSaveBar();
+    if (!page) return;
+    const bots = state.bots.map(function (b) { return [b.slug, b.name, b.avatar, b.access_mode, b.paused]; });
+    const openRuns = teamUi.live ? teamUi.live.active_runs : 0;
+    renderTeamPart("team-settings", [cfg.enabled, cfg.host_slug, cfg.auto_delegate, cfg.use_jev, cfg.jev_mode, cfg.approval, page.jev, page.jev_elsewhere_off, bots, openRuns], mine, buildTeamSettings);
+    renderTeamPart("team-members", [cfg.workers, cfg.host_slug, page.workers, bots, teamUi.starters, teamUi.busy.has("starters")], mine, buildTeamMembers);
+    renderTeamPart("team-try", [teamUi.tryResult, teamUi.tryError, teamUi.tryBusy, teamUi.busy.has("run"), teamUi.base.enabled, isTeamDirty(), page.executor_live, bots], mine, buildTeamTry);
+    renderTeamRuns(mine);
+    byId("team-advanced-title").textContent = t("teamAdvanced");
+    byId("team-advanced-hint").textContent = t("teamAdvancedHint");
+    renderTeamPart("team-adv-jev", [cfg.use_jev, cfg.jev_mode, cfg.min_confidence_pct, page.jev], mine, buildTeamJev);
+    renderTeamPart("team-adv-rules", [cfg.rules, cfg.pools, cfg.workers, cfg.host_slug, bots], mine, buildTeamRules);
+    renderTeamPart("team-adv-groups", [cfg.pools, cfg.workers, bots], mine, buildTeamGroups);
+    renderTeamPart("team-adv-limits", [cfg.routing, cfg.max_items, cfg.max_parallel, cfg.max_retries, cfg.item_timeout_secs, cfg.outlier, cfg.planner, cfg.synthesize, cfg.fallback_to_host, cfg.save_to_memory], mine, buildTeamLimits);
+    renderTeamPart("team-adv-words", [cfg.host_instructions, cfg.synthesis_instructions], mine, buildTeamWords);
+    renderTeamPart("team-adv-report", [page.route_report], mine, buildTeamReport);
+  }
+
+  function buildTeamNotice(box) {
+    const banner = function (kind, text, button) {
+      const node = el("div", "alert-banner is-" + kind + " team-banner");
+      node.appendChild(el("span", "", text));
+      if (button) node.appendChild(button);
+      box.appendChild(node);
+    };
+    const retry = makeButton("team-retry", "btn-ghost btn-xs", t("teamRetry"), function () { loadTeam(true); });
+    if (teamUi.loadError) banner("danger", t("teamLoadFailed") + " " + teamUi.loadError, retry);
+    else if (!teamUi.page) box.appendChild(el("div", "empty-state", t("teamLoading")));
+    if (teamUi.notice) banner(teamUi.notice.kind, teamUi.notice.text);
+  }
+
+  function renderTeamSaveBar() {
+    const bar = byId("team-savebar");
+    const dirty = isTeamDirty();
+    bar.hidden = !dirty;
+    if (!dirty) return;
+    const problem = teamProblem(teamUi.draft);
+    const text = byId("team-savebar-text");
+    const words = problem || t("teamUnsaved");
+    if (text.textContent !== words) text.textContent = words;
+    text.classList.toggle("is-problem", Boolean(problem));
+    const save = byId("team-save");
+    save.textContent = teamUi.saving ? t("teamSaving") : t("teamSave");
+    save.disabled = teamUi.saving || Boolean(problem);
+    const discard = byId("team-discard");
+    discard.textContent = t("teamDiscard");
+    discard.disabled = teamUi.saving;
+  }
+
+  /* Whether JEV is really helping, in one line: [tone, text]. */
+  function jevStatus(cfg) {
+    const jev = teamUi.page.jev || {};
+    if (!cfg.use_jev || cfg.jev_mode === "off") return ["off", t("teamJevOff")];
+    if (jev.reachable === false) return ["bad", t("teamJevDown")];
+    if (jev.reachable === true) return ["ok", tf("teamJevWorking", { ms: Math.round(jev.latency_ms || 0) })];
+    return ["off", t("teamJevReady")];
+  }
+
+  function toneLine(status) {
+    return el("span", "team-tone is-" + status[0], status[1]);
+  }
+
+  function buildTeamSettings(box) {
+    const cfg = teamConfig();
+    box.appendChild(makeSwitch("team-enabled", t("teamOn"), t("teamOnHint"), cfg.enabled, function (on) {
+      editTeam(function (c) { c.enabled = on; });
+    }));
+    const openRuns = teamUi.live ? teamUi.live.active_runs : 0;
+    if (!cfg.enabled && teamUi.base.enabled && openRuns > 0) {
+      box.appendChild(el("div", "alert-banner is-warn", tf("teamOffWarn", { n: openRuns })));
+    }
+    const slugs = state.bots.map(function (b) { return b.slug; });
+    if (cfg.host_slug && slugs.indexOf(cfg.host_slug) < 0) slugs.unshift(cfg.host_slug);
+    const hostRow = el("div", "team-host");
+    if (cfg.host_slug) hostRow.appendChild(makeBotAvatar(cfg.host_slug, "is-lg"));
+    hostRow.appendChild(makeField(t("teamHost"), makeSelect("team-host", [["", t("teamHostNone")]].concat(botOptions(slugs)), cfg.host_slug || "", function (slug) {
+      editTeam(function (c) {
+        if (slug) c.host_slug = slug;
+        else delete c.host_slug;
+        // The host leads, so it cannot also be a member.
+        if (slug) dropMember(c, slug);
+      });
+    }), t("teamHostHint")));
+    box.appendChild(hostRow);
+    box.appendChild(makeSwitch("team-auto", t("teamAuto"), t("teamAutoHint"), cfg.auto_delegate, function (on) {
+      editTeam(function (c) { c.auto_delegate = on; });
+    }));
+    const jevOn = cfg.use_jev && cfg.jev_mode !== "off";
+    const jevRow = el("div", "team-jev-row");
+    jevRow.appendChild(makeSwitch("team-jev", t("teamJev"), "", jevOn, function (on) {
+      editTeam(function (c) {
+        c.use_jev = on;
+        if (on && c.jev_mode === "off") c.jev_mode = "advisory";
+      });
+    }));
+    jevRow.appendChild(toneLine(jevStatus(cfg)));
+    if (jevOn && teamUi.page.jev_elsewhere_off) jevRow.appendChild(el("span", "form-hint", t("teamJevElsewhere")));
+    box.appendChild(jevRow);
+    box.appendChild(makeField(t("teamApproval"), makeSelect("team-approval", ["coding_only", "plan", "every_item"].map(function (v) {
+      return [v, t("teamApproval_" + v)];
+    }), cfg.approval, function (value) {
+      editTeam(function (c) { c.approval = value; });
+    }), t("teamApprovalHint")));
+  }
+
+  /* --- Members --- */
+  function newMember(slug, extra) {
+    return Object.assign({
+      slug: slug, enabled: true, title: "", skills: [], use_when: "", avoid_when: "",
+      priority: 5, max_parallel: 1, allow_coding: false, mode: null
+    }, extra);
+  }
+
+  /* Take a bot off the team, out of the groups and out of the rules, as the server would. */
+  function dropMember(cfg, slug) {
+    if (!cfg.workers.some(function (w) { return w.slug === slug; })) return;
+    const gone = [];
+    cfg.workers = cfg.workers.filter(function (w) { return w.slug !== slug; });
+    cfg.pools.forEach(function (pool) {
+      pool.workers = pool.workers.filter(function (w) { return w !== slug; });
+      if (pool.workers.length === 0) gone.push(pool.name);
+    });
+    cfg.pools = cfg.pools.filter(function (pool) { return pool.workers.length > 0; });
+    cfg.rules.forEach(function (rule) {
+      rule.send_to = rule.send_to.filter(function (to) { return to !== atBot(slug) && gone.indexOf(to) < 0; });
+    });
+    const emptied = cfg.rules.filter(function (rule) { return rule.send_to.length === 0; });
+    cfg.rules = cfg.rules.filter(function (rule) { return rule.send_to.length > 0; });
+    emptied.forEach(function (rule) { gone.push(rule.name); });
+    if (gone.length > 0) teamUi.notice = { kind: "info", text: tf("teamRemoveAlso", { list: gone.join(", ") }) };
+  }
+
+  function isKorean(word) {
+    return /[\uac00-\ud7a3]/.test(word);
+  }
+
+  function editMember(slug, change, rebuild) {
+    editTeam(function (cfg) {
+      const worker = cfg.workers.find(function (w) { return w.slug === slug; });
+      if (worker) change(worker);
+    }, rebuild);
+  }
+
+  function buildTeamMembers(box) {
+    const cfg = teamConfig();
+    const count = el("span", "group-count-pill", tf("teamMembersCount", { n: cfg.workers.length }));
+    box.appendChild(cardHead(t("teamMembers"), count));
+    if (cfg.workers.length === 0) box.appendChild(el("p", "form-hint", t("teamMembersEmpty")));
+    const list = el("div", "team-member-list");
+    cfg.workers.forEach(function (worker) { list.appendChild(buildMember(worker)); });
+    if (cfg.workers.length > 0) box.appendChild(list);
+
+    const free = state.bots.filter(function (b) {
+      return b.slug !== cfg.host_slug && !cfg.workers.some(function (w) { return w.slug === b.slug; });
+    });
+    if (cfg.workers.length < TEAM_MAX.workers && free.length > 0) {
+      box.appendChild(makeField(t("teamAddBot"), makeSelect("team-add-bot", [["", t("teamAddBotPick")]].concat(botOptions(free.map(function (b) { return b.slug; }))), "", function (slug) {
+        if (slug) editTeam(function (c) { c.workers.push(newMember(slug)); });
+      })));
+    }
+    buildStarters(box, cfg);
+  }
+
+  function buildMember(worker) {
+    const slug = worker.slug;
+    const seen = teamUi.page.workers.find(function (w) { return w.slug === slug; }) || null;
+    const starter = teamUi.page.templates.find(function (p) { return seen && p.id === seen.borrowed_role; });
+    const borrowed = worker.skills.length === 0 && starter ? starter.skills : [];
+    const words = worker.skills.length > 0 ? worker.skills : borrowed;
+
+    const summary = el("summary", "team-member-head");
+    summary.appendChild(makeBotAvatar(slug, "is-lg"));
+    const main = el("span", "team-member-main");
+    const name = el("span", "team-member-name");
+    name.appendChild(el("strong", "", botName(slug)));
+    name.appendChild(el("span", "team-member-title", worker.title || atBot(slug)));
+    main.appendChild(name);
+    const chips = el("span", "team-chips is-preview");
+    // Words in the language of the page come first; the rest only counts.
+    const own = words.filter(function (word) { return isKorean(word) === (state.lang === "ko"); });
+    own.concat(words.filter(function (word) { return own.indexOf(word) < 0; })).slice(0, 4).forEach(function (word) {
+      chips.appendChild(el("span", "team-chip" + (borrowed.length > 0 ? " is-borrowed" : ""), word));
+    });
+    if (words.length > 4) chips.appendChild(el("span", "team-chip is-more", tf("teamMoreWords", { n: words.length - 4 })));
+    main.appendChild(chips);
+    summary.appendChild(main);
+    const side = el("span", "team-member-side");
+    side.appendChild(toneLine(memberStatus(worker, seen)));
+    if (worker.allow_coding) side.appendChild(el("span", "meta-pill", t("teamMayChange")));
+    summary.appendChild(side);
+
+    const card = makeFold("member:" + slug, summary, "team-member" + (worker.enabled ? "" : " is-off"));
+    const body = el("div", "team-member-body");
+    const act = "member:" + slug + ":";
+    const toggles = el("div", "team-toggles");
+    toggles.appendChild(makeSwitch(act + "on", t("teamMemberOn"), "", worker.enabled, function (on) {
+      editMember(slug, function (w) { w.enabled = on; });
+    }));
+    const access = (findBot(slug) || {}).access_mode || (seen && seen.access);
+    const readOnly = access === "readonly";
+    toggles.appendChild(makeSwitch(act + "code", t("teamMayChange"), readOnly ? t("teamReadOnlyWarn") : t("teamMayChangeHint"), worker.allow_coding, function (on) {
+      editMember(slug, function (w) { w.allow_coding = on; });
+    }, readOnly && !worker.allow_coding));
+    body.appendChild(toggles);
+    if (readOnly) body.appendChild(makeButton(act + "access", "btn-ghost btn-xs team-inline-btn", t("teamChangeAccess"), function () { openBotEditor(slug, "access_mode"); }));
+
+    const skills = el("div", "team-field");
+    skills.appendChild(el("span", "compact-label", t("teamSkills")));
+    if (borrowed.length > 0) {
+      const lent = el("div", "team-chips");
+      borrowed.forEach(function (word) { lent.appendChild(el("span", "team-chip is-borrowed", word)); });
+      skills.appendChild(lent);
+      const row = el("div", "team-borrow");
+      row.appendChild(el("span", "form-hint", t("teamBorrowed")));
+      row.appendChild(makeButton(act + "borrow", "btn-ghost btn-xs", t("teamUseThese"), function () {
+        editMember(slug, function (w) { w.skills = borrowed.slice(0, TEAM_MAX.skills); });
+      }));
+      skills.appendChild(row);
+    }
+    skills.appendChild(makeChips(act + "skill", t("teamSkills"), worker.skills, TEAM_MAX.skills, t("teamSkillAdd"), function (list) {
+      editMember(slug, function (w) { w.skills = list; });
+    }));
+    skills.appendChild(el("span", "form-hint", words.length === 0 ? t("teamNoSkills") : t("teamSkillsHint")));
+    body.appendChild(skills);
+
+    const more = makeFold("member-more:" + slug, el("summary", "team-fold-head", t("teamMoreSettings")), "team-fold");
+    const grid = el("div", "team-stack");
+    const text = function (key, label, max, rows) {
+      grid.appendChild(makeField(t(label), makeText(act + key, worker[key], max, "", function (value) {
+        editMember(slug, function (w) { w[key] = rows ? value : value.trim(); }, false);
+      }, rows)));
+    };
+    text("title", "teamTitleField", TEAM_MAX.title, 0);
+    text("use_when", "teamUseWhen", TEAM_MAX.hint, 2);
+    text("avoid_when", "teamAvoidWhen", TEAM_MAX.hint, 2);
+    const pair = el("div", "form-grid-2");
+    pair.appendChild(makeField(t("teamPriority"), makeNumber(act + "priority", worker.priority, 0, 10, function (value) {
+      editMember(slug, function (w) { w.priority = value; }, false);
+    }), t("teamPriorityHint")));
+    pair.appendChild(makeField(t("teamParallel"), makeNumber(act + "parallel", worker.max_parallel, 1, 3, function (value) {
+      editMember(slug, function (w) { w.max_parallel = value; }, false);
+    })));
+    grid.appendChild(pair);
+    more.appendChild(grid);
+    body.appendChild(more);
+
+    const actions = el("div", "creator-actions");
+    actions.appendChild(makeButton(act + "edit", "btn-ghost btn-sm", t("teamEditBot"), function () { openBotEditor(slug); }));
+    actions.appendChild(makeButton(act + "remove", "btn-danger btn-sm", t("teamRemove"), function () {
+      editTeam(function (c) { dropMember(c, slug); });
+    }));
+    body.appendChild(actions);
+    card.appendChild(body);
+    return card;
+  }
+
+  function buildStarters(box, cfg) {
+    const taken = function (id) {
+      return id === cfg.host_slug || cfg.workers.some(function (w) { return w.slug === id; });
+    };
+    const open = teamUi.page.templates.filter(function (p) { return !taken(p.id); });
+    if (open.length === 0) return;
+    if (cfg.workers.length === 0) teamUi.open.add("starters");
+    const chosen = teamUi.starters || new Set(cfg.workers.length === 0 ? open.map(function (p) { return p.id; }) : []);
+    const ids = open.map(function (p) { return p.id; }).filter(function (id) { return chosen.has(id); });
+    const fold = makeFold("starters", el("summary", "team-fold-head", t("teamStarter")), "team-fold");
+    fold.appendChild(el("p", "form-hint", t("teamStarterHint")));
+    const grid = el("div", "team-starters");
+    open.forEach(function (p) {
+      const row = el("label", "team-starter");
+      const tick = el("input");
+      tick.type = "checkbox";
+      tick.checked = chosen.has(p.id);
+      tick.setAttribute("data-action", "starter:" + p.id);
+      tick.addEventListener("change", function () {
+        const next = new Set(ids);
+        if (tick.checked) next.add(p.id);
+        else next.delete(p.id);
+        teamUi.starters = next;
+        renderTeamView(true);
+      });
+      row.appendChild(tick);
+      const name = state.lang === "ko" ? p.name_ko : p.name_en;
+      row.appendChild(makeAvatar(p.avatar, botMonogram(p.name_en), p.id, "is-lg"));
+      const text = el("span", "team-starter-text");
+      const head = el("span", "team-member-name");
+      head.appendChild(el("strong", "", name));
+      head.appendChild(el("span", "team-member-title", state.lang === "ko" ? p.title_ko : p.title_en));
+      text.appendChild(head);
+      text.appendChild(el("span", "form-hint", localHalf(p.description)));
+      row.appendChild(text);
+      grid.appendChild(row);
+    });
+    fold.appendChild(grid);
+    fold.appendChild(makeButton("starters-add", "btn-primary btn-sm team-inline-btn", tf("teamStarterAdd", { n: ids.length }), function () {
+      addStarters(ids);
+    }, ids.length === 0 || teamUi.busy.has("starters")));
+    box.appendChild(fold);
+  }
+
+  /* --- Try it --- */
+  function buildTeamTry(box) {
+    const hint = el("p", "form-hint", t("teamTryHint"));
+    box.appendChild(cardHead(t("teamTry")));
+    box.appendChild(hint);
+    const input = makeText("team-try-text", teamUi.tryText, 20000, t("teamTryPlaceholder"), function (value) {
+      teamUi.tryText = value;
+      syncTryButtons();
+    }, 3);
+    input.id = "team-try-text";
+    input.setAttribute("aria-label", t("teamTryLabel"));
+    input.addEventListener("keydown", function (e) {
+      if (isImeKey(e) || e.key !== "Enter" || e.shiftKey) return;
+      e.preventDefault();
+      tryTeam();
+    });
+    box.appendChild(input);
+    const row = el("div", "creator-actions");
+    const check = makeButton("team-try", "btn-primary btn-sm", teamUi.tryBusy ? t("teamTrying") : t("teamTryButton"), tryTeam);
+    check.id = "team-try-btn";
+    row.appendChild(check);
+    const run = makeButton("team-run", "btn-ghost btn-sm", t("teamRunButton"), runTeam);
+    run.id = "team-run-btn";
+    row.appendChild(run);
+    box.appendChild(row);
+    if (!teamUi.base.enabled) box.appendChild(el("p", "form-hint", t("teamRunNeedsOn")));
+    else if (isTeamDirty()) box.appendChild(el("p", "form-hint", t("teamRunUsesSaved")));
+    if (!teamUi.page.executor_live) box.appendChild(el("p", "form-hint", t("teamRunNoEngine")));
+    const out = el("div", "team-try-out");
+    out.setAttribute("aria-live", "polite");
+    if (teamUi.tryError) out.appendChild(el("div", "msg-error", teamUi.tryError));
+    if (teamUi.tryResult) buildTryResult(out, teamUi.tryResult);
+    box.appendChild(out);
+    syncTryButtons();
+  }
+
+  function syncTryButtons() {
+    const empty = !teamUi.tryText.trim();
+    byId("team-try-btn").disabled = empty || teamUi.tryBusy;
+    byId("team-run-btn").disabled = empty || !teamUi.base.enabled || teamUi.busy.has("run");
+  }
+
+  function buildTryResult(out, result) {
+    const cfg = teamConfig();
+    const gate = result.gate || {};
+    const route = gate.route || result.route || {};
+    const list = route.candidates || [];
+    const first = list.find(function (c) { return c.eligible; });
+    const pick = route.source === "fallback_host" || !first ? cfg.host_slug : first.slug;
+    const onlyHost = gate.shape === "direct" && gate.source !== "not_ready";
+    const card = el("div", "team-pick");
+    card.appendChild(makeBotAvatar(onlyHost ? cfg.host_slug : pick, "is-lg"));
+    const text = el("div", "team-pick-text");
+    text.appendChild(el("strong", "", onlyHost || gate.shape === "team" ? t("teamShape_" + gate.shape) : botName(pick)));
+    const why = [gateText(gate)];
+    if (!onlyHost && gate.shape !== "team") why.push(teamWhy(route, pick, cfg.host_slug));
+    text.appendChild(el("p", "team-why", why.filter(Boolean).join(" ")));
+    card.appendChild(text);
+    out.appendChild(card);
+    if (list.length === 0) return;
+    const fold = makeFold("try-all", el("summary", "team-fold-head", t("teamEveryone")), "team-fold");
+    const rows = el("ul", "team-compare");
+    list.forEach(function (c) {
+      const row = el("li", c.eligible ? "" : "is-out");
+      row.appendChild(makeBotAvatar(c.slug, "is-sm"));
+      row.appendChild(el("span", "team-compare-name", botName(c.slug)));
+      row.appendChild(el("span", "team-why", reasonText(c.reason)));
+      rows.appendChild(row);
+    });
+    fold.appendChild(rows);
+    out.appendChild(fold);
+  }
+
+  /* --- Advanced --- */
+  function buildTeamJev(box) {
+    const cfg = teamConfig();
+    const on = cfg.use_jev && cfg.jev_mode !== "off";
+    const mode = on ? cfg.jev_mode : "advisory";
+    const pick = makeSelect("team-jev-mode", ["shadow", "advisory", "enforce"].map(function (v) {
+      return [v, t("teamJevMode_" + v)];
+    }), mode, function (value) {
+      editTeam(function (c) { c.jev_mode = value; });
+    });
+    pick.disabled = !on;
+    box.appendChild(makeField(t("teamJevMode"), pick, t("teamJevModeHint_" + mode)));
+    // The status knows only the saved mode, so an unsaved switch to Strict gets the note as well.
+    if (on && mode === "enforce" && teamUi.page.jev.effective !== "enforce") {
+      box.appendChild(el("div", "alert-banner is-warn", t("teamJevStrictNote")));
+    }
+    const least = makeNumber("team-jev-min", cfg.min_confidence_pct, 0, 100, function (value) {
+      editTeam(function (c) { c.min_confidence_pct = value; }, false);
+    });
+    least.disabled = !on;
+    box.appendChild(makeField(t("teamJevMin"), least));
+  }
+
+  function moveEntry(list, from, to) {
+    list.splice(to, 0, list.splice(from, 1)[0]);
+  }
+
+  function freshName(key, list) {
+    let n = list.length + 1;
+    const taken = list.map(function (entry) { return entry.name; });
+    while (taken.indexOf(tf(key, { n: n })) >= 0) n += 1;
+    return tf(key, { n: n });
+  }
+
+  function buildTeamRules(box) {
+    const cfg = teamConfig();
+    box.appendChild(cardHead(t("teamRules")));
+    box.appendChild(el("p", "form-hint", cfg.rules.length === 0 ? t("teamRulesEmpty") : t("teamRulesHint")));
+    const list = el("ol", "team-rule-list");
+    cfg.rules.forEach(function (rule, at) { list.appendChild(buildRule(cfg, rule, at)); });
+    if (cfg.rules.length > 0) box.appendChild(list);
+    box.appendChild(makeButton("rule-add", "btn-ghost btn-sm team-inline-btn", t("teamRuleAdd"), function () {
+      editTeam(function (c) {
+        const name = freshName("teamRuleNew", c.rules);
+        const rule = { name: name, enabled: true, when: { keywords: [], skills: [], wants_coding: null, lang: null }, send_to: [""] };
+        // A rule that always fits stays last.
+        const last = c.rules.length > 0 && isCatchAll(c.rules[c.rules.length - 1]) ? c.rules.length - 1 : c.rules.length;
+        c.rules.splice(last, 0, rule);
+        teamUi.open.add("rule:" + name);
+      });
+    }, cfg.rules.length >= TEAM_MAX.rules));
+  }
+
+  function buildRule(cfg, rule, at) {
+    const act = "rule:" + at + ":";
+    const edit = function (change, rebuild) { editTeam(function (c) { change(c.rules[at], c); }, rebuild); };
+    const item = el("li", "team-rule" + (rule.enabled ? "" : " is-off"));
+    const bar = el("div", "team-rule-bar");
+    const use = el("input");
+    use.type = "checkbox";
+    use.checked = rule.enabled;
+    use.title = t("teamRuleOn");
+    use.setAttribute("aria-label", tf("teamRuleOnFor", { name: rule.name }));
+    use.setAttribute("data-action", act + "on");
+    use.addEventListener("change", function () { edit(function (r) { r.enabled = use.checked; }); });
+    bar.appendChild(use);
+    const arrow = function (key, sign, to) {
+      const btn = makeButton(act + key, "btn-ghost btn-xs team-arrow", sign, function () {
+        editTeam(function (c) { moveEntry(c.rules, at, to); });
+        // Follow the rule to its new place.
+        const moved = document.querySelector("[data-action='rule:" + to + ":" + key + "']");
+        if (moved && !moved.disabled) moved.focus();
+      }, to < 0 || to >= cfg.rules.length);
+      btn.setAttribute("aria-label", tf(key === "up" ? "teamRuleUp" : "teamRuleDown", { name: rule.name }));
+      return btn;
+    };
+    bar.appendChild(arrow("up", "↑", at - 1));
+    bar.appendChild(arrow("down", "↓", at + 1));
+
+    const summary = el("summary", "team-rule-head");
+    summary.appendChild(el("strong", "", rule.name || "…"));
+    summary.appendChild(el("span", "team-why", ruleText(rule)));
+    const fold = makeFold("rule:" + rule.name, summary, "team-rule-fold");
+    const body = el("div", "team-stack");
+    const oldName = rule.name;
+    body.appendChild(makeField(t("teamRuleName"), makeText(act + "name", rule.name, TEAM_MAX.name, "", function (value) {
+      edit(function (r) {
+        teamUi.open.delete("rule:" + r.name);
+        r.name = value.trim();
+        if (fold.open) teamUi.open.add("rule:" + r.name);
+      }, false);
+    })));
+    if (oldName) summary.setAttribute("data-action", "rule-fold:" + at);
+    body.appendChild(el("span", "section-label", t("teamRuleWhen")));
+    const words = function (key, label) {
+      const wrap = el("div", "team-field");
+      wrap.appendChild(el("span", "compact-label", t(label)));
+      wrap.appendChild(makeChips(act + key, t(label), rule.when[key], TEAM_MAX.terms, t("teamSkillAdd"), function (next) {
+        edit(function (r) { r.when[key] = next; });
+      }));
+      body.appendChild(wrap);
+    };
+    words("keywords", "teamRuleWords");
+    words("skills", "teamRuleSkills");
+    const pair = el("div", "form-grid-2");
+    const files = typeof rule.when.wants_coding === "boolean" ? (rule.when.wants_coding ? "yes" : "no") : "any";
+    pair.appendChild(makeField(t("teamRuleFiles"), makeSelect(act + "files", ["any", "yes", "no"].map(function (v) {
+      return [v, t("teamRuleFiles_" + v)];
+    }), files, function (value) {
+      edit(function (r) { r.when.wants_coding = value === "any" ? null : value === "yes"; });
+    })));
+    pair.appendChild(makeField(t("teamRuleLang"), makeSelect(act + "lang", ["any", "ko", "other"].map(function (v) {
+      return [v, t("teamRuleLang_" + v)];
+    }), rule.when.lang || "any", function (value) {
+      edit(function (r) { r.when.lang = value === "any" ? null : value; });
+    })));
+    body.appendChild(pair);
+    if (isCatchAll(rule)) body.appendChild(el("p", "form-hint", t("teamRuleAlways")));
+
+    body.appendChild(el("span", "section-label", t("teamRuleTo")));
+    const targets = el("ol", "team-targets");
+    const all = [["", t("teamHostNone")], ["team", t("teamToAll")], ["host", t("teamToHost")]]
+      .concat(cfg.pools.map(function (p) { return [p.name, t("teamStepGroup") + ": " + p.name]; }))
+      .concat(cfg.workers.map(function (w) { return [atBot(w.slug), botName(w.slug) + " (@" + w.slug + ")"]; }));
+    rule.send_to.forEach(function (target, n) {
+      const row = el("li", "team-target");
+      const free = all.filter(function (option) { return option[0] === target || rule.send_to.indexOf(option[0]) < 0; });
+      const select = makeSelect(act + "to:" + n, free, target, function (value) {
+        edit(function (r) { r.send_to[n] = value; });
+      });
+      select.setAttribute("aria-label", t("teamRuleTo") + " " + (n + 1));
+      row.appendChild(select);
+      if (rule.send_to.length > 1) {
+        const drop = makeButton(act + "to-remove:" + n, "btn-ghost btn-xs", "×", function () {
+          edit(function (r) { r.send_to.splice(n, 1); });
+        });
+        drop.setAttribute("aria-label", tf("teamRuleToRemove", { n: n + 1 }));
+        row.appendChild(drop);
+      }
+      targets.appendChild(row);
+    });
+    body.appendChild(targets);
+    const actions = el("div", "creator-actions");
+    actions.appendChild(makeButton(act + "to-add", "btn-ghost btn-xs", t("teamRuleToAdd"), function () {
+      edit(function (r) { r.send_to.push(""); });
+    }, rule.send_to.length >= TEAM_MAX.targets || rule.send_to.indexOf("") >= 0));
+    const remove = makeButton(act + "delete", "btn-danger btn-xs", t("teamDelete"), function () {
+      editTeam(function (c) { c.rules.splice(at, 1); });
+    });
+    remove.setAttribute("aria-label", tf("teamDeleteNamed", { name: rule.name }));
+    actions.appendChild(remove);
+    body.appendChild(actions);
+    fold.appendChild(body);
+    item.appendChild(fold);
+    item.appendChild(bar);
+    return item;
+  }
+
+  function buildTeamGroups(box) {
+    const cfg = teamConfig();
+    box.appendChild(cardHead(t("teamGroups")));
+    box.appendChild(el("p", "form-hint", cfg.pools.length === 0 ? t("teamGroupsEmpty") + " " + t("teamGroupsHint") : t("teamGroupsHint")));
+    cfg.pools.forEach(function (pool, at) { box.appendChild(buildGroup(cfg, pool, at)); });
+    box.appendChild(makeButton("group-add", "btn-ghost btn-sm team-inline-btn", t("teamGroupAdd"), function () {
+      editTeam(function (c) {
+        const name = freshName("teamGroupNew", c.pools);
+        c.pools.push({ name: name, workers: [], lb: "auto", max_parallel: 3 });
+        teamUi.open.add("group:" + name);
+      });
+    }, cfg.pools.length >= TEAM_MAX.pools || cfg.workers.length === 0));
+  }
+
+  function buildGroup(cfg, pool, at) {
+    const act = "group:" + at + ":";
+    const edit = function (change, rebuild) { editTeam(function (c) { change(c.pools[at], c); }, rebuild); };
+    const summary = el("summary", "team-group-head");
+    summary.appendChild(el("strong", "", pool.name));
+    const faces = el("span", "team-faces");
+    pool.workers.forEach(function (slug) { faces.appendChild(makeBotAvatar(slug, "is-sm")); });
+    summary.appendChild(faces);
+    const fold = makeFold("group:" + pool.name, summary, "team-group");
+    summary.setAttribute("data-action", "group-fold:" + at);
+    const body = el("div", "team-stack");
+    // Rules name the group, so a new name is taken over in one step when the field is left.
+    const name = makeText(act + "name", pool.name, TEAM_MAX.name, "", function () {});
+    name.addEventListener("change", function () {
+      const next = name.value.trim();
+      const taken = ["team", "host"].concat(cfg.pools.filter(function (p) { return p !== pool; }).map(function (p) { return p.name.toLowerCase(); }));
+      if (!next || next.charAt(0) === "@" || taken.indexOf(next.toLowerCase()) >= 0) {
+        showToast(t("teamNameTaken"), "warn");
+        name.value = pool.name;
+        return;
+      }
+      const old = pool.name;
+      if (teamUi.open.delete("group:" + old)) teamUi.open.add("group:" + next);
+      edit(function (p, c) {
+        p.name = next;
+        c.rules.forEach(function (rule) {
+          rule.send_to = rule.send_to.map(function (to) { return to === old ? next : to; });
+        });
+      });
+    });
+    body.appendChild(makeField(t("teamRuleName"), name));
+    const members = el("fieldset", "team-checks");
+    members.appendChild(el("legend", "compact-label", t("teamGroupMembers")));
+    cfg.workers.forEach(function (worker) {
+      const slug = worker.slug;
+      const label = el("label", "team-check");
+      const tick = el("input");
+      tick.type = "checkbox";
+      tick.checked = pool.workers.indexOf(slug) >= 0;
+      tick.setAttribute("data-action", act + "member:" + slug);
+      tick.addEventListener("change", function () {
+        edit(function (p, c) {
+          // Keep the order of the team, so the list does not depend on the order of clicks.
+          p.workers = c.workers.map(function (w) { return w.slug; }).filter(function (s) {
+            return s === slug ? tick.checked : p.workers.indexOf(s) >= 0;
+          });
+        });
+      });
+      label.appendChild(tick);
+      label.appendChild(makeBotAvatar(slug, "is-sm"));
+      label.appendChild(el("span", "", botName(slug)));
+      members.appendChild(label);
+    });
+    body.appendChild(members);
+    const pair = el("div", "form-grid-2");
+    pair.appendChild(makeField(t("teamShare"), sharingSelect(act + "lb", pool.lb, function (value) {
+      edit(function (p) { p.lb = value; });
+    })));
+    pair.appendChild(makeField(t("teamMaxParallel"), makeNumber(act + "parallel", pool.max_parallel, 1, 3, function (value) {
+      edit(function (p) { p.max_parallel = value; }, false);
+    })));
+    body.appendChild(pair);
+    const remove = makeButton(act + "delete", "btn-danger btn-xs team-inline-btn", t("teamDelete"), function () {
+      editTeam(function (c) {
+        const name = c.pools[at].name;
+        c.pools.splice(at, 1);
+        c.rules.forEach(function (rule) {
+          rule.send_to = rule.send_to.filter(function (to) { return to !== name; });
+          // Keep the rule and let the owner choose a new target.
+          if (rule.send_to.length === 0) rule.send_to.push("");
+        });
+      });
+    });
+    remove.setAttribute("aria-label", tf("teamDeleteNamed", { name: pool.name }));
+    body.appendChild(remove);
+    fold.appendChild(body);
+    return fold;
+  }
+
+  function sharingSelect(action, value, onChange) {
+    return makeSelect(action, ["auto", "host_pick", "least_busy", "round_robin"].map(function (v) {
+      return [v, t("teamShare_" + v)];
+    }), value, onChange);
+  }
+
+  function buildTeamLimits(box) {
+    const cfg = teamConfig();
+    box.appendChild(cardHead(t("teamLimits")));
+    box.appendChild(makeField(t("teamShare"), sharingSelect("team-routing", cfg.routing, function (value) {
+      editTeam(function (c) { c.routing = value; });
+    })));
+    box.appendChild(makeField(t("teamPlanner"), makeSelect("team-planner", ["llm", "rules"].map(function (v) {
+      return [v, t("teamPlanner_" + v)];
+    }), cfg.planner, function (value) {
+      editTeam(function (c) { c.planner = value; });
+    })));
+    const grid = el("div", "form-grid-2");
+    TEAM_NUMBERS.slice(0, 4).forEach(function (n) {
+      grid.appendChild(makeField(t(n[1]), makeNumber("team-" + n[0], cfg[n[0]], n[2], n[3], function (value) {
+        editTeam(function (c) { c[n[0]] = value; }, false);
+      })));
+    });
+    grid.appendChild(makeField(t("teamRestAfter"), makeNumber("team-rest-after", cfg.outlier.failures, 0, 10, function (value) {
+      editTeam(function (c) { c.outlier.failures = value; }, false);
+    }), t("teamRestAfterHint")));
+    grid.appendChild(makeField(t("teamRestSecs"), makeNumber("team-rest-secs", cfg.outlier.rest_secs, 10, 1800, function (value) {
+      editTeam(function (c) { c.outlier.rest_secs = value; }, false);
+    })));
+    box.appendChild(grid);
+    [["synthesize", "teamSynthesize", ""], ["fallback_to_host", "teamFallback", ""], ["save_to_memory", "teamMemory", "teamMemoryHint"]].forEach(function (s) {
+      box.appendChild(makeSwitch("team-" + s[0], t(s[1]), s[2] ? t(s[2]) : "", cfg[s[0]], function (on) {
+        editTeam(function (c) { c[s[0]] = on; });
+      }));
+    });
+  }
+
+  function buildTeamWords(box) {
+    const cfg = teamConfig();
+    box.appendChild(cardHead(t("teamWords")));
+    [["host_instructions", "teamHostWords"], ["synthesis_instructions", "teamAnswerWords"]].forEach(function (w) {
+      box.appendChild(makeField(t(w[1]), makeText("team-" + w[0], cfg[w[0]], TEAM_MAX.text, t(w[1] + "Hint"), function (value) {
+        editTeam(function (c) { c[w[0]] = value; }, false);
+      }, 3)));
+    });
+  }
+
+  function buildTeamReport(box) {
+    const r = teamUi.page.route_report || {};
+    box.appendChild(cardHead(t("teamReport")));
+    const lines = [];
+    if (r.decisions > 0) {
+      lines.push(tf("teamReportAsked", { n: r.decisions, days: r.days, agreed: r.agreed, down: r.unavailable }));
+      if (r.p95_ms) lines.push(tf("teamReportSlow", { ms: r.p95_ms }));
+    }
+    if (r.changed_picks > 0) lines.push(tf("teamReportChanged", { n: r.changed_picks }));
+    if (r.corrected > 0) lines.push(tf("teamReportFixed", { n: r.corrected, rules: r.rules_right, jev: r.jev_right, asked: r.corrected_with_jev }));
+    if (lines.length === 0) lines.push(t("teamReportEmpty"));
+    lines.forEach(function (line) { box.appendChild(el("p", "team-report-line", line)); });
+    box.appendChild(el("p", "form-hint", t("teamReportNote")));
+    if (r.suggest_strict) box.appendChild(el("div", "alert-banner is-info", t("teamReportStrict")));
+  }
+
+  /* --- Runs --- */
+  const OPEN_RUN_STATES = ["planning", "awaiting_approval", "running", "synthesizing"];
+  // Which existing status color a run or item state borrows.
+  const TEAM_PILL = {
+    planning: "running", awaiting_approval: "needs_confirm", synthesizing: "running", partial: "queued",
+    waiting: "queued", skipped: "cancelled", needs_owner: "needs_confirm"
+  };
+
+  function makeTeamPill(key, value) {
+    const tone = TEAM_PILL[value] || value;
+    const pill = el("span", "status-pill status-" + tone);
+    if (tone === "running") {
+      const spin = el("span", "spinner");
+      spin.setAttribute("aria-hidden", "true");
+      pill.appendChild(spin);
+    }
+    const known = TEAM_I18N.en[key + "_" + value];
+    pill.appendChild(document.createTextNode(known ? t(key + "_" + value) : safeStr(value)));
+    return pill;
+  }
+
+  function isRunOpen(run) {
+    return OPEN_RUN_STATES.indexOf(run.state) >= 0;
+  }
+
+  /* Tasks the coordinator created. They belong to a run card, not to a bot's own chat. */
+  function isTeamTask(task) {
+    return Boolean(task && task.execution_options && task.execution_options.delegation);
+  }
+
+  function renderTeamRuns(mine) {
+    byId("team-runs-title").textContent = t("teamRuns");
+    const runs = teamRunList();
+    const box = byId("team-runs");
+    if (!mine && isTeamHeld(box)) { state.dirty.team = true; return; }
+    const empty = byId("team-runs-empty");
+    empty.hidden = runs.length > 0;
+    empty.textContent = t("teamRunsEmpty");
+    // Runs that wait for the owner are never hidden behind "Show all".
+    const shown = teamUi.allRuns ? runs : runs.filter(function (run, at) { return at < TEAM_RUNS_SHOWN || runWaits(run); });
+    reconcileChildren(box, shown, function (run) { return "run:" + run.id; }, function (run) { return runSig(run, "team"); }, function (run) {
+      return buildRunCard(run, "team");
+    });
+    const more = byId("team-runs-more");
+    more.hidden = !teamUi.allRuns && shown.length === runs.length;
+    more.textContent = teamUi.allRuns ? t("teamRunsLess") : tf("teamRunsMore", { n: runs.length });
+  }
+
+  function runWaits(run) {
+    return run.state === "awaiting_approval" || (isRunOpen(run) && run.items.some(function (item) {
+      return item.state === "needs_owner" || item.state === "needs_confirm";
+    }));
+  }
+
+  function runSig(run, where) {
+    const tasks = run.items.map(function (item) {
+      const task = item.task_id ? state.tasksById.get(item.task_id) : null;
+      return task ? [task.state, state.pendingConfirm.has(task.id), state.pendingCancel.has(task.id)] : null;
+    });
+    const busy = Array.from(teamUi.busy).filter(function (key) { return key.indexOf(run.id) === 0; });
+    const faces = [run.host_slug].concat(run.items.map(function (item) { return item.worker_slug; })).map(function (slug) {
+      const bot = slug ? findBot(slug) : null;
+      return bot ? [bot.name, bot.avatar] : slug;
+    });
+    return JSON.stringify([state.lang, where, run, tasks, busy, faces, teamUi.cancelAsk === run.id]);
+  }
+
+  function unique(list) {
+    return list.filter(function (value, at) { return value && list.indexOf(value) === at; });
+  }
+
+  /* What happened at each stop between the request and the answer: [name, value, tone]. */
+  function runSteps(run) {
+    const routes = run.items.map(function (item) { return item.route; }).filter(Boolean);
+    const jevs = routes.map(function (route) { return route.jev; }).filter(Boolean);
+    const sure = jevs.filter(function (jev) { return jev.note !== "unavailable"; }).map(function (jev) { return Number(jev.p) || 0; });
+    if (run.gate && typeof run.gate.parts === "number") sure.push(run.gate.parts);
+    const jev = sure.length > 0 ? asPercent(Math.max.apply(null, sure)) + "%" : (jevs.length > 0 ? t("teamStepNoAnswer") : t("teamStepNotAsked"));
+    const rules = unique(routes.map(function (route) { return route.rule; }));
+    const groups = unique(routes.map(function (route) { return route.pool; })).filter(function (pool) {
+      return pool !== "team" && pool !== "host" && pool.charAt(0) !== "@";
+    });
+    const bots = unique(run.items.map(function (item) { return item.worker_slug; }));
+    const count = run.items.length;
+    const done = run.items.filter(function (item) { return item.state === "done"; }).length;
+    const over = !isRunOpen(run);
+    const waits = runWaits(run);
+    const steps = [["teamStepRequest", "", "done"]];
+    steps.push(["teamStepJev", jev, sure.length > 0 ? "done" : "off"]);
+    steps.push(["teamStepRule", rules.join(", ") || t("teamStepNone"), rules.length > 0 ? "done" : "off"]);
+    steps.push(["teamStepGroup", groups.join(", ") || t("teamStepWhole"), groups.length > 0 ? "done" : "off"]);
+    const names = bots.length > 2 ? tf("teamStepMany", { n: bots.length }) : bots.map(botName).join(", ");
+    steps.push(["teamStepBot", names || (over ? t("teamStepNone") : t("teamStepPlanning")), names ? "done" : (over ? "off" : "now")]);
+    steps.push(["teamStepCheck", count > 0 ? tf("teamStepOf", { done: done, all: count }) : "", count === 0 ? "off" : (done === count ? "done" : (over ? "bad" : (waits ? "you" : "now")))]);
+    const answerTone = { done: "done", synthesizing: "now", failed: "bad", cancelled: "off" }[run.state] || "off";
+    const answer = run.state === "done" ? (run.partial ? "partial" : "done") : run.state;
+    steps.push(["teamStepAnswer", over || run.state === "synthesizing" ? t("teamRun_" + answer) : "", answerTone]);
+    return steps;
+  }
+
+  function buildRunCard(run, where) {
+    const over = !isRunOpen(run);
+    const waits = runWaits(run);
+    const card = el("article", "team-run" + (waits ? " is-waiting" : ""));
+    card.setAttribute("tabindex", "-1");
+    card.setAttribute("data-action", "run:" + run.id);
+    const head = el("div", "team-run-head");
+    const title = el(where === "chat" ? "span" : "h4", "team-run-title", where === "chat" ? t("navTeam") : run.request);
+    head.appendChild(title);
+    const side = el("div", "team-run-side");
+    if (run.dry_run) side.appendChild(el("span", "meta-pill is-dry", t("teamDry")));
+    side.appendChild(el("span", "task-time", formatTimestamp(run.created_at, true)));
+    const shown = run.state === "done" && run.partial ? "partial" : (waits ? "awaiting_approval" : run.state);
+    side.appendChild(makeTeamPill("teamRun", shown));
+    head.appendChild(side);
+    card.appendChild(head);
+
+    const steps = el("ol", "team-steps");
+    runSteps(run).forEach(function (step) {
+      const item = el("li", "team-step is-" + step[2]);
+      item.appendChild(el("span", "team-step-name", t(step[0])));
+      if (step[1]) item.appendChild(el("span", "team-step-value", step[1]));
+      steps.appendChild(item);
+    });
+    card.appendChild(steps);
+    const gate = gateText(run.gate);
+    if (gate) card.appendChild(el("p", "team-why", gate));
+
+    if (run.items.length > 0) {
+      const list = el("ol", "team-items");
+      run.items.forEach(function (item) { list.appendChild(buildRunItem(run, item)); });
+      card.appendChild(list);
+    }
+    if (run.result) {
+      const answer = el("div", "team-answer");
+      answer.appendChild(el("span", "section-label", t("teamAnswer")));
+      answer.appendChild(el("div", "msg-body", run.result));
+      card.appendChild(answer);
+    }
+    if (run.error) card.appendChild(el("div", run.state === "cancelled" ? "team-why" : "msg-error", run.error));
+
+    const actions = el("div", "creator-actions");
+    const busy = teamUi.busy.has(run.id);
+    if (run.state === "awaiting_approval") {
+      actions.appendChild(makeButton("run-approve:" + run.id, "btn-primary btn-sm", t("teamApprove"), function () {
+        postRun(runPath(run.id, "/approve"), {}, run.id, "");
+      }, busy));
+    }
+    if (!over) {
+      const asked = teamUi.cancelAsk === run.id;
+      actions.appendChild(makeButton("run-cancel:" + run.id, (asked ? "btn-danger" : "btn-ghost") + " btn-sm", t(asked ? "teamCancelSure" : "teamCancelRun"), function () {
+        if (!asked) { teamUi.cancelAsk = run.id; refreshRuns(); return; }
+        teamUi.cancelAsk = null;
+        postRun(runPath(run.id, "/cancel"), { reason: t("teamCancelReason") }, run.id, "");
+      }, busy));
+      if (asked) {
+        actions.appendChild(makeButton("run-keep:" + run.id, "btn-ghost btn-sm", t("teamCancelKeep"), function () {
+          teamUi.cancelAsk = null;
+          refreshRuns();
+        }));
+      }
+    }
+    if (run.cut) {
+      actions.appendChild(makeButton("run-all:" + run.id, "btn-ghost btn-sm", t("teamShowAll"), function () { loadWholeRun(run.id); }));
+    }
+    if (actions.childNodes.length > 0) card.appendChild(actions);
+    return card;
+  }
+
+  function buildRunItem(run, item) {
+    const row = el("li", "team-item");
+    const slug = item.worker_slug;
+    row.appendChild(slug ? makeBotAvatar(slug, "") : el("span", "bot-avatar team-no-bot", "?"));
+    const main = el("div", "team-item-main");
+    const head = el("div", "team-item-head");
+    head.appendChild(el("strong", "", slug ? botName(slug) : t("teamItemNoBot")));
+    head.appendChild(makeTeamPill("teamItem", item.state));
+    if (item.attempt > 1) head.appendChild(el("span", "meta-pill", tf("teamItemTry", { n: item.attempt })));
+    main.appendChild(head);
+    main.appendChild(el("div", "team-item-title", item.title));
+    const why = teamWhy(item.route, slug, run.host_slug);
+    if (why) main.appendChild(el("p", "team-why", why));
+    const before = item.depends_on.filter(function (n) {
+      const other = run.items.find(function (i) { return i.ordinal === n; });
+      return other && other.state !== "done";
+    });
+    if (item.state === "waiting" && before.length > 0 && isRunOpen(run)) {
+      const names = before.map(function (n) {
+        return "'" + run.items.find(function (i) { return i.ordinal === n; }).title + "'";
+      });
+      main.appendChild(el("p", "team-why", tf("teamItemAfter", { list: names.join(", ") })));
+    }
+    if (item.result && item.state !== "needs_owner") {
+      const fold = makeFold("result:" + item.id, el("summary", "team-fold-head", t("teamItemResult")), "team-fold");
+      fold.appendChild(el("div", "msg-body", item.result));
+      main.appendChild(fold);
+    }
+    if (item.error) main.appendChild(el("div", "msg-error", item.error));
+
+    if (item.state === "needs_confirm" && item.task_id) {
+      const task = state.tasksById.get(item.task_id);
+      if (task && task.state === "needs_confirm") main.appendChild(buildConfirmCard(task, false));
+      else main.appendChild(makeButton("item-task:" + item.id, "btn-confirm btn-sm team-inline-btn", t("teamSeeTask"), function () { openInspector(item.task_id); }));
+    }
+    if (item.state === "needs_owner") main.appendChild(buildOwnerQuestion(run, item));
+    if (slug && item.route && ["done", "failed", "skipped", "cancelled"].indexOf(item.state) >= 0) main.appendChild(buildCorrection(run, item));
+    row.appendChild(main);
+    return row;
+  }
+
+  function buildOwnerQuestion(run, item) {
+    const box = el("div", "team-ask");
+    const unknown = item.ask_owner === "outcome_unknown";
+    box.appendChild(el("p", "", t(unknown ? "teamAskOutcome" : "teamAskNoBot")));
+    const row = el("div", "confirm-choices");
+    const key = run.id + ":" + item.ordinal;
+    const answer = function (action, label, className) {
+      const btn = makeButton("answer:" + key + ":" + action, className, t(label), function () {
+        postRun(runPath(run.id, "/items/" + item.ordinal + "/resolve"), { action: action }, key, "");
+      }, teamUi.busy.has(key));
+      row.appendChild(btn);
+    };
+    if (unknown) answer("done", "teamAnswerDone", "btn-primary btn-sm");
+    answer("retry", "teamAnswerRetry", "btn-ghost btn-sm");
+    answer("stop", "teamAnswerStop", "btn-ghost btn-sm");
+    box.appendChild(row);
+    return box;
+  }
+
+  /* "Should have been ...": teaches the report, and runs nothing again. */
+  function buildCorrection(run, item) {
+    const cfg = teamConfig() || { workers: [] };
+    const roster = run.config ? run.config.workers : cfg.workers;
+    const slugs = roster.map(function (w) { return w.slug; });
+    const own = item.worker_slug === run.host_slug ? "host" : item.worker_slug;
+    const options = [["", t("teamShouldPick")], ["host", botName(run.host_slug) + " (" + t("teamToHost") + ")"]]
+      .concat(botOptions(slugs))
+      .filter(function (option) { return option[0] !== own; });
+    if (item.owner_worker && !options.some(function (o) { return o[0] === item.owner_worker; })) {
+      options.push([item.owner_worker, botName(item.owner_worker)]);
+    }
+    const label = el("label", "team-correct");
+    label.appendChild(el("span", "", t("teamShould")));
+    const key = run.id + ":" + item.ordinal;
+    const select = makeSelect("correct:" + key, options, item.owner_worker || "", function (slug) {
+      if (slug) postRun(runPath(run.id, "/items/" + item.ordinal + "/worker"), { slug: slug }, key, t("teamShouldSaved"));
+    });
+    select.disabled = teamUi.busy.has(key);
+    label.appendChild(select);
+    return label;
+  }
+
+  /* --- Runs inside the host's chat --- */
+  /* The turns of a thread with the runs of that chat between them, oldest first. */
+  function withTeamRuns(turns, bot, sess, resetAfter) {
+    if (teamUi.live && teamUi.live.host_slug === bot.slug && !teamUi.page && !teamUi.loadError) loadTeam();
+    const runs = teamRunList().filter(function (run) {
+      if (run.host_slug !== bot.slug) return false;
+      if (sess) return String(run.session_id || "") === String(sess.id);
+      if (run.session_id) return false;
+      // "Reset chat" hides finished runs together with the turns around them.
+      const ids = run.items.map(function (item) { return Number(item.task_id || 0); }).filter(Boolean);
+      return isRunOpen(run) || ids.length === 0 || Math.max.apply(null, ids) > resetAfter;
+    });
+    if (runs.length === 0) return turns;
+    return turns.concat(runs).sort(function (a, b) {
+      return a.created_at === b.created_at ? 0 : (a.created_at < b.created_at ? -1 : 1);
+    });
+  }
+
+  function isTeamRun(entry) {
+    return Array.isArray(entry.items);
+  }
+
+  function buildRunTurn(run) {
+    const turn = el("div", "thread-turn");
+    const userRow = el("div", "msg-row is-user");
+    const bubble = el("div", "msg-bubble");
+    const head = el("div", "msg-head");
+    head.appendChild(el("span", "msg-author", t("youLabel")));
+    head.appendChild(el("span", "task-time", formatTimestamp(run.created_at, true)));
+    bubble.appendChild(head);
+    bubble.appendChild(el("div", "msg-body", run.request));
+    userRow.appendChild(bubble);
+    turn.appendChild(userRow);
+    const botRow = el("div", "msg-row is-assistant team-run-row");
+    const box = el("div", "msg-bubble team-run-bubble");
+    box.appendChild(buildRunCard(run, "chat"));
+    botRow.appendChild(box);
+    turn.appendChild(withAvatar(run.host_slug, botRow));
+    return turn;
+  }
+
+  function withAvatar(slug, row) {
+    const wrap = el("div", "msg-row-with-avatar");
+    wrap.appendChild(makeBotAvatar(slug, "is-sm"));
+    wrap.appendChild(row);
+    return wrap;
+  }
+
+  /* Bots whose text is quoted in a brief. */
+  function quotedBots(prompt) {
+    const found = [];
+    const tag = /<team-result from="@([a-z0-9-]+)"/g;
+    for (let hit = tag.exec(safeStr(prompt)); hit; hit = tag.exec(safeStr(prompt))) found.push(hit[1]);
+    return unique(found);
+  }
+
+  /* For a team task the owner sees everything the bot will be told, and whose text is in it. */
+  function appendTeamBrief(card, task) {
+    if (!isTeamTask(task)) return;
+    const quoted = quotedBots(task.prompt);
+    if (quoted.length > 0) card.appendChild(el("p", "msg-confirm-note", tf("teamConfirmFrom", { bots: quoted.map(atBot).join(", ") })));
+    const fold = makeFold("brief:" + task.id, el("summary", "team-fold-head", t("teamConfirmBrief")), "team-fold");
+    fold.appendChild(el("pre", "code-block is-text", task.prompt));
+    card.appendChild(fold);
+  }
+
+  /* Runs that wait for the owner without a task in "Tasks & Queue": plans and open questions. */
+  function teamQuestions() {
+    let n = 0;
+    teamUi.runs.forEach(function (run) {
+      if (!isRunOpen(run)) return;
+      if (run.state === "awaiting_approval" || run.items.some(function (item) { return item.state === "needs_owner"; })) n += 1;
+    });
+    return n;
+  }
+
+  function renderTeamBadge() {
+    const badge = byId("nav-team-badge");
+    const waiting = teamUi.live ? teamUi.live.waiting_runs : 0;
+    const dirty = isTeamDirty();
+    badge.hidden = waiting === 0 && !dirty;
+    badge.className = "nav-badge" + (waiting > 0 ? " is-confirm" : "");
+    badge.textContent = waiting > 0 ? String(waiting) : "•";
+    badge.title = waiting > 0 ? t("teamRun_awaiting_approval") : t("teamUnsaved");
+    badge.setAttribute("aria-label", badge.title + (waiting > 0 ? ": " + waiting : ""));
+    byId("nav-team-label").textContent = t("navTeam");
+  }
+
+  function bindTeam() {
+    byId("team-save").addEventListener("click", saveTeam);
+    byId("team-discard").addEventListener("click", discardTeam);
+    byId("team-runs-more").addEventListener("click", function () {
+      teamUi.allRuns = !teamUi.allRuns;
+      renderTeamRuns(true);
+    });
+    window.addEventListener("beforeunload", function (e) {
+      if (isTeamDirty() || isBotEditorDirty()) e.preventDefault();
+    });
+    bindBotEditor();
+  }
+
+  /* --- Bot editor --- */
+  const botEditor = { slug: "", saved: null, draft: null, detail: null, saving: false, asking: false, seq: 0, trigger: null };
+
+  function botEditorDialog() {
+    return byId("bot-editor");
+  }
+
+  function isBotEditorDirty() {
+    return Boolean(botEditor.draft) && stableJson(botEditor.draft) !== stableJson(botEditor.saved);
+  }
+
+  async function openBotEditor(slug, focusField) {
+    const dialog = botEditorDialog();
+    Object.assign(botEditor, { slug: slug, saved: null, draft: null, detail: null, saving: false, asking: false, trigger: document.activeElement });
+    const seq = ++botEditor.seq;
+    byId("bot-editor-title").textContent = tf("botEditTitle", { bot: botName(slug) });
+    const body = byId("bot-editor-body");
+    clearNode(body);
+    body.appendChild(el("div", "empty-state", t("teamLoading")));
+    showEditorError("");
+    renderEditorBar();
+    if (!dialog.open) dialog.showModal();
+    const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(slug));
+    if (seq !== botEditor.seq || !dialog.open) return;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { clearNode(body); showEditorError(extractErrMsg(res.data, res.status)); return; }
+    const d = res.data;
+    botEditor.detail = d;
+    botEditor.saved = {
+      name: safeStr(d.bot.name),
+      description: safeStr(d.bot.description),
+      avatar: d.bot.avatar || null,
+      soul: safeStr(d.soul),
+      mode: safeStr(d.bot.execution_mode) || "auto",
+      access_mode: d.bot.access_mode,
+      tools_allow: d.tools_allow || null,
+      skills_allow: d.skills_allow || null,
+      skills_dirs: d.skills_dirs || null,
+      allow_mcp_in_readonly: Boolean(d.allow_mcp_in_readonly)
+    };
+    botEditor.draft = cloneJson(botEditor.saved);
+    buildBotEditor();
+    const target = focusField ? body.querySelector("[data-action='bot-edit:" + focusField + "']") : null;
+    if (target) target.focus();
+    else body.querySelector("input").focus();
+  }
+
+  function editBot(key, value, rebuild) {
+    botEditor.draft[key] = value;
+    botEditor.asking = false;
+    if (rebuild) buildBotEditor();
+    renderEditorBar();
+  }
+
+  function showEditorError(text) {
+    const box = byId("bot-editor-error");
+    box.textContent = text;
+    box.hidden = !text;
+  }
+
+  function buildBotEditor() {
+    const body = byId("bot-editor-body");
+    const restoreFocus = captureActionFocus(body);
+    const top = body.scrollTop;
+    const d = botEditor.draft;
+    const act = "bot-edit:";
+    clearNode(body);
+    const pair = el("div", "form-grid-2");
+    pair.appendChild(makeField(t("botEditName"), makeText(act + "name", d.name, 64, "", function (v) { editBot("name", v); })));
+    pair.appendChild(makeField(t("botEditDesc"), makeText(act + "description", d.description, 500, "", function (v) { editBot("description", v); })));
+    body.appendChild(pair);
+
+    const faces = el("fieldset", "team-faces-pick");
+    faces.appendChild(el("legend", "compact-label", t("botEditAvatar")));
+    [null].concat(AVATAR_IDS).forEach(function (id) {
+      const label = el("label", "team-face" + (d.avatar === id ? " is-chosen" : ""));
+      const radio = el("input", "sr-only");
+      radio.type = "radio";
+      radio.name = "bot-edit-avatar";
+      radio.checked = d.avatar === id;
+      radio.setAttribute("data-action", act + "avatar:" + (id || "none"));
+      radio.setAttribute("aria-label", id || t("botEditNoAvatar"));
+      radio.addEventListener("change", function () { editBot("avatar", id, true); });
+      label.appendChild(radio);
+      label.appendChild(makeAvatar(id, id ? botMonogram(id) : botMonogram(d.name || botEditor.slug), id || botEditor.slug, "is-xl"));
+      label.appendChild(el("span", "team-face-name", id || t("botEditNoAvatar")));
+      faces.appendChild(label);
+    });
+    body.appendChild(faces);
+
+    const soul = makeText(act + "soul", d.soul, 100000, "", function (v) { editBot("soul", v); }, 8);
+    soul.readOnly = !botEditor.detail.soul_editable;
+    soul.classList.add("team-soul");
+    body.appendChild(makeField(t("botEditSoul"), soul, t(soul.readOnly ? "botEditSoulLocked" : "botEditSoulHint")));
+
+    const mode = makeSelect(act + "mode", [["auto", t("botEditModeAuto")]], "auto", function (v) { editBot("mode", v); });
+    copyModeOptions(mode, d.mode);
+    body.appendChild(makeField(t("botEditMode"), mode, t("botEditModeLater")));
+
+    const was = botEditor.saved.access_mode;
+    const levels = ["readonly", "worktree-write"].concat(was === "full" ? ["full"] : []);
+    const access = makeSelect(act + "access_mode", levels.map(function (v) {
+      return [v, t("botEditAccess_" + v.replace("-", "_"))];
+    }), d.access_mode, function (v) { editBot("access_mode", v, true); });
+    const raised = was === "readonly" && d.access_mode !== "readonly";
+    body.appendChild(makeField(t("botEditAccess"), access, raised ? t("botEditAccessUp") : (was === "full" ? "" : tf("botEditAccessFull", { slug: botEditor.slug }))));
+    if (d.access_mode === "readonly") {
+      body.appendChild(makeSwitch(act + "mcp", t("botEditMcp"), "", d.allow_mcp_in_readonly, function (on) { editBot("allow_mcp_in_readonly", on); }));
+    }
+    buildAllowList(body, "tools_allow", "botEditTools", "botEditToolAdd", botEditor.detail.tools_known);
+    buildAllowList(body, "skills_allow", "botEditSkills", "botEditSkillAdd", botEditor.detail.skills_known);
+    if (botEditor.saved.skills_dirs) {
+      const box = el("div", "team-field");
+      box.appendChild(el("span", "compact-label", t("botEditFolders")));
+      if (d.skills_dirs) {
+        d.skills_dirs.forEach(function (dir) { box.appendChild(el("span", "mono-cell", dir)); });
+        box.appendChild(makeButton(act + "dirs", "btn-ghost btn-xs team-inline-btn", t("botEditFoldersClear"), function () { editBot("skills_dirs", null, true); }));
+      } else box.appendChild(el("span", "form-hint", t("botEditFoldersCleared")));
+      body.appendChild(box);
+    }
+    body.scrollTop = top;
+    restoreFocus();
+  }
+
+  /* The choices of the composer's model menu, without the ones that belong to an open session. */
+  function copyModeOptions(select, current) {
+    const seen = ["auto"];
+    dom.modeSelect.querySelectorAll("optgroup").forEach(function (group) {
+      if (group.label === t("groupCurrent")) return;
+      select.appendChild(group.cloneNode(true));
+      for (let i = 0; i < group.children.length; i += 1) seen.push(group.children[i].value);
+    });
+    if (seen.indexOf(current) < 0) {
+      const own = el("option", "", current);
+      own.value = current;
+      select.insertBefore(own, select.children[1] || null);
+    }
+    select.value = current;
+  }
+
+  /* `null` follows the default, a list allows only its entries, an empty list allows none. */
+  function buildAllowList(body, key, title, addLabel, known) {
+    const list = botEditor.draft[key];
+    const box = el("div", "team-field");
+    const kind = list === null ? "inherit" : (list.length === 0 && !teamUi.open.has("only:" + key) ? "none" : "only");
+    const select = makeSelect("bot-edit:" + key, [["inherit", t("botEditInherit")], ["only", t("botEditOnly")], ["none", t("botEditNone")]], kind, function (v) {
+      if (v === "only") teamUi.open.add("only:" + key);
+      else teamUi.open.delete("only:" + key);
+      editBot(key, v === "inherit" ? null : (v === "none" ? [] : (botEditor.saved[key] || known || []).slice()), true);
+    });
+    box.appendChild(makeField(t(title), select));
+    if (kind === "only") {
+      box.appendChild(makeChips("bot-edit:" + key + ":word", t(title), list, 64, t(addLabel), function (next) { editBot(key, next, true); }));
+    }
+    body.appendChild(box);
+  }
+
+  function renderEditorBar() {
+    const ask = botEditor.asking && isBotEditorDirty();
+    byId("bot-editor-ask").textContent = ask ? t("botEditAsk") : "";
+    const close = byId("bot-editor-cancel");
+    close.textContent = ask ? t("botEditKeep") : t(isBotEditorDirty() ? "cancel" : "botEditClose");
+    const drop = byId("bot-editor-drop");
+    drop.textContent = t("botEditDrop");
+    drop.hidden = !ask;
+    const save = byId("bot-editor-save");
+    save.textContent = botEditor.saving ? t("teamSaving") : t("teamSave");
+    save.disabled = botEditor.saving || !isBotEditorDirty() || !botEditor.draft.name.trim();
+  }
+
+  /* `force` closes without asking, for example when the session ended. */
+  function closeBotEditor(force) {
+    const dialog = botEditorDialog();
+    if (!dialog.open) return;
+    if (!force && isBotEditorDirty()) {
+      botEditor.asking = true;
+      renderEditorBar();
+      byId("bot-editor-cancel").focus();
+      return;
+    }
+    const trigger = botEditor.trigger;
+    Object.assign(botEditor, { saved: null, draft: null, detail: null, trigger: null, seq: botEditor.seq + 1 });
+    dialog.close();
+    if (!trigger) return;
+    // A rebuild may have replaced the button that opened the editor.
+    const action = trigger.getAttribute("data-action");
+    const again = trigger.isConnected ? trigger : (action ? document.querySelector("[data-action='" + action + "']") : null);
+    if (again) again.focus();
+  }
+
+  async function saveBotEditor() {
+    if (botEditor.saving || !isBotEditorDirty()) return;
+    const slug = botEditor.slug;
+    const patch = {};
+    Object.keys(botEditor.draft).forEach(function (key) {
+      if (stableJson(botEditor.draft[key]) !== stableJson(botEditor.saved[key])) patch[key] = botEditor.draft[key];
+    });
+    if (typeof patch.name === "string") patch.name = patch.name.trim();
+    botEditor.saving = true;
+    showEditorError("");
+    renderEditorBar();
+    const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(slug) + "/config", { method: "POST", body: patch });
+    botEditor.saving = false;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) {
+      showEditorError(extractErrMsg(res.data, res.status));
+      renderEditorBar();
+      return;
+    }
+    if (res.data.bot) {
+      state.bots = state.bots.map(function (b) { return b.slug === slug ? res.data.bot : b; });
+    }
+    state.modeSelectSig = "";
+    syncSelectors();
+    closeBotEditor(true);
+    showToast(t("botEditSaved"), "success");
+    renderAll(false);
+    if (state.activeView === "team") loadTeam(true);
+  }
+
+  function bindBotEditor() {
+    const dialog = botEditorDialog();
+    dialog.addEventListener("cancel", function (e) {
+      e.preventDefault();
+      if (botEditor.asking) { botEditor.asking = false; renderEditorBar(); }
+      else closeBotEditor(false);
+    });
+    dialog.addEventListener("keydown", function (e) {
+      // Page shortcuts must not act behind the dialog.
+      e.stopPropagation();
+      if (e.key !== "Escape" || e.isComposing) return;
+      // Without this, browsers close a dialog on the second Escape and the edits are lost.
+      e.preventDefault();
+      if (botEditor.asking) { botEditor.asking = false; renderEditorBar(); }
+      else closeBotEditor(false);
+    });
+    byId("bot-editor-form").addEventListener("submit", function (e) { e.preventDefault(); saveBotEditor(); });
+    byId("bot-editor-cancel").addEventListener("click", function () {
+      if (botEditor.asking) { botEditor.asking = false; renderEditorBar(); }
+      else closeBotEditor(false);
+    });
+    byId("bot-editor-drop").addEventListener("click", function () { closeBotEditor(true); });
+  }
+  /* ===== Team: end ===== */
 
   /* SSE */
   function handleSseJson(eventName, rawData) {
@@ -7495,6 +10269,7 @@
         sessions: true,
         chat: true,
         tasks: true,
+        team: true,
         detail: Boolean(payload.task && payload.task.id === state.selectedTaskId)
       });
       return;
@@ -7510,7 +10285,7 @@
       applyOrchPayload(payload);
       syncSelectors();
       syncFormOptions();
-      scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true });
+      scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true, team: true });
       if (state.activeView === "chat") reloadActiveRoom();
       return;
     }
@@ -7706,7 +10481,7 @@
     // Primary Navigation
     const navButtons = [
       dom.navSessions, dom.navChannels, dom.navChat, dom.navTasks,
-      dom.navJev, dom.navSkills, dom.navOntology, dom.navCua
+      dom.navJev, dom.navSkills, dom.navOntology, dom.navCua, dom.navTeam
     ];
     for (let i = 0; i < navButtons.length; i += 1) {
       navButtons[i].addEventListener("click", function () {
@@ -7850,6 +10625,7 @@
         ? state.evolve.skills.pending_confirm.length
         : 0;
       if (Number(state.counts.needs_confirm || 0) > 0) { state.filter = "needs_confirm"; setActiveView("tasks"); renderTaskList(); }
+      else if (teamQuestions() > 0) setActiveView("team");
       else if (pendingSkills > 0) setActiveView("skills");
       else showToast(t("toastNoPending"), "warn");
     });
@@ -8054,7 +10830,7 @@
     const flushHeldCards = function () {
       window.setTimeout(function () {
         if (state.pressedTarget) return;
-        if (state.dirty.sessions || state.dirty.channels) scheduleRender({});
+        if (state.dirty.sessions || state.dirty.channels || state.dirty.team) scheduleRender({});
       }, 0);
     };
     document.addEventListener("pointerdown", function (e) { state.pressedTarget = e.target; }, true);
@@ -8070,9 +10846,10 @@
     });
     // Only an edited field holds a card. Rebuilding a card also takes focus from its buttons, and
     // reacting to that would render in a loop for as long as another card is held.
-    [dom.sessionsGrid, dom.channelsGrid].forEach(function (grid) {
+    [dom.sessionsGrid, dom.channelsGrid, dom.viewTeam].forEach(function (grid) {
       grid.addEventListener("focusout", function (e) { if (isEditableElement(e.target)) flushHeldCards(); });
     });
+    bindTeam();
     document.addEventListener("compositionstart", function () {
       state.isComposing = true;
     }, true);
@@ -8084,7 +10861,7 @@
         const d = state.dirty;
         if (
           d.sidebar || d.topbar || d.sessions || d.channels || d.chat ||
-          d.tasks || d.detail || d.jev || d.skills || d.ontology || d.cua
+          d.tasks || d.detail || d.jev || d.skills || d.ontology || d.cua || d.team
         ) {
           flushRender();
         }
@@ -8116,7 +10893,7 @@
       }
       if (state.inspectorOpen || state.drawerOpen || state.customPinnedOpen) return;
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || isEditableElement(e.target)) return;
-      const idx = ["1", "2", "3", "4", "5", "6", "7", "8"].indexOf(e.key);
+      const idx = ["1", "2", "3", "4", "5", "6", "7", "8", "9"].indexOf(e.key);
       if (idx >= 0) {
         e.preventDefault();
         setActiveView(VIEWS[idx]);

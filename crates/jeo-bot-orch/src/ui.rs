@@ -11353,6 +11353,7 @@ fn handle_ui_sse(
 mod tests {
     mod team_demo;
     mod team_http;
+    mod team_page;
 
     use super::*;
     use jeo_bot_bots::CreateBotParams;

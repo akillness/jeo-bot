@@ -126,6 +126,7 @@ fn a_new_home_shows_a_switched_off_team_and_the_starter_bots() {
     assert_eq!(page["runs"], json!([]));
     assert_eq!(page["executor_live"], true);
     assert_eq!(page["dry_run"], true);
+    assert_eq!(page["jev_elsewhere_off"], true, "off out of the box");
 
     let (status, got) = server.post("/api/ui/team/templates", &json!({ "ids": ["tok"] }));
     assert_eq!(status, 200, "{got}");
@@ -404,6 +405,8 @@ fn the_bot_editor_reads_and_writes_the_whole_profile() {
     assert_eq!(status, 200, "{got}");
     assert_eq!(got["bot"]["slug"], "sec");
     assert_eq!(got["soul_editable"], true);
+    assert!(got["tools_known"].as_array().is_some_and(|t| !t.is_empty()));
+    assert_eq!(got["skills_known"], json!([]));
     assert_eq!(
         got["tools_allow"],
         Value::Null,
