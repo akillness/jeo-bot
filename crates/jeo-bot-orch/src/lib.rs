@@ -957,18 +957,30 @@ fn serve_with_runtime(
                     "Some requests were still running after {}s; stopping them.",
                     limit.as_secs()
                 );
+                let answering = work.has_agents();
                 work.cancel();
                 let deadline = Instant::now() + STOP_KILL_WAIT;
                 while work.has_agents() && Instant::now() < deadline {
                     thread::sleep(Duration::from_millis(20));
                 }
-                // Time to write down how the answers ended. What is left after that is a
-                // client that does not finish its request.
-                let _ = finished.recv_timeout(Duration::from_millis(500));
+                let left = deadline.saturating_duration_since(Instant::now());
+                let _ = finished.recv_timeout(time_to_write_down(answering, left));
             }
         }
     }
     Ok(())
+}
+
+/// How long a server that stops waits for its last requests once no agent runs any more. How a
+/// cancelled answer ended still has to be written down, which takes a busy machine a while. If no
+/// agent was `answering`, what is left is a client that does not finish its request.
+fn time_to_write_down(answering: bool, left: Duration) -> Duration {
+    let short = Duration::from_millis(500);
+    if answering {
+        left.max(short)
+    } else {
+        short
+    }
 }
 
 fn is_timeout_error(err: &std::io::Error) -> bool {
@@ -5259,6 +5271,15 @@ mod tests {
         }
         assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3]);
         assert_eq!(max_overlap.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_cancelled_answer_has_the_rest_of_the_stop_time_to_be_written_down() {
+        let short = Duration::from_millis(500);
+        let left = Duration::from_millis(2800);
+        assert_eq!(time_to_write_down(true, left), left);
+        assert_eq!(time_to_write_down(true, Duration::ZERO), short);
+        assert_eq!(time_to_write_down(false, left), short);
     }
 
     #[test]
