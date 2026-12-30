@@ -7,6 +7,7 @@ use jeo_bot_types::{
     ExecutionMode, LoginRouterSnapshot, RouterConfig, RouterProfile, TaskActivityEvent, TaskCounts,
     TaskEventRecord, TaskRecord, TaskState, ThinkingLevel, API_PROVIDER_NAMES,
 };
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
@@ -743,6 +744,17 @@ impl fmt::Debug for TuiAction {
     }
 }
 
+/// What the last frame showed of a confirmation card.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConfirmSeen {
+    /// The task whose answers were all on the screen.
+    pub task: Option<u64>,
+    /// How far the text of the card scrolls; 0 when all of it is on the screen.
+    pub end: u16,
+    /// Rows of the text on the screen.
+    pub page: u16,
+}
+
 pub struct TuiApp {
     pub active_bot: String,
     pub dry_run: bool,
@@ -776,6 +788,9 @@ pub struct TuiApp {
     pub tasks_view_idx: usize,
     pub counts: TaskCounts,
     pub confirm_cursor: usize,
+    /// First visible row of the card's text, with the task it was scrolled for.
+    pub confirm_scroll: Option<(u64, u16)>,
+    pub confirm_seen: Cell<ConfirmSeen>,
     pub body_scroll: u16,
     pub focus: FocusPane,
     pub modal: ActiveModal,
@@ -827,6 +842,8 @@ impl TuiApp {
             tasks_view_idx: 0,
             counts: TaskCounts::default(),
             confirm_cursor: 0,
+            confirm_scroll: None,
+            confirm_seen: Cell::default(),
             body_scroll: 0,
             focus: FocusPane::Input,
             modal: ActiveModal::None,
@@ -1606,6 +1623,13 @@ impl TuiApp {
             return Vec::new();
         }
 
+        if matches!(self.active_view, TuiView::Chat | TuiView::Tasks) {
+            if let KeyCode::PageUp | KeyCode::PageDown = key.code {
+                self.scroll_page(key.code == KeyCode::PageDown);
+                return Vec::new();
+            }
+        }
+
         match self.focus {
             FocusPane::Sidebar => self.handle_sidebar_key(key),
             FocusPane::Main => self.handle_main_key(key),
@@ -1657,7 +1681,7 @@ impl TuiApp {
             TuiView::Chat => {}
         }
         let confirm_target = self.selected_confirm_target();
-        if let Some((task_id, options_len)) = confirm_target {
+        if let Some((_, options_len)) = confirm_target {
             match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.confirm_cursor = self.confirm_cursor.saturating_sub(1);
@@ -1665,13 +1689,7 @@ impl TuiApp {
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.confirm_cursor = (self.confirm_cursor + 1).min(options_len - 1);
                 }
-                KeyCode::Enter => {
-                    let choice_index = self.confirm_cursor.min(options_len - 1);
-                    return vec![TuiAction::ConfirmTask {
-                        task_id,
-                        choice_index,
-                    }];
-                }
+                KeyCode::Enter => return self.confirm_shown(self.confirm_cursor),
                 _ => {}
             }
             return Vec::new();
@@ -1683,12 +1701,6 @@ impl TuiApp {
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 self.body_scroll = self.body_scroll.saturating_add(1);
-            }
-            KeyCode::PageUp => {
-                self.body_scroll = self.body_scroll.saturating_sub(8);
-            }
-            KeyCode::PageDown => {
-                self.body_scroll = self.body_scroll.saturating_add(8);
             }
             _ => {}
         }
@@ -1722,12 +1734,9 @@ impl TuiApp {
             }
             KeyCode::Char(ch @ '1'..='3') => {
                 let choice_index = usize::from((ch as u8) - b'1');
-                if let Some((task_id, len)) = self.selected_confirm_target() {
+                if let Some((_, len)) = self.selected_confirm_target() {
                     if choice_index < len {
-                        return vec![TuiAction::ConfirmTask {
-                            task_id,
-                            choice_index,
-                        }];
+                        return self.confirm_shown(choice_index);
                     }
                 }
             }
@@ -2018,14 +2027,7 @@ impl TuiApp {
     fn submit_input(&mut self) -> Vec<TuiAction> {
         let trimmed = self.input.trim().to_string();
         if trimmed.is_empty() {
-            if let Some((task_id, options_len)) = self.selected_confirm_target() {
-                let choice_index = self.confirm_cursor.min(options_len - 1);
-                return vec![TuiAction::ConfirmTask {
-                    task_id,
-                    choice_index,
-                }];
-            }
-            return Vec::new();
+            return self.confirm_shown(self.confirm_cursor);
         }
 
         self.clear_input();
@@ -2671,6 +2673,47 @@ impl TuiApp {
             Some((task.id, task.confirm_options.len()))
         } else {
             None
+        }
+    }
+
+    /// Send an answer of the card on the screen. Nobody can choose an answer unseen: a small
+    /// window or another view has no room for it.
+    fn confirm_shown(&mut self, choice_index: usize) -> Vec<TuiAction> {
+        let Some((task_id, options_len)) = self.selected_confirm_target() else {
+            return Vec::new();
+        };
+        if self.confirm_seen.get().task != Some(task_id) {
+            self.set_notice(format!(
+                "The answers for task #{task_id} are not on the screen. Make the window larger, or type /confirm {task_id} <n>"
+            ));
+            return Vec::new();
+        }
+        vec![TuiAction::ConfirmTask {
+            task_id,
+            choice_index: choice_index.min(options_len - 1),
+        }]
+    }
+
+    /// First visible row of the card's text for this task.
+    pub fn confirm_scroll_of(&self, task_id: u64) -> u16 {
+        let scrolled = self.confirm_scroll.filter(|(id, _)| *id == task_id);
+        scrolled.map_or(0, |(_, row)| row)
+    }
+
+    /// Scroll the text of the confirmation card, or the task's own text when the card has
+    /// nothing more to show.
+    fn scroll_page(&mut self, down: bool) {
+        let step = |row: u16, page: u16| match down {
+            true => row.saturating_add(page),
+            false => row.saturating_sub(page),
+        };
+        let ConfirmSeen { end, page, .. } = self.confirm_seen.get();
+        match self.selected_confirm_target() {
+            Some((id, _)) if end > 0 => {
+                let row = self.confirm_scroll_of(id).min(end);
+                self.confirm_scroll = Some((id, step(row, page.max(1)).min(end)));
+            }
+            _ => self.body_scroll = step(self.body_scroll, 8),
         }
     }
 

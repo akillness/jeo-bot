@@ -11430,6 +11430,7 @@ fn handle_ui_sse(
 mod tests {
     mod chat_links;
     mod chat_to_team;
+    mod confirm_text;
     mod hosting_http;
 
     use super::*;

@@ -2454,6 +2454,11 @@ textarea:focus-visible,
   border: 1px solid var(--confirm-border);
   color: var(--text);
   font-size: 12.5px;
+  /* The question can hold the whole brief of a team item. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 40vh;
+  overflow-y: auto;
 }
 
 .msg-footer {
@@ -2816,6 +2821,11 @@ textarea:focus-visible,
   font-size: 13.5px;
   font-weight: 600;
   color: var(--text);
+  /* The question can hold the whole brief of a team item. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 40vh;
+  overflow-y: auto;
 }
 
 .confirm-context {
