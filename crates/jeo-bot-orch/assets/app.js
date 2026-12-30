@@ -7591,8 +7591,7 @@
       teamRunNoEngine: "This page only watches. Runs start when JeoBts runs with its task engine.",
       teamRunStarted: "The team is on it",
       teamShape_direct: "The host answers this itself",
-      teamShape_single: "One bot takes it",
-      teamShape_team: "Several bots share it",
+      teamShape_team: "The host plans it for the team",
       teamGate_explicit: "You started the team yourself.",
       teamGate_mention: "You named a bot.",
       teamGate_small_talk: "Small talk stays with the host.",
@@ -7604,10 +7603,14 @@
       teamGate_jev: "JEV found one job only.",
       teamGate_may_change_files: "Files may have to change, so the host plans it first.",
       teamGate_limit: "Too many runs are open, so the host answers alone.",
-      teamGate_not_ready: "The team is not used for chat yet. If it were, this would be the pick:",
       teamGateParts: "JEV: {p}% sure that these are several jobs.",
       teamEveryone: "How every bot compares",
-      teamReasonMatched: "Matches {words}",
+      teamReasonFit: "Words fit {p}%",
+      teamReasonTried: "Already tried",
+      teamReasonLogin: "Sign-in trouble, waiting a little",
+      teamReasonProvider: "Its model is not known",
+      teamReasonApp: "Its app is not installed",
+      teamReasonKey: "Its API key is missing",
       teamReasonNoSkill: "No word matches",
       teamReasonHost: "Leads the team",
       teamReasonNotMember: "Not on the team",
@@ -7617,6 +7620,7 @@
       teamWhySkills: "Picked {bot}: matches {words}.",
       teamWhySkillsPlain: "Picked {bot}: its words fit best.",
       teamWhyProfile: "Picked {bot}: its description fits.",
+      teamWhyProfileWords: "Picked {bot}: its description matches {words}.",
       teamWhyPlan: "Picked {bot}: the host suggested it.",
       teamWhyHostPick: "Picked {bot}: the host chose it.",
       teamWhyJev: "Picked {bot}: JEV was {p}% sure.",
@@ -7627,6 +7631,9 @@
       teamWhyLeastBad: "Every bot that fits is resting. {bot} is back first.",
       teamWhyFallback: "No team bot could take it, so the host {bot} does it.",
       teamWhyRule: "Your rule '{rule}' sends this to {to}.",
+      teamWhyRulePlain: "Your rule '{rule}' applies.",
+      teamWhyRuleHost: "No bot in your rule '{rule}' could take it, so the host {bot} does it.",
+      teamWhyJevHost: "JEV was {p}% sure that no bot fits, so the host {bot} does it.",
       teamWhyOther: "Picked {bot}.",
       teamJevAgreed: "JEV agreed ({p}%).",
       teamJevOutvoted: "JEV preferred {pick} ({p}%), which was not enough.",
@@ -7639,6 +7646,7 @@
       teamFlag_coding_as_text: "It may not change files, so it answers in text.",
       teamFlag_panic: "Too many bots are resting, so rests were ignored.",
       teamFlag_unknown_suggestion: "The host named a bot that is not on the team.",
+      teamFlag_nobody: "No bot may take it right now.",
       teamToHost: "the host",
       teamToAll: "the whole team",
       teamRuns: "Runs",
@@ -7923,8 +7931,7 @@
       teamRunNoEngine: "이 화면은 보기 전용입니다. 작업 엔진과 함께 JeoBts를 켜면 실행이 시작됩니다.",
       teamRunStarted: "팀이 시작했습니다",
       teamShape_direct: "대표 봇이 직접 답합니다",
-      teamShape_single: "봇 하나가 맡습니다",
-      teamShape_team: "여러 봇이 나눠 맡습니다",
+      teamShape_team: "대표 봇이 계획해서 팀에 나눠 줍니다",
       teamGate_explicit: "직접 팀을 시작했습니다.",
       teamGate_mention: "봇을 지정했습니다.",
       teamGate_small_talk: "가벼운 대화는 대표 봇이 합니다.",
@@ -7936,10 +7943,14 @@
       teamGate_jev: "JEV가 할 일이 하나라고 보았습니다.",
       teamGate_may_change_files: "파일이 바뀔 수 있어 대표 봇이 먼저 계획합니다.",
       teamGate_limit: "진행 중인 작업이 많아 대표 봇이 혼자 답합니다.",
-      teamGate_not_ready: "아직 채팅에서는 팀을 쓰지 않습니다. 쓴다면 이 봇이 맡습니다.",
       teamGateParts: "JEV 판단: 할 일이 여러 개일 확률 {p}%.",
       teamEveryone: "모든 봇 비교",
-      teamReasonMatched: "맞는 단어: {words}",
+      teamReasonFit: "단어 일치 {p}%",
+      teamReasonTried: "이미 해 봄",
+      teamReasonLogin: "로그인 문제로 잠시 쉼",
+      teamReasonProvider: "모르는 모델",
+      teamReasonApp: "앱이 설치되지 않음",
+      teamReasonKey: "API 키 없음",
       teamReasonNoSkill: "맞는 단어 없음",
       teamReasonHost: "팀의 대표 봇",
       teamReasonNotMember: "팀원이 아님",
@@ -7949,6 +7960,7 @@
       teamWhySkills: "{bot} 선택. 맞는 단어: {words}.",
       teamWhySkillsPlain: "{bot} 선택. 단어가 가장 잘 맞습니다.",
       teamWhyProfile: "{bot} 선택. 소개 글이 요청과 맞습니다.",
+      teamWhyProfileWords: "{bot} 선택. 소개 글과 맞는 단어: {words}.",
       teamWhyPlan: "{bot} 선택. 대표 봇이 추천했습니다.",
       teamWhyHostPick: "{bot} 선택. 대표 봇이 골랐습니다.",
       teamWhyJev: "{bot} 선택. JEV가 {p}% 확신했습니다.",
@@ -7959,6 +7971,9 @@
       teamWhyLeastBad: "맞는 봇이 모두 쉬고 있어, 가장 먼저 돌아오는 {bot} 봇이 맡습니다.",
       teamWhyFallback: "맡을 수 있는 팀원이 없어 대표 봇 {bot} 봇이 합니다.",
       teamWhyRule: "내 규칙 '{rule}'에 맞습니다. 맡길 곳: {to}.",
+      teamWhyRulePlain: "규칙 '{rule}'이(가) 적용됐습니다.",
+      teamWhyRuleHost: "규칙 '{rule}'에 있는 봇이 모두 맡을 수 없어 대표 봇 {bot} 봇이 합니다.",
+      teamWhyJevHost: "맞는 팀원이 없다고 JEV가 {p}% 확신해 대표 봇 {bot} 봇이 합니다.",
       teamWhyOther: "{bot} 선택.",
       teamJevAgreed: "JEV도 같은 의견입니다({p}%).",
       teamJevOutvoted: "JEV는 {pick} 봇을 골랐지만({p}%) 뒤집기에는 부족했습니다.",
@@ -7971,6 +7986,7 @@
       teamFlag_coding_as_text: "파일을 바꿀 수 없어 글로 답합니다.",
       teamFlag_panic: "쉬는 봇이 너무 많아 휴식을 무시했습니다.",
       teamFlag_unknown_suggestion: "대표 봇이 팀에 없는 봇을 추천했습니다.",
+      teamFlag_nobody: "지금 맡을 수 있는 봇이 없습니다.",
       teamToHost: "대표 봇",
       teamToAll: "팀 전체",
       teamRuns: "실행 기록",
@@ -8635,6 +8651,8 @@
     teamUi.tryResult = res.ok ? res.data : null;
     teamUi.tryError = res.ok ? "" : extractErrMsg(res.data, res.status);
     renderTeamView(true);
+    // The preview asked JEV as well, so the status line knows more now.
+    if (res.ok && teamConfig().use_jev) loadTeam(true);
   }
 
   async function runTeam() {
@@ -8650,9 +8668,10 @@
   }
 
   /* --- Plain words for what the router did --- */
-  function matchedWords(reason) {
-    const text = safeStr(reason);
-    return text.indexOf("matched: ") === 0 ? text.slice(9).split(", ").filter(Boolean) : [];
+  /* The words a pick was made for. The router ends its log line with them: matches 'a', 'b'. */
+  function matchedWords(detail) {
+    const found = / matches '(.*)'$/.exec(safeStr(detail));
+    return found ? found[1].split("', '") : [];
   }
 
   function quoteWords(words) {
@@ -8667,15 +8686,26 @@
     "busy": "teamReasonBusy",
     "leads the team": "teamReasonHost",
     "not on the team": "teamReasonNotMember",
-    "no matching skill": "teamReasonNoSkill",
-    "may not change files": "teamReasonReadOnly"
+    "may not change files": "teamReasonReadOnly",
+    "already tried": "teamReasonTried",
+    "cannot work right now": "teamStBlocked",
+    "resting after bad results": "teamStRestingOpen",
+    "its login had trouble, waiting a little": "teamReasonLogin",
+    "unknown provider": "teamReasonProvider",
+    "its app is not installed": "teamReasonApp",
+    "sign-in needed": "teamStCoolingOpen",
+    "api key missing": "teamReasonKey"
   };
 
   function reasonText(reason) {
-    const words = matchedWords(reason);
-    if (words.length > 0) return tf("teamReasonMatched", { words: quoteWords(words) });
     const key = TEAM_REASON_KEYS[safeStr(reason).toLowerCase()];
     return key ? t(key) : safeStr(reason);
+  }
+
+  /* How a bot compares for one request: how well its words fit, and what keeps it from working. */
+  function candidateText(c) {
+    const fit = c.score > 0 ? tf("teamReasonFit", { p: asPercent(c.score) }) : t("teamReasonNoSkill");
+    return safeStr(c.reason) === "ready" ? fit : fit + " · " + reasonText(c.reason);
   }
 
   /* A rule target: a group, `@bot`, `host` or `team`. */
@@ -8695,17 +8725,27 @@
     if (!route || !worker) return "";
     const bot = pickText(worker, hostSlug);
     const out = [];
-    const mine = (route.candidates || []).find(function (c) { return c.slug === worker; });
-    const words = mine ? matchedWords(mine.reason) : [];
+    const words = matchedWords(route.detail);
     const jev = route.jev || null;
     const jevSays = jev ? { bot: bot, p: asPercent(jev.p), pick: jev.pick && jev.pick !== "none" ? pickText(jev.pick, hostSlug) : "" } : null;
-    if (route.rule) out.push(tf("teamWhyRule", { rule: route.rule, to: targetText(route.pool || route.source) }));
     const source = safeStr(route.source);
-    if (source === "rule") {
+    const toHost = source === "fallback_host";
+    if (route.rule && toHost) {
+      // The router keeps no target here; its log line tells whether the rule names the host.
+      const direct = safeStr(route.detail).indexOf("rule '") === 0;
+      out.push(direct ? tf("teamWhyRule", { rule: route.rule, to: t("teamToHost") }) : tf("teamWhyRuleHost", { rule: route.rule, bot: atBot(hostSlug) }));
+    } else if (route.rule) {
+      // Without a group the rule names the bot itself.
+      const to = route.pool ? targetText(route.pool) : (source === "rule" ? bot : "");
+      out.push(to ? tf("teamWhyRule", { rule: route.rule, to: to }) : tf("teamWhyRulePlain", { rule: route.rule }));
+    }
+    if (source === "rule" || (route.rule && toHost)) {
       // The rule is the whole reason.
+    } else if (toHost && jevSays && jev.note === "changed_pick") {
+      out.push(tf("teamWhyJevHost", { p: jevSays.p, bot: atBot(hostSlug) }));
     } else if (source === "mention") out.push(tf("teamWhyMention", { bot: bot }));
     else if (source === "skills") out.push(words.length > 0 ? tf("teamWhySkills", { bot: bot, words: quoteWords(words) }) : tf("teamWhySkillsPlain", { bot: bot }));
-    else if (source === "profile") out.push(tf("teamWhyProfile", { bot: bot }));
+    else if (source === "profile") out.push(words.length > 0 ? tf("teamWhyProfileWords", { bot: bot, words: quoteWords(words) }) : tf("teamWhyProfile", { bot: bot }));
     else if (source === "plan") out.push(tf("teamWhyPlan", { bot: bot }));
     else if (source === "host_pick") out.push(tf("teamWhyHostPick", { bot: bot }));
     else if (source === "least_busy") out.push(tf("teamWhyLeastBusy", { bot: bot }));
@@ -9320,15 +9360,18 @@
     const gate = result.gate || {};
     const route = gate.route || result.route || {};
     const list = route.candidates || [];
-    const first = list.find(function (c) { return c.eligible; });
-    const pick = route.source === "fallback_host" || !first ? cfg.host_slug : first.slug;
-    const onlyHost = gate.shape === "direct" && gate.source !== "not_ready";
+    // The pick leads the list, unless the host answers or nobody may.
+    const nobody = (route.flags || []).indexOf("nobody") >= 0;
+    const pick = route.source === "fallback_host" || nobody || list.length === 0 ? cfg.host_slug : list[0].slug;
+    const onlyHost = gate.shape === "direct";
     const card = el("div", "team-pick");
-    card.appendChild(makeBotAvatar(onlyHost ? cfg.host_slug : pick, "is-lg"));
+    const byHost = onlyHost || gate.shape === "team";
+    card.appendChild(makeBotAvatar(byHost ? cfg.host_slug : pick, "is-lg"));
     const text = el("div", "team-pick-text");
-    text.appendChild(el("strong", "", onlyHost || gate.shape === "team" ? t("teamShape_" + gate.shape) : botName(pick)));
-    const why = [gateText(gate)];
-    if (!onlyHost && gate.shape !== "team") why.push(teamWhy(route, pick, cfg.host_slug));
+    text.appendChild(el("strong", "", byHost ? t("teamShape_" + gate.shape) : botName(pick)));
+    // The reason of the pick names the rule, so "one of your rules fits" adds nothing.
+    const why = [gate.source === "rule" && !byHost ? "" : gateText(gate)];
+    if (!byHost) why.push(teamWhy(route, pick, cfg.host_slug));
     text.appendChild(el("p", "team-why", why.filter(Boolean).join(" ")));
     card.appendChild(text);
     out.appendChild(card);
@@ -9339,7 +9382,7 @@
       const row = el("li", c.eligible ? "" : "is-out");
       row.appendChild(makeBotAvatar(c.slug, "is-sm"));
       row.appendChild(el("span", "team-compare-name", botName(c.slug)));
-      row.appendChild(el("span", "team-why", reasonText(c.reason)));
+      row.appendChild(el("span", "team-why", candidateText(c)));
       rows.appendChild(row);
     });
     fold.appendChild(rows);

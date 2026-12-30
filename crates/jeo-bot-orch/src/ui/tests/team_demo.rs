@@ -38,11 +38,25 @@ fn score(slug: &str, score: f64, reason: &str) -> WorkerScore {
     }
 }
 
-fn route(source: &str, confidence: f64, candidates: Vec<WorkerScore>) -> RouteReason {
+/// A decision as the router stores it. `matched: a, b` stands for the words a bot was picked
+/// for: they go to the end of the log line, and the bot itself is ready.
+fn route(source: &str, confidence: f64, mut candidates: Vec<WorkerScore>) -> RouteReason {
+    let mut detail = String::new();
+    for c in &mut candidates {
+        let Some(words) = c.reason.strip_prefix("matched: ") else {
+            continue;
+        };
+        let words = words.replace(", ", "', '");
+        if detail.is_empty() {
+            detail = format!("@{} matches '{words}'", c.slug);
+        }
+        c.reason = "ready".into();
+    }
     RouteReason {
         source: source.into(),
         confidence,
         candidates,
+        detail,
         ..RouteReason::default()
     }
 }
