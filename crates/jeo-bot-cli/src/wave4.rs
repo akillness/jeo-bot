@@ -670,7 +670,13 @@ pub(crate) fn handle_bot_leave_thread(
     validate_flags(
         args,
         &["--json"],
-        &["--bot", "--source", "--external-id", "--leave-line"],
+        &[
+            "--bot",
+            "--source",
+            "--external-id",
+            "--workspace",
+            "--leave-line",
+        ],
     )?;
     let bot = flag_value(args, "--bot").ok_or_else(|| "missing --bot <slug>".to_string())?;
     let source =
@@ -678,11 +684,12 @@ pub(crate) fn handle_bot_leave_thread(
     let external_id = flag_value(args, "--external-id")
         .ok_or_else(|| "missing --external-id <thread_id>".to_string())?;
     let res = orch
-        .leave_thread(
+        .leave_thread_with_workspace(
             &bot,
             &source,
             &external_id,
             flag_value(args, "--leave-line").as_deref(),
+            flag_value(args, "--workspace").as_deref(),
         )
         .map_err(|e| e.to_string())?;
     if has_flag(args, "--json") {
@@ -1172,10 +1179,17 @@ pub(crate) fn handle_slack(orch: &BotOrchestrator, args: &[String]) -> Result<()
             validate_flags(
                 rest,
                 &["--dry-run", "--json"],
-                &["--channel", "--bot", "--message", "--card-file", "--at"],
+                &[
+                    "--channel",
+                    "--bot",
+                    "--workspace",
+                    "--message",
+                    "--card-file",
+                    "--at",
+                ],
             )?;
             let channel = flag_value(rest, "--channel")
-                .ok_or_else(|| "usage: jeo-bot slack post --channel <name> [--bot <slug>] [--message <m>] [--card-file <p>] [--at <ts>] [--dry-run] [--json]".to_string())?;
+                .ok_or_else(|| "usage: jeo-bot slack post --channel <name> [--bot <slug>] [--workspace <id>] [--message <m>] [--card-file <p>] [--at <ts>] [--dry-run] [--json]".to_string())?;
             let bot = flag_value(rest, "--bot").unwrap_or_else(|| "secretary".into());
             let card = read_card_json(rest)?;
             let res = orch
@@ -1185,6 +1199,7 @@ pub(crate) fn handle_slack(orch: &BotOrchestrator, args: &[String]) -> Result<()
                     flag_value(rest, "--message").as_deref(),
                     card.as_ref(),
                     flag_value(rest, "--at").as_deref(),
+                    flag_value(rest, "--workspace").as_deref(),
                     has_flag(rest, "--dry-run"),
                 )
                 .map_err(|e| e.to_string())?;
@@ -1376,9 +1391,10 @@ pub(crate) fn handle_telegram(orch: &BotOrchestrator, args: &[String]) -> Result
     let rest = if args.is_empty() { args } else { &args[1..] };
     match sub {
         "updates" => {
-            validate_flags(rest, &["--dry-run", "--json"], &["--token-env"])?;
+            validate_flags(rest, &["--dry-run", "--json"], &["--bot", "--token-env"])?;
             let res = orch
-                .telegram_get_updates(
+                .telegram_process_updates_for_bot(
+                    flag_value(rest, "--bot").as_deref(),
                     flag_value(rest, "--token-env").as_deref(),
                     has_flag(rest, "--dry-run"),
                 )

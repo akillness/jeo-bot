@@ -81,6 +81,7 @@ pub(crate) fn is_wave4_route(path: &str) -> bool {
             | "/memory/history"
             | "/memory/journal"
             | "/memory/tidy-up"
+            | "/memory/tidy-up-config"
             | "/memory/undo"
             | "/memory/forget"
             | "/chats"
@@ -121,6 +122,7 @@ pub(crate) fn is_wave4_post_route(path: &str) -> bool {
             | "/look-around/set"
             | "/look-around/run"
             | "/memory/tidy-up"
+            | "/memory/tidy-up-config"
             | "/memory/undo"
             | "/memory/forget"
             | "/chats/new"
@@ -848,5 +850,18 @@ pub(crate) fn handle_wave4_request(
             "Method Not Allowed",
             json!({ "error": "method_not_allowed" }),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lp1_memory_tidy_up_config_is_registered_for_get_and_post() {
+        assert!(is_wave4_route("/api/ui/memory/tidy-up-config"));
+        assert!(is_wave4_route("/v1/memory/tidy-up-config"));
+        assert!(is_wave4_post_route("/api/ui/memory/tidy-up-config"));
+        assert!(is_wave4_post_route("/v1/memory/tidy-up-config"));
     }
 }

@@ -748,6 +748,45 @@ fn send_slack_with_transport(
     })
 }
 
+fn resolve_discord_channel_guild(
+    transport: &ChannelTransport,
+    channel_id: &str,
+    token: &str,
+) -> Option<String> {
+    let url = format!(
+        "{}/channels/{channel_id}",
+        transport.discord_api_base.trim_end_matches('/')
+    );
+    transport.verify_api_url(ChannelKind::Discord, &url).ok()?;
+    let auth = format!("Bot {token}");
+    let raw = transport.get_with_retry(&url, &auth, token).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    val.get("guild_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn resolve_slack_auth_team(transport: &ChannelTransport, token: &str) -> Option<String> {
+    let url = format!(
+        "{}/auth.test",
+        transport.slack_api_base.trim_end_matches('/')
+    );
+    transport.verify_api_url(ChannelKind::Slack, &url).ok()?;
+    let auth = format!("Bearer {token}");
+    let raw = transport.get_with_retry(&url, &auth, token).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    if val.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    val.get("team_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 impl BotOrchestrator {
     pub fn channel_add(&self, params: AddChannelParams) -> Result<ChannelSummary, BotsError> {
         validate_channel_name(&params.name)?;
@@ -1148,6 +1187,7 @@ impl BotOrchestrator {
 
         let total_polls = if opts.once { Some(1) } else { opts.max_polls };
         let mut cursor = db.get_channel_cursor(&cfg.name)?;
+        let mut cached_workspace_id: Option<String> = None;
         let mut dry_run_seen = BTreeSet::<String>::new();
         let mut report = ChannelListenReport {
             channel: cfg.name.clone(),
@@ -1171,6 +1211,7 @@ impl BotOrchestrator {
                     channel_id,
                     &token,
                     &mut cursor,
+                    &mut cached_workspace_id,
                     &mut dry_run_seen,
                     opts,
                     transport,
@@ -1182,6 +1223,7 @@ impl BotOrchestrator {
                     channel_id,
                     &token,
                     &mut cursor,
+                    &mut cached_workspace_id,
                     &mut dry_run_seen,
                     opts,
                     transport,
@@ -1220,6 +1262,7 @@ impl BotOrchestrator {
         channel_id: &str,
         token: &str,
         cursor: &mut Option<String>,
+        cached_workspace_id: &mut Option<String>,
         dry_run_seen: &mut BTreeSet<String>,
         opts: &ChannelListenOptions,
         transport: &ChannelTransport,
@@ -1348,11 +1391,26 @@ impl BotOrchestrator {
                 .map(|b| !b.is_empty())
                 .unwrap_or(false);
             if has_dc_binding {
-                let guild_id = msg.get("guild_id").and_then(Value::as_str);
+                // M-P3: Discord `GET /channels/{id}/messages` omits `guild_id`; resolve once via
+                // `GET /channels/{id}` and cache it (still strictly fail-closed if unresolved).
+                let guild_id = msg
+                    .get("guild_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| cached_workspace_id.clone())
+                    .or_else(|| {
+                        let resolved = resolve_discord_channel_guild(transport, channel_id, token);
+                        if let Some(ref g) = resolved {
+                            *cached_workspace_id = Some(g.clone());
+                        }
+                        resolved
+                    });
                 let allowed = match self.enforce_who_can_ask(
                     &cfg.bot_slug,
                     jeo_bot_types::ConnectorKind::Discord,
-                    guild_id,
+                    guild_id.as_deref(),
                     author_id,
                     &[],
                     content,
@@ -1456,6 +1514,7 @@ impl BotOrchestrator {
         channel_id: &str,
         token: &str,
         cursor: &mut Option<String>,
+        cached_workspace_id: &mut Option<String>,
         dry_run_seen: &mut BTreeSet<String>,
         opts: &ChannelListenOptions,
         transport: &ChannelTransport,
@@ -1593,11 +1652,26 @@ impl BotOrchestrator {
                 .map(|b| !b.is_empty())
                 .unwrap_or(false);
             if has_sl_binding {
-                let team_id = msg.get("team").and_then(Value::as_str);
+                // M-P3: Slack `conversations.history` may omit `team`; resolve once via `auth.test`
+                // and cache it (still strictly fail-closed if unresolved).
+                let team_id = msg
+                    .get("team")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| cached_workspace_id.clone())
+                    .or_else(|| {
+                        let resolved = resolve_slack_auth_team(transport, token);
+                        if let Some(ref t) = resolved {
+                            *cached_workspace_id = Some(t.clone());
+                        }
+                        resolved
+                    });
                 let allowed = match self.enforce_who_can_ask(
                     &cfg.bot_slug,
                     jeo_bot_types::ConnectorKind::Slack,
-                    team_id,
+                    team_id.as_deref(),
                     author_id,
                     &[],
                     text,
@@ -2689,6 +2763,213 @@ mod tests {
             !sentinel.exists(),
             "remote channel dispatch bypassed HITL confirmation!"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mp3_discord_and_slack_polling_resolve_workspace_and_fail_closed() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        fn spawn_mock(
+            guild_id: &'static str,
+            team_id: &'static str,
+        ) -> (
+            String,
+            Arc<std::sync::atomic::AtomicBool>,
+            std::thread::JoinHandle<()>,
+        ) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("http://{addr}");
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_c = Arc::clone(&stop);
+            listener.set_nonblocking(true).unwrap();
+            let handle = std::thread::spawn(move || {
+                while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                    let Ok((mut s, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    let _ = s.set_nonblocking(false);
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("");
+                    let body = if path.starts_with("/channels/") && path.contains("/messages") {
+                        // Realistic Discord payload: NO `guild_id` field!
+                        json!([
+                            {"id": "101", "content": "@pbot hello", "author": {"id": "alice", "bot": false}, "mentions": [{"id": "b1"}]},
+                            {"id": "102", "content": "@pbot hack", "author": {"id": "mallory", "bot": false}, "mentions": [{"id": "b1"}]}
+                        ])
+                        .to_string()
+                    } else if path.starts_with("/channels/") {
+                        json!({"id": "123456789012345678", "guild_id": guild_id}).to_string()
+                    } else if path.starts_with("/conversations.history") {
+                        // Realistic Slack payload: NO `team` field!
+                        json!({
+                            "ok": true,
+                            "messages": [
+                                {"ts": "1700000001.000100", "user": "alice", "text": "@pbot hello"},
+                                {"ts": "1700000002.000100", "user": "mallory", "text": "@pbot hack"}
+                            ]
+                        })
+                        .to_string()
+                    } else if path.starts_with("/auth.test") {
+                        json!({"ok": true, "team_id": team_id}).to_string()
+                    } else {
+                        json!({"ok": true, "ts": "1700000003.000100"}).to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            (url, stop, handle)
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-mp3-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let orch = BotOrchestrator::new(jeo_bot_store::BotHome::new(base.join("home")));
+        orch.create_bot(CreateBotParams {
+            name: "pbot".into(),
+            slug: Some("pbot".into()),
+            description: None,
+            access_mode: jeo_bot_types::AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+            template_id: None,
+            soul: None,
+        })
+        .unwrap();
+        orch.connector_add(&crate::ConnectorAddRequest {
+            bot_slug: "pbot".into(),
+            kind: jeo_bot_types::ConnectorKind::Discord,
+            workspace_id: "G_MATCH".into(),
+            display_name: None,
+            token_env: None,
+            auth_mode: None,
+            members: vec!["alice".into()],
+            allowed_role_ids: vec![],
+            google_enabled: false,
+            mentions_known: true,
+            config_json: None,
+        })
+        .unwrap();
+        orch.connector_add(&crate::ConnectorAddRequest {
+            bot_slug: "pbot".into(),
+            kind: jeo_bot_types::ConnectorKind::Slack,
+            workspace_id: "T_MATCH".into(),
+            display_name: None,
+            token_env: None,
+            auth_mode: None,
+            members: vec!["alice".into()],
+            allowed_role_ids: vec![],
+            google_enabled: false,
+            mentions_known: true,
+            config_json: None,
+        })
+        .unwrap();
+        std::env::set_var("JEO_MP3_TOK", "tok_test");
+        orch.channel_add(AddChannelParams {
+            name: "dc-poll".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "pbot".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("JEO_MP3_TOK".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("123456789012345678".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: true,
+        })
+        .unwrap();
+        orch.channel_add(AddChannelParams {
+            name: "sl-poll".into(),
+            kind: ChannelKind::Slack,
+            bot_slug: "pbot".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("JEO_MP3_TOK".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("C12345678".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: true,
+        })
+        .unwrap();
+        let db = orch.home.open_db().unwrap();
+        db.set_channel_cursor("dc-poll", "100").unwrap();
+        db.set_channel_cursor("sl-poll", "1700000000.000100")
+            .unwrap();
+        drop(db);
+
+        let opts = ChannelListenOptions {
+            once: true,
+            dry_run: true,
+            interval_secs: CHANNEL_POLL_MIN_INTERVAL_SECS,
+            max_polls: Some(1),
+            ask_opts: AskOptions {
+                dry_run: true,
+                ..AskOptions::default()
+            },
+        };
+
+        // 1. Matching guild/team: alice processed (1), mallory declined/skipped (1)
+        let (match_url, s1, h1) = spawn_mock("G_MATCH", "T_MATCH");
+        let t_match = ChannelTransport::for_test(match_url.clone(), match_url);
+        let dc_ok = orch
+            .channel_listen_with_transport("dc-poll", &opts, &t_match)
+            .unwrap();
+        let sl_ok = orch
+            .channel_listen_with_transport("sl-poll", &opts, &t_match)
+            .unwrap();
+        s1.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = h1.join();
+        assert_eq!(dc_ok.messages_processed, 1);
+        assert_eq!(dc_ok.messages_skipped, 1);
+        assert_eq!(sl_ok.messages_processed, 1);
+        assert_eq!(sl_ok.messages_skipped, 1);
+
+        // 2. Non-matching guild/team: both alice and mallory declined/skipped (0 processed, 2 skipped)
+        let (other_url, s2, h2) = spawn_mock("G_OTHER", "T_OTHER");
+        let t_other = ChannelTransport::for_test(other_url.clone(), other_url);
+        let dc_no = orch
+            .channel_listen_with_transport("dc-poll", &opts, &t_other)
+            .unwrap();
+        let sl_no = orch
+            .channel_listen_with_transport("sl-poll", &opts, &t_other)
+            .unwrap();
+        s2.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = h2.join();
+        assert_eq!(dc_no.messages_processed, 0);
+        assert_eq!(dc_no.messages_skipped, 2);
+        assert_eq!(sl_no.messages_processed, 0);
+        assert_eq!(sl_no.messages_skipped, 2);
+
+        let _ = Arc::<Mutex<()>>::default();
         let _ = std::fs::remove_dir_all(&base);
     }
 }

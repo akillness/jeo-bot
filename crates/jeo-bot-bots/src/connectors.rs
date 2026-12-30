@@ -1426,6 +1426,17 @@ impl BotOrchestrator {
         external_id: &str,
         leave_line: Option<&str>,
     ) -> Result<LeaveThreadResult, BotsError> {
+        self.leave_thread_with_workspace(bot_slug, source, external_id, leave_line, None)
+    }
+
+    pub fn leave_thread_with_workspace(
+        &self,
+        bot_slug: &str,
+        source: &str,
+        external_id: &str,
+        leave_line: Option<&str>,
+        workspace_id: Option<&str>,
+    ) -> Result<LeaveThreadResult, BotsError> {
         let _guard = mute_lock();
         let src_norm = normalize_connector_source(source);
         let ext_norm = normalize_external_thread_id(&src_norm, external_id);
@@ -1465,6 +1476,13 @@ impl BotOrchestrator {
             .filter(|s| !s.is_empty())
             .unwrap_or("Left this thread. @mention me to bring me back.")
             .to_string();
+        // L-P2: Propagate thread's workspace_id into both the link and the farewell outbox payload
+        // so multi-workspace Slack bots deliver `leave_line` to the exact bound workspace.
+        let ws_for_outbox = workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| link.as_ref().and_then(|l| l.account.clone()));
         let ts = now_iso();
         if link.is_none() {
             db.upsert_external_conversation_link(&ExternalConversationLink {
@@ -1472,7 +1490,7 @@ impl BotOrchestrator {
                 external_id: ext_norm.clone(),
                 session_id: None,
                 bot_slug: bot_slug.to_string(),
-                account: None,
+                account: ws_for_outbox.clone(),
                 muted: true,
                 leave_line: Some(line.clone()),
                 mirror: false,
@@ -1481,13 +1499,22 @@ impl BotOrchestrator {
                 seen_at: ts.clone(),
                 updated_at: ts.clone(),
             })?;
-        } else {
-            db.set_external_conversation_muted_atomic(&src_norm, &ext_norm, true, Some(&line))?;
+        } else if let Some(ref existing) = link {
+            if existing.account.is_none() && ws_for_outbox.is_some() {
+                let mut upd = existing.clone();
+                upd.account = ws_for_outbox.clone();
+                upd.muted = true;
+                upd.leave_line = Some(line.clone());
+                upd.updated_at = ts.clone();
+                db.upsert_external_conversation_link(&upd)?;
+            } else {
+                db.set_external_conversation_muted_atomic(&src_norm, &ext_norm, true, Some(&line))?;
+            }
         }
         if let Some(j) = journal {
             let _ = db.finish_active_turn_journal(&j.turn_id);
         }
-        // Enqueue leave line into outbox once cleanly (preserving original case-sensitive ID).
+        // Enqueue leave line into outbox once cleanly (preserving original case-sensitive ID + workspace_id).
         let ext_raw = external_id.trim().to_string();
         let _ = db.enqueue_connector_reply_outbox(&ConnectorReplyOutboxItem {
             id: format!("obx_{}", random_hex(6)?),
@@ -1499,6 +1526,7 @@ impl BotOrchestrator {
                 "text": line,
                 "kind": "leave_line",
                 "delivery_external_id": ext_raw,
+                "workspace_id": ws_for_outbox,
             })
             .to_string(),
             status: OutboxStatus::Pending,
@@ -1538,7 +1566,9 @@ impl BotOrchestrator {
     }
 
     /// Slack post helper validating bot, non-empty message, `--at`, rejecting `--at` + `--card-file`,
-    /// and honestly enqueueing/delivering via `connector_reply_outbox` (H8).
+    /// preserving optional `--workspace <id>` for multi-workspace bots (L-P2), and honestly
+    /// enqueueing/delivering via `connector_reply_outbox` (H8).
+    #[allow(clippy::too_many_arguments)]
     pub fn slack_post_card_or_text(
         &self,
         bot_slug: &str,
@@ -1546,9 +1576,14 @@ impl BotOrchestrator {
         message: Option<&str>,
         card: Option<&Value>,
         at_ts: Option<&str>,
+        workspace_id: Option<&str>,
         dry_run: bool,
     ) -> Result<Value, BotsError> {
         let _ = self.show_bot(bot_slug)?;
+        let ws_clean = workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let ch_raw = channel.trim().to_string();
         if ch_raw.is_empty() {
             return Err(BotsError::InvalidArg("channel is required".into()));
@@ -1580,7 +1615,7 @@ impl BotOrchestrator {
                 external_id: ch_raw.clone(),
                 waking_source: None,
                 waking_thread_id: None,
-                workspace_id: None,
+                workspace_id: ws_clean.clone(),
                 message: message.map(str::to_string),
                 card: Some(c.clone()),
                 requester_is_owner: true,
@@ -1592,6 +1627,7 @@ impl BotOrchestrator {
                 "ok": reply.ok,
                 "status": reply.status,
                 "channel": ch_raw,
+                "workspace_id": ws_clean,
                 "identity": "bot",
                 "card_title": validated.title,
                 "outbox_id": reply.outbox_id,
@@ -1609,6 +1645,7 @@ impl BotOrchestrator {
                 "ok": true,
                 "status": "dry_run",
                 "channel": ch_raw,
+                "workspace_id": ws_clean,
                 "identity": "bot",
                 "text": text,
                 "scheduled_at": scheduled_iso,
@@ -1626,6 +1663,7 @@ impl BotOrchestrator {
                 "identity": "bot",
                 "text": text,
                 "delivery_external_id": ch_raw,
+                "workspace_id": ws_clean,
                 "scheduled_at": scheduled_iso,
             })
             .to_string(),
@@ -1829,19 +1867,15 @@ impl BotOrchestrator {
         self.telegram_process_updates_for_bot(None, token_env, dry_run)
     }
 
-    /// M-N12: Fetches Telegram Bot API updates and enforces fail-closed `Who can ask`,
-    /// muted-thread suppression, and unmute only on direct reply-to-bot or `@<bot_slug>` mention.
+    /// M-N12 + L-P3: Fetches Telegram Bot API updates with persisted `offset`, routes each update
+    /// through `connector_handle_inbound` (fail-closed `Who can ask`, mute/unmute, audit recording),
+    /// finalizes its turn journal immediately, and returns honest per-update counts.
     pub fn telegram_process_updates_for_bot(
         &self,
         bot_slug: Option<&str>,
         token_env: Option<&str>,
         dry_run: bool,
     ) -> Result<Value, BotsError> {
-        if dry_run {
-            return Ok(
-                json!({ "ok": true, "updates": [], "processed": 0, "declined": 0, "muted_skipped": 0, "dry_run": true }),
-            );
-        }
         let db = self.home.open_db()?;
         let tg_bindings = db.list_connector_bindings(bot_slug, Some(ConnectorKind::Telegram))?;
         let active_binding = tg_bindings.iter().find(|b| b.enabled).cloned();
@@ -1851,7 +1885,31 @@ impl BotOrchestrator {
         let api_base = active_binding
             .as_ref()
             .and_then(|b| extract_binding_api_base(&b.config_json));
+        let offset_key = format!(
+            "telegram_updates_offset:{}",
+            resolved_bot.as_deref().unwrap_or("default")
+        );
+        let saved_offset: Option<i64> = db
+            .get_state_meta(&offset_key)?
+            .and_then(|s| s.trim().parse::<i64>().ok());
         drop(db);
+
+        if dry_run {
+            return Ok(json!({
+                "ok": true,
+                "bot_slug": resolved_bot,
+                "updates": [],
+                "fetched": 0,
+                "accepted": 0,
+                "processed": 0,
+                "declined": 0,
+                "muted": 0,
+                "muted_skipped": 0,
+                "next_offset": saved_offset,
+                "accepted_updates": [],
+                "dry_run": true,
+            }));
+        }
 
         let env_name = token_env
             .or_else(|| active_binding.as_ref().and_then(|b| b.token_env.as_deref()))
@@ -1861,10 +1919,13 @@ impl BotOrchestrator {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .ok_or_else(|| BotsError::InvalidArg(format!("env var '{env_name}' not set")))?;
-        let url = match api_base {
+        let mut url = match api_base {
             Some(b) => format!("{b}/getUpdates"),
             None => format!("https://api.telegram.org/bot{tok}/getUpdates"),
         };
+        if let Some(off) = saved_offset {
+            url.push_str(&format!("?offset={off}"));
+        }
         let resp = execute_raw_http_with_deadline(
             "telegram",
             Duration::from_secs(15),
@@ -1879,97 +1940,143 @@ impl BotOrchestrator {
         )
         .map_err(|e| BotsError::Channel(e.to_string()))?;
         let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|_| json!({}));
-        let mut processed = 0usize;
+        let api_ok = (200..300).contains(&resp.status)
+            && parsed.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let mut fetched = 0usize;
+        let mut accepted = 0usize;
         let mut declined = 0usize;
-        let mut muted_skipped = 0usize;
-        if let Some(arr) = parsed.get("result").and_then(Value::as_array) {
-            for upd in arr {
-                let Some(msg) = upd.get("message") else {
-                    continue;
-                };
-                let chat_id = msg
-                    .get("chat")
-                    .and_then(|c| c.get("id"))
-                    .map(|v| {
-                        v.as_str()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| v.to_string())
-                    })
-                    .unwrap_or_default();
-                if chat_id.is_empty() {
-                    continue;
-                }
-                let from_id = msg
-                    .get("from")
-                    .and_then(|f| f.get("id"))
-                    .map(|v| {
-                        v.as_str()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| v.to_string())
-                    })
-                    .unwrap_or_default();
-                let txt = msg.get("text").and_then(Value::as_str).unwrap_or("");
-                let Some(ref target_bot) = resolved_bot else {
-                    declined += 1;
-                    continue;
-                };
-                // Fail-closed Who can ask gate before unmuting or processing.
-                let auth = match self.enforce_who_can_ask(
-                    target_bot,
-                    ConnectorKind::Telegram,
-                    Some(&chat_id),
-                    &from_id,
-                    &[],
-                    txt,
-                ) {
-                    Ok(d) => d,
-                    Err(_) => {
-                        declined += 1;
+        let mut muted = 0usize;
+        let mut max_update_id: Option<i64> = None;
+        let mut accepted_updates: Vec<Value> = Vec::new();
+        if api_ok {
+            if let Some(arr) = parsed.get("result").and_then(Value::as_array) {
+                for upd in arr {
+                    let uid = upd.get("update_id").and_then(Value::as_i64);
+                    if let (Some(u), Some(min_off)) = (uid, saved_offset) {
+                        if u < min_off {
+                            continue;
+                        }
+                    }
+                    fetched += 1;
+                    if let Some(u) = uid {
+                        max_update_id = Some(max_update_id.map_or(u, |m| m.max(u)));
+                    }
+                    let Some(msg) = upd.get("message") else {
+                        continue;
+                    };
+                    let chat_id = msg
+                        .get("chat")
+                        .and_then(|c| c.get("id"))
+                        .map(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| v.to_string())
+                        })
+                        .unwrap_or_default();
+                    if chat_id.is_empty() {
                         continue;
                     }
-                };
-                if !auth.is_allowed() {
-                    declined += 1;
-                    continue;
-                }
-                let is_reply_to_bot = msg
-                    .get("reply_to_message")
-                    .and_then(|r| r.get("from"))
-                    .and_then(|f| f.get("is_bot"))
-                    .and_then(Value::as_bool)
-                    == Some(true);
-                let bot_tag = format!("@{}", target_bot.to_ascii_lowercase());
-                let lower_txt = txt.to_ascii_lowercase();
-                let is_mention = lower_txt.split_whitespace().any(|w| {
-                    let clean = w.trim_matches(|c: char| {
-                        !c.is_ascii_alphanumeric() && c != '@' && c != '_' && c != '-'
+                    let from_id = msg
+                        .get("from")
+                        .and_then(|f| f.get("id"))
+                        .map(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| v.to_string())
+                        })
+                        .unwrap_or_default();
+                    let txt = msg.get("text").and_then(Value::as_str).unwrap_or("");
+                    let Some(ref target_bot) = resolved_bot else {
+                        declined += 1;
+                        continue;
+                    };
+                    let is_reply_to_bot = msg
+                        .get("reply_to_message")
+                        .and_then(|r| r.get("from"))
+                        .and_then(|f| f.get("is_bot"))
+                        .and_then(Value::as_bool)
+                        == Some(true);
+                    let bot_tag = format!("@{}", target_bot.to_ascii_lowercase());
+                    let lower_txt = txt.to_ascii_lowercase();
+                    let is_mention = lower_txt.split_whitespace().any(|w| {
+                        let clean = w.trim_matches(|c: char| {
+                            !c.is_ascii_alphanumeric() && c != '@' && c != '_' && c != '-'
+                        });
+                        clean == bot_tag
                     });
-                    clean == bot_tag
-                });
-                let _ = self.unmute_thread_on_mention(
-                    "telegram",
-                    &chat_id,
-                    is_mention,
-                    is_reply_to_bot,
-                );
-                let db = self.home.open_db()?;
-                let chat_norm = normalize_external_thread_id("telegram", &chat_id);
-                let is_muted = db
-                    .get_external_conversation_link("telegram", &chat_norm)?
-                    .is_some_and(|l| l.muted);
-                drop(db);
-                if is_muted {
-                    muted_skipped += 1;
-                    continue;
+                    let outcome = match self.connector_handle_inbound(&InboundConnectorEvent {
+                        bot_slug: target_bot.clone(),
+                        kind: ConnectorKind::Telegram,
+                        workspace_id: chat_id.clone(),
+                        external_id: chat_id.clone(),
+                        event_kind: Some("message".to_string()),
+                        from_owner: false,
+                        requester_id: from_id.clone(),
+                        requester_roles: Vec::new(),
+                        text: txt.to_string(),
+                        is_mention,
+                        is_direct_telegram_reply: is_reply_to_bot,
+                        payload: upd.clone(),
+                    }) {
+                        Ok(o) => o,
+                        Err(_) => {
+                            declined += 1;
+                            continue;
+                        }
+                    };
+                    if let Some(ref tid) = outcome.turn_id {
+                        let _ = self.finish_connector_turn_journal(tid);
+                    }
+                    if outcome.allowed {
+                        accepted += 1;
+                        let rec = json!({
+                            "update_id": uid,
+                            "chat_id": chat_id,
+                            "from_id": from_id,
+                            "unmuted": outcome.unmuted,
+                        });
+                        if let Ok(db_aud) = self.home.open_db() {
+                            let _ = db_aud.append_audit_event(
+                                "connector",
+                                "telegram_update_accepted",
+                                Some(target_bot),
+                                None,
+                                json!({
+                                    "update_id": uid,
+                                    "chat_id": chat_id,
+                                    "from_id": from_id,
+                                    "unmuted": outcome.unmuted,
+                                    "text_preview": redact_secrets(txt).text.chars().take(160).collect::<String>(),
+                                }),
+                            );
+                        }
+                        accepted_updates.push(rec);
+                    } else if outcome.ignored_reason.as_deref() == Some("thread_muted") {
+                        muted += 1;
+                    } else {
+                        declined += 1;
+                    }
                 }
-                processed += 1;
+            }
+        }
+        let next_offset = max_update_id.map(|m| m + 1).or(saved_offset);
+        if api_ok {
+            if let Some(no) = max_update_id.map(|m| m + 1) {
+                let db = self.home.open_db()?;
+                db.set_state_meta(&offset_key, &no.to_string())?;
             }
         }
         Ok(json!({
-            "ok": (200..300).contains(&resp.status) && parsed.get("ok").and_then(Value::as_bool).unwrap_or(true),
-            "processed": processed,
+            "ok": api_ok,
+            "bot_slug": resolved_bot,
+            "fetched": fetched,
+            "accepted": accepted,
+            "processed": accepted,
             "declined": declined,
-            "muted_skipped": muted_skipped,
+            "muted": muted,
+            "muted_skipped": muted,
+            "next_offset": next_offset,
+            "accepted_updates": accepted_updates,
             "result": parsed,
         }))
     }
@@ -2691,10 +2798,10 @@ mod tests {
 
         // H8: slack post rejects invalid bot & empty message
         assert!(orch
-            .slack_post_card_or_text("no-such-bot", "C1", Some("hi"), None, None, false)
+            .slack_post_card_or_text("no-such-bot", "C1", Some("hi"), None, None, None, false)
             .is_err());
         assert!(orch
-            .slack_post_card_or_text("helper", "C1", Some(""), None, None, false)
+            .slack_post_card_or_text("helper", "C1", Some(""), None, None, None, false)
             .is_err());
 
         // M11: Linear GraphQL uses parameterized variables (backslash safe)
@@ -3225,6 +3332,225 @@ mod tests {
 
         server_done.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lp2_multi_workspace_slack_post_and_leave_thread_and_lp3_telegram_offset() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let dir = std::env::temp_dir().join(format!("jeo-bot-w4-lp23-{}", random_hex(6).unwrap()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let orch = BotOrchestrator::new(BotHome::new(dir.join("home")));
+        orch.create_bot(CreateBotParams {
+            name: "Multi".into(),
+            slug: Some("multi".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+            template_id: None,
+            soul: None,
+        })
+        .unwrap();
+
+        let spawn_srv = |mode: &'static str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+            let p_srv = Arc::clone(&paths);
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let d_srv = Arc::clone(&done);
+            let call_n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let c_srv = Arc::clone(&call_n);
+            listener.set_nonblocking(true).unwrap();
+            let handle = thread::spawn(move || {
+                while !d_srv.load(std::sync::atomic::Ordering::Relaxed) {
+                    let Ok((mut s, _)) = listener.accept() else {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    let _ = s.set_nonblocking(false);
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                    p_srv.lock().unwrap().push(path);
+                    let body = if mode == "telegram" {
+                        let idx = c_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if idx == 0 {
+                            json!({
+                                "ok": true,
+                                "result": [
+                                    {"update_id": 100, "message": {"chat": {"id": 555}, "from": {"id": "stranger"}, "text": "hi"}},
+                                    {"update_id": 101, "message": {"chat": {"id": 555}, "from": {"id": "alice"}, "text": "@multi ping"}}
+                                ]
+                            })
+                            .to_string()
+                        } else {
+                            json!({"ok": true, "result": []}).to_string()
+                        }
+                    } else {
+                        json!({"ok": true, "ts": "123.456"}).to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            (base, paths, done, handle)
+        };
+
+        let (t1_url, t1_paths, d1, h1) = spawn_srv("slack");
+        let (t2_url, t2_paths, d2, h2) = spawn_srv("slack");
+        let (tg_url, tg_paths, d3, h3) = spawn_srv("telegram");
+
+        orch.connector_add(&ConnectorAddRequest {
+            bot_slug: "multi".into(),
+            kind: ConnectorKind::Slack,
+            workspace_id: "T1".into(),
+            display_name: None,
+            token_env: None,
+            auth_mode: None,
+            members: vec!["alice".into()],
+            allowed_role_ids: vec![],
+            google_enabled: false,
+            mentions_known: true,
+            config_json: Some(json!({"api_base_url": t1_url}).to_string()),
+        })
+        .unwrap();
+        orch.connector_add(&ConnectorAddRequest {
+            bot_slug: "multi".into(),
+            kind: ConnectorKind::Slack,
+            workspace_id: "T2".into(),
+            display_name: None,
+            token_env: None,
+            auth_mode: None,
+            members: vec!["alice".into()],
+            allowed_role_ids: vec![],
+            google_enabled: false,
+            mentions_known: true,
+            config_json: Some(json!({"api_base_url": t2_url}).to_string()),
+        })
+        .unwrap();
+
+        // L-P2: slack post --workspace T2 delivers strictly to T2 (never stalls as missing_binding)
+        let sp = orch
+            .slack_post_card_or_text(
+                "multi",
+                "C02T2",
+                Some("hello t2"),
+                None,
+                None,
+                Some("T2"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(sp["status"], "delivered", "{sp}");
+        assert_eq!(t1_paths.lock().unwrap().len(), 0);
+        assert_eq!(t2_paths.lock().unwrap().len(), 1);
+
+        // L-P2: leave-thread propagates thread's workspace_id (T2) to farewell outbox entry
+        let db = orch.home.open_db().unwrap();
+        let ts = now_iso();
+        db.upsert_external_conversation_link(&ExternalConversationLink {
+            source: "slack".into(),
+            external_id: "c02t2:999.1".into(),
+            session_id: None,
+            bot_slug: "multi".into(),
+            account: Some("T2".into()),
+            muted: false,
+            leave_line: None,
+            mirror: false,
+            mentions_known: true,
+            consecutive_bot_turns: 0,
+            seen_at: ts.clone(),
+            updated_at: ts,
+        })
+        .unwrap();
+        drop(db);
+        orch.begin_connector_turn_journal(
+            "multi",
+            &LeaveThreadTurnRecord {
+                turn_id: "t_lp2".into(),
+                running: true,
+                source: "slack".into(),
+                external_id: "C02T2:999.1".into(),
+                messages: vec![LeaveThreadMessageRecord {
+                    origin: LeaveThreadMessageOrigin::AskedInThread,
+                    leave_eligible: true,
+                    sender_id: "alice".into(),
+                }],
+            },
+        )
+        .unwrap();
+        let lt = orch
+            .leave_thread("multi", "slack", "C02T2:999.1", Some("Bye T2"))
+            .unwrap();
+        assert_eq!(lt.code, "ok");
+        let drain = orch.drain_connector_outbox(10, false).unwrap();
+        assert_eq!(drain.delivered, 1);
+        assert_eq!(t1_paths.lock().unwrap().len(), 0);
+        assert_eq!(t2_paths.lock().unwrap().len(), 2);
+
+        // L-P3: telegram updates routes through Who can ask + persists offset=102 on 2nd call
+        orch.connector_add(&ConnectorAddRequest {
+            bot_slug: "multi".into(),
+            kind: ConnectorKind::Telegram,
+            workspace_id: "555".into(),
+            display_name: None,
+            token_env: Some("JEO_LP3_TG_TOK".into()),
+            auth_mode: None,
+            members: vec!["alice".into()],
+            allowed_role_ids: vec![],
+            google_enabled: false,
+            mentions_known: true,
+            config_json: Some(json!({"api_base_url": tg_url}).to_string()),
+        })
+        .unwrap();
+        std::env::set_var("JEO_LP3_TG_TOK", "tg_tok_lp3");
+        let u1 = orch
+            .telegram_process_updates_for_bot(Some("multi"), Some("JEO_LP3_TG_TOK"), false)
+            .unwrap();
+        assert_eq!(u1["fetched"], 2);
+        assert_eq!(u1["accepted"], 1);
+        assert_eq!(u1["declined"], 1);
+        assert_eq!(u1["next_offset"], 102);
+        let u2 = orch
+            .telegram_process_updates_for_bot(Some("multi"), Some("JEO_LP3_TG_TOK"), false)
+            .unwrap();
+        assert_eq!(u2["fetched"], 0);
+        assert_eq!(u2["next_offset"], 102);
+        {
+            let tp = tg_paths.lock().unwrap();
+            assert_eq!(tp[0], "/getUpdates");
+            assert_eq!(tp[1], "/getUpdates?offset=102");
+        }
+
+        d1.store(true, std::sync::atomic::Ordering::Relaxed);
+        d2.store(true, std::sync::atomic::Ordering::Relaxed);
+        d3.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = h1.join();
+        let _ = h2.join();
+        let _ = h3.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -522,6 +522,10 @@
       w4NoChats: "No home chats yet.",
       w4TidyUpTitle: "Nightly Memory Tidy-Up (reply-only)",
       w4TidyUpDryRun: "Preview Tidy-Up",
+      w4TidyCadenceLabel: "Cadence",
+      w4TidyCadenceDaily: "Daily (03:00-08:00)",
+      w4TidyCadenceWeekly: "Weekly (03:00-08:00)",
+      w4TidyCadenceOff: "Off",
       w4HistoryTitle: "90-Day Undo History",
       w4NoHistory: "No memory history entries.",
       w4Undo: "Undo",
@@ -1033,6 +1037,10 @@
       w4NoChats: "홈 대화방이 없습니다.",
       w4TidyUpTitle: "야간 기억 정리 (응답 전용)",
       w4TidyUpDryRun: "정리 미리보기",
+      w4TidyCadenceLabel: "실행 주기",
+      w4TidyCadenceDaily: "매일 (03:00-08:00)",
+      w4TidyCadenceWeekly: "매주 (03:00-08:00)",
+      w4TidyCadenceOff: "끔",
       w4HistoryTitle: "90일 되돌리기 이력",
       w4NoHistory: "기억 변경 이력이 없습니다.",
       w4Undo: "되돌리기",
@@ -1103,6 +1111,7 @@
     suggestions: [],
     memoryHistory: [],
     memoryJournal: "",
+    memoryTidyCadence: "night",
     homeChats: [],
     inlineVisuals: [],
     inlineVisualPreview: null,
@@ -7925,16 +7934,18 @@
 
   async function loadMemoryChatsView() {
     const slug = state.selectedBot || (state.bots[0] && state.bots[0].slug) || "secretary";
-    const [hRes, jRes, cRes, vRes] = await Promise.all([
+    const [hRes, jRes, cRes, vRes, cfgRes] = await Promise.all([
       apiFetch("/api/ui/memory/history?bot=" + encodeURIComponent(slug)),
       apiFetch("/api/ui/memory/journal?bot=" + encodeURIComponent(slug)),
       apiFetch("/api/ui/chats?all=1"),
-      apiFetch("/api/ui/visuals?bot=" + encodeURIComponent(slug))
+      apiFetch("/api/ui/visuals?bot=" + encodeURIComponent(slug)),
+      apiFetch("/api/ui/memory/tidy-up-config?bot=" + encodeURIComponent(slug))
     ]);
     state.memoryHistory = (hRes.ok && hRes.data && Array.isArray(hRes.data.history)) ? hRes.data.history : [];
     state.memoryJournal = (jRes.ok && jRes.data) ? safeStr(jRes.data.journal || "") : "";
     state.homeChats = (cRes.ok && cRes.data && Array.isArray(cRes.data.chats)) ? cRes.data.chats : [];
     state.inlineVisuals = (vRes.ok && vRes.data && Array.isArray(vRes.data.files)) ? vRes.data.files : [];
+    state.memoryTidyCadence = (cfgRes.ok && cfgRes.data && cfgRes.data.cadence) ? safeStr(cfgRes.data.cadence) : "night";
     const total = state.homeChats.length + state.memoryHistory.length;
     if (dom.memoryTotalPill) dom.memoryTotalPill.textContent = String(total);
     if (dom.navMemoryBadge) {
@@ -7984,6 +7995,41 @@
     });
     tHead.appendChild(tidyBtn);
     tPanel.appendChild(tHead);
+    const cadRow = el("div", "w1-meta-row");
+    const cadLabel = el("label", "field-label", t("w4TidyCadenceLabel"));
+    cadLabel.setAttribute("for", "w4-tidy-cadence-select");
+    const cadSel = document.createElement("select");
+    cadSel.id = "w4-tidy-cadence-select";
+    cadSel.className = "input input-sm";
+    const cadOpts = [
+      { value: "night", label: t("w4TidyCadenceDaily") },
+      { value: "week", label: t("w4TidyCadenceWeekly") },
+      { value: "off", label: t("w4TidyCadenceOff") }
+    ];
+    for (let i = 0; i < cadOpts.length; i += 1) {
+      const opt = document.createElement("option");
+      opt.value = cadOpts[i].value;
+      opt.textContent = cadOpts[i].label;
+      if (state.memoryTidyCadence === cadOpts[i].value) opt.selected = true;
+      cadSel.appendChild(opt);
+    }
+    cadSel.addEventListener("change", async function () {
+      const next = cadSel.value;
+      const r = await apiFetch("/api/ui/memory/tidy-up-config", {
+        method: "POST",
+        body: { bot_slug: slug, cadence: next }
+      });
+      if (r.ok && r.data && r.data.cadence) {
+        state.memoryTidyCadence = safeStr(r.data.cadence);
+        showToast(t("w4Saved"), "ok");
+      } else {
+        cadSel.value = state.memoryTidyCadence;
+        showToast(extractErrMsg(r.data, r.status), "error");
+      }
+    });
+    cadRow.appendChild(cadLabel);
+    cadRow.appendChild(cadSel);
+    tPanel.appendChild(cadRow);
     tPanel.appendChild(el("h4", "w1-panel-title", t("w4HistoryTitle")));
     if (state.memoryHistory.length === 0) {
       tPanel.appendChild(el("div", "w1-meta-row", t("w4NoHistory")));
