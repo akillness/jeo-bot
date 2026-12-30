@@ -73,6 +73,7 @@ pub fn is_excluded_code_path(rel_path: &str) -> bool {
         || file_name == ".envrc"
         || file_name.ends_with(".env")
         || file_name == "daemon.token"
+        || file_name == "proxy.token"
         || file_name == "bot.json"
         || file_name == "tools.json"
         || file_name == "router.json"
@@ -767,7 +768,14 @@ mod tests {
 
     #[test]
     fn private_settings_files_are_never_indexed() {
-        for name in ["router.json", "jev.json", "team.json", "hosting.json"] {
+        for name in [
+            "router.json",
+            "jev.json",
+            "team.json",
+            "hosting.json",
+            "daemon.token",
+            "proxy.token",
+        ] {
             assert!(is_excluded_code_path(name), "{name}");
             assert!(is_excluded_code_path(&format!("nested/{name}")), "{name}");
         }
