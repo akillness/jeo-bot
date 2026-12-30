@@ -106,6 +106,7 @@ pub struct RunExchange {
     pub result: Option<String>,
     pub state: DelegationState,
     pub created_at: String,
+    pub dry_run: bool,
 }
 
 /// A team task that is queued or running.
@@ -374,7 +375,7 @@ impl StateDb {
         limit: usize,
     ) -> Result<Vec<RunExchange>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT request_text, result_text, state, created_at FROM delegations
+            "SELECT request_text, result_text, state, created_at, dry_run FROM delegations
              WHERE session_id = ?1 AND created_at < ?2
              ORDER BY created_at DESC, rowid DESC LIMIT ?3",
         )?;
@@ -386,6 +387,7 @@ impl StateDb {
                 result: r.get(1)?,
                 state: DelegationState::parse(&state).unwrap_or(DelegationState::Failed),
                 created_at: r.get(3)?,
+                dry_run: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)

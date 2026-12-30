@@ -686,22 +686,30 @@ fn an_open_run_is_part_of_the_conversation() {
 fn sample_text_of_a_run_is_no_answer_in_any_chat() {
     let t = Team::new();
     let session = t.session();
-    let run = t.start_with("@ana research the tides", |p| {
-        p.session_id = Some(session.clone());
-        p.dry_run = true;
-    });
-    let id = run.unwrap();
-    let db = t.db();
-    let (from, to) = (DelegationState::Planning, DelegationState::Done);
-    let sample = Some("[dry-run:ana] acknowledged: research the tides");
-    db.update_delegation_state(&id, from, to, sample, None)
-        .unwrap();
-    let expected = [
-        "@ana research the tides",
-        "[No answer: this was a test run]",
-    ];
-    assert_eq!(turns_before(&t, Some(&session), None), expected);
-    assert_eq!(turns_before(&t, None, Some(&id)), expected);
+    let mut expected = Vec::new();
+    for sample in [
+        "[dry-run:ana] acknowledged: research the tides",
+        // Several parts without a summary.
+        "@ana: The tides\n[dry-run:ana] acknowledged: research the tides",
+    ] {
+        let run = t.start_with("@ana research the tides", |p| {
+            p.session_id = Some(session.clone());
+            p.dry_run = true;
+        });
+        let id = run.unwrap();
+        let (from, to) = (DelegationState::Planning, DelegationState::Done);
+        t.db()
+            .update_delegation_state(&id, from, to, Some(sample), None)
+            .unwrap();
+        let turn = [
+            "@ana research the tides",
+            "[No answer: this was a test run]",
+        ];
+        assert_eq!(turns_before(&t, None, Some(&id)), turn);
+        expected.extend(turn);
+        let in_session = turns_before(&t, Some(&session), None);
+        assert_eq!(in_session, expected);
+    }
 }
 
 #[test]
