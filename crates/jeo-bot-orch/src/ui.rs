@@ -8103,37 +8103,14 @@ fn handle_ui_bot_create(
     };
 
     let orch = make_orch(home, ui_state);
-    // A slug that the owner typed is taken or not. An automatic one gets a number, because every
-    // name without Latin letters starts from the same slug.
-    let base = slug
-        .clone()
-        .unwrap_or_else(|| jeo_bot_policy::slugify_bot_name(&name));
-    let mut number = 1;
-    let result = loop {
-        let candidate = jeo_bot_policy::numbered_bot_slug(&base, number);
-        if slug.is_none() && home.bot_dir(&candidate).exists() {
-            number += 1;
-            continue;
-        }
+    let result = orch.with_free_slug(&name, slug.as_deref(), |slug| {
         let workspace = match &typed_workspace {
             Some(path) => path.clone(),
-            None => match default_bot_workspace(home, ui_state, &candidate) {
-                Ok(path) => path,
-                Err(e) => {
-                    return write_ui_json_scrub(
-                        stream,
-                        500,
-                        "Internal Server Error",
-                        &json!({ "error": e.to_string() }),
-                        &[],
-                        Some(server_token),
-                    );
-                }
-            },
+            None => default_bot_workspace(home, ui_state, slug)?,
         };
-        let created = orch.create_bot(CreateBotParams {
+        orch.create_bot(CreateBotParams {
             name: name.clone(),
-            slug: Some(candidate),
+            slug: Some(slug.to_string()),
             description: description.clone(),
             access_mode,
             workspace,
@@ -8151,13 +8128,8 @@ fn handle_ui_bot_create(
             skills_allow: None,
             skills_dirs: None,
             allow_mcp_in_readonly: false,
-        });
-        match created {
-            // Another request took it in the meantime.
-            Err(BotsError::Store(StoreError::BotExists(_))) if slug.is_none() => number += 1,
-            other => break other,
-        }
-    };
+        })
+    });
     let created = match result {
         Ok(b) => b,
         Err(err) => {

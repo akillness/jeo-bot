@@ -834,7 +834,8 @@ fn a_bot_without_a_typed_slug_gets_the_next_free_one() {
 #[test]
 fn bots_that_are_created_at_the_same_time_do_not_overwrite_each_other() {
     let server = Server::start("bot-race");
-    let names: Vec<String> = (0..8).map(|n| format!("비서 {n}번")).collect();
+    // No letter or digit that a slug can hold, so all of them start from the same one.
+    let names = ["하나", "둘", "셋", "넷", "다섯", "여섯", "일곱", "여덟"];
     let start = std::sync::Barrier::new(names.len());
     let slugs: BTreeSet<String> = thread::scope(|scope| {
         let running: Vec<_> = names

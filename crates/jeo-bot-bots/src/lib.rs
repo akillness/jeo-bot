@@ -66,8 +66,8 @@ use jeo_bot_mcp::{
 use jeo_bot_policy::{
     build_bot_child_env, can_session_transition, effective_due_timestamp, extract_room_mentions,
     hash_normalized_output, is_mcp_allowed, is_minute_bucket_fresh, is_never_read_import_path,
-    is_quiet_reply, plan_tick_batch, redact_and_collapse_single_line, redact_secrets,
-    scan_risk_findings, should_deliver, slugify_bot_name, transition_after_failure,
+    is_quiet_reply, numbered_bot_slug, plan_tick_batch, redact_and_collapse_single_line,
+    redact_secrets, scan_risk_findings, should_deliver, slugify_bot_name, transition_after_failure,
     validate_env_var_name, CandidateJob, ChannelPolicyError, CronExpr, CuaSecurityContext,
     RiskFinding, CATCHUP_WINDOW_SECS, DEFAULT_CORE_MEMORY_BUDGET_CHARS,
     DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_RECALL_TOP_K, DEFAULT_SCHEDULER_MAX_CONCURRENT,
@@ -710,10 +710,38 @@ impl BotOrchestrator {
         Ok(bridge.call_op(tool_name, arguments)?)
     }
 
+    /// Make a bot under the slug that the owner `typed`, or else under the next free one, because
+    /// every name without Latin letters starts from the same slug.
+    pub fn with_free_slug(
+        &self,
+        name: &str,
+        typed: Option<&str>,
+        make: impl Fn(&str) -> Result<BotConfig, BotsError>,
+    ) -> Result<BotConfig, BotsError> {
+        if let Some(slug) = typed {
+            return make(slug);
+        }
+        let base = slugify_bot_name(name);
+        let mut number = 1;
+        loop {
+            let slug = numbered_bot_slug(&base, number);
+            if !self.home.bot_dir(&slug).exists() {
+                match make(&slug) {
+                    // Somebody else took it in the meantime.
+                    Err(BotsError::Store(StoreError::BotExists(_))) => {}
+                    made => return made,
+                }
+            }
+            number += 1;
+        }
+    }
+
     pub fn create_bot(&self, params: CreateBotParams) -> Result<BotConfig, BotsError> {
-        let slug = params
-            .slug
-            .unwrap_or_else(|| slugify_bot_name(&params.name));
+        let make = |slug: &str| self.create_bot_as(slug, params.clone());
+        self.with_free_slug(&params.name, params.slug.as_deref(), make)
+    }
+
+    fn create_bot_as(&self, slug: &str, params: CreateBotParams) -> Result<BotConfig, BotsError> {
         let template_id = params
             .template_id
             .unwrap_or_else(|| "secretary".to_string());
@@ -779,7 +807,7 @@ impl BotOrchestrator {
         let ts = now_iso();
         let cfg = BotConfig {
             version: 1,
-            slug,
+            slug: slug.to_string(),
             name: params.name,
             description: params.description.unwrap_or_default(),
             avatar: None,
@@ -2976,7 +3004,7 @@ impl BotOrchestrator {
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "imported".to_string());
-            let slug = slugify_bot_name(&dir_name);
+            let mut slug = slugify_bot_name(&dir_name);
             let mut soul = String::new();
             let mut memory_lines = Vec::new();
             let mut imported_name = dir_name.clone();
@@ -3056,8 +3084,19 @@ impl BotOrchestrator {
                 }
             }
 
+            // The slug of such a folder says too little, so the name tells whether the bot is here.
+            let is_named_apart = !dir_name.is_ascii();
+            let is_here = if is_named_apart {
+                let bots = self.home.list_bots()?;
+                let same = bots
+                    .into_iter()
+                    .find(|b| b.name == imported_name && b.imported_from.as_ref() == Some(&vendor));
+                same.map(|b| slug = b.slug).is_some()
+            } else {
+                self.home.load_bot(&slug).is_ok()
+            };
             let mut did_import = false;
-            if !dry_run && self.home.load_bot(&slug).is_err() {
+            if !dry_run && !is_here {
                 let suffix = jeo_bot_store::random_hex(4)?;
                 let ws_target = self
                     .home
@@ -3103,7 +3142,16 @@ impl BotOrchestrator {
                     created_at: ts.clone(),
                     updated_at: ts,
                 };
-                self.home.create_bot(&cfg, &final_soul)?;
+                let typed = (!is_named_apart).then_some(slug.as_str());
+                let bot = self.with_free_slug(&dir_name, typed, |slug| {
+                    let slug = slug.to_string();
+                    let cfg = BotConfig {
+                        slug,
+                        ..cfg.clone()
+                    };
+                    Ok(self.home.create_bot(&cfg, &final_soul)?)
+                })?;
+                slug = bot.slug;
                 for line in memory_lines {
                     let _ = self.home.append_memory_md_line(&slug, "import", &line);
                 }

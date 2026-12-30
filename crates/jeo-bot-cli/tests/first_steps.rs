@@ -184,3 +184,89 @@ fn a_chat_gives_sample_text_only_when_asked() {
         assert_eq!(said.contains("High at noon."), signed_in, "{said}");
     }
 }
+
+#[test]
+fn a_name_without_latin_letters_gets_the_next_free_slug() {
+    let jbs = Jbs::new("slugs");
+    let said = jbs.ok(&["create", "내 비서"]);
+    assert!(said.starts_with("Created bot @bot '내 비서' ("), "{said}");
+    let said = jbs.ok(&["bot", "new", "번역 봇"]);
+    assert!(said.starts_with("Created bot @bot-2 '번역 봇' ("), "{said}");
+    let setup = "setup --yes --force --skip-ollama-probe --providers openai --default-bot";
+    let setup = |name: &str| {
+        let args: Vec<&str> = setup.split(' ').chain([name]).collect();
+        jbs.ok(&args)
+    };
+    let said = setup("여행 도우미");
+    assert!(
+        said.contains("Default bot created: @bot-3 '여행 도우미' ("),
+        "{said}"
+    );
+    assert!(said.contains("jbs ask bot-3 "), "{said}");
+    // A name that is known by now means that bot.
+    for name in ["여행 도우미", "@bot-3"] {
+        let said = setup(name);
+        assert!(said.contains("Existing bot kept: @bot-3 "), "{said}");
+    }
+
+    // Folders are brought in once, whatever their names are.
+    for (name, from) in [("요약 봇", "요약 봇"), ("메모 봇", "메모")] {
+        let folder = jbs.base.join("user/.jeo/bots").join(from);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("bot.json"), format!("{{\"name\":\"{name}\"}}")).unwrap();
+    }
+    let said = jbs.ok(&["import"]);
+    for part in [
+        "2 imported",
+        "@bot-4 '",
+        "@bot-5 '",
+        "'요약 봇'",
+        "'메모 봇'",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(jbs.ok(&["import"]).contains(" 0 imported"));
+
+    // A slug that was typed is taken or not.
+    jbs.ok(&["create", "ops"]);
+    for args in [
+        &["create", "ops"][..],
+        &["create", "@ops"],
+        &["create", "새 봇", "--slug", "bot"],
+        &["create", "bot", "--name", "새 봇"],
+    ] {
+        assert!(jbs.fails(args).contains("already exists"), "{args:?}");
+    }
+    assert_eq!(jbs.json(&["show", "bot"])["name"], "내 비서");
+    assert_eq!(jbs.json(&["create", "Ops!", "--json"])["slug"], "ops-2");
+}
+
+#[test]
+fn bots_created_by_several_processes_at_once_stay_apart() {
+    let jbs = Jbs::new("slug-race");
+    jbs.ok(&["init"]);
+    // No letter or digit that a slug can hold, so all of them start from the same one.
+    let names = ["하나", "둘", "셋", "넷", "다섯", "여섯"];
+    let started: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let mut cmd = jbs.command(&["create", name]);
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            cmd.spawn().unwrap()
+        })
+        .collect();
+    let mut slugs = std::collections::BTreeSet::new();
+    for (name, child) in names.iter().zip(started) {
+        let out = child.wait_with_output().unwrap();
+        let (said, err) = (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        );
+        assert!(out.status.success(), "{name}: {err}");
+        let slug = said.split(['@', ' ']).nth(3).unwrap();
+        assert!(slug.starts_with("bot"), "{said}");
+        assert_eq!(jbs.json(&["show", slug])["name"], *name, "{said}");
+        slugs.insert(slug.to_string());
+    }
+    assert_eq!(slugs.len(), names.len(), "{slugs:?}");
+}
