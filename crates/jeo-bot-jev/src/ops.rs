@@ -1,5 +1,9 @@
-//! High-level JEV operation helpers for model routing (`route-model`), run evaluation
-//! (`evaluate-run`), tool gating (`gate-tool`), and CUA action decisions (`decide-action`).
+//! High-level JEV operation helpers for model routing (`route-model`), team routing
+//! (`route-worker`), run evaluation (`evaluate-run`), tool gating (`gate-tool`), and CUA action
+//! decisions (`decide-action`).
+
+mod route_worker;
+pub use route_worker::*;
 
 use crate::router::{JevDecisionOutcome, JevRouter};
 use jeo_bot_policy::{

@@ -404,7 +404,10 @@ fn finalize_outcome(
             }
         } else if matches!(
             ctx.op,
-            JevOperation::RouteSkills | JevOperation::RouteModel | JevOperation::PruneContext
+            JevOperation::RouteSkills
+                | JevOperation::RouteModel
+                | JevOperation::RouteWorker
+                | JevOperation::PruneContext
         ) {
             verdict = JevGateVerdict::ProposalOnly;
         }

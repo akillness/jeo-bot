@@ -2,14 +2,16 @@
 //! of delegation runs. Nothing here waits for a model. `start_team_run` only stores a run in
 //! state `planning`; the coordinator moves it forward through `advance_team_run`.
 
-use crate::team_routing::simple_health;
+use crate::team_router::JevUse;
+use crate::team_routing::checked_request;
 use crate::{BotOrchestrator, BotsError, CreateBotParams};
+use jeo_bot_agent::worker_router::describe_state;
 use jeo_bot_policy::{can_dispatch_in_session, validate_team_config};
 use jeo_bot_store::{ensure_private_dir, NewDelegationInput, StoreError};
 pub use jeo_bot_types::TeamWorkerOverview;
 use jeo_bot_types::{
     team_template, AccessMode, BotConfig, DelegationOrigin, DelegationRun, DelegationState,
-    GateDecision, RequestShape, RouteReason, TeamConfigFile, TeamTemplate, TeamWorker, WorkerScore,
+    GateDecision, RequestShape, RouteReason, TeamConfigFile, TeamTemplate, TeamWorker, WorkerState,
     BOT_AVATAR_IDS,
 };
 use std::collections::BTreeMap;
@@ -98,110 +100,47 @@ impl BotOrchestrator {
 
     /// Every bot, with its place in the team and whether it can take work right now.
     pub fn team_worker_overview(&self) -> Result<Vec<TeamWorkerOverview>, BotsError> {
-        let cfg = self.team_config()?;
-        let bots = self.home.list_bots()?;
-        let db = self.home.open_db()?;
-        let active = db.active_tasks_by_bot()?;
-        let attempts = db.recent_attempts(1)?;
-        Ok(bots
+        let view = self.team_view(self.team_config()?, false)?;
+        let cfg = &view.cfg;
+        Ok(self
+            .home
+            .list_bots()?
             .into_iter()
             .map(|bot| {
                 let is_host = cfg.is_host(&bot.slug);
-                let worker = cfg.worker(&bot.slug);
-                let (eligible, reason) = match worker {
-                    Some(w) => worker_status(w, Some(&bot)),
-                    None if is_host => (false, "leads the team"),
-                    None => (false, "not on the team"),
+                let now = view.now.get(&bot.slug);
+                let (eligible, reason) = match now {
+                    Some(w) => (
+                        matches!(w.health.state, WorkerState::Ready | WorkerState::Busy),
+                        describe_state(w),
+                    ),
+                    None if is_host => (false, "leads the team".to_string()),
+                    None => (false, "not on the team".to_string()),
                 };
                 TeamWorkerOverview {
-                    in_team: is_host || worker.is_some(),
+                    in_team: is_host || now.is_some(),
                     is_host,
                     eligible,
-                    reason: reason.to_string(),
+                    reason,
                     role: bot.role.unwrap_or_default(),
                     access: bot.access_mode,
                     paused: bot.paused,
-                    slug: bot.slug,
                     name: bot.name,
                     avatar: bot.avatar,
-                    health: worker.map(|w| simple_health(w, eligible, &active, &attempts)),
-                    // Router track: the starter role whose words count for a bot without
-                    // skills.
-                    borrowed_role: None,
+                    health: now.map(|w| w.health.clone()),
+                    borrowed_role: view.borrowed.get(&bot.slug).map(|r| r.to_string()),
+                    slug: bot.slug,
                 }
             })
             .collect())
     }
 
-    /// Show which worker a text would go to, without side effects. `candidates[0]` is the
-    /// pick unless `source` is `fallback_host`. For now this only counts the skills that
-    /// appear in the text; the delegation engine replaces it with the real router.
+    /// Show which worker a text would go to by the word rules alone, without side effects.
+    /// `candidates[0]` is the pick unless `source` is `fallback_host`.
     pub fn preview_worker_route(&self, text: &str) -> Result<RouteReason, BotsError> {
-        self.score_workers(&self.team_config()?, text)
-    }
-
-    pub(crate) fn score_workers(
-        &self,
-        cfg: &TeamConfigFile,
-        text: &str,
-    ) -> Result<RouteReason, BotsError> {
-        let text = text.trim().to_lowercase();
-        if text.is_empty() {
-            return Err(BotsError::InvalidArg("text cannot be empty".to_string()));
-        }
-        let mut ranked = Vec::with_capacity(cfg.workers.len());
-        for worker in &cfg.workers {
-            let bot = self.find_bot(&worker.slug)?;
-            let (eligible, status) = worker_status(worker, bot.as_ref());
-            let hits: Vec<&str> = worker
-                .skills
-                .iter()
-                .map(String::as_str)
-                .filter(|s| mentions_skill(&text, s))
-                .collect();
-            let reason = if !eligible {
-                status.to_string()
-            } else if hits.is_empty() {
-                "no matching skill".to_string()
-            } else {
-                format!("matched: {}", hits.join(", "))
-            };
-            let score = WorkerScore {
-                slug: worker.slug.clone(),
-                score: hits.len() as f64,
-                eligible,
-                reason,
-            };
-            ranked.push((worker.priority, score));
-        }
-        // Stable sort: equal scores and priorities keep the roster order.
-        ranked.sort_by(|(pa, a), (pb, b)| {
-            (b.eligible.cmp(&a.eligible))
-                .then(b.score.total_cmp(&a.score))
-                .then(pb.cmp(pa))
-        });
-        let candidates: Vec<WorkerScore> = ranked.into_iter().map(|(_, score)| score).collect();
-        let best = candidates.first().filter(|c| c.eligible && c.score > 0.0);
-        let (source, confidence, detail) = match (best, &cfg.host_slug) {
-            (Some(c), _) => (
-                "skills",
-                c.score / (c.score + 1.0),
-                format!("@{} {}", c.slug, c.reason),
-            ),
-            (None, Some(host)) if cfg.fallback_to_host => (
-                "fallback_host",
-                0.0,
-                format!("no worker matches, so @{host} answers"),
-            ),
-            (None, _) => ("skills", 0.0, "no worker matches".to_string()),
-        };
-        Ok(RouteReason {
-            source: source.to_string(),
-            confidence,
-            detail,
-            candidates,
-            ..RouteReason::default()
-        })
+        let text = checked_request(text)?;
+        let view = self.team_view(self.team_config()?, false)?;
+        Ok(self.run_team_gate(&view, text, JevUse::Never)?.route)
     }
 
     /// Store a new run in state `planning` and return at once.
@@ -335,7 +274,7 @@ impl BotOrchestrator {
         Ok(AdvanceOutcome::Idle)
     }
 
-    fn find_bot(&self, slug: &str) -> Result<Option<BotConfig>, BotsError> {
+    pub(crate) fn find_bot(&self, slug: &str) -> Result<Option<BotConfig>, BotsError> {
         match self.home.load_bot(slug) {
             Ok(bot) => Ok(Some(bot)),
             Err(StoreError::BotNotFound(_)) => Ok(None),
@@ -400,28 +339,13 @@ impl BotOrchestrator {
 }
 
 /// Whether a roster entry can take work right now, and why or why not.
-fn worker_status(worker: &TeamWorker, bot: Option<&BotConfig>) -> (bool, &'static str) {
+pub(crate) fn worker_status(worker: &TeamWorker, bot: Option<&BotConfig>) -> (bool, &'static str) {
     match bot {
         None => (false, "bot no longer exists"),
         Some(_) if !worker.enabled => (false, "switched off in the team"),
         Some(b) if b.paused => (false, "bot is paused"),
         Some(_) => (true, "ready"),
     }
-}
-
-/// `text` is lower-case. English skills match whole words. Korean ones match anywhere,
-/// because particles are written without a space.
-fn mentions_skill(text: &str, skill: &str) -> bool {
-    let skill = skill.to_lowercase();
-    if skill.is_empty() {
-        return false;
-    }
-    let joins = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
-    text.match_indices(&skill).any(|(start, found)| {
-        !skill.is_ascii()
-            || !(joins(text[..start].chars().next_back())
-                || joins(text[start + found.len()..].chars().next()))
-    })
 }
 
 /// Returns whether anything changed.

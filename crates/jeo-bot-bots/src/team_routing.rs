@@ -1,25 +1,27 @@
 //! Routing side of the hosted team: the gate that decides how a chat message is handled, the
 //! route preview, the owner's answers and corrections, and the routing report.
 //!
-//! The signatures are final. Bodies marked "Router track", "Coordinator track" or "JEV track"
-//! do the simplest correct thing until those parts land.
+//! The signatures are final. Bodies marked "Coordinator track" do the simplest correct thing
+//! until that part lands.
 
+use crate::team_router::JevUse;
 use crate::{BotOrchestrator, BotsError, SubmitTaskOptions, TaskExecutor};
+use jeo_bot_agent::worker_router::{is_calibrated_tier, JEV_NONE};
 use jeo_bot_types::{
-    DelegationAttempt, DelegationOrigin, DelegationRun, GateDecision, ItemAction, JevRuntimeMode,
-    RequestShape, TaskRecord, TeamConfigFile, TeamJevStatus, TeamRoutePreview, TeamRouteReport,
-    TeamWorker, WorkerHealth, WorkerState, HOST_TARGET, MAX_TEAM_REQUEST_CHARS,
+    DelegationOrigin, DelegationRun, GateDecision, ItemAction, JevRuntimeMode, RequestShape,
+    TaskRecord, TeamConfigFile, TeamJevStatus, TeamRoutePreview, TeamRouteReport, HOST_TARGET,
+    MAX_OPEN_TEAM_RUNS, MAX_TEAM_REQUEST_CHARS,
 };
-use std::collections::BTreeMap;
 
-/// `GateDecision.source` while no gate is built in: the host answers, whatever the text says.
-pub const GATE_NOT_READY: &str = "not_ready";
 /// Days of the JEV log the report covers.
 const REPORT_DAYS: u32 = 30;
 /// Newest stored runs the report looks at.
 const REPORT_RUNS: usize = 200;
-/// What JEV answers when no bot fits; the host takes such a request.
-const JEV_NONE: &str = "none";
+/// When the report suggests to let JEV decide alone.
+const STRICT_MIN_DISAGREEMENTS: u32 = 30;
+const STRICT_MIN_JEV_RIGHT: u32 = 20;
+const STRICT_MAX_P95_MS: u64 = 250;
+const STRICT_MAX_UNAVAILABLE_PCT: u32 = 5;
 
 /// A chat message on its way to a bot or, if that bot leads the team, to a team run.
 #[derive(Debug, Clone)]
@@ -48,45 +50,53 @@ pub enum ChatOutcome {
 
 impl BotOrchestrator {
     /// Decide whether the host answers a chat message itself, passes it to one worker or
-    /// plans team work. Without side effects.
+    /// plans team work. Creates nothing. It may wait up to 300 ms for JEV, and without an
+    /// answer the word rules decide.
     pub fn decide_team_gate(
         &self,
         text: &str,
         _session_id: Option<&str>,
     ) -> Result<GateDecision, BotsError> {
-        let text = text.trim();
-        if text.is_empty() {
-            return Err(BotsError::InvalidArg("text cannot be empty".to_string()));
+        let text = checked_request(text)?;
+        let view = self.team_view(self.team_config()?, false)?;
+        let open = self.home.open_db()?.list_active_delegation_ids()?.len();
+        if open < MAX_OPEN_TEAM_RUNS {
+            return Ok(self.run_team_gate(&view, text, JevUse::Live)?.decision);
         }
-        if text.chars().count() > MAX_TEAM_REQUEST_CHARS {
-            return Err(BotsError::InvalidArg(format!(
-                "text must be at most {MAX_TEAM_REQUEST_CHARS} characters"
-            )));
+        // No room for another run: the host answers, and the owner gets a notice if the team
+        // would have been asked.
+        let decision = self.run_team_gate(&view, text, JevUse::Never)?.decision;
+        if decision.shape == RequestShape::Direct {
+            return Ok(decision);
         }
-        // Router track: mentions, lists, several jobs, rules, word scores and JEV.
         Ok(GateDecision {
             shape: RequestShape::Direct,
-            source: GATE_NOT_READY.to_string(),
+            source: "limit".to_string(),
             parts: None,
             route: None,
         })
     }
 
     /// Show how a text would be routed, with the saved settings or with unsaved ones, which
-    /// must pass the same checks as a save. Without side effects.
+    /// must pass the same checks as a save. JEV is asked as in real use, but nothing is
+    /// recorded. `route` says where the text would go as one piece of work, whatever the
+    /// gate decides.
     pub fn preview_team_route(
         &self,
         text: &str,
         config: Option<TeamConfigFile>,
     ) -> Result<TeamRoutePreview, BotsError> {
+        let text = checked_request(text)?;
         let cfg = match config {
             Some(unsaved) => self.checked_team_config(&unsaved)?,
             None => self.team_config()?,
         };
-        // Router track: the real gate and choice for `cfg`, asking JEV as in real use.
-        let gate = self.decide_team_gate(text, None)?;
-        let route = self.score_workers(&cfg, text)?;
-        Ok(TeamRoutePreview { route, gate })
+        let view = self.team_view(cfg, false)?;
+        let outcome = self.run_team_gate(&view, text, JevUse::Preview)?;
+        Ok(TeamRoutePreview {
+            route: outcome.route,
+            gate: outcome.decision,
+        })
     }
 
     /// Send a chat message to its bot, or start a team run when the bot is the host and the
@@ -139,10 +149,13 @@ impl BotOrchestrator {
     /// How well routing did. Agreement between JEV and the word rules is not accuracy; only
     /// the owner's corrections say who was right.
     pub fn team_route_report(&self) -> Result<TeamRouteReport, BotsError> {
-        // JEV track: `decisions`, `unavailable`, `agreed` and `p95_ms` come from the JEV log,
-        // and `suggest_strict` needs them. Nothing is logged yet, so they stay empty.
+        let log = self.team_jev_log(REPORT_DAYS)?;
         let mut report = TeamRouteReport {
             days: REPORT_DAYS,
+            decisions: log.decisions,
+            unavailable: log.unavailable,
+            agreed: log.agreed,
+            p95_ms: log.p95_ms,
             ..TeamRouteReport::default()
         };
         for run in self.list_team_runs(REPORT_RUNS)? {
@@ -150,25 +163,15 @@ impl BotOrchestrator {
                 count_corrections(&mut report, &run);
             }
         }
+        let calibrated = log.tier.as_deref().is_some_and(is_calibrated_tier);
+        let strict = self.team_config()?.effective_jev_mode() == JevRuntimeMode::Enforce;
+        report.suggest_strict = calibrated && !strict && deserves_strict(&report);
         Ok(report)
     }
 
     /// Whether JEV helps to pick right now. Never asks the gateway.
     pub fn team_jev_status(&self) -> Result<TeamJevStatus, BotsError> {
-        let cfg = self.team_config()?;
-        // JEV track: `reachable`, `tier` and `latency_ms` of the last routing call. Until a
-        // call has shown a calibrated model, strict works like assist.
-        let effective = match cfg.effective_jev_mode() {
-            JevRuntimeMode::Enforce => JevRuntimeMode::Advisory,
-            other => other,
-        };
-        Ok(TeamJevStatus {
-            mode: cfg.jev_mode,
-            effective,
-            reachable: None,
-            tier: None,
-            latency_ms: None,
-        })
+        Ok(self.team_jev_status_of(&self.team_config()?))
     }
 
     fn team_item_id(&self, run_id: &str, ordinal: u32) -> Result<i64, BotsError> {
@@ -208,29 +211,27 @@ fn count_corrections(report: &mut TeamRouteReport, run: &DelegationRun) {
     }
 }
 
-/// Router track: rests, cooling and failures in a row, computed from the attempts. This only
-/// tells blocked, busy and ready apart. `attempts` holds the newest attempt per worker.
-pub(crate) fn simple_health(
-    worker: &TeamWorker,
-    eligible: bool,
-    active: &BTreeMap<String, u32>,
-    attempts: &[DelegationAttempt],
-) -> WorkerHealth {
-    let active = active.get(&worker.slug).copied().unwrap_or(0);
-    let last = attempts.iter().find(|a| a.worker_slug == worker.slug);
-    WorkerHealth {
-        state: if !eligible {
-            WorkerState::Blocked
-        } else if active >= u32::from(worker.max_parallel) {
-            WorkerState::Busy
-        } else {
-            WorkerState::Ready
-        },
-        active,
-        failures_in_a_row: 0,
-        until: None,
-        last_used_at: last.map(|a| a.ended_at.unwrap_or(a.started_at)),
+/// JEV was right often enough where it disagreed with the word rules, and answers reliably.
+/// The calibration of the model is checked separately.
+fn deserves_strict(report: &TeamRouteReport) -> bool {
+    report.disagreed >= STRICT_MIN_DISAGREEMENTS
+        && report.jev_right_in_disagreement >= STRICT_MIN_JEV_RIGHT
+        && report.p95_ms.is_some_and(|ms| ms < STRICT_MAX_P95_MS)
+        && report.unavailable * 100 < report.decisions * STRICT_MAX_UNAVAILABLE_PCT
+}
+
+/// A request without the space around it. Every entry point has the same limits.
+pub(crate) fn checked_request(text: &str) -> Result<&str, BotsError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(BotsError::InvalidArg("text cannot be empty".to_string()));
     }
+    if text.chars().count() > MAX_TEAM_REQUEST_CHARS {
+        return Err(BotsError::InvalidArg(format!(
+            "text must be at most {MAX_TEAM_REQUEST_CHARS} characters"
+        )));
+    }
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -241,7 +242,7 @@ mod tests {
     use jeo_bot_store::{NewDelegationItem, StoreError};
     use jeo_bot_types::{
         AttemptOutcome, DelegationState, JevRouteEvidence, OwnerQuestion, RouteMatch, RouteReason,
-        RouteRule, WorkerPool,
+        RouteRule, TeamWorker, WorkerPool, WorkerState,
     };
 
     fn chat(bot: &str, prompt: &str) -> ChatSubmission {
@@ -274,9 +275,16 @@ mod tests {
         let saved = t.orch.team_config().unwrap();
         let got = t.orch.preview_team_route("research this", None).unwrap();
         assert_eq!(got.route.candidates[0].slug, "nubi");
-        assert_eq!(got.gate.shape, RequestShape::Direct);
-        assert_eq!(got.gate.source, GATE_NOT_READY);
-        assert_eq!(got.gate, t.orch.decide_team_gate("hi", None).unwrap());
+        assert_eq!(got.gate.shape, RequestShape::Single);
+        assert_eq!(got.gate.source, "one_job");
+        assert_eq!(got.gate.route.as_ref(), Some(&got.route));
+        assert_eq!(
+            got.gate,
+            t.orch.decide_team_gate("research this", None).unwrap()
+        );
+        let small_talk = t.orch.decide_team_gate("hi", None).unwrap();
+        assert_eq!(small_talk.shape, RequestShape::Direct);
+        assert_eq!(small_talk.source, "small_talk");
 
         // Without the researcher, and with a rule that still names it.
         let mut unsaved = saved.clone();
@@ -562,6 +570,29 @@ mod tests {
             ..TeamRouteReport::default()
         };
         assert_eq!(t.orch.team_route_report().unwrap(), expected);
+    }
+
+    #[test]
+    fn strict_is_suggested_only_with_enough_evidence() {
+        let good = TeamRouteReport {
+            decisions: 100,
+            unavailable: 4,
+            p95_ms: Some(249),
+            disagreed: 30,
+            jev_right_in_disagreement: 20,
+            ..TeamRouteReport::default()
+        };
+        assert!(deserves_strict(&good));
+        let but = |change: fn(&mut TeamRouteReport)| {
+            let mut report = good.clone();
+            change(&mut report);
+            deserves_strict(&report)
+        };
+        assert!(!but(|r| r.disagreed = 29));
+        assert!(!but(|r| r.jev_right_in_disagreement = 19));
+        assert!(!but(|r| r.p95_ms = Some(250)));
+        assert!(!but(|r| r.p95_ms = None));
+        assert!(!but(|r| r.unavailable = 5));
     }
 
     #[test]

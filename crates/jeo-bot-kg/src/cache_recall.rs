@@ -28,6 +28,21 @@ pub struct JevShadowReport {
     pub by_op: BTreeMap<String, u64>,
 }
 
+/// `jev_choice` of a call that got no usable answer. It says nothing about agreement.
+pub const JEV_CHOICE_UNAVAILABLE: &str = "unavailable";
+
+/// The JEV log of one operation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JevOpReport {
+    pub decisions: u32,
+    /// Part of `decisions`, and left out of everything below.
+    pub unavailable: u32,
+    pub agreed: u32,
+    pub p95_ms: Option<u64>,
+    /// Tier of the newest answer.
+    pub tier: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JevShadowEntry {
     pub id: i64,
@@ -204,15 +219,27 @@ impl KgDb {
     }
 
     pub fn jev_shadow_report(&self) -> Result<JevShadowReport, KgError> {
-        let (total, agree, avg_b, avg_j, avg_c): (i64, i64, f64, f64, f64) = self.conn.query_row(
+        type Totals = (i64, i64, i64, f64, f64, f64);
+        // A call without an answer neither agrees nor disagrees.
+        let (total, answered, agree, avg_b, avg_j, avg_c): Totals = self.conn.query_row(
             "SELECT COUNT(*),
-                    COALESCE(SUM(agreement), 0),
+                    COALESCE(SUM(jev_choice <> ?1), 0),
+                    COALESCE(SUM(agreement AND jev_choice <> ?1), 0),
                     COALESCE(AVG(baseline_latency_ms), 0.0),
                     COALESCE(AVG(jev_latency_ms), 0.0),
                     COALESCE(AVG(jev_confidence), 0.0)
              FROM jev_shadow_log",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            [JEV_CHOICE_UNAVAILABLE],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )?;
         let mut by_op = BTreeMap::new();
         {
@@ -230,16 +257,52 @@ impl KgDb {
         Ok(JevShadowReport {
             total_rows: total_u,
             agreements: agree_u,
-            agreement_rate: if total_u == 0 {
+            agreement_rate: if answered <= 0 {
                 0.0
             } else {
-                agree_u as f64 / total_u as f64
+                agree_u as f64 / answered as f64
             },
             avg_baseline_latency_ms: avg_b,
             avg_jev_latency_ms: avg_j,
             avg_confidence: avg_c,
             by_op,
         })
+    }
+
+    /// The log of one operation over the last `days` days. The log keeps the newest
+    /// `JEV_SHADOW_LOG_MAX_ROWS` rows of all operations together.
+    pub fn jev_shadow_report_for_op(&self, op: &str, days: u32) -> Result<JevOpReport, KgError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT jev_choice, agreement, jev_latency_ms, tier FROM jev_shadow_log
+             WHERE op = ?1 AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)
+             ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map(params![op, format!("-{days} days")], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? != 0,
+                r.get::<_, i64>(2)?.max(0) as u64,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut report = JevOpReport::default();
+        let mut times = Vec::new();
+        for row in rows {
+            let (choice, agreed, latency_ms, tier) = row?;
+            report.decisions += 1;
+            if choice == JEV_CHOICE_UNAVAILABLE {
+                report.unavailable += 1;
+                continue;
+            }
+            report.agreed += u32::from(agreed);
+            report.tier.get_or_insert(tier);
+            times.push(latency_ms);
+        }
+        times.sort_unstable();
+        // Nearest rank, so that a handful of calls does not hide the slowest one.
+        let rank = (times.len() * 95).div_ceil(100);
+        report.p95_ms = rank.checked_sub(1).map(|i| times[i]);
+        Ok(report)
     }
 
     pub fn list_recent_jev_shadow(
@@ -607,6 +670,47 @@ mod tests {
             db.try_acquire_kg_lease("memory:sec", 30_000).unwrap(),
             Some(9)
         );
+    }
+
+    #[test]
+    fn the_log_of_one_operation_leaves_calls_without_an_answer_out() {
+        let db = KgDb::open_in_memory().unwrap();
+        let log = |op: &str, jev: &str, agreed: bool, ms: u64, tier: &str| {
+            db.record_jev_shadow("jeo", op, "tok", jev, agreed, 0, ms, 0.8, tier)
+                .unwrap();
+        };
+        let empty = db.jev_shadow_report_for_op("route-worker", 30).unwrap();
+        assert_eq!(empty, JevOpReport::default());
+        assert_eq!(db.jev_shadow_report().unwrap().agreement_rate, 0.0);
+
+        log("route-worker", "tok", true, 100, "validated");
+        db.conn
+            .execute(
+                "UPDATE jev_shadow_log SET created_at = '2020-01-01T00:00:00.000Z'",
+                [],
+            )
+            .unwrap();
+        for ms in 1..=19 {
+            log("route-worker", "tok", true, ms, "unvalidated");
+        }
+        log("route-worker", "kkom", false, 280, "local_calibrated");
+        for _ in 0..3 {
+            log("route-worker", JEV_CHOICE_UNAVAILABLE, false, 300, "");
+        }
+        log("gate-tool", "permit", false, 900, "shadow");
+
+        let got = db.jev_shadow_report_for_op("route-worker", 30).unwrap();
+        assert_eq!((got.decisions, got.unavailable, got.agreed), (23, 3, 19));
+        assert_eq!(
+            got.p95_ms,
+            Some(19),
+            "19 of 20 answers were at least that fast"
+        );
+        assert_eq!(got.tier.as_deref(), Some("local_calibrated"));
+        // The rate over everything skips the three calls without an answer too.
+        let all = db.jev_shadow_report().unwrap();
+        assert_eq!((all.total_rows, all.agreements), (25, 20));
+        assert!((all.agreement_rate - 20.0 / 22.0).abs() < 1e-9);
     }
 
     #[test]
