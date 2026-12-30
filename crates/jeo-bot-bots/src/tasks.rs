@@ -1,7 +1,8 @@
 //! Bounded multi-task executor and `NeedsConfirm` inbox backed by SQLite v5
 //! (`tasks` / `task_events`) and the `task_fsm` Rattle mirror.
 
-use crate::{AskOptions, BotOrchestrator, BotsError, CancelToken, ChatMessage};
+use crate::chat_history::load_chat_history;
+use crate::{team_coordinator, AskOptions, BotOrchestrator, BotsError, CancelToken};
 use jeo_bot_ai::{AiError, ChatResponse};
 use jeo_bot_policy::{
     can_dispatch_in_session, clamp_task_title, evaluate_coding_agent_policy, is_terminal_state,
@@ -14,6 +15,7 @@ use jeo_bot_types::{
     TaskRecord, TaskState, ThinkingLevel,
 };
 use serde_json::json;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -24,12 +26,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+/// Kind of the event that names why a task failed, `{"code": ..}`.
+pub const TASK_FAILURE_EVENT: &str = "failure";
 pub const DEFAULT_STALE_TASK_SECS: i64 = 120;
 pub const TASK_LEASE_TTL_MS: i64 = 30_000;
 const TASK_HEARTBEAT_INTERVAL_SECS: u64 = 10;
 const IDLE_WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(300);
-const TASK_HISTORY_MAX_MESSAGES: usize = 40;
-const TASK_HISTORY_MAX_TOKENS: usize = 16_000;
 /// How often a run looks whether another process has cancelled its task.
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -209,7 +211,7 @@ pub fn detect_confirmation_requirement_with_context(
 
 /// Shared provider/model/mode normalization and Item 60 `N1` enforcement used by
 /// both `TaskExecutor::submit_task` and `BotOrchestrator::submit_task_headless`.
-fn ask_options_to_persisted(ask: &AskOptions) -> TaskExecutionOptions {
+pub(crate) fn ask_options_to_persisted(ask: &AskOptions) -> TaskExecutionOptions {
     TaskExecutionOptions {
         dry_run: ask.dry_run,
         timeout_secs: ask.timeout_secs,
@@ -242,7 +244,7 @@ fn format_pinned_mode(provider: &str, model: Option<&str>) -> String {
     }
 }
 
-fn resolve_task_target_and_mode(
+pub(crate) fn resolve_task_target_and_mode(
     orch: &BotOrchestrator,
     bot: &BotConfig,
     ask: &mut AskOptions,
@@ -332,70 +334,6 @@ fn resolve_task_target_and_mode(
         },
     };
     Ok(mode_label)
-}
-
-fn load_parent_history_chain(
-    db: &StateDb,
-    bot_slug: &str,
-    start_parent_id: u64,
-) -> Vec<ChatMessage> {
-    let mut visited = BTreeSet::new();
-    let mut chain_rev: Vec<Vec<ChatMessage>> = Vec::new();
-    let mut cursor = Some(start_parent_id);
-
-    while let Some(id) = cursor {
-        if !visited.insert(id) {
-            break;
-        }
-        let Ok(Some(anc)) = db.get_task(id) else {
-            break;
-        };
-        if anc.bot_slug != bot_slug {
-            break;
-        }
-        let mut exchange = vec![ChatMessage {
-            role: "user".to_string(),
-            content: anc.prompt,
-        }];
-        // Say that an answer is missing, or the agent would take the open question as new.
-        let answer = anc.result_text.unwrap_or_else(|| {
-            match anc.state {
-                TaskState::NeedsConfirm => "[No answer yet: waiting for the owner's confirmation]",
-                TaskState::Cancelled => "[No answer: cancelled]",
-                TaskState::Failed => "[No answer: failed]",
-                _ => "[No answer yet]",
-            }
-            .to_string()
-        });
-        exchange.push(ChatMessage {
-            role: "assistant".to_string(),
-            content: answer,
-        });
-        chain_rev.push(exchange);
-        cursor = anc.parent_task_id;
-    }
-
-    chain_rev.reverse();
-    let mut total_msgs: usize = chain_rev.iter().map(Vec::len).sum();
-    let mut total_tokens: usize = chain_rev
-        .iter()
-        .flatten()
-        .map(|m| crate::estimate_tokens(&m.content))
-        .sum();
-    let mut drop_chunks = 0usize;
-    while chain_rev.len().saturating_sub(drop_chunks) > 1
-        && (total_msgs > TASK_HISTORY_MAX_MESSAGES || total_tokens > TASK_HISTORY_MAX_TOKENS)
-    {
-        let chunk = &chain_rev[drop_chunks];
-        total_msgs = total_msgs.saturating_sub(chunk.len());
-        let chunk_toks: usize = chunk
-            .iter()
-            .map(|m| crate::estimate_tokens(&m.content))
-            .sum();
-        total_tokens = total_tokens.saturating_sub(chunk_toks);
-        drop_chunks += 1;
-    }
-    chain_rev.into_iter().skip(drop_chunks).flatten().collect()
 }
 
 fn validate_same_bot_parent(
@@ -597,6 +535,12 @@ impl TaskExecutor {
                 .spawn(move || worker_loop(shared_clone))?;
             workers.push(handle);
         }
+        let coordinator = Arc::clone(&shared);
+        workers.push(
+            thread::Builder::new()
+                .name("jeo-bot-team".to_string())
+                .spawn(move || team_coordinator::run(&*coordinator))?,
+        );
 
         Ok(Self {
             shared,
@@ -609,6 +553,11 @@ impl TaskExecutor {
         if let Ok(mut st) = self.shared.state.lock() {
             st.panic_tasks.insert(task_id);
         }
+    }
+
+    /// Everything this executor runs is a dry run.
+    pub(crate) fn is_dry_run(&self) -> bool {
+        self.shared.executor_dry_run
     }
 
     pub fn submit_task(
@@ -842,6 +791,7 @@ impl TaskExecutor {
     pub fn shutdown(&self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
         self.shared.cv.notify_all();
+        self.shared.orch.wake_team();
     }
 
     pub fn shutdown_and_join(&self) {
@@ -856,11 +806,7 @@ impl TaskExecutor {
     }
 
     fn emit(&self, ev: TaskActivityEvent) {
-        if let Ok(guard) = self.shared.event_tx.lock() {
-            if let Some(ref tx) = *guard {
-                let _ = tx.send(ev);
-            }
-        }
+        emit_shared(&self.shared, ev);
     }
 }
 
@@ -872,7 +818,37 @@ impl Drop for TaskExecutor {
     }
 }
 
+impl team_coordinator::Host for ExecutorShared {
+    fn orch(&self) -> &BotOrchestrator {
+        &self.orch
+    }
+
+    fn dry_run(&self) -> bool {
+        self.executor_dry_run
+    }
+
+    fn stopping(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
+    fn free_slots(&self) -> usize {
+        (MAX_CONCURRENT_TASKS as usize).saturating_sub(self.in_flight.load(Ordering::SeqCst))
+    }
+
+    fn announce(&self, ev: TaskActivityEvent) {
+        if matches!(ev, TaskActivityEvent::Submitted(_)) {
+            self.pending_wake.store(true, Ordering::Release);
+            self.cv.notify_one();
+        }
+        emit_shared(self, ev);
+    }
+}
+
 fn emit_shared(shared: &ExecutorShared, ev: TaskActivityEvent) {
+    // A task of a team run moved, so the run may have a next step.
+    if team_coordinator::concerns_team(&ev) {
+        shared.orch.wake_team();
+    }
     if let Ok(guard) = shared.event_tx.lock() {
         if let Some(ref tx) = *guard {
             let _ = tx.send(ev);
@@ -1090,9 +1066,7 @@ fn worker_loop(shared: Arc<ExecutorShared>) {
         }));
         if res.is_err() {
             let err_msg = "task worker panicked unexpectedly";
-            if let Ok(failed) = db.fail_task(task_id, err_msg, None) {
-                emit_shared(&shared, TaskActivityEvent::Failed(failed));
-            }
+            fail_claimed_task(&shared, &db, task_id, "panic", err_msg, None);
             if let Ok(mut st) = shared.state.lock() {
                 st.runtime_opts.remove(&task_id);
             }
@@ -1164,6 +1138,38 @@ fn apply_confirm_choice(ask: &mut AskOptions, choice_label: Option<&str>) {
         }
         Some(CONFIRM_OPT_DRY_RUN) => ask.dry_run = true,
         _ => {}
+    }
+}
+
+/// Short, stable name of what went wrong, kept in the task's `failure` event. The text of an
+/// error is for people; the team's coordinator decides by this name what to try next.
+fn task_failure_code(err: &BotsError) -> String {
+    match err {
+        BotsError::Ai(AiError::Cli {
+            retryable: true, ..
+        }) => "cli_retryable".to_string(),
+        BotsError::Ai(e) => jeo_bot_ai::failure_code(e),
+        BotsError::BotPaused(_) => "bot_paused".to_string(),
+        BotsError::Store(StoreError::BotNotFound(_)) => "bot_missing".to_string(),
+        _ => "error".to_string(),
+    }
+}
+
+/// End a claimed task as failed. The event comes first, so that a failed task never lacks
+/// its code.
+fn fail_claimed_task(
+    shared: &ExecutorShared,
+    db: &StateDb,
+    task_id: u64,
+    code: &str,
+    message: &str,
+    elapsed_ms: Option<u64>,
+) {
+    let payload = json!({ "code": code });
+    let _ = db.append_task_event(task_id, TASK_FAILURE_EVENT, None, code, Some(&payload));
+    let msg = redact_secrets(message).text;
+    if let Ok(failed) = db.fail_task(task_id, &msg, elapsed_ms) {
+        emit_shared(shared, TaskActivityEvent::Failed(failed));
     }
 }
 
@@ -1289,10 +1295,9 @@ fn run_claimed_task(
     let bot = match shared.orch.home.load_bot(&task.bot_slug) {
         Ok(b) => b,
         Err(e) => {
-            let msg = redact_secrets(&e.to_string()).text;
-            if let Ok(failed) = db.fail_task(task_id, &msg, None) {
-                emit_shared(shared, TaskActivityEvent::Failed(failed));
-            }
+            let message = e.to_string();
+            let code = task_failure_code(&e.into());
+            fail_claimed_task(shared, db, task_id, &code, &message, None);
             return;
         }
     };
@@ -1329,6 +1334,22 @@ fn run_claimed_task(
         return;
     }
 
+    let mut risk_text = Cow::Borrowed(task.prompt.as_str());
+    if let Some(link) = &task.execution_options.delegation {
+        // The owner may confirm a team task long after it was created, so the rights are
+        // checked again right before it starts.
+        match shared.orch.check_team_task(db, &task, link) {
+            Ok(start) => {
+                ask_opts.skip_memory_write = !start.save_to_memory;
+                risk_text = Cow::Owned(start.risk_text);
+            }
+            Err(stop) => {
+                fail_claimed_task(shared, db, task_id, stop.code, &stop.message, None);
+                return;
+            }
+        }
+    }
+
     if !already_confirmed {
         let is_coding = ask_opts.role.or(bot.role) == Some(AgentRole::Coding);
         let effective_ws = ask_opts
@@ -1350,7 +1371,7 @@ fn run_claimed_task(
         };
         if let Some(spec) = detect_confirmation_requirement_with_context(
             &bot,
-            &task.prompt,
+            &risk_text,
             require_confirm,
             ask_opts.dry_run,
             coding_agent_lbl.as_deref(),
@@ -1386,10 +1407,8 @@ fn run_claimed_task(
         }
     }
 
-    if let Some(parent_id) = task.parent_task_id {
-        if ask_opts.history.is_empty() {
-            ask_opts.history = load_parent_history_chain(db, &task.bot_slug, parent_id);
-        }
+    if ask_opts.history.is_empty() {
+        ask_opts.history = load_chat_history(db, &task);
     }
 
     // A child token, so that cancelling this task does not stop other tasks that were
@@ -1616,7 +1635,12 @@ fn run_claimed_task(
                                     != jeo_bot_types::JevRuntimeMode::Shadow
                                     && verdict.status == jeo_bot_jev::JevEvalStatus::NeedsWork
                                     && verdict.escalate_thinking;
-                                if wants_retry && run_was_write_capable(&bot, &ask_opts, resp) {
+                                if wants_retry && task.execution_options.delegation.is_some() {
+                                    // Only the team's coordinator repeats team work.
+                                    verdict_payload["retry"] = json!("skipped_team_task");
+                                } else if wants_retry
+                                    && run_was_write_capable(&bot, &ask_opts, resp)
+                                {
                                     verdict_payload["retry"] = json!("skipped_write_capable");
                                 } else if wants_retry {
                                     let retried = retry_with_more_thinking(
@@ -1748,10 +1772,15 @@ fn run_claimed_task(
             }
         }
         Err(err) => {
-            let msg = redact_secrets(&err.to_string()).text;
-            if let Ok(failed) = db.fail_task(task_id, &msg, Some(elapsed_ms)) {
-                emit_shared(shared, TaskActivityEvent::Failed(failed));
-            }
+            let code = task_failure_code(&err);
+            fail_claimed_task(
+                shared,
+                db,
+                task_id,
+                &code,
+                &err.to_string(),
+                Some(elapsed_ms),
+            );
         }
     }
 }
@@ -2612,7 +2641,13 @@ mod tests {
         wait_for_state(&orch, t2.id, TaskState::Done, Duration::from_secs(5));
 
         let db = orch.home.open_db().unwrap();
-        let hist = load_parent_history_chain(&db, "sec", t2.id);
+        // What a follow-up to the second turn would see.
+        let follow_up = TaskRecord {
+            id: t2.id + 1,
+            parent_task_id: Some(t2.id),
+            ..db.get_task(t2.id).unwrap().unwrap()
+        };
+        let hist = load_chat_history(&db, &follow_up);
         let contents: Vec<(&str, &str)> = hist
             .iter()
             .map(|m| (m.role.as_str(), m.content.as_str()))

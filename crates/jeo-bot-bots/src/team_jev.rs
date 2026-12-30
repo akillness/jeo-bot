@@ -17,7 +17,7 @@ use jeo_bot_types::{
 };
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// "Watch only" questions that wait for a quiet moment; the oldest is dropped first.
@@ -39,6 +39,9 @@ pub(crate) struct TeamHub {
     watch: Mutex<VecDeque<WatchJob>>,
     log: Mutex<VecDeque<LogRow>>,
     logins: Mutex<Option<(Instant, Arc<LoginRouterSnapshot>)>>,
+    /// Counts what happened to team runs, for the coordinator threads of this process.
+    news: Mutex<u64>,
+    news_cv: Condvar,
 }
 
 impl TeamHub {
@@ -52,6 +55,30 @@ impl TeamHub {
         let guard = lock(&self.logins);
         let (at, snapshot) = guard.as_ref()?;
         (at.elapsed() < LOGINS_MAX_AGE).then(|| Arc::clone(snapshot))
+    }
+}
+
+impl BotOrchestrator {
+    /// A team run may have a next step: let the coordinator look now.
+    pub(crate) fn wake_team(&self) {
+        let hub = self.runtime_hub();
+        let mut news = lock(&hub.team.news);
+        *news = news.wrapping_add(1);
+        hub.team.news_cv.notify_all();
+    }
+
+    /// Wait for `wake_team`, but no longer than `max`. `seen` keeps what the caller already
+    /// knows, so a wake during its work is not lost. Returns whether there was news.
+    pub(crate) fn wait_for_team(&self, seen: &mut u64, max: Duration) -> bool {
+        let hub = self.runtime_hub();
+        let known = *seen;
+        let (news, _) = hub
+            .team
+            .news_cv
+            .wait_timeout_while(lock(&hub.team.news), max, |news| *news == known)
+            .unwrap_or_else(|e| e.into_inner());
+        *seen = *news;
+        *news != known
     }
 }
 

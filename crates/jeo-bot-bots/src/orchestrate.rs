@@ -1,18 +1,19 @@
 //! Hosted team API: team settings, the roster overview, starter templates and the lifecycle
 //! of delegation runs. Nothing here waits for a model. `start_team_run` only stores a run in
-//! state `planning`; the coordinator moves it forward through `advance_team_run`.
+//! state `planning`; the coordinator moves it forward (`team_run`).
 
 use crate::team_router::JevUse;
 use crate::team_routing::checked_request;
+use crate::team_text::cancelled_with_changes;
 use crate::{BotOrchestrator, BotsError, CreateBotParams};
 use jeo_bot_agent::worker_router::describe_state;
 use jeo_bot_policy::{can_dispatch_in_session, validate_team_config};
 use jeo_bot_store::{ensure_private_dir, NewDelegationInput, StoreError};
 pub use jeo_bot_types::TeamWorkerOverview;
 use jeo_bot_types::{
-    team_template, AccessMode, BotConfig, DelegationOrigin, DelegationRun, DelegationState,
-    GateDecision, RequestShape, RouteReason, TeamConfigFile, TeamTemplate, TeamWorker, WorkerState,
-    BOT_AVATAR_IDS,
+    team_template, AccessMode, AgentRole, BotConfig, DelegationOrigin, DelegationRun,
+    DelegationState, GateDecision, RequestShape, RouteReason, TaskState, TeamConfigFile,
+    TeamTemplate, TeamWorker, WorkerState, BOT_AVATAR_IDS,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -32,18 +33,6 @@ pub struct StartRunParams {
     /// What `decide_team_gate` said about a chat message; `None` = the owner asked for the
     /// team.
     pub gate: Option<GateDecision>,
-}
-
-/// What one `advance_team_run` step did.
-#[allow(dead_code)] // Constructed and matched by the coordinator, which is not wired up yet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AdvanceOutcome {
-    /// Nothing to do until a task finishes or the owner acts.
-    Idle,
-    /// The run moved; another step may be possible right away.
-    Advanced,
-    /// The run is in a terminal state.
-    Finished,
 }
 
 impl BotOrchestrator {
@@ -71,9 +60,12 @@ impl BotOrchestrator {
         expected_updated_at: Option<&str>,
     ) -> Result<(TeamConfigFile, Vec<String>), BotsError> {
         self.checked_team_config(&cfg)?;
-        Ok(self
+        let saved = self
             .home
-            .save_team_config_and_clean(&cfg, expected_updated_at)?)
+            .save_team_config_and_clean(&cfg, expected_updated_at)?;
+        // Open runs follow today's settings where they are stricter.
+        self.wake_team();
+        Ok(saved)
     }
 
     /// The settings as they would be saved, or why they cannot be.
@@ -177,7 +169,7 @@ impl BotOrchestrator {
                 ))));
             }
         }
-        Ok(db.create_delegation(NewDelegationInput {
+        let run = db.create_delegation(NewDelegationInput {
             host_slug: host.slug,
             session_id: p.session_id,
             origin: p.origin,
@@ -186,7 +178,9 @@ impl BotOrchestrator {
             config,
             mock_replies: p.mock_replies,
             gate: p.gate,
-        })?)
+        })?;
+        self.wake_team();
+        Ok(run)
     }
 
     /// Let a run that waits for approval continue.
@@ -201,6 +195,7 @@ impl BotOrchestrator {
         )?;
         let run = self.show_team_run(id)?;
         if approved {
+            self.wake_team();
             Ok(run)
         } else {
             Err(BotsError::Store(StoreError::Conflict(format!(
@@ -210,13 +205,23 @@ impl BotOrchestrator {
         }
     }
 
-    /// Cancel a run and every task it still has queued, parked or running.
+    /// Cancel a run and every task it still has queued, parked or running. A coding bot that
+    /// is stopped in the middle of its work may leave changed files, and the run says so.
     pub fn cancel_team_run(
         &self,
         id: &str,
         reason: Option<&str>,
     ) -> Result<DelegationRun, BotsError> {
-        Ok(self.home.open_db()?.cancel_delegation(id, reason)?)
+        let db = self.home.open_db()?;
+        let coding = db.list_delegation_tasks(id)?.iter().any(|t| {
+            t.state == TaskState::Running
+                && t.execution_options.role == Some(AgentRole::Coding)
+                && !t.execution_options.dry_run
+        });
+        let noted = coding.then(|| cancelled_with_changes(reason));
+        let run = db.cancel_delegation(id, noted.as_deref().or(reason))?;
+        self.wake_team();
+        Ok(run)
     }
 
     pub fn show_team_run(&self, id: &str) -> Result<DelegationRun, BotsError> {
@@ -261,17 +266,6 @@ impl BotOrchestrator {
         Ok(self
             .home
             .update_team_config(|cfg| Ok(add_to_team(cfg, &templates)))?)
-    }
-
-    /// Move a run one step forward. Called by the coordinator, which holds the run's lease.
-    /// Placeholder until the delegation engine lands: it leaves the run untouched.
-    #[allow(dead_code)] // The coordinator is not wired up yet.
-    pub(crate) fn advance_team_run(
-        &self,
-        _id: &str,
-        _executor_dry_run: bool,
-    ) -> Result<AdvanceOutcome, BotsError> {
-        Ok(AdvanceOutcome::Idle)
     }
 
     pub(crate) fn find_bot(&self, slug: &str) -> Result<Option<BotConfig>, BotsError> {
@@ -376,8 +370,7 @@ pub(crate) mod tests {
         random_hex, BotHome, DelegatedTaskLink, NewDelegationItem, NewTaskInput, StateDb,
     };
     use jeo_bot_types::{
-        AgentRole, TaskExecutionOptions, TaskRecord, TaskState, TeamApproval, ThinkingLevel,
-        MAX_TEAM_WORKERS,
+        TaskExecutionOptions, TaskRecord, TeamApproval, ThinkingLevel, MAX_TEAM_WORKERS,
     };
     use std::fs;
 
@@ -662,10 +655,6 @@ pub(crate) mod tests {
         assert_eq!(t.orch.show_team_run(&run.id).unwrap(), run);
         assert_eq!(t.orch.list_team_runs(5).unwrap(), [run.clone()]);
         assert!(t.db().list_tasks(None, None, 10).unwrap().is_empty());
-        assert_eq!(
-            t.orch.advance_team_run(&run.id, true).unwrap(),
-            AdvanceOutcome::Idle
-        );
         assert!(matches!(
             t.orch.show_team_run("run-missing"),
             Err(BotsError::Store(StoreError::DelegationNotFound(_)))

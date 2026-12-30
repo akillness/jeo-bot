@@ -1,16 +1,15 @@
 //! Routing side of the hosted team: the gate that decides how a chat message is handled, the
 //! route preview, the owner's answers and corrections, and the routing report.
-//!
-//! The signatures are final. Bodies marked "Coordinator track" do the simplest correct thing
-//! until that part lands.
 
 use crate::team_router::JevUse;
-use crate::{BotOrchestrator, BotsError, SubmitTaskOptions, TaskExecutor};
-use jeo_bot_agent::worker_router::{is_calibrated_tier, JEV_NONE};
+use crate::team_text::ChatNotice;
+use crate::{BotOrchestrator, BotsError, StartRunParams, SubmitTaskOptions, TaskExecutor};
+use jeo_bot_agent::worker_router::{is_calibrated_tier, FLAG_REROUTED, JEV_NONE};
+use jeo_bot_ai::ProviderKind;
 use jeo_bot_types::{
-    DelegationOrigin, DelegationRun, GateDecision, ItemAction, JevRuntimeMode, RequestShape,
-    TaskRecord, TeamConfigFile, TeamJevStatus, TeamRoutePreview, TeamRouteReport, HOST_TARGET,
-    MAX_OPEN_TEAM_RUNS, MAX_TEAM_REQUEST_CHARS,
+    AgentRole, DelegationOrigin, DelegationRun, ExecutionMode, GateDecision, ItemAction,
+    JevRuntimeMode, RequestShape, TaskRecord, TeamConfigFile, TeamJevStatus, TeamRoutePreview,
+    TeamRouteReport, HOST_TARGET, MAX_OPEN_TEAM_RUNS, MAX_TEAM_REQUEST_CHARS,
 };
 
 /// Days of the JEV log the report covers.
@@ -48,6 +47,14 @@ pub enum ChatOutcome {
     Run(DelegationRun),
 }
 
+/// What the team said to a chat message.
+#[derive(Debug, Clone)]
+pub enum TeamTry {
+    Started(DelegationRun),
+    /// The bot answers itself as usual, with this line for the owner.
+    HostAnswers(Option<String>),
+}
+
 impl BotOrchestrator {
     /// Decide whether the host answers a chat message itself, passes it to one worker or
     /// plans team work. Creates nothing. It may wait up to 300 ms for JEV, and without an
@@ -57,11 +64,17 @@ impl BotOrchestrator {
         text: &str,
         _session_id: Option<&str>,
     ) -> Result<GateDecision, BotsError> {
+        self.team_gate(text, false)
+    }
+
+    /// Dry runs need no login and never ask JEV.
+    fn team_gate(&self, text: &str, dry_run: bool) -> Result<GateDecision, BotsError> {
         let text = checked_request(text)?;
-        let view = self.team_view(self.team_config()?, false)?;
+        let view = self.team_view(self.team_config()?, dry_run)?;
         let open = self.home.open_db()?.list_active_delegation_ids()?.len();
         if open < MAX_OPEN_TEAM_RUNS {
-            return Ok(self.run_team_gate(&view, text, JevUse::Live)?.decision);
+            let jev_use = if dry_run { JevUse::Never } else { JevUse::Live };
+            return Ok(self.run_team_gate(&view, text, jev_use)?.decision);
         }
         // No room for another run: the host answers, and the owner gets a notice if the team
         // would have been asked.
@@ -106,14 +119,100 @@ impl BotOrchestrator {
         executor: Option<&TaskExecutor>,
         chat: ChatSubmission,
     ) -> Result<ChatOutcome, BotsError> {
-        // Coordinator track: when the chat may be delegated (see `auto_parent` and design
-        // 3.2), ask `decide_team_gate` and start a run for `single` and `team`. Until then
-        // every message takes the normal chat path.
+        let notice = match self.offer_to_team(executor, &chat) {
+            TeamTry::Started(run) => return Ok(ChatOutcome::Run(run)),
+            TeamTry::HostAnswers(notice) => notice,
+        };
         let task = match executor {
             Some(exec) => exec.submit_task(&chat.bot_slug, &chat.prompt, chat.opts),
             None => self.submit_task_headless(&chat.bot_slug, &chat.prompt, chat.opts),
         }?;
-        Ok(ChatOutcome::Task { task, notice: None })
+        Ok(ChatOutcome::Task { task, notice })
+    }
+
+    /// Start a run for a chat message if it is one for the team. Trouble with the team never
+    /// costs the owner an answer: the host gives one, and a line says what happened.
+    pub fn offer_to_team(&self, executor: Option<&TaskExecutor>, chat: &ChatSubmission) -> TeamTry {
+        self.try_team(executor, chat).unwrap_or_else(|e| {
+            let notice = ChatNotice {
+                request: &chat.prompt,
+                host: &chat.bot_slug,
+            };
+            TeamTry::HostAnswers(Some(notice.team_cannot(&e.to_string())))
+        })
+    }
+
+    /// The rules of design 3.2.
+    fn try_team(
+        &self,
+        executor: Option<&TaskExecutor>,
+        chat: &ChatSubmission,
+    ) -> Result<TeamTry, BotsError> {
+        let alone = Ok(TeamTry::HostAnswers(None));
+        let text = chat.prompt.trim();
+        // Broken team settings only matter to the team's own chat, but which bot that is
+        // cannot be told then, so such a message goes to its bot without a word.
+        let Ok(cfg) = self.team_config() else {
+            return alone;
+        };
+        let team_chat = cfg.enabled && cfg.auto_delegate && cfg.is_host(&chat.bot_slug);
+        if text.is_empty() || !team_chat || !self.is_plain_chat(chat)? {
+            return alone;
+        }
+        let dry_run = chat.opts.ask.dry_run || executor.is_some_and(TaskExecutor::is_dry_run);
+        let gate = self.team_gate(text, dry_run)?;
+        let notice = ChatNotice {
+            request: text,
+            host: &chat.bot_slug,
+        };
+        if gate.shape == RequestShape::Direct {
+            let out = gate
+                .route
+                .as_ref()
+                .filter(|r| gate.source == "mention" && r.flags.iter().any(|f| f == FLAG_REROUTED));
+            return Ok(TeamTry::HostAnswers(match out {
+                Some(route) => Some(notice.mentioned_bot_is_out(&route.detail)),
+                None if gate.source == "limit" => {
+                    let waiting = self.home.open_db()?.list_delegations_waiting_for_owner()?;
+                    Some(notice.too_many_runs(&waiting))
+                }
+                None => None,
+            }));
+        }
+        let session = chat.opts.session_id.as_deref().map(str::trim);
+        self.start_team_run(StartRunParams {
+            request: text.to_string(),
+            session_id: session.filter(|s| !s.is_empty()).map(str::to_string),
+            origin: chat.origin,
+            dry_run,
+            mock_replies: chat.opts.ask.mock_replies.clone(),
+            gate: Some(gate),
+        })
+        .map(TeamTry::Started)
+    }
+
+    /// The owner chose nothing special for this message: no model, account, agent, workspace
+    /// or role, no confirmation and no task to follow up on.
+    fn is_plain_chat(&self, chat: &ChatSubmission) -> Result<bool, BotsError> {
+        let opts = &chat.opts;
+        let ask = &opts.ask;
+        let bot = self.home.load_bot(&chat.bot_slug)?;
+        let router_mode = matches!(
+            opts.mode,
+            None | Some(ExecutionMode::Auto | ExecutionMode::Router { .. })
+        );
+        let router_provider = matches!(ask.provider, None | Some(ProviderKind::Router));
+        Ok(
+            ask.role.unwrap_or(bot.role.unwrap_or_default()) == AgentRole::Chat
+                && router_mode
+                && router_provider
+                && ask.agent.is_none()
+                && ask.model.is_none()
+                && ask.managed_account.is_none()
+                && ask.workspace_override.is_none()
+                && !opts.require_confirm
+                && (chat.auto_parent || opts.parent_task_id.is_none()),
+        )
     }
 
     /// Answer the question an item of a run asks the owner. Fails with `Conflict` when the
@@ -128,6 +227,7 @@ impl BotOrchestrator {
         self.home
             .open_db()?
             .resolve_item_question(item_id, action)?;
+        self.wake_team();
         self.show_team_run(run_id)
     }
 

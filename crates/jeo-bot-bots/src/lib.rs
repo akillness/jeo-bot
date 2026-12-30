@@ -4,6 +4,7 @@ pub mod agent_auth;
 pub use agent_auth::*;
 pub mod channels;
 pub use channels::*;
+mod chat_history;
 pub mod evolve;
 pub use evolve::*;
 pub mod orchestrate;
@@ -18,14 +19,19 @@ pub use router::*;
 mod slack_threads;
 pub mod tasks;
 pub use tasks::*;
+mod team_coordinator;
+mod team_items;
 pub mod team_jev;
 pub use team_jev::*;
 pub mod team_router;
 pub use team_router::*;
 pub mod team_routing;
 pub use team_routing::*;
+mod team_run;
+mod team_text;
 
 use chrono::{DateTime, TimeZone, Utc};
+use jeo_bot_agent::hooks::SkillOutcomeHook;
 pub use jeo_bot_agent::{
     assemble_secretary_prompt_with_budget, assemble_secretary_prompt_with_kg,
     assemble_secretary_prompt_with_kg_and_blocked_skills, estimate_tokens, AgentError,
@@ -232,6 +238,10 @@ pub struct AskOptions {
     /// Set by the task executor: the run already belongs to a task, so a needed
     /// confirmation parks that task instead of creating another one.
     pub inside_task: bool,
+    /// Keep the answer out of the bot's long-term memory: no episode and no transcript. The
+    /// bot still reads its memory, and its skill statistics and the audit log go on. Set by
+    /// the task executor for team work, whose answers may quote web pages or other bots.
+    pub skip_memory_write: bool,
     pub skills_dirs: Vec<PathBuf>,
     pub fail_on_unconfigured_provider: bool,
     pub router_profile: Option<RouterProfile>,
@@ -253,6 +263,16 @@ impl AskOptions {
     fn call_timeout_secs(&self) -> Option<u64> {
         self.timeout_secs.or(self.ask_timeout_secs)
     }
+}
+
+/// What happens after a turn; see `AskOptions::skip_memory_write`.
+fn post_turn_hooks(skip_memory_write: bool) -> HookPipeline {
+    if !skip_memory_write {
+        return HookPipeline::with_defaults();
+    }
+    let mut pipe = HookPipeline::new();
+    pipe.register(Box::new(SkillOutcomeHook));
+    pipe
 }
 
 /// Earlier turns followed by the new prompt, or `None` for a one-shot request.
@@ -1146,6 +1166,7 @@ impl BotOrchestrator {
                     history: opts.history.clone(),
                     origin: opts.origin,
                     inside_task: opts.inside_task,
+                    skip_memory_write: opts.skip_memory_write,
                 },
             )?;
             let provider_kind = ProviderKind::from_cli_agent(res.plan.agent);
@@ -1427,7 +1448,7 @@ impl BotOrchestrator {
                     None => {
                         if let Some(ref kg) = kg_db_opt {
                             let err_s = first_err.to_string();
-                            let pipe = HookPipeline::with_defaults();
+                            let pipe = post_turn_hooks(opts.skip_memory_write);
                             pipe.run(
                                 kg,
                                 &TurnHookEvent {
@@ -1452,7 +1473,7 @@ impl BotOrchestrator {
             }
         };
         if let Some(ref kg) = kg_db_opt {
-            let pipe = HookPipeline::with_defaults();
+            let pipe = post_turn_hooks(opts.skip_memory_write);
             pipe.run(
                 kg,
                 &TurnHookEvent {
@@ -1469,14 +1490,16 @@ impl BotOrchestrator {
                     tokens_saved: assembled.stats.estimated_tokens_saved as u32,
                 },
             );
-            let _ = kg.ingest_episode(
-                &bot.slug,
-                "turn",
-                jeo_bot_policy::ProvenanceTier::ModelInferred,
-                "ask",
-                "",
-                &resp.text,
-            );
+            if !opts.skip_memory_write {
+                let _ = kg.ingest_episode(
+                    &bot.slug,
+                    "turn",
+                    jeo_bot_policy::ProvenanceTier::ModelInferred,
+                    "ask",
+                    "",
+                    &resp.text,
+                );
+            }
         }
         if let Some(ref tx) = opts.progress_tx {
             let _ = tx.send(jeo_bot_types::TaskProgressSignal::Stage {

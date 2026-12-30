@@ -146,6 +146,8 @@ pub struct CodingRunContext {
     /// The run already belongs to a task. A needed confirmation is only reported, and the
     /// caller parks its task, instead of creating a second one.
     pub inside_task: bool,
+    /// See `AskOptions::skip_memory_write`.
+    pub skip_memory_write: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2011,7 +2013,7 @@ impl BotOrchestrator {
                             idx > 0,
                         );
                     }
-                    if let Some(ref b) = bot {
+                    if let Some(b) = bot.as_ref().filter(|_| !ctx.skip_memory_write) {
                         if let Ok(kg) = self.open_kg() {
                             let _ = kg.ingest_episode(
                                 &b.slug,
