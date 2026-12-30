@@ -108,6 +108,7 @@
       botResume: "Resume",
       botRemove: "Remove",
       botConfirmRemove: "Delete it and its memory",
+      botRemoveHost: "This bot is the host of the team. Deleting it turns the team off and also deletes the team runs it led, with their answers.",
       botPaused: "paused",
       botCore: "core",
       botRecall: "recall",
@@ -703,6 +704,7 @@
       botResume: "재개",
       botRemove: "제거",
       botConfirmRemove: "봇과 기억 모두 삭제",
+      botRemoveHost: "이 봇은 팀의 대표 봇입니다. 삭제하면 팀이 꺼지고, 이 봇이 이끈 팀의 실행 기록과 답변도 함께 삭제됩니다.",
       botPaused: "일시정지",
       botCore: "핵심",
       botRecall: "회상",
@@ -4678,6 +4680,12 @@
         };
       })(b.slug, rmKey, confirming));
       acts.appendChild(rmBtn);
+      if (confirming && teamUi.live && teamUi.live.host_slug === b.slug) {
+        const warning = el("div", "alert-banner is-warn", t("botRemoveHost"));
+        warning.id = "bot-remove-host";
+        rmBtn.setAttribute("aria-describedby", warning.id);
+        card.appendChild(warning);
+      }
       card.appendChild(acts);
       dom.fleetBotsGrid.appendChild(card);
     }

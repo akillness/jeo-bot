@@ -836,6 +836,28 @@ test("trying a request says which bot would fit but is resting", () => {
   assert.match(why({ source: "one_job", shape: "direct", route: { source: "skills", detail: "", candidates: [] } }), /one job/i);
 });
 
+test("removing the host of the team says what goes with it", () => {
+  const dom = { fleetBotsGrid: new FakeNode("div") };
+  const state = { bots: [{ slug: "jeo" }, { slug: "nubi" }], pendingConfirmKey: "", dirty: {} };
+  const teamUi = { live: { enabled: true, host_slug: "jeo" } };
+  const { page, texts } = pageParts([...BASICS, "renderFleetBots", "truncate"], {
+    dom, state, teamUi, isCardHeld: () => false, captureActionFocus: () => () => {}
+  });
+  const warned = () => dom.fleetBotsGrid.textContent.includes(texts.botRemoveHost);
+  const button = (slug) => dom.fleetBotsGrid.action(`bot-remove:${slug}`);
+  page.renderFleetBots();
+  assert.equal(warned(), false);
+  button("nubi").click();
+  assert.equal(warned(), false, "any other bot goes alone");
+  button("jeo").click();
+  assert.equal(warned(), true);
+  const id = button("jeo").getAttribute("aria-describedby");
+  assert.equal(dom.fleetBotsGrid.all((n) => n.id === id)[0].textContent, texts.botRemoveHost);
+  teamUi.live = null;
+  page.renderFleetBots();
+  assert.equal(warned(), false);
+});
+
 test("the editor of a bot shows a starter text in the language of the page", async () => {
   const bot = { name: "Nubi", description: "Researches things. 자료를 찾습니다." };
   for (const [lang, half] of [["en", "Researches things."], ["ko", "자료를 찾습니다."]]) {
