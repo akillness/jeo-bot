@@ -71,6 +71,9 @@ const EVOLVE_HASH_FIELDS: &[&str] = &[
 
 const UI_INDEX_HTML: &str = include_str!("../assets/index.html");
 const UI_APP_CSS: &str = include_str!("../assets/app.css");
+const UI_I18N_JS: &str = include_str!("../assets/i18n.js");
+const UI_COMPONENTS_JS: &str = include_str!("../assets/components.js");
+const UI_VIEWS_JS: &str = include_str!("../assets/views.js");
 const UI_APP_JS: &str = include_str!("../assets/app.js");
 
 const FORBIDDEN_QUERY_TOKEN_KEYS: &[&str] = &[
@@ -173,6 +176,30 @@ impl UiSessionStore {
         self.sessions
             .retain(|(sid, _, _)| !constant_time_eq(cand_bytes, sid.as_bytes()));
     }
+
+    fn revoke_all(&mut self) -> usize {
+        let now = Instant::now();
+        self.prune_expired(now);
+        let n = self.sessions.len();
+        self.sessions.clear();
+        n
+    }
+
+    fn summaries(&mut self) -> Vec<Value> {
+        let now = Instant::now();
+        self.prune_expired(now);
+        self.sessions
+            .iter()
+            .map(|(sid, _, expires_at)| {
+                let prefix = sid.chars().take(8).collect::<String>();
+                let ttl_secs = expires_at.saturating_duration_since(now).as_secs();
+                json!({
+                    "id_prefix": format!("{prefix}…"),
+                    "remaining_ttl_secs": ttl_secs,
+                })
+            })
+            .collect()
+    }
 }
 
 enum UiAuthKind {
@@ -195,6 +222,12 @@ pub(crate) struct UiServerState {
     pub(crate) workers_version: AtomicU64,
     pub(crate) automations_version: AtomicU64,
     pub(crate) mail_version: AtomicU64,
+    pub(crate) approvals_version: AtomicU64,
+    pub(crate) connectors_version: AtomicU64,
+    pub(crate) webhooks_version: AtomicU64,
+    pub(crate) suggestions_version: AtomicU64,
+    pub(crate) memory_version: AtomicU64,
+    pub(crate) rooms_version: AtomicU64,
     pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) active_token_scrub: Option<String>,
     pub(crate) agent_bins: AgentBinaryOverrides,
@@ -245,6 +278,12 @@ impl UiServerState {
             workers_version: AtomicU64::new(0),
             automations_version: AtomicU64::new(0),
             mail_version: AtomicU64::new(0),
+            approvals_version: AtomicU64::new(0),
+            connectors_version: AtomicU64::new(0),
+            webhooks_version: AtomicU64::new(0),
+            suggestions_version: AtomicU64::new(0),
+            memory_version: AtomicU64::new(0),
+            rooms_version: AtomicU64::new(0),
             shutdown,
             active_token_scrub,
             agent_bins,
@@ -263,6 +302,16 @@ impl UiServerState {
         }
     }
 
+    pub(crate) fn revoke_all_sessions(&self) -> usize {
+        let mut store = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        store.revoke_all()
+    }
+
+    pub(crate) fn session_summaries(&self) -> Vec<Value> {
+        let mut store = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        store.summaries()
+    }
+
     fn is_sse_auth_still_valid(&self, auth: &UiAuthKind) -> bool {
         match auth {
             UiAuthKind::Bearer => true,
@@ -277,7 +326,14 @@ impl UiServerState {
 pub fn is_ui_route(path: &str) -> bool {
     matches!(
         path,
-        "/" | "/index.html" | "/favicon.ico" | "/assets/app.css" | "/assets/app.js" | "/api/ui"
+        "/" | "/index.html"
+            | "/favicon.ico"
+            | "/assets/app.css"
+            | "/assets/i18n.js"
+            | "/assets/components.js"
+            | "/assets/views.js"
+            | "/assets/app.js"
+            | "/api/ui"
     ) || path.starts_with("/api/ui/")
         || crate::wave1_api::is_wave1_v1_route(path)
         || crate::wave3_api::is_wave3_route(path)
@@ -2019,6 +2075,7 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
     server_token: &str,
     limiters: &RateLimiters,
     runtime: &RuntimeIngressConfig,
+    active_proxy: &Arc<Mutex<usize>>,
     active_sse: &Arc<Mutex<usize>>,
     conn_guard: &mut ActiveConnGuard,
     ui_state: &Arc<UiServerState>,
@@ -2097,6 +2154,30 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
                 "OK",
                 "text/css; charset=utf-8",
                 UI_APP_CSS.as_bytes(),
+                &[],
+            ),
+            ("GET", "/assets/i18n.js") => write_ui_bytes(
+                stream,
+                200,
+                "OK",
+                "application/javascript; charset=utf-8",
+                UI_I18N_JS.as_bytes(),
+                &[],
+            ),
+            ("GET", "/assets/components.js") => write_ui_bytes(
+                stream,
+                200,
+                "OK",
+                "application/javascript; charset=utf-8",
+                UI_COMPONENTS_JS.as_bytes(),
+                &[],
+            ),
+            ("GET", "/assets/views.js") => write_ui_bytes(
+                stream,
+                200,
+                "OK",
+                "application/javascript; charset=utf-8",
+                UI_VIEWS_JS.as_bytes(),
                 &[],
             ),
             ("GET", "/assets/app.js") => write_ui_bytes(
@@ -2342,6 +2423,17 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             &body,
             ui_state.dry_run,
         );
+        if status < 400 && method == "POST" {
+            if path.contains("/connectors/") {
+                ui_state.connectors_version.fetch_add(1, Ordering::SeqCst);
+            } else if path.contains("/webhooks/") {
+                ui_state.webhooks_version.fetch_add(1, Ordering::SeqCst);
+            } else if path.contains("/suggestions/") || path.contains("/look-around/") {
+                ui_state.suggestions_version.fetch_add(1, Ordering::SeqCst);
+            } else if path.contains("/memory/") {
+                ui_state.memory_version.fetch_add(1, Ordering::SeqCst);
+            }
+        }
         // H4: Authenticated owner-only one-time webhook secret reveal returns unredacted
         // secret with strict `Cache-Control: no-store` (never touches daemon bearer token).
         if crate::wave4_api::is_webhook_reveal_route(path) {
@@ -2356,19 +2448,40 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         return write_ui_json_scrub(stream, status, reason, &payload, &[], Some(server_token));
     }
     if crate::wave45_api::is_wave45_route(path) {
-        let (status, reason, payload) =
-            crate::wave45_api::handle_wave45_request(home, method, path, &query_params, &body);
+        let proxy_conns = *active_proxy.lock().unwrap_or_else(|e| e.into_inner());
+        let sse_conns = *active_sse.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ctx = crate::wave45_api::Wave45RuntimeCtx {
+            ui_state: Some(ui_state),
+            active_proxy_conns: proxy_conns,
+            active_sse_conns: sse_conns,
+            dry_run: ui_state.dry_run,
+            clear_cookie: false,
+        };
+        let (status, reason, payload) = crate::wave45_api::handle_wave45_request(
+            home,
+            method,
+            path,
+            &query_params,
+            &body,
+            &mut ctx,
+        );
+        let clear_cookie_hdr =
+            format!("{UI_SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+        let mut extra_hdrs: Vec<(&str, &str)> = Vec::new();
         if crate::wave45_api::is_wave45_no_store_route(path) {
-            return write_ui_json_scrub(
-                stream,
-                status,
-                reason,
-                &payload,
-                &[("Cache-Control", "no-store")],
-                Some(server_token),
-            );
+            extra_hdrs.push(("Cache-Control", "no-store"));
         }
-        return write_ui_json_scrub(stream, status, reason, &payload, &[], Some(server_token));
+        if ctx.clear_cookie {
+            extra_hdrs.push(("Set-Cookie", clear_cookie_hdr.as_str()));
+        }
+        return write_ui_json_scrub(
+            stream,
+            status,
+            reason,
+            &payload,
+            &extra_hdrs,
+            Some(server_token),
+        );
     }
 
     // 11b. REST route dispatch
@@ -6649,6 +6762,12 @@ fn handle_ui_sse(
     let mut last_workers_ver = ui_state.workers_version.load(Ordering::SeqCst);
     let mut last_autos_ver = ui_state.automations_version.load(Ordering::SeqCst);
     let mut last_mail_ver = ui_state.mail_version.load(Ordering::SeqCst);
+    let mut last_approvals_ver = ui_state.approvals_version.load(Ordering::SeqCst);
+    let mut last_connectors_ver = ui_state.connectors_version.load(Ordering::SeqCst);
+    let mut last_webhooks_ver = ui_state.webhooks_version.load(Ordering::SeqCst);
+    let mut last_suggestions_ver = ui_state.suggestions_version.load(Ordering::SeqCst);
+    let mut last_memory_ver = ui_state.memory_version.load(Ordering::SeqCst);
+    let mut last_rooms_ver = ui_state.rooms_version.load(Ordering::SeqCst);
     let mut last_w1_wm = home.open_db().ok().map(|db| db.wave1_watermarks());
     let mut last_w1_scan = Instant::now();
     if !ui_state.is_sse_auth_still_valid(&auth) {
@@ -6868,6 +6987,51 @@ fn handle_ui_sse(
                 .is_err()
             {
                 return Ok(());
+            }
+        }
+
+        for (event_name, counter, prev_ref) in [
+            (
+                "approval_updated",
+                &ui_state.approvals_version,
+                &mut last_approvals_ver,
+            ),
+            (
+                "connector_updated",
+                &ui_state.connectors_version,
+                &mut last_connectors_ver,
+            ),
+            (
+                "webhook_event",
+                &ui_state.webhooks_version,
+                &mut last_webhooks_ver,
+            ),
+            (
+                "suggestion_created",
+                &ui_state.suggestions_version,
+                &mut last_suggestions_ver,
+            ),
+            (
+                "memory_updated",
+                &ui_state.memory_version,
+                &mut last_memory_ver,
+            ),
+            ("room_updated", &ui_state.rooms_version, &mut last_rooms_ver),
+        ] {
+            let cur_v = counter.load(Ordering::SeqCst);
+            if cur_v != *prev_ref {
+                *prev_ref = cur_v;
+                if write_ui_sse_frame(
+                    stream,
+                    event_name,
+                    None,
+                    &json!({ "ts": unix_now_secs(), "version": cur_v }),
+                    scrub,
+                )
+                .is_err()
+                {
+                    return Ok(());
+                }
             }
         }
 
@@ -7407,7 +7571,14 @@ mod tests {
         let host = format!("127.0.0.1:{port}");
 
         // Static assets return 200 with strict security headers and no wildcard CORS
-        for asset in ["/", "/assets/app.css", "/assets/app.js"] {
+        for asset in [
+            "/",
+            "/assets/app.css",
+            "/assets/i18n.js",
+            "/assets/components.js",
+            "/assets/views.js",
+            "/assets/app.js",
+        ] {
             let resp = send_http(
                 addr,
                 &format!("GET {asset} HTTP/1.1\r\nHost: {host}\r\n\r\n"),
@@ -7711,13 +7882,16 @@ mod tests {
         let host = format!("127.0.0.1:{}", addr.port());
         let csrf = fetch_csrf_bearer(addr, &token);
 
-        // Static DOM audit: zero unsafe DOM sinks or external CDNs (allow only W3C SVG namespace URI in app.js)
+        // Static DOM audit: zero unsafe DOM sinks or external CDNs across ALL 6 native ESM assets
         for (name, src) in [
             ("index.html", UI_INDEX_HTML),
-            ("app.js", UI_APP_JS),
             ("app.css", UI_APP_CSS),
+            ("i18n.js", UI_I18N_JS),
+            ("components.js", UI_COMPONENTS_JS),
+            ("views.js", UI_VIEWS_JS),
+            ("app.js", UI_APP_JS),
         ] {
-            let checked = if name == "app.js" {
+            let checked = if name == "components.js" {
                 src.replace("http://www.w3.org/2000/svg", "")
             } else {
                 src.to_string()
@@ -7740,14 +7914,15 @@ mod tests {
             "new Function",
             "javascript:",
         ] {
-            assert!(
-                !UI_APP_JS.contains(forbidden),
-                "app.js contains {forbidden}"
-            );
-            assert!(
-                !UI_INDEX_HTML.contains(forbidden),
-                "index.html contains {forbidden}"
-            );
+            for (name, src) in [
+                ("index.html", UI_INDEX_HTML),
+                ("i18n.js", UI_I18N_JS),
+                ("components.js", UI_COMPONENTS_JS),
+                ("views.js", UI_VIEWS_JS),
+                ("app.js", UI_APP_JS),
+            ] {
+                assert!(!src.contains(forbidden), "{name} contains {forbidden}");
+            }
         }
         for inline_evt in ["onerror=", "onclick=", "onload=", "onsubmit=", "onchange="] {
             assert!(!UI_INDEX_HTML.to_ascii_lowercase().contains(inline_evt));
@@ -8397,9 +8572,9 @@ mod tests {
             assert_eq!(v["bot"]["thinking"], expected_bot_th);
         }
 
-        // Static JS audit for M1/M2/M3 invariants
-        assert!(!UI_APP_JS.contains("dom.thinkingSelect.value || \"auto\""));
-        assert!(UI_APP_JS.contains("modeVal !== \"auto\""));
+        // Static JS audit for M1/M2/M3 invariants across ESM modules
+        assert!(!UI_VIEWS_JS.contains("dom.thinkingSelect.value || \"auto\""));
+        assert!(UI_VIEWS_JS.contains("modeVal !== \"auto\""));
         assert!(UI_APP_JS.contains("networkError"));
         assert!(UI_APP_JS.contains("finally {"));
 
@@ -9913,13 +10088,16 @@ mod tests {
 
     #[test]
     fn phase_c_redteam_dom_xss_and_evolve_secret_ansi_bidi_pii_scrub() {
-        // Static DOM audit across updated Phase C assets (allow only W3C SVG namespace URI in app.js)
+        // Static DOM audit across ALL 6 Phase C / Foundry ADE native ESM assets
         for (name, src) in [
             ("index.html", UI_INDEX_HTML),
-            ("app.js", UI_APP_JS),
             ("app.css", UI_APP_CSS),
+            ("i18n.js", UI_I18N_JS),
+            ("components.js", UI_COMPONENTS_JS),
+            ("views.js", UI_VIEWS_JS),
+            ("app.js", UI_APP_JS),
         ] {
-            let checked = if name == "app.js" {
+            let checked = if name == "components.js" {
                 src.replace("http://www.w3.org/2000/svg", "")
             } else {
                 src.to_string()
@@ -9936,33 +10114,38 @@ mod tests {
             "new Function",
             "javascript:",
         ] {
-            assert!(
-                !UI_APP_JS.contains(forbidden),
-                "app.js contains {forbidden}"
-            );
-            assert!(
-                !UI_INDEX_HTML.contains(forbidden),
-                "index.html contains {forbidden}"
-            );
+            for (name, src) in [
+                ("index.html", UI_INDEX_HTML),
+                ("i18n.js", UI_I18N_JS),
+                ("components.js", UI_COMPONENTS_JS),
+                ("views.js", UI_VIEWS_JS),
+                ("app.js", UI_APP_JS),
+            ] {
+                assert!(!src.contains(forbidden), "{name} contains {forbidden}");
+            }
         }
         for evt in ["onerror=", "onclick=", "onload=", "onsubmit=", "onchange="] {
-            assert!(
-                !UI_INDEX_HTML.to_ascii_lowercase().contains(evt),
-                "index.html contains {evt}"
-            );
-            assert!(
-                !UI_APP_JS.to_ascii_lowercase().contains(evt),
-                "app.js contains {evt}"
-            );
+            for (name, src) in [
+                ("index.html", UI_INDEX_HTML),
+                ("i18n.js", UI_I18N_JS),
+                ("components.js", UI_COMPONENTS_JS),
+                ("views.js", UI_VIEWS_JS),
+                ("app.js", UI_APP_JS),
+            ] {
+                assert!(
+                    !src.to_ascii_lowercase().contains(evt),
+                    "{name} contains {evt}"
+                );
+            }
         }
         assert!(UI_APP_JS.contains("X-Jeo-Csrf-Token"));
         assert!(UI_APP_JS.contains("evolve_update"));
-        assert!(UI_APP_JS.contains("d3_stage2_preserved_bps"));
-        assert!(UI_APP_JS.contains("rubric_score_bps"));
+        assert!(UI_VIEWS_JS.contains("d3_stage2_preserved_bps"));
+        assert!(UI_VIEWS_JS.contains("rubric_score_bps"));
         assert!(UI_APP_JS.contains("payload.bot !== state.selectedBot"));
-        assert!(!UI_APP_JS.contains("d3_preserved_bps"));
-        assert!(!UI_APP_JS.contains("rubric_bps"));
-        assert!(!UI_APP_JS.contains("d.task_class"));
+        assert!(!UI_VIEWS_JS.contains("d3_preserved_bps"));
+        assert!(!UI_VIEWS_JS.contains("rubric_bps"));
+        assert!(!UI_VIEWS_JS.contains("d.task_class"));
         assert!(UI_INDEX_HTML.contains("tab-evolve"));
 
         // Evolve JSON scrub preserves 64-hex hashes while redacting secrets, ANSI, C1, BiDi, PII, and active token
@@ -11124,11 +11307,18 @@ esac"#,
         assert!(c2["bot"]["agent"].is_null());
         assert!(c2["bot"]["role"].is_null());
 
-        // 6. Verify static assets include Phase 2 sections without style= or .style.
+        // 6. Verify static assets include Phase 2 sections without style= or .style. across ALL JS modules
         assert!(UI_INDEX_HTML.contains("agents-router-section"));
         assert!(UI_INDEX_HTML.contains("coding-workspace-bar"));
         assert!(!UI_INDEX_HTML.contains("style="));
-        assert!(!UI_APP_JS.contains(".style."));
+        for (name, src) in [
+            ("i18n.js", UI_I18N_JS),
+            ("components.js", UI_COMPONENTS_JS),
+            ("views.js", UI_VIEWS_JS),
+            ("app.js", UI_APP_JS),
+        ] {
+            assert!(!src.contains(".style."), "{name} contains .style.");
+        }
 
         shutdown.store(true, Ordering::SeqCst);
         let _ = handle.join();
@@ -11944,14 +12134,14 @@ exit 0
             }
             set
         };
-        let en_hdr = "    en: {";
-        let ko_hdr = "    ko: {";
-        let en_start = UI_APP_JS.find(en_hdr).unwrap() + en_hdr.len();
-        let ko_pos = UI_APP_JS.find(ko_hdr).unwrap();
+        let en_hdr = "  en: {";
+        let ko_hdr = "  ko: {";
+        let en_start = UI_I18N_JS.find(en_hdr).unwrap() + en_hdr.len();
+        let ko_pos = UI_I18N_JS.find(ko_hdr).unwrap();
         let ko_start = ko_pos + ko_hdr.len();
-        let end_idx = UI_APP_JS[ko_start..].find("\n    }\n  };").unwrap() + ko_start;
-        let en_keys = extract_keys(&UI_APP_JS[en_start..ko_pos]);
-        let ko_keys = extract_keys(&UI_APP_JS[ko_start..end_idx]);
+        let end_idx = UI_I18N_JS[ko_start..].find("\n  }\n};").unwrap() + ko_start;
+        let en_keys = extract_keys(&UI_I18N_JS[en_start..ko_pos]);
+        let ko_keys = extract_keys(&UI_I18N_JS[ko_start..end_idx]);
         assert!(en_keys.contains("providersApiSubhead"));
         assert_eq!(
             en_keys,
@@ -11960,10 +12150,98 @@ exit 0
             en_keys.difference(&ko_keys).collect::<Vec<_>>(),
             ko_keys.difference(&en_keys).collect::<Vec<_>>()
         );
-        let checked_js = UI_APP_JS.replace("http://www.w3.org/2000/svg", "");
-        assert!(!checked_js.contains("http://"));
-        assert!(!checked_js.contains("https://"));
-        assert!(!UI_APP_CSS.contains("http://"));
-        assert!(!UI_APP_CSS.contains("https://"));
+        // Verify zero missing t("...") / t('...') lookups across components.js, views.js, app.js
+        for (name, src) in [
+            ("components.js", UI_COMPONENTS_JS),
+            ("views.js", UI_VIEWS_JS),
+            ("app.js", UI_APP_JS),
+        ] {
+            let mut pos = 0usize;
+            while let Some(rel) = src[pos..].find("t(\"") {
+                let start = pos + rel + 3;
+                if let Some(end_rel) = src[start..].find('"') {
+                    let prev = src.as_bytes().get(pos + rel - 1).copied().unwrap_or(b' ');
+                    if !(prev.is_ascii_alphanumeric() || prev == b'_') {
+                        let key = &src[start..start + end_rel];
+                        assert!(
+                            en_keys.contains(key),
+                            "{name} references missing i18n key '{key}'"
+                        );
+                    }
+                    pos = start + end_rel + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let checked_comp = UI_COMPONENTS_JS.replace("http://www.w3.org/2000/svg", "");
+        assert!(!checked_comp.contains("http://"));
+        assert!(!checked_comp.contains("https://"));
+        for (name, src) in [
+            ("index.html", UI_INDEX_HTML),
+            ("app.css", UI_APP_CSS),
+            ("i18n.js", UI_I18N_JS),
+            ("views.js", UI_VIEWS_JS),
+            ("app.js", UI_APP_JS),
+        ] {
+            assert!(!src.contains("http://"), "{name} contains http://");
+            assert!(!src.contains("https://"), "{name} contains https://");
+        }
+        for sym in [
+            "ico-sentinel",
+            "ico-studio",
+            "ico-orchestrator",
+            "ico-automations",
+            "ico-knowledge",
+            "ico-foundry",
+            "ico-connectors",
+            "ico-governance",
+            "ico-vault",
+            "ico-command",
+            "ico-theme-paper",
+            "ico-theme-foundry",
+            "ico-lang",
+            "ico-help",
+            "ico-rattle",
+            "ico-enforced",
+            "ico-prompt-rule",
+            "ico-taint",
+            "ico-live",
+            "ico-exited",
+            "ico-unverifiable",
+            "ico-worktree",
+            "ico-mail",
+            "ico-session",
+            "ico-fork",
+            "ico-compact",
+            "ico-kebab",
+            "ico-close",
+            "ico-glyph-dot",
+            "ico-glyph-diamond",
+            "ico-glyph-split",
+            "ico-glyph-tri",
+            "ico-glyph-cross",
+            "ico-glyph-hollow",
+        ] {
+            assert!(
+                UI_INDEX_HTML.contains(&format!("id=\"{sym}\"")),
+                "missing SVG symbol {sym}"
+            );
+        }
+        for dlg in [
+            "auth-dialog",
+            "approval-dialog",
+            "vault-dialog",
+            "confirm-dialog",
+            "reveal-dialog",
+            "rattle-dialog",
+            "palette-dialog",
+            "visual-expand-dialog",
+        ] {
+            assert!(
+                UI_INDEX_HTML.contains(&format!("id=\"{dlg}\"")),
+                "missing native dialog {dlg}"
+            );
+        }
     }
 }

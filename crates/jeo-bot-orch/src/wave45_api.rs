@@ -6,18 +6,60 @@
 //! - D5: `GET /api/ui/browser/status`, `GET/POST /api/ui/browser/profiles`, `POST /api/ui/browser/snapshot`
 
 use jeo_bot_bots::{
-    BotOrchestrator, BrowserSnapshotRequest, SpaceCreateRequest, SpaceUpdateRequest,
-    VaultCaptureRequest,
+    AskOptions, BotOrchestrator, BrowserSnapshotRequest, CreateBotParams, EditBotParams,
+    SpaceCreateRequest, SpaceUpdateRequest, VaultCaptureRequest,
 };
-use jeo_bot_store::BotHome;
+use jeo_bot_kg::KgDb;
+use jeo_bot_mcp::server::mcp_server_tool_definitions;
+use jeo_bot_policy::slack_cards::validate_slack_card;
+use jeo_bot_policy::RATTLE_UPSTREAM_COMMIT;
+use jeo_bot_store::{write_private_file, BotHome};
 use jeo_bot_types::{
-    AccessMode, ApprovalDecisionStatus, ApprovalScope, SafetySource, SandboxEgressPolicy,
-    SandboxMode,
+    AccessMode, AgentRole, ApprovalDecisionStatus, ApprovalScope, CliAgentKind, CostTier,
+    OutboxStatus, RouterProfile, RoutingStrategy, SafetySource, SandboxEgressPolicy, SandboxMode,
+    ThinkingLevel,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::atomic::Ordering;
+
+pub(crate) struct Wave45RuntimeCtx<'a> {
+    pub(crate) ui_state: Option<&'a crate::ui::UiServerState>,
+    pub(crate) active_proxy_conns: usize,
+    pub(crate) active_sse_conns: usize,
+    pub(crate) dry_run: bool,
+    pub(crate) clear_cookie: bool,
+}
+
+const BOT_TEMPLATES: &[(&str, &str)] = &[
+    ("secretary", "Executive Secretary"),
+    ("coding-reviewer", "Coding Reviewer"),
+    ("release-ops", "Release Ops"),
+    ("research-analyst", "Research Analyst"),
+    ("triage-assistant", "Triage Assistant"),
+    ("incident-commander", "Incident Commander"),
+    ("security-auditor", "Security Auditor"),
+    ("architecture-critic", "Architecture Critic"),
+    ("docs-librarian", "Docs Librarian"),
+    ("qa-verifier", "QA Verifier"),
+    ("ci-steward", "CI Steward"),
+    ("pr-shepherd", "PR Shepherd"),
+    ("data-analyst", "Data Analyst"),
+    ("product-spec", "Product Specifier"),
+    ("design-reviewer", "Design Reviewer"),
+    ("sql-guardian", "SQL Guardian"),
+    ("rust-specialist", "Rust Specialist"),
+    ("frontend-craft", "Frontend Craft"),
+    ("api-steward", "API Steward"),
+    ("dep-curator", "Dependency Curator"),
+    ("perf-profiler", "Perf Profiler"),
+    ("support-desk", "Support Desk"),
+    ("meeting-scribe", "Meeting Scribe"),
+    ("knowledge-curator", "Knowledge Curator"),
+];
 
 fn strip_prefix_norm(path: &str) -> Option<&str> {
     path.strip_prefix("/v1")
@@ -38,6 +80,14 @@ fn match_goal_sync_slug(rest: &str) -> Option<&str> {
         .filter(|s| !s.is_empty() && !s.contains('/'))
 }
 
+fn match_visual_file_param(rest: &str) -> Option<&str> {
+    let f = rest.strip_prefix("/visuals/")?;
+    if f.is_empty() || f.contains('/') || matches!(f, "render" | "save") {
+        return None;
+    }
+    Some(f)
+}
+
 pub(crate) fn is_wave45_no_store_route(path: &str) -> bool {
     let Some(rest) = strip_prefix_norm(path) else {
         return false;
@@ -54,6 +104,7 @@ pub(crate) fn is_wave45_route(path: &str) -> bool {
     };
     match_space_update_slug(rest).is_some()
         || match_goal_sync_slug(rest).is_some()
+        || match_visual_file_param(rest).is_some()
         || matches!(
             rest,
             "/approvals"
@@ -62,6 +113,7 @@ pub(crate) fn is_wave45_route(path: &str) -> bool {
                 | "/safety/screen"
                 | "/safety/clear-taint"
                 | "/security/posture"
+                | "/security/rattle"
                 | "/credentials/capture"
                 | "/vault/status"
                 | "/vault/revoke"
@@ -73,6 +125,24 @@ pub(crate) fn is_wave45_route(path: &str) -> bool {
                 | "/browser/status"
                 | "/browser/profiles"
                 | "/browser/snapshot"
+                | "/bots/config"
+                | "/rooms"
+                | "/rooms/create"
+                | "/rooms/members"
+                | "/rooms/post"
+                | "/rooms/stop"
+                | "/router/config"
+                | "/proxy/status"
+                | "/mcp/server"
+                | "/connectors/outbox"
+                | "/memory/md"
+                | "/memory/search"
+                | "/home-chats"
+                | "/home-chats/new"
+                | "/kg/search"
+                | "/slack-cards/validate"
+                | "/cloud/status"
+                | "/cloud/logout-all"
         )
 }
 
@@ -95,6 +165,16 @@ pub(crate) fn is_wave45_post_route(path: &str) -> bool {
                 | "/goals"
                 | "/browser/profiles"
                 | "/browser/snapshot"
+                | "/bots/config"
+                | "/rooms/create"
+                | "/rooms/members"
+                | "/rooms/post"
+                | "/rooms/stop"
+                | "/router/config"
+                | "/mcp/server"
+                | "/home-chats/new"
+                | "/slack-cards/validate"
+                | "/cloud/logout-all"
         )
 }
 
@@ -117,15 +197,149 @@ fn s_opt<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+fn rattle_fsms_manifest() -> Value {
+    json!([
+        {
+            "name": "policy_gate",
+            "crate_path": "rattle/crates/policy_gate",
+            "rust_mirror": "crates/jeo-bot-policy/src/policy_gate.rs",
+            "states": 3,
+            "state_names": ["Allow", "RequireConfirm", "Deny"],
+            "invariant": "READONLY_TOOL_COUNT=5, SKILL_TOON_MAX_BYTES=1536, MAX_ROUTER_FALLBACK_HOPS=5, MAX_PROXY_TOOLS=64"
+        },
+        {
+            "name": "room_fsm",
+            "crate_path": "rattle/crates/room_fsm",
+            "rust_mirror": "crates/jeo-bot-policy/src/room_fsm.rs",
+            "states": 7,
+            "state_names": ["Queued", "Running", "Done", "Quiet", "Capped", "CancelledByStop", "DeadMail"],
+            "invariant": "max_hops <= 20, max_turns <= 64, monotonic stopped_through_seq fence"
+        },
+        {
+            "name": "env_filter",
+            "crate_path": "rattle/crates/env_filter",
+            "rust_mirror": "crates/jeo-bot-policy/src/env_filter.rs",
+            "states": 2,
+            "state_names": ["Scrubbed", "Rejected"],
+            "invariant": "Strips LD_*, DYLD_*, credentials, and host secrets before child spawn"
+        },
+        {
+            "name": "scheduler_fsm",
+            "crate_path": "rattle/crates/scheduler_fsm",
+            "rust_mirror": "crates/jeo-bot-policy/src/scheduler_fsm.rs",
+            "states": 5,
+            "state_names": ["Idle", "Due", "Running", "Paused", "Completed"],
+            "invariant": "Auto-pauses at 5 consecutive failures; catchup window 300s; max_concurrent=2"
+        },
+        {
+            "name": "task_fsm",
+            "crate_path": "rattle/crates/task_fsm",
+            "rust_mirror": "crates/jeo-bot-policy/src/task_fsm.rs",
+            "states": 6,
+            "state_names": ["Queued", "Running", "NeedsConfirm", "Done", "Failed", "Cancelled"],
+            "invariant": "36-pair transition matrix parity; MAX_CONCURRENT_TASKS=4, MAX_CONFIRM_OPTIONS=6"
+        },
+        {
+            "name": "items_fsm",
+            "crate_path": "rattle/crates/items_fsm",
+            "rust_mirror": "crates/jeo-bot-policy/src/items_fsm.rs",
+            "states": 6,
+            "state_names": ["Planned", "Working", "Waiting", "NeedsYou", "Done", "Canceled"],
+            "invariant": "36-pair .antt/.rt/.rs parity; 3d Waiting checkback (259200s); close guard"
+        },
+        {
+            "name": "skill_lifecycle_fsm",
+            "crate_path": "rattle/crates/skill_lifecycle_fsm",
+            "rust_mirror": "crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs",
+            "states": 10,
+            "state_names": ["Observed", "Draft", "Linted", "Evaluated", "NeedsConfirm", "Active", "Stale", "Quarantined", "Retired", "Rejected"],
+            "invariant": "MIN_EVAL_RUBRIC_BPS=8000, MAX_CONCURRENT_DRAFTS=8, 14..30d quarantine grace"
+        },
+        {
+            "name": "plugin_lifecycle_fsm",
+            "crate_path": "rattle/crates/plugin_lifecycle_fsm",
+            "rust_mirror": "crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs",
+            "states": 7,
+            "state_names": ["Discovered", "Verified", "Enabled", "Active", "Disabled", "Quarantined", "Revoked"],
+            "invariant": "49-pair .antt/.rt/.rs parity; 15 caps max; 2000ms hook timeout; 6h kill-list TTL"
+        },
+        {
+            "name": "webhook_ledger_fsm",
+            "crate_path": "rattle/crates/webhook_ledger_fsm",
+            "rust_mirror": "crates/jeo-bot-policy/src/webhook_ledger_fsm.rs",
+            "states": 15,
+            "state_names": ["Received", "Queued", "Ignored", "Paused", "Delivered", "Cancelled", "WaitingCapacity", "Started", "Folded", "Refused", "Missed", "Unavailable", "Completed", "Failed", "Unverifiable"],
+            "invariant": "225-pair .antt/.rt/.rs parity; 100 KiB body cap; epoch fence; 200/hr hook, 300/hr acct, 10k/day"
+        }
+    ])
+}
+
+fn str_vec(v: &Value, key: &str) -> Option<Vec<String>> {
+    v.get(key).and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+}
+
+fn mcp_server_cfg_path(home: &BotHome) -> PathBuf {
+    home.root.join("mcp-server.json")
+}
+
+fn load_mcp_server_cfg(home: &BotHome) -> Value {
+    let p = mcp_server_cfg_path(home);
+    if let Ok(raw) = fs::read_to_string(&p) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if v.is_object() {
+                return v;
+            }
+        }
+    }
+    json!({
+        "allow_writes": false,
+        "transport": "stdio",
+        "bind": "127.0.0.1:4790",
+    })
+}
+
 pub(crate) fn handle_wave45_request(
     home: &BotHome,
     method: &str,
     path: &str,
     query: &BTreeMap<String, String>,
     body: &[u8],
+    ctx: &mut Wave45RuntimeCtx<'_>,
 ) -> ApiResp {
     let rest = strip_prefix_norm(path).unwrap_or(path);
     let orch = BotOrchestrator::new(home.clone());
+
+    if let Some(vis_file) = match_visual_file_param(rest) {
+        if method != "GET" {
+            return (
+                405,
+                "Method Not Allowed",
+                json!({ "error": "method_not_allowed" }),
+            );
+        }
+        let Some(bot) = query
+            .get("bot")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return (400, "Bad Request", json!({ "error": "missing_bot" }));
+        };
+        let title = query
+            .get("title")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty());
+        return match orch.render_inline_visual_file(bot, vis_file, title) {
+            Ok(vis) => (200, "OK", json!({ "visual": vis })),
+            Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+        };
+    }
 
     if let Some(slug) = match_space_update_slug(rest) {
         if method != "POST" {
@@ -261,7 +475,12 @@ pub(crate) fn handle_wave45_request(
             };
             let note = s_opt(&v, "note");
             match orch.approval_decide_unified(id, approve, scope, "owner_ui", note) {
-                Ok(rec) => (200, "OK", json!({ "ok": true, "approval": rec })),
+                Ok(rec) => {
+                    if let Some(st) = ctx.ui_state {
+                        st.approvals_version.fetch_add(1, Ordering::SeqCst);
+                    }
+                    (200, "OK", json!({ "ok": true, "approval": rec }))
+                }
                 Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
             }
         }
@@ -274,7 +493,12 @@ pub(crate) fn handle_wave45_request(
                 return (400, "Bad Request", json!({ "error": "missing_id" }));
             };
             match orch.approval_revoke(id, "owner_ui", s_opt(&v, "note")) {
-                Ok(rec) => (200, "OK", json!({ "ok": true, "approval": rec })),
+                Ok(rec) => {
+                    if let Some(st) = ctx.ui_state {
+                        st.approvals_version.fetch_add(1, Ordering::SeqCst);
+                    }
+                    (200, "OK", json!({ "ok": true, "approval": rec }))
+                }
                 Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
             }
         }
@@ -635,6 +859,812 @@ pub(crate) fn handle_wave45_request(
             }
         }
 
+        // ---- Wave 4.5B D1: Bots Config / Create / Import / Pause ----
+        ("GET", "/bots/config") => {
+            let templates: Vec<Value> = BOT_TEMPLATES
+                .iter()
+                .map(|(id, label)| json!({ "id": id, "label": label }))
+                .collect();
+            let slug_opt = query
+                .get("bot")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty());
+            let bot = match slug_opt {
+                Some(slug) => match orch.show_bot(slug) {
+                    Ok(b) => Some(b),
+                    Err(e) => return (404, "Not Found", json!({ "error": e.to_string() })),
+                },
+                None => orch.list_bots().ok().and_then(|v| v.into_iter().next()),
+            };
+            let (soul, memory_preview_lines) = if let Some(ref b) = bot {
+                let s = home.read_soul(&b.slug).unwrap_or_default();
+                let mem = home.read_memory_md_lines(&b.slug).unwrap_or_default();
+                (s, mem.len())
+            } else {
+                (String::new(), 0)
+            };
+            (
+                200,
+                "OK",
+                json!({
+                    "bot": bot,
+                    "soul": soul,
+                    "memory_preview_lines": memory_preview_lines,
+                    "templates": templates,
+                    "bots": orch.list_bots().unwrap_or_default(),
+                }),
+            )
+        }
+        ("POST", "/bots/config") => {
+            let v = match parse_json(body) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            let action = s_opt(&v, "action").unwrap_or("edit");
+            match action {
+                "create" => {
+                    let Some(name) = s_opt(&v, "name") else {
+                        return (400, "Bad Request", json!({ "error": "missing_name" }));
+                    };
+                    let Some(ws) = s_opt(&v, "workspace") else {
+                        return (400, "Bad Request", json!({ "error": "missing_workspace" }));
+                    };
+                    let access_mode = s_opt(&v, "access_mode")
+                        .and_then(|s| AccessMode::from_str(s).ok())
+                        .unwrap_or(AccessMode::Readonly);
+                    let agent = s_opt(&v, "agent").and_then(|s| CliAgentKind::from_str(s).ok());
+                    let role = s_opt(&v, "role").and_then(|s| AgentRole::from_str(s).ok());
+                    let thinking =
+                        s_opt(&v, "thinking").and_then(|s| ThinkingLevel::from_str(s).ok());
+                    match orch.create_bot(CreateBotParams {
+                        name: name.to_string(),
+                        slug: s_opt(&v, "slug").map(str::to_string),
+                        description: s_opt(&v, "description").map(str::to_string),
+                        access_mode,
+                        workspace: PathBuf::from(ws),
+                        model: s_opt(&v, "model").map(str::to_string),
+                        provider: s_opt(&v, "provider").map(str::to_string),
+                        agent,
+                        role,
+                        orca_account: s_opt(&v, "orca_account").map(str::to_string),
+                        managed_account: s_opt(&v, "managed_account").map(str::to_string),
+                        coding_workspace: s_opt(&v, "coding_workspace").map(str::to_string),
+                        thinking,
+                        template_id: s_opt(&v, "template_id").map(str::to_string),
+                        soul: v.get("soul").and_then(Value::as_str).map(str::to_string),
+                        tools_allow: str_vec(&v, "tools_allow"),
+                        skills_allow: str_vec(&v, "skills_allow"),
+                        skills_dirs: str_vec(&v, "skills_dirs"),
+                        allow_mcp_in_readonly: v
+                            .get("allow_mcp_in_readonly")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    }) {
+                        Ok(bot) => {
+                            if let Some(st) = ctx.ui_state {
+                                st.bot_state_version.fetch_add(1, Ordering::SeqCst);
+                            }
+                            (200, "OK", json!({ "ok": true, "bot": bot }))
+                        }
+                        Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+                    }
+                }
+                "import" => {
+                    let source = s_opt(&v, "source").map(PathBuf::from);
+                    let dry =
+                        ctx.dry_run || v.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+                    match orch.import_bots(source.as_deref(), dry) {
+                        Ok(rep) => {
+                            if !dry {
+                                if let Some(st) = ctx.ui_state {
+                                    st.bot_state_version.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                            (200, "OK", json!({ "ok": true, "report": rep }))
+                        }
+                        Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+                    }
+                }
+                "pause" | "resume" => {
+                    let Some(slug) = s_opt(&v, "bot_slug").or_else(|| s_opt(&v, "slug")) else {
+                        return (400, "Bad Request", json!({ "error": "missing_bot_slug" }));
+                    };
+                    match orch.edit_bot(
+                        slug,
+                        EditBotParams {
+                            name: None,
+                            description: None,
+                            access_mode: None,
+                            workspace: None,
+                            model: None,
+                            provider: None,
+                            agent: None,
+                            role: None,
+                            orca_account: None,
+                            managed_account: None,
+                            coding_workspace: None,
+                            thinking: None,
+                            paused: Some(action == "pause"),
+                            allow_mcp_in_readonly: None,
+                            tools_allow: None,
+                            skills_allow: None,
+                            skills_dirs: None,
+                            clear_provider: false,
+                            clear_agent: false,
+                            clear_role: false,
+                            clear_model: false,
+                            clear_managed_account: false,
+                        },
+                    ) {
+                        Ok(bot) => {
+                            if let Some(st) = ctx.ui_state {
+                                st.bot_state_version.fetch_add(1, Ordering::SeqCst);
+                            }
+                            (200, "OK", json!({ "ok": true, "bot": bot }))
+                        }
+                        Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+                    }
+                }
+                "edit" => {
+                    let Some(slug) = s_opt(&v, "bot_slug").or_else(|| s_opt(&v, "slug")) else {
+                        return (400, "Bad Request", json!({ "error": "missing_bot_slug" }));
+                    };
+                    let access_mode = match s_opt(&v, "access_mode") {
+                        Some(s) => match AccessMode::from_str(s) {
+                            Ok(m) => Some(m),
+                            Err(e) => return (400, "Bad Request", json!({ "error": e })),
+                        },
+                        None => None,
+                    };
+                    let role = match s_opt(&v, "role") {
+                        Some(s) => match AgentRole::from_str(s) {
+                            Ok(r) => Some(r),
+                            Err(e) => return (400, "Bad Request", json!({ "error": e })),
+                        },
+                        None => None,
+                    };
+                    let agent = match s_opt(&v, "agent") {
+                        Some(s) => match CliAgentKind::from_str(s) {
+                            Ok(a) => Some(a),
+                            Err(e) => return (400, "Bad Request", json!({ "error": e })),
+                        },
+                        None => None,
+                    };
+                    let thinking = match v.get("thinking") {
+                        None => None,
+                        Some(Value::Null) => Some(None),
+                        Some(Value::String(s)) if s.trim().is_empty() || s.trim() == "auto" => {
+                            Some(None)
+                        }
+                        Some(Value::String(s)) => match ThinkingLevel::from_str(s.trim()) {
+                            Ok(t) => Some(Some(t)),
+                            Err(e) => return (400, "Bad Request", json!({ "error": e })),
+                        },
+                        Some(_) => {
+                            return (
+                                400,
+                                "Bad Request",
+                                json!({ "error": "invalid_thinking_level" }),
+                            )
+                        }
+                    };
+                    let updated = orch.edit_bot(
+                        slug,
+                        EditBotParams {
+                            name: s_opt(&v, "name").map(str::to_string),
+                            description: v
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            access_mode,
+                            workspace: s_opt(&v, "workspace").map(PathBuf::from),
+                            model: v.get("model").and_then(Value::as_str).map(str::to_string),
+                            provider: s_opt(&v, "provider").map(str::to_string),
+                            agent,
+                            role,
+                            orca_account: s_opt(&v, "orca_account").map(str::to_string),
+                            managed_account: s_opt(&v, "managed_account").map(str::to_string),
+                            coding_workspace: v
+                                .get("coding_workspace")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            thinking,
+                            paused: v.get("paused").and_then(Value::as_bool),
+                            allow_mcp_in_readonly: v
+                                .get("allow_mcp_in_readonly")
+                                .and_then(Value::as_bool),
+                            tools_allow: str_vec(&v, "tools_allow"),
+                            skills_allow: str_vec(&v, "skills_allow"),
+                            skills_dirs: str_vec(&v, "skills_dirs"),
+                            clear_provider: v
+                                .get("clear_provider")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            clear_agent: v
+                                .get("clear_agent")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            clear_role: v
+                                .get("clear_role")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            clear_model: v
+                                .get("clear_model")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            clear_managed_account: v
+                                .get("clear_managed_account")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        },
+                    );
+                    match updated {
+                        Ok(bot) => {
+                            if let Some(soul_text) = v.get("soul").and_then(Value::as_str) {
+                                if let Err(e) = home.write_soul(&bot.slug, soul_text) {
+                                    return (400, "Bad Request", json!({ "error": e.to_string() }));
+                                }
+                            }
+                            if let Some(st) = ctx.ui_state {
+                                st.bot_state_version.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let soul = home.read_soul(&bot.slug).unwrap_or_default();
+                            (200, "OK", json!({ "ok": true, "bot": bot, "soul": soul }))
+                        }
+                        Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+                    }
+                }
+                other => (
+                    400,
+                    "Bad Request",
+                    json!({ "error": format!("unknown bot config action '{other}'") }),
+                ),
+            }
+        }
+
+        // ---- Wave 4.5B D1: Multi-Bot Rooms (`room_fsm`) ----
+        ("GET", "/rooms") => {
+            let rooms = match orch.room_list() {
+                Ok(r) => r,
+                Err(e) => return (400, "Bad Request", json!({ "error": e.to_string() })),
+            };
+            let detail = query
+                .get("room")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .and_then(|rid| orch.room_history(rid, 100).ok())
+                .map(|(room, messages, handoffs)| {
+                    json!({ "room": room, "messages": messages, "handoffs": handoffs })
+                });
+            (200, "OK", json!({ "rooms": rooms, "detail": detail }))
+        }
+        ("POST", "/rooms/create") => {
+            let v = match parse_json(body) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            let Some(name) = s_opt(&v, "name") else {
+                return (400, "Bad Request", json!({ "error": "missing_name" }));
+            };
+            let members = str_vec(&v, "members").unwrap_or_default();
+            let max_hops = v.get("max_hops").and_then(Value::as_u64).unwrap_or(4) as u32;
+            let max_turns = v.get("max_turns").and_then(Value::as_u64).unwrap_or(12) as u32;
+            match orch.room_create(name, &members, max_hops, max_turns) {
+                Ok(room) => {
+                    if let Some(st) = ctx.ui_state {
+                        st.rooms_version.fetch_add(1, Ordering::SeqCst);
+                    }
+                    (200, "OK", json!({ "ok": true, "room": room }))
+                }
+                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            }
+        }
+        ("POST", "/rooms/members") => {
+            let v = match parse_json(body) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            let Some(room_id) = s_opt(&v, "room_id") else {
+                return (400, "Bad Request", json!({ "error": "missing_room_id" }));
+            };
+            let add = str_vec(&v, "add").unwrap_or_default();
+            let remove = str_vec(&v, "remove").unwrap_or_default();
+            let db = match home.open_db() {
+                Ok(d) => d,
+                Err(e) => {
+                    return (
+                        500,
+                        "Internal Server Error",
+                        json!({ "error": e.to_string() }),
+                    )
+                }
+            };
+            match db.update_room_members(room_id, &add, &remove) {
+                Ok(room) => {
+                    if let Some(st) = ctx.ui_state {
+                        st.rooms_version.fetch_add(1, Ordering::SeqCst);
+                    }
+                    (200, "OK", json!({ "ok": true, "room": room }))
+                }
+                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            }
+        }
+        ("POST", "/rooms/post") => {
+            let v = match parse_json(body) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            let Some(room_id) = s_opt(&v, "room_id") else {
+                return (400, "Bad Request", json!({ "error": "missing_room_id" }));
+            };
+            let Some(text) = s_opt(&v, "text") else {
+                return (400, "Bad Request", json!({ "error": "missing_text" }));
+            };
+            let dry = ctx.dry_run || v.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+            let opts = AskOptions {
+                dry_run: dry,
+                ..AskOptions::default()
+            };
+            match orch.room_post(room_id, "owner", text, &opts) {
+                Ok(out) => {
+                    if let Some(st) = ctx.ui_state {
+                        st.rooms_version.fetch_add(1, Ordering::SeqCst);
+                    }
+                    (200, "OK", json!({ "ok": true, "outcome": out }))
+                }
+                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            }
+        }
+        ("POST", "/rooms/stop") => {
+            let v = match parse_json(body) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            let Some(room_id) = s_opt(&v, "room_id") else {
+                return (400, "Bad Request", json!({ "error": "missing_room_id" }));
+            };
+            match orch.room_stop(room_id) {
+                Ok(res) => {
+                    if let Some(st) = ctx.ui_state {
+                        st.rooms_version.fetch_add(1, Ordering::SeqCst);
+                    }
+                    (200, "OK", json!({ "ok": true, "result": res }))
+                }
+                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            }
+        }
+
+        // ---- Wave 4.5B D1: Smart Router, Proxy Status & MCP Server ----
+        ("GET", "/router/config") => {
+            let status = orch.router_status(false, 20, None).ok();
+            let config = home.load_router_config().ok().flatten();
+            (
+                200,
+                "OK",
+                json!({
+                    "configured": config.is_some(),
+                    "config": config,
+                    "status": status,
+                    "thinking_precedence": ["session", "bot.json", "router.json"],
+                    "profiles": RouterProfile::ALL.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+                    "strategies": ["priority", "cost", "local_first", "task_auto"],
+                }),
+            )
+        }
+        ("POST", "/router/config") => {
+            let v = match parse_json(body) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            let action = s_opt(&v, "action").unwrap_or("update_strategy");
+            match action {
+                "update_strategy" => {
+                    let mut cfg = home.load_router_config().ok().flatten().unwrap_or_default();
+                    if let Some(st) = s_opt(&v, "strategy") {
+                        match RoutingStrategy::from_str(st) {
+                            Ok(s) => cfg.strategy = s,
+                            Err(e) => return (400, "Bad Request", json!({ "error": e })),
+                        }
+                    }
+                    if let Some(p) = s_opt(&v, "default_profile") {
+                        match RouterProfile::from_str(p) {
+                            Ok(pr) => cfg.default_profile = pr,
+                            Err(e) => return (400, "Bad Request", json!({ "error": e })),
+                        }
+                    }
+                    if let Some(t) = s_opt(&v, "default_thinking") {
+                        match ThinkingLevel::from_str(t) {
+                            Ok(th) => cfg.default_thinking = th,
+                            Err(e) => return (400, "Bad Request", json!({ "error": e })),
+                        }
+                    }
+                    if let Some(h) = v.get("max_fallback_hops").and_then(Value::as_u64) {
+                        cfg.max_fallback_hops = (h as u32).clamp(1, 5);
+                    }
+                    match home.save_router_config(&cfg) {
+                        Ok(saved) => {
+                            if let Some(st) = ctx.ui_state {
+                                st.bot_state_version.fetch_add(1, Ordering::SeqCst);
+                            }
+                            (200, "OK", json!({ "ok": true, "config": saved }))
+                        }
+                        Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+                    }
+                }
+                "add_route" => {
+                    let Some(provider) = s_opt(&v, "provider") else {
+                        return (400, "Bad Request", json!({ "error": "missing_provider" }));
+                    };
+                    let Some(model) = s_opt(&v, "model") else {
+                        return (400, "Bad Request", json!({ "error": "missing_model" }));
+                    };
+                    let profiles: Vec<RouterProfile> = str_vec(&v, "profiles")
+                        .unwrap_or_else(|| vec!["default".to_string()])
+                        .into_iter()
+                        .filter_map(|s| RouterProfile::from_str(&s).ok())
+                        .collect();
+                    let cost_tier = s_opt(&v, "cost_tier").and_then(|s| CostTier::from_str(s).ok());
+                    match orch.router_add(jeo_bot_bots::AddRouteParams {
+                        provider: provider.to_string(),
+                        model: model.to_string(),
+                        profiles,
+                        priority: v.get("priority").and_then(Value::as_u64).map(|n| n as u32),
+                        cost_tier,
+                        api_key_env: s_opt(&v, "api_key_env").map(str::to_string),
+                        base_url: s_opt(&v, "base_url").map(str::to_string),
+                        max_context_tokens: v
+                            .get("max_context_tokens")
+                            .and_then(Value::as_u64)
+                            .map(|n| n as u32),
+                        cooldown_secs: v.get("cooldown_secs").and_then(Value::as_u64),
+                    }) {
+                        Ok(saved) => {
+                            if let Some(st) = ctx.ui_state {
+                                st.bot_state_version.fetch_add(1, Ordering::SeqCst);
+                            }
+                            (200, "OK", json!({ "ok": true, "config": saved }))
+                        }
+                        Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+                    }
+                }
+                "remove_route" => {
+                    let Some(provider) = s_opt(&v, "provider") else {
+                        return (400, "Bad Request", json!({ "error": "missing_provider" }));
+                    };
+                    let Some(model) = s_opt(&v, "model") else {
+                        return (400, "Bad Request", json!({ "error": "missing_model" }));
+                    };
+                    match orch.router_remove(provider, model) {
+                        Ok(saved) => {
+                            if let Some(st) = ctx.ui_state {
+                                st.bot_state_version.fetch_add(1, Ordering::SeqCst);
+                            }
+                            (200, "OK", json!({ "ok": true, "config": saved }))
+                        }
+                        Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+                    }
+                }
+                "reset_health" => {
+                    let prov = s_opt(&v, "provider");
+                    match orch.router_reset_health(prov) {
+                        Ok(reset) => (200, "OK", json!({ "ok": true, "reset_count": reset })),
+                        Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+                    }
+                }
+                other => (
+                    400,
+                    "Bad Request",
+                    json!({ "error": format!("unknown router action '{other}'") }),
+                ),
+            }
+        }
+        ("GET", "/proxy/status") => (
+            200,
+            "OK",
+            json!({
+                "active_proxy_conns": ctx.active_proxy_conns,
+                "max_proxy_conns": crate::MAX_PROXY_CONNS,
+                "max_request_body_bytes": jeo_bot_policy::MAX_PROXY_REQUEST_BODY_BYTES,
+                "max_multimodal_body_bytes": jeo_bot_policy::MAX_PROXY_MULTIMODAL_BODY_BYTES,
+                "max_tools": jeo_bot_policy::MAX_PROXY_TOOLS,
+                "max_tool_schema_bytes": jeo_bot_policy::MAX_PROXY_TOOL_SCHEMA_BYTES,
+                "max_images_per_request": jeo_bot_policy::MAX_PROXY_IMAGES_PER_REQUEST,
+                "max_image_decoded_bytes": jeo_bot_policy::MAX_PROXY_IMAGE_DECODED_BYTES,
+                "max_messages": jeo_bot_policy::MAX_PROXY_MESSAGES,
+                "bind_addr": ctx.ui_state.map(|s| s.bound_addr.to_string()).unwrap_or_else(|| "127.0.0.1".to_string()),
+                "endpoints": [
+                    { "method": "POST", "path": "/v1/chat/completions", "compat": "OpenAI Chat Completions" },
+                    { "method": "POST", "path": "/v1/messages", "compat": "Anthropic Messages" },
+                    { "method": "GET", "path": "/v1/models", "compat": "Model Discovery" },
+                    { "method": "GET", "path": "/v1/router/status", "compat": "Smart Router Telemetry" }
+                ],
+                "non_vision_422_note": "Text-only CLI backends return HTTP 422 when image blocks are supplied (preventing silent multimodal drop)."
+            }),
+        ),
+        ("GET", "/mcp/server") => {
+            let cfg = load_mcp_server_cfg(home);
+            let tools = mcp_server_tool_definitions();
+            let tool_count = tools.as_array().map_or(0, Vec::len);
+            let allow_writes = cfg
+                .get("allow_writes")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let stdio_snippet = if allow_writes {
+                "jeo-bot mcp serve --allow-writes"
+            } else {
+                "jeo-bot mcp serve"
+            };
+            (
+                200,
+                "OK",
+                json!({
+                    "config": cfg,
+                    "tools": tools,
+                    "tool_count": tool_count,
+                    "redaction_guaranteed": true,
+                    "stdio_snippet": stdio_snippet,
+                }),
+            )
+        }
+        ("POST", "/mcp/server") => {
+            let v = match parse_json(body) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            let mut cfg = load_mcp_server_cfg(home);
+            if let Some(aw) = v.get("allow_writes").and_then(Value::as_bool) {
+                cfg["allow_writes"] = json!(aw);
+            }
+            if let Some(tr) = s_opt(&v, "transport") {
+                if matches!(tr, "stdio" | "http") {
+                    cfg["transport"] = json!(tr);
+                }
+            }
+            let raw = serde_json::to_vec_pretty(&cfg).unwrap_or_default();
+            if let Err(e) = write_private_file(&mcp_server_cfg_path(home), &raw) {
+                return (
+                    500,
+                    "Internal Server Error",
+                    json!({ "error": e.to_string() }),
+                );
+            }
+            if let Ok(db) = home.open_db() {
+                let _ =
+                    db.append_audit_event("mcp_server", "config_update", None, None, cfg.clone());
+            }
+            let tools = mcp_server_tool_definitions();
+            (
+                200,
+                "OK",
+                json!({
+                    "ok": true,
+                    "config": cfg,
+                    "tools": tools,
+                    "tool_count": tools.as_array().map_or(0, Vec::len),
+                }),
+            )
+        }
+
+        // ---- Wave 4.5B D1: Connectors Outbox, Memory, Home Chats, KG, Slack Cards ----
+        ("GET", "/connectors/outbox") => {
+            let status_filter = query
+                .get("status")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| OutboxStatus::from_str(s).ok());
+            match home
+                .open_db()
+                .and_then(|db| db.list_connector_reply_outbox(status_filter, 100))
+            {
+                Ok(items) => (200, "OK", json!({ "outbox": items, "count": items.len() })),
+                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            }
+        }
+        ("GET", "/memory/md") => {
+            let Some(bot) = query
+                .get("bot")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return (400, "Bad Request", json!({ "error": "missing_bot" }));
+            };
+            let content = home.read_memory_md(bot).unwrap_or_default();
+            let stats = orch.memory_stats(bot).ok();
+            let entries = orch.memory_list(Some(bot), 50).unwrap_or_default();
+            (
+                200,
+                "OK",
+                json!({
+                    "bot_slug": bot,
+                    "content": content,
+                    "stats": stats,
+                    "entries": entries,
+                }),
+            )
+        }
+        ("GET", "/memory/search") => {
+            let Some(bot) = query
+                .get("bot")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return (400, "Bad Request", json!({ "error": "missing_bot" }));
+            };
+            let q = query.get("q").map(String::as_str).unwrap_or("");
+            match orch.memory_search(q, Some(bot), 25) {
+                Ok(hits) => (200, "OK", json!({ "bot_slug": bot, "hits": hits })),
+                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            }
+        }
+        ("GET", "/home-chats") => {
+            let bot = query
+                .get("bot")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty());
+            let person = query
+                .get("person")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty());
+            let all = query.get("all").is_some_and(|v| v == "1" || v == "true");
+            match orch.home_chat_list_for_caller(bot, "owner", person, all) {
+                Ok(chats) => (200, "OK", json!({ "chats": chats })),
+                Err(e) => (403, "Forbidden", json!({ "error": e.to_string() })),
+            }
+        }
+        ("POST", "/home-chats/new") => {
+            let v = match parse_json(body) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            let Some(bot) = s_opt(&v, "bot_slug").or_else(|| s_opt(&v, "bot")) else {
+                return (400, "Bad Request", json!({ "error": "missing_bot_slug" }));
+            };
+            if let Some(claimed) = s_opt(&v, "actor") {
+                if !claimed.eq_ignore_ascii_case("owner") {
+                    return (
+                        403,
+                        "Forbidden",
+                        json!({ "error": "actor_impersonation_refused" }),
+                    );
+                }
+            }
+            let person = s_opt(&v, "person").unwrap_or("owner");
+            let title = s_opt(&v, "title");
+            match orch.home_chat_new(bot, person, "owner", title) {
+                Ok(chat) => (200, "OK", json!({ "ok": true, "chat": chat })),
+                Err(e) => (403, "Forbidden", json!({ "error": e.to_string() })),
+            }
+        }
+        ("GET", "/kg/search") => {
+            let bot = query
+                .get("bot")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("secretary");
+            let q = query.get("q").map(String::as_str).unwrap_or("").trim();
+            match KgDb::open(&home.kg_db_path()) {
+                Ok(kg) => {
+                    let stats = kg.stats(Some(bot)).ok();
+                    let turns = if q.is_empty() {
+                        kg.list_recent_episodic_turns(bot, 20).unwrap_or_default()
+                    } else {
+                        kg.search_episodic_turns(bot, q, 20).unwrap_or_default()
+                    };
+                    let code_hits = if q.is_empty() {
+                        Vec::new()
+                    } else {
+                        kg.search_code_chunks(bot, q, None, 12).unwrap_or_default()
+                    };
+                    (
+                        200,
+                        "OK",
+                        json!({
+                            "bot_slug": bot,
+                            "query": q,
+                            "stats": stats,
+                            "turns": turns,
+                            "code_hits": code_hits,
+                        }),
+                    )
+                }
+                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            }
+        }
+        ("POST", "/slack-cards/validate") => {
+            let v = match parse_json(body) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            let card_val = v.get("card").unwrap_or(&v);
+            match validate_slack_card(card_val) {
+                Ok(card) => (
+                    200,
+                    "OK",
+                    json!({ "valid": true, "card": card, "issues": [] }),
+                ),
+                Err(issues) => (
+                    200,
+                    "OK",
+                    json!({ "valid": false, "card": Value::Null, "issues": issues }),
+                ),
+            }
+        }
+
+        // ---- Wave 4.5B D1: Rattle Parity & Wave 5 Cloud Preview ----
+        ("GET", "/security/rattle") => {
+            let mode = query
+                .get("mode")
+                .filter(|s| !s.is_empty())
+                .and_then(|s| SandboxMode::from_str(s).ok());
+            let egress = query
+                .get("egress")
+                .filter(|s| !s.is_empty())
+                .and_then(|s| SandboxEgressPolicy::from_str(s).ok());
+            let posture = orch.security_posture(mode, egress);
+            (
+                200,
+                "OK",
+                json!({
+                    "posture": posture,
+                    "pinned_commit": RATTLE_UPSTREAM_COMMIT,
+                    "rattle_compiler_executed": false,
+                    "rattle_note": "Static parity verified only; formal Rattle/AnTT proof checking requires x86-64 Linux + Bazel (rattleCompilerExecuted: false on macOS arm64).",
+                    "fsms": rattle_fsms_manifest(),
+                }),
+            )
+        }
+        ("GET", "/cloud/status") => {
+            let sessions = ctx
+                .ui_state
+                .map(|s| s.session_summaries())
+                .unwrap_or_default();
+            let (bind_str, is_loopback) = ctx
+                .ui_state
+                .map(|s| (s.bound_addr.to_string(), s.bound_addr.ip().is_loopback()))
+                .unwrap_or_else(|| ("127.0.0.1".to_string(), true));
+            (
+                200,
+                "OK",
+                json!({
+                    "wave5_preview": true,
+                    "phase_5a_self_host": {
+                        "bind_addr": bind_str,
+                        "is_loopback": is_loopback,
+                        "tls_status": "not_configured_loopback_http",
+                        "tailscale_status": "not_configured",
+                        "wal_mode": true,
+                        "litestream_status": "preview_not_configured",
+                        "max_ui_sessions": crate::ui::MAX_UI_SESSIONS,
+                        "active_ui_session_count": sessions.len(),
+                        "active_ui_sessions": sessions,
+                        "max_sse_conns": crate::ui::MAX_SSE_CONNS,
+                        "active_sse_conns": ctx.active_sse_conns,
+                        "max_proxy_conns": crate::MAX_PROXY_CONNS,
+                        "active_proxy_conns": ctx.active_proxy_conns,
+                    },
+                    "phase_5b_relay": {
+                        "available": false,
+                        "status": "preview_planned_wave5",
+                        "note": "jeo-edge outbound WSS relay, X25519 host pubkey fingerprint, and pairing QR land in Wave 5B."
+                    },
+                    "phase_5c_managed_vm": {
+                        "available": false,
+                        "status": "preview_planned_wave5",
+                        "policy_note": "BYOK/API-only in managed MicroVMs; consumer OAuth login prohibited."
+                    }
+                }),
+            )
+        }
+        ("POST", "/cloud/logout-all") => {
+            let revoked_count = ctx.ui_state.map(|s| s.revoke_all_sessions()).unwrap_or(0);
+            ctx.clear_cookie = ctx.ui_state.is_some();
+            (
+                200,
+                "OK",
+                json!({ "ok": true, "revoked_count": revoked_count }),
+            )
+        }
+
         _ => (
             405,
             "Method Not Allowed",
@@ -716,7 +1746,7 @@ mod tests {
             serde_json::from_str(r_auth.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         let csrf = auth_json["csrf_token"].as_str().unwrap().to_string();
 
-        // 3. All 13 write routes enforce 403 without CSRF and 403 from foreign Origin
+        // 3. All 23 Wave 4.5 POST routes enforce 401 unauth, 403 without CSRF, 403 foreign Origin, and 403 foreign Host
         let post_routes = [
             "/api/ui/approvals/decide",
             "/api/ui/approvals/revoke",
@@ -731,8 +1761,29 @@ mod tests {
             "/api/ui/goals/g1/sync",
             "/api/ui/browser/profiles",
             "/api/ui/browser/snapshot",
+            "/api/ui/bots/config",
+            "/api/ui/rooms/create",
+            "/api/ui/rooms/members",
+            "/api/ui/rooms/post",
+            "/api/ui/rooms/stop",
+            "/api/ui/router/config",
+            "/api/ui/mcp/server",
+            "/api/ui/home-chats/new",
+            "/api/ui/slack-cards/validate",
+            "/api/ui/cloud/logout-all",
         ];
         for route in post_routes {
+            let unauth = raw_http(
+                addr,
+                &format!(
+                    "POST {route} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                    addr.port()
+                ),
+            );
+            assert!(
+                unauth.starts_with("HTTP/1.1 401"),
+                "route {route} unauth returned: {unauth}"
+            );
             let no_csrf = raw_http(
                 addr,
                 &format!(
@@ -755,6 +1806,48 @@ mod tests {
                 bad_origin.starts_with("HTTP/1.1 403"),
                 "route {route} with foreign origin returned: {bad_origin}"
             );
+            let bad_host = raw_http(
+                addr,
+                &format!(
+                    "POST {route} HTTP/1.1\r\nHost: evil.example:{}\r\nCookie: {cookie}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                    addr.port()
+                ),
+            );
+            assert!(
+                bad_host.starts_with("HTTP/1.1 403"),
+                "route {route} with foreign host returned: {bad_host}"
+            );
+        }
+
+        // 3b. Verify Wave 4.5B GET endpoints (rattle, proxy, mcp/server, cloud without raw cookie SID)
+        for get_route in [
+            "/api/ui/security/rattle",
+            "/api/ui/proxy/status",
+            "/api/ui/mcp/server",
+            "/api/ui/cloud/status",
+            "/api/ui/router/config",
+            "/api/ui/rooms",
+            "/api/ui/bots/config",
+            "/api/ui/connectors/outbox",
+        ] {
+            let r_get = raw_http(
+                addr,
+                &format!(
+                    "GET {get_route} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n",
+                    addr.port()
+                ),
+            );
+            assert!(
+                r_get.starts_with("HTTP/1.1 200"),
+                "GET {get_route} failed: {r_get}"
+            );
+            let raw_sid = cookie.split('=').nth(1).unwrap_or("");
+            if !raw_sid.is_empty() {
+                assert!(
+                    !r_get.contains(raw_sid),
+                    "GET {get_route} leaked raw session ID!"
+                );
+            }
         }
 
         // 4. Credential capture returns Cache-Control: no-store, opaque handle, and ZERO secret echo

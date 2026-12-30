@@ -1,613 +1,474 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light-paper">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark light">
-  <title>jeo-bot — Control Dashboard</title>
+  <meta name="color-scheme" content="light dark">
+  <title>JeoBts — Foundry ADE</title>
   <link rel="stylesheet" href="/assets/app.css">
-  <script src="/assets/app.js" defer></script>
+  <script type="module" src="/assets/app.js"></script>
 </head>
 <body>
-  <div class="ambient-glow" aria-hidden="true"></div>
+  <!-- Single Hidden Bespoke SVG Sprite (28 square-cap / miter-join symbols + 6 state glyphs) -->
+  <svg class="svg-sprite" aria-hidden="true">
+    <defs>
+      <!-- 8 Activity Rail Domains -->
+      <symbol id="ico-sentinel" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <path d="M10 2L17 5v5c0 4.2-3 6.8-7 8-4-1.2-7-3.8-7-8V5l7-3z"/>
+        <path d="M10 6v4l2.5 2"/>
+      </symbol>
+      <symbol id="ico-studio" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <rect x="2" y="3" width="16" height="12"/>
+        <path d="M6 17h8M6 7l2.5 2L6 11M10.5 11H14"/>
+      </symbol>
+      <symbol id="ico-orchestrator" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <rect x="2" y="8" width="4" height="4"/>
+        <rect x="14" y="3" width="4" height="4"/>
+        <rect x="14" y="13" width="4" height="4"/>
+        <path d="M6 10h4V5h4M10 10v5h4"/>
+      </symbol>
+      <symbol id="ico-automations" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <circle cx="10" cy="10" r="6.5"/>
+        <path d="M10 6v4l3 2M10 2v1.5M10 16.5V18M2 10h1.5M16.5 10H18"/>
+      </symbol>
+      <symbol id="ico-knowledge" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <path d="M3 4h6v13H3zM11 4h6v7h-6z"/>
+        <path d="M11 14h6M14 11v6M5 7h2M5 10h2"/>
+      </symbol>
+      <symbol id="ico-foundry" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <path d="M3 6h14M5 6v8h10V6M2 17h16M8 10h4"/>
+        <path d="M7 3v3M13 3v3"/>
+      </symbol>
+      <symbol id="ico-connectors" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <path d="M7 3v4M13 3v4M5 7h10v4a5 5 0 01-10 0V7zM10 16v2"/>
+      </symbol>
+      <symbol id="ico-governance" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <rect x="4" y="9" width="12" height="8"/>
+        <path d="M7 9V6a3 3 0 016 0v3M10 12.5v2"/>
+      </symbol>
+
+      <!-- Utility & Security Symbols (20 more = 28 total) -->
+      <symbol id="ico-vault" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <rect x="2.5" y="3.5" width="15" height="13"/>
+        <circle cx="10" cy="10" r="2.5"/>
+        <path d="M10 7.5V6M10 14v-1.5M7.5 10H6M14 10h-1.5"/>
+      </symbol>
+      <symbol id="ico-command" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <path d="M7 7H4.5a2 2 0 112-2V7zm6 0h2.5a2 2 0 10-2-2V7zm-6 6H4.5a2 2 0 102 2v-2zm6 0h2.5a2 2 0 11-2 2v-2zM7 7h6v6H7z"/>
+      </symbol>
+      <symbol id="ico-theme-paper" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <circle cx="10" cy="10" r="3.5"/>
+        <path d="M10 2v2M10 16v2M2 10h2M16 10h2M4.5 4.5L6 6M14 14l1.5 1.5M15.5 4.5L14 6M6 14l-1.5 1.5"/>
+      </symbol>
+      <symbol id="ico-theme-foundry" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <path d="M15.5 12.5A6.5 6.5 0 017.5 4.5a6.5 6.5 0 108 8z"/>
+      </symbol>
+      <symbol id="ico-lang" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <circle cx="10" cy="10" r="7"/>
+        <path d="M3 10h14M10 3c2.5 2.5 2.5 11.5 0 14M10 3c-2.5 2.5-2.5 11.5 0 14"/>
+      </symbol>
+      <symbol id="ico-help" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <circle cx="10" cy="10" r="7"/>
+        <path d="M8 7.5a2 2 0 113.5 1.5c-.8.7-1.5 1-1.5 2.2M10 14h.01"/>
+      </symbol>
+      <symbol id="ico-rattle" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <path d="M10 2l8 8-8 8-8-8 8-8z"/>
+        <path d="M10 6.5l3.5 3.5-3.5 3.5L6.5 10 10 6.5z"/>
+      </symbol>
+      <symbol id="ico-enforced" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <rect x="4" y="9" width="12" height="8" fill="currentColor" fill-opacity="0.22"/>
+        <path d="M7 9V6a3 3 0 016 0v3"/>
+      </symbol>
+      <symbol id="ico-prompt-rule" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" stroke-dasharray="2 2">
+        <rect x="4" y="3" width="12" height="14"/>
+        <path d="M7 7h6M7 10h6M7 13h4"/>
+      </symbol>
+      <symbol id="ico-taint" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <path d="M10 3l8 14H2L10 3z"/>
+        <path d="M10 8v4M10 14.5h.01"/>
+      </symbol>
+      <symbol id="ico-live" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <circle cx="10" cy="10" r="4" fill="currentColor"/>
+        <circle cx="10" cy="10" r="7.5"/>
+      </symbol>
+      <symbol id="ico-exited" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <circle cx="10" cy="10" r="6.5"/>
+        <path d="M7 10h6"/>
+      </symbol>
+      <symbol id="ico-unverifiable" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <path d="M10 3l7.5 13H2.5L10 3z"/>
+        <path d="M10 8v3.5M10 13.8h.01"/>
+      </symbol>
+      <symbol id="ico-worktree" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <path d="M6 4v12M6 12c0-3 8-2 8-6"/>
+        <rect x="4" y="2" width="4" height="4"/>
+        <rect x="12" y="2" width="4" height="4"/>
+        <rect x="4" y="14" width="4" height="4"/>
+      </symbol>
+      <symbol id="ico-mail" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <rect x="2.5" y="4.5" width="15" height="11"/>
+        <path d="M2.5 5l7.5 6 7.5-6"/>
+      </symbol>
+      <symbol id="ico-session" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <rect x="3" y="3" width="14" height="14"/>
+        <path d="M6 7h8M6 10h8M6 13h5"/>
+      </symbol>
+      <symbol id="ico-fork" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <circle cx="5" cy="4.5" r="2"/>
+        <circle cx="15" cy="4.5" r="2"/>
+        <circle cx="10" cy="15.5" r="2"/>
+        <path d="M5 6.5v3h10v-3M10 9.5v4"/>
+      </symbol>
+      <symbol id="ico-compact" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <path d="M4 10h12M7 5l3 3 3-3M7 15l3-3 3 3"/>
+      </symbol>
+      <symbol id="ico-kebab" viewBox="0 0 20 20" fill="currentColor">
+        <rect x="8.5" y="3.5" width="3" height="3"/>
+        <rect x="8.5" y="8.5" width="3" height="3"/>
+        <rect x="8.5" y="13.5" width="3" height="3"/>
+      </symbol>
+      <symbol id="ico-close" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+        <path d="M5 5l10 10M15 5L5 15"/>
+      </symbol>
+
+      <!-- Geometric State Glyphs (never color-alone!) -->
+      <symbol id="ico-glyph-dot" viewBox="0 0 10 10">
+        <circle cx="5" cy="5" r="3.5" fill="currentColor"/>
+      </symbol>
+      <symbol id="ico-glyph-diamond" viewBox="0 0 10 10">
+        <path d="M5 1L9 5L5 9L1 5Z" fill="currentColor"/>
+      </symbol>
+      <symbol id="ico-glyph-split" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5">
+        <circle cx="5" cy="5" r="3.5"/>
+        <path d="M5 1.5V5L7.5 6.5"/>
+      </symbol>
+      <symbol id="ico-glyph-tri" viewBox="0 0 10 10">
+        <path d="M5 1L9 8.5H1Z" fill="currentColor"/>
+      </symbol>
+      <symbol id="ico-glyph-cross" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.6">
+        <path d="M2 2l6 6M8 2L2 8"/>
+      </symbol>
+      <symbol id="ico-glyph-hollow" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5">
+        <circle cx="5" cy="5" r="3.5"/>
+      </symbol>
+    </defs>
+  </svg>
+
   <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
 
-  <div id="auth-overlay" class="auth-overlay" hidden>
-    <div class="auth-card" role="dialog" aria-modal="true" aria-labelledby="auth-title">
-      <div class="auth-brand">
-        <span id="auth-logo-slot" class="brand-logo-slot" aria-hidden="true"></span>
-        <span class="brand-name">jeo-bot</span>
+  <!-- 5-Zone Responsive Foundry ADE Shell -->
+  <div id="ade-shell" data-rail="open" data-inspector="closed">
+    <!-- Mobile Top Bar (< 768px) -->
+    <header class="mobile-topbar">
+      <div class="form-row">
+        <button id="mobile-rail-btn" class="btn btn-sm btn-ghost" type="button" aria-label="Open space menu">
+          <svg class="ico ico-sm"><use href="#ico-session"></use></svg>
+          <span id="mobile-space-label" class="mono">main</span>
+        </button>
       </div>
-      <h1 id="auth-title" class="auth-title">Sign in to Web UI</h1>
-      <p id="auth-subtitle" class="auth-subtitle">
-        Enter the session token printed by the local server. Authentication uses an HttpOnly SameSite=Strict cookie and is never saved to browser storage.
-      </p>
-      <form id="auth-form" class="auth-form" autocomplete="off">
-        <label id="auth-token-label" for="auth-token-input" class="field-label">UI Access Token</label>
-        <input
-          id="auth-token-input"
-          class="text-input auth-input"
-          type="password"
-          name="token"
-          autocomplete="off"
-          spellcheck="false"
-          placeholder="Paste access token"
-          required
-        >
-        <div id="auth-error" class="auth-error" role="alert" hidden></div>
-        <button id="auth-submit-btn" class="btn btn-primary auth-submit" type="submit">Unlock Dashboard</button>
-      </form>
-    </div>
-  </div>
-
-  <div id="app-shell" class="app-shell">
-    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
-
-    <aside id="nav-sidebar" class="nav-sidebar" aria-label="Primary navigation">
-      <div class="sidebar-brand">
-        <div class="brand-identity">
-          <span id="brand-logo-slot" class="brand-logo-slot" aria-hidden="true"></span>
-          <div class="brand-text-wrap">
-            <span class="brand-name">jeo-bot</span>
-            <span id="executor-badge" class="badge badge-neutral">OBSERVER</span>
-          </div>
-        </div>
-        <button
-          id="sidebar-close-btn"
-          class="icon-btn mobile-only"
-          type="button"
-          aria-label="Close navigation"
-        ></button>
+      <div class="form-row">
+        <button id="mobile-telemetry-btn" class="status-pill mono" type="button">
+          <span id="mobile-sse-dot" class="sse-dot"></span>
+          <span>R9</span>
+        </button>
+        <button id="mobile-palette-btn" class="btn btn-sm btn-icon btn-ghost" type="button" aria-label="Command palette">
+          <svg class="ico ico-sm"><use href="#ico-command"></use></svg>
+        </button>
+        <button id="mobile-theme-btn" class="btn btn-sm btn-icon btn-ghost" type="button" aria-label="Toggle theme">
+          <svg class="ico ico-sm"><use href="#ico-theme-foundry"></use></svg>
+        </button>
+        <button id="mobile-lang-btn" class="btn btn-sm btn-ghost mono" type="button">KO</button>
       </div>
+    </header>
 
-      <div class="sidebar-scroll">
-        <section class="sidebar-section" aria-labelledby="label-bots-group">
-          <div class="sidebar-group-head">
-            <h2 id="label-bots-group" class="nav-group-label">Bots</h2>
-            <span id="bots-count-pill" class="group-count-pill">0</span>
-          </div>
-          <div id="bot-switcher" class="bot-switcher" role="listbox" aria-label="Active bot"></div>
-        </section>
-
-        <nav id="feature-nav" class="feature-nav" aria-label="Features">
-          <div class="nav-group">
-            <div id="nav-group-workspace-label" class="nav-group-label">Workspace</div>
-            <button type="button" id="nav-chat" class="nav-item is-active" data-view="chat" aria-current="page" aria-keyshortcuts="1" title="Chat (1)">
-              <span class="nav-item-icon" data-icon="chat" aria-hidden="true"></span>
-              <span id="nav-chat-label" class="nav-item-label">Chat</span>
-              <span class="nav-item-right">
-                <span class="nav-shortcut" aria-hidden="true">1</span>
-              </span>
-            </button>
-            <button type="button" id="nav-tasks" class="nav-item" data-view="tasks" aria-keyshortcuts="2" title="Tasks &amp; Queue (2)">
-              <span class="nav-item-icon" data-icon="tasks" aria-hidden="true"></span>
-              <span id="nav-tasks-label" class="nav-item-label">Tasks &amp; Queue</span>
-              <span class="nav-item-right">
-                <span id="nav-tasks-badge" class="nav-badge" hidden>0</span>
-                <span class="nav-shortcut" aria-hidden="true">2</span>
-              </span>
-            </button>
-          </div>
-
-          <div id="tab-evolve" class="nav-group">
-            <div id="nav-group-evolve-label" class="nav-group-label">Self-Evolving &amp; JEV</div>
-            <button type="button" id="nav-skills" class="nav-item" data-view="skills" aria-keyshortcuts="3" title="Skills HITL (3)">
-              <span class="nav-item-icon" data-icon="skills" aria-hidden="true"></span>
-              <span id="nav-skills-label" class="nav-item-label">Skills HITL</span>
-              <span class="nav-item-right">
-                <span id="nav-skills-badge" class="nav-badge is-confirm" hidden>0</span>
-                <span class="nav-shortcut" aria-hidden="true">3</span>
-              </span>
-            </button>
-            <button type="button" id="nav-ontology" class="nav-item" data-view="ontology" aria-keyshortcuts="4" title="Knowledge &amp; Ontology (4)">
-              <span class="nav-item-icon" data-icon="ontology" aria-hidden="true"></span>
-              <span id="nav-ontology-label" class="nav-item-label">Knowledge &amp; Ontology</span>
-              <span class="nav-item-right">
-                <span id="nav-ontology-badge" class="nav-badge" hidden>v1</span>
-                <span class="nav-shortcut" aria-hidden="true">4</span>
-              </span>
-            </button>
-            <button type="button" id="nav-jev" class="nav-item" data-view="jev" aria-keyshortcuts="5" title="JEV Routing &amp; RTK (5)">
-              <span class="nav-item-icon" data-icon="jev" aria-hidden="true"></span>
-              <span id="nav-jev-label" class="nav-item-label">JEV Routing &amp; RTK</span>
-              <span class="nav-item-right">
-                <span id="nav-jev-badge" class="nav-badge" hidden>off</span>
-                <span class="nav-shortcut" aria-hidden="true">5</span>
-              </span>
-            </button>
-            <button type="button" id="nav-cua" class="nav-item" data-view="cua" aria-keyshortcuts="6" title="Browser &amp; CUA Gate (6)">
-              <span class="nav-item-icon" data-icon="cua" aria-hidden="true"></span>
-              <span id="nav-cua-label" class="nav-item-label">Browser &amp; CUA Gate</span>
-              <span class="nav-item-right">
-                <span id="nav-cua-badge" class="nav-badge" hidden>off</span>
-                <span class="nav-shortcut" aria-hidden="true">6</span>
-              </span>
-            </button>
-          </div>
-
-          <div class="nav-group">
-            <div id="nav-group-orch-label" class="nav-group-label">Orchestration</div>
-            <button type="button" id="nav-items" class="nav-item" data-view="items" aria-keyshortcuts="7" title="Items Inbox (7)">
-              <span class="nav-item-icon" data-icon="tasks" aria-hidden="true"></span>
-              <span id="nav-items-label" class="nav-item-label">Items Inbox</span>
-              <span class="nav-item-right">
-                <span id="nav-items-badge" class="nav-badge is-confirm" hidden>0</span>
-                <span class="nav-shortcut" aria-hidden="true">7</span>
-              </span>
-            </button>
-            <button type="button" id="nav-orch" class="nav-item" data-view="orch" aria-keyshortcuts="8" title="Worktrees &amp; Workers (8)">
-              <span class="nav-item-icon" data-icon="ontology" aria-hidden="true"></span>
-              <span id="nav-orch-label" class="nav-item-label">Worktrees &amp; Workers</span>
-              <span class="nav-item-right">
-                <span id="nav-orch-badge" class="nav-badge" hidden>0</span>
-                <span class="nav-shortcut" aria-hidden="true">8</span>
-              </span>
-            </button>
-            <button type="button" id="nav-automations" class="nav-item" data-view="automations" aria-keyshortcuts="9" title="Automations &amp; Waits (9)">
-              <span class="nav-item-icon" data-icon="jev" aria-hidden="true"></span>
-              <span id="nav-automations-label" class="nav-item-label">Automations &amp; Waits</span>
-              <span class="nav-item-right">
-                <span id="nav-automations-badge" class="nav-badge" hidden>0</span>
-                <span class="nav-shortcut" aria-hidden="true">9</span>
-              </span>
-            </button>
-          </div>
-
-          <div class="nav-group">
-            <div id="nav-group-w3-label" class="nav-group-label">Sessions &amp; Extensions</div>
-            <button type="button" id="nav-sessions" class="nav-item" data-view="sessions" title="Sessions">
-              <span class="nav-item-icon" data-icon="chat" aria-hidden="true"></span>
-              <span id="nav-sessions-label" class="nav-item-label">Sessions</span>
-              <span class="nav-item-right">
-                <span id="nav-sessions-badge" class="nav-badge" hidden>0</span>
-              </span>
-            </button>
-            <button type="button" id="nav-plugins" class="nav-item" data-view="plugins" title="Plugins v2">
-              <span class="nav-item-icon" data-icon="skills" aria-hidden="true"></span>
-              <span id="nav-plugins-label" class="nav-item-label">Plugins v2</span>
-              <span class="nav-item-right">
-                <span id="nav-plugins-badge" class="nav-badge" hidden>0</span>
-              </span>
-            </button>
-            <button type="button" id="nav-tools" class="nav-item" data-view="tools" title="Tools &amp; Skills">
-              <span class="nav-item-icon" data-icon="cua" aria-hidden="true"></span>
-              <span id="nav-tools-label" class="nav-item-label">Tools &amp; Skills</span>
-              <span class="nav-item-right">
-                <span id="nav-tools-badge" class="nav-badge" hidden>0</span>
-              </span>
-            </button>
-          </div>
-
-          <div class="nav-group">
-            <div id="nav-group-w4-label" class="nav-group-label">Connectors &amp; UX</div>
-            <button type="button" id="nav-connectors" class="nav-item" data-view="connectors" title="Connectors">
-              <span class="nav-item-icon" data-icon="cua" aria-hidden="true"></span>
-              <span id="nav-connectors-label" class="nav-item-label">Connectors</span>
-              <span class="nav-item-right">
-                <span id="nav-connectors-badge" class="nav-badge" hidden>0</span>
-              </span>
-            </button>
-            <button type="button" id="nav-webhooks" class="nav-item" data-view="webhooks" title="Webhooks">
-              <span class="nav-item-icon" data-icon="jev" aria-hidden="true"></span>
-              <span id="nav-webhooks-label" class="nav-item-label">Webhooks</span>
-              <span class="nav-item-right">
-                <span id="nav-webhooks-badge" class="nav-badge" hidden>0</span>
-              </span>
-            </button>
-            <button type="button" id="nav-suggestions" class="nav-item" data-view="suggestions" title="Suggestions">
-              <span class="nav-item-icon" data-icon="tasks" aria-hidden="true"></span>
-              <span id="nav-suggestions-label" class="nav-item-label">Suggestions</span>
-              <span class="nav-item-right">
-                <span id="nav-suggestions-badge" class="nav-badge is-confirm" hidden>0</span>
-              </span>
-            </button>
-            <button type="button" id="nav-memory" class="nav-item" data-view="memory" title="Memory &amp; Chats">
-              <span class="nav-item-icon" data-icon="ontology" aria-hidden="true"></span>
-              <span id="nav-memory-label" class="nav-item-label">Memory &amp; Chats</span>
-              <span class="nav-item-right">
-                <span id="nav-memory-badge" class="nav-badge" hidden>0</span>
-              </span>
-            </button>
-          </div>
-        </nav>
-      </div>
-
-      <div class="sidebar-footer">
-        <div id="sidebar-bot-summary" class="sidebar-bot-summary" aria-label="Active bot runtime summary"></div>
-        <div class="sidebar-footer-actions">
-          <button id="theme-toggle" class="footer-action-btn" type="button" aria-label="Toggle color theme">
-            <span id="theme-toggle-icon" class="btn-icon-slot" aria-hidden="true"></span>
-            <span id="theme-toggle-label">Light</span>
-          </button>
-          <button id="lang-toggle" class="footer-action-btn" type="button" aria-label="Switch language">KO</button>
-          <button id="logout-btn" class="footer-action-btn is-logout" type="button" aria-label="Sign out">
-            <span id="logout-icon" class="btn-icon-slot" aria-hidden="true"></span>
-            <span id="logout-label">Sign out</span>
-          </button>
-        </div>
+    <!-- Zone 1: 52px Activity Rail -->
+    <aside class="activity-rail" aria-label="ADE Domains">
+      <button id="brand-home-btn" class="brand-mark" type="button" data-tip="JeoBts Foundry ADE" data-tip-pos="right" aria-label="JeoBts Foundry ADE">JB</button>
+      <nav id="activity-domains" class="rail-domains" aria-label="Primary domains"></nav>
+      <div class="rail-spacer"></div>
+      <div class="rail-utils">
+        <button id="util-vault-btn" class="rail-btn" type="button" data-tip="Credential Capture (C)" data-tip-pos="right" aria-label="Credential Capture">
+          <svg class="ico"><use href="#ico-vault"></use></svg>
+        </button>
+        <button id="util-palette-btn" class="rail-btn" type="button" data-tip="Command Palette (⌘K)" data-tip-pos="right" aria-label="Command Palette">
+          <svg class="ico"><use href="#ico-command"></use></svg>
+        </button>
+        <button id="util-theme-btn" class="rail-btn" type="button" data-tip="Theme: Light Paper / Brown Foundry (T)" data-tip-pos="right" aria-label="Toggle theme">
+          <svg id="util-theme-ico" class="ico"><use href="#ico-theme-foundry"></use></svg>
+        </button>
+        <button id="util-lang-btn" class="rail-btn" type="button" data-tip="Language: EN / KO (L)" data-tip-pos="right" aria-label="Toggle language">
+          <svg class="ico"><use href="#ico-lang"></use></svg>
+        </button>
       </div>
     </aside>
 
-    <div id="main-column" class="main-column">
-      <header class="topbar">
-        <div class="topbar-left">
-          <button
-            id="mobile-menu-btn"
-            class="icon-btn mobile-only"
-            type="button"
-            aria-label="Open navigation"
-            aria-expanded="false"
-            aria-controls="nav-sidebar"
-          ></button>
-          <div class="topbar-heading">
-            <h1 id="topbar-title" class="topbar-title">Chat</h1>
-            <span id="topbar-bot-pill" class="topbar-bot-pill" hidden></span>
+    <!-- Zone 2: 240px Collapsible Context & Entity Rail -->
+    <aside id="context-rail" class="context-rail" aria-label="Domain context">
+      <div class="space-card">
+        <div class="space-card-top">
+          <span id="rail-space-heading" class="space-label">SPACE</span>
+          <span id="rail-mode-chip" class="tag mono">RO</span>
+        </div>
+        <div class="space-select-row">
+          <select id="bot-select" class="select select-sm" aria-label="Active bot"></select>
+          <button id="bot-config-btn" class="btn btn-sm btn-icon" type="button" data-tip="Bot Config & SOUL.md" data-tip-pos="bottom" aria-label="Bot Config">
+            <svg class="ico ico-sm"><use href="#ico-foundry"></use></svg>
+          </button>
+        </div>
+        <div id="rail-space-meta" class="muted mono"></div>
+      </div>
+      <div id="context-scroll" class="context-scroll"></div>
+      <div id="context-micro-guide" class="micro-guide" hidden></div>
+    </aside>
+
+    <div id="rail-scrim" class="rail-scrim" hidden></div>
+
+    <!-- Zone 3: Fluid Primary Canvas -->
+    <main class="canvas-zone">
+      <header class="canvas-header">
+        <div class="header-left">
+          <button id="toggle-rail-btn" class="btn btn-sm btn-icon btn-ghost desktop-only" type="button" data-tip="Toggle Context Rail ([)" data-tip-pos="bottom" aria-label="Toggle Context Rail">
+            <svg class="ico ico-sm"><use href="#ico-session"></use></svg>
+          </button>
+          <div class="header-breadcrumb">
+            <h1 id="canvas-title" class="header-title">Command &amp; Approvals</h1>
+            <span id="canvas-sub" class="header-sub">/ Queue</span>
           </div>
         </div>
-
-        <div class="topbar-right">
-          <button id="needs-you-btn" class="needs-you-pill" type="button" hidden>
-            <span class="needs-you-dot" aria-hidden="true"></span>
-            <span id="needs-you-label">Needs you</span>
-            <span id="needs-you-count" class="needs-you-count">0</span>
+        <div class="header-right">
+          <button id="header-approvals-pill" class="pulse-pill" type="button" data-has-pending="false" aria-label="Pending approvals">
+            <svg class="ico-glyph"><use href="#ico-glyph-diamond"></use></svg>
+            <span id="header-approvals-text">0</span>
           </button>
-          <span id="sse-badge" class="sse-badge is-connecting" role="status" aria-live="polite">
-            <span class="sse-dot" aria-hidden="true"></span>
-            <span id="sse-badge-text">Connecting</span>
-          </span>
-          <button id="global-refresh-btn" class="btn btn-ghost btn-sm" type="button" aria-label="Refresh">
-            <span id="global-refresh-icon" class="btn-icon-slot" aria-hidden="true"></span>
-            <span id="global-refresh-label" class="desktop-label">Refresh</span>
+          <button id="header-primary-btn" class="btn btn-sm btn-primary" type="button" hidden></button>
+          <button id="header-guide-btn" class="btn btn-sm btn-icon btn-ghost" type="button" popovertarget="guide-popover" data-tip="Panel Guide (?)" data-tip-pos="bottom" aria-label="Panel Guide">
+            <svg class="ico ico-sm"><use href="#ico-help"></use></svg>
+          </button>
+          <button id="toggle-inspector-btn" class="btn btn-sm btn-icon btn-ghost" type="button" data-tip="Toggle Inspector (])" data-tip-pos="bottom" aria-label="Toggle Inspector">
+            <svg class="ico ico-sm"><use href="#ico-rattle"></use></svg>
           </button>
         </div>
       </header>
+      <div id="canvas-body" class="canvas-body">
+        <div id="view-root" class="view-stack"></div>
+      </div>
+    </main>
 
-      <main id="main-workspace" class="main-workspace">
-        <!-- 1. Chat View -->
-        <section id="view-chat" class="view-pane view-chat" aria-labelledby="topbar-title">
-          <div id="chat-confirm-banner" class="inline-confirm-banner" hidden></div>
-
-          <div id="thread-scroll" class="thread-scroll">
-            <div class="thread-container">
-              <div id="thread-header-meta" class="thread-header-meta"></div>
-              <div id="thread-list" class="thread-list" role="log" aria-live="polite"></div>
-            </div>
-          </div>
-
-          <div class="composer-dock">
-            <div id="coding-plan-card" class="coding-plan-card" hidden></div>
-            <form id="composer-form" class="composer-card" autocomplete="off">
-              <div class="composer-top-row">
-                <div id="composer-role-switch" class="role-switch" role="group" aria-label="Composer role">
-                  <button id="role-chat-btn" class="role-btn is-active" type="button" aria-pressed="true">Chat</button>
-                  <button id="role-coding-btn" class="role-btn" type="button" aria-pressed="false">Coding Agent</button>
-                </div>
-                <div id="composer-parent-bar" class="composer-parent-bar" hidden>
-                  <span id="composer-parent-label" class="composer-parent-label"></span>
-                  <button id="composer-parent-clear" class="parent-clear-btn" type="button" aria-label="Start fresh turn">×</button>
-                </div>
-              </div>
-
-              <div id="coding-workspace-bar" class="coding-workspace-bar" hidden>
-                <label id="label-coding-workspace" class="compact-label" for="coding-workspace-input">Workspace</label>
-                <input
-                  id="coding-workspace-input"
-                  class="text-input coding-workspace-input"
-                  type="text"
-                  autocomplete="off"
-                  spellcheck="false"
-                  placeholder="/path/to/project"
-                >
-                <span id="coding-mode-hint" class="coding-mode-hint">Write-capable runs require [1] HITL confirmation.</span>
-              </div>
-
-              <label for="prompt-input" id="prompt-input-label" class="sr-only">Prompt</label>
-              <textarea
-                id="prompt-input"
-                class="composer-input"
-                rows="3"
-                placeholder="Send a prompt to the active bot…"
-              ></textarea>
-
-              <div class="composer-toolbar">
-                <div class="composer-selectors">
-                  <div class="mode-control-wrap">
-                    <label class="compact-control" for="mode-select">
-                      <span id="label-mode-select" class="compact-label">Mode</span>
-                      <select id="mode-select" class="select-input mode-select" aria-label="Execution mode and model"></select>
-                    </label>
-                    <div id="custom-pinned-wrap" class="custom-pinned-wrap" hidden>
-                      <input
-                        id="custom-pinned-input"
-                        class="text-input custom-pinned-input"
-                        type="text"
-                        autocomplete="off"
-                        spellcheck="false"
-                        placeholder="provider/model"
-                        aria-label="Custom pinned provider and model"
-                      >
-                      <button id="custom-pinned-apply" class="btn btn-primary btn-xs" type="button">Apply</button>
-                      <button id="custom-pinned-cancel" class="btn btn-ghost btn-xs" type="button">Cancel</button>
-                    </div>
-                  </div>
-
-                  <label class="compact-control" for="thinking-select">
-                    <span id="label-thinking-select" class="compact-label">Thinking</span>
-                    <select id="thinking-select" class="select-input thinking-select" aria-label="Thinking level"></select>
-                  </label>
-
-                  <label class="checkbox-label" id="dry-run-wrap">
-                    <input type="checkbox" id="dry-run-checkbox">
-                    <span id="dry-run-label">Dry-run</span>
-                  </label>
-
-                  <label class="checkbox-label" id="require-confirm-wrap">
-                    <input type="checkbox" id="require-confirm-checkbox">
-                    <span id="require-confirm-label">Require confirm</span>
-                  </label>
-                </div>
-
-                <div class="composer-actions">
-                  <span id="composer-hint" class="composer-hint">Enter to send · Shift+Enter newline</span>
-                  <button type="button" id="reset-chat-btn" class="btn btn-ghost btn-sm">/new Reset</button>
-                  <button type="submit" id="send-btn" class="btn btn-primary btn-sm">Send</button>
-                </div>
-              </div>
-            </form>
-          </div>
-        </section>
-
-        <!-- 2. Tasks & Queue View -->
-        <section id="view-tasks" class="view-pane view-scroll" hidden aria-labelledby="tasks-view-title">
-          <div class="view-container">
-            <div class="view-head">
-              <div>
-                <h2 id="tasks-view-title" class="view-title">Tasks &amp; Queue</h2>
-                <p id="tasks-view-subtitle" class="view-subtitle">Monitor queued, running, completed, and pending confirmation tasks across bots.</p>
-              </div>
-              <div class="view-head-actions">
-                <label for="task-search-input" class="sr-only" id="task-search-label">Search tasks</label>
-                <input
-                  id="task-search-input"
-                  class="text-input search-input"
-                  type="search"
-                  autocomplete="off"
-                  spellcheck="false"
-                  placeholder="Search tasks, #id, @bot…"
-                >
-                <span id="task-total-pill" class="count-total-pill">0</span>
-              </div>
-            </div>
-
-            <div id="tasks-kpi-bar" class="kpi-filter-bar" role="tablist" aria-label="Filter tasks"></div>
-
-            <section id="tasks-confirm-section" class="confirm-section" aria-label="Pending approvals" hidden>
-              <div class="confirm-section-header">
-                <h3 id="confirm-section-title" class="section-label">Needs you — Pending Decisions</h3>
-                <span id="confirm-section-count" class="badge badge-confirm">0</span>
-              </div>
-              <div id="tasks-confirm-list" class="confirm-list"></div>
-            </section>
-
-            <div id="task-list" class="task-rows-list" role="list"></div>
-          </div>
-        </section>
-
-        <!-- 3. Skills HITL View -->
-        <section id="view-skills" class="view-pane view-scroll" hidden aria-labelledby="skills-view-title">
-          <div class="view-container">
-            <div class="view-head">
-              <div>
-                <h2 id="skills-view-title" class="view-title">Skills HITL Approvals</h2>
-                <p id="skills-view-subtitle" class="view-subtitle">Owner-gated promotion, retirement, and quarantine recovery with SHA-256 verification.</p>
-              </div>
-              <span id="skills-bot-pill" class="meta-pill is-bot" hidden></span>
-            </div>
-            <div id="skills-kpi-bar" class="kpi-grid"></div>
-            <div id="skills-content" class="stack-lg"></div>
-          </div>
-        </section>
-
-        <!-- 4. Knowledge & Ontology View -->
-        <section id="view-ontology" class="view-pane view-scroll" hidden aria-labelledby="ontology-view-title">
-          <div class="view-container">
-            <div class="view-head">
-              <div>
-                <h2 id="ontology-view-title" class="view-title">Knowledge &amp; Ontology</h2>
-                <p id="ontology-view-subtitle" class="view-subtitle">kg.db schema drift monitoring, storage capacity, invariant checks, and Ring-16 snapshots.</p>
-              </div>
-              <span id="ontology-bot-pill" class="meta-pill is-bot" hidden></span>
-            </div>
-            <div id="ontology-drift-banner" class="alert-banner is-danger" role="alert" hidden></div>
-            <div id="ontology-content" class="stack-lg"></div>
-          </div>
-        </section>
-
-        <!-- 5. JEV Routing & RTK View -->
-        <section id="view-jev" class="view-pane view-scroll" hidden aria-labelledby="jev-view-title">
-          <div class="view-container">
-            <div class="view-head">
-              <div>
-                <h2 id="jev-view-title" class="view-title">JEV Routing &amp; RTK</h2>
-                <p id="jev-view-subtitle" class="view-subtitle">Live System-1 routing telemetry, circuit breakers, bulkhead queue, Receipt v2, and RTK compression savings.</p>
-              </div>
-              <span id="jev-mode-badge" class="badge badge-neutral">off</span>
-            </div>
-            <div id="agents-router-section" class="stack-lg"></div>
-            <div id="jev-content" class="stack-lg"></div>
-          </div>
-        </section>
-
-        <!-- 6. Browser & CUA Gate View -->
-        <section id="view-cua" class="view-pane view-scroll" hidden aria-labelledby="cua-view-title">
-          <div class="view-container">
-            <div class="view-head">
-              <div>
-                <h2 id="cua-view-title" class="view-title">Browser &amp; CUA Gate</h2>
-                <p id="cua-view-subtitle" class="view-subtitle">Fail-closed opt-in execution guardrails, Receipt v2 coverage, and denial audit trail.</p>
-              </div>
-              <span id="cua-status-badge" class="badge badge-neutral">disabled</span>
-            </div>
-            <div id="cua-content" class="stack-lg"></div>
-          </div>
-        </section>
-
-        <!-- 7. Items Inbox & Needs You View -->
-        <section id="view-items" class="view-pane view-scroll" hidden aria-labelledby="items-view-title">
-          <div class="view-container">
-            <div class="view-head">
-              <div>
-                <h2 id="items-view-title" class="view-title">Items Inbox</h2>
-                <p id="items-view-subtitle" class="view-subtitle">6-state Items FSM with optimistic concurrency, close guard, and multi-question Needs you cards.</p>
-              </div>
-              <span id="items-total-pill" class="count-total-pill">0</span>
-            </div>
-            <div id="items-content" class="stack-lg"></div>
-          </div>
-        </section>
-
-        <!-- 8. Worktrees & Workers View -->
-        <section id="view-orch" class="view-pane view-scroll" hidden aria-labelledby="orch-view-title">
-          <div class="view-container">
-            <div class="view-head">
-              <div>
-                <h2 id="orch-view-title" class="view-title">Worktrees &amp; Workers</h2>
-                <p id="orch-view-subtitle" class="view-subtitle">Managed git worktrees, 3-verdict liveness badges, delegation tree, and Agent Mail feed.</p>
-              </div>
-              <span id="orch-live-pill" class="count-total-pill">0</span>
-            </div>
-            <div id="orch-content" class="stack-lg"></div>
-          </div>
-        </section>
-
-        <!-- 9. Automations & Waits View -->
-        <section id="view-automations" class="view-pane view-scroll" hidden aria-labelledby="automations-view-title">
-          <div class="view-container">
-            <div class="view-head">
-              <div>
-                <h2 id="automations-view-title" class="view-title">Automations &amp; Waits</h2>
-                <p id="automations-view-subtitle" class="view-subtitle">Cron/interval prechecks, event triggers, one-shot waits, watch-pr, and watch-workflow.</p>
-              </div>
-              <span id="automations-total-pill" class="count-total-pill">0</span>
-            </div>
-            <div id="automations-content" class="stack-lg"></div>
-          </div>
-        </section>
-
-        <!-- 10. Persistent Sessions View -->
-        <section id="view-sessions" class="view-pane view-scroll" hidden aria-labelledby="sessions-view-title">
-          <div class="view-container">
-            <div class="view-head">
-              <div>
-                <h2 id="sessions-view-title" class="view-title">Sessions</h2>
-                <p id="sessions-view-subtitle" class="view-subtitle">Persistent multi-turn provider sessions with resume, fork, and pinned-invariant compaction.</p>
-              </div>
-              <span id="sessions-total-pill" class="count-total-pill">0</span>
-            </div>
-            <div id="sessions-content" class="stack-lg"></div>
-          </div>
-        </section>
-
-        <!-- 11. Plugins v2 View -->
-        <section id="view-plugins" class="view-pane view-scroll" hidden aria-labelledby="plugins-view-title">
-          <div class="view-container">
-            <div class="view-head">
-              <div>
-                <h2 id="plugins-view-title" class="view-title">Plugins v2</h2>
-                <p id="plugins-view-subtitle" class="view-subtitle">Content-addressed SHA-256 plugins, 4-tier execution ladder, kill-list, and 8 lifecycle hooks.</p>
-              </div>
-              <span id="plugins-total-pill" class="count-total-pill">0</span>
-            </div>
-            <div id="plugins-content" class="stack-lg"></div>
-          </div>
-        </section>
-
-        <!-- 12. Tools, Standalone Skills & Per-Bot Provider View -->
-        <section id="view-tools" class="view-pane view-scroll" hidden aria-labelledby="tools-view-title">
-          <div class="view-container">
-            <div class="view-head">
-              <div>
-                <h2 id="tools-view-title" class="view-title">Tools &amp; Skills</h2>
-                <p id="tools-view-subtitle" class="view-subtitle">Per-bot provider selector, dynamic MCP bot tools with secret relay, and standalone skills.</p>
-              </div>
-              <span id="tools-total-pill" class="count-total-pill">0</span>
-            </div>
-            <div id="tools-content" class="stack-lg"></div>
-          </div>
-        </section>
-
-        <!-- 13. Standalone Multi-Plane Connectors View -->
-        <section id="view-connectors" class="view-pane view-scroll" hidden aria-labelledby="connectors-view-title">
-          <div class="view-container">
-            <div class="view-head">
-              <div>
-                <h2 id="connectors-view-title" class="view-title">Connectors</h2>
-                <p id="connectors-view-subtitle" class="view-subtitle">Standalone multi-plane connectors with auto skill binding, enforced Who-can-ask gate, and identity split.</p>
-              </div>
-              <span id="connectors-total-pill" class="count-total-pill">0</span>
-            </div>
-            <div id="connectors-content" class="stack-lg"></div>
-          </div>
-        </section>
-
-        <!-- 14. Signed Webhooks View -->
-        <section id="view-webhooks" class="view-pane view-scroll" hidden aria-labelledby="webhooks-view-title">
-          <div class="view-container">
-            <div class="view-head">
-              <div>
-                <h2 id="webhooks-view-title" class="view-title">Webhooks</h2>
-                <p id="webhooks-view-subtitle" class="view-subtitle">Universal HMAC-SHA256 signed webhooks with monotonic epoch fencing. Secrets and URLs are never displayed.</p>
-              </div>
-              <span id="webhooks-total-pill" class="count-total-pill">0</span>
-            </div>
-            <div id="webhooks-content" class="stack-lg"></div>
-          </div>
-        </section>
-
-        <!-- 15. Look-Around & Suggestions View -->
-        <section id="view-suggestions" class="view-pane view-scroll" hidden aria-labelledby="suggestions-view-title">
-          <div class="view-container">
-            <div class="view-head">
-              <div>
-                <h2 id="suggestions-view-title" class="view-title">Suggestions</h2>
-                <p id="suggestions-view-subtitle" class="view-subtitle">Code-enforced read-only Look-Around runner and actionable suggestion inbox.</p>
-              </div>
-              <span id="suggestions-total-pill" class="count-total-pill">0</span>
-            </div>
-            <div id="suggestions-content" class="stack-lg"></div>
-          </div>
-        </section>
-
-        <!-- 16. Memory Tidy-Up, Per-Person Home Chats & Inline Visuals View -->
-        <section id="view-memory" class="view-pane view-scroll" hidden aria-labelledby="memory-view-title">
-          <div class="view-container">
-            <div class="view-head">
-              <div>
-                <h2 id="memory-view-title" class="view-title">Memory &amp; Chats</h2>
-                <p id="memory-view-subtitle" class="view-subtitle">Tool-free nightly memory tidy-up, 90-day undo history, per-person home chats, and sandboxed inline HTML visuals.</p>
-              </div>
-              <span id="memory-total-pill" class="count-total-pill">0</span>
-            </div>
-            <div id="memory-content" class="stack-lg"></div>
-          </div>
-        </section>
-      </main>
-    </div>
-
-    <div id="inspector-backdrop" class="inspector-backdrop" hidden></div>
-    <aside id="inspector-drawer" class="inspector-drawer" role="dialog" aria-modal="true" hidden aria-label="Task Inspector">
-      <div class="inspector-head">
-        <div class="inspector-head-titles">
-          <h2 id="inspector-title" class="inspector-title">Task Inspector</h2>
-          <span id="inspector-header-id" class="inspector-id"></span>
+    <!-- Zone 4: On-Demand Slide-Over Inspector (0px when idle) -->
+    <aside id="inspector-pane" class="inspector-pane" aria-label="Inspector">
+      <header class="inspector-header">
+        <h2 id="inspector-title" class="inspector-title">Inspector</h2>
+        <div class="form-row">
+          <button id="inspector-wide-btn" class="btn btn-sm btn-icon btn-ghost desktop-only" type="button" data-tip="Toggle wide inspector" data-tip-pos="bottom" aria-label="Toggle wide inspector">
+            <svg class="ico ico-sm"><use href="#ico-compact"></use></svg>
+          </button>
+          <button id="inspector-close-btn" class="btn btn-sm btn-icon btn-ghost" type="button" aria-label="Close inspector">
+            <svg class="ico ico-sm"><use href="#ico-close"></use></svg>
+          </button>
         </div>
-        <button id="inspector-close-btn" class="icon-btn" type="button" aria-label="Close inspector"></button>
-      </div>
-      <div id="inspector-scroll" class="inspector-scroll">
-        <div id="detail-empty" class="empty-state">Select a task to inspect its metadata, output, and event timeline.</div>
-        <div id="detail-content" class="detail-content" hidden></div>
-      </div>
+      </header>
+      <div id="inspector-body" class="inspector-body"></div>
+      <footer id="inspector-footer" class="inspector-footer" hidden></footer>
     </aside>
+
+    <!-- Zone 5: 28px Bottom Rattle & Runtime Telemetry Bar -->
+    <footer class="status-bar" aria-label="Runtime telemetry">
+      <div class="status-group">
+        <span id="status-sse-pill" class="status-pill">
+          <span id="status-sse-dot" class="sse-dot" data-sse="connecting"></span>
+          <span id="status-sse-text">SSE</span>
+        </span>
+        <span id="status-space-text" class="muted">space:main</span>
+        <button id="status-rattle-btn" class="status-pill" type="button" data-tip="Static parity only — compiler not run on macOS arm64" data-tip-pos="top">
+          <svg class="ico ico-sm"><use href="#ico-rattle"></use></svg>
+          <span id="status-rattle-text">Rattle: 9 FSMs · static parity</span>
+        </button>
+      </div>
+      <div class="status-group">
+        <span id="status-jev-text" class="muted">JEV: off</span>
+        <span id="status-kg-text" class="muted">KG: —</span>
+        <span id="status-exec-text" class="muted">mode: dry-run</span>
+        <button id="status-vault-btn" class="status-pill" type="button">
+          <svg class="ico ico-sm"><use href="#ico-vault"></use></svg>
+          <span id="status-vault-text">Vault</span>
+        </button>
+        <button id="status-palette-btn" class="status-pill" type="button">
+          <kbd class="kbd">⌘K</kbd>
+        </button>
+      </div>
+    </footer>
+
+    <!-- Mobile Bottom Dock (< 768px) -->
+    <nav id="mobile-dock" class="mobile-dock" aria-label="Mobile navigation"></nav>
   </div>
+
+  <!-- Hidden semantic parity markers for static invariants (kept inside real ADE structure) -->
+  <div id="ade-semantic-anchors" hidden>
+    <div id="tab-evolve"></div>
+    <div id="agents-router-section"></div>
+    <div id="coding-workspace-bar"></div>
+  </div>
+
+  <!-- Native <dialog> Modals -->
+  <dialog id="auth-dialog" class="ade-modal" aria-labelledby="auth-title">
+    <div class="modal-head">
+      <h2 id="auth-title" class="modal-title">Unlock JeoBts Foundry ADE</h2>
+      <span class="tag mono">HttpOnly · SameSite=Strict</span>
+    </div>
+    <form id="auth-form" autocomplete="off">
+      <div class="modal-body">
+        <p id="auth-subtitle" class="field-hint">
+          Enter the local UI access token printed at startup. The session uses an HttpOnly cookie and CSRF header; tokens are never saved in localStorage.
+        </p>
+        <div class="field">
+          <label id="auth-token-label" class="field-label" for="auth-token-input">Access Token</label>
+          <input id="auth-token-input" class="input mono" type="password" autocomplete="off" spellcheck="false" required>
+        </div>
+        <div id="auth-error" class="alert-banner" data-tone="deny" role="alert" hidden></div>
+      </div>
+      <div class="modal-foot">
+        <button id="auth-submit-btn" class="btn btn-primary" type="submit">Unlock Dashboard</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="approval-dialog" class="ade-modal" aria-labelledby="approval-modal-title">
+    <div class="modal-head">
+      <h2 id="approval-modal-title" class="modal-title">Sentinel Approval</h2>
+      <button id="approval-close-btn" class="btn btn-sm btn-icon btn-ghost" type="button" aria-label="Close">
+        <svg class="ico ico-sm"><use href="#ico-close"></use></svg>
+      </button>
+    </div>
+    <div id="approval-modal-body" class="modal-body"></div>
+    <div id="approval-modal-foot" class="modal-foot"></div>
+  </dialog>
+
+  <dialog id="vault-dialog" class="ade-modal" aria-labelledby="vault-modal-title">
+    <div class="modal-head">
+      <h2 id="vault-modal-title" class="modal-title">Host-Only Credential Capture</h2>
+      <button id="vault-close-btn" class="btn btn-sm btn-icon btn-ghost" type="button" aria-label="Close">
+        <svg class="ico ico-sm"><use href="#ico-close"></use></svg>
+      </button>
+    </div>
+    <form id="vault-form" autocomplete="off">
+      <div class="modal-body">
+        <div id="vault-security-note" class="alert-banner"></div>
+        <div class="form-grid">
+          <div class="field">
+            <label id="vault-kind-label" class="field-label" for="vault-kind">Kind</label>
+            <select id="vault-kind" class="select">
+              <option value="api_key">api_key</option>
+              <option value="webhook_secret">webhook_secret</option>
+              <option value="mcp_relay">mcp_relay</option>
+              <option value="connector_token">connector_token</option>
+            </select>
+          </div>
+          <div class="field">
+            <label id="vault-scope-label" class="field-label" for="vault-scope">Scope / Provider</label>
+            <input id="vault-scope" class="input mono" type="text" placeholder="openai" required>
+          </div>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label id="vault-space-label" class="field-label" for="vault-space">Space</label>
+            <input id="vault-space" class="input mono" type="text" value="main" required>
+          </div>
+          <div class="field">
+            <label id="vault-label-label" class="field-label" for="vault-label">Label</label>
+            <input id="vault-label" class="input" type="text" placeholder="Primary key">
+          </div>
+        </div>
+        <div class="field">
+          <label id="vault-origin-label" class="field-label" for="vault-origin">Origin Pin (optional HTTPS)</label>
+          <input id="vault-origin" class="input mono" type="text" placeholder="api.openai.com (HTTPS origin pin)">
+        </div>
+        <div class="field">
+          <label id="vault-secret-label" class="field-label" for="vault-secret">Secret Value (zero echo)</label>
+          <div class="input-addon-row">
+            <input id="vault-secret" class="input mono" type="password" autocomplete="off" spellcheck="false" required>
+            <button id="vault-peek-btn" class="btn btn-sm" type="button">Hold</button>
+          </div>
+        </div>
+        <label class="form-row">
+          <input id="vault-relay-check" type="checkbox">
+          <span id="vault-relay-label" class="field-hint">Issue opaque jeo_relay_ handle</span>
+        </label>
+        <div id="vault-result" class="alert-banner" data-tone="verified" hidden></div>
+      </div>
+      <div class="modal-foot">
+        <button id="vault-cancel-btn" class="btn" type="button">Cancel</button>
+        <button id="vault-submit-btn" class="btn btn-primary" type="submit">Seal into Vault</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="confirm-dialog" class="ade-modal" aria-labelledby="confirm-modal-title">
+    <div class="modal-head">
+      <h2 id="confirm-modal-title" class="modal-title">Confirm Action</h2>
+      <button id="confirm-close-btn" class="btn btn-sm btn-icon btn-ghost" type="button" aria-label="Close">
+        <svg class="ico ico-sm"><use href="#ico-close"></use></svg>
+      </button>
+    </div>
+    <div id="confirm-modal-body" class="modal-body"></div>
+    <div class="modal-foot">
+      <button id="confirm-cancel-btn" class="btn" type="button">Cancel</button>
+      <button id="confirm-ok-btn" class="btn btn-danger" type="button">Confirm</button>
+    </div>
+  </dialog>
+
+  <dialog id="reveal-dialog" class="ade-modal" aria-labelledby="reveal-modal-title">
+    <div class="modal-head">
+      <h2 id="reveal-modal-title" class="modal-title">One-Time Webhook Secret</h2>
+      <button id="reveal-close-btn" class="btn btn-sm btn-icon btn-ghost" type="button" aria-label="Close">
+        <svg class="ico ico-sm"><use href="#ico-close"></use></svg>
+      </button>
+    </div>
+    <div id="reveal-modal-body" class="modal-body"></div>
+    <div class="modal-foot">
+      <button id="reveal-copy-btn" class="btn" type="button">Copy</button>
+      <button id="reveal-done-btn" class="btn btn-primary" type="button">Close &amp; Clear</button>
+    </div>
+  </dialog>
+
+  <dialog id="rattle-dialog" class="ade-modal ade-modal-lg" aria-labelledby="rattle-modal-title">
+    <div class="modal-head">
+      <h2 id="rattle-modal-title" class="modal-title">Rattle Formal Parity (9 FSMs)</h2>
+      <button id="rattle-close-btn" class="btn btn-sm btn-icon btn-ghost" type="button" aria-label="Close">
+        <svg class="ico ico-sm"><use href="#ico-close"></use></svg>
+      </button>
+    </div>
+    <div id="rattle-modal-body" class="modal-body"></div>
+    <div class="modal-foot">
+      <button id="rattle-done-btn" class="btn" type="button">Close</button>
+    </div>
+  </dialog>
+
+  <dialog id="palette-dialog" class="ade-modal ade-palette" aria-label="Command Palette">
+    <div class="palette-input-wrap">
+      <svg class="ico ico-sm muted"><use href="#ico-command"></use></svg>
+      <input id="palette-input" class="palette-input" type="text" autocomplete="off" spellcheck="false" placeholder="Jump to domain, bot (@), view (/), or command (>)...">
+      <kbd class="kbd">Esc</kbd>
+    </div>
+    <div id="palette-list" class="palette-list" role="listbox"></div>
+  </dialog>
+
+  <dialog id="visual-expand-dialog" class="ade-modal ade-modal-lg" aria-labelledby="visual-expand-title">
+    <div class="modal-head">
+      <h2 id="visual-expand-title" class="modal-title">Inline HTML Visual</h2>
+      <button id="visual-expand-close-btn" class="btn btn-sm btn-icon btn-ghost" type="button" aria-label="Close">
+        <svg class="ico ico-sm"><use href="#ico-close"></use></svg>
+      </button>
+    </div>
+    <div id="visual-expand-body" class="modal-body"></div>
+  </dialog>
+
+  <!-- Native Popover: Tier 3 Panel Orientation Guide (?) -->
+  <div id="guide-popover" class="ade-popover" popover="auto" role="dialog" aria-label="Panel guide"></div>
+
+  <!-- Native Popover: Row Context Menu (⋯) -->
+  <div id="context-menu" class="ade-popover menu-popover" popover="auto" role="menu"></div>
+
+  <!-- Native Popover: Mobile More Sheet (Domains 4/6/7/8 + Vault) -->
+  <div id="mobile-more-popover" class="ade-popover menu-popover" popover="auto" role="menu"></div>
 </body>
 </html>

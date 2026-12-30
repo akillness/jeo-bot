@@ -2879,9 +2879,24 @@ mod tests {
                         continue;
                     };
                     let _ = s.set_nonblocking(false);
-                    let mut buf = [0u8; 4096];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+                    let mut req_buf = Vec::with_capacity(1024);
+                    let mut tmp = [0u8; 1024];
+                    while req_buf.len() < 16_384 {
+                        match s.read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&tmp[..n]);
+                                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&req_buf);
                     let first = req.lines().next().unwrap_or("");
                     let path = first.split_whitespace().nth(1).unwrap_or("");
                     let body = if path.starts_with("/channels/") && path.contains("/messages") {
@@ -3065,6 +3080,25 @@ mod tests {
         use std::net::TcpListener;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct ServerGuard {
+            stop: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for ServerGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
         let spawn_custom = |mode: Arc<AtomicUsize>, hits: Arc<AtomicUsize>| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -3077,9 +3111,25 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(5));
                         continue;
                     };
-                    let mut buf = [0u8; 4096];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+                    let mut req_buf = Vec::with_capacity(1024);
+                    let mut tmp = [0u8; 1024];
+                    while req_buf.len() < 16_384 {
+                        match s.read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&tmp[..n]);
+                                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&req_buf);
                     let line = req.lines().next().unwrap_or("");
                     let cur_mode = mode.load(Ordering::Relaxed);
                     let (status, body) = if line.contains("/messages") {
@@ -3118,6 +3168,7 @@ mod tests {
             "jeo-bot-w45-lq3-{}",
             jeo_bot_store::random_hex(6).unwrap()
         ));
+        let _base_guard = TempDirGuard(base.clone());
         let ws = base.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         let orch = BotOrchestrator::new(jeo_bot_store::BotHome::new(base.join("home")));
@@ -3180,6 +3231,10 @@ mod tests {
         let mode = Arc::new(AtomicUsize::new(0));
         let hits = Arc::new(AtomicUsize::new(0));
         let (url, stop, h) = spawn_custom(Arc::clone(&mode), Arc::clone(&hits));
+        let _srv_guard = ServerGuard {
+            stop,
+            handle: Some(h),
+        };
         let t = ChannelTransport::for_test(url.clone(), url);
         let opts = ChannelListenOptions {
             once: true,
@@ -3222,9 +3277,5 @@ mod tests {
             .channel_listen_with_transport("dc-lq3", &opts, &t)
             .unwrap();
         assert_eq!(rep_ok.messages_processed, 2);
-
-        stop.store(true, Ordering::Relaxed);
-        let _ = h.join();
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

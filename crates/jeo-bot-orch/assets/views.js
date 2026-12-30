@@ -1,0 +1,2041 @@
+// JeoBts Foundry ADE — Complete Interactive Views Across All 8 ADE Domains
+// Pure safe DOM nodes · Zero inline style mutations · Zero external URLs
+
+import { t } from "./i18n.js";
+import {
+  el,
+  clearEl,
+  createIcon,
+  createStateChip,
+  createLivenessBadge,
+  createEnforcementBadge,
+  createProvenanceBadge,
+  createMeter,
+  createQuickStartCard,
+  createDataTable,
+  createVisualIframe,
+  openContextMenu,
+  showToast,
+  copyToClipboard,
+  formatShortTime,
+  shortDigest,
+} from "./components.js";
+
+function kv(pairs) {
+  const dl = el("dl", { class: "kv-list" });
+  for (const [k, v] of pairs) {
+    dl.appendChild(el("dt", { text: k }));
+    dl.appendChild(el("dd", {}, typeof v === "string" || typeof v === "number" ? el("span", { class: "mono", text: String(v) }) : v));
+  }
+  return dl;
+}
+
+function kpiStrip(cells) {
+  return el("div", { class: "kpi-strip" }, cells.map((c) =>
+    el("div", { class: "kpi-cell" }, [
+      el("span", { class: "kpi-label", text: c.label }),
+      el("span", { class: "kpi-val", dataset: c.tone ? { tone: c.tone } : undefined, text: String(c.value) }),
+    ])
+  ));
+}
+
+function subtabs(items, active, onSelect) {
+  return el("div", { class: "subtab-bar", role: "tablist" }, items.map((it) =>
+    el("button", {
+      class: it.id === active ? "subtab-btn is-active" : "subtab-btn",
+      type: "button",
+      role: "tab",
+      "aria-selected": it.id === active ? "true" : "false",
+      text: it.label,
+      onClick: () => onSelect(it.id),
+    })
+  ));
+}
+
+// ---------- Domain 1: Command & Approvals ----------
+export async function renderApprovalsDomain(root, ctx) {
+  const sub = ctx.state.subView;
+  root.appendChild(subtabs([
+    { id: "queue", label: t("subQueue") },
+    { id: "activity", label: t("subActivity") },
+    { id: "upcoming", label: t("subUpcoming") },
+    { id: "spaces", label: t("subSpaces") },
+  ], sub, (id) => ctx.setSubView(id)));
+
+  if (sub === "activity") return renderActivitySub(root, ctx);
+  if (sub === "upcoming") return renderUpcomingSub(root, ctx);
+  if (sub === "spaces") return renderSpacesGoalsSub(root, ctx);
+
+  const data = await ctx.api("GET", "/api/ui/approvals");
+  const all = data.approvals || [];
+  const pending = all.filter((a) => String(a.status || "").toLowerCase() === "pending");
+  const taintedCount = pending.filter((a) => a.tainted).length;
+  const decided = all.filter((a) => String(a.status || "").toLowerCase() !== "pending");
+  ctx.state.pendingApprovalsCount = pending.length;
+  ctx.updateHeaderBadges();
+
+  root.appendChild(kpiStrip([
+    { label: t("approvalsPending"), value: pending.length, tone: pending.length ? "rust" : "verified" },
+    { label: t("taintedBadge"), value: taintedCount, tone: taintedCount ? "deny" : "neutral" },
+    { label: t("approvalsDecided"), value: decided.length },
+    { label: "SCHEMA", value: `v${ctx.state.schemaVersion || 9}` },
+  ]));
+
+  const cols = [
+    { label: "ID", render: (r) => el("span", { class: "mono nowrap", text: shortDigest(r.id) }) },
+    { label: "State", render: (r) => createStateChip(r.status || "pending", r.scope || "") },
+    { label: "Origin", render: (r) => createProvenanceBadge(r.provenance_tier || r.source_kind || "unknown", Boolean(r.tainted)) },
+    { label: "Category", render: (r) => el("span", { class: "mono", text: `${r.category || "gate"} · ${r.risk_bps ?? 0} bps` }) },
+    { label: "Bot / Space", render: (r) => el("span", { class: "mono", text: `${r.bot_slug || "—"} / ${r.space_slug || "—"}` }) },
+    {
+      label: "Ops",
+      render: (r) => el("div", { class: "cell-actions" }, [
+        String(r.status || "").toLowerCase() === "pending"
+          ? el("button", {
+            class: "btn btn-sm btn-primary",
+            type: "button",
+            text: t("approvalsApprove"),
+            onClick: (e) => { e.stopPropagation(); ctx.openApprovalModal(r); },
+          })
+          : null,
+        String(r.status || "").toLowerCase() === "approved"
+          ? el("button", {
+            class: "btn btn-sm btn-danger",
+            type: "button",
+            text: t("revoke"),
+            onClick: (e) => { e.stopPropagation(); ctx.revokeApproval(r.id); },
+          })
+          : null,
+      ]),
+    },
+  ];
+
+  const rows = all.map((r) => ({ ...r, _key: r.id }));
+  root.appendChild(createDataTable(
+    cols,
+    rows,
+    (r) => ctx.openInspector(r.id, [
+      createStateChip(r.status || "pending", r.scope || "once"),
+      r.tainted ? el("div", { class: "alert-banner", dataset: { tone: "deny" }, text: t("taintWarning") }) : null,
+      kv([
+        ["id", r.id],
+        ["source", r.source_kind || "sentinel"],
+        ["category", r.category || "—"],
+        ["risk", `${r.risk_bps ?? 0} bps`],
+        ["enforced", r.enforced ? "true" : "false"],
+        ["provenance", r.provenance_tier || "—"],
+        ["bot", r.bot_slug || "—"],
+        ["space", r.space_slug || "—"],
+        ["expires", r.expires_at ? formatShortTime(r.expires_at) : "—"],
+        ["created", formatShortTime(r.created_at)],
+      ]),
+      el("pre", { class: "code-block", text: r.title || r.summary || "—" }),
+    ], String(r.status || "").toLowerCase() === "pending" ? [
+      el("button", { class: "btn btn-danger btn-sm", type: "button", text: t("approvalsDeny"), onClick: () => ctx.openApprovalModal(r) }),
+      el("button", { class: "btn btn-primary btn-sm", type: "button", text: t("approvalsApprove"), onClick: () => ctx.openApprovalModal(r) }),
+    ] : []),
+    createQuickStartCard({
+      icon: "sentinel",
+      title: t("qsApprovalsTitle"),
+      desc: t("qsApprovalsDesc"),
+      steps: [t("qsApprovalsStep1"), t("qsApprovalsStep2"), t("qsApprovalsStep3")],
+      ctaLabel: t("subSpaces"),
+      onCta: () => ctx.setSubView("spaces"),
+      cliCmd: "jeo-bot approvals list",
+    }),
+  ));
+
+  // Layer 1 Safety Screen Tester
+  const screenText = el("textarea", { class: "textarea", placeholder: t("screenTextPlaceholder") });
+  const screenSrc = el("select", { class: "select select-sm" }, ["webhook", "connector", "mcp", "browser", "user"].map((s) => el("option", { value: s, text: s })));
+  const screenOut = el("div");
+  root.appendChild(el("section", { class: "bracket-card" }, [
+    el("div", { class: "panel-head" }, [
+      el("h3", { class: "panel-title", text: t("screenTesterTitle") }),
+      el("div", { class: "form-row" }, [
+        screenSrc,
+        el("button", {
+          class: "btn btn-sm btn-danger",
+          type: "button",
+          text: t("clearTaint"),
+          onClick: async () => {
+            try {
+              await ctx.api("POST", "/api/ui/safety/clear-taint", { bot_slug: ctx.state.selectedBot });
+              showToast(t("actionOk"), "verified");
+            } catch (e) { showToast(e.message, "deny"); }
+          },
+        }),
+        el("button", {
+          class: "btn btn-sm btn-primary",
+          type: "button",
+          text: t("screenRun"),
+          onClick: async () => {
+            try {
+              const res = await ctx.api("POST", "/api/ui/safety/screen", {
+                text: screenText.value,
+                source: screenSrc.value,
+                bot_slug: ctx.state.selectedBot,
+              });
+              const r = res.result || {};
+              clearEl(screenOut);
+              screenOut.appendChild(el("div", { class: "form-row" }, [
+                createStateChip(r.verdict || "allow", `${r.risk_bps || 0} bps`),
+                createProvenanceBadge(r.provenance_tier || screenSrc.value, Boolean(r.tainted)),
+              ]));
+              screenOut.appendChild(el("pre", { class: "code-block", text: r.fenced_text || r.sanitized_text || "" }));
+            } catch (e) { showToast(e.message, "deny"); }
+          },
+        }),
+      ]),
+    ]),
+    screenText,
+    screenOut,
+  ]));
+}
+
+async function renderActivitySub(root, ctx) {
+  const data = await ctx.api("GET", "/api/ui/activity?limit=100");
+  const chain = data.chain || {};
+  const entries = data.entries || [];
+  const ok = Boolean(chain.valid !== false && !chain.tamper_latch);
+  root.appendChild(el("div", { class: "alert-banner", dataset: { tone: ok ? "verified" : "deny" } }, [
+    el("div", { class: "form-row" }, [
+      createStateChip(ok ? "valid" : "denied", ok ? t("chainValid") : t("chainTampered")),
+      el("span", { class: "mono", text: `rows=${chain.row_count ?? entries.length} · head=${shortDigest(chain.head_hmac || chain.last_hmac)}` }),
+    ]),
+    el("button", {
+      class: "btn btn-sm btn-danger",
+      type: "button",
+      text: t("resetLatch"),
+      onClick: () => ctx.openConfirmModal(t("resetLatch"), t("resetLatchWarn"), true, async (reason) => {
+        await ctx.api("POST", "/api/ui/activity/reset-latch", { ack: reason || "owner-reviewed" });
+        showToast(t("actionOk"), "verified");
+        ctx.refreshView();
+      }),
+    }),
+  ]));
+  const cols = [
+    { label: "Seq", render: (r) => el("span", { class: "mono", text: String(r.seq ?? r.id ?? "—") }) },
+    { label: "Category", render: (r) => el("span", { class: "tag mono", text: r.category || "event" }) },
+    { label: "Action", key: "action" },
+    { label: "Bot / Space", render: (r) => el("span", { class: "mono", text: `${r.bot_slug || "—"} / ${r.space_slug || "—"}` }) },
+    { label: "Receipt", render: (r) => el("span", { class: "mono", text: shortDigest(r.entry_hmac || r.hmac) }) },
+    { label: "At", render: (r) => el("span", { class: "mono muted", text: formatShortTime(r.created_at) }) },
+  ];
+  root.appendChild(createDataTable(cols, entries, (r) => ctx.openInspector(`Activity #${r.seq ?? r.id}`, [
+    kv([
+      ["category", r.category || "—"],
+      ["action", r.action || "—"],
+      ["actor", r.actor || "—"],
+      ["hmac", r.entry_hmac || r.hmac || "—"],
+      ["prev", r.prev_hmac || "—"],
+      ["at", r.created_at || "—"],
+    ]),
+    el("pre", { class: "code-block", text: typeof r.payload_json === "string" ? r.payload_json : JSON.stringify(r.payload || r, null, 2) }),
+  ])));
+}
+
+async function renderUpcomingSub(root, ctx) {
+  const data = await ctx.api("GET", "/api/ui/upcoming");
+  const rows = data.upcoming || [];
+  const cols = [
+    { label: "Kind", render: (r) => el("span", { class: "tag mono", text: r.kind || "job" }) },
+    { label: "Title", render: (r) => el("span", { text: r.title || r.name || r.id || "—" }) },
+    { label: "Next Run", render: (r) => el("span", { class: "mono", text: formatShortTime(r.next_run_at || r.due_at) }) },
+    { label: "State", render: (r) => createStateChip(r.state || "waiting") },
+  ];
+  root.appendChild(el("section", { class: "panel-card" }, [
+    el("div", { class: "panel-head" }, [el("h3", { class: "panel-title", text: t("upcomingTitle") })]),
+    createDataTable(cols, rows),
+  ]));
+}
+
+async function renderSpacesGoalsSub(root, ctx) {
+  const [spData, glData, itData] = await Promise.all([
+    ctx.api("GET", "/api/ui/spaces?all=1"),
+    ctx.api("GET", "/api/ui/goals"),
+    ctx.api("GET", "/v1/items").catch(() => ({ items: [] })),
+  ]);
+  const spaces = spData.spaces || [];
+  const goals = glData.goals || [];
+  const items = itData.items || [];
+  root.appendChild(el("section", { class: "panel-card" }, [
+    el("div", { class: "panel-head" }, [
+      el("h3", { class: "panel-title", text: t("spacesTitle") }),
+      el("button", {
+        class: "btn btn-sm btn-primary",
+        type: "button",
+        text: t("newSpace"),
+        onClick: () => openNewSpaceDrawer(ctx),
+      }),
+    ]),
+    createDataTable([
+      { label: "Slug", render: (r) => el("span", { class: "mono", text: r.slug }) },
+      { label: "Mode", render: (r) => createStateChip(r.access_mode || "readonly") },
+      { label: "Sandbox", render: (r) => el("span", { class: "tag mono", text: r.sandbox_mode || "auto" }) },
+      { label: "Bot", render: (r) => el("span", { class: "mono", text: r.default_bot || "—" }) },
+      { label: "Workspace", render: (r) => el("span", { class: "mono muted", text: r.workspace_path || "—" }) },
+    ], spaces),
+  ]));
+
+  const cols = ["planned", "working", "waiting", "needs_you", "done", "canceled"];
+  root.appendChild(el("section", { class: "panel-card" }, [
+    el("div", { class: "panel-head" }, [
+      el("h3", { class: "panel-title", text: t("goalsTitle") }),
+      el("button", {
+        class: "btn btn-sm btn-primary",
+        type: "button",
+        text: t("newGoal"),
+        onClick: () => openNewGoalDrawer(ctx),
+      }),
+    ]),
+    el("div", { class: "goals-board" }, cols.map((st) => {
+      const subset = goals.filter((g) => {
+        const norm = String(g.status || g.state || "planned").toLowerCase().replaceAll("-", "_");
+        return norm === st || (st === "planned" && !cols.includes(norm));
+      });
+      return el("div", { class: "goal-col" }, [
+        el("div", { class: "form-row" }, [createStateChip(st), el("span", { class: "muted mono", text: String(subset.length) })]),
+        ...subset.map((g) => el("div", {
+          class: "goal-card",
+          onClick: () => ctx.openInspector(`Goal: ${g.slug}`, [
+            kv([["slug", g.slug], ["space", g.space_slug || "—"], ["title", g.title || "—"], ["objective", g.objective || "—"]]),
+          ], [
+            el("button", {
+              class: "btn btn-sm btn-primary",
+              type: "button",
+              text: t("syncGoal"),
+              onClick: async () => {
+                try {
+                  await ctx.api("POST", `/api/ui/goals/${encodeURIComponent(g.slug)}/sync`, { space_slug: g.space_slug });
+                  showToast(t("actionOk"), "verified");
+                  ctx.refreshView();
+                } catch (e) { showToast(e.message, "deny"); }
+              },
+            }),
+          ]),
+        }, [
+          el("strong", { text: g.title || g.slug }),
+          el("span", { class: "mono muted", text: `${g.space_slug || "main"} · ${g.slug}` }),
+        ])),
+      ]);
+    })),
+  ]));
+
+  root.appendChild(el("section", { class: "panel-card" }, [
+    el("div", { class: "panel-head" }, [
+      el("h3", { class: "panel-title", text: t("itemsTitle") }),
+      el("span", { class: "muted mono", text: String(items.length) }),
+    ]),
+    createDataTable([
+      { label: "ID", render: (r) => el("span", { class: "mono", text: `#${r.id}` }) },
+      { label: "State", render: (r) => createStateChip(r.status || "planned", `v${r.version ?? 0}`) },
+      { label: "Title", render: (r) => el("span", { text: r.title || r.id }) },
+      { label: "Bot", render: (r) => el("span", { class: "mono", text: r.bot_slug || "—" }) },
+      {
+        label: "Ops",
+        render: (r) => el("button", {
+          class: "btn btn-sm",
+          type: "button",
+          text: t("itemTransition"),
+          onClick: (e) => {
+            e.stopPropagation();
+            const nextSel = el("select", { class: "select" }, cols.map((c) => el("option", { value: c, text: c })));
+            const reasonIn = el("input", { class: "input", placeholder: t("confirmReasonLabel") });
+            const forceChk = el("input", { type: "checkbox" });
+            ctx.openInspector(`${t("itemTransition")} #${r.id}`, [
+              el("div", { class: "alert-banner" }, [el("span", { text: t("closeGuardWarn") })]),
+              el("div", { class: "field" }, [el("label", { class: "field-label", text: "State" }), nextSel]),
+              el("div", { class: "field" }, [el("label", { class: "field-label", text: t("confirmReasonLabel") }), reasonIn]),
+              el("label", { class: "form-row" }, [forceChk, el("span", { class: "field-hint", text: "force" })]),
+            ], [el("button", {
+              class: "btn btn-sm btn-primary",
+              type: "button",
+              text: t("apply"),
+              onClick: async () => {
+                try {
+                  await ctx.api("POST", `/v1/items/${encodeURIComponent(r.id)}/set`, {
+                    status: nextSel.value,
+                    expected_version: r.version,
+                    reason: reasonIn.value || undefined,
+                    force: forceChk.checked,
+                  });
+                  showToast(t("actionOk"), "verified");
+                  ctx.closeInspector();
+                  ctx.refreshView();
+                } catch (err) { showToast(err.message, "deny"); }
+              },
+            })]);
+          },
+        }),
+      },
+    ], items),
+  ]));
+}
+
+function openNewSpaceDrawer(ctx) {
+  const slug = el("input", { class: "input mono", placeholder: "ops" });
+  const ws = el("input", { class: "input mono", placeholder: "/abs/path/to/workspace" });
+  const mode = el("select", { class: "select" }, ["readonly", "worktree-write", "full"].map((m) => el("option", { value: m, text: m })));
+  ctx.openInspector(t("newSpace"), [
+    el("div", { class: "field" }, [el("label", { class: "field-label", text: "Slug" }), slug]),
+    el("div", { class: "field" }, [el("label", { class: "field-label", text: "Workspace Path" }), ws]),
+    el("div", { class: "field" }, [el("label", { class: "field-label", text: "Access Mode" }), mode]),
+  ], [
+    el("button", {
+      class: "btn btn-primary btn-sm",
+      type: "button",
+      text: t("create"),
+      onClick: async () => {
+        try {
+          await ctx.api("POST", "/api/ui/spaces", { slug: slug.value, workspace_path: ws.value, access_mode: mode.value, default_bot: ctx.state.selectedBot });
+          showToast(t("saveOk"), "verified");
+          ctx.closeInspector();
+          ctx.refreshView();
+        } catch (e) { showToast(e.message, "deny"); }
+      },
+    }),
+  ]);
+}
+
+function openNewGoalDrawer(ctx) {
+  const slug = el("input", { class: "input mono", placeholder: "ship-ade" });
+  const title = el("input", { class: "input", placeholder: "Ship Foundry ADE" });
+  const obj = el("textarea", { class: "textarea", placeholder: "Done means..." });
+  ctx.openInspector(t("newGoal"), [
+    el("div", { class: "field" }, [el("label", { class: "field-label", text: "Slug" }), slug]),
+    el("div", { class: "field" }, [el("label", { class: "field-label", text: "Title" }), title]),
+    el("div", { class: "field" }, [el("label", { class: "field-label", text: "Objective" }), obj]),
+  ], [
+    el("button", {
+      class: "btn btn-primary btn-sm",
+      type: "button",
+      text: t("create"),
+      onClick: async () => {
+        try {
+          await ctx.api("POST", "/api/ui/goals", { slug: slug.value, title: title.value, objective: obj.value, space_slug: ctx.state.selectedSpace || "main" });
+          showToast(t("saveOk"), "verified");
+          ctx.closeInspector();
+          ctx.refreshView();
+        } catch (e) { showToast(e.message, "deny"); }
+      },
+    }),
+  ]);
+}
+
+// ---------- Domain 2: Studio ----------
+export async function renderStudioDomain(root, ctx) {
+  const sub = ctx.state.subView;
+  root.appendChild(subtabs([
+    { id: "chat", label: t("subChat") },
+    { id: "sessions", label: t("subSessions") },
+    { id: "rooms", label: t("subRooms") },
+    { id: "visuals", label: t("subVisuals") },
+  ], sub, (id) => ctx.setSubView(id)));
+
+  if (sub === "sessions") return renderSessionsSub(root, ctx);
+  if (sub === "rooms") return renderRoomsSub(root, ctx);
+  if (sub === "visuals") return renderVisualsSub(root, ctx);
+
+  const botSlug = ctx.state.selectedBot;
+  const [chatsRes, visRes] = await Promise.all([
+    botSlug ? ctx.api("GET", `/api/ui/home-chats?bot=${encodeURIComponent(botSlug)}`).catch(() => ({ chats: [] })) : Promise.resolve({ chats: [] }),
+    botSlug ? ctx.api("GET", `/api/ui/visuals?bot=${encodeURIComponent(botSlug)}`).catch(() => ({ files: [] })) : Promise.resolve({ files: [] }),
+  ]);
+  const tasks = (ctx.state.tasks || []).filter((tk) => !botSlug || tk.bot_slug === botSlug).slice(0, 12);
+  const visFiles = visRes.files || [];
+  let previewVisual = null;
+  if (visFiles.length > 0 && botSlug) {
+    const vr = await ctx.api("GET", `/api/ui/visuals/${encodeURIComponent(visFiles[0])}?bot=${encodeURIComponent(botSlug)}`).catch(() => null);
+    if (vr && vr.visual) previewVisual = vr.visual;
+  }
+
+  const thinkingSel = el("select", { class: "select select-sm" }, ["auto", "off", "low", "medium", "high", "max"].map((lv) => el("option", { value: lv, text: `think:${lv}` })));
+  const modeSel = el("select", { class: "select select-sm" }, ["auto", "router:default", "router:coding", "router:fast", "mock"].map((m) => el("option", { value: m, text: m })));
+  const roleSeg = el("div", { class: "seg-group" }, [
+    el("button", { class: ctx.state.studioRole === "chat" ? "seg-btn is-active" : "seg-btn", type: "button", text: t("studioRoleChat"), onClick: () => { ctx.state.studioRole = "chat"; ctx.refreshView(); } }),
+    el("button", { class: ctx.state.studioRole === "coding" ? "seg-btn is-active" : "seg-btn", type: "button", text: t("studioRoleCoding"), onClick: () => { ctx.state.studioRole = "coding"; ctx.refreshView(); } }),
+  ]);
+
+  const promptInput = el("textarea", { class: "textarea", placeholder: t("studioPromptPlaceholder") });
+  const dryCheck = el("input", { type: "checkbox", checked: true });
+
+  root.appendChild(el("div", { class: "section-bar", id: "studio-coding-bar" }, [
+    el("div", { class: "form-row" }, [roleSeg, modeSel, thinkingSel]),
+    el("div", { class: "form-row" }, [
+      el("button", { class: "btn btn-sm", type: "button", text: t("studioBotConfig"), onClick: () => ctx.openBotConfigDrawer() }),
+      el("button", { class: "btn btn-sm", type: "button", text: t("studioCreateBot"), onClick: () => ctx.openCreateBotDrawer() }),
+      el("button", {
+        class: "btn btn-sm",
+        type: "button",
+        text: t("studioResetChat"),
+        onClick: async () => {
+          if (!botSlug) return;
+          try {
+            await ctx.api("POST", `/api/ui/bots/${encodeURIComponent(botSlug)}/reset-chat`, {});
+            showToast(t("actionOk"), "verified");
+            ctx.refreshView();
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      }),
+    ]),
+  ]));
+
+  const streamNodes = [];
+  for (const tk of tasks) {
+    streamNodes.push(el("article", { class: "msg-row", dataset: { role: "user" } }, [
+      el("div", { class: "msg-meta" }, [el("span", { text: `owner -> @${tk.bot_slug}` }), createStateChip(tk.state)]),
+      el("p", { class: "msg-body", text: tk.prompt || tk.title || "" }),
+    ]));
+    if (tk.result_summary || tk.response_text) {
+      streamNodes.push(el("article", { class: "msg-row", dataset: { role: "assistant" } }, [
+        el("div", { class: "msg-meta" }, [el("span", { text: `@${tk.bot_slug}` }), el("span", { text: formatShortTime(tk.updated_at) })]),
+        el("p", { class: "msg-body", text: tk.result_summary || tk.response_text }),
+      ]));
+    }
+  }
+  if (previewVisual) {
+    const frame = createVisualIframe(previewVisual, ctx.state.theme, false);
+    streamNodes.push(el("article", { class: "bracket-card" }, [
+      el("div", { class: "panel-head" }, [
+        el("div", { class: "form-row" }, [
+          el("span", { class: "tag mono", text: `::jeo-visual{file=${previewVisual.file}}` }),
+          el("span", { class: "muted mono", text: `sandbox="" · ${previewVisual.bytes || 0}B` }),
+        ]),
+        el("button", { class: "btn btn-sm", type: "button", text: t("visualExpand"), onClick: () => ctx.expandVisual(previewVisual) }),
+      ]),
+      frame,
+    ]));
+  }
+  if (streamNodes.length === 0) {
+    streamNodes.push(el("p", { class: "muted", text: t("emptyNone") }));
+  }
+
+  root.appendChild(el("div", { class: "split-workbench" }, [
+    el("section", { class: "panel-card view-stack" }, [
+      el("div", { class: "chat-stream" }, streamNodes),
+      promptInput,
+      el("div", { class: "section-bar" }, [
+        el("label", { class: "form-row" }, [dryCheck, el("span", { class: "field-hint", text: t("dryRun") })]),
+        el("button", {
+          class: "btn btn-primary btn-sm",
+          type: "button",
+          text: t("studioSend"),
+          onClick: async () => {
+            if (!botSlug) return;
+            const modeVal = modeSel.value;
+            const payload = { bot: botSlug, prompt: promptInput.value, dry_run: dryCheck.checked };
+            if (modeVal !== "auto") payload.mode = modeVal;
+            if (thinkingSel.value !== "auto") payload.thinking = thinkingSel.value;
+            try {
+              await ctx.api("POST", "/api/ui/tasks", payload);
+              promptInput.value = "";
+              showToast(t("actionOk"), "verified");
+              await ctx.reloadState();
+              ctx.refreshView();
+            } catch (e) { showToast(e.message, "deny"); }
+          },
+        }),
+      ]),
+    ]),
+    el("aside", { class: "panel-card view-stack" }, [
+      el("div", { class: "panel-head" }, [
+        el("h3", { class: "panel-title", text: t("studioHomeChats") }),
+        el("button", {
+          class: "btn btn-sm",
+          type: "button",
+          text: t("studioNewHomeChat"),
+          onClick: async () => {
+            if (!botSlug) return;
+            try {
+              await ctx.api("POST", "/api/ui/home-chats/new", { bot_slug: botSlug, person: "owner", title: "Owner thread" });
+              showToast(t("actionOk"), "verified");
+              ctx.refreshView();
+            } catch (e) { showToast(e.message, "deny"); }
+          },
+        }),
+      ]),
+      createEnforcementBadge(true, t("studioOwnerOnly")),
+      createDataTable([
+        { label: "Chat", render: (r) => el("span", { text: r.title || r.id }) },
+        { label: "Person", render: (r) => el("span", { class: "tag mono", text: r.person || "owner" }) },
+      ], chatsRes.chats || []),
+    ]),
+  ]));
+}
+
+async function renderSessionsSub(root, ctx) {
+  const data = ctx.state.selectedBot
+    ? await ctx.api("GET", `/api/ui/sessions?bot=${encodeURIComponent(ctx.state.selectedBot)}`).catch(() => ({ sessions: [] }))
+    : { sessions: [] };
+  const sessions = data.sessions || [];
+  const startBtn = el("button", {
+    class: "btn btn-sm btn-primary",
+    type: "button",
+    text: t("sessionStart"),
+    onClick: () => {
+      const prompt = el("input", { class: "input", placeholder: "Initial prompt" });
+      const rule = el("input", { class: "input mono", placeholder: "Pinned invariant" });
+      ctx.openInspector(t("sessionStart"), [
+        el("div", { class: "field" }, [el("label", { class: "field-label", text: "Prompt" }), prompt]),
+        el("div", { class: "field" }, [el("label", { class: "field-label", text: "Pinned Rule" }), rule]),
+      ], [el("button", {
+        class: "btn btn-sm btn-primary",
+        type: "button",
+        text: t("create"),
+        onClick: async () => {
+          try {
+            await ctx.api("POST", "/api/ui/sessions/start", { bot: ctx.state.selectedBot, prompt: prompt.value, pinned_rule: rule.value, dry_run: true });
+            showToast(t("actionOk"), "verified");
+            ctx.closeInspector();
+            ctx.refreshView();
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      })]);
+    },
+  });
+  root.appendChild(el("div", { class: "section-bar" }, [el("h3", { class: "panel-title", text: t("studioSessionsTitle") }), startBtn]));
+  root.appendChild(createDataTable([
+    { label: "Session", render: (r) => el("span", { class: "mono", text: shortDigest(r.id || r.session_id) }) },
+    { label: "Provider", render: (r) => el("span", { class: "mono", text: `${r.provider || "auto"} / ${r.model || "—"}` }) },
+    { label: "State", render: (r) => createStateChip(r.state || "active", `t${r.turn_count || 0}`) },
+    { label: "Native ID", render: (r) => el("span", { class: "mono muted", text: shortDigest(r.native_session_id) }) },
+    {
+      label: "Ops",
+      render: (r) => el("button", {
+        class: "btn btn-sm btn-icon btn-ghost",
+        type: "button",
+        ariaLabel: "Actions",
+        onClick: (e) => {
+          e.stopPropagation();
+          const sid = r.id || r.session_id;
+          openContextMenu([
+            {
+              label: t("sessionSend"),
+              onClick: () => {
+                const promptIn = el("textarea", { class: "textarea", placeholder: t("studioPromptPlaceholder") });
+                ctx.openInspector(`${t("sessionSend")} · ${shortDigest(sid)}`, [promptIn], [
+                  el("button", {
+                    class: "btn btn-sm btn-primary",
+                    type: "button",
+                    text: t("studioSend"),
+                    onClick: async () => {
+                      try {
+                        await ctx.api("POST", "/api/ui/sessions/send", { session_id: sid, prompt: promptIn.value, dry_run: true });
+                        showToast(t("actionOk"), "verified");
+                        ctx.closeInspector();
+                        ctx.refreshView();
+                      } catch (err) { showToast(err.message, "deny"); }
+                    },
+                  }),
+                ]);
+              },
+            },
+            { label: t("sessionFork"), onClick: async () => { try { await ctx.api("POST", "/api/ui/sessions/fork", { session_id: sid, dry_run: true }); ctx.refreshView(); } catch (err) { showToast(err.message, "deny"); } } },
+            { label: t("sessionCompact"), onClick: async () => { try { await ctx.api("POST", "/api/ui/sessions/compact", { session_id: sid, keep: 4 }); ctx.refreshView(); } catch (err) { showToast(err.message, "deny"); } } },
+            { label: t("sessionResume"), onClick: async () => { try { await ctx.api("POST", "/api/ui/sessions/resume", { session_id: sid }); ctx.refreshView(); } catch (err) { showToast(err.message, "deny"); } } },
+            "divider",
+            { label: t("sessionStop"), danger: true, onClick: async () => { try { await ctx.api("POST", "/api/ui/sessions/stop", { session_id: sid }); ctx.refreshView(); } catch (err) { showToast(err.message, "deny"); } } },
+          ]);
+        },
+      }, [createIcon("kebab", "ico-sm")]),
+    },
+  ], sessions, null, createQuickStartCard({
+    icon: "session",
+    title: t("qsSessionsTitle"),
+    desc: t("qsSessionsDesc"),
+    steps: [t("qsSessionsStep1"), t("qsSessionsStep2"), t("qsSessionsStep3")],
+    ctaLabel: t("sessionStart"),
+    onCta: () => startBtn.click(),
+    cliCmd: "jeo-bot session start --bot secretary",
+  })));
+}
+
+async function renderRoomsSub(root, ctx) {
+  const data = await ctx.api("GET", "/api/ui/rooms");
+  const rooms = data.rooms || [];
+  const createBtn = el("button", {
+    class: "btn btn-sm btn-primary",
+    type: "button",
+    text: t("roomCreate"),
+    onClick: () => {
+      const name = el("input", { class: "input", placeholder: "triage-room" });
+      const members = el("input", { class: "input mono", value: ctx.state.selectedBot || "secretary" });
+      const hops = el("input", { class: "input mono", type: "number", value: "4" });
+      const turns = el("input", { class: "input mono", type: "number", value: "12" });
+      ctx.openInspector(t("roomCreate"), [
+        el("div", { class: "field" }, [el("label", { class: "field-label", text: "Name" }), name]),
+        el("div", { class: "field" }, [el("label", { class: "field-label", text: t("roomMembers") }), members]),
+        el("div", { class: "form-grid" }, [
+          el("div", { class: "field" }, [el("label", { class: "field-label", text: t("roomMaxHops") }), hops]),
+          el("div", { class: "field" }, [el("label", { class: "field-label", text: t("roomMaxTurns") }), turns]),
+        ]),
+      ], [el("button", {
+        class: "btn btn-sm btn-primary",
+        type: "button",
+        text: t("create"),
+        onClick: async () => {
+          try {
+            await ctx.api("POST", "/api/ui/rooms/create", {
+              name: name.value,
+              members: members.value.split(",").map((s) => s.trim()).filter(Boolean),
+              max_hops: Number(hops.value) || 4,
+              max_turns: Number(turns.value) || 12,
+            });
+            showToast(t("saveOk"), "verified");
+            ctx.closeInspector();
+            ctx.refreshView();
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      })]);
+    },
+  });
+  root.appendChild(el("div", { class: "section-bar" }, [el("h3", { class: "panel-title", text: t("roomsTitle") }), createBtn]));
+  root.appendChild(createDataTable([
+    { label: "ID", render: (r) => el("span", { class: "mono", text: r.id }) },
+    { label: "Name", key: "name" },
+    { label: t("roomMembers"), render: (r) => el("span", { class: "mono", text: (r.members || []).join(", ") }) },
+    { label: "Fence", render: (r) => el("span", { class: "mono", text: `seq≤${r.stopped_through_seq || 0} · h${r.max_hops}/t${r.max_turns}` }) },
+    {
+      label: "Ops",
+      render: (r) => el("div", { class: "cell-actions" }, [
+        el("button", {
+          class: "btn btn-sm",
+          type: "button",
+          text: t("roomPost"),
+          onClick: (e) => {
+            e.stopPropagation();
+            const txtIn = el("textarea", { class: "textarea", placeholder: "@secretary summarize status" });
+            ctx.openInspector(`${t("roomPost")} · ${r.name}`, [txtIn], [el("button", {
+              class: "btn btn-sm btn-primary",
+              type: "button",
+              text: t("studioSend"),
+              onClick: async () => {
+                try {
+                  await ctx.api("POST", "/api/ui/rooms/post", { room_id: r.id, text: txtIn.value, dry_run: true });
+                  showToast(t("actionOk"), "verified");
+                  ctx.closeInspector();
+                  ctx.refreshView();
+                } catch (err) { showToast(err.message, "deny"); }
+              },
+            })]);
+          },
+        }),
+        el("button", {
+          class: "btn btn-sm",
+          type: "button",
+          text: t("roomMembers"),
+          onClick: (e) => {
+            e.stopPropagation();
+            const addIn = el("input", { class: "input mono", placeholder: "slug1,slug2" });
+            const rmIn = el("input", { class: "input mono", placeholder: "slug3" });
+            ctx.openInspector(`${t("roomMembers")} · ${r.name}`, [
+              el("div", { class: "field" }, [el("label", { class: "field-label", text: "Add" }), addIn]),
+              el("div", { class: "field" }, [el("label", { class: "field-label", text: "Remove" }), rmIn]),
+            ], [el("button", {
+              class: "btn btn-sm btn-primary",
+              type: "button",
+              text: t("apply"),
+              onClick: async () => {
+                try {
+                  await ctx.api("POST", "/api/ui/rooms/members", {
+                    room_id: r.id,
+                    add: addIn.value.split(",").map((s) => s.trim()).filter(Boolean),
+                    remove: rmIn.value.split(",").map((s) => s.trim()).filter(Boolean),
+                  });
+                  showToast(t("saveOk"), "verified");
+                  ctx.closeInspector();
+                  ctx.refreshView();
+                } catch (err) { showToast(err.message, "deny"); }
+              },
+            })]);
+          },
+        }),
+        el("button", {
+          class: "btn btn-sm btn-danger",
+          type: "button",
+          text: t("roomStop"),
+          onClick: async (e) => {
+            e.stopPropagation();
+            try {
+              await ctx.api("POST", "/api/ui/rooms/stop", { room_id: r.id });
+              showToast(t("actionOk"), "verified");
+              ctx.refreshView();
+            } catch (err) { showToast(err.message, "deny"); }
+          },
+        }),
+      ]),
+    },
+  ], rooms, null, createQuickStartCard({
+    icon: "studio",
+    title: t("qsRoomsTitle"),
+    desc: t("qsRoomsDesc"),
+    steps: [t("qsRoomsStep1"), t("qsRoomsStep2"), t("qsRoomsStep3")],
+    ctaLabel: t("roomCreate"),
+    onCta: () => createBtn.click(),
+    cliCmd: "jeo-bot room create triage --members secretary",
+  })));
+}
+
+async function renderVisualsSub(root, ctx) {
+  const botSlug = ctx.state.selectedBot || "secretary";
+  const fileIn = el("input", { class: "input mono", value: "overview.html" });
+  const htmlIn = el("textarea", { class: "textarea", value: "<h3>Foundry Metrics</h3><p>Sandboxed visual inheriting active theme tokens.</p>" });
+  const previewWrap = el("div", { class: "view-stack" });
+
+  const slackIn = el("textarea", { class: "textarea", value: JSON.stringify({ title: "Deploy Ready", subtitle: "Wave 4.5B", blocks: [{ type: "markdown", text: "All 10 gates green." }] }, null, 2) });
+  const slackOut = el("div");
+
+  root.appendChild(el("div", { class: "split-2" }, [
+    el("section", { class: "panel-card view-stack" }, [
+      el("h3", { class: "panel-title", text: t("visualsTitle") }),
+      el("p", { class: "field-hint", text: t("visualThemeBridgeNote") }),
+      el("div", { class: "field" }, [el("label", { class: "field-label", text: t("visualFileLabel") }), fileIn]),
+      htmlIn,
+      el("button", {
+        class: "btn btn-sm btn-primary",
+        type: "button",
+        text: t("visualSave"),
+        onClick: async () => {
+          try {
+            const vis = await ctx.api("POST", "/api/ui/visuals/save", { bot_slug: botSlug, file: fileIn.value, html: htmlIn.value });
+            clearEl(previewWrap);
+            previewWrap.appendChild(createVisualIframe(vis, ctx.state.theme, false));
+            showToast(t("saveOk"), "verified");
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      }),
+      previewWrap,
+    ]),
+    el("section", { class: "panel-card view-stack" }, [
+      el("h3", { class: "panel-title", text: t("slackValidatorTitle") }),
+      slackIn,
+      el("button", {
+        class: "btn btn-sm btn-primary",
+        type: "button",
+        text: t("slackValidate"),
+        onClick: async () => {
+          try {
+            const parsed = JSON.parse(slackIn.value);
+            const res = await ctx.api("POST", "/api/ui/slack-cards/validate", { card: parsed });
+            clearEl(slackOut);
+            slackOut.appendChild(createStateChip(res.valid ? "valid" : "denied", `${(res.issues || []).length} issues`));
+            if (res.issues && res.issues.length) {
+              slackOut.appendChild(el("pre", { class: "code-block", text: JSON.stringify(res.issues, null, 2) }));
+            }
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      }),
+      slackOut,
+    ]),
+  ]));
+}
+
+// ---------- Domain 3: Orchestrator ----------
+export async function renderOrchestratorDomain(root, ctx) {
+  const sub = ctx.state.subView;
+  root.appendChild(subtabs([
+    { id: "runs", label: t("subRuns") },
+    { id: "mail", label: t("subMail") },
+    { id: "worktrees", label: t("subWorktrees") },
+    { id: "tasks", label: t("subTasks") },
+  ], sub, (id) => ctx.setSubView(id)));
+
+  if (sub === "mail") return renderMailSub(root, ctx);
+  if (sub === "worktrees") return renderWorktreesSub(root, ctx);
+  if (sub === "tasks") return renderTasksSub(root, ctx);
+
+  const [runsRes, workersRes] = await Promise.all([
+    ctx.api("GET", "/v1/orchestration/runs").catch(() => ({ runs: [] })),
+    ctx.api("GET", "/v1/orchestration/workers").catch(() => ({ workers: [] })),
+  ]);
+  const runs = runsRes.runs || [];
+  const workers = workersRes.workers || [];
+
+  root.appendChild(kpiStrip([
+    { label: "RUNS", value: runs.length },
+    { label: "WORKERS", value: workers.length, tone: workers.length ? "rust" : "neutral" },
+    { label: t("orchDepthGauge"), value: "max 4" },
+    { label: "CIRCUIT", value: "3 fails" },
+  ]));
+
+  const dagNodes = workers.length > 0
+    ? workers.slice(0, 6).flatMap((w, i) => {
+      const n = el("div", { class: "dag-node" }, [
+        el("span", { class: "mono muted", text: w.role || `worker-${i + 1}` }),
+        el("strong", { class: "mono", text: shortDigest(w.id || w.dispatch_id) }),
+        createLivenessBadge(w.liveness || w.verdict || w.state),
+      ]);
+      return i === 0 ? [n] : [el("span", { class: "dag-arrow", text: "→" }), n];
+    })
+    : [];
+
+  if (dagNodes.length > 0) {
+    root.appendChild(el("section", { class: "bracket-card" }, [
+      el("div", { class: "panel-head" }, [el("h3", { class: "panel-title", text: t("orchRunsTitle") })]),
+      el("div", { class: "dag-row" }, dagNodes),
+    ]));
+  }
+
+  root.appendChild(createDataTable([
+    { label: "Dispatch", render: (r) => el("span", { class: "mono", text: shortDigest(r.id || r.dispatch_id) }) },
+    { label: "Bot / Role", render: (r) => el("span", { class: "mono", text: `${r.bot_slug || "—"} (${r.role || "worker"})` }) },
+    { label: "Liveness", render: (r) => createLivenessBadge(r.liveness || r.verdict || r.state) },
+    { label: "Depth", render: (r) => el("span", { class: "mono", text: `${r.depth ?? 0}/4` }) },
+    { label: "Worktree", render: (r) => el("span", { class: "mono muted", text: r.worktree_name || r.worktree_path || "—" }) },
+  ], workers, (r) => ctx.openInspector(`Worker ${shortDigest(r.id || r.dispatch_id)}`, [
+    createLivenessBadge(r.liveness || r.verdict || r.state),
+    el("p", { class: "field-hint", text: t("livenessTip") }),
+    kv([
+      ["id", r.id || r.dispatch_id || "—"],
+      ["bot", r.bot_slug || "—"],
+      ["state", r.state || "—"],
+      ["depth", `${r.depth ?? 0}/4`],
+      ["worktree", r.worktree_path || "—"],
+      ["heartbeat", formatShortTime(r.last_heartbeat_at || r.updated_at)],
+    ]),
+  ]), createQuickStartCard({
+    icon: "orchestrator",
+    title: t("qsOrchTitle"),
+    desc: t("qsOrchDesc"),
+    steps: [t("qsOrchStep1"), t("qsOrchStep2"), t("qsOrchStep3")],
+    ctaLabel: t("subWorktrees"),
+    onCta: () => ctx.setSubView("worktrees"),
+    cliCmd: "jeo-bot orch worker-list",
+  })));
+}
+
+async function renderMailSub(root, ctx) {
+  const data = await ctx.api("GET", "/v1/orchestration/mail").catch(() => ({ messages: [] }));
+  const msgs = data.messages || data.mail || [];
+  const composeBtn = el("button", {
+    class: "btn btn-sm btn-primary",
+    type: "button",
+    text: t("orchComposeMail"),
+    onClick: () => {
+      const to = el("input", { class: "input mono", placeholder: "@all | @idle | bot:secretary" });
+      const kind = el("select", { class: "select" }, ["status", "question", "handoff", "worker_done", "escalation", "decision", "reply", "cancel", "heartbeat"].map((k) => el("option", { value: k, text: k })));
+      const text = el("textarea", { class: "textarea" });
+      ctx.openInspector(t("orchComposeMail"), [
+        el("div", { class: "field" }, [el("label", { class: "field-label", text: "To" }), to]),
+        el("div", { class: "field" }, [el("label", { class: "field-label", text: "Kind" }), kind]),
+        el("div", { class: "field" }, [el("label", { class: "field-label", text: "Body" }), text]),
+      ], [el("button", {
+        class: "btn btn-sm btn-primary",
+        type: "button",
+        text: t("orchSendMail"),
+        onClick: async () => {
+          try {
+            await ctx.api("POST", "/v1/orchestration/mail/send", { to: to.value, kind: kind.value, body: text.value });
+            showToast(t("actionOk"), "verified");
+            ctx.closeInspector();
+            ctx.refreshView();
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      })]);
+    },
+  });
+  root.appendChild(el("div", { class: "section-bar" }, [el("h3", { class: "panel-title", text: t("orchMailTitle") }), composeBtn]));
+  root.appendChild(createDataTable([
+    { label: "Kind", render: (r) => el("span", { class: "tag mono", text: r.kind || "status" }) },
+    { label: "From → To", render: (r) => el("span", { class: "mono", text: `${r.sender || "—"} → ${r.recipient || r.to || "—"}` }) },
+    { label: "Priority", render: (r) => createStateChip(r.priority || "normal") },
+    { label: "Summary", render: (r) => el("span", { text: (r.body || r.summary || "").slice(0, 80) }) },
+  ], msgs));
+}
+
+async function renderWorktreesSub(root, ctx) {
+  const data = await ctx.api("GET", "/v1/worktrees").catch(() => ({ worktrees: [] }));
+  const wts = data.worktrees || [];
+  root.appendChild(el("div", { class: "section-bar" }, [
+    el("h3", { class: "panel-title", text: t("orchWorktreesTitle") }),
+    el("div", { class: "form-row" }, [
+      el("button", {
+        class: "btn btn-sm",
+        type: "button",
+        text: t("orchPrune"),
+        onClick: async () => {
+          try {
+            await ctx.api("POST", "/v1/worktrees/prune", {});
+            showToast(t("actionOk"), "verified");
+            ctx.refreshView();
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      }),
+    ]),
+  ]));
+  root.appendChild(createDataTable([
+    { label: "Name", render: (r) => el("span", { class: "mono", text: r.name || r.id || "—" }) },
+    { label: "Branch", render: (r) => el("span", { class: "mono", text: r.branch || "—" }) },
+    { label: "Dirty", render: (r) => createStateChip(r.dirty ? "stale" : "verified", r.dirty ? "DIRTY" : "CLEAN") },
+    { label: "Path", render: (r) => el("span", { class: "mono muted", text: r.path || "—" }) },
+  ], wts));
+}
+
+async function renderTasksSub(root, ctx) {
+  const tasks = ctx.state.tasks || [];
+  root.appendChild(createDataTable([
+    { label: "ID", render: (r) => el("span", { class: "mono", text: `#${r.id}` }) },
+    { label: "State", render: (r) => createStateChip(r.state) },
+    { label: "Bot", render: (r) => el("span", { class: "mono", text: r.bot_slug || "—" }) },
+    { label: "Prompt", render: (r) => el("span", { text: (r.prompt || r.title || "").slice(0, 72) }) },
+    { label: "Updated", render: (r) => el("span", { class: "mono muted", text: formatShortTime(r.updated_at) }) },
+  ], tasks));
+}
+
+// ---------- Domain 4: Automations ----------
+export async function renderAutomationsDomain(root, ctx) {
+  const sub = ctx.state.subView;
+  root.appendChild(subtabs([
+    { id: "schedules", label: t("subSchedules") },
+    { id: "lookaround", label: t("subLookAround") },
+  ], sub, (id) => ctx.setSubView(id)));
+
+  if (sub === "lookaround") return renderLookAroundSub(root, ctx);
+
+  const data = await ctx.api("GET", "/v1/automations").catch(() => ({ automations: [] }));
+  const autos = data.automations || [];
+  root.appendChild(el("div", { class: "section-bar" }, [
+    el("h3", { class: "panel-title", text: t("autoTitle") }),
+    el("div", { class: "form-row" }, [
+      el("button", {
+        class: "btn btn-sm",
+        type: "button",
+        text: t("autoWatchPr"),
+        onClick: () => {
+          const prIn = el("input", { class: "input mono", placeholder: "org/repo#42" });
+          const forIn = el("input", { class: "input mono", placeholder: "merged | checks" });
+          const promptIn = el("textarea", { class: "textarea", placeholder: "Optional wake prompt" });
+          ctx.openInspector(t("autoWatchPr"), [
+            el("div", { class: "field" }, [el("label", { class: "field-label", text: "PR" }), prIn]),
+            el("div", { class: "field" }, [el("label", { class: "field-label", text: "Condition (for)" }), forIn]),
+            el("div", { class: "field" }, [el("label", { class: "field-label", text: "Prompt" }), promptIn]),
+          ], [el("button", {
+            class: "btn btn-sm btn-primary",
+            type: "button",
+            text: t("create"),
+            onClick: async () => {
+              try {
+                await ctx.api("POST", "/v1/automations/watch-pr", {
+                  bot: ctx.state.selectedBot || "secretary",
+                  pr: prIn.value.trim(),
+                  for: forIn.value.trim() || undefined,
+                  prompt: promptIn.value.trim() || undefined,
+                });
+                showToast(t("saveOk"), "verified");
+                ctx.closeInspector();
+                ctx.refreshView();
+              } catch (e) { showToast(e.message, "deny"); }
+            },
+          })]);
+        },
+      }),
+      el("button", {
+        class: "btn btn-sm",
+        type: "button",
+        text: t("autoWatchWf"),
+        onClick: () => {
+          const runIn = el("input", { class: "input mono", placeholder: "run url or id" });
+          const repoIn = el("input", { class: "input mono", placeholder: "org/repo" });
+          const promptIn = el("textarea", { class: "textarea", placeholder: "Optional wake prompt" });
+          ctx.openInspector(t("autoWatchWf"), [
+            el("div", { class: "field" }, [el("label", { class: "field-label", text: "Run URL" }), runIn]),
+            el("div", { class: "field" }, [el("label", { class: "field-label", text: "Repo ID" }), repoIn]),
+            el("div", { class: "field" }, [el("label", { class: "field-label", text: "Prompt" }), promptIn]),
+          ], [el("button", {
+            class: "btn btn-sm btn-primary",
+            type: "button",
+            text: t("create"),
+            onClick: async () => {
+              try {
+                await ctx.api("POST", "/v1/automations/watch-workflow", {
+                  bot: ctx.state.selectedBot || "secretary",
+                  run_url: runIn.value.trim(),
+                  repo_id: repoIn.value.trim() || undefined,
+                  prompt: promptIn.value.trim() || undefined,
+                });
+                showToast(t("saveOk"), "verified");
+                ctx.closeInspector();
+                ctx.refreshView();
+              } catch (e) { showToast(e.message, "deny"); }
+            },
+          })]);
+        },
+      }),
+      el("button", {
+        class: "btn btn-sm",
+        type: "button",
+        text: t("autoTick"),
+        onClick: async () => {
+          try {
+            await ctx.api("POST", "/v1/automations/tick", { dry_run: true });
+            showToast(t("actionOk"), "verified");
+            ctx.refreshView();
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      }),
+    ]),
+  ]));
+
+  root.appendChild(createDataTable([
+    { label: "Name", render: (r) => el("span", { class: "mono", text: r.name || r.id }) },
+    { label: "Kind", render: (r) => el("span", { class: "tag mono", text: r.kind || r.trigger_kind || "cron" }) },
+    { label: "State", render: (r) => createStateChip(r.state || (r.enabled ? "active" : "paused"), `f${r.failure_streak || 0}`) },
+    { label: "Next", render: (r) => el("span", { class: "mono muted", text: formatShortTime(r.next_run_at) }) },
+  ], autos, null, createQuickStartCard({
+    icon: "automations",
+    title: t("qsAutoTitle"),
+    desc: t("qsAutoDesc"),
+    steps: [t("qsAutoStep1"), t("qsAutoStep2"), t("qsAutoStep3")],
+    ctaLabel: t("subLookAround"),
+    onCta: () => ctx.setSubView("lookaround"),
+    cliCmd: "jeo-bot automations list",
+  })));
+
+  // Event Ingest Simulator
+  const evKind = el("input", { class: "input mono", value: "pr.opened" });
+  const evPayload = el("textarea", { class: "textarea", value: JSON.stringify({ repo: "org/repo", pr: 42 }, null, 2) });
+  root.appendChild(el("section", { class: "panel-card view-stack" }, [
+    el("div", { class: "panel-head" }, [
+      el("h3", { class: "panel-title", text: t("autoEventSim") }),
+      el("button", {
+        class: "btn btn-sm btn-primary",
+        type: "button",
+        text: t("autoSendEvent"),
+        onClick: async () => {
+          try {
+            await ctx.api("POST", "/v1/events/ingest", { kind: evKind.value, payload: JSON.parse(evPayload.value) });
+            showToast(t("actionOk"), "verified");
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      }),
+    ]),
+    evKind,
+    evPayload,
+  ]));
+}
+
+async function renderLookAroundSub(root, ctx) {
+  const bot = ctx.state.selectedBot;
+  const [laRes, sugRes] = await Promise.all([
+    bot ? ctx.api("GET", `/api/ui/look-around?bot=${encodeURIComponent(bot)}`).catch(() => ({ config: {} })) : Promise.resolve({ config: {} }),
+    bot ? ctx.api("GET", `/api/ui/suggestions?bot=${encodeURIComponent(bot)}`).catch(() => ({ suggestions: [], total: 0 })) : Promise.resolve({ suggestions: [], total: 0 }),
+  ]);
+  const cfg = laRes.config || {};
+  const sugs = sugRes.suggestions || [];
+  const onChk = el("input", { type: "checkbox", checked: Boolean(cfg.on) });
+  const everySel = el("select", { class: "select select-sm" }, ["every-4h", "every-2h", "twice-daily", "mornings"].map((v) => {
+    const o = el("option", { value: v, text: v });
+    if (cfg.every === v) o.selected = true;
+    return o;
+  }));
+  const focusIn = el("input", { class: "input", value: cfg.focus || "", placeholder: "Open PRs, flaky CI, stale docs" });
+
+  root.appendChild(el("section", { class: "panel-card view-stack" }, [
+    el("div", { class: "panel-head" }, [
+      el("h3", { class: "panel-title", text: t("lookAroundTitle") }),
+      createEnforcementBadge(true, t("lookAroundAllowlist")),
+    ]),
+    el("div", { class: "form-row" }, [onChk, everySel, focusIn]),
+    el("div", { class: "form-row" }, [
+      el("button", {
+        class: "btn btn-sm btn-primary",
+        type: "button",
+        text: t("lookAroundSave"),
+        onClick: async () => {
+          try {
+            await ctx.api("POST", "/api/ui/look-around/set", { bot_slug: bot, on: onChk.checked, every: everySel.value, focus: focusIn.value });
+            showToast(t("saveOk"), "verified");
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      }),
+      el("button", {
+        class: "btn btn-sm",
+        type: "button",
+        text: t("lookAroundRun"),
+        onClick: async () => {
+          try {
+            await ctx.api("POST", "/api/ui/look-around/run", { bot_slug: bot, dry_run: true });
+            showToast(t("actionOk"), "verified");
+            ctx.refreshView();
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      }),
+    ]),
+  ]));
+
+  root.appendChild(el("section", { class: "panel-card" }, [
+    el("div", { class: "panel-head" }, [el("h3", { class: "panel-title", text: `${t("suggestionsTitle")} (${sugs.length}/${sugRes.total || sugs.length})` })]),
+    createDataTable([
+      { label: "Title", key: "title" },
+      { label: "Status", render: (r) => createStateChip(r.status || "pending") },
+      {
+        label: "Ops",
+        render: (r) => el("div", { class: "cell-actions" }, [
+          el("button", { class: "btn btn-sm btn-primary", type: "button", text: t("sugAccept"), onClick: async (e) => { e.stopPropagation(); await ctx.api("POST", "/api/ui/suggestions/accept", { id: r.id }); ctx.refreshView(); } }),
+          el("button", { class: "btn btn-sm", type: "button", text: t("sugDismiss"), onClick: async (e) => { e.stopPropagation(); await ctx.api("POST", "/api/ui/suggestions/dismiss", { id: r.id }); ctx.refreshView(); } }),
+        ]),
+      },
+    ], sugs),
+  ]));
+}
+
+// ---------- Domain 5: Knowledge & Skills ----------
+export async function renderKnowledgeDomain(root, ctx) {
+  const sub = ctx.state.subView;
+  root.appendChild(subtabs([
+    { id: "memory", label: t("subMemory") },
+    { id: "kg", label: t("subKg") },
+    { id: "skills", label: t("subSkills") },
+  ], sub, (id) => ctx.setSubView(id)));
+
+  if (sub === "kg") return renderKgSub(root, ctx);
+  if (sub === "skills") return renderSkillsSub(root, ctx);
+
+  const bot = ctx.state.selectedBot;
+  const [memRes, histRes, jRes] = await Promise.all([
+    bot ? ctx.api("GET", `/api/ui/memory/md?bot=${encodeURIComponent(bot)}`).catch(() => ({ content: "", entries: [] })) : Promise.resolve({ content: "", entries: [] }),
+    bot ? ctx.api("GET", `/api/ui/memory/history?bot=${encodeURIComponent(bot)}`).catch(() => ({ history: [] })) : Promise.resolve({ history: [] }),
+    bot ? ctx.api("GET", `/api/ui/memory/journal?bot=${encodeURIComponent(bot)}`).catch(() => ({ journal: "" })) : Promise.resolve({ journal: "" }),
+  ]);
+
+  const forgetIn = el("input", { class: "input", placeholder: "Exact fact to tombstone (14d SHA-256)…" });
+  const recallIn = el("input", { class: "input", placeholder: "FTS5 memory recall query…" });
+  const recallOut = el("div");
+  root.appendChild(el("div", { class: "alert-banner" }, [el("span", { text: t("memoryForgetWarn") })]));
+  root.appendChild(el("section", { class: "panel-card view-stack" }, [
+    el("div", { class: "panel-head" }, [
+      el("h3", { class: "panel-title", text: t("memoryTitle") }),
+      el("div", { class: "form-row" }, [
+        el("button", { class: "btn btn-sm", type: "button", text: t("memoryTidyDry"), onClick: async () => { if (!bot) return; try { await ctx.api("POST", "/api/ui/memory/tidy-up", { bot_slug: bot, dry_run: true }); showToast(t("actionOk"), "verified"); } catch (e) { showToast(e.message, "deny"); } } }),
+        el("button", { class: "btn btn-sm btn-primary", type: "button", text: t("memoryTidyApply"), onClick: async () => { if (!bot) return; try { await ctx.api("POST", "/api/ui/memory/tidy-up", { bot_slug: bot, dry_run: false }); showToast(t("actionOk"), "verified"); ctx.refreshView(); } catch (e) { showToast(e.message, "deny"); } } }),
+      ]),
+    ]),
+    el("div", { class: "form-row" }, [
+      recallIn,
+      el("button", {
+        class: "btn btn-sm",
+        type: "button",
+        text: t("memorySearchBtn"),
+        onClick: async () => {
+          if (!bot) return;
+          try {
+            const res = await ctx.api("GET", `/api/ui/memory/search?bot=${encodeURIComponent(bot)}&q=${encodeURIComponent(recallIn.value)}`);
+            clearEl(recallOut);
+            recallOut.appendChild(el("pre", { class: "code-block", text: JSON.stringify(res.hits || [], null, 2) }));
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      }),
+    ]),
+    recallOut,
+    el("div", { class: "form-row" }, [
+      forgetIn,
+      el("button", {
+        class: "btn btn-sm btn-danger",
+        type: "button",
+        text: t("memoryForget"),
+        onClick: async () => {
+          try {
+            await ctx.api("POST", "/api/ui/memory/forget", { bot_slug: bot, fact: forgetIn.value });
+            forgetIn.value = "";
+            showToast(t("actionOk"), "verified");
+            ctx.refreshView();
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      }),
+    ]),
+    el("div", { class: "split-2" }, [
+      el("div", { class: "field" }, [el("label", { class: "field-label", text: "MEMORY.md" }), el("pre", { class: "code-block editorial", text: memRes.content || "—" })]),
+      el("div", { class: "field" }, [el("label", { class: "field-label", text: t("memoryJournal") }), el("pre", { class: "code-block editorial", text: jRes.journal || "—" })]),
+    ]),
+    createDataTable([
+      { label: "Op", render: (r) => el("span", { class: "tag mono", text: r.op || r.kind || "edit" }) },
+      { label: "Summary", render: (r) => el("span", { text: r.summary || r.detail || r.id }) },
+      {
+        label: "Undo",
+        render: (r) => r.undoable === false
+          ? el("span", { class: "muted mono", text: "redacted" })
+          : el("button", { class: "btn btn-sm", type: "button", text: t("memoryUndo"), onClick: async (e) => { e.stopPropagation(); await ctx.api("POST", "/api/ui/memory/undo", { bot_slug: bot, id: r.id }); ctx.refreshView(); } }),
+      },
+    ], histRes.history || []),
+  ]));
+}
+
+async function renderKgSub(root, ctx) {
+  const bot = ctx.state.selectedBot;
+  const [ontoRes, kgRes] = await Promise.all([
+    bot ? ctx.api("GET", `/api/ui/evolve/ontology?bot=${encodeURIComponent(bot)}`).catch(() => ({})) : Promise.resolve({}),
+    bot ? ctx.api("GET", `/api/ui/kg/search?bot=${encodeURIComponent(bot)}`).catch(() => ({ stats: {}, turns: [], code_hits: [] })) : Promise.resolve({ stats: {}, turns: [], code_hits: [] }),
+  ]);
+  const stats = kgRes.stats || {};
+  const qIn = el("input", { class: "input", placeholder: "Search kg.db episodic turns & LocalCodeIndex…" });
+  const resultsWrap = el("div");
+  const usedBytes = Number(stats.db_bytes || 0);
+  const maxBytes = 256 * 1024 * 1024;
+  ctx.state.kgBytesLabel = `${(usedBytes / (1024 * 1024)).toFixed(1)} MiB`;
+
+  root.appendChild(el("section", { class: "panel-card view-stack" }, [
+    el("div", { class: "panel-head" }, [
+      el("h3", { class: "panel-title", text: t("kgTitle") }),
+      el("button", {
+        class: "btn btn-sm btn-danger",
+        type: "button",
+        text: t("kgRollback"),
+        onClick: () => ctx.openConfirmModal(t("kgRollback"), "Rollback ontology atomically using Ring-16 verified snapshot.", true, async (reason) => {
+          await ctx.api("POST", "/api/ui/evolve/ontology/rollback", { bot_slug: bot, target_version: 1, reason });
+          showToast(t("actionOk"), "verified");
+          ctx.refreshView();
+        }),
+      }),
+    ]),
+    el("div", { class: "field" }, [
+      el("label", { class: "field-label", text: `${t("kgQuotaLabel")}: ${(usedBytes / (1024 * 1024)).toFixed(1)} / 256 MiB` }),
+      createMeter(usedBytes, maxBytes, usedBytes > maxBytes * 0.85 ? "deny" : "verified"),
+    ]),
+    el("div", { class: "form-row" }, [
+      qIn,
+      el("button", {
+        class: "btn btn-sm btn-primary",
+        type: "button",
+        text: t("kgSearchBtn"),
+        onClick: async () => {
+          const res = await ctx.api("GET", `/api/ui/kg/search?bot=${encodeURIComponent(bot)}&q=${encodeURIComponent(qIn.value)}`);
+          clearEl(resultsWrap);
+          resultsWrap.appendChild(el("pre", { class: "code-block", text: JSON.stringify({ turns: res.turns || [], code_hits: res.code_hits || [] }, null, 2) }));
+        },
+      }),
+    ]),
+    resultsWrap,
+    el("pre", { class: "code-block", text: JSON.stringify(ontoRes, null, 2).slice(0, 1200) }),
+  ]));
+}
+
+async function renderSkillsSub(root, ctx) {
+  const bot = ctx.state.selectedBot;
+  const [skRes, stRes] = await Promise.all([
+    bot ? ctx.api("GET", `/api/ui/evolve/skills?bot=${encodeURIComponent(bot)}`).catch(() => ({ skills: [] })) : Promise.resolve({ skills: [] }),
+    ctx.api("GET", `/api/ui/skills/standalone${bot ? `?bot=${encodeURIComponent(bot)}` : ""}`).catch(() => ({ skills: [] })),
+  ]);
+  const skills = skRes.skills || skRes.records || [];
+  const standalone = stRes.skills || [];
+
+  root.appendChild(el("section", { class: "panel-card view-stack" }, [
+    el("div", { class: "panel-head" }, [el("h3", { class: "panel-title", text: t("skillsTitle") })]),
+    createDataTable([
+      { label: "Skill", render: (r) => el("span", { class: "mono", text: r.skill_name || r.name || r.skill_id }) },
+      { label: "State", render: (r) => createStateChip(r.state || "observed") },
+      { label: t("skillsEvalRubric"), render: (r) => el("span", { class: "mono", text: `${r.rubric_score_bps ?? "—"} bps` }) },
+      { label: t("skillsD3Preserved"), render: (r) => el("span", { class: "mono", text: `${r.d3_stage2_preserved_bps ?? "—"} bps` }) },
+      {
+        label: "Ops",
+        render: (r) => el("div", { class: "cell-actions" }, [
+          r.state === "needs_confirm" ? el("button", { class: "btn btn-sm btn-primary", type: "button", text: t("skillsPromote"), onClick: async (e) => { e.stopPropagation(); await ctx.api("POST", "/api/ui/evolve/skills/decision", { skill_id: r.skill_id, action: "approve", expected_content_sha256: r.content_sha256 }); ctx.refreshView(); } }) : null,
+          r.state === "quarantined" ? el("button", { class: "btn btn-sm", type: "button", text: t("skillsRestore"), onClick: async (e) => { e.stopPropagation(); await ctx.api("POST", "/api/ui/evolve/skills/restore", { skill_id: r.skill_id }); ctx.refreshView(); } }) : null,
+        ]),
+      },
+    ], skills, null, createQuickStartCard({
+      icon: "knowledge",
+      title: t("qsSkillsTitle"),
+      desc: t("qsSkillsDesc"),
+      steps: [t("qsSkillsStep1"), t("qsSkillsStep2"), t("qsSkillsStep3")],
+      ctaLabel: t("skillsSyncDry"),
+      onCta: async () => { await ctx.api("POST", "/api/ui/skills/sync", { dry_run: true }); showToast(t("actionOk"), "verified"); },
+      cliCmd: "jeo-bot skills sync --dry-run",
+    })),
+  ]));
+
+  root.appendChild(el("section", { class: "panel-card view-stack" }, [
+    el("div", { class: "panel-head" }, [
+      el("h3", { class: "panel-title", text: t("skillsStandaloneTitle") }),
+      el("div", { class: "form-row" }, [
+        el("button", { class: "btn btn-sm", type: "button", text: t("skillsSyncDry"), onClick: async () => { try { await ctx.api("POST", "/api/ui/skills/sync", { dry_run: true }); showToast(t("actionOk"), "verified"); } catch (e) { showToast(e.message, "deny"); } } }),
+        el("button", { class: "btn btn-sm btn-primary", type: "button", text: t("skillsSyncApply"), onClick: async () => { try { await ctx.api("POST", "/api/ui/skills/sync", { dry_run: false }); showToast(t("actionOk"), "verified"); } catch (e) { showToast(e.message, "deny"); } } }),
+        el("button", { class: "btn btn-sm btn-danger", type: "button", text: t("skillsUnsync"), onClick: async () => { try { await ctx.api("POST", "/api/ui/skills/unsync", {}); showToast(t("actionOk"), "verified"); ctx.refreshView(); } catch (e) { showToast(e.message, "deny"); } } }),
+      ]),
+    ]),
+    createDataTable([
+      { label: "Name", render: (r) => el("span", { class: "mono", text: r.name || r.slug }) },
+      { label: "TOON", render: (r) => el("span", { class: "mono", text: `${r.toon_bytes ?? "—"} / 1536 B` }) },
+      { label: "Origin", render: (r) => el("span", { class: "tag mono", text: r.origin || "canonical" }) },
+    ], standalone, async (r) => {
+      try {
+        const sname = r.name || r.slug;
+        const det = await ctx.api("GET", `/api/ui/skills/standalone/get?name=${encodeURIComponent(sname)}`);
+        ctx.openInspector(`Skill · ${sname}`, [
+          el("div", { class: "field" }, [el("label", { class: "field-label", text: "SKILL.toon" }), el("pre", { class: "code-block mono", text: det.toon || "—" })]),
+          el("div", { class: "field" }, [el("label", { class: "field-label", text: "SKILL.md" }), el("pre", { class: "code-block editorial", text: det.markdown || det.content || "—" })]),
+        ]);
+      } catch (e) { showToast(e.message, "deny"); }
+    }),
+  ]));
+}
+
+// ---------- Domain 6: Providers & JEV ----------
+export async function renderProvidersDomain(root, ctx) {
+  const sub = ctx.state.subView;
+  root.appendChild(subtabs([
+    { id: "cli", label: t("subCliAgents") },
+    { id: "api", label: t("subApiProviders") },
+    { id: "router", label: t("subRouter") },
+    { id: "jev", label: t("subJev") },
+    { id: "proxy", label: t("subProxy") },
+  ], sub, (id) => ctx.setSubView(id)));
+
+  if (sub === "api") return renderApiProvidersSub(root, ctx);
+  if (sub === "router") return renderRouterSub(root, ctx);
+  if (sub === "jev") return renderJevSub(root, ctx);
+  if (sub === "proxy") return renderProxySub(root, ctx);
+
+  const [agRes, acRes] = await Promise.all([
+    ctx.api("GET", "/api/ui/agents").catch(() => ({ agents: [] })),
+    ctx.api("GET", "/api/ui/accounts").catch(() => ({ accounts: [] })),
+  ]);
+  const agents = agRes.agents || (agRes.oauth_providers && agRes.oauth_providers.agents) || [];
+  root.appendChild(el("div", { class: "section-bar" }, [
+    el("h3", { class: "panel-title", text: t("providersCliTitle") }),
+    el("div", { class: "form-row" }, [
+      el("button", { class: "btn btn-sm", type: "button", text: t("providersRefresh"), onClick: async () => { await ctx.api("POST", "/api/ui/agents/refresh", {}); showToast(t("actionOk"), "verified"); ctx.refreshView(); } }),
+      el("button", { class: "btn btn-sm btn-primary", type: "button", text: t("providersSyncRouter"), onClick: async () => { await ctx.api("POST", "/api/ui/agents/sync-router", {}); showToast(t("actionOk"), "verified"); } }),
+    ]),
+  ]));
+  root.appendChild(createDataTable([
+    { label: "Agent", render: (r) => el("span", { class: "mono", text: r.agent || r.id || "—" }) },
+    { label: "Status", render: (r) => createStateChip(r.logged_in ? "active" : "off", r.logged_in ? "AUTH" : "OFF") },
+    { label: "Model", render: (r) => el("span", { class: "mono", text: r.default_model || "—" }) },
+    { label: "Chat", render: (r) => el("span", { class: "mono", text: r.supports_chat ? "yes" : "no" }) },
+  ], agents));
+  const accounts = acRes.accounts || [];
+  if (accounts.length > 0) {
+    root.appendChild(createDataTable([
+      { label: "Account", render: (r) => el("span", { class: "mono", text: r.id || r.label || "—" }) },
+      { label: "Provider", key: "provider" },
+      { label: "Cooldown", render: (r) => createStateChip(r.in_cooldown ? "cooldown" : "active") },
+      {
+        label: "Ops",
+        render: (r) => r.in_cooldown
+          ? el("button", {
+            class: "btn btn-sm",
+            type: "button",
+            text: t("providersClearCooldown"),
+            onClick: async (e) => {
+              e.stopPropagation();
+              try {
+                await ctx.api("POST", "/api/ui/accounts/clear-cooldown", { agent: r.provider || r.agent, account: r.id || r.label });
+                showToast(t("actionOk"), "verified");
+                ctx.refreshView();
+              } catch (err) { showToast(err.message, "deny"); }
+            },
+          })
+          : el("span", { class: "muted mono", text: "—" }),
+      },
+    ], accounts));
+  }
+}
+
+async function renderApiProvidersSub(root, ctx) {
+  const res = await ctx.api("GET", "/api/ui/providers").catch(() => ({ api_providers: [] }));
+  const providers = res.api_providers || [];
+  root.appendChild(el("div", { class: "section-bar" }, [
+    el("h3", { class: "panel-title", text: t("providersApiSubhead") }),
+    el("button", { class: "btn btn-sm btn-primary", type: "button", text: t("providersConfigureVault"), onClick: () => ctx.openVaultModal({ kind: "api_key", scope: "openai" }) }),
+  ]));
+  root.appendChild(createDataTable([
+    { label: "Provider", render: (r) => el("span", { class: "mono", text: r.provider || r.id }) },
+    { label: "Status", render: (r) => createStateChip(r.configured || r.ready ? "active" : "off") },
+    { label: "Auth Source", render: (r) => el("span", { class: "tag mono", text: r.auth_source || "vault" }) },
+    {
+      label: "Ops",
+      render: (r) => el("button", { class: "btn btn-sm", type: "button", text: t("providersConfigureVault"), onClick: (e) => { e.stopPropagation(); ctx.openVaultModal({ kind: "api_key", scope: r.provider || r.id }); } }),
+    },
+  ], providers));
+}
+
+async function renderRouterSub(root, ctx) {
+  const res = await ctx.api("GET", "/api/ui/router/config").catch(() => ({}));
+  const cfg = res.config || {};
+  const strat = el("select", { class: "select select-sm" }, ["priority", "cost", "local_first", "task_auto"].map((s) => {
+    const o = el("option", { value: s, text: s });
+    if (cfg.strategy === s) o.selected = true;
+    return o;
+  }));
+  const think = el("select", { class: "select select-sm" }, ["off", "low", "medium", "high", "max"].map((s) => {
+    const o = el("option", { value: s, text: s });
+    if (cfg.default_thinking === s) o.selected = true;
+    return o;
+  }));
+  root.appendChild(el("section", { class: "panel-card view-stack" }, [
+    el("div", { class: "panel-head" }, [el("h3", { class: "panel-title", text: t("routerTitle") }), el("span", { class: "tag mono", text: t("routerPrecedence") })]),
+    el("div", { class: "form-row" }, [
+      strat, think,
+      el("button", { class: "btn btn-sm btn-primary", type: "button", text: t("routerSaveStrategy"), onClick: async () => { try { await ctx.api("POST", "/api/ui/router/config", { action: "update_strategy", strategy: strat.value, default_thinking: think.value }); showToast(t("saveOk"), "verified"); ctx.refreshView(); } catch (e) { showToast(e.message, "deny"); } } }),
+      el("button", {
+        class: "btn btn-sm",
+        type: "button",
+        text: t("routerAddRoute"),
+        onClick: () => {
+          const prov = el("input", { class: "input mono", placeholder: "openai" });
+          const model = el("input", { class: "input mono", placeholder: "gpt-4.1" });
+          const prio = el("input", { class: "input mono", type: "number", value: "10" });
+          const tier = el("select", { class: "select" }, ["free", "local", "cheap", "standard", "premium"].map((c) => el("option", { value: c, text: c })));
+          ctx.openInspector(t("routerAddRoute"), [
+            el("div", { class: "field" }, [el("label", { class: "field-label", text: "Provider" }), prov]),
+            el("div", { class: "field" }, [el("label", { class: "field-label", text: "Model" }), model]),
+            el("div", { class: "form-grid" }, [
+              el("div", { class: "field" }, [el("label", { class: "field-label", text: "Priority" }), prio]),
+              el("div", { class: "field" }, [el("label", { class: "field-label", text: "Cost Tier" }), tier]),
+            ]),
+          ], [el("button", {
+            class: "btn btn-sm btn-primary",
+            type: "button",
+            text: t("create"),
+            onClick: async () => {
+              try {
+                await ctx.api("POST", "/api/ui/router/config", { action: "add_route", provider: prov.value.trim(), model: model.value.trim(), priority: Number(prio.value) || 10, cost_tier: tier.value });
+                showToast(t("saveOk"), "verified");
+                ctx.closeInspector();
+                ctx.refreshView();
+              } catch (e) { showToast(e.message, "deny"); }
+            },
+          })]);
+        },
+      }),
+      el("button", { class: "btn btn-sm", type: "button", text: t("routerResetHealth"), onClick: async () => { try { await ctx.api("POST", "/api/ui/router/config", { action: "reset_health" }); showToast(t("actionOk"), "verified"); } catch (e) { showToast(e.message, "deny"); } } }),
+    ]),
+    createDataTable([
+      { label: "Provider", render: (r) => el("span", { class: "mono", text: r.provider }) },
+      { label: "Model", render: (r) => el("span", { class: "mono", text: r.model }) },
+      { label: "Priority", render: (r) => el("span", { class: "mono", text: String(r.priority ?? 0) }) },
+      { label: "Cost", render: (r) => el("span", { class: "tag mono", text: r.cost_tier || "standard" }) },
+      {
+        label: "Ops",
+        render: (r) => el("button", {
+          class: "btn btn-sm btn-danger",
+          type: "button",
+          text: t("routerRemoveRoute"),
+          onClick: async (e) => {
+            e.stopPropagation();
+            try {
+              await ctx.api("POST", "/api/ui/router/config", { action: "remove_route", provider: r.provider, model: r.model });
+              showToast(t("actionOk"), "verified");
+              ctx.refreshView();
+            } catch (err) { showToast(err.message, "deny"); }
+          },
+        }),
+      },
+    ], cfg.routes || []),
+  ]));
+}
+
+async function renderJevSub(root, ctx) {
+  const res = ctx.state.selectedBot
+    ? await ctx.api("GET", `/api/ui/evolve/jev?bot=${encodeURIComponent(ctx.state.selectedBot)}`).catch(() => ({}))
+    : {};
+  const backendSel = el("select", { class: "select select-sm" }, ["offline_fallback", "local_qev_gateway", "disabled"].map((b) => el("option", { value: b, text: b })));
+  ctx.state.jevModeLabel = res.mode || res.runtime_mode || "off";
+  root.appendChild(el("section", { class: "panel-card view-stack" }, [
+    el("div", { class: "panel-head" }, [
+      el("h3", { class: "panel-title", text: t("jevTitle") }),
+      el("div", { class: "form-row" }, [
+        backendSel,
+        el("button", { class: "btn btn-sm btn-primary", type: "button", text: t("save"), onClick: async () => { await ctx.api("POST", "/api/ui/evolve/jev/backend", { backend: backendSel.value }); showToast(t("saveOk"), "verified"); ctx.refreshView(); } }),
+      ]),
+    ]),
+    el("pre", { class: "code-block", text: JSON.stringify(res, null, 2).slice(0, 1800) }),
+  ]));
+}
+
+async function renderProxySub(root, ctx) {
+  const res = await ctx.api("GET", "/api/ui/proxy/status").catch(() => ({}));
+  root.appendChild(kpiStrip([
+    { label: "ACTIVE CONNS", value: `${res.active_proxy_conns ?? 0}/${res.max_proxy_conns ?? 16}`, tone: "verified" },
+    { label: "MAX TOOLS", value: res.max_tools ?? 64 },
+    { label: "MAX IMAGES", value: res.max_images_per_request ?? 8 },
+    { label: "MAX MSGS", value: res.max_messages ?? 128 },
+  ]));
+  root.appendChild(el("div", { class: "alert-banner" }, [el("span", { text: t("proxy422Note") })]));
+  root.appendChild(createDataTable([
+    { label: "Method", render: (r) => el("span", { class: "tag mono", text: r.method }) },
+    { label: "Path", render: (r) => el("span", { class: "mono", text: r.path }) },
+    { label: "Compatibility", key: "compat" },
+  ], res.endpoints || []));
+}
+
+// ---------- Domain 7: Connectors & Extensions ----------
+export async function renderConnectorsDomain(root, ctx) {
+  const sub = ctx.state.subView;
+  root.appendChild(subtabs([
+    { id: "connectors", label: t("subConnectors") },
+    { id: "webhooks", label: t("subWebhooks") },
+    { id: "plugins", label: t("subPlugins") },
+    { id: "mcp-client", label: t("subMcpClient") },
+    { id: "mcp-server", label: t("subMcpServer") },
+  ], sub, (id) => ctx.setSubView(id)));
+
+  if (sub === "webhooks") return renderWebhooksSub(root, ctx);
+  if (sub === "plugins") return renderPluginsSub(root, ctx);
+  if (sub === "mcp-client") return renderMcpClientSub(root, ctx);
+  if (sub === "mcp-server") return renderMcpServerSub(root, ctx);
+
+  const [cRes, outRes] = await Promise.all([
+    ctx.api("GET", "/api/ui/connectors").catch(() => ({ bindings: [] })),
+    ctx.api("GET", "/api/ui/connectors/outbox").catch(() => ({ outbox: [] })),
+  ]);
+  const bindings = cRes.bindings || [];
+  const outbox = outRes.outbox || [];
+  const addBtn = el("button", {
+    class: "btn btn-sm btn-primary",
+    type: "button",
+    text: t("connectorsAdd"),
+    onClick: () => openAddConnectorDrawer(ctx),
+  });
+
+  root.appendChild(el("div", { class: "identity-diagram" }, [
+    createIcon("connectors", "ico-sm"),
+    el("span", { text: t("connectorsIdentitySplit") }),
+    createEnforcementBadge(true, "Who can ask ACL"),
+  ]));
+
+  root.appendChild(el("div", { class: "section-bar" }, [
+    el("h3", { class: "panel-title", text: t("connectorsTitle") }),
+    el("div", { class: "form-row" }, [
+      el("button", { class: "btn btn-sm", type: "button", text: t("connectorsSyncSkills"), onClick: async () => { await ctx.api("POST", "/api/ui/connectors/sync-skills", {}); showToast(t("actionOk"), "verified"); } }),
+      el("button", { class: "btn btn-sm", type: "button", text: `${t("connectorsDrainOutbox")} (${outbox.length})`, onClick: async () => { await ctx.api("POST", "/api/ui/connectors/drain-outbox", { dry_run: true }); showToast(t("actionOk"), "verified"); ctx.refreshView(); } }),
+      addBtn,
+    ]),
+  ]));
+
+  root.appendChild(createDataTable([
+    { label: "Kind", render: (r) => el("span", { class: "tag mono", text: r.kind }) },
+    { label: "Bot", render: (r) => el("span", { class: "mono", text: r.bot_slug }) },
+    { label: "Workspace ID", render: (r) => el("span", { class: "mono", text: r.workspace_id }) },
+    { label: "Members", render: (r) => el("span", { class: "mono", text: String((r.members || []).length) }) },
+    {
+      label: "Ops",
+      render: (r) => el("button", {
+        class: "btn btn-sm btn-danger",
+        type: "button",
+        text: t("delete"),
+        onClick: async (e) => {
+          e.stopPropagation();
+          await ctx.api("POST", "/api/ui/connectors/remove", { bot_slug: r.bot_slug, kind: r.kind, workspace_id: r.workspace_id });
+          ctx.refreshView();
+        },
+      }),
+    },
+  ], bindings, null, createQuickStartCard({
+    icon: "connectors",
+    title: t("qsConnectorsTitle"),
+    desc: t("qsConnectorsDesc"),
+    steps: [t("qsConnectorsStep1"), t("qsConnectorsStep2"), t("qsConnectorsStep3")],
+    ctaLabel: t("connectorsAdd"),
+    onCta: () => addBtn.click(),
+    cliCmd: "jeo-bot connector add --kind github --bot secretary",
+  })));
+}
+
+function openAddConnectorDrawer(ctx) {
+  const kind = el("select", { class: "select" }, ["github", "slack", "discord", "telegram", "linear", "google"].map((k) => el("option", { value: k, text: k })));
+  const wsId = el("input", { class: "input mono", placeholder: "org/repo or G12345" });
+  const members = el("input", { class: "input mono", placeholder: "alice,bob" });
+  ctx.openInspector(t("connectorsAdd"), [
+    el("div", { class: "field" }, [el("label", { class: "field-label", text: "Kind" }), kind]),
+    el("div", { class: "field" }, [el("label", { class: "field-label", text: "Workspace ID" }), wsId]),
+    el("div", { class: "field" }, [el("label", { class: "field-label", text: "Who can ask (members)" }), members]),
+  ], [el("button", {
+    class: "btn btn-sm btn-primary",
+    type: "button",
+    text: t("create"),
+    onClick: async () => {
+      try {
+        await ctx.api("POST", "/api/ui/connectors/add", {
+          bot_slug: ctx.state.selectedBot || "secretary",
+          kind: kind.value,
+          workspace_id: wsId.value,
+          members: members.value.split(",").map((s) => s.trim()).filter(Boolean),
+        });
+        showToast(t("saveOk"), "verified");
+        ctx.closeInspector();
+        ctx.refreshView();
+      } catch (e) { showToast(e.message, "deny"); }
+    },
+  })]);
+}
+
+async function renderWebhooksSub(root, ctx) {
+  const res = await ctx.api("GET", "/api/ui/webhooks").catch(() => ({ hooks: [] }));
+  const hooks = res.hooks || [];
+  const createBtn = el("button", {
+    class: "btn btn-sm btn-primary",
+    type: "button",
+    text: t("webhookCreate"),
+    onClick: () => {
+      const name = el("input", { class: "input mono", placeholder: "ci-alerts" });
+      const adapter = el("select", { class: "select" }, ["standard", "github", "sentry", "linear", "pagerduty", "stripe"].map((a) => el("option", { value: a, text: a })));
+      ctx.openInspector(t("webhookCreate"), [
+        el("div", { class: "field" }, [el("label", { class: "field-label", text: "Name" }), name]),
+        el("div", { class: "field" }, [el("label", { class: "field-label", text: "HMAC Adapter" }), adapter]),
+      ], [el("button", {
+        class: "btn btn-sm btn-primary",
+        type: "button",
+        text: t("create"),
+        onClick: async () => {
+          try {
+            await ctx.api("POST", "/api/ui/webhooks/create", { bot_slug: ctx.state.selectedBot || "secretary", name: name.value, adapter: adapter.value });
+            showToast(t("saveOk"), "verified");
+            ctx.closeInspector();
+            ctx.refreshView();
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      })]);
+    },
+  });
+
+  root.appendChild(el("div", { class: "section-bar" }, [
+    el("h3", { class: "panel-title", text: t("webhooksTitle") }),
+    el("div", { class: "form-row" }, [
+      el("button", {
+        class: "btn btn-sm",
+        type: "button",
+        text: t("webhookCheck"),
+        onClick: () => {
+          const ruleIn = el("input", { class: "input mono", value: "action==opened" });
+          const payIn = el("textarea", { class: "textarea", value: JSON.stringify({ action: "opened" }, null, 2) });
+          const out = el("pre", { class: "code-block", text: "—" });
+          ctx.openInspector(t("webhookCheck"), [
+            el("div", { class: "field" }, [el("label", { class: "field-label", text: "Rule" }), ruleIn]),
+            el("div", { class: "field" }, [el("label", { class: "field-label", text: "Payload" }), payIn]),
+            out,
+          ], [el("button", {
+            class: "btn btn-sm btn-primary",
+            type: "button",
+            text: t("webhookCheck"),
+            onClick: async () => {
+              try {
+                const ck = await ctx.api("POST", "/api/ui/webhooks/check", { rule: ruleIn.value, payload: JSON.parse(payIn.value), headers: {} });
+                out.textContent = JSON.stringify(ck, null, 2);
+              } catch (e) { showToast(e.message, "deny"); }
+            },
+          })]);
+        },
+      }),
+      el("button", { class: "btn btn-sm", type: "button", text: t("webhookDrain"), onClick: async () => { try { await ctx.api("POST", "/api/ui/webhooks/drain", { dry_run: true }); showToast(t("actionOk"), "verified"); } catch (e) { showToast(e.message, "deny"); } } }),
+      createBtn,
+    ]),
+  ]));
+
+  root.appendChild(createDataTable([
+    { label: "Name", render: (r) => el("span", { class: "mono", text: r.name || r.hook_id }) },
+    { label: "Adapter", render: (r) => el("span", { class: "tag mono", text: r.adapter || "standard" }) },
+    { label: "State", render: (r) => createStateChip(r.state || "live", `ep${r.epoch ?? 0}`) },
+    {
+      label: "Ops",
+      render: (r) => {
+        const hid = r.hook_id || r.id;
+        const isPaused = String(r.state || "").toLowerCase() === "paused";
+        return el("div", { class: "cell-actions" }, [
+          el("button", { class: "btn btn-sm", type: "button", text: t("webhookReveal"), onClick: (e) => { e.stopPropagation(); ctx.revealWebhookOnce(hid); } }),
+          el("button", {
+            class: "btn btn-sm",
+            type: "button",
+            text: isPaused ? t("webhookResume") : t("webhookPause"),
+            onClick: async (e) => {
+              e.stopPropagation();
+              try {
+                await ctx.api("POST", isPaused ? "/api/ui/webhooks/resume" : "/api/ui/webhooks/pause", { hook_id: hid });
+                showToast(t("actionOk"), "verified");
+                ctx.refreshView();
+              } catch (err) { showToast(err.message, "deny"); }
+            },
+          }),
+          el("button", {
+            class: "btn btn-sm",
+            type: "button",
+            text: t("webhookRotate"),
+            onClick: async (e) => {
+              e.stopPropagation();
+              try {
+                await ctx.api("POST", "/api/ui/webhooks/rotate", { hook_id: hid, stop_now: false });
+                showToast(t("actionOk"), "verified");
+                ctx.refreshView();
+              } catch (err) { showToast(err.message, "deny"); }
+            },
+          }),
+          el("button", {
+            class: "btn btn-sm btn-danger",
+            type: "button",
+            text: t("webhookStopNow"),
+            onClick: (e) => {
+              e.stopPropagation();
+              ctx.openConfirmModal(t("webhookStopNow"), "Bump webhook epoch and invalidate prior secret immediately?", false, async () => {
+                await ctx.api("POST", "/api/ui/webhooks/rotate", { hook_id: hid, stop_now: true });
+                showToast(t("actionOk"), "verified");
+                ctx.refreshView();
+              });
+            },
+          }),
+        ]);
+      },
+    },
+  ], hooks, null, createQuickStartCard({
+    icon: "connectors",
+    title: t("qsWebhooksTitle"),
+    desc: t("qsWebhooksDesc"),
+    steps: [t("qsWebhooksStep1"), t("qsWebhooksStep2"), t("qsWebhooksStep3")],
+    ctaLabel: t("webhookCreate"),
+    onCta: () => createBtn.click(),
+    cliCmd: "jeo-bot webhooks create ci-alerts --adapter github",
+  })));
+}
+
+async function renderPluginsSub(root, ctx) {
+  const res = await ctx.api("GET", "/api/ui/plugins").catch(() => ({ plugins: [] }));
+  root.appendChild(el("div", { class: "section-bar" }, [
+    el("h3", { class: "panel-title", text: t("pluginsTitle") }),
+    el("div", { class: "form-row" }, [
+      el("button", { class: "btn btn-sm", type: "button", text: t("pluginsKilllist"), onClick: async () => { await ctx.api("POST", "/api/ui/plugins/killlist/refresh", {}); showToast(t("actionOk"), "verified"); } }),
+      el("button", { class: "btn btn-sm", type: "button", text: t("pluginsDoctor"), onClick: async () => { const d = await ctx.api("GET", "/api/ui/plugins/doctor"); ctx.openInspector("Plugin Doctor", [el("pre", { class: "code-block", text: JSON.stringify(d, null, 2) })]); } }),
+    ]),
+  ]));
+  root.appendChild(createDataTable([
+    { label: "Key", render: (r) => el("span", { class: "mono", text: r.plugin_key || r.key }) },
+    { label: "Tier", render: (r) => el("span", { class: "tag mono", text: r.tier || "declarative" }) },
+    { label: "State", render: (r) => createStateChip(r.state || "discovered") },
+    {
+      label: "Ops",
+      render: (r) => {
+        const pk = r.plugin_key || r.key;
+        const enabled = String(r.state || "").toLowerCase() === "enabled" || String(r.state || "").toLowerCase() === "active";
+        return el("button", {
+          class: "btn btn-sm",
+          type: "button",
+          text: enabled ? t("pluginDisable") : t("pluginEnable"),
+          onClick: async (e) => {
+            e.stopPropagation();
+            try {
+              await ctx.api("POST", enabled ? "/api/ui/plugins/disable" : "/api/ui/plugins/enable", { plugin_key: pk });
+              showToast(t("actionOk"), "verified");
+              ctx.refreshView();
+            } catch (err) { showToast(err.message, "deny"); }
+          },
+        });
+      },
+    },
+  ], res.plugins || []));
+}
+
+async function renderMcpClientSub(root, ctx) {
+  const res = await ctx.api("GET", "/api/ui/bot-tools").catch(() => ({ tools: [] }));
+  root.appendChild(el("div", { class: "section-bar" }, [
+    el("h3", { class: "panel-title", text: t("mcpClientTitle") }),
+    el("button", { class: "btn btn-sm btn-primary", type: "button", text: t("vaultCaptureBtn"), onClick: () => ctx.openVaultModal({ kind: "mcp_relay", scope: "mcp" }) }),
+  ]));
+  root.appendChild(createDataTable([
+    { label: "Server", render: (r) => el("span", { class: "mono", text: r.name || r.server || "—" }) },
+    { label: "Transport", render: (r) => el("span", { class: "tag mono", text: r.transport || "stdio" }) },
+    { label: "Pin", render: (r) => el("span", { class: "mono muted", text: shortDigest(r.pin_sha256) }) },
+  ], res.tools || res.servers || []));
+}
+
+async function renderMcpServerSub(root, ctx) {
+  const res = await ctx.api("GET", "/api/ui/mcp/server").catch(() => ({ config: {}, tools: [] }));
+  const cfg = res.config || {};
+  const awChk = el("input", { type: "checkbox", checked: Boolean(cfg.allow_writes) });
+  root.appendChild(el("section", { class: "panel-card view-stack" }, [
+    el("div", { class: "panel-head" }, [
+      el("h3", { class: "panel-title", text: `${t("mcpServerTitle")} (${res.tool_count ?? (res.tools || []).length})` }),
+      el("label", { class: "form-row" }, [
+        awChk,
+        el("span", { class: "field-label", text: t("mcpAllowWrites") }),
+        el("button", { class: "btn btn-sm btn-primary", type: "button", text: t("save"), onClick: async () => { await ctx.api("POST", "/api/ui/mcp/server", { allow_writes: awChk.checked }); showToast(t("saveOk"), "verified"); ctx.refreshView(); } }),
+      ]),
+    ]),
+    el("pre", { class: "code-block", text: res.stdio_snippet || "jeo-bot mcp serve" }),
+    createDataTable([
+      { label: "Tool", render: (r) => el("span", { class: "mono", text: r.name }) },
+      { label: "Description", key: "description" },
+    ], res.tools || []),
+  ]));
+}
+
+// ---------- Domain 8: Governance & Cloud ----------
+export async function renderGovernanceDomain(root, ctx) {
+  const sub = ctx.state.subView;
+  root.appendChild(subtabs([
+    { id: "security", label: t("subSecurity") },
+    { id: "vault", label: t("subVault") },
+    { id: "cua", label: t("subCua") },
+    { id: "cloud", label: t("subCloud") },
+  ], sub, (id) => ctx.setSubView(id)));
+
+  if (sub === "vault") return renderVaultSub(root, ctx);
+  if (sub === "cua") return renderCuaSub(root, ctx);
+  if (sub === "cloud") return renderCloudSub(root, ctx);
+
+  const [rattle, brStatus, brProfiles] = await Promise.all([
+    ctx.api("GET", "/api/ui/security/rattle").catch(() => ({ posture: {}, fsms: [] })),
+    ctx.api("GET", "/api/ui/browser/status").catch(() => ({})),
+    ctx.api("GET", "/api/ui/browser/profiles").catch(() => ({ profiles: [] })),
+  ]);
+  const posture = rattle.posture || {};
+  const fsms = rattle.fsms || [];
+
+  root.appendChild(el("div", { class: "alert-banner" }, [
+    el("div", { class: "form-row" }, [
+      createStateChip("stale", "rattleCompilerExecuted: false"),
+      el("span", { text: rattle.rattle_note || t("rattleHonestNote") }),
+    ]),
+  ]));
+
+  root.appendChild(el("div", { class: "split-2" }, [
+    el("section", { class: "panel-card view-stack" }, [
+      el("div", { class: "panel-head" }, [el("h3", { class: "panel-title", text: t("securityEnforcedCol") }), createEnforcementBadge(true)]),
+      el("div", { class: "posture-list" }, (posture.enforced_controls || []).map((c) =>
+        el("div", { class: "posture-item" }, [
+          el("div", { class: "form-row" }, [el("strong", { text: c.control }), el("span", { class: "tag mono", text: c.layer })]),
+          el("span", { class: "field-hint", text: c.detail }),
+        ])
+      )),
+    ]),
+    el("section", { class: "panel-card view-stack" }, [
+      el("div", { class: "panel-head" }, [el("h3", { class: "panel-title", text: t("securityPromptCol") }), createEnforcementBadge(false)]),
+      el("div", { class: "posture-list" }, (posture.prompt_instructed_controls || []).map((c) =>
+        el("div", { class: "posture-item" }, [
+          el("div", { class: "form-row" }, [el("strong", { text: c.control }), el("span", { class: "tag mono", text: c.layer })]),
+          el("span", { class: "field-hint", text: c.detail }),
+        ])
+      )),
+    ]),
+  ]));
+
+  root.appendChild(el("div", { class: "rattle-grid" }, fsms.map((f) =>
+    el("article", { class: "bracket-card view-stack" }, [
+      el("div", { class: "form-row" }, [
+        createIcon("rattle", "ico-sm"),
+        el("strong", { class: "mono", text: f.name }),
+        el("span", { class: "tag mono", text: `${f.states} states` }),
+      ]),
+      el("div", { class: "pill-list" }, (f.state_names || []).map((sn) => el("span", { class: "tag mono", text: sn }))),
+      el("p", { class: "field-hint", text: f.invariant || "" }),
+    ])
+  )));
+
+  const snapUrl = el("input", { class: "input mono", placeholder: "example.com/status" });
+  root.appendChild(el("section", { class: "panel-card view-stack" }, [
+    el("div", { class: "panel-head" }, [
+      el("h3", { class: "panel-title", text: t("browserTitle") }),
+      el("div", { class: "form-row" }, [
+        el("button", {
+          class: "btn btn-sm",
+          type: "button",
+          text: t("browserCreateProfile"),
+          onClick: async () => {
+            try {
+              await ctx.api("POST", "/api/ui/browser/profiles", { space_slug: ctx.state.selectedSpace || "main" });
+              showToast(t("actionOk"), "verified");
+              ctx.refreshView();
+            } catch (e) { showToast(e.message, "deny"); }
+          },
+        }),
+        el("button", {
+          class: "btn btn-sm btn-danger",
+          type: "button",
+          text: t("browserResetProfile"),
+          onClick: async () => {
+            try {
+              await ctx.api("POST", "/api/ui/browser/profiles", { space_slug: ctx.state.selectedSpace || "main", action: "reset" });
+              showToast(t("actionOk"), "verified");
+              ctx.refreshView();
+            } catch (e) { showToast(e.message, "deny"); }
+          },
+        }),
+      ]),
+    ]),
+    el("div", { class: "form-row" }, [
+      snapUrl,
+      el("button", {
+        class: "btn btn-sm btn-primary",
+        type: "button",
+        text: t("browserSnapshot"),
+        onClick: async () => {
+          try {
+            const snap = await ctx.api("POST", "/api/ui/browser/snapshot", { space_slug: ctx.state.selectedSpace || "main", url: snapUrl.value.trim(), bot_slug: ctx.state.selectedBot || undefined });
+            ctx.openInspector(t("browserSnapshot"), [el("pre", { class: "code-block", text: JSON.stringify(snap, null, 2) })]);
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      }),
+    ]),
+    el("pre", { class: "code-block", text: JSON.stringify({ status: brStatus, profiles: brProfiles.profiles || [] }, null, 2).slice(0, 900) }),
+  ]));
+}
+
+async function renderVaultSub(root, ctx) {
+  const res = await ctx.api("GET", "/api/ui/vault/status").catch(() => ({ entries: [] }));
+  const entries = res.entries || [];
+  root.appendChild(el("div", { class: "section-bar" }, [
+    el("h3", { class: "panel-title", text: t("vaultTitle") }),
+    el("button", { class: "btn btn-sm btn-primary", type: "button", text: t("vaultCaptureBtn"), onClick: () => ctx.openVaultModal() }),
+  ]));
+  root.appendChild(createDataTable([
+    { label: "Handle", render: (r) => el("span", { class: "mono", text: r.handle || r.id }) },
+    { label: "Kind", render: (r) => el("span", { class: "tag mono", text: r.kind || "api_key" }) },
+    { label: "Scope", render: (r) => el("span", { class: "mono", text: r.scope || "—" }) },
+    { label: "Space", render: (r) => el("span", { class: "mono", text: r.space_slug || "main" }) },
+    {
+      label: "Ops",
+      render: (r) => el("button", {
+        class: "btn btn-sm btn-danger",
+        type: "button",
+        text: t("revoke"),
+        onClick: async (e) => {
+          e.stopPropagation();
+          await ctx.api("POST", "/api/ui/vault/revoke", { id: r.id || r.handle });
+          showToast(t("actionOk"), "verified");
+          ctx.refreshView();
+        },
+      }),
+    },
+  ], entries));
+}
+
+async function renderCuaSub(root, ctx) {
+  const res = await ctx.api("GET", "/api/ui/evolve/cua").catch(() => ({}));
+  root.appendChild(el("div", { class: "alert-banner" }, [el("span", { text: t("cuaDisabledNotice") })]));
+  root.appendChild(el("section", { class: "panel-card" }, [
+    el("h3", { class: "panel-title", text: t("cuaTitle") }),
+    el("pre", { class: "code-block", text: JSON.stringify(res, null, 2).slice(0, 1400) }),
+  ]));
+}
+
+async function renderCloudSub(root, ctx) {
+  const res = await ctx.api("GET", "/api/ui/cloud/status").catch(() => ({}));
+  const p5a = res.phase_5a_self_host || {};
+  root.appendChild(kpiStrip([
+    { label: "BIND", value: p5a.bind_addr || "127.0.0.1" },
+    { label: "UI SESSIONS", value: `${p5a.active_ui_session_count ?? 0}/${p5a.max_ui_sessions ?? 64}`, tone: "rust" },
+    { label: "SSE CONNS", value: `${p5a.active_sse_conns ?? 0}/${p5a.max_sse_conns ?? 16}`, tone: "verified" },
+    { label: "PROXY CONNS", value: `${p5a.active_proxy_conns ?? 0}/${p5a.max_proxy_conns ?? 16}` },
+  ]));
+  root.appendChild(el("section", { class: "panel-card view-stack" }, [
+    el("div", { class: "panel-head" }, [
+      el("h3", { class: "panel-title", text: t("cloudTitle") }),
+      el("button", {
+        class: "btn btn-sm btn-danger",
+        type: "button",
+        text: t("cloudLogoutAll"),
+        onClick: () => ctx.openConfirmModal(t("cloudLogoutAll"), t("cloudLogoutAllWarn"), false, async () => {
+          await ctx.api("POST", "/api/ui/cloud/logout-all", {});
+          showToast(t("actionOk"), "verified");
+          ctx.showAuthModal();
+        }),
+      }),
+    ]),
+    createDataTable([
+      { label: "Session Prefix (redacted)", render: (r) => el("span", { class: "mono", text: r.id_prefix }) },
+      { label: "Remaining TTL (s)", render: (r) => el("span", { class: "mono", text: String(r.remaining_ttl_secs) }) },
+    ], p5a.active_ui_sessions || []),
+    el("div", { class: "split-2" }, [
+      el("div", { class: "posture-item" }, [el("strong", { text: "Phase 5B — jeo-edge WSS Relay" }), el("span", { class: "field-hint", text: (res.phase_5b_relay && res.phase_5b_relay.note) || "Wave 5 preview." })]),
+      el("div", { class: "posture-item" }, [el("strong", { text: "Phase 5C — Managed MicroVM" }), el("span", { class: "field-hint", text: (res.phase_5c_managed_vm && res.phase_5c_managed_vm.policy_note) || "BYOK/API-only." })]),
+    ]),
+  ]));
+}

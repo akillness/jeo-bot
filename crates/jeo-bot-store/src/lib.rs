@@ -1364,6 +1364,25 @@ impl BotHome {
         Ok(fs::read_to_string(path)?)
     }
 
+    pub fn write_soul(&self, slug: &str, soul: &str) -> Result<(), StoreError> {
+        validate_bot_slug(slug)?;
+        let dir = self.bot_dir(slug);
+        if !dir.is_dir() {
+            return Err(StoreError::BotNotFound(slug.to_string()));
+        }
+        let path = dir.join("SOUL.md");
+        if path.exists() || fs::symlink_metadata(&path).is_ok() {
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(StoreError::InvalidArg(
+                    "SOUL.md must be a regular file".to_string(),
+                ));
+            }
+        }
+        write_private_file(&path, soul.as_bytes())?;
+        Ok(())
+    }
+
     pub fn read_memory_md_lines(&self, slug: &str) -> Result<Vec<String>, StoreError> {
         validate_bot_slug(slug)?;
         let path = self.bot_dir(slug).join("MEMORY.md");
@@ -4021,6 +4040,55 @@ impl StateDb {
             }),
         );
         Ok(result)
+    }
+
+    pub fn update_room_members(
+        &self,
+        room_id: &str,
+        add: &[String],
+        remove: &[String],
+    ) -> Result<RoomState, StoreError> {
+        let mut room = self.get_room(room_id)?;
+        let ts = now_iso();
+        for slug in add {
+            validate_bot_slug(slug)?;
+            if !room.members.contains(slug) {
+                room.members.push(slug.clone());
+            }
+        }
+        for slug in remove {
+            validate_bot_slug(slug)?;
+            room.members.retain(|m| m != slug);
+        }
+        if room.members.is_empty() {
+            return Err(StoreError::InvalidArg(
+                "room must keep at least one bot member".to_string(),
+            ));
+        }
+        self.with_savepoint("sp_update_room_members", |conn| {
+            for slug in add {
+                conn.execute(
+                    "INSERT OR IGNORE INTO bot_room_members(room_id, slug, stopped_through_seq, joined_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![room_id, slug, room.stopped_through_seq, ts],
+                )?;
+            }
+            for slug in remove {
+                conn.execute(
+                    "DELETE FROM bot_room_members WHERE room_id = ?1 AND slug = ?2",
+                    params![room_id, slug],
+                )?;
+            }
+            Ok(())
+        })?;
+        let _ = self.append_audit_event(
+            "room",
+            "update_members",
+            None,
+            Some(room_id),
+            json!({ "add": add, "remove": remove }),
+        );
+        self.get_room(room_id)
     }
 
     pub fn count_room_messages(&self, room_id: &str) -> Result<usize, StoreError> {

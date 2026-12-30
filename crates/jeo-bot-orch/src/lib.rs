@@ -1267,6 +1267,7 @@ fn handle_connection(
                 token,
                 limiters,
                 runtime,
+                active_proxy,
                 active_sse,
                 &mut conn_guard,
                 ui_state,
@@ -1806,8 +1807,17 @@ fn handle_connection(
     }
     if wave45_api::is_wave45_route(path) {
         let qmap = ui::parse_query_params(query).unwrap_or_default();
+        let proxy_conns = *active_proxy.lock().unwrap_or_else(|e| e.into_inner());
+        let sse_conns = *active_sse.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ctx = wave45_api::Wave45RuntimeCtx {
+            ui_state: runtime.ui.as_deref(),
+            active_proxy_conns: proxy_conns,
+            active_sse_conns: sse_conns,
+            dry_run: runtime.dry_run,
+            clear_cookie: false,
+        };
         let (status, reason, payload) =
-            wave45_api::handle_wave45_request(home, method, path, &qmap, &body);
+            wave45_api::handle_wave45_request(home, method, path, &qmap, &body, &mut ctx);
         let extra =
             wave45_api::is_wave45_no_store_route(path).then_some(("Cache-Control", "no-store"));
         return write_http_json(&stream, status, reason, &payload, extra);

@@ -35,6 +35,11 @@ pub struct McpServerOptions {
     pub allow_writes: bool,
 }
 
+/// Exported canonical list of MCP server tool definitions for the Web UI (`GET /api/ui/mcp/server`).
+pub fn mcp_server_tool_definitions() -> Value {
+    tool_definitions()
+}
+
 fn tool_definitions() -> Value {
     json!([
         {

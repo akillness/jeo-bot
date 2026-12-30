@@ -1016,6 +1016,10 @@ fn collect_existing_chrome_temp_entries(darwin_t: &Path) -> Vec<PathBuf> {
     out
 }
 
+const SECRET_DIR_SCAN_MAX_ENTRIES: usize = 256;
+const SECRET_DIR_SCAN_MAX_DEPTH: usize = 4;
+const JEO_HOME_DYNAMIC_SECRET_CAP: usize = 256;
+
 fn is_safe_secret_deny_dir(
     dir: &Path,
     user_home: Option<&Path>,
@@ -1043,15 +1047,48 @@ fn is_safe_secret_deny_dir(
     true
 }
 
+fn check_workspace_outside_secret_dir(
+    secret_dir: &Path,
+    usual: &Path,
+    workspace: &Path,
+    temp_dir: &Path,
+) -> Result<(), SandboxError> {
+    if workspace.starts_with(secret_dir) {
+        return Err(SandboxError::InvalidPath {
+            path: workspace.display().to_string(),
+            reason: format!(
+                "workspace '{}' sits inside resolved secret directory '{}' (referenced by '{}'); move the workspace outside secret directories before running sandboxed",
+                workspace.display(),
+                secret_dir.display(),
+                usual.display()
+            ),
+        });
+    }
+    if temp_dir.starts_with(secret_dir) {
+        return Err(SandboxError::InvalidPath {
+            path: temp_dir.display().to_string(),
+            reason: format!(
+                "temp directory '{}' sits inside resolved secret directory '{}' (referenced by '{}'); move temp_dir outside secret directories before running sandboxed",
+                temp_dir.display(),
+                secret_dir.display(),
+                usual.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn add_secret_target_denies(
     target: &Path,
+    usual: &Path,
     literals: &mut BTreeSet<PathBuf>,
     subpaths: &mut BTreeSet<PathBuf>,
     user_home: Option<&Path>,
     workspace: &Path,
     temp_dir: &Path,
-) {
+) -> Result<(), SandboxError> {
     if target.is_dir() {
+        check_workspace_outside_secret_dir(target, usual, workspace, temp_dir)?;
         if is_safe_secret_deny_dir(target, user_home, workspace, temp_dir) {
             push_lexical_macos_aliases(subpaths, target);
         }
@@ -1059,6 +1096,7 @@ fn add_secret_target_denies(
         push_lexical_macos_aliases(literals, target);
         push_lexical_macos_aliases(subpaths, target);
     }
+    Ok(())
 }
 
 fn add_secret_file_denies(
@@ -1068,31 +1106,60 @@ fn add_secret_file_denies(
     user_home: Option<&Path>,
     workspace: &Path,
     temp_dir: &Path,
-) {
+) -> Result<(), SandboxError> {
     push_lexical_macos_aliases(literals, usual);
     push_lexical_macos_aliases(subpaths, usual);
     if let Ok(canon) = fs::canonicalize(usual) {
         if canon != usual {
-            add_secret_target_denies(&canon, literals, subpaths, user_home, workspace, temp_dir);
+            add_secret_target_denies(
+                &canon, usual, literals, subpaths, user_home, workspace, temp_dir,
+            )?;
         }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+type DirVisitKey = (u64, u64);
+#[cfg(not(unix))]
+type DirVisitKey = PathBuf;
+
+fn dir_visit_key(path: &Path) -> Option<DirVisitKey> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        fs::canonicalize(path).ok()
     }
 }
 
+fn dir_has_entries(path: &Path) -> bool {
+    fs::read_dir(path)
+        .ok()
+        .is_some_and(|mut it| it.next().is_some())
+}
+
 fn walk_secret_dir_symlink_targets(
+    root_usual: &Path,
     dir: &Path,
     depth: usize,
     budget: &mut usize,
+    visited: &mut BTreeSet<DirVisitKey>,
     out: &mut Vec<PathBuf>,
-) {
-    if *budget == 0 {
-        return;
-    }
+) -> Result<(), SandboxError> {
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return Ok(());
     };
     for ent in entries.flatten() {
         if *budget == 0 {
-            break;
+            return Err(SandboxError::InvalidConfig(format!(
+                "secret directory '{}' exceeds sandbox symlink-traversal cap ({} entries); clean up or relocate entries before running sandboxed",
+                root_usual.display(),
+                SECRET_DIR_SCAN_MAX_ENTRIES
+            )));
         }
         *budget -= 1;
         let path = ent.path();
@@ -1101,12 +1168,81 @@ fn walk_secret_dir_symlink_targets(
         };
         if meta.file_type().is_symlink() {
             if let Ok(target) = fs::canonicalize(&path) {
-                out.push(target);
+                let is_dir = fs::metadata(&target).is_ok_and(|m| m.is_dir());
+                out.push(target.clone());
+                if is_dir {
+                    if let Some(key) = dir_visit_key(&target) {
+                        if visited.contains(&key) {
+                            continue;
+                        }
+                        if depth >= SECRET_DIR_SCAN_MAX_DEPTH {
+                            return Err(SandboxError::InvalidConfig(format!(
+                                "secret directory '{}' exceeds sandbox symlink-traversal depth cap ({}); flatten nested symlinks before running sandboxed",
+                                root_usual.display(),
+                                SECRET_DIR_SCAN_MAX_DEPTH
+                            )));
+                        }
+                        visited.insert(key);
+                        walk_secret_dir_symlink_targets(
+                            root_usual,
+                            &target,
+                            depth + 1,
+                            budget,
+                            visited,
+                            out,
+                        )?;
+                    }
+                }
             }
-        } else if meta.is_dir() && depth < 2 {
-            walk_secret_dir_symlink_targets(&path, depth + 1, budget, out);
+        } else if meta.is_dir() {
+            if let Some(key) = dir_visit_key(&path) {
+                if visited.contains(&key) {
+                    continue;
+                }
+                if depth >= SECRET_DIR_SCAN_MAX_DEPTH {
+                    if dir_has_entries(&path) {
+                        return Err(SandboxError::InvalidConfig(format!(
+                            "secret directory '{}' exceeds sandbox symlink-traversal depth cap ({}); flatten nested subdirectories before running sandboxed",
+                            root_usual.display(),
+                            SECRET_DIR_SCAN_MAX_DEPTH
+                        )));
+                    }
+                    continue;
+                }
+                visited.insert(key);
+                walk_secret_dir_symlink_targets(
+                    root_usual,
+                    &path,
+                    depth + 1,
+                    budget,
+                    visited,
+                    out,
+                )?;
+            }
         }
     }
+    Ok(())
+}
+
+fn collect_secret_dir_targets(usual: &Path) -> Result<Vec<PathBuf>, SandboxError> {
+    let mut targets = Vec::new();
+    let mut budget = SECRET_DIR_SCAN_MAX_ENTRIES;
+    let mut visited = BTreeSet::new();
+    if let Some(key) = dir_visit_key(usual) {
+        visited.insert(key);
+    }
+    let start_dir = fs::canonicalize(usual).unwrap_or_else(|_| usual.to_path_buf());
+    if start_dir.is_dir() {
+        walk_secret_dir_symlink_targets(
+            usual,
+            &start_dir,
+            0,
+            &mut budget,
+            &mut visited,
+            &mut targets,
+        )?;
+    }
+    Ok(targets)
 }
 
 fn add_secret_dir_denies(
@@ -1116,19 +1252,26 @@ fn add_secret_dir_denies(
     user_home: Option<&Path>,
     workspace: &Path,
     temp_dir: &Path,
-) {
+) -> Result<(), SandboxError> {
     push_lexical_macos_aliases(subpaths, usual);
+    if fs::metadata(usual).is_ok_and(|m| m.is_dir()) {
+        check_workspace_outside_secret_dir(usual, usual, workspace, temp_dir)?;
+    }
     if let Ok(canon) = fs::canonicalize(usual) {
+        if canon.is_dir() {
+            check_workspace_outside_secret_dir(&canon, usual, workspace, temp_dir)?;
+        }
         if canon != usual && is_safe_secret_deny_dir(&canon, user_home, workspace, temp_dir) {
             push_lexical_macos_aliases(subpaths, &canon);
         }
     }
-    let mut targets = Vec::new();
-    let mut budget = 256usize;
-    walk_secret_dir_symlink_targets(usual, 0, &mut budget, &mut targets);
+    let targets = collect_secret_dir_targets(usual)?;
     for target in targets {
-        add_secret_target_denies(&target, literals, subpaths, user_home, workspace, temp_dir);
+        add_secret_target_denies(
+            &target, usual, literals, subpaths, user_home, workspace, temp_dir,
+        )?;
     }
+    Ok(())
 }
 
 fn is_dynamic_jeo_secret_name(name: &str) -> bool {
@@ -1337,7 +1480,7 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
                 user_home_ref,
                 &validated.workspace,
                 &canon_tmp,
-            );
+            )?;
         }
     }
     if spec.jeo_bot_home != validated.jeo_bot_home {
@@ -1349,14 +1492,23 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
                 user_home_ref,
                 &validated.workspace,
                 &canon_tmp,
-            );
+            )?;
         }
     }
     if let Ok(entries) = fs::read_dir(&validated.jeo_bot_home) {
-        for ent in entries.flatten().take(256) {
+        let mut matched_dynamic = 0usize;
+        for ent in entries.flatten() {
             let fname = ent.file_name();
             if !is_dynamic_jeo_secret_name(&fname.to_string_lossy()) {
                 continue;
+            }
+            matched_dynamic += 1;
+            if matched_dynamic > JEO_HOME_DYNAMIC_SECRET_CAP {
+                return Err(SandboxError::InvalidConfig(format!(
+                    "JEO_BOT_HOME '{}' has more than {} dynamic secret entries matching state.db*/kg.db*/vault.*/activity*; clean up stale backups before running sandboxed",
+                    validated.jeo_bot_home.display(),
+                    JEO_HOME_DYNAMIC_SECRET_CAP
+                )));
             }
             let p = ent.path();
             if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -1367,25 +1519,28 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
                     user_home_ref,
                     &validated.workspace,
                     &canon_tmp,
-                );
+                )?;
             }
         }
     }
     if let Some(home) = user_home_ref {
         let mut user_home_variants = BTreeSet::new();
         push_lexical_macos_aliases(&mut user_home_variants, home);
-        for uhv in &user_home_variants {
-            for dir in USER_HOME_SECRET_DIRS {
-                add_secret_dir_denies(
-                    &uhv.join(dir),
-                    &mut secret_literals,
-                    &mut secret_subpaths,
-                    user_home_ref,
-                    &validated.workspace,
-                    &canon_tmp,
-                );
+        for dir in USER_HOME_SECRET_DIRS {
+            for uhv in &user_home_variants {
+                push_lexical_macos_aliases(&mut secret_subpaths, &uhv.join(dir));
             }
-            for file in USER_HOME_SECRET_FILES {
+            add_secret_dir_denies(
+                &home.join(dir),
+                &mut secret_literals,
+                &mut secret_subpaths,
+                user_home_ref,
+                &validated.workspace,
+                &canon_tmp,
+            )?;
+        }
+        for file in USER_HOME_SECRET_FILES {
+            for uhv in &user_home_variants {
                 add_secret_file_denies(
                     &uhv.join(file),
                     &mut secret_literals,
@@ -1393,7 +1548,7 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
                     user_home_ref,
                     &validated.workspace,
                     &canon_tmp,
-                );
+                )?;
             }
         }
     }
@@ -1628,7 +1783,8 @@ pub fn build_bwrap_args(spec: &SandboxSpec) -> Result<Vec<String>, SandboxError>
             args.extend(["--tmpfs".to_string(), d.to_string_lossy().to_string()]);
         }
     }
-    // Pass 7 M-1: Also mask canonical targets of symlinked `$JEO_BOT_HOME` secrets resolving outside `jeo_home`.
+    // Pass 7 M-1 / R7-L1: Also mask canonical targets of symlinked `$JEO_BOT_HOME` secrets
+    // (filtering names BEFORE counting the cap) resolving outside `jeo_home`.
     for file in JEO_BOT_HOME_SECRET_FILES {
         let usual = jeo_home.join(file);
         if fs::symlink_metadata(&usual).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -1648,19 +1804,57 @@ pub fn build_bwrap_args(spec: &SandboxSpec) -> Result<Vec<String>, SandboxError>
             }
         }
     }
+    if let Ok(entries) = fs::read_dir(&jeo_home) {
+        let mut matched_dynamic = 0usize;
+        for ent in entries.flatten() {
+            let fname = ent.file_name();
+            if !is_dynamic_jeo_secret_name(&fname.to_string_lossy()) {
+                continue;
+            }
+            matched_dynamic += 1;
+            if matched_dynamic > JEO_HOME_DYNAMIC_SECRET_CAP {
+                return Err(SandboxError::InvalidConfig(format!(
+                    "JEO_BOT_HOME '{}' has more than {} dynamic secret entries matching state.db*/kg.db*/vault.*/activity*; clean up stale backups before running sandboxed",
+                    jeo_home.display(),
+                    JEO_HOME_DYNAMIC_SECRET_CAP
+                )));
+            }
+            let p = ent.path();
+            if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+                if let Ok(canon) = fs::canonicalize(&p) {
+                    if canon.is_file()
+                        && canon != ws
+                        && !ws.starts_with(&canon)
+                        && !tmp.starts_with(&canon)
+                        && !canon.starts_with(&jeo_home)
+                    {
+                        args.extend([
+                            "--ro-bind".to_string(),
+                            "/dev/null".to_string(),
+                            canon.to_string_lossy().to_string(),
+                        ]);
+                    }
+                }
+            }
+        }
+    }
 
     if let Some(ref home) = spec.user_home {
         for dir in USER_HOME_SECRET_DIRS {
             let usual = home.join(dir);
             let p = resolve_canonical_for_sandbox(&usual);
-            if p.exists() && is_safe_secret_deny_dir(&p, Some(home.as_path()), &ws, &tmp) {
-                args.extend(["--tmpfs".to_string(), p.to_string_lossy().to_string()]);
+            if p.exists() {
+                if p.is_dir() {
+                    check_workspace_outside_secret_dir(&p, &usual, &ws, &tmp)?;
+                }
+                if is_safe_secret_deny_dir(&p, Some(home.as_path()), &ws, &tmp) {
+                    args.extend(["--tmpfs".to_string(), p.to_string_lossy().to_string()]);
+                }
             }
-            let mut nested_targets = Vec::new();
-            let mut budget = 256usize;
-            walk_secret_dir_symlink_targets(&usual, 0, &mut budget, &mut nested_targets);
+            let nested_targets = collect_secret_dir_targets(&usual)?;
             for target in nested_targets {
                 if target.is_dir() {
+                    check_workspace_outside_secret_dir(&target, &usual, &ws, &tmp)?;
                     if is_safe_secret_deny_dir(&target, Some(home.as_path()), &ws, &tmp) {
                         args.extend(["--tmpfs".to_string(), target.to_string_lossy().to_string()]);
                     }
@@ -2410,6 +2604,117 @@ mod tests {
         let sym = base.join("proj_link");
         std::os::unix::fs::symlink(&proj_upper, &sym).unwrap();
         assert!(validate_non_symlink_workspace_dir(&sym).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r7_l1_secret_scan_filters_first_follows_nested_symlinks_handles_cycles_and_fails_closed() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-sb-r7l1-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let user_home = base.join("home");
+        let ssh = user_home.join(".ssh");
+        let aws = user_home.join(".aws");
+        let dotfiles = user_home.join("dotfiles");
+        let vault_ext = base.join("vault_ext/sub");
+        let jeo_home = base.join("jeo");
+        let ws = base.join("ws");
+        let tmp = base.join("tmp");
+        fs::create_dir_all(&ssh).unwrap();
+        fs::create_dir_all(dotfiles.join("aws/ws")).unwrap();
+        fs::create_dir_all(dotfiles.join("keys")).unwrap();
+        fs::create_dir_all(&vault_ext).unwrap();
+        fs::create_dir_all(&jeo_home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+
+        let real_bak = dotfiles.join("real-state.db.bak");
+        let nested_key = vault_ext.join("id_nested");
+        fs::write(&real_bak, "SECRET\n").unwrap();
+        fs::write(&nested_key, "SECRET\n").unwrap();
+        fs::write(dotfiles.join("aws/credentials"), "SECRET\n").unwrap();
+
+        // 1. ~1,500 ordinary files + linked state.db.bak in JEO_BOT_HOME MUST still deny real target
+        for i in 0..1500 {
+            fs::write(jeo_home.join(format!("note-{i:04}.txt")), "ok").unwrap();
+        }
+        std::os::unix::fs::symlink(&real_bak, jeo_home.join("state.db.bak")).unwrap();
+
+        // 2. Nested linked folder inside ~/.ssh/keys + symlink cycle back to ~/.ssh
+        std::os::unix::fs::symlink(dotfiles.join("keys"), ssh.join("keys")).unwrap();
+        std::os::unix::fs::symlink(&vault_ext, dotfiles.join("keys/sub")).unwrap();
+        std::os::unix::fs::symlink(&ssh, dotfiles.join("keys/self_loop")).unwrap();
+
+        let spec = SandboxSpec {
+            mode: SandboxMode::Enforce,
+            egress: SandboxEgressPolicy::Deny,
+            workspace: ws.clone(),
+            temp_dir: tmp.clone(),
+            jeo_bot_home: jeo_home.clone(),
+            user_home: Some(user_home.clone()),
+            extra_write_allow: vec![],
+            extra_write_literal_files: vec![],
+            validated_git_paths: ValidatedGitWorktreePaths::default(),
+        };
+        let sb = render_seatbelt_profile(&spec).unwrap();
+        let bwrap = build_bwrap_args(&spec).unwrap();
+        let canon_bak = fs::canonicalize(&real_bak).unwrap();
+        let canon_vault = fs::canonicalize(&vault_ext).unwrap();
+        assert!(
+            sb.contains(&canon_bak.to_string_lossy().to_string()),
+            "Seatbelt missed linked state.db.bak after 1500 ordinary files"
+        );
+        assert!(
+            bwrap
+                .iter()
+                .any(|a| a == &canon_bak.to_string_lossy().to_string()),
+            "bwrap missed linked state.db.bak after 1500 ordinary files"
+        );
+        assert!(
+            sb.contains(&canon_vault.to_string_lossy().to_string()),
+            "Seatbelt missed nested symlink target inside ~/.ssh/keys"
+        );
+        assert!(
+            bwrap
+                .iter()
+                .any(|a| a == &canon_vault.to_string_lossy().to_string()),
+            "bwrap missed nested symlink target inside ~/.ssh/keys"
+        );
+
+        // 3. Workspace inside resolved ~/.aws target MUST fail closed with InvalidPath
+        std::os::unix::fs::symlink(dotfiles.join("aws"), &aws).unwrap();
+        let ws_inside_aws = SandboxSpec {
+            workspace: dotfiles.join("aws/ws"),
+            ..spec.clone()
+        };
+        assert!(matches!(
+            render_seatbelt_profile(&ws_inside_aws),
+            Err(SandboxError::InvalidPath { .. })
+        ));
+        assert!(matches!(
+            build_bwrap_args(&ws_inside_aws),
+            Err(SandboxError::InvalidPath { .. })
+        ));
+        let _ = fs::remove_file(&aws);
+
+        // 4. >256 entries in ~/.ssh MUST fail closed with InvalidConfig
+        for i in 0..270 {
+            fs::write(ssh.join(format!("k-{i:03}")), "x").unwrap();
+        }
+        assert!(matches!(
+            render_seatbelt_profile(&spec),
+            Err(SandboxError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            build_bwrap_args(&spec),
+            Err(SandboxError::InvalidConfig(_))
+        ));
 
         let _ = fs::remove_dir_all(&base);
     }
