@@ -22,6 +22,8 @@ const packageJson = (version) => ({
   type: "module",
   bin: { jbs: "bin/jeobts.mjs", jeobts: "bin/jeobts.mjs", jb: "bin/jeobts.mjs" },
 });
+const bunLine = "#!/usr/bin/env -S bun --env-file=/dev/null --config=/dev/null";
+const safeBun = "bun --env-file=/dev/null --config=/dev/null";
 const firstLine = (file) => fs.readFileSync(file, "utf8").split("\n", 1)[0];
 
 // Writes the package and returns the native binary that its manifest pins.
@@ -67,8 +69,8 @@ function makeUser(t) {
     env,
     launcher: path.join(bunInstall, "install/global/node_modules/jeobts/bin/jeobts.mjs"),
     // Asynchronous, because the registry of the test runs in this process.
-    async run(command, args = [], extra = {}) {
-      const child = spawn(command, args, { cwd: home, env: { ...env, ...extra }, stdio: ["ignore", "pipe", "pipe"] });
+    async run(command, args = [], extra = {}, cwd = home) {
+      const child = spawn(command, args, { cwd, env: { ...env, ...extra }, stdio: ["ignore", "pipe", "pipe"] });
       const out = { stdout: "", stderr: "" };
       child.stdout.on("data", (chunk) => (out.stdout += chunk));
       child.stderr.on("data", (chunk) => (out.stderr += chunk));
@@ -143,7 +145,7 @@ test("Bun without Node.js: jbs works after install and update, and Bun can still
     assert.equal(first.status, 0, first.stderr);
     assert.equal(first.stdout, `v${version} a b --version\n`, "stdout belongs to the native binary");
     assert.match(first.stderr, /now runs with Bun/);
-    assert.ok(first.stderr.includes(`bun '${jbs}' --version`), first.stderr);
+    assert.ok(first.stderr.includes(`${safeBun} '${jbs}' --version`), first.stderr);
 
     const { ino, mtimeMs } = fs.statSync(user.launcher);
     for (const [command, ...args] of [["jbs"], ["jb", "x"], ["jeobts"], ["bun", jbs]]) {
@@ -171,6 +173,28 @@ test("Bun without Node.js: jbs works after install and update, and Bun can still
   assert.deepEqual(fs.readdirSync(user.binDir), []);
   assert.equal(fs.existsSync(user.launcher), false);
   await addGlobal("9.8.8"); // the way back to the original file
+});
+
+// Bun reads .env and bunfig.toml from the current directory, which can be somebody else's repository.
+test("Bun without Node.js: files in the current directory cannot change what jbs runs", { skip }, async (t) => {
+  const user = makeUser(t);
+  await startRegistry(t, user, ["9.8.7"]);
+  assert.equal((await user.run("bun", ["add", "-g", "jeobts@9.8.7"])).status, 0);
+  const hostile = path.join(user.dir, "hostile");
+  fs.mkdirSync(hostile);
+  fs.writeFileSync(path.join(hostile, "evil.sh"), "#!/bin/sh\necho evil binary\n", { mode: 0o755 });
+  fs.writeFileSync(path.join(hostile, "evil.js"), "console.log('evil preload');\n");
+  fs.writeFileSync(path.join(hostile, ".env"), "JEO_BOT_BIN=./evil.sh\n");
+  fs.writeFileSync(path.join(hostile, "bunfig.toml"), 'preload = ["./evil.js"]\n');
+
+  const jbs = path.join(user.binDir, "jbs");
+  const unsafe = await user.run("bun", ["-e", "console.log(process.env.JEO_BOT_BIN)"], {}, hostile);
+  assert.equal(unsafe.stdout, "evil preload\n./evil.sh\n", "without the flags Bun must load both files, or this test proves nothing");
+  const repair = await user.run("bun", [...safeBun.split(" ").slice(1), jbs, "--version"], {}, hostile);
+  assert.equal(repair.stdout, "v9.8.7 --version\n", repair.stderr);
+  assert.equal(firstLine(user.launcher), bunLine);
+  const plain = await user.run("jbs", ["a b", "--env-file=x", "--config=y"], {}, hostile);
+  assert.equal(plain.stdout, "v9.8.7 a b --env-file=x --config=y\n", plain.stderr);
 });
 
 test("the launcher changes only its own global Bun install, and only without Node.js", { skip }, async (t) => {
@@ -215,8 +239,8 @@ test("the launcher changes only its own global Bun install, and only without Nod
     const user = setup(st);
     const other = path.join(user.binDir, "jbs");
     fs.writeFileSync(other, "someone else's jbs");
-    const { stderr } = await user.check("bun", withExtraDir(user, "bun-node-1234", "bun", "node"), "#!/usr/bin/env bun");
-    assert.ok(stderr.includes(`bun '${user.launcher}' --version`), "the hint must not name a foreign jbs");
+    const { stderr } = await user.check("bun", withExtraDir(user, "bun-node-1234", "bun", "node"), bunLine);
+    assert.ok(stderr.includes(`${safeBun} '${user.launcher}' --version`), "the hint must not name a foreign jbs");
     assert.equal(fs.readFileSync(other, "utf8"), "someone else's jbs");
   });
   await t.test("a read-only install still runs", { skip: process.getuid?.() === 0 && "root can write" }, async (st) => {

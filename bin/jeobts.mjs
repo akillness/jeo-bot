@@ -318,6 +318,11 @@ function isOnPath(name) {
     .some((dir) => dir && !path.basename(dir).startsWith("bun-node") && isExecutableFile(path.join(dir, name)));
 }
 
+// These options stop Bun from reading .env and bunfig.toml in the current directory. Those can belong
+// to a cloned repository and would otherwise run its code or choose another binary. On Windows, Bun's
+// own jbs.exe starts plain `bun` when Node.js is missing, so there the docs recommend the installer.
+const safeBun = "bun --env-file=/dev/null --config=/dev/null";
+
 // `bun add -g` links `jbs` to this file, and the first line of this file asks for Node.js. With
 // Bun alone, plain `jbs` therefore fails until this copy asks for Bun instead. Bun's links stay as
 // they are: when other files replace them, Bun 1.5 can no longer update or cleanly remove the package.
@@ -341,15 +346,15 @@ function useBunWithoutNode() {
     const source = fs.readFileSync(scriptPath, "utf8");
     if (!source.startsWith(nodeLine)) return;
     // A new file, because this one can share its content with Bun's package cache (hard link).
-    fs.writeFileSync(temporary, `#!/usr/bin/env bun\n${source.slice(nodeLine.length)}`, { flag: "wx" });
+    fs.writeFileSync(temporary, `#!/usr/bin/env -S ${safeBun}\n${source.slice(nodeLine.length)}`, { flag: "wx" });
     fs.chmodSync(temporary, fs.statSync(scriptPath).mode & 0o777);
     fs.renameSync(temporary, scriptPath);
     console.error("JeoBts: Node.js was not found, so the jbs command now runs with Bun.");
-    console.error(`  After every update with Bun, run this once: bun ${command} --version`);
+    console.error(`  After every update with Bun, run this once: ${safeBun} ${command} --version`);
   } catch (err) {
     fs.rmSync(temporary, { force: true });
     if (tty.isatty(2)) {
-      console.error(`JeoBts: plain jbs needs Node.js here (${err.message}). Use: bun ${command}`);
+      console.error(`JeoBts: plain jbs needs Node.js here (${err.message}). Use: ${safeBun} ${command}`);
     }
   }
 }

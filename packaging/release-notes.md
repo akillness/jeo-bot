@@ -12,9 +12,16 @@ With Bun:
 ```bash
 bun remove -g jeobts               # only if an older version is installed
 bun add -g @URL@/jeobts-@VERSION@.tgz
-bun ~/.bun/bin/jbs --version       # only on macOS and Linux without Node.js
 jbs
 ```
+
+On macOS and Linux without Node.js, run this once after every install and update:
+
+```bash
+bun --env-file=/dev/null --config=/dev/null ~/.bun/bin/jbs --version
+```
+
+On Windows without Node.js, use the installer instead of Bun.
 
 `SHA256SUMS` lists the hash of every file.
 

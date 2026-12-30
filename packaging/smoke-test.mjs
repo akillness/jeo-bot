@@ -87,7 +87,8 @@ try {
       fs.mkdirSync(tools);
       fs.symlinkSync(await run("bun", ["-e", "console.log(process.execPath)"], bunEnv), path.join(tools, "bun"));
       const bunOnly = { ...offline, PATH: `${tools}:${path.join(bunEnv.BUN_INSTALL, "bin")}` };
-      assert.equal(await run("bun", [bin("jbs"), "--version"], bunOnly), expected);
+      const safe = ["--env-file=/dev/null", "--config=/dev/null"];
+      assert.equal(await run("bun", [...safe, bin("jbs"), "--version"], bunOnly), expected);
       assert.equal(await run("jbs", ["--version"], bunOnly), expected);
     }
   } else {
