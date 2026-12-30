@@ -11,8 +11,8 @@ mod tui;
 
 use jeo_bot_bots::{
     estimate_tokens, probe_claude_cli, AddChannelParams, AddRouteParams, AskOptions,
-    BotOrchestrator, ChannelListenOptions, ChatMessage, ChatOutcome, ChatSubmission,
-    CreateBotParams, EditBotParams, ProviderKind, SubmitTaskOptions, TaskExecutor,
+    BotOrchestrator, ChannelListenOptions, ChatMessage, CreateBotParams, EditBotParams,
+    ProviderKind, SubmitTaskOptions, TaskExecutor,
 };
 use jeo_bot_orch::{
     list_backends, orch_status, probe_tmux, serve_ui_with, serve_with, HostOptions, ServeConfig,
@@ -26,8 +26,8 @@ use jeo_bot_policy::{
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{
     parse_execution_mode, AccessMode, AgentRole, ChannelEnvStatus, ChannelKind, CostTier,
-    DelegationOrigin, DeliveryMode, ExecutionMode, OrchBackendKind, RouterProfile, RoutingStrategy,
-    ScheduleKind, TaskActivityEvent, TaskState, ThinkingLevel,
+    DeliveryMode, ExecutionMode, OrchBackendKind, RouterProfile, RoutingStrategy, ScheduleKind,
+    TaskActivityEvent, TaskState, ThinkingLevel,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -1875,8 +1875,7 @@ fn run_tui_session(
     app.managed_account = default_opts.managed_account.clone();
     let mut last_evolve_wm = orch.evolve_poll_watermark();
 
-    let mut history_parent: Option<u64> = None;
-    let mut team_runs = team_chat::TuiRuns::default();
+    let mut chat = team_chat::TuiChat::default();
     let res = tui::run_tui_loop_with_term(&mut app, ev_rx, |action, app, term| match action {
         tui::TuiAction::SubmitPrompt { prompt } => {
             if orch.show_bot(&app.active_bot).is_err() {
@@ -1895,36 +1894,7 @@ fn run_tui_session(
             } else {
                 None
             };
-            let chat = ChatSubmission {
-                bot_slug: app.active_bot.clone(),
-                prompt,
-                opts: SubmitTaskOptions {
-                    ask,
-                    mode: Some(app.mode.clone()),
-                    title: None,
-                    parent_task_id: history_parent,
-                    session_id: None,
-                    require_confirm: false,
-                    http_origin: false,
-                },
-                origin: DelegationOrigin::Tui,
-                auto_parent: true,
-            };
-            match orch
-                .submit_chat_or_team(Some(&exec), chat)
-                .map_err(|e| e.to_string())?
-            {
-                ChatOutcome::Task { task, notice } => {
-                    history_parent = Some(task.id);
-                    let queued = format!("Queued #{} {}", task.id, task.title);
-                    app.notice = Some(notice.unwrap_or(queued));
-                }
-                ChatOutcome::Run(run) => {
-                    team_runs.add(&run);
-                    app.notice = Some(format!("The team works on it ({})", run.id));
-                }
-            }
-            Ok(())
+            chat.submit(orch, &exec, app, (prompt, ask))
         }
         tui::TuiAction::FollowUp { task_id, prompt } => {
             let mut ask = default_opts.clone();
@@ -1948,7 +1918,7 @@ fn run_tui_session(
                     },
                 )
                 .map_err(|e| e.to_string())?;
-            history_parent = Some(task.id);
+            chat.restart(Some(task.id));
             app.notice = Some(format!("Follow-up #{} -> parent #{task_id}", task.id));
             Ok(())
         }
@@ -2021,7 +1991,7 @@ fn run_tui_session(
             Ok(bot) => {
                 app.active_bot = bot.slug;
                 app.dry_run = default_opts.dry_run;
-                history_parent = None;
+                chat.restart(None);
                 let (m, th, src) = compute_mode_and_thinking(orch, &app.active_bot, &default_opts);
                 app.mode = m;
                 app.thinking = th;
@@ -2046,7 +2016,7 @@ fn run_tui_session(
             Ok(())
         }
         tui::TuiAction::NewConversation => {
-            history_parent = None;
+            chat.restart(None);
             app.notice = Some("Started a new conversation thread".to_string());
             Ok(())
         }
@@ -2065,7 +2035,7 @@ fn run_tui_session(
         }
         tui::TuiAction::SyncExternal => {
             let _ = tui::sync_external_db_events(&orch.home, app, &mut last_seen_event_id);
-            team_runs.refresh(orch, app);
+            chat.runs.refresh(orch, app);
             let wm = orch.evolve_poll_watermark();
             if wm != last_evolve_wm {
                 last_evolve_wm = wm;
@@ -2240,22 +2210,20 @@ fn run_tui_session(
             } else {
                 None
             };
+            let mut opts = SubmitTaskOptions {
+                ask,
+                mode: Some(app.mode.clone()),
+                title: Some(format!("code: {prompt}")),
+                parent_task_id: None,
+                session_id: None,
+                require_confirm: !default_opts.dry_run,
+                http_origin: false,
+            };
+            chat.link(&mut opts);
             let task = exec
-                .submit_task(
-                    &app.active_bot,
-                    &prompt,
-                    SubmitTaskOptions {
-                        ask,
-                        mode: Some(app.mode.clone()),
-                        title: Some(format!("code: {prompt}")),
-                        parent_task_id: history_parent,
-                        session_id: None,
-                        require_confirm: !default_opts.dry_run,
-                        http_origin: false,
-                    },
-                )
+                .submit_task(&app.active_bot, &prompt, opts)
                 .map_err(|e| e.to_string())?;
-            history_parent = Some(task.id);
+            chat.said(task.id);
             app.notice = Some(format!("Coding #{} {}", task.id, task.title));
             Ok(())
         }
@@ -2851,6 +2819,7 @@ fn run_repl_io<R: BufRead, W: Write>(
     let mut team = team_chat::PlainTeam::default();
     let mut last_task_id: Option<u64> = None;
     loop {
+        team.catch_up(orch, &mut history, writer);
         if let Some(ref slug) = active_bot {
             let (mode, th, _) = compute_mode_and_thinking(orch, slug, &default_opts);
             let _ = write!(writer, "jbs [@{slug} | {mode} | think:{th}]> ");
@@ -3005,6 +2974,7 @@ fn run_repl_io<R: BufRead, W: Write>(
                 }
                 "/new" => {
                     history.clear();
+                    team.new_conversation();
                     last_task_id = None;
                     println!("Started a new conversation.");
                 }
@@ -3175,8 +3145,13 @@ fn run_repl_io<R: BufRead, W: Write>(
                                                 "  confirmed #{tid} -> {}",
                                                 t.state.short_pill()
                                             );
-                                            if t.execution_options.delegation.is_some() {
-                                                team.follow(orch, &mut history, writer);
+                                            if let Some(run) = &t.execution_options.delegation {
+                                                team.follow(
+                                                    orch,
+                                                    &mut history,
+                                                    &run.run_id,
+                                                    writer,
+                                                );
                                             }
                                         }
                                         Err(e) => println!("error: {e}"),
@@ -3192,8 +3167,8 @@ fn run_repl_io<R: BufRead, W: Write>(
                     Ok(tid) => match orch.cancel_task(tid, Some("cancelled from REPL")) {
                         Ok(t) => {
                             println!("  cancelled #{tid} ({})", t.state.short_pill());
-                            if t.execution_options.delegation.is_some() {
-                                team.follow(orch, &mut history, writer);
+                            if let Some(run) = &t.execution_options.delegation {
+                                team.follow(orch, &mut history, &run.run_id, writer);
                             }
                         }
                         Err(e) => println!("error: {e}"),

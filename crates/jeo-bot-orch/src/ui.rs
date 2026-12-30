@@ -57,6 +57,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod chat_links;
 mod host_loops;
 pub(crate) mod hosting;
 pub(crate) mod static_assets;
@@ -4941,6 +4942,13 @@ fn handle_ui_agents_sync_router(
     }
 }
 
+/// The newest task when the owner reset the chat with this bot; 0 without a reset.
+fn reset_after(ui_state: &UiServerState, bot: &str) -> u64 {
+    let resets = ui_state.bot_reset_after.lock();
+    let resets = resets.unwrap_or_else(|e| e.into_inner());
+    resets.get(bot).copied().unwrap_or(0)
+}
+
 fn handle_ui_code(
     home: &BotHome,
     stream: &TcpStream,
@@ -5238,7 +5246,16 @@ fn handle_ui_code(
 
     // Never allow HTTP requests to bypass HITL owner confirmation; users confirm via
     // `POST /api/ui/tasks/{id}/confirm` with 0-based `choice_index` (displayed in the UI as [1]/[2]/[3]).
-    let res = match orch.run_coding_agent_task(
+    let after_run = match &session_id {
+        Some(_) => None,
+        // This page does not say who chose the parent.
+        None => {
+            let reset = reset_after(ui_state, &bot_slug);
+            chat_links::last_run(home, &bot_slug, parent_task_id, true, reset)
+        }
+    };
+    let res = match orch.run_coding_agent_task_after(
+        after_run,
         &prompt,
         &CodingTaskOptions {
             agent,
@@ -6758,6 +6775,15 @@ fn handle_ui_submit_task(
         }
     };
 
+    // The page continues the latest turn by itself; only a parent the owner picked counts.
+    let auto_parent = parsed
+        .get("auto_parent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if session_id.is_none() {
+        let reset = reset_after(ui_state, &bot_slug);
+        ask.after_run = chat_links::last_run(home, &bot_slug, parent_task_id, !auto_parent, reset);
+    }
     let submit_opts = SubmitTaskOptions {
         ask,
         mode: explicit_mode,
@@ -6767,11 +6793,6 @@ fn handle_ui_submit_task(
         require_confirm,
         http_origin: true,
     };
-    // The page continues the latest turn by itself; only a parent the owner picked counts.
-    let auto_parent = parsed
-        .get("auto_parent")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let chat = ChatSubmission {
         bot_slug,
         prompt,
@@ -11613,7 +11634,9 @@ fn handle_ui_sse(
 
 #[cfg(test)]
 mod tests {
+    mod chat_links;
     mod chat_to_team;
+    mod confirm_text;
     mod hosting_http;
     mod team_demo;
     mod team_http;

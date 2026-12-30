@@ -9798,6 +9798,7 @@ mod tests {
             workspace_override: None,
             confirm_owner: false,
             origin: Some(jeo_bot_types::RequestOrigin::Channel),
+            after_run: None,
             delegation: None,
         };
         let created = db

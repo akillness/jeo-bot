@@ -2,7 +2,7 @@
 
 use super::{bump_team_rev, stored_text, DelegatedTaskLink, NewDelegationInput};
 use crate::{redact_json_value, NewTaskInput, StateDb, StoreError};
-use jeo_bot_types::{DelegationOrigin, DelegationRun, RouteReason, TaskRecord};
+use jeo_bot_types::{DelegationRun, RouteReason, TaskRecord};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +19,22 @@ pub struct RunChat {
     /// The team run before the request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after_run: Option<String>,
+}
+
+/// A message of a chat without a session, by task or run id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatTurn<Id> {
+    pub id: Id,
+    pub created_at: String,
+}
+
+impl StoreError {
+    /// Another process is using the database; the same call may work in a moment.
+    pub fn is_busy(&self) -> bool {
+        use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+        let Self::Sqlite(e) = self else { return false };
+        matches!(e.sqlite_error_code(), Some(DatabaseBusy | DatabaseLocked))
+    }
 }
 
 impl StateDb {
@@ -55,27 +71,54 @@ impl StateDb {
         }
     }
 
-    /// The newest run that a chat message to `host` started outside of a session, from the
-    /// same kind of screen. Runs from before a chat reset do not count: `after_task` is the
-    /// newest task at that time.
+    /// The newest run of `host` outside of a session. Runs from before a chat reset do not
+    /// count: `after_task` is the newest task at that time.
     pub fn latest_chat_run(
         &self,
         host: &str,
-        origin: DelegationOrigin,
         after_task: u64,
-    ) -> Result<Option<String>, StoreError> {
+    ) -> Result<Option<ChatTurn<String>>, StoreError> {
         let after = i64::try_from(after_task).unwrap_or(i64::MAX - 1);
         Ok(self
             .conn
             .query_row(
-                "SELECT d.id FROM delegations d
-                 WHERE d.host_bot_slug = ?1 AND d.session_id IS NULL AND d.origin = ?2
-                   AND d.gate_json IS NOT NULL
+                "SELECT d.id, d.created_at FROM delegations d
+                 WHERE d.host_bot_slug = ?1 AND d.session_id IS NULL
                    AND COALESCE((SELECT MIN(t.id) FROM tasks t WHERE t.delegation_id = d.id),
-                                ?3 + 1) > ?3
+                                ?2 + 1) > ?2
                  ORDER BY d.created_at DESC, d.id DESC LIMIT 1",
-                params![host, origin.as_str(), after],
-                |r| r.get(0),
+                params![host, after],
+                |r| {
+                    Ok(ChatTurn {
+                        id: r.get(0)?,
+                        created_at: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// The newest answer of `bot` itself outside of a session, after task `after_task`.
+    pub fn latest_chat_answer(
+        &self,
+        bot: &str,
+        after_task: u64,
+    ) -> Result<Option<ChatTurn<u64>>, StoreError> {
+        let after = i64::try_from(after_task).unwrap_or(i64::MAX);
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, created_at FROM tasks
+                 WHERE bot_slug = ?1 AND state = 'done' AND session_id IS NULL
+                   AND delegation_id IS NULL AND id > ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![bot, after],
+                |r| {
+                    Ok(ChatTurn {
+                        id: r.get::<_, i64>(0)? as u64,
+                        created_at: r.get(1)?,
+                    })
+                },
             )
             .optional()?)
     }

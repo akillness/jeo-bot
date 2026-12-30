@@ -1362,6 +1362,9 @@ pub struct TaskExecutionOptions {
     /// rule for untrusted origins. `None` means the local owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<RequestOrigin>,
+    /// The last team run before this message, in a chat without a session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_run: Option<String>,
     /// Set by the store when the task belongs to a team run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation: Option<DelegationProvenance>,

@@ -3,10 +3,10 @@
 //! SSRF host pinning, and metadata-only audit persistence.
 
 use crate::{
-    chat_provider_allowed, emit_progress, ensure_chat_provider_allowed, is_context_overflow_raw,
-    is_retryable_cli_error_raw, probe_claude_cli_with_bin, scrub_key, AgentBinaryOverrides,
-    AgentLoginManager, AiError, AiRouter, ChatRequest, ChatResponse, ProviderKind,
-    DEFAULT_CLAUDE_BIN, MAX_CLI_TIMEOUT_SECS,
+    chat_provider_allowed, emit_progress, ensure_chat_provider_allowed, is_cli_auth_error_raw,
+    is_context_overflow_raw, is_retryable_cli_error_raw, probe_claude_cli_with_bin, scrub_key,
+    AgentBinaryOverrides, AgentLoginManager, AiError, AiRouter, ChatRequest, ChatResponse,
+    ProviderKind, DEFAULT_CLAUDE_BIN, MAX_CLI_TIMEOUT_SECS,
 };
 use chrono::{DateTime, Utc};
 use jeo_bot_jev::{cap_thinking_level, jev_route_model, JevRouter};
@@ -2748,6 +2748,54 @@ fn classify_failure(err: &AiError) -> FailureAction {
     }
 }
 
+/// The login of a coding CLI has expired or was never there.
+pub const CLI_LOGIN: &str = "cli_login";
+/// The plan behind the login of a coding CLI is used up for now.
+pub const CLI_LIMIT: &str = "cli_limit";
+
+/// `failure_code` for the error of a coding CLI. Its words are all there is to tell an
+/// expired login or a used-up plan from trouble with the service.
+pub fn cli_failure_code(message: &str, retryable: bool) -> &'static str {
+    let lower = message
+        .replace(['\u{2019}', '\u{2018}'], "'")
+        .to_ascii_lowercase();
+    let says = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    // First, because a used-up plan is often reported as "unauthorized". A rate limit is over
+    // in a moment.
+    let used_up = says(&[
+        "hit your limit",
+        "session limit",
+        "usage limit",
+        "spend limit",
+        "limit reached",
+        "5-hour limit",
+        "usage credits",
+        "credit balance",
+        "quota exceeded",
+        "exceeded your current quota",
+        "insufficient_quota",
+    ]);
+    if used_up && !says(&["rate limit", "rate_limit"]) {
+        return CLI_LIMIT;
+    }
+    if is_cli_auth_error_raw(message)
+        || says(&[
+            "/login",
+            "log in",
+            "login required",
+            "sign in",
+            "invalid api key",
+        ])
+    {
+        return CLI_LOGIN;
+    }
+    if retryable {
+        "cli_retryable"
+    } else {
+        "cli_error"
+    }
+}
+
 /// Short, stable name of an error, for logs and for the choice of what to try next.
 pub fn failure_code(err: &AiError) -> String {
     match err {
@@ -4814,5 +4862,23 @@ mod tests {
             ("claude-cli".to_string(), "sonnet@system".to_string())
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cli_error_names_an_expired_login_and_a_used_up_plan() {
+        for (message, code) in [
+            ("Not logged in \u{b7} Please run /login", CLI_LOGIN),
+            ("Invalid API key", CLI_LOGIN),
+            ("401 Unauthorized: token expired", CLI_LOGIN),
+            ("You\u{2019}ve hit your limit \u{b7} resets 3pm", CLI_LIMIT),
+            ("403: usage limit reached for your plan", CLI_LIMIT),
+            ("Credit balance is too low", CLI_LIMIT),
+            ("Rate limit reached, try again in 2s", "cli_retryable"),
+            ("503 overloaded", "cli_retryable"),
+            ("fetch failed", "cli_retryable"),
+        ] {
+            assert_eq!(cli_failure_code(message, true), code, "{message}");
+        }
+        assert_eq!(cli_failure_code("it crashed", false), "cli_error");
     }
 }

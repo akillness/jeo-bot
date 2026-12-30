@@ -1,0 +1,640 @@
+//! What a run does when something is broken or was cancelled, and what it tells the owner.
+
+use super::*;
+use jeo_bot_types::{LoginRouterSnapshot, MAX_TEAM_REQUEST_CHARS};
+
+fn secs(n: i64) -> chrono::Duration {
+    chrono::Duration::seconds(n)
+}
+
+impl Team {
+    fn edit(&self, slug: &str, change: impl FnOnce(&mut jeo_bot_types::BotConfig)) {
+        let mut bot = self.orch.home.load_bot(slug).unwrap();
+        change(&mut bot);
+        self.orch.home.save_bot(&bot).unwrap();
+    }
+
+    fn break_router(&self) {
+        fs::write(self.orch.home.router_config_path(), "{ broken").unwrap();
+    }
+
+    /// Visits every two seconds, like the coordinator.
+    fn visit_for(&self, id: &str, from: DateTime<Utc>, seconds: i64) {
+        for at in (0..=seconds).step_by(2) {
+            self.step_at(id, from + secs(at));
+        }
+    }
+
+    fn log(&self, action: &str) -> Vec<Value> {
+        let events = self.db().list_audit_events(200).unwrap().into_iter();
+        let own = events.filter(|e| e.category == "team" && e.action == action);
+        own.map(|e| e.detail).collect()
+    }
+
+    /// A message for the host that the gate passes on to one bot.
+    fn single(&self, request: &str) -> String {
+        let chat = chat_to_host(request);
+        let ChatOutcome::Run(run) = self.orch.submit_chat_or_team(None, chat).unwrap() else {
+            panic!("the team takes '{request}'");
+        };
+        assert_eq!(run.gate.as_ref().unwrap().shape, RequestShape::Single);
+        run.id
+    }
+}
+
+#[test]
+fn a_broken_settings_file_ends_the_item_it_stops_and_nothing_else() {
+    let t = Team::new();
+    // Without a provider of its own the bot needs the smart router. The other one does not.
+    t.edit("ana", |bot| (bot.provider, bot.agent) = (None, None));
+    let level = jeo_bot_types::ThinkingLevel::Low;
+    t.edit("ben", |bot| bot.thinking = Some(level));
+    let id = t.start("Two things");
+    t.step(&id);
+    let plan = t.claim();
+    let items = json!([part(1, "Find facts", "ana"), part(2, "Write a poem", "ben")]);
+    t.finish(
+        &plan,
+        &json!({"mode": "delegate", "items": items}).to_string(),
+    );
+    t.break_router();
+    let from = Utc::now();
+    t.step_at(&id, from);
+    // The other bot is not held up, and the owner sees what is wrong.
+    let ben = t.claim();
+    assert_eq!(ben.bot_slug, "ben");
+    let stuck = t.item(&id, 1);
+    assert_eq!(stuck.state, "waiting");
+    let note = stuck.error.unwrap();
+    assert!(
+        note.starts_with("cannot go on yet, trying again: router.json"),
+        "{note}"
+    );
+    t.finish(&ben, "A poem.");
+    t.step_at(&id, from + secs(2));
+
+    // Trying does not count as activity of the run.
+    let touched = t.run(&id).updated_at;
+    t.visit_for(&id, from + secs(4), 100);
+    assert_eq!(t.item(&id, 1).state, "waiting");
+    assert_eq!(t.run(&id).updated_at, touched);
+    assert!(t.db().list_delegation_attempts(&id).unwrap().len() == 1);
+
+    t.visit_for(&id, from + secs(104), 30);
+    let run = t.run(&id);
+    assert_eq!(run.state, DelegationState::Done);
+    assert_eq!(run.items[0].state, "failed");
+    let error = run.items[0].error.as_deref().unwrap();
+    assert!(
+        error.starts_with("could not be started: router.json"),
+        "{error}"
+    );
+    let answer = run.result.unwrap();
+    assert!(answer.contains("A poem.") && answer.contains("Part 1 (@ana): it could not be"));
+    // One line when it began and one when it was over.
+    assert_eq!(t.log("step_failed").len(), 1);
+    let over = t.log("step_given_up");
+    assert_eq!(over.len(), 1);
+    assert_eq!(over[0]["item"], 1);
+    assert!(over[0]["error"].as_str().unwrap().contains("router.json"));
+}
+
+#[test]
+fn an_item_starts_once_the_trouble_is_over() {
+    let t = Team::new();
+    t.edit("ana", |bot| (bot.provider, bot.agent) = (None, None));
+    let id = t.single("@ana research the tides");
+    t.break_router();
+    let from = Utc::now();
+    // A computer that slept for an hour has not tried often enough.
+    t.step_at(&id, from);
+    t.step_at(&id, from + secs(3_600));
+    assert_eq!(t.item(&id, 1).state, "waiting");
+    assert!(t.item(&id, 1).error.is_some());
+    fs::remove_file(t.orch.home.router_config_path()).unwrap();
+    t.step_at(&id, from + secs(3_602));
+    let item = t.item(&id, 1);
+    assert_eq!((item.state.as_str(), item.error), ("queued", None));
+}
+
+#[test]
+fn a_broken_bot_file_only_costs_that_bot_its_work() {
+    let t = Team::new();
+    let id = t.planned("Two things", json!([part(1, "Find facts", "ana")]));
+    let first = t.claim();
+    fs::write(t.orch.home.bot_dir("cid").join("bot.json"), "{ broken").unwrap();
+    t.fail(&first, "http_500");
+    t.step(&id);
+    let next = t.item(&id, 1).worker_slug.unwrap();
+    assert!(next == "ben" || next == HOST, "{next}");
+    let task = t.claim();
+    t.finish(&task, "Three facts.");
+    t.step(&id);
+    assert_eq!(t.run(&id).state, DelegationState::Done);
+
+    // The host cannot plan either, so its request goes on in one piece.
+    fs::write(t.orch.home.bot_dir(HOST).join("bot.json"), "{ broken").unwrap();
+    let mut unseen = t.db().get_delegation(&id).unwrap().unwrap();
+    unseen.items.clear();
+    assert!(t.orch.teammates(&unseen).unwrap().len() == 2, "ana and ben");
+}
+
+#[test]
+fn a_run_that_cannot_move_ends_and_says_why() {
+    let t = Team::new();
+    let id = t.planned(
+        "Two things",
+        json!([part(1, "Find facts", "ana"), part(2, "Write a poem", "ben")]),
+    );
+    let ana = t.claim();
+    let config = t.orch.home.team_config_path();
+    let good = fs::read(&config).unwrap();
+    fs::write(&config, "{ broken").unwrap();
+    let from = Utc::now();
+    t.visit_for(&id, from, 60);
+    let run = t.run(&id);
+    assert_eq!(run.state, DelegationState::Running);
+    let note = run.error.unwrap();
+    assert!(note.contains("team.json cannot be used"), "{note}");
+    // Trouble that is over leaves no trace.
+    fs::write(&config, &good).unwrap();
+    t.step_at(&id, from + secs(62));
+    assert_eq!(t.run(&id).error, None);
+
+    // While a bot is at work, its answer can still be saved.
+    fs::write(&config, "{ broken").unwrap();
+    let from = from + secs(1_000);
+    t.visit_for(&id, from, 200);
+    assert_eq!(t.run(&id).state, DelegationState::Running);
+    t.finish(&ana, "Three facts.");
+    t.step_at(&id, from + secs(202));
+    let run = t.run(&id);
+    assert_eq!(run.state, DelegationState::Failed);
+    let error = run.error.unwrap();
+    assert!(
+        error.starts_with("the run could not go on: team.json"),
+        "{error}"
+    );
+    assert_eq!(t.log("step_given_up").len(), 1);
+
+    // What can never work ends the run at once.
+    fs::write(&config, &good).unwrap();
+    let id = t.start("한 가지 일");
+    let refused = BotsError::InvalidArg("the plan is too long".into());
+    let now = Utc::now().timestamp();
+    let ended = t.orch.visit_failed(&id, &refused, now).unwrap();
+    assert_eq!(ended, AdvanceOutcome::Finished);
+    let error = t.run(&id).error.unwrap();
+    assert_eq!(error, "작업을 더 진행하지 못했습니다: the plan is too long");
+}
+
+/// The host is stuck as well when it has to plan or to sum up; then the run does without it.
+#[test]
+fn a_run_goes_on_without_a_host_that_cannot_work() {
+    let t = Team::new();
+    t.edit(HOST, |bot| (bot.provider, bot.agent) = (None, None));
+    t.break_router();
+    let from = Utc::now();
+    let id = t.start("Research the tides");
+    t.visit_for(&id, from, 60);
+    let run = t.run(&id);
+    assert!(run.items.is_empty() && run.error.unwrap().contains("router.json"));
+    t.visit_for(&id, from + secs(62), 70);
+    let run = t.run(&id);
+    assert_eq!(run.items.len(), 1, "in one piece: {run:#?}");
+    assert_eq!(run.items[0].prompt, "Research the tides");
+    assert_eq!(run.error, None);
+}
+
+/// Secrets are masked before a request is stored, and a mask can be longer than the secret.
+#[test]
+fn a_request_that_grows_when_it_is_masked_still_gets_a_plan() {
+    let t = Team::new();
+    let secret = "password=ab\n";
+    let request = secret.repeat(MAX_TEAM_REQUEST_CHARS / secret.len());
+    let id = t
+        .start_with(&request, |p| {
+            p.gate = Some(jeo_bot_types::GateDecision {
+                shape: RequestShape::Single,
+                source: "mention".into(),
+                parts: None,
+                route: None,
+            });
+        })
+        .unwrap();
+    t.step(&id);
+    let run = t.run(&id);
+    assert_eq!(run.state, DelegationState::Running, "{:?}", run.error);
+    assert!(!run.items[0].prompt.contains("=ab"));
+}
+
+#[test]
+fn try_again_counts_after_the_time_is_used_up_too() {
+    let t = Team::new();
+    t.save(|cfg| cfg.item_timeout_secs = 30);
+    // Nobody can change files now, so the owner is asked before there was any attempt.
+    t.pause("cid", true);
+    let id = t.planned(
+        "Rename it",
+        json!([coding(1, "Rename the module"), part(2, "Find facts", "ana")]),
+    );
+    let ana = t.claim();
+    let item = t.item(&id, 1);
+    assert_eq!(item.ask_owner, Some(OwnerQuestion::NoWorker));
+    assert_eq!(item.attempt, 0);
+    let db = t.db();
+    let mut now = Utc::now().timestamp();
+    while db.add_run_work_time(&id, now).unwrap() < 30 * 9 {
+        now += 10;
+    }
+    t.finish(&ana, "Three facts.");
+    t.pause("cid", false);
+    t.orch.resolve_team_item(&id, 1, ItemAction::Retry).unwrap();
+    t.step(&id);
+    let item = t.item(&id, 1);
+    assert_eq!(item.state, "needs_confirm", "{item:#?}");
+    assert_eq!(item.worker_slug.as_deref(), Some("cid"));
+}
+
+#[test]
+fn a_coding_bot_that_chats_over_an_api_codes_with_its_agent() {
+    let t = Team::new();
+    t.edit("cid", |bot| {
+        bot.provider = Some("openai".into());
+        bot.model = Some("gpt-4o-mini".into());
+    });
+    // The chat side has no key; the coding side is signed in.
+    let status = json!({
+        "agent": "codex", "display_name": "Codex", "installed": true, "logged_in": true,
+        "auth_source": "none", "supports_coding": true, "default_model": "gpt-5.4",
+    });
+    let logins: LoginRouterSnapshot = serde_json::from_value(json!({
+        "checked_at": "", "orca_available": false, "logged_in_agents": [],
+        "total_available_models": 0, "agents": [status],
+    }))
+    .unwrap();
+    t.orch.runtime_hub().team.remember_logins(&logins);
+    t.act("cid", "echo \"$@\" > \"$DIR/args\"");
+    t.plan(json!([coding(1, "Rename the module")]));
+    let exec = t.executor();
+    let id = t.start("Rename the module");
+    let card = t.wait_item(&id, 1, "needs_confirm").task_id.unwrap();
+    let task = t.task(card);
+    assert_eq!(task.bot_slug, "cid");
+    assert_eq!(task.mode, "agent:codex");
+    let question = task.confirm_question.unwrap();
+    assert!(question.contains("using codex/gpt-5.4 in"), "{question}");
+    exec.confirm_task(card, 0).unwrap();
+    t.wait_end(&id);
+    let args = fs::read_to_string(t.dir.join("args")).unwrap();
+    assert!(!args.contains("gpt-4o-mini"), "{args}");
+    exec.shutdown_and_join();
+}
+
+#[test]
+fn a_card_only_names_an_agent_that_is_known() {
+    let t = Team::new();
+    let words = |provider: Option<&str>, agent: Option<CliAgentKind>, model: Option<&str>| {
+        t.edit("cid", |bot| {
+            bot.provider = provider.map(str::to_string);
+            bot.agent = agent;
+            bot.model = model.map(str::to_string);
+        });
+        let bot = t.orch.show_bot("cid").unwrap();
+        let choice = crate::team_coding::CodingChoice::of(&TeamWorker::default(), &bot);
+        t.orch.coding_agent_words(&choice, &bot)
+    };
+    let codex = Some(CliAgentKind::Codex);
+    // Nobody has looked at the logins yet.
+    let at_start = "the coding agent that is signed in when it starts";
+    assert_eq!(words(None, None, None), at_start);
+    assert_eq!(words(None, codex, None), "codex with its default model");
+    assert_eq!(words(None, codex, Some("gpt-5.4")), "codex/gpt-5.4");
+    assert_eq!(
+        words(Some("claude-cli"), codex, Some("claude-opus-4-6")),
+        "codex with its default model",
+        "a model of another agent"
+    );
+    let status = |agent: &str, logged_in: bool, model: &str| {
+        json!({"agent": agent, "display_name": agent, "installed": true, "logged_in": logged_in,
+               "auth_source": "none", "supports_coding": true, "default_model": model})
+    };
+    let logins: LoginRouterSnapshot = serde_json::from_value(json!({
+        "checked_at": "", "orca_available": false, "logged_in_agents": [],
+        "total_available_models": 0,
+        "agents": [status("claude", false, "claude-x"), status("codex", true, "gpt-x")],
+    }))
+    .unwrap();
+    t.orch.runtime_hub().team.remember_logins(&logins);
+    assert_eq!(words(None, None, None), "codex/gpt-x");
+    assert_eq!(words(None, codex, None), "codex/gpt-x");
+    assert_eq!(words(None, None, Some("some-model")), at_start);
+}
+
+#[test]
+fn cancelling_a_coding_bot_at_work_warns_about_changed_files() {
+    let t = Team::new();
+    for (request, warning, also) in [
+        ("Rename it", "files may have changed", "check the workspace"),
+        (
+            "이름을 바꿔줘",
+            "파일이 바뀌었을 수 있습니다",
+            "작업 폴더를 확인해",
+        ),
+    ] {
+        let id = t.planned(
+            request,
+            json!([coding(1, "Rename the module"), part(2, "Write", "ben")]),
+        );
+        let card = t.item(&id, 1).task_id.unwrap();
+        let ben = t.claim();
+        t.orch.confirm_task_headless(card, 0).unwrap();
+        let cid = t.claim();
+        t.finish(&ben, "A poem.");
+        t.step(&id);
+        t.db().cancel_task(cid.id, None).unwrap();
+        t.step(&id);
+        let run = t.run(&id);
+        assert_eq!(run.items[0].state, "cancelled");
+        let error = run.items[0].error.as_deref().unwrap();
+        assert!(error.contains(warning), "{error}");
+        let answer = run.result.unwrap();
+        assert!(answer.contains(also), "{answer}");
+
+        // Nothing else was in the run.
+        let id = t.planned(request, json!([coding(1, "Rename the module")]));
+        let card = t.item(&id, 1).task_id.unwrap();
+        t.orch.confirm_task_headless(card, 0).unwrap();
+        let cid = t.claim();
+        t.db().cancel_task(cid.id, None).unwrap();
+        t.step(&id);
+        let run = t.run(&id);
+        assert_eq!(run.state, DelegationState::Cancelled);
+        let error = run.error.unwrap();
+        assert!(error.contains(warning), "{error}");
+    }
+    // A card that was declined has changed nothing.
+    let id = t.planned("Rename it", json!([coding(1, "Rename the module")]));
+    let card = t.item(&id, 1).task_id.unwrap();
+    t.db().cancel_task(card, None).unwrap();
+    t.step(&id);
+    let run = t.run(&id);
+    assert_eq!(run.error.as_deref(), Some("every part was cancelled"));
+    assert!(!run.items[0].error.as_deref().unwrap().contains("files"));
+}
+
+#[test]
+fn a_failed_single_item_is_explained_in_words() {
+    let t = Team::new();
+    t.save(|cfg| cfg.max_retries = 0);
+    let id = t.single("@ana research the tides");
+    t.step(&id);
+    let task = t.claim();
+    t.fail(&task, "cli_login");
+    t.step(&id);
+    let run = t.run(&id);
+    assert_eq!(run.state, DelegationState::Failed);
+    let error = run.error.unwrap();
+    assert!(error.starts_with("Not finished:\n- "), "{error}");
+    assert!(
+        error.contains("(@ana): it is not signed in to its AI service any more. Sign in again"),
+        "{error}"
+    );
+    assert!(!error.contains("broken (cli_login)"), "{error}");
+    let raw = run.items[0].error.as_deref();
+    assert_eq!(raw, Some("broken (cli_login)"), "the item keeps it");
+
+    let id = t.single("@ana 조수에 대해 조사해줘");
+    t.step(&id);
+    let task = t.claim();
+    t.fail(&task, "cli_limit");
+    t.step(&id);
+    let error = t.run(&id).error.unwrap();
+    assert!(error.starts_with("완료하지 못한 일:"), "{error}");
+    assert!(error.contains("이용 한도를 다 썼습니다"), "{error}");
+}
+
+#[test]
+fn reasons_are_in_the_language_of_the_request() {
+    let t = Team::new();
+    let id = t.start("오래된 빌드 폴더를 rm -rf 로 지워줘");
+    t.step(&id);
+    t.step_at(&id, Utc::now() + chrono::Duration::hours(25));
+    let error = t.run(&id).error.unwrap();
+    assert_eq!(error, "제때 확인을 받지 못했습니다");
+    let id = t.start("보고서를 써줘");
+    t.save(|cfg| cfg.enabled = false);
+    t.step(&id);
+    assert_eq!(t.run(&id).error.as_deref(), Some("팀 모드가 꺼졌습니다"));
+}
+
+/// A chat without a session, as the web page and the terminal send it: every message names
+/// the last answer of the host and the last team run before it.
+struct Chat<'a> {
+    team: &'a Team,
+    exec: &'a TaskExecutor,
+    parent: Option<u64>,
+    after_run: Option<String>,
+}
+
+impl Chat<'_> {
+    fn send(&mut self, text: &str) -> ChatOutcome {
+        let mut chat = chat_to_host(text);
+        chat.auto_parent = true;
+        chat.opts.parent_task_id = self.parent;
+        chat.opts.ask.after_run = self.after_run.clone();
+        let sent = self.team.orch.submit_chat_or_team(Some(self.exec), chat);
+        let sent = sent.unwrap();
+        match &sent {
+            ChatOutcome::Task { task, .. } => {
+                self.team.wait("the answer", || {
+                    self.team.task(task.id).state == TaskState::Done
+                });
+                self.parent = Some(task.id);
+            }
+            ChatOutcome::Run(run) => {
+                self.team.wait_end(&run.id);
+                self.after_run = Some(run.id.clone());
+            }
+        }
+        sent
+    }
+}
+
+#[test]
+fn a_chat_without_a_session_remembers_both_ways() {
+    let t = Team::new();
+    let exec = t.executor();
+    let mut chat = Chat {
+        team: &t,
+        exec: &exec,
+        parent: None,
+        after_run: None,
+    };
+    // The host answers; then a bot of the team is asked about it.
+    t.say(HOST, "Enjoy Busan!");
+    chat.send("thanks");
+    t.say("ana", "Three hotels at the beach.");
+    let ChatOutcome::Run(_) = chat.send("@ana research hotels there") else {
+        panic!("a mention goes to that bot");
+    };
+    let brief = &t.prompts("ana")[0];
+    assert!(brief.contains("<team-context>"), "{brief}");
+    assert!(brief.contains("Enjoy Busan!"), "{brief}");
+
+    // The next message knows the team's answer, and so does the next bot.
+    t.say(HOST, "You are welcome.");
+    let ChatOutcome::Task { .. } = chat.send("ok") else {
+        panic!("small talk stays with the host");
+    };
+    let prompts = t.prompts(HOST);
+    let last = prompts
+        .iter()
+        .find(|p| p.contains("three hotels") || p.contains("Three hotels"));
+    let last = last.expect("the host sees the run");
+    let at = |text: &str| last.find(text).unwrap_or_else(|| panic!("{text}: {last}"));
+    assert!(at("Enjoy Busan!") < at("@ana research hotels there"));
+    assert!(at("@ana research hotels there") < at("Three hotels at the beach."));
+    chat.send("@ben write to the first one");
+    let brief = &t.prompts("ben")[0];
+    assert!(brief.contains("Three hotels at the beach."), "{brief}");
+    assert!(brief.contains("You are welcome."), "{brief}");
+
+    // Another bot's chat is none of its business.
+    let mut other = chat_to_host("hi");
+    other.bot_slug = "ana".into();
+    other.opts.ask.after_run = chat.after_run.clone();
+    let ChatOutcome::Task { task, .. } = t.orch.submit_chat_or_team(Some(&exec), other).unwrap()
+    else {
+        panic!("ana leads no team");
+    };
+    t.wait("the answer", || t.task(task.id).state == TaskState::Done);
+    let prompts = t.prompts("ana");
+    assert!(!prompts.iter().any(|p| p.contains("write to the first one")));
+    exec.shutdown_and_join();
+}
+
+#[test]
+fn the_answer_to_a_question_of_the_host_belongs_to_it() {
+    let t = Team::new();
+    let ask = json!({"mode": "ask", "question": "For which city?"});
+    t.say("plan", &ask.to_string());
+    let exec = t.executor();
+    let mut chat = Chat {
+        team: &t,
+        exec: &exec,
+        parent: None,
+        after_run: None,
+    };
+    let ChatOutcome::Run(run) = chat.send("1. find hotels\n2. write to them") else {
+        panic!("a list goes to the team");
+    };
+    assert_eq!(t.run(&run.id).result.as_deref(), Some("For which city?"));
+    let ChatOutcome::Task { .. } = chat.send("Busan") else {
+        panic!("the host goes on by itself");
+    };
+    let prompt = &t.prompts(HOST)[0];
+    for text in ["find hotels", "For which city?", "Busan"] {
+        assert!(prompt.contains(text), "{text}: {prompt}");
+    }
+    exec.shutdown_and_join();
+}
+
+/// A terminal keeps the conversation itself and hands it over.
+#[test]
+fn a_run_gets_the_history_of_a_terminal_chat() {
+    let t = Team::new();
+    let mut chat = chat_to_host("@ana research hotels there");
+    for (role, content) in [
+        ("user", "too old"),
+        ("assistant", "gone"),
+        ("user", "Where do we go?"),
+        ("assistant", "To Busan."),
+        ("user", "Never answered"),
+    ] {
+        chat.opts.ask.history.push(crate::ChatMessage {
+            role: role.into(),
+            content: content.into(),
+        });
+    }
+    let ChatOutcome::Run(run) = t.orch.submit_chat_or_team(None, chat).unwrap() else {
+        panic!("a run");
+    };
+    t.step(&run.id);
+    let brief = t.claim().prompt;
+    assert!(
+        brief.contains("<team-context>\nOwner: Where do we go?\nAnswer: To Busan.\nOwner: Never"),
+        "{brief}"
+    );
+    assert!(!brief.contains("too old"), "{brief}");
+}
+
+/// What was said in the chat is background: it is no reason to ask the owner, and only a
+/// message that went to one bot as it is comes with it.
+#[test]
+fn the_chat_before_a_request_parks_nothing() {
+    let t = Team::new();
+    let exec = t.executor();
+    let mut chat = Chat {
+        team: &t,
+        exec: &exec,
+        parent: None,
+        after_run: None,
+    };
+    t.say(HOST, "Use `npm publish` when it is ready.");
+    chat.send("thanks");
+    t.say("ana", "It is about the moon.");
+    // It would wait for the owner, and this would time out.
+    chat.send("@ana research the tides");
+    let brief = &t.prompts("ana")[0];
+    assert!(brief.contains("npm publish"), "{brief}");
+
+    // The planner knows the chat; the bot that changes files gets a brief without it, and
+    // the card shows that brief.
+    t.plan(json!([coding(1, "Rename the module")]));
+    let mut message = chat_to_host("@cid rename the module");
+    message.auto_parent = true;
+    message.opts.parent_task_id = chat.parent;
+    let ChatOutcome::Run(run) = t.orch.submit_chat_or_team(Some(&exec), message).unwrap() else {
+        panic!("a run");
+    };
+    let card = t.wait_item(&run.id, 1, "needs_confirm").task_id.unwrap();
+    assert!(t.prompts("plan")[0].contains("npm publish"));
+    let task = t.task(card);
+    assert!(!task.prompt.contains("npm publish"), "{}", task.prompt);
+    assert!(!task.confirm_question.unwrap().contains("npm publish"));
+    exec.shutdown_and_join();
+
+    // The request itself still counts, and so does the result of another bot.
+    let id = t.single("@ana research how to npm publish");
+    t.step(&id);
+    assert_eq!(t.item(&id, 1).state, "needs_confirm");
+}
+
+/// A regular stop of JeoBts cancels what is still running after a while. The owner did not.
+#[test]
+fn stopping_jeobts_does_not_count_as_a_word_of_the_owner() {
+    let t = Team::new();
+    let stop = |task: &TaskRecord| {
+        let why = Some(crate::STOPPED_WITH_JEOBTS);
+        t.db().cancel_task(task.id, why).unwrap();
+    };
+    let id = t.start("Two things");
+    t.step(&id);
+    stop(&t.claim());
+    t.step(&id);
+    let plan = t.claim();
+    let items = json!([part(1, "Find facts", "ana"), coding(2, "Rename the module")]);
+    let reply = json!({"mode": "delegate", "items": items});
+    t.finish(&plan, &reply.to_string());
+    t.step(&id);
+    stop(&t.claim());
+    let card = t.item(&id, 2).task_id.unwrap();
+    t.orch.confirm_task_headless(card, 0).unwrap();
+    stop(&t.claim());
+    t.step(&id);
+    let facts = t.item(&id, 1);
+    assert_eq!((facts.state.as_str(), facts.attempt), ("queued", 2));
+    let renamed = t.item(&id, 2);
+    assert_eq!(renamed.ask_owner, Some(OwnerQuestion::OutcomeUnknown));
+}

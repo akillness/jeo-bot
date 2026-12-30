@@ -79,10 +79,6 @@ fn tick(host: &impl Host) -> Result<bool, BotsError> {
             return Ok(false);
         }
         let now = Utc::now();
-        let tasks = db.list_delegation_tasks(id)?;
-        if tasks.iter().any(|t| t.state == TaskState::Running) {
-            db.add_run_work_time(id, now.timestamp())?;
-        }
         let free_slots = || host.free_slots();
         let mut announce = |ev| host.announce(ev);
         let mut visit = Visit {
@@ -91,9 +87,19 @@ fn tick(host: &impl Host) -> Result<bool, BotsError> {
             now,
             announce: &mut announce,
         };
-        // Trouble with one run does not hold up the others; the next look tries again.
-        let visited = catch_unwind(AssertUnwindSafe(|| orch.advance_team_run(id, &mut visit)));
-        moved |= matches!(visited, Ok(Ok(outcome)) if outcome != AdvanceOutcome::Idle);
+        // Trouble with one run does not hold up the others.
+        let visited = catch_unwind(AssertUnwindSafe(|| {
+            let tasks = db.list_delegation_tasks(id).unwrap_or_default();
+            if tasks.iter().any(|t| t.state == TaskState::Running) {
+                let _ = db.add_run_work_time(id, now.timestamp());
+            }
+            orch.advance_team_run(id, &mut visit)
+        }));
+        let outcome = visited.unwrap_or_else(|_| {
+            let crash = std::io::Error::other("a step of this run crashed");
+            orch.visit_failed(id, &crash.into(), now.timestamp())
+        });
+        moved |= matches!(outcome, Ok(outcome) if outcome != AdvanceOutcome::Idle);
     }
     if !moved {
         orch.run_team_jev_idle_work();

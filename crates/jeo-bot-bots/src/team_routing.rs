@@ -1,11 +1,13 @@
 //! Routing side of the hosted team: the gate that decides how a chat message is handled, the
 //! route preview, the owner's answers and corrections, and the routing report.
 
+use crate::chat_history::linked_context;
 use crate::team_router::JevUse;
 use crate::team_text::ChatNotice;
 use crate::{BotOrchestrator, BotsError, StartRunParams, SubmitTaskOptions, TaskExecutor};
 use jeo_bot_agent::worker_router::{is_calibrated_tier, FLAG_REROUTED, JEV_NONE};
 use jeo_bot_ai::ProviderKind;
+use jeo_bot_store::RunChat;
 use jeo_bot_types::{
     AgentRole, DelegationOrigin, DelegationRun, ExecutionMode, GateDecision, ItemAction,
     JevRuntimeMode, RequestShape, TaskRecord, TeamConfigFile, TeamJevStatus, TeamRoutePreview,
@@ -181,15 +183,34 @@ impl BotOrchestrator {
             }));
         }
         let session = chat.opts.session_id.as_deref().map(str::trim);
-        let run = self.start_team_run(StartRunParams {
+        let session = session.filter(|s| !s.is_empty());
+        let params = StartRunParams {
             request: text.to_string(),
-            session_id: session.filter(|s| !s.is_empty()).map(str::to_string),
+            session_id: session.map(str::to_string),
             origin: chat.origin,
             dry_run,
             mock_replies: chat.opts.ask.mock_replies.clone(),
             gate: Some(gate),
-        })?;
+        };
+        let place = match session {
+            Some(_) => RunChat::default(),
+            None => self.place_in_chat(chat)?,
+        };
+        let run = self.start_team_run_in_chat(params, &place)?;
         Ok(TeamTry::Started(Box::new(run)))
+    }
+
+    /// What was said before a message of a chat without a session.
+    fn place_in_chat(&self, chat: &ChatSubmission) -> Result<RunChat, BotsError> {
+        let (host, ask) = (&chat.bot_slug, &chat.opts.ask);
+        let parent = chat.opts.parent_task_id;
+        let after_run = ask.after_run.clone();
+        let db = self.home.open_db()?;
+        Ok(RunChat {
+            context: linked_context(&db, host, &ask.history, parent, after_run.as_deref()),
+            parent_task_id: parent,
+            after_run,
+        })
     }
 
     /// The owner chose nothing special for this message: no model, account, agent, workspace

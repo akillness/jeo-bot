@@ -30,6 +30,8 @@ fn every_way_a_chat_task_ends_has_its_outcome() {
         ("http_503", Unavailable, Some(60)),
         ("transport_error", Unavailable, Some(60)),
         ("cli_retryable", Unavailable, Some(60)),
+        ("cli_login", Unavailable, Some(300)),
+        ("cli_limit", Unavailable, Some(300)),
         ("http_401", Unavailable, Some(300)),
         ("http_402", Unavailable, Some(300)),
         ("http_403", Unavailable, Some(300)),
@@ -82,7 +84,10 @@ fn coding_that_went_wrong_is_uncertain_once_it_was_started() {
 
 #[test]
 fn a_cancelled_task_names_who_ended_it() {
-    for (reason, code) in [("by me", code::CANCELLED), (reason::NO_TIME, code::NO_TIME)] {
+    for (reason, code) in [
+        ("by me", code::CANCELLED),
+        (reason::NO_TIME.en, code::NO_TIME),
+    ] {
         let cancelled = task("cancelled", |t| t.error_text = Some(reason.into()));
         let got = judge(&cancelled, OBJECTIVE, None);
         assert_eq!(got.outcome, AttemptOutcome::Owner);

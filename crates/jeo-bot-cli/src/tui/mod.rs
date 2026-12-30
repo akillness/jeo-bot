@@ -1,3 +1,4 @@
+mod confirm_card;
 pub mod render;
 pub mod state;
 
@@ -244,7 +245,7 @@ mod tests {
     use ratatui::buffer::Buffer;
     use ratatui::text::Span;
 
-    fn sample_task(id: u64, title: &str, state: TaskState) -> TaskRecord {
+    pub(super) fn sample_task(id: u64, title: &str, state: TaskState) -> TaskRecord {
         TaskRecord {
             id,
             bot_slug: "secretary".to_string(),
@@ -278,7 +279,7 @@ mod tests {
         }
     }
 
-    fn render_to_string(app: &TuiApp, width: u16, height: u16) -> String {
+    pub(super) fn render_to_string(app: &TuiApp, width: u16, height: u16) -> String {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
@@ -304,7 +305,7 @@ mod tests {
         lines.join("\n")
     }
 
-    fn key(code: KeyCode) -> KeyEvent {
+    pub(super) fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 

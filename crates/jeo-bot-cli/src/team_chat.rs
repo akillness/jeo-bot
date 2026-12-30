@@ -4,8 +4,10 @@ use crate::tui::render::sanitize_tui_text;
 use crate::tui::TuiApp;
 use crate::ReplHistory;
 use jeo_bot_bots::{
-    AskOptions, BotOrchestrator, ChatSubmission, SubmitTaskOptions, TaskExecutor, TeamTry,
+    AskOptions, BotOrchestrator, BotsError, ChatOutcome, ChatSubmission, SubmitTaskOptions,
+    TaskExecutor, TeamTry,
 };
+use jeo_bot_store::StoreError;
 use jeo_bot_types::{
     DelegationItem, DelegationOrigin, DelegationRun, DelegationState, ItemAction, OwnerQuestion,
     TaskState,
@@ -20,10 +22,30 @@ const POLL: Duration = Duration::from_millis(250);
 const QUIET: Duration = Duration::from_millis(1_500);
 const TITLE_CHARS: usize = 60;
 
-fn short(text: &str) -> String {
+fn one_line(text: &str) -> String {
     let line = sanitize_tui_text(text);
     let line: Vec<&str> = line.split_whitespace().collect();
-    line.join(" ").chars().take(TITLE_CHARS).collect()
+    line.join(" ")
+}
+
+fn short(text: &str) -> String {
+    one_line(text).chars().take(TITLE_CHARS).collect()
+}
+
+/// Why an open run, or a part of it, does not move although nobody has to answer anything.
+fn troubles(run: &DelegationRun) -> Vec<String> {
+    if run.state.is_terminal() {
+        return Vec::new();
+    }
+    // Before a task exists, only such a note is stored as the error of a part.
+    let part = |item: &DelegationItem| {
+        let error = item.error.as_deref().filter(|_| item.state == "waiting")?;
+        let (ordinal, title) = (item.ordinal, short(&item.title));
+        Some(format!("Part {ordinal} \"{title}\": {}", one_line(error)))
+    };
+    let whole = run.error.as_deref().map(one_line);
+    let parts = run.items.iter().filter_map(part);
+    whole.into_iter().chain(parts).collect()
 }
 
 /// What only the owner can decide about a run, besides the confirmation cards of its tasks,
@@ -51,6 +73,69 @@ fn questions(run: &DelegationRun, approve: &str, resolve: &str) -> Vec<String> {
     run.items.iter().filter_map(ask).collect()
 }
 
+/// The conversation of a TUI session. It has no chat session, so every message says itself
+/// which task and which team run came before it.
+#[derive(Default)]
+pub(crate) struct TuiChat {
+    last_task: Option<u64>,
+    last_run: Option<String>,
+    pub(crate) runs: TuiRuns,
+}
+
+impl TuiChat {
+    /// Put a message behind what was said so far.
+    pub(crate) fn link(&self, opts: &mut SubmitTaskOptions) {
+        opts.parent_task_id = self.last_task;
+        opts.ask.after_run = self.last_run.clone();
+    }
+
+    pub(crate) fn said(&mut self, task: u64) {
+        self.last_task = Some(task);
+    }
+
+    /// The owner goes on from `task`, or starts over with `None`.
+    pub(crate) fn restart(&mut self, task: Option<u64>) {
+        (self.last_task, self.last_run) = (task, None);
+    }
+
+    /// Send a message to the active bot, or to the team if it is one for it.
+    pub(crate) fn submit(
+        &mut self,
+        orch: &BotOrchestrator,
+        exec: &TaskExecutor,
+        app: &mut TuiApp,
+        (prompt, ask): (String, AskOptions),
+    ) -> Result<(), String> {
+        let mut opts = SubmitTaskOptions {
+            ask,
+            mode: Some(app.mode.clone()),
+            ..SubmitTaskOptions::default()
+        };
+        self.link(&mut opts);
+        let chat = ChatSubmission {
+            bot_slug: app.active_bot.clone(),
+            prompt,
+            opts,
+            origin: DelegationOrigin::Tui,
+            auto_parent: true,
+        };
+        let outcome = orch.submit_chat_or_team(Some(exec), chat);
+        match outcome.map_err(|e| e.to_string())? {
+            ChatOutcome::Task { task, notice } => {
+                self.said(task.id);
+                let queued = format!("Queued #{} {}", task.id, task.title);
+                app.notice = Some(notice.unwrap_or(queued));
+            }
+            ChatOutcome::Run(run) => {
+                self.runs.add(&run);
+                app.notice = Some(format!("The team works on it ({})", run.id));
+                self.last_run = Some(run.id);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Runs that this TUI session has started.
 #[derive(Default)]
 pub(crate) struct TuiRuns {
@@ -64,12 +149,16 @@ impl TuiRuns {
         self.open.push(run.id.clone());
     }
 
-    /// Put finished answers on the screen and say what the owner must decide.
+    /// Put finished answers on the screen, and say what the owner must decide or why a run
+    /// does not move.
     pub(crate) fn refresh(&mut self, orch: &BotOrchestrator, app: &mut TuiApp) {
         let mut open = std::mem::take(&mut self.open);
         open.retain(|id| {
-            let Ok(run) = orch.show_team_run(id) else {
-                return false;
+            let run = match orch.show_team_run(id) {
+                Ok(run) => run,
+                Err(BotsError::Store(StoreError::DelegationNotFound(_))) => return false,
+                // Another process may hold the database; the next look decides.
+                Err(_) => return true,
             };
             if run.state.is_terminal() {
                 app.notice = Some(finished(&run, app));
@@ -77,7 +166,9 @@ impl TuiRuns {
             }
             let approve = format!("jbs team approve {id}");
             let resolve = format!("jbs team resolve {id}");
-            let ask = questions(&run, &approve, &resolve).join(" ");
+            let mut ask = questions(&run, &approve, &resolve);
+            ask.extend(troubles(&run));
+            let ask = ask.join(" ");
             if !ask.is_empty() && self.said.get(id) != Some(&ask) {
                 app.notice = Some(ask.clone());
                 self.said.insert(id.clone(), ask);
@@ -111,14 +202,36 @@ fn finished(run: &DelegationRun, app: &mut TuiApp) -> String {
     format!("The team is done: #{task} has the answer")
 }
 
+/// A run of plain chat whose answer is still missing.
+struct OpenRun {
+    /// The owner's short name for it. Numbers are never used twice in one chat.
+    no: usize,
+    id: String,
+    slug: String,
+    prompt: String,
+    /// The owner has started a new conversation since.
+    is_old: bool,
+    /// What was said last about what it waits for.
+    said: Vec<String>,
+}
+
+impl OpenRun {
+    fn name(&self) -> String {
+        format!("{}. \"{}\" ({})", self.no, short(&self.prompt), self.id)
+    }
+}
+
 /// The team in plain chat. The bots work in this process, so it starts an executor with the
 /// first run and keeps it until the chat ends.
 #[derive(Default)]
 pub(crate) struct PlainTeam {
     exec: Option<TaskExecutor>,
-    /// Run, bot and message whose answer is still missing.
-    open: Option<(String, String, String)>,
+    open: Vec<OpenRun>,
+    /// Runs this chat has started. From the second one on, a command names its run.
+    started: usize,
 }
+
+const TEAM_USAGE: &str = "usage /team [<run>] [approve | <part> done|retry|stop]";
 
 impl PlainTeam {
     /// Give a message to the team if it is one for it, and print what comes of it. Returns
@@ -135,7 +248,10 @@ impl PlainTeam {
             bot_slug: slug.to_string(),
             prompt: prompt.to_string(),
             opts: SubmitTaskOptions {
-                ask: ask.clone(),
+                ask: AskOptions {
+                    history: history.turns(slug),
+                    ..ask.clone()
+                },
                 ..SubmitTaskOptions::default()
             },
             origin: DelegationOrigin::Cli,
@@ -162,27 +278,54 @@ impl PlainTeam {
             }
         }
         let _ = writeln!(out, "  The team works on it ({}).", run.id);
-        self.open = Some((run.id, slug.to_string(), prompt.to_string()));
-        self.follow(orch, history, out);
+        self.started += 1;
+        self.open.push(OpenRun {
+            no: self.started,
+            id: run.id.clone(),
+            slug: slug.to_string(),
+            prompt: prompt.to_string(),
+            is_old: false,
+            said: Vec::new(),
+        });
+        self.follow(orch, history, &run.id, out);
         true
     }
 
-    /// Show the open run until it is over or needs the owner.
+    /// The run as it is now. It leaves the list when it is over or gone.
+    fn look(
+        &mut self,
+        orch: &BotOrchestrator,
+        id: &str,
+        out: &mut impl Write,
+    ) -> Option<DelegationRun> {
+        match orch.show_team_run(id) {
+            Ok(run) => Some(run),
+            Err(e) => {
+                if matches!(e, BotsError::Store(StoreError::DelegationNotFound(_))) {
+                    self.open.retain(|r| r.id != id);
+                }
+                let _ = writeln!(out, "error: {e}");
+                None
+            }
+        }
+    }
+
+    /// Show an open run until it is over, needs the owner or cannot go on.
     pub(crate) fn follow(
         &mut self,
         orch: &BotOrchestrator,
         history: &mut ReplHistory,
+        id: &str,
         out: &mut impl Write,
     ) {
-        let Some((id, slug, prompt)) = self.open.clone() else {
+        if !self.open.iter().any(|r| r.id == id) {
             return;
-        };
+        }
         let mut shown: BTreeMap<u32, String> = BTreeMap::new();
         let mut moved_at = Instant::now();
         let mut state = None;
         let run = loop {
-            let Ok(run) = orch.show_team_run(&id) else {
-                self.open = None;
+            let Some(run) = self.look(orch, id, out) else {
                 return;
             };
             for item in &run.items {
@@ -200,19 +343,30 @@ impl PlainTeam {
             if run.state.is_terminal() {
                 break run;
             }
-            if moved_at.elapsed() >= QUIET && needs_owner(orch, &run) {
+            let stuck = || needs_owner(orch, &run) || !troubles(&run).is_empty();
+            if moved_at.elapsed() >= QUIET && stuck() {
                 break run;
             }
             thread::sleep(POLL);
         };
-        if !run.state.is_terminal() {
-            print_questions(orch, &run, out);
-            return;
+        if run.state.is_terminal() {
+            self.finish(history, &run, out);
+        } else {
+            self.tell(orch, &run, out);
         }
-        self.open = None;
+    }
+
+    /// Print the answer of a run that is over, and keep it for the next message.
+    fn finish(&mut self, history: &mut ReplHistory, run: &DelegationRun, out: &mut impl Write) {
+        let Some(at) = self.open.iter().position(|r| r.id == run.id) else {
+            return;
+        };
+        let known = self.open.remove(at);
         if let Some(answer) = &run.result {
             let _ = writeln!(out, "{}", sanitize_tui_text(answer));
-            history.record(&slug, &prompt, answer);
+            if !known.is_old {
+                history.record(&known.slug, &known.prompt, answer);
+            }
         }
         if let Some(error) = &run.error {
             let error = sanitize_tui_text(error);
@@ -223,7 +377,49 @@ impl PlainTeam {
         }
     }
 
-    /// `/team`, `/team approve` and `/team <part> done|retry|stop`.
+    /// Print what a run waits for.
+    fn tell(&mut self, orch: &BotOrchestrator, run: &DelegationRun, out: &mut impl Write) {
+        let several = self.started > 1;
+        if let Some(open) = self.open.iter_mut().find(|r| r.id == run.id) {
+            open.said = open_points(orch, run, several.then_some(open.no));
+            for line in &open.said {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+    }
+
+    /// Say what has become of the open runs since the last prompt.
+    pub(crate) fn catch_up(
+        &mut self,
+        orch: &BotOrchestrator,
+        history: &mut ReplHistory,
+        out: &mut impl Write,
+    ) {
+        let several = self.started > 1;
+        let runs = self.open.iter();
+        let runs: Vec<_> = runs.map(|r| (r.id.clone(), r.no, r.name())).collect();
+        for (id, no, name) in runs {
+            // Another process may hold the database; the next prompt looks again.
+            let Ok(run) = orch.show_team_run(&id) else {
+                continue;
+            };
+            if run.state.is_terminal() {
+                let _ = writeln!(out, "  Team run {name} is {}:", run.state);
+                self.finish(history, &run, out);
+                continue;
+            }
+            let points = open_points(orch, &run, several.then_some(no));
+            let said = self.open.iter().find(|r| r.id == id).map(|r| &r.said);
+            if !points.is_empty() && said != Some(&points) {
+                let _ = writeln!(out, "  Team run {name}:");
+                self.tell(orch, &run, out);
+            }
+        }
+    }
+
+    /// `/team`, `/team <run>`, `/team [<run>] approve` and
+    /// `/team [<run>] <part> done|retry|stop`. `<run>` is its number or its id; it can be left
+    /// out while only one run is open.
     pub(crate) fn command(
         &mut self,
         orch: &BotOrchestrator,
@@ -231,12 +427,29 @@ impl PlainTeam {
         arg: &str,
         out: &mut impl Write,
     ) {
-        let Some((id, ..)) = self.open.clone() else {
+        if self.open.is_empty() {
             let _ = writeln!(out, "  no team run is open in this chat");
             return;
-        };
+        }
         let words: Vec<&str> = arg.split_whitespace().collect();
-        let answered = match words.as_slice() {
+        let (name, answer) = match words.as_slice() {
+            [] | ["approve"] | [_, "done" | "retry" | "stop"] => (None, words.as_slice()),
+            [name, answer @ ..] => (Some(*name), answer),
+        };
+        let is_named = |r: &&OpenRun| match name {
+            Some(name) => name == r.id || name.trim_start_matches('#') == r.no.to_string(),
+            None => self.open.len() == 1,
+        };
+        let Some(id) = self.open.iter().find(is_named).map(|r| r.id.clone()) else {
+            if let Some(name) = name {
+                let _ = writeln!(out, "error: no open team run '{name}'");
+            } else if !answer.is_empty() {
+                let _ = writeln!(out, "error: say which run: /team <run> {}", words.join(" "));
+            }
+            self.list(orch, out);
+            return;
+        };
+        let answered = match answer {
             [] => Ok(()),
             ["approve"] => orch
                 .approve_team_run(&id)
@@ -247,21 +460,39 @@ impl PlainTeam {
                     .resolve_team_item(&id, part, action)
                     .map(drop)
                     .map_err(|e| e.to_string()),
-                _ => Err("usage /team [approve | <part> done|retry|stop]".to_string()),
+                _ => Err(TEAM_USAGE.to_string()),
             },
-            _ => Err("usage /team [approve | <part> done|retry|stop]".to_string()),
+            _ => Err(TEAM_USAGE.to_string()),
         };
         match answered {
-            Ok(()) => self.follow(orch, history, out),
+            Ok(()) => self.follow(orch, history, &id, out),
             Err(e) => {
                 let _ = writeln!(out, "error: {e}");
             }
         }
     }
 
+    fn list(&mut self, orch: &BotOrchestrator, out: &mut impl Write) {
+        let runs = self.open.iter();
+        let runs: Vec<_> = runs.map(|r| (r.id.clone(), r.name())).collect();
+        for (id, name) in runs {
+            if let Some(run) = self.look(orch, &id, out) {
+                let _ = writeln!(out, "  {name}: {}", run.state);
+                self.tell(orch, &run, out);
+            }
+        }
+    }
+
+    /// A new conversation starts. Open runs go on, but their answers do not belong to it.
+    pub(crate) fn new_conversation(&mut self) {
+        for run in &mut self.open {
+            run.is_old = true;
+        }
+    }
+
     /// Say what is left when the chat ends.
     pub(crate) fn close(&self, out: &mut impl Write) {
-        if let Some((id, ..)) = &self.open {
+        for OpenRun { id, .. } in &self.open {
             let _ = writeln!(
                 out,
                 "  {id} is still open. It goes on when JeoBts runs again."
@@ -297,17 +528,21 @@ fn needs_owner(orch: &BotOrchestrator, run: &DelegationRun) -> bool {
         && (!questions(run, "", "").is_empty() || !parked_tasks(orch, run).is_empty())
 }
 
-fn print_questions(orch: &BotOrchestrator, run: &DelegationRun, out: &mut impl Write) {
+/// Everything about an open run that the owner should see, a line each. `no`: the number of
+/// the run, when its commands must name it.
+fn open_points(orch: &BotOrchestrator, run: &DelegationRun, no: Option<usize>) -> Vec<String> {
+    let mut points = Vec::new();
     for task in parked_tasks(orch, run) {
         let question = task.confirm_question.as_deref().unwrap_or("Confirm?");
-        let _ = writeln!(out, "{}", sanitize_tui_text(question));
-        for (i, option) in task.confirm_options.iter().enumerate() {
-            let _ = writeln!(out, "  /confirm {} {}  {option}", task.id, i + 1);
-        }
+        points.push(sanitize_tui_text(question));
+        let options = task.confirm_options.iter().enumerate();
+        points
+            .extend(options.map(|(i, option)| format!("/confirm {} {}  {option}", task.id, i + 1)));
     }
-    for question in questions(run, "/team approve", "/team") {
-        let _ = writeln!(out, "  {question}");
-    }
+    let team = no.map_or("/team".to_string(), |no| format!("/team {no}"));
+    points.extend(questions(run, &format!("{team} approve"), &team));
+    points.extend(troubles(run));
+    points
 }
 
 #[cfg(test)]
@@ -371,6 +606,154 @@ mod tests {
         assert!(at("(@nubi): done") < at("Tides follow the moon."));
         assert!(!out.contains("still open"), "{out}");
         assert_eq!(home.1.list_team_runs(5).unwrap().len(), 1);
+    }
+
+    fn context(home: &Home, run: &DelegationRun) -> String {
+        let db = home.1.home.open_db().unwrap();
+        db.delegation_chat(&run.id).unwrap().context
+    }
+
+    #[test]
+    fn plain_chat_keeps_every_open_run() {
+        let home = home();
+        let ask = dry(&[("nubi", "Tides follow the moon.")]);
+        // Both wait. The first task belongs to the first run, whatever came after it.
+        let lines = "research the tides\nresearch the stars\n/team\n/team approve\n/team 9\n\
+                     /confirm 1 1\n/team 2\n/confirm 2 1\nresearch the wind\n/team #3\n/quit\n";
+        let out = chat(&home, lines, ask);
+        let runs = home.1.list_team_runs(5).unwrap();
+        let [third, second, first] = runs.as_slice() else {
+            panic!("{runs:?}");
+        };
+        let at = |text: &str| out.find(text).unwrap_or_else(|| panic!("{text}: {out}"));
+        let list = [
+            format!("  1. \"research the tides\" ({}): ", first.id),
+            format!("  2. \"research the stars\" ({}): ", second.id),
+        ];
+        assert!(at(&list[0]) < at(&list[1]));
+        assert!(out.contains("say which run: /team <run> approve"), "{out}");
+        assert!(out.contains("no open team run '9'"), "{out}");
+        let (before, _) = out.split_at(at(&third.id));
+        assert_eq!(before.matches("Tides follow the moon.").count(), 2, "{out}");
+        for run in [first, second] {
+            assert_eq!(run.state, DelegationState::Done, "{out}");
+        }
+        assert!(!third.state.is_terminal());
+        assert!(
+            out.contains(&format!("{} is still open", third.id)),
+            "{out}"
+        );
+
+        // The third message knows what was asked and answered before.
+        assert_eq!(context(&home, second), "");
+        let known = context(&home, third);
+        assert!(
+            known.contains("Owner: research the tides\nAnswer: Tides"),
+            "{known}"
+        );
+        assert!(known.contains("Owner: research the stars"), "{known}");
+    }
+
+    #[test]
+    fn plain_chat_prints_a_run_that_ended_meanwhile() {
+        let home = home();
+        let orch = &home.1;
+        let ask = dry(&[("nubi", "Tides follow the moon.")]);
+        let (mut team, mut history) = (PlainTeam::default(), ReplHistory::default());
+        let mut out = Vec::new();
+        for text in ["research the tides", "research the stars"] {
+            assert!(team.take(orch, &mut history, ("jeo", text), &ask, &mut out));
+        }
+        out.clear();
+        team.catch_up(orch, &mut history, &mut out);
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+
+        // Confirmed on another screen.
+        let confirm = |task: u64, run: &OpenRun| {
+            orch.confirm_task_headless(task, 0).unwrap();
+            let end = Instant::now() + Duration::from_secs(20);
+            while !orch.show_team_run(&run.id).unwrap().state.is_terminal() {
+                assert!(Instant::now() < end);
+                thread::sleep(POLL);
+            }
+        };
+        confirm(1, &team.open[0]);
+        team.catch_up(orch, &mut history, &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.starts_with("  Team run 1. \"research the tides\" ("),
+            "{text}"
+        );
+        assert!(
+            text.contains("is done:\nTides follow the moon.\n"),
+            "{text}"
+        );
+        assert_eq!(team.open.len(), 1);
+        assert_eq!(history.turns("jeo").len(), 2);
+
+        // An answer from before `/new` is shown, but it is no part of the new conversation.
+        history.clear();
+        team.new_conversation();
+        confirm(2, &team.open[0]);
+        let mut out = Vec::new();
+        team.catch_up(orch, &mut history, &mut out);
+        assert!(!out.is_empty() && team.open.is_empty());
+        assert!(history.turns("jeo").is_empty());
+    }
+
+    #[test]
+    fn plain_chat_knows_what_the_team_asked() {
+        let home = home();
+        let mut cfg = home.1.team_config().unwrap();
+        cfg.approval = TeamApproval::CodingOnly;
+        home.1.save_team_config(cfg, None).unwrap();
+        let lines = "research the tides\nresearch it for June\n/quit\n";
+        let out = chat(&home, lines, dry(&[("nubi", "Which month?")]));
+        assert_eq!(out.matches("\nWhich month?\n").count(), 2, "{out}");
+        let known = context(&home, &home.1.list_team_runs(1).unwrap()[0]);
+        assert_eq!(known, "Owner: research the tides\nAnswer: Which month?");
+    }
+
+    #[test]
+    fn plain_chat_shows_why_a_run_does_not_move() {
+        let home = home();
+        let orch = &home.1;
+        let mut cfg = orch.team_config().unwrap();
+        cfg.approval = TeamApproval::Plan;
+        orch.save_team_config(cfg, None).unwrap();
+        // The team loses its settings while the plan waits for the owner.
+        let settings = orch.home.root.join("team.json");
+        let good = std::fs::read(&settings).unwrap();
+        let ask = dry(&[("nubi", "Tides follow the moon.")]);
+        let (mut team, mut history) = (PlainTeam::default(), ReplHistory::default());
+        let mut out = Vec::new();
+        assert!(team.take(
+            orch,
+            &mut history,
+            ("jeo", "research the tides"),
+            &ask,
+            &mut out
+        ));
+        let id = team.open[0].id.clone();
+        out.clear();
+        std::fs::write(&settings, "{").unwrap();
+        team.command(orch, &mut history, "approve", &mut out);
+        let text = String::from_utf8_lossy(&out).to_string();
+        assert!(
+            text.contains("cannot go on yet, trying again: team.json"),
+            "{text}"
+        );
+        assert_eq!(team.open.len(), 1);
+
+        std::fs::write(&settings, good).unwrap();
+        out.clear();
+        let end = Instant::now() + Duration::from_secs(20);
+        while !team.open.is_empty() {
+            assert!(Instant::now() < end);
+            team.follow(orch, &mut history, &id, &mut out);
+        }
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Tides follow the moon."), "{text}");
     }
 
     #[test]
@@ -480,5 +863,80 @@ mod tests {
         assert_eq!(notice, format!("The team is done: #{task} has the answer"));
         assert!(runs.open.is_empty());
         exec.shutdown_and_join();
+    }
+
+    #[test]
+    fn the_tui_links_every_message_to_what_was_said_before() {
+        let home = home();
+        let orch = &home.1;
+        let exec =
+            TaskExecutor::start_with_options(BotOrchestrator::new(orch.home.clone()), None, true)
+                .unwrap();
+        let (mode, level) = (ExecutionMode::Auto, ThinkingLevel::Auto);
+        let mut app = TuiApp::new("jeo", true, mode, level, "default");
+        let mut chat = TuiChat::default();
+        let ask = dry(&[("jeo", "Hello."), ("nubi", "Tides follow the moon.")]);
+        let say = |chat: &mut TuiChat, app: &mut TuiApp, text: &str| {
+            let message = (text.to_string(), ask.clone());
+            chat.submit(orch, &exec, app, message).unwrap();
+        };
+        let newest = || orch.list_tasks(Some("jeo"), None, 1).unwrap().remove(0);
+
+        say(&mut chat, &mut app, "hi");
+        let first = newest();
+        say(&mut chat, &mut app, "research the tides");
+        let run = orch.list_team_runs(1).unwrap().remove(0);
+        assert!(app.notice.as_deref().unwrap().contains(&run.id));
+        assert!(context(&home, &run).contains("Owner: hi"));
+        assert_eq!(chat.runs.open, [run.id.clone()]);
+
+        // The next message comes after both, and so does a coding prompt.
+        say(&mut chat, &mut app, "thanks");
+        let next = newest();
+        assert_eq!(next.parent_task_id, Some(first.id));
+        assert_eq!(next.execution_options.after_run.as_ref(), Some(&run.id));
+        let mut opts = SubmitTaskOptions::default();
+        chat.link(&mut opts);
+        assert_eq!(opts.parent_task_id, Some(next.id));
+        assert_eq!(opts.ask.after_run.as_ref(), Some(&run.id));
+
+        // A new conversation knows nothing of it.
+        chat.restart(None);
+        say(&mut chat, &mut app, "hello");
+        let fresh = newest();
+        assert_eq!(fresh.parent_task_id, None);
+        assert_eq!(fresh.execution_options.after_run, None);
+        exec.shutdown_and_join();
+    }
+
+    #[test]
+    fn the_tui_says_why_a_run_does_not_move() {
+        let home = home();
+        let orch = &home.1;
+        let level = ThinkingLevel::Auto;
+        let mut app = TuiApp::new("jeo", true, ExecutionMode::Auto, level, "default");
+        let request = ChatSubmission {
+            bot_slug: "jeo".into(),
+            prompt: "research the tides".into(),
+            opts: SubmitTaskOptions {
+                ask: dry(&[]),
+                ..SubmitTaskOptions::default()
+            },
+            origin: DelegationOrigin::Tui,
+            auto_parent: true,
+        };
+        let TeamTry::Started(run) = orch.offer_to_team(None, &request) else {
+            panic!("work for the team");
+        };
+        let mut runs = TuiRuns::default();
+        runs.add(&run);
+        runs.refresh(orch, &mut app);
+        assert_eq!(app.notice, None);
+        let db = orch.home.open_db().unwrap();
+        let note = Some("cannot go on yet, trying again: disk full");
+        db.note_run_trouble(&run.id, None, note).unwrap();
+        runs.refresh(orch, &mut app);
+        assert_eq!(app.notice.as_deref(), note);
+        assert_eq!(runs.open.len(), 1);
     }
 }

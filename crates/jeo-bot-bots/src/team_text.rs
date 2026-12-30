@@ -6,13 +6,14 @@
 
 use crate::chat_history::cut;
 use crate::team_router::named_by_owner;
+use crate::team_trouble::plain_error;
 use jeo_bot_agent::worker_router::{list_items, FLAG_CODING_AS_TEXT};
-use jeo_bot_ai::parse_first_json_object;
+use jeo_bot_ai::{parse_first_json_object, CLI_LIMIT, CLI_LOGIN};
 use jeo_bot_policy::{escape_prompt_fence, escape_xml_attr, strip_ansi_bidi_and_controls};
 use jeo_bot_store::{NewDelegationItem, DELEGATION_TEXT_MAX_CHARS};
 use jeo_bot_types::{
     Acceptance, AttemptOutcome, DelegationAttempt, DelegationItem, DelegationRun, RequestLang,
-    TeamConfigFile, MAX_OPEN_TEAM_RUNS, MAX_TEAM_SKILL_CHARS,
+    RequestShape, TeamConfigFile, MAX_OPEN_TEAM_RUNS, MAX_TEAM_SKILL_CHARS,
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -45,14 +46,67 @@ pub(crate) mod code {
     pub(crate) const NOT_ON_TEAM: &str = "not_on_team";
     /// The owner chose "Run read-only / dry-run instead" on the confirmation card.
     pub(crate) const DRY_RUN_CONFIRMED: &str = "dry_run_confirmed";
+    /// Coding work was cancelled after it had started.
+    pub(crate) const CANCELLED_AT_WORK: &str = "cancelled_at_work";
 }
 
-/// Why an item ended without a task that could say so; stored as the item's error.
+/// Why JeoBts itself ended a run or an item; stored as its error.
 pub(crate) mod reason {
-    pub(crate) const NOT_CONFIRMED: &str = "not confirmed in time";
-    pub(crate) const NO_TIME: &str = "the time for this run was used up";
-    pub(crate) const NOBODY: &str = "no bot could take it";
-    pub(crate) const UNKNOWN: &str = "outcome unknown; files may have changed";
+    use super::{lang, DelegationRun, RequestLang};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Reason {
+        pub(crate) en: &'static str,
+        ko: &'static str,
+    }
+
+    impl Reason {
+        /// In the language of the request.
+        pub(crate) fn text(self, run: &DelegationRun) -> &'static str {
+            match lang(run) {
+                RequestLang::Ko => self.ko,
+                RequestLang::Other => self.en,
+            }
+        }
+
+        /// Whether a stored error is this one.
+        pub(crate) fn is(self, error: &str) -> bool {
+            error == self.en || error == self.ko
+        }
+
+        /// Whether a stored error begins with this one.
+        pub(crate) fn begins(self, error: &str) -> bool {
+            error.starts_with(self.en) || error.starts_with(self.ko)
+        }
+    }
+
+    macro_rules! reasons {
+        ($($name:ident: $en:literal, $ko:literal;)*) => {
+            $(pub(crate) const $name: Reason = Reason { en: $en, ko: $ko };)*
+        };
+    }
+
+    reasons! {
+        NOT_CONFIRMED: "not confirmed in time", "제때 확인을 받지 못했습니다";
+        NO_TIME: "the time for this run was used up", "이 작업에 정해진 시간이 다 되었습니다";
+        NOBODY: "no bot could take it", "맡을 수 있는 봇이 없었습니다";
+        UNKNOWN: "outcome unknown; files may have changed",
+            "어떻게 끝났는지 알 수 없습니다. 파일이 바뀌었을 수 있습니다";
+        NOT_STARTED: "could not be started: ", "시작하지 못했습니다: ";
+        CANCELLED: "cancelled", "취소했습니다";
+        NOT_RECORDED: "its attempt was not recorded", "실행 기록이 남아 있지 않습니다";
+        ECHO: "the answer only repeated the task", "답이 맡긴 내용을 되풀이하기만 했습니다";
+        EMPTY: "the answer was empty", "답이 비어 있었습니다";
+        NO_ANSWER: "no usable answer", "쓸 수 있는 답이 없었습니다";
+        TURNED_OFF: "team mode was turned off", "팀 모드가 꺼졌습니다";
+        PLAN_CANCELLED: "the planning step was cancelled", "계획 단계가 취소되었습니다";
+        PLAN_WAS_DRY: "you chose a dry run for the planning step, so nothing was planned",
+            "계획 단계에서 시험 실행을 고르셔서 계획을 세우지 않았습니다";
+        ALL_CANCELLED: "every part was cancelled", "모든 작업이 취소되었습니다";
+        ALL_CANCELLED_AT_WORK:
+            "every part was cancelled; a coding task was running, so files may have changed",
+            "모든 작업이 취소되었습니다. 코딩 작업이 진행 중이었으므로 파일이 바뀌었을 수 있습니다";
+    }
 }
 
 /// One line about a possible helper in the planner's prompt.
@@ -323,7 +377,7 @@ fn plain_item(text: &str) -> NewDelegationItem {
 }
 
 /// What the worker of `item` is asked (design 5.4). `context` is the recent chat and only
-/// used when the item is the whole run. The checks come early, because the evaluation and
+/// used when the gate passed the message on as it is. The checks come early, because the evaluation and
 /// the bot's memory search read the first lines only.
 pub(crate) fn brief(run: &DelegationRun, item: &DelegationItem, context: &str) -> String {
     // The owner's words go in as they are, a plan's words with its tags disarmed.
@@ -339,6 +393,8 @@ pub(crate) fn brief(run: &DelegationRun, item: &DelegationItem, context: &str) -
         }
     }
     let mut data = Vec::new();
+    let gate = run.gate.as_ref();
+    let is_single = gate.is_some_and(|g| g.shape == RequestShape::Single);
     let others: Vec<String> = run
         .items
         .iter()
@@ -346,7 +402,7 @@ pub(crate) fn brief(run: &DelegationRun, item: &DelegationItem, context: &str) -
         .map(|i| format!("\"{}\"", quoted_line(&i.title)))
         .collect();
     if others.is_empty() {
-        if !context.trim().is_empty() {
+        if is_single && !context.trim().is_empty() {
             data.push(fenced("team-context", "", context));
         }
     } else {
@@ -483,10 +539,46 @@ pub(crate) fn summary_failed(run: &DelegationRun) -> &'static str {
     }
 }
 
-pub(crate) fn cancelled_with_changes(reason: Option<&str>) -> String {
+/// The error of a run, or of an item, that was cancelled while a bot changed files.
+pub(crate) fn cancelled_with_changes(run: &DelegationRun, reason: Option<&str>) -> String {
     let reason = reason.map(str::trim).filter(|r| !r.is_empty());
-    let reason = reason.unwrap_or("team run cancelled");
-    format!("{reason}; a coding task was running, so files may have changed")
+    match lang(run) {
+        RequestLang::Ko => format!(
+            "{}. 코딩 작업이 진행 중이었으므로 파일이 바뀌었을 수 있습니다",
+            reason
+                .unwrap_or("팀 작업이 취소되었습니다")
+                .trim_end_matches('.')
+        ),
+        RequestLang::Other => format!(
+            "{}; a coding task was running, so files may have changed",
+            reason.unwrap_or("team run cancelled")
+        ),
+    }
+}
+
+/// Shown on a run or an item while a step that has failed is tried again.
+pub(crate) fn trying_again(run: &DelegationRun, why: &str) -> String {
+    match lang(run) {
+        RequestLang::Ko => format!("아직 진행하지 못해 다시 시도하고 있습니다: {why}"),
+        RequestLang::Other => format!("cannot go on yet, trying again: {why}"),
+    }
+}
+
+/// The error of a run whose steps kept failing.
+pub(crate) fn could_not_go_on(run: &DelegationRun, why: &str) -> String {
+    match lang(run) {
+        RequestLang::Ko => format!("작업을 더 진행하지 못했습니다: {why}"),
+        RequestLang::Other => format!("the run could not go on: {why}"),
+    }
+}
+
+/// The error of an item that needed the result of `blocker`.
+pub(crate) fn skipped_for(run: &DelegationRun, blocker: &DelegationItem) -> String {
+    let title = one_line(&blocker.title);
+    match lang(run) {
+        RequestLang::Ko => format!("'{title}' 작업이 끝나지 않아 건너뛰었습니다"),
+        RequestLang::Other => format!("skipped, because \"{title}\" did not finish"),
+    }
 }
 
 /// One line under a chat message that the host answers although the team was wanted.
@@ -539,6 +631,7 @@ impl ChatNotice<'_> {
     }
 
     pub(crate) fn team_cannot(&self, why: &str) -> String {
+        let why = plain_error(why);
         self.say(
             format!(
                 "팀에 맡기지 못해서 @{} 봇이 직접 답합니다. ({why})",
@@ -663,33 +756,22 @@ fn missing(
 ) -> (u8, String) {
     let pick = |en: &str, kor: &str| if ko { kor } else { en }.to_string();
     let error = item.error.as_deref().unwrap_or("");
-    if error == reason::NOT_CONFIRMED {
-        return (
-            1,
-            pick("not confirmed in time.", "제때 확인을 받지 못했습니다."),
-        );
+    let sentence = |r: reason::Reason| format!("{}.", r.text(run));
+    if reason::NOT_CONFIRMED.is(error) {
+        return (1, sentence(reason::NOT_CONFIRMED));
     }
-    if item.state == "skipped" && error != reason::NO_TIME {
-        let blocker = run
-            .items
-            .iter()
-            .find(|i| item.depends_on.contains(&i.ordinal) && i.state != "done");
+    if item.state == "skipped" && !reason::NO_TIME.is(error) {
+        let mut needs = run.items.iter();
+        let blocker = needs.find(|i| item.depends_on.contains(&i.ordinal) && i.state != "done");
         let text = match blocker {
-            Some(b) if ko => format!(
-                "'{}' 작업이 끝나지 않아 건너뛰었습니다.",
-                one_line(&b.title)
-            ),
-            Some(b) => format!(
-                "skipped, because \"{}\" did not finish.",
-                one_line(&b.title)
-            ),
+            Some(b) => format!("{}.", skipped_for(run, b)),
             None => pick("skipped.", "건너뛰었습니다."),
         };
         return (1, text);
     }
     let last = tried.last();
     let uncertain = last.is_some_and(|a| a.outcome == Some(AttemptOutcome::Uncertain));
-    if uncertain || error == reason::UNKNOWN {
+    if uncertain || reason::UNKNOWN.is(error) {
         return (
             2,
             pick(
@@ -699,13 +781,20 @@ fn missing(
         );
     }
     let code = last.and_then(|a| a.code.as_deref()).unwrap_or("");
-    let text = if error == reason::NO_TIME || code == code::NO_TIME {
+    let text = if reason::NO_TIME.is(error) || code == code::NO_TIME {
+        sentence(reason::NO_TIME)
+    } else if code == code::CANCELLED_AT_WORK {
         pick(
-            "the time for this run was used up.",
-            "이 작업에 정해진 시간이 다 되었습니다.",
+            "cancelled by you while it was at work. Files may have changed; check the workspace.",
+            "작업 중에 취소하셨습니다. 파일이 바뀌었을 수 있으니 작업 폴더를 확인해 주세요.",
         )
     } else if item.state == "cancelled" {
         pick("cancelled by you.", "취소하셨습니다.")
+    } else if reason::NOT_STARTED.begins(error) {
+        pick(
+            "it could not be started. The task list of this run shows the reason.",
+            "시작하지 못했습니다. 이유는 이 작업의 할 일 목록에 있습니다.",
+        )
     } else {
         let mut text = failure_text(code, ko);
         // Only failures of the bot itself; there the host could have helped.
@@ -741,16 +830,24 @@ fn failure_text(code: &str, ko: bool) -> String {
             "JeoBts was restarted before the answer came.",
             "답이 오기 전에 JeoBts가 다시 시작되었습니다.",
         ),
-        "http_401" | "http_402" | "http_403" | "not_authenticated" | "not_installed"
-        | "missing_api_key" | "no_provider" => (
-            "its login or API key does not work.",
-            "로그인이나 API 키가 작동하지 않습니다.",
+        CLI_LOGIN => (
+            "it is not signed in to its AI service any more. Sign in again, then ask once more.",
+            "AI 서비스 로그인이 풀렸습니다. 다시 로그인한 뒤 한 번 더 요청해 주세요.",
         ),
-        "transport_error" | "cli_retryable" => (
+        CLI_LIMIT | "http_402" => (
+            "the plan of its AI service is used up. Wait until it renews, or give the bot another login.",
+            "AI 서비스 이용 한도를 다 썼습니다. 한도가 다시 찰 때까지 기다리거나 봇에 다른 로그인을 골라 주세요.",
+        ),
+        "http_401" | "http_403" | "not_authenticated" | "not_installed" | "missing_api_key"
+        | "no_provider" => (
+            "its login or API key does not work. Check it, then ask once more.",
+            "로그인이나 API 키가 작동하지 않습니다. 확인한 뒤 한 번 더 요청해 주세요.",
+        ),
+        "transport_error" => (
             "its AI service could not be reached.",
             "AI 서비스에 연결할 수 없었습니다.",
         ),
-        c if is_service_trouble(c) => (
+        c if c == "cli_retryable" || is_service_trouble(c) => (
             "its AI service was not available.",
             "AI 서비스를 쓸 수 없었습니다.",
         ),

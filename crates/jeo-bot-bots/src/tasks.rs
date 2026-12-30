@@ -2,6 +2,7 @@
 //! (`tasks` / `task_events`) and the `task_fsm` Rattle mirror.
 
 use crate::chat_history::load_chat_history;
+use crate::team_coding::{coding_model, coding_question};
 use crate::{team_coordinator, AskOptions, BotOrchestrator, BotsError, CancelToken};
 use jeo_bot_ai::{AiError, ChatResponse};
 use jeo_bot_policy::{
@@ -10,9 +11,9 @@ use jeo_bot_policy::{
 };
 use jeo_bot_store::{CompleteTaskInput, NewTaskInput, StateDb, StoreError};
 use jeo_bot_types::{
-    redact_workspace_display, AccessMode, AgentRole, BotConfig, ExecutionMode, RequestOrigin,
-    RouterProfile, TaskActivityEvent, TaskCounts, TaskExecutionOptions, TaskProgressSignal,
-    TaskRecord, TaskState, ThinkingLevel,
+    AccessMode, AgentRole, BotConfig, ExecutionMode, RequestOrigin, RouterProfile,
+    TaskActivityEvent, TaskCounts, TaskExecutionOptions, TaskProgressSignal, TaskRecord, TaskState,
+    ThinkingLevel,
 };
 use serde_json::json;
 use std::borrow::Cow;
@@ -34,6 +35,10 @@ const TASK_HEARTBEAT_INTERVAL_SECS: u64 = 10;
 const IDLE_WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(300);
 /// How often a run looks whether another process has cancelled its task.
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Why a task was cancelled that was still running when JeoBts had to stop. Nobody wanted it
+/// to end, so a team run goes on with it after the next start.
+pub const STOPPED_WITH_JEOBTS: &str = "cancelled because JeoBts was stopped";
 
 pub const CONFIRM_OPT_PROCEED: &str = "Proceed as requested";
 pub const CONFIRM_OPT_DRY_RUN: &str = "Run read-only / dry-run instead";
@@ -82,11 +87,8 @@ pub fn format_coding_confirm_question(
     workspace: &str,
     prompt: &str,
 ) -> String {
-    let scrubbed_ws = redact_workspace_display(workspace);
-    format!(
-        "Confirm coding execution for @{bot_slug} using {agent_label}/{model_label} in workspace {scrubbed_ws}: {}",
-        clamp_task_title(prompt)
-    )
+    let agent = format!("{agent_label}/{model_label}");
+    coding_question(bot_slug, &agent, workspace, prompt)
 }
 
 impl BotOrchestrator {
@@ -104,19 +106,7 @@ impl BotOrchestrator {
                 .as_deref()
                 .and_then(jeo_bot_types::CliAgentKind::from_provider_name)
         });
-        let safe_bot_model = if bot.provider.as_deref().is_some_and(|p| {
-            p != "router" && jeo_bot_types::CliAgentKind::from_provider_name(p).is_none()
-        }) {
-            None
-        } else {
-            bot.model.clone()
-        };
-        let clean_model = ask
-            .model
-            .clone()
-            .or(safe_bot_model)
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty());
+        let clean_model = coding_model(bot, ask);
         let mgr = jeo_bot_ai::AgentLoginManager::new(self.binary_overrides.clone());
         if let Ok((candidates, _)) = self.resolve_coding_agent_candidates(
             &mgr,
@@ -232,6 +222,7 @@ pub(crate) fn ask_options_to_persisted(ask: &AskOptions) -> TaskExecutionOptions
             .map(|p| p.to_string_lossy().to_string()),
         confirm_owner: ask.confirm_owner,
         origin: (ask.origin != RequestOrigin::default()).then_some(ask.origin),
+        after_run: ask.after_run.clone(),
         // Filled in by `StateDb::create_delegated_task`.
         delegation: None,
     }
@@ -1098,6 +1089,7 @@ fn reconstruct_ask_options_from_task(task: &TaskRecord) -> AskOptions {
             .map(PathBuf::from),
         confirm_owner: task.execution_options.confirm_owner,
         origin: task.execution_options.origin.unwrap_or_default(),
+        after_run: task.execution_options.after_run.clone(),
         ..Default::default()
     };
     if !task.mode.trim().eq_ignore_ascii_case("auto") {
@@ -1146,8 +1138,8 @@ fn apply_confirm_choice(ask: &mut AskOptions, choice_label: Option<&str>) {
 fn task_failure_code(err: &BotsError) -> String {
     match err {
         BotsError::Ai(AiError::Cli {
-            retryable: true, ..
-        }) => "cli_retryable".to_string(),
+            message, retryable, ..
+        }) => jeo_bot_ai::cli_failure_code(message, *retryable).to_string(),
         BotsError::Ai(e) => jeo_bot_ai::failure_code(e),
         BotsError::BotPaused(_) => "bot_paused".to_string(),
         BotsError::Store(StoreError::BotNotFound(_)) => "bot_missing".to_string(),

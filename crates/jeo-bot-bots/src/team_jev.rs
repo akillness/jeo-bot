@@ -4,6 +4,7 @@
 //! Without an answer the word rules decide, exactly as if JEV were off. The request text
 //! goes to the owner's gateway on this machine and nowhere else, and is never stored here.
 
+use crate::team_trouble::TroubleLog;
 use crate::{BotOrchestrator, BotsError};
 use jeo_bot_agent::worker_router::{is_calibrated_tier, JevUnit, JEV_NONE, JEV_ONE_JOB};
 use jeo_bot_jev::{
@@ -39,12 +40,17 @@ pub(crate) struct TeamHub {
     watch: Mutex<VecDeque<WatchJob>>,
     log: Mutex<VecDeque<LogRow>>,
     logins: Mutex<Option<(Instant, Arc<LoginRouterSnapshot>)>>,
+    troubles: Mutex<TroubleLog>,
     /// Counts what happened to team runs, for the coordinator threads of this process.
     news: Mutex<u64>,
     news_cv: Condvar,
 }
 
 impl TeamHub {
+    pub(crate) fn troubles(&self) -> MutexGuard<'_, TroubleLog> {
+        lock(&self.troubles)
+    }
+
     /// Keep the result of a login check that was made for another reason.
     pub(crate) fn remember_logins(&self, snapshot: &LoginRouterSnapshot) {
         *lock(&self.logins) = Some((Instant::now(), Arc::new(snapshot.clone())));

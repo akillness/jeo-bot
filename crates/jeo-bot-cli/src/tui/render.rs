@@ -1,3 +1,4 @@
+use super::confirm_card::ConfirmCard;
 use super::state::{
     matching_slash_commands, thinking_level_detail, ActiveModal, FocusPane, LoginMenuItem,
     ProviderConfigField, ProviderConfigModal, TaskFilter, TuiApp, TuiLang, TuiView,
@@ -27,6 +28,7 @@ pub fn sanitize_tui_text(s: &str) -> String {
 
 pub fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
     let area = frame.area();
+    app.confirm_seen.take();
     let show_palette = app.input.starts_with('/') && app.modal == ActiveModal::None;
     let slash_matches = if show_palette {
         matching_slash_commands(&app.input)
@@ -491,23 +493,23 @@ fn draw_main(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .unwrap_or(&[]);
 
     let header_h = if task.thinking_note.is_some() { 3 } else { 2 };
-    let confirm_h = if task.state == TaskState::NeedsConfirm {
-        let raw = (task.confirm_options.len() as u16).saturating_add(4);
-        raw.max(5).min((inner.height / 2).saturating_add(2))
-    } else {
-        0
-    };
+    let card = (task.state == TaskState::NeedsConfirm)
+        .then(|| ConfirmCard::new(task, app.confirm_cursor, inner.width));
+    let room = inner.height.saturating_sub(header_h);
+    let confirm_h = card.as_ref().map_or(0, |c| c.height(room));
     let events_h = if events.is_empty() || inner.height < 10 {
         0
     } else {
         (events.len().min(MAX_VISIBLE_EVENTS) as u16).saturating_add(2)
     };
+    // The card comes first; what is left goes to the text of the task, then to the events.
+    let events_h = events_h * u16::from(card.is_none() || room > confirm_h + events_h);
 
     let mut constraints = vec![Constraint::Length(header_h)];
     if confirm_h > 0 {
         constraints.push(Constraint::Length(confirm_h));
     }
-    constraints.push(Constraint::Min(1));
+    constraints.push(Constraint::Min(u16::from(card.is_none())));
     if events_h > 0 {
         constraints.push(Constraint::Length(events_h));
     }
@@ -521,8 +523,8 @@ fn draw_main(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     draw_answer_header(frame, sections[idx], task);
     idx += 1;
 
-    if confirm_h > 0 {
-        draw_confirm_card(frame, sections[idx], task, app.confirm_cursor);
+    if let Some(card) = card.filter(|_| confirm_h > 0) {
+        card.draw(frame, sections[idx], app);
         idx += 1;
     }
 
@@ -579,50 +581,6 @@ fn draw_answer_header(frame: &mut Frame<'_>, area: Rect, task: &TaskRecord) {
     }
 
     frame.render_widget(Paragraph::new(lines), area);
-}
-
-fn draw_confirm_card(frame: &mut Frame<'_>, area: Rect, task: &TaskRecord, confirm_cursor: usize) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::Yellow))
-        .title(format!(" Needs Confirm — Task #{} ", task.id));
-
-    let question = task
-        .confirm_question
-        .as_deref()
-        .unwrap_or("Confirm next action:");
-
-    let mut lines = vec![Line::from(Span::styled(
-        sanitize_tui_text(question),
-        Style::default().add_modifier(Modifier::BOLD),
-    ))];
-
-    for (idx, option) in task.confirm_options.iter().enumerate() {
-        let selected = idx == confirm_cursor;
-        let prefix = if selected { "> " } else { "  " };
-        let style = if selected {
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
-        } else {
-            Style::default()
-        };
-        lines.push(Line::from(Span::styled(
-            format!("{prefix}{}. {}", idx + 1, sanitize_tui_text(option)),
-            style,
-        )));
-    }
-
-    lines.push(Line::from(Span::styled(
-        format!("Up/Down + Enter or /confirm {} <n>", task.id),
-        Style::default().fg(Color::DarkGray),
-    )));
-
-    let card = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .block(block);
-    frame.render_widget(card, area);
 }
 
 fn draw_task_body(
