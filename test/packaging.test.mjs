@@ -159,10 +159,13 @@ test("install.sh installs the pinned binary and refuses anything else", { skip }
   assert.match(template.stderr, /unreleased template/);
 });
 
-// Stands in for the GitHub CLI: a release is a folder, "draft" is a file next to it.
+// Stands in for the GitHub CLI: a release is a folder, "draft" is a file next to it. The file
+// "tag" holds the commit of the tag, "public" the tags of the other public releases.
 const FAKE_GH = `#!/bin/bash
 set -eu
 [ -z "\${GH_FAIL:-}" ] || { echo "HTTP 502" >&2; exit 1; }
+if [ "$1" = api ]; then cat "$GH_STATE/tag"; exit; fi
+if [ "$2" = list ]; then cat "$GH_STATE/public"; exit; fi
 command=$2 tag=$3; shift 3
 release="$GH_STATE/$tag"
 echo "$command \${*##*/}" >>"$GH_STATE/log"
@@ -183,23 +186,31 @@ case "$command" in
 esac
 `;
 
-test("release-assets.sh resumes a release and never replaces an uploaded asset", { skip }, (t) => {
+// A release with a fake GitHub behind it.
+function makeRelease(t, tag = "v9.8.7") {
   const dir = makeTempDir(t, "release");
   const dist = path.join(dir, "dist");
   const state = path.join(dir, "state");
-  const uploaded = path.join(state, "v9.8.7");
+  const uploaded = path.join(state, tag);
   const output = path.join(dir, "output");
   fs.mkdirSync(path.join(dir, "bin"));
   fs.mkdirSync(state);
   fs.writeFileSync(path.join(dir, "bin/gh"), FAKE_GH, { mode: 0o755 });
+  const setTag = (commit) => fs.writeFileSync(path.join(state, "tag"), `${commit}\n`);
+  const setPublic = (...tags) => fs.writeFileSync(path.join(state, "public"), tags.map((tag) => `${tag}\n`).join(""));
+  setTag("commit-a");
+  setPublic("v0.5.0", "v9.8.6");
   const release = (command, env = {}) => {
     fs.writeFileSync(output, "");
-    const res = spawnSync("bash", [path.join(root, "packaging/release-assets.sh"), command, "v9.8.7", dist], {
+    const sums = path.join(uploaded, "SHA256SUMS");
+    const res = spawnSync("bash", [path.join(root, "packaging/release-assets.sh"), command, tag, dist], {
       env: {
         PATH: `${dir}/bin:${process.env.PATH}`,
         GH_REPO: "akillness/jeo-bot",
         GH_STATE: state,
         GITHUB_OUTPUT: output,
+        COMMIT: "commit-a",
+        SUMS_SHA256: fs.existsSync(sums) ? sha256(fs.readFileSync(sums)) : "",
         ...env,
       },
       encoding: "utf8",
@@ -207,9 +218,10 @@ test("release-assets.sh resumes a release and never replaces an uploaded asset",
     return { ...res, github: fs.readFileSync(output, "utf8") };
   };
   // Every build produces other bytes, like a real rebuild.
-  const build = (id) => {
+  const build = (id, commit = "commit-a") => {
     fs.rmSync(dist, { recursive: true, force: true });
     fs.mkdirSync(dist);
+    fs.writeFileSync(path.join(dist, "commit.txt"), `${commit}\n`);
     for (const name of ["jbs-linux-x64", "jbs-win32-x64.exe", "jeobts-macos.pkg"]) {
       fs.writeFileSync(path.join(dist, name), `${name} from build ${id}`);
     }
@@ -220,6 +232,11 @@ test("release-assets.sh resumes a release and never replaces an uploaded asset",
     fs.writeFileSync(path.join(dist, "SHA256SUMS"), lines.join(""));
   };
   const read = (folder, name) => fs.readFileSync(path.join(folder, name), "utf8");
+  return { dist, state, uploaded, release, build, writeSums, read, setTag, setPublic };
+}
+
+test("release-assets.sh resumes a release and never replaces an uploaded asset", { skip }, (t) => {
+  const { dist, state, uploaded, release, build, writeSums, read } = makeRelease(t);
 
   // A GitHub outage is an error, not "there is no release yet".
   build(1);
@@ -275,6 +292,205 @@ test("release-assets.sh resumes a release and never replaces an uploaded asset",
   assert.equal(release("publish").status, 0);
   assert.ok(!fs.existsSync(`${uploaded}.draft`));
   assert.match(release("publish").stdout, /already published/);
+});
+
+test("release-assets.sh never mixes files of two commits", { skip }, (t) => {
+  const { dist, uploaded, release, build, writeSums, read, setTag } = makeRelease(t);
+  build(1);
+  writeSums();
+  assert.equal(release("upload").status, 0);
+  assert.equal(read(uploaded, "commit.txt"), "commit-a\n");
+
+  // The tag of the draft moves to a fixed commit. The old run must stop, and so must the new one
+  // until the old draft is gone.
+  setTag("commit-b");
+  for (const command of ["fetch", "upload", "publish"]) {
+    const old = release(command);
+    assert.equal(old.status, 1, command);
+    assert.match(old.stderr, /v9\.8\.7 points at commit-b, but this run built commit-a/);
+  }
+  build(2, "commit-b");
+  const complete = release("fetch", { COMMIT: "commit-b" });
+  assert.equal(complete.status, 1);
+  assert.match(complete.stderr, /not built from commit-b.*gh release delete v9\.8\.7 --yes/s);
+  assert.equal(read(dist, "jbs-linux-x64"), "jbs-linux-x64 from build 2");
+
+  // The same for a draft that is only partly filled, or whose origin nobody knows.
+  fs.rmSync(path.join(uploaded, "SHA256SUMS"));
+  assert.equal(release("fetch", { COMMIT: "commit-b" }).status, 1);
+  fs.rmSync(path.join(uploaded, "commit.txt"));
+  assert.equal(release("fetch", { COMMIT: "commit-b" }).status, 1);
+
+  // After the documented way out, the new commit gets its own files.
+  fs.rmSync(uploaded, { recursive: true });
+  assert.equal(release("fetch", { COMMIT: "commit-b" }).github, "complete=false\n");
+  writeSums();
+  assert.equal(release("upload", { COMMIT: "commit-b" }).status, 0);
+  assert.equal(release("publish", { COMMIT: "commit-b" }).status, 0);
+
+  // Moving the tag of a public release cannot be repaired by deleting anything.
+  setTag("commit-c");
+  const moved = release("fetch", { COMMIT: "commit-c" });
+  assert.equal(moved.status, 1);
+  assert.match(moved.stderr, /next patch version/);
+});
+
+test("release-assets.sh publishes only tested files and never puts an old version on top", { skip }, (t) => {
+  const { uploaded, release, build, writeSums, setPublic } = makeRelease(t, "v0.0.4");
+  const isDraft = () => fs.existsSync(`${uploaded}.draft`);
+  build(1);
+  writeSums();
+  assert.equal(release("upload").status, 0);
+
+  // A finished draft is reused, so the log says how to get rid of a bad one.
+  assert.match(release("fetch").stdout, /gh release delete v0\.0\.4 --yes/);
+
+  const other = release("publish", { SUMS_SHA256: sha256("another build") });
+  assert.equal(other.status, 1);
+  assert.match(other.stderr, /other files than the ones this run tested/);
+
+  setPublic("v0.0.3", "v0.0.10", "v0.5.0");
+  const late = release("publish");
+  assert.equal(late.status, 1);
+  assert.match(late.stderr, /v0\.0\.10 is already public/);
+  assert.ok(isDraft());
+
+  setPublic("v0.0.3", "v0.5.0"); // v0.5.0 is from the old series
+  assert.equal(release("publish").status, 0);
+  assert.ok(!isDraft());
+  assert.doesNotMatch(release("fetch").stdout, /gh release delete/, "a public release stays");
+});
+
+test("publish-npm.sh publishes the released tarball once and notices a foreign one", { skip }, (t) => {
+  const dir = makeTempDir(t, "publish-npm");
+  const [bin, remote, state] = ["bin", "remote", "state"].map((name) => path.join(dir, name));
+  for (const d of [bin, remote, state]) fs.mkdirSync(d);
+  // curl copies from "remote". npm answers "view" from files and only notes a publish.
+  const fakes = {
+    curl: '#!/bin/bash\nwhile [ "$1" != -o ]; do shift; done\ncp "$REMOTE/${3##*/}" "$2"\n',
+    npm: `#!/bin/bash
+view() { cat "$STATE/$1" 2>/dev/null || { echo "npm error code \${NPM_ERROR:-E404}" >&2; exit 1; }; }
+case "$1 $2 \${3:-}" in
+  "view jeobts@0.0.4 dist.integrity") view integrity ;;
+  "view jeobts version") view latest ;;
+  "whoami  ") [ "$NODE_AUTH_TOKEN" = good ] ;;
+  "publish "*) cp "$2" "$STATE/published" ;;
+  *) echo "unexpected: npm $*" >&2; exit 1 ;;
+esac
+`,
+  };
+  for (const [name, script] of Object.entries(fakes)) fs.writeFileSync(path.join(bin, name), script, { mode: 0o755 });
+
+  const tarball = "the released package";
+  const sums = `${sha256(tarball)}  jeobts-0.0.4.tgz\n${sha256("x")}  jbs-linux-x64\n`;
+  fs.writeFileSync(path.join(remote, "jeobts-0.0.4.tgz"), tarball);
+  fs.writeFileSync(path.join(remote, "SHA256SUMS"), sums);
+  const publish = (onNpm = {}, env = {}) => {
+    fs.rmSync(path.join(state, "published"), { force: true });
+    for (const name of ["integrity", "latest"]) {
+      if (onNpm[name]) fs.writeFileSync(path.join(state, name), `${onNpm[name]}\n`);
+      else fs.rmSync(path.join(state, name), { force: true }); // `npm view` fails
+    }
+    const res = spawnSync("bash", [path.join(root, "packaging/publish-npm.sh"), "0.0.4"], {
+      env: {
+        PATH: `${bin}:${process.env.PATH}`,
+        TMPDIR: dir,
+        REMOTE: remote,
+        STATE: state,
+        GH_REPO: "akillness/jeo-bot",
+        SUMS_SHA256: sha256(sums),
+        NODE_AUTH_TOKEN: "good",
+        ...env,
+      },
+      encoding: "utf8",
+    });
+    return { ...res, published: fs.existsSync(path.join(state, "published")) };
+  };
+  const integrity = (data) => `sha512-${createHash("sha512").update(data).digest("base64")}`;
+
+  const first = publish();
+  assert.equal(first.status, 0, first.stderr);
+  assert.ok(first.published);
+  assert.ok(publish({ latest: "0.0.3" }).published);
+
+  const again = publish({ latest: "0.0.4", integrity: integrity(tarball) });
+  assert.deepEqual([again.status, again.published], [0, false], again.stderr);
+  const foreign = publish({ latest: "0.0.4", integrity: integrity("a stranger's package") });
+  assert.deepEqual([foreign.status, foreign.published], [1, false]);
+  assert.match(foreign.stderr, /npm has another jeobts@0\.0\.4/);
+  const old = publish({ latest: "0.0.10" });
+  assert.deepEqual([old.status, old.published], [1, false]);
+  assert.match(old.stderr, /npm already has jeobts 0\.0\.10/);
+
+  for (const token of ["", "expired"]) {
+    const byHand = publish({}, { NODE_AUTH_TOKEN: token });
+    assert.deepEqual([byHand.status, byHand.published], [0, false], "a missing token is not a failed release");
+    assert.match(byHand.stdout, /::warning.*npm publish https:\/\/github\.com\/\S+\/v0\.0\.4\/jeobts-0\.0\.4\.tgz/);
+  }
+
+  const offline = publish({}, { NPM_ERROR: "ECONNREFUSED" });
+  assert.deepEqual([offline.status, offline.published], [1, false], "unknown is not the same as unpublished");
+
+  const untested = publish({}, { SUMS_SHA256: sha256("the files of another run") });
+  assert.deepEqual([untested.status, untested.published], [1, false]);
+  assert.match(untested.stderr, /other files than the ones this run tested/);
+  fs.writeFileSync(path.join(remote, "jeobts-0.0.4.tgz"), "swapped");
+  assert.deepEqual([publish().status, publish().published], [1, false]);
+});
+
+const readWorkflow = (name) => fs.readFileSync(path.join(root, ".github/workflows", name), "utf8");
+
+test("a dry run of the release workflow cannot write or sign, and its actions are pinned", () => {
+  const workflow = readWorkflow("npm-publish.yml");
+  const [, ...parts] = workflow.slice(workflow.indexOf("\njobs:\n")).split(/^ {2}([\w-]+):\n/m);
+  const jobs = parts.flatMap((name, i) => (i % 2 ? [] : [{ name, text: parts[i + 1] }]));
+  const onlyRelease = /^ {4}if: \$\{\{ needs\.plan\.outputs\.release == 'true' \}\}$/m;
+  const writers = jobs.filter(({ text }) => text.includes("contents: write"));
+  assert.deepEqual(writers.map(({ name }) => name), ["earlier", "draft", "publish-release"]);
+  for (const { name, text } of writers) assert.match(text, onlyRelease, name);
+  const signing = workflow.match(/^ +SIGN: .*$/gm);
+  assert.equal(signing.length, 2);
+  for (const line of signing) assert.match(line, /SIGN: \$\{\{ needs\.plan\.outputs\.release == 'true' && secrets\./);
+
+  for (const [, action] of workflow.matchAll(/uses: (.*)/g)) {
+    assert.match(action, /^(actions\/[\w-]+@v\d+|[\w-]+\/[\w-]+@[0-9a-f]{40} # .+)$/);
+  }
+  assert.doesNotMatch(workflow, /rust-cache|actions\/cache/);
+  assert.equal(workflow.match(/actions\/checkout@/g).length, workflow.match(/persist-credentials: false/g).length);
+});
+
+test("a release that somebody cancelled is not started again", { skip }, (t) => {
+  const dir = makeTempDir(t, "retry");
+  const script = readWorkflow("rerun-macos-queue-timeout.yml").match(/<<'NODE'\n(.*?)\n *NODE$/ms)[1];
+  fs.writeFileSync(path.join(dir, "retry.cjs"), script);
+  const fakeGh = `#!/bin/bash
+case "$*" in
+  *POST*rerun-failed-jobs) echo rerun ;;
+  *check-runs/*) cat "$STATE/annotations" ;;
+  *) cat "$STATE/jobs" ;;
+esac
+`;
+  fs.writeFileSync(path.join(dir, "gh"), fakeGh, { mode: 0o755 });
+  const retry = (annotation, ...others) => {
+    const jobs = [
+      { id: 1, name: "Build Linux", conclusion: "success", steps: [{}] },
+      { id: 2, name: "Build macOS", conclusion: "cancelled", steps: [] },
+      ...others,
+    ];
+    fs.writeFileSync(path.join(dir, "jobs"), JSON.stringify({ jobs }));
+    fs.writeFileSync(path.join(dir, "annotations"), JSON.stringify([{ message: annotation }]));
+    const res = spawnSync(process.execPath, [path.join(dir, "retry.cjs")], {
+      env: { PATH: `${dir}:${process.env.PATH}`, STATE: dir, REPO: "akillness/jeo-bot", RUN_ID: "1" },
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 0, res.stderr);
+    return res.stdout.startsWith("rerun");
+  };
+  // The first text is from run 52540170365, whose macOS job waited 15 minutes for a runner.
+  const notAcquired = "The job was not acquired by Runner of type hosted even after multiple attempts";
+  assert.equal(retry(notAcquired), true);
+  assert.equal(retry("The run was canceled by its owner."), false);
+  assert.equal(retry(notAcquired, { id: 3, name: "Verify", conclusion: "failure", steps: [{}] }), false);
 });
 
 // On npm, `jbs` belongs to nobody and `jb` to somebody else. Where jeobts is not installed, a

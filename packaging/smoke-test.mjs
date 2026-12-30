@@ -3,9 +3,11 @@
 //
 // Installs the assets of a release the way a user would, into a temporary HOME, with a local
 // mirror instead of GitHub: the install script for this system, then `bun add -g` of the npm
-// tarball, with and without Node.js. Fails unless every `jbs --version` prints the expected version.
+// tarball, with and without Node.js. Fails unless every `jbs --version` prints the expected version
+// and every file matches SHA256SUMS. SUMS_SHA256, when set, is the hash that SHA256SUMS must have.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -17,6 +19,14 @@ const exe = windows ? ".exe" : "";
 const { version } = JSON.parse(fs.readFileSync(path.join(assetsDir, "native-manifest.json"), "utf8"));
 const expected = `JeoBts v${version}`;
 const tarball = path.join(assetsDir, `jeobts-${version}.tgz`);
+
+const sha256 = (file) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+const sumsFile = path.join(assetsDir, "SHA256SUMS");
+if (process.env.SUMS_SHA256) assert.equal(sha256(sumsFile), process.env.SUMS_SHA256, "SHA256SUMS is from another build");
+for (const line of fs.readFileSync(sumsFile, "utf8").trim().split("\n")) {
+  const [sum, name] = line.split("  ");
+  assert.equal(sha256(path.join(assetsDir, name)), sum, `${name} does not match SHA256SUMS`);
+}
 
 const server = http.createServer((req, res) => {
   const file = path.join(assetsDir, path.basename(req.url));

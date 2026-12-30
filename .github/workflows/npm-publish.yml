@@ -1,5 +1,8 @@
 # Releases JeoBts. Push a tag vX.Y.Z to start it; docs/NPM_RELEASE.md explains the flow.
 # rerun-macos-queue-timeout.yml refers to this workflow by its name.
+#
+# A dry run executes the code of any ref. So every job and step that can write to the repository or
+# sees a secret is skipped then, and nothing here uses a cache that such code could fill for a release.
 name: Publish npm package
 
 on:
@@ -39,6 +42,7 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.ref }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Check version and tag
         id: plan
@@ -76,16 +80,13 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.sha }}
           fetch-depth: 0 # test/bun-cli.test.mjs runs check-version.mjs, which reads the tags
+          persist-credentials: false
 
       - name: Setup Rust 1.87
-        uses: dtolnay/rust-toolchain@1.87.0
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
+          toolchain: "1.87.0"
           components: rustfmt, clippy
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: publish-verify
 
       - name: Setup Node 22
         uses: actions/setup-node@v7
@@ -93,7 +94,10 @@ jobs:
           node-version: "22"
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+          no-cache: true
 
       - name: Verify
         env:
@@ -115,23 +119,20 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 35
     env:
-      # Signing needs all of these secrets. Without them the installer is built unsigned.
-      SIGN: ${{ secrets.MACOS_CERTIFICATES_P12 != '' && secrets.MACOS_CERTIFICATES_PASSWORD != '' && secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_PASSWORD != '' }}
+      # Signing needs all of these secrets. Without them, and in a dry run, the installer is unsigned.
+      SIGN: ${{ needs.plan.outputs.release == 'true' && secrets.MACOS_CERTIFICATES_P12 != '' && secrets.MACOS_CERTIFICATES_PASSWORD != '' && secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_PASSWORD != '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
 
       - name: Setup Rust 1.87
-        uses: dtolnay/rust-toolchain@1.87.0
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
+          toolchain: "1.87.0"
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: macos-release
 
       - name: Build binaries
         run: |
@@ -220,14 +221,12 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
 
       - name: Setup Rust 1.87
-        uses: dtolnay/rust-toolchain@1.87.0
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
-          key: jammy-${{ matrix.arch }}-release
+          toolchain: "1.87.0"
 
       - name: Build binary and packages
         run: |
@@ -253,7 +252,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 40
     env:
-      SIGN: ${{ secrets.WINDOWS_CERTIFICATE_PFX != '' && secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
+      SIGN: ${{ needs.plan.outputs.release == 'true' && secrets.WINDOWS_CERTIFICATE_PFX != '' && secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
     defaults:
       run:
         shell: bash
@@ -262,22 +261,19 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
 
       - name: Setup Rust 1.87
-        uses: dtolnay/rust-toolchain@1.87.0
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
+          toolchain: "1.87.0"
           targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: windows-release
 
       - name: Install missing build tools (clang for ring on arm64, Inno Setup)
         run: |
           set -euo pipefail
-          command -v clang || choco install llvm -y --no-progress
-          [ -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ] || choco install innosetup -y --no-progress
+          command -v clang || choco install llvm --version=20.1.8 -y --no-progress
+          [ -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ] || choco install innosetup --version=6.7.1 -y --no-progress
 
       - name: Build binaries
         run: |
@@ -327,23 +323,54 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-  draft:
-    name: Assemble assets and upload them to a draft release
-    needs: [plan, verify, build-macos, build-linux, build-windows]
+  earlier:
+    name: Fetch the assets of an earlier run
+    needs: plan
+    if: ${{ needs.plan.outputs.release == 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     permissions:
-      contents: write # create the draft release and upload assets
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      TAG: ${{ needs.plan.outputs.tag }}
-      VERSION: ${{ needs.plan.outputs.version }}
+      contents: write # without it, GitHub does not show draft releases
+    outputs:
+      complete: ${{ steps.fetch.outputs.complete }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Fetch assets
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ needs.plan.outputs.sha }}
+        run: packaging/release-assets.sh fetch "${{ needs.plan.outputs.tag }}" earlier
+
+      - name: Hand the assets to the next job
+        uses: actions/upload-artifact@v7
+        with:
+          name: earlier-assets
+          path: earlier/
+          if-no-files-found: error
+          overwrite: true
+
+  assemble:
+    name: Assemble assets
+    needs: [plan, earlier, verify, build-macos, build-linux, build-windows]
+    # A dry run skips "earlier", and by default that would skip this job too.
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      sums_sha256: ${{ steps.assemble.outputs.sums_sha256 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
 
       - name: Setup Node 22
         uses: actions/setup-node@v7
@@ -351,30 +378,44 @@ jobs:
           node-version: "22"
 
       - name: Download builds
+        if: ${{ needs.earlier.outputs.complete != 'true' }}
         uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: build-*
           merge-multiple: true
 
-      - name: Keep assets that an earlier run already uploaded
-        id: earlier
+      - name: Download the assets of an earlier run
         if: ${{ needs.plan.outputs.release == 'true' }}
-        run: packaging/release-assets.sh fetch "$TAG" dist
+        uses: actions/download-artifact@v8
+        with:
+          name: earlier-assets
+          path: earlier
 
       - name: Create manifest, install scripts, npm tarball and SHA256SUMS
-        if: ${{ steps.earlier.outputs.complete != 'true' }}
+        id: assemble
+        env:
+          COMMIT: ${{ needs.plan.outputs.sha }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          COMPLETE: ${{ needs.earlier.outputs.complete }}
         run: |
           set -euo pipefail
-          node scripts/write-native-manifest.mjs dist
-          node packaging/render-install-scripts.mjs dist
-          # The launcher of the old npm package jeo-bot tells people to download these names.
-          for name in darwin-arm64 darwin-x64 linux-x64 win32-x64.exe; do
-            cp "dist/jbs-$name" "dist/jeo-bot-$name"
-          done
-          node scripts/check-package.mjs --release
-          [ -f "dist/jeobts-$VERSION.tgz" ] || npm pack --pack-destination dist
-          node scripts/write-native-manifest.mjs dist --sums-only
+          mkdir -p dist
+          if [ -d earlier ]; then cp earlier/* dist/; fi
+          if [ "$COMPLETE" != true ]; then
+            echo "$COMMIT" >dist/commit.txt
+            node scripts/write-native-manifest.mjs dist
+            node packaging/render-install-scripts.mjs dist
+            # The launcher of the old npm package jeo-bot tells people to download these names.
+            for name in darwin-arm64 darwin-x64 linux-x64 win32-x64.exe; do
+              cp "dist/jbs-$name" "dist/jeo-bot-$name"
+            done
+            node scripts/check-package.mjs --release
+            [ -f "dist/jeobts-$VERSION.tgz" ] || npm pack --pack-destination dist
+            node scripts/write-native-manifest.mjs dist --sums-only
+          fi
+          # Every later job checks its files against this hash.
+          echo "sums_sha256=$(sha256sum dist/SHA256SUMS | cut -d ' ' -f 1)" | tee -a "$GITHUB_OUTPUT"
 
       - name: Hand the assets to the next jobs
         uses: actions/upload-artifact@v7
@@ -384,26 +425,54 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-      - name: Upload to the draft release
-        if: ${{ needs.plan.outputs.release == 'true' }}
-        run: packaging/release-assets.sh upload "$TAG" dist
-
-  smoke-test:
-    name: Smoke test (${{ matrix.os }})
-    needs: [plan, draft]
-    runs-on: ${{ matrix.os }}
+  draft:
+    name: Upload the assets to a draft release
+    needs: [plan, assemble]
+    if: ${{ needs.plan.outputs.release == 'true' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15, windows-latest]
-    env:
-      EXPECTED: JeoBts v${{ needs.plan.outputs.version }}
+    permissions:
+      contents: write # create the draft release and upload assets
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Download assets
+        uses: actions/download-artifact@v8
+        with:
+          name: release-assets
+          path: dist
+
+      - name: Upload to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ needs.plan.outputs.sha }}
+        run: packaging/release-assets.sh upload "${{ needs.plan.outputs.tag }}" dist
+
+  smoke-test:
+    name: Smoke test (${{ matrix.os }})
+    needs: [plan, assemble, draft]
+    # A dry run skips "draft", and by default that would skip this job too.
+    if: ${{ !cancelled() && needs.assemble.result == 'success' && (needs.draft.result == 'success' || needs.plan.outputs.release == 'false') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-latest, windows-11-arm]
+    env:
+      EXPECTED: JeoBts v${{ needs.plan.outputs.version }}
+      SUMS_SHA256: ${{ needs.assemble.outputs.sums_sha256 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
 
       - name: Setup Node 22
         uses: actions/setup-node@v7
@@ -411,7 +480,10 @@ jobs:
           node-version: "22"
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+          no-cache: true
 
       - name: Download assets
         uses: actions/download-artifact@v8
@@ -422,13 +494,14 @@ jobs:
       - name: Install script and `bun add -g` from a local mirror
         run: node packaging/smoke-test.mjs dist
 
-      - name: Install the .deb
+      - name: Install the .deb and the .tar.gz
         if: ${{ runner.os == 'Linux' }}
         run: |
           set -euo pipefail
-          sudo apt-get install -y ./dist/jeobts-linux-x64.deb
+          arch=${RUNNER_ARCH,,}
+          sudo apt-get install -y "./dist/jeobts-linux-$arch.deb"
           test "$(/usr/bin/jeobts --version)" = "$EXPECTED"
-          tar -xzf dist/jeobts-linux-x64.tar.gz -C "$RUNNER_TEMP" --strip-components=1
+          tar -xzf "dist/jeobts-linux-$arch.tar.gz" -C "$RUNNER_TEMP" --strip-components=1
           test "$("$RUNNER_TEMP/jbs" --version)" = "$EXPECTED"
 
       - name: Install the .pkg
@@ -437,7 +510,7 @@ jobs:
           set -euo pipefail
           sudo installer -pkg dist/jeobts-macos.pkg -target /
           test "$(/usr/local/bin/jeobts --version)" = "$EXPECTED"
-          lipo -archs /usr/local/bin/jbs
+          test "$(arch -x86_64 /usr/local/bin/jbs --version)" = "$EXPECTED" # the Intel half, with Rosetta
           test -z "$(find /usr/local/bin -name '._j*')"
 
       - name: Install and uninstall with the Windows installer
@@ -453,16 +526,22 @@ jobs:
             $version = & "$dir\$command" --version
             if ($version -ne $env:EXPECTED) { throw "$command printed '$version'" }
           }
+          $built = "dist\jbs-win32-$($env:RUNNER_ARCH.ToLower()).exe"
+          if ((Get-FileHash "$dir\jbs.exe").Hash -ne (Get-FileHash $built).Hash) { throw "jbs.exe is not $built" }
           if ((UserPath) -split ';' -notcontains $dir) { throw "PATH was not updated: $(UserPath)" }
           Start-Process -Wait "$dir\unins000.exe" '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
           if ("$(UserPath)".TrimEnd(';') -ne "$before".TrimEnd(';')) { throw "PATH was not restored: $(UserPath)" }
 
   publish-release:
     name: Publish the GitHub release
-    needs: [plan, smoke-test]
+    needs: [plan, assemble, smoke-test]
     if: ${{ needs.plan.outputs.release == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # One version at a time, so that two runs cannot both find that theirs is the newest.
+    concurrency:
+      group: publish-release
+      cancel-in-progress: false
     permissions:
       contents: write # turn the draft into the latest release
     steps:
@@ -470,63 +549,37 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ needs.plan.outputs.sha }}
+          SUMS_SHA256: ${{ needs.assemble.outputs.sums_sha256 }}
         run: packaging/release-assets.sh publish "${{ needs.plan.outputs.tag }}"
 
   publish-npm:
     name: Publish to npm (needs NPM_TOKEN)
-    needs: [plan, publish-release]
+    needs: [plan, assemble, publish-release]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    permissions: {}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
       - name: Setup Node 22
         uses: actions/setup-node@v7
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
 
-      - name: Download assets
-        uses: actions/download-artifact@v8
-        with:
-          name: release-assets
-          path: dist
-
       - name: Publish the released tarball
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          PACKAGE: jeobts@${{ needs.plan.outputs.version }}
-          TARBALL: jeobts-${{ needs.plan.outputs.version }}.tgz
-          RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ needs.plan.outputs.tag }}
-        run: |
-          set -euo pipefail
-          not_published() {
-            echo "::warning title=npm was NOT published::$1 The GitHub release is complete. Run: npm publish $RELEASE_URL/$TARBALL --access public"
-            {
-              echo "## npm was NOT published"
-              echo
-              echo "$1 The GitHub release itself is complete."
-              echo
-              echo "To publish \`$PACKAGE\`, run this on a machine where \`npm login\` is done:"
-              echo
-              echo '```sh'
-              echo "npm publish $RELEASE_URL/$TARBALL --access public"
-              echo '```'
-              echo
-              echo "Or set the NPM_TOKEN secret and run this workflow again for the same tag."
-            } >>"$GITHUB_STEP_SUMMARY"
-            exit 0
-          }
-
-          if npm view "$PACKAGE" version >/dev/null 2>&1; then
-            echo "$PACKAGE is already on npm" | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          [ -n "$NODE_AUTH_TOKEN" ] || not_published "The NPM_TOKEN secret is not set."
-          npm whoami || not_published "npm did not accept NPM_TOKEN (expired, revoked, or the registry is down)."
-          npm publish "./dist/$TARBALL" --access public || not_published "npm refused the tarball; the log shows why."
-          echo "Published $PACKAGE to npm" | tee -a "$GITHUB_STEP_SUMMARY"
+          GH_REPO: ${{ github.repository }}
+          SUMS_SHA256: ${{ needs.assemble.outputs.sums_sha256 }}
+        run: packaging/publish-npm.sh "${{ needs.plan.outputs.version }}"
