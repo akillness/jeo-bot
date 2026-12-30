@@ -207,7 +207,11 @@ pub fn detect_confirmation_requirement_with_context(
     };
     if explicit_confirm {
         let question = if coding_agent.is_some() || coding_workspace.is_some() {
-            card.kind = ConfirmKind::Coding;
+            // A dry run changes no files, so the card must not ask about them.
+            card.kind = match dry_run {
+                true => ConfirmKind::Run,
+                false => ConfirmKind::Coding,
+            };
             format_coding_confirm_question(
                 &bot.slug,
                 coding_agent.unwrap_or("coding-agent"),

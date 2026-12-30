@@ -509,6 +509,14 @@ fn a_card_shows_the_whole_text_of_a_channel_user() {
     assert!(!card.from_channel && !card.shows_prompt);
     assert!(!own.title.contains("channel"), "{}", own.title);
     assert!(!own.confirm_question.unwrap().contains(FROM_CHANNEL));
+
+    let mut opts = http_coding();
+    opts.ask.dry_run = true;
+    opts.require_confirm = true;
+    let dry = f.orch.submit_task_headless("ops", &text, opts).unwrap();
+    let card = dry.execution_options.card.unwrap();
+    assert_eq!(card.kind, ConfirmKind::Run, "a dry run changes no files");
+    assert!(card.agent.is_some() && card.folder.is_some());
 }
 
 #[test]
