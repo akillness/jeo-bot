@@ -7,6 +7,7 @@
 //!   `MAX_PROXY_CONNS`, released deterministically by an RAII drop guard.
 //! - Strict `Host` validation (DNS-rebinding protection), exact loopback `Origin`
 //!   validation, and `Sec-Fetch-Site` check on all UI/API/SSE routes. Zero `*` CORS.
+//!   One configured public https origin is accepted besides the bind address (see `hosting`).
 //! - Constant-time Bearer token and `HttpOnly; SameSite=Strict; Path=/` cookie auth.
 //!   Query-string tokens are rejected with HTTP `400`.
 //! - Strict CSP, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
@@ -54,6 +55,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod host_loops;
+pub(crate) mod hosting;
+pub(crate) mod static_assets;
 
 pub const DEFAULT_UI_PORT: u16 = 4789;
 pub const MAX_SSE_CONNS: usize = 16;
@@ -186,6 +191,7 @@ impl UiSessionStore {
 enum UiAuthKind {
     Bearer,
     Cookie(String),
+    Device(hosting::DeviceAuth),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,6 +318,7 @@ pub(crate) struct UiServerState {
     pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) active_token_scrub: Option<String>,
     pub(crate) agent_bins: AgentBinaryOverrides,
+    pub(crate) hosting: hosting::HostingState,
 }
 
 impl UiServerState {
@@ -362,7 +369,13 @@ impl UiServerState {
             shutdown,
             active_token_scrub,
             agent_bins,
+            hosting: hosting::HostingState::default(),
         }
+    }
+
+    pub(crate) fn with_public_origin(mut self, public: hosting::PublicOrigin) -> Self {
+        self.hosting.public = public;
+        self
     }
 
     pub(crate) fn listener_snapshot(&self, name: &str) -> Option<ChannelListenerSnapshot> {
@@ -525,6 +538,7 @@ impl UiServerState {
                 let mut store = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 store.verify_and_get_csrf(sid)
             }
+            UiAuthKind::Device(device) => Some(device.csrf.clone()),
         }
     }
 
@@ -535,6 +549,7 @@ impl UiServerState {
                 let mut store = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 store.verify_constant_time(sid)
             }
+            UiAuthKind::Device(device) => self.hosting.is_still_valid(device),
         }
     }
 }
@@ -549,6 +564,7 @@ pub fn is_ui_route(path: &str) -> bool {
             | "/assets/icon.png"
             | "/api/ui"
     ) || path.starts_with("/api/ui/")
+        || static_assets::lookup(path).is_some()
 }
 
 fn parse_bind_ip(host: &str) -> Result<IpAddr, OrchError> {
@@ -641,6 +657,17 @@ pub fn bind_ui_server(
 }
 
 pub fn serve_ui_forever(home: BotHome, cfg: UiServeConfig) -> Result<(), OrchError> {
+    serve_ui_with(home, cfg, crate::HostOptions::default())
+}
+
+/// `serve_ui_forever` with a public origin and a stop flag. Once `host.shutdown` is set the
+/// server stops accepting, gives running work a bounded time to finish, and returns.
+pub fn serve_ui_with(
+    home: BotHome,
+    cfg: UiServeConfig,
+    host: crate::HostOptions,
+) -> Result<(), OrchError> {
+    let public = hosting::PublicOrigin::resolve(&home, host.public_origin.as_deref())?;
     let (listener, addr, token, generated) = bind_ui_server(home.clone(), &cfg)?;
     let display_host = match addr.ip() {
         IpAddr::V6(v6) => format!("[{v6}]"),
@@ -662,6 +689,9 @@ pub fn serve_ui_forever(home: BotHome, cfg: UiServeConfig) -> Result<(), OrchErr
     } else if let Some(ref env_name) = cfg.token_env_name {
         eprintln!("Auth token loaded from environment variable {env_name}");
     }
+    if let Some(origin) = public.current() {
+        eprintln!("Also reachable through your tunnel at {origin}");
+    }
 
     let executor = if cfg.no_executor {
         None
@@ -674,26 +704,36 @@ pub fn serve_ui_forever(home: BotHome, cfg: UiServeConfig) -> Result<(), OrchErr
         Some(Arc::new(exec))
     };
 
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let serve_res = serve_ui_with_listener(
-        home,
-        listener,
-        addr,
-        token,
-        cfg.bot,
-        cfg.dry_run,
-        executor.clone(),
-        cfg.rate_limit_per_min,
-        None,
-        shutdown,
+    let shutdown = host.shutdown;
+    let ui_state = Arc::new(
+        UiServerState::with_token_scrub(
+            addr,
+            cfg.bot,
+            cfg.dry_run,
+            executor.clone(),
+            Arc::clone(&shutdown),
+            Some(token.clone()),
+        )
+        .with_public_origin(public),
     );
-
+    let host_loop = (executor.is_some() && !cfg.dry_run)
+        .then(|| host_loops::spawn(home.clone(), Arc::clone(&ui_state)))
+        .flatten();
+    let runtime = RuntimeIngressConfig {
+        ui: Some(ui_state),
+        shutdown: Some(shutdown),
+        stop_grace: Some(crate::STOP_GRACE),
+        ..Default::default()
+    };
+    let serve_res =
+        crate::serve_with_runtime(home, listener, token, cfg.rate_limit_per_min, None, runtime);
+    let deadline = Instant::now() + crate::STOP_GRACE;
     if let Some(exec) = executor {
-        let own_running = exec.in_flight_count();
-        if own_running > 0 {
-            eprintln!("Waiting for {own_running} in-flight task(s) owned by this UI process...");
-        }
-        exec.shutdown_and_join();
+        crate::finish_or_cancel_tasks(&exec, crate::STOP_GRACE);
+    }
+    // A scheduled job gets the same time; what is left ends with the process.
+    while host_loop.as_ref().is_some_and(|h| !h.is_finished()) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
     }
     serve_res
 }
@@ -871,6 +911,10 @@ fn has_forbidden_query_token(params: &BTreeMap<String, String>) -> bool {
 }
 
 fn extract_session_cookie(headers: &BTreeMap<String, String>) -> Result<Option<String>, ()> {
+    extract_cookie(headers, UI_SESSION_COOKIE_NAME)
+}
+
+fn extract_cookie(headers: &BTreeMap<String, String>, name: &str) -> Result<Option<String>, ()> {
     let Some(raw) = headers.get("cookie") else {
         return Ok(None);
     };
@@ -883,7 +927,7 @@ fn extract_session_cookie(headers: &BTreeMap<String, String>) -> Result<Option<S
         let Some((k, v)) = trimmed.split_once('=') else {
             continue;
         };
-        if k.trim() == UI_SESSION_COOKIE_NAME {
+        if k.trim() == name {
             found.push(v.trim().to_string());
         }
     }
@@ -2257,8 +2301,11 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
             | "/api/ui/evolve/ontology/rollback"
             | "/api/ui/evolve/skills/decision"
             | "/api/ui/evolve/skills/restore"
-    ) || (path.starts_with("/api/ui/tasks/")
-        && (path.ends_with("/confirm") || path.ends_with("/cancel")))
+            | "/api/ui/hosting/config"
+            | "/api/ui/hosting/pair-code"
+    ) || (path.starts_with("/api/ui/hosting/devices/") && path.ends_with("/revoke"))
+        || (path.starts_with("/api/ui/tasks/")
+            && (path.ends_with("/confirm") || path.ends_with("/cancel")))
         || (path.starts_with("/api/ui/bots/")
             && (path.ends_with("/config")
                 || path.ends_with("/reset-chat")
@@ -2298,11 +2345,14 @@ fn is_post_only_route(path: &str) -> bool {
             | "/api/ui/evolve/ontology/rollback"
             | "/api/ui/evolve/skills/decision"
             | "/api/ui/evolve/skills/restore"
-    ) || (path.starts_with("/api/ui/bots/")
-        && (path.ends_with("/config")
-            || path.ends_with("/reset-chat")
-            || path.ends_with("/pause")
-            || path.ends_with("/remove")))
+            | "/api/ui/hosting/config"
+            | "/api/ui/hosting/pair-code"
+    ) || (path.starts_with("/api/ui/hosting/devices/") && path.ends_with("/revoke"))
+        || (path.starts_with("/api/ui/bots/")
+            && (path.ends_with("/config")
+                || path.ends_with("/reset-chat")
+                || path.ends_with("/pause")
+                || path.ends_with("/remove")))
         || (path.starts_with("/api/ui/sessions/")
             && (path.ends_with("/update")
                 || path.ends_with("/delete")
@@ -2331,6 +2381,7 @@ fn is_get_only_evolve_route(path: &str) -> bool {
             | "/api/ui/evolve/ontology"
             | "/api/ui/evolve/skills"
             | "/api/ui/evolve/cua"
+            | "/api/ui/hosting"
     ) || path
         .strip_prefix("/api/ui/rooms/")
         .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
@@ -2430,6 +2481,7 @@ fn respond_ui_unauth_rate_limited(
 }
 
 fn verify_ui_auth(
+    home: &BotHome,
     headers: &BTreeMap<String, String>,
     server_token: &str,
     ui_state: &UiServerState,
@@ -2442,15 +2494,17 @@ fn verify_ui_auth(
         return constant_time_eq(bearer.as_bytes(), server_token.as_bytes())
             .then_some(UiAuthKind::Bearer);
     }
-    match extract_session_cookie(headers) {
-        Ok(Some(sid)) => {
-            let mut store = ui_state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            store
-                .verify_constant_time(&sid)
-                .then_some(UiAuthKind::Cookie(sid))
+    if let Some(sid) = extract_session_cookie(headers).ok()? {
+        let mut store = ui_state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if store.verify_constant_time(&sid) {
+            return Some(UiAuthKind::Cookie(sid));
         }
-        _ => None,
     }
+    let secret = extract_cookie(headers, hosting::UI_DEVICE_COOKIE_NAME).ok()??;
+    ui_state
+        .hosting
+        .authenticate(home, &secret)
+        .map(UiAuthKind::Device)
 }
 
 fn parse_strict_task_id(raw: &str) -> Option<u64> {
@@ -2480,6 +2534,7 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
     ui_state: &Arc<UiServerState>,
 ) -> Result<(), std::io::Error> {
     let is_api = path == "/api/ui" || path.starts_with("/api/ui/");
+    let public = ui_state.hosting.public.is_public_request(headers);
 
     // 1. Host header DNS-rebinding guard (required on all UI/API/SSE routes)
     let Some(host) = headers.get("host") else {
@@ -2491,7 +2546,8 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             &[],
         );
     };
-    if !is_allowed_host(host, ui_state.bound_addr) {
+    let is_public_host = ui_state.hosting.public.is_host(host);
+    if !is_public_host && !is_allowed_host(host, ui_state.bound_addr) {
         return write_ui_json(
             stream,
             403,
@@ -2501,9 +2557,12 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         );
     }
 
-    // 2. Exact loopback/bound Origin CSRF guard (zero wildcard CORS)
+    // 2. Exact loopback/bound Origin CSRF guard (zero wildcard CORS). Behind the public host only
+    // the public origin counts.
     if let Some(origin) = headers.get("origin") {
-        if !is_allowed_origin(origin, ui_state.bound_addr) {
+        if !(ui_state.hosting.public.is_origin(origin)
+            || !is_public_host && is_allowed_origin(origin, ui_state.bound_addr))
+        {
             return write_ui_json(
                 stream,
                 403,
@@ -2514,9 +2573,18 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         }
     }
 
-    // 3. Sec-Fetch-Site guard
+    // 3. Sec-Fetch-Site guard. Opening the start page from a link elsewhere is allowed (pairing
+    // links are sent by mail or chat): the page is static and cannot be framed.
     if let Some(sfs) = headers.get("sec-fetch-site") {
-        if !is_allowed_sec_fetch_site(sfs, is_api) {
+        let opens_start_page = method == "GET"
+            && path == "/"
+            && headers
+                .get("sec-fetch-mode")
+                .is_some_and(|v| v == "navigate")
+            && headers
+                .get("sec-fetch-dest")
+                .is_some_and(|v| v == "document");
+        if !opens_start_page && !is_allowed_sec_fetch_site(sfs, is_api) {
             return write_ui_json(
                 stream,
                 403,
@@ -2529,6 +2597,10 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
 
     // 4. Static assets (unauthenticated; still protected by Host/Origin/CSP headers)
     if !is_api {
+        if let Some((content_type, asset)) = static_assets::lookup(path).filter(|_| method == "GET")
+        {
+            return write_ui_bytes(stream, 200, "OK", content_type, asset, &[]);
+        }
         return match (method, path) {
             ("GET", "/") | ("GET", "/index.html") => write_ui_bytes(
                 stream,
@@ -2590,9 +2662,31 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         );
     }
 
-    // 6. Auth cookie exchange endpoint (`POST /api/ui/auth`)
+    let mut caller = hosting::Caller {
+        public,
+        ..Default::default()
+    };
+    let rate_key = caller.rate_key(peer_ip);
+    let peer_ip = rate_key.as_str();
+
+    // 6. Auth cookie exchange endpoints (`POST /api/ui/auth`, `POST /api/ui/pair`)
+    if path == "/api/ui/pair" && method != "POST" {
+        return write_ui_json(
+            stream,
+            405,
+            "Method Not Allowed",
+            &json!({ "error": "method_not_allowed" }),
+            &[("Allow", "POST")],
+        );
+    }
+    if path == "/api/ui/pair" {
+        return hosting::handle_pair(
+            home, stream, reader, deadline, headers, peer_ip, limiters, runtime, ui_state, public,
+        );
+    }
     if method == "POST" && path == "/api/ui/auth" {
         return handle_ui_auth(
+            home,
             stream,
             reader,
             deadline,
@@ -2602,15 +2696,20 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             limiters,
             runtime,
             ui_state,
+            public,
         );
     }
 
-    // 7. Constant-time Bearer or HttpOnly cookie session verification
-    let Some(auth_kind) = verify_ui_auth(headers, server_token, ui_state) else {
+    // 7. Constant-time Bearer, HttpOnly cookie session or paired device verification
+    let Some(auth_kind) = verify_ui_auth(home, headers, server_token, ui_state) else {
         return respond_ui_unauth_rate_limited(stream, limiters, peer_ip, "unauthorized");
     };
+    caller.token_session = matches!(auth_kind, UiAuthKind::Cookie(_));
+    if let UiAuthKind::Device(device) = &auth_kind {
+        caller.device_id = Some(device.id.clone());
+    }
 
-    if !limiters.allow_verified(peer_ip) {
+    if !limiters.allow_verified(&caller.rate_key(peer_ip)) {
         return write_ui_json_scrub(
             stream,
             429,
@@ -2670,20 +2769,43 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         );
     }
 
+    // 7d. Paired devices and the public origin may only make the listed changes (deny by default)
+    if !matches!(method, "GET" | "HEAD")
+        && !caller.is_owner()
+        && !hosting::remote_may_post(path, caller.device_id.as_deref())
+    {
+        return write_ui_json_scrub(
+            stream,
+            403,
+            "Forbidden",
+            &json!({
+                "error": "owner_session_required",
+                "message": "This change needs the computer that runs JeoBts: open the local address there and sign in with the token.",
+            }),
+            &[],
+            Some(server_token),
+        );
+    }
+
     // 8. Logout endpoint (`POST /api/ui/logout`)
     if method == "POST" && path == "/api/ui/logout" {
         if let Ok(Some(sid)) = extract_session_cookie(headers) {
             let mut store = ui_state.sessions.lock().unwrap_or_else(|e| e.into_inner());
             store.revoke(&sid);
         }
-        let clear_cookie =
-            format!("{UI_SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+        ui_state.hosting.revoke_previous(home, headers);
+        let clear_cookie = hosting::cookie_header(UI_SESSION_COOKIE_NAME, "", Some(0), public);
+        let clear_device =
+            hosting::cookie_header(hosting::UI_DEVICE_COOKIE_NAME, "", Some(0), public);
         return write_ui_json_scrub(
             stream,
             200,
             "OK",
             &json!({ "ok": true }),
-            &[("Set-Cookie", clear_cookie.as_str())],
+            &[
+                ("Set-Cookie", clear_cookie.as_str()),
+                ("Set-Cookie", clear_device.as_str()),
+            ],
             Some(server_token),
         );
     }
@@ -2759,14 +2881,62 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         }
     };
 
+    if !caller.is_owner()
+        && method == "POST"
+        && !hosting::remote_workspace_allowed(home, ui_state.active_bot.as_deref(), path, &body)
+    {
+        return write_ui_json_scrub(
+            stream,
+            403,
+            "Forbidden",
+            &json!({
+                "error": "owner_session_required",
+                "message": "Choosing another folder needs the computer that runs JeoBts.",
+            }),
+            &[],
+            Some(server_token),
+        );
+    }
+    let peer_is_loopback = stream.peer_addr().is_ok_and(|a| a.ip().is_loopback());
+
     // 11. REST route dispatch
     match (method, path) {
+        ("GET", "/api/ui/hosting") => hosting::handle_get(
+            home,
+            stream,
+            ui_state,
+            &caller,
+            peer_is_loopback,
+            server_token,
+        ),
+        ("POST", "/api/ui/hosting/config") => hosting::handle_config(
+            home,
+            stream,
+            ui_state,
+            &body,
+            &caller,
+            peer_is_loopback,
+            server_token,
+        ),
+        ("POST", "/api/ui/hosting/pair-code") => {
+            hosting::handle_pair_code(stream, ui_state, server_token)
+        }
+        ("POST", p) if p.starts_with("/api/ui/hosting/devices/") => {
+            let id = p["/api/ui/hosting/devices/".len()..]
+                .strip_suffix("/revoke")
+                .unwrap_or_default();
+            hosting::handle_revoke(home, stream, ui_state, id, server_token)
+        }
         ("GET", "/api/ui/state") => {
             let payload = read_ui_state_payload(home, ui_state, false, None);
             match payload {
                 Ok(mut v) => {
                     if let Some(obj) = v.as_object_mut() {
-                        obj.insert("csrf_token".to_string(), json!(expected_csrf));
+                        // A cookie alone must not be enough to learn the CSRF token: cookies are
+                        // shared by every port of a host. Browsers got it when they signed in.
+                        if matches!(auth_kind, UiAuthKind::Bearer) {
+                            obj.insert("csrf_token".to_string(), json!(expected_csrf));
+                        }
                         obj.insert("csrf_header".to_string(), json!("X-Jeo-Csrf-Token"));
                     }
                     write_ui_json_scrub(stream, 200, "OK", &v, &[], Some(server_token))
@@ -2831,7 +3001,7 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             handle_ui_evolve_cua(home, stream, &query_params, server_token)
         }
         ("POST", "/api/ui/evolve/jev/mode") => {
-            handle_ui_evolve_jev_mode(home, stream, ui_state, &body, server_token)
+            handle_ui_evolve_jev_mode(home, stream, ui_state, &body, &caller, server_token)
         }
         ("POST", "/api/ui/evolve/ontology/rollback") => {
             handle_ui_evolve_ontology_rollback(home, stream, ui_state, &body, server_token)
@@ -3035,6 +3205,7 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_ui_auth<R: BufRead>(
+    home: &BotHome,
     stream: &TcpStream,
     reader: &mut R,
     deadline: Instant,
@@ -3044,6 +3215,7 @@ fn handle_ui_auth<R: BufRead>(
     limiters: &RateLimiters,
     runtime: &RuntimeIngressConfig,
     ui_state: &UiServerState,
+    public: bool,
 ) -> Result<(), std::io::Error> {
     let content_len = match parse_content_length(headers) {
         Ok(n) => n,
@@ -3191,7 +3363,9 @@ fn handle_ui_auth<R: BufRead>(
         let mut store = ui_state.sessions.lock().unwrap_or_else(|e| e.into_inner());
         store.insert(sid.clone(), csrf_token.clone());
     }
-    let set_cookie = format!("{UI_SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict; Path=/");
+    ui_state.hosting.revoke_previous(home, headers);
+    let set_cookie = hosting::cookie_header(UI_SESSION_COOKIE_NAME, &sid, None, public);
+    let clear_device = hosting::cookie_header(hosting::UI_DEVICE_COOKIE_NAME, "", Some(0), public);
     write_ui_json(
         stream,
         200,
@@ -3202,7 +3376,10 @@ fn handle_ui_auth<R: BufRead>(
             "csrf_token": csrf_token,
             "csrf_header": "X-Jeo-Csrf-Token",
         }),
-        &[("Set-Cookie", set_cookie.as_str())],
+        &[
+            ("Set-Cookie", set_cookie.as_str()),
+            ("Set-Cookie", clear_device.as_str()),
+        ],
     )
 }
 
@@ -9683,6 +9860,8 @@ fn handle_ui_channels_remove(
         );
     }
     let _ = ui_state.stop_channel_listener(name);
+    // A later channel of the same name must not start listening by itself.
+    host_loops::remember_listener(home, name, None);
     let orch = make_orch(home, ui_state);
     match orch.channel_remove(name) {
         Ok(true) => {
@@ -9940,62 +10119,75 @@ fn handle_ui_channels_listen_start(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let effective_dry_run = ui_state.dry_run || req_dry_run;
+    match start_channel_listener(home, ui_state, name, interval_secs, effective_dry_run) {
+        Ok(snap) => {
+            if !effective_dry_run {
+                host_loops::remember_listener(home, name, Some(interval_secs));
+            }
+            write_ui_json_scrub(
+                stream,
+                200,
+                "OK",
+                &json!({ "ok": true, "listener": snap }),
+                &[],
+                Some(server_token),
+            )
+        }
+        Err((status, reason, msg)) => write_ui_json_scrub(
+            stream,
+            status,
+            reason,
+            &json!({ "error": msg }),
+            &[],
+            Some(server_token),
+        ),
+    }
+}
+
+/// Start polling a channel in the background. The error is an HTTP status with its message.
+fn start_channel_listener(
+    home: &BotHome,
+    ui_state: &UiServerState,
+    name: &str,
+    interval_secs: u64,
+    effective_dry_run: bool,
+) -> Result<ChannelListenerSnapshot, (u16, &'static str, String)> {
     let ch = match home.open_db().and_then(|db| db.get_channel(name)) {
         Ok(c) => c,
         Err(e) => {
             let (status, reason, msg) = map_bots_error(BotsError::Store(e));
-            return write_ui_json_scrub(
-                stream,
-                status,
-                reason,
-                &json!({ "error": msg }),
-                &[],
-                Some(server_token),
-            );
+            return Err((status, reason, msg));
         }
     };
     let Some(ref token_env) = ch.token_env else {
-        return write_ui_json_scrub(
-            stream,
+        return Err((
             400,
             "Bad Request",
-            &json!({ "error": format!("channel '{}' requires token_env for local polling", ch.name) }),
-            &[],
-            Some(server_token),
-        );
+            format!("channel '{}' requires token_env for local polling", ch.name),
+        ));
     };
     let Some(ref channel_id) = ch.channel_id else {
-        return write_ui_json_scrub(
-            stream,
+        return Err((
             400,
             "Bad Request",
-            &json!({ "error": format!("channel '{}' requires channel_id for local polling", ch.name) }),
-            &[],
-            Some(server_token),
-        );
+            format!(
+                "channel '{}' requires channel_id for local polling",
+                ch.name
+            ),
+        ));
     };
     if let Err(e) = validate_channel_id(ch.kind, channel_id) {
-        return write_ui_json_scrub(
-            stream,
-            400,
-            "Bad Request",
-            &json!({ "error": e.to_string() }),
-            &[],
-            Some(server_token),
-        );
+        return Err((400, "Bad Request", e.to_string()));
     }
     let token_present = std::env::var(token_env)
         .ok()
         .is_some_and(|v| !v.trim().is_empty());
     if !token_present {
-        return write_ui_json_scrub(
-            stream,
+        return Err((
             400,
             "Bad Request",
-            &json!({ "error": format!("environment variable '{token_env}' (for token_env) is not set or empty") }),
-            &[],
-            Some(server_token),
-        );
+            format!("environment variable '{token_env}' (for token_env) is not set or empty"),
+        ));
     }
     let snap = ChannelListenerSnapshot {
         channel_name: ch.name.clone(),
@@ -10025,14 +10217,14 @@ fn handle_ui_channels_listen_start(
                 life,
                 ListenerLifecycle::Running | ListenerLifecycle::Stopping
             ) {
-                return write_ui_json_scrub(
-                    stream,
+                return Err((
                     409,
                     "Conflict",
-                    &json!({ "error": format!("listener for channel '{}' is already running or stopping", ch.name) }),
-                    &[],
-                    Some(server_token),
-                );
+                    format!(
+                        "listener for channel '{}' is already running or stopping",
+                        ch.name
+                    ),
+                ));
             }
         }
         let running_count = guard
@@ -10045,16 +10237,11 @@ fn handle_ui_channels_listen_start(
             })
             .count();
         if running_count >= MAX_CHANNEL_LISTENERS as usize {
-            return write_ui_json_scrub(
-                stream,
+            return Err((
                 429,
                 "Too Many Requests",
-                &json!({
-                    "error": format!("maximum concurrent channel listeners ({MAX_CHANNEL_LISTENERS}) reached")
-                }),
-                &[],
-                Some(server_token),
-            );
+                format!("maximum concurrent channel listeners ({MAX_CHANNEL_LISTENERS}) reached"),
+            ));
         }
         let old_h = guard.remove(&ch.name).and_then(|mut e| e.handle.take());
         let generation = ui_state
@@ -10135,14 +10322,7 @@ fn handle_ui_channels_listen_start(
             }) {
             Ok(h) => h,
             Err(e) => {
-                return write_ui_json_scrub(
-                    stream,
-                    500,
-                    "Internal Server Error",
-                    &json!({ "error": e.to_string() }),
-                    &[],
-                    Some(server_token),
-                );
+                return Err((500, "Internal Server Error", e.to_string()));
             }
         };
         guard.insert(
@@ -10161,14 +10341,7 @@ fn handle_ui_channels_listen_start(
         let _ = h.join();
     }
     ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
-    write_ui_json_scrub(
-        stream,
-        200,
-        "OK",
-        &json!({ "ok": true, "listener": snap }),
-        &[],
-        Some(server_token),
-    )
+    Ok(snap)
 }
 
 fn handle_ui_channels_listen_stop(
@@ -10188,6 +10361,7 @@ fn handle_ui_channels_listen_stop(
             Some(server_token),
         );
     }
+    host_loops::remember_listener(home, name, None);
     if let Some(listener) = ui_state.stop_channel_listener(name) {
         return write_ui_json_scrub(
             stream,
@@ -10705,6 +10879,7 @@ fn handle_ui_evolve_jev_mode(
     stream: &TcpStream,
     ui_state: &UiServerState,
     body: &[u8],
+    caller: &hosting::Caller,
     server_token: &str,
 ) -> Result<(), std::io::Error> {
     let parsed = match parse_json_object(body) {
@@ -10749,6 +10924,23 @@ fn handle_ui_evolve_jev_mode(
             );
         }
     };
+    // A program with the bearer token must not switch off the gate that checks it.
+    if cfg.mode == JevRuntimeMode::Enforce
+        && mode != JevRuntimeMode::Enforce
+        && !caller.is_owner_session()
+    {
+        return write_ui_json_evolve_scrub(
+            stream,
+            403,
+            "Forbidden",
+            &json!({
+                "error": "owner_session_required",
+                "message": "Leaving enforce mode needs the owner: open the local web UI, sign in with the token and change it there.",
+            }),
+            &[],
+            Some(server_token),
+        );
+    }
     cfg.mode = mode;
     if let Err(err) = orch.save_jev_config(&cfg) {
         let (status, reason, msg) = map_evolve_error(err);
@@ -11167,6 +11359,8 @@ fn handle_ui_sse(
 
 #[cfg(test)]
 mod tests {
+    mod hosting_http;
+
     use super::*;
     use jeo_bot_bots::CreateBotParams;
     use jeo_bot_types::AccessMode;
@@ -11815,6 +12009,8 @@ mod tests {
             ("index.html", UI_INDEX_HTML),
             ("app.js", UI_APP_JS),
             ("app.css", UI_APP_CSS),
+            ("sw.js", static_assets::SERVICE_WORKER),
+            ("manifest.webmanifest", static_assets::MANIFEST),
         ] {
             let checked = if name == "app.js" {
                 src.replace("http://www.w3.org/2000/svg", "")
@@ -11846,6 +12042,10 @@ mod tests {
             assert!(
                 !UI_INDEX_HTML.contains(forbidden),
                 "index.html contains {forbidden}"
+            );
+            assert!(
+                !static_assets::SERVICE_WORKER.contains(forbidden),
+                "sw.js contains {forbidden}"
             );
         }
         for inline_evt in ["onerror=", "onclick=", "onload=", "onsubmit=", "onchange="] {
@@ -14017,6 +14217,8 @@ mod tests {
             ("index.html", UI_INDEX_HTML),
             ("app.js", UI_APP_JS),
             ("app.css", UI_APP_CSS),
+            ("sw.js", static_assets::SERVICE_WORKER),
+            ("manifest.webmanifest", static_assets::MANIFEST),
         ] {
             let checked = if name == "app.js" {
                 src.replace("http://www.w3.org/2000/svg", "")
@@ -14042,6 +14244,10 @@ mod tests {
             assert!(
                 !UI_INDEX_HTML.contains(forbidden),
                 "index.html contains {forbidden}"
+            );
+            assert!(
+                !static_assets::SERVICE_WORKER.contains(forbidden),
+                "sw.js contains {forbidden}"
             );
         }
         for evt in ["onerror=", "onclick=", "onload=", "onsubmit=", "onchange="] {
@@ -16786,6 +16992,7 @@ exit 0
         assert_eq!(http_status(&r_stop), 200, "{r_stop}");
 
         // Clean up channel -> room -> session -> bot
+        host_loops::remember_listener(&home, "ops-slack", Some(30));
         let r_ch_rm = post_json_with_csrf(
             addr,
             "/api/ui/channels/ops-slack/remove",
@@ -16794,6 +17001,7 @@ exit 0
             &json!({}),
         );
         assert_eq!(http_status(&r_ch_rm), 200, "{r_ch_rm}");
+        assert!(host_loops::read_listeners(&home).is_empty());
         let r_room_rm = post_json_with_csrf(
             addr,
             &format!("/api/ui/rooms/{room_id}/remove"),

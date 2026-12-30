@@ -79,7 +79,7 @@ jobs:
         run: bun scripts/check-package.mjs
 
       - name: E2E npm CLI test (isolated standalone HOME)
-        run: node --test test/npm-cli.test.mjs
+        run: node --test test/npm-cli.test.mjs test/web-ui-hosting.test.mjs
 
       - name: E2E Bun CLI & global install test (isolated BUN_INSTALL)
         run: node --test test/bun-cli.test.mjs

@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 
 mod proxy;
+mod proxy_key;
+pub mod service;
 mod ui;
 
+pub use proxy_key::{load_or_create_proxy_key, proxy_key_path, rotate_proxy_key, PROXY_KEY_FILE};
 pub use ui::{
-    bind_ui_server, serve_ui_forever, serve_ui_with_listener, UiServeConfig, DEFAULT_UI_PORT,
-    MAX_SSE_CONNS, UI_CSP_HEADER, UI_CSRF_HEADER_NAME, UI_SESSION_COOKIE_NAME,
+    bind_ui_server, serve_ui_forever, serve_ui_with, serve_ui_with_listener, UiServeConfig,
+    DEFAULT_UI_PORT, MAX_SSE_CONNS, UI_CSP_HEADER, UI_CSRF_HEADER_NAME, UI_SESSION_COOKIE_NAME,
 };
 
 use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator};
@@ -233,6 +236,18 @@ impl Default for ServeConfig {
         }
     }
 }
+
+/// How this process is hosted, independent of what it serves.
+#[derive(Debug, Clone, Default)]
+pub struct HostOptions {
+    /// `--public-origin`; wins over `hosting.json`.
+    pub public_origin: Option<String>,
+    /// Set it to stop the server: no new connections, running work gets `STOP_GRACE`.
+    pub shutdown: Arc<AtomicBool>,
+}
+
+/// How long a stopping host waits for open requests, and then for running tasks.
+pub const STOP_GRACE: Duration = Duration::from_secs(10);
 
 struct RateLimiter {
     limit_per_min: u32,
@@ -466,6 +481,10 @@ struct RuntimeIngressConfig {
     sse_ping_interval: Duration,
     ui: Option<Arc<ui::UiServerState>>,
     shutdown: Option<Arc<AtomicBool>>,
+    /// For a server without the Web UI; with it, the UI state holds the live setting.
+    public_origin: Arc<ui::hosting::PublicOrigin>,
+    /// Upper bound for open requests, listeners and channel workers after `shutdown`.
+    stop_grace: Option<Duration>,
     #[cfg(test)]
     discord_api_base: Option<String>,
     #[cfg(test)]
@@ -498,6 +517,8 @@ impl Default for RuntimeIngressConfig {
             sse_ping_interval: Duration::from_secs(15),
             ui: None,
             shutdown: None,
+            public_origin: Arc::default(),
+            stop_grace: None,
             #[cfg(test)]
             discord_api_base: None,
             #[cfg(test)]
@@ -517,6 +538,14 @@ impl Default for RuntimeIngressConfig {
             #[cfg(test)]
             router_test_probes: None,
         }
+    }
+}
+
+impl RuntimeIngressConfig {
+    fn public_origin(&self) -> &ui::hosting::PublicOrigin {
+        self.ui
+            .as_ref()
+            .map_or(&self.public_origin, |ui| &ui.hosting.public)
     }
 }
 
@@ -610,36 +639,77 @@ pub fn bind_server(
 }
 
 pub fn serve_forever(home: BotHome, cfg: ServeConfig) -> Result<(), OrchError> {
+    serve_with(home, cfg, HostOptions::default())
+}
+
+/// `serve_forever` with a public origin and a stop flag.
+pub fn serve_with(home: BotHome, cfg: ServeConfig, host: HostOptions) -> Result<(), OrchError> {
     // This daemon has no task executor, which would do this elsewhere.
     let _ = BotOrchestrator::new(home.clone()).recover_orphan_room_handoffs();
+    let public = ui::hosting::PublicOrigin::resolve(&home, host.public_origin.as_deref())?;
+    let mut runtime = RuntimeIngressConfig {
+        shutdown: Some(Arc::clone(&host.shutdown)),
+        stop_grace: Some(STOP_GRACE),
+        ..Default::default()
+    };
     if cfg.enable_ui {
         let (listener, addr, token) = ui::resolve_ui_serve_bind(&home, &cfg)?;
         eprintln!(
             "jbs serve listening on http://{addr} with embedded Web UI enabled (bearer token stored at {})",
             home.token_path().display()
         );
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let ui_state = Arc::new(ui::UiServerState::with_token_scrub(
+        let ui_state = ui::UiServerState::with_token_scrub(
             addr,
             None,
             false,
             None,
-            Arc::clone(&shutdown),
+            host.shutdown,
             Some(token.clone()),
-        ));
-        let runtime = RuntimeIngressConfig {
-            ui: Some(ui_state),
-            shutdown: Some(shutdown),
-            ..Default::default()
-        };
+        );
+        runtime.ui = Some(Arc::new(ui_state.with_public_origin(public)));
         return serve_with_runtime(home, listener, token, cfg.rate_limit_per_min, None, runtime);
     }
+    runtime.public_origin = Arc::new(public);
     let (listener, addr, token) = bind_server(home.clone(), &cfg)?;
     eprintln!(
         "jbs serve listening on http://{addr} (bearer token stored at {})",
         home.token_path().display()
     );
-    serve_with_listener(home, listener, token, cfg.rate_limit_per_min, None)
+    serve_with_runtime(home, listener, token, cfg.rate_limit_per_min, None, runtime)
+}
+
+/// Let this process's running tasks finish within `grace`, then cancel what is left. Agents
+/// of a cancelled task end with this process.
+fn finish_or_cancel_tasks(exec: &jeo_bot_bots::TaskExecutor, grace: Duration) {
+    exec.shutdown();
+    let running = exec.in_flight_count();
+    if running == 0 {
+        return;
+    }
+    let hint = if service::is_running_as_service() {
+        ""
+    } else {
+        "; interrupt again to quit now"
+    };
+    eprintln!(
+        "Waiting up to {}s for {running} running task(s){hint}.",
+        grace.as_secs()
+    );
+    let deadline = Instant::now() + grace;
+    while exec.in_flight_count() > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    if exec.in_flight_count() == 0 {
+        return;
+    }
+    let running = exec
+        .list_tasks(None, Some(jeo_bot_types::TaskState::Running), 200)
+        .unwrap_or_default();
+    for task in running {
+        if jeo_bot_store::StateDb::is_lease_held_in_proc(&format!("task-run:{}", task.id)) {
+            let _ = exec.cancel_task(task.id, Some("cancelled because JeoBts was stopped"));
+        }
+    }
 }
 
 pub fn serve_with_listener(
@@ -812,14 +882,40 @@ fn serve_with_runtime(
             }
         }
     }
-    for handle in conn_handles {
-        let _ = handle.join();
+    // Refuse new connections while the open ones finish.
+    drop(listener);
+    let stop_grace = runtime.stop_grace;
+    if stop_grace.is_some() {
+        if let Some(exec) = runtime.ui.as_ref().and_then(|ui| ui.executor.as_ref()) {
+            exec.shutdown();
+        }
     }
-    if let Some(ref ui_state) = runtime.ui {
-        ui_state.shutdown_channel_listeners();
+    let finish = move || {
+        for handle in conn_handles {
+            let _ = handle.join();
+        }
+        if let Some(ref ui_state) = runtime.ui {
+            ui_state.shutdown_channel_listeners();
+        }
+        // Dropping `pool` closes the bounded queue and joins all background channel workers.
+        drop(pool);
+    };
+    match stop_grace {
+        None => finish(),
+        Some(limit) => {
+            let (done, finished) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                finish();
+                let _ = done.send(());
+            });
+            if finished.recv_timeout(limit).is_err() {
+                eprintln!(
+                    "Some requests were still running after {}s.",
+                    limit.as_secs()
+                );
+            }
+        }
     }
-    // Dropping `pool` closes the bounded queue and joins all background channel workers.
-    drop(pool);
     Ok(())
 }
 
@@ -1124,6 +1220,24 @@ fn handle_connection(
         );
     }
 
+    // The public origin reaches the Web UI, /healthz and signed webhooks. Nothing else, whatever
+    // credential the request carries.
+    if runtime.public_origin().is_public_request(&headers)
+        && !ui::hosting::is_public_route(method, path)
+    {
+        let payload = if is_proxy_route {
+            proxy::proxy_error_payload(
+                path,
+                "invalid_request_error",
+                "public_origin_forbidden",
+                "public_origin_forbidden",
+            )
+        } else {
+            json!({ "error": "public_origin_forbidden" })
+        };
+        return write_http_json_and_close(&stream, 403, "Forbidden", &payload, None, false);
+    }
+
     // Unauthenticated liveness probe (never reads request body, never rate-limited)
     if method == "GET" && path == "/healthz" {
         return write_http_json_and_close(
@@ -1285,6 +1399,7 @@ fn handle_connection(
 
     // OpenAI & Anthropic compatible proxy routes: accept Authorization: Bearer or x-api-key,
     // verified via constant-time ct_eq against `serve`'s token, NEVER forwarded upstream.
+    // Model, chat and messages routes also accept the proxy-only key.
     if is_proxy_route {
         let Some(candidate_tok) = extract_proxy_token(&headers) else {
             return respond_proxy_unauth_rate_limited(
@@ -1295,7 +1410,9 @@ fn handle_connection(
                 "invalid_api_key",
             );
         };
-        if !constant_time_eq(candidate_tok.as_bytes(), token.as_bytes()) {
+        let is_owner_token = constant_time_eq(candidate_tok.as_bytes(), token.as_bytes());
+        let takes_proxy_key = path != "/v1/router/status";
+        if !(is_owner_token || takes_proxy_key && proxy_key::matches(home, candidate_tok)) {
             return respond_proxy_unauth_rate_limited(
                 &stream,
                 path,
@@ -1747,12 +1864,16 @@ fn handle_connection(
                             ));
                         }
                     };
-                    let owner_confirmed = opt_bool("owner_confirmed")?.unwrap_or(false);
+                    // The caller of /rpc is a program, so it cannot confirm for the owner.
+                    let _ = opt_bool("owner_confirmed")?;
                     let _turn_guard = orch.enter_interactive_turn_guard();
-                    orch.mcp_call_tool(&bot, &server, &tool, &arguments, owner_confirmed)
-                        .map_err(|e| RpcErr::MethodError(e.to_string()))
+                    orch.mcp_call_tool(&bot, &server, &tool, &arguments, false)
+                        .map_err(|e| {
+                            RpcErr::MethodError(explain_owner_confirmation(&e.to_string()))
+                        })
                 })(),
                 "cua.evaluate" => (|| -> Result<Value, RpcErr> {
+                    let claimed_confirmation = opt_bool("owner_confirmed")?.unwrap_or(false);
                     let bot = req_str("bot")?;
                     let action = req_str("action")?;
                     let url = opt_str("url")?;
@@ -1790,13 +1911,18 @@ fn handle_connection(
                             is_darwin: cfg!(target_os = "macos"),
                             browser,
                         },
-                        owner_confirmed: opt_bool("owner_confirmed")?.unwrap_or(false),
+                        owner_confirmed: false,
                         session_id: opt_str("session_id")?.unwrap_or_else(|| "rpc".to_string()),
                     };
                     let verdict = orch
                         .authorize_cua_action(&bot, &req)
                         .map_err(|e| RpcErr::MethodError(e.to_string()))?;
-                    serde_json::to_value(verdict).map_err(|e| RpcErr::MethodError(e.to_string()))
+                    let mut out = serde_json::to_value(verdict)
+                        .map_err(|e| RpcErr::MethodError(e.to_string()))?;
+                    if let Some(obj) = out.as_object_mut().filter(|_| claimed_confirmation) {
+                        obj.insert("note".to_string(), json!(RPC_CONFIRMATION_NOTE));
+                    }
+                    Ok(out)
                 })(),
                 other => Err(RpcErr::MethodError(format!("unknown rpc method '{other}'"))),
             };
@@ -1866,6 +1992,20 @@ fn parse_content_length(headers: &BTreeMap<String, String>) -> Result<usize, ()>
             }
             raw.parse::<usize>().map_err(|_| ())
         }
+    }
+}
+
+const RPC_CONFIRMATION_NOTE: &str =
+    "owner_confirmed is ignored on /rpc: confirm in the local web UI or with the jbs CLI";
+
+/// `/rpc` never confirms for the owner; say where that is possible.
+fn explain_owner_confirmation(message: &str) -> String {
+    if message.contains("owner confirmation") {
+        format!(
+            "{message}; {RPC_CONFIRMATION_NOTE} (`jbs mcp call <bot> <server> <tool> --confirm-owner`)"
+        )
+    } else {
+        message.to_string()
     }
 }
 
