@@ -6395,6 +6395,9 @@ impl StateDb {
         res
     }
 
+    /// Claim without a lease, for tests of the task states. It knows nothing of the limits for
+    /// team tasks, so a worker must use `claim_next_queued_task_with_lease`.
+    #[cfg(test)]
     pub fn claim_next_queued_task(&self, owner_pid: u32) -> Result<Option<TaskRecord>, StoreError> {
         let ts = now_iso();
         self.with_savepoint("sp_claim_next_task", |conn| {
