@@ -41,7 +41,7 @@ pub const BOT_MEMORY_LINE_CAP: usize = 200;
 /// Matches the largest persona file `jbs import` accepts.
 pub const MAX_SOUL_BYTES: usize = 512 * 1024;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 pub const DEAD_LETTER_EVENTS_MAX_ROWS: usize = 500;
 pub const CHANNEL_EVENTS_MAX_PER_CHANNEL: usize = 5000;
 pub const ROUTER_AUDIT_MAX_ROWS: usize = 2000;
@@ -3170,6 +3170,17 @@ impl StateDb {
                 Ok(())
             })?;
         }
+        if version < 10 {
+            self.with_savepoint("sp_migrate_v10", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 10 {
+                    return Ok(());
+                }
+                team::create_v10_schema(conn)?;
+                conn.execute_batch("PRAGMA user_version = 10;")?;
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 
@@ -6269,6 +6280,8 @@ impl StateDb {
     /// so a concurrent startup recovery pass can never false-fail a just-claimed task.
     /// When `only_dry_run` is `true`, only queued tasks with persisted `dry_run == true`
     /// in `options_json` are eligible; live queued tasks remain untouched in `queued`.
+    /// Team tasks also wait while `MAX_LIVE_TEAM_TASKS` of them run, and team coding tasks
+    /// while another coding task runs in the same `workspace_override`.
     pub fn claim_next_queued_task_with_lease(
         &self,
         owner_pid: u32,
@@ -6291,19 +6304,23 @@ impl StateDb {
             if !can_transition(TaskState::Queued, TaskState::Running) {
                 return Ok(None);
             }
-            let candidates: Vec<(i64, Option<String>)> = {
+            let candidates: Vec<(i64, Option<String>, bool)> = {
                 let mut stmt = conn.prepare(
-                    "SELECT id, options_json FROM tasks WHERE state = 'queued' ORDER BY created_at ASC, id ASC LIMIT ?1",
+                    "SELECT id, options_json, delegation_id IS NOT NULL FROM tasks WHERE state = 'queued' ORDER BY created_at ASC, id ASC LIMIT ?1",
                 )?;
                 let rows = stmt.query_map(params![i64::from(MAX_TASK_QUEUE_DEPTH)], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })?;
                 rows.collect::<Result<Vec<_>, _>>()?
             };
+            let team_gate = team::TeamClaimGate::load(conn)?;
             let mut held = in_proc_leases().lock().unwrap_or_else(|e| e.into_inner());
-            let selected = candidates.into_iter().find(|(id, opts_json)| {
+            let selected = candidates.into_iter().find(|(id, opts_json, is_team)| {
                 let scoped_key = (self.instance_key.clone(), format!("task-run:{id}"));
                 if held.contains_key(&scoped_key) {
+                    return false;
+                }
+                if *is_team && !team_gate.allows(opts_json.as_deref()) {
                     return false;
                 }
                 if !only_dry_run {
@@ -6314,7 +6331,7 @@ impl StateDb {
                     .and_then(|s| serde_json::from_str::<TaskExecutionOptions>(s).ok())
                     .is_some_and(|o| o.dry_run)
             });
-            let Some((task_id, _)) = selected else {
+            let Some((task_id, ..)) = selected else {
                 return Ok(None);
             };
             let lease_key = format!("task-run:{task_id}");
@@ -11582,7 +11599,7 @@ mod tests {
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 9);
+        assert_eq!(SCHEMA_VERSION, 10);
 
         let expected_indexes = [
             "idx_tasks_created",

@@ -12,9 +12,11 @@ use jeo_bot_policy::{
     validate_bot_slug, validate_hosting_config, validate_team_config,
 };
 use jeo_bot_types::{
-    AgentRole, DelegationItem, DelegationOrigin, DelegationProvenance, DelegationRun,
-    DelegationState, DelegationTaskKind, HostingConfigFile, PairedDevice, RouteReason, TaskRecord,
-    TaskState, TeamConfigFile, MAX_DEVICE_TTL_DAYS, MAX_TEAM_REQUEST_CHARS, MIN_DEVICE_TTL_DAYS,
+    Acceptance, AgentRole, AttemptOutcome, DelegationItem, DelegationOrigin, DelegationProvenance,
+    DelegationRun, DelegationState, DelegationTaskKind, GateDecision, HostingConfigFile,
+    OwnerQuestion, PairedDevice, RouteReason, TaskRecord, TaskState, TeamConfigFile,
+    MAX_DEVICE_TTL_DAYS, MAX_LIVE_TEAM_TASKS, MAX_OPEN_TEAM_RUNS, MAX_TEAM_REQUEST_CHARS,
+    MIN_DEVICE_TTL_DAYS,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::de::DeserializeOwned;
@@ -24,6 +26,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+
+mod routing;
+use routing::live_team_tasks;
+pub(crate) use routing::{create_v10_schema, TeamClaimGate};
+pub use routing::{ITEM_NEEDS_OWNER, RECENT_ATTEMPTS_PER_WORKER};
 
 pub const DELEGATIONS_MAX_TERMINAL_RUNS: usize = 200;
 /// Longest stored copy of a run or item result.
@@ -119,6 +126,11 @@ trait LeasedConfig: Default + Serialize + DeserializeOwned {
 
     fn tidied(&self) -> Self;
     fn check(&self) -> Result<(), StoreError>;
+    /// Adjust a new version to what `stored` had, before it is checked. Returns what was
+    /// removed, in words for the owner.
+    fn follow(&mut self, _stored: &Self) -> Vec<String> {
+        Vec::new()
+    }
     fn stamp(&mut self) -> &mut String;
     fn audit_detail(&self) -> Value;
 }
@@ -137,6 +149,12 @@ impl LeasedConfig for TeamConfigFile {
         Ok(validate_team_config(self)?)
     }
 
+    /// A bot taken off the roster leaves pools and rules in the same write; otherwise the
+    /// check would make removing it fail.
+    fn follow(&mut self, stored: &Self) -> Vec<String> {
+        self.remove_missing_workers(stored)
+    }
+
     fn stamp(&mut self) -> &mut String {
         &mut self.updated_at
     }
@@ -147,6 +165,8 @@ impl LeasedConfig for TeamConfigFile {
             "worker_count": self.workers.len(),
             "routing": self.routing.as_str(),
             "approval": self.approval.as_str(),
+            "group_count": self.pools.len(),
+            "rule_count": self.rules.len(),
         })
     }
 }
@@ -240,6 +260,16 @@ impl BotHome {
         cfg: &TeamConfigFile,
         expected_updated_at: Option<&str>,
     ) -> Result<TeamConfigFile, StoreError> {
+        Ok(self.save_team_config_and_clean(cfg, expected_updated_at)?.0)
+    }
+
+    /// `save_team_config`, which also says what a bot that left the roster took with it from
+    /// pools and rules.
+    pub fn save_team_config_and_clean(
+        &self,
+        cfg: &TeamConfigFile,
+        expected_updated_at: Option<&str>,
+    ) -> Result<(TeamConfigFile, Vec<String>), StoreError> {
         self.save_config(cfg, expected_updated_at)
     }
 
@@ -249,7 +279,7 @@ impl BotHome {
         cfg: &HostingConfigFile,
         expected_updated_at: Option<&str>,
     ) -> Result<HostingConfigFile, StoreError> {
-        self.save_config(cfg, expected_updated_at)
+        Ok(self.save_config(cfg, expected_updated_at)?.0)
     }
 
     /// Edit `team.json` under its lease and return the result. `op` returns whether to save.
@@ -272,9 +302,8 @@ impl BotHome {
         &self,
         cfg: &C,
         expected: Option<&str>,
-    ) -> Result<C, StoreError> {
-        let next = cfg.tidied();
-        next.check()?;
+    ) -> Result<(C, Vec<String>), StoreError> {
+        let mut next = cfg.tidied();
         self.with_db_config_lease(C::LEASE, C::LABEL, || {
             let mut current = match read_config::<C>(&self.root.join(C::FILE)) {
                 Ok(found) => found.unwrap_or_default(),
@@ -289,7 +318,9 @@ impl BotHome {
                     C::LABEL
                 )));
             }
-            self.write_config(next, &previous)
+            let removed = next.follow(&current);
+            next.check()?;
+            Ok((self.write_config(next, &previous)?, removed))
         })
     }
 
@@ -332,14 +363,14 @@ impl BotHome {
                 cfg.host_slug = None;
                 cfg.enabled = false;
             }
-            cfg.workers.retain(|w| w.slug != slug);
+            cfg.remove_worker(slug);
             Ok(true)
         })?;
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NewDelegationInput {
     pub host_slug: String,
     pub session_id: Option<String>,
@@ -348,6 +379,8 @@ pub struct NewDelegationInput {
     pub request: String,
     /// Snapshot of the team settings; the run keeps using it.
     pub config: TeamConfigFile,
+    /// What the gate decided; `None` when the owner asked for the team.
+    pub gate: Option<GateDecision>,
     /// Canned model replies for tests and demos, read back with `delegation_mock_replies`.
     pub mock_replies: BTreeMap<String, String>,
 }
@@ -362,22 +395,30 @@ pub struct NewDelegationItem {
     pub depends_on: Vec<u32>,
     pub wants_coding: bool,
     pub suggested_worker: Option<String>,
+    pub done_when: Vec<String>,
 }
 
 /// Which part of a run a new task serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DelegatedTaskLink {
+pub enum DelegatedTaskLink<'a> {
     Plan,
-    Item { item_id: i64 },
+    /// `lane` is the login or account the bot will use: `<agent>:<account>`, a provider name,
+    /// or `auto`.
+    Item {
+        item_id: i64,
+        lane: &'a str,
+    },
     Synthesis,
 }
 
 const RUN_COLUMNS: &str =
     "id, host_bot_slug, session_id, origin, dry_run, request_text, state, plan_task_id,
-     synthesis_task_id, result_text, error_text, config_json, created_at, updated_at, finished_at";
+     synthesis_task_id, result_text, error_text, config_json, created_at, updated_at, finished_at,
+     gate_json";
 
 impl StateDb {
-    /// Persist a new run in state `planning`.
+    /// Persist a new run in state `planning`. Fails with `Conflict` when `MAX_OPEN_TEAM_RUNS`
+    /// are open already.
     pub fn create_delegation(
         &self,
         input: NewDelegationInput,
@@ -385,6 +426,10 @@ impl StateDb {
         validate_bot_slug(&input.host_slug)?;
         let request = bounded_text("request", &input.request)?;
         let config = redact_json_value(&serde_json::to_value(&input.config)?);
+        let gate = match &input.gate {
+            Some(g) => Some(redact_json_value(&serde_json::to_value(g)?).to_string()),
+            None => None,
+        };
         let options = if input.mock_replies.is_empty() {
             None
         } else {
@@ -397,11 +442,22 @@ impl StateDb {
             if let Some(sid) = &input.session_id {
                 self.require_session_of(sid, &input.host_slug)?;
             }
+            if self.list_active_delegation_ids()?.len() >= MAX_OPEN_TEAM_RUNS {
+                let waiting = self.list_delegations_waiting_for_owner()?;
+                let hint = if waiting.is_empty() {
+                    "wait for one to finish or cancel it".to_string()
+                } else {
+                    format!("waiting for you: {}", waiting.join(", "))
+                };
+                return Err(StoreError::Conflict(format!(
+                    "{MAX_OPEN_TEAM_RUNS} team runs are already open; {hint}"
+                )));
+            }
             conn.execute(
                 "INSERT INTO delegations(
                     id, host_bot_slug, session_id, origin, dry_run, request_text, state,
-                    config_json, options_json, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'planning', ?7, ?8, ?9, ?9)",
+                    config_json, options_json, created_at, updated_at, gate_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'planning', ?7, ?8, ?9, ?9, ?10)",
                 params![
                     id,
                     input.host_slug,
@@ -411,7 +467,8 @@ impl StateDb {
                     request,
                     config.to_string(),
                     options,
-                    ts
+                    ts,
+                    gate
                 ],
             )?;
             bump_team_rev(conn)?;
@@ -447,6 +504,25 @@ impl StateDb {
         let mut stmt = self.conn.prepare(
             "SELECT id FROM delegations WHERE state NOT IN ('done','failed','cancelled')
              ORDER BY created_at, id",
+        )?;
+        let ids = stmt.query_map([], |r| r.get(0))?;
+        Ok(ids.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Open runs that cannot go on without the owner: a plan to approve, a task to confirm or
+    /// an item with a question. Oldest first.
+    pub fn list_delegations_waiting_for_owner(&self) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT d.id FROM delegations d
+             WHERE d.state NOT IN ('done','failed','cancelled') AND (
+                 d.state = 'awaiting_approval'
+                 OR EXISTS (SELECT 1 FROM tasks t
+                            WHERE t.delegation_id = d.id AND t.state = 'needs_confirm')
+                 OR EXISTS (SELECT 1 FROM delegation_items i
+                            WHERE i.delegation_id = d.id AND i.ask_owner IS NOT NULL
+                              AND i.final_state IS NULL)
+             )
+             ORDER BY d.created_at, d.id",
         )?;
         let ids = stmt.query_map([], |r| r.get(0))?;
         Ok(ids.collect::<Result<Vec<_>, _>>()?)
@@ -597,11 +673,12 @@ impl StateDb {
                     require_in_roster(&run, slug)?;
                 }
                 let skills = redact_json_value(&json!(item.skills));
+                let done_when = redact_json_value(&json!(item.done_when));
                 conn.execute(
                     "INSERT INTO delegation_items(
                         delegation_id, ordinal, title, prompt, skills_json, depends_on_json,
-                        wants_coding, suggested_worker, created_at, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                        wants_coding, suggested_worker, created_at, updated_at, done_when_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
                     params![
                         run_id,
                         ordinal,
@@ -611,7 +688,8 @@ impl StateDb {
                         json!(depends_on).to_string(),
                         item.wants_coding,
                         item.suggested_worker,
-                        ts
+                        ts,
+                        done_when.to_string()
                     ],
                 )?;
             }
@@ -621,7 +699,7 @@ impl StateDb {
     }
 
     /// Assign a worker to an item, or reassign it before a retry. The slug must be on the
-    /// run's roster or be the host.
+    /// run's roster or be the host. Refused while the item runs or waits for the owner.
     pub fn set_item_route(
         &self,
         item_id: i64,
@@ -633,17 +711,19 @@ impl StateDb {
         self.with_savepoint("sp_set_item_route", |conn| {
             let run = self.require_run_of_item(item_id)?;
             require_in_roster(&run, worker_slug)?;
-            let live = run.items.iter().any(|i| {
-                i.id == item_id && TaskState::from_str(&i.state).is_ok_and(|s| !s.is_terminal())
+            let taken = run.items.iter().any(|i| {
+                i.id == item_id
+                    && (i.ask_owner.is_some()
+                        || TaskState::from_str(&i.state).is_ok_and(|s| !s.is_terminal()))
             });
             let changed = conn.execute(
                 "UPDATE delegation_items SET worker_slug = ?2, route_json = ?3, updated_at = ?4
                  WHERE id = ?1 AND final_state IS NULL",
                 params![item_id, worker_slug, route_json, ts],
             )?;
-            if live || changed == 0 {
+            if taken || changed == 0 {
                 return Err(StoreError::Conflict(format!(
-                    "item {item_id} is already running or finished"
+                    "item {item_id} is already running, finished or waiting for the owner"
                 )));
             }
             touch_run(conn, &run.id, &ts)
@@ -653,7 +733,12 @@ impl StateDb {
     /// Create a task for a run and link both sides in one transaction, so no executor can
     /// claim the task before the run knows about it. The run must be in the matching state,
     /// the task must go to the bot the run chose, and the slot must not hold a live task.
-    /// The task inherits the run's dry-run flag and carries its provenance.
+    /// The task inherits the run's dry-run flag and carries its provenance. An item task also
+    /// opens a row in `delegation_attempts`.
+    ///
+    /// Fails with `Conflict("team is busy")` while `MAX_LIVE_TEAM_TASKS` team tasks are queued
+    /// or running, over all runs. A task that parks for confirmation uses no slot and is
+    /// exempt; `claim_next_queued_task_with_lease` checks the limit again once it is confirmed.
     ///
     /// This is the last line against privilege escalation: `execution_options.role` must be
     /// `Some(Chat)`, or `Some(Coding)` for an item whose worker has `allow_coding`, and then
@@ -662,7 +747,7 @@ impl StateDb {
     pub fn create_delegated_task(
         &self,
         run_id: &str,
-        link: DelegatedTaskLink,
+        link: DelegatedTaskLink<'_>,
         mut input: NewTaskInput,
         confirm: Option<(&str, &[String])>,
         session_id: Option<&str>,
@@ -684,12 +769,18 @@ impl StateDb {
                     run.synthesis_task_id,
                     None,
                 ),
-                DelegatedTaskLink::Item { item_id } => {
+                DelegatedTaskLink::Item { item_id, .. } => {
                     let item = run.items.iter().find(|i| i.id == item_id).ok_or_else(|| {
                         StoreError::InvalidArg(format!(
                             "item {item_id} is not part of team run '{run_id}'"
                         ))
                     })?;
+                    if item.ask_owner.is_some() {
+                        return Err(StoreError::Conflict(format!(
+                            "item {} of team run '{run_id}' is waiting for the owner",
+                            item.ordinal
+                        )));
+                    }
                     (
                         DelegationTaskKind::Item,
                         DelegationState::Running,
@@ -742,11 +833,15 @@ impl StateDb {
                     ));
                 }
             }
+            if confirm.is_none() && live_team_tasks(conn)? >= i64::from(MAX_LIVE_TEAM_TASKS) {
+                return Err(StoreError::Conflict("team is busy".to_string()));
+            }
             input.execution_options.delegation = Some(DelegationProvenance {
                 run_id: run.id.clone(),
                 kind,
                 item_ordinal,
             });
+            let bot_slug = input.bot_slug.clone();
             let task = match confirm {
                 Some((question, options)) => self
                     .create_task_needing_confirm_in_session(input, question, options, session_id)?,
@@ -767,7 +862,7 @@ impl StateDb {
                     "UPDATE delegations SET synthesis_task_id = ?2 WHERE id = ?1",
                     params![run_id, task_id],
                 )?,
-                DelegatedTaskLink::Item { item_id } => conn.execute(
+                DelegatedTaskLink::Item { item_id, .. } => conn.execute(
                     "UPDATE delegation_items
                      SET task_id = ?2, attempt = attempt + 1, updated_at = ?3
                      WHERE id = ?1 AND final_state IS NULL",
@@ -776,6 +871,23 @@ impl StateDb {
             };
             if linked == 0 {
                 return Err(StoreError::Conflict("item is already finished".to_string()));
+            }
+            if let DelegatedTaskLink::Item { item_id, lane } = link {
+                let lane = redact_and_collapse_single_line(lane);
+                let lane = lane.trim();
+                conn.execute(
+                    "INSERT INTO delegation_attempts(
+                        delegation_id, item_id, attempt, worker_slug, lane, task_id, started_at
+                     ) SELECT delegation_id, id, attempt, ?2, ?3, ?4, ?5
+                       FROM delegation_items WHERE id = ?1",
+                    params![
+                        item_id,
+                        bot_slug,
+                        if lane.is_empty() { "auto" } else { lane },
+                        task_id,
+                        Utc::now().timestamp()
+                    ],
+                )?;
             }
             touch_run(conn, run_id, &ts)?;
             Ok(task)
@@ -875,6 +987,16 @@ impl StateDb {
             let error = error.or_else(|| (final_state != "done").then(|| BOT_REMOVED.to_string()));
             self.snapshot_item_result(item_id, final_state, result.as_deref(), error.as_deref())?;
         }
+        conn.execute(
+            "UPDATE delegation_attempts SET ended_at = ?2, outcome = ?3, code = ?4
+             WHERE worker_slug = ?1 AND ended_at IS NULL",
+            params![
+                slug,
+                Utc::now().timestamp(),
+                AttemptOutcome::Unavailable.as_str(),
+                BOT_REMOVED
+            ],
+        )?;
         // What is still open here was routed to the bot but never started by it.
         changed += conn.execute(
             "UPDATE delegation_items SET worker_slug = NULL, route_json = NULL
@@ -900,6 +1022,16 @@ impl StateDb {
     ) -> Result<(), StoreError> {
         for task_id in delegation_task_ids(conn, run_id, true)? {
             self.cancel_task(task_id as u64, Some(reason))?;
+            // The run is over, so the coordinator will not close this attempt any more.
+            conn.execute(
+                "UPDATE delegation_attempts SET ended_at = ?2, outcome = ?3, code = 'cancelled'
+                 WHERE task_id = ?1 AND ended_at IS NULL",
+                params![
+                    task_id,
+                    Utc::now().timestamp(),
+                    AttemptOutcome::Owner.as_str()
+                ],
+            )?;
         }
         Ok(())
     }
@@ -947,7 +1079,9 @@ impl StateDb {
                     i.task_id, i.created_at, MAX(i.updated_at, COALESCE(t.updated_at, '')),
                     i.final_state, t.state,
                     CASE WHEN i.final_state IS NULL THEN t.result_text ELSE i.result_text END,
-                    CASE WHEN i.final_state IS NULL THEN t.error_text ELSE i.error_text END
+                    CASE WHEN i.final_state IS NULL THEN t.error_text ELSE i.error_text END,
+                    i.done_when_json, i.acceptance, i.ask_owner, i.owner_worker,
+                    i.cleared_attempts
              FROM delegation_items i LEFT JOIN tasks t ON t.id = i.task_id
              WHERE i.delegation_id = ?1 ORDER BY i.ordinal",
         )?;
@@ -959,6 +1093,16 @@ impl StateDb {
             let final_state: Option<String> = r.get(14)?;
             let task_state: Option<String> = r.get(15)?;
             let is_final = final_state.is_some();
+            let acceptance: Option<String> = r.get(19)?;
+            let ask_owner: Option<String> = r.get(20)?;
+            let ask_owner = ask_owner.and_then(|q| OwnerQuestion::parse(&q).ok());
+            // An open question comes before the state of the task that raised it.
+            let asks = ask_owner.is_some() && !run.state.is_terminal();
+            let task_state = if asks {
+                Some(ITEM_NEEDS_OWNER.to_string())
+            } else {
+                task_state
+            };
             let state = final_state.or(task_state).unwrap_or_else(|| {
                 let blocked = depends_on.iter().any(|d| broken.contains(d));
                 match run.state {
@@ -990,12 +1134,19 @@ impl StateDb {
                 attempt: r.get(10)?,
                 task_id: task_id.and_then(|v| u64::try_from(v).ok()),
                 state,
+                done_when: json_column(r, 18)?,
+                acceptance: acceptance.and_then(|a| Acceptance::parse(&a).ok()),
+                ask_owner,
+                owner_worker: r.get(21)?,
+                cleared_attempts: r.get(22)?,
                 result: result.map(|s| clip(&s)),
                 error: r.get(17)?,
                 created_at: r.get(12)?,
                 updated_at: r.get(13)?,
             });
         }
+        run.partial =
+            run.state == DelegationState::Done && run.items.iter().any(|i| i.state != "done");
         Ok(run)
     }
 
@@ -1218,6 +1369,7 @@ fn map_run_row(r: &Row<'_>) -> rusqlite::Result<DelegationRun> {
     let plan_task_id: Option<i64> = r.get(7)?;
     let synthesis_task_id: Option<i64> = r.get(8)?;
     let config: String = r.get(11)?;
+    let gate: Option<String> = r.get(15)?;
     Ok(DelegationRun {
         id: r.get(0)?,
         host_slug: r.get(1)?,
@@ -1230,6 +1382,8 @@ fn map_run_row(r: &Row<'_>) -> rusqlite::Result<DelegationRun> {
         synthesis_task_id: synthesis_task_id.and_then(|v| u64::try_from(v).ok()),
         result: r.get(9)?,
         error: r.get(10)?,
+        gate: gate.and_then(|s| serde_json::from_str(&s).ok()),
+        partial: false,
         config: serde_json::from_str(&config).unwrap_or_default(),
         items: Vec::new(),
         created_at: r.get(12)?,
@@ -1256,6 +1410,8 @@ mod tests {
     use jeo_bot_types::{
         AccessMode, BotConfig, TaskExecutionOptions, TeamApproval, TeamWorker, ThinkingLevel,
     };
+
+    mod routing;
 
     struct TempHome {
         dir: PathBuf,
@@ -1341,6 +1497,7 @@ mod tests {
             dry_run: false,
             request: request.into(),
             config: team(),
+            gate: None,
             mock_replies: BTreeMap::new(),
         }
     }
@@ -1374,7 +1531,7 @@ mod tests {
             source: "skills".into(),
             confidence: 0.75,
             detail: "matched: research".into(),
-            candidates: Vec::new(),
+            ..RouteReason::default()
         }
     }
 
@@ -1400,7 +1557,10 @@ mod tests {
         let item_id = run.items[idx].id;
         db.create_delegated_task(
             &run.id,
-            DelegatedTaskLink::Item { item_id },
+            DelegatedTaskLink::Item {
+                item_id,
+                lane: "auto",
+            },
             task_for("ann"),
             None,
             None,
@@ -1441,7 +1601,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v8_partial_fixture_to_v9_and_keeps_tasks() {
+    fn migrates_v8_partial_fixture_and_keeps_tasks() {
         let suffix = random_hex(6).unwrap();
         let dir = std::env::temp_dir().join(format!("jeo-bot-store-v9-{suffix}"));
         fs::create_dir_all(&dir).unwrap();
@@ -1466,7 +1626,7 @@ mod tests {
                 .conn
                 .query_row("PRAGMA user_version;", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!((ver, SCHEMA_VERSION), (9, 9));
+            assert_eq!(ver, SCHEMA_VERSION);
             assert!(table_has_column(&db.conn, "tasks", "delegation_id").unwrap());
             for table in ["delegations", "delegation_items", "paired_devices"] {
                 assert!(table_exists(&db.conn, table).unwrap(), "{table}");
@@ -1685,6 +1845,7 @@ mod tests {
             .unwrap();
         let link = DelegatedTaskLink::Item {
             item_id: items[0].id,
+            lane: "auto",
         };
         let create =
             |link, slug: &str| db.create_delegated_task(&run.id, link, task_for(slug), None, None);
@@ -1715,7 +1876,13 @@ mod tests {
             Err(StoreError::InvalidArg(_))
         ));
         assert!(matches!(
-            create(DelegatedTaskLink::Item { item_id: 999 }, "ann"),
+            create(
+                DelegatedTaskLink::Item {
+                    item_id: 999,
+                    lane: "auto"
+                },
+                "ann"
+            ),
             Err(StoreError::InvalidArg(_))
         ));
         assert_eq!(count(), before, "a refused task leaves no row behind");
@@ -1778,6 +1945,7 @@ mod tests {
                 .unwrap();
             let link = DelegatedTaskLink::Item {
                 item_id: items[0].id,
+                lane: "auto",
             };
             db.set_item_route(items[0].id, "ann", &route()).unwrap();
             db.update_delegation_state(
@@ -1924,6 +2092,7 @@ mod tests {
             &run.id,
             DelegatedTaskLink::Item {
                 item_id: run.items[2].id,
+                lane: "auto",
             },
             task_for("ann"),
             None,
@@ -2164,6 +2333,7 @@ mod tests {
         .unwrap();
         let link = DelegatedTaskLink::Item {
             item_id: items[0].id,
+            lane: "auto",
         };
         assert!(db
             .create_delegated_task(&run.id, link, task_for("ann"), None, Some("s-host"))
