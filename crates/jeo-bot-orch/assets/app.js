@@ -8835,7 +8835,7 @@
   }
 
   /* One or two sentences from fixed templates that say why `worker` was picked. */
-  function teamWhy(route, worker, hostSlug) {
+  function teamWhy(route, worker, hostSlug, inRun) {
     if (!route || !worker) return "";
     const bot = pickText(worker, hostSlug);
     const out = [];
@@ -8887,7 +8887,8 @@
       else if (jev.note === "unsure") out.push(t("teamJevUnsure"));
       else if (jev.note === "not_available" && jevSays.pick) out.push(tf("teamJevNotAvailable", jevSays));
       else if (jev.note === "watched" && jevSays.pick) out.push(tf("teamJevWatched", jevSays));
-      else if (jev.note === "unavailable") out.push(t("teamJevNoAnswer"));
+      // A run says so once, in its row of steps.
+      else if (jev.note === "unavailable" && !inRun) out.push(t("teamJevNoAnswer"));
     }
     const tried = (route.candidates || []).filter(function (c) { return c.reason === "already tried"; });
     if (tried.length > 0) out.push(tf("teamWhyMoved", { bots: tried.map(function (c) { return atBot(c.slug); }).join(", ") }));
@@ -10111,7 +10112,7 @@
     if (item.acceptance) head.appendChild(el("span", "meta-pill" + (item.acceptance === "does_not_hold" ? " is-fallback" : ""), t("teamChecks_" + item.acceptance)));
     main.appendChild(head);
     main.appendChild(el("div", "team-item-title", item.title));
-    const why = teamWhy(item.route, slug, run.host_slug);
+    const why = teamWhy(item.route, slug, run.host_slug, true);
     if (why) main.appendChild(el("p", "team-why", why));
     const before = item.depends_on.filter(function (n) {
       const other = run.items.find(function (i) { return i.ordinal === n; });
