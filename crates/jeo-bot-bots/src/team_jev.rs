@@ -182,8 +182,7 @@ impl BotOrchestrator {
                 }
             }
             Err(miss) => {
-                // A taken slot says nothing about the gateway.
-                if !miss.shed {
+                if !miss.not_asked {
                     remember(fingerprint, None, miss.latency_ms);
                 }
                 none(miss.latency_ms)
