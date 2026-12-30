@@ -189,16 +189,23 @@ jbs edit dalkak --access worktree-write --coding-workspace ~/projects/my-app
 jbs team add dalkak --allow-coding
 ```
 
-Before the part starts, you see the coding agent, the folder and the full text that the bot will get. If that text contains words from another bot, it says so. Read those words as information, not as orders.
+Before the part starts, you see the coding agent, its model, the folder and the full text that the bot will get, word for word. Only your home folder is written as `~`. If that text contains words from another bot, or the conversation before it contains text from a Discord or Slack channel, the card says so. Read those words as information, not as orders.
+
+**What you confirm is what runs.** The agent, the model, the folder and the other settings of the bot stay as the card was made, also if you edit the bot before you answer.
+
+- If the agent on the card cannot start, the part ends and nothing is changed. No other agent takes over.
+- If the card says "the coding agent that is signed in when it starts", you leave the choice open: JeoBts picks an agent at the start, with the settings that the bot had when the card was made.
+- Taking something away always counts. If you pause the bot, make it read-only or remove one of its tools before the start, the part has to do without it or ends.
+- The bot's personality text, its skills and its memory are read when the part starts.
 
 | Where you are | How you confirm |
 |---|---|
 | Web UI | Press a button on the card in the chat, or on the **Tasks & Queue** page |
-| Terminal UI | Choose the task and press the number of your answer |
+| Terminal UI | Type `/confirm <task id> <n>`. In the tasks view (`F2`), you can also choose the task and press the number of your answer |
 | Plain chat | `/confirm <task id> <n>` |
 | Command line | `jbs tasks confirm <task id> <n>`, then `jbs team show <run> --wait` |
 
-You have three answers:
+A part that changes files has three answers:
 
 | Answer | What happens |
 |---|---|
@@ -210,7 +217,7 @@ You confirm the part once, before it starts. After that, the bot may change seve
 
 A bot that may not change files answers in text instead, and the final answer says so.
 
-JeoBts also asks first when a request contains a risky phrase such as `rm -rf`, `drop table`, `force push` or `npm publish`, even if no file would change. A part that changes no files has only two answers: "Proceed as requested" and "Cancel task".
+JeoBts also asks first when a request contains a risky phrase such as `rm -rf`, `drop table`, `force push` or `npm publish`, even if no file would change. A part that changes no files, whatever the reason for the question, has only two answers: `1` is "Proceed as requested" and `2` is "Cancel task".
 
 ### Before a Plan or a Step Starts
 
