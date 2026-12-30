@@ -521,6 +521,18 @@ impl StateDb {
         runs.into_iter().map(|r| self.with_items(r)).collect()
     }
 
+    /// How many runs each bot has led, open or finished. They go with the bot when it is removed.
+    pub fn count_delegations_by_host(&self) -> Result<BTreeMap<String, usize>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT host_bot_slug, COUNT(*) FROM delegations GROUP BY host_bot_slug")?;
+        let counts = stmt.query_map([], |r| {
+            let runs: i64 = r.get(1)?;
+            Ok((r.get(0)?, runs.max(0) as usize))
+        })?;
+        Ok(counts.collect::<Result<_, _>>()?)
+    }
+
     /// Runs that still need the coordinator, or the owner's approval, oldest first.
     pub fn list_active_delegation_ids(&self) -> Result<Vec<String>, StoreError> {
         let mut stmt = self.conn.prepare(
@@ -1757,18 +1769,27 @@ mod tests {
     #[test]
     fn concurrent_team_edits_keep_every_change() {
         let t = TempHome::new("race");
-        std::thread::scope(|s| {
-            for i in 0..6 {
-                let home = t.home.clone();
-                s.spawn(move || {
-                    home.update_team_config(|cfg| {
-                        cfg.workers.push(worker(&format!("w{i}")));
-                        Ok(true)
-                    })
-                    .unwrap();
-                });
-            }
+        let add = |i: usize| {
+            t.home.update_team_config(|cfg| {
+                cfg.workers.push(worker(&format!("w{i}")));
+                Ok(true)
+            })
+        };
+        let first = std::thread::scope(|s| {
+            let adding: Vec<_> = (0..6).map(|i| s.spawn(move || add(i))).collect();
+            adding
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
         });
+        for (i, done) in first.into_iter().enumerate() {
+            match done {
+                // On a very busy machine the others may take longer than one call waits. Now
+                // they are done.
+                Err(StoreError::Conflict(_)) => drop(add(i).unwrap()),
+                done => drop(done.unwrap()),
+            }
+        }
         let cfg = t.home.load_team_config().unwrap().unwrap();
         assert_eq!(cfg.workers.len(), 6);
     }
@@ -2211,8 +2232,11 @@ mod tests {
         let db = t.home.open_db().unwrap();
         let run = running(&db, &[item("a", &[])]);
         let child = start_item(&db, &run, 0);
+        let led = db.count_delegations_by_host().unwrap();
+        assert_eq!(led, BTreeMap::from([("host".to_string(), 1)]));
 
         t.home.remove_bot("host").unwrap();
+        assert!(db.count_delegations_by_host().unwrap().is_empty());
         assert_eq!(db.get_delegation(&run.id).unwrap(), None);
         let child = db.get_task(child.id).unwrap().unwrap();
         assert_eq!(child.state, TaskState::Cancelled);

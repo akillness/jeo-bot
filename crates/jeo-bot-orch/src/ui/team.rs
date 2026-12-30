@@ -402,6 +402,7 @@ pub(crate) fn live_block(home: &BotHome, db: &StateDb) -> Value {
         "updated_at": config.updated_at,
         "active_runs": db.list_active_delegation_ids().map_or(0, |ids| ids.len()),
         "waiting_runs": db.list_delegations_waiting_for_owner().map_or(0, |ids| ids.len()),
+        "led_runs": db.count_delegations_by_host().unwrap_or_default(),
         "runs": listed_runs(&runs, &bots),
     })
 }

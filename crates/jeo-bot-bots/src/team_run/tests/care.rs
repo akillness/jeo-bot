@@ -1,7 +1,7 @@
 //! What a run does when something is broken or was cancelled, and what it tells the owner.
 
 use super::*;
-use jeo_bot_types::{LoginRouterSnapshot, MAX_TEAM_REQUEST_CHARS};
+use jeo_bot_types::{LoginRouterSnapshot, RequestLang, MAX_TEAM_REQUEST_CHARS};
 
 fn secs(n: i64) -> chrono::Duration {
     chrono::Duration::seconds(n)
@@ -242,6 +242,9 @@ fn try_again_counts_after_the_time_is_used_up_too() {
     let item = t.item(&id, 1);
     assert_eq!(item.ask_owner, Some(OwnerQuestion::NoWorker));
     assert_eq!(item.attempt, 0);
+    let out = |lang| t.orch.coders_that_are_out(lang).unwrap();
+    assert_eq!(out(RequestLang::Other), ["@cid: bot is paused"]);
+    assert_eq!(out(RequestLang::Ko), ["@cid: 일시정지됨"]);
     let db = t.db();
     let mut now = Utc::now().timestamp();
     while db.add_run_work_time(&id, now).unwrap() < 30 * 9 {

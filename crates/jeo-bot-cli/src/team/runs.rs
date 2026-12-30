@@ -2,6 +2,7 @@
 
 use super::words::{self, indented, one_line, print_table, short, Names};
 use super::{number, print_json, text, waiting_runs, CliResult, LISTED_RUNS};
+use crate::team_chat::coders_out;
 use crate::{first_positional, flag_value, has_flag, positionals, validate_flags};
 use jeo_bot_bots::{BotOrchestrator, StartRunParams, TaskExecutor};
 use jeo_bot_types::{
@@ -295,10 +296,11 @@ fn print_open(orch: &BotOrchestrator, run: &DelegationRun) -> CliResult {
             continue;
         };
         asked = true;
-        let (text, answers): (&str, &[(&str, &str)]) = match question {
+        let (text, answers): (String, &[(&str, &str)]) = match question {
             OwnerQuestion::OutcomeUnknown => (
                 "It is unclear whether this worked, and files may have changed. Please look \
-                 before you decide.",
+                 before you decide."
+                    .to_string(),
                 &[
                     ("done", "It worked"),
                     ("retry", "Try again"),
@@ -306,7 +308,10 @@ fn print_open(orch: &BotOrchestrator, run: &DelegationRun) -> CliResult {
                 ],
             ),
             OwnerQuestion::NoWorker => (
-                "This part changes files, and no bot may do that right now.",
+                format!(
+                    "This part changes files, and no bot may do that right now{}.",
+                    coders_out(orch, run, false)
+                ),
                 &[("retry", "Try again"), ("stop", "Leave it")],
             ),
         };

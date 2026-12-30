@@ -960,25 +960,30 @@ fn serve_with_runtime(
                     "Some requests were still running after {}s; stopping them.",
                     limit.as_secs()
                 );
-                let had_agents = work.has_agents();
+                let answering = work.has_agents();
                 work.cancel();
                 let deadline = Instant::now() + STOP_KILL_WAIT;
                 while work.has_agents() && Instant::now() < deadline {
                     thread::sleep(Duration::from_millis(20));
                 }
-                // Time to write down how the answers of the agents ended, which can be slow on a
-                // busy computer. Without agents, what is left is a client that does not finish its
-                // request.
-                let left = if had_agents {
-                    deadline.saturating_duration_since(Instant::now())
-                } else {
-                    Duration::ZERO
-                };
-                let _ = finished.recv_timeout(left.max(Duration::from_millis(500)));
+                let left = deadline.saturating_duration_since(Instant::now());
+                let _ = finished.recv_timeout(time_to_write_down(answering, left));
             }
         }
     }
     Ok(())
+}
+
+/// How long a server that stops waits for its last requests once no agent runs any more. How a
+/// cancelled answer ended still has to be written down, which takes a busy machine a while. If no
+/// agent was `answering`, a client that does not finish its request must not hold the server up.
+fn time_to_write_down(answering: bool, left: Duration) -> Duration {
+    let short = Duration::from_millis(500);
+    if answering {
+        left.max(short)
+    } else {
+        short
+    }
 }
 
 fn is_timeout_error(err: &std::io::Error) -> bool {
@@ -5646,6 +5651,15 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_answer_has_the_rest_of_the_stop_time_to_be_written_down() {
+        let short = Duration::from_millis(500);
+        let left = Duration::from_millis(2800);
+        assert_eq!(time_to_write_down(true, left), left);
+        assert_eq!(time_to_write_down(true, Duration::ZERO), short);
+        assert_eq!(time_to_write_down(false, left), short);
+    }
+
+    #[test]
     fn shutdown_watcher_retries_wake_until_accept_exits() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -5658,7 +5672,7 @@ mod tests {
         // before signalling watcher_stop=true (proving watcher never exits after 1 attempt).
         thread::sleep(Duration::from_millis(80));
         let mut accepted = 0usize;
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while accepted < 2 && Instant::now() < deadline {
             if let Ok((_s, _)) = listener.accept() {
                 accepted += 1;

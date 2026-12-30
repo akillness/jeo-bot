@@ -20,14 +20,8 @@ fn run_cli(home: &Path, args: &[&str]) -> std::process::Output {
 
 #[test]
 fn multiprocess_room_post_separate_and_same_room_zero_locked_errors() {
-    let base = std::env::temp_dir().join(format!(
-        "jeo-bot-mp-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let id = jeo_bot_store::random_hex(6).unwrap();
+    let base = std::env::temp_dir().join(format!("jeo-bot-mp-test-{id}"));
     let home = base.join("home");
     let ws = base.join("ws");
     fs::create_dir_all(&ws).unwrap();
@@ -163,14 +157,8 @@ fn multiprocess_room_post_separate_and_same_room_zero_locked_errors() {
 
 #[test]
 fn multiprocess_tasks_submit_list_cancel_and_atomic_confirm() {
-    let base = std::env::temp_dir().join(format!(
-        "jeo-bot-mp-tasks-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let id = jeo_bot_store::random_hex(6).unwrap();
+    let base = std::env::temp_dir().join(format!("jeo-bot-mp-tasks-{id}"));
     let home = base.join("home");
     let ws = base.join("ws");
     fs::create_dir_all(&ws).unwrap();

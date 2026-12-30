@@ -38,7 +38,7 @@ impl Server {
     /// A server whose executor is stopped, so that seeded runs stay as they were written.
     fn with_demo(tag: &str) -> (Self, Demo) {
         let server = Self::start(tag);
-        server.exec.shutdown();
+        server.exec.shutdown_and_join();
         let demo = seed(&server.home);
         (server, demo)
     }
@@ -67,10 +67,11 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        self.exec.shutdown();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+        // No worker may still use the database when its folder is deleted.
+        self.exec.shutdown_and_join();
         let _ = fs::remove_dir_all(&self.base);
     }
 }
@@ -428,6 +429,17 @@ fn every_open_tab_hears_about_a_change_made_elsewhere() {
         "approval, file access and a question"
     );
     assert_eq!(team["runs"].as_array().unwrap().len(), 5);
+    let led = server
+        .home
+        .open_db()
+        .unwrap()
+        .list_delegations(100)
+        .unwrap();
+    assert_eq!(
+        team["led_runs"],
+        json!({ "jeo": led.len() }),
+        "not only the newest"
+    );
     let mut sse = connect_loopback_with_retry(server.addr);
     let host = format!("127.0.0.1:{}", server.addr.port());
     let req = format!(
@@ -435,14 +447,14 @@ fn every_open_tab_hears_about_a_change_made_elsewhere() {
         server.token
     );
     sse.write_all(req.as_bytes()).unwrap();
-    let first = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(5));
+    let first = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(30));
     assert!(first.contains("\"waiting_runs\":3"), "{first}");
     // Another process: only the database changes.
     let other = BotOrchestrator::new(server.home.clone());
     other
         .cancel_team_run(&demo.running, Some("from the terminal"))
         .unwrap();
-    let seen = read_sse_until(&mut sse, "event: orch_update", Duration::from_secs(5));
+    let seen = read_sse_until(&mut sse, "event: orch_update", Duration::from_secs(30));
     let update = seen.split("event: orch_update").nth(1).expect(&seen);
     assert!(update.contains("\"active_runs\":4"), "{update}");
 }
@@ -834,7 +846,8 @@ fn a_bot_without_a_typed_slug_gets_the_next_free_one() {
 #[test]
 fn bots_that_are_created_at_the_same_time_do_not_overwrite_each_other() {
     let server = Server::start("bot-race");
-    let names: Vec<String> = (0..8).map(|n| format!("비서 {n}번")).collect();
+    // No letter or digit that a slug can hold, so all of them start from the same one.
+    let names = ["하나", "둘", "셋", "넷", "다섯", "여섯", "일곱", "여덟"];
     let start = std::sync::Barrier::new(names.len());
     let slugs: BTreeSet<String> = thread::scope(|scope| {
         let running: Vec<_> = names

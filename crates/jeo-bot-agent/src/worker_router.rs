@@ -471,11 +471,14 @@ impl<'a> RouteCtx<'a> {
             return "already tried".to_string();
         }
         if coding && !worker.may_code && worker.health.state != WorkerState::Blocked {
-            return "may not change files".to_string();
+            return NO_FILE_CHANGES.to_string();
         }
         describe_state(worker)
     }
 }
+
+/// The state of a bot that a coding part cannot go to, in words for the owner.
+pub const NO_FILE_CHANGES: &str = "may not change files";
 
 /// The state of a worker in words for the owner.
 pub fn describe_state(worker: &WorkerNow) -> String {

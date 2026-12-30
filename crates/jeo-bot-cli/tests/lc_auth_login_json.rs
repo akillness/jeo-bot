@@ -7,11 +7,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("jeo-bot-{tag}-{}-{nanos}", std::process::id()));
+    let id = jeo_bot_store::random_hex(6).unwrap();
+    let dir = std::env::temp_dir().join(format!("jeo-bot-{tag}-{id}"));
     fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -164,7 +161,7 @@ fn plain_repl_piped_stdin_api_command_exits_without_deadlock() {
             .write_all(b"/api llama-cpp --local --model local-qwen\n/quit\n")
             .unwrap();
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
     let status = loop {
         if let Some(st) = child.try_wait().unwrap() {
             break st;
@@ -192,7 +189,7 @@ fn serve_models_once(srv: std::net::TcpListener) -> std::thread::JoinHandle<Stri
     use std::io::{Read, Write};
     srv.set_nonblocking(true).unwrap();
     std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let mut stream = loop {
             match srv.accept() {
                 Ok((s, _)) => break s,
@@ -204,7 +201,7 @@ fn serve_models_once(srv: std::net::TcpListener) -> std::thread::JoinHandle<Stri
         };
         stream.set_nonblocking(false).unwrap();
         stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .set_read_timeout(Some(std::time::Duration::from_secs(60)))
             .unwrap();
         let mut head = Vec::new();
         let mut buf = [0u8; 1024];

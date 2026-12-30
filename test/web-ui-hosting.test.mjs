@@ -858,27 +858,62 @@ test("trying a request says which bot would fit but is resting", () => {
   assert.match(why({ source: "one_job", shape: "direct", route: { source: "skills", detail: "", candidates: [] } }), /one job/i);
 });
 
-test("removing the host of the team says what goes with it", () => {
+test("every bot that was asked for and is out keeps its own reason", () => {
+  const keys = { "bot is paused": "teamStPaused", "not on the team": "teamReasonNotMember", "its login had trouble, waiting a little": "teamReasonLogin" };
+  for (const lang of ["en", "ko"]) {
+    const { page } = pageParts([
+      ...BASICS, "buildTryResult", "teamWhy", "askedAway", "gateText", "gatePartsText", "bestAway", "reasonText", "reasonInText",
+      "atBot", "matchedWords", "pickText"
+    ], { teamConfig: () => ({ host_slug: "jeo" }), botName: (slug) => slug, teamUi: { page: {} }, state: { lang }, TEAM_FIT_MIN: 0.3, TEAM_REASON_KEYS: keys }, lang);
+    const why = (detail) => {
+      const out = new FakeNode("div");
+      page.buildTryResult(out, { gate: { source: "mention", shape: "direct", route: { source: "fallback_host", detail, candidates: [], flags: ["rerouted"] } } });
+      return out.all((n) => n.className === "team-why")[0].textContent;
+    };
+    const [paused, away, login] = Object.keys(keys).map((reason) => page.reasonInText(reason));
+    assert.notEqual(paused, "bot is paused", "the reason is in the words of the page");
+    const expect = lang === "en" ? [
+      `You asked for @nubi, but it cannot take work now (${login}), so the host @jeo does it.`,
+      `You asked for @nubi (${login}) and @tok (${paused}), but they cannot take work now, so the host @jeo does it.`,
+      `You asked for @nubi (${login}), @tok (${paused}) and @memo (${away}), but they cannot take work now, so the host @jeo does it.`
+    ] : [
+      `@nubi 봇을 지정했지만 지금은 맡을 수 없어(${login}) 대표 봇(@jeo)이 합니다.`,
+      `@nubi(${login}), @tok(${paused}) 봇을 지정했지만 지금은 모두 맡을 수 없어 대표 봇(@jeo)이 합니다.`,
+      `@nubi(${login}), @tok(${paused}), @memo(${away}) 봇을 지정했지만 지금은 모두 맡을 수 없어 대표 봇(@jeo)이 합니다.`
+    ];
+    const one = "@nubi: its login had trouble, waiting a little";
+    const two = `${one}, @tok: bot is paused`;
+    assert.deepEqual([one, two, `${two}, @memo: not on the team`].map((log) => why(`${log}, so @jeo answers`)), expect);
+  }
+});
+
+test("removing a bot says what the team loses with it", () => {
   const dom = { fleetBotsGrid: new FakeNode("div") };
   const state = { bots: [{ slug: "jeo" }, { slug: "nubi", description: "Slack 채널 요약 봇" }], pendingConfirmKey: "", dirty: {} };
-  const teamUi = { live: { enabled: true, host_slug: "jeo" } };
-  const { page, texts } = pageParts([...BASICS, "renderFleetBots", "truncate", "localHalf", "botDescription"], {
+  const teamUi = { live: null };
+  const { page, texts } = pageParts([...BASICS, "renderFleetBots", "teamLossText", "truncate", "localHalf", "botDescription"], {
     dom, state, teamUi, isCardHeld: () => false, captureActionFocus: () => () => {}
   });
-  const warned = () => dom.fleetBotsGrid.textContent.includes(texts.botRemoveHost);
   const button = (slug) => dom.fleetBotsGrid.action(`bot-remove:${slug}`);
-  page.renderFleetBots();
-  assert.equal(warned(), false);
+  const warning = (slug) => {
+    state.pendingConfirmKey = "";
+    page.renderFleetBots();
+    assert.ok(!button(slug).getAttribute("aria-describedby"));
+    button(slug).click();
+    const id = button(slug).getAttribute("aria-describedby");
+    return id ? dom.fleetBotsGrid.all((n) => n.id === id)[0].textContent : "";
+  };
+  const runs = (n) => texts.botRemoveRuns.replace("{n}", n);
+  assert.equal(warning("jeo"), "", "without a team");
   assert.ok(dom.fleetBotsGrid.textContent.includes("Slack 채널 요약 봇"), "the owner's own words stay whole");
-  button("nubi").click();
-  assert.equal(warned(), false, "any other bot goes alone");
-  button("jeo").click();
-  assert.equal(warned(), true);
-  const id = button("jeo").getAttribute("aria-describedby");
-  assert.equal(dom.fleetBotsGrid.all((n) => n.id === id)[0].textContent, texts.botRemoveHost);
-  teamUi.live = null;
-  page.renderFleetBots();
-  assert.equal(warned(), false);
+  teamUi.live = { enabled: true, host_slug: "jeo", led_runs: { jeo: 3 } };
+  assert.equal(warning("nubi"), "", "any other bot goes alone");
+  assert.equal(warning("jeo"), `${texts.botRemoveHost} ${runs(3)}`);
+  teamUi.live = { enabled: true, host_slug: "nubi", led_runs: { jeo: 3 } };
+  assert.equal(warning("jeo"), runs(3), "its runs go too when another bot leads now");
+  assert.equal(warning("nubi"), texts.botRemoveHost);
+  teamUi.live = { enabled: false, host_slug: "jeo", led_runs: { jeo: 1 } };
+  assert.equal(warning("jeo"), texts.botRemoveRun, "a team that is off cannot be turned off");
 });
 
 test("the editor of a bot shows a starter text in the language of the page", async () => {

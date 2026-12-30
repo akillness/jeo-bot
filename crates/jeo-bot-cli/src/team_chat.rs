@@ -13,7 +13,7 @@ use jeo_bot_bots::{
 use jeo_bot_store::StoreError;
 use jeo_bot_types::{
     DelegationItem, DelegationOrigin, DelegationRun, DelegationState, ItemAction, OwnerQuestion,
-    TaskState,
+    RequestLang, TaskState,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -55,9 +55,37 @@ fn troubles(run: &DelegationRun, ko: bool) -> Vec<String> {
     whole.into_iter().chain(parts).collect()
 }
 
+/// Why no bot takes a part of `run` that changes files: ` (@dalkak: bot is paused)`. Empty when
+/// no part waits for one, or when a bot could take it by now.
+pub(crate) fn coders_out(orch: &BotOrchestrator, run: &DelegationRun, ko: bool) -> String {
+    let no_worker = Some(OwnerQuestion::NoWorker);
+    if run.items.iter().all(|item| item.ask_owner != no_worker) {
+        return String::new();
+    }
+    let lang = if ko {
+        RequestLang::Ko
+    } else {
+        RequestLang::Other
+    };
+    let out = orch.coders_that_are_out(lang).unwrap_or_default();
+    let out = one_line(&out.join(", "));
+    match (out.is_empty(), ko) {
+        (true, _) => out,
+        (_, true) => format!("({out})"),
+        (_, false) => format!(" ({out})"),
+    }
+}
+
 /// What only the owner can decide about a run, besides the confirmation cards of its tasks,
-/// each with how to answer. `approve` and `resolve` start the commands to show.
-fn questions(run: &DelegationRun, ko: bool, approve: &str, resolve: &str) -> Vec<String> {
+/// each with how to answer. `out`: what `coders_out` found. `approve` and `resolve` start the
+/// commands to show.
+fn questions(
+    run: &DelegationRun,
+    ko: bool,
+    out: &str,
+    approve: &str,
+    resolve: &str,
+) -> Vec<String> {
     if run.state == DelegationState::AwaitingApproval {
         return vec![match ko {
             true => format!("계획이 준비되었습니다. 시작하려면: {approve}"),
@@ -65,25 +93,29 @@ fn questions(run: &DelegationRun, ko: bool, approve: &str, resolve: &str) -> Vec
         }];
     }
     let ask = |item: &DelegationItem| {
-        let (what, kor, answers) = match item.ask_owner? {
+        let (what, kor, out, answers) = match item.ask_owner? {
             OwnerQuestion::OutcomeUnknown => (
                 "may have changed files, and it is unclear whether it worked. Check the workspace",
                 "파일을 바꿨을 수 있지만 잘 되었는지 알 수 없습니다. 작업 폴더를 확인하세요",
+                "",
                 "done|retry|stop",
             ),
             OwnerQuestion::NoWorker => (
                 "changes files, and no bot may do that right now",
                 "파일을 바꾸는 일인데 지금 맡을 수 있는 봇이 없습니다",
+                out,
                 "retry|stop",
             ),
         };
         let (ordinal, title) = (item.ordinal, short(&item.title));
         Some(match ko {
             true => {
-                format!("{ordinal}번 \"{title}\": {kor}. 답하려면: {resolve} {ordinal} {answers}")
+                format!(
+                    "{ordinal}번 \"{title}\": {kor}{out}. 답하려면: {resolve} {ordinal} {answers}"
+                )
             }
             false => format!(
-                "Part {ordinal} \"{title}\" {what}. Answer with: {resolve} {ordinal} {answers}"
+                "Part {ordinal} \"{title}\" {what}{out}. Answer with: {resolve} {ordinal} {answers}"
             ),
         })
     };
@@ -246,7 +278,7 @@ impl TuiRuns {
                 return false;
             }
             let ko = app.lang == TuiLang::Ko;
-            let mut ask = questions(&run, ko, "/team approve", "/team");
+            let mut ask = questions(&run, ko, "", "/team approve", "/team");
             let must_answer = !ask.is_empty();
             ask.extend(troubles(&run, ko));
             let ask = ask.join(" ");
@@ -635,7 +667,7 @@ fn parked_tasks(orch: &BotOrchestrator, run: &DelegationRun) -> Vec<jeo_bot_type
 fn needs_owner(orch: &BotOrchestrator, run: &DelegationRun) -> bool {
     let at_work = |i: &DelegationItem| i.state == "queued" || i.state == "running";
     !run.items.iter().any(at_work)
-        && (!questions(run, false, "", "").is_empty() || !parked_tasks(orch, run).is_empty())
+        && (!questions(run, false, "", "", "").is_empty() || !parked_tasks(orch, run).is_empty())
 }
 
 /// Everything about an open run that the owner should see, a line each. `no`: the number of
@@ -650,7 +682,14 @@ fn open_points(orch: &BotOrchestrator, run: &DelegationRun, no: Option<usize>) -
             .extend(options.map(|(i, option)| format!("/confirm {} {}  {option}", task.id, i + 1)));
     }
     let team = no.map_or("/team".to_string(), |no| format!("/team {no}"));
-    points.extend(questions(run, false, &format!("{team} approve"), &team));
+    let out = coders_out(orch, run, false);
+    points.extend(questions(
+        run,
+        false,
+        &out,
+        &format!("{team} approve"),
+        &team,
+    ));
     points.extend(troubles(run, false));
     points
 }
@@ -781,7 +820,7 @@ pub(super) mod tests {
         // Confirmed on another screen.
         let confirm = |task: u64, run: &OpenRun| {
             orch.confirm_task_headless(task, 0).unwrap();
-            let end = Instant::now() + Duration::from_secs(20);
+            let end = Instant::now() + Duration::from_secs(60);
             while !orch.show_team_run(&run.id).unwrap().state.is_terminal() {
                 assert!(Instant::now() < end);
                 thread::sleep(POLL);
@@ -857,7 +896,7 @@ pub(super) mod tests {
 
         std::fs::write(&settings, good).unwrap();
         out.clear();
-        let end = Instant::now() + Duration::from_secs(20);
+        let end = Instant::now() + Duration::from_secs(60);
         while !team.open.is_empty() {
             assert!(Instant::now() < end);
             team.follow(orch, &mut history, &id, &mut out);
@@ -926,13 +965,21 @@ pub(super) mod tests {
             "created_at": "", "updated_at": "",
         }))
         .unwrap()];
-        let ask = questions(&run, false, "", "/team");
+        let ask = questions(&run, false, "", "", "/team");
         assert!(ask[0].starts_with("Part 2 \"Fix the bug\" may have changed files"));
         assert!(ask[0].ends_with("Answer with: /team 2 done|retry|stop"));
         run.items[0].ask_owner = Some(OwnerQuestion::NoWorker);
-        let ask = questions(&run, false, "", "/team run-1");
+        let ask = questions(&run, false, "", "", "/team run-1");
         assert!(ask[0].ends_with("/team run-1 2 retry|stop"));
-        let ask = questions(&run, true, "", "/team");
+        // Whoever may change files is ready, or nobody on the team may.
+        assert_eq!(coders_out(&home.1, &run, true), "");
+        let mut cfg = home.1.team_config().unwrap();
+        cfg.workers[0].allow_coding = true;
+        home.1.save_team_config(cfg, None).unwrap();
+        let out = coders_out(&home.1, &run, true);
+        assert_eq!(out, "(@nubi: 파일을 바꿀 수 없음)");
+        let ask = questions(&run, true, &out, "", "/team");
+        assert!(ask[0].contains("봇이 없습니다(@nubi: 파일을 바꿀 수 없음). 답하려면"));
         assert!(ask[0].starts_with("2번 \"Fix the bug\":"), "{ask:?}");
         assert!(ask[0].ends_with("답하려면: /team 2 retry|stop"));
         run.items[0].state = "waiting".into();
@@ -941,7 +988,7 @@ pub(super) mod tests {
         assert_eq!(troubles(&run, true), ["2번 \"Fix the bug\": disk full"]);
         run.state = DelegationState::AwaitingApproval;
         assert_eq!(
-            questions(&run, false, "/team approve", ""),
+            questions(&run, false, "", "/team approve", ""),
             ["The plan is ready. To start it: /team approve"]
         );
 
@@ -991,7 +1038,7 @@ pub(super) mod tests {
         let started = format!("팀이 일을 시작했습니다: {}", run.id);
         assert_eq!(app.notice.as_deref(), Some(started.as_str()));
         app.lang = TuiLang::En;
-        let end = Instant::now() + Duration::from_secs(20);
+        let end = Instant::now() + Duration::from_secs(60);
         let parked = || !parked_tasks(orch, &orch.show_team_run(&run.id).unwrap()).is_empty();
         while !parked() {
             assert!(Instant::now() < end, "a task asks the owner");

@@ -4,9 +4,9 @@
 
 use crate::team_router::JevUse;
 use crate::team_routing::checked_request;
-use crate::team_text::cancelled_with_changes;
+use crate::team_text::{cancelled_with_changes, in_korean};
 use crate::{BotOrchestrator, BotsError, CreateBotParams};
-use jeo_bot_agent::worker_router::describe_state;
+use jeo_bot_agent::worker_router::{describe_state, NO_FILE_CHANGES};
 use jeo_bot_policy::{can_dispatch_in_session, clean_written_text, validate_team_config};
 use jeo_bot_store::{ensure_private_dir, NewDelegationInput, RunChat, StoreError};
 pub use jeo_bot_types::TeamWorkerOverview;
@@ -153,6 +153,26 @@ impl BotOrchestrator {
                 }
             })
             .collect())
+    }
+
+    /// Why the bots that may change files cannot do it now: `@dalkak: bot is paused`. Goes by the
+    /// logins that are known, so nobody waits for a check.
+    pub fn coders_that_are_out(&self, lang: RequestLang) -> Result<Vec<String>, BotsError> {
+        let view = self.team_view(self.team_config()?, false)?;
+        let why = |w: &TeamWorker| {
+            let now = view.coding.get(&w.slug).filter(|_| w.allow_coding)?;
+            let why = match now.health.state {
+                WorkerState::Ready | WorkerState::Busy if now.may_code => return None,
+                WorkerState::Ready | WorkerState::Busy => NO_FILE_CHANGES.to_string(),
+                _ => describe_state(now),
+            };
+            let why = match lang {
+                RequestLang::Ko => in_korean(&why),
+                RequestLang::Other => &why,
+            };
+            Some(format!("@{}: {why}", w.slug))
+        };
+        Ok(view.cfg.workers.iter().filter_map(why).collect())
     }
 
     /// Show which worker a text would go to by the word rules alone, without side effects.

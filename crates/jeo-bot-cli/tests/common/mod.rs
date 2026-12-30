@@ -5,7 +5,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct Jbs {
     pub base: PathBuf,
@@ -13,11 +12,8 @@ pub struct Jbs {
 
 impl Jbs {
     pub fn new(tag: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let base =
-            std::env::temp_dir().join(format!("jbs-test-{tag}-{}-{nanos}", std::process::id()));
+        let id = jeo_bot_store::random_hex(6).unwrap();
+        let base = std::env::temp_dir().join(format!("jbs-test-{tag}-{id}"));
         fs::create_dir_all(base.join("project")).unwrap();
         fs::create_dir_all(base.join("bin")).unwrap();
         let jbs = Self { base };
@@ -46,6 +42,20 @@ impl Jbs {
 cat > /dev/null
 while [ $# -gt 0 ]; do [ "$1" = -o ] && echo 'High at noon.' > "$2"; shift; done"#,
         );
+    }
+
+    /// From now on `codex login` signs the owner in.
+    #[allow(dead_code)] // not every test file needs it
+    pub fn let_codex_sign_in(&self) {
+        let done = self.base.join("signed-in").display().to_string();
+        let script = format!(
+            r#"[ "$1" = --version ] && echo 'codex 1.0' && exit 0
+[ "$2" = status ] && [ -e "{done}" ] && echo 'Logged in using ChatGPT' && exit 0
+[ "$2" = status ] && exit 1
+[ "$1" = login ] && touch "{done}" && exit 0
+exit 1"#
+        );
+        self.stand_in("codex", &script);
     }
 
     pub fn command(&self, args: &[&str]) -> Command {

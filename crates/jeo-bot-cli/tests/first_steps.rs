@@ -80,6 +80,42 @@ fn init_says_what_to_do_next() {
 }
 
 #[test]
+fn the_setup_works_after_the_sign_in_that_it_asks_for() {
+    for start in ["setup --yes", "setup --dry-run", "router init"] {
+        let jbs = Jbs::new("sign-in");
+        jbs.let_codex_sign_in();
+        let args = |line: &str| -> Vec<String> { line.split(' ').map(str::to_string).collect() };
+        let run = |line: &str| {
+            let out = jbs.command(&[]).args(args(line)).output().unwrap();
+            let said = [out.stdout, out.stderr].concat();
+            (out.status.success(), String::from_utf8(said).unwrap())
+        };
+        let (_, said) = run(&format!("{start} --skip-ollama-probe"));
+        let hint = said.split('`').find(|t| t.starts_with("jbs auth login "));
+        let hint = hint.unwrap_or_else(|| panic!("{start}: {said}"));
+        // `jbs auth login <claude|codex|...> --option` with one of them chosen.
+        let (login, options) = hint.split_once(" <").unwrap();
+        let options = options.split_once('>').unwrap().1;
+        let login = format!("{login} codex{options}");
+        let (ok, said) = run(login.strip_prefix("jbs ").unwrap());
+        assert!(ok, "{login}: {said}");
+        let again = start.replace("--dry-run", "--yes");
+        let (ok, said) = run(&format!("{again} --skip-ollama-probe"));
+        assert!(ok, "{login}, then {again}: {said}");
+        let routes = jbs.json(&["router", "show", "--json"])["routes"].clone();
+        assert_eq!(routes[0]["provider"], "codex-cli", "{routes}");
+
+        // A second setup would overwrite the routes, and says what else can be done.
+        let (ok, said) = run("setup --yes --skip-ollama-probe");
+        assert!(!ok && said.contains("--force"), "{said}");
+        assert!(
+            said.contains("jbs create <name> --provider router"),
+            "{said}"
+        );
+    }
+}
+
+#[test]
 fn every_command_has_help() {
     let jbs = Jbs::new("help");
     let all = jbs.ok(&["--help"]);
@@ -157,6 +193,37 @@ fn a_bare_start_opens_the_host_of_the_team() {
 }
 
 #[test]
+fn the_command_that_creates_the_first_bot_works_after_any_sign_in() {
+    for login in ["auth login codex", "auth login codex --no-sync"] {
+        for (start, slug) in [("chat", "secretary"), ("chat --bot ops", "ops")] {
+            let jbs = Jbs::new("first-bot");
+            jbs.let_codex_sign_in();
+            let words = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
+            let signed_in = jbs.command(&[]).args(words(login)).output().unwrap();
+            assert!(signed_in.status.success());
+            let out = jbs.command(&[]).args(words(start)).output().unwrap();
+            let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+            let shown = said
+                .split('`')
+                .find(|t| ["jbs create", "jbs setup"].iter().any(|c| t.starts_with(c)));
+            let shown = shown.unwrap_or_else(|| panic!("{login}, {start}: {said}"));
+            let mut create = words(shown.strip_prefix("jbs ").unwrap());
+            if create[0] == "setup" {
+                // The terminal is asked for a name; its suggestion is the same one.
+                create.extend(words("--yes --skip-ollama-probe"));
+                if !shown.contains("--default-bot") {
+                    create.extend(words("--default-bot secretary"));
+                }
+            }
+            let out = jbs.command(&[]).args(&create).output().unwrap();
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "{login}, {start}, {shown}: {err}");
+            assert_eq!(jbs.json(&["show", slug])["provider"], "router", "{shown}");
+        }
+    }
+}
+
+#[test]
 fn a_chat_gives_sample_text_only_when_asked() {
     let jbs = Jbs::new("chat");
     jbs.ok(&["create", "nubi"]);
@@ -183,4 +250,103 @@ fn a_chat_gives_sample_text_only_when_asked() {
         assert!(!said.contains("dry-run"), "{said}");
         assert_eq!(said.contains("High at noon."), signed_in, "{said}");
     }
+}
+
+#[test]
+fn a_name_without_latin_letters_gets_the_next_free_slug() {
+    let jbs = Jbs::new("slugs");
+    let said = jbs.ok(&["create", "내 비서"]);
+    assert!(said.starts_with("Created bot @bot '내 비서' ("), "{said}");
+    let said = jbs.ok(&["bot", "new", "번역 봇"]);
+    assert!(said.starts_with("Created bot @bot-2 '번역 봇' ("), "{said}");
+    let setup = "setup --yes --force --skip-ollama-probe --providers openai --default-bot";
+    let setup = |name: &str| {
+        let args: Vec<&str> = setup.split(' ').chain([name]).collect();
+        jbs.ok(&args)
+    };
+    let said = setup("여행 도우미");
+    assert!(
+        said.contains("Default bot created: @bot-3 '여행 도우미' ("),
+        "{said}"
+    );
+    assert!(said.contains("jbs ask bot-3 "), "{said}");
+    // A name that is known by now means that bot.
+    for name in ["여행 도우미", "@bot-3"] {
+        let said = setup(name);
+        assert!(said.contains("Existing bot kept: @bot-3 "), "{said}");
+    }
+
+    // A slug means the bot with that slug, also when another bot goes by that name.
+    jbs.ok(&["create", "jarvis", "--name", "Secretary"]);
+    let said = setup("Secretary");
+    assert!(said.contains("Existing bot kept: @jarvis "), "{said}");
+    let said = setup("secretary");
+    assert!(said.contains("Default bot created: @secretary ("), "{said}");
+
+    // Folders are brought in once, whatever their names are.
+    let folders = [
+        ("요약 봇", "요약 봇"),
+        ("메모 봇", "메모"),
+        ("메모 봇", "메모 (사본)"),
+    ];
+    for (name, from) in folders {
+        let folder = jbs.base.join("user/.jeo/bots").join(from);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("bot.json"), format!("{{\"name\":\"{name}\"}}")).unwrap();
+    }
+    let said = jbs.ok(&["import"]);
+    for part in [
+        "3 imported",
+        "@bot-4 '",
+        "@bot-5 '",
+        "@bot-6 '",
+        "'요약 봇'",
+        "'메모 봇'",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(jbs.ok(&["import"]).contains(" 0 imported"));
+
+    // A slug that was typed is taken or not.
+    jbs.ok(&["create", "ops"]);
+    for args in [
+        &["create", "ops"][..],
+        &["create", "@ops"],
+        &["create", "새 봇", "--slug", "bot"],
+        &["create", "bot", "--name", "새 봇"],
+    ] {
+        assert!(jbs.fails(args).contains("already exists"), "{args:?}");
+    }
+    assert_eq!(jbs.json(&["show", "bot"])["name"], "내 비서");
+    assert_eq!(jbs.json(&["create", "Ops!", "--json"])["slug"], "ops-2");
+}
+
+#[test]
+fn bots_created_by_several_processes_at_once_stay_apart() {
+    let jbs = Jbs::new("slug-race");
+    jbs.ok(&["init"]);
+    // No letter or digit that a slug can hold, so all of them start from the same one.
+    let names = ["하나", "둘", "셋", "넷", "다섯", "여섯"];
+    let started: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let mut cmd = jbs.command(&["create", name]);
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            cmd.spawn().unwrap()
+        })
+        .collect();
+    let mut slugs = std::collections::BTreeSet::new();
+    for (name, child) in names.iter().zip(started) {
+        let out = child.wait_with_output().unwrap();
+        let (said, err) = (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        );
+        assert!(out.status.success(), "{name}: {err}");
+        let slug = said.split(['@', ' ']).nth(3).unwrap();
+        assert!(slug.starts_with("bot"), "{said}");
+        assert_eq!(jbs.json(&["show", slug])["name"], *name, "{said}");
+        slugs.insert(slug.to_string());
+    }
+    assert_eq!(slugs.len(), names.len(), "{slugs:?}");
 }

@@ -223,6 +223,15 @@ fn a_request_can_be_tried_without_running_it() {
         away.contains("You asked for @memo, but it cannot take work now (bot is paused)"),
         "{away}"
     );
+    jbs.ok(&["edit", "tok", "--pause"]);
+    let both = jbs.ok(&["team", "route", "@memo @tok please have a look"]);
+    assert!(
+        both.contains(
+            "You asked for @memo (bot is paused) and @tok (bot is paused), but they cannot take \
+             work now, so the host @jeo does it."
+        ),
+        "{both}"
+    );
     jbs.ok(&["edit", "jeo", "--pause"]);
     let status = jbs.ok(&["team"]);
     assert!(status.contains("jbs edit jeo --resume"), "{status}");
@@ -412,6 +421,13 @@ fn removing_the_host_says_what_goes_with_it() {
     }
     assert_eq!(runs(&jbs).as_array().unwrap().len(), 2);
 
+    // The runs still go with the bot that led them when another one leads now.
+    jbs.ok(&["team", "host", "memo"]);
+    let refused = jbs.fails(&["rm", "jeo"]);
+    let runs_only = "This bot has led team work: 2 team runs and their answers will be deleted.";
+    assert!(refused.contains(runs_only), "{refused}");
+    jbs.ok(&["team", "host", "jeo"]);
+
     // A worker leaves its results behind, so nothing has to be asked.
     assert_eq!(jbs.ok(&["rm", "tok"]), "Removed bot 'tok'\n");
     let gone = jbs.ok(&["rm", "jeo", "--yes"]);
@@ -588,6 +604,27 @@ fn an_open_question_shows_the_commands_that_answer_it() {
     let runs = jbs.ok(&["team", "runs", "--limit", "5"]);
     assert!(runs.contains("cancelled (test)"), "{runs}");
     assert!(jbs.ok(&["team", "report"]).contains("Nothing recorded yet"));
+}
+
+#[test]
+fn the_question_about_a_part_without_a_worker_says_why_the_coder_is_out() {
+    let jbs = Jbs::with_team("coder-out");
+    jbs.ok(&["team", "add", "dalkak", "--allow-coding"]);
+    let run = seeded_run(&jbs, false);
+    let db = jbs.db();
+    db.set_item_owner_question(run.items[0].id, None).unwrap();
+    db.set_item_owner_question(run.items[0].id, Some(OwnerQuestion::NoWorker))
+        .unwrap();
+    let asked = |out: &str| {
+        let shown = jbs.ok(&["team", "show", &run.id]);
+        let text = format!("This part changes files, and no bot may do that right now{out}.\n");
+        assert!(shown.contains(&text), "{text}: {shown}");
+    };
+    asked(" (@dalkak: may not change files)");
+    jbs.ok(&["edit", "dalkak", "--access", "worktree-write"]);
+    asked("");
+    jbs.ok(&["edit", "dalkak", "--pause"]);
+    asked(" (@dalkak: bot is paused)");
 }
 
 #[test]

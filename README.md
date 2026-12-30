@@ -79,7 +79,7 @@ From then on you can simply write to Jeo, in the browser, with `jbs tui --bot je
 | Memo | 메모 | Note keeper | Summaries and meeting notes |
 | Pixel | 픽셀 | Designer | Screens and the words on them |
 
-- They are normal bots. You can change, pause or remove them, and add your own to the team. If you remove the bot that leads the team, its team runs and their answers are deleted too. `jbs rm` asks before it does that.
+- They are normal bots. You can change, pause or remove them, and add your own to the team. If you remove a bot that has led the team, the team runs it led and their answers are deleted too, even if another bot leads now. `jbs rm` and the page say so first.
 - They are read-only at first. If you allow a bot to change files, every such part still waits for your OK.
 - Word rules and your own rules decide who gets a part. If you run [JEV](./docs/SELF_EVOLVING.md), an optional local helper, it is asked first and helps to choose. Without it, the rules decide alone.
 

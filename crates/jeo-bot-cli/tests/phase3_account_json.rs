@@ -7,9 +7,8 @@ use std::process::Command;
 
 #[test]
 fn account_add_json_redirects_child_stdout_and_masks_email_label() {
-    let base =
-        std::env::temp_dir().join(format!("jeo-bot-phase3-acct-json-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
+    let id = jeo_bot_store::random_hex(6).unwrap();
+    let base = std::env::temp_dir().join(format!("jeo-bot-phase3-acct-json-{id}"));
     let home_dir = base.join("home");
     let bin_dir = base.join("bins");
     fs::create_dir_all(&home_dir).unwrap();

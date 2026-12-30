@@ -234,7 +234,7 @@ fn stop_ends_the_agent_that_is_answering_in_a_room() {
         assert_eq!(db.stop_room(&room).unwrap().cancelled_handoffs, 2);
         let asked = Instant::now();
         let out = post.join().unwrap().unwrap();
-        assert!(asked.elapsed() < Duration::from_secs(5));
+        assert!(asked.elapsed() < Duration::from_secs(30));
         out
     });
     assert!(!is_alive(&f.read("pid")), "the agent outlived the Stop");

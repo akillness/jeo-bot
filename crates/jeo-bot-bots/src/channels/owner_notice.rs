@@ -41,7 +41,7 @@ impl ChannelProblem {
         let why = match self.code {
             "no_provider" => {
                 return format!(
-                    "@{bot} cannot answer in channel '{name}' yet, because no AI is connected. Connect one: jbs setup"
+                    "@{bot} cannot answer in channel '{name}' yet, because no AI is connected. Connect one: jbs login"
                 )
             }
             "no_routes" => {
@@ -434,7 +434,11 @@ mod tests {
     fn automatic_bots_are_checked_against_every_agent_they_could_use() {
         let (base, orch) = setup_orch();
         let channel = add(&orch, None);
-        assert_eq!(check(&orch, &channel, &[]).unwrap().code, "no_provider");
+        let problem = check(&orch, &channel, &[]).unwrap();
+        assert_eq!(problem.code, "no_provider");
+        // `jbs setup` stops when it was run before.
+        let text = problem.text(&channel);
+        assert!(text.ends_with("Connect one: jbs login"), "{text}");
         let blind = |has_env| Check {
             webhooks: true,
             has_env,

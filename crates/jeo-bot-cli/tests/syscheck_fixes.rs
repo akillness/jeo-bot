@@ -6,13 +6,11 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("jeo-bot-{tag}-{}-{nanos}", std::process::id()));
+    let id = jeo_bot_store::random_hex(6).unwrap();
+    let dir = std::env::temp_dir().join(format!("jeo-bot-{tag}-{id}"));
     fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -62,28 +60,33 @@ fn agy_fallback_discovery_via_home_gemini_bin_and_absent_case() {
     fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755)).unwrap();
 
     let exe = env!("CARGO_BIN_EXE_jbs");
-    let found_out = Command::new(exe)
-        .env_clear()
-        .env("HOME", &home_with_agy)
-        .env("JEO_BOT_HOME", &jeo_home_with)
-        .env("PATH", "/usr/bin:/bin")
-        .args(["auth", "status", "--refresh", "--json"])
-        .output()
-        .expect("run auth status with fallback agy");
-    assert!(
-        found_out.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&found_out.stderr)
-    );
-    let found_stdout = String::from_utf8_lossy(&found_out.stdout);
-    assert!(!found_stdout.contains('@'), "{found_stdout}");
-    let found_json: Value = serde_json::from_str(&found_stdout).unwrap();
-    let agy_found = found_json["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["agent"] == "agy")
-        .expect("agy entry missing");
+    let look = || {
+        let found_out = Command::new(exe)
+            .env_clear()
+            .env("HOME", &home_with_agy)
+            .env("JEO_BOT_HOME", &jeo_home_with)
+            .env("PATH", "/usr/bin:/bin")
+            .args(["auth", "status", "--refresh", "--json"])
+            .output()
+            .expect("run auth status with fallback agy");
+        assert!(
+            found_out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&found_out.stderr)
+        );
+        let found_stdout = String::from_utf8_lossy(&found_out.stdout);
+        assert!(!found_stdout.contains('@'), "{found_stdout}");
+        let found_json: Value = serde_json::from_str(&found_stdout).unwrap();
+        let agents = found_json["agents"].as_array().unwrap();
+        let agy = agents.iter().find(|a| a["agent"] == "agy");
+        agy.expect("agy entry missing").clone()
+    };
+    // JeoBts asks an app only for a few seconds, and a busy machine may need longer to start it.
+    let end = Instant::now() + Duration::from_secs(60);
+    let mut agy_found = look();
+    while agy_found["logged_in"] != true && Instant::now() < end {
+        agy_found = look();
+    }
     assert_eq!(agy_found["installed"], true, "{agy_found}");
     assert_eq!(agy_found["logged_in"], true, "{agy_found}");
     assert_eq!(agy_found["version"], "1.6.4", "{agy_found}");

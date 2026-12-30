@@ -4087,17 +4087,10 @@ fn merge_probe_and_orca(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     fn make_stub_dir(name: &str) -> PathBuf {
-        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "jeo-bot-cli-agents-{}-{}-{id}",
-            std::process::id(),
-            name
-        ));
+        let id = jeo_bot_store::random_hex(6).unwrap();
+        let dir = std::env::temp_dir().join(format!("jeo-bot-cli-agents-{name}-{id}"));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -4338,7 +4331,7 @@ fi"#,
             r#"printf 'failed with %s-%s\n' "sk-ant" "api03-SUPERSECRET1234567890" >&2
 exit 1"#,
         );
-        let slow_bin = write_exec(&dir, "codex-slow", "exec sleep 3");
+        let slow_bin = write_exec(&dir, "codex-slow", "exec sleep 60");
 
         let overrides = AgentBinaryOverrides::default()
             .with_bin(CliAgentKind::Agy, &agy_bin)
@@ -4499,7 +4492,7 @@ exit 1"#,
             )
             .unwrap_err();
         assert!(matches!(terr, AiError::Timeout { .. }));
-        assert!(start.elapsed() < Duration::from_millis(2900));
+        assert!(start.elapsed() < Duration::from_secs(30));
 
         // Orca select rejects antigravity + system and shell injection
         let bridge = OrcaAccountBridge::default();

@@ -25,9 +25,9 @@ use jeo_bot_policy::{
 };
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{
-    parse_execution_mode, AccessMode, AgentRole, ChannelEnvStatus, ChannelKind, CostTier,
-    DeliveryMode, ExecutionMode, OrchBackendKind, RouterProfile, RoutingStrategy, ScheduleKind,
-    TaskActivityEvent, TaskState, ThinkingLevel,
+    parse_execution_mode, AccessMode, AgentRole, BotConfig, ChannelEnvStatus, ChannelKind,
+    CostTier, DeliveryMode, ExecutionMode, OrchBackendKind, RouterProfile, RoutingStrategy,
+    ScheduleKind, TaskActivityEvent, TaskState, ThinkingLevel,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,8 +42,9 @@ const NEXT_STEPS: &str = "Next steps:
   2. Add the starter team:  jbs team templates install --all
                             jbs team enable
   3. Open the page:         jbs ui";
-/// What to do when there is no bot to talk to.
-const NO_BOT_YET: &str = "There is no bot yet. Run `jbs setup` in your project folder to create one, or `jbs team templates install --all` for the starter team.";
+/// What `setup` and `router init` say without any AI. They write router.json themselves, which
+/// `--no-sync` leaves to them.
+const CONNECT_AN_AI: &str = "No OAuth or API providers configured yet. Configure either an OAuth CLI agent (`jbs auth login <agy|claude|codex|jeo|gemini|opencode|pi> --no-sync`) or an API/local provider (`jbs provider set <openai|anthropic|gemini|openrouter|ollama|llama-cpp|vllm> --model <id> [--api-key-stdin | --api-key-env <VAR> | --local]`), or pass `--providers <list>`.";
 /// Per-bot REPL history limits; the token cap leaves room in a 32k-context local model.
 const REPL_HISTORY_MAX_MESSAGES: usize = 40;
 const REPL_HISTORY_MAX_TOKENS: usize = 16_000;
@@ -502,7 +503,8 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
             if let Some(ref slug) = bot {
                 if orch.show_bot(slug).is_err() {
                     return Err(format!(
-                        "bot '@{slug}' not found; run `jbs list` to see available bots or `jbs setup --default-bot {slug}` to create it"
+                        "bot '@{slug}' not found; run `jbs list` to see available bots or `{}` to create it",
+                        to_create(&orch, Some(slug))
                     ));
                 }
             }
@@ -607,6 +609,9 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
                     report.sources.len(),
                     report.imported.len()
                 );
+                for bot in report.imported.iter().filter_map(|s| orch.show_bot(s).ok()) {
+                    println!("  {}", called(&bot));
+                }
             }
             Ok(())
         }
@@ -1764,6 +1769,26 @@ fn compute_mode_and_thinking(
     (mode, thinking, src.to_string())
 }
 
+/// The command that creates a bot. `setup` also writes the routes, so it stops when there are some.
+fn to_create(orch: &BotOrchestrator, slug: Option<&str>) -> String {
+    match (orch.home.router_config_path().exists(), slug) {
+        (true, slug) => format!(
+            "jbs create {} --provider router",
+            slug.unwrap_or(DEFAULT_BOT)
+        ),
+        (false, Some(slug)) => format!("jbs setup --default-bot {slug}"),
+        (false, None) => "jbs setup".to_string(),
+    }
+}
+
+/// What to do when there is no bot to talk to.
+fn no_bot_yet(orch: &BotOrchestrator) -> String {
+    format!(
+        "There is no bot yet. Run `{}` in your project folder to create one, or `jbs team templates install --all` for the starter team.",
+        to_create(orch, None)
+    )
+}
+
 /// The bot of `--bot`, if there is one of that name.
 fn named_bot(orch: &BotOrchestrator, args: &[String]) -> Result<Option<String>, String> {
     let Some(slug) = flag_value(args, "--bot") else {
@@ -1771,7 +1796,8 @@ fn named_bot(orch: &BotOrchestrator, args: &[String]) -> Result<Option<String>, 
     };
     if orch.show_bot(&slug).is_err() {
         return Err(format!(
-            "bot '@{slug}' not found; run `jbs list` to see available bots or `jbs setup --default-bot {slug}` to create it"
+            "bot '@{slug}' not found; run `jbs list` to see available bots or `{}` to create it",
+            to_create(orch, Some(&slug))
         ));
     }
     Ok(Some(slug))
@@ -1798,9 +1824,30 @@ fn launch_interactive(
                 println!("Test chat with @{slug} (--dry-run): every answer is sample text")
             }
             Some(slug) => println!("Chatting live with @{slug}"),
-            None => println!("{NO_BOT_YET}"),
+            None => println!("{}", no_bot_yet(orch)),
         }
         run_repl(orch, bot, opts)
+    }
+}
+
+/// The bots that Ctrl+B goes through. A paused one would end the round.
+fn bots_to_talk_to(orch: &BotOrchestrator) -> Vec<String> {
+    let bots = orch.list_bots().unwrap_or_default().into_iter();
+    bots.filter(|b| !b.paused).map(|b| b.slug).collect()
+}
+
+/// The bot of that slug, or why nobody can talk to it. Bots may have been added, removed, paused
+/// or resumed in another window, so Ctrl+B gets a new round.
+fn bot_to_switch_to(
+    orch: &BotOrchestrator,
+    app: &mut tui::TuiApp,
+    slug: &str,
+) -> Result<BotConfig, String> {
+    app.available_bots = bots_to_talk_to(orch);
+    match orch.show_bot(slug) {
+        Ok(bot) if bot.paused => Err(format!("Bot '@{}' is paused; resume it first", bot.slug)),
+        Ok(bot) => Ok(bot),
+        Err(_) => Err(format!("Unknown bot '@{slug}'")),
     }
 }
 
@@ -1854,7 +1901,8 @@ fn run_tui_session(
     if let Some(slug) = default_bot {
         if orch.show_bot(slug).is_err() {
             return Err(format!(
-                "bot '@{slug}' not found; run `jbs list` to see available bots or `jbs setup --default-bot {slug}` to create it"
+                "bot '@{slug}' not found; run `jbs list` to see available bots or `{}` to create it",
+                to_create(orch, Some(slug))
             ));
         }
     }
@@ -1885,12 +1933,7 @@ fn run_tui_session(
         thinking,
         thinking_src,
     );
-    app.available_bots = orch
-        .list_bots()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|b| b.slug)
-        .collect();
+    app.available_bots = bots_to_talk_to(orch);
     let agents_snap = orch.auth_status(false, default_opts.claude_config_dir.as_deref());
     let api_providers = orch.list_api_providers(false);
     let rcfg = orch.home.load_router_config().ok().flatten();
@@ -1903,7 +1946,7 @@ fn run_tui_session(
     }
     refresh_tui_memory(orch, &mut app);
     if !bot_exists {
-        app.notice = Some(NO_BOT_YET.to_string());
+        app.notice = Some(no_bot_yet(orch));
     }
 
     let (ev_tx, ev_rx) = std::sync::mpsc::channel::<TaskActivityEvent>();
@@ -1937,8 +1980,9 @@ fn run_tui_session(
         tui::TuiAction::SubmitPrompt { prompt } => {
             if orch.show_bot(&app.active_bot).is_err() {
                 app.notice = Some(format!(
-                    "Bot '@{}' does not exist; run `jbs setup --default-bot {}` first",
-                    app.active_bot, app.active_bot
+                    "Bot '@{}' does not exist; run `{}` first",
+                    app.active_bot,
+                    to_create(orch, Some(&app.active_bot))
                 ));
                 return Ok(());
             }
@@ -2041,35 +2085,26 @@ fn run_tui_session(
             app.thinking_source = "session".to_string();
             Ok(())
         }
-        tui::TuiAction::SwitchBot(Some(slug)) => match orch.show_bot(&slug) {
-            Ok(bot) if bot.paused => {
-                app.notice = Some(format!("Bot '@{}' is paused; resume it first", bot.slug));
-                Ok(())
+        tui::TuiAction::SwitchBot(Some(slug)) => {
+            match bot_to_switch_to(orch, app, &slug) {
+                Ok(bot) => {
+                    app.active_bot = bot.slug;
+                    app.dry_run = default_opts.dry_run;
+                    chat.restart(None);
+                    let (m, th, src) =
+                        compute_mode_and_thinking(orch, &app.active_bot, &default_opts);
+                    app.mode = m;
+                    app.thinking = th;
+                    app.thinking_source = src;
+                    refresh_tui_memory(orch, app);
+                    app.notice = Some(format!("Switched to @{}", app.active_bot));
+                }
+                Err(why_not) => app.notice = Some(why_not),
             }
-            Ok(bot) => {
-                app.active_bot = bot.slug;
-                app.dry_run = default_opts.dry_run;
-                chat.restart(None);
-                let (m, th, src) = compute_mode_and_thinking(orch, &app.active_bot, &default_opts);
-                app.mode = m;
-                app.thinking = th;
-                app.thinking_source = src;
-                refresh_tui_memory(orch, app);
-                app.notice = Some(format!("Switched to @{}", app.active_bot));
-                Ok(())
-            }
-            Err(_) => {
-                app.notice = Some(format!("Unknown bot '@{slug}'"));
-                Ok(())
-            }
-        },
+            Ok(())
+        }
         tui::TuiAction::SwitchBot(None) => {
-            app.available_bots = orch
-                .list_bots()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|b| b.slug)
-                .collect();
+            app.available_bots = bots_to_talk_to(orch);
             app.notice = Some(format!("Bots: {}", app.available_bots.join(", ")));
             Ok(())
         }
@@ -2252,8 +2287,9 @@ fn run_tui_session(
         tui::TuiAction::SubmitCodingPrompt { prompt } => {
             if orch.show_bot(&app.active_bot).is_err() {
                 app.notice = Some(format!(
-                    "Bot '@{}' does not exist; run `jbs setup --default-bot {}` first",
-                    app.active_bot, app.active_bot
+                    "Bot '@{}' does not exist; run `{}` first",
+                    app.active_bot,
+                    to_create(orch, Some(&app.active_bot))
                 ));
                 return Ok(());
             }
@@ -3318,7 +3354,7 @@ fn run_repl_io<R: BufRead, W: Write>(
                 repl_ask(orch, &mut history, target, trimmed, &default_opts);
             }
         } else {
-            println!("{NO_BOT_YET}");
+            println!("{}", no_bot_yet(orch));
         }
     }
     team.close(writer);
@@ -3490,6 +3526,20 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
     })
 }
 
+/// The slug of a new bot, if that is what the owner typed. Any other name gets the next free one.
+fn typed_slug(name: &str) -> Option<String> {
+    let is_slug = jeo_bot_policy::validate_bot_slug(name).is_ok();
+    is_slug.then(|| name.to_string())
+}
+
+/// `@bot-2 '번역 봇'`, or only `@ops` when the name says no more.
+fn called(bot: &BotConfig) -> String {
+    match bot.name == bot.slug {
+        true => format!("@{}", bot.slug),
+        false => format!("@{} '{}'", bot.slug, bot.name),
+    }
+}
+
 fn handle_bot_create(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
     validate_flags(
         rest,
@@ -3518,11 +3568,16 @@ fn handle_bot_create(orch: &BotOrchestrator, rest: &[String]) -> Result<(), Stri
     )?;
     let positional = first_positional(rest)
         .ok_or_else(|| "usage: jbs create <slug|name> [--name <display>] [--slug <s>] [--agent <agy|claude|codex|jeo>] [--role chat|coding] [--workspace <dir>] [--coding-workspace <dir>] [--access readonly|worktree-write|full] [--template <id>] [--avatar <id>] [--soul-file <path>] [--json]".to_string())?;
+    let positional = positional.trim_start_matches('@').to_string();
     let explicit_name = flag_value(rest, "--name");
     let explicit_slug = flag_value(rest, "--slug");
     let (name, slug) = match (explicit_name, explicit_slug) {
         (Some(n), Some(s)) => (n, Some(s)),
         (Some(n), None) => (n, Some(positional)),
+        (None, None) => {
+            let slug = typed_slug(&positional);
+            (positional, slug)
+        }
         (None, s) => (positional, s),
     };
     let description = flag_value(rest, "--description");
@@ -3603,8 +3658,10 @@ fn handle_bot_create(orch: &BotOrchestrator, rest: &[String]) -> Result<(), Stri
         println!("{}", serde_json::to_string_pretty(&bot).unwrap());
     } else {
         println!(
-            "Created bot '{}' ({}, workspace={})",
-            bot.slug, bot.access_mode, bot.workspace
+            "Created bot {} ({}, workspace={})",
+            called(&bot),
+            bot.access_mode,
+            bot.workspace
         );
     }
     Ok(())
@@ -4052,7 +4109,7 @@ COMMANDS:
   code \"<prompt>\" [--agent <k>] [--model <m>] [--account <a>] [--workspace <dir>] [--dry-run] [--confirm-owner] Execute coding agent task
   router init|show|add|remove|test|status|reset-health Manage smart router routes & circuit-breaker health
   bot create|list|show|edit|rm [options]     Manage bot personas (alias for top-level create/list/show/edit/rm)
-  create <slug|name> [--name <display>] [--agent <k>] [--role chat|coding] [--thinking <lvl>] [options] Create a bot persona (default: readonly)
+  create <slug|name> [--name <display>] [--agent <k>] [--role chat|coding] [--thinking <lvl>] [options] Create a bot persona (default: readonly). A name gets the next free slug: bot, bot-2
                                              [--access readonly|worktree-write|full] [--workspace <dir>] [--coding-workspace <dir>] [--description <text>]
                                              [--provider <p>] [--model <m>] [--account <a>] [--slug <s>] [--template <id>] [--json]
                                              [--avatar <id>] [--soul-file <path>] [--tools a,b] [--skills a,b] [--skills-dir <dir>]
@@ -4113,11 +4170,11 @@ OPTIONS:
 
 VIEWS & KEYBINDINGS:
   Alt+1..6 / F1..F6          Switch dashboard views (Chat, Tasks, Skills, Ontology, Agents/JEV, CUA)
-  Ctrl+B                     Cycle registered bots
+  Ctrl+B                     Cycle through the bots that are not paused
   Ctrl+M                     Open/close Model & Profile picker
   Ctrl+T                     Open/close ThinkingLevel picker
   Tab / Shift+Tab            Autocomplete slash commands or cycle pane focus
-  Alt+7..9                   Jump to task #7..9 in the sidebar
+  Alt+7..9                   Jump to the 7th to 9th task in the sidebar
   Up / Down                  Navigate tasks, confirmation choices, or scroll output
   PageUp / PageDown          Scroll the main pane, also while you write
   Enter                      Submit prompt/command, pick item, or confirm selected task
@@ -4171,7 +4228,7 @@ fn prompt_line_io<R: BufRead, W: Write>(
     Ok(answer.unwrap_or_else(|| default_val.to_string()))
 }
 
-const BOT_NAME_HINT: &str = "use small letters, digits and dashes, for example my-bot";
+const BOT_NAME_HINT: &str = "use 1 to 64 characters, for example Secretary";
 
 /// Ask which bot to talk to until the name can be used. `none` skips the bot.
 fn ask_bot_name<R: BufRead, W: Write>(
@@ -4185,6 +4242,7 @@ fn ask_bot_name<R: BufRead, W: Write>(
         let answer = ask_line(reader, writer, label, suggested)?;
         let ended = answer.is_none();
         let name = answer.unwrap_or_else(|| suggested.to_string());
+        let name = name.trim_start_matches('@').to_string();
         if name.eq_ignore_ascii_case("none") {
             return Ok(None);
         }
@@ -4196,9 +4254,18 @@ fn ask_bot_name<R: BufRead, W: Write>(
     }
 }
 
+/// The bot that the owner means, by its slug or, if that cannot be one, by its name.
+fn known_bot(orch: &BotOrchestrator, name: &str) -> Option<BotConfig> {
+    if let Some(slug) = typed_slug(name) {
+        return orch.show_bot(&slug).ok();
+    }
+    let same_name = |b: &BotConfig| b.name.to_lowercase() == name.to_lowercase();
+    orch.list_bots().ok()?.into_iter().find(same_name)
+}
+
 /// A bot of this name exists, or a new bot can have it.
 fn check_bot_name(orch: &BotOrchestrator, name: &str) -> Result<(), String> {
-    if orch.show_bot(name).is_ok() || jeo_bot_policy::validate_bot_slug(name).is_ok() {
+    if known_bot(orch, name).is_some() || jeo_bot_policy::validate_bot_name(name).is_ok() {
         return Ok(());
     }
     Err(format!(
@@ -4340,7 +4407,10 @@ fn handle_setup_io<R: BufRead, W: Write>(
         );
     }
     if !dry_run && !force && orch.home.router_config_path().exists() {
-        return Err("router.json already exists; pass --force to overwrite".to_string());
+        return Err(
+            "router.json already exists; pass --force to overwrite. To keep it and only add a bot: jbs create <name> --provider router"
+                .to_string(),
+        );
     }
     let non_interactive = explicit_non_interactive || !stdin_is_tty;
     let skip_ollama = has_flag(args, "--skip-ollama-probe");
@@ -4364,21 +4434,20 @@ fn handle_setup_io<R: BufRead, W: Write>(
                 .collect()
         })
         .unwrap_or_default();
-    let mut default_bot = flag_value(args, "--default-bot");
+    let mut default_bot =
+        flag_value(args, "--default-bot").map(|s| s.trim().trim_start_matches('@').to_string());
     let named_folder = flag_value(args, "--workspace").map(PathBuf::from);
     let mut workspace = named_folder
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let is_new = |slug: &Option<String>| {
-        let slug = slug.as_deref();
-        slug.is_some_and(|slug| orch.show_bot(slug).is_err())
+    let is_new = |name: &Option<String>| {
+        let name = name.as_deref();
+        name.is_some_and(|name| known_bot(orch, name).is_none())
     };
 
     if providers.is_empty() && !detection.suggested_providers.is_empty() {
         providers = detection.suggested_providers.clone();
     }
-
-    let neutral_guidance = "No OAuth or API providers configured yet. Configure either an OAuth CLI agent (`jbs auth login <agy|claude|codex|jeo|gemini|opencode|pi>`) or an API/local provider (`jbs provider set <openai|anthropic|gemini|openrouter|ollama|llama-cpp|vllm> --model <id> [--api-key-stdin | --api-key-env <VAR> | --local]`), or pass `--providers <list>`.";
 
     let mut channel_to_bind: Option<(String, ChannelKind, String, String)> = None;
     if !non_interactive && !dry_run {
@@ -4424,7 +4493,7 @@ fn handle_setup_io<R: BufRead, W: Write>(
             .map_err(|e| e.to_string())?;
         }
         if providers.is_empty() {
-            return Err(neutral_guidance.to_string());
+            return Err(CONNECT_AN_AI.to_string());
         }
         let strat_in = prompt_line_io(
             reader,
@@ -4526,7 +4595,7 @@ fn handle_setup_io<R: BufRead, W: Write>(
                         "ok": true,
                         "dry_run": true,
                         "providers_ready": false,
-                        "guidance": neutral_guidance,
+                        "guidance": CONNECT_AN_AI,
                         "detection": detection,
                         "router_config": serde_json::Value::Null,
                         "default_bot": default_bot,
@@ -4537,11 +4606,11 @@ fn handle_setup_io<R: BufRead, W: Write>(
                 .map_err(|e| e.to_string())?;
             } else {
                 writeln!(writer, "Setup dry-run (no files created):").map_err(|e| e.to_string())?;
-                writeln!(writer, "  {neutral_guidance}").map_err(|e| e.to_string())?;
+                writeln!(writer, "  {CONNECT_AN_AI}").map_err(|e| e.to_string())?;
             }
             return Ok(());
         }
-        return Err(neutral_guidance.to_string());
+        return Err(CONNECT_AN_AI.to_string());
     }
 
     let planned_cfg = orch
@@ -4590,21 +4659,21 @@ fn handle_setup_io<R: BufRead, W: Write>(
     }
 
     // router.json comes last: if a step before it fails, the next try needs no --force.
-    let mut bot_summary: Option<(String, String, bool)> = None;
-    if let Some(ref slug) = default_bot {
-        match orch.show_bot(slug) {
-            Ok(existing) => {
+    let mut bot_summary: Option<(BotConfig, String, bool)> = None;
+    if let Some(ref name) = default_bot {
+        match known_bot(orch, name) {
+            Some(existing) => {
                 let prov = existing
                     .provider
                     .clone()
                     .unwrap_or_else(|| "auto".to_string());
-                bot_summary = Some((existing.slug, prov, false));
+                bot_summary = Some((existing, prov, false));
             }
-            Err(_) => {
+            None => {
                 let bot = orch
                     .create_bot(CreateBotParams {
-                        name: slug.clone(),
-                        slug: Some(slug.clone()),
+                        name: name.clone(),
+                        slug: typed_slug(name),
                         description: Some("Default smart-router secretary bot".to_string()),
                         access_mode: AccessMode::Readonly,
                         workspace,
@@ -4624,7 +4693,7 @@ fn handle_setup_io<R: BufRead, W: Write>(
                         allow_mcp_in_readonly: false,
                     })
                     .map_err(|e| e.to_string())?;
-                bot_summary = Some((bot.slug, "router".to_string(), true));
+                bot_summary = Some((bot, "router".to_string(), true));
             }
         }
     }
@@ -4633,7 +4702,7 @@ fn handle_setup_io<R: BufRead, W: Write>(
     if let Some((ch_name, kind, webhook_env, fallback_bot)) = channel_to_bind {
         let target_bot = bot_summary
             .as_ref()
-            .map(|(s, _, _)| s.clone())
+            .map(|(b, _, _)| b.slug.clone())
             .unwrap_or(fallback_bot);
         if orch.show_bot(&target_bot).is_ok() {
             let summary = orch
@@ -4661,7 +4730,7 @@ fn handle_setup_io<R: BufRead, W: Write>(
         .router_init_with_thinking(strategy, &providers, default_thinking, force)
         .map_err(|e| e.to_string())?;
 
-    let default_bot_slug = bot_summary.as_ref().map(|(s, _, _)| s.as_str());
+    let default_bot_slug = bot_summary.as_ref().map(|(b, _, _)| b.slug.as_str());
     let default_bot_provider = bot_summary.as_ref().map(|(_, p, _)| p.as_str());
     let default_bot_created = bot_summary.as_ref().map(|(_, _, c)| *c);
 
@@ -4692,14 +4761,13 @@ fn handle_setup_io<R: BufRead, W: Write>(
             orch.home.router_config_path().display()
         )
         .map_err(|e| e.to_string())?;
-        if let Some((ref slug, ref prov, created)) = bot_summary {
-            if created {
-                writeln!(writer, "  Default bot created: {slug} (provider={prov})")
-                    .map_err(|e| e.to_string())?;
-            } else {
-                writeln!(writer, "  Existing bot kept: {slug} (provider={prov})")
-                    .map_err(|e| e.to_string())?;
-            }
+        if let Some((ref bot, ref prov, created)) = bot_summary {
+            let done = match created {
+                true => "Default bot created",
+                false => "Existing bot kept",
+            };
+            writeln!(writer, "  {done}: {} (provider={prov})", called(bot))
+                .map_err(|e| e.to_string())?;
         }
         if let Some(ref c) = bound_channel {
             writeln!(writer, "  Channel bound: {c}").map_err(|e| e.to_string())?;
@@ -4776,10 +4844,7 @@ fn handle_router(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
                 if !det.suggested_providers.is_empty() {
                     providers = det.suggested_providers;
                 } else {
-                    return Err(
-                        "No OAuth or API providers configured yet. Configure either an OAuth CLI agent (`jbs auth login <agy|claude|codex|jeo|gemini|opencode|pi>`) or an API/local provider (`jbs provider set <openai|anthropic|gemini|openrouter|ollama|llama-cpp|vllm> --model <id> [--api-key-stdin | --api-key-env <VAR> | --local]`), or pass `--providers <list>`."
-                            .to_string(),
-                    );
+                    return Err(CONNECT_AN_AI.to_string());
                 }
             }
             let cfg = orch
@@ -5023,8 +5088,11 @@ mod tests {
 
     /// `run` with a home of its own instead of the one of the person who runs the tests.
     fn run(args: &[String]) -> Result<(), String> {
-        let name = format!("jeo-bot-cli-test-{}", std::process::id());
-        run_in(BotHome::new(std::env::temp_dir().join(name)), args)
+        let id = jeo_bot_store::random_hex(6).unwrap();
+        let home = std::env::temp_dir().join(format!("jeo-bot-cli-test-{id}"));
+        let result = run_in(BotHome::new(home.clone()), args);
+        let _ = std::fs::remove_dir_all(home);
+        result
     }
 
     #[test]
@@ -5060,8 +5128,8 @@ mod tests {
 
     #[test]
     fn a_host_with_runs_is_removed_only_after_a_yes() {
-        let root = std::env::temp_dir().join(format!("jeo-bot-rm-host-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let id = jeo_bot_store::random_hex(6).unwrap();
+        let root = std::env::temp_dir().join(format!("jeo-bot-rm-host-{id}"));
         let orch = BotOrchestrator::new(BotHome::new(root.join("home")));
         orch.init().unwrap();
         let mut cfg = orch.install_team_templates(&["jeo".to_string()]).unwrap();
@@ -5097,9 +5165,8 @@ mod tests {
 
     #[test]
     fn bare_invocation_is_live_only_when_a_bot_exists() {
-        let root =
-            std::env::temp_dir().join(format!("jeo-bot-default-repl-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let id = jeo_bot_store::random_hex(6).unwrap();
+        let root = std::env::temp_dir().join(format!("jeo-bot-default-repl-{id}"));
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         let orch = BotOrchestrator::new(BotHome::new(root.join("home")));
@@ -5493,9 +5560,9 @@ mod tests {
             err.contains("this folder contains the data of JeoBts"),
             "{err}"
         );
-        let err = setup("Not a name!", &ws, None).unwrap_err();
-        let hint = "use small letters, digits and dashes, for example my-bot";
-        assert!(err.contains(hint), "{err}");
+        let too_long = "n".repeat(65);
+        let err = setup(&too_long, &ws, None).unwrap_err();
+        assert!(err.contains(BOT_NAME_HINT), "{err}");
         assert!(err.ends_with("Nothing was saved."), "{err}");
         assert!(!orch.home.router_config_path().exists());
         let text = setup("secretary", &ws, None).expect("the next try needs no --force");
@@ -5537,16 +5604,17 @@ mod tests {
 
         // A name that no bot can have is asked again, before the folder.
         let mut out = Vec::new();
-        let mut typed = io::Cursor::new("My Bot\nmy-bot\n");
+        let mut typed = io::Cursor::new(format!("{too_long}\n@my-bot\n"));
         let name = ask_bot_name(&orch, &mut typed, &mut out, "secretary").unwrap();
         assert_eq!(name.as_deref(), Some("my-bot"));
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains(&format!("'My Bot' cannot be the name of a bot: {hint}")));
+        let why = format!("'{too_long}' cannot be the name of a bot: {BOT_NAME_HINT}");
+        assert!(text.contains(&why), "{text}");
         assert_eq!(text.matches("Bot to talk to").count(), 2, "{text}");
         let mut typed = io::Cursor::new("None\n");
         let name = ask_bot_name(&orch, &mut typed, &mut Vec::new(), "secretary");
         assert_eq!(name.unwrap(), None);
-        let ended = ask_bot_name(&orch, &mut io::empty(), &mut Vec::new(), "Not a name!");
+        let ended = ask_bot_name(&orch, &mut io::empty(), &mut Vec::new(), &too_long);
         assert!(ended.unwrap_err().ends_with("Nothing was saved."));
 
         // `~` is the home folder, as in a shell.
@@ -5561,7 +5629,7 @@ mod tests {
         std::fs::remove_file(orch.home.router_config_path()).unwrap();
         let text = setup("", &ws, Some("\n\n\n\n\n")).unwrap();
         assert!(text.contains("[jeo]:"), "{text}");
-        assert!(text.contains("Existing bot kept: jeo"), "{text}");
+        assert!(text.contains("Existing bot kept: @jeo 'Jeo' "), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5680,13 +5748,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ctrl_b_passes_by_a_paused_bot() {
+        let name = format!("jeo-bot-ctrl-b-{}", jeo_bot_store::random_hex(6).unwrap());
+        let dir = std::env::temp_dir().join(name);
+        let orch = BotOrchestrator::new(BotHome::new(dir.join("home")));
+        orch.init().unwrap();
+        let bots = ["jeo", "nubi", "tok"].map(String::from);
+        orch.install_team_templates(&bots).unwrap();
+        let pause = EditBotParams {
+            paused: Some(true),
+            ..EditBotParams::default()
+        };
+        orch.edit_bot("nubi", pause).unwrap();
+
+        let level = ThinkingLevel::Auto;
+        let mut app = tui::TuiApp::new("jeo", true, ExecutionMode::Auto, level, "default");
+        app.available_bots = bots_to_talk_to(&orch);
+        let ctrl_b = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('b'),
+            crossterm::event::KeyModifiers::CONTROL,
+        );
+        for (active, next) in [("jeo", "tok"), ("tok", "jeo"), ("nubi", "jeo")] {
+            app.active_bot = active.into();
+            let next = tui::TuiAction::SwitchBot(Some(next.into()));
+            assert_eq!(app.handle_key(ctrl_b), [next], "{active}");
+        }
+
+        // Changed in another window: @tok is gone, and @nubi is back.
+        orch.remove_bot("tok").unwrap();
+        let resume = EditBotParams {
+            paused: Some(false),
+            ..EditBotParams::default()
+        };
+        orch.edit_bot("nubi", resume).unwrap();
+        app.active_bot = "jeo".into();
+        let mut tried = Vec::new();
+        for _ in 0..3 {
+            let [tui::TuiAction::SwitchBot(Some(next))] = &app.handle_key(ctrl_b)[..] else {
+                panic!("Ctrl+B goes to another bot");
+            };
+            let found = bot_to_switch_to(&orch, &mut app, next);
+            tried.push((next.clone(), found.is_ok()));
+            if let Ok(bot) = found {
+                app.active_bot = bot.slug;
+            }
+        }
+        let expect = [("tok", false), ("nubi", true), ("jeo", true)];
+        assert_eq!(tried, expect.map(|(slug, ok)| (slug.to_string(), ok)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn pass5_m3_tui_account_switch_does_not_leak_globally_to_other_agents() {
         let dir = std::env::temp_dir().join(format!(
-            "jeo-bot-m3-tui-{}-{}",
-            std::process::id(),
-            jeo_bot_store::now_ms()
+            "jeo-bot-m3-tui-{}",
+            jeo_bot_store::random_hex(6).unwrap()
         ));
         let ws = dir.join("ws");
         let bin_dir = dir.join("bins");

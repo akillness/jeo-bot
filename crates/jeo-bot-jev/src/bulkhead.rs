@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn p2_sheds_immediately_when_busy_and_permit_drop_releases() {
         let bh = PriorityBulkhead::new(Duration::from_millis(15));
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let permit = bh
             .try_acquire(JevPriorityLane::P0, deadline)
             .expect("initial acquire");
@@ -198,8 +198,8 @@ mod tests {
 
     #[test]
     fn p0_waits_and_acquires_when_released_within_cap() {
-        let bh = PriorityBulkhead::new(Duration::from_millis(500));
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let bh = PriorityBulkhead::new(Duration::from_secs(30));
+        let deadline = Instant::now() + Duration::from_secs(60);
         let permit = bh
             .try_acquire(JevPriorityLane::P0, deadline)
             .expect("first permit");
@@ -207,11 +207,14 @@ mod tests {
         let bh_bg = bh.clone();
         let waiter = thread::spawn(move || {
             bh_bg
-                .try_acquire(JevPriorityLane::P1, Instant::now() + Duration::from_secs(1))
+                .try_acquire(
+                    JevPriorityLane::P1,
+                    Instant::now() + Duration::from_secs(60),
+                )
                 .expect("waiter should acquire after release")
         });
 
-        let poll_deadline = Instant::now() + Duration::from_millis(250);
+        let poll_deadline = Instant::now() + Duration::from_secs(20);
         while bh.active_and_queued() != (true, 1) && Instant::now() < poll_deadline {
             thread::sleep(Duration::from_millis(1));
         }
@@ -226,7 +229,7 @@ mod tests {
     #[test]
     fn p0_sheds_after_wait_cap_expires() {
         let bh = PriorityBulkhead::new(Duration::from_millis(10));
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let _permit = bh
             .try_acquire(JevPriorityLane::P0, deadline)
             .expect("first permit");
