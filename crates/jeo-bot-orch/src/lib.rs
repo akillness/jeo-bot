@@ -20,7 +20,9 @@ use jeo_bot_policy::{
 use jeo_bot_store::{
     random_hex, write_private_file, BotHome, StateDb, StoreError, CHANNEL_EVENTS_MAX_PER_CHANNEL,
 };
-use jeo_bot_types::{ChannelConfig, ChannelKind, OrchBackendKind, RequestOrigin};
+use jeo_bot_types::{
+    sanitize_agent_text, ChannelConfig, ChannelKind, OrchBackendKind, RequestOrigin,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -561,7 +563,8 @@ impl RuntimeIngressConfig {
 }
 
 fn format_sanitized_failure_notice(bot_slug: &str, err: &str) -> String {
-    let redacted = redact_secrets(err).text;
+    // Everybody in the channel reads this, so it names no account and no folder of this computer.
+    let redacted = sanitize_agent_text(&redact_secrets(err).text);
     let short: String = redacted.trim().chars().take(180).collect();
     format!("Unable to complete request for '{bot_slug}': {short}")
 }
@@ -1794,7 +1797,7 @@ fn handle_connection(
                             "needs_confirm": true,
                             "provider": resp.provider,
                             "model": resp.model,
-                            "text": jeo_bot_types::sanitize_agent_text(&resp.text),
+                            "text": sanitize_agent_text(&resp.text),
                             "dry_run": resp.dry_run,
                             "thinking_note": resp.thinking_note,
                         }),
@@ -2185,6 +2188,21 @@ fn resolve_has_provider_env(runtime: &RuntimeIngressConfig) -> bool {
     jeo_bot_bots::has_any_provider_env()
 }
 
+/// Anybody can call a webhook, and the error names folders of this computer. So the reason goes to
+/// the log.
+fn respond_webhook_store_error(stream: &TcpStream, err: &StoreError) -> Result<(), std::io::Error> {
+    let reason = redact_secrets(&err.to_string()).text;
+    eprintln!("a webhook could not use the state of JeoBts: {reason}");
+    write_http_json_and_close(
+        stream,
+        500,
+        "Internal Server Error",
+        &json!({ "error": "store_error" }),
+        None,
+        false,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_slack_events(
     home: &BotHome,
@@ -2216,27 +2234,13 @@ fn handle_slack_events(
     let db = match home.open_db() {
         Ok(db) => db,
         Err(e) => {
-            return write_http_json_and_close(
-                stream,
-                500,
-                "Internal Server Error",
-                &json!({ "error": redact_secrets(&e.to_string()).text }),
-                None,
-                false,
-            );
+            return respond_webhook_store_error(stream, &e);
         }
     };
     let slack_channels = match db.list_channels(Some(ChannelKind::Slack)) {
         Ok(list) => list,
         Err(e) => {
-            return write_http_json_and_close(
-                stream,
-                500,
-                "Internal Server Error",
-                &json!({ "error": redact_secrets(&e.to_string()).text }),
-                None,
-                false,
-            );
+            return respond_webhook_store_error(stream, &e);
         }
     };
 
@@ -2442,14 +2446,7 @@ fn handle_slack_events(
             );
         }
         Err(e) => {
-            return write_http_json_and_close(
-                stream,
-                500,
-                "Internal Server Error",
-                &json!({ "error": redact_secrets(&e.to_string()).text }),
-                None,
-                false,
-            );
+            return respond_webhook_store_error(stream, &e);
         }
     }
 
@@ -2646,27 +2643,13 @@ fn handle_discord_interactions(
     let db = match home.open_db() {
         Ok(db) => db,
         Err(e) => {
-            return write_http_json_and_close(
-                stream,
-                500,
-                "Internal Server Error",
-                &json!({ "error": redact_secrets(&e.to_string()).text }),
-                None,
-                false,
-            );
+            return respond_webhook_store_error(stream, &e);
         }
     };
     let discord_channels = match db.list_channels(Some(ChannelKind::Discord)) {
         Ok(list) => list,
         Err(e) => {
-            return write_http_json_and_close(
-                stream,
-                500,
-                "Internal Server Error",
-                &json!({ "error": redact_secrets(&e.to_string()).text }),
-                None,
-                false,
-            );
+            return respond_webhook_store_error(stream, &e);
         }
     };
 
@@ -2851,14 +2834,7 @@ fn handle_discord_interactions(
             );
         }
         Err(e) => {
-            return write_http_json_and_close(
-                stream,
-                500,
-                "Internal Server Error",
-                &json!({ "error": redact_secrets(&e.to_string()).text }),
-                None,
-                false,
-            );
+            return respond_webhook_store_error(stream, &e);
         }
     }
 
@@ -3868,6 +3844,58 @@ mod tests {
         );
         assert!(hits[0].body.contains(r#""allowed_mentions":{"parse":[]}"#));
         assert!(hits[0].body.contains("dry-run:dbot"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn channels_and_webhook_callers_learn_no_folder_from_an_error() {
+        let notice = format_sanitized_failure_notice("tok", "cannot open /Users/mina/.codex/auth");
+        assert_eq!(
+            notice,
+            "Unable to complete request for 'tok': cannot open ~/.codex/auth"
+        );
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-orch-hook-error-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some("0123456789abcdef0123456789abcdef".into()),
+            rate_limit_per_min: 100,
+            allow_non_loopback: false,
+            enable_ui: false,
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        fs::remove_file(home.root.join("state.db")).unwrap();
+        fs::create_dir(home.root.join("state.db")).unwrap();
+        let handle = thread::spawn(move || {
+            let _ = serve_with_listener(home, listener, token, 100, Some(2));
+        });
+        for (path, headers) in [
+            (
+                "/v1/channels/slack/events",
+                [
+                    ("X-Slack-Request-Timestamp", "1"),
+                    ("X-Slack-Signature", "v0=0"),
+                ],
+            ),
+            (
+                "/v1/channels/discord/interactions",
+                [
+                    ("X-Signature-Timestamp", "1"),
+                    ("X-Signature-Ed25519", "00"),
+                ],
+            ),
+        ] {
+            let resp = send_post_with_headers(addr, path, &headers, "{}");
+            assert!(resp.starts_with("HTTP/1.1 500"), "{resp}");
+            assert!(resp.ends_with(r#"{"error":"store_error"}"#), "{resp}");
+        }
+        handle.join().unwrap();
         let _ = fs::remove_dir_all(&base);
     }
 
