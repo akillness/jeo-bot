@@ -142,7 +142,8 @@ fn a_running_task_is_cancelled_when_the_stop_time_is_over() {
         &format!(
             r#"case "$1" in
   login) echo "Logged in using ChatGPT"; exit 0 ;;
-  exec) echo $$ > '{}'; exec sleep 120 ;;
+  # It does not react to a polite request to stop either.
+  exec) trap '' TERM; echo $$ > '{}'; sleep 60 ;;
 esac
 echo "codex 1.0.0""#,
             started.display()
@@ -196,16 +197,167 @@ echo "codex 1.0.0""#,
     assert!(asked.elapsed() < Duration::from_secs(20));
     let tasks = run(&["tasks", "list", "--json"]);
     assert!(tasks.contains("cancelled"), "{tasks}");
-    // The agent does not outlive the host.
-    let pid = fs::read_to_string(&started).unwrap();
-    wait_until("agent end", || {
-        !Command::new("/bin/kill")
-            .args(["-0", pid.trim()])
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
+    assert!(!is_alive(&started), "the agent outlived the host");
+}
+
+/// Is the process alive whose PID an agent wrote to `file`?
+fn is_alive(file: &Path) -> bool {
+    let pid = fs::read_to_string(file).unwrap();
+    assert!(!pid.trim().is_empty());
+    Command::new("/bin/kill")
+        .args(["-0", pid.trim()])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// Answers in a room, in Slack and to another program are no tasks. They end with the host as
+/// well.
+#[test]
+fn answers_in_rooms_and_channels_end_with_the_host() {
+    thread::scope(|s| {
+        s.spawn(|| stop_while_answering("room", "-TERM"));
+        s.spawn(|| stop_while_answering("slack", "-INT"));
+        s.spawn(|| stop_while_answering("proxy", "-TERM"));
     });
+}
+
+fn stop_while_answering(from: &str, sig: &str) {
+    const SECRET: &str = "slack-test-secret-0123456789";
+    let host = if from == "room" { "ui" } else { "serve" };
+    let home = TempHome::new(from);
+    let started = home.0.join("agent-started");
+    // An agent without tools, as channel users need. It never answers and ignores SIGTERM.
+    script(
+        &home.0.join("bin/jeo"),
+        &format!(
+            r#"case "$1 $2" in
+  --version*) echo "jeo 1.0.0"; exit 0 ;;
+  "status --json") echo '{{"providers":[{{"name":"fake","ready":true,"authKind":"oauth"}}]}}'; exit 0 ;;
+  "provider list") exit 0 ;;
+esac
+trap '' TERM; echo $$ > '{0}.new'; mv '{0}.new' '{0}'
+sleep 60"#,
+            started.display()
+        ),
+    );
+    let jbs = || {
+        let mut cmd = home.jbs();
+        let path = format!("{}:/usr/bin:/bin", home.0.join("bin").display());
+        cmd.env("PATH", path).env("TEST_SLACK_SECRET", SECRET);
+        cmd
+    };
+    let run = |args: &[&str]| {
+        let out = jbs().args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let ws = home.0.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    run(&["init"]);
+    let bot = "create ops --provider jeo-cli --agent jeo --workspace";
+    let bot: Vec<_> = bot.split(' ').chain([ws.to_str().unwrap()]).collect();
+    run(&bot);
+    let room: serde_json::Value =
+        serde_json::from_str(&run(&["room", "create", "r", "--members", "ops", "--json"])).unwrap();
+    let room = room["id"].as_str().unwrap();
+    let channel = "channel add in --kind slack --bot ops --signing-secret-env TEST_SLACK_SECRET \
+                   --channel-id C111111 --allowed-channels C111111 --allowed-users U111111";
+    run(&channel.split_whitespace().collect::<Vec<_>>());
+
+    let port = free_port();
+    let token_file = home.bot_home().join("daemon.token");
+    let mut child = Running(
+        jbs()
+            .args([host, "--port", &port.to_string()])
+            .args((host == "ui").then_some("--token-file"))
+            .args((host == "ui").then_some(&token_file))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_until("server start", || healthy(port));
+    let token = fs::read_to_string(&token_file).unwrap();
+    let auth = format!("Authorization: Bearer {}\r\n", token.trim());
+    let request = match from {
+        "room" => {
+            let state = http(port, "GET", "/api/ui/state", &auth, "");
+            let csrf = state.split("\"csrf_token\":\"").nth(1).unwrap();
+            let csrf = csrf.split('"').next().unwrap();
+            let path = format!("/api/ui/rooms/{room}/post");
+            let headers = format!("{auth}X-Jeo-Csrf-Token: {csrf}\r\n");
+            (path, headers, r#"{"text":"@ops wait forever"}"#)
+        }
+        "slack" => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .to_string();
+            let event = r#"{"type":"event_callback","event_id":"Ev1","event":{"type":"app_mention","channel":"C111111","user":"U111111","ts":"1700000001.000100","text":"<@UBOT> wait forever"}}"#;
+            let signature = jeo_bot_policy::compute_slack_signature(SECRET, &now, event.as_bytes());
+            let headers =
+                format!("X-Slack-Request-Timestamp: {now}\r\nX-Slack-Signature: {signature}\r\n");
+            ("/v1/channels/slack/events".into(), headers, event)
+        }
+        _ => {
+            let body = r#"{"model":"bot:ops","messages":[{"role":"user","content":"wait"}]}"#;
+            ("/v1/chat/completions".into(), auth, body)
+        }
+    };
+    // Rooms and Slack are answered later; the other program waits for the answer.
+    let reply = thread::spawn(move || http(port, "POST", &request.0, &request.1, request.2));
+    wait_until("agent start", || started.exists());
+
+    let asked = Instant::now();
+    signal(&child, sig);
+    let mut status = None;
+    wait_until("server stop", || {
+        status = child.0.try_wait().unwrap();
+        status.is_some()
+    });
+    assert_eq!(status.unwrap().code(), Some(0));
+    assert!(asked.elapsed() < Duration::from_secs(16));
+    assert!(!is_alive(&started), "the agent outlived the host");
+    let reply = reply.join().unwrap();
+    if from == "proxy" {
+        assert!(reply.contains("cancel"), "{reply}");
+        return;
+    }
+    assert!(reply.starts_with("HTTP/1.1 20"), "{reply}");
+    // The host noticed the end of the answer and wrote it down before it ended itself.
+    let db = jeo_bot_store::BotHome::new(home.bot_home())
+        .open_db()
+        .unwrap();
+    let audit = db.list_audit_events(20).unwrap();
+    let action = if from == "room" {
+        "post_failed"
+    } else {
+        "ingress_error"
+    };
+    let event = audit.iter().find(|e| e.action == action).unwrap();
+    assert!(
+        event.detail.to_string().contains("cancel"),
+        "{}",
+        event.detail
+    );
+}
+
+fn http(port: u16, method: &str, path: &str, headers: &str, body: &str) -> String {
+    let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{headers}\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut reply = String::new();
+    let _ = s.read_to_string(&mut reply);
+    reply
 }
 
 #[test]

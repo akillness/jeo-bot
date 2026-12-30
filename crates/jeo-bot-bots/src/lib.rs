@@ -13,7 +13,10 @@ pub mod providers;
 pub use providers::*;
 mod room_run;
 pub use room_run::RoomHandoffFailure;
-use room_run::{HandoffError, RoomRunGuard};
+use room_run::{
+    close_failed_handoff, room_turn_error, room_turn_origin, HandoffError, HandoffWatch,
+    RoomRunGuard,
+};
 pub mod router;
 pub use router::*;
 mod slack_threads;
@@ -251,12 +254,12 @@ pub struct AskOptions {
 }
 
 impl AskOptions {
-    /// Cancel token and deadline for one answer that starts now.
-    fn run_control(&self) -> RunControl {
+    /// Cancel token and deadline for one answer that starts now. `stop` is the host's token.
+    fn run_control(&self, stop: &CancelToken) -> RunControl {
         let deadline = self.ask_timeout_secs.map(|secs| {
             Instant::now() + Duration::from_secs(secs.clamp(1, jeo_bot_ai::MAX_CLI_TIMEOUT_SECS))
         });
-        RunControl::new(self.cancel.clone(), deadline)
+        RunControl::new(self.cancel.or(stop), deadline)
     }
 
     /// Timeout of a single provider call.
@@ -359,6 +362,7 @@ pub struct BotOrchestrator {
     pub home: BotHome,
     ai: AiRouter,
     binary_overrides: jeo_bot_ai::AgentBinaryOverrides,
+    stop: CancelToken,
 }
 
 pub(crate) fn validate_bot_role_provider_compat(
@@ -385,7 +389,15 @@ impl BotOrchestrator {
             home,
             ai,
             binary_overrides: jeo_bot_ai::AgentBinaryOverrides::default(),
+            stop: CancelToken::new(),
         }
+    }
+
+    /// Stop every answer of this orchestrator together with `stop`, besides the token in the
+    /// options of each call. A host that shuts down uses it for work that is not a task.
+    pub fn with_stop(mut self, stop: CancelToken) -> Self {
+        self.stop = stop;
+        self
     }
 
     pub fn with_binary_overrides(mut self, bins: jeo_bot_ai::AgentBinaryOverrides) -> Self {
@@ -1027,7 +1039,7 @@ impl BotOrchestrator {
         opts: &AskOptions,
     ) -> Result<ChatResponse, BotsError> {
         let _turn_guard = self.enter_interactive_turn_guard();
-        let control = opts.run_control();
+        let control = opts.run_control(&self.stop);
         let bot = self.home.load_bot(slug)?;
         if bot.paused {
             return Err(BotsError::BotPaused(slug.to_string()));
@@ -1868,6 +1880,11 @@ impl BotOrchestrator {
             LoopGuard::new(room.max_turns.max(1).saturating_mul(2), DEFAULT_MAX_REPEATS);
 
         loop {
+            let turn = opts.cancel.or(&self.stop);
+            if turn.is_cancelled() {
+                // The caller or the host gave up. `run` closes what is still open.
+                return Err(AiError::Cancelled { provider: "room" }.into());
+            }
             run.keep_alive();
             let Some(handoff) = db.claim_next_handoff(room_id, root_human_seq)? else {
                 break;
@@ -1897,6 +1914,7 @@ impl BotOrchestrator {
                 update_handoff_list(&mut all_handoffs, failed);
                 continue;
             }
+            let watch = HandoffWatch::start(&self.home, &handoff.id, turn.clone());
             let lease_key = format!("room-bot:{}:{}", room_id, handoff.to_bot);
             let mut acquired = false;
             let mut busy_reason = "bot_busy_lease_held".to_string();
@@ -1913,6 +1931,7 @@ impl BotOrchestrator {
                         // in the same process (e.g. `jbs serve`) wait with jittered backoff.
                         if db.is_lease_held_by_current_thread_for_db(&lease_key)
                             || std::time::Instant::now() >= lease_deadline
+                            || turn.is_cancelled()
                         {
                             break;
                         }
@@ -1934,13 +1953,14 @@ impl BotOrchestrator {
                 }
             }
             if !acquired {
-                db.fail_handoff(&handoff.id, &busy_reason)?;
+                let closed = close_failed_handoff(
+                    &db,
+                    handoff,
+                    HandoffError::temporary(busy_reason),
+                    &mut failures,
+                )?;
                 handoff_guard.disarm();
-                failures.push(RoomHandoffFailure::temporary(&handoff, &busy_reason));
-                let mut failed = handoff;
-                failed.status = HandoffStatus::DeadMail;
-                failed.error = Some(busy_reason);
-                update_handoff_list(&mut all_handoffs, failed);
+                update_handoff_list(&mut all_handoffs, closed);
                 continue;
             }
             let _lease = LeaseGuard::new(&db, lease_key);
@@ -1950,6 +1970,7 @@ impl BotOrchestrator {
                 Err(e) => Err(BotsError::from(e).into()),
                 Ok(bot) if bot.paused => Err(BotsError::BotPaused(bot.slug).into()),
                 Ok(bot) => {
+                    let origin = room_turn_origin(&db, room_id, opts.origin)?;
                     let history = db.recent_room_messages(room_id, 64).unwrap_or_default();
                     let total_messages = db.count_room_messages(room_id).ok();
                     let trigger_text = db
@@ -2060,14 +2081,17 @@ impl BotOrchestrator {
                                                     max_tokens: None,
                                                     temperature: None,
                                                     router_profile: opts.router_profile,
-                                                    origin: opts.origin,
+                                                    origin,
                                                     access_mode: Some(bot.access_mode),
                                                     progress_tx: opts.progress_tx.clone(),
-                                                    control: opts.run_control(),
+                                                    control: RunControl {
+                                                        cancel: turn.clone(),
+                                                        ..opts.run_control(&self.stop)
+                                                    },
                                                 };
                                                 self.complete_chat(&req)
                                                     .map(|r| (r.text, r.router_trace))
-                                                    .map_err(HandoffError::from)
+                                                    .map_err(|e| room_turn_error(e, opts.origin))
                                             }
                                         }
                                     }
@@ -2077,20 +2101,12 @@ impl BotOrchestrator {
                     }
                 }
             };
+            drop(watch);
             match outcome {
                 Err(err) => {
-                    let err_msg = err.message;
-                    db.fail_handoff(&handoff.id, &err_msg)?;
+                    let closed = close_failed_handoff(&db, handoff, err, &mut failures)?;
                     handoff_guard.disarm();
-                    failures.push(RoomHandoffFailure {
-                        to_bot: handoff.to_bot.clone(),
-                        message: err_msg.clone(),
-                        permanent: err.permanent,
-                    });
-                    let mut failed = handoff;
-                    failed.status = HandoffStatus::DeadMail;
-                    failed.error = Some(err_msg);
-                    update_handoff_list(&mut all_handoffs, failed);
+                    update_handoff_list(&mut all_handoffs, closed);
                 }
                 Ok((reply_text, trace_opt)) => {
                     let quiet = is_quiet_reply(&reply_text);
@@ -2151,6 +2167,13 @@ impl BotOrchestrator {
                 }
             }
             drop(_lease);
+        }
+
+        // Stop closes the handoffs that were still waiting; the caller's list has to say so.
+        for h in &mut all_handoffs {
+            if h.status == HandoffStatus::Queued {
+                h.status = db.room_handoff_status(&h.id)?.unwrap_or(h.status);
+            }
         }
 
         Ok(RoomPostOutcome {
@@ -2423,6 +2446,11 @@ impl BotOrchestrator {
                     )?;
                     run.router_trace = resp.router_trace;
                     runs.push(run);
+                }
+                Err(BotsError::Ai(AiError::Cancelled { .. })) => {
+                    // The host is stopping. The job was not done, so it stays due.
+                    db.set_pending_due_at(&rule.id, Some(&matched_due_at))?;
+                    break;
                 }
                 Err(err) => {
                     let trans = transition_after_failure(

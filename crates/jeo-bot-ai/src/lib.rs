@@ -425,13 +425,19 @@ fn resolve_prompt_tmp_dir(
     std::env::temp_dir().join("jeo-bot-tmp")
 }
 
+/// `tmp` of the JeoBts home, for private files that live as long as one agent run. In a test
+/// without an own `JEO_BOT_HOME` that is a temporary folder, not the user's home.
+pub(crate) fn prompt_tmp_dir() -> PathBuf {
+    let user_home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    resolve_prompt_tmp_dir(
+        std::env::var_os("JEO_BOT_HOME"),
+        user_home.filter(|_| !jeo_bot_store::is_test_program()),
+    )
+}
+
 impl PrivatePromptFile {
     pub(crate) fn create(content: &str) -> Result<Self, AiError> {
-        let dir = resolve_prompt_tmp_dir(
-            std::env::var_os("JEO_BOT_HOME"),
-            std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
-        );
-        Self::create_in_dir(&dir, content)
+        Self::create_in_dir(&prompt_tmp_dir(), content)
     }
 
     fn create_in_dir(dir: &Path, content: &str) -> Result<Self, AiError> {
@@ -3209,6 +3215,8 @@ pub(crate) fn run_cli_controlled(
         }
     })?;
     let child_pgid = spawned.id();
+    // Dropped after `guard`, so the count falls when the process is gone.
+    let _counted = limits.control.cancel.agent_started();
     let mut guard = ChildGuard::new(spawned);
 
     if let Some(bytes) = stdin_bytes {
@@ -3876,6 +3884,9 @@ exit 3"#,
             );
             let fallback = resolve_prompt_tmp_dir(None, None);
             assert_eq!(fallback, std::env::temp_dir().join("jeo-bot-tmp"));
+            // Tests with a fake agent never write to the home of the person who runs them.
+            let own = std::env::var_os("JEO_BOT_HOME").map(|h| PathBuf::from(h).join("tmp"));
+            assert_eq!(prompt_tmp_dir(), own.unwrap_or(fallback));
 
             fs::create_dir_all(&resolved).unwrap();
             let stale = resolved.join("prompt-999999-leftover.txt");

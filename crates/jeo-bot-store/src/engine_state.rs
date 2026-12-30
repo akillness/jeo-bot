@@ -3,7 +3,7 @@
 //! are followed. Uses `bot_leases` and `state_meta` only, so it needs no schema change.
 
 use crate::{in_proc_leases, is_pid_alive, now_iso, now_ms, table_exists, StateDb, StoreError};
-use jeo_bot_types::{RoomHandoff, RoomMessage};
+use jeo_bot_types::{HandoffStatus, RoomHandoff, RoomMessage};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -333,6 +333,35 @@ impl StateDb {
             .collect())
     }
 
+    /// State of one handoff; `None` when it is gone, together with its room.
+    pub fn room_handoff_status(
+        &self,
+        handoff_id: &str,
+    ) -> Result<Option<HandoffStatus>, StoreError> {
+        let status: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT status FROM bot_room_handoffs WHERE id = ?1",
+                params![handoff_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        status
+            .map(|s| s.parse().map_err(StoreError::InvalidArg))
+            .transpose()
+    }
+
+    /// Whether a Slack or Discord user has ever written in this room. Their messages are
+    /// stored under `slack:<user>` and `discord:<user>`.
+    pub fn room_has_channel_messages(&self, room_id: &str) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM bot_room_messages
+             WHERE room_id = ?1 AND (sender GLOB 'slack:*' OR sender GLOB 'discord:*'))",
+            params![room_id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Followed Slack threads of a channel, as the JSON the poller saved.
     pub fn slack_threads_json(&self, channel_name: &str) -> Result<Option<String>, StoreError> {
         Ok(self
@@ -374,7 +403,6 @@ fn map_room_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<RoomMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jeo_bot_types::HandoffStatus;
 
     fn room(db: &StateDb) -> String {
         let members = ["a".to_string(), "b".to_string()];

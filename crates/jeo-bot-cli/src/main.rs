@@ -76,7 +76,10 @@ fn main() {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
-    let home = BotHome::new(BotHome::resolve_default());
+    run_in(BotHome::new(BotHome::resolve_default()), args)
+}
+
+fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
     let orch = BotOrchestrator::new(home.clone());
 
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -4749,6 +4752,12 @@ fn handle_router(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `run` with a home of its own instead of the one of the person who runs the tests.
+    fn run(args: &[String]) -> Result<(), String> {
+        let name = format!("jeo-bot-cli-test-{}", std::process::id());
+        run_in(BotHome::new(std::env::temp_dir().join(name)), args)
+    }
 
     #[test]
     fn repl_history_is_per_bot_bounded_and_clearable() {

@@ -27,14 +27,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+mod care;
 mod routing;
+pub use care::RunChat;
 use routing::live_team_tasks;
-pub(crate) use routing::{create_v10_schema, TeamClaimGate};
+pub(crate) use routing::{create_v10_schema, create_v11_schema, TeamClaimGate};
 pub use routing::{LiveTeamTask, RunExchange, ITEM_NEEDS_OWNER, RECENT_ATTEMPTS_PER_WORKER};
 
 pub const DELEGATIONS_MAX_TERMINAL_RUNS: usize = 200;
 /// Longest stored copy of a run or item result.
 pub const DELEGATION_TEXT_MAX_CHARS: usize = 32_000;
+/// Follows a text that was cut to its limit.
+const CUT_MARK: &str = "\n[truncated]";
 pub const MAX_DEVICE_LABEL_CHARS: usize = 64;
 const DEVICE_TOUCH_INTERVAL_SECS: i64 = 60;
 const DEVICE_HISTORY_DAYS: i64 = 30;
@@ -573,7 +577,7 @@ impl StateDb {
 
     /// Move a run from `expected` to `next`. Returns `false` when another writer moved it
     /// first. Reaching a terminal state cancels tasks that are still live, so a finished run
-    /// never leaves work behind.
+    /// never leaves work behind. A note of `note_run_trouble` ends here.
     pub fn update_delegation_state(
         &self,
         id: &str,
@@ -593,7 +597,7 @@ impl StateDb {
                 "UPDATE delegations
                  SET state = ?3,
                      result_text = COALESCE(?4, result_text),
-                     error_text = COALESCE(?5, error_text),
+                     error_text = ?5,
                      updated_at = ?6,
                      finished_at = CASE WHEN ?7 THEN ?6 ELSE finished_at END
                  WHERE id = ?1 AND state = ?2",
@@ -1090,9 +1094,10 @@ impl StateDb {
                     i.task_id, i.created_at, MAX(i.updated_at, COALESCE(t.updated_at, '')),
                     i.final_state, t.state,
                     CASE WHEN i.final_state IS NULL THEN t.result_text ELSE i.result_text END,
-                    CASE WHEN i.final_state IS NULL THEN t.error_text ELSE i.error_text END,
+                    CASE WHEN i.final_state IS NULL
+                         THEN COALESCE(t.error_text, i.error_text) ELSE i.error_text END,
                     i.done_when_json, i.acceptance, i.ask_owner, i.owner_worker,
-                    i.cleared_attempts
+                    i.cleared_attempts, i.owner_retry
              FROM delegation_items i LEFT JOIN tasks t ON t.id = i.task_id
              WHERE i.delegation_id = ?1 ORDER BY i.ordinal",
         )?;
@@ -1150,6 +1155,7 @@ impl StateDb {
                 ask_owner,
                 owner_worker: r.get(21)?,
                 cleared_attempts: r.get(22)?,
+                owner_retry: r.get(23)?,
                 result: result.map(|s| clip(&s)),
                 error: r.get(17)?,
                 created_at: r.get(12)?,
@@ -1301,7 +1307,8 @@ fn delegation_not_found(id: &str) -> StoreError {
     StoreError::DelegationNotFound(id.chars().take(64).collect())
 }
 
-/// Reject blank or oversized input, then redact it for storage.
+/// Reject blank or oversized input, then redact it for storage. The marks of a redaction can
+/// make a text longer than the limit; then its end is cut, so that a stored text always fits.
 fn bounded_text(label: &str, raw: &str) -> Result<String, StoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1312,7 +1319,13 @@ fn bounded_text(label: &str, raw: &str) -> Result<String, StoreError> {
             "{label} must be at most {MAX_TEAM_REQUEST_CHARS} characters"
         )));
     }
-    Ok(redact_secrets(trimmed).text)
+    let text = redact_secrets(trimmed).text;
+    if text.chars().count() <= MAX_TEAM_REQUEST_CHARS {
+        return Ok(text);
+    }
+    let keep = MAX_TEAM_REQUEST_CHARS - CUT_MARK.len();
+    let end = text.char_indices().nth(keep).map_or(text.len(), |(i, _)| i);
+    Ok(format!("{}{CUT_MARK}", &text[..end]))
 }
 
 /// Redact first: clipping could otherwise cut a secret into an unrecognizable half.
@@ -1322,7 +1335,7 @@ fn stored_text(raw: &str) -> String {
 
 fn clip(text: &str) -> String {
     match text.char_indices().nth(DELEGATION_TEXT_MAX_CHARS) {
-        Some((end, _)) => format!("{}\n[truncated]", &text[..end]),
+        Some((end, _)) => format!("{}{CUT_MARK}", &text[..end]),
         None => text.to_string(),
     }
 }
@@ -1422,6 +1435,7 @@ mod tests {
         AccessMode, BotConfig, TaskExecutionOptions, TeamApproval, TeamWorker, ThinkingLevel,
     };
 
+    mod care;
     mod routing;
 
     struct TempHome {

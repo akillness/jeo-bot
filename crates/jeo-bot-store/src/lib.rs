@@ -43,7 +43,7 @@ pub const BOT_MEMORY_LINE_CAP: usize = 200;
 /// Matches the largest persona file `jbs import` accepts.
 pub const MAX_SOUL_BYTES: usize = 512 * 1024;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 pub const DEAD_LETTER_EVENTS_MAX_ROWS: usize = 500;
 pub const CHANNEL_EVENTS_MAX_PER_CHANNEL: usize = 5000;
 pub const ROUTER_AUDIT_MAX_ROWS: usize = 2000;
@@ -471,6 +471,18 @@ pub fn write_private_file(path: &Path, content: &[u8]) -> Result<(), StoreError>
     Ok(())
 }
 
+/// Is this one of cargo's test programs? They must leave the home of the person who runs them
+/// alone. `cfg(test)` exists only in the crate under test, so this goes by the place: cargo
+/// runs test programs, and nothing else, out of a `deps` folder. Always `false` in a release.
+pub fn is_test_program() -> bool {
+    static TEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(debug_assertions)
+        && *TEST.get_or_init(|| {
+            std::env::current_exe()
+                .is_ok_and(|exe| exe.parent().is_some_and(|dir| dir.ends_with("deps")))
+        })
+}
+
 #[derive(Debug, Clone)]
 pub struct BotHome {
     pub root: PathBuf,
@@ -478,19 +490,22 @@ pub struct BotHome {
 
 impl BotHome {
     pub fn resolve_default() -> PathBuf {
-        if let Ok(v) = std::env::var("JEO_BOT_HOME") {
-            if !v.trim().is_empty() {
+        Self::default_from(|key| std::env::var(key).ok())
+    }
+
+    fn default_from(var: impl Fn(&str) -> Option<String>) -> PathBuf {
+        for key in ["JEO_BOT_HOME", "JEO_BOTS_HOME"] {
+            if let Some(v) = var(key).filter(|v| !v.trim().is_empty()) {
                 return PathBuf::from(v);
             }
         }
-        if let Ok(v) = std::env::var("JEO_BOTS_HOME") {
-            if !v.trim().is_empty() {
-                return PathBuf::from(v);
-            }
-        }
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_else(|_| ".".to_string());
+        assert!(
+            !is_test_program(),
+            "this test would use the real home of the person who runs it: set JEO_BOT_HOME to a temporary folder first"
+        );
+        let home = var("HOME")
+            .or_else(|| var("USERPROFILE"))
+            .unwrap_or_else(|| ".".to_string());
         PathBuf::from(home).join(".jeo-bot")
     }
 
@@ -3180,6 +3195,17 @@ impl StateDb {
                 }
                 team::create_v10_schema(conn)?;
                 conn.execute_batch("PRAGMA user_version = 10;")?;
+                Ok(())
+            })?;
+        }
+        if version < 11 {
+            self.with_savepoint("sp_migrate_v11", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 11 {
+                    return Ok(());
+                }
+                team::create_v11_schema(conn)?;
+                conn.execute_batch("PRAGMA user_version = 11;")?;
                 Ok(())
             })?;
         }
@@ -6380,6 +6406,9 @@ impl StateDb {
         res
     }
 
+    /// Claim without a lease, for tests of the task states. It knows nothing of the limits for
+    /// team tasks, so a worker must use `claim_next_queued_task_with_lease`.
+    #[cfg(test)]
     pub fn claim_next_queued_task(&self, owner_pid: u32) -> Result<Option<TaskRecord>, StoreError> {
         let ts = now_iso();
         self.with_savepoint("sp_claim_next_task", |conn| {
@@ -8587,6 +8616,25 @@ fn map_router_health_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RouterHealth
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_cannot_use_the_real_home() {
+        assert!(is_test_program());
+        let home = |vars: &'static [(&str, &str)]| {
+            std::panic::catch_unwind(|| {
+                BotHome::default_from(|key| {
+                    let found = vars.iter().find(|(k, _)| *k == key);
+                    found.map(|(_, v)| v.to_string())
+                })
+            })
+        };
+        assert!(home(&[("HOME", "/home/me")]).is_err());
+        assert!(home(&[("USERPROFILE", "/home/me"), ("JEO_BOT_HOME", " ")]).is_err());
+        for key in ["JEO_BOT_HOME", "JEO_BOTS_HOME"] {
+            let vars: &[_] = Box::leak(Box::new([(key, "/tmp/x"), ("HOME", "/home/me")]));
+            assert_eq!(home(vars).unwrap(), PathBuf::from("/tmp/x"));
+        }
+    }
     use jeo_bot_types::AccessMode;
 
     #[test]
@@ -11640,7 +11688,7 @@ mod tests {
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 10);
+        assert_eq!(SCHEMA_VERSION, 11);
 
         let expected_indexes = [
             "idx_tasks_created",

@@ -756,6 +756,9 @@ pub struct DelegationItem {
     /// Attempts up to this number no longer count, because the owner asked to try again.
     #[serde(default)]
     pub cleared_attempts: u32,
+    /// The owner asked to try this item again, so the time limit of the run is not for it.
+    #[serde(default)]
+    pub owner_retry: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
