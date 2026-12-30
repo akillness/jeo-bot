@@ -73,6 +73,19 @@ function readJeobtsTags(excludeTags) {
   return tags;
 }
 
+function isShallowClone() {
+  try {
+    const out = execFileSync("git", ["rev-parse", "--is-shallow-repository"], {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return out.trim() === "true";
+  } catch {
+    return false;
+  }
+}
+
 const args = process.argv.slice(2);
 
 // CLI helper mode for testing monotonic rules directly:
@@ -141,7 +154,11 @@ let expectedNext = INITIAL_VERSION;
 if (parseSemver(pkg.version || "")) {
   if (!highest) {
     expectedNext = INITIAL_VERSION;
-    if (pkg.version !== INITIAL_VERSION) {
+    if (pkg.version !== INITIAL_VERSION && isShallowClone()) {
+      errors.push(
+        "This is a shallow clone without tags, so the version cannot be checked. Run `git fetch --tags --unshallow` (actions/checkout: fetch-depth: 0)",
+      );
+    } else if (pkg.version !== INITIAL_VERSION) {
       errors.push(
         `Initial ${EXPECTED_PKG_NAME} version before any jeobts tag must be "${INITIAL_VERSION}" (found "${pkg.version}")`,
       );
@@ -149,15 +166,20 @@ if (parseSemver(pkg.version || "")) {
   } else {
     const [maj, min, pat] = highest.parsed;
     expectedNext = `${maj}.${min}.${pat + 1}`;
+    const [pkgMaj, pkgMin, pkgPat] = parseSemver(pkg.version);
+    const hint =
+      pkgMaj === maj && pkgMin === min && pkgPat > pat + 1
+        ? `. The tag v${expectedNext} is missing; docs/NPM_RELEASE.md explains how to add it without starting a release`
+        : "";
     if (releaseTag !== null) {
       if (pkg.version !== expectedNext) {
         errors.push(
-          `Release version must strictly increment +0.0.1 from highest tag ${highest.tag}: expected "${expectedNext}", found "${pkg.version}"`,
+          `Release version must strictly increment +0.0.1 from highest tag ${highest.tag}: expected "${expectedNext}", found "${pkg.version}"${hint}`,
         );
       }
     } else if (pkg.version !== highest.version && pkg.version !== expectedNext) {
       errors.push(
-        `Version must equal highest tag ${highest.tag} ("${highest.version}") or strictly +0.0.1 ("${expectedNext}"), found "${pkg.version}"`,
+        `Version must equal highest tag ${highest.tag} ("${highest.version}") or strictly +0.0.1 ("${expectedNext}"), found "${pkg.version}"${hint}`,
       );
     }
   }

@@ -84,8 +84,64 @@ jobs:
       - name: E2E Bun CLI & global install test (isolated BUN_INSTALL)
         run: node --test test/bun-cli.test.mjs
 
+      - name: Launcher download and release tooling tests
+        run: npm run test:packaging
+
       - name: Dry-run npm publish
         run: npm publish --dry-run
+
+  package-linux:
+    name: package and install (linux-x64)
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04 # same base image as the release build in npm-publish.yml
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends build-essential ca-certificates curl git unzip
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust 1.87
+        uses: dtolnay/rust-toolchain@1.87.0
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: jammy-x64-release
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Build binary, .deb, .tar.gz, install script and npm tarball
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin jbs
+          mkdir -p dist
+          cp target/release/jbs dist/jbs-linux-x64
+          packaging/linux/build-packages.sh "$(node -p "require('./package.json').version")" x64 dist/jbs-linux-x64 dist
+          node scripts/write-native-manifest.mjs dist --allow-missing
+          node packaging/render-install-scripts.mjs dist
+          npm pack --pack-destination dist
+
+      - name: Install script and `bun add -g` from a local mirror
+        run: node packaging/smoke-test.mjs dist
+
+      - name: Install the .deb
+        run: |
+          set -euo pipefail
+          dpkg -i dist/jeobts-linux-x64.deb
+          jbs --version
 
   verify-macos:
     name: verify (macos-15)
@@ -149,6 +205,9 @@ jobs:
 
       - name: E2E Bun CLI & global install test (isolated BUN_INSTALL)
         run: node --test test/bun-cli.test.mjs
+
+      - name: Launcher download and release tooling tests
+        run: npm run test:packaging
 
       - name: Dry-run npm publish
         run: npm publish --dry-run

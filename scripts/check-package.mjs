@@ -3,9 +3,21 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { manifestProblems } from "./native-targets.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const binPath = path.join(root, "bin/jeobts.mjs");
+const manifestPath = path.join(root, "bin/native-manifest.json");
+
+for (const arg of process.argv.slice(2)) {
+  if (arg !== "--release") {
+    console.error(`Unknown option: ${arg}`);
+    process.exit(1);
+  }
+}
+// --release: the package must pin a native binary for every platform. `npm publish --dry-run`
+// reaches this through prepublishOnly from a plain checkout, which has no built binaries to pin.
+const release = process.argv.includes("--release") && process.env.npm_config_dry_run !== "true";
 
 // 1. Syntax-check bin/jeobts.mjs (Bun ignores --check and executes scripts)
 if (typeof process.versions?.bun === "string") {
@@ -46,6 +58,8 @@ const required = [
   "scripts/check-rattle-parity.mjs",
   "scripts/check-version.mjs",
   "scripts/bump-version.mjs",
+  "scripts/native-targets.mjs",
+  "scripts/write-native-manifest.mjs",
   "docs/ARCHITECTURE.md",
   "docs/CHANNELS.md",
   "docs/CHANNELS.ko.md",
@@ -71,6 +85,7 @@ const disallowed = [
   /^\.github\//,
   /^node_modules\//,
   /^test\//,
+  /^packaging\//,
   /(^|\/)\.env(\.|$)/,
   /\.(db|db-wal|db-shm|sqlite3?(-wal|-shm)?|pem|key|p12|pfx|tgz)$/,
   /(^|\/)(id_rsa|id_dsa|id_ecdsa|id_ed25519)/,
@@ -102,6 +117,23 @@ if (process.platform !== "win32") {
   if ((mode & 0o111) === 0) {
     errors.push("bin/jeobts.mjs must remain executable (chmod +x)");
   }
+}
+if (fs.existsSync(manifestPath)) {
+  // A leftover manifest from another version would ship too, so it is checked in every mode.
+  if (!packed.has("bin/native-manifest.json")) {
+    errors.push("bin/native-manifest.json exists but would not ship in the tarball");
+  }
+  try {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    errors.push(...manifestProblems(manifest, pkg.version));
+  } catch (err) {
+    errors.push(`bin/native-manifest.json is not valid JSON: ${err.message}`);
+  }
+} else if (release) {
+  errors.push(
+    "bin/native-manifest.json is missing, so `jbs` could not download its native binary. " +
+      "Publish the jeobts-<version>.tgz from the GitHub release instead of this checkout (docs/NPM_RELEASE.md).",
+  );
 }
 for (const req of required) {
   if (!packed.has(req)) errors.push(`missing required file in tarball: ${req}`);

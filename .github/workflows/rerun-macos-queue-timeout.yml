@@ -7,6 +7,7 @@ on:
 
 permissions:
   actions: write
+  checks: read
 
 jobs:
   retry-if-unacquired:
@@ -39,14 +40,24 @@ jobs:
           const data = JSON.parse(raw);
           const jobs = Array.isArray(data.jobs) ? data.jobs : [];
 
+          // A job that somebody cancelled while it was waiting has no steps either. Only this message
+          // from GitHub says that no runner came.
+          const neverAcquired = (job) => {
+            const annotations = execFileSync(
+              "gh",
+              ["api", `repos/${repo}/check-runs/${job.id}/annotations`],
+              { encoding: "utf8" }
+            );
+            return JSON.parse(annotations).some((a) => /was not acquired by Runner/.test(a.message));
+          };
           const unacquired = jobs.filter(
-            (j) => j.conclusion === "cancelled" && (j.steps || []).length === 0
+            (j) => j.conclusion === "cancelled" && (j.steps || []).length === 0 && neverAcquired(j)
           );
           const realFailures = jobs.filter(
             (j) =>
               j.conclusion === "failure" ||
               j.conclusion === "timed_out" ||
-              (j.conclusion === "cancelled" && (j.steps || []).length > 0)
+              (j.conclusion === "cancelled" && !unacquired.includes(j))
           );
 
           if (unacquired.length === 0 || realFailures.length > 0) {

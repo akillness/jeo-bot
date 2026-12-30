@@ -1,223 +1,105 @@
+# Releases JeoBts. Push a tag vX.Y.Z to start it; docs/NPM_RELEASE.md explains the flow.
+# rerun-macos-queue-timeout.yml refers to this workflow by its name.
+#
+# A dry run executes the code of any ref. So every job and step that can write to the repository or
+# sees a secret is skipped then, and nothing here uses a cache that such code could fill for a release.
 name: Publish npm package
 
 on:
+  push:
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
-      dry_run:
-        description: "Run npm publish --dry-run instead of publishing"
-        type: boolean
-        default: false
       ref:
-        description: "Git ref (sha, branch, or tag) to publish"
+        description: "Release tag to run again, for example v0.0.4. A dry run also accepts a branch or commit"
         type: string
         required: true
-  release:
-    types: [published]
+      dry_run:
+        description: "Build and test everything, but do not touch the GitHub release or npm"
+        type: boolean
+        default: false
 
 concurrency:
-  group: npm-publish-${{ github.ref }}
+  group: npm-publish-${{ inputs.ref || github.ref_name }}
   cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  build-macos-binaries:
-    name: Build macOS binaries (darwin-arm64, darwin-x64)
-    runs-on: macos-15
-    timeout-minutes: 35
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          ref: "${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}"
-
-      - name: Setup Rust 1.87
-        uses: dtolnay/rust-toolchain@1.87.0
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: macos-release
-
-      - name: Build darwin-arm64 and darwin-x64 release binaries
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          cargo build --release --locked --bin jbs --target aarch64-apple-darwin
-          cp target/aarch64-apple-darwin/release/jbs dist/jbs-darwin-arm64
-          cargo build --release --locked --bin jbs --target x86_64-apple-darwin
-          cp target/x86_64-apple-darwin/release/jbs dist/jbs-darwin-x64
-
-      - name: Upload darwin-arm64 binary artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: jbs-darwin-arm64
-          path: dist/jbs-darwin-arm64
-          if-no-files-found: error
-
-      - name: Upload darwin-x64 binary artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: jbs-darwin-x64
-          path: dist/jbs-darwin-x64
-          if-no-files-found: error
-
-  build-binaries:
-    name: Build binary (${{ matrix.target_name }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            target_name: linux-x64
-            ext: ""
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            target_name: win32-x64
-            ext: ".exe"
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          ref: "${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}"
-
-      - name: Setup Rust 1.87
-        uses: dtolnay/rust-toolchain@1.87.0
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target_name }}-release
-
-      - name: Build release binary
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --release --locked --bin jbs --target "${{ matrix.target }}"
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/jbs${{ matrix.ext }}" "dist/jbs-${{ matrix.target_name }}${{ matrix.ext }}"
-
-      - name: Upload binary artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: jbs-${{ matrix.target_name }}
-          path: dist/jbs-${{ matrix.target_name }}${{ matrix.ext }}
-          if-no-files-found: error
-
-  attach-release-binaries:
-    name: Attach release binaries to GitHub Release
-    needs: [build-macos-binaries, build-binaries]
-    if: ${{ github.event_name == 'release' }}
+  plan:
+    name: Check version and tag
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: write
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      release: ${{ steps.plan.outputs.release }}
     steps:
-      - name: Checkout
+      - name: Checkout with all tags
         uses: actions/checkout@v7
         with:
-          ref: "${{ github.sha }}"
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Setup Node 22
-        uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-
-      - name: Verify release tag and monotonic +0.0.1 version parity
+      - name: Check version and tag
+        id: plan
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: node scripts/check-version.mjs --release-tag "$RELEASE_TAG"
-
-      - name: Download release binaries
-        uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Verify all 4 binary artifacts exist and are non-empty
+          REF: ${{ inputs.ref || github.ref_name }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
         run: |
           set -euo pipefail
-          for f in \
-            dist/jbs-darwin-arm64 \
-            dist/jbs-darwin-x64 \
-            dist/jbs-linux-x64 \
-            dist/jbs-win32-x64.exe; do
-            if [ ! -s "$f" ]; then
-              echo "::error::Missing or empty release binary artifact: ${f}"
+          version=$(node -p "require('./package.json').version")
+          tag="v$version"
+          if [ "$DRY_RUN" = true ]; then
+            node scripts/check-version.mjs
+          else
+            node scripts/check-version.mjs --release-tag "${REF#refs/tags/}"
+            if [ "$(git rev-parse HEAD)" != "$(git rev-parse --verify "refs/tags/$tag^{commit}")" ]; then
+              echo "::error::Push the tag $tag first; a release always runs from its tag"
               exit 1
             fi
-          done
-          ls -lh dist/jbs-*
+          fi
+          {
+            echo "sha=$(git rev-parse HEAD)"
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "release=$([ "$DRY_RUN" = true ] && echo false || echo true)"
+          } | tee -a "$GITHUB_OUTPUT"
 
-      - name: Add jeobts and legacy asset names used by older launchers
-        run: |
-          set -euo pipefail
-          for f in dist/jbs-*; do
-            cp "$f" "dist/jeobts-${f#dist/jbs-}"
-            cp "$f" "dist/jeo-bot-${f#dist/jbs-}"
-          done
-
-      - name: Attach binaries to GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$RELEASE_TAG" dist/jbs-* dist/jeobts-* dist/jeo-bot-* --clobber
-
-  publish:
-    name: Publish to npm (OIDC Trusted Publishing or NPM_TOKEN)
-    needs: [build-macos-binaries, build-binaries, attach-release-binaries]
-    if: ${{ always() && needs.build-macos-binaries.result == 'success' && needs.build-binaries.result == 'success' && (github.event_name != 'release' || needs.attach-release-binaries.result == 'success') }}
+  verify:
+    name: Verify (fmt, clippy, tests, parity, package)
+    needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    permissions:
-      contents: read
-      id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: "${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}"
-          fetch-depth: 0
+          ref: ${{ needs.plan.outputs.sha }}
+          fetch-depth: 0 # test/bun-cli.test.mjs runs check-version.mjs, which reads the tags
+          persist-credentials: false
 
       - name: Setup Rust 1.87
-        uses: dtolnay/rust-toolchain@1.87.0
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
+          toolchain: "1.87.0"
           components: rustfmt, clippy
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: publish-verify
 
       - name: Setup Node 22
         uses: actions/setup-node@v7
         with:
           node-version: "22"
-          registry-url: "https://registry.npmjs.org"
 
-      - name: Verify release tag and monotonic +0.0.1 version parity
-        if: ${{ github.event_name == 'release' }}
-        env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: node scripts/check-version.mjs --release-tag "$RELEASE_TAG"
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+          no-cache: true
 
-      - name: Verify monotonic +0.0.1 version parity (dispatch)
-        if: ${{ github.event_name != 'release' }}
-        run: node scripts/check-version.mjs
-
-      - name: Upgrade npm to latest
-        run: npm install -g npm@latest && npm --version
-
-      - name: Verify package, parity, and tests
+      - name: Verify
         env:
           CLAUDE_CONFIG_DIR: /tmp/nonexistent-claude-dir
           CODEX_HOME: /tmp/nonexistent-codex-dir
@@ -229,54 +111,475 @@ jobs:
           cargo build --release --locked --bin jbs
           node scripts/check-rattle-parity.mjs
           node scripts/check-package.mjs
-          node --test test/npm-cli.test.mjs
+          npm test
 
-      - name: Verify publish auth prerequisites
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+  build-macos:
+    name: Build macOS (arm64, x64, .pkg)
+    needs: plan
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      # Signing needs all of these secrets. Without them, and in a dry run, the installer is unsigned.
+      SIGN: ${{ needs.plan.outputs.release == 'true' && secrets.MACOS_CERTIFICATES_P12 != '' && secrets.MACOS_CERTIFICATES_PASSWORD != '' && secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_PASSWORD != '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Setup Rust 1.87
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: "1.87.0"
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build binaries
         run: |
           set -euo pipefail
-          if [ -z "${NPM_TOKEN:-}" ] && [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
-            echo "::error title=Publish auth unavailable::Set NPM_TOKEN secret or enable OIDC Trusted Publishing (permissions.id-token: write)."
-            exit 1
-          fi
+          mkdir -p dist
+          cargo build --release --locked --bin jbs --target aarch64-apple-darwin
+          cp target/aarch64-apple-darwin/release/jbs dist/jbs-darwin-arm64
+          cargo build --release --locked --bin jbs --target x86_64-apple-darwin
+          cp target/x86_64-apple-darwin/release/jbs dist/jbs-darwin-x64
+          dist/jbs-darwin-arm64 --version
 
-      - name: Check if already published
-        id: check_published
-        run: |
-          PKG_NAME=$(node -p "require('./package.json').name")
-          PKG_VERSION=$(node -p "require('./package.json').version")
-          if npm view "${PKG_NAME}@${PKG_VERSION}" version --registry https://registry.npmjs.org/ >/dev/null 2>&1; then
-            echo "already_published=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "already_published=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Dry-run publish
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && steps.check_published.outputs.already_published != 'true' }}
-        run: npm publish --dry-run --access public --registry https://registry.npmjs.org/
-
-      - name: Publish to npm
-        id: publish
-        if: ${{ (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) && steps.check_published.outputs.already_published != 'true' }}
+      - name: Sign binaries
+        if: ${{ env.SIGN == 'true' }}
         env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          P12_BASE64: ${{ secrets.MACOS_CERTIFICATES_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATES_PASSWORD }}
         run: |
           set -euo pipefail
-          PKG_NAME="$(node -p "require('./package.json').name")"
-          PKG_VERSION="$(node -p "require('./package.json').version")"
-          if [ -n "${NPM_TOKEN:-}" ]; then
-            export NODE_AUTH_TOKEN="$NPM_TOKEN"
-            npm whoami --registry https://registry.npmjs.org/
-            npm publish --access public --registry https://registry.npmjs.org/
-          else
-            unset NODE_AUTH_TOKEN
-            npm publish --access public --registry https://registry.npmjs.org/ --provenance
-          fi
-          npm view "${PKG_NAME}@${PKG_VERSION}" version --registry https://registry.npmjs.org/
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password=$(uuidgen)
+          printf '%s' "$P12_BASE64" | base64 --decode >"$RUNNER_TEMP/certificates.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/certificates.p12" -k "$keychain" -P "$P12_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/productbuild
+          rm "$RUNNER_TEMP/certificates.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          identity() { security find-identity -v "$keychain" | sed -n "s/.*\"\($1: .*\)\"/\1/p" | head -n 1; }
+          codesign --force --options runtime --timestamp --sign "$(identity 'Developer ID Application')" \
+            dist/jbs-darwin-arm64 dist/jbs-darwin-x64
+          echo "INSTALLER_IDENTITY=$(identity 'Developer ID Installer')" >>"$GITHUB_ENV"
 
-      - name: Explain npm permission failures
-        if: ${{ failure() && steps.publish.outcome == 'failure' }}
+      - name: Build installer
         run: |
-          echo "::error title=npm publish was rejected::Repository akillness/jeo-bot has GitHub immutable OIDC subjects enabled (use_immutable_subject: true, upstream npm/cli#9969), so keyless OIDC publish currently returns E404. Set a Granular Access Token (Read & Write for packages, bypass 2FA) as GitHub Actions secret NPM_TOKEN via: gh secret set NPM_TOKEN -R akillness/jeo-bot. For initial package jeobts creation, also verify package scope/name permissions on npmjs.com."
-          exit 1
+          packaging/macos/build-pkg.sh "${{ needs.plan.outputs.version }}" \
+            dist/jbs-darwin-arm64 dist/jbs-darwin-x64 dist/jeobts-macos.pkg
+
+      - name: Notarize installer
+        if: ${{ env.SIGN == 'true' }}
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          xcrun notarytool submit dist/jeobts-macos.pkg --wait \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"
+          xcrun stapler staple dist/jeobts-macos.pkg
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-macos
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  build-linux:
+    name: Build Linux (${{ matrix.arch }}, .deb, .tar.gz)
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    # The oldest supported glibc (2.35) comes from this image, not from the runner. GitHub retires
+    # the ubuntu-22.04 runners on 2027-04-17 and fails jobs on them on some days before that.
+    container: ubuntu:22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends build-essential ca-certificates curl git
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Setup Rust 1.87
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: "1.87.0"
+
+      - name: Build binary and packages
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin jbs
+          mkdir -p dist
+          cp target/release/jbs "dist/jbs-linux-${{ matrix.arch }}"
+          "dist/jbs-linux-${{ matrix.arch }}" --version
+          packaging/linux/build-packages.sh "${{ needs.plan.outputs.version }}" "${{ matrix.arch }}" \
+            "dist/jbs-linux-${{ matrix.arch }}" dist
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-linux-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  build-windows:
+    name: Build Windows (x64, arm64, .exe installer)
+    needs: plan
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      SIGN: ${{ needs.plan.outputs.release == 'true' && secrets.WINDOWS_CERTIFICATE_PFX != '' && secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Setup Rust 1.87
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: "1.87.0"
+          targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
+
+      - name: Install missing build tools (clang for ring on arm64, Inno Setup)
+        run: |
+          set -euo pipefail
+          command -v clang || choco install llvm --version=20.1.8 -y --no-progress
+          [ -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ] || choco install innosetup --version=6.7.1 -y --no-progress
+
+      - name: Build binaries
+        run: |
+          set -euo pipefail
+          export PATH="$PATH:/c/Program Files/LLVM/bin"
+          mkdir -p dist
+          cargo build --release --locked --bin jbs --target x86_64-pc-windows-msvc
+          cp target/x86_64-pc-windows-msvc/release/jbs.exe dist/jbs-win32-x64.exe
+          cargo build --release --locked --bin jbs --target aarch64-pc-windows-msvc
+          cp target/aarch64-pc-windows-msvc/release/jbs.exe dist/jbs-win32-arm64.exe
+          dist/jbs-win32-x64.exe --version
+
+      - name: Import signing certificate
+        if: ${{ env.SIGN == 'true' }}
+        shell: pwsh
+        env:
+          PFX_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
+        run: |
+          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\signing.pfx", [Convert]::FromBase64String($env:PFX_BASE64))
+
+      - name: Sign binaries
+        if: ${{ env.SIGN == 'true' }}
+        shell: pwsh
+        env:
+          PFX_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: packaging/windows/sign.ps1 dist/jbs-win32-x64.exe dist/jbs-win32-arm64.exe
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp `
+            "/DAppVersion=${{ needs.plan.outputs.version }}" "/DBinDir=$PWD\dist" packaging\windows\jeobts.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Sign installer
+        if: ${{ env.SIGN == 'true' }}
+        shell: pwsh
+        env:
+          PFX_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: packaging/windows/sign.ps1 dist/jeobts-windows-setup.exe
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-windows
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  earlier:
+    name: Fetch the assets of an earlier run
+    needs: plan
+    if: ${{ needs.plan.outputs.release == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # without it, GitHub does not show draft releases
+    outputs:
+      complete: ${{ steps.fetch.outputs.complete }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Fetch assets
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ needs.plan.outputs.sha }}
+        run: packaging/release-assets.sh fetch "${{ needs.plan.outputs.tag }}" earlier
+
+      - name: Hand the assets to the next job
+        uses: actions/upload-artifact@v7
+        with:
+          name: earlier-assets
+          path: earlier/
+          if-no-files-found: error
+          overwrite: true
+
+  assemble:
+    name: Assemble assets
+    needs: [plan, earlier, verify, build-macos, build-linux, build-windows]
+    # A dry run skips "earlier", and by default that would skip this job too.
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      sums_sha256: ${{ steps.assemble.outputs.sums_sha256 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Download builds
+        if: ${{ needs.earlier.outputs.complete != 'true' }}
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: build-*
+          merge-multiple: true
+
+      - name: Download the assets of an earlier run
+        if: ${{ needs.plan.outputs.release == 'true' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: earlier-assets
+          path: earlier
+
+      - name: Create manifest, install scripts, npm tarball and SHA256SUMS
+        id: assemble
+        env:
+          COMMIT: ${{ needs.plan.outputs.sha }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          COMPLETE: ${{ needs.earlier.outputs.complete }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ -d earlier ]; then cp earlier/* dist/; fi
+          if [ "$COMPLETE" != true ]; then
+            echo "$COMMIT" >dist/commit.txt
+            node scripts/write-native-manifest.mjs dist
+            node packaging/render-install-scripts.mjs dist
+            # The launcher of the old npm package jeo-bot tells people to download these names.
+            for name in darwin-arm64 darwin-x64 linux-x64 win32-x64.exe; do
+              cp "dist/jbs-$name" "dist/jeo-bot-$name"
+            done
+            node scripts/check-package.mjs --release
+            [ -f "dist/jeobts-$VERSION.tgz" ] || npm pack --pack-destination dist
+            node scripts/write-native-manifest.mjs dist --sums-only
+          fi
+          # Every later job checks its files against this hash.
+          echo "sums_sha256=$(sha256sum dist/SHA256SUMS | cut -d ' ' -f 1)" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Hand the assets to the next jobs
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  draft:
+    name: Upload the assets to a draft release
+    needs: [plan, assemble]
+    if: ${{ needs.plan.outputs.release == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the draft release and upload assets
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Download assets
+        uses: actions/download-artifact@v8
+        with:
+          name: release-assets
+          path: dist
+
+      - name: Upload to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ needs.plan.outputs.sha }}
+        run: packaging/release-assets.sh upload "${{ needs.plan.outputs.tag }}" dist
+
+  smoke-test:
+    name: Smoke test (${{ matrix.os }})
+    needs: [plan, assemble, draft]
+    # A dry run skips "draft", and by default that would skip this job too.
+    if: ${{ !cancelled() && needs.assemble.result == 'success' && (needs.draft.result == 'success' || needs.plan.outputs.release == 'false') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-latest, windows-11-arm]
+    env:
+      EXPECTED: JeoBts v${{ needs.plan.outputs.version }}
+      SUMS_SHA256: ${{ needs.assemble.outputs.sums_sha256 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+          no-cache: true
+
+      - name: Download assets
+        uses: actions/download-artifact@v8
+        with:
+          name: release-assets
+          path: dist
+
+      - name: Install script and `bun add -g` from a local mirror
+        run: node packaging/smoke-test.mjs dist
+
+      - name: Install the .deb and the .tar.gz
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          set -euo pipefail
+          arch=${RUNNER_ARCH,,}
+          sudo apt-get install -y "./dist/jeobts-linux-$arch.deb"
+          test "$(/usr/bin/jeobts --version)" = "$EXPECTED"
+          tar -xzf "dist/jeobts-linux-$arch.tar.gz" -C "$RUNNER_TEMP" --strip-components=1
+          test "$("$RUNNER_TEMP/jbs" --version)" = "$EXPECTED"
+
+      - name: Install the .pkg
+        if: ${{ runner.os == 'macOS' }}
+        run: |
+          set -euo pipefail
+          sudo installer -pkg dist/jeobts-macos.pkg -target /
+          test "$(/usr/local/bin/jeobts --version)" = "$EXPECTED"
+          test "$(arch -x86_64 /usr/local/bin/jbs --version)" = "$EXPECTED" # the Intel half, with Rosetta
+          test -z "$(find /usr/local/bin -name '._j*')"
+
+      - name: Install and uninstall with the Windows installer
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "$env:LOCALAPPDATA\Programs\JeoBts"
+          function UserPath { [Environment]::GetEnvironmentVariable('Path', 'User') }
+          $before = UserPath
+          Start-Process -Wait dist\jeobts-windows-setup.exe '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          foreach ($command in 'jbs.exe', 'jb.cmd') {
+            $version = & "$dir\$command" --version
+            if ($version -ne $env:EXPECTED) { throw "$command printed '$version'" }
+          }
+          $built = "dist\jbs-win32-$($env:RUNNER_ARCH.ToLower()).exe"
+          if ((Get-FileHash "$dir\jbs.exe").Hash -ne (Get-FileHash $built).Hash) { throw "jbs.exe is not $built" }
+          if ((UserPath) -split ';' -notcontains $dir) { throw "PATH was not updated: $(UserPath)" }
+          Start-Process -Wait "$dir\unins000.exe" '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          if ("$(UserPath)".TrimEnd(';') -ne "$before".TrimEnd(';')) { throw "PATH was not restored: $(UserPath)" }
+
+  publish-release:
+    name: Publish the GitHub release
+    needs: [plan, assemble, smoke-test]
+    if: ${{ needs.plan.outputs.release == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # One version at a time, so that two runs cannot both find that theirs is the newest.
+    concurrency:
+      group: publish-release
+      cancel-in-progress: false
+    permissions:
+      contents: write # turn the draft into the latest release
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ needs.plan.outputs.sha }}
+          SUMS_SHA256: ${{ needs.assemble.outputs.sums_sha256 }}
+        run: packaging/release-assets.sh publish "${{ needs.plan.outputs.tag }}"
+
+  publish-npm:
+    name: Publish to npm (needs NPM_TOKEN)
+    needs: [plan, assemble, publish-release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Publish the released tarball
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          SUMS_SHA256: ${{ needs.assemble.outputs.sums_sha256 }}
+        run: packaging/publish-npm.sh "${{ needs.plan.outputs.version }}"
