@@ -228,11 +228,11 @@ A paired device can use your bots. It cannot change how JeoBts is set up.
 | Start the Coding Agent | Yes | Yes |
 | Start team work, approve or cancel a plan, answer questions about it | Yes | Yes |
 | Create a session or room, change a session, clear a chat | Yes | Yes |
-| Post to a Discord or Slack channel that you already set up, and fetch its new messages | Yes | Yes |
 | Delete a session or room | No | Yes |
 | Create, edit, pause or remove bots | No | Yes |
 | Change the team and its members | No | Yes |
 | Providers, API keys, accounts, router, JEV mode | No | Yes |
+| Post to a Discord or Slack channel, or fetch its new messages | No | Yes |
 | Add, change, test or start Discord and Slack channels | No | Yes |
 | Approve or restore skills, roll back the ontology | No | Yes |
 | Public address, pairing codes, background work | No | Yes |
@@ -267,7 +267,7 @@ They work with the service and with `jbs ui`, but not with `jbs ui --dry-run`, `
 
 ## Safety advice
 
-- A paired device can read all your chats, approve changes to files and post to your Discord and Slack channels. Pair only devices that are yours and that have a screen lock.
+- A paired device can read all your chats and approve changes to files. Pair only devices that are yours and that have a screen lock.
 - Prefer a private tunnel. Do not open the port in your router, and do not use `--allow-non-loopback` for this.
 - Never send the access token or `daemon.token` to anybody. Use a pairing code for a new device, and create it only when you are about to use it.
 - If another app needs models from `jbs serve`, give it the key from `jbs proxy-key`, not the access token. `jbs proxy-key rotate` replaces that key.

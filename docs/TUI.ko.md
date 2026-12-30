@@ -87,7 +87,7 @@
 
 ## 헤드리스 명령 및 Plain 폴백
 
-> **큐 실행 모델**: 헤드리스 `jbs tasks submit`은 작업을 SQLite v10(`tasks`, `task_events`; `kg.db` v1은 별도 파일로 분리 저장) 큐에 적재만 하며 즉시 실행하지 않습니다. 적재된 작업은 `jbs` / `jbs tui`(또는 `TaskExecutor`를 구동하는 다른 프로세스)가 실행 중일 때 수거·처리됩니다. `--dry-run` TUI/실행기는 `--dry-run`이 저장된 작업만 수거하며 일반(라이브) 대기 작업은 `queued` 상태로 남겨둡니다. `--bot <name>`은 존재하는 봇을 요구합니다(없는 이름은 실행기를 띄우지 않고 오류로 종료). 저장된 `--dry-run` 플래그 및 실행 옵션은 라이브 실행기가 처리할 때도 그대로 유지됩니다.
+> **큐 실행 모델**: 헤드리스 `jbs tasks submit`은 작업을 SQLite v11(`tasks`, `task_events`; `kg.db` v1은 별도 파일로 분리 저장) 큐에 적재만 하며 즉시 실행하지 않습니다. 적재된 작업은 `jbs` / `jbs tui`(또는 `TaskExecutor`를 구동하는 다른 프로세스)가 실행 중일 때 수거·처리됩니다. `--dry-run` TUI/실행기는 `--dry-run`이 저장된 작업만 수거하며 일반(라이브) 대기 작업은 `queued` 상태로 남겨둡니다. `--bot <name>`은 존재하는 봇을 요구합니다(없는 이름은 실행기를 띄우지 않고 오류로 종료). 저장된 `--dry-run` 플래그 및 실행 옵션은 라이브 실행기가 처리할 때도 그대로 유지됩니다.
 
 ```bash
 jbs --plain
@@ -99,4 +99,4 @@ jbs tasks confirm <id> <choice_1_based> [--json]
 jbs tasks cancel <id> [--reason <text>] [--json]
 ```
 
-작업 상태 및 상한(`MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6`)은 `rattle/crates/task_fsm`에 미러링되며 SQLite v10(`tasks`, `task_events`, 비밀 마스킹 적용, `jbs ui`와 SSE로 실시간 동기화)에 저장됩니다.
+작업 상태 및 상한(`MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6`)은 `rattle/crates/task_fsm`에 미러링되며 SQLite v11(`tasks`, `task_events`, 비밀 마스킹 적용, `jbs ui`와 SSE로 실시간 동기화)에 저장됩니다.

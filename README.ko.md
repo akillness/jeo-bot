@@ -441,7 +441,7 @@ JeoBts는 내 컴퓨터에서 계속 실행됩니다. 휴대폰, 태블릿, 노�
 
 코드는 한 번만 사용할 수 있고 5분 동안 유효합니다.
 
-연결한 기기에서는 모든 대화를 읽고, 작업을 시작하거나 멈추고, **파일 변경을 포함한** 작업을 승인할 수 있습니다. 이미 설정해 둔 Discord와 Slack 채널에 글을 올릴 수도 있습니다. 설정, 봇, 로그인은 바꿀 수 없고, 이미 봇에게 준 폴더만 쓸 수 있습니다. 기기는 언제든 제거할 수 있습니다.
+연결한 기기에서는 모든 대화를 읽고, 작업을 시작하거나 멈추고, **파일 변경을 포함한** 작업을 승인할 수 있습니다. Discord와 Slack에 글을 올리거나 설정, 봇, 로그인을 바꿀 수는 없고, 이미 봇에게 준 폴더만 쓸 수 있습니다. 기기는 언제든 제거할 수 있습니다.
 
 [`docs/HOSTING.ko.md`](./docs/HOSTING.ko.md)에 시스템별 순서와 문제가 생겼을 때의 해결 방법이 있습니다.
 
@@ -587,7 +587,7 @@ jbs evolve jev shadow-report
 
 ![JeoBts 아키텍처: 사용자 표면, Rust 코어 크레이트, 정책 계층, SQLite 저장소](./docs/assets/diagram-architecture.ko.svg)
 
-- **경량 11-크레이트 zero-`unsafe` Rust 2021 워크스페이스** (MSRV `1.87`): 전체 크레이트 `#![forbid(unsafe_code)]`, `tokio`/`reqwest`/`hyper`/`clap` 없는 동기 스택, SQLite WAL(`state.db` v10 + 분리된 `kg.db` v1, `busy_timeout = 10000` 선적용) 및 최외곽 `BEGIN IMMEDIATE` 쓰기 트랜잭션.
+- **경량 11-크레이트 zero-`unsafe` Rust 2021 워크스페이스** (MSRV `1.87`): 전체 크레이트 `#![forbid(unsafe_code)]`, `tokio`/`reqwest`/`hyper`/`clap` 없는 동기 스택, SQLite WAL(`state.db` v11 + 분리된 `kg.db` v1, `busy_timeout = 10000` 선적용) 및 최외곽 `BEGIN IMMEDIATE` 쓰기 트랜잭션.
 - **봇 팀**: Rust 코드가 봇을 고르고 권한을 확인하며, 모든 단계를 데이터베이스에 저장하므로 다시 시작해도 실행이 이어집니다. 계획과 봇의 답변은 신뢰하지 않는 텍스트로 다루며, 이 텍스트로는 권한을 얻을 수 없습니다. 팀 작업은 모든 실행을 합쳐 한 번에 3개까지만 실행하고, 작업 슬롯 4개 중 하나는 직접 대화를 위해 비워 둡니다.
 - **토큰 최적화 및 3계층 메모리 (`jeo-skills` 참고)**: `SKILL.toon`(`1536 B` 상한) 우선 로드, 상위 `3`개 어휘 라우팅(`6144`자) 및 일상 대화 기권(`0`개 주입), 정적→동적 프롬프트 캐시 순서(`persona → core → skills → recall → group-room`), `ask --json`의 `PromptBudgetStats` 텔레메트리.
 - **보안 특징**: `READONLY_BOT_TOOLS = ["read", "find", "search", "ls", "jeox"]` 엄격 교집합, `build_bot_child_env` 화이트리스트(메신저 토큰, `LD_*`/`DYLD_*`/`NODE_OPTIONS`, 호스트 시크릿 제거), 명시적 argv + `0600` RAII `--system-prompt-file` 기반 `claude-cli` 실행, 환경 변수 이름 전용 시크릿(`0600`/`0700`), SSRF 호스트 핀닝, 채널 사용자와 도구를 가진 에이전트의 대화 차단, 모델 경로만 여는 프록시 키, 허용 동작이 정해진 연결 기기, 상수 시간 bearer/`x-api-key` 검증 및 `Origin` + 세션별 `X-Jeo-Csrf-Token` CSRF 차단, 기본 비활성 옵트인 CUA 위험 정책(`P0 enforce` 아래 `100%` `Receipt v2`).

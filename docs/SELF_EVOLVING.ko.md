@@ -2,7 +2,7 @@
 
 > **형식 검증 정직성 고지**: `rattleCompilerExecuted: false`. `node scripts/check-rattle-parity.mjs`는 `rattle/crates/*`와 `crates/jeo-bot-policy` 간의 정적 패리티만 검사하며, 실제 `rattle`/`antt` 형식 증명은 x86-64 Linux + Bazel 환경에서만 실행 가능합니다.
 
-## 저장소 분리 (`state.db` v10 + `kg.db` v1)
+## 저장소 분리 (`state.db` v11 + `kg.db` v1)
 
 - `~/.jeo-bot/state.db` (`user_version = 10`)에는 작업과 대기열 이벤트(`tasks`, `task_events`, `options_json`)가 저장됩니다. `bot_leases.lease_epoch`, `state_meta.pending_wal_scrub`, `bot_audit_events.task_id`, `tasks.kg_episode_id`와 채팅 세션, 팀 실행, 연결한 기기 정보도 함께 저장됩니다. 이전 버전 데이터베이스는 JeoBts가 열 때 업그레이드됩니다. 팀 테이블은 [아키텍처](./ARCHITECTURE.md)에서 확인할 수 있습니다.
 - `~/.jeo-bot/kg.db` (`user_version = 1`)는 물리적으로 분리된 WAL 저장소로 `busy_timeout = 10000` → `journal_mode = WAL` → `synchronous = NORMAL`, `foreign_keys = ON`, `secure_delete = ON`, `auto_vacuum = INCREMENTAL`, `wal_autocheckpoint = 1000`, `journal_size_limit = 8388608`, `max_page_count = 65536`(256 MiB 하드 상한) 순서로 열립니다.

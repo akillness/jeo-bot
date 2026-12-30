@@ -2,7 +2,7 @@
 
 > **Formal Verification Honesty**: `rattleCompilerExecuted: false`. Static parity between `rattle/crates/*` and `crates/jeo-bot-policy` is checked by `node scripts/check-rattle-parity.mjs`, while formal `rattle`/`antt` compilation requires x86-64 Linux + Bazel.
 
-## Storage Isolation (`state.db` v10 + `kg.db` v1)
+## Storage Isolation (`state.db` v11 + `kg.db` v1)
 
 - `~/.jeo-bot/state.db` (`user_version = 10`) stores tasks and queue events (`tasks`, `task_events`, `options_json`) alongside `bot_leases.lease_epoch`, `state_meta.pending_wal_scrub`, `bot_audit_events.task_id`, `tasks.kg_episode_id`, chat sessions, team runs and paired devices. Older databases are upgraded when JeoBts opens them. See [Architecture](./ARCHITECTURE.md) for the team tables.
 - `~/.jeo-bot/kg.db` (`user_version = 1`) is physically isolated with strict pragma ordering (`busy_timeout = 10000` before `journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, `secure_delete = ON`, `auto_vacuum = INCREMENTAL`, `wal_autocheckpoint = 1000`, `journal_size_limit = 8388608`, `max_page_count = 65536` / 256 MiB hard cap).

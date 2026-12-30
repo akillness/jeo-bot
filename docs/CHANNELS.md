@@ -137,20 +137,22 @@ jbs schedule add --bot secretary --name daily-discord --every-ms 60000 \
 | You stop | What happens |
 |---|---|
 | **Stop Polling** on the channel card in the Web UI | The listener ends after its current step. The Web UI keeps running. |
-| `jbs ui` or `jbs serve` with `Ctrl+C` or `SIGTERM`, or `jbs service stop` on macOS and Linux | No new requests are accepted. Listeners and webhook answers in progress get up to 10 seconds to finish. |
+| `jbs ui` or `jbs serve` with `Ctrl+C` or `SIGTERM`, or `jbs service stop` on macOS and Linux | No new requests are accepted. Listeners and webhook answers in progress get up to 10 seconds to finish. After that their agents are stopped. |
 | `jbs channel listen` with `Ctrl+C` | It ends at once. |
 | `Ctrl+C` or `jbs service stop` on Windows, a second `Ctrl+C`, or a crash | It ends at once. |
 
 What happens to a message that was not answered in time depends on how it came in:
 
 - **Polling:** the message is not marked as done, so the next listener reads it again and answers it.
-- **Signed webhooks:** the answer is lost. Discord or Slack already got `200` and does not send the message again, and `JeoBts` remembers it as a duplicate. Ask again in the channel.
+- **Signed webhooks:** the answer is lost. Discord or Slack already got `200` and does not send the message again. Ask again in the channel.
 
 The Web UI can start the same listeners again after a restart: turn on **Listen to the same channels again after a restart** under [Devices & hosting](./HOSTING.md#schedules-and-channels-in-the-background).
 
 ## Rooms
 
 If the channel is connected to a room (`--room`), several bots can answer one message. When the bot of the channel cannot answer and others can, their answers are posted, followed by a line such as `[secretary] (could not answer this message)`. If the message is tried again, only the bots that failed are asked again.
+
+**Once a Discord or Slack user has written in a room, only agents without tools answer there**, also when you post. The bots read the messages before yours, and a stranger's text could tell an agent with tools to read your files. To ask such an agent, use a direct chat or another room.
 
 ## Inbound & Outbound Sequence
 

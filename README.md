@@ -441,7 +441,7 @@ JeoBts keeps running on your computer. Your phone, tablet or laptop opens the sa
 
 A code works once and for 5 minutes.
 
-A paired device can read all your chats, start and stop work, and confirm it, **including changes to files**. It can also post to Discord and Slack channels that you have set up. It cannot change settings, bots or logins, and it can only use folders that you have already given to a bot. You can remove a device at any time.
+A paired device can read all your chats, start and stop work, and confirm it, **including changes to files**. It cannot post to Discord or Slack or change settings, bots or logins, and it can only use folders that you have already given to a bot. You can remove a device at any time.
 
 [`docs/HOSTING.md`](./docs/HOSTING.md) has the steps for each system and explains what to do when something does not work.
 
@@ -587,7 +587,7 @@ Every command works with `jbs`, `jeobts`, or the short alias `jb`. `jbs <command
 
 ![JeoBts architecture: user surfaces, Rust core crates, policy layer, and SQLite stores](./docs/assets/diagram-architecture.svg)
 
-- **Lean 11-Crate Zero-`unsafe` Rust 2021 Workspace** (MSRV `1.87`): `#![forbid(unsafe_code)]` enforced across all 11 crates, zero heavy async stacks (no `tokio`, `reqwest`, `hyper`, or `clap`), SQLite WAL (`state.db` v10 + isolated `kg.db` v1, `busy_timeout = 10000` before `journal_mode = WAL`) with `BEGIN IMMEDIATE` outermost write transactions.
+- **Lean 11-Crate Zero-`unsafe` Rust 2021 Workspace** (MSRV `1.87`): `#![forbid(unsafe_code)]` enforced across all 11 crates, zero heavy async stacks (no `tokio`, `reqwest`, `hyper`, or `clap`), SQLite WAL (`state.db` v11 + isolated `kg.db` v1, `busy_timeout = 10000` before `journal_mode = WAL`) with `BEGIN IMMEDIATE` outermost write transactions.
 - **Bot Team**: Rust code picks the bots, checks their rights and keeps every step in the database, so a run goes on after a restart. The plan and the bots' answers are treated as untrusted text and cannot grant rights. At most 3 team tasks run at once over all runs, and one of the 4 task slots stays free for direct chat.
 - **Token Optimization & 3-Tier Memory (`jeo-skills`-Inspired)**: Tier-1 `SKILL.toon` (`1536 B` cap) preferred over `SKILL.md`, Top-`3` lexical routing (`6144` chars) with conversational abstention (`0` skills injected), static-to-dynamic prompt-cache ordering (`persona → core → skills → recall → group-room`), and `PromptBudgetStats` telemetry in `ask --json`.
 - **Security Highlights**: Strict `READONLY_BOT_TOOLS = ["read", "find", "search", "ls", "jeox"]` gate; `build_bot_child_env` allowlist stripping messaging tokens, `LD_*`/`DYLD_*`/`NODE_OPTIONS`, and host secrets; `claude-cli` invoked via explicit argv + `0600` RAII `--system-prompt-file`; env-var-only secrets (`0600`/`0700`); SSRF host pinning; people in channels never chat with an agent that has tools; a proxy key that opens only the model routes; paired devices with a fixed list of allowed actions; loopback daemon constant-time bearer/`x-api-key` auth, CSRF `Origin` + per-session `X-Jeo-Csrf-Token` checks, and rate limiting; gated opt-in CUA risk pipeline (`enabled = false` default) with `100%` `Receipt v2` coverage under `P0 enforce`.

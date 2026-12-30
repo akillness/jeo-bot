@@ -296,12 +296,12 @@ jbs edit helper --clear avatar
 | `POST /api/ui/bots` | 봇 생성(`readonly`/`worktree-write`; HTTP `full`은 `403`). |
 | `POST /api/ui/bots/<slug>/pause` · `/remove` | 봇 일시정지/재개 또는 제거(채널·세션 참조 시 `409`). |
 | `GET\|POST /api/ui/sessions` | 영속 `bot_sessions`(`direct\|room\|discord\|slack`) 목록 조회 및 생성. |
-| `POST /api/ui/sessions/<id>/update` · `/delete` · `/dispatch` | 세션 수정, 삭제, 프롬프트 디스패치(`direct` 작업, 비동기 `room` 전송, Discord/Slack `send`/`ask_and_send`/`poll_once`). |
+| `POST /api/ui/sessions/<id>/update` · `/delete` · `/dispatch` | 세션 수정, 삭제, 프롬프트 디스패치(`direct` 작업, 비동기 `room` 전송, Discord/Slack `send`/`ask_and_send`/`poll_once`). 일시 중지하거나 보관한 세션은 `409`를 반환합니다. 연결한 기기나 공개 주소에서 보낸 Discord/Slack 동작은 `403`을 반환합니다. |
 | `GET\|POST /api/ui/channels` | Discord/Slack 채널 조회(환경 변수 준비 상태·커서·감사·폴링 상태 포함) 및 추가(환경 변수 이름 전용). `problem`은 채널의 봇이 그 채널에서 답할 수 없는 이유이며, 문제가 없으면 `null`입니다. |
 | `POST /api/ui/channels/<name>/update` · `/remove` · `/test` · `/send` · `/reset-cursor` | 커서 보존 제자리 수정, 제거, 연결 테스트, 메시지 전송, 커서 초기화. |
 | `POST /api/ui/channels/<name>/listen/start` · `/listen/stop` | 취소 가능한 백그라운드 `channel_listen_with_stop` 폴링 스레드 시작/중지. |
 | `GET\|POST /api/ui/rooms` · `GET /api/ui/rooms/<id>` | 멀티봇 룸 조회·생성 및 상세(`room`, `messages`, `handoffs`). |
-| `POST /api/ui/rooms/<id>/post` · `/stop` · `/remove` | 비동기 룸별 FIFO 전송(`202`), 원자적 시퀀스 펜스 중지, 참조 보호 제거(채널 연결 시 `409`). |
+| `POST /api/ui/rooms/<id>/post` · `/stop` · `/remove` | 비동기 룸별 FIFO 전송(`202`), 중지(일하고 있는 에이전트도 함께 멈춤), 참조 보호 제거(채널 연결 시 `409`). |
 | `GET /api/ui/team` | 팀 설정, 팀원과 상태, 기본 봇, JEV 상태, 통계, 최근 실행을 조회합니다. |
 | `POST /api/ui/team/config` | 팀을 저장합니다. 그사이 다른 곳에서 저장했다면 `409`를 반환합니다. |
 | `POST /api/ui/team/templates` | 기본 봇을 만들어 팀에 넣습니다. |
@@ -357,7 +357,7 @@ jbs edit helper --clear avatar
 - **대화 ↔ 코딩 에이전트 역할 전환**: 입력기에서 **대화**(`POST /api/ui/tasks`)와 **코딩 에이전트**(`POST /api/ui/code`)를 전환하고 워크스페이스 경로와 `드라이런` 토글을 지정합니다. 드라이런은 명령 미리보기와 `Receipt v2` 해시를 인라인으로 표시하며, 쓰기 가능 실행은 정확한 `agent`, `model`, 마스킹된 워크스페이스가 표시된 `[1]`/`[2]`/`[3]` HITL 승인 카드를 SSE로 표시합니다.
 - **CLI 프롬프트 전달 방식 (stdin vs argv)**: `claude`, `codex`, `pi`, `jeo chat`은 **stdin**으로 프롬프트를 전달하며, 비대화형 stdin을 지원하지 않는 CLI는 **argv**(`agy`는 `-p=<prompt>`, `jeo launch`, `gemini -p`, `opencode run -- <prompt>`)로 전달하므로 로컬 `ps` 노출 가능성을 고려해 argv 기반 CLI 프롬프트에는 비밀값을 넣지 마세요.
 
-## `jbs tui` 및 `state.db` v10 실시간 동기화
+## `jbs tui` 및 `state.db` v11 실시간 동기화
 
 `jbs ui`와 `jbs tui`는 SQLite WAL `state.db`(`SCHEMA_VERSION = 10`; 세션, 작업, 팀 실행, 연결한 기기 포함; `kg.db` v1과 분리)를 공유하여 상태를 실시간 동기화합니다.
 
