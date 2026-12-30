@@ -33,7 +33,9 @@ The bump itself must also bring the new installation text of `README.md` and `RE
 gh workflow run npm-publish.yml --ref my-branch -f ref=my-branch
 ```
 
-This releases nothing: started by hand, the workflow makes a dry run unless you add `-f dry_run=false`. A dry run runs the code of that ref, so it gets no write access and no signing certificates, and its installers are always unsigned.
+This releases nothing: started by hand, the workflow makes a dry run unless you add `-f dry_run=false`. A dry run cannot write to the repository, and it skips every step that signs or publishes, so its installers are always unsigned.
+
+Still, read the code before you try it. A dry run executes it, and GitHub may hand the signing secrets to the macOS and Windows machines even though the signing steps are skipped.
 
 The branch must be in this repository. The workflow refuses a commit that is only in a pull request or a fork, before it runs anything from it. To try a pull request, read its code first, then push it to a branch here.
 

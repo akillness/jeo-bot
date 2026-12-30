@@ -6,11 +6,15 @@
 # request or a fork. All other jobs check out the commit id that it found. So people who can push
 # branches to this repository are trusted: their code runs, and they could change this file too.
 #
-# A dry run is for code that nobody has released yet. Every job and step that can write to the
-# repository or sees a secret is skipped then, and nothing here uses a cache that such code could fill
-# for a release. Only the input `dry_run` decides that. Outputs and variables of a job cannot, because
-# the code of the commit may have written them. Without the input it is a dry run; only after the push
-# of a tag the input is empty, which counts as false.
+# A dry run is for code that nobody has released yet. Every job that can write to the repository and
+# every step that uses a secret is skipped then, and nothing here uses a cache that such code could
+# fill for a release. Only the input `dry_run` decides that. Outputs and variables of a job cannot,
+# because the code of the commit may have written them. Without the input it is a dry run; only after
+# the push of a tag the input is empty, which counts as false.
+#
+# That is no wall for the signing secrets: the macOS and Windows builds name them, so GitHub may hand
+# them to those machines although the step that uses them is skipped. A dry run is as safe as the code
+# in it, which is one more reason why "plan" refuses commits of strangers.
 name: Publish npm package
 
 on:
