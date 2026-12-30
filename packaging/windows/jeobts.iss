@@ -24,14 +24,19 @@ OutputBaseFilename=jeobts-windows-setup
 WizardStyle=modern
 
 [Files]
-Source: "{#BinDir}\jbs-win32-arm64.exe"; DestDir: "{app}"; DestName: "jbs.exe"; Flags: ignoreversion; Check: IsArm64
-Source: "{#BinDir}\jbs-win32-x64.exe"; DestDir: "{app}"; DestName: "jbs.exe"; Flags: ignoreversion; Check: not IsArm64
+Source: "{#BinDir}\jbs-win32-arm64.exe"; DestDir: "{app}"; DestName: "jbs.exe"; Flags: ignoreversion; Check: OnArm64
+Source: "{#BinDir}\jbs-win32-x64.exe"; DestDir: "{app}"; DestName: "jbs.exe"; Flags: ignoreversion; Check: not OnArm64
 Source: "jb.cmd"; DestDir: "{app}"; Flags: ignoreversion
 Source: "jb.cmd"; DestDir: "{app}"; DestName: "jeobts.cmd"; Flags: ignoreversion
 
 [Code]
 const
   EnvironmentKey = 'Environment';
+
+function OnArm64: Boolean;
+begin
+  Result := IsArm64;
+end;
 
 function UserPath: String;
 begin
