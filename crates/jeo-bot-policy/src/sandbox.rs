@@ -146,44 +146,241 @@ pub fn resolve_canonical_for_sandbox(path: &Path) -> PathBuf {
     base
 }
 
-/// H-1: Refuses any symlinked workspace directory BEFORE canonicalizing, returning its canonical path.
-pub fn validate_non_symlink_workspace_dir(path: &Path) -> Result<PathBuf, SandboxError> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(SandboxError::InvalidPath {
-                path: path.to_string_lossy().to_string(),
-                reason: "workspace path must not be a symlink".to_string(),
-            });
-        }
-        if !meta.is_dir() {
-            return Err(SandboxError::InvalidPath {
-                path: path.to_string_lossy().to_string(),
-                reason: "workspace path must be a directory".to_string(),
-            });
-        }
-        return fs::canonicalize(path).map_err(|e| SandboxError::InvalidPath {
-            path: path.to_string_lossy().to_string(),
-            reason: format!("failed to canonicalize workspace path: {e}"),
-        });
-    }
-    Ok(resolve_canonical_for_sandbox(path))
+/// H-1 + M-1 + L-1 + L-7: Pre-validated canonical write grants for a genuine linked git worktree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ValidatedGitWorktreePaths {
+    pub dirs: Vec<PathBuf>,
+    pub literal_files: Vec<PathBuf>,
+    /// L-7: Validated `<common>/info` directories permitted ONLY for `info/refs([._-][^/]+)?`
+    /// (NEVER `info/exclude` or `info/attributes`).
+    pub info_refs_dirs: Vec<PathBuf>,
 }
 
-/// H-1 + M7 + L-10: Refuses any workspace/worktree path that is a symlink, equal to or containing
-/// `$JEO_BOT_HOME`, OR equal to or containing `$HOME` (so renaming `~/.config` or `~/.docker`
-/// cannot bypass denies).
+/// Backward-compatible alias for `ValidatedGitWorktreePaths`.
+pub type LinkedWorktreeWriteGrants = ValidatedGitWorktreePaths;
+
+/// M-1: Lexically resolves relative paths against `current_dir()` and strips trailing `/` and `.`
+/// components without calling `fs::canonicalize`.
+pub fn lexical_clean_abs_path(path: &Path) -> Result<PathBuf, SandboxError> {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
+        return Err(SandboxError::InvalidPath {
+            path: raw.to_string(),
+            reason: "workspace path is empty or contains control characters".to_string(),
+        });
+    }
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| SandboxError::InvalidPath {
+                path: raw.to_string(),
+                reason: format!("failed to resolve current directory: {e}"),
+            })?
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+            std::path::Component::RootDir => out.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if out.parent().is_some() {
+                    out.pop();
+                }
+            }
+            std::path::Component::Normal(s) => out.push(s),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push("/");
+    }
+    Ok(out)
+}
+
+fn is_macos_system_root_symlink(prefix: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(prefix.to_str(), Some("/var") | Some("/tmp") | Some("/etc"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = prefix;
+        false
+    }
+}
+
+fn check_no_user_symlinks_in_components(abs_clean: &Path) -> Result<(), SandboxError> {
+    let mut prefix = PathBuf::new();
+    for comp in abs_clean.components() {
+        prefix.push(comp.as_os_str());
+        if matches!(
+            comp,
+            std::path::Component::RootDir | std::path::Component::Prefix(_)
+        ) {
+            continue;
+        }
+        if is_macos_system_root_symlink(&prefix) {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(SandboxError::InvalidPath {
+                        path: abs_clean.to_string_lossy().to_string(),
+                        reason: format!(
+                            "workspace path component '{}' must not be a symlink",
+                            prefix.display()
+                        ),
+                    });
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(SandboxError::InvalidPath {
+                    path: abs_clean.to_string_lossy().to_string(),
+                    reason: format!(
+                        "failed to inspect workspace path component '{}': {e}",
+                        prefix.display()
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_logical_pwd_if_relative(raw: &Path) -> Result<(), SandboxError> {
+    use std::os::unix::fs::MetadataExt;
+    if raw.is_absolute() {
+        return Ok(());
+    }
+    let Some(pwd_os) = std::env::var_os("PWD") else {
+        return Ok(());
+    };
+    let pwd = PathBuf::from(pwd_os);
+    if !pwd.is_absolute() {
+        return Ok(());
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return Ok(());
+    };
+    if let (Ok(pm), Ok(cm)) = (fs::metadata(&pwd), fs::metadata(&cwd)) {
+        if pm.dev() == cm.dev() && pm.ino() == cm.ino() {
+            let logical_abs = lexical_clean_abs_path(&pwd.join(raw))?;
+            check_no_user_symlinks_in_components(&logical_abs)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_logical_pwd_if_relative(_raw: &Path) -> Result<(), SandboxError> {
+    Ok(())
+}
+
+/// M-1: Lexically normalizes a stored canonical path string WITHOUT calling `fs::canonicalize`.
+/// Strips trailing `/` and `.` components; on macOS maps legacy leading `/var/`, `/tmp/`, `/etc/`
+/// prefixes to `/private/var/`, `/private/tmp/`, `/private/etc/`.
+pub fn normalize_stored_canonical_path(stored: &str) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in Path::new(stored).components() {
+        match comp {
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+            std::path::Component::RootDir => out.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if out.parent().is_some() {
+                    out.pop();
+                }
+            }
+            std::path::Component::Normal(s) => out.push(s),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for (legacy, real) in [
+            ("/var", "/private/var"),
+            ("/tmp", "/private/tmp"),
+            ("/etc", "/private/etc"),
+        ] {
+            if let Ok(rest) = out.strip_prefix(legacy) {
+                let mut mapped = PathBuf::from(real);
+                mapped.push(rest);
+                return mapped;
+            }
+        }
+    }
+    out
+}
+
+/// M-1: Single shared non-symlink workspace validator used by every entry point.
+/// Rejects symlinks on the leaf AND every user-controlled parent component, handles
+/// trailing `/` and `/.`, and checks logical `$PWD` for relative paths (including `.`).
+pub fn validate_non_symlink_workspace_dir(path: &Path) -> Result<PathBuf, SandboxError> {
+    check_logical_pwd_if_relative(path)?;
+    let cleaned = lexical_clean_abs_path(path)?;
+    check_no_user_symlinks_in_components(&cleaned)?;
+    match fs::symlink_metadata(&cleaned) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SandboxError::InvalidPath {
+                    path: path.to_string_lossy().to_string(),
+                    reason: "workspace path must not be a symlink".to_string(),
+                });
+            }
+            if !meta.is_dir() {
+                return Err(SandboxError::InvalidPath {
+                    path: path.to_string_lossy().to_string(),
+                    reason: "workspace path must be a directory".to_string(),
+                });
+            }
+            fs::canonicalize(&cleaned).map_err(|e| SandboxError::InvalidPath {
+                path: path.to_string_lossy().to_string(),
+                reason: format!("failed to canonicalize workspace path: {e}"),
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(resolve_canonical_for_sandbox(&cleaned))
+        }
+        Err(e) => Err(SandboxError::InvalidPath {
+            path: path.to_string_lossy().to_string(),
+            reason: format!("failed to stat workspace path: {e}"),
+        }),
+    }
+}
+
+/// M-1: Verifies a stored canonical workspace path against the live filesystem WITHOUT
+/// re-canonicalizing the stored reference, failing closed on any symlink swap or drift.
+pub fn verify_stored_canonical_workspace(
+    stored: &str,
+    label: &str,
+) -> Result<PathBuf, SandboxError> {
+    let actual = validate_non_symlink_workspace_dir(Path::new(stored))?;
+    let expected = normalize_stored_canonical_path(stored);
+    if actual != expected {
+        return Err(SandboxError::InvalidPath {
+            path: stored.to_string(),
+            reason: format!(
+                "{label} canonical path drifted ('{}' != '{}')",
+                actual.display(),
+                expected.display()
+            ),
+        });
+    }
+    Ok(actual)
+}
+
+/// H-1 + M-1 + M7 + L-10: Refuses any workspace/worktree path with any symlinked component,
+/// equal to or containing `$JEO_BOT_HOME`, OR equal to or containing `$HOME`.
 pub fn validate_workspace_paths(
     workspace: &Path,
     jeo_bot_home: &Path,
     user_home: Option<&Path>,
 ) -> Result<(), SandboxError> {
-    if fs::symlink_metadata(workspace).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(SandboxError::InvalidPath {
-            path: workspace.to_string_lossy().to_string(),
-            reason: "workspace path must not be a symlink".to_string(),
-        });
-    }
-    let c_ws = resolve_canonical_for_sandbox(workspace);
+    let c_ws = validate_non_symlink_workspace_dir(workspace)?;
     let c_home = resolve_canonical_for_sandbox(jeo_bot_home);
     if c_home.starts_with(&c_ws) {
         return Err(SandboxError::InvalidPath {
@@ -217,16 +414,6 @@ pub fn validate_workspace_not_containing_home(
     let user_home = std::env::var_os("HOME").map(PathBuf::from);
     validate_workspace_paths(workspace, jeo_bot_home, user_home.as_deref())
 }
-
-/// H-1 + M-1 + L-1: Pre-validated canonical write grants for a genuine linked git worktree.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ValidatedGitWorktreePaths {
-    pub dirs: Vec<PathBuf>,
-    pub literal_files: Vec<PathBuf>,
-}
-
-/// Backward-compatible alias for `ValidatedGitWorktreePaths`.
-pub type LinkedWorktreeWriteGrants = ValidatedGitWorktreePaths;
 
 fn is_regular_non_symlink_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
@@ -412,8 +599,8 @@ pub fn detect_git_linked_worktree_grants(
     }
 
     let mut dirs = vec![canon_gd];
-    // L-1: Include `info` so `git gc` updates `info/refs` cleanly in linked worktrees.
-    for sub in ["objects", "refs", "logs", "info"] {
+    // L-7: Do NOT blanket-grant `<common>/info` (exposes main repo `info/exclude` & `info/attributes`!).
+    for sub in ["objects", "refs", "logs"] {
         let p = canon_common.join(sub);
         if is_non_symlink_dir(&p)
             && !is_unsafe_git_root(&p, &canon_jeo_home, canon_user_home.as_deref())
@@ -422,6 +609,17 @@ pub fn detect_git_linked_worktree_grants(
                 if cp == p && cp.starts_with(&canon_common) && !cp.starts_with(&canon_ws) {
                     dirs.push(cp);
                 }
+            }
+        }
+    }
+    let mut info_refs_dirs = Vec::new();
+    let info_p = canon_common.join("info");
+    if is_non_symlink_dir(&info_p)
+        && !is_unsafe_git_root(&info_p, &canon_jeo_home, canon_user_home.as_deref())
+    {
+        if let Ok(cp) = fs::canonicalize(&info_p) {
+            if cp == info_p && cp.starts_with(&canon_common) && !cp.starts_with(&canon_ws) {
+                info_refs_dirs.push(cp);
             }
         }
     }
@@ -446,6 +644,7 @@ pub fn detect_git_linked_worktree_grants(
     ValidatedGitWorktreePaths {
         dirs,
         literal_files,
+        info_refs_dirs,
     }
 }
 
@@ -599,6 +798,12 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
         let esc = validate_and_escape_sbpl_path(p)?;
         allow_write_clauses.push(format!("(literal \"{esc}\")"));
     }
+    // L-7: Permit ONLY `<common>/info/refs` and its temp/lock siblings, NEVER `info/exclude` or `info/attributes`.
+    for info_dir in &spec.validated_git_paths.info_refs_dirs {
+        let esc_dir = validate_and_escape_sbpl_path(info_dir)?;
+        let re_info = escape_sbpl_regex(esc_dir.trim_end_matches('/'));
+        allow_write_clauses.push(format!("(regex #\"^{re_info}/refs([._-][^/]+)?$\")"));
+    }
     sb.push_str("(allow file-write*\n");
     for clause in allow_write_clauses {
         sb.push_str("  ");
@@ -683,6 +888,21 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
         sb.push_str(&format!(
             "(allow file-write*\n  (regex #\"{re}(/.*)?$\")\n)\n"
         ));
+    }
+    // L-4: Deny directory listing (`readdir`) on `DARWIN_USER_TEMP_DIR` for sandboxed browsers
+    // so they cannot enumerate the random 6-char mkdtemp dir of a Chrome launched later.
+    // Note: macOS Google Chrome unconditionally uses `confstr(_CS_DARWIN_USER_TEMP_DIR)` for
+    // ProcessSingleton regardless of `--user-data-dir` length (even 26 bytes), `TMPDIR`, `HOME`,
+    // or `CFFIXED_USER_HOME` (verified empirically on macOS arm64; rc=21 without this rule).
+    if let Some(ref dt) = darwin_temp {
+        let mut dt_variants = BTreeSet::new();
+        push_unique_path_variants(&mut dt_variants, dt);
+        sb.push_str("(deny file-read-data\n");
+        for p in &dt_variants {
+            let esc = validate_and_escape_sbpl_path(p)?;
+            sb.push_str(&format!("  (literal \"{esc}\")\n"));
+        }
+        sb.push_str(")\n");
     }
 
     // M5: Block macOS Keychain IPC services
@@ -913,6 +1133,14 @@ pub fn build_bwrap_args(spec: &SandboxSpec) -> Result<Vec<String>, SandboxError>
     for p in &spec.validated_git_paths.literal_files {
         if p.exists() {
             let s = p.to_string_lossy().to_string();
+            args.extend(["--bind".to_string(), s.clone(), s]);
+        }
+    }
+    // L-7: Never blanket-bind `<common>/info`; bind only regular non-symlink `info/refs` if present.
+    for info_dir in &spec.validated_git_paths.info_refs_dirs {
+        let refs_file = info_dir.join("refs");
+        if is_regular_non_symlink_file(&refs_file) {
+            let s = refs_file.to_string_lossy().to_string();
             args.extend(["--bind".to_string(), s.clone(), s]);
         }
     }

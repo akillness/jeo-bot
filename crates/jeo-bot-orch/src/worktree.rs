@@ -215,18 +215,21 @@ fn run_repo_hook_command(
     space_slug: Option<&str>,
     timeout_secs: u64,
 ) -> WorktreeHookExecResult {
-    // H-1: Refuse symlinked worktree hook cwd before canonicalizing/executing.
-    if fs::symlink_metadata(cwd).is_ok_and(|m| m.file_type().is_symlink()) {
-        return WorktreeHookExecResult {
-            executed: false,
-            skipped_reason: Some("workspace_symlink_refused".to_string()),
-            command: Some(command.to_string()),
-            exit_code: None,
-            stdout: String::new(),
-            stderr: format!("refusing symlinked worktree path '{}'", cwd.display()),
-            timed_out: false,
-        };
-    }
+    // H-1 + M-1: Refuse symlinked worktree hook cwd (leaf or parent) before canonicalizing/executing.
+    let _ = match jeo_bot_policy::validate_non_symlink_workspace_dir(cwd) {
+        Ok(p) => p,
+        Err(e) => {
+            return WorktreeHookExecResult {
+                executed: false,
+                skipped_reason: Some("workspace_symlink_refused".to_string()),
+                command: Some(command.to_string()),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: e.to_string(),
+                timed_out: false,
+            };
+        }
+    };
     let env = scrubbed_git_env();
     // H3 + H4 + H5 + M-5 + M6 + M7 + M8 + L7: Unified shared sandbox helper with inline `-p`,
     // unique per-run temp dir, resolved `home.root`, and owning space resolution.
@@ -462,13 +465,9 @@ pub fn worktree_create(
     let base_raw = req.base_branch.as_deref().unwrap_or("HEAD");
     let base_branch = validate_git_ref_name("base_branch", base_raw).map_err(|e| e.to_string())?;
 
-    if fs::symlink_metadata(&req.repo_dir).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(format!(
-            "repo_dir '{}' must not be a symlink",
-            req.repo_dir.display()
-        ));
-    }
+    jeo_bot_policy::validate_non_symlink_workspace_dir(&req.repo_dir).map_err(|e| e.to_string())?;
     let repo_root = resolve_repo_root(&req.repo_dir)?;
+    jeo_bot_policy::validate_non_symlink_workspace_dir(&repo_root).map_err(|e| e.to_string())?;
     // M7: Reject repos equal to or containing `$JEO_BOT_HOME`
     jeo_bot_policy::validate_workspace_not_containing_home(&repo_root, &home.root)
         .map_err(|e| e.to_string())?;
@@ -544,6 +543,7 @@ pub fn worktree_create(
         .managed_root
         .clone()
         .unwrap_or_else(|| home.worktrees_dir());
+    jeo_bot_policy::validate_non_symlink_workspace_dir(&managed_root).map_err(|e| e.to_string())?;
     // M13: chmod 0700 ONLY when creating a brand-new directory; never alter pre-existing dirs.
     let root_existed = managed_root.exists();
     fs::create_dir_all(&managed_root).map_err(|e| {
@@ -771,15 +771,12 @@ pub fn worktree_remove(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("managed worktree '{selector}' not found"))?;
     let wt_path = PathBuf::from(&wt.worktree_path);
-    if fs::symlink_metadata(&wt_path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(format!(
-            "refusing to operate on symlinked worktree path '{}'",
-            wt.worktree_path
-        ));
-    }
-    let canon_wt = fs::canonicalize(&wt_path)
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| wt.worktree_path.clone());
+    let canon_wt_buf = jeo_bot_policy::verify_stored_canonical_workspace(
+        &wt.worktree_path,
+        &format!("managed worktree '{}'", wt.id),
+    )
+    .map_err(|e| e.to_string())?;
+    let canon_wt = canon_wt_buf.to_string_lossy().to_string();
     let live_workers = db
         .list_live_workers_for_worktree_id_and_path(Some(&wt.id), Some(&canon_wt))
         .map_err(|e| e.to_string())?;

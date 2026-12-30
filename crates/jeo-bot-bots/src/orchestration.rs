@@ -1113,47 +1113,28 @@ impl BotOrchestrator {
             ));
         }
         let wt_path = Path::new(&req.worktree_path);
-        // H-1: Refuse symlinked workspace BEFORE canonicalizing, and check persisted canonical path drift.
-        let wt_meta = fs::symlink_metadata(wt_path).map_err(|_| {
-            BotsError::InvalidArg(format!(
-                "worktree path '{}' does not exist or is not a directory",
-                req.worktree_path
-            ))
-        })?;
-        if wt_meta.file_type().is_symlink() || !wt_meta.is_dir() {
+        // H-1 + M-1: Shared validator rejects symlinked leaf OR parent components (incl. trailing `/`
+        // and `/.` and logical `$PWD` for `.`), then compares against stored canonical paths WITHOUT
+        // re-canonicalizing stored references.
+        let canon_wt_buf = jeo_bot_policy::validate_non_symlink_workspace_dir(wt_path)
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        if !canon_wt_buf.is_dir() {
             return Err(BotsError::InvalidArg(format!(
-                "worktree path '{}' must be a regular non-symlink directory",
+                "worktree path '{}' does not exist or is not a directory",
                 req.worktree_path
             )));
         }
-        let canon_wt_path = fs::canonicalize(wt_path)
-            .map_err(|e| {
-                BotsError::InvalidArg(format!(
-                    "failed to canonicalize worktree path '{}': {e}",
-                    req.worktree_path
-                ))
-            })?
-            .to_string_lossy()
-            .to_string();
+        let canon_wt_path = canon_wt_buf.to_string_lossy().to_string();
         if let Some(ref wid) = req.worktree_id {
             let db_chk = self.home.open_db()?;
             if let Some(managed) = db_chk.get_managed_worktree(wid)? {
-                let expected = Path::new(&managed.worktree_path);
-                let exp_meta = fs::symlink_metadata(expected).map_err(|_| {
-                    BotsError::InvalidArg(format!(
-                        "managed worktree '{wid}' path '{}' is missing",
-                        managed.worktree_path
-                    ))
-                })?;
-                if exp_meta.file_type().is_symlink() {
-                    return Err(BotsError::InvalidArg(format!(
-                        "managed worktree '{wid}' path '{}' was replaced with a symlink",
-                        managed.worktree_path
-                    )));
-                }
-                let exp_canon = fs::canonicalize(expected)
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| managed.worktree_path.clone());
+                let exp_canon = jeo_bot_policy::verify_stored_canonical_workspace(
+                    &managed.worktree_path,
+                    &format!("managed worktree '{wid}'"),
+                )
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?
+                .to_string_lossy()
+                .to_string();
                 if exp_canon != canon_wt_path {
                     return Err(BotsError::InvalidArg(format!(
                         "managed worktree '{wid}' canonical path drifted ('{canon_wt_path}' != '{exp_canon}')"
@@ -1164,26 +1145,38 @@ impl BotOrchestrator {
         if let Some(ref sp_slug) = req.space_slug {
             let db_chk = self.home.open_db()?;
             if let Some(sp) = db_chk.get_space(&sp_slug.trim().to_ascii_lowercase())? {
-                let sp_p = Path::new(&sp.workspace_path);
-                if let Ok(sp_meta) = fs::symlink_metadata(sp_p) {
-                    if sp_meta.file_type().is_symlink() {
-                        return Err(BotsError::InvalidArg(format!(
-                            "space '{}' workspace '{}' was replaced with a symlink",
-                            sp.slug, sp.workspace_path
-                        )));
-                    }
-                    if let Ok(sp_canon) = fs::canonicalize(sp_p) {
-                        let sp_canon_s = sp_canon.to_string_lossy().to_string();
-                        let raw_matches = req.worktree_path.trim_end_matches('/')
-                            == sp.workspace_path.trim_end_matches('/');
-                        if raw_matches && sp_canon_s != canon_wt_path {
-                            return Err(BotsError::InvalidArg(format!(
-                                "space '{}' workspace canonical path drifted ('{canon_wt_path}' != '{sp_canon_s}')",
-                                sp.slug
-                            )));
-                        }
-                    }
+                // M-1: ALWAYS verify the space's stored canonical workspace path (catches parent
+                // symlink swap even when `req.worktree_path` differs or matches via another spelling!).
+                let sp_expected = jeo_bot_policy::verify_stored_canonical_workspace(
+                    &sp.workspace_path,
+                    &format!("space '{}' workspace", sp.slug),
+                )
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?
+                .to_string_lossy()
+                .to_string();
+                let req_norm = jeo_bot_policy::lexical_clean_abs_path(wt_path)
+                    .map(|p| jeo_bot_policy::normalize_stored_canonical_path(&p.to_string_lossy()))
+                    .unwrap_or_else(|_| wt_path.to_path_buf());
+                let sp_norm = jeo_bot_policy::normalize_stored_canonical_path(&sp.workspace_path);
+                if req_norm == sp_norm && sp_expected != canon_wt_path {
+                    return Err(BotsError::InvalidArg(format!(
+                        "space '{}' workspace canonical path drifted ('{canon_wt_path}' != '{sp_expected}')",
+                        sp.slug
+                    )));
                 }
+            }
+        }
+        if let Ok(bot_cfg) = self.home.load_bot(canonical_bot) {
+            let req_norm = jeo_bot_policy::lexical_clean_abs_path(wt_path)
+                .map(|p| jeo_bot_policy::normalize_stored_canonical_path(&p.to_string_lossy()))
+                .unwrap_or_else(|_| wt_path.to_path_buf());
+            let bot_norm = jeo_bot_policy::normalize_stored_canonical_path(&bot_cfg.workspace);
+            if req_norm == bot_norm {
+                let _ = jeo_bot_policy::verify_stored_canonical_workspace(
+                    &bot_cfg.workspace,
+                    &format!("bot '{}' workspace", bot_cfg.slug),
+                )
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
             }
         }
 
@@ -1441,8 +1434,11 @@ impl BotOrchestrator {
         // unset env falls back to Space.sandbox_mode) and prepare BOTH `--wait` AND detached
         // workers through the single shared `prepare_sandboxed_command` helper (inline Seatbelt `-p`,
         // unique per-run 0700 temp dir, TMPDIR, linked-worktree git writes).
-        let space_sb_mode =
-            self.resolve_space_sandbox_mode(Some(canonical_bot), req.space_slug.as_deref())?;
+        let space_sb_mode = self.resolve_space_sandbox_mode_for_workspace(
+            &[canon_wt_buf.as_path()],
+            Some(canonical_bot),
+            req.space_slug.as_deref(),
+        )?;
         let (sandbox_mode, sandbox_egress) =
             jeo_bot_store::resolve_effective_sandbox_config(space_sb_mode)
                 .map_err(|e| BotsError::InvalidArg(e.to_string()))?;

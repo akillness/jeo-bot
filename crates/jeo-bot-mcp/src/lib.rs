@@ -1085,13 +1085,17 @@ fn spawn_stdio_session_with_context(
     let resolved_home = home_root
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(jeo_bot_store::BotHome::resolve_default);
-    // M-6: Honor Space/bot sandbox mode and fail closed on unknown space or DB errors.
-    let space_sb =
-        jeo_bot_store::resolve_sandbox_mode_for_home(&resolved_home, bot_slug, space_slug)
-            .map_err(|e| McpError::Policy(e.to_string()))?;
+    let ws = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+    // M-6 + L-2: Honor Space/bot/workspace sandbox mode and fail closed on unknown space or DB errors.
+    let space_sb = jeo_bot_store::resolve_sandbox_mode_for_workspace(
+        &resolved_home,
+        &[ws.as_path()],
+        bot_slug,
+        space_slug,
+    )
+    .map_err(|e| McpError::Policy(e.to_string()))?;
     let (sb_mode, sb_egress) = jeo_bot_store::resolve_effective_sandbox_config(space_sb)
         .map_err(|e| McpError::Policy(e.to_string()))?;
-    let ws = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
     let prepared = jeo_bot_store::prepare_sandboxed_command(
         sb_mode,
         sb_egress,

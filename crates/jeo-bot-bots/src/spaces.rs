@@ -2,7 +2,9 @@
 //! KG namespace, browser profile, and sandbox mode under `$JEO_BOT_HOME/spaces/<slug>/`.
 
 use crate::{BotOrchestrator, BotsError};
-use jeo_bot_policy::{validate_bot_slug, validate_workspace_not_containing_home};
+use jeo_bot_policy::{
+    validate_bot_slug, validate_non_symlink_workspace_dir, validate_workspace_not_containing_home,
+};
 use jeo_bot_store::{ensure_private_dir, now_iso, NewActivityEvent};
 use jeo_bot_types::{AccessMode, SandboxMode, SpaceRecord};
 use std::path::PathBuf;
@@ -61,21 +63,14 @@ impl BotOrchestrator {
         } else {
             req.workspace_path
         };
-        // H-1 + M7: Reject symlinked workspace before create_dir_all, then persist canonical path.
-        if ws.exists() || std::fs::symlink_metadata(&ws).is_ok() {
-            let meta = std::fs::symlink_metadata(&ws)?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(BotsError::InvalidArg(format!(
-                    "space workspace path '{}' must be a regular non-symlink directory",
-                    ws.display()
-                )));
-            }
-        }
-        validate_workspace_not_containing_home(&ws, &self.home.root)
+        // H-1 + M-1 + M7: Reject symlinked leaf OR parent components (incl. trailing `/` and `/.`) before create_dir_all, then persist canonical path.
+        let validated_ws = validate_non_symlink_workspace_dir(&ws)
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        validate_workspace_not_containing_home(&validated_ws, &self.home.root)
             .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
         ensure_private_dir(&self.space_dir(&slug))?;
-        std::fs::create_dir_all(&ws)?;
-        let canon_ws = std::fs::canonicalize(&ws)?;
+        std::fs::create_dir_all(&validated_ws)?;
+        let canon_ws = std::fs::canonicalize(&validated_ws)?;
         validate_workspace_not_containing_home(&canon_ws, &self.home.root)
             .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
         let ts = now_iso();
@@ -153,19 +148,12 @@ impl BotOrchestrator {
             rec.display_name = dn.trim().to_string();
         }
         if let Some(ws) = req.workspace_path {
-            if ws.exists() || std::fs::symlink_metadata(&ws).is_ok() {
-                let meta = std::fs::symlink_metadata(&ws)?;
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(BotsError::InvalidArg(format!(
-                        "space workspace path '{}' must be a regular non-symlink directory",
-                        ws.display()
-                    )));
-                }
-            }
-            validate_workspace_not_containing_home(&ws, &self.home.root)
+            let validated_ws = validate_non_symlink_workspace_dir(&ws)
                 .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-            std::fs::create_dir_all(&ws)?;
-            let canon_ws = std::fs::canonicalize(&ws)?;
+            validate_workspace_not_containing_home(&validated_ws, &self.home.root)
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+            std::fs::create_dir_all(&validated_ws)?;
+            let canon_ws = std::fs::canonicalize(&validated_ws)?;
             validate_workspace_not_containing_home(&canon_ws, &self.home.root)
                 .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
             rec.workspace_path = canon_ws.to_string_lossy().to_string();

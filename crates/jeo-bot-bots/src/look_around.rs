@@ -318,8 +318,13 @@ fn run_command_bounded(
     // H3 + M6: Wrap external Look-Around commands (`git`, `gh`, etc.) with the shared OS sandbox.
     let mut _sb_temp_guard: Option<jeo_bot_store::SandboxTempDirGuard> = None;
     let (exec_prog, exec_args, exec_env) = if prog != "jeo-bot" {
-        let space_sb = match jeo_bot_store::resolve_sandbox_mode_for_home(home_root, bot_slug, None)
-        {
+        let ws_dir = cwd.unwrap_or(home_root);
+        let space_sb = match jeo_bot_store::resolve_sandbox_mode_for_workspace(
+            home_root,
+            &[ws_dir],
+            bot_slug,
+            None,
+        ) {
             Ok(m) => m,
             Err(e) => return (false, format!("Read-only check refused ({e})")),
         };
@@ -328,7 +333,6 @@ fn run_command_bounded(
             Err(e) => return (false, format!("Read-only check refused ({e})")),
         };
         if sb_mode != jeo_bot_types::SandboxMode::Off {
-            let ws_dir = cwd.unwrap_or(home_root);
             match jeo_bot_store::prepare_sandboxed_command(
                 sb_mode,
                 sb_egress,

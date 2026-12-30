@@ -159,17 +159,21 @@ pub fn run_precheck_command_with_context(
     let resolved_home = home_root
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(jeo_bot_store::BotHome::resolve_default);
-    let space_sb =
-        match jeo_bot_store::resolve_sandbox_mode_for_home(&resolved_home, bot_slug, None) {
-            Ok(m) => m,
-            Err(e) => return (None, format!("precheck sandbox refused: {e}"), false),
-        };
+    let ws = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+    let space_sb = match jeo_bot_store::resolve_sandbox_mode_for_workspace(
+        &resolved_home,
+        &[ws.as_path()],
+        bot_slug,
+        None,
+    ) {
+        Ok(m) => m,
+        Err(e) => return (None, format!("precheck sandbox refused: {e}"), false),
+    };
     let (sb_mode, sb_egress) = match jeo_bot_store::resolve_effective_sandbox_config(space_sb) {
         Ok(cfg) => cfg,
         Err(e) => return (None, format!("precheck refused: {e}"), false),
     };
     let (prog, args, env_final) = if sb_mode != jeo_bot_types::SandboxMode::Off {
-        let ws = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
         match jeo_bot_store::prepare_sandboxed_command(
             sb_mode,
             sb_egress,

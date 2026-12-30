@@ -860,18 +860,9 @@ impl BotOrchestrator {
             }
             _ => None,
         };
-        // H-1: Reject symlinked bot workspace and persist canonical path when it exists.
-        if fs::symlink_metadata(&params.workspace).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(BotsError::InvalidArg(format!(
-                "bot workspace '{}' must not be a symlink",
-                params.workspace.display()
-            )));
-        }
-        let persisted_ws = if params.workspace.is_dir() {
-            fs::canonicalize(&params.workspace).unwrap_or_else(|_| params.workspace.clone())
-        } else {
-            params.workspace
-        };
+        // H-1 + M-1: Reject symlinked leaf or parent components (incl. trailing `/` and `/.`) and persist canonical path.
+        let persisted_ws = jeo_bot_policy::validate_non_symlink_workspace_dir(&params.workspace)
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
         let ts = now_iso();
         let cfg = BotConfig {
             version: 1,
@@ -922,17 +913,8 @@ impl BotOrchestrator {
             bot.access_mode = v;
         }
         if let Some(v) = params.workspace {
-            if fs::symlink_metadata(&v).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(BotsError::InvalidArg(format!(
-                    "bot workspace '{}' must not be a symlink",
-                    v.display()
-                )));
-            }
-            let persisted = if v.is_dir() {
-                fs::canonicalize(&v).unwrap_or(v)
-            } else {
-                v
-            };
+            let persisted = jeo_bot_policy::validate_non_symlink_workspace_dir(&v)
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
             bot.workspace = persisted.to_string_lossy().to_string();
         }
         let prev_agent = bot.agent.or_else(|| {
@@ -1441,17 +1423,16 @@ impl BotOrchestrator {
                     )));
                 }
             }
-            let ws = opts
-                .workspace_override
-                .clone()
-                .or_else(|| bot.coding_workspace.as_deref().map(PathBuf::from))
-                .unwrap_or_else(|| PathBuf::from(&bot.workspace));
-            if std::fs::symlink_metadata(&ws).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(BotsError::InvalidArg(format!(
-                    "workspace path must not be a symlink: {}",
-                    ws.display()
-                )));
-            }
+            let ws = if let Some(ref ov) = opts.workspace_override {
+                jeo_bot_policy::validate_non_symlink_workspace_dir(ov)
+                    .map_err(|e| BotsError::InvalidArg(e.to_string()))?
+            } else if let Some(ref cw) = bot.coding_workspace {
+                jeo_bot_policy::verify_stored_canonical_workspace(cw, "bot coding workspace")
+                    .map_err(|e| BotsError::InvalidArg(e.to_string()))?
+            } else {
+                jeo_bot_policy::verify_stored_canonical_workspace(&bot.workspace, "bot workspace")
+                    .map_err(|e| BotsError::InvalidArg(e.to_string()))?
+            };
             let bot_model_for_coding = if bot
                 .provider
                 .as_deref()
@@ -1605,17 +1586,13 @@ impl BotOrchestrator {
             ),
             None => assembled.system_prompt,
         };
-        let chat_ws = opts
-            .workspace_override
-            .as_deref()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from(&bot.workspace));
-        if std::fs::symlink_metadata(&chat_ws).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(BotsError::InvalidArg(format!(
-                "workspace path must not be a symlink: {}",
-                chat_ws.display()
-            )));
-        }
+        let chat_ws = if let Some(ref ov) = opts.workspace_override {
+            jeo_bot_policy::validate_non_symlink_workspace_dir(ov)
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?
+        } else {
+            jeo_bot_policy::verify_stored_canonical_workspace(&bot.workspace, "bot workspace")
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?
+        };
         let req = ChatRequest {
             bot_slug: bot.slug.clone(),
             system_prompt: effective_system_prompt,
@@ -1630,13 +1607,8 @@ impl BotOrchestrator {
             mock_replies: opts.mock_replies.clone(),
             claude_config_dir: opts.claude_config_dir.clone(),
             profile_dir: resolved_profile_dir.clone(),
-            // H5: Apply session/caller workspace_override for ALL bots (not coding-role only).
-            workspace: Some(
-                opts.workspace_override
-                    .as_deref()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|| bot.workspace.clone()),
-            ),
+            // H5: Apply validated canonical workspace_override for ALL bots (not coding-role only).
+            workspace: Some(chat_ws.to_string_lossy().to_string()),
             timeout_secs: opts.timeout_secs,
             fail_on_unconfigured_provider: opts.fail_on_unconfigured_provider,
             messages: messages_with_history(&opts.history, prompt),

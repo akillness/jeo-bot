@@ -5595,12 +5595,21 @@ pub(crate) fn run_cli_bounded_with_context(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| effective_env.get("JEO_BOT_SPACE").map(String::as_str));
-    let space_sb = jeo_bot_store::resolve_sandbox_mode_for_home(&jeo_home, bot_hint, space_hint)
-        .map_err(|e| AiError::Cli {
-            provider,
-            message: e.to_string(),
-            retryable: false,
-        })?;
+    let ws = cwd
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(std::env::temp_dir);
+    let space_sb = jeo_bot_store::resolve_sandbox_mode_for_workspace(
+        &jeo_home,
+        &[ws.as_path()],
+        bot_hint,
+        space_hint,
+    )
+    .map_err(|e| AiError::Cli {
+        provider,
+        message: e.to_string(),
+        retryable: false,
+    })?;
     // M-5: Provider CLIs default to `Allow` egress when `JEO_BOT_SANDBOX_EGRESS` is unset
     // (still enforcing OS file/secret isolation and honoring explicit env overrides).
     let (sb_mode, sb_egress) = jeo_bot_store::resolve_effective_sandbox_config_with_default_egress(
@@ -5612,10 +5621,6 @@ pub(crate) fn run_cli_bounded_with_context(
         message: e.to_string(),
         retryable: false,
     })?;
-    let ws = cwd
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(std::env::temp_dir);
     let mut extra_allow = Vec::new();
     for k in [
         "CLAUDE_CONFIG_DIR",

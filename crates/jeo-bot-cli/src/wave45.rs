@@ -362,6 +362,9 @@ pub(crate) fn handle_vault(orch: &BotOrchestrator, args: &[String]) -> Result<()
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&st).unwrap());
             } else {
+                if let Some(warn) = st.key_warning.as_deref() {
+                    eprintln!("Warning: {warn}");
+                }
                 println!(
                     "backend={} exists={} mode_0600={} key_source={} key_mode={} key_mode_ok={} keychain_touched={} active={} revoked={}",
                     st.storage_backend,
@@ -444,6 +447,9 @@ pub(crate) fn handle_vault(orch: &BotOrchestrator, args: &[String]) -> Result<()
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
             } else {
+                if let Some(warn) = receipt.key_warning.as_deref() {
+                    eprintln!("Warning: {warn}");
+                }
                 println!("captured handle={}", receipt.handle);
             }
             Ok(())
@@ -454,13 +460,16 @@ pub(crate) fn handle_vault(orch: &BotOrchestrator, args: &[String]) -> Result<()
             let id = pos
                 .first()
                 .ok_or_else(|| "missing vault handle id".to_string())?;
-            let rev = orch
-                .vault_revoke(id)
+            let (rev, key_warning) = orch
+                .vault_revoke_with_warning(id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("vault handle '{id}' not found"))?;
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&rev).unwrap());
             } else {
+                if let Some(warn) = key_warning.as_deref() {
+                    eprintln!("Warning: {warn}");
+                }
                 println!("revoked {} (gen={})", rev.id, rev.revocation_generation);
             }
             Ok(())

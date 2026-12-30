@@ -1676,12 +1676,8 @@ impl BotOrchestrator {
         } else {
             trimmed_prompt
         };
-        if std::fs::symlink_metadata(&opts.workspace).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(BotsError::InvalidArg(format!(
-                "workspace path must not be a symlink: {}",
-                opts.workspace.display()
-            )));
-        }
+        let _validated_ws = jeo_bot_policy::validate_non_symlink_workspace_dir(&opts.workspace)
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
         let forbidden = self.home.forbidden_roots();
         let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
         let canonical_ws = validate_coding_workspace_path(&opts.workspace, &forbidden_refs)

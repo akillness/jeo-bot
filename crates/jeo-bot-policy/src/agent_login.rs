@@ -261,9 +261,8 @@ pub fn validate_coding_workspace_path_with_home(
             "path is empty, starts with '-', or contains control characters".to_string(),
         ));
     }
-    let canonical = fs::canonicalize(workspace).map_err(|e| {
-        AgentLoginPolicyError::InvalidCodingWorkspace(format!("cannot canonicalize path: {e}"))
-    })?;
+    let canonical = crate::sandbox::validate_non_symlink_workspace_dir(workspace)
+        .map_err(|e| AgentLoginPolicyError::InvalidCodingWorkspace(e.to_string()))?;
     if !canonical.is_dir() {
         return Err(AgentLoginPolicyError::InvalidCodingWorkspace(
             "workspace path is not a directory".to_string(),

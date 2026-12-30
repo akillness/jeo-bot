@@ -177,6 +177,23 @@ impl BotOrchestrator {
             .map_err(|e| BotsError::InvalidArg(e.to_string()))
     }
 
+    /// L-2: Fail-closed Space sandbox resolver that also enforces the strictest mode of any
+    /// space owning `workspace_paths` (matching hooks/plugins/AI CLI/ACP).
+    pub fn resolve_space_sandbox_mode_for_workspace(
+        &self,
+        workspace_paths: &[&Path],
+        bot_slug: Option<&str>,
+        space_slug: Option<&str>,
+    ) -> Result<Option<SandboxMode>, BotsError> {
+        jeo_bot_store::resolve_sandbox_mode_for_workspace(
+            &self.home.root,
+            workspace_paths,
+            bot_slug,
+            space_slug,
+        )
+        .map_err(|e| BotsError::InvalidArg(e.to_string()))
+    }
+
     /// M10: Reports ACTUAL runtime sandbox posture separately from optional preview overrides.
     pub fn security_posture(
         &self,

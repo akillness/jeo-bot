@@ -2823,14 +2823,35 @@ mod tests {
         (format!("http://{addr}"), count, handle)
     }
 
-    fn make_temp_home(prefix: &str) -> (std::path::PathBuf, BotHome) {
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl std::ops::Deref for TempDirGuard {
+        type Target = std::path::Path;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for TempDirGuard {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_temp_home(prefix: &str) -> (TempDirGuard, BotHome) {
         let dir = std::env::temp_dir().join(format!(
             "jeo-bot-router-test-{prefix}-{}",
             jeo_bot_store::random_hex(6).unwrap()
         ));
         let home = BotHome::new(dir.join("home"));
         home.init().unwrap();
-        (dir, home)
+        (TempDirGuard(dir), home)
     }
 
     fn openai_ok(text: &str) -> String {

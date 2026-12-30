@@ -10,9 +10,10 @@
 
 use crate::{ensure_private_dir, random_hex, BotHome};
 use jeo_bot_policy::{
-    detect_git_linked_worktree_grants, parse_env_sandbox_egress_opt, parse_env_sandbox_mode,
-    plan_sandbox_execution, resolve_canonical_for_sandbox, validate_bot_slug,
-    validate_workspace_paths, SandboxError, SandboxPlan, SandboxSpec,
+    detect_git_linked_worktree_grants, normalize_stored_canonical_path,
+    parse_env_sandbox_egress_opt, parse_env_sandbox_mode, plan_sandbox_execution,
+    resolve_canonical_for_sandbox, validate_bot_slug, validate_workspace_paths, SandboxError,
+    SandboxPlan, SandboxSpec,
 };
 use jeo_bot_types::{SandboxDriverKind, SandboxEgressPolicy, SandboxMode};
 use std::collections::BTreeMap;
@@ -201,7 +202,7 @@ pub fn resolve_sandbox_mode_for_workspace(
         .map(|p| resolve_canonical_for_sandbox(p))
         .collect();
     for sp in spaces {
-        let sp_ws = resolve_canonical_for_sandbox(Path::new(&sp.workspace_path));
+        let sp_ws = normalize_stored_canonical_path(&sp.workspace_path);
         let owns_path = canon_paths
             .iter()
             .any(|cp| cp == &sp_ws || cp.starts_with(&sp_ws));

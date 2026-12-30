@@ -382,14 +382,21 @@ impl BotOrchestrator {
     }
 
     pub fn vault_revoke(&self, id: &str) -> Result<Option<VaultEntryMetadata>, BotsError> {
+        Ok(self.vault_revoke_with_warning(id)?.map(|(entry, _)| entry))
+    }
+
+    pub fn vault_revoke_with_warning(
+        &self,
+        id: &str,
+    ) -> Result<Option<(VaultEntryMetadata, Option<String>)>, BotsError> {
         let trimmed = id.trim();
         let lock_path = self.home.root.join(VAULT_LOCK_FILE_NAME);
         let mut inner_err: Option<BotsError> = None;
-        let mut updated_out: Option<VaultEntryMetadata> = None;
+        let mut updated_out: Option<(VaultEntryMetadata, Option<String>)> = None;
         let lock_res = self.home.with_private_file_lock(&lock_path, "vault", || {
-            let op = (|| -> Result<Option<VaultEntryMetadata>, BotsError> {
+            let op = (|| -> Result<Option<(VaultEntryMetadata, Option<String>)>, BotsError> {
                 let vault_exists = self.home.root.join(VAULT_FILE_NAME).exists();
-                let (master_key, legacy_key, _src, _warn) =
+                let (master_key, legacy_key, _src, key_warn) =
                     load_or_create_vault_key(&self.home.root, vault_exists)?;
                 let mut store =
                     read_vault_store(&self.home.root, &master_key, legacy_key.as_ref())?;
@@ -417,7 +424,7 @@ impl BotOrchestrator {
                         });
                     }
                 }
-                Ok(updated)
+                Ok(updated.map(|entry| (entry, key_warn)))
             })();
             match op {
                 Ok(u) => updated_out = u,

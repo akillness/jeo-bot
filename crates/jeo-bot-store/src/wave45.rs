@@ -455,17 +455,56 @@ fn load_activity_key_existing(home_root: &Path) -> Result<Option<[u8; 32]>, Stor
     Ok(Some(key))
 }
 
-fn load_or_create_activity_key(home_root: &Path) -> Result<[u8; 32], StoreError> {
+fn is_fresh_genesis_head_file(head_path: &Path) -> bool {
+    fs::symlink_metadata(head_path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        && fs::read_to_string(head_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<ActivityHeadCheckpoint>(&raw).ok())
+            .is_some_and(|cp| {
+                cp.last_seq == 0
+                    && cp.row_count == 0
+                    && !cp.tamper_detected
+                    && cp.last_entry_hash == ACTIVITY_GENESIS_HASH
+            })
+}
+
+fn init_activity_key_and_genesis_head(
+    home_root: &Path,
+    allow_genesis_head: bool,
+) -> Result<([u8; 32], bool), StoreError> {
     if let Some(k) = load_activity_key_existing(home_root)? {
-        return Ok(k);
+        return Ok((k, true));
     }
     ensure_private_dir(home_root)?;
     let key_hex = random_hex(32)?;
-    write_private_file(&home_root.join(ACTIVITY_KEY_FILE_NAME), key_hex.as_bytes())?;
     let bytes = hex_decode(&key_hex).expect("random_hex(32) yields 32 bytes");
     let mut key = [0u8; 32];
     key.copy_from_slice(&bytes);
-    Ok(key)
+    let head_path = home_root.join(ACTIVITY_HEAD_FILE_NAME);
+    let head_exists = head_path.exists() || fs::symlink_metadata(&head_path).is_ok();
+    // M-2: Write & fsync genesis `activity-head.json` (seq=0) BEFORE atomically writing
+    // `activity.key` (0600) so an existing `activity.key` with a missing head ALWAYS means tampering.
+    // If a prior fresh-home SIGKILL landed between writing the genesis head and writing `activity.key`,
+    // re-sign the fresh genesis head under the newly generated key (never overwriting seq>0 or tampered heads).
+    if allow_genesis_head && (!head_exists || is_fresh_genesis_head_file(&head_path)) {
+        write_activity_head_v4(
+            home_root,
+            &key,
+            0,
+            0,
+            ACTIVITY_GENESIS_HASH,
+            0,
+            "",
+            false,
+            None,
+        )?;
+    }
+    write_private_file(&home_root.join(ACTIVITY_KEY_FILE_NAME), key_hex.as_bytes())?;
+    Ok((key, false))
+}
+
+fn load_or_create_activity_key(home_root: &Path) -> Result<[u8; 32], StoreError> {
+    Ok(init_activity_key_and_genesis_head(home_root, false)?.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1955,34 +1994,26 @@ impl StateDb {
             let bh = BotHome::new(home_root.clone());
             let lock_path = home_root.join(ACTIVITY_HEAD_LOCK_FILE_NAME);
             return bh.with_private_file_lock(&lock_path, "activity log", || {
-                let key_path = home_root.join(ACTIVITY_KEY_FILE_NAME);
-                let key_existed_before =
-                    key_path.exists() || fs::symlink_metadata(&key_path).is_ok();
-                let key = load_or_create_activity_key(home_root)?;
-                let mut head_state = read_activity_head_state(home_root, &key);
                 let (pre_max_seq, pre_count, pre_last_hash) = read_activity_db_stats(&self.conn)?;
+                let pre_hwm_exists: bool = self
+                    .conn
+                    .query_row(
+                        "SELECT 1 FROM state_meta WHERE key = ?1",
+                        params![ACTIVITY_HWM_META_KEY],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                // M-2: First-run init creates genesis `activity-head.json` BEFORE `activity.key`.
+                // If `activity.key` already exists and `activity-head.json` is missing, NEVER
+                // recreate genesis — let `assess_activity_consistency` latch `pre_append_head_deleted`!
+                let (key, key_existed_before) = init_activity_key_and_genesis_head(
+                    home_root,
+                    pre_count == 0 && !pre_hwm_exists,
+                )?;
+                let mut head_state = read_activity_head_state(home_root, &key);
                 let pre_hwm_state = read_activity_hwm_state(&self.conn, &key);
-                // M-3: On brand-new empty DB (no rows, no HWM, missing head), write genesis
-                // `activity-head.json` BEFORE row 1 COMMIT so a SIGKILL mid-row-1 leaves
-                // `db_last.seq == head.seq + 1` (crash-recoverable!). Note: `wipe_and_delete_head`
-                // still has `pre_hwm_state == Valid(last_seq > 0)`, so it STILL latches!
-                if matches!(head_state, CheckpointState::Missing)
-                    && pre_count == 0
-                    && matches!(pre_hwm_state, CheckpointState::Missing)
-                {
-                    write_activity_head_v4(
-                        home_root,
-                        &key,
-                        0,
-                        0,
-                        ACTIVITY_GENESIS_HASH,
-                        0,
-                        "",
-                        false,
-                        None,
-                    )?;
-                    head_state = read_activity_head_state(home_root, &key);
-                } else if let CheckpointState::Valid(ref cp) = head_state {
+                if let CheckpointState::Valid(ref cp) = head_state {
                     // M-3: If the prior append crashed after SQLite COMMIT but before renaming
                     // `activity-head.json`, flush the verified crash-ahead head FIRST before
                     // starting the next DB INSERT so consecutive kills can never push head >1 behind!
@@ -2243,7 +2274,11 @@ impl StateDb {
                     )
                     .optional()?
                     .unwrap_or(false);
-                if row_count == 0 && !head_exists && !hwm_exists {
+                let is_fresh_genesis_head = head_exists
+                    && home_opt.as_ref().is_some_and(|hr| {
+                        is_fresh_genesis_head_file(&hr.join(ACTIVITY_HEAD_FILE_NAME))
+                    });
+                if row_count == 0 && !hwm_exists && (!head_exists || is_fresh_genesis_head) {
                     return Ok(ActivityChainVerification {
                         ok: true,
                         entries_checked: 0,
@@ -2275,19 +2310,8 @@ impl StateDb {
         if let Some(ref home_root) = home_opt {
             match read_activity_head_state(home_root, &verify_key) {
                 CheckpointState::Missing => {
-                    let (_, db_count, _) = read_activity_db_stats(&self.conn)?;
-                    let hwm_state = read_activity_hwm_state(&self.conn, &verify_key);
-                    if db_count == 0 && matches!(hwm_state, CheckpointState::Missing) {
-                        return Ok(ActivityChainVerification {
-                            ok: true,
-                            entries_checked: 0,
-                            external_head_verified: true,
-                            expected_count: Some(0),
-                            first_bad_seq: None,
-                            reason: None,
-                            tip_hash: Some(ACTIVITY_GENESIS_HASH.to_string()),
-                        });
-                    }
+                    // M-2: `activity.key` already exists on disk — a missing `activity-head.json`
+                    // MUST always report tampered even when `activity_log` has 0 rows and HWM was deleted.
                     return Ok(ActivityChainVerification {
                         ok: false,
                         entries_checked: 0,
@@ -2295,7 +2319,7 @@ impl StateDb {
                         expected_count: None,
                         first_bad_seq: Some(1),
                         reason: Some(
-                            "missing external activity-head.json checkpoint (possible deletion/reset)"
+                            "head_file_missing: missing external activity-head.json checkpoint while activity.key exists"
                                 .into(),
                         ),
                         tip_hash: None,
@@ -2551,7 +2575,20 @@ impl StateDb {
             let bh = BotHome::new(home_root.clone());
             let lock_path = home_root.join(ACTIVITY_HEAD_LOCK_FILE_NAME);
             return bh.with_private_file_lock(&lock_path, "activity log", || {
+                // L-5: Capture prior verification and latch evidence BEFORE re-anchoring/re-chaining.
+                let pre_verify = self.verify_activity_chain().ok();
                 let key = load_or_create_activity_key(home_root)?;
+                let pre_head_latch = match read_activity_head_state(home_root, &key) {
+                    CheckpointState::Valid(cp) if cp.tamper_detected => cp.tamper_reason,
+                    CheckpointState::Corrupt(r) => Some(r),
+                    _ => None,
+                };
+                let pre_hwm_latch = match read_activity_hwm_state(&self.conn, &key) {
+                    CheckpointState::Valid(h) if h.tamper_detected => h.tamper_reason,
+                    CheckpointState::Corrupt(r) => Some(r),
+                    _ => None,
+                };
+                let previous_latch_reason = pre_head_latch.or(pre_hwm_latch);
                 let (entry, prev_seq, next_count) =
                     self.with_savepoint("sp_activity_reset_latch", |conn| {
                         let existing_rows: Vec<ActivityLogEntry> = {
@@ -2570,6 +2607,8 @@ impl StateDb {
                             out
                         };
                         let mut needs_rechain = false;
+                        let mut first_bad_seq: Option<i64> = None;
+                        let mut first_bad_action: Option<String> = None;
                         let mut exp_seq = 1i64;
                         let mut exp_prev = ACTIVITY_GENESIS_HASH.to_string();
                         for e in &existing_rows {
@@ -2593,10 +2632,15 @@ impl StateDb {
                                 || !constant_time_eq(h.as_bytes(), e.entry_hash.as_bytes())
                             {
                                 needs_rechain = true;
+                                first_bad_seq = Some(e.seq);
+                                first_bad_action = Some(format!("{}:{}", e.category, e.action));
                                 break;
                             }
                             exp_prev = e.entry_hash.clone();
                             exp_seq += 1;
+                        }
+                        if first_bad_seq.is_none() {
+                            first_bad_seq = pre_verify.as_ref().and_then(|v| v.first_bad_seq);
                         }
                         let mut prev_hash = ACTIVITY_GENESIS_HASH.to_string();
                         let mut last_seq = 0i64;
@@ -2651,13 +2695,19 @@ impl StateDb {
                         }
 
                         let seq = last_seq + 1;
-                        let summary = if needs_rechain {
-                            format!(
-                                "owner reset activity tamper latch: {clean_reason} (rechained_rows={surviving})"
-                            )
-                        } else {
-                            format!("owner reset activity tamper latch: {clean_reason}")
-                        };
+                        let audit_detail = serde_json::json!({
+                            "ack_reason": clean_reason,
+                            "previous_tamper_reason": pre_verify.as_ref().and_then(|v| v.reason.clone()),
+                            "previous_latch_reason": previous_latch_reason,
+                            "first_bad_seq": first_bad_seq,
+                            "first_bad_action": first_bad_action,
+                            "surviving_rows": surviving,
+                            "rechained": needs_rechain,
+                        });
+                        let summary = format!(
+                            "owner reset activity tamper latch: {}",
+                            redact_secrets(&audit_detail.to_string()).text
+                        );
                         let created_at = now_iso();
                         let entry_hash = compute_activity_hash_keyed(
                             &key,
@@ -3807,21 +3857,73 @@ mod tests {
         // Empty ack reason refused
         assert!(db.reset_activity_tamper_latch("owner_cli", "   ").is_err());
 
-        // Valid owner reset-latch recovers cleanly and writes audited row!
+        // Valid owner reset-latch recovers cleanly and writes audited row with L-5 details!
         let reset_ev = db
             .reset_activity_tamper_latch("owner_cli", "verified maintenance recovery")
             .unwrap();
         assert_eq!(reset_ev.action, "activity_tamper_latch_reset");
+        assert!(
+            reset_ev.summary.contains("previous_tamper_reason")
+                && reset_ev.summary.contains("previous_latch_reason")
+                && reset_ev.summary.contains("first_bad_seq")
+                && reset_ev.summary.contains("first_bad_action")
+                && reset_ev.summary.contains("surviving_rows"),
+            "L-5 audit row must capture prior tamper evidence: {}",
+            reset_ev.summary
+        );
         let after_reset = db.verify_activity_chain().unwrap();
         assert!(
             after_reset.ok,
             "expected ok after reset-latch: {after_reset:?}"
         );
 
-        // Delete head file -> re-verify fails even after e1
-        let _ = e1;
-        fs::remove_file(&head_path).unwrap();
+        // L-5: Editing a row's summary -> reset-latch records that row's seq & action!
+        let target_row = db.list_activity_log(None, None, None, 1).unwrap()[0].clone();
+        db.conn
+            .execute(
+                "UPDATE activity_log SET summary = 'edited-by-attacker' WHERE seq = ?1",
+                params![target_row.seq],
+            )
+            .unwrap();
         assert!(!db.verify_activity_chain().unwrap().ok);
+        let reset_ev2 = db
+            .reset_activity_tamper_latch("owner_cli", "ack edited row")
+            .unwrap();
+        assert!(
+            reset_ev2
+                .summary
+                .contains(&format!("\"first_bad_seq\":{}", target_row.seq))
+                && reset_ev2.summary.contains(&format!(
+                    "\"first_bad_action\":\"{}:{}\"",
+                    target_row.category, target_row.action
+                )),
+            "L-5 must record edited row seq/action: {}",
+            reset_ev2.summary
+        );
+
+        // R4 M-2: Exact full-wipe attack (delete all rows + hwm + head, KEEP activity.key)
+        // MUST report ok: false BOTH before AND after a subsequent ordinary append!
+        let _ = e1;
+        db.conn.execute("DELETE FROM activity_log", []).unwrap();
+        db.conn
+            .execute(
+                "DELETE FROM state_meta WHERE key = ?1",
+                params![ACTIVITY_HWM_META_KEY],
+            )
+            .unwrap();
+        fs::remove_file(&head_path).unwrap();
+        assert!(dir.join(ACTIVITY_KEY_FILE_NAME).exists());
+        let wipe_pre = db.verify_activity_chain().unwrap();
+        assert!(
+            !wipe_pre.ok,
+            "R4 M-2 full wipe with existing activity.key must fail verify before append: {wipe_pre:?}"
+        );
+        let _ = db.append_activity_log(&mk("ordinary-after-wipe")).unwrap();
+        let wipe_post = db.verify_activity_chain().unwrap();
+        assert!(
+            !wipe_post.ok,
+            "R4 M-2 full wipe with existing activity.key must remain latched after append: {wipe_post:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
