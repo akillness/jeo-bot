@@ -61,14 +61,14 @@ case "$command" in
       commit_sha256=$(echo "$COMMIT" | sha256sum | cut -d ' ' -f 1)
       if grep -q ' uploaded$' <<<"$assets" && ! grep -q "^commit.txt $commit_sha256 uploaded$" <<<"$assets"; then
         if is_draft; then
-          fail "the draft release $tag has files that were not built from $COMMIT. Delete it with 'gh release delete $tag --yes', which keeps the tag, and run the workflow again"
+          fail "the draft release $tag has files that were not built from $COMMIT. Delete it with 'gh release delete $tag --yes', which keeps the tag, and run the workflow again with dry_run=false"
         fi
         fail "the public release $tag was not built from $COMMIT. Release the next patch version instead"
       fi
       if grep -q '^SHA256SUMS .* uploaded$' <<<"$assets"; then
         echo "Release $tag already has all its assets; using them as they are."
         if is_draft; then
-          echo "::notice::$tag is still a draft. If one of its files is bad, delete it with 'gh release delete $tag --yes', which keeps the tag, and run the workflow again."
+          echo "::notice::$tag is still a draft. If one of its files is bad, delete it with 'gh release delete $tag --yes', which keeps the tag, and run the workflow again with dry_run=false."
         fi
         rm -rf "$dir"
         complete=true
@@ -119,7 +119,7 @@ case "$command" in
   publish)
     uploaded_sums=$(list_assets | awk '$1 == "SHA256SUMS" { print $2 }')
     if [ "$uploaded_sums" != "$SUMS_SHA256" ]; then
-      fail "release $tag has other files than the ones this run tested. Start the workflow again for $tag"
+      fail "release $tag has other files than the ones this run tested. Start the workflow again for $tag with dry_run=false"
     fi
     if ! is_draft; then
       echo "$tag is already published"

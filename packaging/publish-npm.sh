@@ -32,7 +32,7 @@ To publish \`$package\`, run this on a machine where \`npm login\` is done:
 npm publish $url/$tarball --access public
 \`\`\`
 
-Or set the NPM_TOKEN secret and run this workflow again for the same tag.
+Or set the NPM_TOKEN secret and run this workflow again for the same tag with dry_run=false.
 SUMMARY
   exit 0
 }
@@ -44,7 +44,7 @@ for file in SHA256SUMS "$tarball"; do
   curl -fsSL --retry 3 -o "$file" "$url/$file" || fail "cannot download $url/$file"
 done
 [ "$(sha256sum <SHA256SUMS)" = "$SUMS_SHA256  -" ] ||
-  fail "the release has other files than the ones this run tested. Start the workflow again for v$version"
+  fail "the release has other files than the ones this run tested. Start the workflow again for v$version with dry_run=false"
 grep -qx "$(sha256sum "$tarball")" SHA256SUMS || fail "$tarball does not match SHA256SUMS"
 
 # Prints nothing when the package or version does not exist; other errors must not look like that.
