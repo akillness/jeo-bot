@@ -14,13 +14,13 @@ use jeo_bot_agent::worker_router::{
     is_calibrated_tier, stricter_config, RoutePick, RouteTarget, AUTO_LANE,
 };
 use jeo_bot_ai::{CLI_LIMIT, CLI_LOGIN};
-use jeo_bot_policy::decide_delegation;
+use jeo_bot_policy::{decide_delegation, validate_coding_workspace_path};
 use jeo_bot_store::{DelegatedTaskLink, NewTaskInput, StateDb, StoreError};
 use jeo_bot_types::{
-    parse_execution_mode, Acceptance, AccessMode, AgentRole, AttemptOutcome, BotConfig,
-    DelegationItem, DelegationOrigin, DelegationProvenance, DelegationRun, DelegationTaskKind,
-    ExecutionMode, RequestOrigin, RouteReason, TaskActivityEvent, TaskRecord, TaskState,
-    TeamWorker,
+    parse_execution_mode, redact_workspace_display, Acceptance, AccessMode, AgentRole,
+    AttemptOutcome, BotConfig, DelegationItem, DelegationOrigin, DelegationProvenance,
+    DelegationRun, DelegationTaskKind, ExecutionMode, RequestOrigin, RouteReason,
+    TaskActivityEvent, TaskRecord, TaskState, TeamWorker,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -119,9 +119,11 @@ pub(crate) fn judge(task: &TaskRecord, objective: &str, failure: Option<&str>) -
             let code = failure.unwrap_or("error");
             match code {
                 // These end a task before anything was started.
-                code::NOT_ALLOWED | code::NOT_ON_TEAM | "bot_paused" | "bot_missing" => {
-                    end(AttemptOutcome::Unavailable, Some(code), None)
-                }
+                code::NOT_ALLOWED
+                | code::NOT_ON_TEAM
+                | code::NO_FOLDER
+                | "bot_paused"
+                | "bot_missing" => end(AttemptOutcome::Unavailable, Some(code), None),
                 // Found out before the agent starts, so no file was touched.
                 "not_authenticated" | "not_installed" => end(
                     AttemptOutcome::Unavailable,
@@ -262,6 +264,15 @@ impl BotOrchestrator {
                         code::NOT_ALLOWED,
                         "this bot is no longer allowed to change files for the team",
                     ));
+                }
+                let folder = task.execution_options.workspace_override.as_deref();
+                let folder = folder.unwrap_or_default();
+                let forbidden = self.home.forbidden_roots();
+                let forbidden: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
+                if validate_coding_workspace_path(Path::new(folder), &forbidden).is_err() {
+                    let why = reason::NO_FOLDER.text(&run);
+                    let folder = redact_workspace_display(folder);
+                    return Err(stop(code::NO_FOLDER, &format!("{why}{folder}")));
                 }
             } else if !on_team {
                 return Err(stop(

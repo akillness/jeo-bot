@@ -870,7 +870,7 @@ fn harvest(db: &StateDb, facts: &RunFacts, item: &DelegationItem) -> Option<Step
             };
             let counted: Vec<_> = facts.attempts.iter().filter(counts).collect();
             let own = counted.iter().filter(|a| a.item_id == item.id).count();
-            let again = code != code::NOT_ALLOWED
+            let again = !matches!(code, code::NOT_ALLOWED | code::NO_FOLDER)
                 && may_retry(
                     outcome,
                     false,

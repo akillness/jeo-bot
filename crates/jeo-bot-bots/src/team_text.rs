@@ -44,6 +44,8 @@ pub(crate) mod code {
     pub(crate) const NO_TIME: &str = "no_time";
     pub(crate) const NOT_ALLOWED: &str = "not_allowed";
     pub(crate) const NOT_ON_TEAM: &str = "not_on_team";
+    /// The folder a bot was to change files in cannot be used.
+    pub(crate) const NO_FOLDER: &str = "no_folder";
     /// The owner chose "Run read-only / dry-run instead" on the confirmation card.
     pub(crate) const DRY_RUN_CONFIRMED: &str = "dry_run_confirmed";
     /// Coding work was cancelled after it had started.
@@ -97,6 +99,8 @@ pub(crate) mod reason {
         UNKNOWN: "outcome unknown; files may have changed",
             "어떻게 끝났는지 알 수 없습니다. 파일이 바뀌었을 수 있습니다";
         NOT_STARTED: "could not be started: ", "시작하지 못했습니다: ";
+        NO_FOLDER: "nothing was changed, because this project folder cannot be used: ",
+            "프로젝트 폴더를 쓸 수 없어 아무것도 바꾸지 않았습니다: ";
         CANCELLED: "cancelled", "취소했습니다";
         NOT_RECORDED: "its attempt was not recorded", "실행 기록이 남아 있지 않습니다";
         ECHO: "the answer only repeated the task", "답이 맡긴 내용을 되풀이하기만 했습니다";
@@ -934,6 +938,8 @@ fn missing(
         sentence(reason::NO_AI)
     } else if reason::NOT_ROUTED.is(error) {
         sentence(reason::NOT_ROUTED)
+    } else if code == code::NO_FOLDER {
+        format!("{}.", one_line(error))
     } else if reason::NOT_STARTED.begins(error) {
         pick(
             "it could not be started. The task list of this run shows the reason.",

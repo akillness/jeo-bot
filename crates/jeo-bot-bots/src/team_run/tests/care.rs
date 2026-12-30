@@ -705,6 +705,35 @@ fn sample_text_of_a_run_is_no_answer_in_any_chat() {
 }
 
 #[test]
+fn a_missing_project_folder_is_named_and_nothing_is_in_doubt() {
+    let t = Team::new();
+    let exec = t.executor();
+    for (request, nothing_changed) in [
+        ("Rename it", "nothing was changed"),
+        ("이름을 바꿔줘", "아무것도 바꾸지 않았습니다"),
+    ] {
+        t.plan(json!([coding(1, "Rename the module")]));
+        let id = t.start(request);
+        let card = t.wait_item(&id, 1, "needs_confirm").task_id.unwrap();
+        let folder = t.dir.join("ws").join("cid");
+        fs::remove_dir_all(&folder).unwrap();
+        exec.confirm_task(card, 0).unwrap();
+        let run = t.wait_end(&id);
+        assert_eq!(t.count("cid"), 0, "no agent was started");
+        assert_eq!(run.state, DelegationState::Failed);
+        assert_eq!(
+            (run.items[0].state.as_str(), run.items[0].attempt),
+            ("failed", 1)
+        );
+        let error = run.error.unwrap();
+        assert!(error.contains(nothing_changed), "{error}");
+        assert!(error.contains("/cid"), "names the folder: {error}");
+        fs::create_dir_all(&folder).unwrap();
+    }
+    exec.shutdown_and_join();
+}
+
+#[test]
 fn a_chat_says_that_the_settings_of_the_team_are_broken() {
     let t = Team::new();
     let ask = |bot: &str, model: Option<&str>| {
