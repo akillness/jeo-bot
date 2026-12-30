@@ -2,9 +2,10 @@
 
 use crate::channels::is_permanent_error;
 use crate::{BotOrchestrator, BotsError, CancelToken};
+use jeo_bot_ai::AiError;
 use jeo_bot_policy::redact_secrets;
 use jeo_bot_store::{room_run_lease_key, BotHome, StateDb, ROOM_RUN_LEASE_TTL_MS};
-use jeo_bot_types::{HandoffStatus, RoomHandoff};
+use jeo_bot_types::{HandoffStatus, RequestOrigin, RoomHandoff};
 use serde_json::json;
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::thread;
@@ -182,6 +183,35 @@ impl Drop for HandoffWatch {
             let _ = thread.join();
         }
     }
+}
+
+/// Who the prompt of a room turn counts as coming from.
+///
+/// A room turn quotes the messages before it. In a room that Slack or Discord users write
+/// to, that text could tell an agent with tools to read files of this machine, also when it
+/// is the owner who asks. So every turn in such a room follows the rule for channel users
+/// (`RequestOrigin::requires_toolless_chat`), whoever posted the message. It holds for the
+/// whole room and for good: replies repeat what strangers wrote, and a removed channel does
+/// not remove their messages. Rooms no channel user has written to are not affected.
+pub(crate) fn room_turn_origin(
+    db: &StateDb,
+    room_id: &str,
+    posted_by: RequestOrigin,
+) -> Result<RequestOrigin, BotsError> {
+    if posted_by.requires_toolless_chat() || !db.room_has_channel_messages(room_id)? {
+        return Ok(posted_by);
+    }
+    Ok(RequestOrigin::Channel)
+}
+
+/// The owner sees this for their own message, so say what it is about the room.
+pub(crate) fn room_turn_error(err: BotsError, posted_by: RequestOrigin) -> HandoffError {
+    let refused = matches!(err, BotsError::Ai(AiError::ToollessChatRequired { .. }));
+    let mut err = HandoffError::from(err);
+    if refused && !posted_by.requires_toolless_chat() {
+        err.message = "Slack or Discord users write in this room, and their messages are part of the prompt. The agent of this bot can read files on this computer, so it does not answer here. Ask it in another room or in a direct chat, or give the bot the claude, pi or jeo agent or an API provider".to_string();
+    }
+    err
 }
 
 impl BotOrchestrator {

@@ -351,6 +351,17 @@ impl StateDb {
             .transpose()
     }
 
+    /// Whether a Slack or Discord user has ever written in this room. Their messages are
+    /// stored under `slack:<user>` and `discord:<user>`.
+    pub fn room_has_channel_messages(&self, room_id: &str) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM bot_room_messages
+             WHERE room_id = ?1 AND (sender GLOB 'slack:*' OR sender GLOB 'discord:*'))",
+            params![room_id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Followed Slack threads of a channel, as the JSON the poller saved.
     pub fn slack_threads_json(&self, channel_name: &str) -> Result<Option<String>, StoreError> {
         Ok(self

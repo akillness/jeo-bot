@@ -505,7 +505,14 @@ fn channel_users_cannot_reach_an_agent_with_tools() {
         .validate_channel_live_provider(&channel, true)
         .is_err());
 
-    // The owner keeps the agent: in the Web UI, in the CLI, and in a task.
+    // Not for the owner either in a room with such a message: the prompt would quote it.
+    let err = dispatch_owner_channel_prompt(&f.orch, &channel, "ui", "hello", &opts).unwrap_err();
+    assert!(err.to_string().contains("write in this room"), "{err}");
+    assert_eq!(f.calls(), 0);
+
+    // Elsewhere the owner keeps the agent: in the Web UI, in the CLI, and in a task.
+    let room = f.orch.room_create("own", &["ops".into()], 4, 8).unwrap();
+    channel.room_id = Some(room.id);
     let reply = dispatch_owner_channel_prompt(&f.orch, &channel, "ui", "hello", &opts).unwrap();
     assert!(reply.contains("from codex"), "{reply}");
     channel.room_id = None;

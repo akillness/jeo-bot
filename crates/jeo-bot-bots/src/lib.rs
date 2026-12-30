@@ -12,7 +12,10 @@ pub mod providers;
 pub use providers::*;
 mod room_run;
 pub use room_run::RoomHandoffFailure;
-use room_run::{close_failed_handoff, HandoffError, HandoffWatch, RoomRunGuard};
+use room_run::{
+    close_failed_handoff, room_turn_error, room_turn_origin, HandoffError, HandoffWatch,
+    RoomRunGuard,
+};
 pub mod router;
 pub use router::*;
 mod slack_threads;
@@ -1944,6 +1947,7 @@ impl BotOrchestrator {
                 Err(e) => Err(BotsError::from(e).into()),
                 Ok(bot) if bot.paused => Err(BotsError::BotPaused(bot.slug).into()),
                 Ok(bot) => {
+                    let origin = room_turn_origin(&db, room_id, opts.origin)?;
                     let history = db.recent_room_messages(room_id, 64).unwrap_or_default();
                     let total_messages = db.count_room_messages(room_id).ok();
                     let trigger_text = db
@@ -2054,7 +2058,7 @@ impl BotOrchestrator {
                                                     max_tokens: None,
                                                     temperature: None,
                                                     router_profile: opts.router_profile,
-                                                    origin: opts.origin,
+                                                    origin,
                                                     access_mode: Some(bot.access_mode),
                                                     progress_tx: opts.progress_tx.clone(),
                                                     control: RunControl {
@@ -2064,7 +2068,7 @@ impl BotOrchestrator {
                                                 };
                                                 self.complete_chat(&req)
                                                     .map(|r| (r.text, r.router_trace))
-                                                    .map_err(HandoffError::from)
+                                                    .map_err(|e| room_turn_error(e, opts.origin))
                                             }
                                         }
                                     }
