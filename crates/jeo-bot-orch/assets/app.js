@@ -74,6 +74,24 @@
       closeNav: "Close navigation",
       closeInspector: "Close inspector",
       inspectorTitle: "Task Inspector",
+      ariaMainNav: "Main menu",
+      ariaMobileNav: "Bottom menu",
+      ariaMoreNav: "More pages",
+      ariaPages: "Pages",
+      ariaPickBot: "Choose a bot",
+      ariaSwitchBot: "Switch to another bot",
+      ariaBotSummary: "Settings of the chosen bot",
+      ariaNewSession: "New session",
+      ariaTheme: "Light or dark",
+      ariaDensity: "Change the layout density",
+      ariaLang: "Switch language",
+      ariaSessionFilter: "Filter sessions",
+      ariaTaskFilter: "Filter tasks",
+      ariaChannelKind: "Kind of channel",
+      ariaOpenChat: "Open session or room",
+      ariaMode: "Mode and model",
+      ariaCustomPinned: "Provider and model to pin",
+      ariaThinking: "Thinking level",
       botAddBtn: "+ Bot",
       botCreateTitle: "New Bot",
       botNamePlaceholder: "Display name",
@@ -133,6 +151,8 @@
       kindDiscord: "Discord",
       kindSlack: "Slack",
       kindRoom: "Room",
+      scKind_direct: "Direct (one bot)",
+      scKind_room: "Room (several bots)",
       filterArchived: "Archived",
       sessionsEmpty: "No sessions match this filter.",
       startTitle: "Get started",
@@ -649,6 +669,24 @@
       closeNav: "내비게이션 닫기",
       closeInspector: "상세 패널 닫기",
       inspectorTitle: "작업 상세",
+      ariaMainNav: "주 메뉴",
+      ariaMobileNav: "하단 메뉴",
+      ariaMoreNav: "화면 더보기",
+      ariaPages: "화면",
+      ariaPickBot: "봇 고르기",
+      ariaSwitchBot: "다른 봇으로 바꾸기",
+      ariaBotSummary: "선택한 봇의 설정",
+      ariaNewSession: "새 세션",
+      ariaTheme: "밝은 화면 또는 어두운 화면",
+      ariaDensity: "화면 간격 바꾸기",
+      ariaLang: "언어 바꾸기",
+      ariaSessionFilter: "세션 필터",
+      ariaTaskFilter: "작업 필터",
+      ariaChannelKind: "채널 종류",
+      ariaOpenChat: "열린 세션 또는 룸",
+      ariaMode: "모드와 모델",
+      ariaCustomPinned: "직접 고정할 프로바이더와 모델",
+      ariaThinking: "사고 수준",
       botAddBtn: "+ 봇",
       botCreateTitle: "새 봇 만들기",
       botNamePlaceholder: "표시 이름",
@@ -708,6 +746,8 @@
       kindDiscord: "Discord",
       kindSlack: "Slack",
       kindRoom: "룸",
+      scKind_direct: "직접 (봇 하나)",
+      scKind_room: "룸 (여러 봇)",
       filterArchived: "보관됨",
       sessionsEmpty: "이 필터에 해당하는 세션이 없습니다.",
       startTitle: "시작하기",
@@ -2165,9 +2205,32 @@
     return "navSessions";
   }
 
+  /* Names for screen readers in the markup: element id and text. */
+  const ARIA_LABELS = [
+    ["nav-sidebar", "ariaMainNav"], ["sidebar-close-btn", "closeNav"], ["bot-create-cancel-top", "cancel"],
+    ["bot-switcher", "ariaPickBot"], ["sidebar-session-add", "ariaNewSession"], ["feature-nav", "ariaPages"],
+    ["sidebar-bot-summary", "ariaBotSummary"], ["theme-segmented", "ariaTheme"], ["design-toggle", "ariaDensity"],
+    ["lang-toggle", "ariaLang"], ["logout-btn", "signOut"], ["mobile-menu-btn", "openNav"],
+    ["topbar-bot-pill", "ariaSwitchBot"], ["global-refresh-btn", "refresh"], ["sessions-filter-bar", "ariaSessionFilter"],
+    ["cc-kind-tabs", "ariaChannelKind"], ["chat-session-select", "ariaOpenChat"], ["composer-role-switch", "roleSwitchAria"],
+    ["composer-parent-clear", "parentClearAria"], ["mode-select", "ariaMode"], ["custom-pinned-input", "ariaCustomPinned"],
+    ["thinking-select", "ariaThinking"], ["tasks-kpi-bar", "ariaTaskFilter"], ["tasks-confirm-section", "needsConfirmTitle"],
+    ["mobile-bottom-nav", "ariaMobileNav"], ["mob-nav-more", "ariaMoreNav"], ["inspector-drawer", "inspectorTitle"],
+    ["inspector-close-btn", "closeInspector"]
+  ];
+
+  function applyAriaLabels() {
+    ARIA_LABELS.forEach(function (item) { byId(item[0]).setAttribute("aria-label", t(item[1])); });
+    ["sessions", "channels", "chat", "tasks", "team", "jev", "skills", "ontology", "cua"].forEach(function (view) {
+      const btn = byId("nav-" + view);
+      btn.setAttribute("title", t(viewTitleKey(view)) + " (" + btn.getAttribute("aria-keyshortcuts") + ")");
+    });
+  }
+
   function applyStaticI18n() {
     document.documentElement.lang = state.lang;
     document.title = t("title");
+    applyAriaLabels();
     applyPairingScreen();
     renderHosting();
     dom.authTokenLabel.textContent = t("authTokenLabel");
@@ -2208,15 +2271,10 @@
     dom.designToggleLabel.textContent = state.designMode === "compact" ? t("designCompact") : t("designFramed");
     dom.langToggle.textContent = t("langToggle");
     dom.logoutLabel.textContent = t("signOut");
-    dom.logoutBtn.setAttribute("aria-label", t("signOut"));
-    dom.mobileMenuBtn.setAttribute("aria-label", t("openNav"));
-    dom.sidebarCloseBtn.setAttribute("aria-label", t("closeNav"));
-    dom.inspectorCloseBtn.setAttribute("aria-label", t("closeInspector"));
     dom.inspectorTitle.textContent = t("inspectorTitle");
     dom.detailEmpty.textContent = t("detailEmpty");
     dom.needsYouLabel.textContent = t("needsYou");
     dom.globalRefreshLabel.textContent = t("refresh");
-    dom.globalRefreshBtn.setAttribute("aria-label", t("refresh"));
     dom.sessionsViewTitle.textContent = t("navSessions");
     dom.sessionsViewSubtitle.textContent = t("viewSessionsSubtitle");
     dom.sessionCreateToggle.textContent = t("newSessionBtn");
@@ -2224,6 +2282,8 @@
     dom.sessionCreateClose.textContent = t("cancel");
     dom.scTitleLabel.textContent = t("scTitle");
     dom.scKindLabel.textContent = t("scKind");
+    byId("sc-kind-direct").textContent = t("scKind_direct");
+    byId("sc-kind-room").textContent = t("scKind_room");
     dom.scBotLabel.textContent = t("scBot");
     dom.scChannelLabel.textContent = t("scChannel");
     dom.scThreadLabel.textContent = t("scThread");
@@ -2276,7 +2336,6 @@
     dom.customPinnedInput.setAttribute("placeholder", t("customPinnedPlaceholder"));
     dom.customPinnedApply.textContent = t("apply");
     dom.customPinnedCancel.textContent = t("cancel");
-    dom.composerRoleSwitch.setAttribute("aria-label", t("roleSwitchAria"));
     dom.roleChatBtn.textContent = t("roleChat");
     dom.roleCodingBtn.textContent = t("roleCoding");
     dom.labelCodingWorkspace.textContent = t("codingWorkspaceLabel");
@@ -2285,7 +2344,6 @@
     dom.requireConfirmLabel.textContent = t("requireConfirmLabel");
     dom.composerHint.textContent = t("composerHint");
     dom.resetChatBtn.textContent = t("resetChat");
-    dom.composerParentClear.setAttribute("aria-label", t("parentClearAria"));
     dom.composerOptionsToggle.textContent = state.composerOptionsOpen ? t("chatOptionsHide") : t("chatOptionsToggle");
     dom.tasksViewTitle.textContent = t("navTasks");
     dom.tasksViewSubtitle.textContent = t("viewTasksSubtitle");
@@ -10857,7 +10915,8 @@
     botEditor.detail = d;
     botEditor.saved = {
       name: safeStr(d.bot.name),
-      description: safeStr(d.bot.description),
+      // Changing it replaces both languages of a starter text.
+      description: localHalf(d.bot.description),
       avatar: d.bot.avatar || null,
       soul: safeStr(d.soul),
       mode: safeStr(d.bot.execution_mode) || "auto",

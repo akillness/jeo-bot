@@ -720,3 +720,51 @@ test("an address or a number of days that is refused is explained with the words
     assert.deepEqual(toasts, ["team.toml: line 3"], "a broken file has its own message");
   }
 });
+
+test("names for screen readers and tooltips follow the language of the page", () => {
+  const html = asset("index.html");
+  const list = asset("app.js").match(/^  const ARIA_LABELS = \[[\s\S]*?^  \];/m)[0];
+  const ARIA_LABELS = vm.runInNewContext(`${list}\nARIA_LABELS`);
+  const nodes = {};
+  const byId = (id) => {
+    const tag = html.match(new RegExp(`<[^>]*\\sid="${id}"[^>]*>`));
+    assert.ok(tag, `index.html has no #${id}`);
+    if (!nodes[id]) {
+      nodes[id] = new FakeNode("div");
+      const keys = tag[0].match(/aria-keyshortcuts="([^"]*)"/);
+      if (keys) nodes[id].setAttribute("aria-keyshortcuts", keys[1]);
+    }
+    return nodes[id];
+  };
+  const label = (lang) => {
+    const { page, texts } = pageParts(["applyAriaLabels", "viewTitleKey"], { ARIA_LABELS, byId }, lang);
+    page.applyAriaLabels();
+    return texts;
+  };
+  const { navChannels, navSessions } = label("ko");
+  const labelled = [...html.matchAll(/<[^>]*\s(aria-label|title)="[^>]*>/g)];
+  assert.ok(labelled.length > 30);
+  for (const [tag, name] of labelled) {
+    const id = tag.match(/\sid="([^"]+)"/)?.[1];
+    const said = nodes[id]?.getAttribute(name) ?? "";
+    assert.ok(HANGUL.test(said) || said.startsWith(navChannels), `${name} in ${tag}`);
+  }
+  assert.equal(nodes["nav-sessions"].getAttribute("title"), `${navSessions} (1)`);
+  label("en");
+  assert.equal(nodes["nav-sessions"].getAttribute("title"), "Bot Sessions (1)");
+  assert.ok(Object.values(nodes).every((n) => !HANGUL.test(n.getAttribute("aria-label") ?? "")));
+});
+
+test("the editor of a bot shows a starter text in the language of the page", async () => {
+  const bot = { name: "Nubi", description: "Researches things. 자료를 찾습니다." };
+  for (const [lang, half] of [["en", "Researches things."], ["ko", "자료를 찾습니다."]]) {
+    const botEditor = { seq: 0 };
+    const { page } = pageParts([...BASICS, "localHalf", "openBotEditor", "cloneJson"], {
+      state: { lang }, botEditor, botEditorDialog: () => ({ open: true }), byId: () => new FakeNode("div"),
+      apiFetch: async () => ({ ok: true, data: { bot } })
+    }, lang);
+    await page.openBotEditor("nubi");
+    assert.equal(botEditor.draft.description, half);
+    assert.equal(botEditor.saved.description, half, "nothing counts as changed");
+  }
+});
