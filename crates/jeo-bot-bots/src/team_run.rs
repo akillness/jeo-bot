@@ -729,16 +729,6 @@ fn harvest(db: &StateDb, facts: &RunFacts, item: &DelegationItem) -> Option<Step
         return None;
     }
     let Some(task) = facts.task(item.task_id) else {
-        // Its bot was deleted, and the task with it.
-        let lost = facts.last_attempt(item).filter(|a| a.outcome.is_none());
-        if let Some(attempt) = lost {
-            let judged = Judgement {
-                outcome: AttemptOutcome::Unavailable,
-                code: Some("bot_missing".to_string()),
-                cool_secs: None,
-            };
-            return Some(Step::CloseAttempt(item.id, attempt.attempt, judged, None));
-        }
         // Not started. An item cannot do without the result it was planned to use.
         let run = &facts.run;
         let mut needs = run
@@ -932,3 +922,6 @@ fn end_run(db: &StateDb, run: &DelegationRun, end: Step) -> Result<(), BotsError
     )?;
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+mod tests;

@@ -5,6 +5,7 @@
 //! nothing in it can name a bot outside the team, a right, a workspace or a mode.
 
 use crate::chat_history::cut;
+use crate::team_router::named_by_owner;
 use jeo_bot_agent::worker_router::{list_items, FLAG_CODING_AS_TEXT};
 use jeo_bot_ai::parse_first_json_object;
 use jeo_bot_policy::{escape_prompt_fence, escape_xml_attr, strip_ansi_bidi_and_controls};
@@ -776,6 +777,16 @@ fn note(
         let text = if ko { kor } else { en };
         Some((rank, text.to_string()))
     };
+    if let Some(named) = named_by_owner(run, item) {
+        let worker = worker_of(run, item);
+        if named != worker {
+            return pick(
+                0,
+                &format!("@{named} could not do it, so @{worker} did."),
+                &format!("@{named} 봇이 할 수 없어서 @{worker} 봇이 했습니다."),
+            );
+        }
+    }
     let flags = item.route.as_ref().map(|r| r.flags.as_slice());
     let as_text = flags.is_some_and(|f| f.iter().any(|f| f == FLAG_CODING_AS_TEXT));
     if as_text {
@@ -811,3 +822,6 @@ fn note(
     }
     None
 }
+
+#[cfg(test)]
+mod tests;

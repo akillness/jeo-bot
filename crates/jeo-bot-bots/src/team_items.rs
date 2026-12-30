@@ -492,3 +492,6 @@ pub(crate) fn acceptance_of(db: &StateDb, task_id: u64) -> Acceptance {
         _ => Acceptance::DoesNotHold,
     }
 }
+
+#[cfg(test)]
+mod tests;

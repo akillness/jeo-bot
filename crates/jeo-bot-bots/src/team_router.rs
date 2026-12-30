@@ -615,6 +615,17 @@ fn about_worker(worker: &TeamWorker, name: &str, description: &str) -> String {
     }
 }
 
+/// The bot the owner named for an item. Only the owner's own words can name a bot; what a
+/// model wrote is a suggestion.
+pub(crate) fn named_by_owner(run: &DelegationRun, item: &DelegationItem) -> Option<String> {
+    let named = team_mentions(&run.config, &run.request);
+    match named.as_slice() {
+        [] => None,
+        [one] => Some(one.clone()),
+        _ => item.suggested_worker.clone().filter(|s| named.contains(s)),
+    }
+}
+
 /// One item of a run, ready for `choose`.
 struct ItemJob {
     unit: Unit,
@@ -624,13 +635,7 @@ struct ItemJob {
 
 impl ItemJob {
     fn new(view: &TeamView, run: &DelegationRun, item: &DelegationItem) -> Self {
-        // Only the owner's own words can name a bot. What a model wrote is a suggestion.
-        let named = team_mentions(&run.config, &run.request);
-        let mention = match named.as_slice() {
-            [] => None,
-            [one] => Some(one.clone()),
-            _ => item.suggested_worker.clone().filter(|s| named.contains(s)),
-        };
+        let mention = named_by_owner(run, item);
         // For a plan of one item the owner's request counts, not the model's wording, so that
         // a rule that matched at the gate still matches.
         let text = if run.items.len() <= 1 {
