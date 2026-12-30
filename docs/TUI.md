@@ -43,6 +43,28 @@
 - `/agents [refresh]` displays installed/logged-in CLI agents and available model counts, syncing the model picker in place; `/role [chat|coding]` toggles plain prompt submission between chat and workspace-scoped coding runs, and `/code <prompt>` submits a coding-agent task directly (with 1-based HITL confirmation).
 - `/confirm <id> <n>` uses **1-based** numbering matching the confirmation card options and is executed atomically under SQLite `BEGIN IMMEDIATE` so wrong-task or duplicate approvals are rejected.
 
+## Working with the Team
+
+When [the bot team](./TEAM.md) is on, a normal message to the host bot can start a team run. Messages with a fixed model, account, agent or workspace, and `/followup`, stay with the host bot.
+
+**In the terminal UI**
+
+- The notice line says "The team works on it", with the number of the run. The parts appear as tasks in the sidebar.
+- A part that changes files waits for you like any other task: choose it and press `1`, `2` or `3`.
+- At the end the notice says `The team is done: #<task> has the answer`. Choose that task to read the whole answer.
+- There is no `/team` command here. If a plan or a part waits for a decision, the notice shows the command to run in another terminal, for example `jbs team approve <run>`.
+
+**In the plain chat** (`jbs --plain`, or `jbs chat --live`)
+
+| Command | Action |
+|---|---|
+| `/team` | Shows the open team run again and follows it |
+| `/team approve` | Starts a plan that waits for you |
+| `/team <part> done\|retry\|stop` | Answers a question about a part |
+| `/confirm <id> <n>` | Confirms a part that changes files |
+
+The answer is printed when the run is done. If you close the chat earlier, the run stays open and goes on when JeoBts runs again. A message that starts with `@<bot>` goes straight to that bot, without the team.
+
 ## `ThinkingLevel` (3-Tier Precedence & Provider Mapping)
 
 Precedence (highest to lowest):
@@ -63,7 +85,7 @@ Precedence (highest to lowest):
 
 ## Headless Parity & Plain Fallback
 
-> **Queue execution model**: Headless `jbs tasks submit` enqueues tasks into SQLite v5 (`tasks` / `task_events`; `kg.db` v1 is stored separately) without executing them in the submit process. Queued tasks are claimed and executed when `jbs` / `jbs tui` (or another process running `TaskExecutor`) is active. A `--dry-run` TUI/executor claims only queued tasks persisted with `--dry-run`, leaving live queued tasks untouched in `queued`. Passing `--bot <name>` requires an existing bot (unknown slugs fail cleanly without starting an executor). Persisted `--dry-run` flags and options remain enforced even when picked up by a live executor.
+> **Queue execution model**: Headless `jbs tasks submit` enqueues tasks into SQLite v10 (`tasks` / `task_events`; `kg.db` v1 is stored separately) without executing them in the submit process. Queued tasks are claimed and executed when `jbs` / `jbs tui` (or another process running `TaskExecutor`) is active. A `--dry-run` TUI/executor claims only queued tasks persisted with `--dry-run`, leaving live queued tasks untouched in `queued`. Passing `--bot <name>` requires an existing bot (unknown slugs fail cleanly without starting an executor). Persisted `--dry-run` flags and options remain enforced even when picked up by a live executor.
 
 ```bash
 jbs --plain
@@ -75,4 +97,4 @@ jbs tasks confirm <id> <choice_1_based> [--json]
 jbs tasks cancel <id> [--reason <text>] [--json]
 ```
 
-Task states and bounds (`MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6`) are mirrored in `rattle/crates/task_fsm` and persisted in SQLite v5 (`tasks` and `task_events` tables, secret-redacted, shared live via SSE with `jbs ui`).
+Task states and bounds (`MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6`) are mirrored in `rattle/crates/task_fsm` and persisted in SQLite v10 (`tasks` and `task_events` tables, secret-redacted, shared live via SSE with `jbs ui`).

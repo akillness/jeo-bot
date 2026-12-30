@@ -2,16 +2,16 @@
 
 > **Formal Verification Honesty**: `rattleCompilerExecuted: false`. Static parity between `rattle/crates/*` and `crates/jeo-bot-policy` is checked by `node scripts/check-rattle-parity.mjs`, while formal `rattle`/`antt` compilation requires x86-64 Linux + Bazel.
 
-## Storage Isolation (`state.db` v5 + `kg.db` v1)
+## Storage Isolation (`state.db` v10 + `kg.db` v1)
 
-- `~/.jeo-bot/state.db` (`user_version = 5`) stores tasks and queue events (`tasks`, `task_events`, `options_json`) alongside `bot_leases.lease_epoch`, `state_meta.pending_wal_scrub`, `bot_audit_events.task_id`, and `tasks.kg_episode_id`.
+- `~/.jeo-bot/state.db` (`user_version = 10`) stores tasks and queue events (`tasks`, `task_events`, `options_json`) alongside `bot_leases.lease_epoch`, `state_meta.pending_wal_scrub`, `bot_audit_events.task_id`, `tasks.kg_episode_id`, chat sessions, team runs and paired devices. Older databases are upgraded when JeoBts opens them. See [Architecture](./ARCHITECTURE.md) for the team tables.
 - `~/.jeo-bot/kg.db` (`user_version = 1`) is physically isolated with strict pragma ordering (`busy_timeout = 10000` before `journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, `secure_delete = ON`, `auto_vacuum = INCREMENTAL`, `wal_autocheckpoint = 1000`, `journal_size_limit = 8388608`, `max_page_count = 65536` / 256 MiB hard cap).
 - All FTS5 indexes (`kg_fts`, `episodic_fts`, `code_chunks_fts`, `skill_catalog_fts`) are synchronized exclusively by SQLite triggers (`AFTER INSERT/UPDATE/DELETE`) with zero direct `DELETE FROM <fts>` statements in Rust.
 - `jeo-bot-kg` depends only on `rusqlite` (bundled) and has zero `ureq` dependency; embedding and reranking are injected via `EmbeddingProvider` and `RerankClient` traits.
 
 ## Optional Local Daemon Assumptions
 
-All network calls are disabled by default (`~/.jeo-bot/jev.json`, `mode: "off"`) and degrade cleanly offline:
+The model router, tool gates and retrieval make no JEV calls by default (`~/.jeo-bot/jev.json`, `mode: "off"`). [The bot team](./TEAM.md) has its own switch: when you turn the team on, it asks `qev-gateway` which bot fits, unless you run `jbs team jev off`. Everything degrades cleanly offline:
 - `qev-gateway`: `http://127.0.0.1:8017/v1/systemone` (`--concurrency 1`, guarded by single-flight priority bulkhead)
 - `bge-m3-embed`: `http://127.0.0.1:18018/v1/embeddings` (`-np 2` semaphore, head-65%/tail-35% compression, HTTP 400 single half-budget retry)
 - `bge-reranker-v2-m3`: `http://127.0.0.1:18019/v1/rerank` (logit sigmoid calibration + deterministic negative-polarity filter)
@@ -25,6 +25,7 @@ All network calls are disabled by default (`~/.jeo-bot/jev.json`, `mode: "off"`)
 - `memory compact` triggers `AutoCompactMemoryHook` (`PostCompact`).
 - `memory forget` is fail-closed with a durable `pending_kg_forget:*` marker in `state.db` `state_meta`: it scrubs `kg.db` (strictly bot-scoped, exact matching without LIKE wildcard bugs, including ontology types/predicates/snapshots, `tool_output_recall.cmd`, `kg_episodes.source_ref`, and `.quarantine/` files) BEFORE removing `state.db` rows, and propagates errors on lock/IO failure.
 - `JevRuntimeMode::Shadow` logs comparisons into `jev_shadow_log` only and NEVER alters routing, thinking level, tool gates, or `evaluate-run` retry behavior.
+- `route-worker` asks JEV which team bot fits a request or a part of it, and whether a request holds several jobs. It has a 300 ms limit, reads the address from `qev_gateway_url` in `jev.json` and accepts loopback addresses only. Without an answer, the word rules of the team decide. The mode belongs to the team (`jbs team jev off|watch|assist|strict`), not to `jev.json`. Comparisons go into `jev_shadow_log` without the text of the request; `jbs team report` reads them.
 - Thinking precedence preserves `session > bot > global` (`--thinking max` overrides bot `low`); bot `thinking` caps automatic / JEV-selected thinking levels only.
 - Corrupt `jev.json` surfaces an error in `ask`, `complete_chat` (router path), and `authorize_tool_guarded` instead of silently degrading to `off`.
 - `jbs evolve kg|skill|jev|code` commands validate bot existence; `skill approve` verifies live on-disk `content_sha256` (fail-closed if missing); `skill retire` computes quarantine days strictly from DB `quarantined_at`.
@@ -59,7 +60,7 @@ All network calls are disabled by default (`~/.jeo-bot/jev.json`, `mode: "off"`)
 - `jbs evolve skill approve <bot> <skill> --confirm-owner [--json]`
 - `jbs evolve skill retire <bot> <skill> --confirm-owner [--json]`
 - `jbs evolve jev status [--json]`
-- `jbs evolve jev shadow-report [--json]`
+- `jbs evolve jev shadow-report [--json]` (for the picks of the team, use `jbs team report [--json]`)
 - `jbs evolve code index <bot> [--json]`
 - `jbs evolve code search <bot> <query> [--limit <n>] [--json]`
 

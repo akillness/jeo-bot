@@ -2,6 +2,40 @@
 
 All notable changes to `JeoBts` (formerly `jeo-bot`) are documented in this file.
 
+## [0.0.4] - 2026-12-31
+
+JeoBts bots can now work as a team, keep running in the background and be used from your phone. Installers replace the manual download. **Before you update:** `state.db` moves to schema version 10. Version 0.0.3 cannot open it afterwards, so copy `~/.jeo-bot` first if you may want to go back.
+
+### New
+
+- **A team of bots**: One bot, the host, takes your request. It answers alone, passes the request to one bot, or splits it into parts for several bots and writes one final answer. Eight starter bots are ready to add: Jeo (host), Nubi (research), Dalkak (code), Kkom (review), Tok (messages), Jaekkak (schedule), Memo (notes) and Pixel (design). Set the team up on the **Team** page of the Web UI or with `jbs team templates install --all` and `jbs team enable`. After that, write to the host in the Web UI, the TUI or plain chat, or use `jbs team run "<text>"`. See [`docs/TEAM.md`](./docs/TEAM.md).
+- **You decide what the team may do**: Starter bots are read-only. A part that changes files runs only on a bot that you allowed to do so, and always waits for your confirmation. You can also confirm every plan or every step. If it is unclear whether a file change worked, the team asks you instead of trying again. The answer names the parts that did not work out.
+- **See and correct why a bot was picked**: `jbs team route "<text>"` and "Try it" on the Team page show who would take a request without running anything. `jbs team why` explains past picks, and `jbs team report` and `jbs team eval` show how well the picks work. Your own rules and groups come before the word rules.
+- **JEV can help to choose**: If you run JEV, it is asked first, with a limit of 300 ms per decision. It can only choose among bots that are allowed to do the work. Without an answer the word rules decide. `jbs team jev off|watch|assist|strict` sets how much it counts.
+- **Runs in the background**: `jbs service install` starts the Web UI now and at every login (launchd on macOS, a systemd user unit on Linux, a scheduled task on Windows). `status`, `logs`, `start`, `stop` and `uninstall` manage it, and `--dry-run` shows what would be written.
+- **Use from a phone or another computer**: Save the address of your own tunnel, such as Tailscale, under **Devices & hosting** or start with `--public-origin`. Connect a device with a one-time pairing code or its QR code, and install the page as an app. A paired device can chat, start and stop work, and confirm it, including changes to files. It cannot change settings. On request, schedules run while the Web UI is open and channel listeners start again after a restart. See [`docs/HOSTING.md`](./docs/HOSTING.md).
+- **Installers**: `.pkg` for macOS, a setup program for Windows, `.deb` and `.tar.gz` for Linux, and install scripts for all three. Linux ARM64 and Windows ARM64 are new. The installers are not signed yet, so the system asks before the first start.
+- **Bun and npm need no manual download any more**: The first `jbs` fetches the program of the same version once and checks its size and SHA-256. The package still has no `postinstall` script. On macOS and Linux it also works with Bun alone.
+- **Pictures and personality for bots**: The bot editor in the Web UI, and `--avatar`, `--soul-file`, `--skills`, `--tools` and `--clear` on the command line.
+- **A key for other programs**: `jbs proxy-key` prints a key that opens only the model routes of `jbs serve`. Use it instead of the token in `daemon.token`, which opens everything.
+
+### Changed
+
+- **People in Discord and Slack channels never chat with an agent that has tools.** Bots answer them through `claude`, `pi`, `jeo` or an API provider. If a bot in a channel is fixed to `codex`, `agy`, `gemini` or `opencode`, give it one of those instead.
+- **Programs cannot confirm for you**: `owner_confirmed` is ignored on `/rpc`. Confirm in the Web UI, the TUI or with `jbs`.
+- **The Web UI opens with the host of your team** and in the language of your browser.
+- **The launcher prefers the program of its own version.** Older files in `~/.jeo-bot/bin` no longer win over it. `JEO_BOT_BIN` still does.
+
+### Fixed
+
+- **Cancel and time limits really stop the work**: The agent and the commands it has started are ended, and a cancelled call no longer counts as a provider failure.
+- **Sessions keep their settings**: Chat, coding, room and channel turns use the mode, thinking level and workspace that you set for the session. The message box shows the same values.
+- **Confirming once is enough**: A confirmed task does not ask again and creates no second task.
+- **Follow-up tasks wait for the task before them**, so they see its answer. Tasks are no longer marked as failed because the computer was asleep.
+- **Rooms**: A slow or failing bot no longer keeps the others from answering. The history shows the latest messages instead of the oldest ones.
+- **Channels**: A message that can never be answered no longer blocks the ones after it. A repeated message asks only the bots that failed. Slack threads that a bot has answered in are followed.
+- **Web UI**: Cards show the current state while you use them, and buttons keep the focus when events arrive. Switching bots or sessions leaves the open room. Bots that were removed elsewhere disappear with their open session. Open tasks and rooms are loaded again after a lost connection.
+
 ## [0.0.3] - 2026-12-29
 
 Wave 7 self-improvement fixes addressing verified findings from the live Gemini Web (`Neon, Pro`) review (5 real bugs fixed, 6 already mitigated in code, 3 deferred with technical rationale). *(Claude review cadence: `2/5` toward next scheduled review at Wave 10.)*

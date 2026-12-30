@@ -16,4 +16,4 @@ Repository instructions for AI agents working on `JeoBts`:
    - `node scripts/check-version.mjs`
    - `node scripts/check-rattle-parity.mjs`
    - `node scripts/check-package.mjs`
-   - `node --test test/npm-cli.test.mjs`
+   - `npm test` (npm, Bun, Web UI, launcher and packaging tests)
