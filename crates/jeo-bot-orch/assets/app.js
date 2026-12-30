@@ -1189,6 +1189,7 @@
     taskDetailFetchSeq: 0,
     lastRenderedDetailTaskId: null,
     isComposing: false,
+    pressedTarget: null,
     providersRenderDeferred: false,
     searchComposing: false,
     searchTimer: null
@@ -1526,6 +1527,62 @@
     while (node.firstChild) {
       node.removeChild(node.firstChild);
     }
+  }
+
+  // Signature each keyed node was last built from.
+  const renderedSigs = new WeakMap();
+
+  // Remember which `data-action` control holds focus so a rebuild of `container` can hand it back.
+  function captureActionFocus(container) {
+    const active = document.activeElement;
+    const action = active && container.contains(active) ? active.getAttribute("data-action") : null;
+    return function () {
+      if (!action || container.contains(document.activeElement)) return;
+      const nodes = container.querySelectorAll("[data-action]");
+      for (let i = 0; i < nodes.length; i += 1) {
+        if (nodes[i].getAttribute("data-action") !== action) continue;
+        // A disabled control cannot take focus, so keep it on the card until the control is back.
+        const target = nodes[i].disabled ? nodes[i].closest("[tabindex='-1'][data-action]") : nodes[i];
+        if (target) target.focus({ preventScroll: true });
+        return;
+      }
+    };
+  }
+
+  // A card must not be replaced while the user edits a field in it, is pressing a control in it,
+  // or waits for a request it started.
+  function isCardHeld(card) {
+    const active = document.activeElement;
+    if (active && card.contains(active) && isEditableElement(active)) return true;
+    if (state.pressedTarget && card.contains(state.pressedTarget)) return true;
+    return card.hasAttribute("data-busy");
+  }
+
+  // Make `container` show `items` in order. A child whose signature did not change keeps its node, so
+  // focus survives and an aria-live region announces only what is new.
+  function reconcileChildren(container, items, keyOf, sigOf, build) {
+    const restoreFocus = captureActionFocus(container);
+    const keys = items.map(keyOf);
+    const wanted = new Set(keys);
+    const existing = new Map();
+    Array.prototype.slice.call(container.childNodes).forEach(function (node) {
+      const key = node.getAttribute ? node.getAttribute("data-node-key") : null;
+      if (key !== null && wanted.has(key)) existing.set(key, node);
+      else container.removeChild(node);
+    });
+    for (let i = 0; i < items.length; i += 1) {
+      const sig = sigOf(items[i]);
+      const prev = existing.get(keys[i]) || null;
+      let node = prev;
+      if (!prev || renderedSigs.get(prev) !== sig) {
+        node = build(items[i]);
+        node.setAttribute("data-node-key", keys[i]);
+        renderedSigs.set(node, sig);
+        if (prev) container.replaceChild(node, prev);
+      }
+      if (container.childNodes[i] !== node) container.insertBefore(node, container.childNodes[i] || null);
+    }
+    restoreFocus();
   }
 
   function svgEl(tag, attrs) {
@@ -3862,6 +3919,7 @@
     dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiExecutor"), exLabel, "", ex.enabled && !ex.dry_run ? "is-ok" : "", true));
 
     // Filter Tabs
+    const restoreTabFocus = captureActionFocus(dom.sessionsFilterBar);
     clearNode(dom.sessionsFilterBar);
     for (let i = 0; i < SESSION_FILTERS.length; i += 1) {
       const f = SESSION_FILTERS[i];
@@ -3876,6 +3934,7 @@
       btn.type = "button";
       btn.setAttribute("role", "tab");
       btn.setAttribute("aria-selected", state.sessionFilter === f ? "true" : "false");
+      btn.setAttribute("data-action", "session-filter:" + f);
       btn.appendChild(el("span", "", lbl));
       btn.appendChild(el("span", "filter-tab-count", (f === "archived" && !state.archivedSessionsLoaded) ? "…" : String(count)));
       btn.addEventListener("click", (function (fk) {
@@ -3887,17 +3946,16 @@
       })(f));
       dom.sessionsFilterBar.appendChild(btn);
     }
+    restoreTabFocus();
 
-    // Sessions Grid (skip replacing focused card to preserve active typing)
+    // Sessions Grid (skip replacing a held card to preserve active typing)
     const filtered = state.sessionFilter === "archived"
       ? (state.archivedSessionsLoaded ? state.archivedSessions : state.sessions.filter(function (s) { return s.status === "archived"; }))
       : state.sessions.filter(function (s) {
         if (state.sessionFilter === "all") return s.status !== "archived";
         return s.kind === state.sessionFilter && s.status !== "archived";
       });
-    const activeEl = document.activeElement;
-    const focusedCard = activeEl ? activeEl.closest(".session-card[data-session-card]") : null;
-    const focusedId = focusedCard ? focusedCard.getAttribute("data-session-card") : null;
+    const restoreFocus = captureActionFocus(dom.sessionsGrid);
 
     if (filtered.length === 0) {
       clearNode(dom.sessionsGrid);
@@ -3926,7 +3984,7 @@
         const sid = String(s.id);
         desiredIds.add(sid);
         const existing = existingById[sid] || null;
-        if (existing && focusedId === sid) continue;
+        if (existing && isCardHeld(existing)) { state.dirty.sessions = true; continue; }
         const card = buildSessionCard(s);
         if (existing) dom.sessionsGrid.replaceChild(card, existing);
         else dom.sessionsGrid.appendChild(card);
@@ -3936,6 +3994,7 @@
           dom.sessionsGrid.removeChild(existingById[sid]);
         }
       });
+      restoreFocus();
     }
 
     renderFleetBots();
@@ -4028,16 +4087,20 @@
     });
     const dispBtn = el("button", "btn btn-primary btn-xs", t("sessionDispatchBtn"));
     dispBtn.type = "button";
+    dispBtn.setAttribute("data-action", "session-dispatch:" + sid);
     const submitDispatch = async function () {
       if (dispBtn.disabled) return;
       const prompt = dispInp.value.trim();
       if (!prompt) { showToast(t("toastEmptyPrompt"), "warn"); return; }
       dispBtn.disabled = true;
+      card.setAttribute("data-busy", "1");
       let ok = false;
       try {
         ok = await dispatchSession(s.id, prompt, "send");
       } finally {
         dispBtn.disabled = false;
+        card.removeAttribute("data-busy");
+        scheduleRender({ sessions: true });
       }
       if (ok) {
         dispInp.value = "";
@@ -4060,6 +4123,7 @@
     if (s.kind === "discord" || s.kind === "slack") {
       const pollBtn = el("button", "btn btn-ghost btn-xs", t("sessionPollOnceBtn"));
       pollBtn.type = "button";
+      pollBtn.setAttribute("data-action", "session-poll:" + sid);
       pollBtn.addEventListener("click", function () { dispatchSession(s.id, "", "poll_once"); });
       dispRow.appendChild(pollBtn);
     }
@@ -4070,11 +4134,13 @@
     const leftActs = el("div", "session-actions-group");
     const openBtn = el("button", "btn btn-accent btn-xs", t("sessionOpen"));
     openBtn.type = "button";
+    openBtn.setAttribute("data-action", "session-open:" + sid);
     openBtn.addEventListener("click", function () { openSessionInChat(s.id); });
     leftActs.appendChild(openBtn);
 
     const saveBtn = el("button", "btn btn-ghost btn-xs", t("sessionSave"));
     saveBtn.type = "button";
+    saveBtn.setAttribute("data-action", "session-save:" + sid);
     saveBtn.addEventListener("click", function () {
       const patch = { mode: modeInp.value.trim() || null, thinking: thinkSel.value || null };
       if (s.kind !== "room" && botSel.value) patch.bot_slug = botSel.value;
@@ -4087,17 +4153,20 @@
     if (s.status === "archived") {
       const resBtn = el("button", "btn btn-ghost btn-xs", t("sessionRestore"));
       resBtn.type = "button";
+      resBtn.setAttribute("data-action", "session-restore:" + sid);
       resBtn.addEventListener("click", function () { updateSession(s.id, { status: "active" }); });
       rightActs.appendChild(resBtn);
     } else {
       const pBtn = el("button", "btn btn-ghost btn-xs", s.status === "paused" ? t("sessionResume") : t("sessionPause"));
       pBtn.type = "button";
+      pBtn.setAttribute("data-action", "session-pause:" + sid);
       pBtn.addEventListener("click", function () {
         updateSession(s.id, { status: s.status === "paused" ? "active" : "paused" });
       });
       rightActs.appendChild(pBtn);
       const archBtn = el("button", "btn btn-ghost btn-xs", t("sessionArchive"));
       archBtn.type = "button";
+      archBtn.setAttribute("data-action", "session-archive:" + sid);
       archBtn.addEventListener("click", function () { updateSession(s.id, { status: "archived" }); });
       rightActs.appendChild(archBtn);
     }
@@ -4105,6 +4174,7 @@
     const isConfirmDel = state.pendingConfirmKey === delKey;
     const delBtn = el("button", "btn btn-danger btn-xs", isConfirmDel ? t("sessionConfirmDelete") : t("sessionDelete"));
     delBtn.type = "button";
+    delBtn.setAttribute("data-action", "session-delete:" + sid);
     delBtn.addEventListener("click", function () {
       if (isConfirmDel) deleteSession(s.id);
       else { state.pendingConfirmKey = delKey; renderSessionsView(); }
@@ -4116,6 +4186,8 @@
   }
 
   function renderFleetBots() {
+    if (isCardHeld(dom.fleetBotsGrid)) { state.dirty.sessions = true; return; }
+    const restoreFocus = captureActionFocus(dom.fleetBotsGrid);
     clearNode(dom.fleetBotsGrid);
     if (state.bots.length === 0) {
       dom.fleetBotsGrid.appendChild(el("div", "empty-state", t("fleetBotsEmpty")));
@@ -4146,6 +4218,7 @@
       const acts = el("div", "session-actions-group");
       const pBtn = el("button", "btn btn-ghost btn-xs", b.paused ? t("botResume") : t("botPause"));
       pBtn.type = "button";
+      pBtn.setAttribute("data-action", "bot-pause:" + b.slug);
       pBtn.addEventListener("click", (function (slug, isPaused) {
         return function () { toggleBotPause(slug, !isPaused); };
       })(b.slug, Boolean(b.paused)));
@@ -4155,6 +4228,7 @@
       const confirming = state.pendingConfirmKey === rmKey;
       const rmBtn = el("button", "btn btn-danger btn-xs", confirming ? t("botConfirmRemove") : t("botRemove"));
       rmBtn.type = "button";
+      rmBtn.setAttribute("data-action", "bot-remove:" + b.slug);
       rmBtn.addEventListener("click", (function (slug, k, isConf) {
         return function () {
           if (isConf) removeBot(slug);
@@ -4165,9 +4239,12 @@
       card.appendChild(acts);
       dom.fleetBotsGrid.appendChild(card);
     }
+    restoreFocus();
   }
 
   function renderFleetRooms() {
+    if (isCardHeld(dom.fleetRoomsGrid)) { state.dirty.sessions = true; return; }
+    const restoreFocus = captureActionFocus(dom.fleetRoomsGrid);
     clearNode(dom.fleetRoomsGrid);
     if (state.rooms.length === 0) {
       dom.fleetRoomsGrid.appendChild(el("div", "empty-state", t("roomsEmpty")));
@@ -4199,6 +4276,7 @@
       const acts = el("div", "session-actions-group");
       const openBtn = el("button", "btn btn-accent btn-xs", t("roomOpen"));
       openBtn.type = "button";
+      openBtn.setAttribute("data-action", "room-open:" + rm.id);
       openBtn.addEventListener("click", (function (room) {
         return function () {
           const matching = state.sessions.find(function (s) { return s.kind === "room" && String(s.room_id) === String(room.id); });
@@ -4215,6 +4293,7 @@
 
       const stopBtn = el("button", "btn btn-confirm btn-xs", t("roomStop"));
       stopBtn.type = "button";
+      stopBtn.setAttribute("data-action", "room-stop:" + rm.id);
       stopBtn.addEventListener("click", (function (rid) {
         return function () { stopRoom(rid); };
       })(rm.id));
@@ -4224,6 +4303,7 @@
       const confirming = state.pendingConfirmKey === rmKey;
       const rmBtn = el("button", "btn btn-danger btn-xs", confirming ? t("roomConfirmRemove") : t("roomRemove"));
       rmBtn.type = "button";
+      rmBtn.setAttribute("data-action", "room-remove:" + rm.id);
       rmBtn.addEventListener("click", (function (rid, k, isConf) {
         return function () {
           if (isConf) removeRoom(rid);
@@ -4234,6 +4314,7 @@
       card.appendChild(acts);
       dom.fleetRoomsGrid.appendChild(card);
     }
+    restoreFocus();
   }
 
   /* Discord & Slack Channels View */
@@ -4269,10 +4350,8 @@
     grid.appendChild(makeIngressItem("discord", state.ingressPaths.discord, t("ingressDiscordSig")));
     dom.ingressBanner.appendChild(grid);
 
-    // Channel Cards Grid (preserve focused card during SSE)
-    const activeEl = document.activeElement;
-    const focusedCard = activeEl ? activeEl.closest(".channel-card[data-channel-card]") : null;
-    const focusedName = focusedCard ? focusedCard.getAttribute("data-channel-card") : null;
+    // Channel Cards Grid (skip replacing a held card during SSE)
+    const restoreFocus = captureActionFocus(dom.channelsGrid);
 
     if (state.channels.length === 0) {
       clearNode(dom.channelsGrid);
@@ -4297,7 +4376,7 @@
       const ch = state.channels[i];
       desired.add(ch.name);
       const existing = existingByName[ch.name] || null;
-      if (existing && focusedName === ch.name) continue;
+      if (existing && isCardHeld(existing)) { state.dirty.channels = true; continue; }
       const card = buildChannelCard(ch);
       if (existing) dom.channelsGrid.replaceChild(card, existing);
       else dom.channelsGrid.appendChild(card);
@@ -4307,6 +4386,7 @@
         dom.channelsGrid.removeChild(existingByName[nm]);
       }
     });
+    restoreFocus();
   }
 
   function makeEnvPill(label, envName, isSet) {
@@ -4393,6 +4473,7 @@
     if (isRunning) {
       const stopBtn = el("button", "btn btn-danger btn-xs", t("pollStop"));
       stopBtn.type = "button";
+      stopBtn.setAttribute("data-action", "channel-listen:" + ch.name);
       stopBtn.addEventListener("click", function () {
         channelAction(ch.name, "/listen/stop", {}, t("channelToastPollStop") + ch.name);
       });
@@ -4400,6 +4481,7 @@
     } else {
       const startBtn = el("button", "btn btn-primary btn-xs", t("pollStart"));
       startBtn.type = "button";
+      startBtn.setAttribute("data-action", "channel-listen:" + ch.name);
       startBtn.addEventListener("click", function () {
         const secs = Math.max(5, Number(intInp.value || 15));
         channelAction(ch.name, "/listen/start", { interval_secs: secs, dry_run: dryCb.checked }, t("channelToastPollStart") + ch.name);
@@ -4436,16 +4518,20 @@
     });
     const sendBtn = el("button", "btn btn-ghost btn-xs", t("channelSendBtn"));
     sendBtn.type = "button";
+    sendBtn.setAttribute("data-action", "channel-send:" + ch.name);
     const submitSend = async function () {
       if (sendBtn.disabled) return;
       const txt = sendInp.value.trim();
       if (!txt) { showToast(t("toastEmptyPrompt"), "warn"); return; }
       sendBtn.disabled = true;
+      card.setAttribute("data-busy", "1");
       let ok = false;
       try {
         ok = await channelAction(ch.name, "/send", { text: txt, dry_run: state.executor.dry_run ? true : false }, t("channelToastSent"));
       } finally {
         sendBtn.disabled = false;
+        card.removeAttribute("data-busy");
+        scheduleRender({ channels: true });
       }
       if (ok) {
         sendInp.value = "";
@@ -4469,6 +4555,7 @@
     const leftActs = el("div", "session-actions-group");
     const testBtn = el("button", "btn btn-ghost btn-xs", t("channelTest"));
     testBtn.type = "button";
+    testBtn.setAttribute("data-action", "channel-test:" + ch.name);
     testBtn.addEventListener("click", function () {
       channelAction(ch.name, "/test", { dry_run: state.executor.dry_run ? true : false }, t("channelToastTested") + ch.name);
     });
@@ -4476,11 +4563,13 @@
 
     const editBtn = el("button", "btn btn-ghost btn-xs", t("channelEdit"));
     editBtn.type = "button";
+    editBtn.setAttribute("data-action", "channel-edit:" + ch.name);
     editBtn.addEventListener("click", function () { openChannelCreateForm(ch); });
     leftActs.appendChild(editBtn);
 
     const cursorBtn = el("button", "btn btn-ghost btn-xs", t("channelResetCursor"));
     cursorBtn.type = "button";
+    cursorBtn.setAttribute("data-action", "channel-cursor:" + ch.name);
     cursorBtn.addEventListener("click", function () {
       channelAction(ch.name, "/reset-cursor", {}, t("channelToastCursorReset") + ch.name);
     });
@@ -4488,6 +4577,7 @@
 
     const mkSessBtn = el("button", "btn btn-accent btn-xs", t("channelCreateSession"));
     mkSessBtn.type = "button";
+    mkSessBtn.setAttribute("data-action", "channel-session:" + ch.name);
     mkSessBtn.addEventListener("click", async function () {
       const res = await apiFetch("/api/ui/sessions", {
         method: "POST",
@@ -4511,6 +4601,7 @@
     const expanded = state.expandedChannelAudit.has(ch.name);
     const auditBtn = el("button", "btn btn-ghost btn-xs", t("channelAuditToggle"));
     auditBtn.type = "button";
+    auditBtn.setAttribute("data-action", "channel-audit:" + ch.name);
     auditBtn.addEventListener("click", function () {
       if (expanded) state.expandedChannelAudit.delete(ch.name);
       else state.expandedChannelAudit.add(ch.name);
@@ -4522,6 +4613,7 @@
     const confirming = state.pendingConfirmKey === rmKey;
     const rmBtn = el("button", "btn btn-danger btn-xs", confirming ? t("channelConfirmRemove") : t("channelRemove"));
     rmBtn.type = "button";
+    rmBtn.setAttribute("data-action", "channel-remove:" + ch.name);
     rmBtn.addEventListener("click", function () {
       if (confirming) {
         state.pendingConfirmKey = null;
@@ -4615,8 +4707,23 @@
     return list;
   }
 
+  function syncConfirmCards(container, tasks, compactMode) {
+    reconcileChildren(container, tasks, function (task) {
+      return "confirm:" + task.id;
+    }, function (task) {
+      return JSON.stringify([
+        state.lang, compactMode, task.bot_slug, task.dry_run, task.confirm_question, task.confirm_options,
+        task.title || task.prompt, state.pendingConfirm.has(task.id), state.pendingCancel.has(task.id)
+      ]);
+    }, function (task) {
+      return buildConfirmCard(task, compactMode);
+    });
+  }
+
   function buildConfirmCard(task, compactMode) {
     const card = el("div", "confirm-card");
+    card.setAttribute("tabindex", "-1");
+    card.setAttribute("data-action", "confirm-card:" + task.id);
     const head = el("div", "confirm-card-head");
     const idLine = el("div", "confirm-card-idline");
     idLine.appendChild(el("span", "task-id", "#" + task.id));
@@ -4628,6 +4735,7 @@
     const headActions = el("div", "msg-actions");
     const inspectBtn = el("button", "btn btn-ghost btn-xs", t("viewDetail"));
     inspectBtn.type = "button";
+    inspectBtn.setAttribute("data-action", "confirm-detail:" + task.id);
     inspectBtn.setAttribute("data-inspect-task", String(task.id));
     inspectBtn.setAttribute("data-inspect-source", compactMode ? "chat-confirm" : "tasks-confirm");
     inspectBtn.addEventListener("click", function () { openInspector(task.id, inspectBtn); });
@@ -4636,6 +4744,7 @@
     const isCancelling = state.pendingCancel.has(task.id);
     const cancelBtn = el("button", "btn btn-danger btn-xs", isCancelling ? t("cancelling") : t("cancel"));
     cancelBtn.type = "button";
+    cancelBtn.setAttribute("data-action", "confirm-cancel:" + task.id);
     cancelBtn.disabled = isCancelling;
     cancelBtn.addEventListener("click", function () { cancelTask(task.id); });
     headActions.appendChild(cancelBtn);
@@ -4658,6 +4767,7 @@
       const choiceClass = "confirm-choice-btn " + (idx === 0 ? "is-primary-choice" : ((isCancelOpt || (options.length >= 3 && idx === options.length - 1)) ? "is-danger-choice" : "is-neutral-choice"));
       const btn = el("button", choiceClass);
       btn.type = "button";
+      btn.setAttribute("data-action", "confirm-choice:" + task.id + ":" + idx);
       btn.disabled = busy;
       btn.appendChild(el("span", "choice-idx", "[" + (idx + 1) + "]"));
       btn.appendChild(document.createTextNode(busy ? t("confirming") : label));
@@ -4783,12 +4893,11 @@
     dom.threadHeaderMeta.appendChild(el("span", "", safeStr(room.name || "Room") + " · " + members.map(function (m) { return "@" + m; }).join(", ")));
     dom.threadHeaderMeta.appendChild(el("span", "task-time", messages.length + " " + t("roomMessagesLabel")));
 
-    clearNode(dom.threadList);
     if (messages.length === 0) {
+      clearNode(dom.threadList);
       dom.threadList.appendChild(el("div", "empty-state", t("roomEmpty")));
     } else {
-      for (let i = 0; i < messages.length; i += 1) {
-        const m = messages[i];
+      const buildRoomMessage = function (m) {
         const sender = safeStr(m.sender || m.sender_bot || m.author || m.role || "owner");
         const isUser = sender === "user" || sender === "owner" || sender === "human" || m.role === "user";
         const bodyTxt = safeStr(m.text || m.body || m.content || "");
@@ -4808,11 +4917,15 @@
           const wrap = el("div", "msg-row-with-avatar");
           wrap.appendChild(el("span", "bot-avatar is-sm bot-av-" + botColorIndex(sender), botMonogram(sender)));
           wrap.appendChild(row);
-          dom.threadList.appendChild(wrap);
-        } else {
-          dom.threadList.appendChild(row);
+          return wrap;
         }
-      }
+        return row;
+      };
+      reconcileChildren(dom.threadList, messages, function (m) {
+        return "room:" + safeStr(room.id) + ":" + safeStr(m.sequence !== undefined ? m.sequence : m.seq);
+      }, function (m) {
+        return state.lang + "|" + formatTimestamp(m.created_at, true) + "|" + JSON.stringify(m);
+      }, buildRoomMessage);
     }
 
     if (forceScrollBottom || wasNearBottom) {
@@ -4852,21 +4965,25 @@
       return task.state === "needs_confirm" && bot && task.bot_slug !== bot.slug;
     });
     const bannerTasks = pendingForBot.length > 0 ? pendingForBot : pendingOther;
-    clearNode(dom.chatConfirmBanner);
     if (bannerTasks.length === 0) {
+      clearNode(dom.chatConfirmBanner);
       dom.chatConfirmBanner.hidden = true;
     } else {
       dom.chatConfirmBanner.hidden = false;
-      const inner = el("div", "inline-confirm-inner");
-      const maxCards = window.innerWidth <= 768 ? 1 : 2;
-      for (let i = 0; i < Math.min(bannerTasks.length, maxCards); i += 1) {
-        inner.appendChild(buildConfirmCard(bannerTasks[i], true));
+      const restoreFocus = captureActionFocus(dom.chatConfirmBanner);
+      let inner = dom.chatConfirmBanner.firstElementChild;
+      if (!inner) {
+        inner = el("div", "inline-confirm-inner");
+        dom.chatConfirmBanner.appendChild(inner);
       }
+      const maxCards = window.innerWidth <= 768 ? 1 : 2;
+      syncConfirmCards(inner, bannerTasks.slice(0, maxCards), true);
       if (bannerTasks.length > maxCards) {
         const moreBar = el("div", "inline-confirm-more-bar");
         const remaining = bannerTasks.length - maxCards;
         const moreBtn = el("button", "btn btn-confirm btn-xs", t("inlineConfirmMorePrefix") + remaining + t("inlineConfirmMoreSuffix"));
         moreBtn.type = "button";
+        moreBtn.setAttribute("data-action", "confirm-more");
         moreBtn.addEventListener("click", function () {
           state.filter = "needs_confirm";
           setActiveView("tasks");
@@ -4875,12 +4992,12 @@
         moreBar.appendChild(moreBtn);
         inner.appendChild(moreBar);
       }
-      dom.chatConfirmBanner.appendChild(inner);
+      restoreFocus();
     }
 
     clearNode(dom.threadHeaderMeta);
-    clearNode(dom.threadList);
     if (!bot) {
+      clearNode(dom.threadList);
       dom.threadList.appendChild(el("div", "empty-state", t("toastNoBot")));
       renderComposerParentBar();
       return;
@@ -4907,13 +5024,13 @@
     dom.threadHeaderMeta.appendChild(el("span", "task-time", rightParts.join(" · ")));
 
     if (turns.length === 0) {
+      clearNode(dom.threadList);
       dom.threadList.appendChild(el("div", "empty-state", t("threadEmpty")));
       renderComposerParentBar();
       return;
     }
 
-    for (let i = 0; i < turns.length; i += 1) {
-      const task = turns[i];
+    const buildTurn = function (task) {
       const turn = el("div", "thread-turn");
 
       const userRow = el("div", "msg-row is-user");
@@ -4968,6 +5085,7 @@
       const actions = el("div", "msg-actions");
       const replyBtn = el("button", "btn btn-ghost btn-xs", t("replyTurn"));
       replyBtn.type = "button";
+      replyBtn.setAttribute("data-action", "turn-reply:" + task.id);
       replyBtn.addEventListener("click", (function (taskId) {
         return function () {
           state.replyParentId = taskId;
@@ -4981,6 +5099,7 @@
 
       const inspectBtn = el("button", "btn btn-ghost btn-xs", t("viewDetail"));
       inspectBtn.type = "button";
+      inspectBtn.setAttribute("data-action", "turn-detail:" + task.id);
       inspectBtn.setAttribute("data-inspect-task", String(task.id));
       inspectBtn.setAttribute("data-inspect-source", "chat");
       inspectBtn.addEventListener("click", (function (taskId, btnEl) {
@@ -4992,8 +5111,18 @@
       botBubble.appendChild(footer);
       botRow.appendChild(botBubble);
       turn.appendChild(botRow);
-      dom.threadList.appendChild(turn);
-    }
+      return turn;
+    };
+    reconcileChildren(dom.threadList, turns, function (task) {
+      return "turn:" + task.id;
+    }, function (task) {
+      return JSON.stringify([
+        state.lang, task.id === state.selectedTaskId, task.state, task.stage, task.bot_slug, task.dry_run,
+        task.parent_task_id, formatTimestamp(task.created_at, true), task.prompt || task.title,
+        task.result_text, task.error_text, task.confirm_question, routeBadgeText(task),
+        thinkingBadgeText(task), task.fallback_count, task.latency_ms
+      ]);
+    }, buildTurn);
 
     renderComposerParentBar();
     if (forceScrollBottom || wasNearBottom) {
@@ -5018,6 +5147,7 @@
       ["cancelled", t("filterCancelled"), c.cancelled, ""],
       ["bot", t("filterBot"), botCount, ""]
     ];
+    const restoreFocus = captureActionFocus(dom.tasksKpiBar);
     clearNode(dom.tasksKpiBar);
     for (let i = 0; i < specs.length; i += 1) {
       const sp = specs[i];
@@ -5027,6 +5157,7 @@
       btn.type = "button";
       btn.setAttribute("role", "tab");
       btn.setAttribute("aria-selected", active ? "true" : "false");
+      btn.setAttribute("data-action", "task-filter:" + sp[0]);
       btn.appendChild(el("span", "kpi-filter-label", sp[1]));
       btn.appendChild(el("span", "kpi-filter-val", String(sp[2])));
       btn.addEventListener("click", (function (filterKey) {
@@ -5034,6 +5165,7 @@
       })(sp[0]));
       dom.tasksKpiBar.appendChild(btn);
     }
+    restoreFocus();
   }
 
   function matchesFilter(task) {
@@ -5066,6 +5198,7 @@
   function renderTaskRowsOnly(allSorted) {
     const sorted = Array.isArray(allSorted) ? allSorted : getSortedTasks();
     const filtered = sorted.filter(function (task) { return matchesFilter(task) && matchesSearch(task); });
+    const restoreFocus = captureActionFocus(dom.taskList);
     clearNode(dom.taskList);
     if (filtered.length === 0) {
       dom.taskList.appendChild(el("div", "empty-state", t("emptyTasks")));
@@ -5109,6 +5242,7 @@
       const side = el("div", "task-row-side");
       const inspectBtn = el("button", "btn btn-ghost btn-sm", t("viewDetail"));
       inspectBtn.type = "button";
+      inspectBtn.setAttribute("data-action", "task-detail:" + task.id);
       inspectBtn.setAttribute("data-inspect-task", String(task.id));
       inspectBtn.setAttribute("data-inspect-source", "tasks");
       inspectBtn.addEventListener("click", (function (taskId, btnEl) {
@@ -5120,6 +5254,7 @@
         const isCancelling = state.pendingCancel.has(task.id);
         const cancelBtn = el("button", "btn btn-danger btn-sm", isCancelling ? t("cancelling") : t("cancel"));
         cancelBtn.type = "button";
+        cancelBtn.setAttribute("data-action", "task-cancel:" + task.id);
         cancelBtn.disabled = isCancelling;
         cancelBtn.addEventListener("click", (function (taskId) {
           return function () { cancelTask(taskId); };
@@ -5129,22 +5264,16 @@
       row.appendChild(side);
       dom.taskList.appendChild(row);
     }
+    restoreFocus();
   }
 
   function renderTaskList() {
     renderTasksKpiBar();
     const allSorted = getSortedTasks();
     const pending = allSorted.filter(function (task) { return task.state === "needs_confirm"; });
-    clearNode(dom.tasksConfirmList);
-    if (pending.length === 0) {
-      dom.tasksConfirmSection.hidden = true;
-    } else {
-      dom.tasksConfirmSection.hidden = false;
-      dom.confirmSectionCount.textContent = String(pending.length);
-      for (let i = 0; i < pending.length; i += 1) {
-        dom.tasksConfirmList.appendChild(buildConfirmCard(pending[i], false));
-      }
-    }
+    dom.tasksConfirmSection.hidden = pending.length === 0;
+    if (pending.length > 0) dom.confirmSectionCount.textContent = String(pending.length);
+    syncConfirmCards(dom.tasksConfirmList, pending, false);
     renderTaskRowsOnly(allSorted);
   }
 
@@ -5201,6 +5330,7 @@
     dom.inspectorHeaderId.textContent = "#" + task.id + " · @" + safeStr(task.bot_slug);
     dom.detailEmpty.hidden = true;
     dom.detailContent.hidden = false;
+    const restoreFocus = captureActionFocus(dom.detailContent);
     clearNode(dom.detailContent);
 
     const head = el("div", "detail-head");
@@ -5221,6 +5351,7 @@
       const pending = state.pendingCancel.has(task.id);
       const cancelBtn = el("button", "btn btn-danger btn-sm", pending ? t("cancelling") : t("cancel"));
       cancelBtn.type = "button";
+      cancelBtn.setAttribute("data-action", "detail-cancel:" + task.id);
       cancelBtn.disabled = pending;
       cancelBtn.addEventListener("click", function () { cancelTask(task.id); });
       head.appendChild(cancelBtn);
@@ -5269,6 +5400,7 @@
           const isCancelOpt = task.confirm_options.length >= 2 && i === task.confirm_options.length - 1 && /cancel|취소/i.test(label);
           const btn = el("button", "confirm-choice-btn " + (i === 0 ? "is-primary-choice" : (isCancelOpt ? "is-danger-choice" : "is-neutral-choice")));
           btn.type = "button";
+          btn.setAttribute("data-action", "detail-choice:" + task.id + ":" + i);
           btn.disabled = busy;
           btn.appendChild(el("span", "choice-idx", "[" + (i + 1) + "]"));
           btn.appendChild(document.createTextNode(busy ? t("confirming") : label));
@@ -5333,6 +5465,7 @@
     dom.detailContent.appendChild(evtSec);
     state.lastRenderedDetailTaskId = id;
     if (dom.inspectorScroll) dom.inspectorScroll.scrollTop = preserveScroll ? savedScrollTop : 0;
+    restoreFocus();
   }
 
   /* Self-Evolving Views */
@@ -7911,6 +8044,23 @@
         }
       }
     });
+    // Cards skipped by isCardHeld stay dirty; render them once the user is done with them.
+    const flushHeldCards = function () {
+      window.setTimeout(function () {
+        if (state.pressedTarget) return;
+        if (state.dirty.sessions || state.dirty.channels) scheduleRender({});
+      }, 0);
+    };
+    document.addEventListener("pointerdown", function (e) { state.pressedTarget = e.target; }, true);
+    ["pointerup", "pointercancel"].forEach(function (evtName) {
+      document.addEventListener(evtName, function () { state.pressedTarget = null; flushHeldCards(); }, true);
+    });
+    // A native select popup swallows pointerup, so the next change or key also ends the press.
+    ["change", "keydown"].forEach(function (evtName) {
+      document.addEventListener(evtName, function () { state.pressedTarget = null; }, true);
+    });
+    dom.sessionsGrid.addEventListener("focusout", flushHeldCards);
+    dom.channelsGrid.addEventListener("focusout", flushHeldCards);
     document.addEventListener("compositionstart", function () {
       state.isComposing = true;
     }, true);

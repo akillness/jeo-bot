@@ -17489,6 +17489,15 @@ exit 0
             );
         };
 
+        // Cards are held for editing or an open request, never just because a button has focus.
+        for view in ["renderSessionsView", "renderChannelsView"] {
+            has(view, "isCardHeld(existing)");
+            has(view, "captureActionFocus(");
+        }
+        has("isCardHeld", "isEditableElement(active)");
+        has("renderSessionsView", "state.dirty.sessions = true");
+        has("renderChannelsView", "state.dirty.channels = true");
+
         // The composer shows and edits the open session, and never posts a redacted workspace.
         has("syncSelectors", "composerMode()");
         has("syncSelectors", "sess.thinking");
@@ -17515,6 +17524,13 @@ exit 0
             "renderSessionsView",
             "loadArchivedSessions({ force: true })",
         );
+
+        // Confirm cards and thread turns are patched in place.
+        has("renderTaskList", "syncConfirmCards(dom.tasksConfirmList");
+        has("renderThread", "syncConfirmCards(inner");
+        has("renderThread", "reconcileChildren(dom.threadList");
+        has("renderRoomThread", "reconcileChildren(dom.threadList");
+        has("renderFleetBots", "captureActionFocus(dom.fleetBotsGrid)");
     }
 
     /// UI server on a home with a mock bot (`sec`), an `agy` CLI that is signed in and a `claude`
