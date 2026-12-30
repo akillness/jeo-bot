@@ -1020,10 +1020,13 @@ const GONE = ["setBots", "dropTask", "isTaskGone"];
 test("the tasks of a bot that was removed elsewhere leave the page with it", () => {
   const state = {
     bots: [{ slug: "jeo" }, { slug: "dalkak" }], tasksById: new Map(), taskEventsById: new Map([[44, []]]),
-    selectedBot: "jeo", selectedTaskId: 44, replyParentId: 44, thinkingLevels: [], profiles: []
+    selectedBot: "jeo", selectedTaskId: 44, replyParentId: 44, thinkingLevels: [], profiles: [], goneBots: new Set()
   };
   let closed = 0;
-  const { page } = pageParts([...BASICS, ...GONE, "applySnapshot", "upsertTask"], { state, closeInspector: () => { closed += 1; } });
+  let asked = 0;
+  const { page } = pageParts([...BASICS, ...GONE, "applySnapshot", "upsertTask"], {
+    state, closeInspector: () => { closed += 1; }, connectSse: () => { asked += 1; }
+  });
   const add = (id, bot_slug) => state.tasksById.set(id, { id, bot_slug, state: "needs_confirm" });
   add(43, "jeo");
   add(44, "dalkak");

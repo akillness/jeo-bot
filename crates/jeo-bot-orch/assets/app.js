@@ -1348,6 +1348,7 @@
     pendingConfirmKey: null,
     composerOptionsOpen: false,
     tasksById: new Map(),
+    goneBots: new Set(),
     taskEventsById: new Map(),
     counts: { queued: 0, running: 0, needs_confirm: 0, done: 0, failed: 0, cancelled: 0 },
     router: { configured: false, strategy: "", default_profile: "", default_thinking: "", route_count: 0, routes: [] },
@@ -2793,7 +2794,11 @@
   function setBots(bots) {
     const gone = new Set(state.bots.map(function (b) { return b.slug; }));
     bots.forEach(function (b) { gone.delete(b.slug); });
+    // A bot is also missing while its file cannot be read. Its tasks come back with it.
+    const back = bots.filter(function (b) { return state.goneBots.delete(b.slug); }).length > 0;
+    gone.forEach(function (slug) { state.goneBots.add(slug); });
     state.bots = bots.slice();
+    if (back) connectSse();
     if (gone.size === 0) return;
     Array.from(state.tasksById.values()).forEach(function (task) {
       if (gone.has(task.bot_slug)) dropTask(task.id);
