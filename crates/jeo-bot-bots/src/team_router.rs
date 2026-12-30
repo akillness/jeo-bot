@@ -27,6 +27,8 @@ pub use jeo_bot_agent::worker_router::TEAM_ROUTE_SETS;
 
 /// A bot whose managed account is not chosen uses the login of the machine.
 const SYSTEM_ACCOUNT: &str = "system";
+/// A damaged `bot.json` takes that bot out of the team, not the team out of the chat.
+const UNREADABLE_BOT: &str = "its settings cannot be read";
 
 /// The team as the router sees it at one moment.
 pub(crate) struct TeamView {
@@ -267,7 +269,10 @@ impl BotOrchestrator {
         };
         for worker in &view.cfg.workers {
             let slug = &worker.slug;
-            let bot = self.find_bot(slug)?;
+            let (bot, unreadable) = match self.find_bot(slug) {
+                Ok(bot) => (bot, false),
+                Err(_) => (None, true),
+            };
             let (name, description) = match &bot {
                 Some(b) => (b.name.as_str(), b.description.as_str()),
                 None => ("", ""),
@@ -281,6 +286,7 @@ impl BotOrchestrator {
                 .insert(slug.clone(), about_worker(worker, name, description));
 
             let (ok, status) = worker_status(worker, bot.as_ref());
+            let status = if unreadable { UNREADABLE_BOT } else { status };
             let mut blocked = (!ok).then(|| status.to_string());
             let mut lane = AUTO_LANE.to_string();
             if let Some(bot) = &bot {
@@ -307,7 +313,8 @@ impl BotOrchestrator {
             view.now.insert(slug.clone(), entry);
         }
         if let Some(slug) = &view.cfg.host_slug {
-            view.host_ready = self.find_bot(slug)?.is_some_and(|host| {
+            let host = self.find_bot(slug).ok().flatten();
+            view.host_ready = host.is_some_and(|host| {
                 let backend = Backend::of(None, &host);
                 !host.paused && (dry_run || check.problem(backend, &host).is_none())
             });

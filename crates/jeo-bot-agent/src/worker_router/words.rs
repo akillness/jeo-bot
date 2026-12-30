@@ -35,6 +35,10 @@ const WEAK_WORDS: [&str; 7] = ["check", "write", "make", "fix", "확인", "정�
 const NOT_A_JOIN: [&str; 8] = [
     "말고", "광고", "보고", "신고", "참고", "경고", "창고", "재고",
 ];
+/// What follows a noun that is used as a verb: "검토해 주세요", "검토할 수 있어?".
+const VERB_SYLLABLES: [char; 7] = ['하', '해', '했', '할', '한', '합', '함'];
+/// What follows a noun that is asked for without a space: "요약좀", "번역부탁드려요".
+const ASKED_FOR: [&str; 4] = ["좀", "부탁", "바랍", "바람"];
 /// Thanks and greetings the approval words do not cover.
 const SMALL_TALK: [&str; 24] = [
     "you",
@@ -148,18 +152,26 @@ impl Skill {
             return 1.0;
         }
         if self.cjk {
-            if self.chars >= 2 && term.chars > self.chars {
-                if term.word.ends_with(&self.word) {
-                    return W_HEAD;
-                }
-                if term.word.starts_with(&self.word) {
-                    return W_MOD;
-                }
-            }
-            return 0.0;
+            let as_noun = term.noun().map_or(0.0, |noun| self.weight_in(noun));
+            return as_noun.max(self.weight_in(&term.word));
         }
         if self.stem >= 4 && term.word.starts_with(&self.word[..self.stem]) {
             W_HEAD
+        } else {
+            0.0
+        }
+    }
+
+    /// Korean writes compounds as one word.
+    fn weight_in(&self, word: &str) -> f64 {
+        if word == self.word {
+            1.0
+        } else if self.chars < 2 {
+            0.0
+        } else if word.ends_with(&self.word) {
+            W_HEAD
+        } else if word.starts_with(&self.word) {
+            W_MOD
         } else {
             0.0
         }
@@ -245,18 +257,42 @@ impl<'a> FlatText<'a> {
 
 struct Term {
     word: String,
-    chars: usize,
+    /// Bytes of `word` in front of a Korean verb ending: 검토 in 검토해.
+    noun: Option<usize>,
     weak: bool,
 }
 
 impl Term {
     fn new(word: String) -> Self {
+        let noun = noun_of(&word);
+        let is_weak = |w: &str| WEAK_WORDS.contains(&w);
         Self {
-            chars: word.chars().count(),
-            weak: WEAK_WORDS.contains(&word.as_str()),
+            weak: is_weak(&word) || noun.is_some_and(is_weak),
+            noun: noun.map(str::len),
             word,
         }
     }
+
+    fn noun(&self) -> Option<&str> {
+        self.noun.map(|end| &self.word[..end])
+    }
+
+    fn is_in(&self, words: &BTreeSet<String>) -> bool {
+        words.contains(&self.word) || self.noun().is_some_and(|noun| words.contains(noun))
+    }
+}
+
+/// The noun, of two characters or more, in front of a Korean verb ending.
+fn noun_of(word: &str) -> Option<&str> {
+    if word.is_ascii() {
+        return None;
+    }
+    word.char_indices()
+        .skip(2)
+        .find(|(at, c)| {
+            VERB_SYLLABLES.contains(c) || ASKED_FOR.iter().any(|a| word[*at..].starts_with(a))
+        })
+        .map(|(at, _)| &word[..at])
 }
 
 /// What the router knows about one bot, prepared for matching.
@@ -400,8 +436,8 @@ fn score_with(cards: &[Card], text: &str, skills: &[String], action_boost: f64) 
     let seen = reading.terms();
     let mut terms: Vec<Term> = seen
         .iter()
-        .filter(|w| !used.contains(*w))
         .map(|w| Term::new(w.to_string()))
+        .filter(|t| !used.contains(t.word.as_str()) && !t.noun().is_some_and(|n| used.contains(n)))
         .collect();
     let spoken = terms.len();
     for word in skills.iter().flat_map(|s| tokenize_parts(s, true, None)) {
@@ -460,7 +496,10 @@ fn score_with(cards: &[Card], text: &str, skills: &[String], action_boost: f64) 
         }
     }
     for (i, card) in cards.iter().enumerate() {
-        if card.avoid.iter().any(|w| seen.contains(&w.as_str())) {
+        let is_avoided = |w: &&str| {
+            card.avoid.contains(*w) || noun_of(w).is_some_and(|n| card.avoid.contains(n))
+        };
+        if !card.avoid.is_empty() && seen.iter().any(is_avoided) {
             raw[i] *= AVOID;
         }
         out[i].fit = raw[i] / (raw[i] + 1.0);
@@ -508,12 +547,12 @@ impl<'a> Hit<'a> {
                 };
             }
         }
-        if best.weight == 0.0 && card.about.contains(&term.word) {
+        if best.weight == 0.0 && term.is_in(&card.about) {
             best = Self {
                 weight: W_ABOUT,
                 kind: HitKind::About,
             };
-        } else if best.weight == 0.0 && card.text.contains(&term.word) {
+        } else if best.weight == 0.0 && term.is_in(&card.text) {
             best = Self {
                 weight: W_TEXT,
                 kind: HitKind::Text,
@@ -574,9 +613,10 @@ pub fn drop_negated(text: &str) -> String {
         }
         let instead_of = bare == "of" && i > 0 && words[i - 1].eq_ignore_ascii_case("instead");
         if EN.contains(&bare.as_str()) || instead_of {
+            // "No, translate it" excludes nothing.
             for j in i..words.len().min(i + 3) {
                 keep[j] = false;
-                if j > i && ends_a_clause(words[j]) {
+                if ends_a_clause(words[j]) {
                     break;
                 }
             }
@@ -606,14 +646,29 @@ pub fn is_small_talk(text: &str) -> bool {
             .all(|w| SMALL_TALK.contains(&w.as_str()) || is_approval_only(std::slice::from_ref(&w)))
 }
 
-/// The numbered or bulleted lines of a text.
+/// The numbered or bulleted lines of a text. Those of a pasted code block are not a list of
+/// jobs.
 pub fn list_items(text: &str) -> Vec<String> {
+    let mut in_code = false;
     text.lines()
         .filter_map(|line| {
             let line = line.trim_start();
+            let fence = |mark| line.starts_with(mark) && !line[3..].contains(mark);
+            if fence("```") || fence("~~~") {
+                in_code = !in_code;
+                return None;
+            }
+            if in_code {
+                return None;
+            }
             let digits = line.chars().take_while(char::is_ascii_digit).count();
             let rest = if (1..=2).contains(&digits) {
-                line[digits..].strip_prefix(['.', ')'])?
+                let rest = line[digits..].strip_prefix(['.', ')'])?;
+                // "1.5 GB" and "12.30 meeting" start with a number, not with a list mark.
+                if rest.starts_with(|c: char| c.is_ascii_digit()) {
+                    return None;
+                }
+                rest
             } else {
                 ["- ", "* ", "• "]
                     .iter()

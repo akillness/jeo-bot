@@ -23,6 +23,8 @@ enum Reply {
     Pick(&'static str, f64, f64),
     Raw(&'static str, String),
     Slow(Duration),
+    /// One byte at a time, so that no single read takes long.
+    Drip,
     HangUp,
 }
 
@@ -50,13 +52,21 @@ impl Gateway {
                 let body = read_body(&mut stream);
                 let sent = answer(&reply, &body);
                 seen_bg.lock().unwrap().push(body);
-                if let Some((status, text)) = sent {
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
-                         Content-Length: {}\r\nConnection: close\r\n\r\n{text}",
-                        text.len()
-                    );
+                let Some((status, text)) = sent else { continue };
+                let reply_text = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+                if !matches!(reply, Reply::Drip) {
+                    let _ = stream.write_all(reply_text.as_bytes());
+                    continue;
+                }
+                for byte in reply_text.bytes() {
+                    if stream.write_all(&[byte]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
             }
         });
@@ -121,6 +131,7 @@ fn answer(reply: &Reply, body: &str) -> Option<(&'static str, String)> {
             ("", 1.0, 1.0)
         }
         Reply::Pick(words, p, parts) => (*words, *p, *parts),
+        Reply::Drip => ("", 1.0, 1.0),
     };
     let request: Value = serde_json::from_str(body).ok()?;
     let mut answers = serde_json::Map::new();
@@ -242,6 +253,7 @@ fn a_gateway_in_trouble_changes_nothing() {
         set_mode(&t, mode);
         for (label, reply) in [
             ("too slow", Some(Reply::Slow(Duration::from_millis(900)))),
+            ("one byte at a time", Some(Reply::Drip)),
             (
                 "garbage",
                 Some(Reply::Raw("200 OK", "<html>hello</html>".into())),
@@ -299,6 +311,47 @@ fn a_slow_gateway_costs_at_most_the_deadline() {
     assert!(waited.iter().all(|ms| *ms < 700), "{waited:?}");
     // Three failures in a row, and it is left alone for a while.
     assert!(waited[3] < 200 && waited[4] < 200, "{waited:?}");
+}
+
+/// JEV would have to guess about a text it cannot be shown. The words still see all of it.
+#[test]
+fn a_request_with_a_key_in_it_stays_with_the_words() {
+    let t = TempOrch::with_team("jev-key");
+    let gateway = Gateway::start(Reply::Pick("Reviewer", 0.99, 0.0));
+    use_gateway(&t, &gateway.url);
+    for (text, slug) in [
+        (format!("{UNCLEAR} password: hunter2hunter2"), HOST_TARGET),
+        ("이 글 요약해줘 password: hunter2hunter2".into(), "memo"),
+    ] {
+        let got = t.orch.decide_team_gate(&text, None).unwrap();
+        assert_eq!(outline(&got).2.unwrap().1, slug);
+        assert_eq!(evidence(&got).note, "unavailable");
+    }
+    assert_eq!(gateway.calls(), 0);
+    assert_eq!(t.orch.team_jev_status().unwrap().reachable, None);
+}
+
+#[test]
+fn a_damaged_bot_does_not_stop_the_team() {
+    let t = TempOrch::with_team("damaged");
+    set_mode(&t, JevRuntimeMode::Off);
+    let damage = |slug: &str| {
+        let file = t.orch.home.bot_dir(slug).join("bot.json");
+        std::fs::write(file, "{broken").unwrap();
+    };
+    damage("pixel");
+    let got = t.orch.decide_team_gate("이 글 요약해줘", None).unwrap();
+    assert_eq!(outline(&got).2.unwrap().1, "memo");
+    let candidates = got.route.unwrap().candidates;
+    let pixel = candidates.iter().find(|c| c.slug == "pixel").unwrap();
+    assert_eq!(
+        (pixel.eligible, pixel.reason.as_str()),
+        (false, "its settings cannot be read")
+    );
+    assert_eq!(t.orch.team_worker_overview().unwrap().len(), 7);
+    damage("jeo");
+    let got = t.orch.decide_team_gate(UNCLEAR, None).unwrap();
+    assert_eq!(got.shape, RequestShape::Direct);
 }
 
 #[test]

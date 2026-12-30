@@ -3,6 +3,7 @@
 //! answer it does exactly what it does without JEV.
 
 use super::*;
+use jeo_bot_policy::REDACTED_LINE_MARKER;
 use jeo_bot_types::scrub_host_paths;
 use std::borrow::Cow;
 use std::time::Duration;
@@ -50,7 +51,8 @@ pub struct RouteWorkerAsk<'a> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouteWorkerAnswer {
-    /// Per unit: probability by slug, plus `JEV_NONE`.
+    /// Per unit: probability by slug, plus `JEV_NONE`. Empty for a unit that was left out,
+    /// because redaction took all of its text.
     pub who: Vec<BTreeMap<String, f64>>,
     /// Probability that the request holds several jobs, when asked.
     pub parts: Option<f64>,
@@ -59,12 +61,13 @@ pub struct RouteWorkerAnswer {
     pub tier: JevAttestationTier,
 }
 
-/// No usable answer, whatever the cause: no gateway, too slow, garbage, breaker open, or the
-/// one JEV slot was taken (`shed`).
+/// No usable answer, whatever the cause: no gateway, too slow, garbage, breaker open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteWorkerMiss {
     pub latency_ms: u64,
-    pub shed: bool,
+    /// The one JEV slot was taken, or nothing was left to ask about. That says nothing about
+    /// the gateway.
+    pub not_asked: bool,
 }
 
 /// One batched call for all units. Ids are neutral and handed out in hashed order, so that no
@@ -77,10 +80,15 @@ pub fn jev_route_worker(
     let started = Instant::now();
     let waited = || started.elapsed().as_millis() as u64;
     let mut questions = BTreeMap::new();
-    let mut slugs: Vec<BTreeMap<String, &str>> = Vec::with_capacity(ask.units.len());
-    let mut texts: Vec<String> = Vec::with_capacity(ask.units.len());
+    let mut slugs: Vec<Option<BTreeMap<String, &str>>> = Vec::with_capacity(ask.units.len());
+    let mut texts: BTreeMap<String, String> = BTreeMap::new();
     for (i, unit) in ask.units.iter().take(ROUTE_WORKER_MAX_UNITS).enumerate() {
         let number = i + 1;
+        let private = private_text(&unit.text);
+        if !says_something(&private) {
+            slugs.push(None);
+            continue;
+        }
         let (criteria, ids) = neutral_options(unit);
         let instructions = if ask.planned {
             format!("Which helper should do item {number}? Choose none if no helper clearly fits.")
@@ -95,12 +103,18 @@ pub fn jev_route_worker(
                 criteria,
             },
         );
-        slugs.push(ids);
-        let private = private_text(&unit.text);
-        texts.push(if ask.planned {
+        slugs.push(Some(ids));
+        let text = if ask.planned {
             private.chars().take(ITEM_CHARS).collect()
         } else {
             clip_head_tail(&private, REQUEST_HEAD_CHARS, REQUEST_TAIL_CHARS).into_owned()
+        };
+        texts.insert(number.to_string(), text);
+    }
+    if texts.is_empty() {
+        return Err(RouteWorkerMiss {
+            latency_ms: waited(),
+            not_asked: true,
         });
     }
     if ask.parts {
@@ -115,11 +129,9 @@ pub fn jev_route_worker(
         );
     }
     let state = if ask.planned {
-        let items: BTreeMap<String, &String> =
-            (1..).map(|n: usize| n.to_string()).zip(&texts).collect();
-        json!({ "items": items })
+        json!({ "items": texts })
     } else {
-        json!({ "request": texts.first() })
+        json!({ "request": texts.values().next() })
     };
     let ctx = JevCallContext {
         op: JevOperation::RouteWorker,
@@ -133,7 +145,7 @@ pub fn jev_route_worker(
     let outcome = router.decide(&state, &questions, &ctx, &digest);
     let miss = RouteWorkerMiss {
         latency_ms: waited(),
-        shed: outcome.shed,
+        not_asked: outcome.shed,
     };
     let response = &outcome.response;
     // The offline heuristic answers in place of a gateway that failed. It knows nothing about
@@ -150,6 +162,10 @@ pub fn jev_route_worker(
     }
     let mut who = Vec::with_capacity(slugs.len());
     for (i, ids) in slugs.iter().enumerate() {
+        let Some(ids) = ids else {
+            who.push(BTreeMap::new());
+            continue;
+        };
         let Some(JevAnswer::Choice { probabilities, .. }) =
             response.answers.get(&format!("who_{}", i + 1))
         else {
@@ -212,29 +228,61 @@ fn neutral_options(unit: &RouteWorkerUnit) -> (Criteria, BTreeMap<String, &str>)
 /// Text that may leave the process: secrets and personal data redacted, no mentions, and
 /// paths cut down to their file type, which can matter for the choice.
 fn private_text(text: &str) -> String {
-    let without_paths: String = sanitize_for_storage_and_display(text)
-        .split_inclusive(char::is_whitespace)
-        .map(|chunk| {
-            let word = chunk.trim_end();
-            let space = &chunk[word.len()..];
-            let bare = word.trim_start_matches(|c: char| "([{\"'`<".contains(c));
-            if bare.len() > 1 && bare.starts_with('@') {
-                return format!("@someone{space}");
+    let clean = sanitize_for_storage_and_display(text);
+    let mut out = String::with_capacity(clean.len());
+    let mut rest = clean.as_str();
+    while !rest.is_empty() {
+        let start = rest.len() - rest.trim_start().len();
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let bare = rest[..end].trim_start_matches(|c: char| "([{\"'`<".contains(c));
+        if bare.len() > 1 && bare.starts_with('@') {
+            out.push_str("@someone");
+            rest = &rest[end..];
+        } else if looks_like_a_path(bare) {
+            let from = end - bare.len();
+            let end = path_end(rest, from, end);
+            let path = rest[from..end].trim_end_matches(|c: char| !c.is_alphanumeric());
+            out.push_str("[path]");
+            if let Some((_, kind)) = path.rsplit_once('.') {
+                if kind.len() <= 5 && kind.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    out.push('.');
+                    out.push_str(kind);
+                }
             }
-            if looks_like_a_path(bare) {
-                let end = bare.trim_end_matches(|c: char| !c.is_alphanumeric());
-                let kind = end
-                    .rsplit_once('.')
-                    .map(|(_, kind)| kind)
-                    .filter(|k| k.len() <= 5 && k.chars().all(|c| c.is_ascii_alphanumeric()))
-                    .map_or(String::new(), |k| format!(".{k}"));
-                return format!("[path]{kind}{space}");
-            }
-            chunk.to_string()
-        })
-        .collect();
+            rest = &rest[end..];
+        } else {
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        }
+    }
     // Paths in the middle of a word.
-    scrub_host_paths(&without_paths)
+    scrub_host_paths(&out)
+}
+
+/// Where the path ends that starts at `from` and whose first word ends at `end`. Quoted paths
+/// and those with escaped spaces go on after it.
+fn path_end(text: &str, from: usize, mut end: usize) -> usize {
+    let quote = text[..from].chars().next_back();
+    if let Some(quote) = quote.filter(|c| "\"'`".contains(*c)) {
+        let close = text[from..].find([quote, '\n']).map(|at| from + at);
+        if let Some(close) = close.filter(|at| text[*at..].starts_with(quote)) {
+            return close + quote.len_utf8();
+        }
+    }
+    while text[..end].ends_with('\\') && text[end..].starts_with(' ') {
+        let next = &text[end + 1..];
+        end += 1 + next.find(char::is_whitespace).unwrap_or(next.len());
+    }
+    end
+}
+
+/// Redaction can take a whole line. An answer about what is left would be a guess.
+fn says_something(private: &str) -> bool {
+    private
+        .replace(REDACTED_LINE_MARKER, "")
+        .contains(char::is_alphanumeric)
 }
 
 fn looks_like_a_path(word: &str) -> bool {
@@ -502,7 +550,7 @@ mod tests {
         })];
         for clients in [none, offline, mock, partial] {
             let miss = jev_route_worker(&JevRouter::new(clients), &asked, soon()).unwrap_err();
-            assert!(!miss.shed);
+            assert!(!miss.not_asked);
         }
 
         // The one slot is taken: give up at once.
@@ -519,7 +567,7 @@ mod tests {
             .try_acquire(JevPriorityLane::P1, soon())
             .unwrap();
         let miss = jev_route_worker(&router, &asked, soon()).unwrap_err();
-        assert!(miss.shed && miss.latency_ms < 200, "{miss:?}");
+        assert!(miss.not_asked && miss.latency_ms < 200, "{miss:?}");
         assert!(fake.seen.lock().unwrap().is_empty());
         drop(slot);
         assert!(jev_route_worker(&router, &asked, soon()).is_ok());
@@ -533,5 +581,47 @@ mod tests {
         assert_eq!(private_text("(~/a/b.rs)\n./x"), "[path].rs\n[path]");
         assert_eq!(private_text("/Volumes/Work/plan.md 요약"), "[path].md 요약");
         assert_eq!(private_text("in:/Users/mina/x"), "in:~/x");
+    }
+
+    #[test]
+    fn paths_with_spaces_are_cut_as_a_whole() {
+        for (text, sent) in [
+            (
+                "\"/Users/mina/My Deals/big plan.pdf\" 요약",
+                "[path].pdf 요약",
+            ),
+            ("'/Volumes/Work Disk/a.md'를 봐줘", "[path].md를 봐줘"),
+            ("/Users/mina/My\\ Deals/x.pdf 요약", "[path].pdf 요약"),
+            // No closing quote on this line: only the first word is known to be the path.
+            ("'/tmp/a b\nit's fine", "[path] b\nit's fine"),
+            ("ends with /tmp/a\\", "ends with [path]"),
+            ("ends with /tmp/a\\ ", "ends with [path]"),
+            (" \n two  spaces ", " \n two  spaces "),
+        ] {
+            assert_eq!(private_text(text), sent, "{text}");
+        }
+    }
+
+    /// One line with a key in it is left out as a whole, and nobody can pick a helper for
+    /// nothing.
+    #[test]
+    fn what_redaction_took_is_not_asked_about() {
+        let fake = Fake::new("Reviewer", JevAttestationTier::Unvalidated);
+        let router = JevRouter::new(vec![fake.clone()]);
+        let secret = || unit("요약해줘 password: hunter2hunter2", &TEAM);
+        let miss = jev_route_worker(&router, &ask(&[secret()], false, true), soon());
+        assert!(miss.unwrap_err().not_asked);
+        let none = jev_route_worker(&router, &ask(&[], true, false), soon());
+        assert!(none.unwrap_err().not_asked);
+        assert!(fake.seen.lock().unwrap().is_empty());
+
+        let units = [secret(), unit("check the report", &TEAM)];
+        let got = jev_route_worker(&router, &ask(&units, true, false), soon()).unwrap();
+        assert!(got.who[0].is_empty());
+        assert_eq!(got.who[1]["kkom"], 0.8);
+        let seen = fake.seen.lock().unwrap();
+        let (state, questions, _) = &seen[0];
+        assert_eq!(state["items"], json!({"2": "check the report"}));
+        assert_eq!(questions.keys().collect::<Vec<_>>(), ["who_2"]);
     }
 }
