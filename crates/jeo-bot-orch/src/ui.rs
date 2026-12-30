@@ -57,6 +57,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod bot_folders;
 mod host_loops;
 pub(crate) mod hosting;
 pub(crate) mod static_assets;
@@ -3044,6 +3045,8 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
                             obj.insert("csrf_token".to_string(), json!(expected_csrf));
                         }
                         obj.insert("csrf_header".to_string(), json!("X-Jeo-Csrf-Token"));
+                        // A paired device hides what only the computer with JeoBts may change.
+                        obj.insert("is_owner".to_string(), json!(caller.is_owner()));
                     }
                     write_ui_json_scrub(stream, 200, "OK", &v, &[], Some(server_token))
                 }
@@ -3282,7 +3285,14 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         }
         ("GET", p) if p.starts_with("/api/ui/bots/") => {
             let slug = &p["/api/ui/bots/".len()..];
-            team::handle_bot_detail(home, stream, ui_state, slug, server_token)
+            team::handle_bot_detail(
+                home,
+                stream,
+                ui_state,
+                slug,
+                caller.is_owner(),
+                server_token,
+            )
         }
         ("POST", p) if p.starts_with("/api/ui/bots/") => {
             let rest = &p["/api/ui/bots/".len()..];
@@ -7050,16 +7060,15 @@ fn handle_ui_bot_config(
             );
         }
     };
-    let coding_ws_present = parsed.get("coding_workspace").is_some();
-    let raw_coding_ws = match parsed.get("coding_workspace") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.trim().to_string()),
-        Some(_) => {
+    let folders = match bot_folders::parse(home, &parsed, &existing, server_token) {
+        Ok(edit) => edit,
+        Err(refused) => {
+            let (status, reason) = refused.status();
             return write_ui_json_scrub(
                 stream,
-                400,
-                "Bad Request",
-                &json!({ "error": "invalid_coding_workspace_field_type" }),
+                status,
+                reason,
+                &refused.payload(),
                 &[],
                 Some(server_token),
             );
@@ -7077,9 +7086,6 @@ fn handle_ui_bot_config(
     .flatten()
     .any(|val| contains_active_token(val, server_token))
         || (model_present && contains_active_token(raw_model_str, server_token))
-        || raw_coding_ws
-            .as_deref()
-            .is_some_and(|w| contains_active_token(w, server_token))
     {
         return write_ui_json_scrub(
             stream,
@@ -7137,21 +7143,6 @@ fn handle_ui_bot_config(
             Some(server_token),
         );
     }
-    if coding_ws_present && existing.access_mode == AccessMode::Full {
-        return write_ui_json_scrub(
-            stream,
-            403,
-            "Forbidden",
-            &json!({ "error": "changing coding_workspace on a full-access bot over HTTP is forbidden; configure via CLI (jbs edit <slug> --coding-workspace <dir>)" }),
-            &[],
-            Some(server_token),
-        );
-    }
-    let new_coding_ws: Option<String> = if coding_ws_present {
-        Some(raw_coding_ws.unwrap_or_default())
-    } else {
-        None
-    };
     let profile_edit = match team::parse_bot_profile(&parsed, &existing, server_token) {
         Ok(edit) => edit,
         Err((status, reason, msg)) => {
@@ -7328,7 +7319,8 @@ fn handle_ui_bot_config(
             provider: new_provider,
             agent: new_agent,
             role: new_role,
-            coding_workspace: new_coding_ws,
+            workspace: folders.workspace,
+            coding_workspace: folders.coding_workspace,
             thinking: thinking_patch,
             clear_provider,
             clear_agent,
@@ -7338,12 +7330,13 @@ fn handle_ui_bot_config(
     ) {
         Ok(b) => b,
         Err(err) => {
+            let folder = bot_folders::stored_folder_error(home, slug, &err);
             let (status, reason, msg) = map_bots_error(err);
             return write_ui_json_scrub(
                 stream,
                 status,
                 reason,
-                &json!({ "error": msg }),
+                &folder.unwrap_or_else(|| json!({ "error": msg })),
                 &[],
                 Some(server_token),
             );
@@ -7680,7 +7673,20 @@ fn build_rooms_list_json(home: &BotHome) -> Vec<Value> {
     build_rooms_list_json_with_db(&db)
 }
 
-fn build_channels_list_json_with_db(db: &StateDb, ui_state: &UiServerState) -> Vec<Value> {
+/// Why the bot of a channel cannot answer strangers, or `null`. The page shows it, blocks nothing.
+fn channel_problem_json(
+    home: &BotHome,
+    ui_state: &UiServerState,
+    ch: &crate::ChannelConfig,
+) -> Value {
+    json!(make_orch(home, ui_state).channel_problem(ch))
+}
+
+fn build_channels_list_json_with_db(
+    home: &BotHome,
+    db: &StateDb,
+    ui_state: &UiServerState,
+) -> Vec<Value> {
     let listeners = ui_state.all_listener_snapshots();
     let channels = db.list_channels(None).unwrap_or_default();
     let cursors = db.list_channel_cursors().unwrap_or_default();
@@ -7713,7 +7719,9 @@ fn build_channels_list_json_with_db(db: &StateDb, ui_state: &UiServerState) -> V
                 .map(|ev| json!(ev))
                 .collect();
             let listener = listeners.get(&ch.name).cloned();
+            let problem = channel_problem_json(home, ui_state, &ch);
             json!({
+                "problem": problem,
                 "channel": ch,
                 "env_status": env_status,
                 "cursor": cursor,
@@ -7729,7 +7737,7 @@ fn build_channels_list_json(home: &BotHome, ui_state: &UiServerState) -> Vec<Val
     let Ok(db) = home.open_db() else {
         return Vec::new();
     };
-    build_channels_list_json_with_db(&db, ui_state)
+    build_channels_list_json_with_db(home, &db, ui_state)
 }
 
 fn build_sessions_list_json_with_db(
@@ -7802,7 +7810,7 @@ fn build_orch_payload_with_db(
     }
     let sessions =
         build_sessions_list_json_with_db(db, ui_state, None, None, false, Some(&rooms_by_id));
-    let channels = build_channels_list_json_with_db(db, ui_state);
+    let channels = build_channels_list_json_with_db(home, db, ui_state);
     json!({
         "orch": orch,
         "backends": backends,
@@ -9806,7 +9814,10 @@ fn handle_ui_channels_create(
                 stream,
                 201,
                 "Created",
-                &json!({ "channel": summary }),
+                &json!({
+                    "problem": channel_problem_json(home, ui_state, &summary.channel),
+                    "channel": summary,
+                }),
                 &[],
                 Some(server_token),
             )
@@ -10036,6 +10047,7 @@ fn handle_ui_channels_update(
                 200,
                 "OK",
                 &json!({
+                    "problem": channel_problem_json(home, ui_state, &ch),
                     "channel": {
                         "channel": ch,
                         "env_status": env_status,
@@ -10343,11 +10355,14 @@ fn handle_ui_channels_listen_start(
             if !effective_dry_run {
                 host_loops::remember_listener(home, name, Some(interval_secs));
             }
+            let channel = home.open_db().and_then(|db| db.get_channel(name));
+            let problem =
+                channel.map_or(Value::Null, |ch| channel_problem_json(home, ui_state, &ch));
             write_ui_json_scrub(
                 stream,
                 200,
                 "OK",
-                &json!({ "ok": true, "listener": snap }),
+                &json!({ "ok": true, "problem": problem, "listener": snap }),
                 &[],
                 Some(server_token),
             )
@@ -11613,6 +11628,7 @@ fn handle_ui_sse(
 
 #[cfg(test)]
 mod tests {
+    mod channels_http;
     mod chat_to_team;
     mod hosting_http;
     mod team_demo;

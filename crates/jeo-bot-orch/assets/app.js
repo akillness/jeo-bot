@@ -6,6 +6,7 @@
   const STORAGE_THEME_KEY = "jeo_ui_theme";
   const STORAGE_DESIGN_KEY = "jeo_ui_design";
   const STORAGE_LANG_KEY = "jeo_ui_lang";
+  const STORAGE_START_KEY = "jeo_ui_first_steps";
   const DEFAULT_PROFILES = ["default", "fast", "coding", "reasoning", "cheap", "local"];
   const DEFAULT_THINKING = ["auto", "off", "low", "medium", "high", "max"];
   const COMMON_PINNED_PRESETS = [
@@ -34,7 +35,7 @@
     en: {
       title: "JeoBts — Control Dashboard",
       authTitle: "Sign in to Web UI",
-      authSubtitle: "Enter the session token printed by the local server. It is exchanged for a sign-in cookie; the token itself is never saved in the browser.",
+      authSubtitle: "Enter the access token of this JeoBts. The terminal shows it when JeoBts starts. If you started it with your own token file or variable, use that token. This browser then stays signed in with a cookie; the token itself is not saved.",
       authTokenLabel: "UI Access Token",
       authTokenPlaceholder: "Paste access token",
       authSubmit: "Unlock Dashboard",
@@ -86,7 +87,7 @@
       botPause: "Pause",
       botResume: "Resume",
       botRemove: "Remove",
-      botConfirmRemove: "Confirm Remove",
+      botConfirmRemove: "Delete it and its memory",
       botPaused: "paused",
       botCore: "core",
       botRecall: "recall",
@@ -131,13 +132,36 @@
       kindSlack: "Slack",
       kindRoom: "Room",
       filterArchived: "Archived",
-      sessionsEmpty: "No sessions match this filter yet.",
+      sessionsEmpty: "No sessions match this filter.",
+      startTitle: "Get started",
+      startSubtitle: "Three steps to your first answer.",
+      startHide: "Hide these steps",
+      startStep: "Step {n}",
+      startStepDone: "Step {n}, done",
+      startAi: "Connect an AI",
+      startAiHint: "Sign in to an agent on this computer or enter an API key. Your bots use it to answer.",
+      startAiBtn: "Choose an AI",
+      startBots: "Add the starter bots",
+      startBotsHint: "Choose bots on the Team page, turn on \"{team}\" and save.",
+      startBotsBtn: "Choose bots",
+      startTalk: "Talk to {name}",
+      startTalkHint: "Write what you need, like in any chat.",
+      startTalkBtn: "Open the chat",
+      startHostName: "Jeo",
+      sessionsNone: "No sessions yet. You can chat without one. A session keeps one topic, a room or a channel together.",
       sessionsEmptyCta: "Create First Session",
-      sessionOpen: "Open Workspace",
+      sessionOpen: "Open chat",
       sessionSave: "Save",
-      sessionDispatchPlaceholder: "Quick dispatch prompt…",
+      sessionWrite_direct: "Write to the bot…",
+      sessionWrite_room: "Write to the room. Name a bot with @…",
+      sessionWrite_channel: "Text for the channel or for the bot…",
       sessionDispatchBtn: "Send",
-      sessionPollOnceBtn: "Poll Once",
+      sessionPostBtn: "Post to channel",
+      sessionPostHint: "Your text appears in the channel as it is. The bot is not asked.",
+      sessionAskBtn: "Ask the bot",
+      sessionAskHint: "Opens the chat with your text. The answer stays in JeoBts and is not posted.",
+      sessionPollOnceBtn: "Answer new messages",
+      sessionPollOnceHint: "Fetches the new messages of the channel once. The bot answers them in the channel.",
       sessionPause: "Pause",
       sessionResume: "Resume",
       sessionArchive: "Archive",
@@ -147,8 +171,9 @@
       sessionToastCreated: "Created session: ",
       sessionToastUpdated: "Updated session.",
       sessionToastDeleted: "Deleted session.",
-      sessionToastDispatched: "Dispatched to session.",
-      sessionToastPolled: "Polled channel once.",
+      sessionToastDispatched: "Posted to the channel. The bot was not asked.",
+      sessionToastPolled: "Channel checked. New messages: {seen}, answers posted: {sent}.",
+      channelToastDry: "Test run: nothing was posted to the channel.",
       sessionRoomMembersErr: "Select at least one bot member for the new room.",
       fleetBotsTitle: "Bots Fleet",
       fleetBotsSubtitle: "Create, pause, resume, or remove registered local bots.",
@@ -164,7 +189,7 @@
       roomOpen: "Open Room",
       roomStop: "Stop Room",
       roomRemove: "Remove",
-      roomConfirmRemove: "Confirm Remove",
+      roomConfirmRemove: "Delete it and its messages",
       roomToastCreated: "Created room: ",
       roomToastStopped: "Stopped room handoffs.",
       roomToastRemoved: "Removed room.",
@@ -173,8 +198,8 @@
       roomHandoffsLabel: "handoffs",
       roomActiveLabel: "active",
       roomBudgetLabel: "Handoff Budget",
-      roomEmpty: "No messages in this room yet. Mention @bot below to start a handoff.",
-      roomComposerPlaceholder: "Message room (use @bot to trigger handoffs)…",
+      roomEmpty: "No messages in this room yet. Write @ and the name of a bot below. Only bots you name answer.",
+      roomComposerPlaceholder: "Write to the room. Only bots you name with @ answer…",
       roomSendBtn: "Send to Room",
       roomMentionHint: "Click to insert mention:",
       chatSessionNewBtn: "+ Session",
@@ -194,11 +219,13 @@
       ccTokenEnv: "Bot Token Env Var",
       ccPubkeyEnv: "Ed25519 Public Key Env Var",
       ccSigningEnv: "Signing Secret Env Var",
-      ccAllowedChannels: "Allowed Channels (comma-separated)",
-      ccAllowedUsers: "Allowed Users (comma-separated)",
-      ccRequireMention: "Require @mention to dispatch",
+      ccAllowedChannels: "Allowed channels for webhooks (comma-separated, empty = the channel ID above)",
+      ccAllowedUsers: "Allowed users (comma-separated, empty = everyone)",
+      ccRequireMention: "Answer only messages that mention the bot",
       ingressTitle: "Webhook Ingress Endpoints",
-      ingressSubtitle: "Configure these dynamically derived URLs in Slack/Discord developer portals.",
+      ingressSubtitle: "Enter these addresses in the developer portal of Slack or Discord. Polling works without them.",
+      ingressLocalOnly: "Slack and Discord cannot reach these addresses yet, because they only work on this computer. Set a public address first.",
+      ingressSetAddress: "Set a public address",
       ingressSlackSig: "HMAC-SHA256 verified",
       ingressDiscordSig: "Ed25519 verified",
       channelsEmpty: "No Discord or Slack channels connected yet.",
@@ -224,9 +251,9 @@
       pollLastErr: "Last error",
       channelResetCursor: "Reset Cursor",
       channelEdit: "Edit",
-      channelTest: "Test",
-      channelSendPlaceholder: "Send a message to channel…",
-      channelSendBtn: "Send Message",
+      channelTest: "Post a test message",
+      channelSendPlaceholder: "Post a message to the channel as it is…",
+      channelSendBtn: "Post to channel",
       channelCreateSession: "Create Session",
       channelRemove: "Remove",
       channelConfirmRemove: "Confirm Remove",
@@ -237,13 +264,18 @@
       channelToastSaved: "Saved channel: ",
       channelToastUpdated: "Updated channel: ",
       channelToastRemoved: "Removed channel: ",
-      channelToastTested: "Channel test completed: ",
-      channelToastSent: "Sent channel message.",
+      channelToastTested: "Test message posted: ",
+      channelToastSent: "Posted to the channel. The bot was not asked.",
       channelToastPollStart: "Started polling: ",
       channelToastPollStop: "Stopped polling: ",
       channelToastCursorReset: "Reset cursor for ",
+      channelProblem_agent_not_allowed: "{bot} cannot answer in this channel. It is set to {agents}, which can read files on this computer, so strangers may not use it. Choose Claude, Pi, Jeo or an API provider for this bot.",
+      channelProblem_routes_not_allowed: "{bot} cannot answer in this channel. The agents it can use ({agents}) can read files on this computer, so strangers may not use them. Connect Claude, Pi, Jeo or an API provider.",
+      channelProblem_no_provider: "{bot} cannot answer in this channel yet, because no AI is connected.",
+      channelFixBot: "Edit bot",
+      channelFixAi: "Connect an AI",
       jevModeCardTitle: "Live JEV Runtime Mode",
-      jevModeCardSubtitle: "Applies immediately to routing decisions across all bots.",
+      jevModeCardSubtitle: "Applies to all bots at once. The team has a JEV switch of its own.",
       jevModeToastUpdated: "JEV mode set to ",
       labelMode: "Mode",
       labelThinking: "Thinking",
@@ -285,6 +317,7 @@
       filterCancelled: "Cancelled",
       filterBot: "Current Bot",
       emptyTasks: "No tasks match the active filter or search.",
+      emptyTasksNone: "No tasks yet. What you ask a bot shows up here.",
       needsConfirmTitle: "Needs you — Pending Decisions",
       needsConfirmHint: "Select a choice (1-based, matching CLI tasks confirm):",
       inlineConfirmMorePrefix: "+",
@@ -308,6 +341,7 @@
       waitingRunning: "Working…",
       waitingStagePrefix: "Stage: ",
       composerPlaceholder: "Send a prompt to the active bot…",
+      composerPlaceholderChannel: "Ask {bot}. The answer stays here and is not posted to the channel…",
       composerPlaceholderHost: "Ask {bot} for anything. Bigger jobs are shared with the team…",
       dryRunLabel: "Dry-run",
       dryRunForced: "Dry-run (server locked)",
@@ -349,7 +383,8 @@
       toastChatReset: "Chat thread reset after #",
       toastNeedsConfirm: "Action needed: confirm task #",
       toastSignedOut: "Signed out.",
-      toastNoBot: "Select a bot before sending.",
+      toastNoBot: "Add a bot first.",
+      chatNoBot: "You have no bot to talk to yet.",
       toastEmptyPrompt: "Enter a prompt first.",
       toastLoadFailed: "Request failed",
       toastNoPending: "No pending confirmations right now.",
@@ -417,7 +452,7 @@
       evolveCuaDisabledHero: "DISABLED (Opt-in Required)",
       evolveCuaDisabledDesc: "Browser and OS GUI execution stays fail-closed unless cua.enabled = true is explicitly configured. No external GUI driver ships in this build.",
       evolveCuaEnabledHero: "ENABLED (Policy-Gated)",
-      evolveCuaEnabledDesc: "All actions pass through fail-closed risk policy, LoopGuard, and JEV Receipt v2 auditing.",
+      evolveCuaEnabledDesc: "Every request passes the risk rules, the loop guard and the receipt log. This build has no driver for a browser or screen, so nothing is clicked for real.",
       evolveCuaDisabled: "disabled",
       evolveCuaEnabledBadge: "enabled",
       evolveCuaCoverage: "Receipt v2 Coverage",
@@ -441,8 +476,8 @@
       evolveToastRestored: "Quarantined skill restored: ",
       evolveToastRollback: "Ontology rolled back to v",
       evolveRattleNote: "rattleCompilerExecuted: false (macOS arm64 static parity check only)",
-      agentsSectionTitle: "OAuth & API Providers / Models",
-      agentsSectionSubtitle: "Manage OAuth CLI sessions and API/local providers (0600 credentials vault or env vars). Raw API keys are never echoed or stored in browser storage.",
+      agentsSectionTitle: "Connect an AI",
+      agentsSectionSubtitle: "Sign in to an agent on this computer, or enter an API key or a local model. Keys are saved only on this computer and are not shown again.",
       agentsRefreshBtn: "Refresh Providers",
       agentsSyncBtn: "Sync to Router",
       agentsRefreshing: "Refreshing…",
@@ -475,7 +510,7 @@
       providersSaveBtn: "Save",
       providersTestBtn: "Test Saved",
       providersTesting: "Testing…",
-      providersUseBotBtn: "Use for Bot",
+      providersUseBotBtn: "Use for the selected bot",
       providersSetPrimaryBtn: "Set Primary",
       providersRemoveBtn: "Remove",
       providersSaving: "Saving…",
@@ -511,7 +546,7 @@
       agentsAccountSwitched: "Managed account switched; models refreshed.",
       agentsDefaultModelLabel: "Default model",
       agentsSetDefault: "Set default",
-      agentsUseNow: "Use now",
+      agentsUseNow: "Use for the selected bot",
       agentsApplyOrca: "Apply",
       agentsLoginCmdLabel: "Sign in via terminal",
       agentsOrcaAddLabel: "Add in Orca",
@@ -529,7 +564,7 @@
       roleCoding: "Coding Agent",
       codingWorkspaceLabel: "Workspace",
       codingWorkspacePlaceholder: "/path/to/project",
-      codingModeHint: "Write-capable runs create a [1]/[2]/[3] HITL confirmation card.",
+      codingModeHint: "A run that may change files waits for your choice first: run it, only show the plan, or cancel.",
       codingComposerPlaceholder: "Describe the coding task to run in the workspace…",
       codingSend: "Run Code",
       codingRunning: "Submitting…",
@@ -549,7 +584,7 @@
     ko: {
       title: "JeoBts — 제어 대시보드",
       authTitle: "Web UI 로그인",
-      authSubtitle: "로컬 서버가 출력한 세션 토큰을 입력하세요. 토큰은 로그인 쿠키로 교환되며 브라우저에 저장되지 않습니다.",
+      authSubtitle: "이 JeoBts의 접속 토큰을 입력하세요. 토큰은 JeoBts를 시작할 때 터미널에 표시됩니다. 토큰 파일이나 환경 변수로 시작했다면 그 토큰을 쓰세요. 로그인은 쿠키로 유지되며, 토큰은 브라우저에 저장되지 않습니다.",
       authTokenLabel: "UI 액세스 토큰",
       authTokenPlaceholder: "액세스 토큰 붙여넣기",
       authSubmit: "대시보드 열기",
@@ -601,7 +636,7 @@
       botPause: "일시정지",
       botResume: "재개",
       botRemove: "제거",
-      botConfirmRemove: "제거 확인",
+      botConfirmRemove: "봇과 기억 모두 삭제",
       botPaused: "일시정지",
       botCore: "핵심",
       botRecall: "회상",
@@ -647,12 +682,35 @@
       kindRoom: "룸",
       filterArchived: "보관됨",
       sessionsEmpty: "이 필터에 해당하는 세션이 없습니다.",
+      startTitle: "시작하기",
+      startSubtitle: "세 단계면 첫 답을 받을 수 있습니다.",
+      startHide: "이 안내 숨기기",
+      startStep: "{n}단계",
+      startStepDone: "{n}단계, 완료",
+      startAi: "AI 연결하기",
+      startAiHint: "이 컴퓨터의 에이전트에 로그인하거나 API 키를 입력합니다. 봇은 이 AI로 답합니다.",
+      startAiBtn: "AI 고르기",
+      startBots: "기본 봇 추가하기",
+      startBotsHint: "팀 페이지에서 봇을 고르고 '{team}' 스위치를 켠 다음 저장합니다.",
+      startBotsBtn: "봇 고르기",
+      startTalk: "{name}에게 말 걸기",
+      startTalkHint: "필요한 일을 채팅하듯이 적으면 됩니다.",
+      startTalkBtn: "채팅 열기",
+      startHostName: "제오",
+      sessionsNone: "아직 세션이 없습니다. 세션 없이도 대화할 수 있습니다. 세션은 한 가지 주제, 룸, 채널의 대화를 한데 모아 둡니다.",
       sessionsEmptyCta: "첫 세션 만들기",
-      sessionOpen: "워크스페이스 열기",
+      sessionOpen: "대화 열기",
       sessionSave: "저장",
-      sessionDispatchPlaceholder: "빠른 프롬프트 전송…",
+      sessionWrite_direct: "봇에게 보낼 메시지…",
+      sessionWrite_room: "룸에 보낼 메시지. @로 봇을 부르세요…",
+      sessionWrite_channel: "채널에 올리거나 봇에게 물을 내용…",
       sessionDispatchBtn: "전송",
-      sessionPollOnceBtn: "1회 폴링",
+      sessionPostBtn: "채널에 올리기",
+      sessionPostHint: "입력한 글이 채널에 그대로 올라갑니다. 봇에게는 묻지 않습니다.",
+      sessionAskBtn: "봇에게 묻기",
+      sessionAskHint: "입력한 글을 가지고 대화 화면을 엽니다. 답변은 JeoBts에만 남고 채널에 올라가지 않습니다.",
+      sessionPollOnceBtn: "새 메시지에 답하기",
+      sessionPollOnceHint: "채널의 새 메시지를 한 번 가져옵니다. 봇이 채널에서 답합니다.",
       sessionPause: "일시정지",
       sessionResume: "재개",
       sessionArchive: "보관",
@@ -662,8 +720,9 @@
       sessionToastCreated: "세션 생성 완료: ",
       sessionToastUpdated: "세션 업데이트 완료.",
       sessionToastDeleted: "세션 삭제 완료.",
-      sessionToastDispatched: "세션으로 전송 완료.",
-      sessionToastPolled: "채널 1회 폴링 완료.",
+      sessionToastDispatched: "채널에 올렸습니다. 봇에게는 묻지 않았습니다.",
+      sessionToastPolled: "채널을 확인했습니다. 새 메시지 {seen}개, 올린 답변 {sent}개입니다.",
+      channelToastDry: "테스트 실행이라 채널에 아무것도 올리지 않았습니다.",
       sessionRoomMembersErr: "새 룸에 참여할 봇을 최소 1개 선택하세요.",
       fleetBotsTitle: "봇 플릿",
       fleetBotsSubtitle: "로컬에 등록된 봇을 생성·일시정지·재개·제거합니다.",
@@ -679,7 +738,7 @@
       roomOpen: "룸 열기",
       roomStop: "룸 정지",
       roomRemove: "제거",
-      roomConfirmRemove: "제거 확인",
+      roomConfirmRemove: "룸과 메시지 모두 삭제",
       roomToastCreated: "룸 생성 완료: ",
       roomToastStopped: "룸 핸드오프를 정지했습니다.",
       roomToastRemoved: "룸 제거 완료.",
@@ -688,8 +747,8 @@
       roomHandoffsLabel: "핸드오프",
       roomActiveLabel: "진행 중",
       roomBudgetLabel: "핸드오프 예산",
-      roomEmpty: "아직 룸 메시지가 없습니다. 아래에서 @봇 을 멘션해 핸드오프를 시작하세요.",
-      roomComposerPlaceholder: "룸 메시지 입력 (@봇 멘션으로 핸드오프)…",
+      roomEmpty: "아직 룸 메시지가 없습니다. 아래에 @와 봇 이름을 써서 부르세요. 부른 봇만 답합니다.",
+      roomComposerPlaceholder: "룸에 메시지 보내기. @로 부른 봇만 답합니다…",
       roomSendBtn: "룸에 전송",
       roomMentionHint: "클릭하여 멘션 삽입:",
       chatSessionNewBtn: "+ 세션",
@@ -709,11 +768,13 @@
       ccTokenEnv: "Bot Token 환경 변수",
       ccPubkeyEnv: "Ed25519 공개키 환경 변수",
       ccSigningEnv: "Signing Secret 환경 변수",
-      ccAllowedChannels: "허용 채널 (쉼표 구분)",
-      ccAllowedUsers: "허용 사용자 (쉼표 구분)",
-      ccRequireMention: "@멘션 시에만 디스패치",
+      ccAllowedChannels: "웹훅 허용 채널 (쉼표로 구분, 비우면 위의 채널 ID)",
+      ccAllowedUsers: "허용 사용자 (쉼표로 구분, 비우면 모두)",
+      ccRequireMention: "봇을 멘션한 메시지에만 답하기",
       ingressTitle: "웹훅 인그레스 엔드포인트",
-      ingressSubtitle: "Slack/Discord 개발자 포털에 아래 동적 URL을 설정하세요.",
+      ingressSubtitle: "Slack이나 Discord 개발자 포털에 이 주소를 입력하세요. 폴링만 쓸 때는 필요하지 않습니다.",
+      ingressLocalOnly: "이 주소는 이 컴퓨터에서만 열리므로 Slack과 Discord가 아직 접속할 수 없습니다. 공개 주소를 먼저 설정하세요.",
+      ingressSetAddress: "공개 주소 설정",
       ingressSlackSig: "HMAC-SHA256 검증",
       ingressDiscordSig: "Ed25519 검증",
       channelsEmpty: "연결된 Discord 또는 Slack 채널이 아직 없습니다.",
@@ -739,9 +800,9 @@
       pollLastErr: "최근 오류",
       channelResetCursor: "커서 초기화",
       channelEdit: "수정",
-      channelTest: "테스트",
-      channelSendPlaceholder: "채널로 보낼 메시지 입력…",
-      channelSendBtn: "메시지 전송",
+      channelTest: "테스트 메시지 올리기",
+      channelSendPlaceholder: "채널에 그대로 올릴 메시지…",
+      channelSendBtn: "채널에 올리기",
       channelCreateSession: "세션 생성",
       channelRemove: "제거",
       channelConfirmRemove: "제거 확인",
@@ -752,13 +813,18 @@
       channelToastSaved: "채널 저장 완료: ",
       channelToastUpdated: "채널 수정 완료: ",
       channelToastRemoved: "채널 제거 완료: ",
-      channelToastTested: "채널 테스트 완료: ",
-      channelToastSent: "채널 메시지 전송 완료.",
+      channelToastTested: "테스트 메시지를 올렸습니다: ",
+      channelToastSent: "채널에 올렸습니다. 봇에게는 묻지 않았습니다.",
       channelToastPollStart: "폴링 시작: ",
       channelToastPollStop: "폴링 중지: ",
       channelToastCursorReset: "커서 초기화 완료: ",
+      channelProblem_agent_not_allowed: "{bot} 봇은 이 채널에서 답할 수 없습니다. 지정된 {agents}는 이 컴퓨터의 파일을 읽을 수 있어 외부 사람이 쓸 수 없습니다. 이 봇에 Claude, Pi, Jeo 또는 API 프로바이더를 지정하세요.",
+      channelProblem_routes_not_allowed: "{bot} 봇은 이 채널에서 답할 수 없습니다. 쓸 수 있는 에이전트({agents})가 모두 이 컴퓨터의 파일을 읽을 수 있어 외부 사람이 쓸 수 없습니다. Claude, Pi, Jeo 또는 API 프로바이더를 연결하세요.",
+      channelProblem_no_provider: "연결된 AI가 없어 {bot} 봇이 아직 이 채널에서 답할 수 없습니다.",
+      channelFixBot: "봇 편집",
+      channelFixAi: "AI 연결",
       jevModeCardTitle: "실시간 JEV 런타임 모드",
-      jevModeCardSubtitle: "모든 봇의 라우팅 결정에 즉시 적용됩니다.",
+      jevModeCardSubtitle: "모든 봇에 바로 적용됩니다. 팀에는 JEV 스위치가 따로 있습니다.",
       jevModeToastUpdated: "JEV 모드 변경 완료: ",
       labelMode: "모드",
       labelThinking: "사고",
@@ -800,6 +866,7 @@
       filterCancelled: "취소됨",
       filterBot: "현재 봇",
       emptyTasks: "현재 필터 또는 검색 조건에 맞는 작업이 없습니다.",
+      emptyTasksNone: "아직 작업이 없습니다. 봇에게 부탁한 일이 여기에 나타납니다.",
       needsConfirmTitle: "승인 대기 — 결정 필요",
       needsConfirmHint: "선택지를 고르세요 (CLI tasks confirm과 동일한 1부터 시작하는 번호):",
       inlineConfirmMorePrefix: "외 ",
@@ -823,6 +890,7 @@
       waitingRunning: "처리 중…",
       waitingStagePrefix: "단계: ",
       composerPlaceholder: "활성 봇에게 프롬프트를 입력하세요…",
+      composerPlaceholderChannel: "{bot}에게 물어보세요. 답변은 여기에만 남고 채널에 올라가지 않습니다…",
       composerPlaceholderHost: "{bot}에게 무엇이든 부탁하세요. 큰일은 팀에 나눠 맡겨요…",
       dryRunLabel: "드라이런",
       dryRunForced: "드라이런 (서버 고정)",
@@ -864,7 +932,8 @@
       toastChatReset: "대화 스레드 초기화 기준 #",
       toastNeedsConfirm: "승인이 필요한 작업 #",
       toastSignedOut: "로그아웃되었습니다.",
-      toastNoBot: "먼저 봇을 선택해 주세요.",
+      toastNoBot: "먼저 봇을 추가해 주세요.",
+      chatNoBot: "아직 대화할 봇이 없습니다.",
       toastEmptyPrompt: "프롬프트를 입력해 주세요.",
       toastLoadFailed: "요청 실패",
       toastNoPending: "현재 승인 대기 항목이 없습니다.",
@@ -932,7 +1001,7 @@
       evolveCuaDisabledHero: "비활성 (옵트인 필수)",
       evolveCuaDisabledDesc: "cua.enabled = true를 명시하기 전까지 브라우저 및 OS GUI 실행은 fail-closed로 차단됩니다. 이 빌드에는 외부 GUI 드라이버가 포함되지 않습니다.",
       evolveCuaEnabledHero: "활성 (정책 게이트 적용)",
-      evolveCuaEnabledDesc: "모든 액션은 위험 정책, LoopGuard 및 JEV Receipt v2 감사를 거칩니다.",
+      evolveCuaEnabledDesc: "모든 요청은 위험 규칙, 반복 방지, 영수증 기록을 거칩니다. 이 빌드에는 브라우저나 화면을 조작하는 드라이버가 없어 실제로 클릭하지는 않습니다.",
       evolveCuaDisabled: "비활성",
       evolveCuaEnabledBadge: "활성",
       evolveCuaCoverage: "영수증 커버리지",
@@ -956,8 +1025,8 @@
       evolveToastRestored: "격리 스킬 복원 완료: ",
       evolveToastRollback: "온톨로지 롤백 완료 v",
       evolveRattleNote: "rattleCompilerExecuted: false (macOS arm64 정적 패리티 검사만 수행)",
-      agentsSectionTitle: "OAuth 및 API 프로바이더 · 모델",
-      agentsSectionSubtitle: "OAuth CLI 세션과 API/로컬 프로바이더(0600 자격증명 볼트 또는 환경 변수)를 통합 관리합니다. API 키 원문은 응답에 노출되거나 브라우저 저장소에 저장되지 않습니다.",
+      agentsSectionTitle: "AI 연결하기",
+      agentsSectionSubtitle: "이 컴퓨터의 에이전트에 로그인하거나 API 키 또는 로컬 모델을 입력합니다. 키는 이 컴퓨터에만 저장되고 다시 표시되지 않습니다.",
       agentsRefreshBtn: "프로바이더 새로고침",
       agentsSyncBtn: "라우터 동기화",
       agentsRefreshing: "확인 중…",
@@ -990,7 +1059,7 @@
       providersSaveBtn: "저장",
       providersTestBtn: "저장값 테스트",
       providersTesting: "테스트 중…",
-      providersUseBotBtn: "봇에 적용",
+      providersUseBotBtn: "선택한 봇에 사용",
       providersSetPrimaryBtn: "기본 라우트",
       providersRemoveBtn: "제거",
       providersSaving: "저장 중…",
@@ -1026,7 +1095,7 @@
       agentsAccountSwitched: "관리 계정을 전환하고 모델 목록을 새로고침했습니다.",
       agentsDefaultModelLabel: "기본 모델",
       agentsSetDefault: "기본 지정",
-      agentsUseNow: "바로 사용",
+      agentsUseNow: "선택한 봇에 사용",
       agentsApplyOrca: "적용",
       agentsLoginCmdLabel: "터미널 로그인 명령",
       agentsOrcaAddLabel: "Orca 계정 추가",
@@ -1044,7 +1113,7 @@
       roleCoding: "코딩 에이전트",
       codingWorkspaceLabel: "워크스페이스",
       codingWorkspacePlaceholder: "/path/to/project",
-      codingModeHint: "쓰기 가능 코딩 실행은 [1]/[2]/[3] HITL 승인 카드를 생성합니다.",
+      codingModeHint: "파일을 바꿀 수 있는 실행은 먼저 선택을 기다립니다: 실행, 계획만 보기, 취소.",
       codingComposerPlaceholder: "워크스페이스에서 실행할 코딩 작업을 입력하세요…",
       codingSend: "코드 실행",
       codingRunning: "전송 중…",
@@ -1070,6 +1139,7 @@
     designMode: "framed",
     authenticated: false,
     csrfToken: "",
+    isOwner: true,
     bots: [],
     activeBot: null,
     selectedBot: "",
@@ -1078,7 +1148,7 @@
     sessions: [],
     channels: [],
     rooms: [],
-    ingressPaths: { slack: "/api/ingress/slack", discord: "/api/ingress/discord" },
+    ingressPaths: { slack: "/v1/channels/slack/events", discord: "/v1/channels/discord/interactions" },
     sessionsCount: 0,
     channelsCount: 0,
     roomsCount: 0,
@@ -1295,6 +1365,7 @@
     sessionsViewTitle: byId("sessions-view-title"),
     sessionsViewSubtitle: byId("sessions-view-subtitle"),
     sessionCreateToggle: byId("session-create-toggle"),
+    startSteps: byId("start-steps"),
     sessionsKpiBar: byId("sessions-kpi-bar"),
     sessionCreateCard: byId("session-create-card"),
     sessionCreateTitle: byId("session-create-title"),
@@ -1651,6 +1722,8 @@
       svg.appendChild(svgEl("path", { d: "M4 6h16M4 12h16M4 18h16" }));
     } else if (name === "close") {
       svg.appendChild(svgEl("path", { d: "M18 6L6 18M6 6l12 12" }));
+    } else if (name === "check") {
+      svg.appendChild(svgEl("path", { d: "M5 12.5l4.5 4.5L19 7.5" }));
     } else if (name === "refresh") {
       svg.appendChild(svgEl("path", { d: "M21 12a9 9 0 1 1-2.64-6.36" }));
       svg.appendChild(svgEl("path", { d: "M21 3v6h-6" }));
@@ -2516,7 +2589,8 @@
       cursor: entry.cursor !== undefined ? entry.cursor : (base.cursor || null),
       recent_events: Array.isArray(entry.recent_events) ? entry.recent_events : (Array.isArray(base.recent_events) ? base.recent_events : []),
       recent_audit: Array.isArray(entry.recent_audit) ? entry.recent_audit : (Array.isArray(base.recent_audit) ? base.recent_audit : []),
-      listener: entry.listener || base.listener || null
+      listener: entry.listener || base.listener || null,
+      problem: entry.problem || base.problem || null
     });
   }
 
@@ -2569,6 +2643,7 @@
     if (!payload || typeof payload !== "object") return;
     if (Array.isArray(payload.bots)) state.bots = payload.bots.slice();
     if (typeof payload.active_bot === "string") state.activeBot = payload.active_bot;
+    if (typeof payload.is_owner === "boolean") state.isOwner = payload.is_owner;
     if (payload.router && typeof payload.router === "object") state.router = payload.router;
     if (payload.executor && typeof payload.executor === "object") state.executor = payload.executor;
     if (Array.isArray(payload.thinking_levels) && payload.thinking_levels.length > 0) {
@@ -3160,7 +3235,7 @@
     if (next === "sessions" || next === "channels") loadOrch();
     if (next === "skills" || next === "ontology" || next === "jev" || next === "cua") loadEvolveOverview();
     if (next === "jev" || next === "chat") loadProviders(false);
-    if (next === "jev") loadHosting();
+    if (next === "jev" || next === "channels") loadHosting();
   }
 
   function switchBot(slug, keepSession) {
@@ -3270,6 +3345,18 @@
     }
   }
 
+  /* Take the text of a channel session to the chat, where only the owner sees the answer. */
+  function askInSession(sessionId, text) {
+    openSessionInChat(sessionId);
+    if (state.composerRole !== "chat") dom.roleChatBtn.click();
+    if (text) {
+      dom.promptInput.value = text;
+      const draft = state.sessionDrafts[String(sessionId)];
+      if (draft) delete draft.dispatch;
+    }
+    dom.promptInput.focus();
+  }
+
   /* Orch API Calls */
   async function loadArchivedSessions(opts) {
     const force = Boolean(opts && opts.force);
@@ -3367,6 +3454,8 @@
     syncSelectors();
     renderAll(false);
     loadOrch({ force: true });
+    // It may change files, so show the owner in which folder.
+    if (created && created.access_mode === "worktree-write") openBotEditor(created.slug, "coding_workspace", true);
   }
 
   async function toggleBotPause(slug, paused) {
@@ -3513,11 +3602,13 @@
       applyCounts(null);
       showToast(res.data.notice || t("toastTaskCreated") + res.data.task.id, res.data.notice ? "warn" : "success");
     } else if (action === "poll_once") {
-      showToast(t("sessionToastPolled"), "success");
+      const report = (res.data && res.data.report) || {};
+      showToast(tf("sessionToastPolled", { seen: Number(report.messages_seen || 0), sent: Number(report.replies_sent || 0) }), "success");
     } else if (res.data && res.data.room_id) {
       showToast(t("roomToastPosted"), "success");
     } else {
-      showToast(t("sessionToastDispatched"), "success");
+      const dry = Boolean(res.data && res.data.result && res.data.result.dry_run);
+      showToast(t(dry ? "channelToastDry" : "sessionToastDispatched"), dry ? "warn" : "success");
     }
     await loadOrch({ force: true });
     scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true, tasks: true });
@@ -3696,7 +3787,26 @@
     dom.channelCreateCard.hidden = true;
     dom.channelCreateToggle.setAttribute("aria-expanded", "false");
     showToast(t(editingName ? "channelToastUpdated" : "channelToastSaved") + label, "success");
+    warnAboutChannel(label, res.data && res.data.problem);
     await loadOrch({ force: true });
+  }
+
+  /* Why the bot of a channel cannot answer strangers. The channel itself works. */
+  function channelProblemText(problem) {
+    return tf("channelProblem_" + problem.code, { bot: botName(problem.bot), agents: (problem.agents || []).join(", ") });
+  }
+
+  function warnAboutChannel(name, problem) {
+    if (problem) showToast(name + ": " + channelProblemText(problem), "warn");
+  }
+
+  /* A bot got another model: its channels may have stopped or started working. */
+  async function checkChannelsOf(slug) {
+    if (!state.channels.some(function (ch) { return ch.bot_slug === slug || ch.room_id; })) return;
+    await loadOrch({ force: true });
+    state.channels.forEach(function (ch) {
+      if (ch.problem && ch.problem.bot === slug) warnAboutChannel(ch.name, ch.problem);
+    });
   }
 
   async function channelAction(name, suffix, body, okMsg) {
@@ -3706,7 +3816,9 @@
     });
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
-    showToast(okMsg, "success");
+    const dry = (suffix === "/send" || suffix === "/test") && Boolean(res.data && res.data.result && res.data.result.dry_run);
+    showToast(dry ? t("channelToastDry") : okMsg, dry ? "warn" : "success");
+    if (suffix === "/listen/start") warnAboutChannel(name, res.data && res.data.problem);
     await loadOrch({ force: true });
     return true;
   }
@@ -3942,8 +4054,106 @@
     return card;
   }
 
+  /* --- First steps, on top of the first page --- */
+  function anAiIsConnected() {
+    const agents = state.agents && Array.isArray(state.agents.agents) ? state.agents.agents : [];
+    return agents.some(function (a) { return a && a.logged_in; }) ||
+      state.apiProviders.some(function (p) { return p && p.available; });
+  }
+
+  function startSteps() {
+    // The host is the bot to talk to, even before the team is switched on.
+    const host = teamUi.live ? safeStr(teamUi.live.host_slug) : "";
+    const bot = host && findBot(host) ? host : state.selectedBot;
+    const c = state.counts;
+    const talked = state.tasksById.size > 0 ||
+      Object.keys(c).some(function (key) { return Number(c[key]) > 0; }) ||
+      Boolean(teamUi.live && teamUi.live.runs && teamUi.live.runs.length > 0);
+    return [
+      { id: "ai", done: anAiIsConnected(), title: t("startAi"), hint: t("startAiHint"), button: t("startAiBtn"), open: openAiSetup },
+      { id: "bots", done: Boolean(teamHostSlug()), title: t("startBots"), hint: tf("startBotsHint", { team: t("teamOn") }), button: t("startBotsBtn"), open: openStarterBots },
+      {
+        id: "talk", done: talked, blocked: !bot,
+        title: tf("startTalk", { name: bot ? botName(bot) : t("startHostName") }),
+        hint: t(bot ? "startTalkHint" : "toastNoBot"),
+        button: t("startTalkBtn"),
+        open: function () { openChatWith(bot); }
+      }
+    ];
+  }
+
+  function renderStartSteps() {
+    const box = dom.startSteps;
+    // Only the owner at this computer can do these steps.
+    const steps = state.isOwner && safeStorageGet(STORAGE_START_KEY) !== "hidden" ? startSteps() : [];
+    // The list of AIs comes a moment later: until then, step 1 alone does not open the block.
+    const aiKnown = Boolean(state.agents);
+    const open = steps.some(function (s) { return !s.done && (aiKnown || s.id !== "ai"); });
+    const sig = open ? JSON.stringify([state.lang, aiKnown, steps]) : "";
+    box.hidden = !open;
+    if (box.getAttribute("data-sig") === sig) return;
+    box.setAttribute("data-sig", sig);
+    const restoreFocus = captureActionFocus(box);
+    clearNode(box);
+    if (!open) return;
+    const head = el("div", "card-head");
+    const copy = el("div", "");
+    const title = el("h3", "card-title", t("startTitle"));
+    title.id = "start-steps-title";
+    copy.appendChild(title);
+    copy.appendChild(el("p", "view-subtitle", t("startSubtitle")));
+    head.appendChild(copy);
+    head.appendChild(makeButton("start-hide", "btn-ghost btn-xs", t("startHide"), function () {
+      safeStorageSet(STORAGE_START_KEY, "hidden");
+      renderStartSteps();
+      dom.sessionCreateToggle.focus();
+    }));
+    box.appendChild(head);
+    const list = el("ol", "start-list");
+    const next = aiKnown ? steps.find(function (s) { return !s.done; }) : null;
+    steps.forEach(function (s, i) {
+      const row = el("li", "start-step" + (s.done ? " is-done" : ""));
+      const mark = el("span", "start-mark");
+      mark.setAttribute("aria-hidden", "true");
+      if (s.done) mark.appendChild(makeSvgIcon("check", "is-sm"));
+      else mark.textContent = String(i + 1);
+      row.appendChild(mark);
+      const text = el("div", "start-text");
+      text.appendChild(el("span", "sr-only", tf(s.done ? "startStepDone" : "startStep", { n: i + 1 }) + ": "));
+      text.appendChild(el("strong", "", s.title));
+      text.appendChild(el("span", "form-hint", s.hint));
+      row.appendChild(text);
+      row.appendChild(makeButton("start-" + s.id, (s === next ? "btn-primary" : "btn-ghost") + " btn-sm", s.button, s.open, s.blocked));
+      list.appendChild(row);
+    });
+    box.appendChild(list);
+    restoreFocus();
+  }
+
+  function openAiSetup() {
+    setActiveView("jev");
+    dom.agentsRouterSection.focus();
+  }
+
+  async function openStarterBots() {
+    teamUi.open.add("starters");
+    setActiveView("team");
+    await loadTeam();
+    if (state.activeView !== "team") return;
+    renderTeamView(true);
+    const cfg = teamConfig();
+    focusAction(cfg.host_slug && cfg.workers.length > 0 ? "team-enabled" : "starters-add", true);
+  }
+
+  function openChatWith(slug) {
+    if (slug) switchBot(slug, false);
+    setActiveView("chat");
+    dom.promptInput.focus();
+  }
+
   /* Sessions & Orchestrator View */
   function renderSessionsView() {
+    renderStartSteps();
     const orch = state.orch || {};
     const backendName = safeStr(orch.resolved || orch.configured || "headless");
     const backendAvail = orch.tmux_available ? t("kpiAvailable") : (backendName === "headless" ? t("kpiAvailable") : t("kpiUnavailable"));
@@ -3999,7 +4209,8 @@
 
     if (filtered.length === 0) {
       clearNode(dom.sessionsGrid);
-      const empty = el("div", "empty-state", t("sessionsEmpty"));
+      const none = state.sessionFilter === "all" && state.sessions.length === 0;
+      const empty = el("div", "empty-state", t(none ? "sessionsNone" : "sessionsEmpty"));
       const cta = el("button", "btn btn-primary btn-sm", t("sessionsEmptyCta"));
       cta.type = "button";
       cta.addEventListener("click", function () {
@@ -4114,19 +4325,22 @@
     cfg.appendChild(thinkSel);
     card.appendChild(cfg);
 
-    // Quick Dispatch
-    const dispRow = el("div", "session-dispatch-row");
+    // Write to the bot or the room, or post in the channel
+    const isChannel = s.kind === "discord" || s.kind === "slack";
+    const writeLabel = t("sessionWrite_" + (isChannel ? "channel" : (s.kind === "room" ? "room" : "direct")));
+    const dispRow = el("div", "session-dispatch-row" + (isChannel ? " is-channel" : ""));
     const dispInp = el("input", "text-input input-sm");
     dispInp.type = "text";
-    dispInp.placeholder = t("sessionDispatchPlaceholder");
-    dispInp.setAttribute("aria-label", safeStr(s.title) + " " + t("sessionDispatchPlaceholder"));
+    dispInp.placeholder = writeLabel;
+    dispInp.setAttribute("aria-label", safeStr(s.title) + " " + writeLabel);
     dispInp.value = typeof draft.dispatch === "string" ? draft.dispatch : "";
     dispInp.addEventListener("input", function () {
       const prev = state.sessionDrafts[sid] || {};
       state.sessionDrafts[sid] = Object.assign({}, prev, { dispatch: dispInp.value });
     });
-    const dispBtn = el("button", "btn btn-primary btn-xs", t("sessionDispatchBtn"));
+    const dispBtn = el("button", "btn btn-primary btn-xs", t(isChannel ? "sessionPostBtn" : "sessionDispatchBtn"));
     dispBtn.type = "button";
+    if (isChannel) dispBtn.title = t("sessionPostHint");
     dispBtn.setAttribute("data-action", "session-dispatch:" + sid);
     const submitDispatch = async function () {
       if (dispBtn.disabled) return;
@@ -4160,9 +4374,16 @@
     });
     dispRow.appendChild(dispInp);
     dispRow.appendChild(dispBtn);
-    if (s.kind === "discord" || s.kind === "slack") {
+    if (isChannel) {
+      const askBtn = el("button", "btn btn-ghost btn-xs", t("sessionAskBtn"));
+      askBtn.type = "button";
+      askBtn.title = t("sessionAskHint");
+      askBtn.setAttribute("data-action", "session-ask:" + sid);
+      askBtn.addEventListener("click", function () { askInSession(s.id, dispInp.value.trim()); });
+      dispRow.appendChild(askBtn);
       const pollBtn = el("button", "btn btn-ghost btn-xs", t("sessionPollOnceBtn"));
       pollBtn.type = "button";
+      pollBtn.title = t("sessionPollOnceHint");
       pollBtn.setAttribute("data-action", "session-poll:" + sid);
       pollBtn.addEventListener("click", function () { dispatchSession(s.id, "", "poll_once"); });
       dispRow.appendChild(pollBtn);
@@ -4253,7 +4474,7 @@
       meta.appendChild(el("span", "meta-pill", truncate(rt, 28)));
       if (b.effective_thinking) meta.appendChild(el("span", "meta-pill is-thinking", safeStr(b.effective_thinking)));
       card.appendChild(meta);
-      if (b.description) card.appendChild(el("div", "confirm-context", truncate(b.description, 100)));
+      if (b.description) card.appendChild(el("div", "confirm-context", truncate(localHalf(b.description), 100)));
 
       const acts = el("div", "session-actions-group");
       const pBtn = el("button", "btn btn-ghost btn-xs", b.paused ? t("botResume") : t("botPause"));
@@ -4364,6 +4585,7 @@
   /* Discord & Slack Channels View */
   function renderChannelsView() {
     // Dynamic Webhook Ingress Banner (zero literal schemes!)
+    const restoreIngressFocus = captureActionFocus(dom.ingressBanner);
     clearNode(dom.ingressBanner);
     const iHead = el("div", "card-head");
     const iTitles = el("div");
@@ -4373,7 +4595,15 @@
     dom.ingressBanner.appendChild(iHead);
 
     const grid = el("div", "ingress-grid");
-    const origin = window.location.origin;
+    const hosting = hostingUi.data;
+    const publicOrigin = safeStr(hosting && hosting.public_origin);
+    const origin = publicOrigin || window.location.origin;
+    if (hosting && !publicOrigin) {
+      const note = el("div", "alert-banner is-info team-banner");
+      note.appendChild(el("span", "", t("ingressLocalOnly")));
+      note.appendChild(makeButton("ingress-address", "btn-ghost btn-xs", t("ingressSetAddress"), openHostingAddress));
+      dom.ingressBanner.appendChild(note);
+    }
     const makeIngressItem = function (platform, pathStr, sigLabel) {
       const item = el("div", "ingress-item");
       const h = el("div", "ingress-item-head");
@@ -4385,6 +4615,8 @@
       row.appendChild(el("code", "ingress-url-code", url));
       const cBtn = el("button", "btn btn-ghost btn-xs", t("agentsCopyBtn"));
       cBtn.type = "button";
+      cBtn.setAttribute("data-action", "ingress-copy:" + platform);
+      cBtn.setAttribute("aria-label", t("agentsCopyBtn") + ": " + url);
       cBtn.addEventListener("click", function () { copyText(url); });
       row.appendChild(cBtn);
       item.appendChild(row);
@@ -4393,6 +4625,7 @@
     grid.appendChild(makeIngressItem("slack", state.ingressPaths.slack, t("ingressSlackSig")));
     grid.appendChild(makeIngressItem("discord", state.ingressPaths.discord, t("ingressDiscordSig")));
     dom.ingressBanner.appendChild(grid);
+    restoreIngressFocus();
 
     // Channel Cards Grid (skip replacing a held card during SSE)
     const restoreFocus = captureActionFocus(dom.channelsGrid);
@@ -4459,6 +4692,17 @@
     head.appendChild(left);
     if (ch.channel_id) head.appendChild(el("span", "mono-cell agent-slug", "id: " + safeStr(ch.channel_id)));
     card.appendChild(head);
+
+    if (ch.problem) {
+      const note = el("div", "alert-banner is-warn team-banner");
+      note.appendChild(el("span", "", channelProblemText(ch.problem)));
+      const pinned = ch.problem.code === "agent_not_allowed";
+      note.appendChild(makeButton("channel-fix:" + ch.name, "btn-ghost btn-xs", t(pinned ? "channelFixBot" : "channelFixAi"), function () {
+        if (pinned) openBotEditor(ch.problem.bot, "mode");
+        else openAiSetup();
+      }));
+      card.appendChild(note);
+    }
 
     // Env Readiness Matrix
     const es = ch.env_status || {};
@@ -5048,7 +5292,9 @@
     clearNode(dom.threadHeaderMeta);
     if (!bot) {
       clearNode(dom.threadList);
-      dom.threadList.appendChild(el("div", "empty-state", t("toastNoBot")));
+      const none = el("div", "empty-state", t("chatNoBot"));
+      if (state.isOwner) none.appendChild(makeButton("chat-add-bots", "btn-primary btn-sm", t("startBots"), openStarterBots));
+      dom.threadList.appendChild(none);
       renderComposerParentBar();
       return;
     }
@@ -5255,7 +5501,7 @@
     const restoreFocus = captureActionFocus(dom.taskList);
     clearNode(dom.taskList);
     if (filtered.length === 0) {
-      dom.taskList.appendChild(el("div", "empty-state", t("emptyTasks")));
+      dom.taskList.appendChild(el("div", "empty-state", t(state.tasksById.size > 0 ? "emptyTasks" : "emptyTasksNone")));
       return;
     }
 
@@ -6089,8 +6335,9 @@
       syncCodingWorkspaceDefault();
     } else {
       const leads = state.selectedBot && state.selectedBot === teamHostSlug() && teamUi.live.auto_delegate;
-      dom.promptInput.setAttribute("placeholder", leads
-        ? tf("composerPlaceholderHost", { bot: botName(state.selectedBot) })
+      const inChannel = Boolean(sess) && (sess.kind === "discord" || sess.kind === "slack");
+      dom.promptInput.setAttribute("placeholder", inChannel || leads
+        ? tf(inChannel ? "composerPlaceholderChannel" : "composerPlaceholderHost", { bot: botName(state.selectedBot) })
         : t("composerPlaceholder"));
       dom.sendBtn.textContent = state.composerBusy ? t("sending") : t("send");
     }
@@ -6837,6 +7084,7 @@
     syncSelectors();
     renderAgentsSection(opts);
     renderSidebar();
+    renderStartSteps();
   }
 
   async function loadProviders(forceRefresh, opts) {
@@ -6955,6 +7203,7 @@
     else await loadProviders(false, { force: true });
     const sel = res.data && res.data.selection ? res.data.selection : payload;
     showToast(t("providersToastSelected") + safeStr(sel.provider) + "/" + safeStr(sel.model || ""), "success");
+    if (payload.bot) checkChannelsOf(payload.bot);
   }
 
   async function refreshAgents() {
@@ -7228,6 +7477,7 @@
       renderSidebar();
       renderTopbar();
       showToast(t("toastConfigUpdated"), "success");
+      if (patch.mode !== undefined) checkChannelsOf(targetSlug);
       return true;
     };
     return queueConfigUpdate(run);
@@ -7585,15 +7835,17 @@
       teamMoreWords: "+{n}",
       teamMemberOn: "Gets work",
       teamMayChange: "May change files",
-      teamMayChangeHint: "You confirm every change first.",
-      teamReadOnlyWarn: "This bot is read-only. Change its access first.",
-      teamChangeAccess: "Change access",
+      teamMayChangeHint: "You confirm each part once, before it starts.",
+      teamNeed_access: "Not ready yet: this bot is read-only.",
+      teamNeed_folder: "Not ready yet: this bot has no project folder.",
+      teamNeed_both: "Not ready yet: this bot is read-only and has no project folder.",
+      teamSetUp: "Set it up",
       teamMoreSettings: "More settings",
       teamTitleField: "Job title",
       teamUseWhen: "Ask this bot when",
       teamAvoidWhen: "Do not ask it when",
       teamPriority: "Priority (0 to 10)",
-      teamPriorityHint: "Higher wins when two bots fit equally well.",
+      teamPriorityHint: "Higher wins when bots fit equally well and are equally busy.",
       teamParallel: "Tasks at the same time",
       teamRemove: "Remove from team",
       teamRemoveAlso: "Also removed, because nothing was left in them: {list}",
@@ -7756,7 +8008,7 @@
       teamJevMin: "Lowest JEV confidence that counts (%)",
       teamRules: "Rules",
       teamRulesHint: "Checked from top to bottom. The first one that fits decides.",
-      teamRulesEmpty: "No rules. Every request goes to the whole team.",
+      teamRulesEmpty: "No rules. The best fit in the whole team is chosen.",
       teamRuleAdd: "Add a rule",
       teamRuleNew: "Rule {n}",
       teamRuleName: "Name",
@@ -7814,6 +8066,7 @@
       teamPlanner: "Who splits the request",
       teamPlanner_llm: "The host bot writes a plan",
       teamPlanner_rules: "Only lists are split, without a model",
+      teamPlannerRulesHint: "With this choice no part may change files. For code, let the host bot write the plan.",
       teamSynthesize: "The host writes one final answer from the parts",
       teamFallback: "The host steps in when no bot can take a part",
       teamMemory: "Bots remember what they did for the team",
@@ -7869,10 +8122,26 @@
       botEditAccess_worktree_write: "May change files in its project folder",
       botEditAccess_full: "Full access",
       botEditAccessFull: "Full access can only be given in the terminal: jbs edit {slug} --access full",
-      botEditAccessUp: "It still asks you before every change to a file.",
+      botEditAccessUp: "It still asks you once before each task or part that may change files.",
+      botEditNeed_both: "{bot} cannot change files yet. Choose the access, enter a project folder and save.",
+      botEditNeed_access: "{bot} cannot change files yet. Choose the access and save.",
+      botEditNeed_folder: "{bot} cannot change files yet. Enter a project folder and save.",
+      botEditCodeFolder: "Project folder for code",
+      botEditCodeFolderHint: "The bot changes files here, for example in ~/projects/my-app. If this is empty, it uses the working folder.",
+      botEditCodeFolderLater: "Counts once the bot may change files. If this is empty, it uses the working folder.",
+      botEditCodeFolderNeeded: "Enter the folder of your project, for example ~/projects/my-app. The working folder cannot be used for code.",
+      botEditFolder: "Working folder",
+      botEditFolderHint: "The bot starts here when it chats. Some agents can read the files in it.",
+      botEditFolderLocked: "The folders of a bot with full access can only be changed in the terminal: jbs edit {slug} --coding-workspace <folder>",
+      botEditFolder_relative: "Write the whole path, starting with / or ~/.",
+      botEditFolder_missing: "This folder does not exist. Create it first, or check the spelling.",
+      botEditFolder_not_a_folder: "This is a file, not a folder.",
+      botEditFolder_empty: "A bot needs a working folder.",
+      botEditFolder_protected: "This folder is protected. Choose a project folder. Your home folder itself, hidden folders, ~/Library, system folders and the folder of JeoBts are not possible.",
       botEditTools: "Tools",
       botEditSkills: "Skills",
       botEditInherit: "Default (no limit of its own)",
+      botEditToolsHint: "Counts for tools that JeoBts runs, such as connected tools (MCP). The tools inside an agent like Claude or Codex follow the access above.",
       botEditOnly: "Only these",
       botEditNone: "None",
       botEditToolAdd: "Add a tool",
@@ -7881,6 +8150,7 @@
       botEditFoldersClear: "Stop using these folders",
       botEditFoldersCleared: "The folders are removed when you save.",
       botEditMcp: "May use connected tools (MCP) while read-only",
+      botEditMcpHint: "These tools can change things in other apps, even while the bot is read-only.",
       botEditSaved: "Bot saved",
       botEditClose: "Close",
       botEditAsk: "Close without saving?",
@@ -7938,15 +8208,17 @@
       teamMoreWords: "+{n}",
       teamMemberOn: "일 받기",
       teamMayChange: "파일 변경 허용",
-      teamMayChangeHint: "바꾸기 전에 매번 승인을 받습니다.",
-      teamReadOnlyWarn: "읽기 전용 봇입니다. 접근 권한부터 바꾸세요.",
-      teamChangeAccess: "접근 권한 바꾸기",
+      teamMayChangeHint: "부분마다 시작하기 전에 한 번 승인합니다.",
+      teamNeed_access: "아직 준비되지 않았습니다. 이 봇은 읽기 전용입니다.",
+      teamNeed_folder: "아직 준비되지 않았습니다. 이 봇에는 프로젝트 폴더가 없습니다.",
+      teamNeed_both: "아직 준비되지 않았습니다. 이 봇은 읽기 전용이고 프로젝트 폴더도 없습니다.",
+      teamSetUp: "설정하기",
       teamMoreSettings: "추가 설정",
       teamTitleField: "맡은 일",
       teamUseWhen: "이럴 때 맡기기",
       teamAvoidWhen: "이럴 때는 맡기지 않기",
       teamPriority: "우선순위 (0~10)",
-      teamPriorityHint: "두 봇이 똑같이 맞으면 높은 쪽이 맡습니다.",
+      teamPriorityHint: "똑같이 맞고 똑같이 바쁘면 높은 봇이 맡습니다.",
       teamParallel: "동시에 맡는 작업 수",
       teamRemove: "팀에서 빼기",
       teamRemoveAlso: "남은 봇이 없어 함께 지웠습니다: {list}",
@@ -8109,7 +8381,7 @@
       teamJevMin: "반영할 최소 JEV 확신도 (%)",
       teamRules: "규칙",
       teamRulesHint: "위에서부터 차례로 봅니다. 처음 맞는 규칙이 정합니다.",
-      teamRulesEmpty: "규칙이 없습니다. 모든 요청이 팀 전체로 갑니다.",
+      teamRulesEmpty: "규칙이 없습니다. 팀 전체에서 가장 잘 맞는 봇을 고릅니다.",
       teamRuleAdd: "규칙 추가",
       teamRuleNew: "규칙 {n}",
       teamRuleName: "이름",
@@ -8167,6 +8439,7 @@
       teamPlanner: "요청을 나누는 방법",
       teamPlanner_llm: "대표 봇이 계획을 씀",
       teamPlanner_rules: "모델 없이 목록만 나눔",
+      teamPlannerRulesHint: "이렇게 하면 어떤 부분도 파일을 바꿀 수 없습니다. 코드 작업에는 대표 봇이 계획을 쓰게 하세요.",
       teamSynthesize: "대표 봇이 결과를 모아 최종 답변 쓰기",
       teamFallback: "맡을 봇이 없으면 대표 봇이 대신하기",
       teamMemory: "팀에서 한 일을 봇이 기억하기",
@@ -8222,10 +8495,26 @@
       botEditAccess_worktree_write: "프로젝트 폴더의 파일을 바꿀 수 있음",
       botEditAccess_full: "전체 권한",
       botEditAccessFull: "전체 권한은 터미널에서만 줄 수 있습니다: jbs edit {slug} --access full",
-      botEditAccessUp: "그래도 파일을 바꾸기 전에는 매번 물어봅니다.",
+      botEditAccessUp: "그래도 파일을 바꿀 수 있는 작업은 시작하기 전에 한 번씩 물어봅니다.",
+      botEditNeed_both: "{bot} 봇은 아직 파일을 바꿀 수 없습니다. 접근 권한을 고르고 프로젝트 폴더를 입력한 뒤 저장하세요.",
+      botEditNeed_access: "{bot} 봇은 아직 파일을 바꿀 수 없습니다. 접근 권한을 고른 뒤 저장하세요.",
+      botEditNeed_folder: "{bot} 봇은 아직 파일을 바꿀 수 없습니다. 프로젝트 폴더를 입력한 뒤 저장하세요.",
+      botEditCodeFolder: "코드용 프로젝트 폴더",
+      botEditCodeFolderHint: "봇이 이 폴더의 파일을 바꿉니다. 예: ~/projects/my-app. 비워 두면 작업 폴더를 씁니다.",
+      botEditCodeFolderLater: "봇이 파일을 바꿀 수 있게 되면 쓰입니다. 비워 두면 작업 폴더를 씁니다.",
+      botEditCodeFolderNeeded: "프로젝트가 있는 폴더를 입력하세요. 예: ~/projects/my-app. 지금 작업 폴더에서는 코드를 바꿀 수 없습니다.",
+      botEditFolder: "작업 폴더",
+      botEditFolderHint: "봇이 대화할 때 이 폴더에서 시작합니다. 에이전트에 따라 이 폴더의 파일을 읽을 수 있습니다.",
+      botEditFolderLocked: "전체 권한 봇의 폴더는 터미널에서만 바꿀 수 있습니다: jbs edit {slug} --coding-workspace <폴더>",
+      botEditFolder_relative: "/ 또는 ~/로 시작하는 전체 경로를 입력하세요.",
+      botEditFolder_missing: "없는 폴더입니다. 먼저 폴더를 만들거나 철자를 확인하세요.",
+      botEditFolder_not_a_folder: "폴더가 아니라 파일입니다.",
+      botEditFolder_empty: "봇에는 작업 폴더가 필요합니다.",
+      botEditFolder_protected: "보호된 폴더입니다. 프로젝트 폴더를 고르세요. 홈 폴더 자체, 숨김 폴더, ~/Library, 시스템 폴더, JeoBts 폴더는 쓸 수 없습니다.",
       botEditTools: "도구",
       botEditSkills: "스킬",
       botEditInherit: "기본값 (따로 제한하지 않음)",
+      botEditToolsHint: "연결된 도구(MCP)처럼 JeoBts가 실행하는 도구에 적용됩니다. Claude나 Codex 같은 에이전트 안의 도구는 위의 접근 권한을 따릅니다.",
       botEditOnly: "고른 것만",
       botEditNone: "사용 안 함",
       botEditToolAdd: "도구 추가",
@@ -8234,6 +8523,7 @@
       botEditFoldersClear: "이 폴더를 쓰지 않기",
       botEditFoldersCleared: "저장하면 폴더가 빠집니다.",
       botEditMcp: "읽기 전용일 때도 연결된 도구(MCP) 쓰기",
+      botEditMcpHint: "봇이 읽기 전용이어도 이 도구들은 다른 앱의 내용을 바꿀 수 있습니다.",
       botEditSaved: "봇을 저장했습니다",
       botEditClose: "닫기",
       botEditAsk: "저장하지 않고 닫을까요?",
@@ -8996,6 +9286,23 @@
     return wrap;
   }
 
+  /* Say below a field why its value was not taken. Typing in it takes the message away. */
+  function markField(field, control, text) {
+    const note = el("span", "msg-error", text);
+    note.id = "error-" + control.name.replace(/[^a-z0-9-]+/gi, "-");
+    note.setAttribute("role", "alert");
+    const before = control.getAttribute("aria-describedby");
+    control.setAttribute("aria-invalid", "true");
+    control.setAttribute("aria-describedby", note.id + (before ? " " + before : ""));
+    control.addEventListener("input", function () {
+      control.removeAttribute("aria-invalid");
+      if (before) control.setAttribute("aria-describedby", before);
+      else control.removeAttribute("aria-describedby");
+      note.remove();
+    }, { once: true });
+    field.insertBefore(note, control.nextSibling);
+  }
+
   function makeSwitch(action, label, hint, checked, onChange, disabled) {
     const wrap = el("label", "team-switch" + (disabled ? " is-disabled" : ""));
     const box = el("input");
@@ -9167,7 +9474,7 @@
     const bots = state.bots.map(function (b) { return [b.slug, b.name, b.avatar, b.access_mode, b.paused]; });
     const openRuns = teamUi.live ? teamUi.live.active_runs : 0;
     renderTeamPart("team-settings", [cfg.enabled, teamUi.base.enabled, cfg.host_slug, cfg.auto_delegate, cfg.use_jev, cfg.jev_mode, cfg.approval, page.jev, page.jev_elsewhere_off, bots, openRuns], mine, buildTeamSettings);
-    renderTeamPart("team-members", [cfg.workers, cfg.host_slug, page.workers, bots, Array.from(teamUi.starters || [0]), teamUi.busy.has("starters")], mine, buildTeamMembers);
+    renderTeamPart("team-members", [cfg.workers, cfg.host_slug, page.workers, page.no_coding_folder, bots, Array.from(teamUi.starters || [0]), teamUi.busy.has("starters")], mine, buildTeamMembers);
     renderTeamPart("team-try", [teamUi.tryResult, teamUi.tryError, teamUi.tryBusy, teamUi.busy.has("run"), teamUi.base.enabled, isTeamDirty(), page.executor_live, bots], mine, buildTeamTry);
     renderTeamRuns(mine);
     byId("team-advanced-title").textContent = t("teamAdvanced");
@@ -9349,6 +9656,12 @@
     return state.lang === "ko" ? starter.title_ko : starter.title_en;
   }
 
+  /* What a bot still needs before it can change files: the end of a text key, or "". */
+  function missingForCode(readOnly, noFolder) {
+    if (readOnly) return noFolder ? "both" : "access";
+    return noFolder ? "folder" : "";
+  }
+
   function buildMember(worker) {
     const slug = worker.slug;
     const seen = teamUi.page.workers.find(function (w) { return w.slug === slug; }) || null;
@@ -9375,8 +9688,8 @@
     const side = el("span", "team-member-side");
     side.appendChild(toneLine(memberStatus(worker, seen)));
     const access = (findBot(slug) || {}).access_mode || (seen && seen.access);
-    const readOnly = access === "readonly";
-    if (worker.allow_coding && !readOnly) side.appendChild(el("span", "meta-pill", t("teamMayChange")));
+    const missing = missingForCode(access === "readonly", teamUi.page.no_coding_folder.indexOf(slug) >= 0);
+    if (worker.allow_coding && !missing) side.appendChild(el("span", "meta-pill", t("teamMayChange")));
     summary.appendChild(side);
 
     const card = makeFold("member:" + slug, summary, "team-member" + (worker.enabled ? "" : " is-off"));
@@ -9386,11 +9699,19 @@
     toggles.appendChild(makeSwitch(act + "on", t("teamMemberOn"), "", worker.enabled, function (on) {
       editMember(slug, function (w) { w.enabled = on; });
     }));
-    toggles.appendChild(makeSwitch(act + "code", t("teamMayChange"), readOnly ? t("teamReadOnlyWarn") : t("teamMayChangeHint"), worker.allow_coding, function (on) {
+    const setUp = function () { openBotEditor(slug, missing === "folder" ? "coding_workspace" : "access_mode", true); };
+    toggles.appendChild(makeSwitch(act + "code", t("teamMayChange"), t("teamMayChangeHint"), worker.allow_coding, function (on) {
       editMember(slug, function (w) { w.allow_coding = on; });
-    }, readOnly && !worker.allow_coding));
+      // The switch alone would do nothing, so go on where the rest is set.
+      if (on && missing) setUp();
+    }));
     body.appendChild(toggles);
-    if (readOnly) body.appendChild(makeButton(act + "access", "btn-ghost btn-xs team-inline-btn", t("teamChangeAccess"), function () { openBotEditor(slug, "access_mode"); }));
+    if (worker.allow_coding && missing) {
+      const note = el("div", "alert-banner is-warn team-banner");
+      note.appendChild(el("span", "", t("teamNeed_" + missing)));
+      note.appendChild(makeButton(act + "access", "btn-ghost btn-xs", t("teamSetUp"), setUp));
+      body.appendChild(note);
+    }
 
     const skills = el("div", "team-field");
     skills.appendChild(el("span", "compact-label", t("teamSkills")));
@@ -9846,7 +10167,7 @@
       return [v, t("teamPlanner_" + v)];
     }), cfg.planner, function (value) {
       editTeam(function (c) { c.planner = value; });
-    })));
+    }), cfg.planner === "rules" ? t("teamPlannerRulesHint") : ""));
     const grid = el("div", "form-grid-2");
     TEAM_NUMBERS.slice(0, 4).forEach(function (n) {
       grid.appendChild(makeField(t(n[1]), makeNumber("team-" + n[0], cfg[n[0]], n[2], n[3], function (value) {
@@ -10298,7 +10619,8 @@
   }
 
   /* --- Bot editor --- */
-  const botEditor = { slug: "", saved: null, draft: null, detail: null, saving: false, asking: false, pressed: false, seq: 0, trigger: null };
+  // `forCode`: opened to let the bot change files. `refused`: the field the server did not take.
+  const botEditor = { slug: "", saved: null, draft: null, detail: null, forCode: false, refused: null, saving: false, asking: false, pressed: false, seq: 0, trigger: null };
 
   function botEditorDialog() {
     return byId("bot-editor");
@@ -10308,9 +10630,9 @@
     return Boolean(botEditor.draft) && stableJson(botEditor.draft) !== stableJson(botEditor.saved);
   }
 
-  async function openBotEditor(slug, focusField) {
+  async function openBotEditor(slug, focusField, forCode) {
     const dialog = botEditorDialog();
-    Object.assign(botEditor, { slug: slug, saved: null, draft: null, detail: null, saving: false, asking: false, trigger: document.activeElement });
+    Object.assign(botEditor, { slug: slug, saved: null, draft: null, detail: null, forCode: Boolean(forCode), refused: null, saving: false, asking: false, trigger: document.activeElement });
     const seq = ++botEditor.seq;
     byId("bot-editor-title").textContent = tf("botEditTitle", { bot: botName(slug) });
     const body = byId("bot-editor-body");
@@ -10337,11 +10659,46 @@
       skills_dirs: d.skills_dirs || null,
       allow_mcp_in_readonly: Boolean(d.allow_mcp_in_readonly)
     };
+    if (d.folders) {
+      botEditor.saved.coding_workspace = safeStr(d.folders.coding_workspace);
+      botEditor.saved.workspace = safeStr(d.folders.workspace);
+    }
     botEditor.draft = cloneJson(botEditor.saved);
     buildBotEditor();
-    const target = focusField ? body.querySelector("[data-action='bot-edit:" + focusField + "']") : null;
-    if (target) target.focus();
-    else body.querySelector("input").focus();
+    if (!focusField || !focusEditorField(focusField)) body.querySelector("input").focus();
+  }
+
+  function focusEditorField(key) {
+    const target = byId("bot-editor-body").querySelector("[data-action='bot-edit:" + key + "']");
+    if (!target) return false;
+    target.focus();
+    target.scrollIntoView({ block: "center" });
+    return true;
+  }
+
+  /* The two folders, for the owner at the computer with JeoBts. Elsewhere the server leaves them out. */
+  function buildFolderFields(body) {
+    const folders = botEditor.detail.folders;
+    if (!folders) return;
+    const d = botEditor.draft;
+    const fromChat = !folders.can_code && d.workspace === botEditor.saved.workspace;
+    const add = function (key, label, hint, placeholder) {
+      const input = makeText("bot-edit:" + key, d[key], 1024, placeholder, function (value) {
+        botEditor.refused = null;
+        editBot(key, value);
+      });
+      input.classList.add("mono-input");
+      input.spellcheck = false;
+      input.setAttribute("autocapitalize", "off");
+      input.readOnly = folders.locked;
+      const field = makeField(t(label), input, hint);
+      const refused = botEditor.refused;
+      if (refused && refused.field === key) markField(field, input, refused.text);
+      body.appendChild(field);
+    };
+    const codeHint = d.access_mode === "readonly" ? "botEditCodeFolderLater" : (fromChat && !d.coding_workspace.trim() ? "botEditCodeFolderNeeded" : "botEditCodeFolderHint");
+    add("coding_workspace", "botEditCodeFolder", folders.locked ? tf("botEditFolderLocked", { slug: botEditor.slug }) : t(codeHint), "~/projects/my-app");
+    add("workspace", "botEditFolder", t("botEditFolderHint"), "");
   }
 
   function editBot(key, value, rebuild) {
@@ -10371,6 +10728,7 @@
     const d = botEditor.draft;
     const act = "bot-edit:";
     clearNode(body);
+    if (!state.isOwner) body.appendChild(el("div", "alert-banner is-warn", t("hostOwnerOnly")));
     const pair = el("div", "form-grid-2");
     pair.appendChild(makeField(t("botEditName"), makeText(act + "name", d.name, 64, "", function (v) { editBot("name", v); })));
     pair.appendChild(makeField(t("botEditDesc"), makeText(act + "description", d.description, 500, "", function (v) { editBot("description", v); })));
@@ -10403,6 +10761,11 @@
     copyModeOptions(mode, d.mode);
     body.appendChild(makeField(t("botEditMode"), mode, t("botEditModeLater")));
 
+    const folders = botEditor.detail.folders;
+    if (botEditor.forCode && folders) {
+      const missing = missingForCode(botEditor.saved.access_mode === "readonly", !folders.can_code);
+      if (missing) body.appendChild(el("div", "alert-banner is-info", tf("botEditNeed_" + missing, { bot: botName(botEditor.slug) })));
+    }
     const was = botEditor.saved.access_mode;
     const levels = ["readonly", "worktree-write"].concat(was === "full" ? ["full"] : []);
     const access = makeSelect(act + "access_mode", levels.map(function (v) {
@@ -10410,10 +10773,11 @@
     }), d.access_mode, function (v) { editBot("access_mode", v, true); });
     const raised = was === "readonly" && d.access_mode !== "readonly";
     body.appendChild(makeField(t("botEditAccess"), access, raised ? t("botEditAccessUp") : (was === "full" ? "" : tf("botEditAccessFull", { slug: botEditor.slug }))));
+    buildFolderFields(body);
     if (d.access_mode === "readonly") {
-      body.appendChild(makeSwitch(act + "mcp", t("botEditMcp"), "", d.allow_mcp_in_readonly, function (on) { editBot("allow_mcp_in_readonly", on); }));
+      body.appendChild(makeSwitch(act + "mcp", t("botEditMcp"), t("botEditMcpHint"), d.allow_mcp_in_readonly, function (on) { editBot("allow_mcp_in_readonly", on); }));
     }
-    buildAllowList(body, "tools_allow", "botEditTools", "botEditToolAdd", botEditor.detail.tools_known);
+    buildAllowList(body, "tools_allow", "botEditTools", "botEditToolAdd", botEditor.detail.tools_known, t("botEditToolsHint"));
     buildAllowList(body, "skills_allow", "botEditSkills", "botEditSkillAdd", botEditor.detail.skills_known);
     if (botEditor.saved.skills_dirs) {
       const box = el("div", "team-field");
@@ -10445,7 +10809,7 @@
   }
 
   /* `null` follows the default, a list allows only its entries, an empty list allows none. */
-  function buildAllowList(body, key, title, addLabel, known) {
+  function buildAllowList(body, key, title, addLabel, known, hint) {
     const list = botEditor.draft[key];
     const box = el("div", "team-field");
     const kind = list === null ? "inherit" : (list.length === 0 && !teamUi.open.has("only:" + key) ? "none" : "only");
@@ -10454,7 +10818,7 @@
       else teamUi.open.delete("only:" + key);
       editBot(key, v === "inherit" ? null : (v === "none" ? [] : (botEditor.saved[key] || known || []).slice()), true);
     });
-    box.appendChild(makeField(t(title), select));
+    box.appendChild(makeField(t(title), select, hint));
     if (kind === "only") {
       box.appendChild(makeChips("bot-edit:" + key + ":word", t(title), list, 64, t(addLabel), function (next) { editBot(key, next, true); }));
     }
@@ -10471,7 +10835,7 @@
     drop.hidden = !ask;
     const save = byId("bot-editor-save");
     save.textContent = botEditor.saving ? t("teamSaving") : t("teamSave");
-    save.disabled = botEditor.saving || !isBotEditorDirty() || !botEditor.draft.name.trim();
+    save.disabled = botEditor.saving || !state.isOwner || !isBotEditorDirty() || !botEditor.draft.name.trim();
   }
 
   /* `force` closes without asking, for example when the session ended. */
@@ -10509,7 +10873,13 @@
     botEditor.saving = false;
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) {
-      showEditorError(extractErrMsg(res.data, res.status));
+      const field = safeStr(res.data && res.data.field);
+      if (field && field in botEditor.draft) {
+        const key = "botEditFolder_" + res.data.reason;
+        botEditor.refused = { field: field, text: TEAM_I18N.en[key] ? t(key) : extractErrMsg(res.data, res.status) };
+        buildBotEditor();
+        focusEditorField(field);
+      } else showEditorError(extractErrMsg(res.data, res.status));
       renderEditorBar();
       return;
     }
@@ -10521,6 +10891,7 @@
     closeBotEditor(true);
     showToast(t("botEditSaved"), "success");
     renderAll(false);
+    if ("mode" in patch) checkChannelsOf(slug);
     if (state.activeView === "team") loadTeam(true);
   }
 
@@ -10729,7 +11100,7 @@
       if (state.authenticated) {
         connectSse();
         loadProviders(false);
-        if (state.activeView === "jev") loadHosting();
+        if (state.activeView === "jev" || state.activeView === "channels") loadHosting();
         if (state.sessionFilter === "archived") loadArchivedSessions();
       }
     } catch (_err) {
@@ -11671,6 +12042,13 @@
     hostingUi.failed = !res.ok;
     if (res.ok) hostingUi.data = res.data;
     renderHosting();
+    if (state.activeView === "channels") renderChannelsView();
+  }
+
+  function openHostingAddress() {
+    setActiveView("jev");
+    const field = byId("hosting-address");
+    if (field) field.focus();
   }
 
   function clearHosting() {
