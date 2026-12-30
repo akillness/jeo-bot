@@ -310,7 +310,7 @@ jbs edit helper --clear avatar
 | `GET /api/ui/team/runs/<id>` · `POST .../approve` · `POST .../cancel` | 실행을 조회, 승인, 취소합니다. |
 | `POST /api/ui/team/runs/<id>/items/<n>/resolve` · `/worker` | 부분 작업에 대한 질문에 답하거나, 맡았어야 할 봇을 기록합니다. |
 | `GET /api/ui/hosting` | 공개 주소, 기기, 서비스 상태를 조회합니다. 연결한 기기에는 자기 자신만 보입니다. |
-| `POST /api/ui/hosting/config` · `/pair-code` | 호스팅 설정을 저장하거나 연결 코드를 만듭니다. `JeoBts`가 실행 중인 컴퓨터에서만 할 수 있습니다. |
+| `POST /api/ui/hosting/config` · `/pair-code` | 호스팅 설정을 저장하거나 연결 코드를 만듭니다. `JeoBts`가 실행 중인 컴퓨터에서만 할 수 있습니다. 거부된 설정에는 `reason`이 담긴 `400`을 반환합니다. |
 | `POST /api/ui/hosting/devices/<id>/revoke` | 기기를 제거합니다. 연결한 기기는 자기 자신만 제거할 수 있습니다. |
 | `GET /api/ui/evolve/jev` | JEV 라우팅 결정, 벌크헤드/브레이커 상태, `Receipt v2` 감사 기록, RTK 압축 요약, 유휴 전용 P2 평가 카운터 조회. |
 | `GET /api/ui/evolve/ontology` | 온톨로지 타입/술어/엔티티/엣지 수, 드리프트 비율, `drift_halted`, 불변성 위반, `kg.db` 용량 vs `256 MiB`, Ring-16 스냅샷 조회. |

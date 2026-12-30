@@ -698,3 +698,25 @@ test("a slug that cannot be used is explained at its field", async () => {
   assert.deepEqual(notes(), []);
   assert.equal(dom.botCreateSlug.getAttribute("aria-invalid"), null);
 });
+
+test("an address or a number of days that is refused is explained with the words of the page", async () => {
+  for (const lang of ["en", "ko"]) {
+    let data;
+    const toasts = [];
+    const { page, texts } = pageParts([...BASICS, "postHosting"], {
+      hostingUi: {}, state: { authenticated: true }, apiFetch: async () => ({ ok: false, status: 400, data }),
+      showToast: (text) => toasts.push(text)
+    }, lang);
+    for (const reason of ["https", "port", "host", "ip", "localhost", "days"]) {
+      data = { error: "invalid_config", reason, message: "public_origin must look like https://bots.example.com" };
+      await page.postHosting("/config", {});
+      const [text] = toasts.splice(0);
+      assert.ok(text.includes(texts[reason === "days" ? "hostTtlLabel" : "hostAddressLabel"]), `${lang} ${reason}: ${text}`);
+      assert.ok(!/public_origin|device_ttl|[{}]/.test(text), text);
+      assert.equal(HANGUL.test(text), lang === "ko");
+    }
+    data = { error: "invalid_config", reason: "file", message: "team.toml: line 3" };
+    await page.postHosting("/config", {});
+    assert.deepEqual(toasts, ["team.toml: line 3"], "a broken file has its own message");
+  }
+});

@@ -11837,6 +11837,12 @@
       hostSave: "Save",
       hostSaved: "Saved.",
       hostConflict: "Someone changed these settings in the meantime. They are shown again below.",
+      hostErr_https: "'{field}' needs https, not http. You can also type only the host name, for example my-mac.example.ts.net.",
+      hostErr_port: "The port in '{field}' must be a number from 1 to 65535.",
+      hostErr_host: "'{field}' takes only a host name, with a port if you need one. Leave out paths, user names and special characters.",
+      hostErr_ip: "'{field}' must be a host name. An IP address does not work.",
+      hostErr_localhost: "'{field}' must not be localhost. Leave it empty to allow this computer only.",
+      hostErr_days: "'{field}' must be a whole number from 1 to 90.",
       hostStep2: "2. Pair a device",
       hostPairHint: "A code works once and for 5 minutes. Scan the QR code with the new device or type the code there.",
       hostPairLocalOnly: "Without a public address, this link only opens on this computer.",
@@ -11912,6 +11918,12 @@
       hostSave: "저장",
       hostSaved: "저장했습니다.",
       hostConflict: "그사이 다른 곳에서 설정이 바뀌었습니다. 바뀐 설정을 아래에 다시 표시했습니다.",
+      hostErr_https: "'{field}'에는 http가 아니라 https 주소가 필요합니다. my-mac.example.ts.net처럼 호스트 이름만 입력해도 됩니다.",
+      hostErr_port: "'{field}'의 포트는 1에서 65535 사이의 숫자여야 합니다.",
+      hostErr_host: "'{field}'에는 호스트 이름만 입력하세요. 필요하면 포트를 붙일 수 있습니다. 경로, 사용자 이름, 특수 문자는 쓸 수 없습니다.",
+      hostErr_ip: "'{field}'에는 IP 주소를 쓸 수 없습니다. 호스트 이름을 입력하세요.",
+      hostErr_localhost: "'{field}'에는 localhost를 쓸 수 없습니다. 비워 두면 이 컴퓨터에서만 접속할 수 있습니다.",
+      hostErr_days: "'{field}'에는 1에서 90 사이의 정수를 입력하세요.",
       hostStep2: "2. 기기 연결",
       hostPairHint: "코드는 5분 동안 한 번만 쓸 수 있습니다. 새 기기로 QR 코드를 스캔하거나 코드를 직접 입력하세요.",
       hostPairLocalOnly: "공개 주소가 없으면 이 링크는 이 컴퓨터에서만 열립니다.",
@@ -12292,7 +12304,9 @@
       showToast(t("hostConflict"), "warn");
       hostingUi.addressDraft = null;
     } else if (state.authenticated) {
-      showToast(safeStr((res.data && res.data.message) || extractErrMsg(res.data, res.status)), "error");
+      const why = "hostErr_" + safeStr(res.data && res.data.reason);
+      const field = t(why === "hostErr_days" ? "hostTtlLabel" : "hostAddressLabel");
+      showToast(HOSTING_I18N.en[why] ? tf(why, { field: field }) : safeStr((res.data && res.data.message) || extractErrMsg(res.data, res.status)), "error");
     }
     loadHosting();
     return null;

@@ -6,7 +6,9 @@
 //! nothing. Whether a request is remote is therefore decided from its headers.
 
 use super::*;
-use jeo_bot_policy::{hmac_sha256, normalize_public_origin, sha256_hex, validate_hosting_config};
+use jeo_bot_policy::{
+    hmac_sha256, normalize_public_origin, sha256_hex, validate_hosting_config, TeamPolicyError,
+};
 use jeo_bot_types::{HostingConfigFile, PairedDevice};
 use std::sync::{OnceLock, RwLock};
 
@@ -613,13 +615,11 @@ fn respond_store_error(
         _ => (500, "Internal Server Error", "hosting_store_error"),
     };
     let message = sanitize_agent_text(&err.to_string());
-    respond(
-        stream,
-        status,
-        reason,
-        &json!({ "error": code, "message": message }),
-        server_token,
-    )
+    let mut payload = json!({ "error": code, "message": message });
+    if let StoreError::TeamPolicy(TeamPolicyError::InvalidHosting { reason, .. }) = err {
+        payload["reason"] = json!(reason);
+    }
+    respond(stream, status, reason, &payload, server_token)
 }
 
 fn bound_origin(ui_state: &UiServerState) -> String {
@@ -706,7 +706,10 @@ pub(super) fn handle_config(
         None => None,
         Some(v) => match v.as_u64().and_then(|n| u16::try_from(n).ok()) {
             Some(days) => Some(days),
-            None => return bad("invalid_device_ttl_days"),
+            None => {
+                let error = json!({ "error": "invalid_device_ttl_days", "reason": "days" });
+                return respond(stream, 400, "Bad Request", &error, server_token);
+            }
         },
     };
     let mut switches = [None, None];

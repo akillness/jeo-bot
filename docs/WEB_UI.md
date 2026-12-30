@@ -310,7 +310,7 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `GET /api/ui/team/runs/<id>` · `POST .../approve` · `POST .../cancel` | Reads, approves or cancels a run. |
 | `POST /api/ui/team/runs/<id>/items/<n>/resolve` · `/worker` | Answers a question about a part, or records which bot would have been right. |
 | `GET /api/ui/hosting` | Public address, devices and service state. A paired device sees only itself in the list. |
-| `POST /api/ui/hosting/config` · `/pair-code` | Saves the hosting settings, or creates a pairing code. Only on the computer that runs `JeoBts`. |
+| `POST /api/ui/hosting/config` · `/pair-code` | Saves the hosting settings, or creates a pairing code. Only on the computer that runs `JeoBts`. A refused setting answers `400` with a `reason`. |
 | `POST /api/ui/hosting/devices/<id>/revoke` | Removes a device. A paired device can only remove itself. |
 | `GET /api/ui/evolve/jev` | JEV routing decisions, bulkhead/breaker state, `Receipt v2` audit entries, RTK compression summary, and idle-only P2 eval counters. |
 | `GET /api/ui/evolve/ontology` | Ontology type/predicate/entity/edge counts, drift ratio, `drift_halted` status, invariant violations, `kg.db` size vs `256 MiB`, and ring-16 snapshots. |

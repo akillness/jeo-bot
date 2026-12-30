@@ -303,6 +303,21 @@ fn hosting_config_updates_are_partial_and_conflict_checked() {
     ] {
         assert_eq!(http_status(&post(bad.clone())), 400, "{bad}");
     }
+    // The page has a sentence for each reason, in both languages.
+    for (change, reason) in [
+        (json!({ "public_origin": "http://my-mac" }), "https"),
+        (json!({ "public_origin": "https://my-mac:0" }), "port"),
+        (json!({ "public_origin": "https://my-mac/app" }), "host"),
+        (json!({ "public_origin": "https://10.0.0.2" }), "ip"),
+        (json!({ "public_origin": "https://localhost" }), "localhost"),
+        (json!({ "device_ttl_days": 200 }), "days"),
+        (json!({ "device_ttl_days": 1.5 }), "days"),
+    ] {
+        let refused = http_json_body(&post(change.clone()));
+        assert_eq!(refused["reason"], reason, "{change}: {refused}");
+        let key = format!("hostErr_{reason}: ");
+        assert_eq!(UI_APP_JS.matches(&key).count(), 2, "{key}");
+    }
     assert_eq!(
         http_status(&s.call(
             "GET",
@@ -1089,7 +1104,12 @@ fn hosting_screens_have_every_string_in_both_languages() {
             continue;
         }
         let key = format!("host{}", part.split('"').next().unwrap());
-        assert!(en.contains(key.as_str()), "missing string {key}");
+        // "hostErr_" is the start of one string for each reason.
+        let known = match key.strip_suffix('_') {
+            Some(_) => en.iter().any(|k| k.starts_with(&key)),
+            None => en.contains(key.as_str()),
+        };
+        assert!(known, "missing string {key}");
     }
 }
 
