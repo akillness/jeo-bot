@@ -4,6 +4,8 @@
 
 [English](./ROUTER.md) · [한국어](./ROUTER.ko.md)
 
+> **라우터는 두 가지입니다.** 이 문서는 어떤 AI가 답할지 정하는 **모델 라우터**를 설명합니다. 어떤 봇이 요청을 맡을지는 **팀 라우터**가 정합니다. 팀 라우터는 설정(`jbs team ...`)이 따로 있습니다. 자세한 내용은 [봇 팀](./TEAM.ko.md)에서 확인할 수 있습니다. 팀 봇이 일할 때도 어떤 AI가 답할지는 여전히 그 봇의 모델 설정이 정합니다.
+
 ## 아키텍처
 
 ![클라이언트 요청부터 분류, 정렬, 서킷 브레이커, 폴백 체인까지의 스마트 라우터 흐름](./assets/diagram-router-flow.ko.svg)
@@ -81,6 +83,8 @@ jbs ask secretary "파서를 리팩토링해줘" --provider router --profile cod
 jbs doctor --json   # router_configured 및 router_available_routes 포함
 ```
 
+**Discord와 Slack에서 온 메시지**는 도구 없이 답하는 라우트로만 전달됩니다. 여기에는 `claude-cli`, `pi-cli`, `jeo-cli`와 API 또는 로컬 프로바이더가 포함됩니다. 이런 메시지가 오면 라우터는 `codex-cli`, `agy-cli`, `gemini-cli`, `opencode-cli`를 건너뜁니다. 이 에이전트들은 읽기 전용 모드에서도 컴퓨터의 파일을 읽을 수 있기 때문입니다. 허용된 라우트가 하나도 남지 않으면 명확한 오류와 함께 메시지를 거부합니다. 사용자가 직접 보낸 요청은 모든 라우트를 쓸 수 있습니다.
+
 > 참고: `--model`은 `--provider router`와 함께 사용할 수 없습니다. `--profile <default|fast|coding|reasoning|cheap|local>`을 선택하거나 명시적 `--provider <name> --model <model>`을 사용하세요. `claude-cli` 어댑터는 `max_tokens` 및 `temperature`를 무시합니다.
 
 `--json` 응답에는 시크릿이 없는 `router_trace`(`selected_provider`, `selected_model`, `profile`, `task_kind`, `strategy`, `fallback_attempts`, `fallback_used`, `latency_ms`, `attempts`)가 포함됩니다.
@@ -97,17 +101,28 @@ jbs doctor --json   # router_configured 및 router_available_routes 포함
 
 - **환경 변수 전용 시크릿**: `router.json`과 SQLite에는 평문 API 키를 저장하지 않으며, 모든 `api_key_env`는 `^[A-Z][A-Z0-9_]{1,63}$` 검증을 통과해야 합니다(거부된 값은 오류 메시지에 재출력 금지).
 - **엄격한 SSRF 호스트 핀닝**: 클라우드 프로바이더는 공식 HTTPS 호스트(`api.anthropic.com`, `api.openai.com`, `generativelanguage.googleapis.com`, `openrouter.ai`)만 허용하며 명시적 포트, IP 리터럴, userinfo(`@`)를 차단합니다. `ollama`는 루프백(`127.0.0.1`, `localhost`, `::1`)만 허용하여 `169.254.169.254` 등 메타데이터 IP를 차단합니다.
-- **프록시 인증 격리**: `Authorization: Bearer <token>` 또는 `x-api-key: <token>`을 상수 시간(`ct_eq`)으로 검증하며, 두 헤더가 불일치하면 `401`로 차단합니다. 프록시 토큰은 업스트림으로 **절대** 전달되지 않습니다.
+- **프록시 인증 격리**: `serve`는 `Authorization: Bearer <token>`이나 `x-api-key: <token>`을 상수 시간 비교(`ct_eq`)로 검증합니다. 사용자 토큰을 허용하며, `jbs proxy-key`로 얻은 프록시 키는 모델, 채팅, 메시지 라우트에서만 허용합니다. 두 헤더를 함께 보냈는데 값이 다르면 요청을 차단합니다(`401`). 두 키는 업스트림으로 **절대** 전달되지 않습니다.
 - **오류 마스킹**: 모든 오류 응답과 감사 로그는 `env_filter::redact_secrets`를 거칩니다.
 
 ## OpenAI & Anthropic 호환 텍스트 전용 채팅 프록시 (`jbs serve`)
 
 > **지원 범위 및 스트리밍 안내**: 이 프록시는 **텍스트 전용 OpenAI/Anthropic 채팅 프록시**입니다. 비어 있지 않은 `tools`, `functions`, `tool_choice`/`function_call`(`"none"` 제외), `tool`/`function` 메시지 역할, 비텍스트 콘텐츠 블록(`image`, `image_url`, `document`, `tool_use`, `tool_result` 등)은 HTTP `400`(`unsupported_feature` / `invalid_request_error`)으로 차단됩니다. 멀티턴 대화 이력은 HTTP 프로바이더로 그대로 전달되며 `claude-cli`에는 이스케이프된 역할 펜스로 직렬화되어 전달됩니다. `stream: true`는 업스트림 턴 완료 후 단일 델타를 전송하는 **버퍼형 SSE**(토큰 단위 스트리밍 및 keep-alive 미지원)입니다. 느린 LLM 완료 요청이 `GET /v1/models`, `GET /v1/router/status`, `/healthz` 및 서명된 Discord/Slack 웹훅을 막지 않도록 동시 완료 요청(`POST /v1/chat/completions`, `POST /v1/messages`)은 `MAX_CONNS`(`32`) 중 `16`개 슬롯으로 제한되며 초과 시 슬롯 선반환 `1초` 드레인과 함께 `503`을 반환합니다.
 
+루프백 프록시를 실행합니다.
+
 ```bash
 jbs serve --host 127.0.0.1 --port 7878
-TOKEN="$(cat ~/.jeo-bot/daemon.token)"
 ```
+
+다른 터미널에서 프록시 키를 가져옵니다.
+
+```bash
+TOKEN="$(jbs proxy-key show 2>/dev/null)"
+```
+
+프록시 키로는 `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/messages`만 쓸 수 있고, 다른 기능은 열리지 않습니다. 다른 앱에는 이 키를 주고, `daemon.token`에 있는 토큰은 절대 주면 안 됩니다. 그 토큰은 모든 기능을 여는 사용자 토큰입니다. 다른 사람이 키를 보았다면 `jbs proxy-key rotate`를 실행합니다. 예전 키는 바로 쓸 수 없게 됩니다.
+
+믿을 수 있는 앱에만 키를 주세요. 앱이 보낸 요청은 사용자의 요청으로 처리되므로, 답변하는 동안 이 컴퓨터의 파일을 읽을 수 있는 `codex` 같은 에이전트를 포함해 모든 라우트와 봇을 쓸 수 있습니다.
 
 지원 가상 `model` 값:
 - `router`, `router:default`, `router:fast`, `router:coding`, `router:reasoning`, `router:cheap`, `router:local`
@@ -119,8 +134,9 @@ TOKEN="$(cat ~/.jeo-bot/daemon.token)"
 ### `curl` 예제
 
 ```bash
-curl -fsS http://127.0.0.1:7878/v1/models -H "Authorization: Bearer $TOKEN"
-curl -fsS http://127.0.0.1:7878/v1/router/status -H "Authorization: Bearer $TOKEN"
+# 모델 목록 (가상 프로필 + 설정된 라우트 + bot:<slug>)
+curl -fsS http://127.0.0.1:7878/v1/models \
+  -H "Authorization: Bearer $TOKEN"
 
 # OpenAI 호환 JSON
 curl -fsS http://127.0.0.1:7878/v1/chat/completions \
@@ -147,7 +163,15 @@ curl -N http://127.0.0.1:7878/v1/messages \
   -d '{"model":"router","stream":true,"messages":[{"role":"user","content":"핑"}]}'
 ```
 
-### OpenAI SDK / Anthropic SDK (텍스트 전용 채팅)
+라우터 상태와 폴백 횟수를 확인하려면 `jbs router status --json`을 실행합니다. `GET /v1/router/status` 엔드포인트에서도 같은 내용을 볼 수 있지만, 이 주소는 프록시 키를 받지 않습니다.
+
+### OpenAI SDK (Node / Python)
+
+아래 Python 예제는 프록시 키로 `TOKEN`을 사용합니다. JavaScript 예제는 먼저 설정해 둔 변수에서 프록시 키를 읽습니다.
+
+```bash
+export JEO_BOT_TOKEN="$(jbs proxy-key show 2>/dev/null)"
+```
 
 ```js
 import OpenAI from "openai";
@@ -158,6 +182,18 @@ const res = await client.chat.completions.create({
 });
 console.log(res.choices[0].message.content);
 ```
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:7878/v1", api_key=TOKEN)
+resp = client.chat.completions.create(
+    model="router:fast",
+    messages=[{"role": "user", "content": "안녕"}],
+)
+print(resp.choices[0].message.content)
+```
+
+### Anthropic SDK 및 텍스트 전용 CLI 사용
 
 ```python
 import anthropic

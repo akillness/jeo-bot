@@ -4,6 +4,8 @@
 
 [English](./ROUTER.md) · [한국어](./ROUTER.ko.md)
 
+> **Two routers, two questions.** This page is about the **model router**: which AI answers. The **team router** decides which bot works on a request. It has its own settings (`jbs team ...`): see [The Bot Team](./TEAM.md). When a team bot works, the model setting of that bot still decides which AI answers.
+
 ## Architecture
 
 ![Smart Router flow from client request through classification, ranking, circuit breaker, and fallback chain](./assets/diagram-router-flow.svg)
@@ -81,6 +83,8 @@ jbs ask secretary "Refactor this parser" --provider router --profile coding --dr
 jbs doctor --json   # includes router_configured and router_available_routes
 ```
 
+**Messages from Discord and Slack** reach only routes that answer without tools: `claude-cli`, `pi-cli`, `jeo-cli` and API or local providers. For these messages the router skips `codex-cli`, `agy-cli`, `gemini-cli` and `opencode-cli`, because those agents can read files on your computer even in read-only mode. If no allowed route is left, the message is refused with a clear error. Your own requests can use every route.
+
 > Note: `--model` cannot be combined with `--provider router`; select a profile with `--profile <default|fast|coding|reasoning|cheap|local>` or pass an explicit `--provider <name> --model <model>`. When using `claude-cli`, `max_tokens` and `temperature` are ignored by the CLI adapter.
 
 All `--json` outputs include non-secret `router_trace` (`selected_provider`, `selected_model`, `profile`, `task_kind`, `strategy`, `fallback_attempts`, `fallback_used`, `latency_ms`, `attempts`).
@@ -97,7 +101,7 @@ All `--json` outputs include non-secret `router_trace` (`selected_provider`, `se
 
 - **Env-var-only secrets**: `router.json` and SQLite never store raw API keys. Every `api_key_env` must match `^[A-Z][A-Z0-9_]{1,63}$`, and rejected secret values are never echoed.
 - **Strict SSRF host pinning**: Cloud providers must use `https://` with exact official hosts (`api.anthropic.com`, `api.openai.com`, `generativelanguage.googleapis.com`, `openrouter.ai`), no explicit port, no IP literal, and no userinfo (`@`). `ollama` is pinned to exact loopback (`127.0.0.1`, `localhost`, `::1`), blocking metadata IPs such as `169.254.169.254`.
-- **Proxy auth isolation**: `serve` verifies `Authorization: Bearer <token>` or `x-api-key: <token>` in constant time (`ct_eq`). Mismatched dual headers fail closed (`401`). The proxy token is **never** forwarded upstream.
+- **Proxy auth isolation**: `serve` verifies `Authorization: Bearer <token>` or `x-api-key: <token>` in constant time (`ct_eq`). It accepts the owner token, or the proxy key from `jbs proxy-key` on the model, chat and messages routes only. Mismatched dual headers fail closed (`401`). Neither key is **ever** forwarded upstream.
 - **Redaction**: Error payloads and audit records pass through `env_filter::redact_secrets`.
 
 ## OpenAI & Anthropic Compatible Text-Only Chat Proxy (`jbs serve`)
@@ -108,8 +112,17 @@ Start the loopback proxy:
 
 ```bash
 jbs serve --host 127.0.0.1 --port 7878
-TOKEN="$(cat ~/.jeo-bot/daemon.token)"
 ```
+
+In a second terminal, get the key for the proxy:
+
+```bash
+TOKEN="$(jbs proxy-key show 2>/dev/null)"
+```
+
+The proxy key opens `GET /v1/models`, `POST /v1/chat/completions` and `POST /v1/messages`, and nothing else. Give this key to other apps, never the token in `daemon.token`: that one is your owner token and opens everything. If the key was seen by someone else, run `jbs proxy-key rotate`. The old key stops working at once.
+
+Give the key only to apps you trust. Their requests count as yours, so they can use every route and every bot, including agents such as `codex` that can read files on this computer while they answer.
 
 Supported virtual `model` values:
 - `router`, `router:default`, `router:fast`, `router:coding`, `router:reasoning`, `router:cheap`, `router:local`
@@ -123,10 +136,6 @@ Responses include `X-Jeo-Provider`, `X-Jeo-Model`, and `X-Jeo-Fallbacks` headers
 ```bash
 # List models (virtual profiles + configured routes + bot:<slug>)
 curl -fsS http://127.0.0.1:7878/v1/models \
-  -H "Authorization: Bearer $TOKEN"
-
-# Router health & fallback stats (boolean availability only)
-curl -fsS http://127.0.0.1:7878/v1/router/status \
   -H "Authorization: Bearer $TOKEN"
 
 # OpenAI compatible JSON
@@ -154,7 +163,15 @@ curl -N http://127.0.0.1:7878/v1/messages \
   -d '{"model":"router","stream":true,"messages":[{"role":"user","content":"Ping"}]}'
 ```
 
+For router health and fallback counts, run `jbs router status --json`. The endpoint `GET /v1/router/status` shows the same, but it does not accept the proxy key.
+
 ### OpenAI SDK (Node / Python)
+
+The Python examples below use `TOKEN` for the proxy key. The JavaScript example reads it from a variable that you set first:
+
+```bash
+export JEO_BOT_TOKEN="$(jbs proxy-key show 2>/dev/null)"
+```
 
 ```js
 import OpenAI from "openai";

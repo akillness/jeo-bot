@@ -1,15 +1,15 @@
 flowchart LR
     subgraph Surfaces["사용자 및 연동 표면"]
         CLI["CLI & ratatui TUI (jbs / jb)"]
-        WebUI["Orca 3-영역 웹 대시보드 (jbs ui / serve --ui)"]
+        WebUI["Orca 3-영역 웹 대시보드 · PWA (jbs ui / serve --ui)"]
         Proxy["OpenAI & Anthropic 텍스트 프록시 (jbs serve)"]
         Channels["Discord & Slack 채널 (Ed25519 / HMAC-SHA256)"]
     end
 
     subgraph Runtime["Rust 코어"]
         Orch["jeo-bot-orch (HTTP / SSE / RPC 데몬)"]
-        Bots["jeo-bot-bots (TaskExecutor, 룸, 스케줄러, 자가진화)"]
-        Agent["jeo-bot-agent (프롬프트, 스킬, LoopGuard, ToolGate)"]
+        Bots["jeo-bot-bots (TaskExecutor, 팀 코디네이터, 룸, 스케줄러, 자가진화)"]
+        Agent["jeo-bot-agent (프롬프트, 스킬, 팀 라우터, LoopGuard, ToolGate)"]
         AI["jeo-bot-ai (스마트 라우터, ureq + rustls, claude-cli)"]
         MCP["jeo-bot-mcp (스코프 제한 Stdio & HTTP JSON-RPC 2.0)"]
     end
@@ -21,7 +21,7 @@ flowchart LR
     end
 
     subgraph Storage["분리된 SQLite WAL 저장소"]
-        StateDB["state.db v5 (작업, 룸, 메모리, 감사)"]
+        StateDB["state.db v10 (작업, 팀 실행, 페어링 기기, 룸, 메모리, 감사)"]
         KgDB["kg.db v1 (온톨로지, Ring-16, 스킬 HITL, 코드 인덱스)"]
     end
 
@@ -37,6 +37,7 @@ flowchart LR
     Agent --> Policy
     Agent --> CUA
     AI --> JEV
+    Bots --> JEV
     CUA --> JEV
     Bots --> StateDB
     Bots --> KgDB

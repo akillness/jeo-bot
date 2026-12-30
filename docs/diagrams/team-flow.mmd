@@ -1,0 +1,38 @@
+flowchart TD
+    subgraph Decide["Step 1: who does it?"]
+        direction LR
+        Request["Your request to the host bot"] --> Filter["JEV gives an opinion (optional, short time limit)"]
+        Filter --> Gate["The gate decides, also when JEV does not answer"]
+    end
+
+    Decide --> Talk["Small talk, or no bot fits: the host answers alone"]
+    Decide --> One["One job: one bot"]
+    Decide --> Many["Several jobs: the host writes a plan with parts"]
+
+    subgraph Pick["Step 2: pick each bot"]
+        direction LR
+        Rules["Your rules"] --> Group["A group, or the whole team"]
+        Group --> Bot["The best fitting bot that is free"]
+    end
+
+    One --> Pick
+    Many --> Pick
+
+    subgraph Run["Step 3: do the work"]
+        direction LR
+        Ask["File changes wait for your confirmation"] --> Work["The bot works on its part"]
+        Work --> Check["Is the result usable? If not, one more try"]
+    end
+
+    Pick --> Run
+    Run --> Answer["One final answer for you"]
+    Talk --> Answer
+
+    classDef entry fill:#e0f2fe,stroke:#38bdf8,color:#0c4a6e
+    classDef route fill:#ffedd5,stroke:#fb923c,color:#7c2d12
+    classDef work fill:#dcfce7,stroke:#4ade80,color:#14532d
+    classDef owner fill:#f3e8ff,stroke:#c084fc,color:#581c87
+    class Request,Answer entry
+    class Filter,Gate,Rules,Group,Bot route
+    class Talk,One,Many,Work,Check work
+    class Ask owner

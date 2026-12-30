@@ -43,6 +43,28 @@
 - `/agents [refresh]`는 설치·로그인된 CLI 에이전트와 사용 가능 모델 수를 요약하고 선택기를 즉시 동기화합니다. `/role [chat|coding]`은 일반 입력을 대화와 워크스페이스 코딩 실행 간에 전환하며, `/code <prompt>`는 코딩 작업을 즉시 제출합니다(1-based HITL 승인 적용).
 - `/confirm <id> <n>`은 확인 카드와 동일한 **1-based** 번호를 사용하며, SQLite `BEGIN IMMEDIATE` 트랜잭션 아래 원자적으로 처리되어 오인 승인이나 중복 승인을 차단합니다.
 
+## 팀과 함께 일하기
+
+[봇 팀](./TEAM.ko.md)이 켜져 있으면 대표 봇에게 일반 메시지를 보낼 때 팀 실행이 시작될 수 있습니다. 모델, 계정, 에이전트, 워크스페이스를 고정한 메시지와 `/followup` 메시지에는 대표 봇이 혼자 답합니다.
+
+**터미널 UI에서**
+
+- 알림 줄에 실행 번호와 함께 "The team works on it"이라고 표시됩니다. 각 부분은 사이드바에 작업으로 나타납니다.
+- 파일을 바꾸는 부분은 다른 작업과 마찬가지로 사용자 승인을 기다립니다. 해당 작업을 선택하고 `1`, `2`, `3` 중 하나를 누릅니다.
+- 작업이 끝나면 알림 줄에 `The team is done: #<task> has the answer`라고 표시됩니다. 그 작업을 선택하면 전체 답변을 읽을 수 있습니다.
+- 여기에는 `/team` 명령어가 없습니다. 계획이나 부분이 결정을 기다리면 알림 줄에 다른 터미널에서 실행할 명령어가 표시됩니다. 예를 들어 `jbs team approve <run>`처럼 안내합니다.
+
+**일반 텍스트 대화에서** (`jbs --plain` 또는 `jbs chat --live`)
+
+| 명령어 | 동작 |
+|---|---|
+| `/team` | 진행 중인 팀 실행을 다시 보여 주고 계속 따라갑니다 |
+| `/team approve` | 승인을 기다리는 계획을 시작합니다 |
+| `/team <part> done\|retry\|stop` | 한 부분에 대한 질문에 답합니다 |
+| `/confirm <id> <n>` | 파일을 바꾸는 부분을 승인합니다 |
+
+실행이 끝나면 답변이 출력됩니다. 그 전에 대화를 닫아도 실행은 그대로 유지되며, JeoBts가 다시 실행될 때 이어서 진행됩니다. `@<bot>`으로 시작하는 메시지는 팀을 거치지 않고 그 봇에게 바로 전달됩니다.
+
 ## `ThinkingLevel` (3단계 우선순위 및 프로바이더 매핑)
 
 우선순위(높은 순):
@@ -63,7 +85,7 @@
 
 ## 헤드리스 명령 및 Plain 폴백
 
-> **큐 실행 모델**: 헤드리스 `jbs tasks submit`은 작업을 SQLite v5(`tasks`, `task_events`; `kg.db` v1은 별도 파일로 분리 저장) 큐에 적재만 하며 즉시 실행하지 않습니다. 적재된 작업은 `jbs` / `jbs tui`(또는 `TaskExecutor`를 구동하는 다른 프로세스)가 실행 중일 때 수거·처리됩니다. `--dry-run` TUI/실행기는 `--dry-run`이 저장된 작업만 수거하며 일반(라이브) 대기 작업은 `queued` 상태로 남겨둡니다. `--bot <name>`은 존재하는 봇을 요구합니다(없는 이름은 실행기를 띄우지 않고 오류로 종료). 저장된 `--dry-run` 플래그 및 실행 옵션은 라이브 실행기가 처리할 때도 그대로 유지됩니다.
+> **큐 실행 모델**: 헤드리스 `jbs tasks submit`은 작업을 SQLite v10(`tasks`, `task_events`; `kg.db` v1은 별도 파일로 분리 저장) 큐에 적재만 하며 즉시 실행하지 않습니다. 적재된 작업은 `jbs` / `jbs tui`(또는 `TaskExecutor`를 구동하는 다른 프로세스)가 실행 중일 때 수거·처리됩니다. `--dry-run` TUI/실행기는 `--dry-run`이 저장된 작업만 수거하며 일반(라이브) 대기 작업은 `queued` 상태로 남겨둡니다. `--bot <name>`은 존재하는 봇을 요구합니다(없는 이름은 실행기를 띄우지 않고 오류로 종료). 저장된 `--dry-run` 플래그 및 실행 옵션은 라이브 실행기가 처리할 때도 그대로 유지됩니다.
 
 ```bash
 jbs --plain
@@ -75,4 +97,4 @@ jbs tasks confirm <id> <choice_1_based> [--json]
 jbs tasks cancel <id> [--reason <text>] [--json]
 ```
 
-작업 상태 및 상한(`MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6`)은 `rattle/crates/task_fsm`에 미러링되며 SQLite v5(`tasks`, `task_events`, 비밀 마스킹 적용, `jbs ui`와 SSE로 실시간 동기화)에 저장됩니다.
+작업 상태 및 상한(`MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6`)은 `rattle/crates/task_fsm`에 미러링되며 SQLite v10(`tasks`, `task_events`, 비밀 마스킹 적용, `jbs ui`와 SSE로 실시간 동기화)에 저장됩니다.

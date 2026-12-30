@@ -1,0 +1,38 @@
+flowchart TD
+    subgraph Decide["1단계: 누가 맡을지 정하기"]
+        direction LR
+        Request["대표 봇에게 보낸 요청"] --> Filter["JEV 의견 (선택 사항, 짧은 제한 시간)"]
+        Filter --> Gate["여기서 결정, JEV 응답이 없어도 진행"]
+    end
+
+    Decide --> Talk["가벼운 대화이거나 맞는 봇이 없음: 대표 봇이 혼자 답변"]
+    Decide --> One["한 가지 일: 봇 하나"]
+    Decide --> Many["여러 가지 일: 대표 봇이 부분으로 나눠 계획"]
+
+    subgraph Pick["2단계: 부분마다 봇 고르기"]
+        direction LR
+        Rules["내 규칙"] --> Group["그룹 또는 팀 전체"]
+        Group --> Bot["가장 잘 맞고 한가한 봇"]
+    end
+
+    One --> Pick
+    Many --> Pick
+
+    subgraph Run["3단계: 일하기"]
+        direction LR
+        Ask["파일 변경은 사용자 승인을 기다림"] --> Work["봇이 맡은 부분 진행"]
+        Work --> Check["쓸 만한 결과인가요? 아니면 한 번 더 시도"]
+    end
+
+    Pick --> Run
+    Run --> Answer["최종 답변 하나"]
+    Talk --> Answer
+
+    classDef entry fill:#e0f2fe,stroke:#38bdf8,color:#0c4a6e
+    classDef route fill:#ffedd5,stroke:#fb923c,color:#7c2d12
+    classDef work fill:#dcfce7,stroke:#4ade80,color:#14532d
+    classDef owner fill:#f3e8ff,stroke:#c084fc,color:#581c87
+    class Request,Answer entry
+    class Filter,Gate,Rules,Group,Bot route
+    class Talk,One,Many,Work,Check work
+    class Ask owner

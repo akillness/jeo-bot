@@ -22,6 +22,41 @@
 
 All `DISCORD_*`, `SLACK_*`, `TELEGRAM_*`, and linker-injection variables are excluded from `build_bot_child_env`, so LLM/MCP child processes never receive messaging credentials.
 
+The [background service](./HOSTING.md#variables-for-the-service) does not see the variables of your shell. Write them into `~/.jeo-bot/service.env` instead. `JeoBts` reads this file only when it runs as the service.
+
+## Who May Use Which Agent
+
+Anybody in a Discord or Slack channel can write to your bot. `JeoBts` therefore treats every message from a channel as written by a stranger, also when you typed it there yourself.
+
+**Channel messages reach only agents without tools.** Some agents can read files on your computer while they answer. A stranger could ask such an agent for your private files, so channel messages never get there.
+
+| Agent or provider of the bot | Answers channel messages |
+|---|---|
+| `claude`, `pi`, `jeo` | Yes, with their tools switched off |
+| API providers (`openai`, `anthropic`, `gemini` API, `openrouter`) and local ones (`ollama`, `llama-cpp`, `vllm`) | Yes |
+| `codex`, `agy`, `gemini` CLI, `opencode` | No, because they can read files while they answer |
+
+- **A bot that uses the router** skips the routes that are not allowed and takes the next allowed one.
+- **A bot that is set to one of the refused agents** cannot answer a channel. While listening, the terminal or the channel card in the Web UI shows the error, and the message is skipped after three tries. Signed webhooks answer `503`. Give the bot `claude`, `pi`, `jeo` or an API provider, or connect another bot:
+
+  ```bash
+  jbs edit secretary --agent claude
+  ```
+
+**Channel users can never confirm anything.** Work that changes files waits for you in **Tasks & Queue** or `jbs tasks list`.
+
+**Channel messages never start team work.** The bot of the channel answers alone, also if it is the host of your [team](./WEB_UI.md#team-page).
+
+### Your own messages
+
+What you write in the Web UI counts as yours, so the bot may use every agent there:
+
+- **Chat & Rooms**, with a Discord or Slack session open: the bot answers you in the Web UI. Nothing is posted to the channel.
+- **Send** on the card of a Discord or Slack session: posts your text to the channel as it is. The bot is not asked.
+- **Poll Once** on the same card fetches new channel messages. These still count as messages from strangers.
+
+Programs can ask the bot as you and post its answer to the channel: `POST /api/ui/sessions/<id>/dispatch` with `"action": "ask_and_send"`. Everybody in the channel can read that answer.
+
 ## Setup Examples
 
 ### Discord (Webhook + Bot Polling + Interactions Ingress)
@@ -72,13 +107,14 @@ jbs channel send ops-slack --message "Daily brief" --thread-ts 1700000000.000100
 
 ## Local Polling vs. Signed Webhook Ingress
 
-Choose **local polling** (`jbs channel listen`) when running locally behind NAT/firewall with no public endpoint. Choose **signed webhook ingress** (`jbs serve`) when exposing `POST /v1/channels/slack/events` or `POST /v1/channels/discord/interactions` behind a TLS reverse proxy or tunnel.
+Choose **local polling** (`jbs channel listen`) when running locally behind NAT/firewall with no public endpoint. Choose **signed webhook ingress** (`jbs serve`) when exposing `POST /v1/channels/slack/events` or `POST /v1/channels/discord/interactions` behind a TLS reverse proxy or tunnel. `jbs ui` accepts the same two webhook addresses, also on the public address that you set in [Devices & hosting](./HOSTING.md#2-make-it-reachable).
 
 | Aspect | Local Polling (`channel listen`) | Signed HTTP Ingress (`jbs serve`) |
 |---|---|---|
 | Public endpoint required | No | Yes (behind TLS terminator) |
 | Replay / dedupe | `channel_cursors` (empty channel seeds sentinel `"0"` / `"0.0"` so the first new message is answered; non-empty seeds latest ID/ts) + `channel_events` (`BEGIN IMMEDIATE`; cursor advances only after turn + reply succeed so failed turns retry; `--dry-run` is read-only) | `±300s` timestamp window + `channel_events` dedupe (Slack dual-key `event_id` + `slack_msg:{channel}:{ts}`) |
 | Bot-loop suppression | Skips `author.bot`, `bot_id`, `subtype == "bot_message"` | Same checks before dispatching |
+| Slack threads | Also follows threads in which the bot answered: up to 20 threads, until 7 days after the last message | Every event that Slack sends |
 | Minimum interval / errors | `CHANNEL_POLL_MIN_INTERVAL_SECS = 5`; transient multi-poll errors warn, sleep & retry (`--once` returns error) | Event-driven; bounded worker pool (`8` workers, queue `64`, FIFO serialized per room, panic-guarded via `catch_unwind`) |
 | Body size / timeout | N/A (outbound GET) | `MAX_CHANNEL_WEBHOOK_BODY_BYTES = 262144` (256 KiB, `413`/`501` slot-released `1 s` drain deadline), `10 s` total request read deadline (`408`) |
 | Reply behavior | Discord `message_reference`; Slack in-thread `thread_ts` | Discord flushes `type: 5` (< 3 s) before releasing worker, then `PATCH .../messages/@original` / overflow `POST` / `DELETE` on `NO_REPLY` / sanitized failure `PATCH` on error; Slack flushes `200 {"ok": true, "accepted": true}` (< 3 s) before releasing worker, then `chat.postMessage` reply or sanitized failure notice |
@@ -94,6 +130,26 @@ jbs schedule add --bot secretary --name daily-slack --cron "0 9 * * 1-5" \
 jbs schedule add --bot secretary --name daily-discord --every-ms 60000 \
   --prompt "Health summary" --delivery discord --webhook-env DISCORD_WEBHOOK_URL
 ```
+
+## Stopping
+
+| You stop | What happens |
+|---|---|
+| **Stop Polling** on the channel card in the Web UI | The listener ends after its current step. The Web UI keeps running. |
+| `jbs ui` or `jbs serve` with `Ctrl+C` or `SIGTERM`, or `jbs service stop` on macOS and Linux | No new requests are accepted. Listeners and webhook answers in progress get up to 10 seconds to finish. |
+| `jbs channel listen` with `Ctrl+C` | It ends at once. |
+| `Ctrl+C` or `jbs service stop` on Windows, a second `Ctrl+C`, or a crash | It ends at once. |
+
+What happens to a message that was not answered in time depends on how it came in:
+
+- **Polling:** the message is not marked as done, so the next listener reads it again and answers it.
+- **Signed webhooks:** the answer is lost. Discord or Slack already got `200` and does not send the message again, and `JeoBts` remembers it as a duplicate. Ask again in the channel.
+
+The Web UI can start the same listeners again after a restart: turn on **Listen to the same channels again after a restart** under [Devices & hosting](./HOSTING.md#schedules-and-channels-in-the-background).
+
+## Rooms
+
+If the channel is connected to a room (`--room`), several bots can answer one message. When the bot of the channel cannot answer and others can, their answers are posted, followed by a line such as `[secretary] (could not answer this message)`. If the message is tried again, only the bots that failed are asked again.
 
 ## Inbound & Outbound Sequence
 
@@ -116,7 +172,7 @@ jbs schedule add --bot secretary --name daily-discord --every-ms 60000 \
    - UTF-8 char-boundary safe chunking (Korean Hangul & emoji safe): `DISCORD_MAX_MESSAGE_CHARS = 2000`, `SLACK_MAX_MESSAGE_CHARS = 3500`.
    - Mention neutralization: Discord payloads always include `"allowed_mentions": { "parse": [] }`; Slack payloads escape `<!everyone>`, `<!channel>`, `<!here>`, `<!group>`, and `<!subteam^...>` (including labeled forms) to `&lt;!...&gt;` without invisible zero-width unicode.
    - Quiet replies (`NO_REPLY`) delete the deferred Discord placeholder via `DELETE .../messages/@original` instead of emitting literal `NO_REPLY`.
-   - Bounded `429 Retry-After` handling (max 2 retries, wait capped at 5 s).
+   - Bounded `429 Retry-After` handling (max 3 retries; each wait is capped at 5 s when sending and 60 s when polling).
 4. **HTTP Smuggling, Deadlines & Abuse Defenses**:
    - `Transfer-Encoding` rejected (`501`), duplicate `Host` / `Authorization` / `Content-Length` / signature headers rejected (`400`), browser `Origin` headers rejected (`403`, missing `Origin` allowed for webhook servers), `256 KiB` body cap (`413`), and a `10 s` total request read deadline (`408`) across request headers and body.
    - For unread-body rejections (`413` and `501`), the server writes the response, shuts down the write half, **releases the `MAX_CONNS` slot immediately**, and drains up to `512 KiB` under a separate **`1 s` total post-rejection drain deadline** (per-read timeout capped at remaining time / `100 ms`), preventing slow-trickle slot exhaustion while reliably delivering `413`/`501`.
@@ -130,7 +186,7 @@ jbs schedule add --bot secretary --name daily-discord --every-ms 60000 \
    - **Discord**: validates `application_id` (`^[0-9]{1,32}$`) and `token` (`^[A-Za-z0-9._-]{1,256}$`), flushes `200 {"type": 5}`, then executes `PATCH /api/v10/webhooks/{application_id}/{token}/messages/@original` (+ overflow `POST` chunks beyond 2,000 chars, or `DELETE .../messages/@original` on `NO_REPLY`).
    - **Slack**: `url_verification` stays synchronous; `event_callback` deduplicates on both `event_id` and `slack_msg:{channel}:{ts}`, flushes `200 {"ok": true, "accepted": true}`, then posts the reply in-thread via `chat.postMessage`.
    - Because the platform already received HTTP `200`, it will **not** retry an acknowledged turn that later fails in the background; instead, `jbs serve` releases the local `channel_events` claim, writes a redacted `ingress_error` audit entry, and posts a **short sanitized failure notice** back to the user (`PATCH .../messages/@original` on Discord or in-thread `chat.postMessage` on Slack).
-   - **Graceful shutdown limitation (`R3-L3`)**: Stopping `jbs serve` abruptly during an acknowledged in-flight turn loses that turn, and its `channel_events` ID remains recorded across restart so a resent event is treated as a duplicate.
+   - **Stopping during an answer**: see [Stopping](#stopping).
 6. **Fail-Closed Bot Removal & Scheduled Delivery Validation**:
    - `jbs rm <bot>` refuses to delete a bot while any channel still references it; remove the referencing channel first via `jbs channel remove <name>`.
    - `jbs schedule add --delivery discord|slack` rejects missing target/channel configurations at CLI/store validation time.
