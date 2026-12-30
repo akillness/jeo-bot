@@ -74,6 +74,7 @@ fn coding_that_went_wrong_is_uncertain_once_it_was_started() {
     // These stop the task before an agent starts.
     assert!(!uncertain(task("failed", coding), Some(code::NOT_ALLOWED)));
     assert!(!uncertain(task("failed", coding), Some("bot_paused")));
+    assert!(!uncertain(task("failed", coding), Some(code::NOT_STARTED)));
     for code in ["not_installed", "not_authenticated"] {
         let got = judge(&task("failed", coding), OBJECTIVE, Some(code));
         assert_eq!(got.outcome, AttemptOutcome::Unavailable, "{code}");

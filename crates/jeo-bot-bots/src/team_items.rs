@@ -129,6 +129,7 @@ pub(crate) fn judge(task: &TaskRecord, objective: &str, failure: Option<&str>) -
                 code::NOT_ALLOWED
                 | code::NOT_ON_TEAM
                 | code::NO_FOLDER
+                | code::NOT_STARTED
                 | "bot_paused"
                 | "bot_missing" => end(AttemptOutcome::Unavailable, Some(code), None),
                 // Found out before the agent starts, so no file was touched.

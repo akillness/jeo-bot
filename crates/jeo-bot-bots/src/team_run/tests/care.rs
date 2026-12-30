@@ -733,6 +733,36 @@ fn a_missing_project_folder_is_named_and_nothing_is_in_doubt() {
     exec.shutdown_and_join();
 }
 
+/// The sign-in ended while the card was waiting.
+#[test]
+fn a_coding_agent_that_is_signed_out_leaves_nothing_in_doubt() {
+    let t = Team::new();
+    let exec = t.executor();
+    let signed_out = t.dir.join("signed-out");
+    for (request, nothing_changed) in [
+        ("Rename it", "it could not start, so nothing was changed."),
+        ("이름을 바꿔줘", "시작하지 못해 아무것도 바꾸지 않았습니다."),
+    ] {
+        t.plan(json!([coding(1, "Rename the module")]));
+        let id = t.start(request);
+        let card = t.wait_item(&id, 1, "needs_confirm").task_id.unwrap();
+        fs::write(&signed_out, "").unwrap();
+        exec.confirm_task(card, 0).unwrap();
+        let run = t.wait_end(&id);
+        assert_eq!(t.count("cid"), 0, "no agent was started");
+        assert_eq!(run.state, DelegationState::Failed);
+        assert_eq!(
+            (run.items[0].state.as_str(), run.items[0].attempt),
+            ("failed", 1)
+        );
+        assert!(run.items[0].error.is_some(), "the technical reason");
+        let error = run.error.unwrap();
+        assert!(error.contains(nothing_changed), "{error}");
+        fs::remove_file(&signed_out).unwrap();
+    }
+    exec.shutdown_and_join();
+}
+
 #[test]
 fn korean_reasons_name_the_menu_as_the_korean_page_does() {
     let t = Team::new();

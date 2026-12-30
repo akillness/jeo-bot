@@ -869,7 +869,14 @@ fn harvest(db: &StateDb, facts: &RunFacts, item: &DelegationItem) -> Option<Step
             };
             let counted: Vec<_> = facts.attempts.iter().filter(counts).collect();
             let own = counted.iter().filter(|a| a.item_id == item.id).count();
-            let again = !matches!(code, code::NOT_ALLOWED | code::NO_FOLDER)
+            let may_help = match code {
+                code::NOT_ALLOWED | code::NO_FOLDER => false,
+                // For file changes there is often no other bot, and then the reason would be
+                // lost.
+                code::NOT_STARTED => task.execution_options.role != Some(AgentRole::Coding),
+                _ => true,
+            };
+            let again = may_help
                 && may_retry(
                     outcome,
                     false,

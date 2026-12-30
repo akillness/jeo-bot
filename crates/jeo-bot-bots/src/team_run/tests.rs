@@ -27,7 +27,7 @@ const HOST: &str = "boss";
 const CLI: &str = r#"
 case "$1 $2" in
   --version*) echo 'codex 1.0'; exit 0;;
-  'login status') echo 'Logged in using ChatGPT'; exit 0;;
+  'login status') [ -f "$DIR/signed-out" ] && exit 1; echo 'Logged in using ChatGPT'; exit 0;;
 esac
 in="$DIR/in.$$"
 cat > "$in"

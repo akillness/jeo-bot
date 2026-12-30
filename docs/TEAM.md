@@ -441,6 +441,7 @@ There is one more safety rule for Discord and Slack. A person in a channel may w
 | The coder cannot find your project | It works in another folder, or the folder was renamed. Set yours under **Project folder for code** in the bot editor, or with `jbs edit <bot> --coding-workspace <folder>` |
 | A run stands still | It probably waits for you. Run `jbs team show <run> --wait`, or look at the pages **Team** and **Tasks & Queue** |
 | "nothing was changed, because this project folder cannot be used" | The project folder of the coder was moved, renamed or deleted. Set the right one with `jbs edit <bot> --coding-workspace <folder>`, then ask again |
+| "it could not start, so nothing was changed" | The bot was signed out, or one of its settings no longer fits. Check with `jbs auth status`, sign in with `jbs login`, then ask again |
 | "team.json cannot be used" | There is a mistake in the [settings file](#the-settings-file). The text in brackets says what is wrong. Until you fix it, every bot answers alone |
 | "This page only watches" | This `jbs ui` was started with `--no-executor`, or you use `jbs serve`. Start `jbs ui` without that option |
 | "Too many runs are open" | Finish or cancel runs that wait for you: `jbs team runs`, then `jbs team cancel <run>` |

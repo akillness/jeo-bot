@@ -46,6 +46,8 @@ pub(crate) mod code {
     pub(crate) const NOT_ON_TEAM: &str = "not_on_team";
     /// The folder a bot was to change files in cannot be used.
     pub(crate) const NO_FOLDER: &str = "no_folder";
+    /// A bot was refused before any model or agent was asked, for example without a sign-in.
+    pub(crate) const NOT_STARTED: &str = "not_started";
     /// The owner chose "Run read-only / dry-run instead" on the confirmation card.
     pub(crate) const DRY_RUN_CONFIRMED: &str = "dry_run_confirmed";
     /// Coding work was cancelled after it had started.
@@ -974,6 +976,10 @@ fn failure_text(code: &str, ko: bool) -> String {
         code::NOT_ALLOWED => (
             "it is no longer allowed to change files.",
             "더 이상 파일을 바꿀 수 없게 되어 있습니다.",
+        ),
+        code::NOT_STARTED => (
+            "it could not start, so nothing was changed. Check its sign-in and its settings, then ask once more.",
+            "시작하지 못해 아무것도 바꾸지 않았습니다. 로그인과 설정을 확인한 뒤 한 번 더 요청해 주세요.",
         ),
         code::NOT_ON_TEAM | "bot_paused" | "bot_missing" | "bot_removed" => (
             "the bot is not available any more.",

@@ -3,6 +3,7 @@
 
 use crate::chat_history::load_chat_history;
 use crate::team_coding::{coding_model, coding_question};
+use crate::team_text::code;
 use crate::{team_coordinator, AskOptions, BotOrchestrator, BotsError, CancelToken};
 use jeo_bot_ai::{AiError, ChatResponse};
 use jeo_bot_policy::{
@@ -1191,6 +1192,8 @@ fn task_failure_code(err: &BotsError) -> String {
         BotsError::Ai(e) => jeo_bot_ai::failure_code(e),
         BotsError::BotPaused(_) => "bot_paused".to_string(),
         BotsError::Store(StoreError::BotNotFound(_)) => "bot_missing".to_string(),
+        // Settings and sign-ins are checked before anything starts.
+        BotsError::InvalidArg(_) => code::NOT_STARTED.to_string(),
         _ => "error".to_string(),
     }
 }
