@@ -87,6 +87,7 @@
       ariaLang: "Switch language",
       ariaSessionFilter: "Filter sessions",
       ariaTaskFilter: "Filter tasks",
+      ariaSearchTasks: "Search tasks",
       ariaChannelKind: "Kind of channel",
       ariaOpenChat: "Open session or room",
       ariaMode: "Mode and model",
@@ -131,6 +132,7 @@
       kpiUnavailable: "unavailable",
       kpiBots: "Bots",
       kpiListeners: "Active Listeners",
+      kpiChannels: "{n} ch",
       kpiRooms: "Rooms",
       kpiExecutor: "Executor",
       newSessionBtn: "+ New Session",
@@ -177,6 +179,10 @@
       sessionsNone: "No sessions yet. You can chat without one. A session keeps one topic, a room or a channel together.",
       sessionsEmptyCta: "Create First Session",
       sessionOpen: "Open chat",
+      sessionTasks: "{n} tasks",
+      sessionStatus_active: "active",
+      sessionStatus_paused: "paused",
+      sessionStatus_archived: "archived",
       sessionSave: "Save",
       sessionWrite_direct: "Write to the bot…",
       sessionWrite_room: "Write to the room. Call a bot, like {bot}…",
@@ -226,6 +232,9 @@
       roomHandoffsLabel: "handoffs",
       roomActiveLabel: "active",
       roomBudgetLabel: "Handoff Budget",
+      roomLimits: "hops {hops} / turns {turns}",
+      roomUsed: "{hops} hops · {turns} turns",
+      roomHop: "hop {n}",
       roomEmpty: "No messages in this room yet. Write @ and the short name of a bot below, like {bot}. Only bots you call answer.",
       roomComposerPlaceholder: "Write to the room. Call a bot to get an answer, like {bot}…",
       roomSendBtn: "Send to Room",
@@ -315,6 +324,7 @@
       jevModeToastUpdated: "JEV mode set to ",
       labelMode: "Mode",
       labelThinking: "Thinking",
+      defaultOption: "default",
       groupProfiles: "Router Profiles",
       groupAgents: "OAuth Models [OAuth]",
       groupApiModels: "API & Local Models [API/Local]",
@@ -381,6 +391,7 @@
       threadEmpty: "No messages in this thread yet. Send a prompt below to start.",
       threadCountSuffix: "turns",
       youLabel: "You",
+      channelAuthor: "Someone in Slack or Discord",
       statusQueued: "queued",
       statusRunning: "running",
       statusNeedsConfirm: "needs confirm",
@@ -423,6 +434,38 @@
       secResult: "Result",
       secError: "Error",
       secEvents: "Event Timeline",
+      taskStep_queued: "queued",
+      taskStep_started: "started",
+      taskStep_stage: "stage",
+      taskStep_running: "running",
+      taskStep_assembling_prompt: "assembling prompt",
+      taskStep_route_selected: "route selected",
+      taskStep_routed: "routed",
+      taskStep_fallback: "fallback",
+      taskStep_calling_provider: "calling provider",
+      taskStep_working: "working",
+      taskStep_finalizing: "finalizing",
+      taskStep_awaiting_confirm: "awaiting confirm",
+      taskStep_needs_confirm: "needs confirm",
+      taskStep_confirmed: "confirmed",
+      taskStep_completed: "completed",
+      taskStep_done: "done",
+      taskStep_failed: "failed",
+      taskStep_failure: "failure",
+      taskStep_cancelled: "cancelled",
+      taskStep_recovered: "recovered",
+      eventQueued: "Task queued: {text}",
+      eventStarted: "Task claimed for execution",
+      eventPrompt: "Assembling prompt and recall memory for {text}",
+      eventRoute: "Selected {text}",
+      eventFallback: "Fallback: {text}",
+      eventCalling: "calling {text}",
+      eventFinalizing: "Finalizing response and recording audit trail",
+      eventCompleted: "Task completed",
+      eventConfirmed: "Confirmed: {text}",
+      eventCancelled: "Cancelled: {text}",
+      taskTitle_Plan: "Plan: {text}",
+      taskTitle_Summary: "Summary: {text}",
       choiceSelected: "Selected",
       yes: "yes",
       no: "no",
@@ -437,6 +480,7 @@
       chatNoBot: "You have no bot to talk to yet.",
       toastEmptyPrompt: "Enter a prompt first.",
       toastLoadFailed: "Request failed",
+      taskGone: "This task does not exist any more. Its bot may have been removed.",
       toastNoPending: "No pending confirmations right now.",
       networkError: "Network error — server unreachable",
       thinkingInheritPrefix: "default (",
@@ -462,6 +506,7 @@
       evolveAllSkills: "Registered Skills",
       evolveActiveSuffix: "active",
       evolveTypes: "Types",
+      evolveCandidates: "+{n} cand",
       evolvePredicates: "Predicates",
       evolveEntities: "Entities",
       evolveEdges: "Edges",
@@ -686,6 +731,7 @@
       ariaLang: "언어 바꾸기",
       ariaSessionFilter: "세션 필터",
       ariaTaskFilter: "작업 필터",
+      ariaSearchTasks: "작업 검색",
       ariaChannelKind: "채널 종류",
       ariaOpenChat: "열린 세션 또는 룸",
       ariaMode: "모드와 모델",
@@ -730,6 +776,7 @@
       kpiUnavailable: "사용 불가",
       kpiBots: "봇 수",
       kpiListeners: "활성 리스너",
+      kpiChannels: "채널 {n}개",
       kpiRooms: "멀티봇 룸",
       kpiExecutor: "실행기",
       newSessionBtn: "+ 새 세션",
@@ -776,6 +823,10 @@
       sessionsNone: "아직 세션이 없습니다. 세션 없이도 대화할 수 있습니다. 세션은 한 가지 주제, 룸, 채널의 대화를 한데 모아 둡니다.",
       sessionsEmptyCta: "첫 세션 만들기",
       sessionOpen: "대화 열기",
+      sessionTasks: "작업 {n}개",
+      sessionStatus_active: "활성",
+      sessionStatus_paused: "일시정지",
+      sessionStatus_archived: "보관됨",
       sessionSave: "저장",
       sessionWrite_direct: "봇에게 보낼 메시지…",
       sessionWrite_room: "룸에 보낼 메시지. {bot}처럼 봇을 부르세요…",
@@ -825,6 +876,9 @@
       roomHandoffsLabel: "핸드오프",
       roomActiveLabel: "진행 중",
       roomBudgetLabel: "핸드오프 예산",
+      roomLimits: "홉 {hops} / 턴 {turns}",
+      roomUsed: "홉 {hops} · 턴 {turns}",
+      roomHop: "홉 {n}",
       roomEmpty: "아직 룸 메시지가 없습니다. 아래에 {bot}처럼 @와 봇의 짧은 이름을 쓰세요. 부른 봇만 답합니다.",
       roomComposerPlaceholder: "룸에 메시지 보내기. 답을 받으려면 {bot}처럼 봇을 부르세요…",
       roomSendBtn: "룸에 전송",
@@ -914,6 +968,7 @@
       jevModeToastUpdated: "JEV 모드 변경 완료: ",
       labelMode: "모드",
       labelThinking: "사고",
+      defaultOption: "기본값",
       groupProfiles: "라우터 프로필",
       groupAgents: "OAuth 모델 [OAuth]",
       groupApiModels: "API · 로컬 모델 [API/로컬]",
@@ -980,6 +1035,7 @@
       threadEmpty: "아직 대화 기록이 없습니다. 아래에서 프롬프트를 보내 시작하세요.",
       threadCountSuffix: "턴",
       youLabel: "나",
+      channelAuthor: "Slack·Discord 사용자",
       statusQueued: "대기",
       statusRunning: "실행 중",
       statusNeedsConfirm: "승인 대기",
@@ -1004,7 +1060,7 @@
       detailNoEvents: "기록된 이벤트가 아직 없습니다.",
       fieldMode: "모드",
       fieldDryRun: "드라이런",
-      fieldRoute: "Provider / Model",
+      fieldRoute: "프로바이더 / 모델",
       fieldRouteSummary: "라우트 요약",
       fieldReqThinking: "요청 사고 수준",
       fieldEffThinking: "적용 사고 수준",
@@ -1022,6 +1078,38 @@
       secResult: "실행 결과",
       secError: "오류",
       secEvents: "이벤트 타임라인",
+      taskStep_queued: "대기열에 등록",
+      taskStep_started: "시작",
+      taskStep_stage: "단계",
+      taskStep_running: "실행 중",
+      taskStep_assembling_prompt: "요청 준비",
+      taskStep_route_selected: "모델 선택",
+      taskStep_routed: "모델 선택",
+      taskStep_fallback: "다른 모델로 전환",
+      taskStep_calling_provider: "AI 호출",
+      taskStep_working: "작업 중",
+      taskStep_finalizing: "마무리",
+      taskStep_awaiting_confirm: "승인 대기",
+      taskStep_needs_confirm: "승인 대기",
+      taskStep_confirmed: "승인됨",
+      taskStep_completed: "완료",
+      taskStep_done: "완료",
+      taskStep_failed: "실패",
+      taskStep_failure: "실패 원인",
+      taskStep_cancelled: "취소됨",
+      taskStep_recovered: "복구됨",
+      eventQueued: "작업을 대기열에 넣었습니다: {text}",
+      eventStarted: "작업을 시작했습니다.",
+      eventPrompt: "{text}에게 보낼 요청과 기억을 준비합니다.",
+      eventRoute: "선택한 모델: {text}",
+      eventFallback: "다른 모델로 바꿉니다: {text}",
+      eventCalling: "AI를 호출합니다: {text}",
+      eventFinalizing: "답변을 정리하고 기록합니다.",
+      eventCompleted: "작업이 끝났습니다.",
+      eventConfirmed: "승인함: {text}",
+      eventCancelled: "취소함: {text}",
+      taskTitle_Plan: "계획: {text}",
+      taskTitle_Summary: "요약: {text}",
       choiceSelected: "선택됨",
       yes: "예",
       no: "아니오",
@@ -1036,6 +1124,7 @@
       chatNoBot: "아직 대화할 봇이 없습니다.",
       toastEmptyPrompt: "프롬프트를 입력해 주세요.",
       toastLoadFailed: "요청 실패",
+      taskGone: "이 작업은 더 이상 없습니다. 봇이 삭제되었을 수 있습니다.",
       toastNoPending: "현재 승인 대기 항목이 없습니다.",
       networkError: "네트워크 오류 — 서버에 연결할 수 없습니다",
       thinkingInheritPrefix: "기본값 (",
@@ -1061,6 +1150,7 @@
       evolveAllSkills: "등록된 스킬 목록",
       evolveActiveSuffix: "활성",
       evolveTypes: "타입",
+      evolveCandidates: "후보 +{n}",
       evolvePredicates: "술어",
       evolveEntities: "엔티티",
       evolveEdges: "엣지",
@@ -1268,6 +1358,7 @@
     pendingConfirmKey: null,
     composerOptionsOpen: false,
     tasksById: new Map(),
+    goneBots: new Set(),
     taskEventsById: new Map(),
     counts: { queued: 0, running: 0, needs_confirm: 0, done: 0, failed: 0, cancelled: 0 },
     router: { configured: false, strategy: "", default_profile: "", default_thinking: "", route_count: 0, routes: [] },
@@ -1300,7 +1391,7 @@
     replyParentId: null,
     parentCleared: false,
     parentClearedAfterId: 0,
-    lastWasNarrowMobile: window.innerWidth <= 768,
+    lastMaxChatCards: maxChatCards(),
     pendingConfirm: new Set(),
     pendingCancel: new Set(),
     notifiedConfirmIds: new Set(),
@@ -1983,13 +2074,12 @@
     const src = typeof botOrSlug === "string"
       ? botOrSlug
       : safeStr((botOrSlug && (botOrSlug.name || botOrSlug.slug)) || "");
-    const clean = src.trim();
-    if (!clean) return "JB";
-    const parts = clean.split(/[\s_-]+/).filter(Boolean);
-    if (parts.length >= 2) {
-      return (parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase();
-    }
-    return clean.slice(0, 2).toUpperCase();
+    // Whole characters: half of an emoji is not one.
+    const chars = Array.from(src.normalize("NFC").trim());
+    const words = chars.map(function (c) { return /[\p{L}\p{N}]/u.test(c) ? c : (/[\s_-]/.test(c) ? " " : ""); }).join("").split(" ").filter(Boolean);
+    if (words.length === 0) return chars[0] || "JB";
+    const first = Array.from(words[0]);
+    return (first[0] + (words.length >= 2 ? Array.from(words[1])[0] : (first[1] || ""))).toUpperCase();
   }
 
   function kindLabel(kind) {
@@ -2229,6 +2319,9 @@
 
   function applyAriaLabels() {
     ARIA_LABELS.forEach(function (item) { byId(item[0]).setAttribute("aria-label", t(item[1])); });
+    byId("chat-session-select-label").textContent = t("ariaOpenChat");
+    byId("prompt-input-label").textContent = t("secPrompt");
+    byId("task-search-label").textContent = t("ariaSearchTasks");
     ["sessions", "channels", "chat", "tasks", "team", "jev", "skills", "ontology", "cua"].forEach(function (view) {
       const btn = byId("nav-" + view);
       btn.setAttribute("title", t(viewTitleKey(view)) + " (" + btn.getAttribute("aria-keyshortcuts") + ")");
@@ -2466,6 +2559,8 @@
     if (data && typeof data === "object") {
       if (data.error === "owner_session_required") return t("hostOwnerOnly");
       if (data.error === "public_address_not_saved") return t("hostNoAddress");
+      if (data.error === "invalid_host") return t("hostWrongAddress");
+      if (isTaskGone({ status: status, data: data })) return t("taskGone");
       if (typeof data.error === "string" && data.error) return data.error;
       if (typeof data.message === "string" && data.message) return data.message;
     }
@@ -2691,6 +2786,35 @@
     if (!skipPrune) pruneTerminalTasks();
   }
 
+  /* For a task that JeoBts does not have any more. */
+  function dropTask(taskId) {
+    state.tasksById.delete(taskId);
+    state.taskEventsById.delete(taskId);
+    if (state.replyParentId === taskId) state.replyParentId = null;
+    if (state.selectedTaskId !== taskId) return;
+    state.selectedTaskId = null;
+    closeInspector();
+  }
+
+  function isTaskGone(res) {
+    return res.status === 404 && /^task[ _]not[ _]found/.test(safeStr(res.data && res.data.error));
+  }
+
+  /* The tasks of a bot go with it, also when it was removed in the terminal or on another page. */
+  function setBots(bots) {
+    const gone = new Set(state.bots.map(function (b) { return b.slug; }));
+    bots.forEach(function (b) { gone.delete(b.slug); });
+    // A bot is also missing while its file cannot be read. Its tasks come back with it.
+    const back = bots.filter(function (b) { return state.goneBots.delete(b.slug); }).length > 0;
+    gone.forEach(function (slug) { state.goneBots.add(slug); });
+    state.bots = bots.slice();
+    if (back) connectSse();
+    if (gone.size === 0) return;
+    Array.from(state.tasksById.values()).forEach(function (task) {
+      if (gone.has(task.bot_slug)) dropTask(task.id);
+    });
+  }
+
   function appendTaskEvent(taskId, evt) {
     if (typeof taskId !== "number" || !evt || typeof evt !== "object") return;
     let list = state.taskEventsById.get(taskId);
@@ -2768,7 +2892,7 @@
 
   function applySnapshot(payload, replaceTasks) {
     if (!payload || typeof payload !== "object") return;
-    if (Array.isArray(payload.bots)) state.bots = payload.bots.slice();
+    if (Array.isArray(payload.bots)) setBots(payload.bots);
     if (typeof payload.active_bot === "string") state.activeBot = payload.active_bot;
     if (typeof payload.is_owner === "boolean") state.isOwner = payload.is_owner;
     if (payload.router && typeof payload.router === "object") state.router = payload.router;
@@ -2855,7 +2979,7 @@
       const prev = sel.value;
       clearNode(sel);
       if (includeEmpty) {
-        const empty = el("option", "", "default");
+        const empty = el("option", "", t("defaultOption"));
         empty.value = "";
         sel.appendChild(empty);
       }
@@ -3308,8 +3432,7 @@
   function setActiveView(view) {
     const next = VIEWS.indexOf(view) >= 0 ? view : "sessions";
     state.activeView = next;
-    dom.topbarTitle.textContent = t(viewTitleKey(next));
-    dom.topbarBotPill.hidden = next === "team" || !getSelectedBotObj();
+    renderTopbar();
 
     const paneMap = {
       sessions: dom.viewSessions,
@@ -3581,7 +3704,7 @@
       return;
     }
     clearMark(dom.botCreateSlug);
-    if (res.data && Array.isArray(res.data.bots)) state.bots = res.data.bots.slice();
+    if (res.data && Array.isArray(res.data.bots)) setBots(res.data.bots);
     const created = res.data && res.data.bot ? res.data.bot : null;
     dom.botCreateForm.reset();
     dom.botCreateForm.hidden = true;
@@ -3607,7 +3730,7 @@
     });
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
-    if (res.data && Array.isArray(res.data.bots)) state.bots = res.data.bots.slice();
+    if (res.data && Array.isArray(res.data.bots)) setBots(res.data.bots);
     showToast(t(paused ? "botToastPaused" : "botToastResumed") + slug, "success");
     renderAll(false);
   }
@@ -3625,7 +3748,7 @@
     const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(slug) + "/remove", { method: "POST", body: {} });
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
-    if (res.data && Array.isArray(res.data.bots)) state.bots = res.data.bots.slice();
+    if (res.data && Array.isArray(res.data.bots)) setBots(res.data.bots);
     state.pendingConfirmKey = null;
     if (state.selectedBot === slug) {
       if (state.bots.length > 0) {
@@ -4218,6 +4341,8 @@
       : 0;
     const totalNeedsYou = Number(state.counts.needs_confirm || 0) + pendingSkills + teamQuestions();
     dom.needsYouBtn.hidden = totalNeedsYou === 0;
+    // On a narrow phone there is no room for both.
+    dom.topbarBotPill.classList.toggle("is-beside-waiting", totalNeedsYou > 0);
     dom.needsYouCount.textContent = String(totalNeedsYou);
   }
 
@@ -4348,7 +4473,7 @@
     clearNode(dom.sessionsKpiBar);
     dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiBackend"), backendName, backendAvail, orch.tmux_available ? "is-ok" : "is-accent", true));
     dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiBots"), state.bots.length, "", ""));
-    dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiListeners"), listenerCount, state.channels.length + " ch", listenerCount > 0 ? "is-ok" : ""));
+    dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiListeners"), listenerCount, tf("kpiChannels", { n: state.channels.length }), listenerCount > 0 ? "is-ok" : ""));
     dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiRooms"), state.rooms.length, "", state.rooms.length > 0 ? "is-accent" : ""));
     dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiExecutor"), exLabel, "", ex.enabled && !ex.dry_run ? "is-ok" : "", true));
 
@@ -4370,7 +4495,8 @@
       btn.setAttribute("aria-selected", state.sessionFilter === f ? "true" : "false");
       btn.setAttribute("data-action", "session-filter:" + f);
       btn.appendChild(el("span", "", lbl));
-      btn.appendChild(el("span", "filter-tab-count", (f === "archived" && !state.archivedSessionsLoaded) ? "…" : String(count)));
+      // Until the archived sessions are loaded, nobody knows how many there are.
+      if (f !== "archived" || state.archivedSessionsLoaded) btn.appendChild(el("span", "filter-tab-count", String(count)));
       btn.addEventListener("click", (function (fk) {
         return function () {
           state.sessionFilter = fk;
@@ -4450,7 +4576,7 @@
     const head = el("div", "card-head");
     const left = el("div", "confirm-card-idline");
     left.appendChild(makeKindBadge(s.kind));
-    left.appendChild(el("span", "status-pill status-" + safeStr(s.status || "active"), safeStr(s.status || "active")));
+    left.appendChild(el("span", "status-pill status-" + safeStr(s.status || "active"), knownText("sessionStatus_", s.status || "active")));
     if (s.listener && s.listener.running) {
       left.appendChild(el("span", "badge badge-live", t("pollRunning")));
     }
@@ -4466,8 +4592,8 @@
     const meta = el("div", "session-meta-row");
     if (s.bot_slug) meta.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(s.bot_slug)));
     if (s.channel_name) meta.appendChild(el("span", "meta-pill", "#" + safeStr(s.channel_name)));
-    if (s.room && s.room.name) meta.appendChild(el("span", "meta-pill", "room: " + safeStr(s.room.name)));
-    if (s.task_count > 0) meta.appendChild(el("span", "meta-pill", s.task_count + " tasks"));
+    if (s.room && s.room.name) meta.appendChild(el("span", "meta-pill", t("kindRoom") + ": " + safeStr(s.room.name)));
+    if (s.task_count > 0) meta.appendChild(el("span", "meta-pill", tf("sessionTasks", { n: s.task_count })));
     if (s.room && s.room.active_handoff_count > 0) {
       meta.appendChild(el("span", "meta-pill is-warn", s.room.active_handoff_count + " " + t("roomActiveLabel")));
     }
@@ -4485,11 +4611,11 @@
     }
     const modeInp = el("input", "text-input input-sm mono-input");
     modeInp.type = "text";
-    modeInp.placeholder = "mode";
+    modeInp.placeholder = t("labelMode");
     modeInp.value = draft.mode !== undefined ? draft.mode : safeStr(s.mode);
     const thinkSel = el("select", "select-input input-sm");
     const levels = state.thinkingLevels.length > 0 ? state.thinkingLevels : DEFAULT_THINKING;
-    const defOpt = el("option", "", "default");
+    const defOpt = el("option", "", t("defaultOption"));
     defOpt.value = "";
     thinkSel.appendChild(defOpt);
     for (let i = 0; i < levels.length; i += 1) {
@@ -4737,7 +4863,7 @@
       }
       meta.appendChild(el("span", "meta-pill", Number(rm.message_count || 0) + " " + t("roomMessagesLabel")));
       meta.appendChild(el("span", "meta-pill", Number(rm.handoff_count || 0) + " " + t("roomHandoffsLabel")));
-      meta.appendChild(el("span", "meta-pill", "hops " + Number(rm.max_hops || 4) + " / turns " + Number(rm.max_turns || 8)));
+      meta.appendChild(el("span", "meta-pill", tf("roomLimits", { hops: Number(rm.max_hops || 4), turns: Number(rm.max_turns || 8) })));
       card.appendChild(meta);
 
       const acts = el("div", "session-actions-group");
@@ -4883,7 +5009,7 @@
     if (ch.bot_slug) left.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(ch.bot_slug)));
     if (ch.room_id) {
       const rm = getRoomById(ch.room_id);
-      left.appendChild(el("span", "meta-pill", "room: " + safeStr(rm ? rm.name : ch.room_id)));
+      left.appendChild(el("span", "meta-pill", t("kindRoom") + ": " + safeStr(rm ? rm.name : ch.room_id)));
     }
     if (ch.require_mention) left.appendChild(el("span", "meta-pill", "@mention"));
     head.appendChild(left);
@@ -5243,6 +5369,41 @@
     return known[label] ? t(known[label]) : safeStr(label);
   }
 
+  /* The server stores these words in English. An unknown one is shown as it is. */
+  function knownText(prefix, word) {
+    return I18N.en[prefix + word] ? t(prefix + word) : safeStr(word);
+  }
+
+  /* The host's own two tasks of a team run are named after the request. */
+  function taskTitle(task, title) {
+    const text = safeStr(title === undefined ? task.title : title);
+    const own = isTeamTask(task) ? /^(Plan|Summary): ([\s\S]*)$/.exec(text) : null;
+    return own ? tf("taskTitle_" + own[1], { text: own[2] }) : text;
+  }
+
+  const EVENT_TEXTS = [
+    [/^Task queued: ([\s\S]*)$/, "eventQueued"], [/^Task claimed for execution$/, "eventStarted"],
+    [/^Assembling prompt and recall memory for (\S+)$/, "eventPrompt"], [/^calling (.+)$/, "eventCalling"],
+    [/^Selected (\S+\/.+)$/, "eventRoute"], [/^Fallback hop \d+: (.+)$/, "eventFallback"],
+    [/^Finalizing response and recording audit trail$/, "eventFinalizing"], [/^Task completed$/, "eventCompleted"],
+    // Older versions of JeoBts wrote the number of the answer in another way.
+    [/^Confirmed (?:with answer|option) \d+: ([\s\S]*)$/, "eventConfirmed"],
+    [/^Cancelled (?:with answer|via confirmation option) \d+: ([\s\S]*)$/, "eventCancelled"]
+  ];
+
+  /* A line of the history of a task in the language of the page. */
+  function eventText(task, evt) {
+    const text = safeStr(evt.message);
+    if (evt.event_kind === "needs_confirm" && text === task.confirm_question) return confirmText(task);
+    for (let i = 0; i < EVENT_TEXTS.length; i += 1) {
+      const hit = EVENT_TEXTS[i][0].exec(text);
+      if (!hit) continue;
+      const key = EVENT_TEXTS[i][1];
+      return tf(key, { text: key === "eventQueued" ? taskTitle(task, hit[1]) : confirmChoiceText(hit[1]) });
+    }
+    return text;
+  }
+
   function buildConfirmCard(task, compactMode) {
     const card = el("div", "confirm-card");
     card.setAttribute("tabindex", "-1");
@@ -5276,12 +5437,21 @@
     card.appendChild(head);
 
     const qText = confirmText(task);
-    card.appendChild(el("div", "confirm-question", qText));
+    const text = el("div", "confirm-card-text");
+    // Above the chat only this part scrolls, so that the answers below it are always in sight.
+    if (compactMode) {
+      text.setAttribute("tabindex", "0");
+      text.setAttribute("role", "group");
+      text.setAttribute("aria-label", t("secConfirm"));
+      text.setAttribute("data-action", "confirm-text:" + task.id);
+    }
+    text.appendChild(el("div", "confirm-question", qText));
     const ctxText = truncate(task.title || task.prompt, 150);
     if (!compactMode && !task.confirm_card && ctxText && qText.toLowerCase().indexOf(ctxText.toLowerCase()) < 0) {
-      card.appendChild(el("div", "confirm-context", ctxText));
+      text.appendChild(el("div", "confirm-context", ctxText));
     }
-    appendTeamBrief(card, task);
+    appendTeamBrief(text, task);
+    card.appendChild(text);
 
     const choicesWrap = el("div", "confirm-choices");
     const options = Array.isArray(task.confirm_options) ? task.confirm_options : [];
@@ -5380,7 +5550,7 @@
     const maxTurns = Number(room.max_turns || 8);
     const maxHops = Number(room.max_hops || 4);
     const usedHops = handoffs.reduce(function (acc, h) { return Math.max(acc, Number(h.hop || h.hop_count || 0)); }, 0);
-    budgetRow.appendChild(el("span", "", t("roomBudgetLabel") + ": " + usedHops + "/" + maxHops + " hops · " + handoffs.length + "/" + maxTurns + " turns"));
+    budgetRow.appendChild(el("span", "", t("roomBudgetLabel") + ": " + tf("roomUsed", { hops: usedHops + "/" + maxHops, turns: handoffs.length + "/" + maxTurns })));
     const meterWrap = el("div", "room-budget-meter");
     meterWrap.appendChild(makeMeter(handoffs.length, maxTurns, handoffs.length >= maxTurns ? "is-danger" : "is-ok", t("roomBudgetLabel")));
     budgetRow.appendChild(meterWrap);
@@ -5441,7 +5611,7 @@
         const head = el("div", "msg-head");
         head.appendChild(el("span", "msg-author", isUser ? t("youLabel") : "@" + sender));
         if (seqNum !== undefined) head.appendChild(el("span", "task-id", "#" + seqNum));
-        if (!isUser && typeof m.hop === "number" && m.hop > 0) head.appendChild(el("span", "meta-pill", "hop " + m.hop));
+        if (!isUser && typeof m.hop === "number" && m.hop > 0) head.appendChild(el("span", "meta-pill", tf("roomHop", { n: m.hop })));
         head.appendChild(el("span", "task-time", formatTimestamp(m.created_at, true)));
         bubble.appendChild(head);
         bubble.appendChild(el("div", "msg-body", bodyTxt));
@@ -5462,6 +5632,11 @@
     if (forceScrollBottom || wasNearBottom) {
       window.requestAnimationFrame(function () { scrollEl.scrollTop = scrollEl.scrollHeight; });
     }
+  }
+
+  /* The answers of every card shown above the conversation must fit there. */
+  function maxChatCards() {
+    return window.innerWidth <= 768 || window.innerHeight < 1000 ? 1 : 2;
   }
 
   function renderThread(forceScrollBottom) {
@@ -5507,7 +5682,7 @@
         inner = el("div", "inline-confirm-inner");
         dom.chatConfirmBanner.appendChild(inner);
       }
-      const maxCards = window.innerWidth <= 768 ? 1 : 2;
+      const maxCards = maxChatCards();
       syncConfirmCards(inner, bannerTasks.slice(0, maxCards), true);
       if (bannerTasks.length > maxCards) {
         const moreBar = el("div", "inline-confirm-more-bar");
@@ -5572,7 +5747,7 @@
       const userRow = el("div", "msg-row is-user");
       const userBubble = el("div", "msg-bubble");
       const userHead = el("div", "msg-head");
-      userHead.appendChild(el("span", "msg-author", t("youLabel")));
+      userHead.appendChild(el("span", "msg-author", t(isChannelTask(task) ? "channelAuthor" : "youLabel")));
       userHead.appendChild(el("span", "task-id", "#" + task.id));
       if (task.parent_task_id) userHead.appendChild(el("span", "meta-pill", "↳ #" + task.parent_task_id));
       userHead.appendChild(el("span", "task-time", formatTimestamp(task.created_at, true)));
@@ -5594,7 +5769,7 @@
       } else if (task.state === "queued") {
         botBubble.appendChild(el("div", "msg-body is-muted", t("waitingQueued")));
       } else if (task.state === "running") {
-        botBubble.appendChild(el("div", "msg-body is-muted", task.stage ? t("waitingStagePrefix") + task.stage : t("waitingRunning")));
+        botBubble.appendChild(el("div", "msg-body is-muted", task.stage ? t("waitingStagePrefix") + knownText("taskStep_", task.stage) : t("waitingRunning")));
       } else if (task.state === "cancelled" && !task.error_text) {
         botBubble.appendChild(el("div", "msg-body is-muted", t("statusCancelled")));
       }
@@ -5722,6 +5897,7 @@
       safeStr(task.bot_slug),
       "@" + safeStr(task.bot_slug),
       safeStr(task.title),
+      taskTitle(task),
       safeStr(task.prompt),
       safeStr(task.provider),
       safeStr(task.model),
@@ -5759,7 +5935,7 @@
       if (task.parent_task_id) top.appendChild(el("span", "meta-pill", "↳ #" + task.parent_task_id));
       main.appendChild(top);
 
-      main.appendChild(el("div", "task-row-title", truncate(task.title || task.prompt || t("untitledTask"), 120)));
+      main.appendChild(el("div", "task-row-title", truncate(taskTitle(task) || task.prompt || t("untitledTask"), 120)));
 
       const meta = el("div", "task-row-meta");
       const routeText = routeBadgeText(task);
@@ -5881,7 +6057,7 @@
       badges.appendChild(el("span", "meta-pill is-fallback", "↺" + task.fallback_count));
     }
     headMain.appendChild(badges);
-    headMain.appendChild(el("h3", "detail-heading", safeStr(task.title || truncate(task.prompt, 120))));
+    headMain.appendChild(el("h3", "detail-heading", taskTitle(task) || truncate(task.prompt, 120)));
     head.appendChild(headMain);
 
     if (!isTerminalState(task.state)) {
@@ -5902,7 +6078,7 @@
     addKv(grid, t("fieldRouteSummary"), task.route_summary);
     addKv(grid, t("fieldReqThinking"), task.requested_thinking);
     addKv(grid, t("fieldEffThinking"), task.effective_thinking);
-    addKv(grid, t("fieldStage"), task.stage);
+    addKv(grid, t("fieldStage"), task.stage ? knownText("taskStep_", task.stage) : "");
     if (typeof task.fallback_count === "number") addKv(grid, t("fieldFallbacks"), String(task.fallback_count));
     const latText = formatLatency(task.latency_ms);
     if (latText) addKv(grid, t("fieldLatency"), latText);
@@ -5987,12 +6163,12 @@
         const item = el("div", "timeline-item is-" + kind.replace(/[^a-z0-9_-]/gi, ""));
         const tHead = el("div", "timeline-head");
         const tLeft = el("div", "timeline-head-left");
-        tLeft.appendChild(el("span", "timeline-kind", kind));
-        if (evt.stage) tLeft.appendChild(el("span", "meta-pill", evt.stage));
+        tLeft.appendChild(el("span", "timeline-kind", knownText("taskStep_", kind)));
+        if (evt.stage) tLeft.appendChild(el("span", "meta-pill", knownText("taskStep_", evt.stage)));
         tHead.appendChild(tLeft);
         tHead.appendChild(el("span", "timeline-time", formatTimestamp(evt.created_at, false)));
         item.appendChild(tHead);
-        if (evt.message) item.appendChild(el("div", "timeline-msg", safeStr(evt.message)));
+        if (evt.message) item.appendChild(el("div", "timeline-msg", eventText(task, evt)));
         const prettyPayload = formatPayloadJson(evt.payload_json);
         if (prettyPayload) item.appendChild(el("pre", "timeline-payload", prettyPayload));
         timeline.appendChild(item);
@@ -6219,7 +6395,7 @@
     }
 
     const kpi = el("div", "kpi-grid");
-    kpi.appendChild(makeStatCard(t("evolveTypes"), Number(drift.active_types || 0), "+" + Number(drift.candidate_types || 0) + " cand", ""));
+    kpi.appendChild(makeStatCard(t("evolveTypes"), Number(drift.active_types || 0), tf("evolveCandidates", { n: Number(drift.candidate_types || 0) }), ""));
     kpi.appendChild(makeStatCard(t("evolvePredicates"), Number(drift.active_predicates || 0), "", ""));
     kpi.appendChild(makeStatCard(t("evolveEntities"), Number(drift.entities || 0), "", "is-accent"));
     kpi.appendChild(makeStatCard(t("evolveEdges"), Number(drift.relations || 0), "", ""));
@@ -7434,7 +7610,7 @@
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
-    if (res.data && Array.isArray(res.data.bots)) state.bots = res.data.bots.slice();
+    if (res.data && Array.isArray(res.data.bots)) setBots(res.data.bots);
     if (res.data && res.data.providers) applyProvidersPayload(res.data.providers);
     else await loadProviders(false, { force: true });
     const sel = res.data && res.data.selection ? res.data.selection : payload;
@@ -7630,7 +7806,11 @@
     const res = await apiFetch("/api/ui/tasks/" + encodeURIComponent(String(taskId)));
     if (seq !== state.taskDetailFetchSeq || state.selectedTaskId !== taskId) return;
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      if (isTaskGone(res)) { dropTask(taskId); renderAll(false); }
+      return;
+    }
     if (res.data && res.data.task) upsertTask(res.data.task);
     if (res.data && Array.isArray(res.data.events)) state.taskEventsById.set(taskId, res.data.events);
     scheduleRender({ detail: state.inspectorOpen, tasks: true, chat: true });
@@ -7652,7 +7832,12 @@
       state.pendingConfirm.delete(taskId);
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderThread(false); renderTaskList(); renderDetail(); return; }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      if (isTaskGone(res)) dropTask(taskId);
+      renderAll(false);
+      return;
+    }
     if (res.data && res.data.task) upsertTask(res.data.task);
     applyCounts(null);
     showToast(t("toastConfirmSent") + taskId, "success");
@@ -7676,7 +7861,12 @@
       state.pendingCancel.delete(taskId);
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderThread(false); renderTaskList(); renderDetail(); return; }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      if (isTaskGone(res)) dropTask(taskId);
+      renderAll(false);
+      return;
+    }
     if (res.data && res.data.task) upsertTask(res.data.task);
     applyCounts(null);
     showToast(t("toastTaskCancelled") + taskId, "success");
@@ -11821,9 +12011,8 @@
         resizeRafId = null;
         if (window.innerWidth >= 1024 && state.drawerOpen) closeDrawer();
         else syncModalInert();
-        const isNarrow = window.innerWidth <= 768;
-        if (isNarrow !== state.lastWasNarrowMobile) {
-          state.lastWasNarrowMobile = isNarrow;
+        if (maxChatCards() !== state.lastMaxChatCards) {
+          state.lastMaxChatCards = maxChatCards();
           if (state.activeView === "chat") renderThread(false);
           else state.dirty.chat = true;
         }
@@ -11945,6 +12134,7 @@
       hostSignInAgain: "Sign in again to continue on this browser.",
       hostOwnerOnly: "This change needs the computer that runs JeoBts.",
       hostNoAddress: "No public address is saved, so nobody can come in from outside. Save it on the computer that runs JeoBts.",
+      hostWrongAddress: "The address of this page is not the one saved in JeoBts. Open the saved address, or save this one on the computer that runs JeoBts.",
       hostUpdated: "JeoBts was updated. Reload to use the new version.",
       hostTitle: "Devices & hosting",
       hostIntro: "Use JeoBts from your phone, tablet or another computer. It keeps running on this computer, and a private tunnel such as Tailscale makes it reachable.",
@@ -12027,6 +12217,7 @@
       hostSignInAgain: "이 브라우저에서 계속하려면 다시 로그인하세요.",
       hostOwnerOnly: "이 변경은 JeoBts가 실행 중인 컴퓨터에서만 할 수 있습니다.",
       hostNoAddress: "저장된 공개 주소가 없어서 외부에서 접속할 수 없습니다. JeoBts가 실행 중인 컴퓨터에서 공개 주소를 저장하세요.",
+      hostWrongAddress: "이 페이지의 주소가 JeoBts에 저장된 주소와 다릅니다. 저장된 주소로 열거나, JeoBts가 실행 중인 컴퓨터에서 이 주소를 저장하세요.",
       hostUpdated: "JeoBts가 업데이트되었습니다. 새로고침하면 새 버전을 사용합니다.",
       hostTitle: "기기와 호스팅",
       hostIntro: "휴대폰, 태블릿, 다른 컴퓨터에서 JeoBts를 사용하세요. JeoBts는 이 컴퓨터에서 계속 실행되고, Tailscale 같은 비공개 터널로 접속합니다.",

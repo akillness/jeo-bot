@@ -772,6 +772,9 @@ test("names for screen readers and tooltips follow the language of the page", ()
     assert.ok(HANGUL.test(said) || said.startsWith(navChannels), `${name} in ${tag}`);
   }
   assert.equal(nodes["nav-sessions"].getAttribute("title"), `${navSessions} (1)`);
+  const hidden = [...html.matchAll(/<label [^>]*class="sr-only"[^>]*>/g)].map(([tag]) => tag.match(/\sid="([^"]+)"/)[1]);
+  assert.equal(hidden.length, 3);
+  for (const id of hidden) assert.match(nodes[id].textContent, HANGUL);
   label("en");
   assert.equal(nodes["nav-sessions"].getAttribute("title"), "Bot Sessions (1)");
   assert.ok(Object.values(nodes).every((n) => !HANGUL.test(n.getAttribute("aria-label") ?? "")));
@@ -933,4 +936,241 @@ test("the editor of a bot shows a starter text in the language of the page", asy
     assert.equal(botEditor.draft.description, half);
     assert.equal(botEditor.saved.description, half, "nothing counts as changed");
   }
+});
+
+/* The declarations of one CSS rule, the last one that has this selector and this indent. */
+function cssRule(selector, indent = "") {
+  const css = asset("app.css");
+  const from = css.lastIndexOf(`\n${indent}${selector} {\n`);
+  assert.ok(from >= 0, `app.css has no rule ${selector}`);
+  return css.slice(from, css.indexOf(`\n${indent}}`, from));
+}
+
+test("above the chat only the text of a waiting card scrolls, never its answers", () => {
+  const document = { createElement: (tag) => new FakeNode(tag), createTextNode: (text) => Object.assign(new FakeNode("#text"), { text }), activeElement: null };
+  const world = {
+    document, state: { pendingConfirm: new Set(), pendingCancel: new Set() },
+    makeFold: (_key, head) => { const fold = new FakeNode("details"); fold.appendChild(head); return fold; }
+  };
+  const names = [...BASICS, "isChannelTask", "isTeamTask", "quotedBots", "unique", "confirmText", "confirmChoiceText", "appendTeamBrief", "buildConfirmCard"];
+  for (const lang of ["en", "ko"]) {
+    const { page, texts } = pageParts(names, world, lang);
+    const long = "A line of the request.\n".repeat(300);
+    for (const execution_options of [{}, { delegation: { kind: "item" } }]) {
+      const task = {
+        id: 5, bot_slug: "dalkak", prompt: long, execution_options, confirm_options: ["Proceed as requested", "Cancel task"],
+        confirm_card: { kind: "coding", title: "Fix it", folder: "/w/app", text: long }
+      };
+      const card = page.buildConfirmCard(task, true);
+      const [text] = card.all((n) => n.className === "confirm-card-text");
+      const [choices] = card.all((n) => n.className === "confirm-choices");
+      assert.ok(text.textContent.includes(long));
+      if (execution_options.delegation) assert.ok(text.textContent.includes(texts.teamConfirmBrief), "what the bot is told scrolls too");
+      assert.equal(choices.parentNode, card, "the answers are not in the part that scrolls");
+      assert.ok(card.children.indexOf(choices) > card.children.indexOf(text));
+      assert.equal(text.getAttribute("tabindex"), "0", "the keyboard can scroll it");
+      assert.ok(text.getAttribute("aria-label"));
+      assert.equal(page.buildConfirmCard(task, false).all((n) => n.className === "confirm-card-text")[0].getAttribute("tabindex"), null);
+    }
+  }
+  assert.match(cssRule(".inline-confirm-banner .confirm-card-text"), /max-height: clamp\([\s\S]*overflow-y: auto/);
+  assert.match(cssRule(".inline-confirm-banner .confirm-question"), /max-height: none/);
+  // The card gets its room first, and the conversation what is left.
+  for (const indent of ["", "  "]) {
+    assert.doesNotMatch(cssRule(".inline-confirm-banner", indent), /max-height/);
+    assert.match(cssRule(".thread-scroll", indent), /flex: 1 1 0;/);
+  }
+  // The options of the message box open by themselves for a coding task. That box scrolls first.
+  assert.match(cssRule(".inline-confirm-banner:not([hidden]) ~ .composer-dock"), /flex: 0 10 auto;[\s\S]*overflow-y: auto/);
+});
+
+test("only as many waiting cards stand above the chat as fit there, also after the window changed", () => {
+  const window = {};
+  const { page } = pageParts(["maxChatCards"], { window });
+  for (const [innerWidth, innerHeight, cards] of [[1280, 1080, 2], [1280, 860, 1], [768, 1100, 1], [390, 844, 1]]) {
+    Object.assign(window, { innerWidth, innerHeight });
+    assert.equal(page.maxChatCards(), cards, `${innerWidth}x${innerHeight}`);
+  }
+  assert.match(asset("app.js"), /if \(maxChatCards\(\) !== state\.lastMaxChatCards\) \{\n\s+state\.lastMaxChatCards = maxChatCards\(\);\n\s+if \(state\.activeView === "chat"\) renderThread\(false\);/);
+});
+
+test("a message from a channel does not stand under the name of the owner", () => {
+  const dom = Object.fromEntries(["roomStatusBar", "roomMentionChips", "threadScroll", "chatConfirmBanner", "threadHeaderMeta", "threadList"].map((n) => [n, new FakeNode("div")]));
+  for (const lang of ["en", "ko"]) {
+    const state = { tasksById: new Map(), lang };
+    ["queued", "running", "needs_confirm", "done", "failed", "cancelled"].forEach((name, i) => {
+      state.tasksById.set(i + 1, { id: i + 1, bot_slug: "ops", state: name, prompt: "rename it", execution_options: { origin: "channel" } });
+    });
+    state.tasksById.set(9, { id: 9, bot_slug: "ops", state: "done", prompt: "my own", execution_options: { origin: "owner_web_ui" } });
+    const { page, texts } = pageParts([...BASICS, "renderThread", "getSortedTasks", "isChannelTask", "isTeamRun"], {
+      state, dom, window: {}, getSelectedBotObj: () => ({ slug: "ops" }), getActiveSession: () => null, isTeamTask: () => false,
+      withTeamRuns: (turns) => turns, captureActionFocus: () => () => {}, withAvatar: (_slug, row) => row, findBot: () => null,
+      reconcileChildren: (box, items, _key, sig, build) => { box.textContent = ""; items.forEach((item) => { sig(item); box.appendChild(build(item)); }); }
+    }, lang);
+    page.renderThread(false);
+    const names = dom.threadList.children.map((turn) => turn.all((n) => n.className === "msg-author")[0].textContent);
+    assert.deepEqual(names, [...Array(6).fill(texts.channelAuthor), texts.youLabel]);
+    assert.match(texts.channelAuthor, /Slack.*Discord/);
+    assert.notEqual(texts.channelAuthor, texts.youLabel);
+  }
+});
+
+const GONE = ["setBots", "dropTask", "isTaskGone"];
+
+test("the tasks of a bot that was removed elsewhere leave the page with it", () => {
+  const state = {
+    bots: [{ slug: "jeo" }, { slug: "dalkak" }], tasksById: new Map(), taskEventsById: new Map([[44, []]]),
+    selectedBot: "jeo", selectedTaskId: 44, replyParentId: 44, thinkingLevels: [], profiles: [], goneBots: new Set()
+  };
+  let closed = 0;
+  let asked = 0;
+  const { page } = pageParts([...BASICS, ...GONE, "applySnapshot", "upsertTask"], {
+    state, closeInspector: () => { closed += 1; }, connectSse: () => { asked += 1; }
+  });
+  const add = (id, bot_slug) => state.tasksById.set(id, { id, bot_slug, state: "needs_confirm" });
+  add(43, "jeo");
+  add(44, "dalkak");
+  // The server still lists this task, although it no longer knows its bot.
+  add(45, "old");
+  page.applySnapshot({ bots: [{ slug: "jeo" }, { slug: "dalkak" }, { slug: "tok" }] }, false);
+  assert.deepEqual([...state.tasksById.keys()], [43, 44, 45]);
+  page.applySnapshot({ counts: {} }, false);
+  assert.equal(state.tasksById.size, 3, "without a list of bots nothing is known about them");
+  page.applySnapshot({ bots: [{ slug: "jeo" }, { slug: "tok" }], counts: {} }, false);
+  assert.deepEqual([...state.tasksById.keys()], [43, 45]);
+  assert.equal(state.taskEventsById.size, 0);
+  assert.deepEqual([state.selectedTaskId, state.replyParentId, closed], [null, null, 1], "nothing on the page points to it");
+  // The file of a bot could not be read for a moment. The page asks for everything once more.
+  assert.equal(asked, 0);
+  page.applySnapshot({ bots: [{ slug: "tok" }] }, false);
+  page.applySnapshot({ bots: [{ slug: "jeo" }, { slug: "tok" }] }, false);
+  page.applySnapshot({ bots: [{ slug: "jeo" }, { slug: "tok" }] }, false);
+  assert.equal(asked, 1);
+  // Every answer with a list of bots goes the same way.
+  assert.doesNotMatch(asset("app.js"), /state\.bots = (res\.data|payload)\.bots/);
+});
+
+test("a task that the server does not have leaves the page", async () => {
+  for (const [lang, sentence] of [["en", /does not exist any more/], ["ko", /더 이상 없습니다/]]) {
+    let answer;
+    const toasts = [];
+    const state = { tasksById: new Map(), taskEventsById: new Map(), pendingConfirm: new Set(), pendingCancel: new Set(), selectedTaskId: null, replyParentId: null, taskDetailFetchSeq: 0 };
+    const { page } = pageParts([...BASICS, ...GONE, "confirmTask", "cancelTask", "selectTask", "extractErrMsg"], {
+      state, apiFetch: async () => answer, showToast: (text) => toasts.push(text)
+    }, lang);
+    for (const run of [() => page.confirmTask(44, 0), () => page.cancelTask(44), () => page.selectTask(44)]) {
+      for (const [status, error, stays] of [[404, "task not found: 44", false], [404, "task_not_found", false], [404, "Tunnel not found", true], [409, "task #44 is not waiting", true], [500, "task not found: 44", true]]) {
+        state.tasksById.set(44, { id: 44 });
+        answer = { ok: false, status, data: { error } };
+        await run();
+        assert.equal(state.tasksById.has(44), stays, `${status} ${error}`);
+        if (!stays) assert.match(toasts.at(-1), sentence);
+      }
+    }
+  }
+});
+
+test("a page under an address that is no longer the saved one says so", () => {
+  for (const [lang, sentence] of [["en", /^The address of this page is not the one saved in JeoBts\./], ["ko", /^이 페이지의 주소가 JeoBts에 저장된 주소와 다릅니다\./]]) {
+    const { page } = pageParts([...BASICS, "isTaskGone", "extractErrMsg"], {}, lang);
+    assert.match(page.extractErrMsg({ error: "invalid_host" }, 403), sentence);
+  }
+});
+
+test("the initials of a bot are whole characters", () => {
+  const { page } = pageParts(["safeStr", "botMonogram"], {});
+  for (const [name, initials] of [
+    ["코더 🛠", "코더"], ["🤖 Helper", "HE"], ["🤖 my helper", "MH"], ["👩‍💻", "👩"], ["코더".normalize("NFD"), "코더"],
+    ["Jeo", "JE"], ["my-bot_2", "MB"], ["x", "X"], ["", "JB"], ["C++ tutor", "CT"]
+  ]) {
+    assert.equal(page.botMonogram(name), initials, name);
+    assert.ok(page.botMonogram({ name }).isWellFormed());
+  }
+});
+
+test("the name of the bot in the top bar is never shown empty", () => {
+  const flags = (node) => Object.assign(node, { classList: { toggle: (name, on) => node.setAttribute(name, on), add() {}, remove() {} } });
+  const nodes = {};
+  const dom = new Proxy(nodes, { get: (all, name) => (all[name] ??= flags(new FakeNode("div"))) });
+  dom.topbarBotPill.hidden = true;
+  const state = { activeView: "team", counts: { needs_confirm: 0 }, dirty: {} };
+  const VIEWS = ["sessions", "channels", "chat", "tasks", "jev", "skills", "ontology", "cua", "team"];
+  // The first bots were just added on the Team page.
+  const { page } = pageParts([...BASICS, "setActiveView", "renderTopbar", "viewTitleKey"], {
+    state, dom, VIEWS, window: { innerWidth: 1280 }, getSelectedBotObj: () => ({ slug: "jeo" }), teamQuestions: () => 0
+  });
+  page.setActiveView("tasks");
+  assert.deepEqual([dom.topbarBotPill.hidden, dom.topbarBotPill.textContent], [false, "@jeo"]);
+  page.setActiveView("team");
+  assert.equal(dom.topbarBotPill.hidden, true);
+
+  // On a narrow phone the name makes room for the number of waiting cards.
+  assert.equal(dom.topbarBotPill.getAttribute("is-beside-waiting"), "false");
+  state.counts.needs_confirm = 2;
+  page.renderTopbar();
+  assert.equal(dom.topbarBotPill.getAttribute("is-beside-waiting"), "true");
+  assert.match(cssRule(".topbar-bot-pill.is-beside-waiting", "  "), /display: none/);
+  assert.match(cssRule(".topbar-right"), /flex-shrink: 0/);
+});
+
+test("the two fields for the AI of a new bot stay inside the form", () => {
+  assert.match(cssRule(".sidebar-create-row"), /grid-template-columns: minmax\(0, 1fr\) minmax\(0, 1fr\);/);
+  assert.match(cssRule(".sidebar-create-row", "  "), /grid-template-columns: minmax\(0, 1fr\);/);
+});
+
+test("the history of a task is told in the language of the page", () => {
+  const task = {
+    id: 8, bot_slug: "jeo", title: "Plan: Compare two laptops", execution_options: { delegation: { kind: "plan" } },
+    confirm_question: "Confirm coding execution for @jeo", confirm_card: { kind: "run", title: "Compare" }
+  };
+  const lines = [
+    ["queued", "Task queued: Plan: Compare two lap..."], ["started", "Task claimed for execution"], ["needs_confirm", task.confirm_question],
+    ["stage", "Assembling prompt and recall memory for @jeo"], ["stage", "calling codex-cli (gpt-5.4)"], ["stage", "Finalizing response and recording audit trail"],
+    ["confirmed", "Confirmed option 0: Proceed as requested"], ["cancelled", "Cancelled via confirmation option 2: Cancel task"], ["completed", "Task completed"],
+    ["confirmed", "Confirmed with answer 1: Proceed as requested"], ["cancelled", "Cancelled with answer 3: Cancel task"],
+    ["route_selected", "Selected codex-cli/gpt-5.4 (gpt-5.4)"], ["fallback", "Fallback hop 1: codex-cli/gpt-5.4 -> codex-cli/gpt-5.4 (AI)"]
+  ];
+  const source = asset("app.js");
+  const from = source.indexOf("  const EVENT_TEXTS = [");
+  const EVENT_TEXTS = vm.runInNewContext(`${source.slice(from, source.indexOf("\n  ];", from) + 5)}\nEVENT_TEXTS`);
+  const names = [...BASICS, "eventText", "taskTitle", "knownText", "isTeamTask", "isChannelTask", "confirmText", "confirmChoiceText"];
+  const load = (lang) => pageParts(names, { EVENT_TEXTS }, lang);
+  const ko = load("ko");
+  const en = load("en");
+  for (const [kind, message] of lines) {
+    const text = ko.page.eventText(task, { event_kind: kind, message });
+    assert.match(text.replace(/Compare.*|@jeo|codex-cli|gpt-5\.4|AI/g, ""), /^[^A-Za-z]+$/, text);
+    assert.match(text, HANGUL);
+    assert.doesNotMatch(en.page.eventText(task, { event_kind: kind, message }), HANGUL);
+    assert.match(ko.page.knownText("taskStep_", kind), HANGUL);
+    assert.equal(en.page.knownText("taskStep_", kind), kind.replace("_", " "));
+  }
+  assert.ok(ko.page.eventText(task, { message: lines[6][1] }).includes(ko.texts.confirmOptProceed));
+  assert.equal(ko.page.eventText(task, { message: "disk full" }), "disk full", "an unknown text stays as it is");
+  assert.equal(ko.page.knownText("taskStep_", "new_kind"), "new_kind");
+  assert.equal(ko.page.taskTitle(task), "계획: Compare two laptops");
+  assert.equal(ko.page.taskTitle({ title: "Plan: a trip" }), "Plan: a trip", "the owner's own words stay whole");
+});
+
+test("the sessions page has no English words left in Korean, and no count that nobody knows", () => {
+  const dom = Object.fromEntries(["sessionsKpiBar", "sessionsFilterBar", "sessionsGrid"].map((n) => [n, new FakeNode("div")]));
+  const session = { id: 1, kind: "room", status: "active", title: "회의", bot_slug: "nubi", task_count: 7, room: { name: "회의실" } };
+  const state = {
+    channels: [{}], bots: [], rooms: [], sessions: [session], sessionFilter: "all", archivedSessions: [], dirty: {},
+    thinkingLevels: [], sessionDrafts: {}
+  };
+  const { page } = pageParts([...BASICS, "renderSessionsView", "buildSessionCard", "knownText", "kindLabel", "makeStatCard"], {
+    state, dom, SESSION_FILTERS: ["all", "archived"], DEFAULT_THINKING: [], captureActionFocus: () => () => {}, isCardHeld: () => false,
+    formatTimestamp: () => "", roomCallExample: () => "@nubi"
+  }, "ko");
+  const archived = () => dom.sessionsFilterBar.action("session-filter:archived").all((n) => n.className === "filter-tab-count").map((n) => n.textContent);
+  page.renderSessionsView();
+  const shown = dom.sessionsGrid.all((n) => n.children.length === 0).flatMap((n) => [n.textContent, n.placeholder ?? ""]).join("|");
+  assert.match(shown, /활성.*룸: 회의실.*작업 7개.*모드.*기본값/s);
+  assert.doesNotMatch(shown.replaceAll("@nubi", ""), /[A-Za-z]/);
+  assert.ok(dom.sessionsKpiBar.textContent.includes("채널 1개"));
+  assert.deepEqual(archived(), []);
+  state.archivedSessionsLoaded = true;
+  page.renderSessionsView();
+  assert.deepEqual(archived(), ["0"]);
 });
