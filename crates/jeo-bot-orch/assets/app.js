@@ -4653,7 +4653,7 @@
       meta.appendChild(el("span", "meta-pill", truncate(rt, 28)));
       if (b.effective_thinking) meta.appendChild(el("span", "meta-pill is-thinking", safeStr(b.effective_thinking)));
       card.appendChild(meta);
-      if (b.description) card.appendChild(el("div", "confirm-context", truncate(localHalf(b.description), 100)));
+      if (b.description) card.appendChild(el("div", "confirm-context", truncate(botDescription(b), 100)));
 
       const acts = el("div", "session-actions-group");
       const pBtn = el("button", "btn btn-ghost btn-xs", b.paused ? t("botResume") : t("botPause"));
@@ -9489,6 +9489,11 @@
     return (state.lang === "ko" ? full.slice(at) : full.slice(0, at)).trim() || full;
   }
 
+  /* Words of the owner may mix both languages, so only a starter text is cut. */
+  function botDescription(bot) {
+    return bot.is_starter_text ? localHalf(bot.description) : safeStr(bot.description);
+  }
+
   /* What a member can do right now: [tone, text]. */
   function memberStatus(worker, seen) {
     if (!worker.enabled) return ["off", t("teamStOff")];
@@ -10932,7 +10937,7 @@
     botEditor.saved = {
       name: safeStr(d.bot.name),
       // Changing it replaces both languages of a starter text.
-      description: localHalf(d.bot.description),
+      description: botDescription(d.bot),
       avatar: d.bot.avatar || null,
       soul: safeStr(d.soul),
       mode: safeStr(d.bot.execution_mode) || "auto",

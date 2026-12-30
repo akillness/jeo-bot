@@ -5450,6 +5450,9 @@ fn build_bot_summary(
         "name": bot.name,
         "avatar": bot.avatar,
         "description": bot.description,
+        // It holds English and Korean, and the page shows one half. Other texts stay whole.
+        "is_starter_text": jeo_bot_types::team_template(&bot.slug)
+            .is_some_and(|starter| starter.description == bot.description),
         "access_mode": bot.access_mode.as_str(),
         "provider": bot.provider,
         "model": bot.model,

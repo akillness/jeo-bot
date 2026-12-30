@@ -838,15 +838,16 @@ test("trying a request says which bot would fit but is resting", () => {
 
 test("removing the host of the team says what goes with it", () => {
   const dom = { fleetBotsGrid: new FakeNode("div") };
-  const state = { bots: [{ slug: "jeo" }, { slug: "nubi" }], pendingConfirmKey: "", dirty: {} };
+  const state = { bots: [{ slug: "jeo" }, { slug: "nubi", description: "Slack 채널 요약 봇" }], pendingConfirmKey: "", dirty: {} };
   const teamUi = { live: { enabled: true, host_slug: "jeo" } };
-  const { page, texts } = pageParts([...BASICS, "renderFleetBots", "truncate"], {
+  const { page, texts } = pageParts([...BASICS, "renderFleetBots", "truncate", "localHalf", "botDescription"], {
     dom, state, teamUi, isCardHeld: () => false, captureActionFocus: () => () => {}
   });
   const warned = () => dom.fleetBotsGrid.textContent.includes(texts.botRemoveHost);
   const button = (slug) => dom.fleetBotsGrid.action(`bot-remove:${slug}`);
   page.renderFleetBots();
   assert.equal(warned(), false);
+  assert.ok(dom.fleetBotsGrid.textContent.includes("Slack 채널 요약 봇"), "the owner's own words stay whole");
   button("nubi").click();
   assert.equal(warned(), false, "any other bot goes alone");
   button("jeo").click();
@@ -859,10 +860,15 @@ test("removing the host of the team says what goes with it", () => {
 });
 
 test("the editor of a bot shows a starter text in the language of the page", async () => {
-  const bot = { name: "Nubi", description: "Researches things. 자료를 찾습니다." };
-  for (const [lang, half] of [["en", "Researches things."], ["ko", "자료를 찾습니다."]]) {
+  const starter = { name: "Nubi", description: "Researches things. 자료를 찾습니다.", is_starter_text: true };
+  const own = { name: "Mina", description: "Slack 채널 요약 봇", is_starter_text: false };
+  for (const [lang, bot, half] of [
+    ["en", starter, "Researches things."], ["ko", starter, "자료를 찾습니다."],
+    // What the owner wrote stays whole, or saving a small change would drop the rest.
+    ["en", own, own.description], ["ko", own, own.description]
+  ]) {
     const botEditor = { seq: 0 };
-    const { page } = pageParts([...BASICS, "localHalf", "openBotEditor", "cloneJson"], {
+    const { page } = pageParts([...BASICS, "localHalf", "botDescription", "openBotEditor", "cloneJson"], {
       state: { lang }, botEditor, botEditorDialog: () => ({ open: true }), byId: () => new FakeNode("div"),
       apiFetch: async () => ({ ok: true, data: { bot } })
     }, lang);

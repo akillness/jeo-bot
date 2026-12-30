@@ -161,6 +161,30 @@ fn a_new_home_shows_a_switched_off_team_and_the_starter_bots() {
     assert!(names.contains(&&json!("메모")) && names.contains(&&json!("Tok")));
 }
 
+/// The page shows one language of a starter text. The owner's own words must stay whole, also
+/// when they mix both.
+#[test]
+fn only_an_unchanged_starter_text_counts_as_one() {
+    let server = Server::start("starter-text");
+    let (status, _) = server.post("/api/ui/team/templates", &json!({ "ids": ["tok"] }));
+    assert_eq!(status, 200);
+    let is_starter = |slug: &str| {
+        let (_, state) = server.get("/api/ui/state");
+        let bots = state["bots"].as_array().unwrap();
+        let listed = bots.iter().find(|b| b["slug"] == slug).unwrap();
+        let (_, editor) = server.get(&format!("/api/ui/bots/{slug}"));
+        assert_eq!(listed["is_starter_text"], editor["bot"]["is_starter_text"]);
+        listed["is_starter_text"].clone()
+    };
+    assert_eq!(is_starter("tok"), true);
+    assert_eq!(is_starter("sec"), false);
+    let own = json!({ "description": "Slack 채널 요약 봇" });
+    let (status, got) = server.post("/api/ui/bots/tok/config", &own);
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["bot"]["is_starter_text"], false);
+    assert_eq!(is_starter("tok"), false);
+}
+
 #[test]
 fn a_new_page_opens_with_the_bot_that_leads_the_team() {
     let (server, _) = Server::with_demo("team-first-bot");
