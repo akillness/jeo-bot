@@ -1203,9 +1203,10 @@ fn run_state(run: &ScheduleRun) -> String {
     format!("{} UTC, {state}{sent}", at.replace('T', " "))
 }
 
-/// The answer of a run, or why there is none.
+/// The answer of a run, or why there is none. A bot with nothing to report sends a code word.
 fn run_text(run: &ScheduleRun) -> String {
     let text = run.error.as_ref().or(run.output.as_ref());
+    let text = text.filter(|_| run.status != "quiet");
     tui::render::written_text(text.map_or("", String::as_str).trim())
 }
 
@@ -1338,7 +1339,8 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                         let start: String = line.chars().take(100).collect();
                         let more = if start.len() < line.len() { "…" } else { "" };
                         cut |= !more.is_empty();
-                        println!("  | {start}{more}");
+                        let line = format!("{start}{more}");
+                        println!("{}", tui::render::question_text("  | ", &line));
                     }
                     if cut {
                         println!("  All of it: jbs schedule show {}", r.id);
@@ -1369,7 +1371,10 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                 println!("\nNo run yet.");
             }
             for run in &runs {
-                println!("\n{}:\n{}", run_state(run), run_text(run));
+                match run_text(run).as_str() {
+                    "" => println!("\n{}", run_state(run)),
+                    text => println!("\n{}:\n{text}", run_state(run)),
+                }
             }
             Ok(())
         }

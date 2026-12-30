@@ -48,8 +48,12 @@ fn the_answers_of_a_schedule_can_be_read() {
 
     // A second run: the newest comes first, the older one only when asked for.
     std::thread::sleep(std::time::Duration::from_millis(1100));
-    let quiet = "secretary=[SILENT]";
+    let quiet = "secretary=NO_REPLY";
     jbs.ok(&["schedule", "tick", "--dry-run", "--mock-reply", quiet]);
+    for shown in [jbs.ok(&["schedule", "list"]), jbs.ok(&show)] {
+        assert!(shown.contains("done, nothing to report"), "{shown}");
+        assert!(!shown.contains("NO_REPLY"), "{shown}");
+    }
     let json = [&show[..], &["--json"]].concat();
     assert_eq!(jbs.json(&json)["runs"].as_array().unwrap().len(), 1);
     let both = jbs.json(&[&json[..], &["--limit", "5"]].concat());
