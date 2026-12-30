@@ -1676,6 +1676,12 @@ impl BotOrchestrator {
         } else {
             trimmed_prompt
         };
+        if std::fs::symlink_metadata(&opts.workspace).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(BotsError::InvalidArg(format!(
+                "workspace path must not be a symlink: {}",
+                opts.workspace.display()
+            )));
+        }
         let forbidden = self.home.forbidden_roots();
         let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
         let canonical_ws = validate_coding_workspace_path(&opts.workspace, &forbidden_refs)
@@ -1987,6 +1993,12 @@ impl BotOrchestrator {
                     resume_session_id: opts.resume_session_id.clone(),
                     resume_rules_preamble: opts.resume_rules_preamble.clone(),
                     resume_recalled_context: opts.resume_recalled_context.clone(),
+                    bot_slug: bot
+                        .as_ref()
+                        .map(|b| b.slug.clone())
+                        .or_else(|| opts.bot_slug.clone()),
+                    space_slug: None,
+                    jeo_bot_home: Some(self.home.root.clone()),
                 };
                 match mgr.execute_coding(*cand_agent, &req) {
                     Ok(out) => {

@@ -61,11 +61,44 @@ fn sandbox_mode_rank(mode: SandboxMode) -> u8 {
     }
 }
 
-/// M-6: Fail-closed Space sandbox resolver shared across all spawn paths.
+fn egress_policy_rank(policy: SandboxEgressPolicy) -> u8 {
+    match policy {
+        SandboxEgressPolicy::Allow => 0,
+        SandboxEgressPolicy::LoopbackOnly => 1,
+        SandboxEgressPolicy::Deny => 2,
+    }
+}
+
+/// L-7: Returns the stricter of two `SandboxEgressPolicy` values (`Deny > LoopbackOnly > Allow`).
+pub fn stricter_egress(a: SandboxEgressPolicy, b: SandboxEgressPolicy) -> SandboxEgressPolicy {
+    if egress_policy_rank(a) >= egress_policy_rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
+fn stricter_mode(a: Option<SandboxMode>, b: Option<SandboxMode>) -> Option<SandboxMode> {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            if sandbox_mode_rank(x) >= sandbox_mode_rank(y) {
+                Some(x)
+            } else {
+                Some(y)
+            }
+        }
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+/// M-6 + L-7: Fail-closed Space sandbox resolver shared across all spawn paths.
 /// - Checks explicit `space_slug` or `JEO_BOT_SPACE`: validates slug, opens DB (propagates errors),
 ///   fails closed if the space does not exist, and preserves `Enforce` even on archived spaces.
-/// - Otherwise checks explicit `bot_slug` or `JEO_BOT_TURN_SLUG` against ALL spaces (including
-///   archived ones so archiving an `enforce` space never downgrades!) and picks the strictest mode.
+/// - ALSO checks explicit `bot_slug` or `JEO_BOT_TURN_SLUG` against ALL spaces (including
+///   archived ones!) and returns the STRICTER mode (`Enforce > Auto > Advisory > Off`) so a weaker
+///   `--space weak` (`off`) can NEVER downgrade an `enforce` bot space (`L-7`).
 pub fn resolve_sandbox_mode_for_home(
     home_root: &Path,
     bot_slug: Option<&str>,
@@ -81,6 +114,17 @@ pub fn resolve_sandbox_mode_for_home(
         .map(str::to_string)
         .or(env_space);
 
+    let env_bot = std::env::var("JEO_BOT_TURN_SLUG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let eff_bot = bot_slug
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(env_bot);
+
+    let mut explicit_space_mode: Option<SandboxMode> = None;
     if let Some(sp_raw) = eff_space {
         let sp_lower = sp_raw.to_ascii_lowercase();
         validate_bot_slug(&sp_lower)
@@ -98,47 +142,79 @@ pub fn resolve_sandbox_mode_for_home(
                 SandboxError::InvalidConfig(format!("failed to query space '{sp_lower}': {e}"))
             })?
             .ok_or_else(|| SandboxError::InvalidConfig(format!("unknown space '{sp_lower}'")))?;
-        return Ok(Some(rec.sandbox_mode));
+        explicit_space_mode = Some(rec.sandbox_mode);
     }
 
-    let env_bot = std::env::var("JEO_BOT_TURN_SLUG")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let eff_bot = bot_slug
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or(env_bot);
+    let mut bot_space_mode: Option<SandboxMode> = None;
+    if let Some(bot_raw) = eff_bot {
+        if home_root.join("state.db").exists() {
+            let bot_lower = bot_raw.to_ascii_lowercase();
+            let db = BotHome::new(home_root.to_path_buf())
+                .open_db()
+                .map_err(|e| {
+                    SandboxError::InvalidConfig(format!(
+                        "failed to open state DB for bot '{bot_lower}': {e}"
+                    ))
+                })?;
+            // Include archived spaces so archiving an `enforce` space NEVER downgrades its bot!
+            let spaces = db.list_spaces(true).map_err(|e| {
+                SandboxError::InvalidConfig(format!(
+                    "failed to list spaces for bot '{bot_lower}': {e}"
+                ))
+            })?;
+            bot_space_mode = spaces
+                .into_iter()
+                .filter(|s| {
+                    s.default_bot
+                        .as_deref()
+                        .is_some_and(|b| b.eq_ignore_ascii_case(&bot_lower))
+                })
+                .map(|s| s.sandbox_mode)
+                .max_by_key(|m| sandbox_mode_rank(*m));
+        }
+    }
 
-    let Some(bot_raw) = eff_bot else {
-        return Ok(None);
-    };
+    Ok(stricter_mode(explicit_space_mode, bot_space_mode))
+}
+
+/// M-5 + L-7: Resolves sandbox mode across explicit `space_slug`, `bot_slug`, AND any space
+/// (including archived) whose workspace owns any path in `paths`, keeping the strictest mode.
+pub fn resolve_sandbox_mode_for_workspace(
+    home_root: &Path,
+    paths: &[&Path],
+    bot_slug: Option<&str>,
+    space_slug: Option<&str>,
+) -> Result<Option<SandboxMode>, SandboxError> {
+    let mut best = resolve_sandbox_mode_for_home(home_root, bot_slug, space_slug)?;
     if !home_root.join("state.db").exists() {
-        return Ok(None);
+        return Ok(best);
     }
-    let bot_lower = bot_raw.to_ascii_lowercase();
     let db = BotHome::new(home_root.to_path_buf())
         .open_db()
-        .map_err(|e| {
-            SandboxError::InvalidConfig(format!(
-                "failed to open state DB for bot '{bot_lower}': {e}"
-            ))
-        })?;
-    // Include archived spaces so archiving an `enforce` space NEVER downgrades its bot!
-    let spaces = db.list_spaces(true).map_err(|e| {
-        SandboxError::InvalidConfig(format!("failed to list spaces for bot '{bot_lower}': {e}"))
-    })?;
-    let strictest = spaces
-        .into_iter()
-        .filter(|s| {
-            s.default_bot
-                .as_deref()
-                .is_some_and(|b| b.eq_ignore_ascii_case(&bot_lower))
-        })
-        .map(|s| s.sandbox_mode)
-        .max_by_key(|m| sandbox_mode_rank(*m));
-    Ok(strictest)
+        .map_err(|e| SandboxError::InvalidConfig(format!("failed to open state DB: {e}")))?;
+    let spaces = db
+        .list_spaces(true)
+        .map_err(|e| SandboxError::InvalidConfig(format!("failed to list spaces: {e}")))?;
+    let canon_paths: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| resolve_canonical_for_sandbox(p))
+        .collect();
+    for sp in spaces {
+        let sp_ws = resolve_canonical_for_sandbox(Path::new(&sp.workspace_path));
+        let owns_path = canon_paths
+            .iter()
+            .any(|cp| cp == &sp_ws || cp.starts_with(&sp_ws));
+        let default_enforce = best.is_none()
+            && bot_slug.is_none()
+            && space_slug.is_none()
+            && sp.slug == "default"
+            && sp.sandbox_mode == SandboxMode::Enforce;
+        if owns_path || default_enforce {
+            best = stricter_mode(best, Some(sp.sandbox_mode));
+        }
+    }
+    Ok(best)
 }
 
 /// M-5: Resolves effective `(mode, egress)` with a caller-specified default egress policy
@@ -225,21 +301,10 @@ pub fn prepare_sandboxed_command(
     let temp_dir = create_per_run_sandbox_temp_dir()?;
     let temp_guard = SandboxTempDirGuard(Some(temp_dir.clone()));
 
-    let mut extra_dirs = extra_write_allow.to_vec();
-    let mut extra_literals = extra_write_literal_files.to_vec();
-    // H-1 + M8 + L-2: Allow strictly validated linked git worktree metadata + packed-refs/gc files.
-    let git_grants =
+    // M-1: Keep pre-validated canonical linked git worktree paths separate so renderers
+    // emit them verbatim without re-canonicalizing (`refs` TOCTOU eliminated!).
+    let validated_git_paths =
         detect_git_linked_worktree_grants(workspace, jeo_bot_home, user_home.as_deref());
-    for git_p in git_grants.dirs {
-        if !extra_dirs.contains(&git_p) {
-            extra_dirs.push(git_p);
-        }
-    }
-    for lit_p in git_grants.literal_files {
-        if !extra_literals.contains(&lit_p) {
-            extra_literals.push(lit_p);
-        }
-    }
 
     let spec = SandboxSpec {
         mode,
@@ -248,8 +313,9 @@ pub fn prepare_sandboxed_command(
         temp_dir: temp_dir.clone(),
         jeo_bot_home: jeo_bot_home.to_path_buf(),
         user_home,
-        extra_write_allow: extra_dirs,
-        extra_write_literal_files: extra_literals,
+        extra_write_allow: extra_write_allow.to_vec(),
+        extra_write_literal_files: extra_write_literal_files.to_vec(),
+        validated_git_paths,
     };
     let plan = plan_sandbox_execution(&spec, None)?;
 

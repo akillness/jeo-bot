@@ -246,6 +246,46 @@ pub fn derive_legacy_pass1_vault_key(raw: &str) -> Result<[u8; 32], VaultCryptoE
     Ok(sha256(format!("jeo-vault-key-v1:{trimmed}").as_bytes()))
 }
 
+pub type ExistingVaultKeyDerivation = ([u8; 32], Option<[u8; 32]>, Option<String>);
+
+/// M-4: Opens/manages an EXISTING vault with any non-empty `JEO_BOT_VAULT_KEY` so upgrading
+/// never locks out existing Pass-1 (`hunter2`, `aaaaaaaaaaaa`, repeated-byte hex) or Pass-2
+/// (`aaaaaaaaaaaa`) vaults. Returns `(primary_key, legacy_pass1_key, weak_key_warning)`.
+/// For NEW vault creation or key rotation, use strict `derive_vault_key_from_passphrase`.
+pub fn derive_existing_vault_key_from_passphrase(
+    raw: &str,
+) -> Result<ExistingVaultKeyDerivation, VaultCryptoError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(VaultCryptoError::InvalidInput(
+            "JEO_BOT_VAULT_KEY must not be empty".into(),
+        ));
+    }
+    let warning = derive_vault_key_from_passphrase(trimmed).err().map(|e| {
+        format!("legacy or weak vault key in use ({e}); consider rotating to a strong key")
+    });
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Some(bytes) = hex_decode(trimmed) {
+            if bytes.len() == 32 {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&bytes);
+                return Ok((key, None, warning));
+            }
+        }
+    }
+    let dk = pbkdf2_hmac_sha256(
+        trimmed.as_bytes(),
+        VAULT_PBKDF2_SALT,
+        VAULT_PBKDF2_ITERATIONS,
+        32,
+    );
+    let mut primary = [0u8; 32];
+    primary.copy_from_slice(&dk);
+    let legacy = sha256(format!("jeo-vault-key-v1:{trimmed}").as_bytes());
+    let legacy_opt = (legacy != primary).then_some(legacy);
+    Ok((primary, legacy_opt, warning))
+}
+
 /// Derives a 32-byte vault master key from `JEO_BOT_VAULT_KEY` (L3 + L-7):
 /// - Accepts exact 64-character hex string directly as 32 bytes (rejects all-identical bytes).
 /// - Otherwise requires >= 12 characters with >= 6 distinct characters and stretches via
@@ -397,6 +437,31 @@ mod tests {
                 "byte {idx} undetected"
             );
         }
+    }
+
+    #[test]
+    fn existing_weak_passphrase_and_hex_allowed_while_new_creation_rejects_m4() {
+        let rep_hex = "aa".repeat(32);
+        for weak in ["hunter2", "aaaaaaaaaaaa", rep_hex.as_str()] {
+            assert!(
+                derive_vault_key_from_passphrase(weak).is_err(),
+                "new vault creation must reject weak key '{weak}'"
+            );
+            let (primary, legacy, warning) = derive_existing_vault_key_from_passphrase(weak)
+                .expect("existing vault opener must accept legacy weak key");
+            assert!(warning.is_some(), "expected weak key warning for '{weak}'");
+            if weak.len() == 64 {
+                assert!(legacy.is_none());
+                assert_eq!(primary, [0xaau8; 32]);
+            } else {
+                assert!(legacy.is_some());
+                assert_eq!(
+                    legacy.unwrap(),
+                    derive_legacy_pass1_vault_key(weak).unwrap()
+                );
+            }
+        }
+        assert!(derive_existing_vault_key_from_passphrase("   ").is_err());
     }
 
     #[test]

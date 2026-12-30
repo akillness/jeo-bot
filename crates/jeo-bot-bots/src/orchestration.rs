@@ -1113,16 +1113,79 @@ impl BotOrchestrator {
             ));
         }
         let wt_path = Path::new(&req.worktree_path);
-        if !wt_path.is_dir() {
-            return Err(BotsError::InvalidArg(format!(
+        // H-1: Refuse symlinked workspace BEFORE canonicalizing, and check persisted canonical path drift.
+        let wt_meta = fs::symlink_metadata(wt_path).map_err(|_| {
+            BotsError::InvalidArg(format!(
                 "worktree path '{}' does not exist or is not a directory",
+                req.worktree_path
+            ))
+        })?;
+        if wt_meta.file_type().is_symlink() || !wt_meta.is_dir() {
+            return Err(BotsError::InvalidArg(format!(
+                "worktree path '{}' must be a regular non-symlink directory",
                 req.worktree_path
             )));
         }
         let canon_wt_path = fs::canonicalize(wt_path)
-            .unwrap_or_else(|_| wt_path.to_path_buf())
+            .map_err(|e| {
+                BotsError::InvalidArg(format!(
+                    "failed to canonicalize worktree path '{}': {e}",
+                    req.worktree_path
+                ))
+            })?
             .to_string_lossy()
             .to_string();
+        if let Some(ref wid) = req.worktree_id {
+            let db_chk = self.home.open_db()?;
+            if let Some(managed) = db_chk.get_managed_worktree(wid)? {
+                let expected = Path::new(&managed.worktree_path);
+                let exp_meta = fs::symlink_metadata(expected).map_err(|_| {
+                    BotsError::InvalidArg(format!(
+                        "managed worktree '{wid}' path '{}' is missing",
+                        managed.worktree_path
+                    ))
+                })?;
+                if exp_meta.file_type().is_symlink() {
+                    return Err(BotsError::InvalidArg(format!(
+                        "managed worktree '{wid}' path '{}' was replaced with a symlink",
+                        managed.worktree_path
+                    )));
+                }
+                let exp_canon = fs::canonicalize(expected)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| managed.worktree_path.clone());
+                if exp_canon != canon_wt_path {
+                    return Err(BotsError::InvalidArg(format!(
+                        "managed worktree '{wid}' canonical path drifted ('{canon_wt_path}' != '{exp_canon}')"
+                    )));
+                }
+            }
+        }
+        if let Some(ref sp_slug) = req.space_slug {
+            let db_chk = self.home.open_db()?;
+            if let Some(sp) = db_chk.get_space(&sp_slug.trim().to_ascii_lowercase())? {
+                let sp_p = Path::new(&sp.workspace_path);
+                if let Ok(sp_meta) = fs::symlink_metadata(sp_p) {
+                    if sp_meta.file_type().is_symlink() {
+                        return Err(BotsError::InvalidArg(format!(
+                            "space '{}' workspace '{}' was replaced with a symlink",
+                            sp.slug, sp.workspace_path
+                        )));
+                    }
+                    if let Ok(sp_canon) = fs::canonicalize(sp_p) {
+                        let sp_canon_s = sp_canon.to_string_lossy().to_string();
+                        let raw_matches = req.worktree_path.trim_end_matches('/')
+                            == sp.workspace_path.trim_end_matches('/');
+                        if raw_matches && sp_canon_s != canon_wt_path {
+                            return Err(BotsError::InvalidArg(format!(
+                                "space '{}' workspace canonical path drifted ('{canon_wt_path}' != '{sp_canon_s}')",
+                                sp.slug
+                            )));
+                        }
+                    }
+                }
+            }
+        }
 
         // M7: Refuse workspaces equal to or containing `$JEO_BOT_HOME`.
         jeo_bot_policy::validate_workspace_not_containing_home(

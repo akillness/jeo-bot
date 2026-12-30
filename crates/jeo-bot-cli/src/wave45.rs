@@ -532,8 +532,35 @@ pub(crate) fn handle_activity(orch: &BotOrchestrator, args: &[String]) -> Result
             }
             Ok(())
         }
+        "reset-latch" => {
+            validate_flags(rest, &["--json"], &["--ack", "--reason"])?;
+            let reason = flag_value(rest, "--ack")
+                .or_else(|| flag_value(rest, "--reason"))
+                .ok_or_else(|| "missing --ack '<reason>'".to_string())?;
+            let entry = orch
+                .activity_reset_latch("owner_cli", &reason)
+                .map_err(|e| e.to_string())?;
+            let chain = orch.activity_verify_chain().map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "entry": entry,
+                        "chain": chain,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!(
+                    "tamper latch reset at seq #{} (chain ok={}, entries={})",
+                    entry.seq, chain.ok, chain.entries_checked
+                );
+            }
+            Ok(())
+        }
         other => Err(format!(
-            "unknown activity subcommand '{other}' (expected: list, verify-chain)"
+            "unknown activity subcommand '{other}' (expected: list, verify-chain, reset-latch)"
         )),
     }
 }

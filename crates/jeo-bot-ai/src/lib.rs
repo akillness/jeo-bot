@@ -3441,7 +3441,7 @@ impl AiRouter {
             req.resume_session_id.as_deref(),
         );
         let claude_bin = self.effective_claude_bin();
-        let mut output = run_cli_bounded(
+        let mut output = run_cli_bounded_with_context(
             "claude-cli",
             &claude_bin,
             &first_args,
@@ -3449,6 +3449,9 @@ impl AiRouter {
             cwd,
             Some(stdin_prompt.as_bytes()),
             timeout_secs,
+            (!req.bot_slug.trim().is_empty()).then_some(req.bot_slug.as_str()),
+            None,
+            self.home.as_ref().map(|h| h.root.as_path()),
         )?;
 
         for _ in 0..4 {
@@ -3520,7 +3523,7 @@ impl AiRouter {
                 req.persistent_session,
                 req.resume_session_id.as_deref(),
             );
-            output = run_cli_bounded(
+            output = run_cli_bounded_with_context(
                 "claude-cli",
                 &claude_bin,
                 &retry_args,
@@ -3528,6 +3531,9 @@ impl AiRouter {
                 cwd,
                 Some(stdin_prompt.as_bytes()),
                 remaining,
+                (!req.bot_slug.trim().is_empty()).then_some(req.bot_slug.as_str()),
+                None,
+                self.home.as_ref().map(|h| h.root.as_path()),
             )?;
         }
         drop(prompt_file_guard);
@@ -5544,14 +5550,52 @@ pub(crate) fn run_cli_bounded(
     stdin_bytes: Option<&[u8]>,
     timeout_secs: u64,
 ) -> Result<CliOutput, AiError> {
+    run_cli_bounded_with_context(
+        provider,
+        bin,
+        args,
+        clean_env,
+        cwd,
+        stdin_bytes,
+        timeout_secs,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_cli_bounded_with_context(
+    provider: &'static str,
+    bin: &str,
+    args: &[String],
+    clean_env: &BTreeMap<String, String>,
+    cwd: Option<&Path>,
+    stdin_bytes: Option<&[u8]>,
+    timeout_secs: u64,
+    bot_slug: Option<&str>,
+    space_slug: Option<&str>,
+    home_override: Option<&Path>,
+) -> Result<CliOutput, AiError> {
     let effective_env = crate::cli_agents::env_with_bin_dir_in_path(bin, clean_env);
-    let jeo_home = effective_env
-        .get("JEO_BOT_HOME")
-        .filter(|s| !s.trim().is_empty())
-        .map(std::path::PathBuf::from)
+    let jeo_home = home_override
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            effective_env
+                .get("JEO_BOT_HOME")
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+        })
         .unwrap_or_else(jeo_bot_store::BotHome::resolve_default);
-    let bot_hint = effective_env.get("JEO_BOT_TURN_SLUG").map(String::as_str);
-    let space_sb = jeo_bot_store::resolve_sandbox_mode_for_home(&jeo_home, bot_hint, None)
+    let bot_hint = bot_slug
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| effective_env.get("JEO_BOT_TURN_SLUG").map(String::as_str));
+    let space_hint = space_slug
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| effective_env.get("JEO_BOT_SPACE").map(String::as_str));
+    let space_sb = jeo_bot_store::resolve_sandbox_mode_for_home(&jeo_home, bot_hint, space_hint)
         .map_err(|e| AiError::Cli {
             provider,
             message: e.to_string(),

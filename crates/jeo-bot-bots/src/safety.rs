@@ -384,7 +384,7 @@ impl BotOrchestrator {
             .filter(|s| !s.is_empty());
         let taint = self.find_effective_taint(session_id, bot_norm.as_deref())?;
         let is_tainted = force_tainted || taint.as_ref().is_some_and(|t| t.tainted);
-        if !is_tainted || (!force_tainted && !is_side_effectful_operation(action)) {
+        if !is_tainted || !is_side_effectful_operation(action) {
             return Ok(TaintedGateOutcome::Allow {
                 tainted: is_tainted,
                 approval_id: None,
@@ -583,6 +583,21 @@ impl BotOrchestrator {
     ) -> Result<SentinelApprovalRecord, BotsError> {
         let expires_at = approve.then(|| ttl_for_scope(scope));
         let db = self.home.open_db()?;
+        // L-4: Refuse `--scope space` when approval has no `space_slug`.
+        if approve && scope == ApprovalScope::Space {
+            if let Some(cur) = db.get_sentinel_approval(id.trim())? {
+                let has_space = cur
+                    .space_slug
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                if !has_space {
+                    return Err(BotsError::InvalidArg(
+                        "cannot approve with --scope space because this approval is not bound to a space; use --scope once, 15m, or session instead".into(),
+                    ));
+                }
+            }
+        }
         let updated = db
             .decide_sentinel_approval(
                 id.trim(),

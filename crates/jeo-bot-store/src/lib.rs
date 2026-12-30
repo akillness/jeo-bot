@@ -10,7 +10,8 @@ mod sandbox_exec;
 pub use sandbox_exec::{
     create_per_run_sandbox_temp_dir, prepare_sandboxed_command, resolve_effective_sandbox_config,
     resolve_effective_sandbox_config_with_default_egress, resolve_sandbox_mode_for_home,
-    PreparedSandboxCommand, SandboxTempDirGuard,
+    resolve_sandbox_mode_for_workspace, stricter_egress, PreparedSandboxCommand,
+    SandboxTempDirGuard,
 };
 mod wave45;
 pub use wave45::{

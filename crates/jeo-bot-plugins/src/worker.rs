@@ -323,6 +323,32 @@ pub fn invoke_trusted_worker_rpc(
     params: &Value,
     timeout: Duration,
 ) -> Result<WorkerRpcResponse, PluginError> {
+    let default_home = jeo_bot_store::BotHome::resolve_default();
+    invoke_trusted_worker_rpc_with_context(
+        pool,
+        &default_home,
+        plugin_root,
+        spec,
+        method,
+        params,
+        None,
+        None,
+        timeout,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn invoke_trusted_worker_rpc_with_context(
+    pool: &WorkerSlotPool,
+    jeo_home: &Path,
+    plugin_root: &Path,
+    spec: &PluginWorkerSpec,
+    method: &str,
+    params: &Value,
+    bot_slug: Option<&str>,
+    space_slug: Option<&str>,
+    timeout: Duration,
+) -> Result<WorkerRpcResponse, PluginError> {
     let _slot = pool.try_acquire()?;
     let budget = timeout.min(Duration::from_millis(PLUGIN_HOOK_TIMEOUT_MS));
     // M1: Start wall-clock deadline BEFORE spawning or writing stdin.
@@ -343,9 +369,13 @@ pub fn invoke_trusted_worker_rpc(
         std::path::PathBuf::from(&spec.command)
     };
 
-    let jeo_home = jeo_bot_store::BotHome::resolve_default();
-    let space_sb = jeo_bot_store::resolve_sandbox_mode_for_home(&jeo_home, None, None)
-        .map_err(|e| PluginError::Worker(e.to_string()))?;
+    let space_sb = jeo_bot_store::resolve_sandbox_mode_for_workspace(
+        jeo_home,
+        &[plugin_root],
+        bot_slug,
+        space_slug,
+    )
+    .map_err(|e| PluginError::Worker(e.to_string()))?;
     let (sb_mode, sb_egress) = jeo_bot_store::resolve_effective_sandbox_config(space_sb)
         .map_err(|e| PluginError::Worker(e.to_string()))?;
     let prog_s = cmd_path.to_string_lossy().to_string();
@@ -353,7 +383,7 @@ pub fn invoke_trusted_worker_rpc(
         sb_mode,
         sb_egress,
         plugin_root,
-        &jeo_home,
+        jeo_home,
         &[],
         &[],
         &prog_s,

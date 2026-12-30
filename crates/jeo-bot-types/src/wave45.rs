@@ -473,6 +473,8 @@ pub struct VaultStatusSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_key_mode_octal: Option<String>,
     pub key_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_warning: Option<String>,
     pub keychain_touched: bool,
     pub active_entries: usize,
     pub revoked_entries: usize,
@@ -484,6 +486,8 @@ pub struct CredentialCaptureReceipt {
     pub handle: String,
     pub entry: VaultEntryMetadata,
     pub secret_echoed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_warning: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

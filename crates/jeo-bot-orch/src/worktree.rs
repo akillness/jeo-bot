@@ -208,15 +208,34 @@ fn parse_worktree_porcelain(text: &str) -> Vec<PorcelainWorktree> {
 
 fn run_repo_hook_command(
     home: &BotHome,
+    repo_root: &Path,
     cwd: &Path,
     command: &str,
     bot_slug: Option<&str>,
+    space_slug: Option<&str>,
     timeout_secs: u64,
 ) -> WorktreeHookExecResult {
+    // H-1: Refuse symlinked worktree hook cwd before canonicalizing/executing.
+    if fs::symlink_metadata(cwd).is_ok_and(|m| m.file_type().is_symlink()) {
+        return WorktreeHookExecResult {
+            executed: false,
+            skipped_reason: Some("workspace_symlink_refused".to_string()),
+            command: Some(command.to_string()),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: format!("refusing symlinked worktree path '{}'", cwd.display()),
+            timed_out: false,
+        };
+    }
     let env = scrubbed_git_env();
-    // H3 + H4 + H5 + M6 + M7 + M8 + L7: Unified shared sandbox helper with inline `-p`,
-    // unique per-run temp dir, and resolved `home.root` (NEVER cwd/.jeo-bot-sandbox-home!).
-    let space_sb = match jeo_bot_store::resolve_sandbox_mode_for_home(&home.root, bot_slug, None) {
+    // H3 + H4 + H5 + M-5 + M6 + M7 + M8 + L7: Unified shared sandbox helper with inline `-p`,
+    // unique per-run temp dir, resolved `home.root`, and owning space resolution.
+    let space_sb = match jeo_bot_store::resolve_sandbox_mode_for_workspace(
+        &home.root,
+        &[repo_root, cwd],
+        bot_slug,
+        space_slug,
+    ) {
         Ok(m) => m,
         Err(e) => {
             return WorktreeHookExecResult {
@@ -443,6 +462,12 @@ pub fn worktree_create(
     let base_raw = req.base_branch.as_deref().unwrap_or("HEAD");
     let base_branch = validate_git_ref_name("base_branch", base_raw).map_err(|e| e.to_string())?;
 
+    if fs::symlink_metadata(&req.repo_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "repo_dir '{}' must not be a symlink",
+            req.repo_dir.display()
+        ));
+    }
     let repo_root = resolve_repo_root(&req.repo_dir)?;
     // M7: Reject repos equal to or containing `$JEO_BOT_HOME`
     jeo_bot_policy::validate_workspace_not_containing_home(&repo_root, &home.root)
@@ -581,9 +606,11 @@ pub fn worktree_create(
             Some(ref cfg) => match cfg.setup_command {
                 Some(ref cmd) if should_run_repo_hook(req.setup_mode) => run_repo_hook_command(
                     home,
+                    &repo_root,
                     &wt_path,
                     cmd,
                     req.bot_slug.as_deref(),
+                    None,
                     cfg.timeout_secs,
                 ),
                 Some(ref cmd) => {
@@ -744,6 +771,12 @@ pub fn worktree_remove(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("managed worktree '{selector}' not found"))?;
     let wt_path = PathBuf::from(&wt.worktree_path);
+    if fs::symlink_metadata(&wt_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "refusing to operate on symlinked worktree path '{}'",
+            wt.worktree_path
+        ));
+    }
     let canon_wt = fs::canonicalize(&wt_path)
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| wt.worktree_path.clone());
@@ -770,7 +803,15 @@ pub fn worktree_remove(
     let archive_hook = if run_archive_hook && wt_path.is_dir() {
         match load_repo_hook_config(&repo_root).map_err(|e| e.to_string())? {
             Some(cfg) => match cfg.archive_command {
-                Some(ref cmd) => run_repo_hook_command(home, &wt_path, cmd, None, cfg.timeout_secs),
+                Some(ref cmd) => run_repo_hook_command(
+                    home,
+                    &repo_root,
+                    &wt_path,
+                    cmd,
+                    wt.bot_slug.as_deref(),
+                    None,
+                    cfg.timeout_secs,
+                ),
                 None => WorktreeHookExecResult::skipped("no_archive_hook", None),
             },
             None => WorktreeHookExecResult::skipped("no_repo_hook_file", None),
@@ -1063,7 +1104,7 @@ mod tests {
         );
         let t0 = Instant::now();
         let test_home = BotHome::new(base.join("jeo-home"));
-        let res = run_repo_hook_command(&test_home, &base, &cmd, None, 1);
+        let res = run_repo_hook_command(&test_home, &base, &base, &cmd, None, None, 1);
         let elapsed = t0.elapsed();
         assert!(res.timed_out, "{res:?}");
         assert!(

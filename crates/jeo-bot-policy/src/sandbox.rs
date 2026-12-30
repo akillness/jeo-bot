@@ -69,6 +69,9 @@ pub struct SandboxSpec {
     pub user_home: Option<PathBuf>,
     pub extra_write_allow: Vec<PathBuf>,
     pub extra_write_literal_files: Vec<PathBuf>,
+    /// M-1: Pre-validated canonical linked git worktree paths resolved ONCE before profile rendering.
+    /// Neither `render_seatbelt_profile` nor `build_bwrap_args` ever re-canonicalizes these paths.
+    pub validated_git_paths: ValidatedGitWorktreePaths,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,13 +146,43 @@ pub fn resolve_canonical_for_sandbox(path: &Path) -> PathBuf {
     base
 }
 
-/// M7 + L-10: Refuses any workspace/worktree path equal to or containing `$JEO_BOT_HOME`
-/// OR equal to or containing `$HOME` (so renaming `~/.config` or `~/.docker` cannot bypass denies).
+/// H-1: Refuses any symlinked workspace directory BEFORE canonicalizing, returning its canonical path.
+pub fn validate_non_symlink_workspace_dir(path: &Path) -> Result<PathBuf, SandboxError> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(SandboxError::InvalidPath {
+                path: path.to_string_lossy().to_string(),
+                reason: "workspace path must not be a symlink".to_string(),
+            });
+        }
+        if !meta.is_dir() {
+            return Err(SandboxError::InvalidPath {
+                path: path.to_string_lossy().to_string(),
+                reason: "workspace path must be a directory".to_string(),
+            });
+        }
+        return fs::canonicalize(path).map_err(|e| SandboxError::InvalidPath {
+            path: path.to_string_lossy().to_string(),
+            reason: format!("failed to canonicalize workspace path: {e}"),
+        });
+    }
+    Ok(resolve_canonical_for_sandbox(path))
+}
+
+/// H-1 + M7 + L-10: Refuses any workspace/worktree path that is a symlink, equal to or containing
+/// `$JEO_BOT_HOME`, OR equal to or containing `$HOME` (so renaming `~/.config` or `~/.docker`
+/// cannot bypass denies).
 pub fn validate_workspace_paths(
     workspace: &Path,
     jeo_bot_home: &Path,
     user_home: Option<&Path>,
 ) -> Result<(), SandboxError> {
+    if fs::symlink_metadata(workspace).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(SandboxError::InvalidPath {
+            path: workspace.to_string_lossy().to_string(),
+            reason: "workspace path must not be a symlink".to_string(),
+        });
+    }
     let c_ws = resolve_canonical_for_sandbox(workspace);
     let c_home = resolve_canonical_for_sandbox(jeo_bot_home);
     if c_home.starts_with(&c_ws) {
@@ -185,12 +218,15 @@ pub fn validate_workspace_not_containing_home(
     validate_workspace_paths(workspace, jeo_bot_home, user_home.as_deref())
 }
 
-/// H-1 + L-2: Validated write grants for a genuine linked git worktree.
+/// H-1 + M-1 + L-1: Pre-validated canonical write grants for a genuine linked git worktree.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LinkedWorktreeWriteGrants {
+pub struct ValidatedGitWorktreePaths {
     pub dirs: Vec<PathBuf>,
     pub literal_files: Vec<PathBuf>,
 }
+
+/// Backward-compatible alias for `ValidatedGitWorktreePaths`.
+pub type LinkedWorktreeWriteGrants = ValidatedGitWorktreePaths;
 
 fn is_regular_non_symlink_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
@@ -228,35 +264,42 @@ fn is_unsafe_git_root(
     false
 }
 
-/// H-1 + L-2: Validates a genuine linked git worktree with bidirectional ownership checks:
-/// 1. `<workspace>/.git` is a regular file (NOT a symlink).
+/// H-1 + M-1 + L-1: Validates a genuine linked git worktree ONCE with bidirectional ownership checks:
+/// 1. `<workspace>` is NOT a symlink, and `<workspace>/.git` is a regular file (NOT a symlink).
 /// 2. Canonical `gitdir` has immediate parent named `"worktrees"` inside `<common>`.
 /// 3. `<common>/HEAD` is a regular file and `<common>/objects` is a non-symlink directory.
-/// 4. `<gitdir>/commondir` (regular non-symlink) resolves canonically to `<common>`.
-/// 5. `<gitdir>/gitdir` (regular non-symlink) resolves canonically to `<workspace>/.git`.
-/// 6. Neither `<gitdir>` nor `<common>` is `$HOME`, under `$HOME/Library`, equal to/ancestor of
+/// 4. Neither `<gitdir>` nor `<common>` resides inside `<workspace>` (a sandboxed worker owns `<workspace>`!).
+/// 5. `<gitdir>/commondir` (regular non-symlink) resolves canonically to `<common>`.
+/// 6. `<gitdir>/gitdir` (regular non-symlink) resolves canonically to `<workspace>/.git`.
+/// 7. Neither `<gitdir>` nor `<common>` is `$HOME`, under `$HOME/Library`, equal to/ancestor of
 ///    `$JEO_BOT_HOME`, inside `$JEO_BOT_HOME`, or a system root.
 ///
-/// Also grants targeted literal writes to `<common>/{packed-refs,packed-refs.lock,packed-refs.new,
-/// gc.pid,gc.log,gc.log.lock}` so `git gc`/`pack-refs` succeed under `Enforce` (`L-2`).
+/// Returned paths are strictly pre-canonicalized; profile renderers MUST emit them directly without
+/// calling `canonicalize` or `read_link` again (eliminating `refs` TOCTOU races).
 pub fn detect_git_linked_worktree_grants(
     workspace: &Path,
     jeo_bot_home: &Path,
     user_home: Option<&Path>,
-) -> LinkedWorktreeWriteGrants {
-    let dot_git = workspace.join(".git");
+) -> ValidatedGitWorktreePaths {
+    if !is_non_symlink_dir(workspace) {
+        return ValidatedGitWorktreePaths::default();
+    }
+    let Ok(canon_ws) = fs::canonicalize(workspace) else {
+        return ValidatedGitWorktreePaths::default();
+    };
+    let dot_git = canon_ws.join(".git");
     if !is_regular_non_symlink_file(&dot_git) {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     }
     let Ok(canon_dot_git) = fs::canonicalize(&dot_git) else {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     };
     let Ok(raw) = fs::read_to_string(&dot_git) else {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     };
     let gitdir_lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
     if gitdir_lines.len() != 1 {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     }
     let Some(gd_raw) = gitdir_lines[0]
         .trim()
@@ -264,35 +307,45 @@ pub fn detect_git_linked_worktree_grants(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     };
     let gd_path = if Path::new(gd_raw).is_absolute() {
         PathBuf::from(gd_raw)
     } else {
-        workspace.join(gd_raw)
+        canon_ws.join(gd_raw)
     };
     if !is_non_symlink_dir(&gd_path) {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     }
     let Ok(canon_gd) = fs::canonicalize(&gd_path) else {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     };
 
-    // Invariant 2: `<common>/worktrees/<name>`
+    // Invariant 2: `<common>/worktrees/<name>` (non-symlink parent & common dir)
     let Some(worktrees_parent) = canon_gd.parent() else {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     };
-    if worktrees_parent.file_name().and_then(|n| n.to_str()) != Some("worktrees") {
-        return LinkedWorktreeWriteGrants::default();
+    if !is_non_symlink_dir(worktrees_parent)
+        || worktrees_parent.file_name().and_then(|n| n.to_str()) != Some("worktrees")
+    {
+        return ValidatedGitWorktreePaths::default();
     }
     let Some(common_candidate) = worktrees_parent.parent() else {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     };
+    if !is_non_symlink_dir(common_candidate) {
+        return ValidatedGitWorktreePaths::default();
+    }
     let Ok(canon_common) = fs::canonicalize(common_candidate) else {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     };
 
-    // Invariant 6: refuse unsafe roots (`$HOME`, `$HOME/Library`, `$JEO_BOT_HOME`, `/`, `/tmp`, `/var`)
+    // Invariant 4 (M-1): Refuse any linked gitdir or commondir residing inside `<workspace>`.
+    if canon_common.starts_with(&canon_ws) || canon_gd.starts_with(&canon_ws) {
+        return ValidatedGitWorktreePaths::default();
+    }
+
+    // Invariant 7: refuse unsafe roots (`$HOME`, `$HOME/Library`, `$JEO_BOT_HOME`, `/`, `/tmp`, `/var`)
     let canon_jeo_home = resolve_canonical_for_sandbox(jeo_bot_home);
     let canon_user_home = user_home
         .filter(|p| !p.as_os_str().is_empty())
@@ -300,27 +353,27 @@ pub fn detect_git_linked_worktree_grants(
     if is_unsafe_git_root(&canon_gd, &canon_jeo_home, canon_user_home.as_deref())
         || is_unsafe_git_root(&canon_common, &canon_jeo_home, canon_user_home.as_deref())
     {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     }
 
     // Invariant 3: genuine git common dir has regular HEAD file and non-symlink objects dir
     if !is_regular_non_symlink_file(&canon_common.join("HEAD"))
         || !is_non_symlink_dir(&canon_common.join("objects"))
     {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     }
 
-    // Invariant 4: `<gitdir>/commondir` (regular non-symlink) resolves canonically to `<common>`
+    // Invariant 5: `<gitdir>/commondir` (regular non-symlink) resolves canonically to `<common>`
     let commondir_file = canon_gd.join("commondir");
     if !is_regular_non_symlink_file(&commondir_file) {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     }
     let Ok(cd_raw) = fs::read_to_string(&commondir_file) else {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     };
     let cd_t = cd_raw.trim();
     if cd_t.is_empty() {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     }
     let cd_path = if Path::new(cd_t).is_absolute() {
         PathBuf::from(cd_t)
@@ -328,23 +381,23 @@ pub fn detect_git_linked_worktree_grants(
         canon_gd.join(cd_t)
     };
     let Ok(resolved_cd) = fs::canonicalize(&cd_path) else {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     };
     if resolved_cd != canon_common {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     }
 
-    // Invariant 5: `<gitdir>/gitdir` (regular non-symlink) resolves canonically to `<workspace>/.git`
+    // Invariant 6: `<gitdir>/gitdir` (regular non-symlink) resolves canonically to `<workspace>/.git`
     let back_gitdir_file = canon_gd.join("gitdir");
     if !is_regular_non_symlink_file(&back_gitdir_file) {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     }
     let Ok(bg_raw) = fs::read_to_string(&back_gitdir_file) else {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     };
     let bg_t = bg_raw.trim();
     if bg_t.is_empty() {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     }
     let bg_path = if Path::new(bg_t).is_absolute() {
         PathBuf::from(bg_t)
@@ -352,46 +405,45 @@ pub fn detect_git_linked_worktree_grants(
         canon_gd.join(bg_t)
     };
     let Ok(resolved_bg) = fs::canonicalize(&bg_path) else {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     };
     if resolved_bg != canon_dot_git {
-        return LinkedWorktreeWriteGrants::default();
+        return ValidatedGitWorktreePaths::default();
     }
 
     let mut dirs = vec![canon_gd];
-    for sub in ["objects", "refs", "logs"] {
+    // L-1: Include `info` so `git gc` updates `info/refs` cleanly in linked worktrees.
+    for sub in ["objects", "refs", "logs", "info"] {
         let p = canon_common.join(sub);
         if is_non_symlink_dir(&p)
             && !is_unsafe_git_root(&p, &canon_jeo_home, canon_user_home.as_deref())
         {
             if let Ok(cp) = fs::canonicalize(&p) {
-                if cp.starts_with(&canon_common) {
+                if cp == p && cp.starts_with(&canon_common) && !cp.starts_with(&canon_ws) {
                     dirs.push(cp);
                 }
             }
         }
     }
-    // L-2: Targeted literal files for `git pack-refs` / `git gc` inside validated `<common>`.
+    // L-1: Targeted literal files for `git pack-refs` / `git gc` inside validated `<common>`.
     let mut literal_files = Vec::new();
     for fname in [
+        "HEAD.lock",
         "packed-refs",
         "packed-refs.lock",
         "packed-refs.new",
         "gc.pid",
+        "gc.pid.lock",
         "gc.log",
         "gc.log.lock",
     ] {
         let p = canon_common.join(fname);
-        if p.exists() {
-            if let Ok(meta) = fs::symlink_metadata(&p) {
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
-            }
+        if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+            continue;
         }
         literal_files.push(p);
     }
-    LinkedWorktreeWriteGrants {
+    ValidatedGitWorktreePaths {
         dirs,
         literal_files,
     }
@@ -440,9 +492,59 @@ fn push_unique_path_variants(out: &mut BTreeSet<PathBuf>, path: &Path) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_darwin_user_temp_dir() -> Option<PathBuf> {
+    static DARWIN_T: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DARWIN_T
+        .get_or_init(|| {
+            let out = std::process::Command::new("/usr/bin/getconf")
+                .arg("DARWIN_USER_TEMP_DIR")
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if raw.is_empty() {
+                return None;
+            }
+            let p = PathBuf::from(raw);
+            let canon = fs::canonicalize(&p).ok()?;
+            if canon.starts_with("/private/var/folders/") && canon.is_dir() {
+                Some(canon)
+            } else {
+                None
+            }
+        })
+        .clone()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_darwin_user_temp_dir() -> Option<PathBuf> {
+    None
+}
+
+fn collect_existing_chrome_temp_entries(darwin_t: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(darwin_t) {
+        for ent in entries.flatten() {
+            let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.contains("chrome") || name.contains("chromium") {
+                out.push(ent.path());
+            }
+        }
+    }
+    out
+}
+
 /// Renders a macOS Seatbelt SBPL profile (passed inline via `sandbox-exec -p`, zero `.sb` files):
-/// - Rejects any workspace containing `$JEO_BOT_HOME` (`M7`).
-/// - Writes are denied globally then allowed strictly inside workspace + per-run temp dir + literal sinks.
+/// - H-1: Rejects symlinked workspaces and denies `file-write-unlink` / `file-write-create` on
+///   the workspace & temp dir literals LAST so children cannot rename/unlink/swap them with symlinks.
+/// - M-1: Emits `spec.validated_git_paths` directly WITHOUT re-canonicalizing (`refs` TOCTOU eliminated).
+/// - M-2: Denies blanket local Unix sockets under BOTH `LoopbackOnly` and `Allow` (allowing only
+///   run-scoped temp sockets + `mDNSResponder` under `Allow`).
+/// - L-2: Narrows Chrome ProcessSingleton rules to exact 6-char dirs inside `DARWIN_USER_TEMP_DIR`
+///   and explicitly denies every pre-existing Chrome/Chromium entry (protecting real user Chrome).
 /// - Secret reads/writes (including backups like `state.db.*`, `kg.db.*`, `vault.*`, `activity.*`,
 ///   `spaces/*/browser-profile`, `.config/gh`, `.netrc`, `.npmrc`, `.pypirc`, `.docker/config.json`)
 ///   and Keychain Mach services are denied LAST (Seatbelt evaluates last-match-wins).
@@ -453,9 +555,14 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
         spec.user_home.as_deref(),
     )?;
 
+    let mut ws_variants = BTreeSet::new();
+    push_unique_path_variants(&mut ws_variants, &spec.workspace);
+    let mut tmp_variants = BTreeSet::new();
+    push_unique_path_variants(&mut tmp_variants, &spec.temp_dir);
+
     let mut write_roots = BTreeSet::new();
-    push_unique_path_variants(&mut write_roots, &spec.workspace);
-    push_unique_path_variants(&mut write_roots, &spec.temp_dir);
+    write_roots.extend(ws_variants.iter().cloned());
+    write_roots.extend(tmp_variants.iter().cloned());
     for p in &spec.extra_write_allow {
         push_unique_path_variants(&mut write_roots, p);
     }
@@ -483,6 +590,15 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
         let esc = validate_and_escape_sbpl_path(p)?;
         allow_write_clauses.push(format!("(literal \"{esc}\")"));
     }
+    // M-1: Emit pre-validated canonical linked-worktree paths directly (ZERO canonicalize/read_link!).
+    for p in &spec.validated_git_paths.dirs {
+        let esc = validate_and_escape_sbpl_path(p)?;
+        allow_write_clauses.push(format!("(subpath \"{esc}\")"));
+    }
+    for p in &spec.validated_git_paths.literal_files {
+        let esc = validate_and_escape_sbpl_path(p)?;
+        allow_write_clauses.push(format!("(literal \"{esc}\")"));
+    }
     sb.push_str("(allow file-write*\n");
     for clause in allow_write_clauses {
         sb.push_str("  ");
@@ -491,33 +607,82 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
     }
     sb.push_str(")\n");
 
-    // Egress policy
-    match spec.egress {
-        SandboxEgressPolicy::Deny => {
-            sb.push_str("(deny network-outbound)\n");
-        }
-        SandboxEgressPolicy::LoopbackOnly => {
-            sb.push_str("(deny network-outbound)\n");
-            sb.push_str(
-                "(allow network-outbound (remote ip \"localhost:*\") (remote unix-socket))\n",
-            );
-        }
-        SandboxEgressPolicy::Allow => {}
-    }
-
     // Compute whether the sandbox workspace is a per-Space `browser-profile` dir so
     // headless Chrome/Chromium can create its macOS ProcessSingleton socket dir in
-    // `NSTemporaryDirectory()` (ignoring `$TMPDIR`) BEFORE the final secret-denials block.
+    // `DARWIN_USER_TEMP_DIR` while blocking `/private/tmp` & every pre-existing Chrome dir (`L-2`).
     let canon_ws = resolve_canonical_for_sandbox(&spec.workspace);
     let canon_home = resolve_canonical_for_sandbox(&spec.jeo_bot_home);
     let canon_spaces = canon_home.join("spaces");
     let ws_is_own_browser_profile = canon_ws.starts_with(&canon_spaces)
         && canon_ws.file_name().is_some_and(|n| n == "browser-profile")
         && canon_ws.parent().and_then(|p| p.parent()) == Some(canon_spaces.as_path());
-    if ws_is_own_browser_profile {
-        sb.push_str(
-            "(allow file-write*\n  (regex #\"^/private/var/folders/[^/]+/[^/]+/T/(\\.com\\.google\\.Chrome\\.|\\.org\\.chromium\\.Chromium\\.|com\\.google\\.Chrome\\.|org\\.chromium\\.Chromium\\.)[^/]+(/.*)?$\")\n  (regex #\"^/private/tmp/(\\.com\\.google\\.Chrome\\.|\\.org\\.chromium\\.Chromium\\.|com\\.google\\.Chrome\\.|org\\.chromium\\.Chromium\\.)[^/]+(/.*)?$\")\n)\n",
-        );
+    let darwin_temp = if ws_is_own_browser_profile {
+        macos_darwin_user_temp_dir()
+    } else {
+        None
+    };
+    let existing_chrome_entries = darwin_temp
+        .as_deref()
+        .map(collect_existing_chrome_temp_entries)
+        .unwrap_or_default();
+    let chrome_re_prefix = darwin_temp.as_ref().map(|dt| {
+        let esc_dt = escape_sbpl_regex(dt.to_string_lossy().trim_end_matches('/'));
+        // Note: macOS SBPL regex engine rejects `[A-Za-z0-9_-]` and `{6}` with exit 65; 6x `[^/]` matches mkdtemp.
+        format!(
+            "^{esc_dt}/(\\.com\\.google\\.Chrome\\.|com\\.google\\.Chrome\\.|\\.org\\.chromium\\.Chromium\\.|org\\.chromium\\.Chromium\\.)[^/][^/][^/][^/][^/][^/]"
+        )
+    });
+
+    // M-2: Scoped egress + Unix socket policy (NO blanket local/remote unix-socket allows!).
+    match spec.egress {
+        SandboxEgressPolicy::Deny => {
+            sb.push_str("(deny network-outbound)\n");
+        }
+        SandboxEgressPolicy::LoopbackOnly => {
+            sb.push_str("(deny network-outbound)\n");
+            sb.push_str("(allow network-outbound\n");
+            sb.push_str("  (remote ip \"localhost:*\")\n");
+            for p in &tmp_variants {
+                let esc = validate_and_escape_sbpl_path(p)?;
+                sb.push_str(&format!("  (remote unix-socket (subpath \"{esc}\"))\n"));
+            }
+            if ws_is_own_browser_profile {
+                for p in &ws_variants {
+                    let esc = validate_and_escape_sbpl_path(p)?;
+                    sb.push_str(&format!("  (remote unix-socket (subpath \"{esc}\"))\n"));
+                }
+                if let Some(ref re) = chrome_re_prefix {
+                    sb.push_str(&format!("  (remote unix-socket (regex #\"{re}/.*$\"))\n"));
+                }
+            }
+            sb.push_str(")\n");
+        }
+        SandboxEgressPolicy::Allow => {
+            sb.push_str("(deny network-outbound (remote unix-socket))\n");
+            sb.push_str("(allow network-outbound\n");
+            for p in &tmp_variants {
+                let esc = validate_and_escape_sbpl_path(p)?;
+                sb.push_str(&format!("  (remote unix-socket (subpath \"{esc}\"))\n"));
+            }
+            sb.push_str("  (remote unix-socket (literal \"/private/var/run/mDNSResponder\"))\n");
+            sb.push_str("  (remote unix-socket (literal \"/var/run/mDNSResponder\"))\n");
+            if ws_is_own_browser_profile {
+                for p in &ws_variants {
+                    let esc = validate_and_escape_sbpl_path(p)?;
+                    sb.push_str(&format!("  (remote unix-socket (subpath \"{esc}\"))\n"));
+                }
+                if let Some(ref re) = chrome_re_prefix {
+                    sb.push_str(&format!("  (remote unix-socket (regex #\"{re}/.*$\"))\n"));
+                }
+            }
+            sb.push_str(")\n");
+        }
+    }
+
+    if let Some(ref re) = chrome_re_prefix {
+        sb.push_str(&format!(
+            "(allow file-write*\n  (regex #\"{re}(/.*)?$\")\n)\n"
+        ));
     }
 
     // M5: Block macOS Keychain IPC services
@@ -580,19 +745,57 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
     }
     sb.push_str(")\n");
 
+    // L-2: Explicitly deny every pre-existing Chrome/Chromium entry in `DARWIN_USER_TEMP_DIR`
+    // (both filesystem and unix-socket access) so a sandboxed browser can never touch user Chrome!
+    if !existing_chrome_entries.is_empty() {
+        let mut deny_chrome = BTreeSet::new();
+        for p in &existing_chrome_entries {
+            push_unique_path_variants(&mut deny_chrome, p);
+        }
+        sb.push_str("(deny file-read* file-write*\n");
+        for p in &deny_chrome {
+            let esc = validate_and_escape_sbpl_path(p)?;
+            sb.push_str(&format!("  (subpath \"{esc}\")\n"));
+        }
+        sb.push_str(")\n");
+        sb.push_str("(deny network-outbound\n");
+        for p in &deny_chrome {
+            let esc = validate_and_escape_sbpl_path(p)?;
+            sb.push_str(&format!("  (remote unix-socket (subpath \"{esc}\"))\n"));
+        }
+        sb.push_str(")\n");
+    }
+
     // When running headless Chrome/Chromium with its own per-Space `browser-profile`
     // as the workspace, re-allow ONLY that exact directory after the cross-space deny
     // (last-match-wins in SBPL) while keeping all other spaces' profiles & secret files denied.
     if ws_is_own_browser_profile {
-        let mut own_bp_variants = BTreeSet::new();
-        push_unique_path_variants(&mut own_bp_variants, &spec.workspace);
         sb.push_str("(allow file-read* file-write*\n");
-        for p in &own_bp_variants {
+        for p in &ws_variants {
             let esc = validate_and_escape_sbpl_path(p)?;
             sb.push_str(&format!("  (subpath \"{esc}\")\n"));
         }
         sb.push_str(")\n");
     }
+
+    // H-1: Placed VERY LAST (after all file-write* allow blocks): forbid renaming/unlinking
+    // or re-creating the workspace directory or per-run temp dir itself so a sandboxed child
+    // can NEVER replace `<ws>` with a symlink while files/subdirs inside `<ws>/*` stay writable.
+    let mut protected_dirs = BTreeSet::new();
+    protected_dirs.extend(ws_variants);
+    protected_dirs.extend(tmp_variants);
+    sb.push_str("(deny file-write-unlink\n");
+    for p in &protected_dirs {
+        let esc = validate_and_escape_sbpl_path(p)?;
+        sb.push_str(&format!("  (literal \"{esc}\")\n"));
+    }
+    sb.push_str(")\n");
+    sb.push_str("(deny file-write-create\n");
+    for p in &protected_dirs {
+        let esc = validate_and_escape_sbpl_path(p)?;
+        sb.push_str(&format!("  (literal \"{esc}\")\n"));
+    }
+    sb.push_str(")\n");
     Ok(sb)
 }
 
@@ -699,6 +902,17 @@ pub fn build_bwrap_args(spec: &SandboxSpec) -> Result<Vec<String>, SandboxError>
         let cp = resolve_canonical_for_sandbox(p);
         if cp.exists() {
             let s = cp.to_string_lossy().to_string();
+            args.extend(["--bind".to_string(), s.clone(), s]);
+        }
+    }
+    // M-1: Emit pre-validated canonical linked-worktree paths directly (ZERO canonicalize/read_link!).
+    for p in &spec.validated_git_paths.dirs {
+        let s = p.to_string_lossy().to_string();
+        args.extend(["--bind".to_string(), s.clone(), s]);
+    }
+    for p in &spec.validated_git_paths.literal_files {
+        if p.exists() {
+            let s = p.to_string_lossy().to_string();
             args.extend(["--bind".to_string(), s.clone(), s]);
         }
     }
@@ -984,11 +1198,22 @@ mod tests {
             user_home: Some(PathBuf::from("/Users/example")),
             extra_write_allow: vec![],
             extra_write_literal_files: vec![],
+            validated_git_paths: ValidatedGitWorktreePaths::default(),
         };
         let sb = render_seatbelt_profile(&spec).unwrap();
         let allow_pos = sb.find("(allow file-write*").unwrap();
         let deny_secret_pos = sb.find("(deny file-read* file-write*").unwrap();
+        let deny_unlink_pos = sb.find("(deny file-write-unlink").unwrap();
+        let deny_create_pos = sb.find("(deny file-write-create").unwrap();
         assert!(deny_secret_pos > allow_pos, "secret denies must be LAST");
+        assert!(
+            deny_unlink_pos > deny_secret_pos,
+            "H-1 unlink deny must be at end"
+        );
+        assert!(
+            deny_create_pos > deny_unlink_pos,
+            "H-1 create deny must be at end"
+        );
         assert!(sb.contains("credentials.json"));
         assert!(sb.contains("state\\.db.*"));
         assert!(sb.contains("vault\\..*"));
@@ -997,6 +1222,10 @@ mod tests {
         assert!(sb.contains(".netrc"));
         assert!(sb.contains("com.apple.SecurityServer"));
         assert!(sb.contains("(remote ip \"localhost:*\")"));
+        assert!(
+            !sb.contains("(remote unix-socket))"),
+            "M-2: must not blanket-allow all unix sockets"
+        );
     }
 
     #[test]
@@ -1010,6 +1239,7 @@ mod tests {
             user_home: None,
             extra_write_allow: vec![],
             extra_write_literal_files: vec![],
+            validated_git_paths: ValidatedGitWorktreePaths::default(),
         };
         assert!(matches!(
             render_seatbelt_profile(&spec),
@@ -1032,6 +1262,7 @@ mod tests {
             user_home: None,
             extra_write_allow: vec![],
             extra_write_literal_files: vec![],
+            validated_git_paths: ValidatedGitWorktreePaths::default(),
         };
         let err = plan_sandbox_execution(&spec, Some(Path::new("/nonexistent/sandbox-exec")))
             .unwrap_err();
@@ -1056,6 +1287,7 @@ mod tests {
             user_home: None,
             extra_write_allow: vec![],
             extra_write_literal_files: vec![],
+            validated_git_paths: ValidatedGitWorktreePaths::default(),
         };
         let args = build_bwrap_args(&spec).unwrap();
         let _ = fs::remove_dir_all(&base);
@@ -1110,19 +1342,30 @@ mod tests {
             user_home: None,
             extra_write_allow: vec![],
             extra_write_literal_files: vec![],
+            validated_git_paths: ValidatedGitWorktreePaths::default(),
         };
         let sb = render_seatbelt_profile(&spec).unwrap();
         let canon_own = resolve_canonical_for_sandbox(&own_bp);
         let deny_block_idx = sb
             .find("(deny file-read* file-write*")
             .expect("must emit secret deny block");
-        let chrome_sock_idx = sb
-            .find(".org\\.chromium\\.Chromium\\.")
-            .expect("own browser-profile must allow Chrome ProcessSingleton socket dir");
-        assert!(
-            chrome_sock_idx < deny_block_idx,
-            "Chrome ProcessSingleton allowance must precede final secret deny block:\n{sb}"
-        );
+        if cfg!(target_os = "macos") {
+            let chrome_sock_idx = sb
+                .find(".org\\.chromium\\.Chromium\\.")
+                .expect("own browser-profile must allow Chrome ProcessSingleton socket dir");
+            assert!(
+                chrome_sock_idx < deny_block_idx,
+                "Chrome ProcessSingleton allowance must precede final secret deny block:\n{sb}"
+            );
+            assert!(
+                !sb.contains("^/private/tmp/(\\.com\\.google\\.Chrome\\."),
+                "L-2: must NOT allow shared /private/tmp Chrome wildcard"
+            );
+            assert!(
+                !sb.contains("^/private/var/folders/[^/]+/[^/]+/T/"),
+                "L-2: must NOT allow wildcard across all users' var/folders temp dirs"
+            );
+        }
         let deny_idx = sb
             .find("spaces/[^/]+/browser-profile")
             .expect("must deny cross-space browser profiles");

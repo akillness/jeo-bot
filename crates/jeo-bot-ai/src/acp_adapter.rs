@@ -17,9 +17,9 @@ use crate::cli_agents::{
     CliCodingOutput, CliCodingRequest, ProbeTempDir, AGENT_PROBE_TIMEOUT_SECS,
 };
 use crate::{
-    classify_cooldown_trigger_error, is_retryable_cli_error_raw, run_cli_bounded, AiError,
-    ChatRequest, ChatResponse, PrivatePromptFile, ProviderKind, DEFAULT_CLI_TIMEOUT_SECS,
-    MAX_CLI_TIMEOUT_SECS,
+    classify_cooldown_trigger_error, is_retryable_cli_error_raw, run_cli_bounded,
+    run_cli_bounded_with_context, AiError, ChatRequest, ChatResponse, PrivatePromptFile,
+    ProviderKind, DEFAULT_CLI_TIMEOUT_SECS, MAX_CLI_TIMEOUT_SECS,
 };
 use jeo_bot_policy::validate_agent_model_id;
 use jeo_bot_types::{
@@ -814,20 +814,34 @@ impl Drop for AcpChildGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_acp_child(
     provider: &'static str,
     bin: &str,
     args: &[String],
     env: &BTreeMap<String, String>,
     cwd: Option<&Path>,
+    bot_slug: Option<&str>,
+    space_slug: Option<&str>,
+    home_override: Option<&Path>,
 ) -> Result<AcpChildGuard, AiError> {
-    let jeo_home = env
-        .get("JEO_BOT_HOME")
-        .filter(|s| !s.trim().is_empty())
-        .map(std::path::PathBuf::from)
+    let jeo_home = home_override
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            env.get("JEO_BOT_HOME")
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+        })
         .unwrap_or_else(jeo_bot_store::BotHome::resolve_default);
-    let bot_hint = env.get("JEO_BOT_TURN_SLUG").map(String::as_str);
-    let space_sb = jeo_bot_store::resolve_sandbox_mode_for_home(&jeo_home, bot_hint, None)
+    let bot_hint = bot_slug
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env.get("JEO_BOT_TURN_SLUG").map(String::as_str));
+    let space_hint = space_slug
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env.get("JEO_BOT_SPACE").map(String::as_str));
+    let space_sb = jeo_bot_store::resolve_sandbox_mode_for_home(&jeo_home, bot_hint, space_hint)
         .map_err(|e| AiError::Cli {
             provider,
             message: e.to_string(),
@@ -1342,6 +1356,9 @@ fn run_acp_initialize_probe(
         &args,
         env,
         probe_dir.as_ref().map(ProbeTempDir::path),
+        None,
+        None,
+        None,
     )
     .ok()?;
     let stdin = guard.child.stdin.take()?;
@@ -1470,10 +1487,22 @@ fn run_acp_jsonrpc_session(
     timeout_secs: u64,
     is_coding: bool,
     resume_session_id: Option<&str>,
+    bot_slug: Option<&str>,
+    space_slug: Option<&str>,
+    home_override: Option<&Path>,
 ) -> Result<(String, String, i32, Option<String>), AiError> {
     let deadline =
         Instant::now() + Duration::from_secs(timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS));
-    let mut guard = spawn_acp_child(provider, bin, args, env, cwd)?;
+    let mut guard = spawn_acp_child(
+        provider,
+        bin,
+        args,
+        env,
+        cwd,
+        bot_slug,
+        space_slug,
+        home_override,
+    )?;
     let stdin = guard.child.stdin.take().ok_or_else(|| AiError::Cli {
         provider,
         message: "ACP child stdin pipe unavailable".to_string(),
@@ -2146,6 +2175,9 @@ impl CliAgentAdapter for GenericAcpAdapter {
                     timeout_secs,
                     false,
                     req.resume_session_id.as_deref(),
+                    (!req.bot_slug.trim().is_empty()).then_some(req.bot_slug.as_str()),
+                    None,
+                    None,
                 )?;
                 (t, m, nsid)
             }
@@ -2174,7 +2206,18 @@ impl CliAgentAdapter for GenericAcpAdapter {
                 };
                 args.push("--".to_string());
                 args.push(safe_user);
-                let out = run_cli_bounded(provider, bin, &args, &env, cwd, None, timeout_secs)?;
+                let out = run_cli_bounded_with_context(
+                    provider,
+                    bin,
+                    &args,
+                    &env,
+                    cwd,
+                    None,
+                    timeout_secs,
+                    (!req.bot_slug.trim().is_empty()).then_some(req.bot_slug.as_str()),
+                    None,
+                    None,
+                )?;
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 if !out.status.success() {
@@ -2280,9 +2323,12 @@ impl CliAgentAdapter for GenericAcpAdapter {
                 timeout_secs,
                 true,
                 req.resume_session_id.as_deref(),
+                req.bot_slug.as_deref(),
+                req.space_slug.as_deref(),
+                req.jeo_bot_home.as_deref(),
             )?
         } else {
-            let out = run_cli_bounded(
+            let out = run_cli_bounded_with_context(
                 provider,
                 bin,
                 &args,
@@ -2290,6 +2336,9 @@ impl CliAgentAdapter for GenericAcpAdapter {
                 Some(&req.workspace),
                 None,
                 timeout_secs,
+                req.bot_slug.as_deref(),
+                req.space_slug.as_deref(),
+                req.jeo_bot_home.as_deref(),
             )?;
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -3004,6 +3053,9 @@ for line in sys.stdin:
                     resume_session_id: None,
                     resume_rules_preamble: None,
                     resume_recalled_context: None,
+                    bot_slug: None,
+                    space_slug: None,
+                    jeo_bot_home: None,
                 },
             )
             .unwrap_err();

@@ -1348,17 +1348,40 @@ impl BotOrchestrator {
         Ok(db.update_webhook_call_state(call_id, next, None, reason)?)
     }
 
-    /// L-8: Delivers any `Paused` webhook call(s) held pending `approval_required:<approval_id>`
+    /// L-8 + L-3: Delivers held `Paused` webhook call(s) pending `approval_required:<approval_id>`
     /// through valid Rattle FSM steps (`Paused -> Queued -> Delivered -> Started`).
+    /// For `Once` approvals, releases and consumes AT MOST ONE oldest matching held call so
+    /// remaining identical held calls stay paused and future identical deliveries remain gated.
     pub fn webhook_deliver_approved_call(&self, approval_id: &str) -> Result<usize, BotsError> {
         let target_reason = format!("approval_required:{approval_id}");
         let db = self.home.open_db()?;
-        let paused = db.list_webhook_calls_by_state(WebhookCallState::Paused, 200)?;
+        let approval_opt = db.get_sentinel_approval(approval_id)?;
+        let is_once = approval_opt
+            .as_ref()
+            .is_some_and(|a| a.scope == jeo_bot_types::ApprovalScope::Once);
+        if is_once && approval_opt.as_ref().is_some_and(|a| a.consumed) {
+            return Ok(0);
+        }
+        let mut paused = db.list_webhook_calls_by_state(WebhookCallState::Paused, 200)?;
         drop(db);
+        // L-3: Oldest-first ordering so a `Once` grant deterministically releases the earliest held call.
+        paused.sort_by(|a, b| {
+            a.received_at
+                .cmp(&b.received_at)
+                .then_with(|| a.call_id.cmp(&b.call_id))
+        });
         let mut delivered = 0usize;
         for call in paused {
             if call.reason.as_deref() != Some(target_reason.as_str()) {
                 continue;
+            }
+            if is_once {
+                let db_c = self.home.open_db()?;
+                let newly_consumed = db_c.mark_sentinel_approval_consumed(approval_id)?;
+                drop(db_c);
+                if !newly_consumed {
+                    break;
+                }
             }
             let db = self.home.open_db()?;
             let hook_opt = db.get_webhook_hook(&call.hook_id)?;
@@ -1369,6 +1392,9 @@ impl BotOrchestrator {
                     WebhookCallState::Cancelled,
                     Some("hook_missing_on_approval"),
                 );
+                if is_once {
+                    break;
+                }
                 continue;
             };
             if hook.state != WebhookHookState::Live || hook.epoch != call.epoch {
@@ -1377,6 +1403,9 @@ impl BotOrchestrator {
                     WebhookCallState::Cancelled,
                     Some("hook_inactive_or_stale_epoch"),
                 );
+                if is_once {
+                    break;
+                }
                 continue;
             }
             let preview = call
@@ -1457,6 +1486,9 @@ impl BotOrchestrator {
                         Some(&e.to_string()),
                     );
                 }
+            }
+            if is_once {
+                break;
             }
         }
         Ok(delivered)

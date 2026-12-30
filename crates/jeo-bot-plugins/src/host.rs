@@ -10,7 +10,9 @@ use crate::manifest::{
     load_and_validate_manifest, sanitize_and_validate_sandboxed_ui_html, validate_plugin_key,
     validate_relative_plugin_path, PluginHookSpec, PluginManifestV2,
 };
-use crate::worker::{global_worker_slot_pool, invoke_trusted_worker_rpc, WorkerSlotPool};
+use crate::worker::{
+    global_worker_slot_pool, invoke_trusted_worker_rpc_with_context, WorkerSlotPool,
+};
 use crate::PluginError;
 use jeo_bot_policy::{
     can_activate_plugin, check_plugin_transition, is_terminal_plugin_state,
@@ -953,12 +955,27 @@ impl PluginHost {
                     "plugin": rec.plugin_key,
                     "payload": current_payload,
                 });
-                match invoke_trusted_worker_rpc(
+                let bot_ctx = current_payload
+                    .get("bot")
+                    .or_else(|| current_payload.get("bot_slug"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let space_ctx = current_payload
+                    .get("space_slug")
+                    .or_else(|| current_payload.get("space"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match invoke_trusted_worker_rpc_with_context(
                     &self.pool,
+                    &self.home.root,
                     &install_path,
                     worker_spec,
                     &format!("hook/{}", event.as_str()),
                     &params,
+                    bot_ctx,
+                    space_ctx,
                     timeout,
                 ) {
                     Ok(resp) => {

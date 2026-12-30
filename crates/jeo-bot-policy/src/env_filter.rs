@@ -1049,7 +1049,7 @@ fn scrub_email(line: &str) -> (String, usize) {
 const PRE_TOKEN_OR_JWT: u8 = 1;
 const PRE_HINT: u8 = 2;
 const PRE_PEM: u8 = 4;
-const PRE_SCHEME: u8 = 8;
+pub(crate) const PRE_SCHEME: u8 = 8;
 const PRE_NON_ASCII: u8 = 16;
 
 const LOWER_LUT: [u8; 256] = {
@@ -1067,14 +1067,14 @@ const LOWER_LUT: [u8; 256] = {
 };
 
 struct FastLinePrecheck {
-    trigram_bits: [u64; 32],
-    offsets: [u16; 2049],
+    trigram_bits: [u64; 64],
+    offsets: [u16; 4097],
     entries: Vec<(u32, &'static [u8], u8)>,
 }
 
 #[inline(always)]
 pub(crate) fn trigram_hash_u32(tri: u32) -> usize {
-    (tri.wrapping_mul(0x9E37_79B1) >> 21) as usize
+    (tri.wrapping_mul(0x9E37_79B1) >> 20) as usize
 }
 
 #[inline(always)]
@@ -1136,22 +1136,22 @@ fn line_precheck_matcher() -> &'static FastLinePrecheck {
             (b"-----begin ", PRE_PEM),
             (b"://", PRE_SCHEME),
         ];
-        let mut trigram_bits = [0u64; 32];
+        let mut trigram_bits = [0u64; 64];
         let mut buckets: Vec<Vec<(u32, &'static [u8], u8)>> =
-            (0..2048).map(|_| Vec::new()).collect();
+            (0..4096).map(|_| Vec::new()).collect();
         for &(pat, kind) in PATS {
             let tri = pack_trigram(pat[0], pat[1], pat[2]);
             let h = trigram_hash_u32(tri);
             trigram_bits[h >> 6] |= 1u64 << (h & 63);
             buckets[h].push((tri, pat, kind));
         }
-        let mut offsets = [0u16; 2049];
+        let mut offsets = [0u16; 4097];
         let mut entries = Vec::with_capacity(PATS.len());
         for (idx, b) in buckets.into_iter().enumerate() {
             offsets[idx] = entries.len() as u16;
             entries.extend(b);
         }
-        offsets[2048] = entries.len() as u16;
+        offsets[4096] = entries.len() as u16;
         FastLinePrecheck {
             trigram_bits,
             offsets,
@@ -1161,25 +1161,37 @@ fn line_precheck_matcher() -> &'static FastLinePrecheck {
 }
 
 #[inline(always)]
-pub(crate) fn precheck_trigram_bits() -> &'static [u64; 32] {
+pub(crate) fn precheck_trigram_bits() -> &'static [u64; 64] {
     &line_precheck_matcher().trigram_bits
 }
 
 #[inline(always)]
-pub(crate) fn precheck_hit_at(bytes: &[u8], pos: usize, tri: u32, h: usize, flags: &mut u8) {
+pub(crate) fn precheck_hit_at(
+    bytes: &[u8],
+    pos: usize,
+    tri: u32,
+    h: usize,
+    flags: &mut u8,
+) -> bool {
     let m = line_precheck_matcher();
     let s = m.offsets[h] as usize;
     let e = m.offsets[h + 1] as usize;
     let rem = bytes.len() - pos;
+    let mut all_done = true;
     for &(pat_tri, pat, kind) in &m.entries[s..e] {
+        if (*flags & kind) != 0 {
+            continue;
+        }
         if pat_tri == tri
-            && (*flags & kind) == 0
             && rem >= pat.len()
             && bytes[pos..pos + pat.len()].eq_ignore_ascii_case(pat)
         {
             *flags |= kind;
+        } else {
+            all_done = false;
         }
     }
+    all_done
 }
 
 fn fast_precheck_line(line: &str) -> u8 {
@@ -1190,17 +1202,45 @@ fn fast_precheck_line(line: &str) -> u8 {
         return flags;
     }
     let m = line_precheck_matcher();
-    let bits = &m.trigram_bits;
+    let mut live = m.trigram_bits;
     let mut tri =
         ((LOWER_LUT[bytes[0] as usize] as u32) << 8) | (LOWER_LUT[bytes[1] as usize] as u32);
     for (idx_m2, &b) in bytes[2..].iter().enumerate() {
         tri = ((tri << 8) | (LOWER_LUT[b as usize] as u32)) & 0x00FF_FFFF;
         let h = trigram_hash_u32(tri);
-        if (bits[h >> 6] & (1u64 << (h & 63))) != 0 {
-            precheck_hit_at(bytes, idx_m2, tri, h, &mut flags);
+        let word = h >> 6;
+        let bit = 1u64 << (h & 63);
+        if (live[word] & bit) != 0 && precheck_hit_at(bytes, idx_m2, tri, h, &mut flags) {
+            live[word] &= !bit;
         }
     }
     flags
+}
+
+/// Reuses precomputed fused ASCII precheck flags to skip a redundant full-input scan.
+pub(crate) fn redact_secrets_with_ascii_flags(
+    text: &str,
+    env_flags: u8,
+    has_cr: bool,
+) -> RedactionReport {
+    if env_flags == 0 && !has_cr {
+        return RedactionReport {
+            text: text.to_string(),
+            redacted_lines: 0,
+            dropped_key_blocks: 0,
+            scrubbed_urls: 0,
+        };
+    }
+    if env_flags == PRE_SCHEME && !has_cr {
+        let (scrubbed, count) = scrub_urls(text);
+        return RedactionReport {
+            text: scrubbed,
+            redacted_lines: 0,
+            dropped_key_blocks: 0,
+            scrubbed_urls: count,
+        };
+    }
+    redact_secrets(text)
 }
 
 pub fn redact_secrets(text: &str) -> RedactionReport {
@@ -1323,6 +1363,10 @@ fn is_pem_end(line: &str) -> bool {
 }
 
 fn has_korean_secret_assignment(line: &str) -> bool {
+    // M-6: Fast-path out when no assignment separator exists (avoids 7 full scans on 500 KB Korean prose).
+    if !line.contains(':') && !line.contains('=') {
+        return false;
+    }
     const KO_LABELS: &[&str] = &[
         "비밀번호",
         "암호",
@@ -1705,76 +1749,127 @@ fn has_secret_assignment(lower: &str) -> bool {
     false
 }
 
+/// M-6: Strictly single-pass `O(n)` URL credential/query/fragment scrubber.
+/// Scans `bytes` monotonically for `b"://"` with bounded <=11-byte scheme lookback
+/// (zero full-slice `to_ascii_lowercase()` copies!).
 fn scrub_urls(line: &str) -> (String, usize) {
-    let mut out = String::with_capacity(line.len());
-    let mut cursor = 0;
-    let mut count = 0;
-
-    while let Some((start, scheme_len)) = find_next_scheme(&line[cursor..]) {
-        let abs_start = cursor + start;
-        out.push_str(&line[cursor..abs_start]);
-        let scheme_end = abs_start + scheme_len;
-        let url_end = line[scheme_end..]
-            .find(|c: char| c.is_ascii_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '>'))
-            .map_or(line.len(), |off| scheme_end + off);
-        let scheme = &line[abs_start..scheme_end];
-        let mut body = &line[scheme_end..url_end];
-        let mut modified = false;
-
-        let authority_end = body.find(['/', '?', '#']).unwrap_or(body.len());
-        if let Some(at_pos) = body[..authority_end].rfind('@') {
-            body = &body[at_pos + 1..];
-            modified = true;
-        }
-        let mut body_out = if let Some(q_pos) = body.find('?') {
-            modified = true;
-            format!("{}?…", &body[..q_pos])
-        } else {
-            body.to_string()
-        };
-        if let Some(f_pos) = body_out.find('#') {
-            modified = true;
-            body_out.truncate(f_pos);
-            body_out.push_str("#…");
-        }
-        if modified {
-            count += 1;
-        }
-        out.push_str(scheme);
-        out.push_str(&body_out);
-        cursor = url_end;
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    if len < 6 {
+        return (line.to_string(), 0);
     }
-    out.push_str(&line[cursor..]);
-    (out, count)
-}
 
-fn find_next_scheme(s: &str) -> Option<(usize, usize)> {
-    const SCHEMES: &[&str] = &[
-        "https://",
-        "http://",
-        "postgres://",
-        "postgresql://",
-        "mysql://",
-        "redis://",
-        "rediss://",
-        "mongodb://",
-        "mongodb+srv://",
-        "amqp://",
-        "amqps://",
-        "sftp://",
-        "ftp://",
-        "ssh://",
-    ];
-    let lower = s.to_ascii_lowercase();
-    let mut best: Option<(usize, usize)> = None;
-    for scheme in SCHEMES {
-        if let Some(pos) = lower.find(scheme) {
-            if best.is_none_or(|(bp, _)| pos < bp) {
-                best = Some((pos, scheme.len()));
+    let mut out: Option<String> = None;
+    let mut cursor = 0usize;
+    let mut scan = 0usize;
+    let mut count = 0usize;
+
+    while scan + 2 < len {
+        // Fast byte search for `:` followed by `//`.
+        let rel = match bytes[scan..len - 2].iter().position(|&b| b == b':') {
+            Some(r) => r,
+            None => break,
+        };
+        let colon = scan + rel;
+        if bytes[colon + 1] != b'/' || bytes[colon + 2] != b'/' {
+            scan = colon + 1;
+            continue;
+        }
+        // Suffix-match longest-first schemes directly against `bytes[cursor..colon]`
+        // for 100% Pass-2/3 equivalence (e.g. `foohttp://a@b`, `my_sftp://u:p@h`).
+        const SCHEMES_LONGEST_FIRST: &[&[u8]] = &[
+            b"mongodb+srv",
+            b"postgresql",
+            b"postgres",
+            b"mongodb",
+            b"rediss",
+            b"https",
+            b"mysql",
+            b"redis",
+            b"amqps",
+            b"http",
+            b"amqp",
+            b"sftp",
+            b"ftp",
+            b"ssh",
+        ];
+        let prefix = &bytes[cursor..colon];
+        if !SCHEMES_LONGEST_FIRST.iter().any(|s| {
+            prefix.len() >= s.len() && prefix[prefix.len() - s.len()..].eq_ignore_ascii_case(s)
+        }) {
+            scan = colon + 1;
+            continue;
+        }
+
+        let scheme_end = colon + 3;
+        let mut url_end = scheme_end;
+        while url_end < len {
+            let b = bytes[url_end];
+            if b.is_ascii_whitespace() || matches!(b, b')' | b']' | b'"' | b'\'' | b'>') {
+                break;
+            }
+            url_end += 1;
+        }
+
+        let body_bytes = &bytes[scheme_end..url_end];
+        let mut auth_end = body_bytes.len();
+        let mut q_pos: Option<usize> = None;
+        let mut f_pos: Option<usize> = None;
+        let mut at_pos: Option<usize> = None;
+        for (i, &b) in body_bytes.iter().enumerate() {
+            if auth_end == body_bytes.len() {
+                if b == b'@' {
+                    at_pos = Some(i);
+                } else if b == b'/' || b == b'?' || b == b'#' {
+                    auth_end = i;
+                }
+            }
+            if q_pos.is_none() && b == b'?' {
+                q_pos = Some(i);
+            }
+            if f_pos.is_none() && b == b'#' {
+                f_pos = Some(i);
+                break;
             }
         }
+
+        let body_start_off = at_pos.map_or(0, |p| p + 1);
+        let cut_q = q_pos.filter(|&p| p >= body_start_off);
+        let cut_f = f_pos.filter(|&p| p >= body_start_off);
+        let modified = at_pos.is_some() || cut_q.is_some() || cut_f.is_some();
+        if modified {
+            let buf = out.get_or_insert_with(|| String::with_capacity(line.len()));
+            buf.push_str(&line[cursor..scheme_end]);
+            match (cut_q, cut_f) {
+                (Some(qp), Some(fp)) if qp < fp => {
+                    buf.push_str(&line[scheme_end + body_start_off..scheme_end + qp]);
+                    buf.push_str("?…");
+                }
+                (Some(qp), _) => {
+                    buf.push_str(&line[scheme_end + body_start_off..scheme_end + qp]);
+                    buf.push_str("?…");
+                }
+                (None, Some(fp)) => {
+                    buf.push_str(&line[scheme_end + body_start_off..scheme_end + fp]);
+                    buf.push_str("#…");
+                }
+                (None, None) => {
+                    buf.push_str(&line[scheme_end + body_start_off..url_end]);
+                }
+            }
+            cursor = url_end;
+            count += 1;
+        }
+        scan = url_end;
     }
-    best
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&line[cursor..]);
+            (buf, count)
+        }
+        None => (line.to_string(), 0),
+    }
 }
 
 pub fn scan_risk_findings(text: &str) -> Vec<RiskFinding> {
@@ -1973,6 +2068,29 @@ mod tests {
             assert!(!filtered.contains_key(k), "expected {k} stripped");
             assert!(is_forbidden_env_key(k), "expected {k} forbidden");
         }
+    }
+
+    #[test]
+    fn scrub_urls_linear_handles_userinfo_query_fragment_and_schemes() {
+        let (s1, c1) =
+            scrub_urls("see https://user:pw@example.com/path?tok=1#sec and plain http://ok.test/a");
+        assert_eq!(c1, 1);
+        assert_eq!(
+            s1,
+            "see https://example.com/path?… and plain http://ok.test/a"
+        );
+
+        let (s2, c2) =
+            scrub_urls("HTTP://a@b postgres://u:p@db:5432/app?ssl=1 mongodb+srv://x@cluster/");
+        assert_eq!(c2, 3);
+        assert_eq!(
+            s2,
+            "HTTP://b postgres://db:5432/app?… mongodb+srv://cluster/"
+        );
+
+        let (s3, c3) = scrub_urls("not a url: foo:bar baz://nope curl http://x ");
+        assert_eq!(c3, 0);
+        assert_eq!(s3, "not a url: foo:bar baz://nope curl http://x ");
     }
 
     #[test]
@@ -2476,5 +2594,104 @@ https://example.com/cb#access_token=xyz
             bot_env.get("JEO_BOT_DISPATCH_ID").map(String::as_str),
             Some("wrk_1")
         );
+    }
+
+    #[test]
+    fn scrub_urls_matches_legacy_reference_exactly() {
+        fn legacy_find_next_scheme(s: &str) -> Option<(usize, usize)> {
+            const SCHEMES: &[&str] = &[
+                "https://",
+                "http://",
+                "postgres://",
+                "postgresql://",
+                "mysql://",
+                "redis://",
+                "rediss://",
+                "mongodb://",
+                "mongodb+srv://",
+                "amqp://",
+                "amqps://",
+                "sftp://",
+                "ftp://",
+                "ssh://",
+            ];
+            let lower = s.to_ascii_lowercase();
+            let mut best: Option<(usize, usize)> = None;
+            for scheme in SCHEMES {
+                if let Some(pos) = lower.find(scheme) {
+                    if best.is_none_or(|(bp, _)| pos < bp) {
+                        best = Some((pos, scheme.len()));
+                    }
+                }
+            }
+            best
+        }
+
+        fn legacy_scrub_urls(line: &str) -> (String, usize) {
+            let mut out = String::with_capacity(line.len());
+            let mut cursor = 0;
+            let mut count = 0;
+            while let Some((start, scheme_len)) = legacy_find_next_scheme(&line[cursor..]) {
+                let abs_start = cursor + start;
+                out.push_str(&line[cursor..abs_start]);
+                let scheme_end = abs_start + scheme_len;
+                let url_end = line[scheme_end..]
+                    .find(|c: char| {
+                        c.is_ascii_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '>')
+                    })
+                    .map_or(line.len(), |off| scheme_end + off);
+                let scheme = &line[abs_start..scheme_end];
+                let mut body = &line[scheme_end..url_end];
+                let mut modified = false;
+                let authority_end = body.find(['/', '?', '#']).unwrap_or(body.len());
+                if let Some(at_pos) = body[..authority_end].rfind('@') {
+                    body = &body[at_pos + 1..];
+                    modified = true;
+                }
+                let mut body_out = if let Some(q_pos) = body.find('?') {
+                    modified = true;
+                    format!("{}?…", &body[..q_pos])
+                } else {
+                    body.to_string()
+                };
+                if let Some(f_pos) = body_out.find('#') {
+                    modified = true;
+                    body_out.truncate(f_pos);
+                    body_out.push_str("#…");
+                }
+                if modified {
+                    count += 1;
+                }
+                out.push_str(scheme);
+                out.push_str(&body_out);
+                cursor = url_end;
+            }
+            out.push_str(&line[cursor..]);
+            (out, count)
+        }
+
+        for case in [
+            "http://a@b?q=1#frag",
+            "http://a@b#frag?q=1",
+            "foohttp://a@b",
+            "my_sftp://u:p@h/x?k=v#f",
+            "http://u?p@host",
+            "http://u@v@host/p",
+            "http://http://a@b",
+            "http://a@b)",
+            "HTTPS://USER@HOST/p?a=1",
+            "line1 http://a@b\nline2 https://c:d@e/f?x=1#y\nline3 curl http://plain",
+            "mongodb+srv://u:p@cluster.example.net/db?retryWrites=true#top",
+            "postgresql://admin:pw@db:5432/app",
+            "curl http://x",
+            "no urls here: just text",
+            "://bare",
+        ] {
+            assert_eq!(
+                scrub_urls(case),
+                legacy_scrub_urls(case),
+                "mismatch on case: {case:?}"
+            );
+        }
     }
 }

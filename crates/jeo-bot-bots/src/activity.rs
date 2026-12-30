@@ -22,6 +22,15 @@ impl BotOrchestrator {
         Ok(db.verify_activity_chain()?)
     }
 
+    pub fn activity_reset_latch(
+        &self,
+        actor: &str,
+        reason: &str,
+    ) -> Result<ActivityLogEntry, BotsError> {
+        let db = self.home.open_db()?;
+        Ok(db.reset_activity_tamper_latch(actor, reason)?)
+    }
+
     /// Aggregates upcoming schedules, automations/armed waits, 3d waiting item check-back due dates,
     /// Look-Around slots, and next nightly Memory Tidy-Up window (`03:00–08:00` local).
     pub fn upcoming_queue(&self) -> Result<Vec<UpcomingEntry>, BotsError> {

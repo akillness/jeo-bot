@@ -66,6 +66,7 @@ pub(crate) fn is_wave45_route(path: &str) -> bool {
                 | "/vault/status"
                 | "/vault/revoke"
                 | "/activity"
+                | "/activity/reset-latch"
                 | "/upcoming"
                 | "/spaces"
                 | "/goals"
@@ -89,6 +90,7 @@ pub(crate) fn is_wave45_post_route(path: &str) -> bool {
                 | "/safety/clear-taint"
                 | "/credentials/capture"
                 | "/vault/revoke"
+                | "/activity/reset-latch"
                 | "/spaces"
                 | "/goals"
                 | "/browser/profiles"
@@ -439,6 +441,27 @@ pub(crate) fn handle_wave45_request(
                 }
             }
         }
+        // M-3: Audited owner-only tamper latch reset (auth + CSRF/Origin/Host protected).
+        ("POST", "/activity/reset-latch") => {
+            let v = match parse_json(body) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            let Some(ack) = s_opt(&v, "ack").or_else(|| s_opt(&v, "reason")) else {
+                return (400, "Bad Request", json!({ "error": "missing_ack_reason" }));
+            };
+            match orch.activity_reset_latch("owner_ui", ack) {
+                Ok(entry) => {
+                    let chain = orch.activity_verify_chain().ok();
+                    (
+                        200,
+                        "OK",
+                        json!({ "ok": true, "entry": entry, "chain": chain }),
+                    )
+                }
+                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            }
+        }
         ("GET", "/upcoming") => match orch.upcoming_queue() {
             Ok(items) => (
                 200,
@@ -693,7 +716,7 @@ mod tests {
             serde_json::from_str(r_auth.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         let csrf = auth_json["csrf_token"].as_str().unwrap().to_string();
 
-        // 3. All 12 write routes enforce 403 without CSRF and 403 from foreign Origin
+        // 3. All 13 write routes enforce 403 without CSRF and 403 from foreign Origin
         let post_routes = [
             "/api/ui/approvals/decide",
             "/api/ui/approvals/revoke",
@@ -701,6 +724,7 @@ mod tests {
             "/api/ui/safety/clear-taint",
             "/api/ui/credentials/capture",
             "/api/ui/vault/revoke",
+            "/api/ui/activity/reset-latch",
             "/api/ui/spaces",
             "/api/ui/spaces/main/update",
             "/api/ui/goals",

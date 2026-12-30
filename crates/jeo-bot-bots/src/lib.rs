@@ -860,6 +860,18 @@ impl BotOrchestrator {
             }
             _ => None,
         };
+        // H-1: Reject symlinked bot workspace and persist canonical path when it exists.
+        if fs::symlink_metadata(&params.workspace).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(BotsError::InvalidArg(format!(
+                "bot workspace '{}' must not be a symlink",
+                params.workspace.display()
+            )));
+        }
+        let persisted_ws = if params.workspace.is_dir() {
+            fs::canonicalize(&params.workspace).unwrap_or_else(|_| params.workspace.clone())
+        } else {
+            params.workspace
+        };
         let ts = now_iso();
         let cfg = BotConfig {
             version: 1,
@@ -867,7 +879,7 @@ impl BotOrchestrator {
             name: params.name,
             description: params.description.unwrap_or_default(),
             access_mode: params.access_mode,
-            workspace: params.workspace.to_string_lossy().to_string(),
+            workspace: persisted_ws.to_string_lossy().to_string(),
             model,
             provider,
             agent: params.agent,
@@ -910,7 +922,18 @@ impl BotOrchestrator {
             bot.access_mode = v;
         }
         if let Some(v) = params.workspace {
-            bot.workspace = v.to_string_lossy().to_string();
+            if fs::symlink_metadata(&v).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(BotsError::InvalidArg(format!(
+                    "bot workspace '{}' must not be a symlink",
+                    v.display()
+                )));
+            }
+            let persisted = if v.is_dir() {
+                fs::canonicalize(&v).unwrap_or(v)
+            } else {
+                v
+            };
+            bot.workspace = persisted.to_string_lossy().to_string();
         }
         let prev_agent = bot.agent.or_else(|| {
             bot.provider
@@ -1423,6 +1446,12 @@ impl BotOrchestrator {
                 .clone()
                 .or_else(|| bot.coding_workspace.as_deref().map(PathBuf::from))
                 .unwrap_or_else(|| PathBuf::from(&bot.workspace));
+            if std::fs::symlink_metadata(&ws).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(BotsError::InvalidArg(format!(
+                    "workspace path must not be a symlink: {}",
+                    ws.display()
+                )));
+            }
             let bot_model_for_coding = if bot
                 .provider
                 .as_deref()
@@ -1576,6 +1605,17 @@ impl BotOrchestrator {
             ),
             None => assembled.system_prompt,
         };
+        let chat_ws = opts
+            .workspace_override
+            .as_deref()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(&bot.workspace));
+        if std::fs::symlink_metadata(&chat_ws).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(BotsError::InvalidArg(format!(
+                "workspace path must not be a symlink: {}",
+                chat_ws.display()
+            )));
+        }
         let req = ChatRequest {
             bot_slug: bot.slug.clone(),
             system_prompt: effective_system_prompt,

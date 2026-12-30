@@ -11,9 +11,9 @@
 
 use crate::{BotOrchestrator, BotsError};
 use jeo_bot_policy::{
-    canonical_url_origin, derive_legacy_pass1_vault_key, derive_vault_key_from_passphrase,
-    hex_decode, redact_secrets, validate_vault_capture_input, vault_open, vault_seal,
-    VaultCryptoError,
+    canonical_url_origin, derive_existing_vault_key_from_passphrase, derive_legacy_pass1_vault_key,
+    derive_vault_key_from_passphrase, hex_decode, redact_secrets, validate_vault_capture_input,
+    vault_open, vault_seal, VaultCryptoError,
 };
 use jeo_bot_store::{
     ensure_private_dir, now_iso, random_hex, write_private_file, NewActivityEvent,
@@ -88,18 +88,28 @@ fn ensure_private_key_permissions(path: &Path) -> Result<(), BotsError> {
     Ok(())
 }
 
-type LoadedVaultKey = ([u8; 32], Option<[u8; 32]>, String);
+type LoadedVaultKey = ([u8; 32], Option<[u8; 32]>, String, Option<String>);
 
-fn load_or_create_vault_key(home_root: &Path) -> Result<LoadedVaultKey, BotsError> {
+fn load_or_create_vault_key(
+    home_root: &Path,
+    vault_exists: bool,
+) -> Result<LoadedVaultKey, BotsError> {
     if let Ok(env_val) = std::env::var("JEO_BOT_VAULT_KEY") {
         let trimmed = env_val.trim();
         if !trimmed.is_empty() {
+            if vault_exists {
+                // M-4: Allow opening/capturing/revoking existing Pass-1/Pass-2 weak-key vaults!
+                let (key, legacy, warning) = derive_existing_vault_key_from_passphrase(trimmed)
+                    .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+                return Ok((key, legacy, "env:JEO_BOT_VAULT_KEY".to_string(), warning));
+            }
+            // Strict policy strictly for NEW vault creation.
             let key = derive_vault_key_from_passphrase(trimmed)
                 .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
             let legacy = derive_legacy_pass1_vault_key(trimmed)
                 .ok()
                 .filter(|lk| lk != &key);
-            return Ok((key, legacy, "env:JEO_BOT_VAULT_KEY".to_string()));
+            return Ok((key, legacy, "env:JEO_BOT_VAULT_KEY".to_string(), None));
         }
     }
 
@@ -114,14 +124,14 @@ fn load_or_create_vault_key(home_root: &Path) -> Result<LoadedVaultKey, BotsErro
         })?;
         let mut key = [0u8; 32];
         key.copy_from_slice(&bytes);
-        return Ok((key, None, "file:vault.key(0600)".to_string()));
+        return Ok((key, None, "file:vault.key(0600)".to_string(), None));
     }
     let key_hex = random_hex(32)?;
     write_private_file(&key_path, key_hex.as_bytes())?;
     let bytes = hex_decode(&key_hex).expect("random_hex(32) yields valid 32 bytes");
     let mut key = [0u8; 32];
     key.copy_from_slice(&bytes);
-    Ok((key, None, "file:vault.key(0600)".to_string()))
+    Ok((key, None, "file:vault.key(0600)".to_string(), None))
 }
 
 /// M-3: Decrypts `vault.enc`; on `AuthFailed` with a PBKDF2 env key, falls back to the
@@ -198,23 +208,42 @@ impl BotOrchestrator {
     pub fn vault_status(&self, space_slug: Option<&str>) -> Result<VaultStatusSummary, BotsError> {
         let vault_path = self.home.root.join(VAULT_FILE_NAME);
         let key_path = self.home.root.join(VAULT_KEY_FILE_NAME);
-        let (key_source, vault_key_mode_ok, vault_key_mode_octal) =
-            if std::env::var("JEO_BOT_VAULT_KEY")
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty())
-            {
-                ("env:JEO_BOT_VAULT_KEY".to_string(), true, None)
+        let (key_source, vault_key_mode_ok, vault_key_mode_octal, key_warning) = if let Ok(
+            env_val,
+        ) =
+            std::env::var("JEO_BOT_VAULT_KEY")
+        {
+            if !env_val.trim().is_empty() {
+                let warn = derive_vault_key_from_passphrase(env_val.trim())
+                        .err()
+                        .map(|e| {
+                            format!(
+                                "legacy or weak vault key in use ({e}); consider rotating to a strong key"
+                            )
+                        });
+                ("env:JEO_BOT_VAULT_KEY".to_string(), true, None, warn)
             } else if key_path.exists() {
                 match file_mode_octal(&key_path) {
                     Some((mode, octal)) => {
                         let ok = (mode & 0o077) == 0;
-                        (format!("file:vault.key({octal})"), ok, Some(octal))
+                        (format!("file:vault.key({octal})"), ok, Some(octal), None)
                     }
-                    None => ("file:vault.key(invalid)".to_string(), false, None),
+                    None => ("file:vault.key(invalid)".to_string(), false, None, None),
                 }
             } else {
-                ("uninitialized".to_string(), true, None)
-            };
+                ("uninitialized".to_string(), true, None, None)
+            }
+        } else if key_path.exists() {
+            match file_mode_octal(&key_path) {
+                Some((mode, octal)) => {
+                    let ok = (mode & 0o077) == 0;
+                    (format!("file:vault.key({octal})"), ok, Some(octal), None)
+                }
+                None => ("file:vault.key(invalid)".to_string(), false, None, None),
+            }
+        } else {
+            ("uninitialized".to_string(), true, None, None)
+        };
         let db = self.home.open_db()?;
         let entries = db.list_vault_entries(space_slug)?;
         let active_entries = entries.iter().filter(|e| e.revoked_at.is_none()).count();
@@ -226,6 +255,7 @@ impl BotOrchestrator {
             vault_key_mode_ok,
             vault_key_mode_octal,
             key_source,
+            key_warning,
             keychain_touched: false,
             active_entries,
             revoked_entries,
@@ -285,11 +315,15 @@ impl BotOrchestrator {
 
         let lock_path = self.home.root.join(VAULT_LOCK_FILE_NAME);
         let mut inner_err: Option<BotsError> = None;
+        let mut key_warning_out: Option<String> = None;
         let lock_res = self.home.with_private_file_lock(&lock_path, "vault", || {
             let op = (|| -> Result<(), BotsError> {
-                let (master_key, legacy_key, _src) = load_or_create_vault_key(&self.home.root)?;
                 let vault_path = self.home.root.join(VAULT_FILE_NAME);
-                let prev_bytes = if vault_path.exists() {
+                let vault_exists = vault_path.exists();
+                let (master_key, legacy_key, _src, key_warn) =
+                    load_or_create_vault_key(&self.home.root, vault_exists)?;
+                key_warning_out = key_warn;
+                let prev_bytes = if vault_exists {
                     ensure_regular_non_symlink(&vault_path)?;
                     Some(fs::read(&vault_path)?)
                 } else {
@@ -343,6 +377,7 @@ impl BotOrchestrator {
             handle,
             entry: meta,
             secret_echoed: false,
+            key_warning: key_warning_out,
         })
     }
 
@@ -353,7 +388,9 @@ impl BotOrchestrator {
         let mut updated_out: Option<VaultEntryMetadata> = None;
         let lock_res = self.home.with_private_file_lock(&lock_path, "vault", || {
             let op = (|| -> Result<Option<VaultEntryMetadata>, BotsError> {
-                let (master_key, legacy_key, _src) = load_or_create_vault_key(&self.home.root)?;
+                let vault_exists = self.home.root.join(VAULT_FILE_NAME).exists();
+                let (master_key, legacy_key, _src, _warn) =
+                    load_or_create_vault_key(&self.home.root, vault_exists)?;
                 let mut store =
                     read_vault_store(&self.home.root, &master_key, legacy_key.as_ref())?;
                 if store.secrets.remove(trimmed).is_some() {
@@ -431,7 +468,9 @@ impl BotOrchestrator {
         let mut secret_out: Option<String> = None;
         let lock_res = self.home.with_private_file_lock(&lock_path, "vault", || {
             let op = (|| -> Result<String, BotsError> {
-                let (master_key, legacy_key, _src) = load_or_create_vault_key(&self.home.root)?;
+                let vault_exists = self.home.root.join(VAULT_FILE_NAME).exists();
+                let (master_key, legacy_key, _src, _warn) =
+                    load_or_create_vault_key(&self.home.root, vault_exists)?;
                 let store = read_vault_store(&self.home.root, &master_key, legacy_key.as_ref())?;
                 store.secrets.get(id).cloned().ok_or_else(|| {
                     BotsError::InvalidArg("vault secret missing from vault.enc".into())

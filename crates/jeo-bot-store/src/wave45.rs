@@ -190,6 +190,10 @@ struct ActivityHeadCheckpoint {
     row_count: usize,
     last_entry_hash: String,
     #[serde(default)]
+    prev_seq: i64,
+    #[serde(default)]
+    prev_entry_hash: String,
+    #[serde(default)]
     tamper_detected: bool,
     #[serde(default)]
     tamper_reason: Option<String>,
@@ -343,6 +347,30 @@ fn compute_checkpoint_hmac(
     hex_encode(&hmac_sha256(key, &buf))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compute_head_hmac_v4(
+    key: &[u8; 32],
+    last_seq: i64,
+    row_count: usize,
+    last_entry_hash: &str,
+    prev_seq: i64,
+    prev_entry_hash: &str,
+    tamper_detected: bool,
+    tamper_reason: Option<&str>,
+) -> String {
+    let mut buf = Vec::with_capacity(224);
+    push_lp_str(&mut buf, "jeo-activity-head-v4");
+    buf.extend_from_slice(&4u32.to_be_bytes());
+    buf.extend_from_slice(&last_seq.to_be_bytes());
+    buf.extend_from_slice(&(row_count as u64).to_be_bytes());
+    push_lp_str(&mut buf, last_entry_hash);
+    buf.extend_from_slice(&prev_seq.to_be_bytes());
+    push_lp_str(&mut buf, prev_entry_hash);
+    buf.push(u8::from(tamper_detected));
+    push_lp_opt(&mut buf, tamper_reason);
+    hex_encode(&hmac_sha256(key, &buf))
+}
+
 fn verify_head_checkpoint_hmac(key: &[u8; 32], cp: &ActivityHeadCheckpoint) -> bool {
     let expected = match cp.version {
         2 => compute_head_hmac_v2(key, 2, cp.last_seq, cp.row_count, &cp.last_entry_hash),
@@ -353,6 +381,16 @@ fn verify_head_checkpoint_hmac(key: &[u8; 32], cp: &ActivityHeadCheckpoint) -> b
             cp.last_seq,
             cp.row_count,
             &cp.last_entry_hash,
+            cp.tamper_detected,
+            cp.tamper_reason.as_deref(),
+        ),
+        4 => compute_head_hmac_v4(
+            key,
+            cp.last_seq,
+            cp.row_count,
+            &cp.last_entry_hash,
+            cp.prev_seq,
+            &cp.prev_entry_hash,
             cp.tamper_detected,
             cp.tamper_reason.as_deref(),
         ),
@@ -430,6 +468,59 @@ fn load_or_create_activity_key(home_root: &Path) -> Result<[u8; 32], StoreError>
     Ok(key)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn write_activity_head_v4(
+    home_root: &Path,
+    key: &[u8; 32],
+    last_seq: i64,
+    row_count: usize,
+    last_entry_hash: &str,
+    prev_seq: i64,
+    prev_entry_hash: &str,
+    tamper_detected: bool,
+    tamper_reason: Option<&str>,
+) -> Result<(), StoreError> {
+    let hmac = compute_head_hmac_v4(
+        key,
+        last_seq,
+        row_count,
+        last_entry_hash,
+        prev_seq,
+        prev_entry_hash,
+        tamper_detected,
+        tamper_reason,
+    );
+    let cp = ActivityHeadCheckpoint {
+        version: 4,
+        last_seq,
+        row_count,
+        last_entry_hash: last_entry_hash.to_string(),
+        prev_seq,
+        prev_entry_hash: prev_entry_hash.to_string(),
+        tamper_detected,
+        tamper_reason: tamper_reason.map(str::to_string),
+        hmac,
+    };
+    let bytes = serde_json::to_vec_pretty(&cp)?;
+    write_private_file(&home_root.join(ACTIVITY_HEAD_FILE_NAME), &bytes)?;
+    // M-3: Clean up any orphaned `activity-head.tmp.*` files left behind by prior killed writes
+    // (safe because caller holds exclusive `activity-head.lock`).
+    if let Ok(entries) = fs::read_dir(home_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("activity-head.tmp.") {
+                let p = entry.path();
+                if fs::symlink_metadata(&p)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn write_activity_head(
     home_root: &Path,
     key: &[u8; 32],
@@ -439,28 +530,17 @@ fn write_activity_head(
     tamper_detected: bool,
     tamper_reason: Option<&str>,
 ) -> Result<(), StoreError> {
-    let hmac = compute_checkpoint_hmac(
+    write_activity_head_v4(
+        home_root,
         key,
-        "jeo-activity-head-v3",
-        3,
         last_seq,
         row_count,
         last_entry_hash,
+        last_seq.saturating_sub(1),
+        "",
         tamper_detected,
         tamper_reason,
-    );
-    let cp = ActivityHeadCheckpoint {
-        version: 3,
-        last_seq,
-        row_count,
-        last_entry_hash: last_entry_hash.to_string(),
-        tamper_detected,
-        tamper_reason: tamper_reason.map(str::to_string),
-        hmac,
-    };
-    let bytes = serde_json::to_vec_pretty(&cp)?;
-    write_private_file(&home_root.join(ACTIVITY_HEAD_FILE_NAME), &bytes)?;
-    Ok(())
+    )
 }
 
 fn write_activity_hwm(
@@ -487,6 +567,8 @@ fn write_activity_hwm(
         last_seq,
         row_count,
         last_entry_hash: last_entry_hash.to_string(),
+        prev_seq: last_seq.saturating_sub(1),
+        prev_entry_hash: String::new(),
         tamper_detected,
         tamper_reason: tamper_reason.map(str::to_string),
         hmac,
@@ -573,6 +655,258 @@ fn read_activity_db_stats(conn: &Connection) -> Result<(i64, usize, String), Sto
     Ok((max_seq, count.max(0) as usize, last_hash))
 }
 
+fn verify_db_row_hmac_matches(
+    conn: &Connection,
+    key: &[u8; 32],
+    seq: i64,
+) -> Option<ActivityLogEntry> {
+    let entry = conn
+        .query_row(
+            "SELECT seq, prev_hash, entry_hash, space_slug, bot_slug, actor,
+                    category, action, provenance_tier, safety_verdict, summary,
+                    receipt_hash, created_at
+             FROM activity_log WHERE seq = ?1",
+            params![seq],
+            row_to_activity,
+        )
+        .optional()
+        .ok()??;
+    let computed = compute_activity_hash_keyed(
+        key,
+        entry.seq,
+        &entry.prev_hash,
+        entry.space_slug.as_deref(),
+        entry.bot_slug.as_deref(),
+        &entry.actor,
+        &entry.category,
+        &entry.action,
+        &entry.provenance_tier,
+        &entry.safety_verdict,
+        &entry.summary,
+        entry.receipt_hash.as_deref(),
+        &entry.created_at,
+    );
+    constant_time_eq(computed.as_bytes(), entry.entry_hash.as_bytes()).then_some(entry)
+}
+
+fn verify_full_db_chain_matches(
+    conn: &Connection,
+    key: &[u8; 32],
+    anchor_seq: i64,
+    anchor_hash: &str,
+) -> bool {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT seq, prev_hash, entry_hash, space_slug, bot_slug, actor,
+                category, action, provenance_tier, safety_verdict, summary,
+                receipt_hash, created_at
+         FROM activity_log
+         ORDER BY seq ASC",
+    ) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], row_to_activity) else {
+        return false;
+    };
+    let mut expected_seq = 1i64;
+    let mut expected_prev = ACTIVITY_GENESIS_HASH.to_string();
+    let mut saw_anchor = anchor_seq == 0 && anchor_hash == ACTIVITY_GENESIS_HASH;
+    for r in rows {
+        let Ok(e) = r else {
+            return false;
+        };
+        if e.seq != expected_seq
+            || !constant_time_eq(e.prev_hash.as_bytes(), expected_prev.as_bytes())
+        {
+            return false;
+        }
+        let computed = compute_activity_hash_keyed(
+            key,
+            e.seq,
+            &e.prev_hash,
+            e.space_slug.as_deref(),
+            e.bot_slug.as_deref(),
+            &e.actor,
+            &e.category,
+            &e.action,
+            &e.provenance_tier,
+            &e.safety_verdict,
+            &e.summary,
+            e.receipt_hash.as_deref(),
+            &e.created_at,
+        );
+        if !constant_time_eq(computed.as_bytes(), e.entry_hash.as_bytes()) {
+            return false;
+        }
+        if e.seq == anchor_seq && constant_time_eq(e.entry_hash.as_bytes(), anchor_hash.as_bytes())
+        {
+            saw_anchor = true;
+        }
+        expected_prev = e.entry_hash;
+        expected_seq += 1;
+    }
+    saw_anchor
+}
+
+/// M-3: Verifies whether DB matches `head` exactly OR is 1 row ahead via a crash-recovered
+/// post-COMMIT append whose keyed HMAC validly chains from `head.last_entry_hash`.
+/// NEVER treats `db_max_seq < cp.last_seq` as clean (that detects R2 tail deletion!).
+fn db_matches_head_or_crash_ahead(
+    conn: &Connection,
+    key: &[u8; 32],
+    cp: &ActivityHeadCheckpoint,
+    db_max_seq: i64,
+    db_count: usize,
+    db_last_hash: &str,
+) -> bool {
+    if cp.last_seq == db_max_seq
+        && cp.row_count == db_count
+        && constant_time_eq(cp.last_entry_hash.as_bytes(), db_last_hash.as_bytes())
+    {
+        return true;
+    }
+    if db_max_seq == cp.last_seq.saturating_add(1) && db_count == cp.row_count.saturating_add(1) {
+        let anchor_ok = if cp.last_seq == 0 {
+            constant_time_eq(
+                cp.last_entry_hash.as_bytes(),
+                ACTIVITY_GENESIS_HASH.as_bytes(),
+            )
+        } else {
+            verify_db_row_hmac_matches(conn, key, cp.last_seq).is_some_and(|r| {
+                constant_time_eq(r.entry_hash.as_bytes(), cp.last_entry_hash.as_bytes())
+            })
+        };
+        if anchor_ok {
+            if let Some(tip) = verify_db_row_hmac_matches(conn, key, db_max_seq) {
+                return constant_time_eq(tip.prev_hash.as_bytes(), cp.last_entry_hash.as_bytes())
+                    && constant_time_eq(tip.entry_hash.as_bytes(), db_last_hash.as_bytes());
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assess_activity_consistency(
+    conn: &Connection,
+    key: &[u8; 32],
+    head: &CheckpointState,
+    hwm: &CheckpointState,
+    db_max_seq: i64,
+    db_count: usize,
+    db_last_hash: &str,
+    key_existed_before: bool,
+) -> (bool, Option<String>) {
+    // Sticky latch: preserve any pre-existing tamper marker until explicit owner reset-latch!
+    if let CheckpointState::Valid(cp) = head {
+        if cp.tamper_detected {
+            return (
+                true,
+                Some(
+                    cp.tamper_reason
+                        .clone()
+                        .unwrap_or_else(|| "persistent_tamper_latched".into()),
+                ),
+            );
+        }
+    }
+    if let CheckpointState::Valid(h) = hwm {
+        if h.tamper_detected {
+            return (
+                true,
+                Some(
+                    h.tamper_reason
+                        .clone()
+                        .unwrap_or_else(|| "persistent_tamper_latched".into()),
+                ),
+            );
+        }
+    }
+    if let CheckpointState::Corrupt(r) = head {
+        return (true, Some(r.clone()));
+    }
+    if let CheckpointState::Corrupt(r) = hwm {
+        return (true, Some(r.clone()));
+    }
+    if let CheckpointState::Valid(cp) = head {
+        if !db_matches_head_or_crash_ahead(conn, key, cp, db_max_seq, db_count, db_last_hash) {
+            return (
+                true,
+                Some(format!(
+                    "pre_append_head_mismatch: expected seq={}/count={}, db seq={db_max_seq}/count={db_count}",
+                    cp.last_seq, cp.row_count
+                )),
+            );
+        }
+    }
+    if let CheckpointState::Valid(h) = hwm {
+        if db_max_seq < h.last_seq || db_count < h.row_count {
+            return (
+                true,
+                Some(format!(
+                    "pre_append_hwm_mismatch: expected seq={}/count={}, db seq={db_max_seq}/count={db_count}",
+                    h.last_seq, h.row_count
+                )),
+            );
+        } else if db_max_seq == h.last_seq {
+            if h.row_count != db_count
+                || !constant_time_eq(h.last_entry_hash.as_bytes(), db_last_hash.as_bytes())
+            {
+                return (
+                    true,
+                    Some(format!(
+                        "pre_append_hwm_mismatch: expected seq={}/count={}, db seq={db_max_seq}/count={db_count}",
+                        h.last_seq, h.row_count
+                    )),
+                );
+            }
+        } else {
+            // M-3: `db_max_seq > h.last_seq` (e.g. Pass-2 daemon appended without updating HWM).
+            // Accept ONLY when `head` is valid AND the full DB HMAC chain verifies through `h`.
+            let head_valid = matches!(head, CheckpointState::Valid(_));
+            if !head_valid
+                || !verify_full_db_chain_matches(conn, key, h.last_seq, &h.last_entry_hash)
+            {
+                return (
+                    true,
+                    Some(format!(
+                        "pre_append_hwm_mismatch: unverified rows ahead of hwm seq={}/count={}, db seq={db_max_seq}/count={db_count}",
+                        h.last_seq, h.row_count
+                    )),
+                );
+            }
+        }
+    }
+    if matches!(head, CheckpointState::Missing) {
+        if db_count > 0 {
+            return (
+                true,
+                Some(format!(
+                    "pre_append_missing_head: activity-head.json missing while db has {db_count} row(s)"
+                )),
+            );
+        }
+        if matches!(hwm, CheckpointState::Valid(h) if h.row_count > 0) {
+            return (
+                true,
+                Some(
+                    "pre_append_wipe_detected: activity-head.json missing and db empty despite hwm"
+                        .into(),
+                ),
+            );
+        }
+        if key_existed_before {
+            return (
+                true,
+                Some(
+                    "pre_append_head_deleted: activity.key exists while activity-head.json missing"
+                        .into(),
+                ),
+            );
+        }
+    }
+    (false, None)
+}
+
 fn merge_tamper_latch(
     head: &CheckpointState,
     hwm: &CheckpointState,
@@ -581,7 +915,7 @@ fn merge_tamper_latch(
     db_last_hash: &str,
     key_existed_before: bool,
 ) -> (bool, Option<String>) {
-    // Sticky latch: preserve any pre-existing tamper marker forever!
+    // Kept for schema v9 upgrade seeding when no connection-level HMAC check is needed.
     if let CheckpointState::Valid(cp) = head {
         if cp.tamper_detected {
             return (
@@ -1225,6 +1559,21 @@ impl StateDb {
         expires_at: Option<&str>,
     ) -> Result<Option<SentinelApprovalRecord>, StoreError> {
         let _ = self.expire_stale_sentinel_approvals()?;
+        // L-4: Refuse `--scope space` approval when the approval is not bound to any space.
+        if approve && scope == ApprovalScope::Space {
+            if let Some(cur) = self.get_sentinel_approval(id)? {
+                let has_space = cur
+                    .space_slug
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                if !has_space {
+                    return Err(StoreError::InvalidArg(
+                        "cannot approve with --scope space because this approval is not bound to a space; use --scope once, 15m, or session instead".into(),
+                    ));
+                }
+            }
+        }
         let status = if approve {
             ApprovalDecisionStatus::Approved
         } else {
@@ -1272,6 +1621,16 @@ impl StateDb {
             return Ok(None);
         }
         self.get_sentinel_approval(id)
+    }
+
+    /// L-3: Atomically marks a `Once` Sentinel approval consumed (returns `true` if newly consumed).
+    pub fn mark_sentinel_approval_consumed(&self, id: &str) -> Result<bool, StoreError> {
+        let now = now_iso();
+        let changed = self.conn.execute(
+            "UPDATE sentinel_approvals SET consumed = 1, updated_at = ?2 WHERE id = ?1 AND consumed = 0",
+            params![id, now],
+        )?;
+        Ok(changed > 0)
     }
 
     /// L-8: Finds an existing unexpired `pending` approval matching all 6 binding fields
@@ -1600,96 +1959,164 @@ impl StateDb {
                 let key_existed_before =
                     key_path.exists() || fs::symlink_metadata(&key_path).is_ok();
                 let key = load_or_create_activity_key(home_root)?;
-                self.with_savepoint("sp_activity_append", |conn| {
-                    // H-2: Verify external head + secondary HWM BEFORE inserting so an ordinary
-                    // append NEVER overwrites prior deletion/truncation/wipe/head-tamper evidence!
-                    let (db_max_seq, db_count, db_last_hash) = read_activity_db_stats(conn)?;
-                    let head_state = read_activity_head_state(home_root, &key);
-                    let hwm_state = read_activity_hwm_state(conn, &key);
-                    let (tamper_detected, tamper_reason) = merge_tamper_latch(
-                        &head_state,
-                        &hwm_state,
-                        db_max_seq,
-                        db_count,
-                        &db_last_hash,
-                        key_existed_before,
-                    );
-
-                    let seq = db_max_seq + 1;
-                    let prev_hash = db_last_hash;
-                    let clean_summary = redact_secrets(&ev.summary).text;
-                    let created_at = now_iso();
-                    let entry_hash = compute_activity_hash_keyed(
-                        &key,
-                        seq,
-                        &prev_hash,
-                        ev.space_slug.as_deref(),
-                        ev.bot_slug.as_deref(),
-                        &ev.actor,
-                        &ev.category,
-                        &ev.action,
-                        &ev.provenance_tier,
-                        &ev.safety_verdict,
-                        &clean_summary,
-                        ev.receipt_hash.as_deref(),
-                        &created_at,
-                    );
-                    conn.execute(
-                        "INSERT INTO activity_log(
-                            seq, prev_hash, entry_hash, space_slug, bot_slug, actor,
-                            category, action, provenance_tier, safety_verdict, summary,
-                            receipt_hash, created_at
-                         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-                        params![
-                            seq,
-                            prev_hash,
-                            entry_hash,
-                            ev.space_slug,
-                            ev.bot_slug,
-                            ev.actor,
-                            ev.category,
-                            ev.action,
-                            ev.provenance_tier,
-                            ev.safety_verdict,
-                            clean_summary,
-                            ev.receipt_hash,
-                            created_at,
-                        ],
-                    )?;
-                    write_activity_hwm(
-                        conn,
-                        &key,
-                        seq,
-                        db_count + 1,
-                        &entry_hash,
-                        tamper_detected,
-                        tamper_reason.as_deref(),
-                    )?;
-                    write_activity_head(
+                let mut head_state = read_activity_head_state(home_root, &key);
+                let (pre_max_seq, pre_count, pre_last_hash) = read_activity_db_stats(&self.conn)?;
+                let pre_hwm_state = read_activity_hwm_state(&self.conn, &key);
+                // M-3: On brand-new empty DB (no rows, no HWM, missing head), write genesis
+                // `activity-head.json` BEFORE row 1 COMMIT so a SIGKILL mid-row-1 leaves
+                // `db_last.seq == head.seq + 1` (crash-recoverable!). Note: `wipe_and_delete_head`
+                // still has `pre_hwm_state == Valid(last_seq > 0)`, so it STILL latches!
+                if matches!(head_state, CheckpointState::Missing)
+                    && pre_count == 0
+                    && matches!(pre_hwm_state, CheckpointState::Missing)
+                {
+                    write_activity_head_v4(
                         home_root,
                         &key,
-                        seq,
-                        db_count + 1,
-                        &entry_hash,
-                        tamper_detected,
-                        tamper_reason.as_deref(),
+                        0,
+                        0,
+                        ACTIVITY_GENESIS_HASH,
+                        0,
+                        "",
+                        false,
+                        None,
                     )?;
-                    Ok(ActivityLogEntry {
-                        seq,
-                        prev_hash,
-                        entry_hash,
-                        space_slug: ev.space_slug.clone(),
-                        bot_slug: ev.bot_slug.clone(),
-                        actor: ev.actor.clone(),
-                        category: ev.category.clone(),
-                        action: ev.action.clone(),
-                        provenance_tier: ev.provenance_tier.clone(),
-                        safety_verdict: ev.safety_verdict.clone(),
-                        summary: clean_summary,
-                        receipt_hash: ev.receipt_hash.clone(),
-                        created_at,
-                    })
-                })
+                    head_state = read_activity_head_state(home_root, &key);
+                } else if let CheckpointState::Valid(ref cp) = head_state {
+                    // M-3: If the prior append crashed after SQLite COMMIT but before renaming
+                    // `activity-head.json`, flush the verified crash-ahead head FIRST before
+                    // starting the next DB INSERT so consecutive kills can never push head >1 behind!
+                    let hwm_latched =
+                        matches!(pre_hwm_state, CheckpointState::Valid(ref h) if h.tamper_detected);
+                    if !cp.tamper_detected
+                        && !hwm_latched
+                        && pre_max_seq == cp.last_seq.saturating_add(1)
+                        && pre_count == cp.row_count.saturating_add(1)
+                        && db_matches_head_or_crash_ahead(
+                            &self.conn,
+                            &key,
+                            cp,
+                            pre_max_seq,
+                            pre_count,
+                            &pre_last_hash,
+                        )
+                    {
+                        write_activity_head_v4(
+                            home_root,
+                            &key,
+                            pre_max_seq,
+                            pre_count,
+                            &pre_last_hash,
+                            cp.last_seq,
+                            &cp.last_entry_hash,
+                            false,
+                            None,
+                        )?;
+                        head_state = read_activity_head_state(home_root, &key);
+                    }
+                }
+                // M-3: Commit SQLite (row + HWM) FIRST, and ONLY THEN atomically write `activity-head.json`.
+                let (entry, prev_seq, next_count, tamper_detected, tamper_reason) = self
+                    .with_savepoint("sp_activity_append", |conn| {
+                        let (db_max_seq, db_count, db_last_hash) = read_activity_db_stats(conn)?;
+                        let hwm_state = read_activity_hwm_state(conn, &key);
+                        let (tamper_detected, tamper_reason) = assess_activity_consistency(
+                            conn,
+                            &key,
+                            &head_state,
+                            &hwm_state,
+                            db_max_seq,
+                            db_count,
+                            &db_last_hash,
+                            key_existed_before,
+                        );
+
+                        let seq = db_max_seq + 1;
+                        let prev_hash = db_last_hash;
+                        let clean_summary = redact_secrets(&ev.summary).text;
+                        let created_at = now_iso();
+                        let entry_hash = compute_activity_hash_keyed(
+                            &key,
+                            seq,
+                            &prev_hash,
+                            ev.space_slug.as_deref(),
+                            ev.bot_slug.as_deref(),
+                            &ev.actor,
+                            &ev.category,
+                            &ev.action,
+                            &ev.provenance_tier,
+                            &ev.safety_verdict,
+                            &clean_summary,
+                            ev.receipt_hash.as_deref(),
+                            &created_at,
+                        );
+                        conn.execute(
+                            "INSERT INTO activity_log(
+                                seq, prev_hash, entry_hash, space_slug, bot_slug, actor,
+                                category, action, provenance_tier, safety_verdict, summary,
+                                receipt_hash, created_at
+                             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                            params![
+                                seq,
+                                prev_hash,
+                                entry_hash,
+                                ev.space_slug,
+                                ev.bot_slug,
+                                ev.actor,
+                                ev.category,
+                                ev.action,
+                                ev.provenance_tier,
+                                ev.safety_verdict,
+                                clean_summary,
+                                ev.receipt_hash,
+                                created_at,
+                            ],
+                        )?;
+                        let next_count = db_count + 1;
+                        write_activity_hwm(
+                            conn,
+                            &key,
+                            seq,
+                            next_count,
+                            &entry_hash,
+                            tamper_detected,
+                            tamper_reason.as_deref(),
+                        )?;
+                        Ok((
+                            ActivityLogEntry {
+                                seq,
+                                prev_hash,
+                                entry_hash,
+                                space_slug: ev.space_slug.clone(),
+                                bot_slug: ev.bot_slug.clone(),
+                                actor: ev.actor.clone(),
+                                category: ev.category.clone(),
+                                action: ev.action.clone(),
+                                provenance_tier: ev.provenance_tier.clone(),
+                                safety_verdict: ev.safety_verdict.clone(),
+                                summary: clean_summary,
+                                receipt_hash: ev.receipt_hash.clone(),
+                                created_at,
+                            },
+                            db_max_seq,
+                            next_count,
+                            tamper_detected,
+                            tamper_reason,
+                        ))
+                    })?;
+                // SQLite COMMIT succeeded; now atomically fsync + rename `activity-head.json` v4!
+                write_activity_head_v4(
+                    home_root,
+                    &key,
+                    entry.seq,
+                    next_count,
+                    &entry.entry_hash,
+                    prev_seq,
+                    &entry.prev_hash,
+                    tamper_detected,
+                    tamper_reason.as_deref(),
+                )?;
+                Ok(entry)
             });
         }
 
@@ -1848,6 +2275,19 @@ impl StateDb {
         if let Some(ref home_root) = home_opt {
             match read_activity_head_state(home_root, &verify_key) {
                 CheckpointState::Missing => {
+                    let (_, db_count, _) = read_activity_db_stats(&self.conn)?;
+                    let hwm_state = read_activity_hwm_state(&self.conn, &verify_key);
+                    if db_count == 0 && matches!(hwm_state, CheckpointState::Missing) {
+                        return Ok(ActivityChainVerification {
+                            ok: true,
+                            entries_checked: 0,
+                            external_head_verified: true,
+                            expected_count: Some(0),
+                            first_bad_seq: None,
+                            reason: None,
+                            tip_hash: Some(ACTIVITY_GENESIS_HASH.to_string()),
+                        });
+                    }
                     return Ok(ActivityChainVerification {
                         ok: false,
                         entries_checked: 0,
@@ -2002,10 +2442,14 @@ impl StateDb {
 
         let actual_last_seq = expected_seq - 1;
         if let Some(cp) = head_cp_valid {
-            if checked != cp.row_count
-                || actual_last_seq != cp.last_seq
-                || !constant_time_eq(expected_prev.as_bytes(), cp.last_entry_hash.as_bytes())
-            {
+            if !db_matches_head_or_crash_ahead(
+                &self.conn,
+                &verify_key,
+                &cp,
+                actual_last_seq,
+                checked,
+                &expected_prev,
+            ) {
                 return Ok(ActivityChainVerification {
                     ok: false,
                     entries_checked: checked,
@@ -2021,9 +2465,46 @@ impl StateDb {
             }
         }
         if let Some(h) = hwm_cp_valid {
-            if checked != h.row_count
-                || actual_last_seq != h.last_seq
-                || !constant_time_eq(expected_prev.as_bytes(), h.last_entry_hash.as_bytes())
+            if actual_last_seq < h.last_seq || checked < h.row_count {
+                return Ok(ActivityChainVerification {
+                    ok: false,
+                    entries_checked: checked,
+                    external_head_verified: false,
+                    expected_count: Some(h.row_count),
+                    first_bad_seq: Some(actual_last_seq + 1),
+                    reason: Some(format!(
+                        "activity_log mismatch vs state_meta activity_chain_hwm (actual count={checked}/seq={actual_last_seq}, expected count={}/seq={})",
+                        h.row_count, h.last_seq
+                    )),
+                    tip_hash: Some(expected_prev),
+                });
+            }
+            if actual_last_seq == h.last_seq
+                && (checked != h.row_count
+                    || !constant_time_eq(expected_prev.as_bytes(), h.last_entry_hash.as_bytes()))
+            {
+                return Ok(ActivityChainVerification {
+                    ok: false,
+                    entries_checked: checked,
+                    external_head_verified: false,
+                    expected_count: Some(h.row_count),
+                    first_bad_seq: Some(actual_last_seq + 1),
+                    reason: Some(format!(
+                        "activity_log mismatch vs state_meta activity_chain_hwm (actual count={checked}/seq={actual_last_seq}, expected count={}/seq={})",
+                        h.row_count, h.last_seq
+                    )),
+                    tip_hash: Some(expected_prev),
+                });
+            }
+            // M-3: If `actual_last_seq > h.last_seq`, require `head` verified AND anchor hash preserved.
+            if actual_last_seq > h.last_seq
+                && (!external_head_verified
+                    || !verify_full_db_chain_matches(
+                        &self.conn,
+                        &verify_key,
+                        h.last_seq,
+                        &h.last_entry_hash,
+                    ))
             {
                 return Ok(ActivityChainVerification {
                     ok: false,
@@ -2048,6 +2529,205 @@ impl StateDb {
             first_bad_seq: None,
             reason: None,
             tip_hash: Some(expected_prev),
+        })
+    }
+
+    /// M-3: Audited owner-only tamper latch reset. Refuses empty reason, re-chains any surviving
+    /// rows if gaps/bad hashes remain, appends an audited `activity_tamper_latch_reset` row,
+    /// commits SQLite FIRST, then atomically re-syncs `activity-head.json`.
+    pub fn reset_activity_tamper_latch(
+        &self,
+        actor: &str,
+        reason: &str,
+    ) -> Result<ActivityLogEntry, StoreError> {
+        let clean_reason = redact_secrets(reason.trim()).text;
+        if clean_reason.is_empty() {
+            return Err(StoreError::InvalidArg(
+                "reset-latch ack reason must not be empty".into(),
+            ));
+        }
+        let home_opt = self.home_root_dir();
+        if let Some(ref home_root) = home_opt {
+            let bh = BotHome::new(home_root.clone());
+            let lock_path = home_root.join(ACTIVITY_HEAD_LOCK_FILE_NAME);
+            return bh.with_private_file_lock(&lock_path, "activity log", || {
+                let key = load_or_create_activity_key(home_root)?;
+                let (entry, prev_seq, next_count) =
+                    self.with_savepoint("sp_activity_reset_latch", |conn| {
+                        let existing_rows: Vec<ActivityLogEntry> = {
+                            let mut stmt = conn.prepare(
+                                "SELECT seq, prev_hash, entry_hash, space_slug, bot_slug, actor,
+                                        category, action, provenance_tier, safety_verdict, summary,
+                                        receipt_hash, created_at
+                                 FROM activity_log
+                                 ORDER BY seq ASC",
+                            )?;
+                            let rows = stmt.query_map([], row_to_activity)?;
+                            let mut out = Vec::new();
+                            for r in rows {
+                                out.push(r?);
+                            }
+                            out
+                        };
+                        let mut needs_rechain = false;
+                        let mut exp_seq = 1i64;
+                        let mut exp_prev = ACTIVITY_GENESIS_HASH.to_string();
+                        for e in &existing_rows {
+                            let h = compute_activity_hash_keyed(
+                                &key,
+                                e.seq,
+                                &e.prev_hash,
+                                e.space_slug.as_deref(),
+                                e.bot_slug.as_deref(),
+                                &e.actor,
+                                &e.category,
+                                &e.action,
+                                &e.provenance_tier,
+                                &e.safety_verdict,
+                                &e.summary,
+                                e.receipt_hash.as_deref(),
+                                &e.created_at,
+                            );
+                            if e.seq != exp_seq
+                                || !constant_time_eq(e.prev_hash.as_bytes(), exp_prev.as_bytes())
+                                || !constant_time_eq(h.as_bytes(), e.entry_hash.as_bytes())
+                            {
+                                needs_rechain = true;
+                                break;
+                            }
+                            exp_prev = e.entry_hash.clone();
+                            exp_seq += 1;
+                        }
+                        let mut prev_hash = ACTIVITY_GENESIS_HASH.to_string();
+                        let mut last_seq = 0i64;
+                        let surviving = existing_rows.len();
+                        if needs_rechain {
+                            conn.execute("DELETE FROM activity_log", [])?;
+                            for (idx, e) in existing_rows.iter().enumerate() {
+                                let new_seq = (idx as i64) + 1;
+                                let new_hash = compute_activity_hash_keyed(
+                                    &key,
+                                    new_seq,
+                                    &prev_hash,
+                                    e.space_slug.as_deref(),
+                                    e.bot_slug.as_deref(),
+                                    &e.actor,
+                                    &e.category,
+                                    &e.action,
+                                    &e.provenance_tier,
+                                    &e.safety_verdict,
+                                    &e.summary,
+                                    e.receipt_hash.as_deref(),
+                                    &e.created_at,
+                                );
+                                conn.execute(
+                                    "INSERT INTO activity_log(
+                                        seq, prev_hash, entry_hash, space_slug, bot_slug, actor,
+                                        category, action, provenance_tier, safety_verdict, summary,
+                                        receipt_hash, created_at
+                                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                                    params![
+                                        new_seq,
+                                        prev_hash,
+                                        new_hash,
+                                        e.space_slug,
+                                        e.bot_slug,
+                                        e.actor,
+                                        e.category,
+                                        e.action,
+                                        e.provenance_tier,
+                                        e.safety_verdict,
+                                        e.summary,
+                                        e.receipt_hash,
+                                        e.created_at,
+                                    ],
+                                )?;
+                                prev_hash = new_hash;
+                                last_seq = new_seq;
+                            }
+                        } else if let Some(last) = existing_rows.last() {
+                            last_seq = last.seq;
+                            prev_hash = last.entry_hash.clone();
+                        }
+
+                        let seq = last_seq + 1;
+                        let summary = if needs_rechain {
+                            format!(
+                                "owner reset activity tamper latch: {clean_reason} (rechained_rows={surviving})"
+                            )
+                        } else {
+                            format!("owner reset activity tamper latch: {clean_reason}")
+                        };
+                        let created_at = now_iso();
+                        let entry_hash = compute_activity_hash_keyed(
+                            &key,
+                            seq,
+                            &prev_hash,
+                            None,
+                            None,
+                            actor,
+                            "activity",
+                            "activity_tamper_latch_reset",
+                            "user_direct",
+                            "allow",
+                            &summary,
+                            None,
+                            &created_at,
+                        );
+                        conn.execute(
+                            "INSERT INTO activity_log(
+                                seq, prev_hash, entry_hash, space_slug, bot_slug, actor,
+                                category, action, provenance_tier, safety_verdict, summary,
+                                receipt_hash, created_at
+                             ) VALUES (?1,?2,?3,NULL,NULL,?4,'activity','activity_tamper_latch_reset','user_direct','allow',?5,NULL,?6)",
+                            params![seq, prev_hash, entry_hash, actor, summary, created_at],
+                        )?;
+                        let next_count = surviving + 1;
+                        write_activity_hwm(conn, &key, seq, next_count, &entry_hash, false, None)?;
+                        Ok((
+                            ActivityLogEntry {
+                                seq,
+                                prev_hash,
+                                entry_hash,
+                                space_slug: None,
+                                bot_slug: None,
+                                actor: actor.to_string(),
+                                category: "activity".to_string(),
+                                action: "activity_tamper_latch_reset".to_string(),
+                                provenance_tier: "user_direct".to_string(),
+                                safety_verdict: "allow".to_string(),
+                                summary,
+                                receipt_hash: None,
+                                created_at,
+                            },
+                            last_seq,
+                            next_count,
+                        ))
+                    })?;
+                write_activity_head_v4(
+                    home_root,
+                    &key,
+                    entry.seq,
+                    next_count,
+                    &entry.entry_hash,
+                    prev_seq,
+                    &entry.prev_hash,
+                    false,
+                    None,
+                )?;
+                Ok(entry)
+            });
+        }
+        self.append_activity_log(&NewActivityEvent {
+            space_slug: None,
+            bot_slug: None,
+            actor: actor.to_string(),
+            category: "activity".to_string(),
+            action: "activity_tamper_latch_reset".to_string(),
+            provenance_tier: "user_direct".to_string(),
+            safety_verdict: "allow".to_string(),
+            summary: format!("owner reset activity tamper latch: {clean_reason}"),
+            receipt_hash: None,
         })
     }
 
@@ -3058,6 +3738,183 @@ mod tests {
         let again = db.get_sentinel_approval("apr_peek").unwrap().unwrap();
         assert!(!again.consumed);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn activity_commit_before_head_crash_recovery_sticky_tamper_and_reset_latch_m3() {
+        let dir = std::env::temp_dir().join(format!("jeo-store-m3-{}", random_hex(6).unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = StateDb::open(&dir.join("state.db")).unwrap();
+
+        let mk = |summary: &str| NewActivityEvent {
+            space_slug: Some("alpha".into()),
+            bot_slug: Some("coder".into()),
+            actor: "owner".into(),
+            category: "test".into(),
+            action: "ev".into(),
+            provenance_tier: "user_direct".into(),
+            safety_verdict: "allow".into(),
+            summary: summary.into(),
+            receipt_hash: None,
+        };
+
+        let e1 = db.append_activity_log(&mk("one")).unwrap();
+        let head_path = dir.join(ACTIVITY_HEAD_FILE_NAME);
+        let head_after_1 = fs::read_to_string(&head_path).unwrap();
+        // Simulate SIGKILL right after SQLite COMMIT of e2, before writing activity-head.json!
+        let _e2 = db.append_activity_log(&mk("two")).unwrap();
+        fs::write(&head_path, &head_after_1).unwrap();
+        let ver_crash = db.verify_activity_chain().unwrap();
+        assert!(
+            ver_crash.ok,
+            "M-3 crash recovery (db == head + 1 with valid HMAC) must be ok: {ver_crash:?}"
+        );
+        // Next append syncs head FIRST cleanly without latching!
+        let _e3 = db.append_activity_log(&mk("three")).unwrap();
+        assert!(db.verify_activity_chain().unwrap().ok);
+        // Simulate a 2nd consecutive crash right after e3 COMMIT (head=2, db=3), then append e4
+        let head_after_3 = fs::read_to_string(&head_path).unwrap();
+        let e4 = db.append_activity_log(&mk("four")).unwrap();
+        fs::write(&head_path, &head_after_3).unwrap();
+        assert!(db.verify_activity_chain().unwrap().ok);
+        // Verify a forged +2 gap (head=1, db=4) STILL latches permanently!
+        fs::write(&head_path, &head_after_1).unwrap();
+        assert!(!db.verify_activity_chain().unwrap().ok);
+        // Ordinary append MUST latch & keep failing!
+        let _ = db.append_activity_log(&mk("after-gap-tamper")).unwrap();
+        assert!(!db.verify_activity_chain().unwrap().ok);
+
+        // Reset so we also exercise tail deletion (Attack #1): db_max_seq < head.last_seq -> MUST latch!
+        let _ = db
+            .reset_activity_tamper_latch("owner", "reset before tail delete test")
+            .unwrap();
+        assert!(db.verify_activity_chain().unwrap().ok);
+        let tip_seq = db.list_activity_log(None, None, None, 1).unwrap()[0].seq;
+        let _ = db
+            .conn
+            .execute("DELETE FROM activity_log WHERE seq = ?1", params![tip_seq]);
+        let _ = e4;
+        assert!(!db.verify_activity_chain().unwrap().ok);
+        // Ordinary append MUST NOT clear the latch!
+        let _ = db.append_activity_log(&mk("after-tamper")).unwrap();
+        let still_bad = db.verify_activity_chain().unwrap();
+        assert!(
+            !still_bad.ok,
+            "ordinary append must keep tamper latch active: {still_bad:?}"
+        );
+
+        // Empty ack reason refused
+        assert!(db.reset_activity_tamper_latch("owner_cli", "   ").is_err());
+
+        // Valid owner reset-latch recovers cleanly and writes audited row!
+        let reset_ev = db
+            .reset_activity_tamper_latch("owner_cli", "verified maintenance recovery")
+            .unwrap();
+        assert_eq!(reset_ev.action, "activity_tamper_latch_reset");
+        let after_reset = db.verify_activity_chain().unwrap();
+        assert!(
+            after_reset.ok,
+            "expected ok after reset-latch: {after_reset:?}"
+        );
+
+        // Delete head file -> re-verify fails even after e1
+        let _ = e1;
+        fs::remove_file(&head_path).unwrap();
+        assert!(!db.verify_activity_chain().unwrap().ok);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn space_approval_refused_without_space_l4_and_stricter_space_wins_l7() {
+        let dir = std::env::temp_dir().join(format!("jeo-store-l47-{}", random_hex(6).unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = StateDb::open(&dir.join("state.db")).unwrap();
+
+        db.insert_sentinel_approval(&SentinelApprovalRecord {
+            id: "apr_nospace".into(),
+            category: "worker_start".into(),
+            action: "worker_start".into(),
+            resource: "echo hi".into(),
+            resource_digest: canonical_resource_digest("echo hi"),
+            space_slug: None,
+            bot_slug: Some("coder".into()),
+            session_id: Some("bot:coder".into()),
+            provenance_tier: "untrusted".into(),
+            tainted: true,
+            risk_bps: 7000,
+            summary: "no space".into(),
+            scope: ApprovalScope::Once,
+            status: ApprovalDecisionStatus::Pending,
+            consumed: false,
+            decided_by: None,
+            decision_note: None,
+            expires_at: None,
+            receipt_hash: None,
+            created_at: "2026-01-01T00:00:00.000Z".into(),
+            updated_at: "2026-01-01T00:00:00.000Z".into(),
+        })
+        .unwrap();
+        assert!(db
+            .decide_sentinel_approval(
+                "apr_nospace",
+                true,
+                ApprovalScope::Space,
+                "owner",
+                None,
+                Some("2099-01-01T00:00:00.000Z"),
+            )
+            .is_err());
+
+        // L-7: explicit `--space weak` (Off) MUST NOT downgrade bot's `enforce` space!
+        let ws_strict = dir.join("ws-strict");
+        let ws_weak = dir.join("ws-weak");
+        fs::create_dir_all(&ws_strict).unwrap();
+        fs::create_dir_all(&ws_weak).unwrap();
+        db.insert_space(&SpaceRecord {
+            slug: "strict".into(),
+            display_name: "Strict".into(),
+            workspace_path: ws_strict.to_string_lossy().to_string(),
+            default_bot: Some("coder".into()),
+            access_mode: "readonly".into(),
+            kg_namespace: "space:strict".into(),
+            browser_profile_id: None,
+            sandbox_mode: SandboxMode::Enforce,
+            archived: false,
+            created_at: "2026-01-01T00:00:00.000Z".into(),
+            updated_at: "2026-01-01T00:00:00.000Z".into(),
+        })
+        .unwrap();
+        db.insert_space(&SpaceRecord {
+            slug: "weak".into(),
+            display_name: "Weak".into(),
+            workspace_path: ws_weak.to_string_lossy().to_string(),
+            default_bot: None,
+            access_mode: "readonly".into(),
+            kg_namespace: "space:weak".into(),
+            browser_profile_id: None,
+            sandbox_mode: SandboxMode::Off,
+            archived: false,
+            created_at: "2026-01-01T00:00:00.000Z".into(),
+            updated_at: "2026-01-01T00:00:00.000Z".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            crate::resolve_sandbox_mode_for_home(&dir, Some("coder"), Some("weak")).unwrap(),
+            Some(SandboxMode::Enforce)
+        );
+        assert_eq!(
+            crate::resolve_sandbox_mode_for_workspace(&dir, &[ws_strict.as_path()], None, None,)
+                .unwrap(),
+            Some(SandboxMode::Enforce)
+        );
+        assert_eq!(
+            crate::stricter_egress(
+                jeo_bot_types::SandboxEgressPolicy::Allow,
+                jeo_bot_types::SandboxEgressPolicy::Deny
+            ),
+            jeo_bot_types::SandboxEgressPolicy::Deny
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
