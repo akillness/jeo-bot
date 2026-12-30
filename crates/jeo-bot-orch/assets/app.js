@@ -10139,9 +10139,9 @@
     const text = el("div", "team-pick-text");
     text.appendChild(el("strong", "", byHost ? t("teamShape_" + gate.shape) : botName(pick)));
     // The reason of the pick names the rule or the mention, so the gate's sentence adds nothing.
-    // When nobody can take it, only the route knows why.
+    // When nobody can take it, or the one that fits is resting, only the route knows why.
     const named = gate.source === "rule" || gate.source === "mention";
-    const steppedIn = onlyHost && route.source === "fallback_host" && (named || gate.source === "nobody_matches");
+    const steppedIn = onlyHost && route.source === "fallback_host" && (named || gate.source === "nobody_matches" || gate.source === "one_job");
     const why = [steppedIn || (named && !byHost) ? gatePartsText(gate) : gateText(gate)];
     if (!byHost || steppedIn) why.push(teamWhy(route, pick, cfg.host_slug));
     text.appendChild(el("p", "team-why", why.filter(Boolean).join(" ")));

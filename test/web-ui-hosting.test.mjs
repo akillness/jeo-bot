@@ -819,6 +819,23 @@ test("the steps of a run count its parts and do not call that a check", () => {
   }
 });
 
+test("trying a request says which bot would fit but is resting", () => {
+  const { page } = pageParts([
+    ...BASICS, "buildTryResult", "teamWhy", "gateText", "gatePartsText", "bestAway", "reasonInText", "atBot",
+    "matchedWords", "pickText"
+  ], { teamConfig: () => ({ host_slug: "jeo" }), botName: (slug) => slug, teamUi: { page: {} }, state: { lang: "en" }, TEAM_FIT_MIN: 0.3 });
+  const away = { slug: "nubi", eligible: false, score: 0.67, reason: "resting after bad results" };
+  const why = (gate) => {
+    const out = new FakeNode("div");
+    page.buildTryResult(out, { gate });
+    return out.all((n) => n.className === "team-why")[0].textContent;
+  };
+  const resting = { source: "one_job", shape: "direct", route: { source: "fallback_host", detail: "", candidates: [away] } };
+  assert.match(why(resting), /@nubi/, "it names the bot that would fit");
+  assert.ok(!/one job/i.test(why(resting)), why(resting));
+  assert.match(why({ source: "one_job", shape: "direct", route: { source: "skills", detail: "", candidates: [] } }), /one job/i);
+});
+
 test("the editor of a bot shows a starter text in the language of the page", async () => {
   const bot = { name: "Nubi", description: "Researches things. 자료를 찾습니다." };
   for (const [lang, half] of [["en", "Researches things."], ["ko", "자료를 찾습니다."]]) {
