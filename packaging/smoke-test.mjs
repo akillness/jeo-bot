@@ -3,7 +3,7 @@
 //
 // Installs the assets of a release the way a user would, into a temporary HOME, with a local
 // mirror instead of GitHub: the install script for this system, then `bun add -g` of the npm
-// tarball. Fails unless every `jbs --version` prints the expected version.
+// tarball, with and without Node.js. Fails unless every `jbs --version` prints the expected version.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -80,6 +80,15 @@ try {
     const offline = { ...bunEnv, JEO_BOT_NO_DOWNLOAD: "1" };
     for (const name of ["jbs", "jb", "jeobts"]) {
       assert.equal(await run(bin(name), ["--version"], offline), expected);
+    }
+    if (!windows) {
+      // Without Node.js on PATH, the documented command makes plain `jbs` work.
+      const tools = path.join(work, "bun-only");
+      fs.mkdirSync(tools);
+      fs.symlinkSync(await run("bun", ["-e", "console.log(process.execPath)"], bunEnv), path.join(tools, "bun"));
+      const bunOnly = { ...offline, PATH: `${tools}:${path.join(bunEnv.BUN_INSTALL, "bin")}` };
+      assert.equal(await run("bun", [bin("jbs"), "--version"], bunOnly), expected);
+      assert.equal(await run("jbs", ["--version"], bunOnly), expected);
     }
   } else {
     console.log(`no ${path.basename(tarball)} here, skipping the bun install`);

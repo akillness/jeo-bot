@@ -95,7 +95,7 @@ function readManifest() {
     // reported below
   }
   console.error("JeoBts: the installed jeobts package is damaged (bin/native-manifest.json is not valid).");
-  console.error("Install it again, for example: bun add -g jeobts");
+  console.error(`Install it again from ${releasesUrl}`);
   process.exit(1);
 }
 
@@ -311,6 +311,49 @@ async function resolveBinary() {
   return local;
 }
 
+function isOnPath(name) {
+  return (process.env.PATH ?? "")
+    .split(path.delimiter)
+    // `bunx` and `bun run` add a temporary directory whose `node` is Bun itself.
+    .some((dir) => dir && !path.basename(dir).startsWith("bun-node") && isExecutableFile(path.join(dir, name)));
+}
+
+// `bun add -g` links `jbs` to this file, and the first line of this file asks for Node.js. With
+// Bun alone, plain `jbs` therefore fails until this copy asks for Bun instead. Bun's links stay as
+// they are: when other files replace them, Bun 1.5 can no longer update or cleanly remove the package.
+function useBunWithoutNode() {
+  if (!process.versions.bun || process.platform === "win32") return;
+  if (!pkgRoot.endsWith("/install/global/node_modules/jeobts")) return;
+  if (isOnPath("node") || !isOnPath("bun")) return;
+
+  const nodeLine = "#!/usr/bin/env node\n";
+  const temporary = `${scriptPath}.${process.pid}-${randomBytes(6).toString("hex")}.tmp`;
+  const link = path.resolve(pkgRoot, "../../../../bin/jbs");
+  let command = scriptPath;
+  try {
+    if (fs.realpathSync(link) === scriptPath) command = link;
+  } catch {
+    // Bun's commands are in another directory
+  }
+  if (/[^\w/.@+-]/.test(command)) command = `'${command.replace(/'/g, "'\\''")}'`;
+
+  try {
+    const source = fs.readFileSync(scriptPath, "utf8");
+    if (!source.startsWith(nodeLine)) return;
+    // A new file, because this one can share its content with Bun's package cache (hard link).
+    fs.writeFileSync(temporary, `#!/usr/bin/env bun\n${source.slice(nodeLine.length)}`, { flag: "wx" });
+    fs.chmodSync(temporary, fs.statSync(scriptPath).mode & 0o777);
+    fs.renameSync(temporary, scriptPath);
+    console.error("JeoBts: Node.js was not found, so the jbs command now runs with Bun.");
+    console.error(`  After every update with Bun, run this once: bun ${command} --version`);
+  } catch (err) {
+    fs.rmSync(temporary, { force: true });
+    if (tty.isatty(2)) {
+      console.error(`JeoBts: plain jbs needs Node.js here (${err.message}). Use: bun ${command}`);
+    }
+  }
+}
+
 function signalExitCode(signal) {
   const number = os.constants.signals?.[signal];
   return typeof number === "number" ? 128 + number : 1;
@@ -331,6 +374,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   });
 }
 
+useBunWithoutNode();
 const binary = await resolveBinary();
 child = spawn(binary, process.argv.slice(2), {
   stdio: "inherit",
