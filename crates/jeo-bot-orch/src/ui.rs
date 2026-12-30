@@ -25,8 +25,9 @@ use jeo_bot_ai::AgentBinaryOverrides;
 use jeo_bot_bots::{
     channel_env_status, dispatch_owner_channel_prompt, AddChannelParams, AskOptions,
     AuthSelectParams, AuthSelectRole, BotOrchestrator, BotsError, ChannelListenOptions,
-    CodingTaskOptions, CreateBotParams, CreateSessionParams, EditBotParams, KgError, ProviderKind,
-    SkillHitlAction, SubmitTaskOptions, TaskExecutor, UpdateChannelParams, UpdateSessionParams,
+    ChatOutcome, ChatSubmission, CodingTaskOptions, CreateBotParams, CreateSessionParams,
+    EditBotParams, KgError, ProviderKind, SkillHitlAction, SubmitTaskOptions, TaskExecutor,
+    UpdateChannelParams, UpdateSessionParams,
 };
 use jeo_bot_policy::env_filter::{is_invisible_or_bidi_char, REDACTED_LINE_MARKER};
 use jeo_bot_policy::{
@@ -40,9 +41,9 @@ use jeo_bot_store::{now_iso, random_hex, BotHome, StateDb, StoreError, SCHEMA_VE
 use jeo_bot_types::{
     mask_email_in_text, parse_execution_mode, redact_workspace_display, sanitize_agent_text,
     AccessMode, AgentRole, BotConfig, BotSessionRecord, ChannelKind, ChannelListenerSnapshot,
-    CliAgentKind, ExecutionMode, JevRuntimeMode, LoginRouterSnapshot, RequestOrigin, RouterConfig,
-    RouterProfile, SessionKind, SessionStatus, TaskEventRecord, TaskRecord, TaskState,
-    ThinkingLevel,
+    CliAgentKind, DelegationOrigin, ExecutionMode, JevRuntimeMode, LoginRouterSnapshot,
+    RequestOrigin, RouterConfig, RouterProfile, SessionKind, SessionStatus, TaskEventRecord,
+    TaskRecord, TaskState, ThinkingLevel,
 };
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
@@ -59,6 +60,7 @@ use std::time::{Duration, Instant};
 mod host_loops;
 pub(crate) mod hosting;
 pub(crate) mod static_assets;
+pub(crate) mod team;
 
 pub const DEFAULT_UI_PORT: u16 = 4789;
 pub const MAX_SSE_CONNS: usize = 16;
@@ -6597,20 +6599,29 @@ fn handle_ui_submit_task(
         require_confirm,
         http_origin: true,
     };
-    let result = match ui_state.executor {
-        Some(ref exec) => exec.submit_task(&bot_slug, &prompt, submit_opts),
-        None => orch.submit_task_headless(&bot_slug, &prompt, submit_opts),
+    // The page continues the latest turn by itself; only a parent the owner picked counts.
+    let auto_parent = parsed
+        .get("auto_parent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let chat = ChatSubmission {
+        bot_slug,
+        prompt,
+        opts: submit_opts,
+        origin: DelegationOrigin::Web,
+        auto_parent,
     };
-    match result {
-        Ok(task) => {
-            if session_id.is_some() {
+    match orch.submit_chat_or_team(ui_state.executor.as_deref(), chat) {
+        Ok(outcome) => {
+            if session_id.is_some() || matches!(outcome, ChatOutcome::Run(_)) {
                 ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
             }
+            let (status, reason, payload) = team::chat_outcome_json(home, &outcome);
             write_ui_json_scrub(
                 stream,
-                201,
-                "Created",
-                &json!({ "task": sanitize_task_for_ui_with_home(home, &task) }),
+                status,
+                reason,
+                &Value::Object(payload),
                 &[],
                 Some(server_token),
             )
@@ -8974,12 +8985,15 @@ fn handle_ui_sessions_dispatch(
                 require_confirm,
                 http_origin: true,
             };
-            let result = match ui_state.executor {
-                Some(ref exec) => exec.submit_task(&session.bot_slug, &prompt, submit_opts),
-                None => orch.submit_task_headless(&session.bot_slug, &prompt, submit_opts),
+            let chat = ChatSubmission {
+                bot_slug: session.bot_slug.clone(),
+                prompt,
+                opts: submit_opts,
+                origin: DelegationOrigin::Web,
+                auto_parent: true,
             };
-            match result {
-                Ok(task) => {
+            match orch.submit_chat_or_team(ui_state.executor.as_deref(), chat) {
+                Ok(outcome) => {
                     ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
                     let updated_sess = orch
                         .session_get(&session.id)
@@ -8987,15 +9001,14 @@ fn handle_ui_sessions_dispatch(
                         .flatten()
                         .unwrap_or(session);
                     let sess_json = load_enriched_session_json(home, ui_state, &updated_sess);
+                    let (status, reason, mut payload) = team::chat_outcome_json(home, &outcome);
+                    payload.insert("kind".to_string(), json!("direct"));
+                    payload.insert("session".to_string(), sess_json);
                     write_ui_json_scrub(
                         stream,
-                        201,
-                        "Created",
-                        &json!({
-                            "kind": "direct",
-                            "session": sess_json,
-                            "task": sanitize_task_for_ui_with_home(home, &task),
-                        }),
+                        status,
+                        reason,
+                        &Value::Object(payload),
                         &[],
                         Some(server_token),
                     )

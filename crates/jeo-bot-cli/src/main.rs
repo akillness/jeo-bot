@@ -4,12 +4,13 @@ mod auth;
 mod evolve;
 mod host;
 mod provider;
+mod team_chat;
 mod tui;
 
 use jeo_bot_bots::{
     estimate_tokens, probe_claude_cli, AddChannelParams, AddRouteParams, AskOptions,
-    BotOrchestrator, ChannelListenOptions, ChatMessage, CreateBotParams, EditBotParams,
-    ProviderKind, SubmitTaskOptions, TaskExecutor,
+    BotOrchestrator, ChannelListenOptions, ChatMessage, ChatOutcome, ChatSubmission,
+    CreateBotParams, EditBotParams, ProviderKind, SubmitTaskOptions, TaskExecutor,
 };
 use jeo_bot_orch::{
     list_backends, orch_status, probe_tmux, serve_ui_with, serve_with, HostOptions, ServeConfig,
@@ -23,8 +24,8 @@ use jeo_bot_policy::{
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{
     parse_execution_mode, AccessMode, AgentRole, ChannelEnvStatus, ChannelKind, CostTier,
-    DeliveryMode, ExecutionMode, OrchBackendKind, RouterProfile, RoutingStrategy, ScheduleKind,
-    TaskActivityEvent, TaskState, ThinkingLevel,
+    DelegationOrigin, DeliveryMode, ExecutionMode, OrchBackendKind, RouterProfile, RoutingStrategy,
+    ScheduleKind, TaskActivityEvent, TaskState, ThinkingLevel,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -1869,6 +1870,7 @@ fn run_tui_session(
     let mut last_evolve_wm = orch.evolve_poll_watermark();
 
     let mut history_parent: Option<u64> = None;
+    let mut team_runs = team_chat::TuiRuns::default();
     let res = tui::run_tui_loop_with_term(&mut app, ev_rx, |action, app, term| match action {
         tui::TuiAction::SubmitPrompt { prompt } => {
             if orch.show_bot(&app.active_bot).is_err() {
@@ -1887,23 +1889,35 @@ fn run_tui_session(
             } else {
                 None
             };
-            let task = exec
-                .submit_task(
-                    &app.active_bot,
-                    &prompt,
-                    SubmitTaskOptions {
-                        ask,
-                        mode: Some(app.mode.clone()),
-                        title: None,
-                        parent_task_id: history_parent,
-                        session_id: None,
-                        require_confirm: false,
-                        http_origin: false,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-            history_parent = Some(task.id);
-            app.notice = Some(format!("Queued #{} {}", task.id, task.title));
+            let chat = ChatSubmission {
+                bot_slug: app.active_bot.clone(),
+                prompt,
+                opts: SubmitTaskOptions {
+                    ask,
+                    mode: Some(app.mode.clone()),
+                    title: None,
+                    parent_task_id: history_parent,
+                    session_id: None,
+                    require_confirm: false,
+                    http_origin: false,
+                },
+                origin: DelegationOrigin::Tui,
+                auto_parent: true,
+            };
+            match orch
+                .submit_chat_or_team(Some(&exec), chat)
+                .map_err(|e| e.to_string())?
+            {
+                ChatOutcome::Task { task, notice } => {
+                    history_parent = Some(task.id);
+                    let queued = format!("Queued #{} {}", task.id, task.title);
+                    app.notice = Some(notice.unwrap_or(queued));
+                }
+                ChatOutcome::Run(run) => {
+                    team_runs.add(&run);
+                    app.notice = Some(format!("The team works on it ({})", run.id));
+                }
+            }
             Ok(())
         }
         tui::TuiAction::FollowUp { task_id, prompt } => {
@@ -2045,6 +2059,7 @@ fn run_tui_session(
         }
         tui::TuiAction::SyncExternal => {
             let _ = tui::sync_external_db_events(&orch.home, app, &mut last_seen_event_id);
+            team_runs.refresh(orch, app);
             let wm = orch.evolve_poll_watermark();
             if wm != last_evolve_wm {
                 last_evolve_wm = wm;
@@ -2827,6 +2842,7 @@ fn run_repl_io<R: BufRead, W: Write>(
     )
     .map_err(|e| e.to_string())?;
     let mut history = ReplHistory::default();
+    let mut team = team_chat::PlainTeam::default();
     let mut last_task_id: Option<u64> = None;
     loop {
         if let Some(ref slug) = active_bot {
@@ -2856,7 +2872,7 @@ fn run_repl_io<R: BufRead, W: Write>(
             match cmd {
                 "/help" => {
                     println!(
-                        "Slash commands: /login /api /logout /provider /model /thinking /profile /tasks /status /confirm /cancel /followup /new /bot /bots /room /schedule /memory /policy /doctor /help /quit"
+                        "Slash commands: /login /api /logout /provider /model /thinking /profile /tasks /status /confirm /cancel /team /followup /new /bot /bots /room /schedule /memory /policy /doctor /help /quit"
                     );
                     println!("Route message:  @<bot> <message>");
                 }
@@ -3148,10 +3164,15 @@ fn run_repl_io<R: BufRead, W: Write>(
                             match (id, ch) {
                                 (Ok(tid), Some(idx)) => {
                                     match orch.confirm_task_headless(tid, idx) {
-                                        Ok(t) => println!(
-                                            "  confirmed #{tid} -> {}",
-                                            t.state.short_pill()
-                                        ),
+                                        Ok(t) => {
+                                            println!(
+                                                "  confirmed #{tid} -> {}",
+                                                t.state.short_pill()
+                                            );
+                                            if t.execution_options.delegation.is_some() {
+                                                team.follow(orch, &mut history, writer);
+                                            }
+                                        }
                                         Err(e) => println!("error: {e}"),
                                     }
                                 }
@@ -3163,11 +3184,17 @@ fn run_repl_io<R: BufRead, W: Write>(
                 }
                 "/cancel" => match arg.trim_start_matches('#').parse::<u64>() {
                     Ok(tid) => match orch.cancel_task(tid, Some("cancelled from REPL")) {
-                        Ok(t) => println!("  cancelled #{tid} ({})", t.state.short_pill()),
+                        Ok(t) => {
+                            println!("  cancelled #{tid} ({})", t.state.short_pill());
+                            if t.execution_options.delegation.is_some() {
+                                team.follow(orch, &mut history, writer);
+                            }
+                        }
                         Err(e) => println!("error: {e}"),
                     },
                     Err(_) => println!("error: usage /cancel <id>"),
                 },
+                "/team" => team.command(orch, &mut history, arg, writer),
                 "/followup" => {
                     if let Some((id_s, body)) = arg.split_once(char::is_whitespace) {
                         if let Ok(tid) = id_s.trim_start_matches('#').parse::<u64>() {
@@ -3248,16 +3275,24 @@ fn run_repl_io<R: BufRead, W: Write>(
         }
         if let Some(msg) = trimmed.strip_prefix('@') {
             if let Some((target, body)) = msg.split_once(char::is_whitespace) {
-                repl_ask(orch, &mut history, target, body.trim(), &default_opts);
+                let body = body.trim();
+                let message = (target, body);
+                if !team.take(orch, &mut history, message, &default_opts, writer) {
+                    repl_ask(orch, &mut history, target, body, &default_opts);
+                }
             } else {
                 println!("usage: @<bot> <message>");
             }
         } else if let Some(ref target) = active_bot {
-            repl_ask(orch, &mut history, target, trimmed, &default_opts);
+            let message = (target.as_str(), trimmed);
+            if !team.take(orch, &mut history, message, &default_opts, writer) {
+                repl_ask(orch, &mut history, target, trimmed, &default_opts);
+            }
         } else {
             println!("prefix with @<bot> <message> or type /help");
         }
     }
+    team.close(writer);
     Ok(())
 }
 

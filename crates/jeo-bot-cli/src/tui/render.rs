@@ -530,6 +530,7 @@ fn draw_main(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         frame,
         sections[idx],
         task,
+        app.team_answers.get(&task.id),
         app.body_scroll,
         app.spinner_char(),
     );
@@ -628,6 +629,7 @@ fn draw_task_body(
     frame: &mut Frame<'_>,
     area: Rect,
     task: &TaskRecord,
+    team_answer: Option<&String>,
     body_scroll: u16,
     spinner: char,
 ) {
@@ -656,7 +658,7 @@ fn draw_task_body(
         )));
     }
 
-    if let Some(resp) = &task.result_text {
+    if let Some(resp) = team_answer.or(task.result_text.as_ref()) {
         lines.push(Line::from(Span::styled(
             "Response:",
             Style::default()

@@ -769,6 +769,9 @@ pub struct TuiApp {
     pub token_saved_pct: Option<u8>,
     pub tasks: Vec<TaskRecord>,
     pub task_events: BTreeMap<u64, Vec<TaskEventRecord>>,
+    /// Final answers of team runs, by the task that wrote the last step. They are shown
+    /// instead of that task's own text, which lacks the list of unfinished parts.
+    pub team_answers: BTreeMap<u64, String>,
     pub selected_task_idx: usize,
     pub tasks_view_idx: usize,
     pub counts: TaskCounts,
@@ -819,6 +822,7 @@ impl TuiApp {
             token_saved_pct: None,
             tasks: Vec::new(),
             task_events: BTreeMap::new(),
+            team_answers: BTreeMap::new(),
             selected_task_idx: 0,
             tasks_view_idx: 0,
             counts: TaskCounts::default(),
