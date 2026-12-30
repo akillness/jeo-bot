@@ -1,6 +1,8 @@
 //! `/team` in the TUI: the open team runs, and the owner's answers to them.
 
-use super::{cancelled, item_line, parked_tasks, questions, short, troubles, Answer, TuiRuns};
+use super::{
+    cancelled, coders_out, item_line, parked_tasks, questions, short, troubles, Answer, TuiRuns,
+};
 use crate::team::open_runs;
 use crate::tui::render::sanitize_tui_text;
 use crate::tui::state::{TuiLang, TuiView};
@@ -86,6 +88,7 @@ impl TuiRuns {
                 questions(
                     r,
                     ko,
+                    &coders_out(orch, r, ko),
                     &format!("/team {} approve", r.id),
                     &format!("/team {}", r.id),
                 )
@@ -150,7 +153,8 @@ fn card(orch: &BotOrchestrator, open: &[DelegationRun], ko: bool) -> String {
             [_] => "/team".to_string(),
             _ => format!("/team {}", run.id),
         };
-        let asks = questions(run, ko, &format!("{team} approve"), &team);
+        let no_coder = coders_out(orch, run, ko);
+        let asks = questions(run, ko, &no_coder, &format!("{team} approve"), &team);
         out.extend(asks.iter().map(|q| format!("  {q}")));
         out.extend(troubles(run, ko).iter().map(|t| format!("  {t}")));
         for task in parked_tasks(orch, run) {

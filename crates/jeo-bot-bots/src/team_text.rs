@@ -7,7 +7,7 @@
 use crate::chat_history::cut;
 use crate::team_router::{named_by_owner, team_mentions};
 use crate::team_trouble::plain_error;
-use jeo_bot_agent::worker_router::{list_items, FLAG_CODING_AS_TEXT};
+use jeo_bot_agent::worker_router::{list_items, FLAG_CODING_AS_TEXT, NO_FILE_CHANGES};
 use jeo_bot_ai::{parse_first_json_object, CLI_LIMIT, CLI_LOGIN};
 use jeo_bot_policy::{
     escape_prompt_fence, escape_xml_attr, extract_room_mentions, strip_ansi_bidi_and_controls,
@@ -763,14 +763,14 @@ pub(crate) fn nobody(run: &DelegationRun, item: &DelegationItem, route: &RouteRe
 }
 
 /// Reasons of the router in the words of the Korean page.
-fn in_korean(reason: &str) -> &str {
+pub(crate) fn in_korean(reason: &str) -> &str {
     match reason {
         "bot no longer exists" => "없어진 봇",
         "switched off in the team" => "팀에서 꺼짐",
         "bot is paused" => "일시정지됨",
         "resting after bad results" => "쉬는 중",
         "its login had trouble, waiting a little" => "로그인 문제로 잠시 쉼",
-        "may not change files" => "파일을 바꿀 수 없음",
+        NO_FILE_CHANGES => "파일을 바꿀 수 없음",
         "unknown provider" => "모르는 모델",
         "its app is not installed" => "앱이 설치되지 않음",
         "sign-in needed" => "로그인 필요",

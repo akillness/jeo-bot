@@ -40,7 +40,7 @@ pub(crate) struct TeamView {
     pub(crate) now: BTreeMap<String, WorkerNow>,
     /// The same for a planned item, which needs one of the two: chatting or coding.
     chatting: BTreeMap<String, WorkerNow>,
-    coding: BTreeMap<String, WorkerNow>,
+    pub(crate) coding: BTreeMap<String, WorkerNow>,
     /// Starter role whose skills a worker borrows, by slug.
     pub(crate) borrowed: BTreeMap<String, &'static str>,
     cards: Vec<Card>,

@@ -607,6 +607,27 @@ fn an_open_question_shows_the_commands_that_answer_it() {
 }
 
 #[test]
+fn the_question_about_a_part_without_a_worker_says_why_the_coder_is_out() {
+    let jbs = Jbs::with_team("coder-out");
+    jbs.ok(&["team", "add", "dalkak", "--allow-coding"]);
+    let run = seeded_run(&jbs, false);
+    let db = jbs.db();
+    db.set_item_owner_question(run.items[0].id, None).unwrap();
+    db.set_item_owner_question(run.items[0].id, Some(OwnerQuestion::NoWorker))
+        .unwrap();
+    let asked = |out: &str| {
+        let shown = jbs.ok(&["team", "show", &run.id]);
+        let text = format!("This part changes files, and no bot may do that right now{out}.\n");
+        assert!(shown.contains(&text), "{text}: {shown}");
+    };
+    asked(" (@dalkak: may not change files)");
+    jbs.ok(&["edit", "dalkak", "--access", "worktree-write"]);
+    asked("");
+    jbs.ok(&["edit", "dalkak", "--pause"]);
+    asked(" (@dalkak: bot is paused)");
+}
+
+#[test]
 fn the_owner_says_who_should_have_had_a_part() {
     let jbs = Jbs::with_team("correct");
     let id = seeded_run(&jbs, false).id;
