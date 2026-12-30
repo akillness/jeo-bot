@@ -1,7 +1,7 @@
 {
   "name": "jeobts",
   "version": "0.0.3",
-  "description": "JeoBts: Rust SuperAgent secretary bot framework with a Rattle verified policy core and thin cross-platform npm CLI",
+  "description": "JeoBts: a team of AI bots on your computer. Rust program with policy rules that mirror Rattle specs (static parity), and a thin npm launcher",
   "license": "MIT",
   "type": "module",
   "bin": {

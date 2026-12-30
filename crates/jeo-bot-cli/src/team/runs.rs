@@ -477,7 +477,7 @@ pub(super) fn why(orch: &BotOrchestrator, args: &[String]) -> CliResult {
             (Some(route), Some(worker)) => {
                 println!("{}", words::why(route, worker, &run.host_slug));
                 if let Some(slug) = &item.owner_worker {
-                    println!("You said it should have been {}.", names.bot(slug));
+                    println!("You said it should have been {}.", names.pick(slug, &run));
                 }
                 if wanted.is_some() {
                     print_candidates(route, &names, "THEN");
@@ -488,6 +488,10 @@ pub(super) fn why(orch: &BotOrchestrator, args: &[String]) -> CliResult {
     }
     if wanted.is_none() && !items.is_empty() {
         println!("\nHow every bot compared: jbs team why {} <item>", run.id);
+        println!(
+            "Wrong bot? Say so: jbs team correct {} <item> <bot|host>",
+            run.id
+        );
     }
     Ok(())
 }
@@ -529,6 +533,30 @@ pub(super) fn resolve(orch: &BotOrchestrator, args: &[String]) -> CliResult {
         ItemAction::Stop => format!("Part {part} is left as it is."),
     };
     go_on(orch, run, args, &done)
+}
+
+/// "Should have been": the bot the owner would have picked. Runs nothing again.
+pub(super) fn correct(orch: &BotOrchestrator, args: &[String]) -> CliResult {
+    validate_flags(args, &["--json"], &[])?;
+    let pos = positionals(args);
+    let [id, part, bot] = pos.as_slice() else {
+        return Err("usage: jbs team correct <run> <item> <bot|host> [--json]".to_string());
+    };
+    let part = part_number(part)?;
+    let bot = bot.trim_start_matches('@');
+    let run = orch.label_team_item(id, part, bot).map_err(text)?;
+    if has_flag(args, "--json") {
+        print_json(&json!({ "run": run }));
+        return Ok(());
+    }
+    let right = Names::load(orch).pick(bot, &run);
+    println!("Noted: part {part} should have been {right}. Nothing runs again.");
+    if run.dry_run {
+        println!("This was a test run, so the report does not count it.");
+    } else {
+        println!("How well the picks work: jbs team report");
+    }
+    Ok(())
 }
 
 pub(super) fn cancel(orch: &BotOrchestrator, args: &[String]) -> CliResult {

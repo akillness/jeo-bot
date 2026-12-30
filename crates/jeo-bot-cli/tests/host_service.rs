@@ -449,6 +449,11 @@ fn service_dry_run_changes_nothing() {
         assert!(!unit_path(&home).exists(), "{action} wrote the unit");
         assert!(!home.bot_home().join("daemon.token").exists());
     }
+    let out = service(&home, &["logs"]);
+    assert!(!out.status.success());
+    let said = text(&out);
+    assert!(said.contains("has not written a log yet"), "{said}");
+    assert!(said.contains("jbs service install"), "{said}");
     let out = text(&service(&home, &["install", "--dry-run", "--port", "4790"]));
     assert!(out.contains("4790"), "{out}");
     assert!(out.contains("--token-file"), "{out}");

@@ -260,7 +260,7 @@ jbs team jev assist
 
 ## 봇 선택 바로잡기와 보고서 보기
 
-엉뚱한 봇이 어떤 부분을 맡았다면 바로 알려 줄 수 있습니다. 팀 화면에서 끝난 실행을 열고 **맡았어야 할 봇**에서 알맞은 봇을 고릅니다. 이렇게 해도 작업이 다시 시작되지는 않습니다. 보고서 집계에만 반영됩니다. 시험 실행은 집계에 들어가지 않습니다.
+엉뚱한 봇이 어떤 부분을 맡았다면 바로 알려 줄 수 있습니다. 팀 화면에서 끝난 실행을 열고 **맡았어야 할 봇**에서 알맞은 봇을 고르거나 `jbs team correct <run> <item> <bot>`을 실행합니다. 대표 봇이 맡았어야 했다면 `host`라고 적습니다. 이렇게 해도 작업이 다시 시작되지는 않습니다. 보고서 집계에만 반영됩니다. 시험 실행은 집계에 들어가지 않습니다.
 
 ```bash
 jbs team report
@@ -327,6 +327,7 @@ jbs team eval --file my-requests.tsv
 | `jbs team approve <run> [--wait]` | 승인을 기다리는 계획을 시작합니다 |
 | `jbs team resolve <run> <item> <done\|retry\|stop> [--wait]` | 어떤 부분에 대한 질문에 답합니다 |
 | `jbs team cancel <run> [--reason <text>]` | 실행을 멈춥니다 |
+| `jbs team correct <run> <item> <bot\|host>` | 어떤 부분을 누가 맡았어야 하는지 기록합니다. 다시 실행하지는 않습니다 |
 | `jbs team report` | 봇 선택이 얼마나 잘 맞는지 보여 줍니다 |
 | `jbs team eval [--file <tsv>] [--jev]` | 요청 목록으로 봇 선택 결과를 확인합니다 |
 | `jbs team help` | 내장 도움말을 보여 줍니다 |

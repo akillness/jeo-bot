@@ -49,6 +49,8 @@ RUNS:
   jbs team cancel <run> [--reason <text>] [--json]
 
 QUALITY:
+  jbs team correct <run> <item> <bot|host> [--json]
+                                          Say who should have had a part; nothing runs again
   jbs team report [--json]                How well the picks work
   jbs team eval [--file <tsv>] [--jev] [--json]
                                           Try a labelled set of requests against this team
@@ -88,6 +90,7 @@ pub fn handle_team(orch: &BotOrchestrator, args: &[String]) -> CliResult {
         "why" => runs::why(orch, rest),
         "approve" => runs::approve(orch, rest),
         "resolve" => runs::resolve(orch, rest),
+        "correct" => runs::correct(orch, rest),
         "cancel" => runs::cancel(orch, rest),
         "report" => quality::report(orch, rest),
         "eval" => quality::eval(orch, rest),
@@ -211,7 +214,10 @@ fn status(orch: &BotOrchestrator, args: &[String]) -> CliResult {
     if cfg.enabled && !cfg.auto_delegate {
         println!("In chat:    the host answers alone; the team works when you start a run");
     }
-    println!("JEV:        {}", words::jev_status(&jev));
+    println!(
+        "JEV:        {}",
+        words::jev_status(&jev, &orch.team_route_report().map_err(text)?)
+    );
     println!(
         "Asks first: {}",
         match cfg.approval {
@@ -542,7 +548,10 @@ fn jev(orch: &BotOrchestrator, args: &[String]) -> CliResult {
     if has_flag(args, "--json") {
         print_json(&json!({ "jev": now }));
     } else {
-        println!("JEV: {}", words::jev_status(&now));
+        println!(
+            "JEV: {}",
+            words::jev_status(&now, &orch.team_route_report().map_err(text)?)
+        );
     }
     Ok(())
 }

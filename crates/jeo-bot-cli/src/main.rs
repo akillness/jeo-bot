@@ -12,7 +12,7 @@ mod tui;
 use jeo_bot_bots::{
     estimate_tokens, probe_claude_cli, AddChannelParams, AddRouteParams, AskOptions,
     BotOrchestrator, ChannelListenOptions, ChatMessage, ChatOutcome, ChatSubmission,
-    CreateBotParams, EditBotParams, ProviderKind, SubmitTaskOptions, TaskExecutor,
+    CreateBotParams, EditBotParams, ProviderKind, SubmitTaskOptions, TaskExecutor, DEFAULT_BOT,
 };
 use jeo_bot_orch::{
     list_backends, orch_status, probe_tmux, serve_ui_with, serve_with, HostOptions, ServeConfig,
@@ -36,7 +36,8 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const DEFAULT_REPL_BOT: &str = "secretary";
+/// What to do when there is no bot to talk to.
+const NO_BOT_YET: &str = "There is no bot yet. Run `jbs setup` in your project folder to create one, or `jbs team templates install --all` for the starter team.";
 /// Per-bot REPL history limits; the token cap leaves room in a 32k-context local model.
 const REPL_HISTORY_MAX_MESSAGES: usize = 40;
 const REPL_HISTORY_MAX_TOKENS: usize = 16_000;
@@ -84,20 +85,27 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
 
     let Some(cmd) = args.first().map(String::as_str) else {
         let (bot, opts) = default_repl_target(&orch);
-        return launch_interactive(&orch, bot, opts, false, false);
+        return launch_interactive(&orch, bot.as_deref(), opts, false, false);
     };
     if cmd == "--plain" || cmd == "--no-tui" {
         validate_flags(args, &["--plain", "--no-tui"], &[])?;
         let (bot, opts) = default_repl_target(&orch);
         return launch_interactive(
             &orch,
-            bot,
+            bot.as_deref(),
             opts,
             has_flag(args, "--plain"),
             has_flag(args, "--no-tui"),
         );
     }
     let rest = &args[1..];
+    // `tui` and `team` have a longer help of their own.
+    if wants_help(rest) && !matches!(cmd, "tui" | "team") {
+        if let Some(help) = command_help(cmd) {
+            println!("{help}");
+            return Ok(());
+        }
+    }
 
     match cmd {
         "-v" | "--version" | "version" => {
@@ -105,12 +113,22 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "-h" | "--help" | "help" => {
-            print_help();
+            match rest.first().map(String::as_str) {
+                Some("tui") => print_tui_help(),
+                Some("team") => return team::handle_team(&orch, &["help".to_string()]),
+                Some(topic) => {
+                    let help = command_help(topic).ok_or_else(|| {
+                        format!("unknown command '{topic}'. Run `jbs --help` for usage.")
+                    })?;
+                    println!("{help}");
+                }
+                None => println!("{}", help_text()),
+            }
             Ok(())
         }
         "tui" => {
             validate_flags(rest, TUI_BOOL_FLAGS, TUI_VALUE_FLAGS)?;
-            if has_flag(rest, "-h") || has_flag(rest, "--help") {
+            if wants_help(rest) {
                 print_tui_help();
                 return Ok(());
             }
@@ -123,7 +141,7 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
                     ));
                 }
             }
-            let bot = explicit_bot.as_deref().or(default_bot);
+            let bot = explicit_bot.as_deref().or(default_bot.as_deref());
             let mut opts = parse_ask_options(rest)?;
             if has_flag(rest, "--live") {
                 opts.dry_run = false;
@@ -169,7 +187,7 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
                     "--mock-reply",
                 ],
             )?;
-            let bot = flag_value(rest, "--bot");
+            let bot = flag_value(rest, "--bot").or_else(|| orch.default_bot());
             let live = has_flag(rest, "--live");
             let mut opts = parse_ask_options(rest)?;
             opts.dry_run = !live;
@@ -1604,13 +1622,10 @@ fn handle_orch(home: &BotHome, args: &[String]) -> Result<(), String> {
     }
 }
 
-/// Bot and options for a bare `jbs`: live chat with the default secretary when it is
-/// registered, otherwise a dry-run REPL with no bot selected.
-fn default_repl_target(orch: &BotOrchestrator) -> (Option<&'static str>, AskOptions) {
-    let bot = orch
-        .show_bot(DEFAULT_REPL_BOT)
-        .is_ok()
-        .then_some(DEFAULT_REPL_BOT);
+/// Bot and options for a bare `jbs`: live chat with the default bot, or a dry run without a
+/// bot when there is none yet.
+fn default_repl_target(orch: &BotOrchestrator) -> (Option<String>, AskOptions) {
+    let bot = orch.default_bot();
     let opts = AskOptions {
         dry_run: bot.is_none(),
         ..Default::default()
@@ -1732,9 +1747,7 @@ fn launch_interactive(
     } else {
         match bot {
             Some(slug) => println!("Chatting live with @{slug}"),
-            None => println!(
-                "No '{DEFAULT_REPL_BOT}' bot yet (dry-run). Run `jbs setup --default-bot {DEFAULT_REPL_BOT}` to create one."
-            ),
+            None => println!("{NO_BOT_YET}"),
         }
         run_repl(orch, bot, opts)
     }
@@ -1796,12 +1809,7 @@ fn run_tui_session(
     }
     let active_bot = default_bot
         .map(str::to_string)
-        .or_else(|| {
-            orch.list_bots()
-                .ok()
-                .and_then(|list| list.into_iter().next().map(|b| b.slug))
-        })
-        .unwrap_or_else(|| DEFAULT_REPL_BOT.to_string());
+        .unwrap_or_else(|| DEFAULT_BOT.to_string());
     let bot_exists = orch.show_bot(&active_bot).is_ok();
     if !bot_exists {
         default_opts.dry_run = true;
@@ -1844,9 +1852,7 @@ fn run_tui_session(
     }
     refresh_tui_memory(orch, &mut app);
     if !bot_exists {
-        app.notice = Some(format!(
-            "No '@{active_bot}' bot yet (dry-run). Run `jbs setup --default-bot {DEFAULT_REPL_BOT}`."
-        ));
+        app.notice = Some(NO_BOT_YET.to_string());
     }
 
     let (ev_tx, ev_rx) = std::sync::mpsc::channel::<TaskActivityEvent>();
@@ -2844,7 +2850,7 @@ fn run_repl_io<R: BufRead, W: Write>(
     let mut active_bot = default_bot.map(str::to_string);
     writeln!(
         writer,
-        "JeoBts v{VERSION} Secretary REPL (plain mode; type /help for commands, /quit to exit)"
+        "JeoBts v{VERSION} chat (plain mode; type /help for commands, /quit to exit)"
     )
     .map_err(|e| e.to_string())?;
     let mut history = ReplHistory::default();
@@ -3279,6 +3285,9 @@ fn run_repl_io<R: BufRead, W: Write>(
             }
             continue;
         }
+        if active_bot.is_none() {
+            active_bot = orch.default_bot();
+        }
         if let Some(msg) = trimmed.strip_prefix('@') {
             if let Some((target, body)) = msg.split_once(char::is_whitespace) {
                 let body = body.trim();
@@ -3295,7 +3304,7 @@ fn run_repl_io<R: BufRead, W: Write>(
                 repl_ask(orch, &mut history, target, trimmed, &default_opts);
             }
         } else {
-            println!("prefix with @<bot> <message> or type /help");
+            println!("{NO_BOT_YET}");
         }
     }
     team.close(writer);
@@ -3319,6 +3328,20 @@ fn unknown_option_error(tok: &str) -> String {
     }
 }
 
+/// A dash followed by text with spaces or line breaks, such as a pasted list, is no option.
+fn is_option(arg: &str) -> bool {
+    let name = match arg.starts_with("--") {
+        true => arg.split('=').next().unwrap_or(arg),
+        false => arg,
+    };
+    arg.starts_with('-') && arg != "-" && !name.contains(char::is_whitespace)
+}
+
+/// `-h` or `--help` among the options: not behind `--`, and not the value of another option.
+fn wants_help(args: &[String]) -> bool {
+    has_flag(args, "-h") || has_flag(args, "--help")
+}
+
 fn validate_flags(
     args: &[String],
     allowed_bool: &[&str],
@@ -3330,7 +3353,7 @@ fn validate_flags(
         if a == "--" {
             break;
         }
-        if a.starts_with('-') && a != "-" {
+        if is_option(a) {
             if let Some((flag, _val)) = a.split_once('=') {
                 if allowed_val.contains(&flag) {
                     i += 1;
@@ -3912,7 +3935,7 @@ fn positionals(args: &[String]) -> Vec<String> {
             i += 1;
             continue;
         }
-        if !after_double_dash && a.starts_with("--") {
+        if !after_double_dash && a.starts_with("--") && is_option(a) {
             if !a.contains('=') && is_value_flag(a) {
                 i += 2;
                 continue;
@@ -3930,9 +3953,34 @@ fn first_positional(args: &[String]) -> Option<String> {
     positionals(args).into_iter().next()
 }
 
-fn print_help() {
-    println!(
-        "JeoBts v{VERSION} — Rust SuperAgent Secretary Bot Framework + Rattle Verified Core
+/// The lines of the main help that belong to one command.
+fn command_help(cmd: &str) -> Option<String> {
+    let cmd = match cmd {
+        "agents" => "auth",
+        "providers" => "provider",
+        "accounts" => "account",
+        "remove" => "rm",
+        other => other,
+    };
+    let help = help_text();
+    let mut lines = Vec::new();
+    let mut ours = false;
+    for line in help.lines().skip_while(|l| *l != "COMMANDS:").skip(1) {
+        if let Some(entry) = line.strip_prefix("  ").filter(|l| !l.starts_with(' ')) {
+            ours = entry.split(' ').next() == Some(cmd);
+            if ours {
+                lines.push(format!("  jbs {entry}"));
+            }
+        } else if ours {
+            lines.push(line.to_string());
+        }
+    }
+    (!lines.is_empty()).then(|| format!("USAGE:\n{}\n\nAll commands: jbs --help", lines.join("\n")))
+}
+
+fn help_text() -> String {
+    format!(
+        "JeoBts v{VERSION} — A team of AI bots on your computer
 
 USAGE:
   jbs [COMMAND] [OPTIONS]
@@ -3940,8 +3988,8 @@ USAGE:
 
 COMMANDS:
   tui [--bot <slug>] [--live|--dry-run] [--plain|--no-tui] [options] Full interactive terminal UI
-  chat [--bot <slug>] [--live] [--plain|--no-tui] [options] Interactive Secretary REPL (plain mode)
-  tasks list|show|submit|cancel|confirm      Multi-task queue & NeedsConfirm inbox (SQLite v5)
+  chat [--bot <slug>] [--live] [--plain|--no-tui] [options] Chat line by line (plain mode)
+  tasks list|show|submit|cancel|confirm      Task queue, and the tasks that wait for your OK
   doctor [--claude-config-dir <dir>] [--json] Check environment, Claude CLI, DB, orch, and policy mirror
   init [--json]                              Initialize ~/.jeo-bot registry and SQLite WAL DB
   setup [--non-interactive|--yes] [--force] [options] Guided setup wizard for smart router, thinking, bot, and proxy
@@ -3963,7 +4011,7 @@ COMMANDS:
                                              [--profile default|fast|coding|reasoning|cheap|local] [--model <m>] [--thinking auto|off|low|medium|high|max]
                                              [--skills-dir <dir>] [--claude-config-dir <dir>] [--timeout-secs <n>] [--dry-run] [--json]
   team status|enable|disable|host|add|remove|templates|jev Bot team: one bot leads, the others do what they are good at (see `team help`)
-  team route|run|runs|show|why|approve|resolve|cancel|report|eval Try, run and check team work
+  team route|run|runs|show|why|approve|resolve|cancel|correct|report|eval Try, run and check team work
   room create|list|post|history|stop         Multi-bot rooms with atomic WAL @mention handoffs
   channel add|list|show|remove|test|send|listen Discord & Slack channels (env-var-only secrets)
   schedule add|list|tick|remove              Cron / interval / once scheduler
@@ -3978,7 +4026,7 @@ COMMANDS:
   import [--source <dir>] [--dry-run]        Portable secret-redacted bot directory import (SOUL.md/MEMORY.md/bot.json)
   policy verify [--json]                     Run Rust mirror policy self-checks
   --version, --help                          Show version or help"
-    );
+    )
 }
 
 fn format_tui_help() -> String {
@@ -4783,7 +4831,7 @@ mod tests {
     }
 
     #[test]
-    fn bare_invocation_is_live_only_when_secretary_exists() {
+    fn bare_invocation_is_live_only_when_a_bot_exists() {
         let root =
             std::env::temp_dir().join(format!("jeo-bot-default-repl-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -4796,8 +4844,8 @@ mod tests {
         assert!(opts.dry_run);
 
         orch.create_bot(CreateBotParams {
-            name: DEFAULT_REPL_BOT.to_string(),
-            slug: Some(DEFAULT_REPL_BOT.to_string()),
+            name: DEFAULT_BOT.to_string(),
+            slug: Some(DEFAULT_BOT.to_string()),
             description: None,
             access_mode: AccessMode::Readonly,
             workspace,
@@ -4818,7 +4866,7 @@ mod tests {
         })
         .unwrap();
         let (bot, opts) = default_repl_target(&orch);
-        assert_eq!(bot, Some(DEFAULT_REPL_BOT));
+        assert_eq!(bot.as_deref(), Some(DEFAULT_BOT));
         assert!(!opts.dry_run);
 
         std::fs::remove_dir_all(&root).unwrap();

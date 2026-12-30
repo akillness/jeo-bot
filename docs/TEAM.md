@@ -260,7 +260,7 @@ For the technical side, see [Self-Evolving Architecture](./SELF_EVOLVING.md).
 
 ## Correct a Pick, Read the Report
 
-If the wrong bot got a part, say so. Open the finished run on the Team page and choose the right bot under **Should have been**. This does not start anything again. It only counts in the report. Test runs do not count.
+If the wrong bot got a part, say so. Open the finished run on the Team page and choose the right bot under **Should have been**, or run `jbs team correct <run> <item> <bot>`. Write `host` when the host bot should have done it. This does not start anything again. It only counts in the report. Test runs do not count.
 
 ```bash
 jbs team report
@@ -327,6 +327,7 @@ Options of `jbs team add`:
 | `jbs team approve <run> [--wait]` | Starts a plan that waits for you |
 | `jbs team resolve <run> <item> <done\|retry\|stop> [--wait]` | Answers a question about a part |
 | `jbs team cancel <run> [--reason <text>]` | Stops a run |
+| `jbs team correct <run> <item> <bot\|host>` | Says who should have had a part. Nothing runs again |
 | `jbs team report` | Shows how well the picks work |
 | `jbs team eval [--file <tsv>] [--jev]` | Checks the picks with a list of requests |
 | `jbs team help` | Shows the built-in help |

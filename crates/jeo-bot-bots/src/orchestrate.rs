@@ -20,6 +20,8 @@ use std::path::PathBuf;
 
 /// The template that becomes the host when the team has none.
 const HOST_TEMPLATE_ID: &str = "jeo";
+/// The bot that `jbs setup` creates.
+pub const DEFAULT_BOT: &str = "secretary";
 
 #[derive(Debug, Clone)]
 pub struct StartRunParams {
@@ -88,6 +90,18 @@ impl BotOrchestrator {
             }
         }
         Ok(cfg)
+    }
+
+    /// The bot to talk to when the owner names none: the host of the team, else `secretary`,
+    /// else the first bot. `None` when there is no bot yet.
+    pub fn default_bot(&self) -> Option<String> {
+        let mut bots: Vec<String> = self.list_bots().ok()?.into_iter().map(|b| b.slug).collect();
+        let host = self.team_config().ok().and_then(|cfg| cfg.host_slug);
+        let first = [host.as_deref(), Some(DEFAULT_BOT)]
+            .into_iter()
+            .flatten()
+            .find_map(|slug| bots.iter().position(|b| b == slug));
+        (!bots.is_empty()).then(|| bots.swap_remove(first.unwrap_or(0)))
     }
 
     /// Every bot, with its place in the team and whether it can take work right now.
@@ -628,6 +642,28 @@ pub(crate) mod tests {
             t.orch.save_team_config(cfg, Some(&stamp)),
             Err(BotsError::Store(StoreError::Conflict(_)))
         ));
+    }
+
+    #[test]
+    fn the_default_bot_is_the_host_then_secretary_then_the_first() {
+        let t = TempOrch::with_team("default");
+        assert_eq!(t.orch.default_bot().as_deref(), Some("jeo"));
+        // Also while the team is off. A host that is gone does not count.
+        let mut cfg = t.orch.team_config().unwrap();
+        cfg.enabled = false;
+        t.orch.save_team_config(cfg, None).unwrap();
+        assert_eq!(t.orch.default_bot().as_deref(), Some("jeo"));
+        t.orch.remove_bot("jeo").unwrap();
+        assert_eq!(t.orch.default_bot().as_deref(), Some("dalkak"));
+
+        let home = t.orch.home.clone();
+        fs::rename(home.bot_dir("memo"), home.bot_dir(DEFAULT_BOT)).unwrap();
+        let file = home.bot_dir(DEFAULT_BOT).join("bot.json");
+        let bot = fs::read_to_string(&file).unwrap();
+        fs::write(&file, bot.replace("\"memo\"", "\"secretary\"")).unwrap();
+        assert_eq!(t.orch.default_bot().as_deref(), Some(DEFAULT_BOT));
+
+        assert_eq!(TempOrch::new("no-bots").orch.default_bot(), None);
     }
 
     #[test]

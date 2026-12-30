@@ -381,7 +381,7 @@ fn run_all(commands: &[ServiceCommand]) -> Result<(), String> {
 fn install(home: &BotHome, spec: &ServiceSpec, replaces_older: bool) -> Result<(), String> {
     if spec.exe.components().any(|c| c.as_os_str() == "_npx") {
         return Err(
-            "this copy of jbs lives in the npx cache and can disappear; run `npm install -g jeobts` and then `jbs service install`"
+            "this copy of jbs lives in the npx cache and can disappear; install JeoBts first (https://github.com/akillness/jeo-bot#installation), then run `jbs service install`"
                 .to_string(),
         );
     }
@@ -552,7 +552,14 @@ fn summarize_state(platform: ServicePlatform, text: &str) -> String {
 
 fn print_log(home: &BotHome, lines: usize) -> Result<(), String> {
     let path = log_path(&home.root);
-    let raw = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let raw = fs::read(&path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            let installed = current_spec(home).is_ok_and(|spec| installed_text(&spec).is_some());
+            let start = if installed { "start" } else { "install" };
+            format!("the service has not written a log yet; start it with `jbs service {start}`")
+        }
+        _ => format!("cannot read {}: {e}", path.display()),
+    })?;
     let text = String::from_utf8_lossy(&raw);
     let all: Vec<&str> = text.lines().collect();
     for line in &all[all.len().saturating_sub(lines)..] {
@@ -584,6 +591,29 @@ mod tests {
         }
     }
 
+    fn spec(platform: ServicePlatform, exe: &str) -> ServiceSpec {
+        ServiceSpec {
+            platform,
+            exe: exe.into(),
+            bot_home: "/home/2 b/.jeo-bot".into(),
+            user_home: "/home/2 b".into(),
+            config_home: None,
+            port: 5123,
+            path_env: "/usr/bin".into(),
+            uid: "501".into(),
+            windows_user: "PC\\me".into(),
+        }
+    }
+
+    #[test]
+    fn a_copy_in_the_npx_cache_is_not_installed() {
+        let home = BotHome::new("/nonexistent/jeo-bot".into());
+        let npx = spec(ServicePlatform::Launchd, "/home/2 b/.npm/_npx/1/jbs");
+        let err = install(&home, &npx, true).unwrap_err();
+        assert!(err.contains("/jeo-bot#installation"), "{err}");
+        assert!(!err.contains("npm install"), "{err}");
+    }
+
     #[test]
     fn port_is_read_back_from_every_unit_format() {
         for platform in [
@@ -591,17 +621,7 @@ mod tests {
             ServicePlatform::Systemd,
             ServicePlatform::WindowsTask,
         ] {
-            let spec = ServiceSpec {
-                platform,
-                exe: "/opt/a 1/jbs".into(),
-                bot_home: "/home/2 b/.jeo-bot".into(),
-                user_home: "/home/2 b".into(),
-                config_home: None,
-                port: 5123,
-                path_env: "/usr/bin".into(),
-                uid: "501".into(),
-                windows_user: "PC\\me".into(),
-            };
+            let spec = spec(platform, "/opt/a 1/jbs");
             let text = display_text(&spec.files().pop().unwrap().1);
             assert_eq!(port_in_unit(&text), Some(5123), "{text}");
             assert!(spec.names_this_binary(&text));
