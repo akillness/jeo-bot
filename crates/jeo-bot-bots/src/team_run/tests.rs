@@ -1227,6 +1227,13 @@ fn a_broken_plan_is_repaired_once_and_then_done_in_one_piece() {
     assert_eq!(run.items.len(), 1);
     assert_eq!(run.items[0].prompt, "Do something odd");
     assert_eq!(t.tasks(&id).len(), 3, "two plans and one item");
+    let item = t.claim();
+    t.finish(&item, "Done, all of it.");
+    t.step(&id);
+    let run = t.run(&id);
+    assert_eq!(run.result.as_deref(), Some("Done, all of it."));
+    let note = run.error.expect("the owner hears that there was no plan");
+    assert!(note.contains("could not plan this request"), "{note}");
 
     for (mode, key) in [("direct", "answer"), ("ask", "question")] {
         let id = t.start("What is it?");

@@ -572,6 +572,19 @@ pub(crate) fn could_not_go_on(run: &DelegationRun, why: &str) -> String {
     }
 }
 
+/// Why one bot did everything, although the team was asked.
+pub(crate) fn no_plan(run: &DelegationRun) -> String {
+    let host = &run.host_slug;
+    match lang(run) {
+        RequestLang::Ko => format!(
+            "@{host} 봇이 일을 나누는 계획을 세우지 못해, 요청 전체를 봇 하나에게 맡겼습니다. 파일은 바꾸지 않았습니다."
+        ),
+        RequestLang::Other => format!(
+            "@{host} could not plan this request, so one bot got all of it. It did not change files."
+        ),
+    }
+}
+
 /// The error of an item that needed the result of `blocker`.
 pub(crate) fn skipped_for(run: &DelegationRun, blocker: &DelegationItem) -> String {
     let title = one_line(&blocker.title);
@@ -673,6 +686,11 @@ impl Leftovers {
             .flatten()
             .collect::<Vec<_>>()
             .join("\n\n")
+    }
+
+    pub(crate) fn with_note(mut self, text: String) -> Self {
+        self.notes.push(text);
+        self
     }
 
     /// For a run of one item: the same words, shown next to the bot's own answer.

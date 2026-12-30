@@ -1022,10 +1022,11 @@ impl StdioSession {
             reader,
             ..
         } = self;
-        // Close stdin first so well-behaved servers exit gracefully on EOF before SIGKILL.
+        // Close stdin first so well-behaved servers exit gracefully on EOF before SIGKILL. A
+        // server that ignores EOF costs half a second; a busy machine needs that much.
         drop(writer);
         if let Some(ref mut proc_child) = child.0 {
-            for _ in 0..5 {
+            for _ in 0..50 {
                 match proc_child.try_wait() {
                     Ok(Some(_)) => {
                         child.0 = None;

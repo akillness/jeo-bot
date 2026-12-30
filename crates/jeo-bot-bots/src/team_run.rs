@@ -909,9 +909,31 @@ fn cut_for_time(facts: &RunFacts, item: &DelegationItem) -> Option<Cut> {
 }
 
 /// Every item has its outcome: answer, or let the host sum up first.
+/// What the owner must know at the end of a run.
+fn leftovers(facts: &RunFacts) -> team_text::Leftovers {
+    let left = team_text::leftovers(&facts.run, &facts.attempts);
+    if had_no_plan(facts) {
+        left.with_note(team_text::no_plan(&facts.run))
+    } else {
+        left
+    }
+}
+
+/// The host was asked for a plan and gave none, so one bot got the whole request.
+fn had_no_plan(facts: &RunFacts) -> bool {
+    let run = &facts.run;
+    let is_whole = matches!(run.items.as_slice(), [only] if only.prompt == run.request);
+    let plans = facts.tasks_of(DelegationTaskKind::Plan);
+    is_whole
+        && plans.last().is_some_and(|task| {
+            let reply = task.result_text.as_deref().unwrap_or("");
+            task.state != TaskState::Done || team_text::parse_plan(reply, &facts.cfg).is_err()
+        })
+}
+
 fn finish_items(facts: &RunFacts) -> Step {
     let run = &facts.run;
-    let left = team_text::leftovers(run, &facts.attempts);
+    let left = leftovers(facts);
     let done = run.items.iter().filter(|i| i.state == "done").count();
     match run.items.as_slice() {
         // The bot's own words, unchanged. What JeoBts has to say goes next to them.
@@ -941,7 +963,7 @@ fn finish_items(facts: &RunFacts) -> Step {
 /// The answers of the bots one after the other, with JeoBts' own lines at the end.
 fn separate_answers(facts: &RunFacts, summary_failed: bool) -> Step {
     let run = &facts.run;
-    let footer = team_text::leftovers(run, &facts.attempts).footer();
+    let footer = leftovers(facts).footer();
     let note = summary_failed.then(|| team_text::summary_failed(run).to_string());
     let after = [note.unwrap_or_default(), footer];
     let after: Vec<String> = after.into_iter().filter(|s| !s.is_empty()).collect();
@@ -964,7 +986,7 @@ fn next_summary_step(facts: &RunFacts, visit: &Visit<'_>) -> Option<Step> {
             if team_text::answer_problem(&task.prompt, "", text).is_some() {
                 return Some(separate_answers(facts, true));
             }
-            let footer = team_text::leftovers(&facts.run, &facts.attempts).footer();
+            let footer = leftovers(facts).footer();
             Some(Step::answer(team_text::with_footer(text, &footer)))
         }
         _ => Some(separate_answers(facts, true)),
