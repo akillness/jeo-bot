@@ -459,8 +459,8 @@
       eventCompleted: "Task completed",
       eventConfirmed: "Confirmed: {text}",
       eventCancelled: "Cancelled: {text}",
-      taskTitlePlan: "Plan: {text}",
-      taskTitleSummary: "Summary: {text}",
+      taskTitle_Plan: "Plan: {text}",
+      taskTitle_Summary: "Summary: {text}",
       choiceSelected: "Selected",
       yes: "yes",
       no: "no",
@@ -1098,8 +1098,8 @@
       eventCompleted: "작업이 끝났습니다.",
       eventConfirmed: "승인함: {text}",
       eventCancelled: "취소함: {text}",
-      taskTitlePlan: "계획: {text}",
-      taskTitleSummary: "요약: {text}",
+      taskTitle_Plan: "계획: {text}",
+      taskTitle_Summary: "요약: {text}",
       choiceSelected: "선택됨",
       yes: "예",
       no: "아니오",
@@ -5363,7 +5363,7 @@
   function taskTitle(task, title) {
     const text = safeStr(title === undefined ? task.title : title);
     const own = isTeamTask(task) ? /^(Plan|Summary): ([\s\S]*)$/.exec(text) : null;
-    return own ? tf("taskTitle" + own[1], { text: own[2] }) : text;
+    return own ? tf("taskTitle_" + own[1], { text: own[2] }) : text;
   }
 
   const EVENT_TEXTS = [
