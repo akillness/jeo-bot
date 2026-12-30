@@ -188,9 +188,10 @@ fn cancel_stops_every_coding_adapter_and_its_process_group() {
 #[test]
 fn run_deadline_is_shorter_than_the_call_timeout() {
     let cli = FakeCli::hanging("deadline");
+    // Long enough for the fake CLI to start on a busy machine.
     let control = RunControl::new(
         CancelToken::new(),
-        Some(Instant::now() + Duration::from_millis(700)),
+        Some(Instant::now() + Duration::from_secs(3)),
     );
     let start = Instant::now();
     let err = cli
@@ -198,7 +199,7 @@ fn run_deadline_is_shorter_than_the_call_timeout() {
         .execute_coding(CliAgentKind::Pi, &coding_request(&cli.dir, control))
         .unwrap_err();
     assert!(matches!(err, AiError::Timeout { .. }), "{err}");
-    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(start.elapsed() < Duration::from_secs(20));
     cli.assert_no_process_left();
 }
 

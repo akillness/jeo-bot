@@ -122,6 +122,12 @@ pub(crate) fn judge(task: &TaskRecord, objective: &str, failure: Option<&str>) -
                 code::NOT_ALLOWED | code::NOT_ON_TEAM | "bot_paused" | "bot_missing" => {
                     end(AttemptOutcome::Unavailable, Some(code), None)
                 }
+                // Found out before the agent starts, so no file was touched.
+                "not_authenticated" | "not_installed" => end(
+                    AttemptOutcome::Unavailable,
+                    Some(code),
+                    Some(COOL_LOGIN_SECS),
+                ),
                 _ if coding => end(AttemptOutcome::Uncertain, Some(code), None),
                 "timeout" | "bad_response" => end(AttemptOutcome::BadResult, Some(code), None),
                 "transport_error" | "cli_retryable" => end(
@@ -129,8 +135,8 @@ pub(crate) fn judge(task: &TaskRecord, objective: &str, failure: Option<&str>) -
                     Some(code),
                     Some(COOL_SERVICE_SECS),
                 ),
-                "http_401" | "http_402" | "http_403" | "not_authenticated" | "not_installed"
-                | "missing_api_key" | "no_provider" | CLI_LOGIN | CLI_LIMIT => end(
+                "http_401" | "http_402" | "http_403" | "missing_api_key" | "no_provider"
+                | CLI_LOGIN | CLI_LIMIT => end(
                     AttemptOutcome::Unavailable,
                     Some(code),
                     Some(COOL_LOGIN_SECS),

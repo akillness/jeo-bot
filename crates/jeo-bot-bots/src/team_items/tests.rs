@@ -74,6 +74,11 @@ fn coding_that_went_wrong_is_uncertain_once_it_was_started() {
     // These stop the task before an agent starts.
     assert!(!uncertain(task("failed", coding), Some(code::NOT_ALLOWED)));
     assert!(!uncertain(task("failed", coding), Some("bot_paused")));
+    for code in ["not_installed", "not_authenticated"] {
+        let got = judge(&task("failed", coding), OBJECTIVE, Some(code));
+        assert_eq!(got.outcome, AttemptOutcome::Unavailable, "{code}");
+        assert!(got.cool_secs.is_some(), "{code}: its login gets a rest");
+    }
     // A dry run changes nothing, so it cannot leave anything behind.
     let dry = task("failed", |t| {
         coding(t);
