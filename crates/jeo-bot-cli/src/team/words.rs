@@ -114,6 +114,15 @@ pub(super) fn why(route: &RouteReason, worker: &str, host: &str) -> String {
     let words = matched_words(&route.detail).map(one_line);
     let mut out: Vec<String> = Vec::new();
 
+    let cannot = |why_not: &str| {
+        format!(
+            "it cannot take work now ({}), so the host {host_bot} does it.",
+            one_line(why_not)
+        )
+    };
+    if let Some((asked, why_not)) = asked_away(route) {
+        return format!("You asked for {}, but {}", at(asked), cannot(why_not));
+    }
     if let Some(rule) = route.rule.as_deref().map(one_line) {
         // The router keeps no target here; its log line tells whether the rule names the host.
         out.push(if to_host && route.detail.starts_with("rule '") {
@@ -138,7 +147,13 @@ pub(super) fn why(route: &RouteReason, worker: &str, host: &str) -> String {
                 "JEV was {} sure that no bot fits, so the host {host_bot} does it.",
                 percent(jev.p)
             ),
-            None => format!("No team bot could take it, so the host {host_bot} does it."),
+            None => match best_away(route) {
+                Some(away) => format!("{} fits best, but {}", at(&away.slug), cannot(&away.reason)),
+                None if route.detail.starts_with("no worker matches") => {
+                    format!("No bot on the team fits, so the host {host_bot} does it.")
+                }
+                None => format!("No team bot could take it, so the host {host_bot} does it."),
+            },
         }),
         ("mention", _) => out.push(format!("You asked for {bot}.")),
         ("skills", Some(words)) => out.push(format!("Picked {bot}: matches {words}.")),
@@ -170,8 +185,47 @@ pub(super) fn why(route: &RouteReason, worker: &str, host: &str) -> String {
     if source != "jev" {
         out.extend(route.jev.as_ref().and_then(|jev| jev_part(jev, &at)));
     }
-    out.extend(route.flags.iter().filter_map(|f| flag(f)).map(String::from));
+    let tried: Vec<String> = route
+        .candidates
+        .iter()
+        .filter(|c| c.reason == TRIED)
+        .map(|c| at(&c.slug))
+        .collect();
+    if !tried.is_empty() {
+        out.push(format!(
+            "Moved from {}, which gave no answer.",
+            tried.join(", ")
+        ));
+    }
+    let flags = route.flags.iter().map(String::as_str);
+    let flags = flags.filter(|f| *f != "rerouted" || tried.is_empty());
+    out.extend(flags.filter_map(flag).map(String::from));
     out.join(" ")
+}
+
+/// How the router marks a bot that had this part before.
+const TRIED: &str = "already tried";
+/// From here on the words of a bot fit a request; see `GATE` in `worker_router/words.rs`.
+const FIT_MIN: f64 = 0.3;
+
+/// The bot the owner named and why it cannot work, when the host answers instead. The router
+/// keeps both only in its log line: `@pixel: bot is paused, so @jeo answers`.
+fn asked_away(route: &RouteReason) -> Option<(&str, &str)> {
+    if route.source != "fallback_host" {
+        return None;
+    }
+    let (asked, rest) = route.detail.strip_prefix('@')?.split_once(": ")?;
+    let (why_not, _) = rest.rsplit_once(", so @")?;
+    Some((asked, why_not))
+}
+
+/// The bot whose words fit best, when it could not take the work.
+fn best_away(route: &RouteReason) -> Option<&WorkerScore> {
+    let best = route
+        .candidates
+        .iter()
+        .reduce(|top, c| if c.score > top.score { c } else { top })?;
+    (best.score >= FIT_MIN && !best.eligible && best.reason != TRIED).then_some(best)
 }
 
 fn jev_part(jev: &JevRouteEvidence, at: &dyn Fn(&str) -> String) -> Option<String> {
@@ -193,7 +247,7 @@ fn jev_part(jev: &JevRouteEvidence, at: &dyn Fn(&str) -> String) -> Option<Strin
 
 fn flag(flag: &str) -> Option<&'static str> {
     Some(match flag {
-        "rerouted" => "Another bot was tried or named first.",
+        "rerouted" => "Another bot had it first.",
         "coding_as_text" => "It may not change files, so it answers in text.",
         "panic" => "Too many bots are resting, so rests were ignored.",
         "unknown_suggestion" => "The host named a bot that is not on the team.",
@@ -218,15 +272,14 @@ pub(super) fn gate(gate: &GateDecision) -> String {
         "limit" => "Too many runs are open, so the host answers alone.",
         _ => "",
     };
-    match gate.parts {
-        Some(p) => format!(
-            "{why} JEV: {} sure that these are several jobs.",
-            percent(p)
-        ),
-        None => why.to_string(),
-    }
-    .trim()
-    .to_string()
+    format!("{why} {}", gate_parts(gate)).trim().to_string()
+}
+
+/// How sure JEV was that there is more than one job; empty when it was not asked.
+pub(super) fn gate_parts(gate: &GateDecision) -> String {
+    gate.parts.map_or(String::new(), |p| {
+        format!("JEV: {} sure that these are several jobs.", percent(p))
+    })
 }
 
 /// How well the words of a bot fit one request.
@@ -316,5 +369,79 @@ pub(super) fn checks(acceptance: Acceptance) -> &'static str {
         Acceptance::Holds => "passed",
         Acceptance::DoesNotHold => "not passed",
         Acceptance::Unverified => "not checked",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(slug: &str, score: f64, reason: &str) -> WorkerScore {
+        WorkerScore {
+            slug: slug.into(),
+            score,
+            eligible: reason == "ready",
+            reason: reason.into(),
+        }
+    }
+
+    fn to_host(detail: &str, candidates: Vec<WorkerScore>) -> RouteReason {
+        RouteReason {
+            source: "fallback_host".into(),
+            detail: detail.into(),
+            candidates,
+            ..RouteReason::default()
+        }
+    }
+
+    #[test]
+    fn the_host_says_why_no_bot_took_it() {
+        let nobody = to_host(
+            "no worker matches, so @jeo answers",
+            vec![candidate("tok", 0.0, "ready")],
+        );
+        assert_eq!(
+            why(&nobody, "jeo", "jeo"),
+            "No bot on the team fits, so the host @jeo does it."
+        );
+        let away = to_host(
+            "no worker matches, so @jeo answers",
+            vec![
+                candidate("tok", 0.0, "ready"),
+                candidate("pixel", 0.5, "bot is paused"),
+            ],
+        );
+        assert_eq!(
+            why(&away, "jeo", "jeo"),
+            "@pixel fits best, but it cannot take work now (bot is paused), so the host @jeo does it."
+        );
+        let mut asked = to_host(
+            "@pixel: bot is paused, so @jeo answers",
+            vec![candidate("pixel", 0.5, "bot is paused")],
+        );
+        asked.flags.push("rerouted".into());
+        assert_eq!(
+            why(&asked, "jeo", "jeo"),
+            "You asked for @pixel, but it cannot take work now (bot is paused), so the host @jeo \
+             does it."
+        );
+    }
+
+    #[test]
+    fn a_moved_part_names_the_bots_that_had_it() {
+        let moved = RouteReason {
+            source: "skills".into(),
+            detail: "@tok matches 'mail'".into(),
+            candidates: vec![
+                candidate("tok", 0.5, "ready"),
+                candidate("nubi", 0.7, "already tried"),
+            ],
+            flags: vec!["rerouted".into()],
+            ..RouteReason::default()
+        };
+        assert_eq!(
+            why(&moved, "tok", "jeo"),
+            "Picked @tok: matches 'mail'. Moved from @nubi, which gave no answer."
+        );
     }
 }

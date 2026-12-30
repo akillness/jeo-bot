@@ -5,7 +5,7 @@ use jeo_bot_store::{BotHome, NewDelegationInput, NewDelegationItem, StateDb};
 use jeo_bot_types::{
     DelegationOrigin, DelegationRun, DelegationState, OwnerQuestion, RouteReason, WorkerScore,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -255,6 +255,16 @@ fn a_request_can_be_tried_without_running_it() {
     assert_eq!(json["gate"]["shape"], "direct");
     assert!(jbs.fails(&["team", "route"]).contains("usage"));
     assert!(jbs.ok(&["team", "runs"]).contains("No runs yet"));
+
+    jbs.ok(&["edit", "memo", "--pause"]);
+    let away = jbs.ok(&["team", "route", "@memo please have a look"]);
+    assert!(
+        away.contains("You asked for @memo, but it cannot take work now (bot is paused)"),
+        "{away}"
+    );
+    jbs.ok(&["edit", "jeo", "--pause"]);
+    let status = jbs.ok(&["team"]);
+    assert!(status.contains("jbs edit jeo --resume"), "{status}");
 }
 
 #[test]
@@ -419,6 +429,27 @@ fn an_open_question_shows_the_commands_that_answer_it() {
         assert!(shown.contains(&text), "{text}: {shown}");
     }
     assert!(!shown.contains('\u{1b}'), "{shown:?}");
+    // Newer runs do not hide one that waits for an answer.
+    let db = jbs.db();
+    let config = db.require_delegation(&id).unwrap().config;
+    for n in 0..21 {
+        let newer = db
+            .create_delegation(NewDelegationInput {
+                host_slug: "jeo".into(),
+                session_id: None,
+                origin: DelegationOrigin::Cli,
+                dry_run: true,
+                request: format!("newer {n}"),
+                config: config.clone(),
+                gate: None,
+                mock_replies: BTreeMap::new(),
+            })
+            .unwrap();
+        db.cancel_delegation(&newer.id, None).unwrap();
+    }
+    let status = jbs.json(&["team", "--json"]);
+    assert_eq!(status["open_runs"].as_array().unwrap().len(), 1);
+    assert_eq!(status["open_runs"][0]["id"], json!(id));
 
     let why = jbs.ok(&["team", "why", &id, "2"]);
     assert!(why.contains("Picked @tok: matches 'tell'."), "{why}");

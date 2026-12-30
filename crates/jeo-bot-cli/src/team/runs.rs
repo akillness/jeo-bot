@@ -68,7 +68,13 @@ pub(super) fn route(orch: &BotOrchestrator, args: &[String]) -> CliResult {
     let why = match gate.shape {
         RequestShape::Direct => {
             println!("{} answers this itself.", names.bot(host));
-            words::gate(gate)
+            // When nobody can take it, only the route knows why.
+            match gate.source.as_str() {
+                "mention" | "rule" | "nobody_matches" if route.source == "fallback_host" => {
+                    words::why(route, host, host) + " " + &words::gate_parts(gate)
+                }
+                _ => words::gate(gate),
+            }
         }
         RequestShape::Team => {
             println!("{} plans it for the team.", names.bot(host));
@@ -387,6 +393,10 @@ pub(super) fn show(orch: &BotOrchestrator, args: &[String]) -> CliResult {
         println!("\n  {}", item_line(item, &names));
         if let (Some(route), Some(worker)) = (&item.route, &item.worker_slug) {
             println!("     {}", words::why(route, worker, &run.host_slug));
+        }
+        // Something to read before the plan starts, and while it runs.
+        if !run.state.is_terminal() && item.prompt.trim() != item.title.trim() {
+            part("Asked to do", &item.prompt);
         }
         if !item.depends_on.is_empty() {
             let after: Vec<String> = item.depends_on.iter().map(u32::to_string).collect();

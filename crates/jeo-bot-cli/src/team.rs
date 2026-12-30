@@ -9,8 +9,8 @@ use crate::{first_positional, flag_value, has_flag, positionals, validate_flags}
 use jeo_bot_bots::{parse_team_jev_mode, BotOrchestrator, BotsError};
 use jeo_bot_store::StoreError;
 use jeo_bot_types::{
-    team_template, team_templates, AccessMode, JevRuntimeMode, TeamApproval, TeamConfigFile,
-    TeamWorker,
+    team_template, team_templates, AccessMode, DelegationRun, JevRuntimeMode, TeamApproval,
+    TeamConfigFile, TeamWorker,
 };
 use serde_json::{json, Value};
 use words::{count, one_line, print_table, short, Names};
@@ -33,6 +33,8 @@ SETTINGS:
   jbs team templates [install <id>... | install --all] [--json]
                                           Ready-made starter bots
   jbs team jev [off|watch|assist|strict]  How much JEV counts (also: shadow, advisory, enforce)
+                                          JEV runs on this computer. If you set it up to use an
+                                          online model, your requests are sent there
 
 RUNS:
   jbs team route \"<text>\" [--json]        Show who would take a request; nothing runs
@@ -163,13 +165,20 @@ fn print_saved(args: &[String], saved: &TeamConfigFile, removed: &[String], done
     }
 }
 
+/// Every open run, newest first, however many finished runs came after it.
+fn open_runs(orch: &BotOrchestrator) -> Result<Vec<DelegationRun>, String> {
+    let db = orch.home.open_db().map_err(|e| e.to_string())?;
+    let mut open = db.list_active_delegations().map_err(|e| e.to_string())?;
+    open.reverse();
+    Ok(open)
+}
+
 fn status(orch: &BotOrchestrator, args: &[String]) -> CliResult {
     validate_flags(args, &["--json"], &[])?;
     let cfg = orch.team_config().map_err(text)?;
     let workers = orch.team_worker_overview().map_err(text)?;
     let jev = orch.team_jev_status().map_err(text)?;
-    let mut open = orch.list_team_runs(LISTED_RUNS).map_err(text)?;
-    open.retain(|r| !r.state.is_terminal());
+    let open = open_runs(orch)?;
     if has_flag(args, "--json") {
         print_json(&json!({ "config": cfg, "workers": workers, "jev": jev, "open_runs": open }));
         return Ok(());
@@ -183,7 +192,14 @@ fn status(orch: &BotOrchestrator, args: &[String]) -> CliResult {
     };
     println!("Team:       {on}");
     match &cfg.host_slug {
-        Some(host) => println!("Host:       {}", names.bot(host)),
+        Some(host) => {
+            println!("Host:       {}", names.bot(host));
+            if orch.show_bot(host).is_ok_and(|bot| bot.paused) {
+                println!(
+                    "            is paused, so the team cannot start: jbs edit {host} --resume"
+                );
+            }
+        }
         None => println!("Host:       none yet; choose one with `jbs team host <bot>`"),
     }
     if cfg.enabled && !cfg.auto_delegate {
@@ -259,8 +275,7 @@ fn skills(worker: &TeamWorker, borrowed: Option<&str>) -> String {
 
 fn switch(orch: &BotOrchestrator, args: &[String], on: bool) -> CliResult {
     validate_flags(args, &["--json"], &[])?;
-    let open = orch.list_team_runs(LISTED_RUNS).map_err(text)?;
-    let open = open.iter().filter(|r| !r.state.is_terminal()).count();
+    let open = open_runs(orch)?.len();
     let (saved, removed) = change_team(orch, |cfg| {
         if on && cfg.host_slug.is_none() {
             return Err("choose a host first: jbs team host <bot>".to_string());
