@@ -46,7 +46,7 @@ Anybody in a Discord or Slack channel can write to your bot. `JeoBts` therefore 
 - **Signed webhooks need a bot with a fixed AI.** Discord and Slack want an answer within seconds, so there `JeoBts` does not look for a signed-in agent by itself, as it does when it polls. Set the bot to `claude`, `pi`, `jeo` or an API provider as above. The router, or an API key in the environment of `jbs serve`, also works.
 - **A channel that only sends** (just a webhook address) gives no warning, because no bot answers there.
 
-**Channel users can never confirm anything.** Work that changes files waits for you in **Tasks & Queue** or `jbs tasks list`.
+**Channel users can never confirm anything.** Work that changes files waits for you in **Tasks & Queue** or `jbs tasks list`. Its title starts with `[channel]`, and the card shows the whole text. Read it to the end before you choose **Proceed as requested**: a stranger may have written it.
 
 **Channel messages never start team work.** The bot of the channel answers alone, also if it is the host of your [team](./WEB_UI.md#team-page).
 

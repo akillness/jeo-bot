@@ -6621,11 +6621,14 @@ impl StateDb {
         })
     }
 
+    /// Park a task until the owner answers. `bound` is the mode and the options that the
+    /// question speaks of; they replace the stored ones, so that nothing else runs later.
     pub fn request_task_confirmation(
         &self,
         task_id: u64,
         question: &str,
         options: &[String],
+        bound: Option<(&str, &TaskExecutionOptions)>,
     ) -> Result<TaskRecord, StoreError> {
         let id_i64 = i64::try_from(task_id)
             .map_err(|_| StoreError::InvalidArg("task_id out of range".into()))?;
@@ -6642,6 +6645,9 @@ impl StateDb {
                 .collect(),
         ));
         let options_json = serde_json::to_string(&options_value)?;
+        let mode = bound.map(|(mode, _)| redact_secrets(mode).text);
+        let bound = bound.map(|(_, options)| encode_redacted_task_options(options));
+        let bound = bound.transpose()?.flatten();
         let ts = now_iso();
 
         self.with_savepoint("sp_request_confirm", |conn| {
@@ -6663,14 +6669,18 @@ impl StateDb {
                  SET state = 'needs_confirm', stage = 'needs_confirm',
                      confirm_question = ?1, confirm_options_json = ?2,
                      confirm_choice_index = NULL, confirm_choice_label = NULL,
-                     owner_pid = NULL, updated_at = ?3
+                     owner_pid = NULL, updated_at = ?3,
+                     mode = COALESCE(?6, mode),
+                     options_json = COALESCE(?7, options_json)
                  WHERE id = ?4 AND state = ?5",
                 params![
                     safe_question,
                     options_json,
                     ts,
                     id_i64,
-                    current.state.as_str()
+                    current.state.as_str(),
+                    mode,
+                    bound,
                 ],
             )?;
             if changed == 0 {
@@ -9286,9 +9296,20 @@ mod tests {
                 task.id,
                 "Proceed?",
                 &["Approve".into(), "Skip".into(), "Abort".into()],
+                Some((
+                    "agent:codex/gpt",
+                    &TaskExecutionOptions {
+                        workspace_override: Some("/work/app".into()),
+                        ..TaskExecutionOptions::default()
+                    },
+                )),
             )
             .unwrap();
         assert_eq!(awaiting.state, TaskState::NeedsConfirm);
+        // What the question speaks of is stored with it.
+        assert_eq!(awaiting.mode, "agent:codex/gpt");
+        let folder = awaiting.execution_options.workspace_override.as_deref();
+        assert_eq!(folder, Some("/work/app"));
         assert_eq!(awaiting.confirm_options.len(), 3);
         drop(db);
 
@@ -9684,6 +9705,7 @@ mod tests {
                 task.id,
                 &format!("use api_key: {key_secret}?"),
                 &[format!("webhook {webhook_secret}"), "cancel".into()],
+                None,
             )
             .unwrap();
         let awaiting_dump = serde_json::to_string(&awaiting).unwrap();

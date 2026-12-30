@@ -44,6 +44,8 @@ JeoBts bots can now work as a team, keep running in the background and be used f
 - **Cancel and time limits really stop the work**: The agent and the commands it has started are ended, and a cancelled call no longer counts as a provider failure.
 - **Sessions keep their settings**: Chat, coding, room and channel turns use the mode, thinking level and workspace that you set for the session. The message box shows the same values.
 - **Confirming once is enough**: A confirmed task does not ask again and creates no second task.
+- **You confirm exactly what runs**: The agent, the model and the folder on a confirmation card stay fixed, also when you edit the bot before you answer. Before, a changed bot could change files in another folder.
+- **Cards say when a text comes from a channel**: A task with text from Slack or Discord starts with `[channel]`, and its card shows the whole text. Before, it looked like your own request, and a long text was cut.
 - **Follow-up tasks wait for the task before them**, so they see its answer. Tasks are no longer marked as failed because the computer was asleep.
 - **Rooms**: A slow or failing bot no longer keeps the others from answering. The history shows the latest messages instead of the oldest ones.
 - **Channels**: A message that can never be answered no longer blocks the ones after it. A repeated message asks only the bots that failed. Slack threads that a bot has answered in are followed.

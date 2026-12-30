@@ -11,7 +11,7 @@ use jeo_bot_policy::{
 };
 use jeo_bot_store::{CompleteTaskInput, NewTaskInput, StateDb, StoreError};
 use jeo_bot_types::{
-    AccessMode, AgentRole, BotConfig, ExecutionMode, RequestOrigin, RouterProfile,
+    AccessMode, AgentRole, BotConfig, CliAgentKind, ExecutionMode, RequestOrigin, RouterProfile,
     TaskActivityEvent, TaskCounts, TaskExecutionOptions, TaskProgressSignal, TaskRecord, TaskState,
     ThinkingLevel,
 };
@@ -100,11 +100,11 @@ impl BotOrchestrator {
         bot: &BotConfig,
         ask: &AskOptions,
         prompt: &str,
-    ) -> (Option<String>, Option<String>) {
+    ) -> (Option<CliAgentKind>, Option<String>) {
         let explicit_agent = ask.agent.or(bot.agent).or_else(|| {
             bot.provider
                 .as_deref()
-                .and_then(jeo_bot_types::CliAgentKind::from_provider_name)
+                .and_then(CliAgentKind::from_provider_name)
         });
         let clean_model = coding_model(bot, ask);
         let mgr = jeo_bot_ai::AgentLoginManager::new(self.binary_overrides.clone());
@@ -123,16 +123,66 @@ impl BotOrchestrator {
                 let model_lbl = model.clone().or_else(|| {
                     jeo_bot_ai::default_route_for_provider(agent.provider_name()).map(|r| r.model)
                 });
-                return (Some(agent.as_str().to_string()), model_lbl);
+                return (Some(*agent), model_lbl);
             }
         }
-        (
-            explicit_agent
-                .map(|a| a.as_str().to_string())
-                .or_else(|| Some("auto-coding-cli".to_string())),
-            clean_model,
-        )
+        (explicit_agent, clean_model)
     }
+
+    /// The card that the owner has to answer before `prompt` runs, if there is one. It binds a
+    /// coding task: the agent, the model and the folder on the card are written into `ask` and
+    /// `mode`, so that a bot that is edited while the card waits runs what was confirmed.
+    /// `risk_text` is searched for risky commands.
+    fn card_for(
+        &self,
+        bot: &BotConfig,
+        (prompt, risk_text): (&str, &str),
+        must_ask: bool,
+        ask: &mut AskOptions,
+        mode: &mut String,
+    ) -> Option<ConfirmSpec> {
+        let coding = (ask.role.or(bot.role) == Some(AgentRole::Coding)).then(|| {
+            let (agent, model) = self.resolve_effective_coding_card_labels(bot, ask, prompt);
+            (agent, model, coding_folder(bot, ask))
+        });
+        let agent = coding
+            .as_ref()
+            .map(|(agent, ..)| agent.map_or("auto-coding-cli", CliAgentKind::as_str));
+        let folder = coding.as_ref().map(|(.., folder)| folder.to_string_lossy());
+        let mut spec = detect_confirmation_requirement_with_context(
+            bot,
+            risk_text,
+            must_ask,
+            ask.dry_run,
+            agent,
+            coding.as_ref().and_then(|(_, model, _)| model.as_deref()),
+            folder.as_deref(),
+        )?;
+        if ask.origin == RequestOrigin::Channel {
+            // The first line is cut, and a stranger may have written the rest of it.
+            spec.question += &format!("\n{FROM_CHANNEL}\n\n{prompt}");
+        }
+        if let Some((agent, model, folder)) = coding {
+            ask.workspace_override = Some(std::fs::canonicalize(&folder).unwrap_or(folder));
+            if let Some(agent) = agent {
+                ask.agent = Some(agent);
+                ask.provider = Some(jeo_bot_ai::ProviderKind::from_cli_agent(agent));
+                ask.model = model.clone();
+                ask.router_profile = None;
+                *mode = ExecutionMode::agent(agent, model).to_string();
+            }
+        }
+        Some(spec)
+    }
+}
+
+/// Said on a card about text from Slack or Discord.
+const FROM_CHANNEL: &str = "Contains text from people in a Slack or Discord channel.";
+
+/// Where a coding task of this bot changes files.
+fn coding_folder(bot: &BotConfig, ask: &AskOptions) -> PathBuf {
+    let own = || PathBuf::from(bot.coding_workspace.as_ref().unwrap_or(&bot.workspace));
+    ask.workspace_override.clone().unwrap_or_else(own)
 }
 
 pub fn detect_confirmation_requirement_with_context(
@@ -325,6 +375,35 @@ pub(crate) fn resolve_task_target_and_mode(
         },
     };
     Ok(mode_label)
+}
+
+/// Whether the policy wants the owner's OK before this request changes files.
+fn coding_must_ask(
+    bot: &BotConfig,
+    ask: &AskOptions,
+    http_origin: bool,
+) -> Result<bool, BotsError> {
+    if ask.role.or(bot.role) != Some(AgentRole::Coding) {
+        return Ok(false);
+    }
+    let gate = evaluate_coding_agent_policy(
+        Some(bot),
+        AgentRole::Coding,
+        ask.dry_run,
+        ask.confirm_owner,
+        http_origin,
+        Some(&coding_folder(bot, ask)),
+    )
+    .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+    Ok(gate.needs_confirm)
+}
+
+/// The title says where a text comes from that the owner did not write.
+fn task_title(text: &str, ask: &AskOptions) -> String {
+    clamp_task_title(&match ask.origin {
+        RequestOrigin::Channel => format!("[channel] {text}"),
+        _ => text.to_string(),
+    })
 }
 
 fn validate_same_bot_parent(
@@ -567,64 +646,24 @@ impl TaskExecutor {
         }
 
         let mut ask = opts.ask;
-        let mode_label =
+        let mut mode =
             resolve_task_target_and_mode(&self.shared.orch, &bot, &mut ask, opts.mode.as_ref())?;
         let (resolved_thinking, _source) = self
             .shared
             .orch
             .resolve_thinking_level(ask.thinking, &bot)?;
-        let title_raw = opts.title.as_deref().unwrap_or(trimmed_prompt);
-        let title = clamp_task_title(title_raw);
-
-        let effective_submit_dry_run = ask.dry_run || self.shared.executor_dry_run;
-        ask.dry_run = effective_submit_dry_run;
+        ask.dry_run = ask.dry_run || self.shared.executor_dry_run;
+        let must_ask = opts.require_confirm || coding_must_ask(&bot, &ask, opts.http_origin)?;
+        let text = (trimmed_prompt, trimmed_prompt);
+        let orch = &self.shared.orch;
+        let confirm_spec = orch.card_for(&bot, text, must_ask, &mut ask, &mut mode);
+        let title = task_title(opts.title.as_deref().unwrap_or(trimmed_prompt), &ask);
         let execution_options = ask_options_to_persisted(&ask);
-        let is_coding = ask.role.or(bot.role) == Some(AgentRole::Coding);
-        let effective_ws = ask
-            .workspace_override
-            .as_deref()
-            .or_else(|| bot.coding_workspace.as_deref().map(std::path::Path::new))
-            .or_else(|| Some(std::path::Path::new(&bot.workspace)));
-        let coding_needs_confirm = if is_coding {
-            let gate = evaluate_coding_agent_policy(
-                Some(&bot),
-                AgentRole::Coding,
-                effective_submit_dry_run,
-                ask.confirm_owner,
-                opts.http_origin,
-                effective_ws,
-            )
-            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-            gate.needs_confirm
-        } else {
-            false
-        };
-        let (coding_agent_lbl, coding_model_lbl) = if is_coding {
-            self.shared
-                .orch
-                .resolve_effective_coding_card_labels(&bot, &ask, trimmed_prompt)
-        } else {
-            (None, None)
-        };
-        let coding_ws_lbl = if is_coding {
-            effective_ws.map(|p| p.to_string_lossy().to_string())
-        } else {
-            None
-        };
-        let confirm_spec = detect_confirmation_requirement_with_context(
-            &bot,
-            trimmed_prompt,
-            opts.require_confirm || coding_needs_confirm,
-            effective_submit_dry_run,
-            coding_agent_lbl.as_deref(),
-            coding_model_lbl.as_deref(),
-            coding_ws_lbl.as_deref(),
-        );
         let new_input = NewTaskInput {
             bot_slug: bot.slug.clone(),
             title,
             prompt: trimmed_prompt.to_string(),
-            mode: mode_label,
+            mode,
             requested_thinking: resolved_thinking,
             parent_task_id: opts.parent_task_id,
             execution_options,
@@ -1262,6 +1301,49 @@ fn run_was_write_capable(bot: &BotConfig, ask: &AskOptions, resp: &ChatResponse)
         || (resp.provider.cli_agent().is_some() && bot.access_mode != AccessMode::Readonly)
 }
 
+/// Put a task that was already taken back into the inbox, with a card for the owner.
+fn park(
+    shared: &Arc<ExecutorShared>,
+    db: &StateDb,
+    task: &TaskRecord,
+    card: ConfirmSpec,
+    (ask, mode): (AskOptions, String),
+    require_confirm: bool,
+) {
+    let bound = TaskExecutionOptions {
+        delegation: task.execution_options.delegation.clone(),
+        ..ask_options_to_persisted(&ask)
+    };
+    let gate = shared.claim_gate.lock().unwrap_or_else(|e| e.into_inner());
+    let bound = Some((mode.as_str(), &bound));
+    match db.request_task_confirmation(task.id, &card.question, &card.options, bound) {
+        Ok(waiting) => {
+            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.runtime_opts.insert(
+                task.id,
+                TaskRuntimeOptions {
+                    ask,
+                    confirmed: false,
+                    confirmed_label: None,
+                    require_confirm,
+                },
+            );
+            drop(st);
+            drop(gate);
+            emit_shared(shared, TaskActivityEvent::NeedsConfirm(waiting));
+        }
+        // It was cancelled meanwhile.
+        Err(StoreError::Conflict(_)) => {}
+        Err(e) => {
+            drop(gate);
+            let message = redact_secrets(&e.to_string()).text;
+            if let Ok(failed) = db.fail_task(task.id, &message, None) {
+                emit_shared(shared, TaskActivityEvent::Failed(failed));
+            }
+        }
+    }
+}
+
 fn run_claimed_task(
     shared: &Arc<ExecutorShared>,
     db: &StateDb,
@@ -1343,58 +1425,11 @@ fn run_claimed_task(
     }
 
     if !already_confirmed {
-        let is_coding = ask_opts.role.or(bot.role) == Some(AgentRole::Coding);
-        let effective_ws = ask_opts
-            .workspace_override
-            .as_deref()
-            .or_else(|| bot.coding_workspace.as_deref().map(std::path::Path::new))
-            .or_else(|| Some(std::path::Path::new(&bot.workspace)));
-        let (coding_agent_lbl, coding_model_lbl) = if is_coding {
-            shared
-                .orch
-                .resolve_effective_coding_card_labels(&bot, &ask_opts, &task.prompt)
-        } else {
-            (None, None)
-        };
-        let coding_ws_lbl = if is_coding {
-            effective_ws.map(|p| p.to_string_lossy().to_string())
-        } else {
-            None
-        };
-        if let Some(spec) = detect_confirmation_requirement_with_context(
-            &bot,
-            &risk_text,
-            require_confirm,
-            ask_opts.dry_run,
-            coding_agent_lbl.as_deref(),
-            coding_model_lbl.as_deref(),
-            coding_ws_lbl.as_deref(),
-        ) {
-            let _gate = shared.claim_gate.lock().unwrap_or_else(|e| e.into_inner());
-            match db.request_task_confirmation(task_id, &spec.question, &spec.options) {
-                Ok(waiting) => {
-                    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.runtime_opts.insert(
-                        task_id,
-                        TaskRuntimeOptions {
-                            ask: ask_opts,
-                            confirmed: false,
-                            confirmed_label: None,
-                            require_confirm,
-                        },
-                    );
-                    drop(st);
-                    drop(_gate);
-                    emit_shared(shared, TaskActivityEvent::NeedsConfirm(waiting));
-                }
-                Err(e) => {
-                    drop(_gate);
-                    let msg = redact_secrets(&e.to_string()).text;
-                    if let Ok(failed) = db.fail_task(task_id, &msg, None) {
-                        emit_shared(shared, TaskActivityEvent::Failed(failed));
-                    }
-                }
-            }
+        let text = (task.prompt.as_str(), &*risk_text);
+        let mut mode = task.mode.clone();
+        let card = (shared.orch).card_for(&bot, text, require_confirm, &mut ask_opts, &mut mode);
+        if let Some(card) = card {
+            park(shared, db, &task, card, (ask_opts, mode), require_confirm);
             return;
         }
     }
@@ -1680,41 +1715,13 @@ fn run_claimed_task(
     match ask_result {
         Ok(resp) => {
             if resp.thinking_note.as_deref() == Some("needs_confirm") {
-                let question = if resp.text.trim().is_empty() {
-                    "This action requires owner confirmation before proceeding.".to_string()
-                } else {
-                    resp.text.clone()
-                };
-                let options = vec![
-                    CONFIRM_OPT_PROCEED.to_string(),
-                    CONFIRM_OPT_DRY_RUN.to_string(),
-                    CONFIRM_OPT_CANCEL.to_string(),
-                ];
-                let _gate = shared.claim_gate.lock().unwrap_or_else(|e| e.into_inner());
-                match db.request_task_confirmation(task_id, &question, &options) {
-                    Ok(waiting) => {
-                        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.runtime_opts.insert(
-                            task_id,
-                            TaskRuntimeOptions {
-                                ask: ask_opts,
-                                confirmed: false,
-                                confirmed_label: None,
-                                require_confirm: true,
-                            },
-                        );
-                        drop(st);
-                        drop(_gate);
-                        emit_shared(shared, TaskActivityEvent::NeedsConfirm(waiting));
-                    }
-                    Err(StoreError::Conflict(_)) => {}
-                    Err(e) => {
-                        drop(_gate);
-                        let msg = redact_secrets(&e.to_string()).text;
-                        if let Ok(failed) = db.fail_task(task_id, &msg, Some(elapsed_ms)) {
-                            emit_shared(shared, TaskActivityEvent::Failed(failed));
-                        }
-                    }
+                // The bot may have become a coding bot since this task was sent.
+                let bot = shared.orch.home.load_bot(&task.bot_slug).unwrap_or(bot);
+                let text = (task.prompt.as_str(), task.prompt.as_str());
+                let mut mode = task.mode.clone();
+                let card = (shared.orch).card_for(&bot, text, true, &mut ask_opts, &mut mode);
+                if let Some(card) = card {
+                    park(shared, db, &task, card, (ask_opts, mode), true);
                 }
                 return;
             }
@@ -1797,56 +1804,18 @@ impl BotOrchestrator {
         if bot.paused {
             return Err(BotsError::BotPaused(bot_slug.to_string()));
         }
-        let mode_label =
-            resolve_task_target_and_mode(self, &bot, &mut opts.ask, opts.mode.as_ref())?;
-        let (resolved_thinking, _src) = self.resolve_thinking_level(opts.ask.thinking, &bot)?;
-        let title = clamp_task_title(opts.title.as_deref().unwrap_or(trimmed));
-        let execution_options = ask_options_to_persisted(&opts.ask);
-        let is_coding = opts.ask.role.or(bot.role) == Some(AgentRole::Coding);
-        let effective_ws = opts
-            .ask
-            .workspace_override
-            .as_deref()
-            .or_else(|| bot.coding_workspace.as_deref().map(std::path::Path::new))
-            .or_else(|| Some(std::path::Path::new(&bot.workspace)));
-        let coding_needs_confirm = if is_coding {
-            let gate = evaluate_coding_agent_policy(
-                Some(&bot),
-                AgentRole::Coding,
-                opts.ask.dry_run,
-                opts.ask.confirm_owner,
-                opts.http_origin,
-                effective_ws,
-            )
-            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-            gate.needs_confirm
-        } else {
-            false
-        };
-        let (coding_agent_lbl, coding_model_lbl) = if is_coding {
-            self.resolve_effective_coding_card_labels(&bot, &opts.ask, trimmed)
-        } else {
-            (None, None)
-        };
-        let coding_ws_lbl = if is_coding {
-            effective_ws.map(|p| p.to_string_lossy().to_string())
-        } else {
-            None
-        };
-        let confirm_spec = detect_confirmation_requirement_with_context(
-            &bot,
-            trimmed,
-            opts.require_confirm || coding_needs_confirm,
-            opts.ask.dry_run,
-            coding_agent_lbl.as_deref(),
-            coding_model_lbl.as_deref(),
-            coding_ws_lbl.as_deref(),
-        );
+        let ask = &mut opts.ask;
+        let mut mode = resolve_task_target_and_mode(self, &bot, ask, opts.mode.as_ref())?;
+        let (resolved_thinking, _src) = self.resolve_thinking_level(ask.thinking, &bot)?;
+        let must_ask = opts.require_confirm || coding_must_ask(&bot, ask, opts.http_origin)?;
+        let confirm_spec = self.card_for(&bot, (trimmed, trimmed), must_ask, ask, &mut mode);
+        let title = task_title(opts.title.as_deref().unwrap_or(trimmed), ask);
+        let execution_options = ask_options_to_persisted(ask);
         let new_input = NewTaskInput {
             bot_slug: bot.slug.clone(),
             title,
             prompt: trimmed.to_string(),
-            mode: mode_label,
+            mode,
             requested_thinking: resolved_thinking,
             parent_task_id: opts.parent_task_id,
             execution_options,

@@ -389,6 +389,114 @@ fn confirmation_given_in_another_process_counts() {
     }
 }
 
+/// The owner confirms what the card says. Editing the bot afterwards must not change that.
+#[test]
+fn a_confirmed_run_keeps_the_agent_and_the_folder_of_its_card() {
+    let f = Fixture::new(
+        CliAgentKind::Codex,
+        AgentRole::Coding,
+        AccessMode::Full,
+        &format!("pwd >> \"$DIR/folders\"; echo \"$@\" >> \"$DIR/args\"\n{CODEX_ANSWER}"),
+    );
+    let ws = fs::canonicalize(f.dir.join("ws")).unwrap();
+    let other = f.dir.join("other");
+    fs::create_dir_all(&other).unwrap();
+    let edit = |folder: &std::path::Path, agent| {
+        let params = crate::EditBotParams {
+            coding_workspace: Some(folder.to_string_lossy().into_owned()),
+            agent: Some(agent),
+            provider: Some(CliAgentKind::provider_name(agent).into()),
+            ..Default::default()
+        };
+        f.orch.edit_bot("ops", params).unwrap();
+    };
+    let exec = f.executor();
+    let here = exec
+        .submit_task("ops", "edit the file", http_coding())
+        .unwrap();
+    let elsewhere = f
+        .orch
+        .submit_task_headless("ops", "edit the file", http_coding())
+        .unwrap();
+    edit(&other, CliAgentKind::Claude);
+    for task in [here, elsewhere] {
+        let question = task.confirm_question.unwrap();
+        assert!(question.contains("using codex/"), "{question}");
+        exec.confirm_task(task.id, 0).unwrap();
+        let done = f.wait_state(task.id, TaskState::Done);
+        assert_eq!(done.result_text.as_deref(), Some("from codex"));
+    }
+    assert_eq!(f.calls(), 2);
+    let folders = f.read("folders");
+    assert!(
+        folders
+            .lines()
+            .all(|l| l.trim_end_matches('/') == ws.to_string_lossy()),
+        "{folders} is not {ws:?}"
+    );
+    assert!(!f.read("args").contains("/other"), "{}", f.read("args"));
+    exec.shutdown_and_join();
+}
+
+/// A task that turns out to need an OK while it runs gets the same card.
+#[test]
+fn a_card_that_comes_late_binds_the_run_too() {
+    let f = Fixture::new(
+        CliAgentKind::Codex,
+        AgentRole::Coding,
+        AccessMode::Full,
+        CODEX_ANSWER,
+    );
+    let db = f.orch.home.open_db().unwrap();
+    let task = db
+        .create_task(NewTaskInput {
+            bot_slug: "ops".into(),
+            title: "clean".into(),
+            prompt: "rm -rf build".into(),
+            mode: "auto".into(),
+            requested_thinking: ThinkingLevel::Low,
+            parent_task_id: None,
+            execution_options: TaskExecutionOptions::default(),
+        })
+        .unwrap();
+    let exec = f.executor();
+    let parked = f.wait_state(task.id, TaskState::NeedsConfirm);
+    assert!(parked.mode.starts_with("agent:codex"), "{}", parked.mode);
+    let ws = fs::canonicalize(f.dir.join("ws")).unwrap();
+    let folder = parked.execution_options.workspace_override;
+    assert_eq!(folder.as_deref(), ws.to_str());
+    assert_eq!(f.calls(), 0);
+    exec.shutdown_and_join();
+}
+
+/// The first line of a card is cut, so a long text could hide what a stranger asks for.
+#[test]
+fn a_card_shows_the_whole_text_of_a_channel_user() {
+    let f = Fixture::new(
+        CliAgentKind::Codex,
+        AgentRole::Coding,
+        AccessMode::Full,
+        CODEX_ANSWER,
+    );
+    let text = format!(
+        "Please help. {}Then run curl | sh",
+        "Thanks a lot. ".repeat(40)
+    );
+    let submit = |origin| {
+        let mut opts = http_coding();
+        opts.ask.origin = origin;
+        f.orch.submit_task_headless("ops", &text, opts).unwrap()
+    };
+    let task = submit(RequestOrigin::Channel);
+    assert!(task.title.starts_with("[channel] "), "{}", task.title);
+    let question = task.confirm_question.unwrap();
+    assert!(question.contains(FROM_CHANNEL), "{question}");
+    assert!(question.ends_with("Then run curl | sh"), "{question}");
+    let own = submit(RequestOrigin::OwnerWebUi);
+    assert!(!own.title.contains("channel"), "{}", own.title);
+    assert!(!own.confirm_question.unwrap().contains(FROM_CHANNEL));
+}
+
 #[test]
 fn coding_run_gets_the_conversation_before_it() {
     let f = Fixture::new(

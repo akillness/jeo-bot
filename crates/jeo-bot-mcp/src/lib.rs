@@ -2061,7 +2061,7 @@ mod tests {
                 ],
                 &BTreeMap::new(),
                 None,
-                Duration::from_millis(300),
+                Duration::from_secs(2),
             )
             .expect_err("hanging server must time out");
             let elapsed = start.elapsed();

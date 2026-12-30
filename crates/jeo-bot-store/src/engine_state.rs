@@ -583,7 +583,7 @@ mod tests {
             db.complete_task(first, answer()).unwrap();
             assert_eq!(claim(leased), Some(second));
             assert_eq!(claim(leased), None);
-            db.request_task_confirmation(second, "Go on?", &["Yes".into(), "No".into()])
+            db.request_task_confirmation(second, "Go on?", &["Yes".into(), "No".into()], None)
                 .unwrap();
             assert_eq!(claim(leased), Some(third), "does not wait for the owner");
             db.fail_task(third, "boom", None).unwrap();
