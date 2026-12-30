@@ -663,6 +663,15 @@ mod tests {
         app.handle_key(key(KeyCode::F(2)));
         app.handle_key(key(KeyCode::Up));
         assert_eq!(selected(&app), Some(3));
+        // The Tasks view has its own selection. A new list, as it loads one, leaves the chat alone.
+        let mut app = chat_app(vec![card(9), sample_task(1, "A", TaskState::Done)]);
+        app.show_sent(&sample_task(10, "Mine", TaskState::Queued));
+        app.switch_view(state::TuiView::Tasks);
+        app.handle_key(key(KeyCode::Down));
+        let tasks = app.tasks.clone();
+        app.replace_tasks(tasks);
+        app.switch_view(state::TuiView::Chat);
+        assert_eq!(selected(&app), Some(10));
         // Back at the newest task, the next card comes up again.
         let mut app = chat_app(old());
         app.focus = state::FocusPane::Sidebar;

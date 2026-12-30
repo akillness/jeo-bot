@@ -946,7 +946,7 @@ impl TuiApp {
     }
 
     pub fn replace_tasks(&mut self, tasks: Vec<TaskRecord>) {
-        let prev_id = self.selected_task().map(|t| t.id);
+        let prev_id = self.selected_id();
         let prev_filtered_id = self.filtered_tasks().get(self.tasks_view_idx).map(|t| t.id);
         self.tasks = tasks;
         if let Some(id) = prev_id {
@@ -1086,7 +1086,8 @@ impl TuiApp {
             || self.active_view == TuiView::Tasks
             || self.team_card.is_some()
             || selected.is_some_and(|t| t.id != id && t.state == TaskState::NeedsConfirm);
-        if !busy {
+        // A card that is on the screen already keeps its place, and starts its rest.
+        if !busy || self.selected_id() == Some(id) {
             self.select(id);
         }
     }
