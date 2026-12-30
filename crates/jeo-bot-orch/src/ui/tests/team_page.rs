@@ -106,8 +106,18 @@ fn team_words_are_plain() {
         for (key, value) in team_strings(lang) {
             let lower = value.to_lowercase();
             for word in [
-                "envoy", "cluster", "endpoint", "worker", "upstream", "outlier", "eject", "워커",
-                "클러스터", "엔드포인트", "라우팅", "업스트림",
+                "envoy",
+                "cluster",
+                "endpoint",
+                "worker",
+                "upstream",
+                "outlier",
+                "eject",
+                "워커",
+                "클러스터",
+                "엔드포인트",
+                "라우팅",
+                "업스트림",
             ] {
                 assert!(!lower.contains(word), "{lang}.{key} says '{word}': {value}");
             }
