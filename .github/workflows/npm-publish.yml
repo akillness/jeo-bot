@@ -3,6 +3,8 @@
 #
 # A dry run executes the code of any ref. So every job and step that can write to the repository or
 # sees a secret is skipped then, and nothing here uses a cache that such code could fill for a release.
+# Only the input `dry_run` decides that. Outputs and variables of a job cannot, because the code of the
+# ref may have written them. After the push of a tag the input is empty, which counts as false.
 name: Publish npm package
 
 on:
@@ -35,7 +37,6 @@ jobs:
       sha: ${{ steps.plan.outputs.sha }}
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
-      release: ${{ steps.plan.outputs.release }}
     steps:
       - name: Checkout with all tags
         uses: actions/checkout@v7
@@ -66,7 +67,6 @@ jobs:
             echo "sha=$(git rev-parse HEAD)"
             echo "version=$version"
             echo "tag=$tag"
-            echo "release=$([ "$DRY_RUN" = true ] && echo false || echo true)"
           } | tee -a "$GITHUB_OUTPUT"
 
   verify:
@@ -120,7 +120,7 @@ jobs:
     timeout-minutes: 35
     env:
       # Signing needs all of these secrets. Without them, and in a dry run, the installer is unsigned.
-      SIGN: ${{ needs.plan.outputs.release == 'true' && secrets.MACOS_CERTIFICATES_P12 != '' && secrets.MACOS_CERTIFICATES_PASSWORD != '' && secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_PASSWORD != '' }}
+      SIGN: ${{ !inputs.dry_run && secrets.MACOS_CERTIFICATES_P12 != '' && secrets.MACOS_CERTIFICATES_PASSWORD != '' && secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_PASSWORD != '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -145,7 +145,7 @@ jobs:
           dist/jbs-darwin-arm64 --version
 
       - name: Sign binaries
-        if: ${{ env.SIGN == 'true' }}
+        if: ${{ !inputs.dry_run && env.SIGN == 'true' }}
         env:
           P12_BASE64: ${{ secrets.MACOS_CERTIFICATES_P12 }}
           P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATES_PASSWORD }}
@@ -173,7 +173,7 @@ jobs:
             dist/jbs-darwin-arm64 dist/jbs-darwin-x64 dist/jeobts-macos.pkg
 
       - name: Notarize installer
-        if: ${{ env.SIGN == 'true' }}
+        if: ${{ !inputs.dry_run && env.SIGN == 'true' }}
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -252,7 +252,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 40
     env:
-      SIGN: ${{ needs.plan.outputs.release == 'true' && secrets.WINDOWS_CERTIFICATE_PFX != '' && secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
+      SIGN: ${{ !inputs.dry_run && secrets.WINDOWS_CERTIFICATE_PFX != '' && secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
     defaults:
       run:
         shell: bash
@@ -287,7 +287,7 @@ jobs:
           dist/jbs-win32-x64.exe --version
 
       - name: Import signing certificate
-        if: ${{ env.SIGN == 'true' }}
+        if: ${{ !inputs.dry_run && env.SIGN == 'true' }}
         shell: pwsh
         env:
           PFX_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
@@ -295,7 +295,7 @@ jobs:
           [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\signing.pfx", [Convert]::FromBase64String($env:PFX_BASE64))
 
       - name: Sign binaries
-        if: ${{ env.SIGN == 'true' }}
+        if: ${{ !inputs.dry_run && env.SIGN == 'true' }}
         shell: pwsh
         env:
           PFX_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
@@ -309,7 +309,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Sign installer
-        if: ${{ env.SIGN == 'true' }}
+        if: ${{ !inputs.dry_run && env.SIGN == 'true' }}
         shell: pwsh
         env:
           PFX_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
@@ -326,7 +326,7 @@ jobs:
   earlier:
     name: Fetch the assets of an earlier run
     needs: plan
-    if: ${{ needs.plan.outputs.release == 'true' }}
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -386,7 +386,7 @@ jobs:
           merge-multiple: true
 
       - name: Download the assets of an earlier run
-        if: ${{ needs.plan.outputs.release == 'true' }}
+        if: ${{ !inputs.dry_run }}
         uses: actions/download-artifact@v8
         with:
           name: earlier-assets
@@ -428,7 +428,7 @@ jobs:
   draft:
     name: Upload the assets to a draft release
     needs: [plan, assemble]
-    if: ${{ needs.plan.outputs.release == 'true' }}
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -457,7 +457,7 @@ jobs:
     name: Smoke test (${{ matrix.os }})
     needs: [plan, assemble, draft]
     # A dry run skips "draft", and by default that would skip this job too.
-    if: ${{ !cancelled() && needs.assemble.result == 'success' && (needs.draft.result == 'success' || needs.plan.outputs.release == 'false') }}
+    if: ${{ !cancelled() && needs.assemble.result == 'success' && (needs.draft.result == 'success' || inputs.dry_run) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -535,7 +535,7 @@ jobs:
   publish-release:
     name: Publish the GitHub release
     needs: [plan, assemble, smoke-test]
-    if: ${{ needs.plan.outputs.release == 'true' }}
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     # One version at a time, so that two runs cannot both find that theirs is the newest.
@@ -562,6 +562,7 @@ jobs:
   publish-npm:
     name: Publish to npm (needs NPM_TOKEN)
     needs: [plan, assemble, publish-release]
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

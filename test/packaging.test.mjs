@@ -506,13 +506,19 @@ test("a dry run of the release workflow cannot write or sign, and its actions ar
   const workflow = readWorkflow("npm-publish.yml");
   const [, ...parts] = workflow.slice(workflow.indexOf("\njobs:\n")).split(/^ {2}([\w-]+):\n/m);
   const jobs = parts.flatMap((name, i) => (i % 2 ? [] : [{ name, text: parts[i + 1] }]));
-  const onlyRelease = /^ {4}if: \$\{\{ needs\.plan\.outputs\.release == 'true' \}\}$/m;
-  const writers = jobs.filter(({ text }) => text.includes("contents: write"));
-  assert.deepEqual(writers.map(({ name }) => name), ["earlier", "draft", "publish-release"]);
-  for (const { name, text } of writers) assert.match(text, onlyRelease, name);
+  // The code of the ref can write outputs and variables, so only the input may decide this.
+  const onlyRelease = /^ {4}if: \$\{\{ !inputs\.dry_run \}\}$/m;
+  assert.doesNotMatch(workflow, /outputs\.release\b/);
+  const guarded = jobs.filter(({ text }) => /: write\b|secrets\.NPM_TOKEN/.test(text));
+  assert.deepEqual(guarded.map(({ name }) => name), ["earlier", "draft", "publish-release", "publish-npm"]);
+  for (const { name, text } of guarded) assert.match(text, onlyRelease, name);
+  const steps = jobs.filter((job) => !guarded.includes(job)).flatMap(({ text }) => text.split(/^ {6}- /m).slice(1));
+  const withSecrets = steps.filter((text) => text.includes("secrets."));
+  assert.equal(withSecrets.length, 5);
+  for (const text of withSecrets) assert.match(text, /^ {8}if: \$\{\{ !inputs\.dry_run && env\.SIGN == 'true' \}\}$/m);
   const signing = workflow.match(/^ +SIGN: .*$/gm);
   assert.equal(signing.length, 2);
-  for (const line of signing) assert.match(line, /SIGN: \$\{\{ needs\.plan\.outputs\.release == 'true' && secrets\./);
+  for (const line of signing) assert.match(line, /SIGN: \$\{\{ !inputs\.dry_run && secrets\./);
 
   for (const [, action] of workflow.matchAll(/uses: (.*)/g)) {
     assert.match(action, /^(actions\/[\w-]+@v\d+|[\w-]+\/[\w-]+@[0-9a-f]{40} # .+)$/);
