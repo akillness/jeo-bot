@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./docs/assets/brand-hero.webp" alt="JeoBts wordmark beside the red crayfish coding-wizard mascot running a glowing console with four plush companion bots" width="100%" />
+  <img src="./docs/assets/jeobts-hero.webp" alt="The eight JeoBts bots, cute round characters in pastel colours, next to the word JeoBts. Jeo, a small red crayfish with round glasses, waves" width="100%" />
 </p>
 
 <h1 align="center">JeoBts</h1>
@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="./docs/assets/brand-character.webp" alt="JeoBts red crayfish coding-wizard mascot holding a gold-trimmed JeoBts shield with two plush companion bots" width="320" />
+  <img src="./docs/assets/jeobts-phone.webp" alt="Jeo the crayfish leans out of a phone and waves; a dotted line with a heart joins the phone to a laptop" width="560" />
 </p>
 
 `JeoBts` (short for **Jeo Bots**, command `jbs`) runs AI bots on your own computer. Each bot has its own personality, memory and access rights. One bot can lead the others as a team.
@@ -35,7 +35,7 @@ New in `0.0.4`: the bot team, use from your phone, and installers for macOS, Win
 
 ## A team of bots
 
-![The team of eight plush bots. Back row: Nubi, Dalkak, Jeo with glasses, a purple cape and a clipboard, Kkom and Jaekkak. Front row: Tok, Memo and Pixel](./docs/assets/team-hero.webp)
+![The eight bots in a row, from left to right: Pixel, Nubi, Dalkak, Tok, Jeo on a small podium, Kkom, Jaekkak and Memo](./docs/assets/jeobts-team.webp)
 
 You write to one bot, the host. It answers small things itself, passes a single job to the bot that fits best, or splits a bigger request into parts. The bots work at the same time where they can, and you get one final answer.
 

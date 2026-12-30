@@ -1063,7 +1063,7 @@ fn app_files_are_served_with_the_same_headers_as_the_page() {
         ("/assets/icons/icon-192.png", "image/png"),
         ("/assets/icons/apple-touch-icon.png", "image/png"),
         ("/assets/avatars/jeo.webp", "image/webp"),
-        ("/assets/team-hero.webp", "image/webp"),
+        ("/assets/art/hello.webp", "image/webp"),
     ] {
         let resp = s.call("GET", path, &[], None);
         assert_eq!(http_status(&resp), 200, "{path}");

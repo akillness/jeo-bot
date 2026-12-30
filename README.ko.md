@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./docs/assets/brand-hero.webp" alt="JeoBts 워드마크와, 빛나는 콘솔에서 봉제 동반자 봇 넷을 지휘하는 붉은 가재 코딩 마법사 마스코트" width="100%" />
+  <img src="./docs/assets/jeobts-hero.webp" alt="파스텔 색의 둥글고 귀여운 봇 여덟과 JeoBts 글자. 동그란 안경을 쓴 작은 빨간 가재 제오가 손을 흔듭니다" width="100%" />
 </p>
 
 <h1 align="center">JeoBts</h1>
@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="./docs/assets/brand-character.webp" alt="봉제 동반자 봇 둘과 함께 금테 JeoBts 방패를 들고 있는 붉은 가재 코딩 마법사 마스코트" width="320" />
+  <img src="./docs/assets/jeobts-phone.webp" alt="휴대폰 화면 밖으로 몸을 내밀고 손을 흔드는 가재 제오. 하트가 달린 점선이 휴대폰과 노트북을 잇습니다" width="560" />
 </p>
 
 `JeoBts`(**Jeo Bots**의 줄임말, 명령어 `jbs`)는 내 컴퓨터에서 AI 봇을 실행합니다. 봇마다 성격, 메모리, 접근 권한이 따로 있습니다. 봇 하나가 다른 봇들을 팀으로 이끌 수도 있습니다.
@@ -35,7 +35,7 @@
 
 ## 봇 팀
 
-![봉제 인형 봇 여덟이 모인 팀 사진. 뒷줄은 누비, 달칵, 안경과 보라색 망토에 클립보드를 든 제오, 꼼, 재깍이고 앞줄은 톡, 메모, 픽셀입니다](./docs/assets/team-hero.webp)
+![한 줄로 선 봇 여덟. 왼쪽부터 픽셀, 누비, 달칵, 톡, 작은 단상 위의 제오, 꼼, 재깍, 메모입니다](./docs/assets/jeobts-team.webp)
 
 대표 봇 하나에게만 말하면 됩니다. 대표 봇은 간단한 일에는 직접 답하고, 한 가지 일은 가장 잘 맞는 봇에게 넘기고, 큰 요청은 여러 부분으로 나눕니다. 봇들은 가능한 일을 동시에 처리하고, 사용자는 최종 답변 하나를 받습니다.
 

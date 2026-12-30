@@ -42,9 +42,29 @@ const IMAGES: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../assets/icons/icon-maskable-512.png"),
     ),
     (
-        "/assets/team-hero.webp",
+        "/assets/art/hello.webp",
         WEBP,
-        include_bytes!("../../assets/team-hero.webp"),
+        include_bytes!("../../assets/art/hello.webp"),
+    ),
+    (
+        "/assets/art/sleep.webp",
+        WEBP,
+        include_bytes!("../../assets/art/sleep.webp"),
+    ),
+    (
+        "/assets/art/phone.webp",
+        WEBP,
+        include_bytes!("../../assets/art/phone.webp"),
+    ),
+    (
+        "/assets/art/chatroom.webp",
+        WEBP,
+        include_bytes!("../../assets/art/chatroom.webp"),
+    ),
+    (
+        "/assets/art/team.webp",
+        WEBP,
+        include_bytes!("../../assets/art/team.webp"),
     ),
     (
         "/assets/avatars/jeo.webp",
