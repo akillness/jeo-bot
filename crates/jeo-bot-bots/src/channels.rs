@@ -17,7 +17,7 @@ use jeo_bot_policy::{
 use jeo_bot_policy::{is_exact_loopback_host, parse_http_url_host};
 use jeo_bot_store::{now_iso, now_ms, StoreError, CHANNEL_EVENTS_MAX_PER_CHANNEL};
 use jeo_bot_types::{
-    AgentRole, ChannelConfig, ChannelEnvStatus, ChannelKind, ChannelListenReport,
+    http_call, AgentRole, ChannelConfig, ChannelEnvStatus, ChannelKind, ChannelListenReport,
     ChannelSendResult, ChannelSummary, CliAgentKind, HandoffStatus, RequestOrigin,
 };
 use serde_json::{json, Value};
@@ -505,7 +505,7 @@ impl ChannelTransport {
             if let Some(auth) = auth_header {
                 req = req.set("authorization", auth);
             }
-            match req.send_json(payload.clone()) {
+            match http_call(|| req.send_json(payload.clone())) {
                 Ok(resp) => {
                     return resp.into_string().map_err(|e| {
                         BotsError::Channel(scrub_err(&e.to_string(), secret_to_scrub))
@@ -580,7 +580,7 @@ impl ChannelTransport {
             if let Some(auth) = auth_header {
                 req = req.set("authorization", auth);
             }
-            match req.call() {
+            match http_call(|| req.call()) {
                 Ok(resp) => {
                     return resp.into_string().map_err(|e| {
                         BotsError::Channel(scrub_err(&e.to_string(), secret_to_scrub))
@@ -646,7 +646,7 @@ impl ChannelTransport {
             if stop.load(Ordering::Relaxed) {
                 return Err(BotsError::Channel("channel listener stopped".to_string()));
             }
-            match self.agent.get(url).set("authorization", auth_header).call() {
+            match http_call(|| self.agent.get(url).set("authorization", auth_header).call()) {
                 Ok(resp) => {
                     return resp.into_string().map_err(|e| {
                         BotsError::Channel(scrub_err(&e.to_string(), Some(secret_to_scrub)))

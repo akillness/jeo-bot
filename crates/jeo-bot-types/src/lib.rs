@@ -9,6 +9,8 @@ pub mod agent_login;
 pub use agent_login::*;
 pub mod credentials;
 pub use credentials::*;
+mod http_call;
+pub use http_call::http_call;
 pub mod jev;
 pub use jev::*;
 pub mod request_origin;

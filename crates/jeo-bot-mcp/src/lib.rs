@@ -1390,7 +1390,7 @@ fn post_mcp_http_rpc(
         }
     }
 
-    let resp = match req.send_json(payload.clone()) {
+    let resp = match jeo_bot_types::http_call(|| req.send_json(payload.clone())) {
         Ok(r) => r,
         Err(ureq::Error::Status(status, r)) => {
             let mut buf = Vec::new();

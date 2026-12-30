@@ -18,7 +18,7 @@ use jeo_bot_policy::{
 };
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{
-    ApiAuthSource, CliAgentKind, CostTier, ManagedAccountsFile, ProviderRouteEntry,
+    http_call, ApiAuthSource, CliAgentKind, CostTier, ManagedAccountsFile, ProviderRouteEntry,
     RouteCandidateInfo, RouteDecision, RouterAttemptRecord, RouterConfig, RouterExecutionTrace,
     RouterHealthRow, RouterProfile, RoutingStrategy, TaskKind, TaskProgressSignal, ThinkingLevel,
 };
@@ -503,7 +503,7 @@ pub fn probe_ollama_models(base_url: &str, timeout_ms: u64) -> (bool, Vec<String
         .unwrap_or(trimmed)
         .trim_end_matches('/');
     let url = format!("{root}/api/tags");
-    let Ok(resp) = agent.get(&url).call() else {
+    let Ok(resp) = http_call(|| agent.get(&url).call()) else {
         return (false, Vec::new());
     };
     let status = resp.status();
@@ -579,7 +579,7 @@ pub fn probe_openai_compat_models(
     if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
         req = req.set("authorization", &format!("Bearer {k}"));
     }
-    let Ok(resp) = req.call() else {
+    let Ok(resp) = http_call(|| req.call()) else {
         return (false, Vec::new());
     };
     if !(200..300).contains(&resp.status()) {
@@ -643,24 +643,22 @@ pub fn probe_cloud_provider_models(
         parse_http_url_host(clean_base).is_some_and(|(_, h, _)| is_exact_loopback_host(&h));
     let agent = build_ssrf_safe_agent(Duration::from_millis(timeout_ms.max(100)), allow_loopback);
     let url = cloud_probe_models_url(provider, clean_base)?;
-    let call_res = match provider {
+    let request = match provider {
         "openai" | "openrouter" => agent
             .get(&url)
-            .set("authorization", &format!("Bearer {clean_key}"))
-            .call(),
+            .set("authorization", &format!("Bearer {clean_key}")),
         "anthropic" => agent
             .get(&url)
             .set("x-api-key", clean_key)
-            .set("anthropic-version", "2023-06-01")
-            .call(),
-        "gemini" => agent.get(&url).set("x-goog-api-key", clean_key).call(),
+            .set("anthropic-version", "2023-06-01"),
+        "gemini" => agent.get(&url).set("x-goog-api-key", clean_key),
         _ => {
             return Err(format!(
                 "unsupported cloud provider '{provider}' for live model probe"
             ));
         }
     };
-    let resp = call_res.map_err(|e| {
+    let resp = http_call(|| request.call()).map_err(|e| {
         let safe = match e {
             ureq::Error::Status(code, _resp) => format!("HTTP {code} from provider '{provider}'"),
             ureq::Error::Transport(tr) => {

@@ -229,8 +229,7 @@ fn send_json_blocking(
         })
         .text,
     };
-    let resp = request
-        .send_json(body)
+    let resp = jeo_bot_types::http_call(|| request.send_json(body))
         .map_err(|e| map_ureq_err(provider, e, key, Some(timeout_secs)))?;
     let mut reader = resp.into_reader();
     let mut bytes = Vec::new();

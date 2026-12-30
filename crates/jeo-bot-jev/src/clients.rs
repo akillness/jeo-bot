@@ -6,9 +6,9 @@ use jeo_bot_policy::{
     JEV_PROBABILITY_SUM_TOLERANCE_BPS,
 };
 use jeo_bot_types::{
-    EmbeddingProvider, JevAnswer, JevAttestationTier, JevBackendKind, JevCallContext, JevClient,
-    JevError, JevHealthStatus, JevOperation, JevQuestion, JevRawResponse, JevUsage, RerankClient,
-    RerankScore, SystemOneRequest,
+    http_call, EmbeddingProvider, JevAnswer, JevAttestationTier, JevBackendKind, JevCallContext,
+    JevClient, JevError, JevHealthStatus, JevOperation, JevQuestion, JevRawResponse, JevUsage,
+    RerankClient, RerankScore, SystemOneRequest,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -399,7 +399,7 @@ impl JevClient for HttpJevClient {
             };
         }
         let agent = build_agent(timeout);
-        match agent.get(&health_url).call() {
+        match http_call(|| agent.get(&health_url).call()) {
             Ok(resp) => {
                 let mut buf = Vec::new();
                 let _ = resp
@@ -521,7 +521,7 @@ impl JevClient for HttpJevClient {
             }
         }
 
-        let resp = match req.send_json(body) {
+        let resp = match http_call(|| req.send_json(body)) {
             Ok(resp) => resp,
             Err(err) => {
                 return Err(map_jev_ureq_error(
@@ -1053,11 +1053,12 @@ impl RerankClient for LocalBgeRerankerClient {
                 "documents": d_compacts,
             });
             let agent = build_agent(remaining);
-            match agent
-                .post(&self.endpoint)
-                .set("Content-Type", "application/json")
-                .send_json(body)
-            {
+            match http_call(|| {
+                agent
+                    .post(&self.endpoint)
+                    .set("Content-Type", "application/json")
+                    .send_json(body)
+            }) {
                 Ok(resp) => {
                     let bytes = read_bounded_body(resp.into_reader(), MAX_JEV_RESPONSE_BYTES)?;
                     let payload: Value = serde_json::from_slice(&bytes).map_err(|e| {
@@ -1223,7 +1224,7 @@ impl LocalBgeM3Http {
             };
         }
         let agent = build_agent(timeout);
-        match agent.get(&health_url).call() {
+        match http_call(|| agent.get(&health_url).call()) {
             Ok(_) => JevHealthStatus {
                 ok: true,
                 backend: JevBackendKind::LocalBgeEmbed,
@@ -1276,11 +1277,12 @@ impl EmbeddingProvider for LocalBgeM3Http {
                 "input": compacted,
             });
             let agent = build_agent(remaining);
-            match agent
-                .post(&self.endpoint)
-                .set("Content-Type", "application/json")
-                .send_json(body)
-            {
+            match http_call(|| {
+                agent
+                    .post(&self.endpoint)
+                    .set("Content-Type", "application/json")
+                    .send_json(body)
+            }) {
                 Ok(resp) => {
                     let bytes = read_bounded_body(resp.into_reader(), MAX_JEV_RESPONSE_BYTES)?;
                     let payload: Value = serde_json::from_slice(&bytes).map_err(|e| {
@@ -1898,6 +1900,41 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::thread;
+
+    /// A server that answers and closes before it has read the whole request resets the
+    /// connection. On macOS this made the HTTP library panic now and then.
+    #[test]
+    fn a_server_that_hangs_up_early_costs_one_request_only() {
+        const CLIENTS: usize = 8;
+        const ROUNDS: usize = 100;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/v1/rerank", listener.local_addr().expect("addr"));
+        let server = thread::spawn(move || {
+            for _ in 0..CLIENTS * ROUNDS {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let _ = stream.read(&mut [0u8; 1]);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            }
+        });
+        let clients: Vec<_> = (0..CLIENTS)
+            .map(|_| {
+                let url = url.clone();
+                thread::spawn(move || {
+                    for _ in 0..ROUNDS {
+                        // A new agent each time: every round opens the connection the server
+                        // waits for.
+                        let agent = build_agent(Duration::from_secs(5));
+                        let body = json!({"text": "x".repeat(2000)});
+                        let _ = http_call(|| agent.post(&url).send_json(body));
+                    }
+                })
+            })
+            .collect();
+        for client in clients {
+            client.join().expect("no request may end its thread");
+        }
+        server.join().expect("server");
+    }
 
     fn sample_choice_questions() -> BTreeMap<String, JevQuestion> {
         let mut criteria = BTreeMap::new();
