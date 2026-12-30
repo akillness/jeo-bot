@@ -8,7 +8,7 @@
 
 ## 아키텍처
 
-![클라이언트 요청부터 분류, 정렬, 서킷 브레이커, 폴백 체인까지의 스마트 라우터 흐름](./assets/diagram-router-flow.ko.svg)
+![라우터가 AI를 고르는 방법: 검사, 분류, 순서 정하기, 실패하는 곳 건너뛰기, 시도하고 다음으로](./assets/diagram-router-flow.ko.svg)
 
 ## 정책 상수 (Rattle 명세 1:1 미러)
 

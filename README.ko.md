@@ -588,7 +588,7 @@ jbs evolve jev shadow-report
 
 ## 아키텍처 및 기능
 
-![JeoBts 아키텍처: 사용자 표면, Rust 코어 크레이트, 정책 계층, SQLite 저장소](./docs/assets/diagram-architecture.ko.svg)
+![JeoBts의 구조: 터미널, 웹 화면, 채널, 다른 프로그램이 Rust 코어를 사용하고, 모든 동작은 규칙을 거치며, 데이터는 로컬 데이터베이스 두 개에 남습니다](./docs/assets/diagram-architecture.ko.svg)
 
 - **경량 11-크레이트 zero-`unsafe` Rust 2021 워크스페이스** (MSRV `1.87`): 전체 크레이트 `#![forbid(unsafe_code)]`, `tokio`/`reqwest`/`hyper`/`clap` 없는 동기 스택, SQLite WAL(`state.db` v11 + 분리된 `kg.db` v1, `busy_timeout = 10000` 선적용) 및 최외곽 `BEGIN IMMEDIATE` 쓰기 트랜잭션.
 - **봇 팀**: Rust 코드가 봇을 고르고 권한을 확인하며, 모든 단계를 데이터베이스에 저장하므로 다시 시작해도 실행이 이어집니다. 계획과 봇의 답변은 신뢰하지 않는 텍스트로 다루며, 이 텍스트로는 권한을 얻을 수 없습니다. 팀 작업은 모든 실행을 합쳐 한 번에 3개까지만 실행하고, 작업 슬롯 4개 중 하나는 직접 대화를 위해 비워 둡니다.

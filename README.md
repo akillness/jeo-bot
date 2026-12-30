@@ -588,7 +588,7 @@ Every command works with `jbs`, `jeobts`, or the short alias `jb`. `jbs <command
 
 ## Architecture & Features
 
-![JeoBts architecture: user surfaces, Rust core crates, policy layer, and SQLite stores](./docs/assets/diagram-architecture.svg)
+![How JeoBts is built: terminal, web page, channels and other programs use the Rust core, every action passes the rules, and the data stays in two local databases](./docs/assets/diagram-architecture.svg)
 
 - **Lean 11-Crate Zero-`unsafe` Rust 2021 Workspace** (MSRV `1.87`): `#![forbid(unsafe_code)]` enforced across all 11 crates, zero heavy async stacks (no `tokio`, `reqwest`, `hyper`, or `clap`), SQLite WAL (`state.db` v11 + isolated `kg.db` v1, `busy_timeout = 10000` before `journal_mode = WAL`) with `BEGIN IMMEDIATE` outermost write transactions.
 - **Bot Team**: Rust code picks the bots, checks their rights and keeps every step in the database, so a run goes on after a restart. The plan and the bots' answers are treated as untrusted text and cannot grant rights. At most 3 team tasks run at once over all runs, and one of the 4 task slots stays free for direct chat.

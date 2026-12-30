@@ -167,7 +167,7 @@ Web UI는 다시 시작한 뒤에도 같은 리스너를 자동으로 다시 켤
 
 ## 인바운드 및 아웃바운드 시퀀스
 
-![Discord·Slack 인바운드 웹훅 검증, 중복 제거, 응답 순서도](./assets/diagram-channel-webhook-flow.ko.svg)
+![Discord나 Slack 메시지가 처리되는 순서: 제한, 서명 검사, 대상 확인, 중복 확인, 바로 알림, 답변](./assets/diagram-channel-webhook-flow.ko.svg)
 
 ## 보안 모델
 

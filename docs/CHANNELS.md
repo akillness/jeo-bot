@@ -167,7 +167,7 @@ If the channel is connected to a room (`--room`), several bots can answer one me
 
 ## Inbound & Outbound Sequence
 
-![Inbound Discord and Slack webhook verification, dedupe, and reply sequence](./assets/diagram-channel-webhook-flow.svg)
+![What happens to a message from Discord or Slack: limits, signature, is it for this bot, seen before, confirm at once, answer](./assets/diagram-channel-webhook-flow.svg)
 
 ## Security Model
 

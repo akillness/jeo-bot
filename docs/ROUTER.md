@@ -8,7 +8,7 @@
 
 ## Architecture
 
-![Smart Router flow from client request through classification, ranking, circuit breaker, and fallback chain](./assets/diagram-router-flow.svg)
+![How the router picks an AI: check, classify, rank, skip the ones that fail, try and move on](./assets/diagram-router-flow.svg)
 
 ## Policy Constants (Mirrored with Rattle Specs)
 
