@@ -3,6 +3,7 @@
 //! messages and planned items.
 
 use crate::orchestrate::worker_status;
+use crate::team_coding::CodingChoice;
 use crate::team_jev::{question_unit, TeamAnswer, TeamQuestion};
 use crate::{BotOrchestrator, BotsError};
 use chrono::Utc;
@@ -16,8 +17,8 @@ use jeo_bot_store::RECENT_ATTEMPTS_PER_WORKER;
 use jeo_bot_types::{
     parse_execution_mode, AccessMode, BotConfig, CliAgentKind, DelegationItem, DelegationRun,
     ExecutionMode, GateDecision, JevPriorityLane, JevRuntimeMode, LoginRouterSnapshot,
-    ManagedAccountsFile, RequestShape, RouteReason, TeamConfigFile, TeamWorker, WorkerState,
-    HOST_TARGET,
+    ManagedAccountsFile, RequestShape, RouteReason, TeamConfigFile, TeamPlanner, TeamWorker,
+    WorkerState, HOST_TARGET,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -25,11 +26,17 @@ use std::str::FromStr;
 
 /// A bot whose managed account is not chosen uses the login of the machine.
 const SYSTEM_ACCOUNT: &str = "system";
+/// A damaged `bot.json` takes that bot out of the team, not the team out of the chat.
+const UNREADABLE_BOT: &str = "its settings cannot be read";
 
 /// The team as the router sees it at one moment.
 pub(crate) struct TeamView {
     pub(crate) cfg: TeamConfigFile,
+    /// How each worker is as a whole: one that cannot chat, but can change files, is up.
     pub(crate) now: BTreeMap<String, WorkerNow>,
+    /// The same for a planned item, which needs one of the two: chatting or coding.
+    chatting: BTreeMap<String, WorkerNow>,
+    coding: BTreeMap<String, WorkerNow>,
     /// Starter role whose skills a worker borrows, by slug.
     pub(crate) borrowed: BTreeMap<String, &'static str>,
     cards: Vec<Card>,
@@ -48,6 +55,16 @@ impl TeamView {
             jev: None,
             mode,
             tried,
+        }
+    }
+
+    /// `ctx` for one planned item.
+    fn ctx_of_item<'a>(&'a self, ctx: &RouteCtx<'a>, unit: &Unit) -> RouteCtx<'a> {
+        // Without anybody who may change files the item is answered in text.
+        let coding = unit.wants_coding == Some(true) && self.coding.values().any(|w| w.may_code);
+        RouteCtx {
+            now: if coding { &self.coding } else { &self.chatting },
+            ..*ctx
         }
     }
 
@@ -131,6 +148,12 @@ impl Backend {
                 None => Self::Auto,
             },
         }
+    }
+
+    /// Who changes files when the worker has a coding item.
+    fn of_coding(worker: &TeamWorker, bot: &BotConfig) -> Self {
+        let choice = CodingChoice::of(worker, bot);
+        choice.agent.map_or(Self::Auto, Self::Agent)
     }
 
     fn named(provider: &str) -> Self {
@@ -255,8 +278,12 @@ impl BotOrchestrator {
         let attempts = db.recent_attempts(RECENT_ATTEMPTS_PER_WORKER)?;
         let now_secs = Utc::now().timestamp();
         let mut check = ProviderCheck::new(self);
+        // Only a planner that is a model can find out that files must change.
+        let plans_coding = cfg.planner == TeamPlanner::Llm;
         let mut view = TeamView {
             now: BTreeMap::new(),
+            chatting: BTreeMap::new(),
+            coding: BTreeMap::new(),
             borrowed: BTreeMap::new(),
             cards: Vec::with_capacity(cfg.workers.len()),
             about: BTreeMap::new(),
@@ -265,7 +292,10 @@ impl BotOrchestrator {
         };
         for worker in &view.cfg.workers {
             let slug = &worker.slug;
-            let bot = self.find_bot(slug)?;
+            let (bot, unreadable) = match self.find_bot(slug) {
+                Ok(bot) => (bot, false),
+                Err(_) => (None, true),
+            };
             let (name, description) = match &bot {
                 Some(b) => (b.name.as_str(), b.description.as_str()),
                 None => ("", ""),
@@ -279,33 +309,51 @@ impl BotOrchestrator {
                 .insert(slug.clone(), about_worker(worker, name, description));
 
             let (ok, status) = worker_status(worker, bot.as_ref());
-            let mut blocked = (!ok).then(|| status.to_string());
-            let mut lane = AUTO_LANE.to_string();
-            if let Some(bot) = &bot {
-                let backend = Backend::of(worker.mode.as_deref(), bot);
-                lane = backend.lane(bot, &check.accounts);
-                if blocked.is_none() && !dry_run {
-                    blocked = check.problem(backend, bot).map(str::to_string);
-                }
-            }
+            let status = if unreadable { UNREADABLE_BOT } else { status };
+            let blocked = (!ok).then(|| status.to_string());
             let writes = |b: &BotConfig| b.access_mode != AccessMode::Readonly;
-            let entry = WorkerNow {
-                health: worker_health(
-                    worker,
-                    &lane,
-                    active.get(slug).copied().unwrap_or(0),
-                    blocked.is_some(),
-                    view.cfg.outlier,
-                    &attempts,
-                    now_secs,
-                ),
-                may_code: worker.enabled && worker.allow_coding && bot.as_ref().is_some_and(writes),
-                blocked: blocked.unwrap_or_default(),
+            let may_code =
+                worker.enabled && worker.allow_coding && bot.as_ref().is_some_and(writes);
+            let mut entry = |backend: fn(&TeamWorker, &BotConfig) -> Backend| {
+                let mut blocked = blocked.clone();
+                let mut lane = AUTO_LANE.to_string();
+                if let Some(bot) = &bot {
+                    let backend = backend(worker, bot);
+                    lane = backend.lane(bot, &check.accounts);
+                    if blocked.is_none() && !dry_run {
+                        blocked = check.problem(backend, bot).map(str::to_string);
+                    }
+                }
+                WorkerNow {
+                    health: worker_health(
+                        worker,
+                        &lane,
+                        active.get(slug).copied().unwrap_or(0),
+                        blocked.is_some(),
+                        view.cfg.outlier,
+                        &attempts,
+                        now_secs,
+                    ),
+                    may_code,
+                    blocked: blocked.unwrap_or_default(),
+                }
             };
-            view.now.insert(slug.clone(), entry);
+            let chatting = entry(|worker, bot| Backend::of(worker.mode.as_deref(), bot));
+            let coding = if may_code {
+                entry(Backend::of_coding)
+            } else {
+                chatting.clone()
+            };
+            let is_out = |w: &WorkerNow| w.health.state == WorkerState::Blocked;
+            let as_coder = plans_coding && is_out(&chatting) && !is_out(&coding);
+            let whole = if as_coder { &coding } else { &chatting };
+            view.now.insert(slug.clone(), whole.clone());
+            view.chatting.insert(slug.clone(), chatting);
+            view.coding.insert(slug.clone(), coding);
         }
         if let Some(slug) = &view.cfg.host_slug {
-            view.host_ready = self.find_bot(slug)?.is_some_and(|host| {
+            let host = self.find_bot(slug).ok().flatten();
+            view.host_ready = host.is_some_and(|host| {
                 let backend = Backend::of(None, &host);
                 !host.paused && (dry_run || check.problem(backend, &host).is_none())
             });
@@ -335,9 +383,10 @@ impl BotOrchestrator {
     /// name.
     pub fn worker_lane(&self, worker: &TeamWorker, bot: &BotConfig, coding: bool) -> String {
         let accounts = self.home.load_accounts_file().unwrap_or_default();
-        let backend = match (coding, bot.agent) {
-            (true, Some(agent)) => Backend::Agent(agent),
-            _ => Backend::of(worker.mode.as_deref(), bot),
+        let backend = if coding {
+            Backend::of_coding(worker, bot)
+        } else {
+            Backend::of(worker.mode.as_deref(), bot)
         };
         backend.lane(bot, &accounts)
     }
@@ -451,6 +500,7 @@ impl BotOrchestrator {
             ..TeamQuestion::default()
         };
         for (i, job) in jobs.iter().enumerate() {
+            let ctx = view.ctx_of_item(&ctx, &job.unit);
             let options = jev_options(&ctx, &job.unit);
             // The gate has already asked about a run of one item.
             if job.jev.is_some() || options.is_empty() {
@@ -476,7 +526,8 @@ impl BotOrchestrator {
             }
             self.write_team_log();
         }
-        Ok(jobs.iter().map(|job| job.choose(&ctx)).collect())
+        let choose = |job: &ItemJob| job.choose(&view.ctx_of_item(&ctx, &job.unit));
+        Ok(jobs.iter().map(choose).collect())
     }
 
     /// Choose the bot for the next attempt at an item, with today's team, health and rights.
@@ -497,7 +548,8 @@ impl BotOrchestrator {
             .map(|a| a.worker_slug)
             .collect();
         let ctx = view.ctx(run_jev_mode(&view, run), &tried);
-        Ok(ItemJob::new(&view, run, item).choose(&ctx))
+        let job = ItemJob::new(&view, run, item);
+        Ok(job.choose(&view.ctx_of_item(&ctx, &job.unit)))
     }
 
     /// The team a run works with: its own settings or today's, whichever is stricter.

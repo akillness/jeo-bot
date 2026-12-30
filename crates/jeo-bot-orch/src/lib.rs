@@ -729,7 +729,7 @@ fn finish_or_cancel_tasks(exec: &jeo_bot_bots::TaskExecutor, grace: Duration) {
         .unwrap_or_default();
     for task in running {
         if jeo_bot_store::StateDb::is_lease_held_in_proc(&format!("task-run:{}", task.id)) {
-            let _ = exec.cancel_task(task.id, Some("cancelled because JeoBts was stopped"));
+            let _ = exec.cancel_task(task.id, Some(jeo_bot_bots::STOPPED_WITH_JEOBTS));
         }
     }
     let deadline = Instant::now() + STOP_KILL_WAIT;

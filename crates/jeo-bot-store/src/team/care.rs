@@ -21,6 +21,15 @@ pub struct RunChat {
     pub after_run: Option<String>,
 }
 
+impl StoreError {
+    /// Another process is using the database; the same call may work in a moment.
+    pub fn is_busy(&self) -> bool {
+        use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+        let Self::Sqlite(e) = self else { return false };
+        matches!(e.sqlite_error_code(), Some(DatabaseBusy | DatabaseLocked))
+    }
+}
+
 impl StateDb {
     /// `create_delegation` for a message of a chat without a session.
     pub fn create_delegation_in_chat(

@@ -2,16 +2,18 @@
 //! item it worked on. The order of steps is decided in `team_run`.
 
 use crate::tasks::{
-    ask_options_to_persisted, detect_confirmation_requirement, format_coding_confirm_question,
-    resolve_task_target_and_mode, ConfirmSpec, CONFIRM_OPT_CANCEL, CONFIRM_OPT_DRY_RUN,
-    CONFIRM_OPT_PROCEED, TASK_FAILURE_EVENT,
+    ask_options_to_persisted, detect_confirmation_requirement, resolve_task_target_and_mode,
+    ConfirmSpec, CONFIRM_OPT_CANCEL, CONFIRM_OPT_DRY_RUN, CONFIRM_OPT_PROCEED, STOPPED_WITH_JEOBTS,
+    TASK_FAILURE_EVENT,
 };
+use crate::team_coding::{coding_question, CodingChoice};
 use crate::team_run::{RunFacts, Visit};
 use crate::team_text::{self, answer_problem, code, reason};
 use crate::{AskOptions, BotOrchestrator, BotsError};
 use jeo_bot_agent::worker_router::{
     is_calibrated_tier, stricter_config, RoutePick, RouteTarget, AUTO_LANE,
 };
+use jeo_bot_ai::{CLI_LIMIT, CLI_LOGIN};
 use jeo_bot_policy::decide_delegation;
 use jeo_bot_store::{DelegatedTaskLink, NewTaskInput, StateDb, StoreError};
 use jeo_bot_types::{
@@ -48,12 +50,21 @@ pub(crate) struct TeamTaskStop {
 /// synthesis tasks are written by JeoBts around other texts: the plan is scanned for the
 /// owner's request only, and the synthesis for nothing, because everything in it was scanned
 /// as a request or an item before.
-fn risk_text(kind: DelegationTaskKind, run: &DelegationRun, prompt: &str) -> String {
-    match kind {
-        DelegationTaskKind::Plan => run.request.clone(),
-        DelegationTaskKind::Item => prompt.to_string(),
-        DelegationTaskKind::Synthesis => String::new(),
+fn risk_text(run: &DelegationRun, task: &TaskRecord, kind: DelegationTaskKind) -> String {
+    let item = run.items.iter().find(|i| i.task_id == Some(task.id));
+    match (kind, item) {
+        (DelegationTaskKind::Plan, _) => run.request.clone(),
+        (DelegationTaskKind::Item, Some(item)) => item_risk(run, item),
+        (DelegationTaskKind::Item, None) => task.prompt.clone(),
+        (DelegationTaskKind::Synthesis, _) => String::new(),
     }
+}
+
+/// The part of an item's brief that asks for something: the job, and the results of other
+/// bots it builds on. What was said in the chat before is background; a dangerous command in
+/// it was dealt with when it was given.
+fn item_risk(run: &DelegationRun, item: &DelegationItem) -> String {
+    team_text::brief(run, item, "")
 }
 
 /// How an attempt ended.
@@ -63,6 +74,15 @@ pub(crate) struct Judgement {
     pub(crate) code: Option<String>,
     /// Seconds the attempt's login gets no new items.
     pub(crate) cool_secs: Option<i64>,
+}
+
+/// The task ended only because JeoBts did, by a crash or a regular stop.
+pub(crate) fn ended_with_jeobts(task: &TaskRecord) -> bool {
+    match task.state {
+        TaskState::Failed => task.stage == "recovered",
+        TaskState::Cancelled => task.error_text.as_deref() == Some(STOPPED_WITH_JEOBTS),
+        _ => false,
+    }
 }
 
 /// Judge a finished task by the table in design 3.6. `failure` is the code of its `failure`
@@ -87,12 +107,16 @@ pub(crate) fn judge(task: &TaskRecord, objective: &str, failure: Option<&str>) -
                 Some(problem) => end(AttemptOutcome::BadResult, Some(problem), None),
             }
         }
-        TaskState::Failed => {
-            let code = if task.stage == "recovered" {
-                code::RECOVERED
+        _ if ended_with_jeobts(task) => {
+            let outcome = if coding {
+                AttemptOutcome::Uncertain
             } else {
-                failure.unwrap_or("error")
+                AttemptOutcome::Unavailable
             };
+            end(outcome, Some(code::RECOVERED), None)
+        }
+        TaskState::Failed => {
+            let code = failure.unwrap_or("error");
             match code {
                 // These end a task before anything was started.
                 code::NOT_ALLOWED | code::NOT_ON_TEAM | "bot_paused" | "bot_missing" => {
@@ -106,7 +130,7 @@ pub(crate) fn judge(task: &TaskRecord, objective: &str, failure: Option<&str>) -
                     Some(COOL_SERVICE_SECS),
                 ),
                 "http_401" | "http_402" | "http_403" | "not_authenticated" | "not_installed"
-                | "missing_api_key" | "no_provider" => end(
+                | "missing_api_key" | "no_provider" | CLI_LOGIN | CLI_LIMIT => end(
                     AttemptOutcome::Unavailable,
                     Some(code),
                     Some(COOL_LOGIN_SECS),
@@ -121,9 +145,11 @@ pub(crate) fn judge(task: &TaskRecord, objective: &str, failure: Option<&str>) -
         }
         // Cancelled, by the owner or by the run's clock.
         _ => {
-            let out_of_time = task.error_text.as_deref() == Some(reason::NO_TIME);
-            let code = if out_of_time {
+            let error = task.error_text.as_deref().unwrap_or("");
+            let code = if reason::NO_TIME.is(error) {
                 code::NO_TIME
+            } else if coding && task.started_at.is_some() {
+                code::CANCELLED_AT_WORK
             } else {
                 code::CANCELLED
             };
@@ -166,6 +192,8 @@ pub(crate) struct TeamTaskOrder<'a> {
     pub(crate) confirm: Option<ConfirmSpec>,
     /// Key of the canned reply for dry runs.
     pub(crate) mock_key: &'a str,
+    /// Why this bot gets the item; stored together with the task.
+    pub(crate) route: Option<&'a RouteReason>,
 }
 
 /// Why a team task was not created.
@@ -238,7 +266,7 @@ impl BotOrchestrator {
         }
         Ok(TeamTaskStart {
             save_to_memory: link.kind == DelegationTaskKind::Item && today.save_to_memory,
-            risk_text: risk_text(link.kind, &run, &task.prompt),
+            risk_text: risk_text(&run, task, link.kind),
         })
     }
 
@@ -275,29 +303,19 @@ impl BotOrchestrator {
         let gate = decide_delegation(worker, coding && !run.dry_run, facts.cfg.approval);
         let coding = gate.is_coding();
         let prompt = team_text::brief(run, item, &self.team_context(db, run));
-        let mode = worker
-            .mode
-            .as_deref()
-            .and_then(|m| parse_execution_mode(m).ok());
-        // Only a coding agent, or the router choosing one, can change files.
-        let mode = mode.filter(|m| {
-            !coding
-                || matches!(
-                    m,
-                    ExecutionMode::Agent { .. } | ExecutionMode::Router { .. }
-                )
-        });
+        let choice = coding.then(|| CodingChoice::of(worker, &bot));
+        let mode = match &choice {
+            Some(choice) => Some(choice.mode()),
+            None => worker
+                .mode
+                .as_deref()
+                .and_then(|m| parse_execution_mode(m).ok()),
+        };
         let confirm = if gate.needs_confirm() {
-            Some(item_question(
-                run,
-                item,
-                &bot,
-                mode.as_ref(),
-                coding,
-                &prompt,
-            ))
+            let agent = choice.map(|c| self.coding_agent_words(&c, &bot));
+            Some(item_question(run, item, &bot, agent.as_deref(), &prompt))
         } else {
-            let risk = risk_text(DelegationTaskKind::Item, run, &prompt);
+            let risk = item_risk(run, item);
             detect_confirmation_requirement(&bot, &risk, false, run.dry_run).map(|spec| {
                 ConfirmSpec {
                     question: format!("{}\n\n{prompt}", spec.question),
@@ -323,10 +341,10 @@ impl BotOrchestrator {
 
     /// The last turns of the chat a run belongs to.
     pub(crate) fn team_context(&self, db: &StateDb, run: &DelegationRun) -> String {
-        let session = run.session_id.as_deref();
-        session.map_or_else(String::new, |s| {
-            crate::chat_history::recent_context(db, s, &run.created_at)
-        })
+        match run.session_id.as_deref() {
+            Some(session) => crate::chat_history::recent_context(db, session, &run.created_at),
+            None => db.delegation_chat(&run.id).unwrap_or_default().context,
+        }
     }
 
     /// Create a task of a run and tell the executor. It never joins the task chain of the
@@ -374,7 +392,12 @@ impl BotOrchestrator {
         };
         let confirm = order.confirm.as_ref();
         let confirm = confirm.map(|c| (c.question.as_str(), c.options.as_slice()));
-        let task = db.create_delegated_task(&run.id, order.link, input, confirm, None)?;
+        let task = match (&order.link, order.route) {
+            (DelegatedTaskLink::Item { item_id, lane }, Some(route)) => {
+                db.start_item_task(&run.id, (*item_id, lane), route, input, confirm)?
+            }
+            _ => db.create_delegated_task(&run.id, order.link, input, confirm, None)?,
+        };
         let event = if task.state == TaskState::NeedsConfirm {
             TaskActivityEvent::NeedsConfirm(task)
         } else {
@@ -390,8 +413,7 @@ impl BotOrchestrator {
         host: &BotConfig,
         run: &DelegationRun,
     ) -> Option<ConfirmSpec> {
-        let risk = risk_text(DelegationTaskKind::Plan, run, "");
-        detect_confirmation_requirement(host, &risk, false, run.dry_run)
+        detect_confirmation_requirement(host, &run.request, false, run.dry_run)
     }
 }
 
@@ -417,21 +439,15 @@ fn item_question(
     run: &DelegationRun,
     item: &DelegationItem,
     bot: &BotConfig,
-    mode: Option<&ExecutionMode>,
-    coding: bool,
+    coding_agent: Option<&str>,
     brief: &str,
 ) -> ConfirmSpec {
-    let mut question = if coding {
-        let (agent, model) = match mode {
-            Some(ExecutionMode::Agent { agent, model }) => (Some(*agent), model.clone()),
-            _ => (bot.agent, bot.model.clone().filter(|_| bot.agent.is_some())),
-        };
-        let agent = agent.map_or("a signed-in coding agent".to_string(), |a| a.to_string());
-        let workspace = coding_workspace(bot).to_string_lossy().into_owned();
-        let model = model.as_deref().unwrap_or("default");
-        format_coding_confirm_question(&bot.slug, &agent, model, &workspace, &item.title)
-    } else {
-        format!("Confirm execution for @{}: {}", bot.slug, item.title)
+    let mut question = match coding_agent {
+        Some(agent) => {
+            let workspace = coding_workspace(bot).to_string_lossy().into_owned();
+            coding_question(&bot.slug, agent, &workspace, &item.title)
+        }
+        None => format!("Confirm execution for @{}: {}", bot.slug, item.title),
     };
     let mut quoted: Vec<String> = Vec::new();
     for source in team_text::sources(run, item) {

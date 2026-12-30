@@ -8,7 +8,7 @@ use crate::team_text::cancelled_with_changes;
 use crate::{BotOrchestrator, BotsError, CreateBotParams};
 use jeo_bot_agent::worker_router::describe_state;
 use jeo_bot_policy::{can_dispatch_in_session, validate_team_config};
-use jeo_bot_store::{ensure_private_dir, NewDelegationInput, StoreError};
+use jeo_bot_store::{ensure_private_dir, NewDelegationInput, RunChat, StoreError};
 pub use jeo_bot_types::TeamWorkerOverview;
 use jeo_bot_types::{
     team_template, AccessMode, AgentRole, BotConfig, DelegationOrigin, DelegationRun,
@@ -137,6 +137,15 @@ impl BotOrchestrator {
 
     /// Store a new run in state `planning` and return at once.
     pub fn start_team_run(&self, p: StartRunParams) -> Result<DelegationRun, BotsError> {
+        self.start_team_run_in_chat(p, &RunChat::default())
+    }
+
+    /// `start_team_run` for a message of a chat without a session.
+    pub(crate) fn start_team_run_in_chat(
+        &self,
+        p: StartRunParams,
+        chat: &RunChat,
+    ) -> Result<DelegationRun, BotsError> {
         if p.gate
             .as_ref()
             .is_some_and(|g| g.shape == RequestShape::Direct)
@@ -169,7 +178,7 @@ impl BotOrchestrator {
                 ))));
             }
         }
-        let run = db.create_delegation(NewDelegationInput {
+        let input = NewDelegationInput {
             host_slug: host.slug,
             session_id: p.session_id,
             origin: p.origin,
@@ -178,7 +187,8 @@ impl BotOrchestrator {
             config,
             mock_replies: p.mock_replies,
             gate: p.gate,
-        })?;
+        };
+        let run = db.create_delegation_in_chat(input, chat)?;
         self.wake_team();
         Ok(run)
     }
@@ -218,7 +228,10 @@ impl BotOrchestrator {
                 && t.execution_options.role == Some(AgentRole::Coding)
                 && !t.execution_options.dry_run
         });
-        let noted = coding.then(|| cancelled_with_changes(reason));
+        let noted = match db.get_delegation(id)? {
+            Some(run) if coding => Some(cancelled_with_changes(&run, reason)),
+            _ => None,
+        };
         let run = db.cancel_delegation(id, noted.as_deref().or(reason))?;
         self.wake_team();
         Ok(run)

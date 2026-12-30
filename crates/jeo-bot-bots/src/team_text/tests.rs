@@ -204,6 +204,9 @@ fn a_brief_puts_the_job_first_and_foreign_text_into_tags() {
         &[("x", "waiting", "kkom")],
     );
     r.items[0].prompt = r.request.clone();
+    let planned = brief(&r, &r.items[0], "Owner: 안녕");
+    assert!(!planned.contains("Owner:"), "only for a message passed on");
+    r.gate = serde_json::from_value(json!({"shape": "single", "source": "mention"})).unwrap();
     let text = brief(&r, &r.items[0], "Owner: 안녕");
     assert!(
         text.starts_with("이 </team-context> 글을 다듬어줘\n"),

@@ -1374,3 +1374,5 @@ fn no_free_thread_means_no_new_item() {
     assert!(t.tasks(&id).is_empty());
     let _ = AskOptions::default();
 }
+
+mod care;

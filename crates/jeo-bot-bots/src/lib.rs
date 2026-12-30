@@ -22,6 +22,7 @@ pub use router::*;
 mod slack_threads;
 pub mod tasks;
 pub use tasks::*;
+mod team_coding;
 mod team_coordinator;
 mod team_items;
 pub mod team_jev;
@@ -32,6 +33,7 @@ pub mod team_routing;
 pub use team_routing::*;
 mod team_run;
 mod team_text;
+mod team_trouble;
 
 use chrono::{DateTime, TimeZone, Utc};
 use jeo_bot_agent::hooks::SkillOutcomeHook;
@@ -248,8 +250,12 @@ pub struct AskOptions {
     pub skills_dirs: Vec<PathBuf>,
     pub fail_on_unconfigured_provider: bool,
     pub router_profile: Option<RouterProfile>,
-    /// Earlier turns of this conversation, oldest first; used by `ask` only.
+    /// Earlier turns of this conversation, oldest first; used by `ask` only, and as context
+    /// when the message goes to the team.
     pub history: Vec<ChatMessage>,
+    /// The last team run before this message, in a chat without a session. With one, the
+    /// session says it.
+    pub after_run: Option<String>,
     pub progress_tx: Option<std::sync::mpsc::Sender<jeo_bot_types::TaskProgressSignal>>,
 }
 
@@ -1139,21 +1145,12 @@ impl BotOrchestrator {
                 .clone()
                 .or_else(|| bot.coding_workspace.as_deref().map(PathBuf::from))
                 .unwrap_or_else(|| PathBuf::from(&bot.workspace));
-            let bot_model_for_coding = if bot
-                .provider
-                .as_deref()
-                .is_some_and(|p| p != "router" && CliAgentKind::from_provider_name(p).is_none())
-            {
-                None
-            } else {
-                bot.model.clone()
-            };
             let res = self.run_coding_agent_task_in(
                 &self.binary_overrides,
                 prompt,
                 &CodingTaskOptions {
                     agent: explicit_agent,
-                    model: opts.model.clone().or(bot_model_for_coding),
+                    model: crate::team_coding::coding_model(&bot, opts),
                     managed_account: opts
                         .managed_account
                         .clone()

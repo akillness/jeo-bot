@@ -1,9 +1,10 @@
-//! What a bot sees of the conversation so far: the chain of tasks a message follows up on,
-//! and the team runs of the same chat session.
+//! What a bot sees of the conversation so far: the tasks a message follows up on, and the
+//! team runs of the same chat. In a chat session the session tells which runs those are.
+//! Without one, every message names the last task and the last run before it.
 
 use crate::{estimate_tokens, ChatMessage};
 use jeo_bot_store::StateDb;
-use jeo_bot_types::{DelegationState, TaskRecord, TaskState};
+use jeo_bot_types::{DelegationRun, DelegationState, TaskRecord, TaskState};
 use std::collections::BTreeSet;
 
 const HISTORY_MAX_MESSAGES: usize = 40;
@@ -11,6 +12,8 @@ const HISTORY_MAX_TOKENS: usize = 16_000;
 /// Earlier turns a planner or a single worker gets as background.
 const CONTEXT_EXCHANGES: usize = 2;
 const CONTEXT_MAX_CHARS: usize = 4_000;
+/// Longest way back through the messages of a chat without a session.
+const MAX_LINKS: usize = 200;
 
 /// One question and its answer.
 struct Exchange {
@@ -37,6 +40,15 @@ impl Exchange {
         }
     }
 
+    fn of_run(run: DelegationRun) -> Self {
+        Self {
+            at: run.created_at,
+            request: run.request,
+            answer: run.result,
+            missing: missing_answer(run.state),
+        }
+    }
+
     fn into_messages(self) -> [ChatMessage; 2] {
         let message = |role: &str, content: String| ChatMessage {
             role: role.to_string(),
@@ -50,10 +62,10 @@ impl Exchange {
 /// The conversation before `task`, oldest turn first, cut to a bounded size from the front.
 /// Team runs are not tasks of the session, so their request and result are added by time.
 pub(crate) fn load_chat_history(db: &StateDb, task: &TaskRecord) -> Vec<ChatMessage> {
-    let mut turns = match task.parent_task_id {
-        Some(parent) => parent_chain(db, &task.bot_slug, parent),
-        None => Vec::new(),
-    };
+    let after_run = task.execution_options.after_run.as_deref();
+    // In a session its own list of runs is complete.
+    let after_run = after_run.filter(|_| task.session_id.is_none());
+    let mut turns = linked_turns(db, &task.bot_slug, task.parent_task_id, after_run);
     if let Some(session) = &task.session_id {
         let limit = HISTORY_MAX_MESSAGES / 2;
         turns.extend(session_runs(db, session, &task.created_at, limit));
@@ -81,23 +93,56 @@ pub(crate) fn load_chat_history(db: &StateDb, task: &TaskRecord) -> Vec<ChatMess
     turns.into_iter().skip(skip).flatten().collect()
 }
 
-/// The turns from `parent` back to the start of its chain, oldest first.
-fn parent_chain(db: &StateDb, bot_slug: &str, parent: u64) -> Vec<Exchange> {
-    let mut seen = BTreeSet::new();
+/// The turns of `bot_slug` from `parent` and `after_run` back to where their chain begins,
+/// oldest first.
+fn linked_turns(
+    db: &StateDb,
+    bot_slug: &str,
+    parent: Option<u64>,
+    after_run: Option<&str>,
+) -> Vec<Exchange> {
+    let (mut tasks, mut runs) = (BTreeSet::new(), BTreeSet::new());
     let mut turns = Vec::new();
-    let mut cursor = Some(parent);
-    while let Some(id) = cursor.filter(|id| seen.insert(*id)) {
-        let Some(task) = db.get_task(id).ok().flatten() else {
-            break;
-        };
-        if task.bot_slug != bot_slug {
+    let mut next_tasks: Vec<u64> = parent.into_iter().collect();
+    let mut next_runs: Vec<String> = after_run.map(str::to_string).into_iter().collect();
+    while turns.len() < MAX_LINKS {
+        if let Some(id) = next_tasks.pop() {
+            let task = db.get_task(id).ok().flatten();
+            let Some(task) = task.filter(|t| t.bot_slug == bot_slug && tasks.insert(t.id)) else {
+                continue;
+            };
+            next_tasks.extend(task.parent_task_id);
+            if task.session_id.is_none() {
+                next_runs.extend(task.execution_options.after_run.clone());
+            }
+            turns.push(Exchange::of_task(task));
+        } else if let Some(id) = next_runs.pop() {
+            let run = db.get_delegation(&id).ok().flatten();
+            let Some(run) = run.filter(|r| r.host_slug == bot_slug && runs.insert(r.id.clone()))
+            else {
+                continue;
+            };
+            let chat = db.delegation_chat(&run.id).unwrap_or_default();
+            next_tasks.extend(chat.parent_task_id);
+            next_runs.extend(chat.after_run);
+            turns.push(Exchange::of_run(run));
+        } else {
             break;
         }
-        cursor = task.parent_task_id;
-        turns.push(Exchange::of_task(task));
     }
     turns.reverse();
+    if !runs.is_empty() {
+        turns.sort_by(|a, b| a.at.cmp(&b.at));
+    }
     turns
+}
+
+fn missing_answer(state: DelegationState) -> &'static str {
+    match state {
+        DelegationState::Cancelled => "[No answer: cancelled]",
+        DelegationState::Failed | DelegationState::Done => "[No answer: failed]",
+        _ => "[No answer yet: the team is at work on it]",
+    }
 }
 
 /// Finished team runs of a session that began before `before`, newest first.
@@ -111,10 +156,7 @@ fn session_runs(db: &StateDb, session: &str, before: &str, limit: usize) -> Vec<
             at: r.created_at,
             request: r.request,
             answer: r.result,
-            missing: match r.state {
-                DelegationState::Cancelled => "[No answer: cancelled]",
-                _ => "[No answer: failed]",
-            },
+            missing: missing_answer(r.state),
         })
         .collect()
 }
@@ -132,6 +174,40 @@ pub(crate) fn recent_context(db: &StateDb, session: &str, before: &str) -> Strin
             .map(Exchange::of_task),
     );
     turns.sort_by(|a, b| a.at.cmp(&b.at));
+    as_context(turns)
+}
+
+/// `recent_context` for a message of a chat without a session: what was said before it
+/// (`history`, if the screen keeps it itself), or else the messages it is linked to.
+pub(crate) fn linked_context(
+    db: &StateDb,
+    bot_slug: &str,
+    history: &[ChatMessage],
+    parent: Option<u64>,
+    after_run: Option<&str>,
+) -> String {
+    if history.is_empty() {
+        return as_context(linked_turns(db, bot_slug, parent, after_run));
+    }
+    let mut turns: Vec<Exchange> = Vec::new();
+    for message in history {
+        match turns.last_mut() {
+            Some(turn) if message.role == "assistant" => {
+                turn.answer = Some(message.content.clone());
+            }
+            _ => turns.push(Exchange {
+                at: String::new(),
+                request: message.content.clone(),
+                answer: None,
+                missing: "[No answer]",
+            }),
+        }
+    }
+    as_context(turns)
+}
+
+/// The last of these turns as plain text.
+fn as_context(turns: Vec<Exchange>) -> String {
     let skip = turns.len().saturating_sub(CONTEXT_EXCHANGES);
     let turns: Vec<Exchange> = turns.into_iter().skip(skip).collect();
     // Every part gets the same share, so a long answer does not push out the question.

@@ -6,16 +6,18 @@
 //! run goes on after a crash at any point, and two processes never do a step twice.
 
 use crate::team_items::{
-    acceptance_of, cool_until, failure_code_of, judge, ItemStart, Judgement, OrderError,
-    StartCheck, TeamTaskOrder,
+    acceptance_of, cool_until, ended_with_jeobts, failure_code_of, judge, ItemStart, Judgement,
+    OrderError, StartCheck, TeamTaskOrder,
 };
-use crate::team_text::{self, code, reason, PlanReply, Teammate};
+use crate::team_text::reason::{self, Reason};
+use crate::team_text::{self, code, PlanReply, Teammate};
+use crate::team_trouble::is_passing;
 use crate::{BotOrchestrator, BotsError, CONFIRM_OPT_DRY_RUN};
 use chrono::{DateTime, Utc};
 use jeo_bot_agent::worker_router::{
     may_retry, stricter_config, RouteTarget, FLAG_UNKNOWN_SUGGESTION,
 };
-use jeo_bot_store::{DelegatedTaskLink, LiveTeamTask, NewDelegationItem, StateDb, StoreError};
+use jeo_bot_store::{DelegatedTaskLink, LiveTeamTask, NewDelegationItem, StateDb};
 use jeo_bot_types::{
     AgentRole, AttemptOutcome, DelegationAttempt, DelegationItem, DelegationRun, DelegationState,
     DelegationTaskKind, OwnerQuestion, RequestShape, TaskActivityEvent, TaskRecord, TaskState,
@@ -161,11 +163,6 @@ fn work_limit_secs(run: &DelegationRun, cfg: &TeamConfigFile) -> u64 {
     u64::from(cfg.item_timeout_secs) * (2 * waves as u64 + 3)
 }
 
-/// The owner answered "Try again" for this item, so the automatic limits no longer apply.
-fn is_owners_retry(item: &DelegationItem) -> bool {
-    item.cleared_attempts > 0
-}
-
 /// One change of a run.
 enum Step {
     /// The host writes the plan. `problem`: why its first one could not be used.
@@ -182,6 +179,8 @@ enum Step {
     /// Route a stored plan and let it start; a crash came in between.
     Open,
     StartItem(i64, Box<ItemStart>),
+    /// Whether an item can start could not be found out.
+    Stuck(i64, BotsError),
     CloseAttempt(i64, u32, Judgement, Option<i64>),
     Freeze {
         item: i64,
@@ -211,10 +210,18 @@ struct Cut {
     task: Option<u64>,
     attempt: Option<u32>,
     state: &'static str,
-    why: &'static str,
+    why: Reason,
 }
 
 impl Step {
+    /// The item this step is for, if trouble with it leaves the other items alone.
+    fn starts(&self) -> Option<i64> {
+        match self {
+            Self::StartItem(item, _) | Self::Stuck(item, _) => Some(*item),
+            _ => None,
+        }
+    }
+
     fn freeze(item: &DelegationItem, state: &'static str, error: impl Into<String>) -> Self {
         Self::Freeze {
             item: item.id,
@@ -262,37 +269,76 @@ impl BotOrchestrator {
         visit: &mut Visit<'_>,
     ) -> Result<AdvanceOutcome, BotsError> {
         let db = self.home.open_db()?;
-        let Some(facts) = self.run_facts(&db, id)? else {
+        let moved = self.move_run(&db, id, visit);
+        moved.or_else(|e| self.visit_failed(id, &e, visit.now.timestamp()))
+    }
+
+    fn move_run(
+        &self,
+        db: &StateDb,
+        id: &str,
+        visit: &mut Visit<'_>,
+    ) -> Result<AdvanceOutcome, BotsError> {
+        let Some(facts) = self.run_facts(db, id)? else {
             return Ok(AdvanceOutcome::Finished);
         };
         if visit.dry_run && !facts.run.dry_run {
             return Ok(AdvanceOutcome::Idle);
         }
-        if self.next_step(&db, &facts, visit)?.is_none() {
+        // Items that could not be started in this visit. The others go on without them.
+        let mut stuck = BTreeSet::new();
+        if self.next_step(db, &facts, &stuck, visit)?.is_none() {
+            take_notes_back(db, &facts, &stuck)?;
             return Ok(AdvanceOutcome::Idle);
         }
         let key = format!("orch-run:{id}");
         if !db.try_acquire_lease(&key, RUN_LEASE_MS)? {
             return Ok(AdvanceOutcome::Idle);
         }
-        let _lease = RunLease { db: &db, key };
+        let _lease = RunLease { db, key };
         let mut outcome = AdvanceOutcome::Idle;
         for _ in 0..MAX_STEPS_PER_VISIT {
             // Look again: before the lease was ours another process may have moved the run.
-            let Some(facts) = self.run_facts(&db, id)? else {
+            let Some(facts) = self.run_facts(db, id)? else {
                 return Ok(AdvanceOutcome::Finished);
             };
-            let Some(step) = self.next_step(&db, &facts, visit)? else {
+            let Some(step) = self.next_step(db, &facts, &stuck, visit)? else {
+                take_notes_back(db, &facts, &stuck)?;
                 break;
             };
-            match self.carry_out(&db, &facts, step, visit) {
-                Ok(()) => outcome = AdvanceOutcome::Advanced,
-                // Somebody else was faster, or there is no room. The next look decides.
-                Err(BotsError::Store(StoreError::Conflict(_))) => break,
-                Err(e) => return Err(e),
+            let item = step.starts();
+            match (self.carry_out(db, &facts, step, visit), item) {
+                (Ok(()), _) => outcome = AdvanceOutcome::Advanced,
+                // The next look decides.
+                (Err(e), _) if is_passing(&e) => break,
+                (Err(e), Some(item)) => {
+                    let who = (&facts.run, Some(item));
+                    match self.step_failed(db, who, &e, false, visit.now.timestamp()) {
+                        Some(why) => {
+                            let error = format!("{}{why}", reason::NOT_STARTED.text(&facts.run));
+                            db.snapshot_item_result(item, "failed", None, Some(&error))?;
+                            outcome = AdvanceOutcome::Advanced;
+                        }
+                        None => {
+                            stuck.insert(item);
+                        }
+                    }
+                }
+                (Err(e), None) => return Err(e),
             }
         }
         Ok(outcome)
+    }
+
+    /// The host cannot do this task any more, so the run goes on without it.
+    fn host_cannot(&self, db: &StateDb, run: &DelegationRun, e: &OrderError, now: i64) -> bool {
+        match e {
+            OrderError::Never(_) => true,
+            OrderError::Later(e) => {
+                self.is_last_try(&run.id, e, now)
+                    && self.step_failed(db, (run, None), e, false, now).is_some()
+            }
+        }
     }
 
     /// `None` when the run has ended or is gone.
@@ -316,20 +362,20 @@ impl BotOrchestrator {
         &self,
         db: &StateDb,
         facts: &RunFacts,
+        stuck: &BTreeSet<i64>,
         visit: &Visit<'_>,
     ) -> Result<Option<Step>, BotsError> {
+        let run = &facts.run;
         if !facts.cfg.enabled {
-            return Ok(Some(Step::end(
-                DelegationState::Cancelled,
-                "team mode was turned off",
-            )));
+            let why = reason::TURNED_OFF.text(run);
+            return Ok(Some(Step::end(DelegationState::Cancelled, why)));
         }
-        match facts.run.state {
+        match run.state {
             DelegationState::Planning => self.next_planning_step(db, facts, visit),
             DelegationState::AwaitingApproval => Ok(facts
                 .waited_too_long(visit.now)
-                .then(|| Step::end(DelegationState::Failed, reason::NOT_CONFIRMED))),
-            DelegationState::Running => self.next_running_step(db, facts, visit),
+                .then(|| Step::end(DelegationState::Failed, reason::NOT_CONFIRMED.text(run)))),
+            DelegationState::Running => self.next_running_step(db, facts, stuck, visit),
             DelegationState::Synthesizing => Ok(next_summary_step(facts, visit)),
             _ => Ok(None),
         }
@@ -355,7 +401,7 @@ impl BotOrchestrator {
         if waiting && facts.waited_too_long(visit.now) {
             return Ok(Some(Step::end(
                 DelegationState::Failed,
-                reason::NOT_CONFIRMED,
+                reason::NOT_CONFIRMED.text(run),
             )));
         }
         if run
@@ -390,16 +436,16 @@ impl BotOrchestrator {
         };
         Ok(match task.state {
             TaskState::Queued | TaskState::Running | TaskState::NeedsConfirm => None,
+            // A restart says nothing about the bot, so the plan is asked for once more.
+            _ if ended_with_jeobts(task) => ask_again(None),
             TaskState::Cancelled => Some(Step::end(
                 DelegationState::Cancelled,
-                "the planning step was cancelled",
+                reason::PLAN_CANCELLED.text(run),
             )),
-            // A restart says nothing about the bot, so the plan is asked for once more.
-            TaskState::Failed if task.stage == "recovered" => ask_again(None),
             TaskState::Failed => Some(whole()),
             TaskState::Done if chose_dry_run(task) => Some(Step::end(
                 DelegationState::Cancelled,
-                "you chose a dry run for the planning step, so nothing was planned",
+                reason::PLAN_WAS_DRY.text(run),
             )),
             TaskState::Done => {
                 let reply = task.result_text.as_deref().unwrap_or("");
@@ -418,6 +464,7 @@ impl BotOrchestrator {
         &self,
         db: &StateDb,
         facts: &RunFacts,
+        stuck: &BTreeSet<i64>,
         visit: &Visit<'_>,
     ) -> Result<Option<Step>, BotsError> {
         // Finished work first: what is stored about it decides everything after it.
@@ -442,12 +489,17 @@ impl BotOrchestrator {
         }
         for item in facts.open_items() {
             let ready = item.task_id.is_none()
+                && !stuck.contains(&item.id)
                 && item.ask_owner.is_none()
                 && item.depends_on.iter().all(|d| facts.is_done(*d));
             if !ready {
                 continue;
             }
-            match self.check_item_start(db, facts, item, visit)? {
+            let check = match self.check_item_start(db, facts, item, visit) {
+                Ok(check) => check,
+                Err(e) => return Ok(Some(Step::Stuck(item.id, e))),
+            };
+            match check {
                 StartCheck::Go(start) => return Ok(Some(Step::StartItem(item.id, start))),
                 // Only live work may ask the owner; a dry run must not wait for anybody.
                 StartCheck::Nobody { coding } if coding && !facts.run.dry_run => {
@@ -457,7 +509,8 @@ impl BotOrchestrator {
                     // After an attempt its own error says more than "nobody".
                     let last = facts.last_attempt(item).and_then(|a| facts.task(a.task_id));
                     let error = last.and_then(|t| t.error_text.clone());
-                    let error = error.unwrap_or_else(|| reason::NOBODY.to_string());
+                    let error =
+                        error.unwrap_or_else(|| reason::NOBODY.text(&facts.run).to_string());
                     return Ok(Some(Step::freeze(item, "failed", error)));
                 }
                 StartCheck::Wait => {}
@@ -477,9 +530,11 @@ impl BotOrchestrator {
         visit: &mut Visit<'_>,
     ) -> Result<(), BotsError> {
         let run = &facts.run;
+        let now = visit.now.timestamp();
         match step {
+            Step::Stuck(_, e) => Err(e),
             Step::AskPlan { problem } => {
-                let Some(host) = self.find_bot(&run.host_slug)? else {
+                let Some(host) = self.find_bot(&run.host_slug).ok().flatten() else {
                     return self.store_plan(db, run, team_text::whole_request(&run.request));
                 };
                 let team = self.teammates(run)?;
@@ -499,16 +554,17 @@ impl BotOrchestrator {
                     confirm: self.plan_confirmation(&host, run),
                     mock_key: "plan",
                     bot: &host,
+                    route: None,
                 };
                 match self.order_team_task(db, facts, order, visit) {
-                    Err(OrderError::Never(_)) => {
+                    Err(e) if self.host_cannot(db, run, &e, now) => {
                         self.store_plan(db, run, team_text::whole_request(&run.request))
                     }
                     other => other.map_err(later),
                 }
             }
             Step::AskSummary => {
-                let Some(host) = self.find_bot(&run.host_slug)? else {
+                let Some(host) = self.find_bot(&run.host_slug).ok().flatten() else {
                     return end_run(db, run, separate_answers(facts, true));
                 };
                 let order = TeamTaskOrder {
@@ -520,9 +576,12 @@ impl BotOrchestrator {
                     confirm: None,
                     mock_key: "synthesis",
                     bot: &host,
+                    route: None,
                 };
                 match self.order_team_task(db, facts, order, visit) {
-                    Err(OrderError::Never(_)) => end_run(db, run, separate_answers(facts, true)),
+                    Err(e) if self.host_cannot(db, run, &e, now) => {
+                        end_run(db, run, separate_answers(facts, true))
+                    }
                     other => other.map_err(later),
                 }
             }
@@ -559,9 +618,10 @@ impl BotOrchestrator {
             }
             Step::CutOff(cuts) => {
                 for cut in cuts {
+                    let why = cut.why.text(run);
                     if let Some(task) = cut.task {
                         // Fails when the task has just finished; then its result counts.
-                        let cancelled = db.cancel_task(task, Some(cut.why))?;
+                        let cancelled = db.cancel_task(task, Some(why))?;
                         (visit.announce)(TaskActivityEvent::Cancelled(cancelled));
                     }
                     if let Some(attempt) = cut.attempt {
@@ -572,7 +632,7 @@ impl BotOrchestrator {
                         });
                         db.finish_attempt(cut.item, attempt, AttemptOutcome::Owner, code, None)?;
                     }
-                    db.snapshot_item_result(cut.item, cut.state, None, Some(cut.why))?;
+                    db.snapshot_item_result(cut.item, cut.state, None, Some(why))?;
                 }
                 Ok(())
             }
@@ -646,7 +706,6 @@ impl BotOrchestrator {
         let Some(item) = facts.run.items.iter().find(|i| i.id == item_id) else {
             return Ok(());
         };
-        db.set_item_route(item_id, &start.bot.slug, &start.route)?;
         let order = TeamTaskOrder {
             link: DelegatedTaskLink::Item {
                 item_id,
@@ -659,14 +718,14 @@ impl BotOrchestrator {
             mode: start.mode,
             confirm: start.confirm,
             mock_key: &start.bot.slug,
+            route: Some(&start.route),
         };
-        match self.order_team_task(db, facts, order, visit) {
-            Err(OrderError::Never(why)) => {
-                db.snapshot_item_result(item_id, "failed", None, Some(&why))?;
-                Ok(())
-            }
-            other => other.map_err(later),
+        let ordered = self.order_team_task(db, facts, order, visit);
+        if let Err(OrderError::Never(_)) = &ordered {
+            // This ends the item, so it should say which bot it was for.
+            db.set_item_route(item_id, &start.bot.slug, &start.route)?;
         }
+        ordered.map_err(later)
     }
 
     /// The helpers the planner may suggest: everybody who could take work today.
@@ -679,7 +738,7 @@ impl BotOrchestrator {
             let Some(now) = view.now.get(&worker.slug) else {
                 continue;
             };
-            let Some(bot) = self.find_bot(&worker.slug)? else {
+            let Some(bot) = self.find_bot(&worker.slug).ok().flatten() else {
                 continue;
             };
             if now.health.state == WorkerState::Blocked {
@@ -737,14 +796,15 @@ fn harvest(db: &StateDb, facts: &RunFacts, item: &DelegationItem) -> Option<Step
             .iter()
             .filter(|i| item.depends_on.contains(&i.ordinal));
         let broken = needs.find(|i| !facts.open.contains(&i.id) && i.state != "done")?;
-        let why = format!("skipped, because \"{}\" did not finish", broken.title);
+        let why = team_text::skipped_for(run, broken);
         return Some(Step::freeze(item, "skipped", why));
     };
     if !task.state.is_terminal() {
         return None;
     }
     let Some(attempt) = facts.last_attempt(item) else {
-        return Some(Step::freeze(item, "failed", "its attempt was not recorded"));
+        let why = reason::NOT_RECORDED.text(&facts.run);
+        return Some(Step::freeze(item, "failed", why));
     };
     let Some(outcome) = attempt.outcome else {
         let failure = failure_code_of(db, task.id);
@@ -754,9 +814,9 @@ fn harvest(db: &StateDb, facts: &RunFacts, item: &DelegationItem) -> Option<Step
     };
     // From here on the stored outcome decides, also after a restart.
     let code = attempt.code.as_deref().unwrap_or("");
-    let error = |fallback: &str| {
+    let error = |fallback: Reason| {
         let own = task.error_text.clone().filter(|e| !e.trim().is_empty());
-        own.unwrap_or_else(|| fallback.to_string())
+        own.unwrap_or_else(|| fallback.text(&facts.run).to_string())
     };
     Some(match outcome {
         AttemptOutcome::Ok => Step::Freeze {
@@ -767,9 +827,14 @@ fn harvest(db: &StateDb, facts: &RunFacts, item: &DelegationItem) -> Option<Step
             judge: Some(task.id),
         },
         AttemptOutcome::Owner if code == code::NO_TIME => {
-            Step::freeze(item, "failed", reason::NO_TIME)
+            Step::freeze(item, "failed", reason::NO_TIME.text(&facts.run))
         }
-        AttemptOutcome::Owner => Step::freeze(item, "cancelled", error("cancelled")),
+        AttemptOutcome::Owner if code == code::CANCELLED_AT_WORK => {
+            let error = error(reason::CANCELLED);
+            let error = team_text::cancelled_with_changes(&facts.run, Some(&error));
+            Step::freeze(item, "cancelled", error)
+        }
+        AttemptOutcome::Owner => Step::freeze(item, "cancelled", error(reason::CANCELLED)),
         AttemptOutcome::Uncertain => Step::AskOwner(item.id, OwnerQuestion::OutcomeUnknown),
         AttemptOutcome::BadResult | AttemptOutcome::Unavailable => {
             let counts = |a: &&DelegationAttempt| {
@@ -791,9 +856,9 @@ fn harvest(db: &StateDb, facts: &RunFacts, item: &DelegationItem) -> Option<Step
                 Step::Reopen(item.id, attempt.attempt)
             } else {
                 let fallback = match code {
-                    code::ECHO => "the answer only repeated the task",
-                    code::EMPTY => "the answer was empty",
-                    _ => "no usable answer",
+                    code::ECHO => reason::ECHO,
+                    code::EMPTY => reason::EMPTY,
+                    _ => reason::NO_ANSWER,
                 };
                 Step::freeze(item, "failed", error(fallback))
             }
@@ -821,7 +886,8 @@ fn give_up_waiting(item: &DelegationItem) -> Cut {
 /// Take an item out of a run without time. Coding work that is running stays: it ends by its
 /// own timeout, and then the owner is asked.
 fn cut_for_time(facts: &RunFacts, item: &DelegationItem) -> Option<Cut> {
-    if item.ask_owner.is_some() || is_owners_retry(item) {
+    // "Try again" was the owner's word, so this limit does not count for it.
+    if item.ask_owner.is_some() || item.owner_retry {
         return None;
     }
     let task = facts.task(item.task_id);
@@ -856,16 +922,16 @@ fn finish_items(facts: &RunFacts) -> Step {
         },
         items if done == 0 => {
             if items.iter().all(|i| i.state == "cancelled") {
-                return Step::end(DelegationState::Cancelled, "every part was cancelled");
+                let at_work = Some(code::CANCELLED_AT_WORK);
+                let why = if facts.attempts.iter().any(|a| a.code.as_deref() == at_work) {
+                    reason::ALL_CANCELLED_AT_WORK
+                } else {
+                    reason::ALL_CANCELLED
+                };
+                return Step::end(DelegationState::Cancelled, why.text(run));
             }
-            let why = match items {
-                [only] => only.error.clone(),
-                _ => None,
-            };
-            Step::end(
-                DelegationState::Failed,
-                why.unwrap_or_else(|| left.footer()),
-            )
+            // In words for the owner; the technical error stays with the item.
+            Step::end(DelegationState::Failed, left.footer())
         }
         _ if done > 1 && run.config.synthesize => Step::ToSummary,
         _ => separate_answers(facts, false),
@@ -892,7 +958,7 @@ fn next_summary_step(facts: &RunFacts, visit: &Visit<'_>) -> Option<Step> {
     };
     match task.state {
         TaskState::Queued | TaskState::Running | TaskState::NeedsConfirm => None,
-        TaskState::Failed if task.stage == "recovered" && tasks.len() < MAX_HOST_TASKS => ask(),
+        _ if ended_with_jeobts(task) && tasks.len() < MAX_HOST_TASKS => ask(),
         TaskState::Done => {
             let text = task.result_text.as_deref().unwrap_or("");
             if team_text::answer_problem(&task.prompt, "", text).is_some() {
@@ -903,6 +969,19 @@ fn next_summary_step(facts: &RunFacts, visit: &Visit<'_>) -> Option<Step> {
         }
         _ => Some(separate_answers(facts, true)),
     }
+}
+
+/// Trouble that is over no longer needs a word. Every step that ends or moves a run removes
+/// the note of the run itself, and a start that of its item.
+fn take_notes_back(db: &StateDb, facts: &RunFacts, stuck: &BTreeSet<i64>) -> Result<(), BotsError> {
+    if facts.run.error.is_some() {
+        db.note_run_trouble(&facts.run.id, None, None)?;
+    }
+    let idle = facts.open_items().filter(|i| i.task_id.is_none());
+    for item in idle.filter(|i| i.error.is_some() && !stuck.contains(&i.id)) {
+        db.note_run_trouble(&facts.run.id, Some(item.id), None)?;
+    }
+    Ok(())
 }
 
 fn end_run(db: &StateDb, run: &DelegationRun, end: Step) -> Result<(), BotsError> {
