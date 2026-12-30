@@ -220,6 +220,31 @@ mod tests {
     }
 
     #[test]
+    fn the_text_beside_a_long_card_scrolls_once_the_card_is_read() {
+        let mut app = waiting(&long_brief());
+        let runs: Vec<String> = (1..=30).map(|n| format!("  Part {n:02}")).collect();
+        app.team_card = Some((7, runs.join("\n")));
+        let press = |app: &mut TuiApp, code: KeyCode| {
+            app.handle_key(key(code));
+            render_to_string(app, 80, 24)
+        };
+        let first = render_to_string(&app, 80, 24);
+        assert!(
+            first.contains("Part 01") && !first.contains("Part 30"),
+            "{first}"
+        );
+        assert!(press(&mut app, KeyCode::PageDown).contains("Part 01"));
+        let last = (0..90).fold(String::new(), |_, _| press(&mut app, KeyCode::PageDown));
+        for text in ["Part 30", "Step 090: ", "3. Cancel"] {
+            assert!(last.contains(text), "{text}:\n{last}");
+        }
+        let back = (0..90).fold(String::new(), |_, _| press(&mut app, KeyCode::PageUp));
+        for text in ["Part 01", "Step 001: "] {
+            assert!(back.contains(text), "{text}:\n{back}");
+        }
+    }
+
+    #[test]
     fn nobody_confirms_an_answer_that_is_not_on_the_screen() {
         let mut app = waiting(&long_brief());
         let sent = |choice_index| {

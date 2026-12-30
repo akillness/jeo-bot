@@ -2800,17 +2800,23 @@ impl TuiApp {
         scrolled.map_or(0, |(_, row)| row)
     }
 
-    /// Scroll the text of the confirmation card, or the task's own text when the card has
-    /// nothing more to show.
+    /// Scroll the text of the confirmation card, and the text of the main pane when the card
+    /// has nothing more to show.
     fn scroll_page(&mut self, down: bool) {
         let ConfirmSeen { end, page, .. } = self.confirm_seen.get();
-        match self.selected_confirm_target() {
-            Some((id, _)) if end > 0 => {
-                let row = scrolled(self.confirm_scroll_of(id), end, down, page);
-                self.confirm_scroll = Some((id, row));
+        let body = self.body_seen.get();
+        if let Some((id, _)) = self.selected_confirm_target().filter(|_| end > 0) {
+            let row = self.confirm_scroll_of(id).min(end);
+            let card_is_next = match down {
+                true => row < end,
+                false => self.body_scroll == 0,
+            };
+            if card_is_next || body.page == 0 {
+                self.confirm_scroll = Some((id, scrolled(row, end, down, page)));
+                return;
             }
-            _ => self.scroll_body(down, self.body_seen.get().page),
         }
+        self.scroll_body(down, body.page);
     }
 
     fn scroll_body(&mut self, down: bool, rows: u16) {
