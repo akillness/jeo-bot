@@ -541,6 +541,7 @@
       codingNeedsConfirmToast: "Coding run queued for confirmation #",
       codingDryRunToast: "Dry-run coding plan ready.",
       codingWorkspaceRequired: "Enter a coding workspace path first.",
+      sessionArchivedReadOnly: "This session is archived. Restore it to send messages.",
       codingDoneToast: "Coding run finished."
     },
     ko: {
@@ -1054,6 +1055,7 @@
       codingNeedsConfirmToast: "승인 대기 코딩 작업 등록 #",
       codingDryRunToast: "드라이런 코딩 계획이 준비되었습니다.",
       codingWorkspaceRequired: "코딩 워크스페이스 경로를 먼저 입력하세요.",
+      sessionArchivedReadOnly: "보관된 세션입니다. 메시지를 보내려면 복원하세요.",
       codingDoneToast: "코딩 작업이 완료되었습니다."
     }
   };
@@ -1825,6 +1827,10 @@
     for (let i = 0; i < state.sessions.length; i += 1) {
       if (String(state.sessions[i].id) === String(id)) return state.sessions[i];
     }
+    // The orch payload leaves archived sessions out; they are only in their own list.
+    for (let i = 0; i < state.archivedSessions.length; i += 1) {
+      if (String(state.archivedSessions[i].id) === String(id)) return state.archivedSessions[i];
+    }
     return null;
   }
 
@@ -1839,6 +1845,32 @@
   function getActiveSession() {
     if (!state.selectedSessionId) return null;
     return getSessionById(state.selectedSessionId);
+  }
+
+  // The open session whose own mode, thinking and workspace the composer shows and edits.
+  function getComposerSession() {
+    const s = getActiveSession();
+    return s && s.kind !== "room" ? s : null;
+  }
+
+  function composerMode() {
+    const sess = getComposerSession();
+    if (sess) return safeStr(sess.mode);
+    const bot = getSelectedBotObj();
+    return bot ? safeStr(bot.execution_mode) : "";
+  }
+
+  // Forget the open room and any load still in flight for it.
+  function leaveRoom() {
+    state.activeRoomDetail = null;
+    state.roomFetchSeq += 1;
+    state.roomDetailLoadingId = null;
+  }
+
+  function reloadActiveRoom() {
+    const s = getActiveSession();
+    const rid = (s && s.kind === "room" && s.room_id) || (!s && state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.id);
+    return rid ? loadRoomDetail(rid) : Promise.resolve();
   }
 
   function routeBadgeText(task) {
@@ -2680,7 +2712,9 @@
 
   function syncSelectors() {
     const bot = getSelectedBotObj();
-    const currentMode = bot ? safeStr(bot.execution_mode) : "";
+    const sess = getComposerSession();
+    const botMode = bot ? safeStr(bot.execution_mode) : "";
+    const currentMode = composerMode();
 
     const profiles = state.profiles.length > 0 ? state.profiles : DEFAULT_PROFILES;
     const loggedInAgents = (state.agents && Array.isArray(state.agents.agents))
@@ -2702,12 +2736,17 @@
     }).join(";");
     const modeSig = state.lang + "|" + state.composerRole + "|" + profiles.join(",") + "|" + agentsModePart + "|" + apiModePart + "|" +
       routes.map(function (r) { return r.provider + "/" + r.model + ":" + safeStr(r.cost_tier); }).join(",") +
-      "|" + currentMode;
+      "|" + currentMode + "|" + (sess ? "session:" + botMode : "");
 
     if (modeSig !== state.modeSelectSig) {
       state.modeSelectSig = modeSig;
       clearNode(dom.modeSelect);
       const seen = new Set();
+      if (sess) {
+        const inheritMode = el("option", "", t("thinkingInheritPrefix") + (botMode || "auto") + ")");
+        inheritMode.value = "";
+        dom.modeSelect.appendChild(inheritMode);
+      }
 
       const grpProfiles = el("optgroup");
       grpProfiles.setAttribute("label", t("groupProfiles"));
@@ -2820,12 +2859,12 @@
       dom.modeSelect.appendChild(customOpt);
     }
 
-    if (!state.customPinnedOpen && currentMode) {
+    if (!state.customPinnedOpen && (currentMode || sess)) {
       dom.modeSelect.value = currentMode;
     }
 
     const levels = state.thinkingLevels.length > 0 ? state.thinkingLevels : DEFAULT_THINKING;
-    const inheritedLevel = (bot && !bot.thinking && bot.effective_thinking)
+    const inheritedLevel = (bot && (sess || !bot.thinking) && bot.effective_thinking)
       ? bot.effective_thinking
       : ((state.router && state.router.default_thinking) ? state.router.default_thinking : "auto");
     const thinkSig = state.lang + "|" + inheritedLevel + "|" + levels.join(",");
@@ -2841,9 +2880,11 @@
         dom.thinkingSelect.appendChild(opt);
       }
     }
-    dom.thinkingSelect.value = bot && bot.thinking ? bot.thinking : "";
-    dom.modeSelect.disabled = !bot;
-    dom.thinkingSelect.disabled = !bot;
+    const ownThinking = sess ? sess.thinking : (bot && bot.thinking);
+    dom.thinkingSelect.value = ownThinking || "";
+    const readOnly = Boolean(sess && sess.status === "archived");
+    dom.modeSelect.disabled = !bot || readOnly;
+    dom.thinkingSelect.disabled = !bot || readOnly;
     dom.resetChatBtn.disabled = !bot;
   }
 
@@ -3022,8 +3063,7 @@
 
     if (window.innerWidth < 1024) closeDrawer();
     if (next === "chat") {
-      const s = getActiveSession();
-      if (state.authenticated && s && s.kind === "room" && s.room_id) loadRoomDetail(s.room_id);
+      if (state.authenticated) reloadActiveRoom();
       state.dirty.chat = true;
       state.dirty.forceScrollThread = true;
     }
@@ -3031,7 +3071,7 @@
     if (!state.authenticated) return;
     if (next === "sessions" || next === "channels") loadOrch();
     if (next === "skills" || next === "ontology" || next === "jev" || next === "cua") loadEvolveOverview();
-    if (next === "jev") loadProviders(false);
+    if (next === "jev" || next === "chat") loadProviders(false);
   }
 
   function switchBot(slug, keepSession) {
@@ -3040,10 +3080,14 @@
       const activeS = getActiveSession();
       if (activeS && activeS.kind !== "room" && activeS.bot_slug !== slug) {
         state.selectedSessionId = null;
-        state.activeRoomDetail = null;
+        leaveRoom();
+      } else if (!activeS) {
+        leaveRoom();
       }
     }
     if (slug === state.selectedBot) {
+      syncSelectors();
+      syncCodingWorkspaceDefault();
       if (window.innerWidth < 1024) closeDrawer();
       scheduleRender({ chat: true, forceScrollThread: true });
       return;
@@ -3085,7 +3129,8 @@
     const sess = getSessionById(sessionId);
     if (!sess) return;
     state.selectedSessionId = sess.id;
-    state.activeRoomDetail = null;
+    leaveRoom();
+    closeCustomPinned();
     state.replyParentId = null;
     state.parentCleared = false;
     state.parentClearedAfterId = 0;
@@ -3132,8 +3177,7 @@
       });
       setActiveView("chat");
       syncSelectors();
-      if (sess.thinking && dom.thinkingSelect) dom.thinkingSelect.value = sess.thinking;
-      if (sess.workspace && dom.codingWorkspaceInput) dom.codingWorkspaceInput.value = sess.workspace;
+      syncCodingWorkspaceDefault();
     }
   }
 
@@ -3182,6 +3226,7 @@
       if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
       state.lastOrchAt = Date.now();
       applyOrchPayload(res.data);
+      syncSelectors();
       syncFormOptions();
       scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true });
       if (state.sessionFilter === "archived") loadArchivedSessions(force ? { force: true } : undefined);
@@ -3224,7 +3269,9 @@
     dom.botCreateForm.hidden = true;
     dom.botCreateToggle.setAttribute("aria-expanded", "false");
     if (created && created.slug) {
-      state.selectedBot = created.slug;
+      // No session or room can belong to a bot that was just created.
+      state.selectedSessionId = null;
+      switchBot(created.slug, false);
       showToast(t("botToastCreated") + created.slug, "success");
     }
     syncFormOptions();
@@ -3252,7 +3299,16 @@
     if (res.data && Array.isArray(res.data.bots)) state.bots = res.data.bots.slice();
     state.pendingConfirmKey = null;
     if (state.selectedBot === slug) {
-      state.selectedBot = state.bots.length > 0 ? state.bots[0].slug : "";
+      if (state.bots.length > 0) {
+        switchBot(state.bots[0].slug, false);
+      } else {
+        state.selectedBot = "";
+        state.selectedSessionId = null;
+        leaveRoom();
+        state.evolveFetchSeq += 1;
+        state.evolve = null;
+        connectSse();
+      }
     }
     showToast(t("botToastRemoved") + slug, "success");
     syncFormOptions();
@@ -3318,8 +3374,8 @@
       method: "POST",
       body: patch
     });
-    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
     const sid = String(sessionId);
     if (state.sessionDrafts[sid] && typeof state.sessionDrafts[sid].dispatch === "string" && state.sessionDrafts[sid].dispatch) {
       state.sessionDrafts[sid] = { dispatch: state.sessionDrafts[sid].dispatch };
@@ -3328,6 +3384,7 @@
     }
     showToast(t("sessionToastUpdated"), "success");
     await loadOrch({ force: true });
+    return true;
   }
 
   async function deleteSession(sessionId) {
@@ -3419,9 +3476,13 @@
   }
 
   async function postRoomMessage(roomId, text) {
+    const sess = getActiveSession();
+    const body = { text: text, dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked) };
+    if (sess && sess.thinking) body.thinking = sess.thinking;
+    if (sess && sess.mode) body.mode = sess.mode;
     const res = await apiFetch("/api/ui/rooms/" + encodeURIComponent(String(roomId)) + "/post", {
       method: "POST",
-      body: { text: text, dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked) }
+      body: body
     });
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
@@ -3820,8 +3881,8 @@
       btn.addEventListener("click", (function (fk) {
         return function () {
           state.sessionFilter = fk;
-          if (fk === "archived") loadArchivedSessions();
-          else renderSessionsView();
+          renderSessionsView();
+          if (fk === "archived") loadArchivedSessions({ force: true });
         };
       })(f));
       dom.sessionsFilterBar.appendChild(btn);
@@ -4525,8 +4586,9 @@
 
     if (document.activeElement === dom.chatSessionSelect) return;
     const activeList = state.sessions.filter(function (s) { return s.status !== "archived"; });
+    if (activeSess && activeList.indexOf(activeSess) < 0) activeList.unshift(activeSess);
     const sig = state.lang + "|" + safeStr(state.selectedSessionId) + "|" + activeList.map(function (s) {
-      return safeStr(s.id) + "\x1e" + safeStr(s.kind) + "\x1e" + safeStr(s.title);
+      return safeStr(s.id) + "\x1e" + safeStr(s.kind) + "\x1e" + safeStr(s.status) + "\x1e" + safeStr(s.title);
     }).join("\x1f");
     if (state.sessionsBarSig === sig && dom.chatSessionSelect.options.length > 0) return;
 
@@ -4536,7 +4598,8 @@
     dom.chatSessionSelect.appendChild(noneOpt);
     for (let i = 0; i < activeList.length; i += 1) {
       const s = activeList[i];
-      const opt = el("option", "", "[" + kindLabel(s.kind) + "] " + safeStr(s.title));
+      const tag = s.status === "archived" ? t("filterArchived") : kindLabel(s.kind);
+      const opt = el("option", "", "[" + tag + "] " + safeStr(s.title));
       opt.value = String(s.id);
       if (String(state.selectedSessionId) === String(s.id)) opt.selected = true;
       dom.chatSessionSelect.appendChild(opt);
@@ -5839,20 +5902,34 @@
       dom.promptInput.setAttribute("placeholder", t("composerPlaceholder"));
       dom.sendBtn.textContent = state.composerBusy ? t("sending") : t("send");
     }
+    const readOnly = Boolean(sess && sess.status === "archived");
+    if (readOnly) dom.promptInput.setAttribute("placeholder", t("sessionArchivedReadOnly"));
+    dom.promptInput.readOnly = readOnly;
+    dom.sendBtn.disabled = readOnly || state.composerBusy;
     dom.composerForm.classList.toggle("is-options-open", !isRoom && state.composerOptionsOpen);
     dom.composerOptionsToggle.setAttribute("aria-expanded", state.composerOptionsOpen ? "true" : "false");
     dom.composerOptionsToggle.textContent = state.composerOptionsOpen ? t("chatOptionsHide") : t("chatOptionsToggle");
     renderCodingPlanCard();
   }
 
+  // The server sends redacted paths, so a default is shown in the input but never posted back.
+  function defaultCodingWorkspace(bot) {
+    const sess = getComposerSession();
+    return safeStr((sess && sess.workspace) || bot.coding_workspace || bot.workspace || "").trim();
+  }
+
   function syncCodingWorkspaceDefault() {
     const bot = getSelectedBotObj();
     if (!bot) return;
-    const defaultWs = safeStr(bot.coding_workspace || bot.workspace || "").trim();
+    const defaultWs = defaultCodingWorkspace(bot);
+    const sess = getComposerSession();
+    const owner = bot.slug + "|" + (sess ? sess.id : "");
     const curVal = dom.codingWorkspaceInput.value.trim();
     const prevDefault = safeStr(dom.codingWorkspaceInput.dataset.defaultWs || "").trim();
-    if (!curVal || curVal === prevDefault) dom.codingWorkspaceInput.value = defaultWs;
+    const ownerChanged = dom.codingWorkspaceInput.dataset.owner !== owner;
+    if (!curVal || curVal === prevDefault || ownerChanged) dom.codingWorkspaceInput.value = defaultWs;
     dom.codingWorkspaceInput.dataset.defaultWs = defaultWs;
+    dom.codingWorkspaceInput.dataset.owner = owner;
   }
 
   function renderCodingPlanCard() {
@@ -6933,7 +7010,6 @@
     const bot = getSelectedBotObj();
     if (!bot) return Promise.resolve(false);
     const targetSlug = bot.slug;
-    state.pendingConfigCount += 1;
     const run = async function () {
       const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(targetSlug) + "/config", { method: "POST", body: patch });
       if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
@@ -6962,6 +7038,23 @@
       showToast(t("toastConfigUpdated"), "success");
       return true;
     };
+    return queueConfigUpdate(run);
+  }
+
+  // Mode and thinking picked in the composer belong to the open session, or to the bot without one.
+  function updateComposerConfig(patch) {
+    const sess = getComposerSession();
+    if (!sess) return updateBotConfig(patch);
+    return queueConfigUpdate(async function () {
+      const ok = await updateSession(sess.id, patch);
+      if (!ok) syncSelectors();
+      return ok;
+    });
+  }
+
+  // Run config writes one at a time; submitPrompt waits for the queue to drain.
+  function queueConfigUpdate(run) {
+    state.pendingConfigCount += 1;
     const next = state.pendingConfigPromise.then(run, run);
     state.pendingConfigPromise = next.then(
       function () { state.pendingConfigCount = Math.max(0, state.pendingConfigCount - 1); },
@@ -6996,6 +7089,7 @@
     if (!prompt) { showToast(t("toastEmptyPrompt"), "warn"); return; }
 
     const activeSess = getActiveSession();
+    if (activeSess && activeSess.status === "archived") { showToast(t("sessionArchivedReadOnly"), "warn"); return; }
     const isRoom = Boolean((activeSess && activeSess.kind === "room") || (!activeSess && state.activeRoomDetail));
     if (isRoom) {
       const targetRoomId = (activeSess && activeSess.room_id) || (state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.id);
@@ -7027,7 +7121,7 @@
 
       if (isCoding) {
         const ws = dom.codingWorkspaceInput.value.trim();
-        const defaultWs = safeStr(bot.coding_workspace || bot.workspace || "").trim();
+        const defaultWs = defaultCodingWorkspace(bot);
         if (!ws && !defaultWs) {
           showToast(t("codingWorkspaceRequired"), "warn");
           dom.codingWorkspaceInput.focus();
@@ -7043,7 +7137,7 @@
         const parentId = resolveComposerParentId();
         if (parentId !== null) codePayload.parent_task_id = parentId;
         if (dom.thinkingSelect.value) codePayload.thinking = dom.thinkingSelect.value;
-        const modeVal = state.customPinnedOpen ? safeStr(bot.execution_mode) : dom.modeSelect.value;
+        const modeVal = (state.customPinnedOpen ? composerMode() : dom.modeSelect.value) || safeStr(bot.execution_mode);
         if (modeVal && modeVal.indexOf("agent:") === 0) {
           const rest = modeVal.slice(6);
           const slashIdx = rest.indexOf("/");
@@ -7061,7 +7155,7 @@
         const parentId = resolveComposerParentId();
         if (parentId !== null) payload.parent_task_id = parentId;
         if (dom.thinkingSelect.value) payload.thinking = dom.thinkingSelect.value;
-        const modeVal = state.customPinnedOpen ? safeStr(bot.execution_mode) : dom.modeSelect.value;
+        const modeVal = (state.customPinnedOpen ? composerMode() : dom.modeSelect.value) || safeStr(bot.execution_mode);
         if (modeVal && modeVal !== CUSTOM_PINNED_VALUE && modeVal !== "auto" && modeVal !== "router:default") {
           payload.mode = modeVal;
         }
@@ -7106,8 +7200,7 @@
 
   function openCustomPinned() {
     state.customPinnedOpen = true;
-    const bot = getSelectedBotObj();
-    const cur = bot ? safeStr(bot.execution_mode) : "";
+    const cur = composerMode();
     dom.customPinnedInput.value = cur.indexOf("pinned:") === 0 ? cur.slice(7) : "";
     dom.customPinnedWrap.hidden = false;
     dom.customPinnedInput.focus();
@@ -7116,8 +7209,7 @@
   function closeCustomPinned() {
     state.customPinnedOpen = false;
     dom.customPinnedWrap.hidden = true;
-    const bot = getSelectedBotObj();
-    if (bot && bot.execution_mode) dom.modeSelect.value = bot.execution_mode;
+    if (composerMode() || getComposerSession()) dom.modeSelect.value = composerMode();
   }
 
   async function applyCustomPinned() {
@@ -7131,7 +7223,7 @@
     }
     dom.customPinnedApply.disabled = true;
     let ok = false;
-    try { ok = await updateBotConfig({ mode: "pinned:" + raw }); }
+    try { ok = await updateComposerConfig({ mode: "pinned:" + raw }); }
     finally { dom.customPinnedApply.disabled = false; }
     if (ok) { state.customPinnedOpen = false; dom.customPinnedWrap.hidden = true; }
   }
@@ -7244,6 +7336,9 @@
     if (eventName === "snapshot") {
       applySnapshot(payload, true);
       if (!Array.isArray(payload.tasks) && !state.hasTasksSnapshot) loadTasksInitial();
+      // The stream replays nothing written while it was down, so refetch what the snapshot leaves out.
+      if (state.activeView === "chat") reloadActiveRoom();
+      if (state.inspectorOpen && state.selectedTaskId !== null) selectTask(state.selectedTaskId);
       return;
     }
     if (eventName === "task_update" || eventName === "needs_confirm") {
@@ -7268,19 +7363,16 @@
     if (eventName === "bot_update") {
       applySnapshot(payload, false);
       state.providersStale = true;
-      if (state.activeView === "jev") loadProviders(false, { force: true });
+      if (state.activeView === "jev" || state.activeView === "chat") loadProviders(false, { force: true });
       return;
     }
     if (eventName === "orch_update") {
       state.lastOrchAt = Date.now();
       applyOrchPayload(payload);
+      syncSelectors();
       syncFormOptions();
       scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true });
-      if (state.activeView === "chat") {
-        const s = getActiveSession();
-        const rid = (s && s.kind === "room" && s.room_id) || (state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.id);
-        if (rid) loadRoomDetail(rid);
-      }
+      if (state.activeView === "chat") reloadActiveRoom();
       return;
     }
     if (eventName === "evolve_update") {
@@ -7408,7 +7500,7 @@
       applySnapshot(res.data, false);
       if (state.authenticated) {
         connectSse();
-        if (state.activeView === "jev") loadProviders(false);
+        loadProviders(false);
         if (state.sessionFilter === "archived") loadArchivedSessions();
       }
     } catch (_err) {
@@ -7596,7 +7688,10 @@
       const val = dom.chatSessionSelect.value;
       if (!val) {
         state.selectedSessionId = null;
-        state.activeRoomDetail = null;
+        leaveRoom();
+        closeCustomPinned();
+        syncSelectors();
+        syncCodingWorkspaceDefault();
         renderThread(true);
       } else {
         openSessionInChat(val);
@@ -7633,9 +7728,11 @@
         }
       }
       const jobs = [loadTasksInitial(), loadOrch({ force: true }), loadEvolveOverview({ force: true })];
-      if (state.activeView === "jev") jobs.push(loadProviders(false, { force: true }));
+      if (state.activeView === "jev" || state.activeView === "chat") jobs.push(loadProviders(false, { force: true }));
       else state.providersStale = true;
+      if (state.activeView === "chat") jobs.push(reloadActiveRoom());
       await Promise.all(jobs);
+      if (state.inspectorOpen && state.selectedTaskId !== null) selectTask(state.selectedTaskId);
     });
 
     dom.modeSelect.addEventListener("change", function () {
@@ -7643,7 +7740,7 @@
       if (val === CUSTOM_PINNED_VALUE) { openCustomPinned(); return; }
       state.customPinnedOpen = false;
       dom.customPinnedWrap.hidden = true;
-      if (val) updateBotConfig({ mode: val });
+      if (val || getComposerSession()) updateComposerConfig({ mode: val || null });
     });
 
     dom.customPinnedApply.addEventListener("click", applyCustomPinned);
@@ -7655,7 +7752,7 @@
     });
 
     dom.thinkingSelect.addEventListener("change", function () {
-      updateBotConfig({ thinking: dom.thinkingSelect.value ? dom.thinkingSelect.value : null });
+      updateComposerConfig({ thinking: dom.thinkingSelect.value ? dom.thinkingSelect.value : null });
     });
 
     const flushSearchQuery = function (val) {

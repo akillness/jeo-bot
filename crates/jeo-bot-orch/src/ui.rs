@@ -17471,6 +17471,52 @@ exit 0
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// The browser side of the session, room and focus fixes has no JS runner in this repo, so pin
+    /// the statements that carry each fix.
+    #[test]
+    fn ui_app_js_keeps_session_room_and_focus_fixes() {
+        let body = |name: &str| -> &str {
+            let start = UI_APP_JS
+                .find(&format!("function {name}("))
+                .unwrap_or_else(|| panic!("{name} must exist in app.js"));
+            let len = UI_APP_JS[start..].find("\n  }\n").unwrap();
+            &UI_APP_JS[start..start + len]
+        };
+        let has = |name: &str, needle: &str| {
+            assert!(
+                body(name).contains(needle),
+                "{name} must contain `{needle}`"
+            );
+        };
+
+        // The composer shows and edits the open session, and never posts a redacted workspace.
+        has("syncSelectors", "composerMode()");
+        has("syncSelectors", "sess.thinking");
+        has("updateComposerConfig", "updateSession(sess.id, patch)");
+        has("submitPrompt", "ws !== defaultWs");
+        has("submitPrompt", "defaultCodingWorkspace(bot)");
+        has("defaultCodingWorkspace", "sess.workspace");
+        assert!(!body("openSessionInChat").contains("codingWorkspaceInput.value"));
+
+        // Leaving a room also drops a load that is still in flight for it.
+        has("leaveRoom", "state.roomFetchSeq += 1");
+        has("switchBot", "leaveRoom()");
+        has("postRoomMessage", "body.thinking = sess.thinking");
+        has("handleSseJson", "reloadActiveRoom()");
+        has("handleSseJson", "selectTask(state.selectedTaskId)");
+        has("createBot", "switchBot(created.slug, false)");
+        has("removeBot", "switchBot(state.bots[0].slug, false)");
+
+        // Model lists load for the chat view, and archived sessions can be opened read-only.
+        has("setActiveView", "next === \"jev\" || next === \"chat\"");
+        has("getSessionById", "state.archivedSessions");
+        has("submitPrompt", "sessionArchivedReadOnly");
+        has(
+            "renderSessionsView",
+            "loadArchivedSessions({ force: true })",
+        );
+    }
+
     /// UI server on a home with a mock bot (`sec`), an `agy` CLI that is signed in and a `claude`
     /// CLI that is not. `dry_run` is off, so a room turn really calls the fake CLI.
     #[cfg(unix)]
