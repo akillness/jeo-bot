@@ -541,6 +541,7 @@
       codingNeedsConfirmToast: "Coding run queued for confirmation #",
       codingDryRunToast: "Dry-run coding plan ready.",
       codingWorkspaceRequired: "Enter a coding workspace path first.",
+      sessionArchivedReadOnly: "This session is archived. Restore it to send messages.",
       codingDoneToast: "Coding run finished."
     },
     ko: {
@@ -1054,6 +1055,7 @@
       codingNeedsConfirmToast: "승인 대기 코딩 작업 등록 #",
       codingDryRunToast: "드라이런 코딩 계획이 준비되었습니다.",
       codingWorkspaceRequired: "코딩 워크스페이스 경로를 먼저 입력하세요.",
+      sessionArchivedReadOnly: "보관된 세션입니다. 메시지를 보내려면 복원하세요.",
       codingDoneToast: "코딩 작업이 완료되었습니다."
     }
   };
@@ -1187,6 +1189,7 @@
     taskDetailFetchSeq: 0,
     lastRenderedDetailTaskId: null,
     isComposing: false,
+    pressedTarget: null,
     providersRenderDeferred: false,
     searchComposing: false,
     searchTimer: null
@@ -1526,6 +1529,62 @@
     }
   }
 
+  // Signature each keyed node was last built from.
+  const renderedSigs = new WeakMap();
+
+  // Remember which `data-action` control holds focus so a rebuild of `container` can hand it back.
+  function captureActionFocus(container) {
+    const active = document.activeElement;
+    const action = active && container.contains(active) ? active.getAttribute("data-action") : null;
+    return function () {
+      if (!action || container.contains(document.activeElement)) return;
+      const nodes = container.querySelectorAll("[data-action]");
+      for (let i = 0; i < nodes.length; i += 1) {
+        if (nodes[i].getAttribute("data-action") !== action) continue;
+        // A disabled control cannot take focus, so keep it on the card until the control is back.
+        const target = nodes[i].disabled ? nodes[i].closest("[tabindex='-1'][data-action]") : nodes[i];
+        if (target) target.focus({ preventScroll: true });
+        return;
+      }
+    };
+  }
+
+  // A card must not be replaced while the user edits a field in it, is pressing a control in it,
+  // or waits for a request it started.
+  function isCardHeld(card) {
+    const active = document.activeElement;
+    if (active && card.contains(active) && isEditableElement(active)) return true;
+    if (state.pressedTarget && card.contains(state.pressedTarget)) return true;
+    return card.hasAttribute("data-busy");
+  }
+
+  // Make `container` show `items` in order. A child whose signature did not change keeps its node, so
+  // focus survives and an aria-live region announces only what is new.
+  function reconcileChildren(container, items, keyOf, sigOf, build) {
+    const restoreFocus = captureActionFocus(container);
+    const keys = items.map(keyOf);
+    const wanted = new Set(keys);
+    const existing = new Map();
+    Array.prototype.slice.call(container.childNodes).forEach(function (node) {
+      const key = node.getAttribute ? node.getAttribute("data-node-key") : null;
+      if (key !== null && wanted.has(key)) existing.set(key, node);
+      else container.removeChild(node);
+    });
+    for (let i = 0; i < items.length; i += 1) {
+      const sig = sigOf(items[i]);
+      const prev = existing.get(keys[i]) || null;
+      let node = prev;
+      if (!prev || renderedSigs.get(prev) !== sig) {
+        node = build(items[i]);
+        node.setAttribute("data-node-key", keys[i]);
+        renderedSigs.set(node, sig);
+        if (prev) container.replaceChild(node, prev);
+      }
+      if (container.childNodes[i] !== node) container.insertBefore(node, container.childNodes[i] || null);
+    }
+    restoreFocus();
+  }
+
   function svgEl(tag, attrs) {
     const node = document.createElementNS(SVG_NS, tag);
     const keys = Object.keys(attrs || {});
@@ -1825,6 +1884,10 @@
     for (let i = 0; i < state.sessions.length; i += 1) {
       if (String(state.sessions[i].id) === String(id)) return state.sessions[i];
     }
+    // The orch payload leaves archived sessions out; they are only in their own list.
+    for (let i = 0; i < state.archivedSessions.length; i += 1) {
+      if (String(state.archivedSessions[i].id) === String(id)) return state.archivedSessions[i];
+    }
     return null;
   }
 
@@ -1839,6 +1902,33 @@
   function getActiveSession() {
     if (!state.selectedSessionId) return null;
     return getSessionById(state.selectedSessionId);
+  }
+
+  // The open session whose own mode, thinking and workspace the composer shows and edits.
+  function getComposerSession() {
+    const s = getActiveSession();
+    return s && s.kind !== "room" ? s : null;
+  }
+
+  function composerMode() {
+    const sess = getComposerSession();
+    if (sess) return safeStr(sess.mode);
+    const bot = getSelectedBotObj();
+    return bot ? safeStr(bot.execution_mode) : "";
+  }
+
+  // Forget the open room and any load still in flight for it.
+  function leaveRoom() {
+    state.activeRoomDetail = null;
+    state.roomFetchSeq += 1;
+    state.roomDetailLoadingId = null;
+  }
+
+  // Refetch the room Chat shows now, which may no longer be the one an earlier request was for.
+  function reloadActiveRoom() {
+    const s = getActiveSession();
+    const rid = (s && s.kind === "room" && s.room_id) || (!s && state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.id);
+    return rid ? loadRoomDetail(rid) : Promise.resolve();
   }
 
   function routeBadgeText(task) {
@@ -2445,7 +2535,7 @@
     }
     if (state.selectedSessionId && !getSessionById(state.selectedSessionId) && Array.isArray(payload.sessions)) {
       state.selectedSessionId = null;
-      state.activeRoomDetail = null;
+      leaveRoom();
     }
   }
 
@@ -2490,13 +2580,11 @@
 
     const validSelected = state.bots.some(function (b) { return b.slug === state.selectedBot; });
     if (!validSelected) {
-      if (state.activeBot && state.bots.some(function (b) { return b.slug === state.activeBot; })) {
-        state.selectedBot = state.activeBot;
-      } else if (state.bots.length > 0) {
-        state.selectedBot = state.bots[0].slug;
-      } else {
-        state.selectedBot = "";
-      }
+      let next = state.bots.length > 0 ? state.bots[0].slug : "";
+      if (state.activeBot && state.bots.some(function (b) { return b.slug === state.activeBot; })) next = state.activeBot;
+      // A bot removed by the CLI or another tab must not leave its session open or the stream on it.
+      if (state.selectedBot && next) switchBot(next, false);
+      else state.selectedBot = next;
     }
     updateExecutorUi();
     syncSelectors();
@@ -2680,7 +2768,9 @@
 
   function syncSelectors() {
     const bot = getSelectedBotObj();
-    const currentMode = bot ? safeStr(bot.execution_mode) : "";
+    const sess = getComposerSession();
+    const botMode = bot ? safeStr(bot.execution_mode) : "";
+    const currentMode = composerMode();
 
     const profiles = state.profiles.length > 0 ? state.profiles : DEFAULT_PROFILES;
     const loggedInAgents = (state.agents && Array.isArray(state.agents.agents))
@@ -2702,12 +2792,17 @@
     }).join(";");
     const modeSig = state.lang + "|" + state.composerRole + "|" + profiles.join(",") + "|" + agentsModePart + "|" + apiModePart + "|" +
       routes.map(function (r) { return r.provider + "/" + r.model + ":" + safeStr(r.cost_tier); }).join(",") +
-      "|" + currentMode;
+      "|" + currentMode + "|" + (sess ? "session:" + botMode : "");
 
     if (modeSig !== state.modeSelectSig) {
       state.modeSelectSig = modeSig;
       clearNode(dom.modeSelect);
       const seen = new Set();
+      if (sess) {
+        const inheritMode = el("option", "", t("thinkingInheritPrefix") + (botMode || "auto") + ")");
+        inheritMode.value = "";
+        dom.modeSelect.appendChild(inheritMode);
+      }
 
       const grpProfiles = el("optgroup");
       grpProfiles.setAttribute("label", t("groupProfiles"));
@@ -2820,12 +2915,12 @@
       dom.modeSelect.appendChild(customOpt);
     }
 
-    if (!state.customPinnedOpen && currentMode) {
+    if (!state.customPinnedOpen && (currentMode || sess)) {
       dom.modeSelect.value = currentMode;
     }
 
     const levels = state.thinkingLevels.length > 0 ? state.thinkingLevels : DEFAULT_THINKING;
-    const inheritedLevel = (bot && !bot.thinking && bot.effective_thinking)
+    const inheritedLevel = (bot && (sess || !bot.thinking) && bot.effective_thinking)
       ? bot.effective_thinking
       : ((state.router && state.router.default_thinking) ? state.router.default_thinking : "auto");
     const thinkSig = state.lang + "|" + inheritedLevel + "|" + levels.join(",");
@@ -2841,9 +2936,11 @@
         dom.thinkingSelect.appendChild(opt);
       }
     }
-    dom.thinkingSelect.value = bot && bot.thinking ? bot.thinking : "";
-    dom.modeSelect.disabled = !bot;
-    dom.thinkingSelect.disabled = !bot;
+    const ownThinking = sess ? sess.thinking : (bot && bot.thinking);
+    dom.thinkingSelect.value = ownThinking || "";
+    const readOnly = Boolean(sess && sess.status === "archived");
+    dom.modeSelect.disabled = !bot || readOnly;
+    dom.thinkingSelect.disabled = !bot || readOnly;
     dom.resetChatBtn.disabled = !bot;
   }
 
@@ -3022,8 +3119,7 @@
 
     if (window.innerWidth < 1024) closeDrawer();
     if (next === "chat") {
-      const s = getActiveSession();
-      if (state.authenticated && s && s.kind === "room" && s.room_id) loadRoomDetail(s.room_id);
+      if (state.authenticated) reloadActiveRoom();
       state.dirty.chat = true;
       state.dirty.forceScrollThread = true;
     }
@@ -3031,7 +3127,7 @@
     if (!state.authenticated) return;
     if (next === "sessions" || next === "channels") loadOrch();
     if (next === "skills" || next === "ontology" || next === "jev" || next === "cua") loadEvolveOverview();
-    if (next === "jev") loadProviders(false);
+    if (next === "jev" || next === "chat") loadProviders(false);
   }
 
   function switchBot(slug, keepSession) {
@@ -3040,10 +3136,14 @@
       const activeS = getActiveSession();
       if (activeS && activeS.kind !== "room" && activeS.bot_slug !== slug) {
         state.selectedSessionId = null;
-        state.activeRoomDetail = null;
+        leaveRoom();
+      } else if (!activeS) {
+        leaveRoom();
       }
     }
     if (slug === state.selectedBot) {
+      syncSelectors();
+      syncCodingWorkspaceDefault();
       if (window.innerWidth < 1024) closeDrawer();
       scheduleRender({ chat: true, forceScrollThread: true });
       return;
@@ -3085,7 +3185,8 @@
     const sess = getSessionById(sessionId);
     if (!sess) return;
     state.selectedSessionId = sess.id;
-    state.activeRoomDetail = null;
+    leaveRoom();
+    closeCustomPinned();
     state.replyParentId = null;
     state.parentCleared = false;
     state.parentClearedAfterId = 0;
@@ -3132,8 +3233,7 @@
       });
       setActiveView("chat");
       syncSelectors();
-      if (sess.thinking && dom.thinkingSelect) dom.thinkingSelect.value = sess.thinking;
-      if (sess.workspace && dom.codingWorkspaceInput) dom.codingWorkspaceInput.value = sess.workspace;
+      syncCodingWorkspaceDefault();
     }
   }
 
@@ -3182,6 +3282,7 @@
       if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
       state.lastOrchAt = Date.now();
       applyOrchPayload(res.data);
+      syncSelectors();
       syncFormOptions();
       scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true });
       if (state.sessionFilter === "archived") loadArchivedSessions(force ? { force: true } : undefined);
@@ -3224,7 +3325,9 @@
     dom.botCreateForm.hidden = true;
     dom.botCreateToggle.setAttribute("aria-expanded", "false");
     if (created && created.slug) {
-      state.selectedBot = created.slug;
+      // No session or room can belong to a bot that was just created.
+      state.selectedSessionId = null;
+      switchBot(created.slug, false);
       showToast(t("botToastCreated") + created.slug, "success");
     }
     syncFormOptions();
@@ -3252,7 +3355,16 @@
     if (res.data && Array.isArray(res.data.bots)) state.bots = res.data.bots.slice();
     state.pendingConfirmKey = null;
     if (state.selectedBot === slug) {
-      state.selectedBot = state.bots.length > 0 ? state.bots[0].slug : "";
+      if (state.bots.length > 0) {
+        switchBot(state.bots[0].slug, false);
+      } else {
+        state.selectedBot = "";
+        state.selectedSessionId = null;
+        leaveRoom();
+        state.evolveFetchSeq += 1;
+        state.evolve = null;
+        connectSse();
+      }
     }
     showToast(t("botToastRemoved") + slug, "success");
     syncFormOptions();
@@ -3318,8 +3430,8 @@
       method: "POST",
       body: patch
     });
-    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
     const sid = String(sessionId);
     if (state.sessionDrafts[sid] && typeof state.sessionDrafts[sid].dispatch === "string" && state.sessionDrafts[sid].dispatch) {
       state.sessionDrafts[sid] = { dispatch: state.sessionDrafts[sid].dispatch };
@@ -3328,6 +3440,7 @@
     }
     showToast(t("sessionToastUpdated"), "success");
     await loadOrch({ force: true });
+    return true;
   }
 
   async function deleteSession(sessionId) {
@@ -3341,7 +3454,7 @@
     delete state.sessionDrafts[String(sessionId)];
     if (String(state.selectedSessionId) === String(sessionId)) {
       state.selectedSessionId = null;
-      state.activeRoomDetail = null;
+      leaveRoom();
     }
     showToast(t("sessionToastDeleted"), "success");
     await loadOrch({ force: true });
@@ -3419,14 +3532,18 @@
   }
 
   async function postRoomMessage(roomId, text) {
+    const sess = getActiveSession();
+    const body = { text: text, dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked) };
+    if (sess && sess.thinking) body.thinking = sess.thinking;
+    if (sess && sess.mode) body.mode = sess.mode;
     const res = await apiFetch("/api/ui/rooms/" + encodeURIComponent(String(roomId)) + "/post", {
       method: "POST",
-      body: { text: text, dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked) }
+      body: body
     });
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
     showToast(t("roomToastPosted"), "success");
-    await loadRoomDetail(roomId);
+    await reloadActiveRoom();
     loadOrch({ force: true });
     return true;
   }
@@ -3454,7 +3571,7 @@
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     state.pendingConfirmKey = null;
     if (state.activeRoomDetail && state.activeRoomDetail.room && String(state.activeRoomDetail.room.id) === String(roomId)) {
-      state.activeRoomDetail = null;
+      leaveRoom();
       state.selectedSessionId = null;
     }
     showToast(t("roomToastRemoved"), "success");
@@ -3801,6 +3918,7 @@
     dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiExecutor"), exLabel, "", ex.enabled && !ex.dry_run ? "is-ok" : "", true));
 
     // Filter Tabs
+    const restoreTabFocus = captureActionFocus(dom.sessionsFilterBar);
     clearNode(dom.sessionsFilterBar);
     for (let i = 0; i < SESSION_FILTERS.length; i += 1) {
       const f = SESSION_FILTERS[i];
@@ -3815,28 +3933,28 @@
       btn.type = "button";
       btn.setAttribute("role", "tab");
       btn.setAttribute("aria-selected", state.sessionFilter === f ? "true" : "false");
+      btn.setAttribute("data-action", "session-filter:" + f);
       btn.appendChild(el("span", "", lbl));
       btn.appendChild(el("span", "filter-tab-count", (f === "archived" && !state.archivedSessionsLoaded) ? "…" : String(count)));
       btn.addEventListener("click", (function (fk) {
         return function () {
           state.sessionFilter = fk;
-          if (fk === "archived") loadArchivedSessions();
-          else renderSessionsView();
+          renderSessionsView();
+          if (fk === "archived") loadArchivedSessions({ force: true });
         };
       })(f));
       dom.sessionsFilterBar.appendChild(btn);
     }
+    restoreTabFocus();
 
-    // Sessions Grid (skip replacing focused card to preserve active typing)
+    // Sessions Grid (skip replacing a held card to preserve active typing)
     const filtered = state.sessionFilter === "archived"
       ? (state.archivedSessionsLoaded ? state.archivedSessions : state.sessions.filter(function (s) { return s.status === "archived"; }))
       : state.sessions.filter(function (s) {
         if (state.sessionFilter === "all") return s.status !== "archived";
         return s.kind === state.sessionFilter && s.status !== "archived";
       });
-    const activeEl = document.activeElement;
-    const focusedCard = activeEl ? activeEl.closest(".session-card[data-session-card]") : null;
-    const focusedId = focusedCard ? focusedCard.getAttribute("data-session-card") : null;
+    const restoreFocus = captureActionFocus(dom.sessionsGrid);
 
     if (filtered.length === 0) {
       clearNode(dom.sessionsGrid);
@@ -3865,7 +3983,7 @@
         const sid = String(s.id);
         desiredIds.add(sid);
         const existing = existingById[sid] || null;
-        if (existing && focusedId === sid) continue;
+        if (existing && isCardHeld(existing)) { state.dirty.sessions = true; continue; }
         const card = buildSessionCard(s);
         if (existing) dom.sessionsGrid.replaceChild(card, existing);
         else dom.sessionsGrid.appendChild(card);
@@ -3875,6 +3993,7 @@
           dom.sessionsGrid.removeChild(existingById[sid]);
         }
       });
+      restoreFocus();
     }
 
     renderFleetBots();
@@ -3967,16 +4086,20 @@
     });
     const dispBtn = el("button", "btn btn-primary btn-xs", t("sessionDispatchBtn"));
     dispBtn.type = "button";
+    dispBtn.setAttribute("data-action", "session-dispatch:" + sid);
     const submitDispatch = async function () {
       if (dispBtn.disabled) return;
       const prompt = dispInp.value.trim();
       if (!prompt) { showToast(t("toastEmptyPrompt"), "warn"); return; }
       dispBtn.disabled = true;
+      card.setAttribute("data-busy", "1");
       let ok = false;
       try {
         ok = await dispatchSession(s.id, prompt, "send");
       } finally {
         dispBtn.disabled = false;
+        card.removeAttribute("data-busy");
+        scheduleRender({ sessions: true });
       }
       if (ok) {
         dispInp.value = "";
@@ -3999,6 +4122,7 @@
     if (s.kind === "discord" || s.kind === "slack") {
       const pollBtn = el("button", "btn btn-ghost btn-xs", t("sessionPollOnceBtn"));
       pollBtn.type = "button";
+      pollBtn.setAttribute("data-action", "session-poll:" + sid);
       pollBtn.addEventListener("click", function () { dispatchSession(s.id, "", "poll_once"); });
       dispRow.appendChild(pollBtn);
     }
@@ -4009,11 +4133,13 @@
     const leftActs = el("div", "session-actions-group");
     const openBtn = el("button", "btn btn-accent btn-xs", t("sessionOpen"));
     openBtn.type = "button";
+    openBtn.setAttribute("data-action", "session-open:" + sid);
     openBtn.addEventListener("click", function () { openSessionInChat(s.id); });
     leftActs.appendChild(openBtn);
 
     const saveBtn = el("button", "btn btn-ghost btn-xs", t("sessionSave"));
     saveBtn.type = "button";
+    saveBtn.setAttribute("data-action", "session-save:" + sid);
     saveBtn.addEventListener("click", function () {
       const patch = { mode: modeInp.value.trim() || null, thinking: thinkSel.value || null };
       if (s.kind !== "room" && botSel.value) patch.bot_slug = botSel.value;
@@ -4026,17 +4152,20 @@
     if (s.status === "archived") {
       const resBtn = el("button", "btn btn-ghost btn-xs", t("sessionRestore"));
       resBtn.type = "button";
+      resBtn.setAttribute("data-action", "session-restore:" + sid);
       resBtn.addEventListener("click", function () { updateSession(s.id, { status: "active" }); });
       rightActs.appendChild(resBtn);
     } else {
       const pBtn = el("button", "btn btn-ghost btn-xs", s.status === "paused" ? t("sessionResume") : t("sessionPause"));
       pBtn.type = "button";
+      pBtn.setAttribute("data-action", "session-pause:" + sid);
       pBtn.addEventListener("click", function () {
         updateSession(s.id, { status: s.status === "paused" ? "active" : "paused" });
       });
       rightActs.appendChild(pBtn);
       const archBtn = el("button", "btn btn-ghost btn-xs", t("sessionArchive"));
       archBtn.type = "button";
+      archBtn.setAttribute("data-action", "session-archive:" + sid);
       archBtn.addEventListener("click", function () { updateSession(s.id, { status: "archived" }); });
       rightActs.appendChild(archBtn);
     }
@@ -4044,6 +4173,7 @@
     const isConfirmDel = state.pendingConfirmKey === delKey;
     const delBtn = el("button", "btn btn-danger btn-xs", isConfirmDel ? t("sessionConfirmDelete") : t("sessionDelete"));
     delBtn.type = "button";
+    delBtn.setAttribute("data-action", "session-delete:" + sid);
     delBtn.addEventListener("click", function () {
       if (isConfirmDel) deleteSession(s.id);
       else { state.pendingConfirmKey = delKey; renderSessionsView(); }
@@ -4055,6 +4185,8 @@
   }
 
   function renderFleetBots() {
+    if (isCardHeld(dom.fleetBotsGrid)) { state.dirty.sessions = true; return; }
+    const restoreFocus = captureActionFocus(dom.fleetBotsGrid);
     clearNode(dom.fleetBotsGrid);
     if (state.bots.length === 0) {
       dom.fleetBotsGrid.appendChild(el("div", "empty-state", t("fleetBotsEmpty")));
@@ -4085,6 +4217,7 @@
       const acts = el("div", "session-actions-group");
       const pBtn = el("button", "btn btn-ghost btn-xs", b.paused ? t("botResume") : t("botPause"));
       pBtn.type = "button";
+      pBtn.setAttribute("data-action", "bot-pause:" + b.slug);
       pBtn.addEventListener("click", (function (slug, isPaused) {
         return function () { toggleBotPause(slug, !isPaused); };
       })(b.slug, Boolean(b.paused)));
@@ -4094,6 +4227,7 @@
       const confirming = state.pendingConfirmKey === rmKey;
       const rmBtn = el("button", "btn btn-danger btn-xs", confirming ? t("botConfirmRemove") : t("botRemove"));
       rmBtn.type = "button";
+      rmBtn.setAttribute("data-action", "bot-remove:" + b.slug);
       rmBtn.addEventListener("click", (function (slug, k, isConf) {
         return function () {
           if (isConf) removeBot(slug);
@@ -4104,9 +4238,12 @@
       card.appendChild(acts);
       dom.fleetBotsGrid.appendChild(card);
     }
+    restoreFocus();
   }
 
   function renderFleetRooms() {
+    if (isCardHeld(dom.fleetRoomsGrid)) { state.dirty.sessions = true; return; }
+    const restoreFocus = captureActionFocus(dom.fleetRoomsGrid);
     clearNode(dom.fleetRoomsGrid);
     if (state.rooms.length === 0) {
       dom.fleetRoomsGrid.appendChild(el("div", "empty-state", t("roomsEmpty")));
@@ -4138,6 +4275,7 @@
       const acts = el("div", "session-actions-group");
       const openBtn = el("button", "btn btn-accent btn-xs", t("roomOpen"));
       openBtn.type = "button";
+      openBtn.setAttribute("data-action", "room-open:" + rm.id);
       openBtn.addEventListener("click", (function (room) {
         return function () {
           const matching = state.sessions.find(function (s) { return s.kind === "room" && String(s.room_id) === String(room.id); });
@@ -4154,6 +4292,7 @@
 
       const stopBtn = el("button", "btn btn-confirm btn-xs", t("roomStop"));
       stopBtn.type = "button";
+      stopBtn.setAttribute("data-action", "room-stop:" + rm.id);
       stopBtn.addEventListener("click", (function (rid) {
         return function () { stopRoom(rid); };
       })(rm.id));
@@ -4163,6 +4302,7 @@
       const confirming = state.pendingConfirmKey === rmKey;
       const rmBtn = el("button", "btn btn-danger btn-xs", confirming ? t("roomConfirmRemove") : t("roomRemove"));
       rmBtn.type = "button";
+      rmBtn.setAttribute("data-action", "room-remove:" + rm.id);
       rmBtn.addEventListener("click", (function (rid, k, isConf) {
         return function () {
           if (isConf) removeRoom(rid);
@@ -4173,6 +4313,7 @@
       card.appendChild(acts);
       dom.fleetRoomsGrid.appendChild(card);
     }
+    restoreFocus();
   }
 
   /* Discord & Slack Channels View */
@@ -4208,10 +4349,8 @@
     grid.appendChild(makeIngressItem("discord", state.ingressPaths.discord, t("ingressDiscordSig")));
     dom.ingressBanner.appendChild(grid);
 
-    // Channel Cards Grid (preserve focused card during SSE)
-    const activeEl = document.activeElement;
-    const focusedCard = activeEl ? activeEl.closest(".channel-card[data-channel-card]") : null;
-    const focusedName = focusedCard ? focusedCard.getAttribute("data-channel-card") : null;
+    // Channel Cards Grid (skip replacing a held card during SSE)
+    const restoreFocus = captureActionFocus(dom.channelsGrid);
 
     if (state.channels.length === 0) {
       clearNode(dom.channelsGrid);
@@ -4236,7 +4375,7 @@
       const ch = state.channels[i];
       desired.add(ch.name);
       const existing = existingByName[ch.name] || null;
-      if (existing && focusedName === ch.name) continue;
+      if (existing && isCardHeld(existing)) { state.dirty.channels = true; continue; }
       const card = buildChannelCard(ch);
       if (existing) dom.channelsGrid.replaceChild(card, existing);
       else dom.channelsGrid.appendChild(card);
@@ -4246,6 +4385,7 @@
         dom.channelsGrid.removeChild(existingByName[nm]);
       }
     });
+    restoreFocus();
   }
 
   function makeEnvPill(label, envName, isSet) {
@@ -4332,6 +4472,7 @@
     if (isRunning) {
       const stopBtn = el("button", "btn btn-danger btn-xs", t("pollStop"));
       stopBtn.type = "button";
+      stopBtn.setAttribute("data-action", "channel-listen:" + ch.name);
       stopBtn.addEventListener("click", function () {
         channelAction(ch.name, "/listen/stop", {}, t("channelToastPollStop") + ch.name);
       });
@@ -4339,6 +4480,7 @@
     } else {
       const startBtn = el("button", "btn btn-primary btn-xs", t("pollStart"));
       startBtn.type = "button";
+      startBtn.setAttribute("data-action", "channel-listen:" + ch.name);
       startBtn.addEventListener("click", function () {
         const secs = Math.max(5, Number(intInp.value || 15));
         channelAction(ch.name, "/listen/start", { interval_secs: secs, dry_run: dryCb.checked }, t("channelToastPollStart") + ch.name);
@@ -4375,16 +4517,20 @@
     });
     const sendBtn = el("button", "btn btn-ghost btn-xs", t("channelSendBtn"));
     sendBtn.type = "button";
+    sendBtn.setAttribute("data-action", "channel-send:" + ch.name);
     const submitSend = async function () {
       if (sendBtn.disabled) return;
       const txt = sendInp.value.trim();
       if (!txt) { showToast(t("toastEmptyPrompt"), "warn"); return; }
       sendBtn.disabled = true;
+      card.setAttribute("data-busy", "1");
       let ok = false;
       try {
         ok = await channelAction(ch.name, "/send", { text: txt, dry_run: state.executor.dry_run ? true : false }, t("channelToastSent"));
       } finally {
         sendBtn.disabled = false;
+        card.removeAttribute("data-busy");
+        scheduleRender({ channels: true });
       }
       if (ok) {
         sendInp.value = "";
@@ -4408,6 +4554,7 @@
     const leftActs = el("div", "session-actions-group");
     const testBtn = el("button", "btn btn-ghost btn-xs", t("channelTest"));
     testBtn.type = "button";
+    testBtn.setAttribute("data-action", "channel-test:" + ch.name);
     testBtn.addEventListener("click", function () {
       channelAction(ch.name, "/test", { dry_run: state.executor.dry_run ? true : false }, t("channelToastTested") + ch.name);
     });
@@ -4415,11 +4562,13 @@
 
     const editBtn = el("button", "btn btn-ghost btn-xs", t("channelEdit"));
     editBtn.type = "button";
+    editBtn.setAttribute("data-action", "channel-edit:" + ch.name);
     editBtn.addEventListener("click", function () { openChannelCreateForm(ch); });
     leftActs.appendChild(editBtn);
 
     const cursorBtn = el("button", "btn btn-ghost btn-xs", t("channelResetCursor"));
     cursorBtn.type = "button";
+    cursorBtn.setAttribute("data-action", "channel-cursor:" + ch.name);
     cursorBtn.addEventListener("click", function () {
       channelAction(ch.name, "/reset-cursor", {}, t("channelToastCursorReset") + ch.name);
     });
@@ -4427,6 +4576,7 @@
 
     const mkSessBtn = el("button", "btn btn-accent btn-xs", t("channelCreateSession"));
     mkSessBtn.type = "button";
+    mkSessBtn.setAttribute("data-action", "channel-session:" + ch.name);
     mkSessBtn.addEventListener("click", async function () {
       const res = await apiFetch("/api/ui/sessions", {
         method: "POST",
@@ -4450,6 +4600,7 @@
     const expanded = state.expandedChannelAudit.has(ch.name);
     const auditBtn = el("button", "btn btn-ghost btn-xs", t("channelAuditToggle"));
     auditBtn.type = "button";
+    auditBtn.setAttribute("data-action", "channel-audit:" + ch.name);
     auditBtn.addEventListener("click", function () {
       if (expanded) state.expandedChannelAudit.delete(ch.name);
       else state.expandedChannelAudit.add(ch.name);
@@ -4461,6 +4612,7 @@
     const confirming = state.pendingConfirmKey === rmKey;
     const rmBtn = el("button", "btn btn-danger btn-xs", confirming ? t("channelConfirmRemove") : t("channelRemove"));
     rmBtn.type = "button";
+    rmBtn.setAttribute("data-action", "channel-remove:" + ch.name);
     rmBtn.addEventListener("click", function () {
       if (confirming) {
         state.pendingConfirmKey = null;
@@ -4525,8 +4677,9 @@
 
     if (document.activeElement === dom.chatSessionSelect) return;
     const activeList = state.sessions.filter(function (s) { return s.status !== "archived"; });
+    if (activeSess && activeList.indexOf(activeSess) < 0) activeList.unshift(activeSess);
     const sig = state.lang + "|" + safeStr(state.selectedSessionId) + "|" + activeList.map(function (s) {
-      return safeStr(s.id) + "\x1e" + safeStr(s.kind) + "\x1e" + safeStr(s.title);
+      return safeStr(s.id) + "\x1e" + safeStr(s.kind) + "\x1e" + safeStr(s.status) + "\x1e" + safeStr(s.title);
     }).join("\x1f");
     if (state.sessionsBarSig === sig && dom.chatSessionSelect.options.length > 0) return;
 
@@ -4536,7 +4689,8 @@
     dom.chatSessionSelect.appendChild(noneOpt);
     for (let i = 0; i < activeList.length; i += 1) {
       const s = activeList[i];
-      const opt = el("option", "", "[" + kindLabel(s.kind) + "] " + safeStr(s.title));
+      const tag = s.status === "archived" ? t("filterArchived") : kindLabel(s.kind);
+      const opt = el("option", "", "[" + tag + "] " + safeStr(s.title));
       opt.value = String(s.id);
       if (String(state.selectedSessionId) === String(s.id)) opt.selected = true;
       dom.chatSessionSelect.appendChild(opt);
@@ -4552,8 +4706,23 @@
     return list;
   }
 
+  function syncConfirmCards(container, tasks, compactMode) {
+    reconcileChildren(container, tasks, function (task) {
+      return "confirm:" + task.id;
+    }, function (task) {
+      return JSON.stringify([
+        state.lang, compactMode, task.bot_slug, task.dry_run, task.confirm_question, task.confirm_options,
+        task.title || task.prompt, state.pendingConfirm.has(task.id), state.pendingCancel.has(task.id)
+      ]);
+    }, function (task) {
+      return buildConfirmCard(task, compactMode);
+    });
+  }
+
   function buildConfirmCard(task, compactMode) {
     const card = el("div", "confirm-card");
+    card.setAttribute("tabindex", "-1");
+    card.setAttribute("data-action", "confirm-card:" + task.id);
     const head = el("div", "confirm-card-head");
     const idLine = el("div", "confirm-card-idline");
     idLine.appendChild(el("span", "task-id", "#" + task.id));
@@ -4565,6 +4734,7 @@
     const headActions = el("div", "msg-actions");
     const inspectBtn = el("button", "btn btn-ghost btn-xs", t("viewDetail"));
     inspectBtn.type = "button";
+    inspectBtn.setAttribute("data-action", "confirm-detail:" + task.id);
     inspectBtn.setAttribute("data-inspect-task", String(task.id));
     inspectBtn.setAttribute("data-inspect-source", compactMode ? "chat-confirm" : "tasks-confirm");
     inspectBtn.addEventListener("click", function () { openInspector(task.id, inspectBtn); });
@@ -4573,6 +4743,7 @@
     const isCancelling = state.pendingCancel.has(task.id);
     const cancelBtn = el("button", "btn btn-danger btn-xs", isCancelling ? t("cancelling") : t("cancel"));
     cancelBtn.type = "button";
+    cancelBtn.setAttribute("data-action", "confirm-cancel:" + task.id);
     cancelBtn.disabled = isCancelling;
     cancelBtn.addEventListener("click", function () { cancelTask(task.id); });
     headActions.appendChild(cancelBtn);
@@ -4595,6 +4766,7 @@
       const choiceClass = "confirm-choice-btn " + (idx === 0 ? "is-primary-choice" : ((isCancelOpt || (options.length >= 3 && idx === options.length - 1)) ? "is-danger-choice" : "is-neutral-choice"));
       const btn = el("button", choiceClass);
       btn.type = "button";
+      btn.setAttribute("data-action", "confirm-choice:" + task.id + ":" + idx);
       btn.disabled = busy;
       btn.appendChild(el("span", "choice-idx", "[" + (idx + 1) + "]"));
       btn.appendChild(document.createTextNode(busy ? t("confirming") : label));
@@ -4657,6 +4829,7 @@
 
     dom.chatConfirmBanner.hidden = true;
     dom.roomStatusBar.hidden = false;
+    const restoreBarFocus = captureActionFocus(dom.roomStatusBar);
     clearNode(dom.roomStatusBar);
 
     const top = el("div", "room-status-top");
@@ -4670,6 +4843,7 @@
 
     const stopBtn = el("button", "btn btn-danger btn-xs", t("roomStop"));
     stopBtn.type = "button";
+    stopBtn.setAttribute("data-action", "thread-room-stop");
     stopBtn.addEventListener("click", function () { if (room.id) stopRoom(room.id); });
     top.appendChild(stopBtn);
     dom.roomStatusBar.appendChild(top);
@@ -4695,7 +4869,10 @@
       dom.roomStatusBar.appendChild(hRow);
     }
 
+    restoreBarFocus();
+
     // Mention chips
+    const restoreChipFocus = captureActionFocus(dom.roomMentionChips);
     clearNode(dom.roomMentionChips);
     dom.roomMentionChips.hidden = members.length === 0;
     if (members.length > 0) {
@@ -4703,6 +4880,7 @@
       for (let i = 0; i < members.length; i += 1) {
         const chip = el("button", "mention-chip", "@" + members[i]);
         chip.type = "button";
+        chip.setAttribute("data-action", "room-mention:" + members[i]);
         chip.addEventListener("click", (function (slug) {
           return function () {
             const cur = dom.promptInput.value;
@@ -4714,18 +4892,18 @@
         dom.roomMentionChips.appendChild(chip);
       }
     }
+    restoreChipFocus();
 
     // Thread messages
     clearNode(dom.threadHeaderMeta);
     dom.threadHeaderMeta.appendChild(el("span", "", safeStr(room.name || "Room") + " · " + members.map(function (m) { return "@" + m; }).join(", ")));
     dom.threadHeaderMeta.appendChild(el("span", "task-time", messages.length + " " + t("roomMessagesLabel")));
 
-    clearNode(dom.threadList);
     if (messages.length === 0) {
+      clearNode(dom.threadList);
       dom.threadList.appendChild(el("div", "empty-state", t("roomEmpty")));
     } else {
-      for (let i = 0; i < messages.length; i += 1) {
-        const m = messages[i];
+      const buildRoomMessage = function (m) {
         const sender = safeStr(m.sender || m.sender_bot || m.author || m.role || "owner");
         const isUser = sender === "user" || sender === "owner" || sender === "human" || m.role === "user";
         const bodyTxt = safeStr(m.text || m.body || m.content || "");
@@ -4745,11 +4923,15 @@
           const wrap = el("div", "msg-row-with-avatar");
           wrap.appendChild(el("span", "bot-avatar is-sm bot-av-" + botColorIndex(sender), botMonogram(sender)));
           wrap.appendChild(row);
-          dom.threadList.appendChild(wrap);
-        } else {
-          dom.threadList.appendChild(row);
+          return wrap;
         }
-      }
+        return row;
+      };
+      reconcileChildren(dom.threadList, messages, function (m) {
+        return "room:" + safeStr(room.id) + ":" + safeStr(m.sequence !== undefined ? m.sequence : m.seq);
+      }, function (m) {
+        return state.lang + "|" + formatTimestamp(m.created_at, true) + "|" + JSON.stringify(m);
+      }, buildRoomMessage);
     }
 
     if (forceScrollBottom || wasNearBottom) {
@@ -4789,21 +4971,25 @@
       return task.state === "needs_confirm" && bot && task.bot_slug !== bot.slug;
     });
     const bannerTasks = pendingForBot.length > 0 ? pendingForBot : pendingOther;
-    clearNode(dom.chatConfirmBanner);
     if (bannerTasks.length === 0) {
+      clearNode(dom.chatConfirmBanner);
       dom.chatConfirmBanner.hidden = true;
     } else {
       dom.chatConfirmBanner.hidden = false;
-      const inner = el("div", "inline-confirm-inner");
-      const maxCards = window.innerWidth <= 768 ? 1 : 2;
-      for (let i = 0; i < Math.min(bannerTasks.length, maxCards); i += 1) {
-        inner.appendChild(buildConfirmCard(bannerTasks[i], true));
+      const restoreFocus = captureActionFocus(dom.chatConfirmBanner);
+      let inner = dom.chatConfirmBanner.firstElementChild;
+      if (!inner) {
+        inner = el("div", "inline-confirm-inner");
+        dom.chatConfirmBanner.appendChild(inner);
       }
+      const maxCards = window.innerWidth <= 768 ? 1 : 2;
+      syncConfirmCards(inner, bannerTasks.slice(0, maxCards), true);
       if (bannerTasks.length > maxCards) {
         const moreBar = el("div", "inline-confirm-more-bar");
         const remaining = bannerTasks.length - maxCards;
         const moreBtn = el("button", "btn btn-confirm btn-xs", t("inlineConfirmMorePrefix") + remaining + t("inlineConfirmMoreSuffix"));
         moreBtn.type = "button";
+        moreBtn.setAttribute("data-action", "confirm-more");
         moreBtn.addEventListener("click", function () {
           state.filter = "needs_confirm";
           setActiveView("tasks");
@@ -4812,12 +4998,12 @@
         moreBar.appendChild(moreBtn);
         inner.appendChild(moreBar);
       }
-      dom.chatConfirmBanner.appendChild(inner);
+      restoreFocus();
     }
 
     clearNode(dom.threadHeaderMeta);
-    clearNode(dom.threadList);
     if (!bot) {
+      clearNode(dom.threadList);
       dom.threadList.appendChild(el("div", "empty-state", t("toastNoBot")));
       renderComposerParentBar();
       return;
@@ -4844,13 +5030,13 @@
     dom.threadHeaderMeta.appendChild(el("span", "task-time", rightParts.join(" · ")));
 
     if (turns.length === 0) {
+      clearNode(dom.threadList);
       dom.threadList.appendChild(el("div", "empty-state", t("threadEmpty")));
       renderComposerParentBar();
       return;
     }
 
-    for (let i = 0; i < turns.length; i += 1) {
-      const task = turns[i];
+    const buildTurn = function (task) {
       const turn = el("div", "thread-turn");
 
       const userRow = el("div", "msg-row is-user");
@@ -4905,6 +5091,7 @@
       const actions = el("div", "msg-actions");
       const replyBtn = el("button", "btn btn-ghost btn-xs", t("replyTurn"));
       replyBtn.type = "button";
+      replyBtn.setAttribute("data-action", "turn-reply:" + task.id);
       replyBtn.addEventListener("click", (function (taskId) {
         return function () {
           state.replyParentId = taskId;
@@ -4918,6 +5105,7 @@
 
       const inspectBtn = el("button", "btn btn-ghost btn-xs", t("viewDetail"));
       inspectBtn.type = "button";
+      inspectBtn.setAttribute("data-action", "turn-detail:" + task.id);
       inspectBtn.setAttribute("data-inspect-task", String(task.id));
       inspectBtn.setAttribute("data-inspect-source", "chat");
       inspectBtn.addEventListener("click", (function (taskId, btnEl) {
@@ -4929,8 +5117,18 @@
       botBubble.appendChild(footer);
       botRow.appendChild(botBubble);
       turn.appendChild(botRow);
-      dom.threadList.appendChild(turn);
-    }
+      return turn;
+    };
+    reconcileChildren(dom.threadList, turns, function (task) {
+      return "turn:" + task.id;
+    }, function (task) {
+      return JSON.stringify([
+        state.lang, task.id === state.selectedTaskId, task.state, task.stage, task.bot_slug, task.dry_run,
+        task.parent_task_id, formatTimestamp(task.created_at, true), task.prompt || task.title,
+        task.result_text, task.error_text, task.confirm_question, routeBadgeText(task),
+        thinkingBadgeText(task), task.fallback_count, task.latency_ms
+      ]);
+    }, buildTurn);
 
     renderComposerParentBar();
     if (forceScrollBottom || wasNearBottom) {
@@ -4955,6 +5153,7 @@
       ["cancelled", t("filterCancelled"), c.cancelled, ""],
       ["bot", t("filterBot"), botCount, ""]
     ];
+    const restoreFocus = captureActionFocus(dom.tasksKpiBar);
     clearNode(dom.tasksKpiBar);
     for (let i = 0; i < specs.length; i += 1) {
       const sp = specs[i];
@@ -4964,6 +5163,7 @@
       btn.type = "button";
       btn.setAttribute("role", "tab");
       btn.setAttribute("aria-selected", active ? "true" : "false");
+      btn.setAttribute("data-action", "task-filter:" + sp[0]);
       btn.appendChild(el("span", "kpi-filter-label", sp[1]));
       btn.appendChild(el("span", "kpi-filter-val", String(sp[2])));
       btn.addEventListener("click", (function (filterKey) {
@@ -4971,6 +5171,7 @@
       })(sp[0]));
       dom.tasksKpiBar.appendChild(btn);
     }
+    restoreFocus();
   }
 
   function matchesFilter(task) {
@@ -5003,6 +5204,7 @@
   function renderTaskRowsOnly(allSorted) {
     const sorted = Array.isArray(allSorted) ? allSorted : getSortedTasks();
     const filtered = sorted.filter(function (task) { return matchesFilter(task) && matchesSearch(task); });
+    const restoreFocus = captureActionFocus(dom.taskList);
     clearNode(dom.taskList);
     if (filtered.length === 0) {
       dom.taskList.appendChild(el("div", "empty-state", t("emptyTasks")));
@@ -5046,6 +5248,7 @@
       const side = el("div", "task-row-side");
       const inspectBtn = el("button", "btn btn-ghost btn-sm", t("viewDetail"));
       inspectBtn.type = "button";
+      inspectBtn.setAttribute("data-action", "task-detail:" + task.id);
       inspectBtn.setAttribute("data-inspect-task", String(task.id));
       inspectBtn.setAttribute("data-inspect-source", "tasks");
       inspectBtn.addEventListener("click", (function (taskId, btnEl) {
@@ -5057,6 +5260,7 @@
         const isCancelling = state.pendingCancel.has(task.id);
         const cancelBtn = el("button", "btn btn-danger btn-sm", isCancelling ? t("cancelling") : t("cancel"));
         cancelBtn.type = "button";
+        cancelBtn.setAttribute("data-action", "task-cancel:" + task.id);
         cancelBtn.disabled = isCancelling;
         cancelBtn.addEventListener("click", (function (taskId) {
           return function () { cancelTask(taskId); };
@@ -5066,22 +5270,16 @@
       row.appendChild(side);
       dom.taskList.appendChild(row);
     }
+    restoreFocus();
   }
 
   function renderTaskList() {
     renderTasksKpiBar();
     const allSorted = getSortedTasks();
     const pending = allSorted.filter(function (task) { return task.state === "needs_confirm"; });
-    clearNode(dom.tasksConfirmList);
-    if (pending.length === 0) {
-      dom.tasksConfirmSection.hidden = true;
-    } else {
-      dom.tasksConfirmSection.hidden = false;
-      dom.confirmSectionCount.textContent = String(pending.length);
-      for (let i = 0; i < pending.length; i += 1) {
-        dom.tasksConfirmList.appendChild(buildConfirmCard(pending[i], false));
-      }
-    }
+    dom.tasksConfirmSection.hidden = pending.length === 0;
+    if (pending.length > 0) dom.confirmSectionCount.textContent = String(pending.length);
+    syncConfirmCards(dom.tasksConfirmList, pending, false);
     renderTaskRowsOnly(allSorted);
   }
 
@@ -5138,6 +5336,7 @@
     dom.inspectorHeaderId.textContent = "#" + task.id + " · @" + safeStr(task.bot_slug);
     dom.detailEmpty.hidden = true;
     dom.detailContent.hidden = false;
+    const restoreFocus = captureActionFocus(dom.detailContent);
     clearNode(dom.detailContent);
 
     const head = el("div", "detail-head");
@@ -5158,6 +5357,7 @@
       const pending = state.pendingCancel.has(task.id);
       const cancelBtn = el("button", "btn btn-danger btn-sm", pending ? t("cancelling") : t("cancel"));
       cancelBtn.type = "button";
+      cancelBtn.setAttribute("data-action", "detail-cancel:" + task.id);
       cancelBtn.disabled = pending;
       cancelBtn.addEventListener("click", function () { cancelTask(task.id); });
       head.appendChild(cancelBtn);
@@ -5206,6 +5406,7 @@
           const isCancelOpt = task.confirm_options.length >= 2 && i === task.confirm_options.length - 1 && /cancel|취소/i.test(label);
           const btn = el("button", "confirm-choice-btn " + (i === 0 ? "is-primary-choice" : (isCancelOpt ? "is-danger-choice" : "is-neutral-choice")));
           btn.type = "button";
+          btn.setAttribute("data-action", "detail-choice:" + task.id + ":" + i);
           btn.disabled = busy;
           btn.appendChild(el("span", "choice-idx", "[" + (i + 1) + "]"));
           btn.appendChild(document.createTextNode(busy ? t("confirming") : label));
@@ -5270,6 +5471,7 @@
     dom.detailContent.appendChild(evtSec);
     state.lastRenderedDetailTaskId = id;
     if (dom.inspectorScroll) dom.inspectorScroll.scrollTop = preserveScroll ? savedScrollTop : 0;
+    restoreFocus();
   }
 
   /* Self-Evolving Views */
@@ -5839,20 +6041,34 @@
       dom.promptInput.setAttribute("placeholder", t("composerPlaceholder"));
       dom.sendBtn.textContent = state.composerBusy ? t("sending") : t("send");
     }
+    const readOnly = Boolean(sess && sess.status === "archived");
+    if (readOnly) dom.promptInput.setAttribute("placeholder", t("sessionArchivedReadOnly"));
+    dom.promptInput.readOnly = readOnly;
+    dom.sendBtn.disabled = readOnly || state.composerBusy;
     dom.composerForm.classList.toggle("is-options-open", !isRoom && state.composerOptionsOpen);
     dom.composerOptionsToggle.setAttribute("aria-expanded", state.composerOptionsOpen ? "true" : "false");
     dom.composerOptionsToggle.textContent = state.composerOptionsOpen ? t("chatOptionsHide") : t("chatOptionsToggle");
     renderCodingPlanCard();
   }
 
+  // The server sends redacted paths, so a default is shown in the input but never posted back.
+  function defaultCodingWorkspace(bot) {
+    const sess = getComposerSession();
+    return safeStr((sess && sess.workspace) || bot.coding_workspace || bot.workspace || "").trim();
+  }
+
   function syncCodingWorkspaceDefault() {
     const bot = getSelectedBotObj();
     if (!bot) return;
-    const defaultWs = safeStr(bot.coding_workspace || bot.workspace || "").trim();
+    const defaultWs = defaultCodingWorkspace(bot);
+    const sess = getComposerSession();
+    const owner = bot.slug + "|" + (sess ? sess.id : "");
     const curVal = dom.codingWorkspaceInput.value.trim();
     const prevDefault = safeStr(dom.codingWorkspaceInput.dataset.defaultWs || "").trim();
-    if (!curVal || curVal === prevDefault) dom.codingWorkspaceInput.value = defaultWs;
+    const ownerChanged = dom.codingWorkspaceInput.dataset.owner !== owner;
+    if (!curVal || curVal === prevDefault || ownerChanged) dom.codingWorkspaceInput.value = defaultWs;
     dom.codingWorkspaceInput.dataset.defaultWs = defaultWs;
+    dom.codingWorkspaceInput.dataset.owner = owner;
   }
 
   function renderCodingPlanCard() {
@@ -6933,7 +7149,6 @@
     const bot = getSelectedBotObj();
     if (!bot) return Promise.resolve(false);
     const targetSlug = bot.slug;
-    state.pendingConfigCount += 1;
     const run = async function () {
       const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(targetSlug) + "/config", { method: "POST", body: patch });
       if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
@@ -6962,6 +7177,23 @@
       showToast(t("toastConfigUpdated"), "success");
       return true;
     };
+    return queueConfigUpdate(run);
+  }
+
+  // Mode and thinking picked in the composer belong to the open session, or to the bot without one.
+  function updateComposerConfig(patch) {
+    const sess = getComposerSession();
+    if (!sess) return updateBotConfig(patch);
+    return queueConfigUpdate(async function () {
+      const ok = await updateSession(sess.id, patch);
+      if (!ok) syncSelectors();
+      return ok;
+    });
+  }
+
+  // Run config writes one at a time; submitPrompt waits for the queue to drain.
+  function queueConfigUpdate(run) {
+    state.pendingConfigCount += 1;
     const next = state.pendingConfigPromise.then(run, run);
     state.pendingConfigPromise = next.then(
       function () { state.pendingConfigCount = Math.max(0, state.pendingConfigCount - 1); },
@@ -6996,6 +7228,7 @@
     if (!prompt) { showToast(t("toastEmptyPrompt"), "warn"); return; }
 
     const activeSess = getActiveSession();
+    if (activeSess && activeSess.status === "archived") { showToast(t("sessionArchivedReadOnly"), "warn"); return; }
     const isRoom = Boolean((activeSess && activeSess.kind === "room") || (!activeSess && state.activeRoomDetail));
     if (isRoom) {
       const targetRoomId = (activeSess && activeSess.room_id) || (state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.id);
@@ -7027,7 +7260,7 @@
 
       if (isCoding) {
         const ws = dom.codingWorkspaceInput.value.trim();
-        const defaultWs = safeStr(bot.coding_workspace || bot.workspace || "").trim();
+        const defaultWs = defaultCodingWorkspace(bot);
         if (!ws && !defaultWs) {
           showToast(t("codingWorkspaceRequired"), "warn");
           dom.codingWorkspaceInput.focus();
@@ -7043,7 +7276,7 @@
         const parentId = resolveComposerParentId();
         if (parentId !== null) codePayload.parent_task_id = parentId;
         if (dom.thinkingSelect.value) codePayload.thinking = dom.thinkingSelect.value;
-        const modeVal = state.customPinnedOpen ? safeStr(bot.execution_mode) : dom.modeSelect.value;
+        const modeVal = (state.customPinnedOpen ? composerMode() : dom.modeSelect.value) || safeStr(bot.execution_mode);
         if (modeVal && modeVal.indexOf("agent:") === 0) {
           const rest = modeVal.slice(6);
           const slashIdx = rest.indexOf("/");
@@ -7061,7 +7294,7 @@
         const parentId = resolveComposerParentId();
         if (parentId !== null) payload.parent_task_id = parentId;
         if (dom.thinkingSelect.value) payload.thinking = dom.thinkingSelect.value;
-        const modeVal = state.customPinnedOpen ? safeStr(bot.execution_mode) : dom.modeSelect.value;
+        const modeVal = (state.customPinnedOpen ? composerMode() : dom.modeSelect.value) || safeStr(bot.execution_mode);
         if (modeVal && modeVal !== CUSTOM_PINNED_VALUE && modeVal !== "auto" && modeVal !== "router:default") {
           payload.mode = modeVal;
         }
@@ -7106,8 +7339,7 @@
 
   function openCustomPinned() {
     state.customPinnedOpen = true;
-    const bot = getSelectedBotObj();
-    const cur = bot ? safeStr(bot.execution_mode) : "";
+    const cur = composerMode();
     dom.customPinnedInput.value = cur.indexOf("pinned:") === 0 ? cur.slice(7) : "";
     dom.customPinnedWrap.hidden = false;
     dom.customPinnedInput.focus();
@@ -7116,8 +7348,7 @@
   function closeCustomPinned() {
     state.customPinnedOpen = false;
     dom.customPinnedWrap.hidden = true;
-    const bot = getSelectedBotObj();
-    if (bot && bot.execution_mode) dom.modeSelect.value = bot.execution_mode;
+    if (composerMode() || getComposerSession()) dom.modeSelect.value = composerMode();
   }
 
   async function applyCustomPinned() {
@@ -7131,7 +7362,7 @@
     }
     dom.customPinnedApply.disabled = true;
     let ok = false;
-    try { ok = await updateBotConfig({ mode: "pinned:" + raw }); }
+    try { ok = await updateComposerConfig({ mode: "pinned:" + raw }); }
     finally { dom.customPinnedApply.disabled = false; }
     if (ok) { state.customPinnedOpen = false; dom.customPinnedWrap.hidden = true; }
   }
@@ -7244,6 +7475,9 @@
     if (eventName === "snapshot") {
       applySnapshot(payload, true);
       if (!Array.isArray(payload.tasks) && !state.hasTasksSnapshot) loadTasksInitial();
+      // The stream replays nothing written while it was down, so refetch what the snapshot leaves out.
+      if (state.activeView === "chat") reloadActiveRoom();
+      if (state.inspectorOpen && state.selectedTaskId !== null) selectTask(state.selectedTaskId);
       return;
     }
     if (eventName === "task_update" || eventName === "needs_confirm") {
@@ -7268,19 +7502,16 @@
     if (eventName === "bot_update") {
       applySnapshot(payload, false);
       state.providersStale = true;
-      if (state.activeView === "jev") loadProviders(false, { force: true });
+      if (state.activeView === "jev" || state.activeView === "chat") loadProviders(false, { force: true });
       return;
     }
     if (eventName === "orch_update") {
       state.lastOrchAt = Date.now();
       applyOrchPayload(payload);
+      syncSelectors();
       syncFormOptions();
       scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true });
-      if (state.activeView === "chat") {
-        const s = getActiveSession();
-        const rid = (s && s.kind === "room" && s.room_id) || (state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.id);
-        if (rid) loadRoomDetail(rid);
-      }
+      if (state.activeView === "chat") reloadActiveRoom();
       return;
     }
     if (eventName === "evolve_update") {
@@ -7408,7 +7639,7 @@
       applySnapshot(res.data, false);
       if (state.authenticated) {
         connectSse();
-        if (state.activeView === "jev") loadProviders(false);
+        loadProviders(false);
         if (state.sessionFilter === "archived") loadArchivedSessions();
       }
     } catch (_err) {
@@ -7596,7 +7827,10 @@
       const val = dom.chatSessionSelect.value;
       if (!val) {
         state.selectedSessionId = null;
-        state.activeRoomDetail = null;
+        leaveRoom();
+        closeCustomPinned();
+        syncSelectors();
+        syncCodingWorkspaceDefault();
         renderThread(true);
       } else {
         openSessionInChat(val);
@@ -7633,9 +7867,11 @@
         }
       }
       const jobs = [loadTasksInitial(), loadOrch({ force: true }), loadEvolveOverview({ force: true })];
-      if (state.activeView === "jev") jobs.push(loadProviders(false, { force: true }));
+      if (state.activeView === "jev" || state.activeView === "chat") jobs.push(loadProviders(false, { force: true }));
       else state.providersStale = true;
+      if (state.activeView === "chat") jobs.push(reloadActiveRoom());
       await Promise.all(jobs);
+      if (state.inspectorOpen && state.selectedTaskId !== null) selectTask(state.selectedTaskId);
     });
 
     dom.modeSelect.addEventListener("change", function () {
@@ -7643,7 +7879,7 @@
       if (val === CUSTOM_PINNED_VALUE) { openCustomPinned(); return; }
       state.customPinnedOpen = false;
       dom.customPinnedWrap.hidden = true;
-      if (val) updateBotConfig({ mode: val });
+      if (val || getComposerSession()) updateComposerConfig({ mode: val || null });
     });
 
     dom.customPinnedApply.addEventListener("click", applyCustomPinned);
@@ -7655,7 +7891,7 @@
     });
 
     dom.thinkingSelect.addEventListener("change", function () {
-      updateBotConfig({ thinking: dom.thinkingSelect.value ? dom.thinkingSelect.value : null });
+      updateComposerConfig({ thinking: dom.thinkingSelect.value ? dom.thinkingSelect.value : null });
     });
 
     const flushSearchQuery = function (val) {
@@ -7813,6 +8049,29 @@
           connectSse();
         }
       }
+    });
+    // Cards skipped by isCardHeld stay dirty; render them once the user is done with them.
+    const flushHeldCards = function () {
+      window.setTimeout(function () {
+        if (state.pressedTarget) return;
+        if (state.dirty.sessions || state.dirty.channels) scheduleRender({});
+      }, 0);
+    };
+    document.addEventListener("pointerdown", function (e) { state.pressedTarget = e.target; }, true);
+    // Space presses a button from keydown to keyup. Any other key ends a press whose pointerup never came.
+    document.addEventListener("keydown", function (e) { state.pressedTarget = e.key === " " ? e.target : null; }, true);
+    // A context menu or a native select popup swallows pointerup.
+    ["pointerup", "pointercancel", "keyup", "contextmenu", "change"].forEach(function (evtName) {
+      document.addEventListener(evtName, function () {
+        if (!state.pressedTarget) return;
+        state.pressedTarget = null;
+        flushHeldCards();
+      }, true);
+    });
+    // Only an edited field holds a card. Rebuilding a card also takes focus from its buttons, and
+    // reacting to that would render in a loop for as long as another card is held.
+    [dom.sessionsGrid, dom.channelsGrid].forEach(function (grid) {
+      grid.addEventListener("focusout", function (e) { if (isEditableElement(e.target)) flushHeldCards(); });
     });
     document.addEventListener("compositionstart", function () {
       state.isComposing = true;
