@@ -2,7 +2,7 @@
 //! of a team item. The answers always get their rows first, and the text scrolls in the rest.
 
 use super::render::sanitize_tui_text;
-use super::state::{ConfirmSeen, TuiApp};
+use super::state::{ConfirmSeen, FocusPane, TuiApp, TuiView};
 use jeo_bot_types::TaskRecord;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -111,7 +111,15 @@ impl<'a> ConfirmCard<'a> {
                     format!("PgUp/PgDn: 전체 {total}줄 중 {first}-{last}줄 · "),
                 );
             }
-            hint += &if answers_fit {
+            // There the arrows choose a task, and a number answers at once.
+            let by_number = app.active_view == TuiView::Tasks && app.focus == FocusPane::Main;
+            hint += &if answers_fit && by_number {
+                let last = self.options.len().min(3);
+                app.lang.pick(
+                    format!("1-{last} or /confirm {id} <n>"),
+                    format!("1-{last} 키 또는 /confirm {id} <n>"),
+                )
+            } else if answers_fit {
                 app.lang.pick(
                     format!("Up/Down + Enter or /confirm {id} <n>"),
                     format!("위/아래 + Enter 또는 /confirm {id} <n>"),
@@ -267,7 +275,9 @@ mod tests {
         app.switch_view(crate::tui::state::TuiView::Tasks);
         let _ = render_to_string(&app, 80, 14);
         assert!(app.handle_key(key(KeyCode::Char('2'))).is_empty());
-        let _ = render_to_string(&app, 80, 30);
+        let screen = render_to_string(&app, 80, 30);
+        assert!(screen.contains("· 1-3 or /confirm 7"), "{screen}");
+        assert!(!screen.contains("+ Enter"), "{screen}");
         assert_eq!(app.handle_key(key(KeyCode::Char('2'))), sent(1));
 
         // Another view does not show the card at all.

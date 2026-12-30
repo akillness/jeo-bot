@@ -1437,12 +1437,11 @@ impl TuiApp {
         }
 
         if ctrl && matches!(key.code, KeyCode::Char('b' | 'B')) && !self.available_bots.is_empty() {
-            let cur = self
-                .available_bots
-                .iter()
+            let mut bots = self.available_bots.iter();
+            let next = bots
                 .position(|b| b == &self.active_bot)
-                .unwrap_or(0);
-            let next = self.available_bots[(cur + 1) % self.available_bots.len()].clone();
+                .map_or(0, |i| i + 1);
+            let next = self.available_bots[next % self.available_bots.len()].clone();
             return vec![TuiAction::SwitchBot(Some(next))];
         }
 

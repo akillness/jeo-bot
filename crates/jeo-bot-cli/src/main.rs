@@ -1802,6 +1802,12 @@ fn launch_interactive(
     }
 }
 
+/// The bots that Ctrl+B goes through. A paused one would end the round.
+fn bots_to_talk_to(orch: &BotOrchestrator) -> Vec<String> {
+    let bots = orch.list_bots().unwrap_or_default().into_iter();
+    bots.filter(|b| !b.paused).map(|b| b.slug).collect()
+}
+
 fn refresh_tui_memory(orch: &BotOrchestrator, app: &mut tui::TuiApp) {
     if let Ok(stats) = orch.memory_stats(&app.active_bot) {
         app.memory_core_lines = stats.core_lines;
@@ -1883,12 +1889,7 @@ fn run_tui_session(
         thinking,
         thinking_src,
     );
-    app.available_bots = orch
-        .list_bots()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|b| b.slug)
-        .collect();
+    app.available_bots = bots_to_talk_to(orch);
     let agents_snap = orch.auth_status(false, default_opts.claude_config_dir.as_deref());
     let api_providers = orch.list_api_providers(false);
     let rcfg = orch.home.load_router_config().ok().flatten();
@@ -2041,6 +2042,7 @@ fn run_tui_session(
         }
         tui::TuiAction::SwitchBot(Some(slug)) => match orch.show_bot(&slug) {
             Ok(bot) if bot.paused => {
+                app.available_bots = bots_to_talk_to(orch);
                 app.notice = Some(format!("Bot '@{}' is paused; resume it first", bot.slug));
                 Ok(())
             }
@@ -2062,12 +2064,7 @@ fn run_tui_session(
             }
         },
         tui::TuiAction::SwitchBot(None) => {
-            app.available_bots = orch
-                .list_bots()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|b| b.slug)
-                .collect();
+            app.available_bots = bots_to_talk_to(orch);
             app.notice = Some(format!("Bots: {}", app.available_bots.join(", ")));
             Ok(())
         }
@@ -4147,7 +4144,7 @@ VIEWS & KEYBINDINGS:
   Ctrl+M                     Open/close Model & Profile picker
   Ctrl+T                     Open/close ThinkingLevel picker
   Tab / Shift+Tab            Autocomplete slash commands or cycle pane focus
-  Alt+7..9                   Jump to task #7..9 in the sidebar
+  Alt+7..9                   Jump to the 7th to 9th task in the sidebar
   Up / Down                  Navigate tasks, confirmation choices, or scroll output
   PageUp / PageDown          Scroll the main pane, also while you write
   Enter                      Submit prompt/command, pick item, or confirm selected task
@@ -5715,6 +5712,35 @@ mod tests {
             flag_value(&args, "--args-json").as_deref(),
             Some(r#"{"a":1}"#)
         );
+    }
+
+    #[test]
+    fn ctrl_b_passes_by_a_paused_bot() {
+        let name = format!("jeo-bot-ctrl-b-{}", jeo_bot_store::random_hex(6).unwrap());
+        let dir = std::env::temp_dir().join(name);
+        let orch = BotOrchestrator::new(BotHome::new(dir.join("home")));
+        orch.init().unwrap();
+        let bots = ["jeo", "nubi", "tok"].map(String::from);
+        orch.install_team_templates(&bots).unwrap();
+        let pause = EditBotParams {
+            paused: Some(true),
+            ..EditBotParams::default()
+        };
+        orch.edit_bot("nubi", pause).unwrap();
+
+        let level = ThinkingLevel::Auto;
+        let mut app = tui::TuiApp::new("jeo", true, ExecutionMode::Auto, level, "default");
+        app.available_bots = bots_to_talk_to(&orch);
+        let ctrl_b = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('b'),
+            crossterm::event::KeyModifiers::CONTROL,
+        );
+        for (active, next) in [("jeo", "tok"), ("tok", "jeo"), ("nubi", "jeo")] {
+            app.active_bot = active.into();
+            let next = tui::TuiAction::SwitchBot(Some(next.into()));
+            assert_eq!(app.handle_key(ctrl_b), [next], "{active}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]
