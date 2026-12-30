@@ -35,7 +35,7 @@ New in `0.0.4`: the bot team, use from your phone, and installers for macOS, Win
 
 ## A team of bots
 
-![Seven plush bots: Jeo, a red crayfish with glasses and a purple cape, stands on a podium and sends task cards to Tok, Nubi, Dalkak, Kkom, Memo and Pixel](./docs/assets/team-hero.webp)
+![The team of eight plush bots. Back row: Nubi, Dalkak, Jeo with glasses, a purple cape and a clipboard, Kkom and Jaekkak. Front row: Tok, Memo and Pixel](./docs/assets/team-hero.webp)
 
 You write to one bot, the host. It answers small things itself, passes a single job to the bot that fits best, or splits a bigger request into parts. The bots work at the same time where they can, and you get one final answer.
 
