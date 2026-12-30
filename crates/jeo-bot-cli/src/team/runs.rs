@@ -1,7 +1,7 @@
 //! Try, start, follow and answer team runs.
 
 use super::words::{self, indented, one_line, print_table, short, Names};
-use super::{number, print_json, text, CliResult, LISTED_RUNS};
+use super::{number, print_json, text, waiting_runs, CliResult, LISTED_RUNS};
 use crate::{first_positional, flag_value, has_flag, positionals, validate_flags};
 use jeo_bot_bots::{BotOrchestrator, StartRunParams, TaskExecutor};
 use jeo_bot_types::{
@@ -68,9 +68,11 @@ pub(super) fn route(orch: &BotOrchestrator, args: &[String]) -> CliResult {
     let why = match gate.shape {
         RequestShape::Direct => {
             println!("{} answers this itself.", names.bot(host));
-            // When nobody can take it, only the route knows why.
+            // When a bot was wanted and nobody can take it, only the route knows why.
             match gate.source.as_str() {
-                "mention" | "rule" | "nobody_matches" if route.source == "fallback_host" => {
+                "mention" | "rule" | "nobody_matches" | "one_job" | "jev"
+                    if route.source == "fallback_host" =>
+                {
                     words::why(route, host, host) + " " + &words::gate_parts(gate)
                 }
                 _ => words::gate(gate),
@@ -147,7 +149,7 @@ fn follow(orch: &BotOrchestrator, id: &str, args: &[String]) -> Result<Delegatio
     let last = loop {
         let run = orch.show_team_run(id).map_err(text)?;
         let mut moved = false;
-        let now = words::run_state(&run);
+        let now = words::run_state(&run, &waiting_runs(orch)?);
         if now != run_shown {
             moved = true;
             if !run.state.is_terminal() {
@@ -233,8 +235,12 @@ fn finish(orch: &BotOrchestrator, run: &DelegationRun, args: &[String]) -> CliRe
         if run.partial {
             println!("\nNot every part worked out: jbs team show {}", run.id);
         }
+        // Stdout is for the answer, which a script may read.
+        if let Some(note) = &run.error {
+            eprintln!("\nNote: {}", one_line(note));
+        }
     } else if !run.state.is_terminal() {
-        print_open(orch, run);
+        print_open(orch, run)?;
     }
     let error = || {
         let why = run.error.as_deref().map(one_line).unwrap_or_default();
@@ -251,7 +257,7 @@ fn finish(orch: &BotOrchestrator, run: &DelegationRun, args: &[String]) -> CliRe
 }
 
 /// What an open run needs next, with the exact commands.
-fn print_open(orch: &BotOrchestrator, run: &DelegationRun) {
+fn print_open(orch: &BotOrchestrator, run: &DelegationRun) -> CliResult {
     let id = &run.id;
     let names = Names::load(orch);
     let mut asked = false;
@@ -259,7 +265,7 @@ fn print_open(orch: &BotOrchestrator, run: &DelegationRun) {
         println!("\nThis plan waits for your OK.");
         println!("  Start it:   jbs team approve {id} --wait");
         println!("  Or stop it: jbs team cancel {id}");
-        return;
+        return Ok(());
     }
     for (task_id, item) in parked_tasks(run) {
         let Ok((task, _)) = orch.show_task(task_id, 0) else {
@@ -322,13 +328,14 @@ fn print_open(orch: &BotOrchestrator, run: &DelegationRun) {
     } else {
         println!(
             "\n{id} is open ({}). It goes on while JeoBts is running (jbs ui), or now with:",
-            words::run_state(run)
+            words::run_state(run, &waiting_runs(orch)?)
         );
         println!("  jbs team show {id} --wait");
     }
+    Ok(())
 }
 
-pub(super) fn print_runs(list: &[DelegationRun], names: &Names) {
+pub(super) fn print_runs(list: &[DelegationRun], waiting: &[String], names: &Names) {
     let rows: Vec<Vec<String>> = list
         .iter()
         .map(|r| {
@@ -340,7 +347,7 @@ pub(super) fn print_runs(list: &[DelegationRun], names: &Names) {
             let test = if r.dry_run { " (test)" } else { "" };
             vec![
                 one_line(&r.id),
-                format!("{}{test}", words::run_state(r)),
+                format!("{}{test}", words::run_state(r, waiting)),
                 parts,
                 names.bot(&r.host_slug),
                 r.created_at
@@ -366,7 +373,7 @@ pub(super) fn runs(orch: &BotOrchestrator, args: &[String]) -> CliResult {
     } else if list.is_empty() {
         println!("No runs yet. Start one with: jbs team run \"<text>\"");
     } else {
-        print_runs(&list, &Names::load(orch));
+        print_runs(&list, &waiting_runs(orch)?, &Names::load(orch));
     }
     Ok(())
 }
@@ -393,7 +400,8 @@ pub(super) fn show(orch: &BotOrchestrator, args: &[String]) -> CliResult {
         }
     };
     let test = if run.dry_run { ", test run" } else { "" };
-    println!("{}  {}{test}", run.id, words::run_state(&run));
+    let state = words::run_state(&run, &waiting_runs(orch)?);
+    println!("{}  {state}{test}", run.id);
     println!("Host:    {}", names.bot(&run.host_slug));
     let max = if full { usize::MAX } else { 300 };
     println!("Request: {}", short(&run.request, max));
@@ -427,10 +435,14 @@ pub(super) fn show(orch: &BotOrchestrator, args: &[String]) -> CliResult {
         println!("\nAnswer:\n{}", indented(answer, 0));
     }
     if let Some(error) = &run.error {
-        println!("\nProblem: {}", one_line(error));
+        let label = match run.state {
+            DelegationState::Done => "Note",
+            _ => "Problem",
+        };
+        println!("\n{label}: {}", one_line(error));
     }
     if !run.state.is_terminal() {
-        print_open(orch, &run);
+        print_open(orch, &run)?;
     }
     Ok(())
 }
@@ -575,7 +587,7 @@ pub(super) fn cancel(orch: &BotOrchestrator, args: &[String]) -> CliResult {
     if has_flag(args, "--json") {
         print_json(&json!({ "run": run }));
     } else {
-        println!("{} is {}.", run.id, words::run_state(&run));
+        println!("{} is {}.", run.id, words::run_state(&run, &[]));
     }
     Ok(())
 }

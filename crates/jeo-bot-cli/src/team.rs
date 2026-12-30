@@ -176,6 +176,46 @@ pub(crate) fn open_runs(orch: &BotOrchestrator) -> Result<Vec<DelegationRun>, St
     Ok(open)
 }
 
+/// The ids of the open runs that only the owner can move.
+fn waiting_runs(orch: &BotOrchestrator) -> Result<Vec<String>, String> {
+    let db = orch.home.open_db().map_err(|e| e.to_string())?;
+    let waiting = db.list_delegations_waiting_for_owner();
+    waiting.map_err(|e| e.to_string())
+}
+
+/// What goes with a bot when it is removed.
+pub(crate) struct HostLoss {
+    /// The team is on, and this bot leads it.
+    pub(crate) ends_team: bool,
+    /// Runs that the bot has led, open or finished.
+    runs: usize,
+}
+
+pub(crate) fn lost_with(orch: &BotOrchestrator, slug: &str) -> Result<HostLoss, String> {
+    // A bot can be removed although `team.json` cannot be read.
+    let cfg = orch.team_config();
+    let ends_team = cfg.is_ok_and(|cfg| cfg.enabled && cfg.is_host(slug));
+    let runs = orch.list_team_runs(usize::MAX).map_err(text)?;
+    let runs = runs.iter().filter(|r| r.host_slug == slug).count();
+    Ok(HostLoss { ends_team, runs })
+}
+
+impl HostLoss {
+    /// What the owner has to agree to, if anything is lost for good.
+    pub(crate) fn warning(&self) -> Option<String> {
+        let runs = match self.runs {
+            0 => return None,
+            1 => "1 team run and its answer will be deleted".to_string(),
+            n => format!("{n} team runs and their answers will be deleted"),
+        };
+        Some(if self.ends_team {
+            format!("This bot is the team's host: the team will be turned off, and {runs}.")
+        } else {
+            format!("This bot has led team work: {runs}.")
+        })
+    }
+}
+
 fn status(orch: &BotOrchestrator, args: &[String]) -> CliResult {
     validate_flags(args, &["--json"], &[])?;
     let cfg = orch.team_config().map_err(text)?;
@@ -260,7 +300,7 @@ fn status(orch: &BotOrchestrator, args: &[String]) -> CliResult {
     }
     if !open.is_empty() {
         println!("\nOpen runs:");
-        runs::print_runs(&open, &names);
+        runs::print_runs(&open, &waiting_runs(orch)?, &names);
     }
     Ok(())
 }

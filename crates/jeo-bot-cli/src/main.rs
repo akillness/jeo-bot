@@ -1978,17 +1978,14 @@ fn run_tui_session(
             let updated = exec
                 .confirm_task(task_id, choice_index)
                 .map_err(|e| e.to_string())?;
-            app.notice = Some(format!("Task #{task_id} -> {}", updated.state.short_pill()));
+            app.notice = Some(app.answered_notice(&updated));
             Ok(())
         }
         tui::TuiAction::CancelTask { task_id } => {
             let updated = exec
                 .cancel_task(task_id, Some("cancelled from TUI"))
                 .map_err(|e| e.to_string())?;
-            app.notice = Some(format!(
-                "Cancelled #{task_id} ({})",
-                updated.state.short_pill()
-            ));
+            app.notice = Some(app.cancelled_notice(&updated));
             Ok(())
         }
         tui::TuiAction::Team { arg } => {
@@ -3767,16 +3764,52 @@ fn handle_bot_edit(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
 }
 
 fn handle_bot_rm(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
-    validate_flags(rest, &["--json"], &[])?;
-    let slug = first_positional(rest).ok_or_else(|| "usage: jbs rm <slug>".to_string())?;
+    let stdin = io::stdin();
+    let is_tty = stdin.is_terminal();
+    handle_bot_rm_io(orch, rest, is_tty, &mut stdin.lock(), &mut io::stdout())
+}
+
+fn handle_bot_rm_io<R: BufRead, W: Write>(
+    orch: &BotOrchestrator,
+    rest: &[String],
+    stdin_is_tty: bool,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), String> {
+    validate_flags(rest, &["--yes", "--json"], &[])?;
+    let slug = first_positional(rest)
+        .ok_or_else(|| "usage: jbs rm <slug> [--yes] [--json]".to_string())?;
+    let json_out = has_flag(rest, "--json");
+    let say = |writer: &mut W, line: &str| writeln!(writer, "{line}").map_err(|e| e.to_string());
+
+    let loss = team::lost_with(orch, &slug)?;
+    if let Some(warning) = loss.warning() {
+        let agreed = has_flag(rest, "--yes");
+        if !agreed && (json_out || !stdin_is_tty) {
+            return Err(format!("{warning} Add --yes to remove it anyway."));
+        }
+        if !json_out {
+            say(writer, &warning)?;
+        }
+        if !agreed {
+            let answer = ask_line(reader, writer, "Remove it anyway? (yes/no)", "no")?;
+            let answer = answer.unwrap_or_default().to_lowercase();
+            if !matches!(answer.as_str(), "y" | "yes") {
+                return say(writer, "Nothing was removed.");
+            }
+        }
+    }
     orch.remove_bot(&slug).map_err(|e| e.to_string())?;
-    if has_flag(rest, "--json") {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({ "ok": true, "removed": slug })).unwrap()
-        );
-    } else {
-        println!("Removed bot '{slug}'");
+    if json_out {
+        let done = json!({ "ok": true, "removed": slug });
+        return say(writer, &serde_json::to_string_pretty(&done).unwrap());
+    }
+    say(writer, &format!("Removed bot '{slug}'"))?;
+    if loss.ends_team {
+        say(
+            writer,
+            "The team is off, because this bot was its host. Choose another: jbs team host <bot>",
+        )?;
     }
     Ok(())
 }
@@ -4030,7 +4063,7 @@ COMMANDS:
   show <slug>                                Show bot config JSON
   edit <slug> [--thinking <lvl>] [options]   Update bot config: [--pause|--resume] and the options of `create` except --slug and --template
                                              [--clear avatar,tools,skills,skills-dirs,provider,agent,role] goes back to the default
-  rm <slug>                                  Remove a bot
+  rm <slug> [--yes] [--json]                 Remove a bot. The runs that it led as the team's host go with it, so jbs asks first (--yes skips the question)
   ask <bot> <prompt> [options]               Ask a bot (--provider mock|anthropic|claude-cli|openai|gemini|openrouter|ollama|llama-cpp|vllm|router)
                                              [--profile default|fast|coding|reasoning|cheap|local] [--model <m>] [--thinking auto|off|low|medium|high|max]
                                              [--skills-dir <dir>] [--claude-config-dir <dir>] [--timeout-secs <n>] [--dry-run] [--json]
@@ -5026,6 +5059,43 @@ mod tests {
 
         history.clear();
         assert!(history.turns("secretary").is_empty());
+    }
+
+    #[test]
+    fn a_host_with_runs_is_removed_only_after_a_yes() {
+        let root = std::env::temp_dir().join(format!("jeo-bot-rm-host-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let orch = BotOrchestrator::new(BotHome::new(root.join("home")));
+        orch.init().unwrap();
+        let mut cfg = orch.install_team_templates(&["jeo".to_string()]).unwrap();
+        cfg.enabled = true;
+        orch.save_team_config(cfg, None).unwrap();
+        orch.start_team_run(jeo_bot_bots::StartRunParams {
+            request: "sort the photos".into(),
+            session_id: None,
+            origin: jeo_bot_types::DelegationOrigin::Cli,
+            dry_run: true,
+            mock_replies: Default::default(),
+            gate: None,
+        })
+        .unwrap();
+        let answer = |typed: &str| {
+            let mut out = Vec::new();
+            let args = ["jeo".to_string()];
+            handle_bot_rm_io(&orch, &args, true, &mut io::Cursor::new(typed), &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        for typed in ["", "\n", "no\n"] {
+            let said = answer(typed);
+            assert!(said.contains("1 team run and its answer will be"), "{said}");
+            assert!(said.ends_with("Nothing was removed.\n"), "{said}");
+            assert!(orch.show_bot("jeo").is_ok());
+        }
+        let said = answer("Yes\n");
+        assert!(said.contains("Removed bot 'jeo'"), "{said}");
+        assert!(orch.show_bot("jeo").is_err());
+        assert!(orch.list_team_runs(5).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

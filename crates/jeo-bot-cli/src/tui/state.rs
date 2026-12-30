@@ -467,6 +467,16 @@ pub enum TuiLang {
     Ko,
 }
 
+impl TuiLang {
+    /// The words of this language.
+    pub fn pick<T>(self, en: T, ko: T) -> T {
+        match self {
+            Self::En => en,
+            Self::Ko => ko,
+        }
+    }
+}
+
 impl FromStr for TuiLang {
     type Err = String;
 
@@ -765,6 +775,14 @@ pub struct ConfirmSeen {
     pub page: u16,
 }
 
+/// What the last frame showed of the text in the main pane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BodySeen {
+    /// The first row on the screen once the last one is; 0 when all of it fits.
+    pub end: u16,
+    pub page: u16,
+}
+
 pub struct TuiApp {
     pub active_bot: String,
     pub dry_run: bool,
@@ -805,6 +823,7 @@ pub struct TuiApp {
     pub confirm_scroll: Option<(u64, u16)>,
     pub confirm_seen: Cell<ConfirmSeen>,
     pub body_scroll: u16,
+    pub body_seen: Cell<BodySeen>,
     pub focus: FocusPane,
     pub modal: ActiveModal,
     pub model_choices: Vec<ModelPickerItem>,
@@ -814,6 +833,16 @@ pub struct TuiApp {
     pub spinner_frame: usize,
     pub should_quit: bool,
     pub available_bots: Vec<String>,
+}
+
+/// The first visible row after a step of `by` rows, never behind `end`.
+fn scrolled(row: u16, end: u16, down: bool, by: u16) -> u16 {
+    let (row, by) = (row.min(end), by.max(1));
+    if down {
+        row.saturating_add(by).min(end)
+    } else {
+        row.saturating_sub(by)
+    }
 }
 
 impl TuiApp {
@@ -859,6 +888,7 @@ impl TuiApp {
             confirm_scroll: None,
             confirm_seen: Cell::default(),
             body_scroll: 0,
+            body_seen: Cell::default(),
             focus: FocusPane::Input,
             modal: ActiveModal::None,
             model_choices: Vec::new(),
@@ -1002,6 +1032,34 @@ impl TuiApp {
         self.counts = counts;
     }
 
+    pub(super) fn confirm_notice(&self, id: u64) -> String {
+        self.lang.pick(
+            format!("Task #{id} needs confirmation — /confirm {id} <n> or Up/Down + Enter"),
+            format!("작업 #{id}에 확인이 필요합니다 — /confirm {id} <n> 또는 위/아래 + Enter"),
+        )
+    }
+
+    pub fn answered_notice(&self, task: &TaskRecord) -> String {
+        let word = self.lang.pick("Task", "작업");
+        format!("{word} #{} -> {}", task.id, task.state.short_pill())
+    }
+
+    pub fn cancelled_notice(&self, task: &TaskRecord) -> String {
+        let (id, pill) = (task.id, task.state.short_pill());
+        self.lang.pick(
+            format!("Cancelled #{id} ({pill})"),
+            format!("작업 #{id} 취소됨 ({pill})"),
+        )
+    }
+
+    fn already_over(&self, task: &TaskRecord) -> String {
+        let (id, state) = (task.id, task.state);
+        self.lang.pick(
+            format!("Task #{id} is already {state}"),
+            format!("이미 끝난 작업입니다: #{id} ({state})"),
+        )
+    }
+
     pub fn apply_event(&mut self, ev: TaskActivityEvent) {
         // Background task updates must never alter `self.input` or `self.cursor_chars`.
         match ev {
@@ -1009,7 +1067,10 @@ impl TuiApp {
                 let id = record.id;
                 let title = single_line(&record.title);
                 self.upsert_task(record);
-                self.set_notice(format!("Submitted #{id}: {title}"));
+                self.set_notice(self.lang.pick(
+                    format!("Submitted #{id}: {title}"),
+                    format!("작업 #{id} 접수: {title}"),
+                ));
             }
             TaskActivityEvent::Updated(record) => {
                 let id = record.id;
@@ -1023,9 +1084,13 @@ impl TuiApp {
                 let state = record.state;
                 self.upsert_task(record);
                 if fallbacks > prev_fallbacks {
-                    self.set_notice(format!("Task #{id} fallback ↺{fallbacks}"));
+                    self.set_notice(self.lang.pick(
+                        format!("Task #{id} fallback ↺{fallbacks}"),
+                        format!("작업 #{id} 폴백 ↺{fallbacks}"),
+                    ));
                 } else if !stage.is_empty() && state == TaskState::Running {
-                    self.set_notice(format!("Task #{id} [{stage}]"));
+                    let task = self.lang.pick("Task", "작업");
+                    self.set_notice(format!("{task} #{id} [{stage}]"));
                 }
             }
             TaskActivityEvent::Event(event) => {
@@ -1042,24 +1107,31 @@ impl TuiApp {
             TaskActivityEvent::NeedsConfirm(record) => {
                 let id = record.id;
                 self.upsert_task(record);
-                self.set_notice(format!(
-                    "Task #{id} needs confirmation — /confirm {id} <n> or Up/Down + Enter"
-                ));
+                self.set_notice(self.confirm_notice(id));
             }
             TaskActivityEvent::Completed(record) => {
                 let id = record.id;
                 self.upsert_task(record);
-                self.set_notice(format!("Task #{id} completed"));
+                self.set_notice(
+                    self.lang
+                        .pick(format!("Task #{id} completed"), format!("작업 #{id} 완료")),
+                );
             }
             TaskActivityEvent::Failed(record) => {
                 let id = record.id;
                 self.upsert_task(record);
-                self.set_notice(format!("Task #{id} failed"));
+                self.set_notice(
+                    self.lang
+                        .pick(format!("Task #{id} failed"), format!("작업 #{id} 실패")),
+                );
             }
             TaskActivityEvent::Cancelled(record) => {
                 let id = record.id;
                 self.upsert_task(record);
-                self.set_notice(format!("Task #{id} cancelled"));
+                self.set_notice(self.lang.pick(
+                    format!("Task #{id} cancelled"),
+                    format!("작업 #{id} 취소됨"),
+                ));
             }
         }
         self.clamp_confirm_cursor();
@@ -1672,7 +1744,7 @@ impl TuiApp {
                     if !task.state.is_terminal() {
                         return vec![TuiAction::CancelTask { task_id: task.id }];
                     }
-                    self.set_notice(format!("Task #{} is already {}", task.id, task.state));
+                    self.set_notice(self.already_over(task));
                 }
             }
             KeyCode::Enter => {
@@ -1711,10 +1783,10 @@ impl TuiApp {
 
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
-                self.body_scroll = self.body_scroll.saturating_sub(1);
+                self.scroll_body(false, 1);
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.body_scroll = self.body_scroll.saturating_add(1);
+                self.scroll_body(true, 1);
             }
             _ => {}
         }
@@ -2366,17 +2438,24 @@ impl TuiApp {
                     return Vec::new();
                 };
                 let Some(task) = self.tasks.iter().find(|t| t.id == task_id) else {
-                    self.set_notice(format!("Unknown task #{task_id}; confirmation rejected"));
+                    self.set_notice(self.lang.pick(
+                        format!("Unknown task #{task_id}; confirmation rejected"),
+                        format!("없는 작업입니다: #{task_id}"),
+                    ));
                     return Vec::new();
                 };
                 if task.state != TaskState::NeedsConfirm {
-                    self.set_notice(format!("Task #{task_id} is not awaiting confirmation"));
+                    self.set_notice(self.lang.pick(
+                        format!("Task #{task_id} is not awaiting confirmation"),
+                        format!("확인을 기다리는 작업이 아닙니다: #{task_id}"),
+                    ));
                     return Vec::new();
                 }
                 let opt_len = task.confirm_options.len();
                 if choice_1based == 0 || choice_1based > opt_len {
-                    self.set_notice(format!(
-                        "Invalid option {choice_1based} for task #{task_id} (expected 1..={opt_len})"
+                    self.set_notice(self.lang.pick(
+                        format!("Invalid option {choice_1based} for task #{task_id} (expected 1..={opt_len})"),
+                        format!("작업 #{task_id}의 선택지는 1번부터 {opt_len}번까지입니다"),
                     ));
                     return Vec::new();
                 }
@@ -2399,11 +2478,14 @@ impl TuiApp {
                     return Vec::new();
                 };
                 let Some(task) = self.tasks.iter().find(|t| t.id == task_id) else {
-                    self.set_notice(format!("Unknown task #{task_id}"));
+                    self.set_notice(self.lang.pick(
+                        format!("Unknown task #{task_id}"),
+                        format!("없는 작업입니다: #{task_id}"),
+                    ));
                     return Vec::new();
                 };
                 if task.state.is_terminal() {
-                    self.set_notice(format!("Task #{task_id} is already {}", task.state));
+                    self.set_notice(self.already_over(task));
                     return Vec::new();
                 }
                 vec![TuiAction::CancelTask { task_id }]
@@ -2700,8 +2782,9 @@ impl TuiApp {
             return Vec::new();
         };
         if self.confirm_seen.get().task != Some(task_id) {
-            self.set_notice(format!(
-                "The answers for task #{task_id} are not on the screen. Make the window larger, or type /confirm {task_id} <n>"
+            self.set_notice(self.lang.pick(
+                format!("The answers for task #{task_id} are not on the screen. Make the window larger, or type /confirm {task_id} <n>"),
+                format!("작업 #{task_id}의 선택지가 화면에 없습니다. 창을 키우거나 /confirm {task_id} <n>을 입력하세요"),
             ));
             return Vec::new();
         }
@@ -2717,21 +2800,27 @@ impl TuiApp {
         scrolled.map_or(0, |(_, row)| row)
     }
 
-    /// Scroll the text of the confirmation card, or the task's own text when the card has
-    /// nothing more to show.
+    /// Scroll the text of the confirmation card, and the text of the main pane when the card
+    /// has nothing more to show.
     fn scroll_page(&mut self, down: bool) {
-        let step = |row: u16, page: u16| match down {
-            true => row.saturating_add(page),
-            false => row.saturating_sub(page),
-        };
         let ConfirmSeen { end, page, .. } = self.confirm_seen.get();
-        match self.selected_confirm_target() {
-            Some((id, _)) if end > 0 => {
-                let row = self.confirm_scroll_of(id).min(end);
-                self.confirm_scroll = Some((id, step(row, page.max(1)).min(end)));
+        let body = self.body_seen.get();
+        if let Some((id, _)) = self.selected_confirm_target().filter(|_| end > 0) {
+            let row = self.confirm_scroll_of(id).min(end);
+            let card_is_next = match down {
+                true => row < end,
+                false => self.body_scroll == 0,
+            };
+            if card_is_next || body.page == 0 {
+                self.confirm_scroll = Some((id, scrolled(row, end, down, page)));
+                return;
             }
-            _ => self.body_scroll = step(self.body_scroll, 8),
         }
+        self.scroll_body(down, body.page);
+    }
+
+    fn scroll_body(&mut self, down: bool, rows: u16) {
+        self.body_scroll = scrolled(self.body_scroll, self.body_seen.get().end, down, rows);
     }
 
     fn clamp_selected_task(&mut self) {

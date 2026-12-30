@@ -2,7 +2,7 @@
 
 [English](./WEB_UI.md) · [한국어](./WEB_UI.ko.md)
 
-`jbs ui` serves a zero-build web dashboard embedded directly inside the `JeoBts` binary (no external CDN, no external fonts, no Node build step). It listens on this computer only. It shares SQLite WAL `state.db` (`SCHEMA_VERSION = 10`, isolated from `kg.db` v1) with `jbs tui` and `jbs tasks`.
+`jbs ui` serves a zero-build web dashboard embedded directly inside the `JeoBts` binary (no external CDN, no external fonts, no Node build step). It listens on this computer only. It shares SQLite WAL `state.db` (`SCHEMA_VERSION = 11`, isolated from `kg.db` v1) with `jbs tui` and `jbs tasks`.
 
 > **New in `0.0.4`**: the [Team page](#team-page), [bot pictures and the bot editor](#bot-pictures-and-the-bot-editor), and [Devices & hosting](#devices--hosting) with pairing codes and an installable app. The language and the first bot are now chosen for you. An older `state.db` is upgraded by itself at the first start.
 
@@ -359,7 +359,7 @@ Each control-plane surface owns a dedicated full-width view in the left sidebar 
 
 ## Live Sync with `jbs tui` & `state.db` v11
 
-`jbs ui` and `jbs tui` share SQLite WAL `state.db` at `SCHEMA_VERSION = 10` (sessions, tasks, team runs and paired devices; isolated from `kg.db` v1) for live cross-surface visibility and execution:
+`jbs ui` and `jbs tui` share SQLite WAL `state.db` at `SCHEMA_VERSION = 11` (sessions, tasks, team runs and paired devices; isolated from `kg.db` v1) for live cross-surface visibility and execution:
 
 - **Dry-run isolation (`only_dry_run`)**: a `--dry-run` executor claims only tasks persisted with `--dry-run`, leaving live queued tasks untouched in `queued`.
 - **Atomic claim + lease**: task claims and leases are acquired atomically inside SQLite `BEGIN IMMEDIATE` transactions.

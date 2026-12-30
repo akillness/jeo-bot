@@ -65,7 +65,10 @@ impl<'a> ConfirmCard<'a> {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::Yellow))
-            .title(format!(" Needs Confirm — Task #{id} "));
+            .title(app.lang.pick(
+                format!(" Needs Confirm — Task #{id} "),
+                format!(" 확인 필요 — 작업 #{id} "),
+            ));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -102,12 +105,22 @@ impl<'a> ConfirmCard<'a> {
             let mut hint = String::new();
             if end > 0 {
                 let (total, last) = (self.text.len(), from + shown);
-                hint = format!("PgUp/PgDn: rows {}-{last} of {total} · ", from + 1);
+                let first = from + 1;
+                hint = app.lang.pick(
+                    format!("PgUp/PgDn: rows {first}-{last} of {total} · "),
+                    format!("PgUp/PgDn: 전체 {total}줄 중 {first}-{last}줄 · "),
+                );
             }
             hint += &if answers_fit {
-                format!("Up/Down + Enter or /confirm {id} <n>")
+                app.lang.pick(
+                    format!("Up/Down + Enter or /confirm {id} <n>"),
+                    format!("위/아래 + Enter 또는 /confirm {id} <n>"),
+                )
             } else {
-                "make the window larger to see the answers".to_string()
+                let en = "make the window larger to see the answers";
+                app.lang
+                    .pick(en, "창을 키우면 선택지가 보입니다")
+                    .to_string()
             };
             let gray = Style::default().fg(Color::DarkGray);
             lines.push(Line::from(Span::styled(hint, gray)));
@@ -118,7 +131,7 @@ impl<'a> ConfirmCard<'a> {
 
 /// `text` in rows of at most `width` columns. Its line breaks stay, and long lines are broken
 /// at a space where there is one.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
     let columns = |text: &str| Span::raw(text).width();
     let width = width.max(1);
     let mut buf = [0u8; 4];
@@ -207,6 +220,31 @@ mod tests {
     }
 
     #[test]
+    fn the_text_beside_a_long_card_scrolls_once_the_card_is_read() {
+        let mut app = waiting(&long_brief());
+        let runs: Vec<String> = (1..=30).map(|n| format!("  Part {n:02}")).collect();
+        app.team_card = Some((7, runs.join("\n")));
+        let press = |app: &mut TuiApp, code: KeyCode| {
+            app.handle_key(key(code));
+            render_to_string(app, 80, 24)
+        };
+        let first = render_to_string(&app, 80, 24);
+        assert!(
+            first.contains("Part 01") && !first.contains("Part 30"),
+            "{first}"
+        );
+        assert!(press(&mut app, KeyCode::PageDown).contains("Part 01"));
+        let last = (0..90).fold(String::new(), |_, _| press(&mut app, KeyCode::PageDown));
+        for text in ["Part 30", "Step 090: ", "3. Cancel"] {
+            assert!(last.contains(text), "{text}:\n{last}");
+        }
+        let back = (0..90).fold(String::new(), |_, _| press(&mut app, KeyCode::PageUp));
+        for text in ["Part 01", "Step 001: "] {
+            assert!(back.contains(text), "{text}:\n{back}");
+        }
+    }
+
+    #[test]
     fn nobody_confirms_an_answer_that_is_not_on_the_screen() {
         let mut app = waiting(&long_brief());
         let sent = |choice_index| {
@@ -249,6 +287,47 @@ mod tests {
         );
         assert!(!screen.contains("PgUp/PgDn"), "{screen}");
         assert!(screen.contains("Prompt for Fix the parser"), "{screen}");
+    }
+
+    #[test]
+    fn the_card_and_the_notices_about_a_task_follow_the_language() {
+        let mut app = waiting("Fix it.");
+        app.lang = crate::tui::state::TuiLang::Ko;
+        let task = app.tasks[0].clone();
+        app.apply_event(TaskActivityEvent::NeedsConfirm(task.clone()));
+        let notice = app.notice.clone().unwrap();
+        assert!(notice.contains("확인이 필요합니다"), "{notice}");
+        let screen = render_to_string(&app, 100, 30);
+        for text in ["확인 필요 — 작업 #7", "위/아래 + Enter 또는 /confirm 7 <n>"] {
+            assert!(screen.contains(text), "{text}:\n{screen}");
+        }
+        let small = render_to_string(&app, 80, 12);
+        assert!(!small.contains("3. Cancel"), "{small}");
+        app.handle_key(key(KeyCode::Enter));
+        let notice = app.notice.clone().unwrap();
+        assert!(notice.contains("선택지가 화면에 없습니다"), "{notice}");
+        app.apply_event(TaskActivityEvent::Completed(task));
+        assert_eq!(app.notice.as_deref(), Some("작업 #7 완료"));
+
+        // What the owner types about a task is answered in the same language.
+        let say = |app: &mut TuiApp, line: &str| {
+            line.chars().for_each(|ch| {
+                app.handle_key(key(KeyCode::Char(ch)));
+            });
+            assert!(app.handle_key(key(KeyCode::Enter)).is_empty(), "{line}");
+            app.notice.clone().unwrap()
+        };
+        assert!(say(&mut app, "/confirm 7 9").contains("1번부터 3번까지"));
+        for line in ["/confirm 8 1", "/cancel 8"] {
+            assert_eq!(say(&mut app, line), "없는 작업입니다: #8");
+        }
+        app.tasks[0].state = TaskState::Done;
+        let over = "이미 끝난 작업입니다: #7 (done)";
+        assert_eq!(say(&mut app, "/cancel 7"), over);
+        let idle = "확인을 기다리는 작업이 아닙니다: #7";
+        assert_eq!(say(&mut app, "/confirm 7 1"), idle);
+        assert_eq!(app.answered_notice(&app.tasks[0]), "작업 #7 -> DONE");
+        assert_eq!(app.cancelled_notice(&app.tasks[0]), "작업 #7 취소됨 (DONE)");
     }
 
     #[test]

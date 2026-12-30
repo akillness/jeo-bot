@@ -79,7 +79,7 @@ jbs team run "새 메모 앱으로 옮기는 일을 도와주세요:
 | 메모 | Memo | 기록과 요약 | 요약과 회의록 |
 | 픽셀 | Pixel | 디자인과 화면 문구 | 화면 구성과 화면 속 문구 |
 
-- 모두 보통 봇입니다. 바꾸거나 일시정지하거나 삭제할 수 있고, 직접 만든 봇을 팀에 추가할 수도 있습니다.
+- 모두 보통 봇입니다. 바꾸거나 일시정지하거나 삭제할 수 있고, 직접 만든 봇을 팀에 추가할 수도 있습니다. 팀을 이끄는 봇을 삭제하면 그 봇이 이끈 팀 실행과 답변도 함께 삭제됩니다. 그럴 때는 `jbs rm`이 먼저 물어봅니다.
 - 처음에는 읽기 전용입니다. 파일 변경을 허용한 봇도 그런 일을 맡을 때마다 사용자의 승인을 기다립니다.
 - 누가 어떤 일을 맡을지는 단어 규칙과 사용자가 정한 규칙으로 결정합니다. 선택 사항인 로컬 도우미 [JEV](./docs/SELF_EVOLVING.ko.md)를 실행 중이면 먼저 물어보고 봇을 고를 때 참고합니다. JEV가 없으면 규칙만으로 결정합니다.
 
@@ -189,8 +189,9 @@ jbs doctor
 ### 1단계 — 가이드 설정 및 진단 (`jbs setup` / `jbs doctor`)
 
 ```bash
-# 아직 로그인한 것이 없다면 먼저 에이전트에 로그인하거나 API 키를 추가합니다: jbs login openai
-jbs auth login claude
+# 아직 로그인한 것이 없다면 먼저 에이전트에 로그인하거나 API 키를 추가합니다: jbs provider set openai
+# (setup은 이미 있는 router.json을 덮어쓰지 않으므로 --no-sync를 붙여 여기서는 만들지 않습니다)
+jbs auth login claude --no-sync
 
 # 대화형 마법사입니다. 로그인된 CLI 에이전트, Orca 계정, 환경 변수의 API 키를 찾습니다.
 # 로그인된 CLI 에이전트가 있으면 API 키가 필요 없습니다. 비밀 값은 출력하지 않습니다.
@@ -198,7 +199,7 @@ jbs auth login claude
 # 봇에는 프로젝트 폴더가 필요합니다. 그 폴더에서 실행하거나, 물어볼 때 경로를 입력합니다.
 jbs setup
 
-# 질문 없이 같은 설정을 진행합니다. 라우터를 사용하는 `secretary` 봇을 만듭니다.
+# 마법사 대신 질문 없이 같은 설정을 할 수도 있습니다. 라우터를 사용하는 `secretary` 봇을 만듭니다.
 # 프로젝트 디렉터리에서 실행합니다(또는 --workspace <dir> 전달). $HOME에서는 실행하지 않습니다.
 jbs setup --non-interactive --yes --default-bot secretary
 
@@ -309,12 +310,14 @@ jbs account add --agent claude --label work --select
 jbs account add --agent jeo --provider anthropic --label work-claude --select
 jbs account list
 jbs account select --agent claude --account work
-jbs account rm --agent claude --account work --confirm-owner
 
 # 특정 봇이나 단일 명령에 계정 지정
-jbs create coder --agent codex --role coding --account work --coding-workspace "$PWD"
+jbs create coder --agent claude --role coding --account work --coding-workspace "$PWD"
 jbs ask secretary "우선순위를 요약해 주세요" --agent claude --account work
 jbs code "파서 단위 테스트를 추가해 주세요" --agent jeo --account work-claude --workspace "$PWD" --dry-run
+
+# 계정과 그 폴더 삭제
+jbs account rm --agent claude --account work --confirm-owner
 
 # 로그인 상태, Orca 계정, 모델 확인 (별칭: `jbs agents`)
 jbs auth status
@@ -570,7 +573,7 @@ jbs evolve jev shadow-report
 | `jbs chat [--bot <slug>] [--dry-run]` | 한 줄씩 주고받는 대화와 명령 (`/model /thinking /profile /tasks /team /status /confirm /cancel /followup /new /bot /help /quit`) |
 | `jbs router init\|show\|add\|remove\|test\|status\|reset-health` | 스마트 라우터 라우트 및 서킷 브레이커 상태 관리 |
 | `jbs serve [--host 127.0.0.1] [--port 7878] [--ui] [--public-origin https://<host>]` | 루프백 HTTP/JSON-RPC 데몬, OpenAI/Anthropic 프록시, 서명 채널 인그레스 및 선택적 내장 UI |
-| `jbs create\|list\|show\|edit\|rm` | 봇 생성 및 변경(`--avatar`, `--soul-file` 포함, 기본값은 읽기 전용) |
+| `jbs create\|list\|show\|edit\|rm` | 봇 생성, 변경, 삭제(`--avatar`, `--soul-file` 포함, 기본값은 읽기 전용). 팀 실행이 함께 삭제될 때는 `rm`이 먼저 물어보고, `--yes`를 붙이면 묻지 않음 |
 | `jbs room create\|list\|post\|history\|stop` | 원자적 WAL `@mention` 핸드오프, `NO_REPLY`, 시퀀스 펜스 중단 |
 | `jbs memory add\|list\|search\|stats\|compact\|forget` | 3계층 Core / FTS5 Recall / Archival 메모리 및 14일 삭제 가드 |
 | `jbs channel add\|list\|show\|remove\|test\|send\|listen` | Discord & Slack 웹훅, Bot/Web API 및 로컬 폴링 브리지 |
