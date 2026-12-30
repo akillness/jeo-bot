@@ -131,6 +131,9 @@ fn build_router(home: &BotHome, runtime: &RuntimeIngressConfig) -> SmartRouterPr
         if let Some((cc, ol)) = runtime.router_test_probes {
             r = r.with_test_probes(cc, ol);
         }
+        if let Some(bins) = &runtime.test_agent_bins {
+            r = r.with_agent_bins(bins.clone());
+        }
         r
     };
     #[cfg(not(test))]
@@ -2944,15 +2947,6 @@ mod tests {
     #[test]
     fn pass5_l9_proxy_direct_cli_bot_uses_active_managed_profile() {
         use std::os::unix::fs::PermissionsExt;
-        struct PathGuard(Option<std::ffi::OsString>);
-        impl Drop for PathGuard {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(v) => std::env::set_var("PATH", v),
-                    None => std::env::remove_var("PATH"),
-                }
-            }
-        }
         let base = std::env::temp_dir().join(format!(
             "jeo-bot-proxy-l9-{}-{}",
             std::process::id(),
@@ -2981,27 +2975,14 @@ exit 0
         perms.set_mode(0o755);
         fs::set_permissions(&claude_path, perms).unwrap();
 
-        let prev_path = std::env::var_os("PATH");
-        let new_path = format!(
-            "{}:{}",
-            bin_dir.to_string_lossy(),
-            prev_path
-                .as_deref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        );
-        let _guard = PathGuard(prev_path);
-        std::env::set_var("PATH", new_path);
-
+        let bins = jeo_bot_ai::AgentBinaryOverrides::default()
+            .with_bin(
+                jeo_bot_types::CliAgentKind::Claude,
+                claude_path.to_string_lossy(),
+            )
+            .with_orca_bin(bin_dir.join("missing-orca").to_string_lossy());
         let home = BotHome::new(base.join("home"));
-        let orch = BotOrchestrator::new(home.clone()).with_binary_overrides(
-            jeo_bot_ai::AgentBinaryOverrides::default()
-                .with_bin(
-                    jeo_bot_types::CliAgentKind::Claude,
-                    claude_path.to_string_lossy().to_string(),
-                )
-                .with_orca_bin(bin_dir.join("missing-orca").to_string_lossy().to_string()),
-        );
+        let orch = BotOrchestrator::new(home.clone()).with_binary_overrides(bins.clone());
         orch.init().unwrap();
         orch.account_add(jeo_bot_bots::AccountAddParams {
             agent: jeo_bot_types::CliAgentKind::Claude,
@@ -3039,7 +3020,10 @@ exit 0
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let token = PROXY_TOKEN.to_string();
-        let runtime = RuntimeIngressConfig::default();
+        let runtime = RuntimeIngressConfig {
+            test_agent_bins: Some(bins),
+            ..Default::default()
+        };
         let srv = thread::spawn(move || {
             let _ = serve_with_runtime(home, listener, token, 100, Some(1), runtime);
         });
