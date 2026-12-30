@@ -42,6 +42,15 @@ fn strings_of(name: &str, lang: &str) -> Strings {
     out
 }
 
+/// The blocks of strings of the page: `I18N` and one `..._I18N` for each topic.
+fn blocks_of_strings() -> Vec<&'static str> {
+    UI_APP_JS
+        .lines()
+        .filter_map(|line| line.strip_prefix("  const ")?.strip_suffix(" = {"))
+        .filter(|name| *name == "I18N" || name.ends_with("_I18N"))
+        .collect()
+}
+
 /// The `{name}` placeholders of a string, sorted.
 fn placeholders(value: &str) -> Vec<String> {
     let mut found: Vec<String> = value
@@ -99,8 +108,12 @@ fn assert_same_strings(en: &Strings, ko: &Strings) {
 
 #[test]
 fn the_other_pages_have_the_same_strings_in_both_languages_and_use_no_unknown_one() {
-    let mut known = BTreeSet::new();
+    let blocks = blocks_of_strings();
     for name in ["I18N", "TEAM_I18N", "HOSTING_I18N"] {
+        assert!(blocks.contains(&name), "no block {name}");
+    }
+    let mut known = BTreeSet::new();
+    for name in blocks {
         let en = strings_of(name, "en");
         assert_same_strings(&en, &strings_of(name, "ko"));
         known.extend(en.into_keys());
