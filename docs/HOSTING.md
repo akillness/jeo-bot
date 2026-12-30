@@ -267,6 +267,7 @@ If you try something else, the device shows "This change needs the computer that
 
 - A device can only choose folders that you already gave to that bot. This is also true for sessions.
 - The page never shows stored API keys, on any device.
+- A device sees your folders in a short form, for example `~/notes` or `.../project`, because a full path contains the name of your account. E-mail addresses in texts are hidden there too, except when you confirm a message from Slack or Discord: that one is shown as it came.
 - Signing in with the access token on the public address gives the same limited rights as a paired device.
 
 ## Manage your devices
