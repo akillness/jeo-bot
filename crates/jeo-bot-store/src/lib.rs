@@ -110,6 +110,9 @@ pub enum StoreError {
     RouterPolicy(#[from] RouterPolicyError),
     #[error("{0}")]
     TeamPolicy(#[from] TeamPolicyError),
+    /// The stored `team.json` cannot be read, or breaks its own rules.
+    #[error("team.json cannot be used ({0})")]
+    TeamFile(String),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("io error: {0}")]

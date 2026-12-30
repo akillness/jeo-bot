@@ -246,7 +246,7 @@ impl BotOrchestrator {
         let run = run.filter(|r| !r.state.is_terminal()).ok_or_else(gone)?;
         let today = self
             .team_config()
-            .map_err(|_| stop(code::NOT_ON_TEAM, "the team settings cannot be read"))?;
+            .map_err(|e| stop(code::NOT_ON_TEAM, &e.to_string()))?;
         if link.kind == DelegationTaskKind::Item {
             let coding = task.execution_options.role == Some(AgentRole::Coding);
             let slug = task.bot_slug.as_str();

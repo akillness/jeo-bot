@@ -638,3 +638,32 @@ fn stopping_jeobts_does_not_count_as_a_word_of_the_owner() {
     let renamed = t.item(&id, 2);
     assert_eq!(renamed.ask_owner, Some(OwnerQuestion::OutcomeUnknown));
 }
+
+#[test]
+fn a_chat_says_that_the_settings_of_the_team_are_broken() {
+    let t = Team::new();
+    let ask = |bot: &str, model: Option<&str>| {
+        let mut chat = chat_to_host("research the tides");
+        chat.bot_slug = bot.into();
+        chat.opts.ask.model = model.map(str::to_string);
+        match t.orch.submit_chat_or_team(None, chat).unwrap() {
+            ChatOutcome::Task { notice, .. } => notice,
+            ChatOutcome::Run(_) => panic!("no team without settings"),
+        }
+    };
+    let config = t.orch.home.team_config_path();
+    fs::write(&config, "{ broken").unwrap();
+    let notice = ask(HOST, None).unwrap();
+    assert!(
+        notice.starts_with("The team could not take this message, so @boss answers itself (team.json cannot be used (key must be a string"),
+        "{notice}"
+    );
+    // Whoever chose a model did not want the team.
+    assert_eq!(ask(HOST, Some("gpt")), None);
+
+    let error = t.orch.team_config().unwrap_err().to_string();
+    assert!(error.starts_with("team.json cannot be used ("), "{error}");
+    fs::write(&config, r#"{"max_items": 0}"#).unwrap();
+    let error = t.orch.team_config().unwrap_err().to_string();
+    assert!(error.starts_with("team.json cannot be used ("), "{error}");
+}

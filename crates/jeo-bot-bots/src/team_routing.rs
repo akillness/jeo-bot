@@ -166,15 +166,16 @@ impl BotOrchestrator {
     ) -> Result<TeamTry, BotsError> {
         let alone = Ok(TeamTry::HostAnswers(None));
         let text = chat.prompt.trim();
-        // Broken team settings only matter to the team's own chat, but which bot that is
-        // cannot be told then, so such a message goes to its bot without a word.
-        let Ok(cfg) = self.team_config() else {
-            return alone;
-        };
-        let team_chat = cfg.enabled && cfg.auto_delegate && cfg.is_host(&chat.bot_slug);
+        // Which bot leads the team cannot be told from broken settings, so every bot says that
+        // they are broken.
+        let cfg = self.team_config();
+        let team_chat = cfg.as_ref().map_or(true, |cfg| {
+            cfg.enabled && cfg.auto_delegate && cfg.is_host(&chat.bot_slug)
+        });
         if text.is_empty() || !team_chat || !self.is_plain_chat(chat)? {
             return alone;
         }
+        cfg?;
         let dry_run = chat.opts.ask.dry_run || executor.is_some_and(TaskExecutor::is_dry_run);
         let gate = self.team_gate(text, dry_run)?;
         let notice = ChatNotice {
