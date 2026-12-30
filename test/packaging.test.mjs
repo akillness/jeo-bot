@@ -115,6 +115,7 @@ test("install.sh installs the pinned binary and refuses anything else", { skip }
   };
   const install = async (env = {}) => {
     const proc = spawn("sh", [path.join(assets, "install.sh")], {
+      cwd: dir,
       env: {
         PATH: process.env.PATH,
         HOME: home,
@@ -139,6 +140,11 @@ test("install.sh installs the pinned binary and refuses anything else", { skip }
   assert.deepEqual(fs.readdirSync(binDir).sort(), ["jb", "jbs", "jeobts"]);
   assert.equal(spawnSync(path.join(binDir, "jb"), { encoding: "utf8" }).stdout, "JeoBts v9.8.7\n");
 
+  // A relative directory on PATH would run whatever a cloned repository puts there.
+  const relative = await install({ JEO_BOT_HOME: "state", CDPATH: home });
+  assert.equal(relative.status, 0, relative.output);
+  assert.ok(relative.output.includes(`export PATH="${fs.realpathSync(dir)}/state/bin:`), relative.output);
+
   // Neither a changed file nor one that cannot run may replace the working install.
   body = good.replace("9.8.7", "6.6.6");
   const tampered = await install();
@@ -157,6 +163,37 @@ test("install.sh installs the pinned binary and refuses anything else", { skip }
   const template = spawnSync("sh", [path.join(root, "packaging/install.sh")], { encoding: "utf8" });
   assert.equal(template.status, 1);
   assert.match(template.stderr, /unreleased template/);
+});
+
+const pwsh = spawnSync("pwsh", ["-NoProfile", "-Command", "1"]).status === 0;
+
+test("install.ps1 prints a PATH command that works for every directory", { skip: skip || (pwsh ? false : "needs PowerShell") }, async (t) => {
+  const dir = fs.realpathSync(makeTempDir(t, "install-ps1"));
+  const body = "a Windows binary";
+  const assets = { "win32-x64": { sha256: sha256(body) } };
+  fs.writeFileSync(path.join(dir, "native-manifest.json"), JSON.stringify({ version: "9.8.7", assets }));
+  assert.equal(spawnSync(process.execPath, [path.join(root, "packaging/render-install-scripts.mjs"), dir]).status, 0);
+  const server = http.createServer((req, res) => res.end(req.url === "/v9.8.7/jbs-win32-x64.exe" ? body : ""));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+
+  // Neither a relative directory nor a user called O'Brien may break the printed command.
+  const proc = spawn("pwsh", ["-NoProfile", "-File", path.join(dir, "install.ps1")], {
+    cwd: dir,
+    env: {
+      PATH: process.env.PATH,
+      HOME: dir,
+      PROCESSOR_ARCHITECTURE: "AMD64",
+      JEO_BOT_HOME: "O'Brien",
+      JEO_BOT_DOWNLOAD_BASE: `http://127.0.0.1:${server.address().port}`,
+    },
+  });
+  let output = "";
+  proc.stdout.on("data", (chunk) => (output += chunk));
+  proc.stderr.on("data", (chunk) => (output += chunk));
+  assert.equal(await new Promise((resolve) => proc.on("close", resolve)), 0, output);
+  assert.equal(fs.readFileSync(path.join(dir, "O'Brien/bin/jbs.exe"), "utf8"), body);
+  assert.ok(output.includes(` + ';${dir}/O''Brien/bin', 'User')`), output);
 });
 
 // Stands in for the GitHub CLI: a release is a folder, "draft" is a file next to it. The file

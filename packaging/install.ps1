@@ -34,11 +34,11 @@
     }
     $url = "$base/v$version/jbs-$target.exe"
     $stateDir = if ($env:JEO_BOT_HOME) { $env:JEO_BOT_HOME } else { Join-Path $HOME '.jeo-bot' }
-    $dir = Join-Path $stateDir 'bin'
+    # The full path, because a relative directory must not get into PATH.
+    $dir = (New-Item -ItemType Directory -Force (Join-Path $stateDir 'bin')).FullName
     $exe = Join-Path $dir 'jbs.exe'
     $tmp = Join-Path $dir ".jbs-$([guid]::NewGuid()).tmp"
 
-    New-Item -ItemType Directory -Force $dir | Out-Null
     try {
         Write-Host "Downloading JeoBts v$version for $target"
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -58,7 +58,8 @@
 
     Write-Host "Installed JeoBts v$version to $exe"
     if (($env:Path -split ';') -notcontains $dir) {
+        $quoted = $dir.Replace("'", "''")
         Write-Host "To run it as 'jbs', add it to your PATH and open a new terminal:"
-        Write-Host "  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ';$dir', 'User')"
+        Write-Host "  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ';$quoted', 'User')"
     }
 }

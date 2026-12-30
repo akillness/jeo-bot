@@ -45,6 +45,7 @@ main() {
   dir="${JEO_BOT_HOME:-$HOME/.jeo-bot}/bin"
 
   (umask 077 && mkdir -p "$dir")
+  dir=$(unset CDPATH && cd -- "$dir" && pwd) # a relative directory must not get into PATH
   tmp=$(mktemp "$dir/.jbs.XXXXXX")
   trap 'rm -f "$tmp"' EXIT
   trap 'exit 1' HUP INT TERM
