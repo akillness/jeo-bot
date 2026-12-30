@@ -2777,15 +2777,15 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                         .effective_thinking
                         .unwrap_or(t.requested_thinking)
                         .as_str();
-                    println!(
-                        "#{:<4} {:<7} @{:<12} think:{:<6} fb:{} {}",
+                    let label = format!(
+                        "#{:<4} {:<7} @{:<12} think:{:<6} fb:{} ",
                         t.id,
                         t.state.short_pill(),
                         tui::render::written_text(&t.bot_slug),
                         think,
-                        t.fallback_count,
-                        tui::render::written_text(&t.title)
+                        t.fallback_count
                     );
+                    println!("{}", tui::render::question_text(&label, &t.title));
                 }
             }
             Ok(())
@@ -2819,13 +2819,13 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                     .unwrap()
                 );
             } else {
-                println!(
-                    "#{} [{}] @{} {}",
+                let label = format!(
+                    "#{} [{}] @{} ",
                     task.id,
                     task.state.short_pill(),
-                    tui::render::written_text(&task.bot_slug),
-                    tui::render::written_text(&task.title)
+                    tui::render::written_text(&task.bot_slug)
                 );
+                println!("{}", tui::render::question_text(&label, &task.title));
                 println!("  Mode:     {}", tui::render::written_text(&task.mode));
                 println!(
                     "  Thinking: requested={} effective={}",
@@ -3324,13 +3324,13 @@ fn run_repl_io<R: BufRead, W: Write>(
                 }
                 "/tasks" => {
                     for t in orch.list_tasks(None, None, 20).unwrap_or_default() {
-                        println!(
-                            "  #{} [{}] @{} {}",
+                        let label = format!(
+                            "  #{} [{}] @{} ",
                             t.id,
                             t.state.short_pill(),
-                            tui::render::written_text(&t.bot_slug),
-                            tui::render::written_text(&t.title)
+                            tui::render::written_text(&t.bot_slug)
                         );
+                        println!("{}", tui::render::question_text(&label, &t.title));
                     }
                 }
                 "/status" => {
