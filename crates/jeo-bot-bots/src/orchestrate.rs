@@ -2,13 +2,15 @@
 //! of delegation runs. Nothing here waits for a model. `start_team_run` only stores a run in
 //! state `planning`; the coordinator moves it forward through `advance_team_run`.
 
+use crate::team_routing::simple_health;
 use crate::{BotOrchestrator, BotsError, CreateBotParams};
 use jeo_bot_policy::{can_dispatch_in_session, validate_team_config};
 use jeo_bot_store::{ensure_private_dir, NewDelegationInput, StoreError};
 pub use jeo_bot_types::TeamWorkerOverview;
 use jeo_bot_types::{
     team_template, AccessMode, BotConfig, DelegationOrigin, DelegationRun, DelegationState,
-    RouteReason, TeamConfigFile, TeamTemplate, TeamWorker, WorkerScore, BOT_AVATAR_IDS,
+    GateDecision, RequestShape, RouteReason, TeamConfigFile, TeamTemplate, TeamWorker, WorkerScore,
+    BOT_AVATAR_IDS,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -25,6 +27,9 @@ pub struct StartRunParams {
     pub dry_run: bool,
     /// Canned model replies for tests and demos; kept with the run.
     pub mock_replies: BTreeMap<String, String>,
+    /// What `decide_team_gate` said about a chat message; `None` = the owner asked for the
+    /// team.
+    pub gate: Option<GateDecision>,
 }
 
 /// What one `advance_team_run` step did.
@@ -53,7 +58,32 @@ impl BotOrchestrator {
         cfg: TeamConfigFile,
         expected_updated_at: Option<&str>,
     ) -> Result<TeamConfigFile, BotsError> {
-        let cfg = cfg.normalized();
+        Ok(self.save_team_config_and_clean(cfg, expected_updated_at)?.0)
+    }
+
+    /// `save_team_config`, which also returns what a bot that left the roster took with it
+    /// from groups and rules, in words the owner can read.
+    pub fn save_team_config_and_clean(
+        &self,
+        cfg: TeamConfigFile,
+        expected_updated_at: Option<&str>,
+    ) -> Result<(TeamConfigFile, Vec<String>), BotsError> {
+        self.checked_team_config(&cfg)?;
+        Ok(self
+            .home
+            .save_team_config_and_clean(&cfg, expected_updated_at)?)
+    }
+
+    /// The settings as they would be saved, or why they cannot be.
+    pub(crate) fn checked_team_config(
+        &self,
+        cfg: &TeamConfigFile,
+    ) -> Result<TeamConfigFile, BotsError> {
+        let mut cfg = cfg.normalized();
+        // A file that no longer loads may be replaced, so it is no reason to refuse.
+        if let Ok(Some(stored)) = self.home.load_team_config() {
+            cfg.remove_missing_workers(&stored);
+        }
         validate_team_config(&cfg).map_err(StoreError::from)?;
         let listed = cfg.workers.iter().map(|w| &w.slug).chain(&cfg.host_slug);
         for slug in listed {
@@ -63,13 +93,16 @@ impl BotOrchestrator {
                 )));
             }
         }
-        Ok(self.home.save_team_config(&cfg, expected_updated_at)?)
+        Ok(cfg)
     }
 
     /// Every bot, with its place in the team and whether it can take work right now.
     pub fn team_worker_overview(&self) -> Result<Vec<TeamWorkerOverview>, BotsError> {
         let cfg = self.team_config()?;
         let bots = self.home.list_bots()?;
+        let db = self.home.open_db()?;
+        let active = db.active_tasks_by_bot()?;
+        let attempts = db.recent_attempts(1)?;
         Ok(bots
             .into_iter()
             .map(|bot| {
@@ -91,6 +124,10 @@ impl BotOrchestrator {
                     slug: bot.slug,
                     name: bot.name,
                     avatar: bot.avatar,
+                    health: worker.map(|w| simple_health(w, eligible, &active, &attempts)),
+                    // Router track: the starter role whose words count for a bot without
+                    // skills.
+                    borrowed_role: None,
                 }
             })
             .collect())
@@ -100,11 +137,18 @@ impl BotOrchestrator {
     /// pick unless `source` is `fallback_host`. For now this only counts the skills that
     /// appear in the text; the delegation engine replaces it with the real router.
     pub fn preview_worker_route(&self, text: &str) -> Result<RouteReason, BotsError> {
+        self.score_workers(&self.team_config()?, text)
+    }
+
+    pub(crate) fn score_workers(
+        &self,
+        cfg: &TeamConfigFile,
+        text: &str,
+    ) -> Result<RouteReason, BotsError> {
         let text = text.trim().to_lowercase();
         if text.is_empty() {
             return Err(BotsError::InvalidArg("text cannot be empty".to_string()));
         }
-        let cfg = self.team_config()?;
         let mut ranked = Vec::with_capacity(cfg.workers.len());
         for worker in &cfg.workers {
             let bot = self.find_bot(&worker.slug)?;
@@ -156,11 +200,20 @@ impl BotOrchestrator {
             confidence,
             detail,
             candidates,
+            ..RouteReason::default()
         })
     }
 
     /// Store a new run in state `planning` and return at once.
     pub fn start_team_run(&self, p: StartRunParams) -> Result<DelegationRun, BotsError> {
+        if p.gate
+            .as_ref()
+            .is_some_and(|g| g.shape == RequestShape::Direct)
+        {
+            return Err(BotsError::InvalidArg(
+                "the host answers this message itself; it needs no team run".to_string(),
+            ));
+        }
         let config = self.team_config()?;
         if !config.enabled {
             return Err(BotsError::InvalidArg(
@@ -193,6 +246,7 @@ impl BotOrchestrator {
             request: p.request,
             config,
             mock_replies: p.mock_replies,
+            gate: p.gate,
         })?)
     }
 
@@ -378,7 +432,7 @@ fn add_to_team(cfg: &mut TeamConfigFile, templates: &[TeamTemplate]) -> bool {
             continue;
         }
         if template.id == HOST_TEMPLATE_ID && cfg.host_slug.is_none() {
-            cfg.workers.retain(|w| w.slug != template.id);
+            cfg.remove_worker(template.id);
             cfg.host_slug = Some(template.id.to_string());
         } else if cfg.worker(template.id).is_none() {
             cfg.workers.push(template.to_worker());
@@ -391,7 +445,7 @@ fn add_to_team(cfg: &mut TeamConfigFile, templates: &[TeamTemplate]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::EditBotParams;
     use jeo_bot_store::{
@@ -403,9 +457,9 @@ mod tests {
     };
     use std::fs;
 
-    struct TempOrch {
+    pub(crate) struct TempOrch {
         dir: PathBuf,
-        orch: BotOrchestrator,
+        pub(crate) orch: BotOrchestrator,
     }
 
     impl TempOrch {
@@ -419,7 +473,7 @@ mod tests {
         }
 
         /// The full starter team, switched on.
-        fn with_team(tag: &str) -> Self {
+        pub(crate) fn with_team(tag: &str) -> Self {
             let t = Self::new(tag);
             let all: Vec<String> = BOT_AVATAR_IDS.iter().map(|s| s.to_string()).collect();
             let mut cfg = t.orch.install_team_templates(&all).unwrap();
@@ -428,7 +482,7 @@ mod tests {
             t
         }
 
-        fn db(&self) -> StateDb {
+        pub(crate) fn db(&self) -> StateDb {
             self.orch.home.open_db().unwrap()
         }
     }
@@ -443,17 +497,18 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
-    fn params(request: &str) -> StartRunParams {
+    pub(crate) fn params(request: &str) -> StartRunParams {
         StartRunParams {
             request: request.into(),
             session_id: None,
             origin: DelegationOrigin::Cli,
             dry_run: true,
             mock_replies: BTreeMap::new(),
+            gate: None,
         }
     }
 
-    fn start_child(db: &StateDb, run: &DelegationRun, worker: &str) -> TaskRecord {
+    pub(crate) fn start_child(db: &StateDb, run: &DelegationRun, worker: &str) -> TaskRecord {
         let items = db
             .insert_delegation_items(
                 &run.id,
@@ -467,8 +522,7 @@ mod tests {
         let route = RouteReason {
             source: "skills".into(),
             confidence: 1.0,
-            detail: String::new(),
-            candidates: Vec::new(),
+            ..RouteReason::default()
         };
         db.set_item_route(items[0].id, worker, &route).unwrap();
         db.update_delegation_state(
@@ -483,6 +537,7 @@ mod tests {
             &run.id,
             DelegatedTaskLink::Item {
                 item_id: items[0].id,
+                lane: "auto",
             },
             NewTaskInput {
                 bot_slug: worker.into(),

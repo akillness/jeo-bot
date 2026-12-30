@@ -14,6 +14,8 @@ pub mod router;
 pub use router::*;
 pub mod tasks;
 pub use tasks::*;
+pub mod team_routing;
+pub use team_routing::*;
 
 use chrono::{DateTime, TimeZone, Utc};
 pub use jeo_bot_agent::{
