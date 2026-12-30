@@ -2617,10 +2617,10 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                         "#{:<4} {:<7} @{:<12} think:{:<6} fb:{} {}",
                         t.id,
                         t.state.short_pill(),
-                        tui::render::sanitize_terminal_text(&t.bot_slug),
+                        tui::render::written_text(&t.bot_slug),
                         think,
                         t.fallback_count,
-                        tui::render::sanitize_terminal_text(&t.title)
+                        tui::render::written_text(&t.title)
                     );
                 }
             }
@@ -2659,36 +2659,29 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                     "#{} [{}] @{} {}",
                     task.id,
                     task.state.short_pill(),
-                    tui::render::sanitize_terminal_text(&task.bot_slug),
-                    tui::render::sanitize_terminal_text(&task.title)
+                    tui::render::written_text(&task.bot_slug),
+                    tui::render::written_text(&task.title)
                 );
-                println!(
-                    "  Mode:     {}",
-                    tui::render::sanitize_terminal_text(&task.mode)
-                );
+                println!("  Mode:     {}", tui::render::written_text(&task.mode));
                 println!(
                     "  Thinking: requested={} effective={}",
                     task.requested_thinking,
                     task.effective_thinking.map(|t| t.as_str()).unwrap_or("-")
                 );
                 if let Some(ref note) = task.thinking_note {
-                    println!("  Note:     {}", tui::render::sanitize_terminal_text(note));
+                    println!("  Note:     {}", tui::render::written_text(note));
                 }
                 if let Some(ref q) = task.confirm_question {
-                    println!("  Confirm:  {}", tui::render::sanitize_terminal_text(q));
+                    println!("  Confirm:  {}", tui::render::written_text(q));
                     for (idx, opt) in task.confirm_options.iter().enumerate() {
-                        println!(
-                            "    {}. {}",
-                            idx + 1,
-                            tui::render::sanitize_terminal_text(opt)
-                        );
+                        println!("    {}. {}", idx + 1, tui::render::written_text(opt));
                     }
                 }
                 if let Some(ref text) = task.result_text {
-                    println!("\n{}", tui::render::sanitize_terminal_text(text));
+                    println!("\n{}", tui::render::written_text(text));
                 }
                 if let Some(ref err) = task.error_text {
-                    println!("\nerror: {}", tui::render::sanitize_terminal_text(err));
+                    println!("\nerror: {}", tui::render::written_text(err));
                 }
                 if !events.is_empty() {
                     println!("\nEvents:");
@@ -2696,8 +2689,8 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                         println!(
                             "  [{}] {}: {}",
                             ev.id,
-                            tui::render::sanitize_terminal_text(&ev.event_kind),
-                            tui::render::sanitize_terminal_text(&ev.message)
+                            tui::render::written_text(&ev.event_kind),
+                            tui::render::written_text(&ev.message)
                         );
                     }
                 }
@@ -3170,8 +3163,8 @@ fn run_repl_io<R: BufRead, W: Write>(
                             "  #{} [{}] @{} {}",
                             t.id,
                             t.state.short_pill(),
-                            tui::render::sanitize_terminal_text(&t.bot_slug),
-                            tui::render::sanitize_terminal_text(&t.title)
+                            tui::render::written_text(&t.bot_slug),
+                            tui::render::written_text(&t.title)
                         );
                     }
                 }

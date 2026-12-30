@@ -1,7 +1,7 @@
 //! Plain sentences and tables for `jbs team`. The sentences are fixed templates, the same as on
 //! the Team page of the Web UI; no model writes them.
 
-use crate::tui::render::sanitize_terminal_text;
+use crate::tui::render::written_text;
 use jeo_bot_bots::{BotOrchestrator, NOT_ROUTED, NO_AI};
 use jeo_bot_types::{
     Acceptance, DelegationRun, DelegationState, GateDecision, JevRouteEvidence, JevRuntimeMode,
@@ -42,7 +42,7 @@ impl Names {
 
 /// Untrusted text on one line.
 pub(super) fn one_line(text: &str) -> String {
-    let clean = sanitize_terminal_text(text);
+    let clean = written_text(text);
     clean.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -59,7 +59,7 @@ pub(super) fn short(text: &str, max_chars: usize) -> String {
 /// Untrusted text of several lines, moved to the right.
 pub(super) fn indented(text: &str, by: usize) -> String {
     let pad = " ".repeat(by);
-    let clean = sanitize_terminal_text(text.trim());
+    let clean = written_text(text.trim());
     let lines = clean.lines().map(|l| match l.trim_end() {
         "" => String::new(),
         line => format!("{pad}{line}"),

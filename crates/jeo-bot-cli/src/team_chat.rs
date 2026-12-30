@@ -2,7 +2,7 @@
 
 mod card;
 
-use crate::tui::render::sanitize_tui_text;
+use crate::tui::render::{sanitize_tui_text, written_text};
 use crate::tui::state::TuiLang;
 use crate::tui::TuiApp;
 use crate::ReplHistory;
@@ -644,7 +644,7 @@ fn open_points(orch: &BotOrchestrator, run: &DelegationRun, no: Option<usize>) -
     let mut points = Vec::new();
     for task in parked_tasks(orch, run) {
         let question = task.confirm_question.as_deref().unwrap_or("Confirm?");
-        points.push(sanitize_tui_text(question));
+        points.push(written_text(question));
         let options = task.confirm_options.iter().enumerate();
         points
             .extend(options.map(|(i, option)| format!("/confirm {} {}  {option}", task.id, i + 1)));

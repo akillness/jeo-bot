@@ -31,7 +31,7 @@ use jeo_bot_bots::{
 };
 use jeo_bot_policy::env_filter::{is_invisible_or_bidi_char, REDACTED_LINE_MARKER};
 use jeo_bot_policy::{
-    can_dispatch_in_session, constant_time_eq, extract_room_mentions,
+    can_dispatch_in_session, clean_written_text, constant_time_eq, extract_room_mentions,
     is_valid_channel_poll_interval, redact_secrets, redact_secrets_and_pii,
     validate_agent_model_id, validate_bot_slug, validate_channel_id, validate_channel_name,
     validate_cli_agent_name, validate_coding_workspace_path, validate_env_var_name,
@@ -40,11 +40,11 @@ use jeo_bot_policy::{
 };
 use jeo_bot_store::{now_iso, random_hex, BotHome, StateDb, StoreError, SCHEMA_VERSION};
 use jeo_bot_types::{
-    mask_email_in_text, parse_execution_mode, redact_workspace_display, sanitize_agent_text,
-    AccessMode, AgentRole, BotConfig, BotSessionRecord, ChannelKind, ChannelListenerSnapshot,
-    CliAgentKind, DelegationOrigin, ExecutionMode, JevRuntimeMode, LoginRouterSnapshot,
-    RequestOrigin, RouterConfig, RouterProfile, SessionKind, SessionStatus, TaskEventRecord,
-    TaskRecord, TaskState, ThinkingLevel,
+    home_as_tilde, mask_email_in_text, parse_execution_mode, redact_workspace_display,
+    sanitize_agent_text, AccessMode, AgentRole, BotConfig, BotSessionRecord, ChannelKind,
+    ChannelListenerSnapshot, CliAgentKind, DelegationOrigin, ExecutionMode, JevRuntimeMode,
+    LoginRouterSnapshot, RequestOrigin, RouterConfig, RouterProfile, SessionKind, SessionStatus,
+    TaskEventRecord, TaskRecord, TaskState, ThinkingLevel,
 };
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
@@ -1161,7 +1161,11 @@ fn strip_ansi_and_controls(s: &str) -> Cow<'_, str> {
             out.push(ch);
             continue;
         }
-        if ch == '\r' || ch.is_control() || is_invisible_or_bidi_char(ch) {
+        // Persian and many emoji need the joiners. After an ASCII character one could only split
+        // a secret.
+        let joins = matches!(ch, '\u{200c}' | '\u{200d}')
+            && out.chars().next_back().is_some_and(|c| !c.is_ascii());
+        if !joins && (ch == '\r' || ch.is_control() || is_invisible_or_bidi_char(ch)) {
             continue;
         }
         out.push(ch);
@@ -2195,6 +2199,41 @@ pub(crate) fn sanitize_and_redact_evolve_text(s: &str, active_token: Option<&str
     redact_secrets_and_pii(&base).text
 }
 
+/// Text that a person has to read before they say yes to it: every word that the agent gets,
+/// with `~` for the owner's home folder. Secrets were taken out when the task was stored.
+fn card_text(raw: &str) -> String {
+    home_as_tilde(&clean_written_text(raw))
+}
+
+/// Whether this field of a waiting task, or of the event that asks about it, went through
+/// `card_text`. The scrubbers below would hide words that the agent gets.
+fn is_card_field(object: &Map<String, Value>, key: &str) -> bool {
+    let is = |field: &str| object.get(field).and_then(Value::as_str) == Some("needs_confirm");
+    match key {
+        "title" | "prompt" | "confirm_question" | "confirm_card" => is("state"),
+        "message" | "payload_json" => is("event_kind"),
+        _ => false,
+    }
+}
+
+fn without_active_token(v: &Value, active_token: Option<&str>) -> Value {
+    let Some(token) = active_token.filter(|t| !t.is_empty()) else {
+        return v.clone();
+    };
+    match v {
+        Value::String(s) => Value::String(s.replace(token, "[redacted]")),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| without_active_token(item, active_token))
+            .collect(),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, val)| (k.clone(), without_active_token(val, active_token)))
+            .collect(),
+        other => other.clone(),
+    }
+}
+
 fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -2229,8 +2268,11 @@ fn sanitize_and_redact_evolve_json_inner(
             let mut out = Map::with_capacity(map.len());
             for (k, val) in map {
                 let clean_key = sanitize_and_redact_evolve_text(k, active_token);
-                let clean_val =
-                    sanitize_and_redact_evolve_json_inner(val, Some(k.as_str()), active_token);
+                let clean_val = if is_card_field(map, k) {
+                    without_active_token(val, active_token)
+                } else {
+                    sanitize_and_redact_evolve_json_inner(val, Some(k.as_str()), active_token)
+                };
                 out.insert(clean_key, clean_val);
             }
             Value::Object(out)
@@ -2251,10 +2293,12 @@ pub(crate) fn sanitize_and_redact_json(v: &Value, active_token: Option<&str>) ->
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
             for (k, val) in map {
-                out.insert(
-                    sanitize_and_redact_text(k, active_token),
-                    sanitize_and_redact_json(val, active_token),
-                );
+                let clean_val = if is_card_field(map, k) {
+                    without_active_token(val, active_token)
+                } else {
+                    sanitize_and_redact_json(val, active_token)
+                };
+                out.insert(sanitize_and_redact_text(k, active_token), clean_val);
             }
             Value::Object(out)
         }
@@ -3623,19 +3667,17 @@ fn collect_task_workspaces(home: &BotHome, task: &TaskRecord) -> Vec<String> {
     workspaces
 }
 
-fn sanitize_json_strings_with_workspaces(val: &mut Value, workspaces: &[String]) {
+fn change_json_strings(val: &mut Value, change: &dyn Fn(&str) -> String) {
     match val {
-        Value::String(s) => {
-            *s = scrub_ui_text_with_workspaces(s, workspaces);
-        }
+        Value::String(s) => *s = change(s),
         Value::Array(arr) => {
             for item in arr {
-                sanitize_json_strings_with_workspaces(item, workspaces);
+                change_json_strings(item, change);
             }
         }
         Value::Object(map) => {
             for (_, v) in map.iter_mut() {
-                sanitize_json_strings_with_workspaces(v, workspaces);
+                change_json_strings(v, change);
             }
         }
         _ => {}
@@ -3643,10 +3685,14 @@ fn sanitize_json_strings_with_workspaces(val: &mut Value, workspaces: &[String])
 }
 
 fn sanitize_task_event_for_ui(ev: &TaskEventRecord, workspaces: &[String]) -> Value {
+    let clean = |s: &str| match ev.event_kind.as_str() {
+        "needs_confirm" => card_text(s),
+        _ => scrub_ui_text_with_workspaces(s, workspaces),
+    };
     let mut scrubbed = ev.clone();
-    scrubbed.message = scrub_ui_text_with_workspaces(&scrubbed.message, workspaces);
+    scrubbed.message = clean(&scrubbed.message);
     if let Some(ref mut payload) = scrubbed.payload_json {
-        sanitize_json_strings_with_workspaces(payload, workspaces);
+        change_json_strings(payload, &clean);
     }
     json!(scrubbed)
 }
@@ -3681,10 +3727,16 @@ fn sanitize_task_for_ui_with_workspaces(task: &TaskRecord, extra_workspaces: &[S
         .collect();
     // Only settings of the bot, with the folders in full.
     scrubbed.execution_options.confirmed_bot = None;
-    scrubbed.confirm_question = scrubbed
-        .confirm_question
-        .as_deref()
-        .map(|s| scrub_ui_text_with_workspaces(s, &workspaces));
+    let waits = task.state == TaskState::NeedsConfirm;
+    let clean = |s: &str| match waits {
+        true => card_text(s),
+        false => scrub_ui_text_with_workspaces(s, &workspaces),
+    };
+    scrubbed.confirm_question = scrubbed.confirm_question.as_deref().map(clean);
+    if waits {
+        scrubbed.title = card_text(&task.title);
+        scrubbed.prompt = card_text(&task.prompt);
+    }
     scrubbed.result_text = scrubbed
         .result_text
         .as_deref()
@@ -3696,12 +3748,13 @@ fn sanitize_task_for_ui_with_workspaces(task: &TaskRecord, extra_workspaces: &[S
     let card = scrubbed.execution_options.card.take();
     let mut out = json!(scrubbed);
     if let Some(card) = card {
-        // The facts of `confirm_question`, so that the page can ask in its own language.
+        // The facts of `confirm_question`, so that the page can ask in its own language. A
+        // card of an older version may lack the text although its title is only the start.
         let mut facts = json!(card);
-        if card.shows_prompt {
+        if card.shows_prompt || card.title != task.prompt {
             facts["text"] = json!(task.prompt);
         }
-        sanitize_json_strings_with_workspaces(&mut facts, &workspaces);
+        change_json_strings(&mut facts, &clean);
         out["confirm_card"] = facts;
     }
     out
@@ -16038,7 +16091,8 @@ exit 0
             !err_s.contains("/opt/custom") && err_s.contains(".../tool"),
             "{err_s}"
         );
-        // R4-L4: URLs and relative paths stay intact while standalone /opt/ and spaced /Volumes/ scrub cleanly.
+        // R4-L4: URLs and relative paths stay intact while standalone /opt/ paths go. After a space a
+        // new word may begin, which must not disappear with the path before it.
         assert_eq!(
             scrub_ui_text_with_workspaces("https://ex.com/opt/docs/x.html", &[]),
             "https://ex.com/opt/docs/x.html"
@@ -16053,7 +16107,7 @@ exit 0
         );
         assert_eq!(
             scrub_ui_text_with_workspaces("/Volumes/My Disk/secret/f.rs", &[]),
-            ".../f.rs"
+            ".../My Disk/secret/f.rs"
         );
 
         task.result_text = None;

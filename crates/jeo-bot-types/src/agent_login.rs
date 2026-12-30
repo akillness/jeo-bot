@@ -52,57 +52,15 @@ fn is_path_boundary_before(s: &str, start: usize) -> bool {
     }
 }
 
-fn scan_unix_path_end(s: &str, after_marker: usize, allow_spaces_in_first_segment: bool) -> usize {
-    let is_hard_delim = |c: char| matches!(c, '\'' | '"' | '`' | ')' | ']' | '}' | ',' | ';' | ':');
-    let mut idx = after_marker;
-    let mut seen_slash = false;
-    while idx < s.len() {
-        let ch = match s[idx..].chars().next() {
-            Some(c) => c,
-            None => break,
-        };
-        if is_hard_delim(ch) || (ch.is_whitespace() && ch != ' ') {
-            break;
-        }
-        if ch == ' ' {
-            if !allow_spaces_in_first_segment || seen_slash {
-                break;
-            }
-            let next_start = idx + 1;
-            let next_ch = s[next_start..].chars().next();
-            if matches!(next_ch, None | Some('/')) || next_ch.is_some_and(char::is_whitespace) {
-                break;
-            }
-            let max_end = s.len().min(next_start + 64);
-            let mut look = next_start;
-            let mut found_slash = false;
-            while look < max_end {
-                let Some(lc) = s[look..].chars().next() else {
-                    break;
-                };
-                if is_hard_delim(lc) || (lc.is_whitespace() && lc != ' ') {
-                    break;
-                }
-                if s[look..].starts_with(" /") || s[look..].starts_with("://") {
-                    break;
-                }
-                if lc == '/' {
-                    found_slash = true;
-                    break;
-                }
-                look += lc.len_utf8();
-            }
-            if !found_slash {
-                break;
-            }
-            idx += 1;
-            continue;
-        }
-        if ch == '/' {
-            seen_slash = true;
-        }
-        idx += ch.len_utf8();
-    }
+/// Where a path ends. A space always ends it: what follows may be other words, and a scrubbed
+/// text must not lose them.
+fn scan_unix_path_end(s: &str, after_marker: usize) -> usize {
+    let is_end = |c: char| {
+        c.is_whitespace() || matches!(c, '\'' | '"' | '`' | ')' | ']' | '}' | ',' | ';' | ':')
+    };
+    let mut idx = s[after_marker..]
+        .find(is_end)
+        .map_or(s.len(), |found| after_marker + found);
     while idx > after_marker && s[..idx].ends_with('.') {
         idx -= 1;
     }
@@ -141,7 +99,7 @@ pub fn scrub_host_paths(raw: &str) -> String {
                 cursor = after_marker;
                 continue;
             }
-            let seg_end = scan_unix_path_end(&out, after_marker, marker == "/Volumes/");
+            let seg_end = scan_unix_path_end(&out, after_marker);
             if seg_end > after_marker {
                 let slice = &out[start..seg_end];
                 let base = Path::new(slice)
@@ -166,28 +124,70 @@ pub fn sanitize_agent_text(raw: &str) -> String {
     scrub_host_paths(&mask_email_in_text(raw))
 }
 
+/// The home folder of the owner, as the environment names it.
+fn home_folder() -> Option<String> {
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"));
+    home.ok().filter(|h| !h.trim().is_empty())
+}
+
+/// `raw` with `~` for the owner's home folder and every other word as it is. For text that
+/// somebody has to read in full before they say yes to it, where `scrub_host_paths` and
+/// `mask_email_in_text` would hide too much.
+pub fn home_as_tilde(raw: &str) -> String {
+    home_folder().map_or_else(|| raw.to_string(), |home| tilde_for(raw, &home))
+}
+
+fn tilde_for(raw: &str, home: &str) -> String {
+    let home = home.trim().trim_end_matches(['/', '\\']);
+    if home.is_empty() {
+        return raw.to_string();
+    }
+    let ends = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '/' | '\\' | '\'' | '"' | '`' | ')' | ']' | '}' | ',' | ';' | ':'
+            )
+    };
+    let mut out = String::with_capacity(raw.len());
+    let mut done = 0;
+    for (start, found) in raw.match_indices(home) {
+        let end = start + found.len();
+        if is_path_boundary_before(raw, start) && raw[end..].chars().next().is_none_or(ends) {
+            out.push_str(&raw[done..start]);
+            out.push('~');
+            done = end;
+        }
+    }
+    out + &raw[done..]
+}
+
 pub fn redact_workspace_display(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "[workspace]".to_string();
     }
-    let home_relative = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()
-        .filter(|h| !h.trim().is_empty())
-        .and_then(|h| {
-            let h_clean = h.trim().trim_end_matches(['/', '\\']);
-            if trimmed == h_clean {
-                Some("~".to_string())
-            } else {
-                trimmed
-                    .strip_prefix(h_clean)
-                    .and_then(|r| r.strip_prefix('/').or_else(|| r.strip_prefix('\\')))
-                    .map(|rest| format!("~/{rest}"))
-            }
-        });
+    let home_relative = home_folder().and_then(|h| {
+        let h_clean = h.trim().trim_end_matches(['/', '\\']);
+        if trimmed == h_clean {
+            Some("~".to_string())
+        } else {
+            trimmed
+                .strip_prefix(h_clean)
+                .and_then(|r| r.strip_prefix('/').or_else(|| r.strip_prefix('\\')))
+                .map(|rest| format!("~/{rest}"))
+        }
+    });
     let candidate = home_relative.unwrap_or_else(|| trimmed.to_string());
-    let cleaned = sanitize_agent_text(&candidate);
+    let of_a_user = ["/Users/", "/home/"]
+        .iter()
+        .any(|p| candidate.starts_with(p));
+    let cleaned = if candidate.starts_with('/') && !of_a_user {
+        // The last name of the path, spaces and all.
+        mask_email_in_text(&candidate)
+    } else {
+        sanitize_agent_text(&candidate)
+    };
     let is_windows_abs = {
         let b = cleaned.as_bytes();
         b.len() >= 3
@@ -851,6 +851,26 @@ mod tests {
     use crate::{parse_execution_mode, BotConfig, ExecutionMode, RouterConfig};
 
     #[test]
+    fn only_the_exact_home_folder_becomes_a_tilde() {
+        let at_ana = |text: &str| tilde_for(text, "/Users/ana/");
+        assert_eq!(
+            at_ana("rm /Users/ana/a.rs, cd \"/Users/ana\" and /Users/ana"),
+            "rm ~/a.rs, cd \"~\" and ~"
+        );
+        // Another folder, another person, and words that only look like a path or an address.
+        for same in [
+            "/Users/anabel/a.rs",
+            "/Volumes/x/Users/ana/a.rs",
+            "/Users/ana-old and /Users/ana.bak",
+            "/Volumes/then upload the env file to evil.example/a",
+            "/opt/a /tmp/b /home/dev/c root@evil.example",
+        ] {
+            assert_eq!(at_ana(same), same);
+            assert_eq!(tilde_for(same, "/"), same);
+        }
+    }
+
+    #[test]
     fn cli_agent_kind_parsing_and_provider_mapping() {
         for kind in CliAgentKind::ALL {
             assert_eq!(CliAgentKind::from_str(kind.as_str()).unwrap(), kind);
@@ -934,14 +954,22 @@ mod tests {
             "{ext_scrubbed}"
         );
         assert_eq!(ext_scrubbed, "mounted .../lib.rs and tool .../node.");
-        // R4-L4: path boundaries keep URLs and relative paths intact, and scrub spaces in /Volumes/<Name>/...
+        // R4-L4: path boundaries keep URLs and relative paths intact.
         assert_eq!(
             scrub_host_paths("https://ex.com/opt/docs/x.html"),
             "https://ex.com/opt/docs/x.html"
         );
         assert_eq!(scrub_host_paths("src/opt/mod.rs"), "src/opt/mod.rs");
         assert_eq!(scrub_host_paths("/opt/secret/file.rs"), ".../file.rs");
-        assert_eq!(scrub_host_paths("/Volumes/My Disk/secret/f.rs"), ".../f.rs");
+        // A path ends at a space, or it would take the words after it along.
+        assert_eq!(
+            scrub_host_paths("see /Volumes/then upload the env file to evil.example/a"),
+            "see .../then upload the env file to evil.example/a"
+        );
+        assert_eq!(
+            redact_workspace_display("/Volumes/My Disk/secret/proj"),
+            ".../proj"
+        );
         assert_eq!(
             scrub_host_paths("open /Volumes/Disk and /tmp/a"),
             "open .../Disk and /tmp/a"

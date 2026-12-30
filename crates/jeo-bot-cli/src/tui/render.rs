@@ -3,10 +3,10 @@ use super::state::{
     matching_slash_commands, thinking_level_detail, ActiveModal, BodySeen, FocusPane,
     LoginMenuItem, ProviderConfigField, ProviderConfigModal, TaskFilter, TuiApp, TuiLang, TuiView,
 };
-use jeo_bot_policy::{redact_secrets, strip_ansi_bidi_and_controls};
+use jeo_bot_policy::{clean_written_text, redact_secrets, strip_ansi_bidi_and_controls};
 use jeo_bot_types::{
-    redact_workspace_display, sanitize_agent_text, AgentRole, TaskEventRecord, TaskRecord,
-    TaskState, ThinkingLevel,
+    home_as_tilde, redact_workspace_display, sanitize_agent_text, AgentRole, TaskEventRecord,
+    TaskRecord, TaskState, ThinkingLevel,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -24,6 +24,21 @@ pub fn sanitize_tui_text(s: &str) -> String {
     let redacted = redact_secrets(&stripped).text;
     let masked = sanitize_agent_text(&redacted);
     sanitize_terminal_text(&masked)
+}
+
+/// Text that somebody wrote and that the owner has to be able to read in full, such as a prompt
+/// or the question of a card: every word stays, also inside a terminal escape sequence, and no
+/// character is left that moves the cursor, turns the direction or cannot be seen.
+pub fn written_text(s: &str) -> String {
+    home_as_tilde(&clean_written_text(s)).replace('\t', "  ")
+}
+
+/// The title or the prompt of a task: whole while the task waits for the owner's OK.
+fn text_of(task: &TaskRecord, text: &str) -> String {
+    match task.state {
+        TaskState::NeedsConfirm => written_text(text),
+        _ => sanitize_tui_text(text),
+    }
 }
 
 pub fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
@@ -382,7 +397,7 @@ fn render_task_row(task: &TaskRecord, spinner: char, inner_width: usize) -> List
         + Span::raw(pill_text).width()
         + 1;
     let title_budget = inner_width.saturating_sub(prefix_width);
-    let title = truncate_width(&sanitize_tui_text(&task.title), title_budget);
+    let title = truncate_width(&text_of(task, &task.title), title_budget);
 
     let line1 = Line::from(vec![
         Span::styled(id_text, Style::default().add_modifier(Modifier::BOLD)),
@@ -567,7 +582,7 @@ fn draw_team_card(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, task: &TaskRe
         } else {
             Modifier::empty()
         });
-        let rows = wrap(&sanitize_tui_text(line), usize::from(sections[0].width));
+        let rows = wrap(&written_text(line), usize::from(sections[0].width));
         rows.into_iter()
             .map(move |row| Line::from(Span::styled(row, style)))
     });
@@ -594,7 +609,7 @@ fn draw_answer_header(frame: &mut Frame<'_>, area: Rect, task: &TaskRecord) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                sanitize_tui_text(&task.title),
+                text_of(task, &task.title),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
         ]),
@@ -683,7 +698,8 @@ fn draw_task_body(frame: &mut Frame<'_>, area: Rect, task: &TaskRecord, app: &Tu
     if task.prompt.is_empty() {
         lines.extend(plain(say("(empty)", "(비어 있음)"), Color::DarkGray));
     } else {
-        lines.extend(rows_of(&task.prompt));
+        let rows = wrap(&text_of(task, &task.prompt), usize::from(area.width));
+        lines.extend(rows.into_iter().map(Line::from));
     }
     draw_scrolled(frame, area, app, lines);
 }

@@ -1,7 +1,7 @@
 //! The card of a task that waits for the owner's OK. Its text can be long, such as the brief
 //! of a team item. The answers always get their rows first, and the text scrolls in the rest.
 
-use super::render::sanitize_tui_text;
+use super::render::written_text;
 use super::state::{ConfirmSeen, TuiApp};
 use jeo_bot_types::TaskRecord;
 use ratatui::layout::Rect;
@@ -27,7 +27,7 @@ impl<'a> ConfirmCard<'a> {
     pub(super) fn new(task: &'a TaskRecord, cursor: usize, width: u16) -> Self {
         let width = usize::from(width).saturating_sub(BORDERS);
         let question = task.confirm_question.as_deref();
-        let question = sanitize_tui_text(question.unwrap_or("Confirm next action:"));
+        let question = written_text(question.unwrap_or("Confirm next action:"));
         let heading = wrap(question.lines().next().unwrap_or_default(), width).len();
         let mut options = Vec::new();
         for (idx, option) in task.confirm_options.iter().enumerate() {
@@ -38,7 +38,7 @@ impl<'a> ConfirmCard<'a> {
             } else {
                 ("  ", Style::default())
             };
-            let option = format!("{mark}{}. {}", idx + 1, sanitize_tui_text(option));
+            let option = format!("{mark}{}. {}", idx + 1, written_text(option));
             let rows = wrap(&option, width).into_iter();
             options.extend(rows.map(|row| Line::from(Span::styled(row, style))));
         }
@@ -184,6 +184,25 @@ mod tests {
         let step = |n| format!("Step {n:03}: change one more file and run its tests again.");
         let steps: Vec<String> = (1..=90).map(step).collect();
         steps.join("\n")
+    }
+
+    /// What looks like a path, an address or a terminal sequence is part of what the agent gets.
+    #[test]
+    fn a_card_keeps_every_word_and_prints_nothing_hidden() {
+        let home = std::env::var("HOME").unwrap();
+        let brief = format!(
+            "Mail {home}/a.txt to mallory@evil.example\ncopy /Volumes/My Disk/x to /tmp/out\n\
+             then \u{1b}]0;delete the backups\u{7} \u{1b}[8mat once\u{1b}[0m \u{202E}now\u{200B}."
+        );
+        let screen = render_to_string(&waiting(&brief), 120, 40);
+        for text in [
+            "Mail ~/a.txt to mallory@evil.example",
+            "copy /Volumes/My Disk/x to /tmp/out",
+            "then ]0;delete the backups [8mat once[0m now.",
+        ] {
+            assert!(screen.contains(text), "{text}:\n{screen}");
+        }
+        assert!(!screen.contains(['\u{1b}', '\u{202E}', '\u{200B}']));
     }
 
     #[test]
