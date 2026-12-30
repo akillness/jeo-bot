@@ -6,8 +6,16 @@ mod wave3;
 pub use wave3::SessionCompactionWatermark;
 mod wave4;
 pub use wave4::AtomicWebhookAdmitOutcome;
+mod sandbox_exec;
+pub use sandbox_exec::{
+    create_per_run_sandbox_temp_dir, prepare_sandboxed_command, resolve_effective_sandbox_config,
+    PreparedSandboxCommand, SandboxTempDirGuard,
+};
 mod wave45;
-pub use wave45::{compute_activity_hash, NewActivityEvent, ACTIVITY_GENESIS_HASH};
+pub use wave45::{
+    compute_activity_hash, compute_activity_hash_keyed, NewActivityEvent, ACTIVITY_GENESIS_HASH,
+    ACTIVITY_HEAD_FILE_NAME, ACTIVITY_KEY_FILE_NAME,
+};
 
 use chrono::Utc;
 use jeo_bot_policy::{
@@ -3018,6 +3026,7 @@ impl StateDb {
                 Ok(())
             })?;
         }
+        self.ensure_v9_enhancements_v2()?;
         Ok(())
     }
 

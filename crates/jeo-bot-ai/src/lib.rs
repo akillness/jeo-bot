@@ -5544,16 +5544,55 @@ pub(crate) fn run_cli_bounded(
     stdin_bytes: Option<&[u8]>,
     timeout_secs: u64,
 ) -> Result<CliOutput, AiError> {
-    let mut cmd = Command::new(bin);
+    let effective_env = crate::cli_agents::env_with_bin_dir_in_path(bin, clean_env);
+    let (sb_mode, sb_egress) =
+        jeo_bot_store::resolve_effective_sandbox_config(None).map_err(|e| AiError::Cli {
+            provider,
+            message: e.to_string(),
+            retryable: false,
+        })?;
+    let ws = cwd
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(std::env::temp_dir);
+    let mut extra_allow = Vec::new();
+    for k in [
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "GEMINI_CONFIG_DIR",
+        "KIMI_CONFIG_DIR",
+    ] {
+        if let Some(v) = effective_env.get(k).filter(|s| !s.trim().is_empty()) {
+            extra_allow.push(std::path::PathBuf::from(v));
+        }
+    }
+    let jeo_home = jeo_bot_store::BotHome::resolve_default();
+    let prepared = jeo_bot_store::prepare_sandboxed_command(
+        sb_mode,
+        sb_egress,
+        &ws,
+        &jeo_home,
+        &extra_allow,
+        &[],
+        bin,
+        args,
+        &effective_env,
+    )
+    .map_err(|e| AiError::Cli {
+        provider,
+        message: e.to_string(),
+        retryable: false,
+    })?;
+    let _sb_temp_guard = prepared.temp_dir_guard;
+    let mut cmd = Command::new(&prepared.program);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let effective_env = crate::cli_agents::env_with_bin_dir_in_path(bin, clean_env);
-    cmd.args(args)
+    cmd.args(&prepared.args)
         .env_clear()
-        .envs(&effective_env)
+        .envs(&prepared.env)
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()
         } else {

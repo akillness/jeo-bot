@@ -194,6 +194,7 @@ pub enum ApprovalDecisionStatus {
     Approved,
     Denied,
     Expired,
+    Revoked,
 }
 
 impl ApprovalDecisionStatus {
@@ -203,6 +204,7 @@ impl ApprovalDecisionStatus {
             Self::Approved => "approved",
             Self::Denied => "denied",
             Self::Expired => "expired",
+            Self::Revoked => "revoked",
         }
     }
 }
@@ -222,6 +224,7 @@ impl FromStr for ApprovalDecisionStatus {
             "approved" => Ok(Self::Approved),
             "denied" => Ok(Self::Denied),
             "expired" => Ok(Self::Expired),
+            "revoked" => Ok(Self::Revoked),
             other => Err(format!("invalid approval status '{other}'")),
         }
     }
@@ -233,6 +236,8 @@ pub struct SentinelApprovalRecord {
     pub category: String,
     pub action: String,
     pub resource: String,
+    #[serde(default)]
+    pub resource_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space_slug: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -416,6 +421,14 @@ pub struct SecurityPostureReport {
     pub os: String,
     pub arch: String,
     pub sandbox_mode: SandboxMode,
+    pub runtime_sandbox_mode: SandboxMode,
+    pub runtime_egress_mode: SandboxEgressPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_mode: Option<SandboxMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_egress: Option<SandboxEgressPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_config_error: Option<String>,
     pub active_driver: SandboxDriverKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_binary: Option<String>,
@@ -455,6 +468,10 @@ pub struct VaultStatusSummary {
     pub storage_backend: String,
     pub vault_file_exists: bool,
     pub vault_file_mode_ok: bool,
+    #[serde(default)]
+    pub vault_key_mode_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_key_mode_octal: Option<String>,
     pub key_source: String,
     pub keychain_touched: bool,
     pub active_entries: usize,
@@ -497,6 +514,10 @@ pub struct ActivityLogEntry {
 pub struct ActivityChainVerification {
     pub ok: bool,
     pub entries_checked: usize,
+    #[serde(default)]
+    pub external_head_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_bad_seq: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -736,11 +757,17 @@ pub struct BrowserActionResult {
     pub action: BrowserActionKind,
     pub space_slug: String,
     pub allowed: bool,
+    #[serde(default)]
+    pub executed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
     pub tainted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_capture_required: Option<BrowserCredentialCaptureRequired>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety: Option<SafetyScreenResult>,
     pub detail: String,
 }
 

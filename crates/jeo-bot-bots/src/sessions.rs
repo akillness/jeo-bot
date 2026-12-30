@@ -567,6 +567,7 @@ impl BotOrchestrator {
             resume_session_id: session.native_session_id.clone(),
             resume_rules_preamble: attached_rules_preamble,
             skip_plugin_turn_hooks: true,
+            session_id: Some(session.id.clone()),
             ..Default::default()
         };
         if let Some(agent) = agent_opt {

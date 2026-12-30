@@ -8,8 +8,12 @@
 //! Envelope layout: `b"JEOV1" (5) || nonce (32) || tag (32) || ciphertext (N)`.
 
 use crate::router::canonical_url_origin;
-use crate::sha256::{constant_time_eq, hmac_sha256};
+use crate::sha256::{constant_time_eq, hex_decode, hmac_sha256};
 use thiserror::Error;
+
+pub const VAULT_PBKDF2_ITERATIONS: u32 = 100_000;
+pub const VAULT_PBKDF2_SALT: &[u8] = b"jeo-bot:vault-key-pbkdf2:v2";
+pub const VAULT_MIN_PASSPHRASE_CHARS: usize = 12;
 
 pub const VAULT_MAGIC: &[u8; 5] = b"JEOV1";
 pub const VAULT_NONCE_LEN: usize = 32;
@@ -196,6 +200,64 @@ pub fn vault_open(
     ))
 }
 
+/// RFC 2898 PBKDF2-HMAC-SHA256 key derivation (pure safe Rust).
+pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, dk_len: usize) -> Vec<u8> {
+    let iters = iterations.max(1);
+    let blocks = dk_len.div_ceil(32);
+    let mut dk = Vec::with_capacity(blocks * 32);
+    for block_idx in 1..=(blocks as u32) {
+        let mut msg = Vec::with_capacity(salt.len() + 4);
+        msg.extend_from_slice(salt);
+        msg.extend_from_slice(&block_idx.to_be_bytes());
+        let mut u = hmac_sha256(password, &msg);
+        let mut t = u;
+        for _ in 1..iters {
+            u = hmac_sha256(password, &u);
+            for (tb, ub) in t.iter_mut().zip(u.iter()) {
+                *tb ^= *ub;
+            }
+        }
+        dk.extend_from_slice(&t);
+    }
+    dk.truncate(dk_len);
+    dk
+}
+
+/// Derives a 32-byte vault master key from `JEO_BOT_VAULT_KEY` (L3):
+/// - Accepts exact 64-character hex string directly as 32 bytes.
+/// - Otherwise requires >= 12 characters and stretches via 100,000-round PBKDF2-HMAC-SHA256.
+pub fn derive_vault_key_from_passphrase(raw: &str) -> Result<[u8; 32], VaultCryptoError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(VaultCryptoError::InvalidInput(
+            "JEO_BOT_VAULT_KEY must not be empty".into(),
+        ));
+    }
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Some(bytes) = hex_decode(trimmed) {
+            if bytes.len() == 32 {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&bytes);
+                return Ok(key);
+            }
+        }
+    }
+    if trimmed.chars().count() < VAULT_MIN_PASSPHRASE_CHARS {
+        return Err(VaultCryptoError::InvalidInput(format!(
+            "JEO_BOT_VAULT_KEY passphrase must be >= {VAULT_MIN_PASSPHRASE_CHARS} chars (or 64 hex chars)"
+        )));
+    }
+    let dk = pbkdf2_hmac_sha256(
+        trimmed.as_bytes(),
+        VAULT_PBKDF2_SALT,
+        VAULT_PBKDF2_ITERATIONS,
+        32,
+    );
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&dk);
+    Ok(key)
+}
+
 /// Validates host-only credential capture fields and normalizes optional `origin_pin`.
 pub fn validate_vault_capture_input(
     kind: &str,
@@ -299,5 +361,24 @@ mod tests {
                 "byte {idx} undetected"
             );
         }
+    }
+
+    #[test]
+    fn pbkdf2_hmac_sha256_vector_and_passphrase_strength() {
+        // Known PBKDF2-HMAC-SHA256 vector (password="password", salt="salt", c=1, dkLen=32)
+        let dk1 = pbkdf2_hmac_sha256(b"password", b"salt", 1, 32);
+        assert_eq!(
+            hex_encode(&dk1),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+        // Short passphrase rejected; strong passphrase derives deterministically; 64-hex direct
+        assert!(derive_vault_key_from_passphrase("short").is_err());
+        assert!(derive_vault_key_from_passphrase("").is_err());
+        let k_a = derive_vault_key_from_passphrase("correct-horse-battery-staple").unwrap();
+        let k_b = derive_vault_key_from_passphrase("correct-horse-battery-staple").unwrap();
+        assert_eq!(k_a, k_b);
+        let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let k_hex = derive_vault_key_from_passphrase(hex64).unwrap();
+        assert_eq!(hex_encode(&k_hex), hex64);
     }
 }

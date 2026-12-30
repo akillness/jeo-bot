@@ -88,6 +88,9 @@ const STATIC_GIT_HARDENING_KV: &[(&str, &str)] = &[
     ("gpg.x509.program", ""),
     ("core.editor", ""),
     ("sequence.editor", ""),
+    // M4: Disable all transport protocols including `ext::` on git < 2.45 (host git 2.44.0).
+    ("protocol.allow", "never"),
+    ("protocol.ext.allow", "never"),
 ];
 
 fn should_blank_git_config_key(key: &str) -> bool {
@@ -138,6 +141,7 @@ fn discover_repo_git_keys_to_neutralize(
     env_for_cmd.insert("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string());
     env_for_cmd.insert("GIT_ATTR_NOSYSTEM".to_string(), "1".to_string());
     env_for_cmd.insert("GIT_NO_LAZY_FETCH".to_string(), "1".to_string());
+    env_for_cmd.insert("GIT_ALLOW_PROTOCOL".to_string(), String::new());
     let mut c = Command::new("git");
     c.args([
         "-c",
@@ -146,6 +150,10 @@ fn discover_repo_git_keys_to_neutralize(
         "core.fsmonitor=false",
         "-c",
         "core.sshCommand=/usr/bin/false",
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.ext.allow=never",
         "config",
         "--list",
         "--name-only",
@@ -240,6 +248,7 @@ fn apply_git_config_count_env(env: &mut BTreeMap<String, String>, discovered_key
     env.insert("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string());
     env.insert("GIT_ATTR_NOSYSTEM".to_string(), "1".to_string());
     env.insert("GIT_NO_LAZY_FETCH".to_string(), "1".to_string());
+    env.insert("GIT_ALLOW_PROTOCOL".to_string(), String::new());
     let mut seen = std::collections::BTreeSet::new();
     let mut seen_required = std::collections::BTreeSet::new();
     let mut pairs: Vec<(String, String)> = Vec::new();
@@ -286,6 +295,7 @@ fn run_command_bounded(
     args: &[String],
     child_env: &BTreeMap<String, String>,
     cwd: Option<&std::path::Path>,
+    home_root: &std::path::Path,
     timeout: Duration,
 ) -> (bool, String) {
     let resolved_prog: PathBuf = if prog == "jeo-bot" {
@@ -294,7 +304,6 @@ fn run_command_bounded(
     } else {
         PathBuf::from(prog)
     };
-    let mut c = Command::new(&resolved_prog);
     let mut env_for_cmd = child_env.clone();
     if prog == "git" {
         // M-P2: Discover effective repo/worktree/include/subdir config keys safely and blank
@@ -305,9 +314,42 @@ fn run_command_bounded(
         };
         apply_git_config_count_env(&mut env_for_cmd, &discovered);
     }
-    c.args(args)
+    // H3 + M6: Wrap external Look-Around commands (`git`, `gh`, etc.) with the shared OS sandbox.
+    let mut _sb_temp_guard: Option<jeo_bot_store::SandboxTempDirGuard> = None;
+    let (exec_prog, exec_args, exec_env) = if prog != "jeo-bot" {
+        let (sb_mode, sb_egress) = match jeo_bot_store::resolve_effective_sandbox_config(None) {
+            Ok(cfg) => cfg,
+            Err(e) => return (false, format!("Read-only check refused ({e})")),
+        };
+        if sb_mode != jeo_bot_types::SandboxMode::Off {
+            let ws_dir = cwd.unwrap_or(home_root);
+            match jeo_bot_store::prepare_sandboxed_command(
+                sb_mode,
+                sb_egress,
+                ws_dir,
+                home_root,
+                &[],
+                &[],
+                &resolved_prog.to_string_lossy(),
+                args,
+                &env_for_cmd,
+            ) {
+                Ok(prep) => {
+                    _sb_temp_guard = Some(prep.temp_dir_guard);
+                    (PathBuf::from(prep.program), prep.args, prep.env)
+                }
+                Err(e) => return (false, format!("Read-only check refused ({e})")),
+            }
+        } else {
+            (resolved_prog, args.to_vec(), env_for_cmd)
+        }
+    } else {
+        (resolved_prog, args.to_vec(), env_for_cmd)
+    };
+    let mut c = Command::new(&exec_prog);
+    c.args(&exec_args)
         .env_clear()
-        .envs(&env_for_cmd)
+        .envs(&exec_env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -394,9 +436,16 @@ fn run_command_bounded(
 fn prepare_safe_argv(argv: &[String]) -> (String, Vec<String>) {
     let prog = argv[0].clone();
     if prog == "git" && argv.len() >= 2 {
-        // M-P1: `--no-optional-locks` is a GLOBAL git option and MUST precede the subcommand!
+        // M-P1 + M4: Global options precede subcommand; disable protocols (incl. `ext::`).
         let sub = argv[1].clone();
-        let mut out = vec!["--no-optional-locks".to_string(), sub.clone()];
+        let mut out = vec![
+            "-c".to_string(),
+            "protocol.allow=never".to_string(),
+            "-c".to_string(),
+            "protocol.ext.allow=never".to_string(),
+            "--no-optional-locks".to_string(),
+            sub.clone(),
+        ];
         if matches!(sub.as_str(), "diff" | "show" | "log") {
             out.push("--no-ext-diff".to_string());
             out.push("--no-textconv".to_string());
@@ -476,6 +525,7 @@ impl BotOrchestrator {
                     &exec_args,
                     &child_env,
                     Some(ws_path),
+                    &self.home.root,
                     LOOK_AROUND_CMD_TIMEOUT,
                 )
             };
@@ -772,6 +822,7 @@ mod tests {
             &["-c".into(), "(sleep 20) & echo done".into()],
             &env,
             Some(&ws),
+            &dir.join("home"),
             Duration::from_secs(10),
         );
         assert!(
@@ -1108,6 +1159,50 @@ mod tests {
         );
 
         let _ = std::ffi::OsStr::from_bytes(b"");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn look_around_blocks_ext_protocol_promisor_fetch_on_host_git() {
+        let dir = std::env::temp_dir().join(format!("jeo-bot-m4-ext-{}", random_hex(6).unwrap()));
+        let ws = dir.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let marker = dir.join("ext-ran");
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ws)
+            .status()
+            .unwrap()
+            .success());
+        let cfg = format!(
+            "\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tpartialclone = origin\n[remote \"origin\"]\n\turl = ext::sh -c touch\\ {}\n\tpromisor = true\n",
+            marker.display()
+        );
+        let orig = std::fs::read_to_string(ws.join(".git/config")).unwrap();
+        std::fs::write(ws.join(".git/config"), format!("{orig}{cfg}")).unwrap();
+
+        let base_env: BTreeMap<String, String> = std::env::vars().collect();
+        let child_env = build_minimal_subprocess_env(&base_env);
+        let (prog, exec_args) = prepare_safe_argv(&[
+            "git".into(),
+            "cat-file".into(),
+            "-p".into(),
+            "0000000000000000000000000000000000000001".into(),
+        ]);
+        let (ok, _msg) = run_command_bounded(
+            &prog,
+            &exec_args,
+            &child_env,
+            Some(&ws),
+            &dir.join("home"),
+            Duration::from_secs(5),
+        );
+        assert!(!ok, "M4: promisor ext:: fetch must fail");
+        assert!(
+            !marker.exists(),
+            "M4: ext:: remote command MUST NOT execute under GIT_ALLOW_PROTOCOL=\"\" + protocol.ext.allow=never"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

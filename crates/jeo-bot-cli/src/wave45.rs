@@ -209,7 +209,7 @@ pub(crate) fn handle_approvals(orch: &BotOrchestrator, args: &[String]) -> Resul
             };
             let approve = sub == "approve";
             let rec = orch
-                .approval_decide(
+                .approval_decide_unified(
                     id,
                     approve,
                     scope,
@@ -222,16 +222,36 @@ pub(crate) fn handle_approvals(orch: &BotOrchestrator, args: &[String]) -> Resul
             } else {
                 println!(
                     "{} {} (scope={}, expires_at={})",
-                    rec.status,
-                    rec.id,
-                    rec.scope,
-                    rec.expires_at.as_deref().unwrap_or("-")
+                    rec.get("status").and_then(|v| v.as_str()).unwrap_or("-"),
+                    rec.get("id").and_then(|v| v.as_str()).unwrap_or(id),
+                    rec.get("scope")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(scope.as_str()),
+                    rec.get("expires_at")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("-")
                 );
             }
             Ok(())
         }
+        "revoke" => {
+            validate_flags(rest, &["--json"], &["--note"])?;
+            let pos = positionals(rest);
+            let id = pos
+                .first()
+                .ok_or_else(|| "missing approval id".to_string())?;
+            let rec = orch
+                .approval_revoke(id, "owner_cli", flag_value(rest, "--note").as_deref())
+                .map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&rec).unwrap());
+            } else {
+                println!("revoked {} ({})", rec.id, rec.status);
+            }
+            Ok(())
+        }
         other => Err(format!(
-            "unknown approvals subcommand '{other}' (expected: list, show, approve, deny)"
+            "unknown approvals subcommand '{other}' (expected: list, show, approve, deny, revoke)"
         )),
     }
 }
@@ -253,13 +273,15 @@ pub(crate) fn handle_security(orch: &BotOrchestrator, args: &[String]) -> Result
                 println!("{}", serde_json::to_string_pretty(&p).unwrap());
             } else {
                 println!(
-                    "os={}/{} mode={} driver={} available={} egress={} forbid_unsafe={} rattleCompilerExecuted={}",
+                    "os={}/{} runtime_mode={} preview_mode={} driver={} available={} runtime_egress={} env_error={} forbid_unsafe={} rattleCompilerExecuted={}",
                     p.os,
                     p.arch,
-                    p.sandbox_mode,
+                    p.runtime_sandbox_mode,
+                    p.preview_mode.map_or("-", |m| m.as_str()),
                     p.active_driver,
                     p.driver_available,
-                    p.egress_mode,
+                    p.runtime_egress_mode,
+                    p.env_config_error.as_deref().unwrap_or("none"),
                     p.forbid_unsafe_code,
                     p.rattle_compiler_executed
                 );
@@ -328,11 +350,13 @@ pub(crate) fn handle_vault(orch: &BotOrchestrator, args: &[String]) -> Result<()
                 println!("{}", serde_json::to_string_pretty(&st).unwrap());
             } else {
                 println!(
-                    "backend={} exists={} mode_0600={} key_source={} keychain_touched={} active={} revoked={}",
+                    "backend={} exists={} mode_0600={} key_source={} key_mode={} key_mode_ok={} keychain_touched={} active={} revoked={}",
                     st.storage_backend,
                     st.vault_file_exists,
                     st.vault_file_mode_ok,
                     st.key_source,
+                    st.vault_key_mode_octal.as_deref().unwrap_or("-"),
+                    st.vault_key_mode_ok,
                     st.keychain_touched,
                     st.active_entries,
                     st.revoked_entries
@@ -652,7 +676,7 @@ pub(crate) fn handle_goal(orch: &BotOrchestrator, args: &[String]) -> Result<(),
         "create" => {
             validate_flags(
                 rest,
-                &["--json"],
+                &["--json", "--overwrite"],
                 &["--space", "--title", "--objective", "--criterion", "--workspace"],
             )?;
             let pos = positionals(rest);
@@ -660,13 +684,14 @@ pub(crate) fn handle_goal(orch: &BotOrchestrator, args: &[String]) -> Result<(),
             let title = flag_value(rest, "--title").unwrap_or_else(|| slug.clone());
             let ws_ov = flag_value(rest, "--workspace").map(PathBuf::from);
             let rec = orch
-                .goal_create(
+                .goal_create_opts(
                     slug,
                     &flag_value(rest, "--space").unwrap_or_else(|| "default".into()),
                     &title,
                     &flag_value(rest, "--objective").unwrap_or_default(),
                     flag_values(rest, "--criterion"),
                     ws_ov.as_deref(),
+                    has_flag(rest, "--overwrite"),
                 )
                 .map_err(|e| e.to_string())?;
             println!("{}", serde_json::to_string_pretty(&rec).unwrap());
@@ -695,18 +720,18 @@ pub(crate) fn handle_goal(orch: &BotOrchestrator, args: &[String]) -> Result<(),
             Ok(())
         }
         "show" => {
-            validate_flags(rest, &["--json"], &[])?;
+            validate_flags(rest, &["--json"], &["--space"])?;
             let pos = positionals(rest);
             let slug = pos.first().ok_or_else(|| "missing goal slug".to_string())?;
             let rec = orch
-                .goal_show(slug)
+                .goal_show_in_space(slug, flag_value(rest, "--space").as_deref())
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("goal '{slug}' not found"))?;
             println!("{}", serde_json::to_string_pretty(&rec).unwrap());
             Ok(())
         }
         "progress" => {
-            validate_flags(rest, &["--json"], &["--pct"])?;
+            validate_flags(rest, &["--json"], &["--pct", "--space"])?;
             let pos = positionals(rest);
             let slug = pos.first().ok_or_else(|| "missing goal slug".to_string())?;
             let pct_s = flag_value(rest, "--pct")
@@ -715,15 +740,24 @@ pub(crate) fn handle_goal(orch: &BotOrchestrator, args: &[String]) -> Result<(),
             let pct = pct_s
                 .parse::<u8>()
                 .map_err(|_| "invalid progress percentage (0..=100)".to_string())?;
-            let rec = orch.goal_progress(slug, pct).map_err(|e| e.to_string())?;
+            let rec = orch
+                .goal_progress_in_space(slug, flag_value(rest, "--space").as_deref(), pct)
+                .map_err(|e| e.to_string())?;
             println!("{}", serde_json::to_string_pretty(&rec).unwrap());
             Ok(())
         }
         "sync" => {
-            validate_flags(rest, &["--json"], &[])?;
+            validate_flags(rest, &["--json"], &["--space", "--workspace"])?;
             let pos = positionals(rest);
             let slug = pos.first().ok_or_else(|| "missing goal slug".to_string())?;
-            let (rec, dir) = orch.goal_sync(slug).map_err(|e| e.to_string())?;
+            let ws_ov = flag_value(rest, "--workspace").map(PathBuf::from);
+            let (rec, dir) = orch
+                .goal_sync_in_space(
+                    slug,
+                    flag_value(rest, "--space").as_deref(),
+                    ws_ov.as_deref(),
+                )
+                .map_err(|e| e.to_string())?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({ "direction": dir, "goal": rec })).unwrap()
@@ -731,10 +765,12 @@ pub(crate) fn handle_goal(orch: &BotOrchestrator, args: &[String]) -> Result<(),
             Ok(())
         }
         "complete" => {
-            validate_flags(rest, &["--json"], &[])?;
+            validate_flags(rest, &["--json"], &["--space"])?;
             let pos = positionals(rest);
             let slug = pos.first().ok_or_else(|| "missing goal slug".to_string())?;
-            let rec = orch.goal_complete(slug).map_err(|e| e.to_string())?;
+            let rec = orch
+                .goal_complete_in_space(slug, flag_value(rest, "--space").as_deref())
+                .map_err(|e| e.to_string())?;
             println!("{}", serde_json::to_string_pretty(&rec).unwrap());
             Ok(())
         }

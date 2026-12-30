@@ -335,7 +335,7 @@ pub fn invoke_trusted_worker_rpc(
     let scrubbed = build_worker_scrubbed_env(&base_env, &spec.env_allow);
 
     let cmd_path = if spec.command.contains('/')
-        || spec.command.starts_with('.')
+        || spec.command.contains('.')
         || plugin_root.join(&spec.command).is_file()
     {
         plugin_root.join(&spec.command)
@@ -343,11 +343,29 @@ pub fn invoke_trusted_worker_rpc(
         std::path::PathBuf::from(&spec.command)
     };
 
-    let mut cmd = Command::new(&cmd_path);
-    cmd.args(&spec.args)
+    let (sb_mode, sb_egress) = jeo_bot_store::resolve_effective_sandbox_config(None)
+        .map_err(|e| PluginError::Worker(e.to_string()))?;
+    let jeo_home = jeo_bot_store::BotHome::resolve_default();
+    let prog_s = cmd_path.to_string_lossy().to_string();
+    let prepared = jeo_bot_store::prepare_sandboxed_command(
+        sb_mode,
+        sb_egress,
+        plugin_root,
+        &jeo_home,
+        &[],
+        &[],
+        &prog_s,
+        &spec.args,
+        &scrubbed,
+    )
+    .map_err(|e| PluginError::Worker(e.to_string()))?;
+    let _sb_temp_guard = prepared.temp_dir_guard;
+
+    let mut cmd = Command::new(&prepared.program);
+    cmd.args(&prepared.args)
         .current_dir(plugin_root)
         .env_clear()
-        .envs(&scrubbed)
+        .envs(&prepared.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

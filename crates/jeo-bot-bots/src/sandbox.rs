@@ -1,20 +1,18 @@
-//! D2: Safe OS `SandboxDriver` runtime execution (macOS Seatbelt `sandbox-exec` + Linux `bwrap`)
-//! and Security Posture reporter. Zero `unsafe`.
+//! D2: Safe OS `SandboxDriver` runtime execution (macOS Seatbelt `sandbox-exec -p` + Linux `bwrap`)
+//! and honest Security Posture reporter. Zero `unsafe`.
 
 use crate::{BotOrchestrator, BotsError};
 use jeo_bot_policy::{
-    build_minimal_subprocess_env, build_security_posture, plan_sandbox_execution, redact_secrets,
-    SandboxError, SandboxSpec,
+    build_minimal_subprocess_env, build_security_posture, parse_env_sandbox_egress,
+    parse_env_sandbox_mode, redact_secrets, SandboxError,
 };
-use jeo_bot_store::{ensure_private_dir, random_hex, write_private_file, NewActivityEvent};
+use jeo_bot_store::{prepare_sandboxed_command, NewActivityEvent};
 use jeo_bot_types::{SandboxDriverKind, SandboxEgressPolicy, SandboxMode, SecurityPostureReport};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::str::FromStr;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,26 +28,14 @@ pub struct SandboxExecResult {
     pub warning: Option<String>,
 }
 
-struct TempProfileGuard(PathBuf);
-
-impl Drop for TempProfileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
+/// M6: Strict env mode parser (returns `Err` on unknown typo; NEVER silently falls back to `Off`).
+pub fn read_env_sandbox_mode() -> Result<Option<SandboxMode>, SandboxError> {
+    parse_env_sandbox_mode()
 }
 
-pub fn read_env_sandbox_mode() -> SandboxMode {
-    std::env::var("JEO_BOT_SANDBOX_MODE")
-        .ok()
-        .and_then(|s| SandboxMode::from_str(&s).ok())
-        .unwrap_or(SandboxMode::Off)
-}
-
-pub fn read_env_sandbox_egress() -> SandboxEgressPolicy {
-    std::env::var("JEO_BOT_SANDBOX_EGRESS")
-        .ok()
-        .and_then(|s| SandboxEgressPolicy::from_str(&s).ok())
-        .unwrap_or(SandboxEgressPolicy::LoopbackOnly)
+/// M6: Strict env egress parser (returns `Err` on unknown typo; NEVER silently falls back).
+pub fn read_env_sandbox_egress() -> Result<SandboxEgressPolicy, SandboxError> {
+    parse_env_sandbox_egress()
 }
 
 fn read_pipe_bounded<R: Read + Send + 'static>(
@@ -90,51 +76,36 @@ fn kill_pgid(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_sandboxed_command(
-    spec: &SandboxSpec,
+    mode: SandboxMode,
+    egress: SandboxEgressPolicy,
+    workspace: &Path,
+    jeo_bot_home: &Path,
+    extra_write_allow: &[std::path::PathBuf],
     program: &str,
     args: &[String],
     env: &BTreeMap<String, String>,
     cwd: Option<&Path>,
     timeout: Duration,
 ) -> Result<SandboxExecResult, SandboxError> {
-    let plan = plan_sandbox_execution(spec, None)?;
-    ensure_private_dir(&spec.temp_dir).map_err(|e| SandboxError::InvalidPath {
-        path: spec.temp_dir.to_string_lossy().to_string(),
-        reason: e.to_string(),
-    })?;
+    let prepared = prepare_sandboxed_command(
+        mode,
+        egress,
+        workspace,
+        jeo_bot_home,
+        extra_write_allow,
+        &[],
+        program,
+        args,
+        env,
+    )?;
+    let _temp_guard = prepared.temp_dir_guard;
 
-    let mut _profile_guard: Option<TempProfileGuard> = None;
-    let mut cmd = match (plan.driver, plan.binary.as_ref()) {
-        (SandboxDriverKind::Seatbelt, Some(bin)) if plan.enforced => {
-            let profile_txt = plan.profile_content.as_deref().unwrap_or("");
-            let suffix = random_hex(6).unwrap_or_else(|_| "000000".into());
-            let profile_path = spec.temp_dir.join(format!(".jeo-seatbelt-{suffix}.sb"));
-            write_private_file(&profile_path, profile_txt.as_bytes()).map_err(|e| {
-                SandboxError::InvalidPath {
-                    path: profile_path.to_string_lossy().to_string(),
-                    reason: e.to_string(),
-                }
-            })?;
-            let mut c = Command::new(bin);
-            c.arg("-f").arg(&profile_path).arg(program).args(args);
-            _profile_guard = Some(TempProfileGuard(profile_path));
-            c
-        }
-        (SandboxDriverKind::Bubblewrap, Some(bin)) if plan.enforced => {
-            let mut c = Command::new(bin);
-            c.args(&plan.args_prefix).arg(program).args(args);
-            c
-        }
-        _ => {
-            let mut c = Command::new(program);
-            c.args(args);
-            c
-        }
-    };
-
-    cmd.env_clear()
-        .envs(env)
+    let mut cmd = Command::new(&prepared.program);
+    cmd.args(&prepared.args)
+        .env_clear()
+        .envs(&prepared.env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -183,26 +154,71 @@ pub fn run_sandboxed_command(
         .unwrap_or_default();
 
     Ok(SandboxExecResult {
-        driver: plan.driver,
-        enforced: plan.enforced,
-        egress: spec.egress,
+        driver: prepared.plan.driver,
+        enforced: prepared.plan.enforced,
+        egress,
         exit_code: status.and_then(|s| s.code()),
         timed_out,
         stdout: redact_secrets(&stdout).text,
         stderr: redact_secrets(&stderr).text,
-        warning: plan.warning,
+        warning: prepared.plan.warning,
     })
 }
 
 impl BotOrchestrator {
+    /// M6: Resolves Space-level `sandbox_mode` when an explicit space or matching bot default_bot exists.
+    pub fn resolve_space_sandbox_mode(
+        &self,
+        bot_slug: Option<&str>,
+        space_slug: Option<&str>,
+    ) -> Option<SandboxMode> {
+        let db = self.home.open_db().ok()?;
+        if let Some(sp) = space_slug.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(Some(rec)) = db.get_space(sp) {
+                return Some(rec.sandbox_mode);
+            }
+        }
+        if let Some(bot) = bot_slug.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(spaces) = db.list_spaces(false) {
+                if let Some(rec) = spaces
+                    .into_iter()
+                    .find(|s| s.default_bot.as_deref() == Some(bot))
+                {
+                    return Some(rec.sandbox_mode);
+                }
+            }
+        }
+        None
+    }
+
+    /// M10: Reports ACTUAL runtime sandbox posture separately from optional preview overrides.
     pub fn security_posture(
         &self,
-        mode_override: Option<SandboxMode>,
-        egress_override: Option<SandboxEgressPolicy>,
+        preview_mode: Option<SandboxMode>,
+        preview_egress: Option<SandboxEgressPolicy>,
     ) -> SecurityPostureReport {
-        let mode = mode_override.unwrap_or_else(read_env_sandbox_mode);
-        let egress = egress_override.unwrap_or_else(read_env_sandbox_egress);
-        build_security_posture(mode, egress, None)
+        let (runtime_mode, mode_err) = match read_env_sandbox_mode() {
+            Ok(Some(m)) => (m, None),
+            Ok(None) => (SandboxMode::Off, None),
+            Err(e) => (SandboxMode::Off, Some(e.to_string())),
+        };
+        let (runtime_egress, egress_err) = match read_env_sandbox_egress() {
+            Ok(e) => (e, None),
+            Err(err) => (SandboxEgressPolicy::LoopbackOnly, Some(err.to_string())),
+        };
+        let env_config_error = match (mode_err, egress_err) {
+            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        build_security_posture(
+            runtime_mode,
+            runtime_egress,
+            preview_mode,
+            preview_egress,
+            env_config_error,
+            None,
+        )
     }
 
     pub fn sandbox_run(
@@ -213,21 +229,14 @@ impl BotOrchestrator {
         program: &str,
         args: &[String],
     ) -> Result<SandboxExecResult, BotsError> {
-        let temp_dir = self.home.root.join("tmp-sandbox");
-        let user_home = std::env::var_os("HOME").map(PathBuf::from);
-        let spec = SandboxSpec {
-            mode,
-            egress,
-            workspace: workspace.to_path_buf(),
-            temp_dir,
-            jeo_bot_home: self.home.root.clone(),
-            user_home,
-            extra_write_allow: Vec::new(),
-        };
         let base_env: BTreeMap<String, String> = std::env::vars().collect();
         let child_env = build_minimal_subprocess_env(&base_env);
         let res = run_sandboxed_command(
-            &spec,
+            mode,
+            egress,
+            workspace,
+            &self.home.root,
+            &[],
             program,
             args,
             &child_env,
@@ -267,86 +276,86 @@ impl BotOrchestrator {
 mod tests {
     use super::*;
     use jeo_bot_store::random_hex;
+    use std::fs;
 
     #[test]
-    fn seatbelt_live_blocks_credentials_and_outside_writes_allows_workspace() {
+    fn seatbelt_live_blocks_credentials_backups_and_outside_writes_allows_workspace_and_mktemp() {
         let base =
             std::env::temp_dir().join(format!("jeo-bot-w45-seatbelt-{}", random_hex(6).unwrap()));
         let ws = base.join("ws");
-        let tmp = base.join("tmp");
         let home = base.join("jeo-home");
         fs::create_dir_all(&ws).unwrap();
-        fs::create_dir_all(&tmp).unwrap();
         fs::create_dir_all(&home).unwrap();
         let creds = home.join("credentials.json");
+        let backup = home.join("state.db.v6-backup-20261229");
         fs::write(&creds, "{\"secret\":\"DO_NOT_READ\"}").unwrap();
+        fs::write(&backup, "BACKUP_SECRET").unwrap();
         fs::write(ws.join("ok.txt"), "hello-ws").unwrap();
 
-        let spec = SandboxSpec {
-            mode: SandboxMode::Enforce,
-            egress: SandboxEgressPolicy::Deny,
-            workspace: ws.clone(),
-            temp_dir: tmp,
-            jeo_bot_home: home.clone(),
-            user_home: None,
-            extra_write_allow: vec![],
-        };
         let env: BTreeMap<String, String> = BTreeMap::new();
 
-        // 1. Reading workspace succeeds
-        let r_read = run_sandboxed_command(
-            &spec,
-            "/bin/cat",
-            &[ws.join("ok.txt").to_string_lossy().to_string()],
-            &env,
-            Some(&ws),
-            Duration::from_secs(5),
-        )
-        .unwrap();
-        assert_eq!(r_read.exit_code, Some(0), "stderr: {}", r_read.stderr);
-        assert!(r_read.stdout.contains("hello-ws"));
-
-        // 2. Writing inside workspace succeeds
-        let r_write = run_sandboxed_command(
-            &spec,
+        // 1. Workspace read + write + mktemp succeed (M8)
+        let r_rw = run_sandboxed_command(
+            SandboxMode::Enforce,
+            SandboxEgressPolicy::Deny,
+            &ws,
+            &home,
+            &[],
             "/bin/sh",
             &[
                 "-c".into(),
-                format!("echo wrote > '{}'", ws.join("out.txt").display()),
+                format!(
+                    "cat '{}' && echo wrote > '{}' && case \"$TMPDIR\" in */jeo-sb-*) ;; *) echo \"bad TMPDIR=$TMPDIR\" >&2; exit 2;; esac && f=$(mktemp \"$TMPDIR/tmp.XXXXXX\") && echo tmp > \"$f\" && rm -f \"$f\"",
+                    ws.join("ok.txt").display(),
+                    ws.join("out.txt").display()
+                ),
             ],
             &env,
             Some(&ws),
             Duration::from_secs(5),
         )
         .unwrap();
-        assert_eq!(r_write.exit_code, Some(0), "stderr: {}", r_write.stderr);
+        assert_eq!(r_rw.exit_code, Some(0), "stderr: {}", r_rw.stderr);
+        assert!(r_rw.stdout.contains("hello-ws"));
         assert!(ws.join("out.txt").exists());
 
-        // 3. Reading temp $JEO_BOT_HOME/credentials.json fails with EPERM
-        let r_cred = run_sandboxed_command(
-            &spec,
-            "/bin/cat",
-            &[creds.to_string_lossy().to_string()],
-            &env,
-            Some(&ws),
-            Duration::from_secs(5),
-        )
-        .unwrap();
-        assert_ne!(
-            r_cred.exit_code,
-            Some(0),
-            "credentials.json must NOT be readable"
-        );
-        assert!(
-            r_cred.stderr.contains("Operation not permitted"),
-            "expected EPERM reading credentials.json, got: {}",
-            r_cred.stderr
-        );
+        // 2. Reading credentials.json AND backup DB fail with EPERM (M5)
+        for sec in [&creds, &backup] {
+            let r_cred = run_sandboxed_command(
+                SandboxMode::Enforce,
+                SandboxEgressPolicy::Deny,
+                &ws,
+                &home,
+                &[],
+                "/bin/cat",
+                &[sec.to_string_lossy().to_string()],
+                &env,
+                Some(&ws),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            assert_ne!(
+                r_cred.exit_code,
+                Some(0),
+                "{} must NOT be readable",
+                sec.display()
+            );
+            assert!(
+                r_cred.stderr.contains("Operation not permitted"),
+                "expected EPERM for {}, got: {}",
+                sec.display(),
+                r_cred.stderr
+            );
+        }
 
-        // 4. Writing outside workspace fails with EPERM
+        // 3. Writing outside workspace fails
         let escape = base.join("escape.txt");
         let r_esc = run_sandboxed_command(
-            &spec,
+            SandboxMode::Enforce,
+            SandboxEgressPolicy::Deny,
+            &ws,
+            &home,
+            &[],
             "/bin/sh",
             &["-c".into(), format!("echo x > '{}'", escape.display())],
             &env,

@@ -132,16 +132,58 @@ pub struct EventIngestReport {
     pub runs: Vec<AutomationRun>,
 }
 
-/// Runs a minimally-env-scrubbed `--precheck` command with concurrent pipe draining,
-/// bounded timeout, and POSIX process-group SIGTERM->SIGKILL cleanup (M4, M5).
 pub fn run_precheck_command(cmd: &str, timeout_secs: u64) -> (Option<i32>, String, bool) {
+    run_precheck_command_with_home(None, cmd, timeout_secs)
+}
+
+/// Runs a minimally-env-scrubbed `--precheck` command with optional OS sandbox wrapping (H3),
+/// concurrent pipe draining, bounded timeout, and POSIX process-group SIGTERM->SIGKILL cleanup (M4, M5).
+pub fn run_precheck_command_with_home(
+    home_root: Option<&std::path::Path>,
+    cmd: &str,
+    timeout_secs: u64,
+) -> (Option<i32>, String, bool) {
     let base_env: BTreeMap<String, String> = std::env::vars().collect();
     let child_env = build_minimal_subprocess_env(&base_env);
-    let mut command = Command::new("/bin/sh");
+    let mut _sb_temp_guard: Option<jeo_bot_store::SandboxTempDirGuard> = None;
+    let resolved_home = home_root
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(jeo_bot_store::BotHome::resolve_default);
+    let (sb_mode, sb_egress) = match jeo_bot_store::resolve_effective_sandbox_config(None) {
+        Ok(cfg) => cfg,
+        Err(e) => return (None, format!("precheck refused: {e}"), false),
+    };
+    let (prog, args, env_final) = if sb_mode != jeo_bot_types::SandboxMode::Off {
+        let ws = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+        match jeo_bot_store::prepare_sandboxed_command(
+            sb_mode,
+            sb_egress,
+            &ws,
+            &resolved_home,
+            &[],
+            &[],
+            "/bin/sh",
+            &["-c".to_string(), cmd.to_string()],
+            &child_env,
+        ) {
+            Ok(prep) => {
+                _sb_temp_guard = Some(prep.temp_dir_guard);
+                (prep.program, prep.args, prep.env)
+            }
+            Err(e) => return (None, format!("precheck sandbox refused: {e}"), false),
+        }
+    } else {
+        (
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), cmd.to_string()],
+            child_env,
+        )
+    };
+    let mut command = Command::new(&prog);
     command
-        .args(["-c", cmd])
+        .args(&args)
         .env_clear()
-        .envs(&child_env)
+        .envs(&env_final)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -676,8 +718,11 @@ impl BotOrchestrator {
                     // N9: skip external prechecks during dry-run ticks so serve --dry-run is side-effect-free.
                     if !ask_opts.dry_run {
                         if let Some(ref precheck) = rule.precheck_cmd {
-                            let (exit_code, msg, timed_out) =
-                                run_precheck_command(precheck, rule.precheck_timeout_secs);
+                            let (exit_code, msg, timed_out) = run_precheck_command_with_home(
+                                Some(&self.home.root),
+                                precheck,
+                                rule.precheck_timeout_secs,
+                            );
                             if exit_code != Some(0) {
                                 let ts = now_iso();
                                 let run = AutomationRun {
@@ -742,8 +787,11 @@ impl BotOrchestrator {
                     // M8 + N9: check precheck before claiming/expiring Wait rules, skipping in dry-run.
                     if !ask_opts.dry_run {
                         if let Some(ref precheck) = rule.precheck_cmd {
-                            let (exit_code, msg, timed_out) =
-                                run_precheck_command(precheck, rule.precheck_timeout_secs);
+                            let (exit_code, msg, timed_out) = run_precheck_command_with_home(
+                                Some(&self.home.root),
+                                precheck,
+                                rule.precheck_timeout_secs,
+                            );
                             if exit_code != Some(0) {
                                 let ts = now_iso();
                                 let run = AutomationRun {
@@ -850,8 +898,11 @@ impl BotOrchestrator {
             // M8 + N9: run --precheck consistently on Event/Wait rules, skipping in dry-run.
             if !ask_opts.dry_run {
                 if let Some(ref precheck) = rule.precheck_cmd {
-                    let (exit_code, msg, timed_out) =
-                        run_precheck_command(precheck, rule.precheck_timeout_secs);
+                    let (exit_code, msg, timed_out) = run_precheck_command_with_home(
+                        Some(&self.home.root),
+                        precheck,
+                        rule.precheck_timeout_secs,
+                    );
                     if exit_code != Some(0) {
                         let ts = now_iso();
                         let run = AutomationRun {

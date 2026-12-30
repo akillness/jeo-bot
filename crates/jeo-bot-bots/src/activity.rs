@@ -1,8 +1,8 @@
-//! D4: Unified hash-chained `Activity Log` verification & `Upcoming` schedule aggregator.
+//! D4: Unified HMAC-chained `Activity Log` verification & `Upcoming` schedule aggregator.
 
 use crate::{BotOrchestrator, BotsError};
-use chrono::Local;
-use jeo_bot_policy::is_waiting_checkback_due;
+use chrono::{Duration as ChronoDuration, Local, Timelike};
+use jeo_bot_policy::{is_waiting_checkback_due, WAITING_CHECKBACK_SECS};
 use jeo_bot_types::{ActivityChainVerification, ActivityLogEntry, ItemState, UpcomingEntry};
 
 impl BotOrchestrator {
@@ -22,8 +22,8 @@ impl BotOrchestrator {
         Ok(db.verify_activity_chain()?)
     }
 
-    /// Aggregates upcoming schedules, automations/armed waits, 3d waiting items,
-    /// Look-Around slots, and nightly Memory Tidy-Up window (`03:00–08:00` local).
+    /// Aggregates upcoming schedules, automations/armed waits, 3d waiting item check-back due dates,
+    /// Look-Around slots, and next nightly Memory Tidy-Up window (`03:00–08:00` local).
     pub fn upcoming_queue(&self) -> Result<Vec<UpcomingEntry>, BotsError> {
         let db = self.home.open_db()?;
         let mut out = Vec::new();
@@ -70,24 +70,26 @@ impl BotOrchestrator {
             }
         }
 
-        // 3. 3-day waiting item check-backs
+        // 3. 3-day waiting item check-backs (L6: report `waiting_since/updated_at + 3d` due timestamp!)
         if let Ok(items) = db.list_items(None, Some(ItemState::Waiting), 100) {
-            let now_secs = chrono::Utc::now().timestamp();
+            let now_dt = chrono::Utc::now();
+            let now_secs = now_dt.timestamp();
             for it in items {
-                let updated_secs = chrono::DateTime::parse_from_rfc3339(
-                    it.waiting_since.as_deref().unwrap_or(&it.updated_at),
-                )
-                .map(|dt| dt.timestamp())
-                .unwrap_or(now_secs);
-                let elapsed = now_secs.saturating_sub(updated_secs).max(0) as u64;
+                let start_str = it.waiting_since.as_deref().unwrap_or(&it.updated_at);
+                let start_dt = chrono::DateTime::parse_from_rfc3339(start_str)
+                    .map(|dt| dt.with_timezone(&chrono::Utc))
+                    .unwrap_or(now_dt);
+                let elapsed = now_secs.saturating_sub(start_dt.timestamp()).max(0) as u64;
                 let due = is_waiting_checkback_due(elapsed, false);
+                let due_at = (start_dt + ChronoDuration::seconds(WAITING_CHECKBACK_SECS as i64))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
                 out.push(UpcomingEntry {
                     id: format!("wait_item:{}", it.id),
                     kind: "waiting_checkback".to_string(),
                     title: it.title,
                     bot_slug: Some(it.bot_slug),
                     space_slug: None,
-                    scheduled_for: it.waiting_since.or(Some(it.updated_at)),
+                    scheduled_for: Some(due_at),
                     status: if due { "due" } else { "waiting" }.to_string(),
                     detail: format!("elapsed_hours={}", elapsed / 3600),
                 });
@@ -117,8 +119,14 @@ impl BotOrchestrator {
             }
         }
 
-        // 5. Nightly Memory Tidy-Up window (03:00-08:00 local)
-        let local_date = Local::now().format("%Y-%m-%d").to_string();
+        // 5. L6: Next nightly Memory Tidy-Up window (`03:00–08:00` local; roll to tomorrow once 08:00 passed)
+        let now_local = Local::now();
+        let target_date = if now_local.hour() >= 8 {
+            now_local + ChronoDuration::days(1)
+        } else {
+            now_local
+        };
+        let local_date = target_date.format("%Y-%m-%d").to_string();
         out.push(UpcomingEntry {
             id: "tidy_up:nightly".to_string(),
             kind: "tidy_up_window".to_string(),

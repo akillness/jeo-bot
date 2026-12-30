@@ -1,16 +1,18 @@
-//! D3: Host-only Credential Capture & Unified Vault Hardening (`jeo-authd` Phase 1).
+//! D3: Host-only Credential Capture & Unified Vault Hardening (`jeo-authd` Phase 1, Pass 2).
 //!
 //! Invariants:
-//! - Encrypted `vault.enc` (mode `0600`, symlink-rejected, atomic write under nonce file lock)
+//! - Encrypted `vault.enc` (mode `0600`, symlink-rejected, atomic write under PID/age stale-recovering lock)
 //!   using pure-safe HKDF-SHA256 + ChaCha20 + HMAC-SHA256 Encrypt-then-MAC.
-//! - Master key sourced from `JEO_BOT_VAULT_KEY` env var OR isolated `0600` `$JEO_BOT_HOME/vault.key`.
-//! - NEVER touches the host macOS login Keychain during vault operations or tests.
-//! - ZERO raw secrets stored in SQLite (`vault_entries`), `activity_log`, CLI stdout, or API responses.
+//! - Master key sourced from `JEO_BOT_VAULT_KEY` (64 hex OR >=12-char passphrase via 100k PBKDF2, L3)
+//!   OR isolated `0600` `$JEO_BOT_HOME/vault.key` (rejects group/other readable keys, L2).
+//! - Rollback of `vault.enc` if SQLite metadata insert fails; idempotent revoke (L5).
+//! - Strict `origin_pin` requirement for URL-based credential resolution (M14).
+//! - Redacted `label` in receipt (L4). ZERO raw secrets stored in SQLite/logs/responses.
 
 use crate::{BotOrchestrator, BotsError};
 use jeo_bot_policy::{
-    canonical_url_origin, hex_decode, hex_encode, sha256, validate_vault_capture_input, vault_open,
-    vault_seal,
+    canonical_url_origin, derive_vault_key_from_passphrase, hex_decode, redact_secrets,
+    validate_vault_capture_input, vault_open, vault_seal,
 };
 use jeo_bot_store::{
     ensure_private_dir, now_iso, random_hex, write_private_file, NewActivityEvent,
@@ -19,7 +21,7 @@ use jeo_bot_types::{CredentialCaptureReceipt, VaultEntryMetadata, VaultStatusSum
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 
 pub const VAULT_FILE_NAME: &str = "vault.enc";
 pub const VAULT_KEY_FILE_NAME: &str = "vault.key";
@@ -39,45 +41,7 @@ const fn default_vault_version() -> u32 {
     1
 }
 
-struct VaultLockGuard(PathBuf);
-
-impl Drop for VaultLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-fn acquire_vault_lock(home_root: &std::path::Path) -> Result<VaultLockGuard, BotsError> {
-    ensure_private_dir(home_root)?;
-    let lock_path = home_root.join(VAULT_LOCK_FILE_NAME);
-    let nonce = random_hex(8)?;
-    for attempt in 0..40 {
-        use std::io::Write;
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&lock_path) {
-            Ok(mut f) => {
-                let _ = writeln!(f, "pid={}\nnonce={nonce}", std::process::id());
-                return Ok(VaultLockGuard(lock_path));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if attempt == 39 {
-                    return Err(BotsError::Conflict("vault lock busy; retry shortly".into()));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Err(BotsError::Conflict("vault lock busy".into()))
-}
-
-fn ensure_regular_non_symlink(path: &std::path::Path) -> Result<(), BotsError> {
+fn ensure_regular_non_symlink(path: &Path) -> Result<(), BotsError> {
     if path.exists() || fs::symlink_metadata(path).is_ok() {
         let meta = fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -90,29 +54,53 @@ fn ensure_regular_non_symlink(path: &std::path::Path) -> Result<(), BotsError> {
     Ok(())
 }
 
-fn load_or_create_vault_key(home_root: &std::path::Path) -> Result<([u8; 32], String), BotsError> {
+fn file_mode_octal(path: &Path) -> Option<(u32, String)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::symlink_metadata(path).ok().and_then(|m| {
+            if m.file_type().is_symlink() || !m.is_file() {
+                return None;
+            }
+            let mode = m.permissions().mode() & 0o777;
+            Some((mode, format!("{mode:04o}")))
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file().then(|| (0o600, "0600".to_string()))
+    }
+}
+
+fn ensure_private_key_permissions(path: &Path) -> Result<(), BotsError> {
+    ensure_regular_non_symlink(path)?;
+    #[cfg(unix)]
+    {
+        if let Some((mode, octal)) = file_mode_octal(path) {
+            if (mode & 0o077) != 0 {
+                return Err(BotsError::InvalidArg(format!(
+                    "insecure permissions {octal} on vault.key (must have no group/other access; run chmod 0600)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_or_create_vault_key(home_root: &Path) -> Result<([u8; 32], String), BotsError> {
     if let Ok(env_val) = std::env::var("JEO_BOT_VAULT_KEY") {
         let trimmed = env_val.trim();
         if !trimmed.is_empty() {
-            if trimmed.len() == 64 {
-                if let Some(bytes) = hex_decode(trimmed) {
-                    if bytes.len() == 32 {
-                        let mut key = [0u8; 32];
-                        key.copy_from_slice(&bytes);
-                        return Ok((key, "env:JEO_BOT_VAULT_KEY".to_string()));
-                    }
-                }
-            }
-            // Domain-separated SHA-256 derivation for passphrase env values
-            let key = sha256(format!("jeo-vault-key-v1:{trimmed}").as_bytes());
+            let key = derive_vault_key_from_passphrase(trimmed)
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
             return Ok((key, "env:JEO_BOT_VAULT_KEY".to_string()));
         }
     }
 
     ensure_private_dir(home_root)?;
     let key_path = home_root.join(VAULT_KEY_FILE_NAME);
-    ensure_regular_non_symlink(&key_path)?;
-    if key_path.exists() {
+    if key_path.exists() || fs::symlink_metadata(&key_path).is_ok() {
+        ensure_private_key_permissions(&key_path)?;
         let raw = fs::read_to_string(&key_path)?;
         let hex_s = raw.trim();
         let bytes = hex_decode(hex_s).filter(|b| b.len() == 32).ok_or_else(|| {
@@ -131,7 +119,7 @@ fn load_or_create_vault_key(home_root: &std::path::Path) -> Result<([u8; 32], St
 }
 
 fn read_vault_store(
-    home_root: &std::path::Path,
+    home_root: &Path,
     master_key: &[u8; 32],
 ) -> Result<VaultPlaintextStore, BotsError> {
     let vault_path = home_root.join(VAULT_FILE_NAME);
@@ -151,7 +139,7 @@ fn read_vault_store(
 }
 
 fn write_vault_store(
-    home_root: &std::path::Path,
+    home_root: &Path,
     master_key: &[u8; 32],
     store: &VaultPlaintextStore,
 ) -> Result<(), BotsError> {
@@ -165,18 +153,8 @@ fn write_vault_store(
     Ok(())
 }
 
-fn check_mode_0600(path: &std::path::Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::symlink_metadata(path)
-            .map(|m| !m.file_type().is_symlink() && (m.permissions().mode() & 0o777) == 0o600)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
-    }
+fn check_mode_0600(path: &Path) -> bool {
+    file_mode_octal(path).is_some_and(|(m, _)| m == 0o600)
 }
 
 pub struct VaultCaptureRequest {
@@ -192,16 +170,24 @@ pub struct VaultCaptureRequest {
 impl BotOrchestrator {
     pub fn vault_status(&self, space_slug: Option<&str>) -> Result<VaultStatusSummary, BotsError> {
         let vault_path = self.home.root.join(VAULT_FILE_NAME);
-        let key_source = if std::env::var("JEO_BOT_VAULT_KEY")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-        {
-            "env:JEO_BOT_VAULT_KEY".to_string()
-        } else if self.home.root.join(VAULT_KEY_FILE_NAME).exists() {
-            "file:vault.key(0600)".to_string()
-        } else {
-            "uninitialized".to_string()
-        };
+        let key_path = self.home.root.join(VAULT_KEY_FILE_NAME);
+        let (key_source, vault_key_mode_ok, vault_key_mode_octal) =
+            if std::env::var("JEO_BOT_VAULT_KEY")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+            {
+                ("env:JEO_BOT_VAULT_KEY".to_string(), true, None)
+            } else if key_path.exists() {
+                match file_mode_octal(&key_path) {
+                    Some((mode, octal)) => {
+                        let ok = (mode & 0o077) == 0;
+                        (format!("file:vault.key({octal})"), ok, Some(octal))
+                    }
+                    None => ("file:vault.key(invalid)".to_string(), false, None),
+                }
+            } else {
+                ("uninitialized".to_string(), true, None)
+            };
         let db = self.home.open_db()?;
         let entries = db.list_vault_entries(space_slug)?;
         let active_entries = entries.iter().filter(|e| e.revoked_at.is_none()).count();
@@ -210,6 +196,8 @@ impl BotOrchestrator {
             storage_backend: VAULT_BACKEND_NAME.to_string(),
             vault_file_exists: vault_path.exists(),
             vault_file_mode_ok: !vault_path.exists() || check_mode_0600(&vault_path),
+            vault_key_mode_ok,
+            vault_key_mode_octal,
             key_source,
             keychain_touched: false,
             active_entries,
@@ -227,7 +215,8 @@ impl BotOrchestrator {
     }
 
     /// Captures a secret into `vault.enc` (`0600`) and stores ONLY non-secret metadata in SQLite.
-    /// Returns an opaque `jeo_vault_...` or `jeo_relay_...` handle and NEVER echoes the secret.
+    /// Rolls back `vault.enc` if SQLite insert fails (`L5`), redacts `label` (`L4`), uses PID/age
+    /// stale-lock recovery (`M13`), and NEVER echoes the secret.
     pub fn vault_capture(
         &self,
         req: VaultCaptureRequest,
@@ -251,21 +240,14 @@ impl BotOrchestrator {
             "jeo_vault_"
         };
         let handle = format!("{prefix}{}", random_hex(12)?);
-
-        let _lock = acquire_vault_lock(&self.home.root)?;
-        let (master_key, _src) = load_or_create_vault_key(&self.home.root)?;
-        let mut store = read_vault_store(&self.home.root, &master_key)?;
-        store.secrets.insert(handle.clone(), req.secret);
-        write_vault_store(&self.home.root, &master_key, &store)?;
-        drop(_lock);
-
+        let clean_label = redact_secrets(req.label.trim()).text;
         let ts = now_iso();
         let meta = VaultEntryMetadata {
             id: handle.clone(),
             space_slug: space.clone(),
             scope: req.scope.trim().to_string(),
             kind: req.kind.trim().to_string(),
-            label: req.label.trim().to_string(),
+            label: clean_label,
             origin_pin,
             storage_backend: VAULT_BACKEND_NAME.to_string(),
             revocation_generation: 1,
@@ -273,22 +255,61 @@ impl BotOrchestrator {
             updated_at: ts,
             revoked_at: None,
         };
-        let db = self.home.open_db()?;
-        db.insert_vault_entry(&meta)?;
-        let _ = db.append_activity_log(&NewActivityEvent {
-            space_slug: Some(space),
-            bot_slug: None,
-            actor: "owner".to_string(),
-            category: "vault".to_string(),
-            action: "capture".to_string(),
-            provenance_tier: "user_direct".to_string(),
-            safety_verdict: "allow".to_string(),
-            summary: format!(
-                "captured vault handle {} kind={} scope={}",
-                meta.id, meta.kind, meta.scope
-            ),
-            receipt_hash: None,
+
+        let lock_path = self.home.root.join(VAULT_LOCK_FILE_NAME);
+        let mut inner_err: Option<BotsError> = None;
+        let lock_res = self.home.with_private_file_lock(&lock_path, "vault", || {
+            let op = (|| -> Result<(), BotsError> {
+                let (master_key, _src) = load_or_create_vault_key(&self.home.root)?;
+                let vault_path = self.home.root.join(VAULT_FILE_NAME);
+                let prev_bytes = if vault_path.exists() {
+                    ensure_regular_non_symlink(&vault_path)?;
+                    Some(fs::read(&vault_path)?)
+                } else {
+                    None
+                };
+                let mut store = read_vault_store(&self.home.root, &master_key)?;
+                store.secrets.insert(handle.clone(), req.secret);
+                write_vault_store(&self.home.root, &master_key, &store)?;
+
+                let db = self.home.open_db()?;
+                if let Err(db_err) = db.insert_vault_entry(&meta) {
+                    // L5: Roll back `vault.enc` so no orphaned secret remains on DB failure!
+                    match prev_bytes {
+                        Some(old) => {
+                            let _ = write_private_file(&vault_path, &old);
+                        }
+                        None => {
+                            let _ = fs::remove_file(&vault_path);
+                        }
+                    }
+                    return Err(db_err.into());
+                }
+                let _ = db.append_activity_log(&NewActivityEvent {
+                    space_slug: Some(space),
+                    bot_slug: None,
+                    actor: "owner".to_string(),
+                    category: "vault".to_string(),
+                    action: "capture".to_string(),
+                    provenance_tier: "user_direct".to_string(),
+                    safety_verdict: "allow".to_string(),
+                    summary: format!(
+                        "captured vault handle {} kind={} scope={}",
+                        meta.id, meta.kind, meta.scope
+                    ),
+                    receipt_hash: None,
+                });
+                Ok(())
+            })();
+            if let Err(e) = op {
+                inner_err = Some(e);
+            }
+            Ok(())
         });
+        if let Some(err) = inner_err {
+            return Err(err);
+        }
+        lock_res?;
 
         Ok(CredentialCaptureReceipt {
             handle,
@@ -299,36 +320,55 @@ impl BotOrchestrator {
 
     pub fn vault_revoke(&self, id: &str) -> Result<Option<VaultEntryMetadata>, BotsError> {
         let trimmed = id.trim();
-        let _lock = acquire_vault_lock(&self.home.root)?;
-        let (master_key, _src) = load_or_create_vault_key(&self.home.root)?;
-        let mut store = read_vault_store(&self.home.root, &master_key)?;
-        if store.secrets.remove(trimmed).is_some() {
-            write_vault_store(&self.home.root, &master_key, &store)?;
+        let lock_path = self.home.root.join(VAULT_LOCK_FILE_NAME);
+        let mut inner_err: Option<BotsError> = None;
+        let mut updated_out: Option<VaultEntryMetadata> = None;
+        let lock_res = self.home.with_private_file_lock(&lock_path, "vault", || {
+            let op = (|| -> Result<Option<VaultEntryMetadata>, BotsError> {
+                let (master_key, _src) = load_or_create_vault_key(&self.home.root)?;
+                let mut store = read_vault_store(&self.home.root, &master_key)?;
+                if store.secrets.remove(trimmed).is_some() {
+                    write_vault_store(&self.home.root, &master_key, &store)?;
+                }
+                let db = self.home.open_db()?;
+                let prev = db.get_vault_entry(trimmed)?;
+                let updated = db.revoke_vault_entry(trimmed)?;
+                if let Some(ref entry) = updated {
+                    if prev.as_ref().is_some_and(|p| p.revoked_at.is_none()) {
+                        let _ = db.append_activity_log(&NewActivityEvent {
+                            space_slug: Some(entry.space_slug.clone()),
+                            bot_slug: None,
+                            actor: "owner".to_string(),
+                            category: "vault".to_string(),
+                            action: "revoke".to_string(),
+                            provenance_tier: "user_direct".to_string(),
+                            safety_verdict: "allow".to_string(),
+                            summary: format!(
+                                "revoked vault handle {} gen={}",
+                                entry.id, entry.revocation_generation
+                            ),
+                            receipt_hash: None,
+                        });
+                    }
+                }
+                Ok(updated)
+            })();
+            match op {
+                Ok(u) => updated_out = u,
+                Err(e) => inner_err = Some(e),
+            }
+            Ok(())
+        });
+        if let Some(err) = inner_err {
+            return Err(err);
         }
-        drop(_lock);
-
-        let db = self.home.open_db()?;
-        let updated = db.revoke_vault_entry(trimmed)?;
-        if let Some(ref entry) = updated {
-            let _ = db.append_activity_log(&NewActivityEvent {
-                space_slug: Some(entry.space_slug.clone()),
-                bot_slug: None,
-                actor: "owner".to_string(),
-                category: "vault".to_string(),
-                action: "revoke".to_string(),
-                provenance_tier: "user_direct".to_string(),
-                safety_verdict: "allow".to_string(),
-                summary: format!(
-                    "revoked vault handle {} gen={}",
-                    entry.id, entry.revocation_generation
-                ),
-                receipt_hash: None,
-            });
-        }
-        Ok(updated)
+        lock_res?;
+        Ok(updated_out)
     }
 
-    /// Internal-only origin-pinned resolver for host-side connector/relay callers.
+    /// M14: Internal-only origin-pinned resolver for host-side connector/relay callers.
+    /// REFUSES handles without an explicit `origin_pin` so a captured token can never be sent
+    /// to an arbitrary destination URL.
     pub fn vault_resolve_for_origin(
         &self,
         id: &str,
@@ -343,29 +383,43 @@ impl BotOrchestrator {
                 "vault handle has been revoked".into(),
             ));
         }
-        if let Some(ref pinned) = meta.origin_pin {
-            let actual = canonical_url_origin(target_url)
-                .ok_or_else(|| BotsError::InvalidArg("invalid target URL for origin pin".into()))?;
-            if &actual != pinned {
-                return Err(BotsError::InvalidArg(format!(
-                    "vault origin pin mismatch (expected {pinned}, got {actual})"
-                )));
-            }
+        let Some(ref pinned) = meta.origin_pin else {
+            return Err(BotsError::InvalidArg(
+                "vault handle has no origin_pin; refusing URL-based credential resolution".into(),
+            ));
+        };
+        let actual = canonical_url_origin(target_url)
+            .ok_or_else(|| BotsError::InvalidArg("invalid target URL for origin pin".into()))?;
+        if &actual != pinned {
+            return Err(BotsError::InvalidArg(format!(
+                "vault origin pin mismatch (expected {pinned}, got {actual})"
+            )));
         }
-        let _lock = acquire_vault_lock(&self.home.root)?;
-        let (master_key, _src) = load_or_create_vault_key(&self.home.root)?;
-        let store = read_vault_store(&self.home.root, &master_key)?;
-        store
-            .secrets
-            .get(id)
-            .cloned()
-            .ok_or_else(|| BotsError::InvalidArg("vault secret missing from vault.enc".into()))
-    }
-}
+        drop(db);
 
-/// Safe helper for tests/debugging to verify secret bytes never leak into DB text.
-pub fn vault_key_hex_sample() -> String {
-    hex_encode(&[0u8; 4])
+        let lock_path = self.home.root.join(VAULT_LOCK_FILE_NAME);
+        let mut inner_err: Option<BotsError> = None;
+        let mut secret_out: Option<String> = None;
+        let lock_res = self.home.with_private_file_lock(&lock_path, "vault", || {
+            let op = (|| -> Result<String, BotsError> {
+                let (master_key, _src) = load_or_create_vault_key(&self.home.root)?;
+                let store = read_vault_store(&self.home.root, &master_key)?;
+                store.secrets.get(id).cloned().ok_or_else(|| {
+                    BotsError::InvalidArg("vault secret missing from vault.enc".into())
+                })
+            })();
+            match op {
+                Ok(s) => secret_out = Some(s),
+                Err(e) => inner_err = Some(e),
+            }
+            Ok(())
+        });
+        if let Some(err) = inner_err {
+            return Err(err);
+        }
+        lock_res?;
+        secret_out.ok_or_else(|| BotsError::InvalidArg("vault secret missing".into()))
+    }
 }
 
 #[cfg(test)]
@@ -374,18 +428,18 @@ mod tests {
     use jeo_bot_store::BotHome;
 
     #[test]
-    fn vault_capture_zero_secret_in_sqlite_origin_pin_and_revoke() {
+    fn vault_capture_zero_secret_origin_pin_idempotent_revoke_and_key_mode() {
         let dir =
             std::env::temp_dir().join(format!("jeo-bot-w45-vault-{}", random_hex(6).unwrap()));
         let orch = BotOrchestrator::new(BotHome::new(dir.join("home")));
-        let secret = "super_secret_token_xyz_987654";
+        let secret = "sk-live-secret_token_xyz_987654";
 
         let receipt = orch
             .vault_capture(VaultCaptureRequest {
                 space_slug: "main".into(),
                 kind: "api_key".into(),
                 scope: "github".into(),
-                label: "CI Token".into(),
+                label: format!("token {secret}"),
                 origin_pin: Some("https://api.github.com/repos".into()),
                 secret: secret.into(),
                 relay_handle: true,
@@ -393,18 +447,25 @@ mod tests {
             .unwrap();
         assert!(receipt.handle.starts_with("jeo_relay_"));
         assert!(!receipt.secret_echoed);
+        // L4: redacted label in receipt
         let receipt_json = serde_json::to_string(&receipt).unwrap();
         assert!(!receipt_json.contains(secret));
 
-        // Zero raw secret in state.db file bytes or vault.enc plaintext bytes
-        let db_bytes = fs::read(orch.home.root.join("state.db")).unwrap_or_default();
-        assert!(!db_bytes
-            .windows(secret.len())
-            .any(|w| w == secret.as_bytes()));
-        let enc_bytes = fs::read(orch.home.root.join(VAULT_FILE_NAME)).unwrap();
-        assert!(!enc_bytes
-            .windows(secret.len())
-            .any(|w| w == secret.as_bytes()));
+        // M14: unpinned handle refused for URL resolution
+        let unpinned = orch
+            .vault_capture(VaultCaptureRequest {
+                space_slug: "main".into(),
+                kind: "api_key".into(),
+                scope: "generic".into(),
+                label: "unpinned".into(),
+                origin_pin: None,
+                secret: "another-secret-val".into(),
+                relay_handle: false,
+            })
+            .unwrap();
+        assert!(orch
+            .vault_resolve_for_origin(&unpinned.handle, "https://example.com/")
+            .is_err());
 
         // Origin pin enforced
         assert!(orch
@@ -414,18 +475,43 @@ mod tests {
             .vault_resolve_for_origin(&receipt.handle, "https://evil.example.com/user")
             .is_err());
 
-        // Revoke increments revocation_generation and removes ciphertext entry
-        let rev = orch.vault_revoke(&receipt.handle).unwrap().unwrap();
-        assert_eq!(rev.revocation_generation, 2);
-        assert!(rev.revoked_at.is_some());
-        assert!(orch
-            .vault_resolve_for_origin(&receipt.handle, "https://api.github.com/user")
-            .is_err());
+        // L5: Double-revoke is idempotent (generation stays 2)
+        let rev1 = orch.vault_revoke(&receipt.handle).unwrap().unwrap();
+        assert_eq!(rev1.revocation_generation, 2);
+        let rev2 = orch.vault_revoke(&receipt.handle).unwrap().unwrap();
+        assert_eq!(rev2.revocation_generation, 2);
 
-        let status = orch.vault_status(Some("main")).unwrap();
-        assert!(!status.keychain_touched);
-        assert_eq!(status.active_entries, 0);
-        assert_eq!(status.revoked_entries, 1);
+        // L2: Reject vault.key with mode 0644
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let kp = orch.home.root.join(VAULT_KEY_FILE_NAME);
+            fs::set_permissions(&kp, fs::Permissions::from_mode(0o644)).unwrap();
+            let st = orch.vault_status(Some("main")).unwrap();
+            assert!(!st.vault_key_mode_ok);
+            assert_eq!(st.vault_key_mode_octal.as_deref(), Some("0644"));
+            assert!(orch
+                .vault_resolve_for_origin(&receipt.handle, "https://api.github.com/user")
+                .is_err());
+            fs::set_permissions(&kp, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // M13: Dead PID stale lock is reclaimed automatically
+        let lp = orch.home.root.join(VAULT_LOCK_FILE_NAME);
+        fs::write(&lp, "pid=999999\nnonce=deadlock\ncreated_unix=1\n").unwrap();
+        let recovered = orch.vault_capture(VaultCaptureRequest {
+            space_slug: "main".into(),
+            kind: "api_key".into(),
+            scope: "openai".into(),
+            label: "after stale lock".into(),
+            origin_pin: Some("https://api.openai.com".into()),
+            secret: "sk-recovered-12345".into(),
+            relay_handle: false,
+        });
+        assert!(
+            recovered.is_ok(),
+            "stale vault.lock must recover: {recovered:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

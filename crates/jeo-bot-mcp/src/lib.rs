@@ -968,11 +968,12 @@ impl FrameWriter {
 }
 
 struct StdioSession {
-    // Declare `child` first so Rust kills it before dropping writer/reader,
+    // Declare `child` first so Rust kills it before dropping writer/reader/temp dir,
     // immediately unblocking any stalled pipe write or read on error/timeout.
     child: ChildGuard,
     writer: FrameWriter,
     reader: FrameReader,
+    _sb_temp: jeo_bot_store::SandboxTempDirGuard,
     deadline: Instant,
 }
 
@@ -1042,79 +1043,43 @@ fn validate_stdio_server_config(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_stdio_session(
     server_name: &str,
     command: &str,
     args: &[String],
     env_refs: &BTreeMap<String, String>,
     tools_allow: Option<&[String]>,
+    home_root: Option<&std::path::Path>,
     timeout: Duration,
 ) -> Result<StdioSession, McpError> {
     validate_stdio_server_config(server_name, command, args, env_refs, tools_allow)?;
     let deadline = Instant::now() + timeout;
     let env = build_mcp_stdio_env(env_refs);
-    let sb_mode = std::env::var("JEO_BOT_SANDBOX_MODE")
-        .ok()
-        .and_then(|s| std::str::FromStr::from_str(&s).ok())
-        .unwrap_or(jeo_bot_types::SandboxMode::Off);
-    let mut cmd = if sb_mode != jeo_bot_types::SandboxMode::Off {
-        let jeo_home = std::env::var_os("JEO_BOT_HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("jeo-bot-mcp-home"));
-        let tmp_dir = std::env::temp_dir().join("jeo-bot-mcp-sandbox");
-        let _ = std::fs::create_dir_all(&tmp_dir);
-        let ws = std::env::current_dir().unwrap_or_else(|_| tmp_dir.clone());
-        let egress = std::env::var("JEO_BOT_SANDBOX_EGRESS")
-            .ok()
-            .and_then(|s| std::str::FromStr::from_str(&s).ok())
-            .unwrap_or(jeo_bot_types::SandboxEgressPolicy::LoopbackOnly);
-        let spec = jeo_bot_policy::SandboxSpec {
-            mode: sb_mode,
-            egress,
-            workspace: ws,
-            temp_dir: tmp_dir.clone(),
-            jeo_bot_home: jeo_home,
-            user_home: std::env::var_os("HOME").map(std::path::PathBuf::from),
-            extra_write_allow: Vec::new(),
-        };
-        match jeo_bot_policy::plan_sandbox_execution(&spec, None) {
-            Ok(plan) if plan.enforced => match (plan.driver, plan.binary) {
-                (jeo_bot_types::SandboxDriverKind::Seatbelt, Some(bin)) => {
-                    let pf = tmp_dir.join(format!("mcp-{server_name}.sb"));
-                    let _ = jeo_bot_store::write_private_file(
-                        &pf,
-                        plan.profile_content.unwrap_or_default().as_bytes(),
-                    );
-                    let mut c = Command::new(bin);
-                    c.arg("-f").arg(&pf).arg(command).args(args);
-                    c
-                }
-                (jeo_bot_types::SandboxDriverKind::Bubblewrap, Some(bin)) => {
-                    let mut c = Command::new(bin);
-                    c.args(&plan.args_prefix).arg(command).args(args);
-                    c
-                }
-                _ => {
-                    let mut c = Command::new(command);
-                    c.args(args);
-                    c
-                }
-            },
-            Ok(_) => {
-                let mut c = Command::new(command);
-                c.args(args);
-                c
-            }
-            Err(e) => return Err(McpError::Policy(e.to_string())),
-        }
-    } else {
-        let mut c = Command::new(command);
-        c.args(args);
-        c
-    };
+    let (sb_mode, sb_egress) = jeo_bot_store::resolve_effective_sandbox_config(None)
+        .map_err(|e| McpError::Policy(e.to_string()))?;
+    // H5: Always protect the resolved BotHome (falling back to ~/.jeo-bot, NEVER $TMPDIR/jeo-bot-mcp-home).
+    let resolved_home = home_root
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(jeo_bot_store::BotHome::resolve_default);
+    let ws = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+    let prepared = jeo_bot_store::prepare_sandboxed_command(
+        sb_mode,
+        sb_egress,
+        &ws,
+        &resolved_home,
+        &[],
+        &[],
+        command,
+        args,
+        &env,
+    )
+    .map_err(|e| McpError::Policy(e.to_string()))?;
+    let mut cmd = Command::new(&prepared.program);
+    cmd.args(&prepared.args);
     let mut child = ChildGuard(
         cmd.env_clear()
-            .envs(env)
+            .envs(&prepared.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1137,6 +1102,7 @@ fn spawn_stdio_session(
         child,
         writer,
         reader,
+        _sb_temp: prepared.temp_dir_guard,
         deadline,
     })
 }
@@ -1233,8 +1199,15 @@ pub fn probe_stdio_server_with_timeout(
     tools_allow: Option<&[String]>,
     timeout: Duration,
 ) -> Result<Vec<McpToolDescriptor>, McpError> {
-    let mut session =
-        spawn_stdio_session(server_name, command, args, env_refs, tools_allow, timeout)?;
+    let mut session = spawn_stdio_session(
+        server_name,
+        command,
+        args,
+        env_refs,
+        tools_allow,
+        None,
+        timeout,
+    )?;
     let result = exchange_initialize_and_list(&mut session, server_name);
     session.shutdown();
     let descriptors = result?;
@@ -1263,9 +1236,9 @@ pub fn probe_stdio_server(
     )
 }
 
-/// Call a tool on a configured stdio MCP server with allowlist, digest pinning, and timeout.
+/// Call a tool on a configured stdio MCP server with explicit `home_root` protection (`H5`).
 #[allow(clippy::too_many_arguments)]
-pub fn call_stdio_tool_with_timeout(
+pub fn call_stdio_tool_with_home_and_timeout(
     server_name: &str,
     command: &str,
     args: &[String],
@@ -1274,6 +1247,7 @@ pub fn call_stdio_tool_with_timeout(
     arguments: &Value,
     tools_allow: Option<&[String]>,
     pinned_digests: Option<&BTreeMap<String, String>>,
+    home_root: Option<&std::path::Path>,
     timeout: Duration,
 ) -> Result<Value, McpError> {
     validate_stdio_server_config(server_name, command, args, env_refs, tools_allow)?;
@@ -1282,8 +1256,15 @@ pub fn call_stdio_tool_with_timeout(
             "tool '{tool_name}' is not allowed on MCP server '{server_name}'"
         )));
     }
-    let mut session =
-        spawn_stdio_session(server_name, command, args, env_refs, tools_allow, timeout)?;
+    let mut session = spawn_stdio_session(
+        server_name,
+        command,
+        args,
+        env_refs,
+        tools_allow,
+        home_root,
+        timeout,
+    )?;
     let result = (|| {
         let descriptors = exchange_initialize_and_list(&mut session, server_name)?;
         if let Some(pinned) = pinned_digests {
@@ -1336,6 +1317,33 @@ pub fn call_stdio_tool_with_timeout(
     })();
     session.shutdown();
     result
+}
+
+/// Call a tool on a configured stdio MCP server with allowlist, digest pinning, and timeout.
+#[allow(clippy::too_many_arguments)]
+pub fn call_stdio_tool_with_timeout(
+    server_name: &str,
+    command: &str,
+    args: &[String],
+    env_refs: &BTreeMap<String, String>,
+    tool_name: &str,
+    arguments: &Value,
+    tools_allow: Option<&[String]>,
+    pinned_digests: Option<&BTreeMap<String, String>>,
+    timeout: Duration,
+) -> Result<Value, McpError> {
+    call_stdio_tool_with_home_and_timeout(
+        server_name,
+        command,
+        args,
+        env_refs,
+        tool_name,
+        arguments,
+        tools_allow,
+        pinned_digests,
+        None,
+        timeout,
+    )
 }
 
 /// Call a tool on a configured stdio MCP server using [`MCP_CALL_TIMEOUT`].

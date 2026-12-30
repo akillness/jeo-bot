@@ -367,6 +367,14 @@ pub(crate) fn handle_wave4_request(
                         == Some("who_can_ask_declined_readonly_context")
                     {
                         "declined"
+                    } else if out.ignored_reason.as_deref() == Some("blocked_by_hatch_safety") {
+                        "blocked_by_hatch_safety"
+                    } else if out
+                        .ignored_reason
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with("approval_required:"))
+                    {
+                        "approval_required"
                     } else {
                         "ignored"
                     };

@@ -4041,6 +4041,7 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
         resume_session_id: None,
         resume_rules_preamble: None,
         skip_plugin_turn_hooks: false,
+        session_id: None,
     })
 }
 

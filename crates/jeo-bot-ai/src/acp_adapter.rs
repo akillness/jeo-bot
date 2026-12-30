@@ -790,6 +790,7 @@ fn is_not_authenticated_text(text: &str) -> bool {
 
 struct AcpChildGuard {
     child: Child,
+    _sb_temp: Option<jeo_bot_store::SandboxTempDirGuard>,
 }
 
 impl Drop for AcpChildGuard {
@@ -820,10 +821,37 @@ fn spawn_acp_child(
     env: &BTreeMap<String, String>,
     cwd: Option<&Path>,
 ) -> Result<AcpChildGuard, AiError> {
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
+    let (sb_mode, sb_egress) =
+        jeo_bot_store::resolve_effective_sandbox_config(None).map_err(|e| AiError::Cli {
+            provider,
+            message: e.to_string(),
+            retryable: false,
+        })?;
+    let ws = cwd
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(std::env::temp_dir);
+    let jeo_home = jeo_bot_store::BotHome::resolve_default();
+    let prepared = jeo_bot_store::prepare_sandboxed_command(
+        sb_mode,
+        sb_egress,
+        &ws,
+        &jeo_home,
+        &[],
+        &[],
+        bin,
+        args,
+        env,
+    )
+    .map_err(|e| AiError::Cli {
+        provider,
+        message: e.to_string(),
+        retryable: false,
+    })?;
+    let mut cmd = Command::new(&prepared.program);
+    cmd.args(&prepared.args)
         .env_clear()
-        .envs(env)
+        .envs(&prepared.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -852,7 +880,10 @@ fn spawn_acp_child(
             }
         })?
     };
-    Ok(AcpChildGuard { child })
+    Ok(AcpChildGuard {
+        child,
+        _sb_temp: Some(prepared.temp_dir_guard),
+    })
 }
 
 struct BoundedStdinWriter {

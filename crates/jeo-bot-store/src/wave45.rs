@@ -1,25 +1,38 @@
-//! Wave 4.5A additive SQLite v9 schema & CRUD operations:
-//! - `sentinel_approvals` (D1)
+//! Wave 4.5A additive SQLite v9 schema & CRUD operations (Pass 2 hardened):
+//! - `sentinel_approvals` (D1 — H2 strict binding to `resource_digest`, `bot_slug`, `space_slug`, `session_id`; M18 revocable)
 //! - `turn_taint_state` (D1)
-//! - `vault_entries` (D3 — metadata ONLY, zero secret columns!)
-//! - `activity_log` (D4 — append-only SHA-256 hash chain)
+//! - `vault_entries` (D3 — metadata ONLY, zero secret columns; L5 idempotent revoke)
+//! - `activity_log` (D4 — H7 length-prefixed HMAC-SHA256 + external authenticated `activity-head.json`)
 //! - `spaces` (D4)
-//! - `goals` (D4)
+//! - `goals` (D4 — M1 composite PK `(space_slug, slug)`)
 //! - `browser_profiles` & `browser_sessions` (D5)
 
-use crate::{now_iso, StateDb, StoreError};
-use jeo_bot_policy::{redact_secrets, sha256_hex};
+use crate::{
+    ensure_private_dir, now_iso, random_hex, write_private_file, BotHome, StateDb, StoreError,
+};
+use jeo_bot_policy::{
+    canonical_resource_digest, constant_time_eq, hex_decode, hex_encode, hmac_sha256,
+    redact_secrets,
+};
 use jeo_bot_types::{
     ActivityChainVerification, ActivityLogEntry, ApprovalDecisionStatus, ApprovalScope,
     BrowserProfileRecord, BrowserSessionRecord, GoalCriterion, GoalMilestone, GoalRecord,
     GoalStatus, SafetyVerdict, SandboxMode, SentinelApprovalRecord, SpaceRecord, TurnTaintRecord,
     VaultEntryMetadata,
 };
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 pub const ACTIVITY_GENESIS_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
+pub const ACTIVITY_KEY_FILE_NAME: &str = "activity.key";
+pub const ACTIVITY_HEAD_FILE_NAME: &str = "activity-head.json";
+pub const ACTIVITY_HEAD_LOCK_FILE_NAME: &str = "activity-head.lock";
+
+const IN_MEMORY_ACTIVITY_KEY: [u8; 32] = [0xA5u8; 32];
 
 pub(crate) const SCHEMA_V9_SQL: &str = "
 CREATE TABLE IF NOT EXISTS sentinel_approvals (
@@ -27,6 +40,7 @@ CREATE TABLE IF NOT EXISTS sentinel_approvals (
     category TEXT NOT NULL,
     action TEXT NOT NULL,
     resource TEXT NOT NULL DEFAULT '',
+    resource_digest TEXT NOT NULL DEFAULT '',
     space_slug TEXT,
     bot_slug TEXT,
     session_id TEXT,
@@ -48,6 +62,8 @@ CREATE INDEX IF NOT EXISTS idx_sentinel_approvals_status
     ON sentinel_approvals(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sentinel_approvals_scope
     ON sentinel_approvals(status, category, action, session_id, space_slug);
+CREATE INDEX IF NOT EXISTS idx_sentinel_approvals_binding
+    ON sentinel_approvals(status, category, action, resource_digest, bot_slug, space_slug, session_id);
 
 CREATE TABLE IF NOT EXISTS turn_taint_state (
     session_id TEXT PRIMARY KEY,
@@ -110,7 +126,7 @@ CREATE TABLE IF NOT EXISTS spaces (
 );
 
 CREATE TABLE IF NOT EXISTS goals (
-    slug TEXT PRIMARY KEY,
+    slug TEXT NOT NULL,
     space_slug TEXT NOT NULL DEFAULT 'default',
     title TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'active',
@@ -122,7 +138,8 @@ CREATE TABLE IF NOT EXISTS goals (
     file_path TEXT NOT NULL,
     file_sha256 TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (space_slug, slug)
 );
 CREATE INDEX IF NOT EXISTS idx_goals_space_status
     ON goals(space_slug, status);
@@ -165,6 +182,66 @@ pub struct NewActivityEvent {
     pub receipt_hash: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ActivityHeadCheckpoint {
+    version: u32,
+    last_seq: i64,
+    row_count: usize,
+    last_entry_hash: String,
+    hmac: String,
+}
+
+fn push_lp_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u64).to_be_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn push_lp_opt(buf: &mut Vec<u8>, s: Option<&str>) {
+    match s {
+        None => buf.push(0u8),
+        Some(v) => {
+            buf.push(1u8);
+            push_lp_str(buf, v);
+        }
+    }
+}
+
+/// H7: Length-prefixed canonical v2 encoding + HMAC-SHA256.
+/// Eliminates delimiter-shifting (`|`) and `NULL` vs `""` ambiguities.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_activity_hash_keyed(
+    key: &[u8; 32],
+    seq: i64,
+    prev_hash: &str,
+    space_slug: Option<&str>,
+    bot_slug: Option<&str>,
+    actor: &str,
+    category: &str,
+    action: &str,
+    provenance_tier: &str,
+    safety_verdict: &str,
+    summary: &str,
+    receipt_hash: Option<&str>,
+    created_at: &str,
+) -> String {
+    let mut buf = Vec::with_capacity(256 + summary.len());
+    push_lp_str(&mut buf, "jeo-activity-v2");
+    buf.extend_from_slice(&seq.to_be_bytes());
+    push_lp_str(&mut buf, prev_hash);
+    push_lp_opt(&mut buf, space_slug);
+    push_lp_opt(&mut buf, bot_slug);
+    push_lp_str(&mut buf, actor);
+    push_lp_str(&mut buf, category);
+    push_lp_str(&mut buf, action);
+    push_lp_str(&mut buf, provenance_tier);
+    push_lp_str(&mut buf, safety_verdict);
+    push_lp_str(&mut buf, summary);
+    push_lp_opt(&mut buf, receipt_hash);
+    push_lp_str(&mut buf, created_at);
+    hex_encode(&hmac_sha256(key, &buf))
+}
+
+/// Back-compat wrapper using in-memory domain key (prefer `compute_activity_hash_keyed`).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_activity_hash(
     seq: i64,
@@ -180,49 +257,153 @@ pub fn compute_activity_hash(
     receipt_hash: Option<&str>,
     created_at: &str,
 ) -> String {
-    let payload = format!(
-        "v1|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+    compute_activity_hash_keyed(
+        &IN_MEMORY_ACTIVITY_KEY,
         seq,
         prev_hash,
-        space_slug.unwrap_or(""),
-        bot_slug.unwrap_or(""),
+        space_slug,
+        bot_slug,
         actor,
         category,
         action,
         provenance_tier,
         safety_verdict,
         summary,
-        receipt_hash.unwrap_or(""),
-        created_at
-    );
-    sha256_hex(payload.as_bytes())
+        receipt_hash,
+        created_at,
+    )
+}
+
+fn compute_head_hmac(
+    key: &[u8; 32],
+    version: u32,
+    last_seq: i64,
+    row_count: usize,
+    last_entry_hash: &str,
+) -> String {
+    let mut buf = Vec::with_capacity(128);
+    push_lp_str(&mut buf, "jeo-activity-head-v2");
+    buf.extend_from_slice(&version.to_be_bytes());
+    buf.extend_from_slice(&last_seq.to_be_bytes());
+    buf.extend_from_slice(&(row_count as u64).to_be_bytes());
+    push_lp_str(&mut buf, last_entry_hash);
+    hex_encode(&hmac_sha256(key, &buf))
+}
+
+fn ensure_private_key_file_mode(path: &Path) -> Result<(), StoreError> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(StoreError::InvalidArg(format!(
+            "refusing symlink or non-regular activity key file '{}'",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(StoreError::InvalidArg(format!(
+                "insecure permissions {mode:04o} on activity key '{}' (expected 0600)",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn load_activity_key_existing(home_root: &Path) -> Result<Option<[u8; 32]>, StoreError> {
+    let key_path = home_root.join(ACTIVITY_KEY_FILE_NAME);
+    if !key_path.exists() && fs::symlink_metadata(&key_path).is_err() {
+        return Ok(None);
+    }
+    ensure_private_key_file_mode(&key_path)?;
+    let raw = fs::read_to_string(&key_path)?;
+    let bytes = hex_decode(raw.trim())
+        .filter(|b| b.len() == 32)
+        .ok_or_else(|| {
+            StoreError::InvalidArg("corrupt activity.key (expected 64 hex chars)".into())
+        })?;
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bytes);
+    Ok(Some(key))
+}
+
+fn load_or_create_activity_key(home_root: &Path) -> Result<[u8; 32], StoreError> {
+    if let Some(k) = load_activity_key_existing(home_root)? {
+        return Ok(k);
+    }
+    ensure_private_dir(home_root)?;
+    let key_hex = random_hex(32)?;
+    write_private_file(&home_root.join(ACTIVITY_KEY_FILE_NAME), key_hex.as_bytes())?;
+    let bytes = hex_decode(&key_hex).expect("random_hex(32) yields 32 bytes");
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bytes);
+    Ok(key)
+}
+
+fn write_activity_head(
+    home_root: &Path,
+    key: &[u8; 32],
+    last_seq: i64,
+    row_count: usize,
+    last_entry_hash: &str,
+) -> Result<(), StoreError> {
+    let hmac = compute_head_hmac(key, 2, last_seq, row_count, last_entry_hash);
+    let cp = ActivityHeadCheckpoint {
+        version: 2,
+        last_seq,
+        row_count,
+        last_entry_hash: last_entry_hash.to_string(),
+        hmac,
+    };
+    let bytes = serde_json::to_vec_pretty(&cp)?;
+    write_private_file(&home_root.join(ACTIVITY_HEAD_FILE_NAME), &bytes)?;
+    Ok(())
+}
+
+fn read_activity_head(home_root: &Path) -> Result<Option<ActivityHeadCheckpoint>, StoreError> {
+    let head_path = home_root.join(ACTIVITY_HEAD_FILE_NAME);
+    if !head_path.exists() && fs::symlink_metadata(&head_path).is_err() {
+        return Ok(None);
+    }
+    let meta = fs::symlink_metadata(&head_path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(StoreError::InvalidArg(
+            "activity-head.json must be a regular non-symlink file".into(),
+        ));
+    }
+    let raw = fs::read_to_string(&head_path)?;
+    let cp: ActivityHeadCheckpoint = serde_json::from_str(&raw)?;
+    Ok(Some(cp))
 }
 
 fn row_to_sentinel(row: &Row<'_>) -> rusqlite::Result<SentinelApprovalRecord> {
-    let scope_s: String = row.get(11)?;
-    let status_s: String = row.get(12)?;
+    let scope_s: String = row.get(12)?;
+    let status_s: String = row.get(13)?;
     Ok(SentinelApprovalRecord {
         id: row.get(0)?,
         category: row.get(1)?,
         action: row.get(2)?,
         resource: row.get(3)?,
-        space_slug: row.get(4)?,
-        bot_slug: row.get(5)?,
-        session_id: row.get(6)?,
-        provenance_tier: row.get(7)?,
-        tainted: row.get::<_, i64>(8)? != 0,
-        risk_bps: row.get::<_, i64>(9)?.clamp(0, 10_000) as u16,
-        summary: row.get(10)?,
+        resource_digest: row.get(4)?,
+        space_slug: row.get(5)?,
+        bot_slug: row.get(6)?,
+        session_id: row.get(7)?,
+        provenance_tier: row.get(8)?,
+        tainted: row.get::<_, i64>(9)? != 0,
+        risk_bps: row.get::<_, i64>(10)?.clamp(0, 10_000) as u16,
+        summary: row.get(11)?,
         scope: ApprovalScope::from_str(&scope_s).unwrap_or(ApprovalScope::Once),
         status: ApprovalDecisionStatus::from_str(&status_s)
             .unwrap_or(ApprovalDecisionStatus::Pending),
-        consumed: row.get::<_, i64>(13)? != 0,
-        decided_by: row.get(14)?,
-        decision_note: row.get(15)?,
-        expires_at: row.get(16)?,
-        receipt_hash: row.get(17)?,
-        created_at: row.get(18)?,
-        updated_at: row.get(19)?,
+        consumed: row.get::<_, i64>(14)? != 0,
+        decided_by: row.get(15)?,
+        decision_note: row.get(16)?,
+        expires_at: row.get(17)?,
+        receipt_hash: row.get(18)?,
+        created_at: row.get(19)?,
+        updated_at: row.get(20)?,
     })
 }
 
@@ -308,22 +489,197 @@ fn parse_safety_verdict(s: &str) -> SafetyVerdict {
     }
 }
 
+fn table_has_col(conn: &Connection, table: &str, col: &str) -> Result<bool, StoreError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table});"))?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for r in rows {
+        if r? == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl StateDb {
+    fn home_root_dir(&self) -> Option<PathBuf> {
+        self.db_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    }
+
+    /// Additive idempotent Pass-2 upgrade for existing Pass-1 `v9` databases (keeps `SCHEMA_VERSION = 9`).
+    pub(crate) fn ensure_v9_enhancements_v2(&self) -> Result<(), StoreError> {
+        let marker: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM state_meta WHERE key = 'wave45_v9_enhancements_v2'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if marker.is_some() {
+            return Ok(());
+        }
+        let home_root_opt = self.home_root_dir();
+        self.with_savepoint("sp_v9_enhancements_v2", |conn| {
+            // H2: Add `resource_digest` to `sentinel_approvals` and backfill existing rows.
+            if !table_has_col(conn, "sentinel_approvals", "resource_digest")? {
+                conn.execute_batch(
+                    "ALTER TABLE sentinel_approvals ADD COLUMN resource_digest TEXT NOT NULL DEFAULT '';",
+                )?;
+            }
+            let pending_rows: Vec<(String, String)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, resource FROM sentinel_approvals WHERE resource_digest = ''",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                out
+            };
+            for (id, res) in pending_rows {
+                let digest = canonical_resource_digest(&res);
+                conn.execute(
+                    "UPDATE sentinel_approvals SET resource_digest = ?2 WHERE id = ?1",
+                    params![id, digest],
+                )?;
+            }
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_sentinel_approvals_binding
+                    ON sentinel_approvals(status, category, action, resource_digest, bot_slug, space_slug, session_id);",
+            )?;
+
+            // M1: Migrate `goals` from PRIMARY KEY(slug) -> PRIMARY KEY(space_slug, slug) losslessly.
+            let goals_sql: Option<String> = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'goals'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let needs_goals_rebuild = goals_sql
+                .as_deref()
+                .is_some_and(|s| !s.to_ascii_lowercase().contains("primary key (space_slug, slug)"));
+            if needs_goals_rebuild {
+                conn.execute_batch(
+                    "CREATE TABLE goals_v2 (
+                        slug TEXT NOT NULL,
+                        space_slug TEXT NOT NULL DEFAULT 'default',
+                        title TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'active',
+                        progress_pct INTEGER NOT NULL DEFAULT 0,
+                        objective TEXT NOT NULL DEFAULT '',
+                        criteria_json TEXT NOT NULL DEFAULT '[]',
+                        milestones_json TEXT NOT NULL DEFAULT '[]',
+                        item_ids_json TEXT NOT NULL DEFAULT '[]',
+                        file_path TEXT NOT NULL,
+                        file_sha256 TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (space_slug, slug)
+                    );
+                    INSERT INTO goals_v2(
+                        slug, space_slug, title, status, progress_pct, objective,
+                        criteria_json, milestones_json, item_ids_json, file_path,
+                        file_sha256, created_at, updated_at
+                    )
+                    SELECT
+                        slug, space_slug, title, status, progress_pct, objective,
+                        criteria_json, milestones_json, item_ids_json, file_path,
+                        file_sha256, created_at, updated_at
+                    FROM goals;
+                    DROP TABLE goals;
+                    ALTER TABLE goals_v2 RENAME TO goals;
+                    CREATE INDEX IF NOT EXISTS idx_goals_space_status
+                        ON goals(space_slug, status);",
+                )?;
+            }
+
+            // H7: Re-key and checkpoint pre-existing Pass-1 `v9` activity_log rows with
+            // length-prefixed HMAC-SHA256 + external `activity-head.json` when upgrading on disk.
+            if let Some(ref home_root) = home_root_opt {
+                let row_count: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM activity_log", [], |r| r.get(0))?;
+                if row_count > 0 && load_activity_key_existing(home_root)?.is_none() {
+                    let key = load_or_create_activity_key(home_root)?;
+                    let existing_rows: Vec<ActivityLogEntry> = {
+                        let mut stmt = conn.prepare(
+                            "SELECT seq, prev_hash, entry_hash, space_slug, bot_slug, actor,
+                                    category, action, provenance_tier, safety_verdict, summary,
+                                    receipt_hash, created_at
+                             FROM activity_log
+                             ORDER BY seq ASC",
+                        )?;
+                        let rows = stmt.query_map([], row_to_activity)?;
+                        let mut out = Vec::new();
+                        for r in rows {
+                            out.push(r?);
+                        }
+                        out
+                    };
+                    let mut prev = ACTIVITY_GENESIS_HASH.to_string();
+                    let mut last_seq = 0i64;
+                    for e in &existing_rows {
+                        let new_hash = compute_activity_hash_keyed(
+                            &key,
+                            e.seq,
+                            &prev,
+                            e.space_slug.as_deref(),
+                            e.bot_slug.as_deref(),
+                            &e.actor,
+                            &e.category,
+                            &e.action,
+                            &e.provenance_tier,
+                            &e.safety_verdict,
+                            &e.summary,
+                            e.receipt_hash.as_deref(),
+                            &e.created_at,
+                        );
+                        conn.execute(
+                            "UPDATE activity_log SET prev_hash = ?2, entry_hash = ?3 WHERE seq = ?1",
+                            params![e.seq, prev, new_hash],
+                        )?;
+                        prev = new_hash;
+                        last_seq = e.seq;
+                    }
+                    write_activity_head(home_root, &key, last_seq, existing_rows.len(), &prev)?;
+                }
+            }
+
+            conn.execute(
+                "INSERT INTO state_meta(key, value, updated_at) VALUES ('wave45_v9_enhancements_v2', '1', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
+                params![now_iso()],
+            )?;
+            Ok(())
+        })
+    }
+
     // ---- D1: Sentinel Approvals ----
 
     pub fn insert_sentinel_approval(&self, rec: &SentinelApprovalRecord) -> Result<(), StoreError> {
         let clean_summary = redact_secrets(&rec.summary).text;
+        let digest = if rec.resource_digest.trim().is_empty() {
+            canonical_resource_digest(&rec.resource)
+        } else {
+            rec.resource_digest.clone()
+        };
         self.conn.execute(
             "INSERT INTO sentinel_approvals(
-                id, category, action, resource, space_slug, bot_slug, session_id,
+                id, category, action, resource, resource_digest, space_slug, bot_slug, session_id,
                 provenance_tier, tainted, risk_bps, summary, scope, status, consumed,
                 decided_by, decision_note, expires_at, receipt_hash, created_at, updated_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
             params![
                 rec.id,
                 rec.category,
                 rec.action,
                 rec.resource,
+                digest,
                 rec.space_slug,
                 rec.bot_slug,
                 rec.session_id,
@@ -352,7 +708,7 @@ impl StateDb {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, category, action, resource, space_slug, bot_slug, session_id,
+                "SELECT id, category, action, resource, resource_digest, space_slug, bot_slug, session_id,
                         provenance_tier, tainted, risk_bps, summary, scope, status, consumed,
                         decided_by, decision_note, expires_at, receipt_hash, created_at, updated_at
                  FROM sentinel_approvals WHERE id = ?1",
@@ -383,7 +739,7 @@ impl StateDb {
         let _ = self.expire_stale_sentinel_approvals()?;
         let cap = limit.clamp(1, 500) as i64;
         let mut stmt = self.conn.prepare(
-            "SELECT id, category, action, resource, space_slug, bot_slug, session_id,
+            "SELECT id, category, action, resource, resource_digest, space_slug, bot_slug, session_id,
                     provenance_tier, tainted, risk_bps, summary, scope, status, consumed,
                     decided_by, decision_note, expires_at, receipt_hash, created_at, updated_at
              FROM sentinel_approvals
@@ -439,14 +795,41 @@ impl StateDb {
         self.get_sentinel_approval(id)
     }
 
-    /// Finds an active approved grant matching `(category, action)` and scope (`Once`, `Session`, `Space`, `Timed15m`).
+    /// M18: Revokes an approved or pending Sentinel approval grant immediately.
+    pub fn revoke_sentinel_approval(
+        &self,
+        id: &str,
+        actor: &str,
+        note: Option<&str>,
+    ) -> Result<Option<SentinelApprovalRecord>, StoreError> {
+        let now = now_iso();
+        let clean_note = note.map(|n| redact_secrets(n).text);
+        let changed = self.conn.execute(
+            "UPDATE sentinel_approvals
+             SET status = 'revoked', consumed = 1, decided_by = ?2, decision_note = ?3, updated_at = ?4
+             WHERE id = ?1 AND status IN ('pending', 'approved')",
+            params![id, actor, clean_note, now],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_sentinel_approval(id)
+    }
+
+    /// H2: Strict grant matching bound to `(category, action, resource_digest, bot_slug, space_slug, session_id)`.
+    /// - `Once` / `Timed15m`: exact equality on ALL 6 fields (never treats `None` session as wildcard!).
+    /// - `Session`: exact equality on `(category, action, bot_slug, space_slug, session_id)` with `session_id.is_some()`.
+    /// - `Space`: exact equality on `(category, action, bot_slug, space_slug)` with `space_slug.is_some()`.
+    ///
     /// Atomically marks `Once` grants consumed inside `BEGIN IMMEDIATE` so they cannot be replayed.
     pub fn consume_matching_sentinel_approval(
         &self,
         category: &str,
         action: &str,
+        resource_digest: &str,
         session_id: Option<&str>,
         space_slug: Option<&str>,
+        bot_slug: Option<&str>,
     ) -> Result<Option<SentinelApprovalRecord>, StoreError> {
         self.with_savepoint("sp_sentinel_consume", |conn| {
             let now = now_iso();
@@ -457,7 +840,7 @@ impl StateDb {
                 params![now],
             )?;
             let mut stmt = conn.prepare(
-                "SELECT id, category, action, resource, space_slug, bot_slug, session_id,
+                "SELECT id, category, action, resource, resource_digest, space_slug, bot_slug, session_id,
                         provenance_tier, tainted, risk_bps, summary, scope, status, consumed,
                         decided_by, decision_note, expires_at, receipt_hash, created_at, updated_at
                  FROM sentinel_approvals
@@ -466,20 +849,30 @@ impl StateDb {
                    AND category = ?1
                    AND action = ?2
                  ORDER BY updated_at DESC
-                 LIMIT 50",
+                 LIMIT 100",
             )?;
             let rows = stmt.query_map(params![category, action], row_to_sentinel)?;
             let mut matched: Option<SentinelApprovalRecord> = None;
             for r in rows {
                 let rec = r?;
+                let rec_digest = if rec.resource_digest.is_empty() {
+                    canonical_resource_digest(&rec.resource)
+                } else {
+                    rec.resource_digest.clone()
+                };
+                if rec.bot_slug.as_deref() != bot_slug {
+                    continue;
+                }
                 let ok = match rec.scope {
                     ApprovalScope::Once | ApprovalScope::Timed15m => {
-                        rec.session_id.is_none()
-                            || rec.session_id.as_deref() == session_id
-                            || (rec.space_slug.is_some() && rec.space_slug.as_deref() == space_slug)
+                        rec_digest == resource_digest
+                            && rec.session_id.as_deref() == session_id
+                            && rec.space_slug.as_deref() == space_slug
                     }
                     ApprovalScope::Session => {
-                        session_id.is_some() && rec.session_id.as_deref() == session_id
+                        session_id.is_some()
+                            && rec.session_id.as_deref() == session_id
+                            && rec.space_slug.as_deref() == space_slug
                     }
                     ApprovalScope::Space => {
                         space_slug.is_some() && rec.space_slug.as_deref() == space_slug
@@ -618,43 +1011,101 @@ impl StateDb {
         Ok(out)
     }
 
+    /// L5: Idempotent revoke — double-revoke returns the existing revoked record without bumping
+    /// `revocation_generation` a second time.
     pub fn revoke_vault_entry(&self, id: &str) -> Result<Option<VaultEntryMetadata>, StoreError> {
         let now = now_iso();
-        let changed = self.conn.execute(
+        self.conn.execute(
             "UPDATE vault_entries
              SET revocation_generation = revocation_generation + 1,
                  revoked_at = ?2,
                  updated_at = ?2
-             WHERE id = ?1",
+             WHERE id = ?1 AND revoked_at IS NULL",
             params![id, now],
         )?;
-        if changed == 0 {
-            return Ok(None);
-        }
         self.get_vault_entry(id)
     }
 
-    // ---- D4: Append-Only Hash-Chained Activity Log ----
+    // ---- D4: Append-Only HMAC-Chained Activity Log + External Head ----
 
     pub fn append_activity_log(
         &self,
         ev: &NewActivityEvent,
     ) -> Result<ActivityLogEntry, StoreError> {
+        let home_opt = self.home_root_dir();
+        if let Some(ref home_root) = home_opt {
+            let bh = BotHome::new(home_root.clone());
+            let lock_path = home_root.join(ACTIVITY_HEAD_LOCK_FILE_NAME);
+            return bh.with_private_file_lock(&lock_path, "activity log", || {
+                let key = load_or_create_activity_key(home_root)?;
+                self.with_savepoint("sp_activity_append", |conn| {
+                    let (seq, row_count, prev_hash) = read_activity_tail(conn)?;
+                    let clean_summary = redact_secrets(&ev.summary).text;
+                    let created_at = now_iso();
+                    let entry_hash = compute_activity_hash_keyed(
+                        &key,
+                        seq,
+                        &prev_hash,
+                        ev.space_slug.as_deref(),
+                        ev.bot_slug.as_deref(),
+                        &ev.actor,
+                        &ev.category,
+                        &ev.action,
+                        &ev.provenance_tier,
+                        &ev.safety_verdict,
+                        &clean_summary,
+                        ev.receipt_hash.as_deref(),
+                        &created_at,
+                    );
+                    conn.execute(
+                        "INSERT INTO activity_log(
+                            seq, prev_hash, entry_hash, space_slug, bot_slug, actor,
+                            category, action, provenance_tier, safety_verdict, summary,
+                            receipt_hash, created_at
+                         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                        params![
+                            seq,
+                            prev_hash,
+                            entry_hash,
+                            ev.space_slug,
+                            ev.bot_slug,
+                            ev.actor,
+                            ev.category,
+                            ev.action,
+                            ev.provenance_tier,
+                            ev.safety_verdict,
+                            clean_summary,
+                            ev.receipt_hash,
+                            created_at,
+                        ],
+                    )?;
+                    write_activity_head(home_root, &key, seq, row_count + 1, &entry_hash)?;
+                    Ok(ActivityLogEntry {
+                        seq,
+                        prev_hash,
+                        entry_hash,
+                        space_slug: ev.space_slug.clone(),
+                        bot_slug: ev.bot_slug.clone(),
+                        actor: ev.actor.clone(),
+                        category: ev.category.clone(),
+                        action: ev.action.clone(),
+                        provenance_tier: ev.provenance_tier.clone(),
+                        safety_verdict: ev.safety_verdict.clone(),
+                        summary: clean_summary,
+                        receipt_hash: ev.receipt_hash.clone(),
+                        created_at,
+                    })
+                })
+            });
+        }
+
+        // In-memory test DB fallback (no home directory on disk)
         self.with_savepoint("sp_activity_append", |conn| {
-            let tail: Option<(i64, String)> = conn
-                .query_row(
-                    "SELECT seq, entry_hash FROM activity_log ORDER BY seq DESC LIMIT 1",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let (seq, prev_hash) = match tail {
-                Some((s, h)) => (s + 1, h),
-                None => (1, ACTIVITY_GENESIS_HASH.to_string()),
-            };
+            let (seq, _count, prev_hash) = read_activity_tail(conn)?;
             let clean_summary = redact_secrets(&ev.summary).text;
             let created_at = now_iso();
-            let entry_hash = compute_activity_hash(
+            let entry_hash = compute_activity_hash_keyed(
+                &IN_MEMORY_ACTIVITY_KEY,
                 seq,
                 &prev_hash,
                 ev.space_slug.as_deref(),
@@ -738,9 +1189,23 @@ impl StateDb {
         Ok(out)
     }
 
-    /// Walks the entire `activity_log` chain verifying monotonic `seq` (no deletions/gaps),
-    /// `prev_hash` linkage, and exact SHA-256 `entry_hash` recomputation.
+    /// H7: Walks the entire `activity_log` verifying:
+    /// 1) Length-prefixed HMAC-SHA256 using host `activity.key` (`0600`)
+    /// 2) Exact sequence continuity `1..=last_seq` and `prev_hash` linkage
+    /// 3) Exact match against external authenticated `activity-head.json` (`last_seq`,
+    ///    `row_count`, `last_entry_hash`, and checkpoint HMAC) — catches tail deletion,
+    ///    truncation, full wipe, forged appends, `NULL`/`""` swaps, and `|` shifts.
     pub fn verify_activity_chain(&self) -> Result<ActivityChainVerification, StoreError> {
+        let home_opt = self.home_root_dir();
+        let (key_opt, head_opt) = if let Some(ref home_root) = home_opt {
+            (
+                load_activity_key_existing(home_root)?,
+                read_activity_head(home_root)?,
+            )
+        } else {
+            (Some(IN_MEMORY_ACTIVITY_KEY), None)
+        };
+
         let mut stmt = self.conn.prepare(
             "SELECT seq, prev_hash, entry_hash, space_slug, bot_slug, actor,
                     category, action, provenance_tier, safety_verdict, summary,
@@ -752,6 +1217,78 @@ impl StateDb {
         let mut expected_seq = 1i64;
         let mut expected_prev = ACTIVITY_GENESIS_HASH.to_string();
         let mut checked = 0usize;
+
+        let verify_key = match (key_opt, home_opt.is_some()) {
+            (Some(k), _) => k,
+            (None, true) => {
+                // Check if DB has rows or head checkpoint exists without key
+                let row_count: i64 =
+                    self.conn
+                        .query_row("SELECT COUNT(*) FROM activity_log", [], |r| r.get(0))?;
+                if row_count == 0 && head_opt.is_none() {
+                    return Ok(ActivityChainVerification {
+                        ok: true,
+                        entries_checked: 0,
+                        external_head_verified: true,
+                        expected_count: Some(0),
+                        first_bad_seq: None,
+                        reason: None,
+                        tip_hash: Some(ACTIVITY_GENESIS_HASH.to_string()),
+                    });
+                }
+                return Ok(ActivityChainVerification {
+                    ok: false,
+                    entries_checked: 0,
+                    external_head_verified: false,
+                    expected_count: head_opt.as_ref().map(|h| h.row_count),
+                    first_bad_seq: Some(1),
+                    reason: Some("missing activity.key for non-empty log or checkpoint".into()),
+                    tip_hash: None,
+                });
+            }
+            (None, false) => IN_MEMORY_ACTIVITY_KEY,
+        };
+
+        // If on disk and `activity.key` exists, `activity-head.json` MUST exist and verify!
+        let mut expected_count: Option<usize> = None;
+        let mut external_head_verified = false;
+        if home_opt.is_some() {
+            let Some(ref cp) = head_opt else {
+                return Ok(ActivityChainVerification {
+                    ok: false,
+                    entries_checked: 0,
+                    external_head_verified: false,
+                    expected_count: None,
+                    first_bad_seq: Some(1),
+                    reason: Some(
+                        "missing external activity-head.json checkpoint (possible deletion/reset)"
+                            .into(),
+                    ),
+                    tip_hash: None,
+                });
+            };
+            let exp_hmac = compute_head_hmac(
+                &verify_key,
+                cp.version,
+                cp.last_seq,
+                cp.row_count,
+                &cp.last_entry_hash,
+            );
+            if cp.version != 2 || !constant_time_eq(cp.hmac.as_bytes(), exp_hmac.as_bytes()) {
+                return Ok(ActivityChainVerification {
+                    ok: false,
+                    entries_checked: 0,
+                    external_head_verified: false,
+                    expected_count: Some(cp.row_count),
+                    first_bad_seq: None,
+                    reason: Some("external activity-head.json HMAC verification failed".into()),
+                    tip_hash: Some(cp.last_entry_hash.clone()),
+                });
+            }
+            expected_count = Some(cp.row_count);
+            external_head_verified = true;
+        }
+
         for r in rows {
             let e = r?;
             checked += 1;
@@ -759,6 +1296,8 @@ impl StateDb {
                 return Ok(ActivityChainVerification {
                     ok: false,
                     entries_checked: checked,
+                    external_head_verified,
+                    expected_count,
                     first_bad_seq: Some(e.seq),
                     reason: Some(format!(
                         "sequence gap or deletion detected: expected seq {expected_seq}, got {}",
@@ -767,16 +1306,19 @@ impl StateDb {
                     tip_hash: Some(expected_prev),
                 });
             }
-            if e.prev_hash != expected_prev {
+            if !constant_time_eq(e.prev_hash.as_bytes(), expected_prev.as_bytes()) {
                 return Ok(ActivityChainVerification {
                     ok: false,
                     entries_checked: checked,
+                    external_head_verified,
+                    expected_count,
                     first_bad_seq: Some(e.seq),
                     reason: Some(format!("prev_hash mismatch at seq {}", e.seq)),
                     tip_hash: Some(expected_prev),
                 });
             }
-            let computed = compute_activity_hash(
+            let computed = compute_activity_hash_keyed(
+                &verify_key,
                 e.seq,
                 &e.prev_hash,
                 e.space_slug.as_deref(),
@@ -790,21 +1332,47 @@ impl StateDb {
                 e.receipt_hash.as_deref(),
                 &e.created_at,
             );
-            if computed != e.entry_hash {
+            if !constant_time_eq(computed.as_bytes(), e.entry_hash.as_bytes()) {
                 return Ok(ActivityChainVerification {
                     ok: false,
                     entries_checked: checked,
+                    external_head_verified,
+                    expected_count,
                     first_bad_seq: Some(e.seq),
-                    reason: Some(format!("entry_hash tampered at seq {}", e.seq)),
+                    reason: Some(format!("entry_hash HMAC tampered at seq {}", e.seq)),
                     tip_hash: Some(e.entry_hash),
                 });
             }
             expected_prev = e.entry_hash;
             expected_seq += 1;
         }
+
+        if let Some(cp) = head_opt {
+            let actual_last_seq = expected_seq - 1;
+            if checked != cp.row_count
+                || actual_last_seq != cp.last_seq
+                || !constant_time_eq(expected_prev.as_bytes(), cp.last_entry_hash.as_bytes())
+            {
+                return Ok(ActivityChainVerification {
+                    ok: false,
+                    entries_checked: checked,
+                    external_head_verified: false,
+                    expected_count: Some(cp.row_count),
+                    first_bad_seq: Some(actual_last_seq + 1),
+                    reason: Some(format!(
+                        "activity_log head mismatch vs activity-head.json (actual count={checked}/seq={actual_last_seq}, expected count={}/seq={})",
+                        cp.row_count, cp.last_seq
+                    )),
+                    tip_hash: Some(expected_prev),
+                });
+            }
+        }
+
         Ok(ActivityChainVerification {
             ok: true,
             entries_checked: checked,
+            external_head_verified,
+            expected_count,
             first_bad_seq: None,
             reason: None,
             tip_hash: Some(expected_prev),
@@ -896,7 +1464,7 @@ impl StateDb {
         Ok(changed > 0)
     }
 
-    // ---- D4: Goals ----
+    // ---- D4: Goals (M1 composite PK `(space_slug, slug)`) ----
 
     pub fn upsert_goal(&self, g: &GoalRecord) -> Result<(), StoreError> {
         let crit_s = serde_json::to_string(&g.criteria)?;
@@ -908,8 +1476,7 @@ impl StateDb {
                 criteria_json, milestones_json, item_ids_json, file_path, file_sha256,
                 created_at, updated_at
              ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
-             ON CONFLICT(slug) DO UPDATE SET
-                space_slug = excluded.space_slug,
+             ON CONFLICT(space_slug, slug) DO UPDATE SET
                 title = excluded.title,
                 status = excluded.status,
                 progress_pct = excluded.progress_pct,
@@ -939,18 +1506,45 @@ impl StateDb {
         Ok(())
     }
 
-    pub fn get_goal(&self, slug: &str) -> Result<Option<GoalRecord>, StoreError> {
+    pub fn get_goal_in_space(
+        &self,
+        space_slug: &str,
+        slug: &str,
+    ) -> Result<Option<GoalRecord>, StoreError> {
         Ok(self
             .conn
             .query_row(
                 "SELECT slug, space_slug, title, status, progress_pct, objective,
                         criteria_json, milestones_json, item_ids_json, file_path, file_sha256,
                         created_at, updated_at
-                 FROM goals WHERE slug = ?1",
-                params![slug],
+                 FROM goals WHERE space_slug = ?1 AND slug = ?2",
+                params![space_slug, slug],
                 row_to_goal,
             )
             .optional()?)
+    }
+
+    /// Resolves a goal by slug across spaces; errors cleanly if ambiguous across multiple spaces.
+    pub fn get_goal(&self, slug: &str) -> Result<Option<GoalRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT slug, space_slug, title, status, progress_pct, objective,
+                    criteria_json, milestones_json, item_ids_json, file_path, file_sha256,
+                    created_at, updated_at
+             FROM goals WHERE slug = ?1
+             ORDER BY space_slug ASC",
+        )?;
+        let rows = stmt.query_map(params![slug], row_to_goal)?;
+        let mut matches = Vec::new();
+        for r in rows {
+            matches.push(r?);
+        }
+        match matches.len() {
+            0 => Ok(None),
+            1 => Ok(Some(matches.remove(0))),
+            n => Err(StoreError::InvalidArg(format!(
+                "goal slug '{slug}' exists in {n} spaces; specify --space <slug>"
+            ))),
+        }
     }
 
     pub fn list_goals(&self, space_slug: Option<&str>) -> Result<Vec<GoalRecord>, StoreError> {
@@ -1118,24 +1712,59 @@ impl StateDb {
     }
 }
 
+fn read_activity_tail(conn: &Connection) -> Result<(i64, usize, String), StoreError> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM activity_log", [], |r| r.get(0))?;
+    let tail: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT seq, entry_hash FROM activity_log ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match tail {
+        Some((s, h)) => (s + 1, count.max(0) as usize, h),
+        None => (1, 0, ACTIVITY_GENESIS_HASH.to_string()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{random_hex, BotHome, SCHEMA_VERSION};
+    use crate::SCHEMA_VERSION;
 
-    fn drop_v9_tables_and_set_version(db: &StateDb, target_ver: i64) {
-        let mut sql = String::from(
-            "DROP TABLE IF EXISTS browser_sessions;
-             DROP TABLE IF EXISTS browser_profiles;
-             DROP TABLE IF EXISTS goals;
-             DROP TABLE IF EXISTS spaces;
-             DROP TABLE IF EXISTS activity_log;
-             DROP TABLE IF EXISTS vault_entries;
-             DROP TABLE IF EXISTS turn_taint_state;
-             DROP TABLE IF EXISTS sentinel_approvals;",
-        );
-        if target_ver < 8 {
-            sql.push_str(
+    /// Builds genuine pre-v9 schema fixtures (L11) starting from real `StateDb` core tables
+    /// (never minimal stub schemas): v5, v6, v7, v8 without `started_at`, v8 with `started_at`,
+    /// and Pass-1 v9 (single-PK `goals`, `sentinel_approvals` missing `resource_digest`, and
+    /// un-keyed Pass-1 `activity_log` rows).
+    fn create_genuine_pre_v9_db(home: &BotHome, target_ver: i64, v8_with_started_at: bool) {
+        let db = home.open_db().unwrap();
+        let conn = &db.conn;
+        conn.execute_batch(
+            "INSERT INTO bot_audit_events(category, action, bot_slug, room_id, detail_json, created_at)
+             VALUES ('test', 'seed', 'alpha', NULL, '{\"keep\":true}', '2026-01-01T00:00:00Z');
+             INSERT INTO tasks(bot_slug, title, prompt, mode, requested_thinking, state, created_at, updated_at)
+             VALUES ('alpha', 'pre-v9 task', 'hello', 'auto', 'low', 'done', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+
+        if target_ver <= 8 {
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS browser_sessions;
+                 DROP TABLE IF EXISTS browser_profiles;
+                 DROP TABLE IF EXISTS goals;
+                 DROP TABLE IF EXISTS spaces;
+                 DROP TABLE IF EXISTS activity_log;
+                 DROP TABLE IF EXISTS vault_entries;
+                 DROP TABLE IF EXISTS sentinel_approvals;
+                 DROP TABLE IF EXISTS turn_taint_state;
+                 DELETE FROM state_meta WHERE key = 'wave45_v9_enhancements_v2';",
+            )
+            .unwrap();
+            let _ = fs::remove_file(home.root.join(ACTIVITY_KEY_FILE_NAME));
+            let _ = fs::remove_file(home.root.join(ACTIVITY_HEAD_FILE_NAME));
+        }
+        if target_ver <= 7 {
+            conn.execute_batch(
                 "DROP TABLE IF EXISTS active_turn_journals;
                  DROP TABLE IF EXISTS webhook_replay_dedup;
                  DROP TABLE IF EXISTS bot_memory_history;
@@ -1148,19 +1777,21 @@ mod tests {
                  DROP TABLE IF EXISTS external_conversation_links;
                  DROP TABLE IF EXISTS connector_bindings;
                  DELETE FROM state_meta WHERE key IN ('wave4_v8_enhancements_v1', 'wave4_v8_enhancements_v2');",
-            );
+            )
+            .unwrap();
         }
-        if target_ver < 7 {
-            sql.push_str(
+        if target_ver <= 6 {
+            conn.execute_batch(
                 "DROP TABLE IF EXISTS secret_relay_grants;
                  DROP TABLE IF EXISTS bot_mcp_tools;
                  DROP TABLE IF EXISTS plugin_registry_state;
                  DROP TABLE IF EXISTS provider_session_turns;
                  DROP TABLE IF EXISTS provider_sessions;",
-            );
+            )
+            .unwrap();
         }
-        if target_ver < 6 {
-            sql.push_str(
+        if target_ver <= 5 {
+            conn.execute_batch(
                 "DROP TABLE IF EXISTS automation_runs;
                  DROP TABLE IF EXISTS automations;
                  DROP TABLE IF EXISTS item_question_answers;
@@ -1174,47 +1805,86 @@ mod tests {
                  DROP TABLE IF EXISTS orch_runs;
                  DROP TABLE IF EXISTS managed_worktrees;
                  DELETE FROM state_meta WHERE key = 'wave1_v6_enhancements_v1';",
-            );
+            )
+            .unwrap();
         }
-        sql.push_str(&format!("PRAGMA user_version = {target_ver};"));
-        db.conn.execute_batch(&sql).unwrap();
+        if target_ver == 8 && !v8_with_started_at {
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS webhook_calls;
+                 CREATE TABLE webhook_calls (
+                     call_id TEXT PRIMARY KEY,
+                     hook_id TEXT NOT NULL,
+                     bot_slug TEXT NOT NULL,
+                     state TEXT NOT NULL,
+                     epoch INTEGER NOT NULL DEFAULT 1,
+                     run_id TEXT,
+                     subject TEXT,
+                     envelope_path TEXT,
+                     reason TEXT,
+                     received_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 DELETE FROM state_meta WHERE key IN ('wave4_v8_enhancements_v1', 'wave4_v8_enhancements_v2');",
+            )
+            .unwrap();
+        }
+        if target_ver == 9 {
+            // Pass-1 v9 shape: single-PK `goals`, `sentinel_approvals` without `resource_digest`,
+            // and legacy `activity_log` row lacking `activity.key` / `activity-head.json`.
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS sentinel_approvals;
+                 CREATE TABLE sentinel_approvals (
+                    id TEXT PRIMARY KEY, category TEXT NOT NULL, action TEXT NOT NULL,
+                    resource TEXT NOT NULL DEFAULT '', space_slug TEXT, bot_slug TEXT,
+                    session_id TEXT, provenance_tier TEXT NOT NULL DEFAULT 'untrusted',
+                    tainted INTEGER NOT NULL DEFAULT 0, risk_bps INTEGER NOT NULL DEFAULT 0,
+                    summary TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL DEFAULT 'once',
+                    status TEXT NOT NULL DEFAULT 'pending', consumed INTEGER NOT NULL DEFAULT 0,
+                    decided_by TEXT, decision_note TEXT, expires_at TEXT, receipt_hash TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                INSERT INTO sentinel_approvals(id, category, action, resource, created_at, updated_at)
+                VALUES ('apr_legacy', 'tool', 'shell', 'ls README', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                DROP TABLE IF EXISTS goals;
+                CREATE TABLE goals (
+                    slug TEXT PRIMARY KEY, space_slug TEXT NOT NULL DEFAULT 'default',
+                    title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+                    progress_pct INTEGER NOT NULL DEFAULT 0, objective TEXT NOT NULL DEFAULT '',
+                    criteria_json TEXT NOT NULL DEFAULT '[]', milestones_json TEXT NOT NULL DEFAULT '[]',
+                    item_ids_json TEXT NOT NULL DEFAULT '[]', file_path TEXT NOT NULL,
+                    file_sha256 TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                INSERT INTO goals(slug, space_slug, title, file_path, created_at, updated_at)
+                VALUES ('ship', 'alpha', 'Legacy Goal', '/tmp/ship.md', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                DELETE FROM activity_log;
+                INSERT INTO activity_log(seq, prev_hash, entry_hash, space_slug, bot_slug, actor, category, action, provenance_tier, safety_verdict, summary, receipt_hash, created_at)
+                VALUES (1, '0000000000000000000000000000000000000000000000000000000000000000', 'legacyhash', 'alpha', 'a', 'owner', 'goal', 'create', 'user_direct', 'allow', 'legacy entry', NULL, '2026-01-01T00:00:00Z');
+                DELETE FROM state_meta WHERE key = 'wave45_v9_enhancements_v2';",
+            )
+            .unwrap();
+            let _ = fs::remove_file(home.root.join(ACTIVITY_KEY_FILE_NAME));
+            let _ = fs::remove_file(home.root.join(ACTIVITY_HEAD_FILE_NAME));
+        }
+        conn.execute_batch(&format!("PRAGMA user_version = {target_ver};"))
+            .unwrap();
+        drop(db);
     }
 
-    fn verify_migration_from(source_ver: i64) {
+    fn verify_migration_from(source_ver: i64, v8_with_started_at: bool) {
         let dir = std::env::temp_dir().join(format!(
-            "jeo-bot-w45-mig-v{source_ver}-{}",
+            "jeo-bot-w45-mig-v{source_ver}-{v8_with_started_at}-{}",
             random_hex(6).unwrap()
         ));
         let home = BotHome::new(dir.clone());
-        let db = home.open_db().unwrap();
-        assert_eq!(SCHEMA_VERSION, 9);
-        db.append_audit_event(
-            "test",
-            "seed",
-            Some("alpha"),
-            None,
-            serde_json::json!({"keep": true}),
-        )
-        .unwrap();
-        if source_ver >= 7 {
-            db.conn
-                .execute(
-                    "INSERT INTO provider_sessions(id, bot_slug, provider, worktree_path, state, turn_count, created_at, updated_at)
-                     VALUES ('sess_keep', 'alpha', 'mock', '/tmp', 'active', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
-                    [],
-                )
-                .unwrap();
-        }
-        drop_v9_tables_and_set_version(&db, source_ver);
-        drop(db);
+        ensure_private_dir(&dir).unwrap();
+        create_genuine_pre_v9_db(&home, source_ver, v8_with_started_at);
 
-        // First open migrates -> v9
         let migrated = home.open_db().unwrap();
         let ver1: i64 = migrated
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver1, 9);
+        assert_eq!(ver1, SCHEMA_VERSION);
         let integrity: String = migrated
             .conn
             .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
@@ -1229,45 +1899,186 @@ mod tests {
             )
             .unwrap();
         assert_eq!(kept, 1);
+        if source_ver == 9 {
+            let apr = migrated
+                .get_sentinel_approval("apr_legacy")
+                .unwrap()
+                .unwrap();
+            assert_eq!(apr.resource_digest, canonical_resource_digest("ls README"));
+            let g = migrated
+                .get_goal_in_space("alpha", "ship")
+                .unwrap()
+                .unwrap();
+            assert_eq!(g.title, "Legacy Goal");
+            // Composite PK allows same slug in second space!
+            let mut g2 = g;
+            g2.space_slug = "beta".into();
+            g2.title = "Beta Goal".into();
+            migrated.upsert_goal(&g2).unwrap();
+            assert!(migrated
+                .get_goal_in_space("alpha", "ship")
+                .unwrap()
+                .is_some());
+            assert!(migrated
+                .get_goal_in_space("beta", "ship")
+                .unwrap()
+                .is_some());
+            // Bug B: Re-keyed Pass-1 activity_log row verifies cleanly against external head!
+            let cv = migrated.verify_activity_chain().unwrap();
+            assert!(cv.ok, "Pass-1 v9 upgraded activity chain failed: {cv:?}");
+            assert!(cv.external_head_verified);
+            assert_eq!(cv.entries_checked, 1);
+        }
         drop(migrated);
 
-        // Second open is strictly idempotent
         let reopened = home.open_db().unwrap();
         let ver2: i64 = reopened
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver2, 9);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ver2, SCHEMA_VERSION);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn migrate_v5_to_v9_lossless() {
-        verify_migration_from(5);
+        verify_migration_from(5, false);
     }
-
     #[test]
     fn migrate_v6_to_v9_lossless() {
-        verify_migration_from(6);
+        verify_migration_from(6, false);
     }
-
     #[test]
     fn migrate_v7_to_v9_lossless() {
-        verify_migration_from(7);
+        verify_migration_from(7, false);
+    }
+    #[test]
+    fn migrate_v8_without_started_at_to_v9_lossless() {
+        verify_migration_from(8, false);
+    }
+    #[test]
+    fn migrate_v8_with_started_at_to_v9_lossless() {
+        verify_migration_from(8, true);
+    }
+    #[test]
+    fn migrate_pass1_v9_to_pass2_v9_lossless() {
+        verify_migration_from(9, true);
     }
 
     #[test]
-    fn migrate_v8_to_v9_lossless() {
-        verify_migration_from(8);
+    fn h2_sentinel_approval_strict_binding() {
+        let dir = std::env::temp_dir().join(format!("jeo-bot-w45-h2-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(dir.clone());
+        let db = home.open_db().unwrap();
+        let ts = now_iso();
+        let rec = SentinelApprovalRecord {
+            id: "apr_h2_1".into(),
+            category: "tool".into(),
+            action: "shell".into(),
+            resource: "ls README".into(),
+            resource_digest: canonical_resource_digest("ls README"),
+            space_slug: Some("alpha".into()),
+            bot_slug: Some("bot_a".into()),
+            session_id: Some("s1".into()),
+            provenance_tier: "untrusted".into(),
+            tainted: true,
+            risk_bps: 6500,
+            summary: "ok".into(),
+            scope: ApprovalScope::Once,
+            status: ApprovalDecisionStatus::Pending,
+            consumed: false,
+            decided_by: None,
+            decision_note: None,
+            expires_at: None,
+            receipt_hash: None,
+            created_at: ts.clone(),
+            updated_at: ts,
+        };
+        db.insert_sentinel_approval(&rec).unwrap();
+        db.decide_sentinel_approval("apr_h2_1", true, ApprovalScope::Once, "owner", None, None)
+            .unwrap();
+
+        // 1. Different command refused
+        assert!(db
+            .consume_matching_sentinel_approval(
+                "tool",
+                "shell",
+                &canonical_resource_digest("rm -rf ~"),
+                Some("s1"),
+                Some("alpha"),
+                Some("bot_a")
+            )
+            .unwrap()
+            .is_none());
+        // 2. Different session refused
+        assert!(db
+            .consume_matching_sentinel_approval(
+                "tool",
+                "shell",
+                &canonical_resource_digest("ls README"),
+                Some("s2"),
+                Some("alpha"),
+                Some("bot_a")
+            )
+            .unwrap()
+            .is_none());
+        // 3. Different bot refused
+        assert!(db
+            .consume_matching_sentinel_approval(
+                "tool",
+                "shell",
+                &canonical_resource_digest("ls README"),
+                Some("s1"),
+                Some("alpha"),
+                Some("otherbot")
+            )
+            .unwrap()
+            .is_none());
+        // 4. Different space refused
+        assert!(db
+            .consume_matching_sentinel_approval(
+                "tool",
+                "shell",
+                &canonical_resource_digest("ls README"),
+                Some("s1"),
+                Some("beta"),
+                Some("bot_a")
+            )
+            .unwrap()
+            .is_none());
+        // 5. Exact match succeeds once, then consumed
+        assert!(db
+            .consume_matching_sentinel_approval(
+                "tool",
+                "shell",
+                &canonical_resource_digest("ls README"),
+                Some("s1"),
+                Some("alpha"),
+                Some("bot_a")
+            )
+            .unwrap()
+            .is_some());
+        assert!(db
+            .consume_matching_sentinel_approval(
+                "tool",
+                "shell",
+                &canonical_resource_digest("ls README"),
+                Some("s1"),
+                Some("alpha"),
+                Some("bot_a")
+            )
+            .unwrap()
+            .is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn activity_log_hash_chain_detects_tampering_and_deletion() {
+    fn h7_activity_log_hmac_detects_all_tampering_deletions_forgeries_and_shifts() {
         let dir =
             std::env::temp_dir().join(format!("jeo-bot-w45-chain-{}", random_hex(6).unwrap()));
         let home = BotHome::new(dir.clone());
         let db = home.open_db().unwrap();
-        for i in 1..=3 {
+        for i in 1..=4 {
             db.append_activity_log(&NewActivityEvent {
                 space_slug: Some("default".into()),
                 bot_slug: Some("alpha".into()),
@@ -1281,41 +2092,93 @@ mod tests {
             })
             .unwrap();
         }
-        assert!(db.verify_activity_chain().unwrap().ok);
+        let ok = db.verify_activity_chain().unwrap();
+        assert!(ok.ok && ok.external_head_verified && ok.expected_count == Some(4));
 
-        // Tamper summary on seq 2
+        // 1. Tail deletion detected
         db.conn
-            .execute(
-                "UPDATE activity_log SET summary = 'tampered' WHERE seq = 2",
-                [],
-            )
+            .execute("DELETE FROM activity_log WHERE seq = 4", [])
             .unwrap();
-        let v_tamper = db.verify_activity_chain().unwrap();
-        assert!(!v_tamper.ok);
-        assert_eq!(v_tamper.first_bad_seq, Some(2));
+        assert!(!db.verify_activity_chain().unwrap().ok);
 
-        // Re-seed clean chain and delete middle row to verify gap detection
+        // 2. Truncation / full wipe detected
         db.conn.execute("DELETE FROM activity_log", []).unwrap();
-        for i in 1..=3 {
-            db.append_activity_log(&NewActivityEvent {
-                space_slug: Some("default".into()),
-                bot_slug: Some("alpha".into()),
-                actor: "owner".into(),
-                category: "safety".into(),
-                action: format!("clean_{i}"),
-                provenance_tier: "user_direct".into(),
+        assert!(!db.verify_activity_chain().unwrap().ok);
+
+        // 3. Re-seed fresh DB and test NULL vs "" swap, pipe shift, and forged append
+        let dir2 =
+            std::env::temp_dir().join(format!("jeo-bot-w45-chain2-{}", random_hex(6).unwrap()));
+        let home2 = BotHome::new(dir2.clone());
+        let db2 = home2.open_db().unwrap();
+        let e1 = db2
+            .append_activity_log(&NewActivityEvent {
+                space_slug: None,
+                bot_slug: Some("a".into()),
+                actor: "o".into(),
+                category: "c".into(),
+                action: "x".into(),
+                provenance_tier: "p".into(),
                 safety_verdict: "allow".into(),
-                summary: format!("ok {i}"),
+                summary: "hi".into(),
                 receipt_hash: None,
             })
             .unwrap();
-        }
-        db.conn
-            .execute("DELETE FROM activity_log WHERE seq = 2", [])
+        assert!(db2.verify_activity_chain().unwrap().ok);
+        // NULL -> "" detected!
+        db2.conn
+            .execute("UPDATE activity_log SET space_slug = '' WHERE seq = 1", [])
             .unwrap();
-        let v_gap = db.verify_activity_chain().unwrap();
-        assert!(!v_gap.ok);
-        assert_eq!(v_gap.first_bad_seq, Some(3));
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!db2.verify_activity_chain().unwrap().ok);
+        // Restore, then verify pipe-shift collision cannot happen
+        db2.conn
+            .execute(
+                "UPDATE activity_log SET space_slug = NULL WHERE seq = 1",
+                [],
+            )
+            .unwrap();
+        assert!(db2.verify_activity_chain().unwrap().ok);
+        let h_a = compute_activity_hash_keyed(
+            &IN_MEMORY_ACTIVITY_KEY,
+            1,
+            ACTIVITY_GENESIS_HASH,
+            None,
+            None,
+            "a",
+            "b",
+            "c",
+            "d",
+            "allow",
+            "x|y",
+            Some("z"),
+            "t",
+        );
+        let h_b = compute_activity_hash_keyed(
+            &IN_MEMORY_ACTIVITY_KEY,
+            1,
+            ACTIVITY_GENESIS_HASH,
+            None,
+            None,
+            "a",
+            "b",
+            "c",
+            "d",
+            "allow|x",
+            "y",
+            Some("z"),
+            "t",
+        );
+        assert_ne!(h_a, h_b);
+        // Forged append detected!
+        db2.conn
+            .execute(
+                "INSERT INTO activity_log(seq, prev_hash, entry_hash, actor, category, action, provenance_tier, safety_verdict, summary, created_at)
+                 VALUES (2, ?1, 'forged', 'attacker', 'wire', 'approve', 'untrusted', 'allow', 'forged wire', '2026-01-01T00:00:00Z')",
+                params![e1.entry_hash],
+            )
+            .unwrap();
+        assert!(!db2.verify_activity_chain().unwrap().ok);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

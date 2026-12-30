@@ -49,6 +49,7 @@ pub struct WorkerStartRequest {
     pub item_id: Option<u64>,
     pub prompt: Option<String>,
     pub session_id: Option<String>,
+    pub space_slug: Option<String>,
     pub confirm_owner: bool,
     pub dry_run: bool,
     pub wait: bool,
@@ -1119,6 +1120,41 @@ impl BotOrchestrator {
             .to_string_lossy()
             .to_string();
 
+        // M7: Refuse workspaces equal to or containing `$JEO_BOT_HOME`.
+        jeo_bot_policy::validate_workspace_not_containing_home(
+            Path::new(&canon_wt_path),
+            &self.home.root,
+        )
+        .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+
+        // H1: Gate tainted side-effectful worker spawns via Sentinel Approval BEFORE creating rows.
+        let eff_session_id = req.session_id.clone().or_else(|| {
+            std::env::var("JEO_BOT_SESSION_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+        match self.gate_tainted_operation(
+            eff_session_id.as_deref(),
+            req.space_slug.as_deref(),
+            Some(&req.bot_slug),
+            "worker_start",
+            "worker_start",
+            &req.command,
+            false,
+        )? {
+            crate::TaintedGateOutcome::Allow { .. } => {}
+            crate::TaintedGateOutcome::ApprovalRequired {
+                approval_id,
+                reason,
+                ..
+            } => {
+                return Err(BotsError::InvalidArg(format!(
+                    "sentinel_approval_required:{approval_id}: {reason}"
+                )));
+            }
+        }
+
         // M2: default `--parent` to propagated `JEO_BOT_DISPATCH_ID` when omitted so nested
         // spawns enforce MAX_DELEGATION_DEPTH = 4 automatically.
         let effective_parent_id = req.parent_dispatch_id.clone().or_else(|| {
@@ -1332,108 +1368,47 @@ impl BotOrchestrator {
         extra.insert("JEO_BOT_DISPATCH_ID".to_string(), Some(dispatch_id.clone()));
         let child_env = build_bot_child_env(&base_env, &extra);
 
+        // H3 + H4 + M6 + M7 + M8 + L7: Resolve sandbox config strictly (env typo fails closed;
+        // unset env falls back to Space.sandbox_mode) and prepare BOTH `--wait` AND detached
+        // workers through the single shared `prepare_sandboxed_command` helper (inline Seatbelt `-p`,
+        // unique per-run 0700 temp dir, TMPDIR, linked-worktree git writes).
+        let space_sb_mode =
+            self.resolve_space_sandbox_mode(Some(&req.bot_slug), req.space_slug.as_deref());
+        let (sandbox_mode, sandbox_egress) =
+            jeo_bot_store::resolve_effective_sandbox_config(space_sb_mode)
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+
         // N1: daemon workers (`spawn_reaper == true`) MUST use the exact same 0600 file logs
         // and `.exit` sidecar wrapper as detached CLI workers so SIGTERM to the daemon never
         // causes SIGPIPE or loses the exit code. Only synchronous `--wait` captures pipes.
         let capture_pipes = req.wait;
+        let mut sb_wait_temp_guard: Option<jeo_bot_store::SandboxTempDirGuard> = None;
         let spawn_result: Result<std::process::Child, String> = if req.force_spawn_fail_for_test {
             Err("forced_spawn_failure_for_test".to_string())
         } else if capture_pipes {
-            let sandbox_mode = crate::sandbox::read_env_sandbox_mode();
-            let mut sb_profile_path: Option<PathBuf> = None;
-            let mut cmd = if sandbox_mode != jeo_bot_types::SandboxMode::Off {
-                let tmp_dir = self.home.root.join("tmp-sandbox");
-                let _ = jeo_bot_store::ensure_private_dir(&tmp_dir);
-                let spec = jeo_bot_policy::SandboxSpec {
-                    mode: sandbox_mode,
-                    egress: crate::sandbox::read_env_sandbox_egress(),
-                    workspace: PathBuf::from(&canon_wt_path),
-                    temp_dir: tmp_dir.clone(),
-                    jeo_bot_home: self.home.root.clone(),
-                    user_home: std::env::var_os("HOME").map(PathBuf::from),
-                    extra_write_allow: Vec::new(),
-                };
-                match jeo_bot_policy::plan_sandbox_execution(&spec, None) {
-                    Ok(plan) if plan.enforced => match (plan.driver, plan.binary) {
-                        (jeo_bot_types::SandboxDriverKind::Seatbelt, Some(bin)) => {
-                            let pf = tmp_dir.join(format!("worker-{dispatch_id}.sb"));
-                            let _ = jeo_bot_store::write_private_file(
-                                &pf,
-                                plan.profile_content.unwrap_or_default().as_bytes(),
-                            );
-                            let mut c = Command::new(bin);
-                            c.arg("-f").arg(&pf).args(["/bin/sh", "-c", &req.command]);
-                            sb_profile_path = Some(pf);
-                            c
-                        }
-                        (jeo_bot_types::SandboxDriverKind::Bubblewrap, Some(bin)) => {
-                            let mut c = Command::new(bin);
-                            c.args(&plan.args_prefix)
-                                .args(["/bin/sh", "-c", &req.command]);
-                            c
-                        }
-                        _ => {
-                            let mut c = Command::new("/bin/sh");
-                            c.args(["-c", &req.command]);
-                            c
-                        }
-                    },
-                    Ok(_) => {
-                        let mut c = Command::new("/bin/sh");
-                        c.args(["-c", &req.command]);
-                        c
-                    }
-                    Err(e) => return Err(BotsError::InvalidArg(e.to_string())),
-                }
-            } else {
-                let mut c = Command::new("/bin/sh");
-                c.args(["-c", &req.command]);
-                c
-            };
-            cmd.current_dir(&canon_wt_path)
-                .env_clear()
-                .envs(&child_env)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                cmd.process_group(0);
-            }
-            #[cfg(feature = "test-loopback")]
-            let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            let _ = sb_profile_path;
-            cmd.spawn().map_err(|e| format!("spawn failed: {e}"))
-        } else {
-            // H3 + L5 + N1 + N7: wrapper preserves caller umask for the inner command,
-            // applying `umask 077` strictly when writing the `.exit` sidecar file.
-            let files = (|| -> std::io::Result<(fs::File, fs::File)> {
-                Ok((
-                    open_private_log_file(&out_path)?,
-                    open_private_log_file(&err_path)?,
-                ))
-            })();
-            match files {
-                Err(e) => Err(format!("log open failed: {e}")),
-                Ok((out_file, err_file)) => {
-                    let exit_path_s = exit_path.to_string_lossy().to_string();
-                    let mut cmd = Command::new("/bin/sh");
-                    cmd.args([
-                        "-c",
-                        "_jb_u=$(umask); /bin/sh -c \"$1\"; ec=$?; umask 077; tmp=\"$2.tmp\"; printf '%d\\n' \"$ec\" > \"$tmp\" && mv -f \"$tmp\" \"$2\"; umask \"$_jb_u\"; exit \"$ec\"",
-                        "jeo-worker-wrap",
-                        &req.command,
-                        &exit_path_s,
-                    ])
-                    .current_dir(&canon_wt_path)
-                    .env_clear()
-                    .envs(&child_env)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::from(out_file))
-                    .stderr(Stdio::from(err_file));
+            let prepared = jeo_bot_store::prepare_sandboxed_command(
+                sandbox_mode,
+                sandbox_egress,
+                Path::new(&canon_wt_path),
+                &self.home.root,
+                &[],
+                &[],
+                "/bin/sh",
+                &["-c".to_string(), req.command.clone()],
+                &child_env,
+            )
+            .map_err(|e| e.to_string());
+            match prepared {
+                Err(e) => Err(e),
+                Ok(prep) => {
+                    let mut cmd = Command::new(&prep.program);
+                    cmd.args(&prep.args)
+                        .current_dir(&canon_wt_path)
+                        .env_clear()
+                        .envs(&prep.env)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
                     #[cfg(unix)]
                     {
                         use std::os::unix::process::CommandExt;
@@ -1443,7 +1418,77 @@ impl BotOrchestrator {
                     let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
                         .write()
                         .unwrap_or_else(|e| e.into_inner());
+                    sb_wait_temp_guard = Some(prep.temp_dir_guard);
                     cmd.spawn().map_err(|e| format!("spawn failed: {e}"))
+                }
+            }
+        } else {
+            // H3 + H4 + L5 + L7 + N1 + N7: prepare detached worker under the exact same OS
+            // sandbox (`sandbox-exec -p` / `bwrap`) and pass program + args via positional `"$@"`
+            // so arbitrary inline SBPL profiles are never shell-interpolated. The outer wrapper
+            // applies `umask 077` strictly when writing `.exit`, then deletes `sb_tmp`.
+            let files = (|| -> std::io::Result<(fs::File, fs::File)> {
+                Ok((
+                    open_private_log_file(&out_path)?,
+                    open_private_log_file(&err_path)?,
+                ))
+            })();
+            match files {
+                Err(e) => Err(format!("log open failed: {e}")),
+                Ok((out_file, err_file)) => {
+                    let prepared = jeo_bot_store::prepare_sandboxed_command(
+                        sandbox_mode,
+                        sandbox_egress,
+                        Path::new(&canon_wt_path),
+                        &self.home.root,
+                        &[],
+                        &[out_path.clone(), err_path.clone()],
+                        "/bin/sh",
+                        &["-c".to_string(), req.command.clone()],
+                        &child_env,
+                    )
+                    .map_err(|e| e.to_string());
+                    match prepared {
+                        Err(e) => Err(e),
+                        Ok(prep) => {
+                            let exit_path_s = exit_path.to_string_lossy().to_string();
+                            let sb_tmp_s = prep
+                                .temp_dir_guard
+                                .into_path_for_detached()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            let mut cmd = Command::new("/bin/sh");
+                            cmd.args([
+                                "-c",
+                                "_jb_u=$(umask); exit_f=\"$1\"; sb_tmp=\"$2\"; shift 2; \"$@\"; ec=$?; umask 077; tmp=\"$exit_f.tmp\"; printf '%d\\n' \"$ec\" > \"$tmp\" && mv -f \"$tmp\" \"$exit_f\"; umask \"$_jb_u\"; if [ -n \"$sb_tmp\" ]; then rm -rf \"$sb_tmp\"; fi; exit \"$ec\"",
+                                "jeo-worker-wrap",
+                                &exit_path_s,
+                                &sb_tmp_s,
+                                &prep.program,
+                            ])
+                            .args(&prep.args)
+                            .current_dir(&canon_wt_path)
+                            .env_clear()
+                            .envs(&prep.env)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::from(out_file))
+                            .stderr(Stdio::from(err_file));
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::process::CommandExt;
+                                cmd.process_group(0);
+                            }
+                            #[cfg(feature = "test-loopback")]
+                            let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let spawned = cmd.spawn().map_err(|e| format!("spawn failed: {e}"));
+                            if spawned.is_err() && !sb_tmp_s.is_empty() {
+                                let _ = fs::remove_dir_all(&sb_tmp_s);
+                            }
+                            spawned
+                        }
+                    }
                 }
             }
         };
@@ -1595,6 +1640,7 @@ impl BotOrchestrator {
             let out_h = child.stdout.take().map(spawn_bounded_reader);
             let err_h = child.stderr.take().map(spawn_bounded_reader);
             let status = child.wait()?;
+            drop(sb_wait_temp_guard);
             let code = status.code();
             let out_bytes = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
             let err_bytes = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
@@ -2375,6 +2421,7 @@ mod tests {
                     force_supersede: false,
                     force_spawn_fail_for_test: false,
                     session_id: None,
+                    space_slug: None,
                     confirm_owner: false,
                     dry_run: false,
                 })
@@ -2399,6 +2446,7 @@ mod tests {
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
                 session_id: None,
+                space_slug: None,
                 confirm_owner: false,
                 dry_run: false,
             })
@@ -2425,6 +2473,7 @@ mod tests {
                 force_supersede: false,
                 force_spawn_fail_for_test: true,
                 session_id: None,
+                space_slug: None,
                 confirm_owner: false,
                 dry_run: false,
             });
@@ -2450,6 +2499,7 @@ mod tests {
             force_supersede: false,
             force_spawn_fail_for_test: false,
             session_id: None,
+            space_slug: None,
             confirm_owner: false,
             dry_run: false,
         });
@@ -2475,6 +2525,7 @@ mod tests {
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
                 session_id: None,
+                space_slug: None,
                 confirm_owner: false,
                 dry_run: false,
             });
@@ -2557,6 +2608,7 @@ mod tests {
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
                 session_id: None,
+                space_slug: None,
                 confirm_owner: false,
                 dry_run: false,
             })
@@ -2582,6 +2634,7 @@ mod tests {
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
                 session_id: None,
+                space_slug: None,
                 confirm_owner: false,
                 dry_run: false,
             })
@@ -2610,6 +2663,7 @@ mod tests {
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
                 session_id: None,
+                space_slug: None,
                 confirm_owner: false,
                 dry_run: false,
             })
@@ -2708,6 +2762,7 @@ mod tests {
                     force_supersede: false,
                     force_spawn_fail_for_test: false,
                     session_id: None,
+                    space_slug: None,
                     confirm_owner: false,
                     dry_run: false,
                 },
@@ -2766,6 +2821,7 @@ mod tests {
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
                 session_id: None,
+                space_slug: None,
                 confirm_owner: false,
                 dry_run: false,
             })
@@ -2807,6 +2863,7 @@ mod tests {
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
                 session_id: None,
+                space_slug: None,
                 confirm_owner: false,
                 dry_run: false,
             })
@@ -2875,6 +2932,7 @@ mod tests {
                     force_supersede: false,
                     force_spawn_fail_for_test: false,
                     session_id: None,
+                    space_slug: None,
                     confirm_owner: false,
                     dry_run: false,
                 })
@@ -2934,6 +2992,7 @@ mod tests {
                 force_supersede: false,
                 force_spawn_fail_for_test: false,
                 session_id: None,
+                space_slug: None,
                 confirm_owner: false,
                 dry_run: false,
             })
@@ -2955,6 +3014,7 @@ mod tests {
             force_supersede: false,
             force_spawn_fail_for_test: false,
             session_id: None,
+            space_slug: None,
             confirm_owner: false,
             dry_run: false,
         });

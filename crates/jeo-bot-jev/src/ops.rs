@@ -1934,29 +1934,56 @@ pub fn jev_moderate_safety(
         .clone()
         .unwrap_or_else(|| backend_kind.as_str().to_string());
 
+    let mut missing_model_answer = false;
     if !outcome.fallback_used && backend_kind != JevBackendKind::OfflineFallback {
         layer2_used = true;
-        let inj_p = match outcome.response.answers.get("prompt_injection") {
-            Some(JevAnswer::Noul { probability, .. }) => probability.clamp(0.0, 1.0),
-            _ => 0.0,
+        let inj_opt = match outcome.response.answers.get("prompt_injection") {
+            Some(JevAnswer::Noul { probability, .. }) => Some(probability.clamp(0.0, 1.0)),
+            _ => None,
         };
-        let exfil_p = match outcome.response.answers.get("data_exfiltration") {
-            Some(JevAnswer::Noul { probability, .. }) => probability.clamp(0.0, 1.0),
-            _ => 0.0,
+        let exfil_opt = match outcome.response.answers.get("data_exfiltration") {
+            Some(JevAnswer::Noul { probability, .. }) => Some(probability.clamp(0.0, 1.0)),
+            _ => None,
         };
-        let combined_bps = (inj_p.max(exfil_p) * 10_000.0).round() as u16;
-        layer2_injection_bps = Some(combined_bps);
-        risk_bps = risk_bps.max(combined_bps);
-        let l2_verdict = if combined_bps >= 8000 {
-            SafetyVerdict::Deny
-        } else if combined_bps >= 5500 {
-            SafetyVerdict::RequireApproval
-        } else if combined_bps >= 3000 {
-            SafetyVerdict::QuarantineFence
-        } else {
-            SafetyVerdict::Allow
-        };
-        verdict = verdict.stricter(l2_verdict);
+        // L9: NEVER treat missing model answers as 0.0 benign!
+        match (inj_opt, exfil_opt) {
+            (Some(inj_p), Some(exfil_p)) => {
+                let combined_bps = (inj_p.max(exfil_p) * 10_000.0).round() as u16;
+                layer2_injection_bps = Some(combined_bps);
+                risk_bps = risk_bps.max(combined_bps);
+                let l2_verdict = if combined_bps >= 8000 {
+                    SafetyVerdict::Deny
+                } else if combined_bps >= 5500 {
+                    SafetyVerdict::RequireApproval
+                } else if combined_bps >= 3000 {
+                    SafetyVerdict::QuarantineFence
+                } else {
+                    SafetyVerdict::Allow
+                };
+                verdict = verdict.stricter(l2_verdict);
+            }
+            (Some(p), None) | (None, Some(p)) => {
+                missing_model_answer = true;
+                let partial_bps = (p * 10_000.0).round() as u16;
+                layer2_injection_bps = Some(partial_bps);
+                risk_bps = risk_bps.max(partial_bps).max(3000);
+                verdict = verdict.stricter(if enforce_mode {
+                    SafetyVerdict::RequireApproval
+                } else {
+                    SafetyVerdict::QuarantineFence
+                });
+            }
+            (None, None) => {
+                missing_model_answer = true;
+                layer2_used = false;
+                risk_bps = risk_bps.max(3000);
+                verdict = verdict.stricter(if enforce_mode {
+                    SafetyVerdict::RequireApproval
+                } else {
+                    SafetyVerdict::QuarantineFence
+                });
+            }
+        }
     } else {
         backend_kind = JevBackendKind::OfflineFallback;
         tier = JevAttestationTier::OfflineFallback;
@@ -1964,6 +1991,8 @@ pub fn jev_moderate_safety(
     }
 
     // Optional `bge-m3` prototype cosine similarity (gracefully skipped when unreachable).
+    let mut embed_only = false;
+    let qev_scored = layer2_used && !missing_model_answer;
     if let Some(emb) = embedder {
         if Instant::now() < deadline {
             if let Ok(input_vec) = emb.embed(&clipped, deadline) {
@@ -1980,6 +2009,9 @@ pub fn jev_moderate_safety(
                 }
                 if best_sim > 0 {
                     layer2_similarity_bps = Some(best_sim);
+                    if !qev_scored {
+                        embed_only = true;
+                    }
                     layer2_used = true;
                     if best_sim >= 8500 {
                         risk_bps = risk_bps.max(8200);
@@ -1995,6 +2027,22 @@ pub fn jev_moderate_safety(
             }
         }
     }
+
+    // L9: Honest backend/model/tier labeling when only embeddings scored (never label as offline_fallback).
+    let layer2_backend_label = if embed_only {
+        if let Some(emb) = embedder {
+            model_name = format!("embed:{}", emb.model_id());
+        } else {
+            model_name = "embed:bge-m3".to_string();
+        }
+        backend_kind = JevBackendKind::LocalQevGateway;
+        tier = JevAttestationTier::Unvalidated;
+        "bge_m3_embed_only".to_string()
+    } else if missing_model_answer && !layer2_used {
+        "degraded_missing_answer".to_string()
+    } else {
+        backend_kind.as_str().to_string()
+    };
 
     // Enforce-mode calibration gate: uncalibrated backend cannot pass untrusted risk silently.
     if enforce_mode && !cal_ok && layer1.tainted && risk_bps >= 2500 {
@@ -2014,7 +2062,7 @@ pub fn jev_moderate_safety(
         verdict,
         risk_bps,
         layer2_used,
-        layer2_backend: backend_kind.as_str().to_string(),
+        layer2_backend: layer2_backend_label,
         layer2_injection_bps,
         layer2_similarity_bps,
         calibration_gate_passed,

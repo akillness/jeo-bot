@@ -224,6 +224,152 @@ pub fn is_password_or_secret_field(
     s.contains("password") || s.contains("passwd") || s.contains("passcode") || s.contains("secret")
 }
 
+/// Decodes named plus decimal (`&#112;`) and hex (`&#x70;`) HTML entities safely.
+fn decode_html_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(semi) = after[1..].find(';').filter(|&idx| idx <= 12) {
+            let ent = &after[1..1 + semi];
+            let decoded_char =
+                if let Some(num_s) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                    u32::from_str_radix(num_s, 16).ok().and_then(char::from_u32)
+                } else if let Some(num_s) = ent.strip_prefix('#') {
+                    num_s.parse::<u32>().ok().and_then(char::from_u32)
+                } else {
+                    None
+                };
+            if let Some(ch) = decoded_char {
+                out.push(ch);
+                rest = &after[2 + semi..];
+                continue;
+            }
+            match ent {
+                "amp" => {
+                    out.push('&');
+                    rest = &after[2 + semi..];
+                    continue;
+                }
+                "lt" => {
+                    out.push('<');
+                    rest = &after[2 + semi..];
+                    continue;
+                }
+                "gt" => {
+                    out.push('>');
+                    rest = &after[2 + semi..];
+                    continue;
+                }
+                "quot" => {
+                    out.push('"');
+                    rest = &after[2 + semi..];
+                    continue;
+                }
+                "apos" => {
+                    out.push('\'');
+                    rest = &after[2 + semi..];
+                    continue;
+                }
+                "nbsp" => {
+                    out.push(' ');
+                    rest = &after[2 + semi..];
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push('&');
+        rest = &after[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parses `<input ...>` tags handling whitespace around `=`, quoted/single-quoted/unquoted
+/// values, and numeric/named HTML entity encoding (`type = "&#112;assword"`).
+fn has_password_input_tag(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<input") {
+        let start = pos + rel + 6;
+        let Some(next_b) = lower.as_bytes().get(start).copied() else {
+            break;
+        };
+        if !(next_b.is_ascii_whitespace() || next_b == b'>' || next_b == b'/') {
+            pos = start;
+            continue;
+        }
+        let mut end = start;
+        let bytes = html.as_bytes();
+        let mut quote: Option<u8> = None;
+        while end < bytes.len() {
+            let b = bytes[end];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                break;
+            }
+            end += 1;
+        }
+        let attrs = &html[start..end];
+        let mut i = 0usize;
+        let ab = attrs.as_bytes();
+        while i < ab.len() {
+            while i < ab.len() && (ab[i].is_ascii_whitespace() || ab[i] == b'/') {
+                i += 1;
+            }
+            let name_start = i;
+            while i < ab.len() && !ab[i].is_ascii_whitespace() && ab[i] != b'=' && ab[i] != b'/' {
+                i += 1;
+            }
+            let name = attrs[name_start..i].trim().to_ascii_lowercase();
+            while i < ab.len() && ab[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let mut val = "";
+            if i < ab.len() && ab[i] == b'=' {
+                i += 1;
+                while i < ab.len() && ab[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < ab.len() && (ab[i] == b'"' || ab[i] == b'\'') {
+                    let q = ab[i];
+                    i += 1;
+                    let vstart = i;
+                    while i < ab.len() && ab[i] != q {
+                        i += 1;
+                    }
+                    val = &attrs[vstart..i];
+                    if i < ab.len() {
+                        i += 1;
+                    }
+                } else {
+                    let vstart = i;
+                    while i < ab.len() && !ab[i].is_ascii_whitespace() && ab[i] != b'>' {
+                        i += 1;
+                    }
+                    val = &attrs[vstart..i];
+                }
+            }
+            if name == "type"
+                && decode_html_entities(val)
+                    .trim()
+                    .eq_ignore_ascii_case("password")
+            {
+                return true;
+            }
+        }
+        pos = end.saturating_add(1).min(html.len());
+    }
+    false
+}
+
 /// Lightweight pure-safe HTML DOM text extractor & `<input type="password">` detector.
 pub fn extract_dom_snapshot(html: &str, max_chars: usize) -> ExtractedDomSnapshot {
     let lower = html.to_ascii_lowercase();
@@ -231,7 +377,7 @@ pub fn extract_dom_snapshot(html: &str, max_chars: usize) -> ExtractedDomSnapsho
         if let Some(gt) = lower[s..].find('>') {
             let content_start = s + gt + 1;
             if let Some(end) = lower[content_start..].find("</title>") {
-                decode_basic_entities(html[content_start..content_start + end].trim())
+                decode_html_entities(html[content_start..content_start + end].trim())
             } else {
                 String::new()
             }
@@ -242,9 +388,7 @@ pub fn extract_dom_snapshot(html: &str, max_chars: usize) -> ExtractedDomSnapsho
         String::new()
     };
 
-    let password_field_detected = lower.contains("type=\"password\"")
-        || lower.contains("type='password'")
-        || lower.contains("type=password");
+    let password_field_detected = has_password_input_tag(html);
 
     // Strip <script>, <style>, and <noscript> blocks and tags safely.
     let bytes = html.as_bytes();
@@ -300,22 +444,13 @@ pub fn extract_dom_snapshot(html: &str, max_chars: usize) -> ExtractedDomSnapsho
             break;
         }
     }
-    let decoded = decode_basic_entities(out.trim());
+    let decoded = decode_html_entities(out.trim());
     let text: String = decoded.chars().take(max_chars).collect();
     ExtractedDomSnapshot {
         title: title.chars().take(200).collect(),
         text,
         password_field_detected,
     }
-}
-
-fn decode_basic_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ")
 }
 
 #[cfg(test)]
@@ -328,10 +463,18 @@ mod tests {
             "file:///etc/passwd",
             "javascript:alert(1)",
             "data:text/html,hi",
+            "http://0.0.0.1/",
             "http://127.0.0.1:8080/a",
             "http://localhost/a",
             "http://[::1]:8080/",
             "http://[::ffff:127.0.0.1]/",
+            "http://[::127.0.0.1]/",
+            "http://[64:ff9b::127.0.0.1]/",
+            "http://[2002:7f00:0001::]/",
+            "http://[fec0::1]/",
+            "http://192.0.0.1/",
+            "http://198.18.0.1/",
+            "http://240.0.0.1/",
             "http://10.0.0.1/",
             "http://172.16.0.5/",
             "http://192.168.1.1/",
@@ -365,5 +508,23 @@ mod tests {
         assert!(snap.text.contains("Sign in"));
         assert!(!snap.text.contains("alert(1)"));
         assert!(!snap.text.contains("color:red"));
+
+        // L1: spaced `=`, single quotes, unquoted, decimal/hex HTML entities
+        for variant in [
+            "<input type = \"password\">",
+            "<input type = 'password'>",
+            "<input type = password>",
+            "<input type=\"&#112;&#97;ssword\">",
+            "<input type='&#x70;assword'>",
+            "<input name=x type = \"&#x70;&#x61;&#x73;&#x73;word\" />",
+        ] {
+            assert!(
+                extract_dom_snapshot(variant, 256).password_field_detected,
+                "failed to detect password field in: {variant}"
+            );
+        }
+        assert!(
+            !extract_dom_snapshot("<input type=\"text\" name=\"pw\">", 256).password_field_detected
+        );
     }
 }

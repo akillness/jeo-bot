@@ -58,6 +58,7 @@ pub(crate) fn is_wave45_route(path: &str) -> bool {
             rest,
             "/approvals"
                 | "/approvals/decide"
+                | "/approvals/revoke"
                 | "/safety/screen"
                 | "/security/posture"
                 | "/credentials/capture"
@@ -82,6 +83,7 @@ pub(crate) fn is_wave45_post_route(path: &str) -> bool {
         || matches!(
             rest,
             "/approvals/decide"
+                | "/approvals/revoke"
                 | "/safety/screen"
                 | "/credentials/capture"
                 | "/vault/revoke"
@@ -173,7 +175,10 @@ pub(crate) fn handle_wave45_request(
                 json!({ "error": "method_not_allowed" }),
             );
         }
-        return match orch.goal_sync(slug) {
+        let v = parse_json(body).unwrap_or_else(|_| json!({}));
+        let space = s_opt(&v, "space_slug").or_else(|| s_opt(&v, "space"));
+        let ws_ov = s_opt(&v, "workspace_path").map(PathBuf::from);
+        return match orch.goal_sync_in_space(slug, space, ws_ov.as_deref()) {
             Ok((goal, direction)) => (
                 200,
                 "OK",
@@ -251,7 +256,20 @@ pub(crate) fn handle_wave45_request(
                 None => ApprovalScope::Once,
             };
             let note = s_opt(&v, "note");
-            match orch.approval_decide(id, approve, scope, "owner_ui", note) {
+            match orch.approval_decide_unified(id, approve, scope, "owner_ui", note) {
+                Ok(rec) => (200, "OK", json!({ "ok": true, "approval": rec })),
+                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            }
+        }
+        ("POST", "/approvals/revoke") => {
+            let v = match parse_json(body) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            let Some(id) = s_opt(&v, "id") else {
+                return (400, "Bad Request", json!({ "error": "missing_id" }));
+            };
+            match orch.approval_revoke(id, "owner_ui", s_opt(&v, "note")) {
                 Ok(rec) => (200, "OK", json!({ "ok": true, "approval": rec })),
                 Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
             }
@@ -489,7 +507,8 @@ pub(crate) fn handle_wave45_request(
                 })
                 .unwrap_or_default();
             let ws_ov = s_opt(&v, "workspace_path").map(PathBuf::from);
-            match orch.goal_create(
+            let overwrite = v.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+            match orch.goal_create_opts(
                 slug,
                 s_opt(&v, "space_slug")
                     .or_else(|| s_opt(&v, "space"))
@@ -498,6 +517,7 @@ pub(crate) fn handle_wave45_request(
                 s_opt(&v, "objective").unwrap_or(""),
                 criteria,
                 ws_ov.as_deref(),
+                overwrite,
             ) {
                 Ok(goal) => (200, "OK", json!({ "ok": true, "goal": goal })),
                 Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
@@ -542,6 +562,17 @@ pub(crate) fn handle_wave45_request(
                 Ok(x) => x,
                 Err(r) => return r,
             };
+            // M19: Loopback test override is strictly forbidden on the production HTTP API.
+            if v.get("allow_loopback_for_test")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return (
+                    400,
+                    "Bad Request",
+                    json!({ "error": "allow_loopback_for_test_forbidden_on_http_api" }),
+                );
+            }
             let Some(url) = s_opt(&v, "url") else {
                 return (400, "Bad Request", json!({ "error": "missing_url" }));
             };
@@ -552,10 +583,7 @@ pub(crate) fn handle_wave45_request(
                     .to_string(),
                 url: url.to_string(),
                 engine: s_opt(&v, "engine").unwrap_or("auto").to_string(),
-                allow_loopback_for_test: v
-                    .get("allow_loopback_for_test")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                allow_loopback_for_test: false,
                 session_id: s_opt(&v, "session_id").map(str::to_string),
                 bot_slug: s_opt(&v, "bot_slug")
                     .or_else(|| s_opt(&v, "bot"))
@@ -647,9 +675,10 @@ mod tests {
             serde_json::from_str(r_auth.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         let csrf = auth_json["csrf_token"].as_str().unwrap().to_string();
 
-        // 3. All 10 write routes enforce 403 without CSRF and 403 from foreign Origin
+        // 3. All 11 write routes enforce 403 without CSRF and 403 from foreign Origin
         let post_routes = [
             "/api/ui/approvals/decide",
+            "/api/ui/approvals/revoke",
             "/api/ui/safety/screen",
             "/api/ui/credentials/capture",
             "/api/ui/vault/revoke",
@@ -711,6 +740,27 @@ mod tests {
         );
         assert!(!r_cap.contains(secret), "secret echoed in HTTP response!");
         assert!(r_cap.contains("jeo_vault_"));
+
+        // 5. M19: /api/ui/browser/snapshot rejects allow_loopback_for_test: true
+        let snap_body = json!({
+            "space_slug": "main",
+            "url": "http://127.0.0.1:8080/",
+            "allow_loopback_for_test": true,
+        })
+        .to_string();
+        let r_snap = raw_http(
+            addr,
+            &format!(
+                "POST /api/ui/browser/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{snap_body}",
+                addr.port(),
+                snap_body.len()
+            ),
+        );
+        assert!(
+            r_snap.starts_with("HTTP/1.1 400")
+                && r_snap.contains("allow_loopback_for_test_forbidden_on_http_api"),
+            "expected M19 rejection, got: {r_snap}"
+        );
 
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = TcpStream::connect(addr);

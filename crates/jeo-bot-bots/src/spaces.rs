@@ -2,7 +2,7 @@
 //! KG namespace, browser profile, and sandbox mode under `$JEO_BOT_HOME/spaces/<slug>/`.
 
 use crate::{BotOrchestrator, BotsError};
-use jeo_bot_policy::validate_bot_slug;
+use jeo_bot_policy::{validate_bot_slug, validate_workspace_not_containing_home};
 use jeo_bot_store::{ensure_private_dir, now_iso, NewActivityEvent};
 use jeo_bot_types::{AccessMode, SandboxMode, SpaceRecord};
 use std::path::PathBuf;
@@ -38,6 +38,18 @@ impl BotOrchestrator {
         let slug = req.slug.trim().to_ascii_lowercase();
         validate_bot_slug(&slug)
             .map_err(|e| BotsError::InvalidArg(format!("invalid space slug: {e}")))?;
+        let default_bot = match req
+            .default_bot
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(b) => {
+                // L12: Validate referenced bot actually exists.
+                let _ = self.show_bot(&b)?;
+                Some(b)
+            }
+            None => None,
+        };
         let db = self.home.open_db()?;
         if db.get_space(&slug)?.is_some() {
             return Err(BotsError::Conflict(format!(
@@ -49,6 +61,9 @@ impl BotOrchestrator {
         } else {
             req.workspace_path
         };
+        // M7: Reject any space workspace equal to or containing `$JEO_BOT_HOME`.
+        validate_workspace_not_containing_home(&ws, &self.home.root)
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
         ensure_private_dir(&self.space_dir(&slug))?;
         std::fs::create_dir_all(&ws)?;
         let ts = now_iso();
@@ -60,7 +75,7 @@ impl BotOrchestrator {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| slug.clone()),
             workspace_path: ws.to_string_lossy().to_string(),
-            default_bot: req.default_bot.filter(|s| !s.trim().is_empty()),
+            default_bot,
             access_mode: req.access_mode.as_str().to_string(),
             kg_namespace: req
                 .kg_namespace
@@ -94,8 +109,14 @@ impl BotOrchestrator {
     }
 
     pub fn space_show(&self, slug: &str) -> Result<Option<SpaceRecord>, BotsError> {
+        let norm = slug.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return Ok(None);
+        }
+        validate_bot_slug(&norm)
+            .map_err(|e| BotsError::InvalidArg(format!("invalid space slug: {e}")))?;
         let db = self.home.open_db()?;
-        Ok(db.get_space(slug.trim())?)
+        Ok(db.get_space(&norm)?)
     }
 
     pub fn space_update(
@@ -103,14 +124,25 @@ impl BotOrchestrator {
         slug: &str,
         req: SpaceUpdateRequest,
     ) -> Result<SpaceRecord, BotsError> {
+        let norm = slug.trim().to_ascii_lowercase();
+        validate_bot_slug(&norm)
+            .map_err(|e| BotsError::InvalidArg(format!("invalid space slug: {e}")))?;
+        if let Some(ref b) = req.default_bot {
+            let trimmed = b.trim();
+            if !trimmed.is_empty() {
+                let _ = self.show_bot(trimmed)?;
+            }
+        }
         let db = self.home.open_db()?;
         let mut rec = db
-            .get_space(slug.trim())?
-            .ok_or_else(|| BotsError::InvalidArg(format!("space '{}' not found", slug.trim())))?;
+            .get_space(&norm)?
+            .ok_or_else(|| BotsError::InvalidArg(format!("space '{norm}' not found")))?;
         if let Some(dn) = req.display_name.filter(|s| !s.trim().is_empty()) {
             rec.display_name = dn.trim().to_string();
         }
         if let Some(ws) = req.workspace_path {
+            validate_workspace_not_containing_home(&ws, &self.home.root)
+                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
             std::fs::create_dir_all(&ws)?;
             rec.workspace_path = ws.to_string_lossy().to_string();
         }
@@ -149,18 +181,21 @@ impl BotOrchestrator {
     }
 
     pub fn space_archive(&self, slug: &str) -> Result<bool, BotsError> {
+        let norm = slug.trim().to_ascii_lowercase();
+        validate_bot_slug(&norm)
+            .map_err(|e| BotsError::InvalidArg(format!("invalid space slug: {e}")))?;
         let db = self.home.open_db()?;
-        let ok = db.archive_space(slug.trim())?;
+        let ok = db.archive_space(&norm)?;
         if ok {
             let _ = db.append_activity_log(&NewActivityEvent {
-                space_slug: Some(slug.trim().to_string()),
+                space_slug: Some(norm.clone()),
                 bot_slug: None,
                 actor: "owner".to_string(),
                 category: "space".to_string(),
                 action: "archive".to_string(),
                 provenance_tier: "user_direct".to_string(),
                 safety_verdict: "allow".to_string(),
-                summary: format!("archived space '{}'", slug.trim()),
+                summary: format!("archived space '{norm}'"),
                 receipt_hash: None,
             });
         }

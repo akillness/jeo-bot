@@ -206,78 +206,60 @@ fn parse_worktree_porcelain(text: &str) -> Vec<PorcelainWorktree> {
     out
 }
 
-fn run_repo_hook_command(cwd: &Path, command: &str, timeout_secs: u64) -> WorktreeHookExecResult {
+fn run_repo_hook_command(
+    home: &BotHome,
+    cwd: &Path,
+    command: &str,
+    timeout_secs: u64,
+) -> WorktreeHookExecResult {
     let env = scrubbed_git_env();
-    let sandbox_mode = jeo_bot_bots::read_env_sandbox_mode();
-    let mut sb_profile_guard: Option<PathBuf> = None;
-    let mut cmd = if sandbox_mode != jeo_bot_types::SandboxMode::Off {
-        let jeo_home = std::env::var_os("JEO_BOT_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| cwd.join(".jeo-bot-sandbox-home"));
-        let tmp_dir = std::env::temp_dir().join("jeo-bot-hook-sandbox");
-        let _ = std::fs::create_dir_all(&tmp_dir);
-        let spec = jeo_bot_policy::SandboxSpec {
-            mode: sandbox_mode,
-            egress: jeo_bot_bots::read_env_sandbox_egress(),
-            workspace: cwd.to_path_buf(),
-            temp_dir: tmp_dir.clone(),
-            jeo_bot_home: jeo_home,
-            user_home: std::env::var_os("HOME").map(PathBuf::from),
-            extra_write_allow: Vec::new(),
-        };
-        match jeo_bot_policy::plan_sandbox_execution(&spec, None) {
-            Ok(plan) if plan.enforced => match (plan.driver, plan.binary) {
-                (jeo_bot_types::SandboxDriverKind::Seatbelt, Some(bin)) => {
-                    let pf = tmp_dir.join(format!(
-                        "hook-{}.sb",
-                        jeo_bot_store::random_hex(4).unwrap_or_else(|_| "0".into())
-                    ));
-                    let _ = jeo_bot_store::write_private_file(
-                        &pf,
-                        plan.profile_content.unwrap_or_default().as_bytes(),
-                    );
-                    let mut c = Command::new(bin);
-                    c.arg("-f").arg(&pf).args(["/bin/sh", "-c", command]);
-                    sb_profile_guard = Some(pf);
-                    c
-                }
-                (jeo_bot_types::SandboxDriverKind::Bubblewrap, Some(bin)) => {
-                    let mut c = Command::new(bin);
-                    c.args(&plan.args_prefix).args(["/bin/sh", "-c", command]);
-                    c
-                }
-                _ => {
-                    let mut c = Command::new("/bin/sh");
-                    c.args(["-c", command]);
-                    c
-                }
-            },
-            Ok(_) => {
-                let mut c = Command::new("/bin/sh");
-                c.args(["-c", command]);
-                c
-            }
-            Err(e) => {
-                return WorktreeHookExecResult {
-                    executed: false,
-                    skipped_reason: Some(format!("sandbox_error:{e}")),
-                    command: Some(command.to_string()),
-                    exit_code: None,
-                    stdout: String::new(),
-                    stderr: e.to_string(),
-                    timed_out: false,
-                };
-            }
+    // H3 + H4 + H5 + M6 + M7 + M8 + L7: Unified shared sandbox helper with inline `-p`,
+    // unique per-run temp dir, and resolved `home.root` (NEVER cwd/.jeo-bot-sandbox-home!).
+    let (sb_mode, sb_egress) = match jeo_bot_store::resolve_effective_sandbox_config(None) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return WorktreeHookExecResult {
+                executed: false,
+                skipped_reason: Some(format!("sandbox_config_error:{e}")),
+                command: Some(command.to_string()),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: e.to_string(),
+                timed_out: false,
+            };
         }
-    } else {
-        let mut c = Command::new("/bin/sh");
-        c.args(["-c", command]);
-        c
     };
-    let _ = sb_profile_guard;
-    cmd.current_dir(cwd)
+    let hook_args = vec!["-c".to_string(), command.to_string()];
+    let prepared = match jeo_bot_store::prepare_sandboxed_command(
+        sb_mode,
+        sb_egress,
+        cwd,
+        &home.root,
+        &[],
+        &[],
+        "/bin/sh",
+        &hook_args,
+        &env,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            return WorktreeHookExecResult {
+                executed: false,
+                skipped_reason: Some(format!("sandbox_error:{e}")),
+                command: Some(command.to_string()),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: e.to_string(),
+                timed_out: false,
+            };
+        }
+    };
+    let _sb_temp_guard = prepared.temp_dir_guard;
+    let mut cmd = Command::new(&prepared.program);
+    cmd.args(&prepared.args)
+        .current_dir(cwd)
         .env_clear()
-        .envs(&env)
+        .envs(&prepared.env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -447,6 +429,9 @@ pub fn worktree_create(
     let base_branch = validate_git_ref_name("base_branch", base_raw).map_err(|e| e.to_string())?;
 
     let repo_root = resolve_repo_root(&req.repo_dir)?;
+    // M7: Reject repos equal to or containing `$JEO_BOT_HOME`
+    jeo_bot_policy::validate_workspace_not_containing_home(&repo_root, &home.root)
+        .map_err(|e| e.to_string())?;
     let verify = git_cmd(
         &repo_root,
         &["rev-parse", "--verify", "--end-of-options", &base_branch],
@@ -545,6 +530,8 @@ pub fn worktree_create(
     let candidate = managed_root.join(&name);
     let wt_path = validate_managed_worktree_path(&managed_root, &candidate, &forbidden_refs)
         .map_err(|e| e.to_string())?;
+    jeo_bot_policy::validate_workspace_not_containing_home(&wt_path, &home.root)
+        .map_err(|e| e.to_string())?;
     if wt_path.exists() {
         return Err(format!(
             "worktree path '{}' already exists",
@@ -578,7 +565,7 @@ pub fn worktree_create(
         match hook_cfg {
             Some(ref cfg) => match cfg.setup_command {
                 Some(ref cmd) if should_run_repo_hook(req.setup_mode) => {
-                    run_repo_hook_command(&wt_path, cmd, cfg.timeout_secs)
+                    run_repo_hook_command(home, &wt_path, cmd, cfg.timeout_secs)
                 }
                 Some(ref cmd) => {
                     WorktreeHookExecResult::skipped("setup_skip_default", Some(cmd.clone()))
@@ -764,7 +751,7 @@ pub fn worktree_remove(
     let archive_hook = if run_archive_hook && wt_path.is_dir() {
         match load_repo_hook_config(&repo_root).map_err(|e| e.to_string())? {
             Some(cfg) => match cfg.archive_command {
-                Some(ref cmd) => run_repo_hook_command(&wt_path, cmd, cfg.timeout_secs),
+                Some(ref cmd) => run_repo_hook_command(home, &wt_path, cmd, cfg.timeout_secs),
                 None => WorktreeHookExecResult::skipped("no_archive_hook", None),
             },
             None => WorktreeHookExecResult::skipped("no_repo_hook_file", None),
@@ -1056,7 +1043,8 @@ mod tests {
             pid_file.display()
         );
         let t0 = Instant::now();
-        let res = run_repo_hook_command(&base, &cmd, 1);
+        let test_home = BotHome::new(base.join("jeo-home"));
+        let res = run_repo_hook_command(&test_home, &base, &cmd, 1);
         let elapsed = t0.elapsed();
         assert!(res.timed_out, "{res:?}");
         assert!(

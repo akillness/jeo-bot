@@ -600,6 +600,11 @@ pub(crate) fn handle_wave1_v1_request(
                         .get("session_id")
                         .and_then(Value::as_str)
                         .map(str::to_string),
+                    space_slug: v
+                        .get("space_slug")
+                        .or_else(|| v.get("space"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                     confirm_owner: false,
                     dry_run: v
                         .get("dry_run")
