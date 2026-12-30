@@ -1252,6 +1252,12 @@ fn a_paired_device_neither_sees_nor_changes_the_folders_of_a_bot() {
         assert!(!resp.contains(&before.workspace), "{resp}");
         let resp = s.public("GET", "/api/ui/state", Some(who), None);
         assert_eq!(http_json_body(&resp)["is_owner"], false);
+        // Nor where JeoBts keeps its data: that path names the account on this computer.
+        let root = s.home.root.to_string_lossy();
+        assert!(!resp.contains(&*root), "{resp}");
+        let resp = s.public("GET", "/api/ui/orch", Some(who), None);
+        assert_eq!(http_status(&resp), 200, "{resp}");
+        assert!(!resp.contains(&*root), "{resp}");
         let resp = s.public("POST", "/api/ui/bots/sec/config", Some(who), Some(&body));
         assert_eq!(http_status(&resp), 403, "{resp}");
     }

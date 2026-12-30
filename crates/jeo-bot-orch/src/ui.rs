@@ -5570,8 +5570,7 @@ fn read_ui_state_payload(
         let sc = db.count_sessions().unwrap_or(0);
         let cc = db.count_channels().unwrap_or(0);
         let rc = db.count_rooms().unwrap_or(0);
-        let orch_status_val =
-            orch_status_with_counts(home, None, tmux_available, bots.len(), rc as usize);
+        let orch_status_val = ui_orch_status(home, tmux_available, bots.len(), rc as usize);
         let backends_val = list_backends_for_tmux(tmux_available);
         let orch_payload_opt = if include_tasks {
             Some(build_orch_payload_with_db(
@@ -7837,12 +7836,22 @@ fn build_orch_payload_with_db(
     })
 }
 
+/// The status for the page. Paired devices read it too, and a full path names the account of
+/// the owner on this computer.
+fn ui_orch_status(home: &BotHome, tmux: bool, bots: usize, rooms: usize) -> OrchStatus {
+    let status = orch_status_with_counts(home, None, tmux, bots, rooms);
+    OrchStatus {
+        home: redact_workspace_display(&status.home),
+        ..status
+    }
+}
+
 fn build_orch_payload(home: &BotHome, ui_state: &UiServerState) -> Value {
     let bot_count = home.list_bots().map_or(0, |b| b.len());
     let tmux_available = probe_tmux();
     let backends = list_backends_for_tmux(tmux_available);
     let Ok(db) = home.open_db() else {
-        let orch = orch_status_with_counts(home, None, tmux_available, bot_count, 0);
+        let orch = ui_orch_status(home, tmux_available, bot_count, 0);
         return json!({
             "orch": orch,
             "backends": backends,
@@ -7853,7 +7862,7 @@ fn build_orch_payload(home: &BotHome, ui_state: &UiServerState) -> Value {
         });
     };
     let room_count = db.count_rooms().unwrap_or(0) as usize;
-    let orch = orch_status_with_counts(home, None, tmux_available, bot_count, room_count);
+    let orch = ui_orch_status(home, tmux_available, bot_count, room_count);
     build_orch_payload_with_db(home, &db, ui_state, &orch, &backends)
 }
 
@@ -13143,7 +13152,7 @@ mod tests {
             .sessions
             .lock()
             .unwrap()
-            .set_ttl(Duration::from_millis(500));
+            .set_ttl(Duration::from_secs(3));
         let (cookie2, _csrf2) = get_cookie();
         let mut sse2 = connect_loopback_with_retry(addr);
         sse2.write_all(
@@ -13155,7 +13164,7 @@ mod tests {
         let snap2 = read_sse_until(&mut sse2, "event: snapshot", Duration::from_secs(8));
         assert!(snap2.contains("event: snapshot"), "{snap2}");
 
-        thread::sleep(Duration::from_millis(650));
+        thread::sleep(Duration::from_millis(3_200));
         let sub_body2 = r#"{"bot":"sec","prompt":"secret-after-ttl","dry_run":true}"#;
         let sub_resp2 = send_http(
             addr,

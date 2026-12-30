@@ -145,6 +145,8 @@ impl PublicOrigin {
                 "forwarded",
                 "x-forwarded-for",
                 "x-forwarded-host",
+                "x-forwarded-proto",
+                "via",
                 "x-real-ip",
                 "cf-connecting-ip",
             ]
@@ -1042,6 +1044,8 @@ mod tests {
             request(&[local, ("origin", "https://team.example.ts.net")]),
             request(&[local, ("x-forwarded-for", "203.0.113.9")]),
             request(&[local, ("cf-connecting-ip", "203.0.113.9")]),
+            request(&[local, ("x-forwarded-proto", "https")]),
+            request(&[local, ("via", "1.1 proxy")]),
         ] {
             assert!(public.is_public_request(&headers), "{headers:?}");
             assert!(!PublicOrigin::default().is_public_request(&headers));

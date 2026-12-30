@@ -141,6 +141,20 @@ Do not use `tailscale funnel` for this. It makes the address open to everybody o
 
 Any tunnel works that offers HTTPS and forwards to `http://127.0.0.1:4789`. Save its host name in the same place. The address must look like `https://bots.example.com` or `https://bots.example.com:8443`. Not accepted are `http://`, a path, an IP address, `localhost` and wildcards.
 
+A reverse proxy must tell JeoBts that a request comes from outside. It has to pass on the host name of the request or set `X-Forwarded-For`. Otherwise JeoBts takes the request for one from this computer, and then everything answers that is meant for the local address only. nginx does neither by itself, so add these lines:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:4789;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_buffering off;
+    proxy_read_timeout 1h;
+}
+```
+
+If your address has a port of its own, write it behind `$host`, for example `$host:8443`. To check the setup, open `https://<your address>/v1/models` in a browser. The answer must contain `public_origin_forbidden`.
+
 If anybody on the internet can open the address, the sign-in is the only thing that protects JeoBts. Put a login of the tunnel provider in front of it, if there is one.
 
 ### Without the service

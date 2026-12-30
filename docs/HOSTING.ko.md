@@ -141,6 +141,20 @@ JeoBts는 `127.0.0.1`에서만 연결을 받기 때문에 다른 기기에서 �
 
 HTTPS를 제공하고 `http://127.0.0.1:4789`로 요청을 전달하는 터널이라면 어떤 것이든 사용할 수 있습니다. 터널의 호스트 이름을 같은 위치에 저장하세요. 주소는 `https://bots.example.com`이나 `https://bots.example.com:8443` 같은 형식이어야 합니다. `http://`, 경로, IP 주소, `localhost`, 와일드카드는 사용할 수 없습니다.
 
+리버스 프록시는 요청이 외부에서 왔다는 사실을 JeoBts에 알려 주어야 합니다. 요청의 호스트 이름을 그대로 전달하거나 `X-Forwarded-For`를 설정해야 합니다. 그러지 않으면 JeoBts는 이 컴퓨터에서 온 요청으로 여기고, 로컬 주소에서만 쓰는 기능까지 모두 응답합니다. nginx는 기본 설정으로 둘 다 하지 않으므로 다음 내용을 추가하세요.
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:4789;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_buffering off;
+    proxy_read_timeout 1h;
+}
+```
+
+주소에 별도의 포트가 있으면 `$host:8443`처럼 `$host` 뒤에 붙이세요. 설정을 확인하려면 브라우저에서 `https://<공개 주소>/v1/models`를 여세요. 응답에 `public_origin_forbidden`이 있어야 합니다.
+
 인터넷의 누구나 이 주소에 접속할 수 있는 환경이라면 JeoBts를 보호하는 수단은 로그인뿐입니다. 터널 제공업체가 로그인 기능을 제공한다면 먼저 로그인을 거치도록 설정하세요.
 
 ### 서비스 없이 실행하기
