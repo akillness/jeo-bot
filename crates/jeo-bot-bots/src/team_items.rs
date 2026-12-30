@@ -192,6 +192,7 @@ pub(crate) enum StartCheck {
     /// No bot can take the item now. `coding`: it would have to change files.
     Nobody {
         coding: bool,
+        route: Box<RouteReason>,
     },
     /// A bot was found, but there is no room yet.
     Wait,
@@ -312,7 +313,10 @@ impl BotOrchestrator {
         let slug = match target {
             RouteTarget::Worker(slug) => slug,
             RouteTarget::Host => run.host_slug.clone(),
-            RouteTarget::Nobody => return Ok(StartCheck::Nobody { coding }),
+            RouteTarget::Nobody => {
+                let route = Box::new(route);
+                return Ok(StartCheck::Nobody { coding, route });
+            }
         };
         // The host is not on the roster. It gets no limit of its own and never codes.
         let host = TeamWorker {

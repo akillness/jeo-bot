@@ -1061,13 +1061,19 @@ fn an_item_stays_with_the_bot_the_owner_was_shown() {
     cfg.fallback_to_host = false;
     assert_eq!(stays(&cfg, &free, &job, "jeo", &reason), None);
     // Under a rule only the bots of the rule may do the part.
-    let ruled = rules_team();
+    let mut ruled = rules_team();
     let now = all_ready(&ruled);
     let contract = text("contract");
     let got = stays(&ruled, &now, &contract, "dalkak", &reason);
     assert_eq!(got, None);
     let got = stays(&ruled, &now, &contract, "tok", &reason);
     assert_eq!(got, is("tok", false));
+    // A group still shares its work when the rule names the team or one of its bots after it.
+    for then in ["team", "@kkom"] {
+        ruled.rules[0].send_to = vec!["reviewers".into(), then.into()];
+        let got = stays(&ruled, &now, &contract, "kkom", &reason);
+        assert_eq!(got, None, "then {then}");
+    }
 }
 
 #[test]

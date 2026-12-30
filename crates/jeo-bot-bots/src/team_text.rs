@@ -9,7 +9,9 @@ use crate::team_router::{named_by_owner, team_mentions};
 use crate::team_trouble::plain_error;
 use jeo_bot_agent::worker_router::{list_items, FLAG_CODING_AS_TEXT};
 use jeo_bot_ai::{parse_first_json_object, CLI_LIMIT, CLI_LOGIN};
-use jeo_bot_policy::{escape_prompt_fence, escape_xml_attr, strip_ansi_bidi_and_controls};
+use jeo_bot_policy::{
+    escape_prompt_fence, escape_xml_attr, extract_room_mentions, strip_ansi_bidi_and_controls,
+};
 use jeo_bot_store::{NewDelegationItem, DELEGATION_TEXT_MAX_CHARS};
 use jeo_bot_types::{
     Acceptance, AttemptOutcome, DelegationAttempt, DelegationItem, DelegationRun, RequestLang,
@@ -146,16 +148,16 @@ pub(crate) enum PlanReply {
 
 impl PlanReply {
     /// The bots the owner `named` do the work, so the host may neither answer itself nor give
-    /// everything to others.
-    pub(crate) fn for_named(self, named: &[String]) -> Result<Self, String> {
+    /// everything to others. `gets_all`: one bot was named, and every item goes to it anyway.
+    pub(crate) fn for_named(self, named: &[String], gets_all: bool) -> Result<Self, String> {
         let is_named = |slug: &String| named.contains(slug);
         let passes_over = match &self {
-            Self::Answer(_) => !named.is_empty(),
+            _ if named.is_empty() => false,
+            Self::Answer(_) => true,
             Self::Question(_) => false,
-            // The only bot the owner named gets every item anyway.
             Self::Items { items, .. } => {
                 let mut wanted = items.iter().filter_map(|i| i.suggested_worker.as_ref());
-                named.len() > 1 && !wanted.any(is_named)
+                !gets_all && !wanted.any(is_named)
             }
         };
         if passes_over {
@@ -399,10 +401,10 @@ fn parse_item(
     Ok((item, one_line(&objective), stranger))
 }
 
-/// The whole request as one piece of work, word for word, or as one for every bot when the
-/// owner `named` several. It never changes files.
+/// The whole request as one piece of work, word for word, or as one for every bot that the
+/// owner `named`. It never changes files.
 pub(crate) fn whole_request(request: &str, named: &[String]) -> Vec<NewDelegationItem> {
-    if named.len() < 2 {
+    if named.is_empty() {
         return vec![plain_item(request)];
     }
     let for_bot = |slug: &String| NewDelegationItem {
@@ -412,8 +414,8 @@ pub(crate) fn whole_request(request: &str, named: &[String]) -> Vec<NewDelegatio
     named.iter().map(for_bot).collect()
 }
 
-/// Plan without a model: one item per list line. Lines beyond the limit go into the last
-/// item, so nothing the owner asked for is lost.
+/// Plan without a model: one item per list line, for the bot of `named` that the line names.
+/// Lines beyond the limit go into the last item, so nothing the owner asked for is lost.
 pub(crate) fn plan_by_rules(
     request: &str,
     named: &[String],
@@ -428,7 +430,11 @@ pub(crate) fn plan_by_rules(
         let rest = lines.split_off(max - 1).join("\n");
         lines.push(rest);
     }
-    lines.iter().map(|line| plain_item(line)).collect()
+    let for_line = |line: &String| NewDelegationItem {
+        suggested_worker: extract_room_mentions(line, named, None).into_iter().next(),
+        ..plain_item(line)
+    };
+    lines.iter().map(for_line).collect()
 }
 
 fn plain_item(text: &str) -> NewDelegationItem {
@@ -737,10 +743,23 @@ impl ChatNotice<'_> {
     }
 }
 
-/// What the router says about a bot that it did not take.
+/// What keeps a bot from working, by the router. A bot that had its try could work.
 fn reason_of<'a>(route: &'a RouteReason, slug: &str) -> Option<&'a str> {
     let found = route.candidates.iter().find(|c| c.slug == slug)?;
-    (!found.eligible).then_some(found.reason.as_str())
+    (!found.eligible && found.reason != "already tried").then_some(found.reason.as_str())
+}
+
+/// The error of an item that no bot could take. `route` knows why the bot the owner named for
+/// it is out.
+pub(crate) fn nobody(run: &DelegationRun, item: &DelegationItem, route: &RouteReason) -> String {
+    let text = reason::NOBODY.text(run);
+    let named = named_by_owner(run, item);
+    let out = named.and_then(|slug| Some((reason_of(route, &slug)?, slug)));
+    match (out, lang(run)) {
+        (Some((why, slug)), RequestLang::Ko) => format!("{text}(@{slug}: {})", in_korean(why)),
+        (Some((why, slug)), RequestLang::Other) => format!("{text} (@{slug}: {why})"),
+        (None, _) => text.to_string(),
+    }
 }
 
 /// Reasons of the router in the words of the Korean page.
@@ -834,7 +853,8 @@ pub(crate) fn leftovers(run: &DelegationRun, attempts: &[DelegationAttempt]) -> 
             format!("{}: {why}", headline(run, item, &tried, false)),
         ));
     }
-    notes.extend(passed_over(run, ko).map(|text| (0, text)));
+    let routes = run.items.iter().filter_map(|i| i.route.as_ref());
+    notes.extend(passed_over(run, &routes.collect::<Vec<_>>(), ko).map(|text| (0, text)));
     let sorted = |mut lines: Vec<(u8, String)>| {
         lines.sort_by_key(|(rank, _)| *rank);
         lines.into_iter().map(|(_, text)| text).collect()
@@ -846,8 +866,23 @@ pub(crate) fn leftovers(run: &DelegationRun, attempts: &[DelegationAttempt]) -> 
     }
 }
 
-/// The bots the owner named that no item was for.
-fn passed_over(run: &DelegationRun, ko: bool) -> impl Iterator<Item = String> + '_ {
+/// The same for a run without items, because the host answered itself. `now` knows how the
+/// bots are.
+pub(crate) fn leftovers_of_direct(run: &DelegationRun, now: &RouteReason) -> Leftovers {
+    let ko = lang(run) == RequestLang::Ko;
+    Leftovers {
+        notes: passed_over(run, &[now], ko).collect(),
+        lang_ko: ko,
+        ..Leftovers::default()
+    }
+}
+
+/// The bots the owner named that no item was for. One of the `routes` may say why.
+fn passed_over<'a>(
+    run: &'a DelegationRun,
+    routes: &'a [&RouteReason],
+    ko: bool,
+) -> impl Iterator<Item = String> + 'a {
     let mut named = team_mentions(&run.config, &run.request);
     named.retain(|slug| {
         let has_it = |i: &DelegationItem| {
@@ -856,8 +891,7 @@ fn passed_over(run: &DelegationRun, ko: bool) -> impl Iterator<Item = String> + 
         !run.items.iter().any(has_it)
     });
     named.into_iter().map(move |slug| {
-        let routes = run.items.iter().filter_map(|i| i.route.as_ref());
-        let why = routes.filter_map(|r| reason_of(r, &slug)).next();
+        let why = routes.iter().find_map(|r| reason_of(r, &slug));
         match (ko, why) {
             (true, Some(why)) => {
                 format!("@{slug} 봇은 맡은 일이 없습니다({}).", in_korean(why))
@@ -943,7 +977,7 @@ fn missing(
         sentence(reason::NO_AI)
     } else if reason::NOT_ROUTED.is(error) {
         sentence(reason::NOT_ROUTED)
-    } else if code == code::NO_FOLDER {
+    } else if code == code::NO_FOLDER || reason::NOBODY.begins(error) {
         format!("{}.", one_line(error))
     } else if reason::NOT_STARTED.begins(error) {
         pick(
@@ -1043,10 +1077,15 @@ fn note(
     if let Some(named) = named_by_owner(run, item) {
         let worker = worker_of(run, item);
         if named != worker {
+            let why = item.route.as_ref().and_then(|r| reason_of(r, &named));
+            let (en, kor) = match why {
+                Some(why) => (format!(" ({why})"), format!("({})", in_korean(why))),
+                None => (String::new(), String::new()),
+            };
             return pick(
                 0,
-                &format!("@{named} could not do it, so @{worker} did."),
-                &format!("@{named} 봇이 할 수 없어서 @{worker} 봇이 했습니다."),
+                &format!("@{named} could not do it{en}, so @{worker} did."),
+                &format!("@{named} 봇이 할 수 없어서{kor} @{worker} 봇이 했습니다."),
             );
         }
     }

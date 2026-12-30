@@ -1446,7 +1446,86 @@ fn a_named_bot_without_a_part_is_mentioned_with_the_answer() {
     assert_eq!(planner_says(&t, &id, &direct).len(), 1);
     let result = t.run(&id).result.unwrap();
     assert!(result.starts_with("목록입니다."), "{result}");
-    assert!(result.contains("@ben 봇은 맡은 일이 없습니다."), "{result}");
+    assert!(
+        result.contains("@ben 봇은 맡은 일이 없습니다(일시정지됨)."),
+        "{result}"
+    );
+}
+
+/// One of two bots that the owner named is out. The other one works, whatever the plan says.
+#[test]
+fn the_named_bot_that_can_work_gets_the_work() {
+    let t = Team::new();
+    t.save(|cfg| cfg.workers[1].enabled = false);
+    let request = "@ana and @ben explain what a.txt is for";
+    for reply in [
+        json!({"mode": "direct", "answer": "The host says hi."}),
+        json!({"mode": "delegate", "items": [part(1, "Explain a.txt", "cid")]}),
+        json!({"mode": "delegate", "items": [part(1, "Explain a.txt", "ben")]}),
+    ] {
+        let sent = t.orch.submit_chat_or_team(None, chat_to_host(request));
+        let ChatOutcome::Run(run) = sent.unwrap() else {
+            panic!("ana can work");
+        };
+        assert_eq!(planner_says(&t, &run.id, &reply).len(), 2, "{reply}");
+        let task = t.claim();
+        assert_eq!(task.bot_slug, "ana", "{reply}");
+        t.finish(&task, "It is a list.");
+        t.step(&run.id);
+        let error = t.run(&run.id).error.unwrap();
+        assert!(
+            error.starts_with("@ben got no part of the work (switched off in the team)."),
+            "{error}"
+        );
+        assert!(!error.contains("@ana"), "{error}");
+    }
+
+    // Without a model a line goes to the bot it names.
+    t.save(|cfg| {
+        cfg.workers[1].enabled = true;
+        cfg.planner = TeamPlanner::Rules;
+    });
+    let id = t.start("- @ben look at the first page\n- @ana look at the second page");
+    t.step(&id);
+    let bots = t.run(&id).items.into_iter().map(|i| i.worker_slug.unwrap());
+    assert_eq!(bots.collect::<Vec<_>>(), ["ben", "ana"]);
+}
+
+/// The owner started the team although the bot he names is out.
+#[test]
+fn a_run_says_why_the_named_bot_did_not_do_it() {
+    let t = Team::new();
+    t.pause("ben", true);
+    let plan = json!({"mode": "delegate", "items": [part(1, "Write a poem", "ben")]});
+    let id = t.start("@ben write a poem");
+    planner_says(&t, &id, &plan);
+    let task = t.claim();
+    assert_eq!(task.bot_slug, HOST);
+    t.finish(&task, "Roses are red.");
+    t.step(&id);
+    assert_eq!(
+        t.run(&id).error.as_deref(),
+        Some("Part 1 (@boss): @ben could not do it (bot is paused), so @boss did.")
+    );
+
+    t.save(|cfg| cfg.fallback_to_host = false);
+    for (request, why) in [
+        (
+            "@ben write a poem",
+            "no bot could take it (@ben: bot is paused).",
+        ),
+        (
+            "@ben 시를 써줘",
+            "맡을 수 있는 봇이 없었습니다(@ben: 일시정지됨).",
+        ),
+    ] {
+        let id = t.start(request);
+        planner_says(&t, &id, &plan);
+        let run = t.run(&id);
+        assert_eq!(run.state, DelegationState::Failed);
+        let error = run.error.unwrap();
+        assert!(error.contains(why), "{error}");
+    }
 }
 
 #[test]

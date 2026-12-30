@@ -567,6 +567,12 @@ impl BotOrchestrator {
         self.team_view(cfg, run.dry_run)
     }
 
+    /// How the bots of the team are now, seen from the request of a run.
+    pub(crate) fn bots_now(&self, run: &DelegationRun) -> Result<RouteReason, BotsError> {
+        let gate = self.run_team_gate(&self.run_view(run)?, &run.request, JevUse::Never)?;
+        Ok(gate.route)
+    }
+
     /// Run a labelled set (`TEAM_ROUTE_SETS`, or a file in the same format) through the gate
     /// of this team, as if every bot were free. Nothing is stored.
     pub fn evaluate_team_routes(

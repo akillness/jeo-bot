@@ -451,12 +451,14 @@ impl BotOrchestrator {
             TaskState::Done => {
                 let reply = task.result_text.as_deref().unwrap_or("");
                 let named = self.named_bots(run)?;
+                let in_request = team_mentions(&run.config, &run.request).len();
                 let reply = team_text::parse_plan(reply, &facts.cfg);
-                match reply.and_then(|r| r.for_named(&named)) {
-                    Ok(PlanReply::Answer(text)) => {
-                        let footer = leftovers(facts).footer();
-                        Some(Step::answer(team_text::with_footer(&text, &footer)))
+                match reply.and_then(|r| r.for_named(&named, in_request == 1)) {
+                    Ok(PlanReply::Answer(text)) if in_request > 0 => {
+                        let left = team_text::leftovers_of_direct(run, &self.bots_now(run)?);
+                        Some(Step::answer(team_text::with_footer(&text, &left.footer())))
                     }
+                    Ok(PlanReply::Answer(text)) => Some(Step::answer(text)),
                     Ok(PlanReply::Question(text)) => Some(Step::answer(text)),
                     Ok(PlanReply::Items { items, strangers }) => {
                         Some(Step::Plan { items, strangers })
@@ -509,17 +511,19 @@ impl BotOrchestrator {
             match check {
                 StartCheck::Go(start) => return Ok(Some(Step::StartItem(item.id, start))),
                 // Only live work may ask the owner; a dry run must not wait for anybody.
-                StartCheck::Nobody { coding }
+                StartCheck::Nobody { coding, .. }
                     if coding && !facts.run.dry_run && self.lacks_ai().is_none() =>
                 {
                     return Ok(Some(Step::AskOwner(item.id, OwnerQuestion::NoWorker)))
                 }
-                StartCheck::Nobody { .. } => {
+                StartCheck::Nobody { route, .. } => {
                     // After an attempt its own error says more than "nobody".
                     let last = facts.last_attempt(item).and_then(|a| facts.task(a.task_id));
                     let error = last.and_then(|t| t.error_text.clone());
-                    let why = self.lacks_ai().unwrap_or(reason::NOBODY);
-                    let error = error.unwrap_or_else(|| why.text(&facts.run).to_string());
+                    let error = error.unwrap_or_else(|| match self.lacks_ai() {
+                        Some(why) => why.text(&facts.run).to_string(),
+                        None => team_text::nobody(&facts.run, item, &route),
+                    });
                     return Ok(Some(Step::freeze(item, "failed", error)));
                 }
                 StartCheck::Wait => {}

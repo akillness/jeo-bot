@@ -533,19 +533,21 @@ pub fn keep_shown(
         return None;
     }
     let is_host = shown == ctx.host_name();
-    let keeps = |target: &str| {
+    let takes_turns = |target: &str| {
         if target == HOST_TARGET || is_host {
-            return is_host && target == HOST_TARGET && ctx.host_ok(coding);
+            let same = is_host && target == HOST_TARGET && ctx.host_ok(coding);
+            return same.then_some(false);
         }
-        ctx.pool(target).is_some_and(|pool| {
-            let shares = matches!(pool.lb, TeamRouting::LeastBusy | TeamRouting::RoundRobin);
-            (!shares || pool.workers.len() == 1)
-                && ctx.state(shown) == WorkerState::Ready
-                && ctx.usable_members(&pool, coding).contains(&shown)
-        })
+        let pool = ctx.pool(target)?;
+        let is_free = ctx.state(shown) == WorkerState::Ready
+            && ctx.usable_members(&pool, coding).contains(&shown);
+        let shares = matches!(pool.lb, TeamRouting::LeastBusy | TeamRouting::RoundRobin);
+        is_free.then_some(shares && pool.workers.len() > 1)
     };
+    // The bot comes from the first target that has it, whatever the targets after it say.
     let chain = ctx.chain(ctx.rule(unit));
-    chain.into_iter().any(keeps).then(|| RoutePick {
+    let kept = chain.into_iter().find_map(takes_turns) == Some(false);
+    kept.then(|| RoutePick {
         target: if is_host {
             RouteTarget::Host
         } else {
