@@ -438,6 +438,42 @@ fn a_confirmed_run_keeps_the_agent_and_the_folder_of_its_card() {
     exec.shutdown_and_join();
 }
 
+/// Nobody is signed in when the card is made, so it names the model alone. Another process than
+/// the one that made it runs the task.
+#[test]
+fn a_card_without_an_agent_binds_its_model() {
+    let f = Fixture::new(
+        CliAgentKind::Codex,
+        AgentRole::Coding,
+        AccessMode::Full,
+        &format!("echo \"$@\" >> \"$DIR/args\"\n{CODEX_ANSWER}"),
+    );
+    let mut bot = f.orch.show_bot("ops").unwrap();
+    (bot.agent, bot.provider, bot.model) = (None, None, None);
+    f.orch.home.save_bot(&bot).unwrap();
+    let (bin, away) = (f.dir.join("codex"), f.dir.join("away"));
+    fs::rename(&bin, &away).unwrap();
+    AgentLoginManager::invalidate_cache();
+    let mut opts = http_coding();
+    opts.ask.model = Some("gpt-5.4-mini".into());
+    let task = f
+        .orchestrator()
+        .submit_task_headless("ops", "edit the file", opts)
+        .unwrap();
+    let question = task.confirm_question.unwrap();
+    let open = "using the coding agent that is signed in when it starts with gpt-5.4-mini in";
+    assert!(question.contains(open), "{question}");
+
+    fs::rename(&away, &bin).unwrap();
+    AgentLoginManager::invalidate_cache();
+    let exec = f.executor();
+    exec.confirm_task(task.id, 0).unwrap();
+    f.wait_state(task.id, TaskState::Done);
+    let args = f.read("args");
+    assert!(args.contains("gpt-5.4-mini"), "{args}");
+    exec.shutdown_and_join();
+}
+
 /// What a card was made for is what runs, whatever becomes of the bot while the card waits.
 #[test]
 fn a_card_binds_the_role_and_the_rights_of_the_bot() {

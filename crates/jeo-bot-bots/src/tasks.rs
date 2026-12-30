@@ -1193,6 +1193,11 @@ fn reconstruct_ask_options_from_task(task: &TaskRecord) -> AskOptions {
             }
         }
     }
+    // A card that leaves the agent open may still name the model, and no mode says that.
+    if fallback.agent.is_none() && fallback.model.is_none() {
+        let card = task.execution_options.card.as_ref();
+        fallback.model = card.and_then(|card| card.model.clone());
+    }
     apply_confirm_choice(&mut fallback, task.confirm_choice_label.as_deref());
     fallback
 }
