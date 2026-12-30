@@ -65,7 +65,10 @@ impl<'a> ConfirmCard<'a> {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::Yellow))
-            .title(format!(" Needs Confirm — Task #{id} "));
+            .title(app.lang.pick(
+                format!(" Needs Confirm — Task #{id} "),
+                format!(" 확인 필요 — 작업 #{id} "),
+            ));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -102,12 +105,22 @@ impl<'a> ConfirmCard<'a> {
             let mut hint = String::new();
             if end > 0 {
                 let (total, last) = (self.text.len(), from + shown);
-                hint = format!("PgUp/PgDn: rows {}-{last} of {total} · ", from + 1);
+                let first = from + 1;
+                hint = app.lang.pick(
+                    format!("PgUp/PgDn: rows {first}-{last} of {total} · "),
+                    format!("PgUp/PgDn: 전체 {total}줄 중 {first}-{last}줄 · "),
+                );
             }
             hint += &if answers_fit {
-                format!("Up/Down + Enter or /confirm {id} <n>")
+                app.lang.pick(
+                    format!("Up/Down + Enter or /confirm {id} <n>"),
+                    format!("위/아래 + Enter 또는 /confirm {id} <n>"),
+                )
             } else {
-                "make the window larger to see the answers".to_string()
+                let en = "make the window larger to see the answers";
+                app.lang
+                    .pick(en, "창을 키우면 선택지가 보입니다")
+                    .to_string()
             };
             let gray = Style::default().fg(Color::DarkGray);
             lines.push(Line::from(Span::styled(hint, gray)));
@@ -118,7 +131,7 @@ impl<'a> ConfirmCard<'a> {
 
 /// `text` in rows of at most `width` columns. Its line breaks stay, and long lines are broken
 /// at a space where there is one.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
     let columns = |text: &str| Span::raw(text).width();
     let width = width.max(1);
     let mut buf = [0u8; 4];
@@ -249,6 +262,27 @@ mod tests {
         );
         assert!(!screen.contains("PgUp/PgDn"), "{screen}");
         assert!(screen.contains("Prompt for Fix the parser"), "{screen}");
+    }
+
+    #[test]
+    fn the_card_and_the_notices_about_a_task_follow_the_language() {
+        let mut app = waiting("Fix it.");
+        app.lang = crate::tui::state::TuiLang::Ko;
+        let task = app.tasks[0].clone();
+        app.apply_event(TaskActivityEvent::NeedsConfirm(task.clone()));
+        let notice = app.notice.clone().unwrap();
+        assert!(notice.contains("확인이 필요합니다"), "{notice}");
+        let screen = render_to_string(&app, 100, 30);
+        for text in ["확인 필요 — 작업 #7", "위/아래 + Enter 또는 /confirm 7 <n>"] {
+            assert!(screen.contains(text), "{text}:\n{screen}");
+        }
+        let small = render_to_string(&app, 80, 12);
+        assert!(!small.contains("3. Cancel"), "{small}");
+        app.handle_key(key(KeyCode::Enter));
+        let notice = app.notice.clone().unwrap();
+        assert!(notice.contains("선택지가 화면에 없습니다"), "{notice}");
+        app.apply_event(TaskActivityEvent::Completed(task));
+        assert_eq!(app.notice.as_deref(), Some("작업 #7 완료"));
     }
 
     #[test]

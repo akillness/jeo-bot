@@ -1,7 +1,7 @@
-use super::confirm_card::ConfirmCard;
+use super::confirm_card::{wrap, ConfirmCard};
 use super::state::{
-    matching_slash_commands, thinking_level_detail, ActiveModal, FocusPane, LoginMenuItem,
-    ProviderConfigField, ProviderConfigModal, TaskFilter, TuiApp, TuiLang, TuiView,
+    matching_slash_commands, thinking_level_detail, ActiveModal, BodySeen, FocusPane,
+    LoginMenuItem, ProviderConfigField, ProviderConfigModal, TaskFilter, TuiApp, TuiLang, TuiView,
 };
 use jeo_bot_policy::{redact_secrets, strip_ansi_bidi_and_controls};
 use jeo_bot_types::{
@@ -531,14 +531,7 @@ fn draw_main(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         idx += 1;
     }
 
-    draw_task_body(
-        frame,
-        sections[idx],
-        task,
-        app.team_answers.get(&task.id),
-        app.body_scroll,
-        app.spinner_char(),
-    );
+    draw_task_body(frame, sections[idx], task, app);
     idx += 1;
 
     if events_h > 0 {
@@ -567,19 +560,18 @@ fn draw_team_card(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, task: &TaskRe
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(confirm_h)])
         .split(inner);
-    let lines = card.lines().map(|line| {
+    let lines = card.lines().flat_map(|line| {
         let run = !line.starts_with(' ');
         let style = Style::default().add_modifier(if run {
             Modifier::BOLD
         } else {
             Modifier::empty()
         });
-        Line::from(Span::styled(sanitize_tui_text(line), style))
+        let rows = wrap(&sanitize_tui_text(line), usize::from(sections[0].width));
+        rows.into_iter()
+            .map(move |row| Line::from(Span::styled(row, style)))
     });
-    let body = Paragraph::new(lines.collect::<Vec<_>>())
-        .wrap(Wrap { trim: false })
-        .scroll((app.body_scroll, 0));
-    frame.render_widget(body, sections[0]);
+    draw_scrolled(frame, sections[0], app, lines.collect());
     if let Some(confirm) = confirm.filter(|_| confirm_h > 0) {
         confirm.draw(frame, sections[1], app);
     }
@@ -625,86 +617,86 @@ fn draw_answer_header(frame: &mut Frame<'_>, area: Rect, task: &TaskRecord) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn draw_task_body(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    task: &TaskRecord,
-    team_answer: Option<&String>,
-    body_scroll: u16,
-    spinner: char,
-) {
+/// What came of a task, and then what was asked: a prompt can be longer than the screen.
+fn draw_task_body(frame: &mut Frame<'_>, area: Rect, task: &TaskRecord, app: &TuiApp) {
+    let say = |en: &str, ko: &str| app.lang.pick(en, ko).to_string();
+    let label = |text: String, color| {
+        let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+        Line::from(Span::styled(text, style))
+    };
+    let plain = |text: String, color| Line::from(Span::styled(text, Style::default().fg(color)));
+    let rows_of = |text: &str| {
+        let rows = wrap(&sanitize_tui_text(text), usize::from(area.width));
+        rows.into_iter().map(Line::from)
+    };
+
     let mut lines = Vec::new();
-    // JeoBts wrote the prompt of a team step, and it can be longer than the screen.
-    if team_answer.is_none() {
-        lines.push(Line::from(Span::styled(
-            "Prompt:",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )));
-        for line in sanitize_tui_text(&task.prompt).lines() {
-            lines.push(Line::from(line.to_string()));
-        }
-        if task.prompt.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "(empty)",
-                Style::default().fg(Color::DarkGray),
-            )));
-        }
+    let team_answer = app.team_answers.get(&task.id);
+    if let Some(answer) = team_answer.or(task.result_text.as_ref()) {
+        lines.push(label(say("Response:", "답변:"), Color::Green));
+        lines.extend(rows_of(answer));
+    } else if let Some(error) = &task.error_text {
+        lines.push(label(say("Error:", "오류:"), Color::Red));
+        lines.extend(rows_of(error));
+    } else if task.state == TaskState::Running {
+        let stage = match task.stage.as_str() {
+            "" => "running",
+            stage => stage,
+        };
+        let line = format!("{} {} {stage}", app.spinner_char(), say("Stage:", "단계:"));
+        lines.push(plain(line, Color::Cyan));
+    } else if task.state == TaskState::Queued {
+        let line = say(
+            "Queued — waiting for worker...",
+            "대기 중 — 순서를 기다립니다...",
+        );
+        lines.push(plain(line, Color::DarkGray));
+    } else if task.state == TaskState::Cancelled {
+        lines.push(plain(
+            say("Task cancelled.", "취소된 작업입니다."),
+            Color::DarkGray,
+        ));
+    }
+    if !lines.is_empty() {
         lines.push(Line::from(""));
     }
 
-    if let Some(ref ws) = task.execution_options.workspace_override {
-        lines.push(Line::from(Span::styled(
-            format!("Workspace: {}", redact_workspace_display(ws)),
-            Style::default().fg(Color::DarkGray),
-        )));
+    if let Some(ws) = &task.execution_options.workspace_override {
+        let line = format!(
+            "{} {}",
+            say("Workspace:", "작업 폴더:"),
+            redact_workspace_display(ws)
+        );
+        lines.push(plain(line, Color::DarkGray));
     }
-
-    if let Some(resp) = team_answer.or(task.result_text.as_ref()) {
-        lines.push(Line::from(Span::styled(
-            "Response:",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        )));
-        for line in sanitize_tui_text(resp).lines() {
-            lines.push(Line::from(line.to_string()));
-        }
-    } else if let Some(err) = &task.error_text {
-        lines.push(Line::from(Span::styled(
-            "Error:",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        )));
-        for line in sanitize_tui_text(err).lines() {
-            lines.push(Line::from(line.to_string()));
-        }
-    } else if task.state == TaskState::Running {
-        let stage = if task.stage.is_empty() {
-            "running"
-        } else {
-            &task.stage
-        };
-        lines.push(Line::from(Span::styled(
-            format!("{spinner} Stage: {stage}"),
-            Style::default().fg(Color::Cyan),
-        )));
-    } else if task.state == TaskState::Queued {
-        lines.push(Line::from(Span::styled(
-            "Queued — waiting for worker...",
-            Style::default().fg(Color::DarkGray),
-        )));
-    } else if task.state == TaskState::Cancelled {
-        lines.push(Line::from(Span::styled(
-            "Task cancelled.",
-            Style::default().fg(Color::DarkGray),
-        )));
+    let prompt = if task.execution_options.delegation.is_some() {
+        say(
+            "Prompt (JeoBts wrote it for this step):",
+            "프롬프트 (이 단계를 위해 JeoBts가 작성):",
+        )
+    } else {
+        say("Prompt:", "프롬프트:")
+    };
+    lines.push(label(prompt, Color::Cyan));
+    if task.prompt.is_empty() {
+        lines.push(plain(say("(empty)", "(비어 있음)"), Color::DarkGray));
+    } else {
+        lines.extend(rows_of(&task.prompt));
     }
+    draw_scrolled(frame, area, app, lines);
+}
 
-    let body = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .scroll((body_scroll, 0));
-    frame.render_widget(body, area);
+/// The text of the main pane from the row the owner has scrolled to. It stops at the last row.
+fn draw_scrolled(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, lines: Vec<Line<'_>>) {
+    let page = usize::from(area.height);
+    let end = u16::try_from(lines.len().saturating_sub(page)).unwrap_or(u16::MAX);
+    app.body_seen.set(BodySeen {
+        end,
+        page: area.height,
+    });
+    let from = usize::from(app.body_scroll.min(end));
+    let shown: Vec<Line<'_>> = lines.into_iter().skip(from).take(page).collect();
+    frame.render_widget(Paragraph::new(shown), area);
 }
 
 fn draw_event_log(frame: &mut Frame<'_>, area: Rect, events: &[TaskEventRecord]) {

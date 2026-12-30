@@ -36,7 +36,7 @@ fn short(text: &str) -> String {
 }
 
 /// Why an open run, or a part of it, does not move although nobody has to answer anything.
-fn troubles(run: &DelegationRun) -> Vec<String> {
+fn troubles(run: &DelegationRun, ko: bool) -> Vec<String> {
     if run.state.is_terminal() {
         return Vec::new();
     }
@@ -44,7 +44,11 @@ fn troubles(run: &DelegationRun) -> Vec<String> {
     let part = |item: &DelegationItem| {
         let error = item.error.as_deref().filter(|_| item.state == "waiting")?;
         let (ordinal, title) = (item.ordinal, short(&item.title));
-        Some(format!("Part {ordinal} \"{title}\": {}", one_line(error)))
+        let error = one_line(error);
+        Some(match ko {
+            true => format!("{ordinal}번 \"{title}\": {error}"),
+            false => format!("Part {ordinal} \"{title}\": {error}"),
+        })
     };
     let whole = run.error.as_deref().map(one_line);
     let parts = run.items.iter().filter_map(part);
@@ -192,7 +196,11 @@ impl TuiChat {
         match outcome.map_err(|e| e.to_string())? {
             ChatOutcome::Task { task, notice } => {
                 self.said(task.id);
-                let queued = format!("Queued #{} {}", task.id, task.title);
+                let (id, title) = (task.id, &task.title);
+                let queued = app.lang.pick(
+                    format!("Queued #{id} {title}"),
+                    format!("대기열에 넣었습니다: #{id} {title}"),
+                );
                 app.notice = Some(notice.unwrap_or(queued));
             }
             ChatOutcome::Run(run) => {
@@ -240,7 +248,7 @@ impl TuiRuns {
             let ko = app.lang == TuiLang::Ko;
             let mut ask = questions(&run, ko, "/team approve", "/team");
             let must_answer = !ask.is_empty();
-            ask.extend(troubles(&run));
+            ask.extend(troubles(&run, ko));
             let ask = ask.join(" ");
             if !ask.is_empty() && self.said.get(id) != Some(&ask) {
                 // The line is short; a whole question is on the card.
@@ -270,6 +278,10 @@ fn finished(run: &DelegationRun, app: &mut TuiApp) -> String {
         let over = run.state == DelegationState::Cancelled;
         return match ko {
             _ if over && error == BY_OWNER => cancelled(id, ko),
+            // The engine adds to the reason that a bot was changing files.
+            true if over && error.starts_with(BY_OWNER) => {
+                cancelled(id, ko) + ". 코딩 작업이 진행 중이었으므로 파일이 바뀌었을 수 있습니다"
+            }
             true if over => format!("팀 작업이 취소되었습니다({id}): {error}"),
             true => format!("팀이 일을 끝내지 못했습니다({id}): {error}"),
             false => format!("Team run {id} {}: {error}", run.state),
@@ -436,7 +448,7 @@ impl PlainTeam {
             if run.state.is_terminal() {
                 break run;
             }
-            let stuck = || needs_owner(orch, &run) || !troubles(&run).is_empty();
+            let stuck = || needs_owner(orch, &run) || !troubles(&run, false).is_empty();
             if moved_at.elapsed() >= QUIET && stuck() {
                 break run;
             }
@@ -638,7 +650,7 @@ fn open_points(orch: &BotOrchestrator, run: &DelegationRun, no: Option<usize>) -
     }
     let team = no.map_or("/team".to_string(), |no| format!("/team {no}"));
     points.extend(questions(run, false, &format!("{team} approve"), &team));
-    points.extend(troubles(run));
+    points.extend(troubles(run, false));
     points
 }
 
@@ -922,10 +934,26 @@ pub(super) mod tests {
         let ask = questions(&run, true, "", "/team");
         assert!(ask[0].starts_with("2번 \"Fix the bug\":"), "{ask:?}");
         assert!(ask[0].ends_with("답하려면: /team 2 retry|stop"));
+        run.items[0].state = "waiting".into();
+        run.items[0].error = Some("disk full".into());
+        assert_eq!(troubles(&run, false), ["Part 2 \"Fix the bug\": disk full"]);
+        assert_eq!(troubles(&run, true), ["2번 \"Fix the bug\": disk full"]);
         run.state = DelegationState::AwaitingApproval;
         assert_eq!(
             questions(&run, false, "/team approve", ""),
             ["The plan is ready. To start it: /team approve"]
+        );
+
+        // The engine has added to the owner's own reason.
+        run.state = DelegationState::Cancelled;
+        run.error = Some(format!("{BY_OWNER}; files may have changed"));
+        let level = ThinkingLevel::Auto;
+        let mut app = TuiApp::new("jeo", true, ExecutionMode::Auto, level, "default");
+        app.lang = TuiLang::Ko;
+        let said = finished(&run, &mut app);
+        assert!(
+            said.contains("파일이 바뀌었을 수 있습니다") && !said.contains(BY_OWNER),
+            "{said}"
         );
     }
 
@@ -1037,8 +1065,11 @@ pub(super) mod tests {
 
         // A new conversation knows nothing of it.
         chat.restart(None);
+        app.lang = TuiLang::Ko;
         say(&mut chat, &mut app, "hello");
         let fresh = newest();
+        let queued = format!("대기열에 넣었습니다: #{} hello", fresh.id);
+        assert_eq!(app.notice.as_deref(), Some(queued.as_str()));
         assert_eq!(fresh.parent_task_id, None);
         assert_eq!(fresh.execution_options.after_run, None);
         exec.shutdown_and_join();

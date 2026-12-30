@@ -152,7 +152,7 @@ fn card(orch: &BotOrchestrator, open: &[DelegationRun], ko: bool) -> String {
         };
         let asks = questions(run, ko, &format!("{team} approve"), &team);
         out.extend(asks.iter().map(|q| format!("  {q}")));
-        out.extend(troubles(run).iter().map(|t| format!("  {t}")));
+        out.extend(troubles(run, ko).iter().map(|t| format!("  {t}")));
         for task in parked_tasks(orch, run) {
             let question = task.confirm_question.as_deref().unwrap_or_default();
             out.push(format!("  #{}: {}", task.id, sanitize_tui_text(question)));
@@ -348,11 +348,16 @@ mod tests {
                 assert!(!seen.contains("You are planning"), "{seen}");
             }
         }
-        // PageDown scrolls it while the cursor is in the input line.
-        app.handle_key(KeyCode::PageDown.into());
-        assert!(!screen(&app, 80, 24).contains("1. Rename the photos"));
+        // PageDown scrolls it while the cursor is in the input line, and stops at its end.
+        assert!(!screen(&app, 80, 12).contains("1. Rename the photos"));
+        for _ in 0..20 {
+            app.handle_key(KeyCode::PageDown.into());
+            screen(&app, 80, 12);
+        }
+        assert!(screen(&app, 80, 12).contains("1. Rename the photos"));
 
         // Another task takes the pane back.
+        app.lang = TuiLang::En;
         let other = home.1.submit_task_headless("jeo", "hi", Default::default());
         app.replace_tasks(vec![other.unwrap(), task]);
         app.focus = FocusPane::Sidebar;

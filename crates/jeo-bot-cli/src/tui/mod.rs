@@ -159,9 +159,7 @@ pub fn sync_external_db_events(
     app.replace_tasks(tasks);
     app.ingest_external_events(events);
     if let Some(id) = new_confirm_id {
-        app.notice = Some(format!(
-            "Task #{id} needs confirmation — /confirm {id} <n> or Up/Down + Enter"
-        ));
+        app.notice = Some(app.confirm_notice(id));
     }
     *last_seen_event_id = if event_count < MAX_BATCH {
         latest.max(max_ev_id)
@@ -238,8 +236,8 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use jeo_bot_types::{
-        ExecutionMode, RouterProfile, TaskEventRecord, TaskExecutionOptions, TaskRecord, TaskState,
-        ThinkingLevel,
+        DelegationProvenance, DelegationTaskKind, ExecutionMode, RouterProfile, TaskEventRecord,
+        TaskExecutionOptions, TaskRecord, TaskState, ThinkingLevel,
     };
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -647,6 +645,58 @@ mod tests {
             "{rendered}"
         );
         assert!(!rendered.contains("only the summary"), "{rendered}");
+    }
+
+    #[test]
+    fn the_answer_comes_before_a_long_prompt_and_scrolling_stops_with_the_text() {
+        let level = ThinkingLevel::Auto;
+        let mut app = TuiApp::new("jeo", true, ExecutionMode::Auto, level, "global");
+        let mut t = sample_task(31, "Summary: compare two laptops", TaskState::Done);
+        let rules: Vec<String> = (1..=60).map(|n| format!("Instruction {n:02}.")).collect();
+        t.prompt = rules.join("\n");
+        t.result_text = Some("Take the light one.".to_string());
+        t.execution_options.delegation = Some(DelegationProvenance {
+            run_id: "run-1".to_string(),
+            kind: DelegationTaskKind::Synthesis,
+            item_ordinal: None,
+        });
+        app.replace_tasks(vec![t]);
+        let screen = |app: &TuiApp| render_to_string(app, 80, 24);
+        let first = screen(&app);
+        let at = |text: &str| {
+            first
+                .find(text)
+                .unwrap_or_else(|| panic!("{text}:\n{first}"))
+        };
+        assert!(at("Response:") < at("Take the light one."));
+        assert!(at("Take the light one.") < at("Prompt (JeoBts wrote it"));
+
+        // No row is left out on the way down, and the last one stays on the screen.
+        let mut seen = first.clone();
+        for _ in 0..60 {
+            app.handle_key(key(KeyCode::PageDown));
+            seen += &screen(&app);
+        }
+        for rule in &rules {
+            assert!(seen.contains(rule), "{rule}");
+        }
+        app.focus = state::FocusPane::Main;
+        for _ in 0..100 {
+            app.handle_key(key(KeyCode::Down));
+        }
+        let last = screen(&app);
+        for rule in &rules[55..] {
+            assert!(last.contains(rule), "{rule}:\n{last}");
+        }
+        app.handle_key(key(KeyCode::Up));
+        assert!(!screen(&app).contains("Instruction 60."));
+
+        app.body_scroll = 0;
+        app.lang = state::TuiLang::Ko;
+        let korean = screen(&app);
+        for text in ["답변:", "JeoBts가 작성"] {
+            assert!(korean.contains(text), "{korean}");
+        }
     }
 
     #[test]

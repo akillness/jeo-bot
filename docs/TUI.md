@@ -51,8 +51,8 @@ When [the bot team](./TEAM.md) is on, a normal message to the host bot can start
 **In the terminal UI**
 
 - The notice line says "The team works on it", with the number of the run. The parts appear as tasks in the sidebar.
-- A part that changes files waits for you like any other task: choose it and press `1`, `2` or `3`.
-- At the end the notice says `The team is done: #<task> has the answer`. Choose that task to read the whole answer.
+- A part that changes files waits for you like any other task. The notice line names the command, for example `/confirm 7 1`.
+- At the end the notice says `The team is done: #<task> has the answer`. Choose that task to read the whole answer. In every task the answer comes first and the prompt follows. `PageUp` and `PageDown` scroll the text, also while you write.
 - `/team` shows every open run in the main pane: what waits for you, what to type and the parts. This includes runs that you started on the web page or with `jbs team run`. Scroll with `PageUp` and `PageDown`, and choose another task to leave it.
 - `/team approve` starts a plan, `/team <part> done|retry|stop` answers a question about a part, and `/team cancel` stops the run. If several runs are open, put the run first: `/team <run> cancel`.
 
