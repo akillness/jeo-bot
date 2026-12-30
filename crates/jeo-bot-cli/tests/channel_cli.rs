@@ -30,7 +30,10 @@ impl Jbs {
             .env_clear()
             .env("HOME", self.0.join("user"))
             .env("JEO_BOT_HOME", self.0.join("home"))
-            .env("PATH", "/usr/bin:/bin")
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.0.join("bin").display()),
+            )
             .current_dir(self.0.join("project"))
             .args(args.split(' '))
             .output()
@@ -38,6 +41,60 @@ impl Jbs {
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         (out.status.success(), stderr)
     }
+}
+
+/// A `claude` that is signed in and writes down that it was started.
+#[cfg(unix)]
+fn sign_in_claude(jbs: &Jbs) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let log = jbs.0.join("claude.log");
+    let bin = jbs.0.join("bin/claude");
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    let script = format!(
+        "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$1\" in auth) echo '{{\"loggedIn\":true}}';; *) echo '2.0.0';; esac\n",
+        log.display()
+    );
+    fs::write(&bin, script).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    log
+}
+
+#[cfg(unix)]
+#[test]
+fn a_webhook_that_needs_a_fixed_ai_is_not_called_a_missing_ai() {
+    let jbs = Jbs::new();
+    let log = sign_in_claude(&jbs);
+    assert!(jbs.run("create jeo").0);
+    let add = "channel add hook --kind slack --bot jeo --token-env NO_SUCH_TOKEN --signing-secret-env NO_SUCH_SECRET --channel-id C777777";
+    let (ok, stderr) = jbs.run(add);
+    assert!(ok, "{stderr}");
+    assert!(stderr.contains("webhook"), "{stderr}");
+    assert!(stderr.contains("jbs edit jeo --agent claude"), "{stderr}");
+    assert!(!stderr.contains("no AI is connected"), "{stderr}");
+    // `listen` polls, and polling finds the signed-in agent by itself.
+    let (_, stderr) = jbs.run("channel listen hook --once");
+    assert!(stderr.contains("NO_SUCH_TOKEN"), "{stderr}");
+    assert!(!stderr.contains("warning"), "{stderr}");
+
+    // A bot that serves no channel is not looked at, and no agent is started for it.
+    assert!(jbs.run("create nubi").0);
+    fs::write(&log, "").unwrap();
+    assert!(jbs.run("edit nubi --name Nubi").0);
+    assert_eq!(fs::read_to_string(&log).unwrap(), "");
+
+    let fixed = jbs.run("edit jeo --agent claude");
+    assert!(fixed.0 && !fixed.1.contains("warning"), "{fixed:?}");
+}
+
+#[test]
+fn a_channel_that_only_sends_gives_no_warning() {
+    let jbs = Jbs::new();
+    assert!(jbs.run("create ops --provider codex-cli").0);
+    let add = "channel add brief --kind slack --bot ops --webhook-env NO_SUCH_WEBHOOK";
+    let added = jbs.run(add);
+    assert!(added.0 && !added.1.contains("warning"), "{added:?}");
+    let edited = jbs.run("edit ops --name Ops");
+    assert!(edited.0 && !edited.1.contains("warning"), "{edited:?}");
 }
 
 #[test]

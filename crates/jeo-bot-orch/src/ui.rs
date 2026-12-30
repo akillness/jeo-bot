@@ -31,11 +31,12 @@ use jeo_bot_bots::{
 };
 use jeo_bot_policy::env_filter::{is_invisible_or_bidi_char, REDACTED_LINE_MARKER};
 use jeo_bot_policy::{
-    can_dispatch_in_session, constant_time_eq, is_valid_channel_poll_interval, redact_secrets,
-    redact_secrets_and_pii, validate_agent_model_id, validate_bot_slug, validate_channel_id,
-    validate_channel_name, validate_cli_agent_name, validate_coding_workspace_path,
-    validate_env_var_name, validate_orca_account_selector, CHANNEL_POLL_MAX_INTERVAL_SECS,
-    CHANNEL_POLL_MIN_INTERVAL_SECS, MAX_CHANNEL_LISTENERS,
+    can_dispatch_in_session, constant_time_eq, extract_room_mentions,
+    is_valid_channel_poll_interval, redact_secrets, redact_secrets_and_pii,
+    validate_agent_model_id, validate_bot_slug, validate_channel_id, validate_channel_name,
+    validate_cli_agent_name, validate_coding_workspace_path, validate_env_var_name,
+    validate_orca_account_selector, CHANNEL_POLL_MAX_INTERVAL_SECS, CHANNEL_POLL_MIN_INTERVAL_SECS,
+    MAX_CHANNEL_LISTENERS,
 };
 use jeo_bot_store::{now_iso, random_hex, BotHome, StateDb, StoreError, SCHEMA_VERSION};
 use jeo_bot_types::{
@@ -7673,13 +7674,14 @@ fn build_rooms_list_json(home: &BotHome) -> Vec<Value> {
     build_rooms_list_json_with_db(&db)
 }
 
-/// Why the bot of a channel cannot answer strangers, or `null`. The page shows it, blocks nothing.
-fn channel_problem_json(
+/// The bots of a channel that cannot answer strangers, with the reasons. The page shows them,
+/// blocks nothing.
+fn channel_problems_json(
     home: &BotHome,
     ui_state: &UiServerState,
     ch: &crate::ChannelConfig,
 ) -> Value {
-    json!(make_orch(home, ui_state).channel_problem(ch))
+    json!(make_orch(home, ui_state).channel_problems(ch))
 }
 
 fn build_channels_list_json_with_db(
@@ -7687,6 +7689,7 @@ fn build_channels_list_json_with_db(
     db: &StateDb,
     ui_state: &UiServerState,
 ) -> Vec<Value> {
+    let orch = make_orch(home, ui_state);
     let listeners = ui_state.all_listener_snapshots();
     let channels = db.list_channels(None).unwrap_or_default();
     let cursors = db.list_channel_cursors().unwrap_or_default();
@@ -7719,9 +7722,8 @@ fn build_channels_list_json_with_db(
                 .map(|ev| json!(ev))
                 .collect();
             let listener = listeners.get(&ch.name).cloned();
-            let problem = channel_problem_json(home, ui_state, &ch);
             json!({
-                "problem": problem,
+                "problems": orch.channel_problems(&ch),
                 "channel": ch,
                 "env_status": env_status,
                 "cursor": cursor,
@@ -9250,6 +9252,7 @@ fn handle_ui_sessions_dispatch(
                     Some(server_token),
                 );
             }
+            let called = called_in_room(home, &room_id, &sender, &prompt);
             let bg_orch = make_orch(home, ui_state);
             let room_bg = room_id.clone();
             let orch_ver = Arc::clone(&ui_state.orch_state_version);
@@ -9303,6 +9306,7 @@ fn handle_ui_sessions_dispatch(
                     "session": sess_json,
                     "room_id": room_id,
                     "queued": true,
+                    "called": called,
                 }),
                 &[],
                 Some(server_token),
@@ -9815,7 +9819,7 @@ fn handle_ui_channels_create(
                 201,
                 "Created",
                 &json!({
-                    "problem": channel_problem_json(home, ui_state, &summary.channel),
+                    "problems": channel_problems_json(home, ui_state, &summary.channel),
                     "channel": summary,
                 }),
                 &[],
@@ -10047,7 +10051,7 @@ fn handle_ui_channels_update(
                 200,
                 "OK",
                 &json!({
-                    "problem": channel_problem_json(home, ui_state, &ch),
+                    "problems": channel_problems_json(home, ui_state, &ch),
                     "channel": {
                         "channel": ch,
                         "env_status": env_status,
@@ -10356,13 +10360,18 @@ fn handle_ui_channels_listen_start(
                 host_loops::remember_listener(home, name, Some(interval_secs));
             }
             let channel = home.open_db().and_then(|db| db.get_channel(name));
-            let problem =
-                channel.map_or(Value::Null, |ch| channel_problem_json(home, ui_state, &ch));
+            // A dry run asks no AI.
+            let problems = channel
+                .ok()
+                .filter(|_| !effective_dry_run)
+                .map_or_else(Vec::new, |ch| {
+                    make_orch(home, ui_state).channel_polling_problems(&ch)
+                });
             write_ui_json_scrub(
                 stream,
                 200,
                 "OK",
-                &json!({ "ok": true, "problem": problem, "listener": snap }),
+                &json!({ "ok": true, "problems": problems, "listener": snap }),
                 &[],
                 Some(server_token),
             )
@@ -10862,6 +10871,15 @@ fn handle_ui_rooms_get(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The bots that a room message calls. Without one nobody answers, and the page says so.
+fn called_in_room(home: &BotHome, room_id: &str, sender: &str, text: &str) -> Vec<String> {
+    let room = home.open_db().and_then(|db| db.get_room(room_id));
+    room.map_or_else(
+        |_| Vec::new(),
+        |r| extract_room_mentions(text, &r.members, Some(sender)),
+    )
+}
+
 fn handle_ui_rooms_post(
     home: &BotHome,
     stream: &TcpStream,
@@ -10953,6 +10971,7 @@ fn handle_ui_rooms_post(
             Some(server_token),
         );
     }
+    let called = called_in_room(home, room_id, &sender, &text);
     let bg_orch = make_orch(home, ui_state);
     let room_bg = room_id.to_string();
     let orch_ver = Arc::clone(&ui_state.orch_state_version);
@@ -11007,7 +11026,7 @@ fn handle_ui_rooms_post(
         stream,
         202,
         "Accepted",
-        &json!({ "ok": true, "room_id": room_id, "queued": true }),
+        &json!({ "ok": true, "room_id": room_id, "queued": true, "called": called }),
         &[],
         Some(server_token),
     )

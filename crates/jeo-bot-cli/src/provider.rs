@@ -422,7 +422,7 @@ pub fn handle_provider_io<R: BufRead, W: Write>(
                 );
             }
             if let Some(bot) = &res.bot_slug {
-                crate::warn_about_channels_of(orch, bot);
+                crate::warn(orch.channel_warnings_for_bot(bot));
             }
             Ok(())
         }

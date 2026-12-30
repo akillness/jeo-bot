@@ -215,6 +215,12 @@ class FakeNode {
   setAttribute(name, value) { this.attributes[name] = String(value); }
   getAttribute(name) { return this.attributes[name] ?? null; }
   removeAttribute(name) { delete this.attributes[name]; }
+  insertBefore(node, next) {
+    node.parentNode = this;
+    this.children.splice(next ? this.children.indexOf(next) : this.children.length, 0, node);
+    return node;
+  }
+  get nextSibling() { return this.parentNode?.children[this.parentNode.children.indexOf(this) + 1]; }
   addEventListener(type, run) { this.listeners[type] = run; }
   contains(node) { return this === node || this.children.some((c) => c.contains(node)); }
   focus() { FakeNode.focused = this; }
@@ -255,8 +261,8 @@ test("in a channel session, posting and asking the bot are two different buttons
   const calls = [];
   const note = (name) => (...args) => { calls.push([name, ...args]); return true; };
   const dom = { promptInput: new FakeNode("textarea"), roleChatBtn: { click: note("chat role") } };
-  const state = { bots: [], sessionDrafts: {}, thinkingLevels: [], composerRole: "coding", lang: "en" };
-  const { page, texts } = pageParts([...BASICS, "buildSessionCard", "askInSession"], {
+  const state = { bots: [], rooms: [{ id: "r1", members: ["nubi", "tok"] }], sessionDrafts: {}, thinkingLevels: [], composerRole: "coding", lang: "en" };
+  const { page, texts } = pageParts([...BASICS, "buildSessionCard", "askInSession", "getRoomById", "roomCallExample", "atBot"], {
     state, dom, DEFAULT_THINKING: [],
     dispatchSession: note("dispatch"), openSessionInChat: note("open"), showToast: note("toast")
   });
@@ -277,11 +283,65 @@ test("in a channel session, posting and asking the bot are two different buttons
   await post.click();
   assert.deepEqual(calls.splice(0), [["dispatch", 7, "Release at 5", "send"]]);
   card.action("session-poll:7").click();
-  assert.deepEqual(calls, [["dispatch", 7, "", "poll_once"]]);
+  assert.deepEqual(calls.splice(0), [["dispatch", 7, "", "poll_once"]]);
+
+  // Enter must not publish what was meant for the bot.
+  const enter = (node, more) => node.listeners.keydown({ key: "Enter", preventDefault() {}, ...more });
+  field.value = "what is our revenue?";
+  enter(field, { isComposing: true });
+  assert.deepEqual(calls, [], "a Korean syllable is still being typed");
+  enter(field);
+  assert.deepEqual(calls.splice(0), [["open", 7], ["chat role"]], "Enter asks the bot and posts nothing");
+  assert.equal(dom.promptInput.value, "what is our revenue?");
+  field.value = " ";
+  enter(field);
+  assert.deepEqual(calls.splice(0), [["toast", texts.toastEmptyPrompt, "warn"]]);
+
+  // Touch screens show no tooltips, so each button is explained in the card.
+  for (const [button, hint] of [["ask", "sessionAskHint"], ["dispatch", "sessionPostHint"], ["poll", "sessionPollOnceHint"]]) {
+    const id = card.action(`session-${button}:7`).getAttribute("aria-describedby");
+    const line = card.all((n) => n.id === id)[0];
+    assert.ok(line.textContent.endsWith(texts[hint]), hint);
+  }
 
   const own = page.buildSessionCard({ id: 8, kind: "direct", title: "mine", bot_slug: "jeo" });
   assert.equal(own.action("session-dispatch:8").textContent, texts.sessionDispatchBtn);
   assert.equal(own.action("session-ask:8"), undefined, "a normal session has one way to write");
+  const talk = own.all((n) => n.placeholder === texts.sessionWrite_direct)[0];
+  talk.value = "hello";
+  enter(talk);
+  assert.deepEqual(calls, [["dispatch", 8, "hello", "send"]], "there Enter still sends");
+
+  // Only the short name calls a bot, so the field shows one.
+  const room = page.buildSessionCard({ id: 9, kind: "room", title: "war room", room_id: "r1" });
+  assert.ok(room.all((n) => /@nubi/.test(n.placeholder))[0]);
+});
+
+test("the toast after a session action says what really happened", async () => {
+  const toasts = [];
+  let answer = {};
+  const { page, texts } = pageParts([...BASICS, "dispatchSession", "toastRoomPosted", "getRoomById", "roomCallExample", "atBot"], {
+    state: { executor: {}, rooms: [{ id: "r1", members: ["nubi"] }] },
+    apiFetch: async () => ({ ok: true, status: 202, data: answer }),
+    showToast: (text, kind) => toasts.push([text, kind])
+  });
+  const after = async (data, action) => {
+    answer = data;
+    await page.dispatchSession(7, "", action);
+    return toasts.splice(0)[0];
+  };
+  // The first poll only marks the position: the 25 old messages get no answer.
+  const first = { first_poll: true, messages_seen: 25, messages_processed: 0, messages_skipped: 25, replies_sent: 0 };
+  assert.deepEqual(await after({ report: first }, "poll_once"), [texts.sessionToastFirstPoll, "success"]);
+  // One long answer is posted in three pieces and is still one answer.
+  const later = { messages_seen: 4, messages_processed: 1, messages_skipped: 3, replies_sent: 3 };
+  assert.match((await after({ report: later }, "poll_once"))[0], /handled: 1, skipped: 3/);
+  assert.equal((await after({ report: { ...first, dry_run: true } }, "poll_once"))[0], texts.channelToastDry);
+
+  assert.deepEqual(await after({ room_id: "r1", called: ["nubi"] }, "send"), [texts.roomToastPosted, "success"]);
+  const [text, kind] = await after({ room_id: "r1", called: [] }, "send");
+  assert.equal(kind, "warn");
+  assert.match(text, /nobody answers.*@nubi/);
 });
 
 test("session cards keep the order of the list when one is added", () => {
@@ -315,16 +375,19 @@ test("session cards keep the order of the list when one is added", () => {
 });
 
 test("a member that may change files but cannot leads to the missing setting", () => {
-  const { page } = pageParts(["missingForCode"], {});
-  assert.equal(page.missingForCode(true, true), "both");
-  assert.equal(page.missingForCode(true, false), "access");
-  assert.equal(page.missingForCode(false, true), "folder");
-  assert.equal(page.missingForCode(false, false), "");
+  const { page } = pageParts(["safeStr", "missingForCode"], {});
+  assert.equal(page.missingForCode(true, "none"), "both");
+  assert.equal(page.missingForCode(true, undefined), "access");
+  assert.equal(page.missingForCode(true, "gone"), "access", "the folder comes after the access");
+  assert.equal(page.missingForCode(false, "none"), "folder");
+  assert.equal(page.missingForCode(false, "gone"), "gone");
+  assert.equal(page.missingForCode(false, undefined), "");
+  assert.equal(page.missingForCode(false, null), "");
 
   const opened = [];
-  const world = (access, noFolder) => ({
-    state: { lang: "en" },
-    teamUi: { page: { workers: [], templates: [], no_coding_folder: noFolder ? ["dalkak"] : [] } },
+  const world = (access, gap, isOwner = true) => ({
+    state: { lang: "en", isOwner },
+    teamUi: { page: { workers: [], templates: [], no_coding_folder: gap ? { dalkak: gap } : {} } },
     openBotEditor: (...args) => opened.push(args),
     editMember: (_slug, edit) => edit(worker),
     findBot: () => ({ access_mode: access }),
@@ -337,49 +400,130 @@ test("a member that may change files but cannot leads to the missing setting", (
     TEAM_MAX: {}
   });
   const worker = { slug: "dalkak", skills: [], enabled: true, allow_coding: false, title: "", use_when: "", avoid_when: "" };
-  for (const [access, noFolder, field] of [
-    ["readonly", true, "access_mode"],
-    ["readonly", false, "access_mode"],
-    ["workspace", true, "coding_workspace"],
-    ["workspace", false, null]
+  const member = (...args) => pageParts([...BASICS, "missingForCode", "buildMember"], world(...args));
+  for (const [access, gap, field] of [
+    ["readonly", "none", "access_mode"],
+    ["readonly", null, "access_mode"],
+    ["workspace", "none", "coding_workspace"],
+    ["workspace", "gone", "coding_workspace"],
+    ["workspace", null, null]
   ]) {
     worker.allow_coding = false;
-    const card = pageParts([...BASICS, "missingForCode", "buildMember"], world(access, noFolder)).page.buildMember(worker);
-    card.action("member:dalkak:code").change(true);
+    member(access, gap).page.buildMember(worker).action("member:dalkak:code").change(true);
     assert.equal(worker.allow_coding, true);
     assert.deepEqual(opened.splice(0), field ? [["dalkak", field, true]] : []);
   }
+
+  // A paired device may not change a bot: it is told so at the switch, and no editor opens.
+  worker.allow_coding = true;
+  const { page: phone, texts } = member("readonly", "none", false);
+  const card = phone.buildMember(worker);
+  card.action("member:dalkak:code").change(true);
+  assert.deepEqual(opened, []);
+  assert.equal(card.action("member:dalkak:access"), undefined);
+  assert.ok(card.textContent.includes(texts.teamSetUpThere));
+  assert.ok(member("readonly", "none").page.buildMember(worker).action("member:dalkak:access"));
+});
+
+test("the editor names a stored project folder that is gone", () => {
+  const editor = (folders, coding) => {
+    const saved = { workspace: "~/notes", coding_workspace: coding, access_mode: "worktree-write" };
+    const body = new FakeNode("div");
+    const { page, texts } = pageParts([...BASICS, "buildFolderFields", "makeField", "describeControl", "markField"], {
+      botEditor: { slug: "dalkak", saved, draft: { ...saved }, detail: { folders }, refused: null },
+      makeText: (action, value) => {
+        const input = new FakeNode("input");
+        Object.assign(input, { name: action, value, classList: { add() {} } });
+        input.setAttribute("data-action", action);
+        return input;
+      }
+    });
+    page.buildFolderFields(body);
+    return { body, texts, field: body.action("bot-edit:coding_workspace") };
+  };
+  const fine = { workspace: null, coding_workspace: null };
+  const gone = editor({ gap: "gone", problems: { ...fine, coding_workspace: "missing" } }, "~/projects/app");
+  assert.equal(gone.field.getAttribute("aria-invalid"), "true");
+  assert.ok(gone.body.textContent.includes(gone.texts.botEditFolder_gone));
+  const file = editor({ gap: "gone", problems: { ...fine, coding_workspace: "not_a_folder" } }, "~/projects/app");
+  assert.ok(file.body.textContent.includes(file.texts.botEditFolder_not_a_folder));
+
+  const starter = editor({ gap: "none", problems: fine }, "");
+  assert.equal(starter.field.getAttribute("aria-invalid"), null, "nothing is wrong, it is only empty");
+  assert.ok(starter.body.textContent.includes(starter.texts.botEditCodeFolderNeeded));
 });
 
 test("a channel that will not answer says why and leads to the setting", () => {
   const opened = [];
-  const { page, texts } = pageParts([...BASICS, "buildChannelCard", "channelProblemText"], {
-    state: { channelPollDrafts: {}, channelDrafts: {}, expandedChannelAudit: new Set(), lang: "en" },
-    botName: (slug) => slug,
+  const state = { channelPollDrafts: {}, channelDrafts: {}, expandedChannelAudit: new Set(), lang: "en", isOwner: true };
+  const { page, texts } = pageParts([...BASICS, "buildChannelCard", "channelProblemText", "isFixedInBot"], {
+    state, botName: (slug) => slug,
     openBotEditor: (...args) => opened.push(args), openAiSetup: () => opened.push(["ai"])
   });
-  const channel = (problem) => ({ name: "news", kind: "slack", bot_slug: "jeo", problem });
-  const pinned = page.buildChannelCard(channel({ code: "agent_not_allowed", bot: "jeo", agents: ["codex"] }));
+  const problem = (code, agents = [], ready = [], bot = "jeo") => ({ code, bot, agents, ready });
+  const card = (...problems) => page.buildChannelCard({ name: "news", kind: "slack", bot_slug: "jeo", problems });
+  const fix = (node) => {
+    node.action("channel-fix:news").click();
+    return opened.splice(0)[0];
+  };
+  const pinned = card(problem("agent_not_allowed", ["codex"]));
   assert.match(pinned.textContent, /codex/);
-  pinned.action("channel-fix:news").click();
-  const none = page.buildChannelCard(channel({ code: "no_provider", bot: "jeo", agents: ["codex"] }));
+  assert.deepEqual(fix(pinned), ["jeo", "mode"]);
+  const none = card(problem("no_provider"));
   assert.equal(none.action("channel-fix:news").textContent, texts.channelFixAi);
-  none.action("channel-fix:news").click();
-  assert.deepEqual(opened, [["jeo", "mode"], ["ai"]]);
-  assert.equal(page.buildChannelCard(channel(null)).action("channel-fix:news"), undefined);
+  assert.deepEqual(fix(none), ["ai"]);
+  // With an AI that may answer already connected, connecting one is a dead end.
+  assert.deepEqual(fix(card(problem("routes_not_allowed", ["codex"]))), ["ai"]);
+  const chosen = card(problem("routes_not_allowed", ["codex"], ["claude"]));
+  assert.match(chosen.textContent, /Choose claude for this bot/);
+  assert.deepEqual(fix(chosen), ["jeo", "mode"]);
+  for (const code of ["webhook_needs_ai", "no_routes"]) {
+    const text = card(problem(code, [], ["claude"])).textContent;
+    assert.ok(!text.includes("no AI is connected"), text);
+    assert.deepEqual(fix(card(problem(code))), ["jeo", "mode"]);
+  }
+  assert.match(card(problem("no_provider"), problem("no_provider", [], [], "tok")).textContent, /Also not ready here: tok/);
+  assert.equal(card().action("channel-fix:news"), undefined);
+  state.isOwner = false;
+  assert.equal(card(problem("no_provider")).action("channel-fix:news"), undefined, "a paired device can do neither");
+});
+
+test("changing a bot warns about the channels it answers in, also through a room", async () => {
+  const toasts = [];
+  const problem = (bot) => ({ code: "agent_not_allowed", bot, agents: ["codex"], ready: [] });
+  const state = {
+    rooms: [{ id: "r1", members: ["ops", "helper"] }],
+    channels: [
+      { name: "news", bot_slug: "ops", room_id: "r1", problems: [problem("ops"), problem("helper")] },
+      { name: "other", bot_slug: "tok", problems: [problem("tok")] }
+    ]
+  };
+  const { page } = pageParts([...BASICS, "checkChannelsOf", "getRoomById", "warnAboutChannel", "channelProblemText", "isFixedInBot"], {
+    state, botName: (slug) => slug, loadOrch: async () => {}, showToast: (text) => toasts.push(text)
+  });
+  await page.checkChannelsOf("helper");
+  assert.equal(toasts.length, 1);
+  assert.match(toasts[0], /^news: helper cannot.*Also not ready here: ops/);
+  // Now ops is repaired, but helper still cannot answer.
+  toasts.length = 0;
+  state.channels[0].problems.shift();
+  await page.checkChannelsOf("ops");
+  assert.match(toasts[0], /^news: helper cannot/);
+  toasts.length = 0;
+  await page.checkChannelsOf("nubi");
+  assert.deepEqual(toasts, []);
 });
 
 test("the first steps show what is left, lead there and can be hidden", () => {
   const store = {};
   const opened = [];
   const state = {
-    lang: "en", isOwner: true, agents: null, apiProviders: [], selectedBot: "", tasksById: new Map(),
-    counts: { done: 0, failed: 0 }
+    lang: "en", isOwner: true, agents: null, apiProviders: [], selectedBot: "", bots: [], tasksById: new Map()
   };
   const teamUi = { live: null };
-  const bots = [];
+  const { bots } = state;
   const dom = { startSteps: new FakeNode("section"), sessionCreateToggle: new FakeNode("button") };
-  const { page } = pageParts([...BASICS, "anAiIsConnected", "teamHostSlug", "startSteps", "renderStartSteps"], {
+  const { page } = pageParts([...BASICS, "anAiIsConnected", "teamHostSlug", "hasRealAnswer", "startSteps", "renderStartSteps"], {
     state, teamUi, dom, STORAGE_START_KEY: "steps",
     safeStorageGet: (key) => store[key] ?? null, safeStorageSet: (key, value) => { store[key] = value; },
     captureActionFocus: () => () => {},
@@ -417,13 +561,34 @@ test("the first steps show what is left, lead there and can be hidden", () => {
   assert.equal(box.hidden, true, "it stays hidden");
 
   delete store.steps;
-  state.counts.done = 1;
+  const real = { state: "done", dry_run: false, provider: "claude-cli" };
+  // None of these is an answer of an AI.
+  [{ state: "failed" }, { dry_run: true }, { provider: "mock" }].forEach((change, i) => state.tasksById.set(i, { ...real, ...change }));
   page.renderStartSteps();
-  assert.equal(box.hidden, true, "all three are done");
+  assert.deepEqual(done(), [true, true, false]);
+  state.tasksById.set(9, real);
   state.agents = null;
   page.renderStartSteps();
   assert.equal(box.hidden, true, "no flash before the list of AIs is here");
-  state.counts.done = 0;
+  assert.equal(store.steps, undefined);
+  state.agents = { agents: [{ agent: "codex", logged_in: true }] };
+  page.renderStartSteps();
+  assert.equal(box.hidden, true, "all three are done");
+  teamUi.live.enabled = false;
+  page.renderStartSteps();
+  assert.equal(box.hidden, true, "and that is remembered when the team is switched off");
+
+  // Somebody who has used JeoBts with an own bot needs no starter bots.
+  delete store.steps;
+  teamUi.live = { enabled: false, host_slug: "", runs: [] };
+  state.selectedBot = bots[0];
+  page.renderStartSteps();
+  assert.equal(box.hidden, true);
+  delete store.steps;
+  state.tasksById.clear();
+  page.renderStartSteps();
+  assert.deepEqual(done(), [true, true, false]);
+  assert.match(box.textContent, /Add a bot/);
   state.isOwner = false;
   page.renderStartSteps();
   assert.equal(box.hidden, true, "a paired device cannot do these steps");

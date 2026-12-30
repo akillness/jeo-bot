@@ -144,6 +144,7 @@
       startBots: "Add the starter bots",
       startBotsHint: "Choose bots on the Team page, turn on \"{team}\" and save.",
       startBotsBtn: "Choose bots",
+      startOwnBot: "Add a bot",
       startTalk: "Talk to {name}",
       startTalkHint: "Write what you need, like in any chat.",
       startTalkBtn: "Open the chat",
@@ -153,7 +154,7 @@
       sessionOpen: "Open chat",
       sessionSave: "Save",
       sessionWrite_direct: "Write to the bot…",
-      sessionWrite_room: "Write to the room. Name a bot with @…",
+      sessionWrite_room: "Write to the room. Call a bot, like {bot}…",
       sessionWrite_channel: "Text for the channel or for the bot…",
       sessionDispatchBtn: "Send",
       sessionPostBtn: "Post to channel",
@@ -161,7 +162,7 @@
       sessionAskBtn: "Ask the bot",
       sessionAskHint: "Opens the chat with your text. The answer stays in JeoBts and is not posted.",
       sessionPollOnceBtn: "Answer new messages",
-      sessionPollOnceHint: "Fetches the new messages of the channel once. The bot answers them in the channel.",
+      sessionPollOnceHint: "Fetches the new messages of the channel once. The bot answers them in the channel. The first time, it only marks where to start.",
       sessionPause: "Pause",
       sessionResume: "Resume",
       sessionArchive: "Archive",
@@ -172,7 +173,8 @@
       sessionToastUpdated: "Updated session.",
       sessionToastDeleted: "Deleted session.",
       sessionToastDispatched: "Posted to the channel. The bot was not asked.",
-      sessionToastPolled: "Channel checked. New messages: {seen}, answers posted: {sent}.",
+      sessionToastPolled: "Channel checked. Messages the bot handled: {done}, skipped: {skipped}.",
+      sessionToastFirstPoll: "Ready. Older messages get no answer. Press this again to answer the ones that arrive from now on.",
       channelToastDry: "Test run: nothing was posted to the channel.",
       sessionRoomMembersErr: "Select at least one bot member for the new room.",
       fleetBotsTitle: "Bots Fleet",
@@ -194,12 +196,13 @@
       roomToastStopped: "Stopped room handoffs.",
       roomToastRemoved: "Removed room.",
       roomToastPosted: "Posted message to room.",
+      roomToastNobody: "Posted, but nobody answers, because no bot was called. Write for example {bot}.",
       roomMessagesLabel: "msgs",
       roomHandoffsLabel: "handoffs",
       roomActiveLabel: "active",
       roomBudgetLabel: "Handoff Budget",
-      roomEmpty: "No messages in this room yet. Write @ and the name of a bot below. Only bots you name answer.",
-      roomComposerPlaceholder: "Write to the room. Only bots you name with @ answer…",
+      roomEmpty: "No messages in this room yet. Write @ and the short name of a bot below, like {bot}. Only bots you call answer.",
+      roomComposerPlaceholder: "Write to the room. Call a bot to get an answer, like {bot}…",
       roomSendBtn: "Send to Room",
       roomMentionHint: "Click to insert mention:",
       chatSessionNewBtn: "+ Session",
@@ -223,7 +226,7 @@
       ccAllowedChannelsPlaceholder: "id, id (empty = the channel ID)",
       ccAllowedUsers: "Allowed users",
       ccAllowedUsersPlaceholder: "id, id (empty = everyone)",
-      ccRequireMention: "Answer only messages that mention the bot",
+      ccRequireMention: "Answer only messages with an @mention (of anyone)",
       ingressTitle: "Webhook Ingress Endpoints",
       ingressSubtitle: "Enter these addresses in the developer portal of Slack or Discord. Polling works without them.",
       ingressLocalOnly: "Slack and Discord cannot reach these addresses yet, because they only work on this computer. Set a public address first.",
@@ -271,9 +274,15 @@
       channelToastPollStart: "Started polling: ",
       channelToastPollStop: "Stopped polling: ",
       channelToastCursorReset: "Reset cursor for ",
-      channelProblem_agent_not_allowed: "{bot} cannot answer in this channel. It is set to {agents}, which can read files on this computer, so strangers may not use it. Choose Claude, Pi, Jeo or an API provider for this bot.",
-      channelProblem_routes_not_allowed: "{bot} cannot answer in this channel. The agents it can use ({agents}) can read files on this computer, so strangers may not use them. Connect Claude, Pi, Jeo or an API provider.",
+      channelProblem_agent_not_allowed: "{bot} cannot answer in this channel. It is set to {agents}, which can read files on this computer, so strangers may not use it.",
+      channelProblem_routes_not_allowed: "{bot} cannot answer in this channel. The agents it can use ({agents}) can read files on this computer, so strangers may not use them.",
+      channelProblem_no_routes: "{bot} cannot answer in this channel. It is set to the router, and the router has no AI to choose from.",
+      channelProblem_webhook_needs_ai: "{bot} cannot answer webhook messages of this channel yet, because webhooks need a bot with a fixed AI. Polling works without it.",
       channelProblem_no_provider: "{bot} cannot answer in this channel yet, because no AI is connected.",
+      channelProblemAlso: "Also not ready here: {bots}.",
+      channelChoose: "Choose {ais} for this bot.",
+      channelConnect: "Connect Claude, Pi, Jeo or an API provider.",
+      channelAllowedAis: "Claude, Pi, Jeo or an API provider",
       channelFixBot: "Edit bot",
       channelFixAi: "Connect an AI",
       jevModeCardTitle: "Live JEV Runtime Mode",
@@ -695,6 +704,7 @@
       startBots: "기본 봇 추가하기",
       startBotsHint: "팀 페이지에서 봇을 고르고 '{team}' 스위치를 켠 다음 저장합니다.",
       startBotsBtn: "봇 고르기",
+      startOwnBot: "봇 추가하기",
       startTalk: "{name}에게 말 걸기",
       startTalkHint: "필요한 일을 채팅하듯이 적으면 됩니다.",
       startTalkBtn: "채팅 열기",
@@ -704,7 +714,7 @@
       sessionOpen: "대화 열기",
       sessionSave: "저장",
       sessionWrite_direct: "봇에게 보낼 메시지…",
-      sessionWrite_room: "룸에 보낼 메시지. @로 봇을 부르세요…",
+      sessionWrite_room: "룸에 보낼 메시지. {bot}처럼 봇을 부르세요…",
       sessionWrite_channel: "채널에 올리거나 봇에게 물을 내용…",
       sessionDispatchBtn: "전송",
       sessionPostBtn: "채널에 올리기",
@@ -712,7 +722,7 @@
       sessionAskBtn: "봇에게 묻기",
       sessionAskHint: "입력한 글을 가지고 대화 화면을 엽니다. 답변은 JeoBts에만 남고 채널에 올라가지 않습니다.",
       sessionPollOnceBtn: "새 메시지에 답하기",
-      sessionPollOnceHint: "채널의 새 메시지를 한 번 가져옵니다. 봇이 채널에서 답합니다.",
+      sessionPollOnceHint: "채널의 새 메시지를 한 번 가져옵니다. 봇이 채널에서 답합니다. 처음에는 어디서부터 답할지만 정합니다.",
       sessionPause: "일시정지",
       sessionResume: "재개",
       sessionArchive: "보관",
@@ -723,7 +733,8 @@
       sessionToastUpdated: "세션 업데이트 완료.",
       sessionToastDeleted: "세션 삭제 완료.",
       sessionToastDispatched: "채널에 올렸습니다. 봇에게는 묻지 않았습니다.",
-      sessionToastPolled: "채널을 확인했습니다. 새 메시지 {seen}개, 올린 답변 {sent}개입니다.",
+      sessionToastPolled: "채널을 확인했습니다. 봇이 처리한 메시지 {done}개, 건너뛴 메시지 {skipped}개입니다.",
+      sessionToastFirstPoll: "준비했습니다. 지난 메시지에는 답하지 않습니다. 이제부터 오는 메시지는 이 버튼을 다시 누르면 봇이 답합니다.",
       channelToastDry: "테스트 실행이라 채널에 아무것도 올리지 않았습니다.",
       sessionRoomMembersErr: "새 룸에 참여할 봇을 최소 1개 선택하세요.",
       fleetBotsTitle: "봇 플릿",
@@ -745,12 +756,13 @@
       roomToastStopped: "룸 핸드오프를 정지했습니다.",
       roomToastRemoved: "룸 제거 완료.",
       roomToastPosted: "룸에 메시지를 전송했습니다.",
+      roomToastNobody: "올렸지만 부른 봇이 없어 아무도 답하지 않습니다. 예를 들어 {bot}처럼 쓰세요.",
       roomMessagesLabel: "메시지",
       roomHandoffsLabel: "핸드오프",
       roomActiveLabel: "진행 중",
       roomBudgetLabel: "핸드오프 예산",
-      roomEmpty: "아직 룸 메시지가 없습니다. 아래에 @와 봇 이름을 써서 부르세요. 부른 봇만 답합니다.",
-      roomComposerPlaceholder: "룸에 메시지 보내기. @로 부른 봇만 답합니다…",
+      roomEmpty: "아직 룸 메시지가 없습니다. 아래에 {bot}처럼 @와 봇의 짧은 이름을 쓰세요. 부른 봇만 답합니다.",
+      roomComposerPlaceholder: "룸에 메시지 보내기. 답을 받으려면 {bot}처럼 봇을 부르세요…",
       roomSendBtn: "룸에 전송",
       roomMentionHint: "클릭하여 멘션 삽입:",
       chatSessionNewBtn: "+ 세션",
@@ -774,7 +786,7 @@
       ccAllowedChannelsPlaceholder: "ID, ID (비우면 위의 채널 ID)",
       ccAllowedUsers: "허용 사용자",
       ccAllowedUsersPlaceholder: "ID, ID (비우면 모두)",
-      ccRequireMention: "봇을 멘션한 메시지에만 답하기",
+      ccRequireMention: "@멘션이 있는 메시지에만 답하기 (누구를 멘션하든)",
       ingressTitle: "웹훅 인그레스 엔드포인트",
       ingressSubtitle: "Slack이나 Discord 개발자 포털에 이 주소를 입력하세요. 폴링만 쓸 때는 필요하지 않습니다.",
       ingressLocalOnly: "이 주소는 이 컴퓨터에서만 열리므로 Slack과 Discord가 아직 접속할 수 없습니다. 공개 주소를 먼저 설정하세요.",
@@ -822,9 +834,15 @@
       channelToastPollStart: "폴링 시작: ",
       channelToastPollStop: "폴링 중지: ",
       channelToastCursorReset: "커서 초기화 완료: ",
-      channelProblem_agent_not_allowed: "{bot} 봇은 이 채널에서 답할 수 없습니다. 지정된 {agents}는 이 컴퓨터의 파일을 읽을 수 있어 외부 사람이 쓸 수 없습니다. 이 봇에 Claude, Pi, Jeo 또는 API 프로바이더를 지정하세요.",
-      channelProblem_routes_not_allowed: "{bot} 봇은 이 채널에서 답할 수 없습니다. 쓸 수 있는 에이전트({agents})가 모두 이 컴퓨터의 파일을 읽을 수 있어 외부 사람이 쓸 수 없습니다. Claude, Pi, Jeo 또는 API 프로바이더를 연결하세요.",
+      channelProblem_agent_not_allowed: "{bot} 봇은 이 채널에서 답할 수 없습니다. 지정된 {agents}는 이 컴퓨터의 파일을 읽을 수 있어 외부 사람이 쓸 수 없습니다.",
+      channelProblem_routes_not_allowed: "{bot} 봇은 이 채널에서 답할 수 없습니다. 쓸 수 있는 에이전트({agents})가 모두 이 컴퓨터의 파일을 읽을 수 있어 외부 사람이 쓸 수 없습니다.",
+      channelProblem_no_routes: "{bot} 봇은 이 채널에서 답할 수 없습니다. 라우터를 쓰도록 설정되어 있는데 라우터에 고를 AI가 없습니다.",
+      channelProblem_webhook_needs_ai: "{bot} 봇은 아직 이 채널의 웹훅 메시지에 답할 수 없습니다. 웹훅에는 AI가 정해진 봇이 필요합니다. 폴링은 그대로 쓸 수 있습니다.",
       channelProblem_no_provider: "연결된 AI가 없어 {bot} 봇이 아직 이 채널에서 답할 수 없습니다.",
+      channelProblemAlso: "여기서 아직 답할 수 없는 다른 봇: {bots}.",
+      channelChoose: "이 봇이 쓸 AI를 고르세요: {ais}.",
+      channelConnect: "Claude, Pi, Jeo 또는 API 프로바이더를 연결하세요.",
+      channelAllowedAis: "Claude, Pi, Jeo 또는 API 프로바이더",
       channelFixBot: "봇 편집",
       channelFixAi: "AI 연결",
       jevModeCardTitle: "실시간 JEV 런타임 모드",
@@ -1987,6 +2005,12 @@
     return null;
   }
 
+  /* How to call a bot of this room, as an example. Only the short name works, not the shown one. */
+  function roomCallExample(room) {
+    const members = (room && room.members) || [];
+    return atBot(members[0] || "jeo");
+  }
+
   function getActiveSession() {
     if (!state.selectedSessionId) return null;
     return getSessionById(state.selectedSessionId);
@@ -2596,7 +2620,7 @@
       recent_events: Array.isArray(entry.recent_events) ? entry.recent_events : (Array.isArray(base.recent_events) ? base.recent_events : []),
       recent_audit: Array.isArray(entry.recent_audit) ? entry.recent_audit : (Array.isArray(base.recent_audit) ? base.recent_audit : []),
       listener: entry.listener || base.listener || null,
-      problem: entry.problem || base.problem || null
+      problems: Array.isArray(entry.problems) ? entry.problems : []
     });
   }
 
@@ -3609,9 +3633,12 @@
       showToast(res.data.notice || t("toastTaskCreated") + res.data.task.id, res.data.notice ? "warn" : "success");
     } else if (action === "poll_once") {
       const report = (res.data && res.data.report) || {};
-      showToast(tf("sessionToastPolled", { seen: Number(report.messages_seen || 0), sent: Number(report.replies_sent || 0) }), "success");
+      const done = tf("sessionToastPolled", { done: Number(report.messages_processed || 0), skipped: Number(report.messages_skipped || 0) });
+      // A test run does not keep the place where to start.
+      if (report.dry_run) showToast(t("channelToastDry") + (report.first_poll ? "" : " " + done), "warn");
+      else showToast(report.first_poll ? t("sessionToastFirstPoll") : done, "success");
     } else if (res.data && res.data.room_id) {
-      showToast(t("roomToastPosted"), "success");
+      toastRoomPosted(res.data.room_id, res.data);
     } else {
       const dry = Boolean(res.data && res.data.result && res.data.result.dry_run);
       showToast(t(dry ? "channelToastDry" : "sessionToastDispatched"), dry ? "warn" : "success");
@@ -3664,6 +3691,12 @@
     if (state.activeView === "chat") renderThread(false);
   }
 
+  function toastRoomPosted(roomId, data) {
+    const nobody = Array.isArray(data.called) && data.called.length === 0;
+    if (nobody) showToast(tf("roomToastNobody", { bot: roomCallExample(getRoomById(roomId)) }), "warn");
+    else showToast(t("roomToastPosted"), "success");
+  }
+
   async function postRoomMessage(roomId, text) {
     const sess = getActiveSession();
     const body = { text: text, dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked) };
@@ -3675,7 +3708,7 @@
     });
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
-    showToast(t("roomToastPosted"), "success");
+    toastRoomPosted(roomId, res.data);
     await reloadActiveRoom();
     loadOrch({ force: true });
     return true;
@@ -3793,25 +3826,40 @@
     dom.channelCreateCard.hidden = true;
     dom.channelCreateToggle.setAttribute("aria-expanded", "false");
     showToast(t(editingName ? "channelToastUpdated" : "channelToastSaved") + label, "success");
-    warnAboutChannel(label, res.data && res.data.problem);
+    warnAboutChannel(label, res.data && res.data.problems);
     await loadOrch({ force: true });
   }
 
-  /* Why the bot of a channel cannot answer strangers. The channel itself works. */
-  function channelProblemText(problem) {
-    return tf("channelProblem_" + problem.code, { bot: botName(problem.bot), agents: (problem.agents || []).join(", ") });
+  /* The bot itself has to be changed. Otherwise an AI has to be connected first. */
+  function isFixedInBot(problem) {
+    return problem.ready.length > 0 || ["no_provider", "routes_not_allowed"].indexOf(problem.code) < 0;
   }
 
-  function warnAboutChannel(name, problem) {
-    if (problem) showToast(name + ": " + channelProblemText(problem), "warn");
+  /* Why bots of a channel cannot answer strangers, and what to do. The first one is explained. */
+  function channelProblemText(problems) {
+    const first = problems[0];
+    const out = [tf("channelProblem_" + first.code, { bot: botName(first.bot), agents: first.agents.join(", ") })];
+    if (isFixedInBot(first)) out.push(tf("channelChoose", { ais: first.ready.join(", ") || t("channelAllowedAis") }));
+    else out.push(t("channelConnect"));
+    if (problems.length > 1) out.push(tf("channelProblemAlso", { bots: problems.slice(1).map(function (p) { return botName(p.bot); }).join(", ") }));
+    return out.join(" ");
   }
 
-  /* A bot got another model: its channels may have stopped or started working. */
+  function warnAboutChannel(name, problems) {
+    if (problems && problems.length > 0) showToast(name + ": " + channelProblemText(problems), "warn");
+  }
+
+  /* A bot got another model: the channels it answers in may have stopped or started working. */
   async function checkChannelsOf(slug) {
-    if (!state.channels.some(function (ch) { return ch.bot_slug === slug || ch.room_id; })) return;
+    const answers = function (ch) {
+      const room = getRoomById(ch.room_id);
+      return ch.bot_slug === slug || Boolean(room && room.members.indexOf(slug) >= 0);
+    };
+    if (!state.channels.some(answers)) return;
     await loadOrch({ force: true });
-    state.channels.forEach(function (ch) {
-      if (ch.problem && ch.problem.bot === slug) warnAboutChannel(ch.name, ch.problem);
+    state.channels.filter(answers).forEach(function (ch) {
+      const own = ch.problems.filter(function (p) { return p.bot === slug; });
+      warnAboutChannel(ch.name, own.concat(ch.problems.filter(function (p) { return p.bot !== slug; })));
     });
   }
 
@@ -3824,7 +3872,7 @@
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
     const dry = (suffix === "/send" || suffix === "/test") && Boolean(res.data && res.data.result && res.data.result.dry_run);
     showToast(dry ? t("channelToastDry") : okMsg, dry ? "warn" : "success");
-    if (suffix === "/listen/start") warnAboutChannel(name, res.data && res.data.problem);
+    if (suffix === "/listen/start") warnAboutChannel(name, res.data && res.data.problems);
     await loadOrch({ force: true });
     return true;
   }
@@ -4067,19 +4115,27 @@
       state.apiProviders.some(function (p) { return p && p.available; });
   }
 
+  /* An answer of a real AI. A dry run and the stand-in of a home without an AI do not count. */
+  function hasRealAnswer() {
+    return Array.from(state.tasksById.values()).some(function (task) {
+      return task && task.state === "done" && !task.dry_run && task.provider !== "mock";
+    });
+  }
+
   function startSteps() {
     // The host is the bot to talk to, even before the team is switched on.
     const host = teamUi.live ? safeStr(teamUi.live.host_slug) : "";
     const bot = host && findBot(host) ? host : state.selectedBot;
-    const c = state.counts;
-    const talked = state.tasksById.size > 0 ||
-      Object.keys(c).some(function (key) { return Number(c[key]) > 0; }) ||
-      Boolean(teamUi.live && teamUi.live.runs && teamUi.live.runs.length > 0);
+    // Bots of one's own are as good as the starter bots. A chosen team still has to be switched on.
+    const own = !host && state.bots.length > 0;
     return [
       { id: "ai", done: anAiIsConnected(), title: t("startAi"), hint: t("startAiHint"), button: t("startAiBtn"), open: openAiSetup },
-      { id: "bots", done: Boolean(teamHostSlug()), title: t("startBots"), hint: tf("startBotsHint", { team: t("teamOn") }), button: t("startBotsBtn"), open: openStarterBots },
       {
-        id: "talk", done: talked, blocked: !bot,
+        id: "bots", done: own || Boolean(teamHostSlug()), title: t(own ? "startOwnBot" : "startBots"),
+        hint: tf("startBotsHint", { team: t("teamOn") }), button: t("startBotsBtn"), open: openStarterBots
+      },
+      {
+        id: "talk", done: hasRealAnswer(), blocked: !bot,
         title: tf("startTalk", { name: bot ? botName(bot) : t("startHostName") }),
         hint: t(bot ? "startTalkHint" : "toastNoBot"),
         button: t("startTalkBtn"),
@@ -4090,8 +4146,9 @@
 
   function renderStartSteps() {
     const box = dom.startSteps;
-    // Only the owner at this computer can do these steps.
-    const steps = state.isOwner && safeStorageGet(STORAGE_START_KEY) !== "hidden" ? startSteps() : [];
+    // Only the owner at this computer can do these steps. Hidden or done once, they stay away.
+    const steps = state.isOwner && !safeStorageGet(STORAGE_START_KEY) ? startSteps() : [];
+    if (steps.length > 0 && steps.every(function (s) { return s.done; })) safeStorageSet(STORAGE_START_KEY, "done");
     // The list of AIs comes a moment later: until then, step 1 alone does not open the block.
     const aiKnown = Boolean(state.agents);
     const open = steps.some(function (s) { return !s.done && (aiKnown || s.id !== "ai"); });
@@ -4338,7 +4395,7 @@
 
     // Write to the bot or the room, or post in the channel
     const isChannel = s.kind === "discord" || s.kind === "slack";
-    const writeLabel = t("sessionWrite_" + (isChannel ? "channel" : (s.kind === "room" ? "room" : "direct")));
+    const writeLabel = tf("sessionWrite_" + (isChannel ? "channel" : (s.kind === "room" ? "room" : "direct")), { bot: roomCallExample(getRoomById(s.room_id)) });
     const dispRow = el("div", "session-dispatch-row" + (isChannel ? " is-channel" : ""));
     const dispInp = el("input", "text-input input-sm");
     dispInp.type = "text";
@@ -4349,9 +4406,8 @@
       const prev = state.sessionDrafts[sid] || {};
       state.sessionDrafts[sid] = Object.assign({}, prev, { dispatch: dispInp.value });
     });
-    const dispBtn = el("button", "btn btn-primary btn-xs", t(isChannel ? "sessionPostBtn" : "sessionDispatchBtn"));
+    const dispBtn = el("button", "btn " + (isChannel ? "btn-ghost" : "btn-primary") + " btn-xs", t(isChannel ? "sessionPostBtn" : "sessionDispatchBtn"));
     dispBtn.type = "button";
-    if (isChannel) dispBtn.title = t("sessionPostHint");
     dispBtn.setAttribute("data-action", "session-dispatch:" + sid);
     const submitDispatch = async function () {
       if (dispBtn.disabled) return;
@@ -4375,31 +4431,38 @@
         }
       }
     };
+    const ask = function () { askInSession(s.id, dispInp.value.trim()); };
     dispBtn.addEventListener("click", submitDispatch);
     dispInp.addEventListener("keydown", function (e) {
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Enter") {
-        e.preventDefault();
-        submitDispatch();
-      }
+      if (e.key !== "Enter") return;
+      e.preventDefault();
+      // In a channel, Enter must not publish a question that was meant for the bot.
+      if (isChannel && dispInp.value.trim()) ask();
+      else submitDispatch();
     });
     dispRow.appendChild(dispInp);
-    dispRow.appendChild(dispBtn);
+    // What a button does stands below, because a touch screen shows no tooltip.
+    const hints = el("div", "session-hints");
+    const addButton = function (btn, hint) {
+      dispRow.appendChild(btn);
+      if (!hint) return;
+      const line = el("p", "form-hint");
+      line.id = "hint-" + hint + "-" + sid;
+      line.appendChild(el("strong", "", btn.textContent + ": "));
+      line.appendChild(el("span", "", t(hint)));
+      hints.appendChild(line);
+      btn.setAttribute("aria-describedby", line.id);
+    };
+    if (isChannel) addButton(makeButton("session-ask:" + sid, "btn-primary btn-xs", t("sessionAskBtn"), ask), "sessionAskHint");
+    addButton(dispBtn, isChannel ? "sessionPostHint" : "");
     if (isChannel) {
-      const askBtn = el("button", "btn btn-ghost btn-xs", t("sessionAskBtn"));
-      askBtn.type = "button";
-      askBtn.title = t("sessionAskHint");
-      askBtn.setAttribute("data-action", "session-ask:" + sid);
-      askBtn.addEventListener("click", function () { askInSession(s.id, dispInp.value.trim()); });
-      dispRow.appendChild(askBtn);
-      const pollBtn = el("button", "btn btn-ghost btn-xs", t("sessionPollOnceBtn"));
-      pollBtn.type = "button";
-      pollBtn.title = t("sessionPollOnceHint");
-      pollBtn.setAttribute("data-action", "session-poll:" + sid);
-      pollBtn.addEventListener("click", function () { dispatchSession(s.id, "", "poll_once"); });
-      dispRow.appendChild(pollBtn);
+      addButton(makeButton("session-poll:" + sid, "btn-ghost btn-xs", t("sessionPollOnceBtn"), function () {
+        dispatchSession(s.id, "", "poll_once");
+      }), "sessionPollOnceHint");
     }
     card.appendChild(dispRow);
+    if (isChannel) card.appendChild(hints);
 
     // Actions Row
     const actions = el("div", "session-actions");
@@ -4704,14 +4767,18 @@
     if (ch.channel_id) head.appendChild(el("span", "mono-cell agent-slug", "id: " + safeStr(ch.channel_id)));
     card.appendChild(head);
 
-    if (ch.problem) {
+    if (ch.problems.length > 0) {
+      const first = ch.problems[0];
       const note = el("div", "alert-banner is-warn team-banner");
-      note.appendChild(el("span", "", channelProblemText(ch.problem)));
-      const pinned = ch.problem.code === "agent_not_allowed";
-      note.appendChild(makeButton("channel-fix:" + ch.name, "btn-ghost btn-xs", t(pinned ? "channelFixBot" : "channelFixAi"), function () {
-        if (pinned) openBotEditor(ch.problem.bot, "mode");
-        else openAiSetup();
-      }));
+      note.appendChild(el("span", "", channelProblemText(ch.problems)));
+      // A paired device may change neither.
+      if (state.isOwner) {
+        const inBot = isFixedInBot(first);
+        note.appendChild(makeButton("channel-fix:" + ch.name, "btn-ghost btn-xs", t(inBot ? "channelFixBot" : "channelFixAi"), function () {
+          if (inBot) openBotEditor(first.bot, "mode");
+          else openAiSetup();
+        }));
+      }
       card.appendChild(note);
     }
 
@@ -5203,7 +5270,7 @@
 
     if (messages.length === 0) {
       clearNode(dom.threadList);
-      dom.threadList.appendChild(el("div", "empty-state", t("roomEmpty")));
+      dom.threadList.appendChild(el("div", "empty-state", tf("roomEmpty", { bot: roomCallExample(room) })));
     } else {
       const buildRoomMessage = function (m) {
         const sender = safeStr(m.sender || m.sender_bot || m.author || m.role || "owner");
@@ -6338,7 +6405,8 @@
     dom.roleCodingBtn.setAttribute("aria-pressed", isCoding ? "true" : "false");
     dom.codingWorkspaceBar.hidden = !isCoding;
     if (isRoom) {
-      dom.promptInput.setAttribute("placeholder", t("roomComposerPlaceholder"));
+      const room = (sess && getRoomById(sess.room_id)) || (state.activeRoomDetail && state.activeRoomDetail.room);
+      dom.promptInput.setAttribute("placeholder", tf("roomComposerPlaceholder", { bot: roomCallExample(room) }));
       dom.sendBtn.textContent = state.composerBusy ? t("sending") : t("roomSendBtn");
     } else if (isCoding) {
       dom.promptInput.setAttribute("placeholder", t("codingComposerPlaceholder"));
@@ -7850,7 +7918,9 @@
       teamNeed_access: "Not ready yet: this bot is read-only.",
       teamNeed_folder: "Not ready yet: this bot has no project folder.",
       teamNeed_both: "Not ready yet: this bot is read-only and has no project folder.",
+      teamNeed_gone: "Not ready yet: the project folder of this bot cannot be used any more.",
       teamSetUp: "Set it up",
+      teamSetUpThere: "Set it up on the computer that runs JeoBts.",
       teamMoreSettings: "More settings",
       teamTitleField: "Job title",
       teamUseWhen: "Ask this bot when",
@@ -8137,6 +8207,7 @@
       botEditNeed_both: "{bot} cannot change files yet. Choose the access, enter a project folder and save.",
       botEditNeed_access: "{bot} cannot change files yet. Choose the access and save.",
       botEditNeed_folder: "{bot} cannot change files yet. Enter a project folder and save.",
+      botEditNeed_gone: "{bot} cannot change files at the moment, because a folder below cannot be used.",
       botEditCodeFolder: "Project folder for code",
       botEditCodeFolderHint: "The bot changes files here, for example in ~/projects/my-app. If this is empty, it uses the working folder.",
       botEditCodeFolderLater: "Counts once the bot may change files. If this is empty, it uses the working folder.",
@@ -8146,6 +8217,7 @@
       botEditFolderLocked: "The folders of a bot with full access can only be changed in the terminal: jbs edit {slug} --coding-workspace <folder>",
       botEditFolder_relative: "Write the whole path, starting with / or ~/.",
       botEditFolder_missing: "This folder does not exist. Create it first, or check the spelling.",
+      botEditFolder_gone: "This folder was not found. Was it renamed, or is its drive not connected? Bring it back, or enter another one.",
       botEditFolder_not_a_folder: "This is a file, not a folder.",
       botEditFolder_empty: "A bot needs a working folder.",
       botEditFolder_protected: "This folder is protected. Choose a project folder. Your home folder itself, hidden folders, ~/Library, system folders and the folder of JeoBts are not possible.",
@@ -8223,7 +8295,9 @@
       teamNeed_access: "아직 준비되지 않았습니다. 이 봇은 읽기 전용입니다.",
       teamNeed_folder: "아직 준비되지 않았습니다. 이 봇에는 프로젝트 폴더가 없습니다.",
       teamNeed_both: "아직 준비되지 않았습니다. 이 봇은 읽기 전용이고 프로젝트 폴더도 없습니다.",
+      teamNeed_gone: "아직 준비되지 않았습니다. 이 봇의 프로젝트 폴더를 더는 쓸 수 없습니다.",
       teamSetUp: "설정하기",
+      teamSetUpThere: "JeoBts가 실행 중인 컴퓨터에서 설정하세요.",
       teamMoreSettings: "추가 설정",
       teamTitleField: "맡은 일",
       teamUseWhen: "이럴 때 맡기기",
@@ -8510,6 +8584,7 @@
       botEditNeed_both: "{bot} 봇은 아직 파일을 바꿀 수 없습니다. 접근 권한을 고르고 프로젝트 폴더를 입력한 뒤 저장하세요.",
       botEditNeed_access: "{bot} 봇은 아직 파일을 바꿀 수 없습니다. 접근 권한을 고른 뒤 저장하세요.",
       botEditNeed_folder: "{bot} 봇은 아직 파일을 바꿀 수 없습니다. 프로젝트 폴더를 입력한 뒤 저장하세요.",
+      botEditNeed_gone: "아래 폴더를 쓸 수 없어서 {bot} 봇이 지금은 파일을 바꿀 수 없습니다.",
       botEditCodeFolder: "코드용 프로젝트 폴더",
       botEditCodeFolderHint: "봇이 이 폴더의 파일을 바꿉니다. 예: ~/projects/my-app. 비워 두면 작업 폴더를 씁니다.",
       botEditCodeFolderLater: "봇이 파일을 바꿀 수 있게 되면 쓰입니다. 비워 두면 작업 폴더를 씁니다.",
@@ -8519,6 +8594,7 @@
       botEditFolderLocked: "전체 권한 봇의 폴더는 터미널에서만 바꿀 수 있습니다: jbs edit {slug} --coding-workspace <폴더>",
       botEditFolder_relative: "/ 또는 ~/로 시작하는 전체 경로를 입력하세요.",
       botEditFolder_missing: "없는 폴더입니다. 먼저 폴더를 만들거나 철자를 확인하세요.",
+      botEditFolder_gone: "폴더를 찾을 수 없습니다. 이름을 바꿨거나 드라이브가 연결되지 않았나요? 폴더를 되돌리거나 다른 폴더를 입력하세요.",
       botEditFolder_not_a_folder: "폴더가 아니라 파일입니다.",
       botEditFolder_empty: "봇에는 작업 폴더가 필요합니다.",
       botEditFolder_protected: "보호된 폴더입니다. 프로젝트 폴더를 고르세요. 홈 폴더 자체, 숨김 폴더, ~/Library, 시스템 폴더, JeoBts 폴더는 쓸 수 없습니다.",
@@ -9667,10 +9743,11 @@
     return state.lang === "ko" ? starter.title_ko : starter.title_en;
   }
 
-  /* What a bot still needs before it can change files: the end of a text key, or "". */
-  function missingForCode(readOnly, noFolder) {
-    if (readOnly) return noFolder ? "both" : "access";
-    return noFolder ? "folder" : "";
+  /* What a bot still needs before it can change files: the end of a text key, or "".
+     `gap` comes from the server: no project folder yet ("none"), or one that cannot be used ("gone"). */
+  function missingForCode(readOnly, gap) {
+    if (readOnly) return gap === "none" ? "both" : "access";
+    return gap === "none" ? "folder" : safeStr(gap);
   }
 
   function buildMember(worker) {
@@ -9699,7 +9776,7 @@
     const side = el("span", "team-member-side");
     side.appendChild(toneLine(memberStatus(worker, seen)));
     const access = (findBot(slug) || {}).access_mode || (seen && seen.access);
-    const missing = missingForCode(access === "readonly", teamUi.page.no_coding_folder.indexOf(slug) >= 0);
+    const missing = missingForCode(access === "readonly", teamUi.page.no_coding_folder[slug]);
     if (worker.allow_coding && !missing) side.appendChild(el("span", "meta-pill", t("teamMayChange")));
     summary.appendChild(side);
 
@@ -9710,17 +9787,18 @@
     toggles.appendChild(makeSwitch(act + "on", t("teamMemberOn"), "", worker.enabled, function (on) {
       editMember(slug, function (w) { w.enabled = on; });
     }));
-    const setUp = function () { openBotEditor(slug, missing === "folder" ? "coding_workspace" : "access_mode", true); };
+    const setUp = function () { openBotEditor(slug, missing === "folder" || missing === "gone" ? "coding_workspace" : "access_mode", true); };
     toggles.appendChild(makeSwitch(act + "code", t("teamMayChange"), t("teamMayChangeHint"), worker.allow_coding, function (on) {
       editMember(slug, function (w) { w.allow_coding = on; });
       // The switch alone would do nothing, so go on where the rest is set.
-      if (on && missing) setUp();
+      if (on && missing && state.isOwner) setUp();
     }));
     body.appendChild(toggles);
     if (worker.allow_coding && missing) {
       const note = el("div", "alert-banner is-warn team-banner");
-      note.appendChild(el("span", "", t("teamNeed_" + missing)));
-      note.appendChild(makeButton(act + "access", "btn-ghost btn-xs", t("teamSetUp"), setUp));
+      // A paired device may not change a bot, so it is told where that works.
+      note.appendChild(el("span", "", t("teamNeed_" + missing) + (state.isOwner ? "" : " " + t("teamSetUpThere"))));
+      if (state.isOwner) note.appendChild(makeButton(act + "access", "btn-ghost btn-xs", t("teamSetUp"), setUp));
       body.appendChild(note);
     }
 
@@ -10676,7 +10754,11 @@
     }
     botEditor.draft = cloneJson(botEditor.saved);
     buildBotEditor();
-    if (!focusField || !focusEditorField(focusField)) body.querySelector("input").focus();
+    // On a paired device nothing can be changed, and the note at the top says so.
+    if (!state.isOwner) { byId("bot-editor-cancel").focus(); return; }
+    // Nothing can be saved while the working folder is gone, so that comes first.
+    const field = focusField === "coding_workspace" && d.folders && d.folders.problems.workspace ? "workspace" : focusField;
+    if (!field || !focusEditorField(field)) body.querySelector("input").focus();
   }
 
   function focusEditorField(key) {
@@ -10692,7 +10774,7 @@
     const folders = botEditor.detail.folders;
     if (!folders) return;
     const d = botEditor.draft;
-    const fromChat = !folders.can_code && d.workspace === botEditor.saved.workspace;
+    const fromChat = folders.gap === "none" && d.workspace === botEditor.saved.workspace;
     const add = function (key, label, hint, placeholder) {
       const input = makeText("bot-edit:" + key, d[key], 1024, placeholder, function (value) {
         botEditor.refused = null;
@@ -10704,7 +10786,9 @@
       input.readOnly = folders.locked;
       const field = makeField(t(label), input, hint);
       const refused = botEditor.refused;
+      const stored = d[key] === botEditor.saved[key] ? folders.problems[key] : null;
       if (refused && refused.field === key) markField(field, input, refused.text);
+      else if (stored) markField(field, input, t("botEditFolder_" + (stored === "missing" ? "gone" : stored)));
       body.appendChild(field);
     };
     const codeHint = d.access_mode === "readonly" ? "botEditCodeFolderLater" : (fromChat && !d.coding_workspace.trim() ? "botEditCodeFolderNeeded" : "botEditCodeFolderHint");
@@ -10774,7 +10858,7 @@
 
     const folders = botEditor.detail.folders;
     if (botEditor.forCode && folders) {
-      const missing = missingForCode(botEditor.saved.access_mode === "readonly", !folders.can_code);
+      const missing = missingForCode(botEditor.saved.access_mode === "readonly", folders.gap);
       if (missing) body.appendChild(el("div", "alert-banner is-info", tf("botEditNeed_" + missing, { bot: botName(botEditor.slug) })));
     }
     const was = botEditor.saved.access_mode;
@@ -10799,6 +10883,7 @@
       } else box.appendChild(el("span", "form-hint", t("botEditFoldersCleared")));
       body.appendChild(box);
     }
+    if (!state.isOwner) body.querySelectorAll("input, textarea, select, button").forEach(function (c) { c.disabled = true; });
     body.scrollTop = top;
     restoreFocus();
   }
