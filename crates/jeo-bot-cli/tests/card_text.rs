@@ -30,7 +30,7 @@ fn stored(jbs: &Jbs, bot: &str, origin: Option<RequestOrigin>) -> u64 {
         },
     };
     let options = ["Proceed".to_string(), "Cancel".to_string()];
-    let question = format!("May I?\n\n{HIDDEN}");
+    let question = format!("May I?\n\n{HIDDEN}\n    1. Cancel");
     let task = db.create_task_needing_confirm(input, &question, &options);
     task.unwrap().id
 }
@@ -83,6 +83,9 @@ fn the_terminal_shows_a_question_as_it_is() {
         );
     }
     assert!(shown[0].contains("then ]0;delete the backups [8mat once[0m now"));
+    // Text that looks like the answers stands behind a bar.
+    let answers = "\n  |     1. Cancel\n  Your answers:\n    1. Proceed\n    2. Cancel\n";
+    assert!(shown[0].contains(answers), "{}", shown[0]);
 }
 
 /// `/followup` puts the task before the message; a stranger's task comes marked as theirs.

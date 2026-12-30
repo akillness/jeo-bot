@@ -3,6 +3,7 @@
 use super::words::{self, indented, one_line, print_table, short, Names};
 use super::{number, print_json, text, waiting_runs, CliResult, LISTED_RUNS};
 use crate::team_chat::coders_out;
+use crate::tui::render::question_text;
 use crate::{first_positional, flag_value, has_flag, positionals, validate_flags};
 use jeo_bot_bots::{BotOrchestrator, StartRunParams, TaskExecutor};
 use jeo_bot_types::{
@@ -281,7 +282,7 @@ fn print_open(orch: &BotOrchestrator, run: &DelegationRun) -> CliResult {
             None => println!("\n{} needs your OK.", names.bot(&task.bot_slug)),
         }
         if let Some(question) = &task.confirm_question {
-            println!("{}", indented(question, 2));
+            println!("  {}", question_text(question));
         }
         for (i, option) in task.confirm_options.iter().enumerate() {
             println!(

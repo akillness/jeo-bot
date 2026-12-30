@@ -2465,6 +2465,7 @@
   function extractErrMsg(data, status) {
     if (data && typeof data === "object") {
       if (data.error === "owner_session_required") return t("hostOwnerOnly");
+      if (data.error === "public_address_not_saved") return t("hostNoAddress");
       if (typeof data.error === "string" && data.error) return data.error;
       if (typeof data.message === "string" && data.message) return data.message;
     }
@@ -11942,6 +11943,7 @@
       hostUsePairing: "Connect with a pairing code",
       hostSignInAgain: "Sign in again to continue on this browser.",
       hostOwnerOnly: "This change needs the computer that runs JeoBts.",
+      hostNoAddress: "No public address is saved, so nobody can come in from outside. Save it on the computer that runs JeoBts.",
       hostUpdated: "JeoBts was updated. Reload to use the new version.",
       hostTitle: "Devices & hosting",
       hostIntro: "Use JeoBts from your phone, tablet or another computer. It keeps running on this computer, and a private tunnel such as Tailscale makes it reachable.",
@@ -12023,6 +12025,7 @@
       hostUsePairing: "연결 코드로 연결",
       hostSignInAgain: "이 브라우저에서 계속하려면 다시 로그인하세요.",
       hostOwnerOnly: "이 변경은 JeoBts가 실행 중인 컴퓨터에서만 할 수 있습니다.",
+      hostNoAddress: "저장된 공개 주소가 없어서 외부에서 접속할 수 없습니다. JeoBts가 실행 중인 컴퓨터에서 공개 주소를 저장하세요.",
       hostUpdated: "JeoBts가 업데이트되었습니다. 새로고침하면 새 버전을 사용합니다.",
       hostTitle: "기기와 호스팅",
       hostIntro: "휴대폰, 태블릿, 다른 컴퓨터에서 JeoBts를 사용하세요. JeoBts는 이 컴퓨터에서 계속 실행되고, Tailscale 같은 비공개 터널로 접속합니다.",

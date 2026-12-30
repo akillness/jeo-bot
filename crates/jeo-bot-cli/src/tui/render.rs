@@ -33,6 +33,12 @@ pub fn written_text(s: &str) -> String {
     home_as_tilde(&clean_written_text(s)).replace('\t', "  ")
 }
 
+/// A question of several lines. Every further line stands behind a bar, so that quoted text cannot
+/// pass for the answers below it.
+pub fn question_text(s: &str) -> String {
+    written_text(s).replace('\n', "\n  | ")
+}
+
 /// The title or the prompt of a task: whole while the task waits for the owner's OK.
 fn text_of(task: &TaskRecord, text: &str) -> String {
     match task.state {

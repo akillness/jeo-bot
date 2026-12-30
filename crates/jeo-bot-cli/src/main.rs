@@ -2708,7 +2708,8 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                     println!("  Note:     {}", tui::render::written_text(note));
                 }
                 if let Some(ref q) = task.confirm_question {
-                    println!("  Confirm:  {}", tui::render::written_text(q));
+                    let q = tui::render::question_text(q);
+                    println!("  Confirm:  {q}\n  Your answers:");
                     for (idx, opt) in task.confirm_options.iter().enumerate() {
                         println!("    {}. {}", idx + 1, tui::render::written_text(opt));
                     }

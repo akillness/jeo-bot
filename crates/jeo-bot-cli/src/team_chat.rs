@@ -2,7 +2,7 @@
 
 mod card;
 
-use crate::tui::render::{sanitize_tui_text, written_text};
+use crate::tui::render::{question_text, sanitize_tui_text};
 use crate::tui::state::TuiLang;
 use crate::tui::TuiApp;
 use crate::ReplHistory;
@@ -676,7 +676,7 @@ fn open_points(orch: &BotOrchestrator, run: &DelegationRun, no: Option<usize>) -
     let mut points = Vec::new();
     for task in parked_tasks(orch, run) {
         let question = task.confirm_question.as_deref().unwrap_or("Confirm?");
-        points.push(written_text(question));
+        points.push(question_text(question));
         let options = task.confirm_options.iter().enumerate();
         points
             .extend(options.map(|(i, option)| format!("/confirm {} {}  {option}", task.id, i + 1)));
@@ -751,6 +751,8 @@ pub(super) mod tests {
         let at = |text: &str| out.find(text).unwrap_or_else(|| panic!("{text}: {out}"));
         assert!(at("no team run is open") < at("The team works on it (run-"));
         assert!(at("(@nubi): needs your OK") < at("/confirm 1 1  Proceed as requested"));
+        // The text of the part stands behind a bar.
+        assert!(at("\n  | ") < at("/confirm 1 1  Proceed as requested"));
         assert!(at("/confirm 1 1  Proceed") < at("(@nubi): done"));
         assert!(at("(@nubi): done") < at("Tides follow the moon."));
         assert!(!out.contains("still open"), "{out}");
