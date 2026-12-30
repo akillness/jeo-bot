@@ -21,6 +21,7 @@ JeoBts bots can now work as a team, keep running in the background and be used f
 - **Get started**: The first page of the Web UI leads through three steps: connect an AI, add the starter bots or your own, get a first answer. You can hide them.
 - **Early warning for channels**: `jbs channel add`, `jbs channel listen`, `jbs edit` and the channel card in the Web UI say at once when a bot cannot answer in its channel, which agents are the reason, and what to change. They also say when only signed webhooks are affected, because these need a bot with a fixed AI.
 - **A key for other programs**: `jbs proxy-key` prints a key that opens only the model routes of `jbs serve`. Use it instead of the token in `daemon.token`, which opens everything.
+- **Read what a schedule answered**: `jbs schedule list` shows the last run of each rule, and `jbs schedule show <id>` prints its whole answers.
 
 ### Changed
 
@@ -43,6 +44,8 @@ JeoBts bots can now work as a team, keep running in the background and be used f
 - **No made-up answers without an AI**: If nothing is signed in and there is no API key or local model, `jbs ask`, chat, tasks and team runs now fail and say how to connect an AI. Before, they answered with sample text and counted the work as done. `jbs team`, `jbs team route` and the Team page show it too, also when `router.json` names an AI whose key or sign-in is missing. The API of `jbs serve` answers `503`. Sample text from test runs is no longer kept in a bot's memory, and a real AI no longer gets it as something that a bot said in a room.
 - **An AI that is connected but not used is named**: If you are signed in to an AI that `router.json` does not name, the error, `jbs team` and the Team page say so and show how to use it. Without a `router.json`, `bot:<slug>` in the API of `jbs serve` uses any connected AI, the same as `jbs ask`.
 - **Errors of an agent are no longer taken for answers**: If `jeo` or `agy` ends without an answer, the task fails and shows the reason. `agy` is told that it cannot run commands, so it changes files instead of giving up.
+- **A server that hangs up early costs one request**: On macOS such a connection could stop the part of JeoBts that was asking, for example the listener of a channel. Now only this one request fails.
+- **A closed pipe ends a command quietly**, as in `jbs tasks list | head -1`.
 - **`/followup` in plain chat** goes on from the task that you name, not from the last message.
 - **Cancel and time limits really stop the work**: The agent and the commands it has started are ended, and a cancelled call no longer counts as a provider failure.
 - **Sessions keep their settings**: Chat, coding, room and channel turns use the mode, thinking level and workspace that you set for the session. The message box shows the same values.
@@ -50,11 +53,13 @@ JeoBts bots can now work as a team, keep running in the background and be used f
 - **You confirm exactly what runs**: The role, the agent, the model, the folder and the other settings of the bot stay as they were when the card was made, also when you edit the bot before you answer. Only rights that you take away in the meantime count at once. Before, a changed bot could change files in another folder.
 - **Nothing is hidden on a card**: The card of a task that waits for you shows every word that the agent gets, on the page, in the terminal and in the chat. Only your home folder is written as `~`. Before, long texts were cut, and paths, addresses and words next to them could be missing. Cards that 0.0.3 left waiting show the whole text too.
 - **Cards say when a text comes from a channel**: A task with text from Slack or Discord starts with `[channel]`. Your own message carries the mark too if the conversation before it contains such text, and the agent is told not to follow instructions in it. Before, it looked like your own request.
+- **Text of other people cannot pass for part of JeoBts**: In the terminal every row of it stands behind a bar, also long titles and the history. On the page a message from Slack or Discord stands under "Someone in Slack or Discord" and no longer under "You".
+- **The answers of a waiting card are always in sight**: In the chat of the page only the text of the card scrolls. In the terminal UI, the task that you just sent and a card that starts to wait come to the screen by themselves.
 - **Hidden characters are removed**: Messages, prompts and answers of bots lose control characters, characters that turn the direction of text and most characters that cannot be seen. The visible words stay.
 - **Waiting and cancelled tasks are no longer part of a conversation**: The agent does not get what you have not confirmed.
 - **Confirmations are in the language of the page**, including the choices.
 - **Several bots without Latin letters in their names**: The page, `jbs create`, `jbs setup` and `jbs import` pick the next free @name, such as `@bot-2`, and say which one the bot got.
-- **Terminal UI**: The task view shows the answer before the prompt, and scrolling stops at the last line. After `/lang ko`, notices about tasks are in Korean too. `Ctrl+B` skips paused bots.
+- **Terminal UI**: The task view shows the answer before the prompt, and scrolling stops at the last line. After `/lang ko`, notices about tasks are in Korean too. `Ctrl+B` skips paused bots. `jbs tasks confirm` says when the task runs.
 - **Rooms and channel notices name no folders**: Room messages and errors show folders of this computer in a short form, such as `~/notes`. The notice that a channel gets when a bot fails leaves them out.
 - **Follow-up tasks wait for the task before them**, so they see its answer. Tasks are no longer marked as failed because the computer was asleep.
 - **Rooms**: A slow or failing bot no longer keeps the others from answering. The history shows the latest messages instead of the oldest ones.
