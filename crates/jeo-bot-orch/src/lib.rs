@@ -973,7 +973,7 @@ fn serve_with_runtime(
 
 /// How long a server that stops waits for its last requests once no agent runs any more. How a
 /// cancelled answer ended still has to be written down, which takes a busy machine a while. If no
-/// agent was `answering`, what is left is a client that does not finish its request.
+/// agent was `answering`, a client that does not finish its request must not hold the server up.
 fn time_to_write_down(answering: bool, left: Duration) -> Duration {
     let short = Duration::from_millis(500);
     if answering {
