@@ -43,7 +43,7 @@
   --dur-drawer: 200ms;
 
   --z-rail: 20;
-  --z-inspector: 30;
+  --z-inspector: 35;
   --z-scrim: 25;
   --z-popover: 40;
   --z-modal: 50;
@@ -1426,6 +1426,14 @@ html, body {
   top: calc(100% + 6px);
   bottom: auto;
 }
+[data-tip][data-tip-pos="bottom-start"]::after {
+  left: 0;
+  right: auto;
+  top: calc(100% + 6px);
+  bottom: auto;
+  transform: none;
+  max-width: 220px;
+}
 [data-tip][data-tip-pos="bottom-end"]::after {
   left: auto;
   right: 0;
@@ -1692,14 +1700,19 @@ kbd.kbd {
     grid-template-rows: minmax(0, 1fr) var(--statusbar-h);
   }
   .canvas-zone { grid-column: 2; }
+  .canvas-header {
+    position: relative;
+    z-index: 31;
+  }
   .context-rail {
     position: fixed;
-    top: 0;
+    top: var(--header-h);
     left: var(--activity-w);
     bottom: var(--statusbar-h);
     width: 260px;
     max-width: 82vw;
     box-shadow: var(--shadow-elevated);
+    z-index: 30;
     display: none;
   }
   #ade-shell[data-rail-overlay="open"] .context-rail {
@@ -1719,7 +1732,7 @@ kbd.kbd {
   #ade-shell[data-inspector="wide"] .rail-scrim {
     display: block;
     position: fixed;
-    inset: 0 0 var(--statusbar-h) 0;
+    inset: var(--header-h) 0 var(--statusbar-h) 0;
     background: var(--bg-scrim);
     z-index: var(--z-scrim);
   }
@@ -1802,6 +1815,11 @@ kbd.kbd {
     left: 0;
     bottom: var(--mobile-dock-h);
     width: min(320px, 85vw);
+  }
+  #ade-shell[data-rail-overlay="open"] .rail-scrim,
+  #ade-shell[data-inspector="open"] .rail-scrim,
+  #ade-shell[data-inspector="wide"] .rail-scrim {
+    inset: var(--mobile-top-h) 0 var(--mobile-dock-h) 0;
   }
   .inspector-pane {
     top: auto;

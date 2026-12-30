@@ -5,7 +5,7 @@
 //! - Standalone Skills: `GET /api/ui/skills/standalone`, `POST /api/ui/skills/sync|unsync`
 //! - Per-Bot Multi-Provider Target: `POST /api/ui/bots/set-provider`
 
-use jeo_bot_bots::{BotOrchestrator, SessionSendRequest, SessionStartRequest};
+use jeo_bot_bots::{BotOrchestrator, EditBotParams, SessionSendRequest, SessionStartRequest};
 use jeo_bot_kg::{
     get_standalone_skill, list_standalone_skills, sync_standalone_skills, unsync_standalone_skills,
     FanoutMode, FanoutSyncOptions,
@@ -660,16 +660,91 @@ fn handle_bot_set_provider_route(orch: &BotOrchestrator, body: &[u8]) -> ApiResp
         Ok(v) => v,
         Err(r) => return r,
     };
-    let slug = v["bot"].as_str().unwrap_or("");
-    let provider = v["provider"].as_str().unwrap_or("");
+    let slug = v["bot"].as_str().unwrap_or("").trim();
+    let mode_opt = v
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let prov_present = v.get("provider").is_some_and(|x| !x.is_null());
+    let provider_raw = v.get("provider").and_then(Value::as_str).map(str::trim);
     let model = v
         .get("model")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty());
     let account = v
         .get("account_id")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty());
+
+    let clear_to_auto = mode_opt.is_some_and(|m| m.eq_ignore_ascii_case("auto"))
+        || (mode_opt.is_none()
+            && prov_present
+            && provider_raw.is_some_and(|p| p.is_empty() || p.eq_ignore_ascii_case("auto")));
+
+    if clear_to_auto {
+        return match orch.edit_bot(
+            slug,
+            EditBotParams {
+                clear_provider: true,
+                clear_agent: true,
+                clear_model: true,
+                clear_managed_account: true,
+                ..Default::default()
+            },
+        ) {
+            Ok(bot) => {
+                if let Ok(db) = orch.home.open_db() {
+                    let _ = db.append_audit_event(
+                        "provider",
+                        "bot_set_provider",
+                        Some(slug),
+                        None,
+                        json!({ "provider": "auto" }),
+                    );
+                }
+                (200, "OK", json!({ "bot": bot }))
+            }
+            Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+        };
+    }
+
+    if let Some(m) = mode_opt {
+        if m.eq_ignore_ascii_case("router") {
+            return match orch.bot_set_provider(slug, "router", None, account) {
+                Ok(bot) => (200, "OK", json!({ "bot": bot })),
+                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            };
+        }
+        if let Some(prof) = m.strip_prefix("router:") {
+            if let Err(e) = jeo_bot_types::RouterProfile::from_str(prof.trim()) {
+                return (400, "Bad Request", json!({ "error": e }));
+            }
+            return match orch.bot_set_provider(slug, "router", None, account) {
+                Ok(bot) => (200, "OK", json!({ "bot": bot })),
+                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            };
+        }
+        return (
+            400,
+            "Bad Request",
+            json!({ "error": format!("unsupported mode '{m}'") }),
+        );
+    }
+
+    let provider = provider_raw.unwrap_or("");
+    if let Some(prof) = provider.strip_prefix("router:") {
+        if let Err(e) = jeo_bot_types::RouterProfile::from_str(prof.trim()) {
+            return (400, "Bad Request", json!({ "error": e }));
+        }
+        return match orch.bot_set_provider(slug, "router", None, account) {
+            Ok(bot) => (200, "OK", json!({ "bot": bot })),
+            Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+        };
+    }
+
     match orch.bot_set_provider(slug, provider, model, account) {
         Ok(bot) => (200, "OK", json!({ "bot": bot })),
         Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),

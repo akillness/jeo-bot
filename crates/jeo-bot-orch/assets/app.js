@@ -509,7 +509,10 @@ function syncStaticLabels() {
 
 function openInspector(title, bodyNodes, footNodes = []) {
   const shell = document.getElementById("ade-shell");
-  if (shell) shell.dataset.inspector = shell.dataset.inspector === "wide" ? "wide" : "open";
+  if (shell) {
+    shell.dataset.railOverlay = "closed";
+    shell.dataset.inspector = shell.dataset.inspector === "wide" ? "wide" : "open";
+  }
   const tEl = document.getElementById("inspector-title");
   if (tEl) tEl.textContent = title;
   const b = document.getElementById("inspector-body");
@@ -761,12 +764,14 @@ async function openBotConfigDrawer() {
           const payload = { action: "edit", bot_slug: bot.slug, access_mode: amSel.value };
           // M-3: send soul ONLY when user actually edited the textarea so redacted previews never clobber SOUL.md!
           if (soulDirty) payload.soul = soulIn.value;
-          // L-8: persist model via edit when provider stays unset; otherwise apply via set-provider after atomic edit succeeds
-          if (!provVal && !origProv && modelVal !== origModel) payload.model = modelVal;
-          await api("POST", "/api/ui/bots/config", payload);
-          if ((provVal !== origProv || modelVal !== origModel) && (provVal !== "" || origProv !== "")) {
-            await applyProviderTarget(provVal, modelVal);
+          // L-1: send provider & model atomically in the single edit request so invalid providers never leave partial saves!
+          if (provVal !== origProv || modelVal !== origModel) {
+            payload.provider = provVal;
+            if (provVal && provVal.toLowerCase() !== "auto" && !provVal.startsWith("router:")) {
+              payload.model = modelVal;
+            }
           }
+          await api("POST", "/api/ui/bots/config", payload);
           showToast(t("saveOk"), "verified");
           await reloadState();
           closeInspector();
@@ -1087,10 +1092,16 @@ function bindEvents() {
   on("mobile-telemetry-btn", "click", () => openRattleModal());
   on("bot-config-btn", "click", () => openBotConfigDrawer());
   on("bot-select", "change", (e) => { state.selectedBot = e.target.value; renderBotSwitcher(); connectSse(); refreshView(); });
-  on("toggle-rail-btn", "click", () => {
+  const toggleContextRail = () => {
     const shell = document.getElementById("ade-shell");
-    shell.dataset.rail = shell.dataset.rail === "collapsed" ? "open" : "collapsed";
-  });
+    if (!shell) return;
+    if (window.matchMedia && window.matchMedia("(max-width: 1279px)").matches) {
+      shell.dataset.railOverlay = shell.dataset.railOverlay === "open" ? "closed" : "open";
+    } else {
+      shell.dataset.rail = shell.dataset.rail === "collapsed" ? "open" : "collapsed";
+    }
+  };
+  on("toggle-rail-btn", "click", toggleContextRail);
   on("mobile-rail-btn", "click", () => {
     const shell = document.getElementById("ade-shell");
     shell.dataset.railOverlay = shell.dataset.railOverlay === "open" ? "closed" : "open";

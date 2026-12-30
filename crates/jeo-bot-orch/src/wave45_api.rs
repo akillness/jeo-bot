@@ -1179,7 +1179,7 @@ pub(crate) fn handle_wave45_request(
                         },
                         None => None,
                     };
-                    let agent = match s_opt(&v, "agent") {
+                    let mut edit_agent = match s_opt(&v, "agent") {
                         Some(s) => match CliAgentKind::from_str(s) {
                             Ok(a) => Some(a),
                             Err(e) => return (400, "Bad Request", json!({ "error": e })),
@@ -1218,6 +1218,103 @@ pub(crate) fn handle_wave45_request(
                             return (400, "Bad Request", json!({ "error": e }));
                         }
                     }
+                    // L-1: Validate provider & model atomically BEFORE mutating bot.json or SOUL.md!
+                    let mut clear_provider = v
+                        .get("clear_provider")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let mut clear_agent = v
+                        .get("clear_agent")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let mut clear_model = v
+                        .get("clear_model")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let mut clear_managed_account = v
+                        .get("clear_managed_account")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let mut edit_provider: Option<String> = None;
+                    let mut edit_model: Option<String> = match v.get("model") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) => {
+                            let m = s.trim();
+                            if m.is_empty() {
+                                clear_model = true;
+                                None
+                            } else {
+                                Some(m.to_string())
+                            }
+                        }
+                        Some(_) => {
+                            return (400, "Bad Request", json!({ "error": "invalid_model" }));
+                        }
+                    };
+                    if let Some(pv) = v.get("provider") {
+                        match pv {
+                            Value::Null => {}
+                            Value::String(raw) => {
+                                let p = raw.trim();
+                                if p.is_empty() || p.eq_ignore_ascii_case("auto") {
+                                    clear_provider = true;
+                                    clear_agent = true;
+                                    clear_model = true;
+                                    clear_managed_account = true;
+                                    edit_provider = None;
+                                    edit_agent = None;
+                                    edit_model = None;
+                                } else if let Some(prof) = p.strip_prefix("router:") {
+                                    if let Err(e) = RouterProfile::from_str(prof.trim()) {
+                                        return (400, "Bad Request", json!({ "error": e }));
+                                    }
+                                    edit_provider = Some("router".to_string());
+                                    edit_agent = None;
+                                    edit_model = None;
+                                    clear_agent = true;
+                                    clear_model = true;
+                                } else {
+                                    let canon = match jeo_bot_bots::canonicalize_session_provider(p)
+                                    {
+                                        Ok(c) => c,
+                                        Err(e) => {
+                                            return (
+                                                400,
+                                                "Bad Request",
+                                                json!({ "error": e.to_string() }),
+                                            );
+                                        }
+                                    };
+                                    if canon == "router" {
+                                        edit_provider = Some("router".to_string());
+                                        edit_agent = None;
+                                        edit_model = None;
+                                        clear_agent = true;
+                                        clear_model = true;
+                                    } else if let Ok(a) = CliAgentKind::from_str(&canon) {
+                                        edit_agent = Some(a);
+                                        edit_provider = Some(a.provider_name().to_string());
+                                        clear_agent = false;
+                                    } else {
+                                        edit_provider = Some(canon);
+                                        clear_agent = true;
+                                    }
+                                }
+                            }
+                            _ => {
+                                return (
+                                    400,
+                                    "Bad Request",
+                                    json!({ "error": "invalid_provider" }),
+                                );
+                            }
+                        }
+                    }
+                    if let Some(ref m) = edit_model {
+                        if let Err(e) = jeo_bot_policy::validate_router_model_name(m) {
+                            return (400, "Bad Request", json!({ "error": e.to_string() }));
+                        }
+                    }
                     let updated = orch.edit_bot(
                         slug,
                         EditBotParams {
@@ -1228,9 +1325,9 @@ pub(crate) fn handle_wave45_request(
                                 .map(str::to_string),
                             access_mode,
                             workspace: s_opt(&v, "workspace").map(PathBuf::from),
-                            model: v.get("model").and_then(Value::as_str).map(str::to_string),
-                            provider: s_opt(&v, "provider").map(str::to_string),
-                            agent,
+                            model: edit_model,
+                            provider: edit_provider,
+                            agent: edit_agent,
                             role,
                             orca_account: s_opt(&v, "orca_account").map(str::to_string),
                             managed_account: s_opt(&v, "managed_account").map(str::to_string),
@@ -1246,26 +1343,14 @@ pub(crate) fn handle_wave45_request(
                             tools_allow: str_vec(&v, "tools_allow"),
                             skills_allow: str_vec(&v, "skills_allow"),
                             skills_dirs: str_vec(&v, "skills_dirs"),
-                            clear_provider: v
-                                .get("clear_provider")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            clear_agent: v
-                                .get("clear_agent")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
+                            clear_provider,
+                            clear_agent,
                             clear_role: v
                                 .get("clear_role")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false),
-                            clear_model: v
-                                .get("clear_model")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            clear_managed_account: v
-                                .get("clear_managed_account")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
+                            clear_model,
+                            clear_managed_account,
                         },
                     );
                     match updated {
@@ -2306,6 +2391,76 @@ mod tests {
                 "L-7 bad create {body_s}: {r_bad}"
             );
         }
+
+        // 12. R3 L-1: set-provider auto reset + atomic invalid provider rejection on edit
+        let set_prov_ok = json!({
+            "action": "edit",
+            "bot_slug": "safebot",
+            "provider": "openai",
+            "model": "gpt-4.1-mini"
+        })
+        .to_string();
+        let r_spo = raw_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/config HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{set_prov_ok}",
+                addr.port(),
+                set_prov_ok.len()
+            ),
+        );
+        assert!(
+            r_spo.starts_with("HTTP/1.1 200"),
+            "L-1 set provider: {r_spo}"
+        );
+        assert_eq!(
+            home.load_bot("safebot").unwrap().provider.as_deref(),
+            Some("openai")
+        );
+        let reset_auto = json!({ "bot": "safebot", "mode": "auto" }).to_string();
+        let r_ra = raw_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/set-provider HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reset_auto}",
+                addr.port(),
+                reset_auto.len()
+            ),
+        );
+        assert!(
+            r_ra.starts_with("HTTP/1.1 200"),
+            "L-1 mode auto reset: {r_ra}"
+        );
+        assert_eq!(home.load_bot("safebot").unwrap().provider, None);
+        // Replace symlinked SOUL with normal file to test atomic invalid-provider refusal
+        let _ = std::fs::remove_file(&soul_path);
+        std::fs::write(&soul_path, "# SafeBot Orig\n").unwrap();
+        let bad_prov_edit = json!({
+            "action": "edit",
+            "bot_slug": "safebot",
+            "access_mode": "full",
+            "provider": "bogus_provider_xyz",
+            "soul": "# Mutated Soul\n"
+        })
+        .to_string();
+        let r_bpe = raw_http(
+            addr,
+            &format!(
+                "POST /api/ui/bots/config HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_prov_edit}",
+                addr.port(),
+                bad_prov_edit.len()
+            ),
+        );
+        assert!(
+            r_bpe.starts_with("HTTP/1.1 400"),
+            "L-1 bad provider atomic reject: {r_bpe}"
+        );
+        assert_eq!(
+            home.load_bot("safebot").unwrap().access_mode,
+            AccessMode::Readonly
+        );
+        assert_eq!(
+            std::fs::read_to_string(&soul_path).unwrap(),
+            "# SafeBot Orig\n"
+        );
 
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = TcpStream::connect(addr);
