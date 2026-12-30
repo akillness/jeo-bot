@@ -2,8 +2,9 @@
 //! delegation runs, hosting settings (`hosting.json`), paired devices, bot avatars and the
 //! starter bot templates. Data only; validation lives in `jeo_bot_policy::team`.
 
-use crate::{AccessMode, AgentRole};
+use crate::{AccessMode, AgentRole, JevRuntimeMode};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -27,6 +28,26 @@ pub const MAX_TEAM_WORKER_HINT_CHARS: usize = 500;
 pub const MAX_TEAM_WORKER_SKILLS: usize = 32;
 pub const MAX_TEAM_SKILL_CHARS: usize = 48;
 pub const MAX_TEAM_REQUEST_CHARS: usize = 20_000;
+pub const MAX_TEAM_RULES: usize = 16;
+pub const MAX_TEAM_POOLS: usize = 8;
+/// Longest name of a rule or pool.
+pub const MAX_TEAM_NAME_CHARS: usize = 48;
+/// Most entries in one `keywords` or `skills` list of a rule.
+pub const MAX_RULE_TERMS: usize = 16;
+pub const MAX_RULE_TERM_CHARS: usize = 48;
+pub const MAX_RULE_TARGETS: usize = 4;
+pub const MAX_OUTLIER_FAILURES: u8 = 10;
+pub const MIN_OUTLIER_REST_SECS: u32 = 10;
+pub const MAX_OUTLIER_REST_SECS: u32 = 1_800;
+/// The pool that always exists: every enabled worker.
+pub const TEAM_POOL: &str = "team";
+/// The host bot as a rule target, a `baseline` or an `owner_worker`.
+pub const HOST_TARGET: &str = "host";
+/// Runs that may be open at once, including those that wait for the owner.
+pub const MAX_OPEN_TEAM_RUNS: usize = 5;
+/// Team tasks that may be queued or running at once, over all runs. One of the four executor
+/// slots stays free for direct chats.
+pub const MAX_LIVE_TEAM_TASKS: u32 = 3;
 pub const MIN_DEVICE_TTL_DAYS: u16 = 1;
 pub const MAX_DEVICE_TTL_DAYS: u16 = 90;
 
@@ -172,6 +193,86 @@ snake_enum! {
     }
 }
 
+snake_enum! {
+    /// Main language of a request; `Ko` means at least 30% of its letters are Hangul.
+    RequestLang, "request language" {
+        Ko => "ko",
+        Other => "other",
+    }
+}
+
+snake_enum! {
+    /// How a request is handled.
+    RequestShape, "request shape" {
+        /// The host answers, as in normal chat. No run is created.
+        Direct => "direct",
+        /// One item for one worker: no plan, no synthesis.
+        Single => "single",
+        /// The host writes a plan.
+        Team => "team",
+    }
+}
+
+snake_enum! {
+    /// How one attempt at an item ended.
+    AttemptOutcome, "attempt outcome" {
+        Ok => "ok",
+        /// Empty, unusable or timed-out answer. Counts against the worker.
+        BadResult => "bad_result",
+        /// Provider, login or account trouble. Cools the lane, not the worker.
+        Unavailable => "unavailable",
+        /// The owner or the run's clock stopped it.
+        Owner => "owner",
+        /// Coding work that ended without a known result. Never retried automatically.
+        Uncertain => "uncertain",
+    }
+}
+
+snake_enum! {
+    /// Whether a worker can take the next item.
+    WorkerState, "worker state" {
+        Ready => "ready",
+        Busy => "busy",
+        /// Too many bad results in a row.
+        Resting => "resting",
+        /// Its login or account had trouble.
+        Cooling => "cooling",
+        Blocked => "blocked",
+    }
+}
+
+snake_enum! {
+    /// Whether an item's result meets its `done_when` checks. A label only; it never
+    /// triggers a retry.
+    Acceptance, "acceptance" {
+        Holds => "holds",
+        DoesNotHold => "does_not_hold",
+        Unverified => "unverified",
+    }
+}
+
+snake_enum! {
+    /// What an item needs from the owner before it can go on.
+    OwnerQuestion, "owner question" {
+        /// A coding attempt ended without a known result, so files may have changed.
+        OutcomeUnknown => "outcome_unknown",
+        /// No worker may take this coding item right now.
+        NoWorker => "no_worker",
+    }
+}
+
+snake_enum! {
+    /// The owner's answer to an `OwnerQuestion`.
+    ItemAction, "item action" {
+        /// "It worked". Only for `OwnerQuestion::OutcomeUnknown`.
+        Done => "done",
+        /// "Try again".
+        Retry => "retry",
+        /// "Leave it".
+        Stop => "stop",
+    }
+}
+
 /// Provenance stored with every task the coordinator creates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegationProvenance {
@@ -217,6 +318,91 @@ impl Default for TeamWorker {
     }
 }
 
+/// Conditions of a rule. All filled ones must hold; inside a list, one hit is enough.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouteMatch {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub keywords: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wants_coding: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lang: Option<RequestLang>,
+}
+
+impl RouteMatch {
+    /// No condition at all, so every request matches.
+    pub fn is_catch_all(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The first enabled rule that matches wins; one without conditions is the default rule.
+/// Rules see only the owner's text or a planned item. They route, they never grant anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouteRule {
+    pub name: String,
+    pub enabled: bool,
+    pub when: RouteMatch,
+    /// Pool names, `@worker` or `host`, tried in this order.
+    pub send_to: Vec<String>,
+}
+
+impl Default for RouteRule {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            enabled: true,
+            when: RouteMatch::default(),
+            send_to: Vec::new(),
+        }
+    }
+}
+
+/// When a worker that keeps failing takes a rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutlierPolicy {
+    /// Bad results in a row before a rest; 0 = never.
+    pub failures: u8,
+    /// Grows by the same amount each time, up to `MAX_OUTLIER_REST_SECS`.
+    pub rest_secs: u32,
+}
+
+impl Default for OutlierPolicy {
+    fn default() -> Self {
+        Self {
+            failures: 2,
+            rest_secs: 120,
+        }
+    }
+}
+
+/// A named group of workers that rules can send work to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerPool {
+    pub name: String,
+    /// Slugs from the roster.
+    pub workers: Vec<String>,
+    pub lb: TeamRouting,
+    pub max_parallel: u8,
+}
+
+impl Default for WorkerPool {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            workers: Vec::new(),
+            lb: TeamRouting::default(),
+            max_parallel: 3,
+        }
+    }
+}
+
 /// `team.json`. A field missing from the file takes its default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -240,6 +426,16 @@ pub struct TeamConfigFile {
     pub min_confidence_pct: u8,
     pub host_instructions: String,
     pub synthesis_instructions: String,
+    /// How much JEV counts while `use_jev` is on; see `effective_jev_mode`.
+    pub jev_mode: JevRuntimeMode,
+    /// Also save item answers to the worker's long-term memory.
+    pub save_to_memory: bool,
+    /// One policy for all bots, because a bot has one health state.
+    pub outlier: OutlierPolicy,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pools: Vec<WorkerPool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<RouteRule>,
     pub updated_at: String,
 }
 
@@ -264,6 +460,11 @@ impl Default for TeamConfigFile {
             min_confidence_pct: 45,
             host_instructions: String::new(),
             synthesis_instructions: String::new(),
+            jev_mode: JevRuntimeMode::Advisory,
+            save_to_memory: false,
+            outlier: OutlierPolicy::default(),
+            pools: Vec::new(),
+            rules: Vec::new(),
             updated_at: String::new(),
         }
     }
@@ -278,8 +479,67 @@ impl TeamConfigFile {
         self.host_slug.as_deref() == Some(slug)
     }
 
+    /// `use_jev` switches team routing by JEV on or off; `jev_mode` says how much it counts.
+    pub fn effective_jev_mode(&self) -> JevRuntimeMode {
+        if self.use_jev {
+            self.jev_mode
+        } else {
+            JevRuntimeMode::Off
+        }
+    }
+
+    /// Take a bot off the roster and out of every pool and rule. A pool left empty, the
+    /// targets that named it and a rule left without targets go too. Returns what changed in
+    /// pools and rules, in words for the owner.
+    pub fn remove_worker(&mut self, slug: &str) -> Vec<String> {
+        let mut removed = Vec::new();
+        let mut gone = vec![format!("@{slug}")];
+        self.workers.retain(|w| w.slug != slug);
+        self.pools.retain_mut(|pool| {
+            let before = pool.workers.len();
+            pool.workers.retain(|w| w != slug);
+            if pool.workers.len() == before {
+                return true;
+            }
+            if pool.workers.is_empty() {
+                removed.push(format!("group '{}'", pool.name));
+                gone.push(pool.name.clone());
+                return false;
+            }
+            removed.push(format!("'@{slug}' in group '{}'", pool.name));
+            true
+        });
+        self.rules.retain_mut(|rule| {
+            let (dropped, kept): (Vec<String>, Vec<String>) = std::mem::take(&mut rule.send_to)
+                .into_iter()
+                .partition(|target| gone.contains(target));
+            rule.send_to = kept;
+            if !dropped.is_empty() && rule.send_to.is_empty() {
+                removed.push(format!("rule '{}'", rule.name));
+                return false;
+            }
+            for target in dropped {
+                removed.push(format!("'{target}' in rule '{}'", rule.name));
+            }
+            true
+        });
+        removed
+    }
+
+    /// `remove_worker` for everyone who was on the `previous` roster and is not on this one.
+    pub fn remove_missing_workers(&mut self, previous: &Self) -> Vec<String> {
+        let mut removed = Vec::new();
+        for worker in &previous.workers {
+            if self.worker(&worker.slug).is_none() {
+                removed.extend(self.remove_worker(&worker.slug));
+            }
+        }
+        removed
+    }
+
     /// Trim free text, turn blank optionals into `None` and drop blank or repeated skills.
-    /// Out-of-range values are kept so that validation can report them.
+    /// Out-of-range values are kept so that validation can report them. So are blank rule
+    /// terms: dropping the last one would turn the rule into one that matches everything.
     pub fn normalized(&self) -> Self {
         let blank_to_none = |v: &Option<String>| {
             v.as_deref()
@@ -306,11 +566,45 @@ impl TeamConfigFile {
             }
             w.skills = skills;
         }
+        for pool in &mut out.pools {
+            pool.name = pool.name.trim().to_string();
+            trim_all(&mut pool.workers);
+        }
+        for rule in &mut out.rules {
+            rule.name = rule.name.trim().to_string();
+            for list in [
+                &mut rule.when.keywords,
+                &mut rule.when.skills,
+                &mut rule.send_to,
+            ] {
+                trim_all(list);
+                drop_repeats(list);
+            }
+        }
         out
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+fn trim_all(list: &mut [String]) {
+    for text in list {
+        *text = text.trim().to_string();
+    }
+}
+
+/// Keep the first of several equal entries; upper and lower case count as equal.
+fn drop_repeats(list: &mut Vec<String>) {
+    let mut seen: Vec<String> = Vec::with_capacity(list.len());
+    list.retain(|text| {
+        let key = text.to_lowercase();
+        let new = !seen.contains(&key);
+        if new {
+            seen.push(key);
+        }
+        new
+    });
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkerScore {
     pub slug: String,
     pub score: f64,
@@ -319,9 +613,29 @@ pub struct WorkerScore {
     pub reason: String,
 }
 
-/// Why an item went to a worker. `source` is one of `skills`, `bm25`, `jev`, `host_pick`,
-/// `least_busy`, `round_robin` or `fallback_host`; `candidates` is sorted best first.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// What JEV said about one unit of work and what became of it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JevRouteEvidence {
+    /// `agreed`, `changed_pick`, `outvoted`, `unsure`, `not_available`, `watched` or
+    /// `unavailable`.
+    pub note: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pick: Option<String>,
+    pub p: f64,
+    pub margin: f64,
+    pub latency_ms: u64,
+    pub tier: String,
+    /// The whole answer by slug, plus `none`. Reused for retries and after a restart.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub who: BTreeMap<String, f64>,
+}
+
+/// Why an item went to a worker. `source` is one of `mention`, `rule`, `skills`, `profile`
+/// (only the title, `use_when` or description matched), `plan`, `jev`, `host_pick`,
+/// `least_busy`, `round_robin`, `least_bad` or `fallback_host`. `candidates` is sorted best
+/// first. No text of the request is kept here.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RouteReason {
     pub source: String,
     pub confidence: f64,
@@ -329,6 +643,74 @@ pub struct RouteReason {
     pub detail: String,
     #[serde(default)]
     pub candidates: Vec<WorkerScore>,
+    /// Name of the owner's rule that matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    /// The pick without JEV; `host` when nobody matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jev: Option<JevRouteEvidence>,
+    /// Any of `rerouted` (another bot than first chosen or mentioned), `coding_as_text`,
+    /// `panic` and `unknown_suggestion`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flags: Vec<String>,
+}
+
+/// What the gate decided about a request, and why. No text of the request is kept here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateDecision {
+    pub shape: RequestShape,
+    /// `explicit`, `mention`, `small_talk`, `list`, `several_jobs`, `one_job`, `rule`,
+    /// `nobody_matches`, `jev`, `may_change_files` or `limit`.
+    pub source: String,
+    /// JEV's probability that the request holds several jobs, when it was asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<f64>,
+    /// The pick, for `RequestShape::Single`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<RouteReason>,
+}
+
+/// Computed from `delegation_attempts` and live tasks, never stored. Times are Unix seconds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerHealth {
+    pub state: WorkerState,
+    /// Queued and running tasks of the bot, direct chats included.
+    pub active: u32,
+    pub failures_in_a_row: u32,
+    /// End of the rest or cool-down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
+}
+
+/// One try at an item, as stored in `delegation_attempts`. Times are Unix seconds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegationAttempt {
+    pub run_id: String,
+    pub item_id: i64,
+    /// 1-based; the item's `attempt` at that time.
+    pub attempt: u32,
+    pub worker_slug: String,
+    /// The login or account the bot used: `<agent>:<account>`, a provider name, or `auto`.
+    pub lane: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<u64>,
+    pub started_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<i64>,
+    /// `None` while the attempt is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<AttemptOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// The lane takes no new items until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cool_until: Option<i64>,
 }
 
 /// One delegated piece of a run.
@@ -356,9 +738,23 @@ pub struct DelegationItem {
     pub attempt: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<u64>,
-    /// `waiting` before a task exists, then the task's state; `skipped` when a dependency
-    /// failed or the run ended first.
+    /// `needs_owner` while `ask_owner` waits for an answer. Otherwise `waiting` before a task
+    /// exists, then the task's state; `skipped` when a dependency failed or the run ended
+    /// first.
     pub state: String,
+    /// Checks the worker was given for its result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub done_when: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<Acceptance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_owner: Option<OwnerQuestion>,
+    /// The owner's correction, "Should have been ...": a slug or `host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_worker: Option<String>,
+    /// Attempts up to this number no longer count, because the owner asked to try again.
+    #[serde(default)]
+    pub cleared_attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -387,6 +783,12 @@ pub struct DelegationRun {
     pub result: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// `None` = the owner asked for the team.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<GateDecision>,
+    /// The run is done although some of its items are not.
+    #[serde(default)]
+    pub partial: bool,
     /// Team settings as they were when the run started.
     #[serde(default)]
     pub config: TeamConfigFile,
@@ -413,6 +815,64 @@ pub struct TeamWorkerOverview {
     /// Can receive delegated work right now; `reason` says why or why not.
     pub eligible: bool,
     pub reason: String,
+    /// Only for workers on the roster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<WorkerHealth>,
+    /// Template id of the starter role whose skill words count for this worker because it has
+    /// none of its own. Nothing is saved until the owner accepts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub borrowed_role: Option<String>,
+}
+
+/// "Try it": where a text would go, without side effects.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TeamRoutePreview {
+    pub route: RouteReason,
+    pub gate: GateDecision,
+}
+
+/// JEV's part in team routing, for the switch on the team page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamJevStatus {
+    /// The saved setting.
+    pub mode: JevRuntimeMode,
+    /// What it does right now: `off` while `use_jev` is off, and `enforce` counts as
+    /// `advisory` until the answering model is known to be calibrated.
+    pub effective: JevRuntimeMode,
+    /// Result of the last routing call; `None` before the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reachable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+}
+
+/// How JEV and the word rules compare. Agreement is not accuracy: only items the owner
+/// corrected say who was right.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TeamRouteReport {
+    /// JEV routing answers of the last `days` days, from the JEV log.
+    pub days: u32,
+    pub decisions: u32,
+    /// Part of `decisions`; not counted in `agreed`.
+    pub unavailable: u32,
+    pub agreed: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p95_ms: Option<u64>,
+    /// Items of the stored runs where JEV changed the pick.
+    pub changed_picks: u32,
+    /// Items the owner corrected, and how often the word rules had been right about them.
+    pub corrected: u32,
+    pub rules_right: u32,
+    /// The corrected items JEV had answered, and how often it had been right.
+    pub corrected_with_jev: u32,
+    pub jev_right: u32,
+    /// The corrected items where JEV and the word rules disagreed.
+    pub disagreed: u32,
+    pub jev_right_in_disagreement: u32,
+    pub suggest_strict: bool,
 }
 
 /// `hosting.json`. A field missing from the file takes its default.
@@ -529,8 +989,9 @@ Reply in the language of the request. 한국어 요청에는 한국어로 답해
 If you cannot check something, say so. Never invent sources, numbers, quotes or links.
 ",
             skills: vec![
-                "research", "investigate", "search", "compare", "sources", "facts", "trend",
-                "조사", "리서치", "검색", "비교", "자료", "근거", "동향",
+                "research", "investigate", "search", "look up", "compare", "difference", "sources",
+                "facts", "trend", "조사", "리서치", "검색", "비교", "자료", "근거", "동향", "사실",
+                "차이",
             ],
             use_when: "Facts, sources, comparisons or background are needed. 사실 확인, 자료 조사, 비교가 필요할 때.",
         },
@@ -551,8 +1012,9 @@ Reply in the language of the request.
 Never say a build or test passed unless you ran it, and leave risky or destructive steps to the owner.
 ",
             skills: vec![
-                "code", "coding", "debug", "bug", "refactor", "script", "implement", "코드",
-                "코딩", "개발", "버그", "디버깅", "구현", "스크립트",
+                "code", "coding", "debug", "bug", "fix", "error", "refactor", "script", "implement",
+                "function", "compile", "unit test", "코드", "코딩", "개발", "버그", "에러",
+                "디버깅", "구현", "스크립트", "함수", "빌드",
             ],
             use_when: "Code has to be read, written, fixed or explained. 코드 작성, 버그 수정, 코드 설명이 필요할 때.",
         },
@@ -573,8 +1035,9 @@ Reply in the language of the request, kindly and without scolding.
 Say clearly what you did not check, and never approve something just to be nice.
 ",
             skills: vec![
-                "review", "check", "test", "qa", "verify", "proofread", "검토", "리뷰", "확인",
-                "점검", "테스트", "검증", "교정", "오류",
+                "review", "code review", "check", "test", "qa", "verify", "proofread", "typo",
+                "mistake", "검토", "리뷰", "코드 리뷰", "확인", "점검", "테스트", "검증", "교정",
+                "오류", "오타", "맞춤법",
             ],
             use_when: "Something finished needs checking or testing. 결과물 검토, 테스트, 오류 점검이 필요할 때.",
         },
@@ -595,8 +1058,9 @@ Offer one ready-to-send draft, plus one alternative only when the tone is unclea
 You only draft. Never say a message was sent, and mark missing names, dates or numbers in [brackets].
 ",
             skills: vec![
-                "write", "message", "email", "mail", "reply", "translate", "announcement", "메시지",
-                "이메일", "메일", "답장", "번역", "공지", "문구",
+                "message", "email", "mail", "letter", "reply", "draft", "translate", "announcement",
+                "메시지", "이메일", "메일", "답장", "번역", "공지", "문구", "안내문", "편지",
+                "문자",
             ],
             use_when: "Words have to reach another person. 메일, 메시지, 답장, 공지, 번역을 써야 할 때.",
         },
@@ -617,8 +1081,8 @@ Point out clashes, tight deadlines and the first thing to do today.
 Reply in the language of the request. You cannot open a real calendar, so never claim something was booked.
 ",
             skills: vec![
-                "schedule", "plan", "calendar", "deadline", "meeting", "todo", "roadmap", "일정",
-                "계획", "스케줄", "마감", "회의", "할 일", "로드맵",
+                "schedule", "plan", "calendar", "deadline", "meeting", "todo", "roadmap", "agenda",
+                "timeline", "일정", "계획", "스케줄", "마감", "회의", "할 일", "로드맵", "약속",
             ],
             use_when: "Dates, order of work or a plan are needed. 일정, 계획, 마감, 할 일 정리가 필요할 때.",
         },
@@ -639,8 +1103,8 @@ Keep names, numbers and dates exactly as written, and mark anything unclear with
 Reply in the language of the request, and leave out private details that the summary does not need.
 ",
             skills: vec![
-                "summarize", "summary", "notes", "minutes", "organize", "recap", "요약", "메모",
-                "회의록", "기록", "노트", "핵심",
+                "summarize", "summary", "notes", "minutes", "organize", "recap", "takeaway",
+                "shorten", "요약", "메모", "회의록", "기록", "노트", "핵심", "정리", "줄여",
             ],
             use_when: "Long text needs a summary or clean notes. 긴 글 요약, 회의록, 기록 정리가 필요할 때.",
         },
@@ -661,8 +1125,9 @@ Offer up to three options and recommend one.
 Reply in the language of the request, and never claim to have made images or files that you only described.
 ",
             skills: vec![
-                "design", "ui", "ux", "layout", "color", "copy", "wireframe", "디자인", "화면",
-                "레이아웃", "색상", "버튼", "시안", "카피",
+                "design", "ui", "ux", "layout", "color", "colour", "icon", "logo", "palette",
+                "copy", "wireframe", "디자인", "화면", "레이아웃", "색상", "버튼", "시안", "카피",
+                "아이콘", "로고", "배치",
             ],
             use_when: "A screen, visual or interface text needs work. 화면 구성, 디자인, 버튼 문구를 다듬을 때.",
         },
@@ -728,6 +1193,16 @@ mod tests {
             Ok(TeamApproval::EveryItem)
         );
         assert_eq!(DelegationOrigin::parse("web"), Ok(DelegationOrigin::Web));
+        assert_eq!(
+            Acceptance::parse("does-not-hold"),
+            Ok(Acceptance::DoesNotHold)
+        );
+        assert_eq!(
+            OwnerQuestion::parse("no_worker"),
+            Ok(OwnerQuestion::NoWorker)
+        );
+        let wire = serde_json::to_string(&(AttemptOutcome::BadResult, RequestLang::Ko));
+        assert_eq!(wire.expect("ser"), r#"["bad_result","ko"]"#);
         let err = TeamPlanner::parse("sk-ant-api03-SUPERSECRET").expect_err("must fail");
         assert!(!err.contains("SUPERSECRET"));
         assert!(err.contains("llm, rules"));
@@ -784,6 +1259,193 @@ mod tests {
         assert_eq!(n.workers[0].slug, "nubi");
         assert_eq!(n.workers[0].skills, ["Research", "조사"]);
         assert_eq!(n.workers[0].mode, None);
+    }
+
+    /// `team.json` exactly as the first preview build (2d96aae) wrote it.
+    const PREVIEW_TEAM_JSON: &str = r#"{
+        "version": 1, "enabled": true, "host_slug": "jeo", "auto_delegate": true,
+        "planner": "llm", "routing": "least_busy", "approval": "plan",
+        "workers": [{
+            "slug": "nubi", "enabled": true, "title": "Researcher", "skills": ["research", "조사"],
+            "use_when": "Facts", "avoid_when": "", "priority": 7, "max_parallel": 2,
+            "allow_coding": false
+        }],
+        "max_items": 4, "max_parallel": 2, "max_retries": 0, "item_timeout_secs": 90,
+        "synthesize": false, "fallback_to_host": false, "use_jev": false,
+        "min_confidence_pct": 60, "host_instructions": "be brief",
+        "synthesis_instructions": "", "updated_at": "2026-12-30T01:02:03.004Z"
+    }"#;
+
+    #[test]
+    fn team_json_of_the_preview_build_loads_and_gains_no_empty_lists() {
+        use serde_json::{json, Value};
+        let cfg: TeamConfigFile = serde_json::from_str(PREVIEW_TEAM_JSON).expect("old file");
+        assert_eq!(cfg.routing, TeamRouting::LeastBusy);
+        assert_eq!((cfg.max_items, cfg.max_retries), (4, 0));
+        assert_eq!(cfg.jev_mode, JevRuntimeMode::Advisory);
+        assert_eq!(cfg.outlier, OutlierPolicy::default());
+        assert!(!cfg.save_to_memory && cfg.pools.is_empty() && cfg.rules.is_empty());
+
+        let mut expected: Value = serde_json::from_str(PREVIEW_TEAM_JSON).expect("json");
+        expected["jev_mode"] = json!("advisory");
+        expected["save_to_memory"] = json!(false);
+        expected["outlier"] = json!({"failures": 2, "rest_secs": 120});
+        assert_eq!(
+            serde_json::to_value(cfg.normalized()).expect("ser"),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_team_needs_no_more_than_slugs() {
+        let cfg: TeamConfigFile = serde_json::from_str(
+            r#"{"enabled": true, "host_slug": "jeo", "workers": [{"slug": "scout"}, {"slug": "dev"}]}"#,
+        )
+        .expect("zero configuration");
+        assert!(cfg.rules.is_empty() && cfg.pools.is_empty());
+        assert_eq!(cfg.effective_jev_mode(), JevRuntimeMode::Advisory);
+        let off = TeamConfigFile {
+            use_jev: false,
+            ..cfg
+        };
+        assert_eq!(off.effective_jev_mode(), JevRuntimeMode::Off);
+
+        // What a rule, a pool and a policy leave out takes its default.
+        let cfg: TeamConfigFile = serde_json::from_str(
+            r#"{"outlier": {"failures": 0}, "pools": [{"name": "a"}],
+                "rules": [{"when": {"wants_coding": true}}]}"#,
+        )
+        .expect("sparse");
+        assert_eq!((cfg.outlier.failures, cfg.outlier.rest_secs), (0, 120));
+        assert_eq!(cfg.pools[0].lb, TeamRouting::Auto);
+        assert_eq!(cfg.pools[0].max_parallel, 3);
+        assert!(cfg.rules[0].enabled && !cfg.rules[0].when.is_catch_all());
+        assert!(RouteRule::default().when.is_catch_all());
+    }
+
+    #[test]
+    fn a_stored_decision_keeps_its_shape_and_old_ones_still_parse() {
+        let stored = r#"{"source": "jev", "confidence": 0.44, "detail": "@kkom: JEV 88% sure, no skill word matched",
+            "candidates": [{"slug": "kkom", "score": 0.0, "eligible": true, "reason": "ready"}],
+            "baseline": "host",
+            "jev": {"note": "changed_pick", "pick": "kkom", "p": 0.88, "margin": 0.79, "latency_ms": 143, "tier": "unvalidated",
+                    "who": {"kkom": 0.88, "none": 0.09}}}"#;
+        let route: RouteReason = serde_json::from_str(stored).expect("design example");
+        let jev = route.jev.as_ref().expect("evidence");
+        assert_eq!((jev.pick.as_deref(), jev.latency_ms), (Some("kkom"), 143));
+        assert_eq!(jev.who["none"], 0.09);
+        assert_eq!(
+            serde_json::to_value(&route).expect("ser"),
+            serde_json::from_str::<serde_json::Value>(stored).expect("json"),
+            "unset fields stay out of the JSON"
+        );
+
+        let old: RouteReason =
+            serde_json::from_str(r#"{"source": "skills", "confidence": 0.5}"#).expect("old route");
+        assert_eq!((old.rule, old.jev, old.flags.len()), (None, None, 0));
+        let old: DelegationItem = serde_json::from_str(
+            r#"{"id": 1, "run_id": "run-1", "ordinal": 1, "title": "t", "prompt": "p",
+                "state": "done", "created_at": "", "updated_at": ""}"#,
+        )
+        .expect("old item");
+        assert_eq!((old.ask_owner, old.acceptance), (None, None));
+        let old: DelegationRun = serde_json::from_str(
+            r#"{"id": "run-1", "host_slug": "jeo", "origin": "web", "request": "r",
+                "state": "done", "created_at": "", "updated_at": ""}"#,
+        )
+        .expect("old run");
+        assert!(old.gate.is_none() && !old.partial);
+        let gate: GateDecision = serde_json::from_str(
+            r#"{"shape": "single", "source": "one_job", "route": {"source": "skills", "confidence": 0.5}}"#,
+        )
+        .expect("gate");
+        assert_eq!(gate.shape, RequestShape::Single);
+        assert_eq!(gate.parts, None);
+    }
+
+    #[test]
+    fn removing_a_worker_cleans_pools_and_rules_and_says_so() {
+        let strings = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let pool = |name: &str, workers: &[&str]| WorkerPool {
+            name: name.into(),
+            workers: strings(workers),
+            ..WorkerPool::default()
+        };
+        let rule = |name: &str, send_to: &[&str]| RouteRule {
+            name: name.into(),
+            send_to: strings(send_to),
+            ..RouteRule::default()
+        };
+        let cfg = TeamConfigFile {
+            workers: ["kkom", "tok"]
+                .map(|slug| TeamWorker {
+                    slug: slug.into(),
+                    ..TeamWorker::default()
+                })
+                .to_vec(),
+            pools: vec![pool("solo", &["kkom"]), pool("pair", &["kkom", "tok"])],
+            rules: vec![
+                rule("Contracts", &["solo", "@kkom", "host"]),
+                rule("Only solo", &["solo"]),
+                rule("Mail", &["pair", "@tok"]),
+            ],
+            ..TeamConfigFile::default()
+        };
+
+        let mut left = cfg.clone();
+        assert_eq!(
+            left.remove_worker("kkom"),
+            [
+                "group 'solo'",
+                "'@kkom' in group 'pair'",
+                "'solo' in rule 'Contracts'",
+                "'@kkom' in rule 'Contracts'",
+                "rule 'Only solo'",
+            ]
+        );
+        assert!(left.worker("kkom").is_none());
+        assert_eq!(left.pools, [pool("pair", &["tok"])]);
+        assert_eq!(
+            left.rules,
+            [
+                rule("Contracts", &["host"]),
+                rule("Mail", &["pair", "@tok"])
+            ]
+        );
+        assert!(left.remove_worker("kkom").is_empty(), "nothing left to do");
+
+        let mut same = cfg.clone();
+        assert!(same.remove_worker("stranger").is_empty());
+        assert_eq!(same, cfg);
+    }
+
+    #[test]
+    fn normalized_never_turns_a_rule_into_one_that_matches_everything() {
+        let cfg = TeamConfigFile {
+            pools: vec![WorkerPool {
+                name: " reviewers ".into(),
+                workers: vec![" kkom ".into()],
+                ..WorkerPool::default()
+            }],
+            rules: vec![RouteRule {
+                name: " Contracts ".into(),
+                when: RouteMatch {
+                    keywords: vec![" Contract ".into(), "contract".into(), "계약서".into()],
+                    skills: vec!["  ".into()],
+                    ..RouteMatch::default()
+                },
+                send_to: vec![" @kkom ".into(), "@kkom".into(), "host".into()],
+                ..RouteRule::default()
+            }],
+            ..TeamConfigFile::default()
+        };
+        let n = cfg.normalized();
+        assert_eq!(n.pools[0].name, "reviewers");
+        assert_eq!(n.pools[0].workers, ["kkom"]);
+        assert_eq!(n.rules[0].name, "Contracts");
+        assert_eq!(n.rules[0].when.keywords, ["Contract", "계약서"]);
+        assert_eq!(n.rules[0].when.skills, [""], "left for validation");
+        assert_eq!(n.rules[0].send_to, ["@kkom", "host"]);
     }
 
     #[test]

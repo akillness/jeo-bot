@@ -3,12 +3,14 @@
 
 use crate::policy_gate::{assert_no_raw_bot_secrets, validate_bot_slug, PolicyGateError};
 use jeo_bot_types::{
-    parse_execution_mode, HostingConfigFile, TeamApproval, TeamConfigFile, TeamWorker,
-    BOT_AVATAR_IDS, HOSTING_CONFIG_VERSION, MAX_DEVICE_TTL_DAYS, MAX_TEAM_INSTRUCTIONS_CHARS,
-    MAX_TEAM_ITEMS, MAX_TEAM_ITEM_TIMEOUT_SECS, MAX_TEAM_PARALLEL, MAX_TEAM_PRIORITY,
-    MAX_TEAM_RETRIES, MAX_TEAM_SKILL_CHARS, MAX_TEAM_WORKERS, MAX_TEAM_WORKER_HINT_CHARS,
+    parse_execution_mode, HostingConfigFile, RouteRule, TeamApproval, TeamConfigFile, TeamWorker,
+    WorkerPool, BOT_AVATAR_IDS, HOSTING_CONFIG_VERSION, HOST_TARGET, MAX_DEVICE_TTL_DAYS,
+    MAX_OUTLIER_FAILURES, MAX_OUTLIER_REST_SECS, MAX_RULE_TARGETS, MAX_RULE_TERMS,
+    MAX_RULE_TERM_CHARS, MAX_TEAM_INSTRUCTIONS_CHARS, MAX_TEAM_ITEMS, MAX_TEAM_ITEM_TIMEOUT_SECS,
+    MAX_TEAM_NAME_CHARS, MAX_TEAM_PARALLEL, MAX_TEAM_POOLS, MAX_TEAM_PRIORITY, MAX_TEAM_RETRIES,
+    MAX_TEAM_RULES, MAX_TEAM_SKILL_CHARS, MAX_TEAM_WORKERS, MAX_TEAM_WORKER_HINT_CHARS,
     MAX_TEAM_WORKER_SKILLS, MAX_TEAM_WORKER_TITLE_CHARS, MIN_DEVICE_TTL_DAYS,
-    MIN_TEAM_ITEM_TIMEOUT_SECS, TEAM_CONFIG_VERSION,
+    MIN_OUTLIER_REST_SECS, MIN_TEAM_ITEM_TIMEOUT_SECS, TEAM_CONFIG_VERSION, TEAM_POOL,
 };
 use std::fmt::Display;
 use std::ops::RangeInclusive;
@@ -116,6 +118,114 @@ fn check_team(cfg: &TeamConfigFile) -> Result<(), String> {
             return Err(format!("'@{slug}' is listed twice"));
         }
         check_worker(worker).map_err(|e| format!("worker '@{slug}': {e}"))?;
+    }
+    check_range("failures", cfg.outlier.failures, 0..=MAX_OUTLIER_FAILURES)?;
+    check_range(
+        "rest_secs",
+        cfg.outlier.rest_secs,
+        MIN_OUTLIER_REST_SECS..=MAX_OUTLIER_REST_SECS,
+    )?;
+    check_pools(cfg)?;
+    check_rules(cfg)
+}
+
+fn check_pools(cfg: &TeamConfigFile) -> Result<(), String> {
+    if cfg.pools.len() > MAX_TEAM_POOLS {
+        return Err(format!("a team can have at most {MAX_TEAM_POOLS} groups"));
+    }
+    for (idx, pool) in cfg.pools.iter().enumerate() {
+        let taken = cfg.pools[..idx].iter().map(|p| p.name.as_str());
+        check_name(&pool.name, taken).map_err(|e| format!("group {}: {e}", idx + 1))?;
+        check_pool(cfg, pool).map_err(|e| format!("group '{}': {e}", pool.name))?;
+    }
+    Ok(())
+}
+
+fn check_pool(cfg: &TeamConfigFile, pool: &WorkerPool) -> Result<(), String> {
+    // `send_to` could not tell these apart from the whole team, the host or a worker.
+    if [TEAM_POOL, HOST_TARGET].contains(&pool.name.to_lowercase().as_str())
+        || pool.name.starts_with('@')
+    {
+        return Err("this name is reserved; pick another one".to_string());
+    }
+    if pool.workers.is_empty() || pool.workers.len() > MAX_TEAM_WORKERS {
+        return Err(format!("needs 1 to {MAX_TEAM_WORKERS} workers"));
+    }
+    for (idx, slug) in pool.workers.iter().enumerate() {
+        check_on_roster(cfg, slug)?;
+        if pool.workers[..idx].contains(slug) {
+            return Err(format!("'@{slug}' is listed twice"));
+        }
+    }
+    check_range("max_parallel", pool.max_parallel, 1..=MAX_TEAM_PARALLEL)
+}
+
+fn check_rules(cfg: &TeamConfigFile) -> Result<(), String> {
+    if cfg.rules.len() > MAX_TEAM_RULES {
+        return Err(format!("a team can have at most {MAX_TEAM_RULES} rules"));
+    }
+    for (idx, rule) in cfg.rules.iter().enumerate() {
+        let taken = cfg.rules[..idx].iter().map(|r| r.name.as_str());
+        check_name(&rule.name, taken).map_err(|e| format!("rule {}: {e}", idx + 1))?;
+        check_rule(cfg, rule).map_err(|e| format!("rule '{}': {e}", rule.name))?;
+    }
+    let mut before_last = cfg.rules.iter().filter(|r| r.enabled).rev().skip(1);
+    match before_last.find(|r| r.when.is_catch_all()) {
+        Some(rule) => Err(format!("rules after '{}' can never match", rule.name)),
+        None => Ok(()),
+    }
+}
+
+fn check_rule(cfg: &TeamConfigFile, rule: &RouteRule) -> Result<(), String> {
+    for (field, terms) in [
+        ("keywords", &rule.when.keywords),
+        ("skills", &rule.when.skills),
+    ] {
+        if terms.len() > MAX_RULE_TERMS {
+            return Err(format!("{field} can have at most {MAX_RULE_TERMS} entries"));
+        }
+        for term in terms {
+            if term.trim().is_empty() {
+                return Err(format!("{field} must not be blank"));
+            }
+            check_text(field, term, MAX_RULE_TERM_CHARS, false)?;
+        }
+    }
+    if rule.send_to.is_empty() || rule.send_to.len() > MAX_RULE_TARGETS {
+        return Err(format!("send_to needs 1 to {MAX_RULE_TARGETS} targets"));
+    }
+    for target in &rule.send_to {
+        if let Some(slug) = target.strip_prefix('@') {
+            if cfg.is_host(slug) {
+                return Err(format!("send_to: write '{HOST_TARGET}' for the host bot"));
+            }
+            check_on_roster(cfg, slug).map_err(|e| format!("send_to: {e}"))?;
+        } else if ![TEAM_POOL, HOST_TARGET].contains(&target.as_str())
+            && !cfg.pools.iter().any(|p| p.name == *target)
+        {
+            check_text("send_to", target, MAX_TEAM_NAME_CHARS, false)?;
+            return Err(format!("send_to: there is no group '{target}'"));
+        }
+    }
+    Ok(())
+}
+
+fn check_on_roster(cfg: &TeamConfigFile, slug: &str) -> Result<(), String> {
+    validate_bot_slug(slug).map_err(|e| e.to_string())?;
+    match cfg.worker(slug) {
+        Some(_) => Ok(()),
+        None => Err(format!("'@{slug}' is not on the team")),
+    }
+}
+
+/// Names of rules and groups: short, on one line and unique, ignoring case.
+fn check_name<'a>(name: &str, mut taken: impl Iterator<Item = &'a str>) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("needs a name".to_string());
+    }
+    check_text("name", name, MAX_TEAM_NAME_CHARS, false)?;
+    if taken.any(|t| t.to_lowercase() == name.to_lowercase()) {
+        return Err(format!("the name '{name}' is used twice"));
     }
     Ok(())
 }
@@ -275,7 +385,7 @@ fn check_text(name: &str, text: &str, max_chars: usize, multiline: bool) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jeo_bot_types::team_templates;
+    use jeo_bot_types::{team_templates, RequestLang, RouteMatch, TeamRouting};
 
     fn worker(slug: &str) -> TeamWorker {
         TeamWorker {
@@ -386,6 +496,160 @@ mod tests {
         for (field, edit) in bad {
             assert!(team_error(edit).contains(field), "{field}");
         }
+    }
+
+    /// The example with everything set from the routing design.
+    const FULL_EXAMPLE: &str = r#"{
+      "version": 1, "enabled": true, "host_slug": "jeo",
+      "workers": [
+        {"slug": "dalkak", "title": "Coder", "skills": ["code", "bug", "코드", "버그"], "allow_coding": true},
+        {"slug": "kkom", "title": "Reviewer", "skills": ["review", "검토"]},
+        {"slug": "kkom2", "title": "Second reviewer", "skills": ["review", "검토"], "priority": 3},
+        {"slug": "tok", "title": "Writer", "skills": ["email", "메일"]}
+      ],
+      "pools": [
+        {"name": "reviewers", "workers": ["kkom", "kkom2"], "lb": "least_busy", "max_parallel": 2}
+      ],
+      "rules": [
+        {"name": "Contracts", "when": {"keywords": ["contract", "계약서"]}, "send_to": ["reviewers", "@tok"]},
+        {"name": "English mail", "when": {"skills": ["email"], "lang": "other"}, "send_to": ["@tok"]}
+      ]
+    }"#;
+
+    fn full() -> TeamConfigFile {
+        serde_json::from_str(FULL_EXAMPLE).expect("design example")
+    }
+
+    #[test]
+    fn the_design_examples_are_valid_teams() {
+        let cfg = full();
+        validate_team_config(&cfg).expect("everything set");
+        assert_eq!(cfg.pools[0].lb, TeamRouting::LeastBusy);
+        assert_eq!(cfg.rules[1].when.lang, Some(RequestLang::Other));
+        let zero = r#"{"enabled": true, "host_slug": "jeo", "workers": [{"slug": "scout"}, {"slug": "dev"}]}"#;
+        validate_team_config(&serde_json::from_str(zero).expect("json")).expect("zero config");
+
+        // The cleaned-up team is valid whoever leaves; without the clean-up it is not.
+        for slug in ["kkom", "kkom2", "tok"] {
+            let mut left = cfg.clone();
+            assert!(!left.remove_worker(slug).is_empty(), "{slug}");
+            validate_team_config(&left).unwrap_or_else(|e| panic!("{slug}: {e}"));
+            let mut careless = cfg.clone();
+            careless.workers.retain(|w| w.slug != slug);
+            let err = validate_team_config(&careless).expect_err(slug);
+            assert!(err.to_string().contains(&format!("'@{slug}' is not on")));
+        }
+    }
+
+    #[test]
+    fn rules_and_groups_are_bounded() {
+        fn pool(name: &str) -> WorkerPool {
+            WorkerPool {
+                name: name.into(),
+                workers: vec!["kkom".into()],
+                ..WorkerPool::default()
+            }
+        }
+        fn rule(name: &str) -> RouteRule {
+            RouteRule {
+                name: name.into(),
+                when: RouteMatch {
+                    keywords: vec!["x".into()],
+                    ..RouteMatch::default()
+                },
+                send_to: vec!["host".into()],
+                ..RouteRule::default()
+            }
+        }
+        fn many<T>(n: usize, make: impl Fn(&str) -> T) -> Vec<T> {
+            (0..n).map(|i| make(&format!("n{i}"))).collect()
+        }
+        let long = "가".repeat(48);
+
+        let mut max = full();
+        max.pools = many(MAX_TEAM_POOLS, pool);
+        max.pools[0].name = long.clone();
+        max.pools[0].max_parallel = 3;
+        max.rules = many(MAX_TEAM_RULES, rule);
+        max.rules[0].name = long.clone();
+        max.rules[0].when.keywords = (0..16).map(|i| format!("{i}")).collect();
+        max.rules[0].when.skills = vec![long.clone()];
+        max.rules[0].send_to = vec![long, "@tok".into(), "team".into(), "host".into()];
+        max.outlier.failures = 10;
+        max.outlier.rest_secs = 1_800;
+        validate_team_config(&max).expect("limits are inclusive");
+        max.outlier.failures = 0;
+        max.outlier.rest_secs = 10;
+        validate_team_config(&max).expect("lower limits too");
+
+        type Edit = fn(&mut TeamConfigFile);
+        let bad: [(&str, Edit); 27] = [
+            ("between 0 and 10", |c| c.outlier.failures = 11),
+            ("between 10 and 1800", |c| c.outlier.rest_secs = 9),
+            ("between 10 and 1800", |c| c.outlier.rest_secs = 1_801),
+            ("at most 8 groups", |c| c.pools = many(9, pool)),
+            ("at most 16 rules", |c| c.rules = many(17, rule)),
+            ("group 1: needs a name", |c| c.pools[0].name = " ".into()),
+            ("at most 48", |c| c.pools[0].name = "x".repeat(49)),
+            ("control", |c| c.pools[0].name = "a\nb".into()),
+            ("used twice", |c| c.pools.push(pool("Reviewers"))),
+            ("reserved", |c| c.pools.push(pool("Team"))),
+            ("reserved", |c| c.pools.push(pool("host"))),
+            ("reserved", |c| c.pools.push(pool("@kkom"))),
+            ("needs 1 to 16", |c| c.pools[0].workers.clear()),
+            ("listed twice", |c| c.pools[0].workers.push("kkom".into())),
+            ("'@ghost' is not on", |c| {
+                c.pools[0].workers.push("ghost".into())
+            }),
+            ("'@jeo' is not on", |c| {
+                c.pools[0].workers.push("jeo".into())
+            }),
+            ("max_parallel", |c| c.pools[0].max_parallel = 0),
+            ("max_parallel", |c| c.pools[0].max_parallel = 4),
+            ("rule 1: needs a name", |c| c.rules[0].name.clear()),
+            ("used twice", |c| c.rules[1].name = "contracts".into()),
+            ("keywords can have at most 16", |c| {
+                c.rules[0].when.keywords = vec!["x".into(); 17]
+            }),
+            ("skills must not be blank", |c| {
+                c.rules[0].when.skills = vec![" ".into()]
+            }),
+            ("at most 48", |c| {
+                c.rules[0].when.skills = vec!["x".repeat(49)]
+            }),
+            ("needs 1 to 4 targets", |c| c.rules[0].send_to.clear()),
+            ("needs 1 to 4 targets", |c| {
+                c.rules[0].send_to = vec!["host".into(); 5]
+            }),
+            ("no group 'Reviewers'", |c| {
+                c.rules[0].send_to = vec!["Reviewers".into()]
+            }),
+            ("write 'host'", |c| c.rules[0].send_to = vec!["@jeo".into()]),
+        ];
+        for (text, edit) in bad {
+            let mut cfg = full();
+            edit(&mut cfg);
+            let err = validate_team_config(&cfg).expect_err(text).to_string();
+            assert!(err.contains(text), "{text}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_default_rule_must_be_the_last_enabled_one() {
+        let mut cfg = full();
+        cfg.rules[0].when = RouteMatch::default();
+        let err = validate_team_config(&cfg).expect_err("hides a rule");
+        assert!(err
+            .to_string()
+            .contains("rules after 'Contracts' can never match"));
+        cfg.rules[1].enabled = false;
+        validate_team_config(&cfg).expect("the rule behind it is switched off");
+        cfg.rules[1].enabled = true;
+        cfg.rules[0].enabled = false;
+        validate_team_config(&cfg).expect("the default rule is switched off");
+        cfg.rules[0].enabled = true;
+        cfg.rules.swap(0, 1);
+        validate_team_config(&cfg).expect("last is where it belongs");
     }
 
     #[test]
