@@ -8614,21 +8614,26 @@ fn handle_ui_sessions_update(
             );
         }
     };
-    if matches!(workspace, Some(Some(_))) {
-        let target_bot = bot_slug.as_deref().unwrap_or(&existing.bot_slug);
-        if home
+    // Coding runs default to the stored workspace, so moving a session must not carry one onto a
+    // full-access bot either.
+    let target_bot = bot_slug.as_deref().unwrap_or(&existing.bot_slug);
+    let brings_workspace = match &workspace {
+        Some(ws) => ws.is_some(),
+        None => existing.workspace.is_some() && target_bot != existing.bot_slug,
+    };
+    if brings_workspace
+        && home
             .load_bot(target_bot)
             .is_ok_and(|b| b.access_mode == AccessMode::Full)
-        {
-            return write_ui_json_scrub(
-                stream,
-                403,
-                "Forbidden",
-                &json!({ "error": "setting workspace on a full-access bot session over HTTP is forbidden" }),
-                &[],
-                Some(server_token),
-            );
-        }
+    {
+        return write_ui_json_scrub(
+            stream,
+            403,
+            "Forbidden",
+            &json!({ "error": "setting workspace on a full-access bot session over HTTP is forbidden" }),
+            &[],
+            Some(server_token),
+        );
     }
     let updated = match orch.session_update(
         id,
@@ -17510,11 +17515,16 @@ exit 0
         // Leaving a room also drops a load that is still in flight for it.
         has("leaveRoom", "state.roomFetchSeq += 1");
         has("switchBot", "leaveRoom()");
+        for deletes in ["applyOrchPayload", "deleteSession", "removeRoom"] {
+            has(deletes, "leaveRoom()");
+        }
         has("postRoomMessage", "body.thinking = sess.thinking");
+        has("postRoomMessage", "await reloadActiveRoom()");
         has("handleSseJson", "reloadActiveRoom()");
         has("handleSseJson", "selectTask(state.selectedTaskId)");
         has("createBot", "switchBot(created.slug, false)");
         has("removeBot", "switchBot(state.bots[0].slug, false)");
+        has("applySnapshot", "switchBot(next, false)");
 
         // Model lists load for the chat view, and archived sessions can be opened read-only.
         has("setActiveView", "next === \"jev\" || next === \"chat\"");
@@ -17531,6 +17541,19 @@ exit 0
         has("renderThread", "reconcileChildren(dom.threadList");
         has("renderRoomThread", "reconcileChildren(dom.threadList");
         has("renderFleetBots", "captureActionFocus(dom.fleetBotsGrid)");
+        has("renderRoomThread", "captureActionFocus(dom.roomStatusBar)");
+
+        // A press ends on keyup and on a context menu too, and only a field's focusout flushes:
+        // a rebuilt card's button also loses focus, which would render in a loop.
+        has("bindEvents", "e.key === \" \" ? e.target : null");
+        has(
+            "bindEvents",
+            "[\"pointerup\", \"pointercancel\", \"keyup\", \"contextmenu\", \"change\"]",
+        );
+        has(
+            "bindEvents",
+            "if (isEditableElement(e.target)) flushHeldCards();",
+        );
     }
 
     /// UI server on a home with a mock bot (`sec`), an `agy` CLI that is signed in and a `claude`
@@ -17820,6 +17843,98 @@ esac"#,
             "{json}"
         );
         assert_eq!(plan["model"], "gemini-4-neon-high", "{json}");
+        ui.stop();
+    }
+
+    /// The stored session path gets the checks of a posted one on every run, not only when saved.
+    #[test]
+    #[cfg(unix)]
+    fn stored_session_workspace_is_validated_again_for_each_coding_run() {
+        let ui = AgentUi::start("sess-ws-recheck");
+        let ws = ui.base.join("ws-session");
+        fs::create_dir_all(&ws).unwrap();
+        let sid = ui.create_session(&json!({
+            "title": "Repo", "kind": "direct", "bot_slug": "sec", "workspace": ws.to_string_lossy(),
+        }));
+        let run = || {
+            ui.post(
+                "/api/ui/code",
+                &json!({ "bot": "sec", "prompt": "x", "session_id": sid, "agent": "agy", "dry_run": true }),
+            )
+        };
+        assert_eq!(run().0, 200);
+
+        // The directory is swapped for a link into the config home after the session was saved.
+        fs::remove_dir(&ws).unwrap();
+        std::os::unix::fs::symlink(&ui.home.root, &ws).unwrap();
+        let (status, json) = run();
+        assert_eq!(status, 400, "{json}");
+        let err = json["error"].as_str().unwrap();
+        assert!(err.contains("forbidden config root"), "{json}");
+
+        fs::remove_file(&ws).unwrap();
+        let (status, json) = run();
+        assert_eq!(status, 400, "{json}");
+        assert!(
+            !json.to_string().contains(&*ws.to_string_lossy()),
+            "raw session workspace leaked: {json}"
+        );
+        ui.stop();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn session_workspace_cannot_be_moved_onto_a_full_access_bot() {
+        let ui = AgentUi::start("sess-ws-full");
+        let ws = ui.base.join("ws-session");
+        fs::create_dir_all(&ws).unwrap();
+        for (slug, access_mode) in [("boss", AccessMode::Full), ("peer", AccessMode::Readonly)] {
+            BotOrchestrator::new(ui.home.clone())
+                .create_bot(CreateBotParams {
+                    name: slug.into(),
+                    slug: Some(slug.into()),
+                    description: None,
+                    access_mode,
+                    workspace: ws.clone(),
+                    model: None,
+                    provider: Some("mock".into()),
+                    agent: None,
+                    role: None,
+                    orca_account: None,
+                    managed_account: None,
+                    coding_workspace: None,
+                    thinking: None,
+                    template_id: None,
+                    soul: None,
+                    tools_allow: None,
+                    skills_allow: None,
+                    skills_dirs: None,
+                    allow_mcp_in_readonly: false,
+                })
+                .unwrap();
+        }
+        let with_ws = ui.create_session(&json!({
+            "title": "Repo", "kind": "direct", "bot_slug": "sec", "workspace": ws.to_string_lossy(),
+        }));
+        let plain = ui.create_session(&json!({
+            "title": "Plain", "kind": "direct", "bot_slug": "sec",
+        }));
+        for (sid, body, want) in [
+            (&with_ws, json!({ "bot_slug": "boss" }), 403),
+            (&with_ws, json!({ "bot_slug": "sec", "mode": "auto" }), 200),
+            (&with_ws, json!({ "bot_slug": "peer" }), 200),
+            (
+                &with_ws,
+                json!({ "bot_slug": "boss", "workspace": null }),
+                200,
+            ),
+            (&plain, json!({ "bot_slug": "boss" }), 200),
+            // Already on the full-access bot and without a workspace: ordinary edits still work.
+            (&plain, json!({ "bot_slug": "boss", "mode": "auto" }), 200),
+        ] {
+            let (status, json) = ui.post(&format!("/api/ui/sessions/{sid}/update"), &body);
+            assert_eq!(status, want, "{body}: {json}");
+        }
         ui.stop();
     }
 
