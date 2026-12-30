@@ -3366,7 +3366,8 @@ fn parse_first_json_matching(
     None
 }
 
-pub(crate) fn parse_first_json_object(s: &str) -> Option<serde_json::Value> {
+/// The first JSON object in a model's answer, whatever text or code fence is around it.
+pub fn parse_first_json_object(s: &str) -> Option<serde_json::Value> {
     parse_first_json_matching(s, '{', serde_json::Value::is_object)
 }
 

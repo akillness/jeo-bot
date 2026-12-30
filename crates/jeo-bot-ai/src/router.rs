@@ -2748,7 +2748,8 @@ fn classify_failure(err: &AiError) -> FailureAction {
     }
 }
 
-fn failure_code(err: &AiError) -> String {
+/// Short, stable name of an error, for logs and for the choice of what to try next.
+pub fn failure_code(err: &AiError) -> String {
     match err {
         AiError::HttpStatus { status, .. } => format!("http_{status}"),
         AiError::Timeout { .. } => "timeout".to_string(),

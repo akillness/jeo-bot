@@ -7,10 +7,10 @@ use chrono::Utc;
 use jeo_bot_policy::redact_and_collapse_single_line;
 use jeo_bot_types::{
     Acceptance, AgentRole, AttemptOutcome, DelegationAttempt, DelegationState, ItemAction,
-    OwnerQuestion, TaskExecutionOptions, HOST_TARGET, MAX_LIVE_TEAM_TASKS,
+    OwnerQuestion, RouteReason, TaskExecutionOptions, HOST_TARGET, MAX_LIVE_TEAM_TASKS,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// How many attempts per worker its health is computed from.
@@ -80,6 +80,28 @@ pub(crate) fn create_v10_schema(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// What a team run adds to the conversation of its session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunExchange {
+    pub request: String,
+    pub result: Option<String>,
+    pub state: DelegationState,
+    pub created_at: String,
+}
+
+/// A team task that is queued or running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTeamTask {
+    pub run_id: String,
+    pub bot_slug: String,
+    /// Waits for a free slot; otherwise it is running.
+    pub queued: bool,
+    /// The task does an item; otherwise it plans or sums up.
+    pub is_item: bool,
+    /// The group the item was routed through, if any.
+    pub pool: Option<String>,
+}
+
 /// Which queued team tasks may start now. The limits are checked again when a task is
 /// claimed, because the owner can confirm a parked one long after it was created.
 pub(crate) struct TeamClaimGate {
@@ -135,6 +157,29 @@ pub(super) fn live_team_tasks(conn: &Connection) -> Result<i64, StoreError> {
 }
 
 impl StateDb {
+    /// Team tasks that use an executor slot now or will take the next free one, over all runs.
+    pub fn list_live_team_tasks(&self) -> Result<Vec<LiveTeamTask>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.delegation_id, t.bot_slug, i.id IS NOT NULL, i.route_json,
+                    t.state = 'queued'
+             FROM tasks t LEFT JOIN delegation_items i ON i.task_id = t.id
+             WHERE t.delegation_id IS NOT NULL AND t.state IN ('queued','running')
+             ORDER BY t.id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let route: Option<String> = r.get(3)?;
+            let route = route.and_then(|s| serde_json::from_str::<RouteReason>(&s).ok());
+            Ok(LiveTeamTask {
+                run_id: r.get(0)?,
+                bot_slug: r.get(1)?,
+                queued: r.get(4)?,
+                is_item: r.get(2)?,
+                pool: route.and_then(|r| r.pool),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Close an attempt. Returns `false` when it was closed already; the first outcome stays.
     /// `cool_until` (Unix seconds) keeps new items off the attempt's lane until then.
     pub fn finish_attempt(
@@ -268,6 +313,61 @@ impl StateDb {
                                AND t.state IN ('queued','running','needs_confirm'))",
             question.map(OwnerQuestion::as_str),
         )
+    }
+
+    /// Items of a run whose outcome is not frozen yet. An item can look finished, because its
+    /// task is, and still be open: nobody has judged the result.
+    pub fn unfrozen_item_ids(&self, run_id: &str) -> Result<BTreeSet<i64>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM delegation_items WHERE delegation_id = ?1 AND final_state IS NULL",
+        )?;
+        let ids = stmt.query_map(params![run_id], |r| r.get(0))?;
+        Ok(ids.collect::<Result<_, _>>()?)
+    }
+
+    /// Put an item whose attempt ended without a usable result back to `waiting`, so that it
+    /// can be routed again. A compare-and-swap on the attempt: returns `false` when the item
+    /// has moved on, still runs or is frozen.
+    pub fn reopen_item(&self, item_id: i64, attempt: u32) -> Result<bool, StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_reopen_item", |conn| {
+            let run = self.require_run_of_item(item_id)?;
+            let changed = conn.execute(
+                "UPDATE delegation_items SET task_id = NULL, updated_at = ?3
+                 WHERE id = ?1 AND attempt = ?2 AND task_id IS NOT NULL AND final_state IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = delegation_items.task_id
+                                   AND t.state IN ('queued','running','needs_confirm'))",
+                params![item_id, attempt, ts],
+            )? > 0;
+            if changed {
+                touch_run(conn, &run.id, &ts)?;
+            }
+            Ok(changed)
+        })
+    }
+
+    /// The finished team runs of a chat session, newest first, as one exchange each.
+    pub fn list_session_run_exchanges(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<RunExchange>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT request_text, result_text, state, created_at FROM delegations
+             WHERE session_id = ?1 AND state IN ('done','failed','cancelled')
+             ORDER BY created_at DESC, id DESC LIMIT ?2",
+        )?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![session_id, limit], |r| {
+            let state: String = r.get(2)?;
+            Ok(RunExchange {
+                request: r.get(0)?,
+                result: r.get(1)?,
+                state: DelegationState::parse(&state).unwrap_or(DelegationState::Failed),
+                created_at: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Record whether an item's result meets its checks. Returns whether that changed anything.

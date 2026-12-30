@@ -30,7 +30,7 @@ use std::str::FromStr;
 mod routing;
 use routing::live_team_tasks;
 pub(crate) use routing::{create_v10_schema, TeamClaimGate};
-pub use routing::{ITEM_NEEDS_OWNER, RECENT_ATTEMPTS_PER_WORKER};
+pub use routing::{LiveTeamTask, RunExchange, ITEM_NEEDS_OWNER, RECENT_ATTEMPTS_PER_WORKER};
 
 pub const DELEGATIONS_MAX_TERMINAL_RUNS: usize = 200;
 /// Longest stored copy of a run or item result.

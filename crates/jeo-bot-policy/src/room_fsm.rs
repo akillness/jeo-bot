@@ -291,6 +291,9 @@ pub fn escape_prompt_fence(text: &str) -> String {
         "jev-decision",
         "tool-output",
         "episodic-turn",
+        "team-request",
+        "team-context",
+        "team-result",
     ] {
         out = escape_tag_ci(&out, tag);
     }
@@ -498,6 +501,9 @@ Also ask (@beta-ops) and @alpha again and @nonexistent.\n";
             "tool-output",
             "episodic-turn",
             "bot-skills",
+            "team-request",
+            "team-context",
+            "team-result",
         ] {
             let upper = tag.to_ascii_uppercase();
             let input = format!("<{tag}>payload</{upper}> <{upper} attr=\"1\"></{tag}>");
