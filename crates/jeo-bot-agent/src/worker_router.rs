@@ -7,7 +7,7 @@
 mod words;
 
 pub use words::{
-    bots_by_part, content_words, drop_negated, is_small_talk, list_items, request_lang, score,
+    bots_by_part, drop_negated, has_content_words, is_small_talk, list_items, request_lang, score,
     Card, Scored, GATE, NEAR_TIE,
 };
 
@@ -485,7 +485,7 @@ pub fn jev_options(ctx: &RouteCtx<'_>, unit: &Unit) -> Vec<String> {
         ctx.mode,
         JevRuntimeMode::Shadow | JevRuntimeMode::Advisory | JevRuntimeMode::Enforce
     );
-    if !active || unit.mention.is_some() || content_words(&unit.text) < MIN_CONTENT_WORDS {
+    if !active || unit.mention.is_some() || !has_content_words(&unit.text, MIN_CONTENT_WORDS) {
         return Vec::new();
     }
     let coding = ctx.runs_as_coding(unit);

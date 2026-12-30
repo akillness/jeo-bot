@@ -5,7 +5,7 @@
 
 use crate::skill_router::{
     extract_raw_tokens, has_cjk, is_approval_only, normalize_term, split_script_boundaries,
-    tokenize_parts,
+    tokenize_parts, STOPWORDS,
 };
 use jeo_bot_jev::clip_head_tail;
 use jeo_bot_types::{team_templates, RequestLang, TeamWorker};
@@ -77,13 +77,48 @@ fn words(text: &str) -> BTreeSet<String> {
     tokenize_parts(text, true, None).into_iter().collect()
 }
 
-/// Every word of `text` in the form the cards use, short words and stop words included.
-fn all_words(text: &str) -> Vec<String> {
-    split_script_boundaries(text)
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(normalize_term)
-        .collect()
+/// The words of a text in the form the cards use. Finding that form is the slow part of a
+/// decision, so a request is read once for phrases and single words.
+struct Reading {
+    /// Short words and stop words included.
+    words: Vec<String>,
+    /// Same length: whether `tokenize_parts` keeps the word.
+    counts: Vec<bool>,
+}
+
+impl Reading {
+    fn new(text: &str) -> Self {
+        let split = split_script_boundaries(text);
+        let parts = split.split(|c: char| !c.is_alphanumeric());
+        let (words, counts) = parts
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let word = normalize_term(part);
+                let stop = |w: &str| STOPWORDS.contains(&w);
+                let counts = word.chars().nth(1).is_some()
+                    && !stop(&word)
+                    && !stop(part.to_lowercase().as_str());
+                (word, counts)
+            })
+            .unzip();
+        Self { words, counts }
+    }
+
+    /// At most `MAX_TERMS` different words that count, from both ends of a long text.
+    fn terms(&self) -> Vec<&str> {
+        let mut seen = BTreeSet::new();
+        let mut terms: Vec<&str> = self
+            .words
+            .iter()
+            .zip(&self.counts)
+            .filter(|(word, counts)| **counts && seen.insert(word.as_str()))
+            .map(|(word, _)| word.as_str())
+            .collect();
+        if terms.len() > MAX_TERMS {
+            terms.drain(MAX_TERMS - TAIL_TERMS..terms.len() - TAIL_TERMS);
+        }
+        terms
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -91,11 +126,23 @@ struct Skill {
     word: String,
     cjk: bool,
     chars: usize,
+    /// Bytes of `word` without a final "e": "translate" and "translation" share the rest.
+    stem: usize,
     /// As the owner wrote it.
     own: String,
 }
 
 impl Skill {
+    fn new(word: String, own: &str) -> Self {
+        Self {
+            cjk: has_cjk(&word),
+            chars: word.chars().count(),
+            stem: word.strip_suffix('e').unwrap_or(&word).len(),
+            word,
+            own: own.to_string(),
+        }
+    }
+
     fn weight(&self, term: &Term) -> f64 {
         if term.word == self.word {
             return 1.0;
@@ -111,8 +158,7 @@ impl Skill {
             }
             return 0.0;
         }
-        let stem = self.word.strip_suffix('e').unwrap_or(&self.word);
-        if stem.len() >= 4 && term.word.starts_with(stem) {
+        if self.stem >= 4 && term.word.starts_with(&self.word[..self.stem]) {
             W_HEAD
         } else {
             0.0
@@ -131,7 +177,7 @@ struct Phrase {
 
 impl Phrase {
     fn new(own: &str) -> Self {
-        let words = all_words(own);
+        let words = Reading::new(own).words;
         Self {
             // Korean endings stay on: 할 일 must not become 할.
             joined: squeeze(own),
@@ -143,7 +189,7 @@ impl Phrase {
 
     /// Korean puts spaces where it likes, so 할일 is 할 일. English words must follow each
     /// other, or the "look up" in "outlook update" would count.
-    fn is_in(&self, text: &FlatText) -> bool {
+    fn is_in(&self, text: &FlatText<'_>) -> bool {
         if self.words.is_empty() {
             return false;
         }
@@ -161,31 +207,36 @@ impl Phrase {
     }
 }
 
+/// Lower case, letters and digits only.
 fn squeeze(text: &str) -> String {
-    text.to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect()
+    let mut out = String::with_capacity(text.len());
+    squeeze_into(&mut out, text);
+    out
+}
+
+fn squeeze_into(out: &mut String, text: &str) {
+    let letters = text.chars().filter(|c| c.is_alphanumeric());
+    out.extend(letters.flat_map(char::to_lowercase));
 }
 
 /// A text prepared for phrase matching.
-struct FlatText {
-    words: Vec<String>,
+struct FlatText<'a> {
+    words: &'a [String],
     squeezed: String,
     /// Where a word begins in `squeezed`.
     starts: Vec<usize>,
 }
 
-impl FlatText {
-    fn new(text: &str) -> Self {
+impl<'a> FlatText<'a> {
+    fn new(text: &str, words: &'a [String]) -> Self {
         let mut squeezed = String::with_capacity(text.len());
         let mut starts = Vec::new();
         for word in text.split_whitespace() {
             starts.push(squeezed.len());
-            squeezed.push_str(&squeeze(word));
+            squeeze_into(&mut squeezed, word);
         }
         Self {
-            words: all_words(text),
+            words,
             squeezed,
             starts,
         }
@@ -235,12 +286,7 @@ impl Card {
                 continue;
             }
             for word in tokenize_parts(own, false, None) {
-                card.skills.push(Skill {
-                    cjk: has_cjk(&word),
-                    chars: word.chars().count(),
-                    word,
-                    own: own.clone(),
-                });
+                card.skills.push(Skill::new(word, own));
             }
         }
         if skills.is_empty() {
@@ -339,7 +385,8 @@ fn score_with(cards: &[Card], text: &str, skills: &[String], action_boost: f64) 
     let mut raw = vec![0.0; cards.len()];
 
     // A matched phrase uses up its words, so "code review" does not also count as "code".
-    let flat = FlatText::new(&clean);
+    let reading = Reading::new(&clean);
+    let flat = FlatText::new(&clean, &reading.words);
     let mut used: BTreeSet<&str> = BTreeSet::new();
     for (i, card) in cards.iter().enumerate() {
         for phrase in card.phrases.iter().filter(|p| p.is_in(&flat)) {
@@ -350,12 +397,11 @@ fn score_with(cards: &[Card], text: &str, skills: &[String], action_boost: f64) 
             used.insert(&phrase.joined);
         }
     }
-    let seen = request_terms(&clean);
+    let seen = reading.terms();
     let mut terms: Vec<Term> = seen
         .iter()
-        .filter(|w| !used.contains(w.as_str()))
-        .cloned()
-        .map(Term::new)
+        .filter(|w| !used.contains(*w))
+        .map(|w| Term::new(w.to_string()))
         .collect();
     let spoken = terms.len();
     for word in skills.iter().flat_map(|s| tokenize_parts(s, true, None)) {
@@ -414,7 +460,7 @@ fn score_with(cards: &[Card], text: &str, skills: &[String], action_boost: f64) 
         }
     }
     for (i, card) in cards.iter().enumerate() {
-        if card.avoid.iter().any(|w| seen.contains(w)) {
+        if card.avoid.iter().any(|w| seen.contains(&w.as_str())) {
             raw[i] *= AVOID;
         }
         out[i].fit = raw[i] / (raw[i] + 1.0);
@@ -481,20 +527,14 @@ impl<'a> Hit<'a> {
     }
 }
 
-/// At most `MAX_TERMS` different words, from both ends of a long text.
-fn request_terms(clean: &str) -> Vec<String> {
+/// Whether a text has at least `least` words that could tell which bot is meant.
+pub fn has_content_words(text: &str, least: usize) -> bool {
+    let clean = drop_negated(&clip_head_tail(text, HEAD_CHARS, TAIL_CHARS));
     let mut seen = BTreeSet::new();
-    let mut terms = tokenize_parts(clean, true, None);
-    terms.retain(|t| seen.insert(t.clone()));
-    if terms.len() > MAX_TERMS {
-        terms.drain(MAX_TERMS - TAIL_TERMS..terms.len() - TAIL_TERMS);
-    }
-    terms
-}
-
-/// Words that could tell which bot is meant.
-pub fn content_words(text: &str) -> usize {
-    request_terms(&drop_negated(&clip_head_tail(text, HEAD_CHARS, TAIL_CHARS))).len()
+    clean.split_whitespace().any(|word| {
+        seen.extend(words(word));
+        seen.len() >= least
+    })
 }
 
 /// `Ko` when at least 30% of the letters are Hangul.
@@ -557,11 +597,13 @@ fn ends_a_clause(word: &str) -> bool {
 
 /// "ok", "고마워": nothing to delegate.
 pub fn is_small_talk(text: &str) -> bool {
-    let words = extract_raw_tokens(text);
-    !words.is_empty()
+    let mut words = text
+        .split_whitespace()
+        .flat_map(extract_raw_tokens)
+        .peekable();
+    words.peek().is_some()
         && words
-            .iter()
-            .all(|w| SMALL_TALK.contains(&w.as_str()) || is_approval_only(std::slice::from_ref(w)))
+            .all(|w| SMALL_TALK.contains(&w.as_str()) || is_approval_only(std::slice::from_ref(&w)))
 }
 
 /// The numbered or bulleted lines of a text.

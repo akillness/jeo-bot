@@ -296,8 +296,8 @@ fn language_small_talk_and_lists() {
         list_items("1. a\n 2) b\n- c\n* d\n• e\n-f\n3.\n2026. x"),
         ["a", "b", "c", "d", "e"]
     );
-    assert!(content_words("hello") < 2 && content_words("research this") < 2);
-    assert!(content_words("견적서 봐줘") >= 2);
+    assert!(!has_content_words("hello", 2) && !has_content_words("research this", 2));
+    assert!(has_content_words("견적서 봐줘", 2) && !has_content_words("리뷰, 리뷰", 2));
 }
 
 #[test]
@@ -1404,7 +1404,14 @@ fn one_decision_takes_less_than_two_milliseconds() {
         mode: Off,
         tried: &[],
     };
-    let long = "견적서 내용을 자세히 검토해주고 거래처에 답장도 써줘. ".repeat(60);
+    // Real sentences, all different.
+    let long: String = TEAM_ROUTE_SETS
+        .iter()
+        .flat_map(|(_, set)| set.lines())
+        .filter_map(|line| line.split_once('\t'))
+        .flat_map(|(_, request)| [request, ". "])
+        .collect();
+    let long: String = long.chars().take(2_000).collect();
     for (label, text) in [
         ("short", "이 코드 리뷰해줘"),
         ("2,000 characters", long.as_str()),
