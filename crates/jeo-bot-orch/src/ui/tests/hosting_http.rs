@@ -454,6 +454,12 @@ const MUTATIONS: &[(&str, bool)] = &[
     ("/api/ui/team/route-preview", true),
     ("/api/ui/team/runs/t1/approve", true),
     ("/api/ui/team/runs/t1/cancel", true),
+    ("/api/ui/team/runs/t1/items/2/resolve", true),
+    ("/api/ui/team/runs/t1/items/2/worker", true),
+    ("/api/ui/team/runs/t1/items/2/delete", false),
+    ("/api/ui/team/runs/t1/items/x/resolve", false),
+    ("/api/ui/team/runs/t1/items//resolve", false),
+    ("/api/ui/team/runs/t1/items/2/resolve/more", false),
     // Hosting and other devices.
     ("/api/ui/hosting/config", false),
     ("/api/ui/hosting/pair-code", false),

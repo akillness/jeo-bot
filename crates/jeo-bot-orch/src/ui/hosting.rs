@@ -232,7 +232,13 @@ pub(crate) fn remote_may_post(path: &str, own_device_id: Option<&str>) -> bool {
         return action == "reset-chat";
     }
     if let Some((_, action)) = item(path, "/api/ui/team/runs/") {
-        return matches!(action, "approve" | "cancel");
+        // The answers to a run: approve or cancel it, and settle one of its parts.
+        let part = action
+            .strip_prefix("items/")
+            .and_then(|rest| rest.split_once('/'))
+            .filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        return matches!(action, "approve" | "cancel")
+            || part.is_some_and(|(_, verb)| matches!(verb, "resolve" | "worker"));
     }
     if let Some((id, action)) = item(path, "/api/ui/hosting/devices/") {
         return action == "revoke" && own_device_id == Some(id);

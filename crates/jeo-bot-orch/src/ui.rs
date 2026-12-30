@@ -222,6 +222,7 @@ struct BotUpdateCacheEntry {
 struct OrchUpdateCacheEntry {
     orch_ver: u64,
     latest_room_seq: i64,
+    team_mark: String,
     active_token: Option<String>,
     data: Arc<String>,
 }
@@ -273,11 +274,13 @@ impl SseBroadcastCache {
         &self,
         orch_ver: u64,
         latest_room_seq: i64,
+        team_mark: &str,
         active_token: Option<&str>,
     ) -> Option<Arc<String>> {
         let entry = self.orch_update.as_ref()?;
         if entry.orch_ver == orch_ver
             && entry.latest_room_seq == latest_room_seq
+            && entry.team_mark == team_mark
             && entry.active_token.as_deref() == active_token
         {
             Some(Arc::clone(&entry.data))
@@ -290,12 +293,14 @@ impl SseBroadcastCache {
         &mut self,
         orch_ver: u64,
         latest_room_seq: i64,
+        team_mark: &str,
         active_token: Option<&str>,
         data: Arc<String>,
     ) {
         self.orch_update = Some(OrchUpdateCacheEntry {
             orch_ver,
             latest_room_seq,
+            team_mark: team_mark.to_string(),
             active_token: active_token.map(str::to_string),
             data,
         });
@@ -961,6 +966,72 @@ fn parse_ui_execution_mode(raw: &str) -> Result<ExecutionMode, String> {
     } else {
         parse_execution_mode(raw)
     }
+}
+
+/// Mode for one dispatch in `session`: the request's `mode` when given, else the session's own.
+fn resolve_session_mode(
+    parsed: &Value,
+    session: &BotSessionRecord,
+) -> Result<Option<ExecutionMode>, String> {
+    [
+        parsed.get("mode").and_then(Value::as_str),
+        session.mode.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|m| !m.is_empty())
+    .map(parse_ui_execution_mode)
+    .transpose()
+}
+
+/// Room and channel turns take `AskOptions`, not an `ExecutionMode`, so set the same fields the
+/// task executor sets for a direct turn.
+fn apply_execution_mode(ask: &mut AskOptions, mode: &ExecutionMode) -> Result<(), String> {
+    match mode {
+        ExecutionMode::Auto => {}
+        ExecutionMode::Router { profile } => {
+            ask.provider = Some(ProviderKind::Router);
+            ask.router_profile = Some(*profile);
+        }
+        ExecutionMode::Pinned { provider, model } => {
+            let kind = ProviderKind::from_str(provider)?;
+            if kind == ProviderKind::Router {
+                return Err("router mode cannot pin a model; use router:<profile>".to_string());
+            }
+            ask.provider = Some(kind);
+            ask.model = model.clone();
+        }
+        ExecutionMode::Agent { agent, model } => {
+            ask.agent = Some(*agent);
+            ask.provider = Some(ProviderKind::from_cli_agent(*agent));
+            ask.model = model.clone();
+            ask.require_agent_login_even_in_dry_run = true;
+        }
+    }
+    Ok(())
+}
+
+/// Options for a room or channel turn dispatched from `session`.
+fn session_ask_options(
+    parsed: &Value,
+    session: &BotSessionRecord,
+    dry_run: bool,
+    thinking: Option<ThinkingLevel>,
+    origin: RequestOrigin,
+) -> Result<AskOptions, String> {
+    let mut ask = AskOptions {
+        dry_run,
+        thinking,
+        confirm_owner: false,
+        http_origin: true,
+        origin,
+        ..Default::default()
+    };
+    if let Some(mode) = resolve_session_mode(parsed, session)? {
+        apply_execution_mode(&mut ask, &mode)?;
+    }
+    Ok(ask)
 }
 
 fn skip_csi_seq<I: Iterator<Item = char>>(chars: &mut std::iter::Peekable<I>, out: &mut String) {
@@ -2282,6 +2353,9 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
     if method != "POST" {
         return false;
     }
+    if team::is_post_route(path) {
+        return true;
+    }
     matches!(
         path,
         "/api/ui/logout"
@@ -2330,6 +2404,9 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
 }
 
 fn is_post_only_route(path: &str) -> bool {
+    if team::is_post_route(path) {
+        return true;
+    }
     matches!(
         path,
         "/api/ui/logout"
@@ -2372,6 +2449,9 @@ fn is_post_only_route(path: &str) -> bool {
 }
 
 fn is_get_only_evolve_route(path: &str) -> bool {
+    if team::is_get_route(path) {
+        return true;
+    }
     matches!(
         path,
         "/api/ui/agents"
@@ -3015,6 +3095,9 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             handle_ui_evolve_skill_restore(home, stream, ui_state, &body, server_token)
         }
         ("GET", "/api/ui/orch") => handle_ui_orch(home, stream, ui_state, server_token),
+        ("GET" | "POST", p) if team::is_team_path(p) => {
+            team::handle(home, stream, ui_state, p, &body, server_token)
+        }
         ("POST", "/api/ui/bots") => {
             handle_ui_bot_create(home, stream, ui_state, &body, server_token)
         }
@@ -3172,6 +3255,10 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
                     Some(server_token),
                 )
             }
+        }
+        ("GET", p) if p.starts_with("/api/ui/bots/") => {
+            let slug = &p["/api/ui/bots/".len()..];
+            team::handle_bot_detail(home, stream, ui_state, slug, server_token)
         }
         ("POST", p) if p.starts_with("/api/ui/bots/") => {
             let rest = &p["/api/ui/bots/".len()..];
@@ -5006,26 +5093,6 @@ fn handle_ui_code(
             }
         },
     };
-    let ws_raw = raw_workspace
-        .or(bot_cfg.coding_workspace.as_deref())
-        .or(Some(bot_cfg.workspace.as_str()).filter(|s| !s.trim().is_empty()))
-        .unwrap_or("");
-    let forbidden = home.forbidden_roots();
-    let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
-    let canonical_ws = match validate_coding_workspace_path(Path::new(ws_raw), &forbidden_refs) {
-        Ok(p) => p,
-        Err(e) => {
-            return write_ui_json_scrub(
-                stream,
-                400,
-                "Bad Request",
-                &json!({ "error": sanitize_agent_text(&e.to_string()) }),
-                &[],
-                Some(server_token),
-            );
-        }
-    };
-
     let session_id = match parsed.get("session_id") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
@@ -5056,13 +5123,14 @@ fn handle_ui_code(
             );
         }
     };
+    let mut session: Option<BotSessionRecord> = None;
     if let Some(ref sid) = session_id {
         let valid_sess = home
             .open_db()
             .ok()
             .and_then(|db| db.get_session(sid).ok().flatten());
         match valid_sess {
-            Some(s) if s.bot_slug == bot_slug => {}
+            Some(s) if s.bot_slug == bot_slug => session = Some(s),
             Some(_) => {
                 return write_ui_json_scrub(
                     stream,
@@ -5085,6 +5153,53 @@ fn handle_ui_code(
             }
         }
     }
+
+    // The browser only ever sees a redacted session workspace, so the stored path is the default here.
+    let ws_raw = raw_workspace
+        .or(session
+            .as_ref()
+            .and_then(|s| s.workspace.as_deref())
+            .filter(|w| !w.trim().is_empty()))
+        .or(bot_cfg.coding_workspace.as_deref())
+        .or(Some(bot_cfg.workspace.as_str()).filter(|s| !s.trim().is_empty()))
+        .unwrap_or("");
+    let forbidden = home.forbidden_roots();
+    let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
+    let canonical_ws = match validate_coding_workspace_path(Path::new(ws_raw), &forbidden_refs) {
+        Ok(p) => p,
+        Err(e) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": sanitize_agent_text(&e.to_string()) }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+    let thinking = thinking.or(session.as_ref().and_then(|s| s.thinking));
+    // Only an `agent:` mode names a coding agent; other modes leave the choice to the bot.
+    let session_mode = match session.as_ref() {
+        Some(s) if agent.is_none() && model.is_none() => match resolve_session_mode(&parsed, s) {
+            Ok(m) => m,
+            Err(msg) => {
+                return write_ui_json_scrub(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": msg }),
+                    &[],
+                    Some(server_token),
+                );
+            }
+        },
+        _ => None,
+    };
+    let (agent, model) = match session_mode {
+        Some(ExecutionMode::Agent { agent, model }) => (Some(agent), model),
+        _ => (agent, model),
+    };
 
     let req_dry_run = parsed
         .get("dry_run")
@@ -5265,6 +5380,7 @@ fn build_bot_summary(
     json!({
         "slug": bot.slug,
         "name": bot.name,
+        "avatar": bot.avatar,
         "description": bot.description,
         "access_mode": bot.access_mode.as_str(),
         "provider": bot.provider,
@@ -5404,6 +5520,7 @@ fn read_ui_state_payload(
         let backends_val = list_backends_for_tmux(tmux_available);
         let orch_payload_opt = if include_tasks {
             Some(build_orch_payload_with_db(
+                home,
                 &db,
                 ui_state,
                 &orch_status_val,
@@ -5478,7 +5595,7 @@ fn read_ui_state_payload(
         obj.insert("evolve".to_string(), evolve_val);
         if let Some(orch_payload) = orch_payload_opt {
             if let Some(om) = orch_payload.as_object() {
-                for k in ["sessions", "channels", "rooms"] {
+                for k in ["sessions", "channels", "rooms", "team"] {
                     if let Some(v) = om.get(k) {
                         obj.insert(k.to_string(), v.clone());
                     }
@@ -6341,13 +6458,14 @@ fn handle_ui_submit_task(
             );
         }
     };
+    let mut session: Option<BotSessionRecord> = None;
     if let Some(ref sid) = session_id {
         let valid_sess = home
             .open_db()
             .ok()
             .and_then(|db| db.get_session(sid).ok().flatten());
         match valid_sess {
-            Some(s) if s.bot_slug == bot_slug => {}
+            Some(s) if s.bot_slug == bot_slug => session = Some(s),
             Some(_) => {
                 return write_ui_json_scrub(
                     stream,
@@ -6370,6 +6488,8 @@ fn handle_ui_submit_task(
             }
         }
     }
+
+    let thinking = thinking.or(session.as_ref().and_then(|s| s.thinking));
 
     let req_dry_run = parsed
         .get("dry_run")
@@ -6493,7 +6613,17 @@ fn handle_ui_submit_task(
         origin: RequestOrigin::OwnerWebUi,
         ..Default::default()
     };
-    let explicit_mode: Option<ExecutionMode> = if let Some(m_str) = raw_mode {
+    // A request that names no target of its own runs on the session's configured mode.
+    let names_target = [raw_provider, raw_profile, raw_model, raw_agent]
+        .iter()
+        .any(Option::is_some);
+    let session_mode = session
+        .as_ref()
+        .filter(|_| !names_target)
+        .and_then(|s| s.mode.as_deref())
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    let explicit_mode: Option<ExecutionMode> = if let Some(m_str) = raw_mode.or(session_mode) {
         let mode = match parse_ui_execution_mode(m_str) {
             Ok(m) => m,
             Err(msg) => {
@@ -6984,6 +7114,19 @@ fn handle_ui_bot_config(
     } else {
         None
     };
+    let profile_edit = match team::parse_bot_profile(&parsed, &existing, server_token) {
+        Ok(edit) => edit,
+        Err((status, reason, msg)) => {
+            return write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
     let mut new_profile: Option<RouterProfile> = None;
     let mut clear_provider_to_auto = false;
     let mut clear_profile = false;
@@ -7143,27 +7286,16 @@ fn handle_ui_bot_config(
     let updated = match orch.edit_bot(
         slug,
         EditBotParams {
-            name: None,
-            description: None,
-            access_mode: None,
-            workspace: None,
             model: new_model,
             provider: new_provider,
             agent: new_agent,
             role: new_role,
-            orca_account: None,
-            managed_account: None,
             coding_workspace: new_coding_ws,
             thinking: thinking_patch,
-            paused: None,
-            allow_mcp_in_readonly: None,
-            tools_allow: None,
-            skills_allow: None,
-            skills_dirs: None,
             clear_provider,
             clear_agent,
             clear_role,
-            ..Default::default()
+            ..profile_edit
         },
     ) {
         Ok(b) => b,
@@ -7614,6 +7746,7 @@ fn build_sessions_list_json(
 }
 
 fn build_orch_payload_with_db(
+    home: &BotHome,
     db: &StateDb,
     ui_state: &UiServerState,
     orch: &OrchStatus,
@@ -7638,6 +7771,7 @@ fn build_orch_payload_with_db(
         "sessions": sessions,
         "channels": channels,
         "rooms": rooms,
+        "team": team::live_block(home, db),
         "ingress_paths": ui_ingress_paths(),
     })
 }
@@ -7659,7 +7793,7 @@ fn build_orch_payload(home: &BotHome, ui_state: &UiServerState) -> Value {
     };
     let room_count = db.count_rooms().unwrap_or(0) as usize;
     let orch = orch_status_with_counts(home, None, tmux_available, bot_count, room_count);
-    build_orch_payload_with_db(&db, ui_state, &orch, &backends)
+    build_orch_payload_with_db(home, &db, ui_state, &orch, &backends)
 }
 
 fn handle_ui_orch(
@@ -8707,21 +8841,26 @@ fn handle_ui_sessions_update(
             );
         }
     };
-    if matches!(workspace, Some(Some(_))) {
-        let target_bot = bot_slug.as_deref().unwrap_or(&existing.bot_slug);
-        if home
+    // Coding runs default to the stored workspace, so moving a session must not carry one onto a
+    // full-access bot either.
+    let target_bot = bot_slug.as_deref().unwrap_or(&existing.bot_slug);
+    let brings_workspace = match &workspace {
+        Some(ws) => ws.is_some(),
+        None => existing.workspace.is_some() && target_bot != existing.bot_slug,
+    };
+    if brings_workspace
+        && home
             .load_bot(target_bot)
             .is_ok_and(|b| b.access_mode == AccessMode::Full)
-        {
-            return write_ui_json_scrub(
-                stream,
-                403,
-                "Forbidden",
-                &json!({ "error": "setting workspace on a full-access bot session over HTTP is forbidden" }),
-                &[],
-                Some(server_token),
-            );
-        }
+    {
+        return write_ui_json_scrub(
+            stream,
+            403,
+            "Forbidden",
+            &json!({ "error": "setting workspace on a full-access bot session over HTTP is forbidden" }),
+            &[],
+            Some(server_token),
+        );
     }
     let updated = match orch.session_update(
         id,
@@ -8940,27 +9079,18 @@ fn handle_ui_sessions_dispatch(
                         .to_string()
                 })
                 .filter(|s| !s.is_empty());
-            let mode_str = parsed
-                .get("mode")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or(session.mode.as_deref());
-            let explicit_mode = match mode_str {
-                Some(m) => match parse_ui_execution_mode(m) {
-                    Ok(parsed_m) => Some(parsed_m),
-                    Err(msg) => {
-                        return write_ui_json_scrub(
-                            stream,
-                            400,
-                            "Bad Request",
-                            &json!({ "error": msg }),
-                            &[],
-                            Some(server_token),
-                        );
-                    }
-                },
-                None => None,
+            let explicit_mode = match resolve_session_mode(&parsed, &session) {
+                Ok(m) => m,
+                Err(msg) => {
+                    return write_ui_json_scrub(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": msg }),
+                        &[],
+                        Some(server_token),
+                    );
+                }
             };
             let parent_task_id = session.last_task_id.filter(|pid| {
                 home.open_db()
@@ -9072,13 +9202,24 @@ fn handle_ui_sessions_dispatch(
             let bins_bg = ui_state.agent_bins.clone();
             let room_bg = room_id.clone();
             let orch_ver = Arc::clone(&ui_state.orch_state_version);
-            let ask_opts = AskOptions {
-                dry_run: effective_dry_run,
+            let ask_opts = match session_ask_options(
+                &parsed,
+                &session,
+                effective_dry_run,
                 thinking,
-                confirm_owner: false,
-                http_origin: true,
-                origin: RequestOrigin::OwnerWebUi,
-                ..Default::default()
+                RequestOrigin::OwnerWebUi,
+            ) {
+                Ok(o) => o,
+                Err(msg) => {
+                    return write_ui_json_scrub(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": msg }),
+                        &[],
+                        Some(server_token),
+                    );
+                }
             };
             if pool
                 .try_submit(
@@ -9207,13 +9348,24 @@ fn handle_ui_sessions_dispatch(
                             );
                         }
                     };
-                    let ask_opts = AskOptions {
-                        dry_run: effective_dry_run,
+                    let ask_opts = match session_ask_options(
+                        &parsed,
+                        &session,
+                        effective_dry_run,
                         thinking,
-                        confirm_owner: false,
-                        http_origin: true,
-                        origin: RequestOrigin::OwnerWebUi,
-                        ..Default::default()
+                        RequestOrigin::OwnerWebUi,
+                    ) {
+                        Ok(o) => o,
+                        Err(msg) => {
+                            return write_ui_json_scrub(
+                                stream,
+                                400,
+                                "Bad Request",
+                                &json!({ "error": msg }),
+                                &[],
+                                Some(server_token),
+                            );
+                        }
                     };
                     let reply = match dispatch_owner_channel_prompt(
                         &orch, &ch_cfg, "ui", &prompt, &ask_opts,
@@ -9271,19 +9423,31 @@ fn handle_ui_sessions_dispatch(
                     )
                 }
                 "poll_once" => {
+                    let ask_opts = match session_ask_options(
+                        &parsed,
+                        &session,
+                        effective_dry_run,
+                        thinking,
+                        RequestOrigin::Channel,
+                    ) {
+                        Ok(o) => o,
+                        Err(msg) => {
+                            return write_ui_json_scrub(
+                                stream,
+                                400,
+                                "Bad Request",
+                                &json!({ "error": msg }),
+                                &[],
+                                Some(server_token),
+                            );
+                        }
+                    };
                     let opts = ChannelListenOptions {
                         once: true,
                         interval_secs: CHANNEL_POLL_MIN_INTERVAL_SECS,
                         max_polls: Some(1),
                         dry_run: effective_dry_run,
-                        ask_opts: AskOptions {
-                            dry_run: effective_dry_run,
-                            thinking,
-                            confirm_owner: false,
-                            http_origin: true,
-                            origin: RequestOrigin::Channel,
-                            ..Default::default()
-                        },
+                        ask_opts,
                     };
                     match orch.channel_listen_with_stop(
                         &ch_name,
@@ -10735,7 +10899,7 @@ fn handle_ui_rooms_post(
     let bins_bg = ui_state.agent_bins.clone();
     let room_bg = room_id.to_string();
     let orch_ver = Arc::clone(&ui_state.orch_state_version);
-    let ask_opts = AskOptions {
+    let mut ask_opts = AskOptions {
         dry_run: effective_dry_run,
         thinking,
         confirm_owner: false,
@@ -10743,6 +10907,24 @@ fn handle_ui_rooms_post(
         origin: RequestOrigin::OwnerWebUi,
         ..Default::default()
     };
+    let mode_result = parse_optional_opt_string_field(&parsed, "mode", server_token)
+        .and_then(|m| {
+            m.flatten()
+                .as_deref()
+                .map(parse_ui_execution_mode)
+                .transpose()
+        })
+        .and_then(|m| m.map_or(Ok(()), |m| apply_execution_mode(&mut ask_opts, &m)));
+    if let Err(msg) = mode_result {
+        return write_ui_json_scrub(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": msg }),
+            &[],
+            Some(server_token),
+        );
+    }
     if pool
         .try_submit(
             Some(crate::room_pool_key(room_id)),
@@ -11121,11 +11303,15 @@ fn handle_ui_sse(
     let mut last_evolve_wm = BotOrchestrator::new(home.clone()).evolve_poll_watermark();
     let mut last_evolve_scan = Instant::now();
     let mut last_orch_ver = ui_state.orch_state_version.load(Ordering::SeqCst);
-    let mut last_room_seq = home
-        .open_db()
-        .ok()
-        .and_then(|db| db.latest_room_sequence().ok())
-        .unwrap_or(0);
+    let (mut last_room_seq, mut last_team_mark) = home.open_db().map_or_else(
+        |_| (0, String::new()),
+        |db| {
+            (
+                db.latest_room_sequence().unwrap_or(0),
+                db.latest_delegation_watermark().unwrap_or_default(),
+            )
+        },
+    );
     let mut last_orch_scan = Instant::now();
     if !ui_state.is_sse_auth_still_valid(&auth) {
         let _ = stream.shutdown(Shutdown::Both);
@@ -11296,14 +11482,22 @@ fn handle_ui_sse(
         let orch_ver = ui_state.orch_state_version.load(Ordering::SeqCst);
         if orch_ver != last_orch_ver || last_orch_scan.elapsed() >= Duration::from_secs(1) {
             last_orch_scan = Instant::now();
-            let cur_room_seq = home
+            // Team runs may also be moved by the CLI or another process.
+            let (cur_room_seq, cur_team_mark) = home
                 .open_db()
-                .ok()
-                .and_then(|db| db.latest_room_sequence().ok())
-                .unwrap_or(last_room_seq);
-            if orch_ver != last_orch_ver || cur_room_seq != last_room_seq {
+                .map(|db| {
+                    let room = db.latest_room_sequence().unwrap_or(last_room_seq);
+                    let team = db.latest_delegation_watermark();
+                    (room, team.unwrap_or_else(|_| last_team_mark.clone()))
+                })
+                .unwrap_or_else(|_| (last_room_seq, last_team_mark.clone()));
+            if orch_ver != last_orch_ver
+                || cur_room_seq != last_room_seq
+                || cur_team_mark != last_team_mark
+            {
                 last_orch_ver = orch_ver;
                 last_room_seq = cur_room_seq;
+                last_team_mark = cur_team_mark;
                 if !ui_state.is_sse_auth_still_valid(&auth) {
                     let _ = stream.shutdown(Shutdown::Both);
                     return Ok(());
@@ -11312,7 +11506,7 @@ fn handle_ui_sse(
                     .sse_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .get_orch_update(orch_ver, cur_room_seq, scrub);
+                    .get_orch_update(orch_ver, cur_room_seq, &last_team_mark, scrub);
                 let data = if let Some(d) = cached {
                     d
                 } else {
@@ -11322,7 +11516,13 @@ fn handle_ui_sse(
                         .sse_cache
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .set_orch_update(orch_ver, cur_room_seq, scrub, Arc::clone(&encoded));
+                        .set_orch_update(
+                            orch_ver,
+                            cur_room_seq,
+                            &last_team_mark,
+                            scrub,
+                            Arc::clone(&encoded),
+                        );
                     encoded
                 };
                 if write_ui_sse_raw_data(stream, "orch_update", None, &data).is_err() {
@@ -11374,6 +11574,9 @@ fn handle_ui_sse(
 mod tests {
     mod chat_to_team;
     mod hosting_http;
+    mod team_demo;
+    mod team_http;
+    mod team_page;
 
     use super::*;
     use jeo_bot_bots::CreateBotParams;
@@ -17577,5 +17780,582 @@ exit 0
         let _ = TcpStream::connect(srv_addr);
         let _ = srv_thread.join();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The browser side of the session, room and focus fixes has no JS runner in this repo, so pin
+    /// the statements that carry each fix.
+    #[test]
+    fn ui_app_js_keeps_session_room_and_focus_fixes() {
+        let body = |name: &str| -> &str {
+            let start = UI_APP_JS
+                .find(&format!("function {name}("))
+                .unwrap_or_else(|| panic!("{name} must exist in app.js"));
+            let len = UI_APP_JS[start..].find("\n  }\n").unwrap();
+            &UI_APP_JS[start..start + len]
+        };
+        let has = |name: &str, needle: &str| {
+            assert!(
+                body(name).contains(needle),
+                "{name} must contain `{needle}`"
+            );
+        };
+
+        // Cards are held for editing or an open request, never just because a button has focus.
+        for view in ["renderSessionsView", "renderChannelsView"] {
+            has(view, "isCardHeld(existing)");
+            has(view, "captureActionFocus(");
+        }
+        has("isCardHeld", "isEditableElement(active)");
+        has("renderSessionsView", "state.dirty.sessions = true");
+        has("renderChannelsView", "state.dirty.channels = true");
+
+        // The composer shows and edits the open session, and never posts a redacted workspace.
+        has("syncSelectors", "composerMode()");
+        has("syncSelectors", "sess.thinking");
+        has("updateComposerConfig", "updateSession(sess.id, patch)");
+        has("submitPrompt", "ws !== defaultWs");
+        has("submitPrompt", "defaultCodingWorkspace(bot)");
+        has("defaultCodingWorkspace", "sess.workspace");
+        assert!(!body("openSessionInChat").contains("codingWorkspaceInput.value"));
+
+        // Leaving a room also drops a load that is still in flight for it.
+        has("leaveRoom", "state.roomFetchSeq += 1");
+        has("switchBot", "leaveRoom()");
+        for deletes in ["applyOrchPayload", "deleteSession", "removeRoom"] {
+            has(deletes, "leaveRoom()");
+        }
+        has("postRoomMessage", "body.thinking = sess.thinking");
+        has("postRoomMessage", "await reloadActiveRoom()");
+        has("handleSseJson", "reloadActiveRoom()");
+        has("handleSseJson", "selectTask(state.selectedTaskId)");
+        has("createBot", "switchBot(created.slug, false)");
+        has("removeBot", "switchBot(state.bots[0].slug, false)");
+        has("applySnapshot", "switchBot(next, false)");
+
+        // Model lists load for the chat view, and archived sessions can be opened read-only.
+        has("setActiveView", "next === \"jev\" || next === \"chat\"");
+        has("getSessionById", "state.archivedSessions");
+        has("submitPrompt", "sessionArchivedReadOnly");
+        has(
+            "renderSessionsView",
+            "loadArchivedSessions({ force: true })",
+        );
+
+        // Confirm cards and thread turns are patched in place.
+        has("renderTaskList", "syncConfirmCards(dom.tasksConfirmList");
+        has("renderThread", "syncConfirmCards(inner");
+        has("renderThread", "reconcileChildren(dom.threadList");
+        has("renderRoomThread", "reconcileChildren(dom.threadList");
+        has("renderFleetBots", "captureActionFocus(dom.fleetBotsGrid)");
+        has("renderRoomThread", "captureActionFocus(dom.roomStatusBar)");
+
+        // A press ends on keyup and on a context menu too, and only a field's focusout flushes:
+        // a rebuilt card's button also loses focus, which would render in a loop.
+        has("bindEvents", "e.key === \" \" ? e.target : null");
+        has(
+            "bindEvents",
+            "[\"pointerup\", \"pointercancel\", \"keyup\", \"contextmenu\", \"change\"]",
+        );
+        has(
+            "bindEvents",
+            "if (isEditableElement(e.target)) flushHeldCards();",
+        );
+    }
+
+    /// UI server on a home with a mock bot (`sec`), an `agy` CLI that is signed in and a `claude`
+    /// CLI that is not. `dry_run` is off, so a room turn really calls the fake CLI.
+    #[cfg(unix)]
+    struct AgentUi {
+        base: PathBuf,
+        home: BotHome,
+        addr: SocketAddr,
+        token: String,
+        csrf: String,
+        shutdown: Arc<AtomicBool>,
+        handle: thread::JoinHandle<()>,
+        exec: Arc<TaskExecutor>,
+    }
+
+    #[cfg(unix)]
+    impl AgentUi {
+        fn start(tag: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let base =
+                std::env::temp_dir().join(format!("jeo-bot-ui-{tag}-{}", random_hex(6).unwrap()));
+            let write_exec = |name: &str, body: &str| -> String {
+                let p = base.join(name);
+                fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+                p.to_string_lossy().to_string()
+            };
+            let ws = base.join("ws-bot");
+            fs::create_dir_all(&ws).unwrap();
+            let agy = write_exec(
+                "agy",
+                r#"case "${1:-}" in
+  --version) echo "1.6.4";;
+  login) echo "Signed in as alice@example.test (Google OAuth).";;
+  models) printf 'gemini-4-neon-high  Gemini Neon (High)\ngemini-4-flash  Gemini Flash\n';;
+  --output-format) printf '{"status":"SUCCESS","response":"ANSWERED_BY_AGY","model":"gemini-4-flash"}\n';;
+esac"#,
+            );
+            let claude = write_exec(
+                "claude",
+                r#"case "${1:-}" in
+  --version) echo "2.1.354";;
+  auth) echo '{"loggedIn":false}'; exit 1;;
+esac"#,
+            );
+            let missing = base.join("missing-bin").to_string_lossy().to_string();
+            let bins = AgentBinaryOverrides::default()
+                .with_bin(CliAgentKind::Agy, agy)
+                .with_bin(CliAgentKind::Claude, claude)
+                .with_bin(CliAgentKind::Codex, missing.clone())
+                .with_bin(CliAgentKind::Jeo, missing.clone())
+                .with_bin(CliAgentKind::Gemini, missing.clone())
+                .with_bin(CliAgentKind::OpenCode, missing.clone())
+                .with_bin(CliAgentKind::Pi, missing.clone())
+                .with_orca_bin(missing);
+
+            let home = BotHome::new(base.join("home"));
+            let orch = BotOrchestrator::new(home.clone()).with_binary_overrides(bins.clone());
+            orch.init().unwrap();
+            orch.create_bot(CreateBotParams {
+                name: "Secretary".into(),
+                slug: Some("sec".into()),
+                description: None,
+                access_mode: AccessMode::WorktreeWrite,
+                workspace: ws,
+                model: None,
+                provider: Some("mock".into()),
+                agent: None,
+                role: None,
+                orca_account: None,
+                managed_account: None,
+                coding_workspace: None,
+                thinking: Some(ThinkingLevel::Medium),
+                template_id: None,
+                soul: None,
+                tools_allow: None,
+                skills_allow: None,
+                skills_dirs: None,
+                allow_mcp_in_readonly: false,
+            })
+            .unwrap();
+
+            let token = "SESSIONDEFAULTSTOKEN0123456789ABCDEF01".to_string();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let exec = Arc::new(TaskExecutor::start_with_options(orch, None, false).unwrap());
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let ui_state = Arc::new(UiServerState::with_token_scrub_and_bins(
+                addr,
+                Some("sec".into()),
+                false,
+                Some(Arc::clone(&exec)),
+                Arc::clone(&shutdown),
+                Some(token.clone()),
+                bins,
+            ));
+            let runtime = RuntimeIngressConfig {
+                ui: Some(ui_state),
+                shutdown: Some(Arc::clone(&shutdown)),
+                ..Default::default()
+            };
+            let home_srv = home.clone();
+            let token_srv = token.clone();
+            let handle = thread::spawn(move || {
+                let _ =
+                    crate::serve_with_runtime(home_srv, listener, token_srv, 300, None, runtime);
+            });
+            wait_for_ui_ready(addr);
+            let csrf = fetch_csrf_bearer(addr, &token);
+            Self {
+                base,
+                home,
+                addr,
+                token,
+                csrf,
+                shutdown,
+                handle,
+                exec,
+            }
+        }
+
+        fn post(&self, path: &str, body: &Value) -> (u16, Value) {
+            let resp = post_json_with_csrf(self.addr, path, &self.token, &self.csrf, body);
+            (http_status(&resp), http_json_body(&resp))
+        }
+
+        fn create_session(&self, body: &Value) -> String {
+            let (status, json) = self.post("/api/ui/sessions", body);
+            assert_eq!(status, 201, "{json}");
+            json["session"]["id"].as_str().unwrap().to_string()
+        }
+
+        /// Text of the first bot reply in the room, once the background turn has written it.
+        fn wait_for_room_reply(&self, room_id: &str) -> String {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let resp =
+                    get_with_bearer(self.addr, &format!("/api/ui/rooms/{room_id}"), &self.token);
+                let json = http_json_body(&resp);
+                let reply = json["messages"].as_array().and_then(|msgs| {
+                    msgs.iter()
+                        .find(|m| m["sender"] == "sec")
+                        .and_then(|m| m["text"].as_str())
+                });
+                if let Some(text) = reply {
+                    return text.to_string();
+                }
+                assert!(Instant::now() < deadline, "no bot reply in room: {json}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        fn stop(self) {
+            self.shutdown.store(true, Ordering::SeqCst);
+            let _ = self.handle.join();
+            self.exec.shutdown_and_join();
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn session_mode_and_thinking_are_the_defaults_for_chat_tasks() {
+        let ui = AgentUi::start("sess-task-defaults");
+        let sid = ui.create_session(&json!({
+            "title": "Pinned", "kind": "direct", "bot_slug": "sec",
+            "mode": "pinned:openai/gpt-5", "thinking": "low",
+        }));
+
+        // Nothing named in the request: the session decides.
+        let (status, json) = ui.post(
+            "/api/ui/tasks",
+            &json!({ "bot": "sec", "prompt": "hi", "session_id": sid, "dry_run": true }),
+        );
+        assert_eq!(status, 201, "{json}");
+        assert_eq!(json["task"]["mode"], "pinned:openai/gpt-5", "{json}");
+        assert_eq!(json["task"]["requested_thinking"], "low", "{json}");
+
+        // Named in the request: the request decides.
+        let (status, json) = ui.post(
+            "/api/ui/tasks",
+            &json!({
+                "bot": "sec", "prompt": "hi", "session_id": sid, "dry_run": true,
+                "mode": "pinned:mock/other", "thinking": "high",
+            }),
+        );
+        assert_eq!(status, 201, "{json}");
+        assert_eq!(json["task"]["mode"], "pinned:mock/other", "{json}");
+        assert_eq!(json["task"]["requested_thinking"], "high", "{json}");
+        let (status, json) = ui.post(
+            "/api/ui/tasks",
+            &json!({
+                "bot": "sec", "prompt": "hi", "session_id": sid, "dry_run": true,
+                "provider": "mock",
+            }),
+        );
+        assert_eq!(status, 201, "{json}");
+        assert_eq!(json["task"]["mode"], "pinned:mock", "{json}");
+
+        // No session: the bot decides, as before.
+        let (status, json) = ui.post(
+            "/api/ui/tasks",
+            &json!({ "bot": "sec", "prompt": "hi", "dry_run": true }),
+        );
+        assert_eq!(status, 201, "{json}");
+        assert_eq!(json["task"]["mode"], "pinned:mock", "{json}");
+        assert_eq!(json["task"]["requested_thinking"], "medium", "{json}");
+
+        // A mode that does not parse is reported, not silently replaced by the bot's.
+        let bad = ui.create_session(&json!({
+            "title": "Typo", "kind": "direct", "bot_slug": "sec", "mode": "opus",
+        }));
+        let (status, json) = ui.post(
+            "/api/ui/tasks",
+            &json!({ "bot": "sec", "prompt": "hi", "session_id": bad, "dry_run": true }),
+        );
+        assert_eq!(status, 400, "{json}");
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid execution mode"),
+            "{json}"
+        );
+        ui.stop();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn session_workspace_agent_and_thinking_are_the_defaults_for_coding() {
+        let ui = AgentUi::start("sess-code-defaults");
+        let ws = ui.base.join("ws-session");
+        fs::create_dir_all(&ws).unwrap();
+        let sid = ui.create_session(&json!({
+            "title": "Repo", "kind": "direct", "bot_slug": "sec",
+            "mode": "agent:agy/gemini-4-flash", "thinking": "low",
+            "workspace": ws.to_string_lossy(),
+        }));
+        let sess_resp = get_with_bearer(ui.addr, "/api/ui/sessions", &ui.token);
+        let shown = http_json_body(&sess_resp)["sessions"][0]["workspace"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            shown.contains("ws-session") && shown != ws.to_string_lossy(),
+            "{shown}"
+        );
+
+        let (status, json) = ui.post(
+            "/api/ui/code",
+            &json!({ "bot": "sec", "prompt": "add tests", "session_id": sid, "dry_run": true }),
+        );
+        assert_eq!(status, 200, "{json}");
+        let plan = &json["result"]["plan"];
+        assert_eq!(plan["workspace"], shown.as_str(), "{json}");
+        assert_eq!(plan["agent"], "agy", "{json}");
+        assert_eq!(plan["model"], "gemini-4-flash", "{json}");
+        assert_eq!(plan["thinking"], "low", "{json}");
+        assert!(
+            !json.to_string().contains(&*ws.to_string_lossy()),
+            "raw session workspace leaked: {json}"
+        );
+
+        // Without the session the bot's own workspace is used, and a posted one still wins.
+        let (status, json) = ui.post(
+            "/api/ui/code",
+            &json!({ "bot": "sec", "prompt": "add tests", "agent": "agy", "dry_run": true }),
+        );
+        assert_eq!(status, 200, "{json}");
+        let bot_ws = json["result"]["plan"]["workspace"].as_str().unwrap();
+        assert!(bot_ws.contains("ws-bot"), "{json}");
+        let other = ui.base.join("ws-other");
+        fs::create_dir_all(&other).unwrap();
+        let (status, json) = ui.post(
+            "/api/ui/code",
+            &json!({
+                "bot": "sec", "prompt": "add tests", "session_id": sid, "dry_run": true,
+                "workspace": other.to_string_lossy(), "model": "gemini-4-neon-high", "agent": "agy",
+            }),
+        );
+        assert_eq!(status, 200, "{json}");
+        let plan = &json["result"]["plan"];
+        assert!(
+            plan["workspace"].as_str().unwrap().contains("ws-other"),
+            "{json}"
+        );
+        assert_eq!(plan["model"], "gemini-4-neon-high", "{json}");
+        ui.stop();
+    }
+
+    /// The stored session path gets the checks of a posted one on every run, not only when saved.
+    #[test]
+    #[cfg(unix)]
+    fn stored_session_workspace_is_validated_again_for_each_coding_run() {
+        let ui = AgentUi::start("sess-ws-recheck");
+        let ws = ui.base.join("ws-session");
+        fs::create_dir_all(&ws).unwrap();
+        let sid = ui.create_session(&json!({
+            "title": "Repo", "kind": "direct", "bot_slug": "sec", "workspace": ws.to_string_lossy(),
+        }));
+        let run = || {
+            ui.post(
+                "/api/ui/code",
+                &json!({ "bot": "sec", "prompt": "x", "session_id": sid, "agent": "agy", "dry_run": true }),
+            )
+        };
+        assert_eq!(run().0, 200);
+
+        // The directory is swapped for a link into the config home after the session was saved.
+        fs::remove_dir(&ws).unwrap();
+        std::os::unix::fs::symlink(&ui.home.root, &ws).unwrap();
+        let (status, json) = run();
+        assert_eq!(status, 400, "{json}");
+        let err = json["error"].as_str().unwrap();
+        assert!(err.contains("forbidden config root"), "{json}");
+
+        fs::remove_file(&ws).unwrap();
+        let (status, json) = run();
+        assert_eq!(status, 400, "{json}");
+        assert!(
+            !json.to_string().contains(&*ws.to_string_lossy()),
+            "raw session workspace leaked: {json}"
+        );
+        ui.stop();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn session_workspace_cannot_be_moved_onto_a_full_access_bot() {
+        let ui = AgentUi::start("sess-ws-full");
+        let ws = ui.base.join("ws-session");
+        fs::create_dir_all(&ws).unwrap();
+        for (slug, access_mode) in [("boss", AccessMode::Full), ("peer", AccessMode::Readonly)] {
+            BotOrchestrator::new(ui.home.clone())
+                .create_bot(CreateBotParams {
+                    name: slug.into(),
+                    slug: Some(slug.into()),
+                    description: None,
+                    access_mode,
+                    workspace: ws.clone(),
+                    model: None,
+                    provider: Some("mock".into()),
+                    agent: None,
+                    role: None,
+                    orca_account: None,
+                    managed_account: None,
+                    coding_workspace: None,
+                    thinking: None,
+                    template_id: None,
+                    soul: None,
+                    tools_allow: None,
+                    skills_allow: None,
+                    skills_dirs: None,
+                    allow_mcp_in_readonly: false,
+                })
+                .unwrap();
+        }
+        let with_ws = ui.create_session(&json!({
+            "title": "Repo", "kind": "direct", "bot_slug": "sec", "workspace": ws.to_string_lossy(),
+        }));
+        let plain = ui.create_session(&json!({
+            "title": "Plain", "kind": "direct", "bot_slug": "sec",
+        }));
+        for (sid, body, want) in [
+            (&with_ws, json!({ "bot_slug": "boss" }), 403),
+            (&with_ws, json!({ "bot_slug": "sec", "mode": "auto" }), 200),
+            (&with_ws, json!({ "bot_slug": "peer" }), 200),
+            (
+                &with_ws,
+                json!({ "bot_slug": "boss", "workspace": null }),
+                200,
+            ),
+            (&plain, json!({ "bot_slug": "boss" }), 200),
+            // Already on the full-access bot and without a workspace: ordinary edits still work.
+            (&plain, json!({ "bot_slug": "boss", "mode": "auto" }), 200),
+        ] {
+            let (status, json) = ui.post(&format!("/api/ui/sessions/{sid}/update"), &body);
+            assert_eq!(status, want, "{body}: {json}");
+        }
+        ui.stop();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn session_mode_applies_to_room_and_channel_dispatch() {
+        let ui = AgentUi::start("sess-room-mode");
+        let room = |name: &str| -> String {
+            let (status, json) = ui.post(
+                "/api/ui/rooms",
+                &json!({ "name": name, "members": ["sec"] }),
+            );
+            assert_eq!(status, 201, "{json}");
+            json["room"]["id"].as_str().unwrap().to_string()
+        };
+        let room_session = |room_id: &str, mode: &str| -> String {
+            ui.create_session(&json!({
+                "title": "Room", "kind": "room", "bot_slug": "sec", "room_id": room_id, "mode": mode,
+            }))
+        };
+
+        // The member bot is on `mock`; only the session's mode can reach the agy CLI.
+        let r1 = room("Dispatch");
+        let sid = room_session(&r1, "agent:agy/gemini-4-flash");
+        let (status, json) = ui.post(
+            &format!("/api/ui/sessions/{sid}/dispatch"),
+            &json!({ "prompt": "@sec hello" }),
+        );
+        assert_eq!(status, 202, "{json}");
+        assert_eq!(ui.wait_for_room_reply(&r1), "ANSWERED_BY_AGY");
+
+        // The Chat view posts to the room directly and passes the session's mode along.
+        let r2 = room("Chat view");
+        let (status, json) = ui.post(
+            &format!("/api/ui/rooms/{r2}/post"),
+            &json!({ "text": "@sec hello", "mode": "agent:agy/gemini-4-flash", "thinking": "low" }),
+        );
+        assert_eq!(status, 202, "{json}");
+        assert_eq!(ui.wait_for_room_reply(&r2), "ANSWERED_BY_AGY");
+
+        // A bad mode fails before the message is queued.
+        let r3 = room("Bad mode");
+        let sid = room_session(&r3, "pinned:no-such-provider/x");
+        for (path, body) in [
+            (
+                format!("/api/ui/sessions/{sid}/dispatch"),
+                json!({ "prompt": "@sec hello" }),
+            ),
+            (
+                format!("/api/ui/rooms/{r3}/post"),
+                json!({ "text": "@sec hello", "mode": "opus" }),
+            ),
+        ] {
+            let (status, json) = ui.post(&path, &body);
+            assert_eq!(status, 400, "{path}: {json}");
+        }
+        let messages = ui.home.open_db().unwrap().count_room_messages(&r3).unwrap();
+        assert_eq!(messages, 0, "a rejected dispatch must not post to the room");
+
+        let (status, json) = ui.post(
+            "/api/ui/channels",
+            &json!({
+                "name": "ops", "kind": "slack", "bot_slug": "sec",
+                "token_env": "JEO_TEST_UNUSED_SLACK_TOKEN", "channel_id": "C12345678",
+            }),
+        );
+        assert_eq!(status, 201, "{json}");
+        // `claude` is signed out, so an answer from it is refused even in a dry run. The refusal
+        // shows that the session's mode reached the channel turn.
+        let bad = "pinned:no-such-provider/x";
+        for (mode, action, want, needle) in [
+            ("agent:claude", "ask_and_send", 500, "auth login claude"),
+            (bad, "ask_and_send", 400, "unknown provider"),
+            (bad, "poll_once", 400, "unknown provider"),
+        ] {
+            let sid = ui.create_session(&json!({
+                "title": mode, "kind": "slack", "bot_slug": "sec", "channel_name": "ops",
+                "mode": mode,
+            }));
+            let (status, json) = ui.post(
+                &format!("/api/ui/sessions/{sid}/dispatch"),
+                &json!({ "prompt": "hello", "action": action, "dry_run": true }),
+            );
+            assert_eq!(status, want, "{mode} {action}: {json}");
+            assert!(
+                json["error"].as_str().unwrap().contains(needle),
+                "{mode}: {json}"
+            );
+        }
+        ui.stop();
+    }
+
+    #[test]
+    fn execution_mode_maps_onto_ask_options() {
+        let ask_for = |mode: &str| -> Result<AskOptions, String> {
+            let mut ask = AskOptions::default();
+            apply_execution_mode(&mut ask, &parse_ui_execution_mode(mode)?)?;
+            Ok(ask)
+        };
+        let auto = ask_for("auto").unwrap();
+        assert!(auto.provider.is_none() && auto.model.is_none() && auto.router_profile.is_none());
+        let router = ask_for("router:fast").unwrap();
+        assert_eq!(router.provider, Some(ProviderKind::Router));
+        assert_eq!(router.router_profile, Some(RouterProfile::Fast));
+        let pinned = ask_for("pinned:openai/gpt-5").unwrap();
+        assert_eq!(pinned.provider, Some(ProviderKind::OpenAi));
+        assert_eq!(pinned.model.as_deref(), Some("gpt-5"));
+        let agent = ask_for("agent:agy/gemini-4-flash").unwrap();
+        assert_eq!(agent.agent, Some(CliAgentKind::Agy));
+        assert_eq!(
+            agent.provider,
+            Some(ProviderKind::from_cli_agent(CliAgentKind::Agy))
+        );
+        assert_eq!(agent.model.as_deref(), Some("gemini-4-flash"));
+        assert!(agent.require_agent_login_even_in_dry_run);
+        assert!(ask_for("pinned:no-such-provider/x").is_err());
     }
 }

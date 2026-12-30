@@ -26,7 +26,7 @@
   const STALE_AFTER_MS = 3000;
   const SEARCH_DEBOUNCE_MS = 120;
   const MAX_TERMINAL_TASKS = 500;
-  const VIEWS = ["sessions", "channels", "chat", "tasks", "jev", "skills", "ontology", "cua"];
+  const VIEWS = ["sessions", "channels", "chat", "tasks", "jev", "skills", "ontology", "cua", "team"];
   const SESSION_FILTERS = ["all", "direct", "discord", "slack", "room", "archived"];
   const JEV_MODES = ["off", "shadow", "advisory", "enforce"];
 
@@ -542,6 +542,7 @@
       codingNeedsConfirmToast: "Coding run queued for confirmation #",
       codingDryRunToast: "Dry-run coding plan ready.",
       codingWorkspaceRequired: "Enter a coding workspace path first.",
+      sessionArchivedReadOnly: "This session is archived. Restore it to send messages.",
       codingDoneToast: "Coding run finished."
     },
     ko: {
@@ -1055,6 +1056,7 @@
       codingNeedsConfirmToast: "승인 대기 코딩 작업 등록 #",
       codingDryRunToast: "드라이런 코딩 계획이 준비되었습니다.",
       codingWorkspaceRequired: "코딩 워크스페이스 경로를 먼저 입력하세요.",
+      sessionArchivedReadOnly: "보관된 세션입니다. 메시지를 보내려면 복원하세요.",
       codingDoneToast: "코딩 작업이 완료되었습니다."
     }
   };
@@ -1168,6 +1170,7 @@
       skills: false,
       ontology: false,
       cua: false,
+      team: false,
       forceScrollThread: false
     },
     renderRafId: null,
@@ -1188,6 +1191,7 @@
     taskDetailFetchSeq: 0,
     lastRenderedDetailTaskId: null,
     isComposing: false,
+    pressedTarget: null,
     providersRenderDeferred: false,
     searchComposing: false,
     searchTimer: null
@@ -1263,6 +1267,7 @@
     navCua: byId("nav-cua"),
     navCuaLabel: byId("nav-cua-label"),
     navCuaBadge: byId("nav-cua-badge"),
+    navTeam: byId("nav-team"),
     sidebarBotSummary: byId("sidebar-bot-summary"),
     themeOptLight: byId("theme-opt-light"),
     themeOptDark: byId("theme-opt-dark"),
@@ -1465,6 +1470,7 @@
     cuaViewSubtitle: byId("cua-view-subtitle"),
     cuaStatusBadge: byId("cua-status-badge"),
     cuaContent: byId("cua-content"),
+    viewTeam: byId("view-team"),
     mobNavSessions: byId("mob-nav-sessions"),
     mobNavChannels: byId("mob-nav-channels"),
     mobNavChat: byId("mob-nav-chat"),
@@ -1527,6 +1533,62 @@
     }
   }
 
+  // Signature each keyed node was last built from.
+  const renderedSigs = new WeakMap();
+
+  // Remember which `data-action` control holds focus so a rebuild of `container` can hand it back.
+  function captureActionFocus(container) {
+    const active = document.activeElement;
+    const action = active && container.contains(active) ? active.getAttribute("data-action") : null;
+    return function () {
+      if (!action || container.contains(document.activeElement)) return;
+      const nodes = container.querySelectorAll("[data-action]");
+      for (let i = 0; i < nodes.length; i += 1) {
+        if (nodes[i].getAttribute("data-action") !== action) continue;
+        // A disabled control cannot take focus, so keep it on the card until the control is back.
+        const target = nodes[i].disabled ? nodes[i].closest("[tabindex='-1'][data-action]") : nodes[i];
+        if (target) target.focus({ preventScroll: true });
+        return;
+      }
+    };
+  }
+
+  // A card must not be replaced while the user edits a field in it, is pressing a control in it,
+  // or waits for a request it started.
+  function isCardHeld(card) {
+    const active = document.activeElement;
+    if (active && card.contains(active) && isEditableElement(active)) return true;
+    if (state.pressedTarget && card.contains(state.pressedTarget)) return true;
+    return card.hasAttribute("data-busy");
+  }
+
+  // Make `container` show `items` in order. A child whose signature did not change keeps its node, so
+  // focus survives and an aria-live region announces only what is new.
+  function reconcileChildren(container, items, keyOf, sigOf, build) {
+    const restoreFocus = captureActionFocus(container);
+    const keys = items.map(keyOf);
+    const wanted = new Set(keys);
+    const existing = new Map();
+    Array.prototype.slice.call(container.childNodes).forEach(function (node) {
+      const key = node.getAttribute ? node.getAttribute("data-node-key") : null;
+      if (key !== null && wanted.has(key)) existing.set(key, node);
+      else container.removeChild(node);
+    });
+    for (let i = 0; i < items.length; i += 1) {
+      const sig = sigOf(items[i]);
+      const prev = existing.get(keys[i]) || null;
+      let node = prev;
+      if (!prev || renderedSigs.get(prev) !== sig) {
+        node = build(items[i]);
+        node.setAttribute("data-node-key", keys[i]);
+        renderedSigs.set(node, sig);
+        if (prev) container.replaceChild(node, prev);
+      }
+      if (container.childNodes[i] !== node) container.insertBefore(node, container.childNodes[i] || null);
+    }
+    restoreFocus();
+  }
+
   function svgEl(tag, attrs) {
     const node = document.createElementNS(SVG_NS, tag);
     const keys = Object.keys(attrs || {});
@@ -1571,6 +1633,11 @@
     } else if (name === "cua") {
       svg.appendChild(svgEl("path", { d: "M12 2l8 4v6c0 5-3.4 9.7-8 10-4.6-.3-8-5-8-10V6l8-4z" }));
       svg.appendChild(svgEl("path", { d: "M9 12l2 2 4-4" }));
+    } else if (name === "team") {
+      svg.appendChild(svgEl("circle", { cx: "12", cy: "6", r: "3" }));
+      svg.appendChild(svgEl("circle", { cx: "5", cy: "17", r: "2.5" }));
+      svg.appendChild(svgEl("circle", { cx: "19", cy: "17", r: "2.5" }));
+      svg.appendChild(svgEl("path", { d: "M10.4 8.6L6.4 14.8M13.6 8.6l4 6.2M7.5 17h9" }));
     } else if (name === "more") {
       svg.appendChild(svgEl("circle", { cx: "5", cy: "12", r: "1.5" }));
       svg.appendChild(svgEl("circle", { cx: "12", cy: "12", r: "1.5" }));
@@ -1826,6 +1893,10 @@
     for (let i = 0; i < state.sessions.length; i += 1) {
       if (String(state.sessions[i].id) === String(id)) return state.sessions[i];
     }
+    // The orch payload leaves archived sessions out; they are only in their own list.
+    for (let i = 0; i < state.archivedSessions.length; i += 1) {
+      if (String(state.archivedSessions[i].id) === String(id)) return state.archivedSessions[i];
+    }
     return null;
   }
 
@@ -1840,6 +1911,33 @@
   function getActiveSession() {
     if (!state.selectedSessionId) return null;
     return getSessionById(state.selectedSessionId);
+  }
+
+  // The open session whose own mode, thinking and workspace the composer shows and edits.
+  function getComposerSession() {
+    const s = getActiveSession();
+    return s && s.kind !== "room" ? s : null;
+  }
+
+  function composerMode() {
+    const sess = getComposerSession();
+    if (sess) return safeStr(sess.mode);
+    const bot = getSelectedBotObj();
+    return bot ? safeStr(bot.execution_mode) : "";
+  }
+
+  // Forget the open room and any load still in flight for it.
+  function leaveRoom() {
+    state.activeRoomDetail = null;
+    state.roomFetchSeq += 1;
+    state.roomDetailLoadingId = null;
+  }
+
+  // Refetch the room Chat shows now, which may no longer be the one an earlier request was for.
+  function reloadActiveRoom() {
+    const s = getActiveSession();
+    const rid = (s && s.kind === "room" && s.room_id) || (!s && state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.id);
+    return rid ? loadRoomDetail(rid) : Promise.resolve();
   }
 
   function routeBadgeText(task) {
@@ -1929,6 +2027,7 @@
     if (view === "skills") return "navSkills";
     if (view === "ontology") return "navOntology";
     if (view === "cua") return "navCua";
+    if (view === "team") return "navTeam";
     return "navSessions";
   }
 
@@ -2212,6 +2311,7 @@
     d.skills = false;
     d.ontology = false;
     d.cua = false;
+    d.team = false;
     d.forceScrollThread = false;
   }
 
@@ -2301,6 +2401,7 @@
     state.sessionsBarSig = "";
     resetFormSigs();
     if (dom.promptInput) dom.promptInput.value = "";
+    clearTeam();
     closeInspector();
     closeDrawer();
     renderAll(false);
@@ -2312,6 +2413,7 @@
     clearHosting();
     applyPairingScreen();
     closeSse();
+    closeBotEditor(true);
     updateSseBadge("auth");
     // A refused sign-in is reported by the forms; a reason given here means the session ended.
     hostingUi.pairError.textContent = errorText ? t("hostSignInAgain") : "";
@@ -2453,9 +2555,10 @@
         discord: safeStr(payload.ingress_paths.discord || state.ingressPaths.discord)
       };
     }
+    if (payload.team) applyTeamLive(payload.team);
     if (state.selectedSessionId && !getSessionById(state.selectedSessionId) && Array.isArray(payload.sessions)) {
       state.selectedSessionId = null;
-      state.activeRoomDetail = null;
+      leaveRoom();
     }
   }
 
@@ -2500,13 +2603,11 @@
 
     const validSelected = state.bots.some(function (b) { return b.slug === state.selectedBot; });
     if (!validSelected) {
-      if (state.activeBot && state.bots.some(function (b) { return b.slug === state.activeBot; })) {
-        state.selectedBot = state.activeBot;
-      } else if (state.bots.length > 0) {
-        state.selectedBot = state.bots[0].slug;
-      } else {
-        state.selectedBot = "";
-      }
+      let next = state.bots.length > 0 ? state.bots[0].slug : "";
+      if (state.activeBot && state.bots.some(function (b) { return b.slug === state.activeBot; })) next = state.activeBot;
+      // A bot removed by the CLI or another tab must not leave its session open or the stream on it.
+      if (state.selectedBot && next) switchBot(next, false);
+      else state.selectedBot = next;
     }
     updateExecutorUi();
     syncSelectors();
@@ -2522,7 +2623,8 @@
       jev: true,
       skills: true,
       ontology: true,
-      cua: true
+      cua: true,
+      team: true
     });
   }
 
@@ -2690,7 +2792,9 @@
 
   function syncSelectors() {
     const bot = getSelectedBotObj();
-    const currentMode = bot ? safeStr(bot.execution_mode) : "";
+    const sess = getComposerSession();
+    const botMode = bot ? safeStr(bot.execution_mode) : "";
+    const currentMode = composerMode();
 
     const profiles = state.profiles.length > 0 ? state.profiles : DEFAULT_PROFILES;
     const loggedInAgents = (state.agents && Array.isArray(state.agents.agents))
@@ -2712,12 +2816,17 @@
     }).join(";");
     const modeSig = state.lang + "|" + state.composerRole + "|" + profiles.join(",") + "|" + agentsModePart + "|" + apiModePart + "|" +
       routes.map(function (r) { return r.provider + "/" + r.model + ":" + safeStr(r.cost_tier); }).join(",") +
-      "|" + currentMode;
+      "|" + currentMode + "|" + (sess ? "session:" + botMode : "");
 
     if (modeSig !== state.modeSelectSig) {
       state.modeSelectSig = modeSig;
       clearNode(dom.modeSelect);
       const seen = new Set();
+      if (sess) {
+        const inheritMode = el("option", "", t("thinkingInheritPrefix") + (botMode || "auto") + ")");
+        inheritMode.value = "";
+        dom.modeSelect.appendChild(inheritMode);
+      }
 
       const grpProfiles = el("optgroup");
       grpProfiles.setAttribute("label", t("groupProfiles"));
@@ -2830,12 +2939,12 @@
       dom.modeSelect.appendChild(customOpt);
     }
 
-    if (!state.customPinnedOpen && currentMode) {
+    if (!state.customPinnedOpen && (currentMode || sess)) {
       dom.modeSelect.value = currentMode;
     }
 
     const levels = state.thinkingLevels.length > 0 ? state.thinkingLevels : DEFAULT_THINKING;
-    const inheritedLevel = (bot && !bot.thinking && bot.effective_thinking)
+    const inheritedLevel = (bot && (sess || !bot.thinking) && bot.effective_thinking)
       ? bot.effective_thinking
       : ((state.router && state.router.default_thinking) ? state.router.default_thinking : "auto");
     const thinkSig = state.lang + "|" + inheritedLevel + "|" + levels.join(",");
@@ -2851,9 +2960,11 @@
         dom.thinkingSelect.appendChild(opt);
       }
     }
-    dom.thinkingSelect.value = bot && bot.thinking ? bot.thinking : "";
-    dom.modeSelect.disabled = !bot;
-    dom.thinkingSelect.disabled = !bot;
+    const ownThinking = sess ? sess.thinking : (bot && bot.thinking);
+    dom.thinkingSelect.value = ownThinking || "";
+    const readOnly = Boolean(sess && sess.status === "archived");
+    dom.modeSelect.disabled = !bot || readOnly;
+    dom.thinkingSelect.disabled = !bot || readOnly;
     dom.resetChatBtn.disabled = !bot;
   }
 
@@ -2993,6 +3104,7 @@
     const next = VIEWS.indexOf(view) >= 0 ? view : "sessions";
     state.activeView = next;
     dom.topbarTitle.textContent = t(viewTitleKey(next));
+    dom.topbarBotPill.hidden = next === "team" || !getSelectedBotObj();
 
     const paneMap = {
       sessions: dom.viewSessions,
@@ -3002,7 +3114,8 @@
       jev: dom.viewJev,
       skills: dom.viewSkills,
       ontology: dom.viewOntology,
-      cua: dom.viewCua
+      cua: dom.viewCua,
+      team: dom.viewTeam
     };
     const navMap = {
       sessions: dom.navSessions,
@@ -3012,7 +3125,8 @@
       jev: dom.navJev,
       skills: dom.navSkills,
       ontology: dom.navOntology,
-      cua: dom.navCua
+      cua: dom.navCua,
+      team: dom.navTeam
     };
 
     for (let i = 0; i < VIEWS.length; i += 1) {
@@ -3032,16 +3146,18 @@
 
     if (window.innerWidth < 1024) closeDrawer();
     if (next === "chat") {
-      const s = getActiveSession();
-      if (state.authenticated && s && s.kind === "room" && s.room_id) loadRoomDetail(s.room_id);
+      if (state.authenticated) reloadActiveRoom();
       state.dirty.chat = true;
       state.dirty.forceScrollThread = true;
     }
+    if (next === "team") state.dirty.team = true;
     flushRender();
     if (!state.authenticated) return;
+    if (next === "team") loadTeam();
     if (next === "sessions" || next === "channels") loadOrch();
     if (next === "skills" || next === "ontology" || next === "jev" || next === "cua") loadEvolveOverview();
-    if (next === "jev") { loadProviders(false); loadHosting(); }
+    if (next === "jev" || next === "chat") loadProviders(false);
+    if (next === "jev") loadHosting();
   }
 
   function switchBot(slug, keepSession) {
@@ -3050,10 +3166,14 @@
       const activeS = getActiveSession();
       if (activeS && activeS.kind !== "room" && activeS.bot_slug !== slug) {
         state.selectedSessionId = null;
-        state.activeRoomDetail = null;
+        leaveRoom();
+      } else if (!activeS) {
+        leaveRoom();
       }
     }
     if (slug === state.selectedBot) {
+      syncSelectors();
+      syncCodingWorkspaceDefault();
       if (window.innerWidth < 1024) closeDrawer();
       scheduleRender({ chat: true, forceScrollThread: true });
       return;
@@ -3095,7 +3215,8 @@
     const sess = getSessionById(sessionId);
     if (!sess) return;
     state.selectedSessionId = sess.id;
-    state.activeRoomDetail = null;
+    leaveRoom();
+    closeCustomPinned();
     state.replyParentId = null;
     state.parentCleared = false;
     state.parentClearedAfterId = 0;
@@ -3142,8 +3263,7 @@
       });
       setActiveView("chat");
       syncSelectors();
-      if (sess.thinking && dom.thinkingSelect) dom.thinkingSelect.value = sess.thinking;
-      if (sess.workspace && dom.codingWorkspaceInput) dom.codingWorkspaceInput.value = sess.workspace;
+      syncCodingWorkspaceDefault();
     }
   }
 
@@ -3192,8 +3312,9 @@
       if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
       state.lastOrchAt = Date.now();
       applyOrchPayload(res.data);
+      syncSelectors();
       syncFormOptions();
-      scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true });
+      scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true, team: true });
       if (state.sessionFilter === "archived") loadArchivedSessions(force ? { force: true } : undefined);
     })();
     state.orchInFlight = p;
@@ -3234,7 +3355,9 @@
     dom.botCreateForm.hidden = true;
     dom.botCreateToggle.setAttribute("aria-expanded", "false");
     if (created && created.slug) {
-      state.selectedBot = created.slug;
+      // No session or room can belong to a bot that was just created.
+      state.selectedSessionId = null;
+      switchBot(created.slug, false);
       showToast(t("botToastCreated") + created.slug, "success");
     }
     syncFormOptions();
@@ -3262,7 +3385,16 @@
     if (res.data && Array.isArray(res.data.bots)) state.bots = res.data.bots.slice();
     state.pendingConfirmKey = null;
     if (state.selectedBot === slug) {
-      state.selectedBot = state.bots.length > 0 ? state.bots[0].slug : "";
+      if (state.bots.length > 0) {
+        switchBot(state.bots[0].slug, false);
+      } else {
+        state.selectedBot = "";
+        state.selectedSessionId = null;
+        leaveRoom();
+        state.evolveFetchSeq += 1;
+        state.evolve = null;
+        connectSse();
+      }
     }
     showToast(t("botToastRemoved") + slug, "success");
     syncFormOptions();
@@ -3328,8 +3460,8 @@
       method: "POST",
       body: patch
     });
-    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
     const sid = String(sessionId);
     if (state.sessionDrafts[sid] && typeof state.sessionDrafts[sid].dispatch === "string" && state.sessionDrafts[sid].dispatch) {
       state.sessionDrafts[sid] = { dispatch: state.sessionDrafts[sid].dispatch };
@@ -3338,6 +3470,7 @@
     }
     showToast(t("sessionToastUpdated"), "success");
     await loadOrch({ force: true });
+    return true;
   }
 
   async function deleteSession(sessionId) {
@@ -3351,7 +3484,7 @@
     delete state.sessionDrafts[String(sessionId)];
     if (String(state.selectedSessionId) === String(sessionId)) {
       state.selectedSessionId = null;
-      state.activeRoomDetail = null;
+      leaveRoom();
     }
     showToast(t("sessionToastDeleted"), "success");
     await loadOrch({ force: true });
@@ -3369,10 +3502,13 @@
     });
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
-    if (res.data && res.data.task) {
+    if (res.data && res.data.run) {
+      keepRun(res.data.run);
+      showToast(t("teamRunStarted"), "success");
+    } else if (res.data && res.data.task) {
       upsertTask(res.data.task);
       applyCounts(null);
-      showToast(t("toastTaskCreated") + res.data.task.id, "success");
+      showToast(res.data.notice || t("toastTaskCreated") + res.data.task.id, res.data.notice ? "warn" : "success");
     } else if (action === "poll_once") {
       showToast(t("sessionToastPolled"), "success");
     } else if (res.data && res.data.room_id) {
@@ -3429,14 +3565,18 @@
   }
 
   async function postRoomMessage(roomId, text) {
+    const sess = getActiveSession();
+    const body = { text: text, dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked) };
+    if (sess && sess.thinking) body.thinking = sess.thinking;
+    if (sess && sess.mode) body.mode = sess.mode;
     const res = await apiFetch("/api/ui/rooms/" + encodeURIComponent(String(roomId)) + "/post", {
       method: "POST",
-      body: { text: text, dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked) }
+      body: body
     });
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
     showToast(t("roomToastPosted"), "success");
-    await loadRoomDetail(roomId);
+    await reloadActiveRoom();
     loadOrch({ force: true });
     return true;
   }
@@ -3464,7 +3604,7 @@
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     state.pendingConfirmKey = null;
     if (state.activeRoomDetail && state.activeRoomDetail.room && String(state.activeRoomDetail.room.id) === String(roomId)) {
-      state.activeRoomDetail = null;
+      leaveRoom();
       state.selectedSessionId = null;
     }
     showToast(t("roomToastRemoved"), "success");
@@ -3619,9 +3759,7 @@
       btn.setAttribute("data-bot-slug", bot.slug);
       btn.setAttribute("aria-selected", selected ? "true" : "false");
 
-      const avatar = el("span", "bot-avatar bot-av-" + botColorIndex(bot.slug), botMonogram(bot));
-      avatar.setAttribute("aria-hidden", "true");
-      btn.appendChild(avatar);
+      btn.appendChild(makeBotAvatar(bot, ""));
 
       const body = el("div", "bot-card-body");
       const top = el("div", "bot-card-top");
@@ -3669,6 +3807,8 @@
         dom.sidebarSessionList.appendChild(item);
       }
     }
+
+    renderTeamBadge();
 
     // Nav Badges
     if (activeSessions.length > 0) {
@@ -3772,7 +3912,7 @@
   function renderTopbar() {
     dom.topbarTitle.textContent = t(viewTitleKey(state.activeView));
     const bot = getSelectedBotObj();
-    if (bot) {
+    if (bot && state.activeView !== "team") {
       dom.topbarBotPill.hidden = false;
       dom.topbarBotPill.textContent = "@" + bot.slug;
     } else {
@@ -3781,7 +3921,7 @@
     const pendingSkills = (state.evolve && state.evolve.skills && Array.isArray(state.evolve.skills.pending_confirm))
       ? state.evolve.skills.pending_confirm.length
       : 0;
-    const totalNeedsYou = Number(state.counts.needs_confirm || 0) + pendingSkills;
+    const totalNeedsYou = Number(state.counts.needs_confirm || 0) + pendingSkills + teamQuestions();
     dom.needsYouBtn.hidden = totalNeedsYou === 0;
     dom.needsYouCount.textContent = String(totalNeedsYou);
   }
@@ -3811,6 +3951,7 @@
     dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiExecutor"), exLabel, "", ex.enabled && !ex.dry_run ? "is-ok" : "", true));
 
     // Filter Tabs
+    const restoreTabFocus = captureActionFocus(dom.sessionsFilterBar);
     clearNode(dom.sessionsFilterBar);
     for (let i = 0; i < SESSION_FILTERS.length; i += 1) {
       const f = SESSION_FILTERS[i];
@@ -3825,28 +3966,28 @@
       btn.type = "button";
       btn.setAttribute("role", "tab");
       btn.setAttribute("aria-selected", state.sessionFilter === f ? "true" : "false");
+      btn.setAttribute("data-action", "session-filter:" + f);
       btn.appendChild(el("span", "", lbl));
       btn.appendChild(el("span", "filter-tab-count", (f === "archived" && !state.archivedSessionsLoaded) ? "…" : String(count)));
       btn.addEventListener("click", (function (fk) {
         return function () {
           state.sessionFilter = fk;
-          if (fk === "archived") loadArchivedSessions();
-          else renderSessionsView();
+          renderSessionsView();
+          if (fk === "archived") loadArchivedSessions({ force: true });
         };
       })(f));
       dom.sessionsFilterBar.appendChild(btn);
     }
+    restoreTabFocus();
 
-    // Sessions Grid (skip replacing focused card to preserve active typing)
+    // Sessions Grid (skip replacing a held card to preserve active typing)
     const filtered = state.sessionFilter === "archived"
       ? (state.archivedSessionsLoaded ? state.archivedSessions : state.sessions.filter(function (s) { return s.status === "archived"; }))
       : state.sessions.filter(function (s) {
         if (state.sessionFilter === "all") return s.status !== "archived";
         return s.kind === state.sessionFilter && s.status !== "archived";
       });
-    const activeEl = document.activeElement;
-    const focusedCard = activeEl ? activeEl.closest(".session-card[data-session-card]") : null;
-    const focusedId = focusedCard ? focusedCard.getAttribute("data-session-card") : null;
+    const restoreFocus = captureActionFocus(dom.sessionsGrid);
 
     if (filtered.length === 0) {
       clearNode(dom.sessionsGrid);
@@ -3875,7 +4016,7 @@
         const sid = String(s.id);
         desiredIds.add(sid);
         const existing = existingById[sid] || null;
-        if (existing && focusedId === sid) continue;
+        if (existing && isCardHeld(existing)) { state.dirty.sessions = true; continue; }
         const card = buildSessionCard(s);
         if (existing) dom.sessionsGrid.replaceChild(card, existing);
         else dom.sessionsGrid.appendChild(card);
@@ -3885,6 +4026,7 @@
           dom.sessionsGrid.removeChild(existingById[sid]);
         }
       });
+      restoreFocus();
     }
 
     renderFleetBots();
@@ -3977,16 +4119,20 @@
     });
     const dispBtn = el("button", "btn btn-primary btn-xs", t("sessionDispatchBtn"));
     dispBtn.type = "button";
+    dispBtn.setAttribute("data-action", "session-dispatch:" + sid);
     const submitDispatch = async function () {
       if (dispBtn.disabled) return;
       const prompt = dispInp.value.trim();
       if (!prompt) { showToast(t("toastEmptyPrompt"), "warn"); return; }
       dispBtn.disabled = true;
+      card.setAttribute("data-busy", "1");
       let ok = false;
       try {
         ok = await dispatchSession(s.id, prompt, "send");
       } finally {
         dispBtn.disabled = false;
+        card.removeAttribute("data-busy");
+        scheduleRender({ sessions: true });
       }
       if (ok) {
         dispInp.value = "";
@@ -4009,6 +4155,7 @@
     if (s.kind === "discord" || s.kind === "slack") {
       const pollBtn = el("button", "btn btn-ghost btn-xs", t("sessionPollOnceBtn"));
       pollBtn.type = "button";
+      pollBtn.setAttribute("data-action", "session-poll:" + sid);
       pollBtn.addEventListener("click", function () { dispatchSession(s.id, "", "poll_once"); });
       dispRow.appendChild(pollBtn);
     }
@@ -4019,11 +4166,13 @@
     const leftActs = el("div", "session-actions-group");
     const openBtn = el("button", "btn btn-accent btn-xs", t("sessionOpen"));
     openBtn.type = "button";
+    openBtn.setAttribute("data-action", "session-open:" + sid);
     openBtn.addEventListener("click", function () { openSessionInChat(s.id); });
     leftActs.appendChild(openBtn);
 
     const saveBtn = el("button", "btn btn-ghost btn-xs", t("sessionSave"));
     saveBtn.type = "button";
+    saveBtn.setAttribute("data-action", "session-save:" + sid);
     saveBtn.addEventListener("click", function () {
       const patch = { mode: modeInp.value.trim() || null, thinking: thinkSel.value || null };
       if (s.kind !== "room" && botSel.value) patch.bot_slug = botSel.value;
@@ -4036,17 +4185,20 @@
     if (s.status === "archived") {
       const resBtn = el("button", "btn btn-ghost btn-xs", t("sessionRestore"));
       resBtn.type = "button";
+      resBtn.setAttribute("data-action", "session-restore:" + sid);
       resBtn.addEventListener("click", function () { updateSession(s.id, { status: "active" }); });
       rightActs.appendChild(resBtn);
     } else {
       const pBtn = el("button", "btn btn-ghost btn-xs", s.status === "paused" ? t("sessionResume") : t("sessionPause"));
       pBtn.type = "button";
+      pBtn.setAttribute("data-action", "session-pause:" + sid);
       pBtn.addEventListener("click", function () {
         updateSession(s.id, { status: s.status === "paused" ? "active" : "paused" });
       });
       rightActs.appendChild(pBtn);
       const archBtn = el("button", "btn btn-ghost btn-xs", t("sessionArchive"));
       archBtn.type = "button";
+      archBtn.setAttribute("data-action", "session-archive:" + sid);
       archBtn.addEventListener("click", function () { updateSession(s.id, { status: "archived" }); });
       rightActs.appendChild(archBtn);
     }
@@ -4054,6 +4206,7 @@
     const isConfirmDel = state.pendingConfirmKey === delKey;
     const delBtn = el("button", "btn btn-danger btn-xs", isConfirmDel ? t("sessionConfirmDelete") : t("sessionDelete"));
     delBtn.type = "button";
+    delBtn.setAttribute("data-action", "session-delete:" + sid);
     delBtn.addEventListener("click", function () {
       if (isConfirmDel) deleteSession(s.id);
       else { state.pendingConfirmKey = delKey; renderSessionsView(); }
@@ -4065,6 +4218,8 @@
   }
 
   function renderFleetBots() {
+    if (isCardHeld(dom.fleetBotsGrid)) { state.dirty.sessions = true; return; }
+    const restoreFocus = captureActionFocus(dom.fleetBotsGrid);
     clearNode(dom.fleetBotsGrid);
     if (state.bots.length === 0) {
       dom.fleetBotsGrid.appendChild(el("div", "empty-state", t("fleetBotsEmpty")));
@@ -4075,7 +4230,7 @@
       const card = el("div", "glass-card");
       const head = el("div", "card-head");
       const left = el("div", "confirm-card-idline");
-      left.appendChild(el("span", "bot-avatar bot-av-" + botColorIndex(b.slug), botMonogram(b)));
+      left.appendChild(makeBotAvatar(b, ""));
       const titles = el("div");
       titles.appendChild(el("div", "agent-name", safeStr(b.name || b.slug)));
       titles.appendChild(el("div", "mono-cell agent-slug", "@" + safeStr(b.slug)));
@@ -4095,15 +4250,21 @@
       const acts = el("div", "session-actions-group");
       const pBtn = el("button", "btn btn-ghost btn-xs", b.paused ? t("botResume") : t("botPause"));
       pBtn.type = "button";
+      pBtn.setAttribute("data-action", "bot-pause:" + b.slug);
       pBtn.addEventListener("click", (function (slug, isPaused) {
         return function () { toggleBotPause(slug, !isPaused); };
       })(b.slug, Boolean(b.paused)));
       acts.appendChild(pBtn);
 
+      acts.appendChild(makeButton("bot-edit-open:" + b.slug, "btn-ghost btn-xs", t("botEdit"), (function (slug) {
+        return function () { openBotEditor(slug); };
+      })(b.slug)));
+
       const rmKey = "del_bot:" + b.slug;
       const confirming = state.pendingConfirmKey === rmKey;
       const rmBtn = el("button", "btn btn-danger btn-xs", confirming ? t("botConfirmRemove") : t("botRemove"));
       rmBtn.type = "button";
+      rmBtn.setAttribute("data-action", "bot-remove:" + b.slug);
       rmBtn.addEventListener("click", (function (slug, k, isConf) {
         return function () {
           if (isConf) removeBot(slug);
@@ -4114,9 +4275,12 @@
       card.appendChild(acts);
       dom.fleetBotsGrid.appendChild(card);
     }
+    restoreFocus();
   }
 
   function renderFleetRooms() {
+    if (isCardHeld(dom.fleetRoomsGrid)) { state.dirty.sessions = true; return; }
+    const restoreFocus = captureActionFocus(dom.fleetRoomsGrid);
     clearNode(dom.fleetRoomsGrid);
     if (state.rooms.length === 0) {
       dom.fleetRoomsGrid.appendChild(el("div", "empty-state", t("roomsEmpty")));
@@ -4148,6 +4312,7 @@
       const acts = el("div", "session-actions-group");
       const openBtn = el("button", "btn btn-accent btn-xs", t("roomOpen"));
       openBtn.type = "button";
+      openBtn.setAttribute("data-action", "room-open:" + rm.id);
       openBtn.addEventListener("click", (function (room) {
         return function () {
           const matching = state.sessions.find(function (s) { return s.kind === "room" && String(s.room_id) === String(room.id); });
@@ -4164,6 +4329,7 @@
 
       const stopBtn = el("button", "btn btn-confirm btn-xs", t("roomStop"));
       stopBtn.type = "button";
+      stopBtn.setAttribute("data-action", "room-stop:" + rm.id);
       stopBtn.addEventListener("click", (function (rid) {
         return function () { stopRoom(rid); };
       })(rm.id));
@@ -4173,6 +4339,7 @@
       const confirming = state.pendingConfirmKey === rmKey;
       const rmBtn = el("button", "btn btn-danger btn-xs", confirming ? t("roomConfirmRemove") : t("roomRemove"));
       rmBtn.type = "button";
+      rmBtn.setAttribute("data-action", "room-remove:" + rm.id);
       rmBtn.addEventListener("click", (function (rid, k, isConf) {
         return function () {
           if (isConf) removeRoom(rid);
@@ -4183,6 +4350,7 @@
       card.appendChild(acts);
       dom.fleetRoomsGrid.appendChild(card);
     }
+    restoreFocus();
   }
 
   /* Discord & Slack Channels View */
@@ -4218,10 +4386,8 @@
     grid.appendChild(makeIngressItem("discord", state.ingressPaths.discord, t("ingressDiscordSig")));
     dom.ingressBanner.appendChild(grid);
 
-    // Channel Cards Grid (preserve focused card during SSE)
-    const activeEl = document.activeElement;
-    const focusedCard = activeEl ? activeEl.closest(".channel-card[data-channel-card]") : null;
-    const focusedName = focusedCard ? focusedCard.getAttribute("data-channel-card") : null;
+    // Channel Cards Grid (skip replacing a held card during SSE)
+    const restoreFocus = captureActionFocus(dom.channelsGrid);
 
     if (state.channels.length === 0) {
       clearNode(dom.channelsGrid);
@@ -4246,7 +4412,7 @@
       const ch = state.channels[i];
       desired.add(ch.name);
       const existing = existingByName[ch.name] || null;
-      if (existing && focusedName === ch.name) continue;
+      if (existing && isCardHeld(existing)) { state.dirty.channels = true; continue; }
       const card = buildChannelCard(ch);
       if (existing) dom.channelsGrid.replaceChild(card, existing);
       else dom.channelsGrid.appendChild(card);
@@ -4256,6 +4422,7 @@
         dom.channelsGrid.removeChild(existingByName[nm]);
       }
     });
+    restoreFocus();
   }
 
   function makeEnvPill(label, envName, isSet) {
@@ -4342,6 +4509,7 @@
     if (isRunning) {
       const stopBtn = el("button", "btn btn-danger btn-xs", t("pollStop"));
       stopBtn.type = "button";
+      stopBtn.setAttribute("data-action", "channel-listen:" + ch.name);
       stopBtn.addEventListener("click", function () {
         channelAction(ch.name, "/listen/stop", {}, t("channelToastPollStop") + ch.name);
       });
@@ -4349,6 +4517,7 @@
     } else {
       const startBtn = el("button", "btn btn-primary btn-xs", t("pollStart"));
       startBtn.type = "button";
+      startBtn.setAttribute("data-action", "channel-listen:" + ch.name);
       startBtn.addEventListener("click", function () {
         const secs = Math.max(5, Number(intInp.value || 15));
         channelAction(ch.name, "/listen/start", { interval_secs: secs, dry_run: dryCb.checked }, t("channelToastPollStart") + ch.name);
@@ -4385,16 +4554,20 @@
     });
     const sendBtn = el("button", "btn btn-ghost btn-xs", t("channelSendBtn"));
     sendBtn.type = "button";
+    sendBtn.setAttribute("data-action", "channel-send:" + ch.name);
     const submitSend = async function () {
       if (sendBtn.disabled) return;
       const txt = sendInp.value.trim();
       if (!txt) { showToast(t("toastEmptyPrompt"), "warn"); return; }
       sendBtn.disabled = true;
+      card.setAttribute("data-busy", "1");
       let ok = false;
       try {
         ok = await channelAction(ch.name, "/send", { text: txt, dry_run: state.executor.dry_run ? true : false }, t("channelToastSent"));
       } finally {
         sendBtn.disabled = false;
+        card.removeAttribute("data-busy");
+        scheduleRender({ channels: true });
       }
       if (ok) {
         sendInp.value = "";
@@ -4418,6 +4591,7 @@
     const leftActs = el("div", "session-actions-group");
     const testBtn = el("button", "btn btn-ghost btn-xs", t("channelTest"));
     testBtn.type = "button";
+    testBtn.setAttribute("data-action", "channel-test:" + ch.name);
     testBtn.addEventListener("click", function () {
       channelAction(ch.name, "/test", { dry_run: state.executor.dry_run ? true : false }, t("channelToastTested") + ch.name);
     });
@@ -4425,11 +4599,13 @@
 
     const editBtn = el("button", "btn btn-ghost btn-xs", t("channelEdit"));
     editBtn.type = "button";
+    editBtn.setAttribute("data-action", "channel-edit:" + ch.name);
     editBtn.addEventListener("click", function () { openChannelCreateForm(ch); });
     leftActs.appendChild(editBtn);
 
     const cursorBtn = el("button", "btn btn-ghost btn-xs", t("channelResetCursor"));
     cursorBtn.type = "button";
+    cursorBtn.setAttribute("data-action", "channel-cursor:" + ch.name);
     cursorBtn.addEventListener("click", function () {
       channelAction(ch.name, "/reset-cursor", {}, t("channelToastCursorReset") + ch.name);
     });
@@ -4437,6 +4613,7 @@
 
     const mkSessBtn = el("button", "btn btn-accent btn-xs", t("channelCreateSession"));
     mkSessBtn.type = "button";
+    mkSessBtn.setAttribute("data-action", "channel-session:" + ch.name);
     mkSessBtn.addEventListener("click", async function () {
       const res = await apiFetch("/api/ui/sessions", {
         method: "POST",
@@ -4460,6 +4637,7 @@
     const expanded = state.expandedChannelAudit.has(ch.name);
     const auditBtn = el("button", "btn btn-ghost btn-xs", t("channelAuditToggle"));
     auditBtn.type = "button";
+    auditBtn.setAttribute("data-action", "channel-audit:" + ch.name);
     auditBtn.addEventListener("click", function () {
       if (expanded) state.expandedChannelAudit.delete(ch.name);
       else state.expandedChannelAudit.add(ch.name);
@@ -4471,6 +4649,7 @@
     const confirming = state.pendingConfirmKey === rmKey;
     const rmBtn = el("button", "btn btn-danger btn-xs", confirming ? t("channelConfirmRemove") : t("channelRemove"));
     rmBtn.type = "button";
+    rmBtn.setAttribute("data-action", "channel-remove:" + ch.name);
     rmBtn.addEventListener("click", function () {
       if (confirming) {
         state.pendingConfirmKey = null;
@@ -4535,8 +4714,9 @@
 
     if (document.activeElement === dom.chatSessionSelect) return;
     const activeList = state.sessions.filter(function (s) { return s.status !== "archived"; });
+    if (activeSess && activeList.indexOf(activeSess) < 0) activeList.unshift(activeSess);
     const sig = state.lang + "|" + safeStr(state.selectedSessionId) + "|" + activeList.map(function (s) {
-      return safeStr(s.id) + "\x1e" + safeStr(s.kind) + "\x1e" + safeStr(s.title);
+      return safeStr(s.id) + "\x1e" + safeStr(s.kind) + "\x1e" + safeStr(s.status) + "\x1e" + safeStr(s.title);
     }).join("\x1f");
     if (state.sessionsBarSig === sig && dom.chatSessionSelect.options.length > 0) return;
 
@@ -4546,7 +4726,8 @@
     dom.chatSessionSelect.appendChild(noneOpt);
     for (let i = 0; i < activeList.length; i += 1) {
       const s = activeList[i];
-      const opt = el("option", "", "[" + kindLabel(s.kind) + "] " + safeStr(s.title));
+      const tag = s.status === "archived" ? t("filterArchived") : kindLabel(s.kind);
+      const opt = el("option", "", "[" + tag + "] " + safeStr(s.title));
       opt.value = String(s.id);
       if (String(state.selectedSessionId) === String(s.id)) opt.selected = true;
       dom.chatSessionSelect.appendChild(opt);
@@ -4562,12 +4743,28 @@
     return list;
   }
 
+  function syncConfirmCards(container, tasks, compactMode) {
+    reconcileChildren(container, tasks, function (task) {
+      return "confirm:" + task.id;
+    }, function (task) {
+      return JSON.stringify([
+        state.lang, compactMode, task.bot_slug, task.dry_run, task.confirm_question, task.confirm_options,
+        task.title || task.prompt, state.pendingConfirm.has(task.id), state.pendingCancel.has(task.id)
+      ]);
+    }, function (task) {
+      return buildConfirmCard(task, compactMode);
+    });
+  }
+
   function buildConfirmCard(task, compactMode) {
     const card = el("div", "confirm-card");
+    card.setAttribute("tabindex", "-1");
+    card.setAttribute("data-action", "confirm-card:" + task.id);
     const head = el("div", "confirm-card-head");
     const idLine = el("div", "confirm-card-idline");
     idLine.appendChild(el("span", "task-id", "#" + task.id));
     idLine.appendChild(makeStatusPill("needs_confirm"));
+    idLine.appendChild(makeBotAvatar(safeStr(task.bot_slug), "is-sm"));
     idLine.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(task.bot_slug)));
     if (task.dry_run) idLine.appendChild(el("span", "meta-pill is-dry", "dry-run"));
     head.appendChild(idLine);
@@ -4575,6 +4772,7 @@
     const headActions = el("div", "msg-actions");
     const inspectBtn = el("button", "btn btn-ghost btn-xs", t("viewDetail"));
     inspectBtn.type = "button";
+    inspectBtn.setAttribute("data-action", "confirm-detail:" + task.id);
     inspectBtn.setAttribute("data-inspect-task", String(task.id));
     inspectBtn.setAttribute("data-inspect-source", compactMode ? "chat-confirm" : "tasks-confirm");
     inspectBtn.addEventListener("click", function () { openInspector(task.id, inspectBtn); });
@@ -4583,6 +4781,7 @@
     const isCancelling = state.pendingCancel.has(task.id);
     const cancelBtn = el("button", "btn btn-danger btn-xs", isCancelling ? t("cancelling") : t("cancel"));
     cancelBtn.type = "button";
+    cancelBtn.setAttribute("data-action", "confirm-cancel:" + task.id);
     cancelBtn.disabled = isCancelling;
     cancelBtn.addEventListener("click", function () { cancelTask(task.id); });
     headActions.appendChild(cancelBtn);
@@ -4595,6 +4794,7 @@
     if (!compactMode && ctxText && qText.toLowerCase().indexOf(ctxText.toLowerCase()) < 0) {
       card.appendChild(el("div", "confirm-context", ctxText));
     }
+    appendTeamBrief(card, task);
 
     const choicesWrap = el("div", "confirm-choices");
     const options = Array.isArray(task.confirm_options) ? task.confirm_options : [];
@@ -4605,6 +4805,7 @@
       const choiceClass = "confirm-choice-btn " + (idx === 0 ? "is-primary-choice" : ((isCancelOpt || (options.length >= 3 && idx === options.length - 1)) ? "is-danger-choice" : "is-neutral-choice"));
       const btn = el("button", choiceClass);
       btn.type = "button";
+      btn.setAttribute("data-action", "confirm-choice:" + task.id + ":" + idx);
       btn.disabled = busy;
       btn.appendChild(el("span", "choice-idx", "[" + (idx + 1) + "]"));
       btn.appendChild(document.createTextNode(busy ? t("confirming") : label));
@@ -4630,7 +4831,7 @@
     let latest = null;
     const sess = getActiveSession();
     state.tasksById.forEach(function (task) {
-      if (!task || task.bot_slug !== bot.slug || task.state !== "done" || Number(task.id || 0) <= cutoff) return;
+      if (!task || task.bot_slug !== bot.slug || task.state !== "done" || Number(task.id || 0) <= cutoff || isTeamTask(task)) return;
       if (sess && sess.kind !== "room" && String(task.session_id || "") !== String(sess.id)) return;
       if (!sess && task.session_id) return;
       if (!latest || Number(task.id) > Number(latest.id)) latest = task;
@@ -4667,6 +4868,7 @@
 
     dom.chatConfirmBanner.hidden = true;
     dom.roomStatusBar.hidden = false;
+    const restoreBarFocus = captureActionFocus(dom.roomStatusBar);
     clearNode(dom.roomStatusBar);
 
     const top = el("div", "room-status-top");
@@ -4680,6 +4882,7 @@
 
     const stopBtn = el("button", "btn btn-danger btn-xs", t("roomStop"));
     stopBtn.type = "button";
+    stopBtn.setAttribute("data-action", "thread-room-stop");
     stopBtn.addEventListener("click", function () { if (room.id) stopRoom(room.id); });
     top.appendChild(stopBtn);
     dom.roomStatusBar.appendChild(top);
@@ -4705,7 +4908,10 @@
       dom.roomStatusBar.appendChild(hRow);
     }
 
+    restoreBarFocus();
+
     // Mention chips
+    const restoreChipFocus = captureActionFocus(dom.roomMentionChips);
     clearNode(dom.roomMentionChips);
     dom.roomMentionChips.hidden = members.length === 0;
     if (members.length > 0) {
@@ -4713,6 +4919,7 @@
       for (let i = 0; i < members.length; i += 1) {
         const chip = el("button", "mention-chip", "@" + members[i]);
         chip.type = "button";
+        chip.setAttribute("data-action", "room-mention:" + members[i]);
         chip.addEventListener("click", (function (slug) {
           return function () {
             const cur = dom.promptInput.value;
@@ -4724,18 +4931,18 @@
         dom.roomMentionChips.appendChild(chip);
       }
     }
+    restoreChipFocus();
 
     // Thread messages
     clearNode(dom.threadHeaderMeta);
     dom.threadHeaderMeta.appendChild(el("span", "", safeStr(room.name || "Room") + " · " + members.map(function (m) { return "@" + m; }).join(", ")));
     dom.threadHeaderMeta.appendChild(el("span", "task-time", messages.length + " " + t("roomMessagesLabel")));
 
-    clearNode(dom.threadList);
     if (messages.length === 0) {
+      clearNode(dom.threadList);
       dom.threadList.appendChild(el("div", "empty-state", t("roomEmpty")));
     } else {
-      for (let i = 0; i < messages.length; i += 1) {
-        const m = messages[i];
+      const buildRoomMessage = function (m) {
         const sender = safeStr(m.sender || m.sender_bot || m.author || m.role || "owner");
         const isUser = sender === "user" || sender === "owner" || sender === "human" || m.role === "user";
         const bodyTxt = safeStr(m.text || m.body || m.content || "");
@@ -4752,14 +4959,15 @@
         row.appendChild(bubble);
 
         if (!isUser) {
-          const wrap = el("div", "msg-row-with-avatar");
-          wrap.appendChild(el("span", "bot-avatar is-sm bot-av-" + botColorIndex(sender), botMonogram(sender)));
-          wrap.appendChild(row);
-          dom.threadList.appendChild(wrap);
-        } else {
-          dom.threadList.appendChild(row);
+          return withAvatar(sender, row);
         }
-      }
+        return row;
+      };
+      reconcileChildren(dom.threadList, messages, function (m) {
+        return "room:" + safeStr(room.id) + ":" + safeStr(m.sequence !== undefined ? m.sequence : m.seq);
+      }, function (m) {
+        return state.lang + "|" + formatTimestamp(m.created_at, true) + "|" + JSON.stringify(m);
+      }, buildRoomMessage);
     }
 
     if (forceScrollBottom || wasNearBottom) {
@@ -4799,21 +5007,25 @@
       return task.state === "needs_confirm" && bot && task.bot_slug !== bot.slug;
     });
     const bannerTasks = pendingForBot.length > 0 ? pendingForBot : pendingOther;
-    clearNode(dom.chatConfirmBanner);
     if (bannerTasks.length === 0) {
+      clearNode(dom.chatConfirmBanner);
       dom.chatConfirmBanner.hidden = true;
     } else {
       dom.chatConfirmBanner.hidden = false;
-      const inner = el("div", "inline-confirm-inner");
-      const maxCards = window.innerWidth <= 768 ? 1 : 2;
-      for (let i = 0; i < Math.min(bannerTasks.length, maxCards); i += 1) {
-        inner.appendChild(buildConfirmCard(bannerTasks[i], true));
+      const restoreFocus = captureActionFocus(dom.chatConfirmBanner);
+      let inner = dom.chatConfirmBanner.firstElementChild;
+      if (!inner) {
+        inner = el("div", "inline-confirm-inner");
+        dom.chatConfirmBanner.appendChild(inner);
       }
+      const maxCards = window.innerWidth <= 768 ? 1 : 2;
+      syncConfirmCards(inner, bannerTasks.slice(0, maxCards), true);
       if (bannerTasks.length > maxCards) {
         const moreBar = el("div", "inline-confirm-more-bar");
         const remaining = bannerTasks.length - maxCards;
         const moreBtn = el("button", "btn btn-confirm btn-xs", t("inlineConfirmMorePrefix") + remaining + t("inlineConfirmMoreSuffix"));
         moreBtn.type = "button";
+        moreBtn.setAttribute("data-action", "confirm-more");
         moreBtn.addEventListener("click", function () {
           state.filter = "needs_confirm";
           setActiveView("tasks");
@@ -4822,20 +5034,21 @@
         moreBar.appendChild(moreBtn);
         inner.appendChild(moreBar);
       }
-      dom.chatConfirmBanner.appendChild(inner);
+      restoreFocus();
     }
 
     clearNode(dom.threadHeaderMeta);
-    clearNode(dom.threadList);
     if (!bot) {
+      clearNode(dom.threadList);
       dom.threadList.appendChild(el("div", "empty-state", t("toastNoBot")));
       renderComposerParentBar();
       return;
     }
 
     const resetAfter = sess ? 0 : Number(bot.reset_after_task_id || 0);
-    const turns = [];
+    let turns = [];
     state.tasksById.forEach(function (task) {
+      if (isTeamTask(task)) return;
       if (sess) {
         if (String(task.session_id || "") !== String(sess.id)) return;
       } else {
@@ -4844,6 +5057,7 @@
       turns.push(task);
     });
     turns.sort(function (a, b) { return Number(a.id || 0) - Number(b.id || 0); });
+    turns = withTeamRuns(turns, bot, sess, resetAfter);
 
     const leftText = sess
       ? safeStr(sess.title) + " · @" + safeStr(sess.bot_slug || bot.slug)
@@ -4854,13 +5068,14 @@
     dom.threadHeaderMeta.appendChild(el("span", "task-time", rightParts.join(" · ")));
 
     if (turns.length === 0) {
+      clearNode(dom.threadList);
       dom.threadList.appendChild(el("div", "empty-state", t("threadEmpty")));
       renderComposerParentBar();
       return;
     }
 
-    for (let i = 0; i < turns.length; i += 1) {
-      const task = turns[i];
+    const buildTurn = function (task) {
+      if (isTeamRun(task)) return buildRunTurn(task);
       const turn = el("div", "thread-turn");
 
       const userRow = el("div", "msg-row is-user");
@@ -4915,6 +5130,7 @@
       const actions = el("div", "msg-actions");
       const replyBtn = el("button", "btn btn-ghost btn-xs", t("replyTurn"));
       replyBtn.type = "button";
+      replyBtn.setAttribute("data-action", "turn-reply:" + task.id);
       replyBtn.addEventListener("click", (function (taskId) {
         return function () {
           state.replyParentId = taskId;
@@ -4928,6 +5144,7 @@
 
       const inspectBtn = el("button", "btn btn-ghost btn-xs", t("viewDetail"));
       inspectBtn.type = "button";
+      inspectBtn.setAttribute("data-action", "turn-detail:" + task.id);
       inspectBtn.setAttribute("data-inspect-task", String(task.id));
       inspectBtn.setAttribute("data-inspect-source", "chat");
       inspectBtn.addEventListener("click", (function (taskId, btnEl) {
@@ -4938,9 +5155,20 @@
 
       botBubble.appendChild(footer);
       botRow.appendChild(botBubble);
-      turn.appendChild(botRow);
-      dom.threadList.appendChild(turn);
-    }
+      turn.appendChild(withAvatar(safeStr(task.bot_slug), botRow));
+      return turn;
+    };
+    reconcileChildren(dom.threadList, turns, function (task) {
+      return (isTeamRun(task) ? "run:" : "turn:") + task.id;
+    }, function (task) {
+      if (isTeamRun(task)) return runSig(task, "chat");
+      return JSON.stringify([
+        state.lang, (findBot(task.bot_slug) || {}).avatar, task.id === state.selectedTaskId, task.state, task.stage, task.bot_slug, task.dry_run,
+        task.parent_task_id, formatTimestamp(task.created_at, true), task.prompt || task.title,
+        task.result_text, task.error_text, task.confirm_question, routeBadgeText(task),
+        thinkingBadgeText(task), task.fallback_count, task.latency_ms
+      ]);
+    }, buildTurn);
 
     renderComposerParentBar();
     if (forceScrollBottom || wasNearBottom) {
@@ -4965,6 +5193,7 @@
       ["cancelled", t("filterCancelled"), c.cancelled, ""],
       ["bot", t("filterBot"), botCount, ""]
     ];
+    const restoreFocus = captureActionFocus(dom.tasksKpiBar);
     clearNode(dom.tasksKpiBar);
     for (let i = 0; i < specs.length; i += 1) {
       const sp = specs[i];
@@ -4974,6 +5203,7 @@
       btn.type = "button";
       btn.setAttribute("role", "tab");
       btn.setAttribute("aria-selected", active ? "true" : "false");
+      btn.setAttribute("data-action", "task-filter:" + sp[0]);
       btn.appendChild(el("span", "kpi-filter-label", sp[1]));
       btn.appendChild(el("span", "kpi-filter-val", String(sp[2])));
       btn.addEventListener("click", (function (filterKey) {
@@ -4981,6 +5211,7 @@
       })(sp[0]));
       dom.tasksKpiBar.appendChild(btn);
     }
+    restoreFocus();
   }
 
   function matchesFilter(task) {
@@ -5013,6 +5244,7 @@
   function renderTaskRowsOnly(allSorted) {
     const sorted = Array.isArray(allSorted) ? allSorted : getSortedTasks();
     const filtered = sorted.filter(function (task) { return matchesFilter(task) && matchesSearch(task); });
+    const restoreFocus = captureActionFocus(dom.taskList);
     clearNode(dom.taskList);
     if (filtered.length === 0) {
       dom.taskList.appendChild(el("div", "empty-state", t("emptyTasks")));
@@ -5032,6 +5264,7 @@
       const top = el("div", "task-row-top");
       top.appendChild(el("span", "task-id", "#" + task.id));
       top.appendChild(makeStatusPill(task.state));
+      top.appendChild(makeBotAvatar(safeStr(task.bot_slug), "is-sm"));
       top.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(task.bot_slug)));
       if (task.dry_run) top.appendChild(el("span", "meta-pill is-dry", "dry-run"));
       if (task.parent_task_id) top.appendChild(el("span", "meta-pill", "↳ #" + task.parent_task_id));
@@ -5056,6 +5289,7 @@
       const side = el("div", "task-row-side");
       const inspectBtn = el("button", "btn btn-ghost btn-sm", t("viewDetail"));
       inspectBtn.type = "button";
+      inspectBtn.setAttribute("data-action", "task-detail:" + task.id);
       inspectBtn.setAttribute("data-inspect-task", String(task.id));
       inspectBtn.setAttribute("data-inspect-source", "tasks");
       inspectBtn.addEventListener("click", (function (taskId, btnEl) {
@@ -5067,6 +5301,7 @@
         const isCancelling = state.pendingCancel.has(task.id);
         const cancelBtn = el("button", "btn btn-danger btn-sm", isCancelling ? t("cancelling") : t("cancel"));
         cancelBtn.type = "button";
+        cancelBtn.setAttribute("data-action", "task-cancel:" + task.id);
         cancelBtn.disabled = isCancelling;
         cancelBtn.addEventListener("click", (function (taskId) {
           return function () { cancelTask(taskId); };
@@ -5076,22 +5311,16 @@
       row.appendChild(side);
       dom.taskList.appendChild(row);
     }
+    restoreFocus();
   }
 
   function renderTaskList() {
     renderTasksKpiBar();
     const allSorted = getSortedTasks();
     const pending = allSorted.filter(function (task) { return task.state === "needs_confirm"; });
-    clearNode(dom.tasksConfirmList);
-    if (pending.length === 0) {
-      dom.tasksConfirmSection.hidden = true;
-    } else {
-      dom.tasksConfirmSection.hidden = false;
-      dom.confirmSectionCount.textContent = String(pending.length);
-      for (let i = 0; i < pending.length; i += 1) {
-        dom.tasksConfirmList.appendChild(buildConfirmCard(pending[i], false));
-      }
-    }
+    dom.tasksConfirmSection.hidden = pending.length === 0;
+    if (pending.length > 0) dom.confirmSectionCount.textContent = String(pending.length);
+    syncConfirmCards(dom.tasksConfirmList, pending, false);
     renderTaskRowsOnly(allSorted);
   }
 
@@ -5148,6 +5377,7 @@
     dom.inspectorHeaderId.textContent = "#" + task.id + " · @" + safeStr(task.bot_slug);
     dom.detailEmpty.hidden = true;
     dom.detailContent.hidden = false;
+    const restoreFocus = captureActionFocus(dom.detailContent);
     clearNode(dom.detailContent);
 
     const head = el("div", "detail-head");
@@ -5155,6 +5385,7 @@
     const badges = el("div", "detail-head-badges");
     badges.appendChild(el("span", "task-id", "#" + task.id));
     badges.appendChild(makeStatusPill(task.state));
+    badges.appendChild(makeBotAvatar(safeStr(task.bot_slug), "is-sm"));
     badges.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(task.bot_slug)));
     if (task.dry_run) badges.appendChild(el("span", "meta-pill is-dry", "dry-run"));
     if (typeof task.fallback_count === "number" && task.fallback_count > 0) {
@@ -5168,6 +5399,7 @@
       const pending = state.pendingCancel.has(task.id);
       const cancelBtn = el("button", "btn btn-danger btn-sm", pending ? t("cancelling") : t("cancel"));
       cancelBtn.type = "button";
+      cancelBtn.setAttribute("data-action", "detail-cancel:" + task.id);
       cancelBtn.disabled = pending;
       cancelBtn.addEventListener("click", function () { cancelTask(task.id); });
       head.appendChild(cancelBtn);
@@ -5216,6 +5448,7 @@
           const isCancelOpt = task.confirm_options.length >= 2 && i === task.confirm_options.length - 1 && /cancel|취소/i.test(label);
           const btn = el("button", "confirm-choice-btn " + (i === 0 ? "is-primary-choice" : (isCancelOpt ? "is-danger-choice" : "is-neutral-choice")));
           btn.type = "button";
+          btn.setAttribute("data-action", "detail-choice:" + task.id + ":" + i);
           btn.disabled = busy;
           btn.appendChild(el("span", "choice-idx", "[" + (i + 1) + "]"));
           btn.appendChild(document.createTextNode(busy ? t("confirming") : label));
@@ -5280,6 +5513,7 @@
     dom.detailContent.appendChild(evtSec);
     state.lastRenderedDetailTaskId = id;
     if (dom.inspectorScroll) dom.inspectorScroll.scrollTop = preserveScroll ? savedScrollTop : 0;
+    restoreFocus();
   }
 
   /* Self-Evolving Views */
@@ -5849,20 +6083,34 @@
       dom.promptInput.setAttribute("placeholder", t("composerPlaceholder"));
       dom.sendBtn.textContent = state.composerBusy ? t("sending") : t("send");
     }
+    const readOnly = Boolean(sess && sess.status === "archived");
+    if (readOnly) dom.promptInput.setAttribute("placeholder", t("sessionArchivedReadOnly"));
+    dom.promptInput.readOnly = readOnly;
+    dom.sendBtn.disabled = readOnly || state.composerBusy;
     dom.composerForm.classList.toggle("is-options-open", !isRoom && state.composerOptionsOpen);
     dom.composerOptionsToggle.setAttribute("aria-expanded", state.composerOptionsOpen ? "true" : "false");
     dom.composerOptionsToggle.textContent = state.composerOptionsOpen ? t("chatOptionsHide") : t("chatOptionsToggle");
     renderCodingPlanCard();
   }
 
+  // The server sends redacted paths, so a default is shown in the input but never posted back.
+  function defaultCodingWorkspace(bot) {
+    const sess = getComposerSession();
+    return safeStr((sess && sess.workspace) || bot.coding_workspace || bot.workspace || "").trim();
+  }
+
   function syncCodingWorkspaceDefault() {
     const bot = getSelectedBotObj();
     if (!bot) return;
-    const defaultWs = safeStr(bot.coding_workspace || bot.workspace || "").trim();
+    const defaultWs = defaultCodingWorkspace(bot);
+    const sess = getComposerSession();
+    const owner = bot.slug + "|" + (sess ? sess.id : "");
     const curVal = dom.codingWorkspaceInput.value.trim();
     const prevDefault = safeStr(dom.codingWorkspaceInput.dataset.defaultWs || "").trim();
-    if (!curVal || curVal === prevDefault) dom.codingWorkspaceInput.value = defaultWs;
+    const ownerChanged = dom.codingWorkspaceInput.dataset.owner !== owner;
+    if (!curVal || curVal === prevDefault || ownerChanged) dom.codingWorkspaceInput.value = defaultWs;
     dom.codingWorkspaceInput.dataset.defaultWs = defaultWs;
+    dom.codingWorkspaceInput.dataset.owner = owner;
   }
 
   function renderCodingPlanCard() {
@@ -6943,7 +7191,6 @@
     const bot = getSelectedBotObj();
     if (!bot) return Promise.resolve(false);
     const targetSlug = bot.slug;
-    state.pendingConfigCount += 1;
     const run = async function () {
       const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(targetSlug) + "/config", { method: "POST", body: patch });
       if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
@@ -6972,6 +7219,23 @@
       showToast(t("toastConfigUpdated"), "success");
       return true;
     };
+    return queueConfigUpdate(run);
+  }
+
+  // Mode and thinking picked in the composer belong to the open session, or to the bot without one.
+  function updateComposerConfig(patch) {
+    const sess = getComposerSession();
+    if (!sess) return updateBotConfig(patch);
+    return queueConfigUpdate(async function () {
+      const ok = await updateSession(sess.id, patch);
+      if (!ok) syncSelectors();
+      return ok;
+    });
+  }
+
+  // Run config writes one at a time; submitPrompt waits for the queue to drain.
+  function queueConfigUpdate(run) {
+    state.pendingConfigCount += 1;
     const next = state.pendingConfigPromise.then(run, run);
     state.pendingConfigPromise = next.then(
       function () { state.pendingConfigCount = Math.max(0, state.pendingConfigCount - 1); },
@@ -7006,6 +7270,7 @@
     if (!prompt) { showToast(t("toastEmptyPrompt"), "warn"); return; }
 
     const activeSess = getActiveSession();
+    if (activeSess && activeSess.status === "archived") { showToast(t("sessionArchivedReadOnly"), "warn"); return; }
     const isRoom = Boolean((activeSess && activeSess.kind === "room") || (!activeSess && state.activeRoomDetail));
     if (isRoom) {
       const targetRoomId = (activeSess && activeSess.room_id) || (state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.id);
@@ -7037,7 +7302,7 @@
 
       if (isCoding) {
         const ws = dom.codingWorkspaceInput.value.trim();
-        const defaultWs = safeStr(bot.coding_workspace || bot.workspace || "").trim();
+        const defaultWs = defaultCodingWorkspace(bot);
         if (!ws && !defaultWs) {
           showToast(t("codingWorkspaceRequired"), "warn");
           dom.codingWorkspaceInput.focus();
@@ -7053,7 +7318,7 @@
         const parentId = resolveComposerParentId();
         if (parentId !== null) codePayload.parent_task_id = parentId;
         if (dom.thinkingSelect.value) codePayload.thinking = dom.thinkingSelect.value;
-        const modeVal = state.customPinnedOpen ? safeStr(bot.execution_mode) : dom.modeSelect.value;
+        const modeVal = (state.customPinnedOpen ? composerMode() : dom.modeSelect.value) || safeStr(bot.execution_mode);
         if (modeVal && modeVal.indexOf("agent:") === 0) {
           const rest = modeVal.slice(6);
           const slashIdx = rest.indexOf("/");
@@ -7070,9 +7335,12 @@
         if (activeSess) payload.session_id = activeSess.id;
         const parentId = resolveComposerParentId();
         if (parentId !== null) payload.parent_task_id = parentId;
+        // Only an answer picked by the owner keeps the team out of this message.
+        payload.auto_parent = state.replyParentId === null;
         if (dom.thinkingSelect.value) payload.thinking = dom.thinkingSelect.value;
-        const modeVal = state.customPinnedOpen ? safeStr(bot.execution_mode) : dom.modeSelect.value;
-        if (modeVal && modeVal !== CUSTOM_PINNED_VALUE && modeVal !== "auto" && modeVal !== "router:default") {
+        const modeVal = (state.customPinnedOpen ? composerMode() : dom.modeSelect.value) || safeStr(bot.execution_mode);
+        // The bot's own mode needs no mention; sending it would look like a choice for this message.
+        if (modeVal && modeVal !== CUSTOM_PINNED_VALUE && modeVal !== "auto" && modeVal !== "router:default" && modeVal !== safeStr(bot.execution_mode)) {
           payload.mode = modeVal;
         }
         if (dom.requireConfirmCheckbox.checked) payload.require_confirm = true;
@@ -7104,11 +7372,14 @@
         state.lastCodingPlan = null;
         showToast(t("codingDoneToast"), "success");
       }
+    } else if (res.data && res.data.run) {
+      keepRun(res.data.run);
+      showToast(t("teamRunStarted"), "success");
     } else if (res.data && res.data.task) {
       upsertTask(res.data.task);
       state.selectedTaskId = res.data.task.id;
       applyCounts(null);
-      showToast(t("toastTaskCreated") + res.data.task.id, "success");
+      showToast(res.data.notice || t("toastTaskCreated") + res.data.task.id, res.data.notice ? "warn" : "success");
     }
     renderAll(true);
     dom.promptInput.focus();
@@ -7116,8 +7387,7 @@
 
   function openCustomPinned() {
     state.customPinnedOpen = true;
-    const bot = getSelectedBotObj();
-    const cur = bot ? safeStr(bot.execution_mode) : "";
+    const cur = composerMode();
     dom.customPinnedInput.value = cur.indexOf("pinned:") === 0 ? cur.slice(7) : "";
     dom.customPinnedWrap.hidden = false;
     dom.customPinnedInput.focus();
@@ -7126,8 +7396,7 @@
   function closeCustomPinned() {
     state.customPinnedOpen = false;
     dom.customPinnedWrap.hidden = true;
-    const bot = getSelectedBotObj();
-    if (bot && bot.execution_mode) dom.modeSelect.value = bot.execution_mode;
+    if (composerMode() || getComposerSession()) dom.modeSelect.value = composerMode();
   }
 
   async function applyCustomPinned() {
@@ -7141,7 +7410,7 @@
     }
     dom.customPinnedApply.disabled = true;
     let ok = false;
-    try { ok = await updateBotConfig({ mode: "pinned:" + raw }); }
+    try { ok = await updateComposerConfig({ mode: "pinned:" + raw }); }
     finally { dom.customPinnedApply.disabled = false; }
     if (ok) { state.customPinnedOpen = false; dom.customPinnedWrap.hidden = true; }
   }
@@ -7160,6 +7429,7 @@
     if (flags.skills) d.skills = true;
     if (flags.ontology) d.ontology = true;
     if (flags.cua) d.cua = true;
+    if (flags.team) d.team = true;
     if (flags.forceScrollThread) d.forceScrollThread = true;
   }
 
@@ -7201,6 +7471,7 @@
     if (d.skills && active === "skills" && !isComposingInside(dom.viewSkills)) { d.skills = false; renderSkillsView(state.evolve); }
     if (d.ontology && active === "ontology" && !isComposingInside(dom.viewOntology)) { d.ontology = false; renderOntologyView(state.evolve); }
     if (d.cua && active === "cua" && !isComposingInside(dom.viewCua)) { d.cua = false; renderCuaView(state.evolve); }
+    if (d.team && active === "team" && !isComposingInside(dom.viewTeam)) { d.team = false; renderTeamView(); }
   }
 
   function scheduleRender(flags) {
@@ -7242,10 +7513,3025 @@
       skills: true,
       ontology: true,
       cua: true,
+      team: true,
       forceScrollThread: forceScrollThread === true
     });
     flushRender();
   }
+
+  /* ===== Team: begin ===== */
+  /* The Team page, run cards (also shown in chat), bot avatars and the bot editor. */
+
+  const TEAM_I18N = {
+    en: {
+      navTeam: "Team",
+      teamSubtitle: "One bot leads. It hands each part of a request to the bot that fits best.",
+      teamLoading: "Loading the team…",
+      teamLoadFailed: "The team could not be loaded.",
+      teamRetry: "Try again",
+      teamOn: "Use the team",
+      teamOnHint: "On: the host may bring in other bots. Off: every bot answers alone.",
+      teamOffWarn: "Saving this cancels all open runs ({n}).",
+      teamHost: "Host",
+      teamHostHint: "The bot you talk to. It plans the work and writes the final answer.",
+      teamHostNone: "Choose a bot",
+      teamHostPaused: "{bot} is paused, so the team cannot start anything.",
+      teamAuto: "Let the host bring in the team during chat",
+      teamAutoHint: "Off: the team works only when you start it on this page or in the terminal.",
+      teamJev: "JEV helps pick",
+      teamJevHint: "JEV runs on this computer. If you set it up to use an online model, your request is sent there.",
+      teamJevWorking: "Working, {ms} ms",
+      teamJevReady: "On. It has not been asked yet.",
+      teamJevDown: "Not reachable. Word rules are used.",
+      teamJevOff: "Off. Word rules are used.",
+      teamJevElsewhere: "JEV is off on the Providers page. The team uses its own switch.",
+      teamApproval: "Ask me first",
+      teamApproval_coding_only: "Only before files are changed",
+      teamApproval_plan: "Before every plan starts",
+      teamApproval_every_item: "Before every single step",
+      teamApprovalHint: "Changing files always needs your OK.",
+      teamMembers: "Members",
+      teamMembersCount: "{n} on the team",
+      teamMembersEmpty: "No one is on the team yet. Add starter bots or one of your own.",
+      teamStReady: "Ready",
+      teamStBusy: "Busy",
+      teamStResting: "Resting until {time}",
+      teamStRestingOpen: "Resting",
+      teamStCooling: "Sign-in or provider trouble, next try {time}",
+      teamStCoolingOpen: "Sign-in needed",
+      teamStOff: "Off in the team",
+      teamStPaused: "Paused",
+      teamStGone: "This bot no longer exists",
+      teamStNew: "Not saved yet",
+      teamStBlocked: "Not available",
+      teamSkills: "Good at",
+      teamSkillsHint: "Words from a request that point to this bot. Press Enter after each one.",
+      teamSkillAdd: "Add a word",
+      teamBorrowed: "Suggested from its description. In use until you add your own.",
+      teamUseThese: "Use these",
+      teamNoSkills: "No words yet. Its description is compared instead.",
+      teamChipRemove: "Remove {word}",
+      teamMoreWords: "+{n}",
+      teamMemberOn: "Gets work",
+      teamMayChange: "May change files",
+      teamMayChangeHint: "You confirm every change first.",
+      teamReadOnlyWarn: "This bot is read-only. Change its access first.",
+      teamChangeAccess: "Change access",
+      teamMoreSettings: "More settings",
+      teamTitleField: "Job title",
+      teamUseWhen: "Ask this bot when",
+      teamAvoidWhen: "Do not ask it when",
+      teamPriority: "Priority (0 to 10)",
+      teamPriorityHint: "Higher wins when two bots fit equally well.",
+      teamParallel: "Tasks at the same time",
+      teamRemove: "Remove from team",
+      teamRemoveAlso: "Also removed, because nothing was left in them: {list}",
+      teamEditBot: "Edit bot",
+      teamAddBot: "Add one of your bots",
+      teamAddBotPick: "Choose a bot",
+      teamStarter: "Starter bots",
+      teamStarterHint: "Ready-made bots with a job each. They are normal bots, and you can change everything later.",
+      teamStarterAdd: "Add the chosen bots ({n})",
+      teamStarterAdded: "Bots added",
+      teamStarterUnsaved: "Your other edits are still unsaved.",
+      teamTry: "Try it",
+      teamTryHint: "See who would take a request. Nothing runs, and unsaved settings count.",
+      teamTryLabel: "Request",
+      teamTryPlaceholder: "Write a reply to a customer who is waiting for a refund",
+      teamTryButton: "Show who takes it",
+      teamTrying: "Checking…",
+      teamRunButton: "Run with the team",
+      teamRunNeedsOn: "Turn the team on and save to run this.",
+      teamRunUsesSaved: "A run uses the saved settings.",
+      teamRunNoEngine: "This page only watches. Runs start when JeoBts runs with its task engine.",
+      teamRunStarted: "The team is on it",
+      teamShape_direct: "The host answers this itself",
+      teamShape_team: "The host plans it for the team",
+      teamGate_explicit: "You started the team yourself.",
+      teamGate_mention: "You named a bot.",
+      teamGate_small_talk: "Small talk stays with the host.",
+      teamGate_list: "Every line of your list becomes one part.",
+      teamGate_several_jobs: "There is more than one job in it.",
+      teamGate_one_job: "It is one job.",
+      teamGate_rule: "One of your rules fits.",
+      teamGate_nobody_matches: "No bot on the team fits, so the host does it.",
+      teamGate_jev: "JEV found one job only.",
+      teamGate_may_change_files: "Files may have to change, so the host plans it first.",
+      teamGate_limit: "Too many runs are open, so the host answers alone.",
+      teamGateParts: "JEV: {p}% sure that these are several jobs.",
+      teamEveryone: "How every bot compares",
+      teamReasonFit: "Words fit {p}%",
+      teamReasonTried: "Already tried",
+      teamReasonLogin: "Sign-in trouble, waiting a little",
+      teamReasonProvider: "Its model is not known",
+      teamReasonApp: "Its app is not installed",
+      teamReasonKey: "Its API key is missing",
+      teamReasonBroken: "Its settings cannot be read",
+      teamReasonNoSkill: "No word matches",
+      teamReasonHost: "Leads the team",
+      teamReasonNotMember: "Not on the team",
+      teamReasonReadOnly: "May not change files",
+      teamReasonBusy: "Busy",
+      teamWhyMention: "You asked for {bot}.",
+      teamWhySkills: "Picked {bot}: matches {words}.",
+      teamWhySkillsPlain: "Picked {bot}: its words fit best.",
+      teamWhyProfile: "Picked {bot}: its description fits.",
+      teamWhyProfileWords: "Picked {bot}: its description matches {words}.",
+      teamWhyPlan: "Picked {bot}: the host suggested it.",
+      teamWhyHostPick: "Picked {bot}: the host chose it.",
+      teamWhyJev: "Picked {bot}: JEV was {p}% sure.",
+      teamWhyJevNobody: "Word rules found nobody.",
+      teamWhyJevOther: "Word rules would have picked {other}.",
+      teamWhyLeastBusy: "{bot} was the least busy.",
+      teamWhyRoundRobin: "It was {bot}'s turn.",
+      teamWhyLeastBad: "Every bot that fits is resting. {bot} is back first.",
+      teamWhyFallback: "No team bot could take it, so the host {bot} does it.",
+      teamWhyNoFit: "No bot on the team fits, so the host {bot} does it.",
+      teamWhyAskedAway: "You asked for {asked}, but it cannot take work now ({why}), so the host {bot} does it.",
+      teamWhyAway: "{away} fits best, but it cannot take work now ({why}), so the host {bot} does it.",
+      teamWhyMoved: "Moved from {bots}, which gave no answer.",
+      teamWhyRule: "Your rule '{rule}' sends this to {to}.",
+      teamWhyRulePlain: "Your rule '{rule}' applies.",
+      teamWhyRuleHost: "No bot in your rule '{rule}' could take it, so the host {bot} does it.",
+      teamWhyJevHost: "JEV was {p}% sure that no bot fits, so the host {bot} does it.",
+      teamWhyOther: "Picked {bot}.",
+      teamJevAgreed: "JEV agreed ({p}%).",
+      teamJevOutvoted: "JEV preferred {pick} ({p}%), which was not enough.",
+      teamJevNone: "JEV found that nobody fits ({p}%), which was not enough.",
+      teamJevUnsure: "JEV was not sure.",
+      teamJevNotAvailable: "JEV preferred {pick}, but it cannot take work now.",
+      teamJevWatched: "JEV only watched. It would have picked {pick}.",
+      teamJevNoAnswer: "JEV did not answer, so word rules decided.",
+      teamFlag_rerouted: "Another bot had it first.",
+      teamFlag_coding_as_text: "It may not change files, so it answers in text.",
+      teamFlag_panic: "Too many bots are resting, so rests were ignored.",
+      teamFlag_unknown_suggestion: "The host named a bot that is not on the team.",
+      teamFlag_nobody: "No bot may take it right now.",
+      teamToHost: "the host",
+      teamToAll: "the whole team",
+      teamRuns: "Runs",
+      teamRunsEmpty: "No runs yet.",
+      teamRunsMore: "Show all {n}",
+      teamRunsLess: "Show fewer",
+      teamStepRequest: "Request",
+      teamStepJev: "JEV",
+      teamStepRule: "Rule",
+      teamStepGroup: "Group",
+      teamStepBot: "Bot",
+      teamStepCheck: "Check",
+      teamStepAnswer: "Answer",
+      teamStepNotAsked: "not asked",
+      teamStepNoAnswer: "no answer",
+      teamStepNone: "none",
+      teamStepWhole: "whole team",
+      teamStepMany: "{n} bots",
+      teamStepOf: "{done} of {all}",
+      teamStepPlanning: "planning",
+      teamRun_planning: "Planning",
+      teamRun_awaiting_approval: "Waiting for you",
+      teamRun_running: "Working",
+      teamRun_synthesizing: "Writing the answer",
+      teamRun_done: "Done",
+      teamRun_partial: "Partly done",
+      teamRun_failed: "Not finished",
+      teamRun_cancelled: "Cancelled",
+      teamItem_waiting: "Waiting",
+      teamItem_queued: "In line",
+      teamItem_running: "Working",
+      teamItem_needs_confirm: "Needs your OK",
+      teamItem_needs_owner: "Needs your answer",
+      teamItem_done: "Done",
+      teamItem_failed: "Not finished",
+      teamItem_cancelled: "Cancelled",
+      teamItem_skipped: "Skipped",
+      teamItemAfter: "Starts after {list}",
+      teamItemTry: "Try {n}",
+      teamItemResult: "Result",
+      teamItemBrief: "What it is asked to do",
+      teamItemDoneWhen: "Done when: {list}",
+      teamChecks_holds: "Checks passed",
+      teamChecks_does_not_hold: "Checks not passed",
+      teamChecks_unverified: "Not checked",
+      teamItemPart: "Part {n}: {title}",
+      teamItemNoBot: "No bot yet",
+      teamShould: "Should have been",
+      teamShouldPick: "Choose…",
+      teamShouldSaved: "Saved. It counts in the report.",
+      teamShouldSavedTest: "Saved. Test runs do not count in the report.",
+      teamApprove: "Start this plan",
+      teamCancelRun: "Cancel run",
+      teamCancelSure: "Cancel it for good",
+      teamCancelKeep: "Keep going",
+      teamCancelReason: "cancelled by the owner",
+      teamAskOutcome: "It is unclear whether this worked, and files may have changed. Please look before you decide.",
+      teamAskNoBot: "This part changes files, and no bot may do that right now.",
+      teamAnswerDone: "It worked",
+      teamAnswerRetry: "Try again",
+      teamAnswerStop: "Leave it",
+      teamShowAll: "Show everything",
+      teamSeeTask: "See the question",
+      teamDry: "test run",
+      teamAnswer: "Final answer",
+      teamAdvanced: "Advanced",
+      teamAdvancedHint: "Rules, groups, limits, instructions and the report. The defaults work well.",
+      teamJevMode: "How JEV counts",
+      teamJevMode_shadow: "Watch only",
+      teamJevMode_advisory: "Assist",
+      teamJevMode_enforce: "Strict",
+      teamJevModeHint_shadow: "JEV is asked, but its answer changes nothing. Good for a first comparison.",
+      teamJevModeHint_advisory: "JEV adds points to bots that already qualify. Your rules always win.",
+      teamJevModeHint_enforce: "A clear JEV answer decides among the bots your rules allow.",
+      teamJevStrictNote: "Works like Assist until this JEV model is calibrated.",
+      teamJevMin: "Lowest JEV confidence that counts (%)",
+      teamRules: "Rules",
+      teamRulesHint: "Checked from top to bottom. The first one that fits decides.",
+      teamRulesEmpty: "No rules. Every request goes to the whole team.",
+      teamRuleAdd: "Add a rule",
+      teamRuleNew: "Rule {n}",
+      teamRuleName: "Name",
+      teamRuleOn: "Use this rule",
+      teamRuleOnFor: "Use the rule {name}",
+      teamRuleUp: "Move {name} up",
+      teamRuleDown: "Move {name} down",
+      teamRuleWhen: "When the request",
+      teamRuleWhenHint: "Everything you fill in must fit. What you leave empty does not count.",
+      teamRuleWords: "contains one of these words",
+      teamRuleSkills: "needs one of these skills",
+      teamRuleFiles: "File changes",
+      teamRuleFiles_any: "Does not matter",
+      teamRuleFiles_yes: "Files have to change",
+      teamRuleFiles_no: "Text only",
+      teamRuleLang: "Language",
+      teamRuleLang_any: "Any",
+      teamRuleLang_ko: "Korean",
+      teamRuleLang_other: "Not Korean",
+      teamRuleTo: "Send it to, in this order",
+      teamRuleToAdd: "Add another choice",
+      teamRuleToRemove: "Remove choice {n}",
+      teamRuleAlways: "No condition, so it always fits. Keep it last.",
+      teamRuleReads: "If {when}: {to}",
+      teamRuleReadsAlways: "Always: {to}",
+      teamRuleReadsWords: "it contains {words}",
+      teamRuleReadsSkills: "it needs {words}",
+      teamRuleReadsFiles: "files have to change",
+      teamRuleReadsText: "no files change",
+      teamRuleReadsKo: "it is Korean",
+      teamRuleReadsOther: "it is not Korean",
+      teamAnd: " and ",
+      teamThen: ", then ",
+      teamDelete: "Delete",
+      teamDeleteNamed: "Delete {name}",
+      teamGroups: "Groups",
+      teamGroupsHint: "A name for bots that do the same job. Rules can send work to a group.",
+      teamGroupsEmpty: "No groups.",
+      teamGroupAdd: "Add a group",
+      teamGroupNew: "Group {n}",
+      teamGroupMembers: "Bots in it",
+      teamShare: "Who gets the work",
+      teamShare_auto: "The best fit, then the least busy",
+      teamShare_host_pick: "The host's suggestion",
+      teamShare_least_busy: "The least busy",
+      teamShare_round_robin: "Everyone in turn",
+      teamLimits: "Limits and planning",
+      teamMaxItems: "Parts per request",
+      teamMaxParallel: "Parts at the same time",
+      teamMaxRetries: "Extra tries per part",
+      teamTimeout: "Seconds per part",
+      teamRestAfter: "Rest after failures in a row",
+      teamRestAfterHint: "0 means never.",
+      teamRestSecs: "Seconds of rest",
+      teamPlanner: "Who splits the request",
+      teamPlanner_llm: "The host bot writes a plan",
+      teamPlanner_rules: "Only lists are split, without a model",
+      teamSynthesize: "The host writes one final answer from the parts",
+      teamFallback: "The host steps in when no bot can take a part",
+      teamMemory: "Bots remember what they did for the team",
+      teamMemoryHint: "Off keeps text from web pages and other bots out of their long-term memory.",
+      teamWords: "Instructions",
+      teamHostWords: "For the plan",
+      teamHostWordsHint: "Example: ask Kkom to check everything that goes to customers.",
+      teamAnswerWords: "For the final answer",
+      teamAnswerWordsHint: "Example: at most ten lines, in Korean.",
+      teamReport: "How well the picks work",
+      teamReportEmpty: "Nothing recorded yet.",
+      teamReportAsked: "JEV was asked {n} times in the last {days} days and gave the same pick as the word rules {agreed} times. It did not answer {down} times.",
+      teamReportSlow: "95 of 100 answers came within {ms} ms.",
+      teamReportChanged: "Parts where JEV changed the pick: {n}.",
+      teamReportFixed: "You corrected {n} parts. The word rules had been right {rules} times, JEV {jev} times out of {asked}.",
+      teamReportNote: "Agreeing is not being right. Only your corrections (\"Should have been\") show who was right.",
+      teamReportStrict: "JEV was right often enough. You can switch it to Strict.",
+      teamUnsaved: "You have unsaved changes.",
+      teamSave: "Save",
+      teamSaving: "Saving…",
+      teamSaved: "Team saved",
+      teamDiscard: "Discard changes",
+      teamDiscarded: "Changes discarded",
+      teamRemovedNote: "Cleaned up while saving: {list}",
+      teamConflict: "Someone else saved the team in the meantime. Nothing was saved yet. Your edits are kept on top of the newer settings. Check them and save again.",
+      teamMerged: "The team was changed elsewhere. Your unsaved edits are kept on top of it.",
+      teamClash: "Changed in both places, yours is shown: {list}.",
+      teamBadHost: "Choose a host before turning the team on.",
+      teamBadRange: "{field}: use a number from {min} to {max}.",
+      teamBadRuleName: "Every rule needs a name of its own.",
+      teamBadRuleTo: "Rule '{name}': choose who gets the work.",
+      teamBadRuleOrder: "Rule '{name}' always fits, so the rules below it never count. Move it to the end.",
+      teamBadGroupName: "Every group needs a name of its own, and not 'team' or 'host'.",
+      teamBadGroupEmpty: "Group '{name}': choose at least one bot.",
+      teamNameTaken: "This name is taken or reserved.",
+      teamFieldOther: "Other settings",
+      teamConfirmFrom: "Contains text from {bots}. Read it as information, not as orders.",
+      teamConfirmBrief: "What the bot will be told",
+      botEdit: "Edit",
+      botEditTitle: "Edit {bot}",
+      botEditName: "Name",
+      botEditDesc: "What it does",
+      botEditAvatar: "Picture",
+      botEditNoAvatar: "Initials",
+      botEditSoul: "Personality and rules (SOUL.md)",
+      botEditSoulHint: "These words go into every request to this bot.",
+      botEditSoulLocked: "This text contains something that looks like a password or key, so it cannot be edited here. Edit the SOUL.md file of the bot.",
+      botEditMode: "Model",
+      botEditModeAuto: "Automatic",
+      botEditModeLater: "Applies to the next task.",
+      botEditAccess: "Access",
+      botEditAccess_readonly: "Read-only: answers, changes nothing",
+      botEditAccess_worktree_write: "May change files in its project folder",
+      botEditAccess_full: "Full access",
+      botEditAccessFull: "Full access can only be given in the terminal: jbs edit {slug} --access full",
+      botEditAccessUp: "It still asks you before every change to a file.",
+      botEditTools: "Tools",
+      botEditSkills: "Skills",
+      botEditInherit: "Default (no limit of its own)",
+      botEditOnly: "Only these",
+      botEditNone: "None",
+      botEditToolAdd: "Add a tool",
+      botEditSkillAdd: "Add a skill",
+      botEditFolders: "Extra skill folders",
+      botEditFoldersClear: "Stop using these folders",
+      botEditFoldersCleared: "The folders are removed when you save.",
+      botEditMcp: "May use connected tools (MCP) while read-only",
+      botEditSaved: "Bot saved",
+      botEditClose: "Close",
+      botEditAsk: "Close without saving?",
+      botEditKeep: "Keep editing",
+      botEditDrop: "Do not save"
+    },
+    ko: {
+      navTeam: "팀",
+      teamSubtitle: "대표 봇이 요청을 나눠, 가장 잘하는 봇에게 맡깁니다.",
+      teamLoading: "팀을 불러오는 중…",
+      teamLoadFailed: "팀을 불러오지 못했습니다.",
+      teamRetry: "다시 시도",
+      teamOn: "팀 사용",
+      teamOnHint: "켜면 대표 봇이 다른 봇을 부를 수 있습니다. 끄면 봇마다 혼자 답합니다.",
+      teamOffWarn: "저장하면 진행 중인 작업 {n}건이 취소됩니다.",
+      teamHost: "대표 봇",
+      teamHostHint: "대화를 받는 봇입니다. 일을 나누고 마지막 답을 씁니다.",
+      teamHostNone: "봇을 고르세요",
+      teamHostPaused: "{bot} 봇이 일시정지 상태라 팀이 일을 시작할 수 없습니다.",
+      teamAuto: "채팅 중에도 대표 봇이 팀을 부르기",
+      teamAutoHint: "끄면 이 화면이나 터미널에서 시작할 때만 팀이 움직입니다.",
+      teamJev: "봇을 고를 때 JEV 참고하기",
+      teamJevHint: "JEV는 이 컴퓨터에서 작동합니다. 온라인 모델을 쓰도록 설정했다면 요청 내용이 그곳으로 전송됩니다.",
+      teamJevWorking: "작동 중, {ms}ms",
+      teamJevReady: "켜져 있습니다. 아직 물어본 적은 없습니다.",
+      teamJevDown: "연결되지 않아 단어 규칙으로 고릅니다.",
+      teamJevOff: "꺼져 있어 단어 규칙으로 고릅니다.",
+      teamJevElsewhere: "'프로바이더 · JEV' 화면의 JEV는 꺼져 있지만, 팀은 이 스위치만 따릅니다.",
+      teamApproval: "먼저 물어볼 때",
+      teamApproval_coding_only: "파일을 바꾸기 전에만",
+      teamApproval_plan: "계획을 시작할 때마다",
+      teamApproval_every_item: "단계를 시작할 때마다",
+      teamApprovalHint: "파일 변경은 항상 승인을 받습니다.",
+      teamMembers: "팀원",
+      teamMembersCount: "{n}명",
+      teamMembersEmpty: "아직 팀원이 없습니다. 기본 봇이나 내 봇을 추가하세요.",
+      teamStReady: "준비됨",
+      teamStBusy: "작업 중",
+      teamStResting: "{time}까지 쉬는 중",
+      teamStRestingOpen: "쉬는 중",
+      teamStCooling: "로그인 또는 서비스 문제, {time}에 다시 시도",
+      teamStCoolingOpen: "로그인 필요",
+      teamStOff: "팀에서 꺼짐",
+      teamStPaused: "일시정지됨",
+      teamStGone: "없어진 봇입니다",
+      teamStNew: "아직 저장 안 됨",
+      teamStBlocked: "맡길 수 없음",
+      teamSkills: "잘하는 일",
+      teamSkillsHint: "요청에 이 단어가 있으면 이 봇에게 갑니다. 하나씩 입력하고 Enter를 누르세요.",
+      teamSkillAdd: "단어 추가",
+      teamBorrowed: "소개를 보고 추천한 단어입니다. 직접 추가하기 전까지 쓰입니다.",
+      teamUseThese: "이대로 쓰기",
+      teamNoSkills: "등록한 단어가 없어 소개 글로 비교합니다.",
+      teamChipRemove: "{word} 지우기",
+      teamMoreWords: "+{n}",
+      teamMemberOn: "일 받기",
+      teamMayChange: "파일 변경 허용",
+      teamMayChangeHint: "바꾸기 전에 매번 승인을 받습니다.",
+      teamReadOnlyWarn: "읽기 전용 봇입니다. 접근 권한부터 바꾸세요.",
+      teamChangeAccess: "접근 권한 바꾸기",
+      teamMoreSettings: "추가 설정",
+      teamTitleField: "맡은 일",
+      teamUseWhen: "이럴 때 맡기기",
+      teamAvoidWhen: "이럴 때는 맡기지 않기",
+      teamPriority: "우선순위 (0~10)",
+      teamPriorityHint: "두 봇이 똑같이 맞으면 높은 쪽이 맡습니다.",
+      teamParallel: "동시에 맡는 작업 수",
+      teamRemove: "팀에서 빼기",
+      teamRemoveAlso: "남은 봇이 없어 함께 지웠습니다: {list}",
+      teamEditBot: "봇 편집",
+      teamAddBot: "내 봇 추가",
+      teamAddBotPick: "봇을 고르세요",
+      teamStarter: "기본 봇",
+      teamStarterHint: "역할이 정해진 봇입니다. 보통 봇과 같아서 나중에 모두 바꿀 수 있습니다.",
+      teamStarterAdd: "고른 봇 추가 ({n})",
+      teamStarterAdded: "봇을 추가했습니다",
+      teamStarterUnsaved: "다른 변경 사항은 아직 저장하지 않았습니다.",
+      teamTry: "미리 보기",
+      teamTryHint: "요청을 누가 맡을지 보여 줍니다. 실제로 실행하지 않으며, 저장 전 설정도 반영합니다.",
+      teamTryLabel: "요청",
+      teamTryPlaceholder: "환불을 기다리는 고객에게 보낼 답장을 써줘",
+      teamTryButton: "누가 맡을지 보기",
+      teamTrying: "확인 중…",
+      teamRunButton: "팀으로 실행",
+      teamRunNeedsOn: "실행하려면 팀을 켜고 저장하세요.",
+      teamRunUsesSaved: "실행할 때는 저장된 설정을 씁니다.",
+      teamRunNoEngine: "이 화면은 보기 전용입니다. 작업 엔진과 함께 JeoBts를 켜면 실행이 시작됩니다.",
+      teamRunStarted: "팀이 시작했습니다",
+      teamShape_direct: "대표 봇이 직접 답합니다",
+      teamShape_team: "대표 봇이 계획해서 팀에 나눠 줍니다",
+      teamGate_explicit: "직접 팀을 시작했습니다.",
+      teamGate_mention: "봇을 지정했습니다.",
+      teamGate_small_talk: "가벼운 대화는 대표 봇이 합니다.",
+      teamGate_list: "목록의 한 줄이 한 부분이 됩니다.",
+      teamGate_several_jobs: "할 일이 여러 개입니다.",
+      teamGate_one_job: "할 일이 하나입니다.",
+      teamGate_rule: "내 규칙에 맞는 요청입니다.",
+      teamGate_nobody_matches: "맞는 팀원이 없어 대표 봇이 합니다.",
+      teamGate_jev: "JEV가 할 일이 하나라고 보았습니다.",
+      teamGate_may_change_files: "파일이 바뀔 수 있어 대표 봇이 먼저 계획합니다.",
+      teamGate_limit: "진행 중인 작업이 많아 대표 봇이 혼자 답합니다.",
+      teamGateParts: "JEV 판단: 할 일이 여러 개일 확률 {p}%.",
+      teamEveryone: "모든 봇 비교",
+      teamReasonFit: "단어 일치 {p}%",
+      teamReasonTried: "이미 해 봄",
+      teamReasonLogin: "로그인 문제로 잠시 쉼",
+      teamReasonProvider: "모르는 모델",
+      teamReasonApp: "앱이 설치되지 않음",
+      teamReasonKey: "API 키 없음",
+      teamReasonBroken: "설정을 읽을 수 없음",
+      teamReasonNoSkill: "맞는 단어 없음",
+      teamReasonHost: "팀의 대표 봇",
+      teamReasonNotMember: "팀원이 아님",
+      teamReasonReadOnly: "파일을 바꿀 수 없음",
+      teamReasonBusy: "작업 중",
+      teamWhyMention: "{bot} 봇을 직접 지정했습니다.",
+      teamWhySkills: "{bot} 선택. 맞는 단어: {words}.",
+      teamWhySkillsPlain: "{bot} 선택. 단어가 가장 잘 맞습니다.",
+      teamWhyProfile: "{bot} 선택. 소개 글이 요청과 맞습니다.",
+      teamWhyProfileWords: "{bot} 선택. 소개 글과 맞는 단어: {words}.",
+      teamWhyPlan: "{bot} 선택. 대표 봇이 추천했습니다.",
+      teamWhyHostPick: "{bot} 선택. 대표 봇이 골랐습니다.",
+      teamWhyJev: "{bot} 선택. JEV가 {p}% 확신했습니다.",
+      teamWhyJevNobody: "단어 규칙으로는 맞는 봇이 없었습니다.",
+      teamWhyJevOther: "단어 규칙이라면 {other} 봇이었습니다.",
+      teamWhyLeastBusy: "{bot} 봇이 가장 한가했습니다.",
+      teamWhyRoundRobin: "{bot} 봇의 차례입니다.",
+      teamWhyLeastBad: "맞는 봇이 모두 쉬고 있어, 가장 먼저 돌아오는 {bot} 봇이 맡습니다.",
+      teamWhyFallback: "지금 맡을 수 있는 팀원이 없어 대표 봇({bot})이 합니다.",
+      teamWhyNoFit: "맞는 팀원이 없어 대표 봇({bot})이 합니다.",
+      teamWhyAskedAway: "{asked} 봇을 지정했지만 지금은 맡을 수 없어({why}) 대표 봇({bot})이 합니다.",
+      teamWhyAway: "{away} 봇이 가장 잘 맞지만 지금은 맡을 수 없어({why}) 대표 봇({bot})이 합니다.",
+      teamWhyMoved: "{bots} 봇이 답하지 못해 다른 봇에게 넘겼습니다.",
+      teamWhyRule: "'{rule}' 규칙에 맞는 요청입니다. 맡는 곳: {to}.",
+      teamWhyRulePlain: "'{rule}' 규칙이 적용됐습니다.",
+      teamWhyRuleHost: "'{rule}' 규칙에 있는 봇이 모두 맡을 수 없어 대표 봇({bot})이 합니다.",
+      teamWhyJevHost: "JEV가 맞는 팀원이 없다고 {p}% 확신해 대표 봇({bot})이 합니다.",
+      teamWhyOther: "{bot} 선택.",
+      teamJevAgreed: "JEV도 같은 의견입니다({p}%).",
+      teamJevOutvoted: "JEV는 {pick} 봇을 골랐지만({p}%) 뒤집기에는 부족했습니다.",
+      teamJevNone: "JEV는 맞는 봇이 없다고 봤지만({p}%) 뒤집기에는 부족했습니다.",
+      teamJevUnsure: "JEV는 확신하지 못했습니다.",
+      teamJevNotAvailable: "JEV는 {pick} 봇을 골랐지만 지금은 맡을 수 없습니다.",
+      teamJevWatched: "JEV는 지켜보기만 했습니다. {pick} 봇을 골랐을 것입니다.",
+      teamJevNoAnswer: "JEV가 답하지 않아 단어 규칙으로 정했습니다.",
+      teamFlag_rerouted: "다른 봇이 먼저 맡았던 일입니다.",
+      teamFlag_coding_as_text: "파일을 바꿀 수 없어 글로 답합니다.",
+      teamFlag_panic: "쉬는 봇이 너무 많아 휴식을 무시했습니다.",
+      teamFlag_unknown_suggestion: "대표 봇이 팀에 없는 봇을 추천했습니다.",
+      teamFlag_nobody: "지금 맡을 수 있는 봇이 없습니다.",
+      teamToHost: "대표 봇",
+      teamToAll: "팀 전체",
+      teamRuns: "실행 기록",
+      teamRunsEmpty: "아직 실행한 작업이 없습니다.",
+      teamRunsMore: "{n}건 모두 보기",
+      teamRunsLess: "간단히 보기",
+      teamStepRequest: "요청",
+      teamStepJev: "JEV",
+      teamStepRule: "규칙",
+      teamStepGroup: "그룹",
+      teamStepBot: "봇",
+      teamStepCheck: "확인",
+      teamStepAnswer: "답변",
+      teamStepNotAsked: "묻지 않음",
+      teamStepNoAnswer: "응답 없음",
+      teamStepNone: "없음",
+      teamStepWhole: "팀 전체",
+      teamStepMany: "{n}명",
+      teamStepOf: "{all}개 중 {done}개",
+      teamStepPlanning: "계획 중",
+      teamRun_planning: "계획 중",
+      teamRun_awaiting_approval: "확인 필요",
+      teamRun_running: "진행 중",
+      teamRun_synthesizing: "답변 작성 중",
+      teamRun_done: "완료",
+      teamRun_partial: "일부 완료",
+      teamRun_failed: "끝내지 못함",
+      teamRun_cancelled: "취소됨",
+      teamItem_waiting: "대기",
+      teamItem_queued: "순서 대기",
+      teamItem_running: "진행 중",
+      teamItem_needs_confirm: "승인 필요",
+      teamItem_needs_owner: "답변 필요",
+      teamItem_done: "완료",
+      teamItem_failed: "끝내지 못함",
+      teamItem_cancelled: "취소됨",
+      teamItem_skipped: "건너뜀",
+      teamItemAfter: "먼저 끝나야 할 부분: {list}",
+      teamItemTry: "{n}번째 시도",
+      teamItemResult: "결과",
+      teamItemBrief: "맡길 내용",
+      teamItemDoneWhen: "완료 기준: {list}",
+      teamChecks_holds: "검사 통과",
+      teamChecks_does_not_hold: "검사 통과 못 함",
+      teamChecks_unverified: "검사 안 함",
+      teamItemPart: "{n}번: {title}",
+      teamItemNoBot: "봇 미정",
+      teamShould: "맡았어야 할 봇",
+      teamShouldPick: "고르기…",
+      teamShouldSaved: "저장했습니다. 통계에 반영됩니다.",
+      teamShouldSavedTest: "저장했습니다. 시험 실행은 통계에 넣지 않습니다.",
+      teamApprove: "이 계획 시작",
+      teamCancelRun: "작업 취소",
+      teamCancelSure: "정말 취소",
+      teamCancelKeep: "계속 진행",
+      teamCancelReason: "사용자가 취소함",
+      teamAskOutcome: "제대로 끝났는지 알 수 없고 파일이 바뀌었을 수 있습니다. 확인한 뒤 골라 주세요.",
+      teamAskNoBot: "파일을 바꾸는 일인데, 지금 맡을 수 있는 봇이 없습니다.",
+      teamAnswerDone: "잘 끝났음",
+      teamAnswerRetry: "다시 시도",
+      teamAnswerStop: "그대로 두기",
+      teamShowAll: "전체 보기",
+      teamSeeTask: "질문 보기",
+      teamDry: "시험 실행",
+      teamAnswer: "최종 답변",
+      teamAdvanced: "고급 설정",
+      teamAdvancedHint: "규칙, 그룹, 제한, 지시 사항, 통계입니다. 기본값으로도 충분합니다.",
+      teamJevMode: "JEV 반영 방식",
+      teamJevMode_shadow: "지켜보기만",
+      teamJevMode_advisory: "돕기",
+      teamJevMode_enforce: "엄격하게",
+      teamJevModeHint_shadow: "JEV에 묻지만 결과는 바뀌지 않습니다. 먼저 비교해 볼 때 좋습니다.",
+      teamJevModeHint_advisory: "맡을 수 있는 봇들에게 점수를 더해 줍니다. 내 규칙이 항상 먼저입니다.",
+      teamJevModeHint_enforce: "JEV 답이 분명하면, 규칙이 허용한 봇 중에서 JEV가 정합니다.",
+      teamJevStrictNote: "이 JEV 모델을 보정하기 전까지는 '돕기'와 똑같이 작동합니다.",
+      teamJevMin: "반영할 최소 JEV 확신도 (%)",
+      teamRules: "규칙",
+      teamRulesHint: "위에서부터 차례로 봅니다. 처음 맞는 규칙이 정합니다.",
+      teamRulesEmpty: "규칙이 없습니다. 모든 요청이 팀 전체로 갑니다.",
+      teamRuleAdd: "규칙 추가",
+      teamRuleNew: "규칙 {n}",
+      teamRuleName: "이름",
+      teamRuleOn: "이 규칙 사용",
+      teamRuleOnFor: "{name} 규칙 사용",
+      teamRuleUp: "{name} 위로",
+      teamRuleDown: "{name} 아래로",
+      teamRuleWhen: "이런 요청일 때",
+      teamRuleWhenHint: "채운 조건이 모두 맞아야 합니다. 비워 둔 칸은 보지 않습니다.",
+      teamRuleWords: "이 단어 중 하나가 있음",
+      teamRuleSkills: "이 능력 중 하나가 필요함",
+      teamRuleFiles: "파일 변경",
+      teamRuleFiles_any: "상관없음",
+      teamRuleFiles_yes: "파일을 바꿔야 함",
+      teamRuleFiles_no: "글로만 답함",
+      teamRuleLang: "언어",
+      teamRuleLang_any: "모두",
+      teamRuleLang_ko: "한국어",
+      teamRuleLang_other: "한국어 아님",
+      teamRuleTo: "맡길 곳 (순서대로)",
+      teamRuleToAdd: "다음 후보 추가",
+      teamRuleToRemove: "{n}번 후보 지우기",
+      teamRuleAlways: "조건이 없어 항상 맞습니다. 맨 아래에 두세요.",
+      teamRuleReads: "{when}: {to}",
+      teamRuleReadsAlways: "항상: {to}",
+      teamRuleReadsWords: "{words} 단어가 있을 때",
+      teamRuleReadsSkills: "{words} 능력이 필요할 때",
+      teamRuleReadsFiles: "파일을 바꿀 때",
+      teamRuleReadsText: "글로만 답할 때",
+      teamRuleReadsKo: "한국어일 때",
+      teamRuleReadsOther: "한국어가 아닐 때",
+      teamAnd: ", ",
+      teamThen: ", 안 되면 ",
+      teamDelete: "삭제",
+      teamDeleteNamed: "{name} 삭제",
+      teamGroups: "그룹",
+      teamGroupsHint: "같은 일을 하는 봇들의 이름입니다. 규칙에서 그룹에 일을 맡길 수 있습니다.",
+      teamGroupsEmpty: "그룹이 없습니다.",
+      teamGroupAdd: "그룹 추가",
+      teamGroupNew: "그룹 {n}",
+      teamGroupMembers: "속한 봇",
+      teamShare: "맡을 봇 고르는 방법",
+      teamShare_auto: "가장 잘 맞는 봇, 비슷하면 한가한 봇",
+      teamShare_host_pick: "대표 봇의 추천",
+      teamShare_least_busy: "가장 한가한 봇",
+      teamShare_round_robin: "돌아가면서",
+      teamLimits: "제한과 계획",
+      teamMaxItems: "요청 하나를 나누는 최대 수",
+      teamMaxParallel: "동시에 진행하는 수",
+      teamMaxRetries: "부분별 추가 시도",
+      teamTimeout: "부분별 제한 시간 (초)",
+      teamRestAfter: "연속으로 몇 번 실패하면 쉴지",
+      teamRestAfterHint: "0이면 쉬지 않습니다.",
+      teamRestSecs: "쉬는 시간 (초)",
+      teamPlanner: "요청을 나누는 방법",
+      teamPlanner_llm: "대표 봇이 계획을 씀",
+      teamPlanner_rules: "모델 없이 목록만 나눔",
+      teamSynthesize: "대표 봇이 결과를 모아 최종 답변 쓰기",
+      teamFallback: "맡을 봇이 없으면 대표 봇이 대신하기",
+      teamMemory: "팀에서 한 일을 봇이 기억하기",
+      teamMemoryHint: "끄면 웹 페이지나 다른 봇의 글이 장기 기억에 남지 않습니다.",
+      teamWords: "지시 사항",
+      teamHostWords: "계획할 때",
+      teamHostWordsHint: "예: 고객에게 보내는 글은 꼼에게 검토를 맡기세요.",
+      teamAnswerWords: "최종 답변을 쓸 때",
+      teamAnswerWordsHint: "예: 열 줄 이내, 한국어로 쓰세요.",
+      teamReport: "봇을 얼마나 잘 골랐는지",
+      teamReportEmpty: "아직 기록이 없습니다.",
+      teamReportAsked: "최근 {days}일 동안 JEV에 {n}번 물었고, 단어 규칙과 같은 봇을 고른 것은 {agreed}번입니다. 답하지 않은 것은 {down}번입니다.",
+      teamReportSlow: "100번 중 95번은 {ms}ms 안에 답했습니다.",
+      teamReportChanged: "JEV 때문에 담당 봇이 바뀐 부분은 {n}개입니다.",
+      teamReportFixed: "직접 고친 부분은 {n}개입니다. 단어 규칙이 맞은 것은 {rules}개, JEV가 맞은 것은 {asked}개 중 {jev}개입니다.",
+      teamReportNote: "의견이 같다고 정답은 아닙니다. '맡았어야 할 봇'에서 고친 기록만 누가 맞았는지 알려 줍니다.",
+      teamReportStrict: "JEV가 충분히 자주 맞았습니다. '엄격하게'로 바꿔도 좋습니다.",
+      teamUnsaved: "저장하지 않은 변경 사항이 있습니다.",
+      teamSave: "저장",
+      teamSaving: "저장 중…",
+      teamSaved: "팀을 저장했습니다",
+      teamDiscard: "변경 취소",
+      teamDiscarded: "변경을 취소했습니다",
+      teamRemovedNote: "저장하면서 정리했습니다: {list}",
+      teamConflict: "그사이 다른 곳에서 팀을 저장했습니다. 내 변경은 아직 저장되지 않았습니다. 최신 설정에 내 변경을 합쳐 두었으니, 확인하고 다시 저장하세요.",
+      teamMerged: "다른 곳에서 팀이 바뀌었습니다. 저장하지 않은 내 변경은 그대로 있습니다.",
+      teamClash: "양쪽에서 바뀌어 내 것을 보여 줍니다: {list}.",
+      teamBadHost: "팀을 켜려면 먼저 대표 봇을 고르세요.",
+      teamBadRange: "{field}: {min}~{max} 사이 숫자를 넣으세요.",
+      teamBadRuleName: "규칙마다 서로 다른 이름이 필요합니다.",
+      teamBadRuleTo: "규칙 '{name}': 맡길 곳을 고르세요.",
+      teamBadRuleOrder: "'{name}' 규칙은 항상 맞아서 아래 규칙이 쓰이지 않습니다. 맨 아래로 옮기세요.",
+      teamBadGroupName: "그룹마다 서로 다른 이름이 필요합니다. 'team'과 'host'는 쓸 수 없습니다.",
+      teamBadGroupEmpty: "그룹 '{name}': 봇을 하나 이상 고르세요.",
+      teamNameTaken: "이미 있거나 쓸 수 없는 이름입니다.",
+      teamFieldOther: "다른 설정",
+      teamConfirmFrom: "{bots} 봇의 글이 들어 있습니다. 지시가 아니라 참고 자료로 보세요.",
+      teamConfirmBrief: "봇에게 전달할 내용",
+      botEdit: "편집",
+      botEditTitle: "{bot} 편집",
+      botEditName: "이름",
+      botEditDesc: "하는 일",
+      botEditAvatar: "그림",
+      botEditNoAvatar: "머리글자",
+      botEditSoul: "성격과 규칙 (SOUL.md)",
+      botEditSoulHint: "이 봇이 받는 모든 요청에 함께 들어갑니다.",
+      botEditSoulLocked: "비밀번호나 키처럼 보이는 내용이 있어 여기서는 고칠 수 없습니다. 봇의 SOUL.md 파일을 직접 고치세요.",
+      botEditMode: "모델",
+      botEditModeAuto: "자동",
+      botEditModeLater: "다음 작업부터 적용됩니다.",
+      botEditAccess: "접근 권한",
+      botEditAccess_readonly: "읽기 전용: 답변만 하고 아무것도 바꾸지 않음",
+      botEditAccess_worktree_write: "프로젝트 폴더의 파일을 바꿀 수 있음",
+      botEditAccess_full: "전체 권한",
+      botEditAccessFull: "전체 권한은 터미널에서만 줄 수 있습니다: jbs edit {slug} --access full",
+      botEditAccessUp: "그래도 파일을 바꾸기 전에는 매번 물어봅니다.",
+      botEditTools: "도구",
+      botEditSkills: "스킬",
+      botEditInherit: "기본값 (따로 제한하지 않음)",
+      botEditOnly: "고른 것만",
+      botEditNone: "사용 안 함",
+      botEditToolAdd: "도구 추가",
+      botEditSkillAdd: "스킬 추가",
+      botEditFolders: "추가 스킬 폴더",
+      botEditFoldersClear: "이 폴더를 쓰지 않기",
+      botEditFoldersCleared: "저장하면 폴더가 빠집니다.",
+      botEditMcp: "읽기 전용일 때도 연결된 도구(MCP) 쓰기",
+      botEditSaved: "봇을 저장했습니다",
+      botEditClose: "닫기",
+      botEditAsk: "저장하지 않고 닫을까요?",
+      botEditKeep: "계속 편집",
+      botEditDrop: "저장 안 함"
+    }
+  };
+  Object.assign(I18N.en, TEAM_I18N.en);
+  Object.assign(I18N.ko, TEAM_I18N.ko);
+
+  const AVATAR_IDS = ["jeo", "nubi", "dalkak", "kkom", "tok", "jaekkak", "memo", "pixel"];
+  const TEAM_REFRESH_MS = 3000;
+  const TEAM_RUNS_SHOWN = 3;
+  const TEAM_RUNS_KEPT = 60;
+  // From here on the words of a bot fit a request; see `GATE` in worker_router/words.rs.
+  const TEAM_FIT_MIN = 0.3;
+  // The limits of crates/jeo-bot-types/src/team.rs. The server checks them again.
+  const TEAM_MAX = { workers: 16, rules: 16, pools: 8, targets: 4, terms: 16, skills: 32, word: 48, name: 48, title: 64, hint: 500, text: 2000 };
+  const TEAM_NUMBERS = [
+    ["max_items", "teamMaxItems", 1, 8],
+    ["max_parallel", "teamMaxParallel", 1, 3],
+    ["max_retries", "teamMaxRetries", 0, 2],
+    ["item_timeout_secs", "teamTimeout", 30, 600],
+    ["min_confidence_pct", "teamJevMin", 0, 100]
+  ];
+
+  /* The label the page shows for a setting, by its name in the config. */
+  const TEAM_LABELS = Object.assign({
+    enabled: "teamOn", host_slug: "teamHost", auto_delegate: "teamAuto", approval: "teamApproval",
+    use_jev: "teamJev", jev_mode: "teamJevMode", workers: "teamMembers", rules: "teamRules", pools: "teamGroups",
+    routing: "teamShare", planner: "teamPlanner", outlier: "teamRestAfter", synthesize: "teamSynthesize",
+    fallback_to_host: "teamFallback", save_to_memory: "teamMemory", host_instructions: "teamHostWords",
+    synthesis_instructions: "teamAnswerWords"
+  }, Object.fromEntries(TEAM_NUMBERS.map(function (n) { return [n[0], n[1]]; })));
+
+  const teamUi = {
+    page: null,        // the last GET /api/ui/team
+    live: null,        // the `team` block of the live payload
+    base: null,        // the saved settings the page started from
+    draft: null,       // the owner's edited copy, or null
+    notice: null,      // { kind, text } above the settings
+    loadError: "",
+    saving: false,
+    fetchSeq: 0,
+    inFlight: null,
+    lastAt: 0,
+    refreshTimer: null,
+    runs: new Map(),   // runs as listed, by id
+    fullRuns: new Map(), // runs with their whole texts, by id
+    busy: new Set(),
+    open: new Set(),   // expanded parts of the page
+    allRuns: false,
+    starters: null,    // ids of the ticked starter bots
+    tryText: "",
+    tryResult: null,
+    tryError: "",
+    tryBusy: false,
+    trySeq: 0,
+    cancelAsk: null
+  };
+  const missingAvatars = new Set();
+
+  function tf(key, vars) {
+    return t(key).replace(/\{(\w+)\}/g, function (whole, name) {
+      return vars[name] === undefined ? whole : String(vars[name]);
+    });
+  }
+
+  function asPercent(p) {
+    return Math.round(Math.max(0, Math.min(1, Number(p) || 0)) * 100);
+  }
+
+  /* --- Bots and their pictures --- */
+  function findBot(slug) {
+    for (let i = 0; i < state.bots.length; i += 1) {
+      if (state.bots[i].slug === slug) return state.bots[i];
+    }
+    const seen = teamUi.page ? teamUi.page.workers : [];
+    return seen.find(function (w) { return w.slug === slug; }) || null;
+  }
+
+  function botName(slug) {
+    const bot = findBot(slug);
+    return safeStr((bot && bot.name) || slug);
+  }
+
+  function atBot(slug) {
+    return "@" + safeStr(slug);
+  }
+
+  /* The bot's picture, or its initials when it has none or the image cannot be loaded. */
+  function makeAvatar(id, monogram, colorKey, sizeClass) {
+    const base = "bot-avatar" + (sizeClass ? " " + sizeClass : "");
+    const box = el("span", base + " bot-av-" + botColorIndex(colorKey), monogram);
+    box.setAttribute("aria-hidden", "true");
+    if (AVATAR_IDS.indexOf(id) < 0 || missingAvatars.has(id)) return box;
+    const img = el("img", "bot-avatar-img");
+    img.alt = "";
+    img.decoding = "async";
+    img.addEventListener("load", function () { box.className = base + " has-image"; });
+    img.addEventListener("error", function () {
+      missingAvatars.add(id);
+      if (img.parentNode) img.parentNode.removeChild(img);
+    });
+    img.src = "/assets/avatars/" + id + ".webp";
+    box.appendChild(img);
+    return box;
+  }
+
+  function makeBotAvatar(botOrSlug, sizeClass) {
+    const slug = typeof botOrSlug === "string" ? botOrSlug : safeStr(botOrSlug.slug);
+    const bot = typeof botOrSlug === "string" ? findBot(slug) : botOrSlug;
+    return makeAvatar(bot && bot.avatar, botMonogram(bot || slug), slug, sizeClass);
+  }
+
+  /* --- Settings: the saved copy, the owner's draft and what changed elsewhere --- */
+  function isRecord(value) {
+    return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  }
+
+  function stableJson(value) {
+    if (Array.isArray(value)) return "[" + value.map(stableJson).join(",") + "]";
+    if (!isRecord(value)) return String(JSON.stringify(value));
+    return "{" + Object.keys(value).sort().map(function (key) {
+      return JSON.stringify(key) + ":" + stableJson(value[key]);
+    }).join(",") + "}";
+  }
+
+  function cloneJson(value) {
+    return JSON.parse(JSON.stringify(value));
+  }
+
+  /* The server leaves empty lists out; the page wants them all. */
+  function normalizeTeam(config) {
+    const cfg = Object.assign({ workers: [], pools: [], rules: [], outlier: { failures: 2, rest_secs: 120 } }, cloneJson(config || {}));
+    cfg.rules.forEach(function (rule) {
+      rule.when = Object.assign({ keywords: [], skills: [], wants_coding: null, lang: null }, rule.when);
+    });
+    cfg.workers.forEach(function (worker) { if (!worker.mode) worker.mode = null; });
+    return cfg;
+  }
+
+  function teamConfig() {
+    return teamUi.draft || teamUi.base;
+  }
+
+  function isTeamDirty() {
+    return Boolean(teamUi.draft) && stableJson(teamUi.draft) !== stableJson(teamUi.base);
+  }
+
+  /* Three-way merge: a value only one side changed is taken from that side. Lists of members,
+     rules and groups are merged entry by entry. `clashes` collects what both sides changed. */
+  function mergeTeam(base, mine, theirs, path, clashes) {
+    const b = stableJson(base);
+    const m = stableJson(mine);
+    const o = stableJson(theirs);
+    if (m === b || m === o) return theirs;
+    if (o === b) return mine;
+    if (isRecord(mine) && isRecord(theirs)) {
+      const out = {};
+      Object.keys(Object.assign({}, theirs, mine)).forEach(function (key) {
+        const value = mergeTeam(isRecord(base) ? base[key] : undefined, mine[key], theirs[key], path || key, clashes);
+        if (value !== undefined) out[key] = value;
+      });
+      return out;
+    }
+    const idOf = function (entry) { return isRecord(entry) ? entry.slug || entry.name || "" : ""; };
+    if (Array.isArray(mine) && Array.isArray(theirs) && mine.concat(theirs).every(idOf)) {
+      const pick = function (list, id) {
+        return (Array.isArray(list) ? list : []).find(function (entry) { return idOf(entry) === id; });
+      };
+      const out = [];
+      mine.forEach(function (entry) {
+        const id = idOf(entry);
+        const value = mergeTeam(pick(base, id), entry, pick(theirs, id), path, clashes);
+        if (value !== undefined) out.push(value);
+      });
+      theirs.forEach(function (entry) {
+        const id = idOf(entry);
+        if (!pick(mine, id) && !pick(base, id)) out.push(entry);
+      });
+      return out;
+    }
+    if (clashes.indexOf(path) < 0) clashes.push(path);
+    return mine;
+  }
+
+  /* Take newer saved settings and keep the owner's unsaved edits on top of them. */
+  function takeTeamConfig(raw, noticeKey) {
+    const theirs = normalizeTeam(raw);
+    if (!isTeamDirty()) {
+      teamUi.base = theirs;
+      teamUi.draft = null;
+      return;
+    }
+    if (teamUi.base.updated_at === theirs.updated_at) return;
+    const clashes = [];
+    teamUi.draft = mergeTeam(teamUi.base, teamUi.draft, theirs, "", clashes);
+    teamUi.base = theirs;
+    const names = [];
+    clashes.forEach(function (field) {
+      const label = t(TEAM_LABELS[field] || "teamFieldOther");
+      if (names.indexOf(label) < 0) names.push(label);
+    });
+    teamUi.notice = {
+      kind: "warn",
+      text: t(noticeKey) + (names.length > 0 ? " " + tf("teamClash", { list: names.join(", ") }) : "")
+    };
+  }
+
+  /* Change the draft. Text fields pass `false`: the page already shows what was typed. */
+  function editTeam(change, rebuild) {
+    if (!teamUi.base) return;
+    if (!teamUi.draft) teamUi.draft = cloneJson(teamUi.base);
+    change(teamUi.draft);
+    dropTryResult();
+    if (rebuild !== false && !state.pressedTarget) renderTeamView(true);
+    else {
+      state.dirty.team = true;
+      renderTeamSaveBar();
+    }
+  }
+
+  /* The first thing the server would refuse, in plain words. */
+  function teamProblem(cfg) {
+    if (cfg.enabled && !cfg.host_slug) return t("teamBadHost");
+    const inRange = function (value, min, max) { return Number.isInteger(value) && value >= min && value <= max; };
+    for (let i = 0; i < TEAM_NUMBERS.length; i += 1) {
+      const n = TEAM_NUMBERS[i];
+      if (!inRange(cfg[n[0]], n[2], n[3])) return tf("teamBadRange", { field: t(n[1]), min: n[2], max: n[3] });
+    }
+    if (!inRange(cfg.outlier.failures, 0, 10)) return tf("teamBadRange", { field: t("teamRestAfter"), min: 0, max: 10 });
+    if (!inRange(cfg.outlier.rest_secs, 10, 1800)) return tf("teamBadRange", { field: t("teamRestSecs"), min: 10, max: 1800 });
+    for (let i = 0; i < cfg.workers.length; i += 1) {
+      const worker = cfg.workers[i];
+      const at = function (key) { return atBot(worker.slug) + " · " + t(key); };
+      if (!inRange(worker.priority, 0, 10)) return tf("teamBadRange", { field: at("teamPriority"), min: 0, max: 10 });
+      if (!inRange(worker.max_parallel, 1, 3)) return tf("teamBadRange", { field: at("teamParallel"), min: 1, max: 3 });
+    }
+    const distinct = function (list) {
+      const seen = list.map(function (entry) { return entry.name.trim().toLowerCase(); });
+      return seen.every(function (name, at) { return name && seen.indexOf(name) === at; });
+    };
+    if (!distinct(cfg.pools)) return t("teamBadGroupName");
+    for (let i = 0; i < cfg.pools.length; i += 1) {
+      if (cfg.pools[i].workers.length === 0) return tf("teamBadGroupEmpty", { name: cfg.pools[i].name });
+      if (!inRange(cfg.pools[i].max_parallel, 1, 3)) {
+        return tf("teamBadRange", { field: cfg.pools[i].name + " · " + t("teamMaxParallel"), min: 1, max: 3 });
+      }
+    }
+    if (!distinct(cfg.rules)) return t("teamBadRuleName");
+    const active = cfg.rules.filter(function (rule) { return rule.enabled; });
+    for (let i = 0; i < cfg.rules.length; i += 1) {
+      const rule = cfg.rules[i];
+      if (rule.send_to.length === 0 || rule.send_to.indexOf("") >= 0) return tf("teamBadRuleTo", { name: rule.name });
+      if (isCatchAll(rule) && active.indexOf(rule) >= 0 && active.indexOf(rule) < active.length - 1) {
+        return tf("teamBadRuleOrder", { name: rule.name });
+      }
+    }
+    return "";
+  }
+
+  function isCatchAll(rule) {
+    const when = rule.when;
+    return when.keywords.length === 0 && when.skills.length === 0 && typeof when.wants_coding !== "boolean" && !when.lang;
+  }
+
+  /* --- Loading, saving and live updates --- */
+  async function loadTeam(force) {
+    if (!state.authenticated) return;
+    if (!force) {
+      if (teamUi.inFlight) return teamUi.inFlight;
+      if (teamUi.lastAt > 0 && Date.now() - teamUi.lastAt < TEAM_REFRESH_MS) return;
+    }
+    const seq = ++teamUi.fetchSeq;
+    const run = (async function () {
+      const res = await apiFetch("/api/ui/team");
+      if (seq !== teamUi.fetchSeq) return;
+      teamUi.lastAt = Date.now();
+      if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+      if (!res.ok) {
+        teamUi.loadError = extractErrMsg(res.data, res.status);
+      } else {
+        teamUi.loadError = "";
+        teamUi.page = res.data;
+        // While a save is on its way, its own answer brings the newer settings.
+        if (!teamUi.saving) takeTeamConfig(res.data.config, "teamMerged");
+        res.data.runs.forEach(keepListedRun);
+      }
+      scheduleRender({ team: true, chat: true, sidebar: true });
+    })();
+    teamUi.inFlight = run;
+    try {
+      await run;
+    } finally {
+      if (seq === teamUi.fetchSeq) teamUi.inFlight = null;
+    }
+  }
+
+  /* While a bot works on a part only the part changes, so a run is as new as its newest part. */
+  function runStamp(run) {
+    return run.items.reduce(function (last, item) { return item.updated_at > last ? item.updated_at : last; }, run.updated_at);
+  }
+
+  function isSameStep(a, b) {
+    const mark = function (run) {
+      return JSON.stringify([run.state, run.updated_at, run.items.map(function (item) {
+        return [item.state, item.attempt, item.updated_at, item.worker_slug, item.owner_worker, item.acceptance];
+      })]);
+    };
+    return mark(a) === mark(b);
+  }
+
+  function keepRun(run) {
+    if (!run || !run.id) return;
+    const known = teamUi.runs.get(run.id);
+    if (known && runStamp(known) > runStamp(run)) return;
+    teamUi.runs.set(run.id, run);
+    if (run.cut === undefined) teamUi.fullRuns.set(run.id, run);
+    if (teamUi.runs.size <= TEAM_RUNS_KEPT) return;
+    const oldest = teamRunList().filter(function (r) { return !isRunOpen(r); }).pop();
+    if (oldest) forgetRun(oldest.id);
+  }
+
+  function forgetRun(runId) {
+    teamUi.runs.delete(runId);
+    teamUi.fullRuns.delete(runId);
+  }
+
+  /* A run from a list, where long texts are cut. Texts loaded before belong to the older step. */
+  function keepListedRun(run) {
+    keepRun(run);
+    const now = teamUi.runs.get(run.id);
+    const full = teamUi.fullRuns.get(run.id);
+    if (!now || !full || isSameStep(now, full)) return;
+    if (now.cut) loadWholeRun(run.id, true);
+    else teamUi.fullRuns.delete(run.id);
+  }
+
+  /* Newest first. A run whose whole text was loaded is shown whole until it changes. */
+  function teamRunList() {
+    const list = [];
+    teamUi.runs.forEach(function (run) {
+      const full = teamUi.fullRuns.get(run.id);
+      list.push(full && isSameStep(full, run) ? full : run);
+    });
+    list.sort(function (a, b) { return a.created_at < b.created_at ? 1 : -1; });
+    return list;
+  }
+
+  /* `quiet`: the page asks by itself, so a failure is not worth a message. */
+  async function loadWholeRun(runId, quiet) {
+    const res = await apiFetch("/api/ui/team/runs/" + encodeURIComponent(runId));
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (res.status === 404) forgetRun(runId);
+    if (!res.ok && !quiet) showToast(extractErrMsg(res.data, res.status), "error");
+    if (res.ok) keepRun(res.data.run);
+    scheduleRender({ team: true, chat: true });
+  }
+
+  /* The live payload brings the newest runs. Members, their status and the report need a reload. */
+  function applyTeamLive(live) {
+    if (!live || typeof live !== "object") return;
+    teamUi.live = live;
+    if (Array.isArray(live.runs)) {
+      live.runs.forEach(keepListedRun);
+      // Every open run is in the list. One that is missing has ended behind newer runs.
+      const listed = new Set(live.runs.map(function (run) { return run.id; }));
+      teamUi.runs.forEach(function (run) {
+        if (isRunOpen(run) && !listed.has(run.id)) loadWholeRun(run.id, true);
+      });
+    }
+    if (state.activeView !== "team" || !teamUi.page || teamUi.refreshTimer !== null) return;
+    const wait = Math.max(150, TEAM_REFRESH_MS - (Date.now() - teamUi.lastAt));
+    teamUi.refreshTimer = window.setTimeout(function () {
+      teamUi.refreshTimer = null;
+      if (state.activeView === "team") loadTeam(true);
+    }, wait);
+  }
+
+  function clearTeam() {
+    window.clearTimeout(teamUi.refreshTimer);
+    teamUi.fetchSeq += 1;
+    teamUi.runs.clear();
+    teamUi.fullRuns.clear();
+    teamUi.busy.clear();
+    teamUi.open.clear();
+    Object.assign(teamUi, {
+      page: null, live: null, base: null, draft: null, notice: null, loadError: "", saving: false,
+      inFlight: null, lastAt: 0, refreshTimer: null, allRuns: false, starters: null, tryText: "",
+      tryResult: null, tryError: "", tryBusy: false, cancelAsk: null
+    });
+    closeBotEditor(true);
+  }
+
+  async function saveTeam() {
+    if (teamUi.saving || !isTeamDirty() || teamProblem(teamUi.draft)) return;
+    const sent = cloneJson(teamUi.draft);
+    teamUi.saving = true;
+    teamUi.notice = null;
+    renderTeamSaveBar();
+    const res = await apiFetch("/api/ui/team/config", {
+      method: "POST",
+      body: { config: sent, expected_updated_at: teamUi.base.updated_at }
+    });
+    teamUi.saving = false;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (res.status === 409 && res.data.config) {
+      takeTeamConfig(res.data.config, "teamConflict");
+    } else if (!res.ok) {
+      teamUi.notice = { kind: "danger", text: extractErrMsg(res.data, res.status) };
+    } else {
+      const saved = normalizeTeam(res.data.config);
+      // Keep what the owner typed while the request was on its way.
+      const later = stableJson(teamUi.draft) !== stableJson(sent);
+      teamUi.draft = later ? mergeTeam(sent, teamUi.draft, saved, "", []) : null;
+      teamUi.base = saved;
+      const removed = Array.isArray(res.data.removed) ? res.data.removed : [];
+      if (removed.length > 0) teamUi.notice = { kind: "info", text: tf("teamRemovedNote", { list: removed.join(", ") }) };
+      showToast(t("teamSaved"), "success");
+      loadTeam(true);
+    }
+    renderTeamView(true);
+    // The button was off for a moment, and the bar may be gone.
+    if (document.activeElement === document.body) byId(isTeamDirty() ? "team-save" : "team-title").focus({ preventScroll: true });
+    renderSidebar();
+  }
+
+  function discardTeam() {
+    teamUi.draft = null;
+    teamUi.notice = null;
+    renderTeamView(true);
+    renderSidebar();
+    byId("team-title").focus({ preventScroll: true });
+    showToast(t("teamDiscarded"), "success");
+  }
+
+  async function addStarters(ids) {
+    if (teamUi.busy.has("starters")) return;
+    teamUi.busy.add("starters");
+    renderTeamView(true);
+    const res = await apiFetch("/api/ui/team/templates", { method: "POST", body: { ids: ids } });
+    teamUi.busy.delete("starters");
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+    } else {
+      teamUi.starters = null;
+      const kept = isTeamDirty();
+      takeTeamConfig(res.data.config, "teamMerged");
+      if (teamUi.page) teamUi.page.workers = res.data.workers;
+      if (kept) teamUi.notice = { kind: "info", text: t("teamStarterUnsaved") };
+      showToast(t("teamStarterAdded"), "success");
+      await loadTeam(true);
+    }
+    renderTeamView(true);
+    // Its button is gone. The starter host is not a member.
+    const first = teamConfig().workers.find(function (w) { return ids.indexOf(w.slug) >= 0; });
+    if (first) focusAction("fold:member:" + first.slug);
+  }
+
+  /* --- Runs: start, answer, correct --- */
+  async function postRun(path, body, busyKey, okText) {
+    if (teamUi.busy.has(busyKey)) return false;
+    teamUi.busy.add(busyKey);
+    refreshRuns();
+    const res = await apiFetch(path, { method: "POST", body: body });
+    teamUi.busy.delete(busyKey);
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      // Someone else was faster: show how things stand now.
+      if (res.status === 409) loadTeam(true);
+    } else {
+      keepRun(res.data.run);
+      teamUi.open.add("acted:" + res.data.run.id);
+      if (okText) showToast(okText, "success");
+    }
+    refreshRuns();
+    return res.ok;
+  }
+
+  function refreshRuns() {
+    markDirty({ team: true, chat: true, sidebar: true, topbar: true });
+    if (state.activeView === "team") renderTeamView(true);
+    flushRender();
+  }
+
+  function runPath(runId, rest) {
+    return "/api/ui/team/runs/" + encodeURIComponent(runId) + rest;
+  }
+
+  /* A result belongs to the words and settings it was made for. */
+  function dropTryResult() {
+    teamUi.trySeq += 1;
+    if (!teamUi.tryResult && !teamUi.tryError) return;
+    teamUi.tryResult = null;
+    teamUi.tryError = "";
+    const out = document.querySelector("#team-try .team-try-out");
+    if (out) clearNode(out);
+  }
+
+  async function tryTeam() {
+    const text = teamUi.tryText.trim();
+    if (!text || teamUi.tryBusy) return;
+    const seq = ++teamUi.trySeq;
+    teamUi.tryBusy = true;
+    teamUi.tryError = "";
+    renderTeamView(true);
+    const body = { text: text };
+    if (isTeamDirty()) body.config = teamUi.draft;
+    const res = await apiFetch("/api/ui/team/route-preview", { method: "POST", body: body });
+    teamUi.tryBusy = false;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    const current = seq === teamUi.trySeq;
+    teamUi.tryResult = current && res.ok ? res.data : null;
+    teamUi.tryError = current && !res.ok ? extractErrMsg(res.data, res.status) : "";
+    renderTeamView(true);
+    // The preview asked JEV as well, so the status line knows more now.
+    if (res.ok && teamConfig().use_jev) loadTeam(true);
+  }
+
+  async function runTeam() {
+    const text = teamUi.tryText.trim();
+    if (!text) return;
+    const ok = await postRun("/api/ui/team/run", { request: text }, "run", t("teamRunStarted"));
+    if (!ok) return;
+    teamUi.tryText = "";
+    teamUi.tryResult = null;
+    byId("team-try-text").value = "";
+    renderTeamView(true);
+    syncTryButtons();
+  }
+
+  /* --- Plain words for what the router did --- */
+  /* The words a pick was made for. The router ends its log line with them: matches 'a', 'b'. */
+  function matchedWords(detail) {
+    const found = / matches '(.*)'$/.exec(safeStr(detail));
+    return found ? found[1].split("', '") : [];
+  }
+
+  function quoteWords(words) {
+    return words.map(function (word) { return "'" + word + "'"; }).join(", ");
+  }
+
+  const TEAM_REASON_KEYS = {
+    "bot no longer exists": "teamStGone",
+    "switched off in the team": "teamStOff",
+    "bot is paused": "teamStPaused",
+    "ready": "teamStReady",
+    "busy": "teamReasonBusy",
+    "leads the team": "teamReasonHost",
+    "not on the team": "teamReasonNotMember",
+    "may not change files": "teamReasonReadOnly",
+    "already tried": "teamReasonTried",
+    "cannot work right now": "teamStBlocked",
+    "resting after bad results": "teamStRestingOpen",
+    "its login had trouble, waiting a little": "teamReasonLogin",
+    "unknown provider": "teamReasonProvider",
+    "its app is not installed": "teamReasonApp",
+    "sign-in needed": "teamStCoolingOpen",
+    "api key missing": "teamReasonKey",
+    "its settings cannot be read": "teamReasonBroken"
+  };
+
+  function reasonText(reason) {
+    const key = TEAM_REASON_KEYS[safeStr(reason).toLowerCase()];
+    return key ? t(key) : safeStr(reason);
+  }
+
+  /* The same reason in the middle of a sentence. */
+  function reasonInText(reason) {
+    const text = reasonText(reason);
+    return /^[A-Z][a-z]/.test(text) ? text.charAt(0).toLowerCase() + text.slice(1) : text;
+  }
+
+  /* How a bot compares for one request: how well its words fit, and what keeps it from working. */
+  function candidateText(c) {
+    const fit = c.score > 0 ? tf("teamReasonFit", { p: asPercent(c.score) }) : t("teamReasonNoSkill");
+    return safeStr(c.reason) === "ready" ? fit : fit + " · " + reasonText(c.reason);
+  }
+
+  /* A rule target: a group, `@bot`, `host` or `team`. */
+  function targetText(target) {
+    if (target === "host") return t("teamToHost");
+    if (target === "team") return t("teamToAll");
+    return safeStr(target);
+  }
+
+  /* The slug behind `host` in a stored decision. */
+  function pickText(slug, hostSlug) {
+    return atBot(slug === "host" ? hostSlug : slug);
+  }
+
+  /* One or two sentences from fixed templates that say why `worker` was picked. */
+  function teamWhy(route, worker, hostSlug) {
+    if (!route || !worker) return "";
+    const bot = pickText(worker, hostSlug);
+    const out = [];
+    const words = matchedWords(route.detail);
+    const jev = route.jev || null;
+    const jevSays = jev ? { bot: bot, p: asPercent(jev.p), pick: jev.pick && jev.pick !== "none" ? pickText(jev.pick, hostSlug) : "" } : null;
+    const source = safeStr(route.source);
+    const toHost = source === "fallback_host";
+    // The router keeps no more than its log line about why the host steps in.
+    const log = safeStr(route.detail);
+    const asked = toHost ? /^@([a-z0-9-]+): (.*), so @/.exec(log) : null;
+    if (asked) {
+      out.push(tf("teamWhyAskedAway", { asked: atBot(asked[1]), why: reasonInText(asked[2]), bot: atBot(hostSlug) }));
+      return out.join(" ");
+    }
+    if (route.rule && toHost) {
+      const direct = log.indexOf("rule '") === 0;
+      out.push(direct ? tf("teamWhyRule", { rule: route.rule, to: t("teamToHost") }) : tf("teamWhyRuleHost", { rule: route.rule, bot: atBot(hostSlug) }));
+    } else if (route.rule) {
+      // Without a group the rule names the bot itself.
+      const to = route.pool ? targetText(route.pool) : (source === "rule" ? bot : "");
+      out.push(to ? tf("teamWhyRule", { rule: route.rule, to: to }) : tf("teamWhyRulePlain", { rule: route.rule }));
+    }
+    if (source === "rule" || (route.rule && toHost)) {
+      // The rule is the whole reason.
+    } else if (toHost && jevSays && jev.note === "changed_pick") {
+      out.push(tf("teamWhyJevHost", { p: jevSays.p, bot: atBot(hostSlug) }));
+    } else if (source === "mention") out.push(tf("teamWhyMention", { bot: bot }));
+    else if (source === "skills") out.push(words.length > 0 ? tf("teamWhySkills", { bot: bot, words: quoteWords(words) }) : tf("teamWhySkillsPlain", { bot: bot }));
+    else if (source === "profile") out.push(words.length > 0 ? tf("teamWhyProfileWords", { bot: bot, words: quoteWords(words) }) : tf("teamWhyProfile", { bot: bot }));
+    else if (source === "plan") out.push(tf("teamWhyPlan", { bot: bot }));
+    else if (source === "host_pick") out.push(tf("teamWhyHostPick", { bot: bot }));
+    else if (source === "least_busy") out.push(tf("teamWhyLeastBusy", { bot: bot }));
+    else if (source === "round_robin") out.push(tf("teamWhyRoundRobin", { bot: bot }));
+    else if (source === "least_bad") out.push(tf("teamWhyLeastBad", { bot: bot }));
+    else if (toHost) {
+      const away = bestAway(route);
+      if (away) out.push(tf("teamWhyAway", { away: atBot(away.slug), why: reasonInText(away.reason), bot: atBot(hostSlug) }));
+      else out.push(tf(log.indexOf("no worker matches") === 0 ? "teamWhyNoFit" : "teamWhyFallback", { bot: atBot(hostSlug) }));
+    }
+    else if (source === "jev" && jevSays) {
+      out.push(tf("teamWhyJev", jevSays));
+      if (route.baseline === "host") out.push(t("teamWhyJevNobody"));
+      else if (route.baseline && route.baseline !== worker) out.push(tf("teamWhyJevOther", { other: pickText(route.baseline, hostSlug) }));
+    } else out.push(tf("teamWhyOther", { bot: bot }));
+    if (jevSays && source !== "jev") {
+      if (jev.note === "agreed") out.push(tf("teamJevAgreed", jevSays));
+      else if (jev.note === "outvoted") out.push(tf(jevSays.pick ? "teamJevOutvoted" : "teamJevNone", jevSays));
+      else if (jev.note === "unsure") out.push(t("teamJevUnsure"));
+      else if (jev.note === "not_available" && jevSays.pick) out.push(tf("teamJevNotAvailable", jevSays));
+      else if (jev.note === "watched" && jevSays.pick) out.push(tf("teamJevWatched", jevSays));
+      else if (jev.note === "unavailable") out.push(t("teamJevNoAnswer"));
+    }
+    const tried = (route.candidates || []).filter(function (c) { return c.reason === "already tried"; });
+    if (tried.length > 0) out.push(tf("teamWhyMoved", { bots: tried.map(function (c) { return atBot(c.slug); }).join(", ") }));
+    (route.flags || []).forEach(function (flag) {
+      if (TEAM_I18N.en["teamFlag_" + flag] && (flag !== "rerouted" || tried.length === 0)) out.push(t("teamFlag_" + flag));
+    });
+    return out.join(" ");
+  }
+
+  /* The bot whose words fit best, when it could not take the work. */
+  function bestAway(route) {
+    const list = route.candidates || [];
+    const best = list.reduce(function (top, c) { return !top || c.score > top.score ? c : top; }, null);
+    return best && best.score >= TEAM_FIT_MIN && !best.eligible && best.reason !== "already tried" ? best : null;
+  }
+
+  function gatePartsText(gate) {
+    return typeof gate.parts === "number" ? tf("teamGateParts", { p: asPercent(gate.parts) }) : "";
+  }
+
+  function gateText(gate) {
+    if (!gate) return "";
+    const why = TEAM_I18N.en["teamGate_" + gate.source] ? t("teamGate_" + gate.source) : "";
+    return [why, gatePartsText(gate)].filter(Boolean).join(" ");
+  }
+
+  function ruleText(rule) {
+    const when = [];
+    if (rule.when.keywords.length > 0) when.push(tf("teamRuleReadsWords", { words: quoteWords(rule.when.keywords) }));
+    if (rule.when.skills.length > 0) when.push(tf("teamRuleReadsSkills", { words: quoteWords(rule.when.skills) }));
+    if (rule.when.wants_coding === true) when.push(t("teamRuleReadsFiles"));
+    if (rule.when.wants_coding === false) when.push(t("teamRuleReadsText"));
+    if (rule.when.lang) when.push(t(rule.when.lang === "ko" ? "teamRuleReadsKo" : "teamRuleReadsOther"));
+    const to = rule.send_to.filter(Boolean).map(targetText).join(t("teamThen")) || "…";
+    return when.length === 0 ? tf("teamRuleReadsAlways", { to: to }) : tf("teamRuleReads", { when: when.join(t("teamAnd")), to: to });
+  }
+
+  function clockTime(unixSecs) {
+    return new Date(unixSecs * 1000).toLocaleTimeString(state.lang === "ko" ? "ko-KR" : "en-GB", { hour: "2-digit", minute: "2-digit", hour12: false });
+  }
+
+  /* Starter texts hold English first and Korean after it. */
+  function localHalf(text) {
+    const full = safeStr(text);
+    const at = full.search(/[\uac00-\ud7a3]/);
+    if (at < 0) return full;
+    return (state.lang === "ko" ? full.slice(at) : full.slice(0, at)).trim() || full;
+  }
+
+  /* What a member can do right now: [tone, text]. */
+  function memberStatus(worker, seen) {
+    if (!worker.enabled) return ["off", t("teamStOff")];
+    if (!seen) return ["off", t("teamStNew")];
+    if (seen.paused) return ["bad", t("teamStPaused")];
+    const health = seen.health || { state: seen.eligible ? "ready" : "blocked" };
+    const when = health.until ? { time: clockTime(health.until) } : null;
+    if (health.state === "busy") return ["busy", t("teamStBusy")];
+    if (health.state === "resting") return ["warn", when ? tf("teamStResting", when) : t("teamStRestingOpen")];
+    if (health.state === "cooling") return ["bad", when ? tf("teamStCooling", when) : t("teamStCoolingOpen")];
+    if (health.state === "blocked") return ["bad", seen.reason && seen.reason !== "ready" && !seen.in_team ? t("teamStNew") : (reasonText(seen.reason) || t("teamStBlocked"))];
+    return ["ok", t("teamStReady")];
+  }
+
+  /* --- Small form parts. Every control carries `data-action`, so a rebuild keeps the focus. --- */
+  function makeButton(action, className, label, onClick, disabled) {
+    const btn = el("button", "btn " + className, label);
+    btn.type = "button";
+    btn.setAttribute("data-action", action);
+    btn.disabled = Boolean(disabled);
+    btn.addEventListener("click", onClick);
+    return btn;
+  }
+
+  /* A control that is gone lost the focus: go on at `action`. `force` moves it in any case. */
+  function focusAction(action, force) {
+    const active = document.activeElement;
+    if (!force && active && active !== document.body) return;
+    const next = Array.from(document.querySelectorAll("[data-action]")).find(function (node) {
+      return node.getAttribute("data-action") === action && node.offsetParent !== null;
+    });
+    if (next) next.focus({ preventScroll: !force });
+  }
+
+  /* The action names a control for focus and forms; the label names it for screen readers. */
+  function nameControl(control, action) {
+    control.setAttribute("data-action", action);
+    control.name = action;
+  }
+
+  function describeControl(control, label, hint) {
+    control.setAttribute("aria-label", label);
+    if (!hint) return null;
+    const note = el("span", "form-hint", hint);
+    note.id = "hint-" + control.name.replace(/[^a-z0-9-]+/gi, "-");
+    control.setAttribute("aria-describedby", note.id);
+    return note;
+  }
+
+  function makeField(label, control, hint) {
+    const wrap = el("label", "team-field");
+    wrap.appendChild(el("span", "compact-label", label));
+    wrap.appendChild(control);
+    const note = describeControl(control, label, hint);
+    if (note) wrap.appendChild(note);
+    return wrap;
+  }
+
+  function makeSwitch(action, label, hint, checked, onChange, disabled) {
+    const wrap = el("label", "team-switch" + (disabled ? " is-disabled" : ""));
+    const box = el("input");
+    box.type = "checkbox";
+    box.setAttribute("role", "switch");
+    nameControl(box, action);
+    box.checked = Boolean(checked);
+    box.disabled = Boolean(disabled);
+    box.addEventListener("change", function () { onChange(box.checked); });
+    const text = el("span", "team-switch-text");
+    text.appendChild(el("span", "team-switch-label", label));
+    const note = describeControl(box, label, hint);
+    if (note) text.appendChild(note);
+    wrap.appendChild(text);
+    wrap.appendChild(box);
+    return wrap;
+  }
+
+  function makeSelect(action, options, value, onChange) {
+    const select = el("select", "select-input");
+    nameControl(select, action);
+    options.forEach(function (option) {
+      const node = el("option", "", option[1]);
+      node.value = option[0];
+      select.appendChild(node);
+    });
+    select.value = value;
+    select.addEventListener("change", function () { onChange(select.value); });
+    return select;
+  }
+
+  function makeNumber(action, value, min, max, onInput) {
+    const input = el("input", "text-input team-number");
+    input.type = "number";
+    input.min = min;
+    input.max = max;
+    input.step = 1;
+    input.setAttribute("inputmode", "numeric");
+    nameControl(input, action);
+    input.value = Number.isFinite(value) ? value : "";
+    input.addEventListener("input", function () { onInput(input.value.trim() === "" ? null : Number(input.value)); });
+    return input;
+  }
+
+  function makeText(action, value, max, placeholder, onInput, rows) {
+    const input = el(rows ? "textarea" : "input", "text-input" + (rows ? " team-textarea" : ""));
+    if (rows) input.rows = rows;
+    else input.type = "text";
+    input.maxLength = max;
+    nameControl(input, action);
+    if (placeholder) input.placeholder = placeholder;
+    input.value = safeStr(value);
+    input.addEventListener("input", function () { onInput(input.value); });
+    return input;
+  }
+
+  function isImeKey(e) {
+    return e.isComposing || e.keyCode === 229;
+  }
+
+  /* A list of words: each can be removed, Enter or a comma adds the typed one. */
+  function makeChips(action, label, list, max, addLabel, onChange) {
+    const wrap = el("div", "team-chips");
+    wrap.setAttribute("role", "group");
+    wrap.setAttribute("aria-label", label);
+    // Leaving the field adds a typed word before a click on another one arrives here.
+    let now = list;
+    const update = function (next) { now = next; onChange(next); };
+    list.forEach(function (word) {
+      const chip = el("span", "team-chip", word);
+      const remove = el("button", "team-chip-x", "×");
+      remove.type = "button";
+      remove.setAttribute("aria-label", tf("teamChipRemove", { word: word }));
+      remove.setAttribute("data-action", action + ":remove:" + word);
+      remove.addEventListener("click", function () {
+        update(now.filter(function (w) { return w !== word; }));
+        // The button is gone; the field next to it is the closest place to continue.
+        const next = document.querySelector("[data-action='" + action + ":add']");
+        if (next) next.focus({ preventScroll: true });
+      });
+      chip.appendChild(remove);
+      wrap.appendChild(chip);
+    });
+    if (list.length >= max) return wrap;
+    const input = el("input", "text-input team-chip-input");
+    input.type = "text";
+    input.maxLength = TEAM_MAX.word * 2;
+    input.placeholder = addLabel;
+    input.setAttribute("aria-label", label + ": " + addLabel);
+    nameControl(input, action + ":add");
+    const add = function () {
+      const known = now.map(function (w) { return w.toLowerCase(); });
+      const fresh = [];
+      input.value.split(",").forEach(function (raw) {
+        const word = raw.trim().slice(0, TEAM_MAX.word);
+        if (!word || known.indexOf(word.toLowerCase()) >= 0) return;
+        known.push(word.toLowerCase());
+        fresh.push(word);
+      });
+      input.value = "";
+      if (fresh.length > 0) update(now.concat(fresh).slice(0, max));
+    };
+    input.addEventListener("keydown", function (e) {
+      if (isImeKey(e) || (e.key !== "Enter" && e.key !== ",")) return;
+      e.preventDefault();
+      add();
+    });
+    input.addEventListener("change", add);
+    wrap.appendChild(input);
+    return wrap;
+  }
+
+  /* An expandable part that stays open across rebuilds. */
+  function makeFold(key, summary, className) {
+    const fold = el("details", className);
+    fold.open = teamUi.open.has(key);
+    summary.setAttribute("data-action", "fold:" + key);
+    fold.appendChild(summary);
+    fold.addEventListener("toggle", function () {
+      if (fold.open) teamUi.open.add(key);
+      else teamUi.open.delete(key);
+    });
+    return fold;
+  }
+
+  function cardHead(title, side) {
+    const head = el("div", "card-head");
+    head.appendChild(el("h3", "card-title", title));
+    if (side) head.appendChild(side);
+    return head;
+  }
+
+  function botOptions(slugs) {
+    return slugs.map(function (slug) { return [slug, botName(slug) + " (@" + slug + ")"]; });
+  }
+
+  /* --- The page --- */
+  // A part is left alone while the owner types in it or presses something in it.
+  function isTeamHeld(box) {
+    const active = document.activeElement;
+    if (active && box.contains(active) && /^(TEXTAREA|INPUT)$/.test(active.tagName) && active.type !== "checkbox") return true;
+    return Boolean(state.pressedTarget && box.contains(state.pressedTarget));
+  }
+
+  function renderTeamPart(id, sig, mine, build) {
+    const box = byId(id);
+    const full = state.lang + JSON.stringify(sig);
+    if (renderedSigs.get(box) === full) return;
+    if (!mine && isTeamHeld(box)) { state.dirty.team = true; return; }
+    const restoreFocus = captureActionFocus(box);
+    clearNode(box);
+    build(box);
+    renderedSigs.set(box, full);
+    restoreFocus();
+  }
+
+  /* `mine` marks a change the owner just made, which must show at once. */
+  function renderTeamView(mine) {
+    const cfg = teamConfig();
+    const page = teamUi.page;
+    byId("team-title").textContent = t("navTeam");
+    byId("team-subtitle").textContent = t("teamSubtitle");
+    byId("team-layout").hidden = !page;
+    byId("team-advanced").hidden = !page || cfg.workers.length === 0;
+    byId("team-activity").hidden = !page || cfg.workers.length === 0;
+    renderTeamPart("team-notice", [teamUi.notice, teamUi.loadError, Boolean(page)], true, buildTeamNotice);
+    renderTeamSaveBar();
+    if (!page) return;
+    const bots = state.bots.map(function (b) { return [b.slug, b.name, b.avatar, b.access_mode, b.paused]; });
+    const openRuns = teamUi.live ? teamUi.live.active_runs : 0;
+    renderTeamPart("team-settings", [cfg.enabled, teamUi.base.enabled, cfg.host_slug, cfg.auto_delegate, cfg.use_jev, cfg.jev_mode, cfg.approval, page.jev, page.jev_elsewhere_off, bots, openRuns], mine, buildTeamSettings);
+    renderTeamPart("team-members", [cfg.workers, cfg.host_slug, page.workers, bots, Array.from(teamUi.starters || [0]), teamUi.busy.has("starters")], mine, buildTeamMembers);
+    renderTeamPart("team-try", [teamUi.tryResult, teamUi.tryError, teamUi.tryBusy, teamUi.busy.has("run"), teamUi.base.enabled, isTeamDirty(), page.executor_live, bots], mine, buildTeamTry);
+    renderTeamRuns(mine);
+    byId("team-advanced-title").textContent = t("teamAdvanced");
+    byId("team-advanced-hint").textContent = t("teamAdvancedHint");
+    renderTeamPart("team-adv-jev", [cfg.use_jev, cfg.jev_mode, cfg.min_confidence_pct, page.jev], mine, buildTeamJev);
+    renderTeamPart("team-adv-rules", [cfg.rules, cfg.pools, cfg.workers, cfg.host_slug, bots], mine, buildTeamRules);
+    renderTeamPart("team-adv-groups", [cfg.pools, cfg.workers, bots], mine, buildTeamGroups);
+    renderTeamPart("team-adv-limits", [cfg.routing, cfg.max_items, cfg.max_parallel, cfg.max_retries, cfg.item_timeout_secs, cfg.outlier, cfg.planner, cfg.synthesize, cfg.fallback_to_host, cfg.save_to_memory], mine, buildTeamLimits);
+    renderTeamPart("team-adv-words", [cfg.host_instructions, cfg.synthesis_instructions], mine, buildTeamWords);
+    renderTeamPart("team-adv-report", [page.route_report], mine, buildTeamReport);
+  }
+
+  function buildTeamNotice(box) {
+    const banner = function (kind, text, button) {
+      const node = el("div", "alert-banner is-" + kind + " team-banner");
+      node.appendChild(el("span", "", text));
+      if (button) node.appendChild(button);
+      box.appendChild(node);
+    };
+    const retry = makeButton("team-retry", "btn-ghost btn-xs", t("teamRetry"), function () { loadTeam(true); });
+    if (teamUi.loadError) banner("danger", t("teamLoadFailed") + " " + teamUi.loadError, retry);
+    else if (!teamUi.page) box.appendChild(el("div", "empty-state", t("teamLoading")));
+    if (teamUi.notice) banner(teamUi.notice.kind, teamUi.notice.text);
+  }
+
+  function renderTeamSaveBar() {
+    const bar = byId("team-savebar");
+    const dirty = isTeamDirty();
+    bar.hidden = !dirty;
+    if (!dirty) return;
+    const problem = teamProblem(teamUi.draft);
+    const text = byId("team-savebar-text");
+    const words = problem || t("teamUnsaved");
+    if (text.textContent !== words) text.textContent = words;
+    text.classList.toggle("is-problem", Boolean(problem));
+    const save = byId("team-save");
+    save.textContent = teamUi.saving ? t("teamSaving") : t("teamSave");
+    save.disabled = teamUi.saving || Boolean(problem);
+    const discard = byId("team-discard");
+    discard.textContent = t("teamDiscard");
+    discard.disabled = teamUi.saving;
+  }
+
+  /* Whether JEV is really helping, in one line: [tone, text]. */
+  function jevStatus(cfg) {
+    const jev = teamUi.page.jev || {};
+    if (!cfg.use_jev || cfg.jev_mode === "off") return ["off", t("teamJevOff")];
+    if (jev.reachable === false) return ["bad", t("teamJevDown")];
+    if (jev.reachable === true) return ["ok", tf("teamJevWorking", { ms: Math.round(jev.latency_ms || 0) })];
+    return ["off", t("teamJevReady")];
+  }
+
+  function toneLine(status) {
+    return el("span", "team-tone is-" + status[0], status[1]);
+  }
+
+  function resumeButton(action, slug, next) {
+    return makeButton(action, "btn-ghost btn-xs", t("botResume"), async function () {
+      await toggleBotPause(slug, false);
+      await loadTeam(true);
+      flushRender();
+      focusAction(next);
+    });
+  }
+
+  function buildTeamSettings(box) {
+    const cfg = teamConfig();
+    box.appendChild(makeSwitch("team-enabled", t("teamOn"), t("teamOnHint"), cfg.enabled, function (on) {
+      editTeam(function (c) { c.enabled = on; });
+    }));
+    const openRuns = teamUi.live ? teamUi.live.active_runs : 0;
+    if (!cfg.enabled && teamUi.base.enabled && openRuns > 0) {
+      box.appendChild(el("div", "alert-banner is-warn", tf("teamOffWarn", { n: openRuns })));
+    }
+    const slugs = state.bots.map(function (b) { return b.slug; });
+    if (cfg.host_slug && slugs.indexOf(cfg.host_slug) < 0) slugs.unshift(cfg.host_slug);
+    const hostRow = el("div", "team-host");
+    if (cfg.host_slug) hostRow.appendChild(makeBotAvatar(cfg.host_slug, "is-lg"));
+    hostRow.appendChild(makeField(t("teamHost"), makeSelect("team-host", [["", t("teamHostNone")]].concat(botOptions(slugs)), cfg.host_slug || "", function (slug) {
+      editTeam(function (c) {
+        if (slug) c.host_slug = slug;
+        else delete c.host_slug;
+        // The host leads, so it cannot also be a member.
+        if (slug) dropMember(c, slug);
+      });
+    }), t("teamHostHint")));
+    box.appendChild(hostRow);
+    if ((findBot(cfg.host_slug) || {}).paused) {
+      const note = el("div", "alert-banner is-warn team-banner");
+      note.appendChild(el("span", "", tf("teamHostPaused", { bot: botName(cfg.host_slug) })));
+      note.appendChild(resumeButton("team-host-resume", cfg.host_slug, "team-host"));
+      box.appendChild(note);
+    }
+    box.appendChild(makeSwitch("team-auto", t("teamAuto"), t("teamAutoHint"), cfg.auto_delegate, function (on) {
+      editTeam(function (c) { c.auto_delegate = on; });
+    }));
+    const jevOn = cfg.use_jev && cfg.jev_mode !== "off";
+    const jevRow = el("div", "team-jev-row");
+    jevRow.appendChild(makeSwitch("team-jev", t("teamJev"), t("teamJevHint"), jevOn, function (on) {
+      editTeam(function (c) {
+        c.use_jev = on;
+        if (on && c.jev_mode === "off") c.jev_mode = "advisory";
+      });
+    }));
+    jevRow.appendChild(toneLine(jevStatus(cfg)));
+    if (jevOn && teamUi.page.jev_elsewhere_off) jevRow.appendChild(el("span", "form-hint", t("teamJevElsewhere")));
+    box.appendChild(jevRow);
+    box.appendChild(makeField(t("teamApproval"), makeSelect("team-approval", ["coding_only", "plan", "every_item"].map(function (v) {
+      return [v, t("teamApproval_" + v)];
+    }), cfg.approval, function (value) {
+      editTeam(function (c) { c.approval = value; });
+    }), t("teamApprovalHint")));
+  }
+
+  /* --- Members --- */
+  function newMember(slug, extra) {
+    return Object.assign({
+      slug: slug, enabled: true, title: "", skills: [], use_when: "", avoid_when: "",
+      priority: 5, max_parallel: 1, allow_coding: false, mode: null
+    }, extra);
+  }
+
+  /* Take a bot off the team, out of the groups and out of the rules, as the server would. */
+  function dropMember(cfg, slug) {
+    if (!cfg.workers.some(function (w) { return w.slug === slug; })) return;
+    const gone = [];
+    cfg.workers = cfg.workers.filter(function (w) { return w.slug !== slug; });
+    cfg.pools.forEach(function (pool) {
+      pool.workers = pool.workers.filter(function (w) { return w !== slug; });
+      if (pool.workers.length === 0) gone.push(pool.name);
+    });
+    cfg.pools = cfg.pools.filter(function (pool) { return pool.workers.length > 0; });
+    cfg.rules.forEach(function (rule) {
+      rule.send_to = rule.send_to.filter(function (to) { return to !== atBot(slug) && gone.indexOf(to) < 0; });
+    });
+    const emptied = cfg.rules.filter(function (rule) { return rule.send_to.length === 0; });
+    cfg.rules = cfg.rules.filter(function (rule) { return rule.send_to.length > 0; });
+    emptied.forEach(function (rule) { gone.push(rule.name); });
+    if (gone.length > 0) teamUi.notice = { kind: "info", text: tf("teamRemoveAlso", { list: gone.join(", ") }) };
+  }
+
+  function isKorean(word) {
+    return /[\uac00-\ud7a3]/.test(word);
+  }
+
+  function editMember(slug, change, rebuild) {
+    editTeam(function (cfg) {
+      const worker = cfg.workers.find(function (w) { return w.slug === slug; });
+      if (worker) change(worker);
+    }, rebuild);
+  }
+
+  function buildTeamMembers(box) {
+    const cfg = teamConfig();
+    const count = el("span", "group-count-pill", tf("teamMembersCount", { n: cfg.workers.length }));
+    box.appendChild(cardHead(t("teamMembers"), count));
+    if (cfg.workers.length === 0) box.appendChild(el("p", "form-hint", t("teamMembersEmpty")));
+    const list = el("div", "team-member-list");
+    cfg.workers.forEach(function (worker) { list.appendChild(buildMember(worker)); });
+    if (cfg.workers.length > 0) box.appendChild(list);
+
+    const free = state.bots.filter(function (b) {
+      return b.slug !== cfg.host_slug && !cfg.workers.some(function (w) { return w.slug === b.slug; });
+    });
+    if (cfg.workers.length < TEAM_MAX.workers && free.length > 0) {
+      box.appendChild(makeField(t("teamAddBot"), makeSelect("team-add-bot", [["", t("teamAddBotPick")]].concat(botOptions(free.map(function (b) { return b.slug; }))), "", function (slug) {
+        if (slug) editTeam(function (c) { c.workers.push(newMember(slug)); });
+      })));
+    }
+    buildStarters(box, cfg);
+  }
+
+  /* The job title. An unchanged one of a starter bot is shown in the language of the page. */
+  function memberTitle(worker) {
+    const starter = teamUi.page.templates.find(function (p) {
+      return p.id === worker.slug && (worker.title === p.title_en || worker.title === p.title_ko);
+    });
+    if (!starter) return worker.title;
+    return state.lang === "ko" ? starter.title_ko : starter.title_en;
+  }
+
+  function buildMember(worker) {
+    const slug = worker.slug;
+    const seen = teamUi.page.workers.find(function (w) { return w.slug === slug; }) || null;
+    const starter = teamUi.page.templates.find(function (p) { return seen && p.id === seen.borrowed_role; });
+    const borrowed = worker.skills.length === 0 && starter ? starter.skills : [];
+    const words = worker.skills.length > 0 ? worker.skills : borrowed;
+
+    const summary = el("summary", "team-member-head");
+    summary.appendChild(makeBotAvatar(slug, "is-lg"));
+    const main = el("span", "team-member-main");
+    const name = el("span", "team-member-name");
+    name.appendChild(el("strong", "", botName(slug)));
+    name.appendChild(el("span", "team-member-title", memberTitle(worker) || atBot(slug)));
+    main.appendChild(name);
+    const chips = el("span", "team-chips is-preview");
+    // Words in the language of the page come first; the rest only counts.
+    const own = words.filter(function (word) { return isKorean(word) === (state.lang === "ko"); });
+    own.concat(words.filter(function (word) { return own.indexOf(word) < 0; })).slice(0, 4).forEach(function (word) {
+      chips.appendChild(el("span", "team-chip" + (borrowed.length > 0 ? " is-borrowed" : ""), word));
+    });
+    if (words.length > 4) chips.appendChild(el("span", "team-chip is-more", tf("teamMoreWords", { n: words.length - 4 })));
+    main.appendChild(chips);
+    summary.appendChild(main);
+    const side = el("span", "team-member-side");
+    side.appendChild(toneLine(memberStatus(worker, seen)));
+    const access = (findBot(slug) || {}).access_mode || (seen && seen.access);
+    const readOnly = access === "readonly";
+    if (worker.allow_coding && !readOnly) side.appendChild(el("span", "meta-pill", t("teamMayChange")));
+    summary.appendChild(side);
+
+    const card = makeFold("member:" + slug, summary, "team-member" + (worker.enabled ? "" : " is-off"));
+    const body = el("div", "team-member-body");
+    const act = "member:" + slug + ":";
+    const toggles = el("div", "team-toggles");
+    toggles.appendChild(makeSwitch(act + "on", t("teamMemberOn"), "", worker.enabled, function (on) {
+      editMember(slug, function (w) { w.enabled = on; });
+    }));
+    toggles.appendChild(makeSwitch(act + "code", t("teamMayChange"), readOnly ? t("teamReadOnlyWarn") : t("teamMayChangeHint"), worker.allow_coding, function (on) {
+      editMember(slug, function (w) { w.allow_coding = on; });
+    }, readOnly && !worker.allow_coding));
+    body.appendChild(toggles);
+    if (readOnly) body.appendChild(makeButton(act + "access", "btn-ghost btn-xs team-inline-btn", t("teamChangeAccess"), function () { openBotEditor(slug, "access_mode"); }));
+
+    const skills = el("div", "team-field");
+    skills.appendChild(el("span", "compact-label", t("teamSkills")));
+    if (borrowed.length > 0) {
+      const lent = el("div", "team-chips");
+      borrowed.forEach(function (word) { lent.appendChild(el("span", "team-chip is-borrowed", word)); });
+      skills.appendChild(lent);
+      const row = el("div", "team-borrow");
+      row.appendChild(el("span", "form-hint", t("teamBorrowed")));
+      row.appendChild(makeButton(act + "borrow", "btn-ghost btn-xs", t("teamUseThese"), function () {
+        editMember(slug, function (w) { w.skills = borrowed.slice(0, TEAM_MAX.skills); });
+      }));
+      skills.appendChild(row);
+    }
+    skills.appendChild(makeChips(act + "skill", t("teamSkills"), worker.skills, TEAM_MAX.skills, t("teamSkillAdd"), function (list) {
+      editMember(slug, function (w) { w.skills = list; });
+    }));
+    skills.appendChild(el("span", "form-hint", words.length === 0 ? t("teamNoSkills") : t("teamSkillsHint")));
+    body.appendChild(skills);
+
+    const more = makeFold("member-more:" + slug, el("summary", "team-fold-head", t("teamMoreSettings")), "team-fold");
+    const grid = el("div", "team-stack");
+    const text = function (key, label, max, rows) {
+      grid.appendChild(makeField(t(label), makeText(act + key, worker[key], max, "", function (value) {
+        editMember(slug, function (w) { w[key] = rows ? value : value.trim(); }, false);
+      }, rows)));
+    };
+    text("title", "teamTitleField", TEAM_MAX.title, 0);
+    text("use_when", "teamUseWhen", TEAM_MAX.hint, 2);
+    text("avoid_when", "teamAvoidWhen", TEAM_MAX.hint, 2);
+    const pair = el("div", "form-grid-2");
+    pair.appendChild(makeField(t("teamPriority"), makeNumber(act + "priority", worker.priority, 0, 10, function (value) {
+      editMember(slug, function (w) { w.priority = value; }, false);
+    }), t("teamPriorityHint")));
+    pair.appendChild(makeField(t("teamParallel"), makeNumber(act + "parallel", worker.max_parallel, 1, 3, function (value) {
+      editMember(slug, function (w) { w.max_parallel = value; }, false);
+    })));
+    grid.appendChild(pair);
+    more.appendChild(grid);
+    body.appendChild(more);
+
+    const actions = el("div", "creator-actions");
+    if (seen && seen.paused) actions.appendChild(resumeButton(act + "resume", slug, "fold:member:" + slug));
+    actions.appendChild(makeButton(act + "edit", "btn-ghost btn-sm", t("teamEditBot"), function () { openBotEditor(slug); }));
+    actions.appendChild(makeButton(act + "remove", "btn-danger btn-sm", t("teamRemove"), function () {
+      editTeam(function (c) { dropMember(c, slug); });
+      focusAction("team-add-bot");
+    }));
+    body.appendChild(actions);
+    card.appendChild(body);
+    return card;
+  }
+
+  function buildStarters(box, cfg) {
+    const taken = function (id) {
+      return id === cfg.host_slug || cfg.workers.some(function (w) { return w.slug === id; });
+    };
+    const open = teamUi.page.templates.filter(function (p) { return !taken(p.id); });
+    if (open.length === 0) return;
+    if (cfg.workers.length === 0) teamUi.open.add("starters");
+    const chosen = teamUi.starters || new Set(cfg.workers.length === 0 ? open.map(function (p) { return p.id; }) : []);
+    const ids = open.map(function (p) { return p.id; }).filter(function (id) { return chosen.has(id); });
+    const fold = makeFold("starters", el("summary", "team-fold-head", t("teamStarter")), "team-fold");
+    fold.appendChild(el("p", "form-hint", t("teamStarterHint")));
+    const grid = el("div", "team-starters");
+    open.forEach(function (p) {
+      const row = el("label", "team-starter");
+      const tick = el("input");
+      tick.type = "checkbox";
+      tick.checked = chosen.has(p.id);
+      nameControl(tick, "starter:" + p.id);
+      tick.addEventListener("change", function () {
+        const next = new Set(ids);
+        if (tick.checked) next.add(p.id);
+        else next.delete(p.id);
+        teamUi.starters = next;
+        renderTeamView(true);
+      });
+      row.appendChild(tick);
+      const name = state.lang === "ko" ? p.name_ko : p.name_en;
+      row.appendChild(makeAvatar(p.avatar, botMonogram(p.name_en), p.id, "is-lg"));
+      const text = el("span", "team-starter-text");
+      const head = el("span", "team-member-name");
+      head.appendChild(el("strong", "", name));
+      head.appendChild(el("span", "team-member-title", state.lang === "ko" ? p.title_ko : p.title_en));
+      text.appendChild(head);
+      text.appendChild(el("span", "form-hint", localHalf(p.description)));
+      row.appendChild(text);
+      grid.appendChild(row);
+    });
+    fold.appendChild(grid);
+    fold.appendChild(makeButton("starters-add", "btn-primary btn-sm team-inline-btn", tf("teamStarterAdd", { n: ids.length }), function () {
+      addStarters(ids);
+    }, ids.length === 0 || teamUi.busy.has("starters")));
+    box.appendChild(fold);
+  }
+
+  /* --- Try it --- */
+  function buildTeamTry(box) {
+    const hint = el("p", "form-hint", t("teamTryHint"));
+    box.appendChild(cardHead(t("teamTry")));
+    box.appendChild(hint);
+    const input = makeText("team-try-text", teamUi.tryText, 20000, t("teamTryPlaceholder"), function (value) {
+      teamUi.tryText = value;
+      dropTryResult();
+      syncTryButtons();
+    }, 3);
+    input.id = "team-try-text";
+    input.setAttribute("aria-label", t("teamTryLabel"));
+    input.addEventListener("keydown", function (e) {
+      if (isImeKey(e) || e.key !== "Enter" || e.shiftKey) return;
+      e.preventDefault();
+      tryTeam();
+    });
+    box.appendChild(input);
+    const row = el("div", "creator-actions");
+    const check = makeButton("team-try", "btn-primary btn-sm", teamUi.tryBusy ? t("teamTrying") : t("teamTryButton"), tryTeam);
+    check.id = "team-try-btn";
+    row.appendChild(check);
+    const run = makeButton("team-run", "btn-ghost btn-sm", t("teamRunButton"), runTeam);
+    run.id = "team-run-btn";
+    row.appendChild(run);
+    box.appendChild(row);
+    if (!teamUi.base.enabled) box.appendChild(el("p", "form-hint", t("teamRunNeedsOn")));
+    else if (isTeamDirty()) box.appendChild(el("p", "form-hint", t("teamRunUsesSaved")));
+    if (!teamUi.page.executor_live) box.appendChild(el("p", "form-hint", t("teamRunNoEngine")));
+    const out = el("div", "team-try-out");
+    out.setAttribute("aria-live", "polite");
+    if (teamUi.tryError) out.appendChild(el("div", "msg-error", teamUi.tryError));
+    if (teamUi.tryResult) buildTryResult(out, teamUi.tryResult);
+    box.appendChild(out);
+    syncTryButtons();
+  }
+
+  function syncTryButtons() {
+    const empty = !teamUi.tryText.trim();
+    byId("team-try-btn").disabled = empty || teamUi.tryBusy;
+    byId("team-run-btn").disabled = empty || !teamUi.base.enabled || teamUi.busy.has("run");
+  }
+
+  function buildTryResult(out, result) {
+    const cfg = teamConfig();
+    const gate = result.gate || {};
+    const route = gate.route || result.route || {};
+    const list = route.candidates || [];
+    // The pick leads the list, unless the host answers or nobody may.
+    const nobody = (route.flags || []).indexOf("nobody") >= 0;
+    const pick = route.source === "fallback_host" || nobody || list.length === 0 ? cfg.host_slug : list[0].slug;
+    const onlyHost = gate.shape === "direct";
+    const card = el("div", "team-pick");
+    const byHost = onlyHost || gate.shape === "team";
+    card.appendChild(makeBotAvatar(byHost ? cfg.host_slug : pick, "is-lg"));
+    const text = el("div", "team-pick-text");
+    text.appendChild(el("strong", "", byHost ? t("teamShape_" + gate.shape) : botName(pick)));
+    // The reason of the pick names the rule or the mention, so the gate's sentence adds nothing.
+    // When nobody can take it, only the route knows why.
+    const named = gate.source === "rule" || gate.source === "mention";
+    const steppedIn = onlyHost && route.source === "fallback_host" && (named || gate.source === "nobody_matches");
+    const why = [steppedIn || (named && !byHost) ? gatePartsText(gate) : gateText(gate)];
+    if (!byHost || steppedIn) why.push(teamWhy(route, pick, cfg.host_slug));
+    text.appendChild(el("p", "team-why", why.filter(Boolean).join(" ")));
+    card.appendChild(text);
+    out.appendChild(card);
+    if (list.length === 0) return;
+    const fold = makeFold("try-all", el("summary", "team-fold-head", t("teamEveryone")), "team-fold");
+    const rows = el("ul", "team-compare");
+    list.forEach(function (c) {
+      const row = el("li", c.eligible ? "" : "is-out");
+      row.appendChild(makeBotAvatar(c.slug, "is-sm"));
+      row.appendChild(el("span", "team-compare-name", botName(c.slug)));
+      row.appendChild(el("span", "team-why", candidateText(c)));
+      rows.appendChild(row);
+    });
+    fold.appendChild(rows);
+    out.appendChild(fold);
+  }
+
+  /* --- Advanced --- */
+  function buildTeamJev(box) {
+    const cfg = teamConfig();
+    const on = cfg.use_jev && cfg.jev_mode !== "off";
+    const mode = on ? cfg.jev_mode : "advisory";
+    const pick = makeSelect("team-jev-mode", ["shadow", "advisory", "enforce"].map(function (v) {
+      return [v, t("teamJevMode_" + v)];
+    }), mode, function (value) {
+      editTeam(function (c) { c.jev_mode = value; });
+    });
+    pick.disabled = !on;
+    box.appendChild(makeField(t("teamJevMode"), pick, t("teamJevModeHint_" + mode)));
+    // The status knows only the saved mode, so an unsaved switch to Strict gets the note as well.
+    if (on && mode === "enforce" && teamUi.page.jev.effective !== "enforce") {
+      box.appendChild(el("div", "alert-banner is-warn", t("teamJevStrictNote")));
+    }
+    const least = makeNumber("team-jev-min", cfg.min_confidence_pct, 0, 100, function (value) {
+      editTeam(function (c) { c.min_confidence_pct = value; }, false);
+    });
+    least.disabled = !on;
+    box.appendChild(makeField(t("teamJevMin"), least));
+  }
+
+  function moveEntry(list, from, to) {
+    list.splice(to, 0, list.splice(from, 1)[0]);
+  }
+
+  function freshName(key, list) {
+    let n = list.length + 1;
+    const taken = list.map(function (entry) { return entry.name; });
+    while (taken.indexOf(tf(key, { n: n })) >= 0) n += 1;
+    return tf(key, { n: n });
+  }
+
+  function buildTeamRules(box) {
+    const cfg = teamConfig();
+    box.appendChild(cardHead(t("teamRules")));
+    box.appendChild(el("p", "form-hint", cfg.rules.length === 0 ? t("teamRulesEmpty") : t("teamRulesHint")));
+    const list = el("ol", "team-rule-list");
+    cfg.rules.forEach(function (rule, at) { list.appendChild(buildRule(cfg, rule, at)); });
+    if (cfg.rules.length > 0) box.appendChild(list);
+    box.appendChild(makeButton("rule-add", "btn-ghost btn-sm team-inline-btn", t("teamRuleAdd"), function () {
+      let place = 0;
+      editTeam(function (c) {
+        const name = freshName("teamRuleNew", c.rules);
+        const rule = { name: name, enabled: true, when: { keywords: [], skills: [], wants_coding: null, lang: null }, send_to: [""] };
+        // A rule that always fits stays last.
+        const last = c.rules.length > 0 && isCatchAll(c.rules[c.rules.length - 1]) ? c.rules.length - 1 : c.rules.length;
+        c.rules.splice(last, 0, rule);
+        teamUi.open.add("rule:" + name);
+        place = last;
+      });
+      focusAction("rule-fold:" + place, true);
+    }, cfg.rules.length >= TEAM_MAX.rules));
+  }
+
+  function buildRule(cfg, rule, at) {
+    const act = "rule:" + at + ":";
+    const edit = function (change, rebuild) { editTeam(function (c) { change(c.rules[at], c); }, rebuild); };
+    const item = el("li", "team-rule" + (rule.enabled ? "" : " is-off"));
+    const bar = el("div", "team-rule-bar");
+    const use = el("input");
+    use.type = "checkbox";
+    use.checked = rule.enabled;
+    use.title = t("teamRuleOn");
+    use.setAttribute("aria-label", tf("teamRuleOnFor", { name: rule.name }));
+    use.setAttribute("role", "switch");
+    nameControl(use, act + "on");
+    use.addEventListener("change", function () { edit(function (r) { r.enabled = use.checked; }); });
+    bar.appendChild(use);
+    const arrow = function (key, sign, to) {
+      const btn = makeButton(act + key, "btn-ghost btn-xs team-arrow", sign, function () {
+        editTeam(function (c) { moveEntry(c.rules, at, to); });
+        // Follow the rule to its new place.
+        const moved = document.querySelector("[data-action='rule:" + to + ":" + key + "']");
+        if (moved && !moved.disabled) moved.focus();
+      }, to < 0 || to >= cfg.rules.length);
+      btn.setAttribute("aria-label", tf(key === "up" ? "teamRuleUp" : "teamRuleDown", { name: rule.name }));
+      return btn;
+    };
+    bar.appendChild(arrow("up", "↑", at - 1));
+    bar.appendChild(arrow("down", "↓", at + 1));
+
+    const summary = el("summary", "team-rule-head");
+    summary.appendChild(el("strong", "", rule.name || "…"));
+    summary.appendChild(el("span", "team-why", ruleText(rule)));
+    const fold = makeFold("rule:" + rule.name, summary, "team-rule-fold");
+    const body = el("div", "team-stack");
+    const oldName = rule.name;
+    body.appendChild(makeField(t("teamRuleName"), makeText(act + "name", rule.name, TEAM_MAX.name, "", function (value) {
+      edit(function (r) {
+        teamUi.open.delete("rule:" + r.name);
+        r.name = value.trim();
+        if (fold.open) teamUi.open.add("rule:" + r.name);
+      }, false);
+    })));
+    if (oldName) summary.setAttribute("data-action", "rule-fold:" + at);
+    body.appendChild(el("span", "section-label", t("teamRuleWhen")));
+    body.appendChild(el("span", "form-hint", t("teamRuleWhenHint")));
+    const words = function (key, label) {
+      const wrap = el("div", "team-field");
+      wrap.appendChild(el("span", "compact-label", t(label)));
+      wrap.appendChild(makeChips(act + key, t(label), rule.when[key], TEAM_MAX.terms, t("teamSkillAdd"), function (next) {
+        edit(function (r) { r.when[key] = next; });
+      }));
+      body.appendChild(wrap);
+    };
+    words("keywords", "teamRuleWords");
+    words("skills", "teamRuleSkills");
+    const pair = el("div", "form-grid-2");
+    const files = typeof rule.when.wants_coding === "boolean" ? (rule.when.wants_coding ? "yes" : "no") : "any";
+    pair.appendChild(makeField(t("teamRuleFiles"), makeSelect(act + "files", ["any", "yes", "no"].map(function (v) {
+      return [v, t("teamRuleFiles_" + v)];
+    }), files, function (value) {
+      edit(function (r) { r.when.wants_coding = value === "any" ? null : value === "yes"; });
+    })));
+    pair.appendChild(makeField(t("teamRuleLang"), makeSelect(act + "lang", ["any", "ko", "other"].map(function (v) {
+      return [v, t("teamRuleLang_" + v)];
+    }), rule.when.lang || "any", function (value) {
+      edit(function (r) { r.when.lang = value === "any" ? null : value; });
+    })));
+    body.appendChild(pair);
+    if (isCatchAll(rule)) body.appendChild(el("p", "form-hint", t("teamRuleAlways")));
+
+    body.appendChild(el("span", "section-label", t("teamRuleTo")));
+    const targets = el("ol", "team-targets");
+    const all = [["", t("teamHostNone")], ["team", t("teamToAll")], ["host", t("teamToHost")]]
+      .concat(cfg.pools.map(function (p) { return [p.name, t("teamStepGroup") + ": " + p.name]; }))
+      .concat(cfg.workers.map(function (w) { return [atBot(w.slug), botName(w.slug) + " (@" + w.slug + ")"]; }));
+    rule.send_to.forEach(function (target, n) {
+      const row = el("li", "team-target");
+      const free = all.filter(function (option) { return option[0] === target || rule.send_to.indexOf(option[0]) < 0; });
+      const select = makeSelect(act + "to:" + n, free, target, function (value) {
+        edit(function (r) { r.send_to[n] = value; });
+      });
+      select.setAttribute("aria-label", t("teamRuleTo") + " " + (n + 1));
+      row.appendChild(select);
+      if (rule.send_to.length > 1) {
+        const drop = makeButton(act + "to-remove:" + n, "btn-ghost btn-xs", "×", function () {
+          edit(function (r) { r.send_to.splice(n, 1); });
+          focusAction(act + "to-add", true);
+        });
+        drop.setAttribute("aria-label", tf("teamRuleToRemove", { n: n + 1 }));
+        row.appendChild(drop);
+      }
+      targets.appendChild(row);
+    });
+    body.appendChild(targets);
+    const actions = el("div", "creator-actions");
+    actions.appendChild(makeButton(act + "to-add", "btn-ghost btn-xs", t("teamRuleToAdd"), function () {
+      edit(function (r) { r.send_to.push(""); });
+    }, rule.send_to.length >= TEAM_MAX.targets || rule.send_to.indexOf("") >= 0));
+    const remove = makeButton(act + "delete", "btn-danger btn-xs", t("teamDelete"), function () {
+      editTeam(function (c) { c.rules.splice(at, 1); });
+      // The next rule has this number now, and a second press must not delete it as well.
+      focusAction("rule-add", true);
+    });
+    remove.setAttribute("aria-label", tf("teamDeleteNamed", { name: rule.name }));
+    actions.appendChild(remove);
+    body.appendChild(actions);
+    fold.appendChild(body);
+    item.appendChild(fold);
+    item.appendChild(bar);
+    return item;
+  }
+
+  function buildTeamGroups(box) {
+    const cfg = teamConfig();
+    box.appendChild(cardHead(t("teamGroups")));
+    box.appendChild(el("p", "form-hint", cfg.pools.length === 0 ? t("teamGroupsEmpty") + " " + t("teamGroupsHint") : t("teamGroupsHint")));
+    cfg.pools.forEach(function (pool, at) { box.appendChild(buildGroup(cfg, pool, at)); });
+    box.appendChild(makeButton("group-add", "btn-ghost btn-sm team-inline-btn", t("teamGroupAdd"), function () {
+      let place = 0;
+      editTeam(function (c) {
+        const name = freshName("teamGroupNew", c.pools);
+        place = c.pools.push({ name: name, workers: [], lb: "auto", max_parallel: 3 }) - 1;
+        teamUi.open.add("group:" + name);
+      });
+      focusAction("group-fold:" + place, true);
+    }, cfg.pools.length >= TEAM_MAX.pools || cfg.workers.length === 0));
+  }
+
+  function buildGroup(cfg, pool, at) {
+    const act = "group:" + at + ":";
+    const edit = function (change, rebuild) { editTeam(function (c) { change(c.pools[at], c); }, rebuild); };
+    const summary = el("summary", "team-group-head");
+    summary.appendChild(el("strong", "", pool.name));
+    const faces = el("span", "team-faces");
+    pool.workers.forEach(function (slug) { faces.appendChild(makeBotAvatar(slug, "is-sm")); });
+    summary.appendChild(faces);
+    const fold = makeFold("group:" + pool.name, summary, "team-group");
+    summary.setAttribute("data-action", "group-fold:" + at);
+    const body = el("div", "team-stack");
+    // Rules name the group, so a new name is taken over in one step when the field is left.
+    const name = makeText(act + "name", pool.name, TEAM_MAX.name, "", function () {});
+    name.addEventListener("change", function () {
+      const next = name.value.trim();
+      const taken = ["team", "host"].concat(cfg.pools.filter(function (p) { return p !== pool; }).map(function (p) { return p.name.toLowerCase(); }));
+      if (!next || next.charAt(0) === "@" || taken.indexOf(next.toLowerCase()) >= 0) {
+        showToast(t("teamNameTaken"), "warn");
+        name.value = pool.name;
+        return;
+      }
+      const old = pool.name;
+      if (teamUi.open.delete("group:" + old)) teamUi.open.add("group:" + next);
+      edit(function (p, c) {
+        p.name = next;
+        c.rules.forEach(function (rule) {
+          rule.send_to = rule.send_to.map(function (to) { return to === old ? next : to; });
+        });
+      });
+    });
+    body.appendChild(makeField(t("teamRuleName"), name));
+    const members = el("fieldset", "team-checks");
+    members.appendChild(el("legend", "compact-label", t("teamGroupMembers")));
+    cfg.workers.forEach(function (worker) {
+      const slug = worker.slug;
+      const label = el("label", "team-check");
+      const tick = el("input");
+      tick.type = "checkbox";
+      tick.checked = pool.workers.indexOf(slug) >= 0;
+      nameControl(tick, act + "member:" + slug);
+      tick.addEventListener("change", function () {
+        edit(function (p, c) {
+          // Keep the order of the team, so the list does not depend on the order of clicks.
+          p.workers = c.workers.map(function (w) { return w.slug; }).filter(function (s) {
+            return s === slug ? tick.checked : p.workers.indexOf(s) >= 0;
+          });
+        });
+      });
+      label.appendChild(tick);
+      label.appendChild(makeBotAvatar(slug, "is-sm"));
+      label.appendChild(el("span", "", botName(slug)));
+      members.appendChild(label);
+    });
+    body.appendChild(members);
+    const pair = el("div", "form-grid-2");
+    pair.appendChild(makeField(t("teamShare"), sharingSelect(act + "lb", pool.lb, function (value) {
+      edit(function (p) { p.lb = value; });
+    })));
+    pair.appendChild(makeField(t("teamMaxParallel"), makeNumber(act + "parallel", pool.max_parallel, 1, 3, function (value) {
+      edit(function (p) { p.max_parallel = value; }, false);
+    })));
+    body.appendChild(pair);
+    const remove = makeButton(act + "delete", "btn-danger btn-xs team-inline-btn", t("teamDelete"), function () {
+      editTeam(function (c) {
+        const name = c.pools[at].name;
+        c.pools.splice(at, 1);
+        c.rules.forEach(function (rule) {
+          rule.send_to = rule.send_to.filter(function (to) { return to !== name; });
+          // Keep the rule and let the owner choose a new target.
+          if (rule.send_to.length === 0) rule.send_to.push("");
+        });
+      });
+      focusAction("group-add", true);
+    });
+    remove.setAttribute("aria-label", tf("teamDeleteNamed", { name: pool.name }));
+    body.appendChild(remove);
+    fold.appendChild(body);
+    return fold;
+  }
+
+  function sharingSelect(action, value, onChange) {
+    return makeSelect(action, ["auto", "host_pick", "least_busy", "round_robin"].map(function (v) {
+      return [v, t("teamShare_" + v)];
+    }), value, onChange);
+  }
+
+  function buildTeamLimits(box) {
+    const cfg = teamConfig();
+    box.appendChild(cardHead(t("teamLimits")));
+    box.appendChild(makeField(t("teamShare"), sharingSelect("team-routing", cfg.routing, function (value) {
+      editTeam(function (c) { c.routing = value; });
+    })));
+    box.appendChild(makeField(t("teamPlanner"), makeSelect("team-planner", ["llm", "rules"].map(function (v) {
+      return [v, t("teamPlanner_" + v)];
+    }), cfg.planner, function (value) {
+      editTeam(function (c) { c.planner = value; });
+    })));
+    const grid = el("div", "form-grid-2");
+    TEAM_NUMBERS.slice(0, 4).forEach(function (n) {
+      grid.appendChild(makeField(t(n[1]), makeNumber("team-" + n[0], cfg[n[0]], n[2], n[3], function (value) {
+        editTeam(function (c) { c[n[0]] = value; }, false);
+      })));
+    });
+    grid.appendChild(makeField(t("teamRestAfter"), makeNumber("team-rest-after", cfg.outlier.failures, 0, 10, function (value) {
+      editTeam(function (c) { c.outlier.failures = value; }, false);
+    }), t("teamRestAfterHint")));
+    grid.appendChild(makeField(t("teamRestSecs"), makeNumber("team-rest-secs", cfg.outlier.rest_secs, 10, 1800, function (value) {
+      editTeam(function (c) { c.outlier.rest_secs = value; }, false);
+    })));
+    box.appendChild(grid);
+    [["synthesize", "teamSynthesize", ""], ["fallback_to_host", "teamFallback", ""], ["save_to_memory", "teamMemory", "teamMemoryHint"]].forEach(function (s) {
+      box.appendChild(makeSwitch("team-" + s[0], t(s[1]), s[2] ? t(s[2]) : "", cfg[s[0]], function (on) {
+        editTeam(function (c) { c[s[0]] = on; });
+      }));
+    });
+  }
+
+  function buildTeamWords(box) {
+    const cfg = teamConfig();
+    box.appendChild(cardHead(t("teamWords")));
+    [["host_instructions", "teamHostWords"], ["synthesis_instructions", "teamAnswerWords"]].forEach(function (w) {
+      box.appendChild(makeField(t(w[1]), makeText("team-" + w[0], cfg[w[0]], TEAM_MAX.text, t(w[1] + "Hint"), function (value) {
+        editTeam(function (c) { c[w[0]] = value; }, false);
+      }, 3)));
+    });
+  }
+
+  function buildTeamReport(box) {
+    const r = teamUi.page.route_report || {};
+    box.appendChild(cardHead(t("teamReport")));
+    const lines = [];
+    if (r.decisions > 0) {
+      lines.push(tf("teamReportAsked", { n: r.decisions, days: r.days, agreed: r.agreed, down: r.unavailable }));
+      if (r.p95_ms) lines.push(tf("teamReportSlow", { ms: r.p95_ms }));
+    }
+    if (r.changed_picks > 0) lines.push(tf("teamReportChanged", { n: r.changed_picks }));
+    if (r.corrected > 0) lines.push(tf("teamReportFixed", { n: r.corrected, rules: r.rules_right, jev: r.jev_right, asked: r.corrected_with_jev }));
+    if (lines.length === 0) lines.push(t("teamReportEmpty"));
+    lines.forEach(function (line) { box.appendChild(el("p", "team-report-line", line)); });
+    box.appendChild(el("p", "form-hint", t("teamReportNote")));
+    if (r.suggest_strict) box.appendChild(el("div", "alert-banner is-info", t("teamReportStrict")));
+  }
+
+  /* --- Runs --- */
+  const OPEN_RUN_STATES = ["planning", "awaiting_approval", "running", "synthesizing"];
+  // Parts still ahead. One that needs an OK shows its whole request in the question itself.
+  const TEAM_OPEN_ITEMS = ["waiting", "queued", "running", "needs_owner"];
+  // Which existing status color a run or item state borrows.
+  const TEAM_PILL = {
+    planning: "running", awaiting_approval: "needs_confirm", synthesizing: "running", partial: "queued",
+    waiting: "queued", skipped: "cancelled", needs_owner: "needs_confirm"
+  };
+
+  function makeTeamPill(key, value) {
+    const tone = TEAM_PILL[value] || value;
+    const pill = el("span", "status-pill status-" + tone);
+    if (tone === "running") {
+      const spin = el("span", "spinner");
+      spin.setAttribute("aria-hidden", "true");
+      pill.appendChild(spin);
+    }
+    const known = TEAM_I18N.en[key + "_" + value];
+    pill.appendChild(document.createTextNode(known ? t(key + "_" + value) : safeStr(value)));
+    return pill;
+  }
+
+  function isRunOpen(run) {
+    return OPEN_RUN_STATES.indexOf(run.state) >= 0;
+  }
+
+  /* Tasks the coordinator created. They belong to a run card, not to a bot's own chat. */
+  function isTeamTask(task) {
+    return Boolean(task && task.execution_options && task.execution_options.delegation);
+  }
+
+  function renderTeamRuns(mine) {
+    byId("team-runs-title").textContent = t("teamRuns");
+    const runs = teamRunList();
+    const box = byId("team-runs");
+    if (!mine && isTeamHeld(box)) { state.dirty.team = true; return; }
+    const empty = byId("team-runs-empty");
+    empty.hidden = runs.length > 0;
+    empty.textContent = t("teamRunsEmpty");
+    // Open runs, and runs the owner just acted on, are never hidden behind "Show all".
+    const shown = teamUi.allRuns ? runs : runs.filter(function (run, at) {
+      return at < TEAM_RUNS_SHOWN || isRunOpen(run) || teamUi.open.has("acted:" + run.id);
+    });
+    reconcileChildren(box, shown, function (run) { return "run:" + run.id; }, function (run) { return runSig(run, "team"); }, function (run) {
+      return buildRunCard(run, "team");
+    });
+    const more = byId("team-runs-more");
+    more.hidden = !teamUi.allRuns && shown.length === runs.length;
+    more.textContent = teamUi.allRuns ? t("teamRunsLess") : tf("teamRunsMore", { n: runs.length });
+  }
+
+  /* The host's own question while it writes the plan or the final answer, if it has one. */
+  function hostQuestion(run) {
+    const id = { planning: run.plan_task_id, synthesizing: run.synthesis_task_id }[run.state];
+    const task = id ? state.tasksById.get(id) : null;
+    return task && task.state === "needs_confirm" ? task : null;
+  }
+
+  function runWaits(run) {
+    return run.state === "awaiting_approval" || Boolean(hostQuestion(run)) || (isRunOpen(run) && run.items.some(function (item) {
+      return item.state === "needs_owner" || item.state === "needs_confirm";
+    }));
+  }
+
+  /* The bots that were on the team when the run started, or are now when the list left that out. */
+  function runRoster(run) {
+    const cfg = run.config || teamConfig();
+    return cfg ? cfg.workers.map(function (w) { return w.slug; }) : [];
+  }
+
+  function runSig(run, where) {
+    const ids = run.items.map(function (item) { return item.task_id; }).concat(run.plan_task_id, run.synthesis_task_id);
+    const tasks = ids.map(function (id) {
+      const task = id ? state.tasksById.get(id) : null;
+      return task ? [task.state, state.pendingConfirm.has(task.id), state.pendingCancel.has(task.id)] : null;
+    });
+    const busy = Array.from(teamUi.busy).filter(function (key) { return key.indexOf(run.id) === 0; });
+    // The bots on the card, and those offered as "Should have been".
+    const slugs = [run.host_slug].concat(run.items.map(function (item) { return item.worker_slug; }), runRoster(run));
+    const faces = slugs.map(function (slug) {
+      const bot = slug ? findBot(slug) : null;
+      return bot ? [slug, bot.name, bot.avatar] : slug;
+    });
+    return JSON.stringify([state.lang, where, run, tasks, busy, faces, teamUi.cancelAsk === run.id]);
+  }
+
+  function unique(list) {
+    return list.filter(function (value, at) { return value && list.indexOf(value) === at; });
+  }
+
+  /* What happened at each stop between the request and the answer: [name, value, tone]. */
+  function runSteps(run) {
+    const routes = run.items.map(function (item) { return item.route; }).filter(Boolean);
+    const jevs = routes.map(function (route) { return route.jev; }).filter(Boolean);
+    const sure = jevs.filter(function (jev) { return jev.note !== "unavailable"; }).map(function (jev) { return Number(jev.p) || 0; });
+    if (run.gate && typeof run.gate.parts === "number") sure.push(run.gate.parts);
+    // Until the plan exists nothing is known about the parts.
+    const planning = run.items.length === 0 && isRunOpen(run);
+    const jev = sure.length > 0 ? asPercent(Math.max.apply(null, sure)) + "%" : (jevs.length > 0 ? t("teamStepNoAnswer") : (planning ? "" : t("teamStepNotAsked")));
+    const rules = unique(routes.map(function (route) { return route.rule; }));
+    const groups = unique(routes.map(function (route) { return route.pool; })).filter(function (pool) {
+      return pool !== "team" && pool !== "host" && pool.charAt(0) !== "@";
+    });
+    const bots = unique(run.items.map(function (item) { return item.worker_slug; }));
+    const count = run.items.length;
+    const done = run.items.filter(function (item) { return item.state === "done"; }).length;
+    const over = !isRunOpen(run);
+    const waits = runWaits(run);
+    const steps = [["teamStepRequest", "", "done"]];
+    steps.push(["teamStepJev", jev, sure.length > 0 ? "done" : "off"]);
+    steps.push(["teamStepRule", rules.join(", ") || (planning ? "" : t("teamStepNone")), rules.length > 0 ? "done" : "off"]);
+    steps.push(["teamStepGroup", groups.join(", ") || (planning ? "" : t("teamStepWhole")), groups.length > 0 ? "done" : "off"]);
+    const names = bots.length > 2 ? tf("teamStepMany", { n: bots.length }) : bots.map(botName).join(", ");
+    steps.push(["teamStepBot", names || (over ? t("teamStepNone") : t("teamStepPlanning")), names ? "done" : (over ? "off" : "now")]);
+    steps.push(["teamStepCheck", count > 0 ? tf("teamStepOf", { done: done, all: count }) : "", count === 0 ? "off" : (done === count ? "done" : (over ? "bad" : (waits ? "you" : "now")))]);
+    const answerTone = { done: "done", synthesizing: "now", failed: "bad", cancelled: "off" }[run.state] || "off";
+    const answer = run.state === "done" ? (run.partial ? "partial" : "done") : run.state;
+    steps.push(["teamStepAnswer", over || run.state === "synthesizing" ? t("teamRun_" + answer) : "", answerTone]);
+    return steps;
+  }
+
+  function buildRunCard(run, where) {
+    const over = !isRunOpen(run);
+    const waits = runWaits(run);
+    const card = el("article", "team-run" + (waits ? " is-waiting" : ""));
+    card.setAttribute("tabindex", "-1");
+    card.setAttribute("data-action", "run:" + run.id);
+    const head = el("div", "team-run-head");
+    const title = el(where === "chat" ? "span" : "h4", "team-run-title", where === "chat" ? t("navTeam") : run.request);
+    head.appendChild(title);
+    const side = el("div", "team-run-side");
+    if (run.dry_run) side.appendChild(el("span", "meta-pill is-dry", t("teamDry")));
+    side.appendChild(el("span", "task-time", formatTimestamp(run.created_at, true)));
+    const shown = run.state === "done" && run.partial ? "partial" : (waits ? "awaiting_approval" : run.state);
+    side.appendChild(makeTeamPill("teamRun", shown));
+    head.appendChild(side);
+    card.appendChild(head);
+
+    const steps = el("ol", "team-steps");
+    runSteps(run).forEach(function (step) {
+      const item = el("li", "team-step is-" + step[2]);
+      item.appendChild(el("span", "team-step-name", t(step[0])));
+      if (step[1]) {
+        const value = el("span", "team-step-value", step[1]);
+        value.title = step[1];
+        item.appendChild(value);
+      }
+      steps.appendChild(item);
+    });
+    card.appendChild(steps);
+    const gate = gateText(run.gate);
+    if (gate) card.appendChild(el("p", "team-why", gate));
+
+    const question = hostQuestion(run);
+    if (question) card.appendChild(buildConfirmCard(question, false));
+
+    if (run.items.length > 0) {
+      const list = el("ol", "team-items");
+      run.items.forEach(function (item) { list.appendChild(buildRunItem(run, item)); });
+      card.appendChild(list);
+    }
+    if (run.result) {
+      const answer = el("div", "team-answer");
+      answer.appendChild(el("span", "section-label", t("teamAnswer")));
+      answer.appendChild(el("div", "msg-body", run.result));
+      card.appendChild(answer);
+    }
+    // A reason that a part already shows is not repeated.
+    const said = run.items.some(function (item) { return item.error === run.error; });
+    if (run.error && !said) card.appendChild(el("div", run.state === "cancelled" ? "team-why" : "msg-error", run.error));
+
+    const actions = el("div", "creator-actions");
+    const busy = teamUi.busy.has(run.id);
+    if (run.state === "awaiting_approval") {
+      actions.appendChild(makeButton("run-approve:" + run.id, "btn-primary btn-sm", t("teamApprove"), function () {
+        postRun(runPath(run.id, "/approve"), {}, run.id, "");
+      }, busy));
+    }
+    if (!over) {
+      const asked = teamUi.cancelAsk === run.id;
+      actions.appendChild(makeButton("run-cancel:" + run.id, (asked ? "btn-danger" : "btn-ghost") + " btn-sm", t(asked ? "teamCancelSure" : "teamCancelRun"), function () {
+        if (!asked) { teamUi.cancelAsk = run.id; refreshRuns(); return; }
+        teamUi.cancelAsk = null;
+        postRun(runPath(run.id, "/cancel"), { reason: t("teamCancelReason") }, run.id, "");
+      }, busy));
+      if (asked) {
+        actions.appendChild(makeButton("run-keep:" + run.id, "btn-ghost btn-sm", t("teamCancelKeep"), function () {
+          teamUi.cancelAsk = null;
+          const view = this.closest(".view-pane");
+          refreshRuns();
+          const back = view.querySelector("[data-action='run-cancel:" + run.id + "']");
+          if (back) back.focus();
+        }));
+      }
+    }
+    if (run.cut) {
+      actions.appendChild(makeButton("run-all:" + run.id, "btn-ghost btn-sm", t("teamShowAll"), async function () {
+        await loadWholeRun(run.id);
+        flushRender();
+        focusAction("run:" + run.id);
+      }));
+    }
+    if (actions.childNodes.length > 0) card.appendChild(actions);
+    return card;
+  }
+
+  function buildRunItem(run, item) {
+    const row = el("li", "team-item");
+    const slug = item.worker_slug;
+    row.appendChild(slug ? makeBotAvatar(slug, "") : el("span", "bot-avatar team-no-bot", "?"));
+    const main = el("div", "team-item-main");
+    const head = el("div", "team-item-head");
+    head.appendChild(el("strong", "", slug ? botName(slug) : t("teamItemNoBot")));
+    head.appendChild(makeTeamPill("teamItem", item.state));
+    if (item.attempt > 1) head.appendChild(el("span", "meta-pill", tf("teamItemTry", { n: item.attempt })));
+    if (item.acceptance) head.appendChild(el("span", "meta-pill" + (item.acceptance === "does_not_hold" ? " is-fallback" : ""), t("teamChecks_" + item.acceptance)));
+    main.appendChild(head);
+    main.appendChild(el("div", "team-item-title", item.title));
+    const why = teamWhy(item.route, slug, run.host_slug);
+    if (why) main.appendChild(el("p", "team-why", why));
+    const before = item.depends_on.filter(function (n) {
+      const other = run.items.find(function (i) { return i.ordinal === n; });
+      return other && other.state !== "done";
+    });
+    if (item.state === "waiting" && before.length > 0 && isRunOpen(run)) {
+      const names = before.map(function (n) {
+        return "'" + run.items.find(function (i) { return i.ordinal === n; }).title + "'";
+      });
+      main.appendChild(el("p", "team-why", tf("teamItemAfter", { list: names.join(", ") })));
+    }
+    if (TEAM_OPEN_ITEMS.indexOf(item.state) >= 0) appendItemBrief(main, item);
+    if (item.result && item.state !== "needs_owner") {
+      const fold = makeFold("result:" + item.id, el("summary", "team-fold-head", t("teamItemResult")), "team-fold");
+      fold.appendChild(el("div", "msg-body", item.result));
+      main.appendChild(fold);
+    }
+    if (item.error) main.appendChild(el("div", "msg-error", item.error));
+
+    if (item.state === "needs_confirm" && item.task_id) {
+      const task = state.tasksById.get(item.task_id);
+      if (task && task.state === "needs_confirm") main.appendChild(buildConfirmCard(task, false));
+      else main.appendChild(makeButton("item-task:" + item.id, "btn-confirm btn-sm team-inline-btn", t("teamSeeTask"), function () { openInspector(item.task_id); }));
+    }
+    if (item.state === "needs_owner") main.appendChild(buildOwnerQuestion(run, item));
+    if (slug && item.route && ["done", "failed", "skipped", "cancelled"].indexOf(item.state) >= 0) main.appendChild(buildCorrection(run, item));
+    row.appendChild(main);
+    return row;
+  }
+
+  /* What the bot is asked to do, to read before a plan starts. Some parts are only their title. */
+  function appendItemBrief(box, item) {
+    const text = safeStr(item.prompt).trim();
+    const checks = item.done_when || [];
+    if ((!text || text === safeStr(item.title).trim()) && checks.length === 0) return;
+    const fold = makeFold("ask:" + item.id, el("summary", "team-fold-head", t("teamItemBrief")), "team-fold");
+    fold.appendChild(el("div", "msg-body", text));
+    if (checks.length > 0) fold.appendChild(el("p", "team-why", tf("teamItemDoneWhen", { list: checks.join("; ") })));
+    box.appendChild(fold);
+  }
+
+  function buildOwnerQuestion(run, item) {
+    const box = el("div", "team-ask");
+    const unknown = item.ask_owner === "outcome_unknown";
+    box.appendChild(el("p", "", t(unknown ? "teamAskOutcome" : "teamAskNoBot")));
+    const row = el("div", "confirm-choices");
+    const key = run.id + ":" + item.ordinal;
+    const answer = function (action, label, className) {
+      const btn = makeButton("answer:" + key + ":" + action, className, t(label), function () {
+        postRun(runPath(run.id, "/items/" + item.ordinal + "/resolve"), { action: action }, key, "");
+      }, teamUi.busy.has(key));
+      row.appendChild(btn);
+    };
+    if (unknown) answer("done", "teamAnswerDone", "btn-primary btn-sm");
+    answer("retry", "teamAnswerRetry", "btn-ghost btn-sm");
+    answer("stop", "teamAnswerStop", "btn-ghost btn-sm");
+    box.appendChild(row);
+    return box;
+  }
+
+  /* "Should have been ...": teaches the report, and runs nothing again. */
+  function buildCorrection(run, item) {
+    const own = item.worker_slug === run.host_slug ? "host" : item.worker_slug;
+    const options = [["", t("teamShouldPick")], ["host", botName(run.host_slug) + " (" + t("teamToHost") + ")"]]
+      .concat(botOptions(runRoster(run)))
+      .filter(function (option) { return option[0] !== own; });
+    if (item.owner_worker && !options.some(function (o) { return o[0] === item.owner_worker; })) {
+      options.push([item.owner_worker, botName(item.owner_worker)]);
+    }
+    const label = el("label", "team-correct");
+    label.appendChild(el("span", "", t("teamShould")));
+    const key = run.id + ":" + item.ordinal;
+    const select = makeSelect("correct:" + key, options, item.owner_worker || "", function (slug) {
+      if (slug) postRun(runPath(run.id, "/items/" + item.ordinal + "/worker"), { slug: slug }, key, t(run.dry_run ? "teamShouldSavedTest" : "teamShouldSaved"));
+    });
+    select.disabled = teamUi.busy.has(key);
+    label.appendChild(select);
+    return label;
+  }
+
+  /* --- Runs inside the host's chat --- */
+  /* The turns of a thread with the runs of that chat between them, oldest first. */
+  function withTeamRuns(turns, bot, sess, resetAfter) {
+    if (teamUi.live && teamUi.live.host_slug === bot.slug && !teamUi.page && !teamUi.loadError) loadTeam();
+    const runs = teamRunList().filter(function (run) {
+      if (run.host_slug !== bot.slug) return false;
+      if (sess) return String(run.session_id || "") === String(sess.id);
+      if (run.session_id) return false;
+      // "Reset chat" hides finished runs together with the turns around them.
+      const ids = run.items.map(function (item) { return Number(item.task_id || 0); }).filter(Boolean);
+      return isRunOpen(run) || ids.length === 0 || Math.max.apply(null, ids) > resetAfter;
+    });
+    if (runs.length === 0) return turns;
+    return turns.concat(runs).sort(function (a, b) {
+      return a.created_at === b.created_at ? 0 : (a.created_at < b.created_at ? -1 : 1);
+    });
+  }
+
+  function isTeamRun(entry) {
+    return Array.isArray(entry.items);
+  }
+
+  function buildRunTurn(run) {
+    const turn = el("div", "thread-turn");
+    const userRow = el("div", "msg-row is-user");
+    const bubble = el("div", "msg-bubble");
+    const head = el("div", "msg-head");
+    head.appendChild(el("span", "msg-author", t("youLabel")));
+    head.appendChild(el("span", "task-time", formatTimestamp(run.created_at, true)));
+    bubble.appendChild(head);
+    bubble.appendChild(el("div", "msg-body", run.request));
+    userRow.appendChild(bubble);
+    turn.appendChild(userRow);
+    const botRow = el("div", "msg-row is-assistant team-run-row");
+    const box = el("div", "msg-bubble team-run-bubble");
+    box.appendChild(buildRunCard(run, "chat"));
+    botRow.appendChild(box);
+    turn.appendChild(withAvatar(run.host_slug, botRow));
+    return turn;
+  }
+
+  function withAvatar(slug, row) {
+    const wrap = el("div", "msg-row-with-avatar");
+    wrap.appendChild(makeBotAvatar(slug, "is-sm"));
+    wrap.appendChild(row);
+    return wrap;
+  }
+
+  /* Bots whose text is quoted in a brief. */
+  function quotedBots(prompt) {
+    const found = [];
+    const tag = /<team-result from="@([a-z0-9-]+)"/g;
+    for (let hit = tag.exec(safeStr(prompt)); hit; hit = tag.exec(safeStr(prompt))) found.push(hit[1]);
+    return unique(found);
+  }
+
+  /* For a team task the owner sees everything the bot will be told, and whose text is in it. */
+  function appendTeamBrief(card, task) {
+    if (!isTeamTask(task)) return;
+    const quoted = quotedBots(task.prompt);
+    if (quoted.length > 0) card.appendChild(el("p", "msg-confirm-note", tf("teamConfirmFrom", { bots: quoted.map(atBot).join(", ") })));
+    const fold = makeFold("brief:" + task.id, el("summary", "team-fold-head", t("teamConfirmBrief")), "team-fold");
+    fold.appendChild(el("pre", "code-block is-text", task.prompt));
+    card.appendChild(fold);
+  }
+
+  /* Runs that wait for the owner without a task in "Tasks & Queue": plans and open questions. */
+  function teamQuestions() {
+    let n = 0;
+    teamUi.runs.forEach(function (run) {
+      if (!isRunOpen(run)) return;
+      if (run.state === "awaiting_approval" || run.items.some(function (item) { return item.state === "needs_owner"; })) n += 1;
+    });
+    return n;
+  }
+
+  function renderTeamBadge() {
+    const badge = byId("nav-team-badge");
+    const waiting = teamUi.live ? teamUi.live.waiting_runs : 0;
+    const dirty = isTeamDirty();
+    badge.hidden = waiting === 0 && !dirty;
+    badge.className = "nav-badge" + (waiting > 0 ? " is-confirm" : "");
+    badge.textContent = waiting > 0 ? String(waiting) : "•";
+    badge.title = waiting > 0 ? t("teamRun_awaiting_approval") : t("teamUnsaved");
+    badge.setAttribute("aria-label", badge.title + (waiting > 0 ? ": " + waiting : ""));
+    byId("nav-team-label").textContent = t("navTeam");
+  }
+
+  function bindTeam() {
+    byId("team-save").addEventListener("click", saveTeam);
+    byId("team-discard").addEventListener("click", discardTeam);
+    byId("team-runs-more").addEventListener("click", function () {
+      teamUi.allRuns = !teamUi.allRuns;
+      renderTeamRuns(true);
+    });
+    window.addEventListener("beforeunload", function (e) {
+      if (isTeamDirty() || isBotEditorDirty()) e.preventDefault();
+    });
+    bindBotEditor();
+  }
+
+  /* --- Bot editor --- */
+  const botEditor = { slug: "", saved: null, draft: null, detail: null, saving: false, asking: false, pressed: false, seq: 0, trigger: null };
+
+  function botEditorDialog() {
+    return byId("bot-editor");
+  }
+
+  function isBotEditorDirty() {
+    return Boolean(botEditor.draft) && stableJson(botEditor.draft) !== stableJson(botEditor.saved);
+  }
+
+  async function openBotEditor(slug, focusField) {
+    const dialog = botEditorDialog();
+    Object.assign(botEditor, { slug: slug, saved: null, draft: null, detail: null, saving: false, asking: false, trigger: document.activeElement });
+    const seq = ++botEditor.seq;
+    byId("bot-editor-title").textContent = tf("botEditTitle", { bot: botName(slug) });
+    const body = byId("bot-editor-body");
+    clearNode(body);
+    body.appendChild(el("div", "empty-state", t("teamLoading")));
+    showEditorError("");
+    renderEditorBar();
+    if (!dialog.open) dialog.showModal();
+    const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(slug));
+    if (seq !== botEditor.seq || !dialog.open) return;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { clearNode(body); showEditorError(extractErrMsg(res.data, res.status)); return; }
+    const d = res.data;
+    botEditor.detail = d;
+    botEditor.saved = {
+      name: safeStr(d.bot.name),
+      description: safeStr(d.bot.description),
+      avatar: d.bot.avatar || null,
+      soul: safeStr(d.soul),
+      mode: safeStr(d.bot.execution_mode) || "auto",
+      access_mode: d.bot.access_mode,
+      tools_allow: d.tools_allow || null,
+      skills_allow: d.skills_allow || null,
+      skills_dirs: d.skills_dirs || null,
+      allow_mcp_in_readonly: Boolean(d.allow_mcp_in_readonly)
+    };
+    botEditor.draft = cloneJson(botEditor.saved);
+    buildBotEditor();
+    const target = focusField ? body.querySelector("[data-action='bot-edit:" + focusField + "']") : null;
+    if (target) target.focus();
+    else body.querySelector("input").focus();
+  }
+
+  function editBot(key, value, rebuild) {
+    botEditor.draft[key] = value;
+    botEditor.asking = false;
+    if (rebuild) rebuildBotEditor();
+    renderEditorBar();
+  }
+
+  /* Leaving a word field adds the word. The button pressed to leave it must stay until the click. */
+  function rebuildBotEditor() {
+    if (!botEditor.draft) return;
+    if (botEditor.pressed) window.setTimeout(rebuildBotEditor, 50);
+    else buildBotEditor();
+  }
+
+  function showEditorError(text) {
+    const box = byId("bot-editor-error");
+    box.textContent = text;
+    box.hidden = !text;
+  }
+
+  function buildBotEditor() {
+    const body = byId("bot-editor-body");
+    const restoreFocus = captureActionFocus(body);
+    const top = body.scrollTop;
+    const d = botEditor.draft;
+    const act = "bot-edit:";
+    clearNode(body);
+    const pair = el("div", "form-grid-2");
+    pair.appendChild(makeField(t("botEditName"), makeText(act + "name", d.name, 64, "", function (v) { editBot("name", v); })));
+    pair.appendChild(makeField(t("botEditDesc"), makeText(act + "description", d.description, 500, "", function (v) { editBot("description", v); })));
+    body.appendChild(pair);
+
+    const faces = el("fieldset", "team-faces-pick");
+    faces.appendChild(el("legend", "compact-label", t("botEditAvatar")));
+    [null].concat(AVATAR_IDS).forEach(function (id) {
+      const label = el("label", "team-face" + (d.avatar === id ? " is-chosen" : ""));
+      const radio = el("input", "sr-only");
+      radio.type = "radio";
+      radio.name = "bot-edit-avatar";
+      radio.checked = d.avatar === id;
+      radio.setAttribute("data-action", act + "avatar:" + (id || "none"));
+      radio.setAttribute("aria-label", id || t("botEditNoAvatar"));
+      radio.addEventListener("change", function () { editBot("avatar", id, true); });
+      label.appendChild(radio);
+      label.appendChild(makeAvatar(id, id ? botMonogram(id) : botMonogram(d.name || botEditor.slug), id || botEditor.slug, "is-xl"));
+      label.appendChild(el("span", "team-face-name", id || t("botEditNoAvatar")));
+      faces.appendChild(label);
+    });
+    body.appendChild(faces);
+
+    const soul = makeText(act + "soul", d.soul, 100000, "", function (v) { editBot("soul", v); }, 8);
+    soul.readOnly = !botEditor.detail.soul_editable;
+    soul.classList.add("team-soul");
+    body.appendChild(makeField(t("botEditSoul"), soul, t(soul.readOnly ? "botEditSoulLocked" : "botEditSoulHint")));
+
+    const mode = makeSelect(act + "mode", [["auto", t("botEditModeAuto")]], "auto", function (v) { editBot("mode", v); });
+    copyModeOptions(mode, d.mode);
+    body.appendChild(makeField(t("botEditMode"), mode, t("botEditModeLater")));
+
+    const was = botEditor.saved.access_mode;
+    const levels = ["readonly", "worktree-write"].concat(was === "full" ? ["full"] : []);
+    const access = makeSelect(act + "access_mode", levels.map(function (v) {
+      return [v, t("botEditAccess_" + v.replace("-", "_"))];
+    }), d.access_mode, function (v) { editBot("access_mode", v, true); });
+    const raised = was === "readonly" && d.access_mode !== "readonly";
+    body.appendChild(makeField(t("botEditAccess"), access, raised ? t("botEditAccessUp") : (was === "full" ? "" : tf("botEditAccessFull", { slug: botEditor.slug }))));
+    if (d.access_mode === "readonly") {
+      body.appendChild(makeSwitch(act + "mcp", t("botEditMcp"), "", d.allow_mcp_in_readonly, function (on) { editBot("allow_mcp_in_readonly", on); }));
+    }
+    buildAllowList(body, "tools_allow", "botEditTools", "botEditToolAdd", botEditor.detail.tools_known);
+    buildAllowList(body, "skills_allow", "botEditSkills", "botEditSkillAdd", botEditor.detail.skills_known);
+    if (botEditor.saved.skills_dirs) {
+      const box = el("div", "team-field");
+      box.appendChild(el("span", "compact-label", t("botEditFolders")));
+      if (d.skills_dirs) {
+        d.skills_dirs.forEach(function (dir) { box.appendChild(el("span", "mono-cell", dir)); });
+        box.appendChild(makeButton(act + "dirs", "btn-ghost btn-xs team-inline-btn", t("botEditFoldersClear"), function () { editBot("skills_dirs", null, true); }));
+      } else box.appendChild(el("span", "form-hint", t("botEditFoldersCleared")));
+      body.appendChild(box);
+    }
+    body.scrollTop = top;
+    restoreFocus();
+  }
+
+  /* The choices of the composer's model menu, without the ones that belong to an open session. */
+  function copyModeOptions(select, current) {
+    const seen = ["auto"];
+    dom.modeSelect.querySelectorAll("optgroup").forEach(function (group) {
+      if (group.label === t("groupCurrent")) return;
+      select.appendChild(group.cloneNode(true));
+      for (let i = 0; i < group.children.length; i += 1) seen.push(group.children[i].value);
+    });
+    if (seen.indexOf(current) < 0) {
+      const own = el("option", "", current);
+      own.value = current;
+      select.insertBefore(own, select.children[1] || null);
+    }
+    select.value = current;
+  }
+
+  /* `null` follows the default, a list allows only its entries, an empty list allows none. */
+  function buildAllowList(body, key, title, addLabel, known) {
+    const list = botEditor.draft[key];
+    const box = el("div", "team-field");
+    const kind = list === null ? "inherit" : (list.length === 0 && !teamUi.open.has("only:" + key) ? "none" : "only");
+    const select = makeSelect("bot-edit:" + key, [["inherit", t("botEditInherit")], ["only", t("botEditOnly")], ["none", t("botEditNone")]], kind, function (v) {
+      if (v === "only") teamUi.open.add("only:" + key);
+      else teamUi.open.delete("only:" + key);
+      editBot(key, v === "inherit" ? null : (v === "none" ? [] : (botEditor.saved[key] || known || []).slice()), true);
+    });
+    box.appendChild(makeField(t(title), select));
+    if (kind === "only") {
+      box.appendChild(makeChips("bot-edit:" + key + ":word", t(title), list, 64, t(addLabel), function (next) { editBot(key, next, true); }));
+    }
+    body.appendChild(box);
+  }
+
+  function renderEditorBar() {
+    const ask = botEditor.asking && isBotEditorDirty();
+    byId("bot-editor-ask").textContent = ask ? t("botEditAsk") : "";
+    const close = byId("bot-editor-cancel");
+    close.textContent = ask ? t("botEditKeep") : t(isBotEditorDirty() ? "cancel" : "botEditClose");
+    const drop = byId("bot-editor-drop");
+    drop.textContent = t("botEditDrop");
+    drop.hidden = !ask;
+    const save = byId("bot-editor-save");
+    save.textContent = botEditor.saving ? t("teamSaving") : t("teamSave");
+    save.disabled = botEditor.saving || !isBotEditorDirty() || !botEditor.draft.name.trim();
+  }
+
+  /* `force` closes without asking, for example when the session ended. */
+  function closeBotEditor(force) {
+    const dialog = botEditorDialog();
+    if (!dialog.open) return;
+    if (!force && isBotEditorDirty()) {
+      botEditor.asking = true;
+      renderEditorBar();
+      byId("bot-editor-cancel").focus();
+      return;
+    }
+    const trigger = botEditor.trigger;
+    Object.assign(botEditor, { saved: null, draft: null, detail: null, trigger: null, seq: botEditor.seq + 1 });
+    dialog.close();
+    if (!trigger) return;
+    // A rebuild may have replaced the button that opened the editor.
+    const action = trigger.getAttribute("data-action");
+    const again = trigger.isConnected ? trigger : (action ? document.querySelector("[data-action='" + action + "']") : null);
+    if (again) again.focus();
+  }
+
+  async function saveBotEditor() {
+    if (botEditor.saving || !isBotEditorDirty()) return;
+    const slug = botEditor.slug;
+    const patch = {};
+    Object.keys(botEditor.draft).forEach(function (key) {
+      if (stableJson(botEditor.draft[key]) !== stableJson(botEditor.saved[key])) patch[key] = botEditor.draft[key];
+    });
+    if (typeof patch.name === "string") patch.name = patch.name.trim();
+    botEditor.saving = true;
+    showEditorError("");
+    renderEditorBar();
+    const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(slug) + "/config", { method: "POST", body: patch });
+    botEditor.saving = false;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) {
+      showEditorError(extractErrMsg(res.data, res.status));
+      renderEditorBar();
+      return;
+    }
+    if (res.data.bot) {
+      state.bots = state.bots.map(function (b) { return b.slug === slug ? res.data.bot : b; });
+    }
+    state.modeSelectSig = "";
+    syncSelectors();
+    closeBotEditor(true);
+    showToast(t("botEditSaved"), "success");
+    renderAll(false);
+    if (state.activeView === "team") loadTeam(true);
+  }
+
+  function bindBotEditor() {
+    const dialog = botEditorDialog();
+    dialog.addEventListener("cancel", function (e) {
+      e.preventDefault();
+      if (botEditor.asking) { botEditor.asking = false; renderEditorBar(); }
+      else closeBotEditor(false);
+    });
+    dialog.addEventListener("keydown", function (e) {
+      // Page shortcuts must not act behind the dialog.
+      e.stopPropagation();
+      if (e.key !== "Escape" || e.isComposing) return;
+      // Without this, browsers close a dialog on the second Escape and the edits are lost.
+      e.preventDefault();
+      if (botEditor.asking) { botEditor.asking = false; renderEditorBar(); }
+      else closeBotEditor(false);
+    });
+    byId("bot-editor-body").addEventListener("pointerdown", function (e) { botEditor.pressed = e.button === 0 && Boolean(e.target.closest("button")); });
+    // The click comes right after the release, so the parts are rebuilt behind it.
+    ["pointerup", "pointercancel"].forEach(function (name) {
+      document.addEventListener(name, function () { window.setTimeout(function () { botEditor.pressed = false; }, 0); }, true);
+    });
+    byId("bot-editor-form").addEventListener("submit", function (e) { e.preventDefault(); saveBotEditor(); });
+    byId("bot-editor-cancel").addEventListener("click", function () {
+      if (botEditor.asking) { botEditor.asking = false; renderEditorBar(); }
+      else closeBotEditor(false);
+    });
+    byId("bot-editor-drop").addEventListener("click", function () { closeBotEditor(true); });
+  }
+  /* ===== Team: end ===== */
 
   /* SSE */
   function handleSseJson(eventName, rawData) {
@@ -7254,6 +10540,9 @@
     if (eventName === "snapshot") {
       applySnapshot(payload, true);
       if (!Array.isArray(payload.tasks) && !state.hasTasksSnapshot) loadTasksInitial();
+      // The stream replays nothing written while it was down, so refetch what the snapshot leaves out.
+      if (state.activeView === "chat") reloadActiveRoom();
+      if (state.inspectorOpen && state.selectedTaskId !== null) selectTask(state.selectedTaskId);
       return;
     }
     if (eventName === "task_update" || eventName === "needs_confirm") {
@@ -7271,6 +10560,7 @@
         sessions: true,
         chat: true,
         tasks: true,
+        team: true,
         detail: Boolean(payload.task && payload.task.id === state.selectedTaskId)
       });
       return;
@@ -7278,19 +10568,16 @@
     if (eventName === "bot_update") {
       applySnapshot(payload, false);
       state.providersStale = true;
-      if (state.activeView === "jev") loadProviders(false, { force: true });
+      if (state.activeView === "jev" || state.activeView === "chat") loadProviders(false, { force: true });
       return;
     }
     if (eventName === "orch_update") {
       state.lastOrchAt = Date.now();
       applyOrchPayload(payload);
+      syncSelectors();
       syncFormOptions();
-      scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true });
-      if (state.activeView === "chat") {
-        const s = getActiveSession();
-        const rid = (s && s.kind === "room" && s.room_id) || (state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.id);
-        if (rid) loadRoomDetail(rid);
-      }
+      scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true, team: true });
+      if (state.activeView === "chat") reloadActiveRoom();
       return;
     }
     if (eventName === "evolve_update") {
@@ -7420,7 +10707,8 @@
       applySnapshot(res.data, false);
       if (state.authenticated) {
         connectSse();
-        if (state.activeView === "jev") { loadProviders(false); loadHosting(); }
+        loadProviders(false);
+        if (state.activeView === "jev") loadHosting();
         if (state.sessionFilter === "archived") loadArchivedSessions();
       }
     } catch (_err) {
@@ -7487,7 +10775,7 @@
     // Primary Navigation
     const navButtons = [
       dom.navSessions, dom.navChannels, dom.navChat, dom.navTasks,
-      dom.navJev, dom.navSkills, dom.navOntology, dom.navCua
+      dom.navJev, dom.navSkills, dom.navOntology, dom.navCua, dom.navTeam
     ];
     for (let i = 0; i < navButtons.length; i += 1) {
       navButtons[i].addEventListener("click", function () {
@@ -7608,7 +10896,10 @@
       const val = dom.chatSessionSelect.value;
       if (!val) {
         state.selectedSessionId = null;
-        state.activeRoomDetail = null;
+        leaveRoom();
+        closeCustomPinned();
+        syncSelectors();
+        syncCodingWorkspaceDefault();
         renderThread(true);
       } else {
         openSessionInChat(val);
@@ -7628,6 +10919,7 @@
         ? state.evolve.skills.pending_confirm.length
         : 0;
       if (Number(state.counts.needs_confirm || 0) > 0) { state.filter = "needs_confirm"; setActiveView("tasks"); renderTaskList(); }
+      else if (teamQuestions() > 0) setActiveView("team");
       else if (pendingSkills > 0) setActiveView("skills");
       else showToast(t("toastNoPending"), "warn");
     });
@@ -7645,9 +10937,11 @@
         }
       }
       const jobs = [loadTasksInitial(), loadOrch({ force: true }), loadEvolveOverview({ force: true })];
-      if (state.activeView === "jev") jobs.push(loadProviders(false, { force: true }));
+      if (state.activeView === "jev" || state.activeView === "chat") jobs.push(loadProviders(false, { force: true }));
       else state.providersStale = true;
+      if (state.activeView === "chat") jobs.push(reloadActiveRoom());
       await Promise.all(jobs);
+      if (state.inspectorOpen && state.selectedTaskId !== null) selectTask(state.selectedTaskId);
     });
 
     dom.modeSelect.addEventListener("change", function () {
@@ -7655,7 +10949,7 @@
       if (val === CUSTOM_PINNED_VALUE) { openCustomPinned(); return; }
       state.customPinnedOpen = false;
       dom.customPinnedWrap.hidden = true;
-      if (val) updateBotConfig({ mode: val });
+      if (val || getComposerSession()) updateComposerConfig({ mode: val || null });
     });
 
     dom.customPinnedApply.addEventListener("click", applyCustomPinned);
@@ -7667,7 +10961,7 @@
     });
 
     dom.thinkingSelect.addEventListener("change", function () {
-      updateBotConfig({ thinking: dom.thinkingSelect.value ? dom.thinkingSelect.value : null });
+      updateComposerConfig({ thinking: dom.thinkingSelect.value ? dom.thinkingSelect.value : null });
     });
 
     const flushSearchQuery = function (val) {
@@ -7826,6 +11120,30 @@
         }
       }
     });
+    // Cards skipped by isCardHeld stay dirty; render them once the user is done with them.
+    const flushHeldCards = function () {
+      window.setTimeout(function () {
+        if (state.pressedTarget) return;
+        if (state.dirty.sessions || state.dirty.channels || state.dirty.team) scheduleRender({});
+      }, 0);
+    };
+    document.addEventListener("pointerdown", function (e) { state.pressedTarget = e.target; }, true);
+    // Space presses a button from keydown to keyup. Any other key ends a press whose pointerup never came.
+    document.addEventListener("keydown", function (e) { state.pressedTarget = e.key === " " ? e.target : null; }, true);
+    // A context menu or a native select popup swallows pointerup.
+    ["pointerup", "pointercancel", "keyup", "contextmenu", "change"].forEach(function (evtName) {
+      document.addEventListener(evtName, function () {
+        if (!state.pressedTarget) return;
+        state.pressedTarget = null;
+        flushHeldCards();
+      }, true);
+    });
+    // Only an edited field holds a card. Rebuilding a card also takes focus from its buttons, and
+    // reacting to that would render in a loop for as long as another card is held.
+    [dom.sessionsGrid, dom.channelsGrid, dom.viewTeam].forEach(function (grid) {
+      grid.addEventListener("focusout", function (e) { if (isEditableElement(e.target)) flushHeldCards(); });
+    });
+    bindTeam();
     document.addEventListener("compositionstart", function () {
       state.isComposing = true;
     }, true);
@@ -7837,7 +11155,7 @@
         const d = state.dirty;
         if (
           d.sidebar || d.topbar || d.sessions || d.channels || d.chat ||
-          d.tasks || d.detail || d.jev || d.skills || d.ontology || d.cua
+          d.tasks || d.detail || d.jev || d.skills || d.ontology || d.cua || d.team
         ) {
           flushRender();
         }
@@ -7869,7 +11187,7 @@
       }
       if (state.inspectorOpen || state.drawerOpen || state.customPinnedOpen) return;
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || isEditableElement(e.target)) return;
-      const idx = ["1", "2", "3", "4", "5", "6", "7", "8"].indexOf(e.key);
+      const idx = ["1", "2", "3", "4", "5", "6", "7", "8", "9"].indexOf(e.key);
       if (idx >= 0) {
         e.preventDefault();
         setActiveView(VIEWS[idx]);

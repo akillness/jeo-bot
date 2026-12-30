@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
+pub use jeo_bot_agent::worker_router::TEAM_ROUTE_SETS;
+
 /// A bot whose managed account is not chosen uses the login of the machine.
 const SYSTEM_ACCOUNT: &str = "system";
 /// A damaged `bot.json` takes that bot out of the team, not the team out of the chat.
