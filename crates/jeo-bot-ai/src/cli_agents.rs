@@ -756,11 +756,19 @@ fn extract_assistant_content_text(val: &Value) -> Option<String> {
     extract_json_text_field(target)
 }
 
-fn unparsed_exit_zero_err(provider_label: &'static str) -> AiError {
+/// `stderr` often says why, for example that a command was not permitted.
+fn unparsed_exit_zero_err(provider_label: &'static str, stderr: &[u8]) -> AiError {
+    let why = sanitize_output(String::from_utf8_lossy(stderr).trim());
+    let why: String = why.chars().take(600).collect();
+    let why = if why.is_empty() {
+        why
+    } else {
+        format!(": {why}")
+    };
     AiError::BadResponse {
         provider: provider_label,
         message: format!(
-            "{provider_label} exited 0, but output could not be parsed (workspace may have been modified)"
+            "{provider_label} exited 0, but output could not be parsed (workspace may have been modified){why}"
         ),
     }
 }
@@ -820,7 +828,7 @@ fn parse_ndjson_cli_output(
         });
     }
     if is_coding {
-        return Err(unparsed_exit_zero_err(provider_label));
+        return Err(unparsed_exit_zero_err(provider_label, &out.stderr));
     }
     parse_generic_cli_chat_output(provider_label, provider_kind, out, fallback_model, thinking)
 }
@@ -1377,6 +1385,10 @@ impl AgyAdapter {
     }
 }
 
+/// Without a terminal, `agy` refuses every shell command and then ends without any answer.
+const AGY_NO_COMMANDS: &str = "Shell commands cannot run in this session: do not call the \
+                               command tool, not even to run tests.";
+
 impl CliAgentAdapter for AgyAdapter {
     fn kind(&self) -> CliAgentKind {
         CliAgentKind::Agy
@@ -1445,7 +1457,8 @@ impl CliAgentAdapter for AgyAdapter {
             args.push("--effort".to_string());
             args.push(eff.to_string());
         }
-        let prompt = compose_cli_prompt(&req.system_prompt, &build_claude_cli_stdin_prompt(req));
+        let system = format!("{}\n\n{AGY_NO_COMMANDS}", req.system_prompt.trim());
+        let prompt = compose_cli_prompt(&system, &build_claude_cli_stdin_prompt(req));
         args.push(format!("-p={prompt}"));
         Some(args)
     }
@@ -1518,6 +1531,7 @@ impl CliAgentAdapter for AgyAdapter {
             "json".to_string(),
             "--mode".to_string(),
             "accept-edits".to_string(),
+            "--disable-slash-commands".to_string(),
             "--add-dir".to_string(),
             workspace.to_string_lossy().to_string(),
         ];
@@ -1542,7 +1556,12 @@ impl CliAgentAdapter for AgyAdapter {
                 message: msg,
                 retryable: false,
             })?;
-        let full_prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
+        let system = format!(
+            "{}\n\n{AGY_NO_COMMANDS} Change files with the file tools, and end with a message \
+             that says what you changed and which commands the owner can run to check it.",
+            req.system_prompt.trim()
+        );
+        let full_prompt = compose_cli_prompt(&system, &req.user_prompt);
         let (args, _) = self.build_coding_argv(
             model.as_deref(),
             &req.workspace,
@@ -2202,7 +2221,7 @@ impl CliAgentAdapter for CodexAdapter {
         }
         let text = extract_codex_output_text(&stdout_s, file_text.as_deref())
             .map(|t| sanitize_output(&t))
-            .ok_or_else(|| unparsed_exit_zero_err("codex-cli"))?;
+            .ok_or_else(|| unparsed_exit_zero_err("codex-cli", &out.stderr))?;
         Ok(CliCodingOutput {
             model: model.unwrap_or_else(|| "codex-default".to_string()),
             output: text,
@@ -3422,7 +3441,7 @@ fn parse_generic_cli_output_inner(
             .map(|t| sanitize_output(&t))
             .ok_or_else(|| {
                 if is_coding {
-                    unparsed_exit_zero_err(provider_label)
+                    unparsed_exit_zero_err(provider_label, &out.stderr)
                 } else {
                     AiError::BadResponse {
                         provider: provider_label,
@@ -3474,7 +3493,7 @@ fn parse_generic_cli_output_inner(
     }
 
     if out.status.success() && is_coding && jeo_error.is_none() {
-        return Err(unparsed_exit_zero_err(provider_label));
+        return Err(unparsed_exit_zero_err(provider_label, &out.stderr));
     }
 
     let err_raw = if let Some(error) = jeo_error {
@@ -4568,7 +4587,9 @@ exit 1"#,
         assert_eq!(rp2, vec!["anthropic"]);
 
         // Exit-0 unparsed coding output returns distinct warning.
-        let err = unparsed_exit_zero_err("opencode-cli");
+        let err =
+            unparsed_exit_zero_err("opencode-cli", b"the \"command\" permission is missing\n");
+        assert!(err.to_string().ends_with("permission is missing"), "{err}");
         assert!(
             err.to_string().contains("exited 0")
                 && err.to_string().contains("workspace may have been modified")

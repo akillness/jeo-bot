@@ -7998,6 +7998,7 @@
       teamCancelSure: "Cancel it for good",
       teamCancelKeep: "Keep going",
       teamCancelReason: "cancelled by the owner",
+      teamAskReported: "Reported: {text}",
       teamAskOutcome: "It is unclear whether this worked, and files may have changed. Please look before you decide.",
       teamAskNoBot: "This part changes files, and no bot may do that right now.",
       teamAnswerDone: "It worked",
@@ -8374,6 +8375,7 @@
       teamCancelSure: "정말 취소",
       teamCancelKeep: "계속 진행",
       teamCancelReason: "사용자가 취소함",
+      teamAskReported: "전달받은 내용: {text}",
       teamAskOutcome: "제대로 끝났는지 알 수 없고 파일이 바뀌었을 수 있습니다. 확인한 뒤 골라 주세요.",
       teamAskNoBot: "파일을 바꾸는 일인데, 지금 맡을 수 있는 봇이 없습니다.",
       teamAnswerDone: "잘 끝났음",
@@ -10525,6 +10527,8 @@
     const box = el("div", "team-ask");
     const unknown = item.ask_owner === "outcome_unknown";
     box.appendChild(el("p", "", t(unknown ? "teamAskOutcome" : "teamAskNoBot")));
+    const task = unknown && item.task_id ? state.tasksById.get(item.task_id) : null;
+    if (task && task.error_text) box.appendChild(el("p", "team-why", tf("teamAskReported", { text: safeStr(task.error_text) })));
     const row = el("div", "confirm-choices");
     const key = run.id + ":" + item.ordinal;
     const answer = function (action, label, className) {

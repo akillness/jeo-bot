@@ -302,6 +302,10 @@ fn print_open(orch: &BotOrchestrator, run: &DelegationRun) {
         };
         println!("\nPart {}: {}", item.ordinal, short(&item.title, 80));
         println!("  {text}");
+        let task = item.task_id.and_then(|id| orch.show_task(id, 0).ok());
+        if let Some(error) = task.and_then(|(task, _)| task.error_text) {
+            println!("  Reported: {}", short(&error, 400));
+        }
         for (action, label) in answers {
             println!(
                 "  jbs team resolve {id} {} {action:<5}   {label}",
