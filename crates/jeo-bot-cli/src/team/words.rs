@@ -4,9 +4,9 @@
 use crate::tui::render::sanitize_terminal_text;
 use jeo_bot_bots::{BotOrchestrator, NOT_ROUTED, NO_AI};
 use jeo_bot_types::{
-    Acceptance, DelegationItem, DelegationRun, DelegationState, GateDecision, JevRouteEvidence,
-    JevRuntimeMode, RouteReason, TeamJevStatus, TeamRouteReport, TeamWorkerOverview, WorkerScore,
-    WorkerState, HOST_TARGET,
+    Acceptance, DelegationRun, DelegationState, GateDecision, JevRouteEvidence, JevRuntimeMode,
+    RouteReason, TeamJevStatus, TeamRouteReport, TeamWorkerOverview, WorkerScore, WorkerState,
+    HOST_TARGET,
 };
 use ratatui::text::Span;
 use std::collections::BTreeMap;
@@ -368,10 +368,10 @@ pub(super) fn member_status(seen: &TeamWorkerOverview) -> String {
     }
 }
 
-pub(super) fn run_state(run: &DelegationRun) -> &'static str {
-    let asks = |i: &DelegationItem| i.state == "needs_confirm" || i.state == "needs_owner";
+/// `waiting`: the open runs that only the owner can move, see `waiting_runs`.
+pub(super) fn run_state(run: &DelegationRun, waiting: &[String]) -> &'static str {
     match run.state {
-        DelegationState::Running if run.items.iter().any(asks) => "waiting for you",
+        state if !state.is_terminal() && waiting.contains(&run.id) => "waiting for you",
         DelegationState::Planning => "planning",
         DelegationState::AwaitingApproval => "waiting for you",
         DelegationState::Running => "working",

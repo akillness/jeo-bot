@@ -176,6 +176,13 @@ pub(crate) fn open_runs(orch: &BotOrchestrator) -> Result<Vec<DelegationRun>, St
     Ok(open)
 }
 
+/// The ids of the open runs that only the owner can move.
+fn waiting_runs(orch: &BotOrchestrator) -> Result<Vec<String>, String> {
+    let db = orch.home.open_db().map_err(|e| e.to_string())?;
+    let waiting = db.list_delegations_waiting_for_owner();
+    waiting.map_err(|e| e.to_string())
+}
+
 fn status(orch: &BotOrchestrator, args: &[String]) -> CliResult {
     validate_flags(args, &["--json"], &[])?;
     let cfg = orch.team_config().map_err(text)?;
@@ -260,7 +267,7 @@ fn status(orch: &BotOrchestrator, args: &[String]) -> CliResult {
     }
     if !open.is_empty() {
         println!("\nOpen runs:");
-        runs::print_runs(&open, &names);
+        runs::print_runs(&open, &waiting_runs(orch)?, &names);
     }
     Ok(())
 }

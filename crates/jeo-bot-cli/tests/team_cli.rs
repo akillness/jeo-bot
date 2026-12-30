@@ -4,9 +4,12 @@
 mod common;
 
 use common::Jbs;
-use jeo_bot_store::{BotHome, NewDelegationInput, NewDelegationItem, StateDb};
+use jeo_bot_store::{
+    BotHome, DelegatedTaskLink, NewDelegationInput, NewDelegationItem, NewTaskInput, StateDb,
+};
 use jeo_bot_types::{
-    DelegationOrigin, DelegationRun, DelegationState, OwnerQuestion, RouteReason, WorkerScore,
+    AgentRole, AttemptOutcome, DelegationOrigin, DelegationRun, DelegationState, OwnerQuestion,
+    RouteReason, TaskExecutionOptions, ThinkingLevel, WorkerScore, MAX_OUTLIER_REST_SECS,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -225,6 +228,63 @@ fn a_request_can_be_tried_without_running_it() {
     assert!(status.contains("jbs edit jeo --resume"), "{status}");
 }
 
+/// A task that the engine would create for a run.
+fn team_task(bot: &str, title: &str) -> NewTaskInput {
+    NewTaskInput {
+        bot_slug: bot.into(),
+        title: title.into(),
+        prompt: title.into(),
+        mode: "auto".into(),
+        requested_thinking: ThinkingLevel::Auto,
+        parent_task_id: None,
+        execution_options: TaskExecutionOptions {
+            role: Some(AgentRole::Chat),
+            ..TaskExecutionOptions::default()
+        },
+    }
+}
+
+#[test]
+fn a_try_says_that_the_fitting_bot_is_resting() {
+    let jbs = Jbs::with_team("resting");
+    jbs.sign_in_codex();
+    jbs.ok(&["team", "jev", "off"]);
+    let home = BotHome::new(jbs.base.join("home"));
+    let mut cfg = home.load_team_config().unwrap().unwrap();
+    cfg.outlier.rest_secs = MAX_OUTLIER_REST_SECS;
+    home.save_team_config(&cfg, None).unwrap();
+    let request = ["team", "route", "research cheap cars"];
+    let ready = jbs.ok(&request);
+    assert!(ready.starts_with("Nubi (@nubi) takes it."), "{ready}");
+
+    // Two bad results in a row.
+    let run = seeded_run(&jbs, false);
+    let db = jbs.db();
+    let item = run.items[1].id;
+    db.set_item_route(item, "nubi", &matched("nubi", "'research'"))
+        .unwrap();
+    for attempt in 1..=2 {
+        let link = DelegatedTaskLink::Item {
+            item_id: item,
+            lane: "auto",
+        };
+        let task = db
+            .create_delegated_task(&run.id, link, team_task("nubi", "Look"), None, None)
+            .unwrap();
+        db.cancel_task(task.id, None).unwrap();
+        db.finish_attempt(item, attempt, AttemptOutcome::BadResult, None, None)
+            .unwrap();
+    }
+    let resting = jbs.ok(&request);
+    assert!(
+        resting.starts_with(
+            "Jeo (@jeo) answers this itself.\n@nubi fits best, but it cannot take work now \
+             (resting after bad results), so the host @jeo does it."
+        ),
+        "{resting}"
+    );
+}
+
 #[test]
 fn labelled_sets_are_measured_against_the_team() {
     let jbs = Jbs::with_team("eval");
@@ -280,6 +340,52 @@ fn a_run_is_followed_to_its_end() {
     let json: Value = serde_json::from_slice(&out.stdout).unwrap();
     let failed = json["run"]["state"] == "failed";
     assert_eq!(out.status.success(), !failed, "a failed run is an error");
+}
+
+/// The planner answers with a sentence instead of a plan, so one bot gets everything.
+#[test]
+fn a_finished_run_says_what_jeobts_noted_about_it() {
+    let jbs = Jbs::with_team("note");
+    jbs.set_up_for("codex-cli");
+    jbs.sign_in_codex();
+    jbs.ok(&["team", "jev", "off"]);
+    let request = "Compare the two offers, then write a reply to the customer";
+    let out = jbs.output(&["team", "run", request]);
+    let (said, noted) = (
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    );
+    assert!(out.status.success(), "{said} {noted}");
+    let note = "Note: @jeo could not plan this request, so one bot got all of it.";
+    assert!(said.contains("High at noon."), "{said}");
+    assert!(!said.contains("could not plan"), "{said}");
+    assert!(noted.contains(note), "{noted}");
+
+    let id = jbs.db().list_delegations(1).unwrap().remove(0).id;
+    let shown = jbs.ok(&["team", "show", &id]);
+    assert!(
+        shown.contains(note) && !shown.contains("Problem:"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_run_that_asks_in_the_planning_step_waits_for_the_owner() {
+    let jbs = Jbs::with_team("plan-asks");
+    let text = jbs.ok(&["team", "run", "Tidy up", "--dry-run", "--no-wait"]);
+    assert!(text.contains("is open (planning)"), "{text}");
+    let db = jbs.db();
+    let run = db.list_delegations(1).unwrap().remove(0);
+    let options = ["Proceed", "Cancel"].map(String::from);
+    let confirm = Some(("Is `rm -rf` fine?", &options[..]));
+    let plan = team_task("jeo", "Plan");
+    db.create_delegated_task(&run.id, DelegatedTaskLink::Plan, plan, confirm, None)
+        .unwrap();
+    let head = format!("{}  waiting for you", run.id);
+    for args in [&["team"][..], &["team", "runs"], &["team", "show", &run.id]] {
+        let seen = jbs.ok(args);
+        assert!(seen.contains(&head), "{args:?}: {seen}");
+    }
 }
 
 #[test]
