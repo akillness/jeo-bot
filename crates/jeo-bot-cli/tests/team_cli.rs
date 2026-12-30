@@ -389,6 +389,44 @@ fn a_run_that_asks_in_the_planning_step_waits_for_the_owner() {
 }
 
 #[test]
+fn removing_the_host_says_what_goes_with_it() {
+    let jbs = Jbs::with_team("rm-host");
+    let runs = |jbs: &Jbs| jbs.json(&["team", "runs", "--json"])["runs"].clone();
+    for _ in 0..2 {
+        seeded_run(&jbs, false);
+    }
+    // Nobody is there to ask.
+    for args in [&["rm", "jeo"][..], &["bot", "rm", "jeo", "--json"]] {
+        let refused = jbs.fails(args);
+        for part in [
+            "the team will be turned off",
+            "2 team runs and their answers will be deleted",
+            "--yes",
+        ] {
+            assert!(refused.contains(part), "{part}: {refused}");
+        }
+    }
+    assert_eq!(runs(&jbs).as_array().unwrap().len(), 2);
+
+    // A worker leaves its results behind, so nothing has to be asked.
+    assert_eq!(jbs.ok(&["rm", "tok"]), "Removed bot 'tok'\n");
+    let gone = jbs.ok(&["rm", "jeo", "--yes"]);
+    assert!(gone.contains("2 team runs and their answers"), "{gone}");
+    assert!(gone.contains("The team is off"), "{gone}");
+    assert_eq!(runs(&jbs), json!([]));
+    assert!(jbs.ok(&["rm", "--help"]).contains("--yes"));
+
+    // Without runs there is nothing to agree to.
+    jbs.ok(&["team", "host", "memo"]);
+    jbs.ok(&["team", "enable"]);
+    let gone = jbs.ok(&["rm", "memo"]);
+    assert!(
+        gone.starts_with("Removed bot 'memo'\nThe team is off"),
+        "{gone}"
+    );
+}
+
+#[test]
 fn a_plan_waits_for_the_owner_and_goes_on_after_the_ok() {
     let jbs = Jbs::with_team("approve");
     let mut cfg = BotHome::new(jbs.base.join("home"))

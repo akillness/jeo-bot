@@ -79,7 +79,7 @@ From then on you can simply write to Jeo, in the browser, with `jbs tui --bot je
 | Memo | 메모 | Note keeper | Summaries and meeting notes |
 | Pixel | 픽셀 | Designer | Screens and the words on them |
 
-- They are normal bots. You can change, pause or remove them, and add your own to the team.
+- They are normal bots. You can change, pause or remove them, and add your own to the team. If you remove the bot that leads the team, its team runs and their answers are deleted too. `jbs rm` asks before it does that.
 - They are read-only at first. If you allow a bot to change files, every such part still waits for your OK.
 - Word rules and your own rules decide who gets a part. If you run [JEV](./docs/SELF_EVOLVING.md), an optional local helper, it is asked first and helps to choose. Without it, the rules decide alone.
 
@@ -570,7 +570,7 @@ Every command works with `jbs`, `jeobts`, or the short alias `jb`. `jbs <command
 | `jbs chat [--bot <slug>] [--dry-run]` | Chat line by line, with commands (`/model /thinking /profile /tasks /team /status /confirm /cancel /followup /new /bot /help /quit`) |
 | `jbs router init\|show\|add\|remove\|test\|status\|reset-health` | Manage Smart Router routes & circuit-breaker health |
 | `jbs serve [--host 127.0.0.1] [--port 7878] [--ui] [--public-origin https://<host>]` | Loopback HTTP/JSON-RPC daemon, OpenAI/Anthropic proxy, signed channel ingress, and optional embedded UI |
-| `jbs create\|list\|show\|edit\|rm` | Create and change bots, including `--avatar` and `--soul-file` (readonly by default) |
+| `jbs create\|list\|show\|edit\|rm` | Create, change and remove bots, including `--avatar` and `--soul-file` (readonly by default). `rm` asks first if team runs would be deleted, and `--yes` skips the question |
 | `jbs room create\|list\|post\|history\|stop` | Atomic WAL `@mention` handoff rooms with `NO_REPLY` and sequence-fenced stop |
 | `jbs memory add\|list\|search\|stats\|compact\|forget` | 3-tier Core / FTS5 Recall / Archival memory with 14-day tombstones |
 | `jbs channel add\|list\|show\|remove\|test\|send\|listen` | Discord & Slack webhooks, Bot/Web API, and local polling bridge |

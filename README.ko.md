@@ -79,7 +79,7 @@ jbs team run "새 메모 앱으로 옮기는 일을 도와주세요:
 | 메모 | Memo | 기록과 요약 | 요약과 회의록 |
 | 픽셀 | Pixel | 디자인과 화면 문구 | 화면 구성과 화면 속 문구 |
 
-- 모두 보통 봇입니다. 바꾸거나 일시정지하거나 삭제할 수 있고, 직접 만든 봇을 팀에 추가할 수도 있습니다.
+- 모두 보통 봇입니다. 바꾸거나 일시정지하거나 삭제할 수 있고, 직접 만든 봇을 팀에 추가할 수도 있습니다. 팀을 이끄는 봇을 삭제하면 그 봇이 이끈 팀 실행과 답변도 함께 삭제됩니다. 그럴 때는 `jbs rm`이 먼저 물어봅니다.
 - 처음에는 읽기 전용입니다. 파일 변경을 허용한 봇도 그런 일을 맡을 때마다 사용자의 승인을 기다립니다.
 - 누가 어떤 일을 맡을지는 단어 규칙과 사용자가 정한 규칙으로 결정합니다. 선택 사항인 로컬 도우미 [JEV](./docs/SELF_EVOLVING.ko.md)를 실행 중이면 먼저 물어보고 봇을 고를 때 참고합니다. JEV가 없으면 규칙만으로 결정합니다.
 
@@ -570,7 +570,7 @@ jbs evolve jev shadow-report
 | `jbs chat [--bot <slug>] [--dry-run]` | 한 줄씩 주고받는 대화와 명령 (`/model /thinking /profile /tasks /team /status /confirm /cancel /followup /new /bot /help /quit`) |
 | `jbs router init\|show\|add\|remove\|test\|status\|reset-health` | 스마트 라우터 라우트 및 서킷 브레이커 상태 관리 |
 | `jbs serve [--host 127.0.0.1] [--port 7878] [--ui] [--public-origin https://<host>]` | 루프백 HTTP/JSON-RPC 데몬, OpenAI/Anthropic 프록시, 서명 채널 인그레스 및 선택적 내장 UI |
-| `jbs create\|list\|show\|edit\|rm` | 봇 생성 및 변경(`--avatar`, `--soul-file` 포함, 기본값은 읽기 전용) |
+| `jbs create\|list\|show\|edit\|rm` | 봇 생성, 변경, 삭제(`--avatar`, `--soul-file` 포함, 기본값은 읽기 전용). 팀 실행이 함께 삭제될 때는 `rm`이 먼저 물어보고, `--yes`를 붙이면 묻지 않음 |
 | `jbs room create\|list\|post\|history\|stop` | 원자적 WAL `@mention` 핸드오프, `NO_REPLY`, 시퀀스 펜스 중단 |
 | `jbs memory add\|list\|search\|stats\|compact\|forget` | 3계층 Core / FTS5 Recall / Archival 메모리 및 14일 삭제 가드 |
 | `jbs channel add\|list\|show\|remove\|test\|send\|listen` | Discord & Slack 웹훅, Bot/Web API 및 로컬 폴링 브리지 |
