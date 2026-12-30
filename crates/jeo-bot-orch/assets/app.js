@@ -1987,13 +1987,12 @@
     const src = typeof botOrSlug === "string"
       ? botOrSlug
       : safeStr((botOrSlug && (botOrSlug.name || botOrSlug.slug)) || "");
-    const clean = src.trim();
-    if (!clean) return "JB";
-    const parts = clean.split(/[\s_-]+/).filter(Boolean);
-    if (parts.length >= 2) {
-      return (parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase();
-    }
-    return clean.slice(0, 2).toUpperCase();
+    // Whole characters: half of an emoji is not one.
+    const chars = Array.from(src.normalize("NFC").trim());
+    const words = chars.map(function (c) { return /[\p{L}\p{N}]/u.test(c) ? c : (/[\s_-]/.test(c) ? " " : ""); }).join("").split(" ").filter(Boolean);
+    if (words.length === 0) return chars[0] || "JB";
+    const first = Array.from(words[0]);
+    return (first[0] + (words.length >= 2 ? Array.from(words[1])[0] : (first[1] || ""))).toUpperCase();
   }
 
   function kindLabel(kind) {

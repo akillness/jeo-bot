@@ -1053,6 +1053,17 @@ test("a page under an address that is no longer the saved one says so", () => {
   }
 });
 
+test("the initials of a bot are whole characters", () => {
+  const { page } = pageParts(["safeStr", "botMonogram"], {});
+  for (const [name, initials] of [
+    ["코더 🛠", "코더"], ["🤖 Helper", "HE"], ["🤖 my helper", "MH"], ["👩‍💻", "👩"], ["코더".normalize("NFD"), "코더"],
+    ["Jeo", "JE"], ["my-bot_2", "MB"], ["x", "X"], ["", "JB"], ["C++ tutor", "CT"]
+  ]) {
+    assert.equal(page.botMonogram(name), initials, name);
+    assert.ok(page.botMonogram({ name }).isWellFormed());
+  }
+});
+
 test("the name of the bot in the top bar is never shown empty", () => {
   const flags = (node) => Object.assign(node, { classList: { toggle: (name, on) => node.setAttribute(name, on), add() {}, remove() {} } });
   const nodes = {};
