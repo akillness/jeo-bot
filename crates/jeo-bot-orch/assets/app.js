@@ -1380,7 +1380,7 @@
     replyParentId: null,
     parentCleared: false,
     parentClearedAfterId: 0,
-    lastWasNarrowMobile: window.innerWidth <= 768,
+    lastMaxChatCards: maxChatCards(),
     pendingConfirm: new Set(),
     pendingCancel: new Set(),
     notifiedConfirmIds: new Set(),
@@ -5616,6 +5616,11 @@
     }
   }
 
+  /* The answers of every card shown above the conversation must fit there. */
+  function maxChatCards() {
+    return window.innerWidth <= 768 || window.innerHeight < 1000 ? 1 : 2;
+  }
+
   function renderThread(forceScrollBottom) {
     renderChatSessionBar();
     const sess = getActiveSession();
@@ -5659,8 +5664,7 @@
         inner = el("div", "inline-confirm-inner");
         dom.chatConfirmBanner.appendChild(inner);
       }
-      // The answers of every card shown here must fit above the conversation.
-      const maxCards = window.innerWidth <= 768 || window.innerHeight < 1000 ? 1 : 2;
+      const maxCards = maxChatCards();
       syncConfirmCards(inner, bannerTasks.slice(0, maxCards), true);
       if (bannerTasks.length > maxCards) {
         const moreBar = el("div", "inline-confirm-more-bar");
@@ -11988,9 +11992,8 @@
         resizeRafId = null;
         if (window.innerWidth >= 1024 && state.drawerOpen) closeDrawer();
         else syncModalInert();
-        const isNarrow = window.innerWidth <= 768;
-        if (isNarrow !== state.lastWasNarrowMobile) {
-          state.lastWasNarrowMobile = isNarrow;
+        if (maxChatCards() !== state.lastMaxChatCards) {
+          state.lastMaxChatCards = maxChatCards();
           if (state.activeView === "chat") renderThread(false);
           else state.dirty.chat = true;
         }

@@ -980,6 +980,18 @@ test("above the chat only the text of a waiting card scrolls, never its answers"
     assert.doesNotMatch(cssRule(".inline-confirm-banner", indent), /max-height/);
     assert.match(cssRule(".thread-scroll", indent), /flex: 1 1 0;/);
   }
+  // The options of the message box open by themselves for a coding task. That box scrolls first.
+  assert.match(cssRule(".inline-confirm-banner:not([hidden]) ~ .composer-dock"), /flex: 0 10 auto;[\s\S]*overflow-y: auto/);
+});
+
+test("only as many waiting cards stand above the chat as fit there, also after the window changed", () => {
+  const window = {};
+  const { page } = pageParts(["maxChatCards"], { window });
+  for (const [innerWidth, innerHeight, cards] of [[1280, 1080, 2], [1280, 860, 1], [768, 1100, 1], [390, 844, 1]]) {
+    Object.assign(window, { innerWidth, innerHeight });
+    assert.equal(page.maxChatCards(), cards, `${innerWidth}x${innerHeight}`);
+  }
+  assert.match(asset("app.js"), /if \(maxChatCards\(\) !== state\.lastMaxChatCards\) \{\n\s+state\.lastMaxChatCards = maxChatCards\(\);\n\s+if \(state\.activeView === "chat"\) renderThread\(false\);/);
 });
 
 test("a message from a channel does not stand under the name of the owner", () => {
