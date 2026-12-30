@@ -340,10 +340,57 @@ pub fn normalize_stored_canonical_path(stored: &str) -> PathBuf {
     out
 }
 
-/// M-1 + L-1: Single shared non-symlink workspace validator used by every entry point.
+/// L-2: Walks every non-root `Component::Normal` prefix of `path`, rejecting any symlink via
+/// `fs::symlink_metadata` and returning each prefix's `(dev, ino)` identity (zero `unsafe`).
+#[cfg(unix)]
+fn collect_non_symlink_prefix_inodes(
+    path: &Path,
+    raw_display: &str,
+) -> Result<Vec<(u64, u64)>, SandboxError> {
+    use std::os::unix::fs::MetadataExt;
+    let mut cur = PathBuf::new();
+    let mut out = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if cur.parent().is_some() {
+                    cur.pop();
+                }
+            }
+            std::path::Component::Normal(s) => {
+                cur.push(s);
+                let meta = fs::symlink_metadata(&cur).map_err(|e| SandboxError::InvalidPath {
+                    path: raw_display.to_string(),
+                    reason: format!(
+                        "failed to inspect workspace path component '{}': {e}",
+                        cur.display()
+                    ),
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(SandboxError::InvalidPath {
+                        path: raw_display.to_string(),
+                        reason: format!(
+                            "workspace path component '{}' must not be a symlink",
+                            cur.display()
+                        ),
+                    });
+                }
+                out.push((meta.dev(), meta.ino()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// M-1 + L-1 + L-2: Single shared non-symlink workspace validator used by every entry point.
 /// Walks raw components BEFORE collapsing `..` (catching `<ws>/link/..`), checks logical `$PWD`
-/// for relative paths (including `.`), handles trailing `/` and `/.`, and verifies that
-/// `fs::canonicalize(&cleaned)` equals the lexically normalized path (closing lstat->canonicalize TOCTOU).
+/// for relative paths (including `.`), handles trailing `/` and `/.`, and verifies on Unix that
+/// every non-symlink component prefix matches `(dev, ino)` after `fs::canonicalize` — accepting
+/// APFS case-only and NFD/NFC Korean spelling differences while returning canonical on-disk
+/// spelling and failing closed on any symlink or TOCTOU swap.
 pub fn validate_non_symlink_workspace_dir(path: &Path) -> Result<PathBuf, SandboxError> {
     let raw = path.to_string_lossy();
     if raw.is_empty() || raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
@@ -365,24 +412,56 @@ pub fn validate_non_symlink_workspace_dir(path: &Path) -> Result<PathBuf, Sandbo
     };
     let cleaned = walk_and_reject_user_symlinks_before_collapse(&joined, &raw)?;
     let expected = normalize_stored_canonical_path(&cleaned.to_string_lossy());
-    match fs::symlink_metadata(&cleaned) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
+    match fs::symlink_metadata(&expected) {
+        Ok(pre_meta) => {
+            if pre_meta.file_type().is_symlink() {
                 return Err(SandboxError::InvalidPath {
                     path: raw.to_string(),
                     reason: "workspace path must not be a symlink".to_string(),
                 });
             }
-            if !meta.is_dir() {
+            if !pre_meta.is_dir() {
                 return Err(SandboxError::InvalidPath {
                     path: raw.to_string(),
                     reason: "workspace path must be a directory".to_string(),
                 });
             }
-            let canon = fs::canonicalize(&cleaned).map_err(|e| SandboxError::InvalidPath {
+            #[cfg(unix)]
+            let expected_inodes = collect_non_symlink_prefix_inodes(&expected, &raw)?;
+            let canon = fs::canonicalize(&expected).map_err(|e| SandboxError::InvalidPath {
                 path: raw.to_string(),
                 reason: format!("failed to canonicalize workspace path: {e}"),
             })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let post_meta =
+                    fs::symlink_metadata(&canon).map_err(|e| SandboxError::InvalidPath {
+                        path: raw.to_string(),
+                        reason: format!("failed to stat canonical workspace path: {e}"),
+                    })?;
+                if post_meta.file_type().is_symlink() || !post_meta.is_dir() {
+                    return Err(SandboxError::InvalidPath {
+                        path: raw.to_string(),
+                        reason: "canonical workspace path must be a non-symlink directory"
+                            .to_string(),
+                    });
+                }
+                let canon_inodes = collect_non_symlink_prefix_inodes(&canon, &raw)?;
+                if (pre_meta.dev(), pre_meta.ino()) != (post_meta.dev(), post_meta.ino())
+                    || canon_inodes != expected_inodes
+                {
+                    return Err(SandboxError::InvalidPath {
+                        path: raw.to_string(),
+                        reason: format!(
+                            "workspace path changed or traversed a symlink during validation ('{}' != '{}')",
+                            canon.display(),
+                            expected.display()
+                        ),
+                    });
+                }
+            }
+            #[cfg(not(unix))]
             if canon != expected {
                 return Err(SandboxError::InvalidPath {
                     path: raw.to_string(),
@@ -397,7 +476,7 @@ pub fn validate_non_symlink_workspace_dir(path: &Path) -> Result<PathBuf, Sandbo
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut missing = Vec::new();
-            let mut anc = cleaned.clone();
+            let mut anc = expected.clone();
             while fs::symlink_metadata(&anc).is_err() {
                 let Some(name) = anc.file_name().map(|n| n.to_os_string()) else {
                     break;
@@ -407,6 +486,8 @@ pub fn validate_non_symlink_workspace_dir(path: &Path) -> Result<PathBuf, Sandbo
                     return Ok(expected);
                 }
             }
+            #[cfg(unix)]
+            let anc_expected_inodes = collect_non_symlink_prefix_inodes(&anc, &raw)?;
             let anc_canon = fs::canonicalize(&anc).map_err(|err| SandboxError::InvalidPath {
                 path: raw.to_string(),
                 reason: format!(
@@ -414,16 +495,33 @@ pub fn validate_non_symlink_workspace_dir(path: &Path) -> Result<PathBuf, Sandbo
                     anc.display()
                 ),
             })?;
-            let anc_expected = normalize_stored_canonical_path(&anc.to_string_lossy());
-            if anc_canon != anc_expected {
-                return Err(SandboxError::InvalidPath {
-                    path: raw.to_string(),
-                    reason: format!(
-                        "workspace ancestor changed or traversed a symlink during validation ('{}' != '{}')",
-                        anc_canon.display(),
-                        anc_expected.display()
-                    ),
-                });
+            #[cfg(unix)]
+            {
+                let anc_canon_inodes = collect_non_symlink_prefix_inodes(&anc_canon, &raw)?;
+                if anc_canon_inodes != anc_expected_inodes {
+                    return Err(SandboxError::InvalidPath {
+                        path: raw.to_string(),
+                        reason: format!(
+                            "workspace ancestor changed or traversed a symlink during validation ('{}' != '{}')",
+                            anc_canon.display(),
+                            anc.display()
+                        ),
+                    });
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let anc_expected = normalize_stored_canonical_path(&anc.to_string_lossy());
+                if anc_canon != anc_expected {
+                    return Err(SandboxError::InvalidPath {
+                        path: raw.to_string(),
+                        reason: format!(
+                            "workspace ancestor changed or traversed a symlink during validation ('{}' != '{}')",
+                            anc_canon.display(),
+                            anc_expected.display()
+                        ),
+                    });
+                }
             }
             let mut base = anc_canon;
             for seg in missing.into_iter().rev() {
@@ -438,9 +536,11 @@ pub fn validate_non_symlink_workspace_dir(path: &Path) -> Result<PathBuf, Sandbo
     }
 }
 
-/// M-1 + L-4: Verifies a stored canonical workspace path against the live filesystem WITHOUT
+/// M-1 + L-4 + L-2: Verifies a stored canonical workspace path against the live filesystem WITHOUT
 /// re-canonicalizing the stored reference, failing closed with an actionable CLI repair hint
-/// on empty/relative/`~`/symlinked/drifted legacy configs (never printing `"!= ''"`).
+/// on empty/relative/`~`/symlinked/drifted legacy configs (never printing `"!= ''"`). On Unix,
+/// case-only and NFD/NFC spelling differences on the exact same non-symlink `(dev, ino)` chain
+/// are accepted.
 pub fn verify_stored_canonical_workspace_with_hint(
     stored: &str,
     label: &str,
@@ -476,14 +576,26 @@ pub fn verify_stored_canonical_workspace_with_hint(
     })?;
     let expected = normalize_stored_canonical_path(trimmed);
     if actual != expected {
-        return Err(SandboxError::InvalidPath {
-            path: stored.to_string(),
-            reason: format!(
-                "{label} canonical path drifted ('{}' != '{}'){hint_suffix}",
-                actual.display(),
-                expected.display()
+        #[cfg(unix)]
+        let same_inode_chain = matches!(
+            (
+                collect_non_symlink_prefix_inodes(&actual, trimmed),
+                collect_non_symlink_prefix_inodes(&expected, trimmed),
             ),
-        });
+            (Ok(a), Ok(b)) if !a.is_empty() && a == b
+        );
+        #[cfg(not(unix))]
+        let same_inode_chain = false;
+        if !same_inode_chain {
+            return Err(SandboxError::InvalidPath {
+                path: stored.to_string(),
+                reason: format!(
+                    "{label} canonical path drifted ('{}' != '{}'){hint_suffix}",
+                    actual.display(),
+                    expected.display()
+                ),
+            });
+        }
     }
     Ok(actual)
 }
@@ -904,6 +1016,128 @@ fn collect_existing_chrome_temp_entries(darwin_t: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn is_safe_secret_deny_dir(
+    dir: &Path,
+    user_home: Option<&Path>,
+    workspace: &Path,
+    temp_dir: &Path,
+) -> bool {
+    if matches!(
+        dir.to_str(),
+        Some("/")
+            | Some("/private")
+            | Some("/private/tmp")
+            | Some("/private/var")
+            | Some("/tmp")
+            | Some("/var")
+            | Some("/Users")
+    ) {
+        return false;
+    }
+    if user_home.is_some_and(|uh| dir == uh) {
+        return false;
+    }
+    if workspace.starts_with(dir) || temp_dir.starts_with(dir) {
+        return false;
+    }
+    true
+}
+
+fn add_secret_target_denies(
+    target: &Path,
+    literals: &mut BTreeSet<PathBuf>,
+    subpaths: &mut BTreeSet<PathBuf>,
+    user_home: Option<&Path>,
+    workspace: &Path,
+    temp_dir: &Path,
+) {
+    if target.is_dir() {
+        if is_safe_secret_deny_dir(target, user_home, workspace, temp_dir) {
+            push_lexical_macos_aliases(subpaths, target);
+        }
+    } else {
+        push_lexical_macos_aliases(literals, target);
+        push_lexical_macos_aliases(subpaths, target);
+    }
+}
+
+fn add_secret_file_denies(
+    usual: &Path,
+    literals: &mut BTreeSet<PathBuf>,
+    subpaths: &mut BTreeSet<PathBuf>,
+    user_home: Option<&Path>,
+    workspace: &Path,
+    temp_dir: &Path,
+) {
+    push_lexical_macos_aliases(literals, usual);
+    push_lexical_macos_aliases(subpaths, usual);
+    if let Ok(canon) = fs::canonicalize(usual) {
+        if canon != usual {
+            add_secret_target_denies(&canon, literals, subpaths, user_home, workspace, temp_dir);
+        }
+    }
+}
+
+fn walk_secret_dir_symlink_targets(
+    dir: &Path,
+    depth: usize,
+    budget: &mut usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if *budget == 0 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        let path = ent.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            if let Ok(target) = fs::canonicalize(&path) {
+                out.push(target);
+            }
+        } else if meta.is_dir() && depth < 2 {
+            walk_secret_dir_symlink_targets(&path, depth + 1, budget, out);
+        }
+    }
+}
+
+fn add_secret_dir_denies(
+    usual: &Path,
+    literals: &mut BTreeSet<PathBuf>,
+    subpaths: &mut BTreeSet<PathBuf>,
+    user_home: Option<&Path>,
+    workspace: &Path,
+    temp_dir: &Path,
+) {
+    push_lexical_macos_aliases(subpaths, usual);
+    if let Ok(canon) = fs::canonicalize(usual) {
+        if canon != usual && is_safe_secret_deny_dir(&canon, user_home, workspace, temp_dir) {
+            push_lexical_macos_aliases(subpaths, &canon);
+        }
+    }
+    let mut targets = Vec::new();
+    let mut budget = 256usize;
+    walk_secret_dir_symlink_targets(usual, 0, &mut budget, &mut targets);
+    for target in targets {
+        add_secret_target_denies(&target, literals, subpaths, user_home, workspace, temp_dir);
+    }
+}
+
+fn is_dynamic_jeo_secret_name(name: &str) -> bool {
+    name.starts_with("state.db")
+        || name.starts_with("kg.db")
+        || name.starts_with("vault.")
+        || name.starts_with("activity")
+}
+
 /// Renders a macOS Seatbelt SBPL profile (passed inline via `sandbox-exec -p`, zero `.sb` files):
 /// - H-1: Rejects symlinked workspaces and denies `file-write-unlink` / `file-write-create` on
 ///   the workspace & temp dir literals LAST so children cannot rename/unlink/swap them with symlinks.
@@ -1084,29 +1318,82 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
     );
 
     // Secret denials placed LAST so they override `(allow default)` and any overlapping write root.
+    // Pass 7 M-1: Resolve ONLY secret entries (additive denials only; workspace `allow` rules stay
+    // 100% single-resolution lexical so launch-race safety is preserved) so symlinked user secrets,
+    // symlinked files inside secret directories, and symlinked `$JEO_BOT_HOME` secrets are denied
+    // at BOTH their usual path AND their real target path (e.g. `~/dotfiles/...`).
     let mut secret_literals = BTreeSet::new();
     let mut secret_subpaths = BTreeSet::new();
     let mut home_variants = BTreeSet::new();
     push_lexical_macos_aliases(&mut home_variants, &validated.jeo_bot_home);
+    let user_home_ref = validated.user_home.as_deref();
 
     for hv in &home_variants {
         for file in JEO_BOT_HOME_SECRET_FILES {
-            let p = hv.join(file);
-            secret_literals.insert(p.clone());
-            secret_subpaths.insert(p);
+            add_secret_file_denies(
+                &hv.join(file),
+                &mut secret_literals,
+                &mut secret_subpaths,
+                user_home_ref,
+                &validated.workspace,
+                &canon_tmp,
+            );
         }
     }
-    if let Some(ref home) = validated.user_home {
+    if spec.jeo_bot_home != validated.jeo_bot_home {
+        for file in JEO_BOT_HOME_SECRET_FILES {
+            add_secret_file_denies(
+                &spec.jeo_bot_home.join(file),
+                &mut secret_literals,
+                &mut secret_subpaths,
+                user_home_ref,
+                &validated.workspace,
+                &canon_tmp,
+            );
+        }
+    }
+    if let Ok(entries) = fs::read_dir(&validated.jeo_bot_home) {
+        for ent in entries.flatten().take(256) {
+            let fname = ent.file_name();
+            if !is_dynamic_jeo_secret_name(&fname.to_string_lossy()) {
+                continue;
+            }
+            let p = ent.path();
+            if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+                add_secret_file_denies(
+                    &p,
+                    &mut secret_literals,
+                    &mut secret_subpaths,
+                    user_home_ref,
+                    &validated.workspace,
+                    &canon_tmp,
+                );
+            }
+        }
+    }
+    if let Some(home) = user_home_ref {
         let mut user_home_variants = BTreeSet::new();
         push_lexical_macos_aliases(&mut user_home_variants, home);
         for uhv in &user_home_variants {
             for dir in USER_HOME_SECRET_DIRS {
-                secret_subpaths.insert(uhv.join(dir));
+                add_secret_dir_denies(
+                    &uhv.join(dir),
+                    &mut secret_literals,
+                    &mut secret_subpaths,
+                    user_home_ref,
+                    &validated.workspace,
+                    &canon_tmp,
+                );
             }
             for file in USER_HOME_SECRET_FILES {
-                let p = uhv.join(file);
-                secret_literals.insert(p.clone());
-                secret_subpaths.insert(p);
+                add_secret_file_denies(
+                    &uhv.join(file),
+                    &mut secret_literals,
+                    &mut secret_subpaths,
+                    user_home_ref,
+                    &validated.workspace,
+                    &canon_tmp,
+                );
             }
         }
     }
@@ -1341,12 +1628,53 @@ pub fn build_bwrap_args(spec: &SandboxSpec) -> Result<Vec<String>, SandboxError>
             args.extend(["--tmpfs".to_string(), d.to_string_lossy().to_string()]);
         }
     }
+    // Pass 7 M-1: Also mask canonical targets of symlinked `$JEO_BOT_HOME` secrets resolving outside `jeo_home`.
+    for file in JEO_BOT_HOME_SECRET_FILES {
+        let usual = jeo_home.join(file);
+        if fs::symlink_metadata(&usual).is_ok_and(|m| m.file_type().is_symlink()) {
+            if let Ok(canon) = fs::canonicalize(&usual) {
+                if canon.is_file()
+                    && canon != ws
+                    && !ws.starts_with(&canon)
+                    && !tmp.starts_with(&canon)
+                    && !canon.starts_with(&jeo_home)
+                {
+                    args.extend([
+                        "--ro-bind".to_string(),
+                        "/dev/null".to_string(),
+                        canon.to_string_lossy().to_string(),
+                    ]);
+                }
+            }
+        }
+    }
 
     if let Some(ref home) = spec.user_home {
         for dir in USER_HOME_SECRET_DIRS {
-            let p = resolve_canonical_for_sandbox(&home.join(dir));
-            if p.exists() {
+            let usual = home.join(dir);
+            let p = resolve_canonical_for_sandbox(&usual);
+            if p.exists() && is_safe_secret_deny_dir(&p, Some(home.as_path()), &ws, &tmp) {
                 args.extend(["--tmpfs".to_string(), p.to_string_lossy().to_string()]);
+            }
+            let mut nested_targets = Vec::new();
+            let mut budget = 256usize;
+            walk_secret_dir_symlink_targets(&usual, 0, &mut budget, &mut nested_targets);
+            for target in nested_targets {
+                if target.is_dir() {
+                    if is_safe_secret_deny_dir(&target, Some(home.as_path()), &ws, &tmp) {
+                        args.extend(["--tmpfs".to_string(), target.to_string_lossy().to_string()]);
+                    }
+                } else if target.is_file()
+                    && target != ws
+                    && !ws.starts_with(&target)
+                    && !tmp.starts_with(&target)
+                {
+                    args.extend([
+                        "--ro-bind".to_string(),
+                        "/dev/null".to_string(),
+                        target.to_string_lossy().to_string(),
+                    ]);
+                }
             }
         }
         for file in USER_HOME_SECRET_FILES {
@@ -1939,6 +2267,149 @@ mod tests {
                 "unexpected error for {bad:?}: {err}"
             );
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn seatbelt_denies_symlinked_user_and_jeo_secrets_at_real_targets_m1() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-sb-m1-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let user_home = base.join("home");
+        let dotfiles = user_home.join("dotfiles");
+        let jeo_home = base.join("jeo");
+        let ws = base.join("ws");
+        let tmp = base.join("tmp");
+        fs::create_dir_all(dotfiles.join("aws")).unwrap();
+        fs::create_dir_all(user_home.join(".ssh")).unwrap();
+        fs::create_dir_all(user_home.join(".config/gh")).unwrap();
+        fs::create_dir_all(user_home.join(".docker")).unwrap();
+        fs::create_dir_all(&jeo_home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+
+        let real_aws_creds = dotfiles.join("aws/credentials");
+        let real_ssh = dotfiles.join("id_rsa");
+        let real_gh = dotfiles.join("gh-hosts.yml");
+        let real_docker = dotfiles.join("docker-config.json");
+        let real_npmrc = dotfiles.join("npmrc");
+        let real_netrc = dotfiles.join("netrc");
+        let real_jeo_creds = dotfiles.join("jeo-creds.json");
+        let real_jeo_vault = dotfiles.join("jeo-vault.key");
+        for f in [
+            &real_aws_creds,
+            &real_ssh,
+            &real_gh,
+            &real_docker,
+            &real_npmrc,
+            &real_netrc,
+            &real_jeo_creds,
+            &real_jeo_vault,
+        ] {
+            fs::write(f, "SECRET\n").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dotfiles.join("aws"), user_home.join(".aws")).unwrap();
+            std::os::unix::fs::symlink(&real_ssh, user_home.join(".ssh/id_rsa")).unwrap();
+            std::os::unix::fs::symlink(&real_gh, user_home.join(".config/gh/hosts.yml")).unwrap();
+            std::os::unix::fs::symlink(&real_docker, user_home.join(".docker/config.json"))
+                .unwrap();
+            std::os::unix::fs::symlink(&real_npmrc, user_home.join(".npmrc")).unwrap();
+            std::os::unix::fs::symlink(&real_netrc, user_home.join(".netrc")).unwrap();
+            std::os::unix::fs::symlink(&real_jeo_creds, jeo_home.join("credentials.json")).unwrap();
+            std::os::unix::fs::symlink(&real_jeo_vault, jeo_home.join("vault.key")).unwrap();
+        }
+        let spec = SandboxSpec {
+            mode: SandboxMode::Enforce,
+            egress: SandboxEgressPolicy::Deny,
+            workspace: ws,
+            temp_dir: tmp,
+            jeo_bot_home: jeo_home.clone(),
+            user_home: Some(user_home.clone()),
+            extra_write_allow: vec![],
+            extra_write_literal_files: vec![],
+            validated_git_paths: ValidatedGitWorktreePaths::default(),
+        };
+        let sb = render_seatbelt_profile(&spec).unwrap();
+        #[cfg(unix)]
+        {
+            let canon_dotfiles = fs::canonicalize(&dotfiles).unwrap();
+            for expected in [
+                canon_dotfiles.join("aws"),
+                canon_dotfiles.join("id_rsa"),
+                canon_dotfiles.join("gh-hosts.yml"),
+                canon_dotfiles.join("docker-config.json"),
+                canon_dotfiles.join("npmrc"),
+                canon_dotfiles.join("netrc"),
+                canon_dotfiles.join("jeo-creds.json"),
+                canon_dotfiles.join("jeo-vault.key"),
+            ] {
+                assert!(
+                    sb.contains(&expected.to_string_lossy().to_string()),
+                    "missing deny rule for canonical target {}:\n{sb}",
+                    expected.display()
+                );
+            }
+            let canon_home = fs::canonicalize(&user_home).unwrap();
+            let canon_jeo = fs::canonicalize(&jeo_home).unwrap();
+            for usual in [
+                canon_home.join(".aws"),
+                canon_home.join(".ssh"),
+                canon_home.join(".config/gh"),
+                canon_home.join(".docker/config.json"),
+                canon_home.join(".npmrc"),
+                canon_home.join(".netrc"),
+                canon_jeo.join("credentials.json"),
+                canon_jeo.join("vault.key"),
+            ] {
+                assert!(
+                    sb.contains(&usual.to_string_lossy().to_string()),
+                    "missing deny rule for usual path {}:\n{sb}",
+                    usual.display()
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apfs_case_only_and_nfd_nfc_korean_workspace_paths_succeed_l2() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-sb-l2-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj_upper = base.join("Proj");
+        let nfd_dir = base.join("\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}");
+        fs::create_dir_all(&proj_upper).unwrap();
+        fs::create_dir_all(&nfd_dir).unwrap();
+
+        let got_case = validate_non_symlink_workspace_dir(&base.join("proj")).unwrap();
+        assert_eq!(got_case, fs::canonicalize(&proj_upper).unwrap());
+
+        let got_nfc = validate_non_symlink_workspace_dir(&base.join("한글")).unwrap();
+        assert_eq!(got_nfc, fs::canonicalize(&nfd_dir).unwrap());
+
+        let stored_case = verify_stored_canonical_workspace_with_hint(
+            &got_case.to_string_lossy(),
+            "case-ws",
+            None,
+        )
+        .unwrap();
+        assert_eq!(stored_case, got_case);
+
+        let sym = base.join("proj_link");
+        std::os::unix::fs::symlink(&proj_upper, &sym).unwrap();
+        assert!(validate_non_symlink_workspace_dir(&sym).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

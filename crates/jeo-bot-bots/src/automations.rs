@@ -161,7 +161,7 @@ pub fn run_precheck_command_with_context(
         .unwrap_or_else(jeo_bot_store::BotHome::resolve_default);
     let cwd_ws = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
     // L-2: Look up the bot's saved workspace so prechecks launched by a daemon from another cwd
-    // still enforce the bot's own space sandbox and run inside that workspace.
+    // still enforce the bot's own space sandbox policy (while prechecks execute in the process's current folder).
     let bot_ws: Option<std::path::PathBuf> = bot_slug
         .map(str::trim)
         .filter(|s| !s.is_empty())
