@@ -199,7 +199,7 @@ jbs auth login claude --no-sync
 # 봇에는 프로젝트 폴더가 필요합니다. 그 폴더에서 실행하거나, 물어볼 때 경로를 입력합니다.
 jbs setup
 
-# 질문 없이 같은 설정을 진행합니다. 라우터를 사용하는 `secretary` 봇을 만듭니다.
+# 마법사 대신 질문 없이 같은 설정을 할 수도 있습니다. 라우터를 사용하는 `secretary` 봇을 만듭니다.
 # 프로젝트 디렉터리에서 실행합니다(또는 --workspace <dir> 전달). $HOME에서는 실행하지 않습니다.
 jbs setup --non-interactive --yes --default-bot secretary
 

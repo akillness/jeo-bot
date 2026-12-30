@@ -199,7 +199,7 @@ jbs auth login claude --no-sync
 # A bot needs a project folder, so run this in one or type its path when you are asked.
 jbs setup
 
-# The same without questions. Creates a `secretary` bot that uses the router.
+# Or, instead of the wizard, the same without questions. Creates a `secretary` bot that uses the router.
 # Run it in a project directory (or pass --workspace <dir>), NOT in $HOME
 jbs setup --non-interactive --yes --default-bot secretary
 
