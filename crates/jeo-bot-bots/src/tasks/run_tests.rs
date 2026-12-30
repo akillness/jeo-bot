@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{dispatch_channel_prompt, dispatch_owner_channel_prompt, CreateBotParams};
-use jeo_bot_ai::{AgentBinaryOverrides, AiError};
+use jeo_bot_ai::{AgentBinaryOverrides, AgentLoginManager, AiError};
 use jeo_bot_store::{random_hex, BotHome};
 use jeo_bot_types::{ChannelConfig, CliAgentKind};
 use std::fs;
@@ -493,4 +493,75 @@ fn channel_users_cannot_reach_an_agent_with_tools() {
     let back = reconstruct_ask_options_from_task(&f.task(task.id));
     assert_eq!(back.origin, RequestOrigin::Channel);
     assert_eq!(back.ask_timeout_secs, Some(90));
+}
+
+#[test]
+fn automatic_agent_choice_skips_agents_with_tools_for_a_channel() {
+    let mut f = Fixture::new(
+        CliAgentKind::Codex,
+        AgentRole::Chat,
+        AccessMode::Readonly,
+        CODEX_ANSWER,
+    );
+    // Only the fake agents exist: no login or API key of this machine may be used.
+    let use_agents = |f: &mut Fixture, with_claude: bool| {
+        for agent in [
+            CliAgentKind::Agy,
+            CliAgentKind::Claude,
+            CliAgentKind::Jeo,
+            CliAgentKind::Gemini,
+            CliAgentKind::OpenCode,
+            CliAgentKind::Pi,
+        ] {
+            let bin = f.dir.join(format!("no-{agent}"));
+            f.bins = f.bins.clone().with_bin(agent, bin.to_string_lossy());
+        }
+        if with_claude {
+            let bin = f.dir.join("claude");
+            let raw = f
+                .read("codex")
+                .replace(CODEX_ANSWER, "echo '{\"result\":\"from claude\"}'");
+            fs::write(&bin, raw).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            f.bins = f
+                .bins
+                .clone()
+                .with_bin(CliAgentKind::Claude, bin.to_string_lossy());
+        }
+        AgentLoginManager::invalidate_cache();
+        f.orch = BotOrchestrator::new(f.orch.home.clone()).with_binary_overrides(f.bins.clone());
+        f.orch.ai = jeo_bot_ai::AiRouter::with_claude_bin(f.dir.join("claude").to_str().unwrap())
+            .with_home(f.orch.home.clone())
+            .with_agent_bins(f.bins.clone())
+            .with_test_env(BTreeMap::new());
+    };
+    let request = |origin| jeo_bot_ai::ChatRequest {
+        bot_slug: "ops".into(),
+        user_prompt: "hello".into(),
+        origin,
+        ..Default::default()
+    };
+
+    use_agents(&mut f, false);
+    let err = f
+        .orch
+        .complete_chat(&request(RequestOrigin::Channel))
+        .unwrap_err();
+    assert!(
+        matches!(err, BotsError::Ai(AiError::ToollessChatRequired { .. })),
+        "{err}"
+    );
+    let resp = f
+        .orch
+        .complete_chat(&request(RequestOrigin::LocalOwner))
+        .unwrap();
+    assert_eq!(resp.text, "from codex");
+
+    fs::remove_file(f.dir.join("calls")).unwrap();
+    use_agents(&mut f, true);
+    let resp = f
+        .orch
+        .complete_chat(&request(RequestOrigin::Channel))
+        .unwrap();
+    assert_eq!(resp.text, "from claude");
 }
