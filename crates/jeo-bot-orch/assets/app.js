@@ -381,6 +381,7 @@
       threadEmpty: "No messages in this thread yet. Send a prompt below to start.",
       threadCountSuffix: "turns",
       youLabel: "You",
+      channelAuthor: "Someone in Slack or Discord",
       statusQueued: "queued",
       statusRunning: "running",
       statusNeedsConfirm: "needs confirm",
@@ -980,6 +981,7 @@
       threadEmpty: "아직 대화 기록이 없습니다. 아래에서 프롬프트를 보내 시작하세요.",
       threadCountSuffix: "턴",
       youLabel: "나",
+      channelAuthor: "Slack·Discord 사용자",
       statusQueued: "대기",
       statusRunning: "실행 중",
       statusNeedsConfirm: "승인 대기",
@@ -5582,7 +5584,7 @@
       const userRow = el("div", "msg-row is-user");
       const userBubble = el("div", "msg-bubble");
       const userHead = el("div", "msg-head");
-      userHead.appendChild(el("span", "msg-author", t("youLabel")));
+      userHead.appendChild(el("span", "msg-author", t(isChannelTask(task) ? "channelAuthor" : "youLabel")));
       userHead.appendChild(el("span", "task-id", "#" + task.id));
       if (task.parent_task_id) userHead.appendChild(el("span", "meta-pill", "↳ #" + task.parent_task_id));
       userHead.appendChild(el("span", "task-time", formatTimestamp(task.created_at, true)));

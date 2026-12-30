@@ -978,3 +978,24 @@ test("above the chat only the text of a waiting card scrolls, never its answers"
     assert.match(cssRule(".thread-scroll", indent), /flex: 1 1 0;/);
   }
 });
+
+test("a message from a channel does not stand under the name of the owner", () => {
+  const dom = Object.fromEntries(["roomStatusBar", "roomMentionChips", "threadScroll", "chatConfirmBanner", "threadHeaderMeta", "threadList"].map((n) => [n, new FakeNode("div")]));
+  for (const lang of ["en", "ko"]) {
+    const state = { tasksById: new Map(), lang };
+    ["queued", "running", "needs_confirm", "done", "failed", "cancelled"].forEach((name, i) => {
+      state.tasksById.set(i + 1, { id: i + 1, bot_slug: "ops", state: name, prompt: "rename it", execution_options: { origin: "channel" } });
+    });
+    state.tasksById.set(9, { id: 9, bot_slug: "ops", state: "done", prompt: "my own", execution_options: { origin: "owner_web_ui" } });
+    const { page, texts } = pageParts([...BASICS, "renderThread", "getSortedTasks", "isChannelTask", "isTeamRun"], {
+      state, dom, window: {}, getSelectedBotObj: () => ({ slug: "ops" }), getActiveSession: () => null, isTeamTask: () => false,
+      withTeamRuns: (turns) => turns, captureActionFocus: () => () => {}, withAvatar: (_slug, row) => row, findBot: () => null,
+      reconcileChildren: (box, items, _key, sig, build) => { box.textContent = ""; items.forEach((item) => { sig(item); box.appendChild(build(item)); }); }
+    }, lang);
+    page.renderThread(false);
+    const names = dom.threadList.children.map((turn) => turn.all((n) => n.className === "msg-author")[0].textContent);
+    assert.deepEqual(names, [...Array(6).fill(texts.channelAuthor), texts.youLabel]);
+    assert.match(texts.channelAuthor, /Slack.*Discord/);
+    assert.notEqual(texts.channelAuthor, texts.youLabel);
+  }
+});
