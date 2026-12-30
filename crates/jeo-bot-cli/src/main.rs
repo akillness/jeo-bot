@@ -2,6 +2,7 @@
 
 mod auth;
 mod evolve;
+mod host;
 mod provider;
 mod tui;
 
@@ -11,7 +12,7 @@ use jeo_bot_bots::{
     ProviderKind, SubmitTaskOptions, TaskExecutor,
 };
 use jeo_bot_orch::{
-    list_backends, orch_status, probe_tmux, serve_forever, serve_ui_forever, ServeConfig,
+    list_backends, orch_status, probe_tmux, serve_ui_with, serve_with, HostOptions, ServeConfig,
     UiServeConfig, DEFAULT_HOST, DEFAULT_PORT, DEFAULT_UI_PORT,
 };
 use jeo_bot_policy::{
@@ -451,8 +452,17 @@ fn run(args: &[String]) -> Result<(), String> {
             validate_flags(
                 rest,
                 &["--dry-run", "--no-executor", "--allow-non-loopback"],
-                &["--bot", "--host", "--port", "--token-env", "--rate-limit"],
+                &[
+                    "--bot",
+                    "--host",
+                    "--port",
+                    "--token-env",
+                    "--token-file",
+                    "--public-origin",
+                    "--rate-limit",
+                ],
             )?;
+            host::load_service_env(&home)?;
             let host = flag_value(rest, "--host").unwrap_or_else(|| DEFAULT_HOST.to_string());
             let port = flag_value(rest, "--port")
                 .map(|s| s.parse::<u16>().map_err(|_| format!("invalid port '{s}'")))
@@ -488,6 +498,16 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
                 None => None,
             };
+            let token = match flag_value(rest, "--token-file").map(PathBuf::from) {
+                Some(_) if token.is_some() => {
+                    return Err("use either --token-env or --token-file".to_string());
+                }
+                Some(path) => {
+                    eprintln!("Auth token is read from {}", path.display());
+                    Some(host::token_from_file(&home, &path)?)
+                }
+                None => token,
+            };
             let cfg = UiServeConfig {
                 host,
                 port,
@@ -499,13 +519,23 @@ fn run(args: &[String]) -> Result<(), String> {
                 allow_non_loopback: has_flag(rest, "--allow-non-loopback"),
                 rate_limit_per_min,
             };
-            serve_ui_forever(home, cfg).map_err(|e| e.to_string())
+            let options = HostOptions {
+                public_origin: flag_value(rest, "--public-origin"),
+                shutdown: host::stop_flag()?,
+            };
+            serve_ui_with(home, cfg, options).map_err(|e| e.to_string())
         }
         "serve" => {
             validate_flags(
                 rest,
                 &["--allow-non-loopback", "--ui"],
-                &["--host", "--port", "--token", "--rate-limit"],
+                &[
+                    "--host",
+                    "--port",
+                    "--token",
+                    "--rate-limit",
+                    "--public-origin",
+                ],
             )?;
             let host = flag_value(rest, "--host").unwrap_or_else(|| DEFAULT_HOST.to_string());
             let port = flag_value(rest, "--port")
@@ -527,8 +557,14 @@ fn run(args: &[String]) -> Result<(), String> {
                 allow_non_loopback: has_flag(rest, "--allow-non-loopback"),
                 enable_ui: has_flag(rest, "--ui"),
             };
-            serve_forever(home, cfg).map_err(|e| e.to_string())
+            let options = HostOptions {
+                public_origin: flag_value(rest, "--public-origin"),
+                shutdown: host::stop_flag()?,
+            };
+            serve_with(home, cfg, options).map_err(|e| e.to_string())
         }
+        "service" => host::handle_service(&home, rest),
+        "proxy-key" => host::handle_proxy_key(&home, rest),
         "import" => {
             validate_flags(rest, &["--dry-run", "--json"], &["--source"])?;
             let source = flag_value(rest, "--source").map(PathBuf::from);
@@ -3698,6 +3734,9 @@ fn is_value_flag(arg: &str) -> bool {
             | "--kind"
             | "--room"
             | "--token-env"
+            | "--token-file"
+            | "--public-origin"
+            | "--lines"
             | "--signing-secret-env"
             | "--public-key-env"
             | "--args-json"
@@ -3861,8 +3900,10 @@ COMMANDS:
   mcp list|check|call <bot> [...]            Per-bot MCP config check & JEV-gated tool call
   evolve status|cua-status|cua-eval|kg|skill|jev|code Self-evolving status, CUA gate, KG, ontology, skill ledger, JEV, and code index
   orch status|backends [--json]              Standalone native orchestration backend status
-  ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [--dry-run] [--no-executor] Embedded local Web dashboard & SSE live sync
-  serve [--host 127.0.0.1] [--port 7878] [--ui] Local loopback HTTP/JSON-RPC daemon + signed channel ingress
+  ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>|--token-file <path>] [--public-origin https://<host>] [--dry-run] [--no-executor] Embedded local Web dashboard & SSE live sync
+  serve [--host 127.0.0.1] [--port 7878] [--ui] [--public-origin https://<host>] Local loopback HTTP/JSON-RPC daemon + signed channel ingress
+  service install|uninstall|start|stop|status|logs [--dry-run] [--port 4789] Run `jbs ui` in the background and at login (launchd, systemd, Windows task)
+  proxy-key [show|rotate]                    Key for other apps that use the /v1 proxy of `jbs serve` (not the owner token)
   import [--source <dir>] [--dry-run]        Portable secret-redacted bot directory import (SOUL.md/MEMORY.md/bot.json)
   policy verify [--json]                     Run Rust mirror policy self-checks
   --version, --help                          Show version or help"
@@ -4343,14 +4384,14 @@ fn handle_setup_io<R: BufRead, W: Write>(
             .map_err(|e| e.to_string())?;
         writeln!(
             writer,
-            "  export OPENAI_API_KEY=\"$(cat ~/.jeo-bot/daemon.token)\""
+            "  export OPENAI_API_KEY=\"$(jbs proxy-key show 2>/dev/null)\""
         )
         .map_err(|e| e.to_string())?;
         writeln!(writer, "  export ANTHROPIC_BASE_URL=http://127.0.0.1:7878")
             .map_err(|e| e.to_string())?;
         writeln!(
             writer,
-            "  export ANTHROPIC_API_KEY=\"$(cat ~/.jeo-bot/daemon.token)\""
+            "  export ANTHROPIC_API_KEY=\"$(jbs proxy-key show 2>/dev/null)\""
         )
         .map_err(|e| e.to_string())?;
     }
