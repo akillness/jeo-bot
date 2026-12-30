@@ -278,7 +278,7 @@ Open **Devices & hosting** on the computer that runs JeoBts. **Your devices** li
 - **How long a device stays signed in:** 30 days from pairing. After that, pair it again. **Days a new device stays signed in** accepts 1 to 90 and counts for devices that you pair later.
 - **Sign out on the device** removes it from the list too. To use it again, pair it again.
 - **A restart of JeoBts** does not sign out paired devices.
-- **Without a public address nobody gets in from outside.** If you clear it, paired devices stop working at once. They stay in the list and work again when you save an address again, so remove the ones that you do not want back.
+- **Without a public address nobody gets in from outside.** If you clear it, paired devices stop working at once. They stay in the list and work again when you save the same address again, so remove the ones that you do not want back. If you change the address, stop the old tunnel too: depending on the tunnel, a paired device could otherwise still read through it.
 - **A new access token does not lock out a device.** If you replace `~/.jeo-bot/daemon.token` and restart JeoBts, paired devices can still read everything. They only have to pair again before they can change something. To shut out a device, always use **Remove**.
 
 The browser on the computer itself, where you signed in with the token, stays signed in for 24 hours or until JeoBts restarts.
