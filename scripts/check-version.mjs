@@ -73,6 +73,19 @@ function readJeobtsTags(excludeTags) {
   return tags;
 }
 
+function isShallowClone() {
+  try {
+    const out = execFileSync("git", ["rev-parse", "--is-shallow-repository"], {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return out.trim() === "true";
+  } catch {
+    return false;
+  }
+}
+
 const args = process.argv.slice(2);
 
 // CLI helper mode for testing monotonic rules directly:
@@ -141,7 +154,11 @@ let expectedNext = INITIAL_VERSION;
 if (parseSemver(pkg.version || "")) {
   if (!highest) {
     expectedNext = INITIAL_VERSION;
-    if (pkg.version !== INITIAL_VERSION) {
+    if (pkg.version !== INITIAL_VERSION && isShallowClone()) {
+      errors.push(
+        "This is a shallow clone without tags, so the version cannot be checked. Run `git fetch --tags --unshallow` (actions/checkout: fetch-depth: 0)",
+      );
+    } else if (pkg.version !== INITIAL_VERSION) {
       errors.push(
         `Initial ${EXPECTED_PKG_NAME} version before any jeobts tag must be "${INITIAL_VERSION}" (found "${pkg.version}")`,
       );
