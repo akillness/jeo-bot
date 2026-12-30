@@ -43,7 +43,7 @@ pub const BOT_MEMORY_LINE_CAP: usize = 200;
 /// Matches the largest persona file `jbs import` accepts.
 pub const MAX_SOUL_BYTES: usize = 512 * 1024;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 pub const DEAD_LETTER_EVENTS_MAX_ROWS: usize = 500;
 pub const CHANNEL_EVENTS_MAX_PER_CHANNEL: usize = 5000;
 pub const ROUTER_AUDIT_MAX_ROWS: usize = 2000;
@@ -3195,6 +3195,17 @@ impl StateDb {
                 }
                 team::create_v10_schema(conn)?;
                 conn.execute_batch("PRAGMA user_version = 10;")?;
+                Ok(())
+            })?;
+        }
+        if version < 11 {
+            self.with_savepoint("sp_migrate_v11", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 11 {
+                    return Ok(());
+                }
+                team::create_v11_schema(conn)?;
+                conn.execute_batch("PRAGMA user_version = 11;")?;
                 Ok(())
             })?;
         }
@@ -11677,7 +11688,7 @@ mod tests {
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 10);
+        assert_eq!(SCHEMA_VERSION, 11);
 
         let expected_indexes = [
             "idx_tasks_created",

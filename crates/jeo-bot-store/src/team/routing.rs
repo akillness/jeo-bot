@@ -80,6 +80,25 @@ pub(crate) fn create_v10_schema(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Safe to run twice, like the step before it.
+pub(crate) fn create_v11_schema(conn: &Connection) -> Result<(), StoreError> {
+    for (table, column, definition) in [
+        ("delegations", "chat_json", "TEXT"),
+        (
+            "delegation_items",
+            "owner_retry",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        if !table_has_column(conn, table, column)? {
+            conn.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
 /// What a team run adds to the conversation of its session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunExchange {
@@ -425,7 +444,8 @@ impl StateDb {
     /// item is waiting for one, so the second of two clicks changes nothing.
     ///
     /// `Retry` puts the item back to `waiting` without a worker: the coordinator routes it
-    /// again, and `cleared_attempts` tells it which attempts no longer count.
+    /// again, `cleared_attempts` tells it which attempts no longer count, and `owner_retry`
+    /// that the owner wants it although the run may have no time left.
     pub fn resolve_item_question(
         &self,
         item_id: i64,
@@ -466,7 +486,7 @@ impl StateDb {
                     conn.execute(
                         "UPDATE delegation_items
                          SET task_id = NULL, worker_slug = NULL, acceptance = NULL,
-                             cleared_attempts = attempt
+                             cleared_attempts = attempt, owner_retry = 1
                          WHERE id = ?1",
                         params![item_id],
                     )?;
