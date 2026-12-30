@@ -1,11 +1,21 @@
 #![forbid(unsafe_code)]
 
 pub mod cli_agents;
+mod control;
+mod history;
 pub mod orca_bridge;
+#[cfg(unix)]
+mod process_tree;
 pub mod router;
+mod toolless;
 pub use cli_agents::*;
+pub(crate) use control::{send_json_controlled, RunLimits};
+pub use control::{CancelToken, RunControl};
+pub use history::prompt_with_history;
 pub use orca_bridge::*;
 pub use router::*;
+pub(crate) use toolless::ensure_chat_provider_allowed;
+pub use toolless::{agent_has_toolless_chat, chat_provider_allowed, provider_has_toolless_chat};
 
 use jeo_bot_policy::{
     build_bot_child_env, default_api_key_env_for_provider, redact_secrets,
@@ -15,8 +25,9 @@ use jeo_bot_policy::{
 use jeo_bot_policy::{is_exact_loopback_host, parse_http_url_host};
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{
-    api_provider_default_base_url, api_provider_default_model, AgentRole, CliAgentKind,
-    PromptBudgetStats, RouterExecutionTrace, RouterProfile, TaskProgressSignal, ThinkingLevel,
+    api_provider_default_base_url, api_provider_default_model, AccessMode, AgentRole, CliAgentKind,
+    PromptBudgetStats, RequestOrigin, RouterExecutionTrace, RouterProfile, TaskProgressSignal,
+    ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -188,6 +199,15 @@ pub enum AiError {
         provider: &'static str,
         timeout_secs: u64,
     },
+    /// The owner cancelled the run. Never retried and never held against the provider.
+    #[error("the run was cancelled; the call to provider '{provider}' was stopped")]
+    Cancelled { provider: &'static str },
+    /// The prompt comes from somebody who may only reach adapters without tools.
+    #[error("'{provider}' cannot answer this request: {message}")]
+    ToollessChatRequired {
+        provider: &'static str,
+        message: String,
+    },
     #[error("unexpected response from provider '{provider}': {message}")]
     BadResponse {
         provider: &'static str,
@@ -254,8 +274,17 @@ pub struct ChatRequest {
     pub orca_account: Option<String>,
     #[serde(default)]
     pub require_agent_login_even_in_dry_run: bool,
+    /// Who wrote the prompt; decides whether CLI agents with tools may answer it.
+    #[serde(default)]
+    pub origin: RequestOrigin,
+    /// Access mode of the bot, when the request belongs to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<AccessMode>,
     #[serde(skip)]
     pub progress_tx: Option<mpsc::Sender<TaskProgressSignal>>,
+    /// Cancellation and deadline of the whole call.
+    #[serde(skip)]
+    pub control: RunControl,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -666,6 +695,14 @@ impl AiRouter {
             .unwrap_or(self.default_timeout_secs)
             .clamp(1, MAX_CLI_TIMEOUT_SECS);
         self.agent_for_duration(base_url, Duration::from_secs(clamped))
+    }
+
+    fn http_limits<'a>(&self, req: &'a ChatRequest) -> RunLimits<'a> {
+        let timeout_secs = req
+            .timeout_secs
+            .unwrap_or(self.default_timeout_secs)
+            .clamp(1, MAX_CLI_TIMEOUT_SECS);
+        RunLimits::new(timeout_secs, &req.control)
     }
 
     pub fn with_home(mut self, home: BotHome) -> Self {
@@ -1456,17 +1493,18 @@ impl AiRouter {
                 body["temperature"] = json!(temp);
             }
         }
-        let resp = agent
+        let http_req = agent
             .post(&url)
             .set("x-api-key", key)
             .set("anthropic-version", "2023-06-01")
-            .set("content-type", "application/json")
-            .send_json(body)
-            .map_err(|e| map_ureq_err("anthropic", e, Some(key), req.timeout_secs))?;
-        let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
-            provider: "anthropic",
-            message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
-        })?;
+            .set("content-type", "application/json");
+        let parsed = send_json_controlled(
+            "anthropic",
+            http_req,
+            body,
+            Some(key),
+            self.http_limits(req),
+        )?;
         let text_parts: Vec<&str> = parsed["content"]
             .as_array()
             .map(|blocks| {
@@ -1589,14 +1627,14 @@ impl AiRouter {
             },
         );
         let claude_bin = self.effective_claude_bin();
-        let mut output = run_cli_bounded(
+        let mut output = run_cli_controlled(
             "claude-cli",
             &claude_bin,
             &first_args,
             &clean_env,
             cwd,
             Some(stdin_prompt.as_bytes()),
-            timeout_secs,
+            RunLimits::new(timeout_secs, &req.control),
         )?;
 
         for _ in 0..4 {
@@ -1672,14 +1710,14 @@ impl AiRouter {
                     None
                 },
             );
-            output = run_cli_bounded(
+            output = run_cli_controlled(
                 "claude-cli",
                 &claude_bin,
                 &retry_args,
                 &clean_env,
                 cwd,
                 Some(stdin_prompt.as_bytes()),
-                remaining,
+                RunLimits::new(remaining, &req.control),
             )?;
         }
         drop(prompt_file_guard);
@@ -1876,16 +1914,12 @@ impl AiRouter {
                 ));
             }
         }
-        let resp = agent
+        let http_req = agent
             .post(&url)
             .set("authorization", &format!("Bearer {key}"))
-            .set("content-type", "application/json")
-            .send_json(body)
-            .map_err(|e| map_ureq_err("openai", e, Some(key), req.timeout_secs))?;
-        let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
-            provider: "openai",
-            message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
-        })?;
+            .set("content-type", "application/json");
+        let parsed =
+            send_json_controlled("openai", http_req, body, Some(key), self.http_limits(req))?;
         let text = parsed["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| AiError::BadResponse {
@@ -1954,18 +1988,19 @@ impl AiRouter {
                 body["temperature"] = json!(temp);
             }
         }
-        let resp = agent
+        let http_req = agent
             .post(&url)
             .set("authorization", &format!("Bearer {key}"))
             .set("http-referer", "https://github.com/akillness/jeo-bot")
             .set("x-title", "JeoBts")
-            .set("content-type", "application/json")
-            .send_json(body)
-            .map_err(|e| map_ureq_err("openrouter", e, Some(key), req.timeout_secs))?;
-        let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
-            provider: "openrouter",
-            message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
-        })?;
+            .set("content-type", "application/json");
+        let parsed = send_json_controlled(
+            "openrouter",
+            http_req,
+            body,
+            Some(key),
+            self.http_limits(req),
+        )?;
         let text = parsed["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| AiError::BadResponse {
@@ -2081,16 +2116,12 @@ impl AiRouter {
                 body["generationConfig"] = serde_json::Value::Object(gen_cfg);
             }
         }
-        let resp = agent
+        let http_req = agent
             .post(&url)
             .set("x-goog-api-key", key)
-            .set("content-type", "application/json")
-            .send_json(body)
-            .map_err(|e| map_ureq_err("gemini", e, Some(key), req.timeout_secs))?;
-        let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
-            provider: "gemini",
-            message: redact_secrets(&scrub_key(&e.to_string(), key)).text,
-        })?;
+            .set("content-type", "application/json");
+        let parsed =
+            send_json_controlled("gemini", http_req, body, Some(key), self.http_limits(req))?;
         let text_parts: Vec<&str> = parsed["candidates"][0]["content"]["parts"]
             .as_array()
             .map(|parts| {
@@ -2179,15 +2210,8 @@ impl AiRouter {
                 )),
             )
         };
-        let resp = agent
-            .post(&url)
-            .set("content-type", "application/json")
-            .send_json(body)
-            .map_err(|e| map_ureq_err("ollama", e, None, req.timeout_secs))?;
-        let parsed: serde_json::Value = resp.into_json().map_err(|e| AiError::BadResponse {
-            provider: "ollama",
-            message: redact_secrets(&e.to_string()).text,
-        })?;
+        let http_req = agent.post(&url).set("content-type", "application/json");
+        let parsed = send_json_controlled("ollama", http_req, body, None, self.http_limits(req))?;
         let text = parsed["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| AiError::BadResponse {
@@ -2332,20 +2356,13 @@ impl AiRouter {
         if let Some(k) = clean_key {
             http_req = http_req.set("authorization", &format!("Bearer {k}"));
         }
-        let resp = http_req
-            .send_json(body)
-            .map_err(|e| map_ureq_err(provider_label, e, clean_key, req.timeout_secs))?;
-        let parsed: serde_json::Value = resp.into_json().map_err(|e| {
-            let raw = e.to_string();
-            let scrubbed = match clean_key {
-                Some(k) => scrub_key(&raw, k),
-                None => raw,
-            };
-            AiError::BadResponse {
-                provider: provider_label,
-                message: redact_secrets(&scrubbed).text,
-            }
-        })?;
+        let parsed = send_json_controlled(
+            provider_label,
+            http_req,
+            body,
+            clean_key,
+            self.http_limits(req),
+        )?;
         let msg = &parsed["choices"][0]["message"];
         let text = msg["content"]
             .as_str()
@@ -2933,9 +2950,13 @@ impl ChildGuard {
                     // Keep the direct child unreaped during the grace period so its
                     // PID/PGID cannot be reused, and ALWAYS send group SIGKILL so
                     // `trap '' TERM` grandchildren cannot survive a timeout (L-b).
+                    // Shell commands of the agent may run in a group of their own.
+                    let tree = process_tree::ProcessTree::of(pid);
                     let _ = signal_process_group(pid, "TERM");
                     thread::sleep(Duration::from_millis(150));
+                    let left = tree.still_running();
                     let _ = signal_process_group(pid, "KILL");
+                    process_tree::kill_all(resolve_kill_bin(), &left);
                 }
             }
             let _ = child.kill();
@@ -3118,6 +3139,7 @@ fn take_stream_output(stream: &SharedStream) -> (Vec<u8>, bool) {
     (std::mem::take(&mut st.buf), st.truncated)
 }
 
+/// [`run_cli_controlled`] for short probes that nobody cancels.
 pub(crate) fn run_cli_bounded(
     provider: &'static str,
     bin: &str,
@@ -3127,6 +3149,29 @@ pub(crate) fn run_cli_bounded(
     stdin_bytes: Option<&[u8]>,
     timeout_secs: u64,
 ) -> Result<CliOutput, AiError> {
+    run_cli_controlled(
+        provider,
+        bin,
+        args,
+        clean_env,
+        cwd,
+        stdin_bytes,
+        RunLimits::new(timeout_secs, &RunControl::default()),
+    )
+}
+
+/// Run a CLI until it exits, its limits are reached, or the run is cancelled. Whatever the
+/// reason, the child and its process group are gone when this returns.
+pub(crate) fn run_cli_controlled(
+    provider: &'static str,
+    bin: &str,
+    args: &[String],
+    clean_env: &BTreeMap<String, String>,
+    cwd: Option<&Path>,
+    stdin_bytes: Option<&[u8]>,
+    limits: RunLimits<'_>,
+) -> Result<CliOutput, AiError> {
+    limits.control.check(provider)?;
     let mut cmd = Command::new(bin);
     #[cfg(unix)]
     {
@@ -3186,7 +3231,7 @@ pub(crate) fn run_cli_bounded(
         MAX_CLI_OUTPUT_BYTES,
     );
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let deadline = Instant::now() + limits.timeout;
     let status = loop {
         let child = guard.as_mut().ok_or_else(|| AiError::Cli {
             provider,
@@ -3201,13 +3246,17 @@ pub(crate) fn run_cli_bounded(
                 break st;
             }
             Ok(None) => {
+                if limits.control.cancel.is_cancelled() {
+                    guard.kill_and_wait();
+                    return Err(AiError::Cancelled { provider });
+                }
                 if Instant::now() >= deadline {
                     // Terminate the entire process group (SIGTERM -> brief wait -> SIGKILL)
                     // via `/bin/kill` under `#![forbid(unsafe_code)]`, then reap the direct child.
                     guard.kill_and_wait();
                     return Err(AiError::Timeout {
                         provider,
-                        timeout_secs,
+                        timeout_secs: limits.timeout_secs(),
                     });
                 }
                 thread::sleep(Duration::from_millis(CLI_POLL_INTERVAL_MS));

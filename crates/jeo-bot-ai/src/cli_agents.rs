@@ -12,12 +12,12 @@
 
 use crate::{
     build_claude_args, build_claude_cli_env, build_claude_cli_stdin_prompt, emit_progress,
-    is_cli_auth_error_raw, is_retryable_cli_error_raw,
+    ensure_chat_provider_allowed, is_cli_auth_error_raw, is_retryable_cli_error_raw,
     orca_bridge::{OrcaAccountBridge, OrcaBridgeSnapshot, OrcaProviderAccounts, DEFAULT_ORCA_BIN},
     parse_first_json_array, parse_first_json_object, probe_claude_cli_with_bin,
-    probe_claude_cli_with_bin_mode, run_cli_bounded, AiError, AiRouter, ChatRequest, ChatResponse,
-    PrivatePromptFile, ProviderKind, DEFAULT_CLI_TIMEOUT_SECS, MAX_CLI_OUTPUT_BYTES,
-    MAX_CLI_TIMEOUT_SECS,
+    probe_claude_cli_with_bin_mode, run_cli_bounded, run_cli_controlled, AiError, AiRouter,
+    ChatRequest, ChatResponse, PrivatePromptFile, ProviderKind, RunControl, RunLimits,
+    DEFAULT_CLI_TIMEOUT_SECS, MAX_CLI_OUTPUT_BYTES, MAX_CLI_TIMEOUT_SECS,
 };
 use chrono::Utc;
 use jeo_bot_policy::{
@@ -269,6 +269,8 @@ pub struct CliCodingRequest {
     pub timeout_secs: u64,
     pub claude_config_dir: Option<String>,
     pub profile_dir: Option<PathBuf>,
+    /// Cancellation and deadline of the whole call.
+    pub control: RunControl,
 }
 
 #[derive(Debug, Clone)]
@@ -1487,7 +1489,15 @@ impl CliAgentAdapter for AgyAdapter {
                 ),
             },
         );
-        let out = run_cli_bounded("agy-cli", bin, &args, &env, cwd, None, timeout_secs)?;
+        let out = run_cli_controlled(
+            "agy-cli",
+            bin,
+            &args,
+            &env,
+            cwd,
+            None,
+            RunLimits::new(timeout_secs, &req.control),
+        )?;
         parse_generic_cli_chat_output(
             "agy-cli",
             ProviderKind::AgyCli,
@@ -1545,14 +1555,17 @@ impl CliAgentAdapter for AgyAdapter {
             None,
         );
         let start = Instant::now();
-        let out = run_cli_bounded(
+        let out = run_cli_controlled(
             "agy-cli",
             bin,
             &args,
             &env,
             Some(&req.workspace),
             None,
-            req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS),
+            RunLimits::new(
+                req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS),
+                &req.control,
+            ),
         )?;
         let latency_ms = start.elapsed().as_millis() as u64;
         let code = out.status.code().unwrap_or(1);
@@ -1794,14 +1807,14 @@ impl CliAgentAdapter for ClaudeAdapter {
             args
         };
 
-        let mut out = run_cli_bounded(
+        let mut out = run_cli_controlled(
             "claude-cli",
             bin,
             &build_args(use_perm_prompts, use_effort, use_prompt_file),
             &env,
             Some(&req.workspace),
             Some(req.user_prompt.as_bytes()),
-            timeout_secs,
+            RunLimits::new(timeout_secs, &req.control),
         )?;
 
         for _ in 0..3 {
@@ -1846,14 +1859,14 @@ impl CliAgentAdapter for ClaudeAdapter {
                 .saturating_duration_since(Instant::now())
                 .as_secs()
                 .max(1);
-            out = run_cli_bounded(
+            out = run_cli_controlled(
                 "claude-cli",
                 bin,
                 &build_args(use_perm_prompts, use_effort, use_prompt_file),
                 &env,
                 Some(&req.workspace),
                 Some(req.user_prompt.as_bytes()),
-                remaining,
+                RunLimits::new(remaining, &req.control),
             )?;
         }
         drop(prompt_guard);
@@ -2050,14 +2063,14 @@ impl CliAgentAdapter for CodexAdapter {
                 ),
             },
         );
-        let out = run_cli_bounded(
+        let out = run_cli_controlled(
             "codex-cli",
             bin,
             &args,
             &env,
             cwd,
             Some(stdin_prompt.as_bytes()),
-            timeout_secs,
+            RunLimits::new(timeout_secs, &req.control),
         )?;
         let file_text = out_file.read_to_string();
         drop(out_file);
@@ -2160,14 +2173,17 @@ impl CliAgentAdapter for CodexAdapter {
         );
         let stdin_prompt = compose_cli_prompt(&req.system_prompt, &req.user_prompt);
         let start = Instant::now();
-        let out = run_cli_bounded(
+        let out = run_cli_controlled(
             "codex-cli",
             bin,
             &args,
             &env,
             Some(&req.workspace),
             Some(stdin_prompt.as_bytes()),
-            req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS),
+            RunLimits::new(
+                req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS),
+                &req.control,
+            ),
         )?;
         let latency_ms = start.elapsed().as_millis() as u64;
         let file_text = out_file.read_to_string();
@@ -2485,14 +2501,14 @@ impl CliAgentAdapter for JeoAdapter {
                 ),
             },
         );
-        let out = run_cli_bounded(
+        let out = run_cli_controlled(
             "jeo-cli",
             bin,
             &args,
             &env,
             cwd,
             Some(prompt.as_bytes()),
-            timeout_secs,
+            RunLimits::new(timeout_secs, &req.control),
         )?;
         parse_generic_cli_chat_output(
             "jeo-cli",
@@ -2547,14 +2563,17 @@ impl CliAgentAdapter for JeoAdapter {
             None,
         );
         let start = Instant::now();
-        let out = run_cli_bounded(
+        let out = run_cli_controlled(
             "jeo-cli",
             bin,
             &args,
             &env,
             Some(&req.workspace),
             None,
-            req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS),
+            RunLimits::new(
+                req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS),
+                &req.control,
+            ),
         )?;
         let latency_ms = start.elapsed().as_millis() as u64;
         let code = out.status.code().unwrap_or(1);
@@ -2705,7 +2724,7 @@ impl CliAgentAdapter for GeminiAdapter {
                 message: "failed to construct gemini chat argv".to_string(),
                 retryable: false,
             })?;
-        let out = run_cli_bounded(
+        let out = run_cli_controlled(
             "gemini-cli",
             bin,
             &args,
@@ -2715,9 +2734,12 @@ impl CliAgentAdapter for GeminiAdapter {
                 .map(Path::new)
                 .filter(|p| p.is_dir()),
             None,
-            req.timeout_secs
-                .unwrap_or(DEFAULT_CLI_TIMEOUT_SECS)
-                .clamp(1, MAX_CLI_TIMEOUT_SECS),
+            RunLimits::new(
+                req.timeout_secs
+                    .unwrap_or(DEFAULT_CLI_TIMEOUT_SECS)
+                    .clamp(1, MAX_CLI_TIMEOUT_SECS),
+                &req.control,
+            ),
         )?;
         parse_generic_cli_chat_output(
             "gemini-cli",
@@ -2774,14 +2796,17 @@ impl CliAgentAdapter for GeminiAdapter {
             None,
         );
         let start = Instant::now();
-        let out = run_cli_bounded(
+        let out = run_cli_controlled(
             "gemini-cli",
             bin,
             &args,
             &env,
             Some(&req.workspace),
             None,
-            req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS),
+            RunLimits::new(
+                req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS),
+                &req.control,
+            ),
         )?;
         let latency_ms = start.elapsed().as_millis() as u64;
         let code = out.status.code().unwrap_or(1);
@@ -3018,14 +3043,17 @@ impl CliAgentAdapter for OpenCodeAdapter {
             None,
         );
         let start = Instant::now();
-        let out = run_cli_bounded(
+        let out = run_cli_controlled(
             "opencode-cli",
             bin,
             &args,
             &env,
             Some(&req.workspace),
             None,
-            req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS),
+            RunLimits::new(
+                req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS),
+                &req.control,
+            ),
         )?;
         let latency_ms = start.elapsed().as_millis() as u64;
         let code = out.status.code().unwrap_or(1);
@@ -3172,7 +3200,7 @@ impl CliAgentAdapter for PiAdapter {
             })?;
         // `pi -p --mode json --no-session --no-tools` empirically accepts piped stdin.
         let prompt = compose_cli_prompt(&req.system_prompt, &build_claude_cli_stdin_prompt(req));
-        let out = run_cli_bounded(
+        let out = run_cli_controlled(
             "pi-cli",
             bin,
             &args,
@@ -3182,9 +3210,12 @@ impl CliAgentAdapter for PiAdapter {
                 .map(Path::new)
                 .filter(|p| p.is_dir()),
             Some(prompt.as_bytes()),
-            req.timeout_secs
-                .unwrap_or(DEFAULT_CLI_TIMEOUT_SECS)
-                .clamp(1, MAX_CLI_TIMEOUT_SECS),
+            RunLimits::new(
+                req.timeout_secs
+                    .unwrap_or(DEFAULT_CLI_TIMEOUT_SECS)
+                    .clamp(1, MAX_CLI_TIMEOUT_SECS),
+                &req.control,
+            ),
         )?;
         parse_ndjson_cli_output(
             "pi-cli",
@@ -3238,14 +3269,17 @@ impl CliAgentAdapter for PiAdapter {
             None,
         );
         let start = Instant::now();
-        let out = run_cli_bounded(
+        let out = run_cli_controlled(
             "pi-cli",
             bin,
             &args,
             &env,
             Some(&req.workspace),
             Some(prompt.as_bytes()),
-            req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS),
+            RunLimits::new(
+                req.timeout_secs.clamp(1, MAX_CLI_TIMEOUT_SECS),
+                &req.control,
+            ),
         )?;
         let latency_ms = start.elapsed().as_millis() as u64;
         let code = out.status.code().unwrap_or(1);
@@ -3874,6 +3908,7 @@ impl AgentLoginManager {
         agent: CliAgentKind,
         req: &ChatRequest,
     ) -> Result<ChatResponse, AiError> {
+        ensure_chat_provider_allowed(req, agent.provider_name())?;
         let adapter = adapter_for(agent);
         let bin = self.overrides.resolve_bin(agent);
         adapter.chat(&bin, req)
@@ -4323,6 +4358,7 @@ exit 1"#,
                     timeout_secs: 5,
                     claude_config_dir: None,
                     profile_dir: None,
+                    control: RunControl::default(),
                 },
             )
             .unwrap();
@@ -4341,6 +4377,7 @@ exit 1"#,
                     timeout_secs: 5,
                     claude_config_dir: None,
                     profile_dir: None,
+                    control: RunControl::default(),
                 },
             )
             .unwrap();
@@ -4359,6 +4396,7 @@ exit 1"#,
                     timeout_secs: 5,
                     claude_config_dir: None,
                     profile_dir: None,
+                    control: RunControl::default(),
                 },
             )
             .unwrap();
@@ -4397,6 +4435,7 @@ exit 1"#,
                     timeout_secs: 1,
                     claude_config_dir: None,
                     profile_dir: None,
+                    control: RunControl::default(),
                 },
             )
             .unwrap_err();
@@ -4593,6 +4632,7 @@ esac"#,
                     timeout_secs: 5,
                     claude_config_dir: None,
                     profile_dir: None,
+                    control: RunControl::default(),
                 },
             )
             .unwrap_err();

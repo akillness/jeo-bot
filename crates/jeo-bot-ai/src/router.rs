@@ -3,9 +3,10 @@
 //! SSRF host pinning, and metadata-only audit persistence.
 
 use crate::{
-    emit_progress, is_context_overflow_raw, is_retryable_cli_error_raw, probe_claude_cli_with_bin,
-    scrub_key, AgentBinaryOverrides, AgentLoginManager, AiError, AiRouter, ChatRequest,
-    ChatResponse, ProviderKind, DEFAULT_CLAUDE_BIN, MAX_CLI_TIMEOUT_SECS,
+    chat_provider_allowed, emit_progress, ensure_chat_provider_allowed, is_context_overflow_raw,
+    is_retryable_cli_error_raw, probe_claude_cli_with_bin, scrub_key, AgentBinaryOverrides,
+    AgentLoginManager, AiError, AiRouter, ChatRequest, ChatResponse, ProviderKind,
+    DEFAULT_CLAUDE_BIN, MAX_CLI_TIMEOUT_SECS,
 };
 use chrono::{DateTime, Utc};
 use jeo_bot_jev::{cap_thinking_level, jev_route_model, JevRouter};
@@ -21,6 +22,7 @@ use jeo_bot_types::{
     RouteCandidateInfo, RouteDecision, RouterAttemptRecord, RouterConfig, RouterExecutionTrace,
     RouterHealthRow, RouterProfile, RoutingStrategy, TaskKind, TaskProgressSignal, ThinkingLevel,
 };
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -1865,14 +1867,36 @@ impl SmartRouterProvider {
                 .unwrap_or_else(|e| e.into_inner()) = None;
             (None, None)
         };
-        let (decision, candidates) = self.plan_routes_with_profile(
-            cfg,
+        // Filtered before planning: planning falls back to a route in cooldown only when no
+        // other route is left, and a route with tools must not count as one.
+        let (allowed_cfg, refused) = split_off_routes_with_tools(req, cfg)?;
+        let (mut decision, candidates) = self.plan_routes_with_profile(
+            &allowed_cfg,
             &req.user_prompt,
             req.router_profile.or(jev_profile),
             req.dry_run,
             req.claude_config_dir.as_deref(),
             req.profile_dir.as_deref(),
         )?;
+        if candidates.is_empty() && !refused.is_empty() {
+            return Err(AiError::Router(format!(
+                "no agent without tools is available for prompts from {}; log in to claude, pi or jeo, or configure an API provider",
+                req.origin
+            )));
+        }
+        decision
+            .candidates
+            .extend(refused.iter().map(|route| RouteCandidateInfo {
+                provider: route.provider.clone(),
+                model: route.model.clone(),
+                priority: route.priority,
+                cost_tier: route.cost_tier,
+                max_context_tokens: route.max_context_tokens,
+                available: false,
+                in_cooldown: false,
+                cooldown_until: None,
+                reason: format!("not allowed for prompts from {}: runs tools", req.origin),
+            }));
 
         let requested_is_auto = match req.thinking {
             Some(ThinkingLevel::Auto) => true,
@@ -1970,7 +1994,7 @@ impl SmartRouterProvider {
         let max_hops = clamp_fallback_hops(cfg.max_fallback_hops) as usize;
         let total_timeout_secs = self.resolve_total_timeout_secs(cfg.default_timeout_secs, req);
         let overall_start = Instant::now();
-        let deadline = overall_start + Duration::from_secs(total_timeout_secs);
+        let deadline = overall_start + req.control.clamp(Duration::from_secs(total_timeout_secs));
 
         let mut attempts: Vec<RouterAttemptRecord> = Vec::new();
         let mut last_err: Option<AiError> = None;
@@ -1978,6 +2002,10 @@ impl SmartRouterProvider {
         let mut idx = 0usize;
 
         while idx < candidates.len() && hop_count < max_hops {
+            if req.control.cancel.is_cancelled() {
+                last_err = Some(AiError::Cancelled { provider: "router" });
+                break;
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 last_err = Some(AiError::Timeout {
@@ -2182,6 +2210,9 @@ impl SmartRouterProvider {
                 "route '{}/{}' is disabled",
                 route.provider, route.model
             )));
+        }
+        if let Some(kind) = CliAgentKind::from_provider_name(&route.provider) {
+            ensure_chat_provider_allowed(req, kind.provider_name())?;
         }
         let route_health_key_pair = self.resolved_route_health_key(route);
         if self.home.db_path().exists() {
@@ -2647,6 +2678,36 @@ fn classify_failure_for_route(
     classify_failure(err)
 }
 
+/// The router config without the routes this request's origin may not reach, and those
+/// routes. Fails when no enabled route is left because of that.
+fn split_off_routes_with_tools<'c>(
+    req: &ChatRequest,
+    cfg: &'c RouterConfig,
+) -> Result<(Cow<'c, RouterConfig>, Vec<ProviderRouteEntry>), AiError> {
+    let (allowed, refused): (Vec<_>, Vec<_>) = cfg
+        .routes
+        .iter()
+        .cloned()
+        .partition(|r| chat_provider_allowed(req.origin, &r.provider));
+    if refused.is_empty() {
+        return Ok((Cow::Borrowed(cfg), refused));
+    }
+    if !allowed.iter().any(|r| r.enabled) {
+        if let Some(agent) = refused
+            .iter()
+            .filter(|r| r.enabled)
+            .find_map(|r| CliAgentKind::from_provider_name(&r.provider))
+        {
+            ensure_chat_provider_allowed(req, agent.provider_name())?;
+        }
+    }
+    let allowed_cfg = RouterConfig {
+        routes: allowed,
+        ..cfg.clone()
+    };
+    Ok((Cow::Owned(allowed_cfg), refused))
+}
+
 fn classify_failure(err: &AiError) -> FailureAction {
     match err {
         AiError::HttpStatus {
@@ -2680,7 +2741,10 @@ fn classify_failure(err: &AiError) -> FailureAction {
         AiError::MissingApiKey(_, _)
         | AiError::NotInstalled { .. }
         | AiError::NotAuthenticated { .. } => FailureAction::FailoverRecordHealth,
-        AiError::NoProviderConfigured(_) | AiError::Router(_) => FailureAction::StopNoRetry,
+        AiError::NoProviderConfigured(_)
+        | AiError::Router(_)
+        | AiError::Cancelled { .. }
+        | AiError::ToollessChatRequired { .. } => FailureAction::StopNoRetry,
     }
 }
 
@@ -2696,6 +2760,8 @@ fn failure_code(err: &AiError) -> String {
         AiError::NoProviderConfigured(_) => "no_provider".to_string(),
         AiError::BadResponse { .. } => "bad_response".to_string(),
         AiError::Router(_) => "router_error".to_string(),
+        AiError::Cancelled { .. } => "cancelled".to_string(),
+        AiError::ToollessChatRequired { .. } => "toolless_chat_required".to_string(),
     }
 }
 

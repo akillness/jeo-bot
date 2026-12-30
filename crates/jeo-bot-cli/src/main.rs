@@ -3373,6 +3373,7 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
         history: Vec::new(),
         progress_tx: None,
         http_origin: false,
+        ..AskOptions::default()
     })
 }
 

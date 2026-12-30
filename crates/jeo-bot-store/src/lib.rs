@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod engine_state;
+pub use engine_state::*;
 mod team;
 pub use team::*;
 
@@ -3710,6 +3712,19 @@ impl StateDb {
         })
     }
 
+    /// Whether this process still runs the task. A plain read, so it can be polled.
+    pub fn is_task_running_here(&self, task_id: u64) -> Result<bool, StoreError> {
+        let id_i64 = i64::try_from(task_id)
+            .map_err(|_| StoreError::InvalidArg("task_id out of range".into()))?;
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM tasks WHERE id = ?1 AND state = 'running' AND owner_pid = ?2
+             )",
+            params![id_i64, i64::from(std::process::id())],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Renew a running task's lease TTL and `updated_at` timestamp for the owning PID
     /// without altering `in_proc_leases` thread ownership (safe from heartbeat/bridge threads).
     /// Only renews `bot_leases` when the task is still `'running'` and owned by this PID.
@@ -3970,6 +3985,7 @@ impl StateDb {
                 "DELETE FROM bot_room_messages WHERE room_id = ?1",
                 params![room_id],
             )?;
+            engine_state::delete_room_events_in_conn(conn, room_id)?;
             conn.execute(
                 "DELETE FROM bot_room_members WHERE room_id = ?1",
                 params![room_id],
@@ -4173,8 +4189,6 @@ impl StateDb {
         root_human_seq: u64,
     ) -> Result<Option<RoomHandoff>, StoreError> {
         let ts = now_iso();
-        let stale_cutoff = chrono::Utc::now() - chrono::Duration::minutes(10);
-        let stale_cutoff_iso = stale_cutoff.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         self.with_savepoint("sp_claim_handoff", |conn| {
             let stopped: u64 = conn
                 .query_row(
@@ -4184,26 +4198,7 @@ impl StateDb {
                 )
                 .optional()?
                 .ok_or_else(|| StoreError::RoomNotFound(room_id.to_string()))?;
-            conn.execute(
-                "UPDATE bot_room_handoffs
-                 SET status = 'dead_mail', error = 'stale_running_handoff_reaped', updated_at = ?2
-                 WHERE room_id = ?1 AND status = 'running' AND updated_at < ?3",
-                params![room_id, ts, stale_cutoff_iso],
-            )?;
-            conn.execute(
-                "UPDATE bot_room_handoffs
-                 SET status = 'dead_mail', error = 'stale_queued_handoff_reaped', updated_at = ?2
-                 WHERE room_id = ?1
-                   AND status = 'queued'
-                   AND updated_at < ?3
-                   AND NOT EXISTS (
-                       SELECT 1 FROM bot_room_handoffs r
-                       WHERE r.room_id = bot_room_handoffs.room_id
-                         AND r.root_human_seq = bot_room_handoffs.root_human_seq
-                         AND r.status = 'running'
-                   )",
-                params![room_id, ts, stale_cutoff_iso],
-            )?;
+            self.reap_abandoned_handoffs_in_conn(conn, room_id, root_human_seq, &ts)?;
             let row: Option<(String, u64, String, u64, u32, String)> = conn
                 .query_row(
                     "SELECT id, source_seq, to_bot, root_human_seq, hop, created_at
@@ -5587,6 +5582,7 @@ impl StateDb {
     pub fn remove_channel(&self, name: &str) -> Result<bool, StoreError> {
         self.with_savepoint("sp_remove_channel", |conn| {
             let count = conn.execute("DELETE FROM channels WHERE name = ?1", params![name])?;
+            engine_state::delete_slack_threads_in_conn(conn, name)?;
             Ok(count > 0)
         })
     }
@@ -5647,6 +5643,7 @@ impl StateDb {
                 "DELETE FROM channel_cursors WHERE channel_name = ?1",
                 params![name],
             )?;
+            engine_state::delete_slack_threads_in_conn(conn, name)?;
             Ok(deleted > 0)
         })
     }
@@ -6263,11 +6260,12 @@ impl StateDb {
         })
     }
 
+    /// Whether a queued task may start now, see `STARTABLE_TASK_SQL`.
     pub fn has_queued_task(&self) -> Result<bool, StoreError> {
         let found: Option<i64> = self
             .conn
             .query_row(
-                "SELECT 1 FROM tasks WHERE state = 'queued' LIMIT 1",
+                &format!("SELECT 1 FROM tasks WHERE {STARTABLE_TASK_SQL} LIMIT 1"),
                 [],
                 |r| r.get(0),
             )
@@ -6275,7 +6273,7 @@ impl StateDb {
         Ok(found.is_some())
     }
 
-    /// Atomically claim the next queued task AND acquire its `bot_leases` row
+    /// Atomically claim the next task that may start (see `STARTABLE_TASK_SQL`) AND acquire its `bot_leases` row
     /// (plus in-process lease map entry) inside the same `BEGIN IMMEDIATE` transaction
     /// so a concurrent startup recovery pass can never false-fail a just-claimed task.
     /// When `only_dry_run` is `true`, only queued tasks with persisted `dry_run == true`
@@ -6305,9 +6303,11 @@ impl StateDb {
                 return Ok(None);
             }
             let candidates: Vec<(i64, Option<String>, bool)> = {
-                let mut stmt = conn.prepare(
-                    "SELECT id, options_json, delegation_id IS NOT NULL FROM tasks WHERE state = 'queued' ORDER BY created_at ASC, id ASC LIMIT ?1",
-                )?;
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT id, options_json, delegation_id IS NOT NULL FROM tasks
+                     WHERE {STARTABLE_TASK_SQL}
+                     ORDER BY created_at ASC, id ASC LIMIT ?1"
+                ))?;
                 let rows = stmt.query_map(params![i64::from(MAX_TASK_QUEUE_DEPTH)], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })?;
@@ -6396,7 +6396,10 @@ impl StateDb {
             }
             let next_id: Option<i64> = conn
                 .query_row(
-                    "SELECT id FROM tasks WHERE state = 'queued' ORDER BY created_at ASC, id ASC LIMIT 1",
+                    &format!(
+                        "SELECT id FROM tasks WHERE {STARTABLE_TASK_SQL}
+                         ORDER BY created_at ASC, id ASC LIMIT 1"
+                    ),
                     [],
                     |r| r.get(0),
                 )
@@ -7094,10 +7097,23 @@ impl StateDb {
         })
     }
 
+    /// Fail running tasks whose worker is gone. A task of another live process is failed
+    /// only after its heartbeat stayed away for `STALE_OWNER_GRACE` while we watched: after
+    /// a sleep every lease looks expired until the owners had time to renew it.
     pub fn recover_stale_running_tasks(
         &self,
         current_pid: u32,
         stale_after_secs: i64,
+    ) -> Result<Vec<TaskRecord>, StoreError> {
+        self.recover_stale_running_tasks_after(current_pid, stale_after_secs, STALE_OWNER_GRACE)
+    }
+
+    /// `recover_stale_running_tasks` with another grace period for live owners.
+    pub fn recover_stale_running_tasks_after(
+        &self,
+        current_pid: u32,
+        stale_after_secs: i64,
+        owner_grace: std::time::Duration,
     ) -> Result<Vec<TaskRecord>, StoreError> {
         let now = Utc::now();
         let now_ms_val = now.timestamp_millis();
@@ -7114,6 +7130,7 @@ impl StateDb {
                 rows.collect::<Result<Vec<_>, _>>()?
             };
 
+            let mut silent = engine_state::SilentOwners::default();
             let mut recovered = Vec::new();
             for (task_id, owner_pid, updated_at) in candidates {
                 let lease_key = format!("task-run:{task_id}");
@@ -7136,12 +7153,26 @@ impl StateDb {
                     .map(|dt| dt.with_timezone(&Utc) <= cutoff)
                     .unwrap_or(true);
 
-                // Protect active in-process tasks unless both lease vanished and updated_at is stale.
-                if owner_is_self && in_proc_active && (has_live_lease || !is_stale_time) {
+                // Our own worker removes the in-process entry when it ends or panics, so it
+                // is alive, however old the wall-clock marks look.
+                if owner_is_self && in_proc_active {
                     continue;
                 }
                 // Protect live heartbeating tasks in other processes only while the owner PID is alive.
                 if !owner_is_null && !owner_is_self && has_live_lease && foreign_owner_alive {
+                    continue;
+                }
+
+                if !owner_is_null
+                    && !owner_is_self
+                    && foreign_owner_alive
+                    && !silent.is_silent_for(
+                        self,
+                        task_id,
+                        (owner_pid, updated_at, lease_row.map(|(_, expires)| expires)),
+                        owner_grace,
+                    )
+                {
                     continue;
                 }
 
@@ -7194,6 +7225,7 @@ impl StateDb {
                     recovered.push(rec);
                 }
             }
+            silent.finish(self);
             Ok(recovered)
         })
     }
@@ -9361,7 +9393,14 @@ mod tests {
             )
             .unwrap();
 
-        let recovered = db.recover_stale_running_tasks(current_pid, 300).unwrap();
+        // Tasks of a live process without a valid lease get one grace period first.
+        let mut recovered = db.recover_stale_running_tasks(current_pid, 300).unwrap();
+        let first_ids: Vec<u64> = recovered.iter().map(|t| t.id).collect();
+        assert_eq!(first_ids, [t_self.id, t_null_owner.id]);
+        recovered.extend(
+            db.recover_stale_running_tasks_after(current_pid, 300, std::time::Duration::ZERO)
+                .unwrap(),
+        );
         let rec_ids: std::collections::BTreeSet<u64> = recovered.iter().map(|t| t.id).collect();
         assert!(!rec_ids.contains(&t_live.id));
         // A live lease from another process protects even a long-running task past stale_after_secs.
@@ -9701,6 +9740,7 @@ mod tests {
         let opts = TaskExecutionOptions {
             dry_run: true,
             timeout_secs: Some(45),
+            ask_timeout_secs: Some(90),
             claude_config_dir: Some("/tmp/cfg".into()),
             skills_dirs: vec!["/tmp/skills".into()],
             mock_replies: mocks,
@@ -9709,6 +9749,7 @@ mod tests {
             managed_account: None,
             workspace_override: None,
             confirm_owner: false,
+            origin: Some(jeo_bot_types::RequestOrigin::Channel),
             delegation: None,
         };
         let created = db

@@ -2,8 +2,8 @@
 
 use crate::{BotOrchestrator, BotsError, SubmitTaskOptions};
 use jeo_bot_ai::{
-    default_route_for_provider, AgentBinaryOverrides, AgentLoginManager, AiError, CliCodingRequest,
-    SmartRouterProvider,
+    default_route_for_provider, prompt_with_history, AgentBinaryOverrides, AgentLoginManager,
+    AiError, ChatMessage, CliCodingRequest, RunControl, SmartRouterProvider,
 };
 use jeo_bot_policy::{
     clamp_fallback_hops, compute_jev_receipt_v2, evaluate_coding_agent_policy, redact_secrets,
@@ -17,8 +17,8 @@ use jeo_bot_types::{
     mask_email_in_text, reconcile_model_for_status, redact_workspace_display, sanitize_agent_text,
     AgentAuthStatus, AgentModelInfo, AgentRole, CliAgentKind, CodingExecutionPlan, CodingRunResult,
     ExecutionMode, JevAttestationTier, JevBackendKind, LoginRouterSnapshot, ManagedAccountEntry,
-    ManagedAccountSummary, OrcaAccountSummary, RouterConfig, RouterProfile, RoutingStrategy,
-    ThinkingLevel,
+    ManagedAccountSummary, OrcaAccountSummary, RequestOrigin, RouterConfig, RouterProfile,
+    RoutingStrategy, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -132,6 +132,20 @@ pub struct CodingTaskOptions {
     pub confirm_owner: bool,
     pub http_origin: bool,
     pub claude_config_dir: Option<String>,
+}
+
+/// Where a coding run comes from; the default is a one-shot run started by the owner.
+#[derive(Debug, Clone, Default)]
+pub struct CodingRunContext {
+    /// Cancel token and deadline of the whole run, including every agent candidate.
+    pub control: RunControl,
+    /// Earlier turns of the conversation, oldest first. The agent gets a bounded, redacted
+    /// and fenced copy in front of the prompt.
+    pub history: Vec<ChatMessage>,
+    pub origin: RequestOrigin,
+    /// The run already belongs to a task. A needed confirmation is only reported, and the
+    /// caller parks its task, instead of creating a second one.
+    pub inside_task: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1729,6 +1743,18 @@ impl BotOrchestrator {
         prompt: &str,
         opts: &CodingTaskOptions,
     ) -> Result<CodingRunResult, BotsError> {
+        self.run_coding_agent_task_in(bins, prompt, opts, &CodingRunContext::default())
+    }
+
+    /// [`Self::run_coding_agent_task_with_bins`] as part of a conversation, a task, or
+    /// something that can be cancelled.
+    pub fn run_coding_agent_task_in(
+        &self,
+        bins: &AgentBinaryOverrides,
+        prompt: &str,
+        opts: &CodingTaskOptions,
+        ctx: &CodingRunContext,
+    ) -> Result<CodingRunResult, BotsError> {
         let trimmed_prompt = prompt.trim();
         if trimmed_prompt.is_empty() {
             return Err(BotsError::InvalidArg(
@@ -1882,7 +1908,7 @@ impl BotOrchestrator {
                 .reason
                 .clone()
                 .unwrap_or_else(|| "write-capable coding run requires --confirm-owner".to_string());
-            let task_id = if let Some(ref b) = bot {
+            let task_id = if let Some(b) = bot.as_ref().filter(|_| !ctx.inside_task) {
                 let mut ask = crate::AskOptions {
                     agent: Some(primary_agent),
                     role: Some(AgentRole::Coding),
@@ -1892,6 +1918,7 @@ impl BotOrchestrator {
                     workspace_override: Some(canonical_ws.clone()),
                     timeout_secs: opts.timeout_secs,
                     claude_config_dir: opts.claude_config_dir.clone(),
+                    origin: ctx.origin,
                     ..Default::default()
                 };
                 ask.dry_run = false;
@@ -1943,6 +1970,7 @@ impl BotOrchestrator {
         let timeout_secs = opts.timeout_secs.unwrap_or(DEFAULT_CODING_TIMEOUT_SECS);
         let overall_start = Instant::now();
         let mut last_err: Option<AiError> = None;
+        let user_prompt = prompt_with_history(&ctx.history, trimmed_prompt);
 
         for (idx, (cand_agent, cand_model)) in candidates.iter().enumerate() {
             let bot_pin = bot.as_ref().and_then(|b| b.managed_account.as_deref());
@@ -1956,11 +1984,12 @@ impl BotOrchestrator {
                 model: cand_model.clone(),
                 workspace: canonical_ws.clone(),
                 system_prompt: system_prompt.clone(),
-                user_prompt: trimmed_prompt.to_string(),
+                user_prompt: user_prompt.clone(),
                 thinking,
-                timeout_secs,
+                timeout_secs: ctx.control.clamp_secs(timeout_secs),
                 claude_config_dir: opts.claude_config_dir.clone(),
                 profile_dir,
+                control: ctx.control.clone(),
             };
             let cand_plan = mgr.build_coding_plan(
                 *cand_agent,
@@ -2027,7 +2056,8 @@ impl BotOrchestrator {
                 }
                 Err(err) => {
                     let retryable = is_retryable_coding_error(&err);
-                    if let Ok(db) = self.home.open_db() {
+                    let cancelled = matches!(err, AiError::Cancelled { .. });
+                    if let Some(db) = (!cancelled).then(|| self.home.open_db().ok()).flatten() {
                         let _ = db.record_router_failure(
                             cand_agent.provider_name(),
                             cand_model.as_deref().unwrap_or("default"),
@@ -2046,6 +2076,7 @@ impl BotOrchestrator {
         }
 
         let err_msg = last_err
+            .as_ref()
             .map(|e| sanitize_line(&e.to_string()))
             .unwrap_or_else(|| "coding agent execution failed".to_string());
         self.record_coding_audit(
@@ -2056,6 +2087,10 @@ impl BotOrchestrator {
             false,
             Some(&err_msg),
         );
+        // Callers tell a stopped or timed out run from a failed one by these two.
+        if let Some(e @ (AiError::Cancelled { .. } | AiError::Timeout { .. })) = last_err {
+            return Err(BotsError::Ai(e));
+        }
         Err(BotsError::Ai(AiError::Cli {
             provider: primary_agent.provider_name(),
             message: err_msg,

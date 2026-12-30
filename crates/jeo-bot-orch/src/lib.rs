@@ -15,9 +15,9 @@ use jeo_bot_policy::{
     verify_slack_signature, MAX_CHANNEL_WEBHOOK_BODY_BYTES, MAX_PROXY_REQUEST_BODY_BYTES,
 };
 use jeo_bot_store::{
-    random_hex, write_private_file, BotHome, StoreError, CHANNEL_EVENTS_MAX_PER_CHANNEL,
+    random_hex, write_private_file, BotHome, StateDb, StoreError, CHANNEL_EVENTS_MAX_PER_CHANNEL,
 };
-use jeo_bot_types::{ChannelConfig, ChannelKind, OrchBackendKind};
+use jeo_bot_types::{ChannelConfig, ChannelKind, OrchBackendKind, RequestOrigin};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -526,6 +526,22 @@ fn format_sanitized_failure_notice(bot_slug: &str, err: &str) -> String {
     format!("Unable to complete request for '{bot_slug}': {short}")
 }
 
+/// The 503 for a bot that cannot serve its channel is seen by the platform only. Tell the
+/// owner why the bot is silent.
+fn audit_refused_ingress(db: &StateDb, channel: &ChannelConfig, reason: &str) {
+    let _ = db.append_audit_event(
+        "channel",
+        "ingress_refused",
+        Some(&channel.bot_slug),
+        channel.room_id.as_deref(),
+        json!({
+            "channel": channel.name,
+            "kind": channel.kind.as_str(),
+            "error": redact_secrets(reason).text,
+        }),
+    );
+}
+
 struct DeadlineReader {
     stream: TcpStream,
     deadline: Instant,
@@ -594,6 +610,8 @@ pub fn bind_server(
 }
 
 pub fn serve_forever(home: BotHome, cfg: ServeConfig) -> Result<(), OrchError> {
+    // This daemon has no task executor, which would do this elsewhere.
+    let _ = BotOrchestrator::new(home.clone()).recover_orphan_room_handoffs();
     if cfg.enable_ui {
         let (listener, addr, token) = ui::resolve_ui_serve_bind(&home, &cfg)?;
         eprintln!(
@@ -1578,6 +1596,7 @@ fn handle_connection(
                 &AskOptions {
                     dry_run,
                     http_origin: true,
+                    origin: RequestOrigin::ApiToken,
                     confirm_owner: false,
                     ..Default::default()
                 },
@@ -2180,6 +2199,7 @@ fn handle_slack_events(
     };
     let has_provider_env = resolve_has_provider_env(runtime);
     if let Err(e) = orch.validate_channel_live_provider(&channel, has_provider_env) {
+        audit_refused_ingress(&db, &channel, &e.to_string());
         return write_http_json_and_close(
             stream,
             503,
@@ -2602,6 +2622,7 @@ fn handle_discord_interactions(
     };
     let has_provider_env = resolve_has_provider_env(runtime);
     if let Err(e) = orch.validate_channel_live_provider(&channel, has_provider_env) {
+        audit_refused_ingress(&db, &channel, &e.to_string());
         return write_http_json_and_close(
             stream,
             503,
@@ -4268,6 +4289,7 @@ mod tests {
             has_provider_env_override: Some(false),
             ..Default::default()
         };
+        let audit_home = home.clone();
         let server = thread::spawn(move || {
             let _ = serve_with_runtime(home, listener, token, 100, Some(14), runtime);
         });
@@ -4337,6 +4359,13 @@ mod tests {
         );
         assert!(r_np.starts_with("HTTP/1.1 503"), "got: {r_np}");
         assert!(r_np.contains("no_provider_configured"), "got: {r_np}");
+        // Slack keeps that answer to itself, so the owner finds the reason in the audit log.
+        let audit = audit_home.open_db().unwrap().list_audit_events(20).unwrap();
+        let refused = audit
+            .iter()
+            .find(|e| e.action == "ingress_refused")
+            .unwrap();
+        assert_eq!(refused.detail["channel"], "ch-np", "{refused:?}");
 
         // 5..14. R2-L8: 10 consecutive full 300 KiB POSTs cleanly return 413 without TCP RST.
         let big_body = "x".repeat(300_000);
