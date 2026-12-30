@@ -1045,3 +1045,10 @@ test("a task that the server does not have leaves the page", async () => {
     }
   }
 });
+
+test("a page under an address that is no longer the saved one says so", () => {
+  for (const [lang, sentence] of [["en", /^The address of this page is not the one saved in JeoBts\./], ["ko", /^이 페이지의 주소가 JeoBts에 저장된 주소와 다릅니다\./]]) {
+    const { page } = pageParts([...BASICS, "isTaskGone", "extractErrMsg"], {}, lang);
+    assert.match(page.extractErrMsg({ error: "invalid_host" }, 403), sentence);
+  }
+});
