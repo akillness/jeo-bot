@@ -164,7 +164,9 @@ impl FromStr for ProviderKind {
 pub enum AiError {
     #[error("missing API key env var '{0}' for provider '{1}'")]
     MissingApiKey(&'static str, &'static str),
-    #[error("no LLM provider configured for bot '{0}': run `jbs auth login <agent>` (OAuth) or `jbs provider set <provider> ...` (API), or set --provider on the bot")]
+    /// No sign-in, API key or local model at all. Holds the bot that was asked. Every text the
+    /// owner sees starts with the same words; the Web UI recognizes them.
+    #[error("no AI is connected, so there is no answer. Connect one with `jbs login` (sign in, API key or local model) or in the Web UI under Providers & JEV. `jbs provider list` shows what is ready.")]
     NoProviderConfigured(String),
     #[error("http error from provider '{provider}': {message}")]
     Http {
@@ -256,8 +258,6 @@ pub struct ChatRequest {
     pub workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
-    #[serde(default)]
-    pub fail_on_unconfigured_provider: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<Vec<ChatMessage>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1206,10 +1206,8 @@ impl AiRouter {
         if self.read_env("VLLM_BASE_URL").is_some() {
             return Ok(ProviderKind::Vllm);
         }
-        if req.fail_on_unconfigured_provider {
-            return Err(AiError::NoProviderConfigured(req.bot_slug.clone()));
-        }
-        Ok(ProviderKind::Mock)
+        // Sample text is only for dry runs and for bots that ask for `mock` by name.
+        Err(AiError::NoProviderConfigured(req.bot_slug.clone()))
     }
 
     fn effective_claude_bin(&self) -> String {
@@ -1273,14 +1271,8 @@ impl AiRouter {
         if check_env("VLLM_BASE_URL") {
             return Ok(ProviderKind::Vllm);
         }
-        if req.fail_on_unconfigured_provider {
-            return Err(AiError::NoProviderConfigured(req.bot_slug.clone()));
-        }
-        Ok(ProviderKind::Mock)
-    }
-
-    pub fn resolve_provider(req: &ChatRequest) -> ProviderKind {
-        Self::resolve_provider_checked(req).unwrap_or(ProviderKind::Mock)
+        // Sample text is only for dry runs and for bots that ask for `mock` by name.
+        Err(AiError::NoProviderConfigured(req.bot_slug.clone()))
     }
 
     pub fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, AiError> {
@@ -4014,11 +4006,10 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
     }
 
     #[test]
-    fn unconfigured_provider_fails_closed_when_required() {
+    fn a_live_request_without_any_ai_fails_and_gives_no_sample_text() {
         let no_env = |_: &str| false;
         let req = ChatRequest {
             bot_slug: "np".into(),
-            fail_on_unconfigured_provider: true,
             ..Default::default()
         };
         assert!(matches!(

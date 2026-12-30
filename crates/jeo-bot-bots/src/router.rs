@@ -4,7 +4,7 @@
 use crate::{BotOrchestrator, BotsError};
 use chrono::{DateTime, Utc};
 use jeo_bot_ai::{
-    default_route_for_provider, probe_claude_cli, probe_ollama_reachable, ChatRequest,
+    default_route_for_provider, probe_claude_cli, probe_ollama_reachable, AiError, ChatRequest,
     ChatResponse, ClaudeCliStatus, ProviderKind, SmartRouterProvider, DEFAULT_OLLAMA_HOST,
     DEFAULT_OLLAMA_PROBE_TIMEOUT_MS,
 };
@@ -14,11 +14,13 @@ use jeo_bot_policy::{
     ROUTER_CIRCUIT_BREAKER_COOLDOWN_SECS,
 };
 use jeo_bot_types::{
-    AgentAuthStatus, ApiAuthSource, ApiProviderStatus, CostTier, ProviderRouteEntry, RouteDecision,
-    RouterAuditRow, RouterConfig, RouterProfile, RoutingStrategy, ThinkingLevel,
+    AgentAuthStatus, ApiAuthSource, ApiProviderStatus, CliAgentKind, CostTier, LoginRouterSnapshot,
+    ProviderRouteEntry, RouteDecision, RouterAuditRow, RouterConfig, RouterProfile,
+    RoutingStrategy, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 const ROUTER_CONFIG_LEASE_TTL_MS: i64 = 30_000;
@@ -120,6 +122,70 @@ fn env_present(name: &str) -> bool {
 }
 
 impl BotOrchestrator {
+    fn enabled_routes(&self) -> Vec<ProviderRouteEntry> {
+        let cfg = self.home.load_router_config().ok().flatten();
+        let routes = cfg.map(|c| c.routes).unwrap_or_default();
+        routes.into_iter().filter(|r| r.enabled).collect()
+    }
+
+    /// Whether a bot without a fixed AI would find none, going by the same places as
+    /// `complete_chat`. `None` when only a login check could tell; this starts none.
+    pub(crate) fn no_ai_connected(&self, logins: Option<&LoginRouterSnapshot>) -> Option<bool> {
+        let routes = self.enabled_routes();
+        // What cannot be read counts as connected: the attempt then says what is wrong.
+        let other_than_an_agent = if routes.is_empty() {
+            self.ai.has_any_ready_cloud_api_provider().unwrap_or(true)
+                || self.ai.has_configured_local_api_provider().unwrap_or(true)
+        } else {
+            let kinds = routes.iter().map(|r| ProviderKind::from_str(&r.provider));
+            kinds.flatten().any(|kind| match kind {
+                ProviderKind::Anthropic
+                | ProviderKind::OpenAi
+                | ProviderKind::Gemini
+                | ProviderKind::OpenRouter => self.may_have_api_key(kind),
+                kind => kind.cli_agent().is_none(),
+            })
+        };
+        if other_than_an_agent {
+            return Some(false);
+        }
+        let asked = |agent: CliAgentKind| {
+            routes.is_empty() || routes.iter().any(|r| r.provider == agent.provider_name())
+        };
+        let accounts = self.home.load_accounts_file().unwrap_or_default().accounts;
+        if accounts.iter().any(|a| a.last_logged_in && asked(a.agent)) {
+            return Some(false);
+        }
+        let ready = |a: &AgentAuthStatus| a.logged_in && a.supports_chat && asked(a.agent);
+        logins.map(|snap| !snap.agents.iter().any(ready))
+    }
+
+    /// A model without its provider can end as "no AI" although one is connected.
+    fn or_unnamed_ai(&self, req: &ChatRequest, error: AiError) -> BotsError {
+        let model = match (&error, &req.model) {
+            (AiError::NoProviderConfigured(_), Some(model)) => model,
+            _ => return error.into(),
+        };
+        let logins = self.auth_status(false, req.claude_config_dir.as_deref());
+        if self.no_ai_connected(Some(&logins)) != Some(false) {
+            return error.into();
+        }
+        BotsError::InvalidArg(format!(
+            "nothing says which AI runs the model '{model}'; name it too with \
+             `jbs edit {} --provider <name>` (`jbs provider list` shows the names)",
+            req.bot_slug
+        ))
+    }
+
+    /// Check the logins once when nothing was ever set up, because a newcomer has to hear that
+    /// no AI is connected before the first request fails. Every other home skips this wait.
+    pub(crate) fn look_for_a_first_ai(&self) {
+        let known = self.runtime_hub().team.recent_logins().is_some();
+        if !known && self.enabled_routes().is_empty() && self.no_ai_connected(None).is_none() {
+            let _ = self.auth_status(false, None);
+        }
+    }
+
     pub(crate) fn complete_chat(&self, req: &ChatRequest) -> Result<ChatResponse, BotsError> {
         let should_use_router = if req.provider == Some(ProviderKind::Router) {
             true
@@ -255,7 +321,9 @@ impl BotOrchestrator {
                 }
                 return Ok(self.ai.complete(req)?);
             }
-            Ok(self.ai.complete(req)?)
+            self.ai
+                .complete(req)
+                .map_err(|e| self.or_unnamed_ai(req, e))
         }
     }
 
@@ -669,7 +737,6 @@ impl BotOrchestrator {
                 profile_dir: None,
                 workspace: None,
                 timeout_secs,
-                fail_on_unconfigured_provider: false,
                 messages: None,
                 max_tokens: None,
                 temperature: None,

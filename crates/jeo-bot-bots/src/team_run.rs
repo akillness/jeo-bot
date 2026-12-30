@@ -450,14 +450,16 @@ impl BotOrchestrator {
             match self.check_item_start(db, facts, item, visit)? {
                 StartCheck::Go(start) => return Ok(Some(Step::StartItem(item.id, start))),
                 // Only live work may ask the owner; a dry run must not wait for anybody.
-                StartCheck::Nobody { coding } if coding && !facts.run.dry_run => {
+                StartCheck::Nobody { coding }
+                    if coding && !facts.run.dry_run && self.why_nobody() == reason::NOBODY =>
+                {
                     return Ok(Some(Step::AskOwner(item.id, OwnerQuestion::NoWorker)))
                 }
                 StartCheck::Nobody { .. } => {
                     // After an attempt its own error says more than "nobody".
                     let last = facts.last_attempt(item).and_then(|a| facts.task(a.task_id));
                     let error = last.and_then(|t| t.error_text.clone());
-                    let error = error.unwrap_or_else(|| reason::NOBODY.to_string());
+                    let error = error.unwrap_or_else(|| self.why_nobody());
                     return Ok(Some(Step::freeze(item, "failed", error)));
                 }
                 StartCheck::Wait => {}

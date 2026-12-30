@@ -202,6 +202,12 @@ fn status(orch: &BotOrchestrator, args: &[String]) -> CliResult {
         }
         None => println!("Host:       none yet; choose one with `jbs team host <bot>`"),
     }
+    if workers
+        .iter()
+        .any(|w| w.in_team && w.reason == words::NO_AI)
+    {
+        println!("AI:         none connected, so no bot can answer yet: jbs login");
+    }
     if cfg.enabled && !cfg.auto_delegate {
         println!("In chat:    the host answers alone; the team works when you start a run");
     }

@@ -11,7 +11,8 @@ pub use ui::{
     DEFAULT_UI_PORT, MAX_SSE_CONNS, UI_CSP_HEADER, UI_CSRF_HEADER_NAME, UI_SESSION_COOKIE_NAME,
 };
 
-use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator, CancelToken};
+use jeo_bot_ai::AiError;
+use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator, BotsError, CancelToken};
 use jeo_bot_policy::{
     constant_time_eq, is_quiet_reply, redact_secrets, run_policy_verification,
     validate_discord_application_id, validate_discord_interaction_token, verify_discord_signature,
@@ -1771,6 +1772,13 @@ fn handle_connection(
                     )
                 }
                 Ok(resp) => write_http_json(&stream, 200, "OK", &json!(resp), None),
+                Err(e @ BotsError::Ai(AiError::NoProviderConfigured(_))) => write_http_json(
+                    &stream,
+                    503,
+                    "Service Unavailable",
+                    &json!({ "error": "no_provider_configured", "message": e.to_string() }),
+                    None,
+                ),
                 Err(e) => write_http_json(
                     &stream,
                     400,
@@ -2451,7 +2459,6 @@ fn handle_slack_events(
                 thread::sleep(Duration::from_millis(ms));
             }
             let ask_opts = AskOptions {
-                fail_on_unconfigured_provider: true,
                 #[cfg(test)]
                 mock_replies: mock_replies_bg,
                 ..Default::default()
@@ -2857,7 +2864,6 @@ fn handle_discord_interactions(
                 thread::sleep(Duration::from_millis(ms));
             }
             let ask_opts = AskOptions {
-                fail_on_unconfigured_provider: true,
                 #[cfg(test)]
                 mock_replies: mock_replies_bg,
                 ..Default::default()

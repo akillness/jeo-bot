@@ -435,6 +435,17 @@ const PROXY_SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 type ProxyExecError = (u16, &'static str, &'static str, &'static str, String);
 type ProxyExecResult = Result<ProxyExecutionOutput, ProxyExecError>;
 
+/// A client can only wait or try again after most failures. Without any AI, the owner has to act
+/// first, so that has its own status and code, the same as for the channel webhooks.
+fn ai_failed(e: AiError) -> ProxyExecError {
+    let text = redact_secrets(&e.to_string()).text;
+    if matches!(e, AiError::NoProviderConfigured(_)) {
+        let (status, code) = (503, "no_provider_configured");
+        return (status, "Service Unavailable", "api_error", code, text);
+    }
+    (502, "Bad Gateway", "api_error", "upstream_error", text)
+}
+
 fn wait_for_proxy_worker_with_keepalive(
     stream: &TcpStream,
     rx: &std::sync::mpsc::Receiver<ProxyExecResult>,
@@ -512,7 +523,6 @@ fn execute_proxy_target(
                 profile_dir: None,
                 workspace: None,
                 timeout_secs: None,
-                fail_on_unconfigured_provider: false,
                 messages: Some(messages),
                 max_tokens,
                 temperature,
@@ -533,15 +543,7 @@ fn execute_proxy_target(
             if let Some(ref advice) = router.take_last_jev_route_advice() {
                 orch.record_jev_route_advice_audit(Some("proxy"), advice);
             }
-            let (r, _decision) = res.map_err(|e| {
-                (
-                    502,
-                    "Bad Gateway",
-                    "api_error",
-                    "upstream_error",
-                    redact_secrets(&e.to_string()).text,
-                )
-            })?;
+            let (r, _decision) = res.map_err(ai_failed)?;
             r
         }
         ProxyTarget::Bot(slug) => {
@@ -655,7 +657,6 @@ fn execute_proxy_target(
                 profile_dir: resolved_profile_dir,
                 workspace: Some(bot.workspace.clone()),
                 timeout_secs: Some(timeout),
-                fail_on_unconfigured_provider: true,
                 messages: Some(messages),
                 max_tokens,
                 temperature,
@@ -683,15 +684,7 @@ fn execute_proxy_target(
                 if let Some(ref advice) = router.take_last_jev_route_advice() {
                     orch.record_jev_route_advice_audit(Some(&bot.slug), advice);
                 }
-                res.map(|(r, _)| r).map_err(|e| {
-                    (
-                        502,
-                        "Bad Gateway",
-                        "api_error",
-                        "upstream_error",
-                        redact_secrets(&e.to_string()).text,
-                    )
-                })?
+                res.map(|(r, _)| r).map_err(ai_failed)?
             } else {
                 let ai = jeo_bot_ai::AiRouter::with_timeout(timeout).with_home(home.clone());
                 #[cfg(test)]
@@ -702,15 +695,7 @@ fn execute_proxy_target(
                     }
                     a
                 };
-                ai.complete(&req).map_err(|e| {
-                    (
-                        502,
-                        "Bad Gateway",
-                        "api_error",
-                        "upstream_error",
-                        redact_secrets(&e.to_string()).text,
-                    )
-                })?
+                ai.complete(&req).map_err(ai_failed)?
             }
         }
         ProxyTarget::Explicit { provider, model } => {
@@ -755,7 +740,6 @@ fn execute_proxy_target(
                 profile_dir: None,
                 workspace: None,
                 timeout_secs: None,
-                fail_on_unconfigured_provider: false,
                 messages: Some(messages),
                 max_tokens,
                 temperature,
@@ -783,13 +767,7 @@ fn execute_proxy_target(
                             redact_secrets(msg).text,
                         )
                     }
-                    other => (
-                        502,
-                        "Bad Gateway",
-                        "api_error",
-                        "upstream_error",
-                        redact_secrets(&other.to_string()).text,
-                    ),
+                    other => ai_failed(other),
                 })?
         }
     };
@@ -3062,6 +3040,70 @@ exit 0
         );
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
         assert!(resp.contains("CLAUDE_ID=proxy-acct"), "{resp}");
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_client_gets_503_and_no_made_up_answer_when_no_ai_is_connected() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-proxy-noai-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        orch.install_team_templates(&["nubi".to_string()]).unwrap();
+        let route = default_route_for_provider("openai").unwrap();
+        let model = format!("openai/{}", route.model);
+        let runtime = RuntimeIngressConfig {
+            router_test_env: Some(BTreeMap::new()),
+            ..Default::default()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (served, token) = (home.clone(), PROXY_TOKEN.to_string());
+        // One of the calls reads the keys of this machine, so it is left out where there are some.
+        let direct_too = !jeo_bot_bots::has_any_provider_env();
+        let requests = 5 + usize::from(direct_too);
+        let srv = thread::spawn(move || {
+            let _ = serve_with_runtime(served, listener, token, 100, Some(requests), runtime);
+        });
+        let ask = |path: &str, body: Value| {
+            let body = body.to_string();
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {PROXY_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let got = send_http(addr, &(head + &body));
+            assert!(!got.contains("acknowledged"), "{got}");
+            got
+        };
+        let chat = |model: &str| json!({ "model": model, "max_tokens": 9, "messages": [{"role": "user", "content": "hi"}] });
+        let refused = |got: &str| {
+            assert!(got.starts_with("HTTP/1.1 503 "), "{got}");
+            assert!(got.contains("no AI is connected"), "{got}");
+        };
+        let by_bot = ask("/v1/chat/completions", chat("bot:nubi"));
+        refused(&by_bot);
+        assert!(by_bot.contains("no_provider_configured"), "{by_bot}");
+        refused(&ask("/v1/messages", chat("bot:nubi")));
+        // The program of the owner may ask a bot directly as well.
+        if direct_too {
+            let direct = json!({ "bot": "nubi", "prompt": "hi", "dry_run": false });
+            refused(&ask("/v1/bots", direct));
+        }
+        // One provider was named, and its key is missing.
+        let named = ask("/v1/chat/completions", chat(&model));
+        assert!(named.starts_with("HTTP/1.1 502 "), "{named}");
+        // Routes exist, but none of them can answer.
+        home.save_router_config(&RouterConfig {
+            routes: vec![route],
+            ..Default::default()
+        })
+        .unwrap();
+        refused(&ask("/v1/chat/completions", chat("router")));
+        refused(&ask("/v1/chat/completions", chat("bot:nubi")));
         let _ = srv.join();
         let _ = fs::remove_dir_all(&base);
     }

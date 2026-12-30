@@ -8,6 +8,7 @@ use jeo_bot_types::{
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -25,6 +26,15 @@ impl Jbs {
         let base =
             std::env::temp_dir().join(format!("jbs-team-{tag}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(base.join("project")).unwrap();
+        // Signed-out stand-ins, found before any provider app of this machine.
+        let bin = base.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for app in [
+            "agy", "claude", "codex", "gemini", "jeo", "opencode", "pi", "orca",
+        ] {
+            fs::write(bin.join(app), "#!/bin/sh\nexit 1\n").unwrap();
+            fs::set_permissions(bin.join(app), fs::Permissions::from_mode(0o755)).unwrap();
+        }
         Self { base }
     }
 
@@ -41,8 +51,7 @@ impl Jbs {
         cmd.env_clear()
             .env("HOME", self.base.join("user"))
             .env("JEO_BOT_HOME", self.base.join("home"))
-            // No provider apps: nothing may look up a real sign-in.
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", format!("{}/bin:/usr/bin:/bin", self.base.display()))
             .current_dir(self.base.join("project"))
             .args(args);
         cmd
@@ -496,6 +505,41 @@ fn a_run_can_be_left_to_the_running_app() {
     assert!(off.contains("cancels 1 open run"), "{off}");
     let refused = jbs.fails(&["team", "run", "Tidy up", "--no-wait"]);
     assert!(refused.contains("team mode is off"), "{refused}");
+}
+
+#[test]
+fn without_an_ai_nothing_is_made_up() {
+    let jbs = Jbs::with_team("no-ai");
+    let seen = jbs.ok(&["team"]);
+    assert!(
+        seen.contains("AI:         none connected") && seen.contains("jbs login"),
+        "{seen}"
+    );
+    assert!(
+        seen.contains("no AI is connected") && !seen.contains("ready"),
+        "{seen}"
+    );
+    let rows = jbs.json(&["team", "--json"]);
+    assert_eq!(rows["workers"][0]["reason"], "no AI is connected");
+
+    for args in [
+        &["ask", "nubi", "look up the tides"][..],
+        &["team", "run", "look up the tides, then write a poem"],
+    ] {
+        let out = jbs.output(args);
+        let (said, err) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(!out.status.success(), "{args:?}: {said}");
+        assert!(!said.contains("[dry-run"), "{said}");
+        assert!(
+            err.contains("no AI is connected") && err.contains("jbs login"),
+            "{err}"
+        );
+    }
+    let sample = jbs.ok(&["ask", "nubi", "look up the tides", "--dry-run"]);
+    assert!(sample.contains("[dry-run:nubi]"), "{sample}");
 }
 
 #[test]

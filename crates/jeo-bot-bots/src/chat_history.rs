@@ -35,6 +35,19 @@ impl Exchange {
             request: task.prompt,
             answer: task.result_text,
         }
+        .without_sample()
+    }
+
+    /// The sample text of a dry run stands where an answer would be, but it is none.
+    fn without_sample(self) -> Self {
+        match &self.answer {
+            Some(text) if text.starts_with("[dry-run") => Self {
+                answer: None,
+                missing: "[No answer: this was a test run]",
+                ..self
+            },
+            _ => self,
+        }
     }
 
     fn into_messages(self) -> [ChatMessage; 2] {
@@ -116,6 +129,7 @@ fn session_runs(db: &StateDb, session: &str, before: &str, limit: usize) -> Vec<
                 _ => "[No answer: failed]",
             },
         })
+        .map(Exchange::without_sample)
         .collect()
 }
 

@@ -10,7 +10,7 @@ The team is off until you turn it on. While it is off, every bot answers alone.
 
 ## Start in One Minute
 
-You need a working sign-in or API key first. If you have none yet, run `jbs setup`.
+You need a working sign-in or API key first. If you have none yet, run `jbs login`. It shows what you can connect.
 
 ### In the Web UI
 
@@ -403,6 +403,7 @@ There is one more safety rule for Discord and Slack. A person in a channel may w
 | A bot is "Paused" | `jbs edit <bot> --resume` |
 | A bot is "Resting" | It failed twice in a row. It comes back on its own. Other bots work in the meantime |
 | "Sign-in or provider trouble" or "Sign-in needed" | Check the sign-in with `jbs auth status`, then sign in again with `jbs login` |
+| "No AI is connected" | Nothing is signed in, there is no API key and no local model. Run `jbs login`, or press **Connect an AI** on the Team page |
 | The coder writes text and changes no files | It may not change files, or **Who splits the request** is set to split only lists. See [Before Files Change](#before-files-change) |
 | The coder cannot find your project | It works in another folder. Set yours with `jbs edit <bot> --coding-workspace <folder>` |
 | A run stands still | It probably waits for you. Run `jbs team show <run> --wait`, or look at the pages **Team** and **Tasks & Queue** |

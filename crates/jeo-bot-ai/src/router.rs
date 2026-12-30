@@ -1984,6 +1984,14 @@ impl SmartRouterProvider {
         }
 
         if candidates.is_empty() {
+            // Routes that this profile leaves out may well work, so nobody is told to log in.
+            let left_out = allowed_cfg.routes.iter().filter(|r| r.enabled).any(|r| {
+                let same = |c: &RouteCandidateInfo| c.provider == r.provider && c.model == r.model;
+                !decision.candidates.iter().any(same)
+            });
+            if !left_out {
+                return Err(AiError::NoProviderConfigured(req.bot_slug.clone()));
+            }
             return Err(AiError::Router(format!(
                 "no logged-in agents or available routes for profile '{}' (strategy '{}'); run `jbs auth login <agy|claude|codex|jeo>` and `jbs auth sync-router`, or configure a provider API key",
                 decision.profile.as_str(),
@@ -3928,8 +3936,14 @@ mod tests {
                 )
                 .unwrap_err();
             let msg = err.to_string();
-            assert!(msg.contains("auth login"), "dry_run={dry_run}: {msg}");
-            assert!(msg.contains("sync-router"), "dry_run={dry_run}: {msg}");
+            if dry_run {
+                assert!(msg.contains("auth login"), "{msg}");
+                assert!(msg.contains("sync-router"), "{msg}");
+            } else {
+                assert_eq!(failure_code(&err), "no_provider");
+                assert!(msg.starts_with("no AI is connected"), "{msg}");
+                assert!(msg.contains("`jbs login`"), "{msg}");
+            }
         }
 
         // M8 & H3: role=Chat excluded from Coding profile; role=Coding and opencode-cli excluded from Default.
@@ -3947,6 +3961,15 @@ mod tests {
         all_logged.insert(CliAgentKind::Agy, true);
         all_logged.insert(CliAgentKind::Codex, true);
         all_logged.insert(CliAgentKind::OpenCode, true);
+        // Codex is signed in but left out of chat, so the answer is not "no AI is connected".
+        let mut codex_only = all_logged.clone();
+        codex_only.insert(CliAgentKind::Agy, false);
+        let left_out = SmartRouterProvider::new(home.clone())
+            .with_test_env(BTreeMap::new())
+            .with_test_agent_logins(codex_only)
+            .complete_with_config(&role_cfg, &ChatRequest::default())
+            .unwrap_err();
+        assert_eq!(failure_code(&left_out), "router_error");
         let router_roles = SmartRouterProvider::new(home)
             .with_test_env(BTreeMap::new())
             .with_test_agent_logins(all_logged);

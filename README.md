@@ -208,7 +208,7 @@ jbs doctor --json
 
 > `jbs setup` needs an interactive terminal unless you pass `--yes`, `--non-interactive` or `--dry-run`. It needs `--force` to overwrite an existing `router.json`. **Run `setup --default-bot ...` in a project directory, not in `$HOME`**: `$HOME` contains `~/.jeo-bot`, so creating the bot fails with `overlaps protected config root` after `router.json` has already been written, and the next try needs `--force`.
 
-> Without a connected model, bots answer in the terminal with sample text that starts with `[dry-run:`. Run `jbs setup` again when you see it.
+> Without a connected AI, bots do not answer. You get the error "no AI is connected". Run `jbs login` to sign in, add an API key or use a local model. `jbs provider list` shows what is ready. Only `--dry-run`, and bots whose provider is set to `mock`, give sample text that starts with `[dry-run:`.
 
 ![JeoBts CLI recording: version, doctor, ask, tasks, evolve status, and policy verify](./docs/assets/cli-workflow.gif)
 

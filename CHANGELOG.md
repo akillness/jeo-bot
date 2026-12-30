@@ -28,6 +28,7 @@ JeoBts bots can now work as a team, keep running in the background and be used f
 
 ### Fixed
 
+- **No made-up answers without an AI**: If nothing is signed in and there is no API key or local model, `jbs ask`, chat, tasks and team runs now fail and say how to connect an AI. Before, they answered with sample text and counted the work as done. `jbs team` and the Team page show it too, and the API of `jbs serve` answers `503`. Sample text from test runs is no longer kept in a bot's memory.
 - **Cancel and time limits really stop the work**: The agent and the commands it has started are ended, and a cancelled call no longer counts as a provider failure.
 - **Sessions keep their settings**: Chat, coding, room and channel turns use the mode, thinking level and workspace that you set for the session. The message box shows the same values.
 - **Confirming once is enough**: A confirmed task does not ask again and creates no second task.

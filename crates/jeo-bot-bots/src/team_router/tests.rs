@@ -334,6 +334,7 @@ fn a_request_with_a_key_in_it_stays_with_the_words() {
 #[test]
 fn a_damaged_bot_does_not_stop_the_team() {
     let t = TempOrch::with_team("damaged");
+    t.signed_in();
     set_mode(&t, JevRuntimeMode::Off);
     let damage = |slug: &str| {
         let file = t.orch.home.bot_dir(slug).join("bot.json");
@@ -864,11 +865,12 @@ fn sign_ins_keys_and_shared_logins() {
             _ => route.candidates[0].slug.clone(),
         }
     };
-    // Nobody has looked at the logins yet: unknown counts as ready.
+    // This login is not among those that were checked: unknown counts as ready.
+    t.signed_in();
     assert_eq!(row("memo"), (true, "ready".into(), WorkerState::Ready));
     let status = |agent: &str, logged_in: bool| {
         json!({"agent": agent, "display_name": agent, "installed": true, "logged_in": logged_in,
-               "auth_source": "none", "active_managed_account": "system"})
+               "supports_chat": true, "auth_source": "none", "active_managed_account": "system"})
     };
     let snapshot = |claude: bool| -> LoginRouterSnapshot {
         serde_json::from_value(json!({
@@ -915,6 +917,7 @@ fn sign_ins_keys_and_shared_logins() {
 #[test]
 fn a_provider_without_its_key_gets_no_work() {
     let mut t = TempOrch::with_team("keys");
+    t.signed_in();
     let provider = EditBotParams {
         provider: Some("openai".into()),
         ..EditBotParams::default()
@@ -992,6 +995,7 @@ fn too_many_open_runs_leave_the_message_to_the_host() {
 #[test]
 fn own_bots_need_no_more_than_a_description() {
     let t = TempOrch::with_team("own");
+    t.signed_in();
     set_mode(&t, JevRuntimeMode::Off);
     change(&t, |cfg| {
         cfg.workers

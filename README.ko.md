@@ -208,7 +208,7 @@ jbs doctor --json
 
 > `--yes`, `--non-interactive`, `--dry-run` 중 하나를 붙이지 않으면 `jbs setup`에는 대화형 터미널이 필요합니다. 기존 `router.json`을 덮어쓰려면 `--force`가 필요합니다. **`$HOME`이 아닌 프로젝트 디렉터리에서 `setup --default-bot ...`을 실행해야 합니다**: `$HOME`에는 `~/.jeo-bot`이 있어서 `router.json`을 쓴 다음 봇을 만드는 단계가 `overlaps protected config root` 오류로 실패합니다. 다시 시도할 때는 `--force`가 필요합니다.
 
-> 연결된 모델이 없으면 봇이 터미널에서 `[dry-run:`으로 시작하는 예시 문구로 답합니다. 이 문구가 보이면 `jbs setup`을 다시 실행하세요.
+> 연결된 AI가 없으면 봇은 답하지 않고 "no AI is connected" 오류가 나옵니다. `jbs login`으로 로그인하거나 API 키를 넣거나 로컬 모델을 연결하세요. `jbs provider list`를 실행하면 준비된 것을 볼 수 있습니다. `[dry-run:`으로 시작하는 예시 문구는 `--dry-run`을 붙였을 때와 프로바이더를 `mock`으로 정한 봇에서만 나옵니다.
 
 ![JeoBts CLI 녹화 화면: version, doctor, ask, tasks, evolve status, policy verify](./docs/assets/cli-workflow.gif)
 

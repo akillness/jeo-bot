@@ -7,7 +7,9 @@ use super::{
     redact_workspace_display, sanitize_and_redact_text, scrub_ui_text_with_workspaces,
     write_ui_json_scrub, UiServerState,
 };
-use jeo_bot_bots::{BotOrchestrator, BotsError, ChatOutcome, EditBotParams, StartRunParams};
+use jeo_bot_bots::{
+    BotOrchestrator, BotsError, ChatOutcome, EditBotParams, StartRunParams, TeamWorkerOverview,
+};
 use jeo_bot_store::{BotHome, StateDb, StoreError};
 use jeo_bot_types::{
     team_templates, AccessMode, BotConfig, DelegationOrigin, DelegationRun, ItemAction,
@@ -110,9 +112,15 @@ fn ok(payload: Value) -> Answer {
 }
 
 impl Request<'_> {
+    fn members(&self) -> Result<Vec<TeamWorkerOverview>, HttpError> {
+        let dry_run = self.ui_state.dry_run;
+        let rows = self.orch.team_worker_overview_for(dry_run);
+        rows.map_err(map_bots_error)
+    }
+
     fn page(&self) -> Answer {
         let config = self.orch.team_config().map_err(map_bots_error)?;
-        let workers = self.orch.team_worker_overview().map_err(map_bots_error)?;
+        let workers = self.members()?;
         let runs = self
             .orch
             .home
@@ -183,7 +191,7 @@ impl Request<'_> {
             .bot_state_version
             .fetch_add(1, Ordering::SeqCst);
         self.changed();
-        let workers = self.orch.team_worker_overview().map_err(map_bots_error)?;
+        let workers = self.members()?;
         ok(json!({ "config": config, "workers": workers }))
     }
 

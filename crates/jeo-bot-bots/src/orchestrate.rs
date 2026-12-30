@@ -92,7 +92,18 @@ impl BotOrchestrator {
 
     /// Every bot, with its place in the team and whether it can take work right now.
     pub fn team_worker_overview(&self) -> Result<Vec<TeamWorkerOverview>, BotsError> {
-        let view = self.team_view(self.team_config()?, false)?;
+        self.team_worker_overview_for(false)
+    }
+
+    /// The same for a host that only does dry runs, which need no AI.
+    pub fn team_worker_overview_for(
+        &self,
+        dry_run: bool,
+    ) -> Result<Vec<TeamWorkerOverview>, BotsError> {
+        if !dry_run {
+            self.look_for_a_first_ai();
+        }
+        let view = self.team_view(self.team_config()?, dry_run)?;
         let cfg = &view.cfg;
         Ok(self
             .home
@@ -106,7 +117,10 @@ impl BotOrchestrator {
                         matches!(w.health.state, WorkerState::Ready | WorkerState::Busy),
                         describe_state(w),
                     ),
-                    None if is_host => (false, "leads the team".to_string()),
+                    None if is_host => {
+                        let problem = view.host_problem.unwrap_or("leads the team");
+                        (false, problem.to_string())
+                    }
                     None => (false, "not on the team".to_string()),
                 };
                 TeamWorkerOverview {
@@ -409,6 +423,20 @@ pub(crate) mod tests {
             t
         }
 
+        /// One agent is signed in, so nothing has to look for one on this machine.
+        pub(crate) fn signed_in(&self) {
+            let codex = serde_json::json!({
+                "agent": "codex", "display_name": "codex", "installed": true, "logged_in": true,
+                "supports_chat": true, "auth_source": "none", "active_managed_account": "system"
+            });
+            let logins = serde_json::from_value(serde_json::json!({
+                "checked_at": "", "orca_available": false, "logged_in_agents": ["codex"],
+                "total_available_models": 0, "agents": [codex]
+            }));
+            let hub = self.orch.runtime_hub();
+            hub.team.remember_logins(&logins.unwrap());
+        }
+
         pub(crate) fn db(&self) -> StateDb {
             self.orch.home.open_db().unwrap()
         }
@@ -605,6 +633,7 @@ pub(crate) mod tests {
     #[test]
     fn overview_explains_every_bot() {
         let t = TempOrch::with_team("overview");
+        t.signed_in();
         let mut cfg = t.orch.team_config().unwrap();
         cfg.workers.retain(|w| w.slug != "pixel");
         for w in &mut cfg.workers {

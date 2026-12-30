@@ -162,6 +162,22 @@ fn every_state_the_server_can_send_has_a_text() {
     }
 }
 
+/// Without an AI, the page shows the reason in its own language and a way to connect one.
+#[test]
+fn the_page_knows_the_words_for_no_ai() {
+    let error = jeo_bot_ai::AiError::NoProviderConfigured(String::new()).to_string();
+    let reason = "no AI is connected";
+    assert!(error.contains(reason), "{error}");
+    for part in [
+        format!("safeStr(error).indexOf(\"{reason}\") >= 0"),
+        format!("\"{}\": \"teamReasonNoAi\"", reason.to_lowercase()),
+        "if (task.error_text) botBubble.appendChild(makeErrorNote(task.error_text));".into(),
+        "note.appendChild(connectAiButton(\"team-connect-ai\"));".into(),
+    ] {
+        assert!(UI_APP_JS.contains(&part), "{part} is missing");
+    }
+}
+
 /// `team_http.rs` shows that a part moves on without its run. A page that compares only the
 /// runs would keep a card with "Needs your OK" after the owner answered it elsewhere.
 #[test]

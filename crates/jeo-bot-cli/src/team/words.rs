@@ -319,6 +319,9 @@ pub(super) fn jev_status(jev: &TeamJevStatus) -> String {
     out
 }
 
+/// The reason of a member that would find no AI at all.
+pub(super) const NO_AI: &str = "no AI is connected";
+
 /// What a member can do right now.
 pub(super) fn member_status(seen: &TeamWorkerOverview) -> String {
     let left = seen.health.as_ref().and_then(|h| {

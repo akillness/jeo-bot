@@ -737,12 +737,16 @@ fn failure_text(code: &str, ko: bool) -> String {
             "the bot is not available any more.",
             "그 봇을 더 이상 쓸 수 없습니다.",
         ),
+        "no_provider" => (
+            "no AI is connected. Connect one with `jbs login`.",
+            "연결된 AI가 없습니다. `jbs login`으로 연결하세요.",
+        ),
         code::RECOVERED => (
             "JeoBts was restarted before the answer came.",
             "답이 오기 전에 JeoBts가 다시 시작되었습니다.",
         ),
         "http_401" | "http_402" | "http_403" | "not_authenticated" | "not_installed"
-        | "missing_api_key" | "no_provider" => (
+        | "missing_api_key" => (
             "its login or API key does not work.",
             "로그인이나 API 키가 작동하지 않습니다.",
         ),
