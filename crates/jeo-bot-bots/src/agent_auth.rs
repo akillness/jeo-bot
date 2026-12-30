@@ -1212,6 +1212,9 @@ impl BotOrchestrator {
                 Ok(())
             });
         }
+        if claude_config_dir.is_none() {
+            self.runtime_hub().team.remember_logins(&snap);
+        }
         snap
     }
 

@@ -2,6 +2,7 @@
 //! HITL skill lifecycle actions, gated CUA evaluation, RTK recall summary,
 //! and idle-only P2 background evaluation orchestration.
 
+use crate::team_jev::TeamHub;
 use crate::{BotOrchestrator, BotsError};
 use jeo_bot_agent::{CuaActionRequest, CuaActionVerdict, CuaExecutionPipeline};
 use jeo_bot_jev::{
@@ -94,6 +95,7 @@ pub(crate) struct JevRuntimeHub {
     pub(crate) shared_router: Mutex<Option<(String, Arc<JevRouter>)>>,
     pub(crate) last_router_snapshot: Mutex<Option<JevRouterStatusSnapshot>>,
     pub(crate) cua_pipelines: Mutex<CuaPipelineMap>,
+    pub(crate) team: TeamHub,
 }
 
 impl JevRuntimeHub {
@@ -107,8 +109,20 @@ impl JevRuntimeHub {
             shared_router: Mutex::new(None),
             last_router_snapshot: Mutex::new(None),
             cua_pipelines: Mutex::new(BTreeMap::new()),
+            team: TeamHub::default(),
         }
     }
+}
+
+/// Changes whenever a router built from the old settings must not be used any more.
+pub(crate) fn jev_fingerprint(cfg: &JevConfigFile) -> String {
+    format!(
+        "{}|{}|{:?}|{:?}",
+        cfg.qev_gateway_url,
+        cfg.attested_model.as_deref().unwrap_or(""),
+        cfg.calibrated_tpr_bps,
+        cfg.calibrated_tnr_bps
+    )
 }
 
 fn runtime_hubs() -> &'static Mutex<BTreeMap<PathBuf, Arc<JevRuntimeHub>>> {
@@ -302,13 +316,7 @@ impl BotOrchestrator {
         if cfg.mode == JevRuntimeMode::Off && cfg.op_modes.is_empty() {
             return None;
         }
-        let fp = format!(
-            "{}|{}|{:?}|{:?}",
-            cfg.qev_gateway_url,
-            cfg.attested_model.as_deref().unwrap_or(""),
-            cfg.calibrated_tpr_bps,
-            cfg.calibrated_tnr_bps
-        );
+        let fp = jev_fingerprint(cfg);
         let hub = self.runtime_hub();
         let mut guard = hub.shared_router.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((ref existing_fp, ref router)) = *guard {
@@ -319,6 +327,22 @@ impl BotOrchestrator {
         let router = Arc::new(self.build_fresh_jev_router(cfg, &hub));
         *guard = Some((fp, Arc::clone(&router)));
         Some(router)
+    }
+
+    /// The router for team routing and the fingerprint of its settings. It ignores the global
+    /// JEV mode, because `team.json` alone switches team routing by JEV on and off.
+    pub(crate) fn team_jev_router(&self, cfg: &JevConfigFile) -> (String, Arc<JevRouter>) {
+        let fp = jev_fingerprint(cfg);
+        let hub = self.runtime_hub();
+        let mut guard = hub.team.router.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((known, router)) = guard.as_ref() {
+            if *known == fp {
+                return (fp, Arc::clone(router));
+            }
+        }
+        let router = Arc::new(self.build_fresh_jev_router(cfg, &hub));
+        *guard = Some((fp.clone(), Arc::clone(&router)));
+        (fp, router)
     }
 
     fn build_fresh_jev_router(&self, cfg: &JevConfigFile, hub: &JevRuntimeHub) -> JevRouter {
