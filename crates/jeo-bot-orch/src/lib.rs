@@ -668,8 +668,13 @@ fn finish_or_cancel_tasks(exec: &jeo_bot_bots::TaskExecutor, grace: Duration) {
     if running == 0 {
         return;
     }
+    let hint = if service::is_running_as_service() {
+        ""
+    } else {
+        "; interrupt again to quit now"
+    };
     eprintln!(
-        "Waiting up to {}s for {running} running task(s); interrupt again to quit now.",
+        "Waiting up to {}s for {running} running task(s){hint}.",
         grace.as_secs()
     );
     let deadline = Instant::now() + grace;
