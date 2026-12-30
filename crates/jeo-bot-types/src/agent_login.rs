@@ -5,6 +5,8 @@ use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 
+/// Hides the name in every e-mail address. `@ana.` at the end of a sentence is a mention of a
+/// bot, not an address.
 pub fn mask_email_in_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let chars: Vec<char> = raw.chars().collect();
@@ -24,14 +26,11 @@ pub fn mask_email_in_text(raw: &str) -> String {
         }
         let tok: String = chars[start..i].iter().collect();
         if let Some((local, domain)) = tok.split_once('@') {
-            if !domain.is_empty() && domain.contains('.') && !domain.contains('@') {
-                let prefix = local
-                    .chars()
-                    .next()
-                    .map(|c| format!("{c}***"))
-                    .unwrap_or_else(|| "***".to_string());
-                out.push_str(&prefix);
-                out.push('@');
+            let host = domain.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+            let first = local.chars().next();
+            if let Some(c) = first.filter(|_| host.contains('.') && !domain.contains('@')) {
+                out.push(c);
+                out.push_str("***@");
                 out.push_str(domain);
                 continue;
             }
@@ -910,6 +909,18 @@ mod tests {
         assert_eq!(
             mask_email_in_text("Signed in as alice@example.test (OAuth)"),
             "Signed in as a***@example.test (OAuth)"
+        );
+        // The end of a sentence belongs neither to an address nor to a mention.
+        assert_eq!(
+            mask_email_in_text("Write to alice@example.test. Or ask @ana."),
+            "Write to a***@example.test. Or ask @ana."
+        );
+        for text in ["Done by @ana.", "@ana...", "ask @team.lead", "see it@ana."] {
+            assert_eq!(mask_email_in_text(text), text);
+        }
+        assert_eq!(
+            mask_email_in_text("a@b.test-, c@d.test"),
+            "a***@b.test-, c***@d.test"
         );
         assert_eq!(
             scrub_host_paths("err at /Users/someone/proj/a.rs and /home/dev/b.rs"),
