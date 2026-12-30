@@ -2,7 +2,7 @@
 //! a room message, which room message belongs to a channel event, and which Slack threads
 //! are followed. Uses `bot_leases` and `state_meta` only, so it needs no schema change.
 
-use crate::{is_pid_alive, in_proc_leases, now_iso, now_ms, table_exists, StateDb, StoreError};
+use crate::{in_proc_leases, is_pid_alive, now_iso, now_ms, table_exists, StateDb, StoreError};
 use jeo_bot_types::{RoomHandoff, RoomMessage};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;

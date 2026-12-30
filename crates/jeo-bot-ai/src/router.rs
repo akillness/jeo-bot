@@ -22,6 +22,7 @@ use jeo_bot_types::{
     RouteCandidateInfo, RouteDecision, RouterAttemptRecord, RouterConfig, RouterExecutionTrace,
     RouterHealthRow, RouterProfile, RoutingStrategy, TaskKind, TaskProgressSignal, ThinkingLevel,
 };
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -1866,15 +1867,36 @@ impl SmartRouterProvider {
                 .unwrap_or_else(|e| e.into_inner()) = None;
             (None, None)
         };
-        let (mut decision, mut candidates) = self.plan_routes_with_profile(
-            cfg,
+        // Filtered before planning: planning falls back to a route in cooldown only when no
+        // other route is left, and a route with tools must not count as one.
+        let (allowed_cfg, refused) = split_off_routes_with_tools(req, cfg)?;
+        let (mut decision, candidates) = self.plan_routes_with_profile(
+            &allowed_cfg,
             &req.user_prompt,
             req.router_profile.or(jev_profile),
             req.dry_run,
             req.claude_config_dir.as_deref(),
             req.profile_dir.as_deref(),
         )?;
-        drop_routes_with_tools(req, &mut decision, &mut candidates)?;
+        if candidates.is_empty() && !refused.is_empty() {
+            return Err(AiError::Router(format!(
+                "no agent without tools is available for prompts from {}; log in to claude, pi or jeo, or configure an API provider",
+                req.origin
+            )));
+        }
+        decision
+            .candidates
+            .extend(refused.iter().map(|route| RouteCandidateInfo {
+                provider: route.provider.clone(),
+                model: route.model.clone(),
+                priority: route.priority,
+                cost_tier: route.cost_tier,
+                max_context_tokens: route.max_context_tokens,
+                available: false,
+                in_cooldown: false,
+                cooldown_until: None,
+                reason: format!("not allowed for prompts from {}: runs tools", req.origin),
+            }));
 
         let requested_is_auto = match req.thinking {
             Some(ThinkingLevel::Auto) => true,
@@ -2656,36 +2678,34 @@ fn classify_failure_for_route(
     classify_failure(err)
 }
 
-/// Remove the routes this request's origin may not reach, so that the next allowed route
-/// answers. Fails only when nothing else is left.
-fn drop_routes_with_tools(
+/// The router config without the routes this request's origin may not reach, and those
+/// routes. Fails when no enabled route is left because of that.
+fn split_off_routes_with_tools<'c>(
     req: &ChatRequest,
-    decision: &mut RouteDecision,
-    candidates: &mut Vec<ProviderRouteEntry>,
-) -> Result<(), AiError> {
-    let allowed = |provider: &str| chat_provider_allowed(req.origin, provider);
-    let refused = candidates
+    cfg: &'c RouterConfig,
+) -> Result<(Cow<'c, RouterConfig>, Vec<ProviderRouteEntry>), AiError> {
+    let (allowed, refused): (Vec<_>, Vec<_>) = cfg
+        .routes
         .iter()
-        .find(|r| !allowed(&r.provider))
-        .and_then(|r| CliAgentKind::from_provider_name(&r.provider));
-    let Some(refused) = refused else {
-        return Ok(());
+        .cloned()
+        .partition(|r| chat_provider_allowed(req.origin, &r.provider));
+    if refused.is_empty() {
+        return Ok((Cow::Borrowed(cfg), refused));
+    }
+    if !allowed.iter().any(|r| r.enabled) {
+        if let Some(agent) = refused
+            .iter()
+            .filter(|r| r.enabled)
+            .find_map(|r| CliAgentKind::from_provider_name(&r.provider))
+        {
+            ensure_chat_provider_allowed(req, agent.provider_name())?;
+        }
+    }
+    let allowed_cfg = RouterConfig {
+        routes: allowed,
+        ..cfg.clone()
     };
-    candidates.retain(|r| allowed(&r.provider));
-    if candidates.is_empty() {
-        return ensure_chat_provider_allowed(req, refused.provider_name());
-    }
-    for info in decision
-        .candidates
-        .iter_mut()
-        .filter(|c| !allowed(&c.provider))
-    {
-        info.available = false;
-        info.reason = format!("not allowed for prompts from {}: runs tools", req.origin);
-    }
-    decision.selected_provider = Some(candidates[0].provider.clone());
-    decision.selected_model = Some(candidates[0].model.clone());
-    Ok(())
+    Ok((Cow::Owned(allowed_cfg), refused))
 }
 
 fn classify_failure(err: &AiError) -> FailureAction {

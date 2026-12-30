@@ -251,6 +251,47 @@ mod tests {
         }
 
         #[test]
+        fn a_channel_waits_for_an_allowed_route_instead_of_being_refused() {
+            let f = fixture(
+                "cooldown",
+                &[
+                    (CliAgentKind::Codex, "exit 9"),
+                    (CliAgentKind::Jeo, "printf 'from jeo'"),
+                ],
+            );
+            let db = f.home.open_db().unwrap();
+            for _ in 0..3 {
+                db.record_router_failure("jeo-cli", "default@system", "timeout", 1, 600, false)
+                    .unwrap();
+            }
+            // The only allowed route cools down: it is tried, as if it were the only route.
+            let (resp, decision) = f
+                .router
+                .complete_with_config(
+                    &config(&["jeo-cli", "codex-cli"]),
+                    &request(RequestOrigin::Channel),
+                )
+                .unwrap();
+            assert_eq!(resp.text, "from jeo");
+            assert!(decision.candidates[0].in_cooldown, "{decision:?}");
+            let refused = &decision.candidates[1];
+            assert_eq!(refused.provider, "codex-cli");
+            assert!(!refused.available && refused.reason.contains("channel"));
+
+            // Not logged in may change, so this is not the final refusal.
+            let err = f
+                .router
+                .complete_with_config(
+                    &config(&["pi-cli", "codex-cli"]),
+                    &request(RequestOrigin::Channel),
+                )
+                .unwrap_err();
+            assert!(matches!(err, AiError::Router(_)), "{err}");
+            assert!(err.to_string().contains("without tools"), "{err}");
+            assert!(!f.dir.join("codex.ran").exists());
+        }
+
+        #[test]
         fn cancelled_route_is_not_retried_and_not_held_against_the_provider() {
             let f = fixture(
                 "cancel",
