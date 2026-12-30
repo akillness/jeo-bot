@@ -59,7 +59,7 @@ jbs ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR> | --to
 - **모바일 우선 (`<= 768px`)**: 하단 내비게이션(`세션`, `채널`, `대화`, `작업`, `더보기`; **팀**과 **프로바이더 · JEV**는 `더보기` 안에 있음), 탭 가능한 `@bot` 상단 배지, `16px` 입력/선택기(iOS 줌 방지), `44px` 터치 영역, `env(safe-area-inset-*)` 여백, 단일 스크롤 대화 스레드 및 접이식 입력 `옵션` 토글.
 - **상단 바**: 모바일 메뉴 버튼, 현재 뷰 제목 및 봇/사고 배지, 전역 **승인 대기(Needs you)** 바로가기 배지, 실시간 SSE 상태 배지, 새로고침.
 - **보안 및 UX 개선**:
-  - `NeedsConfirm` 버튼은 CLI `tasks confirm <id> 1` 및 TUI `/confirm`과 일치하는 **1부터 시작하는 라벨(`[1]`, `[2]`, `[3]`)**을 표시합니다(REST `POST /api/ui/tasks/<id>/confirm`의 `choice_index`는 기존과 동일하게 0-based).
+  - `NeedsConfirm` 버튼은 CLI `tasks confirm <id> 1` 및 TUI `/confirm`과 일치하는 **1부터 시작하는 라벨(`[1]`, `[2]`, `[3]`)**을 표시합니다(REST `POST /api/ui/tasks/<id>/confirm`의 `choice_index`는 기존과 동일하게 0-based). 질문과 선택지는 화면 언어로 표시됩니다. 작업의 `confirm_card`에는 질문에 필요한 정보(종류, 봇, 에이전트, 모델, 폴더, 채널이나 다른 봇이 쓴 글 포함 여부)가 영어 원문인 `confirm_question`과 함께 들어 있습니다.
   - 대화 입력창은 최근 완료된 턴(또는 명시적 **이어가기** 대상)의 `parent_task_id`를 자동 연결합니다(`×` 또는 `/new 초기화`로 해제).
   - 온톨로지 스냅샷 **롤백**은 오클릭 방지를 위해 인라인 2단계 확인 후에만 전송됩니다.
   - 인라인 SVG 아이콘은 `document.createElementNS("http://www.w3.org/2000/svg", ...)`로 안전하게 생성하며 `innerHTML`·인라인 `<style>` 없이 네이티브 `<progress>` 미터를 사용합니다.
@@ -138,7 +138,7 @@ jbs ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR> | --to
 
 실행은 팀이 처리하는 요청 하나를 뜻합니다. 같은 카드가 대표 봇과의 대화에도 나타납니다.
 
-- 카드에는 요청, JEV, 규칙, 그룹, 봇, 확인, 답변 단계가 표시됩니다. JEV 아래에 "묻지 않음"이라고 나오면 JEV가 관여하지 않았다는 뜻입니다.
+- 카드에는 요청, JEV, 규칙, 그룹, 봇, 부분, 답변 단계가 표시됩니다. "부분"은 끝난 부분의 수이며, 결과를 검사했다는 뜻이 아닙니다. JEV 아래에 "묻지 않음"이라고 나오면 JEV가 관여하지 않았다는 뜻입니다.
 - **확인 필요**와 **이 계획 시작**: 계획을 살펴본 뒤 시작하거나 **작업 취소**를 선택하세요.
 - **승인 필요**: 부분 작업 중 하나가 파일을 바꾸려고 합니다. **질문 보기**를 선택해 봇에게 전달될 내용을 읽은 뒤 승인하거나 거절하세요.
 - **답변 필요**: 부분 작업이 잘 끝났는지 불확실하고 파일이 바뀌었을 수도 있거나, 지금 파일을 바꿀 수 있는 봇이 없는 상태입니다. 파일을 확인한 뒤 **잘 끝났음**, **다시 시도**, **그대로 두기** 중에서 선택하세요.
@@ -293,8 +293,8 @@ jbs edit helper --clear avatar
 | `GET /api/ui/evolve/overview` | 자가진화 통합 스냅샷 조회(JEV 라우팅 추적, 벌크헤드/서킷 브레이커, RTK 절감, 유휴 P2 평가, 온톨로지 드리프트·Ring-16 스냅샷, `kg.db` vs `256 MiB`, `NeedsConfirm`/격리 스킬, CUA 게이트). `?bot=<slug>` 선택 지원. |
 | `POST /api/ui/evolve/jev/mode` | CSRF 보호 실시간 JEV 모드 전환(`off\|shadow\|advisory\|enforce`). `jev.json`을 갱신하고 SSE `evolve_update`를 발행합니다. |
 | `GET /api/ui/orch` | 오케스트레이터 통합 부트스트랩(`orch`, `backends`, `sessions`, `channels`, `rooms`, `ingress_paths`). |
-| `POST /api/ui/bots` | 봇 생성(`readonly`/`worktree-write`; HTTP `full`은 `403`). |
-| `POST /api/ui/bots/<slug>/pause` · `/remove` | 봇 일시정지/재개 또는 제거(채널·세션 참조 시 `409`). |
+| `POST /api/ui/bots` | 봇 생성(`readonly`/`worktree-write`; HTTP `full`은 `403`). `slug`가 없으면 이름으로 만들고, 이미 쓰고 있으면 번호를 붙입니다(`bot`, `bot-2`). 직접 보낸 `slug`를 이미 쓰고 있으면 `409`를 반환합니다. 슬러그 문제일 때는 응답에 `field`와 `reason`이 있습니다. |
+| `POST /api/ui/bots/<slug>/pause` · `/remove` | 봇 일시정지/재개 또는 제거(채널·세션 참조 시 `409`). 팀의 대표 봇을 제거하면 팀이 꺼지고 그 봇이 이끈 팀 실행 기록도 삭제됩니다. 화면은 한 번 더 묻기 전에 이를 알려 줍니다. |
 | `GET\|POST /api/ui/sessions` | 영속 `bot_sessions`(`direct\|room\|discord\|slack`) 목록 조회 및 생성. |
 | `POST /api/ui/sessions/<id>/update` · `/delete` · `/dispatch` | 세션 수정, 삭제, 프롬프트 디스패치(`direct` 작업, 비동기 `room` 전송, Discord/Slack `send`/`ask_and_send`/`poll_once`). 일시 중지하거나 보관한 세션은 `409`를 반환합니다. 연결한 기기나 공개 주소에서 보낸 Discord/Slack 동작은 `403`을 반환합니다. |
 | `GET\|POST /api/ui/channels` | Discord/Slack 채널 조회(환경 변수 준비 상태·커서·감사·폴링 상태 포함) 및 추가(환경 변수 이름 전용). `problems`는 그 채널에서 답할 수 없는 봇과 그 이유의 목록이며, 문제가 없으면 비어 있습니다. |
@@ -310,7 +310,7 @@ jbs edit helper --clear avatar
 | `GET /api/ui/team/runs/<id>` · `POST .../approve` · `POST .../cancel` | 실행을 조회, 승인, 취소합니다. |
 | `POST /api/ui/team/runs/<id>/items/<n>/resolve` · `/worker` | 부분 작업에 대한 질문에 답하거나, 맡았어야 할 봇을 기록합니다. |
 | `GET /api/ui/hosting` | 공개 주소, 기기, 서비스 상태를 조회합니다. 연결한 기기에는 자기 자신만 보입니다. |
-| `POST /api/ui/hosting/config` · `/pair-code` | 호스팅 설정을 저장하거나 연결 코드를 만듭니다. `JeoBts`가 실행 중인 컴퓨터에서만 할 수 있습니다. |
+| `POST /api/ui/hosting/config` · `/pair-code` | 호스팅 설정을 저장하거나 연결 코드를 만듭니다. `JeoBts`가 실행 중인 컴퓨터에서만 할 수 있습니다. 거부된 설정에는 `reason`이 담긴 `400`을 반환합니다. |
 | `POST /api/ui/hosting/devices/<id>/revoke` | 기기를 제거합니다. 연결한 기기는 자기 자신만 제거할 수 있습니다. |
 | `GET /api/ui/evolve/jev` | JEV 라우팅 결정, 벌크헤드/브레이커 상태, `Receipt v2` 감사 기록, RTK 압축 요약, 유휴 전용 P2 평가 카운터 조회. |
 | `GET /api/ui/evolve/ontology` | 온톨로지 타입/술어/엔티티/엣지 수, 드리프트 비율, `drift_halted`, 불변성 위반, `kg.db` 용량 vs `256 MiB`, Ring-16 스냅샷 조회. |

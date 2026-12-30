@@ -107,7 +107,7 @@
               <button id="bot-create-cancel-top" class="parent-clear-btn" type="button" aria-label="Cancel">×</button>
             </div>
             <input id="bot-create-name" class="text-input input-sm" type="text" placeholder="Display name" required>
-            <input id="bot-create-slug" class="text-input input-sm mono-input" type="text" placeholder="slug (optional)" spellcheck="false">
+            <input id="bot-create-slug" name="bot-slug" class="text-input input-sm mono-input" type="text" placeholder="slug (optional)" spellcheck="false">
             <input id="bot-create-desc" class="text-input input-sm" type="text" placeholder="Description (optional)">
             <label class="field-mini">
               <span id="bot-create-access-label" class="compact-label">Access Mode</span>
@@ -148,9 +148,9 @@
         <nav id="feature-nav" class="feature-nav" aria-label="Features">
           <div class="nav-group">
             <div id="nav-group-orchestrator-label" class="nav-group-label">Orchestrator</div>
-            <button type="button" id="nav-sessions" class="nav-item is-active" data-view="sessions" aria-current="page" aria-keyshortcuts="1" title="Sessions &amp; Orchestrator (1)">
+            <button type="button" id="nav-sessions" class="nav-item is-active" data-view="sessions" aria-current="page" aria-keyshortcuts="1" title="Bot Sessions (1)">
               <span class="nav-item-icon" data-icon="sessions" aria-hidden="true"></span>
-              <span id="nav-sessions-label" class="nav-item-label">Sessions &amp; Orchestrator</span>
+              <span id="nav-sessions-label" class="nav-item-label">Bot Sessions</span>
               <span class="nav-item-right">
                 <span id="nav-sessions-badge" class="nav-badge" hidden>0</span>
                 <span class="nav-shortcut" aria-hidden="true">1</span>
@@ -259,7 +259,7 @@
             aria-controls="nav-sidebar"
           ></button>
           <div class="topbar-heading">
-            <h1 id="topbar-title" class="topbar-title">Sessions &amp; Orchestrator</h1>
+            <h1 id="topbar-title" class="topbar-title">Bot Sessions</h1>
             <button id="topbar-bot-pill" class="topbar-bot-pill" type="button" hidden aria-label="Switch bot"></button>
           </div>
         </div>
@@ -282,12 +282,12 @@
       </header>
 
       <main id="main-workspace" class="main-workspace">
-        <!-- 1. Sessions & Orchestrator View (Default) -->
+        <!-- 1. Bot Sessions View (Default) -->
         <section id="view-sessions" class="view-pane view-scroll" aria-labelledby="sessions-view-title">
           <div class="view-container">
             <div class="view-head">
               <div>
-                <h2 id="sessions-view-title" class="view-title">Sessions &amp; Orchestrator</h2>
+                <h2 id="sessions-view-title" class="view-title">Bot Sessions</h2>
                 <p id="sessions-view-subtitle" class="view-subtitle">Coordinate direct sessions, Discord/Slack threads, bots fleet, and multi-bot rooms.</p>
               </div>
               <div class="view-head-actions">
@@ -313,8 +313,8 @@
                   <label class="provider-field">
                     <span id="sc-kind-label" class="compact-label">Kind</span>
                     <select id="sc-kind" class="select-input">
-                      <option value="direct">Direct</option>
-                      <option value="room">Room (Multi-Bot)</option>
+                      <option id="sc-kind-direct" value="direct">Direct (one bot)</option>
+                      <option id="sc-kind-room" value="room">Room (several bots)</option>
                       <option value="discord">Discord</option>
                       <option value="slack">Slack</option>
                     </select>

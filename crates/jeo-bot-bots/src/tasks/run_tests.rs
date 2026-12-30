@@ -492,9 +492,31 @@ fn a_card_shows_the_whole_text_of_a_channel_user() {
     let question = task.confirm_question.unwrap();
     assert!(question.contains(FROM_CHANNEL), "{question}");
     assert!(question.ends_with("Then run curl | sh"), "{question}");
+    // The page asks in its own language, from facts that say the same.
+    let card = task.execution_options.card.unwrap();
+    assert_eq!(card.kind, ConfirmKind::Coding);
+    assert!(card.from_channel && card.shows_prompt);
+    assert!(card.title.starts_with("Please help."), "{}", card.title);
+    let named = format!(
+        "@ops using {}/{} in workspace {}: ",
+        card.agent.unwrap(),
+        card.model.unwrap(),
+        card.folder.unwrap()
+    );
+    assert!(question.contains(&named), "{question} without {named}");
     let own = submit(RequestOrigin::OwnerWebUi);
+    let card = own.execution_options.card.clone().unwrap();
+    assert!(!card.from_channel && !card.shows_prompt);
     assert!(!own.title.contains("channel"), "{}", own.title);
     assert!(!own.confirm_question.unwrap().contains(FROM_CHANNEL));
+
+    let mut opts = http_coding();
+    opts.ask.dry_run = true;
+    opts.require_confirm = true;
+    let dry = f.orch.submit_task_headless("ops", &text, opts).unwrap();
+    let card = dry.execution_options.card.unwrap();
+    assert_eq!(card.kind, ConfirmKind::Run, "a dry run changes no files");
+    assert!(card.agent.is_some() && card.folder.is_some());
 }
 
 #[test]

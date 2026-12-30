@@ -226,6 +226,8 @@ class FakeNode {
   contains(node) { return this === node || this.children.some((c) => c.contains(node)); }
   focus() { FakeNode.focused = this; }
   click() { if (!this.disabled) return this.listeners.click(); }
+  dispatchEvent(event) { this.listeners[event.type]?.(event); }
+  remove() { this.parentNode?.removeChild(this); }
   all(test) { return [this, ...this.children].flatMap((n, i) => (i === 0 ? (test(n) ? [n] : []) : n.all(test))); }
   action(name) { return this.all((n) => n.attributes["data-action"] === name)[0]; }
 }
@@ -234,10 +236,11 @@ class FakeNode {
 function pageParts(names, world, lang = "en") {
   const source = asset("app.js");
   const texts = {};
-  for (const name of ["I18N", "TEAM_I18N"]) {
+  const dicts = {};
+  for (const name of ["I18N", "TEAM_I18N", "HOSTING_I18N"]) {
     const from = source.indexOf(`  const ${name} = {`);
-    const dict = vm.runInNewContext(`${source.slice(from, source.indexOf("\n  };", from) + 5)}\n${name}`);
-    Object.assign(texts, dict[lang]);
+    dicts[name] = vm.runInNewContext(`${source.slice(from, source.indexOf("\n  };", from) + 5)}\n${name}`);
+    Object.assign(texts, dicts[name][lang]);
   }
   const code = names.map((name) => {
     const from = source.search(new RegExp(`^  (async )?function ${name}\\(`, "m"));
@@ -248,6 +251,7 @@ function pageParts(names, world, lang = "en") {
   for (const [, name] of source.matchAll(/^  (?:async )?function (\w+)\(/gm)) stubs[name] = () => new FakeNode("div");
   const context = vm.createContext({
     ...stubs,
+    ...dicts,
     document: { createElement: (tag) => new FakeNode(tag), activeElement: null },
     t: (key) => { assert.ok(texts[key], `no text ${key}`); return texts[key]; },
     ...world
@@ -593,4 +597,283 @@ test("the first steps show what is left, lead there and can be hidden", () => {
   state.isOwner = false;
   page.renderStartSteps();
   assert.equal(box.hidden, true, "a paired device cannot do these steps");
+});
+
+const HANGUL = /[\uac00-\ud7a3]/;
+
+test("the question before files are changed is in the language of the page", () => {
+  const world = { state: { pendingConfirm: new Set() } };
+  const shown = (task, lang) => pageParts([...BASICS, "confirmText", "confirmChoiceText"], world, lang).page.confirmText(task);
+  const task = {
+    bot_slug: "dalkak",
+    confirm_question: "Confirm coding execution for @dalkak using codex/gpt-5.4 in workspace /w/app: Fix the parser",
+    confirm_card: {
+      kind: "coding", title: "Fix the parser", agent: "codex", model: "gpt-5.4", folder: "/w/app",
+      from_channel: true, text: "Fix the parser\nand look at $& too"
+    }
+  };
+  for (const lang of ["en", "ko"]) {
+    const text = shown(task, lang);
+    const head = text.slice(0, text.indexOf("\n\n"));
+    for (const fact of ["@dalkak", "codex", "gpt-5.4", "/w/app", "Slack", "Fix the parser"]) assert.ok(head.includes(fact), `${lang}: ${fact}`);
+    assert.ok(text.endsWith("\n\nFix the parser\nand look at $& too"), "the text itself comes last and whole");
+    assert.equal(HANGUL.test(head), lang === "ko");
+    assert.ok(!head.includes("Confirm coding"), head);
+    assert.ok(!/[{}]/.test(head), "every placeholder is filled");
+  }
+
+  // The agent may only be known when the part starts.
+  const later = { ...task, confirm_card: { kind: "coding", title: "Fix it", folder: "/w/app", from_bots: ["@nubi", "@tok"] } };
+  const text = shown(later, "ko");
+  assert.ok(!/undefined|null|Slack/.test(text), text);
+  assert.ok(text.includes("@nubi, @tok"));
+
+  const risky = shown({ ...task, confirm_card: { kind: "risky", title: "Clean up", risky: "rm -rf" } }, "ko");
+  assert.match(risky, /rm -rf/);
+  assert.ok(!risky.includes("undefined"), risky);
+
+  // What the page does not know is shown as it came.
+  assert.equal(shown({ ...task, confirm_card: { ...task.confirm_card, kind: "new_kind" } }, "ko"), task.confirm_question);
+  assert.equal(shown({ ...task, confirm_card: undefined }, "ko"), task.confirm_question);
+});
+
+test("the choices of a confirmation are translated and keep their numbers", () => {
+  const sent = [];
+  const world = {
+    state: { pendingConfirm: new Set(), pendingCancel: new Set() }, confirmTask: (...args) => sent.push(args),
+    appendTeamBrief: () => {}
+  };
+  world.document = { createElement: (tag) => new FakeNode(tag), createTextNode: (text) => Object.assign(new FakeNode("#text"), { text }), activeElement: null };
+  const { page } = pageParts([...BASICS, "confirmText", "confirmChoiceText", "buildConfirmCard"], world, "ko");
+  const card = page.buildConfirmCard({
+    id: 5, bot_slug: "dalkak", title: "Fix it", confirm_card: { kind: "coding", title: "Fix it" },
+    confirm_options: ["Proceed as requested", "Run read-only / dry-run instead", "Cancel task", "Ask @kim"]
+  }, false);
+  const buttons = card.all((n) => n.tag === "button" && /^\[?\d/.test(n.textContent));
+  assert.equal(buttons.length, 4);
+  const labels = ["요청대로 진행", "파일은 바꾸지 않고 시험 실행", "이 작업만 취소", "Ask @kim"];
+  buttons.forEach((button, i) => {
+    assert.ok(button.textContent.includes(labels[i]), button.textContent);
+    assert.ok(button.textContent.includes(String(i + 1)));
+    button.click();
+  });
+  assert.deepEqual(sent, [[5, 0], [5, 1], [5, 2], [5, 3]]);
+  // The guide names the first choice with the same words.
+  const readme = readFileSync(new URL("../README.ko.md", import.meta.url), "utf8");
+  assert.ok(readme.includes(`[1] = ${labels[0]}`));
+});
+
+test("a slug that cannot be used is explained at its field", async () => {
+  const input = (name, value = "") => Object.assign(new FakeNode("input"), { name, value });
+  const dom = {
+    botCreateForm: new FakeNode("form"), botCreateName: input("", "번역 봇"), botCreateSlug: input("bot-slug", "tok"),
+    botCreateDesc: input(""), botCreateProvider: input(""), botCreateModel: input(""), botCreateThinking: input(""),
+    botCreateAccess: input(""), botCreateSubmit: new FakeNode("button"), botCreateToggle: new FakeNode("button")
+  };
+  dom.botCreateForm.appendChild(dom.botCreateSlug);
+  dom.botCreateForm.reset = () => {};
+  let answer = {};
+  const toasts = [];
+  const { page, texts } = pageParts([...BASICS, "createBot", "markField", "clearMark"], {
+    dom, state: {}, Event: class { constructor(type) { this.type = type; } },
+    apiFetch: async () => answer, extractErrMsg: (data) => data.error, showToast: (text) => toasts.push(text)
+  }, "ko");
+  const submit = () => page.createBot({ preventDefault() {} });
+  const notes = () => dom.botCreateForm.all((n) => n.className === "msg-error").map((n) => n.textContent);
+  for (const reason of ["taken", "invalid", "taken"]) {
+    answer = { ok: false, status: 409, data: { error: "bot already exists: tok", field: "slug", reason } };
+    await submit();
+    assert.deepEqual(notes(), [texts[`botSlugErr_${reason}`]], "one message, and the last one");
+    assert.equal(dom.botCreateSlug.getAttribute("aria-invalid"), "true");
+    assert.equal(FakeNode.focused, dom.botCreateSlug);
+  }
+  assert.deepEqual(toasts, []);
+
+  answer = { ok: false, status: 400, data: { error: "no such agent" } };
+  await submit();
+  assert.deepEqual(toasts.splice(0), ["no such agent"], "any other error is told as before");
+
+  answer = { ok: true, status: 200, data: { bots: [], bot: null } };
+  await submit();
+  assert.deepEqual(notes(), []);
+  assert.equal(dom.botCreateSlug.getAttribute("aria-invalid"), null);
+});
+
+test("an address or a number of days that is refused is explained with the words of the page", async () => {
+  for (const lang of ["en", "ko"]) {
+    let data;
+    const toasts = [];
+    const { page, texts } = pageParts([...BASICS, "postHosting"], {
+      hostingUi: {}, state: { authenticated: true }, apiFetch: async () => ({ ok: false, status: 400, data }),
+      showToast: (text) => toasts.push(text)
+    }, lang);
+    for (const reason of ["https", "port", "host", "ip", "localhost", "days"]) {
+      data = { error: "invalid_config", reason, message: "public_origin must look like https://bots.example.com" };
+      await page.postHosting("/config", {});
+      const [text] = toasts.splice(0);
+      assert.ok(text.includes(texts[reason === "days" ? "hostTtlLabel" : "hostAddressLabel"]), `${lang} ${reason}: ${text}`);
+      assert.ok(!/public_origin|device_ttl|[{}]/.test(text), text);
+      assert.equal(HANGUL.test(text), lang === "ko");
+    }
+    data = { error: "invalid_config", reason: "file", message: "team.toml: line 3" };
+    await page.postHosting("/config", {});
+    assert.deepEqual(toasts, ["team.toml: line 3"], "a broken file has its own message");
+  }
+});
+
+test("names for screen readers and tooltips follow the language of the page", () => {
+  const html = asset("index.html");
+  const list = asset("app.js").match(/^  const ARIA_LABELS = \[[\s\S]*?^  \];/m)[0];
+  const ARIA_LABELS = vm.runInNewContext(`${list}\nARIA_LABELS`);
+  const nodes = {};
+  const byId = (id) => {
+    const tag = html.match(new RegExp(`<[^>]*\\sid="${id}"[^>]*>`));
+    assert.ok(tag, `index.html has no #${id}`);
+    if (!nodes[id]) {
+      nodes[id] = new FakeNode("div");
+      const keys = tag[0].match(/aria-keyshortcuts="([^"]*)"/);
+      if (keys) nodes[id].setAttribute("aria-keyshortcuts", keys[1]);
+    }
+    return nodes[id];
+  };
+  const label = (lang) => {
+    const { page, texts } = pageParts(["applyAriaLabels", "viewTitleKey"], { ARIA_LABELS, byId }, lang);
+    page.applyAriaLabels();
+    return texts;
+  };
+  const { navChannels, navSessions } = label("ko");
+  const labelled = [...html.matchAll(/<[^>]*\s(aria-label|title)="[^>]*>/g)];
+  assert.ok(labelled.length > 30);
+  for (const [tag, name] of labelled) {
+    const id = tag.match(/\sid="([^"]+)"/)?.[1];
+    const said = nodes[id]?.getAttribute(name) ?? "";
+    assert.ok(HANGUL.test(said) || said.startsWith(navChannels), `${name} in ${tag}`);
+  }
+  assert.equal(nodes["nav-sessions"].getAttribute("title"), `${navSessions} (1)`);
+  label("en");
+  assert.equal(nodes["nav-sessions"].getAttribute("title"), "Bot Sessions (1)");
+  assert.ok(Object.values(nodes).every((n) => !HANGUL.test(n.getAttribute("aria-label") ?? "")));
+});
+
+test("an open room has its own entry in the list of the chat", () => {
+  const select = new FakeNode("select");
+  Object.defineProperty(select, "options", { get: () => select.children });
+  const dom = { chatSessionSelect: select, chatSessionKindPill: new FakeNode("span") };
+  const session = { id: 4, kind: "direct", status: "open", title: "notes" };
+  const state = { lang: "en", sessions: [session], selectedSessionId: null, activeRoomDetail: null };
+  const { page, texts } = pageParts([...BASICS, "renderChatSessionBar", "kindLabel", "getActiveSession"], {
+    state, dom, getSessionById: (id) => state.sessions.find((s) => String(s.id) === String(id)) ?? null
+  });
+  const shown = () => { page.renderChatSessionBar(); return select.children.map((o) => o.value); };
+  assert.deepEqual(shown(), ["", "4"]);
+  assert.equal(select.value, "");
+
+  state.activeRoomDetail = { room: { id: "r1", name: "war-room" } };
+  assert.deepEqual(shown(), ["", "room:r1", "4"]);
+  assert.equal(select.value, "room:r1", "the direct thread is not chosen, so it can be chosen");
+  assert.equal(select.children[1].textContent, `[${texts.kindRoom}] war-room`);
+
+  state.activeRoomDetail = null;
+  assert.deepEqual(shown(), ["", "4"]);
+  assert.equal(select.value, "");
+  // The room of a session is that session.
+  state.activeRoomDetail = { room: { id: "r1", name: "war-room" } };
+  state.selectedSessionId = 4;
+  assert.deepEqual(shown(), ["", "4"]);
+  assert.equal(select.value, "4");
+});
+
+test("choosing the direct thread or the room in that list goes there", () => {
+  const source = asset("app.js");
+  const from = source.indexOf('dom.chatSessionSelect.addEventListener("change", ');
+  const handler = source.slice(from, source.indexOf("\n    });", from) + 8);
+  const calls = [];
+  const select = new FakeNode("select");
+  const state = { selectedSessionId: null, activeRoomDetail: { room: { id: "r1" } }, roomFetchSeq: 0 };
+  const { page } = pageParts(["leaveRoom", "openRoomInChat"], {
+    dom: { chatSessionSelect: select }, state, setActiveView: (view) => calls.push(view),
+    loadRoomDetail: (id) => calls.push(`room ${id}`), openSessionInChat: (id) => calls.push(`session ${id}`)
+  });
+  vm.runInContext(handler, page);
+  const choose = (value) => { select.value = value; select.listeners.change(); };
+  choose("");
+  assert.equal(state.activeRoomDetail, null);
+  assert.deepEqual(calls, []);
+  choose("room:r1");
+  choose("4");
+  assert.deepEqual(calls, ["chat", "room r1", "session 4"]);
+});
+
+test("the steps of a run count its parts and do not call that a check", () => {
+  const run = {
+    state: "done", request: "x", gate: null,
+    items: [1, 2, 3].map((id) => ({ id, state: "done", worker_slug: "nubi", route: null }))
+  };
+  for (const [lang, name] of [["en", "Parts"], ["ko", "부분"]]) {
+    const { page, texts } = pageParts(["tf", "safeStr", "runSteps", "unique", "asPercent"], {
+      isRunOpen: () => false, runWaits: () => false, botName: (slug) => slug
+    }, lang);
+    const steps = page.runSteps(run).map((step) => [texts[step[0]], step[1]]);
+    assert.equal(steps.filter((step) => /3.*3/.test(step[1])).join(), `${name},${texts.teamStepOf.replace("{done}", 3).replace("{all}", 3)}`);
+    assert.ok(!steps.some((step) => /^(Check|확인|검사)$/.test(step[0])));
+  }
+});
+
+test("trying a request says which bot would fit but is resting", () => {
+  const { page } = pageParts([
+    ...BASICS, "buildTryResult", "teamWhy", "gateText", "gatePartsText", "bestAway", "reasonInText", "atBot",
+    "matchedWords", "pickText"
+  ], { teamConfig: () => ({ host_slug: "jeo" }), botName: (slug) => slug, teamUi: { page: {} }, state: { lang: "en" }, TEAM_FIT_MIN: 0.3 });
+  const away = { slug: "nubi", eligible: false, score: 0.67, reason: "resting after bad results" };
+  const why = (gate) => {
+    const out = new FakeNode("div");
+    page.buildTryResult(out, { gate });
+    return out.all((n) => n.className === "team-why")[0].textContent;
+  };
+  const resting = { source: "one_job", shape: "direct", route: { source: "fallback_host", detail: "", candidates: [away] } };
+  assert.match(why(resting), /@nubi/, "it names the bot that would fit");
+  assert.ok(!/one job/i.test(why(resting)), why(resting));
+  assert.match(why({ source: "one_job", shape: "direct", route: { source: "skills", detail: "", candidates: [] } }), /one job/i);
+});
+
+test("removing the host of the team says what goes with it", () => {
+  const dom = { fleetBotsGrid: new FakeNode("div") };
+  const state = { bots: [{ slug: "jeo" }, { slug: "nubi", description: "Slack 채널 요약 봇" }], pendingConfirmKey: "", dirty: {} };
+  const teamUi = { live: { enabled: true, host_slug: "jeo" } };
+  const { page, texts } = pageParts([...BASICS, "renderFleetBots", "truncate", "localHalf", "botDescription"], {
+    dom, state, teamUi, isCardHeld: () => false, captureActionFocus: () => () => {}
+  });
+  const warned = () => dom.fleetBotsGrid.textContent.includes(texts.botRemoveHost);
+  const button = (slug) => dom.fleetBotsGrid.action(`bot-remove:${slug}`);
+  page.renderFleetBots();
+  assert.equal(warned(), false);
+  assert.ok(dom.fleetBotsGrid.textContent.includes("Slack 채널 요약 봇"), "the owner's own words stay whole");
+  button("nubi").click();
+  assert.equal(warned(), false, "any other bot goes alone");
+  button("jeo").click();
+  assert.equal(warned(), true);
+  const id = button("jeo").getAttribute("aria-describedby");
+  assert.equal(dom.fleetBotsGrid.all((n) => n.id === id)[0].textContent, texts.botRemoveHost);
+  teamUi.live = null;
+  page.renderFleetBots();
+  assert.equal(warned(), false);
+});
+
+test("the editor of a bot shows a starter text in the language of the page", async () => {
+  const starter = { name: "Nubi", description: "Researches things. 자료를 찾습니다.", is_starter_text: true };
+  const own = { name: "Mina", description: "Slack 채널 요약 봇", is_starter_text: false };
+  for (const [lang, bot, half] of [
+    ["en", starter, "Researches things."], ["ko", starter, "자료를 찾습니다."],
+    // What the owner wrote stays whole, or saving a small change would drop the rest.
+    ["en", own, own.description], ["ko", own, own.description]
+  ]) {
+    const botEditor = { seq: 0 };
+    const { page } = pageParts([...BASICS, "localHalf", "botDescription", "openBotEditor", "cloneJson"], {
+      state: { lang }, botEditor, botEditorDialog: () => ({ open: true }), byId: () => new FakeNode("div"),
+      apiFetch: async () => ({ ok: true, data: { bot } })
+    }, lang);
+    await page.openBotEditor("nubi");
+    assert.equal(botEditor.draft.description, half);
+    assert.equal(botEditor.saved.description, half, "nothing counts as changed");
+  }
 });

@@ -22,8 +22,12 @@ const MAX_HOST_LEN: usize = 253;
 pub enum TeamPolicyError {
     #[error("invalid team settings: {0}")]
     InvalidTeam(String),
-    #[error("invalid hosting settings: {0}")]
-    InvalidHosting(String),
+    /// The page has a sentence for each `reason`.
+    #[error("invalid hosting settings: {message}")]
+    InvalidHosting {
+        reason: &'static str,
+        message: String,
+    },
     #[error("unknown avatar (expected one of: {})", BOT_AVATAR_IDS.join(", "))]
     InvalidAvatar,
     #[error("{0}")]
@@ -264,20 +268,24 @@ fn check_worker(worker: &TeamWorker) -> Result<(), String> {
 }
 
 pub fn validate_hosting_config(cfg: &HostingConfigFile) -> Result<(), TeamPolicyError> {
-    assert_no_raw_bot_secrets(&to_value(cfg).map_err(TeamPolicyError::InvalidHosting)?)?;
-    check_hosting(cfg).map_err(TeamPolicyError::InvalidHosting)
-}
-
-fn check_hosting(cfg: &HostingConfigFile) -> Result<(), String> {
-    check_version(cfg.version, HOSTING_CONFIG_VERSION)?;
+    assert_no_raw_bot_secrets(&to_value(cfg).map_err(|e| bad_hosting("file", e))?)?;
+    check_version(cfg.version, HOSTING_CONFIG_VERSION).map_err(|e| bad_hosting("file", e))?;
     check_range(
         "device_ttl_days",
         cfg.device_ttl_days,
         MIN_DEVICE_TTL_DAYS..=MAX_DEVICE_TTL_DAYS,
-    )?;
+    )
+    .map_err(|e| bad_hosting("days", e))?;
     match &cfg.public_origin {
         Some(origin) => check_public_origin(origin),
         None => Ok(()),
+    }
+}
+
+fn bad_hosting(reason: &'static str, message: impl Into<String>) -> TeamPolicyError {
+    TeamPolicyError::InvalidHosting {
+        reason,
+        message: message.into(),
     }
 }
 
@@ -291,14 +299,14 @@ pub fn normalize_public_origin(raw: &str) -> String {
 }
 
 /// Accept exactly `https://host[:port]`, spelled the way a browser spells `Origin`.
-fn check_public_origin(origin: &str) -> Result<(), String> {
+fn check_public_origin(origin: &str) -> Result<(), TeamPolicyError> {
     const SHAPE: &str =
         "public_origin must look like https://bots.example.com or https://bots.example.com:8443";
     let Some(authority) = origin.strip_prefix("https://") else {
-        return Err(format!("{SHAPE} (https is required)"));
+        return Err(bad_hosting("https", format!("{SHAPE} (https is required)")));
     };
     if origin.bytes().any(|b| b.is_ascii_uppercase()) {
-        return Err("public_origin must be lower-case".to_string());
+        return Err(bad_hosting("host", "public_origin must be lower-case"));
     }
     let (host, port) = match authority.split_once(':') {
         Some((host, port)) => (host, Some(port)),
@@ -307,10 +315,16 @@ fn check_public_origin(origin: &str) -> Result<(), String> {
     if let Some(port) = port {
         let canonical = port.parse::<u16>().ok().filter(|p| *p > 0);
         if canonical.map(|p| p.to_string()).as_deref() != Some(port) {
-            return Err(format!("{SHAPE} (port must be 1-65535)"));
+            return Err(bad_hosting(
+                "port",
+                format!("{SHAPE} (port must be 1-65535)"),
+            ));
         }
         if port == "443" {
-            return Err("leave out ':443' in public_origin; browsers never send it".to_string());
+            return Err(bad_hosting(
+                "port",
+                "leave out ':443' in public_origin; browsers never send it",
+            ));
         }
     }
     let labels: Vec<&str> = host.split('.').collect();
@@ -321,8 +335,9 @@ fn check_public_origin(origin: &str) -> Result<(), String> {
             && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     };
     if host.len() > MAX_HOST_LEN || !labels.iter().all(valid_label) {
-        return Err(format!(
-            "{SHAPE} (no path, user name, wildcard or special characters)"
+        return Err(bad_hosting(
+            "host",
+            format!("{SHAPE} (no path, user name, wildcard or special characters)"),
         ));
     }
     let last = labels[labels.len() - 1];
@@ -332,10 +347,16 @@ fn check_public_origin(origin: &str) -> Result<(), String> {
             .strip_prefix("0x")
             .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
     if numeric {
-        return Err("public_origin must be a host name, not an IP address".to_string());
+        return Err(bad_hosting(
+            "ip",
+            "public_origin must be a host name, not an IP address",
+        ));
     }
     if last == "localhost" {
-        return Err("public_origin must not be localhost".to_string());
+        return Err(bad_hosting(
+            "localhost",
+            "public_origin must not be localhost",
+        ));
     }
     Ok(())
 }
@@ -738,6 +759,24 @@ mod tests {
         }
         let long = format!("https://{}.example.com", "a".repeat(64));
         assert!(hosting(&long).is_err());
+    }
+
+    #[test]
+    fn a_refused_origin_says_what_is_wrong_with_it() {
+        for (origin, expected) in [
+            ("http://my-mac", "https"),
+            ("https://bots.example.com:0", "port"),
+            ("https://bots.example.com/app", "host"),
+            ("https://192.168.0.10", "ip"),
+            ("https://localhost", "localhost"),
+        ] {
+            match hosting(origin).unwrap_err() {
+                TeamPolicyError::InvalidHosting { reason, .. } => {
+                    assert_eq!(reason, expected, "{origin}")
+                }
+                other => panic!("{origin}: {other}"),
+            }
+        }
     }
 
     #[test]

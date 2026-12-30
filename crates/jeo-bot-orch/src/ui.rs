@@ -3691,7 +3691,18 @@ fn sanitize_task_for_ui_with_workspaces(task: &TaskRecord, extra_workspaces: &[S
         .error_text
         .as_deref()
         .map(|s| scrub_ui_text_with_workspaces(s, &workspaces));
-    json!(scrubbed)
+    let card = scrubbed.execution_options.card.take();
+    let mut out = json!(scrubbed);
+    if let Some(card) = card {
+        // The facts of `confirm_question`, so that the page can ask in its own language.
+        let mut facts = json!(card);
+        if card.shows_prompt {
+            facts["text"] = json!(task.prompt);
+        }
+        sanitize_json_strings_with_workspaces(&mut facts, &workspaces);
+        out["confirm_card"] = facts;
+    }
+    out
 }
 
 fn build_sanitized_agents_payload(home: &BotHome, snap: &LoginRouterSnapshot) -> Value {
@@ -5439,6 +5450,9 @@ fn build_bot_summary(
         "name": bot.name,
         "avatar": bot.avatar,
         "description": bot.description,
+        // It holds English and Korean, and the page shows one half. Other texts stay whole.
+        "is_starter_text": jeo_bot_types::team_template(&bot.slug)
+            .is_some_and(|starter| starter.description == bot.description),
         "access_mode": bot.access_mode.as_str(),
         "provider": bot.provider,
         "model": bot.model,
@@ -7876,6 +7890,42 @@ fn handle_ui_orch(
     write_ui_json_scrub(stream, 200, "OK", &payload, &[], Some(server_token))
 }
 
+/// Where a new bot works when nobody chose a folder: where the other bots work, or else in a
+/// folder of its own next to the JeoBts folder.
+fn default_bot_workspace(
+    home: &BotHome,
+    ui_state: &UiServerState,
+    slug: &str,
+) -> std::io::Result<PathBuf> {
+    let existing_ws = ui_state
+        .active_bot
+        .as_deref()
+        .and_then(|s| home.load_bot(s).ok())
+        .or_else(|| home.list_bots().ok().and_then(|l| l.into_iter().next()))
+        .map(|b| PathBuf::from(b.workspace))
+        .filter(|p| p.exists() && !p.starts_with(&home.root));
+    if let Some(ws) = existing_ws {
+        return Ok(ws);
+    }
+    let sibling_name = format!(
+        "{}-workspaces",
+        home.root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("jeo-bot")
+    );
+    let default_ws = home
+        .root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join(sibling_name)
+        .join(slug);
+    std::fs::create_dir_all(&default_ws)?;
+    Ok(default_ws)
+}
+
 fn handle_ui_bot_create(
     home: &BotHome,
     stream: &TcpStream,
@@ -7921,7 +7971,7 @@ fn handle_ui_bot_create(
                     stream,
                     400,
                     "Bad Request",
-                    &json!({ "error": "invalid_bot_slug" }),
+                    &json!({ "error": "invalid_bot_slug", "field": "slug", "reason": "invalid" }),
                     &[],
                     Some(server_token),
                 );
@@ -7934,7 +7984,7 @@ fn handle_ui_bot_create(
                 stream,
                 400,
                 "Bad Request",
-                &json!({ "error": "invalid_bot_slug" }),
+                &json!({ "error": "invalid_bot_slug", "field": "slug", "reason": "invalid" }),
                 &[],
                 Some(server_token),
             );
@@ -8031,25 +8081,12 @@ fn handle_ui_bot_create(
             );
         }
     };
-    let resolved_slug = slug
-        .clone()
-        .unwrap_or_else(|| jeo_bot_policy::slugify_bot_name(&name));
-    if validate_bot_slug(&resolved_slug).is_err() {
-        return write_ui_json_scrub(
-            stream,
-            400,
-            "Bad Request",
-            &json!({ "error": "invalid_bot_slug" }),
-            &[],
-            Some(server_token),
-        );
-    }
-    let workspace_path = match raw_workspace {
+    let typed_workspace = match raw_workspace {
         Some(ref ws_str) => {
             let forbidden = home.forbidden_roots();
             let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
             match validate_coding_workspace_path(Path::new(ws_str), &forbidden_refs) {
-                Ok(p) => p,
+                Ok(p) => Some(p),
                 Err(e) => {
                     return write_ui_json_scrub(
                         stream,
@@ -8062,33 +8099,27 @@ fn handle_ui_bot_create(
                 }
             }
         }
-        None => {
-            let existing_ws = ui_state
-                .active_bot
-                .as_deref()
-                .and_then(|s| home.load_bot(s).ok())
-                .or_else(|| home.list_bots().ok().and_then(|l| l.into_iter().next()))
-                .map(|b| PathBuf::from(b.workspace))
-                .filter(|p| p.exists() && !p.starts_with(&home.root));
-            if let Some(ws) = existing_ws {
-                ws
-            } else {
-                let sibling_name = format!(
-                    "{}-workspaces",
-                    home.root
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("jeo-bot")
-                );
-                let default_ws = home
-                    .root
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."))
-                    .join(sibling_name)
-                    .join(&resolved_slug);
-                if let Err(e) = std::fs::create_dir_all(&default_ws) {
+        None => None,
+    };
+
+    let orch = make_orch(home, ui_state);
+    // A slug that the owner typed is taken or not. An automatic one gets a number, because every
+    // name without Latin letters starts from the same slug.
+    let base = slug
+        .clone()
+        .unwrap_or_else(|| jeo_bot_policy::slugify_bot_name(&name));
+    let mut number = 1;
+    let result = loop {
+        let candidate = jeo_bot_policy::numbered_bot_slug(&base, number);
+        if slug.is_none() && home.bot_dir(&candidate).exists() {
+            number += 1;
+            continue;
+        }
+        let workspace = match &typed_workspace {
+            Some(path) => path.clone(),
+            None => match default_bot_workspace(home, ui_state, &candidate) {
+                Ok(path) => path,
+                Err(e) => {
                     return write_ui_json_scrub(
                         stream,
                         500,
@@ -8098,44 +8129,45 @@ fn handle_ui_bot_create(
                         Some(server_token),
                     );
                 }
-                default_ws
-            }
+            },
+        };
+        let created = orch.create_bot(CreateBotParams {
+            name: name.clone(),
+            slug: Some(candidate),
+            description: description.clone(),
+            access_mode,
+            workspace,
+            model: model.clone(),
+            provider: provider.clone(),
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        });
+        match created {
+            // Another request took it in the meantime.
+            Err(BotsError::Store(StoreError::BotExists(_))) if slug.is_none() => number += 1,
+            other => break other,
         }
     };
-
-    let orch = make_orch(home, ui_state);
-    let created = match orch.create_bot(CreateBotParams {
-        name,
-        slug: Some(resolved_slug),
-        description,
-        access_mode,
-        workspace: workspace_path,
-        model,
-        provider,
-        agent: None,
-        role: None,
-        orca_account: None,
-        managed_account: None,
-        coding_workspace: None,
-        thinking,
-        template_id: None,
-        soul: None,
-        tools_allow: None,
-        skills_allow: None,
-        skills_dirs: None,
-        allow_mcp_in_readonly: false,
-    }) {
+    let created = match result {
         Ok(b) => b,
         Err(err) => {
+            let taken = matches!(err, BotsError::Store(StoreError::BotExists(_)));
             let (status, reason, msg) = map_bots_error(err);
-            return write_ui_json_scrub(
-                stream,
-                status,
-                reason,
-                &json!({ "error": msg }),
-                &[],
-                Some(server_token),
-            );
+            let payload = match taken {
+                true => json!({ "error": msg, "field": "slug", "reason": "taken" }),
+                false => json!({ "error": msg }),
+            };
+            return write_ui_json_scrub(stream, status, reason, &payload, &[], Some(server_token));
         }
     };
     ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);

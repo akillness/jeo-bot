@@ -272,6 +272,8 @@ pub struct AskOptions {
     /// The last team run before this message, in a chat without a session. With one, the
     /// session says it.
     pub after_run: Option<String>,
+    /// What the confirmation card of this task says; stored with the task.
+    pub card: Option<jeo_bot_types::ConfirmCard>,
     pub progress_tx: Option<std::sync::mpsc::Sender<jeo_bot_types::TaskProgressSignal>>,
 }
 

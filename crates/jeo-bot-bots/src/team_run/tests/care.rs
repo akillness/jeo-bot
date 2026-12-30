@@ -302,7 +302,8 @@ fn a_card_only_names_an_agent_that_is_known() {
         });
         let bot = t.orch.show_bot("cid").unwrap();
         let choice = crate::team_coding::CodingChoice::of(&TeamWorker::default(), &bot);
-        t.orch.coding_agent_words(&choice, &bot)
+        let (agent, model) = t.orch.known_coding_agent(&choice, &bot);
+        crate::team_coding::agent_words(agent, model.as_deref())
     };
     let codex = Some(CliAgentKind::Codex);
     // Nobody has looked at the logins yet.

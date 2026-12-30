@@ -87,9 +87,13 @@ impl CodingChoice {
 }
 
 impl BotOrchestrator {
-    /// What a confirmation card says about the agent, from what is known already: asking the
-    /// CLIs takes seconds, and the coordinator must not wait.
-    pub(crate) fn coding_agent_words(&self, choice: &CodingChoice, bot: &BotConfig) -> String {
+    /// The agent and the model that a confirmation card names, from what is known already:
+    /// asking the CLIs takes seconds, and the coordinator must not wait.
+    pub(crate) fn known_coding_agent(
+        &self,
+        choice: &CodingChoice,
+        bot: &BotConfig,
+    ) -> (Option<CliAgentKind>, Option<String>) {
         let logins = self.runtime_hub().team.recent_logins();
         let checked = logins.iter().flat_map(|l| &l.agents).filter(|status| {
             // Only the active account of an agent was looked at.
@@ -104,10 +108,7 @@ impl BotOrchestrator {
             Some(agent) => {
                 let known = checked.find(|s| s.agent == agent);
                 let own = known.and_then(|s| s.default_model.clone().or_else(|| usual(agent)));
-                match choice.model.clone().or(own) {
-                    Some(model) => format!("{agent}/{model}"),
-                    None => format!("{agent} with its default model"),
-                }
+                (Some(agent), choice.model.clone().or(own))
             }
             None => {
                 // Routes of the owner, or a model that only some agents have, are looked up
@@ -117,13 +118,20 @@ impl BotOrchestrator {
                 let first = checked.find(|s| free && s.supports_coding);
                 let named = first.and_then(|s| {
                     let model = s.default_model.clone().or_else(|| usual(s.agent))?;
-                    Some(format!("{}/{model}", s.agent))
+                    Some((Some(s.agent), Some(model)))
                 });
-                named.unwrap_or_else(|| {
-                    "the coding agent that is signed in when it starts".to_string()
-                })
+                named.unwrap_or_default()
             }
         }
+    }
+}
+
+/// How a card names the agent and the model.
+pub(crate) fn agent_words(agent: Option<CliAgentKind>, model: Option<&str>) -> String {
+    match (agent, model) {
+        (Some(agent), Some(model)) => format!("{agent}/{model}"),
+        (Some(agent), None) => format!("{agent} with its default model"),
+        (None, _) => "the coding agent that is signed in when it starts".to_string(),
     }
 }
 

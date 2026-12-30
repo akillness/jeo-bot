@@ -59,7 +59,7 @@ The dashboard uses an **Orca-inspired bright light-first framed shell** (default
 - **Mobile-first (`<= 768px`)**: bottom navigation (`Sessions`, `Channels`, `Chat`, `Tasks`, `More`; **Team** and **Providers & JEV** are under `More`), tappable `@bot` topbar pill, `16px` inputs/selects (no iOS zoom), `44px` tap targets, `env(safe-area-inset-*)` padding, single-scroll Chat thread, and collapsible composer `Options` toggle.
 - **Top Bar**: mobile drawer button, active view title + bot/thinking pill, global **Needs you** jump badge (task confirmations + pending skill HITL), live SSE status pill, and Refresh.
 - **Safety & UX highlights**:
-  - `NeedsConfirm` choice buttons show **`1`-based labels (`[1]`, `[2]`, `[3]`)** matching CLI `tasks confirm <id> 1` and TUI `/confirm`, while `POST /api/ui/tasks/<id>/confirm` continues to accept **0-based `choice_index`**.
+  - `NeedsConfirm` choice buttons show **`1`-based labels (`[1]`, `[2]`, `[3]`)** matching CLI `tasks confirm <id> 1` and TUI `/confirm`, while `POST /api/ui/tasks/<id>/confirm` continues to accept **0-based `choice_index`**. The question and its choices are shown in the language of the page. `confirm_card` in the task carries the facts (kind, bot, agent, model, folder, text from a channel or from other bots), next to the English `confirm_question`.
   - Chat composer automatically links `parent_task_id` to the latest completed turn (or explicit **Reply** target; dismiss with `×` or `/new Reset`).
   - Ontology snapshot **Rollback** requires an inline two-step confirmation before posting.
   - Inline SVG icons are built safely via `document.createElementNS("http://www.w3.org/2000/svg", ...)` with zero `innerHTML`, zero inline `<style>`, and native `<progress>` meters.
@@ -138,7 +138,7 @@ Each member has a card with its picture and its state, for example Ready, Busy, 
 
 A run is one request that the team works on. The same card also appears in the chat with the host.
 
-- The card shows the steps Request, JEV, Rule, Group, Bot, Check and Answer. "not asked" under JEV means that JEV had nothing to do with it.
+- The card shows the steps Request, JEV, Rule, Group, Bot, Parts and Answer. Parts counts the parts that are finished; it does not say that a result was checked. "not asked" under JEV means that JEV had nothing to do with it.
 - **Waiting for you** with **Start this plan**: look at the plan, then start it or choose **Cancel run**.
 - **Needs your OK**: a part wants to change files. Choose **See the question** to read what the bot will be told, then confirm or refuse it.
 - **Needs your answer**: it is unclear whether a part worked and files may have changed, or no bot may change files right now. Look at the files, then choose **It worked**, **Try again** or **Leave it**.
@@ -293,8 +293,8 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `GET /api/ui/evolve/overview` | Aggregated self-evolving snapshot (JEV routing trace, bulkhead/circuit-breakers, RTK savings, idle P2 eval, ontology drift & ring-16 snapshots, `kg.db` vs `256 MiB`, `NeedsConfirm`/quarantined skills, CUA gate). Optional `?bot=<slug>`. |
 | `POST /api/ui/evolve/jev/mode` | CSRF-protected live JEV mode toggle (`off\|shadow\|advisory\|enforce`) updating `jev.json` and emitting SSE `evolve_update`. |
 | `GET /api/ui/orch` | Combined orchestrator bootstrap (`orch`, `backends`, `sessions`, `channels`, `rooms`, `ingress_paths`). |
-| `POST /api/ui/bots` | Creates a bot (`readonly` or `worktree-write`; `full` over HTTP returns `403`). |
-| `POST /api/ui/bots/<slug>/pause` · `/remove` | Pauses/resumes or removes a bot (`409` if referenced by channels or sessions). |
+| `POST /api/ui/bots` | Creates a bot (`readonly` or `worktree-write`; `full` over HTTP returns `403`). Without a `slug` it is made from the name, and a number is added if that one is taken (`bot`, `bot-2`). A `slug` that you sent and that is taken answers `409`; an answer about the slug has `field` and `reason`. |
+| `POST /api/ui/bots/<slug>/pause` · `/remove` | Pauses/resumes or removes a bot (`409` if referenced by channels or sessions). Removing the host of the team turns the team off and deletes the team runs it led; the page says so before it asks a second time. |
 | `GET\|POST /api/ui/sessions` | Lists or creates persistent `bot_sessions` (`direct\|room\|discord\|slack`). |
 | `POST /api/ui/sessions/<id>/update` · `/delete` · `/dispatch` | Updates, deletes, or dispatches a prompt (`direct` task, async `room` post, or Discord/Slack `send`/`ask_and_send`/`poll_once`). A paused or archived session returns `409`. Discord/Slack actions from a paired device or the public address return `403`. |
 | `GET\|POST /api/ui/channels` | Lists (with env readiness, cursor, audit, live listener state) or adds Discord/Slack channels (env-var names only). `problems` lists the bots that cannot answer there and why; it is empty when all is well. |
@@ -310,7 +310,7 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `GET /api/ui/team/runs/<id>` · `POST .../approve` · `POST .../cancel` | Reads, approves or cancels a run. |
 | `POST /api/ui/team/runs/<id>/items/<n>/resolve` · `/worker` | Answers a question about a part, or records which bot would have been right. |
 | `GET /api/ui/hosting` | Public address, devices and service state. A paired device sees only itself in the list. |
-| `POST /api/ui/hosting/config` · `/pair-code` | Saves the hosting settings, or creates a pairing code. Only on the computer that runs `JeoBts`. |
+| `POST /api/ui/hosting/config` · `/pair-code` | Saves the hosting settings, or creates a pairing code. Only on the computer that runs `JeoBts`. A refused setting answers `400` with a `reason`. |
 | `POST /api/ui/hosting/devices/<id>/revoke` | Removes a device. A paired device can only remove itself. |
 | `GET /api/ui/evolve/jev` | JEV routing decisions, bulkhead/breaker state, `Receipt v2` audit entries, RTK compression summary, and idle-only P2 eval counters. |
 | `GET /api/ui/evolve/ontology` | Ontology type/predicate/entity/edge counts, drift ratio, `drift_halted` status, invariant violations, `kg.db` size vs `256 MiB`, and ring-16 snapshots. |

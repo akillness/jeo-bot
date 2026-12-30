@@ -12,9 +12,9 @@ use jeo_bot_policy::{
 };
 use jeo_bot_store::{CompleteTaskInput, NewTaskInput, StateDb, StoreError};
 use jeo_bot_types::{
-    AccessMode, AgentRole, BotConfig, CliAgentKind, ExecutionMode, RequestOrigin, RouterProfile,
-    TaskActivityEvent, TaskCounts, TaskExecutionOptions, TaskProgressSignal, TaskRecord, TaskState,
-    ThinkingLevel,
+    redact_workspace_display, AccessMode, AgentRole, BotConfig, CliAgentKind, ConfirmCard,
+    ConfirmKind, ExecutionMode, RequestOrigin, RouterProfile, TaskActivityEvent, TaskCounts,
+    TaskExecutionOptions, TaskProgressSignal, TaskRecord, TaskState, ThinkingLevel,
 };
 use serde_json::json;
 use std::borrow::Cow;
@@ -60,6 +60,7 @@ pub struct SubmitTaskOptions {
 pub struct ConfirmSpec {
     pub question: String,
     pub options: Vec<String>,
+    pub card: ConfirmCard,
 }
 
 impl ConfirmSpec {
@@ -171,8 +172,13 @@ impl BotOrchestrator {
         if ask.origin == RequestOrigin::Channel {
             // The first line is cut, and a stranger may have written the rest of it.
             spec.question += &format!("\n{FROM_CHANNEL}\n\n{prompt}");
+            spec.card.from_channel = true;
+            spec.card.shows_prompt = true;
         }
         if let Some((agent, model, folder)) = coding {
+            spec.card.agent = agent.map(|a| a.as_str().to_string());
+            spec.card.model = model.clone();
+            spec.card.folder = Some(redact_workspace_display(&folder.to_string_lossy()));
             ask.workspace_override = Some(std::fs::canonicalize(&folder).unwrap_or(folder));
             if let Some(agent) = agent {
                 ask.agent = Some(agent);
@@ -182,6 +188,7 @@ impl BotOrchestrator {
                 *mode = ExecutionMode::agent(agent, model).to_string();
             }
         }
+        ask.card = Some(spec.card.clone());
         Some(spec)
     }
 }
@@ -204,8 +211,17 @@ pub fn detect_confirmation_requirement_with_context(
     coding_model: Option<&str>,
     coding_workspace: Option<&str>,
 ) -> Option<ConfirmSpec> {
+    let mut card = ConfirmCard {
+        title: clamp_task_title(prompt),
+        ..ConfirmCard::default()
+    };
     if explicit_confirm {
         let question = if coding_agent.is_some() || coding_workspace.is_some() {
+            // A dry run changes no files, so the card must not ask about them.
+            card.kind = match dry_run {
+                true => ConfirmKind::Run,
+                false => ConfirmKind::Coding,
+            };
             format_coding_confirm_question(
                 &bot.slug,
                 coding_agent.unwrap_or("coding-agent"),
@@ -214,11 +230,7 @@ pub fn detect_confirmation_requirement_with_context(
                 prompt,
             )
         } else {
-            format!(
-                "Confirm execution for @{}: {}",
-                bot.slug,
-                clamp_task_title(prompt)
-            )
+            format!("Confirm execution for @{}: {}", bot.slug, card.title)
         };
         return Some(ConfirmSpec {
             question,
@@ -227,6 +239,7 @@ pub fn detect_confirmation_requirement_with_context(
                 CONFIRM_OPT_DRY_RUN.to_string(),
                 CONFIRM_OPT_CANCEL.to_string(),
             ],
+            card,
         });
     }
     if dry_run {
@@ -246,6 +259,8 @@ pub fn detect_confirmation_requirement_with_context(
         "npm publish",
     ];
     let matched = HIGH_RISK_PHRASES.iter().find(|p| lower.contains(*p));
+    card.kind = ConfirmKind::Risky;
+    card.risky = matched.map(|phrase| phrase.trim().to_string());
     matched.map(|phrase| ConfirmSpec {
         question: format!(
             "High-impact action detected ('{phrase}') for @{}. How should this task proceed?",
@@ -256,6 +271,7 @@ pub fn detect_confirmation_requirement_with_context(
             CONFIRM_OPT_DRY_RUN.to_string(),
             CONFIRM_OPT_CANCEL.to_string(),
         ],
+        card,
     })
 }
 
@@ -285,6 +301,7 @@ pub(crate) fn ask_options_to_persisted(ask: &AskOptions) -> TaskExecutionOptions
         after_run: ask.after_run.clone(),
         // Filled in by `StateDb::create_delegated_task`.
         delegation: None,
+        card: ask.card.clone(),
     }
 }
 

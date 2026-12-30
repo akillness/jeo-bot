@@ -580,6 +580,13 @@ fn a_failed_coding_item_is_the_owners_decision() {
     ] {
         assert!(question.contains(part), "{part}: {question}");
     }
+    let facts = card.execution_options.card.clone().unwrap();
+    assert_eq!(facts.kind, jeo_bot_types::ConfirmKind::Coding);
+    assert_eq!(facts.title, "Part 2");
+    assert_eq!(facts.from_bots, ["@ana"]);
+    assert!(facts.shows_prompt && !facts.from_channel);
+    let folder = facts.folder.unwrap();
+    assert!(question.contains(&format!("in workspace {folder}: ")));
     assert_eq!(card.execution_options.role, Some(AgentRole::Coding));
     assert!(!card.execution_options.confirm_owner);
     assert_eq!(t.count("cid"), 0);

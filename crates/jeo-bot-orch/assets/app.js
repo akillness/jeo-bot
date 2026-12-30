@@ -74,10 +74,30 @@
       closeNav: "Close navigation",
       closeInspector: "Close inspector",
       inspectorTitle: "Task Inspector",
+      ariaMainNav: "Main menu",
+      ariaMobileNav: "Bottom menu",
+      ariaMoreNav: "More pages",
+      ariaPages: "Pages",
+      ariaPickBot: "Choose a bot",
+      ariaSwitchBot: "Switch to another bot",
+      ariaBotSummary: "Settings of the chosen bot",
+      ariaNewSession: "New session",
+      ariaTheme: "Light or dark",
+      ariaDensity: "Change the layout density",
+      ariaLang: "Switch language",
+      ariaSessionFilter: "Filter sessions",
+      ariaTaskFilter: "Filter tasks",
+      ariaChannelKind: "Kind of channel",
+      ariaOpenChat: "Open session or room",
+      ariaMode: "Mode and model",
+      ariaCustomPinned: "Provider and model to pin",
+      ariaThinking: "Thinking level",
       botAddBtn: "+ Bot",
       botCreateTitle: "New Bot",
       botNamePlaceholder: "Display name",
       botSlugPlaceholder: "slug (optional)",
+      botSlugErr_taken: "Another bot already uses this slug. Type a different one, or leave this field empty to get a free one.",
+      botSlugErr_invalid: "Use only small letters a-z, digits and single dashes between them, 48 characters at most.",
       botDescPlaceholder: "Description (optional)",
       botAccessLabel: "Access Mode",
       botAccessHint: "Full access mode is CLI-only for safety.",
@@ -88,6 +108,7 @@
       botResume: "Resume",
       botRemove: "Remove",
       botConfirmRemove: "Delete it and its memory",
+      botRemoveHost: "This bot is the host of the team. Deleting it turns the team off and also deletes the team runs it led, with their answers.",
       botPaused: "paused",
       botCore: "core",
       botRecall: "recall",
@@ -131,6 +152,8 @@
       kindDiscord: "Discord",
       kindSlack: "Slack",
       kindRoom: "Room",
+      scKind_direct: "Direct (one bot)",
+      scKind_room: "Room (several bots)",
       filterArchived: "Archived",
       sessionsEmpty: "No sessions match this filter.",
       startTitle: "Get started",
@@ -334,6 +357,19 @@
       inlineConfirmMorePrefix: "+",
       inlineConfirmMoreSuffix: " more pending → Tasks",
       confirming: "Submitting…",
+      confirmAsk_coding: "May {bot} change files for this task?",
+      confirmAsk_run: "May {bot} do this task?",
+      confirmAsk_risky: "This task names something that is hard to undo: “{risky}”. How should {bot} go on?",
+      confirmAgent: "Agent: {agent} · Model: {model}",
+      confirmAgentLater: "the coding agent that is signed in when it starts",
+      confirmModelOwn: "the default of the agent",
+      confirmFolder: "Folder: {folder}",
+      confirmTitle: "Task: {title}",
+      confirmFromChannel: "Contains text from people in a Slack or Discord channel.",
+      confirmFromBots: "Contains text from {bots}.",
+      confirmOptProceed: "Proceed as requested",
+      confirmOptDryRun: "Run read-only / dry-run instead",
+      confirmOptCancel: "Cancel task",
       viewDetail: "Inspect",
       replyTurn: "Reply",
       parentContinuing: "Continuing from #",
@@ -634,10 +670,30 @@
       closeNav: "내비게이션 닫기",
       closeInspector: "상세 패널 닫기",
       inspectorTitle: "작업 상세",
+      ariaMainNav: "주 메뉴",
+      ariaMobileNav: "하단 메뉴",
+      ariaMoreNav: "화면 더보기",
+      ariaPages: "화면",
+      ariaPickBot: "봇 고르기",
+      ariaSwitchBot: "다른 봇으로 바꾸기",
+      ariaBotSummary: "선택한 봇의 설정",
+      ariaNewSession: "새 세션",
+      ariaTheme: "밝은 화면 또는 어두운 화면",
+      ariaDensity: "화면 간격 바꾸기",
+      ariaLang: "언어 바꾸기",
+      ariaSessionFilter: "세션 필터",
+      ariaTaskFilter: "작업 필터",
+      ariaChannelKind: "채널 종류",
+      ariaOpenChat: "열린 세션 또는 룸",
+      ariaMode: "모드와 모델",
+      ariaCustomPinned: "직접 고정할 프로바이더와 모델",
+      ariaThinking: "사고 수준",
       botAddBtn: "+ 봇",
       botCreateTitle: "새 봇 만들기",
       botNamePlaceholder: "표시 이름",
       botSlugPlaceholder: "슬러그 (선택)",
+      botSlugErr_taken: "다른 봇이 이미 쓰고 있는 슬러그입니다. 다른 슬러그를 입력하세요. 이 칸을 비워 두면 자동으로 정해집니다.",
+      botSlugErr_invalid: "영문 소문자와 숫자만 쓰고, 그 사이에 하이픈(-)을 하나씩 넣을 수 있습니다. 최대 48자입니다.",
       botDescPlaceholder: "설명 (선택)",
       botAccessLabel: "권한 모드",
       botAccessHint: "보안상 full 권한 모드는 CLI 전용입니다.",
@@ -648,6 +704,7 @@
       botResume: "재개",
       botRemove: "제거",
       botConfirmRemove: "봇과 기억 모두 삭제",
+      botRemoveHost: "이 봇은 팀의 대표 봇입니다. 삭제하면 팀이 꺼지고, 이 봇이 이끈 팀의 실행 기록과 답변도 함께 삭제됩니다.",
       botPaused: "일시정지",
       botCore: "핵심",
       botRecall: "회상",
@@ -691,6 +748,8 @@
       kindDiscord: "Discord",
       kindSlack: "Slack",
       kindRoom: "룸",
+      scKind_direct: "직접 (봇 하나)",
+      scKind_room: "룸 (여러 봇)",
       filterArchived: "보관됨",
       sessionsEmpty: "이 필터에 해당하는 세션이 없습니다.",
       startTitle: "시작하기",
@@ -894,6 +953,19 @@
       inlineConfirmMorePrefix: "외 ",
       inlineConfirmMoreSuffix: "건 승인 대기 → 작업함",
       confirming: "전송 중…",
+      confirmAsk_coding: "{bot} 봇이 이 작업을 하면서 파일을 바꿔도 될까요?",
+      confirmAsk_run: "{bot} 봇이 이 작업을 해도 될까요?",
+      confirmAsk_risky: "이 작업에는 되돌리기 어려운 내용이 있습니다: “{risky}”. {bot} 봇이 어떻게 진행할까요?",
+      confirmAgent: "에이전트: {agent} · 모델: {model}",
+      confirmAgentLater: "시작할 때 로그인되어 있는 코딩 에이전트",
+      confirmModelOwn: "에이전트의 기본 모델",
+      confirmFolder: "폴더: {folder}",
+      confirmTitle: "작업: {title}",
+      confirmFromChannel: "Slack이나 Discord 채널에서 다른 사람이 쓴 글이 들어 있습니다.",
+      confirmFromBots: "다른 봇이 쓴 글이 들어 있습니다: {bots}",
+      confirmOptProceed: "요청대로 진행",
+      confirmOptDryRun: "파일은 바꾸지 않고 시험 실행",
+      confirmOptCancel: "이 작업만 취소",
       viewDetail: "상세",
       replyTurn: "이어가기",
       parentContinuing: "이전 턴에서 이어감 #",
@@ -2135,9 +2207,32 @@
     return "navSessions";
   }
 
+  /* Names for screen readers in the markup: element id and text. */
+  const ARIA_LABELS = [
+    ["nav-sidebar", "ariaMainNav"], ["sidebar-close-btn", "closeNav"], ["bot-create-cancel-top", "cancel"],
+    ["bot-switcher", "ariaPickBot"], ["sidebar-session-add", "ariaNewSession"], ["feature-nav", "ariaPages"],
+    ["sidebar-bot-summary", "ariaBotSummary"], ["theme-segmented", "ariaTheme"], ["design-toggle", "ariaDensity"],
+    ["lang-toggle", "ariaLang"], ["logout-btn", "signOut"], ["mobile-menu-btn", "openNav"],
+    ["topbar-bot-pill", "ariaSwitchBot"], ["global-refresh-btn", "refresh"], ["sessions-filter-bar", "ariaSessionFilter"],
+    ["cc-kind-tabs", "ariaChannelKind"], ["chat-session-select", "ariaOpenChat"], ["composer-role-switch", "roleSwitchAria"],
+    ["composer-parent-clear", "parentClearAria"], ["mode-select", "ariaMode"], ["custom-pinned-input", "ariaCustomPinned"],
+    ["thinking-select", "ariaThinking"], ["tasks-kpi-bar", "ariaTaskFilter"], ["tasks-confirm-section", "needsConfirmTitle"],
+    ["mobile-bottom-nav", "ariaMobileNav"], ["mob-nav-more", "ariaMoreNav"], ["inspector-drawer", "inspectorTitle"],
+    ["inspector-close-btn", "closeInspector"]
+  ];
+
+  function applyAriaLabels() {
+    ARIA_LABELS.forEach(function (item) { byId(item[0]).setAttribute("aria-label", t(item[1])); });
+    ["sessions", "channels", "chat", "tasks", "team", "jev", "skills", "ontology", "cua"].forEach(function (view) {
+      const btn = byId("nav-" + view);
+      btn.setAttribute("title", t(viewTitleKey(view)) + " (" + btn.getAttribute("aria-keyshortcuts") + ")");
+    });
+  }
+
   function applyStaticI18n() {
     document.documentElement.lang = state.lang;
     document.title = t("title");
+    applyAriaLabels();
     applyPairingScreen();
     renderHosting();
     dom.authTokenLabel.textContent = t("authTokenLabel");
@@ -2178,15 +2273,10 @@
     dom.designToggleLabel.textContent = state.designMode === "compact" ? t("designCompact") : t("designFramed");
     dom.langToggle.textContent = t("langToggle");
     dom.logoutLabel.textContent = t("signOut");
-    dom.logoutBtn.setAttribute("aria-label", t("signOut"));
-    dom.mobileMenuBtn.setAttribute("aria-label", t("openNav"));
-    dom.sidebarCloseBtn.setAttribute("aria-label", t("closeNav"));
-    dom.inspectorCloseBtn.setAttribute("aria-label", t("closeInspector"));
     dom.inspectorTitle.textContent = t("inspectorTitle");
     dom.detailEmpty.textContent = t("detailEmpty");
     dom.needsYouLabel.textContent = t("needsYou");
     dom.globalRefreshLabel.textContent = t("refresh");
-    dom.globalRefreshBtn.setAttribute("aria-label", t("refresh"));
     dom.sessionsViewTitle.textContent = t("navSessions");
     dom.sessionsViewSubtitle.textContent = t("viewSessionsSubtitle");
     dom.sessionCreateToggle.textContent = t("newSessionBtn");
@@ -2194,6 +2284,8 @@
     dom.sessionCreateClose.textContent = t("cancel");
     dom.scTitleLabel.textContent = t("scTitle");
     dom.scKindLabel.textContent = t("scKind");
+    byId("sc-kind-direct").textContent = t("scKind_direct");
+    byId("sc-kind-room").textContent = t("scKind_room");
     dom.scBotLabel.textContent = t("scBot");
     dom.scChannelLabel.textContent = t("scChannel");
     dom.scThreadLabel.textContent = t("scThread");
@@ -2246,7 +2338,6 @@
     dom.customPinnedInput.setAttribute("placeholder", t("customPinnedPlaceholder"));
     dom.customPinnedApply.textContent = t("apply");
     dom.customPinnedCancel.textContent = t("cancel");
-    dom.composerRoleSwitch.setAttribute("aria-label", t("roleSwitchAria"));
     dom.roleChatBtn.textContent = t("roleChat");
     dom.roleCodingBtn.textContent = t("roleCoding");
     dom.labelCodingWorkspace.textContent = t("codingWorkspaceLabel");
@@ -2255,7 +2346,6 @@
     dom.requireConfirmLabel.textContent = t("requireConfirmLabel");
     dom.composerHint.textContent = t("composerHint");
     dom.resetChatBtn.textContent = t("resetChat");
-    dom.composerParentClear.setAttribute("aria-label", t("parentClearAria"));
     dom.composerOptionsToggle.textContent = state.composerOptionsOpen ? t("chatOptionsHide") : t("chatOptionsToggle");
     dom.tasksViewTitle.textContent = t("navTasks");
     dom.tasksViewSubtitle.textContent = t("viewTasksSubtitle");
@@ -3319,6 +3409,13 @@
     }
   }
 
+  /* A room without a session. */
+  function openRoomInChat(roomId) {
+    state.selectedSessionId = null;
+    setActiveView("chat");
+    loadRoomDetail(roomId);
+  }
+
   function openSessionInChat(sessionId) {
     const sess = getSessionById(sessionId);
     if (!sess) return;
@@ -3468,7 +3565,15 @@
     const res = await apiFetch("/api/ui/bots", { method: "POST", body: payload });
     dom.botCreateSubmit.disabled = false;
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    if (!res.ok) {
+      const why = res.data && res.data.field === "slug" ? "botSlugErr_" + res.data.reason : "";
+      if (!I18N.en[why]) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+      clearMark(dom.botCreateSlug);
+      markField(dom.botCreateForm, dom.botCreateSlug, t(why));
+      dom.botCreateSlug.focus();
+      return;
+    }
+    clearMark(dom.botCreateSlug);
     if (res.data && Array.isArray(res.data.bots)) state.bots = res.data.bots.slice();
     const created = res.data && res.data.bot ? res.data.bot : null;
     dom.botCreateForm.reset();
@@ -4548,7 +4653,7 @@
       meta.appendChild(el("span", "meta-pill", truncate(rt, 28)));
       if (b.effective_thinking) meta.appendChild(el("span", "meta-pill is-thinking", safeStr(b.effective_thinking)));
       card.appendChild(meta);
-      if (b.description) card.appendChild(el("div", "confirm-context", truncate(localHalf(b.description), 100)));
+      if (b.description) card.appendChild(el("div", "confirm-context", truncate(botDescription(b), 100)));
 
       const acts = el("div", "session-actions-group");
       const pBtn = el("button", "btn btn-ghost btn-xs", b.paused ? t("botResume") : t("botPause"));
@@ -4575,6 +4680,12 @@
         };
       })(b.slug, rmKey, confirming));
       acts.appendChild(rmBtn);
+      if (confirming && teamUi.live && teamUi.live.host_slug === b.slug) {
+        const warning = el("div", "alert-banner is-warn", t("botRemoveHost"));
+        warning.id = "bot-remove-host";
+        rmBtn.setAttribute("aria-describedby", warning.id);
+        card.appendChild(warning);
+      }
       card.appendChild(acts);
       dom.fleetBotsGrid.appendChild(card);
     }
@@ -4619,13 +4730,8 @@
       openBtn.addEventListener("click", (function (room) {
         return function () {
           const matching = state.sessions.find(function (s) { return s.kind === "room" && String(s.room_id) === String(room.id); });
-          if (matching) {
-            openSessionInChat(matching.id);
-          } else {
-            state.selectedSessionId = null;
-            setActiveView("chat");
-            loadRoomDetail(room.id);
-          }
+          if (matching) openSessionInChat(matching.id);
+          else openRoomInChat(room.id);
         };
       })(rm));
       acts.appendChild(openBtn);
@@ -5045,7 +5151,8 @@
     if (document.activeElement === dom.chatSessionSelect) return;
     const activeList = state.sessions.filter(function (s) { return s.status !== "archived"; });
     if (activeSess && activeList.indexOf(activeSess) < 0) activeList.unshift(activeSess);
-    const sig = state.lang + "|" + safeStr(state.selectedSessionId) + "|" + activeList.map(function (s) {
+    const room = !activeSess && state.activeRoomDetail ? state.activeRoomDetail.room : null;
+    const sig = state.lang + "|" + safeStr(state.selectedSessionId) + "|" + JSON.stringify(room && [room.id, room.name]) + "|" + activeList.map(function (s) {
       return safeStr(s.id) + "\x1e" + safeStr(s.kind) + "\x1e" + safeStr(s.status) + "\x1e" + safeStr(s.title);
     }).join("\x1f");
     if (state.sessionsBarSig === sig && dom.chatSessionSelect.options.length > 0) return;
@@ -5054,6 +5161,11 @@
     const noneOpt = el("option", "", t("chatNoSessionOpt"));
     noneOpt.value = "";
     dom.chatSessionSelect.appendChild(noneOpt);
+    if (room) {
+      const roomOpt = el("option", "", "[" + kindLabel("room") + "] " + safeStr(room.name));
+      roomOpt.value = "room:" + room.id;
+      dom.chatSessionSelect.appendChild(roomOpt);
+    }
     for (let i = 0; i < activeList.length; i += 1) {
       const s = activeList[i];
       const tag = s.status === "archived" ? t("filterArchived") : kindLabel(s.kind);
@@ -5062,7 +5174,7 @@
       if (String(state.selectedSessionId) === String(s.id)) opt.selected = true;
       dom.chatSessionSelect.appendChild(opt);
     }
-    dom.chatSessionSelect.value = state.selectedSessionId ? String(state.selectedSessionId) : "";
+    dom.chatSessionSelect.value = state.selectedSessionId ? String(state.selectedSessionId) : (room ? "room:" + room.id : "");
     state.sessionsBarSig = sig;
   }
 
@@ -5084,6 +5196,29 @@
     }, function (task) {
       return buildConfirmCard(task, compactMode);
     });
+  }
+
+  /* The question of a card in the language of the page, built from the facts of the server. A
+     question without facts is shown as it is. */
+  function confirmText(task) {
+    const card = task.confirm_card;
+    if (!card || !I18N.en["confirmAsk_" + card.kind]) return safeStr(task.confirm_question) || t("needsConfirmHint");
+    const lines = [tf("confirmAsk_" + card.kind, { bot: "@" + safeStr(task.bot_slug), risky: card.risky })];
+    if (card.folder) {
+      lines.push(tf("confirmAgent", { agent: card.agent || t("confirmAgentLater"), model: card.model || t("confirmModelOwn") }));
+      lines.push(tf("confirmFolder", { folder: card.folder }));
+    }
+    // Before the text itself, which may be long and written by a stranger.
+    if (card.from_channel) lines.push(t("confirmFromChannel"));
+    if (card.from_bots) lines.push(tf("confirmFromBots", { bots: card.from_bots.join(", ") }));
+    lines.push(tf("confirmTitle", { title: card.title }));
+    return lines.join("\n") + (card.text ? "\n\n" + card.text : "");
+  }
+
+  /* The choices of JeoBts are stored in English. */
+  function confirmChoiceText(label) {
+    const known = { "Proceed as requested": "confirmOptProceed", "Run read-only / dry-run instead": "confirmOptDryRun", "Cancel task": "confirmOptCancel" };
+    return known[label] ? t(known[label]) : safeStr(label);
   }
 
   function buildConfirmCard(task, compactMode) {
@@ -5118,10 +5253,10 @@
     head.appendChild(headActions);
     card.appendChild(head);
 
-    const qText = task.confirm_question || t("needsConfirmHint");
+    const qText = confirmText(task);
     card.appendChild(el("div", "confirm-question", qText));
     const ctxText = truncate(task.title || task.prompt, 150);
-    if (!compactMode && ctxText && qText.toLowerCase().indexOf(ctxText.toLowerCase()) < 0) {
+    if (!compactMode && !task.confirm_card && ctxText && qText.toLowerCase().indexOf(ctxText.toLowerCase()) < 0) {
       card.appendChild(el("div", "confirm-context", ctxText));
     }
     appendTeamBrief(card, task);
@@ -5138,7 +5273,7 @@
       btn.setAttribute("data-action", "confirm-choice:" + task.id + ":" + idx);
       btn.disabled = busy;
       btn.appendChild(el("span", "choice-idx", "[" + (idx + 1) + "]"));
-      btn.appendChild(document.createTextNode(busy ? t("confirming") : label));
+      btn.appendChild(document.createTextNode(busy ? t("confirming") : confirmChoiceText(label)));
       btn.addEventListener("click", (function (taskId, choiceIndex) {
         return function () { confirmTask(taskId, choiceIndex); };
       })(task.id, idx));
@@ -5440,7 +5575,7 @@
         botBubble.appendChild(el("div", "msg-body is-muted", t("statusCancelled")));
       }
       if (task.state === "needs_confirm") {
-        botBubble.appendChild(el("div", "msg-confirm-note", task.confirm_question || t("needsConfirmHint")));
+        botBubble.appendChild(el("div", "msg-confirm-note", confirmText(task)));
       }
       if (task.error_text) botBubble.appendChild(makeErrorNote(task.error_text));
 
@@ -5769,7 +5904,7 @@
       const cSec = el("div", "detail-section");
       cSec.appendChild(el("h4", "detail-section-title", t("secConfirm")));
       const cBox = el("div", "detail-confirm-box");
-      if (task.confirm_question) cBox.appendChild(el("div", "confirm-question", safeStr(task.confirm_question)));
+      if (task.confirm_question) cBox.appendChild(el("div", "confirm-question", confirmText(task)));
       if (task.state === "needs_confirm" && Array.isArray(task.confirm_options) && task.confirm_options.length > 0) {
         const busy = state.pendingConfirm.has(task.id);
         const choices = el("div", "confirm-choices");
@@ -5781,7 +5916,7 @@
           btn.setAttribute("data-action", "detail-choice:" + task.id + ":" + i);
           btn.disabled = busy;
           btn.appendChild(el("span", "choice-idx", "[" + (i + 1) + "]"));
-          btn.appendChild(document.createTextNode(busy ? t("confirming") : label));
+          btn.appendChild(document.createTextNode(busy ? t("confirming") : confirmChoiceText(label)));
           btn.addEventListener("click", (function (taskId, choiceIndex) {
             return function () { confirmTask(taskId, choiceIndex); };
           })(task.id, i));
@@ -5791,7 +5926,7 @@
       } else if (task.confirm_choice_index !== null && task.confirm_choice_index !== undefined) {
         const idx0 = Number(task.confirm_choice_index);
         const label = task.confirm_choice_label || (Array.isArray(task.confirm_options) ? task.confirm_options[idx0] : "");
-        cBox.appendChild(el("div", "msg-body", t("choiceSelected") + ": [" + (idx0 + 1) + "] " + safeStr(label)));
+        cBox.appendChild(el("div", "msg-body", t("choiceSelected") + ": [" + (idx0 + 1) + "] " + confirmChoiceText(label)));
       }
       cSec.appendChild(cBox);
       dom.detailContent.appendChild(cSec);
@@ -8026,7 +8161,7 @@
       teamStepRule: "Rule",
       teamStepGroup: "Group",
       teamStepBot: "Bot",
-      teamStepCheck: "Check",
+      teamStepParts: "Parts",
       teamStepAnswer: "Answer",
       teamStepNotAsked: "not asked",
       teamStepNoAnswer: "no answer",
@@ -8410,7 +8545,7 @@
       teamStepRule: "규칙",
       teamStepGroup: "그룹",
       teamStepBot: "봇",
-      teamStepCheck: "확인",
+      teamStepParts: "부분",
       teamStepAnswer: "답변",
       teamStepNotAsked: "묻지 않음",
       teamStepNoAnswer: "응답 없음",
@@ -9354,6 +9489,11 @@
     return (state.lang === "ko" ? full.slice(at) : full.slice(0, at)).trim() || full;
   }
 
+  /* Words of the owner may mix both languages, so only a starter text is cut. */
+  function botDescription(bot) {
+    return bot.is_starter_text ? localHalf(bot.description) : safeStr(bot.description);
+  }
+
   /* What a member can do right now: [tone, text]. */
   function memberStatus(worker, seen) {
     if (!worker.enabled) return ["off", t("teamStOff")];
@@ -9427,6 +9567,11 @@
       note.remove();
     }, { once: true });
     field.insertBefore(note, control.nextSibling);
+  }
+
+  /* Take the message away before the value is sent again, as if something was typed. */
+  function clearMark(control) {
+    if (control.getAttribute("aria-invalid")) control.dispatchEvent(new Event("input"));
   }
 
   function makeSwitch(action, label, hint, checked, onChange, disabled) {
@@ -10007,9 +10152,9 @@
     const text = el("div", "team-pick-text");
     text.appendChild(el("strong", "", byHost ? t("teamShape_" + gate.shape) : botName(pick)));
     // The reason of the pick names the rule or the mention, so the gate's sentence adds nothing.
-    // When nobody can take it, only the route knows why.
+    // When nobody can take it, or the one that fits is resting, only the route knows why.
     const named = gate.source === "rule" || gate.source === "mention";
-    const steppedIn = onlyHost && route.source === "fallback_host" && (named || gate.source === "nobody_matches");
+    const steppedIn = onlyHost && route.source === "fallback_host" && (named || gate.source === "nobody_matches" || gate.source === "one_job");
     const why = [steppedIn || (named && !byHost) ? gatePartsText(gate) : gateText(gate)];
     if (!byHost || steppedIn) why.push(teamWhy(route, pick, cfg.host_slug));
     text.appendChild(el("p", "team-why", why.filter(Boolean).join(" ")));
@@ -10469,7 +10614,7 @@
     steps.push(["teamStepGroup", groups.join(", ") || (planning ? "" : t("teamStepWhole")), groups.length > 0 ? "done" : "off"]);
     const names = bots.length > 2 ? tf("teamStepMany", { n: bots.length }) : bots.map(botName).join(", ");
     steps.push(["teamStepBot", names || (over ? t("teamStepNone") : t("teamStepPlanning")), names ? "done" : (over ? "off" : "now")]);
-    steps.push(["teamStepCheck", count > 0 ? tf("teamStepOf", { done: done, all: count }) : "", count === 0 ? "off" : (done === count ? "done" : (over ? "bad" : (waits ? "you" : "now")))]);
+    steps.push(["teamStepParts", count > 0 ? tf("teamStepOf", { done: done, all: count }) : "", count === 0 ? "off" : (done === count ? "done" : (over ? "bad" : (waits ? "you" : "now")))]);
     const answerTone = { done: "done", synthesizing: "now", failed: "bad", cancelled: "off" }[run.state] || "off";
     const answer = run.state === "done" ? (run.partial ? "partial" : "done") : run.state;
     steps.push(["teamStepAnswer", over || run.state === "synthesizing" ? t("teamRun_" + answer) : "", answerTone]);
@@ -10791,7 +10936,8 @@
     botEditor.detail = d;
     botEditor.saved = {
       name: safeStr(d.bot.name),
-      description: safeStr(d.bot.description),
+      // Changing it replaces both languages of a starter text.
+      description: botDescription(d.bot),
       avatar: d.bot.avatar || null,
       soul: safeStr(d.soul),
       mode: safeStr(d.bot.execution_mode) || "auto",
@@ -11370,7 +11516,7 @@
       const next = open !== undefined ? open : dom.botCreateForm.hidden;
       dom.botCreateForm.hidden = !next;
       dom.botCreateToggle.setAttribute("aria-expanded", next ? "true" : "false");
-      if (next) { syncFormOptions(); dom.botCreateName.focus(); }
+      if (next) { clearMark(dom.botCreateSlug); syncFormOptions(); dom.botCreateName.focus(); }
     };
     dom.botCreateToggle.addEventListener("click", function () { toggleBotForm(); });
     dom.fleetBotAddBtn.addEventListener("click", function () {
@@ -11442,6 +11588,8 @@
         syncSelectors();
         syncCodingWorkspaceDefault();
         renderThread(true);
+      } else if (val.indexOf("room:") === 0) {
+        openRoomInChat(val.slice(5));
       } else {
         openSessionInChat(val);
       }
@@ -11771,6 +11919,12 @@
       hostSave: "Save",
       hostSaved: "Saved.",
       hostConflict: "Someone changed these settings in the meantime. They are shown again below.",
+      hostErr_https: "'{field}' needs https, not http. You can also type only the host name, for example my-mac.example.ts.net.",
+      hostErr_port: "The port in '{field}' must be a number from 1 to 65535.",
+      hostErr_host: "'{field}' takes only a host name, with a port if you need one. Leave out paths, user names and special characters.",
+      hostErr_ip: "'{field}' must be a host name. An IP address does not work.",
+      hostErr_localhost: "'{field}' must not be localhost. Leave it empty to allow this computer only.",
+      hostErr_days: "'{field}' must be a whole number from 1 to 90.",
       hostStep2: "2. Pair a device",
       hostPairHint: "A code works once and for 5 minutes. Scan the QR code with the new device or type the code there.",
       hostPairLocalOnly: "Without a public address, this link only opens on this computer.",
@@ -11846,6 +12000,12 @@
       hostSave: "저장",
       hostSaved: "저장했습니다.",
       hostConflict: "그사이 다른 곳에서 설정이 바뀌었습니다. 바뀐 설정을 아래에 다시 표시했습니다.",
+      hostErr_https: "'{field}'에는 http가 아니라 https 주소가 필요합니다. my-mac.example.ts.net처럼 호스트 이름만 입력해도 됩니다.",
+      hostErr_port: "'{field}'의 포트는 1에서 65535 사이의 숫자여야 합니다.",
+      hostErr_host: "'{field}'에는 호스트 이름만 입력하세요. 필요하면 포트를 붙일 수 있습니다. 경로, 사용자 이름, 특수 문자는 쓸 수 없습니다.",
+      hostErr_ip: "'{field}'에는 IP 주소를 쓸 수 없습니다. 호스트 이름을 입력하세요.",
+      hostErr_localhost: "'{field}'에는 localhost를 쓸 수 없습니다. 비워 두면 이 컴퓨터에서만 접속할 수 있습니다.",
+      hostErr_days: "'{field}'에는 1에서 90 사이의 정수를 입력하세요.",
       hostStep2: "2. 기기 연결",
       hostPairHint: "코드는 5분 동안 한 번만 쓸 수 있습니다. 새 기기로 QR 코드를 스캔하거나 코드를 직접 입력하세요.",
       hostPairLocalOnly: "공개 주소가 없으면 이 링크는 이 컴퓨터에서만 열립니다.",
@@ -12226,7 +12386,9 @@
       showToast(t("hostConflict"), "warn");
       hostingUi.addressDraft = null;
     } else if (state.authenticated) {
-      showToast(safeStr((res.data && res.data.message) || extractErrMsg(res.data, res.status)), "error");
+      const why = "hostErr_" + safeStr(res.data && res.data.reason);
+      const field = t(why === "hostErr_days" ? "hostTtlLabel" : "hostAddressLabel");
+      showToast(HOSTING_I18N.en[why] ? tf(why, { field: field }) : safeStr((res.data && res.data.message) || extractErrMsg(res.data, res.status)), "error");
     }
     loadHosting();
     return null;

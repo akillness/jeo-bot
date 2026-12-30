@@ -1372,12 +1372,57 @@ pub struct TaskExecutionOptions {
     /// Set by the store when the task belongs to a team run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation: Option<DelegationProvenance>,
+    /// What `confirm_question` says, for a page that asks in another language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<ConfirmCard>,
 }
 
 impl TaskExecutionOptions {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// The facts on a confirmation card.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmCard {
+    pub kind: ConfirmKind,
+    /// One line about the task.
+    pub title: String,
+    /// The words that made JeoBts ask, on a card of the kind `risky`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risky: Option<String>,
+    /// Coding only: `None` is the coding agent that is signed in when the task starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Coding only: `None` is the default model of the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Coding only: where files change, shortened like in the question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// The text comes from people in a Slack or Discord channel.
+    #[serde(default)]
+    pub from_channel: bool,
+    /// The bots whose answers are part of the text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from_bots: Vec<String>,
+    /// The question ends with the whole prompt.
+    #[serde(default)]
+    pub shows_prompt: bool,
+}
+
+/// Why a confirmation card asks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfirmKind {
+    /// The bot may change files.
+    Coding,
+    /// The owner wants to be asked first.
+    #[default]
+    Run,
+    /// The request names something that is hard to undo.
+    Risky,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
