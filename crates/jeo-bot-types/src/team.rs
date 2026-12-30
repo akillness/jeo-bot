@@ -654,7 +654,7 @@ pub struct RouteReason {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jev: Option<JevRouteEvidence>,
     /// Any of `rerouted` (another bot than first chosen or mentioned), `coding_as_text`,
-    /// `panic` and `unknown_suggestion`.
+    /// `panic`, `unknown_suggestion` and `nobody` (no bot and not the host either).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<String>,
 }
@@ -669,7 +669,8 @@ pub struct GateDecision {
     /// JEV's probability that the request holds several jobs, when it was asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parts: Option<f64>,
-    /// The pick, for `RequestShape::Single`.
+    /// The pick, for `RequestShape::Single`. Also set when a bot was looked for and the host
+    /// answers after all, or plans first because files may change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<RouteReason>,
 }

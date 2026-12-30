@@ -260,7 +260,7 @@ pub fn is_cjk_char(c: char) -> bool {
         || (0x3400..=0x9FFF).contains(&cp)
 }
 
-fn has_cjk(s: &str) -> bool {
+pub(crate) fn has_cjk(s: &str) -> bool {
     s.chars().any(is_cjk_char)
 }
 
@@ -439,13 +439,13 @@ pub fn fold_english_plural(token: &str) -> Cow<'_, str> {
     Cow::Borrowed(token)
 }
 
-fn normalize_term(raw: &str) -> String {
+pub(crate) fn normalize_term(raw: &str) -> String {
     let lower = raw.to_lowercase();
     let stripped = strip_ko_suffix(&lower);
     fold_english_plural(stripped).into_owned()
 }
 
-fn extract_raw_tokens(text: &str) -> Vec<String> {
+pub(crate) fn extract_raw_tokens(text: &str) -> Vec<String> {
     let split = split_script_boundaries(text);
     split
         .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
@@ -454,7 +454,7 @@ fn extract_raw_tokens(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn is_approval_only(raw_tokens: &[String]) -> bool {
+pub(crate) fn is_approval_only(raw_tokens: &[String]) -> bool {
     !raw_tokens.is_empty()
         && raw_tokens.iter().all(|tok| {
             let stripped = strip_ko_suffix(tok);
@@ -462,7 +462,11 @@ fn is_approval_only(raw_tokens: &[String]) -> bool {
         })
 }
 
-fn tokenize_parts(text: &str, drop_stopwords: bool, limit: Option<usize>) -> Vec<String> {
+pub(crate) fn tokenize_parts(
+    text: &str,
+    drop_stopwords: bool,
+    limit: Option<usize>,
+) -> Vec<String> {
     let split = split_script_boundaries(text);
     let mut out = Vec::new();
     for part in split.split(|c: char| !c.is_alphanumeric()) {
