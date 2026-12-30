@@ -21,7 +21,9 @@ use jeo_bot_policy::{
     MAX_PROXY_MESSAGES,
 };
 use jeo_bot_store::{random_hex, BotHome};
-use jeo_bot_types::{CostTier, ProviderRouteEntry, RouterConfig, RouterProfile, ThinkingLevel};
+use jeo_bot_types::{
+    CostTier, ProviderRouteEntry, RequestOrigin, RouterConfig, RouterProfile, ThinkingLevel,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -520,6 +522,8 @@ fn execute_proxy_target(
                 orca_account: None,
                 require_agent_login_even_in_dry_run: false,
                 progress_tx: None,
+                origin: RequestOrigin::ApiToken,
+                ..ChatRequest::default()
             };
             let res = router.complete(&req);
             if let Some(ref jev) = attached_jev {
@@ -666,6 +670,9 @@ fn execute_proxy_target(
                 orca_account: bot.orca_account.clone(),
                 require_agent_login_even_in_dry_run: false,
                 progress_tx: None,
+                origin: RequestOrigin::ApiToken,
+                access_mode: Some(bot.access_mode),
+                ..ChatRequest::default()
             };
             if use_router {
                 let res = router.complete(&req);
@@ -757,6 +764,8 @@ fn execute_proxy_target(
                 orca_account: None,
                 require_agent_login_even_in_dry_run: false,
                 progress_tx: None,
+                origin: RequestOrigin::ApiToken,
+                ..ChatRequest::default()
             };
             router
                 .complete_explicit_route(&route, &req)

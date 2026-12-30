@@ -217,8 +217,19 @@ impl BotOrchestrator {
                 }
                 let has_local = self.ai.has_configured_local_api_provider()?;
                 let snap = self.auth_status(false, req.claude_config_dir.as_deref());
-                if let Some(agent_st) = snap.agents.iter().find(|a| a.logged_in && a.supports_chat)
-                {
+                let ready = || {
+                    snap.agents
+                        .iter()
+                        .filter(|a| a.logged_in && a.supports_chat)
+                };
+                // Agents with tools may only answer the owner. When nothing else could
+                // answer either, picking one of them yields the readable refusal.
+                let picked = ready()
+                    .find(|a| {
+                        jeo_bot_ai::chat_provider_allowed(req.origin, a.agent.provider_name())
+                    })
+                    .or_else(|| ready().next().filter(|_| !has_local));
+                if let Some(agent_st) = picked {
                     if has_local {
                         if let Some(local_kind) =
                             self.ai.first_reachable_local_api_provider_for_auto()?
@@ -667,6 +678,7 @@ impl BotOrchestrator {
                 orca_account: None,
                 require_agent_login_even_in_dry_run: false,
                 progress_tx: None,
+                ..ChatRequest::default()
             },
         )?;
         Ok(RouterTestResult {

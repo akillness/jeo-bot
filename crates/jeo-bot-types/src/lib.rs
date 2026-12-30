@@ -11,6 +11,8 @@ pub mod credentials;
 pub use credentials::*;
 pub mod jev;
 pub use jev::*;
+pub mod request_origin;
+pub use request_origin::RequestOrigin;
 pub mod team;
 pub use team::*;
 
@@ -1337,6 +1339,9 @@ pub struct TaskExecutionOptions {
     pub dry_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// Upper bound for the whole answer, over all fallbacks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_config_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1353,6 +1358,10 @@ pub struct TaskExecutionOptions {
     pub workspace_override: Option<String>,
     #[serde(default)]
     pub confirm_owner: bool,
+    /// Who wrote the prompt, kept so that a run started from the database keeps the no-tool
+    /// rule for untrusted origins. `None` means the local owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<RequestOrigin>,
     /// Set by the store when the task belongs to a team run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation: Option<DelegationProvenance>,

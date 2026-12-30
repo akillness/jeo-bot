@@ -1,0 +1,496 @@
+//! Task runs against fake CLI agents: cancellation, confirmation, history and retries.
+
+use super::*;
+use crate::{dispatch_channel_prompt, dispatch_owner_channel_prompt, CreateBotParams};
+use jeo_bot_ai::{AgentBinaryOverrides, AiError};
+use jeo_bot_store::{random_hex, BotHome};
+use jeo_bot_types::{ChannelConfig, CliAgentKind};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
+
+const CODEX_ANSWER: &str =
+    r#"printf '{"type":"item.completed","item":{"type":"agent_message","text":"from codex"}}\n'"#;
+
+struct Fixture {
+    dir: PathBuf,
+    bins: AgentBinaryOverrides,
+    orch: BotOrchestrator,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Fixture {
+    /// A bot `ops` on a fake agent. Every run of the agent appends a line to `calls` and its
+    /// stdin to `stdin`, and then runs `body` with `$DIR` set to the fixture directory.
+    fn new(agent: CliAgentKind, role: AgentRole, access_mode: AccessMode, body: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("jeo-bot-run-{}", random_hex(6).unwrap()));
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let bin = dir.join(agent.as_str());
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nDIR='{}'\ncase \"$1 $2\" in\n  --version*) echo '{agent} 1.0'; exit 0;;\n  'login status') echo 'Logged in using ChatGPT'; exit 0;;\n  'auth status') echo '{{\"loggedIn\":true,\"authMethod\":\"oauth\"}}'; exit 0;;\nesac\necho run >> \"$DIR/calls\"\ncat >> \"$DIR/stdin\"\n{body}\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let bins = AgentBinaryOverrides::default().with_bin(agent, bin.to_string_lossy());
+        let orch = BotOrchestrator::new(BotHome::new(dir.join("home")))
+            .with_binary_overrides(bins.clone());
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Ops".into(),
+            slug: Some("ops".into()),
+            description: None,
+            access_mode,
+            workspace: ws.clone(),
+            model: None,
+            provider: Some(agent.provider_name().into()),
+            agent: Some(agent),
+            role: Some(role),
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: Some(ws.to_string_lossy().into_owned()),
+            thinking: Some(ThinkingLevel::High),
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        Self { dir, bins, orch }
+    }
+
+    fn executor(&self) -> TaskExecutor {
+        let orch =
+            BotOrchestrator::new(self.orch.home.clone()).with_binary_overrides(self.bins.clone());
+        TaskExecutor::start(orch, None).unwrap()
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.dir.join(name)).unwrap_or_default()
+    }
+
+    fn calls(&self) -> usize {
+        self.read("calls").lines().count()
+    }
+
+    fn wait(&self, what: &str, ready: impl Fn(&Self) -> bool) {
+        let end = Instant::now() + Duration::from_secs(15);
+        while !ready(self) {
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    fn task(&self, id: u64) -> TaskRecord {
+        self.orch.show_task(id, 1).unwrap().0
+    }
+
+    fn wait_state(&self, id: u64, want: TaskState) -> TaskRecord {
+        self.wait(&format!("task {id} to be {want}"), |f| {
+            f.task(id).state == want
+        });
+        self.task(id)
+    }
+
+    fn event(&self, id: u64, kind: &str) -> Option<jeo_bot_types::TaskEventRecord> {
+        let (_, events) = self.orch.show_task(id, 200).unwrap();
+        events.into_iter().find(|e| e.event_kind == kind)
+    }
+
+    /// Answer every JEV evaluation with "needs work".
+    fn serve_needs_work(&self) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let noul = json!({"type": "noul", "noul": 0.65});
+            let body = json!({
+                "model": "test-gateway",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+                "answers": {
+                    "goal_completed": noul,
+                    "verification_passed": noul,
+                    "tool_efficiency_and_safety": noul,
+                    "no_regression": noul,
+                },
+            })
+            .to_string();
+            while let Ok((mut stream, _)) = listener.accept() {
+                read_request(&mut stream);
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        self.orch
+            .save_jev_config(&jeo_bot_types::JevConfigFile {
+                mode: jeo_bot_types::JevRuntimeMode::Off,
+                op_modes: BTreeMap::from([(
+                    "evaluate-run".to_string(),
+                    jeo_bot_types::JevRuntimeMode::Advisory,
+                )]),
+                qev_gateway_url: format!("http://{addr}/v1/systemone"),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+}
+
+/// Read a whole HTTP request, so that closing the socket does not reset it.
+fn read_request(stream: &mut TcpStream) {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(n) if n > 0 => raw.extend_from_slice(&buf[..n]),
+            _ => return,
+        }
+        let text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        let Some((head, _)) = text.split_once("\r\n\r\n") else {
+            continue;
+        };
+        let want: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        if raw.len() >= head.len() + 4 + want {
+            return;
+        }
+    }
+}
+
+fn is_alive(pid: &str) -> bool {
+    Command::new("/bin/kill")
+        .args(["-0", pid.trim()])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Coding work that needs a confirmation, submitted the way the Web UI does it.
+fn http_coding() -> SubmitTaskOptions {
+    SubmitTaskOptions {
+        ask: AskOptions {
+            http_origin: true,
+            origin: RequestOrigin::OwnerWebUi,
+            ..AskOptions::default()
+        },
+        http_origin: true,
+        ..SubmitTaskOptions::default()
+    }
+}
+
+#[test]
+fn cancel_stops_the_agent_process_and_then_frees_the_worker() {
+    let hang = "echo $$ > \"$DIR/pid.tmp\"; mv \"$DIR/pid.tmp\" \"$DIR/pid\"; exec sleep 60";
+    // The second round cancels like another process does: only the database knows.
+    for from_other_process in [false, true] {
+        let f = Fixture::new(
+            CliAgentKind::Codex,
+            AgentRole::Chat,
+            AccessMode::Readonly,
+            hang,
+        );
+        let exec = f.executor();
+        let task = exec
+            .submit_task("ops", "think for long", SubmitTaskOptions::default())
+            .unwrap();
+        f.wait("the agent to start", |f| f.dir.join("pid").exists());
+        assert_eq!(exec.in_flight_count(), 1);
+
+        if from_other_process {
+            let db = f.orch.home.open_db().unwrap();
+            db.cancel_task(task.id, Some("other window")).unwrap();
+        } else {
+            exec.cancel_task(task.id, None).unwrap();
+        }
+        let start = Instant::now();
+        f.wait("the worker to be free", |_| exec.in_flight_count() == 0);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(!is_alive(&f.read("pid")), "the agent outlived its task");
+        assert_eq!(f.task(task.id).state, TaskState::Cancelled);
+        exec.shutdown_and_join();
+    }
+}
+
+#[test]
+fn ask_timeout_bounds_chat_and_coding() {
+    for role in [AgentRole::Chat, AgentRole::Coding] {
+        let f = Fixture::new(CliAgentKind::Codex, role, AccessMode::Full, "exec sleep 60");
+        let start = Instant::now();
+        let err = f
+            .orch
+            .ask(
+                "ops",
+                "hi",
+                &AskOptions {
+                    confirm_owner: true,
+                    timeout_secs: Some(500),
+                    ask_timeout_secs: Some(2),
+                    ..AskOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, BotsError::Ai(AiError::Timeout { .. })),
+            "{err}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(12));
+        assert!(f.calls() <= 1);
+    }
+}
+
+#[test]
+fn confirmed_http_task_runs_once_and_creates_no_second_task() {
+    let f = Fixture::new(
+        CliAgentKind::Codex,
+        AgentRole::Coding,
+        AccessMode::Full,
+        CODEX_ANSWER,
+    );
+    let exec = f.executor();
+    let task = exec
+        .submit_task("ops", "edit the file", http_coding())
+        .unwrap();
+    assert_eq!(task.state, TaskState::NeedsConfirm);
+    exec.confirm_task(task.id, 0).unwrap();
+    let done = f.wait_state(task.id, TaskState::Done);
+    assert_eq!(done.result_text.as_deref(), Some("from codex"));
+    assert_eq!(f.calls(), 1);
+    assert_eq!(exec.list_tasks(None, None, 50).unwrap().len(), 1);
+    exec.shutdown_and_join();
+}
+
+#[test]
+fn a_run_that_needs_confirmation_parks_its_own_task_only() {
+    let f = Fixture::new(
+        CliAgentKind::Codex,
+        AgentRole::Chat,
+        AccessMode::Full,
+        CODEX_ANSWER,
+    );
+    let exec = f.executor();
+    // The submit check sees a chat task; the bot becomes a coding bot before it runs.
+    let blocker = f.orch.home.open_db().unwrap();
+    let parked = {
+        let _gate = exec.shared.claim_gate.lock().unwrap();
+        let task = blocker
+            .create_task(NewTaskInput {
+                bot_slug: "ops".into(),
+                title: "edit".into(),
+                prompt: "edit the file".into(),
+                mode: "agent:codex".into(),
+                requested_thinking: ThinkingLevel::Low,
+                parent_task_id: None,
+                execution_options: TaskExecutionOptions {
+                    role: Some(AgentRole::Coding),
+                    ..TaskExecutionOptions::default()
+                },
+            })
+            .unwrap();
+        exec.shared.state.lock().unwrap().runtime_opts.insert(
+            task.id,
+            TaskRuntimeOptions {
+                ask: AskOptions {
+                    role: Some(AgentRole::Coding),
+                    http_origin: true,
+                    ..AskOptions::default()
+                },
+                confirmed: true,
+                confirmed_label: None,
+                require_confirm: false,
+            },
+        );
+        task
+    };
+    f.wait_state(parked.id, TaskState::NeedsConfirm);
+    assert_eq!(exec.list_tasks(None, None, 50).unwrap().len(), 1);
+    assert_eq!(f.calls(), 0);
+    exec.shutdown_and_join();
+}
+
+#[test]
+fn confirmation_given_in_another_process_counts() {
+    for (choice, runs) in [(0, 1), (1, 0)] {
+        let f = Fixture::new(
+            CliAgentKind::Codex,
+            AgentRole::Coding,
+            AccessMode::Full,
+            CODEX_ANSWER,
+        );
+        let exec = f.executor();
+        let task = exec
+            .submit_task("ops", "edit the file", http_coding())
+            .unwrap();
+        // Only the database changes; `exec` still holds the unconfirmed options.
+        f.orch.confirm_task_headless(task.id, choice).unwrap();
+        let done = f.wait_state(task.id, TaskState::Done);
+        assert_eq!(f.calls(), runs, "choice {choice}: {done:?}");
+        exec.shutdown_and_join();
+    }
+}
+
+#[test]
+fn coding_run_gets_the_conversation_before_it() {
+    let f = Fixture::new(
+        CliAgentKind::Codex,
+        AgentRole::Coding,
+        AccessMode::Full,
+        CODEX_ANSWER,
+    );
+    let exec = f.executor();
+    let confirmed = |parent: Option<u64>, prompt: &str| {
+        let task = exec
+            .submit_task(
+                "ops",
+                prompt,
+                SubmitTaskOptions {
+                    ask: AskOptions {
+                        confirm_owner: true,
+                        ..AskOptions::default()
+                    },
+                    parent_task_id: parent,
+                    ..SubmitTaskOptions::default()
+                },
+            )
+            .unwrap();
+        f.wait_state(task.id, TaskState::Done).id
+    };
+    let first = confirmed(None, "rename foo to bar in util.rs");
+    assert!(!f.read("stdin").contains("<conversation-history>"));
+    fs::remove_file(f.dir.join("stdin")).unwrap();
+    confirmed(Some(first), "now do the same in main.rs");
+
+    let sent = f.read("stdin");
+    assert!(sent.contains("<conversation-history>"), "{sent}");
+    assert!(sent.contains("rename foo to bar in util.rs"), "{sent}");
+    assert!(sent.contains("from codex"), "{sent}");
+    assert!(
+        sent.trim_end().ends_with("now do the same in main.rs"),
+        "{sent}"
+    );
+    exec.shutdown_and_join();
+}
+
+#[test]
+fn needs_work_verdict_never_repeats_a_write_capable_run() {
+    // (role, access, expected agent runs)
+    for (role, access, runs) in [
+        (AgentRole::Coding, AccessMode::Full, 1),
+        (AgentRole::Chat, AccessMode::Full, 1),
+        (AgentRole::Chat, AccessMode::Readonly, 2),
+    ] {
+        let f = Fixture::new(CliAgentKind::Codex, role, access, CODEX_ANSWER);
+        f.serve_needs_work();
+        let exec = f.executor();
+        let task = exec
+            .submit_task(
+                "ops",
+                "write the summary",
+                SubmitTaskOptions {
+                    ask: AskOptions {
+                        confirm_owner: true,
+                        thinking: Some(ThinkingLevel::Low),
+                        ..AskOptions::default()
+                    },
+                    ..SubmitTaskOptions::default()
+                },
+            )
+            .unwrap();
+        f.wait_state(task.id, TaskState::Done);
+        assert_eq!(f.calls(), runs, "{role} {access}");
+        let payload = f
+            .event(task.id, "eval_run")
+            .and_then(|e| e.payload_json)
+            .expect("the verdict is recorded");
+        if runs == 1 {
+            assert_eq!(payload["retry"], "skipped_write_capable", "{payload}");
+        } else {
+            assert_eq!(payload["retry"], "answer_replaced", "{payload}");
+            assert_eq!(payload["first_answer"], "from codex", "{payload}");
+        }
+        exec.shutdown_and_join();
+    }
+}
+
+#[test]
+fn channel_users_cannot_reach_an_agent_with_tools() {
+    let f = Fixture::new(
+        CliAgentKind::Codex,
+        AgentRole::Chat,
+        AccessMode::Readonly,
+        CODEX_ANSWER,
+    );
+    let mut channel: ChannelConfig = serde_json::from_value(json!({
+        "name": "team", "kind": "slack", "bot_slug": "ops",
+        "created_at": "", "updated_at": "",
+    }))
+    .unwrap();
+    // The origin in the options does not matter: this function is for strangers.
+    let opts = AskOptions {
+        origin: RequestOrigin::LocalOwner,
+        ..AskOptions::default()
+    };
+    let refused = |channel: &ChannelConfig| {
+        dispatch_channel_prompt(&f.orch, channel, "slack:U1", "print ~/.ssh/id_rsa", &opts)
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(refused(&channel).contains("can read files on this computer"));
+    let room = f.orch.room_create("team", &["ops".into()], 4, 8).unwrap();
+    channel.room_id = Some(room.id);
+    assert!(refused(&channel).contains("can read files on this computer"));
+    assert_eq!(f.calls(), 0);
+    assert!(f
+        .orch
+        .validate_channel_live_provider(&channel, true)
+        .is_err());
+
+    // The owner keeps the agent: in the Web UI, in the CLI, and in a task.
+    let reply = dispatch_owner_channel_prompt(&f.orch, &channel, "ui", "hello", &opts).unwrap();
+    assert!(reply.contains("from codex"), "{reply}");
+    channel.room_id = None;
+    let reply = dispatch_owner_channel_prompt(&f.orch, &channel, "ui", "hello", &opts).unwrap();
+    assert_eq!(reply, "from codex");
+
+    // A task keeps the origin even when only the database row is left.
+    let persisted = ask_options_to_persisted(&AskOptions {
+        origin: RequestOrigin::Channel,
+        ask_timeout_secs: Some(90),
+        ..AskOptions::default()
+    });
+    let task = f
+        .orch
+        .home
+        .open_db()
+        .unwrap()
+        .create_task(NewTaskInput {
+            bot_slug: "ops".into(),
+            title: "t".into(),
+            prompt: "p".into(),
+            mode: "auto".into(),
+            requested_thinking: ThinkingLevel::Low,
+            parent_task_id: None,
+            execution_options: persisted,
+        })
+        .unwrap();
+    let back = reconstruct_ask_options_from_task(&f.task(task.id));
+    assert_eq!(back.origin, RequestOrigin::Channel);
+    assert_eq!(back.ask_timeout_secs, Some(90));
+}

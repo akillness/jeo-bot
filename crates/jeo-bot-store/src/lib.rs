@@ -3699,6 +3699,19 @@ impl StateDb {
         })
     }
 
+    /// Whether this process still runs the task. A plain read, so it can be polled.
+    pub fn is_task_running_here(&self, task_id: u64) -> Result<bool, StoreError> {
+        let id_i64 = i64::try_from(task_id)
+            .map_err(|_| StoreError::InvalidArg("task_id out of range".into()))?;
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM tasks WHERE id = ?1 AND state = 'running' AND owner_pid = ?2
+             )",
+            params![id_i64, i64::from(std::process::id())],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Renew a running task's lease TTL and `updated_at` timestamp for the owning PID
     /// without altering `in_proc_leases` thread ownership (safe from heartbeat/bridge threads).
     /// Only renews `bot_leases` when the task is still `'running'` and owned by this PID.
@@ -9684,6 +9697,7 @@ mod tests {
         let opts = TaskExecutionOptions {
             dry_run: true,
             timeout_secs: Some(45),
+            ask_timeout_secs: Some(90),
             claude_config_dir: Some("/tmp/cfg".into()),
             skills_dirs: vec!["/tmp/skills".into()],
             mock_replies: mocks,
@@ -9692,6 +9706,7 @@ mod tests {
             managed_account: None,
             workspace_override: None,
             confirm_owner: false,
+            origin: Some(jeo_bot_types::RequestOrigin::Channel),
             delegation: None,
         };
         let created = db

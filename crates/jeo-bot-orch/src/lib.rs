@@ -17,7 +17,7 @@ use jeo_bot_policy::{
 use jeo_bot_store::{
     random_hex, write_private_file, BotHome, StoreError, CHANNEL_EVENTS_MAX_PER_CHANNEL,
 };
-use jeo_bot_types::{ChannelConfig, ChannelKind, OrchBackendKind};
+use jeo_bot_types::{ChannelConfig, ChannelKind, OrchBackendKind, RequestOrigin};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1578,6 +1578,7 @@ fn handle_connection(
                 &AskOptions {
                     dry_run,
                     http_origin: true,
+                    origin: RequestOrigin::ApiToken,
                     confirm_owner: false,
                     ..Default::default()
                 },

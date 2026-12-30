@@ -22,10 +22,10 @@ use crate::{
 };
 use jeo_bot_ai::AgentBinaryOverrides;
 use jeo_bot_bots::{
-    channel_env_status, dispatch_channel_prompt, AddChannelParams, AskOptions, AuthSelectParams,
-    AuthSelectRole, BotOrchestrator, BotsError, ChannelListenOptions, CodingTaskOptions,
-    CreateBotParams, CreateSessionParams, EditBotParams, KgError, ProviderKind, SkillHitlAction,
-    SubmitTaskOptions, TaskExecutor, UpdateChannelParams, UpdateSessionParams,
+    channel_env_status, dispatch_owner_channel_prompt, AddChannelParams, AskOptions,
+    AuthSelectParams, AuthSelectRole, BotOrchestrator, BotsError, ChannelListenOptions,
+    CodingTaskOptions, CreateBotParams, CreateSessionParams, EditBotParams, KgError, ProviderKind,
+    SkillHitlAction, SubmitTaskOptions, TaskExecutor, UpdateChannelParams, UpdateSessionParams,
 };
 use jeo_bot_policy::env_filter::{is_invisible_or_bidi_char, REDACTED_LINE_MARKER};
 use jeo_bot_policy::{
@@ -39,8 +39,9 @@ use jeo_bot_store::{now_iso, random_hex, BotHome, StateDb, StoreError, SCHEMA_VE
 use jeo_bot_types::{
     mask_email_in_text, parse_execution_mode, redact_workspace_display, sanitize_agent_text,
     AccessMode, AgentRole, BotConfig, BotSessionRecord, ChannelKind, ChannelListenerSnapshot,
-    CliAgentKind, ExecutionMode, JevRuntimeMode, LoginRouterSnapshot, RouterConfig, RouterProfile,
-    SessionKind, SessionStatus, TaskEventRecord, TaskRecord, TaskState, ThinkingLevel,
+    CliAgentKind, ExecutionMode, JevRuntimeMode, LoginRouterSnapshot, RequestOrigin, RouterConfig,
+    RouterProfile, SessionKind, SessionStatus, TaskEventRecord, TaskRecord, TaskState,
+    ThinkingLevel,
 };
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
@@ -6307,6 +6308,7 @@ fn handle_ui_submit_task(
         thinking,
         agent: parsed_agent,
         role: parsed_role,
+        origin: RequestOrigin::OwnerWebUi,
         ..Default::default()
     };
     let explicit_mode: Option<ExecutionMode> = if let Some(m_str) = raw_mode {
@@ -8780,6 +8782,7 @@ fn handle_ui_sessions_dispatch(
                 thinking,
                 confirm_owner: false,
                 http_origin: true,
+                origin: RequestOrigin::OwnerWebUi,
                 ..Default::default()
             };
             let submit_opts = SubmitTaskOptions {
@@ -8881,6 +8884,7 @@ fn handle_ui_sessions_dispatch(
                 thinking,
                 confirm_owner: false,
                 http_origin: true,
+                origin: RequestOrigin::OwnerWebUi,
                 ..Default::default()
             };
             if pool
@@ -9013,23 +9017,25 @@ fn handle_ui_sessions_dispatch(
                         thinking,
                         confirm_owner: false,
                         http_origin: true,
+                        origin: RequestOrigin::OwnerWebUi,
                         ..Default::default()
                     };
-                    let reply =
-                        match dispatch_channel_prompt(&orch, &ch_cfg, "ui", &prompt, &ask_opts) {
-                            Ok(r) => r,
-                            Err(err) => {
-                                let (status, reason, msg) = map_bots_error(err);
-                                return write_ui_json_scrub(
-                                    stream,
-                                    status,
-                                    reason,
-                                    &json!({ "error": msg }),
-                                    &[],
-                                    Some(server_token),
-                                );
-                            }
-                        };
+                    let reply = match dispatch_owner_channel_prompt(
+                        &orch, &ch_cfg, "ui", &prompt, &ask_opts,
+                    ) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            let (status, reason, msg) = map_bots_error(err);
+                            return write_ui_json_scrub(
+                                stream,
+                                status,
+                                reason,
+                                &json!({ "error": msg }),
+                                &[],
+                                Some(server_token),
+                            );
+                        }
+                    };
                     let send_result = if !reply.trim().is_empty() {
                         match orch.channel_send(
                             &ch_name,
@@ -9080,6 +9086,7 @@ fn handle_ui_sessions_dispatch(
                             thinking,
                             confirm_owner: false,
                             http_origin: true,
+                            origin: RequestOrigin::Channel,
                             ..Default::default()
                         },
                     };
@@ -10065,6 +10072,7 @@ fn handle_ui_channels_listen_start(
                 dry_run: effective_dry_run,
                 confirm_owner: false,
                 http_origin: true,
+                origin: RequestOrigin::Channel,
                 ..Default::default()
             },
         };
@@ -10540,6 +10548,7 @@ fn handle_ui_rooms_post(
         thinking,
         confirm_owner: false,
         http_origin: true,
+        origin: RequestOrigin::OwnerWebUi,
         ..Default::default()
     };
     if pool

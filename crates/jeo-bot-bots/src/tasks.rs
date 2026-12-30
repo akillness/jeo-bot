@@ -1,15 +1,17 @@
 //! Bounded multi-task executor and `NeedsConfirm` inbox backed by SQLite v5
 //! (`tasks` / `task_events`) and the `task_fsm` Rattle mirror.
 
-use crate::{AskOptions, BotOrchestrator, BotsError, ChatMessage};
+use crate::{AskOptions, BotOrchestrator, BotsError, CancelToken, ChatMessage};
+use jeo_bot_ai::ChatResponse;
 use jeo_bot_policy::{
     can_dispatch_in_session, clamp_task_title, evaluate_coding_agent_policy, is_terminal_state,
     redact_secrets, MAX_CONCURRENT_TASKS,
 };
 use jeo_bot_store::{CompleteTaskInput, NewTaskInput, StateDb, StoreError};
 use jeo_bot_types::{
-    redact_workspace_display, AgentRole, BotConfig, ExecutionMode, TaskActivityEvent, TaskCounts,
-    TaskExecutionOptions, TaskProgressSignal, TaskRecord, TaskState, ThinkingLevel,
+    redact_workspace_display, AccessMode, AgentRole, BotConfig, ExecutionMode, RequestOrigin,
+    RouterProfile, TaskActivityEvent, TaskCounts, TaskExecutionOptions, TaskProgressSignal,
+    TaskRecord, TaskState, ThinkingLevel,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +30,8 @@ const TASK_HEARTBEAT_INTERVAL_SECS: u64 = 10;
 const IDLE_WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(300);
 const TASK_HISTORY_MAX_MESSAGES: usize = 40;
 const TASK_HISTORY_MAX_TOKENS: usize = 16_000;
+/// How often a run looks whether another process has cancelled its task.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 pub const CONFIRM_OPT_PROCEED: &str = "Proceed as requested";
 pub const CONFIRM_OPT_DRY_RUN: &str = "Run read-only / dry-run instead";
@@ -209,6 +213,7 @@ fn ask_options_to_persisted(ask: &AskOptions) -> TaskExecutionOptions {
     TaskExecutionOptions {
         dry_run: ask.dry_run,
         timeout_secs: ask.timeout_secs,
+        ask_timeout_secs: ask.ask_timeout_secs,
         claude_config_dir: ask.claude_config_dir.clone(),
         skills_dirs: ask
             .skills_dirs
@@ -224,6 +229,7 @@ fn ask_options_to_persisted(ask: &AskOptions) -> TaskExecutionOptions {
             .as_ref()
             .map(|p| p.to_string_lossy().to_string()),
         confirm_owner: ask.confirm_owner,
+        origin: (ask.origin != RequestOrigin::default()).then_some(ask.origin),
         // Filled in by `StateDb::create_delegated_task`.
         delegation: None,
     }
@@ -436,6 +442,8 @@ struct ExecutorShared {
 struct ExecutorState {
     runtime_opts: BTreeMap<u64, TaskRuntimeOptions>,
     cancelled: BTreeSet<u64>,
+    /// Cancel tokens of the runs in this process.
+    running: BTreeMap<u64, CancelToken>,
     #[cfg(test)]
     panic_tasks: BTreeSet<u64>,
 }
@@ -448,6 +456,31 @@ struct TaskLeaseGuard<'a> {
 impl Drop for TaskLeaseGuard<'_> {
     fn drop(&mut self) {
         let _ = self.db.release_lease(&self.key);
+    }
+}
+
+/// Registers the cancel token of a run while the run lasts.
+struct RunningGuard<'a> {
+    shared: &'a ExecutorShared,
+    task_id: u64,
+}
+
+impl<'a> RunningGuard<'a> {
+    fn new(shared: &'a ExecutorShared, task_id: u64, token: &CancelToken) -> Self {
+        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        // `cancel_task` may have come in between the claim and this line.
+        if st.cancelled.contains(&task_id) {
+            token.cancel();
+        }
+        st.running.insert(task_id, token.clone());
+        Self { shared, task_id }
+    }
+}
+
+impl Drop for RunningGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.running.remove(&self.task_id);
     }
 }
 
@@ -746,13 +779,8 @@ impl TaskExecutor {
                     });
                 entry.confirmed = true;
                 entry.require_confirm = false;
-                entry.confirmed_label = choice_label.clone();
-                if choice_label.as_deref() == Some(CONFIRM_OPT_PROCEED) {
-                    entry.ask.confirm_owner = true;
-                }
-                if choice_label.as_deref() == Some(CONFIRM_OPT_DRY_RUN) {
-                    entry.ask.dry_run = true;
-                }
+                apply_confirm_choice(&mut entry.ask, choice_label.as_deref());
+                entry.confirmed_label = choice_label;
                 self.shared.pending_wake.store(true, Ordering::Release);
             }
             updated
@@ -774,6 +802,9 @@ impl TaskExecutor {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.cancelled.insert(task_id);
             st.runtime_opts.remove(&task_id);
+            if let Some(token) = st.running.get(&task_id) {
+                token.cancel();
+            }
         }
         self.emit(TaskActivityEvent::Cancelled(cancelled.clone()));
         self.shared.cv.notify_all();
@@ -1064,6 +1095,7 @@ fn reconstruct_ask_options_from_task(task: &TaskRecord) -> AskOptions {
         dry_run: task.dry_run || task.execution_options.dry_run,
         thinking: Some(task.requested_thinking),
         timeout_secs: task.execution_options.timeout_secs,
+        ask_timeout_secs: task.execution_options.ask_timeout_secs,
         claude_config_dir: task.execution_options.claude_config_dir.clone(),
         skills_dirs: task
             .execution_options
@@ -1081,6 +1113,7 @@ fn reconstruct_ask_options_from_task(task: &TaskRecord) -> AskOptions {
             .as_deref()
             .map(PathBuf::from),
         confirm_owner: task.execution_options.confirm_owner,
+        origin: task.execution_options.origin.unwrap_or_default(),
         ..Default::default()
     };
     if !task.mode.trim().eq_ignore_ascii_case("auto") {
@@ -1106,13 +1139,105 @@ fn reconstruct_ask_options_from_task(task: &TaskRecord) -> AskOptions {
             }
         }
     }
-    if task.confirm_choice_label.as_deref() == Some(CONFIRM_OPT_PROCEED) {
-        fallback.confirm_owner = true;
-    }
-    if task.confirm_choice_label.as_deref() == Some(CONFIRM_OPT_DRY_RUN) {
-        fallback.dry_run = true;
-    }
+    apply_confirm_choice(&mut fallback, task.confirm_choice_label.as_deref());
     fallback
+}
+
+/// Put the owner's answer to a confirmation card into effect.
+fn apply_confirm_choice(ask: &mut AskOptions, choice_label: Option<&str>) {
+    match choice_label {
+        Some(CONFIRM_OPT_PROCEED) => {
+            ask.confirm_owner = true;
+            // The owner has now approved this run, wherever it was submitted from. With the
+            // flag still set the coding gate would ask for the same confirmation again.
+            ask.http_origin = false;
+        }
+        Some(CONFIRM_OPT_DRY_RUN) => ask.dry_run = true,
+        _ => {}
+    }
+}
+
+/// Whether the task left the `running` state while the provider was working, so that the
+/// result must not be stored as the task's result.
+fn stopped_while_running(
+    shared: &ExecutorShared,
+    db: &StateDb,
+    task_id: u64,
+    result: &Result<ChatResponse, BotsError>,
+) -> bool {
+    let cancelled_here = shared
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cancelled
+        .remove(&task_id);
+    let now = db.get_task(task_id).ok().flatten();
+    // Stale-task recovery gave up on a run that was still alive. Failed stays failed, but
+    // the answer was paid for and must not vanish.
+    if let (Some(task), Ok(resp)) = (&now, result) {
+        if task.state == TaskState::Failed && task.stage == "recovered" {
+            let _ = db.append_task_event(
+                task_id,
+                "late_result",
+                Some("recovered"),
+                &resp.text,
+                Some(&json!({
+                    "provider": resp.provider.as_str(),
+                    "model": resp.model,
+                })),
+            );
+        }
+    }
+    cancelled_here || now.is_some_and(|t| t.state != TaskState::Running)
+}
+
+/// Ask again with the next higher thinking level. `None` keeps the first answer.
+fn retry_with_more_thinking(
+    shared: &ExecutorShared,
+    db: &StateDb,
+    task: &TaskRecord,
+    bot: &BotConfig,
+    ask: &AskOptions,
+    first: &ChatResponse,
+    started: Instant,
+) -> Option<ChatResponse> {
+    let current = first.thinking_level.unwrap_or(ThinkingLevel::Medium);
+    let bumped = match current {
+        ThinkingLevel::Off => ThinkingLevel::Low,
+        ThinkingLevel::Low => ThinkingLevel::Medium,
+        ThinkingLevel::Medium => ThinkingLevel::High,
+        ThinkingLevel::High | ThinkingLevel::Max | ThinkingLevel::Auto => ThinkingLevel::Max,
+    };
+    let level = match bot.thinking {
+        Some(cap) => jeo_bot_jev::cap_thinking_level(bumped, cap),
+        None => bumped,
+    };
+    if level == current || ask.cancel.is_cancelled() {
+        return None;
+    }
+    if !db.is_task_running_here(task.id).unwrap_or(false) {
+        return None;
+    }
+    let mut retry = ask.clone();
+    retry.thinking = Some(level);
+    // Both answers together stay within the ask timeout.
+    if let Some(total) = ask.ask_timeout_secs {
+        let left = total.saturating_sub(started.elapsed().as_secs());
+        if left == 0 {
+            return None;
+        }
+        retry.ask_timeout_secs = Some(left);
+    }
+    let _guard = shared.orch.enter_interactive_turn_guard();
+    shared.orch.ask(&task.bot_slug, &task.prompt, &retry).ok()
+}
+
+/// Whether the run may have changed files, so that running the prompt again could apply the
+/// same change twice.
+fn run_was_write_capable(bot: &BotConfig, ask: &AskOptions, resp: &ChatResponse) -> bool {
+    ask.role.or(bot.role) == Some(AgentRole::Coding)
+        || ask.router_profile == Some(RouterProfile::Coding)
+        || (resp.provider.cli_agent().is_some() && bot.access_mode != AccessMode::Readonly)
 }
 
 fn run_claimed_task(
@@ -1149,6 +1274,12 @@ fn run_claimed_task(
     };
 
     let (mut ask_opts, already_confirmed, confirmed_label, require_confirm) = match runtime {
+        // The card was answered, maybe in another process: the database knows, the options
+        // kept in this process do not.
+        Some(mut rt) if task.confirm_choice_index.is_some() => {
+            apply_confirm_choice(&mut rt.ask, task.confirm_choice_label.as_deref());
+            (rt.ask, true, task.confirm_choice_label.clone(), false)
+        }
         Some(rt) => (rt.ask, rt.confirmed, rt.confirmed_label, rt.require_confirm),
         None => {
             let fallback = reconstruct_ask_options_from_task(&task);
@@ -1237,16 +1368,25 @@ fn run_claimed_task(
         }
     }
 
+    // A child token, so that cancelling this task does not stop other tasks that were
+    // submitted with the same options.
+    let cancel = ask_opts.cancel.child();
+    ask_opts.cancel = cancel.clone();
+    ask_opts.inside_task = true;
+    let _running = RunningGuard::new(shared, task_id, &cancel);
+
     // Bridge progress signals AND send periodic lease/updated_at heartbeats safely
     // via `renew_task_lease_and_touch` (never stealing `in_proc_leases` ownership).
     let (prog_tx, prog_rx) = mpsc::channel::<TaskProgressSignal>();
     ask_opts.progress_tx = Some(prog_tx);
 
+    let heartbeat = Duration::from_secs(TASK_HEARTBEAT_INTERVAL_SECS);
     let bridge_home = shared.orch.home.clone();
     let bridge_shared = Arc::clone(shared);
     let bridge_handle = thread::spawn(move || {
         let mut fallback_count = 0u32;
         let mut bdb_opt: Option<StateDb> = None;
+        let mut last_renewal = Instant::now();
         loop {
             if bdb_opt.is_none() {
                 match bridge_home.open_db() {
@@ -1258,15 +1398,18 @@ fn run_claimed_task(
                     },
                 }
             }
-            match prog_rx.recv_timeout(Duration::from_secs(TASK_HEARTBEAT_INTERVAL_SECS)) {
+            match prog_rx.recv_timeout(CANCEL_POLL_INTERVAL) {
                 Ok(sig) => {
                     let renew_res = bdb_opt
                         .as_ref()
                         .unwrap()
                         .renew_task_lease_and_touch(task_id, TASK_LEASE_TTL_MS);
                     match renew_res {
-                        Ok(false) => break,
-                        Ok(true) => {}
+                        Ok(false) => {
+                            cancel.cancel();
+                            break;
+                        }
+                        Ok(true) => last_renewal = Instant::now(),
                         Err(_) => {
                             bdb_opt = None;
                             continue;
@@ -1349,12 +1492,20 @@ fn run_claimed_task(
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    match bdb_opt
-                        .as_ref()
-                        .unwrap()
-                        .renew_task_lease_and_touch(task_id, TASK_LEASE_TTL_MS)
-                    {
-                        Ok(false) => break,
+                    let bdb = bdb_opt.as_ref().unwrap();
+                    // Another process may have cancelled the task. Looking is a plain read;
+                    // only the heartbeat takes the write lock.
+                    let still_ours = if last_renewal.elapsed() >= heartbeat {
+                        last_renewal = Instant::now();
+                        bdb.renew_task_lease_and_touch(task_id, TASK_LEASE_TTL_MS)
+                    } else {
+                        bdb.is_task_running_here(task_id)
+                    };
+                    match still_ours {
+                        Ok(false) => {
+                            cancel.cancel();
+                            break;
+                        }
                         Ok(true) => {}
                         Err(_) => bdb_opt = None,
                     }
@@ -1369,21 +1520,7 @@ fn run_claimed_task(
         let _interactive_guard = shared.orch.enter_interactive_turn_guard();
         shared.orch.ask(&task.bot_slug, &task.prompt, &ask_opts)
     };
-    let aborted_during_ask = {
-        let in_mem_cancelled = shared
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cancelled
-            .remove(&task_id);
-        let db_not_running = db
-            .get_task(task_id)
-            .ok()
-            .flatten()
-            .is_some_and(|t| t.state != TaskState::Running);
-        in_mem_cancelled || db_not_running
-    };
-    if aborted_during_ask {
+    if stopped_while_running(shared, db, task_id, &ask_result) {
         drop(ask_opts.progress_tx.take());
         let _ = bridge_handle.join();
         return;
@@ -1443,62 +1580,32 @@ fn run_claimed_task(
                                         );
                                     }
                                 }
-                                eval_event_payload = Some((
-                                    verdict.summary.clone(),
-                                    json!({
-                                        "status": verdict.status,
-                                        "mode": eval_mode.as_str(),
-                                        "min_score": verdict.min_score,
-                                        "fallback_used": verdict.fallback_used,
-                                        "tier": verdict.tier.as_str(),
-                                        "receipt_sha256": verdict.receipt_sha256,
-                                    }),
-                                ));
-                                if eval_mode != jeo_bot_types::JevRuntimeMode::Shadow
+                                let mut verdict_payload = json!({
+                                    "status": verdict.status,
+                                    "mode": eval_mode.as_str(),
+                                    "min_score": verdict.min_score,
+                                    "fallback_used": verdict.fallback_used,
+                                    "tier": verdict.tier.as_str(),
+                                    "receipt_sha256": verdict.receipt_sha256,
+                                });
+                                let wants_retry = eval_mode
+                                    != jeo_bot_types::JevRuntimeMode::Shadow
                                     && verdict.status == jeo_bot_jev::JevEvalStatus::NeedsWork
-                                    && verdict.escalate_thinking
-                                {
-                                    let cur_lvl =
-                                        resp.thinking_level.unwrap_or(ThinkingLevel::Medium);
-                                    let bumped = match cur_lvl {
-                                        ThinkingLevel::Off => ThinkingLevel::Low,
-                                        ThinkingLevel::Low => ThinkingLevel::Medium,
-                                        ThinkingLevel::Medium => ThinkingLevel::High,
-                                        ThinkingLevel::High
-                                        | ThinkingLevel::Max
-                                        | ThinkingLevel::Auto => ThinkingLevel::Max,
-                                    };
-                                    let capped = match bot.thinking {
-                                        Some(cap) => jeo_bot_jev::cap_thinking_level(bumped, cap),
-                                        None => bumped,
-                                    };
-                                    if capped != cur_lvl {
-                                        let cancelled_before_retry = shared
-                                            .state
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .cancelled
-                                            .contains(&task_id)
-                                            || db
-                                                .get_task(task_id)
-                                                .ok()
-                                                .flatten()
-                                                .is_some_and(|t| t.state != TaskState::Running);
-                                        if !cancelled_before_retry {
-                                            let mut retry_opts = ask_opts.clone();
-                                            retry_opts.thinking = Some(capped);
-                                            let _retry_guard =
-                                                shared.orch.enter_interactive_turn_guard();
-                                            if let Ok(retry_resp) = shared.orch.ask(
-                                                &task.bot_slug,
-                                                &task.prompt,
-                                                &retry_opts,
-                                            ) {
-                                                ask_result = Ok(retry_resp);
-                                            }
-                                        }
+                                    && verdict.escalate_thinking;
+                                if wants_retry && run_was_write_capable(&bot, &ask_opts, resp) {
+                                    verdict_payload["retry"] = json!("skipped_write_capable");
+                                } else if wants_retry {
+                                    let retried = retry_with_more_thinking(
+                                        shared, db, &task, &bot, &ask_opts, resp, start,
+                                    );
+                                    if let Some(retry_resp) = retried {
+                                        verdict_payload["retry"] = json!("answer_replaced");
+                                        verdict_payload["first_answer"] = json!(resp.text);
+                                        ask_result = Ok(retry_resp);
                                     }
                                 }
+                                eval_event_payload =
+                                    Some((verdict.summary.clone(), verdict_payload));
                             }
                             Err(_) => {}
                         }
@@ -1526,18 +1633,7 @@ fn run_claimed_task(
     let _ = bridge_handle.join();
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
-    let is_cancelled = shared
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .cancelled
-        .remove(&task_id)
-        || db
-            .get_task(task_id)
-            .ok()
-            .flatten()
-            .is_some_and(|t| t.state != TaskState::Running);
-    if is_cancelled {
+    if stopped_while_running(shared, db, task_id, &ask_result) {
         return;
     }
 
@@ -3087,13 +3183,13 @@ echo '{{\"result\":\"first draft answer\"}}'\n",
                 .insert(task_id);
             let _ = db_jev.cancel_task(task_id, Some("cancelled during eval"));
             let body = serde_json::json!({
-                "backend": "local_qev_gateway",
-                "tier": "local_calibrated",
+                "model": "test-gateway",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
                 "answers": {
-                    "goal_completed": {"type": "noul", "probability": 0.65, "answer": "yes", "confidence": 0.85},
-                    "verification_passed": {"type": "noul", "probability": 0.65, "answer": "yes", "confidence": 0.85},
-                    "tool_efficiency_and_safety": {"type": "noul", "probability": 0.65, "answer": "yes", "confidence": 0.85},
-                    "no_regression": {"type": "noul", "probability": 0.65, "answer": "yes", "confidence": 0.85}
+                    "goal_completed": {"type": "noul", "noul": 0.65},
+                    "verification_passed": {"type": "noul", "noul": 0.65},
+                    "tool_efficiency_and_safety": {"type": "noul", "noul": 0.65},
+                    "no_regression": {"type": "noul", "noul": 0.65}
                 },
                 "latency_ms": 1
             })
@@ -3141,3 +3237,6 @@ echo '{{\"result\":\"first draft answer\"}}'\n",
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(all(test, unix))]
+mod run_tests;

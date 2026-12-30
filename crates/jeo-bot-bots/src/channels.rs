@@ -2,7 +2,7 @@
 //! and shared dispatch helpers for signed HTTP ingress and scheduled rules.
 
 use crate::{AskOptions, BotOrchestrator, BotsError};
-use jeo_bot_ai::{AiError, AiRouter};
+use jeo_bot_ai::{agent_has_toolless_chat, AiError, AiRouter};
 use jeo_bot_policy::{
     discord_message_payload, is_quiet_reply, is_valid_channel_poll_interval,
     next_channel_poll_backoff_secs, prepare_outbound_chunks, redact_secrets, slack_message_payload,
@@ -16,8 +16,8 @@ use jeo_bot_policy::{
 use jeo_bot_policy::{is_exact_loopback_host, parse_http_url_host};
 use jeo_bot_store::{now_iso, StoreError, CHANNEL_EVENTS_MAX_PER_CHANNEL};
 use jeo_bot_types::{
-    ChannelConfig, ChannelEnvStatus, ChannelKind, ChannelListenReport, ChannelSendResult,
-    ChannelSummary, HandoffStatus,
+    AgentRole, ChannelConfig, ChannelEnvStatus, ChannelKind, ChannelListenReport,
+    ChannelSendResult, ChannelSummary, CliAgentKind, HandoffStatus, RequestOrigin,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -191,7 +191,9 @@ fn is_permanent_poll_error(err: &BotsError, stop: &AtomicBool) -> bool {
             AiError::Cli {
                 retryable: false, ..
             }
-            | AiError::BadResponse { .. } => true,
+            | AiError::BadResponse { .. }
+            | AiError::Cancelled { .. }
+            | AiError::ToollessChatRequired { .. } => true,
             AiError::Timeout { .. }
             | AiError::Http { .. }
             | AiError::Cli {
@@ -837,6 +839,8 @@ fn text_has_mention(text: &str, bot_slug: &str, has_structured_mention: bool) ->
 }
 
 /// Dispatch an inbound channel prompt to either the configured room or bot.
+///
+/// The prompt is treated as written by a stranger, whatever `ask_opts.origin` says.
 pub fn dispatch_channel_prompt(
     orch: &BotOrchestrator,
     channel: &ChannelConfig,
@@ -844,11 +848,48 @@ pub fn dispatch_channel_prompt(
     prompt: &str,
     ask_opts: &AskOptions,
 ) -> Result<String, BotsError> {
+    dispatch_prompt(
+        orch,
+        channel,
+        sender,
+        prompt,
+        ask_opts,
+        RequestOrigin::Channel,
+    )
+}
+
+/// Send a prompt that the owner typed in the Web UI through a channel's room or bot.
+pub fn dispatch_owner_channel_prompt(
+    orch: &BotOrchestrator,
+    channel: &ChannelConfig,
+    sender: &str,
+    prompt: &str,
+    ask_opts: &AskOptions,
+) -> Result<String, BotsError> {
+    dispatch_prompt(
+        orch,
+        channel,
+        sender,
+        prompt,
+        ask_opts,
+        RequestOrigin::OwnerWebUi,
+    )
+}
+
+fn dispatch_prompt(
+    orch: &BotOrchestrator,
+    channel: &ChannelConfig,
+    sender: &str,
+    prompt: &str,
+    ask_opts: &AskOptions,
+    origin: RequestOrigin,
+) -> Result<String, BotsError> {
     let _turn_guard = orch.enter_interactive_turn_guard();
     // H2-R: Remote channel messages (Discord/Slack) must never bypass HITL confirmation
     // on write-capable coding bots.
     let mut remote_opts = ask_opts.clone();
     remote_opts.http_origin = true;
+    remote_opts.origin = origin;
     remote_opts.confirm_owner = false;
     if let Some(ref room_id) = channel.room_id {
         let needle = format!("@{}", channel.bot_slug.to_ascii_lowercase());
@@ -1589,6 +1630,22 @@ impl BotOrchestrator {
         has_provider_env: bool,
     ) -> Result<(), BotsError> {
         let bot = self.home.load_bot(&channel.bot_slug)?;
+        // Tell the owner while the channel is being set up instead of failing each message.
+        // A coding bot outside a room parks a confirmation card and starts no chat agent.
+        let parks_coding = bot.role == Some(AgentRole::Coding) && channel.room_id.is_none();
+        let pinned_cli = bot
+            .provider
+            .as_deref()
+            .and_then(CliAgentKind::from_provider_name);
+        if let Some(agent) = pinned_cli.filter(|a| !parks_coding && !agent_has_toolless_chat(*a)) {
+            return Err(BotsError::Ai(AiError::ToollessChatRequired {
+                provider: agent.provider_name(),
+                message: format!(
+                    "bot '{}' cannot serve a channel with it because it can read files on this computer while it answers. Give the bot the claude, pi or jeo agent or an API provider",
+                    bot.slug
+                ),
+            }));
+        }
         let router_ready = self
             .home
             .load_router_config()

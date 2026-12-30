@@ -3,9 +3,10 @@
 //! SSRF host pinning, and metadata-only audit persistence.
 
 use crate::{
-    emit_progress, is_context_overflow_raw, is_retryable_cli_error_raw, probe_claude_cli_with_bin,
-    scrub_key, AgentBinaryOverrides, AgentLoginManager, AiError, AiRouter, ChatRequest,
-    ChatResponse, ProviderKind, DEFAULT_CLAUDE_BIN, MAX_CLI_TIMEOUT_SECS,
+    chat_provider_allowed, emit_progress, ensure_chat_provider_allowed, is_context_overflow_raw,
+    is_retryable_cli_error_raw, probe_claude_cli_with_bin, scrub_key, AgentBinaryOverrides,
+    AgentLoginManager, AiError, AiRouter, ChatRequest, ChatResponse, ProviderKind,
+    DEFAULT_CLAUDE_BIN, MAX_CLI_TIMEOUT_SECS,
 };
 use chrono::{DateTime, Utc};
 use jeo_bot_jev::{cap_thinking_level, jev_route_model, JevRouter};
@@ -1865,7 +1866,7 @@ impl SmartRouterProvider {
                 .unwrap_or_else(|e| e.into_inner()) = None;
             (None, None)
         };
-        let (decision, candidates) = self.plan_routes_with_profile(
+        let (mut decision, mut candidates) = self.plan_routes_with_profile(
             cfg,
             &req.user_prompt,
             req.router_profile.or(jev_profile),
@@ -1873,6 +1874,7 @@ impl SmartRouterProvider {
             req.claude_config_dir.as_deref(),
             req.profile_dir.as_deref(),
         )?;
+        drop_routes_with_tools(req, &mut decision, &mut candidates)?;
 
         let requested_is_auto = match req.thinking {
             Some(ThinkingLevel::Auto) => true,
@@ -1970,7 +1972,7 @@ impl SmartRouterProvider {
         let max_hops = clamp_fallback_hops(cfg.max_fallback_hops) as usize;
         let total_timeout_secs = self.resolve_total_timeout_secs(cfg.default_timeout_secs, req);
         let overall_start = Instant::now();
-        let deadline = overall_start + Duration::from_secs(total_timeout_secs);
+        let deadline = overall_start + req.control.clamp(Duration::from_secs(total_timeout_secs));
 
         let mut attempts: Vec<RouterAttemptRecord> = Vec::new();
         let mut last_err: Option<AiError> = None;
@@ -1978,6 +1980,10 @@ impl SmartRouterProvider {
         let mut idx = 0usize;
 
         while idx < candidates.len() && hop_count < max_hops {
+            if req.control.cancel.is_cancelled() {
+                last_err = Some(AiError::Cancelled { provider: "router" });
+                break;
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 last_err = Some(AiError::Timeout {
@@ -2182,6 +2188,9 @@ impl SmartRouterProvider {
                 "route '{}/{}' is disabled",
                 route.provider, route.model
             )));
+        }
+        if let Some(kind) = CliAgentKind::from_provider_name(&route.provider) {
+            ensure_chat_provider_allowed(req, kind.provider_name())?;
         }
         let route_health_key_pair = self.resolved_route_health_key(route);
         if self.home.db_path().exists() {
@@ -2647,6 +2656,38 @@ fn classify_failure_for_route(
     classify_failure(err)
 }
 
+/// Remove the routes this request's origin may not reach, so that the next allowed route
+/// answers. Fails only when nothing else is left.
+fn drop_routes_with_tools(
+    req: &ChatRequest,
+    decision: &mut RouteDecision,
+    candidates: &mut Vec<ProviderRouteEntry>,
+) -> Result<(), AiError> {
+    let allowed = |provider: &str| chat_provider_allowed(req.origin, provider);
+    let refused = candidates
+        .iter()
+        .find(|r| !allowed(&r.provider))
+        .and_then(|r| CliAgentKind::from_provider_name(&r.provider));
+    let Some(refused) = refused else {
+        return Ok(());
+    };
+    candidates.retain(|r| allowed(&r.provider));
+    if candidates.is_empty() {
+        return ensure_chat_provider_allowed(req, refused.provider_name());
+    }
+    for info in decision
+        .candidates
+        .iter_mut()
+        .filter(|c| !allowed(&c.provider))
+    {
+        info.available = false;
+        info.reason = format!("not allowed for prompts from {}: runs tools", req.origin);
+    }
+    decision.selected_provider = Some(candidates[0].provider.clone());
+    decision.selected_model = Some(candidates[0].model.clone());
+    Ok(())
+}
+
 fn classify_failure(err: &AiError) -> FailureAction {
     match err {
         AiError::HttpStatus {
@@ -2680,7 +2721,10 @@ fn classify_failure(err: &AiError) -> FailureAction {
         AiError::MissingApiKey(_, _)
         | AiError::NotInstalled { .. }
         | AiError::NotAuthenticated { .. } => FailureAction::FailoverRecordHealth,
-        AiError::NoProviderConfigured(_) | AiError::Router(_) => FailureAction::StopNoRetry,
+        AiError::NoProviderConfigured(_)
+        | AiError::Router(_)
+        | AiError::Cancelled { .. }
+        | AiError::ToollessChatRequired { .. } => FailureAction::StopNoRetry,
     }
 }
 
@@ -2696,6 +2740,8 @@ fn failure_code(err: &AiError) -> String {
         AiError::NoProviderConfigured(_) => "no_provider".to_string(),
         AiError::BadResponse { .. } => "bad_response".to_string(),
         AiError::Router(_) => "router_error".to_string(),
+        AiError::Cancelled { .. } => "cancelled".to_string(),
+        AiError::ToollessChatRequired { .. } => "toolless_chat_required".to_string(),
     }
 }
 
