@@ -4936,6 +4936,12 @@ textarea:focus-visible,
     align-items: center;
   }
 
+  /* The question on a line of its own, the buttons together below it. */
+  .team-savebar .team-savebar-text,
+  .bot-editor-bar .team-savebar-text {
+    flex-basis: 100%;
+  }
+
   .team-jev-row {
     gap: 0;
   }

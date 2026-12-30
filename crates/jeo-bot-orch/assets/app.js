@@ -5082,7 +5082,6 @@
       const botRow = el("div", "msg-row is-assistant" + (task.id === state.selectedTaskId ? " is-selected" : ""));
       const botBubble = el("div", "msg-bubble");
       const botHead = el("div", "msg-head");
-      botHead.appendChild(makeBotAvatar(safeStr(task.bot_slug), "is-sm"));
       botHead.appendChild(el("span", "msg-author", "@" + task.bot_slug));
       botHead.appendChild(makeStatusPill(task.state));
       if (task.dry_run) botHead.appendChild(el("span", "meta-pill is-dry", "dry-run"));
@@ -7524,12 +7523,12 @@
       teamOffWarn: "Saving this cancels all open runs ({n}).",
       teamHost: "Host",
       teamHostHint: "The bot you talk to. It plans the work and writes the final answer.",
-      teamHostPaused: "{bot} is paused, so the team cannot start anything.",
       teamHostNone: "Choose a bot",
+      teamHostPaused: "{bot} is paused, so the team cannot start anything.",
       teamAuto: "Let the host bring in the team during chat",
       teamAutoHint: "Off: the team works only when you start it on this page or in the terminal.",
-      teamJevHint: "JEV runs on this computer. If you set it up to use an online model, your request is sent there.",
       teamJev: "JEV helps pick",
+      teamJevHint: "JEV runs on this computer. If you set it up to use an online model, your request is sent there.",
       teamJevWorking: "Working, {ms} ms",
       teamJevReady: "On. It has not been asked yet.",
       teamJevDown: "Not reachable. Word rules are used.",
@@ -7635,11 +7634,11 @@
       teamWhyLeastBusy: "{bot} was the least busy.",
       teamWhyRoundRobin: "It was {bot}'s turn.",
       teamWhyLeastBad: "Every bot that fits is resting. {bot} is back first.",
+      teamWhyFallback: "No team bot could take it, so the host {bot} does it.",
       teamWhyNoFit: "No bot on the team fits, so the host {bot} does it.",
       teamWhyAskedAway: "You asked for {asked}, but it cannot take work now ({why}), so the host {bot} does it.",
       teamWhyAway: "{away} fits best, but it cannot take work now ({why}), so the host {bot} does it.",
       teamWhyMoved: "Moved from {bots}, which gave no answer.",
-      teamWhyFallback: "No team bot could take it, so the host {bot} does it.",
       teamWhyRule: "Your rule '{rule}' sends this to {to}.",
       teamWhyRulePlain: "Your rule '{rule}' applies.",
       teamWhyRuleHost: "No bot in your rule '{rule}' could take it, so the host {bot} does it.",
@@ -7696,12 +7695,12 @@
       teamItem_skipped: "Skipped",
       teamItemAfter: "Starts after {list}",
       teamItemTry: "Try {n}",
+      teamItemResult: "Result",
       teamItemBrief: "What it is asked to do",
       teamItemDoneWhen: "Done when: {list}",
       teamChecks_holds: "Checks passed",
       teamChecks_does_not_hold: "Checks not passed",
       teamChecks_unverified: "Not checked",
-      teamItemResult: "Result",
       teamItemPart: "Part {n}: {title}",
       teamItemNoBot: "No bot yet",
       teamShould: "Should have been",
@@ -7743,8 +7742,8 @@
       teamRuleOnFor: "Use the rule {name}",
       teamRuleUp: "Move {name} up",
       teamRuleDown: "Move {name} down",
-      teamRuleWhenHint: "Everything you fill in must fit. What you leave empty does not count.",
       teamRuleWhen: "When the request",
+      teamRuleWhenHint: "Everything you fill in must fit. What you leave empty does not count.",
       teamRuleWords: "contains one of these words",
       teamRuleSkills: "needs one of these skills",
       teamRuleFiles: "File changes",
@@ -7877,8 +7876,8 @@
       teamOffWarn: "저장하면 진행 중인 작업 {n}건이 취소됩니다.",
       teamHost: "대표 봇",
       teamHostHint: "대화를 받는 봇입니다. 일을 나누고 마지막 답을 씁니다.",
-      teamHostPaused: "{bot} 봇이 일시정지 상태라 팀이 일을 시작할 수 없습니다.",
       teamHostNone: "봇을 고르세요",
+      teamHostPaused: "{bot} 봇이 일시정지 상태라 팀이 일을 시작할 수 없습니다.",
       teamAuto: "채팅 중에도 대표 봇이 팀을 부르기",
       teamAutoHint: "끄면 이 화면이나 터미널에서 시작할 때만 팀이 움직입니다.",
       teamJev: "봇을 고를 때 JEV 참고하기",
@@ -8049,12 +8048,12 @@
       teamItem_skipped: "건너뜀",
       teamItemAfter: "먼저 끝나야 할 부분: {list}",
       teamItemTry: "{n}번째 시도",
+      teamItemResult: "결과",
       teamItemBrief: "맡길 내용",
       teamItemDoneWhen: "완료 기준: {list}",
       teamChecks_holds: "검사 통과",
       teamChecks_does_not_hold: "검사 통과 못 함",
       teamChecks_unverified: "검사 안 함",
-      teamItemResult: "결과",
       teamItemPart: "{n}번: {title}",
       teamItemNoBot: "봇 미정",
       teamShould: "맡았어야 할 봇",
@@ -8096,8 +8095,8 @@
       teamRuleOnFor: "{name} 규칙 사용",
       teamRuleUp: "{name} 위로",
       teamRuleDown: "{name} 아래로",
-      teamRuleWhenHint: "채운 조건이 모두 맞아야 합니다. 비워 둔 칸은 보지 않습니다.",
       teamRuleWhen: "이런 요청일 때",
+      teamRuleWhenHint: "채운 조건이 모두 맞아야 합니다. 비워 둔 칸은 보지 않습니다.",
       teamRuleWords: "이 단어 중 하나가 있음",
       teamRuleSkills: "이 능력 중 하나가 필요함",
       teamRuleFiles: "파일 변경",
@@ -8227,6 +8226,8 @@
   const TEAM_REFRESH_MS = 3000;
   const TEAM_RUNS_SHOWN = 3;
   const TEAM_RUNS_KEPT = 60;
+  // From here on the words of a bot fit a request; see `GATE` in worker_router/words.rs.
+  const TEAM_FIT_MIN = 0.3;
   // The limits of crates/jeo-bot-types/src/team.rs. The server checks them again.
   const TEAM_MAX = { workers: 16, rules: 16, pools: 8, targets: 4, terms: 16, skills: 32, word: 48, name: 48, title: 64, hint: 500, text: 2000 };
   const TEAM_NUMBERS = [
@@ -8252,7 +8253,6 @@
     base: null,        // the saved settings the page started from
     draft: null,       // the owner's edited copy, or null
     notice: null,      // { kind, text } above the settings
-    problem: "",       // why the settings cannot be saved
     loadError: "",
     saving: false,
     fetchSeq: 0,
@@ -8269,6 +8269,7 @@
     tryResult: null,
     tryError: "",
     tryBusy: false,
+    trySeq: 0,
     cancelAsk: null
   };
   const missingAvatars = new Set();
@@ -8426,6 +8427,7 @@
     if (!teamUi.base) return;
     if (!teamUi.draft) teamUi.draft = cloneJson(teamUi.base);
     change(teamUi.draft);
+    dropTryResult();
     if (rebuild !== false && !state.pressedTarget) renderTeamView(true);
     else {
       state.dirty.team = true;
@@ -8497,7 +8499,7 @@
         teamUi.page = res.data;
         // While a save is on its way, its own answer brings the newer settings.
         if (!teamUi.saving) takeTeamConfig(res.data.config, "teamMerged");
-        res.data.runs.forEach(keepRun);
+        res.data.runs.forEach(keepListedRun);
       }
       scheduleRender({ team: true, chat: true, sidebar: true });
     })();
@@ -8509,16 +8511,44 @@
     }
   }
 
+  /* While a bot works on a part only the part changes, so a run is as new as its newest part. */
+  function runStamp(run) {
+    return run.items.reduce(function (last, item) { return item.updated_at > last ? item.updated_at : last; }, run.updated_at);
+  }
+
+  function isSameStep(a, b) {
+    const mark = function (run) {
+      return JSON.stringify([run.state, run.updated_at, run.items.map(function (item) {
+        return [item.state, item.attempt, item.updated_at, item.worker_slug, item.owner_worker, item.acceptance];
+      })]);
+    };
+    return mark(a) === mark(b);
+  }
+
   function keepRun(run) {
     if (!run || !run.id) return;
     const known = teamUi.runs.get(run.id);
-    if (known && known.updated_at > run.updated_at) return;
+    if (known && runStamp(known) > runStamp(run)) return;
     teamUi.runs.set(run.id, run);
     if (run.cut === undefined) teamUi.fullRuns.set(run.id, run);
     if (teamUi.runs.size <= TEAM_RUNS_KEPT) return;
-    const oldest = teamRunList().pop();
-    teamUi.runs.delete(oldest.id);
-    teamUi.fullRuns.delete(oldest.id);
+    const oldest = teamRunList().filter(function (r) { return !isRunOpen(r); }).pop();
+    if (oldest) forgetRun(oldest.id);
+  }
+
+  function forgetRun(runId) {
+    teamUi.runs.delete(runId);
+    teamUi.fullRuns.delete(runId);
+  }
+
+  /* A run from a list, where long texts are cut. Texts loaded before belong to the older step. */
+  function keepListedRun(run) {
+    keepRun(run);
+    const now = teamUi.runs.get(run.id);
+    const full = teamUi.fullRuns.get(run.id);
+    if (!now || !full || isSameStep(now, full)) return;
+    if (now.cut) loadWholeRun(run.id, true);
+    else teamUi.fullRuns.delete(run.id);
   }
 
   /* Newest first. A run whose whole text was loaded is shown whole until it changes. */
@@ -8526,17 +8556,19 @@
     const list = [];
     teamUi.runs.forEach(function (run) {
       const full = teamUi.fullRuns.get(run.id);
-      list.push(full && full.updated_at >= run.updated_at ? full : run);
+      list.push(full && isSameStep(full, run) ? full : run);
     });
     list.sort(function (a, b) { return a.created_at < b.created_at ? 1 : -1; });
     return list;
   }
 
-  async function loadWholeRun(runId) {
+  /* `quiet`: the page asks by itself, so a failure is not worth a message. */
+  async function loadWholeRun(runId, quiet) {
     const res = await apiFetch("/api/ui/team/runs/" + encodeURIComponent(runId));
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
-    keepRun(res.data.run);
+    if (res.status === 404) forgetRun(runId);
+    if (!res.ok && !quiet) showToast(extractErrMsg(res.data, res.status), "error");
+    if (res.ok) keepRun(res.data.run);
     scheduleRender({ team: true, chat: true });
   }
 
@@ -8545,11 +8577,11 @@
     if (!live || typeof live !== "object") return;
     teamUi.live = live;
     if (Array.isArray(live.runs)) {
-      live.runs.forEach(function (run) {
-        keepRun(run);
-        // The owner opened the whole text; show the finished run whole as well.
-        const full = teamUi.fullRuns.get(run.id);
-        if (full && run.cut && !isRunOpen(run) && full.updated_at < run.updated_at) loadWholeRun(run.id);
+      live.runs.forEach(keepListedRun);
+      // Every open run is in the list. One that is missing has ended behind newer runs.
+      const listed = new Set(live.runs.map(function (run) { return run.id; }));
+      teamUi.runs.forEach(function (run) {
+        if (isRunOpen(run) && !listed.has(run.id)) loadWholeRun(run.id, true);
       });
     }
     if (state.activeView !== "team" || !teamUi.page || teamUi.refreshTimer !== null) return;
@@ -8603,6 +8635,8 @@
       loadTeam(true);
     }
     renderTeamView(true);
+    // The button was off for a moment, and the bar may be gone.
+    if (document.activeElement === document.body) byId(isTeamDirty() ? "team-save" : "team-title").focus({ preventScroll: true });
     renderSidebar();
   }
 
@@ -8611,6 +8645,7 @@
     teamUi.notice = null;
     renderTeamView(true);
     renderSidebar();
+    byId("team-title").focus({ preventScroll: true });
     showToast(t("teamDiscarded"), "success");
   }
 
@@ -8633,6 +8668,9 @@
       await loadTeam(true);
     }
     renderTeamView(true);
+    // Its button is gone. The starter host is not a member.
+    const first = teamConfig().workers.find(function (w) { return ids.indexOf(w.slug) >= 0; });
+    if (first) focusAction("fold:member:" + first.slug);
   }
 
   /* --- Runs: start, answer, correct --- */
@@ -8666,9 +8704,20 @@
     return "/api/ui/team/runs/" + encodeURIComponent(runId) + rest;
   }
 
+  /* A result belongs to the words and settings it was made for. */
+  function dropTryResult() {
+    teamUi.trySeq += 1;
+    if (!teamUi.tryResult && !teamUi.tryError) return;
+    teamUi.tryResult = null;
+    teamUi.tryError = "";
+    const out = document.querySelector("#team-try .team-try-out");
+    if (out) clearNode(out);
+  }
+
   async function tryTeam() {
     const text = teamUi.tryText.trim();
     if (!text || teamUi.tryBusy) return;
+    const seq = ++teamUi.trySeq;
     teamUi.tryBusy = true;
     teamUi.tryError = "";
     renderTeamView(true);
@@ -8677,8 +8726,9 @@
     const res = await apiFetch("/api/ui/team/route-preview", { method: "POST", body: body });
     teamUi.tryBusy = false;
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    teamUi.tryResult = res.ok ? res.data : null;
-    teamUi.tryError = res.ok ? "" : extractErrMsg(res.data, res.status);
+    const current = seq === teamUi.trySeq;
+    teamUi.tryResult = current && res.ok ? res.data : null;
+    teamUi.tryError = current && !res.ok ? extractErrMsg(res.data, res.status) : "";
     renderTeamView(true);
     // The preview asked JEV as well, so the status line knows more now.
     if (res.ok && teamConfig().use_jev) loadTeam(true);
@@ -8732,6 +8782,12 @@
     return key ? t(key) : safeStr(reason);
   }
 
+  /* The same reason in the middle of a sentence. */
+  function reasonInText(reason) {
+    const text = reasonText(reason);
+    return /^[A-Z][a-z]/.test(text) ? text.charAt(0).toLowerCase() + text.slice(1) : text;
+  }
+
   /* How a bot compares for one request: how well its words fit, and what keeps it from working. */
   function candidateText(c) {
     const fit = c.score > 0 ? tf("teamReasonFit", { p: asPercent(c.score) }) : t("teamReasonNoSkill");
@@ -8760,9 +8816,15 @@
     const jevSays = jev ? { bot: bot, p: asPercent(jev.p), pick: jev.pick && jev.pick !== "none" ? pickText(jev.pick, hostSlug) : "" } : null;
     const source = safeStr(route.source);
     const toHost = source === "fallback_host";
+    // The router keeps no more than its log line about why the host steps in.
+    const log = safeStr(route.detail);
+    const asked = toHost ? /^@([a-z0-9-]+): (.*), so @/.exec(log) : null;
+    if (asked) {
+      out.push(tf("teamWhyAskedAway", { asked: atBot(asked[1]), why: reasonInText(asked[2]), bot: atBot(hostSlug) }));
+      return out.join(" ");
+    }
     if (route.rule && toHost) {
-      // The router keeps no target here; its log line tells whether the rule names the host.
-      const direct = safeStr(route.detail).indexOf("rule '") === 0;
+      const direct = log.indexOf("rule '") === 0;
       out.push(direct ? tf("teamWhyRule", { rule: route.rule, to: t("teamToHost") }) : tf("teamWhyRuleHost", { rule: route.rule, bot: atBot(hostSlug) }));
     } else if (route.rule) {
       // Without a group the rule names the bot itself.
@@ -8781,7 +8843,11 @@
     else if (source === "least_busy") out.push(tf("teamWhyLeastBusy", { bot: bot }));
     else if (source === "round_robin") out.push(tf("teamWhyRoundRobin", { bot: bot }));
     else if (source === "least_bad") out.push(tf("teamWhyLeastBad", { bot: bot }));
-    else if (source === "fallback_host") out.push(tf("teamWhyFallback", { bot: atBot(hostSlug) }));
+    else if (toHost) {
+      const away = bestAway(route);
+      if (away) out.push(tf("teamWhyAway", { away: atBot(away.slug), why: reasonInText(away.reason), bot: atBot(hostSlug) }));
+      else out.push(tf(log.indexOf("no worker matches") === 0 ? "teamWhyNoFit" : "teamWhyFallback", { bot: atBot(hostSlug) }));
+    }
     else if (source === "jev" && jevSays) {
       out.push(tf("teamWhyJev", jevSays));
       if (route.baseline === "host") out.push(t("teamWhyJevNobody"));
@@ -8795,18 +8861,29 @@
       else if (jev.note === "watched" && jevSays.pick) out.push(tf("teamJevWatched", jevSays));
       else if (jev.note === "unavailable") out.push(t("teamJevNoAnswer"));
     }
+    const tried = (route.candidates || []).filter(function (c) { return c.reason === "already tried"; });
+    if (tried.length > 0) out.push(tf("teamWhyMoved", { bots: tried.map(function (c) { return atBot(c.slug); }).join(", ") }));
     (route.flags || []).forEach(function (flag) {
-      if (TEAM_I18N.en["teamFlag_" + flag]) out.push(t("teamFlag_" + flag));
+      if (TEAM_I18N.en["teamFlag_" + flag] && (flag !== "rerouted" || tried.length === 0)) out.push(t("teamFlag_" + flag));
     });
     return out.join(" ");
   }
 
+  /* The bot whose words fit best, when it could not take the work. */
+  function bestAway(route) {
+    const list = route.candidates || [];
+    const best = list.reduce(function (top, c) { return !top || c.score > top.score ? c : top; }, null);
+    return best && best.score >= TEAM_FIT_MIN && !best.eligible && best.reason !== "already tried" ? best : null;
+  }
+
+  function gatePartsText(gate) {
+    return typeof gate.parts === "number" ? tf("teamGateParts", { p: asPercent(gate.parts) }) : "";
+  }
+
   function gateText(gate) {
     if (!gate) return "";
-    const out = [];
-    if (TEAM_I18N.en["teamGate_" + gate.source]) out.push(t("teamGate_" + gate.source));
-    if (typeof gate.parts === "number") out.push(tf("teamGateParts", { p: asPercent(gate.parts) }));
-    return out.join(" ");
+    const why = TEAM_I18N.en["teamGate_" + gate.source] ? t("teamGate_" + gate.source) : "";
+    return [why, gatePartsText(gate)].filter(Boolean).join(" ");
   }
 
   function ruleText(rule) {
@@ -8854,6 +8931,16 @@
     btn.disabled = Boolean(disabled);
     btn.addEventListener("click", onClick);
     return btn;
+  }
+
+  /* A control that is gone lost the focus: go on at `action`. `force` moves it in any case. */
+  function focusAction(action, force) {
+    const active = document.activeElement;
+    if (!force && active && active !== document.body) return;
+    const next = Array.from(document.querySelectorAll("[data-action]")).find(function (node) {
+      return node.getAttribute("data-action") === action && node.offsetParent !== null;
+    });
+    if (next) next.focus({ preventScroll: !force });
   }
 
   /* The action names a control for focus and forms; the label names it for screen readers. */
@@ -8945,6 +9032,9 @@
     const wrap = el("div", "team-chips");
     wrap.setAttribute("role", "group");
     wrap.setAttribute("aria-label", label);
+    // Leaving the field adds a typed word before a click on another one arrives here.
+    let now = list;
+    const update = function (next) { now = next; onChange(next); };
     list.forEach(function (word) {
       const chip = el("span", "team-chip", word);
       const remove = el("button", "team-chip-x", "×");
@@ -8952,7 +9042,7 @@
       remove.setAttribute("aria-label", tf("teamChipRemove", { word: word }));
       remove.setAttribute("data-action", action + ":remove:" + word);
       remove.addEventListener("click", function () {
-        onChange(list.filter(function (w) { return w !== word; }));
+        update(now.filter(function (w) { return w !== word; }));
         // The button is gone; the field next to it is the closest place to continue.
         const next = document.querySelector("[data-action='" + action + ":add']");
         if (next) next.focus({ preventScroll: true });
@@ -8968,7 +9058,7 @@
     input.setAttribute("aria-label", label + ": " + addLabel);
     nameControl(input, action + ":add");
     const add = function () {
-      const known = list.map(function (w) { return w.toLowerCase(); });
+      const known = now.map(function (w) { return w.toLowerCase(); });
       const fresh = [];
       input.value.split(",").forEach(function (raw) {
         const word = raw.trim().slice(0, TEAM_MAX.word);
@@ -8977,7 +9067,7 @@
         fresh.push(word);
       });
       input.value = "";
-      if (fresh.length > 0) onChange(list.concat(fresh).slice(0, max));
+      if (fresh.length > 0) update(now.concat(fresh).slice(0, max));
     };
     input.addEventListener("keydown", function (e) {
       if (isImeKey(e) || (e.key !== "Enter" && e.key !== ",")) return;
@@ -9047,8 +9137,8 @@
     if (!page) return;
     const bots = state.bots.map(function (b) { return [b.slug, b.name, b.avatar, b.access_mode, b.paused]; });
     const openRuns = teamUi.live ? teamUi.live.active_runs : 0;
-    renderTeamPart("team-settings", [cfg.enabled, cfg.host_slug, cfg.auto_delegate, cfg.use_jev, cfg.jev_mode, cfg.approval, page.jev, page.jev_elsewhere_off, bots, openRuns], mine, buildTeamSettings);
-    renderTeamPart("team-members", [cfg.workers, cfg.host_slug, page.workers, bots, teamUi.starters, teamUi.busy.has("starters")], mine, buildTeamMembers);
+    renderTeamPart("team-settings", [cfg.enabled, teamUi.base.enabled, cfg.host_slug, cfg.auto_delegate, cfg.use_jev, cfg.jev_mode, cfg.approval, page.jev, page.jev_elsewhere_off, bots, openRuns], mine, buildTeamSettings);
+    renderTeamPart("team-members", [cfg.workers, cfg.host_slug, page.workers, bots, Array.from(teamUi.starters || [0]), teamUi.busy.has("starters")], mine, buildTeamMembers);
     renderTeamPart("team-try", [teamUi.tryResult, teamUi.tryError, teamUi.tryBusy, teamUi.busy.has("run"), teamUi.base.enabled, isTeamDirty(), page.executor_live, bots], mine, buildTeamTry);
     renderTeamRuns(mine);
     byId("team-advanced-title").textContent = t("teamAdvanced");
@@ -9105,6 +9195,15 @@
     return el("span", "team-tone is-" + status[0], status[1]);
   }
 
+  function resumeButton(action, slug, next) {
+    return makeButton(action, "btn-ghost btn-xs", t("botResume"), async function () {
+      await toggleBotPause(slug, false);
+      await loadTeam(true);
+      flushRender();
+      focusAction(next);
+    });
+  }
+
   function buildTeamSettings(box) {
     const cfg = teamConfig();
     box.appendChild(makeSwitch("team-enabled", t("teamOn"), t("teamOnHint"), cfg.enabled, function (on) {
@@ -9127,12 +9226,18 @@
       });
     }), t("teamHostHint")));
     box.appendChild(hostRow);
+    if ((findBot(cfg.host_slug) || {}).paused) {
+      const note = el("div", "alert-banner is-warn team-banner");
+      note.appendChild(el("span", "", tf("teamHostPaused", { bot: botName(cfg.host_slug) })));
+      note.appendChild(resumeButton("team-host-resume", cfg.host_slug, "team-host"));
+      box.appendChild(note);
+    }
     box.appendChild(makeSwitch("team-auto", t("teamAuto"), t("teamAutoHint"), cfg.auto_delegate, function (on) {
       editTeam(function (c) { c.auto_delegate = on; });
     }));
     const jevOn = cfg.use_jev && cfg.jev_mode !== "off";
     const jevRow = el("div", "team-jev-row");
-    jevRow.appendChild(makeSwitch("team-jev", t("teamJev"), "", jevOn, function (on) {
+    jevRow.appendChild(makeSwitch("team-jev", t("teamJev"), t("teamJevHint"), jevOn, function (on) {
       editTeam(function (c) {
         c.use_jev = on;
         if (on && c.jev_mode === "off") c.jev_mode = "advisory";
@@ -9206,6 +9311,15 @@
     buildStarters(box, cfg);
   }
 
+  /* The job title. An unchanged one of a starter bot is shown in the language of the page. */
+  function memberTitle(worker) {
+    const starter = teamUi.page.templates.find(function (p) {
+      return p.id === worker.slug && (worker.title === p.title_en || worker.title === p.title_ko);
+    });
+    if (!starter) return worker.title;
+    return state.lang === "ko" ? starter.title_ko : starter.title_en;
+  }
+
   function buildMember(worker) {
     const slug = worker.slug;
     const seen = teamUi.page.workers.find(function (w) { return w.slug === slug; }) || null;
@@ -9218,7 +9332,7 @@
     const main = el("span", "team-member-main");
     const name = el("span", "team-member-name");
     name.appendChild(el("strong", "", botName(slug)));
-    name.appendChild(el("span", "team-member-title", worker.title || atBot(slug)));
+    name.appendChild(el("span", "team-member-title", memberTitle(worker) || atBot(slug)));
     main.appendChild(name);
     const chips = el("span", "team-chips is-preview");
     // Words in the language of the page come first; the rest only counts.
@@ -9231,7 +9345,9 @@
     summary.appendChild(main);
     const side = el("span", "team-member-side");
     side.appendChild(toneLine(memberStatus(worker, seen)));
-    if (worker.allow_coding) side.appendChild(el("span", "meta-pill", t("teamMayChange")));
+    const access = (findBot(slug) || {}).access_mode || (seen && seen.access);
+    const readOnly = access === "readonly";
+    if (worker.allow_coding && !readOnly) side.appendChild(el("span", "meta-pill", t("teamMayChange")));
     summary.appendChild(side);
 
     const card = makeFold("member:" + slug, summary, "team-member" + (worker.enabled ? "" : " is-off"));
@@ -9241,8 +9357,6 @@
     toggles.appendChild(makeSwitch(act + "on", t("teamMemberOn"), "", worker.enabled, function (on) {
       editMember(slug, function (w) { w.enabled = on; });
     }));
-    const access = (findBot(slug) || {}).access_mode || (seen && seen.access);
-    const readOnly = access === "readonly";
     toggles.appendChild(makeSwitch(act + "code", t("teamMayChange"), readOnly ? t("teamReadOnlyWarn") : t("teamMayChangeHint"), worker.allow_coding, function (on) {
       editMember(slug, function (w) { w.allow_coding = on; });
     }, readOnly && !worker.allow_coding));
@@ -9290,9 +9404,11 @@
     body.appendChild(more);
 
     const actions = el("div", "creator-actions");
+    if (seen && seen.paused) actions.appendChild(resumeButton(act + "resume", slug, "fold:member:" + slug));
     actions.appendChild(makeButton(act + "edit", "btn-ghost btn-sm", t("teamEditBot"), function () { openBotEditor(slug); }));
     actions.appendChild(makeButton(act + "remove", "btn-danger btn-sm", t("teamRemove"), function () {
       editTeam(function (c) { dropMember(c, slug); });
+      focusAction("team-add-bot");
     }));
     body.appendChild(actions);
     card.appendChild(body);
@@ -9350,6 +9466,7 @@
     box.appendChild(hint);
     const input = makeText("team-try-text", teamUi.tryText, 20000, t("teamTryPlaceholder"), function (value) {
       teamUi.tryText = value;
+      dropTryResult();
       syncTryButtons();
     }, 3);
     input.id = "team-try-text";
@@ -9400,8 +9517,11 @@
     const text = el("div", "team-pick-text");
     text.appendChild(el("strong", "", byHost ? t("teamShape_" + gate.shape) : botName(pick)));
     // The reason of the pick names the rule or the mention, so the gate's sentence adds nothing.
-    const why = [(gate.source === "rule" || gate.source === "mention") && !byHost ? "" : gateText(gate)];
-    if (!byHost) why.push(teamWhy(route, pick, cfg.host_slug));
+    // When nobody can take it, only the route knows why.
+    const named = gate.source === "rule" || gate.source === "mention";
+    const steppedIn = onlyHost && route.source === "fallback_host" && (named || gate.source === "nobody_matches");
+    const why = [steppedIn || (named && !byHost) ? gatePartsText(gate) : gateText(gate)];
+    if (!byHost || steppedIn) why.push(teamWhy(route, pick, cfg.host_slug));
     text.appendChild(el("p", "team-why", why.filter(Boolean).join(" ")));
     card.appendChild(text);
     out.appendChild(card);
@@ -9461,6 +9581,7 @@
     cfg.rules.forEach(function (rule, at) { list.appendChild(buildRule(cfg, rule, at)); });
     if (cfg.rules.length > 0) box.appendChild(list);
     box.appendChild(makeButton("rule-add", "btn-ghost btn-sm team-inline-btn", t("teamRuleAdd"), function () {
+      let place = 0;
       editTeam(function (c) {
         const name = freshName("teamRuleNew", c.rules);
         const rule = { name: name, enabled: true, when: { keywords: [], skills: [], wants_coding: null, lang: null }, send_to: [""] };
@@ -9468,7 +9589,9 @@
         const last = c.rules.length > 0 && isCatchAll(c.rules[c.rules.length - 1]) ? c.rules.length - 1 : c.rules.length;
         c.rules.splice(last, 0, rule);
         teamUi.open.add("rule:" + name);
+        place = last;
       });
+      focusAction("rule-fold:" + place, true);
     }, cfg.rules.length >= TEAM_MAX.rules));
   }
 
@@ -9514,6 +9637,7 @@
     })));
     if (oldName) summary.setAttribute("data-action", "rule-fold:" + at);
     body.appendChild(el("span", "section-label", t("teamRuleWhen")));
+    body.appendChild(el("span", "form-hint", t("teamRuleWhenHint")));
     const words = function (key, label) {
       const wrap = el("div", "team-field");
       wrap.appendChild(el("span", "compact-label", t(label)));
@@ -9555,6 +9679,7 @@
       if (rule.send_to.length > 1) {
         const drop = makeButton(act + "to-remove:" + n, "btn-ghost btn-xs", "×", function () {
           edit(function (r) { r.send_to.splice(n, 1); });
+          focusAction(act + "to-add", true);
         });
         drop.setAttribute("aria-label", tf("teamRuleToRemove", { n: n + 1 }));
         row.appendChild(drop);
@@ -9568,6 +9693,8 @@
     }, rule.send_to.length >= TEAM_MAX.targets || rule.send_to.indexOf("") >= 0));
     const remove = makeButton(act + "delete", "btn-danger btn-xs", t("teamDelete"), function () {
       editTeam(function (c) { c.rules.splice(at, 1); });
+      // The next rule has this number now, and a second press must not delete it as well.
+      focusAction("rule-add", true);
     });
     remove.setAttribute("aria-label", tf("teamDeleteNamed", { name: rule.name }));
     actions.appendChild(remove);
@@ -9584,11 +9711,13 @@
     box.appendChild(el("p", "form-hint", cfg.pools.length === 0 ? t("teamGroupsEmpty") + " " + t("teamGroupsHint") : t("teamGroupsHint")));
     cfg.pools.forEach(function (pool, at) { box.appendChild(buildGroup(cfg, pool, at)); });
     box.appendChild(makeButton("group-add", "btn-ghost btn-sm team-inline-btn", t("teamGroupAdd"), function () {
+      let place = 0;
       editTeam(function (c) {
         const name = freshName("teamGroupNew", c.pools);
-        c.pools.push({ name: name, workers: [], lb: "auto", max_parallel: 3 });
+        place = c.pools.push({ name: name, workers: [], lb: "auto", max_parallel: 3 }) - 1;
         teamUi.open.add("group:" + name);
       });
+      focusAction("group-fold:" + place, true);
     }, cfg.pools.length >= TEAM_MAX.pools || cfg.workers.length === 0));
   }
 
@@ -9664,6 +9793,7 @@
           if (rule.send_to.length === 0) rule.send_to.push("");
         });
       });
+      focusAction("group-add", true);
     });
     remove.setAttribute("aria-label", tf("teamDeleteNamed", { name: pool.name }));
     body.appendChild(remove);
@@ -9736,6 +9866,8 @@
 
   /* --- Runs --- */
   const OPEN_RUN_STATES = ["planning", "awaiting_approval", "running", "synthesizing"];
+  // Parts still ahead. One that needs an OK shows its whole request in the question itself.
+  const TEAM_OPEN_ITEMS = ["waiting", "queued", "running", "needs_owner"];
   // Which existing status color a run or item state borrows.
   const TEAM_PILL = {
     planning: "running", awaiting_approval: "needs_confirm", synthesizing: "running", partial: "queued",
@@ -9784,21 +9916,37 @@
     more.textContent = teamUi.allRuns ? t("teamRunsLess") : tf("teamRunsMore", { n: runs.length });
   }
 
+  /* The host's own question while it writes the plan or the final answer, if it has one. */
+  function hostQuestion(run) {
+    const id = { planning: run.plan_task_id, synthesizing: run.synthesis_task_id }[run.state];
+    const task = id ? state.tasksById.get(id) : null;
+    return task && task.state === "needs_confirm" ? task : null;
+  }
+
   function runWaits(run) {
-    return run.state === "awaiting_approval" || (isRunOpen(run) && run.items.some(function (item) {
+    return run.state === "awaiting_approval" || Boolean(hostQuestion(run)) || (isRunOpen(run) && run.items.some(function (item) {
       return item.state === "needs_owner" || item.state === "needs_confirm";
     }));
   }
 
+  /* The bots that were on the team when the run started, or are now when the list left that out. */
+  function runRoster(run) {
+    const cfg = run.config || teamConfig();
+    return cfg ? cfg.workers.map(function (w) { return w.slug; }) : [];
+  }
+
   function runSig(run, where) {
-    const tasks = run.items.map(function (item) {
-      const task = item.task_id ? state.tasksById.get(item.task_id) : null;
+    const ids = run.items.map(function (item) { return item.task_id; }).concat(run.plan_task_id, run.synthesis_task_id);
+    const tasks = ids.map(function (id) {
+      const task = id ? state.tasksById.get(id) : null;
       return task ? [task.state, state.pendingConfirm.has(task.id), state.pendingCancel.has(task.id)] : null;
     });
     const busy = Array.from(teamUi.busy).filter(function (key) { return key.indexOf(run.id) === 0; });
-    const faces = [run.host_slug].concat(run.items.map(function (item) { return item.worker_slug; })).map(function (slug) {
+    // The bots on the card, and those offered as "Should have been".
+    const slugs = [run.host_slug].concat(run.items.map(function (item) { return item.worker_slug; }), runRoster(run));
+    const faces = slugs.map(function (slug) {
       const bot = slug ? findBot(slug) : null;
-      return bot ? [bot.name, bot.avatar] : slug;
+      return bot ? [slug, bot.name, bot.avatar] : slug;
     });
     return JSON.stringify([state.lang, where, run, tasks, busy, faces, teamUi.cancelAsk === run.id]);
   }
@@ -9859,12 +10007,19 @@
     runSteps(run).forEach(function (step) {
       const item = el("li", "team-step is-" + step[2]);
       item.appendChild(el("span", "team-step-name", t(step[0])));
-      if (step[1]) item.appendChild(el("span", "team-step-value", step[1]));
+      if (step[1]) {
+        const value = el("span", "team-step-value", step[1]);
+        value.title = step[1];
+        item.appendChild(value);
+      }
       steps.appendChild(item);
     });
     card.appendChild(steps);
     const gate = gateText(run.gate);
     if (gate) card.appendChild(el("p", "team-why", gate));
+
+    const question = hostQuestion(run);
+    if (question) card.appendChild(buildConfirmCard(question, false));
 
     if (run.items.length > 0) {
       const list = el("ol", "team-items");
@@ -9906,7 +10061,11 @@
       }
     }
     if (run.cut) {
-      actions.appendChild(makeButton("run-all:" + run.id, "btn-ghost btn-sm", t("teamShowAll"), function () { loadWholeRun(run.id); }));
+      actions.appendChild(makeButton("run-all:" + run.id, "btn-ghost btn-sm", t("teamShowAll"), async function () {
+        await loadWholeRun(run.id);
+        flushRender();
+        focusAction("run:" + run.id);
+      }));
     }
     if (actions.childNodes.length > 0) card.appendChild(actions);
     return card;
@@ -9921,6 +10080,7 @@
     head.appendChild(el("strong", "", slug ? botName(slug) : t("teamItemNoBot")));
     head.appendChild(makeTeamPill("teamItem", item.state));
     if (item.attempt > 1) head.appendChild(el("span", "meta-pill", tf("teamItemTry", { n: item.attempt })));
+    if (item.acceptance) head.appendChild(el("span", "meta-pill" + (item.acceptance === "does_not_hold" ? " is-fallback" : ""), t("teamChecks_" + item.acceptance)));
     main.appendChild(head);
     main.appendChild(el("div", "team-item-title", item.title));
     const why = teamWhy(item.route, slug, run.host_slug);
@@ -9935,6 +10095,7 @@
       });
       main.appendChild(el("p", "team-why", tf("teamItemAfter", { list: names.join(", ") })));
     }
+    if (TEAM_OPEN_ITEMS.indexOf(item.state) >= 0) appendItemBrief(main, item);
     if (item.result && item.state !== "needs_owner") {
       const fold = makeFold("result:" + item.id, el("summary", "team-fold-head", t("teamItemResult")), "team-fold");
       fold.appendChild(el("div", "msg-body", item.result));
@@ -9951,6 +10112,17 @@
     if (slug && item.route && ["done", "failed", "skipped", "cancelled"].indexOf(item.state) >= 0) main.appendChild(buildCorrection(run, item));
     row.appendChild(main);
     return row;
+  }
+
+  /* What the bot is asked to do, to read before a plan starts. Some parts are only their title. */
+  function appendItemBrief(box, item) {
+    const text = safeStr(item.prompt).trim();
+    const checks = item.done_when || [];
+    if ((!text || text === safeStr(item.title).trim()) && checks.length === 0) return;
+    const fold = makeFold("ask:" + item.id, el("summary", "team-fold-head", t("teamItemBrief")), "team-fold");
+    fold.appendChild(el("div", "msg-body", text));
+    if (checks.length > 0) fold.appendChild(el("p", "team-why", tf("teamItemDoneWhen", { list: checks.join("; ") })));
+    box.appendChild(fold);
   }
 
   function buildOwnerQuestion(run, item) {
@@ -9974,12 +10146,9 @@
 
   /* "Should have been ...": teaches the report, and runs nothing again. */
   function buildCorrection(run, item) {
-    const cfg = teamConfig() || { workers: [] };
-    const roster = run.config ? run.config.workers : cfg.workers;
-    const slugs = roster.map(function (w) { return w.slug; });
     const own = item.worker_slug === run.host_slug ? "host" : item.worker_slug;
     const options = [["", t("teamShouldPick")], ["host", botName(run.host_slug) + " (" + t("teamToHost") + ")"]]
-      .concat(botOptions(slugs))
+      .concat(botOptions(runRoster(run)))
       .filter(function (option) { return option[0] !== own; });
     if (item.owner_worker && !options.some(function (o) { return o[0] === item.owner_worker; })) {
       options.push([item.owner_worker, botName(item.owner_worker)]);
@@ -10097,7 +10266,7 @@
   }
 
   /* --- Bot editor --- */
-  const botEditor = { slug: "", saved: null, draft: null, detail: null, saving: false, asking: false, seq: 0, trigger: null };
+  const botEditor = { slug: "", saved: null, draft: null, detail: null, saving: false, asking: false, pressed: false, seq: 0, trigger: null };
 
   function botEditorDialog() {
     return byId("bot-editor");
@@ -10146,8 +10315,15 @@
   function editBot(key, value, rebuild) {
     botEditor.draft[key] = value;
     botEditor.asking = false;
-    if (rebuild) buildBotEditor();
+    if (rebuild) rebuildBotEditor();
     renderEditorBar();
+  }
+
+  /* Leaving a word field adds the word. The button pressed to leave it must stay until the click. */
+  function rebuildBotEditor() {
+    if (!botEditor.draft) return;
+    if (botEditor.pressed) window.setTimeout(rebuildBotEditor, 50);
+    else buildBotEditor();
   }
 
   function showEditorError(text) {
@@ -10331,6 +10507,11 @@
       e.preventDefault();
       if (botEditor.asking) { botEditor.asking = false; renderEditorBar(); }
       else closeBotEditor(false);
+    });
+    byId("bot-editor-body").addEventListener("pointerdown", function (e) { botEditor.pressed = e.button === 0 && Boolean(e.target.closest("button")); });
+    // The click comes right after the release, so the parts are rebuilt behind it.
+    ["pointerup", "pointercancel"].forEach(function (name) {
+      document.addEventListener(name, function () { window.setTimeout(function () { botEditor.pressed = false; }, 0); }, true);
     });
     byId("bot-editor-form").addEventListener("submit", function (e) { e.preventDefault(); saveBotEditor(); });
     byId("bot-editor-cancel").addEventListener("click", function () {

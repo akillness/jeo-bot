@@ -568,7 +568,7 @@ pub(super) fn seed(home: &BotHome) -> Demo {
                 ),
                 "jeo",
                 RouteReason {
-                    flags: vec!["rerouted".into()],
+                    detail: "no worker matches, so @jeo answers".into(),
                     ..route(
                         "fallback_host",
                         0.0,

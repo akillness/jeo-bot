@@ -1,6 +1,10 @@
 //! Static checks of the Team page: both languages, element ids and plain words.
 
 use super::*;
+use jeo_bot_types::{
+    Acceptance, DelegationState, JevRuntimeMode, RequestShape, TeamApproval, TeamPlanner,
+    TeamRouting,
+};
 
 /// The lines `key: "value",` of one language of the team strings.
 fn team_strings(lang: &str) -> std::collections::BTreeMap<String, String> {
@@ -97,6 +101,118 @@ fn every_team_string_used_by_the_page_is_defined() {
     assert!(ours.len() > 200, "only {} uses found", ours.len());
     for key in ours {
         assert!(en.contains_key(key), "{key} is used but not defined");
+    }
+}
+
+/// `t("teamRun_" + state)`: the names the script puts together from what the server sends.
+#[test]
+fn every_state_the_server_can_send_has_a_text() {
+    let en = team_strings("en");
+    let has = |family: &str, value: &str| {
+        let key = format!("{family}_{value}");
+        assert!(en.contains_key(&key), "{key} is missing");
+    };
+    for v in DelegationState::ALL {
+        has("teamRun", v.as_str());
+    }
+    for v in Acceptance::ALL {
+        has("teamChecks", v.as_str());
+    }
+    for v in TeamApproval::ALL {
+        has("teamApproval", v.as_str());
+    }
+    for v in TeamRouting::ALL {
+        has("teamShare", v.as_str());
+    }
+    for v in TeamPlanner::ALL {
+        has("teamPlanner", v.as_str());
+    }
+    for v in [RequestShape::Direct, RequestShape::Team] {
+        has("teamShape", v.as_str());
+    }
+    for v in [
+        JevRuntimeMode::Shadow,
+        JevRuntimeMode::Advisory,
+        JevRuntimeMode::Enforce,
+    ] {
+        has("teamJevMode", v.as_str());
+        has("teamJevModeHint", v.as_str());
+    }
+    for v in [
+        "waiting",
+        "queued",
+        "running",
+        "needs_confirm",
+        "needs_owner",
+        "done",
+        "failed",
+        "cancelled",
+        "skipped",
+    ] {
+        has("teamItem", v);
+    }
+    for v in [
+        "rerouted",
+        "coding_as_text",
+        "panic",
+        "unknown_suggestion",
+        "nobody",
+    ] {
+        has("teamFlag", v);
+    }
+}
+
+/// `team_http.rs` shows that a part moves on without its run. A page that compares only the
+/// runs would keep a card with "Needs your OK" after the owner answered it elsewhere.
+#[test]
+fn a_run_card_is_compared_part_by_part() {
+    let from = UI_APP_JS.find("  function runStamp(run) {").unwrap();
+    let keep = &UI_APP_JS[from..from
+        + UI_APP_JS[from..]
+            .find("async function loadWholeRun")
+            .unwrap()];
+    assert!(keep.contains("item.updated_at > last"), "{keep}");
+    assert!(keep.contains("[item.state, item.attempt, item.updated_at"));
+    assert!(!keep.contains("known.updated_at > run.updated_at"));
+    assert!(!keep.contains("full.updated_at >= run.updated_at"));
+    // Both lists of runs, the live one and that of the page, go the same way.
+    assert_eq!(UI_APP_JS.matches("runs.forEach(keepListedRun)").count(), 2);
+}
+
+/// A set is `{}` in JSON whatever is in it. The list of starter bots was once compared that way,
+/// so a second tick was not taken over and the wrong bots were added.
+#[test]
+fn parts_of_the_page_are_compared_by_what_is_in_their_sets() {
+    let calls: Vec<&str> = UI_APP_JS
+        .lines()
+        .filter(|line| line.trim_start().starts_with("renderTeamPart(\"team-"))
+        .collect();
+    assert!(calls.len() > 8, "{calls:?}");
+    for call in calls {
+        for set in ["starters", "busy", "open", "runs", "fullRuns"] {
+            for part in call.split(&format!("teamUi.{set}")).skip(1) {
+                assert!(
+                    part.starts_with(".has(") || part.starts_with(" || [0])"),
+                    "a set or map is compared as a whole: {call}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn korean_texts_read_like_korean() {
+    for (key, value) in team_strings("ko") {
+        // Both forms of a particle at once, "undo" for "cancel this run", and "host bot X bot".
+        for odd in [
+            "이(가)",
+            "은(는)",
+            "을(를)",
+            "실행 취소",
+            "대표 봇 {bot} 봇",
+        ] {
+            assert!(!value.contains(odd), "ko.{key} says '{odd}': {value}");
+        }
     }
 }
 
