@@ -1208,8 +1208,12 @@ impl BotHome {
 
         ensure_private_dir(&self.bots_dir())?;
         let dir = self.bot_dir(&normalized.slug);
-        if dir.exists() {
-            return Err(StoreError::BotExists(normalized.slug));
+        // Only one of two requests at the same time can make the folder.
+        if let Err(e) = fs::create_dir(&dir) {
+            return Err(match e.kind() {
+                std::io::ErrorKind::AlreadyExists => StoreError::BotExists(normalized.slug),
+                _ => e.into(),
+            });
         }
         ensure_private_dir(&dir)?;
         ensure_private_dir(&dir.join("memory"))?;
@@ -8669,6 +8673,49 @@ mod tests {
         let home = BotHome::new(dir.join("link/home"));
         let real = fs::canonicalize(dir.join("real")).unwrap();
         assert_eq!(home.forbidden_roots()[0], real.join("home"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_one_of_two_equal_bots_is_created() {
+        let dir = std::env::temp_dir().join(format!("jeo-bot-race-{}", random_hex(6).unwrap()));
+        let ws = dir.join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        for round in 0..20 {
+            let start = std::sync::Barrier::new(4);
+            let made: Vec<String> = std::thread::scope(|scope| {
+                let running: Vec<_> = (0..4)
+                    .map(|n| {
+                        let (home, ws, start) = (&home, &ws, &start);
+                        scope.spawn(move || {
+                            let bot: BotConfig = serde_json::from_value(json!({
+                                "version": 1, "slug": format!("bot-{round}"), "name": format!("Bot {n}"),
+                                "description": "", "access_mode": "readonly", "workspace": ws,
+                                "created_at": now_iso(), "updated_at": now_iso(),
+                            }))
+                            .unwrap();
+                            start.wait();
+                            match home.create_bot(&bot, "") {
+                                Ok(made) => Some(made.name),
+                                Err(StoreError::BotExists(_)) => None,
+                                Err(e) => panic!("{e}"),
+                            }
+                        })
+                    })
+                    .collect();
+                running
+                    .into_iter()
+                    .filter_map(|t| t.join().unwrap())
+                    .collect()
+            });
+            assert_eq!(made.len(), 1, "round {round}: {made:?}");
+            assert_eq!(
+                home.load_bot(&format!("bot-{round}")).unwrap().name,
+                made[0]
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

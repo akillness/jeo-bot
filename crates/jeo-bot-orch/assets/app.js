@@ -78,6 +78,8 @@
       botCreateTitle: "New Bot",
       botNamePlaceholder: "Display name",
       botSlugPlaceholder: "slug (optional)",
+      botSlugErr_taken: "Another bot already uses this slug. Type a different one, or leave this field empty to get a free one.",
+      botSlugErr_invalid: "Use only small letters a-z, digits and single dashes between them, 48 characters at most.",
       botDescPlaceholder: "Description (optional)",
       botAccessLabel: "Access Mode",
       botAccessHint: "Full access mode is CLI-only for safety.",
@@ -638,6 +640,8 @@
       botCreateTitle: "새 봇 만들기",
       botNamePlaceholder: "표시 이름",
       botSlugPlaceholder: "슬러그 (선택)",
+      botSlugErr_taken: "다른 봇이 이미 쓰고 있는 슬러그입니다. 다른 슬러그를 입력하세요. 이 칸을 비워 두면 자동으로 정해집니다.",
+      botSlugErr_invalid: "영문 소문자와 숫자만 쓰고, 그 사이에 하이픈(-)을 하나씩 넣을 수 있습니다. 최대 48자입니다.",
       botDescPlaceholder: "설명 (선택)",
       botAccessLabel: "권한 모드",
       botAccessHint: "보안상 full 권한 모드는 CLI 전용입니다.",
@@ -3468,7 +3472,15 @@
     const res = await apiFetch("/api/ui/bots", { method: "POST", body: payload });
     dom.botCreateSubmit.disabled = false;
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    if (!res.ok) {
+      const why = res.data && res.data.field === "slug" ? "botSlugErr_" + res.data.reason : "";
+      if (!I18N.en[why]) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+      clearMark(dom.botCreateSlug);
+      markField(dom.botCreateForm, dom.botCreateSlug, t(why));
+      dom.botCreateSlug.focus();
+      return;
+    }
+    clearMark(dom.botCreateSlug);
     if (res.data && Array.isArray(res.data.bots)) state.bots = res.data.bots.slice();
     const created = res.data && res.data.bot ? res.data.bot : null;
     dom.botCreateForm.reset();
@@ -9429,6 +9441,11 @@
     field.insertBefore(note, control.nextSibling);
   }
 
+  /* Take the message away before the value is sent again, as if something was typed. */
+  function clearMark(control) {
+    if (control.getAttribute("aria-invalid")) control.dispatchEvent(new Event("input"));
+  }
+
   function makeSwitch(action, label, hint, checked, onChange, disabled) {
     const wrap = el("label", "team-switch" + (disabled ? " is-disabled" : ""));
     const box = el("input");
@@ -11370,7 +11387,7 @@
       const next = open !== undefined ? open : dom.botCreateForm.hidden;
       dom.botCreateForm.hidden = !next;
       dom.botCreateToggle.setAttribute("aria-expanded", next ? "true" : "false");
-      if (next) { syncFormOptions(); dom.botCreateName.focus(); }
+      if (next) { clearMark(dom.botCreateSlug); syncFormOptions(); dom.botCreateName.focus(); }
     };
     dom.botCreateToggle.addEventListener("click", function () { toggleBotForm(); });
     dom.fleetBotAddBtn.addEventListener("click", function () {

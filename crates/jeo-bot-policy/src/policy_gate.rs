@@ -218,6 +218,17 @@ pub fn slugify_bot_name(name: &str) -> String {
     }
 }
 
+/// `base`, or `base-2`, `base-3` and so on, cut so that it stays a valid slug.
+pub fn numbered_bot_slug(base: &str, n: u32) -> String {
+    if n < 2 {
+        return base.to_string();
+    }
+    let end = format!("-{n}");
+    let room = MAX_BOT_SLUG_LEN - end.len();
+    let base = base.get(..room).unwrap_or(base).trim_end_matches('-');
+    format!("{base}{end}")
+}
+
 pub fn validate_bot_name(name: &str) -> Result<(), PolicyGateError> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.chars().count() > MAX_BOT_NAME_LEN {
@@ -404,6 +415,17 @@ mod tests {
         assert!(validate_bot_slug("BadSlug").is_err());
         assert!(validate_bot_slug("../escape").is_err());
         assert_eq!(slugify_bot_name("Release Ops #1!"), "release-ops-1");
+        let korean = slugify_bot_name("내 비서");
+        assert_eq!(numbered_bot_slug(&korean, 1), "bot");
+        assert_eq!(numbered_bot_slug(&korean, 2), "bot-2");
+        for long in ["a".repeat(MAX_BOT_SLUG_LEN), "ab-".repeat(16)] {
+            let long = long.trim_end_matches('-');
+            for n in [2, 10, u32::MAX] {
+                let slug = numbered_bot_slug(long, n);
+                assert!(slug.ends_with(&format!("-{n}")), "{slug}");
+                validate_bot_slug(&slug).unwrap();
+            }
+        }
 
         assert!(assert_no_raw_bot_secrets(&json!({"slug": "sec", "name": "Sec"})).is_ok());
         assert!(assert_no_raw_bot_secrets(&json!({"nested": {"api_key": "nope"}})).is_err());

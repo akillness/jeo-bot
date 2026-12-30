@@ -772,3 +772,62 @@ fn the_team_page_knows_which_bots_have_no_folder_for_code() {
     let both = json!({ "workspace": "missing", "coding_workspace": "missing" });
     look(json!("gone"), both);
 }
+
+#[test]
+fn a_bot_without_a_typed_slug_gets_the_next_free_one() {
+    let server = Server::start("bot-slugs");
+    let create = |body: Value| server.post("/api/ui/bots", &body);
+    for (name, slug) in [
+        ("내 비서", "bot"),
+        ("번역 봇", "bot-2"),
+        ("여행 도우미", "bot-3"),
+    ] {
+        let (status, got) = create(json!({ "name": name }));
+        assert_eq!(status, 201, "{got}");
+        assert_eq!(got["bot"]["slug"], slug);
+        assert_eq!(got["bot"]["name"], name);
+    }
+    // A slug that was typed is the owner's choice, so it is not changed.
+    let (status, got) = create(json!({ "name": "번역 봇", "slug": "bot" }));
+    assert_eq!(status, 409, "{got}");
+    assert_eq!(
+        (&got["field"], &got["reason"]),
+        (&json!("slug"), &json!("taken"))
+    );
+    let (status, got) = create(json!({ "name": "Tom", "slug": "Tom!" }));
+    assert_eq!(status, 400, "{got}");
+    assert_eq!(
+        (&got["field"], &got["reason"]),
+        (&json!("slug"), &json!("invalid"))
+    );
+    for reason in ["taken", "invalid"] {
+        let key = format!("botSlugErr_{reason}: ");
+        assert_eq!(UI_APP_JS.matches(&key).count(), 2, "{key}");
+    }
+    assert_eq!(server.home.load_bot("bot").unwrap().name, "내 비서");
+}
+
+#[test]
+fn bots_that_are_created_at_the_same_time_do_not_overwrite_each_other() {
+    let server = Server::start("bot-race");
+    let names: Vec<String> = (0..8).map(|n| format!("비서 {n}번")).collect();
+    let start = std::sync::Barrier::new(names.len());
+    let slugs: BTreeSet<String> = thread::scope(|scope| {
+        let running: Vec<_> = names
+            .iter()
+            .map(|name| {
+                let (server, start) = (&server, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    let (status, got) = server.post("/api/ui/bots", &json!({ "name": name }));
+                    assert_eq!(status, 201, "{got}");
+                    let slug = got["bot"]["slug"].as_str().unwrap().to_string();
+                    assert_eq!(&server.home.load_bot(&slug).unwrap().name, name);
+                    slug
+                })
+            })
+            .collect();
+        running.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(slugs.len(), names.len(), "{slugs:?}");
+}

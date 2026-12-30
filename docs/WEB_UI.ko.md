@@ -293,7 +293,7 @@ jbs edit helper --clear avatar
 | `GET /api/ui/evolve/overview` | 자가진화 통합 스냅샷 조회(JEV 라우팅 추적, 벌크헤드/서킷 브레이커, RTK 절감, 유휴 P2 평가, 온톨로지 드리프트·Ring-16 스냅샷, `kg.db` vs `256 MiB`, `NeedsConfirm`/격리 스킬, CUA 게이트). `?bot=<slug>` 선택 지원. |
 | `POST /api/ui/evolve/jev/mode` | CSRF 보호 실시간 JEV 모드 전환(`off\|shadow\|advisory\|enforce`). `jev.json`을 갱신하고 SSE `evolve_update`를 발행합니다. |
 | `GET /api/ui/orch` | 오케스트레이터 통합 부트스트랩(`orch`, `backends`, `sessions`, `channels`, `rooms`, `ingress_paths`). |
-| `POST /api/ui/bots` | 봇 생성(`readonly`/`worktree-write`; HTTP `full`은 `403`). |
+| `POST /api/ui/bots` | 봇 생성(`readonly`/`worktree-write`; HTTP `full`은 `403`). `slug`가 없으면 이름으로 만들고, 이미 쓰고 있으면 번호를 붙입니다(`bot`, `bot-2`). 직접 보낸 `slug`를 이미 쓰고 있으면 `409`를 반환합니다. 슬러그 문제일 때는 응답에 `field`와 `reason`이 있습니다. |
 | `POST /api/ui/bots/<slug>/pause` · `/remove` | 봇 일시정지/재개 또는 제거(채널·세션 참조 시 `409`). |
 | `GET\|POST /api/ui/sessions` | 영속 `bot_sessions`(`direct\|room\|discord\|slack`) 목록 조회 및 생성. |
 | `POST /api/ui/sessions/<id>/update` · `/delete` · `/dispatch` | 세션 수정, 삭제, 프롬프트 디스패치(`direct` 작업, 비동기 `room` 전송, Discord/Slack `send`/`ask_and_send`/`poll_once`). 일시 중지하거나 보관한 세션은 `409`를 반환합니다. 연결한 기기나 공개 주소에서 보낸 Discord/Slack 동작은 `403`을 반환합니다. |

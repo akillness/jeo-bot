@@ -226,6 +226,8 @@ class FakeNode {
   contains(node) { return this === node || this.children.some((c) => c.contains(node)); }
   focus() { FakeNode.focused = this; }
   click() { if (!this.disabled) return this.listeners.click(); }
+  dispatchEvent(event) { this.listeners[event.type]?.(event); }
+  remove() { this.parentNode?.removeChild(this); }
   all(test) { return [this, ...this.children].flatMap((n, i) => (i === 0 ? (test(n) ? [n] : []) : n.all(test))); }
   action(name) { return this.all((n) => n.attributes["data-action"] === name)[0]; }
 }
@@ -234,10 +236,11 @@ class FakeNode {
 function pageParts(names, world, lang = "en") {
   const source = asset("app.js");
   const texts = {};
-  for (const name of ["I18N", "TEAM_I18N"]) {
+  const dicts = {};
+  for (const name of ["I18N", "TEAM_I18N", "HOSTING_I18N"]) {
     const from = source.indexOf(`  const ${name} = {`);
-    const dict = vm.runInNewContext(`${source.slice(from, source.indexOf("\n  };", from) + 5)}\n${name}`);
-    Object.assign(texts, dict[lang]);
+    dicts[name] = vm.runInNewContext(`${source.slice(from, source.indexOf("\n  };", from) + 5)}\n${name}`);
+    Object.assign(texts, dicts[name][lang]);
   }
   const code = names.map((name) => {
     const from = source.search(new RegExp(`^  (async )?function ${name}\\(`, "m"));
@@ -248,6 +251,7 @@ function pageParts(names, world, lang = "en") {
   for (const [, name] of source.matchAll(/^  (?:async )?function (\w+)\(/gm)) stubs[name] = () => new FakeNode("div");
   const context = vm.createContext({
     ...stubs,
+    ...dicts,
     document: { createElement: (tag) => new FakeNode(tag), activeElement: null },
     t: (key) => { assert.ok(texts[key], `no text ${key}`); return texts[key]; },
     ...world
@@ -593,4 +597,42 @@ test("the first steps show what is left, lead there and can be hidden", () => {
   state.isOwner = false;
   page.renderStartSteps();
   assert.equal(box.hidden, true, "a paired device cannot do these steps");
+});
+
+const HANGUL = /[\uac00-\ud7a3]/;
+
+test("a slug that cannot be used is explained at its field", async () => {
+  const input = (name, value = "") => Object.assign(new FakeNode("input"), { name, value });
+  const dom = {
+    botCreateForm: new FakeNode("form"), botCreateName: input("", "번역 봇"), botCreateSlug: input("bot-slug", "tok"),
+    botCreateDesc: input(""), botCreateProvider: input(""), botCreateModel: input(""), botCreateThinking: input(""),
+    botCreateAccess: input(""), botCreateSubmit: new FakeNode("button"), botCreateToggle: new FakeNode("button")
+  };
+  dom.botCreateForm.appendChild(dom.botCreateSlug);
+  dom.botCreateForm.reset = () => {};
+  let answer = {};
+  const toasts = [];
+  const { page, texts } = pageParts([...BASICS, "createBot", "markField", "clearMark"], {
+    dom, state: {}, Event: class { constructor(type) { this.type = type; } },
+    apiFetch: async () => answer, extractErrMsg: (data) => data.error, showToast: (text) => toasts.push(text)
+  }, "ko");
+  const submit = () => page.createBot({ preventDefault() {} });
+  const notes = () => dom.botCreateForm.all((n) => n.className === "msg-error").map((n) => n.textContent);
+  for (const reason of ["taken", "invalid", "taken"]) {
+    answer = { ok: false, status: 409, data: { error: "bot already exists: tok", field: "slug", reason } };
+    await submit();
+    assert.deepEqual(notes(), [texts[`botSlugErr_${reason}`]], "one message, and the last one");
+    assert.equal(dom.botCreateSlug.getAttribute("aria-invalid"), "true");
+    assert.equal(FakeNode.focused, dom.botCreateSlug);
+  }
+  assert.deepEqual(toasts, []);
+
+  answer = { ok: false, status: 400, data: { error: "no such agent" } };
+  await submit();
+  assert.deepEqual(toasts.splice(0), ["no such agent"], "any other error is told as before");
+
+  answer = { ok: true, status: 200, data: { bots: [], bot: null } };
+  await submit();
+  assert.deepEqual(notes(), []);
+  assert.equal(dom.botCreateSlug.getAttribute("aria-invalid"), null);
 });
