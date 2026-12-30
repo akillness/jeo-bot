@@ -163,6 +163,27 @@ fn a_repeated_channel_event_asks_only_the_bot_that_failed() {
 }
 
 #[test]
+fn a_dry_run_reply_is_never_delivered_as_the_live_answer() {
+    let (f, room) = room_of_two(CODEX_ANSWER);
+    let post = |dry_run: bool| {
+        let opts = AskOptions {
+            dry_run,
+            ..AskOptions::default()
+        };
+        f.orch
+            .room_post_event(&room, "u", "@ops hi", &opts, Some("ev-1"))
+            .unwrap()
+    };
+    // `channel listen --dry-run` keeps the cursor, so the live listener gets the event again.
+    let preview = post(true);
+    assert!(preview.bot_messages[0].text.contains("dry-run"));
+    let live = post(false);
+    assert_eq!(live.bot_messages.len(), 1);
+    assert_eq!(live.bot_messages[0].text, "from codex");
+    assert_eq!(f.calls(), 1);
+}
+
+#[test]
 fn a_failed_background_post_is_visible_in_the_audit_log() {
     let (f, room) = room_of_two("");
     let err = f

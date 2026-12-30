@@ -235,6 +235,36 @@ fn cancel_stops_the_agent_process_and_then_frees_the_worker() {
 }
 
 #[test]
+fn a_task_stopped_by_the_token_of_its_submitter_is_cancelled() {
+    let f = Fixture::new(
+        CliAgentKind::Codex,
+        AgentRole::Chat,
+        AccessMode::Readonly,
+        "exec sleep 60",
+    );
+    let exec = f.executor();
+    let group = CancelToken::new();
+    let submit = |cancel: CancelToken| {
+        let ask = AskOptions {
+            cancel,
+            ..AskOptions::default()
+        };
+        let opts = SubmitTaskOptions {
+            ask,
+            ..SubmitTaskOptions::default()
+        };
+        exec.submit_task("ops", "think for long", opts).unwrap().id
+    };
+    let ids = [submit(group.child()), submit(group.child())];
+    f.wait("both agents to start", |f| f.calls() == 2);
+    group.cancel();
+    for id in ids {
+        f.wait_state(id, TaskState::Cancelled);
+    }
+    exec.shutdown_and_join();
+}
+
+#[test]
 fn ask_timeout_bounds_chat_and_coding() {
     for role in [AgentRole::Chat, AgentRole::Coding] {
         let f = Fixture::new(CliAgentKind::Codex, role, AccessMode::Full, "exec sleep 60");

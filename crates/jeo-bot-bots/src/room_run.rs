@@ -104,7 +104,7 @@ impl Drop for RoomRunGuard<'_> {
                 self.root_human_seq,
                 "room_post_aborted",
             );
-            let _ = self.db.release_lease(&self.lease_key);
+            self.db.end_run_lease(&self.lease_key);
         }
     }
 }

@@ -21,6 +21,11 @@ struct FakeCli {
 impl FakeCli {
     /// A CLI that starts a child which ignores SIGTERM, writes both PIDs, and then hangs.
     fn hanging(name: &str) -> Self {
+        Self::with_child(name, "(trap '' TERM; exec sleep 47) &")
+    }
+
+    /// A CLI that runs `start_child`, writes both PIDs, and then hangs.
+    fn with_child(name: &str, start_child: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "jeo-bot-run-control-{name}-{}",
             jeo_bot_store::random_hex(6).unwrap()
@@ -31,7 +36,7 @@ impl FakeCli {
         fs::write(
             &bin,
             format!(
-                "#!/bin/sh\n(trap '' TERM; exec sleep 47) &\necho \"$$ $!\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nwait\n",
+                "#!/bin/sh\n{start_child}\necho \"$$ $!\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nwait\n",
                 pids.display()
             ),
         )
@@ -212,4 +217,18 @@ fn a_run_cancelled_before_it_starts_spawns_nothing() {
     assert!(matches!(err, AiError::Cancelled { .. }), "{err}");
     thread::sleep(Duration::from_millis(100));
     assert!(!cli.dir.join("pids").exists());
+}
+
+#[test]
+fn cancel_also_stops_a_tool_process_that_left_the_process_group() {
+    // Agents start shell commands in a group or session of their own.
+    let cli = FakeCli::with_child("own-group", "set -m; sleep 47 & set +m");
+    let token = CancelToken::new();
+    let req = coding_request(&cli.dir, RunControl::new(token.clone(), None));
+    let mgr = cli.manager(CliAgentKind::Pi);
+    let (_, err) = cancel_when_running(&cli, &token, move || {
+        mgr.execute_coding(CliAgentKind::Pi, &req)
+    });
+    assert!(matches!(err, Some(AiError::Cancelled { .. })), "{err:?}");
+    cli.assert_no_process_left();
 }

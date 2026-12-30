@@ -4,6 +4,8 @@ pub mod cli_agents;
 mod control;
 mod history;
 pub mod orca_bridge;
+#[cfg(unix)]
+mod process_tree;
 pub mod router;
 mod toolless;
 pub use cli_agents::*;
@@ -2948,9 +2950,13 @@ impl ChildGuard {
                     // Keep the direct child unreaped during the grace period so its
                     // PID/PGID cannot be reused, and ALWAYS send group SIGKILL so
                     // `trap '' TERM` grandchildren cannot survive a timeout (L-b).
+                    // Shell commands of the agent may run in a group of their own.
+                    let tree = process_tree::ProcessTree::of(pid);
                     let _ = signal_process_group(pid, "TERM");
                     thread::sleep(Duration::from_millis(150));
+                    let left = tree.still_running();
                     let _ = signal_process_group(pid, "KILL");
+                    process_tree::kill_all(resolve_kill_bin(), &left);
                 }
             }
             let _ = child.kill();

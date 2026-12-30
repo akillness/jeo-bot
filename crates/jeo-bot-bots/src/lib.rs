@@ -1800,6 +1800,12 @@ impl BotOrchestrator {
                     .to_string(),
             ));
         }
+        // The live run of an event must not pick up what a preview left in the room.
+        let event_key = event_key.map(|key| match opts.dry_run {
+            true => format!("dry_run:{key}"),
+            false => key.to_string(),
+        });
+        let event_key = event_key.as_deref();
         let earlier = match event_key {
             Some(key) => db.room_message_for_event(room_id, key)?,
             None => None,

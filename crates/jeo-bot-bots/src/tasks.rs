@@ -2,7 +2,7 @@
 //! (`tasks` / `task_events`) and the `task_fsm` Rattle mirror.
 
 use crate::{AskOptions, BotOrchestrator, BotsError, CancelToken, ChatMessage};
-use jeo_bot_ai::ChatResponse;
+use jeo_bot_ai::{AiError, ChatResponse};
 use jeo_bot_policy::{
     can_dispatch_in_session, clamp_task_title, evaluate_coding_agent_policy, is_terminal_state,
     redact_secrets, MAX_CONCURRENT_TASKS,
@@ -463,7 +463,7 @@ struct TaskLeaseGuard<'a> {
 
 impl Drop for TaskLeaseGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.db.release_lease(&self.key);
+        self.db.end_run_lease(&self.key);
     }
 }
 
@@ -1739,6 +1739,12 @@ fn run_claimed_task(
                         emit_shared(shared, TaskActivityEvent::Failed(failed));
                     }
                 }
+            }
+        }
+        // The submitter used its own token instead of `cancel_task`.
+        Err(BotsError::Ai(AiError::Cancelled { .. })) => {
+            if let Ok(cancelled) = db.cancel_task(task_id, Some("cancelled by the submitter")) {
+                emit_shared(shared, TaskActivityEvent::Cancelled(cancelled));
             }
         }
         Err(err) => {

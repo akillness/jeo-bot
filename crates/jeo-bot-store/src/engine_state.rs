@@ -2,7 +2,7 @@
 //! a room message, which room message belongs to a channel event, and which Slack threads
 //! are followed. Uses `bot_leases` and `state_meta` only, so it needs no schema change.
 
-use crate::{is_pid_alive, now_iso, now_ms, table_exists, StateDb, StoreError};
+use crate::{is_pid_alive, in_proc_leases, now_iso, now_ms, table_exists, StateDb, StoreError};
 use jeo_bot_types::{RoomHandoff, RoomMessage};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;
@@ -141,6 +141,18 @@ impl StateDb {
                 expires_at > now_ms() && u32::try_from(owner_pid).is_ok_and(is_pid_alive)
             }
         }))
+    }
+
+    /// `release_lease` for a task or room run that has ended. When the database cannot be
+    /// written, the row stays, but this process stops counting as the one that works on it:
+    /// recovery trusts that sign and would otherwise leave the run open until a restart.
+    pub fn end_run_lease(&self, lease_key: &str) {
+        if self.release_lease(lease_key).is_err() {
+            in_proc_leases()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&(self.instance_key.clone(), lease_key.to_string()));
+        }
     }
 
     /// Dead-mail handoffs of other messages in this room that nobody works on any more.
@@ -600,6 +612,33 @@ mod tests {
         let task = db.get_task(id).unwrap().unwrap();
         assert_eq!(task.stage, "recovered");
         db.release_lease(&format!("task-run:{id}")).unwrap();
+    }
+
+    #[test]
+    fn a_run_that_could_not_write_its_end_is_recovered() {
+        let db = StateDb::open_in_memory().unwrap();
+        let me = std::process::id();
+        let id = task(&db, None);
+        db.claim_next_queued_task_with_lease(me, 60_000, false)
+            .unwrap()
+            .unwrap();
+        let room = room(&db);
+        let root = post(&db, &room);
+        let room_key = room_run_lease_key(&room, root);
+        assert!(db.try_acquire_lease(&room_key, 60_000).unwrap());
+        assert!(db.recover_stale_running_tasks(me, 120).unwrap().is_empty());
+        assert!(db.recover_orphan_handoffs().unwrap().is_empty());
+
+        // The disk is full or locked while the worker wants to finish.
+        db.conn.execute_batch("PRAGMA query_only = ON").unwrap();
+        assert!(db.fail_task(id, "x", None).is_err());
+        db.end_run_lease(&format!("task-run:{id}"));
+        db.end_run_lease(&room_key);
+        db.conn.execute_batch("PRAGMA query_only = OFF").unwrap();
+
+        let recovered = db.recover_stale_running_tasks(me, 120).unwrap();
+        assert_eq!(recovered.iter().map(|t| t.id).collect::<Vec<_>>(), [id]);
+        assert_eq!(db.recover_orphan_handoffs().unwrap(), [(room, 2)]);
     }
 
     #[test]
