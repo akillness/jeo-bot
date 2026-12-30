@@ -734,6 +734,17 @@ fn a_missing_project_folder_is_named_and_nothing_is_in_doubt() {
 }
 
 #[test]
+fn korean_reasons_name_the_menu_as_the_korean_page_does() {
+    let t = Team::new();
+    let run = t.run(&t.start("보고서를 써줘"));
+    for reason in [reason::NO_AI, reason::NOT_ROUTED] {
+        let text = reason.text(&run);
+        assert!(text.contains("'프로바이더 · JEV'"), "{text}");
+        assert!(!text.contains("Providers"), "{text}");
+    }
+}
+
+#[test]
 fn a_chat_says_that_the_settings_of_the_team_are_broken() {
     let t = Team::new();
     let ask = |bot: &str, model: Option<&str>| {
