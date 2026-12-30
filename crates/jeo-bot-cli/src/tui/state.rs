@@ -953,6 +953,8 @@ impl TuiApp {
             if let Some(idx) = self.tasks.iter().position(|t| t.id == id) {
                 self.selected_task_idx = idx;
             } else {
+                // Another task takes its place, maybe one with a card.
+                self.card_came_at = Some(Instant::now());
                 self.clamp_selected_task();
                 self.confirm_cursor = 0;
                 self.body_scroll = 0;

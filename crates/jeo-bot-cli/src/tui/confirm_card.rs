@@ -292,6 +292,14 @@ mod tests {
             .card_came_at
             .and_then(|at| at.checked_sub(super::super::state::CARD_REST));
         assert_eq!(app.handle_key(key(KeyCode::Enter)).len(), 1);
+
+        // The same when the card goes, because its bot was removed, and another one follows.
+        let mut other = app.tasks[0].clone();
+        other.id = 8;
+        app.replace_tasks(vec![other]);
+        let _ = render_to_string(&app, 100, 30);
+        assert_eq!(app.selected_task().unwrap().id, 8);
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
     }
 
     fn long_brief() -> String {

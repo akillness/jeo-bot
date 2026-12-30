@@ -2144,9 +2144,13 @@ fn run_tui_session(
             task_id,
             choice_index,
         } => {
-            let updated = exec
-                .confirm_task(task_id, choice_index)
-                .map_err(|e| e.to_string())?;
+            let updated = exec.confirm_task(task_id, choice_index).map_err(|e| {
+                // Its bot was removed, or another window was faster: the card is out of date.
+                if let Ok(list) = exec.list_tasks(None, None, 50) {
+                    app.replace_tasks(list);
+                }
+                e.to_string()
+            })?;
             app.notice = Some(app.answered_notice(&updated));
             Ok(())
         }
