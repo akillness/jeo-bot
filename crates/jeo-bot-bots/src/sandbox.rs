@@ -166,29 +166,15 @@ pub fn run_sandboxed_command(
 }
 
 impl BotOrchestrator {
-    /// M6: Resolves Space-level `sandbox_mode` when an explicit space or matching bot default_bot exists.
+    /// M-6: Fail-closed Space sandbox resolver (propagates DB errors, refuses unknown explicit spaces,
+    /// and preserves `Enforce` even on archived spaces).
     pub fn resolve_space_sandbox_mode(
         &self,
         bot_slug: Option<&str>,
         space_slug: Option<&str>,
-    ) -> Option<SandboxMode> {
-        let db = self.home.open_db().ok()?;
-        if let Some(sp) = space_slug.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Ok(Some(rec)) = db.get_space(sp) {
-                return Some(rec.sandbox_mode);
-            }
-        }
-        if let Some(bot) = bot_slug.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Ok(spaces) = db.list_spaces(false) {
-                if let Some(rec) = spaces
-                    .into_iter()
-                    .find(|s| s.default_bot.as_deref() == Some(bot))
-                {
-                    return Some(rec.sandbox_mode);
-                }
-            }
-        }
-        None
+    ) -> Result<Option<SandboxMode>, BotsError> {
+        jeo_bot_store::resolve_sandbox_mode_for_home(&self.home.root, bot_slug, space_slug)
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))
     }
 
     /// M10: Reports ACTUAL runtime sandbox posture separately from optional preview overrides.

@@ -12,7 +12,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use jeo_bot_jev::{jev_moderate_safety, JevRouter, LocalBgeM3Http, OfflineFallbackClient};
 use jeo_bot_policy::{
     canonical_resource_digest, is_calibration_valid_bps, is_side_effectful_operation,
-    screen_layer1, source_provenance_tier,
+    redact_secrets, screen_layer1, source_provenance_tier,
 };
 use jeo_bot_store::{now_iso, random_hex, NewActivityEvent};
 use jeo_bot_types::{
@@ -111,6 +111,9 @@ impl BotOrchestrator {
                     .collect::<Vec<_>>()
                     .join(",")
             };
+            let bot_norm = bot_slug
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
             if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
                 db.upsert_turn_taint(&TurnTaintRecord {
                     session_id: sid.to_string(),
@@ -122,25 +125,53 @@ impl BotOrchestrator {
                     updated_at: now_iso(),
                 })?;
             }
+            // H-3: Whenever untrusted content is screened for a bot (incl. browser snapshots),
+            // taint `bot:<canonical_slug>` too so subsequent worker spawns are gated!
+            if let Some(ref b) = bot_norm {
+                let bot_key = format!("bot:{b}");
+                if session_id.map(str::trim) != Some(bot_key.as_str()) {
+                    db.upsert_turn_taint(&TurnTaintRecord {
+                        session_id: bot_key,
+                        provenance_tier: source_provenance_tier(source).as_str().to_string(),
+                        source: source.as_str().to_string(),
+                        tainted: true,
+                        risk_bps: result.risk_bps,
+                        reason: reason.clone(),
+                        updated_at: now_iso(),
+                    })?;
+                }
+            }
         }
 
-        // M18: Consume matching approved `safety_screen` grant on retry; otherwise create pending approval.
+        // M18 + L-8 + M-9: Consume matching approved `safety_screen` grant on retry;
+        // otherwise reuse an existing unexpired pending approval instead of duplicating rows.
         if result.verdict == SafetyVerdict::RequireApproval {
             let action = format!("ingest:{}", source.as_str());
             let resource_digest = canonical_resource_digest(text);
+            let bot_norm_s = bot_slug
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let space_norm_s = space_slug
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let sess_norm_s = session_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| bot_norm_s.as_ref().map(|b| format!("bot:{b}")));
             if let Some(grant) = db.consume_matching_sentinel_approval(
                 "safety_screen",
                 &action,
                 &resource_digest,
-                session_id,
-                space_slug,
-                bot_slug,
+                sess_norm_s.as_deref(),
+                space_norm_s.as_deref(),
+                bot_norm_s.as_deref(),
             )? {
                 result.verdict = SafetyVerdict::QuarantineFence;
                 result.approval_id = Some(grant.id.clone());
                 let _ = db.append_activity_log(&NewActivityEvent {
-                    space_slug: space_slug.map(str::to_string),
-                    bot_slug: bot_slug.map(str::to_string),
+                    space_slug: space_norm_s.clone(),
+                    bot_slug: bot_norm_s.clone(),
                     actor: "sentinel".to_string(),
                     category: "approval".to_string(),
                     action: "grant_applied".to_string(),
@@ -153,18 +184,28 @@ impl BotOrchestrator {
                     ),
                     receipt_hash: Some(result.receipt_sha256.clone()),
                 });
+            } else if let Some(existing) = db.find_existing_pending_sentinel_approval(
+                "safety_screen",
+                &action,
+                &resource_digest,
+                sess_norm_s.as_deref(),
+                space_norm_s.as_deref(),
+                bot_norm_s.as_deref(),
+            )? {
+                result.approval_id = Some(existing.id);
             } else {
                 let id = format!("apr_{}", random_hex(8)?);
                 let ts = now_iso();
+                let safe_res = redact_secrets(sess_norm_s.as_deref().unwrap_or("global")).text;
                 let rec = SentinelApprovalRecord {
                     id: id.clone(),
                     category: "safety_screen".to_string(),
                     action,
-                    resource: session_id.unwrap_or("global").to_string(),
+                    resource: safe_res,
                     resource_digest,
-                    space_slug: space_slug.map(str::to_string),
-                    bot_slug: bot_slug.map(str::to_string),
-                    session_id: session_id.map(str::to_string),
+                    space_slug: space_norm_s,
+                    bot_slug: bot_norm_s,
+                    session_id: sess_norm_s,
                     provenance_tier: result.provenance_tier.clone(),
                     tainted: result.tainted,
                     risk_bps: result.risk_bps,
@@ -238,7 +279,7 @@ impl BotOrchestrator {
         }))
     }
 
-    /// Resolves whether a session or its owning `bot:<slug>` session is tainted.
+    /// Resolves whether a session or its owning `bot:<canonical_slug>` session is tainted.
     pub fn find_effective_taint(
         &self,
         session_id: Option<&str>,
@@ -252,7 +293,10 @@ impl BotOrchestrator {
                 }
             }
         }
-        if let Some(bot) = bot_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(bot) = bot_slug
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
             if let Some(t) = db.get_turn_taint(&format!("bot:{bot}"))? {
                 if t.tainted {
                     return Ok(Some(t));
@@ -262,7 +306,67 @@ impl BotOrchestrator {
         Ok(None)
     }
 
-    /// Checks whether a matching Sentinel grant exists WITHOUT consuming it (`M15`).
+    /// M-1: Owner-explicitly clears taint flags for `--bot <slug>` and/or `--session <id>`.
+    pub fn safety_clear_taint(
+        &self,
+        bot_slug: Option<&str>,
+        session_id: Option<&str>,
+        actor: &str,
+        note: Option<&str>,
+    ) -> Result<Value, BotsError> {
+        let mut keys = Vec::new();
+        let mut clean_bot: Option<String> = None;
+        if let Some(b) = bot_slug.map(str::trim).filter(|s| !s.is_empty()) {
+            jeo_bot_policy::validate_bot_slug(b)
+                .map_err(|e| BotsError::InvalidArg(format!("invalid bot slug: {e}")))?;
+            clean_bot = Some(b.to_string());
+            keys.push(format!("bot:{b}"));
+        }
+        if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let s = sid.to_string();
+            if !keys.contains(&s) {
+                keys.push(s);
+            }
+        }
+        if keys.is_empty() {
+            return Err(BotsError::InvalidArg(
+                "provide at least one of bot_slug or session_id to clear taint".into(),
+            ));
+        }
+        let db = self.home.open_db()?;
+        let cleared = db.clear_turn_taint(&keys)?;
+        let note_clean = note.map(|n| redact_secrets(n).text).unwrap_or_default();
+        let _ = db.append_activity_log(&NewActivityEvent {
+            space_slug: None,
+            bot_slug: clean_bot,
+            actor: actor.to_string(),
+            category: "safety".to_string(),
+            action: "clear_taint".to_string(),
+            provenance_tier: "user_direct".to_string(),
+            safety_verdict: "allow".to_string(),
+            summary: format!(
+                "cleared taint for [{}] (rows={cleared}){}",
+                keys.join(","),
+                if note_clean.is_empty() {
+                    String::new()
+                } else {
+                    format!(" note={note_clean}")
+                }
+            ),
+            receipt_hash: None,
+        });
+        Ok(json!({
+            "ok": true,
+            "cleared_keys": keys,
+            "cleared_count": cleared,
+        }))
+    }
+
+    /// Checks whether a matching Sentinel grant exists WITHOUT consuming it (`M15`/`M-8`).
+    /// - Normalizes `eff_session` (`session_id` or `bot:<slug>`) and `eff_space` (explicit or
+    ///   bot's space `default_bot`) consistently so `Session` and `Space` grants match (`M-1`).
+    /// - Reuses existing unexpired pending approvals (`L-8`).
+    /// - Redacts secrets from stored `resource` and `summary` AFTER computing `resource_digest` (`M-9`).
     #[allow(clippy::too_many_arguments)]
     pub fn peek_or_request_tainted_approval(
         &self,
@@ -275,7 +379,10 @@ impl BotOrchestrator {
         force_tainted: bool,
         consume: bool,
     ) -> Result<TaintedGateOutcome, BotsError> {
-        let taint = self.find_effective_taint(session_id, bot_slug)?;
+        let bot_norm = bot_slug
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let taint = self.find_effective_taint(session_id, bot_norm.as_deref())?;
         let is_tainted = force_tainted || taint.as_ref().is_some_and(|t| t.tainted);
         if !is_tainted || (!force_tainted && !is_side_effectful_operation(action)) {
             return Ok(TaintedGateOutcome::Allow {
@@ -290,40 +397,92 @@ impl BotOrchestrator {
         }
 
         let db = self.home.open_db()?;
+        // M-1: Canonicalize session_id & space_slug consistently across match & insert.
+        let eff_session: Option<String> = session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| bot_norm.as_ref().map(|b| format!("bot:{b}")));
+        let eff_space: Option<String> = match space_slug
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            Some(sp) => Some(sp),
+            None => bot_norm.as_deref().and_then(|b| {
+                db.list_spaces(false).ok().and_then(|list| {
+                    list.into_iter()
+                        .find(|s| {
+                            s.default_bot
+                                .as_deref()
+                                .is_some_and(|dbot| dbot.eq_ignore_ascii_case(b))
+                        })
+                        .map(|s| s.slug)
+                })
+            }),
+        };
+
         let resource_digest = canonical_resource_digest(resource);
-        if consume {
-            if let Some(grant) = db.consume_matching_sentinel_approval(
+        let matched_grant = if consume {
+            db.consume_matching_sentinel_approval(
                 category,
                 action,
                 &resource_digest,
-                session_id,
-                space_slug,
-                bot_slug,
-            )? {
-                let _ = db.append_activity_log(&NewActivityEvent {
-                    space_slug: space_slug.map(str::to_string),
-                    bot_slug: bot_slug.map(str::to_string),
-                    actor: "sentinel".to_string(),
-                    category: "approval".to_string(),
-                    action: "grant_applied".to_string(),
-                    provenance_tier: taint
-                        .as_ref()
-                        .map(|t| t.provenance_tier.clone())
-                        .unwrap_or_else(|| "untrusted".to_string()),
-                    safety_verdict: "allow".to_string(),
-                    summary: format!(
-                        "applied approval {} (scope={}) for {category}:{action}",
-                        grant.id,
-                        grant.scope.as_str()
-                    ),
-                    receipt_hash: grant.receipt_hash.clone(),
-                });
-                return Ok(TaintedGateOutcome::Allow {
-                    tainted: true,
-                    approval_id: Some(grant.id),
-                    reason: format!("approved_by_sentinel:{}", grant.scope.as_str()),
-                });
-            }
+                eff_session.as_deref(),
+                eff_space.as_deref(),
+                bot_norm.as_deref(),
+            )?
+        } else {
+            // M-8: Non-consuming peek so approved `upload`/`auth_click` proceed to `unsupported_action`!
+            db.peek_matching_sentinel_approval(
+                category,
+                action,
+                &resource_digest,
+                eff_session.as_deref(),
+                eff_space.as_deref(),
+                bot_norm.as_deref(),
+            )?
+        };
+        if let Some(grant) = matched_grant {
+            let _ = db.append_activity_log(&NewActivityEvent {
+                space_slug: eff_space.clone(),
+                bot_slug: bot_norm.clone(),
+                actor: "sentinel".to_string(),
+                category: "approval".to_string(),
+                action: "grant_applied".to_string(),
+                provenance_tier: taint
+                    .as_ref()
+                    .map(|t| t.provenance_tier.clone())
+                    .unwrap_or_else(|| "untrusted".to_string()),
+                safety_verdict: "allow".to_string(),
+                summary: format!(
+                    "applied approval {} (scope={}) for {category}:{action}",
+                    grant.id,
+                    grant.scope.as_str()
+                ),
+                receipt_hash: grant.receipt_hash.clone(),
+            });
+            return Ok(TaintedGateOutcome::Allow {
+                tainted: true,
+                approval_id: Some(grant.id),
+                reason: format!("approved_by_sentinel:{}", grant.scope.as_str()),
+            });
+        }
+
+        // L-8: Reuse existing unexpired pending approval instead of duplicating rows.
+        if let Some(existing) = db.find_existing_pending_sentinel_approval(
+            category,
+            action,
+            &resource_digest,
+            eff_session.as_deref(),
+            eff_space.as_deref(),
+            bot_norm.as_deref(),
+        )? {
+            return Ok(TaintedGateOutcome::ApprovalRequired {
+                approval_id: existing.id,
+                category: category.to_string(),
+                action: action.to_string(),
+                reason: "tainted_side_effect_requires_sentinel_approval".to_string(),
+            });
         }
 
         let id = format!("apr_{}", random_hex(8)?);
@@ -333,20 +492,22 @@ impl BotOrchestrator {
             .map(|t| t.provenance_tier.clone())
             .unwrap_or_else(|| "untrusted".to_string());
         let risk_bps = taint.as_ref().map(|t| t.risk_bps.max(5500)).unwrap_or(6500);
+        // M-9: Redact secrets from stored resource & summary (digest was computed from raw resource above).
+        let safe_resource = redact_secrets(resource).text;
         let rec = SentinelApprovalRecord {
             id: id.clone(),
             category: category.to_string(),
             action: action.to_string(),
-            resource: resource.to_string(),
+            resource: safe_resource.clone(),
             resource_digest,
-            space_slug: space_slug.map(str::to_string),
-            bot_slug: bot_slug.map(str::to_string),
-            session_id: session_id.map(str::to_string),
+            space_slug: eff_space.clone(),
+            bot_slug: bot_norm.clone(),
+            session_id: eff_session,
             provenance_tier: prov.clone(),
             tainted: true,
             risk_bps,
             summary: format!(
-                "tainted session requested side-effectful {category}:{action} on '{resource}'"
+                "tainted session requested side-effectful {category}:{action} on '{safe_resource}'"
             ),
             scope: ApprovalScope::Once,
             status: ApprovalDecisionStatus::Pending,
@@ -360,8 +521,8 @@ impl BotOrchestrator {
         };
         db.insert_sentinel_approval(&rec)?;
         let _ = db.append_activity_log(&NewActivityEvent {
-            space_slug: space_slug.map(str::to_string),
-            bot_slug: bot_slug.map(str::to_string),
+            space_slug: eff_space,
+            bot_slug: bot_norm,
             actor: "sentinel".to_string(),
             category: "approval".to_string(),
             action: "requested".to_string(),
@@ -468,6 +629,15 @@ impl BotOrchestrator {
                 "actor": actor,
             }),
         );
+        drop(db);
+        // L-8: When a held `202` webhook approval is decided, deliver or cancel the paused call.
+        if updated.category == "safety_screen" && updated.action == "ingest:webhook" {
+            if approve {
+                let _ = self.webhook_deliver_approved_call(&updated.id);
+            } else {
+                let _ = self.webhook_cancel_denied_call(&updated.id);
+            }
+        }
         Ok(updated)
     }
 
@@ -929,6 +1099,149 @@ mod tests {
         assert_eq!(s2.approval_id.as_deref(), Some(sid.as_str()));
 
         assert!(orch.activity_verify_chain().unwrap().ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_start_worktree_binding_space_fail_closed_and_clear_taint_m1_m6_l5() {
+        let dir =
+            std::env::temp_dir().join(format!("jeo-bot-w45-p3-safety-{}", random_hex(6).unwrap()));
+        let ws_a = dir.join("ws-a");
+        let ws_b = dir.join("ws-b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        let orch = BotOrchestrator::new(jeo_bot_store::BotHome::new(dir.join("home")));
+        orch.create_bot(crate::CreateBotParams {
+            name: "Coder".into(),
+            slug: Some("coder".into()),
+            description: None,
+            access_mode: jeo_bot_types::AccessMode::Full,
+            workspace: ws_a.clone(),
+            model: None,
+            provider: None,
+            agent: None,
+            role: Some(jeo_bot_types::AgentRole::Coding),
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+            template_id: None,
+            soul: None,
+        })
+        .unwrap();
+        orch.space_create(crate::SpaceCreateRequest {
+            slug: "proj".into(),
+            display_name: Some("Proj".into()),
+            workspace_path: ws_a.clone(),
+            default_bot: Some("coder".into()),
+            access_mode: jeo_bot_types::AccessMode::Full,
+            kg_namespace: None,
+            sandbox_mode: jeo_bot_types::SandboxMode::Enforce,
+        })
+        .unwrap();
+
+        // H-3: Taint via browser_snapshot with `--bot coder` taints `bot:coder`.
+        let _ = orch
+            .safety_screen(
+                "harmless page text",
+                SafetySource::Browser,
+                Some("bs_demo1"),
+                Some("proj"),
+                Some("coder"),
+                None,
+            )
+            .unwrap();
+        assert!(orch
+            .find_effective_taint(None, Some("coder"))
+            .unwrap()
+            .is_some());
+
+        // L-5: Worker approval in ws_a MUST NOT authorize ws_b!
+        let err_a = orch
+            .orch_worker_start(&crate::WorkerStartRequest {
+                bot_slug: "coder".into(),
+                space_slug: Some("proj".into()),
+                command: "echo ok".into(),
+                worktree_path: ws_a.to_string_lossy().to_string(),
+                wait: true,
+                ..Default::default()
+            })
+            .unwrap_err()
+            .to_string();
+        let apr_a = err_a
+            .split("sentinel_approval_required:")
+            .nth(1)
+            .unwrap()
+            .split(':')
+            .next()
+            .unwrap()
+            .trim()
+            .to_string();
+        orch.approval_decide(&apr_a, true, ApprovalScope::Once, "owner", None)
+            .unwrap();
+        let err_b = orch
+            .orch_worker_start(&crate::WorkerStartRequest {
+                bot_slug: "coder".into(),
+                space_slug: Some("proj".into()),
+                command: "echo ok".into(),
+                worktree_path: ws_b.to_string_lossy().to_string(),
+                wait: true,
+                ..Default::default()
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_b.contains("sentinel_approval_required:"),
+            "ws_a Once grant must NOT authorize ws_b: {err_b}"
+        );
+
+        // M-1: Session grant matches canonical `bot:coder` session_id & allows ws_b!
+        let apr_b = err_b
+            .split("sentinel_approval_required:")
+            .nth(1)
+            .unwrap()
+            .split(':')
+            .next()
+            .unwrap()
+            .trim()
+            .to_string();
+        orch.approval_decide(&apr_b, true, ApprovalScope::Session, "owner", None)
+            .unwrap();
+        let ok_b = orch
+            .orch_worker_start(&crate::WorkerStartRequest {
+                bot_slug: "coder".into(),
+                space_slug: Some("proj".into()),
+                command: "echo ok".into(),
+                worktree_path: ws_b.to_string_lossy().to_string(),
+                wait: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(ok_b.exit_code, Some(0));
+
+        // M-6: Unknown explicit --space fails closed; archived enforce space stays enforce!
+        let unk = orch.resolve_space_sandbox_mode(Some("coder"), Some("nonexistent"));
+        assert!(unk.is_err(), "unknown space must fail closed: {unk:?}");
+        orch.space_archive("proj").unwrap();
+        let arch_mode = orch
+            .resolve_space_sandbox_mode(Some("coder"), None)
+            .unwrap();
+        assert_eq!(arch_mode, Some(jeo_bot_types::SandboxMode::Enforce));
+
+        // M-1: Owner clear-taint clears `bot:coder` and logs to activity_log.
+        let clr = orch
+            .safety_clear_taint(Some("coder"), None, "owner", Some("done reviewing"))
+            .unwrap();
+        assert_eq!(clr["cleared_count"].as_u64().unwrap(), 1);
+        assert!(orch
+            .find_effective_taint(None, Some("coder"))
+            .unwrap()
+            .is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

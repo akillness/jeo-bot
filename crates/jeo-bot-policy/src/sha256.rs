@@ -15,68 +15,186 @@ const INITIAL: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
-pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut state = INITIAL;
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = data.to_vec();
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0x00);
+#[inline(always)]
+fn compress_block(state: &mut [u32; 8], chunk: &[u8; 64]) {
+    let mut w = [0u32; 16];
+    for (slot, c) in w.iter_mut().zip(chunk.chunks_exact(4)) {
+        *slot = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
     }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    macro_rules! rnd {
+        ($a:ident,$b:ident,$c:ident,$d:ident,$e:ident,$f:ident,$g:ident,$h:ident,$k:expr,$w:expr) => {
+            let s1 = $e.rotate_right(6) ^ $e.rotate_right(11) ^ $e.rotate_right(25);
+            let ch = (($f ^ $g) & $e) ^ $g;
+            let t1 = $h
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
+                .wrapping_add($k)
+                .wrapping_add($w);
+            let s0 = $a.rotate_right(2) ^ $a.rotate_right(13) ^ $a.rotate_right(22);
+            let maj = ($a & ($b | $c)) | ($b & $c);
+            $d = $d.wrapping_add(t1);
+            $h = t1.wrapping_add(s0.wrapping_add(maj));
+        };
+    }
+    macro_rules! sched {
+        ($i:expr) => {{
+            let w15 = w[($i + 1) & 15];
+            let w2 = w[($i + 14) & 15];
+            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+            let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+            let nv = w[$i & 15]
+                .wrapping_add(s0)
+                .wrapping_add(w[($i + 9) & 15])
+                .wrapping_add(s1);
+            w[$i & 15] = nv;
+            nv
+        }};
+    }
 
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
+    rnd!(a, b, c, d, e, f, g, h, K[0], w[0]);
+    rnd!(h, a, b, c, d, e, f, g, K[1], w[1]);
+    rnd!(g, h, a, b, c, d, e, f, K[2], w[2]);
+    rnd!(f, g, h, a, b, c, d, e, K[3], w[3]);
+    rnd!(e, f, g, h, a, b, c, d, K[4], w[4]);
+    rnd!(d, e, f, g, h, a, b, c, K[5], w[5]);
+    rnd!(c, d, e, f, g, h, a, b, K[6], w[6]);
+    rnd!(b, c, d, e, f, g, h, a, K[7], w[7]);
+    rnd!(a, b, c, d, e, f, g, h, K[8], w[8]);
+    rnd!(h, a, b, c, d, e, f, g, K[9], w[9]);
+    rnd!(g, h, a, b, c, d, e, f, K[10], w[10]);
+    rnd!(f, g, h, a, b, c, d, e, K[11], w[11]);
+    rnd!(e, f, g, h, a, b, c, d, K[12], w[12]);
+    rnd!(d, e, f, g, h, a, b, c, K[13], w[13]);
+    rnd!(c, d, e, f, g, h, a, b, K[14], w[14]);
+    rnd!(b, c, d, e, f, g, h, a, K[15], w[15]);
+
+    let mut base = 16usize;
+    while base < 64 {
+        let ks = &K[base..base + 16];
+        let w0 = sched!(0);
+        rnd!(a, b, c, d, e, f, g, h, ks[0], w0);
+        let w1 = sched!(1);
+        rnd!(h, a, b, c, d, e, f, g, ks[1], w1);
+        let w2 = sched!(2);
+        rnd!(g, h, a, b, c, d, e, f, ks[2], w2);
+        let w3 = sched!(3);
+        rnd!(f, g, h, a, b, c, d, e, ks[3], w3);
+        let w4 = sched!(4);
+        rnd!(e, f, g, h, a, b, c, d, ks[4], w4);
+        let w5 = sched!(5);
+        rnd!(d, e, f, g, h, a, b, c, ks[5], w5);
+        let w6 = sched!(6);
+        rnd!(c, d, e, f, g, h, a, b, ks[6], w6);
+        let w7 = sched!(7);
+        rnd!(b, c, d, e, f, g, h, a, ks[7], w7);
+        let w8 = sched!(8);
+        rnd!(a, b, c, d, e, f, g, h, ks[8], w8);
+        let w9 = sched!(9);
+        rnd!(h, a, b, c, d, e, f, g, ks[9], w9);
+        let w10 = sched!(10);
+        rnd!(g, h, a, b, c, d, e, f, ks[10], w10);
+        let w11 = sched!(11);
+        rnd!(f, g, h, a, b, c, d, e, ks[11], w11);
+        let w12 = sched!(12);
+        rnd!(e, f, g, h, a, b, c, d, ks[12], w12);
+        let w13 = sched!(13);
+        rnd!(d, e, f, g, h, a, b, c, ks[13], w13);
+        let w14 = sched!(14);
+        rnd!(c, d, e, f, g, h, a, b, ks[14], w14);
+        let w15 = sched!(15);
+        rnd!(b, c, d, e, f, g, h, a, ks[15], w15);
+        base += 16;
+    }
+
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+struct Sha256Hasher {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256Hasher {
+    fn new() -> Self {
+        Self {
+            state: INITIAL,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
         }
-
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
     }
 
-    let mut out = [0u8; 32];
-    for (i, word) in state.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                compress_block(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        let chunks = data.chunks_exact(64);
+        let rem = chunks.remainder();
+        for chunk in chunks {
+            if let Ok(arr) = <&[u8; 64]>::try_from(chunk) {
+                compress_block(&mut self.state, arr);
+            }
+        }
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
     }
-    out
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            compress_block(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        compress_block(&mut self.state, &self.buf);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// Zero-copy streaming FIPS 180-4 SHA-256 (zero heap allocation).
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256Hasher::new();
+    h.update(data);
+    h.finalize()
+}
+
+/// Zero-copy streaming SHA-256 hex digest of `prefix || ":" || body`.
+pub fn sha256_colon_pair_hex(prefix: &[u8], body: &[u8]) -> String {
+    let mut h = Sha256Hasher::new();
+    h.update(prefix);
+    h.update(b":");
+    h.update(body);
+    hex_encode(&h.finalize())
 }
 
 pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
@@ -88,19 +206,22 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
         block_key[..key.len()].copy_from_slice(key);
     }
 
-    let mut inner = Vec::with_capacity(64 + message.len());
-    for byte in &block_key {
-        inner.push(byte ^ 0x36);
+    let mut ipad = [0u8; 64];
+    let mut opad = [0u8; 64];
+    for i in 0..64 {
+        ipad[i] = block_key[i] ^ 0x36;
+        opad[i] = block_key[i] ^ 0x5c;
     }
-    inner.extend_from_slice(message);
-    let inner_hash = sha256(&inner);
 
-    let mut outer = [0u8; 96];
-    for (i, byte) in block_key.iter().enumerate() {
-        outer[i] = byte ^ 0x5c;
-    }
-    outer[64..].copy_from_slice(&inner_hash);
-    sha256(&outer)
+    let mut inner = Sha256Hasher::new();
+    inner.update(&ipad);
+    inner.update(message);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256Hasher::new();
+    outer.update(&opad);
+    outer.update(&inner_hash);
+    outer.finalize()
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {

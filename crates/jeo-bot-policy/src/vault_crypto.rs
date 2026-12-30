@@ -8,12 +8,14 @@
 //! Envelope layout: `b"JEOV1" (5) || nonce (32) || tag (32) || ciphertext (N)`.
 
 use crate::router::canonical_url_origin;
-use crate::sha256::{constant_time_eq, hex_decode, hmac_sha256};
+use crate::sha256::{constant_time_eq, hex_decode, hmac_sha256, sha256};
+use std::collections::BTreeSet;
 use thiserror::Error;
 
 pub const VAULT_PBKDF2_ITERATIONS: u32 = 100_000;
 pub const VAULT_PBKDF2_SALT: &[u8] = b"jeo-bot:vault-key-pbkdf2:v2";
 pub const VAULT_MIN_PASSPHRASE_CHARS: usize = 12;
+pub const VAULT_MIN_PASSPHRASE_DISTINCT_CHARS: usize = 6;
 
 pub const VAULT_MAGIC: &[u8; 5] = b"JEOV1";
 pub const VAULT_NONCE_LEN: usize = 32;
@@ -223,10 +225,9 @@ pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, dk_len:
     dk
 }
 
-/// Derives a 32-byte vault master key from `JEO_BOT_VAULT_KEY` (L3):
-/// - Accepts exact 64-character hex string directly as 32 bytes.
-/// - Otherwise requires >= 12 characters and stretches via 100,000-round PBKDF2-HMAC-SHA256.
-pub fn derive_vault_key_from_passphrase(raw: &str) -> Result<[u8; 32], VaultCryptoError> {
+/// M-3: Derives the legacy Pass-1 (`6ff72491`) vault master key from `JEO_BOT_VAULT_KEY`
+/// so existing Pass-1 single-SHA-256 passphrase vaults open and transparently re-encrypt.
+pub fn derive_legacy_pass1_vault_key(raw: &str) -> Result<[u8; 32], VaultCryptoError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(VaultCryptoError::InvalidInput(
@@ -242,9 +243,44 @@ pub fn derive_vault_key_from_passphrase(raw: &str) -> Result<[u8; 32], VaultCryp
             }
         }
     }
-    if trimmed.chars().count() < VAULT_MIN_PASSPHRASE_CHARS {
+    Ok(sha256(format!("jeo-vault-key-v1:{trimmed}").as_bytes()))
+}
+
+/// Derives a 32-byte vault master key from `JEO_BOT_VAULT_KEY` (L3 + L-7):
+/// - Accepts exact 64-character hex string directly as 32 bytes (rejects all-identical bytes).
+/// - Otherwise requires >= 12 characters with >= 6 distinct characters and stretches via
+///   100,000-round PBKDF2-HMAC-SHA256.
+pub fn derive_vault_key_from_passphrase(raw: &str) -> Result<[u8; 32], VaultCryptoError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(VaultCryptoError::InvalidInput(
+            "JEO_BOT_VAULT_KEY must not be empty".into(),
+        ));
+    }
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Some(bytes) = hex_decode(trimmed) {
+            if bytes.len() == 32 {
+                if bytes.iter().all(|&b| b == bytes[0]) {
+                    return Err(VaultCryptoError::InvalidInput(
+                        "JEO_BOT_VAULT_KEY hex key must not repeat a single byte".into(),
+                    ));
+                }
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&bytes);
+                return Ok(key);
+            }
+        }
+    }
+    let char_count = trimmed.chars().count();
+    if char_count < VAULT_MIN_PASSPHRASE_CHARS {
         return Err(VaultCryptoError::InvalidInput(format!(
             "JEO_BOT_VAULT_KEY passphrase must be >= {VAULT_MIN_PASSPHRASE_CHARS} chars (or 64 hex chars)"
+        )));
+    }
+    let distinct: BTreeSet<char> = trimmed.chars().collect();
+    if distinct.len() < VAULT_MIN_PASSPHRASE_DISTINCT_CHARS {
+        return Err(VaultCryptoError::InvalidInput(format!(
+            "JEO_BOT_VAULT_KEY passphrase must contain at least {VAULT_MIN_PASSPHRASE_DISTINCT_CHARS} distinct characters"
         )));
     }
     let dk = pbkdf2_hmac_sha256(
@@ -380,5 +416,12 @@ mod tests {
         let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let k_hex = derive_vault_key_from_passphrase(hex64).unwrap();
         assert_eq!(hex_encode(&k_hex), hex64);
+        // L-7: Reject low-entropy repeated passphrases & all-identical hex keys.
+        assert!(derive_vault_key_from_passphrase("aaaaaaaaaaaa").is_err());
+        assert!(derive_vault_key_from_passphrase("abababababab").is_err());
+        assert!(derive_vault_key_from_passphrase(&"0".repeat(64)).is_err());
+        // M-3: Legacy Pass-1 single-SHA-256 key helper differs from PBKDF2.
+        let legacy = derive_legacy_pass1_vault_key("correct-horse-battery-staple").unwrap();
+        assert_ne!(legacy, k_a);
     }
 }

@@ -149,8 +149,21 @@ pub(crate) fn handle_safety(orch: &BotOrchestrator, args: &[String]) -> Result<(
             println!("{}", serde_json::to_string_pretty(&out).unwrap());
             Ok(())
         }
+        "clear-taint" => {
+            validate_flags(rest, &["--json"], &["--bot", "--session", "--note"])?;
+            let out = orch
+                .safety_clear_taint(
+                    flag_value(rest, "--bot").as_deref(),
+                    flag_value(rest, "--session").as_deref(),
+                    "owner_cli",
+                    flag_value(rest, "--note").as_deref(),
+                )
+                .map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            Ok(())
+        }
         other => Err(format!(
-            "unknown safety subcommand '{other}' (expected: screen, status, gate)"
+            "unknown safety subcommand '{other}' (expected: screen, status, gate, clear-taint)"
         )),
     }
 }

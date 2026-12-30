@@ -8,11 +8,11 @@
 //! - Refuses workspaces equal to or containing `$JEO_BOT_HOME` (`M7`).
 //! - Adds linked git worktree write roots so `git add`/`commit` work under `Enforce` (`M8`).
 
-use crate::{ensure_private_dir, random_hex};
+use crate::{ensure_private_dir, random_hex, BotHome};
 use jeo_bot_policy::{
-    detect_git_linked_worktree_write_paths, parse_env_sandbox_egress, parse_env_sandbox_mode,
-    plan_sandbox_execution, resolve_canonical_for_sandbox, validate_workspace_not_containing_home,
-    SandboxError, SandboxPlan, SandboxSpec,
+    detect_git_linked_worktree_grants, parse_env_sandbox_egress_opt, parse_env_sandbox_mode,
+    plan_sandbox_execution, resolve_canonical_for_sandbox, validate_bot_slug,
+    validate_workspace_paths, SandboxError, SandboxPlan, SandboxSpec,
 };
 use jeo_bot_types::{SandboxDriverKind, SandboxEgressPolicy, SandboxMode};
 use std::collections::BTreeMap;
@@ -52,16 +52,118 @@ pub struct PreparedSandboxCommand {
     pub plan: SandboxPlan,
 }
 
+fn sandbox_mode_rank(mode: SandboxMode) -> u8 {
+    match mode {
+        SandboxMode::Off => 0,
+        SandboxMode::Advisory => 1,
+        SandboxMode::Auto => 2,
+        SandboxMode::Enforce => 3,
+    }
+}
+
+/// M-6: Fail-closed Space sandbox resolver shared across all spawn paths.
+/// - Checks explicit `space_slug` or `JEO_BOT_SPACE`: validates slug, opens DB (propagates errors),
+///   fails closed if the space does not exist, and preserves `Enforce` even on archived spaces.
+/// - Otherwise checks explicit `bot_slug` or `JEO_BOT_TURN_SLUG` against ALL spaces (including
+///   archived ones so archiving an `enforce` space never downgrades!) and picks the strictest mode.
+pub fn resolve_sandbox_mode_for_home(
+    home_root: &Path,
+    bot_slug: Option<&str>,
+    space_slug: Option<&str>,
+) -> Result<Option<SandboxMode>, SandboxError> {
+    let env_space = std::env::var("JEO_BOT_SPACE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let eff_space = space_slug
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(env_space);
+
+    if let Some(sp_raw) = eff_space {
+        let sp_lower = sp_raw.to_ascii_lowercase();
+        validate_bot_slug(&sp_lower)
+            .map_err(|e| SandboxError::InvalidConfig(format!("invalid space '{sp_raw}': {e}")))?;
+        let db = BotHome::new(home_root.to_path_buf())
+            .open_db()
+            .map_err(|e| {
+                SandboxError::InvalidConfig(format!(
+                    "failed to open state DB for space '{sp_lower}': {e}"
+                ))
+            })?;
+        let rec = db
+            .get_space(&sp_lower)
+            .map_err(|e| {
+                SandboxError::InvalidConfig(format!("failed to query space '{sp_lower}': {e}"))
+            })?
+            .ok_or_else(|| SandboxError::InvalidConfig(format!("unknown space '{sp_lower}'")))?;
+        return Ok(Some(rec.sandbox_mode));
+    }
+
+    let env_bot = std::env::var("JEO_BOT_TURN_SLUG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let eff_bot = bot_slug
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(env_bot);
+
+    let Some(bot_raw) = eff_bot else {
+        return Ok(None);
+    };
+    if !home_root.join("state.db").exists() {
+        return Ok(None);
+    }
+    let bot_lower = bot_raw.to_ascii_lowercase();
+    let db = BotHome::new(home_root.to_path_buf())
+        .open_db()
+        .map_err(|e| {
+            SandboxError::InvalidConfig(format!(
+                "failed to open state DB for bot '{bot_lower}': {e}"
+            ))
+        })?;
+    // Include archived spaces so archiving an `enforce` space NEVER downgrades its bot!
+    let spaces = db.list_spaces(true).map_err(|e| {
+        SandboxError::InvalidConfig(format!("failed to list spaces for bot '{bot_lower}': {e}"))
+    })?;
+    let strictest = spaces
+        .into_iter()
+        .filter(|s| {
+            s.default_bot
+                .as_deref()
+                .is_some_and(|b| b.eq_ignore_ascii_case(&bot_lower))
+        })
+        .map(|s| s.sandbox_mode)
+        .max_by_key(|m| sandbox_mode_rank(*m));
+    Ok(strictest)
+}
+
+/// M-5: Resolves effective `(mode, egress)` with a caller-specified default egress policy
+/// (used by AI provider CLIs & ACP adapters which default to `Allow` when env var is unset,
+/// while coding/shell/worktree/plugin/MCP subprocesses default to `LoopbackOnly`).
+pub fn resolve_effective_sandbox_config_with_default_egress(
+    space_override: Option<SandboxMode>,
+    default_egress: SandboxEgressPolicy,
+) -> Result<(SandboxMode, SandboxEgressPolicy), SandboxError> {
+    let env_mode = parse_env_sandbox_mode()?;
+    let egress = parse_env_sandbox_egress_opt()?.unwrap_or(default_egress);
+    let mode = env_mode.or(space_override).unwrap_or(SandboxMode::Off);
+    Ok((mode, egress))
+}
+
 /// Resolves effective `(mode, egress)` strictly:
 /// - Env var typo ALWAYS returns `Err(SandboxError::InvalidConfig)` (never fails open to `Off`!).
-/// - Unset env var falls back to `space_override.unwrap_or(SandboxMode::Off)`.
+/// - Unset env var falls back to `space_override.unwrap_or(SandboxMode::Off)` and `LoopbackOnly` egress.
 pub fn resolve_effective_sandbox_config(
     space_override: Option<SandboxMode>,
 ) -> Result<(SandboxMode, SandboxEgressPolicy), SandboxError> {
-    let env_mode = parse_env_sandbox_mode()?;
-    let egress = parse_env_sandbox_egress()?;
-    let mode = env_mode.or(space_override).unwrap_or(SandboxMode::Off);
-    Ok((mode, egress))
+    resolve_effective_sandbox_config_with_default_egress(
+        space_override,
+        SandboxEgressPolicy::LoopbackOnly,
+    )
 }
 
 /// Creates a unique private `0700` per-run sandbox temp directory outside `$JEO_BOT_HOME`.
@@ -116,21 +218,29 @@ pub fn prepare_sandboxed_command(
         });
     }
 
-    // M7: Reject any workspace equal to or containing `$JEO_BOT_HOME`
-    validate_workspace_not_containing_home(workspace, jeo_bot_home)?;
+    // M7 + L-10: Reject any workspace equal to or containing `$JEO_BOT_HOME` or `$HOME`.
+    let user_home = std::env::var_os("HOME").map(PathBuf::from);
+    validate_workspace_paths(workspace, jeo_bot_home, user_home.as_deref())?;
 
     let temp_dir = create_per_run_sandbox_temp_dir()?;
     let temp_guard = SandboxTempDirGuard(Some(temp_dir.clone()));
 
     let mut extra_dirs = extra_write_allow.to_vec();
-    // M8: Allow linked git worktree metadata so `git add`/`commit` work inside `Enforce`.
-    for git_p in detect_git_linked_worktree_write_paths(workspace, jeo_bot_home) {
+    let mut extra_literals = extra_write_literal_files.to_vec();
+    // H-1 + M8 + L-2: Allow strictly validated linked git worktree metadata + packed-refs/gc files.
+    let git_grants =
+        detect_git_linked_worktree_grants(workspace, jeo_bot_home, user_home.as_deref());
+    for git_p in git_grants.dirs {
         if !extra_dirs.contains(&git_p) {
             extra_dirs.push(git_p);
         }
     }
+    for lit_p in git_grants.literal_files {
+        if !extra_literals.contains(&lit_p) {
+            extra_literals.push(lit_p);
+        }
+    }
 
-    let user_home = std::env::var_os("HOME").map(PathBuf::from);
     let spec = SandboxSpec {
         mode,
         egress,
@@ -139,7 +249,7 @@ pub fn prepare_sandboxed_command(
         jeo_bot_home: jeo_bot_home.to_path_buf(),
         user_home,
         extra_write_allow: extra_dirs,
-        extra_write_literal_files: extra_write_literal_files.to_vec(),
+        extra_write_literal_files: extra_literals,
     };
     let plan = plan_sandbox_execution(&spec, None)?;
 

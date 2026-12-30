@@ -12,7 +12,7 @@ use crate::{
 };
 use jeo_bot_policy::{
     canonical_resource_digest, constant_time_eq, hex_decode, hex_encode, hmac_sha256,
-    redact_secrets,
+    redact_secrets, sha256_hex,
 };
 use jeo_bot_types::{
     ActivityChainVerification, ActivityLogEntry, ApprovalDecisionStatus, ApprovalScope,
@@ -31,6 +31,7 @@ pub const ACTIVITY_GENESIS_HASH: &str =
 pub const ACTIVITY_KEY_FILE_NAME: &str = "activity.key";
 pub const ACTIVITY_HEAD_FILE_NAME: &str = "activity-head.json";
 pub const ACTIVITY_HEAD_LOCK_FILE_NAME: &str = "activity-head.lock";
+pub const ACTIVITY_HWM_META_KEY: &str = "activity_chain_hwm";
 
 const IN_MEMORY_ACTIVITY_KEY: [u8; 32] = [0xA5u8; 32];
 
@@ -188,7 +189,37 @@ struct ActivityHeadCheckpoint {
     last_seq: i64,
     row_count: usize,
     last_entry_hash: String,
+    #[serde(default)]
+    tamper_detected: bool,
+    #[serde(default)]
+    tamper_reason: Option<String>,
     hmac: String,
+}
+
+#[derive(Debug, Clone)]
+enum CheckpointState {
+    Missing,
+    Corrupt(String),
+    Valid(ActivityHeadCheckpoint),
+}
+
+fn compute_legacy_v1_activity_hash(e: &ActivityLogEntry) -> String {
+    let payload = format!(
+        "v1|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        e.seq,
+        e.prev_hash,
+        e.space_slug.as_deref().unwrap_or(""),
+        e.bot_slug.as_deref().unwrap_or(""),
+        e.actor,
+        e.category,
+        e.action,
+        e.provenance_tier,
+        e.safety_verdict,
+        e.summary,
+        e.receipt_hash.as_deref().unwrap_or(""),
+        e.created_at
+    );
+    sha256_hex(payload.as_bytes())
 }
 
 fn push_lp_str(buf: &mut Vec<u8>, s: &str) {
@@ -274,7 +305,7 @@ pub fn compute_activity_hash(
     )
 }
 
-fn compute_head_hmac(
+fn compute_head_hmac_v2(
     key: &[u8; 32],
     version: u32,
     last_seq: i64,
@@ -288,6 +319,63 @@ fn compute_head_hmac(
     buf.extend_from_slice(&(row_count as u64).to_be_bytes());
     push_lp_str(&mut buf, last_entry_hash);
     hex_encode(&hmac_sha256(key, &buf))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_checkpoint_hmac(
+    key: &[u8; 32],
+    domain: &str,
+    version: u32,
+    last_seq: i64,
+    row_count: usize,
+    last_entry_hash: &str,
+    tamper_detected: bool,
+    tamper_reason: Option<&str>,
+) -> String {
+    let mut buf = Vec::with_capacity(160);
+    push_lp_str(&mut buf, domain);
+    buf.extend_from_slice(&version.to_be_bytes());
+    buf.extend_from_slice(&last_seq.to_be_bytes());
+    buf.extend_from_slice(&(row_count as u64).to_be_bytes());
+    push_lp_str(&mut buf, last_entry_hash);
+    buf.push(u8::from(tamper_detected));
+    push_lp_opt(&mut buf, tamper_reason);
+    hex_encode(&hmac_sha256(key, &buf))
+}
+
+fn verify_head_checkpoint_hmac(key: &[u8; 32], cp: &ActivityHeadCheckpoint) -> bool {
+    let expected = match cp.version {
+        2 => compute_head_hmac_v2(key, 2, cp.last_seq, cp.row_count, &cp.last_entry_hash),
+        3 => compute_checkpoint_hmac(
+            key,
+            "jeo-activity-head-v3",
+            3,
+            cp.last_seq,
+            cp.row_count,
+            &cp.last_entry_hash,
+            cp.tamper_detected,
+            cp.tamper_reason.as_deref(),
+        ),
+        _ => return false,
+    };
+    constant_time_eq(cp.hmac.as_bytes(), expected.as_bytes())
+}
+
+fn verify_hwm_checkpoint_hmac(key: &[u8; 32], cp: &ActivityHeadCheckpoint) -> bool {
+    if cp.version != 1 {
+        return false;
+    }
+    let expected = compute_checkpoint_hmac(
+        key,
+        "jeo-activity-hwm-v1",
+        1,
+        cp.last_seq,
+        cp.row_count,
+        &cp.last_entry_hash,
+        cp.tamper_detected,
+        cp.tamper_reason.as_deref(),
+    );
+    constant_time_eq(cp.hmac.as_bytes(), expected.as_bytes())
 }
 
 fn ensure_private_key_file_mode(path: &Path) -> Result<(), StoreError> {
@@ -348,13 +436,26 @@ fn write_activity_head(
     last_seq: i64,
     row_count: usize,
     last_entry_hash: &str,
+    tamper_detected: bool,
+    tamper_reason: Option<&str>,
 ) -> Result<(), StoreError> {
-    let hmac = compute_head_hmac(key, 2, last_seq, row_count, last_entry_hash);
+    let hmac = compute_checkpoint_hmac(
+        key,
+        "jeo-activity-head-v3",
+        3,
+        last_seq,
+        row_count,
+        last_entry_hash,
+        tamper_detected,
+        tamper_reason,
+    );
     let cp = ActivityHeadCheckpoint {
-        version: 2,
+        version: 3,
         last_seq,
         row_count,
         last_entry_hash: last_entry_hash.to_string(),
+        tamper_detected,
+        tamper_reason: tamper_reason.map(str::to_string),
         hmac,
     };
     let bytes = serde_json::to_vec_pretty(&cp)?;
@@ -362,20 +463,212 @@ fn write_activity_head(
     Ok(())
 }
 
-fn read_activity_head(home_root: &Path) -> Result<Option<ActivityHeadCheckpoint>, StoreError> {
+fn write_activity_hwm(
+    conn: &Connection,
+    key: &[u8; 32],
+    last_seq: i64,
+    row_count: usize,
+    last_entry_hash: &str,
+    tamper_detected: bool,
+    tamper_reason: Option<&str>,
+) -> Result<(), StoreError> {
+    let hmac = compute_checkpoint_hmac(
+        key,
+        "jeo-activity-hwm-v1",
+        1,
+        last_seq,
+        row_count,
+        last_entry_hash,
+        tamper_detected,
+        tamper_reason,
+    );
+    let cp = ActivityHeadCheckpoint {
+        version: 1,
+        last_seq,
+        row_count,
+        last_entry_hash: last_entry_hash.to_string(),
+        tamper_detected,
+        tamper_reason: tamper_reason.map(str::to_string),
+        hmac,
+    };
+    let json_s = serde_json::to_string(&cp)?;
+    conn.execute(
+        "INSERT INTO state_meta(key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![ACTIVITY_HWM_META_KEY, json_s, now_iso()],
+    )?;
+    Ok(())
+}
+
+fn read_activity_head_state(home_root: &Path, key: &[u8; 32]) -> CheckpointState {
     let head_path = home_root.join(ACTIVITY_HEAD_FILE_NAME);
     if !head_path.exists() && fs::symlink_metadata(&head_path).is_err() {
-        return Ok(None);
+        return CheckpointState::Missing;
     }
-    let meta = fs::symlink_metadata(&head_path)?;
+    let meta = match fs::symlink_metadata(&head_path) {
+        Ok(m) => m,
+        Err(e) => return CheckpointState::Corrupt(format!("activity-head.json stat failed: {e}")),
+    };
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(StoreError::InvalidArg(
+        return CheckpointState::Corrupt(
             "activity-head.json must be a regular non-symlink file".into(),
-        ));
+        );
     }
-    let raw = fs::read_to_string(&head_path)?;
-    let cp: ActivityHeadCheckpoint = serde_json::from_str(&raw)?;
-    Ok(Some(cp))
+    let raw = match fs::read_to_string(&head_path) {
+        Ok(s) => s,
+        Err(e) => return CheckpointState::Corrupt(format!("activity-head.json read failed: {e}")),
+    };
+    let cp: ActivityHeadCheckpoint = match serde_json::from_str(&raw) {
+        Ok(c) => c,
+        Err(e) => return CheckpointState::Corrupt(format!("corrupt activity-head.json: {e}")),
+    };
+    if !verify_head_checkpoint_hmac(key, &cp) {
+        return CheckpointState::Corrupt(
+            "external activity-head.json HMAC verification failed".into(),
+        );
+    }
+    CheckpointState::Valid(cp)
+}
+
+fn read_activity_hwm_state(conn: &Connection, key: &[u8; 32]) -> CheckpointState {
+    let raw_opt: Option<String> = conn
+        .query_row(
+            "SELECT value FROM state_meta WHERE key = ?1",
+            params![ACTIVITY_HWM_META_KEY],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some(raw) = raw_opt else {
+        return CheckpointState::Missing;
+    };
+    let cp: ActivityHeadCheckpoint = match serde_json::from_str(&raw) {
+        Ok(c) => c,
+        Err(e) => return CheckpointState::Corrupt(format!("corrupt activity_chain_hwm: {e}")),
+    };
+    if !verify_hwm_checkpoint_hmac(key, &cp) {
+        return CheckpointState::Corrupt("activity_chain_hwm HMAC verification failed".into());
+    }
+    CheckpointState::Valid(cp)
+}
+
+fn read_activity_db_stats(conn: &Connection) -> Result<(i64, usize, String), StoreError> {
+    let (count, max_seq): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM activity_log",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let last_hash = if count == 0 {
+        ACTIVITY_GENESIS_HASH.to_string()
+    } else {
+        conn.query_row(
+            "SELECT entry_hash FROM activity_log WHERE seq = ?1",
+            params![max_seq],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| ACTIVITY_GENESIS_HASH.to_string())
+    };
+    Ok((max_seq, count.max(0) as usize, last_hash))
+}
+
+fn merge_tamper_latch(
+    head: &CheckpointState,
+    hwm: &CheckpointState,
+    db_max_seq: i64,
+    db_count: usize,
+    db_last_hash: &str,
+    key_existed_before: bool,
+) -> (bool, Option<String>) {
+    // Sticky latch: preserve any pre-existing tamper marker forever!
+    if let CheckpointState::Valid(cp) = head {
+        if cp.tamper_detected {
+            return (
+                true,
+                Some(
+                    cp.tamper_reason
+                        .clone()
+                        .unwrap_or_else(|| "persistent_tamper_latched".into()),
+                ),
+            );
+        }
+    }
+    if let CheckpointState::Valid(h) = hwm {
+        if h.tamper_detected {
+            return (
+                true,
+                Some(
+                    h.tamper_reason
+                        .clone()
+                        .unwrap_or_else(|| "persistent_tamper_latched".into()),
+                ),
+            );
+        }
+    }
+    if let CheckpointState::Corrupt(r) = head {
+        return (true, Some(r.clone()));
+    }
+    if let CheckpointState::Corrupt(r) = hwm {
+        return (true, Some(r.clone()));
+    }
+    if let CheckpointState::Valid(cp) = head {
+        if cp.last_seq != db_max_seq
+            || cp.row_count != db_count
+            || !constant_time_eq(cp.last_entry_hash.as_bytes(), db_last_hash.as_bytes())
+        {
+            return (
+                true,
+                Some(format!(
+                    "pre_append_head_mismatch: expected seq={}/count={}, db seq={db_max_seq}/count={db_count}",
+                    cp.last_seq, cp.row_count
+                )),
+            );
+        }
+    }
+    if let CheckpointState::Valid(h) = hwm {
+        if h.last_seq != db_max_seq
+            || h.row_count != db_count
+            || !constant_time_eq(h.last_entry_hash.as_bytes(), db_last_hash.as_bytes())
+        {
+            return (
+                true,
+                Some(format!(
+                    "pre_append_hwm_mismatch: expected seq={}/count={}, db seq={db_max_seq}/count={db_count}",
+                    h.last_seq, h.row_count
+                )),
+            );
+        }
+    }
+    if matches!(head, CheckpointState::Missing) {
+        if db_count > 0 {
+            return (
+                true,
+                Some(format!(
+                    "pre_append_missing_head: activity-head.json missing while db has {db_count} row(s)"
+                )),
+            );
+        }
+        if matches!(hwm, CheckpointState::Valid(h) if h.row_count > 0) {
+            return (
+                true,
+                Some(
+                    "pre_append_wipe_detected: activity-head.json missing and db empty despite hwm"
+                        .into(),
+                ),
+            );
+        }
+        if key_existed_before {
+            return (
+                true,
+                Some(
+                    "pre_append_head_deleted: activity.key exists while activity-head.json missing"
+                        .into(),
+                ),
+            );
+        }
+    }
+    (false, None)
 }
 
 fn row_to_sentinel(row: &Row<'_>) -> rusqlite::Result<SentinelApprovalRecord> {
@@ -621,6 +914,35 @@ impl StateDb {
                         }
                         out
                     };
+                    // M-2: Verify legacy Pass-1 v1 SHA-256 chain BEFORE re-keying!
+                    let mut v1_expected_seq = 1i64;
+                    let mut v1_expected_prev = ACTIVITY_GENESIS_HASH.to_string();
+                    let mut prior_v1_tamper: Option<String> = None;
+                    for e in &existing_rows {
+                        if e.seq != v1_expected_seq
+                            || !constant_time_eq(
+                                e.prev_hash.as_bytes(),
+                                v1_expected_prev.as_bytes(),
+                            )
+                        {
+                            prior_v1_tamper = Some(format!(
+                                "prior_v1_tamper_detected at seq {} (expected seq {v1_expected_seq})",
+                                e.seq
+                            ));
+                            break;
+                        }
+                        let exp_v1 = compute_legacy_v1_activity_hash(e);
+                        if !constant_time_eq(e.entry_hash.as_bytes(), exp_v1.as_bytes()) {
+                            prior_v1_tamper = Some(format!(
+                                "prior_v1_tamper_detected: v1 SHA-256 mismatch at seq {}",
+                                e.seq
+                            ));
+                            break;
+                        }
+                        v1_expected_prev = e.entry_hash.clone();
+                        v1_expected_seq += 1;
+                    }
+
                     let mut prev = ACTIVITY_GENESIS_HASH.to_string();
                     let mut last_seq = 0i64;
                     for e in &existing_rows {
@@ -646,7 +968,25 @@ impl StateDb {
                         prev = new_hash;
                         last_seq = e.seq;
                     }
-                    write_activity_head(home_root, &key, last_seq, existing_rows.len(), &prev)?;
+                    let td = prior_v1_tamper.is_some();
+                    write_activity_hwm(
+                        conn,
+                        &key,
+                        last_seq,
+                        existing_rows.len(),
+                        &prev,
+                        td,
+                        prior_v1_tamper.as_deref(),
+                    )?;
+                    write_activity_head(
+                        home_root,
+                        &key,
+                        last_seq,
+                        existing_rows.len(),
+                        &prev,
+                        td,
+                        prior_v1_tamper.as_deref(),
+                    )?;
                 }
             }
 
@@ -659,15 +999,133 @@ impl StateDb {
         })
     }
 
+    /// Additive idempotent Pass-3 upgrade for existing Pass-1 / Pass-2 `v9` databases:
+    /// - L-9: Backfills finite `expires_at` (`created_at + 24h`) on `approved` grants where `expires_at IS NULL`.
+    /// - M-9: Redacts any raw secrets stored in `sentinel_approvals.resource` (preserving `resource_digest`).
+    /// - H-2: Seeds `state_meta['activity_chain_hwm']` from verified Pass-2 `activity-head.json` (latching tamper if mismatched).
+    pub(crate) fn ensure_v9_enhancements_v3(&self) -> Result<(), StoreError> {
+        let marker: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM state_meta WHERE key = 'wave45_v9_enhancements_v3'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if marker.is_some() {
+            return Ok(());
+        }
+        let home_root_opt = self.home_root_dir();
+        self.with_savepoint("sp_v9_enhancements_v3", |conn| {
+            // L-9: Backfill finite expires_at on approved grants lacking one.
+            let unexp: Vec<(String, String)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, created_at FROM sentinel_approvals
+                     WHERE status = 'approved' AND expires_at IS NULL",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                out
+            };
+            for (id, created_at) in unexp {
+                let base_dt = chrono::DateTime::parse_from_rfc3339(&created_at)
+                    .map(|dt| dt.with_timezone(&chrono::Utc))
+                    .unwrap_or_else(|_| chrono::Utc::now());
+                let exp = (base_dt + chrono::Duration::hours(24))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                conn.execute(
+                    "UPDATE sentinel_approvals SET expires_at = ?2 WHERE id = ?1",
+                    params![id, exp],
+                )?;
+            }
+
+            // M-9: Redact any raw secrets in sentinel_approvals.resource while preserving digest.
+            let apr_rows: Vec<(String, String, String)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, resource, resource_digest FROM sentinel_approvals",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                out
+            };
+            for (id, resource, digest) in apr_rows {
+                let safe_res = redact_secrets(&resource).text;
+                let final_digest = if digest.trim().is_empty() {
+                    canonical_resource_digest(&resource)
+                } else {
+                    digest
+                };
+                if safe_res != resource {
+                    conn.execute(
+                        "UPDATE sentinel_approvals SET resource = ?2, resource_digest = ?3 WHERE id = ?1",
+                        params![id, safe_res, final_digest],
+                    )?;
+                }
+            }
+
+            // H-2: Seed `activity_chain_hwm` for Pass-2 v9 DBs upgrading to Pass-3.
+            if let Some(ref home_root) = home_root_opt {
+                if let Some(key) = load_activity_key_existing(home_root)? {
+                    let hwm_state = read_activity_hwm_state(conn, &key);
+                    if matches!(hwm_state, CheckpointState::Missing) {
+                        let (db_max_seq, db_count, db_last_hash) = read_activity_db_stats(conn)?;
+                        let head_state = read_activity_head_state(home_root, &key);
+                        let (td, tr) = merge_tamper_latch(
+                            &head_state,
+                            &hwm_state,
+                            db_max_seq,
+                            db_count,
+                            &db_last_hash,
+                            true,
+                        );
+                        write_activity_hwm(
+                            conn,
+                            &key,
+                            db_max_seq,
+                            db_count,
+                            &db_last_hash,
+                            td,
+                            tr.as_deref(),
+                        )?;
+                        write_activity_head(
+                            home_root,
+                            &key,
+                            db_max_seq,
+                            db_count,
+                            &db_last_hash,
+                            td,
+                            tr.as_deref(),
+                        )?;
+                    }
+                }
+            }
+
+            conn.execute(
+                "INSERT INTO state_meta(key, value, updated_at) VALUES ('wave45_v9_enhancements_v3', '1', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
+                params![now_iso()],
+            )?;
+            Ok(())
+        })
+    }
+
     // ---- D1: Sentinel Approvals ----
 
     pub fn insert_sentinel_approval(&self, rec: &SentinelApprovalRecord) -> Result<(), StoreError> {
         let clean_summary = redact_secrets(&rec.summary).text;
+        // M-9: Compute canonical resource_digest BEFORE redacting secrets from the persisted text!
         let digest = if rec.resource_digest.trim().is_empty() {
             canonical_resource_digest(&rec.resource)
         } else {
             rec.resource_digest.clone()
         };
+        let safe_resource = redact_secrets(&rec.resource).text;
         self.conn.execute(
             "INSERT INTO sentinel_approvals(
                 id, category, action, resource, resource_digest, space_slug, bot_slug, session_id,
@@ -678,7 +1136,7 @@ impl StateDb {
                 rec.id,
                 rec.category,
                 rec.action,
-                rec.resource,
+                safe_resource,
                 digest,
                 rec.space_slug,
                 rec.bot_slug,
@@ -816,6 +1274,68 @@ impl StateDb {
         self.get_sentinel_approval(id)
     }
 
+    /// L-8: Finds an existing unexpired `pending` approval matching all 6 binding fields
+    /// so repeated calls reuse the same pending ID instead of piling up duplicate rows.
+    pub fn find_existing_pending_sentinel_approval(
+        &self,
+        category: &str,
+        action: &str,
+        resource_digest: &str,
+        session_id: Option<&str>,
+        space_slug: Option<&str>,
+        bot_slug: Option<&str>,
+    ) -> Result<Option<SentinelApprovalRecord>, StoreError> {
+        let _ = self.expire_stale_sentinel_approvals()?;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, category, action, resource, resource_digest, space_slug, bot_slug, session_id,
+                        provenance_tier, tainted, risk_bps, summary, scope, status, consumed,
+                        decided_by, decision_note, expires_at, receipt_hash, created_at, updated_at
+                 FROM sentinel_approvals
+                 WHERE status = 'pending'
+                   AND category = ?1
+                   AND action = ?2
+                   AND resource_digest = ?3
+                   AND bot_slug IS ?4
+                   AND space_slug IS ?5
+                   AND session_id IS ?6
+                 ORDER BY updated_at DESC
+                 LIMIT 1",
+                params![
+                    category,
+                    action,
+                    resource_digest,
+                    bot_slug,
+                    space_slug,
+                    session_id
+                ],
+                row_to_sentinel,
+            )
+            .optional()?)
+    }
+
+    /// M-8: Read-only check for an approved matching Sentinel grant (NEVER marks `Once` consumed).
+    pub fn peek_matching_sentinel_approval(
+        &self,
+        category: &str,
+        action: &str,
+        resource_digest: &str,
+        session_id: Option<&str>,
+        space_slug: Option<&str>,
+        bot_slug: Option<&str>,
+    ) -> Result<Option<SentinelApprovalRecord>, StoreError> {
+        self.find_matching_sentinel_approval_inner(
+            category,
+            action,
+            resource_digest,
+            session_id,
+            space_slug,
+            bot_slug,
+            false,
+        )
+    }
+
     /// H2: Strict grant matching bound to `(category, action, resource_digest, bot_slug, space_slug, session_id)`.
     /// - `Once` / `Timed15m`: exact equality on ALL 6 fields (never treats `None` session as wildcard!).
     /// - `Session`: exact equality on `(category, action, bot_slug, space_slug, session_id)` with `session_id.is_some()`.
@@ -830,6 +1350,28 @@ impl StateDb {
         session_id: Option<&str>,
         space_slug: Option<&str>,
         bot_slug: Option<&str>,
+    ) -> Result<Option<SentinelApprovalRecord>, StoreError> {
+        self.find_matching_sentinel_approval_inner(
+            category,
+            action,
+            resource_digest,
+            session_id,
+            space_slug,
+            bot_slug,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn find_matching_sentinel_approval_inner(
+        &self,
+        category: &str,
+        action: &str,
+        resource_digest: &str,
+        session_id: Option<&str>,
+        space_slug: Option<&str>,
+        bot_slug: Option<&str>,
+        consume_once: bool,
     ) -> Result<Option<SentinelApprovalRecord>, StoreError> {
         self.with_savepoint("sp_sentinel_consume", |conn| {
             let now = now_iso();
@@ -883,13 +1425,15 @@ impl StateDb {
                     break;
                 }
             }
-            if let Some(ref mut rec) = matched {
-                if rec.scope == ApprovalScope::Once {
-                    conn.execute(
-                        "UPDATE sentinel_approvals SET consumed = 1, updated_at = ?2 WHERE id = ?1",
-                        params![rec.id, now],
-                    )?;
-                    rec.consumed = true;
+            if consume_once {
+                if let Some(ref mut rec) = matched {
+                    if rec.scope == ApprovalScope::Once {
+                        conn.execute(
+                            "UPDATE sentinel_approvals SET consumed = 1, updated_at = ?2 WHERE id = ?1",
+                            params![rec.id, now],
+                        )?;
+                        rec.consumed = true;
+                    }
                 }
             }
             Ok(matched)
@@ -952,6 +1496,21 @@ impl StateDb {
             |r| r.get(0),
         )?;
         Ok(c.max(0) as usize)
+    }
+
+    /// M-1: Owner-explicitly clears taint flags for the given session/bot keys.
+    pub fn clear_turn_taint(&self, session_ids: &[String]) -> Result<usize, StoreError> {
+        let now = now_iso();
+        let mut total = 0usize;
+        for sid in session_ids {
+            let changed = self.conn.execute(
+                "UPDATE turn_taint_state SET tainted = 0, updated_at = ?2
+                 WHERE session_id = ?1 AND tainted = 1",
+                params![sid, now],
+            )?;
+            total += changed;
+        }
+        Ok(total)
     }
 
     // ---- D3: Vault Metadata (ZERO raw secrets!) ----
@@ -1037,9 +1596,27 @@ impl StateDb {
             let bh = BotHome::new(home_root.clone());
             let lock_path = home_root.join(ACTIVITY_HEAD_LOCK_FILE_NAME);
             return bh.with_private_file_lock(&lock_path, "activity log", || {
+                let key_path = home_root.join(ACTIVITY_KEY_FILE_NAME);
+                let key_existed_before =
+                    key_path.exists() || fs::symlink_metadata(&key_path).is_ok();
                 let key = load_or_create_activity_key(home_root)?;
                 self.with_savepoint("sp_activity_append", |conn| {
-                    let (seq, row_count, prev_hash) = read_activity_tail(conn)?;
+                    // H-2: Verify external head + secondary HWM BEFORE inserting so an ordinary
+                    // append NEVER overwrites prior deletion/truncation/wipe/head-tamper evidence!
+                    let (db_max_seq, db_count, db_last_hash) = read_activity_db_stats(conn)?;
+                    let head_state = read_activity_head_state(home_root, &key);
+                    let hwm_state = read_activity_hwm_state(conn, &key);
+                    let (tamper_detected, tamper_reason) = merge_tamper_latch(
+                        &head_state,
+                        &hwm_state,
+                        db_max_seq,
+                        db_count,
+                        &db_last_hash,
+                        key_existed_before,
+                    );
+
+                    let seq = db_max_seq + 1;
+                    let prev_hash = db_last_hash;
                     let clean_summary = redact_secrets(&ev.summary).text;
                     let created_at = now_iso();
                     let entry_hash = compute_activity_hash_keyed(
@@ -1079,7 +1656,24 @@ impl StateDb {
                             created_at,
                         ],
                     )?;
-                    write_activity_head(home_root, &key, seq, row_count + 1, &entry_hash)?;
+                    write_activity_hwm(
+                        conn,
+                        &key,
+                        seq,
+                        db_count + 1,
+                        &entry_hash,
+                        tamper_detected,
+                        tamper_reason.as_deref(),
+                    )?;
+                    write_activity_head(
+                        home_root,
+                        &key,
+                        seq,
+                        db_count + 1,
+                        &entry_hash,
+                        tamper_detected,
+                        tamper_reason.as_deref(),
+                    )?;
                     Ok(ActivityLogEntry {
                         seq,
                         prev_hash,
@@ -1197,35 +1791,32 @@ impl StateDb {
     ///    truncation, full wipe, forged appends, `NULL`/`""` swaps, and `|` shifts.
     pub fn verify_activity_chain(&self) -> Result<ActivityChainVerification, StoreError> {
         let home_opt = self.home_root_dir();
-        let (key_opt, head_opt) = if let Some(ref home_root) = home_opt {
-            (
-                load_activity_key_existing(home_root)?,
-                read_activity_head(home_root)?,
-            )
+        let key_opt = if let Some(ref home_root) = home_opt {
+            load_activity_key_existing(home_root)?
         } else {
-            (Some(IN_MEMORY_ACTIVITY_KEY), None)
+            Some(IN_MEMORY_ACTIVITY_KEY)
         };
-
-        let mut stmt = self.conn.prepare(
-            "SELECT seq, prev_hash, entry_hash, space_slug, bot_slug, actor,
-                    category, action, provenance_tier, safety_verdict, summary,
-                    receipt_hash, created_at
-             FROM activity_log
-             ORDER BY seq ASC",
-        )?;
-        let rows = stmt.query_map([], row_to_activity)?;
-        let mut expected_seq = 1i64;
-        let mut expected_prev = ACTIVITY_GENESIS_HASH.to_string();
-        let mut checked = 0usize;
 
         let verify_key = match (key_opt, home_opt.is_some()) {
             (Some(k), _) => k,
             (None, true) => {
-                // Check if DB has rows or head checkpoint exists without key
                 let row_count: i64 =
                     self.conn
                         .query_row("SELECT COUNT(*) FROM activity_log", [], |r| r.get(0))?;
-                if row_count == 0 && head_opt.is_none() {
+                let head_exists = home_opt.as_ref().is_some_and(|hr| {
+                    let hp = hr.join(ACTIVITY_HEAD_FILE_NAME);
+                    hp.exists() || fs::symlink_metadata(&hp).is_ok()
+                });
+                let hwm_exists: bool = self
+                    .conn
+                    .query_row(
+                        "SELECT 1 FROM state_meta WHERE key = ?1",
+                        params![ACTIVITY_HWM_META_KEY],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if row_count == 0 && !head_exists && !hwm_exists {
                     return Ok(ActivityChainVerification {
                         ok: true,
                         entries_checked: 0,
@@ -1240,7 +1831,7 @@ impl StateDb {
                     ok: false,
                     entries_checked: 0,
                     external_head_verified: false,
-                    expected_count: head_opt.as_ref().map(|h| h.row_count),
+                    expected_count: None,
                     first_bad_seq: Some(1),
                     reason: Some("missing activity.key for non-empty log or checkpoint".into()),
                     tip_hash: None,
@@ -1249,45 +1840,107 @@ impl StateDb {
             (None, false) => IN_MEMORY_ACTIVITY_KEY,
         };
 
-        // If on disk and `activity.key` exists, `activity-head.json` MUST exist and verify!
         let mut expected_count: Option<usize> = None;
         let mut external_head_verified = false;
-        if home_opt.is_some() {
-            let Some(ref cp) = head_opt else {
-                return Ok(ActivityChainVerification {
-                    ok: false,
-                    entries_checked: 0,
-                    external_head_verified: false,
-                    expected_count: None,
-                    first_bad_seq: Some(1),
-                    reason: Some(
-                        "missing external activity-head.json checkpoint (possible deletion/reset)"
-                            .into(),
-                    ),
-                    tip_hash: None,
-                });
-            };
-            let exp_hmac = compute_head_hmac(
-                &verify_key,
-                cp.version,
-                cp.last_seq,
-                cp.row_count,
-                &cp.last_entry_hash,
-            );
-            if cp.version != 2 || !constant_time_eq(cp.hmac.as_bytes(), exp_hmac.as_bytes()) {
-                return Ok(ActivityChainVerification {
-                    ok: false,
-                    entries_checked: 0,
-                    external_head_verified: false,
-                    expected_count: Some(cp.row_count),
-                    first_bad_seq: None,
-                    reason: Some("external activity-head.json HMAC verification failed".into()),
-                    tip_hash: Some(cp.last_entry_hash.clone()),
-                });
+        let mut head_cp_valid: Option<ActivityHeadCheckpoint> = None;
+        let mut hwm_cp_valid: Option<ActivityHeadCheckpoint> = None;
+
+        if let Some(ref home_root) = home_opt {
+            match read_activity_head_state(home_root, &verify_key) {
+                CheckpointState::Missing => {
+                    return Ok(ActivityChainVerification {
+                        ok: false,
+                        entries_checked: 0,
+                        external_head_verified: false,
+                        expected_count: None,
+                        first_bad_seq: Some(1),
+                        reason: Some(
+                            "missing external activity-head.json checkpoint (possible deletion/reset)"
+                                .into(),
+                        ),
+                        tip_hash: None,
+                    });
+                }
+                CheckpointState::Corrupt(r) => {
+                    return Ok(ActivityChainVerification {
+                        ok: false,
+                        entries_checked: 0,
+                        external_head_verified: false,
+                        expected_count: None,
+                        first_bad_seq: None,
+                        reason: Some(r),
+                        tip_hash: None,
+                    });
+                }
+                CheckpointState::Valid(cp) => {
+                    expected_count = Some(cp.row_count);
+                    if cp.tamper_detected {
+                        return Ok(ActivityChainVerification {
+                            ok: false,
+                            entries_checked: 0,
+                            external_head_verified: false,
+                            expected_count: Some(cp.row_count),
+                            first_bad_seq: None,
+                            reason: Some(format!(
+                                "persistent_tamper_latched: {}",
+                                cp.tamper_reason
+                                    .as_deref()
+                                    .unwrap_or("prior tampering detected")
+                            )),
+                            tip_hash: Some(cp.last_entry_hash),
+                        });
+                    }
+                    head_cp_valid = Some(cp);
+                    external_head_verified = true;
+                }
             }
-            expected_count = Some(cp.row_count);
-            external_head_verified = true;
+
+            match read_activity_hwm_state(&self.conn, &verify_key) {
+                CheckpointState::Missing => {}
+                CheckpointState::Corrupt(r) => {
+                    return Ok(ActivityChainVerification {
+                        ok: false,
+                        entries_checked: 0,
+                        external_head_verified: false,
+                        expected_count,
+                        first_bad_seq: None,
+                        reason: Some(r),
+                        tip_hash: None,
+                    });
+                }
+                CheckpointState::Valid(h) => {
+                    if h.tamper_detected {
+                        return Ok(ActivityChainVerification {
+                            ok: false,
+                            entries_checked: 0,
+                            external_head_verified: false,
+                            expected_count: Some(h.row_count),
+                            first_bad_seq: None,
+                            reason: Some(format!(
+                                "persistent_tamper_latched: {}",
+                                h.tamper_reason
+                                    .as_deref()
+                                    .unwrap_or("prior tampering detected")
+                            )),
+                            tip_hash: Some(h.last_entry_hash),
+                        });
+                    }
+                    hwm_cp_valid = Some(h);
+                }
+            }
         }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, prev_hash, entry_hash, space_slug, bot_slug, actor,
+                    category, action, provenance_tier, safety_verdict, summary,
+                    receipt_hash, created_at
+             FROM activity_log
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_activity)?;
+        let mut expected_seq = 1i64;
+        let mut expected_prev = ACTIVITY_GENESIS_HASH.to_string();
+        let mut checked = 0usize;
 
         for r in rows {
             let e = r?;
@@ -1347,8 +2000,8 @@ impl StateDb {
             expected_seq += 1;
         }
 
-        if let Some(cp) = head_opt {
-            let actual_last_seq = expected_seq - 1;
+        let actual_last_seq = expected_seq - 1;
+        if let Some(cp) = head_cp_valid {
             if checked != cp.row_count
                 || actual_last_seq != cp.last_seq
                 || !constant_time_eq(expected_prev.as_bytes(), cp.last_entry_hash.as_bytes())
@@ -1362,6 +2015,25 @@ impl StateDb {
                     reason: Some(format!(
                         "activity_log head mismatch vs activity-head.json (actual count={checked}/seq={actual_last_seq}, expected count={}/seq={})",
                         cp.row_count, cp.last_seq
+                    )),
+                    tip_hash: Some(expected_prev),
+                });
+            }
+        }
+        if let Some(h) = hwm_cp_valid {
+            if checked != h.row_count
+                || actual_last_seq != h.last_seq
+                || !constant_time_eq(expected_prev.as_bytes(), h.last_entry_hash.as_bytes())
+            {
+                return Ok(ActivityChainVerification {
+                    ok: false,
+                    entries_checked: checked,
+                    external_head_verified: false,
+                    expected_count: Some(h.row_count),
+                    first_bad_seq: Some(actual_last_seq + 1),
+                    reason: Some(format!(
+                        "activity_log mismatch vs state_meta activity_chain_hwm (actual count={checked}/seq={actual_last_seq}, expected count={}/seq={})",
+                        h.row_count, h.last_seq
                     )),
                     tip_hash: Some(expected_prev),
                 });
@@ -1857,9 +2529,16 @@ mod tests {
                 INSERT INTO goals(slug, space_slug, title, file_path, created_at, updated_at)
                 VALUES ('ship', 'alpha', 'Legacy Goal', '/tmp/ship.md', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
                 DELETE FROM activity_log;
-                INSERT INTO activity_log(seq, prev_hash, entry_hash, space_slug, bot_slug, actor, category, action, provenance_tier, safety_verdict, summary, receipt_hash, created_at)
-                VALUES (1, '0000000000000000000000000000000000000000000000000000000000000000', 'legacyhash', 'alpha', 'a', 'owner', 'goal', 'create', 'user_direct', 'allow', 'legacy entry', NULL, '2026-01-01T00:00:00Z');
-                DELETE FROM state_meta WHERE key = 'wave45_v9_enhancements_v2';",
+                DELETE FROM state_meta WHERE key IN ('wave45_v9_enhancements_v2', 'wave45_v9_enhancements_v3', 'activity_chain_hwm');",
+            )
+            .unwrap();
+            let v1_hash = sha256_hex(
+                b"v1|1|0000000000000000000000000000000000000000000000000000000000000000|alpha|a|owner|goal|create|user_direct|allow|legacy entry||2026-01-01T00:00:00Z",
+            );
+            conn.execute(
+                "INSERT INTO activity_log(seq, prev_hash, entry_hash, space_slug, bot_slug, actor, category, action, provenance_tier, safety_verdict, summary, receipt_hash, created_at)
+                 VALUES (1, '0000000000000000000000000000000000000000000000000000000000000000', ?1, 'alpha', 'a', 'owner', 'goal', 'create', 'user_direct', 'allow', 'legacy entry', NULL, '2026-01-01T00:00:00Z')",
+                params![v1_hash],
             )
             .unwrap();
             let _ = fs::remove_file(home.root.join(ACTIVITY_KEY_FILE_NAME));
@@ -2180,5 +2859,205 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn activity_tamper_latches_persistently_across_subsequent_appends_h2() {
+        let ev = |s: &str| NewActivityEvent {
+            space_slug: Some("alpha".into()),
+            bot_slug: Some("coder".into()),
+            actor: "owner".into(),
+            category: "test".into(),
+            action: "act".into(),
+            provenance_tier: "user_direct".into(),
+            safety_verdict: "allow".into(),
+            summary: s.into(),
+            receipt_hash: None,
+        };
+        for case in 0..6 {
+            let dir = std::env::temp_dir()
+                .join(format!("jeo-store-h2-{case}-{}", random_hex(6).unwrap()));
+            fs::create_dir_all(&dir).unwrap();
+            let db = StateDb::open(&dir.join("state.db")).unwrap();
+            db.append_activity_log(&ev("one")).unwrap();
+            db.append_activity_log(&ev("two")).unwrap();
+            assert!(db.verify_activity_chain().unwrap().ok);
+
+            match case {
+                0 => {
+                    // Delete last row
+                    db.conn
+                        .execute("DELETE FROM activity_log WHERE seq = 2", [])
+                        .unwrap();
+                }
+                1 => {
+                    // Truncate table (delete seq >= 2)
+                    db.conn
+                        .execute("DELETE FROM activity_log WHERE seq >= 2", [])
+                        .unwrap();
+                }
+                2 => {
+                    // Wipe table
+                    db.conn.execute("DELETE FROM activity_log", []).unwrap();
+                }
+                3 => {
+                    // Delete head file
+                    let _ = fs::remove_file(dir.join(ACTIVITY_HEAD_FILE_NAME));
+                }
+                4 => {
+                    // Modify head file
+                    fs::write(dir.join(ACTIVITY_HEAD_FILE_NAME), "{corrupt").unwrap();
+                }
+                _ => {
+                    // Wipe table + delete head file
+                    db.conn.execute("DELETE FROM activity_log", []).unwrap();
+                    let _ = fs::remove_file(dir.join(ACTIVITY_HEAD_FILE_NAME));
+                }
+            }
+            // Normal subsequent logged action MUST NOT clear tamper evidence!
+            db.append_activity_log(&ev("after")).unwrap();
+            let ver = db.verify_activity_chain().unwrap();
+            assert!(
+                !ver.ok,
+                "case {case}: append hid prior tampering! ver={ver:?}"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn tampered_pass1_v9_upgrade_latches_m2_and_backfills_l9_and_redacts_m9() {
+        let dir = std::env::temp_dir().join(format!("jeo-store-m2-{}", random_hex(6).unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        let db = StateDb::open(&db_path).unwrap();
+        // Simulate Pass-1 state: remove v2/v3 markers & activity.key/head/hwm, insert tampered v1 row
+        db.conn
+            .execute(
+                "DELETE FROM state_meta WHERE key IN ('wave45_v9_enhancements_v2','wave45_v9_enhancements_v3','activity_chain_hwm')",
+                [],
+            )
+            .unwrap();
+        db.conn.execute("DELETE FROM activity_log", []).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO activity_log(seq, prev_hash, entry_hash, actor, category, action, provenance_tier, safety_verdict, summary, created_at)
+                 VALUES (1, ?1, 'bad_v1_sha256', 'owner', 'test', 'act', 'user_direct', 'allow', 'tampered', '2026-01-01T00:00:00Z')",
+                params![ACTIVITY_GENESIS_HASH],
+            )
+            .unwrap();
+        // Also insert Pass-1 approved grant with NULL expires_at (L-9) and raw secret (M-9)
+        db.conn
+            .execute(
+                "INSERT INTO sentinel_approvals(id, category, action, resource, resource_digest, provenance_tier, tainted, risk_bps, summary, scope, status, consumed, expires_at, created_at, updated_at)
+                 VALUES ('apr_legacy', 'worker_start', 'worker_start', 'echo sk-ant-api03-SUPERSECRET123456', '', 'untrusted', 1, 6000, 's', 'space', 'approved', 0, NULL, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                [],
+            )
+            .unwrap();
+        drop(db);
+
+        let reopened = StateDb::open(&db_path).unwrap();
+        let ver = reopened.verify_activity_chain().unwrap();
+        assert!(
+            !ver.ok,
+            "tampered Pass-1 v9 must fail verify-chain: {ver:?}"
+        );
+        assert!(
+            ver.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("prior_v1_tamper_detected")),
+            "expected prior_v1_tamper_detected, got: {ver:?}"
+        );
+
+        let leg = reopened
+            .get_sentinel_approval("apr_legacy")
+            .unwrap()
+            .unwrap();
+        assert!(leg.expires_at.is_some(), "L-9 expires_at backfill missing");
+        assert!(
+            !leg.resource.contains("SUPERSECRET123456"),
+            "M-9 resource not redacted: {}",
+            leg.resource
+        );
+        assert!(!leg.resource_digest.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sentinel_insert_redacts_after_digest_and_peek_does_not_consume_m8_m9_l8() {
+        let dir = std::env::temp_dir().join(format!("jeo-store-m89-{}", random_hex(6).unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = StateDb::open(&dir.join("state.db")).unwrap();
+        let raw_res =
+            "curl -H 'Authorization: Bearer sk-ant-api03-SECRETTOKEN999999' https://example.com";
+        let expected_digest = canonical_resource_digest(raw_res);
+        db.insert_sentinel_approval(&SentinelApprovalRecord {
+            id: "apr_peek".into(),
+            category: "browser_mutation".into(),
+            action: "auth_click".into(),
+            resource: raw_res.into(),
+            resource_digest: expected_digest.clone(),
+            space_slug: Some("alpha".into()),
+            bot_slug: Some("web".into()),
+            session_id: Some("bot:web".into()),
+            provenance_tier: "untrusted".into(),
+            tainted: true,
+            risk_bps: 7000,
+            summary: "click".into(),
+            scope: ApprovalScope::Once,
+            status: ApprovalDecisionStatus::Pending,
+            consumed: false,
+            decided_by: None,
+            decision_note: None,
+            expires_at: None,
+            receipt_hash: None,
+            created_at: "2026-01-01T00:00:00.000Z".into(),
+            updated_at: "2026-01-01T00:00:00.000Z".into(),
+        })
+        .unwrap();
+        let stored = db.get_sentinel_approval("apr_peek").unwrap().unwrap();
+        assert_eq!(stored.resource_digest, expected_digest);
+        assert!(!stored.resource.contains("SECRETTOKEN999999"));
+
+        // L-8: Dedup finds existing pending row
+        let dup = db
+            .find_existing_pending_sentinel_approval(
+                "browser_mutation",
+                "auth_click",
+                &expected_digest,
+                Some("bot:web"),
+                Some("alpha"),
+                Some("web"),
+            )
+            .unwrap();
+        assert_eq!(dup.as_ref().map(|r| r.id.as_str()), Some("apr_peek"));
+
+        // M-8: Approve Once and peek -> does NOT consume!
+        db.decide_sentinel_approval(
+            "apr_peek",
+            true,
+            ApprovalScope::Once,
+            "owner",
+            None,
+            Some("2099-01-01T00:00:00.000Z"),
+        )
+        .unwrap();
+        let peeked = db
+            .peek_matching_sentinel_approval(
+                "browser_mutation",
+                "auth_click",
+                &expected_digest,
+                Some("bot:web"),
+                Some("alpha"),
+                Some("web"),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!peeked.consumed);
+        let again = db.get_sentinel_approval("apr_peek").unwrap().unwrap();
+        assert!(!again.consumed);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

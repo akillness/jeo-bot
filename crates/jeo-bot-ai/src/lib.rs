@@ -5545,12 +5545,29 @@ pub(crate) fn run_cli_bounded(
     timeout_secs: u64,
 ) -> Result<CliOutput, AiError> {
     let effective_env = crate::cli_agents::env_with_bin_dir_in_path(bin, clean_env);
-    let (sb_mode, sb_egress) =
-        jeo_bot_store::resolve_effective_sandbox_config(None).map_err(|e| AiError::Cli {
+    let jeo_home = effective_env
+        .get("JEO_BOT_HOME")
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(jeo_bot_store::BotHome::resolve_default);
+    let bot_hint = effective_env.get("JEO_BOT_TURN_SLUG").map(String::as_str);
+    let space_sb = jeo_bot_store::resolve_sandbox_mode_for_home(&jeo_home, bot_hint, None)
+        .map_err(|e| AiError::Cli {
             provider,
             message: e.to_string(),
             retryable: false,
         })?;
+    // M-5: Provider CLIs default to `Allow` egress when `JEO_BOT_SANDBOX_EGRESS` is unset
+    // (still enforcing OS file/secret isolation and honoring explicit env overrides).
+    let (sb_mode, sb_egress) = jeo_bot_store::resolve_effective_sandbox_config_with_default_egress(
+        space_sb,
+        jeo_bot_types::SandboxEgressPolicy::Allow,
+    )
+    .map_err(|e| AiError::Cli {
+        provider,
+        message: e.to_string(),
+        retryable: false,
+    })?;
     let ws = cwd
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok())
@@ -5566,7 +5583,6 @@ pub(crate) fn run_cli_bounded(
             extra_allow.push(std::path::PathBuf::from(v));
         }
     }
-    let jeo_home = jeo_bot_store::BotHome::resolve_default();
     let prepared = jeo_bot_store::prepare_sandboxed_command(
         sb_mode,
         sb_egress,

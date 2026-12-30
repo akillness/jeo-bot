@@ -1049,21 +1049,8 @@ impl BotOrchestrator {
             Some(&hook.bot_slug),
             None,
         )?;
-        if matches!(
-            screen.verdict,
-            jeo_bot_types::SafetyVerdict::Deny | jeo_bot_types::SafetyVerdict::RequireApproval
-        ) {
-            let (code, reason) = if screen.verdict == jeo_bot_types::SafetyVerdict::Deny {
-                (403, "blocked_by_hatch_safety".to_string())
-            } else {
-                (
-                    202,
-                    format!(
-                        "approval_required:{}",
-                        screen.approval_id.as_deref().unwrap_or("pending")
-                    ),
-                )
-            };
+        if screen.verdict == jeo_bot_types::SafetyVerdict::Deny {
+            let reason = "blocked_by_hatch_safety".to_string();
             let db_rej = self.home.open_db()?;
             let call = WebhookCallRecord {
                 call_id: call_id.clone(),
@@ -1088,19 +1075,83 @@ impl BotOrchestrator {
                 provenance_tier: "untrusted".to_string(),
                 safety_verdict: screen.verdict.as_str().to_string(),
                 summary: format!(
-                    "hook={} call={} status={} reason={reason}",
-                    hook.hook_id, call_id, code
+                    "hook={} call={} status=403 reason={reason}",
+                    hook.hook_id, call_id
                 ),
                 receipt_hash: Some(screen.receipt_sha256.clone()),
             });
             return Ok(WebhookIngestResult {
-                status_code: code,
+                status_code: 403,
                 call_id: Some(call_id),
                 state: WebhookCallState::Refused,
                 reason,
                 run_id: None,
                 envelope_file: None,
                 fenced_preview: None,
+            });
+        }
+
+        // L-8: On `RequireApproval`, save the scrubbed 0600 envelope and insert a `Paused`
+        // call row tied to `approval_required:<id>` so approving delivers the held call cleanly!
+        if screen.verdict == jeo_bot_types::SafetyVerdict::RequireApproval {
+            let apr_id = screen.approval_id.as_deref().unwrap_or("pending");
+            let reason = format!("approval_required:{apr_id}");
+            let rel_file = format!("{call_id}.json");
+            let env_path = self
+                .home
+                .bot_dir(&hook.bot_slug)
+                .join("webhook-calls")
+                .join(&rel_file);
+            let fenced_preview = fence_untrusted_webhook_text(&screen.fenced_text);
+            let env_payload = json!({
+                "call_id": call_id,
+                "hook_id": hook.hook_id,
+                "adapter": hook.adapter.as_str(),
+                "epoch": delivery_epoch,
+                "subject": match_res.subject,
+                "normalized_event": normalized_event,
+                "fenced_preview": fenced_preview,
+                "headers": clean_headers,
+                "body": clean_body,
+            });
+            write_private_file(&env_path, &serde_json::to_vec_pretty(&env_payload)?)?;
+            let db_hold = self.home.open_db()?;
+            let call = WebhookCallRecord {
+                call_id: call_id.clone(),
+                hook_id: hook.hook_id.clone(),
+                bot_slug: hook.bot_slug.clone(),
+                state: WebhookCallState::Paused,
+                epoch: delivery_epoch,
+                run_id: None,
+                subject: match_res.subject.clone(),
+                envelope_path: Some(rel_file.clone()),
+                reason: Some(reason.clone()),
+                received_at: ts.clone(),
+                updated_at: ts,
+            };
+            let _ = db_hold.insert_webhook_call(&call);
+            let _ = db_hold.append_activity_log(&jeo_bot_store::NewActivityEvent {
+                space_slug: None,
+                bot_slug: Some(hook.bot_slug.clone()),
+                actor: format!("webhook:{}", hook.adapter),
+                category: "webhook".to_string(),
+                action: "ingest_held".to_string(),
+                provenance_tier: "untrusted".to_string(),
+                safety_verdict: screen.verdict.as_str().to_string(),
+                summary: format!(
+                    "hook={} call={} status=202 reason={reason}",
+                    hook.hook_id, call_id
+                ),
+                receipt_hash: Some(screen.receipt_sha256.clone()),
+            });
+            return Ok(WebhookIngestResult {
+                status_code: 202,
+                call_id: Some(call_id),
+                state: WebhookCallState::Paused,
+                reason,
+                run_id: None,
+                envelope_file: Some(rel_file),
+                fenced_preview: Some(fenced_preview),
             });
         }
 
@@ -1295,6 +1346,143 @@ impl BotOrchestrator {
             )));
         }
         Ok(db.update_webhook_call_state(call_id, next, None, reason)?)
+    }
+
+    /// L-8: Delivers any `Paused` webhook call(s) held pending `approval_required:<approval_id>`
+    /// through valid Rattle FSM steps (`Paused -> Queued -> Delivered -> Started`).
+    pub fn webhook_deliver_approved_call(&self, approval_id: &str) -> Result<usize, BotsError> {
+        let target_reason = format!("approval_required:{approval_id}");
+        let db = self.home.open_db()?;
+        let paused = db.list_webhook_calls_by_state(WebhookCallState::Paused, 200)?;
+        drop(db);
+        let mut delivered = 0usize;
+        for call in paused {
+            if call.reason.as_deref() != Some(target_reason.as_str()) {
+                continue;
+            }
+            let db = self.home.open_db()?;
+            let hook_opt = db.get_webhook_hook(&call.hook_id)?;
+            drop(db);
+            let Some(hook) = hook_opt else {
+                let _ = self.webhook_transition_call(
+                    &call.call_id,
+                    WebhookCallState::Cancelled,
+                    Some("hook_missing_on_approval"),
+                );
+                continue;
+            };
+            if hook.state != WebhookHookState::Live || hook.epoch != call.epoch {
+                let _ = self.webhook_transition_call(
+                    &call.call_id,
+                    WebhookCallState::Cancelled,
+                    Some("hook_inactive_or_stale_epoch"),
+                );
+                continue;
+            }
+            let preview = call
+                .envelope_path
+                .as_deref()
+                .filter(|f| !f.contains('/') && !f.contains('\\') && !f.contains(".."))
+                .and_then(|fname| {
+                    fs::read_to_string(
+                        self.home
+                            .bot_dir(&hook.bot_slug)
+                            .join("webhook-calls")
+                            .join(fname),
+                    )
+                    .ok()
+                })
+                .and_then(|raw| {
+                    serde_json::from_str::<Value>(&raw)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("fenced_preview")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .or_else(|| Some(fence_untrusted_webhook_text(&raw)))
+                })
+                .unwrap_or_else(|| fence_untrusted_webhook_text("{}"));
+
+            let _ = self.webhook_transition_call(
+                &call.call_id,
+                WebhookCallState::Queued,
+                Some("approval_granted"),
+            )?;
+            let _ = self.webhook_transition_call(
+                &call.call_id,
+                WebhookCallState::Delivered,
+                Some("approval_granted"),
+            )?;
+            let _ = self.webhook_transition_call(
+                &call.call_id,
+                WebhookCallState::Started,
+                Some("approval_delivered"),
+            )?;
+            match self.dispatch_task_for_webhook_call(
+                &hook,
+                &call.call_id,
+                call.subject.as_deref(),
+                &preview,
+                None,
+                false,
+            ) {
+                Ok(run_id) => {
+                    let db = self.home.open_db()?;
+                    let _ = db.update_webhook_call_envelope_and_run(
+                        &call.call_id,
+                        call.envelope_path.as_deref(),
+                        Some(&run_id),
+                    );
+                    let _ = db.append_activity_log(&jeo_bot_store::NewActivityEvent {
+                        space_slug: None,
+                        bot_slug: Some(hook.bot_slug.clone()),
+                        actor: "sentinel".to_string(),
+                        category: "webhook".to_string(),
+                        action: "approved_delivered".to_string(),
+                        provenance_tier: "untrusted".to_string(),
+                        safety_verdict: "quarantine_fence".to_string(),
+                        summary: format!(
+                            "delivered approved webhook call {} ({run_id}) for approval {approval_id}",
+                            call.call_id
+                        ),
+                        receipt_hash: None,
+                    });
+                    delivered += 1;
+                }
+                Err(e) => {
+                    let _ = self.webhook_transition_call(
+                        &call.call_id,
+                        WebhookCallState::Failed,
+                        Some(&e.to_string()),
+                    );
+                }
+            }
+        }
+        Ok(delivered)
+    }
+
+    /// L-8: Cancels any `Paused` webhook call(s) held pending a denied `approval_id`.
+    pub fn webhook_cancel_denied_call(&self, approval_id: &str) -> Result<usize, BotsError> {
+        let target_reason = format!("approval_required:{approval_id}");
+        let db = self.home.open_db()?;
+        let paused = db.list_webhook_calls_by_state(WebhookCallState::Paused, 200)?;
+        drop(db);
+        let mut cancelled = 0usize;
+        for call in paused {
+            if call.reason.as_deref() == Some(target_reason.as_str())
+                && self
+                    .webhook_transition_call(
+                        &call.call_id,
+                        WebhookCallState::Cancelled,
+                        Some("approval_denied"),
+                    )
+                    .is_ok()
+            {
+                cancelled += 1;
+            }
+        }
+        Ok(cancelled)
     }
 }
 
@@ -1566,9 +1754,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(res.status_code, 202);
-        assert_eq!(res.state, WebhookCallState::Refused);
+        assert_eq!(res.state, WebhookCallState::Paused);
+        assert!(res.envelope_file.is_some());
         assert!(res.run_id.is_none());
         assert!(res.reason.starts_with("approval_required:"));
+        let held_apr_id = res
+            .reason
+            .strip_prefix("approval_required:")
+            .unwrap()
+            .to_string();
 
         let acts = orch
             .activity_list(Some("webhook"), None, Some("whsec"), 10)
@@ -1576,6 +1770,19 @@ mod tests {
         assert!(acts
             .iter()
             .any(|a| a.safety_verdict == "require_approval" && a.receipt_hash.is_some()));
+
+        // H-3: Uppercase --bot WHSEC is rejected strictly!
+        let upper_err = orch
+            .orch_worker_start(&crate::WorkerStartRequest {
+                bot_slug: "WHSEC".into(),
+                command: "echo hi".into(),
+                worktree_path: ws.to_string_lossy().to_string(),
+                wait: true,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(upper_err.to_string().contains("invalid bot slug"));
+
         let wrk_err = orch
             .orch_worker_start(&crate::WorkerStartRequest {
                 bot_slug: "whsec".into(),
@@ -1586,6 +1793,30 @@ mod tests {
             })
             .unwrap_err();
         assert!(wrk_err.to_string().contains("sentinel_approval_required:"));
+
+        // L-8: Approving the held `202` webhook approval delivers the paused call & links task:<id>!
+        orch.approval_decide(
+            &held_apr_id,
+            true,
+            jeo_bot_types::ApprovalScope::Once,
+            "owner",
+            Some("deliver"),
+        )
+        .unwrap();
+        let calls = orch.webhook_calls(Some(&hook.hook_id), 10).unwrap();
+        let call_after = calls
+            .iter()
+            .find(|c| c.call_id == res.call_id.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(call_after.state, WebhookCallState::Started);
+        assert!(
+            call_after
+                .run_id
+                .as_deref()
+                .is_some_and(|r| r.starts_with("task:")),
+            "expected linked task run_id after approval: {call_after:?}"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

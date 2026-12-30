@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
+use std::sync::OnceLock;
 
 pub const LINKER_PREFIX_BYTES: [u8; 3] = [76, 68, 95]; // "LD_"
 pub const FORBIDDEN_ENV_PREFIXES: [&str; 4] = ["DISCORD_", "TELEGRAM_", "SLACK_", "LD_"];
@@ -1045,7 +1046,211 @@ fn scrub_email(line: &str) -> (String, usize) {
     (out, count)
 }
 
+const PRE_TOKEN_OR_JWT: u8 = 1;
+const PRE_HINT: u8 = 2;
+const PRE_PEM: u8 = 4;
+const PRE_SCHEME: u8 = 8;
+const PRE_NON_ASCII: u8 = 16;
+
+const LOWER_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = if i >= b'A' as usize && i <= b'Z' as usize {
+            (i + 32) as u8
+        } else {
+            i as u8
+        };
+        i += 1;
+    }
+    t
+};
+
+struct FastLinePrecheck {
+    trigram_bits: [u64; 32],
+    offsets: [u16; 2049],
+    entries: Vec<(u32, &'static [u8], u8)>,
+}
+
+#[inline(always)]
+pub(crate) fn trigram_hash_u32(tri: u32) -> usize {
+    (tri.wrapping_mul(0x9E37_79B1) >> 21) as usize
+}
+
+#[inline(always)]
+pub(crate) fn pack_trigram(b0: u8, b1: u8, b2: u8) -> u32 {
+    ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32)
+}
+
+fn line_precheck_matcher() -> &'static FastLinePrecheck {
+    static MATCHER: OnceLock<FastLinePrecheck> = OnceLock::new();
+    MATCHER.get_or_init(|| {
+        const PATS: &[(&[u8], u8)] = &[
+            (b"sk-ant-", PRE_TOKEN_OR_JWT),
+            (b"sk_live_", PRE_TOKEN_OR_JWT),
+            (b"sk_test_", PRE_TOKEN_OR_JWT),
+            (b"rk_live_", PRE_TOKEN_OR_JWT),
+            (b"rk_test_", PRE_TOKEN_OR_JWT),
+            (b"sk-", PRE_TOKEN_OR_JWT),
+            (b"glpat-", PRE_TOKEN_OR_JWT),
+            (b"xoxb-", PRE_TOKEN_OR_JWT),
+            (b"xoxp-", PRE_TOKEN_OR_JWT),
+            (b"xoxa-", PRE_TOKEN_OR_JWT),
+            (b"xoxs-", PRE_TOKEN_OR_JWT),
+            (b"xoxe-", PRE_TOKEN_OR_JWT),
+            (b"gho_", PRE_TOKEN_OR_JWT),
+            (b"ghp_", PRE_TOKEN_OR_JWT),
+            (b"ghu_", PRE_TOKEN_OR_JWT),
+            (b"ghs_", PRE_TOKEN_OR_JWT),
+            (b"ghr_", PRE_TOKEN_OR_JWT),
+            (b"github_pat_", PRE_TOKEN_OR_JWT),
+            (b"npm_", PRE_TOKEN_OR_JWT),
+            (b"hf_", PRE_TOKEN_OR_JWT),
+            (b"gsk_", PRE_TOKEN_OR_JWT),
+            (b"ya29.", PRE_TOKEN_OR_JWT),
+            (b"dop_v1_", PRE_TOKEN_OR_JWT),
+            (b"re_", PRE_TOKEN_OR_JWT),
+            (b"sbp_", PRE_TOKEN_OR_JWT),
+            (b"sg.", PRE_TOKEN_OR_JWT),
+            (b"akia", PRE_TOKEN_OR_JWT),
+            (b"asia", PRE_TOKEN_OR_JWT),
+            (b"aiza", PRE_TOKEN_OR_JWT),
+            (b"tvly-", PRE_TOKEN_OR_JWT),
+            (b"bearer ", PRE_TOKEN_OR_JWT),
+            (b"eyj", PRE_TOKEN_OR_JWT),
+            (b"hooks.slack.com/services/", PRE_TOKEN_OR_JWT),
+            (b"discord.com/api/", PRE_TOKEN_OR_JWT),
+            (b"discordapp.com/api/", PRE_TOKEN_OR_JWT),
+            (b"ptb.discord.com/api/", PRE_TOKEN_OR_JWT),
+            (b"canary.discord.com/api/", PRE_TOKEN_OR_JWT),
+            (b"ptb.discordapp.com/api/", PRE_TOKEN_OR_JWT),
+            (b"canary.discordapp.com/api/", PRE_TOKEN_OR_JWT),
+            (b"key", PRE_HINT),
+            (b"token", PRE_HINT),
+            (b"secret", PRE_HINT),
+            (b"credential", PRE_HINT),
+            (b"pass", PRE_HINT),
+            (b"pwd", PRE_HINT),
+            (b"authorization", PRE_HINT),
+            (b"bearer", PRE_HINT),
+            (b"-----begin ", PRE_PEM),
+            (b"://", PRE_SCHEME),
+        ];
+        let mut trigram_bits = [0u64; 32];
+        let mut buckets: Vec<Vec<(u32, &'static [u8], u8)>> =
+            (0..2048).map(|_| Vec::new()).collect();
+        for &(pat, kind) in PATS {
+            let tri = pack_trigram(pat[0], pat[1], pat[2]);
+            let h = trigram_hash_u32(tri);
+            trigram_bits[h >> 6] |= 1u64 << (h & 63);
+            buckets[h].push((tri, pat, kind));
+        }
+        let mut offsets = [0u16; 2049];
+        let mut entries = Vec::with_capacity(PATS.len());
+        for (idx, b) in buckets.into_iter().enumerate() {
+            offsets[idx] = entries.len() as u16;
+            entries.extend(b);
+        }
+        offsets[2048] = entries.len() as u16;
+        FastLinePrecheck {
+            trigram_bits,
+            offsets,
+            entries,
+        }
+    })
+}
+
+#[inline(always)]
+pub(crate) fn precheck_trigram_bits() -> &'static [u64; 32] {
+    &line_precheck_matcher().trigram_bits
+}
+
+#[inline(always)]
+pub(crate) fn precheck_hit_at(bytes: &[u8], pos: usize, tri: u32, h: usize, flags: &mut u8) {
+    let m = line_precheck_matcher();
+    let s = m.offsets[h] as usize;
+    let e = m.offsets[h + 1] as usize;
+    let rem = bytes.len() - pos;
+    for &(pat_tri, pat, kind) in &m.entries[s..e] {
+        if pat_tri == tri
+            && (*flags & kind) == 0
+            && rem >= pat.len()
+            && bytes[pos..pos + pat.len()].eq_ignore_ascii_case(pat)
+        {
+            *flags |= kind;
+        }
+    }
+}
+
+fn fast_precheck_line(line: &str) -> u8 {
+    let mut flags = if line.is_ascii() { 0u8 } else { PRE_NON_ASCII };
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    if len < 3 {
+        return flags;
+    }
+    let m = line_precheck_matcher();
+    let bits = &m.trigram_bits;
+    let mut tri =
+        ((LOWER_LUT[bytes[0] as usize] as u32) << 8) | (LOWER_LUT[bytes[1] as usize] as u32);
+    for (idx_m2, &b) in bytes[2..].iter().enumerate() {
+        tri = ((tri << 8) | (LOWER_LUT[b as usize] as u32)) & 0x00FF_FFFF;
+        let h = trigram_hash_u32(tri);
+        if (bits[h >> 6] & (1u64 << (h & 63))) != 0 {
+            precheck_hit_at(bytes, idx_m2, tri, h, &mut flags);
+        }
+    }
+    flags
+}
+
 pub fn redact_secrets(text: &str) -> RedactionReport {
+    // Fast single-line clean path (avoids Vec + second full copy when no secret/URL triggers exist).
+    if !text.contains('\n') {
+        let line = text.strip_suffix('\r').unwrap_or(text);
+        let flags = fast_precheck_line(line);
+        if flags == 0 {
+            return RedactionReport {
+                text: line.to_string(),
+                redacted_lines: 0,
+                dropped_key_blocks: 0,
+                scrubbed_urls: 0,
+            };
+        }
+        if (flags & PRE_PEM) != 0 && is_pem_begin(line) {
+            return RedactionReport {
+                text: REDACTED_LINE_MARKER.to_string(),
+                redacted_lines: 1,
+                dropped_key_blocks: 1,
+                scrubbed_urls: 0,
+            };
+        }
+        if (flags & (PRE_TOKEN_OR_JWT | PRE_HINT | PRE_NON_ASCII)) != 0
+            && line_looks_secret_with_flags(line, flags)
+        {
+            return RedactionReport {
+                text: REDACTED_LINE_MARKER.to_string(),
+                redacted_lines: 1,
+                dropped_key_blocks: 0,
+                scrubbed_urls: 0,
+            };
+        }
+        if (flags & PRE_SCHEME) != 0 {
+            let (scrubbed, count) = scrub_urls(line);
+            return RedactionReport {
+                text: scrubbed,
+                redacted_lines: 0,
+                dropped_key_blocks: 0,
+                scrubbed_urls: count,
+            };
+        }
+        return RedactionReport {
+            text: line.to_string(),
+            redacted_lines: 0,
+            dropped_key_blocks: 0,
+            scrubbed_urls: 0,
+        };
+    }
+
     let mut out_lines = Vec::new();
     let mut in_key_block = false;
     let mut redacted_lines = 0usize;
@@ -1061,21 +1266,32 @@ pub fn redact_secrets(text: &str) -> RedactionReport {
             }
             continue;
         }
-        if is_pem_begin(line) {
+        let flags = fast_precheck_line(line);
+        if flags == 0 {
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if (flags & PRE_PEM) != 0 && is_pem_begin(line) {
             in_key_block = !is_pem_end(line);
             dropped_key_blocks += 1;
             redacted_lines += 1;
             out_lines.push(REDACTED_LINE_MARKER.to_string());
             continue;
         }
-        if line_looks_secret(line) {
+        if (flags & (PRE_TOKEN_OR_JWT | PRE_HINT | PRE_NON_ASCII)) != 0
+            && line_looks_secret_with_flags(line, flags)
+        {
             redacted_lines += 1;
             out_lines.push(REDACTED_LINE_MARKER.to_string());
             continue;
         }
-        let (scrubbed, count) = scrub_urls(line);
-        scrubbed_urls += count;
-        out_lines.push(scrubbed);
+        if (flags & PRE_SCHEME) != 0 {
+            let (scrubbed, count) = scrub_urls(line);
+            scrubbed_urls += count;
+            out_lines.push(scrubbed);
+        } else {
+            out_lines.push(line.to_string());
+        }
     }
 
     RedactionReport {
@@ -1142,25 +1358,20 @@ fn has_korean_secret_assignment(line: &str) -> bool {
 }
 
 fn line_looks_secret(line: &str) -> bool {
-    if has_secret_token_shape(line) || has_jwt_shape(line) || has_korean_secret_assignment(line) {
+    line_looks_secret_with_flags(line, fast_precheck_line(line))
+}
+
+fn line_looks_secret_with_flags(line: &str, flags: u8) -> bool {
+    if (flags & PRE_TOKEN_OR_JWT) != 0 && (has_secret_token_shape(line) || has_jwt_shape(line)) {
         return true;
     }
-    let lower = line.to_ascii_lowercase();
-    let has_hint = [
-        "key",
-        "token",
-        "secret",
-        "credential",
-        "pass",
-        "pwd",
-        "authorization",
-        "bearer",
-    ]
-    .iter()
-    .any(|h| lower.contains(h));
-    if !has_hint {
+    if (flags & PRE_NON_ASCII) != 0 && has_korean_secret_assignment(line) {
+        return true;
+    }
+    if (flags & PRE_HINT) == 0 {
         return false;
     }
+    let lower = line.to_ascii_lowercase();
     has_secret_assignment(&lower)
 }
 

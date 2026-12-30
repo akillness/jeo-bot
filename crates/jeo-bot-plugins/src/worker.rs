@@ -343,9 +343,11 @@ pub fn invoke_trusted_worker_rpc(
         std::path::PathBuf::from(&spec.command)
     };
 
-    let (sb_mode, sb_egress) = jeo_bot_store::resolve_effective_sandbox_config(None)
-        .map_err(|e| PluginError::Worker(e.to_string()))?;
     let jeo_home = jeo_bot_store::BotHome::resolve_default();
+    let space_sb = jeo_bot_store::resolve_sandbox_mode_for_home(&jeo_home, None, None)
+        .map_err(|e| PluginError::Worker(e.to_string()))?;
+    let (sb_mode, sb_egress) = jeo_bot_store::resolve_effective_sandbox_config(space_sb)
+        .map_err(|e| PluginError::Worker(e.to_string()))?;
     let prog_s = cmd_path.to_string_lossy().to_string();
     let prepared = jeo_bot_store::prepare_sandboxed_command(
         sb_mode,

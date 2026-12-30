@@ -928,6 +928,10 @@ impl BotOrchestrator {
         spawn_reaper: bool,
         on_finish: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<WorkerDispatch, BotsError> {
+        // H-3: Reject uppercase/invalid bot slugs so APFS case-folding cannot bypass `bot:<slug>` taint.
+        jeo_bot_policy::validate_bot_slug(&req.bot_slug)
+            .map_err(|e| BotsError::InvalidArg(format!("invalid bot slug: {e}")))?;
+        let canonical_bot = req.bot_slug.as_str();
         // Wave 3: execute directly inside an existing persistent provider session when --session is set.
         if let Some(ref sid) = req.session_id {
             let prompt_text = req
@@ -1127,20 +1131,22 @@ impl BotOrchestrator {
         )
         .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
 
-        // H1: Gate tainted side-effectful worker spawns via Sentinel Approval BEFORE creating rows.
+        // H1 + H-3 + L-5: Gate tainted side-effectful worker spawns via Sentinel Approval BEFORE creating rows.
+        // Include canonical worktree/cwd in the resource digest so approval for worktree A cannot run in B.
         let eff_session_id = req.session_id.clone().or_else(|| {
             std::env::var("JEO_BOT_SESSION_ID")
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         });
+        let worker_gate_resource = format!("cwd={canon_wt_path}\ncmd={}", req.command);
         match self.gate_tainted_operation(
             eff_session_id.as_deref(),
             req.space_slug.as_deref(),
-            Some(&req.bot_slug),
+            Some(canonical_bot),
             "worker_start",
             "worker_start",
-            &req.command,
+            &worker_gate_resource,
             false,
         )? {
             crate::TaintedGateOutcome::Allow { .. } => {}
@@ -1373,7 +1379,7 @@ impl BotOrchestrator {
         // workers through the single shared `prepare_sandboxed_command` helper (inline Seatbelt `-p`,
         // unique per-run 0700 temp dir, TMPDIR, linked-worktree git writes).
         let space_sb_mode =
-            self.resolve_space_sandbox_mode(Some(&req.bot_slug), req.space_slug.as_deref());
+            self.resolve_space_sandbox_mode(Some(canonical_bot), req.space_slug.as_deref())?;
         let (sandbox_mode, sandbox_egress) =
             jeo_bot_store::resolve_effective_sandbox_config(space_sb_mode)
                 .map_err(|e| BotsError::InvalidArg(e.to_string()))?;

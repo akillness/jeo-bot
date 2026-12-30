@@ -98,21 +98,28 @@ pub fn parse_env_sandbox_mode() -> Result<Option<SandboxMode>, SandboxError> {
     }
 }
 
-/// M6: Strictly parses `JEO_BOT_SANDBOX_EGRESS` (unset/empty -> `LoopbackOnly`; typo -> `Err`).
-pub fn parse_env_sandbox_egress() -> Result<SandboxEgressPolicy, SandboxError> {
+/// M5: Strictly parses `JEO_BOT_SANDBOX_EGRESS` (unset/empty -> `None`; typo -> `Err`).
+pub fn parse_env_sandbox_egress_opt() -> Result<Option<SandboxEgressPolicy>, SandboxError> {
     match std::env::var("JEO_BOT_SANDBOX_EGRESS") {
         Ok(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                Ok(SandboxEgressPolicy::LoopbackOnly)
+                Ok(None)
             } else {
-                SandboxEgressPolicy::from_str(trimmed).map_err(|e| {
-                    SandboxError::InvalidConfig(format!("JEO_BOT_SANDBOX_EGRESS: {e}"))
-                })
+                SandboxEgressPolicy::from_str(trimmed)
+                    .map(Some)
+                    .map_err(|e| {
+                        SandboxError::InvalidConfig(format!("JEO_BOT_SANDBOX_EGRESS: {e}"))
+                    })
             }
         }
-        Err(_) => Ok(SandboxEgressPolicy::LoopbackOnly),
+        Err(_) => Ok(None),
     }
+}
+
+/// M6: Strictly parses `JEO_BOT_SANDBOX_EGRESS` (unset/empty -> `LoopbackOnly`; typo -> `Err`).
+pub fn parse_env_sandbox_egress() -> Result<SandboxEgressPolicy, SandboxError> {
+    Ok(parse_env_sandbox_egress_opt()?.unwrap_or(SandboxEgressPolicy::LoopbackOnly))
 }
 
 /// Resolves symlinks cleanly even when leaf components do not yet exist (essential on macOS
@@ -136,11 +143,12 @@ pub fn resolve_canonical_for_sandbox(path: &Path) -> PathBuf {
     base
 }
 
-/// M7: Refuses any workspace/worktree path equal to or containing `$JEO_BOT_HOME`
-/// so a sandboxed child cannot rename the parent directory to bypass path denies.
-pub fn validate_workspace_not_containing_home(
+/// M7 + L-10: Refuses any workspace/worktree path equal to or containing `$JEO_BOT_HOME`
+/// OR equal to or containing `$HOME` (so renaming `~/.config` or `~/.docker` cannot bypass denies).
+pub fn validate_workspace_paths(
     workspace: &Path,
     jeo_bot_home: &Path,
+    user_home: Option<&Path>,
 ) -> Result<(), SandboxError> {
     let c_ws = resolve_canonical_for_sandbox(workspace);
     let c_home = resolve_canonical_for_sandbox(jeo_bot_home);
@@ -153,64 +161,249 @@ pub fn validate_workspace_not_containing_home(
             ),
         });
     }
+    if let Some(uh) = user_home.filter(|p| !p.as_os_str().is_empty()) {
+        let c_user = resolve_canonical_for_sandbox(uh);
+        if c_user == c_ws || c_user.starts_with(&c_ws) {
+            return Err(SandboxError::InvalidPath {
+                path: workspace.to_string_lossy().to_string(),
+                reason: format!(
+                    "workspace must not equal or contain HOME ('{}')",
+                    c_user.display()
+                ),
+            });
+        }
+    }
     Ok(())
 }
 
-/// M8: Detects a linked git worktree (`.git` regular file with `gitdir: <path>`) and returns
-/// targeted read/write directories (`<gitdir>` and `<commondir>/{objects,refs,logs,packed-refs}`)
-/// so `git add` and `git commit` succeed under `Enforce`. Never returns a path containing `jeo_bot_home`.
-pub fn detect_git_linked_worktree_write_paths(
+/// M7 + L-10: Refuses any workspace/worktree path equal to or containing `$JEO_BOT_HOME` or `$HOME`.
+pub fn validate_workspace_not_containing_home(
     workspace: &Path,
     jeo_bot_home: &Path,
-) -> Vec<PathBuf> {
-    let dot_git = workspace.join(".git");
-    let Ok(meta) = fs::symlink_metadata(&dot_git) else {
-        return Vec::new();
-    };
-    if !meta.is_file() {
-        return Vec::new();
+) -> Result<(), SandboxError> {
+    let user_home = std::env::var_os("HOME").map(PathBuf::from);
+    validate_workspace_paths(workspace, jeo_bot_home, user_home.as_deref())
+}
+
+/// H-1 + L-2: Validated write grants for a genuine linked git worktree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkedWorktreeWriteGrants {
+    pub dirs: Vec<PathBuf>,
+    pub literal_files: Vec<PathBuf>,
+}
+
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+fn is_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+}
+
+fn is_unsafe_git_root(
+    candidate: &Path,
+    canon_jeo_home: &Path,
+    canon_user_home: Option<&Path>,
+) -> bool {
+    if candidate == Path::new("/")
+        || candidate == Path::new("/tmp")
+        || candidate == Path::new("/private/tmp")
+        || candidate == Path::new("/var")
+        || candidate == Path::new("/private/var")
+    {
+        return true;
     }
-    let Ok(raw) = fs::read_to_string(&dot_git) else {
-        return Vec::new();
+    if canon_jeo_home.starts_with(candidate) || candidate.starts_with(canon_jeo_home) {
+        return true;
+    }
+    if let Some(uh) = canon_user_home {
+        if uh.starts_with(candidate) || candidate == uh {
+            return true;
+        }
+        let lib = uh.join("Library");
+        if candidate == lib || candidate.starts_with(&lib) {
+            return true;
+        }
+    }
+    false
+}
+
+/// H-1 + L-2: Validates a genuine linked git worktree with bidirectional ownership checks:
+/// 1. `<workspace>/.git` is a regular file (NOT a symlink).
+/// 2. Canonical `gitdir` has immediate parent named `"worktrees"` inside `<common>`.
+/// 3. `<common>/HEAD` is a regular file and `<common>/objects` is a non-symlink directory.
+/// 4. `<gitdir>/commondir` (regular non-symlink) resolves canonically to `<common>`.
+/// 5. `<gitdir>/gitdir` (regular non-symlink) resolves canonically to `<workspace>/.git`.
+/// 6. Neither `<gitdir>` nor `<common>` is `$HOME`, under `$HOME/Library`, equal to/ancestor of
+///    `$JEO_BOT_HOME`, inside `$JEO_BOT_HOME`, or a system root.
+///
+/// Also grants targeted literal writes to `<common>/{packed-refs,packed-refs.lock,packed-refs.new,
+/// gc.pid,gc.log,gc.log.lock}` so `git gc`/`pack-refs` succeed under `Enforce` (`L-2`).
+pub fn detect_git_linked_worktree_grants(
+    workspace: &Path,
+    jeo_bot_home: &Path,
+    user_home: Option<&Path>,
+) -> LinkedWorktreeWriteGrants {
+    let dot_git = workspace.join(".git");
+    if !is_regular_non_symlink_file(&dot_git) {
+        return LinkedWorktreeWriteGrants::default();
+    }
+    let Ok(canon_dot_git) = fs::canonicalize(&dot_git) else {
+        return LinkedWorktreeWriteGrants::default();
     };
-    let Some(gd_raw) = raw
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("gitdir:"))
+    let Ok(raw) = fs::read_to_string(&dot_git) else {
+        return LinkedWorktreeWriteGrants::default();
+    };
+    let gitdir_lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    if gitdir_lines.len() != 1 {
+        return LinkedWorktreeWriteGrants::default();
+    }
+    let Some(gd_raw) = gitdir_lines[0]
+        .trim()
+        .strip_prefix("gitdir:")
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return Vec::new();
+        return LinkedWorktreeWriteGrants::default();
     };
     let gd_path = if Path::new(gd_raw).is_absolute() {
         PathBuf::from(gd_raw)
     } else {
         workspace.join(gd_raw)
     };
-    let canon_gd = resolve_canonical_for_sandbox(&gd_path);
-    let canon_home = resolve_canonical_for_sandbox(jeo_bot_home);
-    let mut out = Vec::new();
-    if !canon_home.starts_with(&canon_gd) && canon_gd.is_dir() {
-        out.push(canon_gd.clone());
+    if !is_non_symlink_dir(&gd_path) {
+        return LinkedWorktreeWriteGrants::default();
     }
+    let Ok(canon_gd) = fs::canonicalize(&gd_path) else {
+        return LinkedWorktreeWriteGrants::default();
+    };
+
+    // Invariant 2: `<common>/worktrees/<name>`
+    let Some(worktrees_parent) = canon_gd.parent() else {
+        return LinkedWorktreeWriteGrants::default();
+    };
+    if worktrees_parent.file_name().and_then(|n| n.to_str()) != Some("worktrees") {
+        return LinkedWorktreeWriteGrants::default();
+    }
+    let Some(common_candidate) = worktrees_parent.parent() else {
+        return LinkedWorktreeWriteGrants::default();
+    };
+    let Ok(canon_common) = fs::canonicalize(common_candidate) else {
+        return LinkedWorktreeWriteGrants::default();
+    };
+
+    // Invariant 6: refuse unsafe roots (`$HOME`, `$HOME/Library`, `$JEO_BOT_HOME`, `/`, `/tmp`, `/var`)
+    let canon_jeo_home = resolve_canonical_for_sandbox(jeo_bot_home);
+    let canon_user_home = user_home
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(resolve_canonical_for_sandbox);
+    if is_unsafe_git_root(&canon_gd, &canon_jeo_home, canon_user_home.as_deref())
+        || is_unsafe_git_root(&canon_common, &canon_jeo_home, canon_user_home.as_deref())
+    {
+        return LinkedWorktreeWriteGrants::default();
+    }
+
+    // Invariant 3: genuine git common dir has regular HEAD file and non-symlink objects dir
+    if !is_regular_non_symlink_file(&canon_common.join("HEAD"))
+        || !is_non_symlink_dir(&canon_common.join("objects"))
+    {
+        return LinkedWorktreeWriteGrants::default();
+    }
+
+    // Invariant 4: `<gitdir>/commondir` (regular non-symlink) resolves canonically to `<common>`
     let commondir_file = canon_gd.join("commondir");
-    if let Ok(cd_raw) = fs::read_to_string(&commondir_file) {
-        let cd_t = cd_raw.trim();
-        if !cd_t.is_empty() {
-            let cd_path = if Path::new(cd_t).is_absolute() {
-                PathBuf::from(cd_t)
-            } else {
-                canon_gd.join(cd_t)
-            };
-            let canon_cd = resolve_canonical_for_sandbox(&cd_path);
-            for sub in ["objects", "refs", "logs", "packed-refs"] {
-                let p = canon_cd.join(sub);
-                if p.exists() && !canon_home.starts_with(&p) {
-                    out.push(p);
+    if !is_regular_non_symlink_file(&commondir_file) {
+        return LinkedWorktreeWriteGrants::default();
+    }
+    let Ok(cd_raw) = fs::read_to_string(&commondir_file) else {
+        return LinkedWorktreeWriteGrants::default();
+    };
+    let cd_t = cd_raw.trim();
+    if cd_t.is_empty() {
+        return LinkedWorktreeWriteGrants::default();
+    }
+    let cd_path = if Path::new(cd_t).is_absolute() {
+        PathBuf::from(cd_t)
+    } else {
+        canon_gd.join(cd_t)
+    };
+    let Ok(resolved_cd) = fs::canonicalize(&cd_path) else {
+        return LinkedWorktreeWriteGrants::default();
+    };
+    if resolved_cd != canon_common {
+        return LinkedWorktreeWriteGrants::default();
+    }
+
+    // Invariant 5: `<gitdir>/gitdir` (regular non-symlink) resolves canonically to `<workspace>/.git`
+    let back_gitdir_file = canon_gd.join("gitdir");
+    if !is_regular_non_symlink_file(&back_gitdir_file) {
+        return LinkedWorktreeWriteGrants::default();
+    }
+    let Ok(bg_raw) = fs::read_to_string(&back_gitdir_file) else {
+        return LinkedWorktreeWriteGrants::default();
+    };
+    let bg_t = bg_raw.trim();
+    if bg_t.is_empty() {
+        return LinkedWorktreeWriteGrants::default();
+    }
+    let bg_path = if Path::new(bg_t).is_absolute() {
+        PathBuf::from(bg_t)
+    } else {
+        canon_gd.join(bg_t)
+    };
+    let Ok(resolved_bg) = fs::canonicalize(&bg_path) else {
+        return LinkedWorktreeWriteGrants::default();
+    };
+    if resolved_bg != canon_dot_git {
+        return LinkedWorktreeWriteGrants::default();
+    }
+
+    let mut dirs = vec![canon_gd];
+    for sub in ["objects", "refs", "logs"] {
+        let p = canon_common.join(sub);
+        if is_non_symlink_dir(&p)
+            && !is_unsafe_git_root(&p, &canon_jeo_home, canon_user_home.as_deref())
+        {
+            if let Ok(cp) = fs::canonicalize(&p) {
+                if cp.starts_with(&canon_common) {
+                    dirs.push(cp);
                 }
             }
         }
     }
-    out
+    // L-2: Targeted literal files for `git pack-refs` / `git gc` inside validated `<common>`.
+    let mut literal_files = Vec::new();
+    for fname in [
+        "packed-refs",
+        "packed-refs.lock",
+        "packed-refs.new",
+        "gc.pid",
+        "gc.log",
+        "gc.log.lock",
+    ] {
+        let p = canon_common.join(fname);
+        if p.exists() {
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+            }
+        }
+        literal_files.push(p);
+    }
+    LinkedWorktreeWriteGrants {
+        dirs,
+        literal_files,
+    }
+}
+
+/// Backward-compatible wrapper returning only validated directory grants.
+pub fn detect_git_linked_worktree_write_paths(
+    workspace: &Path,
+    jeo_bot_home: &Path,
+) -> Vec<PathBuf> {
+    let user_home = std::env::var_os("HOME").map(PathBuf::from);
+    detect_git_linked_worktree_grants(workspace, jeo_bot_home, user_home.as_deref()).dirs
 }
 
 fn validate_and_escape_sbpl_path(path: &Path) -> Result<String, SandboxError> {
@@ -254,7 +447,11 @@ fn push_unique_path_variants(out: &mut BTreeSet<PathBuf>, path: &Path) {
 ///   `spaces/*/browser-profile`, `.config/gh`, `.netrc`, `.npmrc`, `.pypirc`, `.docker/config.json`)
 ///   and Keychain Mach services are denied LAST (Seatbelt evaluates last-match-wins).
 pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxError> {
-    validate_workspace_not_containing_home(&spec.workspace, &spec.jeo_bot_home)?;
+    validate_workspace_paths(
+        &spec.workspace,
+        &spec.jeo_bot_home,
+        spec.user_home.as_deref(),
+    )?;
 
     let mut write_roots = BTreeSet::new();
     push_unique_path_variants(&mut write_roots, &spec.workspace);
@@ -306,6 +503,21 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
             );
         }
         SandboxEgressPolicy::Allow => {}
+    }
+
+    // Compute whether the sandbox workspace is a per-Space `browser-profile` dir so
+    // headless Chrome/Chromium can create its macOS ProcessSingleton socket dir in
+    // `NSTemporaryDirectory()` (ignoring `$TMPDIR`) BEFORE the final secret-denials block.
+    let canon_ws = resolve_canonical_for_sandbox(&spec.workspace);
+    let canon_home = resolve_canonical_for_sandbox(&spec.jeo_bot_home);
+    let canon_spaces = canon_home.join("spaces");
+    let ws_is_own_browser_profile = canon_ws.starts_with(&canon_spaces)
+        && canon_ws.file_name().is_some_and(|n| n == "browser-profile")
+        && canon_ws.parent().and_then(|p| p.parent()) == Some(canon_spaces.as_path());
+    if ws_is_own_browser_profile {
+        sb.push_str(
+            "(allow file-write*\n  (regex #\"^/private/var/folders/[^/]+/[^/]+/T/(\\.com\\.google\\.Chrome\\.|\\.org\\.chromium\\.Chromium\\.|com\\.google\\.Chrome\\.|org\\.chromium\\.Chromium\\.)[^/]+(/.*)?$\")\n  (regex #\"^/private/tmp/(\\.com\\.google\\.Chrome\\.|\\.org\\.chromium\\.Chromium\\.|com\\.google\\.Chrome\\.|org\\.chromium\\.Chromium\\.)[^/]+(/.*)?$\")\n)\n",
+        );
     }
 
     // M5: Block macOS Keychain IPC services
@@ -371,12 +583,6 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
     // When running headless Chrome/Chromium with its own per-Space `browser-profile`
     // as the workspace, re-allow ONLY that exact directory after the cross-space deny
     // (last-match-wins in SBPL) while keeping all other spaces' profiles & secret files denied.
-    let canon_ws = resolve_canonical_for_sandbox(&spec.workspace);
-    let canon_home = resolve_canonical_for_sandbox(&spec.jeo_bot_home);
-    let canon_spaces = canon_home.join("spaces");
-    let ws_is_own_browser_profile = canon_ws.starts_with(&canon_spaces)
-        && canon_ws.file_name().is_some_and(|n| n == "browser-profile")
-        && canon_ws.parent().and_then(|p| p.parent()) == Some(canon_spaces.as_path());
     if ws_is_own_browser_profile {
         let mut own_bp_variants = BTreeSet::new();
         push_unique_path_variants(&mut own_bp_variants, &spec.workspace);
@@ -429,7 +635,11 @@ fn collect_existing_jeo_secret_files_and_profiles(jeo_home: &Path) -> (Vec<PathB
 /// Builds safe Linux `bubblewrap` (`bwrap`) CLI arguments isolating PID, `/tmp`, secrets,
 /// and network (`--unshare-net` for both `Deny` AND `LoopbackOnly`, M9).
 pub fn build_bwrap_args(spec: &SandboxSpec) -> Result<Vec<String>, SandboxError> {
-    validate_workspace_not_containing_home(&spec.workspace, &spec.jeo_bot_home)?;
+    validate_workspace_paths(
+        &spec.workspace,
+        &spec.jeo_bot_home,
+        spec.user_home.as_deref(),
+    )?;
     let ws = resolve_canonical_for_sandbox(&spec.workspace);
     let tmp = resolve_canonical_for_sandbox(&spec.temp_dir);
     let jeo_home = resolve_canonical_for_sandbox(&spec.jeo_bot_home);
@@ -903,6 +1113,16 @@ mod tests {
         };
         let sb = render_seatbelt_profile(&spec).unwrap();
         let canon_own = resolve_canonical_for_sandbox(&own_bp);
+        let deny_block_idx = sb
+            .find("(deny file-read* file-write*")
+            .expect("must emit secret deny block");
+        let chrome_sock_idx = sb
+            .find(".org\\.chromium\\.Chromium\\.")
+            .expect("own browser-profile must allow Chrome ProcessSingleton socket dir");
+        assert!(
+            chrome_sock_idx < deny_block_idx,
+            "Chrome ProcessSingleton allowance must precede final secret deny block:\n{sb}"
+        );
         let deny_idx = sb
             .find("spaces/[^/]+/browser-profile")
             .expect("must deny cross-space browser profiles");
@@ -916,6 +1136,18 @@ mod tests {
         assert!(
             !allow_tail.contains(&canon_other.to_string_lossy().to_string()),
             "must NOT re-allow another space's browser profile"
+        );
+        // Non-browser-profile workspace must NOT gain Chrome ProcessSingleton write regex.
+        let reg_ws = base.join("regular-ws");
+        fs::create_dir_all(&reg_ws).unwrap();
+        let reg_sb = render_seatbelt_profile(&SandboxSpec {
+            workspace: reg_ws,
+            ..spec.clone()
+        })
+        .unwrap();
+        assert!(
+            !reg_sb.contains(".org\\.chromium\\.Chromium\\."),
+            "regular workspace must not receive Chrome ProcessSingleton allowance"
         );
         let bwrap = build_bwrap_args(&spec).unwrap();
         let _ = fs::remove_dir_all(&base);
@@ -933,5 +1165,100 @@ mod tests {
             shadowed_other,
             "other space browser-profile must be shadowed by --tmpfs"
         );
+    }
+
+    #[test]
+    fn planted_git_files_rejected_and_real_worktree_grants_packed_refs_h1_l2_l10() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-sb-h1-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let user_home = base.join("home");
+        let launch_agents = user_home.join("Library/LaunchAgents");
+        let jeo_home = user_home.join(".jeo-bot");
+        let ws = base.join("ws");
+        fs::create_dir_all(&launch_agents).unwrap();
+        fs::create_dir_all(&jeo_home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+
+        // L-10: Workspace == $HOME or ancestor of $HOME MUST fail!
+        assert!(validate_workspace_paths(&user_home, &jeo_home, Some(&user_home)).is_err());
+        assert!(validate_workspace_paths(&base, &jeo_home, Some(&user_home)).is_err());
+
+        // H-1 Attack 1: gitdir: $HOME/Library/LaunchAgents
+        fs::write(
+            ws.join(".git"),
+            format!("gitdir: {}\n", launch_agents.display()),
+        )
+        .unwrap();
+        assert!(
+            detect_git_linked_worktree_grants(&ws, &jeo_home, Some(&user_home))
+                .dirs
+                .is_empty()
+        );
+
+        // H-1 Attack 2: gitdir: $HOME
+        fs::write(
+            ws.join(".git"),
+            format!("gitdir: {}\n", user_home.display()),
+        )
+        .unwrap();
+        assert!(
+            detect_git_linked_worktree_grants(&ws, &jeo_home, Some(&user_home))
+                .dirs
+                .is_empty()
+        );
+
+        // H-1 Attack 3: Fake `<common>/worktrees/wt` missing back-pointer `<gitdir>/gitdir`
+        let fake_common = base.join("fake-repo/.git");
+        let fake_wt = fake_common.join("worktrees/wt");
+        fs::create_dir_all(fake_common.join("objects")).unwrap();
+        fs::create_dir_all(&fake_wt).unwrap();
+        fs::write(fake_common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(fake_wt.join("commondir"), "../..\n").unwrap();
+        fs::write(ws.join(".git"), format!("gitdir: {}\n", fake_wt.display())).unwrap();
+        assert!(
+            detect_git_linked_worktree_grants(&ws, &jeo_home, Some(&user_home))
+                .dirs
+                .is_empty(),
+            "missing back-pointer gitdir must be rejected"
+        );
+
+        // Valid linked worktree with bidirectional pointers succeeds + includes packed-refs (L-2)
+        fs::write(
+            fake_wt.join("gitdir"),
+            format!("{}\n", ws.join(".git").display()),
+        )
+        .unwrap();
+        let grants = detect_git_linked_worktree_grants(&ws, &jeo_home, Some(&user_home));
+        assert!(grants.dirs.len() >= 2, "expected valid dirs: {grants:?}");
+        assert!(
+            grants
+                .literal_files
+                .iter()
+                .any(|p| p.ends_with("packed-refs")),
+            "expected packed-refs literal grant: {grants:?}"
+        );
+
+        // Symlink .git MUST be rejected even when pointing to valid target
+        #[cfg(unix)]
+        {
+            let ws2 = base.join("ws-sym");
+            fs::create_dir_all(&ws2).unwrap();
+            std::os::unix::fs::symlink(ws.join(".git"), ws2.join(".git")).unwrap();
+            assert!(
+                detect_git_linked_worktree_grants(&ws2, &jeo_home, Some(&user_home))
+                    .dirs
+                    .is_empty()
+            );
+        }
+
+        // M-5: parse_env_sandbox_egress_opt distinguishes unset vs invalid
+        assert!(parse_env_sandbox_egress_opt().is_ok());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

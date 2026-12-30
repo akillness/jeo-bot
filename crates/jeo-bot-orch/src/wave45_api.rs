@@ -60,6 +60,7 @@ pub(crate) fn is_wave45_route(path: &str) -> bool {
                 | "/approvals/decide"
                 | "/approvals/revoke"
                 | "/safety/screen"
+                | "/safety/clear-taint"
                 | "/security/posture"
                 | "/credentials/capture"
                 | "/vault/status"
@@ -85,6 +86,7 @@ pub(crate) fn is_wave45_post_route(path: &str) -> bool {
             "/approvals/decide"
                 | "/approvals/revoke"
                 | "/safety/screen"
+                | "/safety/clear-taint"
                 | "/credentials/capture"
                 | "/vault/revoke"
                 | "/spaces"
@@ -296,6 +298,22 @@ pub(crate) fn handle_wave45_request(
                 s_opt(&v, "canary"),
             ) {
                 Ok(res) => (200, "OK", json!({ "ok": true, "result": res })),
+                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            }
+        }
+        // M-1: Owner-only taint reset (auth + CSRF/Origin protected, logged in activity_log).
+        ("POST", "/safety/clear-taint") => {
+            let v = match parse_json(body) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            match orch.safety_clear_taint(
+                s_opt(&v, "bot_slug").or_else(|| s_opt(&v, "bot")),
+                s_opt(&v, "session_id").or_else(|| s_opt(&v, "session")),
+                "owner_ui",
+                s_opt(&v, "note"),
+            ) {
+                Ok(res) => (200, "OK", res),
                 Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
             }
         }
@@ -675,11 +693,12 @@ mod tests {
             serde_json::from_str(r_auth.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         let csrf = auth_json["csrf_token"].as_str().unwrap().to_string();
 
-        // 3. All 11 write routes enforce 403 without CSRF and 403 from foreign Origin
+        // 3. All 12 write routes enforce 403 without CSRF and 403 from foreign Origin
         let post_routes = [
             "/api/ui/approvals/decide",
             "/api/ui/approvals/revoke",
             "/api/ui/safety/screen",
+            "/api/ui/safety/clear-taint",
             "/api/ui/credentials/capture",
             "/api/ui/vault/revoke",
             "/api/ui/spaces",

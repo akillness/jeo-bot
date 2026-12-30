@@ -210,12 +210,27 @@ fn run_repo_hook_command(
     home: &BotHome,
     cwd: &Path,
     command: &str,
+    bot_slug: Option<&str>,
     timeout_secs: u64,
 ) -> WorktreeHookExecResult {
     let env = scrubbed_git_env();
     // H3 + H4 + H5 + M6 + M7 + M8 + L7: Unified shared sandbox helper with inline `-p`,
     // unique per-run temp dir, and resolved `home.root` (NEVER cwd/.jeo-bot-sandbox-home!).
-    let (sb_mode, sb_egress) = match jeo_bot_store::resolve_effective_sandbox_config(None) {
+    let space_sb = match jeo_bot_store::resolve_sandbox_mode_for_home(&home.root, bot_slug, None) {
+        Ok(m) => m,
+        Err(e) => {
+            return WorktreeHookExecResult {
+                executed: false,
+                skipped_reason: Some(format!("sandbox_config_error:{e}")),
+                command: Some(command.to_string()),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: e.to_string(),
+                timed_out: false,
+            };
+        }
+    };
+    let (sb_mode, sb_egress) = match jeo_bot_store::resolve_effective_sandbox_config(space_sb) {
         Ok(cfg) => cfg,
         Err(e) => {
             return WorktreeHookExecResult {
@@ -564,9 +579,13 @@ pub fn worktree_create(
     } else {
         match hook_cfg {
             Some(ref cfg) => match cfg.setup_command {
-                Some(ref cmd) if should_run_repo_hook(req.setup_mode) => {
-                    run_repo_hook_command(home, &wt_path, cmd, cfg.timeout_secs)
-                }
+                Some(ref cmd) if should_run_repo_hook(req.setup_mode) => run_repo_hook_command(
+                    home,
+                    &wt_path,
+                    cmd,
+                    req.bot_slug.as_deref(),
+                    cfg.timeout_secs,
+                ),
                 Some(ref cmd) => {
                     WorktreeHookExecResult::skipped("setup_skip_default", Some(cmd.clone()))
                 }
@@ -751,7 +770,7 @@ pub fn worktree_remove(
     let archive_hook = if run_archive_hook && wt_path.is_dir() {
         match load_repo_hook_config(&repo_root).map_err(|e| e.to_string())? {
             Some(cfg) => match cfg.archive_command {
-                Some(ref cmd) => run_repo_hook_command(home, &wt_path, cmd, cfg.timeout_secs),
+                Some(ref cmd) => run_repo_hook_command(home, &wt_path, cmd, None, cfg.timeout_secs),
                 None => WorktreeHookExecResult::skipped("no_archive_hook", None),
             },
             None => WorktreeHookExecResult::skipped("no_repo_hook_file", None),
@@ -1044,7 +1063,7 @@ mod tests {
         );
         let t0 = Instant::now();
         let test_home = BotHome::new(base.join("jeo-home"));
-        let res = run_repo_hook_command(&test_home, &base, &cmd, 1);
+        let res = run_repo_hook_command(&test_home, &base, &cmd, None, 1);
         let elapsed = t0.elapsed();
         assert!(res.timed_out, "{res:?}");
         assert!(

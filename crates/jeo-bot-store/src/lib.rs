@@ -9,6 +9,7 @@ pub use wave4::AtomicWebhookAdmitOutcome;
 mod sandbox_exec;
 pub use sandbox_exec::{
     create_per_run_sandbox_temp_dir, prepare_sandboxed_command, resolve_effective_sandbox_config,
+    resolve_effective_sandbox_config_with_default_egress, resolve_sandbox_mode_for_home,
     PreparedSandboxCommand, SandboxTempDirGuard,
 };
 mod wave45;
@@ -3027,6 +3028,7 @@ impl StateDb {
             })?;
         }
         self.ensure_v9_enhancements_v2()?;
+        self.ensure_v9_enhancements_v3()?;
         Ok(())
     }
 

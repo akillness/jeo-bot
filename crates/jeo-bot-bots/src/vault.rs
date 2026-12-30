@@ -11,8 +11,9 @@
 
 use crate::{BotOrchestrator, BotsError};
 use jeo_bot_policy::{
-    canonical_url_origin, derive_vault_key_from_passphrase, hex_decode, redact_secrets,
-    validate_vault_capture_input, vault_open, vault_seal,
+    canonical_url_origin, derive_legacy_pass1_vault_key, derive_vault_key_from_passphrase,
+    hex_decode, redact_secrets, validate_vault_capture_input, vault_open, vault_seal,
+    VaultCryptoError,
 };
 use jeo_bot_store::{
     ensure_private_dir, now_iso, random_hex, write_private_file, NewActivityEvent,
@@ -87,13 +88,18 @@ fn ensure_private_key_permissions(path: &Path) -> Result<(), BotsError> {
     Ok(())
 }
 
-fn load_or_create_vault_key(home_root: &Path) -> Result<([u8; 32], String), BotsError> {
+type LoadedVaultKey = ([u8; 32], Option<[u8; 32]>, String);
+
+fn load_or_create_vault_key(home_root: &Path) -> Result<LoadedVaultKey, BotsError> {
     if let Ok(env_val) = std::env::var("JEO_BOT_VAULT_KEY") {
         let trimmed = env_val.trim();
         if !trimmed.is_empty() {
             let key = derive_vault_key_from_passphrase(trimmed)
                 .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-            return Ok((key, "env:JEO_BOT_VAULT_KEY".to_string()));
+            let legacy = derive_legacy_pass1_vault_key(trimmed)
+                .ok()
+                .filter(|lk| lk != &key);
+            return Ok((key, legacy, "env:JEO_BOT_VAULT_KEY".to_string()));
         }
     }
 
@@ -108,19 +114,22 @@ fn load_or_create_vault_key(home_root: &Path) -> Result<([u8; 32], String), Bots
         })?;
         let mut key = [0u8; 32];
         key.copy_from_slice(&bytes);
-        return Ok((key, "file:vault.key(0600)".to_string()));
+        return Ok((key, None, "file:vault.key(0600)".to_string()));
     }
     let key_hex = random_hex(32)?;
     write_private_file(&key_path, key_hex.as_bytes())?;
     let bytes = hex_decode(&key_hex).expect("random_hex(32) yields valid 32 bytes");
     let mut key = [0u8; 32];
     key.copy_from_slice(&bytes);
-    Ok((key, "file:vault.key(0600)".to_string()))
+    Ok((key, None, "file:vault.key(0600)".to_string()))
 }
 
+/// M-3: Decrypts `vault.enc`; on `AuthFailed` with a PBKDF2 env key, falls back to the
+/// legacy Pass-1 single-SHA-256 derivation and transparently re-encrypts under PBKDF2.
 fn read_vault_store(
     home_root: &Path,
     master_key: &[u8; 32],
+    legacy_pass1_key: Option<&[u8; 32]>,
 ) -> Result<VaultPlaintextStore, BotsError> {
     let vault_path = home_root.join(VAULT_FILE_NAME);
     if !vault_path.exists() {
@@ -131,10 +140,28 @@ fn read_vault_store(
     }
     ensure_regular_non_symlink(&vault_path)?;
     let blob = fs::read(&vault_path)?;
-    let plain = vault_open(master_key, VAULT_AAD, &blob)
-        .map_err(|e| BotsError::InvalidArg(format!("vault decrypt failed: {e}")))?;
+    let (plain, upgraded_from_legacy) = match vault_open(master_key, VAULT_AAD, &blob) {
+        Ok(p) => (p, false),
+        Err(VaultCryptoError::AuthFailed) => {
+            if let Some(lk) = legacy_pass1_key {
+                let p = vault_open(lk, VAULT_AAD, &blob)
+                    .map_err(|e| BotsError::InvalidArg(format!("vault decrypt failed: {e}")))?;
+                (p, true)
+            } else {
+                return Err(BotsError::InvalidArg(format!(
+                    "vault decrypt failed: {}",
+                    VaultCryptoError::AuthFailed
+                )));
+            }
+        }
+        Err(e) => return Err(BotsError::InvalidArg(format!("vault decrypt failed: {e}"))),
+    };
     let store: VaultPlaintextStore = serde_json::from_slice(&plain)
         .map_err(|e| BotsError::InvalidArg(format!("corrupt decrypted vault JSON: {e}")))?;
+    if upgraded_from_legacy {
+        // Transparently re-encrypt under the PBKDF2 master key so Pass-1 vaults upgrade in place.
+        write_vault_store(home_root, master_key, &store)?;
+    }
     Ok(store)
 }
 
@@ -260,7 +287,7 @@ impl BotOrchestrator {
         let mut inner_err: Option<BotsError> = None;
         let lock_res = self.home.with_private_file_lock(&lock_path, "vault", || {
             let op = (|| -> Result<(), BotsError> {
-                let (master_key, _src) = load_or_create_vault_key(&self.home.root)?;
+                let (master_key, legacy_key, _src) = load_or_create_vault_key(&self.home.root)?;
                 let vault_path = self.home.root.join(VAULT_FILE_NAME);
                 let prev_bytes = if vault_path.exists() {
                     ensure_regular_non_symlink(&vault_path)?;
@@ -268,7 +295,8 @@ impl BotOrchestrator {
                 } else {
                     None
                 };
-                let mut store = read_vault_store(&self.home.root, &master_key)?;
+                let mut store =
+                    read_vault_store(&self.home.root, &master_key, legacy_key.as_ref())?;
                 store.secrets.insert(handle.clone(), req.secret);
                 write_vault_store(&self.home.root, &master_key, &store)?;
 
@@ -325,8 +353,9 @@ impl BotOrchestrator {
         let mut updated_out: Option<VaultEntryMetadata> = None;
         let lock_res = self.home.with_private_file_lock(&lock_path, "vault", || {
             let op = (|| -> Result<Option<VaultEntryMetadata>, BotsError> {
-                let (master_key, _src) = load_or_create_vault_key(&self.home.root)?;
-                let mut store = read_vault_store(&self.home.root, &master_key)?;
+                let (master_key, legacy_key, _src) = load_or_create_vault_key(&self.home.root)?;
+                let mut store =
+                    read_vault_store(&self.home.root, &master_key, legacy_key.as_ref())?;
                 if store.secrets.remove(trimmed).is_some() {
                     write_vault_store(&self.home.root, &master_key, &store)?;
                 }
@@ -402,8 +431,8 @@ impl BotOrchestrator {
         let mut secret_out: Option<String> = None;
         let lock_res = self.home.with_private_file_lock(&lock_path, "vault", || {
             let op = (|| -> Result<String, BotsError> {
-                let (master_key, _src) = load_or_create_vault_key(&self.home.root)?;
-                let store = read_vault_store(&self.home.root, &master_key)?;
+                let (master_key, legacy_key, _src) = load_or_create_vault_key(&self.home.root)?;
+                let store = read_vault_store(&self.home.root, &master_key, legacy_key.as_ref())?;
                 store.secrets.get(id).cloned().ok_or_else(|| {
                     BotsError::InvalidArg("vault secret missing from vault.enc".into())
                 })
@@ -513,6 +542,40 @@ mod tests {
             "stale vault.lock must recover: {recovered:?}"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pass1_sha256_passphrase_vault_opens_and_upgrades_to_pbkdf2_m3() {
+        let dir = std::env::temp_dir().join(format!("jeo-vault-m3-{}", random_hex(6).unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let pass = "legacy-pass1-strong-phrase-2026";
+        let legacy_key = derive_legacy_pass1_vault_key(pass).unwrap();
+        let pbkdf2_key = derive_vault_key_from_passphrase(pass).unwrap();
+        assert_ne!(legacy_key, pbkdf2_key);
+
+        let nonce = [0x55u8; 32];
+        let payload = serde_json::json!({
+            "version": 1,
+            "secrets": { "jeo_vault_legacy1": "secret-from-pass1" }
+        });
+        let sealed_legacy = vault_seal(
+            &legacy_key,
+            &nonce,
+            VAULT_AAD,
+            &serde_json::to_vec(&payload).unwrap(),
+        );
+        write_private_file(&dir.join(VAULT_FILE_NAME), &sealed_legacy).unwrap();
+
+        let opened = read_vault_store(&dir, &pbkdf2_key, Some(&legacy_key)).unwrap();
+        assert_eq!(
+            opened.secrets.get("jeo_vault_legacy1").map(String::as_str),
+            Some("secret-from-pass1")
+        );
+        // Must now be re-encrypted under PBKDF2 key (opening with legacy key alone fails!).
+        let upgraded_blob = fs::read(dir.join(VAULT_FILE_NAME)).unwrap();
+        assert!(vault_open(&pbkdf2_key, VAULT_AAD, &upgraded_blob).is_ok());
+        assert!(vault_open(&legacy_key, VAULT_AAD, &upgraded_blob).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

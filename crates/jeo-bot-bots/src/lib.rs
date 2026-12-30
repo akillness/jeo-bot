@@ -631,7 +631,7 @@ impl BotOrchestrator {
                         "MCP server '{server_name}' is disabled"
                     ))));
                 }
-                jeo_bot_mcp::call_stdio_tool_with_home_and_timeout(
+                jeo_bot_mcp::call_stdio_tool_with_context(
                     server_name,
                     command,
                     args,
@@ -641,6 +641,8 @@ impl BotOrchestrator {
                     tools_allow.as_deref(),
                     pinned_map.as_ref(),
                     Some(&self.home.root),
+                    Some(slug),
+                    None,
                     jeo_bot_mcp::MCP_CALL_TIMEOUT,
                 )?
             }

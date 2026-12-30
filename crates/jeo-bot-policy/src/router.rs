@@ -268,6 +268,8 @@ pub fn is_ip_private_or_reserved(ip: IpAddr) -> bool {
                 || (o[0] == 100 && (64..=127).contains(&o[1]))
                 // IETF Protocol Assignments 192.0.0.0/24
                 || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                // 6to4 relay anycast 192.88.99.0/24 (RFC 3068 / RFC 7526)
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99)
                 // Benchmarking 198.18.0.0/15
                 || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
                 // Reserved 240.0.0.0/4
@@ -301,6 +303,8 @@ pub fn is_ip_private_or_reserved(ip: IpAddr) -> bool {
                 || (seg[0] & 0xffc0) == 0xfe80
                 // Deprecated site-local fec0::/10
                 || (seg[0] & 0xffc0) == 0xfec0
+                // Discard-only 100::/64 (RFC 6666)
+                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
                 // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
                 || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0)
                 || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 1)
@@ -310,6 +314,8 @@ pub fn is_ip_private_or_reserved(ip: IpAddr) -> bool {
                 || (seg[0] == 0x2001 && seg[1] == 0)
                 // Documentation 2001:db8::/32
                 || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+                // Segment Routing SRv6 SIDs 5f00::/16 (RFC 9602)
+                || seg[0] == 0x5f00
         }
     }
 }
@@ -1160,5 +1166,14 @@ mod tests {
         // Valid custom model IDs remain accepted.
         assert!(validate_router_model_name("my/custom-model:1").is_ok());
         assert!(validate_router_model_name("gpt-4.1").is_ok());
+    }
+
+    #[test]
+    fn blocks_rfc3068_rfc6666_rfc9602_ranges_l3() {
+        for addr in ["192.88.99.1", "100::1", "5f00::1", "5f00:abcd::42"] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(is_ip_private_or_reserved(ip), "expected blocked IP: {addr}");
+        }
+        assert!(!is_ip_private_or_reserved("93.184.216.34".parse().unwrap()));
     }
 }

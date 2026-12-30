@@ -298,8 +298,8 @@ fn proxy_handle_client(mut client: TcpStream, allowed_test_target: Option<(Strin
     });
     if is_connect || has_request_body {
         let _ = std::io::copy(&mut client, &mut upstream);
+        let _ = upstream.shutdown(std::net::Shutdown::Write);
     }
-    let _ = upstream.shutdown(std::net::Shutdown::Write);
     let _ = pump.join();
 }
 
@@ -553,6 +553,26 @@ impl BotOrchestrator {
                 .map_err(BotsError::InvalidArg)?;
 
         let profile = self.browser_profile_create(&space_norm)?;
+        // H-3: Resolve effective bot slug strictly (explicit `--bot` validated lowercase, else space's default_bot)
+        // so browser snapshots taint BOTH `bs_<session>` AND `bot:<slug>`.
+        let eff_bot: Option<String> = match req
+            .bot_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(b) => {
+                validate_bot_slug(b)
+                    .map_err(|e| BotsError::InvalidArg(format!("invalid bot slug: {e}")))?;
+                Some(b.to_string())
+            }
+            None => self
+                .home
+                .open_db()
+                .ok()
+                .and_then(|db| db.get_space(&space_norm).ok().flatten())
+                .and_then(|sp| sp.default_bot),
+        };
         let engine_req = req.engine.trim().to_ascii_lowercase();
         let (html, used_engine) = match engine_req.as_str() {
             "headless" => {
@@ -572,6 +592,7 @@ impl BotOrchestrator {
                     "--no-default-browser-check".to_string(),
                     "--disable-extensions".to_string(),
                     "--disable-background-networking".to_string(),
+                    "--disable-crash-reporter".to_string(),
                     "--use-mock-keychain".to_string(),
                     "--password-store=basic".to_string(),
                     proxy_arg,
@@ -590,12 +611,21 @@ impl BotOrchestrator {
                 child_env.insert("HOME".to_string(), profile.profile_dir.clone());
                 child_env.insert("TMPDIR".to_string(), profile.profile_dir.clone());
 
-                let (sb_mode, _) = resolve_effective_sandbox_config(
-                    self.resolve_space_sandbox_mode(req.bot_slug.as_deref(), Some(&space_norm)),
-                )
-                .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+                let lookup_space = if space_norm == "default" {
+                    let db = self.home.open_db()?;
+                    if db.get_space("default")?.is_some() {
+                        Some(space_norm.as_str())
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(space_norm.as_str())
+                };
+                let space_sb = self.resolve_space_sandbox_mode(eff_bot.as_deref(), lookup_space)?;
+                let (sb_mode, _) = resolve_effective_sandbox_config(space_sb)
+                    .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
                 let bin_s = bin.to_string_lossy().to_string();
-                let prepared = prepare_sandboxed_command(
+                let mut prepared = prepare_sandboxed_command(
                     sb_mode,
                     SandboxEgressPolicy::LoopbackOnly,
                     Path::new(&profile.profile_dir),
@@ -607,6 +637,12 @@ impl BotOrchestrator {
                     &child_env,
                 )
                 .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+                // M-4: Pass `--no-sandbox` to Chromium ONLY when wrapped inside our active outer
+                // OS sandbox (`Seatbelt`/`Bubblewrap`), NEVER when unsandboxed!
+                if prepared.plan.enforced && prepared.args.len() >= chrome_args.len() {
+                    let insert_at = prepared.args.len() - chrome_args.len();
+                    prepared.args.insert(insert_at, "--no-sandbox".to_string());
+                }
                 let _sb_temp_guard = prepared.temp_dir_guard;
 
                 let mut cmd = Command::new(&prepared.program);
@@ -695,13 +731,13 @@ impl BotOrchestrator {
             .session_id
             .unwrap_or_else(|| format!("bs_{}", random_hex(6).unwrap_or_else(|_| "000000".into())));
 
-        // Screen DOM through D1 `hatch-safety` (ALWAYS marks session tainted / Untrusted).
+        // Screen DOM through D1 `hatch-safety` (ALWAYS marks session AND owning `bot:<slug>` tainted).
         let safety = self.safety_screen(
             &format!("{}\n{}", extracted.title, extracted.text),
             SafetySource::Browser,
             Some(&session_id),
             Some(&profile.space_slug),
-            req.bot_slug.as_deref(),
+            eff_bot.as_deref(),
             None,
         )?;
 
@@ -731,7 +767,7 @@ impl BotOrchestrator {
         })?;
         let _ = db.append_activity_log(&NewActivityEvent {
             space_slug: Some(profile.space_slug.clone()),
-            bot_slug: req.bot_slug.clone(),
+            bot_slug: eff_bot,
             actor: "browser".to_string(),
             category: "browser".to_string(),
             action: "snapshot".to_string(),
@@ -853,7 +889,7 @@ impl BotOrchestrator {
 
         if !is_executable_http {
             return Ok(BrowserActionResult {
-                status: "unsupported_without_live_session".to_string(),
+                status: "unsupported_action".to_string(),
                 action: req.action,
                 space_slug: space_norm,
                 allowed: false,
@@ -1040,7 +1076,8 @@ mod tests {
             "headless hung {elapsed:?}"
         );
 
-        // 5. M15: Non-executable click action returns executed=false honestly without burning Once grant
+        // 5. M15 + M-8: Approved interactive-only action returns unsupported status (NO infinite loop)
+        // and does not consume Once grant.
         let act = orch
             .browser_action(BrowserActionRequest {
                 space_slug: "research".into(),
@@ -1055,6 +1092,63 @@ mod tests {
             .unwrap();
         assert!(!act.executed);
         assert_eq!(act.status, "approval_required");
+        let apr_id = act.approval_id.unwrap();
+        orch.approval_decide(
+            &apr_id,
+            true,
+            jeo_bot_types::ApprovalScope::Once,
+            "owner",
+            None,
+        )
+        .unwrap();
+        let act2 = orch
+            .browser_action(BrowserActionRequest {
+                space_slug: "research".into(),
+                url: "https://example.com/".into(),
+                action: BrowserActionKind::AuthClick,
+                selector: "button#pay".into(),
+                field_type: None,
+                session_id: Some("bs-m15".into()),
+                bot_slug: None,
+                allow_loopback_for_test: false,
+            })
+            .unwrap();
+        assert!(!act2.executed);
+        assert_eq!(act2.status, "unsupported_action");
+
+        // 6. L-4: Plain HTTP proxy MUST NOT send early FIN before upstream finishes body!
+        let early_fin_srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ef_addr = early_fin_srv.local_addr().unwrap();
+        let h_ef = thread::spawn(move || {
+            if let Ok((mut s, _)) = early_fin_srv.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = s.read(&mut req_buf);
+                thread::sleep(Duration::from_millis(60));
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\nfull-http-payload",
+                );
+            }
+        });
+        let ef_proxy = BrowserSsrfProxy::start(Some(("127.0.0.1".into(), ef_addr.port()))).unwrap();
+        let mut pc = TcpStream::connect(ef_proxy.addr).unwrap();
+        pc.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        pc.write_all(
+            format!(
+                "GET http://127.0.0.1:{}/hello HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                ef_addr.port(),
+                ef_addr.port()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut body = String::new();
+        let _ = pc.read_to_string(&mut body);
+        assert!(
+            body.contains("full-http-payload"),
+            "proxy lost plain HTTP body: {body}"
+        );
+        drop(ef_proxy);
+        let _ = h_ef.join();
 
         let _ = fs::remove_dir_all(&dir);
     }

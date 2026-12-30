@@ -296,6 +296,7 @@ fn run_command_bounded(
     child_env: &BTreeMap<String, String>,
     cwd: Option<&std::path::Path>,
     home_root: &std::path::Path,
+    bot_slug: Option<&str>,
     timeout: Duration,
 ) -> (bool, String) {
     let resolved_prog: PathBuf = if prog == "jeo-bot" {
@@ -317,7 +318,12 @@ fn run_command_bounded(
     // H3 + M6: Wrap external Look-Around commands (`git`, `gh`, etc.) with the shared OS sandbox.
     let mut _sb_temp_guard: Option<jeo_bot_store::SandboxTempDirGuard> = None;
     let (exec_prog, exec_args, exec_env) = if prog != "jeo-bot" {
-        let (sb_mode, sb_egress) = match jeo_bot_store::resolve_effective_sandbox_config(None) {
+        let space_sb = match jeo_bot_store::resolve_sandbox_mode_for_home(home_root, bot_slug, None)
+        {
+            Ok(m) => m,
+            Err(e) => return (false, format!("Read-only check refused ({e})")),
+        };
+        let (sb_mode, sb_egress) = match jeo_bot_store::resolve_effective_sandbox_config(space_sb) {
             Ok(cfg) => cfg,
             Err(e) => return (false, format!("Read-only check refused ({e})")),
         };
@@ -526,6 +532,7 @@ impl BotOrchestrator {
                     &child_env,
                     Some(ws_path),
                     &self.home.root,
+                    Some(&bot.slug),
                     LOOK_AROUND_CMD_TIMEOUT,
                 )
             };
@@ -823,6 +830,7 @@ mod tests {
             &env,
             Some(&ws),
             &dir.join("home"),
+            None,
             Duration::from_secs(10),
         );
         assert!(
@@ -1196,6 +1204,7 @@ mod tests {
             &child_env,
             Some(&ws),
             &dir.join("home"),
+            None,
             Duration::from_secs(5),
         );
         assert!(!ok, "M4: promisor ext:: fetch must fail");

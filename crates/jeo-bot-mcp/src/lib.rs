@@ -1053,15 +1053,44 @@ fn spawn_stdio_session(
     home_root: Option<&std::path::Path>,
     timeout: Duration,
 ) -> Result<StdioSession, McpError> {
+    spawn_stdio_session_with_context(
+        server_name,
+        command,
+        args,
+        env_refs,
+        tools_allow,
+        home_root,
+        None,
+        None,
+        timeout,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_stdio_session_with_context(
+    server_name: &str,
+    command: &str,
+    args: &[String],
+    env_refs: &BTreeMap<String, String>,
+    tools_allow: Option<&[String]>,
+    home_root: Option<&std::path::Path>,
+    bot_slug: Option<&str>,
+    space_slug: Option<&str>,
+    timeout: Duration,
+) -> Result<StdioSession, McpError> {
     validate_stdio_server_config(server_name, command, args, env_refs, tools_allow)?;
     let deadline = Instant::now() + timeout;
     let env = build_mcp_stdio_env(env_refs);
-    let (sb_mode, sb_egress) = jeo_bot_store::resolve_effective_sandbox_config(None)
-        .map_err(|e| McpError::Policy(e.to_string()))?;
     // H5: Always protect the resolved BotHome (falling back to ~/.jeo-bot, NEVER $TMPDIR/jeo-bot-mcp-home).
     let resolved_home = home_root
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(jeo_bot_store::BotHome::resolve_default);
+    // M-6: Honor Space/bot sandbox mode and fail closed on unknown space or DB errors.
+    let space_sb =
+        jeo_bot_store::resolve_sandbox_mode_for_home(&resolved_home, bot_slug, space_slug)
+            .map_err(|e| McpError::Policy(e.to_string()))?;
+    let (sb_mode, sb_egress) = jeo_bot_store::resolve_effective_sandbox_config(space_sb)
+        .map_err(|e| McpError::Policy(e.to_string()))?;
     let ws = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
     let prepared = jeo_bot_store::prepare_sandboxed_command(
         sb_mode,
@@ -1250,19 +1279,53 @@ pub fn call_stdio_tool_with_home_and_timeout(
     home_root: Option<&std::path::Path>,
     timeout: Duration,
 ) -> Result<Value, McpError> {
+    call_stdio_tool_with_context(
+        server_name,
+        command,
+        args,
+        env_refs,
+        tool_name,
+        arguments,
+        tools_allow,
+        pinned_digests,
+        home_root,
+        None,
+        None,
+        timeout,
+    )
+}
+
+/// M-6: Call a tool on a configured stdio MCP server honoring Space/bot sandbox mode.
+#[allow(clippy::too_many_arguments)]
+pub fn call_stdio_tool_with_context(
+    server_name: &str,
+    command: &str,
+    args: &[String],
+    env_refs: &BTreeMap<String, String>,
+    tool_name: &str,
+    arguments: &Value,
+    tools_allow: Option<&[String]>,
+    pinned_digests: Option<&BTreeMap<String, String>>,
+    home_root: Option<&std::path::Path>,
+    bot_slug: Option<&str>,
+    space_slug: Option<&str>,
+    timeout: Duration,
+) -> Result<Value, McpError> {
     validate_stdio_server_config(server_name, command, args, env_refs, tools_allow)?;
     if !is_tool_name_allowed(server_name, tool_name, tools_allow) {
         return Err(McpError::Policy(format!(
             "tool '{tool_name}' is not allowed on MCP server '{server_name}'"
         )));
     }
-    let mut session = spawn_stdio_session(
+    let mut session = spawn_stdio_session_with_context(
         server_name,
         command,
         args,
         env_refs,
         tools_allow,
         home_root,
+        bot_slug,
+        space_slug,
         timeout,
     )?;
     let result = (|| {
