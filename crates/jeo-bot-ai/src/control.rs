@@ -14,7 +14,7 @@
 use crate::{map_ureq_err, scrub_key, AiError};
 use jeo_bot_policy::redact_secrets;
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,7 +26,18 @@ const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken {
     flag: Arc<AtomicBool>,
-    parent: Option<Arc<CancelToken>>,
+    /// CLI agents that run under this token or a token made from it.
+    agents: Arc<AtomicUsize>,
+    parents: Arc<[CancelToken]>,
+}
+
+/// Counts one agent process for a token and all its parents, until it is dropped.
+pub(crate) struct AgentCount<'a>(&'a CancelToken);
+
+impl Drop for AgentCount<'_> {
+    fn drop(&mut self) {
+        self.0.count_agents(|n| n.fetch_sub(1, Ordering::SeqCst));
+    }
 }
 
 impl CancelToken {
@@ -40,8 +51,17 @@ impl CancelToken {
     /// cancelling one run leaves its siblings alone.
     pub fn child(&self) -> Self {
         Self {
-            flag: Arc::default(),
-            parent: Some(Arc::new(self.clone())),
+            parents: Arc::new([self.clone()]),
+            ..Self::default()
+        }
+    }
+
+    /// A token that is cancelled together with `self` or with `other`, for a run that two
+    /// sides may stop: its own caller, and the host that is shutting down.
+    pub fn or(&self, other: &Self) -> Self {
+        Self {
+            parents: Arc::new([self.clone(), other.clone()]),
+            ..Self::default()
         }
     }
 
@@ -51,7 +71,25 @@ impl CancelToken {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::SeqCst) || self.parent.as_ref().is_some_and(|p| p.is_cancelled())
+        self.flag.load(Ordering::SeqCst) || self.parents.iter().any(Self::is_cancelled)
+    }
+
+    /// Whether an agent process still runs under this token. After [`Self::cancel`], a host
+    /// that is about to exit waits until there is none.
+    pub fn has_agents(&self) -> bool {
+        self.agents.load(Ordering::SeqCst) > 0
+    }
+
+    pub(crate) fn agent_started(&self) -> AgentCount<'_> {
+        self.count_agents(|n| n.fetch_add(1, Ordering::SeqCst));
+        AgentCount(self)
+    }
+
+    fn count_agents(&self, change: fn(&AtomicUsize) -> usize) {
+        change(&self.agents);
+        for parent in self.parents.iter() {
+            parent.count_agents(change);
+        }
     }
 }
 
@@ -236,8 +274,20 @@ mod tests {
         first.cancel();
         assert!(first.is_cancelled());
         assert!(!second.is_cancelled() && !group.is_cancelled());
+        let (caller, host) = (CancelToken::new(), CancelToken::new());
+        let (one, two) = (caller.or(&host), caller.or(&host));
+        host.cancel();
+        assert!(one.is_cancelled() && two.is_cancelled() && !caller.is_cancelled());
+        assert!(!caller.or(&group).child().is_cancelled());
         group.cancel();
         assert!(second.is_cancelled());
+        assert!(caller.or(&group).child().is_cancelled());
+
+        let run = caller.or(&host);
+        let counted = run.agent_started();
+        assert!(host.has_agents() && caller.has_agents() && !group.has_agents());
+        drop(counted);
+        assert!(!host.has_agents() && !caller.has_agents());
     }
 
     #[test]

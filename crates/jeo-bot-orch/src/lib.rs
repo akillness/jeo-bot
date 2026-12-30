@@ -11,7 +11,7 @@ pub use ui::{
     DEFAULT_UI_PORT, MAX_SSE_CONNS, UI_CSP_HEADER, UI_CSRF_HEADER_NAME, UI_SESSION_COOKIE_NAME,
 };
 
-use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator};
+use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator, CancelToken};
 use jeo_bot_policy::{
     constant_time_eq, is_quiet_reply, redact_secrets, run_policy_verification,
     validate_discord_application_id, validate_discord_interaction_token, verify_discord_signature,
@@ -248,6 +248,9 @@ pub struct HostOptions {
 
 /// How long a stopping host waits for open requests, and then for running tasks.
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
+/// How long it then waits, each time, for the agents it has cancelled: ending one takes a
+/// moment, because an agent gets a chance to stop by itself before it is killed.
+pub(crate) const STOP_KILL_WAIT: Duration = Duration::from_secs(3);
 
 struct RateLimiter {
     limit_per_min: u32,
@@ -485,6 +488,9 @@ struct RuntimeIngressConfig {
     public_origin: Arc<ui::hosting::PublicOrigin>,
     /// Upper bound for open requests, listeners and channel workers after `shutdown`.
     stop_grace: Option<Duration>,
+    /// Stops agents that still answer when `stop_grace` is over. For a server without the Web
+    /// UI; with it, the UI state holds the token.
+    work: CancelToken,
     #[cfg(test)]
     discord_api_base: Option<String>,
     #[cfg(test)]
@@ -519,6 +525,7 @@ impl Default for RuntimeIngressConfig {
             shutdown: None,
             public_origin: Arc::default(),
             stop_grace: None,
+            work: CancelToken::new(),
             #[cfg(test)]
             discord_api_base: None,
             #[cfg(test)]
@@ -638,6 +645,21 @@ pub fn bind_server(
     Ok((listener, addr, token))
 }
 
+impl RuntimeIngressConfig {
+    fn work_token(&self) -> CancelToken {
+        self.ui.as_ref().map_or(&self.work, |ui| &ui.work).clone()
+    }
+
+    /// An orchestrator whose answers end with this server.
+    fn orchestrator(&self, home: &BotHome) -> BotOrchestrator {
+        let orch = BotOrchestrator::new(home.clone()).with_stop(self.work_token());
+        match self.ui {
+            Some(ref ui) => orch.with_binary_overrides(ui.agent_bins.clone()),
+            None => orch,
+        }
+    }
+}
+
 pub fn serve_forever(home: BotHome, cfg: ServeConfig) -> Result<(), OrchError> {
     serve_with(home, cfg, HostOptions::default())
 }
@@ -678,8 +700,8 @@ pub fn serve_with(home: BotHome, cfg: ServeConfig, host: HostOptions) -> Result<
     serve_with_runtime(home, listener, token, cfg.rate_limit_per_min, None, runtime)
 }
 
-/// Let this process's running tasks finish within `grace`, then cancel what is left. Agents
-/// of a cancelled task end with this process.
+/// Let this process's running tasks finish within `grace`, then cancel what is left and wait
+/// until their agents are gone.
 fn finish_or_cancel_tasks(exec: &jeo_bot_bots::TaskExecutor, grace: Duration) {
     exec.shutdown();
     let running = exec.in_flight_count();
@@ -709,6 +731,10 @@ fn finish_or_cancel_tasks(exec: &jeo_bot_bots::TaskExecutor, grace: Duration) {
         if jeo_bot_store::StateDb::is_lease_held_in_proc(&format!("task-run:{}", task.id)) {
             let _ = exec.cancel_task(task.id, Some("cancelled because JeoBts was stopped"));
         }
+    }
+    let deadline = Instant::now() + STOP_KILL_WAIT;
+    while exec.in_flight_count() > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -886,10 +912,16 @@ fn serve_with_runtime(
     drop(listener);
     let stop_grace = runtime.stop_grace;
     if stop_grace.is_some() {
-        if let Some(exec) = runtime.ui.as_ref().and_then(|ui| ui.executor.as_ref()) {
-            exec.shutdown();
+        if let Some(ref ui) = runtime.ui {
+            if let Some(ref exec) = ui.executor {
+                exec.shutdown();
+            }
+            // Before any agent is cancelled: a listener that knows it is stopping leaves an
+            // unanswered message for the next start.
+            ui.ask_channel_listeners_to_stop();
         }
     }
+    let work = runtime.work_token();
     let finish = move || {
         for handle in conn_handles {
             let _ = handle.join();
@@ -910,9 +942,17 @@ fn serve_with_runtime(
             });
             if finished.recv_timeout(limit).is_err() {
                 eprintln!(
-                    "Some requests were still running after {}s.",
+                    "Some requests were still running after {}s; stopping them.",
                     limit.as_secs()
                 );
+                work.cancel();
+                let deadline = Instant::now() + STOP_KILL_WAIT;
+                while work.has_agents() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                // Time to write down how the answers ended. What is left after that is a
+                // client that does not finish its request.
+                let _ = finished.recv_timeout(Duration::from_millis(500));
             }
         }
     }
@@ -1595,12 +1635,7 @@ fn handle_connection(
         }
     };
 
-    let orch = match runtime.ui {
-        Some(ref ui_state) => {
-            BotOrchestrator::new(home.clone()).with_binary_overrides(ui_state.agent_bins.clone())
-        }
-        None => BotOrchestrator::new(home.clone()),
-    };
+    let orch = runtime.orchestrator(home);
     match (method, path) {
         ("GET", "/v1/bots") => match orch.list_bots() {
             Ok(bots) => write_http_json(&stream, 200, "OK", &json!({ "bots": bots }), None),
@@ -2331,12 +2366,7 @@ fn handle_slack_events(
         );
     }
 
-    let orch = match runtime.ui {
-        Some(ref ui_state) => {
-            BotOrchestrator::new(home.clone()).with_binary_overrides(ui_state.agent_bins.clone())
-        }
-        None => BotOrchestrator::new(home.clone()),
-    };
+    let orch = runtime.orchestrator(home);
     let has_provider_env = resolve_has_provider_env(runtime);
     if let Err(e) = orch.validate_channel_live_provider(&channel, has_provider_env) {
         audit_refused_ingress(&db, &channel, &e.to_string());
@@ -2386,11 +2416,7 @@ fn handle_slack_events(
     }
 
     let home_bg = home.clone();
-    let bins_bg = runtime
-        .ui
-        .as_ref()
-        .map(|u| u.agent_bins.clone())
-        .unwrap_or_default();
+    let orch = runtime.orchestrator(home);
     let ch_bg = channel.clone();
     let room_key = channel.room_id.as_deref().map(room_pool_key);
     let event_channel_bg = event_channel.to_string();
@@ -2424,7 +2450,6 @@ fn handle_slack_events(
             if let Some(ms) = turn_delay_bg {
                 thread::sleep(Duration::from_millis(ms));
             }
-            let orch = BotOrchestrator::new(home_bg.clone()).with_binary_overrides(bins_bg);
             let ask_opts = AskOptions {
                 fail_on_unconfigured_provider: true,
                 #[cfg(test)]
@@ -2754,12 +2779,7 @@ fn handle_discord_interactions(
         );
     }
 
-    let orch = match runtime.ui {
-        Some(ref ui_state) => {
-            BotOrchestrator::new(home.clone()).with_binary_overrides(ui_state.agent_bins.clone())
-        }
-        None => BotOrchestrator::new(home.clone()),
-    };
+    let orch = runtime.orchestrator(home);
     let has_provider_env = resolve_has_provider_env(runtime);
     if let Err(e) = orch.validate_channel_live_provider(&channel, has_provider_env) {
         audit_refused_ingress(&db, &channel, &e.to_string());
@@ -2809,11 +2829,7 @@ fn handle_discord_interactions(
     let prompt = extract_discord_command_prompt(cmd_name, &parsed["data"]);
 
     let home_bg = home.clone();
-    let bins_bg = runtime
-        .ui
-        .as_ref()
-        .map(|u| u.agent_bins.clone())
-        .unwrap_or_default();
+    let orch = runtime.orchestrator(home);
     let ch_bg = channel.clone();
     let room_key = channel.room_id.as_deref().map(room_pool_key);
     let author_id_bg = author_id.to_string();
@@ -2840,7 +2856,6 @@ fn handle_discord_interactions(
             if let Some(ms) = turn_delay_bg {
                 thread::sleep(Duration::from_millis(ms));
             }
-            let orch = BotOrchestrator::new(home_bg.clone()).with_binary_overrides(bins_bg);
             let ask_opts = AskOptions {
                 fail_on_unconfigured_provider: true,
                 #[cfg(test)]
@@ -5117,29 +5132,32 @@ mod tests {
             "GET /api/ui/state HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
             addr.port()
         );
-        // Warm up once, then verify blocking accept serves loopback requests in < 5ms.
+        // Warm up once, then verify that a blocking accept serves loopback requests in < 5ms.
+        // A server that sleeps between two looks at the listener is late for nearly every
+        // request: with a sleep of 20 ms, 0 or 1 of 100 were fast. Load on the machine makes
+        // only some of them late: 98 or more of 100 were fast with 96 busy loops. An average
+        // or a median would measure that load as well, so this counts the fast ones.
         let _ = send_raw(addr, &req);
         let mut samples = Vec::new();
-        for _ in 0..5 {
+        let mut fast = 0;
+        while fast < 10 && samples.len() < 100 {
             let start = Instant::now();
             let resp = send_raw(addr, &req);
-            let elapsed = start.elapsed();
+            samples.push(start.elapsed());
             assert!(resp.starts_with("HTTP/1.1 401 "), "{resp}");
-            samples.push(elapsed);
+            fast += usize::from(samples[samples.len() - 1] < Duration::from_millis(5));
         }
-        samples.sort();
-        let median = samples[samples.len() / 2];
         assert!(
-            median < Duration::from_millis(5),
-            "median accept+response latency {:?} >= 5ms (samples={samples:?})",
-            median
+            fast >= 10,
+            "only {fast} of 100 requests were answered in < 5ms: {samples:?}"
         );
 
+        // Far less than the 10 s a request may take, and enough for a busy machine.
         let shutdown_start = Instant::now();
         shutdown.store(true, Ordering::SeqCst);
         srv.join().unwrap();
         assert!(
-            shutdown_start.elapsed() < Duration::from_millis(500),
+            shutdown_start.elapsed() < Duration::from_secs(3),
             "server took {:?} to exit after shutdown",
             shutdown_start.elapsed()
         );

@@ -242,6 +242,16 @@ pub fn resolve_cli_agent_binary_in(
 
 pub fn resolve_cli_agent_binary(kind: CliAgentKind, override_bin: Option<&str>) -> String {
     let path_env = std::env::var_os("PATH");
+    if override_bin.is_none() && jeo_bot_store::is_test_program() {
+        // An installed agent writes to the home of the person who runs the tests, even for
+        // `claude auth status`. So tests only find a fake one in a temporary folder.
+        return find_cli_agent_binary_in(kind, None, path_env.as_deref(), None, &[])
+            .filter(|bin| bin.starts_with(std::env::temp_dir()))
+            .map_or_else(
+                || format!("no-{kind}-in-tests"),
+                |bin| bin.to_string_lossy().into_owned(),
+            );
+    }
     let home_os = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
@@ -859,26 +869,13 @@ fn extract_codex_output_text(stdout: &str, file_text: Option<&str>) -> Option<St
     }
 }
 
-fn resolve_prompt_tmp_dir() -> PathBuf {
-    if let Some(home) = std::env::var_os("JEO_BOT_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join("tmp");
-    }
-    if let Some(home) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|v| !v.is_empty())
-    {
-        return PathBuf::from(home).join(".jeo-bot").join("tmp");
-    }
-    std::env::temp_dir().join("jeo-bot-tmp")
-}
-
 struct PrivateOutputFile {
     path: PathBuf,
 }
 
 impl PrivateOutputFile {
     fn create(prefix: &str) -> Result<Self, AiError> {
-        let dir = resolve_prompt_tmp_dir();
+        let dir = crate::prompt_tmp_dir();
         fs::create_dir_all(&dir).map_err(|e| AiError::Cli {
             provider: "codex-cli",
             message: format!("failed to create private output dir: {e}"),
@@ -4647,6 +4644,14 @@ esac"#,
             "expected non-retryable coding exit-2 error, got {coding_err:?}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tests_never_find_an_installed_agent() {
+        for kind in CliAgentKind::ALL {
+            let found = resolve_cli_agent_binary(kind, None);
+            assert_eq!(found, format!("no-{kind}-in-tests"));
+        }
     }
 
     #[cfg(unix)]

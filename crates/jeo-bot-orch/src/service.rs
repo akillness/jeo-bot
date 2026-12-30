@@ -19,7 +19,8 @@ pub const SERVICE_ENV_MARKER: &str = "JEO_BOT_SERVICE";
 /// Optional `NAME=value` lines (0600) for channel secrets that only exist as variables.
 pub const SERVICE_ENV_FILE: &str = "service.env";
 const LOG_FILE: &str = "host.log";
-/// Longer than the server's own stop bound (two times `STOP_GRACE`).
+/// Longer than the server's own stop bound: `STOP_GRACE` for requests and again for tasks, and
+/// `STOP_KILL_WAIT` after each of them and for a scheduled job.
 const STOP_TIMEOUT_SECS: u32 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

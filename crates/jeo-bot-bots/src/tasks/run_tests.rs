@@ -14,6 +14,12 @@ use std::process::Command;
 pub(crate) const CODEX_ANSWER: &str =
     r#"printf '{"type":"item.completed","item":{"type":"agent_message","text":"from codex"}}\n'"#;
 
+/// An agent that writes its PID to `$DIR/pid`, ignores SIGTERM and does not answer in the time
+/// a test gives it. It ends after 40 s, so that a broken Stop fails a test and does not hang it.
+pub(crate) const HANG: &str = r#"trap '' TERM
+echo $$ > "$DIR/pid.tmp"; mv "$DIR/pid.tmp" "$DIR/pid"
+for i in 1 2 3 4; do sleep 10; done"#;
+
 pub(crate) struct Fixture {
     pub(crate) dir: PathBuf,
     bins: AgentBinaryOverrides,
@@ -42,7 +48,7 @@ impl Fixture {
         fs::write(
             &bin,
             format!(
-                "#!/bin/sh\nDIR='{}'\ncase \"$1 $2\" in\n  --version*) echo '{agent} 1.0'; exit 0;;\n  'login status') echo 'Logged in using ChatGPT'; exit 0;;\n  'auth status') echo '{{\"loggedIn\":true,\"authMethod\":\"oauth\"}}'; exit 0;;\nesac\necho run >> \"$DIR/calls\"\ncat >> \"$DIR/stdin\"\n{body}\n",
+                "#!/bin/sh\nDIR='{}'\ncase \"$1 $2\" in\n  --version*) echo '{agent} 1.0'; exit 0;;\n  'login status') echo 'Logged in using ChatGPT'; exit 0;;\n  'auth status') echo '{{\"loggedIn\":true,\"authMethod\":\"oauth\"}}'; exit 0;;\n  'status --json') echo '{{\"providers\":[{{\"name\":\"fake\",\"ready\":true,\"authKind\":\"oauth\"}}]}}'; exit 0;;\n  'provider list') exit 0;;\nesac\necho run >> \"$DIR/calls\"\ncat >> \"$DIR/stdin\"\n{body}\n",
                 dir.display()
             ),
         )
@@ -77,13 +83,15 @@ impl Fixture {
         Self { dir, bins, orch }
     }
 
-    pub(crate) fn executor(&self) -> TaskExecutor {
-        let orch =
-            BotOrchestrator::new(self.orch.home.clone()).with_binary_overrides(self.bins.clone());
-        TaskExecutor::start(orch, None).unwrap()
+    pub(crate) fn orchestrator(&self) -> BotOrchestrator {
+        BotOrchestrator::new(self.orch.home.clone()).with_binary_overrides(self.bins.clone())
     }
 
-    fn read(&self, name: &str) -> String {
+    pub(crate) fn executor(&self) -> TaskExecutor {
+        TaskExecutor::start(self.orchestrator(), None).unwrap()
+    }
+
+    pub(crate) fn read(&self, name: &str) -> String {
         fs::read_to_string(self.dir.join(name)).unwrap_or_default()
     }
 
@@ -181,7 +189,7 @@ fn read_request(stream: &mut TcpStream) {
     }
 }
 
-fn is_alive(pid: &str) -> bool {
+pub(crate) fn is_alive(pid: &str) -> bool {
     Command::new("/bin/kill")
         .args(["-0", pid.trim()])
         .output()
@@ -497,7 +505,14 @@ fn channel_users_cannot_reach_an_agent_with_tools() {
         .validate_channel_live_provider(&channel, true)
         .is_err());
 
-    // The owner keeps the agent: in the Web UI, in the CLI, and in a task.
+    // Not for the owner either in a room with such a message: the prompt would quote it.
+    let err = dispatch_owner_channel_prompt(&f.orch, &channel, "ui", "hello", &opts).unwrap_err();
+    assert!(err.to_string().contains("write in this room"), "{err}");
+    assert_eq!(f.calls(), 0);
+
+    // Elsewhere the owner keeps the agent: in the Web UI, in the CLI, and in a task.
+    let room = f.orch.room_create("own", &["ops".into()], 4, 8).unwrap();
+    channel.room_id = Some(room.id);
     let reply = dispatch_owner_channel_prompt(&f.orch, &channel, "ui", "hello", &opts).unwrap();
     assert!(reply.contains("from codex"), "{reply}");
     channel.room_id = None;

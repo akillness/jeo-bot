@@ -3193,7 +3193,7 @@ impl BotOrchestrator {
 mod poll_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::CreateBotParams;
     use jeo_bot_store::BotHome;
@@ -3209,14 +3209,14 @@ mod tests {
         std::thread::JoinHandle<()>,
     );
 
-    pub(super) struct RecordedReq {
+    pub(crate) struct RecordedReq {
         _method: String,
-        pub(super) target: String,
+        pub(crate) target: String,
         auth: Option<String>,
-        pub(super) body: String,
+        pub(crate) body: String,
     }
 
-    pub(super) fn spawn_mock_server(responses: Vec<MockResponse>) -> MockServerHandle {
+    pub(crate) fn spawn_mock_server(responses: Vec<MockResponse>) -> MockServerHandle {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let recorded = Arc::new(Mutex::new(Vec::new()));
