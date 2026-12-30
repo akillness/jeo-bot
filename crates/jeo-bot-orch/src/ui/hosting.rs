@@ -240,6 +240,25 @@ pub(crate) fn remote_may_post(path: &str, own_device_id: Option<&str>) -> bool {
     false
 }
 
+/// Does this change speak or listen in Slack or Discord through a session? Like
+/// `/api/ui/channels/*`, that is up to the owner at this computer: a message sent there cannot
+/// be taken back, and a paired device may be lost or lent. Rooms, chats and tasks never send
+/// anything to a channel, also when a channel is bound to the room.
+pub(crate) fn dispatches_to_channel(home: &BotHome, path: &str) -> bool {
+    let session = path
+        .strip_prefix("/api/ui/sessions/")
+        .and_then(|rest| rest.strip_suffix("/dispatch"));
+    let Some(id) = session.filter(|id| is_safe_path_id(id)) else {
+        return false;
+    };
+    match home.open_db().and_then(|db| db.get_session(id)) {
+        Ok(Some(s)) => matches!(s.kind, SessionKind::Slack | SessionKind::Discord),
+        // The handler answers for a session that does not exist.
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
 /// A remote caller may only work in folders the owner has already given to that bot, through
 /// the bot itself or one of its sessions.
 pub(crate) fn remote_workspace_allowed(

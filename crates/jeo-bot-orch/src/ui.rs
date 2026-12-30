@@ -2796,7 +2796,8 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
     // 7d. Paired devices and the public origin may only make the listed changes (deny by default)
     if !matches!(method, "GET" | "HEAD")
         && !caller.is_owner()
-        && !hosting::remote_may_post(path, caller.device_id.as_deref())
+        && (!hosting::remote_may_post(path, caller.device_id.as_deref())
+            || hosting::dispatches_to_channel(home, path))
     {
         return write_ui_json_scrub(
             stream,
@@ -5086,6 +5087,9 @@ fn handle_ui_code(
             .ok()
             .and_then(|db| db.get_session(sid).ok().flatten());
         match valid_sess {
+            Some(s) if s.bot_slug == bot_slug && !can_dispatch_in_session(s.status) => {
+                return write_session_not_active(stream, s.status, server_token);
+            }
             Some(s) if s.bot_slug == bot_slug => {}
             Some(_) => {
                 return write_ui_json_scrub(
@@ -6371,6 +6375,9 @@ fn handle_ui_submit_task(
             .ok()
             .and_then(|db| db.get_session(sid).ok().flatten());
         match valid_sess {
+            Some(s) if s.bot_slug == bot_slug && !can_dispatch_in_session(s.status) => {
+                return write_session_not_active(stream, s.status, server_token);
+            }
             Some(s) if s.bot_slug == bot_slug => {}
             Some(_) => {
                 return write_ui_json_scrub(
@@ -8830,6 +8837,24 @@ fn handle_ui_sessions_delete(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The same answer from every route that would start work in a session.
+fn write_session_not_active(
+    stream: &TcpStream,
+    status: SessionStatus,
+    server_token: &str,
+) -> Result<(), std::io::Error> {
+    write_ui_json_scrub(
+        stream,
+        409,
+        "Conflict",
+        &json!({
+            "error": format!("session is {status}; restore to 'active' before dispatching")
+        }),
+        &[],
+        Some(server_token),
+    )
+}
+
 fn handle_ui_sessions_dispatch(
     home: &BotHome,
     stream: &TcpStream,
@@ -8888,19 +8913,7 @@ fn handle_ui_sessions_dispatch(
         }
     };
     if !can_dispatch_in_session(session.status) {
-        return write_ui_json_scrub(
-            stream,
-            409,
-            "Conflict",
-            &json!({
-                "error": format!(
-                    "session is {}; restore to 'active' before dispatching",
-                    session.status
-                )
-            }),
-            &[],
-            Some(server_token),
-        );
+        return write_session_not_active(stream, session.status, server_token);
     }
     let req_dry_run = parsed
         .get("dry_run")

@@ -564,6 +564,147 @@ fn paired_devices_may_only_make_the_listed_changes() {
     s.stop();
 }
 
+/// Creates a session and returns its ID.
+fn create_session(s: &Server, owner: &Browser, body: Value) -> String {
+    let resp = s.local("POST", "/api/ui/sessions", owner, Some(&body));
+    assert_eq!(http_status(&resp), 201, "{resp}");
+    let id = &http_json_body(&resp)["session"]["id"];
+    id.as_str().unwrap().to_string()
+}
+
+#[test]
+fn only_the_owner_here_can_post_to_slack_or_discord() {
+    let s = Server::start("outside");
+    let owner = s.owner();
+    s.set_public(&owner, Some(PUBLIC));
+    let (phone, _) = s.pair(&owner, "phone");
+    let visitor = browser_from(&s.public(
+        "POST",
+        "/api/ui/auth",
+        None,
+        Some(&json!({ "token": s.token })),
+    ));
+    let room = s.local(
+        "POST",
+        "/api/ui/rooms",
+        &owner,
+        Some(&json!({ "name": "r", "members": ["sec"] })),
+    );
+    let room = http_json_body(&room)["room"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{room}"))
+        .to_string();
+
+    // Everything that reaches a channel: all routes that send, and those that start to read
+    // and answer there. The dry run of the test server keeps the owner's calls in the house.
+    let mut outside: Vec<(String, Value)> = Vec::new();
+    for kind in ["slack", "discord"] {
+        let made = s.local(
+            "POST",
+            "/api/ui/channels",
+            &owner,
+            Some(&json!({
+                "name": kind, "kind": kind, "bot_slug": "sec", "room_id": room,
+                "token_env": "JEO_TEST_NO_SUCH_TOKEN",
+                "channel_id": if kind == "slack" { "C111111" } else { "1111111111111111111" },
+            })),
+        );
+        assert_eq!(http_status(&made), 201, "{made}");
+        let session = create_session(
+            &s,
+            &owner,
+            json!({ "bot": "sec", "title": kind, "kind": kind, "channel_name": kind }),
+        );
+        let dispatch = format!("/api/ui/sessions/{session}/dispatch");
+        outside.push((dispatch.clone(), json!({ "prompt": "hi" })));
+        for action in ["send", "ask_and_send", "poll_once"] {
+            let body = json!({ "prompt": "hi", "action": action });
+            outside.push((dispatch.clone(), body));
+        }
+        let channel = format!("/api/ui/channels/{kind}");
+        outside.push((format!("{channel}/send"), json!({ "message": "hi" })));
+        outside.push((format!("{channel}/listen/start"), json!({})));
+    }
+    // Scheduled jobs may deliver to a channel; this switches them on.
+    outside.push((
+        "/api/ui/hosting/config".into(),
+        json!({ "run_schedules": true }),
+    ));
+    for (path, body) in &outside {
+        for resp in [
+            s.public("POST", path, Some(&phone), Some(body)),
+            s.public("POST", path, Some(&visitor), Some(body)),
+            s.local("POST", path, &phone, Some(body)),
+        ] {
+            assert_eq!(http_status(&resp), 403, "{path} {body}: {resp}");
+            assert!(resp.contains("owner_session_required"), "{path}: {resp}");
+        }
+        let resp = s.local("POST", path, &owner, Some(body));
+        assert!(!resp.contains("owner_session_required"), "{path}: {resp}");
+        let sends = path.ends_with("send") || body["action"].as_str().unwrap_or("send") == "send";
+        if sends && !path.ends_with("start") {
+            assert_eq!(http_status(&resp), 200, "{path} {body}: {resp}");
+        }
+    }
+
+    // A room and a direct chat stay in the house, also in a room that a channel is bound to.
+    let direct = create_session(&s, &owner, json!({ "bot": "sec", "title": "d" }));
+    let in_room = create_session(
+        &s,
+        &owner,
+        json!({ "bot": "sec", "title": "r", "kind": "room", "room_id": room }),
+    );
+    for path in [
+        format!("/api/ui/sessions/{direct}/dispatch"),
+        format!("/api/ui/sessions/{in_room}/dispatch"),
+        format!("/api/ui/rooms/{room}/post"),
+    ] {
+        let body = json!({ "prompt": "hi", "text": "hi" });
+        let resp = s.public("POST", &path, Some(&phone), Some(&body));
+        assert!(matches!(http_status(&resp), 200..=202), "{path}: {resp}");
+    }
+    s.stop();
+}
+
+#[test]
+fn a_session_that_is_not_active_takes_no_work() {
+    let s = Server::start("archived");
+    let owner = s.owner();
+    s.set_public(&owner, Some(PUBLIC));
+    let (phone, _) = s.pair(&owner, "phone");
+    for status in ["archived", "paused"] {
+        let id = create_session(&s, &owner, json!({ "bot": "sec", "title": status }));
+        let change = |to: &str| {
+            let path = format!("/api/ui/sessions/{id}/update");
+            let resp = s.local("POST", &path, &owner, Some(&json!({ "status": to })));
+            assert_eq!(http_status(&resp), 200, "{resp}");
+        };
+        change(status);
+        let body = json!({ "bot": "sec", "prompt": "hi", "session_id": id });
+        let dispatch = format!("/api/ui/sessions/{id}/dispatch");
+        let mut said = Vec::new();
+        for path in [dispatch.as_str(), "/api/ui/tasks", "/api/ui/code"] {
+            for resp in [
+                s.local("POST", path, &owner, Some(&body)),
+                s.public("POST", path, Some(&phone), Some(&body)),
+            ] {
+                assert_eq!(http_status(&resp), 409, "{status} {path}: {resp}");
+                said.push(http_json_body(&resp)["error"].to_string());
+            }
+        }
+        assert!(said.iter().all(|e| *e == said[0]), "{said:?}");
+        assert!(said[0].contains("restore to 'active'"), "{said:?}");
+        let db = s.home.open_db().unwrap();
+        assert!(db.list_tasks_by_session(&id, 10).unwrap().is_empty());
+
+        change("active");
+        let resp = s.local("POST", "/api/ui/tasks", &owner, Some(&body));
+        assert!(matches!(http_status(&resp), 200..=202), "{resp}");
+        assert_eq!(db.list_tasks_by_session(&id, 10).unwrap().len(), 1);
+    }
+    s.stop();
+}
+
 #[test]
 fn a_paired_device_cannot_move_a_bot_into_the_folder_of_another_bot() {
     let s = Server::start("folders");
