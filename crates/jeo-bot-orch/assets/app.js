@@ -5082,6 +5082,7 @@
       const botRow = el("div", "msg-row is-assistant" + (task.id === state.selectedTaskId ? " is-selected" : ""));
       const botBubble = el("div", "msg-bubble");
       const botHead = el("div", "msg-head");
+      botHead.appendChild(makeBotAvatar(safeStr(task.bot_slug), "is-sm"));
       botHead.appendChild(el("span", "msg-author", "@" + task.bot_slug));
       botHead.appendChild(makeStatusPill(task.state));
       if (task.dry_run) botHead.appendChild(el("span", "meta-pill is-dry", "dry-run"));
@@ -5253,6 +5254,7 @@
       const top = el("div", "task-row-top");
       top.appendChild(el("span", "task-id", "#" + task.id));
       top.appendChild(makeStatusPill(task.state));
+      top.appendChild(makeBotAvatar(safeStr(task.bot_slug), "is-sm"));
       top.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(task.bot_slug)));
       if (task.dry_run) top.appendChild(el("span", "meta-pill is-dry", "dry-run"));
       if (task.parent_task_id) top.appendChild(el("span", "meta-pill", "↳ #" + task.parent_task_id));
@@ -5373,6 +5375,7 @@
     const badges = el("div", "detail-head-badges");
     badges.appendChild(el("span", "task-id", "#" + task.id));
     badges.appendChild(makeStatusPill(task.state));
+    badges.appendChild(makeBotAvatar(safeStr(task.bot_slug), "is-sm"));
     badges.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(task.bot_slug)));
     if (task.dry_run) badges.appendChild(el("span", "meta-pill is-dry", "dry-run"));
     if (typeof task.fallback_count === "number" && task.fallback_count > 0) {
