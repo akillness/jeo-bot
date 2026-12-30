@@ -1,4 +1,4 @@
-use super::confirm_card::{wrap, ConfirmCard};
+use super::confirm_card::{barred, wrap, ConfirmCard};
 use super::state::{
     matching_slash_commands, thinking_level_detail, ActiveModal, BodySeen, FocusPane,
     LoginMenuItem, ProviderConfigField, ProviderConfigModal, TaskFilter, TuiApp, TuiLang, TuiView,
@@ -15,6 +15,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
 };
 use ratatui::Frame;
+use std::io::IsTerminal;
 
 const MAX_VISIBLE_EVENTS: usize = 5;
 const MAX_PALETTE_ROWS: usize = 6;
@@ -33,10 +34,35 @@ pub fn written_text(s: &str) -> String {
     home_as_tilde(&clean_written_text(s)).replace('\t', "  ")
 }
 
-/// A question of several lines. Every further line stands behind a bar, so that quoted text cannot
+/// Stands before text that other people may have written.
+const BAR: &str = "  | ";
+
+/// `label`, and behind it text that other people may have written: the question of a card, an
+/// event or an error. Every row after the first one stands behind a bar, so that this text cannot
 /// pass for the answers below it.
-pub fn question_text(s: &str) -> String {
-    written_text(s).replace('\n', "\n  | ")
+pub fn question_text(label: &str, text: &str) -> String {
+    let columns = match std::io::stdout().is_terminal() {
+        true => crossterm::terminal::size().map_or(0, |(columns, _)| columns),
+        false => 0,
+    };
+    quoted(label, text, columns)
+}
+
+/// The same in a window of so many `columns`, which would else break a long line without a bar.
+/// With 0 only the line breaks of the text count.
+pub fn quoted(label: &str, text: &str, columns: u16) -> String {
+    let width = match usize::from(columns).saturating_sub(BAR.len()) {
+        0 => usize::MAX,
+        width => width,
+    };
+    let rows = wrap(&format!("{label}{}", written_text(text)), width);
+    rows.join(&format!("\n{BAR}"))
+}
+
+/// The first line of an event. More of it is in the question or the error of the task.
+pub fn first_line(message: &str) -> String {
+    let text = written_text(message);
+    sanitize_tui_text(text.lines().next().unwrap_or_default())
 }
 
 /// The title or the prompt of a task: whole while the task waits for the owner's OK.
@@ -588,7 +614,13 @@ fn draw_team_card(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, task: &TaskRe
         } else {
             Modifier::empty()
         });
-        let rows = wrap(&written_text(line), usize::from(sections[0].width));
+        let width = usize::from(sections[0].width);
+        let rows = match line.strip_prefix(BAR) {
+            Some(quote) => barred(&written_text(quote), width.saturating_sub(2))
+                .map(|row| format!("  {row}"))
+                .collect(),
+            None => wrap(&written_text(line), width),
+        };
         rows.into_iter()
             .map(move |row| Line::from(Span::styled(row, style)))
     });
@@ -660,7 +692,8 @@ fn draw_task_body(frame: &mut Frame<'_>, area: Rect, task: &TaskRecord, app: &Tu
         lines.extend(rows_of(answer));
     } else if let Some(error) = &task.error_text {
         lines.extend(label(say("Error:", "오류:"), Color::Red));
-        lines.extend(rows_of(error));
+        let rows = barred(&sanitize_tui_text(error), usize::from(area.width));
+        lines.extend(rows.map(Line::from));
     } else if task.state == TaskState::Running {
         let stage = match task.stage.as_str() {
             "" => "running",
@@ -704,8 +737,8 @@ fn draw_task_body(frame: &mut Frame<'_>, area: Rect, task: &TaskRecord, app: &Tu
     if task.prompt.is_empty() {
         lines.extend(plain(say("(empty)", "(비어 있음)"), Color::DarkGray));
     } else {
-        let rows = wrap(&text_of(task, &task.prompt), usize::from(area.width));
-        lines.extend(rows.into_iter().map(Line::from));
+        let rows = barred(&text_of(task, &task.prompt), usize::from(area.width));
+        lines.extend(rows.map(Line::from));
     }
     draw_scrolled(frame, area, app, lines);
 }
@@ -743,20 +776,17 @@ fn draw_event_log(frame: &mut Frame<'_>, area: Rect, events: &[TaskEventRecord])
             } else {
                 Style::default().fg(Color::Gray)
             };
+            let label = format!("[{}] ", sanitize_tui_text(label));
+            // One row each: a long one would go on in the next row and look like another event.
+            let room = usize::from(area.width).saturating_sub(2 + Span::raw(&label).width());
             Line::from(vec![
-                Span::styled(
-                    format!("[{}] ", sanitize_tui_text(label)),
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::styled(sanitize_tui_text(&ev.message), msg_style),
+                Span::styled(label, Style::default().fg(Color::DarkGray)),
+                Span::styled(truncate_width(&first_line(&ev.message), room), msg_style),
             ])
         })
         .collect();
 
-    let log = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .block(block);
-    frame.render_widget(log, area);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn draw_tasks_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {

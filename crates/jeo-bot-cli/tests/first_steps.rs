@@ -350,3 +350,31 @@ fn bots_created_by_several_processes_at_once_stay_apart() {
     }
     assert_eq!(slugs.len(), names.len(), "{slugs:?}");
 }
+
+/// `jbs help | head -1`: the reader has seen enough, which is no error of `jbs`.
+#[test]
+fn a_reader_that_closes_the_pipe_ends_the_command_quietly() {
+    let jbs = Jbs::new("closed-pipe");
+    jbs.ok(&["init"]);
+    for args in [
+        &["help"][..],
+        &["list"],
+        &["tasks", "list"],
+        &["schedule", "list", "--json"],
+        &["provider", "list"],
+    ] {
+        let mut child = jbs
+            .command(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stderr.is_empty(),
+            "{args:?}: {stderr}"
+        );
+    }
+}

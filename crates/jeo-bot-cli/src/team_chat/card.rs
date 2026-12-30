@@ -4,7 +4,7 @@ use super::{
     cancelled, coders_out, item_line, parked_tasks, questions, short, troubles, Answer, TuiRuns,
 };
 use crate::team::open_runs;
-use crate::tui::render::question_text;
+use crate::tui::render::quoted;
 use crate::tui::state::{TuiLang, TuiView};
 use crate::tui::TuiApp;
 use jeo_bot_bots::BotOrchestrator;
@@ -159,7 +159,7 @@ fn card(orch: &BotOrchestrator, open: &[DelegationRun], ko: bool) -> String {
         out.extend(troubles(run, ko).iter().map(|t| format!("  {t}")));
         for task in parked_tasks(orch, run) {
             let question = task.confirm_question.as_deref().unwrap_or_default();
-            out.push(format!("  #{}: {}", task.id, question_text(question)));
+            out.push(quoted(&format!("  #{}:\n", task.id), question, 0));
             for (i, option) in task.confirm_options.iter().enumerate() {
                 out.push(format!("    /confirm {} {}  {option}", task.id, i + 1));
             }

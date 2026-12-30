@@ -9382,6 +9382,7 @@
   }
 
   function makeErrorNote(error) {
+    if (error === "bot_removed") return el("div", "msg-error", t("teamStGone"));
     const keys = noAiKeys(error);
     if (!keys) return el("div", "msg-error", safeStr(error));
     const note = el("div", "msg-error", t(keys[0]) + " ");

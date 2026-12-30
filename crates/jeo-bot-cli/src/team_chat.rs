@@ -228,6 +228,7 @@ impl TuiChat {
         match outcome.map_err(|e| e.to_string())? {
             ChatOutcome::Task { task, notice } => {
                 self.said(task.id);
+                app.show_sent(&task);
                 let (id, title) = (task.id, &task.title);
                 let queued = app.lang.pick(
                     format!("Queued #{id} {title}"),
@@ -256,6 +257,7 @@ impl TuiRuns {
     /// Follow a run that has just started, and say that it has.
     pub(crate) fn add(&mut self, run: &DelegationRun, app: &mut TuiApp) {
         self.open.push(run.id.clone());
+        app.selection_moved = false;
         app.notice = Some(match app.lang {
             TuiLang::Ko => format!("팀이 일을 시작했습니다: {}", run.id),
             TuiLang::En => format!("The team works on it ({})", run.id),
@@ -266,6 +268,7 @@ impl TuiRuns {
     /// does not move.
     pub(crate) fn refresh(&mut self, orch: &BotOrchestrator, app: &mut TuiApp) {
         let mut open = std::mem::take(&mut self.open);
+        let mut answered = None;
         open.retain(|id| {
             let run = match orch.show_team_run(id) {
                 Ok(run) => run,
@@ -275,6 +278,7 @@ impl TuiRuns {
             };
             if run.state.is_terminal() {
                 app.notice = Some(finished(&run, app));
+                answered = answer_task(&run).or(answered);
                 return false;
             }
             let ko = app.lang == TuiLang::Ko;
@@ -298,7 +302,19 @@ impl TuiRuns {
         });
         self.open = open;
         self.refresh_card(orch, app);
+        if let Some(task) = answered {
+            app.show_unless_busy(task);
+        }
     }
+}
+
+/// The task that wrote the last step of a run with an answer.
+fn answer_task(run: &DelegationRun) -> Option<u64> {
+    run.result.as_ref()?;
+    let mut done = run.items.iter().rev().filter(|i| i.state == "done");
+    run.synthesis_task_id
+        .or_else(|| done.find_map(|i| i.task_id))
+        .or(run.plan_task_id)
 }
 
 /// Keep the answer with the task that wrote the last step, and say where it is.
@@ -319,12 +335,7 @@ fn finished(run: &DelegationRun, app: &mut TuiApp) -> String {
             false => format!("Team run {id} {}: {error}", run.state),
         };
     };
-    let mut done = run.items.iter().rev().filter(|i| i.state == "done");
-    let task = run
-        .synthesis_task_id
-        .or_else(|| done.find_map(|i| i.task_id))
-        .or(run.plan_task_id);
-    let Some(task) = task else {
+    let Some(task) = answer_task(run) else {
         return match ko {
             true => format!("팀이 일을 마쳤습니다: {id}"),
             false => format!("Team run {id} is done."),
@@ -371,6 +382,15 @@ pub(crate) struct PlainTeam {
 }
 
 impl PlainTeam {
+    /// When a task runs that the owner has confirmed here. Without a team, a plain chat has no
+    /// executor.
+    pub(crate) fn runs_tasks(&self) -> &'static str {
+        match self.exec {
+            Some(_) => "It runs now.",
+            None => "It does not run in this chat, only while `jbs tui` or `jbs ui` is open.",
+        }
+    }
+
     /// Give a message to the team if it is one for it, and print what comes of it. Returns
     /// `false` when the bot answers itself.
     pub(crate) fn take(
@@ -676,7 +696,7 @@ fn open_points(orch: &BotOrchestrator, run: &DelegationRun, no: Option<usize>) -
     let mut points = Vec::new();
     for task in parked_tasks(orch, run) {
         let question = task.confirm_question.as_deref().unwrap_or("Confirm?");
-        points.push(question_text(question));
+        points.push(question_text("", question));
         let options = task.confirm_options.iter().enumerate();
         points
             .extend(options.map(|(i, option)| format!("/confirm {} {}  {option}", task.id, i + 1)));
@@ -1072,9 +1092,20 @@ pub(super) mod tests {
         let item = &orch.show_team_run(&run.id).unwrap().items[0];
         let task = item.task_id.unwrap();
         assert_eq!(app.team_answers[&task], "Tides follow the moon.");
-        let notice = app.notice.unwrap();
+        let notice = app.notice.clone().unwrap();
         assert_eq!(notice, format!("The team is done: #{task} has the answer"));
         assert!(runs.open.is_empty() && app.team_card.is_none());
+        // The answer comes to the screen, unless the owner has gone to another task.
+        app.replace_tasks(orch.list_tasks(None, None, 10).unwrap());
+        let mut other = app.tasks[0].clone();
+        other.id = 999;
+        app.tasks.insert(0, other);
+        for (moved, shown) in [(true, 999), (false, task)] {
+            (app.selected_task_idx, app.selection_moved) = (0, moved);
+            runs.open = vec![run.id.clone()];
+            runs.refresh(orch, &mut app);
+            assert_eq!(app.selected_task().unwrap().id, shown);
+        }
         exec.shutdown_and_join();
     }
 

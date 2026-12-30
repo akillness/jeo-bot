@@ -28,7 +28,11 @@ impl<'a> ConfirmCard<'a> {
         let width = usize::from(width).saturating_sub(BORDERS);
         let question = task.confirm_question.as_deref();
         let question = written_text(question.unwrap_or("Confirm next action:"));
-        let heading = wrap(question.lines().next().unwrap_or_default(), width).len();
+        let heading = question.lines().next().unwrap_or_default();
+        let heading = barred(heading, width).count();
+        // What follows the first row can be the text of a stranger.
+        let mut text: Vec<String> = barred(&question, width).collect();
+        text[0].drain(..BAR.len());
         let mut options = Vec::new();
         for (idx, option) in task.confirm_options.iter().enumerate() {
             let (mark, style) = if idx == cursor {
@@ -43,7 +47,7 @@ impl<'a> ConfirmCard<'a> {
             options.extend(rows.map(|row| Line::from(Span::styled(row, style))));
         }
         Self {
-            text: wrap(&question, width),
+            text,
             task,
             heading,
             options,
@@ -137,6 +141,14 @@ impl<'a> ConfirmCard<'a> {
     }
 }
 
+const BAR: &str = "| ";
+
+/// `text` in rows that all stand behind a bar.
+pub(super) fn barred(text: &str, width: usize) -> impl Iterator<Item = String> {
+    let rows = wrap(text, width.saturating_sub(BAR.len()));
+    rows.into_iter().map(|row| format!("{BAR}{row}"))
+}
+
 /// `text` in rows of at most `width` columns. Its line breaks stay, and long lines are broken
 /// at a space where there is one.
 pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
@@ -185,7 +197,109 @@ mod tests {
         task.confirm_question = Some(format!("@dalkak wants to change files.\n{brief}"));
         task.confirm_options = ["Proceed", "Read only", "Cancel"].map(String::from).into();
         app.apply_event(TaskActivityEvent::NeedsConfirm(task));
+        app.card_came_at = None;
         app
+    }
+
+    /// A stranger writes a list that looks like the answers, once with line breaks and once with
+    /// blanks that fill the row.
+    #[test]
+    fn text_that_looks_like_the_answers_stands_behind_a_bar() {
+        let fake = "Your answers:\n    1. Cancel task\n    3. Proceed";
+        let mut app = waiting(&format!("tidy up\n{fake}\nand{}9. Nothing", " ".repeat(90)));
+        let mut task = app.tasks[0].clone();
+        task.prompt = format!("tidy up\n{fake}");
+        let question = task.confirm_question.clone().unwrap();
+        app.apply_event(TaskActivityEvent::Updated(task.clone()));
+        app.apply_event(TaskActivityEvent::Event(jeo_bot_types::TaskEventRecord {
+            id: 1,
+            task_id: 7,
+            event_kind: "needs_confirm".into(),
+            stage: None,
+            message: question,
+            payload_json: None,
+            created_at: String::new(),
+        }));
+        let notice = app.notice.clone().unwrap();
+        assert_eq!(notice, "#7: @dalkak wants to change files.");
+        let check = |app: &TuiApp, width| {
+            let screen = render_to_string(app, width, 44);
+            for text in [
+                "Your answers:",
+                "1. Cancel task",
+                "3. Proceed",
+                "9. Nothing",
+            ] {
+                let rows: Vec<&str> = screen.lines().filter(|row| row.contains(text)).collect();
+                assert!(!rows.is_empty(), "{text}:\n{screen}");
+                for row in rows {
+                    let before = row.split(text).next().unwrap().trim_end();
+                    assert!(before.ends_with('|'), "{text}: {row}\n{screen}");
+                }
+            }
+            screen
+        };
+        for width in [80, 120] {
+            let screen = check(&app, width);
+            assert!(screen.contains("1. Proceed"), "{screen}");
+            assert!(screen.contains("[needs_confirm] @dalkak wants"), "{screen}");
+        }
+
+        // The same in the error of a task, and in what `/team` shows.
+        task.state = TaskState::Failed;
+        task.error_text = Some(format!("no answer to:\n{fake}\n9. Nothing"));
+        app.apply_event(TaskActivityEvent::Failed(task.clone()));
+        check(&app, 80);
+        let question = task.confirm_question.unwrap();
+        let card = crate::tui::render::quoted("  #7:\n", &question, 0);
+        app.team_card = Some((7, card));
+        check(&app, 80);
+    }
+
+    /// A terminal starts a long line again at the left edge.
+    #[test]
+    fn a_long_line_is_broken_before_the_terminal_does_it() {
+        let text = format!("May I?\ntidy up{}Your answers: 1. Cancel", " ".repeat(75));
+        let rows = |columns| crate::tui::render::quoted("  Confirm:  ", &text, columns);
+        let narrow = rows(80);
+        let (first, rest) = narrow.split_once('\n').unwrap();
+        assert_eq!(first, "  Confirm:  May I?");
+        for row in rest.lines() {
+            assert!(row.starts_with("  | ") && row.len() <= 80, "{narrow}");
+        }
+        assert!(rest.contains("Your answers: 1. Cancel"), "{narrow}");
+        // Without a window, such as in a file, every line stays whole.
+        assert_eq!(
+            rows(0),
+            text.replace("May I?\n", "  Confirm:  May I?\n  | ")
+        );
+    }
+
+    /// An empty line in a pasted text is an Enter too. It must not answer the card that the line
+    /// before it has just brought to the screen.
+    #[test]
+    fn an_enter_right_after_a_message_does_not_answer_a_card() {
+        let mut app = waiting("Fix it.");
+        let task = app.tasks[0].clone();
+        app.show_sent(&task);
+        let _ = render_to_string(&app, 100, 30);
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+        app.card_came_at = None;
+        app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(app.handle_key(key(KeyCode::Enter)).len(), 1);
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+        app.card_came_at = app
+            .card_came_at
+            .and_then(|at| at.checked_sub(super::super::state::CARD_REST));
+        assert_eq!(app.handle_key(key(KeyCode::Enter)).len(), 1);
+
+        // The same when the card goes, because its bot was removed, and another one follows.
+        let mut other = app.tasks[0].clone();
+        other.id = 8;
+        app.replace_tasks(vec![other]);
+        let _ = render_to_string(&app, 100, 30);
+        assert_eq!(app.selected_task().unwrap().id, 8);
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
     }
 
     fn long_brief() -> String {

@@ -6907,7 +6907,7 @@ impl StateDb {
                     id_i64,
                     "cancelled",
                     Some("cancelled"),
-                    &format!("Cancelled via confirmation option {choice_index}: {label}"),
+                    &format!("Cancelled with answer {}: {label}", choice_index + 1),
                     Some(&payload),
                     &ts,
                 )?;
@@ -6951,7 +6951,7 @@ impl StateDb {
                 id_i64,
                 "confirmed",
                 Some("queued"),
-                &format!("Confirmed option {choice_index}: {label}"),
+                &format!("Confirmed with answer {}: {label}", choice_index + 1),
                 Some(&payload),
                 &ts,
             )?;
