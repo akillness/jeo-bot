@@ -639,6 +639,71 @@ fn stopping_jeobts_does_not_count_as_a_word_of_the_owner() {
     assert_eq!(renamed.ask_owner, Some(OwnerQuestion::OutcomeUnknown));
 }
 
+/// The turns the host would see before a new message.
+fn turns_before(t: &Team, session: Option<&str>, after_run: Option<&str>) -> Vec<String> {
+    // The history goes by the time of the messages.
+    thread::sleep(Duration::from_millis(5));
+    let mut chat = chat_to_host("how is it going?");
+    chat.bot_slug = HOST.into();
+    chat.opts.session_id = session.map(str::to_string);
+    chat.opts.ask.after_run = after_run.map(str::to_string);
+    let task = t.orch.submit_task_headless(HOST, &chat.prompt, chat.opts);
+    let history = crate::chat_history::load_chat_history(&t.db(), &task.unwrap());
+    history.into_iter().map(|m| m.content).collect()
+}
+
+#[test]
+fn an_open_run_is_part_of_the_conversation() {
+    const OPEN: &str = "[No answer yet: the team is at work on it]";
+    let t = Team::new();
+    let session = t.session();
+    let start = |request: &str| {
+        thread::sleep(Duration::from_millis(5));
+        let session = Some(session.clone());
+        t.start_with(request, |p| p.session_id = session).unwrap()
+    };
+    let first = start("Look up facts");
+    let at_work = turns_before(&t, Some(&session), None);
+    assert_eq!(at_work, ["Look up facts", OPEN]);
+    assert_eq!(turns_before(&t, None, Some(&first)), at_work);
+
+    // The next plan knows of both, however many turns it may see.
+    let second = start("Write a mail");
+    let third = start("Now the same in Korean");
+    let run = t.db().get_delegation(&third).unwrap().unwrap();
+    let known = t.orch.team_context(&t.db(), &run);
+    assert!(!known.contains("in Korean"), "{known}");
+    assert_eq!(known.matches(OPEN).count(), 2, "{known}");
+    t.orch.cancel_team_run(&second, None).unwrap();
+    let turns = turns_before(&t, Some(&session), None);
+    assert!(
+        turns.contains(&"[No answer: cancelled]".to_string()),
+        "{turns:?}"
+    );
+}
+
+#[test]
+fn sample_text_of_a_run_is_no_answer_in_any_chat() {
+    let t = Team::new();
+    let session = t.session();
+    let run = t.start_with("@ana research the tides", |p| {
+        p.session_id = Some(session.clone());
+        p.dry_run = true;
+    });
+    let id = run.unwrap();
+    let db = t.db();
+    let (from, to) = (DelegationState::Planning, DelegationState::Done);
+    let sample = Some("[dry-run:ana] acknowledged: research the tides");
+    db.update_delegation_state(&id, from, to, sample, None)
+        .unwrap();
+    let expected = [
+        "@ana research the tides",
+        "[No answer: this was a test run]",
+    ];
+    assert_eq!(turns_before(&t, Some(&session), None), expected);
+    assert_eq!(turns_before(&t, None, Some(&id)), expected);
+}
+
 #[test]
 fn a_chat_says_that_the_settings_of_the_team_are_broken() {
     let t = Team::new();

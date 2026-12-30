@@ -214,6 +214,22 @@ impl Team {
         Ok(self.orch.start_team_run(params)?.id)
     }
 
+    /// A chat with the host that has a session.
+    fn session(&self) -> String {
+        let session = self.orch.session_create(CreateSessionParams {
+            title: "Chat".into(),
+            kind: SessionKind::Direct,
+            bot_slug: HOST.into(),
+            room_id: None,
+            channel_name: None,
+            external_thread_id: None,
+            mode: None,
+            thinking: None,
+            workspace: None,
+        });
+        session.unwrap().id
+    }
+
     fn run(&self, id: &str) -> DelegationRun {
         self.orch.show_team_run(id).unwrap()
     }
@@ -928,20 +944,7 @@ fn team_answers_stay_out_of_long_term_memory_unless_wanted() {
 #[test]
 fn the_chat_remembers_request_and_answer_of_a_run() {
     let t = Team::new();
-    let session = t
-        .orch
-        .session_create(CreateSessionParams {
-            title: "Chat".into(),
-            kind: SessionKind::Direct,
-            bot_slug: HOST.into(),
-            room_id: None,
-            channel_name: None,
-            external_thread_id: None,
-            mode: None,
-            thinking: None,
-            workspace: None,
-        })
-        .unwrap();
+    let session = t.session();
     t.plan(json!([
         part(1, "Find facts", "ana"),
         part(2, "Write", "ben")
@@ -949,12 +952,12 @@ fn the_chat_remembers_request_and_answer_of_a_run() {
     let exec = t.executor();
     let id = t
         .start_with("Collect facts about the moon", |p| {
-            p.session_id = Some(session.id.clone());
+            p.session_id = Some(session.clone());
         })
         .unwrap();
     t.wait_end(&id);
     let mut chat = chat_to_host("thanks!");
-    chat.opts.session_id = Some(session.id.clone());
+    chat.opts.session_id = Some(session.clone());
     let outcome = t.orch.submit_chat_or_team(Some(&exec), chat).unwrap();
     let ChatOutcome::Task { task, notice: None } = outcome else {
         panic!("small talk stays with the host");
@@ -969,7 +972,7 @@ fn the_chat_remembers_request_and_answer_of_a_run() {
     // And the next plan knows the chat.
     let id = t
         .start_with("Now the same for the sun", |p| {
-            p.session_id = Some(session.id);
+            p.session_id = Some(session);
         })
         .unwrap();
     t.wait_end(&id);

@@ -76,6 +76,7 @@ impl Exchange {
             answer: run.result,
             missing: missing_answer(run.state),
         }
+        .without_sample()
     }
 
     fn into_messages(self) -> [ChatMessage; 2] {
@@ -174,13 +175,12 @@ fn missing_answer(state: DelegationState) -> &'static str {
     }
 }
 
-/// Finished team runs of a session that began before `before`, newest first.
+/// Team runs of a session that began before `before`, newest first, open ones too.
 fn session_runs(db: &StateDb, session: &str, before: &str, limit: usize) -> Vec<Exchange> {
     let runs = db
-        .list_session_run_exchanges(session, limit)
+        .list_session_run_exchanges(session, before, limit)
         .unwrap_or_default();
     runs.into_iter()
-        .filter(|r| r.created_at.as_str() < before)
         .map(|r| Exchange {
             at: r.created_at,
             request: r.request,

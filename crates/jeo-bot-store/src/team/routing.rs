@@ -365,19 +365,21 @@ impl StateDb {
         })
     }
 
-    /// The finished team runs of a chat session, newest first, as one exchange each.
+    /// The team runs of a chat session that began before `before`, newest first, as one
+    /// exchange each. A run that is still open has no result yet.
     pub fn list_session_run_exchanges(
         &self,
         session_id: &str,
+        before: &str,
         limit: usize,
     ) -> Result<Vec<RunExchange>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT request_text, result_text, state, created_at FROM delegations
-             WHERE session_id = ?1 AND state IN ('done','failed','cancelled')
-             ORDER BY created_at DESC, rowid DESC LIMIT ?2",
+             WHERE session_id = ?1 AND created_at < ?2
+             ORDER BY created_at DESC, rowid DESC LIMIT ?3",
         )?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows = stmt.query_map(params![session_id, limit], |r| {
+        let rows = stmt.query_map(params![session_id, before, limit], |r| {
             let state: String = r.get(2)?;
             Ok(RunExchange {
                 request: r.get(0)?,
