@@ -12,24 +12,43 @@ git tag -a v0.0.4 -m "JeoBts v0.0.4"
 git push origin v0.0.4
 ```
 
-Do not create the GitHub release by hand. Versions move by exactly `+0.0.1`, so the previous version must have its tag too. The old `jeo-bot` tags `v0.1.0` to `v0.5.0` are ignored.
+**Pushing a `v*` tag starts a real release.** Do not create the GitHub release by hand. Versions move by exactly `+0.0.1`, so the previous version must have its tag too. The old `jeo-bot` tags `v0.1.0` to `v0.5.0` are ignored.
 
-To try the pipeline without releasing anything:
+### Once, before the bump to 0.0.4
+
+Version 0.0.3 was merged without a tag, so the version check refuses 0.0.4. Tag exactly this commit:
+
+```bash
+git tag -a v0.0.3 c50d6cb -m "JeoBts v0.0.3"
+git push origin v0.0.3
+```
+
+This starts nothing, because the workflow in that commit does not react to tags. The same tag on a later commit would release 0.0.3.
+
+The bump itself must also bring the new installation text of `README.md` and `README.ko.md`, because both ship in the npm package. `npm test` fails until it does.
+
+### Trying the pipeline
 
 ```bash
 gh workflow run npm-publish.yml --ref my-branch -f ref=my-branch -f dry_run=true
 ```
+
+This releases nothing. It runs the code of that ref, so it gets no write access and no signing certificates, and its installers are always unsigned.
 
 ## What the workflow does
 
 `.github/workflows/npm-publish.yml` ("Publish npm package") runs these jobs in order:
 
 1. **plan** checks the version against all tags.
-2. **verify** (fmt, clippy, tests, parity, package) and the **builds** run in parallel.
-3. **draft** pins the SHA-256 of every binary in `bin/native-manifest.json`, packs the npm tarball with it, and uploads all assets to a draft release.
-4. **smoke-test** installs those same files on Ubuntu, macOS and Windows: install script, `bun add -g` of the tarball, and the system's installer.
-5. **publish-release** turns the draft into the latest release. Until then users see nothing.
-6. **publish-npm** publishes the same tarball if npm accepts `NPM_TOKEN`. Otherwise the run stays green, shows a warning, and prints the command to run by hand.
+2. **earlier** fetches what an earlier run already uploaded for this tag.
+3. **verify** (fmt, clippy, tests, parity, package) and the **builds** run in parallel.
+4. **assemble** pins the SHA-256 of every binary in `bin/native-manifest.json` and packs the npm tarball with it.
+5. **draft** uploads all assets to a draft release.
+6. **smoke-test** installs those same files on Ubuntu and Windows (x64 and ARM64) and on macOS (Apple Silicon): install script, `bun add -g` of the tarball, and the system's installer. The Intel binary for macOS runs there with Rosetta, not on an Intel Mac.
+7. **publish-release** turns the draft into the latest release. Until then users see nothing.
+8. **publish-npm** publishes the tarball of that release if npm accepts `NPM_TOKEN`. Otherwise the run stays green, shows a warning, and prints the command to run by hand.
+
+Before it publishes, the workflow checks that the tag still points at the commit it built, that the release has exactly the files it tested, and that no newer version is public.
 
 | Asset | Content |
 |---|---|
@@ -40,6 +59,7 @@ gh workflow run npm-publish.yml --ref my-branch -f ref=my-branch -f dry_run=true
 | `install.sh`, `install.ps1` | Scripts with this version and its hashes built in |
 | `jeobts-<version>.tgz` | The npm package |
 | `native-manifest.json`, `SHA256SUMS` | Hashes |
+| `commit.txt` | The commit that all these files were built from |
 | `jeo-bot-*` | Copies for users of the old `jeo-bot` npm package |
 
 The Linux binaries are built on Ubuntu 22.04 and run on **glibc 2.35 or newer** (Ubuntu 22.04, Debian 12, Fedora 36). `packaging/linux/build-packages.sh` fails if a build needs more. Alpine and other musl systems are not supported.
@@ -52,9 +72,27 @@ Use "Re-run failed jobs", or start the workflow for the same tag:
 gh workflow run npm-publish.yml --ref v0.0.4 -f ref=v0.0.4
 ```
 
-An uploaded asset is never replaced. A new run downloads what is already there, adds only what is missing, and uses the uploaded bytes for the smoke test and npm. If a released file is wrong, release the next patch version.
+An uploaded asset is never replaced. A new run downloads what is already there, adds only what is missing, and uses the uploaded bytes for the smoke test and npm.
 
-`.github/workflows/rerun-macos-queue-timeout.yml` retries a run by itself when GitHub never assigned a runner to a job.
+- **A file in the draft is bad**, for example because the smoke test fails: every new run would test the same file again. Delete the draft and start the workflow again. This keeps the tag.
+
+  ```bash
+  gh release delete v0.0.4 --yes
+  ```
+
+- **The code is wrong and the release is still a draft:** delete the draft first, then move the tag. A run stops when the draft was filled from another commit.
+- **The release is public:** never delete it or move its tag. Release the next patch version.
+
+`.github/workflows/rerun-macos-queue-timeout.yml` retries a run by itself when GitHub reports that no runner took a job.
+
+### Stopping a release
+
+Cancel the run. To make sure that nothing can continue it, also delete the draft, if there is one, and the tag:
+
+```bash
+gh release delete v0.0.4 --yes
+git push origin :refs/tags/v0.0.4
+```
 
 ## Publishing to npm
 
@@ -69,7 +107,7 @@ npm publish https://github.com/akillness/jeo-bot/releases/download/v0.0.4/jeobts
 
 Always publish that tarball. A checkout has no manifest, so a package made from it could not download its binary, and an npm version can never be replaced. `prepublishOnly` refuses such a publish.
 
-**From the workflow**: create a granular access token on npmjs.com (read and write, bypass 2FA), store it, and run the workflow again for the tag:
+**From the workflow**: create a granular access token on npmjs.com (read and write, bypass 2FA). For the first version choose "All packages", because `jeobts` does not exist yet and cannot be selected. Afterwards, replace the token with one for `jeobts` only. Store it and run the workflow again for the tag:
 
 ```bash
 gh secret set NPM_TOKEN -R akillness/jeo-bot
@@ -106,17 +144,19 @@ A source checkout has no manifest. There the launcher uses `target/release/jbs` 
 
 ### Bun without Node.js
 
-Bun links `jbs` to `bin/jeobts.mjs`, whose first line must stay `#!/usr/bin/env node` because the npm and Bun commands on Windows are made from it. On macOS and Linux without Node.js, `jbs` therefore stops with "node: No such file or directory". The second command here repairs that:
+Bun links `jbs` to `bin/jeobts.mjs`, whose first line must stay `#!/usr/bin/env node` because the npm and Bun commands on Windows are made from it. On macOS and Linux without Node.js, `jbs` therefore stops with "node: No such file or directory". This command repairs that. It is needed once after every install or update:
 
 ```bash
-bun add -g jeobts                  # install, and later update
-bun ~/.bun/bin/jbs --version       # only without Node.js, once after every install or update
-jbs
+bun --env-file=/dev/null --config=/dev/null ~/.bun/bin/jbs --version
 ```
 
-`bun "$(bun pm bin -g)/jbs" --version` is the same for a Bun directory other than `~/.bun`.
+For a Bun directory other than `~/.bun`, use `"$(bun pm bin -g)/jbs"` as the path.
 
-There the launcher finds no Node.js on PATH and changes the first line of its own installed copy to `#!/usr/bin/env bun`. It changes nothing when Node.js is there, never touches the links in `~/.bun/bin`, and leaves other installs alone. An update brings a new file, so it needs the command again. To go back to the original file, run `bun remove -g jeobts` and `bun add -g jeobts`.
+There the launcher finds no Node.js on PATH and changes the first line of its own installed copy to `#!/usr/bin/env -S bun --env-file=/dev/null --config=/dev/null`. It changes nothing when Node.js is there, never touches the links in `~/.bun/bin`, and leaves other installs alone. An update brings a new file, so it needs the command again. To go back to the original file, remove the package and add it again.
+
+Keep the two options in both places. Without them, Bun reads `.env` and `bunfig.toml` from the current directory. In a cloned repository, these files can set `JEO_BOT_BIN` or run code before the launcher starts.
+
+On **Windows** without Node.js, Bun's own `jbs.exe` starts the launcher with plain `bun`, which reads those files, and the launcher cannot change that. Recommend the installer or `install.ps1` there.
 
 Do not replace the links with shell scripts instead: Bun 1.3 overwrites them, and Bun 1.5 then fails to update the package and leaves the scripts behind when it is removed.
 
@@ -125,6 +165,6 @@ Installers, `install.sh` and `install.ps1` need neither Bun nor Node.js.
 ### Rules for documented commands
 
 - Start an installed `jbs` as `jbs` or by its path, never through `bunx`, `npx` or a similar runner. On npm the name `jbs` is unregistered and `jb` belongs to somebody else, so where JeoBts is not installed, a runner would download and run a stranger's code. `test/packaging.test.mjs` fails when a file recommends this.
-- The same is true for `jeobts` until its first version is on npm. Until then, use the tarball of the GitHub release in place of the name.
+- The same is true for `jeobts` until its first version is on npm: anybody can still register the name. Until then, use the tarball URL of the GitHub release in place of the name, also for `bun add -g`.
 - To update an install made from a tarball, run `bun remove -g jeobts` first. Bun 1.3 stops with "dependency loop" when one tarball replaces another.
-- Update with `bun add -g jeobts`. `bun update -g jeobts` reports success and does nothing, because Bun saves `^0.0.4` and that range does not include `0.0.5`.
+- Once `jeobts` is on npm, update with `bun add -g jeobts`. `bun update -g jeobts` reports success and does nothing, because Bun saves `^0.0.4` and that range does not include `0.0.5`.

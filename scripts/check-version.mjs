@@ -166,15 +166,20 @@ if (parseSemver(pkg.version || "")) {
   } else {
     const [maj, min, pat] = highest.parsed;
     expectedNext = `${maj}.${min}.${pat + 1}`;
+    const [pkgMaj, pkgMin, pkgPat] = parseSemver(pkg.version);
+    const hint =
+      pkgMaj === maj && pkgMin === min && pkgPat > pat + 1
+        ? `. The tag v${expectedNext} is missing; docs/NPM_RELEASE.md explains how to add it without starting a release`
+        : "";
     if (releaseTag !== null) {
       if (pkg.version !== expectedNext) {
         errors.push(
-          `Release version must strictly increment +0.0.1 from highest tag ${highest.tag}: expected "${expectedNext}", found "${pkg.version}"`,
+          `Release version must strictly increment +0.0.1 from highest tag ${highest.tag}: expected "${expectedNext}", found "${pkg.version}"${hint}`,
         );
       }
     } else if (pkg.version !== highest.version && pkg.version !== expectedNext) {
       errors.push(
-        `Version must equal highest tag ${highest.tag} ("${highest.version}") or strictly +0.0.1 ("${expectedNext}"), found "${pkg.version}"`,
+        `Version must equal highest tag ${highest.tag} ("${highest.version}") or strictly +0.0.1 ("${expectedNext}"), found "${pkg.version}"${hint}`,
       );
     }
   }
