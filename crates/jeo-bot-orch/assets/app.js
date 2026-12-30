@@ -438,6 +438,7 @@
       chatNoBot: "You have no bot to talk to yet.",
       toastEmptyPrompt: "Enter a prompt first.",
       toastLoadFailed: "Request failed",
+      taskGone: "This task does not exist any more. Its bot may have been removed.",
       toastNoPending: "No pending confirmations right now.",
       networkError: "Network error — server unreachable",
       thinkingInheritPrefix: "default (",
@@ -1038,6 +1039,7 @@
       chatNoBot: "아직 대화할 봇이 없습니다.",
       toastEmptyPrompt: "프롬프트를 입력해 주세요.",
       toastLoadFailed: "요청 실패",
+      taskGone: "이 작업은 더 이상 없습니다. 봇이 삭제되었을 수 있습니다.",
       toastNoPending: "현재 승인 대기 항목이 없습니다.",
       networkError: "네트워크 오류 — 서버에 연결할 수 없습니다",
       thinkingInheritPrefix: "기본값 (",
@@ -2468,6 +2470,7 @@
     if (data && typeof data === "object") {
       if (data.error === "owner_session_required") return t("hostOwnerOnly");
       if (data.error === "public_address_not_saved") return t("hostNoAddress");
+      if (isTaskGone({ status: status, data: data })) return t("taskGone");
       if (typeof data.error === "string" && data.error) return data.error;
       if (typeof data.message === "string" && data.message) return data.message;
     }
@@ -2693,6 +2696,31 @@
     if (!skipPrune) pruneTerminalTasks();
   }
 
+  /* For a task that JeoBts does not have any more. */
+  function dropTask(taskId) {
+    state.tasksById.delete(taskId);
+    state.taskEventsById.delete(taskId);
+    if (state.replyParentId === taskId) state.replyParentId = null;
+    if (state.selectedTaskId !== taskId) return;
+    state.selectedTaskId = null;
+    closeInspector();
+  }
+
+  function isTaskGone(res) {
+    return res.status === 404 && /^task[ _]not[ _]found/.test(safeStr(res.data && res.data.error));
+  }
+
+  /* The tasks of a bot go with it, also when it was removed in the terminal or on another page. */
+  function setBots(bots) {
+    const gone = new Set(state.bots.map(function (b) { return b.slug; }));
+    bots.forEach(function (b) { gone.delete(b.slug); });
+    state.bots = bots.slice();
+    if (gone.size === 0) return;
+    Array.from(state.tasksById.values()).forEach(function (task) {
+      if (gone.has(task.bot_slug)) dropTask(task.id);
+    });
+  }
+
   function appendTaskEvent(taskId, evt) {
     if (typeof taskId !== "number" || !evt || typeof evt !== "object") return;
     let list = state.taskEventsById.get(taskId);
@@ -2770,7 +2798,7 @@
 
   function applySnapshot(payload, replaceTasks) {
     if (!payload || typeof payload !== "object") return;
-    if (Array.isArray(payload.bots)) state.bots = payload.bots.slice();
+    if (Array.isArray(payload.bots)) setBots(payload.bots);
     if (typeof payload.active_bot === "string") state.activeBot = payload.active_bot;
     if (typeof payload.is_owner === "boolean") state.isOwner = payload.is_owner;
     if (payload.router && typeof payload.router === "object") state.router = payload.router;
@@ -3583,7 +3611,7 @@
       return;
     }
     clearMark(dom.botCreateSlug);
-    if (res.data && Array.isArray(res.data.bots)) state.bots = res.data.bots.slice();
+    if (res.data && Array.isArray(res.data.bots)) setBots(res.data.bots);
     const created = res.data && res.data.bot ? res.data.bot : null;
     dom.botCreateForm.reset();
     dom.botCreateForm.hidden = true;
@@ -3609,7 +3637,7 @@
     });
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
-    if (res.data && Array.isArray(res.data.bots)) state.bots = res.data.bots.slice();
+    if (res.data && Array.isArray(res.data.bots)) setBots(res.data.bots);
     showToast(t(paused ? "botToastPaused" : "botToastResumed") + slug, "success");
     renderAll(false);
   }
@@ -3627,7 +3655,7 @@
     const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(slug) + "/remove", { method: "POST", body: {} });
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
-    if (res.data && Array.isArray(res.data.bots)) state.bots = res.data.bots.slice();
+    if (res.data && Array.isArray(res.data.bots)) setBots(res.data.bots);
     state.pendingConfirmKey = null;
     if (state.selectedBot === slug) {
       if (state.bots.length > 0) {
@@ -7446,7 +7474,7 @@
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
-    if (res.data && Array.isArray(res.data.bots)) state.bots = res.data.bots.slice();
+    if (res.data && Array.isArray(res.data.bots)) setBots(res.data.bots);
     if (res.data && res.data.providers) applyProvidersPayload(res.data.providers);
     else await loadProviders(false, { force: true });
     const sel = res.data && res.data.selection ? res.data.selection : payload;
@@ -7642,7 +7670,11 @@
     const res = await apiFetch("/api/ui/tasks/" + encodeURIComponent(String(taskId)));
     if (seq !== state.taskDetailFetchSeq || state.selectedTaskId !== taskId) return;
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      if (isTaskGone(res)) { dropTask(taskId); renderAll(false); }
+      return;
+    }
     if (res.data && res.data.task) upsertTask(res.data.task);
     if (res.data && Array.isArray(res.data.events)) state.taskEventsById.set(taskId, res.data.events);
     scheduleRender({ detail: state.inspectorOpen, tasks: true, chat: true });
@@ -7664,7 +7696,12 @@
       state.pendingConfirm.delete(taskId);
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderThread(false); renderTaskList(); renderDetail(); return; }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      if (isTaskGone(res)) dropTask(taskId);
+      renderAll(false);
+      return;
+    }
     if (res.data && res.data.task) upsertTask(res.data.task);
     applyCounts(null);
     showToast(t("toastConfirmSent") + taskId, "success");
@@ -7688,7 +7725,12 @@
       state.pendingCancel.delete(taskId);
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderThread(false); renderTaskList(); renderDetail(); return; }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      if (isTaskGone(res)) dropTask(taskId);
+      renderAll(false);
+      return;
+    }
     if (res.data && res.data.task) upsertTask(res.data.task);
     applyCounts(null);
     showToast(t("toastTaskCancelled") + taskId, "success");

@@ -999,3 +999,49 @@ test("a message from a channel does not stand under the name of the owner", () =
     assert.notEqual(texts.channelAuthor, texts.youLabel);
   }
 });
+
+const GONE = ["setBots", "dropTask", "isTaskGone"];
+
+test("the tasks of a bot that was removed elsewhere leave the page with it", () => {
+  const state = {
+    bots: [{ slug: "jeo" }, { slug: "dalkak" }], tasksById: new Map(), taskEventsById: new Map([[44, []]]),
+    selectedBot: "jeo", selectedTaskId: 44, replyParentId: 44, thinkingLevels: [], profiles: []
+  };
+  let closed = 0;
+  const { page } = pageParts([...BASICS, ...GONE, "applySnapshot", "upsertTask"], { state, closeInspector: () => { closed += 1; } });
+  const add = (id, bot_slug) => state.tasksById.set(id, { id, bot_slug, state: "needs_confirm" });
+  add(43, "jeo");
+  add(44, "dalkak");
+  // The server still lists this task, although it no longer knows its bot.
+  add(45, "old");
+  page.applySnapshot({ bots: [{ slug: "jeo" }, { slug: "dalkak" }, { slug: "tok" }] }, false);
+  assert.deepEqual([...state.tasksById.keys()], [43, 44, 45]);
+  page.applySnapshot({ counts: {} }, false);
+  assert.equal(state.tasksById.size, 3, "without a list of bots nothing is known about them");
+  page.applySnapshot({ bots: [{ slug: "jeo" }, { slug: "tok" }], counts: {} }, false);
+  assert.deepEqual([...state.tasksById.keys()], [43, 45]);
+  assert.equal(state.taskEventsById.size, 0);
+  assert.deepEqual([state.selectedTaskId, state.replyParentId, closed], [null, null, 1], "nothing on the page points to it");
+  // Every answer with a list of bots goes the same way.
+  assert.doesNotMatch(asset("app.js"), /state\.bots = (res\.data|payload)\.bots/);
+});
+
+test("a task that the server does not have leaves the page", async () => {
+  for (const [lang, sentence] of [["en", /does not exist any more/], ["ko", /더 이상 없습니다/]]) {
+    let answer;
+    const toasts = [];
+    const state = { tasksById: new Map(), taskEventsById: new Map(), pendingConfirm: new Set(), pendingCancel: new Set(), selectedTaskId: null, replyParentId: null, taskDetailFetchSeq: 0 };
+    const { page } = pageParts([...BASICS, ...GONE, "confirmTask", "cancelTask", "selectTask", "extractErrMsg"], {
+      state, apiFetch: async () => answer, showToast: (text) => toasts.push(text)
+    }, lang);
+    for (const run of [() => page.confirmTask(44, 0), () => page.cancelTask(44), () => page.selectTask(44)]) {
+      for (const [status, error, stays] of [[404, "task not found: 44", false], [404, "task_not_found", false], [404, "Tunnel not found", true], [409, "task #44 is not waiting", true], [500, "task not found: 44", true]]) {
+        state.tasksById.set(44, { id: 44 });
+        answer = { ok: false, status, data: { error } };
+        await run();
+        assert.equal(state.tasksById.has(44), stays, `${status} ${error}`);
+        if (!stays) assert.match(toasts.at(-1), sentence);
+      }
+    }
+  }
+});
