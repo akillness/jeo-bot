@@ -586,8 +586,8 @@ fn scrub_json_value(v: &Value) -> Value {
     }
 }
 
-/// Extracts a replay deduplication key and enforces adapter timestamp freshness checks
-/// across ALL 6 webhook adapters (`standard`, `github`, `sentry`, `linear`, `pagerduty`, `stripe`).
+/// Extracts a replay deduplication key (legacy single-key helper) and enforces adapter
+/// timestamp freshness checks across ALL 6 webhook adapters.
 pub fn extract_webhook_replay_key_and_check_freshness(
     adapter: WebhookAdapter,
     headers: &BTreeMap<String, String>,
@@ -595,13 +595,36 @@ pub fn extract_webhook_replay_key_and_check_freshness(
     raw_body: &[u8],
     now_unix_secs: i64,
 ) -> Result<String, WebhookPolicyError> {
+    let keys = extract_webhook_replay_keys_and_check_freshness(
+        "",
+        adapter,
+        headers,
+        body,
+        raw_body,
+        now_unix_secs,
+    )?;
+    Ok(keys.into_iter().next().unwrap_or_default())
+}
+
+/// Extracts BOTH the vendor delivery key (when reliable) AND a canonical SHA-256 fingerprint
+/// over signed material (`hook_id || adapter || sig_header || raw_body`) so replaying a captured
+/// signed payload with mutated unsigned headers (`X-GitHub-Delivery`, `Request-ID`, `Linear-Delivery`)
+/// is rejected across ALL 6 adapters (M-N10, L-N5).
+pub fn extract_webhook_replay_keys_and_check_freshness(
+    hook_id: &str,
+    adapter: WebhookAdapter,
+    headers: &BTreeMap<String, String>,
+    body: &Value,
+    raw_body: &[u8],
+    now_unix_secs: i64,
+) -> Result<Vec<String>, WebhookPolicyError> {
     let h: BTreeMap<String, String> = headers
         .iter()
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
         .collect();
     let digest = || crate::sha256::sha256_hex(raw_body);
 
-    match adapter {
+    let (vendor_key, canonical_signed) = match adapter {
         WebhookAdapter::Standard => {
             let id = h
                 .get("webhook-id")
@@ -612,34 +635,31 @@ pub fn extract_webhook_replay_key_and_check_freshness(
                 WebhookPolicyError::SignatureInvalid("missing webhook-timestamp".into())
             })?;
             check_ts_window(ts, now_unix_secs)?;
-            Ok(format!("std:{id}"))
+            (format!("std:{id}"), format!("{id}.{ts}"))
         }
         WebhookAdapter::Stripe => {
-            let ts = h
-                .get("stripe-signature")
-                .and_then(|hdr| {
-                    hdr.split(',')
-                        .filter_map(|p| p.trim().split_once('='))
-                        .find(|(k, _)| *k == "t")
-                        .map(|(_, v)| v.trim().to_string())
-                })
+            let sig_hdr = h.get("stripe-signature").map(String::as_str).unwrap_or("");
+            let ts = sig_hdr
+                .split(',')
+                .filter_map(|p| p.trim().split_once('='))
+                .find(|(k, _)| *k == "t")
+                .map(|(_, v)| v.trim().to_string())
                 .ok_or_else(|| {
                     WebhookPolicyError::SignatureInvalid("missing t= in stripe-signature".into())
                 })?;
             check_ts_window(&ts, now_unix_secs)?;
-            if let Some(ev_id) = body
+            let vk = if let Some(ev_id) = body
                 .get("id")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             {
-                Ok(format!("stripe:{}", ev_id.trim()))
+                format!("stripe:{}", ev_id.trim())
             } else {
-                Ok(format!("stripe:{ts}:{}", digest()))
-            }
+                format!("stripe:{ts}:{}", digest())
+            };
+            (vk, ts)
         }
         WebhookAdapter::Linear => {
-            // Require a fresh `webhookTimestamp` in the Linear payload (millis or secs)
-            // or `linear-timestamp` header fallback; fail closed if missing or stale.
             let ts_secs_opt = body
                 .get("webhookTimestamp")
                 .and_then(|v| {
@@ -671,38 +691,37 @@ pub fn extract_webhook_replay_key_and_check_freshness(
                     "linear webhookTimestamp outside replay window".into(),
                 ));
             }
-            let key = h
+            // L-N5: NEVER fall back to constant `body["webhookId"]`; use `Linear-Delivery`
+            // or `(webhookTimestamp, sha256(raw_body))`.
+            let vk = match h
                 .get("linear-delivery")
                 .map(String::as_str)
                 .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    body.get("webhookId")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                });
-            Ok(match key {
-                Some(k) => format!("linear:{}", k.trim()),
-                None => format!("linear:{}", digest()),
-            })
+            {
+                Some(k) => format!("linear:{k}"),
+                None => format!("linear:{raw_ts}:{}", digest()),
+            };
+            (vk, String::new())
         }
         WebhookAdapter::Github => {
             if let Some(ts) = h.get("x-github-timestamp").filter(|s| !s.is_empty()) {
                 check_ts_window(ts, now_unix_secs)?;
             }
-            let key = h
+            let vk = match h
                 .get("x-github-delivery")
                 .map(String::as_str)
-                .filter(|s| !s.is_empty());
-            Ok(match key {
+                .filter(|s| !s.is_empty())
+            {
                 Some(k) => format!("gh:{k}"),
                 None => format!("gh:{}", digest()),
-            })
+            };
+            (vk, String::new())
         }
         WebhookAdapter::Sentry => {
             if let Some(ts) = h.get("sentry-hook-timestamp").filter(|s| !s.is_empty()) {
                 check_ts_window(ts, now_unix_secs)?;
             }
-            let key = h
+            let vk = match h
                 .get("request-id")
                 .map(String::as_str)
                 .filter(|s| !s.is_empty())
@@ -712,11 +731,11 @@ pub fn extract_webhook_replay_key_and_check_freshness(
                         .and_then(|e| e.get("event_id"))
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
-                });
-            Ok(match key {
+                }) {
                 Some(k) => format!("sentry:{}", k.trim()),
                 None => format!("sentry:{}", digest()),
-            })
+            };
+            (vk, String::new())
         }
         WebhookAdapter::Pagerduty => {
             if let Some(occ) = body
@@ -736,7 +755,7 @@ pub fn extract_webhook_replay_key_and_check_freshness(
                     ));
                 }
             }
-            let key = h
+            let vk = match h
                 .get("x-webhook-id")
                 .map(String::as_str)
                 .filter(|s| !s.is_empty())
@@ -745,12 +764,29 @@ pub fn extract_webhook_replay_key_and_check_freshness(
                         .and_then(|e| e.get("id"))
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
-                });
-            Ok(match key {
+                }) {
                 Some(k) => format!("pd:{}", k.trim()),
                 None => format!("pd:{}", digest()),
-            })
+            };
+            (vk, String::new())
         }
+    };
+
+    let mut fp_input = Vec::with_capacity(
+        hook_id.len() + adapter.as_str().len() + canonical_signed.len() + raw_body.len() + 3,
+    );
+    fp_input.extend_from_slice(hook_id.as_bytes());
+    fp_input.push(0);
+    fp_input.extend_from_slice(adapter.as_str().as_bytes());
+    fp_input.push(0);
+    fp_input.extend_from_slice(canonical_signed.as_bytes());
+    fp_input.push(0);
+    fp_input.extend_from_slice(raw_body);
+    let fp_key = format!("fp:{}", crate::sha256::sha256_hex(&fp_input));
+    if vendor_key == fp_key {
+        Ok(vec![vendor_key])
+    } else {
+        Ok(vec![vendor_key, fp_key])
     }
 }
 
@@ -1068,5 +1104,94 @@ mod tests {
             now
         )
         .is_err());
+    }
+
+    #[test]
+    fn replay_keys_hash_signed_material_and_avoid_constant_linear_webhook_id() {
+        let now = 1_750_000_000i64;
+        let gh_body = br#"{"action":"opened"}"#;
+        let mut gh1 = BTreeMap::new();
+        gh1.insert("x-hub-signature-256".into(), "sha256=abc".into());
+        gh1.insert("x-github-delivery".into(), "d1".into());
+        let mut gh2 = gh1.clone();
+        gh2.insert("x-github-delivery".into(), "d2-mutated".into());
+        let k1 = extract_webhook_replay_keys_and_check_freshness(
+            "wh_1",
+            WebhookAdapter::Github,
+            &gh1,
+            &json!({"action":"opened"}),
+            gh_body,
+            now,
+        )
+        .unwrap();
+        let k2 = extract_webhook_replay_keys_and_check_freshness(
+            "wh_1",
+            WebhookAdapter::Github,
+            &gh2,
+            &json!({"action":"opened"}),
+            gh_body,
+            now,
+        )
+        .unwrap();
+        assert_eq!(k1[1], k2[1]);
+        assert!(k1[1].starts_with("fp:"));
+
+        let mut lh = BTreeMap::new();
+        lh.insert("linear-signature".into(), "sig1".into());
+        let lb1 =
+            json!({"webhookId": "const-id", "webhookTimestamp": now * 1000, "data": {"id": "1"}});
+        let lb2 =
+            json!({"webhookId": "const-id", "webhookTimestamp": now * 1000, "data": {"id": "2"}});
+        let lk1 = extract_webhook_replay_keys_and_check_freshness(
+            "wh_l",
+            WebhookAdapter::Linear,
+            &lh,
+            &lb1,
+            &serde_json::to_vec(&lb1).unwrap(),
+            now,
+        )
+        .unwrap();
+        let lk2 = extract_webhook_replay_keys_and_check_freshness(
+            "wh_l",
+            WebhookAdapter::Linear,
+            &lh,
+            &lb2,
+            &serde_json::to_vec(&lb2).unwrap(),
+            now,
+        )
+        .unwrap();
+        assert_ne!(lk1[0], lk2[0]);
+        assert_ne!(lk1[1], lk2[1]);
+
+        // M-N10: Padding multi-signature Stripe-Signature with `,v1=deadbeef` keeps fp identical.
+        let sb = json!({"id": "evt_1", "type": "charge.succeeded"});
+        let sraw = serde_json::to_vec(&sb).unwrap();
+        let mut sh1 = BTreeMap::new();
+        sh1.insert("stripe-signature".into(), format!("t={now},v1=aaaa"));
+        let mut sh2 = BTreeMap::new();
+        sh2.insert(
+            "stripe-signature".into(),
+            format!("t={now},v1=aaaa,v1=deadbeef"),
+        );
+        let sk1 = extract_webhook_replay_keys_and_check_freshness(
+            "wh_s",
+            WebhookAdapter::Stripe,
+            &sh1,
+            &sb,
+            &sraw,
+            now,
+        )
+        .unwrap();
+        let sk2 = extract_webhook_replay_keys_and_check_freshness(
+            "wh_s",
+            WebhookAdapter::Stripe,
+            &sh2,
+            &sb,
+            &sraw,
+            now,
+        )
+        .unwrap();
+        assert_eq!(sk1[1], sk2[1]);
+        assert!(sk1[1].starts_with("fp:"));
     }
 }

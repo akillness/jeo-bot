@@ -138,8 +138,29 @@ fn find_bundled_connector_skill(name: &str) -> Option<&'static BundledStandalone
     BUNDLED_CONNECTOR_SKILLS.iter().find(|s| s.name == name)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ManagedConnectorMarker {
+    kind: String,
+    hashes: BTreeMap<String, String>,
+}
+
+fn managed_connector_hashes(skill: &BundledStandaloneSkill) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    m.insert("SKILL.toon".to_string(), sha256_hex(skill.toon.as_bytes()));
+    m.insert(
+        "SKILL.md".to_string(),
+        sha256_hex(skill.skill_md.as_bytes()),
+    );
+    m.insert(
+        "references/cli.md".to_string(),
+        sha256_hex(skill.reference_cli_md.as_bytes()),
+    );
+    m
+}
+
 /// Automatically surfaces and binds a standalone connector skill into `$JEO_BOT_HOME/skills/`.
 /// H12: Never overwrites an existing user-written skill directory lacking `.managed-connector`.
+/// L-N6: Records per-file SHA-256 hashes inside `.managed-connector` so user edits survive unbind.
 pub fn bind_connector_skill(home: &BotHome, kind: &str) -> Result<String, KgError> {
     let skill_name = connector_skill_name(kind).ok_or_else(|| {
         KgError::InvalidArg(format!("unknown connector kind '{kind}' for skill binding"))
@@ -163,7 +184,13 @@ pub fn bind_connector_skill(home: &BotHome, kind: &str) -> Result<String, KgErro
     write_private_file(&sdir.join("SKILL.toon"), skill.toon.as_bytes())?;
     write_private_file(&sdir.join("SKILL.md"), skill.skill_md.as_bytes())?;
     write_private_file(&refs.join("cli.md"), skill.reference_cli_md.as_bytes())?;
-    write_private_file(&sdir.join(".managed-connector"), kind.trim().as_bytes())?;
+    let marker = ManagedConnectorMarker {
+        kind: kind.trim().to_string(),
+        hashes: managed_connector_hashes(skill),
+    };
+    let marker_bytes = serde_json::to_vec_pretty(&marker)
+        .map_err(|e| KgError::InvalidArg(format!("failed to serialize marker: {e}")))?;
+    write_private_file(&sdir.join(".managed-connector"), &marker_bytes)?;
     Ok(skill.name.to_string())
 }
 
@@ -189,6 +216,8 @@ pub fn inspect_connector_skills(
 }
 
 /// Unbinds a managed standalone connector skill from `$JEO_BOT_HOME/skills/`.
+/// L-N6: Verifies recorded SHA-256 digests; if the user edited any managed file or added
+/// extra files, removes ONLY `.managed-connector` and preserves the directory verbatim.
 pub fn unbind_connector_skill(home: &BotHome, kind: &str) -> Result<bool, KgError> {
     let Some(skill_name) = connector_skill_name(kind) else {
         return Ok(false);
@@ -197,8 +226,59 @@ pub fn unbind_connector_skill(home: &BotHome, kind: &str) -> Result<bool, KgErro
     if !sdir.exists() {
         return Ok(false);
     }
-    // Only remove directories stamped as managed connector skills to avoid deleting user edits.
-    if !sdir.join(".managed-connector").exists() {
+    let marker_path = sdir.join(".managed-connector");
+    if !marker_path.exists() {
+        return Ok(false);
+    }
+    let marker_raw = fs::read_to_string(&marker_path).unwrap_or_default();
+    let expected_hashes = serde_json::from_str::<ManagedConnectorMarker>(&marker_raw)
+        .ok()
+        .map(|m| m.hashes)
+        .or_else(|| find_bundled_connector_skill(skill_name).map(managed_connector_hashes))
+        .unwrap_or_default();
+
+    let mut modified_by_user = false;
+    for (rel, want_sha) in &expected_hashes {
+        let p = sdir.join(rel);
+        match fs::read(&p) {
+            Ok(bytes) => {
+                if sha256_hex(&bytes) != *want_sha {
+                    modified_by_user = true;
+                    break;
+                }
+            }
+            Err(_) => {
+                modified_by_user = true;
+                break;
+            }
+        }
+    }
+    if !modified_by_user {
+        // Also preserve if the user added extra files inside the skill root or references/.
+        for entry in fs::read_dir(&sdir)?.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name != ".managed-connector"
+                && name != "references"
+                && !expected_hashes.contains_key(&name)
+            {
+                modified_by_user = true;
+                break;
+            }
+        }
+        let refs = sdir.join("references");
+        if !modified_by_user && refs.is_dir() {
+            for entry in fs::read_dir(&refs)?.flatten() {
+                let rel = format!("references/{}", entry.file_name().to_string_lossy());
+                if !expected_hashes.contains_key(&rel) {
+                    modified_by_user = true;
+                    break;
+                }
+            }
+        }
+    }
+    if modified_by_user {
+        // Release managed ownership marker without deleting the user's edited skill.
+        let _ = fs::remove_file(&marker_path);
         return Ok(false);
     }
     fs::remove_dir_all(&sdir)?;
@@ -1519,6 +1599,19 @@ mod tests {
         assert!(inspected.bound.is_empty());
         assert!(inspected.unbound.is_empty());
         assert!(!clean_dir.exists());
+
+        // L-N6: Edited managed skill survives unbind; only `.managed-connector` is released.
+        let _ = bind_connector_skill(&home, "github").unwrap();
+        let gh_dir = home.skills_dir().join("connector-github");
+        assert!(gh_dir.join(".managed-connector").exists());
+        let user_edit = "# my edited github skill\n";
+        fs::write(gh_dir.join("SKILL.md"), user_edit).unwrap();
+        assert!(!unbind_connector_skill(&home, "github").unwrap());
+        assert_eq!(
+            fs::read_to_string(gh_dir.join("SKILL.md")).unwrap(),
+            user_edit
+        );
+        assert!(!gh_dir.join(".managed-connector").exists());
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&clean_dir);

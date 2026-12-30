@@ -13,9 +13,9 @@ use crate::{BotOrchestrator, BotsError, SubmitTaskOptions, TaskExecutor};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use jeo_bot_policy::{
     check_webhook_transition, evaluate_webhook_rule,
-    extract_webhook_replay_key_and_check_freshness, fence_untrusted_webhook_text,
-    github_event_allowed, is_epoch_fresh, is_webhook_body_allowed, normalize_linear_event,
-    parse_webhook_rule_json, parse_webhook_rule_spec, reject_spoofed_raw_webhook_payload,
+    extract_webhook_replay_keys_and_check_freshness, fence_untrusted_webhook_text,
+    github_event_allowed, is_webhook_body_allowed, normalize_linear_event, parse_webhook_rule_json,
+    parse_webhook_rule_spec, reject_spoofed_raw_webhook_payload,
     reject_spoofed_webhook_trigger_fields, scrub_webhook_envelope,
     verify_webhook_signature_with_rotation, WebhookRule, WebhookTransitionDecision,
     WEBHOOK_HOOK_HOURLY_CAP,
@@ -369,8 +369,36 @@ impl BotOrchestrator {
         next: WebhookHookState,
     ) -> Result<WebhookHookRecord, BotsError> {
         let db = self.home.open_db()?;
-        db.update_webhook_hook_state(hook_id, next)?
-            .ok_or_else(|| BotsError::InvalidArg(format!("webhook '{hook_id}' not found")))
+        let updated = db.update_webhook_hook_state(hook_id, next)?;
+        let rec = match updated {
+            Some(r) => r,
+            None => {
+                // M-N9: Clearly reject state transitions (resume/pause/delete) on deleted hooks.
+                if let Some(existing) = db.get_webhook_hook(hook_id)? {
+                    if existing.state == WebhookHookState::Deleted {
+                        return Err(BotsError::Conflict(format!(
+                            "webhook '{hook_id}' is deleted and cannot transition to {}",
+                            next.as_str()
+                        )));
+                    }
+                }
+                return Err(BotsError::InvalidArg(format!(
+                    "webhook '{hook_id}' not found"
+                )));
+            }
+        };
+        drop(db);
+        // M-N9: Purge/tombstone the hook's secret from webhook-secrets.json upon deletion.
+        if next == WebhookHookState::Deleted {
+            let _ = with_vault_lock(&self.home, || {
+                let mut vault = load_vault_strict(&self.home)?;
+                if vault.hooks.remove(hook_id).is_some() {
+                    save_vault(&self.home, &vault)?;
+                }
+                Ok(())
+            });
+        }
+        Ok(rec)
     }
 
     pub fn webhook_calls(
@@ -441,7 +469,13 @@ impl BotOrchestrator {
         executor: Option<&TaskExecutor>,
         dry_run: bool,
     ) -> Result<WebhookDrainReport, BotsError> {
+        let day_ago = (Utc::now() - ChronoDuration::hours(24))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let db = self.home.open_db()?;
+        let _ = db.expire_stale_waiting_webhook_calls(&day_ago);
+        let orphan_cutoff = (Utc::now() - ChronoDuration::seconds(5))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let orphaned = db.list_orphaned_started_webhook_calls(&orphan_cutoff, 100)?;
         let started_calls = db.list_webhook_calls_by_state(WebhookCallState::Started, 100)?;
         let waiting_calls =
             db.list_webhook_calls_by_state(WebhookCallState::WaitingCapacity, 100)?;
@@ -453,6 +487,20 @@ impl BotOrchestrator {
             drained_started: 0,
             drain_failed: 0,
         };
+
+        // L-N2: Reconcile any orphaned `started` calls lacking a linked `run_id`.
+        for orph in orphaned {
+            if self
+                .webhook_transition_call(
+                    &orph.call_id,
+                    WebhookCallState::Failed,
+                    Some("orphaned_without_run_id"),
+                )
+                .is_ok()
+            {
+                rep.synced_failed += 1;
+            }
+        }
 
         for call in started_calls {
             let Some(task_id) = call
@@ -584,6 +632,30 @@ impl BotOrchestrator {
         executor: Option<&TaskExecutor>,
         dry_run: bool,
     ) -> Result<WebhookIngestResult, BotsError> {
+        self.webhook_ingest_with_rate_check(
+            hook_id,
+            headers,
+            raw_body,
+            now_unix_secs,
+            delivery_epoch_override,
+            None,
+            executor,
+            dry_run,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn webhook_ingest_with_rate_check(
+        &self,
+        hook_id: &str,
+        headers: &BTreeMap<String, String>,
+        raw_body: &[u8],
+        now_unix_secs: i64,
+        delivery_epoch_override: Option<u64>,
+        check_hook_rate: Option<&dyn Fn() -> bool>,
+        executor: Option<&TaskExecutor>,
+        dry_run: bool,
+    ) -> Result<WebhookIngestResult, BotsError> {
         if raw_body.len() > u32::MAX as usize || !is_webhook_body_allowed(raw_body.len() as u32) {
             return Ok(WebhookIngestResult {
                 status_code: 413,
@@ -598,7 +670,23 @@ impl BotOrchestrator {
 
         let db = self.home.open_db()?;
         let hook_opt = db.get_webhook_hook(hook_id)?;
-        let vault = load_vault_strict(&self.home)?;
+        // L-N13: Corrupt/unreadable webhook-secrets.json returns uniform generic 401 externally
+        // (never leaking vault paths or parse details); details stay in internal logs.
+        let vault = match load_vault_strict(&self.home) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[webhook] secret store unavailable: {e}");
+                return Ok(WebhookIngestResult {
+                    status_code: 401,
+                    call_id: None,
+                    state: WebhookCallState::Refused,
+                    reason: "unauthorized".into(),
+                    run_id: None,
+                    envelope_file: None,
+                    fenced_preview: None,
+                });
+            }
+        };
 
         // L8: Return uniform 401 to unsigned/bad-sig callers regardless of unknown, deleted, or live state.
         let Some(hook) = hook_opt else {
@@ -651,6 +739,21 @@ impl BotOrchestrator {
             });
         }
 
+        // L-N3: Charge per-hook rate limit STRICTLY AFTER HMAC signature verification succeeds.
+        if let Some(check_rate) = check_hook_rate {
+            if !check_rate() {
+                return Ok(WebhookIngestResult {
+                    status_code: 429,
+                    call_id: None,
+                    state: WebhookCallState::Refused,
+                    reason: "rate_limited".into(),
+                    run_id: None,
+                    envelope_file: None,
+                    fenced_preview: None,
+                });
+            }
+        }
+
         // Only after HMAC signature passes may state-specific codes (410 / 202 / 409) be returned.
         if hook.state == WebhookHookState::Deleted {
             return Ok(WebhookIngestResult {
@@ -668,7 +771,13 @@ impl BotOrchestrator {
         let call_id = format!("call_{}", random_hex(8)?);
         let ts = now_iso();
 
-        if !is_epoch_fresh(delivery_epoch, hook.epoch) {
+        // L-N7: Reject both stale (< hook.epoch) and future (> hook.epoch) internal relay epochs.
+        if delivery_epoch != hook.epoch {
+            let reason = if delivery_epoch > hook.epoch {
+                "invalid_epoch"
+            } else {
+                "stale_epoch"
+            };
             let call = WebhookCallRecord {
                 call_id: call_id.clone(),
                 hook_id: hook.hook_id.clone(),
@@ -678,7 +787,7 @@ impl BotOrchestrator {
                 run_id: None,
                 subject: None,
                 envelope_path: None,
-                reason: Some("stale_epoch".into()),
+                reason: Some(reason.into()),
                 received_at: ts.clone(),
                 updated_at: ts,
             };
@@ -687,7 +796,7 @@ impl BotOrchestrator {
                 status_code: 409,
                 call_id: Some(call_id),
                 state: WebhookCallState::Refused,
-                reason: "stale_epoch".into(),
+                reason: reason.into(),
                 run_id: None,
                 envelope_file: None,
                 fenced_preview: None,
@@ -749,8 +858,10 @@ impl BotOrchestrator {
             });
         }
 
-        // M1: Replay protection & timestamp freshness across ALL 6 adapters.
-        let delivery_key = match extract_webhook_replay_key_and_check_freshness(
+        // M-N10 + L-N5: Replay protection (vendor delivery ID + signed-material SHA-256 fingerprint)
+        // and timestamp freshness across ALL 6 adapters.
+        let replay_keys = match extract_webhook_replay_keys_and_check_freshness(
+            &hook.hook_id,
             hook.adapter,
             headers,
             &body_json,
@@ -771,7 +882,8 @@ impl BotOrchestrator {
             }
         };
 
-        // M12: Invoke canonical GitHub/Linear normalizers on matching adapter events when present.
+        // L-N18: Resolve GitHub owner identity & preserve normalized event metadata in envelope/audit.
+        let mut normalized_event: Option<Value> = None;
         if hook.adapter == WebhookAdapter::Github {
             if let Some(gh_ev) = headers
                 .iter()
@@ -791,7 +903,44 @@ impl BotOrchestrator {
                     "workflow_run" => "workflow_finished",
                     other => other,
                 };
-                if let Ok(false) = github_event_allowed(mapped, false) {
+                let owner_hint = db
+                    .list_connector_bindings(
+                        Some(&hook.bot_slug),
+                        Some(jeo_bot_types::ConnectorKind::Github),
+                    )
+                    .ok()
+                    .and_then(|bs| {
+                        bs.into_iter().filter(|b| b.enabled).find_map(|b| {
+                            serde_json::from_str::<Value>(&b.config_json)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("owner_id")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                })
+                        })
+                    })
+                    .or_else(|| {
+                        std::env::var("GITHUB_OWNER")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                let sender_login = body_json
+                    .pointer("/sender/login")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let from_owner = owner_hint.as_deref().is_some_and(|o| {
+                    !sender_login.is_empty() && o.eq_ignore_ascii_case(sender_login)
+                });
+                let allowed = github_event_allowed(mapped, from_owner).unwrap_or(true);
+                normalized_event = Some(json!({
+                    "source": "github",
+                    "event": mapped,
+                    "sender": sender_login,
+                    "from_owner": from_owner,
+                    "allowed": allowed,
+                }));
+                if !allowed {
                     return Ok(WebhookIngestResult {
                         status_code: 202,
                         call_id: None,
@@ -816,12 +965,22 @@ impl BotOrchestrator {
                     .and_then(|d| d.get("identifier").or_else(|| d.get("id")))
                     .and_then(Value::as_str)
                     .unwrap_or("unknown");
+                let project = body_json
+                    .pointer("/data/project/name")
+                    .and_then(Value::as_str);
                 let actor_id = body_json
                     .get("actor")
                     .and_then(|a| a.get("id"))
                     .and_then(Value::as_str)
                     .unwrap_or("external");
-                let _ = normalize_linear_event(kind, issue_id, None, actor_id, "");
+                let text = body_json
+                    .pointer("/data/body")
+                    .or_else(|| body_json.pointer("/data/title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Ok(norm) = normalize_linear_event(kind, issue_id, project, actor_id, text) {
+                    normalized_event = serde_json::to_value(norm).ok();
+                }
             }
         }
 
@@ -871,13 +1030,13 @@ impl BotOrchestrator {
         reject_spoofed_webhook_trigger_fields(&trigger_meta)
             .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
 
-        // M4 + M1 + M2 + M3 + H2: Atomic replay check + cap check + start grant BEFORE envelope write!
+        // M4 + M1 + M2 + M3 + H2 + M-N10: Atomic replay check + cap check + start grant BEFORE envelope write!
         let admit = db.atomic_admit_webhook_call(
             &call_id,
             &hook.hook_id,
             &hook.bot_slug,
             delivery_epoch,
-            &delivery_key,
+            &replay_keys,
             match_res.subject.as_deref(),
             now_unix_secs,
             &hour_ago,
@@ -969,6 +1128,7 @@ impl BotOrchestrator {
             "adapter": hook.adapter.as_str(),
             "epoch": delivery_epoch,
             "subject": match_res.subject,
+            "normalized_event": normalized_event,
             "headers": clean_headers,
             "body": clean_body,
         });
@@ -1001,6 +1161,8 @@ impl BotOrchestrator {
                     let db = self.home.open_db()?;
                     let _ =
                         db.update_webhook_call_envelope_and_run(&call_id, Some(&rel_file), None);
+                    // L-N1: Do not permanently burn replay keys when dispatch fails with 500.
+                    let _ = db.delete_webhook_replay_keys(&hook.hook_id, &replay_keys);
                     drop(db);
                     let err_s = e.to_string();
                     let _ = self.webhook_transition_call(
@@ -1148,25 +1310,41 @@ mod tests {
         assert!(!env_txt.contains("tok123"));
         assert!(!env_txt.contains("pk123"));
 
-        // M1: Replayed delivery returns 409 duplicate
+        // M1 + M-N10: Replayed delivery returns 409 duplicate even if unsigned delivery ID is mutated!
         assert_eq!(
             orch.webhook_ingest(&hook.hook_id, &hdrs, body, now, None, None, true)
                 .unwrap()
                 .status_code,
             409
         );
-
-        // M2: Second delivery ok; third delivery hits per-hook cap=2 -> 429 waiting_capacity
-        hdrs.insert("x-github-delivery".into(), "deliv-2".into());
+        let mut mutated_hdrs = hdrs.clone();
+        mutated_hdrs.insert("x-github-delivery".into(), "deliv-mutated-replay".into());
         assert_eq!(
-            orch.webhook_ingest(&hook.hook_id, &hdrs, body, now, None, None, true)
+            orch.webhook_ingest(&hook.hook_id, &mutated_hdrs, body, now, None, None, true)
+                .unwrap()
+                .status_code,
+            409
+        );
+
+        // M2: Second distinct signed delivery ok; third hits per-hook cap=2 -> 429 waiting_capacity
+        let body2 = br#"{"action":"completed","run":"ci-100"}"#;
+        let sig2 = format!("sha256={}", hex_encode(&hmac_sha256(b"sec_one", body2)));
+        let mut hdrs2 = hdrs.clone();
+        hdrs2.insert("x-hub-signature-256".into(), sig2);
+        hdrs2.insert("x-github-delivery".into(), "deliv-2".into());
+        assert_eq!(
+            orch.webhook_ingest(&hook.hook_id, &hdrs2, body2, now, None, None, true)
                 .unwrap()
                 .status_code,
             200
         );
-        hdrs.insert("x-github-delivery".into(), "deliv-3".into());
+        let body3 = br#"{"action":"completed","run":"ci-101"}"#;
+        let sig3 = format!("sha256={}", hex_encode(&hmac_sha256(b"sec_one", body3)));
+        let mut hdrs3 = hdrs.clone();
+        hdrs3.insert("x-hub-signature-256".into(), sig3);
+        hdrs3.insert("x-github-delivery".into(), "deliv-3".into());
         let r429 = orch
-            .webhook_ingest(&hook.hook_id, &hdrs, body, now, None, None, true)
+            .webhook_ingest(&hook.hook_id, &hdrs3, body3, now, None, None, true)
             .unwrap();
         assert_eq!(r429.status_code, 429);
         assert_eq!(r429.state, WebhookCallState::WaitingCapacity);
@@ -1211,7 +1389,7 @@ mod tests {
             "sec_two"
         );
 
-        // Stale epoch with valid new key -> 409
+        // Stale & future epoch with valid new key -> 409 (L-N7)
         let new_sig = format!("sha256={}", hex_encode(&hmac_sha256(b"sec_two", body)));
         let mut new_h = hdrs.clone();
         new_h.insert("x-hub-signature-256".into(), new_sig);
@@ -1222,6 +1400,22 @@ mod tests {
                 .status_code,
             409
         );
+        assert_eq!(
+            orch.webhook_ingest(&hook.hook_id, &new_h, body, now, Some(99), None, true)
+                .unwrap()
+                .status_code,
+            409
+        );
+
+        // M-N9: Deleting hook purges secret & blocks resume
+        orch.webhook_set_state(&hook.hook_id, WebhookHookState::Deleted)
+            .unwrap();
+        assert!(orch
+            .webhook_test_only_read_secret_for_signing(&hook.hook_id)
+            .is_none());
+        assert!(orch
+            .webhook_set_state(&hook.hook_id, WebhookHookState::Live)
+            .is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

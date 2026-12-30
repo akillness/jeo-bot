@@ -311,18 +311,18 @@ impl RateLimiters {
             .allow(ip)
     }
 
-    fn allow_webhook_ingress(&self, ip: &str, hook_id: &str) -> bool {
-        let ip_ok = self
-            .webhook_ip
+    fn allow_webhook_ip(&self, ip: &str) -> bool {
+        self.webhook_ip
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .allow(ip);
-        let hook_ok = self
-            .webhook_hook
+            .allow(ip)
+    }
+
+    fn allow_webhook_hook(&self, hook_id: &str) -> bool {
+        self.webhook_hook
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .allow(&format!("wh:{hook_id}"));
-        ip_ok && hook_ok
+            .allow(&format!("wh:{hook_id}"))
     }
 
     fn allow_webhook_unauth(&self, ip: &str, hook_id: &str) -> bool {
@@ -1327,8 +1327,8 @@ fn handle_connection(
     let is_discord_ingress = method == "POST" && path == "/v1/channels/discord/interactions";
     if method == "POST" && path.starts_with("/v1/webhooks/ingress/") {
         let hook_id = path.trim_start_matches("/v1/webhooks/ingress/").trim();
-        // M5: In-memory per-IP / per-hook token-bucket rate limiter before touching DB.
-        if !limiters.allow_webhook_ingress(&peer_ip, hook_id) {
+        // M5 + L-N3: Charge per-IP rate limit pre-auth; per-hook quota is charged strictly post-HMAC!
+        if !limiters.allow_webhook_ip(&peer_ip) {
             return write_http_json_and_close(
                 &stream,
                 429,
@@ -1402,12 +1402,14 @@ fn handle_connection(
             None => None,
         };
         let orch = BotOrchestrator::new(home.clone());
-        return match orch.webhook_ingest(
+        let check_hook_rate = || limiters.allow_webhook_hook(hook_id);
+        return match orch.webhook_ingest_with_rate_check(
             hook_id,
             &headers,
             &body,
             unix_now_secs(),
             delivery_epoch,
+            Some(&check_hook_rate),
             runtime.executor.as_deref(),
             runtime.dry_run,
         ) {
@@ -2528,7 +2530,11 @@ fn handle_slack_events(
         );
     }
 
-    // H5 + H7: Enforce Who can ask (when connector bindings exist) and thread mute/unmute.
+    // H5 + H7 + M-N8: Enforce fail-closed Who can ask using Slack `team_id` (not channel_id).
+    let team_id_slack = parsed["team_id"]
+        .as_str()
+        .or_else(|| event["team"].as_str())
+        .filter(|s| !s.trim().is_empty());
     let thread_key_slack = event["thread_ts"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -2543,24 +2549,35 @@ fn handle_slack_events(
         .map(|v| !v.is_empty())
         .unwrap_or(false);
     if has_slack_bindings {
-        if let Ok(decision) = orch.enforce_who_can_ask(
+        let allowed = match orch.enforce_who_can_ask(
             &channel.bot_slug,
             jeo_bot_types::ConnectorKind::Slack,
-            Some(event_channel),
+            team_id_slack,
             user_id,
             &[],
             text,
         ) {
-            if !decision.is_allowed() {
-                return write_http_json_and_close(
-                    stream,
-                    200,
-                    "OK",
-                    &json!({ "ok": true, "declined": "who_can_ask_readonly_context" }),
+            Ok(decision) => decision.is_allowed(),
+            Err(e) => {
+                let _ = db.append_audit_event(
+                    "connector",
+                    "who_can_ask_error_fail_closed",
+                    Some(&channel.bot_slug),
                     None,
-                    false,
+                    json!({ "kind": "slack", "error": redact_secrets(&e.to_string()).text }),
                 );
+                false
             }
+        };
+        if !allowed {
+            return write_http_json_and_close(
+                stream,
+                200,
+                "OK",
+                &json!({ "ok": true, "declined": "who_can_ask_readonly_context" }),
+                None,
+                false,
+            );
         }
     }
     let _ = orch.unmute_thread_on_mention("slack", &thread_key_slack, mentioned, false);
@@ -3018,7 +3035,8 @@ fn handle_discord_interactions(
         );
     }
 
-    // H5 + H7: Enforce Who can ask (when connector bindings exist) and unmute/mute check.
+    // H5 + H7 + M-N8: Enforce fail-closed Who can ask using Discord `guild_id` (not channel_id).
+    let guild_id_discord = parsed["guild_id"].as_str().filter(|s| !s.trim().is_empty());
     let discord_roles: Vec<String> = parsed
         .get("member")
         .and_then(|m| m.get("roles"))
@@ -3038,27 +3056,38 @@ fn handle_discord_interactions(
         .map(|v| !v.is_empty())
         .unwrap_or(false);
     if has_discord_bindings {
-        if let Ok(decision) = orch.enforce_who_can_ask(
+        let allowed = match orch.enforce_who_can_ask(
             &channel.bot_slug,
             jeo_bot_types::ConnectorKind::Discord,
-            Some(channel_id),
+            guild_id_discord,
             author_id,
             &discord_roles,
             parsed["data"]["name"].as_str().unwrap_or(""),
         ) {
-            if !decision.is_allowed() {
-                return write_http_json_and_close(
-                    stream,
-                    200,
-                    "OK",
-                    &json!({
-                        "type": 4,
-                        "data": { "content": "Not authorized by Who can ask policy (logged as read-only context).", "flags": 64 }
-                    }),
+            Ok(decision) => decision.is_allowed(),
+            Err(e) => {
+                let _ = db.append_audit_event(
+                    "connector",
+                    "who_can_ask_error_fail_closed",
+                    Some(&channel.bot_slug),
                     None,
-                    false,
+                    json!({ "kind": "discord", "error": redact_secrets(&e.to_string()).text }),
                 );
+                false
             }
+        };
+        if !allowed {
+            return write_http_json_and_close(
+                stream,
+                200,
+                "OK",
+                &json!({
+                    "type": 4,
+                    "data": { "content": "Not authorized by Who can ask policy (logged as read-only context).", "flags": 64 }
+                }),
+                None,
+                false,
+            );
         }
     }
     let _ = orch.unmute_thread_on_mention("discord", channel_id, true, false);

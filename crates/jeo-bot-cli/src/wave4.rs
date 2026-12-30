@@ -618,6 +618,7 @@ pub(crate) fn handle_bot_reply(orch: &BotOrchestrator, args: &[String]) -> Resul
             "--card-file",
             "--waking-source",
             "--waking-thread",
+            "--workspace",
             "--requester",
         ],
     )?;
@@ -634,6 +635,7 @@ pub(crate) fn handle_bot_reply(orch: &BotOrchestrator, args: &[String]) -> Resul
             external_id,
             waking_source: flag_value(args, "--waking-source"),
             waking_thread_id: flag_value(args, "--waking-thread"),
+            workspace_id: flag_value(args, "--workspace"),
             message: flag_value(args, "--message"),
             card,
             requester_is_owner: !has_flag(args, "--non-owner"),
@@ -876,6 +878,34 @@ pub(crate) fn handle_bot_memory(orch: &BotOrchestrator, args: &[String]) -> Resu
     let sub = args.first().map(String::as_str).unwrap_or("history");
     let rest = if args.is_empty() { args } else { &args[1..] };
     match sub {
+        "tidy-up-config" | "tidy-config" => {
+            validate_flags(rest, &["--json"], &["--bot", "--cadence"])?;
+            let bot = flag_value(rest, "--bot")
+                .or_else(|| positionals(rest).into_iter().next())
+                .ok_or_else(|| {
+                    "usage: jeo-bot bot memory tidy-up-config --bot <slug> [--cadence daily|weekly|off] [--json]".to_string()
+                })?;
+            let cadence = match flag_value(rest, "--cadence") {
+                Some(c) => orch
+                    .memory_tidy_up_config_set(&bot, &c)
+                    .map_err(|e| e.to_string())?,
+                None => orch
+                    .memory_tidy_up_config_show(&bot)
+                    .map_err(|e| e.to_string())?,
+            };
+            if has_flag(rest, "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &json!({ "ok": true, "bot_slug": bot, "cadence": cadence })
+                    )
+                    .unwrap()
+                );
+            } else {
+                println!("Memory tidy-up cadence @{bot}: {cadence}");
+            }
+            Ok(())
+        }
         "tidy-up" | "tidy" => {
             validate_flags(rest, &["--dry-run", "--json"], &["--bot"])?;
             let bot = flag_value(rest, "--bot")

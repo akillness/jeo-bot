@@ -192,52 +192,119 @@ fn extract_attr_value(inner: &str, key: &str) -> Option<String> {
     Some(inner[start..start + end_rel].trim().to_string())
 }
 
-fn unescape_basic_html_entities(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp..];
-        if let Some(rem) = after.strip_prefix("&amp;") {
-            out.push('&');
-            rest = rem;
-        } else if let Some(rem) = after.strip_prefix("&lt;") {
-            out.push('<');
-            rest = rem;
-        } else if let Some(rem) = after.strip_prefix("&gt;") {
-            out.push('>');
-            rest = rem;
-        } else if let Some(rem) = after.strip_prefix("&quot;") {
-            out.push('"');
-            rest = rem;
-        } else if let Some(rem) = after
-            .strip_prefix("&#39;")
-            .or_else(|| after.strip_prefix("&#x27;"))
-            .or_else(|| after.strip_prefix("&#X27;"))
-        {
-            out.push('\'');
-            rest = rem;
-        } else {
-            out.push('&');
-            rest = &after[1..];
-        }
+fn valid_html_entity_len(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes[0] != b'&' {
+        return None;
     }
-    out.push_str(rest);
-    out
+    let semi = bytes.iter().take(36).position(|&b| b == b';')?;
+    let body = &s[1..semi];
+    if body.is_empty() {
+        return None;
+    }
+    if let Some(num) = body.strip_prefix('#') {
+        if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+            if !hex.is_empty() && hex.len() <= 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(semi + 1);
+            }
+        } else if !num.is_empty() && num.len() <= 7 && num.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(semi + 1);
+        }
+        return None;
+    }
+    if body.len() <= 32
+        && body.as_bytes()[0].is_ascii_alphabetic()
+        && body.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Some(semi + 1);
+    }
+    None
 }
 
+/// Escapes HTML special characters while preserving valid named and numeric entities
+/// (`&amp;`, `&copy;`, `&#169;`, `&#xA9;`, `&nbsp;`, etc.) without double-escaping (L-N15).
 fn escape_html(s: &str) -> String {
-    let normalized = unescape_basic_html_entities(s);
-    let mut out = String::with_capacity(normalized.len());
-    for c in normalized.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
+    let mut out = String::with_capacity(s.len());
+    let mut idx = 0usize;
+    while idx < s.len() {
+        let rest = &s[idx..];
+        let ch = rest.chars().next().unwrap();
+        if ch == '&' {
+            if let Some(elen) = valid_html_entity_len(rest) {
+                out.push_str(&rest[..elen]);
+                idx += elen;
+                continue;
+            }
+            out.push_str("&amp;");
+            idx += 1;
+            continue;
+        }
+        match ch {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
+            _ => out.push(ch),
         }
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+/// Strips strictly safe intra-document SVG fragment references `url(#<ident>)` before
+/// running the global `url(` rejection scan (L-N15). External/data/escaped URLs remain blocked.
+fn strip_safe_local_svg_url_refs(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 5 <= bytes.len() && s[i..i + 4].eq_ignore_ascii_case("url(") {
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let quote = if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                let q = bytes[j];
+                j += 1;
+                Some(q)
+            } else {
+                None
+            };
+            if j < bytes.len() && bytes[j] == b'#' {
+                j += 1;
+                let id_start = j;
+                if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                    j += 1;
+                    while j < bytes.len()
+                        && (bytes[j].is_ascii_alphanumeric()
+                            || bytes[j] == b'_'
+                            || bytes[j] == b'-')
+                    {
+                        j += 1;
+                    }
+                    let has_ident = j > id_start;
+                    let mut ok = has_ident;
+                    if let Some(q) = quote {
+                        if j < bytes.len() && bytes[j] == q {
+                            j += 1;
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if ok && j < bytes.len() && bytes[j] == b')' {
+                        out.push_str("__local_svg_ref__");
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -337,10 +404,12 @@ pub fn sanitize_inline_visual_html(raw: &str) -> Result<String, VisualPolicyErro
             )));
         }
     }
-    // Strip exact standard SVG XML namespace before global URL scan (L5).
-    let scan_lower = lowered_full
-        .replace("xmlns=\"http://www.w3.org/2000/svg\"", "")
-        .replace("xmlns='http://www.w3.org/2000/svg'", "");
+    // Strip exact standard SVG XML namespace and safe local SVG fragment refs `url(#id)` before URL scan (L5, L-N15).
+    let scan_lower = strip_safe_local_svg_url_refs(
+        &lowered_full
+            .replace("xmlns=\"http://www.w3.org/2000/svg\"", "")
+            .replace("xmlns='http://www.w3.org/2000/svg'", ""),
+    );
     if let Some(pat) = contains_forbidden_uri_or_css(&scan_lower) {
         return Err(VisualPolicyError::Rejected(format!(
             "forbidden external URL/CSS pattern '{pat}'"
@@ -373,7 +442,8 @@ pub fn sanitize_inline_visual_html(raw: &str) -> Result<String, VisualPolicyErro
                         "CSS backslash escapes are forbidden".into(),
                     ));
                 }
-                let decoded_css = normalize_css_for_security_scan(&txt);
+                let decoded_css =
+                    strip_safe_local_svg_url_refs(&normalize_css_for_security_scan(&txt));
                 if decoded_css.contains("//") {
                     return Err(VisualPolicyError::Rejected(
                         "protocol-relative URL in CSS is forbidden".into(),
@@ -557,7 +627,7 @@ pub fn sanitize_inline_visual_html(raw: &str) -> Result<String, VisualPolicyErro
                 attrs.push((attr_name, attr_val));
                 continue;
             }
-            let lv = attr_val.to_ascii_lowercase();
+            let lv = strip_safe_local_svg_url_refs(&attr_val.to_ascii_lowercase());
             if let Some(pat) = contains_forbidden_uri_or_css(&lv) {
                 return Err(VisualPolicyError::Rejected(format!(
                     "forbidden attribute value pattern '{pat}'"
@@ -606,11 +676,14 @@ mod tests {
         assert!(validate_visual_filename("../escape.html").is_err());
         assert!(validate_visual_filename("good-chart_1.html").is_ok());
 
-        let good = "<div class=\"card\"><h3>Stats &amp; Health</h3><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 20\"><rect x=\"0\" y=\"0\" width=\"60\" height=\"16\" fill=\"#3b82f6\" /></svg></div>";
+        let good = "<div class=\"card\"><h3>Stats &amp; Health &copy; &#169; &#xA9;</h3><style>.bar{fill:url(#grad_1)}</style><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 20\"><defs><linearGradient id=\"grad_1\"><stop offset=\"0\" stop-color=\"#3b82f6\" /></linearGradient></defs><rect x=\"0\" y=\"0\" width=\"60\" height=\"16\" fill=\"url(#grad_1)\" /></svg></div>";
         let sanitized = sanitize_inline_visual_html(good).unwrap();
         assert!(sanitized.contains("--background:"));
-        assert!(sanitized.contains("Stats &amp; Health"));
+        assert!(sanitized.contains("Stats &amp; Health &copy; &#169; &#xA9;"));
         assert!(!sanitized.contains("&amp;amp;"));
+        assert!(!sanitized.contains("&amp;copy;"));
+        assert!(!sanitized.contains("&amp;#169;"));
+        assert!(sanitized.contains("url(#grad_1)"));
         assert!(sanitized.contains("xmlns=\"http://www.w3.org/2000/svg\""));
         assert!(sanitized.contains("viewbox=\"0 0 100 20\""));
 
@@ -622,6 +695,9 @@ mod tests {
             "<style>.box{height:100vh}</style>",
             "<style>@import 'https://cdn.example/x.css';</style>",
             "<style>.x{background:\\75rl(//evil.test/x)}</style>",
+            "<style>.x{background:\\75rl(#g)}</style>",
+            "<style>.x{fill:url(https://evil.test/a.svg#g)}</style>",
+            "<style>.x{fill:url(data:image/svg+xml,<svg/>)}</style>",
             "<div xmlns=\"http://www.w3.org/2000/svg\">bad</div>",
             "<svg xmlns=\"http://evil.test/svg\"></svg>",
             "<div>https://cdn.jsdelivr.net/npm/foo</div>",

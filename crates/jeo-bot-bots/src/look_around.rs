@@ -32,7 +32,11 @@ pub struct LookAroundRunReport {
     pub suggestions_created: Vec<BotSuggestion>,
 }
 
-fn read_bounded<R: Read + Send + 'static>(mut r: R, cap: usize) -> thread::JoinHandle<String> {
+fn read_bounded_chan<R: Read + Send + 'static>(
+    mut r: R,
+    cap: usize,
+) -> std::sync::mpsc::Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
         let mut buf = Vec::with_capacity(cap.min(4096));
         let mut chunk = [0u8; 2048];
@@ -48,8 +52,171 @@ fn read_bounded<R: Read + Send + 'static>(mut r: R, cap: usize) -> thread::JoinH
                 }
             }
         }
-        String::from_utf8_lossy(&buf).to_string()
-    })
+        let _ = tx.send(String::from_utf8_lossy(&buf).to_string());
+    });
+    rx
+}
+
+fn resolve_git_config_paths(cwd: &std::path::Path) -> Vec<PathBuf> {
+    let dot_git = cwd.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if dot_git.is_file() {
+        let raw = std::fs::read_to_string(&dot_git).unwrap_or_default();
+        if let Some(rel) = raw.lines().find_map(|l| l.strip_prefix("gitdir:")) {
+            let p = PathBuf::from(rel.trim());
+            if p.is_absolute() {
+                p
+            } else {
+                cwd.join(p)
+            }
+        } else {
+            return Vec::new();
+        }
+    } else {
+        return Vec::new();
+    };
+    let mut paths = vec![git_dir.join("config")];
+    let commondir_file = git_dir.join("commondir");
+    if let Ok(raw) = std::fs::read_to_string(commondir_file) {
+        let cd = PathBuf::from(raw.trim());
+        let resolved = if cd.is_absolute() {
+            cd
+        } else {
+            git_dir.join(cd)
+        };
+        paths.push(resolved.join("config"));
+    }
+    paths
+}
+
+fn parse_git_section_header(line: &str) -> Option<(String, Option<String>)> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut close_idx = None;
+    for (idx, ch) in trimmed.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if ch == ']' && !in_quotes {
+            close_idx = Some(idx);
+            break;
+        }
+    }
+    let end = close_idx?;
+    let tail = trimmed[end + 1..].trim();
+    if !(tail.is_empty() || tail.starts_with('#') || tail.starts_with(';')) {
+        return None;
+    }
+    let inner = trimmed[1..end].trim();
+    let mut parts = inner.splitn(2, char::is_whitespace);
+    let section = parts.next()?.trim().to_ascii_lowercase();
+    let sub = parts
+        .next()
+        .map(|s| s.trim().trim_matches('"').trim().to_string())
+        .filter(|s| !s.is_empty());
+    Some((section, sub))
+}
+
+fn collect_git_config_overrides(
+    cfg_path: &std::path::Path,
+    depth: usize,
+    visited: &mut std::collections::BTreeSet<PathBuf>,
+    seen: &mut std::collections::BTreeSet<String>,
+    overrides: &mut Vec<String>,
+) {
+    if depth > 4 {
+        return;
+    }
+    let canon = std::fs::canonicalize(cfg_path).unwrap_or_else(|_| cfg_path.to_path_buf());
+    if !visited.insert(canon) {
+        return;
+    }
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return;
+    };
+    let mut in_include = false;
+    let base_dir = cfg_path.parent();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some((section, sub)) = parse_git_section_header(trimmed) {
+            in_include = matches!(section.as_str(), "include" | "includeif");
+            if let Some(name) = sub {
+                if name.contains('\0') || name.contains('=') || name.contains('\n') {
+                    continue;
+                }
+                let keys: &[&str] = match section.as_str() {
+                    "filter" => &["clean", "smudge", "process"],
+                    "diff" => &["textconv", "command", "external"],
+                    _ => continue,
+                };
+                for k in keys {
+                    let full = format!("{section}.{name}.{k}=");
+                    if seen.insert(full.clone()) {
+                        overrides.push("-c".to_string());
+                        overrides.push(full);
+                    }
+                }
+            }
+            continue;
+        }
+        if in_include {
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("path") {
+                    let inc_raw = v.trim().trim_matches('"').trim();
+                    if !inc_raw.is_empty() {
+                        let p = PathBuf::from(inc_raw);
+                        let resolved = if p.is_absolute() {
+                            p
+                        } else if let Some(parent) = base_dir {
+                            parent.join(p)
+                        } else {
+                            p
+                        };
+                        collect_git_config_overrides(
+                            &resolved,
+                            depth + 1,
+                            visited,
+                            seen,
+                            overrides,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// M-N7: Reads repo-local `.git/config` (and `[include]`/`[includeIf]` files up to depth 4,
+/// tolerating trailing `#`/`;` comments) and produces `-c <key>=` overrides neutralizing every
+/// `filter.<name>.{clean,smudge,process}` and `diff.<name>.{textconv,command,external}`.
+fn neutralize_repo_git_config(cwd: Option<&std::path::Path>) -> Vec<String> {
+    let Some(dir) = cwd.filter(|p| p.is_dir()) else {
+        return Vec::new();
+    };
+    let mut visited = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut overrides = Vec::new();
+    for cfg_path in resolve_git_config_paths(dir) {
+        collect_git_config_overrides(&cfg_path, 0, &mut visited, &mut seen, &mut overrides);
+    }
+    overrides
 }
 
 fn kill_child_process_group(child: &mut std::process::Child) {
@@ -80,9 +247,16 @@ fn run_command_bounded(
         PathBuf::from(prog)
     };
     let mut c = Command::new(&resolved_prog);
+    let mut env_for_cmd = child_env.clone();
+    if prog == "git" {
+        // M-N7: Ignore system/global git config & attributes completely.
+        env_for_cmd.insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
+        env_for_cmd.insert("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string());
+        env_for_cmd.insert("GIT_ATTR_NOSYSTEM".to_string(), "1".to_string());
+    }
     c.args(args)
         .env_clear()
-        .envs(child_env)
+        .envs(&env_for_cmd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -100,14 +274,14 @@ fn run_command_bounded(
         Ok(ch) => ch,
         Err(e) => return (false, format!("Read-only check unavailable ({prog}): {e}")),
     };
-    let out_handle = child
+    let out_rx = child
         .stdout
         .take()
-        .map(|s| read_bounded(s, LOOK_AROUND_MAX_OUTPUT_BYTES));
-    let err_handle = child
+        .map(|s| read_bounded_chan(s, LOOK_AROUND_MAX_OUTPUT_BYTES));
+    let err_rx = child
         .stderr
         .take()
-        .map(|s| read_bounded(s, LOOK_AROUND_MAX_OUTPUT_BYTES));
+        .map(|s| read_bounded_chan(s, LOOK_AROUND_MAX_OUTPUT_BYTES));
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -125,8 +299,15 @@ fn run_command_bounded(
             }
         }
     };
-    let stdout = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    // L-N4: Always kill the process group even after parent exits so background grandchildren
+    // holding stdout/stderr open can never stall collection past ~250ms.
+    kill_child_process_group(&mut child);
+    let stdout = out_rx
+        .and_then(|rx| rx.recv_timeout(Duration::from_millis(250)).ok())
+        .unwrap_or_default();
+    let stderr = err_rx
+        .and_then(|rx| rx.recv_timeout(Duration::from_millis(250)).ok())
+        .unwrap_or_default();
     match status {
         None => (
             false,
@@ -159,22 +340,43 @@ fn run_command_bounded(
     }
 }
 
-fn prepare_safe_argv(argv: &[String]) -> (String, Vec<String>) {
+fn prepare_safe_argv(argv: &[String], cwd: Option<&std::path::Path>) -> (String, Vec<String>) {
     let prog = argv[0].clone();
     if prog == "git" && argv.len() >= 2 {
-        // H10: Force-disable repo-configured `diff.external`, `core.fsmonitor`, `pager`, and `textconv`.
+        // H10 + M-N7: Neutralize hooks, fsmonitor, ssh, pager, attributes, diff.external,
+        // credential helpers, and every repo-defined filter.*/diff.* section.
         let sub = argv[1].clone();
         let mut out = vec![
             "-c".to_string(),
-            "diff.external=".to_string(),
+            "core.hooksPath=/dev/null".to_string(),
             "-c".to_string(),
             "core.fsmonitor=false".to_string(),
             "-c".to_string(),
+            "core.sshCommand=/usr/bin/false".to_string(),
+            "-c".to_string(),
             "core.pager=cat".to_string(),
             "-c".to_string(),
+            "core.attributesFile=/dev/null".to_string(),
+            "-c".to_string(),
+            "diff.external=".to_string(),
+            "-c".to_string(),
             "diff.textconv=".to_string(),
-            sub.clone(),
+            "-c".to_string(),
+            "credential.helper=".to_string(),
+            "-c".to_string(),
+            "gpg.program=".to_string(),
+            "-c".to_string(),
+            "gpg.ssh.program=".to_string(),
+            "-c".to_string(),
+            "core.editor=".to_string(),
+            "-c".to_string(),
+            "sequence.editor=".to_string(),
         ];
+        out.extend(neutralize_repo_git_config(cwd));
+        out.push(sub.clone());
+        if sub == "status" {
+            out.push("--no-optional-locks".to_string());
+        }
         if matches!(sub.as_str(), "diff" | "show" | "log") {
             out.push("--no-ext-diff".to_string());
             out.push("--no-textconv".to_string());
@@ -247,12 +449,13 @@ impl BotOrchestrator {
             let (ok, summary) = if dry_run {
                 (true, format!("dry-run read-only scan: {}", argv.join(" ")))
             } else {
-                let (prog, exec_args) = prepare_safe_argv(&argv);
+                let ws_path = std::path::Path::new(&bot.workspace);
+                let (prog, exec_args) = prepare_safe_argv(&argv, Some(ws_path));
                 run_command_bounded(
                     &prog,
                     &exec_args,
                     &child_env,
-                    Some(std::path::Path::new(&bot.workspace)),
+                    Some(ws_path),
                     LOOK_AROUND_CMD_TIMEOUT,
                 )
             };
@@ -458,6 +661,99 @@ mod tests {
         let (shown, total) = orch.suggestions_list(Some("scout"), None, false).unwrap();
         assert_eq!(shown.len(), 3);
         assert_eq!(total, 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn look_around_neutralizes_git_filter_and_hook_and_caps_background_stdout() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("jeo-bot-w4-lamn7-{}", random_hex(6).unwrap()));
+        let ws = dir.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let _ = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        let filter_marker = dir.join("filter-ran");
+        let hook_marker = dir.join("hook-ran");
+        let evil_clean = dir.join("evil-clean.sh");
+        std::fs::write(
+            &evil_clean,
+            format!("#!/bin/sh\ntouch {}\ncat\n", filter_marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&evil_clean, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let evil_hook = ws.join(".git/hooks/post-index-change");
+        std::fs::write(
+            &evil_hook,
+            format!("#!/bin/sh\ntouch {}\n", hook_marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&evil_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(ws.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+        std::fs::write(ws.join("a.txt"), "one\n").unwrap();
+        let _ = Command::new("git")
+            .args(["add", "a.txt", ".gitattributes"])
+            .current_dir(&ws)
+            .status();
+        let mut cfg_txt = std::fs::read_to_string(ws.join(".git/config")).unwrap();
+        cfg_txt.push_str(&format!(
+            "\n[filter \"evil\"]\n\tclean = {}\n",
+            evil_clean.display()
+        ));
+        std::fs::write(ws.join(".git/config"), cfg_txt).unwrap();
+        std::fs::write(ws.join("a.txt"), "two\n").unwrap();
+        let _ = std::fs::remove_file(&filter_marker);
+        let _ = std::fs::remove_file(&hook_marker);
+        assert!(!filter_marker.exists());
+        assert!(!hook_marker.exists());
+
+        let orch = BotOrchestrator::new(BotHome::new(dir.join("home")));
+        orch.create_bot(CreateBotParams {
+            name: "SafeGit".into(),
+            slug: Some("safegit".into()),
+            description: Some("la".into()),
+            access_mode: AccessMode::Readonly,
+            workspace: ws.clone(),
+            model: None,
+            provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+            template_id: None,
+            soul: None,
+        })
+        .unwrap();
+        let _ = orch
+            .look_around_run("safegit", &["git status".into(), "git diff".into()], false)
+            .unwrap();
+        assert!(!filter_marker.exists(), "filter.evil.clean must not run");
+        assert!(!hook_marker.exists(), "post-index-change hook must not run");
+
+        // L-N4: Command spawning 20s background child holding stdout must finish quickly (< 2s)
+        let start = Instant::now();
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let (_ok, _msg) = run_command_bounded(
+            "/bin/sh",
+            &["-c".into(), "(sleep 20) & echo done".into()],
+            &env,
+            Some(&ws),
+            Duration::from_secs(10),
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "background child holding stdout stalled runner: {:?}",
+            start.elapsed()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3004,6 +3004,7 @@ impl StateDb {
             })?;
         }
         self.ensure_v8_enhancements()?;
+        self.ensure_v8_enhancements_v2()?;
         Ok(())
     }
 

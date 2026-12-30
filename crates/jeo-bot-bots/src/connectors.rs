@@ -20,15 +20,16 @@ use jeo_bot_policy::{
     apply_cross_user_attribution, can_ask_bot, check_telegram_bot_turn_cap,
     evaluate_identity_action, evaluate_leave_thread_authority, github_event_allowed,
     matches_google_calendar_event, matches_google_gmail_event, normalize_connector_source,
-    normalize_external_thread_id, normalize_linear_event, redact_secrets, validate_connector_caps,
-    validate_env_var_name, validate_google_trigger_filter, validate_slack_card,
-    GoogleTriggerFilter, LinearWriteOutcome, NormalizedLinearEvent, OutboundIdentity,
+    normalize_external_thread_id, normalize_linear_event, redact_secrets, sha256_hex,
+    validate_connector_caps, validate_env_var_name, validate_google_trigger_filter,
+    validate_slack_card, GoogleTriggerFilter, LinearWriteOutcome, NormalizedLinearEvent,
+    OutboundIdentity,
 };
 use jeo_bot_store::{now_iso, random_hex};
 use jeo_bot_types::{
     AskAuthDecision, ConnectorBinding, ConnectorKind, ConnectorReplyOutboxItem,
     ExternalConversationLink, LeaveThreadTurnRecord, LeaveThreadVerdict, OutboxStatus, SlackCard,
-    WhoCanAskPolicy,
+    SlackCardBlock, WhoCanAskPolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -39,6 +40,229 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 static MUTE_SERIALIZER: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+const TURN_JOURNAL_TTL_SECS: i64 = 15 * 60;
+const OUTBOX_STALE_SENDING_SECS: i64 = 60;
+const OUTBOX_MISSING_CREDS_DEFER_SECS: i64 = 60;
+
+fn deterministic_uuid_v4_from_seed(seed: &str) -> String {
+    let hex = sha256_hex(seed.as_bytes());
+    let mut b = [0u8; 16];
+    for i in 0..16 {
+        b[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+fn reject_crlf_header(field: &str, value: &str) -> Result<(), BotsError> {
+    if value.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+        return Err(BotsError::InvalidArg(format!(
+            "header field '{field}' must not contain CR, LF, or NUL"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_github_issue_target(
+    external_id: &str,
+    fallback_repo: Option<&str>,
+) -> Option<(String, String, u64)> {
+    let trimmed = external_id.trim();
+    let (repo_part, num_part) = trimmed.split_once('#')?;
+    let num: u64 = num_part.trim().parse().ok()?;
+    if num == 0 {
+        return None;
+    }
+    let repo_raw = if repo_part.trim().is_empty() {
+        fallback_repo?.trim()
+    } else {
+        repo_part.trim()
+    };
+    let (owner, repo) = repo_raw.split_once('/')?;
+    let owner = owner.trim();
+    let repo = repo.trim();
+    let valid_seg = |s: &str| {
+        !s.is_empty()
+            && !s.contains("..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    };
+    if !valid_seg(owner) || !valid_seg(repo) || repo.contains('/') {
+        return None;
+    }
+    Some((owner.to_string(), repo.to_string(), num))
+}
+
+fn render_slack_card_to_blocks(card: &SlackCard) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    blocks.push(json!({
+        "type": "header",
+        "text": { "type": "plain_text", "text": card.title, "emoji": true }
+    }));
+    if let Some(ref sub) = card.subtitle {
+        if !sub.trim().is_empty() {
+            blocks.push(json!({
+                "type": "section",
+                "text": { "type": "mrkdwn", "text": sub }
+            }));
+        }
+    }
+    for blk in &card.blocks {
+        match blk {
+            SlackCardBlock::Text { text, .. } => {
+                blocks.push(json!({
+                    "type": "section",
+                    "text": { "type": "mrkdwn", "text": text }
+                }));
+            }
+            SlackCardBlock::Fields { fields } => {
+                let fs: Vec<Value> = fields
+                    .iter()
+                    .map(|f| json!({ "type": "mrkdwn", "text": f }))
+                    .collect();
+                if !fs.is_empty() {
+                    blocks.push(json!({ "type": "section", "fields": fs }));
+                }
+            }
+            SlackCardBlock::Table {
+                caption,
+                columns,
+                rows,
+            } => {
+                let mut lines = Vec::new();
+                if let Some(cap) = caption.as_deref().filter(|s| !s.trim().is_empty()) {
+                    lines.push(format!("*{cap}*"));
+                }
+                if !columns.is_empty() {
+                    lines.push(columns.join(" | "));
+                }
+                for r in rows {
+                    lines.push(r.join(" | "));
+                }
+                blocks.push(json!({
+                    "type": "section",
+                    "text": { "type": "mrkdwn", "text": lines.join("\n") }
+                }));
+            }
+            SlackCardBlock::Chart {
+                kind,
+                title,
+                categories,
+                segments,
+                ..
+            } => {
+                let label = title.as_deref().unwrap_or("Chart");
+                let summary = if let Some(seg) = segments {
+                    seg.iter()
+                        .map(|(k, v)| format!("{k}: {v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                } else if let Some(cats) = categories {
+                    cats.join(", ")
+                } else {
+                    String::new()
+                };
+                blocks.push(json!({
+                    "type": "section",
+                    "text": { "type": "mrkdwn", "text": format!("*{label}* ({kind}) {summary}") }
+                }));
+            }
+            SlackCardBlock::Image { url, alt } => {
+                blocks.push(json!({
+                    "type": "image",
+                    "image_url": url,
+                    "alt_text": alt.as_deref().unwrap_or(&card.title),
+                }));
+            }
+            SlackCardBlock::Divider => {
+                blocks.push(json!({ "type": "divider" }));
+            }
+            SlackCardBlock::Links { links } => {
+                let els: Vec<Value> = links
+                    .iter()
+                    .map(|l| {
+                        json!({
+                            "type": "button",
+                            "text": { "type": "plain_text", "text": l.label },
+                            "url": l.url,
+                        })
+                    })
+                    .collect();
+                if !els.is_empty() {
+                    blocks.push(json!({ "type": "actions", "elements": els }));
+                }
+            }
+        }
+    }
+    blocks
+}
+
+fn classify_slack_ok_false_status(error_code: &str) -> u16 {
+    match error_code.trim().to_ascii_lowercase().as_str() {
+        "ratelimited"
+        | "service_unavailable"
+        | "internal_error"
+        | "fatal_error"
+        | "request_timeout"
+        | "already_in_progress" => 503,
+        _ => 400,
+    }
+}
+
+fn select_delivery_binding(
+    bindings: Vec<ConnectorBinding>,
+    kind: ConnectorKind,
+    external_id: &str,
+    workspace_hint: Option<&str>,
+) -> Option<ConnectorBinding> {
+    let enabled: Vec<ConnectorBinding> = bindings.into_iter().filter(|b| b.enabled).collect();
+    if enabled.is_empty() {
+        return None;
+    }
+    if let Some(hint) = workspace_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        // L-N9: When a workspace hint is explicitly present, never silently fall back to another workspace.
+        return enabled
+            .into_iter()
+            .find(|b| b.workspace_id.eq_ignore_ascii_case(hint));
+    }
+    if kind == ConnectorKind::Github {
+        if let Some((owner, repo, _)) = parse_github_issue_target(external_id, None) {
+            let repo_key = format!("{owner}/{repo}");
+            if let Some(b) = enabled
+                .iter()
+                .find(|b| b.workspace_id.eq_ignore_ascii_case(&repo_key))
+            {
+                return Some(b.clone());
+            }
+        }
+    }
+    let ch_key = external_id.split(':').next().unwrap_or(external_id).trim();
+    if let Some(b) = enabled
+        .iter()
+        .find(|b| !b.workspace_id.is_empty() && b.workspace_id.eq_ignore_ascii_case(ch_key))
+    {
+        return Some(b.clone());
+    }
+    if let Some(b) = enabled.iter().find(|b| b.workspace_id.trim().is_empty()) {
+        return Some(b.clone());
+    }
+    if enabled.len() == 1 {
+        return enabled.into_iter().next();
+    }
+    None
+}
+
+fn linear_api_endpoint() -> String {
+    std::env::var("LINEAR_API_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with("http://127.0.0.1:") || s.starts_with("https://"))
+        .unwrap_or_else(|| "https://api.linear.app/graphql".to_string())
+}
 
 fn mute_lock() -> std::sync::MutexGuard<'static, ()> {
     MUTE_SERIALIZER
@@ -108,6 +332,8 @@ pub struct BotReplyRequest {
     pub external_id: String,
     pub waking_source: Option<String>,
     pub waking_thread_id: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
     pub message: Option<String>,
     pub card: Option<Value>,
     pub requester_is_owner: bool,
@@ -177,6 +403,8 @@ pub struct InboundConnectorOutcome {
     pub unmuted: bool,
     pub ignored_reason: Option<String>,
     pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalized_event: Option<Value>,
 }
 
 fn effective_is_owner(requester_is_owner: bool, requester_name: Option<&str>) -> bool {
@@ -484,24 +712,38 @@ impl BotOrchestrator {
         let db = self.home.open_db()?;
         let bindings = db.list_connector_bindings(Some(bot_slug), Some(kind))?;
         let enabled: Vec<ConnectorBinding> = bindings.into_iter().filter(|b| b.enabled).collect();
+        // M-N8: Strict workspace isolation & fail-closed behavior (never union unrelated workspaces).
         let matched: Vec<ConnectorBinding> =
-            if let Some(ws) = workspace_id.filter(|s| !s.trim().is_empty()) {
-                let exact: Vec<ConnectorBinding> = enabled
-                    .iter()
-                    .filter(|b| b.workspace_id.eq_ignore_ascii_case(ws.trim()))
-                    .cloned()
-                    .collect();
-                if exact.is_empty() {
-                    enabled
-                } else {
-                    exact
+            match workspace_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(ws) => enabled
+                    .into_iter()
+                    .filter(|b| b.workspace_id.eq_ignore_ascii_case(ws))
+                    .collect(),
+                None => {
+                    let empty_ws: Vec<ConnectorBinding> = enabled
+                        .iter()
+                        .filter(|b| b.workspace_id.trim().is_empty())
+                        .cloned()
+                        .collect();
+                    if !empty_ws.is_empty() {
+                        empty_ws
+                    } else if enabled.len() == 1 && enabled[0].workspace_id.trim().is_empty() {
+                        enabled
+                    } else {
+                        Vec::new()
+                    }
                 }
-            } else {
-                enabled
             };
         if matched.is_empty() {
-            // No binding configured for this bot/kind: owner-only default check.
-            let decision = can_ask_bot(&WhoCanAskPolicy::default(), requester_id, requester_roles);
+            // Unmatched/unknown workspace fails closed (owner-only check only if no bindings exist at all for kind).
+            let any_kind_binding = !db
+                .list_connector_bindings(Some(bot_slug), Some(kind))?
+                .is_empty();
+            let decision = if any_kind_binding {
+                AskAuthDecision::DeclineReadOnlyContext
+            } else {
+                can_ask_bot(&WhoCanAskPolicy::default(), requester_id, requester_roles)
+            };
             if !decision.is_allowed() {
                 let _ = db.append_audit_event(
                     "connector",
@@ -510,7 +752,9 @@ impl BotOrchestrator {
                     None,
                     json!({
                         "kind": kind.as_str(),
+                        "workspace_id": workspace_id,
                         "requester_id": requester_id,
+                        "reason": if any_kind_binding { "workspace_unmatched_fail_closed" } else { "owner_only_default" },
                         "context_preview": redact_secrets(message_preview).text.chars().take(240).collect::<String>(),
                     }),
                 );
@@ -553,11 +797,33 @@ impl BotOrchestrator {
         let src_norm = normalize_connector_source(req.kind.as_str());
         let ext_norm = normalize_external_thread_id(&src_norm, &req.external_id);
 
-        // 1. Canonical event normalizers (M12)
+        // 1. Canonical event normalizers (M12, L-N18)
+        let mut normalized_event: Option<Value> = None;
         if req.kind == ConnectorKind::Github {
             if let Some(ev) = req.event_kind.as_deref() {
                 let allowed = github_event_allowed(ev, req.from_owner)
                     .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+                let norm = json!({
+                    "source": "github",
+                    "event": ev.trim().to_ascii_lowercase(),
+                    "from_owner": req.from_owner,
+                    "allowed": allowed,
+                });
+                normalized_event = Some(norm.clone());
+                if let Ok(db_aud) = self.home.open_db() {
+                    let _ = db_aud.append_audit_event(
+                        "connector",
+                        "connector_inbound_normalized",
+                        Some(&req.bot_slug),
+                        None,
+                        json!({
+                            "kind": "github",
+                            "workspace_id": req.workspace_id,
+                            "external_id": ext_norm,
+                            "normalized_event": norm,
+                        }),
+                    );
+                }
                 if !allowed {
                     return Ok(InboundConnectorOutcome {
                         allowed: false,
@@ -565,6 +831,7 @@ impl BotOrchestrator {
                         unmuted: false,
                         ignored_reason: Some("suppressed_own_event_loop".into()),
                         turn_id: None,
+                        normalized_event,
                     });
                 }
             }
@@ -576,8 +843,27 @@ impl BotOrchestrator {
                     .and_then(Value::as_str)
                     .unwrap_or(&ext_norm);
                 let project = req.payload.get("project").and_then(Value::as_str);
-                let _ = normalize_linear_event(ev, issue_id, project, &req.requester_id, &req.text)
-                    .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+                let norm =
+                    normalize_linear_event(ev, issue_id, project, &req.requester_id, &req.text)
+                        .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+                let norm_val = serde_json::to_value(norm).ok();
+                if let Some(ref nv) = norm_val {
+                    if let Ok(db_aud) = self.home.open_db() {
+                        let _ = db_aud.append_audit_event(
+                            "connector",
+                            "connector_inbound_normalized",
+                            Some(&req.bot_slug),
+                            None,
+                            json!({
+                                "kind": "linear",
+                                "workspace_id": req.workspace_id,
+                                "external_id": ext_norm,
+                                "normalized_event": nv,
+                            }),
+                        );
+                    }
+                }
+                normalized_event = norm_val;
             }
         }
 
@@ -597,6 +883,7 @@ impl BotOrchestrator {
                 unmuted: false,
                 ignored_reason: Some("who_can_ask_declined_readonly_context".into()),
                 turn_id: None,
+                normalized_event,
             });
         }
 
@@ -616,8 +903,28 @@ impl BotOrchestrator {
                 unmuted,
                 ignored_reason: Some("thread_muted".into()),
                 turn_id: None,
+                normalized_event,
             });
         }
+
+        // L-N9: Persist thread's workspace on `external_conversation_links.account` so `bot_reply` inherits it.
+        let ws_opt =
+            (!req.workspace_id.trim().is_empty()).then(|| req.workspace_id.trim().to_string());
+        let ts = now_iso();
+        db.upsert_external_conversation_link(&ExternalConversationLink {
+            source: src_norm.clone(),
+            external_id: ext_norm.clone(),
+            session_id: link.as_ref().and_then(|l| l.session_id.clone()),
+            bot_slug: req.bot_slug.clone(),
+            account: ws_opt.or_else(|| link.as_ref().and_then(|l| l.account.clone())),
+            muted: false,
+            leave_line: link.as_ref().and_then(|l| l.leave_line.clone()),
+            mirror: link.as_ref().is_some_and(|l| l.mirror),
+            mentions_known: link.as_ref().is_none_or(|l| l.mentions_known),
+            consecutive_bot_turns: link.as_ref().map_or(0, |l| l.consecutive_bot_turns),
+            seen_at: ts.clone(),
+            updated_at: ts,
+        })?;
 
         // 4. Record authoritative running turn journal (H6)
         let turn_id = format!("turn_{}", random_hex(6)?);
@@ -639,6 +946,7 @@ impl BotOrchestrator {
             unmuted,
             ignored_reason: None,
             turn_id: Some(turn_id),
+            normalized_event,
         })
     }
 
@@ -688,6 +996,9 @@ impl BotOrchestrator {
     pub fn bot_reply(&self, req: &BotReplyRequest) -> Result<BotReplyResult, BotsError> {
         let bot = self.show_bot(&req.bot_slug)?;
         let src_norm = normalize_connector_source(&req.source);
+        // H-N1: Preserve original case-sensitive delivery ID (`C0123ABC`, `Org/Repo#42`, thread ts)
+        // for outbound wire requests while using `ext_norm` strictly for lookup/mute/identity checks (M8).
+        let ext_raw = req.external_id.trim().to_string();
         let ext_norm = normalize_external_thread_id(&src_norm, &req.external_id);
         let identity = evaluate_identity_action(
             req.waking_source.as_deref(),
@@ -762,12 +1073,19 @@ impl BotOrchestrator {
         let leave_line_pending = existing_link.as_ref().and_then(|l| l.leave_line.clone());
         let ts = now_iso();
         let outbox_id = format!("obx_{}", random_hex(6)?);
+        let resolved_ws = req
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| existing_link.as_ref().and_then(|l| l.account.clone()));
         let link = ExternalConversationLink {
             source: src_norm.clone(),
             external_id: ext_norm.clone(),
             session_id: existing_link.as_ref().and_then(|l| l.session_id.clone()),
             bot_slug: req.bot_slug.clone(),
-            account: existing_link.as_ref().and_then(|l| l.account.clone()),
+            account: resolved_ws.clone(),
             muted: false,
             leave_line: None,
             mirror: existing_link.as_ref().is_some_and(|l| l.mirror),
@@ -784,13 +1102,15 @@ impl BotOrchestrator {
             "identity": id_str,
             "text": final_text,
             "card": validated_card,
+            "delivery_external_id": ext_raw,
+            "workspace_id": resolved_ws,
             "leave_line": leave_line_pending,
             "dry_run": false,
         });
         let item = ConnectorReplyOutboxItem {
             id: outbox_id.clone(),
             source: src_norm,
-            external_id: ext_norm,
+            external_id: ext_raw,
             bot_slug: req.bot_slug.clone(),
             payload_json: payload.to_string(),
             status: OutboxStatus::Pending,
@@ -812,6 +1132,7 @@ impl BotOrchestrator {
             .unwrap_or(OutboxStatus::Pending);
         let status_label = match final_status {
             OutboxStatus::Pending => "queued",
+            OutboxStatus::Sending => "sending",
             OutboxStatus::Delivered => "delivered",
             OutboxStatus::Quarantined => "quarantined",
             OutboxStatus::Failed => "failed",
@@ -821,7 +1142,7 @@ impl BotOrchestrator {
         Ok(BotReplyResult {
             ok: matches!(
                 final_status,
-                OutboxStatus::Pending | OutboxStatus::Delivered
+                OutboxStatus::Pending | OutboxStatus::Sending | OutboxStatus::Delivered
             ),
             status: status_label,
             identity: id_str,
@@ -834,37 +1155,75 @@ impl BotOrchestrator {
     }
 
     /// Attempts live delivery for a single outbox row via binding credentials / `api_base_url`.
-    /// Returns `None` if no credentials are configured (item stays `pending`/`queued`).
+    /// Atomically claims the row (`sending`) before issuing HTTP (M-N2), preserves exact case-sensitive
+    /// IDs (H-N1), parses Slack Block Kit blocks (M-N1) and HTTP 200 `ok:false` (H-N2), builds GitHub
+    /// `/repos/{owner}/{repo}/issues/{number}/comments` (H-N4), and defers missing-cred rows (M-N3).
     fn try_deliver_outbox_item(&self, item: &ConnectorReplyOutboxItem) -> Option<OutboxStatus> {
         let kind = ConnectorKind::from_str(&item.source).ok()?;
+        let payload: Value = serde_json::from_str(&item.payload_json).unwrap_or_else(|_| json!({}));
+        let delivery_ext = payload
+            .get("delivery_external_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(item.external_id.as_str());
+        let workspace_hint = payload
+            .get("workspace_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         let db = self.home.open_db().ok()?;
         let bindings = db
             .list_connector_bindings(Some(&item.bot_slug), Some(kind))
             .ok()?;
-        drop(db);
-        let binding = bindings.into_iter().find(|b| b.enabled)?;
+        let defer_until = (Utc::now() + ChronoDuration::seconds(OUTBOX_MISSING_CREDS_DEFER_SECS))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let Some(binding) = select_delivery_binding(bindings, kind, delivery_ext, workspace_hint)
+        else {
+            let _ = db.defer_outbox_item(&item.id, &defer_until, "missing_binding");
+            return None;
+        };
         let api_base = extract_binding_api_base(&binding.config_json);
         let token = binding
             .token_env
             .as_deref()
             .and_then(|e| std::env::var(e).ok())
             .filter(|v| !v.trim().is_empty());
-        // Require either a token env var or an explicit loopback/https api_base_url.
+        // Require either a token env var or an explicit loopback/https api_base_url (M-N3).
         if token.is_none() && api_base.is_none() {
+            let _ = db.defer_outbox_item(&item.id, &defer_until, "missing_credentials");
             return None;
         }
-        let payload: Value = serde_json::from_str(&item.payload_json).unwrap_or_else(|_| json!({}));
+        // M-N2: Atomically claim row before sending HTTP so concurrent drains never double-post.
+        let stale_cutoff = (Utc::now() - ChronoDuration::seconds(OUTBOX_STALE_SENDING_SECS))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let claimed = db
+            .try_claim_outbox_item(&item.id, &stale_cutoff)
+            .ok()
+            .unwrap_or(false);
+        drop(db);
+        if !claimed {
+            return None;
+        }
+
         let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
         let (url, body_val, hdrs) = match kind {
             ConnectorKind::Slack => {
                 let base = api_base.unwrap_or_else(|| "https://slack.com/api".into());
-                let (channel, thread_ts) = match item.external_id.split_once(':') {
+                let (channel, thread_ts) = match delivery_ext.split_once(':') {
                     Some((c, ts)) => (c, Some(ts)),
-                    None => (item.external_id.as_str(), None),
+                    None => (delivery_ext, None),
                 };
                 let mut body = json!({ "channel": channel, "text": text });
                 if let Some(ts) = thread_ts {
                     body["thread_ts"] = json!(ts);
+                }
+                // M-N1: Include Slack Block Kit `blocks` when delivering a card.
+                if let Some(card_val) = payload.get("card").filter(|v| !v.is_null()) {
+                    if let Ok(card) = serde_json::from_value::<SlackCard>(card_val.clone()) {
+                        body["blocks"] = Value::Array(render_slack_card_to_blocks(&card));
+                    }
                 }
                 let mut h = vec![("content-type".into(), "application/json".into())];
                 if let Some(ref t) = token {
@@ -879,7 +1238,7 @@ impl BotOrchestrator {
                     h.push(("authorization".into(), format!("Bot {t}")));
                 }
                 (
-                    format!("{base}/channels/{}/messages", item.external_id),
+                    format!("{base}/channels/{delivery_ext}/messages"),
                     json!({ "content": text }),
                     h,
                 )
@@ -892,11 +1251,23 @@ impl BotOrchestrator {
                 };
                 (
                     url,
-                    json!({ "chat_id": item.external_id, "text": text }),
+                    json!({ "chat_id": delivery_ext, "text": text }),
                     vec![("content-type".into(), "application/json".into())],
                 )
             }
             ConnectorKind::Github => {
+                // H-N4: Parse {owner}/{repo}#{number} and post to /repos/{owner}/{repo}/issues/{number}/comments.
+                let Some((owner, repo, num)) =
+                    parse_github_issue_target(delivery_ext, Some(&binding.workspace_id))
+                else {
+                    return self
+                        .record_outbox_http_outcome(
+                            &item.id,
+                            400,
+                            Some("invalid_github_issue_target"),
+                        )
+                        .ok();
+                };
                 let base = api_base.unwrap_or_else(|| "https://api.github.com".into());
                 let mut h = vec![
                     ("content-type".into(), "application/json".into()),
@@ -906,12 +1277,17 @@ impl BotOrchestrator {
                     h.push(("authorization".into(), format!("Bearer {t}")));
                 }
                 (
-                    format!("{base}/repos/{}/issues/comments", binding.workspace_id),
+                    format!("{base}/repos/{owner}/{repo}/issues/{num}/comments"),
                     json!({ "body": text }),
                     h,
                 )
             }
-            _ => return None,
+            _ => {
+                if let Ok(db) = self.home.open_db() {
+                    let _ = db.defer_outbox_item(&item.id, &defer_until, "unsupported_connector");
+                }
+                return None;
+            }
         };
         let resp = execute_raw_http_with_deadline(
             "connector-outbox",
@@ -926,10 +1302,38 @@ impl BotOrchestrator {
             },
         );
         let (http_status, err_msg) = match resp {
+            Ok(r) if (200..300).contains(&r.status) => {
+                // H-N2: Slack & Telegram return HTTP 200 with `{ "ok": false, "error": "..." }` on failure!
+                if matches!(kind, ConnectorKind::Slack | ConnectorKind::Telegram) {
+                    match serde_json::from_slice::<Value>(&r.body) {
+                        Ok(parsed) if parsed.get("ok").and_then(Value::as_bool) == Some(true) => {
+                            (r.status, None)
+                        }
+                        Ok(parsed) => {
+                            let err_code = parsed
+                                .get("error")
+                                .or_else(|| parsed.get("description"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("api_ok_false");
+                            let mapped = if kind == ConnectorKind::Slack {
+                                classify_slack_ok_false_status(err_code)
+                            } else if parsed.get("error_code").and_then(Value::as_u64) == Some(429)
+                            {
+                                503
+                            } else {
+                                400
+                            };
+                            (mapped, Some(err_code.chars().take(200).collect()))
+                        }
+                        Err(_) => (400, Some("malformed_json_response".into())),
+                    }
+                } else {
+                    (r.status, None)
+                }
+            }
             Ok(r) => (
                 r.status,
-                (!(200..300).contains(&r.status))
-                    .then(|| String::from_utf8_lossy(&r.body).chars().take(200).collect()),
+                Some(String::from_utf8_lossy(&r.body).chars().take(200).collect()),
             ),
             Err(e) => (503, Some(e.to_string())),
         };
@@ -937,15 +1341,17 @@ impl BotOrchestrator {
             .ok()
     }
 
-    /// Drains due `pending` rows from `connector_reply_outbox` (H8).
+    /// Drains due `pending`/`queued` rows from `connector_reply_outbox` (H-N3, M-N2, M-N3).
     pub fn drain_connector_outbox(
         &self,
         limit: usize,
         dry_run: bool,
     ) -> Result<OutboxDrainReport, BotsError> {
         let now_s = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let stale_cutoff = (Utc::now() - ChronoDuration::seconds(OUTBOX_STALE_SENDING_SECS))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let db = self.home.open_db()?;
-        let pending = db.list_connector_reply_outbox(Some(OutboxStatus::Pending), limit)?;
+        let pending = db.list_due_connector_reply_outbox(&now_s, &stale_cutoff, limit)?;
         drop(db);
         let mut rep = OutboxDrainReport {
             attempted: 0,
@@ -955,9 +1361,6 @@ impl BotOrchestrator {
             failed: 0,
         };
         for item in pending {
-            if item.next_retry_at > now_s {
-                continue;
-            }
             if dry_run {
                 rep.attempted += 1;
                 continue;
@@ -969,14 +1372,15 @@ impl BotOrchestrator {
             match outcome {
                 OutboxStatus::Delivered => rep.delivered += 1,
                 OutboxStatus::Quarantined => rep.quarantined += 1,
-                OutboxStatus::Pending => rep.retried += 1,
+                OutboxStatus::Pending | OutboxStatus::Sending => rep.retried += 1,
                 OutboxStatus::Failed => rep.failed += 1,
             }
         }
         Ok(rep)
     }
 
-    /// Processes a single outbox item outcome: HTTP 400 quarantines, HTTP 413/503/429 retries up to max_attempts.
+    /// Processes a single outbox item outcome by direct PK lookup (H-N3):
+    /// HTTP 400 quarantines, HTTP 413/503/429 retries up to max_attempts.
     pub fn record_outbox_http_outcome(
         &self,
         outbox_id: &str,
@@ -984,10 +1388,8 @@ impl BotOrchestrator {
         err_msg: Option<&str>,
     ) -> Result<OutboxStatus, BotsError> {
         let db = self.home.open_db()?;
-        let items = db.list_connector_reply_outbox(None, 200)?;
-        let item = items
-            .into_iter()
-            .find(|i| i.id == outbox_id)
+        let item = db
+            .get_connector_reply_outbox_by_id(outbox_id)?
             .ok_or_else(|| BotsError::InvalidArg(format!("outbox item '{outbox_id}' not found")))?;
         let next_attempts = item.attempts.saturating_add(1);
         let (next_status, backoff_secs) = if (200..300).contains(&http_status) {
@@ -1028,7 +1430,9 @@ impl BotOrchestrator {
         let src_norm = normalize_connector_source(source);
         let ext_norm = normalize_external_thread_id(&src_norm, external_id);
         let db = self.home.open_db()?;
-        let journal = db.get_active_turn_journal(bot_slug, &src_norm, &ext_norm)?;
+        let min_ts = (Utc::now() - ChronoDuration::seconds(TURN_JOURNAL_TTL_SECS))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let journal = db.get_active_turn_journal(bot_slug, &src_norm, &ext_norm, &min_ts)?;
         let link = db.get_external_conversation_link(&src_norm, &ext_norm)?;
         let kind_opt = ConnectorKind::from_str(&src_norm).ok();
         let binding_mentions_known = match kind_opt {
@@ -1083,14 +1487,20 @@ impl BotOrchestrator {
         if let Some(j) = journal {
             let _ = db.finish_active_turn_journal(&j.turn_id);
         }
-        // Enqueue leave line into outbox once cleanly.
+        // Enqueue leave line into outbox once cleanly (preserving original case-sensitive ID).
+        let ext_raw = external_id.trim().to_string();
         let _ = db.enqueue_connector_reply_outbox(&ConnectorReplyOutboxItem {
             id: format!("obx_{}", random_hex(6)?),
             source: src_norm,
-            external_id: ext_norm,
+            external_id: ext_raw.clone(),
             bot_slug: bot_slug.to_string(),
-            payload_json: json!({ "identity": "bot", "text": line, "kind": "leave_line" })
-                .to_string(),
+            payload_json: json!({
+                "identity": "bot",
+                "text": line,
+                "kind": "leave_line",
+                "delivery_external_id": ext_raw,
+            })
+            .to_string(),
             status: OutboxStatus::Pending,
             attempts: 0,
             max_attempts: 3,
@@ -1139,8 +1549,8 @@ impl BotOrchestrator {
         dry_run: bool,
     ) -> Result<Value, BotsError> {
         let _ = self.show_bot(bot_slug)?;
-        let ch_norm = normalize_external_thread_id("slack", channel);
-        if ch_norm.is_empty() {
+        let ch_raw = channel.trim().to_string();
+        if ch_raw.is_empty() {
             return Err(BotsError::InvalidArg("channel is required".into()));
         }
         let has_at = at_ts.is_some_and(|s| !s.trim().is_empty());
@@ -1167,9 +1577,10 @@ impl BotOrchestrator {
             let reply = self.bot_reply(&BotReplyRequest {
                 bot_slug: bot_slug.to_string(),
                 source: "slack".to_string(),
-                external_id: ch_norm.clone(),
+                external_id: ch_raw.clone(),
                 waking_source: None,
                 waking_thread_id: None,
+                workspace_id: None,
                 message: message.map(str::to_string),
                 card: Some(c.clone()),
                 requester_is_owner: true,
@@ -1180,7 +1591,7 @@ impl BotOrchestrator {
             return Ok(json!({
                 "ok": reply.ok,
                 "status": reply.status,
-                "channel": ch_norm,
+                "channel": ch_raw,
                 "identity": "bot",
                 "card_title": validated.title,
                 "outbox_id": reply.outbox_id,
@@ -1197,7 +1608,7 @@ impl BotOrchestrator {
             return Ok(json!({
                 "ok": true,
                 "status": "dry_run",
-                "channel": ch_norm,
+                "channel": ch_raw,
                 "identity": "bot",
                 "text": text,
                 "scheduled_at": scheduled_iso,
@@ -1209,11 +1620,12 @@ impl BotOrchestrator {
         let item = ConnectorReplyOutboxItem {
             id: outbox_id.clone(),
             source: "slack".to_string(),
-            external_id: ch_norm.clone(),
+            external_id: ch_raw.clone(),
             bot_slug: bot_slug.to_string(),
             payload_json: json!({
                 "identity": "bot",
                 "text": text,
+                "delivery_external_id": ch_raw,
                 "scheduled_at": scheduled_iso,
             })
             .to_string(),
@@ -1233,7 +1645,7 @@ impl BotOrchestrator {
             return Ok(json!({
                 "ok": true,
                 "status": "scheduled",
-                "channel": ch_norm,
+                "channel": ch_raw,
                 "identity": "bot",
                 "text": text,
                 "scheduled_at": scheduled_iso,
@@ -1246,14 +1658,15 @@ impl BotOrchestrator {
             .unwrap_or(OutboxStatus::Pending);
         let status_label = match outcome {
             OutboxStatus::Pending => "queued",
+            OutboxStatus::Sending => "sending",
             OutboxStatus::Delivered => "delivered",
             OutboxStatus::Quarantined => "quarantined",
             OutboxStatus::Failed => "failed",
         };
         Ok(json!({
-            "ok": matches!(outcome, OutboxStatus::Pending | OutboxStatus::Delivered),
+            "ok": matches!(outcome, OutboxStatus::Pending | OutboxStatus::Sending | OutboxStatus::Delivered),
             "status": status_label,
-            "channel": ch_norm,
+            "channel": ch_raw,
             "identity": "bot",
             "text": text,
             "outbox_id": outbox_id,
@@ -1294,21 +1707,20 @@ impl BotOrchestrator {
                 "dry_run": true,
             }));
         }
-        let ts = now_iso();
-        db.upsert_external_conversation_link(&ExternalConversationLink {
-            source: "telegram".into(),
-            external_id: chat_norm.clone(),
-            session_id: link_opt.and_then(|l| l.session_id),
-            bot_slug: bot_slug.to_string(),
-            account: None,
-            muted: false,
-            leave_line: None,
-            mirror: false,
-            mentions_known: true,
-            consecutive_bot_turns: next_turns,
-            seen_at: ts.clone(),
-            updated_at: ts,
-        })?;
+        // M-N12: Refuse muted Telegram threads immediately AND validate credentials/HTTP before mutating DB.
+        let prev_muted = link_opt.as_ref().is_some_and(|l| l.muted);
+        if prev_muted {
+            return Err(BotsError::InvalidArg(format!(
+                "thread_muted: telegram chat '{chat_norm}' is muted; @mention or direct reply to bot required to unmute"
+            )));
+        }
+        let bindings = db.list_connector_bindings(Some(bot_slug), Some(ConnectorKind::Telegram))?;
+        let api_base = bindings
+            .iter()
+            .find(|b| b.enabled)
+            .and_then(|b| extract_binding_api_base(&b.config_json));
+        let prev_leave_line = link_opt.as_ref().and_then(|l| l.leave_line.clone());
+        let prev_session_id = link_opt.and_then(|l| l.session_id);
         drop(db);
 
         let env_name = token_env.unwrap_or("TELEGRAM_BOT_TOKEN");
@@ -1317,8 +1729,11 @@ impl BotOrchestrator {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .ok_or_else(|| BotsError::InvalidArg(format!("env var '{env_name}' not set")))?;
-        let url = format!("https://api.telegram.org/bot{tok}/sendMessage");
-        let body = serde_json::to_vec(&json!({ "chat_id": chat_norm, "text": text }))?;
+        let url = match api_base {
+            Some(b) => format!("{b}/sendMessage"),
+            None => format!("https://api.telegram.org/bot{tok}/sendMessage"),
+        };
+        let body = serde_json::to_vec(&json!({ "chat_id": chat_id.trim(), "text": text }))?;
         let resp = execute_raw_http_with_deadline(
             "telegram",
             Duration::from_secs(15),
@@ -1332,8 +1747,35 @@ impl BotOrchestrator {
             },
         )
         .map_err(|e| BotsError::Channel(e.to_string()))?;
+        let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|_| json!({}));
+        let ok = (200..300).contains(&resp.status)
+            && parsed.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        if !ok {
+            return Ok(json!({
+                "ok": false,
+                "status": resp.status,
+                "error": parsed.get("description").or_else(|| parsed.get("error")).cloned().unwrap_or(Value::Null),
+                "consecutive_bot_turns": prev_turns,
+            }));
+        }
+        let db = self.home.open_db()?;
+        let ts = now_iso();
+        db.upsert_external_conversation_link(&ExternalConversationLink {
+            source: "telegram".into(),
+            external_id: chat_norm,
+            session_id: prev_session_id,
+            bot_slug: bot_slug.to_string(),
+            account: None,
+            muted: prev_muted,
+            leave_line: prev_leave_line,
+            mirror: false,
+            mentions_known: true,
+            consecutive_bot_turns: next_turns,
+            seen_at: ts.clone(),
+            updated_at: ts,
+        })?;
         Ok(json!({
-            "ok": (200..300).contains(&resp.status),
+            "ok": true,
             "status": resp.status,
             "consecutive_bot_turns": next_turns,
         }))
@@ -1384,16 +1826,45 @@ impl BotOrchestrator {
         token_env: Option<&str>,
         dry_run: bool,
     ) -> Result<Value, BotsError> {
+        self.telegram_process_updates_for_bot(None, token_env, dry_run)
+    }
+
+    /// M-N12: Fetches Telegram Bot API updates and enforces fail-closed `Who can ask`,
+    /// muted-thread suppression, and unmute only on direct reply-to-bot or `@<bot_slug>` mention.
+    pub fn telegram_process_updates_for_bot(
+        &self,
+        bot_slug: Option<&str>,
+        token_env: Option<&str>,
+        dry_run: bool,
+    ) -> Result<Value, BotsError> {
         if dry_run {
-            return Ok(json!({ "ok": true, "updates": [], "dry_run": true }));
+            return Ok(
+                json!({ "ok": true, "updates": [], "processed": 0, "declined": 0, "muted_skipped": 0, "dry_run": true }),
+            );
         }
-        let env_name = token_env.unwrap_or("TELEGRAM_BOT_TOKEN");
+        let db = self.home.open_db()?;
+        let tg_bindings = db.list_connector_bindings(bot_slug, Some(ConnectorKind::Telegram))?;
+        let active_binding = tg_bindings.iter().find(|b| b.enabled).cloned();
+        let resolved_bot = bot_slug
+            .map(str::to_string)
+            .or_else(|| active_binding.as_ref().map(|b| b.bot_slug.clone()));
+        let api_base = active_binding
+            .as_ref()
+            .and_then(|b| extract_binding_api_base(&b.config_json));
+        drop(db);
+
+        let env_name = token_env
+            .or_else(|| active_binding.as_ref().and_then(|b| b.token_env.as_deref()))
+            .unwrap_or("TELEGRAM_BOT_TOKEN");
         validate_env_var_name("token_env", env_name)?;
         let tok = std::env::var(env_name)
             .ok()
             .filter(|v| !v.trim().is_empty())
             .ok_or_else(|| BotsError::InvalidArg(format!("env var '{env_name}' not set")))?;
-        let url = format!("https://api.telegram.org/bot{tok}/getUpdates");
+        let url = match api_base {
+            Some(b) => format!("{b}/getUpdates"),
+            None => format!("https://api.telegram.org/bot{tok}/getUpdates"),
+        };
         let resp = execute_raw_http_with_deadline(
             "telegram",
             Duration::from_secs(15),
@@ -1408,30 +1879,99 @@ impl BotOrchestrator {
         )
         .map_err(|e| BotsError::Channel(e.to_string()))?;
         let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|_| json!({}));
-        // H7: Unmute muted Telegram threads on direct replies or mentions inside live updates.
+        let mut processed = 0usize;
+        let mut declined = 0usize;
+        let mut muted_skipped = 0usize;
         if let Some(arr) = parsed.get("result").and_then(Value::as_array) {
             for upd in arr {
-                if let Some(msg) = upd.get("message") {
-                    let chat_id = msg
-                        .get("chat")
-                        .and_then(|c| c.get("id"))
-                        .map(|v| v.to_string())
-                        .unwrap_or_default();
-                    let is_direct_reply = msg.get("reply_to_message").is_some();
-                    let txt = msg.get("text").and_then(Value::as_str).unwrap_or("");
-                    let is_mention = txt.contains('@');
-                    if !chat_id.is_empty() && (is_direct_reply || is_mention) {
-                        let _ = self.unmute_thread_on_mention(
-                            "telegram",
-                            &chat_id,
-                            is_mention,
-                            is_direct_reply,
-                        );
-                    }
+                let Some(msg) = upd.get("message") else {
+                    continue;
+                };
+                let chat_id = msg
+                    .get("chat")
+                    .and_then(|c| c.get("id"))
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| v.to_string())
+                    })
+                    .unwrap_or_default();
+                if chat_id.is_empty() {
+                    continue;
                 }
+                let from_id = msg
+                    .get("from")
+                    .and_then(|f| f.get("id"))
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| v.to_string())
+                    })
+                    .unwrap_or_default();
+                let txt = msg.get("text").and_then(Value::as_str).unwrap_or("");
+                let Some(ref target_bot) = resolved_bot else {
+                    declined += 1;
+                    continue;
+                };
+                // Fail-closed Who can ask gate before unmuting or processing.
+                let auth = match self.enforce_who_can_ask(
+                    target_bot,
+                    ConnectorKind::Telegram,
+                    Some(&chat_id),
+                    &from_id,
+                    &[],
+                    txt,
+                ) {
+                    Ok(d) => d,
+                    Err(_) => {
+                        declined += 1;
+                        continue;
+                    }
+                };
+                if !auth.is_allowed() {
+                    declined += 1;
+                    continue;
+                }
+                let is_reply_to_bot = msg
+                    .get("reply_to_message")
+                    .and_then(|r| r.get("from"))
+                    .and_then(|f| f.get("is_bot"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                let bot_tag = format!("@{}", target_bot.to_ascii_lowercase());
+                let lower_txt = txt.to_ascii_lowercase();
+                let is_mention = lower_txt.split_whitespace().any(|w| {
+                    let clean = w.trim_matches(|c: char| {
+                        !c.is_ascii_alphanumeric() && c != '@' && c != '_' && c != '-'
+                    });
+                    clean == bot_tag
+                });
+                let _ = self.unmute_thread_on_mention(
+                    "telegram",
+                    &chat_id,
+                    is_mention,
+                    is_reply_to_bot,
+                );
+                let db = self.home.open_db()?;
+                let chat_norm = normalize_external_thread_id("telegram", &chat_id);
+                let is_muted = db
+                    .get_external_conversation_link("telegram", &chat_norm)?
+                    .is_some_and(|l| l.muted);
+                drop(db);
+                if is_muted {
+                    muted_skipped += 1;
+                    continue;
+                }
+                processed += 1;
             }
         }
-        Ok(json!({ "ok": (200..300).contains(&resp.status), "result": parsed }))
+        Ok(json!({
+            "ok": (200..300).contains(&resp.status) && parsed.get("ok").and_then(Value::as_bool).unwrap_or(true),
+            "processed": processed,
+            "declined": declined,
+            "muted_skipped": muted_skipped,
+            "result": parsed,
+        }))
     }
 
     // ------------------------------------------------------------------
@@ -1474,9 +2014,10 @@ impl BotOrchestrator {
             Some(s) => s.trim().to_string(),
             None => format!("lnw_{}", random_hex(6)?),
         };
+        let comment_uuid = deterministic_uuid_v4_from_seed(&wid);
         let gql = json!({
-            "query": "mutation($issueId: String!, $body: String!, $clientMutationId: String) { commentCreate(input: { issueId: $issueId, body: $body, createAsUser: null }) { success comment { id } } }",
-            "variables": { "issueId": issue_id, "body": attributed, "clientMutationId": wid }
+            "query": "mutation($id: String!, $issueId: String!, $body: String!) { commentCreate(input: { id: $id, issueId: $issueId, body: $body }) { success comment { id } } }",
+            "variables": { "id": comment_uuid, "issueId": issue_id, "body": attributed }
         });
         if dry_run {
             return Ok(json!({
@@ -1484,6 +2025,7 @@ impl BotOrchestrator {
                 "issue_id": issue_id,
                 "body": attributed,
                 "write_id": wid,
+                "comment_id": comment_uuid,
                 "graphql": gql,
                 "outcome": LinearWriteOutcome::Confirmed { issue_id: issue_id.to_string() },
                 "dry_run": true,
@@ -1505,7 +2047,7 @@ impl BotOrchestrator {
             Some(&tok),
             HttpRequestSpec {
                 method: "POST",
-                url: "https://api.linear.app/graphql".into(),
+                url: linear_api_endpoint(),
                 headers: vec![
                     ("content-type".into(), "application/json".into()),
                     ("authorization".into(), tok.clone()),
@@ -1521,26 +2063,25 @@ impl BotOrchestrator {
                     .get("errors")
                     .and_then(Value::as_array)
                     .is_some_and(|e| !e.is_empty());
-                let success_false = parsed
-                    .get("data")
-                    .and_then(|d| d.get("commentCreate"))
-                    .and_then(|c| c.get("success"))
+                let success_ok = parsed
+                    .pointer("/data/commentCreate/success")
                     .and_then(Value::as_bool)
-                    == Some(false);
-                if has_errors || success_false {
+                    == Some(true);
+                if has_errors || !success_ok {
                     return Ok(json!({
                         "ok": false,
                         "write_id": wid,
                         "errors": parsed.get("errors").cloned().unwrap_or(Value::Null),
                         "outcome": LinearWriteOutcome::LinearWriteUnconfirmed {
                             write_id: Some(wid),
-                            reason: "Linear GraphQL returned errors despite HTTP 200".into(),
+                            reason: "Linear GraphQL commentCreate did not confirm success:true".into(),
                         }
                     }));
                 }
                 Ok(json!({
                     "ok": true,
                     "write_id": wid,
+                    "comment_id": comment_uuid,
                     "body": attributed,
                     "outcome": LinearWriteOutcome::Confirmed { issue_id: issue_id.to_string() },
                 }))
@@ -1634,7 +2175,7 @@ impl BotOrchestrator {
             Some(&tok),
             HttpRequestSpec {
                 method: "POST",
-                url: "https://api.linear.app/graphql".into(),
+                url: linear_api_endpoint(),
                 headers: hdrs,
                 body: Some(serde_json::to_vec(&payload)?),
             },
@@ -1645,7 +2186,23 @@ impl BotOrchestrator {
             .get("errors")
             .and_then(Value::as_array)
             .is_some_and(|e| !e.is_empty());
-        let ok = (200..300).contains(&resp.status) && !has_errors;
+        // L-N12: Require explicit `success: true` on Linear mutations.
+        let mutation_ok = match op {
+            "status" => {
+                parsed
+                    .pointer("/data/issueUpdate/success")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            }
+            "create" => {
+                parsed
+                    .pointer("/data/issueCreate/success")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            }
+            _ => true,
+        };
+        let ok = (200..300).contains(&resp.status) && !has_errors && mutation_ok;
         Ok(json!({
             "ok": ok,
             "write_id": write_id,
@@ -1683,6 +2240,8 @@ impl BotOrchestrator {
         dry_run: bool,
     ) -> Result<Value, BotsError> {
         let binding = self.ensure_google_enabled_for_bot(bot_slug)?;
+        reject_crlf_header("to", to)?;
+        reject_crlf_header("subject", subject)?;
         let bot = self.show_bot(bot_slug)?;
         let is_owner = effective_is_owner(requester_is_owner, requester_name);
         let attributed = apply_cross_user_attribution(
@@ -1755,6 +2314,7 @@ impl BotOrchestrator {
         dry_run: bool,
     ) -> Result<Value, BotsError> {
         let binding = self.ensure_google_enabled_for_bot(bot_slug)?;
+        reject_crlf_header("title", title)?;
         let bot = self.show_bot(bot_slug)?;
         let is_owner = effective_is_owner(requester_is_owner, requester_name);
         let attributed = apply_cross_user_attribution(
@@ -1976,6 +2536,7 @@ mod tests {
                 external_id: "Org/Repo#7".into(),
                 waking_source: Some("github".into()),
                 waking_thread_id: Some("org/repo#7".into()),
+                workspace_id: None,
                 message: Some("hi".into()),
                 card: None,
                 requester_is_owner: true,
@@ -1993,6 +2554,7 @@ mod tests {
                 external_id: "pr-7".into(),
                 waking_source: Some("github".into()),
                 waking_thread_id: Some("pr-7".into()),
+                workspace_id: None,
                 message: Some("Reviewed".into()),
                 card: None,
                 requester_is_owner: true,
@@ -2088,6 +2650,7 @@ mod tests {
                 external_id: "C1:1".into(),
                 waking_source: None,
                 waking_thread_id: None,
+                workspace_id: None,
                 message: Some("Should fail".into()),
                 card: None,
                 requester_is_owner: false,
@@ -2108,6 +2671,7 @@ mod tests {
                 external_id: "C1:1".into(),
                 waking_source: Some("slack".into()),
                 waking_thread_id: Some("C1:1".into()),
+                workspace_id: None,
                 message: Some("Final answer".into()),
                 card: None,
                 requester_is_owner: false,
@@ -2175,6 +2739,492 @@ mod tests {
             .join("connector-github/SKILL.toon")
             .exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pass3_mock_http_delivery_slack_github_linear_and_telegram_guards() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let dir = std::env::temp_dir().join(format!("jeo-bot-w4-p3-{}", random_hex(6).unwrap()));
+        let orch = BotOrchestrator::new(BotHome::new(dir.join("home")));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Wire".into(),
+            slug: Some("wire".into()),
+            description: Some("mock".into()),
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+            template_id: None,
+            soul: None,
+        })
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let recorded: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_srv = Arc::clone(&recorded);
+        let mode_slack_fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_srv = Arc::clone(&mode_slack_fail);
+        let slow_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let slow_srv = Arc::clone(&slow_ms);
+        let server_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_srv = Arc::clone(&server_done);
+        listener.set_nonblocking(true).unwrap();
+
+        let srv = thread::spawn(move || {
+            while !done_srv.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len = 0usize;
+                let mut header_end = None;
+                loop {
+                    let Ok(n) = stream.read(&mut tmp) else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(v) =
+                                    line.to_ascii_lowercase().strip_prefix("content-length:")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if buf.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let he = header_end.unwrap_or(buf.len());
+                let hdr = String::from_utf8_lossy(&buf[..he]);
+                let first_line = hdr.lines().next().unwrap_or("");
+                let path = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                let body = String::from_utf8_lossy(&buf[he..]).to_string();
+                rec_srv.lock().unwrap().push((path.clone(), body));
+                let delay = slow_srv.load(std::sync::atomic::Ordering::Relaxed);
+                if delay > 0 {
+                    thread::sleep(Duration::from_millis(delay));
+                }
+                let resp_body = if path.contains("chat.postMessage")
+                    && fail_srv.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    r#"{"ok":false,"error":"invalid_auth"}"#
+                } else {
+                    r#"{"ok":true,"ts":"123.456"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let cfg = json!({ "api_base_url": base_url }).to_string();
+        orch.connector_add(&ConnectorAddRequest {
+            bot_slug: "wire".into(),
+            kind: ConnectorKind::Slack,
+            workspace_id: "T1".into(),
+            display_name: None,
+            token_env: None,
+            auth_mode: None,
+            members: vec!["alice".into()],
+            allowed_role_ids: vec![],
+            google_enabled: false,
+            mentions_known: true,
+            config_json: Some(cfg.clone()),
+        })
+        .unwrap();
+        orch.connector_add(&ConnectorAddRequest {
+            bot_slug: "wire".into(),
+            kind: ConnectorKind::Github,
+            workspace_id: "Org/Repo".into(),
+            display_name: None,
+            token_env: None,
+            auth_mode: None,
+            members: vec!["alice".into()],
+            allowed_role_ids: vec![],
+            google_enabled: false,
+            mentions_known: true,
+            config_json: Some(cfg.clone()),
+        })
+        .unwrap();
+
+        // H-N1 + M-N1: Preserve case-sensitive Slack channel ID & thread_ts + deliver Block Kit blocks
+        let card = json!({
+            "title": "Deploy",
+            "blocks": [{ "type": "text", "text": "Ready" }]
+        });
+        let srep = orch
+            .bot_reply(&BotReplyRequest {
+                bot_slug: "wire".into(),
+                source: "slack".into(),
+                external_id: "C0123ABC:1700000000.000100".into(),
+                waking_source: Some("slack".into()),
+                waking_thread_id: Some("c0123abc:1700000000.000100".into()),
+                workspace_id: None,
+                message: Some("hi".into()),
+                card: Some(card),
+                requester_is_owner: true,
+                requester_name: None,
+                via_external_owner_tool: false,
+                dry_run: false,
+            })
+            .unwrap();
+        assert_eq!(srep.status, "delivered");
+        {
+            let log = recorded.lock().unwrap();
+            let (p, b) = &log[0];
+            assert_eq!(p, "/chat.postMessage");
+            let bv: Value = serde_json::from_str(b).unwrap();
+            assert_eq!(bv["channel"], "C0123ABC");
+            assert_eq!(bv["thread_ts"], "1700000000.000100");
+            assert!(bv["blocks"].as_array().is_some_and(|a| !a.is_empty()));
+        }
+
+        // H-N2: Slack HTTP 200 ok:false -> quarantined (not delivered)
+        mode_slack_fail.store(true, std::sync::atomic::Ordering::Relaxed);
+        let f_rep = orch
+            .bot_reply(&BotReplyRequest {
+                bot_slug: "wire".into(),
+                source: "slack".into(),
+                external_id: "C0123ABC".into(),
+                waking_source: None,
+                waking_thread_id: None,
+                workspace_id: None,
+                message: Some("fail".into()),
+                card: None,
+                requester_is_owner: true,
+                requester_name: None,
+                via_external_owner_tool: false,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(!f_rep.ok);
+        assert_eq!(f_rep.status, "quarantined");
+        mode_slack_fail.store(false, std::sync::atomic::Ordering::Relaxed);
+
+        // H-N4: GitHub comment URL `/repos/Org/Repo/issues/42/comments`
+        let grep = orch
+            .bot_reply(&BotReplyRequest {
+                bot_slug: "wire".into(),
+                source: "github".into(),
+                external_id: "Org/Repo#42".into(),
+                waking_source: Some("github".into()),
+                waking_thread_id: Some("org/repo#42".into()),
+                workspace_id: None,
+                message: Some("LGTM".into()),
+                card: None,
+                requester_is_owner: true,
+                requester_name: None,
+                via_external_owner_tool: false,
+                dry_run: false,
+            })
+            .unwrap();
+        assert_eq!(grep.status, "delivered");
+        {
+            let log = recorded.lock().unwrap();
+            assert_eq!(log.last().unwrap().0, "/repos/Org/Repo/issues/42/comments");
+        }
+
+        // H-N3 + M-N2: 250 pre-existing delivered rows + slow mock + concurrent drains => exact post count 1
+        recorded.lock().unwrap().clear();
+        let db = orch.home.open_db().unwrap();
+        let old_ts = "2026-01-01T00:00:00.000Z";
+        for i in 0..250 {
+            db.enqueue_connector_reply_outbox(&ConnectorReplyOutboxItem {
+                id: format!("ob_old_{i}"),
+                source: "slack".into(),
+                external_id: "C0123ABC".into(),
+                bot_slug: "wire".into(),
+                payload_json: "{}".into(),
+                status: OutboxStatus::Delivered,
+                attempts: 1,
+                max_attempts: 3,
+                last_http_status: Some(200),
+                last_error: None,
+                next_retry_at: old_ts.into(),
+                created_at: old_ts.into(),
+                updated_at: old_ts.into(),
+            })
+            .unwrap();
+        }
+        db.enqueue_connector_reply_outbox(&ConnectorReplyOutboxItem {
+            id: "ob_once".into(),
+            source: "slack".into(),
+            external_id: "C0123ABC".into(),
+            bot_slug: "wire".into(),
+            payload_json: json!({"text": "once", "delivery_external_id": "C0123ABC"}).to_string(),
+            status: OutboxStatus::Pending,
+            attempts: 0,
+            max_attempts: 3,
+            last_http_status: None,
+            last_error: None,
+            next_retry_at: old_ts.into(),
+            created_at: "2026-01-02T00:00:00.000Z".into(),
+            updated_at: "2026-01-02T00:00:00.000Z".into(),
+        })
+        .unwrap();
+        drop(db);
+        slow_ms.store(150, std::sync::atomic::Ordering::Relaxed);
+        let h1_home = orch.home.clone();
+        let h2_home = orch.home.clone();
+        let t1 = thread::spawn(move || {
+            BotOrchestrator::new(h1_home)
+                .drain_connector_outbox(10, false)
+                .unwrap()
+        });
+        let t2 = thread::spawn(move || {
+            BotOrchestrator::new(h2_home)
+                .drain_connector_outbox(10, false)
+                .unwrap()
+        });
+        let _ = t1.join().unwrap();
+        let _ = t2.join().unwrap();
+        slow_ms.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(recorded.lock().unwrap().len(), 1);
+        let once_row = orch
+            .home
+            .open_db()
+            .unwrap()
+            .get_connector_reply_outbox_by_id("ob_once")
+            .unwrap()
+            .unwrap();
+        assert_eq!(once_row.status, OutboxStatus::Delivered);
+        assert_eq!(once_row.attempts, 1);
+
+        // M-N3: 25 missing-credential rows at front do not block 1 valid row behind under limit=20
+        recorded.lock().unwrap().clear();
+        let db = orch.home.open_db().unwrap();
+        for i in 0..25 {
+            db.enqueue_connector_reply_outbox(&ConnectorReplyOutboxItem {
+                id: format!("ob_nocred_{i}"),
+                source: "discord".into(),
+                external_id: "999".into(),
+                bot_slug: "wire".into(),
+                payload_json: json!({"text": "no cred"}).to_string(),
+                status: OutboxStatus::Pending,
+                attempts: 0,
+                max_attempts: 3,
+                last_http_status: None,
+                last_error: None,
+                next_retry_at: old_ts.into(),
+                created_at: format!("2026-01-03T00:00:{i:02}.000Z"),
+                updated_at: old_ts.into(),
+            })
+            .unwrap();
+        }
+        db.enqueue_connector_reply_outbox(&ConnectorReplyOutboxItem {
+            id: "ob_valid_back".into(),
+            source: "slack".into(),
+            external_id: "C0123ABC".into(),
+            bot_slug: "wire".into(),
+            payload_json: json!({"text": "behind", "delivery_external_id": "C0123ABC"}).to_string(),
+            status: OutboxStatus::Pending,
+            attempts: 0,
+            max_attempts: 3,
+            last_http_status: None,
+            last_error: None,
+            next_retry_at: old_ts.into(),
+            created_at: "2026-01-04T00:00:00.000Z".into(),
+            updated_at: old_ts.into(),
+        })
+        .unwrap();
+        drop(db);
+        let _ = orch.drain_connector_outbox(20, false).unwrap();
+        let _ = orch.drain_connector_outbox(20, false).unwrap();
+        assert_eq!(recorded.lock().unwrap().len(), 1);
+
+        // M-N6: Every declared $var in comment, status, and create Linear mutations is actually used in body
+        let lcom = orch
+            .linear_comment_add("wire", "ISS-1", "hi", true, None, Some("wid-1"), true)
+            .unwrap();
+        let mut lstatus_args = BTreeMap::new();
+        lstatus_args.insert("id".into(), "ISS-1".into());
+        lstatus_args.insert("status".into(), "STATE-1".into());
+        let lstat = orch
+            .linear_graphql_op("status", &lstatus_args, true)
+            .unwrap();
+        let mut lcreate_args = BTreeMap::new();
+        lcreate_args.insert("title".into(), "Fix bug".into());
+        lcreate_args.insert("team".into(), "ENG".into());
+        let lcre = orch
+            .linear_graphql_op("create", &lcreate_args, true)
+            .unwrap();
+        for q in [
+            lcom["graphql"]["query"].as_str().unwrap(),
+            lstat["query"].as_str().unwrap(),
+            lcre["query"].as_str().unwrap(),
+        ] {
+            for tok in q.split(|c: char| !c.is_alphanumeric() && c != '$' && c != '_') {
+                if tok.starts_with('$') {
+                    assert!(
+                        q.matches(tok).count() >= 2,
+                        "Linear GraphQL variable {tok} unused in query: {q}"
+                    );
+                }
+            }
+        }
+
+        // M-N12: Muted Telegram thread is refused AND unmuted send without token leaves muted & turns untouched
+        let db = orch.home.open_db().unwrap();
+        db.upsert_external_conversation_link(&ExternalConversationLink {
+            source: "telegram".into(),
+            external_id: "tg-keep".into(),
+            session_id: None,
+            bot_slug: "wire".into(),
+            account: None,
+            muted: true,
+            leave_line: Some("bye".into()),
+            mirror: false,
+            mentions_known: true,
+            consecutive_bot_turns: 2,
+            seen_at: old_ts.into(),
+            updated_at: old_ts.into(),
+        })
+        .unwrap();
+        db.upsert_external_conversation_link(&ExternalConversationLink {
+            source: "telegram".into(),
+            external_id: "tg-unmuted".into(),
+            session_id: None,
+            bot_slug: "wire".into(),
+            account: None,
+            muted: false,
+            leave_line: None,
+            mirror: false,
+            mentions_known: true,
+            consecutive_bot_turns: 2,
+            seen_at: old_ts.into(),
+            updated_at: old_ts.into(),
+        })
+        .unwrap();
+        drop(db);
+        assert!(orch
+            .telegram_send_message(
+                "wire",
+                "tg-keep",
+                "msg",
+                true,
+                Some("NONEXISTENT_TG_TOK_P3"),
+                false
+            )
+            .is_err());
+        assert!(orch
+            .telegram_send_message(
+                "wire",
+                "tg-unmuted",
+                "msg",
+                true,
+                Some("NONEXISTENT_TG_TOK_P3"),
+                false
+            )
+            .is_err());
+        let db = orch.home.open_db().unwrap();
+        let after_tg = db
+            .get_external_conversation_link("telegram", "tg-keep")
+            .unwrap()
+            .unwrap();
+        assert!(after_tg.muted);
+        assert_eq!(after_tg.consecutive_bot_turns, 2);
+        let after_unmuted = db
+            .get_external_conversation_link("telegram", "tg-unmuted")
+            .unwrap()
+            .unwrap();
+        assert!(!after_unmuted.muted);
+        assert_eq!(after_unmuted.consecutive_bot_turns, 2);
+        drop(db);
+
+        // M-N8: Who can ask fails closed on unmatched workspace
+        assert!(!orch
+            .enforce_who_can_ask(
+                "wire",
+                ConnectorKind::Slack,
+                Some("T_OTHER"),
+                "alice",
+                &[],
+                "hi"
+            )
+            .unwrap()
+            .is_allowed());
+
+        // L-N8: CRLF injection in Gmail draft headers rejected
+        orch.connector_add(&ConnectorAddRequest {
+            bot_slug: "wire".into(),
+            kind: ConnectorKind::Google,
+            workspace_id: "default".into(),
+            display_name: None,
+            token_env: None,
+            auth_mode: None,
+            members: vec![],
+            allowed_role_ids: vec![],
+            google_enabled: true,
+            mentions_known: false,
+            config_json: None,
+        })
+        .unwrap();
+        assert!(orch
+            .google_gmail_draft(
+                "wire",
+                "a@b.test\r\nBcc: evil@x.test",
+                "ok",
+                "body",
+                true,
+                None,
+                true
+            )
+            .is_err());
+        assert!(orch
+            .google_gmail_draft(
+                "wire",
+                "a@b.test",
+                "ok\nInjected: 1",
+                "body",
+                true,
+                None,
+                true
+            )
+            .is_err());
+
+        server_done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -37,10 +37,20 @@ impl DaemonScheduler {
         let stop_ext = Arc::clone(&external_shutdown);
         let effective_interval = tick_interval.max(Duration::from_millis(100));
 
+        let outbox_in_flight = Arc::new(AtomicBool::new(false));
+        let look_around_in_flight = Arc::new(AtomicBool::new(false));
+
+        struct InFlightReset(Arc<AtomicBool>);
+        impl Drop for InFlightReset {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+
         let handle = thread::Builder::new()
             .name("jeo-daemon-scheduler".to_string())
             .spawn(move || {
-                let orch = BotOrchestrator::new(home);
+                let orch = BotOrchestrator::new(home.clone());
                 let ask_opts = AskOptions {
                     dry_run,
                     ..Default::default()
@@ -56,12 +66,38 @@ impl DaemonScheduler {
                         let _ = orch.schedule_tick(&ask_opts, None);
                         let _ = orch.sweep_waiting_checkbacks(None);
                         let _ = orch.sweep_worker_liveness();
-                        // Wave 4 Pass 2: real webhook sync/drain (H1), outbox drain (H8),
-                        // scheduled Look-Around & nightly Memory Tidy-Up (H11).
+                        // Wave 4 Pass 2/3: real webhook sync/drain (H1), nightly Memory Tidy-Up (H11),
+                        // and non-blocking offloaded outbox drain + look-around execution (L-N10).
                         let _ = orch.webhook_sync_and_drain_calls(executor.as_deref(), dry_run);
-                        let _ = orch.drain_connector_outbox(20, dry_run);
-                        let _ = orch.look_around_tick_now(dry_run);
                         let _ = orch.memory_tidy_up_tick_now(dry_run);
+                        if outbox_in_flight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            let guard = InFlightReset(Arc::clone(&outbox_in_flight));
+                            let home_bg = home.clone();
+                            let _ = thread::Builder::new()
+                                .name("jeo-outbox-drain".to_string())
+                                .spawn(move || {
+                                    let _guard = guard;
+                                    let bg_orch = BotOrchestrator::new(home_bg);
+                                    let _ = bg_orch.drain_connector_outbox(20, dry_run);
+                                });
+                        }
+                        if look_around_in_flight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            let guard = InFlightReset(Arc::clone(&look_around_in_flight));
+                            let home_bg = home.clone();
+                            let _ = thread::Builder::new()
+                                .name("jeo-look-around-tick".to_string())
+                                .spawn(move || {
+                                    let _guard = guard;
+                                    let bg_orch = BotOrchestrator::new(home_bg);
+                                    let _ = bg_orch.look_around_tick_now(dry_run);
+                                });
+                        }
                         next_tick = Instant::now() + effective_interval;
                     }
                     thread::sleep(Duration::from_millis(50));

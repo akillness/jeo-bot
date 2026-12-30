@@ -267,7 +267,39 @@ impl BotOrchestrator {
         self.memory_tidy_up_tick(chrono::Local::now(), dry_run)
     }
 
-    /// Daemon scheduler tick for tool-free Nightly Memory Tidy-Up (`03:00..08:00`, `night|week`) (H11).
+    /// L-N11: Reads persisted tidy-up cadence (`night` | `week` | `off`) for a bot.
+    pub fn memory_tidy_up_config_show(&self, bot_slug: &str) -> Result<String, BotsError> {
+        let _ = self.show_bot(bot_slug)?;
+        let db = self.home.open_db()?;
+        let raw = db
+            .get_state_meta(&format!("tidy_up_cadence:{bot_slug}"))?
+            .unwrap_or_else(|| "night".into());
+        Ok(raw)
+    }
+
+    /// L-N11: Sets tidy-up cadence (`daily`/`night`, `weekly`/`week`, or `off`) for a bot.
+    pub fn memory_tidy_up_config_set(
+        &self,
+        bot_slug: &str,
+        cadence: &str,
+    ) -> Result<String, BotsError> {
+        let _ = self.show_bot(bot_slug)?;
+        let normalized = match cadence.trim().to_ascii_lowercase().as_str() {
+            "daily" | "night" | "nightly" => "night",
+            "weekly" | "week" => "week",
+            "off" | "disabled" => "off",
+            other => {
+                return Err(BotsError::InvalidArg(format!(
+                    "invalid tidy-up cadence '{other}' (expected: daily|night, weekly|week, off)"
+                )));
+            }
+        };
+        let db = self.home.open_db()?;
+        db.set_state_meta(&format!("tidy_up_cadence:{bot_slug}"), normalized)?;
+        Ok(normalized.to_string())
+    }
+
+    /// Daemon scheduler tick for tool-free Nightly Memory Tidy-Up (`03:00..08:00`, `night|week|off`) (H11, L-N11).
     pub fn memory_tidy_up_tick(
         &self,
         now_local: chrono::DateTime<chrono::Local>,
@@ -286,6 +318,9 @@ impl BotOrchestrator {
             let cadence_raw = db
                 .get_state_meta(&format!("tidy_up_cadence:{}", bot.slug))?
                 .unwrap_or_else(|| "night".into());
+            if cadence_raw.eq_ignore_ascii_case("off") {
+                continue;
+            }
             let cadence = cadence_raw
                 .parse::<TidyUpCadence>()
                 .unwrap_or(TidyUpCadence::Night);

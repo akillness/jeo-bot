@@ -2968,7 +2968,18 @@
       }
       userHead.appendChild(el("span", "task-time", formatTimestamp(task.created_at, true)));
       userBubble.appendChild(userHead);
-      userBubble.appendChild(el("div", "msg-body", safeStr(task.prompt || task.title)));
+      const stripVisualDirectives = function (raw) {
+        return safeStr(raw)
+          .split("\n")
+          .filter(function (line) {
+            const tr = line.trim();
+            return !(tr.indexOf("::jeo-visual{") === 0 && tr.charAt(tr.length - 1) === "}");
+          })
+          .join("\n")
+          .trim();
+      };
+      const userPromptClean = stripVisualDirectives(task.prompt || task.title);
+      userBubble.appendChild(el("div", "msg-body", userPromptClean || safeStr(task.title)));
       userRow.appendChild(userBubble);
       turn.appendChild(userRow);
 
@@ -2985,14 +2996,7 @@
 
       if (task.result_text) {
         const rawText = safeStr(task.result_text);
-        const strippedText = rawText
-          .split("\n")
-          .filter(function (line) {
-            const tr = line.trim();
-            return !(tr.indexOf("::jeo-visual{") === 0 && tr.charAt(tr.length - 1) === "}");
-          })
-          .join("\n")
-          .trim();
+        const strippedText = stripVisualDirectives(rawText);
         if (strippedText) {
           botBubble.appendChild(el("div", "msg-body", strippedText));
         }

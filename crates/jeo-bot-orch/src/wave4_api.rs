@@ -352,7 +352,27 @@ pub(crate) fn handle_wave4_request(
                 }
             };
             match orch.connector_handle_inbound(&req) {
-                Ok(out) => (200, "OK", serde_json::to_value(out).unwrap_or(json!({}))),
+                Ok(out) => {
+                    // M-N11: Finalize turn journal immediately when no spawned run owns it,
+                    // preventing immortal `running=1` journals on `/api/ui/connectors/ingest`.
+                    if let Some(ref tid) = out.turn_id {
+                        let _ = orch.finish_connector_turn_journal(tid);
+                    }
+                    let mut obj = serde_json::to_value(&out).unwrap_or(json!({}));
+                    let status = if out.allowed {
+                        "ingested"
+                    } else if out.ignored_reason.as_deref()
+                        == Some("who_can_ask_declined_readonly_context")
+                    {
+                        "declined"
+                    } else {
+                        "ignored"
+                    };
+                    if let Some(m) = obj.as_object_mut() {
+                        m.insert("status".to_string(), json!(status));
+                    }
+                    (200, "OK", obj)
+                }
                 Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
             }
         }
@@ -619,6 +639,39 @@ pub(crate) fn handle_wave4_request(
             };
             match orch.memory_history(bot, 100) {
                 Ok(hist) => (200, "OK", json!({ "history": hist })),
+                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            }
+        }
+        ("GET", "/memory/tidy-up-config") => {
+            let Some(bot) = query
+                .get("bot")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return (400, "Bad Request", json!({ "error": "missing_bot" }));
+            };
+            match orch.memory_tidy_up_config_show(bot) {
+                Ok(cadence) => (200, "OK", json!({ "bot_slug": bot, "cadence": cadence })),
+                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+            }
+        }
+        ("POST", "/memory/tidy-up-config") => {
+            let v = match parse_json(body) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            let Some(bot) = s_opt(&v, "bot_slug").or_else(|| s_opt(&v, "bot")) else {
+                return (400, "Bad Request", json!({ "error": "missing_bot_slug" }));
+            };
+            let Some(cadence) = s_opt(&v, "cadence") else {
+                return (400, "Bad Request", json!({ "error": "missing_cadence" }));
+            };
+            match orch.memory_tidy_up_config_set(bot, cadence) {
+                Ok(saved) => (
+                    200,
+                    "OK",
+                    json!({ "ok": true, "bot_slug": bot, "cadence": saved }),
+                ),
                 Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
             }
         }

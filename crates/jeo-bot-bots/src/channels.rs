@@ -1321,8 +1321,85 @@ impl BotOrchestrator {
                 || content.trim().is_empty()
                 || (!cfg.allowed_users.is_empty()
                     && !cfg.allowed_users.iter().any(|u| u == author_id))
-                || (cfg.require_mention && !text_has_mention(content, &cfg.bot_slug, has_mentions))
             {
+                if opts.dry_run {
+                    dry_run_seen.insert(id.to_string());
+                } else {
+                    db.record_event_and_advance_cursor(
+                        &cfg.name,
+                        id,
+                        &monotonic_cursor,
+                        CHANNEL_EVENTS_MAX_PER_CHANNEL,
+                    )?;
+                }
+                *cursor = Some(monotonic_cursor);
+                report.messages_skipped += 1;
+                continue;
+            }
+
+            // M-N12: When connector bindings exist for Discord, enforce fail-closed Who can ask + mute/unmute.
+            let is_mention = text_has_mention(content, &cfg.bot_slug, has_mentions);
+            let ext_thread = format!("{channel_id}:{id}");
+            let has_dc_binding = db
+                .list_connector_bindings(
+                    Some(&cfg.bot_slug),
+                    Some(jeo_bot_types::ConnectorKind::Discord),
+                )
+                .map(|b| !b.is_empty())
+                .unwrap_or(false);
+            if has_dc_binding {
+                let guild_id = msg.get("guild_id").and_then(Value::as_str);
+                let allowed = match self.enforce_who_can_ask(
+                    &cfg.bot_slug,
+                    jeo_bot_types::ConnectorKind::Discord,
+                    guild_id,
+                    author_id,
+                    &[],
+                    content,
+                ) {
+                    Ok(d) => d.is_allowed(),
+                    Err(_) => false,
+                };
+                if !allowed {
+                    if opts.dry_run {
+                        dry_run_seen.insert(id.to_string());
+                    } else {
+                        db.record_event_and_advance_cursor(
+                            &cfg.name,
+                            id,
+                            &monotonic_cursor,
+                            CHANNEL_EVENTS_MAX_PER_CHANNEL,
+                        )?;
+                    }
+                    *cursor = Some(monotonic_cursor);
+                    report.messages_skipped += 1;
+                    continue;
+                }
+                let _ = self.unmute_thread_on_mention("discord", &ext_thread, is_mention, false);
+                let norm_ext = jeo_bot_policy::normalize_external_thread_id("discord", &ext_thread);
+                if db
+                    .get_external_conversation_link("discord", &norm_ext)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|l| l.muted)
+                {
+                    if opts.dry_run {
+                        dry_run_seen.insert(id.to_string());
+                    } else {
+                        db.record_event_and_advance_cursor(
+                            &cfg.name,
+                            id,
+                            &monotonic_cursor,
+                            CHANNEL_EVENTS_MAX_PER_CHANNEL,
+                        )?;
+                    }
+                    *cursor = Some(monotonic_cursor);
+                    report.messages_skipped += 1;
+                    continue;
+                }
+            }
+
+            if cfg.require_mention && !is_mention {
                 if opts.dry_run {
                     dry_run_seen.insert(id.to_string());
                 } else {
@@ -1486,7 +1563,6 @@ impl BotOrchestrator {
                 || text.trim().is_empty()
                 || (!cfg.allowed_users.is_empty()
                     && !cfg.allowed_users.iter().any(|u| u == author_id))
-                || (cfg.require_mention && !text_has_mention(text, &cfg.bot_slug, false))
             {
                 if opts.dry_run {
                     dry_run_seen.insert(ts.to_string());
@@ -1508,6 +1584,82 @@ impl BotOrchestrator {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(ts);
+            let is_mention = text_has_mention(text, &cfg.bot_slug, false);
+            let has_sl_binding = db
+                .list_connector_bindings(
+                    Some(&cfg.bot_slug),
+                    Some(jeo_bot_types::ConnectorKind::Slack),
+                )
+                .map(|b| !b.is_empty())
+                .unwrap_or(false);
+            if has_sl_binding {
+                let team_id = msg.get("team").and_then(Value::as_str);
+                let allowed = match self.enforce_who_can_ask(
+                    &cfg.bot_slug,
+                    jeo_bot_types::ConnectorKind::Slack,
+                    team_id,
+                    author_id,
+                    &[],
+                    text,
+                ) {
+                    Ok(d) => d.is_allowed(),
+                    Err(_) => false,
+                };
+                if !allowed {
+                    if opts.dry_run {
+                        dry_run_seen.insert(ts.to_string());
+                    } else {
+                        db.record_event_and_advance_cursor(
+                            &cfg.name,
+                            ts,
+                            &monotonic_cursor,
+                            CHANNEL_EVENTS_MAX_PER_CHANNEL,
+                        )?;
+                    }
+                    *cursor = Some(monotonic_cursor);
+                    report.messages_skipped += 1;
+                    continue;
+                }
+                let ext_thread = format!("{channel_id}:{reply_thread_ts}");
+                let _ = self.unmute_thread_on_mention("slack", &ext_thread, is_mention, false);
+                let norm_ext = jeo_bot_policy::normalize_external_thread_id("slack", &ext_thread);
+                if db
+                    .get_external_conversation_link("slack", &norm_ext)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|l| l.muted)
+                {
+                    if opts.dry_run {
+                        dry_run_seen.insert(ts.to_string());
+                    } else {
+                        db.record_event_and_advance_cursor(
+                            &cfg.name,
+                            ts,
+                            &monotonic_cursor,
+                            CHANNEL_EVENTS_MAX_PER_CHANNEL,
+                        )?;
+                    }
+                    *cursor = Some(monotonic_cursor);
+                    report.messages_skipped += 1;
+                    continue;
+                }
+            }
+
+            if cfg.require_mention && !is_mention {
+                if opts.dry_run {
+                    dry_run_seen.insert(ts.to_string());
+                } else {
+                    db.record_event_and_advance_cursor(
+                        &cfg.name,
+                        ts,
+                        &monotonic_cursor,
+                        CHANNEL_EVENTS_MAX_PER_CHANNEL,
+                    )?;
+                }
+                *cursor = Some(monotonic_cursor);
+                report.messages_skipped += 1;
+                continue;
+            }
             let reply = dispatch_channel_prompt(
                 self,
                 cfg,

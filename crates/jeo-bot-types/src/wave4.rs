@@ -175,6 +175,7 @@ pub struct ExternalConversationLink {
 #[serde(rename_all = "snake_case")]
 pub enum OutboxStatus {
     Pending,
+    Sending,
     Delivered,
     Quarantined,
     Failed,
@@ -184,6 +185,7 @@ impl OutboxStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
+            Self::Sending => "sending",
             Self::Delivered => "delivered",
             Self::Quarantined => "quarantined",
             Self::Failed => "failed",
@@ -196,7 +198,8 @@ impl FromStr for OutboxStatus {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "pending" => Ok(Self::Pending),
+            "pending" | "queued" => Ok(Self::Pending),
+            "sending" => Ok(Self::Sending),
             "delivered" => Ok(Self::Delivered),
             "quarantined" => Ok(Self::Quarantined),
             "failed" => Ok(Self::Failed),

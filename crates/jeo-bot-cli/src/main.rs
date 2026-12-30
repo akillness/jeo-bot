@@ -3501,8 +3501,13 @@ fn run_repl(
                 }
                 "/visual" => {
                     if let Some(ref slug) = active_bot {
-                        for f in orch.list_inline_visuals(slug).unwrap_or_default() {
-                            println!("  {f}");
+                        let visuals = orch.list_inline_visuals(slug).unwrap_or_default();
+                        if visuals.is_empty() {
+                            println!("  No inline visuals.");
+                        } else {
+                            for f in visuals {
+                                println!("  {f}");
+                            }
                         }
                     } else {
                         println!("  usage: select a bot first with /bot <slug>");
@@ -3712,14 +3717,19 @@ fn run_repl(
                     }
                 }
                 "/tasks" => {
-                    for t in orch.list_tasks(None, None, 20).unwrap_or_default() {
-                        println!(
-                            "  #{} [{}] @{} {}",
-                            t.id,
-                            t.state.short_pill(),
-                            tui::render::sanitize_terminal_text(&t.bot_slug),
-                            tui::render::sanitize_terminal_text(&t.title)
-                        );
+                    let tasks = orch.list_tasks(None, None, 20).unwrap_or_default();
+                    if tasks.is_empty() {
+                        println!("  No tasks.");
+                    } else {
+                        for t in tasks {
+                            println!(
+                                "  #{} [{}] @{} {}",
+                                t.id,
+                                t.state.short_pill(),
+                                tui::render::sanitize_terminal_text(&t.bot_slug),
+                                tui::render::sanitize_terminal_text(&t.title)
+                            );
+                        }
                     }
                 }
                 "/status" => {
@@ -3823,8 +3833,13 @@ fn run_repl(
                     }
                 }
                 "/memory" => {
-                    for m in orch.memory_list(None, 10).unwrap_or_default() {
-                        println!("  {} [{}] {}", m.id, m.bot_slug, m.content);
+                    let mems = orch.memory_list(None, 10).unwrap_or_default();
+                    if mems.is_empty() {
+                        println!("  No memories.");
+                    } else {
+                        for m in mems {
+                            println!("  {} [{}] {}", m.id, m.bot_slug, m.content);
+                        }
                     }
                 }
                 "/policy" => {

@@ -2033,8 +2033,17 @@ impl BotOrchestrator {
                     ));
                 }
                 let db_chat = self.home.open_db()?;
-                if db_chat.get_bot_home_chat(cs)?.is_none() {
+                let Some(hc) = db_chat.get_bot_home_chat(cs)? else {
                     return Err(BotsError::InvalidArg(format!("home chat '{cs}' not found")));
+                };
+                // L-N17: Refuse cross-bot chat IDs when targeting a specific `bot:<slug>`.
+                if let Some(target_bot) = req.to_addr.strip_prefix("bot:").map(str::trim) {
+                    if !target_bot.is_empty() && !hc.bot_slug.eq_ignore_ascii_case(target_bot) {
+                        return Err(BotsError::InvalidArg(format!(
+                            "cross-bot chat refused: chat '{cs}' belongs to bot '{}' not '{target_bot}'",
+                            hc.bot_slug
+                        )));
+                    }
                 }
                 resolved_chat_id = Some(cs.to_string());
             }
