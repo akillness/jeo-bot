@@ -755,6 +755,21 @@ test("names for screen readers and tooltips follow the language of the page", ()
   assert.ok(Object.values(nodes).every((n) => !HANGUL.test(n.getAttribute("aria-label") ?? "")));
 });
 
+test("the steps of a run count its parts and do not call that a check", () => {
+  const run = {
+    state: "done", request: "x", gate: null,
+    items: [1, 2, 3].map((id) => ({ id, state: "done", worker_slug: "nubi", route: null }))
+  };
+  for (const [lang, name] of [["en", "Parts"], ["ko", "부분"]]) {
+    const { page, texts } = pageParts(["tf", "safeStr", "runSteps", "unique", "asPercent"], {
+      isRunOpen: () => false, runWaits: () => false, botName: (slug) => slug
+    }, lang);
+    const steps = page.runSteps(run).map((step) => [texts[step[0]], step[1]]);
+    assert.equal(steps.filter((step) => /3.*3/.test(step[1])).join(), `${name},${texts.teamStepOf.replace("{done}", 3).replace("{all}", 3)}`);
+    assert.ok(!steps.some((step) => /^(Check|확인|검사)$/.test(step[0])));
+  }
+});
+
 test("the editor of a bot shows a starter text in the language of the page", async () => {
   const bot = { name: "Nubi", description: "Researches things. 자료를 찾습니다." };
   for (const [lang, half] of [["en", "Researches things."], ["ko", "자료를 찾습니다."]]) {

@@ -8145,7 +8145,7 @@
       teamStepRule: "Rule",
       teamStepGroup: "Group",
       teamStepBot: "Bot",
-      teamStepCheck: "Check",
+      teamStepParts: "Parts",
       teamStepAnswer: "Answer",
       teamStepNotAsked: "not asked",
       teamStepNoAnswer: "no answer",
@@ -8529,7 +8529,7 @@
       teamStepRule: "규칙",
       teamStepGroup: "그룹",
       teamStepBot: "봇",
-      teamStepCheck: "확인",
+      teamStepParts: "부분",
       teamStepAnswer: "답변",
       teamStepNotAsked: "묻지 않음",
       teamStepNoAnswer: "응답 없음",
@@ -10593,7 +10593,7 @@
     steps.push(["teamStepGroup", groups.join(", ") || (planning ? "" : t("teamStepWhole")), groups.length > 0 ? "done" : "off"]);
     const names = bots.length > 2 ? tf("teamStepMany", { n: bots.length }) : bots.map(botName).join(", ");
     steps.push(["teamStepBot", names || (over ? t("teamStepNone") : t("teamStepPlanning")), names ? "done" : (over ? "off" : "now")]);
-    steps.push(["teamStepCheck", count > 0 ? tf("teamStepOf", { done: done, all: count }) : "", count === 0 ? "off" : (done === count ? "done" : (over ? "bad" : (waits ? "you" : "now")))]);
+    steps.push(["teamStepParts", count > 0 ? tf("teamStepOf", { done: done, all: count }) : "", count === 0 ? "off" : (done === count ? "done" : (over ? "bad" : (waits ? "you" : "now")))]);
     const answerTone = { done: "done", synthesizing: "now", failed: "bad", cancelled: "off" }[run.state] || "off";
     const answer = run.state === "done" ? (run.partial ? "partial" : "done") : run.state;
     steps.push(["teamStepAnswer", over || run.state === "synthesizing" ? t("teamRun_" + answer) : "", answerTone]);

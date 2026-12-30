@@ -138,7 +138,7 @@ Each member has a card with its picture and its state, for example Ready, Busy, 
 
 A run is one request that the team works on. The same card also appears in the chat with the host.
 
-- The card shows the steps Request, JEV, Rule, Group, Bot, Check and Answer. "not asked" under JEV means that JEV had nothing to do with it.
+- The card shows the steps Request, JEV, Rule, Group, Bot, Parts and Answer. Parts counts the parts that are finished; it does not say that a result was checked. "not asked" under JEV means that JEV had nothing to do with it.
 - **Waiting for you** with **Start this plan**: look at the plan, then start it or choose **Cancel run**.
 - **Needs your OK**: a part wants to change files. Choose **See the question** to read what the bot will be told, then confirm or refuse it.
 - **Needs your answer**: it is unclear whether a part worked and files may have changed, or no bot may change files right now. Look at the files, then choose **It worked**, **Try again** or **Leave it**.
