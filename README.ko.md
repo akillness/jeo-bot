@@ -255,7 +255,8 @@ jbs chat --bot secretary --provider router
 # 작업 대기열. 터미널과 브라우저가 함께 쓰며 한 번에 4개까지 실행합니다.
 jbs tasks submit secretary "릴리스 노트를 요약해 주세요" --thinking high --require-confirm
 jbs tasks list
-jbs tasks confirm <task-id> 1   # 1부터 시작: [1] = 요청대로 진행 (웹 UI 버튼 및 TUI /confirm과 동일)
+# 1부터 시작: [1] = 요청대로 진행 (웹 UI 버튼 및 TUI /confirm과 동일). 승인한 작업은 `jbs`나 `jbs ui`가 열려 있는 동안 실행됩니다.
+jbs tasks confirm <task-id> 1
 jbs tasks cancel <task-id>
 ```
 

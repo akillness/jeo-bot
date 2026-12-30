@@ -27,7 +27,7 @@ use jeo_bot_store::BotHome;
 use jeo_bot_types::{
     parse_execution_mode, AccessMode, AgentRole, BotConfig, ChannelEnvStatus, ChannelKind,
     CostTier, DeliveryMode, ExecutionMode, OrchBackendKind, RouterProfile, RoutingStrategy,
-    ScheduleKind, TaskActivityEvent, TaskState, ThinkingLevel,
+    ScheduleKind, TaskActivityEvent, TaskRecord, TaskState, ThinkingLevel,
 };
 use serde_json::json;
 use std::any::Any;
@@ -2621,6 +2621,18 @@ fn run_tui_session(
     res
 }
 
+/// What an answer to a waiting task has brought about.
+fn answered_text(task: &TaskRecord, choice: usize) -> String {
+    let label = task.confirm_choice_label.as_deref().unwrap_or_default();
+    let label = tui::render::written_text(label);
+    let next = match task.state {
+        TaskState::Queued => " It runs while `jbs` or `jbs ui` is open.",
+        TaskState::Cancelled => " Nothing runs.",
+        _ => "",
+    };
+    format!("Task #{}: answer {choice} ({label}).{next}", task.id)
+}
+
 fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let rest = if args.is_empty() { args } else { &args[1..] };
@@ -2851,11 +2863,7 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&task).unwrap());
             } else {
-                println!(
-                    "Confirmed task #{} choice {choice_1} -> {}",
-                    task.id,
-                    task.state.short_pill()
-                );
+                println!("{}", answered_text(&task, choice_1));
             }
             Ok(())
         }
@@ -3253,11 +3261,15 @@ fn run_repl_io<R: BufRead, W: Write>(
                                 (Ok(tid), Some(idx)) => {
                                     match orch.confirm_task_headless(tid, idx) {
                                         Ok(t) => {
-                                            println!(
-                                                "  confirmed #{tid} -> {}",
-                                                t.state.short_pill()
-                                            );
-                                            if let Some(run) = &t.execution_options.delegation {
+                                            let run = t.execution_options.delegation.as_ref();
+                                            // The chat itself carries on with a team run.
+                                            match run {
+                                                Some(_) => println!("  confirmed #{tid}"),
+                                                None => {
+                                                    println!("  {}", answered_text(&t, idx + 1))
+                                                }
+                                            }
+                                            if let Some(run) = run {
                                                 team.follow(
                                                     orch,
                                                     &mut history,

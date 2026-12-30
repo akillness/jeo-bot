@@ -255,7 +255,8 @@ jbs chat --bot secretary --provider router
 # Task queue, shared by the terminal and the browser; up to 4 tasks run at once
 jbs tasks submit secretary "Summarize release notes" --thinking high --require-confirm
 jbs tasks list
-jbs tasks confirm <task-id> 1   # 1-based: [1] = Proceed, matching Web UI buttons and TUI /confirm
+# 1-based: [1] = Proceed, matching Web UI buttons and TUI /confirm. The task then runs while `jbs` or `jbs ui` is open.
+jbs tasks confirm <task-id> 1
 jbs tasks cancel <task-id>
 ```
 

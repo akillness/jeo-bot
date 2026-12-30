@@ -98,7 +98,9 @@ fn a_task_that_was_answered_shows_the_answer_and_no_longer_a_choice() {
     let jbs = Jbs::new("card-answered");
     jbs.ok(&["init"]);
     let id = stored(&jbs, "secretary", None).to_string();
-    jbs.ok(&["tasks", "confirm", &id, "2"]);
+    let said = jbs.ok(&["tasks", "confirm", &id, "2"]);
+    let runs = "It runs while `jbs` or `jbs ui` is open.";
+    assert_eq!(said, format!("Task #{id}: answer 2 (Cancel). {runs}\n"));
     let shown = jbs.ok(&["tasks", "show", &id]);
     assert!(shown.contains("  Answered: 2. Cancel\n"), "{shown}");
     assert!(shown.contains("with answer 2: Cancel\n"), "{shown}");
@@ -114,6 +116,19 @@ fn a_task_that_was_answered_shows_the_answer_and_no_longer_a_choice() {
     let rest = "no answer to:\n  |   Your answers:\n  |     1. Cancel\n";
     assert_eq!(shown.matches(rest).count(), 2, "{shown}");
     assert!(!shown.contains("\n  Your answers:"), "{shown}");
+}
+
+#[test]
+fn a_task_that_was_answered_with_no_does_not_promise_to_run() {
+    let jbs = Jbs::new("card-no");
+    jbs.ok(&["init"]);
+    jbs.ok(&["create", "secretary"]);
+    let submit = "tasks submit secretary Plan --require-confirm --json";
+    let submit: Vec<&str> = submit.split(' ').collect();
+    let id = jbs.json(&submit)["id"].to_string();
+    let said = jbs.ok(&["tasks", "confirm", &id, "3"]);
+    let no = format!("Task #{id}: answer 3 (Cancel task). Nothing runs.\n");
+    assert_eq!(said, no);
 }
 
 /// Messages of a channel are in its room too.
