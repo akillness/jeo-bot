@@ -1039,6 +1039,27 @@ impl TuiApp {
         )
     }
 
+    pub fn answered_notice(&self, task: &TaskRecord) -> String {
+        let word = self.lang.pick("Task", "작업");
+        format!("{word} #{} -> {}", task.id, task.state.short_pill())
+    }
+
+    pub fn cancelled_notice(&self, task: &TaskRecord) -> String {
+        let (id, pill) = (task.id, task.state.short_pill());
+        self.lang.pick(
+            format!("Cancelled #{id} ({pill})"),
+            format!("작업 #{id} 취소됨 ({pill})"),
+        )
+    }
+
+    fn already_over(&self, task: &TaskRecord) -> String {
+        let (id, state) = (task.id, task.state);
+        self.lang.pick(
+            format!("Task #{id} is already {state}"),
+            format!("이미 끝난 작업입니다: #{id} ({state})"),
+        )
+    }
+
     pub fn apply_event(&mut self, ev: TaskActivityEvent) {
         // Background task updates must never alter `self.input` or `self.cursor_chars`.
         match ev {
@@ -1723,7 +1744,7 @@ impl TuiApp {
                     if !task.state.is_terminal() {
                         return vec![TuiAction::CancelTask { task_id: task.id }];
                     }
-                    self.set_notice(format!("Task #{} is already {}", task.id, task.state));
+                    self.set_notice(self.already_over(task));
                 }
             }
             KeyCode::Enter => {
@@ -2417,17 +2438,24 @@ impl TuiApp {
                     return Vec::new();
                 };
                 let Some(task) = self.tasks.iter().find(|t| t.id == task_id) else {
-                    self.set_notice(format!("Unknown task #{task_id}; confirmation rejected"));
+                    self.set_notice(self.lang.pick(
+                        format!("Unknown task #{task_id}; confirmation rejected"),
+                        format!("없는 작업입니다: #{task_id}"),
+                    ));
                     return Vec::new();
                 };
                 if task.state != TaskState::NeedsConfirm {
-                    self.set_notice(format!("Task #{task_id} is not awaiting confirmation"));
+                    self.set_notice(self.lang.pick(
+                        format!("Task #{task_id} is not awaiting confirmation"),
+                        format!("확인을 기다리는 작업이 아닙니다: #{task_id}"),
+                    ));
                     return Vec::new();
                 }
                 let opt_len = task.confirm_options.len();
                 if choice_1based == 0 || choice_1based > opt_len {
-                    self.set_notice(format!(
-                        "Invalid option {choice_1based} for task #{task_id} (expected 1..={opt_len})"
+                    self.set_notice(self.lang.pick(
+                        format!("Invalid option {choice_1based} for task #{task_id} (expected 1..={opt_len})"),
+                        format!("작업 #{task_id}의 선택지는 1번부터 {opt_len}번까지입니다"),
                     ));
                     return Vec::new();
                 }
@@ -2450,11 +2478,14 @@ impl TuiApp {
                     return Vec::new();
                 };
                 let Some(task) = self.tasks.iter().find(|t| t.id == task_id) else {
-                    self.set_notice(format!("Unknown task #{task_id}"));
+                    self.set_notice(self.lang.pick(
+                        format!("Unknown task #{task_id}"),
+                        format!("없는 작업입니다: #{task_id}"),
+                    ));
                     return Vec::new();
                 };
                 if task.state.is_terminal() {
-                    self.set_notice(format!("Task #{task_id} is already {}", task.state));
+                    self.set_notice(self.already_over(task));
                     return Vec::new();
                 }
                 vec![TuiAction::CancelTask { task_id }]

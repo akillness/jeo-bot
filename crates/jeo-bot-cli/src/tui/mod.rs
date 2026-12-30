@@ -697,6 +697,13 @@ mod tests {
         for text in ["답변:", "JeoBts가 작성"] {
             assert!(korean.contains(text), "{korean}");
         }
+
+        // A label is not cut off in a small window either.
+        app.lang = state::TuiLang::En;
+        let small = render_to_string(&app, 50, 24);
+        for text in ["Prompt (JeoBts", "this step):"] {
+            assert!(small.contains(text), "{small}");
+        }
     }
 
     #[test]

@@ -620,23 +620,25 @@ fn draw_answer_header(frame: &mut Frame<'_>, area: Rect, task: &TaskRecord) {
 /// What came of a task, and then what was asked: a prompt can be longer than the screen.
 fn draw_task_body(frame: &mut Frame<'_>, area: Rect, task: &TaskRecord, app: &TuiApp) {
     let say = |en: &str, ko: &str| app.lang.pick(en, ko).to_string();
+    let rows_in = |text: &str, style: Style| {
+        let rows = wrap(&sanitize_tui_text(text), usize::from(area.width));
+        rows.into_iter()
+            .map(move |row| Line::from(Span::styled(row, style)))
+    };
+    let rows_of = |text: &str| rows_in(text, Style::default());
+    let plain = |text: String, color| rows_in(&text, Style::default().fg(color));
     let label = |text: String, color| {
         let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
-        Line::from(Span::styled(text, style))
-    };
-    let plain = |text: String, color| Line::from(Span::styled(text, Style::default().fg(color)));
-    let rows_of = |text: &str| {
-        let rows = wrap(&sanitize_tui_text(text), usize::from(area.width));
-        rows.into_iter().map(Line::from)
+        rows_in(&text, style)
     };
 
     let mut lines = Vec::new();
     let team_answer = app.team_answers.get(&task.id);
     if let Some(answer) = team_answer.or(task.result_text.as_ref()) {
-        lines.push(label(say("Response:", "답변:"), Color::Green));
+        lines.extend(label(say("Response:", "답변:"), Color::Green));
         lines.extend(rows_of(answer));
     } else if let Some(error) = &task.error_text {
-        lines.push(label(say("Error:", "오류:"), Color::Red));
+        lines.extend(label(say("Error:", "오류:"), Color::Red));
         lines.extend(rows_of(error));
     } else if task.state == TaskState::Running {
         let stage = match task.stage.as_str() {
@@ -644,15 +646,15 @@ fn draw_task_body(frame: &mut Frame<'_>, area: Rect, task: &TaskRecord, app: &Tu
             stage => stage,
         };
         let line = format!("{} {} {stage}", app.spinner_char(), say("Stage:", "단계:"));
-        lines.push(plain(line, Color::Cyan));
+        lines.extend(plain(line, Color::Cyan));
     } else if task.state == TaskState::Queued {
         let line = say(
             "Queued — waiting for worker...",
             "대기 중 — 순서를 기다립니다...",
         );
-        lines.push(plain(line, Color::DarkGray));
+        lines.extend(plain(line, Color::DarkGray));
     } else if task.state == TaskState::Cancelled {
-        lines.push(plain(
+        lines.extend(plain(
             say("Task cancelled.", "취소된 작업입니다."),
             Color::DarkGray,
         ));
@@ -667,7 +669,7 @@ fn draw_task_body(frame: &mut Frame<'_>, area: Rect, task: &TaskRecord, app: &Tu
             say("Workspace:", "작업 폴더:"),
             redact_workspace_display(ws)
         );
-        lines.push(plain(line, Color::DarkGray));
+        lines.extend(plain(line, Color::DarkGray));
     }
     let prompt = if task.execution_options.delegation.is_some() {
         say(
@@ -677,9 +679,9 @@ fn draw_task_body(frame: &mut Frame<'_>, area: Rect, task: &TaskRecord, app: &Tu
     } else {
         say("Prompt:", "프롬프트:")
     };
-    lines.push(label(prompt, Color::Cyan));
+    lines.extend(label(prompt, Color::Cyan));
     if task.prompt.is_empty() {
-        lines.push(plain(say("(empty)", "(비어 있음)"), Color::DarkGray));
+        lines.extend(plain(say("(empty)", "(비어 있음)"), Color::DarkGray));
     } else {
         lines.extend(rows_of(&task.prompt));
     }

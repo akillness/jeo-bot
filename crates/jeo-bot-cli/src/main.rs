@@ -1978,17 +1978,14 @@ fn run_tui_session(
             let updated = exec
                 .confirm_task(task_id, choice_index)
                 .map_err(|e| e.to_string())?;
-            app.notice = Some(format!("Task #{task_id} -> {}", updated.state.short_pill()));
+            app.notice = Some(app.answered_notice(&updated));
             Ok(())
         }
         tui::TuiAction::CancelTask { task_id } => {
             let updated = exec
                 .cancel_task(task_id, Some("cancelled from TUI"))
                 .map_err(|e| e.to_string())?;
-            app.notice = Some(format!(
-                "Cancelled #{task_id} ({})",
-                updated.state.short_pill()
-            ));
+            app.notice = Some(app.cancelled_notice(&updated));
             Ok(())
         }
         tui::TuiAction::Team { arg } => {

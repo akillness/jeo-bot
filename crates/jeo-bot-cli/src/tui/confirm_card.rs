@@ -283,6 +283,26 @@ mod tests {
         assert!(notice.contains("선택지가 화면에 없습니다"), "{notice}");
         app.apply_event(TaskActivityEvent::Completed(task));
         assert_eq!(app.notice.as_deref(), Some("작업 #7 완료"));
+
+        // What the owner types about a task is answered in the same language.
+        let say = |app: &mut TuiApp, line: &str| {
+            line.chars().for_each(|ch| {
+                app.handle_key(key(KeyCode::Char(ch)));
+            });
+            assert!(app.handle_key(key(KeyCode::Enter)).is_empty(), "{line}");
+            app.notice.clone().unwrap()
+        };
+        assert!(say(&mut app, "/confirm 7 9").contains("1번부터 3번까지"));
+        for line in ["/confirm 8 1", "/cancel 8"] {
+            assert_eq!(say(&mut app, line), "없는 작업입니다: #8");
+        }
+        app.tasks[0].state = TaskState::Done;
+        let over = "이미 끝난 작업입니다: #7 (done)";
+        assert_eq!(say(&mut app, "/cancel 7"), over);
+        let idle = "확인을 기다리는 작업이 아닙니다: #7";
+        assert_eq!(say(&mut app, "/confirm 7 1"), idle);
+        assert_eq!(app.answered_notice(&app.tasks[0]), "작업 #7 -> DONE");
+        assert_eq!(app.cancelled_notice(&app.tasks[0]), "작업 #7 취소됨 (DONE)");
     }
 
     #[test]

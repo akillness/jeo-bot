@@ -280,7 +280,7 @@ fn finished(run: &DelegationRun, app: &mut TuiApp) -> String {
             _ if over && error == BY_OWNER => cancelled(id, ko),
             // The engine adds to the reason that a bot was changing files.
             true if over && error.starts_with(BY_OWNER) => {
-                cancelled(id, ko) + ". 코딩 작업이 진행 중이었으므로 파일이 바뀌었을 수 있습니다"
+                cancelled(id, ko) + ". 코딩 중이었으니 파일이 바뀌었을 수 있습니다"
             }
             true if over => format!("팀 작업이 취소되었습니다({id}): {error}"),
             true => format!("팀이 일을 끝내지 못했습니다({id}): {error}"),
@@ -657,7 +657,7 @@ fn open_points(orch: &BotOrchestrator, run: &DelegationRun, no: Option<usize>) -
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use jeo_bot_store::{random_hex, BotHome};
+    use jeo_bot_store::{random_hex, BotHome, NewDelegationItem};
     use jeo_bot_types::{ExecutionMode, TeamApproval, ThinkingLevel};
     use std::path::PathBuf;
 
@@ -1105,5 +1105,19 @@ pub(super) mod tests {
         runs.refresh(orch, &mut app);
         assert_eq!(app.notice.as_deref(), note);
         assert_eq!(runs.open.len(), 1);
+
+        // Only one part is stuck.
+        db.note_run_trouble(&run.id, None, None).unwrap();
+        let part = NewDelegationItem {
+            title: "Tides".into(),
+            prompt: "Tides".into(),
+            ..NewDelegationItem::default()
+        };
+        let item = db.insert_delegation_items(&run.id, &[part]).unwrap()[0].id;
+        db.note_run_trouble(&run.id, Some(item), Some("disk full"))
+            .unwrap();
+        app.lang = TuiLang::Ko;
+        runs.refresh(orch, &mut app);
+        assert_eq!(app.notice.as_deref(), Some("1번 \"Tides\": disk full"));
     }
 }
