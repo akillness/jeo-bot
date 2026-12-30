@@ -38,7 +38,7 @@ impl Server {
     /// A server whose executor is stopped, so that seeded runs stay as they were written.
     fn with_demo(tag: &str) -> (Self, Demo) {
         let server = Self::start(tag);
-        server.exec.shutdown();
+        server.exec.shutdown_and_join();
         let demo = seed(&server.home);
         (server, demo)
     }
@@ -67,10 +67,11 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        self.exec.shutdown();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+        // No worker may still use the database when its folder is deleted.
+        self.exec.shutdown_and_join();
         let _ = fs::remove_dir_all(&self.base);
     }
 }
@@ -446,14 +447,14 @@ fn every_open_tab_hears_about_a_change_made_elsewhere() {
         server.token
     );
     sse.write_all(req.as_bytes()).unwrap();
-    let first = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(5));
+    let first = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(30));
     assert!(first.contains("\"waiting_runs\":3"), "{first}");
     // Another process: only the database changes.
     let other = BotOrchestrator::new(server.home.clone());
     other
         .cancel_team_run(&demo.running, Some("from the terminal"))
         .unwrap();
-    let seen = read_sse_until(&mut sse, "event: orch_update", Duration::from_secs(5));
+    let seen = read_sse_until(&mut sse, "event: orch_update", Duration::from_secs(30));
     let update = seen.split("event: orch_update").nth(1).expect(&seen);
     assert!(update.contains("\"active_runs\":4"), "{update}");
 }

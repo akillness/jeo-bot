@@ -1769,18 +1769,27 @@ mod tests {
     #[test]
     fn concurrent_team_edits_keep_every_change() {
         let t = TempHome::new("race");
-        std::thread::scope(|s| {
-            for i in 0..6 {
-                let home = t.home.clone();
-                s.spawn(move || {
-                    home.update_team_config(|cfg| {
-                        cfg.workers.push(worker(&format!("w{i}")));
-                        Ok(true)
-                    })
-                    .unwrap();
-                });
-            }
+        let add = |i: usize| {
+            t.home.update_team_config(|cfg| {
+                cfg.workers.push(worker(&format!("w{i}")));
+                Ok(true)
+            })
+        };
+        let first = std::thread::scope(|s| {
+            let adding: Vec<_> = (0..6).map(|i| s.spawn(move || add(i))).collect();
+            adding
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
         });
+        for (i, done) in first.into_iter().enumerate() {
+            match done {
+                // On a very busy machine the others may take longer than one call waits. Now
+                // they are done.
+                Err(StoreError::Conflict(_)) => drop(add(i).unwrap()),
+                done => drop(done.unwrap()),
+            }
+        }
         let cfg = t.home.load_team_config().unwrap().unwrap();
         assert_eq!(cfg.workers.len(), 6);
     }

@@ -14,7 +14,7 @@ pub(super) fn switch_team_on(home: &BotHome) {
 
 pub(super) fn wait_for_run(home: &BotHome, id: &str) -> jeo_bot_types::DelegationRun {
     let orch = BotOrchestrator::new(home.clone());
-    let end = Instant::now() + Duration::from_secs(20);
+    let end = Instant::now() + Duration::from_secs(60);
     loop {
         let run = orch.show_team_run(id).unwrap();
         if run.state.is_terminal() {

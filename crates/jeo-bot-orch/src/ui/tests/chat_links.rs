@@ -12,12 +12,12 @@ fn a_message_knows_the_run_before_it_until_the_chat_is_reset() {
         (http_status(&resp), http_json_body(&resp))
     };
     let db = home.open_db().unwrap();
-    let end = Instant::now() + Duration::from_secs(20);
     let say = |mut body: Value| {
         body["bot"] = json!("jeo");
         let (status, answer) = post("/api/ui/tasks", body);
         assert_eq!(status, 201, "the host answers: {answer}");
         let id = answer["task"]["id"].as_u64().unwrap();
+        let end = Instant::now() + Duration::from_secs(60);
         loop {
             let task = db.get_task(id).unwrap().unwrap();
             if task.state == jeo_bot_types::TaskState::Done {

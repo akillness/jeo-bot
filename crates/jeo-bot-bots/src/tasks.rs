@@ -2743,7 +2743,7 @@ mod tests {
         let _ = db.release_lease(&format!("task-run:{}", task.id));
         drop(db);
 
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut saw_failed = false;
         while Instant::now() < deadline {
             match rx.recv_timeout(Duration::from_millis(50)) {

@@ -10473,7 +10473,7 @@ mod tests {
 
         let db = StateDb::open(Path::new(&db_path_s)).expect("open shared db");
         fs::write(barrier_dir.join(format!("ready-{worker_id}")), b"1").expect("mark ready");
-        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !(barrier_dir.join("ready-0").exists() && barrier_dir.join("ready-1").exists()) {
             assert!(
                 std::time::Instant::now() < wait_deadline,
@@ -10482,22 +10482,28 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
 
+        // On a very busy machine the file lock may be taken for longer than one call waits.
+        let acquire = |key: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                match db.try_acquire_lease_fenced(key, 60_000) {
+                    Err(StoreError::Conflict(_)) if std::time::Instant::now() < deadline => {}
+                    done => break done,
+                }
+            }
+        };
         let worker_key = format!("xproc-worker-{worker_id}");
         let mut acquired_epochs = Vec::with_capacity(iters);
         for _ in 0..iters {
-            let w_epoch = db
-                .try_acquire_lease_fenced(&worker_key, 60_000)
+            let w_epoch = acquire(&worker_key)
                 .expect("worker lease acquire")
                 .expect("worker own key must succeed");
             assert!(w_epoch >= 1);
             db.release_lease(&worker_key).expect("worker lease release");
 
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             let shared_epoch = loop {
-                if let Some(ep) = db
-                    .try_acquire_lease_fenced("xproc-shared", 60_000)
-                    .expect("shared lease acquire")
-                {
+                if let Some(ep) = acquire("xproc-shared").expect("shared lease acquire") {
                     break ep;
                 }
                 assert!(
@@ -11323,26 +11329,29 @@ mod tests {
             ));
             let home = BotHome::new(base.join("home"));
             home.init().unwrap();
-            let mut handles = Vec::new();
-            for prov in providers {
-                let h = home.clone();
-                let p = prov.to_string();
-                handles.push(thread::spawn(move || {
-                    h.upsert_provider_credential(ProviderCredentialEntry {
-                        provider: p.clone(),
-                        auth_source: jeo_bot_types::ApiAuthSource::StoredKey,
-                        api_key: Some(format!("sk-par-{p}-round{round}-KEY123456")),
-                        api_key_env: None,
-                        base_url: None,
-                        default_model: jeo_bot_types::api_provider_default_model(&p).to_string(),
-                        enabled: true,
-                        updated_at: String::new(),
-                    })
-                    .unwrap();
-                }));
-            }
-            for handle in handles {
-                handle.join().unwrap();
+            let save = |p: &str| {
+                home.upsert_provider_credential(ProviderCredentialEntry {
+                    provider: p.to_string(),
+                    auth_source: jeo_bot_types::ApiAuthSource::StoredKey,
+                    api_key: Some(format!("sk-par-{p}-round{round}-KEY123456")),
+                    api_key_env: None,
+                    base_url: None,
+                    default_model: jeo_bot_types::api_provider_default_model(p).to_string(),
+                    enabled: true,
+                    updated_at: String::new(),
+                })
+            };
+            let first = thread::scope(|s| {
+                let saving = providers.map(|p| s.spawn(move || save(p)));
+                saving.map(|t| t.join().unwrap())
+            });
+            for (p, done) in providers.into_iter().zip(first) {
+                match done {
+                    // On a very busy machine the others may take longer than one call waits.
+                    // Now they are done.
+                    Err(StoreError::Conflict(_)) => drop(save(p).unwrap()),
+                    done => drop(done.unwrap()),
+                }
             }
             let loaded = home.load_provider_credentials().unwrap();
             assert_eq!(

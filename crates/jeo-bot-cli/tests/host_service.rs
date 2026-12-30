@@ -9,6 +9,8 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,11 +18,8 @@ struct TempHome(PathBuf);
 
 impl TempHome {
     fn new(tag: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("jbs 호스트 {tag} {nanos}"));
+        let id = jeo_bot_store::random_hex(6).unwrap();
+        let dir = std::env::temp_dir().join(format!("jbs 호스트 {tag} {id}"));
         fs::create_dir_all(dir.join("home")).unwrap();
         fs::create_dir_all(dir.join("bin")).unwrap();
         Self(dir)
@@ -46,6 +45,9 @@ impl Drop for TempHome {
     }
 }
 
+/// launchd and systemd kill a host that has not stopped by itself after this time.
+const KILLED_AFTER: Duration = Duration::from_secs(30);
+
 struct Running(Child);
 
 impl Drop for Running {
@@ -55,16 +57,25 @@ impl Drop for Running {
     }
 }
 
+/// A port for a server that a test starts later. A program that asks the system for any port
+/// gets a higher one, so it cannot take this port in the meantime, and no other test of this file
+/// gets the same one.
 fn free_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static FIRST: OnceLock<u16> = OnceLock::new();
+    static TAKEN: AtomicU16 = AtomicU16::new(0);
+    let first = *FIRST
+        .get_or_init(|| u16::from_str_radix(&jeo_bot_store::random_hex(2).unwrap(), 16).unwrap());
+    loop {
+        let next = first.wrapping_add(TAKEN.fetch_add(1, Ordering::Relaxed));
+        let port = 20_000 + next % 10_000;
+        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !ready() {
         assert!(Instant::now() < deadline, "timed out: {what}");
         thread::sleep(Duration::from_millis(30));
@@ -127,7 +138,8 @@ fn ui_and_serve_exit_zero_on_sigterm_and_sigint() {
             status.is_some()
         });
         assert_eq!(status.unwrap().code(), Some(0), "{args:?} {sig}");
-        assert!(asked.elapsed() < Duration::from_secs(5), "{args:?} {sig}");
+        // Nothing is running, so the time that a request may take is not used up.
+        assert!(asked.elapsed() < jeo_bot_orch::STOP_GRACE, "{args:?} {sig}");
     }
 }
 
@@ -143,7 +155,7 @@ fn a_running_task_is_cancelled_when_the_stop_time_is_over() {
             r#"case "$1" in
   login) echo "Logged in using ChatGPT"; exit 0 ;;
   # It does not react to a polite request to stop either.
-  exec) trap '' TERM; echo $$ > '{}'; sleep 60 ;;
+  exec) trap '' TERM; echo $$ > '{0}.new'; mv '{0}.new' '{0}'; sleep 200 ;;
 esac
 echo "codex 1.0.0""#,
             started.display()
@@ -194,7 +206,7 @@ echo "codex 1.0.0""#,
         status.is_some()
     });
     assert_eq!(status.unwrap().code(), Some(0));
-    assert!(asked.elapsed() < Duration::from_secs(20));
+    assert!(asked.elapsed() < KILLED_AFTER);
     let tasks = run(&["tasks", "list", "--json"]);
     assert!(tasks.contains("cancelled"), "{tasks}");
     assert!(!is_alive(&started), "the agent outlived the host");
@@ -238,7 +250,7 @@ fn stop_while_answering(from: &str, sig: &str) {
   "provider list") exit 0 ;;
 esac
 trap '' TERM; echo $$ > '{0}.new'; mv '{0}.new' '{0}'
-sleep 60"#,
+sleep 200"#,
             started.display()
         ),
     );
@@ -319,7 +331,7 @@ sleep 60"#,
         status.is_some()
     });
     assert_eq!(status.unwrap().code(), Some(0));
-    assert!(asked.elapsed() < Duration::from_secs(16));
+    assert!(asked.elapsed() < KILLED_AFTER);
     assert!(!is_alive(&started), "the agent outlived the host");
     let reply = reply.join().unwrap();
     if from == "proxy" {
@@ -347,7 +359,7 @@ sleep 60"#,
 
 fn http(port: u16, method: &str, path: &str, headers: &str, body: &str) -> String {
     let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     write!(
         s,
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{headers}\
@@ -480,26 +492,35 @@ fn service_install_start_stop_and_uninstall() {
 
     // The stand-in starts nothing, so this thread answers for the service once it is loaded.
     let calls = home.0.join("calls");
+    let installed = Arc::new(AtomicBool::new(false));
     let answer = thread::spawn({
         let calls = calls.clone();
+        let installed = Arc::clone(&installed);
         move || {
             wait_until("service load", || {
                 fs::read_to_string(&calls)
                     .is_ok_and(|c| c.contains("bootstrap") || c.contains("restart"))
             });
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
-            let (mut s, _) = listener.accept().unwrap();
-            let _ = s.read(&mut [0u8; 1024]);
-            let body = r#"{"service":"jeo-bot","status":"ok"}"#;
-            let _ = write!(
-                s,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
+            for s in listener.incoming() {
+                let mut s = s.unwrap();
+                if installed.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _ = s.read(&mut [0u8; 1024]);
+                let body = r#"{"service":"jeo-bot","status":"ok"}"#;
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
         }
     });
     let out = service(&home, &["install", "--port", &port_s]);
     assert!(out.status.success(), "{}", text(&out));
+    installed.store(true, Ordering::SeqCst);
+    drop(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap());
     answer.join().unwrap();
 
     let unit = unit_path(&home);

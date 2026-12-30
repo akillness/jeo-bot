@@ -624,8 +624,8 @@ mod tests {
 
     #[test]
     fn auth_and_code_reject_unknown_flags() {
-        let dir =
-            std::env::temp_dir().join(format!("jeo-bot-cli-auth-test-{}", std::process::id()));
+        let id = jeo_bot_store::random_hex(6).unwrap();
+        let dir = std::env::temp_dir().join(format!("jeo-bot-cli-auth-test-{id}"));
         let home = jeo_bot_store::BotHome::new(dir.join("home"));
         let orch = BotOrchestrator::new(home);
         let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();

@@ -5295,7 +5295,7 @@ mod tests {
         // before signalling watcher_stop=true (proving watcher never exits after 1 attempt).
         thread::sleep(Duration::from_millis(80));
         let mut accepted = 0usize;
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while accepted < 2 && Instant::now() < deadline {
             if let Ok((_s, _)) = listener.accept() {
                 accepted += 1;

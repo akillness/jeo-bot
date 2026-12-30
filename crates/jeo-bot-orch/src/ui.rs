@@ -11778,7 +11778,7 @@ mod tests {
     }
 
     fn connect_loopback_with_retry(addr: SocketAddr) -> TcpStream {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match TcpStream::connect(addr) {
                 Ok(s) => return s,
@@ -11818,8 +11818,8 @@ mod tests {
     fn send_http(addr: SocketAddr, req: &str) -> String {
         let req_line = req.lines().next().unwrap_or("");
         let mut s = connect_loopback_with_retry(addr);
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(60))).unwrap();
         s.write_all(req.as_bytes()).unwrap();
         s.flush().unwrap();
         let mut buf = Vec::new();
@@ -11850,7 +11850,7 @@ mod tests {
     fn wait_for_ui_ready(addr: SocketAddr) {
         let host = format!("127.0.0.1:{}", addr.port());
         let req = format!("GET /healthz HTTP/1.1\r\nHost: {host}\r\n\r\n");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
                 let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
@@ -12173,7 +12173,7 @@ mod tests {
         )
         .unwrap();
         sse.flush().unwrap();
-        let first = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(8));
+        let first = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(30));
         assert!(
             first.starts_with("HTTP/1.1 200 OK"),
             "SSE cookie handshake failed (len={}): {first:?}",
@@ -12256,7 +12256,7 @@ mod tests {
         });
         wait_for_ui_ready(addr);
 
-        let open_sse = || {
+        let ask_for_sse = || {
             let mut s = connect_loopback_with_retry(addr);
             s.write_all(
                 format!(
@@ -12266,7 +12266,11 @@ mod tests {
             )
             .unwrap();
             s.flush().unwrap();
-            let got = read_sse_until(&mut s, "data: {", Duration::from_secs(8));
+            let got = read_sse_until(&mut s, "data: {", Duration::from_secs(30));
+            (s, got)
+        };
+        let open_sse = || {
+            let (s, got) = ask_for_sse();
             assert!(got.starts_with("HTTP/1.1 200 OK"), "{got}");
             assert!(got.contains("event: snapshot"), "{got}");
             s
@@ -12307,11 +12311,20 @@ mod tests {
         );
         assert_eq!(http_status(&models), 200);
 
-        // Drop 1 SSE client and verify RAII slot release lets a new tab connect
+        // Drop 1 SSE client and verify RAII slot release lets a new tab connect, as soon as the
+        // server has noticed that the client is gone.
         drop(s1);
-        thread::sleep(Duration::from_millis(160));
-        let s4 = open_sse();
-        drop(s4);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (_s4, got) = ask_for_sse();
+            if got.starts_with("HTTP/1.1 200 OK") {
+                assert!(got.contains("event: snapshot"), "{got}");
+                break;
+            }
+            assert!(got.contains("sse_busy"), "{got}");
+            assert!(Instant::now() < deadline, "the slot was not released");
+            thread::sleep(Duration::from_millis(50));
+        }
         drop(s2);
 
         shutdown.store(true, Ordering::Relaxed);
@@ -12381,7 +12394,7 @@ mod tests {
         )
         .unwrap();
         sse.flush().unwrap();
-        let snap = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(8));
+        let snap = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(30));
         assert!(snap.contains("event: snapshot"));
 
         // N1 rejection on bot config
@@ -12433,7 +12446,7 @@ mod tests {
         assert_eq!(sub_json["task"]["state"], "needs_confirm");
 
         // SSE receives needs_confirm and bot_update without secrets or OSC 52
-        let sse_tail = read_sse_until(&mut sse, "event: needs_confirm", Duration::from_secs(8));
+        let sse_tail = read_sse_until(&mut sse, "event: needs_confirm", Duration::from_secs(30));
         assert!(sse_tail.contains("event: needs_confirm"), "{sse_tail}");
         assert!(!sse_tail.contains("TESTSECRET1234567890"));
         assert!(!sse_tail.contains("\\u001b"));
@@ -12568,7 +12581,7 @@ mod tests {
             )
             .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let db = home.open_db().unwrap();
             let all_done = submitted_ids.iter().all(|id| {
@@ -12889,7 +12902,7 @@ mod tests {
         assert_eq!(cfg_json["execution_mode"], "auto");
         assert!(cfg_json["bot"]["provider"].is_null());
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let db = home.open_db().unwrap();
             let done = [id1, id2, headless_auto.id].iter().all(|id| {
@@ -13124,7 +13137,7 @@ mod tests {
         )
         .unwrap();
         sse1.flush().unwrap();
-        let snap1 = read_sse_until(&mut sse1, "event: snapshot", Duration::from_secs(8));
+        let snap1 = read_sse_until(&mut sse1, "event: snapshot", Duration::from_secs(30));
         assert!(snap1.contains("event: snapshot"));
 
         let logout = send_http(
@@ -13145,7 +13158,8 @@ mod tests {
         );
         assert_eq!(http_status(&sub_resp), 201);
 
-        sse1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sse1.set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
         let mut rest1 = String::new();
         sse1.read_to_string(&mut rest1).unwrap();
         assert!(!rest1.contains("secret-after-logout"), "{rest1}");
@@ -13165,7 +13179,7 @@ mod tests {
         )
         .unwrap();
         sse2.flush().unwrap();
-        let snap2 = read_sse_until(&mut sse2, "event: snapshot", Duration::from_secs(8));
+        let snap2 = read_sse_until(&mut sse2, "event: snapshot", Duration::from_secs(30));
         assert!(snap2.contains("event: snapshot"), "{snap2}");
 
         thread::sleep(Duration::from_millis(3_200));
@@ -13179,7 +13193,8 @@ mod tests {
         );
         assert_eq!(http_status(&sub_resp2), 201);
 
-        sse2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sse2.set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
         let mut rest2 = String::new();
         sse2.read_to_string(&mut rest2).unwrap();
         assert!(!rest2.contains("secret-after-ttl"), "{rest2}");
@@ -13339,7 +13354,7 @@ mod tests {
         )
         .unwrap();
         sse.flush().unwrap();
-        let _ = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(8));
+        let _ = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(30));
 
         let nl_prompt = format!(
             "a\nsk-ant-\napi03-SSENLSECRET1234567890\n{}\u{FEFF}{}",
@@ -13362,7 +13377,7 @@ mod tests {
         assert_eq!(http_status(&sub_resp), 201);
         assert!(!sub_resp.contains("SSENLSECRET1234567890"));
         assert!(!sub_resp.contains(&token));
-        let sse_tail = read_sse_until(&mut sse, "event: task_update", Duration::from_secs(8));
+        let sse_tail = read_sse_until(&mut sse, "event: task_update", Duration::from_secs(30));
         assert!(sse_tail.contains("event: task_update"));
         assert!(!sse_tail.contains("SSENLSECRET1234567890"));
         assert!(!sse_tail.contains(&token));
@@ -14062,7 +14077,7 @@ mod tests {
         )
         .unwrap();
         sse.flush().unwrap();
-        let snap = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(8));
+        let snap = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(30));
         assert!(
             snap.contains("\"evolve\""),
             "snapshot must include evolve: {snap}"
@@ -14322,7 +14337,7 @@ mod tests {
         )
         .unwrap();
         sse.flush().unwrap();
-        let _ = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(8));
+        let _ = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(30));
 
         // 1. owner_confirmed=false rejected (403)
         let body_no_owner = serde_json::to_string(&json!({
@@ -14419,7 +14434,7 @@ mod tests {
         assert_eq!(http_status(&r_ok), 200, "{r_ok}");
         let ok_json: Value = serde_json::from_str(http_body(&r_ok)).unwrap();
         assert_eq!(ok_json["skill"]["state"], "active");
-        let sse_hit = read_sse_until(&mut sse, "event: evolve_update", Duration::from_secs(8));
+        let sse_hit = read_sse_until(&mut sse, "event: evolve_update", Duration::from_secs(30));
         assert!(sse_hit.contains("event: evolve_update"), "{sse_hit}");
 
         // 6. Defer keeps needs_confirm; Reject transitions to rejected
@@ -14751,7 +14766,7 @@ mod tests {
             .as_bytes(),
         )
         .unwrap();
-        let init = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(8));
+        let init = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(30));
         assert!(
             init.contains("\"bot\":\"beta\""),
             "snapshot not scoped to beta: {init}"
@@ -14767,7 +14782,7 @@ mod tests {
             ),
         );
         assert_eq!(http_status(&r_rb), 200, "{r_rb}");
-        let ev = read_sse_until(&mut sse, "event: evolve_update", Duration::from_secs(8));
+        let ev = read_sse_until(&mut sse, "event: evolve_update", Duration::from_secs(30));
         assert!(ev.contains("event: evolve_update"), "{ev}");
         assert!(
             ev.contains("\"bot\":\"beta\""),
@@ -14922,7 +14937,7 @@ mod tests {
             assert_eq!(http_status(&resp), 201, "{resp}");
             let created: Value = serde_json::from_str(http_body(&resp)).unwrap();
             let task_id = created["task"]["id"].as_u64().unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
             loop {
                 let get = send_http(
                     addr,
@@ -15586,7 +15601,7 @@ esac"#,
             ),
         );
         assert_eq!(http_status(&r_dry_conf), 200, "{r_dry_conf}");
-        let dry_deadline = Instant::now() + Duration::from_secs(10);
+        let dry_deadline = Instant::now() + Duration::from_secs(30);
         let dry_final_raw = loop {
             let get = send_http(
                 addr,
@@ -15704,7 +15719,7 @@ esac"#,
         );
         assert_eq!(http_status(&r_conf), 200, "{r_conf}");
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let final_task = loop {
             let get = send_http(
                 addr,
@@ -17304,7 +17319,7 @@ exit 0
             &json!({ "text": "hello @sec", "dry_run": true }),
         );
         assert_eq!(http_status(&r_post), 202, "{r_post}");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let r_hist = get_with_bearer(addr, &format!("/api/ui/rooms/{room_id}"), &token);
             assert_eq!(http_status(&r_hist), 200, "{r_hist}");
@@ -17386,7 +17401,7 @@ exit 0
         // SSE snapshot includes orch fields & emits orch_update when a room is created
         let mut sse_stream = TcpStream::connect(addr).unwrap();
         sse_stream
-            .set_read_timeout(Some(Duration::from_secs(4)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         sse_stream
             .write_all(
@@ -17400,7 +17415,7 @@ exit 0
         let mut saw_snapshot = false;
         let mut saw_orch_update = false;
         let mut triggered = false;
-        let sse_deadline = Instant::now() + Duration::from_secs(6);
+        let sse_deadline = Instant::now() + Duration::from_secs(30);
         let mut line = String::new();
         while Instant::now() < sse_deadline {
             line.clear();
@@ -18121,7 +18136,7 @@ esac"#,
 
         /// Text of the first bot reply in the room, once the background turn has written it.
         fn wait_for_room_reply(&self, room_id: &str) -> String {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 let resp =
                     get_with_bearer(self.addr, &format!("/api/ui/rooms/{room_id}"), &self.token);

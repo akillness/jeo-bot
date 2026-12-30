@@ -5,7 +5,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct Jbs {
     pub base: PathBuf,
@@ -13,11 +12,8 @@ pub struct Jbs {
 
 impl Jbs {
     pub fn new(tag: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let base =
-            std::env::temp_dir().join(format!("jbs-test-{tag}-{}-{nanos}", std::process::id()));
+        let id = jeo_bot_store::random_hex(6).unwrap();
+        let base = std::env::temp_dir().join(format!("jbs-test-{tag}-{id}"));
         fs::create_dir_all(base.join("project")).unwrap();
         fs::create_dir_all(base.join("bin")).unwrap();
         let jbs = Self { base };

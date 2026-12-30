@@ -819,7 +819,7 @@ pub(super) mod tests {
         // Confirmed on another screen.
         let confirm = |task: u64, run: &OpenRun| {
             orch.confirm_task_headless(task, 0).unwrap();
-            let end = Instant::now() + Duration::from_secs(20);
+            let end = Instant::now() + Duration::from_secs(60);
             while !orch.show_team_run(&run.id).unwrap().state.is_terminal() {
                 assert!(Instant::now() < end);
                 thread::sleep(POLL);
@@ -895,7 +895,7 @@ pub(super) mod tests {
 
         std::fs::write(&settings, good).unwrap();
         out.clear();
-        let end = Instant::now() + Duration::from_secs(20);
+        let end = Instant::now() + Duration::from_secs(60);
         while !team.open.is_empty() {
             assert!(Instant::now() < end);
             team.follow(orch, &mut history, &id, &mut out);
@@ -1037,7 +1037,7 @@ pub(super) mod tests {
         let started = format!("팀이 일을 시작했습니다: {}", run.id);
         assert_eq!(app.notice.as_deref(), Some(started.as_str()));
         app.lang = TuiLang::En;
-        let end = Instant::now() + Duration::from_secs(20);
+        let end = Instant::now() + Duration::from_secs(60);
         let parked = || !parked_tasks(orch, &orch.show_team_run(&run.id).unwrap()).is_empty();
         while !parked() {
             assert!(Instant::now() < end, "a task asks the owner");

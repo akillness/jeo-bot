@@ -2030,10 +2030,7 @@ mod tests {
 
         // L3: Use a valid closed loopback endpoint (no userinfo/query rejected by SSRF validator)
         // so `HttpJevClient` attaches and accumulates breaker failures across turns.
-        let closed_port = {
-            let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            sock.local_addr().unwrap().port()
-        };
+        let closed_port = 1; // no program gets this port when it asks for any
         cfg.qev_gateway_url = format!("http://127.0.0.1:{closed_port}/v1/systemone");
         orch.save_jev_config(&cfg).unwrap();
         let r1 = orch.shared_jev_router(&cfg).unwrap();

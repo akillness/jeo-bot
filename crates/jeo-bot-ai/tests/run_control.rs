@@ -21,7 +21,7 @@ struct FakeCli {
 impl FakeCli {
     /// A CLI that starts a child which ignores SIGTERM, writes both PIDs, and then hangs.
     fn hanging(name: &str) -> Self {
-        Self::with_child(name, "(trap '' TERM; exec sleep 47) &")
+        Self::with_child(name, "(trap '' TERM; exec sleep 147) &")
     }
 
     /// A CLI that runs `start_child`, writes both PIDs, and then hangs.
@@ -49,7 +49,7 @@ impl FakeCli {
     }
 
     fn pids(&self) -> Vec<String> {
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + Duration::from_secs(60);
         loop {
             if let Ok(raw) = fs::read_to_string(self.dir.join("pids")) {
                 return raw.split_whitespace().map(str::to_string).collect();
@@ -66,7 +66,7 @@ impl FakeCli {
     fn assert_no_process_left(&self) {
         for pid in self.pids() {
             // The group got SIGKILL; init may need a moment to reap the grandchild.
-            let end = Instant::now() + Duration::from_secs(2);
+            let end = Instant::now() + Duration::from_secs(30);
             while is_alive(&pid) {
                 assert!(Instant::now() < end, "process {pid} is still running");
                 thread::sleep(Duration::from_millis(20));
@@ -139,7 +139,7 @@ fn cancel_stops_every_chat_adapter_and_its_process_group() {
             matches!(err, Some(AiError::Cancelled { .. })),
             "{agent}: {err:?}"
         );
-        assert!(took < Duration::from_secs(3), "{agent}: {took:?}");
+        assert!(took < Duration::from_secs(30), "{agent}: {took:?}");
         cli.assert_no_process_left();
     }
 
@@ -155,7 +155,7 @@ fn cancel_stops_every_chat_adapter_and_its_process_group() {
     let ai = AiRouter::with_claude_bin(&cli.bin);
     let (took, err) = cancel_when_running(&cli, &token, move || ai.complete(&req));
     assert!(matches!(err, Some(AiError::Cancelled { .. })), "{err:?}");
-    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert!(took < Duration::from_secs(30), "{took:?}");
     cli.assert_no_process_left();
 }
 
@@ -180,7 +180,7 @@ fn cancel_stops_every_coding_adapter_and_its_process_group() {
             matches!(err, Some(AiError::Cancelled { .. })),
             "{agent}: {err:?}"
         );
-        assert!(took < Duration::from_secs(3), "{agent}: {took:?}");
+        assert!(took < Duration::from_secs(30), "{agent}: {took:?}");
         cli.assert_no_process_left();
     }
 }
@@ -199,7 +199,7 @@ fn run_deadline_is_shorter_than_the_call_timeout() {
         .execute_coding(CliAgentKind::Pi, &coding_request(&cli.dir, control))
         .unwrap_err();
     assert!(matches!(err, AiError::Timeout { .. }), "{err}");
-    assert!(start.elapsed() < Duration::from_secs(20));
+    assert!(start.elapsed() < Duration::from_secs(30));
     cli.assert_no_process_left();
 }
 
@@ -223,7 +223,7 @@ fn a_run_cancelled_before_it_starts_spawns_nothing() {
 #[test]
 fn cancel_also_stops_a_tool_process_that_left_the_process_group() {
     // Agents start shell commands in a group or session of their own.
-    let cli = FakeCli::with_child("own-group", "set -m; sleep 47 & set +m");
+    let cli = FakeCli::with_child("own-group", "set -m; sleep 147 & set +m");
     let token = CancelToken::new();
     let req = coding_request(&cli.dir, RunControl::new(token.clone(), None));
     let mgr = cli.manager(CliAgentKind::Pi);

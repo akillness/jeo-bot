@@ -4991,7 +4991,7 @@ mod tests {
         let stop_srv = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_bg = std::sync::Arc::clone(&stop_srv);
         let srv = thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             while !stop_bg.load(std::sync::atomic::Ordering::SeqCst)
                 && std::time::Instant::now() < deadline
             {
@@ -5277,7 +5277,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let srv = thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             while !stop_bg.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut s, _)) => {

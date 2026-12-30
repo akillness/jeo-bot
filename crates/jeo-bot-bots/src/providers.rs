@@ -2024,10 +2024,7 @@ mod tests {
             assert_ne!(code_resp.model, "gpt-4.1");
 
             // L4: stopped Ollama pointing at closed localhost port must NOT block Auto fallback to logged-in OAuth agent!
-            let closed_port = {
-                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                l.local_addr().unwrap().port()
-            };
+            let closed_port = 1; // no program gets this port when it asks for any
             orch.provider_unset("openai", false).unwrap();
             orch.provider_set(ProviderSetParams {
                 provider: "ollama".into(),

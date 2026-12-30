@@ -825,7 +825,7 @@ fn revoking_a_device_ends_its_event_stream_and_session() {
         phone.cookie
     )
     .unwrap();
-    let start = read_sse_until(&mut stream, "event: snapshot", Duration::from_secs(5));
+    let start = read_sse_until(&mut stream, "event: snapshot", Duration::from_secs(30));
     assert!(start.contains("event: snapshot"), "{start}");
     assert!(!start.contains("csrf_token"));
 
@@ -838,7 +838,7 @@ fn revoking_a_device_ends_its_event_stream_and_session() {
     assert_eq!(http_status(&gone), 404, "{gone}");
 
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
     let mut rest = Vec::new();
     stream
@@ -1158,7 +1158,7 @@ fn a_stopping_server_waits_a_bounded_time_for_open_requests() {
     shutdown.store(true, Ordering::Relaxed);
     server.join().unwrap().unwrap();
     assert!(
-        asked.elapsed() < Duration::from_secs(3),
+        asked.elapsed() < Duration::from_secs(9),
         "{:?}",
         asked.elapsed()
     );

@@ -5107,7 +5107,7 @@ echo '{{\"result\":\"polled reply\"}}'\n",
                 .unwrap()
         });
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !entered_flag.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }

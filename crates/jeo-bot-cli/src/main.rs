@@ -5056,8 +5056,11 @@ mod tests {
 
     /// `run` with a home of its own instead of the one of the person who runs the tests.
     fn run(args: &[String]) -> Result<(), String> {
-        let name = format!("jeo-bot-cli-test-{}", std::process::id());
-        run_in(BotHome::new(std::env::temp_dir().join(name)), args)
+        let id = jeo_bot_store::random_hex(6).unwrap();
+        let home = std::env::temp_dir().join(format!("jeo-bot-cli-test-{id}"));
+        let result = run_in(BotHome::new(home.clone()), args);
+        let _ = std::fs::remove_dir_all(home);
+        result
     }
 
     #[test]
@@ -5093,8 +5096,8 @@ mod tests {
 
     #[test]
     fn a_host_with_runs_is_removed_only_after_a_yes() {
-        let root = std::env::temp_dir().join(format!("jeo-bot-rm-host-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let id = jeo_bot_store::random_hex(6).unwrap();
+        let root = std::env::temp_dir().join(format!("jeo-bot-rm-host-{id}"));
         let orch = BotOrchestrator::new(BotHome::new(root.join("home")));
         orch.init().unwrap();
         let mut cfg = orch.install_team_templates(&["jeo".to_string()]).unwrap();
@@ -5130,9 +5133,8 @@ mod tests {
 
     #[test]
     fn bare_invocation_is_live_only_when_a_bot_exists() {
-        let root =
-            std::env::temp_dir().join(format!("jeo-bot-default-repl-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let id = jeo_bot_store::random_hex(6).unwrap();
+        let root = std::env::temp_dir().join(format!("jeo-bot-default-repl-{id}"));
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         let orch = BotOrchestrator::new(BotHome::new(root.join("home")));
@@ -5747,9 +5749,8 @@ mod tests {
     #[test]
     fn pass5_m3_tui_account_switch_does_not_leak_globally_to_other_agents() {
         let dir = std::env::temp_dir().join(format!(
-            "jeo-bot-m3-tui-{}-{}",
-            std::process::id(),
-            jeo_bot_store::now_ms()
+            "jeo-bot-m3-tui-{}",
+            jeo_bot_store::random_hex(6).unwrap()
         ));
         let ws = dir.join("ws");
         let bin_dir = dir.join("bins");

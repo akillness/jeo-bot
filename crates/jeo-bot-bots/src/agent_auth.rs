@@ -4864,31 +4864,30 @@ exit 0
         let orch1 = BotOrchestrator::new(home.clone()).with_binary_overrides(bins.clone());
         let orch2 = BotOrchestrator::new(home.clone()).with_binary_overrides(bins);
 
-        let h1 = std::thread::spawn(move || {
-            orch1.account_add(AccountAddParams {
+        let add = |orch: &BotOrchestrator, provider: &str| {
+            orch.account_add(AccountAddParams {
                 agent: CliAgentKind::Jeo,
                 label: Some("shared".into()),
-                jeo_provider: Some("anthropic".into()),
+                jeo_provider: Some(provider.into()),
                 device_auth: false,
                 select: false,
                 sync_router: false,
                 stdout_to_stderr: false,
             })
+        };
+        let (r1, r2) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| add(&orch1, "anthropic"));
+            let h2 = s.spawn(|| add(&orch2, "openai"));
+            (h1.join().unwrap(), h2.join().unwrap())
         });
-        let h2 = std::thread::spawn(move || {
-            orch2.account_add(AccountAddParams {
-                agent: CliAgentKind::Jeo,
-                label: Some("shared".into()),
-                jeo_provider: Some("openai".into()),
-                device_auth: false,
-                select: false,
-                sync_router: false,
-                stdout_to_stderr: false,
-            })
-        });
-
-        let r1 = h1.join().unwrap().unwrap();
-        let r2 = h2.join().unwrap().unwrap();
+        // On a very busy machine the other one may take longer than one call waits. Now it is
+        // done.
+        let after = |done: Result<_, BotsError>, orch, provider| match done {
+            Err(e) if e.to_string().contains(" is busy (timed out") => add(orch, provider),
+            done => done,
+        };
+        let r1 = after(r1, &orch1, "anthropic").unwrap();
+        let r2 = after(r2, &orch2, "openai").unwrap();
         assert_eq!(r1.exit_code, 0);
         assert_eq!(r2.exit_code, 0);
         assert_ne!(

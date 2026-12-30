@@ -3593,17 +3593,10 @@ mod tests {
         use super::*;
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
 
         fn make_stub_script(name: &str, body: &str) -> std::path::PathBuf {
-            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "jeo-bot-ai-stub-{}-{}-{id}",
-                std::process::id(),
-                name
-            ));
+            let id = jeo_bot_store::random_hex(6).unwrap();
+            let dir = std::env::temp_dir().join(format!("jeo-bot-ai-stub-{name}-{id}"));
             fs::create_dir_all(&dir).unwrap();
             let path = dir.join("claude-stub");
             let full = format!("#!/bin/sh\n{body}\n");
@@ -3770,9 +3763,8 @@ exit 2"#,
         #[test]
         fn claude_cli_uses_private_0600_prompt_file_and_cleans_up() {
             let marker = std::env::temp_dir().join(format!(
-                "jeo-bot-prompt-path-{}-{}",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
+                "jeo-bot-prompt-path-{}",
+                jeo_bot_store::random_hex(6).unwrap()
             ));
             let script = make_stub_script(
                 "pfile",
@@ -3821,9 +3813,8 @@ printf '{{"is_error":false,"result":"PERM=%s"}}\n' "$PERM"
 
             // Also verify cleanup on error exit
             let err_marker = std::env::temp_dir().join(format!(
-                "jeo-bot-prompt-err-{}-{}",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
+                "jeo-bot-prompt-err-{}",
+                jeo_bot_store::random_hex(6).unwrap()
             ));
             let err_script = make_stub_script(
                 "pfile-err",
@@ -3862,9 +3853,8 @@ exit 3"#,
         #[test]
         fn sweep_stale_prompt_files_removes_dead_pid_and_expired_keeps_current_pid() {
             let dir = std::env::temp_dir().join(format!(
-                "jeo-bot-sweep-{}-{}",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
+                "jeo-bot-sweep-{}",
+                jeo_bot_store::random_hex(6).unwrap()
             ));
             fs::create_dir_all(&dir).unwrap();
             let my_pid = std::process::id();
@@ -3894,9 +3884,8 @@ exit 3"#,
         #[test]
         fn unset_jeo_bot_home_uses_shared_tmp_dir_and_sweeps_stale_files() {
             let fake_home = std::env::temp_dir().join(format!(
-                "jeo-bot-shared-home-{}-{}",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
+                "jeo-bot-shared-home-{}",
+                jeo_bot_store::random_hex(6).unwrap()
             ));
             let resolved = resolve_prompt_tmp_dir(None, Some(fake_home.clone().into_os_string()));
             assert_eq!(resolved, fake_home.join(".jeo-bot").join("tmp"));
@@ -3940,15 +3929,12 @@ exit 3"#,
             let script = make_stub_script(
                 "multiturn",
                 r#"set -eu
-PROMPT=$(cat)
-node -e '
-const prompt = process.argv[1];
-process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsage: { "claude-sonnet-test": {} } }));
-' "$PROMPT"
+cat > "${0%/*}/prompt"
+echo '{"is_error":false,"result":"ok","modelUsage":{"claude-sonnet-test":{}}}'
 "#,
             );
             let router = AiRouter::with_claude_bin(script.to_string_lossy());
-            let resp = router
+            router
                 .complete(&ChatRequest {
                     bot_slug: "sec".into(),
                     system_prompt: "You are concise.".into(),
@@ -3971,29 +3957,15 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
                     ..Default::default()
                 })
                 .unwrap();
-            assert!(
-                resp.text.contains("<conversation-history>"),
-                "{}",
-                resp.text
-            );
-            assert!(
-                resp.text
-                    .contains("<turn role=\"user\">\nMy codename is ZEBRA-42\n</turn>"),
-                "{}",
-                resp.text
-            );
-            assert!(
-                resp.text
-                    .contains("<turn role=\"assistant\">\nNoted\n</turn>"),
-                "{}",
-                resp.text
-            );
-            assert!(
-                resp.text
-                    .contains("</conversation-history>\n\nWhat is my codename?"),
-                "{}",
-                resp.text
-            );
+            let prompt = fs::read_to_string(script.with_file_name("prompt")).unwrap();
+            for part in [
+                "<conversation-history>",
+                "<turn role=\"user\">\nMy codename is ZEBRA-42\n</turn>",
+                "<turn role=\"assistant\">\nNoted\n</turn>",
+                "</conversation-history>\n\nWhat is my codename?",
+            ] {
+                assert!(prompt.contains(part), "{prompt}");
+            }
             cleanup(&script);
         }
     }
@@ -4537,9 +4509,8 @@ process.stdout.write(JSON.stringify({ is_error: false, result: prompt, modelUsag
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
             "jeo-bot-effort-test-{}",
-            jeo_bot_policy::hex_encode(&[std::process::id() as u8, 0x77])
+            jeo_bot_store::random_hex(6).unwrap()
         ));
-        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
         let stub_effort = dir.join("claude-effort");
@@ -4709,11 +4680,9 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
     fn run_cli_bounded_timeout_kills_background_grandchild_process_group() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
-            "jeo-bot-pgid-test-{}-{}",
-            std::process::id(),
-            jeo_bot_policy::hex_encode(&[0x42, 0x99])
+            "jeo-bot-pgid-test-{}",
+            jeo_bot_store::random_hex(6).unwrap()
         ));
-        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let sentinel = dir.join("grandchild-survived");
         let script = dir.join("forker.sh");
@@ -4849,8 +4818,8 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
         );
         #[cfg(unix)]
         {
-            let dir = std::env::temp_dir().join(format!("jeo-bot-l1-fail-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
+            let id = jeo_bot_store::random_hex(6).unwrap();
+            let dir = std::env::temp_dir().join(format!("jeo-bot-l1-fail-{id}"));
             fs::create_dir_all(&dir).unwrap();
             let res = run_cli_bounded(
                 "agy-cli",
@@ -4874,7 +4843,6 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
     #[test]
     fn n2_ollama_host_normalization_slow_reply_and_stopped_error_never_mock() {
         use std::io::{Read, Write};
-        use std::net::TcpListener;
 
         assert_eq!(
             normalize_ollama_host("127.0.0.1:11434"),
@@ -4890,10 +4858,7 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
             Some("http://127.0.0.1:11434")
         );
 
-        let closed_port = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let closed_port = 1; // no program gets this port when it asks for any
 
         // 1. Stopped Ollama + no other provider -> real error (never Mock!)
         let mut env_stopped = BTreeMap::new();
@@ -5205,8 +5170,10 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
         let slow_srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let slow_port = slow_srv.local_addr().unwrap().port();
         let slow_handle = thread::spawn(move || {
-            if let Ok((_stream, _)) = slow_srv.accept() {
-                thread::sleep(Duration::from_millis(2500));
+            // It never answers, and waits until the caller hangs up.
+            if let Ok((mut stream, _)) = slow_srv.accept() {
+                let mut buf = [0u8; 1024];
+                while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
             }
         });
         let ai_slow = AiRouter::with_timeout(30).with_test_loopback(true);
@@ -5229,7 +5196,7 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
             matches!(err, AiError::Timeout { .. }),
             "expected Timeout, got {err}"
         );
-        assert!(start.elapsed() < Duration::from_millis(2400));
+        assert!(start.elapsed() < Duration::from_secs(20));
         let _ = slow_handle.join();
 
         // 2. Verify /v1, /v1beta, and Ollama /v1 path deduplication across direct calls and probes

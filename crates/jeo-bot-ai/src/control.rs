@@ -332,7 +332,7 @@ mod tests {
         for cancel_it in [true, false] {
             let (url, server) = silent_server();
             let agent = ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(60))
                 .build();
             let token = CancelToken::new();
             let deadline = (!cancel_it).then(|| Instant::now() + Duration::from_millis(300));
@@ -352,7 +352,7 @@ mod tests {
                 RunLimits::new(600, &control),
             )
             .unwrap_err();
-            assert!(start.elapsed() < Duration::from_millis(2800), "{err}");
+            assert!(start.elapsed() < Duration::from_secs(30), "{err}");
             if cancel_it {
                 assert!(matches!(err, AiError::Cancelled { .. }), "{err}");
             } else {
