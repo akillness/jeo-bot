@@ -84,6 +84,12 @@ impl RunFacts {
         self.tasks.iter().filter(is_kind).collect()
     }
 
+    /// A task of the run got text of people in a channel, so what was made of it may repeat it.
+    pub(crate) fn has_channel_text(&self) -> bool {
+        let mut tasks = self.tasks.iter();
+        tasks.any(|t| t.execution_options.has_channel_text())
+    }
+
     fn last_attempt(&self, item: &DelegationItem) -> Option<&DelegationAttempt> {
         let mut own = self.attempts.iter().rev();
         own.find(|a| a.item_id == item.id && a.attempt == item.attempt)
@@ -560,12 +566,13 @@ impl BotOrchestrator {
                         &run.request,
                         &facts.cfg,
                         (&team, &named),
-                        &context,
+                        &context.text,
                         problem.as_deref(),
                     ),
                     coding: false,
                     mode: None,
                     confirm: self.plan_confirmation(&host, run),
+                    after_channel_text: context.channel_text || facts.has_channel_text(),
                     mock_key: "plan",
                     bot: &host,
                     route: None,
@@ -588,6 +595,7 @@ impl BotOrchestrator {
                     coding: false,
                     mode: None,
                     confirm: None,
+                    after_channel_text: facts.has_channel_text(),
                     mock_key: "synthesis",
                     bot: &host,
                     route: None,
@@ -748,6 +756,7 @@ impl BotOrchestrator {
             coding: start.coding,
             mode: start.mode,
             confirm: start.confirm,
+            after_channel_text: start.after_channel_text,
             mock_key: &start.bot.slug,
             route: Some(&start.route),
         };

@@ -10,7 +10,7 @@ mod team_chat;
 mod tui;
 
 use jeo_bot_bots::{
-    estimate_tokens, probe_claude_cli, AddChannelParams, AddRouteParams, AskOptions,
+    estimate_tokens, probe_claude_cli, turns_of_task, AddChannelParams, AddRouteParams, AskOptions,
     BotOrchestrator, ChannelListenOptions, ChatMessage, CreateBotParams, EditBotParams,
     ProviderKind, SubmitTaskOptions, TaskExecutor, DEFAULT_BOT,
 };
@@ -30,7 +30,7 @@ use jeo_bot_types::{
     TaskActivityEvent, TaskState, ThinkingLevel,
 };
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -1655,11 +1655,19 @@ fn default_repl_target(orch: &BotOrchestrator) -> (Option<String>, AskOptions) {
 
 /// In-memory REPL conversation, kept separately for each bot and dropped on exit.
 #[derive(Default)]
-struct ReplHistory(BTreeMap<String, Vec<ChatMessage>>);
+struct ReplHistory {
+    turns: BTreeMap<String, Vec<ChatMessage>>,
+    /// Bots whose turns go back to text of people in a channel.
+    after_channel_text: BTreeSet<String>,
+}
 
 impl ReplHistory {
     fn turns(&self, slug: &str) -> Vec<ChatMessage> {
-        self.0.get(slug).cloned().unwrap_or_default()
+        self.turns.get(slug).cloned().unwrap_or_default()
+    }
+
+    fn has_channel_text(&self, slug: &str) -> bool {
+        self.after_channel_text.contains(slug)
     }
 
     /// Go on from what was said, unless the message goes back to another task (`/followup`).
@@ -1672,7 +1680,7 @@ impl ReplHistory {
     /// Adds one exchange, then drops the oldest exchanges beyond the limits. The newest
     /// exchange is always kept.
     fn record(&mut self, slug: &str, prompt: &str, reply: &str) {
-        let turns = self.0.entry(slug.to_string()).or_default();
+        let turns = self.turns.entry(slug.to_string()).or_default();
         for (role, content) in [("user", prompt), ("assistant", reply)] {
             turns.push(ChatMessage {
                 role: role.to_string(),
@@ -1694,7 +1702,7 @@ impl ReplHistory {
     }
 
     fn clear(&mut self) {
-        self.0.clear();
+        *self = Self::default();
     }
 }
 
@@ -2825,6 +2833,9 @@ fn repl_ask(
             }
             println!("{}", resp.text);
             history.record(slug, prompt, &resp.text);
+            if opts.after_channel_text {
+                history.after_channel_text.insert(slug.to_string());
+            }
         }
         Err(e) => println!("error: {e}"),
     }
@@ -3236,16 +3247,9 @@ fn run_repl_io<R: BufRead, W: Write>(
                                             parent.bot_slug
                                         );
                                     } else {
-                                        opts.history.push(ChatMessage {
-                                            role: "user".to_string(),
-                                            content: parent.prompt,
-                                        });
-                                        if let Some(ans) = parent.result_text {
-                                            opts.history.push(ChatMessage {
-                                                role: "assistant".to_string(),
-                                                content: ans,
-                                            });
-                                        }
+                                        opts.after_channel_text =
+                                            parent.execution_options.has_channel_text();
+                                        opts.history.extend(turns_of_task(parent));
                                         repl_ask(orch, &mut history, slug, body.trim(), &opts);
                                         last_task_id = Some(tid);
                                     }

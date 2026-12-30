@@ -102,6 +102,7 @@ pub(crate) fn create_v11_schema(conn: &Connection) -> Result<(), StoreError> {
 /// What a team run adds to the conversation of its session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunExchange {
+    pub run_id: String,
     pub request: String,
     pub result: Option<String>,
     pub state: DelegationState,
@@ -375,7 +376,7 @@ impl StateDb {
         limit: usize,
     ) -> Result<Vec<RunExchange>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT request_text, result_text, state, created_at, dry_run FROM delegations
+            "SELECT request_text, result_text, state, created_at, dry_run, id FROM delegations
              WHERE session_id = ?1 AND created_at < ?2
              ORDER BY created_at DESC, rowid DESC LIMIT ?3",
         )?;
@@ -388,9 +389,17 @@ impl StateDb {
                 state: DelegationState::parse(&state).unwrap_or(DelegationState::Failed),
                 created_at: r.get(3)?,
                 dry_run: r.get(4)?,
+                run_id: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Whether a run was given text of people in a channel, itself or through one of its tasks.
+    pub fn run_has_channel_text(&self, run_id: &str) -> Result<bool, StoreError> {
+        let mut tasks = self.list_delegation_tasks(run_id)?.into_iter();
+        Ok(self.delegation_chat(run_id)?.channel_text
+            || tasks.any(|t| t.execution_options.has_channel_text()))
     }
 
     /// Record whether an item's result meets its checks. Returns whether that changed anything.

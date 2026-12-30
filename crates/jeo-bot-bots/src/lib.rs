@@ -5,6 +5,7 @@ pub use agent_auth::*;
 pub mod channels;
 pub use channels::*;
 mod chat_history;
+pub use chat_history::turns_of_task;
 pub mod evolve;
 #[cfg(all(test, feature = "test-loopback"))]
 mod no_ai_tests;
@@ -274,6 +275,10 @@ pub struct AskOptions {
     pub after_run: Option<String>,
     /// What the confirmation card of this task says; stored with the task.
     pub card: Option<jeo_bot_types::ConfirmCard>,
+    /// The conversation before the prompt holds text of people in a Slack or Discord channel.
+    /// Found out when a task is submitted; without it the task never gets such text. A screen
+    /// that keeps the conversation itself says it.
+    pub after_channel_text: bool,
     pub progress_tx: Option<std::sync::mpsc::Sender<jeo_bot_types::TaskProgressSignal>>,
 }
 
@@ -1995,7 +2000,7 @@ impl BotOrchestrator {
                 Ok(bot) if bot.paused => Err(BotsError::BotPaused(bot.slug).into()),
                 Ok(bot) => {
                     let origin = room_turn_origin(&db, room_id, opts.origin)?;
-                    let history = chat_history::load_room_history(&db, room_id, 64);
+                    let history = chat_history::load_room_history(&db, room_id, root_human_seq, 64);
                     let total_messages = db.count_room_messages(room_id).ok();
                     let trigger_text = db
                         .room_message_text(handoff.source_seq)

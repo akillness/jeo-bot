@@ -355,6 +355,7 @@ impl PlainTeam {
             opts: SubmitTaskOptions {
                 ask: AskOptions {
                     history: history.turns(slug),
+                    after_channel_text: history.has_channel_text(slug),
                     ..ask.clone()
                 },
                 ..SubmitTaskOptions::default()

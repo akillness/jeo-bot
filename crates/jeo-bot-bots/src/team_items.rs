@@ -1,10 +1,11 @@
 //! One task of a team run: who may run it, how it is created, and what its end means for the
 //! item it worked on. The order of steps is decided in `team_run`.
 
+use crate::chat_history::{recent_context, ChatContext};
 use crate::tasks::{
     ask_options_to_persisted, detect_confirmation_requirement, resolve_task_target_and_mode,
-    ConfirmSpec, CONFIRM_OPT_CANCEL, CONFIRM_OPT_DRY_RUN, CONFIRM_OPT_PROCEED, STOPPED_WITH_JEOBTS,
-    TASK_FAILURE_EVENT,
+    task_title, ConfirmSpec, CONFIRM_OPT_CANCEL, CONFIRM_OPT_DRY_RUN, CONFIRM_OPT_PROCEED,
+    STOPPED_WITH_JEOBTS, TASK_FAILURE_EVENT,
 };
 use crate::team_coding::{agent_words, coding_question, CodingChoice};
 use crate::team_run::{RunFacts, Visit};
@@ -183,7 +184,9 @@ pub(crate) struct ItemStart {
     pub(crate) prompt: String,
     pub(crate) coding: bool,
     pub(crate) mode: Option<ExecutionMode>,
+    /// See `TeamTaskOrder::confirm`.
     pub(crate) confirm: Option<ConfirmSpec>,
+    pub(crate) after_channel_text: bool,
 }
 
 #[derive(Debug)]
@@ -206,7 +209,11 @@ pub(crate) struct TeamTaskOrder<'a> {
     pub(crate) prompt: String,
     pub(crate) coding: bool,
     pub(crate) mode: Option<ExecutionMode>,
+    /// The card without the prompt, which is added when the task is created.
     pub(crate) confirm: Option<ConfirmSpec>,
+    /// The chat before the run, as far as this task gets it or something made from it, holds
+    /// text of people in a channel.
+    pub(crate) after_channel_text: bool,
     /// Key of the canned reply for dry runs.
     pub(crate) mock_key: &'a str,
     /// Why this bot gets the item; stored together with the task.
@@ -331,7 +338,8 @@ impl BotOrchestrator {
         // A dry run never starts a coding agent, not even its planning step.
         let gate = decide_delegation(worker, coding && !run.dry_run, facts.cfg.approval);
         let coding = gate.is_coding();
-        let prompt = team_text::brief(run, item, &self.team_context(db, run));
+        let context = self.team_context(db, run);
+        let prompt = team_text::brief(run, item, &context.text);
         let choice = coding.then(|| CodingChoice::of(worker, &bot));
         let mode = match &choice {
             Some(choice) => Some(choice.mode()),
@@ -342,15 +350,13 @@ impl BotOrchestrator {
         };
         let confirm = if gate.needs_confirm() {
             let agent = choice.map(|c| self.known_coding_agent(&c, &bot));
-            Some(item_question(run, item, &bot, agent, &prompt))
+            Some(item_question(run, item, &bot, agent))
         } else {
             let risk = item_risk(run, item);
             detect_confirmation_requirement(&bot, &risk, false, run.dry_run).map(|spec| {
                 ConfirmSpec {
-                    question: format!("{}\n\n{prompt}", spec.question),
                     card: ConfirmCard {
                         title: clamp_task_title(&item.title),
-                        shows_prompt: true,
                         ..spec.card.clone()
                     },
                     ..spec.without_dry_run()
@@ -370,14 +376,19 @@ impl BotOrchestrator {
             coding,
             mode,
             confirm,
+            after_channel_text: context.channel_text || facts.has_channel_text(),
         })))
     }
 
     /// The last turns of the chat a run belongs to.
-    pub(crate) fn team_context(&self, db: &StateDb, run: &DelegationRun) -> String {
-        match run.session_id.as_deref() {
-            Some(session) => crate::chat_history::recent_context(db, session, &run.created_at),
-            None => db.delegation_chat(&run.id).unwrap_or_default().context,
+    pub(crate) fn team_context(&self, db: &StateDb, run: &DelegationRun) -> ChatContext {
+        if let Some(session) = run.session_id.as_deref() {
+            return recent_context(db, session, &run.created_at);
+        }
+        let chat = db.delegation_chat(&run.id).unwrap_or_default();
+        ChatContext {
+            text: chat.context,
+            channel_text: chat.channel_text,
         }
     }
 
@@ -411,21 +422,25 @@ impl BotOrchestrator {
             mock_replies: mock
                 .map(|text| BTreeMap::from([(bot.slug.clone(), text)]))
                 .unwrap_or_default(),
-            card: order.confirm.as_ref().map(|c| c.card.clone()),
+            after_channel_text: order.after_channel_text,
             ..AskOptions::default()
         };
+        let confirm = order.confirm.map(|c| c.with_prompt(&order.prompt, &ask));
+        if let Some(confirm) = &confirm {
+            ask.card = Some(confirm.card.clone());
+        }
         let mode = resolve_task_target_and_mode(self, bot, &mut ask, order.mode.as_ref())?;
         let (thinking, _) = self.resolve_thinking_level(None, bot)?;
         let input = NewTaskInput {
             bot_slug: bot.slug.clone(),
-            title: order.title,
+            title: task_title(&order.title, &ask),
             prompt: order.prompt,
             mode,
             requested_thinking: thinking,
             parent_task_id: None,
             execution_options: ask_options_to_persisted(&ask),
         };
-        let confirm = order.confirm.as_ref();
+        let confirm = confirm.as_ref();
         let confirm = confirm.map(|c| (c.question.as_str(), c.options.as_slice()));
         let task = match (&order.link, order.route) {
             (DelegatedTaskLink::Item { item_id, lane }, Some(route)) => {
@@ -468,18 +483,16 @@ fn coding_workspace(bot: &BotConfig) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// The card for the owner. It shows the whole brief, because text from the web or from
-/// another bot may be in it, and says whose text that is.
+/// The card for the owner. The brief that is added to it may hold text from the web or from
+/// another bot, so the card says whose text that is.
 fn item_question(
     run: &DelegationRun,
     item: &DelegationItem,
     bot: &BotConfig,
     coding_agent: Option<(Option<CliAgentKind>, Option<String>)>,
-    brief: &str,
 ) -> ConfirmSpec {
     let mut card = ConfirmCard {
         title: clamp_task_title(&item.title),
-        shows_prompt: true,
         ..ConfirmCard::default()
     };
     let mut question = match coding_agent {
@@ -509,7 +522,7 @@ fn item_question(
         card.from_bots = quoted;
     }
     let spec = ConfirmSpec {
-        question: format!("{question}\n\n{brief}"),
+        question,
         options: vec![
             CONFIRM_OPT_PROCEED.to_string(),
             CONFIRM_OPT_DRY_RUN.to_string(),

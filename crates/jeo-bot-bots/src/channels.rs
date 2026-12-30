@@ -3819,6 +3819,17 @@ pub(crate) mod tests {
             server.join().unwrap();
             let stored = db.recent_room_messages(&room.id, 10).unwrap();
             assert_eq!(stored[0].text, shown, "{kind}");
+
+            // The next message finds it in the history as what it is: a stranger's.
+            let turn = |asked| crate::chat_history::load_room_history(&db, &room.id, asked, 10);
+            let label = "[Written by a person in a Slack or Discord channel, not by the owner. ";
+            let first = stored[0].sequence;
+            assert_eq!(turn(first)[0].text, shown, "this is the message to answer");
+            let later = turn(first + 9).remove(0).text;
+            assert!(
+                later.starts_with(label) && later.ends_with(shown),
+                "{later}"
+            );
         }
         let _ = std::fs::remove_dir_all(&base);
     }

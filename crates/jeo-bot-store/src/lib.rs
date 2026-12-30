@@ -6644,7 +6644,6 @@ impl StateDb {
                 "confirmation options must contain 1..={MAX_CONFIRM_OPTIONS} entries"
             )));
         }
-        let safe_question = redact_secrets(question).text;
         let options_value = redact_json_value(&serde_json::Value::Array(
             options
                 .iter()
@@ -6671,6 +6670,7 @@ impl StateDb {
                     )));
                 }
             }
+            let safe_question = question_to_store(question, &current.prompt, &current.prompt);
             let changed = conn.execute(
                 "UPDATE tasks
                  SET state = 'needs_confirm', stage = 'needs_confirm',
@@ -6748,7 +6748,7 @@ impl StateDb {
         let mode = redact_secrets(mode_trimmed).text;
         let requested_thinking = input.requested_thinking.as_str().to_string();
         let exec_options_json = encode_redacted_task_options(&input.execution_options)?;
-        let safe_question = redact_secrets(question).text;
+        let safe_question = question_to_store(question, &input.prompt, &prompt);
         let safe_options: Vec<String> = options.iter().map(|o| redact_secrets(o).text).collect();
         let options_json = serde_json::to_string(&safe_options)?;
         let parent_i64 = input
@@ -7790,6 +7790,16 @@ pub struct NewTaskInput {
     pub requested_thinking: ThinkingLevel,
     pub parent_task_id: Option<u64>,
     pub execution_options: TaskExecutionOptions,
+}
+
+/// `question` without secrets. When it ends with the prompt, it ends with `stored` afterwards,
+/// which is what the agent gets: the same text may be redacted in another way once something
+/// stands before it, and the owner has to read the text that runs.
+fn question_to_store(question: &str, prompt: &str, stored: &str) -> String {
+    match question.strip_suffix(prompt) {
+        Some(head) if !prompt.is_empty() => redact_secrets(head).text + stored,
+        _ => redact_secrets(question).text,
+    }
 }
 
 fn encode_redacted_task_options(opts: &TaskExecutionOptions) -> Result<Option<String>, StoreError> {
@@ -9898,6 +9908,7 @@ mod tests {
             after_run: None,
             delegation: None,
             card: None,
+            after_channel_text: false,
         };
         let created = db
             .create_task(NewTaskInput {
@@ -10227,6 +10238,33 @@ mod tests {
 
         db.release_lease(&format!("task-run:{}", dry.id)).unwrap();
         db.release_lease(&format!("task-run:{}", live.id)).unwrap();
+    }
+
+    /// A key in the first line hides that line only, on the card as in the prompt.
+    #[test]
+    fn a_question_ends_with_the_prompt_that_runs() {
+        let db = StateDb::open_in_memory().unwrap();
+        let key = "-----BEGIN PRIVATE KEY-----";
+        let prompt = format!(
+            "{key}{}-----END PRIVATE KEY-----\nthen go on",
+            "a".repeat(99)
+        );
+        let input = NewTaskInput {
+            bot_slug: "ops".into(),
+            title: key.into(),
+            prompt: prompt.clone(),
+            mode: "auto".into(),
+            requested_thinking: ThinkingLevel::Auto,
+            parent_task_id: None,
+            execution_options: TaskExecutionOptions::default(),
+        };
+        let question = format!("Go on with {key}aaa\n\n{prompt}");
+        let task = db.create_task_needing_confirm(input, &question, &["Yes".into()]);
+        let task = task.unwrap();
+        assert!(task.prompt.ends_with("\nthen go on") && !task.prompt.contains("aaa"));
+        let shown = task.confirm_question.unwrap();
+        assert!(shown.ends_with(&task.prompt), "{shown}");
+        assert!(!shown.contains("aaa"), "{shown}");
     }
 
     #[test]

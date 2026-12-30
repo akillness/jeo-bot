@@ -154,6 +154,7 @@ fn the_latest_run_of_a_chat_respects_a_reset() {
     assert_eq!(latest(0), None);
     let chat = RunChat {
         context: "Owner: my password=hunter2 is weak\nAnswer: yes".into(),
+        channel_text: true,
         parent_task_id: Some(7),
         after_run: Some("run-0".into()),
     };
@@ -163,6 +164,7 @@ fn the_latest_run_of_a_chat_respects_a_reset() {
     let stored = db.delegation_chat(&run.id).unwrap();
     assert_eq!(stored.parent_task_id, Some(7));
     assert_eq!(stored.after_run.as_deref(), Some("run-0"));
+    assert!(stored.channel_text && db.run_has_channel_text(&run.id).unwrap());
     assert!(stored.context.ends_with("Answer: yes"));
     assert!(!stored.context.contains("hunter2"));
     assert_eq!(latest(100).as_ref(), Some(&run.id), "nothing has run yet");
@@ -202,4 +204,11 @@ fn the_latest_run_of_a_chat_respects_a_reset() {
     finish(own.id);
     assert_eq!(answer(0), Some(own.id));
     assert_eq!(answer(own.id), None);
+
+    // Nor what it told somebody in a Slack or Discord channel.
+    let mut asked = task_for("host");
+    asked.execution_options.origin = Some(jeo_bot_types::RequestOrigin::Channel);
+    let asked = db.create_task(asked).unwrap();
+    finish(asked.id);
+    assert_eq!(answer(0), Some(own.id));
 }

@@ -603,14 +603,15 @@ const HANGUL = /[\uac00-\ud7a3]/;
 
 test("the question before files are changed is in the language of the page", () => {
   const world = { state: { pendingConfirm: new Set() } };
-  const shown = (task, lang) => pageParts([...BASICS, "confirmText", "confirmChoiceText"], world, lang).page.confirmText(task);
+  const shown = (task, lang) => pageParts([...BASICS, "isChannelTask", "confirmText", "confirmChoiceText"], world, lang).page.confirmText(task);
   const task = {
     bot_slug: "dalkak",
     confirm_question: "Confirm coding execution for @dalkak using codex/gpt-5.4 in workspace /w/app: Fix the parser",
     confirm_card: {
       kind: "coding", title: "Fix the parser", agent: "codex", model: "gpt-5.4", folder: "/w/app",
       from_channel: true, text: "Fix the parser\nand look at $& too"
-    }
+    },
+    execution_options: { origin: "channel" }
   };
   for (const lang of ["en", "ko"]) {
     const text = shown(task, lang);
@@ -620,6 +621,12 @@ test("the question before files are changed is in the language of the page", () 
     assert.equal(HANGUL.test(head), lang === "ko");
     assert.ok(!head.includes("Confirm coding"), head);
     assert.ok(!/[{}]/.test(head), "every placeholder is filled");
+  }
+
+  // The owner wrote this one, after something that a stranger wrote.
+  for (const [lang, before] of [["en", /^The conversation before it contains text from people in a Slack/m], ["ko", /^앞선 대화에 Slack/m]]) {
+    assert.match(shown({ ...task, execution_options: {} }, lang), before);
+    assert.doesNotMatch(shown(task, lang), before);
   }
 
   // The agent may only be known when the part starts.
@@ -637,6 +644,21 @@ test("the question before files are changed is in the language of the page", () 
   assert.equal(shown({ ...task, confirm_card: undefined }, "ko"), task.confirm_question);
 });
 
+test("a message does not follow the task of a stranger by itself", () => {
+  const state = { tasksById: new Map(), replyParentId: null, parentClearedAfterId: 0 };
+  const world = { state, getSelectedBotObj: () => ({ slug: "tok" }), getActiveSession: () => null, isTeamTask: () => false };
+  const { page } = pageParts([...BASICS, "isChannelTask", "resolveComposerParentId"], world);
+  const add = (id, options) => state.tasksById.set(id, { id, bot_slug: "tok", state: "done", execution_options: options });
+  add(3, {});
+  add(4, { origin: "channel" });
+  assert.equal(page.resolveComposerParentId(), 3);
+  state.replyParentId = 4;
+  assert.equal(page.resolveComposerParentId(), 4, "the owner chose it");
+  state.replyParentId = null;
+  state.tasksById.delete(3);
+  assert.equal(page.resolveComposerParentId(), null);
+});
+
 test("the choices of a confirmation are translated and keep their numbers", () => {
   const sent = [];
   const world = {
@@ -644,7 +666,7 @@ test("the choices of a confirmation are translated and keep their numbers", () =
     appendTeamBrief: () => {}
   };
   world.document = { createElement: (tag) => new FakeNode(tag), createTextNode: (text) => Object.assign(new FakeNode("#text"), { text }), activeElement: null };
-  const { page } = pageParts([...BASICS, "confirmText", "confirmChoiceText", "buildConfirmCard"], world, "ko");
+  const { page } = pageParts([...BASICS, "isChannelTask", "confirmText", "confirmChoiceText", "buildConfirmCard"], world, "ko");
   const card = page.buildConfirmCard({
     id: 5, bot_slug: "dalkak", title: "Fix it", confirm_card: { kind: "coding", title: "Fix it" },
     confirm_options: ["Proceed as requested", "Run read-only / dry-run instead", "Cancel task", "Ask @kim"]

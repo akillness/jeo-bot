@@ -366,6 +366,7 @@
       confirmFolder: "Folder: {folder}",
       confirmTitle: "Task: {title}",
       confirmFromChannel: "Contains text from people in a Slack or Discord channel.",
+      confirmAfterChannel: "The conversation before it contains text from people in a Slack or Discord channel.",
       confirmFromBots: "Contains text from {bots}.",
       confirmOptProceed: "Proceed as requested",
       confirmOptDryRun: "Run read-only / dry-run instead",
@@ -962,6 +963,7 @@
       confirmFolder: "폴더: {folder}",
       confirmTitle: "작업: {title}",
       confirmFromChannel: "Slack이나 Discord 채널에서 다른 사람이 쓴 글이 들어 있습니다.",
+      confirmAfterChannel: "앞선 대화에 Slack이나 Discord 채널에서 다른 사람이 쓴 글이 들어 있습니다.",
       confirmFromBots: "다른 봇이 쓴 글이 들어 있습니다: {bots}",
       confirmOptProceed: "요청대로 진행",
       confirmOptDryRun: "파일은 바꾸지 않고 시험 실행",
@@ -5198,6 +5200,11 @@
     });
   }
 
+  /* A person in a Slack or Discord channel wrote this task. */
+  function isChannelTask(task) {
+    return Boolean(task.execution_options && task.execution_options.origin === "channel");
+  }
+
   /* The question of a card in the language of the page, built from the facts of the server. A
      question without facts is shown as it is. */
   function confirmText(task) {
@@ -5209,7 +5216,7 @@
       lines.push(tf("confirmFolder", { folder: card.folder }));
     }
     // Before the text itself, which may be long and written by a stranger.
-    if (card.from_channel) lines.push(t("confirmFromChannel"));
+    if (card.from_channel) lines.push(t(isChannelTask(task) ? "confirmFromChannel" : "confirmAfterChannel"));
     if (card.from_bots) lines.push(tf("confirmFromBots", { bots: card.from_bots.join(", ") }));
     lines.push(tf("confirmTitle", { title: card.title }));
     return lines.join("\n") + (card.text ? "\n\n" + card.text : "");
@@ -5297,6 +5304,8 @@
     const sess = getActiveSession();
     state.tasksById.forEach(function (task) {
       if (!task || task.bot_slug !== bot.slug || task.state !== "done" || Number(task.id || 0) <= cutoff || isTeamTask(task)) return;
+      // The owner may pick such a task, but a message of theirs does not follow it by itself.
+      if (isChannelTask(task)) return;
       if (sess && sess.kind !== "room" && String(task.session_id || "") !== String(sess.id)) return;
       if (!sess && task.session_id) return;
       if (!latest || Number(task.id) > Number(latest.id)) latest = task;

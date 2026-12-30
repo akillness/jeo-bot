@@ -1,7 +1,7 @@
 //! Bounded multi-task executor and `NeedsConfirm` inbox backed by SQLite
 //! (`tasks` / `task_events`) and the `task_fsm` Rattle mirror.
 
-use crate::chat_history::load_chat_history;
+use crate::chat_history::{load_chat_history, ChatPlace};
 use crate::team_coding::{coding_model, coding_question};
 use crate::team_text::code;
 use crate::{team_coordinator, AskOptions, BotOrchestrator, BotsError, CancelToken};
@@ -70,7 +70,34 @@ impl ConfirmSpec {
         self.options.retain(|label| label != CONFIRM_OPT_DRY_RUN);
         self
     }
+
+    /// Finish the card: say whether strangers wrote some of what the agent gets, and show the
+    /// whole `prompt`, unless its one line on the card is all of it. The store keeps the prompt
+    /// at the end of the question the same as the one that runs.
+    pub(crate) fn with_prompt(mut self, prompt: &str, ask: &AskOptions) -> Self {
+        let note = if ask.origin == RequestOrigin::Channel {
+            Some(FROM_CHANNEL)
+        } else {
+            ask.after_channel_text.then_some(AFTER_CHANNEL_TEXT)
+        };
+        if let Some(note) = note {
+            self.question += &format!("\n{note}");
+            self.card.from_channel = true;
+        }
+        // The question of a risky task has no line about the task.
+        if self.card.kind == ConfirmKind::Risky || self.card.title != prompt {
+            self.question += &format!("\n\n{prompt}");
+            self.card.shows_prompt = true;
+        }
+        self
+    }
 }
+
+/// Said on a card about text from Slack or Discord.
+const FROM_CHANNEL: &str = "Contains text from people in a Slack or Discord channel.";
+/// The same when the owner wrote the text and strangers what came before it.
+const AFTER_CHANNEL_TEXT: &str =
+    "The conversation before it contains text from people in a Slack or Discord channel.";
 
 /// Deterministic check for prompts that should pause in `NeedsConfirm` before executing.
 /// Avoids false positives on benign informational questions.
@@ -169,12 +196,6 @@ impl BotOrchestrator {
             coding.as_ref().and_then(|(_, model, _)| model.as_deref()),
             folder.as_deref(),
         )?;
-        if ask.origin == RequestOrigin::Channel {
-            // The first line is cut, and a stranger may have written the rest of it.
-            spec.question += &format!("\n{FROM_CHANNEL}\n\n{prompt}");
-            spec.card.from_channel = true;
-            spec.card.shows_prompt = true;
-        }
         if let Some((agent, model, folder)) = coding {
             spec.card.agent = agent.map(|a| a.as_str().to_string());
             spec.card.model = model.clone();
@@ -188,13 +209,11 @@ impl BotOrchestrator {
                 *mode = ExecutionMode::agent(agent, model).to_string();
             }
         }
+        let spec = spec.with_prompt(prompt, ask);
         ask.card = Some(spec.card.clone());
         Some(spec)
     }
 }
-
-/// Said on a card about text from Slack or Discord.
-const FROM_CHANNEL: &str = "Contains text from people in a Slack or Discord channel.";
 
 /// Where a coding task of this bot changes files.
 fn coding_folder(bot: &BotConfig, ask: &AskOptions) -> PathBuf {
@@ -302,6 +321,7 @@ pub(crate) fn ask_options_to_persisted(ask: &AskOptions) -> TaskExecutionOptions
         // Filled in by `StateDb::create_delegated_task`.
         delegation: None,
         card: ask.card.clone(),
+        after_channel_text: ask.after_channel_text,
     }
 }
 
@@ -425,11 +445,12 @@ fn coding_must_ask(
     Ok(gate.needs_confirm)
 }
 
-/// The title says where a text comes from that the owner did not write.
-fn task_title(text: &str, ask: &AskOptions) -> String {
-    clamp_task_title(&match ask.origin {
-        RequestOrigin::Channel => format!("[channel] {text}"),
-        _ => text.to_string(),
+/// The title says when people in a channel wrote some of what the agent gets.
+pub(crate) fn task_title(text: &str, ask: &AskOptions) -> String {
+    let mark = ask.origin == RequestOrigin::Channel || ask.after_channel_text;
+    clamp_task_title(&match mark {
+        true => format!("[channel] {text}"),
+        false => text.to_string(),
     })
 }
 
@@ -682,6 +703,20 @@ impl TaskExecutor {
             .resolve_thinking_level(ask.thinking, &bot)?;
         ask.dry_run = ask.dry_run || self.shared.executor_dry_run;
         let must_ask = opts.require_confirm || coding_must_ask(&bot, &ask, opts.http_origin)?;
+        let db = self.shared.orch.home.open_db()?;
+        validate_same_bot_parent(&db, &bot.slug, opts.parent_task_id)?;
+        let session_id = opts
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let place = ChatPlace {
+            bot_slug: &bot.slug,
+            parent: opts.parent_task_id,
+            after_run: ask.after_run.as_deref(),
+            session: session_id,
+        };
+        ask.after_channel_text |= place.has_channel_text(&db);
         let text = (trimmed_prompt, trimmed_prompt);
         let orch = &self.shared.orch;
         let confirm_spec = orch.card_for(&bot, text, must_ask, &mut ask, &mut mode);
@@ -697,13 +732,6 @@ impl TaskExecutor {
             execution_options,
         };
 
-        let db = self.shared.orch.home.open_db()?;
-        validate_same_bot_parent(&db, &bot.slug, opts.parent_task_id)?;
-        let session_id = opts
-            .session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
         if let Some(sid) = session_id {
             let sess = db
                 .get_session(sid)?
@@ -1157,6 +1185,7 @@ fn reconstruct_ask_options_from_task(task: &TaskRecord) -> AskOptions {
         confirm_owner: task.execution_options.confirm_owner,
         origin: task.execution_options.origin.unwrap_or_default(),
         after_run: task.execution_options.after_run.clone(),
+        after_channel_text: task.execution_options.after_channel_text,
         ..Default::default()
     };
     if !task.mode.trim().eq_ignore_ascii_case("auto") {
@@ -1841,6 +1870,20 @@ impl BotOrchestrator {
         let mut mode = resolve_task_target_and_mode(self, &bot, ask, opts.mode.as_ref())?;
         let (resolved_thinking, _src) = self.resolve_thinking_level(ask.thinking, &bot)?;
         let must_ask = opts.require_confirm || coding_must_ask(&bot, ask, opts.http_origin)?;
+        let db = self.home.open_db()?;
+        validate_same_bot_parent(&db, &bot.slug, opts.parent_task_id)?;
+        let session_id = opts
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let place = ChatPlace {
+            bot_slug: &bot.slug,
+            parent: opts.parent_task_id,
+            after_run: ask.after_run.as_deref(),
+            session: session_id,
+        };
+        ask.after_channel_text |= place.has_channel_text(&db);
         let confirm_spec = self.card_for(&bot, (trimmed, trimmed), must_ask, ask, &mut mode);
         let title = task_title(opts.title.as_deref().unwrap_or(trimmed), ask);
         let execution_options = ask_options_to_persisted(ask);
@@ -1853,13 +1896,6 @@ impl BotOrchestrator {
             parent_task_id: opts.parent_task_id,
             execution_options,
         };
-        let db = self.home.open_db()?;
-        validate_same_bot_parent(&db, &bot.slug, opts.parent_task_id)?;
-        let session_id = opts
-            .session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
         if let Some(sid) = session_id {
             let sess = db
                 .get_session(sid)?

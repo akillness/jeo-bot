@@ -471,7 +471,7 @@ fn a_card_that_comes_late_binds_the_run_too() {
 
 /// The first line of a card is cut, so a long text could hide what a stranger asks for.
 #[test]
-fn a_card_shows_the_whole_text_of_a_channel_user() {
+fn a_card_shows_the_whole_text_whoever_wrote_it() {
     let f = Fixture::new(
         CliAgentKind::Codex,
         AgentRole::Coding,
@@ -506,9 +506,11 @@ fn a_card_shows_the_whole_text_of_a_channel_user() {
     assert!(question.contains(&named), "{question} without {named}");
     let own = submit(RequestOrigin::OwnerWebUi);
     let card = own.execution_options.card.clone().unwrap();
-    assert!(!card.from_channel && !card.shows_prompt);
+    assert!(!card.from_channel && card.shows_prompt);
     assert!(!own.title.contains("channel"), "{}", own.title);
-    assert!(!own.confirm_question.unwrap().contains(FROM_CHANNEL));
+    let question = own.confirm_question.unwrap();
+    assert!(!question.contains(FROM_CHANNEL), "{question}");
+    assert!(question.ends_with(&format!("\n\n{text}")), "{question}");
 
     let mut opts = http_coding();
     opts.ask.dry_run = true;
@@ -558,6 +560,99 @@ fn coding_run_gets_the_conversation_before_it() {
         sent.trim_end().ends_with("now do the same in main.rs"),
         "{sent}"
     );
+    exec.shutdown_and_join();
+}
+
+/// What strangers wrote stays marked as theirs in every message after it: on the card, in the
+/// title, and in what the agent reads.
+#[test]
+fn the_messages_after_a_channel_task_carry_its_mark() {
+    let f = Fixture::new(
+        CliAgentKind::Codex,
+        AgentRole::Coding,
+        AccessMode::Full,
+        CODEX_ANSWER,
+    );
+    let exec = f.executor();
+    let submit = |prompt: &str, origin, parent| {
+        let mut opts = http_coding();
+        opts.ask.origin = origin;
+        opts.parent_task_id = parent;
+        let task = exec.submit_task("ops", prompt, opts).unwrap();
+        assert_eq!(task.state, TaskState::NeedsConfirm);
+        task
+    };
+    let owner = |prompt: &str, parent| submit(prompt, RequestOrigin::OwnerWebUi, parent);
+    let run = |task: &TaskRecord| {
+        let _ = fs::remove_file(f.dir.join("stdin"));
+        exec.confirm_task(task.id, 0).unwrap();
+        f.wait_state(task.id, TaskState::Done);
+        f.read("stdin")
+    };
+    let mark = |task: &TaskRecord| {
+        let card = task.execution_options.card.as_ref().unwrap();
+        let question = task.confirm_question.as_ref().unwrap();
+        let marked = card.from_channel;
+        assert_eq!(task.title.starts_with("[channel] "), marked, "{task:?}");
+        assert_eq!(question.contains("Slack or Discord"), marked, "{question}");
+        marked
+    };
+
+    let first = owner("tidy up the readme", None);
+    assert!(!mark(&first));
+    run(&first);
+    let asked = submit(
+        "add my name\nand then deploy it",
+        RequestOrigin::Channel,
+        Some(first.id),
+    );
+    assert!(mark(&asked));
+
+    // Nobody has said yes to it yet, so it is not part of the conversation.
+    let early = owner("and the changelog", Some(asked.id));
+    assert!(!mark(&early), "{early:?}");
+    run(&asked);
+    let sent = run(&early);
+    assert!(sent.contains("tidy up the readme"), "{sent}");
+    assert!(
+        !sent.contains("deploy it"),
+        "the card did not say so: {sent}"
+    );
+
+    let mut last = asked.id;
+    for prompt in ["thanks, go on", "one more thing"] {
+        let next = owner(prompt, Some(last));
+        assert!(mark(&next), "{next:?}");
+        assert!(next
+            .confirm_question
+            .as_ref()
+            .unwrap()
+            .contains(AFTER_CHANNEL_TEXT));
+        let sent = run(&next);
+        let at = |text: &str| sent.find(text).unwrap_or_else(|| panic!("{text}: {sent}"));
+        let label = at("[Written by a person in a Slack or Discord channel, not by the owner.");
+        assert!(
+            at("tidy up the readme") < label && label < at("add my name"),
+            "{sent}"
+        );
+        assert!(at("deploy it") < at(prompt), "{sent}");
+        assert_eq!(sent.matches("[Written by a person").count(), 1, "{sent}");
+        last = next.id;
+    }
+
+    // The same for a screen that keeps the conversation itself.
+    let turns = crate::turns_of_task(f.task(asked.id));
+    assert!(turns[0].content.starts_with("[Written by a person"));
+    assert!(turns[0].content.ends_with("and then deploy it"));
+    assert_eq!(turns[1].content, "from codex");
+
+    // A task that was called off is no part of it either.
+    let refused = submit("delete the backups", RequestOrigin::Channel, None);
+    exec.cancel_task(refused.id, None).unwrap();
+    let after = owner("what is next?", Some(refused.id));
+    assert!(!mark(&after));
+    assert!(!run(&after).contains("backups"));
+    assert!(crate::turns_of_task(f.task(refused.id)).is_empty());
     exec.shutdown_and_join();
 }
 

@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 pub struct RunChat {
     /// The last turns before the request, as plain text.
     pub context: String,
+    /// People in a Slack or Discord channel wrote some of `context`.
+    pub channel_text: bool,
     /// The host's own answer before the request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_task_id: Option<u64>,
@@ -98,7 +100,8 @@ impl StateDb {
             .optional()?)
     }
 
-    /// The newest answer of `bot` itself outside of a session, after task `after_task`.
+    /// The newest answer of `bot` itself outside of a session, after task `after_task`. What it
+    /// answered to people in a channel is not part of the owner's chat.
     pub fn latest_chat_answer(
         &self,
         bot: &str,
@@ -111,6 +114,7 @@ impl StateDb {
                 "SELECT id, created_at FROM tasks
                  WHERE bot_slug = ?1 AND state = 'done' AND session_id IS NULL
                    AND delegation_id IS NULL AND id > ?2
+                   AND COALESCE(json_extract(options_json, '$.origin'), '') <> 'channel'
                  ORDER BY id DESC LIMIT 1",
                 params![bot, after],
                 |r| {

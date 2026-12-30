@@ -1375,11 +1375,24 @@ pub struct TaskExecutionOptions {
     /// What `confirm_question` says, for a page that asks in another language.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card: Option<ConfirmCard>,
+    /// The conversation before the prompt holds text of people in a Slack or Discord channel.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub after_channel_text: bool,
 }
 
 impl TaskExecutionOptions {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// A person in a channel wrote the prompt.
+    pub fn is_from_channel(&self) -> bool {
+        self.origin == Some(RequestOrigin::Channel)
+    }
+
+    /// A person in a channel wrote some of what the agent gets.
+    pub fn has_channel_text(&self) -> bool {
+        self.is_from_channel() || self.after_channel_text
     }
 }
 
@@ -1401,7 +1414,8 @@ pub struct ConfirmCard {
     /// Coding only: where files change, shortened like in the question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
-    /// The text comes from people in a Slack or Discord channel.
+    /// Text of people in a Slack or Discord channel is part of the prompt, or of the
+    /// conversation before it.
     #[serde(default)]
     pub from_channel: bool,
     /// The bots whose answers are part of the text.

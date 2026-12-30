@@ -220,8 +220,10 @@ impl BotOrchestrator {
         let parent = chat.opts.parent_task_id;
         let after_run = ask.after_run.clone();
         let db = self.home.open_db()?;
+        let context = linked_context(&db, host, &ask.history, parent, after_run.as_deref());
         Ok(RunChat {
-            context: linked_context(&db, host, &ask.history, parent, after_run.as_deref()),
+            context: context.text,
+            channel_text: context.channel_text || ask.after_channel_text,
             parent_task_id: parent,
             after_run,
         })

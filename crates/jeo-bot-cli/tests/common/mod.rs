@@ -70,10 +70,12 @@ while [ $# -gt 0 ]; do [ "$1" = -o ] && echo 'High at noon.' > "$2"; shift; done
         String::from_utf8(out.stdout).unwrap()
     }
 
+    #[allow(dead_code)]
     pub fn json(&self, args: &[&str]) -> Value {
         serde_json::from_str(&self.ok(args)).unwrap()
     }
 
+    #[allow(dead_code)]
     pub fn fails(&self, args: &[&str]) -> String {
         let out = self.output(args);
         assert!(!out.status.success(), "{args:?} should fail");
