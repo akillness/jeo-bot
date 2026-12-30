@@ -15,6 +15,8 @@ pub const BOT_AVATAR_IDS: [&str; 8] = [
 
 pub const TEAM_CONFIG_VERSION: u32 = 1;
 pub const HOSTING_CONFIG_VERSION: u32 = 1;
+/// The ports that phone access may take, in the order they are tried.
+pub const PHONE_HTTPS_PORTS: [u16; 4] = [443, 8443, 9443, 10443];
 pub const MAX_TEAM_WORKERS: usize = 16;
 pub const MAX_TEAM_ITEMS: u8 = 8;
 pub const MAX_TEAM_PARALLEL: u8 = 3;
@@ -890,6 +892,9 @@ pub struct HostingConfigFile {
     pub device_ttl_days: u16,
     pub run_schedules: bool,
     pub resume_channels: bool,
+    /// Set while `public_origin` is an address that JeoBts set up in Tailscale.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phone: Option<PhoneAccess>,
     pub updated_at: String,
 }
 
@@ -901,8 +906,41 @@ impl Default for HostingConfigFile {
             device_ttl_days: 30,
             run_schedules: false,
             resume_channels: false,
+            phone: None,
             updated_at: String::new(),
         }
+    }
+}
+
+/// Phone access through Tailscale, as part of `hosting.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneAccess {
+    /// The name of this computer in Tailscale.
+    pub host: String,
+    /// One of `PHONE_HTTPS_PORTS`.
+    pub https_port: u16,
+    /// Where JeoBts listens on this computer.
+    pub local_port: u16,
+    /// JeoBts made the entry in Tailscale, so it may change and remove it.
+    pub made_here: bool,
+    /// Only visitors with the Tailscale account `owner` get an answer.
+    pub only_me: bool,
+    /// The first 32 hex characters of the SHA-256 of the account name; empty if it is unknown.
+    pub owner: String,
+}
+
+impl PhoneAccess {
+    /// The address of the phone, which is also the `public_origin`.
+    pub fn origin(&self) -> String {
+        https_origin(&self.host, self.https_port)
+    }
+}
+
+/// `https://host[:port]` the way a browser writes it in `Origin`.
+pub fn https_origin(host: &str, port: u16) -> String {
+    match port {
+        443 => format!("https://{host}"),
+        _ => format!("https://{host}:{port}"),
     }
 }
 
@@ -1184,6 +1222,20 @@ mod tests {
         assert_eq!(cfg.public_origin, None);
         assert_eq!(cfg.device_ttl_days, 30);
         assert!(!cfg.run_schedules && !cfg.resume_channels);
+        // A file without phone access looks as it did before there was any.
+        assert_eq!(cfg.phone, None);
+        assert!(!serde_json::to_string(&cfg).expect("ser").contains("phone"));
+    }
+
+    #[test]
+    fn phone_access_leaves_out_the_default_port() {
+        let mut phone: PhoneAccess = serde_json::from_str(
+            r#"{"host":"my-mac.example.ts.net","https_port":443,"local_port":4789,"made_here":true,"only_me":true,"owner":""}"#,
+        )
+        .expect("phone block");
+        assert_eq!(phone.origin(), "https://my-mac.example.ts.net");
+        phone.https_port = 8443;
+        assert_eq!(phone.origin(), "https://my-mac.example.ts.net:8443");
     }
 
     #[test]

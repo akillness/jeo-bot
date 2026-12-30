@@ -3,14 +3,15 @@
 
 use crate::policy_gate::{assert_no_raw_bot_secrets, validate_bot_slug, PolicyGateError};
 use jeo_bot_types::{
-    parse_execution_mode, HostingConfigFile, RouteRule, TeamApproval, TeamConfigFile, TeamWorker,
-    WorkerPool, BOT_AVATAR_IDS, HOSTING_CONFIG_VERSION, HOST_TARGET, MAX_DEVICE_TTL_DAYS,
-    MAX_OUTLIER_FAILURES, MAX_OUTLIER_REST_SECS, MAX_RULE_TARGETS, MAX_RULE_TERMS,
-    MAX_RULE_TERM_CHARS, MAX_TEAM_INSTRUCTIONS_CHARS, MAX_TEAM_ITEMS, MAX_TEAM_ITEM_TIMEOUT_SECS,
-    MAX_TEAM_NAME_CHARS, MAX_TEAM_PARALLEL, MAX_TEAM_POOLS, MAX_TEAM_PRIORITY, MAX_TEAM_RETRIES,
-    MAX_TEAM_RULES, MAX_TEAM_SKILL_CHARS, MAX_TEAM_WORKERS, MAX_TEAM_WORKER_HINT_CHARS,
-    MAX_TEAM_WORKER_SKILLS, MAX_TEAM_WORKER_TITLE_CHARS, MIN_DEVICE_TTL_DAYS,
-    MIN_OUTLIER_REST_SECS, MIN_TEAM_ITEM_TIMEOUT_SECS, TEAM_CONFIG_VERSION, TEAM_POOL,
+    parse_execution_mode, HostingConfigFile, PhoneAccess, RouteRule, TeamApproval, TeamConfigFile,
+    TeamWorker, WorkerPool, BOT_AVATAR_IDS, HOSTING_CONFIG_VERSION, HOST_TARGET,
+    MAX_DEVICE_TTL_DAYS, MAX_OUTLIER_FAILURES, MAX_OUTLIER_REST_SECS, MAX_RULE_TARGETS,
+    MAX_RULE_TERMS, MAX_RULE_TERM_CHARS, MAX_TEAM_INSTRUCTIONS_CHARS, MAX_TEAM_ITEMS,
+    MAX_TEAM_ITEM_TIMEOUT_SECS, MAX_TEAM_NAME_CHARS, MAX_TEAM_PARALLEL, MAX_TEAM_POOLS,
+    MAX_TEAM_PRIORITY, MAX_TEAM_RETRIES, MAX_TEAM_RULES, MAX_TEAM_SKILL_CHARS, MAX_TEAM_WORKERS,
+    MAX_TEAM_WORKER_HINT_CHARS, MAX_TEAM_WORKER_SKILLS, MAX_TEAM_WORKER_TITLE_CHARS,
+    MIN_DEVICE_TTL_DAYS, MIN_OUTLIER_REST_SECS, MIN_TEAM_ITEM_TIMEOUT_SECS, PHONE_HTTPS_PORTS,
+    TEAM_CONFIG_VERSION, TEAM_POOL,
 };
 use std::fmt::Display;
 use std::ops::RangeInclusive;
@@ -276,10 +277,35 @@ pub fn validate_hosting_config(cfg: &HostingConfigFile) -> Result<(), TeamPolicy
         MIN_DEVICE_TTL_DAYS..=MAX_DEVICE_TTL_DAYS,
     )
     .map_err(|e| bad_hosting("days", e))?;
-    match &cfg.public_origin {
-        Some(origin) => check_public_origin(origin),
-        None => Ok(()),
+    if let Some(origin) = &cfg.public_origin {
+        check_public_origin(origin)?;
     }
+    if let Some(phone) = &cfg.phone {
+        check_phone_access(phone, cfg.public_origin.as_deref())
+            .map_err(|e| bad_hosting("file", format!("phone: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Only JeoBts writes this block, always together with the address it belongs to.
+fn check_phone_access(phone: &PhoneAccess, public_origin: Option<&str>) -> Result<(), String> {
+    if !PHONE_HTTPS_PORTS.contains(&phone.https_port) {
+        return Err(format!(
+            "https_port must be one of {PHONE_HTTPS_PORTS:?} (found {})",
+            phone.https_port
+        ));
+    }
+    if phone.local_port == 0 {
+        return Err("local_port must not be 0".to_string());
+    }
+    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    if !(phone.owner.is_empty() || phone.owner.len() == 32 && phone.owner.bytes().all(hex)) {
+        return Err("owner must be empty or 32 lower-case hex characters".to_string());
+    }
+    if phone.host.contains(':') || public_origin != Some(phone.origin().as_str()) {
+        return Err("host and https_port must give public_origin".to_string());
+    }
+    Ok(())
 }
 
 fn bad_hosting(reason: &'static str, message: impl Into<String>) -> TeamPolicyError {
@@ -790,6 +816,57 @@ mod tests {
             "https://bots.example.com:8443"
         );
         assert!(hosting(&normalize_public_origin("https://bots.example.com/app/")).is_err());
+    }
+
+    #[test]
+    fn a_phone_block_must_fit_its_address() {
+        let good = PhoneAccess {
+            host: "my-mac.example.ts.net".into(),
+            https_port: 8443,
+            local_port: 4789,
+            made_here: true,
+            only_me: true,
+            owner: "0123456789abcdef0123456789abcdef".into(),
+        };
+        let check = |origin: Option<&str>, change: fn(&mut PhoneAccess)| {
+            let mut phone = good.clone();
+            change(&mut phone);
+            validate_hosting_config(&HostingConfigFile {
+                public_origin: origin.map(str::to_string),
+                phone: Some(phone),
+                ..HostingConfigFile::default()
+            })
+        };
+        let origin = Some("https://my-mac.example.ts.net:8443");
+        assert_eq!(check(origin, |_| {}), Ok(()));
+        assert_eq!(check(origin, |p| p.owner.clear()), Ok(()));
+        let bad: [(Option<&str>, fn(&mut PhoneAccess)); 10] = [
+            (None, |_| {}),
+            (Some("https://my-mac.example.ts.net"), |_| {}),
+            (Some("https://bots.example.com:8443"), |_| {}),
+            (origin, |p| p.host = "My-Mac.example.ts.net".into()),
+            (Some("https://my-mac.example.ts.net:4443"), |p| {
+                p.https_port = 4443
+            }),
+            (origin, |p| {
+                p.host.push_str(":8443");
+                p.https_port = 443;
+            }),
+            (origin, |p| p.local_port = 0),
+            (origin, |p| p.owner = "owner@example.com".into()),
+            (origin, |p| p.owner.push('0')),
+            (origin, |p| p.owner.make_ascii_uppercase()),
+        ];
+        for (n, (origin, change)) in bad.into_iter().enumerate() {
+            let refused = check(origin, change);
+            assert!(
+                matches!(
+                    refused,
+                    Err(TeamPolicyError::InvalidHosting { reason: "file", .. })
+                ),
+                "{n}: {refused:?}"
+            );
+        }
     }
 
     #[test]
