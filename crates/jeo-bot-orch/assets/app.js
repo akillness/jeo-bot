@@ -8786,16 +8786,27 @@
     return btn;
   }
 
+  /* The action names a control for focus and forms; the label names it for screen readers. */
+  function nameControl(control, action) {
+    control.setAttribute("data-action", action);
+    control.name = action;
+  }
+
+  function describeControl(control, label, hint) {
+    control.setAttribute("aria-label", label);
+    if (!hint) return null;
+    const note = el("span", "form-hint", hint);
+    note.id = "hint-" + control.name.replace(/[^a-z0-9-]+/gi, "-");
+    control.setAttribute("aria-describedby", note.id);
+    return note;
+  }
+
   function makeField(label, control, hint) {
     const wrap = el("label", "team-field");
     wrap.appendChild(el("span", "compact-label", label));
     wrap.appendChild(control);
-    if (hint) {
-      const note = el("span", "form-hint", hint);
-      note.id = "hint-" + control.getAttribute("data-action").replace(/[^a-z0-9-]+/gi, "-");
-      control.setAttribute("aria-describedby", note.id);
-      wrap.appendChild(note);
-    }
+    const note = describeControl(control, label, hint);
+    if (note) wrap.appendChild(note);
     return wrap;
   }
 
@@ -8804,13 +8815,14 @@
     const box = el("input");
     box.type = "checkbox";
     box.setAttribute("role", "switch");
-    box.setAttribute("data-action", action);
+    nameControl(box, action);
     box.checked = Boolean(checked);
     box.disabled = Boolean(disabled);
     box.addEventListener("change", function () { onChange(box.checked); });
     const text = el("span", "team-switch-text");
     text.appendChild(el("span", "team-switch-label", label));
-    if (hint) text.appendChild(el("span", "form-hint", hint));
+    const note = describeControl(box, label, hint);
+    if (note) text.appendChild(note);
     wrap.appendChild(text);
     wrap.appendChild(box);
     return wrap;
@@ -8818,7 +8830,7 @@
 
   function makeSelect(action, options, value, onChange) {
     const select = el("select", "select-input");
-    select.setAttribute("data-action", action);
+    nameControl(select, action);
     options.forEach(function (option) {
       const node = el("option", "", option[1]);
       node.value = option[0];
@@ -8836,7 +8848,7 @@
     input.max = max;
     input.step = 1;
     input.setAttribute("inputmode", "numeric");
-    input.setAttribute("data-action", action);
+    nameControl(input, action);
     input.value = Number.isFinite(value) ? value : "";
     input.addEventListener("input", function () { onInput(input.value.trim() === "" ? null : Number(input.value)); });
     return input;
@@ -8847,7 +8859,7 @@
     if (rows) input.rows = rows;
     else input.type = "text";
     input.maxLength = max;
-    input.setAttribute("data-action", action);
+    nameControl(input, action);
     if (placeholder) input.placeholder = placeholder;
     input.value = safeStr(value);
     input.addEventListener("input", function () { onInput(input.value); });
@@ -8884,7 +8896,7 @@
     input.maxLength = TEAM_MAX.word * 2;
     input.placeholder = addLabel;
     input.setAttribute("aria-label", label + ": " + addLabel);
-    input.setAttribute("data-action", action + ":add");
+    nameControl(input, action + ":add");
     const add = function () {
       const known = list.map(function (w) { return w.toLowerCase(); });
       const fresh = [];
@@ -9234,7 +9246,7 @@
       const tick = el("input");
       tick.type = "checkbox";
       tick.checked = chosen.has(p.id);
-      tick.setAttribute("data-action", "starter:" + p.id);
+      nameControl(tick, "starter:" + p.id);
       tick.addEventListener("change", function () {
         const next = new Set(ids);
         if (tick.checked) next.add(p.id);
@@ -9397,7 +9409,8 @@
     use.checked = rule.enabled;
     use.title = t("teamRuleOn");
     use.setAttribute("aria-label", tf("teamRuleOnFor", { name: rule.name }));
-    use.setAttribute("data-action", act + "on");
+    use.setAttribute("role", "switch");
+    nameControl(use, act + "on");
     use.addEventListener("change", function () { edit(function (r) { r.enabled = use.checked; }); });
     bar.appendChild(use);
     const arrow = function (key, sign, to) {
@@ -9545,7 +9558,7 @@
       const tick = el("input");
       tick.type = "checkbox";
       tick.checked = pool.workers.indexOf(slug) >= 0;
-      tick.setAttribute("data-action", act + "member:" + slug);
+      nameControl(tick, act + "member:" + slug);
       tick.addEventListener("change", function () {
         edit(function (p, c) {
           // Keep the order of the team, so the list does not depend on the order of clicks.

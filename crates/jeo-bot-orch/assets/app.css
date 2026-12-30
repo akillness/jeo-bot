@@ -4906,6 +4906,8 @@ textarea:focus-visible,
   }
 
   .team-step-value {
+    /* The arrow sits next to the name, so the value may use the space below it. */
+    margin-right: -16px;
     white-space: normal;
     word-break: keep-all;
     overflow-wrap: anywhere;
