@@ -7684,6 +7684,7 @@
       teamShould: "Should have been",
       teamShouldPick: "Choose…",
       teamShouldSaved: "Saved. It counts in the report.",
+      teamShouldSavedTest: "Saved. Test runs do not count in the report.",
       teamApprove: "Start this plan",
       teamCancelRun: "Cancel run",
       teamCancelSure: "Cancel it for good",
@@ -8015,6 +8016,7 @@
       teamShould: "맞는 봇은",
       teamShouldPick: "고르기…",
       teamShouldSaved: "저장했습니다. 통계에 반영됩니다.",
+      teamShouldSavedTest: "저장했습니다. 시험 실행은 통계에 넣지 않습니다.",
       teamApprove: "이 계획 시작",
       teamCancelRun: "실행 취소",
       teamCancelSure: "정말 취소",
@@ -8602,6 +8604,7 @@
       if (res.status === 409) loadTeam(true);
     } else {
       keepRun(res.data.run);
+      teamUi.open.add("acted:" + res.data.run.id);
       if (okText) showToast(okText, "success");
     }
     refreshRuns();
@@ -8643,6 +8646,7 @@
     teamUi.tryResult = null;
     byId("team-try-text").value = "";
     renderTeamView(true);
+    syncTryButtons();
   }
 
   /* --- Plain words for what the router did --- */
@@ -9682,8 +9686,10 @@
     const empty = byId("team-runs-empty");
     empty.hidden = runs.length > 0;
     empty.textContent = t("teamRunsEmpty");
-    // Runs that wait for the owner are never hidden behind "Show all".
-    const shown = teamUi.allRuns ? runs : runs.filter(function (run, at) { return at < TEAM_RUNS_SHOWN || runWaits(run); });
+    // Open runs, and runs the owner just acted on, are never hidden behind "Show all".
+    const shown = teamUi.allRuns ? runs : runs.filter(function (run, at) {
+      return at < TEAM_RUNS_SHOWN || isRunOpen(run) || teamUi.open.has("acted:" + run.id);
+    });
     reconcileChildren(box, shown, function (run) { return "run:" + run.id; }, function (run) { return runSig(run, "team"); }, function (run) {
       return buildRunCard(run, "team");
     });
@@ -9721,7 +9727,9 @@
     const jevs = routes.map(function (route) { return route.jev; }).filter(Boolean);
     const sure = jevs.filter(function (jev) { return jev.note !== "unavailable"; }).map(function (jev) { return Number(jev.p) || 0; });
     if (run.gate && typeof run.gate.parts === "number") sure.push(run.gate.parts);
-    const jev = sure.length > 0 ? asPercent(Math.max.apply(null, sure)) + "%" : (jevs.length > 0 ? t("teamStepNoAnswer") : t("teamStepNotAsked"));
+    // Until the plan exists nothing is known about the parts.
+    const planning = run.items.length === 0 && isRunOpen(run);
+    const jev = sure.length > 0 ? asPercent(Math.max.apply(null, sure)) + "%" : (jevs.length > 0 ? t("teamStepNoAnswer") : (planning ? "" : t("teamStepNotAsked")));
     const rules = unique(routes.map(function (route) { return route.rule; }));
     const groups = unique(routes.map(function (route) { return route.pool; })).filter(function (pool) {
       return pool !== "team" && pool !== "host" && pool.charAt(0) !== "@";
@@ -9733,8 +9741,8 @@
     const waits = runWaits(run);
     const steps = [["teamStepRequest", "", "done"]];
     steps.push(["teamStepJev", jev, sure.length > 0 ? "done" : "off"]);
-    steps.push(["teamStepRule", rules.join(", ") || t("teamStepNone"), rules.length > 0 ? "done" : "off"]);
-    steps.push(["teamStepGroup", groups.join(", ") || t("teamStepWhole"), groups.length > 0 ? "done" : "off"]);
+    steps.push(["teamStepRule", rules.join(", ") || (planning ? "" : t("teamStepNone")), rules.length > 0 ? "done" : "off"]);
+    steps.push(["teamStepGroup", groups.join(", ") || (planning ? "" : t("teamStepWhole")), groups.length > 0 ? "done" : "off"]);
     const names = bots.length > 2 ? tf("teamStepMany", { n: bots.length }) : bots.map(botName).join(", ");
     steps.push(["teamStepBot", names || (over ? t("teamStepNone") : t("teamStepPlanning")), names ? "done" : (over ? "off" : "now")]);
     steps.push(["teamStepCheck", count > 0 ? tf("teamStepOf", { done: done, all: count }) : "", count === 0 ? "off" : (done === count ? "done" : (over ? "bad" : (waits ? "you" : "now")))]);
@@ -9783,7 +9791,9 @@
       answer.appendChild(el("div", "msg-body", run.result));
       card.appendChild(answer);
     }
-    if (run.error) card.appendChild(el("div", run.state === "cancelled" ? "team-why" : "msg-error", run.error));
+    // A reason that a part already shows is not repeated.
+    const said = run.items.some(function (item) { return item.error === run.error; });
+    if (run.error && !said) card.appendChild(el("div", run.state === "cancelled" ? "team-why" : "msg-error", run.error));
 
     const actions = el("div", "creator-actions");
     const busy = teamUi.busy.has(run.id);
@@ -9802,7 +9812,10 @@
       if (asked) {
         actions.appendChild(makeButton("run-keep:" + run.id, "btn-ghost btn-sm", t("teamCancelKeep"), function () {
           teamUi.cancelAsk = null;
+          const view = this.closest(".view-pane");
           refreshRuns();
+          const back = view.querySelector("[data-action='run-cancel:" + run.id + "']");
+          if (back) back.focus();
         }));
       }
     }
@@ -9889,7 +9902,7 @@
     label.appendChild(el("span", "", t("teamShould")));
     const key = run.id + ":" + item.ordinal;
     const select = makeSelect("correct:" + key, options, item.owner_worker || "", function (slug) {
-      if (slug) postRun(runPath(run.id, "/items/" + item.ordinal + "/worker"), { slug: slug }, key, t("teamShouldSaved"));
+      if (slug) postRun(runPath(run.id, "/items/" + item.ordinal + "/worker"), { slug: slug }, key, t(run.dry_run ? "teamShouldSavedTest" : "teamShouldSaved"));
     });
     select.disabled = teamUi.busy.has(key);
     label.appendChild(select);
