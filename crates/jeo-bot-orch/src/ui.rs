@@ -11991,6 +11991,8 @@ mod tests {
             ("index.html", UI_INDEX_HTML),
             ("app.js", UI_APP_JS),
             ("app.css", UI_APP_CSS),
+            ("sw.js", static_assets::SERVICE_WORKER),
+            ("manifest.webmanifest", static_assets::MANIFEST),
         ] {
             let checked = if name == "app.js" {
                 src.replace("http://www.w3.org/2000/svg", "")
@@ -12022,6 +12024,10 @@ mod tests {
             assert!(
                 !UI_INDEX_HTML.contains(forbidden),
                 "index.html contains {forbidden}"
+            );
+            assert!(
+                !static_assets::SERVICE_WORKER.contains(forbidden),
+                "sw.js contains {forbidden}"
             );
         }
         for inline_evt in ["onerror=", "onclick=", "onload=", "onsubmit=", "onchange="] {
@@ -14193,6 +14199,8 @@ mod tests {
             ("index.html", UI_INDEX_HTML),
             ("app.js", UI_APP_JS),
             ("app.css", UI_APP_CSS),
+            ("sw.js", static_assets::SERVICE_WORKER),
+            ("manifest.webmanifest", static_assets::MANIFEST),
         ] {
             let checked = if name == "app.js" {
                 src.replace("http://www.w3.org/2000/svg", "")
@@ -14218,6 +14226,10 @@ mod tests {
             assert!(
                 !UI_INDEX_HTML.contains(forbidden),
                 "index.html contains {forbidden}"
+            );
+            assert!(
+                !static_assets::SERVICE_WORKER.contains(forbidden),
+                "sw.js contains {forbidden}"
             );
         }
         for evt in ["onerror=", "onclick=", "onload=", "onsubmit=", "onchange="] {

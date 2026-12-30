@@ -825,6 +825,61 @@ fn app_files_are_served_with_the_same_headers_as_the_page() {
     s.stop();
 }
 
+/// `key: "…"` lines of one language in the hosting block of `app.js`.
+fn hosting_strings(lang: &str) -> BTreeSet<&'static str> {
+    let block = UI_APP_JS.split("const HOSTING_I18N = {").nth(1).unwrap();
+    let block = block.split(&format!("\n    {lang}: {{\n")).nth(1).unwrap();
+    block
+        .split("\n    }")
+        .next()
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.trim().split_once(": \"").map(|(k, _)| k))
+        .collect()
+}
+
+#[test]
+fn hosting_screens_have_every_string_in_both_languages() {
+    let en = hosting_strings("en");
+    assert!(en.len() > 60, "{}", en.len());
+    assert_eq!(en, hosting_strings("ko"));
+    let block = UI_APP_JS
+        .split("/* ===== Devices & hosting: begin ===== */")
+        .nth(1)
+        .unwrap()
+        .split("/* ===== Devices & hosting: end ===== */")
+        .next()
+        .unwrap();
+    for part in block.split("\"host").skip(1) {
+        // "hosting-…" are element ids and class names, not strings.
+        if !part.starts_with(|c: char| c.is_ascii_uppercase()) {
+            continue;
+        }
+        let key = format!("host{}", part.split('"').next().unwrap());
+        assert!(en.contains(key.as_str()), "missing string {key}");
+    }
+}
+
+#[test]
+fn page_links_the_app_files_and_keeps_the_pairing_code_out_of_the_address() {
+    for needle in [
+        "rel=\"manifest\" href=\"/manifest.webmanifest\"",
+        "rel=\"apple-touch-icon\" href=\"/assets/icons/apple-touch-icon.png\"",
+        "name=\"theme-color\"",
+        "name=\"apple-mobile-web-app-capable\"",
+        "id=\"hosting-section\"",
+        "for=\"pair-code-input\"",
+        "for=\"pair-name-input\"",
+    ] {
+        assert!(UI_INDEX_HTML.contains(needle), "{needle}");
+    }
+    assert!(UI_APP_JS.contains("window.history.replaceState(null, \"\", window.location.pathname)"));
+    // The sign-in token itself is never stored, only the CSRF token.
+    for part in UI_APP_JS.split("safeStorageSet(").skip(1) {
+        assert!(!part[..40].to_ascii_lowercase().contains("authtoken"));
+    }
+}
+
 #[test]
 fn a_stopping_server_waits_a_bounded_time_for_open_requests() {
     let base = std::env::temp_dir().join(format!("jeo-bot-ui-stop-{}", random_hex(6).unwrap()));

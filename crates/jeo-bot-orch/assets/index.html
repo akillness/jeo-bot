@@ -6,6 +6,14 @@
   <meta name="color-scheme" content="light dark">
   <title>JeoBts — Control Dashboard</title>
   <link rel="icon" type="image/png" href="/assets/icon.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/assets/icons/favicon-32.png">
+  <link rel="apple-touch-icon" href="/assets/icons/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
+  <meta id="meta-theme-color" name="theme-color" content="#ffffff">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="JeoBts">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <link rel="stylesheet" href="/assets/app.css">
   <script src="/assets/app.js" defer></script>
 </head>
@@ -21,7 +29,7 @@
       </div>
       <h1 id="auth-title" class="auth-title">Sign in to Web UI</h1>
       <p id="auth-subtitle" class="auth-subtitle">
-        Enter the session token printed by the local server. Authentication uses an HttpOnly SameSite=Strict cookie and is never saved to browser storage.
+        Enter the session token printed by the local server. It is exchanged for a sign-in cookie; the token itself is never saved in the browser.
       </p>
       <form id="auth-form" class="auth-form" autocomplete="off">
         <label id="auth-token-label" for="auth-token-input" class="field-label">UI Access Token</label>
@@ -38,6 +46,28 @@
         <div id="auth-error" class="auth-error" role="alert" hidden></div>
         <button id="auth-submit-btn" class="btn btn-primary auth-submit" type="submit">Unlock Dashboard</button>
       </form>
+      <!-- Devices & hosting: pairing screen -->
+      <form id="pair-form" class="auth-form" autocomplete="off" hidden>
+        <label id="pair-code-label" for="pair-code-input" class="field-label">Pairing code</label>
+        <input
+          id="pair-code-input"
+          class="text-input auth-input pair-code-input"
+          type="text"
+          name="pairing-code"
+          autocomplete="off"
+          autocapitalize="characters"
+          spellcheck="false"
+          maxlength="32"
+          placeholder="XXXXX-XXXXX"
+          required
+        >
+        <label id="pair-name-label" for="pair-name-input" class="field-label">Name of this device</label>
+        <input id="pair-name-input" class="text-input pair-name-input" type="text" name="device-name" autocomplete="off" maxlength="64">
+        <p id="pair-ios-hint" class="form-hint" hidden></p>
+        <div id="pair-error" class="auth-error" role="alert" hidden></div>
+        <button id="pair-submit-btn" class="btn btn-primary auth-submit" type="submit">Connect</button>
+      </form>
+      <button id="auth-mode-toggle" class="btn btn-ghost btn-sm" type="button">Connect with a pairing code</button>
     </div>
   </div>
 
@@ -636,6 +666,8 @@
             </div>
             <div id="jev-content" class="stack-lg"></div>
             <div id="agents-router-section" class="stack-lg"></div>
+            <!-- Devices & hosting -->
+            <div id="hosting-section" class="stack-lg"></div>
           </div>
         </section>
 
