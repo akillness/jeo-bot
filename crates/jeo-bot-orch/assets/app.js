@@ -108,7 +108,9 @@
       botResume: "Resume",
       botRemove: "Remove",
       botConfirmRemove: "Delete it and its memory",
-      botRemoveHost: "This bot is the host of the team. Deleting it turns the team off and also deletes the team runs it led, with their answers.",
+      botRemoveHost: "This bot is the host of the team. Deleting it turns the team off.",
+      botRemoveRun: "This bot has led team work: 1 team run and its answer will be deleted.",
+      botRemoveRuns: "This bot has led team work: {n} team runs and their answers will be deleted.",
       botPaused: "paused",
       botCore: "core",
       botRecall: "recall",
@@ -704,7 +706,9 @@
       botResume: "재개",
       botRemove: "제거",
       botConfirmRemove: "봇과 기억 모두 삭제",
-      botRemoveHost: "이 봇은 팀의 대표 봇입니다. 삭제하면 팀이 꺼지고, 이 봇이 이끈 팀의 실행 기록과 답변도 함께 삭제됩니다.",
+      botRemoveHost: "이 봇은 팀의 대표 봇입니다. 삭제하면 팀이 꺼집니다.",
+      botRemoveRun: "이 봇이 이끈 팀 실행 기록 1개와 그 답변도 함께 삭제됩니다.",
+      botRemoveRuns: "이 봇이 이끈 팀 실행 기록 {n}개와 그 답변도 함께 삭제됩니다.",
       botPaused: "일시정지",
       botCore: "핵심",
       botRecall: "회상",
@@ -3605,6 +3609,15 @@
     renderAll(false);
   }
 
+  /* What the team loses with a bot: its host, and the runs the bot led, whoever is host now. */
+  function teamLossText(slug) {
+    const live = teamUi.live || {};
+    const runs = (live.led_runs || {})[slug];
+    const out = live.enabled && live.host_slug === slug ? [t("botRemoveHost")] : [];
+    if (runs > 0) out.push(tf(runs === 1 ? "botRemoveRun" : "botRemoveRuns", { n: runs }));
+    return out.join(" ");
+  }
+
   async function removeBot(slug) {
     const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(slug) + "/remove", { method: "POST", body: {} });
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
@@ -4680,9 +4693,10 @@
         };
       })(b.slug, rmKey, confirming));
       acts.appendChild(rmBtn);
-      if (confirming && teamUi.live && teamUi.live.host_slug === b.slug) {
-        const warning = el("div", "alert-banner is-warn", t("botRemoveHost"));
-        warning.id = "bot-remove-host";
+      const loss = confirming ? teamLossText(b.slug) : "";
+      if (loss) {
+        const warning = el("div", "alert-banner is-warn", loss);
+        warning.id = "bot-remove-loss";
         rmBtn.setAttribute("aria-describedby", warning.id);
         card.appendChild(warning);
       }

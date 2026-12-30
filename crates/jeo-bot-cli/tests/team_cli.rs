@@ -412,6 +412,13 @@ fn removing_the_host_says_what_goes_with_it() {
     }
     assert_eq!(runs(&jbs).as_array().unwrap().len(), 2);
 
+    // The runs still go with the bot that led them when another one leads now.
+    jbs.ok(&["team", "host", "memo"]);
+    let refused = jbs.fails(&["rm", "jeo"]);
+    let runs_only = "This bot has led team work: 2 team runs and their answers will be deleted.";
+    assert!(refused.contains(runs_only), "{refused}");
+    jbs.ok(&["team", "host", "jeo"]);
+
     // A worker leaves its results behind, so nothing has to be asked.
     assert_eq!(jbs.ok(&["rm", "tok"]), "Removed bot 'tok'\n");
     let gone = jbs.ok(&["rm", "jeo", "--yes"]);

@@ -521,6 +521,18 @@ impl StateDb {
         runs.into_iter().map(|r| self.with_items(r)).collect()
     }
 
+    /// How many runs each bot has led, open or finished. They go with the bot when it is removed.
+    pub fn count_delegations_by_host(&self) -> Result<BTreeMap<String, usize>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT host_bot_slug, COUNT(*) FROM delegations GROUP BY host_bot_slug")?;
+        let counts = stmt.query_map([], |r| {
+            let runs: i64 = r.get(1)?;
+            Ok((r.get(0)?, runs.max(0) as usize))
+        })?;
+        Ok(counts.collect::<Result<_, _>>()?)
+    }
+
     /// Runs that still need the coordinator, or the owner's approval, oldest first.
     pub fn list_active_delegation_ids(&self) -> Result<Vec<String>, StoreError> {
         let mut stmt = self.conn.prepare(
@@ -2211,8 +2223,11 @@ mod tests {
         let db = t.home.open_db().unwrap();
         let run = running(&db, &[item("a", &[])]);
         let child = start_item(&db, &run, 0);
+        let led = db.count_delegations_by_host().unwrap();
+        assert_eq!(led, BTreeMap::from([("host".to_string(), 1)]));
 
         t.home.remove_bot("host").unwrap();
+        assert!(db.count_delegations_by_host().unwrap().is_empty());
         assert_eq!(db.get_delegation(&run.id).unwrap(), None);
         let child = db.get_task(child.id).unwrap().unwrap();
         assert_eq!(child.state, TaskState::Cancelled);

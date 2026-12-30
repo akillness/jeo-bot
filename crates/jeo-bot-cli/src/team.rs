@@ -187,7 +187,7 @@ fn waiting_runs(orch: &BotOrchestrator) -> Result<Vec<String>, String> {
 pub(crate) struct HostLoss {
     /// The team is on, and this bot leads it.
     pub(crate) ends_team: bool,
-    /// Runs that the bot has led, open or finished.
+    /// Runs that the bot has led, open or finished, whoever leads the team now.
     runs: usize,
 }
 
@@ -195,8 +195,9 @@ pub(crate) fn lost_with(orch: &BotOrchestrator, slug: &str) -> Result<HostLoss, 
     // A bot can be removed although `team.json` cannot be read.
     let cfg = orch.team_config();
     let ends_team = cfg.is_ok_and(|cfg| cfg.enabled && cfg.is_host(slug));
-    let runs = orch.list_team_runs(usize::MAX).map_err(text)?;
-    let runs = runs.iter().filter(|r| r.host_slug == slug).count();
+    let db = orch.home.open_db().map_err(|e| e.to_string())?;
+    let led = db.count_delegations_by_host().map_err(|e| e.to_string())?;
+    let runs = led.get(slug).copied().unwrap_or(0);
     Ok(HostLoss { ends_team, runs })
 }
 

@@ -428,6 +428,17 @@ fn every_open_tab_hears_about_a_change_made_elsewhere() {
         "approval, file access and a question"
     );
     assert_eq!(team["runs"].as_array().unwrap().len(), 5);
+    let led = server
+        .home
+        .open_db()
+        .unwrap()
+        .list_delegations(100)
+        .unwrap();
+    assert_eq!(
+        team["led_runs"],
+        json!({ "jeo": led.len() }),
+        "not only the newest"
+    );
     let mut sse = connect_loopback_with_retry(server.addr);
     let host = format!("127.0.0.1:{}", server.addr.port());
     let req = format!(

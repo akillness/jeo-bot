@@ -836,27 +836,33 @@ test("trying a request says which bot would fit but is resting", () => {
   assert.match(why({ source: "one_job", shape: "direct", route: { source: "skills", detail: "", candidates: [] } }), /one job/i);
 });
 
-test("removing the host of the team says what goes with it", () => {
+test("removing a bot says what the team loses with it", () => {
   const dom = { fleetBotsGrid: new FakeNode("div") };
   const state = { bots: [{ slug: "jeo" }, { slug: "nubi", description: "Slack 채널 요약 봇" }], pendingConfirmKey: "", dirty: {} };
-  const teamUi = { live: { enabled: true, host_slug: "jeo" } };
-  const { page, texts } = pageParts([...BASICS, "renderFleetBots", "truncate", "localHalf", "botDescription"], {
+  const teamUi = { live: null };
+  const { page, texts } = pageParts([...BASICS, "renderFleetBots", "teamLossText", "truncate", "localHalf", "botDescription"], {
     dom, state, teamUi, isCardHeld: () => false, captureActionFocus: () => () => {}
   });
-  const warned = () => dom.fleetBotsGrid.textContent.includes(texts.botRemoveHost);
   const button = (slug) => dom.fleetBotsGrid.action(`bot-remove:${slug}`);
-  page.renderFleetBots();
-  assert.equal(warned(), false);
+  const warning = (slug) => {
+    state.pendingConfirmKey = "";
+    page.renderFleetBots();
+    assert.ok(!button(slug).getAttribute("aria-describedby"));
+    button(slug).click();
+    const id = button(slug).getAttribute("aria-describedby");
+    return id ? dom.fleetBotsGrid.all((n) => n.id === id)[0].textContent : "";
+  };
+  const runs = (n) => texts.botRemoveRuns.replace("{n}", n);
+  assert.equal(warning("jeo"), "", "without a team");
   assert.ok(dom.fleetBotsGrid.textContent.includes("Slack 채널 요약 봇"), "the owner's own words stay whole");
-  button("nubi").click();
-  assert.equal(warned(), false, "any other bot goes alone");
-  button("jeo").click();
-  assert.equal(warned(), true);
-  const id = button("jeo").getAttribute("aria-describedby");
-  assert.equal(dom.fleetBotsGrid.all((n) => n.id === id)[0].textContent, texts.botRemoveHost);
-  teamUi.live = null;
-  page.renderFleetBots();
-  assert.equal(warned(), false);
+  teamUi.live = { enabled: true, host_slug: "jeo", led_runs: { jeo: 3 } };
+  assert.equal(warning("nubi"), "", "any other bot goes alone");
+  assert.equal(warning("jeo"), `${texts.botRemoveHost} ${runs(3)}`);
+  teamUi.live = { enabled: true, host_slug: "nubi", led_runs: { jeo: 3 } };
+  assert.equal(warning("jeo"), runs(3), "its runs go too when another bot leads now");
+  assert.equal(warning("nubi"), texts.botRemoveHost);
+  teamUi.live = { enabled: false, host_slug: "jeo", led_runs: { jeo: 1 } };
+  assert.equal(warning("jeo"), texts.botRemoveRun, "a team that is off cannot be turned off");
 });
 
 test("the editor of a bot shows a starter text in the language of the page", async () => {
