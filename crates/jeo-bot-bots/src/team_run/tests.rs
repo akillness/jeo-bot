@@ -777,7 +777,7 @@ fn a_crash_between_two_steps_repeats_nothing() {
     let db = t.db();
     let id = t.start("Two things");
     // The plan was stored, but the run did not get to `running` any more.
-    let items = [team_text::whole_request("Two things").remove(0)];
+    let items = [team_text::whole_request("Two things", &[]).remove(0)];
     db.insert_delegation_items(&id, &items).unwrap();
     assert_eq!(t.step(&id), AdvanceOutcome::Advanced);
     let run = t.run(&id);
@@ -1208,6 +1208,163 @@ fn a_mentioned_bot_that_is_out_is_explained() {
     );
     let notice = ask("@ana 밀물과 썰물을 조사해줘");
     assert!(notice.contains("@ana 봇이 지금 일할 수 없어서"), "{notice}");
+
+    // The same for a bot that gets no work, and where the host may not step in for the team.
+    t.save(|cfg| cfg.workers[1].enabled = false);
+    for host_steps_in in [true, false] {
+        t.save(|cfg| cfg.fallback_to_host = host_steps_in);
+        for (text, expected) in [
+            (
+                "@ana research the tides",
+                "@ana: bot is paused, so @boss answers.",
+            ),
+            (
+                "@ben write a poem",
+                "@ben: switched off in the team, so @boss answers.",
+            ),
+            (
+                "@ben and @ana write a poem",
+                "@ben: switched off in the team, @ana: bot is paused, so @boss answers.",
+            ),
+            (
+                "@ben 시를 써줘",
+                "@ben 봇이 지금 일할 수 없어서(팀에서 꺼짐) @boss 봇이 답합니다.",
+            ),
+            (
+                "@ben @ana 시를 써줘",
+                "@ben, @ana 봇이 지금 일할 수 없어서(@ben: 팀에서 꺼짐, @ana: 일시정지됨) @boss 봇이 답합니다.",
+            ),
+        ] {
+            assert_eq!(ask(text), expected);
+        }
+        // `jbs team route` and the page read this.
+        let shown = t.orch.preview_team_route("@ben write a poem", None);
+        let route = shown.unwrap().gate.route.unwrap();
+        assert_eq!(route.source, "fallback_host");
+        assert_eq!(
+            route.detail,
+            "@ben: switched off in the team, so @boss answers"
+        );
+    }
+}
+
+/// Let the host answer every open question with `reply`, and return what it was asked.
+fn planner_says(t: &Team, id: &str, reply: &Value) -> Vec<String> {
+    let mut asked = Vec::new();
+    loop {
+        t.step(id);
+        if t.run(id).state != DelegationState::Planning {
+            return asked;
+        }
+        let task = t.claim();
+        t.finish(&task, &reply.to_string());
+        asked.push(task.prompt);
+    }
+}
+
+#[test]
+fn a_bot_the_owner_named_does_the_work_whatever_the_planner_wants() {
+    let t = Team::new();
+    let chat = |text: &str| {
+        let sent = t.orch.submit_chat_or_team(None, chat_to_host(text));
+        let ChatOutcome::Run(run) = sent.unwrap() else {
+            panic!("the named bots work: {text}");
+        };
+        run.id
+    };
+    let direct = json!({"mode": "direct", "answer": "The host says hi."});
+    let answers = |id: &str, bots: &[&str]| {
+        for bot in bots {
+            let task = t.claim();
+            assert_eq!(task.bot_slug, *bot);
+            assert_eq!(task.execution_options.role, Some(AgentRole::Chat));
+            assert!(!task.prompt.contains("Others handle"), "{}", task.prompt);
+            t.finish(&task, &format!("{bot} looked at it."));
+        }
+        t.step(id);
+    };
+
+    let id = chat("@cid explain what a.txt is for");
+    let asked = planner_says(&t, &id, &direct);
+    assert_eq!(asked.len(), 2, "the host is asked once more");
+    for prompt in &asked {
+        assert!(
+            prompt.contains("The owner asked for @cid by name."),
+            "{prompt}"
+        );
+    }
+    assert!(
+        asked[1].contains("could not be used: the owner named @cid"),
+        "{}",
+        asked[1]
+    );
+    answers(&id, &["cid"]);
+    let run = t.run(&id);
+    assert_eq!(run.result.as_deref(), Some("cid looked at it."));
+    assert!(run.error.unwrap().contains("could not plan this request"));
+
+    let id = chat("@ana and @ben explain what a.txt is for");
+    planner_says(&t, &id, &direct);
+    answers(&id, &["ana", "ben"]);
+    let summary = t.claim();
+    t.finish(&summary, "Both looked at it.");
+    t.step(&id);
+    let result = t.run(&id).result.unwrap();
+    assert!(
+        result.contains("so each bot you named got all of it"),
+        "{result}"
+    );
+
+    // A plan that gives everything to others is none either, and a question is fine.
+    let id = chat("@ana and @ben explain what a.txt is for");
+    let others = json!({"mode": "delegate", "items": [part(1, "Explain a.txt", "cid")]});
+    assert_eq!(planner_says(&t, &id, &others).len(), 2);
+    let bots: Vec<_> = t
+        .run(&id)
+        .items
+        .into_iter()
+        .filter_map(|i| i.worker_slug)
+        .collect();
+    assert_eq!(bots, ["ana", "ben"]);
+    t.orch.cancel_team_run(&id, None).unwrap();
+    let id = chat("@cid explain what the file is for");
+    let ask = json!({"mode": "ask", "question": "Which file?"});
+    assert_eq!(planner_says(&t, &id, &ask).len(), 1);
+    assert_eq!(t.run(&id).result.as_deref(), Some("Which file?"));
+
+    // Naming a bot is no permission to change files.
+    let id = chat("@cid rename the module");
+    let rename = json!({"mode": "delegate", "items": [coding(1, "Rename the module")]});
+    planner_says(&t, &id, &rename);
+    assert_eq!(t.item(&id, 1).state, "needs_confirm");
+}
+
+#[test]
+fn a_named_bot_without_a_part_is_mentioned_with_the_answer() {
+    let t = Team::new();
+    t.pause("ben", true);
+    let id = t.start("@ana and @ben explain what a.txt is for");
+    let plan = json!({"mode": "delegate", "items": [part(1, "Explain a.txt", "ana")]});
+    let asked = planner_says(&t, &id, &plan);
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].contains("The owner asked for @ana by name."));
+    let task = t.claim();
+    t.finish(&task, "It is a list.");
+    t.step(&id);
+    let run = t.run(&id);
+    assert_eq!(run.result.as_deref(), Some("It is a list."));
+    assert_eq!(
+        run.error.as_deref(),
+        Some("@ben got no part of the work (bot is paused).")
+    );
+
+    // Nobody the owner named can work, so the host may answer by itself.
+    let id = t.start("@ben 이 파일이 무엇인지 알려줘");
+    let direct = json!({"mode": "direct", "answer": "목록입니다."});
+    assert_eq!(planner_says(&t, &id, &direct).len(), 1);
+    let result = t.run(&id).result.unwrap();
+    assert!(result.starts_with("목록입니다."), "{result}");
+    assert!(result.contains("@ben 봇은 맡은 일이 없습니다."), "{result}");
 }
 
 #[test]

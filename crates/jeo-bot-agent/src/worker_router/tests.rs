@@ -811,8 +811,12 @@ fn a_mention_ends_a_rest_but_not_a_block() {
     let got = Case::new(&strict, &now, &[]).pick(&named("tok", None));
     assert_eq!(
         (name(&got), &got.reason.flags[..]),
-        ("nobody", &["nobody".to_string()][..])
+        (
+            "nobody",
+            &["rerouted".to_string(), "nobody".to_string()][..]
+        )
     );
+    assert_eq!(got.reason.detail, "@tok: bot is paused");
 }
 
 #[test]
@@ -1422,6 +1426,36 @@ fn the_gate_when_bots_cannot_work() {
         g.say("이거 요약해줘", &[], None),
         "direct nobody_matches host"
     );
+    let two = &["memo", "tok"];
+    assert_eq!(g.say("이거 요약", two, None), "team mention -");
+    block(&mut g, "tok");
+    // The host answers in any case, and the route names every bot that is out and why.
+    for host_steps_in in [true, false] {
+        g.cfg.fallback_to_host = host_steps_in;
+        for (named, detail) in [
+            (&["memo"][..], "@memo: bot is paused, so @jeo answers"),
+            (
+                &two[..],
+                "@memo: bot is paused, @tok: bot is paused, so @jeo answers",
+            ),
+            (
+                &[],
+                "the best match @memo cannot take it now (bot is paused), so @jeo answers",
+            ),
+        ] {
+            let (_, d) = g.decide("이거 요약", named, None);
+            assert_eq!(d.shape, RequestShape::Direct);
+            let route = d.route.unwrap();
+            assert_eq!(route.source, "fallback_host");
+            assert_eq!(route.detail, detail);
+            let rerouted: &[&str] = if named.is_empty() { &[] } else { &["rerouted"] };
+            assert_eq!(route.flags, rerouted);
+        }
+        let route = g.decide("비밀스러운 부탁 하나 들어줄래", &[], None).1.route;
+        let detail = route.unwrap().detail;
+        assert_eq!(detail, "no worker matches, so @jeo answers");
+    }
+    g.cfg.fallback_to_host = true;
     for w in g.cfg.workers.clone() {
         block(&mut g, &w.slug);
     }

@@ -104,10 +104,10 @@ impl TeamView {
     }
 }
 
-/// The enabled workers a text names, in order. Quotes and code do not count.
-fn team_mentions(cfg: &TeamConfigFile, text: &str) -> Vec<String> {
-    let enabled = cfg.workers.iter().filter(|w| w.enabled);
-    let slugs: Vec<String> = enabled.map(|w| w.slug.clone()).collect();
+/// The members of the team a text names, in order, also those that cannot work. Quotes and
+/// code do not count.
+pub(crate) fn team_mentions(cfg: &TeamConfigFile, text: &str) -> Vec<String> {
+    let slugs: Vec<String> = cfg.workers.iter().map(|w| w.slug.clone()).collect();
     extract_room_mentions(text, &slugs, None)
 }
 
