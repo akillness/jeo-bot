@@ -439,6 +439,9 @@
       taskStep_stage: "stage",
       taskStep_running: "running",
       taskStep_assembling_prompt: "assembling prompt",
+      taskStep_route_selected: "route selected",
+      taskStep_routed: "routed",
+      taskStep_fallback: "fallback",
       taskStep_calling_provider: "calling provider",
       taskStep_working: "working",
       taskStep_finalizing: "finalizing",
@@ -454,6 +457,8 @@
       eventQueued: "Task queued: {text}",
       eventStarted: "Task claimed for execution",
       eventPrompt: "Assembling prompt and recall memory for {text}",
+      eventRoute: "Selected {text}",
+      eventFallback: "Fallback: {text}",
       eventCalling: "calling {text}",
       eventFinalizing: "Finalizing response and recording audit trail",
       eventCompleted: "Task completed",
@@ -1078,6 +1083,9 @@
       taskStep_stage: "단계",
       taskStep_running: "실행 중",
       taskStep_assembling_prompt: "요청 준비",
+      taskStep_route_selected: "모델 선택",
+      taskStep_routed: "모델 선택",
+      taskStep_fallback: "다른 모델로 전환",
       taskStep_calling_provider: "AI 호출",
       taskStep_working: "작업 중",
       taskStep_finalizing: "마무리",
@@ -1093,6 +1101,8 @@
       eventQueued: "작업을 대기열에 넣었습니다: {text}",
       eventStarted: "작업을 시작했습니다.",
       eventPrompt: "{text}에게 보낼 요청과 기억을 준비합니다.",
+      eventRoute: "선택한 모델: {text}",
+      eventFallback: "다른 모델로 바꿉니다: {text}",
       eventCalling: "AI를 호출합니다: {text}",
       eventFinalizing: "답변을 정리하고 기록합니다.",
       eventCompleted: "작업이 끝났습니다.",
@@ -5374,8 +5384,11 @@
   const EVENT_TEXTS = [
     [/^Task queued: ([\s\S]*)$/, "eventQueued"], [/^Task claimed for execution$/, "eventStarted"],
     [/^Assembling prompt and recall memory for (\S+)$/, "eventPrompt"], [/^calling (.+)$/, "eventCalling"],
+    [/^Selected (\S+\/.+)$/, "eventRoute"], [/^Fallback hop \d+: (.+)$/, "eventFallback"],
     [/^Finalizing response and recording audit trail$/, "eventFinalizing"], [/^Task completed$/, "eventCompleted"],
-    [/^Confirmed option \d+: ([\s\S]*)$/, "eventConfirmed"], [/^Cancelled via confirmation option \d+: ([\s\S]*)$/, "eventCancelled"]
+    // Older versions of JeoBts wrote the number of the answer in another way.
+    [/^Confirmed (?:with answer|option) \d+: ([\s\S]*)$/, "eventConfirmed"],
+    [/^Cancelled (?:with answer|via confirmation option) \d+: ([\s\S]*)$/, "eventCancelled"]
   ];
 
   /* A line of the history of a task in the language of the page. */

@@ -1040,6 +1040,12 @@ test("the tasks of a bot that was removed elsewhere leave the page with it", () 
   assert.deepEqual([...state.tasksById.keys()], [43, 45]);
   assert.equal(state.taskEventsById.size, 0);
   assert.deepEqual([state.selectedTaskId, state.replyParentId, closed], [null, null, 1], "nothing on the page points to it");
+  // The file of a bot could not be read for a moment. The page asks for everything once more.
+  assert.equal(asked, 0);
+  page.applySnapshot({ bots: [{ slug: "tok" }] }, false);
+  page.applySnapshot({ bots: [{ slug: "jeo" }, { slug: "tok" }] }, false);
+  page.applySnapshot({ bots: [{ slug: "jeo" }, { slug: "tok" }] }, false);
+  assert.equal(asked, 1);
   // Every answer with a list of bots goes the same way.
   assert.doesNotMatch(asset("app.js"), /state\.bots = (res\.data|payload)\.bots/);
 });
@@ -1120,7 +1126,9 @@ test("the history of a task is told in the language of the page", () => {
   const lines = [
     ["queued", "Task queued: Plan: Compare two lap..."], ["started", "Task claimed for execution"], ["needs_confirm", task.confirm_question],
     ["stage", "Assembling prompt and recall memory for @jeo"], ["stage", "calling codex-cli (gpt-5.4)"], ["stage", "Finalizing response and recording audit trail"],
-    ["confirmed", "Confirmed option 0: Proceed as requested"], ["cancelled", "Cancelled via confirmation option 2: Cancel task"], ["completed", "Task completed"]
+    ["confirmed", "Confirmed option 0: Proceed as requested"], ["cancelled", "Cancelled via confirmation option 2: Cancel task"], ["completed", "Task completed"],
+    ["confirmed", "Confirmed with answer 1: Proceed as requested"], ["cancelled", "Cancelled with answer 3: Cancel task"],
+    ["route_selected", "Selected codex-cli/gpt-5.4 (gpt-5.4)"], ["fallback", "Fallback hop 1: codex-cli/gpt-5.4 -> codex-cli/gpt-5.4 (AI)"]
   ];
   const source = asset("app.js");
   const from = source.indexOf("  const EVENT_TEXTS = [");
