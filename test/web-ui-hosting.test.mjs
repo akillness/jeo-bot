@@ -772,6 +772,9 @@ test("names for screen readers and tooltips follow the language of the page", ()
     assert.ok(HANGUL.test(said) || said.startsWith(navChannels), `${name} in ${tag}`);
   }
   assert.equal(nodes["nav-sessions"].getAttribute("title"), `${navSessions} (1)`);
+  const hidden = [...html.matchAll(/<label [^>]*class="sr-only"[^>]*>/g)].map(([tag]) => tag.match(/\sid="([^"]+)"/)[1]);
+  assert.equal(hidden.length, 3);
+  for (const id of hidden) assert.match(nodes[id].textContent, HANGUL);
   label("en");
   assert.equal(nodes["nav-sessions"].getAttribute("title"), "Bot Sessions (1)");
   assert.ok(Object.values(nodes).every((n) => !HANGUL.test(n.getAttribute("aria-label") ?? "")));
@@ -1092,4 +1095,59 @@ test("the name of the bot in the top bar is never shown empty", () => {
 test("the two fields for the AI of a new bot stay inside the form", () => {
   assert.match(cssRule(".sidebar-create-row"), /grid-template-columns: minmax\(0, 1fr\) minmax\(0, 1fr\);/);
   assert.match(cssRule(".sidebar-create-row", "  "), /grid-template-columns: minmax\(0, 1fr\);/);
+});
+
+test("the history of a task is told in the language of the page", () => {
+  const task = {
+    id: 8, bot_slug: "jeo", title: "Plan: Compare two laptops", execution_options: { delegation: { kind: "plan" } },
+    confirm_question: "Confirm coding execution for @jeo", confirm_card: { kind: "run", title: "Compare" }
+  };
+  const lines = [
+    ["queued", "Task queued: Plan: Compare two lap..."], ["started", "Task claimed for execution"], ["needs_confirm", task.confirm_question],
+    ["stage", "Assembling prompt and recall memory for @jeo"], ["stage", "calling codex-cli (gpt-5.4)"], ["stage", "Finalizing response and recording audit trail"],
+    ["confirmed", "Confirmed option 0: Proceed as requested"], ["cancelled", "Cancelled via confirmation option 2: Cancel task"], ["completed", "Task completed"]
+  ];
+  const source = asset("app.js");
+  const from = source.indexOf("  const EVENT_TEXTS = [");
+  const EVENT_TEXTS = vm.runInNewContext(`${source.slice(from, source.indexOf("\n  ];", from) + 5)}\nEVENT_TEXTS`);
+  const names = [...BASICS, "eventText", "taskTitle", "knownText", "isTeamTask", "isChannelTask", "confirmText", "confirmChoiceText"];
+  const load = (lang) => pageParts(names, { EVENT_TEXTS }, lang);
+  const ko = load("ko");
+  const en = load("en");
+  for (const [kind, message] of lines) {
+    const text = ko.page.eventText(task, { event_kind: kind, message });
+    assert.match(text.replace(/Compare.*|@jeo|codex-cli|gpt-5\.4|AI/g, ""), /^[^A-Za-z]+$/, text);
+    assert.match(text, HANGUL);
+    assert.doesNotMatch(en.page.eventText(task, { event_kind: kind, message }), HANGUL);
+    assert.match(ko.page.knownText("taskStep_", kind), HANGUL);
+    assert.equal(en.page.knownText("taskStep_", kind), kind.replace("_", " "));
+  }
+  assert.ok(ko.page.eventText(task, { message: lines[6][1] }).includes(ko.texts.confirmOptProceed));
+  assert.equal(ko.page.eventText(task, { message: "disk full" }), "disk full", "an unknown text stays as it is");
+  assert.equal(ko.page.knownText("taskStep_", "new_kind"), "new_kind");
+  assert.equal(ko.page.taskTitle(task), "계획: Compare two laptops");
+  assert.equal(ko.page.taskTitle({ title: "Plan: a trip" }), "Plan: a trip", "the owner's own words stay whole");
+});
+
+test("the sessions page has no English words left in Korean, and no count that nobody knows", () => {
+  const dom = Object.fromEntries(["sessionsKpiBar", "sessionsFilterBar", "sessionsGrid"].map((n) => [n, new FakeNode("div")]));
+  const session = { id: 1, kind: "room", status: "active", title: "회의", bot_slug: "nubi", task_count: 7, room: { name: "회의실" } };
+  const state = {
+    channels: [{}], bots: [], rooms: [], sessions: [session], sessionFilter: "all", archivedSessions: [], dirty: {},
+    thinkingLevels: [], sessionDrafts: {}
+  };
+  const { page } = pageParts([...BASICS, "renderSessionsView", "buildSessionCard", "knownText", "kindLabel", "makeStatCard"], {
+    state, dom, SESSION_FILTERS: ["all", "archived"], DEFAULT_THINKING: [], captureActionFocus: () => () => {}, isCardHeld: () => false,
+    formatTimestamp: () => "", roomCallExample: () => "@nubi"
+  }, "ko");
+  const archived = () => dom.sessionsFilterBar.action("session-filter:archived").all((n) => n.className === "filter-tab-count").map((n) => n.textContent);
+  page.renderSessionsView();
+  const shown = dom.sessionsGrid.all((n) => n.children.length === 0).flatMap((n) => [n.textContent, n.placeholder ?? ""]).join("|");
+  assert.match(shown, /활성.*룸: 회의실.*작업 7개.*모드.*기본값/s);
+  assert.doesNotMatch(shown.replaceAll("@nubi", ""), /[A-Za-z]/);
+  assert.ok(dom.sessionsKpiBar.textContent.includes("채널 1개"));
+  assert.deepEqual(archived(), []);
+  state.archivedSessionsLoaded = true;
+  page.renderSessionsView();
+  assert.deepEqual(archived(), ["0"]);
 });

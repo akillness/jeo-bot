@@ -87,6 +87,7 @@
       ariaLang: "Switch language",
       ariaSessionFilter: "Filter sessions",
       ariaTaskFilter: "Filter tasks",
+      ariaSearchTasks: "Search tasks",
       ariaChannelKind: "Kind of channel",
       ariaOpenChat: "Open session or room",
       ariaMode: "Mode and model",
@@ -131,6 +132,7 @@
       kpiUnavailable: "unavailable",
       kpiBots: "Bots",
       kpiListeners: "Active Listeners",
+      kpiChannels: "{n} ch",
       kpiRooms: "Rooms",
       kpiExecutor: "Executor",
       newSessionBtn: "+ New Session",
@@ -177,6 +179,10 @@
       sessionsNone: "No sessions yet. You can chat without one. A session keeps one topic, a room or a channel together.",
       sessionsEmptyCta: "Create First Session",
       sessionOpen: "Open chat",
+      sessionTasks: "{n} tasks",
+      sessionStatus_active: "active",
+      sessionStatus_paused: "paused",
+      sessionStatus_archived: "archived",
       sessionSave: "Save",
       sessionWrite_direct: "Write to the bot…",
       sessionWrite_room: "Write to the room. Call a bot, like {bot}…",
@@ -226,6 +232,9 @@
       roomHandoffsLabel: "handoffs",
       roomActiveLabel: "active",
       roomBudgetLabel: "Handoff Budget",
+      roomLimits: "hops {hops} / turns {turns}",
+      roomUsed: "{hops} hops · {turns} turns",
+      roomHop: "hop {n}",
       roomEmpty: "No messages in this room yet. Write @ and the short name of a bot below, like {bot}. Only bots you call answer.",
       roomComposerPlaceholder: "Write to the room. Call a bot to get an answer, like {bot}…",
       roomSendBtn: "Send to Room",
@@ -315,6 +324,7 @@
       jevModeToastUpdated: "JEV mode set to ",
       labelMode: "Mode",
       labelThinking: "Thinking",
+      defaultOption: "default",
       groupProfiles: "Router Profiles",
       groupAgents: "OAuth Models [OAuth]",
       groupApiModels: "API & Local Models [API/Local]",
@@ -424,6 +434,33 @@
       secResult: "Result",
       secError: "Error",
       secEvents: "Event Timeline",
+      taskStep_queued: "queued",
+      taskStep_started: "started",
+      taskStep_stage: "stage",
+      taskStep_running: "running",
+      taskStep_assembling_prompt: "assembling prompt",
+      taskStep_calling_provider: "calling provider",
+      taskStep_working: "working",
+      taskStep_finalizing: "finalizing",
+      taskStep_awaiting_confirm: "awaiting confirm",
+      taskStep_needs_confirm: "needs confirm",
+      taskStep_confirmed: "confirmed",
+      taskStep_completed: "completed",
+      taskStep_done: "done",
+      taskStep_failed: "failed",
+      taskStep_failure: "failure",
+      taskStep_cancelled: "cancelled",
+      taskStep_recovered: "recovered",
+      eventQueued: "Task queued: {text}",
+      eventStarted: "Task claimed for execution",
+      eventPrompt: "Assembling prompt and recall memory for {text}",
+      eventCalling: "calling {text}",
+      eventFinalizing: "Finalizing response and recording audit trail",
+      eventCompleted: "Task completed",
+      eventConfirmed: "Confirmed: {text}",
+      eventCancelled: "Cancelled: {text}",
+      taskTitlePlan: "Plan: {text}",
+      taskTitleSummary: "Summary: {text}",
       choiceSelected: "Selected",
       yes: "yes",
       no: "no",
@@ -464,6 +501,7 @@
       evolveAllSkills: "Registered Skills",
       evolveActiveSuffix: "active",
       evolveTypes: "Types",
+      evolveCandidates: "+{n} cand",
       evolvePredicates: "Predicates",
       evolveEntities: "Entities",
       evolveEdges: "Edges",
@@ -688,6 +726,7 @@
       ariaLang: "언어 바꾸기",
       ariaSessionFilter: "세션 필터",
       ariaTaskFilter: "작업 필터",
+      ariaSearchTasks: "작업 검색",
       ariaChannelKind: "채널 종류",
       ariaOpenChat: "열린 세션 또는 룸",
       ariaMode: "모드와 모델",
@@ -732,6 +771,7 @@
       kpiUnavailable: "사용 불가",
       kpiBots: "봇 수",
       kpiListeners: "활성 리스너",
+      kpiChannels: "채널 {n}개",
       kpiRooms: "멀티봇 룸",
       kpiExecutor: "실행기",
       newSessionBtn: "+ 새 세션",
@@ -778,6 +818,10 @@
       sessionsNone: "아직 세션이 없습니다. 세션 없이도 대화할 수 있습니다. 세션은 한 가지 주제, 룸, 채널의 대화를 한데 모아 둡니다.",
       sessionsEmptyCta: "첫 세션 만들기",
       sessionOpen: "대화 열기",
+      sessionTasks: "작업 {n}개",
+      sessionStatus_active: "활성",
+      sessionStatus_paused: "일시정지",
+      sessionStatus_archived: "보관됨",
       sessionSave: "저장",
       sessionWrite_direct: "봇에게 보낼 메시지…",
       sessionWrite_room: "룸에 보낼 메시지. {bot}처럼 봇을 부르세요…",
@@ -827,6 +871,9 @@
       roomHandoffsLabel: "핸드오프",
       roomActiveLabel: "진행 중",
       roomBudgetLabel: "핸드오프 예산",
+      roomLimits: "홉 {hops} / 턴 {turns}",
+      roomUsed: "홉 {hops} · 턴 {turns}",
+      roomHop: "홉 {n}",
       roomEmpty: "아직 룸 메시지가 없습니다. 아래에 {bot}처럼 @와 봇의 짧은 이름을 쓰세요. 부른 봇만 답합니다.",
       roomComposerPlaceholder: "룸에 메시지 보내기. 답을 받으려면 {bot}처럼 봇을 부르세요…",
       roomSendBtn: "룸에 전송",
@@ -916,6 +963,7 @@
       jevModeToastUpdated: "JEV 모드 변경 완료: ",
       labelMode: "모드",
       labelThinking: "사고",
+      defaultOption: "기본값",
       groupProfiles: "라우터 프로필",
       groupAgents: "OAuth 모델 [OAuth]",
       groupApiModels: "API · 로컬 모델 [API/로컬]",
@@ -1007,7 +1055,7 @@
       detailNoEvents: "기록된 이벤트가 아직 없습니다.",
       fieldMode: "모드",
       fieldDryRun: "드라이런",
-      fieldRoute: "Provider / Model",
+      fieldRoute: "프로바이더 / 모델",
       fieldRouteSummary: "라우트 요약",
       fieldReqThinking: "요청 사고 수준",
       fieldEffThinking: "적용 사고 수준",
@@ -1025,6 +1073,33 @@
       secResult: "실행 결과",
       secError: "오류",
       secEvents: "이벤트 타임라인",
+      taskStep_queued: "대기열에 등록",
+      taskStep_started: "시작",
+      taskStep_stage: "단계",
+      taskStep_running: "실행 중",
+      taskStep_assembling_prompt: "요청 준비",
+      taskStep_calling_provider: "AI 호출",
+      taskStep_working: "작업 중",
+      taskStep_finalizing: "마무리",
+      taskStep_awaiting_confirm: "승인 대기",
+      taskStep_needs_confirm: "승인 대기",
+      taskStep_confirmed: "승인됨",
+      taskStep_completed: "완료",
+      taskStep_done: "완료",
+      taskStep_failed: "실패",
+      taskStep_failure: "실패 원인",
+      taskStep_cancelled: "취소됨",
+      taskStep_recovered: "복구됨",
+      eventQueued: "작업을 대기열에 넣었습니다: {text}",
+      eventStarted: "작업을 시작했습니다.",
+      eventPrompt: "{text}에게 보낼 요청과 기억을 준비합니다.",
+      eventCalling: "AI를 호출합니다: {text}",
+      eventFinalizing: "답변을 정리하고 기록합니다.",
+      eventCompleted: "작업이 끝났습니다.",
+      eventConfirmed: "승인함: {text}",
+      eventCancelled: "취소함: {text}",
+      taskTitlePlan: "계획: {text}",
+      taskTitleSummary: "요약: {text}",
       choiceSelected: "선택됨",
       yes: "예",
       no: "아니오",
@@ -1065,6 +1140,7 @@
       evolveAllSkills: "등록된 스킬 목록",
       evolveActiveSuffix: "활성",
       evolveTypes: "타입",
+      evolveCandidates: "후보 +{n}",
       evolvePredicates: "술어",
       evolveEntities: "엔티티",
       evolveEdges: "엣지",
@@ -2232,6 +2308,9 @@
 
   function applyAriaLabels() {
     ARIA_LABELS.forEach(function (item) { byId(item[0]).setAttribute("aria-label", t(item[1])); });
+    byId("chat-session-select-label").textContent = t("ariaOpenChat");
+    byId("prompt-input-label").textContent = t("secPrompt");
+    byId("task-search-label").textContent = t("ariaSearchTasks");
     ["sessions", "channels", "chat", "tasks", "team", "jev", "skills", "ontology", "cua"].forEach(function (view) {
       const btn = byId("nav-" + view);
       btn.setAttribute("title", t(viewTitleKey(view)) + " (" + btn.getAttribute("aria-keyshortcuts") + ")");
@@ -2885,7 +2964,7 @@
       const prev = sel.value;
       clearNode(sel);
       if (includeEmpty) {
-        const empty = el("option", "", "default");
+        const empty = el("option", "", t("defaultOption"));
         empty.value = "";
         sel.appendChild(empty);
       }
@@ -4379,7 +4458,7 @@
     clearNode(dom.sessionsKpiBar);
     dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiBackend"), backendName, backendAvail, orch.tmux_available ? "is-ok" : "is-accent", true));
     dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiBots"), state.bots.length, "", ""));
-    dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiListeners"), listenerCount, state.channels.length + " ch", listenerCount > 0 ? "is-ok" : ""));
+    dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiListeners"), listenerCount, tf("kpiChannels", { n: state.channels.length }), listenerCount > 0 ? "is-ok" : ""));
     dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiRooms"), state.rooms.length, "", state.rooms.length > 0 ? "is-accent" : ""));
     dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiExecutor"), exLabel, "", ex.enabled && !ex.dry_run ? "is-ok" : "", true));
 
@@ -4401,7 +4480,8 @@
       btn.setAttribute("aria-selected", state.sessionFilter === f ? "true" : "false");
       btn.setAttribute("data-action", "session-filter:" + f);
       btn.appendChild(el("span", "", lbl));
-      btn.appendChild(el("span", "filter-tab-count", (f === "archived" && !state.archivedSessionsLoaded) ? "…" : String(count)));
+      // Until the archived sessions are loaded, nobody knows how many there are.
+      if (f !== "archived" || state.archivedSessionsLoaded) btn.appendChild(el("span", "filter-tab-count", String(count)));
       btn.addEventListener("click", (function (fk) {
         return function () {
           state.sessionFilter = fk;
@@ -4481,7 +4561,7 @@
     const head = el("div", "card-head");
     const left = el("div", "confirm-card-idline");
     left.appendChild(makeKindBadge(s.kind));
-    left.appendChild(el("span", "status-pill status-" + safeStr(s.status || "active"), safeStr(s.status || "active")));
+    left.appendChild(el("span", "status-pill status-" + safeStr(s.status || "active"), knownText("sessionStatus_", s.status || "active")));
     if (s.listener && s.listener.running) {
       left.appendChild(el("span", "badge badge-live", t("pollRunning")));
     }
@@ -4497,8 +4577,8 @@
     const meta = el("div", "session-meta-row");
     if (s.bot_slug) meta.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(s.bot_slug)));
     if (s.channel_name) meta.appendChild(el("span", "meta-pill", "#" + safeStr(s.channel_name)));
-    if (s.room && s.room.name) meta.appendChild(el("span", "meta-pill", "room: " + safeStr(s.room.name)));
-    if (s.task_count > 0) meta.appendChild(el("span", "meta-pill", s.task_count + " tasks"));
+    if (s.room && s.room.name) meta.appendChild(el("span", "meta-pill", t("kindRoom") + ": " + safeStr(s.room.name)));
+    if (s.task_count > 0) meta.appendChild(el("span", "meta-pill", tf("sessionTasks", { n: s.task_count })));
     if (s.room && s.room.active_handoff_count > 0) {
       meta.appendChild(el("span", "meta-pill is-warn", s.room.active_handoff_count + " " + t("roomActiveLabel")));
     }
@@ -4516,11 +4596,11 @@
     }
     const modeInp = el("input", "text-input input-sm mono-input");
     modeInp.type = "text";
-    modeInp.placeholder = "mode";
+    modeInp.placeholder = t("labelMode");
     modeInp.value = draft.mode !== undefined ? draft.mode : safeStr(s.mode);
     const thinkSel = el("select", "select-input input-sm");
     const levels = state.thinkingLevels.length > 0 ? state.thinkingLevels : DEFAULT_THINKING;
-    const defOpt = el("option", "", "default");
+    const defOpt = el("option", "", t("defaultOption"));
     defOpt.value = "";
     thinkSel.appendChild(defOpt);
     for (let i = 0; i < levels.length; i += 1) {
@@ -4768,7 +4848,7 @@
       }
       meta.appendChild(el("span", "meta-pill", Number(rm.message_count || 0) + " " + t("roomMessagesLabel")));
       meta.appendChild(el("span", "meta-pill", Number(rm.handoff_count || 0) + " " + t("roomHandoffsLabel")));
-      meta.appendChild(el("span", "meta-pill", "hops " + Number(rm.max_hops || 4) + " / turns " + Number(rm.max_turns || 8)));
+      meta.appendChild(el("span", "meta-pill", tf("roomLimits", { hops: Number(rm.max_hops || 4), turns: Number(rm.max_turns || 8) })));
       card.appendChild(meta);
 
       const acts = el("div", "session-actions-group");
@@ -4914,7 +4994,7 @@
     if (ch.bot_slug) left.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(ch.bot_slug)));
     if (ch.room_id) {
       const rm = getRoomById(ch.room_id);
-      left.appendChild(el("span", "meta-pill", "room: " + safeStr(rm ? rm.name : ch.room_id)));
+      left.appendChild(el("span", "meta-pill", t("kindRoom") + ": " + safeStr(rm ? rm.name : ch.room_id)));
     }
     if (ch.require_mention) left.appendChild(el("span", "meta-pill", "@mention"));
     head.appendChild(left);
@@ -5274,6 +5354,38 @@
     return known[label] ? t(known[label]) : safeStr(label);
   }
 
+  /* The server stores these words in English. An unknown one is shown as it is. */
+  function knownText(prefix, word) {
+    return I18N.en[prefix + word] ? t(prefix + word) : safeStr(word);
+  }
+
+  /* The host's own two tasks of a team run are named after the request. */
+  function taskTitle(task, title) {
+    const text = safeStr(title === undefined ? task.title : title);
+    const own = isTeamTask(task) ? /^(Plan|Summary): ([\s\S]*)$/.exec(text) : null;
+    return own ? tf("taskTitle" + own[1], { text: own[2] }) : text;
+  }
+
+  const EVENT_TEXTS = [
+    [/^Task queued: ([\s\S]*)$/, "eventQueued"], [/^Task claimed for execution$/, "eventStarted"],
+    [/^Assembling prompt and recall memory for (\S+)$/, "eventPrompt"], [/^calling (.+)$/, "eventCalling"],
+    [/^Finalizing response and recording audit trail$/, "eventFinalizing"], [/^Task completed$/, "eventCompleted"],
+    [/^Confirmed option \d+: ([\s\S]*)$/, "eventConfirmed"], [/^Cancelled via confirmation option \d+: ([\s\S]*)$/, "eventCancelled"]
+  ];
+
+  /* A line of the history of a task in the language of the page. */
+  function eventText(task, evt) {
+    const text = safeStr(evt.message);
+    if (evt.event_kind === "needs_confirm" && text === task.confirm_question) return confirmText(task);
+    for (let i = 0; i < EVENT_TEXTS.length; i += 1) {
+      const hit = EVENT_TEXTS[i][0].exec(text);
+      if (!hit) continue;
+      const key = EVENT_TEXTS[i][1];
+      return tf(key, { text: key === "eventQueued" ? taskTitle(task, hit[1]) : confirmChoiceText(hit[1]) });
+    }
+    return text;
+  }
+
   function buildConfirmCard(task, compactMode) {
     const card = el("div", "confirm-card");
     card.setAttribute("tabindex", "-1");
@@ -5420,7 +5532,7 @@
     const maxTurns = Number(room.max_turns || 8);
     const maxHops = Number(room.max_hops || 4);
     const usedHops = handoffs.reduce(function (acc, h) { return Math.max(acc, Number(h.hop || h.hop_count || 0)); }, 0);
-    budgetRow.appendChild(el("span", "", t("roomBudgetLabel") + ": " + usedHops + "/" + maxHops + " hops · " + handoffs.length + "/" + maxTurns + " turns"));
+    budgetRow.appendChild(el("span", "", t("roomBudgetLabel") + ": " + tf("roomUsed", { hops: usedHops + "/" + maxHops, turns: handoffs.length + "/" + maxTurns })));
     const meterWrap = el("div", "room-budget-meter");
     meterWrap.appendChild(makeMeter(handoffs.length, maxTurns, handoffs.length >= maxTurns ? "is-danger" : "is-ok", t("roomBudgetLabel")));
     budgetRow.appendChild(meterWrap);
@@ -5481,7 +5593,7 @@
         const head = el("div", "msg-head");
         head.appendChild(el("span", "msg-author", isUser ? t("youLabel") : "@" + sender));
         if (seqNum !== undefined) head.appendChild(el("span", "task-id", "#" + seqNum));
-        if (!isUser && typeof m.hop === "number" && m.hop > 0) head.appendChild(el("span", "meta-pill", "hop " + m.hop));
+        if (!isUser && typeof m.hop === "number" && m.hop > 0) head.appendChild(el("span", "meta-pill", tf("roomHop", { n: m.hop })));
         head.appendChild(el("span", "task-time", formatTimestamp(m.created_at, true)));
         bubble.appendChild(head);
         bubble.appendChild(el("div", "msg-body", bodyTxt));
@@ -5635,7 +5747,7 @@
       } else if (task.state === "queued") {
         botBubble.appendChild(el("div", "msg-body is-muted", t("waitingQueued")));
       } else if (task.state === "running") {
-        botBubble.appendChild(el("div", "msg-body is-muted", task.stage ? t("waitingStagePrefix") + task.stage : t("waitingRunning")));
+        botBubble.appendChild(el("div", "msg-body is-muted", task.stage ? t("waitingStagePrefix") + knownText("taskStep_", task.stage) : t("waitingRunning")));
       } else if (task.state === "cancelled" && !task.error_text) {
         botBubble.appendChild(el("div", "msg-body is-muted", t("statusCancelled")));
       }
@@ -5763,6 +5875,7 @@
       safeStr(task.bot_slug),
       "@" + safeStr(task.bot_slug),
       safeStr(task.title),
+      taskTitle(task),
       safeStr(task.prompt),
       safeStr(task.provider),
       safeStr(task.model),
@@ -5800,7 +5913,7 @@
       if (task.parent_task_id) top.appendChild(el("span", "meta-pill", "↳ #" + task.parent_task_id));
       main.appendChild(top);
 
-      main.appendChild(el("div", "task-row-title", truncate(task.title || task.prompt || t("untitledTask"), 120)));
+      main.appendChild(el("div", "task-row-title", truncate(taskTitle(task) || task.prompt || t("untitledTask"), 120)));
 
       const meta = el("div", "task-row-meta");
       const routeText = routeBadgeText(task);
@@ -5922,7 +6035,7 @@
       badges.appendChild(el("span", "meta-pill is-fallback", "↺" + task.fallback_count));
     }
     headMain.appendChild(badges);
-    headMain.appendChild(el("h3", "detail-heading", safeStr(task.title || truncate(task.prompt, 120))));
+    headMain.appendChild(el("h3", "detail-heading", taskTitle(task) || truncate(task.prompt, 120)));
     head.appendChild(headMain);
 
     if (!isTerminalState(task.state)) {
@@ -5943,7 +6056,7 @@
     addKv(grid, t("fieldRouteSummary"), task.route_summary);
     addKv(grid, t("fieldReqThinking"), task.requested_thinking);
     addKv(grid, t("fieldEffThinking"), task.effective_thinking);
-    addKv(grid, t("fieldStage"), task.stage);
+    addKv(grid, t("fieldStage"), task.stage ? knownText("taskStep_", task.stage) : "");
     if (typeof task.fallback_count === "number") addKv(grid, t("fieldFallbacks"), String(task.fallback_count));
     const latText = formatLatency(task.latency_ms);
     if (latText) addKv(grid, t("fieldLatency"), latText);
@@ -6028,12 +6141,12 @@
         const item = el("div", "timeline-item is-" + kind.replace(/[^a-z0-9_-]/gi, ""));
         const tHead = el("div", "timeline-head");
         const tLeft = el("div", "timeline-head-left");
-        tLeft.appendChild(el("span", "timeline-kind", kind));
-        if (evt.stage) tLeft.appendChild(el("span", "meta-pill", evt.stage));
+        tLeft.appendChild(el("span", "timeline-kind", knownText("taskStep_", kind)));
+        if (evt.stage) tLeft.appendChild(el("span", "meta-pill", knownText("taskStep_", evt.stage)));
         tHead.appendChild(tLeft);
         tHead.appendChild(el("span", "timeline-time", formatTimestamp(evt.created_at, false)));
         item.appendChild(tHead);
-        if (evt.message) item.appendChild(el("div", "timeline-msg", safeStr(evt.message)));
+        if (evt.message) item.appendChild(el("div", "timeline-msg", eventText(task, evt)));
         const prettyPayload = formatPayloadJson(evt.payload_json);
         if (prettyPayload) item.appendChild(el("pre", "timeline-payload", prettyPayload));
         timeline.appendChild(item);
@@ -6260,7 +6373,7 @@
     }
 
     const kpi = el("div", "kpi-grid");
-    kpi.appendChild(makeStatCard(t("evolveTypes"), Number(drift.active_types || 0), "+" + Number(drift.candidate_types || 0) + " cand", ""));
+    kpi.appendChild(makeStatCard(t("evolveTypes"), Number(drift.active_types || 0), tf("evolveCandidates", { n: Number(drift.candidate_types || 0) }), ""));
     kpi.appendChild(makeStatCard(t("evolvePredicates"), Number(drift.active_predicates || 0), "", ""));
     kpi.appendChild(makeStatCard(t("evolveEntities"), Number(drift.entities || 0), "", "is-accent"));
     kpi.appendChild(makeStatCard(t("evolveEdges"), Number(drift.relations || 0), "", ""));
