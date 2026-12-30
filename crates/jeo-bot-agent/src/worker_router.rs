@@ -426,7 +426,8 @@ impl<'a> RouteCtx<'a> {
         (!members.is_empty()).then_some(Stop::Pool { pool, members })
     }
 
-    /// Fewest tasks first, then the higher priority, then the longest idle.
+    /// Fewest tasks first, then the higher priority, then the longest idle. A suggestion of
+    /// the planner goes before the last of them (`Vote::best`).
     fn order(&self, slug: &str) -> (u32, u8, i64) {
         let priority = self.cfg.worker(slug).map_or(0, |w| w.priority);
         let health = self.now.get(slug).map(|w| &w.health);
@@ -516,6 +517,43 @@ pub fn jev_options(ctx: &RouteCtx<'_>, unit: &Unit) -> Vec<String> {
 /// team, then the host.
 pub fn choose(ctx: &RouteCtx<'_>, unit: &Unit) -> RoutePick {
     choose_from(ctx, unit, ctx.rule(unit), true)
+}
+
+/// The pick the owner was shown for an item, as long as that bot may take the item and is free
+/// now. Groups that share by load or in turns choose afresh at every start.
+pub fn keep_shown(
+    ctx: &RouteCtx<'_>,
+    unit: &Unit,
+    shown: &str,
+    reason: &RouteReason,
+) -> Option<RoutePick> {
+    let coding = ctx.runs_as_coding(unit);
+    let as_text = reason.flags.iter().any(|f| f == FLAG_CODING_AS_TEXT);
+    if unit.mention.is_some() || as_text != (unit.wants_coding == Some(true) && !coding) {
+        return None;
+    }
+    let is_host = shown == ctx.host_name();
+    let keeps = |target: &str| {
+        if target == HOST_TARGET || is_host {
+            return is_host && target == HOST_TARGET && ctx.host_ok(coding);
+        }
+        ctx.pool(target).is_some_and(|pool| {
+            let shares = matches!(pool.lb, TeamRouting::LeastBusy | TeamRouting::RoundRobin);
+            (!shares || pool.workers.len() == 1)
+                && ctx.state(shown) == WorkerState::Ready
+                && ctx.usable_members(&pool, coding).contains(&shown)
+        })
+    };
+    let chain = ctx.chain(ctx.rule(unit));
+    chain.into_iter().any(keeps).then(|| RoutePick {
+        target: if is_host {
+            RouteTarget::Host
+        } else {
+            RouteTarget::Worker(shown.to_string())
+        },
+        coding: coding && !is_host,
+        reason: reason.clone(),
+    })
 }
 
 /// `first_member` lets a rule hand the unit to its group although no word and no JEV answer
@@ -628,9 +666,18 @@ impl<'a> Vote<'_, 'a> {
         let best = self.members.iter().map(|s| value(s)).fold(0.0, f64::max);
         // A hair less than the band, so that a suggestion (0.60) beats a plain match (0.50).
         let is_equal = |slug: &str| best - value(slug) < NEAR_TIE - 1e-9;
-        (best >= bar)
-            .then(|| self.members.iter().copied().find(|s| is_equal(s)))
-            .flatten()
+        if best < bar {
+            return None;
+        }
+        let first = self.members.iter().copied().find(|s| is_equal(s))?;
+        // Who worked last changes while a plan is carried out; the suggestion does not.
+        let rank = |slug: &str| (self.ctx.order(slug).0, self.ctx.order(slug).1);
+        let suggested = self.suggested.filter(|s| is_equal(s));
+        Some(
+            suggested
+                .filter(|s| rank(s) == rank(first))
+                .unwrap_or(first),
+        )
     }
 
     /// The pick after JEV, its confidence and the evidence.

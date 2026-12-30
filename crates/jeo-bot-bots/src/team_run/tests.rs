@@ -1433,6 +1433,75 @@ fn rules_plan_without_a_model_and_the_owner_can_approve_first() {
     assert_eq!(t.tasks(&id).len(), 2);
 }
 
+/// Two parts that both writers could do equally well; the second one waits for the first.
+fn approved_plan(t: &Team, suggested: &str) -> (String, String) {
+    let second = json!({"id": 2, "title": "Part 2", "objective": "Write the headline",
+                        "suggested_worker": suggested});
+    let id = t.planned(
+        "Two things",
+        json!([part(1, "Write the text", "ana"), after(second, &[1])]),
+    );
+    assert_eq!(t.run(&id).state, DelegationState::AwaitingApproval);
+    let shown = t.item(&id, 2).worker_slug.unwrap();
+    t.orch.approve_team_run(&id).unwrap();
+    t.step(&id);
+    (id, shown)
+}
+
+/// The owner says yes to a plan with names in it, so these bots do the work.
+#[test]
+fn an_approved_plan_keeps_its_bots() {
+    let t = Team::new();
+    t.save(|cfg| {
+        cfg.approval = TeamApproval::Plan;
+        cfg.workers[0].skills = vec!["headline".into()];
+        cfg.workers[1].skills = vec!["headline".into()];
+    });
+    // Afterwards `ana` has worked last. That would hand the second part to `ben`.
+    for suggested in ["", "ana", "ben"] {
+        let (id, shown) = approved_plan(&t, suggested);
+        let expected = if suggested == "ben" { "ben" } else { "ana" };
+        assert_eq!(shown, expected, "suggested: '{suggested}'");
+        t.finish(&t.claim(), "A text.");
+        t.step(&id);
+        let task = t.claim();
+        assert_eq!(task.bot_slug, shown, "suggested: '{suggested}'");
+        t.finish(&task, "A headline.");
+        t.step(&id);
+        t.finish(&t.claim(), "Both.");
+        t.step(&id);
+        assert_eq!(t.run(&id).state, DelegationState::Done);
+    }
+
+    // Whoever cannot work any more is replaced, and so is a bot that gave no answer.
+    let (id, shown) = approved_plan(&t, "ben");
+    assert_eq!(shown, "ben");
+    t.finish(&t.claim(), "A text.");
+    t.pause("ben", true);
+    t.step(&id);
+    let task = t.claim();
+    assert_eq!(task.bot_slug, "ana");
+    t.pause("ben", false);
+    t.fail(&task, "timeout");
+    t.step(&id);
+    assert_eq!(t.claim().bot_slug, "ben", "not the same bot again");
+}
+
+#[test]
+fn a_group_that_takes_turns_still_does_after_an_approval() {
+    let t = Team::new();
+    t.save(|cfg| {
+        cfg.approval = TeamApproval::Plan;
+        cfg.workers.truncate(2);
+        cfg.routing = jeo_bot_types::TeamRouting::RoundRobin;
+    });
+    let (id, _) = approved_plan(&t, "");
+    let first = t.claim();
+    t.finish(&first, "A text.");
+    t.step(&id);
+    assert_ne!(t.claim().bot_slug, first.bot_slug);
+}
+
 #[test]
 fn a_failed_summary_still_shows_every_answer() {
     let t = Team::new();
