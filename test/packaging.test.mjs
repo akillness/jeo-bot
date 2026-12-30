@@ -276,3 +276,28 @@ test("release-assets.sh resumes a release and never replaces an uploaded asset",
   assert.ok(!fs.existsSync(`${uploaded}.draft`));
   assert.match(release("publish").stdout, /already published/);
 });
+
+// On npm, `jbs` belongs to nobody and `jb` to somebody else. Where jeobts is not installed, a
+// package runner that gets one of these names downloads and runs that stranger's code.
+test("nothing tells users to start jbs or jb through a package runner", () => {
+  const runner = String.raw`\b(?:bunx|npx|pnpx|bun\s+x|(?:npm|pnpm)\s+(?:exec|x|dlx)|yarn\s+dlx)`;
+  const flags = String.raw`(?:\s+-(?!p\b|-package\b)\S*)*`; // with -p jeobts the package is named
+  const unsafe = new RegExp(String.raw`${runner}${flags}\s+(?:jbs|jb)(?![\w-])`);
+
+  for (const run of ["bunx", "npx", "bun x", "npm exec", "bunx --bun", "npx -y", "npm exec --"]) {
+    for (const name of ["jbs", "jb", "jb.", "jbs@latest"]) assert.match(`run \`${run} ${name}\``, unsafe);
+    for (const rest of ["jeobts setup", "-p jeobts jbs", "jbs-other"]) assert.doesNotMatch(`${run} ${rest}`, unsafe);
+  }
+
+  const list = spawnSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  assert.equal(list.status, 0, list.stderr);
+  const files = list.stdout.split("\0").filter((name) => name && fs.existsSync(path.join(root, name)));
+  for (const name of ["README.md", "README.ko.md", "bin/jeobts.mjs", "docs/NPM_RELEASE.md", "packaging/release-notes.md"]) {
+    assert.ok(files.includes(name), `${name} was not checked`);
+  }
+  const offending = files.filter((name) => unsafe.test(fs.readFileSync(path.join(root, name), "utf8")));
+  assert.deepEqual(offending, []);
+});

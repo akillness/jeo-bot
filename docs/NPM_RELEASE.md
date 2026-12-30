@@ -104,4 +104,27 @@ What users of an unsigned installer see:
 
 A source checkout has no manifest. There the launcher uses `target/release/jbs` or an installed binary and never downloads.
 
-`bun add -g` links a Node script, so on macOS and Linux plain `jbs` needs Node.js 20 or newer on PATH. With Bun alone, start it with `bunx jbs`, or use an installer or `install.sh`.
+### Bun without Node.js
+
+Bun links `jbs` to `bin/jeobts.mjs`, whose first line must stay `#!/usr/bin/env node` because the npm and Bun commands on Windows are made from it. On macOS and Linux without Node.js, `jbs` therefore stops with "node: No such file or directory". The second command here repairs that:
+
+```bash
+bun add -g jeobts                  # install, and later update
+bun ~/.bun/bin/jbs --version       # only without Node.js, once after every install or update
+jbs
+```
+
+`bun "$(bun pm bin -g)/jbs" --version` is the same for a Bun directory other than `~/.bun`.
+
+There the launcher finds no Node.js on PATH and changes the first line of its own installed copy to `#!/usr/bin/env bun`. It changes nothing when Node.js is there, never touches the links in `~/.bun/bin`, and leaves other installs alone. An update brings a new file, so it needs the command again. To go back to the original file, run `bun remove -g jeobts` and `bun add -g jeobts`.
+
+Do not replace the links with shell scripts instead: Bun 1.3 overwrites them, and Bun 1.5 then fails to update the package and leaves the scripts behind when it is removed.
+
+Installers, `install.sh` and `install.ps1` need neither Bun nor Node.js.
+
+### Rules for documented commands
+
+- Start an installed `jbs` as `jbs` or by its path, never through `bunx`, `npx` or a similar runner. On npm the name `jbs` is unregistered and `jb` belongs to somebody else, so where JeoBts is not installed, a runner would download and run a stranger's code. `test/packaging.test.mjs` fails when a file recommends this.
+- The same is true for `jeobts` until its first version is on npm. Until then, use the tarball of the GitHub release in place of the name.
+- To update an install made from a tarball, run `bun remove -g jeobts` first. Bun 1.3 stops with "dependency loop" when one tarball replaces another.
+- Update with `bun add -g jeobts`. `bun update -g jeobts` reports success and does nothing, because Bun saves `^0.0.4` and that range does not include `0.0.5`.
