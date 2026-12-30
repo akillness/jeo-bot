@@ -626,6 +626,29 @@ mod tests {
     }
 
     #[test]
+    fn the_answer_of_a_team_run_replaces_the_text_of_its_last_task() {
+        let mut app = TuiApp::new(
+            "jeo",
+            true,
+            ExecutionMode::Auto,
+            ThinkingLevel::Auto,
+            "global",
+        );
+        let mut t = sample_task(7, "Summary", TaskState::Done);
+        t.result_text = Some("only the summary".to_string());
+        app.replace_tasks(vec![t]);
+        assert!(render_to_string(&app, 100, 30).contains("only the summary"));
+        let answer = "All of it.\n\nNot finished:\n- Prices (@nubi): it failed.";
+        app.team_answers.insert(7, answer.to_string());
+        let rendered = render_to_string(&app, 100, 30);
+        assert!(
+            rendered.contains("- Prices (@nubi): it failed."),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("only the summary"), "{rendered}");
+    }
+
+    #[test]
     fn model_slash_command_does_not_optimistically_mutate_mode() {
         let mut app = TuiApp::new(
             "secretary".to_string(),

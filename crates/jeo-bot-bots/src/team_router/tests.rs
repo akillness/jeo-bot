@@ -831,7 +831,7 @@ fn sign_ins_keys_and_shared_logins() {
         row("memo"),
         (false, "sign-in needed".into(), WorkerState::Blocked)
     );
-    assert_eq!(row("kkom").0, true);
+    assert!(row("kkom").0);
     assert_eq!(pick("이 글 요약해줘"), HOST_TARGET);
     hub.team.remember_logins(&snapshot(true));
     assert_eq!(pick("이 글 요약해줘"), "memo");

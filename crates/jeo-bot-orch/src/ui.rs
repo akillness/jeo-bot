@@ -11372,6 +11372,7 @@ fn handle_ui_sse(
 
 #[cfg(test)]
 mod tests {
+    mod chat_to_team;
     mod hosting_http;
 
     use super::*;

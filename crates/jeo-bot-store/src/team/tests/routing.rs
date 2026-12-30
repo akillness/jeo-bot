@@ -597,3 +597,76 @@ fn a_bot_that_leaves_the_team_also_leaves_pools_and_rules() {
     assert!(left.workers.is_empty() && left.pools.is_empty());
     assert_eq!(left.rules[0].send_to, ["host"]);
 }
+
+#[test]
+fn only_an_ended_attempt_can_be_reopened_and_only_once() {
+    let t = TempHome::with_team("reopen");
+    let db = t.home.open_db().unwrap();
+    let run = running(&db, &[item("a", &[]), item("b", &[])]);
+    let ids: Vec<i64> = run.items.iter().map(|i| i.id).collect();
+    assert!(!db.reopen_item(ids[0], 0).unwrap(), "nothing was started");
+    let task = start_item(&db, &run, 0);
+    assert!(!db.reopen_item(ids[0], 1).unwrap(), "still queued");
+    set_running(&db, &task);
+    assert!(!db.reopen_item(ids[0], 1).unwrap(), "still running");
+    db.fail_task(task.id, "no answer", None).unwrap();
+
+    // The item looks failed, but nobody has judged it yet.
+    assert_eq!(item_state(&db, &run, 0), "failed");
+    assert_eq!(
+        db.unfrozen_item_ids(&run.id).unwrap(),
+        ids.iter().copied().collect()
+    );
+    assert!(!db.reopen_item(ids[0], 2).unwrap(), "another attempt");
+    assert!(db.reopen_item(ids[0], 1).unwrap());
+    assert!(!db.reopen_item(ids[0], 1).unwrap(), "a second process");
+    assert_eq!(item_state(&db, &run, 0), "waiting");
+    let next = start_item(&db, &run, 0);
+    set_running(&db, &next);
+    db.fail_task(next.id, "no answer", None).unwrap();
+
+    db.snapshot_item_result(ids[0], "failed", None, Some("no answer"))
+        .unwrap();
+    assert!(!db.reopen_item(ids[0], 2).unwrap(), "frozen is final");
+    assert_eq!(db.unfrozen_item_ids(&run.id).unwrap(), [ids[1]].into());
+}
+
+#[test]
+fn live_team_tasks_show_who_uses_which_slot() {
+    let t = TempHome::with_team("live");
+    let db = t.home.open_db().unwrap();
+    let run = running(&db, &[item("a", &[]), item("b", &[]), item("c", &[])]);
+    let in_pool = RouteReason {
+        pool: Some("duo".into()),
+        ..route()
+    };
+    db.set_item_route(run.items[1].id, "ann", &in_pool).unwrap();
+    let first = start_item(&db, &run, 0);
+    set_running(&db, &first);
+    start_item(&db, &run, 1);
+    let done = start_item(&db, &run, 2);
+    finish(&db, &done, "ready");
+    db.create_task(task_for("ann")).unwrap();
+    let plan = db.create_delegation(run_input("another one")).unwrap();
+    db.create_delegated_task(
+        &plan.id,
+        DelegatedTaskLink::Plan,
+        task_for("host"),
+        None,
+        None,
+    )
+    .unwrap();
+
+    let live = db.list_live_team_tasks().unwrap();
+    let seen: Vec<_> = live
+        .iter()
+        .map(|t| (t.bot_slug.as_str(), t.queued, t.is_item, t.pool.as_deref()))
+        .collect();
+    let wanted = [
+        ("ann", false, true, None),
+        ("ann", true, true, Some("duo")),
+        ("host", true, false, None),
+    ];
+    assert_eq!(seen, wanted, "neither finished work nor plain chat");
+    assert_eq!(live[0].run_id, run.id);
+}

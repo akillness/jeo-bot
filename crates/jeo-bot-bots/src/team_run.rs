@@ -581,11 +581,12 @@ impl BotOrchestrator {
                 db.update_delegation_state(&run.id, run.state, next, None, None)?;
                 Ok(())
             }
-            Step::End { state, .. } if state == DelegationState::Cancelled => {
+            Step::End {
+                state: DelegationState::Cancelled,
+                error,
+                ..
+            } => {
                 // Through the common path, which also says when files may have changed.
-                let Step::End { error, .. } = step else {
-                    return Ok(());
-                };
                 self.cancel_team_run(&run.id, error.as_deref())?;
                 Ok(())
             }

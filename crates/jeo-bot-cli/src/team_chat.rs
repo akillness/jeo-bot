@@ -309,3 +309,176 @@ fn print_questions(orch: &BotOrchestrator, run: &DelegationRun, out: &mut impl W
         let _ = writeln!(out, "  {question}");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jeo_bot_store::{random_hex, BotHome};
+    use jeo_bot_types::{ExecutionMode, TeamApproval, ThinkingLevel};
+    use std::path::PathBuf;
+
+    struct Home(PathBuf, BotOrchestrator);
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `jeo` leads `nubi`, who looks things up. The owner confirms every item.
+    fn home() -> Home {
+        let dir = std::env::temp_dir().join(format!("jeo-bot-chat-{}", random_hex(6).unwrap()));
+        let orch = BotOrchestrator::new(BotHome::new(dir.join("home")));
+        orch.init().unwrap();
+        let ids = ["jeo", "nubi"].map(String::from);
+        let mut cfg = orch.install_team_templates(&ids).unwrap();
+        cfg.enabled = true;
+        cfg.use_jev = false;
+        cfg.approval = TeamApproval::EveryItem;
+        orch.save_team_config(cfg, None).unwrap();
+        Home(dir, orch)
+    }
+
+    fn dry(replies: &[(&str, &str)]) -> AskOptions {
+        let replies = replies.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        AskOptions {
+            dry_run: true,
+            mock_replies: replies.collect(),
+            ..AskOptions::default()
+        }
+    }
+
+    fn chat(home: &Home, lines: &str, ask: AskOptions) -> String {
+        let mut out = Vec::new();
+        let mut input = std::io::Cursor::new(lines.to_string());
+        crate::run_repl_io(&home.1, Some("jeo"), ask, false, &mut input, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn plain_chat_follows_a_run_and_goes_on_after_a_confirmation() {
+        let home = home();
+        let ask = dry(&[("nubi", "Tides follow the moon.")]);
+        let out = chat(
+            &home,
+            "/team\nresearch the tides\n/confirm 1 1\n/team\n/quit\n",
+            ask,
+        );
+        let at = |text: &str| out.find(text).unwrap_or_else(|| panic!("{text}: {out}"));
+        assert!(at("no team run is open") < at("The team works on it (run-"));
+        assert!(at("(@nubi): needs your OK") < at("/confirm 1 1  Proceed as requested"));
+        assert!(at("/confirm 1 1  Proceed") < at("(@nubi): done"));
+        assert!(at("(@nubi): done") < at("Tides follow the moon."));
+        assert!(!out.contains("still open"), "{out}");
+        assert_eq!(home.1.list_team_runs(5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_unanswered_run_stays_open_when_the_chat_ends() {
+        let home = home();
+        let out = chat(&home, "research the tides\n/quit\n", dry(&[]));
+        let run = home.1.list_team_runs(5).unwrap().remove(0);
+        assert!(!run.state.is_terminal());
+        assert!(out.contains(&format!("{} is still open", run.id)), "{out}");
+    }
+
+    #[test]
+    fn plain_chat_says_why_the_host_answers_itself() {
+        let home = home();
+        let pause = jeo_bot_bots::EditBotParams {
+            paused: Some(true),
+            ..Default::default()
+        };
+        home.1.edit_bot("nubi", pause).unwrap();
+        // `@nubi ...` alone would ask that bot directly, so the name comes later.
+        let out = chat(&home, "please let @nubi research it\n/quit\n", dry(&[]));
+        assert!(
+            out.contains("@nubi: bot is paused, so @jeo answers"),
+            "{out}"
+        );
+        assert!(home.1.list_team_runs(5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn questions_name_the_part_and_the_possible_answers() {
+        let home = home();
+        let start = jeo_bot_bots::StartRunParams {
+            request: "fix it".into(),
+            session_id: None,
+            origin: DelegationOrigin::Tui,
+            dry_run: true,
+            mock_replies: BTreeMap::new(),
+            gate: None,
+        };
+        let mut run = home.1.start_team_run(start).unwrap();
+        run.items = vec![serde_json::from_value(serde_json::json!({
+            "id": 1, "run_id": run.id, "ordinal": 2, "title": "Fix\nthe bug", "prompt": "",
+            "state": "needs_owner", "ask_owner": "outcome_unknown",
+            "created_at": "", "updated_at": "",
+        }))
+        .unwrap()];
+        let ask = questions(&run, "", "/team");
+        assert!(ask[0].starts_with("Part 2 \"Fix the bug\" may have changed files"));
+        assert!(ask[0].ends_with("Answer with: /team 2 done|retry|stop"));
+        run.items[0].ask_owner = Some(OwnerQuestion::NoWorker);
+        let ask = questions(&run, "", "jbs team resolve run-1");
+        assert!(ask[0].ends_with("jbs team resolve run-1 2 retry|stop"));
+        run.state = DelegationState::AwaitingApproval;
+        assert_eq!(
+            questions(&run, "/team approve", ""),
+            ["The plan is ready. To start it: /team approve"]
+        );
+    }
+
+    #[test]
+    fn the_tui_shows_the_final_answer_with_the_task_that_wrote_it() {
+        let home = home();
+        let orch = &home.1;
+        let exec =
+            TaskExecutor::start_with_options(BotOrchestrator::new(orch.home.clone()), None, true)
+                .unwrap();
+        let mut app = TuiApp::new(
+            "jeo",
+            true,
+            ExecutionMode::Auto,
+            ThinkingLevel::Auto,
+            "default",
+        );
+        let mut runs = TuiRuns::default();
+        let chat = ChatSubmission {
+            bot_slug: "jeo".into(),
+            prompt: "research the tides".into(),
+            opts: SubmitTaskOptions {
+                ask: dry(&[("nubi", "Tides follow the moon.")]),
+                ..SubmitTaskOptions::default()
+            },
+            origin: DelegationOrigin::Tui,
+            auto_parent: true,
+        };
+        let TeamTry::Started(run) = orch.offer_to_team(Some(&exec), &chat) else {
+            panic!("work for the team");
+        };
+        runs.add(&run);
+        let end = Instant::now() + Duration::from_secs(20);
+        let until = |ready: &dyn Fn(&TuiApp) -> bool, runs: &mut TuiRuns, app: &mut TuiApp| {
+            while !ready(app) {
+                assert!(Instant::now() < end, "{:?}", app.notice);
+                runs.refresh(orch, app);
+                for task in orch.list_tasks(None, None, 10).unwrap() {
+                    if task.state == TaskState::NeedsConfirm {
+                        exec.confirm_task(task.id, 0).unwrap();
+                    }
+                }
+                thread::sleep(POLL);
+            }
+        };
+        until(&|app| !app.team_answers.is_empty(), &mut runs, &mut app);
+        let item = &orch.show_team_run(&run.id).unwrap().items[0];
+        let task = item.task_id.unwrap();
+        assert_eq!(app.team_answers[&task], "Tides follow the moon.");
+        let notice = app.notice.unwrap();
+        assert_eq!(notice, format!("The team is done: #{task} has the answer"));
+        assert!(runs.open.is_empty());
+        exec.shutdown_and_join();
+    }
+}

@@ -50,7 +50,7 @@ pub enum ChatOutcome {
 /// What the team said to a chat message.
 #[derive(Debug, Clone)]
 pub enum TeamTry {
-    Started(DelegationRun),
+    Started(Box<DelegationRun>),
     /// The bot answers itself as usual, with this line for the owner.
     HostAnswers(Option<String>),
 }
@@ -120,7 +120,7 @@ impl BotOrchestrator {
         chat: ChatSubmission,
     ) -> Result<ChatOutcome, BotsError> {
         let notice = match self.offer_to_team(executor, &chat) {
-            TeamTry::Started(run) => return Ok(ChatOutcome::Run(run)),
+            TeamTry::Started(run) => return Ok(ChatOutcome::Run(*run)),
             TeamTry::HostAnswers(notice) => notice,
         };
         let task = match executor {
@@ -180,15 +180,15 @@ impl BotOrchestrator {
             }));
         }
         let session = chat.opts.session_id.as_deref().map(str::trim);
-        self.start_team_run(StartRunParams {
+        let run = self.start_team_run(StartRunParams {
             request: text.to_string(),
             session_id: session.filter(|s| !s.is_empty()).map(str::to_string),
             origin: chat.origin,
             dry_run,
             mock_replies: chat.opts.ask.mock_replies.clone(),
             gate: Some(gate),
-        })
-        .map(TeamTry::Started)
+        })?;
+        Ok(TeamTry::Started(Box::new(run)))
     }
 
     /// The owner chose nothing special for this message: no model, account, agent, workspace
