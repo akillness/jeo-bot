@@ -1924,6 +1924,7 @@
     state.roomDetailLoadingId = null;
   }
 
+  // Refetch the room Chat shows now, which may no longer be the one an earlier request was for.
   function reloadActiveRoom() {
     const s = getActiveSession();
     const rid = (s && s.kind === "room" && s.room_id) || (!s && state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.id);
@@ -2534,7 +2535,7 @@
     }
     if (state.selectedSessionId && !getSessionById(state.selectedSessionId) && Array.isArray(payload.sessions)) {
       state.selectedSessionId = null;
-      state.activeRoomDetail = null;
+      leaveRoom();
     }
   }
 
@@ -2579,13 +2580,11 @@
 
     const validSelected = state.bots.some(function (b) { return b.slug === state.selectedBot; });
     if (!validSelected) {
-      if (state.activeBot && state.bots.some(function (b) { return b.slug === state.activeBot; })) {
-        state.selectedBot = state.activeBot;
-      } else if (state.bots.length > 0) {
-        state.selectedBot = state.bots[0].slug;
-      } else {
-        state.selectedBot = "";
-      }
+      let next = state.bots.length > 0 ? state.bots[0].slug : "";
+      if (state.activeBot && state.bots.some(function (b) { return b.slug === state.activeBot; })) next = state.activeBot;
+      // A bot removed by the CLI or another tab must not leave its session open or the stream on it.
+      if (state.selectedBot && next) switchBot(next, false);
+      else state.selectedBot = next;
     }
     updateExecutorUi();
     syncSelectors();
@@ -3455,7 +3454,7 @@
     delete state.sessionDrafts[String(sessionId)];
     if (String(state.selectedSessionId) === String(sessionId)) {
       state.selectedSessionId = null;
-      state.activeRoomDetail = null;
+      leaveRoom();
     }
     showToast(t("sessionToastDeleted"), "success");
     await loadOrch({ force: true });
@@ -3544,7 +3543,7 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
     showToast(t("roomToastPosted"), "success");
-    await loadRoomDetail(roomId);
+    await reloadActiveRoom();
     loadOrch({ force: true });
     return true;
   }
@@ -3572,7 +3571,7 @@
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     state.pendingConfirmKey = null;
     if (state.activeRoomDetail && state.activeRoomDetail.room && String(state.activeRoomDetail.room.id) === String(roomId)) {
-      state.activeRoomDetail = null;
+      leaveRoom();
       state.selectedSessionId = null;
     }
     showToast(t("roomToastRemoved"), "success");
@@ -4830,6 +4829,7 @@
 
     dom.chatConfirmBanner.hidden = true;
     dom.roomStatusBar.hidden = false;
+    const restoreBarFocus = captureActionFocus(dom.roomStatusBar);
     clearNode(dom.roomStatusBar);
 
     const top = el("div", "room-status-top");
@@ -4843,6 +4843,7 @@
 
     const stopBtn = el("button", "btn btn-danger btn-xs", t("roomStop"));
     stopBtn.type = "button";
+    stopBtn.setAttribute("data-action", "thread-room-stop");
     stopBtn.addEventListener("click", function () { if (room.id) stopRoom(room.id); });
     top.appendChild(stopBtn);
     dom.roomStatusBar.appendChild(top);
@@ -4868,7 +4869,10 @@
       dom.roomStatusBar.appendChild(hRow);
     }
 
+    restoreBarFocus();
+
     // Mention chips
+    const restoreChipFocus = captureActionFocus(dom.roomMentionChips);
     clearNode(dom.roomMentionChips);
     dom.roomMentionChips.hidden = members.length === 0;
     if (members.length > 0) {
@@ -4876,6 +4880,7 @@
       for (let i = 0; i < members.length; i += 1) {
         const chip = el("button", "mention-chip", "@" + members[i]);
         chip.type = "button";
+        chip.setAttribute("data-action", "room-mention:" + members[i]);
         chip.addEventListener("click", (function (slug) {
           return function () {
             const cur = dom.promptInput.value;
@@ -4887,6 +4892,7 @@
         dom.roomMentionChips.appendChild(chip);
       }
     }
+    restoreChipFocus();
 
     // Thread messages
     clearNode(dom.threadHeaderMeta);
@@ -8052,15 +8058,21 @@
       }, 0);
     };
     document.addEventListener("pointerdown", function (e) { state.pressedTarget = e.target; }, true);
-    ["pointerup", "pointercancel"].forEach(function (evtName) {
-      document.addEventListener(evtName, function () { state.pressedTarget = null; flushHeldCards(); }, true);
+    // Space presses a button from keydown to keyup. Any other key ends a press whose pointerup never came.
+    document.addEventListener("keydown", function (e) { state.pressedTarget = e.key === " " ? e.target : null; }, true);
+    // A context menu or a native select popup swallows pointerup.
+    ["pointerup", "pointercancel", "keyup", "contextmenu", "change"].forEach(function (evtName) {
+      document.addEventListener(evtName, function () {
+        if (!state.pressedTarget) return;
+        state.pressedTarget = null;
+        flushHeldCards();
+      }, true);
     });
-    // A native select popup swallows pointerup, so the next change or key also ends the press.
-    ["change", "keydown"].forEach(function (evtName) {
-      document.addEventListener(evtName, function () { state.pressedTarget = null; }, true);
+    // Only an edited field holds a card. Rebuilding a card also takes focus from its buttons, and
+    // reacting to that would render in a loop for as long as another card is held.
+    [dom.sessionsGrid, dom.channelsGrid].forEach(function (grid) {
+      grid.addEventListener("focusout", function (e) { if (isEditableElement(e.target)) flushHeldCards(); });
     });
-    dom.sessionsGrid.addEventListener("focusout", flushHeldCards);
-    dom.channelsGrid.addEventListener("focusout", flushHeldCards);
     document.addEventListener("compositionstart", function () {
       state.isComposing = true;
     }, true);
