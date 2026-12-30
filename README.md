@@ -578,7 +578,7 @@ Every command works with `jbs`, `jeobts`, or the short alias `jb`. `jbs <command
 | `jbs room create\|list\|post\|history\|stop` | Atomic WAL `@mention` handoff rooms with `NO_REPLY` and sequence-fenced stop |
 | `jbs memory add\|list\|search\|stats\|compact\|forget` | 3-tier Core / FTS5 Recall / Archival memory with 14-day tombstones |
 | `jbs channel add\|list\|show\|remove\|test\|send\|listen` | Discord & Slack webhooks, Bot/Web API, and local polling bridge |
-| `jbs schedule add\|list\|tick\|remove` | Cron / interval / once scheduler (optional Discord/Slack delivery) |
+| `jbs schedule add\|list\|show\|tick\|remove` | Cron / interval / once scheduler (optional Discord/Slack delivery). `list` shows the last run of each job, `show <id>` its whole answer |
 | `jbs mcp list\|check\|call` | Per-bot MCP `tools.json` validation, allowlist check, and policy-gated stdio invocation |
 | `jbs evolve status\|cua-status\|cua-eval\|kg\|skill\|jev\|code` | Self-evolving overview, CUA gate status/eval, KG/ontology snapshots, skill HITL ledger, JEV status, and code index |
 | `jbs orch status\|backends [--json]` | Standalone native orchestration backends (`tmux` → `headless`) |

@@ -2348,6 +2348,18 @@ impl BotOrchestrator {
         Ok(db.list_schedule_rules(slug)?)
     }
 
+    /// The last runs of a schedule, the newest one first. Without a channel nobody has seen
+    /// their answers yet.
+    pub fn schedule_runs(&self, id: &str, limit: usize) -> Result<Vec<ScheduleRun>, BotsError> {
+        let mut runs = self.home.open_db()?.list_schedule_runs(Some(id), limit)?;
+        for run in &mut runs {
+            for text in [&mut run.output, &mut run.error].into_iter().flatten() {
+                *text = redact_secrets(text).text;
+            }
+        }
+        Ok(runs)
+    }
+
     pub fn schedule_remove(&self, id: &str) -> Result<bool, BotsError> {
         let db = self.home.open_db()?;
         Ok(db.remove_schedule_rule(id)?)

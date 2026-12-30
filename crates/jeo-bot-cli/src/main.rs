@@ -27,7 +27,7 @@ use jeo_bot_store::BotHome;
 use jeo_bot_types::{
     parse_execution_mode, AccessMode, AgentRole, BotConfig, ChannelEnvStatus, ChannelKind,
     CostTier, DeliveryMode, ExecutionMode, OrchBackendKind, RouterProfile, RoutingStrategy,
-    ScheduleKind, TaskActivityEvent, TaskRecord, TaskState, ThinkingLevel,
+    ScheduleKind, ScheduleRun, TaskActivityEvent, TaskRecord, TaskState, ThinkingLevel,
 };
 use serde_json::json;
 use std::any::Any;
@@ -1184,6 +1184,31 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     }
 }
 
+/// How many lines of an answer `jbs schedule list` shows.
+const LISTED_ANSWER_LINES: usize = 3;
+
+/// When a schedule ran and how it went: `2026-12-31 09:00 UTC, done`.
+fn run_state(run: &ScheduleRun) -> String {
+    let at = run.started_at.get(..16).unwrap_or(&run.started_at);
+    let state = match run.status.as_str() {
+        "ok" => "done",
+        "quiet" => "done, nothing to report",
+        "error" => "failed",
+        other => other,
+    };
+    let sent = match run.delivery_status.as_deref() {
+        Some("channel_error" | "missing_channel_target") => ", not sent to the channel",
+        _ => "",
+    };
+    format!("{} UTC, {state}{sent}", at.replace('T', " "))
+}
+
+/// The answer of a run, or why there is none.
+fn run_text(run: &ScheduleRun) -> String {
+    let text = run.error.as_ref().or(run.output.as_ref());
+    tui::render::written_text(text.map_or("", String::as_str).trim())
+}
+
 fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let rest = if args.is_empty() { args } else { &args[1..] };
@@ -1251,6 +1276,16 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                 println!("{}", serde_json::to_string_pretty(&rule).unwrap());
             } else {
                 println!("Added schedule rule '{}' for bot '{}'", rule.id, rule.slug);
+                let target = rule.delivery_target.as_deref().unwrap_or_default();
+                let place = match rule.delivery_mode {
+                    DeliveryMode::Slack => format!("go to Slack ({target})"),
+                    DeliveryMode::Discord => format!("go to Discord ({target})"),
+                    _ => "stay on this computer".to_string(),
+                };
+                println!(
+                    "Its answers {place}. Read the last one with: jbs schedule show {}",
+                    rule.id
+                );
             }
             Ok(())
         }
@@ -1260,10 +1295,20 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
             let rules = orch
                 .schedule_list(bot.as_deref())
                 .map_err(|e| e.to_string())?;
+            let last_run = |id: &str| {
+                let runs = orch.schedule_runs(id, 1).map_err(|e| e.to_string())?;
+                Ok::<_, String>(runs.into_iter().next())
+            };
             if has_flag(rest, "--json") {
+                let mut listed = Vec::new();
+                for rule in &rules {
+                    let mut entry = json!(rule);
+                    entry["last_run"] = json!(last_run(&rule.id)?);
+                    listed.push(entry);
+                }
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({ "rules": rules })).unwrap()
+                    serde_json::to_string_pretty(&json!({ "rules": listed })).unwrap()
                 );
             } else if rules.is_empty() {
                 println!("No schedule rules configured.");
@@ -1277,7 +1322,54 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                         r.enabled,
                         r.name
                     );
+                    let Some(run) = last_run(&r.id)? else {
+                        println!("  No run yet.");
+                        continue;
+                    };
+                    println!("  Last run: {}", run_state(&run));
+                    let text = run_text(&run);
+                    let lines: Vec<&str> = text
+                        .lines()
+                        .filter(|line| !line.trim().is_empty())
+                        .collect();
+                    let mut cut = lines.len() > LISTED_ANSWER_LINES;
+                    for line in lines.iter().take(LISTED_ANSWER_LINES) {
+                        let line = line.trim_end();
+                        let start: String = line.chars().take(100).collect();
+                        let more = if start.len() < line.len() { "…" } else { "" };
+                        cut |= !more.is_empty();
+                        println!("  | {start}{more}");
+                    }
+                    if cut {
+                        println!("  All of it: jbs schedule show {}", r.id);
+                    }
                 }
+            }
+            Ok(())
+        }
+        "show" => {
+            validate_flags(rest, &["--json"], &["--limit"])?;
+            let usage = "usage: jbs schedule show <id> [--limit <runs>] [--json]";
+            let id = first_positional(rest).ok_or(usage)?;
+            let limit = flag_value(rest, "--limit").map(|n| n.parse::<usize>());
+            let limit = limit.transpose().map_err(|_| usage)?.unwrap_or(1).max(1);
+            let rules = orch.schedule_list(None).map_err(|e| e.to_string())?;
+            let rule = rules.into_iter().find(|r| r.id == id);
+            let rule = rule.ok_or_else(|| format!("no schedule '{id}'. See: jbs schedule list"))?;
+            let runs = orch.schedule_runs(&id, limit).map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                let shown = json!({ "rule": rule, "runs": runs });
+                println!("{}", serde_json::to_string_pretty(&shown).unwrap());
+                return Ok(());
+            }
+            let name = tui::render::written_text(&rule.name);
+            println!("{}  {name} (@{})", rule.id, rule.slug);
+            println!("{}", tui::render::question_text("Prompt: ", &rule.prompt));
+            if runs.is_empty() {
+                println!("\nNo run yet.");
+            }
+            for run in &runs {
+                println!("\n{}:\n{}", run_state(run), run_text(run));
             }
             Ok(())
         }
@@ -4161,7 +4253,7 @@ COMMANDS:
   team route|run|runs|show|why|approve|resolve|cancel|correct|report|eval Try, run and check team work
   room create|list|post|history|stop         Multi-bot rooms with atomic WAL @mention handoffs
   channel add|list|show|remove|test|send|listen Discord & Slack channels (env-var-only secrets)
-  schedule add|list|tick|remove              Cron / interval / once scheduler
+  schedule add|list|show|tick|remove         Cron / interval / once scheduler; `show <id>` prints the last answer
   memory add|list|search|stats|compact|forget 3-tier memory (Core / FTS5 Recall / Archival + 14d tombstone)
   mcp list|check|call <bot> [...]            Per-bot MCP config check & JEV-gated tool call
   evolve status|cua-status|cua-eval|kg|skill|jev|code Self-evolving status, CUA gate, KG, ontology, skill ledger, JEV, and code index
