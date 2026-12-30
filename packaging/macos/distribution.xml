@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>JeoBts @VERSION@</title>
+    <!-- Naming both architectures keeps the installer from asking for Rosetta on Apple Silicon. -->
+    <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+    <domains enable_localSystem="true"/>
+    <choices-outline>
+        <line choice="jbs"/>
+    </choices-outline>
+    <choice id="jbs" title="JeoBts">
+        <pkg-ref id="@ID@"/>
+    </choice>
+    <pkg-ref id="@ID@" version="@VERSION@">jbs.pkg</pkg-ref>
+</installer-gui-script>
