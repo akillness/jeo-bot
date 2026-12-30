@@ -245,17 +245,30 @@ fn a_name_without_latin_letters_gets_the_next_free_slug() {
         assert!(said.contains("Existing bot kept: @bot-3 "), "{said}");
     }
 
+    // A slug means the bot with that slug, also when another bot goes by that name.
+    jbs.ok(&["create", "jarvis", "--name", "Secretary"]);
+    let said = setup("Secretary");
+    assert!(said.contains("Existing bot kept: @jarvis "), "{said}");
+    let said = setup("secretary");
+    assert!(said.contains("Default bot created: @secretary ("), "{said}");
+
     // Folders are brought in once, whatever their names are.
-    for (name, from) in [("요약 봇", "요약 봇"), ("메모 봇", "메모")] {
+    let folders = [
+        ("요약 봇", "요약 봇"),
+        ("메모 봇", "메모"),
+        ("메모 봇", "메모 (사본)"),
+    ];
+    for (name, from) in folders {
         let folder = jbs.base.join("user/.jeo/bots").join(from);
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("bot.json"), format!("{{\"name\":\"{name}\"}}")).unwrap();
     }
     let said = jbs.ok(&["import"]);
     for part in [
-        "2 imported",
+        "3 imported",
         "@bot-4 '",
         "@bot-5 '",
+        "@bot-6 '",
         "'요약 봇'",
         "'메모 봇'",
     ] {

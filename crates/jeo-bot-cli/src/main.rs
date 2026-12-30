@@ -4224,11 +4224,13 @@ fn ask_bot_name<R: BufRead, W: Write>(
     }
 }
 
-/// The bot that the owner means, by its slug or its name.
+/// The bot that the owner means, by its slug or, if that cannot be one, by its name.
 fn known_bot(orch: &BotOrchestrator, name: &str) -> Option<BotConfig> {
+    if let Some(slug) = typed_slug(name) {
+        return orch.show_bot(&slug).ok();
+    }
     let same_name = |b: &BotConfig| b.name.to_lowercase() == name.to_lowercase();
-    let by_name = || orch.list_bots().ok()?.into_iter().find(same_name);
-    orch.show_bot(name).ok().or_else(by_name)
+    orch.list_bots().ok()?.into_iter().find(same_name)
 }
 
 /// A bot of this name exists, or a new bot can have it.

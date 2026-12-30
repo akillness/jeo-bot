@@ -2995,6 +2995,7 @@ impl BotOrchestrator {
 
         let mut sources = Vec::new();
         let mut imported = Vec::new();
+        let mut matched = BTreeSet::new();
 
         for (vendor, src_dir) in candidates {
             if !src_dir.is_dir() {
@@ -3085,12 +3086,16 @@ impl BotOrchestrator {
             }
 
             // The slug of such a folder says too little, so the name tells whether the bot is here.
+            // Two folders may use the same name, so each bot stands for one of them.
             let is_named_apart = !dir_name.is_ascii();
             let is_here = if is_named_apart {
+                let same = |b: &BotConfig| {
+                    b.name == imported_name
+                        && b.imported_from.as_ref() == Some(&vendor)
+                        && !matched.contains(&b.slug)
+                };
                 let bots = self.home.list_bots()?;
-                let same = bots
-                    .into_iter()
-                    .find(|b| b.name == imported_name && b.imported_from.as_ref() == Some(&vendor));
+                let same = bots.into_iter().find(same);
                 same.map(|b| slug = b.slug).is_some()
             } else {
                 self.home.load_bot(&slug).is_ok()
@@ -3157,6 +3162,9 @@ impl BotOrchestrator {
                 }
                 did_import = true;
                 imported.push(slug.clone());
+            }
+            if is_here || did_import {
+                matched.insert(slug.clone());
             }
 
             sources.push(ImportSourceEntry {
