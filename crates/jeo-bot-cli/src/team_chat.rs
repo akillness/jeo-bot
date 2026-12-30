@@ -382,6 +382,15 @@ pub(crate) struct PlainTeam {
 }
 
 impl PlainTeam {
+    /// When a task runs that the owner has confirmed here. Without a team, a plain chat has no
+    /// executor.
+    pub(crate) fn runs_tasks(&self) -> &'static str {
+        match self.exec {
+            Some(_) => "It runs now.",
+            None => "It does not run in this chat, only while `jbs tui` or `jbs ui` is open.",
+        }
+    }
+
     /// Give a message to the team if it is one for it, and print what comes of it. Returns
     /// `false` when the bot answers itself.
     pub(crate) fn take(

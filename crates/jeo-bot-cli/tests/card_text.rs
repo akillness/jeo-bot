@@ -119,7 +119,7 @@ fn a_task_that_was_answered_shows_the_answer_and_no_longer_a_choice() {
 }
 
 #[test]
-fn a_task_that_was_answered_with_no_does_not_promise_to_run() {
+fn an_answer_does_not_promise_a_run_that_does_not_come() {
     let jbs = Jbs::new("card-no");
     jbs.ok(&["init"]);
     jbs.ok(&["create", "secretary"]);
@@ -129,6 +129,13 @@ fn a_task_that_was_answered_with_no_does_not_promise_to_run() {
     let said = jbs.ok(&["tasks", "confirm", &id, "3"]);
     let no = format!("Task #{id}: answer 3 (Cancel task). Nothing runs.\n");
     assert_eq!(said, no);
+
+    // A plain chat is `jbs` too, but it works on no tasks.
+    let id = jbs.json(&submit)["id"].to_string();
+    let out = chat(&jbs, &["chat", "--dry-run"], &format!("/confirm {id} 1\n"));
+    let said = String::from_utf8(out.stdout).unwrap();
+    let answer = format!("Task #{id}: answer 1 (Proceed as requested). It does not run in this");
+    assert!(said.contains(&answer), "{said}");
 }
 
 /// Messages of a channel are in its room too.

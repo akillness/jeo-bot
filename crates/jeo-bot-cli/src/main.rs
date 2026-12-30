@@ -2720,16 +2720,17 @@ fn run_tui_session(
     res
 }
 
-/// What an answer to a waiting task has brought about.
-fn answered_text(task: &TaskRecord, choice: usize) -> String {
+/// What an answer to a waiting task has brought about. `runs`: when a task runs that may go on.
+fn answered_text(task: &TaskRecord, choice: usize, runs: &str) -> String {
     let label = task.confirm_choice_label.as_deref().unwrap_or_default();
     let label = tui::render::written_text(label);
     let next = match task.state {
-        TaskState::Queued => " It runs while `jbs` or `jbs ui` is open.",
-        TaskState::Cancelled => " Nothing runs.",
+        TaskState::Queued => runs,
+        TaskState::Cancelled => "Nothing runs.",
         _ => "",
     };
-    format!("Task #{}: answer {choice} ({label}).{next}", task.id)
+    let text = format!("Task #{}: answer {choice} ({label}). {next}", task.id);
+    text.trim_end().to_string()
 }
 
 fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
@@ -2962,7 +2963,8 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&task).unwrap());
             } else {
-                println!("{}", answered_text(&task, choice_1));
+                let runs = "It runs while `jbs` or `jbs ui` is open.";
+                println!("{}", answered_text(&task, choice_1, runs));
             }
             Ok(())
         }
@@ -3365,7 +3367,12 @@ fn run_repl_io<R: BufRead, W: Write>(
                                             match run {
                                                 Some(_) => println!("  confirmed #{tid}"),
                                                 None => {
-                                                    println!("  {}", answered_text(&t, idx + 1))
+                                                    let said = answered_text(
+                                                        &t,
+                                                        idx + 1,
+                                                        team.runs_tasks(),
+                                                    );
+                                                    println!("  {said}");
                                                 }
                                             }
                                             if let Some(run) = run {
