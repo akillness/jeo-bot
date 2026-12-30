@@ -46,6 +46,7 @@ jbs ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR> | --to
 - **Language:** the page starts in Korean if your browser is set to Korean, otherwise in English. The button `KO` / `EN` changes it, and the browser remembers your choice.
 - **Look:** `Light`, `Dark` or `Auto`, and `Framed` or `Compact`, at the bottom of the sidebar.
 - **First bot:** the page opens with the bot from `--bot`. Without it, it opens the host of your team, or your first bot if there is no team. The host stands first in the list and has the label "Host".
+- **Get started:** the first page lists three steps: connect an AI, add the starter bots and talk to Jeo. Each has a button that takes you there, and a tick when it is done. The list disappears when all three are done or when you choose **Hide these steps**. Your browser remembers that. Paired devices do not see it.
 
 ## Layout & Navigation
 
@@ -86,6 +87,10 @@ The number keys do nothing while you type in a text field, hold `Ctrl`, `Alt`, `
 
 A team is one **host** and several other bots. You talk to the host. It hands each part of a request to the bot that fits best and writes one answer from the results. Open the page with **Team** in the sidebar or with `9`. The main settings are also available as `jbs team ...` in the terminal. [TEAM.md](./TEAM.md) explains how a team works.
 
+![Team page: the settings and members, and "Try it" shows that Tok would take a reply to a customer](./assets/ui-team-settings.gif)
+
+*The Team page. **Show who takes it** runs nothing.*
+
 Changed settings count only after you choose **Save**. **Discard changes** goes back to the saved settings. If somebody else saved the team in the meantime, your edits stay on the page, and you can check them and save again.
 
 ### Start a team
@@ -115,7 +120,7 @@ Each member has a card with its picture and its state, for example Ready, Busy, 
 | Setting | At first | Meaning |
 |---|---|---|
 | Gets work | On | Off: the bot stays on the team but gets nothing. |
-| May change files | Off | The bot may get parts that change files. You confirm each of these parts before it starts. If the bot is read-only, choose **Change access** first. Starter bots work in a folder of their own; [TEAM.md](./TEAM.md#before-files-change) shows how to give them your project folder. |
+| May change files | Off | The bot may get parts that change files. You confirm each of these parts before it starts. If the bot is read-only or has no project folder yet, the bot editor opens at the field that is missing. Starter bots need both; see [TEAM.md](./TEAM.md#before-files-change). |
 | Good at | Suggested from its description | Words from a request that point to this bot. Type a word and press `Enter`, up to 32. |
 | Job title | Empty | A short name for its role |
 | Ask this bot when, Do not ask it when | Empty | One sentence each. They help the host to plan. |
@@ -189,9 +194,13 @@ Choose **Edit** on a bot card on the **Bot Sessions** page, or **Edit bot** on t
 | Personality and rules (SOUL.md) | These words go into every request to this bot. If the text contains something that looks like a password or key, you can only change it in the file. |
 | Model | "Automatic" or a certain model. It applies to the next task. |
 | Access | Read-only, or may change files in its project folder. JeoBts still asks you before each task that may change files. It asks once per task, not once per file. |
+| Project folder for code | The folder in which the bot changes files, for example `~/projects/my-app`. If it is empty, the bot uses its working folder. |
+| Working folder | The bot starts here when it chats. Some agents can read the files in it. |
 | May use connected tools (MCP) while read-only | Lets a read-only bot use its connected tools |
 | Tools, Skills | Default, only the ones you choose, or none |
 | Extra skill folders | You can only stop using them here |
+
+You see and change the two folders only on the computer that runs JeoBts, not on a paired device. The folder must exist. Your home folder itself, hidden folders, `~/Library`, system folders and the folder of JeoBts are refused, also when a link leads there. This is the same check as for `jbs edit <slug> --coding-workspace <folder>`. The folders of a bot with full access can only be changed in the terminal.
 
 Full access can only be given in the terminal: `jbs edit <slug> --access full`. Be careful with it: a coding bot with full access does not ask before it changes files in its own coding folder when you give it work in the terminal. In the browser, in the team, in channels and in scheduled jobs it still asks. The picture and the personality can be set there too:
 
@@ -210,25 +219,31 @@ Only the computer that runs JeoBts can change these settings. [HOSTING.md](./HOS
 
 ## Recordings
 
-These recordings are from an earlier version. They do not show the Team page, the bot pictures and **Devices & hosting**.
+These recordings show the real page. In the first four and in the one from the phone, a stand-in program for the `codex` command writes the answers, not a real model, and nothing was sent to Slack.
 
-These GIFs were recorded live from `./target/release/jbs ui` (no `--dry-run`, no mock provider, no synthetic data) using real logged-in CLI agents (`agy-cli` / `claude-cli`), the live local JEV gateway (`advisory` mode), real `tmux` backend detection, and real `jbs evolve cua-eval` receipts in an isolated temporary home. The pointer dot marks clicks.
+![Bot Sessions page: a new session is created, the list is filtered by rooms, and the bots and rooms follow below](./assets/ui-orchestrator.gif)
 
-![JeoBts Sessions and Bot Orchestrator](./assets/ui-orchestrator.gif)
+*Bot Sessions: your chats, rooms and channel sessions as cards. Create one, filter the list, or write from the card.*
 
-*Sessions & Orchestrator: live `tmux` backend strip, Direct/Discord/Slack/Room filters, inline model/thinking overrides, and workspace switcher.*
+![Discord and Slack page: a Slack channel is connected, and its card says that the bot cannot answer there yet and what to do](./assets/ui-channels.gif)
 
-![JeoBts Discord and Slack Channels](./assets/ui-channels.gif)
+*Discord & Slack: connect a channel with the names of environment variables. The card shows which variables are set, and why a bot cannot answer.*
 
-*Discord & Slack: dynamic HMAC-SHA256/Ed25519 webhook ingress URLs, env-var readiness matrix, cursor-preserving edit, live polling controls, and real `Test`.*
+![Chat page: a question gets an answer, a second task waits for a confirmation, and then a room with several bots opens](./assets/ui-chat.gif)
 
-![JeoBts Chat and Multi-Bot Rooms](./assets/ui-chat.gif)
+*Chat & Rooms: ask, confirm a task with **Require confirm** by pressing `[1]`, and switch to a room with several bots.*
 
-*Chat & Rooms: live prompt & SSE reply, a **Require confirm** task pausing for `[1]` approval and running live, and switching to a multi-bot room.*
+![Tasks page: a search narrows the list, and Inspect opens the details of a task](./assets/ui-tasks.gif)
 
-![JeoBts Tasks and Queue](./assets/ui-tasks.gif)
+*Tasks & Queue: what waits for you comes first. Search, filter, and open **Inspect** for the details.*
 
-*Tasks & Queue: KPI filters, search, live status badges, and **Inspect** opening the Task Inspector.*
+<p align="center">
+  <img src="./assets/ui-mobile-ko.gif" alt="JeoBts on a phone in Korean: a request in the chat with Jeo goes to three bots, and the final answer follows" width="320" />
+</p>
+
+*On a phone (`390×844`), in Korean: a request to the team, from the plan to the final answer.*
+
+The next four are older. They were made before the Team page was added, with real signed-in agents (`agy-cli` / `claude-cli`), the local JEV gateway in `advisory` mode and real `jbs evolve cua-eval` receipts. Your menu shows one entry more, and **Providers & JEV** now starts with **Connect an AI**. The pointer dot marks clicks.
 
 ![JeoBts Skills HITL](./assets/ui-skills.gif)
 
@@ -245,12 +260,6 @@ These GIFs were recorded live from `./target/release/jbs ui` (no `--dry-run`, no
 ![JeoBts Browser and CUA Gate](./assets/ui-cua.gif)
 
 *Browser & CUA Gate: disabled by default, with real `100%` `Receipt v2` coverage (`2/2`) from `jbs evolve cua-eval` and both attempts `BLOCKED`.*
-
-<p align="center">
-  <img src="./assets/ui-mobile-ko.gif" alt="JeoBts mobile web UI in Korean bright mode" width="320" />
-</p>
-
-*Mobile (`390×844`, KO, bright Orca mode): bottom nav bar, tappable `@secretary` pill, collapsible `옵션` composer controls, and slide-over drawer.*
 
 ## Security Model
 
@@ -278,8 +287,8 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `POST /api/ui/tasks` | Enqueues a new task (`201` with `task`), or starts a team run when the host takes the message to the team (`202` with `run`); honors `MAX_TASK_QUEUE_DEPTH = 64`, dry-run floor, router `--model` rejection, and confirmation risk gate. |
 | `POST /api/ui/tasks/<id>/confirm` | Executes an atomic `BEGIN IMMEDIATE` confirmation choice (`choice_index` is 0-based on the REST wire; Web UI buttons, CLI `tasks confirm`, and TUI `/confirm` all display 1-based `[1]`/`[2]`/`[3]` labels). |
 | `POST /api/ui/tasks/<id>/cancel` | Cancels a non-terminal task. |
-| `GET /api/ui/bots/<slug>` | Everything the bot editor shows, including the personality text. |
-| `POST /api/ui/bots/<slug>/config` | Updates name, description, picture, personality, access, tools, skills, model/provider and `ThinkingLevel` (enforces router `--model` rejection and maps `#[serde(alias = "xhigh")]` to `max`). |
+| `GET /api/ui/bots/<slug>` | Everything the bot editor shows, including the personality text. The folders are included only for the owner at this computer. |
+| `POST /api/ui/bots/<slug>/config` | Updates name, description, picture, personality, access, folders (`workspace`, `coding_workspace`), tools, skills, model/provider and `ThinkingLevel` (enforces router `--model` rejection and maps `#[serde(alias = "xhigh")]` to `max`). A refused folder answers `400` with `field` and `reason`. |
 | `POST /api/ui/bots/<slug>/reset-chat` | Advances the process-local UI display watermark (`/new` thread cutoff; not stored in `state.db`). Requires `X-Jeo-Csrf-Token`. |
 | `GET /api/ui/evolve/overview` | Aggregated self-evolving snapshot (JEV routing trace, bulkhead/circuit-breakers, RTK savings, idle P2 eval, ontology drift & ring-16 snapshots, `kg.db` vs `256 MiB`, `NeedsConfirm`/quarantined skills, CUA gate). Optional `?bot=<slug>`. |
 | `POST /api/ui/evolve/jev/mode` | CSRF-protected live JEV mode toggle (`off\|shadow\|advisory\|enforce`) updating `jev.json` and emitting SSE `evolve_update`. |
@@ -288,7 +297,7 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `POST /api/ui/bots/<slug>/pause` · `/remove` | Pauses/resumes or removes a bot (`409` if referenced by channels or sessions). |
 | `GET\|POST /api/ui/sessions` | Lists or creates persistent `bot_sessions` (`direct\|room\|discord\|slack`). |
 | `POST /api/ui/sessions/<id>/update` · `/delete` · `/dispatch` | Updates, deletes, or dispatches a prompt (`direct` task, async `room` post, or Discord/Slack `send`/`ask_and_send`/`poll_once`). |
-| `GET\|POST /api/ui/channels` | Lists (with env readiness, cursor, audit, live listener state) or adds Discord/Slack channels (env-var names only). |
+| `GET\|POST /api/ui/channels` | Lists (with env readiness, cursor, audit, live listener state) or adds Discord/Slack channels (env-var names only). `problem` says why the bot of a channel cannot answer there, or is `null`. |
 | `POST /api/ui/channels/<name>/update` · `/remove` · `/test` · `/send` · `/reset-cursor` | Cursor-preserving in-place update, remove, probe test, outbound send, and cursor reset. |
 | `POST /api/ui/channels/<name>/listen/start` · `/listen/stop` | Starts or stops a cancellable background `channel_listen_with_stop` polling thread. |
 | `GET\|POST /api/ui/rooms` · `GET /api/ui/rooms/<id>` | Lists, creates, and inspects multi-bot rooms (`room`, `messages`, `handoffs`). |
@@ -339,7 +348,7 @@ All mutating `POST /api/ui/*` routes except `POST /api/ui/auth` and `POST /api/u
 Each control-plane surface owns a dedicated full-width view in the left sidebar (`5`–`8`), built with `textContent`-only bilingual DOM updates, native `<progress>` meters, and clickable truncated SHA-256 / receipt hash pills:
 1. **Skills HITL (`6`)**: `NeedsConfirm` promotion/retirement cards with explicit `owner_confirmed` checkbox (keyed by `decision:<bot>:<skill>:<content_sha256>` / `restore:<bot>:<batch>:<content_sha256>` so hash changes reset confirmation), `content_sha256` & on-disk hash mismatch warning, lint findings, visual eval progress bars (`d3_stage2_preserved_bps`, `rubric_score_bps`, `comparative_delta_bps`, `passed`, `jev_receipt_sha256`), quarantine grace days, `can_approve_promote`/`can_approve_retire` gating, Approve/Reject/Defer buttons, `.quarantine/` Restore cards, and registered skills inventory table.
 2. **Knowledge & Ontology (`7`)**: `drift_halted` alert banner, KPI stat cards (types, predicates, entities, edges, drift score), `kg.db` capacity `<progress>` bar vs `256 MiB` (`max_page_count = 65536`), invariant violations, and Ring-16 snapshots with **inline two-step Rollback confirmation** before firing CSRF POST rollback.
-3. **Providers & JEV (`5`)**: includes the **OAuth & API Providers / Models** top panel combining both **OAuth CLI Providers** (`[OAuth]` badges, managed account switcher [`applies_to_direct_cli: true`], separate masked Orca host selector [`applies_to_direct_cli: false`], `Refresh Providers` / `Sync to Router`) and **API & Local Providers** (`openai`, `anthropic`, `gemini`, `openrouter`, `ollama`, `llama-cpp`, `vllm` glass cards with curated+custom model ID input, 3-option auth selector `Local (keyless)` / `Stored API Key` / `Env Var` for `llama-cpp` and `vllm`, Stored API Key `0600` password field OR env-var name, SSRF-validated base URL, `Save` / `Test` / `Use for Bot` / `Set Primary` / `Remove`; raw API keys are never echoed or stored in browser storage), plus runtime mode hero, RTK compression savings hero, bulkhead & idle-only P2 eval cards, per-backend circuit-breaker pills, Recent Routing Decisions table, and `Receipt v2` audit entries.
+3. **Providers & JEV (`5`)**: starts with **Connect an AI**, which combines **OAuth CLI Providers** (`[OAuth]` badges, managed account switcher [`applies_to_direct_cli: true`], separate masked Orca host selector [`applies_to_direct_cli: false`], `Refresh Providers` / `Sync to Router`) and **API & Local Providers** (`openai`, `anthropic`, `gemini`, `openrouter`, `ollama`, `llama-cpp`, `vllm` glass cards with curated+custom model ID input, 3-option auth selector `Local (keyless)` / `Stored API Key` / `Env Var` for `llama-cpp` and `vllm`, Stored API Key `0600` password field OR env-var name, SSRF-validated base URL, `Save` / `Test Saved` / `Use for the selected bot` / `Set Primary` / `Remove`; raw API keys are never echoed or stored in browser storage), plus runtime mode hero, RTK compression savings hero, bulkhead & idle-only P2 eval cards, per-backend circuit-breaker pills, Recent Routing Decisions table, and `Receipt v2` audit entries.
 4. **Browser & CUA Gate (`8`)**: disabled-by-default opt-in safety hero for live-wired policy/gate evaluation (`jbs evolve cua-eval` & `/rpc` `cua.evaluate`; no external OS GUI driver is shipped), honest `Receipt v2` coverage (`0/0` when unevaluated), allowed/denied/`needs_confirm` KPI cards, guardrails summary, and recent denial log.
 
 ### Dynamic OAuth & API Model Picker & Coding Agent Composer

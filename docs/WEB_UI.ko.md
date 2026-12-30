@@ -4,7 +4,7 @@
 
 `jbs ui`는 빌드 단계 없는 웹 대시보드를 `JeoBts` 바이너리에 내장하여 제공합니다(외부 CDN·외부 폰트·Node 빌드 없음). 이 컴퓨터에서 오는 접속만 받습니다. `jbs tui` 및 `jbs tasks`와 동일한 SQLite WAL `state.db`(`SCHEMA_VERSION = 10`, `kg.db` v1과 분리)를 공유합니다.
 
-> **`0.0.4`에서 새로 바뀐 점**: [팀 화면](#팀-화면), [봇 그림과 봇 편집기](#봇-그림과-봇-편집기), 페어링 코드와 앱 설치를 지원하는 [기기와 호스팅](#기기와-호스팅)이 추가되었습니다. 언어와 첫 봇은 이제 자동으로 정해집니다. `state.db`는 처음 시작할 때 자동으로 새 버전으로 바뀝니다.
+> **`0.0.4`에서 새로 바뀐 점**: [팀 화면](#팀-화면), [봇 그림과 봇 편집기](#봇-그림과-봇-편집기), 연결 코드와 앱 설치를 지원하는 [기기와 호스팅](#기기와-호스팅)이 추가되었습니다. 언어와 첫 봇은 이제 자동으로 정해집니다. `state.db`는 처음 시작할 때 자동으로 새 버전으로 바뀝니다.
 
 ## 빠른 시작
 
@@ -46,6 +46,7 @@ jbs ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR> | --to
 - **언어:** 브라우저가 한국어로 설정되어 있으면 화면이 한국어로 시작하고, 그렇지 않으면 영어로 시작합니다. `KO` / `EN` 버튼으로 바꿀 수 있으며, 브라우저가 선택한 언어를 기억합니다.
 - **화면 모양:** 사이드바 아래쪽에서 `라이트`, `다크`, `자동` 중 하나와 `프레임`, `컴팩트` 중 하나를 고를 수 있습니다.
 - **첫 봇:** `--bot`으로 지정한 봇으로 화면이 열립니다. 지정하지 않으면 팀의 대표 봇이 열리고, 팀이 없으면 첫 번째 봇이 열립니다. 대표 봇은 목록 맨 위에 나오며 "대표 봇" 라벨이 붙습니다.
+- **시작하기:** 첫 화면에 세 단계가 나옵니다. AI 연결하기, 기본 봇 추가하기, 제오에게 말 걸기입니다. 단계마다 해당 화면으로 가는 버튼이 있고, 끝내면 체크 표시가 생깁니다. 세 단계를 모두 끝내거나 **이 안내 숨기기**를 누르면 사라지고, 브라우저가 이를 기억합니다. 연결한 기기에는 나오지 않습니다.
 
 ## 레이아웃 및 내비게이션
 
@@ -86,6 +87,10 @@ jbs ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR> | --to
 
 팀은 **대표 봇** 하나와 여러 다른 봇으로 이루어집니다. 사용자는 대표 봇과 대화합니다. 대표 봇은 요청의 각 부분을 가장 잘 맞는 봇에게 맡기고, 결과를 모아 하나의 답변으로 작성합니다. 사이드바에서 **팀**을 누르거나 `9`를 누르면 이 화면이 열립니다. 주요 설정은 터미널에서 `jbs team ...` 명령으로도 사용할 수 있습니다. 팀이 어떻게 동작하는지는 [TEAM.ko.md](./TEAM.ko.md)에서 설명합니다.
 
+![팀 화면: 설정과 팀원이 보이고, 미리 보기에서 고객 답장을 톡이 맡는다고 나오는 모습](./assets/ui-team-settings.gif)
+
+*팀 화면입니다(영어 화면). **누가 맡을지 보기**는 아무것도 실행하지 않습니다.*
+
 바꾼 설정은 **저장**을 눌러야 적용됩니다. **변경 취소**를 누르면 저장된 설정으로 돌아갑니다. 그사이에 다른 곳에서 팀을 저장했더라도 수정한 내용은 화면에 그대로 남으므로, 확인한 뒤 다시 저장할 수 있습니다.
 
 ### 팀 시작하기
@@ -115,7 +120,7 @@ jbs ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR> | --to
 | 설정 | 처음 값 | 설명 |
 |---|---|---|
 | 일 받기 | 켜짐 | 꺼짐: 봇이 팀에 남아 있지만 아무 일도 받지 않습니다. |
-| 파일 변경 허용 | 꺼짐 | 이 봇이 파일을 바꾸는 부분을 맡을 수 있습니다. 그런 부분은 시작하기 전에 매번 사용자가 승인합니다. 봇이 읽기 전용이라면 **접근 권한 바꾸기**를 먼저 누르세요. 기본 봇은 자기 폴더에서 일합니다. 내 프로젝트 폴더를 지정하는 방법은 [TEAM.ko.md](./TEAM.ko.md#파일을-바꾸기-전에)에 있습니다. |
+| 파일 변경 허용 | 꺼짐 | 이 봇이 파일을 바꾸는 부분을 맡을 수 있습니다. 그런 부분은 시작하기 전에 매번 사용자가 승인합니다. 봇이 읽기 전용이거나 프로젝트 폴더가 없으면, 봇 편집기가 채워야 할 항목에서 열립니다. 기본 봇은 두 가지가 모두 필요합니다. [TEAM.ko.md](./TEAM.ko.md#파일을-바꾸기-전에)를 참고하세요. |
 | 잘하는 일 | 설명을 바탕으로 추천 | 요청에 들어 있을 때 이 봇으로 연결되는 단어입니다. 단어를 입력하고 `Enter`를 누르세요. 최대 32개까지 등록할 수 있습니다. |
 | 맡은 일 | 비어 있음 | 봇의 역할을 짧게 적은 이름입니다. |
 | 이럴 때 맡기기, 이럴 때는 맡기지 않기 | 비어 있음 | 각각 한 문장씩 적습니다. 대표 봇이 계획을 세우는 데 도움이 됩니다. |
@@ -189,9 +194,13 @@ jbs ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR> | --to
 | 성격과 규칙 (SOUL.md) | 여기에 적은 글은 이 봇에게 보내는 모든 요청에 포함됩니다. 비밀번호나 키처럼 보이는 내용이 있으면 파일에서만 바꿀 수 있습니다. |
 | 모델 | "자동" 또는 특정 모델입니다. 다음 작업부터 적용됩니다. |
 | 접근 권한 | 읽기 전용으로 두거나 프로젝트 폴더 안의 파일 변경을 허용합니다. 허용해도 JeoBts는 파일을 바꿀 수 있는 작업을 시작하기 전에 사용자에게 물어봅니다. 파일마다가 아니라 작업마다 한 번 묻습니다. |
+| 코드용 프로젝트 폴더 | 봇이 파일을 바꾸는 폴더입니다. 예: `~/projects/my-app`. 비워 두면 작업 폴더를 씁니다. |
+| 작업 폴더 | 봇이 대화할 때 이 폴더에서 시작합니다. 에이전트에 따라 이 폴더의 파일을 읽을 수 있습니다. |
 | 읽기 전용일 때도 연결된 도구(MCP) 쓰기 | 읽기 전용 봇도 연결된 도구를 쓸 수 있게 합니다. |
 | 도구, 스킬 | 기본값, 고른 것만, 또는 사용 안 함 |
 | 추가 스킬 폴더 | 여기서는 사용을 해제하는 것만 할 수 있습니다. |
+
+두 폴더는 JeoBts를 실행하는 컴퓨터에서만 보고 바꿀 수 있고, 연결한 기기에서는 할 수 없습니다. 이미 있는 폴더여야 합니다. 홈 폴더 자체, 숨김 폴더, `~/Library`, 시스템 폴더, JeoBts의 폴더는 거부되며, 그런 폴더로 이어지는 링크도 마찬가지입니다. `jbs edit <slug> --coding-workspace <폴더>`와 같은 검사입니다. 전체 접근 권한이 있는 봇의 폴더는 터미널에서만 바꿀 수 있습니다.
 
 전체 접근 권한은 터미널에서만 줄 수 있습니다(`jbs edit <slug> --access full`). 신중하게 사용하세요. 전체 접근 권한이 있는 코딩 봇에게 터미널에서 일을 맡기면, 지정된 코딩 폴더의 파일을 묻지 않고 바꿉니다. 브라우저, 팀, 채널, 예약 작업에서는 그래도 먼저 물어봅니다. 그림과 성격도 터미널에서 설정할 수 있습니다.
 
@@ -204,31 +213,37 @@ jbs edit helper --clear avatar
 
 ## 기기와 호스팅
 
-이 부분은 **프로바이더 · JEV** 화면(`5`)의 맨 아래에 있습니다. 여기에서는 터널의 공개 주소를 저장하고, 페어링 코드를 만들며, 기기를 확인하고 삭제할 수 있습니다. 백그라운드에서 예약 작업과 채널이 동작하도록 켤 수도 있습니다. 화면을 앱으로 설치하는 방법도 보여 줍니다.
+이 부분은 **프로바이더 · JEV** 화면(`5`)의 맨 아래에 있습니다. 여기에서는 터널의 공개 주소를 저장하고, 연결 코드를 만들며, 기기를 확인하고 삭제할 수 있습니다. 백그라운드에서 예약 작업과 채널이 동작하도록 켤 수도 있습니다. 화면을 앱으로 설치하는 방법도 보여 줍니다.
 
-이 설정은 JeoBts를 실행하는 컴퓨터에서만 바꿀 수 있습니다. [HOSTING.ko.md](./HOSTING.ko.md)에서는 각 단계를 설명하고, 페어링한 기기가 할 수 있는 일을 목록으로 안내합니다.
+이 설정은 JeoBts를 실행하는 컴퓨터에서만 바꿀 수 있습니다. [HOSTING.ko.md](./HOSTING.ko.md)에서는 각 단계를 설명하고, 연결한 기기가 할 수 있는 일을 목록으로 안내합니다.
 
 ## 스크린샷
 
-이 녹화 화면은 이전 버전의 화면입니다. 팀 화면, 봇 그림, **기기와 호스팅**은 나오지 않습니다.
+실제 화면을 녹화했습니다. 처음 네 개와 휴대폰 녹화의 답변은 실제 모델이 아니라 `codex` 명령을 대신하는 대역 프로그램이 썼고, Slack으로 보낸 것은 없습니다. 휴대폰 녹화를 뺀 네 개는 영어 화면입니다.
 
-아래 GIF는 목업·`--dry-run`·합성 데이터 없이 실제 `./target/release/jbs ui`와 로그인된 CLI 에이전트(`agy-cli` / `claude-cli`), 로컬 JEV 게이트웨이(`advisory` 모드), `tmux` 백엔드, 실제 `jbs evolve cua-eval` 영수증으로 녹화한 것입니다. 파란 점은 클릭 위치입니다.
+![세션 화면: 새 세션을 만들고, 룸만 골라 보고, 아래에서 봇과 룸을 보는 모습](./assets/ui-orchestrator.gif)
 
-![JeoBts 세션 · 봇 오케스트레이터](./assets/ui-orchestrator.gif)
+*세션 · 오케스트레이터: 대화, 룸, 채널 세션이 카드로 나옵니다. 새로 만들거나, 골라 보거나, 카드에서 바로 글을 쓸 수 있습니다.*
 
-*세션 · 오케스트레이터: 실시간 `tmux` 백엔드 배지, Direct/Discord/Slack/Room 필터, 세션별 모델/사고 수준 설정 및 워크스페이스 전환.*
+![Discord · Slack 화면: Slack 채널을 연결하자 봇이 아직 답할 수 없는 이유와 할 일이 카드에 나오는 모습](./assets/ui-channels.gif)
 
-![JeoBts Discord · Slack 채널](./assets/ui-channels.gif)
+*Discord · Slack: 환경 변수 이름으로 채널을 연결합니다. 어떤 변수가 설정되어 있는지, 봇이 왜 답할 수 없는지 카드에 나옵니다.*
 
-*Discord · Slack: 동적 HMAC-SHA256/Ed25519 웹훅 인그레스 URL, 환경 변수 준비 상태 배지, 커서 보존 편집, 실시간 폴링 제어 및 실제 `테스트`.*
+![대화 화면: 질문에 답을 받고, 두 번째 작업을 승인하고, 여러 봇이 있는 룸을 여는 모습](./assets/ui-chat.gif)
 
-![JeoBts 대화 · 멀티봇 룸](./assets/ui-chat.gif)
+*대화 · 룸: 질문하고, **승인 요청 포함** 작업을 `[1]`로 승인하고, 여러 봇이 있는 룸으로 옮겨 갑니다.*
 
-*대화 · 룸: 실시간 프롬프트 및 SSE 응답, **승인 요청 포함** 작업의 `[1]` 승인 실행, 멀티봇 룸 전환.*
+![작업 화면: 검색으로 목록을 줄이고 작업의 자세한 내용을 여는 모습](./assets/ui-tasks.gif)
 
-![JeoBts 작업 · 확인함](./assets/ui-tasks.gif)
+*작업 · 확인함: 승인을 기다리는 일이 맨 위에 나옵니다. 검색하고, 골라 보고, **상세**에서 자세한 내용을 봅니다.*
 
-*작업 · 확인함: KPI 필터, 검색, 실시간 상태 배지, **상세** 작업 인스펙터.*
+<p align="center">
+  <img src="./assets/ui-mobile-ko.gif" alt="휴대폰에서 연 JeoBts: 제오와의 대화에서 요청이 세 봇에게 나뉘고 최종 답변이 나오는 모습" width="320" />
+</p>
+
+*휴대폰(`390×844`)에서 팀에 일을 맡기고, 계획부터 최종 답변까지 보는 모습입니다.*
+
+아래 네 개는 예전 녹화입니다. 팀 화면이 생기기 전에 실제로 로그인된 에이전트(`agy-cli` / `claude-cli`), `advisory` 모드의 로컬 JEV 게이트웨이, 실제 `jbs evolve cua-eval` 영수증으로 녹화했습니다. 지금은 메뉴에 항목이 하나 더 있고, **프로바이더 · JEV** 화면은 **AI 연결하기**로 시작합니다. 파란 점은 클릭 위치입니다.
 
 ![JeoBts 스킬 승인](./assets/ui-skills.gif)
 
@@ -246,19 +261,13 @@ jbs edit helper --clear avatar
 
 *브라우저 · CUA: 기본 비활성이며 실제 `jbs evolve cua-eval`의 `Receipt v2` 커버리지 `100%`(`2/2`), 두 시도 모두 `BLOCKED`입니다.*
 
-<p align="center">
-  <img src="./assets/ui-mobile-ko.gif" alt="JeoBts 모바일 웹 UI(밝은 모드, 한국어)" width="320" />
-</p>
-
-*모바일 (`390×844`, KO, 밝은 Orca 모드): 하단 내비게이션 바, 탭 가능한 `@secretary` 배지, 접이식 `옵션` 입력 제어, 슬라이드 드로어.*
-
 ## 보안 모델
 
 | 계층 | 적용 내용 |
 |---|---|
 | 연결 예산 | 전용 `MAX_SSE_CONNS = 16` 예산(`MAX_CONNS = 32`, `MAX_PROXY_CONNS = 16`과 완전 분리). 연결 종료·오류·패닉 시 RAII drop guard로 즉시 반환. |
 | Host, Origin 및 CSRF | 엄격한 `Host` 검증(DNS 리바인딩 방어), 정확한 루프백 `Origin`(`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`) 또는 사용자가 설정한 공개 `https` origin 하나, `Sec-Fetch-Site` 검사 및 모든 변경 `POST /api/ui/*` 경로(`POST /api/ui/auth`, `POST /api/ui/pair` 제외)의 상수 시간 세션별 `X-Jeo-Csrf-Token` 헤더 검증을 강제합니다. 외부/유사/다른 포트 `Origin` 및 누락·불일치 CSRF는 HTTP `403`, 변경 경로의 `GET` 요청은 HTTP `405`를 반환합니다. 와일드카드 `*` CORS는 없습니다. |
-| 공개 주소와 페어링된 기기 | 공개 origin으로 들어온 요청은 Web UI, `/healthz`, 서명된 Slack·Discord 웹훅에만 닿으며, 나머지는 `403 public_origin_forbidden`을 반환합니다. 페어링된 기기는 별도의 `jeo_ui_device` 쿠키(`HttpOnly; SameSite=Strict`, 공개 origin에서는 `Secure` 추가)를 받고, SQLite에는 그 비밀값의 SHA-256만 저장합니다. 페어링된 기기와 공개 origin에서 로그인한 사용자는 [HOSTING.ko.md](./HOSTING.ko.md#페어링된-기기에서-할-수-있는-일)에 적힌 변경만 할 수 있으며, 그 밖의 변경은 `403 owner_session_required`를 반환합니다. |
+| 공개 주소와 연결한 기기 | 공개 origin으로 들어온 요청은 Web UI, `/healthz`, 서명된 Slack·Discord 웹훅에만 닿으며, 나머지는 `403 public_origin_forbidden`을 반환합니다. 연결한 기기는 별도의 `jeo_ui_device` 쿠키(`HttpOnly; SameSite=Strict`, 공개 origin에서는 `Secure` 추가)를 받고, SQLite에는 그 비밀값의 SHA-256만 저장합니다. 연결한 기기와 공개 origin에서 로그인한 사용자는 [HOSTING.ko.md](./HOSTING.ko.md#연결한-기기에서-할-수-있는-일)에 적힌 변경만 할 수 있으며, 그 밖의 변경은 `403 owner_session_required`를 반환합니다. |
 | 인증 및 세션 쿠키 | 시작 시 한 번 출력되고 저장되지 않는 CSPRNG 토큰(`getrandom`), 또는 `--token-env <VAR>`나 `--token-file <path>`로 지정한 토큰을 사용합니다(상수 시간 비교). 토큰 로그인은 24시간 동안, 또는 `JeoBts`를 멈출 때까지 유지됩니다. `Authorization: Bearer <token>`(유효하지 않은 `Authorization` 헤더는 쿠키 폴백 없이 fail-closed 거부) 및 `POST /api/ui/auth`가 설정하는 `jeo_ui_session` 쿠키(`HttpOnly; SameSite=Strict; Path=/`)를 지원하여 브라우저 `EventSource`가 URL 쿼리 토큰 없이 인증합니다. 쿼리 문자열 `token`/`auth`/`api_key`/`api-key`/`x-api-key`/`apikey`/`access_token`/`authorization`/`bearer`/`jeo_ui_session`/`session`/`key`는 HTTP `400`으로 거부됩니다. |
 | 응답 헤더 | 정적, UI API, UI 오류, SSE 응답 전체에 적용: `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`. (UI 라우팅 전 전송 계층 오류는 최소 JSON 오류로 즉시 종료됩니다.) |
 | 에셋 및 페이로드 안전 | `include_str!` 내장 에셋(외부 CDN·폰트·Node 빌드 없음), `textContent` 전용 DOM 및 `createElementNS` SVG 아이콘(zero `innerHTML`/`outerHTML`/`insertAdjacentHTML`/인라인 JS/인라인 스타일), `redact_secrets` **이전**에 ANSI/C1/비가시·폭 없는 문자·BiDi(`is_invisible_or_bidi_char`)/OSC 52 제거(자가진화 REST/SSE 페이로드에는 `redact_secrets_and_pii` 추가 적용, 활성 토큰이 아닌 64자리 hex 해시 필드는 보존), REST·SSE 전반의 개행 분할 시크릿 및 활성 UI 토큰 마스킹, `bot.json`/`state.db` 저장 전 활성 UI 토큰 거부 적용. |
@@ -270,16 +279,16 @@ jbs edit helper --clear avatar
 | 엔드포인트 | 역할 |
 |---|---|
 | `POST /api/ui/auth` | 액세스 토큰을 `HttpOnly; SameSite=Strict; Path=/` `jeo_ui_session` 쿠키로 교환합니다. |
-| `POST /api/ui/pair` | 페어링 코드(`{code, label}`)를 `jeo_ui_device` 쿠키로 교환합니다. 틀렸거나 이미 썼거나 만료된 코드는 `401`, 1분에 10번을 넘게 시도하면 `429`를 반환합니다. |
-| `POST /api/ui/logout` | 세션을 끝내고 쿠키를 지웁니다. 페어링된 기기에서는 그 기기도 목록에서 제거됩니다. |
+| `POST /api/ui/pair` | 연결 코드(`{code, label}`)를 `jeo_ui_device` 쿠키로 교환합니다. 틀렸거나 이미 썼거나 만료된 코드는 `401`, 1분에 10번을 넘게 시도하면 `429`를 반환합니다. |
+| `POST /api/ui/logout` | 세션을 끝내고 쿠키를 지웁니다. 연결한 기기에서는 그 기기도 목록에서 제거됩니다. |
 | `GET /api/ui/state` | 현재 대시보드 스냅샷(활성 봇, 기본값, 큐 요약, 런타임 플래그)을 조회합니다. |
 | `GET /api/ui/tasks` | `?bot=<slug>&state=<state>&limit=<n>` 필터를 지원하는 작업 목록 조회. |
 | `GET /api/ui/tasks/<id>` | 단일 작업 상세 및 관련 이벤트 이력 조회. |
 | `POST /api/ui/tasks` | 새 작업을 적재하거나(`201`, `task`), 대표 봇이 메시지를 팀에 맡기면 팀 실행을 시작합니다(`202`, `run`)(`MAX_TASK_QUEUE_DEPTH = 64`, dry-run 하한, 라우터 `--model` 거부, 확인 위험 게이트 적용). |
 | `POST /api/ui/tasks/<id>/confirm` | `NeedsConfirm` 작업의 선택지를 `BEGIN IMMEDIATE` 트랜잭션으로 원자적 확정합니다(REST `choice_index`는 0-based이며, Web UI 버튼·CLI `tasks confirm`·TUI `/confirm`은 모두 1부터 시작하는 `[1]`/`[2]`/`[3]` 라벨을 표시). |
 | `POST /api/ui/tasks/<id>/cancel` | 비종료 작업을 취소합니다. |
-| `GET /api/ui/bots/<slug>` | 성격 글을 포함해 봇 편집기에 표시하는 모든 내용을 조회합니다. |
-| `POST /api/ui/bots/<slug>/config` | 이름, 설명, 그림, 성격, 접근 권한, 도구, 스킬, 모델/프로바이더 및 `ThinkingLevel`을 갱신합니다(라우터 `--model` 거부 및 `#[serde(alias = "xhigh")]` → `max` 매핑 적용). |
+| `GET /api/ui/bots/<slug>` | 성격 글을 포함해 봇 편집기에 표시하는 모든 내용을 조회합니다. 폴더는 이 컴퓨터의 소유자에게만 보입니다. |
+| `POST /api/ui/bots/<slug>/config` | 이름, 설명, 그림, 성격, 접근 권한, 폴더(`workspace`, `coding_workspace`), 도구, 스킬, 모델/프로바이더 및 `ThinkingLevel`을 갱신합니다(라우터 `--model` 거부 및 `#[serde(alias = "xhigh")]` → `max` 매핑 적용). 거부된 폴더에는 `field`와 `reason`이 담긴 `400`을 반환합니다. |
 | `POST /api/ui/bots/<slug>/reset-chat` | 해당 봇의 프로세스 로컬 UI 표시 기준선(`/new` 컷오프)을 갱신합니다(`state.db`에는 저장하지 않음). `X-Jeo-Csrf-Token` 필수. |
 | `GET /api/ui/evolve/overview` | 자가진화 통합 스냅샷 조회(JEV 라우팅 추적, 벌크헤드/서킷 브레이커, RTK 절감, 유휴 P2 평가, 온톨로지 드리프트·Ring-16 스냅샷, `kg.db` vs `256 MiB`, `NeedsConfirm`/격리 스킬, CUA 게이트). `?bot=<slug>` 선택 지원. |
 | `POST /api/ui/evolve/jev/mode` | CSRF 보호 실시간 JEV 모드 전환(`off\|shadow\|advisory\|enforce`). `jev.json`을 갱신하고 SSE `evolve_update`를 발행합니다. |
@@ -288,7 +297,7 @@ jbs edit helper --clear avatar
 | `POST /api/ui/bots/<slug>/pause` · `/remove` | 봇 일시정지/재개 또는 제거(채널·세션 참조 시 `409`). |
 | `GET\|POST /api/ui/sessions` | 영속 `bot_sessions`(`direct\|room\|discord\|slack`) 목록 조회 및 생성. |
 | `POST /api/ui/sessions/<id>/update` · `/delete` · `/dispatch` | 세션 수정, 삭제, 프롬프트 디스패치(`direct` 작업, 비동기 `room` 전송, Discord/Slack `send`/`ask_and_send`/`poll_once`). |
-| `GET\|POST /api/ui/channels` | Discord/Slack 채널 조회(환경 변수 준비 상태·커서·감사·폴링 상태 포함) 및 추가(환경 변수 이름 전용). |
+| `GET\|POST /api/ui/channels` | Discord/Slack 채널 조회(환경 변수 준비 상태·커서·감사·폴링 상태 포함) 및 추가(환경 변수 이름 전용). `problem`은 채널의 봇이 그 채널에서 답할 수 없는 이유이며, 문제가 없으면 `null`입니다. |
 | `POST /api/ui/channels/<name>/update` · `/remove` · `/test` · `/send` · `/reset-cursor` | 커서 보존 제자리 수정, 제거, 연결 테스트, 메시지 전송, 커서 초기화. |
 | `POST /api/ui/channels/<name>/listen/start` · `/listen/stop` | 취소 가능한 백그라운드 `channel_listen_with_stop` 폴링 스레드 시작/중지. |
 | `GET\|POST /api/ui/rooms` · `GET /api/ui/rooms/<id>` | 멀티봇 룸 조회·생성 및 상세(`room`, `messages`, `handoffs`). |
@@ -300,9 +309,9 @@ jbs edit helper --clear avatar
 | `POST /api/ui/team/run` | 팀 실행을 시작합니다(`202`). |
 | `GET /api/ui/team/runs/<id>` · `POST .../approve` · `POST .../cancel` | 실행을 조회, 승인, 취소합니다. |
 | `POST /api/ui/team/runs/<id>/items/<n>/resolve` · `/worker` | 부분 작업에 대한 질문에 답하거나, 맡았어야 할 봇을 기록합니다. |
-| `GET /api/ui/hosting` | 공개 주소, 기기, 서비스 상태를 조회합니다. 페어링된 기기에는 자기 자신만 보입니다. |
-| `POST /api/ui/hosting/config` · `/pair-code` | 호스팅 설정을 저장하거나 페어링 코드를 만듭니다. `JeoBts`가 실행 중인 컴퓨터에서만 할 수 있습니다. |
-| `POST /api/ui/hosting/devices/<id>/revoke` | 기기를 제거합니다. 페어링된 기기는 자기 자신만 제거할 수 있습니다. |
+| `GET /api/ui/hosting` | 공개 주소, 기기, 서비스 상태를 조회합니다. 연결한 기기에는 자기 자신만 보입니다. |
+| `POST /api/ui/hosting/config` · `/pair-code` | 호스팅 설정을 저장하거나 연결 코드를 만듭니다. `JeoBts`가 실행 중인 컴퓨터에서만 할 수 있습니다. |
+| `POST /api/ui/hosting/devices/<id>/revoke` | 기기를 제거합니다. 연결한 기기는 자기 자신만 제거할 수 있습니다. |
 | `GET /api/ui/evolve/jev` | JEV 라우팅 결정, 벌크헤드/브레이커 상태, `Receipt v2` 감사 기록, RTK 압축 요약, 유휴 전용 P2 평가 카운터 조회. |
 | `GET /api/ui/evolve/ontology` | 온톨로지 타입/술어/엔티티/엣지 수, 드리프트 비율, `drift_halted`, 불변성 위반, `kg.db` 용량 vs `256 MiB`, Ring-16 스냅샷 조회. |
 | `GET /api/ui/evolve/skills` | `NeedsConfirm` 승격/은퇴 승인 카드(`content_sha256`, 린트 결과, 평가 지표, 유예 일수) 및 `.quarantine/` 목록 조회. |
@@ -339,7 +348,7 @@ jbs edit helper --clear avatar
 각 제어 평면 메뉴는 좌측 사이드바(`5`–`8`)의 전용 전체 폭 뷰를 사용하며, `textContent` 전용 한/영 DOM, 네이티브 `<progress>` 미터 및 클릭으로 펼치는 축약 `SHA-256`/영수증 해시 배지를 제공합니다.
 1. **스킬 승인 (`6`)**: 명시적 `owner_confirmed` 체크박스(`decision:<bot>:<skill>:<content_sha256>` / `restore:<bot>:<batch>:<content_sha256>` 키로 해시 변경 시 체크 자동 해제), `content_sha256` 및 디스크 해시 불일치 경고, 린트 검출, 시각 평가 바(`d3_stage2_preserved_bps`, `rubric_score_bps`, `comparative_delta_bps`, `passed`, `jev_receipt_sha256`), 격리 유예 일수, `can_approve_promote`/`can_approve_retire` 제어, 승인/거절/보류 버튼, `.quarantine/` 복원 카드 및 등록 스킬 테이블.
 2. **지식 · 온톨로지 (`7`)**: `drift_halted` 경고 배너, KPI 카드(타입/술어/엔티티/엣지/드리프트 점수), `kg.db` `256 MiB`(`max_page_count = 65536`) `<progress>` 용량 바, 불변성 위반 내역 및 **인라인 2단계 롤백 확인**이 적용된 Ring-16 스냅샷 타임라인.
-3. **프로바이더 · JEV (`5`)**: 상단에 **OAuth 및 API 프로바이더 · 모델** 패널을 통합 제공하며, **OAuth CLI 프로바이더**(`[OAuth]` 배지, `JeoBts` 관리 계정 전환기[`applies_to_direct_cli: true`], 별도 Orca 호스트 선택기[`applies_to_direct_cli: false`], `프로바이더 새로고침`/`라우터 동기화`)와 **API · 로컬 프로바이더**(`openai`, `anthropic`, `gemini`, `openrouter`, `ollama`, `llama-cpp`, `vllm` 카드: 추천/커스텀 모델 ID 입력, `llama-cpp`/`vllm`용 `로컬(키 없음)` / `저장된 API 키` / `환경 변수` 3옵션 인증 선택기, 저장된 API 키 `0600` 비밀번호 필드 또는 환경 변수 이름, SSRF 검증 기본 URL, `저장`/`테스트`/`봇에 적용`/`기본 라우트`/`제거`; API 키 원문 재노출 및 브라우저 저장소 저장 금지)를 지원합니다. 하단에 런타임 모드, RTK 절감, 벌크헤드·유휴 P2 평가, 서킷 브레이커, 최근 라우팅 결정 및 `Receipt v2` 감사 기록을 표시합니다.
+3. **프로바이더 · JEV (`5`)**: **AI 연결하기**로 시작하며, **OAuth CLI 프로바이더**(`[OAuth]` 배지, `JeoBts` 관리 계정 전환기[`applies_to_direct_cli: true`], 별도 Orca 호스트 선택기[`applies_to_direct_cli: false`], `프로바이더 새로고침`/`라우터 동기화`)와 **API · 로컬 프로바이더**(`openai`, `anthropic`, `gemini`, `openrouter`, `ollama`, `llama-cpp`, `vllm` 카드: 추천/커스텀 모델 ID 입력, `llama-cpp`/`vllm`용 `로컬(키 없음)` / `저장된 API 키` / `환경 변수` 3옵션 인증 선택기, 저장된 API 키 `0600` 비밀번호 필드 또는 환경 변수 이름, SSRF 검증 기본 URL, `저장`/`저장값 테스트`/`선택한 봇에 사용`/`기본 라우트`/`제거`; API 키 원문 재노출 및 브라우저 저장소 저장 금지)를 지원합니다. 하단에 런타임 모드, RTK 절감, 벌크헤드·유휴 P2 평가, 서킷 브레이커, 최근 라우팅 결정 및 `Receipt v2` 감사 기록을 표시합니다.
 4. **브라우저 · CUA (`8`)**: 기본 비활성 옵트인 안전 히어로(`jbs evolve cua-eval` 및 `/rpc` `cua.evaluate` 정책 게이트 연결; 외부 OS GUI 드라이버 미포함), 정직한 `Receipt v2` 커버리지(평가 0건 시 `0/0`), 허용/거부/`needs_confirm` KPI 카드, 가드레일 요약 및 최근 거부 기록.
 
 ### 동적 OAuth · API 모델 선택기 및 코딩 에이전트 입력기
@@ -350,7 +359,7 @@ jbs edit helper --clear avatar
 
 ## `jbs tui` 및 `state.db` v10 실시간 동기화
 
-`jbs ui`와 `jbs tui`는 SQLite WAL `state.db`(`SCHEMA_VERSION = 10`; 세션, 작업, 팀 실행, 페어링된 기기 포함; `kg.db` v1과 분리)를 공유하여 상태를 실시간 동기화합니다.
+`jbs ui`와 `jbs tui`는 SQLite WAL `state.db`(`SCHEMA_VERSION = 10`; 세션, 작업, 팀 실행, 연결한 기기 포함; `kg.db` v1과 분리)를 공유하여 상태를 실시간 동기화합니다.
 
 - **드라이런 격리 (`only_dry_run`)**: `--dry-run` 실행기는 `--dry-run`으로 저장된 작업만 수거하며 일반 대기 작업은 `queued` 상태로 남겨둡니다.
 - **원자적 수거 및 임대**: 작업 claim과 lease는 SQLite `BEGIN IMMEDIATE` 트랜잭션 안에서 원자적으로 처리됩니다.

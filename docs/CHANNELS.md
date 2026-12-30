@@ -37,7 +37,7 @@ Anybody in a Discord or Slack channel can write to your bot. `JeoBts` therefore 
 | `codex`, `agy`, `gemini` CLI, `opencode` | No, because they can read files while they answer |
 
 - **A bot that uses the router** skips the routes that are not allowed and takes the next allowed one.
-- **A bot that is set to one of the refused agents** cannot answer a channel. While listening, the terminal or the channel card in the Web UI shows the error, and the message is skipped after three tries. Signed webhooks answer `503`. Give the bot `claude`, `pi`, `jeo` or an API provider, or connect another bot:
+- **A bot that is set to one of the refused agents** cannot answer a channel. `jbs channel add`, `jbs channel listen`, `jbs edit` and the channel card in the Web UI warn you before the first message arrives. The settings are saved in any case. While listening, a message that such a bot cannot answer is skipped after three tries. Signed webhooks answer `503`. Give the bot `claude`, `pi`, `jeo` or an API provider, or connect another bot:
 
   ```bash
   jbs edit secretary --agent claude
@@ -52,8 +52,9 @@ Anybody in a Discord or Slack channel can write to your bot. `JeoBts` therefore 
 What you write in the Web UI counts as yours, so the bot may use every agent there:
 
 - **Chat & Rooms**, with a Discord or Slack session open: the bot answers you in the Web UI. Nothing is posted to the channel.
-- **Send** on the card of a Discord or Slack session: posts your text to the channel as it is. The bot is not asked.
-- **Poll Once** on the same card fetches new channel messages. These still count as messages from strangers.
+- **Ask the bot** on the card of such a session takes your text there.
+- **Post to channel** on the same card posts your text to the channel as it is. The bot is not asked.
+- **Answer new messages** on the same card fetches new channel messages once and lets the bot answer them in the channel. These still count as messages from strangers.
 
 Programs can ask the bot as you and post its answer to the channel: `POST /api/ui/sessions/<id>/dispatch` with `"action": "ask_and_send"`. Everybody in the channel can read that answer.
 

@@ -31,7 +31,7 @@
 
 `JeoBts`는 `unsafe` 코드가 없는 Rust 2021로 작성했으며 [`jeo-code`](https://github.com/akillness/jeo-code)의 도메인 구조를 따릅니다.
 
-> **이미지 안내**: 마스코트와 봇 팀 그림은 일러스트입니다. 아래쪽 GIF는 실행 중인 앱을 녹화한 화면입니다. 팀 화면이 생기기 전에 녹화했으므로 실제 메뉴에는 항목이 하나 더 있습니다.
+> **이미지 안내**: 마스코트와 봇 팀 그림은 일러스트입니다. 아래쪽 GIF는 실행 중인 앱을 녹화한 화면입니다. 봇 팀이 나오는 녹화에서는 실제 모델 대신 대역 프로그램이 답하므로, 실제 답변은 다르게 나옵니다.
 
 ## 봇 팀
 
@@ -60,9 +60,13 @@ jbs team run "새 메모 앱으로 옮기는 일을 도와주세요:
 
 실제로 일을 맡길 때는 `--dry-run`을 뺍니다. 제오가 계획을 세우고, 누비가 앱을 비교하고, 재깍이 전환 과정을 날짜와 단계로 정리하고, 톡이 이메일 초안을 씁니다. 그런 다음 제오가 세 결과를 답변 하나로 합칩니다. 실제 실행에서는 요청을 어떻게 나눌지 제오가 정하므로 테스트와 다르게 나뉠 수 있습니다.
 
-**브라우저에서**: `jbs ui`를 실행하고, 출력된 주소를 열어 그 아래에 나온 토큰으로 로그인합니다. **팀**(단축키 `9`)을 엽니다. 기본 봇을 추가한 뒤 **팀 사용**을 켜고 저장합니다.
+**브라우저에서**: `jbs ui`를 실행하고, 출력된 주소를 열어 그 아래에 나온 토큰으로 로그인합니다. 첫 화면의 **시작하기**가 세 단계를 안내합니다. AI를 연결하고, **팀** 화면(단축키 `9`)에서 기본 봇을 추가한 뒤 **팀 사용**을 켜서 저장하고, 제오에게 말을 걸면 됩니다.
 
 그다음부터는 브라우저에서, 또는 `jbs tui --bot jeo`나 `jbs chat --bot jeo --live`로 제오에게 바로 메시지를 보내면 됩니다.
+
+![브라우저에서 제오와 나누는 대화: 세 가지 일이 담긴 요청이 누비, 톡, 꼼에게 나뉘고, 부분마다 상태가 표시된 뒤 최종 답변이 나오는 모습](./docs/assets/ui-team.gif)
+
+*요청 하나, 봇 셋, 답변 하나입니다. 이 녹화의 답변은 실제 모델이 아니라 대역 프로그램이 썼습니다.*
 
 | 봇 | 영어 이름 | 역할 | 맡길 일 |
 |---|---|---|---|
@@ -430,14 +434,14 @@ JeoBts는 내 컴퓨터에서 계속 실행됩니다. 휴대폰, 태블릿, 노�
    tailscale serve --bg 4789
    ```
 
-3. 그 컴퓨터에서 `http://127.0.0.1:4789/`를 열고 로그인합니다. **프로바이더 · JEV** > **기기와 호스팅**에서 터널의 `https` 주소를 저장하고 페어링 코드(화면에는 "연결 코드"로 표시됩니다)를 만듭니다.
+3. 그 컴퓨터에서 `http://127.0.0.1:4789/`를 열고 로그인합니다. **프로바이더 · JEV** > **기기와 호스팅**에서 터널의 `https` 주소를 저장하고 연결 코드를 만듭니다.
 4. 기기를 연결합니다.
    - **Android나 다른 컴퓨터:** QR 코드를 스캔하거나, 주소를 열고 코드를 입력합니다. 그다음 페이지를 설치하면 앱처럼 쓸 수 있습니다.
    - **iPhone이나 iPad:** 먼저 Safari에서 주소를 열고 페이지를 홈 화면에 추가합니다. 새 앱은 Safari와 로그인을 공유하지 않으므로, 코드는 새 앱에서 입력합니다.
 
 코드는 한 번만 사용할 수 있고 5분 동안 유효합니다.
 
-페어링한 기기에서는 모든 대화를 읽고, 작업을 시작하거나 멈추고, **파일 변경을 포함한** 작업을 승인할 수 있습니다. 이미 설정해 둔 Discord와 Slack 채널에 글을 올릴 수도 있습니다. 설정, 봇, 로그인은 바꿀 수 없고, 이미 봇에게 준 폴더만 쓸 수 있습니다. 기기는 언제든 제거할 수 있습니다.
+연결한 기기에서는 모든 대화를 읽고, 작업을 시작하거나 멈추고, **파일 변경을 포함한** 작업을 승인할 수 있습니다. 이미 설정해 둔 Discord와 Slack 채널에 글을 올릴 수도 있습니다. 설정, 봇, 로그인은 바꿀 수 없고, 이미 봇에게 준 폴더만 쓸 수 있습니다. 기기는 언제든 제거할 수 있습니다.
 
 [`docs/HOSTING.ko.md`](./docs/HOSTING.ko.md)에 시스템별 순서와 문제가 생겼을 때의 해결 방법이 있습니다.
 
@@ -461,7 +465,7 @@ jbs ui --bot secretary --token-env JEO_BOT_UI_TOKEN
 jbs serve --ui
 ```
 
-`jbs ui`는 `http://127.0.0.1:4789/`, `jbs serve --ui`는 `http://127.0.0.1:7878/`을 열고 토큰으로 로그인합니다. 그 뒤 브라우저는 토큰이 아니라 `HttpOnly; SameSite=Strict` 쿠키를 보관하며, 변경 요청에는 `X-Jeo-Csrf-Token`이 따로 필요합니다. `jbs service install`을 쓰면 대시보드가 백그라운드에서 계속 실행되고, 다른 기기는 [페어링 코드](#휴대폰이나-다른-컴퓨터에서-사용하기)로 로그인합니다.
+`jbs ui`는 `http://127.0.0.1:4789/`, `jbs serve --ui`는 `http://127.0.0.1:7878/`을 열고 토큰으로 로그인합니다. 그 뒤 브라우저는 토큰이 아니라 `HttpOnly; SameSite=Strict` 쿠키를 보관하며, 변경 요청에는 `X-Jeo-Csrf-Token`이 따로 필요합니다. `jbs service install`을 쓰면 대시보드가 백그라운드에서 계속 실행되고, 다른 기기는 [연결 코드](#휴대폰이나-다른-컴퓨터에서-사용하기)로 로그인합니다.
 
 사이드바에는 봇 전환(`+ 봇`), 활성 세션, **9개 메뉴**가 있습니다. 입력창 바깥에서 `1`부터 `9`까지 눌러 메뉴를 열고, `Esc`로 열린 패널을 닫습니다. 답변을 기다리는 항목이 있으면 상단 바에 **승인 대기**가 표시됩니다. 휴대폰에서는 메뉴가 화면 아래쪽에 있습니다.
 
@@ -470,29 +474,29 @@ jbs serve --ui
 
 **기기와 호스팅**은 **프로바이더 · JEV** 안에 있습니다. 승인 버튼 번호는 `jbs tasks confirm <id> 1` 및 TUI의 `/confirm`과 마찬가지로 `[1]`부터 시작합니다. REST 필드인 `choice_index`만 0부터 시작합니다. 사이드바 아래쪽에서 **라이트/다크/자동**, **프레임/컴팩트**, **EN/KO**를 전환할 수 있습니다.
 
-> **캡처 안내**: 아래 웹 UI GIF는 모두 팀 화면이 추가되기 전에 목업·`--dry-run`·합성 데이터 없이 실제 실행 중인 `jbs ui`와 로그인된 CLI 에이전트(`agy-cli` / `claude-cli`), 로컬 JEV 게이트웨이(`advisory` 모드), `tmux` 백엔드, 실제 `jbs evolve cua-eval` 영수증으로 녹화했습니다. 파란 점은 클릭 위치입니다.
+> **녹화 안내**: 실제 화면을 녹화했습니다. 답변은 실제 모델이 아니라 `codex` 명령을 대신하는 대역 프로그램이 썼고, Slack으로 보낸 것은 없습니다. 휴대폰 녹화 말고는 영어 화면입니다.
 
-![JeoBts 세션 · 봇 오케스트레이터: 실시간 tmux 백엔드 및 Direct/Discord/Slack/Room 세션 관리](./docs/assets/ui-orchestrator.gif)
+![세션 화면: 새 세션을 만들고, 룸만 골라 보고, 아래에서 봇과 룸을 보는 모습](./docs/assets/ui-orchestrator.gif)
 
-*세션 · 오케스트레이터: 실시간 `tmux` 백엔드 배지, Direct/Discord/Slack/Room 필터, 세션별 모델/사고 수준 설정 및 워크스페이스 전환.*
+*세션 · 오케스트레이터: 대화, 룸, 채널 세션이 카드로 나옵니다. 새로 만들거나, 골라 보거나, 카드에서 바로 글을 쓸 수 있습니다.*
 
-![JeoBts Discord · Slack 채널: 동적 웹훅 인그레스, 환경 변수 준비 상태, 실시간 폴링 제어](./docs/assets/ui-channels.gif)
+![Discord · Slack 화면: Slack 채널을 연결하자 봇이 아직 답할 수 없는 이유와 할 일이 카드에 나오는 모습](./docs/assets/ui-channels.gif)
 
-*Discord · Slack: 동적 HMAC-SHA256/Ed25519 웹훅 인그레스 URL, 환경 변수 준비 상태 배지, 커서 보존 편집, 폴링 제어 및 실제 `테스트`.*
+*Discord · Slack: 환경 변수 이름으로 채널을 연결합니다. 채널의 봇이 모르는 사람에게 답할 수 없으면 카드가 이유를 알려 주고 알맞은 설정으로 안내합니다.*
 
-![JeoBts 웹 대시보드: 실시간 프롬프트 전송, 승인 대기 작업 실행, 멀티봇 룸 전환](./docs/assets/ui-chat.gif)
+![대화 화면: 질문에 답을 받고, 두 번째 작업을 승인하고, 여러 봇이 있는 룸을 여는 모습](./docs/assets/ui-chat.gif)
 
-*대화 · 룸: 실시간 프롬프트 및 SSE 응답, **승인 요청 포함** 작업의 `[1]` 승인 실행, 멀티봇 룸 전환.*
+*대화 · 룸: 질문하고, **승인 요청 포함** 작업을 `[1]`로 승인하고, 여러 봇이 있는 룸으로 옮겨 갑니다.*
 
-![JeoBts 작업 · 확인함: 실시간 작업 조회 및 작업 상세 인스펙터 열기](./docs/assets/ui-tasks.gif)
+![작업 화면: 검색으로 목록을 줄이고 작업의 자세한 내용을 여는 모습](./docs/assets/ui-tasks.gif)
 
-*작업 · 확인함: KPI 필터, 검색, 실시간 상태 배지, **상세** 작업 인스펙터.*
+*작업 · 확인함: 승인을 기다리는 일이 맨 위에 나옵니다. 검색하고, 골라 보고, **상세**에서 자세한 내용을 봅니다.*
 
 <p align="center">
-  <img src="./docs/assets/ui-mobile-ko.gif" alt="JeoBts 모바일 웹 UI(밝은 모드, 한국어): 하단 내비게이션, Discord/Slack 채널, 접이식 입력 옵션, 드로어" width="320" />
+  <img src="./docs/assets/ui-mobile-ko.gif" alt="휴대폰에서 연 JeoBts: 제오와의 대화에서 요청이 세 봇에게 나뉘고 최종 답변이 나오는 모습" width="320" />
 </p>
 
-*모바일 (`390×844`, KO, 밝은 Orca 모드): 하단 내비게이션 바, 탭 가능한 `@secretary` 배지, 접이식 `옵션` 입력 제어, 슬라이드 드로어.*
+*휴대폰에서 팀에 같은 일을 맡긴 모습입니다. 여기에서도 대역 프로그램이 답합니다.*
 
 ### 자가진화 · JEV 제어 뷰 (`jbs evolve`)
 
@@ -517,6 +521,8 @@ jbs evolve kg rollback secretary --version 1
 jbs evolve jev status
 jbs evolve jev shadow-report
 ```
+
+> **녹화 안내**: 아래 네 개는 예전 녹화입니다. 팀 화면이 생기기 전에 실제로 로그인된 에이전트와 로컬 JEV 게이트웨이로 녹화했습니다. 지금은 메뉴에 항목이 하나 더 있고, **프로바이더 · JEV** 화면은 **AI 연결하기**로 시작합니다. 파란 점은 클릭 위치입니다.
 
 ![JeoBts 스킬 승인: 실제 빈 상태 및 소유자 승인 제어 화면](./docs/assets/ui-skills.gif)
 
@@ -584,7 +590,7 @@ jbs evolve jev shadow-report
 - **경량 11-크레이트 zero-`unsafe` Rust 2021 워크스페이스** (MSRV `1.87`): 전체 크레이트 `#![forbid(unsafe_code)]`, `tokio`/`reqwest`/`hyper`/`clap` 없는 동기 스택, SQLite WAL(`state.db` v10 + 분리된 `kg.db` v1, `busy_timeout = 10000` 선적용) 및 최외곽 `BEGIN IMMEDIATE` 쓰기 트랜잭션.
 - **봇 팀**: Rust 코드가 봇을 고르고 권한을 확인하며, 모든 단계를 데이터베이스에 저장하므로 다시 시작해도 실행이 이어집니다. 계획과 봇의 답변은 신뢰하지 않는 텍스트로 다루며, 이 텍스트로는 권한을 얻을 수 없습니다. 팀 작업은 모든 실행을 합쳐 한 번에 3개까지만 실행하고, 작업 슬롯 4개 중 하나는 직접 대화를 위해 비워 둡니다.
 - **토큰 최적화 및 3계층 메모리 (`jeo-skills` 참고)**: `SKILL.toon`(`1536 B` 상한) 우선 로드, 상위 `3`개 어휘 라우팅(`6144`자) 및 일상 대화 기권(`0`개 주입), 정적→동적 프롬프트 캐시 순서(`persona → core → skills → recall → group-room`), `ask --json`의 `PromptBudgetStats` 텔레메트리.
-- **보안 특징**: `READONLY_BOT_TOOLS = ["read", "find", "search", "ls", "jeox"]` 엄격 교집합, `build_bot_child_env` 화이트리스트(메신저 토큰, `LD_*`/`DYLD_*`/`NODE_OPTIONS`, 호스트 시크릿 제거), 명시적 argv + `0600` RAII `--system-prompt-file` 기반 `claude-cli` 실행, 환경 변수 이름 전용 시크릿(`0600`/`0700`), SSRF 호스트 핀닝, 채널 사용자와 도구를 가진 에이전트의 대화 차단, 모델 경로만 여는 프록시 키, 허용 동작이 정해진 페어링 기기, 상수 시간 bearer/`x-api-key` 검증 및 `Origin` + 세션별 `X-Jeo-Csrf-Token` CSRF 차단, 기본 비활성 옵트인 CUA 위험 정책(`P0 enforce` 아래 `100%` `Receipt v2`).
+- **보안 특징**: `READONLY_BOT_TOOLS = ["read", "find", "search", "ls", "jeox"]` 엄격 교집합, `build_bot_child_env` 화이트리스트(메신저 토큰, `LD_*`/`DYLD_*`/`NODE_OPTIONS`, 호스트 시크릿 제거), 명시적 argv + `0600` RAII `--system-prompt-file` 기반 `claude-cli` 실행, 환경 변수 이름 전용 시크릿(`0600`/`0700`), SSRF 호스트 핀닝, 채널 사용자와 도구를 가진 에이전트의 대화 차단, 모델 경로만 여는 프록시 키, 허용 동작이 정해진 연결 기기, 상수 시간 bearer/`x-api-key` 검증 및 `Origin` + 세션별 `X-Jeo-Csrf-Token` CSRF 차단, 기본 비활성 옵트인 CUA 위험 정책(`P0 enforce` 아래 `100%` `Receipt v2`).
 - **Rattle 정책 패리티 현황 (정직한 고지)**: `rattle/`의 6개 명세 크레이트(`policy_gate`, `room_fsm`, `env_filter`, `scheduler_fsm`, `task_fsm`, `skill_lifecycle_fsm`)는 [`anthropics/rattle`](https://github.com/anthropics/rattle) 커밋 `3237c1496bb7566637d2bacf51c67d8c984d4e56`(`Apache-2.0`, 리서치 프리뷰)에 고정되어 있습니다. 업스트림 Rattle 컴파일러는 **x86-64 Linux, AVX2, 32 GiB RAM, Bazel**이 필요하므로 Apple Silicon(`arm64`) macOS에서는 **`rattle`/`antt` 컴파일러로 증명을 실행하지 않았습니다**(`rattleCompilerExecuted: false`). 대신 `node scripts/check-rattle-parity.mjs`(`182`개 상수/시그니처 + `36`개 `task_fsm` 상태 전이 + `9`개 `room_fsm` `SessionStatus` 전이 + `61`개 `.antt` 명세 상수 정적 패리티 검사)와 `cargo test --workspace`, `jbs policy verify`를 통과합니다. 상세 절차: [`docs/RATTLE_VERIFICATION.md`](./docs/RATTLE_VERIFICATION.md).
 
 <details>
@@ -601,7 +607,7 @@ jbs evolve jev shadow-report
 | `src/mcp/`, `src/bots/mcp-*` | `crates/jeo-bot-mcp` | 봇별 `tools.json` 검증, JSON-RPC 2.0 stdio/HTTP 전송, 허용 목록 필터, 선택적 `open-ontologies` 브리지 |
 | `src/agent/`, `src/prompts/`, `src/skills/` | `crates/jeo-bot-agent` | `SOUL.md` + Core `MEMORY.md` + FTS5 Recall + `SKILL.toon`/`SKILL.md` 라우팅, 팀에서 일할 봇 선택, 펜스 이스케이프, 루프 가드, 도구/CUA 게이트 |
 | `src/bots/`, `src/bot/`, `src/messenger/` | `crates/jeo-bot-bots` | `ask`, `TaskExecutor`, 팀 실행, 원자적 WAL 룸 핸드오프, 격리 자식 환경, 스케줄러 틱, Discord/Slack 채널, 자가진화 허브, 시크릿 마스킹 `import` |
-| `src/orch/`, `src/server/` | `crates/jeo-bot-orch` | 독립 실행 네이티브 백엔드 리졸버(`tmux` → `headless`), 루프백 HTTP/JSON-RPC 데몬, 호환 프록시, 내장 웹 대시보드 + SSE 실시간 동기화, 페어링한 기기, 백그라운드 서비스 파일 |
+| `src/orch/`, `src/server/` | `crates/jeo-bot-orch` | 독립 실행 네이티브 백엔드 리졸버(`tmux` → `headless`), 루프백 HTTP/JSON-RPC 데몬, 호환 프록시, 내장 웹 대시보드 + SSE 실시간 동기화, 연결한 기기, 백그라운드 서비스 파일 |
 | `src/cli/`, `src/commands/`, `src/tui/` | `crates/jeo-bot-cli` | `jbs` 바이너리 + `ratatui`/`crossterm` TUI(`Ctrl+M`, `Ctrl+T`, `NeedsConfirm` 수신함) + plain/비-TTY REPL 폴백 + `team` / `ui` / `service` / `evolve` / `tasks` / `mcp call` |
 
 </details>
