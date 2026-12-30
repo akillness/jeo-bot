@@ -960,14 +960,21 @@ fn serve_with_runtime(
                     "Some requests were still running after {}s; stopping them.",
                     limit.as_secs()
                 );
+                let had_agents = work.has_agents();
                 work.cancel();
                 let deadline = Instant::now() + STOP_KILL_WAIT;
                 while work.has_agents() && Instant::now() < deadline {
                     thread::sleep(Duration::from_millis(20));
                 }
-                // Time to write down how the answers ended. What is left after that is a
-                // client that does not finish its request.
-                let _ = finished.recv_timeout(Duration::from_millis(500));
+                // Time to write down how the answers of the agents ended, which can be slow on a
+                // busy computer. Without agents, what is left is a client that does not finish its
+                // request.
+                let left = if had_agents {
+                    deadline.saturating_duration_since(Instant::now())
+                } else {
+                    Duration::ZERO
+                };
+                let _ = finished.recv_timeout(left.max(Duration::from_millis(500)));
             }
         }
     }
