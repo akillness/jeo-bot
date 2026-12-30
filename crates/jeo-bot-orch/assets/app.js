@@ -965,7 +965,7 @@
       confirmFromBots: "다른 봇이 쓴 글이 들어 있습니다: {bots}",
       confirmOptProceed: "요청대로 진행",
       confirmOptDryRun: "파일은 바꾸지 않고 시험 실행",
-      confirmOptCancel: "작업 취소",
+      confirmOptCancel: "이 작업만 취소",
       viewDetail: "상세",
       replyTurn: "이어가기",
       parentContinuing: "이전 턴에서 이어감 #",

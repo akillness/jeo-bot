@@ -651,7 +651,7 @@ test("the choices of a confirmation are translated and keep their numbers", () =
   }, false);
   const buttons = card.all((n) => n.tag === "button" && /^\[?\d/.test(n.textContent));
   assert.equal(buttons.length, 4);
-  const labels = ["요청대로 진행", "파일은 바꾸지 않고 시험 실행", "작업 취소", "Ask @kim"];
+  const labels = ["요청대로 진행", "파일은 바꾸지 않고 시험 실행", "이 작업만 취소", "Ask @kim"];
   buttons.forEach((button, i) => {
     assert.ok(button.textContent.includes(labels[i]), button.textContent);
     assert.ok(button.textContent.includes(String(i + 1)));
