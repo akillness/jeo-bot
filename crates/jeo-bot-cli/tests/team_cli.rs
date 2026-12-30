@@ -350,18 +350,22 @@ fn a_finished_run_says_what_jeobts_noted_about_it() {
     jbs.sign_in_codex();
     jbs.ok(&["team", "jev", "off"]);
     let request = "Compare the two offers, then write a reply to the customer";
-    let out = jbs.output(&["team", "run", request]);
-    let (said, noted) = (
-        String::from_utf8(out.stdout).unwrap(),
-        String::from_utf8(out.stderr).unwrap(),
-    );
-    assert!(out.status.success(), "{said} {noted}");
     let note = "Note: @jeo could not plan this request, so one bot got all of it.";
-    assert!(said.contains("High at noon."), "{said}");
-    assert!(!said.contains("could not plan"), "{said}");
-    assert!(noted.contains(note), "{noted}");
-
+    let is_noted = |args: &[&str]| {
+        let out = jbs.output(args);
+        let (said, noted) = (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        );
+        assert!(out.status.success(), "{said} {noted}");
+        assert!(said.contains("High at noon."), "{said}");
+        assert!(!said.contains("could not plan"), "{said}");
+        assert!(noted.contains(note), "{noted}");
+    };
+    is_noted(&["team", "run", request]);
+    jbs.ok(&["team", "run", request, "--no-wait"]);
     let id = jbs.db().list_delegations(1).unwrap().remove(0).id;
+    is_noted(&["team", "show", &id, "--wait"]);
     let shown = jbs.ok(&["team", "show", &id]);
     assert!(
         shown.contains(note) && !shown.contains("Problem:"),
@@ -424,6 +428,10 @@ fn removing_the_host_says_what_goes_with_it() {
         gone.starts_with("Removed bot 'memo'\nThe team is off"),
         "{gone}"
     );
+
+    // The team was off before.
+    jbs.ok(&["team", "host", "nubi"]);
+    assert_eq!(jbs.ok(&["rm", "nubi"]), "Removed bot 'nubi'\n");
 }
 
 #[test]
