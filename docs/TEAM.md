@@ -425,5 +425,6 @@ There is one more safety rule for Discord and Slack. A person in a channel may w
 | A run stands still | It probably waits for you. Run `jbs team show <run> --wait`, or look at the pages **Team** and **Tasks & Queue** |
 | "This page only watches" | This `jbs ui` was started with `--no-executor`, or you use `jbs serve`. Start `jbs ui` without that option |
 | "Too many runs are open" | Finish or cancel runs that wait for you: `jbs team runs`, then `jbs team cancel <run>` |
+| "… could not plan this request, so one bot got all of it" | The host was asked to split the request but gave no usable plan. Ask again, name the bots with `@`, or give the host a stronger model |
 | The answer has a "Not finished" list | Those parts failed or were skipped. `jbs team show <run> --full` shows the details |
 | JEV "Not reachable" | The team works without it. To stop asking, run `jbs team jev off` |

@@ -1664,6 +1664,13 @@ impl ReplHistory {
         self.0.get(slug).cloned().unwrap_or_default()
     }
 
+    /// Go on from what was said, unless the message goes back to another task (`/followup`).
+    fn go_on(&self, slug: &str, opts: &mut AskOptions) {
+        if opts.history.is_empty() {
+            opts.history = self.turns(slug);
+        }
+    }
+
     /// Adds one exchange, then drops the oldest exchanges beyond the limits. The newest
     /// exchange is always kept.
     fn record(&mut self, slug: &str, prompt: &str, reply: &str) {
@@ -2808,10 +2815,8 @@ fn repl_ask(
     default_opts: &AskOptions,
 ) {
     let _turn_guard = orch.enter_interactive_turn_guard();
-    let opts = AskOptions {
-        history: history.turns(slug),
-        ..default_opts.clone()
-    };
+    let mut opts = default_opts.clone();
+    history.go_on(slug, &mut opts);
     match orch.ask(slug, prompt, &opts) {
         Ok(resp) => {
             let think = resp.thinking_level.map(|t| t.as_str()).unwrap_or("auto");
@@ -4020,10 +4025,13 @@ COMMANDS:
   router init|show|add|remove|test|status|reset-health Manage smart router routes & circuit-breaker health
   bot create|list|show|edit|rm [options]     Manage bot personas (alias for top-level create/list/show/edit/rm)
   create <slug|name> [--name <display>] [--agent <k>] [--role chat|coding] [--thinking <lvl>] [options] Create a bot persona (default: readonly)
+                                             [--access readonly|worktree-write|full] [--workspace <dir>] [--coding-workspace <dir>] [--description <text>]
+                                             [--provider <p>] [--model <m>] [--account <a>] [--slug <s>] [--template <id>] [--json]
                                              [--avatar <id>] [--soul-file <path>] [--tools a,b] [--skills a,b] [--skills-dir <dir>]
   list [--json]                              List registered bots
   show <slug>                                Show bot config JSON
-  edit <slug> [--thinking <lvl>] [options]   Update bot config or pause/resume; [--clear avatar,tools,skills,skills-dirs] goes back to the default
+  edit <slug> [--thinking <lvl>] [options]   Update bot config: [--pause|--resume] and the options of `create` except --slug and --template
+                                             [--clear avatar,tools,skills,skills-dirs,provider,agent,role] goes back to the default
   rm <slug>                                  Remove a bot
   ask <bot> <prompt> [options]               Ask a bot (--provider mock|anthropic|claude-cli|openai|gemini|openrouter|ollama|llama-cpp|vllm|router)
                                              [--profile default|fast|coding|reasoning|cheap|local] [--model <m>] [--thinking auto|off|low|medium|high|max]
@@ -5006,6 +5014,13 @@ mod tests {
         );
         assert_eq!(turns.last().unwrap().content, "a29");
         assert_eq!(history.turns("other").len(), 2);
+
+        // `/followup` goes back to its task and leaves out what was said since.
+        let mut opts = AskOptions::default();
+        history.go_on("other", &mut opts);
+        assert_eq!(opts.history.len(), 2);
+        history.go_on("secretary", &mut opts);
+        assert_eq!(opts.history[0].content, "hello");
 
         let huge = "x".repeat(REPL_HISTORY_MAX_TOKENS * 4 + 4);
         history.record("secretary", &huge, "ok");

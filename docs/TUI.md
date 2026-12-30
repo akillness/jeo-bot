@@ -28,7 +28,7 @@
 | `Ctrl+B` | Cycle through registered bots. |
 | `Alt+7..9` | Jump directly to task #7..9 in the sidebar. |
 | `Up` / `Down` | Move task selection (`Sidebar`), confirmation choice (`NeedsConfirm` in `Main` or empty `Input`), or scroll answer body (`Main`). |
-| `PageUp` / `PageDown` | Scroll the main pane, also while you write (`Main`, `Input`). |
+| `PageUp` / `PageDown` | Scroll the main pane, also while you write (`Main`, `Input`). If a long confirmation is open, its text scrolls and the answers stay in view. |
 | `Enter` | Submit prompt/slash command (`Input`), select picker item, or confirm exact selected `NeedsConfirm` task (`Main` or empty `Input`). |
 | `x` | Cancel selected non-terminal task (`Sidebar`). |
 | `Esc` | Close active popup, or return focus to `Input`. |
@@ -65,6 +65,8 @@ When [the bot team](./TEAM.md) is on, a normal message to the host bot can start
 | `/team <part> done\|retry\|stop` | Answers a question about a part |
 | `/team cancel` | Stops the run |
 | `/confirm <id> <n>` | Confirms a part that changes files |
+
+If several runs of the chat are open, `/team` lists them. Put the number of the run or its id first to choose one: `/team 2` shows run 2, and `/team 2 approve` starts its plan. The questions that the chat prints already contain the whole command.
 
 The answer is printed when the run is done. If you close the chat earlier, the run stays open and goes on when JeoBts runs again. A message that starts with `@<bot>` goes straight to that bot, without the team.
 
