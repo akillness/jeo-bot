@@ -197,8 +197,21 @@ class FakeNode {
   get firstChild() { return this.children[0]; }
   get textContent() { return this.text + this.children.map((c) => c.textContent).join(""); }
   set textContent(value) { this.text = value; this.children = []; }
-  appendChild(node) { this.children.push(node); return node; }
-  removeChild(node) { this.children.splice(this.children.indexOf(node), 1); }
+  appendChild(node) {
+    node.parentNode?.removeChild(node);
+    node.parentNode = this;
+    this.children.push(node);
+    return node;
+  }
+  replaceChild(node, old) {
+    node.parentNode = this;
+    this.children[this.children.indexOf(old)] = node;
+    old.parentNode = null;
+  }
+  removeChild(node) {
+    this.children.splice(this.children.indexOf(node), 1);
+    node.parentNode = null;
+  }
   setAttribute(name, value) { this.attributes[name] = String(value); }
   getAttribute(name) { return this.attributes[name] ?? null; }
   removeAttribute(name) { delete this.attributes[name]; }
@@ -269,6 +282,36 @@ test("in a channel session, posting and asking the bot are two different buttons
   const own = page.buildSessionCard({ id: 8, kind: "direct", title: "mine", bot_slug: "jeo" });
   assert.equal(own.action("session-dispatch:8").textContent, texts.sessionDispatchBtn);
   assert.equal(own.action("session-ask:8"), undefined, "a normal session has one way to write");
+});
+
+test("session cards keep the order of the list when one is added", () => {
+  const dom = Object.fromEntries(["sessionsKpiBar", "sessionsFilterBar", "sessionsGrid"].map((n) => [n, new FakeNode("div")]));
+  const session = (id) => ({ id, kind: "direct", status: "active" });
+  const state = {
+    channels: [], bots: [], rooms: [], sessions: [session(2), session(1)],
+    sessionFilter: "all", archivedSessions: [], dirty: {}
+  };
+  let held = "";
+  const { page } = pageParts([...BASICS, "renderSessionsView"], {
+    state, dom, SESSION_FILTERS: ["all"],
+    captureActionFocus: () => () => {},
+    isCardHeld: (card) => card.getAttribute("data-session-card") === held,
+    buildSessionCard: (s) => {
+      const card = new FakeNode("div");
+      card.setAttribute("data-session-card", s.id);
+      return card;
+    }
+  });
+  const order = () => dom.sessionsGrid.children.map((c) => c.getAttribute("data-session-card")).join();
+  page.renderSessionsView();
+  assert.equal(order(), "2,1");
+  state.sessions.unshift(session(3));
+  held = "1";
+  page.renderSessionsView();
+  assert.equal(order(), "2,1,3", "nothing jumps while the owner writes in a card");
+  held = "";
+  page.renderSessionsView();
+  assert.equal(order(), "3,2,1");
 });
 
 test("a member that may change files but cannot leads to the missing setting", () => {

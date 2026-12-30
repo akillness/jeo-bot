@@ -219,8 +219,10 @@
       ccTokenEnv: "Bot Token Env Var",
       ccPubkeyEnv: "Ed25519 Public Key Env Var",
       ccSigningEnv: "Signing Secret Env Var",
-      ccAllowedChannels: "Allowed channels for webhooks (comma-separated, empty = the channel ID above)",
-      ccAllowedUsers: "Allowed users (comma-separated, empty = everyone)",
+      ccAllowedChannels: "Allowed channels (webhooks only)",
+      ccAllowedChannelsPlaceholder: "id, id (empty = the channel ID)",
+      ccAllowedUsers: "Allowed users",
+      ccAllowedUsersPlaceholder: "id, id (empty = everyone)",
       ccRequireMention: "Answer only messages that mention the bot",
       ingressTitle: "Webhook Ingress Endpoints",
       ingressSubtitle: "Enter these addresses in the developer portal of Slack or Discord. Polling works without them.",
@@ -768,8 +770,10 @@
       ccTokenEnv: "Bot Token 환경 변수",
       ccPubkeyEnv: "Ed25519 공개키 환경 변수",
       ccSigningEnv: "Signing Secret 환경 변수",
-      ccAllowedChannels: "웹훅 허용 채널 (쉼표로 구분, 비우면 위의 채널 ID)",
-      ccAllowedUsers: "허용 사용자 (쉼표로 구분, 비우면 모두)",
+      ccAllowedChannels: "허용 채널 (웹훅 전용)",
+      ccAllowedChannelsPlaceholder: "ID, ID (비우면 위의 채널 ID)",
+      ccAllowedUsers: "허용 사용자",
+      ccAllowedUsersPlaceholder: "ID, ID (비우면 모두)",
       ccRequireMention: "봇을 멘션한 메시지에만 답하기",
       ingressTitle: "웹훅 인그레스 엔드포인트",
       ingressSubtitle: "Slack이나 Discord 개발자 포털에 이 주소를 입력하세요. 폴링만 쓸 때는 필요하지 않습니다.",
@@ -2206,7 +2210,9 @@
     dom.ccPubkeyEnvLabel.textContent = t("ccPubkeyEnv");
     dom.ccSigningEnvLabel.textContent = t("ccSigningEnv");
     dom.ccAllowedChannelsLabel.textContent = t("ccAllowedChannels");
+    dom.ccAllowedChannels.placeholder = t("ccAllowedChannelsPlaceholder");
     dom.ccAllowedUsersLabel.textContent = t("ccAllowedUsers");
+    dom.ccAllowedUsers.placeholder = t("ccAllowedUsersPlaceholder");
     dom.ccRequireMentionLabel.textContent = t("ccRequireMention");
     dom.channelCreateSubmit.textContent = t("channelSaveBtn");
     dom.channelCreateCancel.textContent = t("cancel");
@@ -4230,21 +4236,26 @@
         else dom.sessionsGrid.removeChild(oldNodes[i]);
       }
       const desiredIds = new Set();
+      const inOrder = [];
+      let held = false;
       for (let i = 0; i < filtered.length; i += 1) {
         const s = filtered[i];
         const sid = String(s.id);
         desiredIds.add(sid);
         const existing = existingById[sid] || null;
-        if (existing && isCardHeld(existing)) { state.dirty.sessions = true; continue; }
+        if (existing && isCardHeld(existing)) { held = true; state.dirty.sessions = true; continue; }
         const card = buildSessionCard(s);
         if (existing) dom.sessionsGrid.replaceChild(card, existing);
         else dom.sessionsGrid.appendChild(card);
+        inOrder.push(card);
       }
       Object.keys(existingById).forEach(function (sid) {
         if (!desiredIds.has(sid) && existingById[sid].parentNode === dom.sessionsGrid) {
           dom.sessionsGrid.removeChild(existingById[sid]);
         }
       });
+      // New cards were added at the end. A held card stays where it is, and so do the others.
+      if (!held) inOrder.forEach(function (card) { dom.sessionsGrid.appendChild(card); });
       restoreFocus();
     }
 
