@@ -24,9 +24,10 @@ use crate::{
 use jeo_bot_ai::AgentBinaryOverrides;
 use jeo_bot_bots::{
     channel_env_status, dispatch_owner_channel_prompt, AddChannelParams, AskOptions,
-    AuthSelectParams, AuthSelectRole, BotOrchestrator, BotsError, ChannelListenOptions,
-    CodingTaskOptions, CreateBotParams, CreateSessionParams, EditBotParams, KgError, ProviderKind,
-    SkillHitlAction, SubmitTaskOptions, TaskExecutor, UpdateChannelParams, UpdateSessionParams,
+    AuthSelectParams, AuthSelectRole, BotOrchestrator, BotsError, CancelToken,
+    ChannelListenOptions, CodingTaskOptions, CreateBotParams, CreateSessionParams, EditBotParams,
+    KgError, ProviderKind, SkillHitlAction, SubmitTaskOptions, TaskExecutor, UpdateChannelParams,
+    UpdateSessionParams,
 };
 use jeo_bot_policy::env_filter::{is_invisible_or_bidi_char, REDACTED_LINE_MARKER};
 use jeo_bot_policy::{
@@ -205,6 +206,8 @@ pub(crate) struct ManagedChannelListener {
     generation: u64,
     state: Arc<(Mutex<ListenerLifecycle>, Condvar)>,
     stop: Arc<AtomicBool>,
+    /// Stops the agent that is answering a message. The message is asked again later.
+    turn: CancelToken,
     status: Arc<Mutex<ChannelListenerSnapshot>>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -319,6 +322,8 @@ pub(crate) struct UiServerState {
     pub(crate) active_token_scrub: Option<String>,
     pub(crate) agent_bins: AgentBinaryOverrides,
     pub(crate) hosting: hosting::HostingState,
+    /// Stops agents that answer outside of tasks: rooms, channels, schedules, requests.
+    pub(crate) work: CancelToken,
 }
 
 impl UiServerState {
@@ -370,6 +375,7 @@ impl UiServerState {
             active_token_scrub,
             agent_bins,
             hosting: hosting::HostingState::default(),
+            work: CancelToken::new(),
         }
     }
 
@@ -418,6 +424,7 @@ impl UiServerState {
                 .unwrap_or_else(|e| e.into_inner());
             let entry = guard.get_mut(name)?;
             entry.stop.store(true, Ordering::Relaxed);
+            entry.turn.cancel();
             let mut life = entry.state.0.lock().unwrap_or_else(|e| e.into_inner());
             match *life {
                 ListenerLifecycle::Stopping => {
@@ -487,6 +494,17 @@ impl UiServerState {
         };
         self.orch_state_version.fetch_add(1, Ordering::SeqCst);
         Some(final_snap)
+    }
+
+    /// No listener reads another message. The one it answers now may be finished.
+    pub(crate) fn ask_channel_listeners_to_stop(&self) {
+        let listeners = self
+            .channel_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for listener in listeners.values() {
+            listener.stop.store(true, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn shutdown_channel_listeners(&self) {
@@ -719,6 +737,7 @@ pub fn serve_ui_with(
     let host_loop = (executor.is_some() && !cfg.dry_run)
         .then(|| host_loops::spawn(home.clone(), Arc::clone(&ui_state)))
         .flatten();
+    let work = ui_state.work.clone();
     let runtime = RuntimeIngressConfig {
         ui: Some(ui_state),
         shutdown: Some(shutdown),
@@ -731,10 +750,15 @@ pub fn serve_ui_with(
     if let Some(exec) = executor {
         crate::finish_or_cancel_tasks(&exec, crate::STOP_GRACE);
     }
-    // A scheduled job gets the same time; what is left ends with the process.
-    while host_loop.as_ref().is_some_and(|h| !h.is_finished()) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(50));
-    }
+    // A scheduled job gets the same time.
+    let wait_for_jobs = |until: Instant| {
+        while host_loop.as_ref().is_some_and(|h| !h.is_finished()) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait_for_jobs(deadline);
+    work.cancel();
+    wait_for_jobs(Instant::now() + crate::STOP_KILL_WAIT);
     serve_res
 }
 
@@ -3384,7 +3408,9 @@ fn handle_ui_auth<R: BufRead>(
 }
 
 fn make_orch(home: &BotHome, ui_state: &UiServerState) -> BotOrchestrator {
-    BotOrchestrator::new(home.clone()).with_binary_overrides(ui_state.agent_bins.clone())
+    BotOrchestrator::new(home.clone())
+        .with_binary_overrides(ui_state.agent_bins.clone())
+        .with_stop(ui_state.work.clone())
 }
 
 fn scrub_tmp_and_var_paths(raw: &str) -> String {
@@ -9055,8 +9081,7 @@ fn handle_ui_sessions_dispatch(
                     Some(server_token),
                 );
             }
-            let home_bg = home.clone();
-            let bins_bg = ui_state.agent_bins.clone();
+            let bg_orch = make_orch(home, ui_state);
             let room_bg = room_id.clone();
             let orch_ver = Arc::clone(&ui_state.orch_state_version);
             let ask_opts = AskOptions {
@@ -9071,7 +9096,6 @@ fn handle_ui_sessions_dispatch(
                 .try_submit(
                     Some(crate::room_pool_key(&room_id)),
                     Box::new(move || {
-                        let bg_orch = BotOrchestrator::new(home_bg).with_binary_overrides(bins_bg);
                         if let Err(e) = bg_orch.room_post(&room_bg, &sender, &prompt, &ask_opts) {
                             bg_orch.record_room_post_failure(&room_bg, &e);
                         }
@@ -10204,6 +10228,7 @@ fn start_channel_listener(
         last_error: None,
     };
     let stop = Arc::new(AtomicBool::new(false));
+    let turn = CancelToken::new();
     let status = Arc::new(Mutex::new(snap.clone()));
     let state = Arc::new((Mutex::new(ListenerLifecycle::Running), Condvar::new()));
     let old_handle = {
@@ -10248,8 +10273,7 @@ fn start_channel_listener(
             .listener_generation
             .fetch_add(1, Ordering::SeqCst)
             .saturating_add(1);
-        let home_bg = home.clone();
-        let bins_bg = ui_state.agent_bins.clone();
+        let bg_orch = make_orch(home, ui_state);
         let ch_name_bg = ch.name.clone();
         let stop_bg = Arc::clone(&stop);
         let status_bg = Arc::clone(&status);
@@ -10265,6 +10289,7 @@ fn start_channel_listener(
                 confirm_owner: false,
                 http_origin: true,
                 origin: RequestOrigin::Channel,
+                cancel: turn.clone(),
                 ..Default::default()
             },
         };
@@ -10296,7 +10321,6 @@ fn start_channel_listener(
                     status: Arc::clone(&status_bg),
                     orch_ver: Arc::clone(&orch_ver_bg),
                 };
-                let bg_orch = BotOrchestrator::new(home_bg).with_binary_overrides(bins_bg);
                 let res = bg_orch.channel_listen_with_stop(
                     &ch_name_bg,
                     opts,
@@ -10331,6 +10355,7 @@ fn start_channel_listener(
                 generation,
                 state,
                 stop,
+                turn,
                 status,
                 handle: Some(handle),
             },
@@ -10718,8 +10743,7 @@ fn handle_ui_rooms_post(
             Some(server_token),
         );
     }
-    let home_bg = home.clone();
-    let bins_bg = ui_state.agent_bins.clone();
+    let bg_orch = make_orch(home, ui_state);
     let room_bg = room_id.to_string();
     let orch_ver = Arc::clone(&ui_state.orch_state_version);
     let ask_opts = AskOptions {
@@ -10734,7 +10758,6 @@ fn handle_ui_rooms_post(
         .try_submit(
             Some(crate::room_pool_key(room_id)),
             Box::new(move || {
-                let bg_orch = BotOrchestrator::new(home_bg).with_binary_overrides(bins_bg);
                 if let Err(e) = bg_orch.room_post(&room_bg, &sender, &text, &ask_opts) {
                     bg_orch.record_room_post_failure(&room_bg, &e);
                 }
@@ -17474,6 +17497,7 @@ exit 0
             Some(token.clone()),
         ));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let turn = CancelToken::new();
         let release_worker = Arc::new(AtomicBool::new(false));
         let release_bg = Arc::clone(&release_worker);
         let state_pair = Arc::new((Mutex::new(ListenerLifecycle::Running), Condvar::new()));
@@ -17501,6 +17525,7 @@ exit 0
                 generation: 1,
                 state: state_pair,
                 stop: stop_flag,
+                turn: turn.clone(),
                 status,
                 handle: Some(handle),
             },
@@ -17512,6 +17537,10 @@ exit 0
         thread::sleep(Duration::from_millis(50));
         // Second concurrent stop returns immediately without removing the Stopping entry.
         let t_start = Instant::now();
+        assert!(
+            turn.is_cancelled(),
+            "Stop reaches the agent that is answering"
+        );
         let snap2 = ui_state.stop_channel_listener("ops-stop").unwrap();
         assert!(t_start.elapsed() < Duration::from_millis(500));
         assert!(snap2.running);

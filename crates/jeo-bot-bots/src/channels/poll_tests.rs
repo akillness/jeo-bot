@@ -187,3 +187,74 @@ fn slack_poll_answers_replies_in_a_thread_it_already_answered() {
     assert_eq!(answers, [true, true, true, false]);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[cfg(unix)]
+#[test]
+fn stopping_a_listener_ends_the_agent_and_keeps_the_message_for_the_next_start() {
+    use crate::tasks::run_tests::{is_alive, Fixture, HANG};
+    use crate::CancelToken;
+    use jeo_bot_types::{AgentRole, CliAgentKind};
+
+    for in_room in [false, true] {
+        let f = Fixture::new(
+            CliAgentKind::Jeo,
+            AgentRole::Chat,
+            AccessMode::Readonly,
+            &format!("[ \"$(wc -l < \"$DIR/calls\")\" -gt 1 ] && {{ printf 'from jeo'; exit 0; }}\n{HANG}"),
+        );
+        let room = in_room.then(|| f.orch.room_create("r", &["ops".into()], 4, 8).unwrap().id);
+        let name = if in_room { "stop-room" } else { "stop-bot" };
+        f.orch
+            .channel_add(channel(name, ChannelKind::Discord, "ops", room))
+            .unwrap();
+        let db = f.orch.home.open_db().unwrap();
+        db.set_channel_cursor(name, "10").unwrap();
+        let message = json!({"id": "20", "author": {"id": "42"}, "content": "hello"});
+        let (url, seen, server) = spawn_mock_server(vec![
+            ok(json!([message])),
+            ok(json!([message])),
+            ok(json!({"id": "30"})),
+        ]);
+        let transport = ChannelTransport::for_test(url.clone(), url);
+        let listen = |stop: &Arc<AtomicBool>, turn: CancelToken| {
+            let opts = ChannelListenOptions {
+                once: false,
+                interval_secs: 5,
+                max_polls: Some(1),
+                dry_run: false,
+                ask_opts: AskOptions {
+                    cancel: turn,
+                    ..Default::default()
+                },
+            };
+            f.orch.channel_listen_with_transport_and_stop(
+                name,
+                &opts,
+                &transport,
+                Arc::clone(stop),
+                |_, _| {},
+            )
+        };
+        let (stop, turn) = (Arc::new(AtomicBool::new(false)), CancelToken::new());
+        let report = std::thread::scope(|s| {
+            let listener = s.spawn(|| listen(&stop, turn.clone()));
+            f.wait("the agent to start", |f| f.dir.join("pid").exists());
+            stop.store(true, Ordering::Relaxed);
+            turn.cancel();
+            listener.join().unwrap().unwrap()
+        });
+        assert!(!is_alive(&f.read("pid")), "the agent outlived the listener");
+        assert_eq!(report.messages_processed, 0);
+        assert_eq!(db.get_channel_cursor(name).unwrap().as_deref(), Some("10"));
+
+        let report = listen(&Arc::new(AtomicBool::new(false)), CancelToken::new()).unwrap();
+        assert_eq!(
+            (report.messages_processed, report.replies_sent),
+            (1, 1),
+            "{report:?}"
+        );
+        server.join().unwrap();
+        let sent = seen.lock().unwrap().last().unwrap().body.clone();
+        assert!(sent.contains("from jeo"), "{sent}");
+    }
+}

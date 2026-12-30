@@ -10,7 +10,7 @@
 use crate::RuntimeIngressConfig;
 use jeo_bot_ai::{
     default_route_for_provider, resolve_router_timeout_secs, AiError, ChatMessage, ChatRequest,
-    ChatResponse, SmartRouterProvider,
+    ChatResponse, RunControl, SmartRouterProvider,
 };
 use jeo_bot_bots::{
     assemble_secretary_prompt_with_kg_and_blocked_skills, estimate_tokens, BotOrchestrator,
@@ -523,6 +523,7 @@ fn execute_proxy_target(
                 require_agent_login_even_in_dry_run: false,
                 progress_tx: None,
                 origin: RequestOrigin::ApiToken,
+                control: RunControl::new(runtime.work_token(), None),
                 ..ChatRequest::default()
             };
             let res = router.complete(&req);
@@ -672,7 +673,7 @@ fn execute_proxy_target(
                 progress_tx: None,
                 origin: RequestOrigin::ApiToken,
                 access_mode: Some(bot.access_mode),
-                ..ChatRequest::default()
+                control: RunControl::new(runtime.work_token(), None),
             };
             if use_router {
                 let res = router.complete(&req);
@@ -765,6 +766,7 @@ fn execute_proxy_target(
                 require_agent_login_even_in_dry_run: false,
                 progress_tx: None,
                 origin: RequestOrigin::ApiToken,
+                control: RunControl::new(runtime.work_token(), None),
                 ..ChatRequest::default()
             };
             router

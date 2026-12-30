@@ -1,9 +1,13 @@
-use crate::tasks::run_tests::{Fixture, CODEX_ANSWER};
-use crate::{AskOptions, BotOrchestrator, CreateBotParams, TaskExecutor};
+use crate::tasks::run_tests::{is_alive, Fixture, CODEX_ANSWER, HANG};
+use crate::{AskOptions, BotOrchestrator, BotsError, CancelToken, CreateBotParams, TaskExecutor};
+use jeo_bot_ai::AiError;
 use jeo_bot_store::room_run_lease_key;
-use jeo_bot_types::{AccessMode, AgentRole, CliAgentKind, HandoffStatus, RoomHandoff};
+use jeo_bot_types::{
+    AccessMode, AgentRole, CliAgentKind, DeliveryMode, HandoffStatus, RoomHandoff, ScheduleKind,
+};
 use std::fs;
 use std::thread;
+use std::time::{Duration, Instant};
 
 /// A room with two bots, `ops` and `beta`, on the same fake agent.
 fn room_of_two(body: &str) -> (Fixture, String) {
@@ -194,4 +198,93 @@ fn a_failed_background_post_is_visible_in_the_audit_log() {
     let events = f.orch.home.open_db().unwrap().list_audit_events(5).unwrap();
     let event = events.iter().find(|e| e.action == "post_failed").unwrap();
     assert!(event.detail.to_string().contains("room-gone"));
+}
+
+#[test]
+fn stop_ends_the_agent_that_is_answering_in_a_room() {
+    let (f, room) = room_of_two(HANG);
+    let out = thread::scope(|s| {
+        let post = s.spawn(|| {
+            f.orch
+                .room_post(&room, "human", "@ops @beta hi", &AskOptions::default())
+        });
+        f.wait("the agent to start", |f| f.dir.join("pid").exists());
+        // Only the database knows, as when `jbs room stop` runs in another process.
+        let db = f.orch.home.open_db().unwrap();
+        assert_eq!(db.stop_room(&room).unwrap().cancelled_handoffs, 2);
+        let asked = Instant::now();
+        let out = post.join().unwrap().unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(5));
+        out
+    });
+    assert!(!is_alive(&f.read("pid")), "the agent outlived the Stop");
+    assert_eq!(f.calls(), 1, "the second bot was not asked");
+    assert!(out.bot_messages.is_empty() && out.failures.is_empty());
+    for list in [&out.handoffs, &handoffs(&f.orch, &room)] {
+        assert_eq!(status(list, "ops"), HandoffStatus::CancelledByStop);
+        assert_eq!(status(list, "beta"), HandoffStatus::CancelledByStop);
+    }
+}
+
+#[test]
+fn a_host_that_stops_ends_the_turns_of_its_rooms() {
+    let (f, room) = room_of_two(HANG);
+    let host = CancelToken::new();
+    let orch = f.orchestrator().with_stop(host.clone());
+    let err = thread::scope(|s| {
+        let post = s.spawn(|| orch.room_post(&room, "u", "@ops @beta hi", &AskOptions::default()));
+        f.wait("the agent to start", |f| f.dir.join("pid").exists());
+        host.cancel();
+        post.join().unwrap().unwrap_err()
+    });
+    assert!(
+        matches!(err, BotsError::Ai(AiError::Cancelled { .. })),
+        "{err}"
+    );
+    assert!(!is_alive(&f.read("pid")), "the agent outlived the host");
+    assert_eq!(f.calls(), 1);
+    let after = handoffs(&f.orch, &room);
+    assert!(after.iter().all(|h| h.status == HandoffStatus::DeadMail));
+}
+
+#[test]
+fn a_schedule_that_the_host_stopped_stays_due() {
+    let f = Fixture::new(
+        CliAgentKind::Codex,
+        AgentRole::Chat,
+        AccessMode::Readonly,
+        &format!(
+            "[ \"$(wc -l < \"$DIR/calls\")\" -gt 1 ] && {{ {CODEX_ANSWER}; exit 0; }}\n{HANG}"
+        ),
+    );
+    let rule = f
+        .orch
+        .schedule_add(
+            "ops",
+            "once",
+            ScheduleKind::Once,
+            None,
+            None,
+            Some("2026-01-01T00:00:00Z"),
+            "report",
+            DeliveryMode::Silent,
+            None,
+        )
+        .unwrap();
+    let host = CancelToken::new();
+    let orch = f.orchestrator().with_stop(host.clone());
+    let stopped = thread::scope(|s| {
+        let tick = s.spawn(|| orch.schedule_tick(&AskOptions::default(), None));
+        f.wait("the agent to start", |f| f.dir.join("pid").exists());
+        host.cancel();
+        tick.join().unwrap().unwrap()
+    });
+    assert_eq!(stopped.ran, 0);
+    assert!(!is_alive(&f.read("pid")));
+    let rules = f.orch.schedule_list(None).unwrap();
+    assert!(rules[0].enabled && rules[0].consecutive_failures == 0);
+
+    let next = f.orch.schedule_tick(&AskOptions::default(), None).unwrap();
+    assert_eq!((next.ran, next.runs[0].status.as_str()), (1, "ok"));
+    assert_eq!(next.runs[0].rule_id, rule.id);
 }

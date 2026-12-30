@@ -1,11 +1,17 @@
 //! One `room_post` call: who owns it, and how its bots failed.
 
 use crate::channels::is_permanent_error;
-use crate::{BotOrchestrator, BotsError};
+use crate::{BotOrchestrator, BotsError, CancelToken};
 use jeo_bot_policy::redact_secrets;
-use jeo_bot_store::{room_run_lease_key, StateDb, ROOM_RUN_LEASE_TTL_MS};
-use jeo_bot_types::RoomHandoff;
+use jeo_bot_store::{room_run_lease_key, BotHome, StateDb, ROOM_RUN_LEASE_TTL_MS};
+use jeo_bot_types::{HandoffStatus, RoomHandoff};
 use serde_json::json;
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::thread;
+use std::time::Duration;
+
+/// How soon a room Stop reaches the agent that is answering.
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Why a bot in a room did not answer.
 #[derive(Debug, Clone)]
@@ -24,13 +30,6 @@ impl RoomHandoffFailure {
             permanent: true,
         }
     }
-
-    pub(crate) fn temporary(handoff: &RoomHandoff, message: &str) -> Self {
-        Self {
-            permanent: false,
-            ..Self::permanent(handoff, message)
-        }
-    }
 }
 
 /// Error text for the handoff row, plus what a caller needs to decide about a retry.
@@ -46,6 +45,37 @@ impl HandoffError {
             permanent: true,
         }
     }
+
+    pub fn temporary(message: String) -> Self {
+        Self {
+            message,
+            permanent: false,
+        }
+    }
+}
+
+/// Close a handoff that ended without a reply. One that Stop has already closed keeps that
+/// state, and counts as no failure.
+pub(crate) fn close_failed_handoff(
+    db: &StateDb,
+    mut handoff: RoomHandoff,
+    err: HandoffError,
+    failures: &mut Vec<RoomHandoffFailure>,
+) -> Result<RoomHandoff, BotsError> {
+    if db.room_handoff_status(&handoff.id)? == Some(HandoffStatus::CancelledByStop) {
+        handoff.status = HandoffStatus::CancelledByStop;
+        handoff.error = Some("stop_room requested".to_string());
+        return Ok(handoff);
+    }
+    db.fail_handoff(&handoff.id, &err.message)?;
+    failures.push(RoomHandoffFailure {
+        to_bot: handoff.to_bot.clone(),
+        message: err.message.clone(),
+        permanent: err.permanent,
+    });
+    handoff.status = HandoffStatus::DeadMail;
+    handoff.error = Some(err.message);
+    Ok(handoff)
 }
 
 impl From<BotsError> for HandoffError {
@@ -105,6 +135,51 @@ impl Drop for RoomRunGuard<'_> {
                 "room_post_aborted",
             );
             self.db.end_run_lease(&self.lease_key);
+        }
+    }
+}
+
+/// Stops the agent of one handoff as soon as the handoff is no longer `running`: the owner
+/// pressed Stop, in this process or in another one, or removed the room or the bot. The
+/// reply would be refused anyway. Watches until it is dropped.
+pub(crate) struct HandoffWatch {
+    done: Option<Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl HandoffWatch {
+    pub fn start(home: &BotHome, handoff_id: &str, turn: CancelToken) -> Self {
+        let (done, finished) = channel();
+        let (home, id) = (home.clone(), handoff_id.to_string());
+        let thread = thread::Builder::new()
+            .name("jbs-room-turn".to_string())
+            .spawn(move || {
+                let mut db = None;
+                while finished.recv_timeout(STOP_POLL_INTERVAL) == Err(RecvTimeoutError::Timeout) {
+                    if db.is_none() {
+                        db = home.open_db().ok();
+                    }
+                    // A database problem is no reason to throw an answer away.
+                    let status = db.as_ref().map(|db| db.room_handoff_status(&id));
+                    if status.is_some_and(|s| s.is_ok_and(|s| s != Some(HandoffStatus::Running))) {
+                        turn.cancel();
+                        return;
+                    }
+                }
+            })
+            .ok();
+        Self {
+            done: Some(done),
+            thread,
+        }
+    }
+}
+
+impl Drop for HandoffWatch {
+    fn drop(&mut self) {
+        self.done.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }

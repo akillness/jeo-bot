@@ -3209,6 +3209,8 @@ pub(crate) fn run_cli_controlled(
         }
     })?;
     let child_pgid = spawned.id();
+    // Dropped after `guard`, so the count falls when the process is gone.
+    let _counted = limits.control.cancel.agent_started();
     let mut guard = ChildGuard::new(spawned);
 
     if let Some(bytes) = stdin_bytes {
