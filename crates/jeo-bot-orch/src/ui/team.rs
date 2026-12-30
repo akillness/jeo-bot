@@ -5,7 +5,7 @@ use super::{
     bot_folders, build_bot_summary, contains_active_token, is_safe_path_id, make_orch,
     map_bots_error, parse_json_object, parse_optional_opt_string_field,
     parse_optional_string_list_field, redact_workspace_display, sanitize_and_redact_text,
-    scrub_ui_text_with_workspaces, write_ui_json_scrub, UiServerState,
+    scrub_ui_text_with_workspaces, write_ui_json_scrub, UiServerState, UiStream,
 };
 use jeo_bot_bots::{
     BotOrchestrator, BotsError, ChatOutcome, EditBotParams, StartRunParams, TeamWorkerOverview,
@@ -17,7 +17,6 @@ use jeo_bot_types::{
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use std::net::TcpStream;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::Ordering;
@@ -67,7 +66,7 @@ pub(crate) fn is_team_path(path: &str) -> bool {
 /// Answer a request below `/api/ui/team`. Method, sign-in and CSRF were checked before.
 pub(crate) fn handle(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     path: &str,
     body: &[u8],
@@ -435,7 +434,7 @@ pub(crate) fn chat_outcome_json(
 /// `GET /api/ui/bots/<slug>`: what the bot editor shows besides the usual summary.
 pub(crate) fn handle_bot_detail(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     slug: &str,
     is_owner: bool,

@@ -15,6 +15,7 @@
 //! - All JSON and SSE payloads pass through `redact_secrets` and ANSI/OSC 52 stripping.
 //! - Short WAL reads only: `StateDb` is dropped before writing to sockets or sleeping.
 
+use self::reader::UiStream;
 use crate::{
     list_backends_for_tmux, orch_status_with_counts, parse_content_length, probe_tmux,
     read_exact_body_with_deadline, try_acquire_slot, unix_now_secs, ActiveConnGuard,
@@ -62,6 +63,7 @@ mod bot_folders;
 mod chat_links;
 mod host_loops;
 pub(crate) mod hosting;
+mod reader;
 pub(crate) mod static_assets;
 pub(crate) mod team;
 
@@ -2332,7 +2334,7 @@ fn write_ui_bytes(
 }
 
 fn write_ui_json(
-    stream: &TcpStream,
+    stream: &UiStream,
     status: u16,
     reason: &str,
     payload: &Value,
@@ -2342,14 +2344,14 @@ fn write_ui_json(
 }
 
 fn write_ui_json_scrub(
-    stream: &TcpStream,
+    stream: &UiStream,
     status: u16,
     reason: &str,
     payload: &Value,
     extra_headers: &[(&str, &str)],
     active_token: Option<&str>,
 ) -> Result<(), std::io::Error> {
-    let sanitized = sanitize_and_redact_json(payload, active_token);
+    let sanitized = stream.readable(sanitize_and_redact_json(payload, active_token));
     let body = serde_json::to_vec(&sanitized).unwrap_or_else(|_| b"{}".to_vec());
     write_ui_bytes(
         stream,
@@ -2362,14 +2364,14 @@ fn write_ui_json_scrub(
 }
 
 fn write_ui_json_evolve_scrub(
-    stream: &TcpStream,
+    stream: &UiStream,
     status: u16,
     reason: &str,
     payload: &Value,
     extra_headers: &[(&str, &str)],
     active_token: Option<&str>,
 ) -> Result<(), std::io::Error> {
-    let sanitized = sanitize_and_redact_evolve_json(payload, active_token);
+    let sanitized = stream.readable(sanitize_and_redact_evolve_json(payload, active_token));
     let body = serde_json::to_vec(&sanitized).unwrap_or_else(|_| b"{}".to_vec());
     write_ui_bytes(
         stream,
@@ -2594,7 +2596,7 @@ fn write_ui_reject_and_drain(
 }
 
 fn respond_ui_unauth_rate_limited(
-    stream: &TcpStream,
+    stream: &UiStream,
     limiters: &RateLimiters,
     peer_ip: &str,
     error_code: &str,
@@ -2654,7 +2656,7 @@ fn parse_strict_task_id(raw: &str) -> Option<u64> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_ui_connection<R: BufRead>(
     home: &BotHome,
-    stream: &TcpStream,
+    tcp: &TcpStream,
     reader: &mut R,
     deadline: Instant,
     method: &str,
@@ -2673,6 +2675,7 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
     let is_api = path == "/api/ui" || path.starts_with("/api/ui/");
     let public = ui_state.hosting.public.is_public_request(headers);
     let public_address = ui_state.hosting.public.current();
+    let stream = &UiStream::new(tcp, home, public);
     if public && public_address.is_none() {
         return hosting::refuse_without_address(stream);
     }
@@ -2849,6 +2852,9 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
     if let UiAuthKind::Device(device) = &auth_kind {
         caller.device_id = Some(device.id.clone());
     }
+    // Rooms are read by many, so their texts are scrubbed for the owner too, like task answers.
+    let is_room = path.starts_with("/api/ui/rooms");
+    let stream = &UiStream::new(tcp, home, is_room || !caller.is_owner());
 
     if !limiters.allow_verified(&caller.rate_key(peer_ip)) {
         return write_ui_json_scrub(
@@ -3368,7 +3374,7 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
 #[allow(clippy::too_many_arguments)]
 fn handle_ui_auth<R: BufRead>(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     reader: &mut R,
     deadline: Instant,
     headers: &BTreeMap<String, String>,
@@ -3590,7 +3596,7 @@ fn scrub_tmp_and_var_paths(raw: &str) -> String {
     out
 }
 
-fn scrub_ui_text_with_workspaces(raw: &str, workspaces: &[String]) -> String {
+fn replace_folders(raw: &str, workspaces: &[String]) -> String {
     let mut out = raw.to_string();
     let mut sorted: Vec<String> = workspaces
         .iter()
@@ -3611,7 +3617,11 @@ fn scrub_ui_text_with_workspaces(raw: &str, workspaces: &[String]) -> String {
             out = out.replace(&alias, &redacted);
         }
     }
-    let email_and_home = sanitize_agent_text(&out);
+    out
+}
+
+fn scrub_ui_text_with_workspaces(raw: &str, workspaces: &[String]) -> String {
+    let email_and_home = sanitize_agent_text(&replace_folders(raw, workspaces));
     scrub_tmp_and_var_paths(&email_and_home)
 }
 
@@ -3902,7 +3912,7 @@ fn build_sanitized_agents_payload(home: &BotHome, snap: &LoginRouterSnapshot) ->
 
 fn handle_ui_agents_list(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     query: &BTreeMap<String, String>,
     server_token: &str,
@@ -3970,7 +3980,7 @@ fn parse_optional_bool_field(obj: &Value, field: &str, default_val: bool) -> Res
 
 fn handle_ui_providers_list(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     query: &BTreeMap<String, String>,
     server_token: &str,
@@ -4014,7 +4024,7 @@ fn handle_ui_providers_list(
 
 fn handle_ui_providers_configure(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     body: &[u8],
     server_token: &str,
@@ -4220,7 +4230,7 @@ fn handle_ui_providers_configure(
 
 fn handle_ui_providers_test(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     body: &[u8],
     server_token: &str,
@@ -4327,7 +4337,7 @@ fn handle_ui_providers_test(
 
 fn handle_ui_providers_remove(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     body: &[u8],
     server_token: &str,
@@ -4410,7 +4420,7 @@ fn handle_ui_providers_remove(
 
 fn handle_ui_providers_select(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     body: &[u8],
     server_token: &str,
@@ -4559,7 +4569,7 @@ fn handle_ui_providers_select(
 
 fn handle_ui_accounts_list(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     query: &BTreeMap<String, String>,
     server_token: &str,
@@ -4613,7 +4623,7 @@ fn handle_ui_accounts_list(
 
 fn handle_ui_accounts_select(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     body: &[u8],
     server_token: &str,
@@ -4755,7 +4765,7 @@ fn handle_ui_accounts_select(
 
 fn handle_ui_agents_refresh(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     server_token: &str,
 ) -> Result<(), std::io::Error> {
@@ -4768,7 +4778,7 @@ fn handle_ui_agents_refresh(
 
 fn handle_ui_agents_select(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     body: &[u8],
     server_token: &str,
@@ -4955,7 +4965,7 @@ fn handle_ui_agents_select(
 
 fn handle_ui_agents_sync_router(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     server_token: &str,
 ) -> Result<(), std::io::Error> {
@@ -5010,7 +5020,7 @@ fn reset_after(ui_state: &UiServerState, bot: &str) -> u64 {
 
 fn handle_ui_code(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     body: &[u8],
     server_token: &str,
@@ -5713,7 +5723,7 @@ fn read_ui_state_payload(
 
 fn handle_ui_list_tasks(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     query: &BTreeMap<String, String>,
     server_token: &str,
 ) -> Result<(), std::io::Error> {
@@ -5789,7 +5799,7 @@ fn handle_ui_list_tasks(
 
 fn handle_ui_show_task(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     task_id: u64,
     server_token: &str,
 ) -> Result<(), std::io::Error> {
@@ -5995,7 +6005,7 @@ fn resolve_evolve_mutation_bot(
 
 fn handle_ui_evolve_overview(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     query: &BTreeMap<String, String>,
     server_token: &str,
 ) -> Result<(), std::io::Error> {
@@ -6033,7 +6043,7 @@ fn handle_ui_evolve_overview(
 
 fn handle_ui_evolve_slice(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     query: &BTreeMap<String, String>,
     server_token: &str,
     slice: &str,
@@ -6087,7 +6097,7 @@ fn handle_ui_evolve_slice(
 
 fn handle_ui_evolve_cua(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     query: &BTreeMap<String, String>,
     server_token: &str,
 ) -> Result<(), std::io::Error> {
@@ -6146,7 +6156,7 @@ fn handle_ui_evolve_cua(
 
 fn handle_ui_evolve_ontology_rollback(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     body: &[u8],
     server_token: &str,
@@ -6225,7 +6235,7 @@ fn handle_ui_evolve_ontology_rollback(
 
 fn handle_ui_evolve_skill_decision(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     body: &[u8],
     server_token: &str,
@@ -6357,7 +6367,7 @@ fn handle_ui_evolve_skill_decision(
 
 fn handle_ui_evolve_skill_restore(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     body: &[u8],
     server_token: &str,
@@ -6462,7 +6472,7 @@ fn handle_ui_evolve_skill_restore(
 
 fn handle_ui_submit_task(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     body: &[u8],
     server_token: &str,
@@ -6884,7 +6894,7 @@ fn handle_ui_submit_task(
 
 fn handle_ui_confirm_task(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     task_id: u64,
     body: &[u8],
@@ -6953,7 +6963,7 @@ fn handle_ui_confirm_task(
 
 fn handle_ui_cancel_task(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     task_id: u64,
     body: &[u8],
@@ -7014,7 +7024,7 @@ fn handle_ui_cancel_task(
 
 fn handle_ui_bot_config(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     slug: &str,
     body: &[u8],
@@ -7468,7 +7478,7 @@ fn handle_ui_bot_config(
 
 fn handle_ui_bot_reset_chat(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     slug: &str,
     server_token: &str,
@@ -7919,7 +7929,7 @@ fn build_orch_payload(home: &BotHome, ui_state: &UiServerState) -> Value {
 
 fn handle_ui_orch(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     server_token: &str,
 ) -> Result<(), std::io::Error> {
@@ -7965,7 +7975,7 @@ fn default_bot_workspace(
 
 fn handle_ui_bot_create(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     body: &[u8],
     server_token: &str,
@@ -8254,7 +8264,7 @@ fn handle_ui_bot_create(
 
 fn handle_ui_bot_pause(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     slug: &str,
     body: &[u8],
@@ -8361,7 +8371,7 @@ fn handle_ui_bot_pause(
 
 fn handle_ui_bot_remove(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     slug: &str,
     server_token: &str,
@@ -8458,7 +8468,7 @@ fn handle_ui_bot_remove(
 
 fn handle_ui_sessions_list(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     query: &BTreeMap<String, String>,
     server_token: &str,
@@ -8534,7 +8544,7 @@ fn load_enriched_session_json(
 
 fn handle_ui_sessions_create(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     body: &[u8],
     server_token: &str,
@@ -8811,7 +8821,7 @@ fn handle_ui_sessions_create(
 
 fn handle_ui_sessions_update(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     id: &str,
     body: &[u8],
@@ -9042,7 +9052,7 @@ fn handle_ui_sessions_update(
 
 fn handle_ui_sessions_delete(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     id: &str,
     server_token: &str,
@@ -9095,7 +9105,7 @@ fn handle_ui_sessions_delete(
 #[allow(clippy::too_many_arguments)]
 /// The same answer from every route that would start work in a session.
 fn write_session_not_active(
-    stream: &TcpStream,
+    stream: &UiStream,
     status: SessionStatus,
     server_token: &str,
 ) -> Result<(), std::io::Error> {
@@ -9113,7 +9123,7 @@ fn write_session_not_active(
 
 fn handle_ui_sessions_dispatch(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     pool: &Arc<ChannelWorkerPool>,
     id: &str,
@@ -9644,7 +9654,7 @@ fn handle_ui_sessions_dispatch(
 
 fn handle_ui_channels_list(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     server_token: &str,
 ) -> Result<(), std::io::Error> {
@@ -9661,7 +9671,7 @@ fn handle_ui_channels_list(
 
 fn handle_ui_channels_create(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     body: &[u8],
     server_token: &str,
@@ -9933,7 +9943,7 @@ fn handle_ui_channels_create(
 
 fn handle_ui_channels_update(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     name: &str,
     body: &[u8],
@@ -10170,7 +10180,7 @@ fn handle_ui_channels_update(
 
 fn handle_ui_channels_remove(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     name: &str,
     server_token: &str,
@@ -10225,7 +10235,7 @@ fn handle_ui_channels_remove(
 
 fn handle_ui_channels_test(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     name: &str,
     body: &[u8],
@@ -10298,7 +10308,7 @@ fn handle_ui_channels_test(
 
 fn handle_ui_channels_send(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     name: &str,
     body: &[u8],
@@ -10393,7 +10403,7 @@ fn handle_ui_channels_send(
 
 fn handle_ui_channels_listen_start(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     name: &str,
     body: &[u8],
@@ -10681,7 +10691,7 @@ fn start_channel_listener(
 
 fn handle_ui_channels_listen_stop(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     name: &str,
     server_token: &str,
@@ -10737,7 +10747,7 @@ fn handle_ui_channels_listen_stop(
 
 fn handle_ui_channels_reset_cursor(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     name: &str,
     server_token: &str,
@@ -10781,7 +10791,7 @@ fn handle_ui_channels_reset_cursor(
 
 fn handle_ui_rooms_list(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     server_token: &str,
 ) -> Result<(), std::io::Error> {
     let rooms = build_rooms_list_json(home);
@@ -10797,7 +10807,7 @@ fn handle_ui_rooms_list(
 
 fn handle_ui_rooms_create(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     body: &[u8],
     server_token: &str,
@@ -10912,7 +10922,7 @@ fn handle_ui_rooms_create(
 
 fn handle_ui_rooms_get(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     room_id: &str,
     server_token: &str,
 ) -> Result<(), std::io::Error> {
@@ -10973,7 +10983,7 @@ fn called_in_room(home: &BotHome, room_id: &str, sender: &str, text: &str) -> Ve
 
 fn handle_ui_rooms_post(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     pool: &Arc<ChannelWorkerPool>,
     room_id: &str,
@@ -11125,7 +11135,7 @@ fn handle_ui_rooms_post(
 
 fn handle_ui_rooms_stop(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     room_id: &str,
     server_token: &str,
@@ -11185,7 +11195,7 @@ fn handle_ui_rooms_stop(
 
 fn handle_ui_rooms_remove(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     room_id: &str,
     server_token: &str,
@@ -11237,7 +11247,7 @@ fn handle_ui_rooms_remove(
 
 fn handle_ui_evolve_jev_mode(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     body: &[u8],
     caller: &hosting::Caller,
@@ -11348,23 +11358,25 @@ fn encode_ui_sse_data(payload: &Value, active_token: Option<&str>) -> Arc<String
 }
 
 fn write_ui_sse_raw_data(
-    mut stream: &TcpStream,
+    stream: &UiStream,
     event_name: &str,
     event_id: Option<u64>,
     data: &str,
 ) -> Result<(), std::io::Error> {
+    let data = stream.readable_json(data);
     let mut frame = Vec::with_capacity(64 + event_name.len() + data.len());
     let _ = writeln!(frame, "event: {event_name}");
     if let Some(id) = event_id {
         let _ = writeln!(frame, "id: {id}");
     }
     let _ = write!(frame, "data: {data}\n\n");
-    stream.write_all(&frame)?;
-    stream.flush()
+    let mut tcp: &TcpStream = stream;
+    tcp.write_all(&frame)?;
+    tcp.flush()
 }
 
 fn write_ui_sse_frame(
-    stream: &TcpStream,
+    stream: &UiStream,
     event_name: &str,
     event_id: Option<u64>,
     payload: &Value,
@@ -11375,21 +11387,14 @@ fn write_ui_sse_frame(
 }
 
 fn write_ui_sse_frame_evolve(
-    mut stream: &TcpStream,
+    stream: &UiStream,
     event_name: &str,
     event_id: Option<u64>,
     payload: &Value,
     active_token: Option<&str>,
 ) -> Result<(), std::io::Error> {
     let sanitized = sanitize_and_redact_evolve_json(payload, active_token);
-    let data = serde_json::to_string(&sanitized).unwrap_or_else(|_| "{}".to_string());
-    let mut frame = format!("event: {event_name}\n");
-    if let Some(id) = event_id {
-        frame.push_str(&format!("id: {id}\n"));
-    }
-    frame.push_str(&format!("data: {data}\n\n"));
-    stream.write_all(frame.as_bytes())?;
-    stream.flush()
+    write_ui_sse_raw_data(stream, event_name, event_id, &sanitized.to_string())
 }
 
 fn compute_bots_fingerprint(
@@ -11409,7 +11414,7 @@ fn compute_bots_fingerprint(
 #[allow(clippy::too_many_arguments)]
 fn handle_ui_sse(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     runtime: &RuntimeIngressConfig,
     active_sse: &Arc<Mutex<usize>>,
     conn_guard: &mut ActiveConnGuard,
@@ -11443,7 +11448,7 @@ fn handle_ui_sse(
          Connection: close\r\n{}\r\n",
         security_headers_block()
     );
-    let mut s = stream;
+    let mut s: &TcpStream = stream;
     s.write_all(header.as_bytes())?;
     s.flush()?;
 
@@ -11820,14 +11825,21 @@ mod tests {
         let tok_c = token.clone();
         let exec_c = Arc::clone(&exec);
         let shut_c = Arc::clone(&shutdown);
+        // Whoever runs the tests may have agents, and pages ask those for their login.
+        let missing = base.join("no-agent").display().to_string();
+        let no_agents = CliAgentKind::ALL.into_iter().fold(
+            AgentBinaryOverrides::default().with_orca_bin(missing.clone()),
+            |bins, agent| bins.with_bin(agent, missing.clone()),
+        );
         let handle = thread::spawn(move || {
-            let ui_state = Arc::new(UiServerState::with_token_scrub(
+            let ui_state = Arc::new(UiServerState::with_token_scrub_and_bins(
                 addr,
                 Some("sec".into()),
                 true,
                 Some(exec_c),
                 Arc::clone(&shut_c),
                 Some(tok_c.clone()),
+                no_agents,
             ));
             let runtime = RuntimeIngressConfig {
                 sse_poll_interval: Duration::from_millis(40),

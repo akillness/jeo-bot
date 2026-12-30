@@ -163,7 +163,7 @@ impl PublicOrigin {
 
 /// Refuses a request from outside while the owner has not saved where people may come in. Without
 /// an address, no cookie and no token counts on the way through a proxy.
-pub(super) fn refuse_without_address(stream: &TcpStream) -> Result<(), std::io::Error> {
+pub(super) fn refuse_without_address(stream: &UiStream) -> Result<(), std::io::Error> {
     let error = json!({ "error": "public_address_not_saved", "message": NO_PUBLIC_ADDRESS });
     write_ui_json(stream, 403, "Forbidden", &error, &[])
 }
@@ -604,7 +604,7 @@ pub(crate) fn cookie_header(name: &str, value: &str, max_age: Option<u64>, secur
 // ---------------------------------------------------------------------------
 
 fn respond(
-    stream: &TcpStream,
+    stream: &UiStream,
     status: u16,
     reason: &str,
     payload: &Value,
@@ -614,7 +614,7 @@ fn respond(
 }
 
 fn respond_store_error(
-    stream: &TcpStream,
+    stream: &UiStream,
     err: &StoreError,
     server_token: &str,
 ) -> Result<(), std::io::Error> {
@@ -672,7 +672,7 @@ fn hosting_payload(
 
 pub(super) fn handle_get(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     caller: &Caller,
     peer_is_loopback: bool,
@@ -686,7 +686,7 @@ pub(super) fn handle_get(
 
 pub(super) fn handle_config(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     body: &[u8],
     caller: &Caller,
@@ -776,7 +776,7 @@ pub(super) fn handle_config(
 }
 
 pub(super) fn handle_pair_code(
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     server_token: &str,
 ) -> Result<(), std::io::Error> {
@@ -818,7 +818,7 @@ pub(super) fn handle_pair_code(
 
 pub(super) fn handle_revoke(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     ui_state: &UiServerState,
     device_id: &str,
     server_token: &str,
@@ -855,7 +855,7 @@ pub(super) fn handle_revoke(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_pair<R: BufRead>(
     home: &BotHome,
-    stream: &TcpStream,
+    stream: &UiStream,
     reader: &mut R,
     deadline: Instant,
     headers: &BTreeMap<String, String>,
