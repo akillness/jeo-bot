@@ -10124,10 +10124,13 @@
       main.appendChild(el("p", "team-why", tf("teamItemAfter", { list: names.join(", ") })));
     }
     if (TEAM_OPEN_ITEMS.indexOf(item.state) >= 0) appendItemBrief(main, item);
+    // With a result the correction sits below it, out of the way of the answer.
+    let correctIn = main;
     if (item.result && item.state !== "needs_owner") {
       const fold = makeFold("result:" + item.id, el("summary", "team-fold-head", t("teamItemResult")), "team-fold");
       fold.appendChild(el("div", "msg-body", item.result));
       main.appendChild(fold);
+      correctIn = fold;
     }
     if (item.error) main.appendChild(el("div", "msg-error", item.error));
 
@@ -10137,7 +10140,7 @@
       else main.appendChild(makeButton("item-task:" + item.id, "btn-confirm btn-sm team-inline-btn", t("teamSeeTask"), function () { openInspector(item.task_id); }));
     }
     if (item.state === "needs_owner") main.appendChild(buildOwnerQuestion(run, item));
-    if (slug && item.route && ["done", "failed", "skipped", "cancelled"].indexOf(item.state) >= 0) main.appendChild(buildCorrection(run, item));
+    if (slug && item.route && ["done", "failed", "skipped", "cancelled"].indexOf(item.state) >= 0) correctIn.appendChild(buildCorrection(run, item));
     row.appendChild(main);
     return row;
   }
