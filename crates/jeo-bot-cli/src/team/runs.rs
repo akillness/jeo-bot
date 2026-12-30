@@ -282,7 +282,7 @@ fn print_open(orch: &BotOrchestrator, run: &DelegationRun) -> CliResult {
             None => println!("\n{} needs your OK.", names.bot(&task.bot_slug)),
         }
         if let Some(question) = &task.confirm_question {
-            println!("  {}", question_text(question));
+            println!("{}", question_text("  ", question));
         }
         for (i, option) in task.confirm_options.iter().enumerate() {
             println!(
@@ -399,7 +399,10 @@ pub(super) fn show(orch: &BotOrchestrator, args: &[String]) -> CliResult {
     let full = has_flag(args, "--full");
     let part = |label: &str, value: &str| {
         if full && value.trim().contains('\n') {
-            println!("     {label}:\n{}", indented(value, 7));
+            println!(
+                "{}",
+                question_text(&format!("     {label}:\n"), value.trim())
+            );
         } else {
             let max = if full { usize::MAX } else { 200 };
             println!("     {label}: {}", short(value, max));
@@ -434,7 +437,7 @@ pub(super) fn show(orch: &BotOrchestrator, args: &[String]) -> CliResult {
             part("Result", result);
         }
         if let Some(error) = &item.error {
-            part("Problem", error);
+            part("Problem", words::problem(error));
         }
     }
     if let Some(answer) = &run.result {

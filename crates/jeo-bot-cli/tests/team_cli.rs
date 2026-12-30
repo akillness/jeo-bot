@@ -6,6 +6,7 @@ mod common;
 use common::Jbs;
 use jeo_bot_store::{
     BotHome, DelegatedTaskLink, NewDelegationInput, NewDelegationItem, NewTaskInput, StateDb,
+    BOT_REMOVED,
 };
 use jeo_bot_types::{
     AgentRole, AttemptOutcome, DelegationOrigin, DelegationRun, DelegationState, OwnerQuestion,
@@ -604,6 +605,29 @@ fn an_open_question_shows_the_commands_that_answer_it() {
     let runs = jbs.ok(&["team", "runs", "--limit", "5"]);
     assert!(runs.contains("cancelled (test)"), "{runs}");
     assert!(jbs.ok(&["team", "report"]).contains("Nothing recorded yet"));
+}
+
+/// The database keeps the code; a person reads a sentence.
+#[test]
+fn a_part_whose_bot_was_removed_says_so_in_words() {
+    let jbs = Jbs::with_team("bot-gone");
+    let db = jbs.db();
+    let run = seeded_run(&jbs, false);
+    let link = DelegatedTaskLink::Item {
+        item_id: run.items[1].id,
+        lane: "auto",
+    };
+    db.create_delegated_task(&run.id, link, team_task("tok", "Tell"), None, None)
+        .unwrap();
+    jbs.ok(&["rm", "tok", "--yes"]);
+    let show = ["team", "show", run.id.as_str()];
+    let json = jbs.json(&[&show[..], &["--json"]].concat());
+    assert_eq!(json["run"]["items"][1]["error"], BOT_REMOVED);
+    for shown in [jbs.ok(&show), jbs.ok(&[&show[..], &["--full"]].concat())] {
+        let words = "     Problem: This bot no longer exists.\n";
+        assert!(shown.contains(words), "{shown}");
+        assert!(!shown.contains(BOT_REMOVED), "{shown}");
+    }
 }
 
 #[test]

@@ -27,9 +27,10 @@ use jeo_bot_store::BotHome;
 use jeo_bot_types::{
     parse_execution_mode, AccessMode, AgentRole, BotConfig, ChannelEnvStatus, ChannelKind,
     CostTier, DeliveryMode, ExecutionMode, OrchBackendKind, RouterProfile, RoutingStrategy,
-    ScheduleKind, TaskActivityEvent, TaskState, ThinkingLevel,
+    ScheduleKind, ScheduleRun, TaskActivityEvent, TaskRecord, TaskState, ThinkingLevel,
 };
 use serde_json::json;
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -77,10 +78,30 @@ const TUI_VALUE_FLAGS: &[&str] = &[
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(err) = run(&args) {
-        eprintln!("error: {err}");
-        std::process::exit(1);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !reader_is_gone(info.payload()) {
+            hook(info);
+        }
+    }));
+    match std::panic::catch_unwind(|| run(&args)) {
+        Ok(Ok(())) => {}
+        // `writeln!` gives back what `println!` panics with.
+        Ok(Err(err)) if err == "Broken pipe (os error 32)" => {}
+        Ok(Err(err)) => {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+        Err(panic) if reader_is_gone(&*panic) => {}
+        Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+/// `jbs tasks list | head` closes the pipe before everything is printed, and `println!` then
+/// panics. The reader has got what it wanted, so this is no error.
+fn reader_is_gone(panic: &(dyn Any + Send)) -> bool {
+    let text = panic.downcast_ref::<String>().map_or("", String::as_str);
+    text.starts_with("failed printing to std") && text.contains("Broken pipe")
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -1092,21 +1113,18 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&out).unwrap());
             } else {
-                println!(
-                    "[#{} {}]: {}",
-                    out.human_message.sequence, out.human_message.sender, out.human_message.text
-                );
+                let said = &out.human_message;
+                let label = format!("[#{} {}]: ", said.sequence, said.sender);
+                println!("{}", tui::render::question_text(&label, &said.text));
                 for m in out.bot_messages {
-                    println!("[#{} {} hop={}]: {}", m.sequence, m.sender, m.hop, m.text);
+                    let label = format!("[#{} {} hop={}]: ", m.sequence, m.sender, m.hop);
+                    println!("{}", tui::render::question_text(&label, &m.text));
                 }
                 for h in out.handoffs {
                     if h.status != jeo_bot_types::HandoffStatus::Done {
-                        println!(
-                            "  handoff -> {} status={} {}",
-                            h.to_bot,
-                            h.status,
-                            h.error.unwrap_or_default()
-                        );
+                        let label = format!("  handoff -> {} status={} ", h.to_bot, h.status);
+                        let error = h.error.unwrap_or_default();
+                        println!("{}", tui::render::question_text(&label, &error));
                     }
                 }
             }
@@ -1143,7 +1161,8 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                     room.id, room.name, room.stopped_through_seq
                 );
                 for m in messages {
-                    println!("  [#{} {} hop={}]: {}", m.sequence, m.sender, m.hop, m.text);
+                    let label = format!("  [#{} {} hop={}]: ", m.sequence, m.sender, m.hop);
+                    println!("{}", tui::render::question_text(&label, &m.text));
                 }
             }
             Ok(())
@@ -1165,6 +1184,32 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
         }
         other => Err(format!("unknown room subcommand '{other}'")),
     }
+}
+
+/// How many lines of an answer `jbs schedule list` shows.
+const LISTED_ANSWER_LINES: usize = 3;
+
+/// When a schedule ran and how it went: `2026-12-31 09:00 UTC, done`.
+fn run_state(run: &ScheduleRun) -> String {
+    let at = run.started_at.get(..16).unwrap_or(&run.started_at);
+    let state = match run.status.as_str() {
+        "ok" => "done",
+        "quiet" => "done, nothing to report",
+        "error" => "failed",
+        other => other,
+    };
+    let sent = match run.delivery_status.as_deref() {
+        Some("channel_error" | "missing_channel_target") => ", not sent to the channel",
+        _ => "",
+    };
+    format!("{} UTC, {state}{sent}", at.replace('T', " "))
+}
+
+/// The answer of a run, or why there is none. A bot with nothing to report sends a code word.
+fn run_text(run: &ScheduleRun) -> String {
+    let text = run.error.as_ref().or(run.output.as_ref());
+    let text = text.filter(|_| run.status != "quiet");
+    tui::render::written_text(text.map_or("", String::as_str).trim())
 }
 
 fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
@@ -1234,6 +1279,16 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                 println!("{}", serde_json::to_string_pretty(&rule).unwrap());
             } else {
                 println!("Added schedule rule '{}' for bot '{}'", rule.id, rule.slug);
+                let target = rule.delivery_target.as_deref().unwrap_or_default();
+                let place = match rule.delivery_mode {
+                    DeliveryMode::Slack => format!("go to Slack ({target})"),
+                    DeliveryMode::Discord => format!("go to Discord ({target})"),
+                    _ => "stay on this computer".to_string(),
+                };
+                println!(
+                    "Its answers {place}. Read the last one with: jbs schedule show {}",
+                    rule.id
+                );
             }
             Ok(())
         }
@@ -1243,10 +1298,20 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
             let rules = orch
                 .schedule_list(bot.as_deref())
                 .map_err(|e| e.to_string())?;
+            let last_run = |id: &str| {
+                let runs = orch.schedule_runs(id, 1).map_err(|e| e.to_string())?;
+                Ok::<_, String>(runs.into_iter().next())
+            };
             if has_flag(rest, "--json") {
+                let mut listed = Vec::new();
+                for rule in &rules {
+                    let mut entry = json!(rule);
+                    entry["last_run"] = json!(last_run(&rule.id)?);
+                    listed.push(entry);
+                }
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({ "rules": rules })).unwrap()
+                    serde_json::to_string_pretty(&json!({ "rules": listed })).unwrap()
                 );
             } else if rules.is_empty() {
                 println!("No schedule rules configured.");
@@ -1260,6 +1325,57 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                         r.enabled,
                         r.name
                     );
+                    let Some(run) = last_run(&r.id)? else {
+                        println!("  No run yet.");
+                        continue;
+                    };
+                    println!("  Last run: {}", run_state(&run));
+                    let text = run_text(&run);
+                    let lines: Vec<&str> = text
+                        .lines()
+                        .filter(|line| !line.trim().is_empty())
+                        .collect();
+                    let mut cut = lines.len() > LISTED_ANSWER_LINES;
+                    for line in lines.iter().take(LISTED_ANSWER_LINES) {
+                        let line = line.trim_end();
+                        let start: String = line.chars().take(100).collect();
+                        let more = if start.len() < line.len() { "…" } else { "" };
+                        cut |= !more.is_empty();
+                        let line = format!("{start}{more}");
+                        println!("{}", tui::render::question_text("  | ", &line));
+                    }
+                    if cut {
+                        println!("  All of it: jbs schedule show {}", r.id);
+                    }
+                }
+            }
+            Ok(())
+        }
+        "show" => {
+            validate_flags(rest, &["--json"], &["--limit"])?;
+            let usage = "usage: jbs schedule show <id> [--limit <runs>] [--json]";
+            let id = first_positional(rest).ok_or(usage)?;
+            let limit = flag_value(rest, "--limit").map(|n| n.parse::<usize>());
+            let limit = limit.transpose().map_err(|_| usage)?.unwrap_or(1).max(1);
+            let rules = orch.schedule_list(None).map_err(|e| e.to_string())?;
+            let rule = rules.into_iter().find(|r| r.id == id);
+            let rule = rule.ok_or_else(|| format!("no schedule '{id}'. See: jbs schedule list"))?;
+            let runs = orch.schedule_runs(&id, limit).map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                let shown = json!({ "rule": rule, "runs": runs });
+                println!("{}", serde_json::to_string_pretty(&shown).unwrap());
+                return Ok(());
+            }
+            let name = tui::render::written_text(&rule.name);
+            println!("{}  {name} (@{})", rule.id, rule.slug);
+            println!("{}", tui::render::question_text("Prompt: ", &rule.prompt));
+            if runs.is_empty() {
+                println!("\nNo run yet.");
+            }
+            for run in &runs {
+                match run_text(run).as_str() {
+                    "" => println!("\n{}", run_state(run)),
+                    text => println!("\n{}:\n{text}", run_state(run)),
                 }
             }
             Ok(())
@@ -2020,6 +2136,7 @@ fn run_tui_session(
                 )
                 .map_err(|e| e.to_string())?;
             chat.restart(Some(task.id));
+            app.show_sent(&task);
             app.notice = Some(format!("Follow-up #{} -> parent #{task_id}", task.id));
             Ok(())
         }
@@ -2027,9 +2144,13 @@ fn run_tui_session(
             task_id,
             choice_index,
         } => {
-            let updated = exec
-                .confirm_task(task_id, choice_index)
-                .map_err(|e| e.to_string())?;
+            let updated = exec.confirm_task(task_id, choice_index).map_err(|e| {
+                // Its bot was removed, or another window was faster: the card is out of date.
+                if let Ok(list) = exec.list_tasks(None, None, 50) {
+                    app.replace_tasks(list);
+                }
+                e.to_string()
+            })?;
             app.notice = Some(app.answered_notice(&updated));
             Ok(())
         }
@@ -2318,6 +2439,7 @@ fn run_tui_session(
                 .submit_task(&app.active_bot, &prompt, opts)
                 .map_err(|e| e.to_string())?;
             chat.said(task.id);
+            app.show_sent(&task);
             app.notice = Some(format!("Coding #{} {}", task.id, task.title));
             Ok(())
         }
@@ -2602,6 +2724,19 @@ fn run_tui_session(
     res
 }
 
+/// What an answer to a waiting task has brought about. `runs`: when a task runs that may go on.
+fn answered_text(task: &TaskRecord, choice: usize, runs: &str) -> String {
+    let label = task.confirm_choice_label.as_deref().unwrap_or_default();
+    let label = tui::render::written_text(label);
+    let next = match task.state {
+        TaskState::Queued => runs,
+        TaskState::Cancelled => "Nothing runs.",
+        _ => "",
+    };
+    let text = format!("Task #{}: answer {choice} ({label}). {next}", task.id);
+    text.trim_end().to_string()
+}
+
 fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let rest = if args.is_empty() { args } else { &args[1..] };
@@ -2649,15 +2784,15 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                         .effective_thinking
                         .unwrap_or(t.requested_thinking)
                         .as_str();
-                    println!(
-                        "#{:<4} {:<7} @{:<12} think:{:<6} fb:{} {}",
+                    let label = format!(
+                        "#{:<4} {:<7} @{:<12} think:{:<6} fb:{} ",
                         t.id,
                         t.state.short_pill(),
                         tui::render::written_text(&t.bot_slug),
                         think,
-                        t.fallback_count,
-                        tui::render::written_text(&t.title)
+                        t.fallback_count
                     );
+                    println!("{}", tui::render::question_text(&label, &t.title));
                 }
             }
             Ok(())
@@ -2691,13 +2826,13 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                     .unwrap()
                 );
             } else {
-                println!(
-                    "#{} [{}] @{} {}",
+                let label = format!(
+                    "#{} [{}] @{} ",
                     task.id,
                     task.state.short_pill(),
-                    tui::render::written_text(&task.bot_slug),
-                    tui::render::written_text(&task.title)
+                    tui::render::written_text(&task.bot_slug)
                 );
+                println!("{}", tui::render::question_text(&label, &task.title));
                 println!("  Mode:     {}", tui::render::written_text(&task.mode));
                 println!(
                     "  Thinking: requested={} effective={}",
@@ -2708,27 +2843,31 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                     println!("  Note:     {}", tui::render::written_text(note));
                 }
                 if let Some(ref q) = task.confirm_question {
-                    let q = tui::render::question_text(q);
-                    println!("  Confirm:  {q}\n  Your answers:");
-                    for (idx, opt) in task.confirm_options.iter().enumerate() {
-                        println!("    {}. {}", idx + 1, tui::render::written_text(opt));
+                    println!("{}", tui::render::question_text("  Confirm:  ", q));
+                    if task.state == TaskState::NeedsConfirm {
+                        println!("  Your answers:");
+                        for (idx, opt) in task.confirm_options.iter().enumerate() {
+                            println!("    {}. {}", idx + 1, tui::render::written_text(opt));
+                        }
+                    } else if let (Some(idx), Some(opt)) =
+                        (task.confirm_choice_index, &task.confirm_choice_label)
+                    {
+                        let opt = tui::render::written_text(opt);
+                        println!("  Answered: {}. {opt}", idx + 1);
                     }
                 }
                 if let Some(ref text) = task.result_text {
                     println!("\n{}", tui::render::written_text(text));
                 }
                 if let Some(ref err) = task.error_text {
-                    println!("\nerror: {}", tui::render::written_text(err));
+                    println!("\n{}", tui::render::question_text("error: ", err));
                 }
                 if !events.is_empty() {
                     println!("\nEvents:");
                     for ev in events {
-                        println!(
-                            "  [{}] {}: {}",
-                            ev.id,
-                            tui::render::written_text(&ev.event_kind),
-                            tui::render::written_text(&ev.message)
-                        );
+                        let kind = tui::render::written_text(&ev.event_kind);
+                        let label = format!("  [{}] {kind}: ", ev.id);
+                        println!("{}", tui::render::question_text(&label, &ev.message));
                     }
                 }
             }
@@ -2828,11 +2967,8 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             if has_flag(rest, "--json") {
                 println!("{}", serde_json::to_string_pretty(&task).unwrap());
             } else {
-                println!(
-                    "Confirmed task #{} choice {choice_1} -> {}",
-                    task.id,
-                    task.state.short_pill()
-                );
+                let runs = "It runs while `jbs` or `jbs ui` is open.";
+                println!("{}", answered_text(&task, choice_1, runs));
             }
             Ok(())
         }
@@ -3196,13 +3332,13 @@ fn run_repl_io<R: BufRead, W: Write>(
                 }
                 "/tasks" => {
                     for t in orch.list_tasks(None, None, 20).unwrap_or_default() {
-                        println!(
-                            "  #{} [{}] @{} {}",
+                        let label = format!(
+                            "  #{} [{}] @{} ",
                             t.id,
                             t.state.short_pill(),
-                            tui::render::written_text(&t.bot_slug),
-                            tui::render::written_text(&t.title)
+                            tui::render::written_text(&t.bot_slug)
                         );
+                        println!("{}", tui::render::question_text(&label, &t.title));
                     }
                 }
                 "/status" => {
@@ -3230,11 +3366,20 @@ fn run_repl_io<R: BufRead, W: Write>(
                                 (Ok(tid), Some(idx)) => {
                                     match orch.confirm_task_headless(tid, idx) {
                                         Ok(t) => {
-                                            println!(
-                                                "  confirmed #{tid} -> {}",
-                                                t.state.short_pill()
-                                            );
-                                            if let Some(run) = &t.execution_options.delegation {
+                                            let run = t.execution_options.delegation.as_ref();
+                                            // The chat itself carries on with a team run.
+                                            match run {
+                                                Some(_) => println!("  confirmed #{tid}"),
+                                                None => {
+                                                    let said = answered_text(
+                                                        &t,
+                                                        idx + 1,
+                                                        team.runs_tasks(),
+                                                    );
+                                                    println!("  {said}");
+                                                }
+                                            }
+                                            if let Some(run) = run {
                                                 team.follow(
                                                     orch,
                                                     &mut history,
@@ -4126,7 +4271,7 @@ COMMANDS:
   team route|run|runs|show|why|approve|resolve|cancel|correct|report|eval Try, run and check team work
   room create|list|post|history|stop         Multi-bot rooms with atomic WAL @mention handoffs
   channel add|list|show|remove|test|send|listen Discord & Slack channels (env-var-only secrets)
-  schedule add|list|tick|remove              Cron / interval / once scheduler
+  schedule add|list|show|tick|remove         Cron / interval / once scheduler; `show <id>` prints the last answer
   memory add|list|search|stats|compact|forget 3-tier memory (Core / FTS5 Recall / Archival + 14d tombstone)
   mcp list|check|call <bot> [...]            Per-bot MCP config check & JEV-gated tool call
   evolve status|cua-status|cua-eval|kg|skill|jev|code Self-evolving status, CUA gate, KG, ontology, skill ledger, JEV, and code index

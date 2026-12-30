@@ -255,7 +255,8 @@ jbs chat --bot secretary --provider router
 # 작업 대기열. 터미널과 브라우저가 함께 쓰며 한 번에 4개까지 실행합니다.
 jbs tasks submit secretary "릴리스 노트를 요약해 주세요" --thinking high --require-confirm
 jbs tasks list
-jbs tasks confirm <task-id> 1   # 1부터 시작: [1] = 요청대로 진행 (웹 UI 버튼 및 TUI /confirm과 동일)
+# 1부터 시작: [1] = 요청대로 진행 (웹 UI 버튼 및 TUI /confirm과 동일). 승인한 작업은 `jbs`나 `jbs ui`가 열려 있는 동안 실행됩니다.
+jbs tasks confirm <task-id> 1
 jbs tasks cancel <task-id>
 ```
 
@@ -577,7 +578,7 @@ jbs evolve jev shadow-report
 | `jbs room create\|list\|post\|history\|stop` | 원자적 WAL `@mention` 핸드오프, `NO_REPLY`, 시퀀스 펜스 중단 |
 | `jbs memory add\|list\|search\|stats\|compact\|forget` | 3계층 Core / FTS5 Recall / Archival 메모리 및 14일 삭제 가드 |
 | `jbs channel add\|list\|show\|remove\|test\|send\|listen` | Discord & Slack 웹훅, Bot/Web API 및 로컬 폴링 브리지 |
-| `jbs schedule add\|list\|tick\|remove` | 크론 / 주기 / 1회성 스케줄러 (Discord/Slack 전송 지원) |
+| `jbs schedule add\|list\|show\|tick\|remove` | 크론 / 주기 / 1회성 스케줄러 (Discord/Slack 전송 지원). `list`는 작업마다 마지막 실행을, `show <id>`는 답변 전체를 보여 줍니다 |
 | `jbs mcp list\|check\|call` | 봇별 MCP `tools.json` 검증, 허용 목록 확인 및 정책 게이트 기반 stdio 호출 |
 | `jbs evolve status\|cua-status\|cua-eval\|kg\|skill\|jev\|code` | 자가 진화 현황, CUA 게이트 상태/평가, KG/온톨로지 스냅샷, 스킬 HITL 원장, JEV 상태, 코드 인덱스 |
 | `jbs orch status\|backends [--json]` | 독립 실행 네이티브 오케스트레이션 백엔드 (`tmux` → `headless`) |

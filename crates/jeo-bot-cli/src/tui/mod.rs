@@ -159,6 +159,7 @@ pub fn sync_external_db_events(
     app.replace_tasks(tasks);
     app.ingest_external_events(events);
     if let Some(id) = new_confirm_id {
+        app.show_unless_busy(id);
         app.notice = Some(app.confirm_notice(id));
     }
     *last_seen_event_id = if event_count < MAX_BATCH {
@@ -485,6 +486,7 @@ mod tests {
         confirm_task.confirm_question = Some("Approve write to src/lib.rs?".to_string());
         confirm_task.confirm_options = vec!["Approve once".to_string(), "Abort".to_string()];
         app.apply_event(TaskActivityEvent::NeedsConfirm(confirm_task));
+        app.card_came_at = None;
 
         // Parallel task submitted afterwards must not steal selection from #1.
         app.apply_event(TaskActivityEvent::Submitted(sample_task(
@@ -553,6 +555,131 @@ mod tests {
         assert!(!should_use_tui(true, false, false, false));
         assert!(!should_use_tui(true, true, true, false));
         assert!(!should_use_tui(true, true, false, true));
+    }
+
+    fn chat_app(tasks: Vec<TaskRecord>) -> TuiApp {
+        let level = ThinkingLevel::Auto;
+        let mut app = TuiApp::new("secretary", false, ExecutionMode::Auto, level, "global");
+        app.replace_tasks(tasks);
+        app
+    }
+
+    fn selected(app: &TuiApp) -> Option<u64> {
+        app.selected_task().map(|t| t.id)
+    }
+
+    fn card(id: u64) -> TaskRecord {
+        let mut task = sample_task(id, "Fix the parser", TaskState::NeedsConfirm);
+        task.confirm_question = Some("May I?".into());
+        task.confirm_options = vec!["Proceed".into(), "Cancel".into()];
+        task
+    }
+
+    #[test]
+    fn the_task_that_was_just_sent_is_on_the_screen_with_its_answer() {
+        let mut app = chat_app(vec![sample_task(1, "Old one", TaskState::Done)]);
+        app.body_scroll = 3;
+        app.show_sent(&sample_task(2, "New one", TaskState::Queued));
+        assert_eq!((selected(&app), app.body_scroll), (Some(2), 0));
+        // The executor tells the same a moment later.
+        let sent = sample_task(2, "New one", TaskState::Queued);
+        app.apply_event(TaskActivityEvent::Submitted(sent));
+        assert_eq!(app.tasks.len(), 2);
+        let mut done = sample_task(2, "New one", TaskState::Done);
+        done.result_text = Some("Forty-two.".into());
+        app.apply_event(TaskActivityEvent::Completed(done));
+        let screen = render_to_string(&app, 100, 30);
+        assert!(screen.contains("Forty-two."), "{screen}");
+
+        // Work of others stays in the list, and a message counts more than an earlier choice.
+        let other = sample_task(3, "From the page", TaskState::Running);
+        app.apply_event(TaskActivityEvent::Submitted(other));
+        assert_eq!(selected(&app), Some(2));
+        app.focus = state::FocusPane::Sidebar;
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(selected(&app), Some(1));
+        app.focus = state::FocusPane::Input;
+        app.show_sent(&sample_task(4, "Again", TaskState::Queued));
+        assert_eq!(selected(&app), Some(4));
+    }
+
+    #[test]
+    fn a_card_that_starts_to_wait_comes_to_the_screen_unless_the_owner_is_busy() {
+        let old = || {
+            vec![
+                sample_task(2, "B", TaskState::Done),
+                sample_task(1, "A", TaskState::Done),
+            ]
+        };
+        let come = |app: &mut TuiApp| {
+            app.apply_event(TaskActivityEvent::NeedsConfirm(card(3)));
+            let notice = app.notice.clone().unwrap();
+            assert!(notice.contains("/confirm 3 <n>"), "{notice}");
+            assert_eq!(
+                notice.contains("Up/Down + Enter"),
+                selected(app) == Some(3),
+                "{notice}"
+            );
+            assert_eq!(
+                notice.contains("F2, then Up/Down"),
+                selected(app) != Some(3),
+                "{notice}"
+            );
+        };
+        let mut app = chat_app(old());
+        come(&mut app);
+        assert_eq!(selected(&app), Some(3));
+        let screen = render_to_string(&app, 100, 30);
+        assert!(screen.contains("1. Proceed"), "{screen}");
+        // A second card does not push the first one away.
+        app.apply_event(TaskActivityEvent::NeedsConfirm(card(4)));
+        assert_eq!(selected(&app), Some(3));
+
+        let busy: [fn(&mut TuiApp); 5] = [
+            |app| {
+                app.focus = state::FocusPane::Sidebar;
+                app.handle_key(key(KeyCode::Down));
+                app.focus = state::FocusPane::Input;
+            },
+            |app| {
+                app.handle_key(key(KeyCode::Char('h')));
+            },
+            |app| app.open_thinking_picker(),
+            |app| app.focus = state::FocusPane::Sidebar,
+            |app| app.team_card = Some((2, "Open team runs".into())),
+        ];
+        for (n, make_busy) in busy.into_iter().enumerate() {
+            let mut app = chat_app(old());
+            make_busy(&mut app);
+            let before = selected(&app);
+            come(&mut app);
+            assert_eq!(selected(&app), before, "{n}");
+        }
+
+        // The keys of the hint lead to the card, also from another view.
+        let mut app = chat_app(old());
+        app.switch_view(state::TuiView::Tasks);
+        come(&mut app);
+        app.handle_key(key(KeyCode::F(2)));
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(selected(&app), Some(3));
+        // The Tasks view has its own selection. A new list, as it loads one, leaves the chat alone.
+        let mut app = chat_app(vec![card(9), sample_task(1, "A", TaskState::Done)]);
+        app.show_sent(&sample_task(10, "Mine", TaskState::Queued));
+        app.switch_view(state::TuiView::Tasks);
+        app.handle_key(key(KeyCode::Down));
+        let tasks = app.tasks.clone();
+        app.replace_tasks(tasks);
+        app.switch_view(state::TuiView::Chat);
+        assert_eq!(selected(&app), Some(10));
+        // Back at the newest task, the next card comes up again.
+        let mut app = chat_app(old());
+        app.focus = state::FocusPane::Sidebar;
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Up));
+        app.focus = state::FocusPane::Input;
+        come(&mut app);
+        assert_eq!(selected(&app), Some(3));
     }
 
     #[test]
@@ -808,6 +935,12 @@ mod tests {
         let ev_count_after: usize = app.task_events.values().map(Vec::len).sum();
         assert_eq!(ev_count_before, ev_count_after);
         assert_eq!(app.input, "in-progress");
+
+        // With nothing to disturb, a card of another program comes to the screen.
+        app.replace_tasks(vec![sample_task(999, "Old one", TaskState::Done)]);
+        (app.input, app.cursor_chars, last_seen) = (String::new(), 0, 0);
+        assert!(sync_external_db_events(&home, &mut app, &mut last_seen).unwrap());
+        assert_eq!(app.selected_task().map(|t| t.id), Some(nc.id));
 
         let _ = std::fs::remove_dir_all(&base);
     }

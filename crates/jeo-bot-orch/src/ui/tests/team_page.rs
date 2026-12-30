@@ -224,6 +224,16 @@ fn the_page_knows_the_words_for_no_ai() {
     }
 }
 
+/// The server sends a code for a part whose bot was removed. The page says it in words.
+#[test]
+fn the_page_knows_the_words_for_a_removed_bot() {
+    let code = jeo_bot_store::BOT_REMOVED;
+    let note =
+        format!("if (error === \"{code}\") return el(\"div\", \"msg-error\", t(\"teamStGone\"));");
+    assert!(UI_APP_JS.contains(&note));
+    assert_eq!(values_of("teamStGone")[0], "This bot no longer exists");
+}
+
 /// The English and the Korean text of a key, as they are written in the page.
 fn values_of(key: &str) -> Vec<&'static str> {
     let values: Vec<_> = UI_APP_JS

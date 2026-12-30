@@ -287,7 +287,7 @@ The browser on the computer itself, where you signed in with the token, stays si
 
 Both switches are under **Background work** and are off at first:
 
-- **Run scheduled jobs while JeoBts is open**: runs jobs that you added with `jbs schedule add`. JeoBts looks for due jobs about every 20 seconds. A scheduled job can never confirm anything for you. Work that needs your OK waits in **Tasks & Queue**.
+- **Run scheduled jobs while JeoBts is open**: runs jobs that you added with `jbs schedule add`. JeoBts looks for due jobs about every 20 seconds. Read the last answer of a job with `jbs schedule show <id>`; `jbs schedule list` shows the ids. A scheduled job can never confirm anything for you. Work that needs your OK waits in **Tasks & Queue**.
 - **Listen to the same channels again after a restart**: channels that you started on the **Discord & Slack** page start again by themselves. Put their variables into [`service.env`](#variables-for-the-service). More in [CHANNELS.md](./CHANNELS.md).
 
 They work with the service and with `jbs ui`, but not with `jbs ui --dry-run`, `jbs ui --no-executor` or `jbs serve`.
