@@ -570,3 +570,67 @@ fn automatic_agent_choice_skips_agents_with_tools_for_a_channel() {
         .unwrap();
     assert_eq!(resp.text, "from claude");
 }
+
+#[test]
+fn a_run_taken_for_dead_finishes_and_keeps_its_answer() {
+    let f = Fixture::new(
+        CliAgentKind::Codex,
+        AgentRole::Chat,
+        AccessMode::Readonly,
+        &format!("while [ ! -e \"$DIR/go\" ]; do sleep 0.02; done\n{CODEX_ANSWER}"),
+    );
+    let exec = f.executor();
+    let task = exec
+        .submit_task("ops", "long work", SubmitTaskOptions::default())
+        .unwrap();
+    f.wait("the agent to start", |f| f.calls() == 1);
+    // What another window did after this one was stopped for long.
+    let db = f.orch.home.open_db().unwrap();
+    db.renew_lease(&format!("task-run:{}", task.id), -60_000)
+        .unwrap();
+    let other = std::process::id().wrapping_add(1);
+    let lost = db
+        .recover_stale_running_tasks_after(other, 120, Duration::ZERO)
+        .unwrap();
+    assert_eq!(lost.len(), 1);
+    // Longer than the poll that notices a cancelled task.
+    thread::sleep(CANCEL_POLL_INTERVAL + Duration::from_millis(500));
+    fs::write(f.dir.join("go"), "").unwrap();
+    f.wait("the late answer", |f| {
+        f.event(task.id, "late_result").is_some()
+    });
+    let event = f.event(task.id, "late_result").unwrap();
+    assert!(event.message.contains("from codex"), "{}", event.message);
+    assert_eq!(f.task(task.id).state, TaskState::Failed);
+    exec.shutdown_and_join();
+}
+
+#[test]
+fn a_follow_up_sent_early_gets_the_answer_it_refers_to() {
+    let f = Fixture::new(
+        CliAgentKind::Codex,
+        AgentRole::Chat,
+        AccessMode::Readonly,
+        &format!("sleep 0.4\n{CODEX_ANSWER}"),
+    );
+    let exec = f.executor();
+    let first = exec
+        .submit_task("ops", "research tides", SubmitTaskOptions::default())
+        .unwrap();
+    let second = exec
+        .submit_task(
+            "ops",
+            "summarize that",
+            SubmitTaskOptions {
+                parent_task_id: Some(first.id),
+                ..SubmitTaskOptions::default()
+            },
+        )
+        .unwrap();
+    f.wait_state(second.id, TaskState::Done);
+    let stdin = f.read("stdin");
+    let (_, second_prompt) = stdin.rsplit_once("research tides").unwrap();
+    assert!(second_prompt.contains("from codex"), "{second_prompt}");
+    assert!(second_prompt.contains("summarize that"), "{second_prompt}");
+    exec.shutdown_and_join();
+}

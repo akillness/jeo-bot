@@ -2,9 +2,71 @@
 //! a room message, which room message belongs to a channel event, and which Slack threads
 //! are followed. Uses `bot_leases` and `state_meta` only, so it needs no schema change.
 
-use crate::{is_pid_alive, now_iso, now_ms, StateDb, StoreError};
+use crate::{is_pid_alive, now_iso, now_ms, table_exists, StateDb, StoreError};
 use jeo_bot_types::{RoomHandoff, RoomMessage};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Which queued tasks may start. A follow-up waits while its parent is queued or running,
+/// because it is asked in the light of the parent's answer. It does not wait for a parent
+/// that failed, was cancelled or deleted, or that waits for the owner: nobody may ever
+/// decide that one, and the history says that the answer is missing. Parents are always
+/// older; checking that keeps a damaged row from blocking itself.
+pub(crate) const STARTABLE_TASK_SQL: &str = "tasks.state = 'queued' AND NOT EXISTS (
+    SELECT 1 FROM tasks parent
+    WHERE parent.id = tasks.parent_task_id AND parent.id < tasks.id
+      AND parent.state IN ('queued', 'running'))";
+
+/// How long the heartbeat of a task in another live process may stay away while this
+/// process watches. Longer than the 10-second heartbeat of the executor.
+pub const STALE_OWNER_GRACE: Duration = Duration::from_secs(15);
+
+/// Owner, last update and lease expiry of a running task. Any heartbeat changes it.
+type HeartbeatMark = (Option<i64>, String, Option<i64>);
+type Sightings = BTreeMap<(PathBuf, i64), (HeartbeatMark, Instant)>;
+
+fn sightings() -> MutexGuard<'static, Sightings> {
+    static SEEN: OnceLock<Mutex<Sightings>> = OnceLock::new();
+    SEEN.get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Tasks found without a valid lease although their process is alive, across recovery
+/// passes. Uses the monotonic clock, which stands still while the machine sleeps.
+#[derive(Default)]
+pub(crate) struct SilentOwners {
+    tasks: Vec<i64>,
+}
+
+impl SilentOwners {
+    /// Whether the task was already seen with the same mark at least `grace` ago.
+    pub fn is_silent_for(
+        &mut self,
+        db: &StateDb,
+        task_id: i64,
+        mark: HeartbeatMark,
+        grace: Duration,
+    ) -> bool {
+        self.tasks.push(task_id);
+        let mut seen = sightings();
+        let entry = seen
+            .entry((db.instance_key.clone(), task_id))
+            .or_insert_with(|| (mark.clone(), Instant::now()));
+        if entry.0 != mark {
+            *entry = (mark, Instant::now());
+        }
+        entry.1.elapsed() >= grace
+    }
+
+    /// Forget tasks that were fine, or gone, in this pass.
+    pub fn finish(self, db: &StateDb) {
+        sightings().retain(|(key, id), _| *key != db.instance_key || self.tasks.contains(id));
+    }
+}
 
 /// How long a room run is trusted without a sign of life. A dead owner is noticed by its
 /// PID at once; this only bounds a reused PID, so it is far above the longest single turn.
@@ -25,14 +87,31 @@ fn iso_before(age: chrono::Duration) -> String {
     (chrono::Utc::now() - age).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// Optional cleanup, so a damaged database without the table must not fail the caller.
 pub(crate) fn delete_slack_threads_in_conn(
     conn: &Connection,
     channel_name: &str,
 ) -> Result<(), StoreError> {
-    conn.execute(
-        "DELETE FROM state_meta WHERE key = ?1",
-        params![format!("{SLACK_THREADS_PREFIX}{channel_name}")],
-    )?;
+    if table_exists(conn, "state_meta")? {
+        conn.execute(
+            "DELETE FROM state_meta WHERE key = ?1",
+            params![format!("{SLACK_THREADS_PREFIX}{channel_name}")],
+        )?;
+    }
+    Ok(())
+}
+
+/// See `delete_slack_threads_in_conn`.
+pub(crate) fn delete_room_events_in_conn(
+    conn: &Connection,
+    room_id: &str,
+) -> Result<(), StoreError> {
+    if table_exists(conn, "state_meta")? {
+        conn.execute(
+            "DELETE FROM state_meta WHERE substr(key, 1, length(?1)) = ?1",
+            params![format!("{ROOM_EVENT_PREFIX}{room_id}:")],
+        )?;
+    }
     Ok(())
 }
 
@@ -411,6 +490,116 @@ mod tests {
         age(&db, just_posted);
         assert_eq!(db.recover_orphan_handoffs().unwrap().len(), 1);
         assert_eq!(statuses(&db, &room, just_posted), [DeadMail, DeadMail]);
+    }
+
+    fn task(db: &StateDb, parent: Option<u64>) -> u64 {
+        db.create_task(crate::NewTaskInput {
+            bot_slug: "ops".into(),
+            title: "t".into(),
+            prompt: "work".into(),
+            mode: "auto".into(),
+            requested_thinking: jeo_bot_types::ThinkingLevel::Auto,
+            parent_task_id: parent,
+            execution_options: Default::default(),
+        })
+        .unwrap()
+        .id
+    }
+
+    #[test]
+    fn a_follow_up_waits_for_the_answer_before_it() {
+        let db = StateDb::open_in_memory().unwrap();
+        let me = std::process::id();
+        let claim = |leased: bool| {
+            if leased {
+                db.claim_next_queued_task_with_lease(me, 60_000, false)
+            } else {
+                db.claim_next_queued_task(me)
+            }
+            .unwrap()
+            .map(|t| t.id)
+        };
+        let answer = || crate::CompleteTaskInput {
+            provider: None,
+            model: None,
+            effective_thinking: None,
+            thinking_note: None,
+            route_summary: None,
+            fallback_count: 0,
+            latency_ms: None,
+            result_text: "answer".into(),
+        };
+        for leased in [true, false] {
+            let first = task(&db, None);
+            let second = task(&db, Some(first));
+            let third = task(&db, Some(second));
+            assert_eq!(claim(leased), Some(first));
+            // Nothing can start, so an idle worker must not try to claim over and over.
+            assert!(!db.has_queued_task().unwrap());
+            assert_eq!(claim(leased), None);
+            let unrelated = task(&db, None);
+            assert_eq!(claim(leased), Some(unrelated));
+
+            db.complete_task(first, answer()).unwrap();
+            assert_eq!(claim(leased), Some(second));
+            assert_eq!(claim(leased), None);
+            db.request_task_confirmation(second, "Go on?", &["Yes".into(), "No".into()])
+                .unwrap();
+            assert_eq!(claim(leased), Some(third), "does not wait for the owner");
+            db.fail_task(third, "boom", None).unwrap();
+            db.cancel_task(second, None).unwrap();
+            for parent in [second, third] {
+                let child = task(&db, Some(parent));
+                assert_eq!(claim(leased), Some(child));
+                db.fail_task(child, "x", None).unwrap();
+            }
+            db.fail_task(unrelated, "x", None).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_task_of_a_live_process_survives_waking_from_sleep() {
+        let db = StateDb::open_in_memory().unwrap();
+        let me = std::process::id();
+        let id = task(&db, None);
+        db.claim_next_queued_task_with_lease(me, 60_000, false)
+            .unwrap()
+            .unwrap();
+        let sleep = || {
+            let old = iso_before(chrono::Duration::hours(1));
+            db.conn
+                .execute("UPDATE tasks SET updated_at = ?1", params![old])
+                .unwrap();
+            db.conn
+                .execute("UPDATE bot_leases SET expires_at = 1", [])
+                .unwrap();
+        };
+        let recover = |pid: u32, grace: Duration| {
+            db.recover_stale_running_tasks_after(pid, 120, grace)
+                .unwrap()
+                .len()
+        };
+        sleep();
+        // Our own worker is known to be alive.
+        assert_eq!(recover(me, Duration::ZERO), 0);
+        assert_eq!(recover(me, Duration::ZERO), 0);
+
+        // Another process sees only the old marks: it waits for a heartbeat first.
+        let other = me.wrapping_add(1);
+        let grace = Duration::from_millis(60);
+        assert_eq!(recover(other, grace), 0);
+        std::thread::sleep(grace);
+        assert!(db.renew_task_lease_and_touch(id, 60_000).unwrap());
+        assert_eq!(recover(other, grace), 0);
+        // A second sleep starts a new grace period.
+        sleep();
+        assert_eq!(recover(other, grace), 0);
+        // No heartbeat for the whole period: the worker is gone.
+        std::thread::sleep(grace);
+        assert_eq!(recover(other, grace), 1);
+        let task = db.get_task(id).unwrap().unwrap();
+        assert_eq!(task.stage, "recovered");
+        db.release_lease(&format!("task-run:{id}")).unwrap();
     }
 
     #[test]

@@ -161,3 +161,16 @@ fn a_repeated_channel_event_asks_only_the_bot_that_failed() {
     let (_, messages, handoffs) = f.orch.room_history(&room, 10).unwrap();
     assert_eq!((messages.len(), handoffs.len()), (2, 1));
 }
+
+#[test]
+fn a_failed_background_post_is_visible_in_the_audit_log() {
+    let (f, room) = room_of_two("");
+    let err = f
+        .orch
+        .room_post("room-gone", "ui", "@ops hi", &AskOptions::default())
+        .unwrap_err();
+    f.orch.record_room_post_failure(&room, &err);
+    let events = f.orch.home.open_db().unwrap().list_audit_events(5).unwrap();
+    let event = events.iter().find(|e| e.action == "post_failed").unwrap();
+    assert!(event.detail.to_string().contains("room-gone"));
+}

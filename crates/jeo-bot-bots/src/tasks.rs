@@ -357,12 +357,20 @@ fn load_parent_history_chain(
             role: "user".to_string(),
             content: anc.prompt,
         }];
-        if let Some(ans) = anc.result_text {
-            exchange.push(ChatMessage {
-                role: "assistant".to_string(),
-                content: ans,
-            });
-        }
+        // Say that an answer is missing, or the agent would take the open question as new.
+        let answer = anc.result_text.unwrap_or_else(|| {
+            match anc.state {
+                TaskState::NeedsConfirm => "[No answer yet: waiting for the owner's confirmation]",
+                TaskState::Cancelled => "[No answer: cancelled]",
+                TaskState::Failed => "[No answer: failed]",
+                _ => "[No answer yet]",
+            }
+            .to_string()
+        });
+        exchange.push(ChatMessage {
+            role: "assistant".to_string(),
+            content: answer,
+        });
         chain_rev.push(exchange);
         cursor = anc.parent_task_id;
     }
@@ -1159,6 +1167,20 @@ fn apply_confirm_choice(ask: &mut AskOptions, choice_label: Option<&str>) {
     }
 }
 
+/// Stale-task recovery took this task for dead.
+fn recovery_gave_up(task: &TaskRecord) -> bool {
+    task.state == TaskState::Failed && task.stage == "recovered"
+}
+
+/// The task is no longer ours: stop its run. Only a run that recovery gave up by mistake
+/// may finish; `stopped_while_running` keeps its answer as an event.
+fn cancel_unless_given_up(db: &StateDb, task_id: u64, cancel: &CancelToken) {
+    let task = db.get_task(task_id).ok().flatten();
+    if !task.is_some_and(|t| recovery_gave_up(&t)) {
+        cancel.cancel();
+    }
+}
+
 /// Whether the task left the `running` state while the provider was working, so that the
 /// result must not be stored as the task's result.
 fn stopped_while_running(
@@ -1177,7 +1199,7 @@ fn stopped_while_running(
     // Stale-task recovery gave up on a run that was still alive. Failed stays failed, but
     // the answer was paid for and must not vanish.
     if let (Some(task), Ok(resp)) = (&now, result) {
-        if task.state == TaskState::Failed && task.stage == "recovered" {
+        if recovery_gave_up(task) {
             let _ = db.append_task_event(
                 task_id,
                 "late_result",
@@ -1408,7 +1430,7 @@ fn run_claimed_task(
                         .renew_task_lease_and_touch(task_id, TASK_LEASE_TTL_MS);
                     match renew_res {
                         Ok(false) => {
-                            cancel.cancel();
+                            cancel_unless_given_up(bdb_opt.as_ref().unwrap(), task_id, &cancel);
                             break;
                         }
                         Ok(true) => last_renewal = Instant::now(),
@@ -1505,7 +1527,7 @@ fn run_claimed_task(
                     };
                     match still_ours {
                         Ok(false) => {
-                            cancel.cancel();
+                            cancel_unless_given_up(bdb, task_id, &cancel);
                             break;
                         }
                         Ok(true) => {}
