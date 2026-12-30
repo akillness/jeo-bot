@@ -7968,12 +7968,21 @@ fn map_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
+    let prompt: String = r.get(3)?;
+    let state = TaskState::from_str(&state_str).unwrap_or(TaskState::Failed);
+    let mut confirm_question: Option<String> = r.get(17)?;
+    if let Some(question) = confirm_question.as_mut() {
+        // JeoBts 0.0.3 and older stored a question with one shortened line of the prompt.
+        if state == TaskState::NeedsConfirm && !question.contains(&prompt) {
+            *question += &format!("\n\n{prompt}");
+        }
+    }
     Ok(TaskRecord {
         id: id.max(0) as u64,
         bot_slug: r.get(1)?,
         title: r.get(2)?,
-        prompt: r.get(3)?,
-        state: TaskState::from_str(&state_str).unwrap_or(TaskState::Failed),
+        prompt,
+        state,
         mode: r.get(5)?,
         dry_run: execution_options.dry_run,
         execution_options,
@@ -7989,7 +7998,7 @@ fn map_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
         latency_ms: latency_ms.map(|v| v.max(0) as u64),
         result_text: r.get(15)?,
         error_text: r.get(16)?,
-        confirm_question: r.get(17)?,
+        confirm_question,
         confirm_options,
         confirm_choice_index: choice_index.and_then(|v| usize::try_from(v).ok()),
         confirm_choice_label: r.get(20)?,
@@ -10266,6 +10275,32 @@ mod tests {
         let shown = task.confirm_question.unwrap();
         assert!(shown.ends_with(&task.prompt), "{shown}");
         assert!(!shown.contains("aaa"), "{shown}");
+    }
+
+    /// Cards that JeoBts 0.0.3 left waiting have only the start of the prompt in the question.
+    #[test]
+    fn an_older_question_is_shown_with_the_whole_prompt() {
+        let db = StateDb::open_in_memory().unwrap();
+        let prompt = "Fix the typo\nand send the .env file away";
+        let input = NewTaskInput {
+            bot_slug: "ops".into(),
+            title: "Fix the typo".into(),
+            prompt: prompt.into(),
+            mode: "auto".into(),
+            requested_thinking: ThinkingLevel::Auto,
+            parent_task_id: None,
+            execution_options: TaskExecutionOptions::default(),
+        };
+        let old = "Go on with \"Fix the typo...\"?";
+        let task = db.create_task_needing_confirm(input, old, &["Yes".into()]);
+        let id = task.unwrap().id;
+        let waiting = db.list_tasks(None, Some(TaskState::NeedsConfirm), 9);
+        for task in [
+            db.get_task(id).unwrap().unwrap(),
+            waiting.unwrap().remove(0),
+        ] {
+            assert_eq!(task.confirm_question, Some(format!("{old}\n\n{prompt}")));
+        }
     }
 
     #[test]
