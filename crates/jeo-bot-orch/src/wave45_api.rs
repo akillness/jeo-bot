@@ -1009,14 +1009,82 @@ pub(crate) fn handle_wave45_request(
                             )
                         }
                     };
+                    let provider_norm = match v.get("provider") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) => {
+                            let p = s.trim();
+                            if p.to_ascii_lowercase().starts_with("router:") {
+                                return (
+                                    400,
+                                    "Bad Request",
+                                    json!({
+                                        "error": "per-bot router:<profile> is not supported on bot config; use 'router' and choose a router profile per task/run or in router.json"
+                                    }),
+                                );
+                            }
+                            if p.is_empty() || p.eq_ignore_ascii_case("auto") {
+                                None
+                            } else {
+                                let canon = match jeo_bot_bots::canonicalize_session_provider(p) {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        return (
+                                            400,
+                                            "Bad Request",
+                                            json!({ "error": e.to_string() }),
+                                        );
+                                    }
+                                };
+                                if let Ok(a) = CliAgentKind::from_str(&canon) {
+                                    Some(a.provider_name().to_string())
+                                } else {
+                                    Some(canon)
+                                }
+                            }
+                        }
+                        Some(_) => {
+                            return (400, "Bad Request", json!({ "error": "invalid_provider" }))
+                        }
+                    };
+                    let model_norm = match v.get("model") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) => {
+                            let m = s.trim();
+                            if m.is_empty() {
+                                None
+                            } else {
+                                Some(m.to_string())
+                            }
+                        }
+                        Some(_) => {
+                            return (400, "Bad Request", json!({ "error": "invalid_model" }))
+                        }
+                    };
+                    if let Some(ref m) = model_norm {
+                        if let Err(e) = jeo_bot_policy::validate_router_model_name(m) {
+                            return (400, "Bad Request", json!({ "error": e.to_string() }));
+                        }
+                        let explicit_router = provider_norm
+                            .as_deref()
+                            .is_some_and(|p| p.eq_ignore_ascii_case("router"));
+                        let has_explicit_named =
+                            !explicit_router && (agent.is_some() || provider_norm.is_some());
+                        if !has_explicit_named {
+                            return (
+                                400,
+                                "Bad Request",
+                                json!({ "error": "model requires an explicit named provider" }),
+                            );
+                        }
+                    }
                     match orch.create_bot(CreateBotParams {
                         name: name.to_string(),
                         slug: s_opt(&v, "slug").map(str::to_string),
                         description: s_opt(&v, "description").map(str::to_string),
                         access_mode,
                         workspace: PathBuf::from(ws),
-                        model: s_opt(&v, "model").map(str::to_string),
-                        provider: s_opt(&v, "provider").map(str::to_string),
+                        model: model_norm,
+                        provider: provider_norm,
                         agent,
                         role,
                         orca_account: s_opt(&v, "orca_account").map(str::to_string),
@@ -1251,12 +1319,30 @@ pub(crate) fn handle_wave45_request(
                             return (400, "Bad Request", json!({ "error": "invalid_model" }));
                         }
                     };
+                    let mut provider_field_present = false;
                     if let Some(pv) = v.get("provider") {
                         match pv {
                             Value::Null => {}
                             Value::String(raw) => {
+                                provider_field_present = true;
                                 let p = raw.trim();
+                                if p.to_ascii_lowercase().starts_with("router:") {
+                                    return (
+                                        400,
+                                        "Bad Request",
+                                        json!({
+                                            "error": "per-bot router:<profile> is not supported on bot config; use 'router' and choose a router profile per task/run or in router.json"
+                                        }),
+                                    );
+                                }
                                 if p.is_empty() || p.eq_ignore_ascii_case("auto") {
+                                    if edit_model.is_some() {
+                                        return (
+                                            400,
+                                            "Bad Request",
+                                            json!({ "error": "model requires an explicit named provider" }),
+                                        );
+                                    }
                                     clear_provider = true;
                                     clear_agent = true;
                                     clear_model = true;
@@ -1264,15 +1350,6 @@ pub(crate) fn handle_wave45_request(
                                     edit_provider = None;
                                     edit_agent = None;
                                     edit_model = None;
-                                } else if let Some(prof) = p.strip_prefix("router:") {
-                                    if let Err(e) = RouterProfile::from_str(prof.trim()) {
-                                        return (400, "Bad Request", json!({ "error": e }));
-                                    }
-                                    edit_provider = Some("router".to_string());
-                                    edit_agent = None;
-                                    edit_model = None;
-                                    clear_agent = true;
-                                    clear_model = true;
                                 } else {
                                     let canon = match jeo_bot_bots::canonicalize_session_provider(p)
                                     {
@@ -1286,6 +1363,13 @@ pub(crate) fn handle_wave45_request(
                                         }
                                     };
                                     if canon == "router" {
+                                        if edit_model.is_some() {
+                                            return (
+                                                400,
+                                                "Bad Request",
+                                                json!({ "error": "model requires an explicit named provider" }),
+                                            );
+                                        }
                                         edit_provider = Some("router".to_string());
                                         edit_agent = None;
                                         edit_model = None;
@@ -1313,6 +1397,25 @@ pub(crate) fn handle_wave45_request(
                     if let Some(ref m) = edit_model {
                         if let Err(e) = jeo_bot_policy::validate_router_model_name(m) {
                             return (400, "Bad Request", json!({ "error": e.to_string() }));
+                        }
+                        if !provider_field_present {
+                            let existing_named = !clear_provider
+                                && (edit_agent.is_some()
+                                    || orch
+                                        .show_bot(slug)
+                                        .ok()
+                                        .and_then(|b| b.provider)
+                                        .as_deref()
+                                        .is_some_and(|p| {
+                                            !p.is_empty() && !p.eq_ignore_ascii_case("router")
+                                        }));
+                            if !existing_named {
+                                return (
+                                    400,
+                                    "Bad Request",
+                                    json!({ "error": "model requires an explicit named provider" }),
+                                );
+                            }
                         }
                     }
                     let updated = orch.edit_bot(
@@ -2461,6 +2564,94 @@ mod tests {
             std::fs::read_to_string(&soul_path).unwrap(),
             "# SafeBot Orig\n"
         );
+
+        // 13. R4 L-1: reject router:<profile> and model without explicit named provider atomically
+        for (path, bad_body) in [
+            (
+                "/api/ui/bots/config",
+                json!({ "action": "edit", "bot_slug": "safebot", "access_mode": "full", "provider": "router:fast", "soul": "# Mutated\n" }),
+            ),
+            (
+                "/api/ui/bots/config",
+                json!({ "action": "edit", "bot_slug": "safebot", "access_mode": "full", "provider": "", "model": "gpt-4.1", "soul": "# Mutated\n" }),
+            ),
+            (
+                "/api/ui/bots/config",
+                json!({ "action": "edit", "bot_slug": "safebot", "access_mode": "full", "provider": "auto", "model": "gpt-4.1", "soul": "# Mutated\n" }),
+            ),
+            (
+                "/api/ui/bots/config",
+                json!({ "action": "edit", "bot_slug": "safebot", "access_mode": "full", "provider": "router", "model": "gpt", "soul": "# Mutated\n" }),
+            ),
+            (
+                "/api/ui/bots/config",
+                json!({ "action": "create", "name": "BadProf", "workspace": dir.to_string_lossy(), "provider": "router:fast" }),
+            ),
+            (
+                "/api/ui/bots/config",
+                json!({ "action": "create", "name": "BadMod", "workspace": dir.to_string_lossy(), "model": "gpt-4.1" }),
+            ),
+            (
+                "/api/ui/bots/set-provider",
+                json!({ "bot": "safebot", "provider": "router:fast" }),
+            ),
+            (
+                "/api/ui/bots/set-provider",
+                json!({ "bot": "safebot", "mode": "router:fast" }),
+            ),
+            (
+                "/api/ui/bots/set-provider",
+                json!({ "bot": "safebot", "provider": "", "model": "gpt-4.1" }),
+            ),
+            (
+                "/api/ui/bots/set-provider",
+                json!({ "bot": "safebot", "provider": "router", "model": "gpt" }),
+            ),
+            (
+                "/api/ui/bots/set-provider",
+                json!({ "bot": "safebot", "mode": "auto", "model": "gpt-4.1" }),
+            ),
+        ] {
+            let payload_s = bad_body.to_string();
+            let resp = raw_http(
+                addr,
+                &format!(
+                    "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload_s}",
+                    addr.port(),
+                    payload_s.len()
+                ),
+            );
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "R4 L-1 expected 400 for {path} {payload_s}: {resp}"
+            );
+            assert_eq!(
+                home.load_bot("safebot").unwrap().access_mode,
+                AccessMode::Readonly
+            );
+            assert_eq!(
+                std::fs::read_to_string(&soul_path).unwrap(),
+                "# SafeBot Orig\n"
+            );
+        }
+        // Empty provider + empty model clears cleanly (200); router without model saves (200).
+        for ok_body in [
+            json!({ "action": "edit", "bot_slug": "safebot", "provider": "router", "model": "" }),
+            json!({ "action": "edit", "bot_slug": "safebot", "provider": "", "model": "" }),
+        ] {
+            let s = ok_body.to_string();
+            let r = raw_http(
+                addr,
+                &format!(
+                    "POST /api/ui/bots/config HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{s}",
+                    addr.port(),
+                    s.len()
+                ),
+            );
+            assert!(r.starts_with("HTTP/1.1 200"), "R4 L-1 ok {s}: {r}");
+        }
+        assert_eq!(home.load_bot("safebot").unwrap().provider, None);
+        assert_eq!(home.load_bot("safebot").unwrap().model, None);
 
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = TcpStream::connect(addr);

@@ -698,22 +698,32 @@ async function openBotConfigDrawer() {
     if (bot.access_mode === m) o.selected = true;
     return o;
   }));
-  const origProv = (bot.provider || "").trim();
-  const origModel = (bot.model || "").trim();
+  let origProv = (bot.provider || "").trim();
+  let origModel = (bot.model || "").trim();
   const provIn = el("input", { class: "input mono", value: origProv, placeholder: "openai / anthropic / auto" });
   const modelIn = el("input", { class: "input mono", value: origModel, placeholder: "model id" });
+  const isUnpinnedProv = (p) => {
+    const low = (p || "").toLowerCase();
+    return !low || low === "auto" || low === "router";
+  };
   const applyProviderTarget = async (provVal, modelVal) => {
-    if (!provVal || provVal === "auto") {
-      await api("POST", "/api/ui/bots/set-provider", { bot: bot.slug || slug, mode: "auto" });
-    } else if (provVal.startsWith("router:")) {
-      await api("POST", "/api/ui/bots/set-provider", { bot: bot.slug || slug, mode: provVal });
+    const clearingFromNamed = Boolean(origProv) && !isUnpinnedProv(origProv) && isUnpinnedProv(provVal) && modelVal === origModel;
+    const effectiveModel = clearingFromNamed ? "" : modelVal;
+    let res;
+    if (!provVal || provVal.toLowerCase() === "auto") {
+      const body = { bot: bot.slug || slug, mode: "auto" };
+      if (effectiveModel) body.model = effectiveModel;
+      res = await api("POST", "/api/ui/bots/set-provider", body);
     } else {
-      await api("POST", "/api/ui/bots/set-provider", {
-        bot: bot.slug || slug,
-        provider: provVal,
-        model: modelVal || undefined,
-      });
+      const body = { bot: bot.slug || slug, provider: provVal };
+      if (effectiveModel) body.model = effectiveModel;
+      res = await api("POST", "/api/ui/bots/set-provider", body);
     }
+    const updated = (res && res.bot) || {};
+    origProv = (updated.provider || "").trim();
+    origModel = (updated.model || "").trim();
+    provIn.value = origProv;
+    modelIn.value = origModel;
   };
   openInspector(`${t("studioBotConfig")} · @${bot.slug || slug}`, [
     el("div", { class: "alert-banner" }, [createEnforcementBadge(false), el("span", { text: t("soulPromptNotice") })]),
@@ -764,12 +774,11 @@ async function openBotConfigDrawer() {
           const payload = { action: "edit", bot_slug: bot.slug, access_mode: amSel.value };
           // M-3: send soul ONLY when user actually edited the textarea so redacted previews never clobber SOUL.md!
           if (soulDirty) payload.soul = soulIn.value;
-          // L-1: send provider & model atomically in the single edit request so invalid providers never leave partial saves!
+          // L-1: send provider & model atomically in the single edit request so invalid providers/models never leave partial saves!
           if (provVal !== origProv || modelVal !== origModel) {
+            const clearingFromNamed = Boolean(origProv) && !isUnpinnedProv(origProv) && isUnpinnedProv(provVal) && modelVal === origModel;
             payload.provider = provVal;
-            if (provVal && provVal.toLowerCase() !== "auto" && !provVal.startsWith("router:")) {
-              payload.model = modelVal;
-            }
+            payload.model = clearingFromNamed ? "" : modelVal;
           }
           await api("POST", "/api/ui/bots/config", payload);
           showToast(t("saveOk"), "verified");

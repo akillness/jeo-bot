@@ -1694,16 +1694,19 @@ kbd.kbd {
 }
 
 /* Medium Breakpoint (768px - 1279px): Overlay Context Rail & Inspector */
+@media (min-width: 768px) and (max-width: 1279px) {
+  .canvas-header {
+    position: relative;
+    z-index: 31;
+  }
+}
+
 @media (max-width: 1279px) {
   #ade-shell {
     grid-template-columns: var(--activity-w) minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr) var(--statusbar-h);
   }
   .canvas-zone { grid-column: 2; }
-  .canvas-header {
-    position: relative;
-    z-index: 31;
-  }
   .context-rail {
     position: fixed;
     top: var(--header-h);
@@ -1754,6 +1757,8 @@ kbd.kbd {
   }
   .mobile-topbar {
     display: flex;
+    position: relative;
+    z-index: 31;
     grid-column: 1;
     grid-row: 1;
     align-items: center;

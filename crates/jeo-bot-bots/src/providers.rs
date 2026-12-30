@@ -1234,6 +1234,12 @@ impl BotOrchestrator {
         model: Option<&str>,
         account_id: Option<&str>,
     ) -> Result<jeo_bot_types::BotConfig, BotsError> {
+        if provider.trim().to_ascii_lowercase().starts_with("router:") {
+            return Err(BotsError::InvalidArg(
+                "per-bot router:<profile> is not supported on bot config; use 'router' and select router:<profile> per task/run or set default_profile in router.json"
+                    .to_string(),
+            ));
+        }
         let canonical = crate::sessions::canonicalize_session_provider(provider)?;
         let clean_model = model
             .map(str::trim)
@@ -1243,6 +1249,11 @@ impl BotOrchestrator {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        if canonical == "router" && clean_model.is_some() {
+            return Err(BotsError::InvalidArg(
+                "model requires an explicit named provider".to_string(),
+            ));
+        }
         if let Some(ref m) = clean_model {
             validate_router_model_name(m).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
         }
@@ -1261,7 +1272,7 @@ impl BotOrchestrator {
             .or_else(|| existing_bot.provider.clone());
         let switching_provider = prev_canonical.as_deref() != Some(canonical.as_str());
 
-        let mut params = EditBotParams {
+        let params = EditBotParams {
             model: clean_model.clone(),
             provider: provider_opt,
             agent: agent_opt,
@@ -1271,9 +1282,6 @@ impl BotOrchestrator {
             clear_managed_account: switching_provider && clean_acct.is_none(),
             ..Default::default()
         };
-        if canonical == "router" {
-            params.model = None;
-        }
         let updated = self.edit_bot(slug, params)?;
         if let Ok(db) = self.home.open_db() {
             let _ = db.append_audit_event(

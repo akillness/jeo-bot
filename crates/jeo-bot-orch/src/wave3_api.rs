@@ -684,6 +684,32 @@ fn handle_bot_set_provider_route(orch: &BotOrchestrator, body: &[u8]) -> ApiResp
             && prov_present
             && provider_raw.is_some_and(|p| p.is_empty() || p.eq_ignore_ascii_case("auto")));
 
+    if mode_opt.is_some_and(|m| m.to_ascii_lowercase().starts_with("router:"))
+        || provider_raw.is_some_and(|p| p.to_ascii_lowercase().starts_with("router:"))
+    {
+        return (
+            400,
+            "Bad Request",
+            json!({
+                "error": "per-bot router:<profile> is not supported on bot config; use 'router' and choose a router profile per task/run or in router.json"
+            }),
+        );
+    }
+
+    let targets_unpinned = clear_to_auto
+        || mode_opt.is_some_and(|m| m.eq_ignore_ascii_case("router"))
+        || (mode_opt.is_none()
+            && provider_raw.is_none_or(|p| {
+                p.is_empty() || p.eq_ignore_ascii_case("auto") || p.eq_ignore_ascii_case("router")
+            }));
+    if model.is_some() && targets_unpinned {
+        return (
+            400,
+            "Bad Request",
+            json!({ "error": "model requires an explicit named provider" }),
+        );
+    }
+
     if clear_to_auto {
         return match orch.edit_bot(
             slug,
@@ -718,15 +744,6 @@ fn handle_bot_set_provider_route(orch: &BotOrchestrator, body: &[u8]) -> ApiResp
                 Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
             };
         }
-        if let Some(prof) = m.strip_prefix("router:") {
-            if let Err(e) = jeo_bot_types::RouterProfile::from_str(prof.trim()) {
-                return (400, "Bad Request", json!({ "error": e }));
-            }
-            return match orch.bot_set_provider(slug, "router", None, account) {
-                Ok(bot) => (200, "OK", json!({ "bot": bot })),
-                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
-            };
-        }
         return (
             400,
             "Bad Request",
@@ -735,16 +752,6 @@ fn handle_bot_set_provider_route(orch: &BotOrchestrator, body: &[u8]) -> ApiResp
     }
 
     let provider = provider_raw.unwrap_or("");
-    if let Some(prof) = provider.strip_prefix("router:") {
-        if let Err(e) = jeo_bot_types::RouterProfile::from_str(prof.trim()) {
-            return (400, "Bad Request", json!({ "error": e }));
-        }
-        return match orch.bot_set_provider(slug, "router", None, account) {
-            Ok(bot) => (200, "OK", json!({ "bot": bot })),
-            Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
-        };
-    }
-
     match orch.bot_set_provider(slug, provider, model, account) {
         Ok(bot) => (200, "OK", json!({ "bot": bot })),
         Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
