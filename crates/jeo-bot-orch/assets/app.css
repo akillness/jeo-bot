@@ -5644,6 +5644,16 @@ textarea:focus-visible,
   }
 }
 
+@media (max-width: 480px) {
+  #needs-you-label {
+    display: none;
+  }
+
+  .topbar-bot-pill.is-beside-waiting {
+    display: none;
+  }
+}
+
 @media (max-width: 420px) {
   .topbar {
     gap: 6px;
@@ -5654,10 +5664,6 @@ textarea:focus-visible,
     font-size: 14px;
   }
 
-  #needs-you-label {
-    display: none;
-  }
-
   .sse-badge {
     padding: 0 7px;
     font-size: 10.5px;
@@ -5665,10 +5671,6 @@ textarea:focus-visible,
 
   .topbar-bot-pill {
     max-width: 90px;
-  }
-
-  .topbar-bot-pill.is-beside-waiting {
-    display: none;
   }
 }
 
