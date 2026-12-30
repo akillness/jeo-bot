@@ -1,6 +1,6 @@
 //! `/team` in the TUI: the open team runs, and the owner's answers to them.
 
-use super::{item_line, parked_tasks, questions, short, Answer, TuiRuns};
+use super::{cancelled, item_line, parked_tasks, questions, short, Answer, TuiRuns};
 use crate::team::open_runs;
 use crate::tui::render::sanitize_tui_text;
 use crate::tui::state::{TuiLang, TuiView};
@@ -64,12 +64,12 @@ impl TuiRuns {
                 app.notice = Some(e);
                 return;
             }
+            let id = &run.id;
             done = match answer {
-                Answer::Approve => say("The plan starts.", "계획을 시작합니다."),
-                Answer::Cancel => say("Cancelled:", "취소했습니다:"),
-                Answer::Part(..) => say("Your answer is noted:", "답을 전했습니다:"),
+                Answer::Approve => say("The plan starts.", "계획을 시작합니다.") + " " + id,
+                Answer::Cancel => cancelled(id, ko),
+                Answer::Part(..) => say("Your answer is noted:", "답을 전했습니다:") + " " + id,
             };
-            done += &format!(" {}", run.id);
         } else {
             let ids: Vec<&str> = open.iter().map(|r| r.id.as_str()).collect();
             done += &format!(" {}", ids.join(", "));
@@ -113,47 +113,38 @@ impl TuiRuns {
         }) else {
             return false;
         };
-        self.drop_card(app);
-        let text = card(orch, &open, app.lang == TuiLang::Ko);
         app.switch_view(TuiView::Chat);
         (app.selected_task_idx, app.body_scroll) = (at, 0);
-        app.team_answers.insert(task, text.clone());
-        self.card = Some((task, text));
+        app.team_card = Some((task, card(orch, &open, app.lang == TuiLang::Ko)));
         true
     }
 
-    /// Take the card away, unless the final answer has replaced it.
-    fn drop_card(&mut self, app: &mut TuiApp) {
-        if let Some((task, text)) = self.card.take() {
-            if app.team_answers.get(&task) == Some(&text) {
-                app.team_answers.remove(&task);
-            }
-        }
-    }
-
+    /// Keep the card up to date. It goes when no run is open, when the final answer takes its
+    /// place and when the owner looks at another task.
     pub(super) fn refresh_card(&mut self, orch: &BotOrchestrator, app: &mut TuiApp) {
-        let Some((task, old)) = self.card.clone() else {
+        let Some((task, _)) = app.team_card.take() else {
             return;
         };
-        let open = open_runs(orch).unwrap_or_default();
-        if open.is_empty() || app.team_answers.get(&task) != Some(&old) {
-            return self.drop_card(app);
+        let selected = app.tasks.get(app.selected_task_idx).map(|t| t.id);
+        if selected != Some(task) {
+            return;
         }
-        let text = card(orch, &open, app.lang == TuiLang::Ko);
-        if text != old {
-            app.team_answers.insert(task, text.clone());
-            self.card = Some((task, text));
+        let open = open_runs(orch).unwrap_or_default();
+        if open.is_empty() || app.team_answers.contains_key(&task) {
+            app.body_scroll = 0;
+        } else {
+            app.team_card = Some((task, card(orch, &open, app.lang == TuiLang::Ko)));
         }
     }
 }
 
-/// Every open run: how far it is, and what the owner can type.
+/// Every open run: what the owner can type, and how far it is. The commands come first, because
+/// a long list of parts may not fit on the screen.
 fn card(orch: &BotOrchestrator, open: &[DelegationRun], ko: bool) -> String {
     let mut out = Vec::new();
     for run in open {
         let state = run_state(run.state, ko);
         out.push(format!("{} ({state}): {}", run.id, short(&run.request)));
-        out.extend(run.items.iter().map(|i| format!("  {}", item_line(i, ko))));
         // One open run needs no name.
         let team = match open {
             [_] => "/team".to_string(),
@@ -172,6 +163,7 @@ fn card(orch: &BotOrchestrator, open: &[DelegationRun], ko: bool) -> String {
             true => format!("  멈추려면: {team} cancel"),
             false => format!("  To stop it: {team} cancel"),
         });
+        out.extend(run.items.iter().map(|i| format!("  {}", item_line(i, ko))));
     }
     out.join("\n")
 }
@@ -197,11 +189,16 @@ fn run_state(state: DelegationState, ko: bool) -> &'static str {
 mod tests {
     use super::super::tests::{home, Home};
     use super::*;
+    use crate::tui::state::FocusPane;
     use crate::tui::TuiAction;
     use crossterm::event::KeyCode;
     use jeo_bot_bots::StartRunParams;
-    use jeo_bot_store::NewDelegationItem;
-    use jeo_bot_types::{DelegationOrigin, ExecutionMode, OwnerQuestion, ThinkingLevel};
+    use jeo_bot_store::{DelegatedTaskLink, NewDelegationItem, NewTaskInput};
+    use jeo_bot_types::{
+        AgentRole, DelegationOrigin, ExecutionMode, OwnerQuestion, TaskExecutionOptions,
+        ThinkingLevel,
+    };
+    use ratatui::{backend::TestBackend, Terminal};
 
     fn tui() -> TuiApp {
         TuiApp::new(
@@ -291,6 +288,77 @@ mod tests {
         assert_eq!(said, format!("취소했습니다: {plan}"));
         let over = home.1.show_team_run(&plan).unwrap();
         assert_eq!(over.state, DelegationState::Cancelled);
+        // The end of the run is told a moment later. It must not bring back English.
+        runs.refresh(&home.1, &mut app);
+        assert_eq!(app.notice.as_deref(), Some(said.as_str()));
+        let other = home.1.cancel_team_run(&part, Some("no time"));
+        other.unwrap();
+        runs.open.push(part.clone());
+        runs.refresh(&home.1, &mut app);
+        let said = app.notice.clone().unwrap();
+        assert_eq!(said, format!("팀 작업이 취소되었습니다({part}): no time"));
+    }
+
+    /// What the terminal shows, without the borders and the gaps between them.
+    fn screen(app: &TuiApp, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::render::draw(frame, app))
+            .unwrap();
+        let cells = terminal.backend().buffer().content();
+        let rows = cells.chunks(width as usize);
+        let rows = rows.map(|row| row.iter().map(|c| c.symbol()).collect::<String>());
+        rows.collect::<Vec<_>>().join("\n")
+    }
+
+    /// The task behind a card has a prompt that is longer than the screen.
+    #[test]
+    fn the_card_is_on_the_screen() {
+        let home = home();
+        let id = run(&home, "Compare the two laptops, then write a mail about it");
+        let plan = NewTaskInput {
+            bot_slug: "jeo".into(),
+            title: "Plan".into(),
+            prompt: "You are planning work for your team.\n".repeat(80),
+            mode: "auto".into(),
+            requested_thinking: ThinkingLevel::Auto,
+            parent_task_id: None,
+            execution_options: TaskExecutionOptions {
+                role: Some(AgentRole::Chat),
+                ..TaskExecutionOptions::default()
+            },
+        };
+        let db = home.1.home.open_db().unwrap();
+        let task = db
+            .create_delegated_task(&id, DelegatedTaskLink::Plan, plan, None, None)
+            .unwrap();
+        planned(&home, &id, DelegationState::AwaitingApproval);
+
+        let (mut app, mut runs) = (tui(), TuiRuns::default());
+        typed(&home, &mut app, &mut runs, "/team");
+        for (lang, stop) in [(TuiLang::En, "To stop it:"), (TuiLang::Ko, "/team cancel")] {
+            app.lang = lang;
+            runs.refresh(&home.1, &mut app);
+            for (width, height) in [(80, 24), (110, 34)] {
+                let seen = screen(&app, width, height);
+                for part in ["1. Rename the photos", "/team approve", stop, "Compare the"] {
+                    assert!(seen.contains(part), "{part} at {width}: {seen}");
+                }
+                assert!(!seen.contains("You are planning"), "{seen}");
+            }
+        }
+        // PageDown scrolls it while the cursor is in the input line.
+        app.handle_key(KeyCode::PageDown.into());
+        assert!(!screen(&app, 80, 24).contains("1. Rename the photos"));
+
+        // Another task takes the pane back.
+        let other = home.1.submit_task_headless("jeo", "hi", Default::default());
+        app.replace_tasks(vec![other.unwrap(), task]);
+        app.focus = FocusPane::Sidebar;
+        app.handle_key(KeyCode::Up.into());
+        runs.refresh(&home.1, &mut app);
+        assert_eq!(app.team_card, None);
+        assert!(screen(&app, 80, 24).contains("Prompt:"));
     }
 
     #[test]

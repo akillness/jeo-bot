@@ -1931,10 +1931,7 @@ fn run_tui_session(
                     let queued = format!("Queued #{} {}", task.id, task.title);
                     app.notice = Some(notice.unwrap_or(queued));
                 }
-                ChatOutcome::Run(run) => {
-                    team_runs.add(&run);
-                    app.notice = Some(format!("The team works on it ({})", run.id));
-                }
+                ChatOutcome::Run(run) => team_runs.add(&run, app),
             }
             Ok(())
         }
@@ -4075,6 +4072,7 @@ VIEWS & KEYBINDINGS:
   Tab / Shift+Tab            Autocomplete slash commands or cycle pane focus
   Alt+7..9                   Jump to task #7..9 in the sidebar
   Up / Down                  Navigate tasks, confirmation choices, or scroll output
+  PageUp / PageDown          Scroll the main pane, also while you write
   Enter                      Submit prompt/command, pick item, or confirm selected task
   x                          Cancel selected non-terminal task in Sidebar
   Esc                        Close active popup or return focus to Input

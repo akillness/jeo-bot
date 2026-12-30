@@ -64,6 +64,17 @@ fn questions(run: &DelegationRun, ko: bool, approve: &str, resolve: &str) -> Vec
     run.items.iter().filter_map(ask).collect()
 }
 
+/// The reason that is stored when the owner stops a run.
+const BY_OWNER: &str = "cancelled by the owner";
+
+fn cancelled(id: &str, ko: bool) -> String {
+    if ko {
+        format!("취소했습니다: {id}")
+    } else {
+        format!("Cancelled: {id}")
+    }
+}
+
 const TEAM_USAGE: &str = "usage /team [approve | cancel | <part> done|retry|stop]";
 
 /// What the owner can say behind `/team`.
@@ -102,7 +113,7 @@ impl Answer {
     fn give(self, orch: &BotOrchestrator, id: &str) -> Result<(), String> {
         let done = match self {
             Self::Approve => orch.approve_team_run(id),
-            Self::Cancel => orch.cancel_team_run(id, Some("cancelled by the owner")),
+            Self::Cancel => orch.cancel_team_run(id, Some(BY_OWNER)),
             Self::Part(part, action) => orch.resolve_team_item(id, part, action),
         };
         done.map(drop).map_err(|e| e.to_string())
@@ -115,13 +126,16 @@ pub(crate) struct TuiRuns {
     open: Vec<String>,
     /// What was said last about each run, so that a notice appears once.
     said: BTreeMap<String, String>,
-    /// The task that shows the open runs in the main pane, and the text there.
-    card: Option<(u64, String)>,
 }
 
 impl TuiRuns {
-    pub(crate) fn add(&mut self, run: &DelegationRun) {
+    /// Follow a run that has just started, and say that it has.
+    pub(crate) fn add(&mut self, run: &DelegationRun, app: &mut TuiApp) {
         self.open.push(run.id.clone());
+        app.notice = Some(match app.lang {
+            TuiLang::Ko => format!("팀이 일을 시작했습니다: {}", run.id),
+            TuiLang::En => format!("The team works on it ({})", run.id),
+        });
     }
 
     /// Put finished answers on the screen and say what the owner must decide.
@@ -159,8 +173,15 @@ impl TuiRuns {
 fn finished(run: &DelegationRun, app: &mut TuiApp) -> String {
     let error = run.error.as_deref().map(sanitize_tui_text);
     let error = error.unwrap_or_default().replace('\n', " ");
+    let (id, ko) = (&run.id, app.lang == TuiLang::Ko);
     let Some(answer) = run.result.as_ref() else {
-        return format!("Team run {} {}: {error}", run.id, run.state);
+        let over = run.state == DelegationState::Cancelled;
+        return match ko {
+            _ if over && error == BY_OWNER => cancelled(id, ko),
+            true if over => format!("팀 작업이 취소되었습니다({id}): {error}"),
+            true => format!("팀이 일을 끝내지 못했습니다({id}): {error}"),
+            false => format!("Team run {id} {}: {error}", run.state),
+        };
     };
     let mut done = run.items.iter().rev().filter(|i| i.state == "done");
     let task = run
@@ -168,14 +189,20 @@ fn finished(run: &DelegationRun, app: &mut TuiApp) -> String {
         .or_else(|| done.find_map(|i| i.task_id))
         .or(run.plan_task_id);
     let Some(task) = task else {
-        return format!("Team run {} is done.", run.id);
+        return match ko {
+            true => format!("팀이 일을 마쳤습니다: {id}"),
+            false => format!("Team run {id} is done."),
+        };
     };
     let mut text = answer.clone();
     if !error.is_empty() {
         text += &format!("\n\n{error}");
     }
     app.team_answers.insert(task, text);
-    format!("The team is done: #{task} has the answer")
+    match ko {
+        true => format!("팀이 일을 마쳤습니다: 답변은 #{task}에 있습니다"),
+        false => format!("The team is done: #{task} has the answer"),
+    }
 }
 
 /// The team in plain chat. The bots work in this process, so it starts an executor with the
@@ -548,7 +575,11 @@ pub(super) mod tests {
         let TeamTry::Started(run) = orch.offer_to_team(Some(&exec), &chat) else {
             panic!("work for the team");
         };
-        runs.add(&run);
+        app.lang = TuiLang::Ko;
+        runs.add(&run, &mut app);
+        let started = format!("팀이 일을 시작했습니다: {}", run.id);
+        assert_eq!(app.notice.as_deref(), Some(started.as_str()));
+        app.lang = TuiLang::En;
         let end = Instant::now() + Duration::from_secs(20);
         let parked = || !parked_tasks(orch, &orch.show_team_run(&run.id).unwrap()).is_empty();
         while !parked() {
@@ -556,7 +587,7 @@ pub(super) mod tests {
             thread::sleep(POLL);
         }
         runs.command(orch, &mut app, "");
-        let card = app.team_answers.values().next().unwrap();
+        let (_, card) = app.team_card.as_ref().unwrap();
         for part in [run.id.as_str(), "/confirm "] {
             assert!(card.contains(part), "{part}: {card}");
         }
@@ -583,7 +614,7 @@ pub(super) mod tests {
         assert_eq!(app.team_answers[&task], "Tides follow the moon.");
         let notice = app.notice.unwrap();
         assert_eq!(notice, format!("The team is done: #{task} has the answer"));
-        assert!(runs.open.is_empty() && runs.card.is_none());
+        assert!(runs.open.is_empty() && app.team_card.is_none());
         exec.shutdown_and_join();
     }
 }
