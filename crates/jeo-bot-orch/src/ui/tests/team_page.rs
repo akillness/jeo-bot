@@ -6,11 +6,17 @@ use jeo_bot_types::{
     TeamRouting,
 };
 
-/// The lines `key: "value",` of one language of the team strings.
-fn team_strings(lang: &str) -> std::collections::BTreeMap<String, String> {
+type Strings = std::collections::BTreeMap<String, String>;
+
+fn team_strings(lang: &str) -> Strings {
+    strings_of("TEAM_I18N", lang)
+}
+
+/// The lines `key: "value",` of one language in one block of strings.
+fn strings_of(name: &str, lang: &str) -> Strings {
     let start = UI_APP_JS
-        .find("const TEAM_I18N = {")
-        .expect("team strings must exist");
+        .find(&format!("const {name} = {{"))
+        .unwrap_or_else(|| panic!("no block {name}"));
     let block = &UI_APP_JS[start..];
     let block = &block[..block.find("\n  };").expect("team strings must close")];
     let header = format!("\n    {lang}: {{\n");
@@ -20,7 +26,7 @@ fn team_strings(lang: &str) -> std::collections::BTreeMap<String, String> {
         + header.len();
     let part = &block[from..];
     let part = &part[..part.find("\n    }").expect("language block must close")];
-    let mut out = std::collections::BTreeMap::new();
+    let mut out = Strings::new();
     for line in part.lines() {
         let line = line.trim().trim_end_matches(',');
         let (key, value) = line
@@ -70,6 +76,10 @@ fn team_strings_exist_in_both_languages_with_the_same_placeholders() {
     let en = team_strings("en");
     let ko = team_strings("ko");
     assert!(en.len() > 300, "only {} strings found", en.len());
+    assert_same_strings(&en, &ko);
+}
+
+fn assert_same_strings(en: &Strings, ko: &Strings) {
     let en_keys: BTreeSet<_> = en.keys().collect();
     let ko_keys: BTreeSet<_> = ko.keys().collect();
     assert_eq!(
@@ -78,13 +88,34 @@ fn team_strings_exist_in_both_languages_with_the_same_placeholders() {
         "only in one language: {:?}",
         en_keys.symmetric_difference(&ko_keys).collect::<Vec<_>>()
     );
-    for (key, value) in &en {
+    for (key, value) in en {
         assert_eq!(
             placeholders(value),
             placeholders(&ko[key]),
             "{key} has other placeholders in Korean"
         );
     }
+}
+
+#[test]
+fn the_other_pages_have_the_same_strings_in_both_languages_and_use_no_unknown_one() {
+    let mut known = BTreeSet::new();
+    for name in ["I18N", "TEAM_I18N", "HOSTING_I18N"] {
+        let en = strings_of(name, "en");
+        assert_same_strings(&en, &strings_of(name, "ko"));
+        known.extend(en.into_keys());
+    }
+    let mut used = literals_after("t(\"");
+    used.extend(literals_after("tf(\""));
+    let unknown: Vec<_> = used
+        .iter()
+        .filter(|key| match key.ends_with('_') {
+            // `t("sessionWrite_" + kind)` builds the rest of the name.
+            true => !known.iter().any(|k| k.starts_with(key.as_str())),
+            false => !known.contains(*key),
+        })
+        .collect();
+    assert!(unknown.is_empty(), "used but not defined: {unknown:?}");
 }
 
 #[test]

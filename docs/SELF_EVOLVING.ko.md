@@ -4,7 +4,7 @@
 
 ## 저장소 분리 (`state.db` v10 + `kg.db` v1)
 
-- `~/.jeo-bot/state.db` (`user_version = 10`)에는 작업과 대기열 이벤트(`tasks`, `task_events`, `options_json`)가 저장됩니다. `bot_leases.lease_epoch`, `state_meta.pending_wal_scrub`, `bot_audit_events.task_id`, `tasks.kg_episode_id`와 채팅 세션, 팀 실행, 페어링한 기기 정보도 함께 저장됩니다. 이전 버전 데이터베이스는 JeoBts가 열 때 업그레이드됩니다. 팀 테이블은 [아키텍처](./ARCHITECTURE.md)에서 확인할 수 있습니다.
+- `~/.jeo-bot/state.db` (`user_version = 10`)에는 작업과 대기열 이벤트(`tasks`, `task_events`, `options_json`)가 저장됩니다. `bot_leases.lease_epoch`, `state_meta.pending_wal_scrub`, `bot_audit_events.task_id`, `tasks.kg_episode_id`와 채팅 세션, 팀 실행, 연결한 기기 정보도 함께 저장됩니다. 이전 버전 데이터베이스는 JeoBts가 열 때 업그레이드됩니다. 팀 테이블은 [아키텍처](./ARCHITECTURE.md)에서 확인할 수 있습니다.
 - `~/.jeo-bot/kg.db` (`user_version = 1`)는 물리적으로 분리된 WAL 저장소로 `busy_timeout = 10000` → `journal_mode = WAL` → `synchronous = NORMAL`, `foreign_keys = ON`, `secure_delete = ON`, `auto_vacuum = INCREMENTAL`, `wal_autocheckpoint = 1000`, `journal_size_limit = 8388608`, `max_page_count = 65536`(256 MiB 하드 상한) 순서로 열립니다.
 - 모든 FTS5 인덱스(`kg_fts`, `episodic_fts`, `code_chunks_fts`, `skill_catalog_fts`)는 SQLite 트리거 전용으로 동기화되며 Rust 코드에서 직접 `DELETE FROM <fts>`를 실행하지 않습니다.
 - `jeo-bot-kg`는 `rusqlite`(bundled)만 의존하며 `ureq` 의존성이 전혀 없습니다. 임베딩·리랭크는 trait(`EmbeddingProvider`, `RerankClient`)으로 주입합니다.

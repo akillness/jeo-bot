@@ -592,6 +592,9 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
                 public_origin: flag_value(rest, "--public-origin"),
                 shutdown: host::stop_flag()?,
             };
+            for summary in orch.channel_list().unwrap_or_default() {
+                warn_about_channel(&orch, &summary.channel);
+            }
             serve_with(home, cfg, options).map_err(|e| e.to_string())
         }
         "service" => host::handle_service(&home, rest),
@@ -734,6 +737,7 @@ fn handle_channel(orch: &BotOrchestrator, args: &[String]) -> Result<(), String>
                 );
                 print_channel_env_status(&summary.channel, &summary.env_status);
             }
+            warn_about_channel(orch, &summary.channel);
             Ok(())
         }
         "list" => {
@@ -900,6 +904,12 @@ fn handle_channel(orch: &BotOrchestrator, args: &[String]) -> Result<(), String>
                 .transpose()?;
             let dry_run = has_flag(rest, "--dry-run");
             let ask_opts = parse_ask_options(rest)?;
+            // A dry run asks no AI, and `--provider` replaces the one of the bot.
+            if !dry_run && ask_opts.provider.is_none() {
+                if let Ok(summary) = orch.channel_show(&name) {
+                    warn_about_channel(orch, &summary.channel);
+                }
+            }
             let report = orch
                 .channel_listen(
                     &name,
@@ -930,6 +940,20 @@ fn handle_channel(orch: &BotOrchestrator, args: &[String]) -> Result<(), String>
             Ok(())
         }
         other => Err(format!("unknown channel subcommand '{other}'")),
+    }
+}
+
+/// Say it now when the bot of a channel cannot answer strangers, not only when one writes.
+fn warn_about_channel(orch: &BotOrchestrator, channel: &jeo_bot_types::ChannelConfig) {
+    if let Some(problem) = orch.channel_problem_now(channel) {
+        eprintln!("warning: {}", problem.text(&channel.name));
+    }
+}
+
+/// The same after a bot was changed, for every channel it serves.
+fn warn_about_channels_of(orch: &BotOrchestrator, bot: &str) {
+    for (channel, problem) in orch.channel_problems_of_bot(bot) {
+        eprintln!("warning: {}", problem.text(&channel));
     }
 }
 
@@ -3727,6 +3751,7 @@ fn handle_bot_edit(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
             bot.slug, bot.access_mode, bot.paused
         );
     }
+    warn_about_channels_of(orch, &bot.slug);
     Ok(())
 }
 
@@ -4493,6 +4518,7 @@ fn handle_setup_io<R: BufRead, W: Write>(
                     require_mention: true,
                 })
                 .map_err(|e| e.to_string())?;
+            warn_about_channel(orch, &summary.channel);
             bound_channel = Some(summary.channel.name);
         }
     }

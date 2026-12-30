@@ -8,9 +8,9 @@ use jeo_bot_types::TeamConfigFile;
 /// As many newer runs as the page lists.
 const TEAM_PAGE_RUNS_IN_TEST: usize = 20;
 
-struct Server {
+pub(super) struct Server {
     base: PathBuf,
-    home: BotHome,
+    pub(super) home: BotHome,
     addr: SocketAddr,
     token: String,
     csrf: String,
@@ -20,7 +20,7 @@ struct Server {
 }
 
 impl Server {
-    fn start(tag: &str) -> Self {
+    pub(super) fn start(tag: &str) -> Self {
         let (base, home, addr, token, shutdown, handle, exec) = setup_ui_home(tag);
         let csrf = fetch_csrf_bearer(addr, &token);
         Self {
@@ -43,13 +43,13 @@ impl Server {
         (server, demo)
     }
 
-    fn post(&self, path: &str, body: &Value) -> (u16, Value) {
+    pub(super) fn post(&self, path: &str, body: &Value) -> (u16, Value) {
         let resp = post_json_with_csrf(self.addr, path, &self.token, &self.csrf, body);
         assert_security_headers(&resp);
         (http_status(&resp), http_json_body(&resp))
     }
 
-    fn get(&self, path: &str) -> (u16, Value) {
+    pub(super) fn get(&self, path: &str) -> (u16, Value) {
         let resp = get_with_bearer(self.addr, path, &self.token);
         assert_security_headers(&resp);
         (http_status(&resp), http_json_body(&resp))
@@ -580,4 +580,164 @@ fn a_personality_with_a_secret_in_it_is_not_editable_in_the_browser() {
     let (_, got) = server.get("/api/ui/bots/sec");
     assert_eq!(got["soul_editable"], false);
     assert!(!got.to_string().contains("ghp_TESTSECRET"), "{got}");
+}
+
+#[test]
+fn the_owner_sets_both_folders_of_a_bot_in_the_editor() {
+    let server = Server::start("folders");
+    let folder = |name: &str| {
+        let dir = server.base.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::canonicalize(dir).unwrap()
+    };
+    let (notes, app) = (folder("notes"), folder("projects/app"));
+    let save = |body: Value| server.post("/api/ui/bots/sec/config", &body);
+    let bot = || server.home.load_bot("sec").unwrap();
+    let show = |path: &Path| path.to_string_lossy().into_owned();
+
+    let (status, got) = save(json!({ "workspace": show(&notes), "coding_workspace": show(&app) }));
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(bot().workspace, show(&notes));
+    assert_eq!(bot().coding_workspace, Some(show(&app)));
+    assert_eq!(
+        bot().access_mode,
+        AccessMode::Readonly,
+        "a folder gives no right"
+    );
+    // The editor needs the whole path, or it could not be corrected.
+    let (_, got) = server.get("/api/ui/bots/sec");
+    assert_eq!(got["folders"]["workspace"], json!(show(&notes)));
+    assert_eq!(got["folders"]["coding_workspace"], json!(show(&app)));
+    assert_eq!(got["folders"]["can_code"], true);
+    assert_eq!(got["folders"]["locked"], false);
+    // Lists go to every open page, so they keep the short form.
+    assert_eq!(got["bot"]["coding_workspace"], ".../app");
+
+    let (status, _) = save(json!({ "name": "Mina" }));
+    assert_eq!(status, 200);
+    assert_eq!(
+        bot().coding_workspace,
+        Some(show(&app)),
+        "not sent, so kept"
+    );
+    for empty in [json!(""), Value::Null] {
+        save(json!({ "coding_workspace": show(&app) }));
+        let (status, _) = save(json!({ "coding_workspace": empty }));
+        assert_eq!(status, 200);
+        assert_eq!(bot().coding_workspace, None);
+    }
+
+    // The CSRF token is needed here like everywhere.
+    let body = json!({ "coding_workspace": show(&app) }).to_string();
+    let resp = send_http(
+        server.addr,
+        &format!(
+            "POST /api/ui/bots/sec/config HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            server.addr.port(),
+            server.token,
+            body.len()
+        ),
+    );
+    assert_eq!(http_status(&resp), 403, "{resp}");
+    assert_eq!(bot().coding_workspace, None);
+}
+
+#[test]
+fn a_folder_that_is_refused_is_named_with_its_field_and_a_reason() {
+    let server = Server::start("folders-bad");
+    let base = fs::canonicalize(&server.base).unwrap();
+    let before = server.home.load_bot("sec").unwrap();
+    let file = base.join("note.txt");
+    fs::write(&file, "x").unwrap();
+    let path = |p: PathBuf| p.to_string_lossy().into_owned();
+    let mut cases = vec![
+        ("projects/app".to_string(), "relative"),
+        ("../app".to_string(), "relative"),
+        (path(base.join("nowhere")), "missing"),
+        (path(file), "not_a_folder"),
+        ("/".to_string(), "protected"),
+        ("/etc".to_string(), "protected"),
+        ("~".to_string(), "protected"),
+        // The settings of JeoBts, and the folder around them.
+        (path(server.home.root.clone()), "protected"),
+        (path(server.home.bot_dir("sec")), "protected"),
+        (path(base.clone()), "protected"),
+        (format!("/tmp/{}", server.token), "token"),
+    ];
+    #[cfg(unix)]
+    {
+        let link = base.join("looks-harmless");
+        std::os::unix::fs::symlink(server.home.bot_dir("sec"), &link).unwrap();
+        cases.push((path(link), "protected"));
+    }
+    for field in ["workspace", "coding_workspace"] {
+        for (folder, reason) in &cases {
+            let (status, got) = server.post(
+                "/api/ui/bots/sec/config",
+                &json!({ field: folder, "name": "X" }),
+            );
+            assert_eq!(status, 400, "{field} {folder}: {got}");
+            assert_eq!(got["field"], field, "{folder}: {got}");
+            assert_eq!(got["reason"], *reason, "{field} {folder}: {got}");
+            assert!(got["error"].as_str().is_some_and(|e| !e.is_empty()));
+        }
+        let (status, got) = server.post("/api/ui/bots/sec/config", &json!({ field: 3 }));
+        assert_eq!((status, &got["reason"]), (400, &json!("type")));
+    }
+    let (status, got) = server.post("/api/ui/bots/sec/config", &json!({ "workspace": "" }));
+    assert_eq!((status, &got["reason"]), (400, &json!("empty")));
+    assert_eq!(
+        server.home.load_bot("sec").unwrap(),
+        before,
+        "nothing was saved"
+    );
+
+    // The stored folder was deleted: the editor says so at the field, and a new one repairs it.
+    fs::remove_dir_all(&before.workspace).unwrap();
+    let (status, got) = server.post("/api/ui/bots/sec/config", &json!({ "name": "Mina" }));
+    assert_eq!((status, &got["reason"]), (400, &json!("missing")), "{got}");
+    assert_eq!(got["field"], "workspace");
+    let fresh = base.join("fresh");
+    fs::create_dir_all(&fresh).unwrap();
+    let body = json!({ "name": "Mina", "workspace": path(fresh) });
+    assert_eq!(server.post("/api/ui/bots/sec/config", &body).0, 200);
+}
+
+#[test]
+fn the_folders_of_a_full_access_bot_stay_a_matter_of_the_command_line() {
+    let server = Server::start("folders-full");
+    let app = server.base.join("app");
+    fs::create_dir_all(&app).unwrap();
+    let mut bot = server.home.load_bot("sec").unwrap();
+    bot.access_mode = AccessMode::Full;
+    let bot = server.home.save_bot(&bot).unwrap();
+    for field in ["workspace", "coding_workspace"] {
+        // Lower access in the same request does not open the door either.
+        let body = json!({ field: app.to_string_lossy(), "access_mode": "worktree-write" });
+        let (status, got) = server.post("/api/ui/bots/sec/config", &body);
+        assert_eq!(status, 403, "{got}");
+        assert_eq!(got["reason"], "full_access");
+    }
+    assert_eq!(server.home.load_bot("sec").unwrap(), bot);
+    let (_, got) = server.get("/api/ui/bots/sec");
+    assert_eq!(got["folders"]["locked"], true);
+}
+
+#[test]
+fn the_team_page_knows_which_bots_have_no_folder_for_code() {
+    let server = Server::start("folders-team");
+    let (_, page) = server.get("/api/ui/team");
+    assert_eq!(
+        page["no_coding_folder"],
+        json!([]),
+        "a project folder is set"
+    );
+    // A folder inside the settings of JeoBts stands for every protected one.
+    let mut bot = server.home.load_bot("sec").unwrap();
+    bot.coding_workspace = Some(server.home.root.to_string_lossy().into_owned());
+    server.home.save_bot(&bot).unwrap();
+    let (_, page) = server.get("/api/ui/team");
+    assert_eq!(page["no_coding_folder"], json!(["sec"]));
+    let (_, got) = server.get("/api/ui/bots/sec");
+    assert_eq!(got["folders"]["can_code"], false);
 }

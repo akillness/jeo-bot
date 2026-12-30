@@ -2,10 +2,10 @@
 //! the `team` block of the live payload and the profile fields of the bot editor.
 
 use super::{
-    build_bot_summary, contains_active_token, is_safe_path_id, make_orch, map_bots_error,
-    parse_json_object, parse_optional_opt_string_field, parse_optional_string_list_field,
-    redact_workspace_display, sanitize_and_redact_text, scrub_ui_text_with_workspaces,
-    write_ui_json_scrub, UiServerState,
+    bot_folders, build_bot_summary, contains_active_token, is_safe_path_id, make_orch,
+    map_bots_error, parse_json_object, parse_optional_opt_string_field,
+    parse_optional_string_list_field, redact_workspace_display, sanitize_and_redact_text,
+    scrub_ui_text_with_workspaces, write_ui_json_scrub, UiServerState,
 };
 use jeo_bot_bots::{
     BotOrchestrator, BotsError, ChatOutcome, EditBotParams, StartRunParams, TeamWorkerOverview,
@@ -132,6 +132,12 @@ impl Request<'_> {
             "config": config,
             "workers": workers,
             "templates": team_templates(),
+            // Bots that may not change files where they work now, whatever their access is.
+            "no_coding_folder": bots
+                .iter()
+                .filter(|b| !bot_folders::can_code_in_its_folder(&self.orch.home, b))
+                .map(|b| b.slug.as_str())
+                .collect::<Vec<_>>(),
             "runs": listed_runs(&runs, &bots),
             "executor_live": self.ui_state.executor.is_some(),
             "dry_run": self.ui_state.dry_run,
@@ -426,9 +432,10 @@ pub(crate) fn handle_bot_detail(
     stream: &TcpStream,
     ui_state: &UiServerState,
     slug: &str,
+    is_owner: bool,
     server_token: &str,
 ) -> Result<(), std::io::Error> {
-    let answer = bot_detail(home, ui_state, slug, server_token);
+    let answer = bot_detail(home, ui_state, slug, is_owner, server_token);
     let (status, reason, payload) = match answer {
         Ok(payload) => (200, "OK", payload),
         Err((status, reason, msg)) => (status, reason, json!({ "error": msg })),
@@ -440,6 +447,7 @@ fn bot_detail(
     home: &BotHome,
     ui_state: &UiServerState,
     slug: &str,
+    is_owner: bool,
     server_token: &str,
 ) -> Result<Value, HttpError> {
     if jeo_bot_policy::validate_bot_slug(slug).is_err() {
@@ -488,6 +496,7 @@ fn bot_detail(
             .as_ref()
             .map(|dirs| dirs.iter().map(|d| redact_workspace_display(d)).collect::<Vec<_>>()),
         "allow_mcp_in_readonly": bot.allow_mcp_in_readonly,
+        "folders": bot_folders::for_editor(home, &bot, is_owner),
     }))
 }
 

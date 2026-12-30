@@ -21,6 +21,10 @@ You need a working sign-in or API key first. If you have none yet, run `jbs logi
 5. Type a request under **Try it** and press **Show who takes it**. Nothing runs yet. You see which bot would get the work, and why.
 6. Press **Run with the team**, or go to the chat and write to the host bot.
 
+![Team page: the settings and members, and "Try it" shows that Tok would take a reply to a customer](./assets/ui-team-settings.gif)
+
+*Step 5: who would take a request. Nothing runs yet.*
+
 ### On the Command Line
 
 ```bash
@@ -77,6 +81,10 @@ You can also use your own bots. A team can have up to 16 worker bots. The host b
 6. **You get one final answer.** If something was left out, the answer says so in a list called "Not finished:". JeoBts adds that list itself, so a model cannot leave it out.
 
 If the request had only one part, you get the answer of that bot unchanged.
+
+![Chat with Jeo: a request with three jobs goes to Nubi, Tok and Kkom, each part shows its state, and one final answer follows](./assets/ui-team.gif)
+
+*The same in the chat of the Web UI. A stand-in program wrote the answers for this recording, not a real model.*
 
 Only plain messages to the host bot go to the team. If you choose a fixed model, an account or a coding agent for a message, the host bot answers it alone. If the team cannot start for any reason, the host bot still answers and tells you why in one line.
 
@@ -159,14 +167,20 @@ A bot changes files only when all of this is true:
 2. The bot itself is not read-only.
 3. **You confirm the part.** This step is always there. No setting turns it off.
 
-To let Dalkak write code in one of your projects, put your own folder into the first command. The folder must exist:
+A starter bot such as Dalkak is read-only and has no project folder. Its own folder, `~/.jeo-bot-workspaces/team`, is only for chatting and is refused for code. So give it one of your projects. The folder must exist.
+
+**In the Web UI**, on the computer that runs JeoBts:
+
+1. On the Team page, open Dalkak and turn on **May change files**. The bot editor opens at the setting that is missing.
+2. Under **Access**, choose that it may change files. Under **Project folder for code**, enter your folder, for example `~/projects/my-app`. Save.
+3. Save the team too.
+
+**On the command line**, put your own folder into the first command:
 
 ```bash
 jbs edit dalkak --access worktree-write --coding-workspace ~/projects/my-app
 jbs team add dalkak --allow-coding
 ```
-
-Without `--coding-workspace`, a starter bot works in `~/.jeo-bot-workspaces/team`. That folder is empty at first and has none of your projects.
 
 Before the part starts, you see the coding agent, the folder and the full text that the bot will get. If that text contains words from another bot, it says so. Read those words as information, not as orders.
 
@@ -406,7 +420,7 @@ There is one more safety rule for Discord and Slack. A person in a channel may w
 | "Sign-in or provider trouble" or "Sign-in needed" | Check the sign-in with `jbs auth status`, then sign in again with `jbs login` |
 | "No AI is connected" | Nothing is signed in, there is no API key and no local model. Run `jbs login`, or press **Connect an AI** on the Team page |
 | The coder writes text and changes no files | It may not change files, or **Who splits the request** is set to split only lists. See [Before Files Change](#before-files-change) |
-| The coder cannot find your project | It works in another folder. Set yours with `jbs edit <bot> --coding-workspace <folder>` |
+| The coder cannot find your project | It works in another folder. Set yours under **Project folder for code** in the bot editor, or with `jbs edit <bot> --coding-workspace <folder>` |
 | A run stands still | It probably waits for you. Run `jbs team show <run> --wait`, or look at the pages **Team** and **Tasks & Queue** |
 | "This page only watches" | This `jbs ui` was started with `--no-executor`, or you use `jbs serve`. Start `jbs ui` without that option |
 | "Too many runs are open" | Finish or cancel runs that wait for you: `jbs team runs`, then `jbs team cancel <run>` |

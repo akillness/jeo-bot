@@ -21,7 +21,7 @@ flowchart LR
     end
 
     subgraph Storage["분리된 SQLite WAL 저장소"]
-        StateDB["state.db v10 (작업, 팀 실행, 페어링 기기, 룸, 메모리, 감사)"]
+        StateDB["state.db v10 (작업, 팀 실행, 연결 기기, 룸, 메모리, 감사)"]
         KgDB["kg.db v1 (온톨로지, Ring-16, 스킬 HITL, 코드 인덱스)"]
     end
 

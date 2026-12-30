@@ -31,7 +31,7 @@ New in `0.0.4`: the bot team, use from your phone, and installers for macOS, Win
 
 `JeoBts` is written in zero-`unsafe` Rust 2021 and follows the domain structure of [`jeo-code`](https://github.com/akillness/jeo-code).
 
-> **About the pictures**: the mascot and the bot team are illustrations. The GIFs further down are recordings of the running app. They were made before the Team page existed, so your menu shows one entry more.
+> **About the pictures**: the mascot and the bot team are illustrations. The GIFs further down are recordings of the running app. In the ones with the bot team, a stand-in program answers instead of a real model, so real answers look different.
 
 ## A team of bots
 
@@ -60,9 +60,13 @@ jbs team run "Help us move to a new notes app:
 
 Leave out `--dry-run` for the real work. Jeo writes the plan, Nubi compares the apps, Jaekkak turns the switch into dates and steps, and Tok drafts the email. Jeo then puts the three results into one answer. In a real run Jeo decides how to split the request, so the parts can differ from the test.
 
-**In the browser**: start `jbs ui`, open the address it prints and sign in with the token below it. Open **Team** (key `9`), add the starter bots, switch on **Use the team** and save.
+**In the browser**: start `jbs ui`, open the address it prints and sign in with the token below it. **Get started** on the first page leads you through three steps: connect an AI, add the starter bots on the **Team** page (key `9`, then switch on **Use the team** and save), and talk to Jeo.
 
 From then on you can simply write to Jeo, in the browser, with `jbs tui --bot jeo` or with `jbs chat --bot jeo --live`.
+
+![Chat with Jeo in the browser: a request with three jobs goes to Nubi, Tok and Kkom, each part shows its state, and one final answer follows](./docs/assets/ui-team.gif)
+
+*One request, three bots, one answer. A stand-in program wrote the answers for this recording, not a real model.*
 
 | Bot | Korean name | Job | Give it |
 |---|---|---|---|
@@ -470,29 +474,29 @@ The sidebar has a bot switcher (`+ Bot`), your active sessions and **9 menus**. 
 
 **Devices & hosting** is part of **Providers & JEV**. Confirmation buttons count from `[1]`, like `jbs tasks confirm <id> 1` and `/confirm` in the TUI. Only the REST field `choice_index` counts from 0. Switch **Light/Dark/Auto**, **Framed/Compact** and **EN/KO** at the bottom of the sidebar.
 
-> **Capture note**: All Web UI GIFs below were recorded live, before the Team page was added, against a real local `jbs ui` instance (no `--dry-run`, no mock provider, no synthetic data) using real logged-in CLI agents (`agy-cli` / `claude-cli`), the live local JEV gateway (`advisory` mode), real `tmux` backend detection, and real `jbs evolve cua-eval` receipts in an isolated temporary home. The pointer dot marks clicks.
+> **About these recordings**: they show the real page. The answers come from a stand-in program for the `codex` command, not from a real model, and nothing was sent to Slack.
 
-![JeoBts Sessions and Bot Orchestrator: live tmux backend, per-session Direct/Discord/Slack/Room management](./docs/assets/ui-orchestrator.gif)
+![Bot Sessions page: a new session is created, the list is filtered by rooms, and the bots and rooms follow below](./docs/assets/ui-orchestrator.gif)
 
-*Sessions & Orchestrator: live `tmux` backend strip, Direct/Discord/Slack/Room session filters, inline model/thinking controls, and workspace switcher.*
+*Bot Sessions: your chats, rooms and channel sessions as cards. Create one, filter the list, or write from the card.*
 
-![JeoBts Discord and Slack Channels: dynamic webhook ingress, env readiness matrix, live polling controls](./docs/assets/ui-channels.gif)
+![Discord and Slack page: a Slack channel is connected, and its card says that the bot cannot answer there yet and what to do](./docs/assets/ui-channels.gif)
 
-*Discord & Slack: dynamic HMAC-SHA256/Ed25519 webhook ingress URLs, env-var readiness matrix, cursor-preserving edit, live polling controls, and real `Test`.*
+*Discord & Slack: connect a channel with the names of environment variables. If its bot may not answer strangers, the card says why and leads you to the right setting.*
 
-![JeoBts web dashboard: sending a live prompt, approving a confirmation-gated task, and switching to a multi-bot room](./docs/assets/ui-chat.gif)
+![Chat page: a question gets an answer, a second task waits for a confirmation, and then a room with several bots opens](./docs/assets/ui-chat.gif)
 
-*Chat & Rooms: live prompt & SSE reply, a **Require confirm** task pausing for `[1]` approval and running live, and switching to a multi-bot room.*
+*Chat & Rooms: ask, confirm a task with **Require confirm** by pressing `[1]`, and switch to a room with several bots.*
 
-![JeoBts Tasks and Queue: inspecting a live task and opening the Task Inspector](./docs/assets/ui-tasks.gif)
+![Tasks page: a search narrows the list, and Inspect opens the details of a task](./docs/assets/ui-tasks.gif)
 
-*Tasks & Queue: KPI filters, search, live status badges, and **Inspect** opening the Task Inspector.*
+*Tasks & Queue: what waits for you comes first. Search, filter, and open **Inspect** for the details.*
 
 <p align="center">
-  <img src="./docs/assets/ui-mobile-ko.gif" alt="JeoBts mobile web UI in Korean bright mode: bottom navigation, Discord/Slack channels, collapsible chat options, and drawer" width="320" />
+  <img src="./docs/assets/ui-mobile-ko.gif" alt="JeoBts on a phone in Korean: a request in the chat with Jeo goes to three bots, and the final answer follows" width="320" />
 </p>
 
-*Mobile (`390×844`, KO, bright Orca mode): bottom nav bar, tappable `@secretary` pill, collapsible `옵션` composer controls, and slide-over drawer.*
+*On a phone, in Korean: the same request to the team. Here, too, a stand-in program answers.*
 
 ### Self-Evolving & JEV Control Views (`jbs evolve`)
 
@@ -517,6 +521,8 @@ jbs evolve kg rollback secretary --version 1
 jbs evolve jev status
 jbs evolve jev shadow-report
 ```
+
+> **About these recordings**: these four are older. They were made before the Team page was added, with real signed-in agents and a local JEV gateway. Your menu shows one entry more, and **Providers & JEV** now starts with **Connect an AI**. The pointer dot marks clicks.
 
 ![JeoBts Skills HITL: real empty state with owner-gated promotion controls](./docs/assets/ui-skills.gif)
 

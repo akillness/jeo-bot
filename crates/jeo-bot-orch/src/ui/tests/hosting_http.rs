@@ -1228,3 +1228,43 @@ fn schedules_and_listeners_run_only_when_switched_on() {
     assert!(state.all_listener_snapshots().is_empty());
     let _ = fs::remove_dir_all(base);
 }
+
+#[test]
+fn a_paired_device_neither_sees_nor_changes_the_folders_of_a_bot() {
+    let s = Server::start("folders");
+    let owner = s.owner();
+    s.set_public(&owner, Some(PUBLIC));
+    let (phone, _) = s.pair(&owner, "phone");
+    let visitor = browser_from(&s.public(
+        "POST",
+        "/api/ui/auth",
+        None,
+        Some(&json!({ "token": s.token })),
+    ));
+    let before = s.home.load_bot("sec").unwrap();
+    let app = s.base.join("app");
+    fs::create_dir_all(&app).unwrap();
+    let body = json!({ "workspace": app, "coding_workspace": app });
+    for who in [&phone, &visitor] {
+        let resp = s.public("GET", "/api/ui/bots/sec", Some(who), None);
+        assert_eq!(http_status(&resp), 200, "{resp}");
+        assert_eq!(http_json_body(&resp)["folders"], Value::Null);
+        assert!(!resp.contains(&before.workspace), "{resp}");
+        let resp = s.public("GET", "/api/ui/state", Some(who), None);
+        assert_eq!(http_json_body(&resp)["is_owner"], false);
+        let resp = s.public("POST", "/api/ui/bots/sec/config", Some(who), Some(&body));
+        assert_eq!(http_status(&resp), 403, "{resp}");
+    }
+    assert_eq!(s.home.load_bot("sec").unwrap(), before);
+
+    let resp = s.local("GET", "/api/ui/state", &owner, None);
+    assert_eq!(http_json_body(&resp)["is_owner"], true);
+    let resp = s.local("GET", "/api/ui/bots/sec", &owner, None);
+    assert_eq!(
+        http_json_body(&resp)["folders"]["workspace"],
+        json!(before.workspace)
+    );
+    let resp = s.local("POST", "/api/ui/bots/sec/config", &owner, Some(&body));
+    assert_eq!(http_status(&resp), 200, "{resp}");
+    s.stop();
+}

@@ -421,6 +421,9 @@ pub fn handle_provider_io<R: BufRead, W: Write>(
                     res.provider, res.model, res.kind, res.router_path
                 );
             }
+            if let Some(bot) = &res.bot_slug {
+                crate::warn_about_channels_of(orch, bot);
+            }
             Ok(())
         }
         "models" => {

@@ -62,6 +62,11 @@ impl TeamHub {
         let (at, snapshot) = guard.as_ref()?;
         (at.elapsed() < LOGINS_MAX_AGE).then(|| Arc::clone(snapshot))
     }
+
+    /// The last login check of this process, however old. Good enough for a hint on a page.
+    pub(crate) fn last_logins(&self) -> Option<Arc<LoginRouterSnapshot>> {
+        lock(&self.logins).as_ref().map(|(_, s)| Arc::clone(s))
+    }
 }
 
 impl BotOrchestrator {

@@ -4,7 +4,7 @@ All notable changes to `JeoBts` (formerly `jeo-bot`) are documented in this file
 
 ## [0.0.4] - 2026-12-31
 
-JeoBts bots can now work as a team, keep running in the background and be used from your phone. Installers replace the manual download. **Before you update:** `state.db` moves to schema version 10. Version 0.0.3 cannot open it afterwards, so copy `~/.jeo-bot` first if you may want to go back.
+JeoBts bots can now work as a team, keep running in the background and be used from your phone. Installers replace the manual download. **Before you update:** `state.db` moves to schema version 11. Version 0.0.3 cannot open it afterwards, so copy `~/.jeo-bot` first if you may want to go back.
 
 ### New
 
@@ -17,6 +17,9 @@ JeoBts bots can now work as a team, keep running in the background and be used f
 - **Installers**: `.pkg` for macOS, a setup program for Windows, `.deb` and `.tar.gz` for Linux, and install scripts for all three. Linux ARM64 and Windows ARM64 are new. The installers are not signed yet, so the system asks before the first start.
 - **Bun and npm need no manual download any more**: The first `jbs` fetches the program of the same version once and checks its size and SHA-256. The package still has no `postinstall` script. On macOS and Linux it also works with Bun alone.
 - **Pictures and personality for bots**: The bot editor in the Web UI, and `--avatar`, `--soul-file`, `--skills`, `--tools` and `--clear` on the command line.
+- **Project folder in the bot editor**: Set the project folder and the working folder of a bot in the Web UI, on the computer that runs JeoBts. If you allow a team member to change files and something is missing, the editor opens at that field.
+- **Get started**: The first page of the Web UI leads through three steps: connect an AI, add the starter bots, talk to Jeo. You can hide them.
+- **Early warning for channels**: `jbs channel add`, `jbs channel listen`, `jbs edit` and the channel card in the Web UI say at once when a bot cannot answer in its channel, which agents are the reason, and what to change.
 - **A key for other programs**: `jbs proxy-key` prints a key that opens only the model routes of `jbs serve`. Use it instead of the token in `daemon.token`, which opens everything.
 
 ### Changed
@@ -24,6 +27,8 @@ JeoBts bots can now work as a team, keep running in the background and be used f
 - **People in Discord and Slack channels never chat with an agent that has tools.** Bots answer them through `claude`, `pi`, `jeo` or an API provider. If a bot in a channel is fixed to `codex`, `agy`, `gemini` or `opencode`, give it one of those instead.
 - **Programs cannot confirm for you**: `owner_confirmed` is ignored on `/rpc`. Confirm in the Web UI, the TUI or with `jbs`.
 - **`jbs`, `jbs chat` and the Web UI open the host of your team** when you name no bot, else `secretary`, else the first bot. The Web UI starts in the language of your browser.
+- **Clearer buttons for channel sessions**: **Post to channel** posts your text, **Ask the bot** takes it to the chat, and **Answer new messages** lets the bot answer in the channel. Several other texts now say what really happens.
+- **Providers & JEV starts with Connect an AI.** The Korean guides now say "연결 코드" like the page.
 - **The launcher prefers the program of its own version.** Older files in `~/.jeo-bot/bin` no longer win over it. `JEO_BOT_BIN` still does.
 
 ### Fixed
@@ -38,7 +43,7 @@ JeoBts bots can now work as a team, keep running in the background and be used f
 - **Follow-up tasks wait for the task before them**, so they see its answer. Tasks are no longer marked as failed because the computer was asleep.
 - **Rooms**: A slow or failing bot no longer keeps the others from answering. The history shows the latest messages instead of the oldest ones.
 - **Channels**: A message that can never be answered no longer blocks the ones after it. A repeated message asks only the bots that failed. Slack threads that a bot has answered in are followed.
-- **Web UI**: Cards show the current state while you use them, and buttons keep the focus when events arrive. Switching bots or sessions leaves the open room. Bots that were removed elsewhere disappear with their open session. Open tasks and rooms are loaded again after a lost connection.
+- **Web UI**: Cards show the current state while you use them, and buttons keep the focus when events arrive. Switching bots or sessions leaves the open room. Session cards keep the order of the list. Bots that were removed elsewhere disappear with their open session. Open tasks and rooms are loaded again after a lost connection.
 
 ## [0.0.3] - 2026-12-29
 
