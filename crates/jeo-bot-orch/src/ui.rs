@@ -2206,11 +2206,14 @@ fn card_text(raw: &str) -> String {
 }
 
 /// Whether this field of a waiting task, or of the event that asks about it, went through
-/// `card_text`. The scrubbers below would hide words that the agent gets.
+/// `card_text`. The scrubbers below would hide words that the agent gets. A part of a team run
+/// has a title and may wait too, but it is not a card.
 fn is_card_field(object: &Map<String, Value>, key: &str) -> bool {
     let is = |field: &str| object.get(field).and_then(Value::as_str) == Some("needs_confirm");
     match key {
-        "title" | "prompt" | "confirm_question" | "confirm_card" => is("state"),
+        "title" | "prompt" | "confirm_question" | "confirm_card" => {
+            is("state") && object.contains_key("confirm_question")
+        }
         "message" | "payload_json" => is("event_kind"),
         _ => false,
     }

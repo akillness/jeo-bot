@@ -116,6 +116,16 @@ fn a_waiting_card_shows_every_word_that_the_agent_gets() {
     );
 }
 
+/// Nobody says yes to the list of parts, so it hides what every other text on the page hides.
+#[test]
+fn the_title_of_a_waiting_part_is_no_card() {
+    let title = "Use sk-ant- api03-abcdefghijklmnopqrstuvwxyz";
+    let part = json!({ "state": "needs_confirm", "title": title });
+    let hidden = sanitize_and_redact_text(title, None);
+    assert!(!hidden.contains("abcdefghij"), "{hidden}");
+    assert_eq!(sanitize_and_redact_json(&part, None)["title"], hidden);
+}
+
 /// A card made by an older version may have text with hidden characters, or only its start.
 #[test]
 fn a_card_of_an_older_version_shows_the_whole_text_too() {
