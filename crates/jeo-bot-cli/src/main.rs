@@ -2018,6 +2018,7 @@ fn run_tui_session(
                 )
                 .map_err(|e| e.to_string())?;
             chat.restart(Some(task.id));
+            app.show_sent(&task);
             app.notice = Some(format!("Follow-up #{} -> parent #{task_id}", task.id));
             Ok(())
         }
@@ -2316,6 +2317,7 @@ fn run_tui_session(
                 .submit_task(&app.active_bot, &prompt, opts)
                 .map_err(|e| e.to_string())?;
             chat.said(task.id);
+            app.show_sent(&task);
             app.notice = Some(format!("Coding #{} {}", task.id, task.title));
             Ok(())
         }

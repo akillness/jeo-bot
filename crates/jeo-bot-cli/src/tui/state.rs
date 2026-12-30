@@ -12,8 +12,12 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 const MAX_EVENTS_PER_TASK: usize = 200;
+/// For so long a card that came to the screen by itself takes no answer from the keyboard. An
+/// Enter that was meant for something else, such as an empty line in a pasted text, may follow.
+pub(super) const CARD_REST: Duration = Duration::from_millis(700);
 const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -817,6 +821,10 @@ pub struct TuiApp {
     /// owner can type.
     pub team_card: Option<(u64, String)>,
     pub selected_task_idx: usize,
+    /// The owner has gone to another task than the newest one since the last message.
+    pub selection_moved: bool,
+    /// When a card came to the screen by itself, or a message was sent.
+    pub card_came_at: Option<Instant>,
     pub tasks_view_idx: usize,
     pub counts: TaskCounts,
     pub confirm_cursor: usize,
@@ -883,6 +891,8 @@ impl TuiApp {
             team_answers: BTreeMap::new(),
             team_card: None,
             selected_task_idx: 0,
+            selection_moved: false,
+            card_came_at: None,
             tasks_view_idx: 0,
             counts: TaskCounts::default(),
             confirm_cursor: 0,
@@ -1033,11 +1043,68 @@ impl TuiApp {
         self.counts = counts;
     }
 
+    /// Says that a card waits, with keys that work where the owner is now.
     pub(super) fn confirm_notice(&self, id: u64) -> String {
+        let shown = self.active_view == TuiView::Chat && self.selected_id() == Some(id);
+        let (keys, kor) = match shown {
+            true => ("or Up/Down + Enter", "또는 위/아래 + Enter"),
+            false => (
+                "or F2, then Up/Down to open it",
+                "또는 F2 후 위/아래로 열기",
+            ),
+        };
         self.lang.pick(
-            format!("Task #{id} needs confirmation — /confirm {id} <n> or Up/Down + Enter"),
-            format!("작업 #{id}에 확인이 필요합니다 — /confirm {id} <n> 또는 위/아래 + Enter"),
+            format!("Task #{id} needs confirmation — /confirm {id} <n> {keys}"),
+            format!("작업 #{id}에 확인이 필요합니다 — /confirm {id} <n> {kor}"),
         )
+    }
+
+    /// The task that is selected in the Chat view.
+    fn selected_id(&self) -> Option<u64> {
+        self.tasks.get(self.selected_task_idx).map(|t| t.id)
+    }
+
+    /// Put a task on the screen that the owner has just sent.
+    pub fn show_sent(&mut self, task: &TaskRecord) {
+        if self.tasks.iter().all(|t| t.id != task.id) {
+            self.upsert_task(task.clone());
+            self.recompute_counts();
+        }
+        self.selection_moved = false;
+        self.select(task.id);
+    }
+
+    /// Put a task on the screen that has news for the owner, such as a card that waits. It must
+    /// not take the place of a task that the owner has chosen, or come up while the owner writes
+    /// or decides something.
+    pub(crate) fn show_unless_busy(&mut self, id: u64) {
+        let selected = self.tasks.get(self.selected_task_idx);
+        let busy = self.selection_moved
+            || !self.input.is_empty()
+            || self.modal != ActiveModal::None
+            || self.focus == FocusPane::Sidebar
+            || self.active_view == TuiView::Tasks
+            || self.team_card.is_some()
+            || selected.is_some_and(|t| t.id != id && t.state == TaskState::NeedsConfirm);
+        if !busy {
+            self.select(id);
+        }
+    }
+
+    fn select(&mut self, id: u64) {
+        let Some(at) = self.tasks.iter().position(|t| t.id == id) else {
+            return;
+        };
+        if at != self.selected_task_idx {
+            (
+                self.selected_task_idx,
+                self.confirm_cursor,
+                self.body_scroll,
+            ) = (at, 0, 0);
+        }
+        if self.tasks[at].state == TaskState::NeedsConfirm {
+            self.card_came_at = Some(Instant::now());
+        }
     }
 
     pub fn answered_notice(&self, task: &TaskRecord) -> String {
@@ -1108,6 +1175,7 @@ impl TuiApp {
             TaskActivityEvent::NeedsConfirm(record) => {
                 let id = record.id;
                 self.upsert_task(record);
+                self.show_unless_busy(id);
                 self.set_notice(self.confirm_notice(id));
             }
             TaskActivityEvent::Completed(record) => {
@@ -1668,6 +1736,7 @@ impl TuiApp {
                 let idx = usize::from((ch as u8) - b'1');
                 if idx < self.tasks.len() {
                     self.selected_task_idx = idx;
+                    self.selection_moved = true;
                     self.confirm_cursor = 0;
                     self.body_scroll = 0;
                 }
@@ -1728,6 +1797,7 @@ impl TuiApp {
             KeyCode::Up | KeyCode::Char('k') => {
                 if self.selected_task_idx > 0 {
                     self.selected_task_idx -= 1;
+                    self.selection_moved = self.selected_task_idx > 0;
                     self.confirm_cursor = 0;
                     self.body_scroll = 0;
                 }
@@ -1735,6 +1805,7 @@ impl TuiApp {
             KeyCode::Down | KeyCode::Char('j') => {
                 if self.selected_task_idx + 1 < self.tasks.len() {
                     self.selected_task_idx += 1;
+                    self.selection_moved = true;
                     self.confirm_cursor = 0;
                     self.body_scroll = 0;
                 }
@@ -2117,6 +2188,7 @@ impl TuiApp {
         }
 
         self.clear_input();
+        self.card_came_at = Some(Instant::now());
         if trimmed.starts_with('/') {
             self.parse_slash_command(&trimmed)
         } else if self.role == AgentRole::Coding {
@@ -2786,6 +2858,10 @@ impl TuiApp {
                 format!("The answers for task #{task_id} are not on the screen. Make the window larger, or type /confirm {task_id} <n>"),
                 format!("작업 #{task_id}의 선택지가 화면에 없습니다. 창을 키우거나 /confirm {task_id} <n>을 입력하세요"),
             ));
+            return Vec::new();
+        }
+        let came = self.card_came_at.map(|at| at.elapsed());
+        if came.is_some_and(|since| since < CARD_REST) {
             return Vec::new();
         }
         vec![TuiAction::ConfirmTask {

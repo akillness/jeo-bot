@@ -197,6 +197,7 @@ mod tests {
         task.confirm_question = Some(format!("@dalkak wants to change files.\n{brief}"));
         task.confirm_options = ["Proceed", "Read only", "Cancel"].map(String::from).into();
         app.apply_event(TaskActivityEvent::NeedsConfirm(task));
+        app.card_came_at = None;
         app
     }
 
@@ -272,6 +273,25 @@ mod tests {
             rows(0),
             text.replace("May I?\n", "  Confirm:  May I?\n  | ")
         );
+    }
+
+    /// An empty line in a pasted text is an Enter too. It must not answer the card that the line
+    /// before it has just brought to the screen.
+    #[test]
+    fn an_enter_right_after_a_message_does_not_answer_a_card() {
+        let mut app = waiting("Fix it.");
+        let task = app.tasks[0].clone();
+        app.show_sent(&task);
+        let _ = render_to_string(&app, 100, 30);
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+        app.card_came_at = None;
+        app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(app.handle_key(key(KeyCode::Enter)).len(), 1);
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+        app.card_came_at = app
+            .card_came_at
+            .and_then(|at| at.checked_sub(super::super::state::CARD_REST));
+        assert_eq!(app.handle_key(key(KeyCode::Enter)).len(), 1);
     }
 
     fn long_brief() -> String {
