@@ -1,0 +1,476 @@
+//! The team routes over real HTTP: guards, settings with conflicts, runs and the bot editor.
+
+use super::team_demo::{seed, Demo};
+use super::*;
+
+struct Server {
+    base: PathBuf,
+    home: BotHome,
+    addr: SocketAddr,
+    token: String,
+    csrf: String,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+    exec: Arc<TaskExecutor>,
+}
+
+impl Server {
+    fn start(tag: &str) -> Self {
+        let (base, home, addr, token, shutdown, handle, exec) = setup_ui_home(tag);
+        let csrf = fetch_csrf_bearer(addr, &token);
+        Self {
+            base,
+            home,
+            addr,
+            token,
+            csrf,
+            shutdown,
+            handle: Some(handle),
+            exec,
+        }
+    }
+
+    /// A server whose executor is stopped, so that seeded runs stay as they were written.
+    fn with_demo(tag: &str) -> (Self, Demo) {
+        let server = Self::start(tag);
+        server.exec.shutdown();
+        let demo = seed(&server.home);
+        (server, demo)
+    }
+
+    fn post(&self, path: &str, body: &Value) -> (u16, Value) {
+        let resp = post_json_with_csrf(self.addr, path, &self.token, &self.csrf, body);
+        assert_security_headers(&resp);
+        (http_status(&resp), http_json_body(&resp))
+    }
+
+    fn get(&self, path: &str) -> (u16, Value) {
+        let resp = get_with_bearer(self.addr, path, &self.token);
+        assert_security_headers(&resp);
+        (http_status(&resp), http_json_body(&resp))
+    }
+
+    fn raw(&self, method: &str, path: &str, extra: &str) -> u16 {
+        let host = format!("127.0.0.1:{}", self.addr.port());
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        http_status(&send_http(self.addr, &req))
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.exec.shutdown();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+const POST_ROUTES: [&str; 8] = [
+    "/api/ui/team/config",
+    "/api/ui/team/templates",
+    "/api/ui/team/route-preview",
+    "/api/ui/team/run",
+    "/api/ui/team/runs/run-0123456789abcdef/approve",
+    "/api/ui/team/runs/run-0123456789abcdef/cancel",
+    "/api/ui/team/runs/run-0123456789abcdef/items/1/resolve",
+    "/api/ui/team/runs/run-0123456789abcdef/items/1/worker",
+];
+const GET_ROUTES: [&str; 3] = [
+    "/api/ui/team",
+    "/api/ui/team/runs/run-0123456789abcdef",
+    "/api/ui/bots/sec",
+];
+
+#[test]
+fn team_routes_need_sign_in_the_right_method_the_csrf_token_and_our_own_origin() {
+    let server = Server::start("team-guards");
+    let auth = format!("Authorization: Bearer {}\r\n", server.token);
+    let evil = format!(
+        "{auth}X-Jeo-Csrf-Token: {}\r\nOrigin: https://evil.example\r\n",
+        server.csrf
+    );
+    for (method, other, routes) in [
+        ("POST", "GET", &POST_ROUTES[..]),
+        ("GET", "POST", &GET_ROUTES[..]),
+    ] {
+        for path in routes {
+            assert_eq!(server.raw(method, path, ""), 401, "{path} without sign-in");
+            assert_eq!(server.raw(other, path, &auth), 405, "{other} {path}");
+            assert_eq!(
+                server.raw(method, path, &evil),
+                403,
+                "{path} from elsewhere"
+            );
+            if method == "POST" {
+                assert_eq!(server.raw(method, path, &auth), 403, "{path} without CSRF");
+            }
+        }
+    }
+    let (status, _) = server.get("/api/ui/team/nope");
+    assert_eq!(status, 404);
+}
+
+#[test]
+fn a_new_home_shows_a_switched_off_team_and_the_starter_bots() {
+    let server = Server::start("team-fresh");
+    let (status, page) = server.get("/api/ui/team");
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["config"]["enabled"], false);
+    assert_eq!(page["config"]["auto_delegate"], true);
+    assert_eq!(page["templates"].as_array().unwrap().len(), 8);
+    assert_eq!(page["runs"], json!([]));
+    assert_eq!(page["executor_live"], true);
+    assert_eq!(page["dry_run"], true);
+
+    let (status, got) = server.post("/api/ui/team/templates", &json!({ "ids": ["tok"] }));
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["config"]["workers"][0]["slug"], "tok");
+    let (_, state) = server.get("/api/ui/state");
+    let tok = state["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["slug"] == "tok")
+        .expect("the new bot is in the bot list");
+    assert_eq!(tok["avatar"], "tok");
+    let (_, orch) = server.get("/api/ui/orch");
+    assert_eq!(orch["team"]["enabled"], false);
+
+    let (status, got) = server.post("/api/ui/team/templates", &json!({ "ids": ["nobody"] }));
+    assert_eq!(status, 400, "{got}");
+}
+
+#[test]
+fn a_save_from_an_old_page_is_refused_and_returns_the_newer_settings() {
+    let (server, _) = Server::with_demo("team-conflict");
+    let (_, page) = server.get("/api/ui/team");
+    let mut config = page["config"].clone();
+    let seen = config["updated_at"].clone();
+    config["max_items"] = json!(6);
+    let body = json!({ "config": config, "expected_updated_at": seen });
+    let (status, saved) = server.post("/api/ui/team/config", &body);
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["config"]["max_items"], 6);
+    assert_eq!(saved["removed"], json!([]));
+
+    config["max_items"] = json!(2);
+    let (status, refused) = server.post(
+        "/api/ui/team/config",
+        &json!({ "config": config, "expected_updated_at": seen }),
+    );
+    assert_eq!(status, 409, "{refused}");
+    assert!(!refused["error"].as_str().unwrap().is_empty());
+    assert_eq!(
+        refused["config"]["max_items"], 6,
+        "the newer settings come along"
+    );
+    assert_eq!(
+        server.home.load_team_config().unwrap().unwrap().max_items,
+        6
+    );
+}
+
+#[test]
+fn unusable_settings_are_refused_with_a_reason() {
+    let (server, _) = Server::with_demo("team-invalid");
+    let config = server.get("/api/ui/team").1["config"].clone();
+    let with = |key: &str, value: Value| {
+        let mut config = config.clone();
+        config[key] = value;
+        json!({ "config": config })
+    };
+    for (body, needle) in [
+        (json!({}), "config"),
+        (json!({ "config": 3 }), "config"),
+        (with("max_items", json!(9)), "max_items"),
+        (with("workers", json!("all")), "expected a sequence"),
+        (with("host_slug", json!("ghost")), "ghost"),
+    ] {
+        let (status, got) = server.post("/api/ui/team/config", &body);
+        assert_eq!(status, 400, "{body} -> {got}");
+        let error = got["error"].as_str().unwrap();
+        assert!(error.contains(needle), "{error}");
+    }
+}
+
+#[test]
+fn try_it_uses_the_settings_that_are_not_saved_yet() {
+    let (server, _) = Server::with_demo("team-preview");
+    let mut config = server.get("/api/ui/team").1["config"].clone();
+    config["rules"] = json!([{
+        "name": "Everything to Memo",
+        "when": {},
+        "send_to": ["@memo"],
+    }]);
+    let body = json!({ "text": "써줘", "config": config });
+    let (status, got) = server.post("/api/ui/team/route-preview", &body);
+    assert_eq!(status, 200, "{got}");
+    assert!(
+        got.get("route").is_some() && got.get("gate").is_some(),
+        "{got}"
+    );
+    let saved = server.home.load_team_config().unwrap().unwrap();
+    assert_eq!(saved.rules.len(), 2, "trying must not save");
+    let (status, _) = server.post("/api/ui/team/route-preview", &json!({ "text": "  " }));
+    assert_eq!(status, 400);
+}
+
+#[test]
+fn a_run_in_any_state_can_be_read() {
+    let (server, demo) = Server::with_demo("team-states");
+    for (id, state) in [
+        (&demo.mail, "done"),
+        (&demo.partial, "done"),
+        (&demo.failed, "failed"),
+        (&demo.cancelled, "cancelled"),
+        (&demo.running, "running"),
+        (&demo.approval, "awaiting_approval"),
+        (&demo.confirm, "running"),
+        (&demo.owner, "running"),
+        (&demo.synthesis, "synthesizing"),
+    ] {
+        let (status, got) = server.get(&format!("/api/ui/team/runs/{id}"));
+        assert_eq!(
+            (status, &got["run"]["state"]),
+            (200, &json!(state)),
+            "{got}"
+        );
+    }
+    let (_, partial) = server.get(&format!("/api/ui/team/runs/{}", demo.partial));
+    let states: Vec<_> = partial["run"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["state"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(states, ["done", "failed", "skipped"]);
+    let (_, waiting) = server.get(&format!("/api/ui/team/runs/{}", demo.confirm));
+    assert_eq!(waiting["run"]["items"][1]["task_id"], demo.confirm_task);
+}
+
+#[test]
+fn a_run_can_be_started_read_approved_and_cancelled() {
+    let (server, demo) = Server::with_demo("team-runs");
+    let (status, page) = server.get("/api/ui/team");
+    assert_eq!(status, 200);
+    assert_eq!(page["runs"].as_array().unwrap().len(), 9);
+    assert!(page["runs"][0].get("config").is_none(), "lists stay small");
+
+    let (status, got) = server.get(&format!("/api/ui/team/runs/{}", demo.running));
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["run"]["items"].as_array().unwrap().len(), 3);
+    assert_eq!(got["run"]["config"]["host_slug"], "jeo");
+    let (status, _) = server.get("/api/ui/team/runs/run-0123456789abcdef");
+    assert_eq!(status, 404);
+
+    let runs = |id: &str, action: &str| format!("/api/ui/team/runs/{id}/{action}");
+    let (status, got) = server.post(&runs(&demo.approval, "approve"), &json!({}));
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["run"]["state"], "running");
+    let (status, _) = server.post(&runs(&demo.approval, "approve"), &json!({}));
+    assert_eq!(status, 409, "approving twice");
+
+    let (status, got) = server.post(
+        &runs(&demo.approval, "cancel"),
+        &json!({ "reason": "not needed any more" }),
+    );
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["run"]["state"], "cancelled");
+    assert_eq!(got["run"]["error"], "not needed any more");
+    let (status, _) = server.post(&runs(&demo.mail, "cancel"), &json!({}));
+    assert_eq!(status, 409, "a finished run cannot be cancelled");
+
+    let (status, got) = server.post(
+        "/api/ui/team/run",
+        &json!({ "request": "Plan the week and write it down" }),
+    );
+    assert_eq!(status, 202, "{got}");
+    assert_eq!(got["run"]["origin"], "web");
+    assert_eq!(
+        got["run"]["dry_run"], true,
+        "the server runs in dry-run mode"
+    );
+    let (status, _) = server.post("/api/ui/team/run", &json!({ "request": "" }));
+    assert_eq!(status, 400);
+    let (status, got) = server.post("/api/ui/team/run", &json!({ "request": "One more" }));
+    assert_eq!(status, 409, "five runs may be open: {got}");
+}
+
+#[test]
+fn a_run_is_refused_while_the_team_is_off() {
+    let server = Server::start("team-off");
+    let (status, got) = server.post("/api/ui/team/run", &json!({ "request": "Do it" }));
+    assert_eq!(status, 400, "{got}");
+    assert!(got["error"].as_str().unwrap().contains("team mode is off"));
+}
+
+#[test]
+fn the_owner_can_answer_a_question_and_say_who_should_have_done_it() {
+    let (server, demo) = Server::with_demo("team-owner");
+    let item =
+        |run: &str, n: &str, action: &str| format!("/api/ui/team/runs/{run}/items/{n}/{action}");
+    let (status, got) = server.post(
+        &item(&demo.owner, "1", "resolve"),
+        &json!({ "action": "done" }),
+    );
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["run"]["items"][0]["state"], "done");
+    for (n, body, want) in [
+        ("1", json!({ "action": "done" }), 409),
+        ("2", json!({ "action": "done" }), 400),
+        ("2", json!({ "action": "explode" }), 400),
+        ("2", json!({}), 400),
+        ("0", json!({ "action": "stop" }), 400),
+        ("9", json!({ "action": "stop" }), 400),
+        ("2", json!({ "action": "stop" }), 200),
+    ] {
+        let (status, got) = server.post(&item(&demo.owner, n, "resolve"), &body);
+        assert_eq!(status, want, "{n} {body} -> {got}");
+    }
+    let (status, got) = server.post(&item(&demo.mail, "1", "worker"), &json!({ "slug": "kkom" }));
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["run"]["items"][0]["owner_worker"], "kkom");
+    let (status, _) = server.post(
+        &item(&demo.mail, "1", "worker"),
+        &json!({ "slug": "ghost" }),
+    );
+    assert!(matches!(status, 400 | 404), "{status}");
+}
+
+#[test]
+fn every_open_tab_hears_about_a_change_made_elsewhere() {
+    let (server, demo) = Server::with_demo("team-live");
+    let team = server.get("/api/ui/orch").1["team"].clone();
+    assert_eq!(team["enabled"], true, "{team}");
+    assert_eq!(team["host_slug"], "jeo");
+    assert_eq!(team["active_runs"], 5);
+    assert_eq!(
+        team["waiting_runs"], 3,
+        "approval, file access and a question"
+    );
+    assert_eq!(team["runs"].as_array().unwrap().len(), 5);
+    let mut sse = connect_loopback_with_retry(server.addr);
+    let host = format!("127.0.0.1:{}", server.addr.port());
+    let req = format!(
+        "GET /api/ui/events HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\n\r\n",
+        server.token
+    );
+    sse.write_all(req.as_bytes()).unwrap();
+    let first = read_sse_until(&mut sse, "event: snapshot", Duration::from_secs(5));
+    assert!(first.contains("\"waiting_runs\":3"), "{first}");
+    // Another process: only the database changes.
+    let other = BotOrchestrator::new(server.home.clone());
+    other
+        .cancel_team_run(&demo.running, Some("from the terminal"))
+        .unwrap();
+    let seen = read_sse_until(&mut sse, "event: orch_update", Duration::from_secs(5));
+    let update = seen.split("event: orch_update").nth(1).expect(&seen);
+    assert!(update.contains("\"active_runs\":4"), "{update}");
+}
+
+#[test]
+fn a_question_for_one_bot_is_still_an_ordinary_task() {
+    let server = Server::start("team-task");
+    let (status, got) = server.post(
+        "/api/ui/tasks",
+        &json!({ "bot": "sec", "prompt": "hello", "mode": "auto", "auto_parent": true }),
+    );
+    assert_eq!(status, 201, "{got}");
+    assert_eq!(got["task"]["bot_slug"], "sec");
+    assert!(got.get("run").is_none());
+}
+
+#[test]
+fn a_chat_message_the_team_takes_is_answered_with_the_run() {
+    let (server, demo) = Server::with_demo("team-202");
+    let run = BotOrchestrator::new(server.home.clone())
+        .show_team_run(&demo.running)
+        .unwrap();
+    let (status, reason, body) = team::chat_outcome_json(&server.home, &ChatOutcome::Run(run));
+    assert_eq!((status, reason), (202, "Accepted"));
+    assert_eq!(body["run"]["id"], json!(demo.running));
+    assert!(!body.contains_key("task"));
+}
+
+#[test]
+fn the_bot_editor_reads_and_writes_the_whole_profile() {
+    let server = Server::start("bot-editor");
+    let (status, got) = server.get("/api/ui/bots/sec");
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["bot"]["slug"], "sec");
+    assert_eq!(got["soul_editable"], true);
+    assert_eq!(
+        got["tools_allow"],
+        Value::Null,
+        "null means: follow the defaults"
+    );
+    let save = |body: Value| server.post("/api/ui/bots/sec/config", &body);
+    let (status, got) = save(json!({
+        "name": "Mina",
+        "description": "Looks after the calendar",
+        "avatar": "memo",
+        "soul": "# Mina\n\nShort answers.\n",
+        "access_mode": "worktree-write",
+        "tools_allow": ["read_file"],
+        "skills_allow": [],
+        "allow_mcp_in_readonly": true,
+    }));
+    assert_eq!(status, 200, "{got}");
+    let bot = server.home.load_bot("sec").unwrap();
+    assert_eq!(
+        (bot.name.as_str(), bot.avatar.as_deref()),
+        ("Mina", Some("memo"))
+    );
+    assert_eq!(bot.access_mode, AccessMode::WorktreeWrite);
+    assert_eq!(bot.tools_allow, Some(vec!["read_file".to_string()]));
+    assert_eq!(bot.skills_allow, Some(vec![]));
+    assert!(bot.allow_mcp_in_readonly);
+    assert_eq!(
+        server.home.read_soul("sec").unwrap(),
+        "# Mina\n\nShort answers.\n"
+    );
+
+    let (status, _) = save(json!({ "avatar": null, "tools_allow": null, "skills_allow": null }));
+    assert_eq!(status, 200);
+    let bot = server.home.load_bot("sec").unwrap();
+    assert_eq!(
+        (bot.avatar, bot.tools_allow, bot.skills_allow),
+        (None, None, None)
+    );
+    assert_eq!(bot.name, "Mina", "fields that were not sent stay");
+
+    for (body, want) in [
+        (json!({ "access_mode": "full" }), 403),
+        (json!({ "skills_dirs": ["/tmp"] }), 403),
+        (json!({ "access_mode": "root" }), 400),
+        (json!({ "avatar": "dragon" }), 400),
+        (json!({ "name": null }), 400),
+        (json!({ "soul": 3 }), 400),
+        (json!({ "soul": format!("x {}", server.token) }), 400),
+        (json!({ "allow_mcp_in_readonly": "yes" }), 400),
+    ] {
+        let (status, got) = save(body.clone());
+        assert_eq!(status, want, "{body} -> {got}");
+    }
+    assert_eq!(
+        server.home.load_bot("sec").unwrap().access_mode,
+        AccessMode::WorktreeWrite
+    );
+    assert_eq!(server.get("/api/ui/bots/ghost").0, 404);
+    assert_eq!(server.get("/api/ui/bots/..%2Fsec").0, 400);
+}
+
+#[test]
+fn a_personality_with_a_secret_in_it_is_not_editable_in_the_browser() {
+    let server = Server::start("soul-secret");
+    let soul = "Use ghp_TESTSECRET1234567890123456 for GitHub.\n";
+    fs::write(server.home.bot_dir("sec").join("SOUL.md"), soul).unwrap();
+    let (_, got) = server.get("/api/ui/bots/sec");
+    assert_eq!(got["soul_editable"], false);
+    assert!(!got.to_string().contains("ghp_TESTSECRET"), "{got}");
+}

@@ -23,9 +23,9 @@ use crate::{
 use jeo_bot_ai::AgentBinaryOverrides;
 use jeo_bot_bots::{
     channel_env_status, dispatch_channel_prompt, AddChannelParams, AskOptions, AuthSelectParams,
-    AuthSelectRole, BotOrchestrator, BotsError, ChannelListenOptions, CodingTaskOptions,
-    CreateBotParams, CreateSessionParams, EditBotParams, KgError, ProviderKind, SkillHitlAction,
-    SubmitTaskOptions, TaskExecutor, UpdateChannelParams, UpdateSessionParams,
+    AuthSelectRole, BotOrchestrator, BotsError, ChannelListenOptions, ChatOutcome, ChatSubmission,
+    CodingTaskOptions, CreateBotParams, CreateSessionParams, EditBotParams, KgError, ProviderKind,
+    SkillHitlAction, SubmitTaskOptions, TaskExecutor, UpdateChannelParams, UpdateSessionParams,
 };
 use jeo_bot_policy::env_filter::{is_invisible_or_bidi_char, REDACTED_LINE_MARKER};
 use jeo_bot_policy::{
@@ -39,8 +39,9 @@ use jeo_bot_store::{now_iso, random_hex, BotHome, StateDb, StoreError, SCHEMA_VE
 use jeo_bot_types::{
     mask_email_in_text, parse_execution_mode, redact_workspace_display, sanitize_agent_text,
     AccessMode, AgentRole, BotConfig, BotSessionRecord, ChannelKind, ChannelListenerSnapshot,
-    CliAgentKind, ExecutionMode, JevRuntimeMode, LoginRouterSnapshot, RouterConfig, RouterProfile,
-    SessionKind, SessionStatus, TaskEventRecord, TaskRecord, TaskState, ThinkingLevel,
+    CliAgentKind, DelegationOrigin, ExecutionMode, JevRuntimeMode, LoginRouterSnapshot,
+    RouterConfig, RouterProfile, SessionKind, SessionStatus, TaskEventRecord, TaskRecord,
+    TaskState, ThinkingLevel,
 };
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
@@ -53,6 +54,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+pub(crate) mod team;
 
 pub const DEFAULT_UI_PORT: u16 = 4789;
 pub const MAX_SSE_CONNS: usize = 16;
@@ -213,6 +216,7 @@ struct BotUpdateCacheEntry {
 struct OrchUpdateCacheEntry {
     orch_ver: u64,
     latest_room_seq: i64,
+    team_mark: String,
     active_token: Option<String>,
     data: Arc<String>,
 }
@@ -264,11 +268,13 @@ impl SseBroadcastCache {
         &self,
         orch_ver: u64,
         latest_room_seq: i64,
+        team_mark: &str,
         active_token: Option<&str>,
     ) -> Option<Arc<String>> {
         let entry = self.orch_update.as_ref()?;
         if entry.orch_ver == orch_ver
             && entry.latest_room_seq == latest_room_seq
+            && entry.team_mark == team_mark
             && entry.active_token.as_deref() == active_token
         {
             Some(Arc::clone(&entry.data))
@@ -281,12 +287,14 @@ impl SseBroadcastCache {
         &mut self,
         orch_ver: u64,
         latest_room_seq: i64,
+        team_mark: &str,
         active_token: Option<&str>,
         data: Arc<String>,
     ) {
         self.orch_update = Some(OrchUpdateCacheEntry {
             orch_ver,
             latest_room_seq,
+            team_mark: team_mark.to_string(),
             active_token: active_token.map(str::to_string),
             data,
         });
@@ -2299,6 +2307,9 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
     if method != "POST" {
         return false;
     }
+    if team::is_post_route(path) {
+        return true;
+    }
     matches!(
         path,
         "/api/ui/logout"
@@ -2344,6 +2355,9 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
 }
 
 fn is_post_only_route(path: &str) -> bool {
+    if team::is_post_route(path) {
+        return true;
+    }
     matches!(
         path,
         "/api/ui/logout"
@@ -2383,6 +2397,9 @@ fn is_post_only_route(path: &str) -> bool {
 }
 
 fn is_get_only_evolve_route(path: &str) -> bool {
+    if team::is_get_route(path) {
+        return true;
+    }
     matches!(
         path,
         "/api/ui/agents"
@@ -2906,6 +2923,9 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             handle_ui_evolve_skill_restore(home, stream, ui_state, &body, server_token)
         }
         ("GET", "/api/ui/orch") => handle_ui_orch(home, stream, ui_state, server_token),
+        ("GET" | "POST", p) if team::is_team_path(p) => {
+            team::handle(home, stream, ui_state, p, &body, server_token)
+        }
         ("POST", "/api/ui/bots") => {
             handle_ui_bot_create(home, stream, ui_state, &body, server_token)
         }
@@ -3063,6 +3083,10 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
                     Some(server_token),
                 )
             }
+        }
+        ("GET", p) if p.starts_with("/api/ui/bots/") => {
+            let slug = &p["/api/ui/bots/".len()..];
+            team::handle_bot_detail(home, stream, ui_state, slug, server_token)
         }
         ("POST", p) if p.starts_with("/api/ui/bots/") => {
             let rest = &p["/api/ui/bots/".len()..];
@@ -5177,6 +5201,7 @@ fn build_bot_summary(
     json!({
         "slug": bot.slug,
         "name": bot.name,
+        "avatar": bot.avatar,
         "description": bot.description,
         "access_mode": bot.access_mode.as_str(),
         "provider": bot.provider,
@@ -5316,6 +5341,7 @@ fn read_ui_state_payload(
         let backends_val = list_backends_for_tmux(tmux_available);
         let orch_payload_opt = if include_tasks {
             Some(build_orch_payload_with_db(
+                home,
                 &db,
                 ui_state,
                 &orch_status_val,
@@ -5390,7 +5416,7 @@ fn read_ui_state_payload(
         obj.insert("evolve".to_string(), evolve_val);
         if let Some(orch_payload) = orch_payload_opt {
             if let Some(om) = orch_payload.as_object() {
-                for k in ["sessions", "channels", "rooms"] {
+                for k in ["sessions", "channels", "rooms", "team"] {
                     if let Some(v) = om.get(k) {
                         obj.insert(k.to_string(), v.clone());
                     }
@@ -6520,20 +6546,29 @@ fn handle_ui_submit_task(
         require_confirm,
         http_origin: true,
     };
-    let result = match ui_state.executor {
-        Some(ref exec) => exec.submit_task(&bot_slug, &prompt, submit_opts),
-        None => orch.submit_task_headless(&bot_slug, &prompt, submit_opts),
+    // The page continues the latest turn by itself; only a parent the owner picked counts.
+    let auto_parent = parsed
+        .get("auto_parent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let chat = ChatSubmission {
+        bot_slug,
+        prompt,
+        opts: submit_opts,
+        origin: DelegationOrigin::Web,
+        auto_parent,
     };
-    match result {
-        Ok(task) => {
-            if session_id.is_some() {
+    match orch.submit_chat_or_team(ui_state.executor.as_deref(), chat) {
+        Ok(outcome) => {
+            if session_id.is_some() || matches!(outcome, ChatOutcome::Run(_)) {
                 ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
             }
+            let (status, reason, payload) = team::chat_outcome_json(home, &outcome);
             write_ui_json_scrub(
                 stream,
-                201,
-                "Created",
-                &json!({ "task": sanitize_task_for_ui_with_home(home, &task) }),
+                status,
+                reason,
+                &Value::Object(payload),
                 &[],
                 Some(server_token),
             )
@@ -6896,6 +6931,19 @@ fn handle_ui_bot_config(
     } else {
         None
     };
+    let profile_edit = match team::parse_bot_profile(&parsed, &existing, server_token) {
+        Ok(edit) => edit,
+        Err((status, reason, msg)) => {
+            return write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
     let mut new_profile: Option<RouterProfile> = None;
     let mut clear_provider_to_auto = false;
     let mut clear_profile = false;
@@ -7055,27 +7103,16 @@ fn handle_ui_bot_config(
     let updated = match orch.edit_bot(
         slug,
         EditBotParams {
-            name: None,
-            description: None,
-            access_mode: None,
-            workspace: None,
             model: new_model,
             provider: new_provider,
             agent: new_agent,
             role: new_role,
-            orca_account: None,
-            managed_account: None,
             coding_workspace: new_coding_ws,
             thinking: thinking_patch,
-            paused: None,
-            allow_mcp_in_readonly: None,
-            tools_allow: None,
-            skills_allow: None,
-            skills_dirs: None,
             clear_provider,
             clear_agent,
             clear_role,
-            ..Default::default()
+            ..profile_edit
         },
     ) {
         Ok(b) => b,
@@ -7526,6 +7563,7 @@ fn build_sessions_list_json(
 }
 
 fn build_orch_payload_with_db(
+    home: &BotHome,
     db: &StateDb,
     ui_state: &UiServerState,
     orch: &OrchStatus,
@@ -7550,6 +7588,7 @@ fn build_orch_payload_with_db(
         "sessions": sessions,
         "channels": channels,
         "rooms": rooms,
+        "team": team::live_block(home, db),
         "ingress_paths": ui_ingress_paths(),
     })
 }
@@ -7571,7 +7610,7 @@ fn build_orch_payload(home: &BotHome, ui_state: &UiServerState) -> Value {
     };
     let room_count = db.count_rooms().unwrap_or(0) as usize;
     let orch = orch_status_with_counts(home, None, tmux_available, bot_count, room_count);
-    build_orch_payload_with_db(&db, ui_state, &orch, &backends)
+    build_orch_payload_with_db(home, &db, ui_state, &orch, &backends)
 }
 
 fn handle_ui_orch(
@@ -8892,12 +8931,15 @@ fn handle_ui_sessions_dispatch(
                 require_confirm,
                 http_origin: true,
             };
-            let result = match ui_state.executor {
-                Some(ref exec) => exec.submit_task(&session.bot_slug, &prompt, submit_opts),
-                None => orch.submit_task_headless(&session.bot_slug, &prompt, submit_opts),
+            let chat = ChatSubmission {
+                bot_slug: session.bot_slug.clone(),
+                prompt,
+                opts: submit_opts,
+                origin: DelegationOrigin::Web,
+                auto_parent: true,
             };
-            match result {
-                Ok(task) => {
+            match orch.submit_chat_or_team(ui_state.executor.as_deref(), chat) {
+                Ok(outcome) => {
                     ui_state.orch_state_version.fetch_add(1, Ordering::SeqCst);
                     let updated_sess = orch
                         .session_get(&session.id)
@@ -8905,15 +8947,14 @@ fn handle_ui_sessions_dispatch(
                         .flatten()
                         .unwrap_or(session);
                     let sess_json = load_enriched_session_json(home, ui_state, &updated_sess);
+                    let (status, reason, mut payload) = team::chat_outcome_json(home, &outcome);
+                    payload.insert("kind".to_string(), json!("direct"));
+                    payload.insert("session".to_string(), sess_json);
                     write_ui_json_scrub(
                         stream,
-                        201,
-                        "Created",
-                        &json!({
-                            "kind": "direct",
-                            "session": sess_json,
-                            "task": sanitize_task_for_ui_with_home(home, &task),
-                        }),
+                        status,
+                        reason,
+                        &Value::Object(payload),
                         &[],
                         Some(server_token),
                     )
@@ -11041,11 +11082,15 @@ fn handle_ui_sse(
     let mut last_evolve_wm = BotOrchestrator::new(home.clone()).evolve_poll_watermark();
     let mut last_evolve_scan = Instant::now();
     let mut last_orch_ver = ui_state.orch_state_version.load(Ordering::SeqCst);
-    let mut last_room_seq = home
-        .open_db()
-        .ok()
-        .and_then(|db| db.latest_room_sequence().ok())
-        .unwrap_or(0);
+    let (mut last_room_seq, mut last_team_mark) = home.open_db().map_or_else(
+        |_| (0, String::new()),
+        |db| {
+            (
+                db.latest_room_sequence().unwrap_or(0),
+                db.latest_delegation_watermark().unwrap_or_default(),
+            )
+        },
+    );
     let mut last_orch_scan = Instant::now();
     if !ui_state.is_sse_auth_still_valid(&auth) {
         let _ = stream.shutdown(Shutdown::Both);
@@ -11216,14 +11261,22 @@ fn handle_ui_sse(
         let orch_ver = ui_state.orch_state_version.load(Ordering::SeqCst);
         if orch_ver != last_orch_ver || last_orch_scan.elapsed() >= Duration::from_secs(1) {
             last_orch_scan = Instant::now();
-            let cur_room_seq = home
+            // Team runs may also be moved by the CLI or another process.
+            let (cur_room_seq, cur_team_mark) = home
                 .open_db()
-                .ok()
-                .and_then(|db| db.latest_room_sequence().ok())
-                .unwrap_or(last_room_seq);
-            if orch_ver != last_orch_ver || cur_room_seq != last_room_seq {
+                .map(|db| {
+                    let room = db.latest_room_sequence().unwrap_or(last_room_seq);
+                    let team = db.latest_delegation_watermark();
+                    (room, team.unwrap_or_else(|_| last_team_mark.clone()))
+                })
+                .unwrap_or_else(|_| (last_room_seq, last_team_mark.clone()));
+            if orch_ver != last_orch_ver
+                || cur_room_seq != last_room_seq
+                || cur_team_mark != last_team_mark
+            {
                 last_orch_ver = orch_ver;
                 last_room_seq = cur_room_seq;
+                last_team_mark = cur_team_mark;
                 if !ui_state.is_sse_auth_still_valid(&auth) {
                     let _ = stream.shutdown(Shutdown::Both);
                     return Ok(());
@@ -11232,7 +11285,7 @@ fn handle_ui_sse(
                     .sse_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .get_orch_update(orch_ver, cur_room_seq, scrub);
+                    .get_orch_update(orch_ver, cur_room_seq, &last_team_mark, scrub);
                 let data = if let Some(d) = cached {
                     d
                 } else {
@@ -11242,7 +11295,13 @@ fn handle_ui_sse(
                         .sse_cache
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .set_orch_update(orch_ver, cur_room_seq, scrub, Arc::clone(&encoded));
+                        .set_orch_update(
+                            orch_ver,
+                            cur_room_seq,
+                            &last_team_mark,
+                            scrub,
+                            Arc::clone(&encoded),
+                        );
                     encoded
                 };
                 if write_ui_sse_raw_data(stream, "orch_update", None, &data).is_err() {
@@ -11292,6 +11351,9 @@ fn handle_ui_sse(
 
 #[cfg(test)]
 mod tests {
+    mod team_demo;
+    mod team_http;
+
     use super::*;
     use jeo_bot_bots::CreateBotParams;
     use jeo_bot_types::AccessMode;
