@@ -116,7 +116,7 @@ Run `jbs service install` again. This restarts JeoBts with the new version. With
 JeoBts listens only on `127.0.0.1`, so no other device can reach it directly. A tunnel on the same computer takes requests from your devices and passes them on. You need two things:
 
 - **HTTPS.** JeoBts does not do it itself; the tunnel does. Browsers install the page as an app only over HTTPS.
-- **The public address in JeoBts.** Without it, JeoBts refuses requests from the tunnel with `invalid_host`.
+- **The public address in JeoBts.** Without it, JeoBts refuses requests from the tunnel with `public_address_not_saved` or `invalid_host`. Only the signed Slack and Discord webhooks work without it.
 
 We recommend a private tunnel, where only your own devices can open the address.
 
@@ -141,7 +141,7 @@ Do not use `tailscale funnel` for this. It makes the address open to everybody o
 
 Any tunnel works that offers HTTPS and forwards to `http://127.0.0.1:4789`. Save its host name in the same place. The address must look like `https://bots.example.com` or `https://bots.example.com:8443`. Not accepted are `http://`, a path, an IP address, `localhost` and wildcards.
 
-A reverse proxy must tell JeoBts that a request comes from outside. It has to pass on the host name of the request or set `X-Forwarded-For`. Otherwise JeoBts takes the request for one from this computer, and then everything answers that is meant for the local address only. nginx does neither by itself, so add these lines:
+A reverse proxy of your own must set `X-Forwarded-For` on every request, also when it passes on the host name. Without this header, anybody can send the local host name instead. JeoBts then takes the request for one from this computer, and everything answers that is meant for the local address only. nginx does not set the header by itself, so add these lines:
 
 ```nginx
 location / {
@@ -153,7 +153,18 @@ location / {
 }
 ```
 
-If your address has a port of its own, write it behind `$host`, for example `$host:8443`. To check the setup, open `https://<your address>/v1/models` in a browser. The answer must contain `public_origin_forbidden`.
+If your address has a port of its own, write it behind `$host`, for example `$host:8443`.
+
+To check the setup, run both commands on another device. If you changed the port of JeoBts, change it in the second command too:
+
+```bash
+curl https://<your address>/v1/models
+curl -H 'Host: 127.0.0.1:4789' https://<your address>/v1/models
+```
+
+Both answers must contain `public_origin_forbidden`. The second command does what an attacker would do: it gives the local host name, so only `X-Forwarded-For` still shows that the request comes from outside. An error page of the tunnel or proxy itself is fine too, because then the request did not reach JeoBts. If you see `invalid_api_key` or a list of models, stop the tunnel until the header arrives.
+
+**What JeoBts cannot notice.** It knows a request from outside by the public host name or by one of these headers: `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `Forwarded`, `Via`, `CF-Connecting-IP`. A proxy that adds none of them and sends a local host name looks exactly like a program on this computer. Plain port forwarding adds nothing either, so use it only for yourself. Keep your proxy up to date: with Apache before 2.4.54, for example, a caller can have `X-Forwarded-For` removed on the way.
 
 If anybody on the internet can open the address, the sign-in is the only thing that protects JeoBts. Put a login of the tunnel provider in front of it, if there is one.
 
@@ -179,7 +190,7 @@ Keep that terminal open and go to `http://127.0.0.1:4789` in your browser. Sign 
 
 ### What the public address shows
 
-Only the Web UI, a health check (`/healthz`) and the signed Slack and Discord webhooks answer on the public address. `/rpc` and the model proxy (`/v1/models`, `/v1/chat/completions`, `/v1/messages`) refuse every request there, also with a valid key.
+Only the Web UI, a health check (`/healthz`) and the signed Slack and Discord webhooks answer on the public address. `/rpc` and the model proxy (`/v1/models`, `/v1/chat/completions`, `/v1/messages`) refuse every request there, also with a valid key. The same is true for every request that comes through a tunnel or proxy, whether a public address is saved or not.
 
 ## 3. Pair a device
 
@@ -266,6 +277,7 @@ Open **Devices & hosting** on the computer that runs JeoBts. **Your devices** li
 - **How long a device stays signed in:** 30 days from pairing. After that, pair it again. **Days a new device stays signed in** accepts 1 to 90 and counts for devices that you pair later.
 - **Sign out on the device** removes it from the list too. To use it again, pair it again.
 - **A restart of JeoBts** does not sign out paired devices.
+- **Without a public address nobody gets in from outside.** If you clear it, paired devices stop working at once. They stay in the list and work again when you save an address again, so remove the ones that you do not want back.
 - **A new access token does not lock out a device.** If you replace `~/.jeo-bot/daemon.token` and restart JeoBts, paired devices can still read everything. They only have to pair again before they can change something. To shut out a device, always use **Remove**.
 
 The browser on the computer itself, where you signed in with the token, stays signed in for 24 hours or until JeoBts restarts.
@@ -296,6 +308,7 @@ They work with the service and with `jbs ui`, but not with `jbs ui --dry-run`, `
 | `the JeoBts service is not installed` | Run `jbs service install`. |
 | `service.env can be read by other users` in the log | Run `chmod 600 ~/.jeo-bot/service.env`, then `jbs service start`. |
 | The service still runs the old version | Run `jbs service install` again. |
+| `public_address_not_saved` in the browser | The request came through a tunnel or proxy, but no public address is saved. Save it on the computer that runs JeoBts, see [Make it reachable](#2-make-it-reachable). |
 | `invalid_host` in the browser | The public address in JeoBts is missing or differs from the address of the tunnel. Save the host name exactly as the tunnel shows it. |
 | The public address does not open at all | Check that the computer is awake, that `jbs service status` says "answering", and that the tunnel runs (`tailscale serve status`). On the phone, check that Tailscale is connected. |
 | "This code is wrong, used or expired." | Create a new code. A restart of JeoBts also makes old codes invalid. |

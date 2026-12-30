@@ -997,6 +997,17 @@ fn read_bounded_line<R: BufRead>(
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid_utf8"))
 }
 
+/// One header as `(lower-case name, value)`. Strict, because a proxy adds its forwarding header at
+/// the end: a line that only this server takes for the end of the headers would hide it. So a
+/// folded line, a bare line feed, a space before the colon and control characters are errors.
+fn split_header_line(line: &str) -> Option<(String, &str)> {
+    let (name, value) = line.strip_suffix("\r\n")?.split_once(':')?;
+    let is_token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    let value_ok = !value.chars().any(|c| c.is_control() && c != '\t');
+    (!name.is_empty() && name.bytes().all(is_token) && value_ok)
+        .then(|| (name.to_ascii_lowercase(), value.trim()))
+}
+
 pub(crate) fn read_exact_body_with_deadline<R: Read>(
     reader: &mut R,
     content_len: usize,
@@ -1154,8 +1165,7 @@ fn handle_connection(
         }
         let remaining = MAX_HEADER_BYTES.saturating_sub(total_hdr);
         let line = match read_bounded_line(&mut reader, remaining) {
-            Ok(Some(l)) => l,
-            Ok(None) => break,
+            Ok(line) => line.unwrap_or_default(),
             Err(e) if is_timeout_error(&e) => {
                 return write_http_json_and_close(
                     &stream,
@@ -1177,7 +1187,7 @@ fn handle_connection(
                 );
             }
         };
-        if line.trim().is_empty() {
+        if line == "\r\n" {
             break;
         }
         total_hdr += line.len();
@@ -1191,7 +1201,7 @@ fn handle_connection(
                 false,
             );
         }
-        let Some((k, v)) = line.split_once(':') else {
+        let Some((kl, v)) = split_header_line(&line) else {
             return write_http_json_and_close(
                 &stream,
                 400,
@@ -1201,7 +1211,6 @@ fn handle_connection(
                 false,
             );
         };
-        let kl = k.trim().to_ascii_lowercase();
         if kl == "transfer-encoding" {
             has_transfer_encoding = true;
         } else if kl == "content-length" && headers.contains_key(&kl) {
@@ -1229,11 +1238,11 @@ fn handle_connection(
                 .entry(kl)
                 .and_modify(|existing| {
                     existing.push_str("; ");
-                    existing.push_str(v.trim());
+                    existing.push_str(v);
                 })
-                .or_insert_with(|| v.trim().to_string());
+                .or_insert_with(|| v.to_string());
         } else {
-            headers.insert(kl, v.trim().to_string());
+            headers.insert(kl, v.to_string());
         }
     }
 
@@ -1341,24 +1350,34 @@ fn handle_connection(
         return write_http_json_and_close(&stream, 403, "Forbidden", &payload, None, false);
     }
 
-    // Strict loopback Host & Sec-Fetch-Site checks on /rpc (non-browser CLI/curl without
-    // Sec-Fetch-Site remain allowed on matching loopback Host).
-    if path == "/rpc" {
+    // Host check. A host name of somewhere else means that a proxy passed the request on without
+    // saying so. /rpc is strict; the /v1 routes also take a container's name for this computer.
+    // Signed webhooks come under any name.
+    if !ui::hosting::is_public_route(method, path) {
         let local_addr = stream.local_addr().ok();
-        let host_ok = headers
-            .get("host")
-            .zip(local_addr)
-            .is_some_and(|(h, addr)| ui::is_allowed_host(h, addr));
+        let host = headers.get("host").zip(local_addr);
+        let host_ok = if path == "/rpc" {
+            host.is_some_and(|(h, addr)| ui::is_allowed_host(h, addr))
+        } else {
+            host.is_none_or(|(h, addr)| ui::is_local_api_host(h, addr))
+        };
         if !host_ok {
-            return write_http_json_and_close(
-                &stream,
-                403,
-                "Forbidden",
-                &json!({ "error": "invalid_host" }),
-                None,
-                false,
-            );
+            let payload = if is_proxy_route {
+                proxy::proxy_error_payload(
+                    path,
+                    "invalid_request_error",
+                    "invalid_host",
+                    "invalid_host",
+                )
+            } else {
+                json!({ "error": "invalid_host" })
+            };
+            return write_http_json_and_close(&stream, 403, "Forbidden", &payload, None, false);
         }
+    }
+
+    // Sec-Fetch-Site check on /rpc; clients that are not browsers do not send the header.
+    if path == "/rpc" {
         if let Some(sfs) = headers.get("sec-fetch-site") {
             let sfs_lower = sfs.trim().to_ascii_lowercase();
             if !matches!(sfs_lower.as_str(), "same-origin" | "none") {
@@ -3263,6 +3282,69 @@ mod tests {
     }
 
     #[test]
+    fn header_lines_have_only_one_reading() {
+        assert_eq!(
+            split_header_line("X-Forwarded-For:  203.0.113.9 \r\n"),
+            Some(("x-forwarded-for".to_string(), "203.0.113.9"))
+        );
+        assert_eq!(split_header_line("Via:\r\n"), Some(("via".to_string(), "")));
+        assert_eq!(
+            split_header_line("X-Note: a\tb: \u{e9}\r\n"),
+            Some(("x-note".to_string(), "a\tb: \u{e9}"))
+        );
+        for bad in [
+            "",
+            "\n",
+            " \r\n",
+            "Via: 1.1 proxy\n",
+            "Via: 1.1 proxy",
+            " Via: 1.1 proxy\r\n",
+            "Via : 1.1 proxy\r\n",
+            "Via\r\n",
+            ": 1.1 proxy\r\n",
+            "V\u{e9}a: 1.1 proxy\r\n",
+            "X-Pad: a\rVia: 1.1 proxy\r\n",
+            "X-Pad: \0\r\n",
+        ] {
+            assert_eq!(split_header_line(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn only_names_of_this_computer_reach_the_v1_routes() {
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 4789));
+        for host in [
+            "127.0.0.1:4789",
+            "localhost:4789",
+            "LocalHost",
+            "[::1]:4789",
+            "::1",
+            "10.0.2.2:4789",
+            "my-mac:4789",
+            "jbs.localhost:4789",
+            "host.docker.internal:4789",
+            "gateway.docker.internal",
+            "host.containers.internal:4789",
+        ] {
+            assert!(ui::is_local_api_host(host, loopback), "{host}");
+        }
+        for host in [
+            "",
+            "team.example.ts.net",
+            "abc.example-tunnel.app:443",
+            "localhost.evil.example",
+            "127.0.0.1.evil.example",
+            "evil.internal",
+            "docker.internal.evil.example",
+        ] {
+            assert!(!ui::is_local_api_host(host, loopback), "{host}");
+        }
+        // A server that others may reach has names that it cannot know.
+        let open = SocketAddr::from(([192, 168, 1, 5], 4789));
+        assert!(ui::is_local_api_host("nas.home.example", open));
+    }
+
+    #[test]
     fn rate_limiter_evicts_oldest_bucket() {
         let mut rl = RateLimiter::new(1);
         for i in 0..MAX_RATE_BUCKETS {
@@ -3786,6 +3868,164 @@ mod tests {
         );
         assert!(hits[0].body.contains(r#""allowed_mentions":{"parse":[]}"#));
         assert!(hits[0].body.contains("dry-run:dbot"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn signed_webhooks_work_behind_a_tunnel_without_a_public_address() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use jeo_bot_bots::AddChannelParams;
+        use jeo_bot_policy::{compute_slack_signature, hex_encode};
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-orch-tunnel-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        fs::create_dir_all(base.join("ws")).unwrap();
+        orch.create_bot(jeo_bot_bots::CreateBotParams {
+            name: "tbot".into(),
+            slug: Some("tbot".into()),
+            description: None,
+            access_mode: jeo_bot_types::AccessMode::Readonly,
+            workspace: base.join("ws"),
+            model: None,
+            provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+        let secret = "tunnel-slack-secret-0123456789";
+        std::env::set_var("TEST_ORCH_TUNNEL_SLACK_SECRET", secret);
+        let sk = SigningKey::from_bytes(&[0x21u8; 32]);
+        std::env::set_var(
+            "TEST_ORCH_TUNNEL_DISCORD_PK",
+            hex_encode(sk.verifying_key().as_bytes()),
+        );
+        for (kind, channel_id, user) in [
+            (ChannelKind::Slack, "C111111", "U111111"),
+            (ChannelKind::Discord, "1234567890", "424242"),
+        ] {
+            let slack = kind == ChannelKind::Slack;
+            orch.channel_add(AddChannelParams {
+                name: if slack { "slack-in" } else { "disc-in" }.into(),
+                kind,
+                bot_slug: "tbot".into(),
+                room_id: None,
+                webhook_env: None,
+                token_env: None,
+                signing_secret_env: slack.then(|| "TEST_ORCH_TUNNEL_SLACK_SECRET".into()),
+                public_key_env: (!slack).then(|| "TEST_ORCH_TUNNEL_DISCORD_PK".into()),
+                channel_id: Some(channel_id.into()),
+                allowed_channels: vec![channel_id.into()],
+                allowed_users: vec![user.into()],
+                require_mention: true,
+            })
+            .unwrap();
+        }
+        assert_eq!(home.load_hosting_config().unwrap(), None);
+
+        let mock_discord = MockHttpServer::spawn(r#"{"id":"90001"}"#);
+        let cfg = ServeConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            token: Some("0123456789abcdef0123456789abcdef".into()),
+            rate_limit_per_min: 100,
+            allow_non_loopback: false,
+            enable_ui: false,
+        };
+        let (listener, addr, token) = bind_server(home.clone(), &cfg).unwrap();
+        let runtime = RuntimeIngressConfig {
+            discord_api_base: Some(mock_discord.url.clone()),
+            ..Default::default()
+        };
+        let handle = thread::spawn(move || {
+            let _ = serve_with_runtime(home, listener, token, 100, Some(9), runtime);
+        });
+
+        // `send_post_with_headers` names the local address, as a tunnel does that rewrites Host.
+        let through_tunnel = |path: &str, signature: [(&str, &str); 2], body: &str| {
+            let mut headers = vec![
+                ("X-Forwarded-For", "203.0.113.9"),
+                ("X-Forwarded-Host", "abc.example-tunnel.app"),
+                ("X-Forwarded-Proto", "https"),
+            ];
+            headers.extend(signature);
+            send_post_with_headers(addr, path, &headers, body)
+        };
+        let ts = unix_now_secs().to_string();
+        let slack = |body: &str, secret: &str| {
+            let signature = compute_slack_signature(secret, &ts, body.as_bytes());
+            let headers = [
+                ("X-Slack-Request-Timestamp", ts.as_str()),
+                ("X-Slack-Signature", signature.as_str()),
+            ];
+            through_tunnel("/v1/channels/slack/events", headers, body)
+        };
+        let discord = |body: &str, signed: &str| {
+            let signature = hex_encode(&sk.sign(format!("{ts}{signed}").as_bytes()).to_bytes());
+            let headers = [
+                ("X-Signature-Timestamp", ts.as_str()),
+                ("X-Signature-Ed25519", signature.as_str()),
+            ];
+            through_tunnel("/v1/channels/discord/interactions", headers, body)
+        };
+
+        let challenge = r#"{"type":"url_verification","challenge":"abc-123"}"#;
+        let resp = slack(challenge, secret);
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        assert!(resp.contains("abc-123"), "{resp}");
+        let mention = r#"{"type":"event_callback","event_id":"EvTun1","event":{"type":"app_mention","channel":"C111111","user":"U111111","ts":"1700000001.000100","text":"<@UBOT> status"}}"#;
+        let resp = slack(mention, secret);
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        assert!(resp.contains(r#""accepted":true"#), "{resp}");
+        assert!(slack(challenge, "another-secret").starts_with("HTTP/1.1 401"));
+
+        let ping = r#"{"type":1}"#;
+        let resp = discord(ping, ping);
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        assert!(resp.contains(ping), "{resp}");
+        let command = r#"{"id":"int-tun","application_id":"111222333444","token":"tok_valid.abc-123","type":2,"channel_id":"1234567890","member":{"user":{"id":"424242","bot":false}},"data":{"name":"ask","options":[{"name":"prompt","value":"hello"}]}}"#;
+        let resp = discord(command, command);
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        assert!(resp.contains(r#"{"type":5}"#), "{resp}");
+        assert!(discord(command, ping).starts_with("HTTP/1.1 401"));
+
+        // The same tunnel opens nothing else, and a tunnel that keeps the public name works too.
+        let auth = [
+            ("X-Forwarded-For", "203.0.113.9"),
+            ("Authorization", "Bearer 0123456789abcdef0123456789abcdef"),
+        ];
+        let resp = send_post_with_headers(addr, "/rpc", &auth, "{}");
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        let resp = send_post_with_headers(addr, "/v1/messages", &auth, "{}");
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        let signature = compute_slack_signature(secret, &ts, challenge.as_bytes());
+        let resp = send_raw(
+            addr,
+            &format!(
+                "POST /v1/channels/slack/events HTTP/1.1\r\nHost: abc.example-tunnel.app\r\nX-Forwarded-For: 203.0.113.9\r\nX-Slack-Request-Timestamp: {ts}\r\nX-Slack-Signature: {signature}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{challenge}",
+                challenge.len()
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+
+        handle.join().unwrap();
+        let hits = mock_discord.take_hits();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].body.contains("dry-run:tbot"), "{hits:?}");
         let _ = fs::remove_dir_all(&base);
     }
 

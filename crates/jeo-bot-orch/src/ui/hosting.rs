@@ -3,7 +3,8 @@
 //!
 //! JeoBts never terminates TLS itself. A tunnel or reverse proxy on this machine forwards the
 //! public origin to the loopback listener, so the socket peer is always loopback and proves
-//! nothing. Whether a request is remote is therefore decided from its headers.
+//! nothing. Whether a request is remote is therefore decided from its headers. A proxy that adds
+//! no header and sends a local `Host` cannot be told from a program on this computer.
 
 use super::*;
 use jeo_bot_policy::{
@@ -32,6 +33,21 @@ const DEVICE_DB_ERROR_GRACE: Duration = Duration::from_secs(30);
 // Public origin
 // ---------------------------------------------------------------------------
 
+/// What proxies and tunnels add to a request that they pass on. The name alone counts: a header
+/// without a value was still put there by a proxy.
+const FORWARDING_HEADERS: [&str; 7] = [
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "via",
+    "x-real-ip",
+    "cf-connecting-ip",
+];
+
+/// The answer of the Web UI to a forwarded request while no public address is saved.
+const NO_PUBLIC_ADDRESS: &str = "This request came through a tunnel or proxy, but no public address is saved yet: on the computer that runs JeoBts, open the local address, go to Providers & JEV, then Devices & hosting, and save the public address first.";
+
 /// The one https origin that may reach this host besides the bind address.
 #[derive(Debug, Default)]
 pub(crate) struct PublicOrigin {
@@ -40,8 +56,8 @@ pub(crate) struct PublicOrigin {
 }
 
 impl PublicOrigin {
-    /// `--public-origin` wins over `hosting.json`. A broken `hosting.json` leaves the host
-    /// reachable on the bind address only.
+    /// `--public-origin` wins over `hosting.json`. With a broken `hosting.json` there is no public
+    /// address, so forwarded requests are refused.
     pub(crate) fn resolve(home: &BotHome, flag: Option<&str>) -> Result<Self, OrchError> {
         let from_flag = match flag {
             Some(raw) => {
@@ -133,28 +149,23 @@ impl PublicOrigin {
             .is_some_and(|own| origin.trim().eq_ignore_ascii_case(&own))
     }
 
-    /// Did this request come through the public origin? A proxy that rewrites `Host` to the
-    /// local address still gives itself away by the browser's `Origin` or a forwarding header.
+    /// Did this request come from outside? A proxy that rewrites `Host` to the local address still
+    /// gives itself away by a forwarding header or the browser's `Origin`. A forwarding header
+    /// counts without a public address too, so that removing the address gives nobody more rights.
     pub(crate) fn is_public_request(&self, headers: &BTreeMap<String, String>) -> bool {
-        if self.current().is_none() {
-            return false;
-        }
-        headers
-            .get("host")
-            .is_some_and(|h| self.names_public_host(h))
+        FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h))
+            || headers
+                .get("host")
+                .is_some_and(|h| self.names_public_host(h))
             || headers.get("origin").is_some_and(|o| self.is_origin(o))
-            || [
-                "forwarded",
-                "x-forwarded-for",
-                "x-forwarded-host",
-                "x-forwarded-proto",
-                "via",
-                "x-real-ip",
-                "cf-connecting-ip",
-            ]
-            .iter()
-            .any(|h| headers.contains_key(*h))
     }
+}
+
+/// Refuses a request from outside while the owner has not saved where people may come in. Without
+/// an address, no cookie and no token counts on the way through a proxy.
+pub(super) fn refuse_without_address(stream: &TcpStream) -> Result<(), std::io::Error> {
+    let error = json!({ "error": "public_address_not_saved", "message": NO_PUBLIC_ADDRESS });
+    write_ui_json(stream, 403, "Forbidden", &error, &[])
 }
 
 /// Everything the public origin can reach. The rest of the server answers 403 there, even with
@@ -175,7 +186,7 @@ pub(crate) fn is_public_route(method: &str, path: &str) -> bool {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Caller {
-    /// The request came through the public origin.
+    /// The request came from outside, see `PublicOrigin::is_public_request`.
     pub(crate) public: bool,
     /// A token login (cookie session), as opposed to a bearer client.
     pub(crate) token_session: bool,
@@ -1041,18 +1052,24 @@ mod tests {
                 .collect::<BTreeMap<_, _>>()
         };
         let local = ("host", "127.0.0.1:4789");
+        let no_address = PublicOrigin::default();
         for headers in [
             request(&[("host", "team.example.ts.net")]),
             request(&[("host", "TEAM.example.ts.net:443")]),
             request(&[local, ("origin", "https://team.example.ts.net")]),
-            request(&[local, ("x-forwarded-for", "203.0.113.9")]),
-            request(&[local, ("cf-connecting-ip", "203.0.113.9")]),
-            request(&[local, ("x-forwarded-proto", "https")]),
-            request(&[local, ("via", "1.1 proxy")]),
         ] {
             assert!(public.is_public_request(&headers), "{headers:?}");
-            assert!(!PublicOrigin::default().is_public_request(&headers));
+            assert!(!no_address.is_public_request(&headers), "{headers:?}");
         }
+        // A forwarding header needs neither an address nor a value.
+        for name in FORWARDING_HEADERS {
+            for value in ["", "127.0.0.1", "203.0.113.9"] {
+                let headers = request(&[local, (name, value)]);
+                assert!(public.is_public_request(&headers), "{headers:?}");
+                assert!(no_address.is_public_request(&headers), "{headers:?}");
+            }
+        }
+        assert!(!no_address.is_public_request(&request(&[local])));
         assert!(!public.is_public_request(&request(&[local])));
         // Not let in as the public address, and not taken for a local request either.
         for host in [

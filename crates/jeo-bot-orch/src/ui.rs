@@ -199,6 +199,12 @@ enum UiAuthKind {
     Device(hosting::DeviceAuth),
 }
 
+/// Who opened an event stream, and through which public address if not on this computer.
+struct StreamAuth {
+    who: UiAuthKind,
+    address: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ListenerLifecycle {
     Running,
@@ -569,8 +575,11 @@ impl UiServerState {
         }
     }
 
-    fn is_sse_auth_still_valid(&self, auth: &UiAuthKind) -> bool {
-        match auth {
+    fn is_sse_auth_still_valid(&self, auth: &StreamAuth) -> bool {
+        if auth.address.is_some() && auth.address != self.hosting.public.current() {
+            return false;
+        }
+        match &auth.who {
             UiAuthKind::Bearer => true,
             UiAuthKind::Cookie(sid) => {
                 let mut store = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -846,6 +855,26 @@ pub(crate) fn is_allowed_host(host: &str, bound_addr: SocketAddr) -> bool {
         }
         false
     }
+}
+
+/// May a program call the `/v1` routes under this `Host`? On a loopback address: any IP address,
+/// a name without a dot, `*.localhost`, and the names that containers have for this computer,
+/// such as `host.docker.internal`. A server on another address may have any name.
+pub(crate) fn is_local_api_host(host: &str, bound_addr: SocketAddr) -> bool {
+    if !bound_addr.ip().is_loopback() || is_allowed_host(host, bound_addr) {
+        return true;
+    }
+    let host = host.trim().to_ascii_lowercase();
+    if host.parse::<SocketAddr>().is_ok() || host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok()
+    {
+        return true;
+    }
+    let name = host.split(':').next().unwrap_or_default();
+    !name.is_empty()
+        && (!name.contains('.')
+            || name.ends_with(".localhost")
+            || name.ends_with(".internal")
+                && (name.starts_with("host.") || name.starts_with("gateway.")))
 }
 
 fn is_allowed_origin(origin: &str, bound_addr: SocketAddr) -> bool {
@@ -2643,6 +2672,10 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
 ) -> Result<(), std::io::Error> {
     let is_api = path == "/api/ui" || path.starts_with("/api/ui/");
     let public = ui_state.hosting.public.is_public_request(headers);
+    let public_address = ui_state.hosting.public.current();
+    if public && public_address.is_none() {
+        return hosting::refuse_without_address(stream);
+    }
 
     // 1. Host header DNS-rebinding guard (required on all UI/API/SSE routes)
     let Some(host) = headers.get("host") else {
@@ -2935,8 +2968,12 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
                 );
             }
         };
+        let auth = StreamAuth {
+            who: auth_kind,
+            address: public_address.filter(|_| public),
+        };
         return handle_ui_sse(
-            home, stream, runtime, active_sse, conn_guard, ui_state, auth_kind, sse_bot,
+            home, stream, runtime, active_sse, conn_guard, ui_state, auth, sse_bot,
         );
     }
 
@@ -11377,7 +11414,7 @@ fn handle_ui_sse(
     active_sse: &Arc<Mutex<usize>>,
     conn_guard: &mut ActiveConnGuard,
     ui_state: &UiServerState,
-    auth: UiAuthKind,
+    auth: StreamAuth,
     sse_bot: Option<String>,
 ) -> Result<(), std::io::Error> {
     // Dedicated SSE slot budget completely separate from MAX_CONNS and MAX_PROXY_CONNS.
