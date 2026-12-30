@@ -2,7 +2,7 @@
 
 [English](./WEB_UI.md) · [한국어](./WEB_UI.ko.md)
 
-`jbs ui`는 빌드 단계 없는 웹 대시보드를 `JeoBts` 바이너리에 내장하여 제공합니다(외부 CDN·외부 폰트·Node 빌드 없음). 이 컴퓨터에서 오는 접속만 받습니다. `jbs tui` 및 `jbs tasks`와 동일한 SQLite WAL `state.db`(`SCHEMA_VERSION = 10`, `kg.db` v1과 분리)를 공유합니다.
+`jbs ui`는 빌드 단계 없는 웹 대시보드를 `JeoBts` 바이너리에 내장하여 제공합니다(외부 CDN·외부 폰트·Node 빌드 없음). 이 컴퓨터에서 오는 접속만 받습니다. `jbs tui` 및 `jbs tasks`와 동일한 SQLite WAL `state.db`(`SCHEMA_VERSION = 11`, `kg.db` v1과 분리)를 공유합니다.
 
 > **`0.0.4`에서 새로 바뀐 점**: [팀 화면](#팀-화면), [봇 그림과 봇 편집기](#봇-그림과-봇-편집기), 연결 코드와 앱 설치를 지원하는 [기기와 호스팅](#기기와-호스팅)이 추가되었습니다. 언어와 첫 봇은 이제 자동으로 정해집니다. `state.db`는 처음 시작할 때 자동으로 새 버전으로 바뀝니다.
 
@@ -359,7 +359,7 @@ jbs edit helper --clear avatar
 
 ## `jbs tui` 및 `state.db` v11 실시간 동기화
 
-`jbs ui`와 `jbs tui`는 SQLite WAL `state.db`(`SCHEMA_VERSION = 10`; 세션, 작업, 팀 실행, 연결한 기기 포함; `kg.db` v1과 분리)를 공유하여 상태를 실시간 동기화합니다.
+`jbs ui`와 `jbs tui`는 SQLite WAL `state.db`(`SCHEMA_VERSION = 11`; 세션, 작업, 팀 실행, 연결한 기기 포함; `kg.db` v1과 분리)를 공유하여 상태를 실시간 동기화합니다.
 
 - **드라이런 격리 (`only_dry_run`)**: `--dry-run` 실행기는 `--dry-run`으로 저장된 작업만 수거하며 일반 대기 작업은 `queued` 상태로 남겨둡니다.
 - **원자적 수거 및 임대**: 작업 claim과 lease는 SQLite `BEGIN IMMEDIATE` 트랜잭션 안에서 원자적으로 처리됩니다.
