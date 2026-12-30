@@ -189,8 +189,9 @@ jbs doctor
 ### Step 1 — Guided Setup & Diagnostics (`jbs setup` / `jbs doctor`)
 
 ```bash
-# Nothing signed in yet? Sign in to an agent first, or add an API key: jbs login openai
-jbs auth login claude
+# Nothing signed in yet? Sign in to an agent first, or add an API key: jbs provider set openai
+# (--no-sync leaves router.json to setup, which does not overwrite an existing one)
+jbs auth login claude --no-sync
 
 # Interactive wizard. It finds signed-in CLI agents, Orca accounts and API keys in the environment.
 # With a signed-in CLI agent you need no API key. Secret values are never printed.
@@ -309,12 +310,14 @@ jbs account add --agent claude --label work --select
 jbs account add --agent jeo --provider anthropic --label work-claude --select
 jbs account list
 jbs account select --agent claude --account work
-jbs account rm --agent claude --account work --confirm-owner
 
 # Use an account for one bot or for one command
-jbs create coder --agent codex --role coding --account work --coding-workspace "$PWD"
+jbs create coder --agent claude --role coding --account work --coding-workspace "$PWD"
 jbs ask secretary "Summarize priorities" --agent claude --account work
 jbs code "Add unit tests for parser" --agent jeo --account work-claude --workspace "$PWD" --dry-run
+
+# Remove an account and its folder
+jbs account rm --agent claude --account work --confirm-owner
 
 # Show sign-ins, Orca accounts and models (alias: `jbs agents`)
 jbs auth status

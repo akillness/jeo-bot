@@ -189,8 +189,9 @@ jbs doctor
 ### 1단계 — 가이드 설정 및 진단 (`jbs setup` / `jbs doctor`)
 
 ```bash
-# 아직 로그인한 것이 없다면 먼저 에이전트에 로그인하거나 API 키를 추가합니다: jbs login openai
-jbs auth login claude
+# 아직 로그인한 것이 없다면 먼저 에이전트에 로그인하거나 API 키를 추가합니다: jbs provider set openai
+# (setup은 이미 있는 router.json을 덮어쓰지 않으므로 --no-sync를 붙여 여기서는 만들지 않습니다)
+jbs auth login claude --no-sync
 
 # 대화형 마법사입니다. 로그인된 CLI 에이전트, Orca 계정, 환경 변수의 API 키를 찾습니다.
 # 로그인된 CLI 에이전트가 있으면 API 키가 필요 없습니다. 비밀 값은 출력하지 않습니다.
@@ -309,12 +310,14 @@ jbs account add --agent claude --label work --select
 jbs account add --agent jeo --provider anthropic --label work-claude --select
 jbs account list
 jbs account select --agent claude --account work
-jbs account rm --agent claude --account work --confirm-owner
 
 # 특정 봇이나 단일 명령에 계정 지정
-jbs create coder --agent codex --role coding --account work --coding-workspace "$PWD"
+jbs create coder --agent claude --role coding --account work --coding-workspace "$PWD"
 jbs ask secretary "우선순위를 요약해 주세요" --agent claude --account work
 jbs code "파서 단위 테스트를 추가해 주세요" --agent jeo --account work-claude --workspace "$PWD" --dry-run
+
+# 계정과 그 폴더 삭제
+jbs account rm --agent claude --account work --confirm-owner
 
 # 로그인 상태, Orca 계정, 모델 확인 (별칭: `jbs agents`)
 jbs auth status
