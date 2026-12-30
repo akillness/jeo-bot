@@ -3,6 +3,7 @@
 
 use crate::tui::render::written_text;
 use jeo_bot_bots::{BotOrchestrator, NOT_ROUTED, NO_AI};
+use jeo_bot_store::BOT_REMOVED;
 use jeo_bot_types::{
     Acceptance, DelegationRun, DelegationState, GateDecision, JevRouteEvidence, JevRuntimeMode,
     RouteReason, TeamJevStatus, TeamRouteReport, TeamWorkerOverview, WorkerScore, WorkerState,
@@ -37,6 +38,14 @@ impl Names {
         } else {
             slug
         })
+    }
+}
+
+/// The stored error of a part in words.
+pub(super) fn problem(error: &str) -> &str {
+    match error {
+        BOT_REMOVED => "This bot no longer exists.",
+        other => other,
     }
 }
 

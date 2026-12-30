@@ -437,7 +437,7 @@ pub(super) fn show(orch: &BotOrchestrator, args: &[String]) -> CliResult {
             part("Result", result);
         }
         if let Some(error) = &item.error {
-            part("Problem", error);
+            part("Problem", words::problem(error));
         }
     }
     if let Some(answer) = &run.result {

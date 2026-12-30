@@ -43,7 +43,8 @@ pub const MAX_DEVICE_LABEL_CHARS: usize = 64;
 const DEVICE_TOUCH_INTERVAL_SECS: i64 = 60;
 const DEVICE_HISTORY_DAYS: i64 = 30;
 const TEAM_REV_KEY: &str = "team_rev";
-const BOT_REMOVED: &str = "bot_removed";
+/// The error of a part whose bot was removed. Whoever shows it to a person says it in words.
+pub const BOT_REMOVED: &str = "bot_removed";
 
 pub(super) fn create_v9_schema(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
