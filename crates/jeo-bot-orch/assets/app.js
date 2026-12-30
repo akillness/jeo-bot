@@ -3339,8 +3339,7 @@
   function setActiveView(view) {
     const next = VIEWS.indexOf(view) >= 0 ? view : "sessions";
     state.activeView = next;
-    dom.topbarTitle.textContent = t(viewTitleKey(next));
-    dom.topbarBotPill.hidden = next === "team" || !getSelectedBotObj();
+    renderTopbar();
 
     const paneMap = {
       sessions: dom.viewSessions,
@@ -4249,6 +4248,8 @@
       : 0;
     const totalNeedsYou = Number(state.counts.needs_confirm || 0) + pendingSkills + teamQuestions();
     dom.needsYouBtn.hidden = totalNeedsYou === 0;
+    // On a narrow phone there is no room for both.
+    dom.topbarBotPill.classList.toggle("is-beside-waiting", totalNeedsYou > 0);
     dom.needsYouCount.textContent = String(totalNeedsYou);
   }
 

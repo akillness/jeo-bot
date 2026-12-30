@@ -1052,3 +1052,33 @@ test("a page under an address that is no longer the saved one says so", () => {
     assert.match(page.extractErrMsg({ error: "invalid_host" }, 403), sentence);
   }
 });
+
+test("the name of the bot in the top bar is never shown empty", () => {
+  const flags = (node) => Object.assign(node, { classList: { toggle: (name, on) => node.setAttribute(name, on), add() {}, remove() {} } });
+  const nodes = {};
+  const dom = new Proxy(nodes, { get: (all, name) => (all[name] ??= flags(new FakeNode("div"))) });
+  dom.topbarBotPill.hidden = true;
+  const state = { activeView: "team", counts: { needs_confirm: 0 }, dirty: {} };
+  const VIEWS = ["sessions", "channels", "chat", "tasks", "jev", "skills", "ontology", "cua", "team"];
+  // The first bots were just added on the Team page.
+  const { page } = pageParts([...BASICS, "setActiveView", "renderTopbar", "viewTitleKey"], {
+    state, dom, VIEWS, window: { innerWidth: 1280 }, getSelectedBotObj: () => ({ slug: "jeo" }), teamQuestions: () => 0
+  });
+  page.setActiveView("tasks");
+  assert.deepEqual([dom.topbarBotPill.hidden, dom.topbarBotPill.textContent], [false, "@jeo"]);
+  page.setActiveView("team");
+  assert.equal(dom.topbarBotPill.hidden, true);
+
+  // On a narrow phone the name makes room for the number of waiting cards.
+  assert.equal(dom.topbarBotPill.getAttribute("is-beside-waiting"), "false");
+  state.counts.needs_confirm = 2;
+  page.renderTopbar();
+  assert.equal(dom.topbarBotPill.getAttribute("is-beside-waiting"), "true");
+  assert.match(cssRule(".topbar-bot-pill.is-beside-waiting", "  "), /display: none/);
+  assert.match(cssRule(".topbar-right"), /flex-shrink: 0/);
+});
+
+test("the two fields for the AI of a new bot stay inside the form", () => {
+  assert.match(cssRule(".sidebar-create-row"), /grid-template-columns: minmax\(0, 1fr\) minmax\(0, 1fr\);/);
+  assert.match(cssRule(".sidebar-create-row", "  "), /grid-template-columns: minmax\(0, 1fr\);/);
+});
