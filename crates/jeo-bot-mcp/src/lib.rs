@@ -1053,10 +1053,67 @@ fn spawn_stdio_session(
     validate_stdio_server_config(server_name, command, args, env_refs, tools_allow)?;
     let deadline = Instant::now() + timeout;
     let env = build_mcp_stdio_env(env_refs);
+    let sb_mode = std::env::var("JEO_BOT_SANDBOX_MODE")
+        .ok()
+        .and_then(|s| std::str::FromStr::from_str(&s).ok())
+        .unwrap_or(jeo_bot_types::SandboxMode::Off);
+    let mut cmd = if sb_mode != jeo_bot_types::SandboxMode::Off {
+        let jeo_home = std::env::var_os("JEO_BOT_HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("jeo-bot-mcp-home"));
+        let tmp_dir = std::env::temp_dir().join("jeo-bot-mcp-sandbox");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let ws = std::env::current_dir().unwrap_or_else(|_| tmp_dir.clone());
+        let egress = std::env::var("JEO_BOT_SANDBOX_EGRESS")
+            .ok()
+            .and_then(|s| std::str::FromStr::from_str(&s).ok())
+            .unwrap_or(jeo_bot_types::SandboxEgressPolicy::LoopbackOnly);
+        let spec = jeo_bot_policy::SandboxSpec {
+            mode: sb_mode,
+            egress,
+            workspace: ws,
+            temp_dir: tmp_dir.clone(),
+            jeo_bot_home: jeo_home,
+            user_home: std::env::var_os("HOME").map(std::path::PathBuf::from),
+            extra_write_allow: Vec::new(),
+        };
+        match jeo_bot_policy::plan_sandbox_execution(&spec, None) {
+            Ok(plan) if plan.enforced => match (plan.driver, plan.binary) {
+                (jeo_bot_types::SandboxDriverKind::Seatbelt, Some(bin)) => {
+                    let pf = tmp_dir.join(format!("mcp-{server_name}.sb"));
+                    let _ = jeo_bot_store::write_private_file(
+                        &pf,
+                        plan.profile_content.unwrap_or_default().as_bytes(),
+                    );
+                    let mut c = Command::new(bin);
+                    c.arg("-f").arg(&pf).arg(command).args(args);
+                    c
+                }
+                (jeo_bot_types::SandboxDriverKind::Bubblewrap, Some(bin)) => {
+                    let mut c = Command::new(bin);
+                    c.args(&plan.args_prefix).arg(command).args(args);
+                    c
+                }
+                _ => {
+                    let mut c = Command::new(command);
+                    c.args(args);
+                    c
+                }
+            },
+            Ok(_) => {
+                let mut c = Command::new(command);
+                c.args(args);
+                c
+            }
+            Err(e) => return Err(McpError::Policy(e.to_string())),
+        }
+    } else {
+        let mut c = Command::new(command);
+        c.args(args);
+        c
+    };
     let mut child = ChildGuard(
-        Command::new(command)
-            .args(args)
-            .env_clear()
+        cmd.env_clear()
             .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

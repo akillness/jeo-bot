@@ -5,6 +5,7 @@ mod proxy;
 mod ui;
 mod wave1_api;
 mod wave3_api;
+mod wave45_api;
 mod wave4_api;
 pub mod worktree;
 
@@ -1802,6 +1803,14 @@ fn handle_connection(
         let (status, reason, payload) =
             wave4_api::handle_wave4_request(home, method, path, &qmap, &body, runtime.dry_run);
         return write_http_json(&stream, status, reason, &payload, None);
+    }
+    if wave45_api::is_wave45_route(path) {
+        let qmap = ui::parse_query_params(query).unwrap_or_default();
+        let (status, reason, payload) =
+            wave45_api::handle_wave45_request(home, method, path, &qmap, &body);
+        let extra =
+            wave45_api::is_wave45_no_store_route(path).then_some(("Cache-Control", "no-store"));
+        return write_http_json(&stream, status, reason, &payload, extra);
     }
     match (method, path) {
         ("GET", "/v1/bots") => match orch.list_bots() {

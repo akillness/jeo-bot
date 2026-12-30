@@ -1,0 +1,303 @@
+//! Pure-safe authenticated encryption for `vault.enc` (`jeo-authd` Phase 1).
+//!
+//! Uses only existing primitives (zero new external Cargo deps, zero `unsafe`):
+//! - RFC 5869 HKDF-SHA256 key derivation (`enc_key`, `mac_key`)
+//! - RFC 8439 ChaCha20 stream cipher (256-bit key, 96-bit nonce derived via HKDF, 32-bit counter)
+//! - RFC 2104 HMAC-SHA256 Encrypt-then-MAC with constant-time tag verification BEFORE decryption.
+//!
+//! Envelope layout: `b"JEOV1" (5) || nonce (32) || tag (32) || ciphertext (N)`.
+
+use crate::router::canonical_url_origin;
+use crate::sha256::{constant_time_eq, hmac_sha256};
+use thiserror::Error;
+
+pub const VAULT_MAGIC: &[u8; 5] = b"JEOV1";
+pub const VAULT_NONCE_LEN: usize = 32;
+pub const VAULT_TAG_LEN: usize = 32;
+pub const VAULT_HEADER_LEN: usize = VAULT_MAGIC.len() + VAULT_NONCE_LEN + VAULT_TAG_LEN;
+pub const MAX_VAULT_SECRET_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum VaultCryptoError {
+    #[error("vault envelope truncated or malformed")]
+    MalformedEnvelope,
+    #[error("vault envelope magic mismatch")]
+    BadMagic,
+    #[error("vault authentication tag verification failed (tampered or wrong key)")]
+    AuthFailed,
+    #[error("invalid vault capture input: {0}")]
+    InvalidInput(String),
+}
+
+/// RFC 5869 HKDF-Extract using HMAC-SHA256.
+pub fn hkdf_sha256_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
+    let eff_salt = if salt.is_empty() { &[0u8; 32] } else { salt };
+    hmac_sha256(eff_salt, ikm)
+}
+
+/// RFC 5869 HKDF-Expand using HMAC-SHA256.
+pub fn hkdf_sha256_expand(prk: &[u8; 32], info: &[u8], out_len: usize) -> Vec<u8> {
+    let mut okm = Vec::with_capacity(out_len);
+    let mut prev: Vec<u8> = Vec::new();
+    let mut counter: u8 = 1;
+    while okm.len() < out_len {
+        let mut msg = Vec::with_capacity(prev.len() + info.len() + 1);
+        msg.extend_from_slice(&prev);
+        msg.extend_from_slice(info);
+        msg.push(counter);
+        let block = hmac_sha256(prk, &msg);
+        let take = (out_len - okm.len()).min(32);
+        okm.extend_from_slice(&block[..take]);
+        prev = block.to_vec();
+        counter = counter.wrapping_add(1);
+    }
+    okm
+}
+
+#[inline]
+fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] ^= s[a];
+    s[d] = s[d].rotate_left(16);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] ^= s[c];
+    s[b] = s[b].rotate_left(12);
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] ^= s[a];
+    s[d] = s[d].rotate_left(8);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] ^= s[c];
+    s[b] = s[b].rotate_left(7);
+}
+
+fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+    let mut init = [0u32; 16];
+    init[0] = 0x6170_7865;
+    init[1] = 0x3320_646e;
+    init[2] = 0x7962_2d32;
+    init[3] = 0x6b20_6574;
+    for i in 0..8 {
+        init[4 + i] =
+            u32::from_le_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
+    }
+    init[12] = counter;
+    init[13] = u32::from_le_bytes([nonce[0], nonce[1], nonce[2], nonce[3]]);
+    init[14] = u32::from_le_bytes([nonce[4], nonce[5], nonce[6], nonce[7]]);
+    init[15] = u32::from_le_bytes([nonce[8], nonce[9], nonce[10], nonce[11]]);
+
+    let mut work = init;
+    for _ in 0..10 {
+        quarter_round(&mut work, 0, 4, 8, 12);
+        quarter_round(&mut work, 1, 5, 9, 13);
+        quarter_round(&mut work, 2, 6, 10, 14);
+        quarter_round(&mut work, 3, 7, 11, 15);
+        quarter_round(&mut work, 0, 5, 10, 15);
+        quarter_round(&mut work, 1, 6, 11, 12);
+        quarter_round(&mut work, 2, 7, 8, 13);
+        quarter_round(&mut work, 3, 4, 9, 14);
+    }
+
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        let w = work[i].wrapping_add(init[i]).to_le_bytes();
+        out[i * 4..i * 4 + 4].copy_from_slice(&w);
+    }
+    out
+}
+
+/// RFC 8439 ChaCha20 XOR stream cipher.
+pub fn chacha20_apply_keystream(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    initial_counter: u32,
+    data: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut counter = initial_counter;
+    for chunk in data.chunks(64) {
+        let ks = chacha20_block(key, counter, nonce);
+        for (b, k) in chunk.iter().zip(ks.iter()) {
+            out.push(b ^ k);
+        }
+        counter = counter.wrapping_add(1);
+    }
+    out
+}
+
+fn derive_subkeys(master_key: &[u8; 32], nonce_32: &[u8; 32]) -> ([u8; 32], [u8; 32], [u8; 12]) {
+    let prk = hkdf_sha256_extract(nonce_32, master_key);
+    let mat = hkdf_sha256_expand(&prk, b"jeo-bot-vault-v1-keys", 76);
+    let mut enc_key = [0u8; 32];
+    let mut mac_key = [0u8; 32];
+    let mut stream_nonce = [0u8; 12];
+    enc_key.copy_from_slice(&mat[0..32]);
+    mac_key.copy_from_slice(&mat[32..64]);
+    stream_nonce.copy_from_slice(&mat[64..76]);
+    (enc_key, mac_key, stream_nonce)
+}
+
+fn compute_mac(mac_key: &[u8; 32], nonce_32: &[u8; 32], aad: &[u8], ciphertext: &[u8]) -> [u8; 32] {
+    let mut msg =
+        Vec::with_capacity(VAULT_MAGIC.len() + VAULT_NONCE_LEN + 8 + aad.len() + ciphertext.len());
+    msg.extend_from_slice(VAULT_MAGIC);
+    msg.extend_from_slice(nonce_32);
+    msg.extend_from_slice(&(aad.len() as u64).to_be_bytes());
+    msg.extend_from_slice(aad);
+    msg.extend_from_slice(ciphertext);
+    hmac_sha256(mac_key, &msg)
+}
+
+/// Encrypt-then-MAC (`HKDF-SHA256` + `ChaCha20` + `HMAC-SHA256`).
+pub fn vault_seal(
+    master_key: &[u8; 32],
+    nonce_32: &[u8; 32],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Vec<u8> {
+    let (enc_key, mac_key, stream_nonce) = derive_subkeys(master_key, nonce_32);
+    let ciphertext = chacha20_apply_keystream(&enc_key, &stream_nonce, 1, plaintext);
+    let tag = compute_mac(&mac_key, nonce_32, aad, &ciphertext);
+
+    let mut out = Vec::with_capacity(VAULT_HEADER_LEN + ciphertext.len());
+    out.extend_from_slice(VAULT_MAGIC);
+    out.extend_from_slice(nonce_32);
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(&ciphertext);
+    out
+}
+
+/// Verifies HMAC-SHA256 in constant time BEFORE decrypting ciphertext.
+pub fn vault_open(
+    master_key: &[u8; 32],
+    aad: &[u8],
+    blob: &[u8],
+) -> Result<Vec<u8>, VaultCryptoError> {
+    if blob.len() < VAULT_HEADER_LEN {
+        return Err(VaultCryptoError::MalformedEnvelope);
+    }
+    if &blob[0..5] != VAULT_MAGIC {
+        return Err(VaultCryptoError::BadMagic);
+    }
+    let mut nonce_32 = [0u8; 32];
+    nonce_32.copy_from_slice(&blob[5..37]);
+    let tag = &blob[37..69];
+    let ciphertext = &blob[69..];
+
+    let (enc_key, mac_key, stream_nonce) = derive_subkeys(master_key, &nonce_32);
+    let expected = compute_mac(&mac_key, &nonce_32, aad, ciphertext);
+    if !constant_time_eq(tag, &expected) {
+        return Err(VaultCryptoError::AuthFailed);
+    }
+    Ok(chacha20_apply_keystream(
+        &enc_key,
+        &stream_nonce,
+        1,
+        ciphertext,
+    ))
+}
+
+/// Validates host-only credential capture fields and normalizes optional `origin_pin`.
+pub fn validate_vault_capture_input(
+    kind: &str,
+    scope: &str,
+    origin_pin: Option<&str>,
+    secret: &str,
+) -> Result<Option<String>, VaultCryptoError> {
+    let k = kind.trim();
+    if k.is_empty()
+        || k.len() > 64
+        || !k
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(VaultCryptoError::InvalidInput(
+            "kind must be 1..=64 safe ASCII characters".into(),
+        ));
+    }
+    let sc = scope.trim();
+    if sc.is_empty() || sc.len() > 128 || sc.chars().any(|c| c.is_ascii_control() || c == '\0') {
+        return Err(VaultCryptoError::InvalidInput(
+            "scope must be 1..=128 non-control characters".into(),
+        ));
+    }
+    if secret.is_empty() || secret.len() > MAX_VAULT_SECRET_BYTES || secret.contains('\0') {
+        return Err(VaultCryptoError::InvalidInput(
+            "secret must be non-empty, <= 16 KiB, and contain no NUL bytes".into(),
+        ));
+    }
+    let normalized_origin = match origin_pin.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let orig = canonical_url_origin(raw).ok_or_else(|| {
+                VaultCryptoError::InvalidInput(
+                    "origin_pin must be a valid http:// or https:// origin".into(),
+                )
+            })?;
+            Some(orig)
+        }
+        None => None,
+    };
+    Ok(normalized_origin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sha256::{hex_decode, hex_encode};
+
+    #[test]
+    fn rfc5869_hkdf_sha256_case1() {
+        let ikm = [0x0bu8; 22];
+        let salt = hex_decode("000102030405060708090a0b0c").unwrap();
+        let info = hex_decode("f0f1f2f3f4f5f6f7f8f9").unwrap();
+        let prk = hkdf_sha256_extract(&salt, &ikm);
+        let okm = hkdf_sha256_expand(&prk, &info, 42);
+        assert_eq!(
+            hex_encode(&okm),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
+    }
+
+    #[test]
+    fn rfc8439_chacha20_block_vector() {
+        let key: [u8; 32] = (0u8..32).collect::<Vec<_>>().try_into().unwrap();
+        let nonce: [u8; 12] = [
+            0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let block = chacha20_block(&key, 1, &nonce);
+        assert_eq!(hex_encode(&block[..8]), "10f1e7e4d13b5915");
+        assert_eq!(hex_encode(&block[56..64]), "cbd083e8a2503c4e");
+    }
+
+    #[test]
+    fn vault_seal_open_roundtrip_and_tamper_detection() {
+        let key = [0x42u8; 32];
+        let nonce = [0x11u8; 32];
+        let aad = b"jeo-bot:vault:v1";
+        let plain = b"{\"api_key\":\"super-secret-value\"}";
+        let sealed = vault_seal(&key, &nonce, aad, plain);
+        assert!(!sealed.windows(12).any(|w| w == b"super-secret"));
+        let opened = vault_open(&key, aad, &sealed).unwrap();
+        assert_eq!(opened, plain);
+
+        // Wrong key & wrong AAD fail closed
+        let bad_key = [0x43u8; 32];
+        assert_eq!(
+            vault_open(&bad_key, aad, &sealed),
+            Err(VaultCryptoError::AuthFailed)
+        );
+        assert_eq!(
+            vault_open(&key, b"other-aad", &sealed),
+            Err(VaultCryptoError::AuthFailed)
+        );
+
+        // Flip every region
+        for idx in [0, 6, 40, sealed.len() - 1] {
+            let mut tampered = sealed.clone();
+            tampered[idx] ^= 0x01;
+            assert!(
+                vault_open(&key, aad, &tampered).is_err(),
+                "byte {idx} undetected"
+            );
+        }
+    }
+}

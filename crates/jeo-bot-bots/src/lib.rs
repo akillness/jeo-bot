@@ -1,15 +1,19 @@
 #![forbid(unsafe_code)]
 
+pub mod activity;
 pub mod agent_auth;
 pub use agent_auth::*;
 pub mod automations;
 pub use automations::*;
+pub mod browser;
+pub use browser::*;
 pub mod channels;
 pub use channels::*;
 pub mod connectors;
 pub use connectors::*;
 pub mod evolve;
 pub use evolve::*;
+pub mod goals;
 pub mod home_chat;
 pub mod items;
 pub use items::*;
@@ -23,10 +27,18 @@ pub mod providers;
 pub use providers::*;
 pub mod router;
 pub use router::*;
+pub mod safety;
+pub use safety::*;
+pub mod sandbox;
+pub use sandbox::*;
 pub mod sessions;
 pub use sessions::*;
+pub mod spaces;
+pub use spaces::*;
 pub mod tasks;
 pub use tasks::*;
+pub mod vault;
+pub use vault::*;
 pub mod visuals;
 pub mod webhooks;
 pub use webhooks::*;
@@ -2632,6 +2644,22 @@ impl BotOrchestrator {
                 }
             }
         }
+        let _ = db.append_activity_log(&jeo_bot_store::NewActivityEvent {
+            space_slug: None,
+            bot_slug: Some(slug.to_string()),
+            actor: source.to_string(),
+            category: "memory".to_string(),
+            action: "add".to_string(),
+            provenance_tier: if source.eq_ignore_ascii_case("user") {
+                "user_direct"
+            } else {
+                "local_workspace"
+            }
+            .to_string(),
+            safety_verdict: "allow".to_string(),
+            summary: format!("added memory entry {} (source={source})", entry.id),
+            receipt_hash: None,
+        });
         Ok(entry)
     }
 
@@ -2971,6 +2999,17 @@ impl BotOrchestrator {
             self.home.remove_memory_lines_matching(&slug, &raw_norm)?;
         }
         db.clear_pending_kg_forget(&pending_key)?;
+        let _ = db.append_activity_log(&jeo_bot_store::NewActivityEvent {
+            space_slug: None,
+            bot_slug: Some(slug.clone()),
+            actor: "owner".to_string(),
+            category: "memory".to_string(),
+            action: "forget".to_string(),
+            provenance_tier: "user_direct".to_string(),
+            safety_verdict: "allow".to_string(),
+            summary: format!("forgot memory entry {id} (removed={removed_count})"),
+            receipt_hash: None,
+        });
         let _ = db.try_checkpoint_truncate_or_mark_pending();
         Ok(MemoryForgetReport {
             removed: true,

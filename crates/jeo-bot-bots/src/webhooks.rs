@@ -1180,6 +1180,25 @@ impl BotOrchestrator {
             let _ = db.update_webhook_call_envelope_and_run(&call_id, Some(&rel_file), None);
         }
 
+        if let Ok(db_act) = self.home.open_db() {
+            let _ = db_act.append_activity_log(&jeo_bot_store::NewActivityEvent {
+                space_slug: None,
+                bot_slug: Some(hook.bot_slug.clone()),
+                actor: format!("webhook:{}", hook.adapter),
+                category: "webhook".to_string(),
+                action: "ingest".to_string(),
+                provenance_tier: "untrusted".to_string(),
+                safety_verdict: "quarantine_fence".to_string(),
+                summary: format!(
+                    "hook={} call={} state={} status={}",
+                    hook.hook_id,
+                    call_id,
+                    final_state.as_str(),
+                    final_status
+                ),
+                receipt_hash: None,
+            });
+        }
         Ok(WebhookIngestResult {
             status_code: final_status,
             call_id: Some(call_id),

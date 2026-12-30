@@ -748,43 +748,97 @@ fn send_slack_with_transport(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CachedWorkspaceLookup {
+    Unknown,
+    Resolved(String),
+    DefiniteNone,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkspaceLookupResult {
+    Resolved(String),
+    DefiniteNone,
+    TransientError(String),
+}
+
 fn resolve_discord_channel_guild(
     transport: &ChannelTransport,
     channel_id: &str,
     token: &str,
-) -> Option<String> {
+) -> WorkspaceLookupResult {
     let url = format!(
         "{}/channels/{channel_id}",
         transport.discord_api_base.trim_end_matches('/')
     );
-    transport.verify_api_url(ChannelKind::Discord, &url).ok()?;
+    if let Err(e) = transport.verify_api_url(ChannelKind::Discord, &url) {
+        return WorkspaceLookupResult::TransientError(format!(
+            "discord channel lookup rejected: {e}"
+        ));
+    }
     let auth = format!("Bot {token}");
-    let raw = transport.get_with_retry(&url, &auth, token).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
-    val.get("guild_id")
+    let raw = match transport.get_with_retry(&url, &auth, token) {
+        Ok(r) => r,
+        Err(e) => return WorkspaceLookupResult::TransientError(e.to_string()),
+    };
+    let val: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return WorkspaceLookupResult::TransientError(format!(
+                "discord channel lookup returned invalid JSON: {e}"
+            ))
+        }
+    };
+    match val
+        .get("guild_id")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    {
+        Some(g) => WorkspaceLookupResult::Resolved(g.to_string()),
+        None => WorkspaceLookupResult::DefiniteNone,
+    }
 }
 
-fn resolve_slack_auth_team(transport: &ChannelTransport, token: &str) -> Option<String> {
+fn resolve_slack_auth_team(transport: &ChannelTransport, token: &str) -> WorkspaceLookupResult {
     let url = format!(
         "{}/auth.test",
         transport.slack_api_base.trim_end_matches('/')
     );
-    transport.verify_api_url(ChannelKind::Slack, &url).ok()?;
-    let auth = format!("Bearer {token}");
-    let raw = transport.get_with_retry(&url, &auth, token).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
-    if val.get("ok").and_then(Value::as_bool) != Some(true) {
-        return None;
+    if let Err(e) = transport.verify_api_url(ChannelKind::Slack, &url) {
+        return WorkspaceLookupResult::TransientError(format!("slack auth.test rejected: {e}"));
     }
-    val.get("team_id")
+    let auth = format!("Bearer {token}");
+    let raw = match transport.get_with_retry(&url, &auth, token) {
+        Ok(r) => r,
+        Err(e) => return WorkspaceLookupResult::TransientError(e.to_string()),
+    };
+    let val: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return WorkspaceLookupResult::TransientError(format!(
+                "slack auth.test returned invalid JSON: {e}"
+            ))
+        }
+    };
+    if val.get("ok").and_then(Value::as_bool) != Some(true) {
+        let err_code = val
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown_error");
+        return WorkspaceLookupResult::TransientError(format!(
+            "slack auth.test failed: {err_code}"
+        ));
+    }
+    match val
+        .get("team_id")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    {
+        Some(t) => WorkspaceLookupResult::Resolved(t.to_string()),
+        None => WorkspaceLookupResult::DefiniteNone,
+    }
 }
 
 impl BotOrchestrator {
@@ -1187,7 +1241,7 @@ impl BotOrchestrator {
 
         let total_polls = if opts.once { Some(1) } else { opts.max_polls };
         let mut cursor = db.get_channel_cursor(&cfg.name)?;
-        let mut cached_workspace_id: Option<String> = None;
+        let mut cached_workspace_id = CachedWorkspaceLookup::Unknown;
         let mut dry_run_seen = BTreeSet::<String>::new();
         let mut report = ChannelListenReport {
             channel: cfg.name.clone(),
@@ -1262,7 +1316,7 @@ impl BotOrchestrator {
         channel_id: &str,
         token: &str,
         cursor: &mut Option<String>,
-        cached_workspace_id: &mut Option<String>,
+        cached_workspace_id: &mut CachedWorkspaceLookup,
         dry_run_seen: &mut BTreeSet<String>,
         opts: &ChannelListenOptions,
         transport: &ChannelTransport,
@@ -1391,22 +1445,38 @@ impl BotOrchestrator {
                 .map(|b| !b.is_empty())
                 .unwrap_or(false);
             if has_dc_binding {
-                // M-P3: Discord `GET /channels/{id}/messages` omits `guild_id`; resolve once via
-                // `GET /channels/{id}` and cache it (still strictly fail-closed if unresolved).
-                let guild_id = msg
+                // M-P3 + L-Q3: Discord `GET /channels/{id}/messages` omits `guild_id`; resolve once via
+                // `GET /channels/{id}` and cache both `Resolved` and definite `DefiniteNone` results.
+                // On transient lookup failure, abort this poll pass without advancing the cursor.
+                let guild_id = if let Some(g) = msg
                     .get("guild_id")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| cached_workspace_id.clone())
-                    .or_else(|| {
-                        let resolved = resolve_discord_channel_guild(transport, channel_id, token);
-                        if let Some(ref g) = resolved {
-                            *cached_workspace_id = Some(g.clone());
+                {
+                    Some(g.to_string())
+                } else {
+                    match cached_workspace_id {
+                        CachedWorkspaceLookup::Resolved(ref g) => Some(g.clone()),
+                        CachedWorkspaceLookup::DefiniteNone => None,
+                        CachedWorkspaceLookup::Unknown => {
+                            match resolve_discord_channel_guild(transport, channel_id, token) {
+                                WorkspaceLookupResult::Resolved(g) => {
+                                    *cached_workspace_id =
+                                        CachedWorkspaceLookup::Resolved(g.clone());
+                                    Some(g)
+                                }
+                                WorkspaceLookupResult::DefiniteNone => {
+                                    *cached_workspace_id = CachedWorkspaceLookup::DefiniteNone;
+                                    None
+                                }
+                                WorkspaceLookupResult::TransientError(err) => {
+                                    return Err(BotsError::Channel(err));
+                                }
+                            }
                         }
-                        resolved
-                    });
+                    }
+                };
                 let allowed = match self.enforce_who_can_ask(
                     &cfg.bot_slug,
                     jeo_bot_types::ConnectorKind::Discord,
@@ -1514,7 +1584,7 @@ impl BotOrchestrator {
         channel_id: &str,
         token: &str,
         cursor: &mut Option<String>,
-        cached_workspace_id: &mut Option<String>,
+        cached_workspace_id: &mut CachedWorkspaceLookup,
         dry_run_seen: &mut BTreeSet<String>,
         opts: &ChannelListenOptions,
         transport: &ChannelTransport,
@@ -1652,22 +1722,38 @@ impl BotOrchestrator {
                 .map(|b| !b.is_empty())
                 .unwrap_or(false);
             if has_sl_binding {
-                // M-P3: Slack `conversations.history` may omit `team`; resolve once via `auth.test`
-                // and cache it (still strictly fail-closed if unresolved).
-                let team_id = msg
+                // M-P3 + L-Q3: Slack `conversations.history` may omit `team`; resolve once via `auth.test`
+                // and cache both `Resolved` and definite `DefiniteNone` results.
+                // On transient lookup failure, abort this poll pass without advancing the cursor.
+                let team_id = if let Some(t) = msg
                     .get("team")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| cached_workspace_id.clone())
-                    .or_else(|| {
-                        let resolved = resolve_slack_auth_team(transport, token);
-                        if let Some(ref t) = resolved {
-                            *cached_workspace_id = Some(t.clone());
+                {
+                    Some(t.to_string())
+                } else {
+                    match cached_workspace_id {
+                        CachedWorkspaceLookup::Resolved(ref t) => Some(t.clone()),
+                        CachedWorkspaceLookup::DefiniteNone => None,
+                        CachedWorkspaceLookup::Unknown => {
+                            match resolve_slack_auth_team(transport, token) {
+                                WorkspaceLookupResult::Resolved(t) => {
+                                    *cached_workspace_id =
+                                        CachedWorkspaceLookup::Resolved(t.clone());
+                                    Some(t)
+                                }
+                                WorkspaceLookupResult::DefiniteNone => {
+                                    *cached_workspace_id = CachedWorkspaceLookup::DefiniteNone;
+                                    None
+                                }
+                                WorkspaceLookupResult::TransientError(err) => {
+                                    return Err(BotsError::Channel(err));
+                                }
+                            }
                         }
-                        resolved
-                    });
+                    }
+                };
                 let allowed = match self.enforce_who_can_ask(
                     &cfg.bot_slug,
                     jeo_bot_types::ConnectorKind::Slack,
@@ -2970,6 +3056,175 @@ mod tests {
         assert_eq!(sl_no.messages_skipped, 2);
 
         let _ = Arc::<Mutex<()>>::default();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lq3_workspace_lookup_transient_error_preserves_cursor_and_caches_definite_none() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let spawn_custom = |mode: Arc<AtomicUsize>, hits: Arc<AtomicUsize>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = Arc::clone(&stop);
+            let h = std::thread::spawn(move || {
+                while !stop_c.load(Ordering::Relaxed) {
+                    let Ok((mut s, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let line = req.lines().next().unwrap_or("");
+                    let cur_mode = mode.load(Ordering::Relaxed);
+                    let (status, body) = if line.contains("/messages") {
+                        (
+                            "200 OK",
+                            serde_json::json!([
+                                {"id":"101","author":{"id":"alice","bot":false},"content":"@pbot hi 1","mentions":[{"id":"bot"}]},
+                                {"id":"102","author":{"id":"alice","bot":false},"content":"@pbot hi 2","mentions":[{"id":"bot"}]}
+                            ])
+                            .to_string(),
+                        )
+                    } else if line.contains("/channels/") {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        match cur_mode {
+                            0 => ("500 Internal Server Error", "{\"error\":\"boom\"}".into()),
+                            1 => ("200 OK", "{\"id\":\"123456789012345678\"}".into()),
+                            _ => (
+                                "200 OK",
+                                "{\"id\":\"123456789012345678\",\"guild_id\":\"G_OK\"}".into(),
+                            ),
+                        }
+                    } else {
+                        ("404 Not Found", "{}".into())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            (format!("http://127.0.0.1:{port}"), stop, h)
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-w45-lq3-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let orch = BotOrchestrator::new(jeo_bot_store::BotHome::new(base.join("home")));
+        orch.create_bot(CreateBotParams {
+            name: "pbot".into(),
+            slug: Some("pbot".into()),
+            description: None,
+            access_mode: jeo_bot_types::AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+            template_id: None,
+            soul: None,
+        })
+        .unwrap();
+        orch.connector_add(&crate::ConnectorAddRequest {
+            bot_slug: "pbot".into(),
+            kind: jeo_bot_types::ConnectorKind::Discord,
+            workspace_id: "G_OK".into(),
+            display_name: None,
+            token_env: None,
+            auth_mode: None,
+            members: vec!["alice".into()],
+            allowed_role_ids: vec![],
+            google_enabled: false,
+            mentions_known: true,
+            config_json: None,
+        })
+        .unwrap();
+        std::env::set_var("JEO_LQ3_TOK", "tok_lq3");
+        orch.channel_add(AddChannelParams {
+            name: "dc-lq3".into(),
+            kind: ChannelKind::Discord,
+            bot_slug: "pbot".into(),
+            room_id: None,
+            webhook_env: None,
+            token_env: Some("JEO_LQ3_TOK".into()),
+            signing_secret_env: None,
+            public_key_env: None,
+            channel_id: Some("123456789012345678".into()),
+            allowed_channels: vec![],
+            allowed_users: vec![],
+            require_mention: true,
+        })
+        .unwrap();
+        let db = orch.home.open_db().unwrap();
+        db.set_channel_cursor("dc-lq3", "100").unwrap();
+        drop(db);
+
+        let mode = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (url, stop, h) = spawn_custom(Arc::clone(&mode), Arc::clone(&hits));
+        let t = ChannelTransport::for_test(url.clone(), url);
+        let opts = ChannelListenOptions {
+            once: true,
+            dry_run: true,
+            interval_secs: CHANNEL_POLL_MIN_INTERVAL_SECS,
+            max_polls: Some(1),
+            ask_opts: AskOptions {
+                dry_run: true,
+                ..AskOptions::default()
+            },
+        };
+
+        // 1. Transient 500 error aborts poll and keeps cursor at "100"
+        assert!(orch
+            .channel_listen_with_transport("dc-lq3", &opts, &t)
+            .is_err());
+        assert_eq!(
+            orch.home
+                .open_db()
+                .unwrap()
+                .get_channel_cursor("dc-lq3")
+                .unwrap()
+                .as_deref(),
+            Some("100")
+        );
+
+        // 2. Definite no-guild response caches DefiniteNone (1 lookup across 2 messages) & fails closed
+        mode.store(1, Ordering::Relaxed);
+        hits.store(0, Ordering::Relaxed);
+        let rep_none = orch
+            .channel_listen_with_transport("dc-lq3", &opts, &t)
+            .unwrap();
+        assert_eq!(rep_none.messages_processed, 0);
+        assert_eq!(rep_none.messages_skipped, 2);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // 3. Recovery resolves guild and processes both messages cleanly
+        mode.store(2, Ordering::Relaxed);
+        let rep_ok = orch
+            .channel_listen_with_transport("dc-lq3", &opts, &t)
+            .unwrap();
+        assert_eq!(rep_ok.messages_processed, 2);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = h.join();
         let _ = std::fs::remove_dir_all(&base);
     }
 }

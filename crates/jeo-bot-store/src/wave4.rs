@@ -2084,7 +2084,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 8);
+        assert_eq!(ver, SCHEMA_VERSION);
         let integrity: String = reopened
             .conn
             .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
@@ -2111,7 +2111,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver2, 8);
+        assert_eq!(ver2, SCHEMA_VERSION);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2152,7 +2152,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 8);
+        assert_eq!(ver, SCHEMA_VERSION);
         let item_cnt: i64 = reopened
             .conn
             .query_row(
@@ -2176,7 +2176,6 @@ mod tests {
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 8);
 
         // Simulate v7 DB missing v8 tables
         db.conn
@@ -2205,7 +2204,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver2, 8);
+        assert_eq!(ver2, SCHEMA_VERSION);
         let sess_cnt: i64 = reopened
             .conn
             .query_row(

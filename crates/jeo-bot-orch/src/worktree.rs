@@ -208,9 +208,74 @@ fn parse_worktree_porcelain(text: &str) -> Vec<PorcelainWorktree> {
 
 fn run_repo_hook_command(cwd: &Path, command: &str, timeout_secs: u64) -> WorktreeHookExecResult {
     let env = scrubbed_git_env();
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", command])
-        .current_dir(cwd)
+    let sandbox_mode = jeo_bot_bots::read_env_sandbox_mode();
+    let mut sb_profile_guard: Option<PathBuf> = None;
+    let mut cmd = if sandbox_mode != jeo_bot_types::SandboxMode::Off {
+        let jeo_home = std::env::var_os("JEO_BOT_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cwd.join(".jeo-bot-sandbox-home"));
+        let tmp_dir = std::env::temp_dir().join("jeo-bot-hook-sandbox");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let spec = jeo_bot_policy::SandboxSpec {
+            mode: sandbox_mode,
+            egress: jeo_bot_bots::read_env_sandbox_egress(),
+            workspace: cwd.to_path_buf(),
+            temp_dir: tmp_dir.clone(),
+            jeo_bot_home: jeo_home,
+            user_home: std::env::var_os("HOME").map(PathBuf::from),
+            extra_write_allow: Vec::new(),
+        };
+        match jeo_bot_policy::plan_sandbox_execution(&spec, None) {
+            Ok(plan) if plan.enforced => match (plan.driver, plan.binary) {
+                (jeo_bot_types::SandboxDriverKind::Seatbelt, Some(bin)) => {
+                    let pf = tmp_dir.join(format!(
+                        "hook-{}.sb",
+                        jeo_bot_store::random_hex(4).unwrap_or_else(|_| "0".into())
+                    ));
+                    let _ = jeo_bot_store::write_private_file(
+                        &pf,
+                        plan.profile_content.unwrap_or_default().as_bytes(),
+                    );
+                    let mut c = Command::new(bin);
+                    c.arg("-f").arg(&pf).args(["/bin/sh", "-c", command]);
+                    sb_profile_guard = Some(pf);
+                    c
+                }
+                (jeo_bot_types::SandboxDriverKind::Bubblewrap, Some(bin)) => {
+                    let mut c = Command::new(bin);
+                    c.args(&plan.args_prefix).args(["/bin/sh", "-c", command]);
+                    c
+                }
+                _ => {
+                    let mut c = Command::new("/bin/sh");
+                    c.args(["-c", command]);
+                    c
+                }
+            },
+            Ok(_) => {
+                let mut c = Command::new("/bin/sh");
+                c.args(["-c", command]);
+                c
+            }
+            Err(e) => {
+                return WorktreeHookExecResult {
+                    executed: false,
+                    skipped_reason: Some(format!("sandbox_error:{e}")),
+                    command: Some(command.to_string()),
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: e.to_string(),
+                    timed_out: false,
+                };
+            }
+        }
+    } else {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", command]);
+        c
+    };
+    let _ = sb_profile_guard;
+    cmd.current_dir(cwd)
         .env_clear()
         .envs(&env)
         .stdin(Stdio::null())

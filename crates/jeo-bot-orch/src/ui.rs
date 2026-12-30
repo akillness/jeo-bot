@@ -282,6 +282,7 @@ pub fn is_ui_route(path: &str) -> bool {
         || crate::wave1_api::is_wave1_v1_route(path)
         || crate::wave3_api::is_wave3_route(path)
         || crate::wave4_api::is_wave4_route(path)
+        || crate::wave45_api::is_wave45_route(path)
 }
 
 fn parse_bind_ip(host: &str) -> Result<IpAddr, OrchError> {
@@ -1859,6 +1860,7 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
             && (path.ends_with("/config") || path.ends_with("/reset-chat")))
         || crate::wave3_api::is_wave3_post_route(path)
         || crate::wave4_api::is_wave4_post_route(path)
+        || crate::wave45_api::is_wave45_post_route(path)
 }
 
 fn is_post_only_route(path: &str) -> bool {
@@ -2024,8 +2026,13 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
     let is_wave1_v1 = crate::wave1_api::is_wave1_v1_route(path);
     let is_wave3 = crate::wave3_api::is_wave3_route(path);
     let is_wave4 = crate::wave4_api::is_wave4_route(path);
-    let is_api =
-        path == "/api/ui" || path.starts_with("/api/ui/") || is_wave1_v1 || is_wave3 || is_wave4;
+    let is_wave45 = crate::wave45_api::is_wave45_route(path);
+    let is_api = path == "/api/ui"
+        || path.starts_with("/api/ui/")
+        || is_wave1_v1
+        || is_wave3
+        || is_wave4
+        || is_wave45;
 
     // 1. Host header DNS-rebinding guard (required on all UI/API/SSE routes)
     let Some(host) = headers.get("host") else {
@@ -2344,6 +2351,21 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
                 reason,
                 &payload,
                 &[("Cache-Control", "no-store")],
+            );
+        }
+        return write_ui_json_scrub(stream, status, reason, &payload, &[], Some(server_token));
+    }
+    if crate::wave45_api::is_wave45_route(path) {
+        let (status, reason, payload) =
+            crate::wave45_api::handle_wave45_request(home, method, path, &query_params, &body);
+        if crate::wave45_api::is_wave45_no_store_route(path) {
+            return write_ui_json_scrub(
+                stream,
+                status,
+                reason,
+                &payload,
+                &[("Cache-Control", "no-store")],
+                Some(server_token),
             );
         }
         return write_ui_json_scrub(stream, status, reason, &payload, &[], Some(server_token));

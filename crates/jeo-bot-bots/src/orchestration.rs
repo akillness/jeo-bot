@@ -1339,9 +1339,58 @@ impl BotOrchestrator {
         let spawn_result: Result<std::process::Child, String> = if req.force_spawn_fail_for_test {
             Err("forced_spawn_failure_for_test".to_string())
         } else if capture_pipes {
-            let mut cmd = Command::new("/bin/sh");
-            cmd.args(["-c", &req.command])
-                .current_dir(&canon_wt_path)
+            let sandbox_mode = crate::sandbox::read_env_sandbox_mode();
+            let mut sb_profile_path: Option<PathBuf> = None;
+            let mut cmd = if sandbox_mode != jeo_bot_types::SandboxMode::Off {
+                let tmp_dir = self.home.root.join("tmp-sandbox");
+                let _ = jeo_bot_store::ensure_private_dir(&tmp_dir);
+                let spec = jeo_bot_policy::SandboxSpec {
+                    mode: sandbox_mode,
+                    egress: crate::sandbox::read_env_sandbox_egress(),
+                    workspace: PathBuf::from(&canon_wt_path),
+                    temp_dir: tmp_dir.clone(),
+                    jeo_bot_home: self.home.root.clone(),
+                    user_home: std::env::var_os("HOME").map(PathBuf::from),
+                    extra_write_allow: Vec::new(),
+                };
+                match jeo_bot_policy::plan_sandbox_execution(&spec, None) {
+                    Ok(plan) if plan.enforced => match (plan.driver, plan.binary) {
+                        (jeo_bot_types::SandboxDriverKind::Seatbelt, Some(bin)) => {
+                            let pf = tmp_dir.join(format!("worker-{dispatch_id}.sb"));
+                            let _ = jeo_bot_store::write_private_file(
+                                &pf,
+                                plan.profile_content.unwrap_or_default().as_bytes(),
+                            );
+                            let mut c = Command::new(bin);
+                            c.arg("-f").arg(&pf).args(["/bin/sh", "-c", &req.command]);
+                            sb_profile_path = Some(pf);
+                            c
+                        }
+                        (jeo_bot_types::SandboxDriverKind::Bubblewrap, Some(bin)) => {
+                            let mut c = Command::new(bin);
+                            c.args(&plan.args_prefix)
+                                .args(["/bin/sh", "-c", &req.command]);
+                            c
+                        }
+                        _ => {
+                            let mut c = Command::new("/bin/sh");
+                            c.args(["-c", &req.command]);
+                            c
+                        }
+                    },
+                    Ok(_) => {
+                        let mut c = Command::new("/bin/sh");
+                        c.args(["-c", &req.command]);
+                        c
+                    }
+                    Err(e) => return Err(BotsError::InvalidArg(e.to_string())),
+                }
+            } else {
+                let mut c = Command::new("/bin/sh");
+                c.args(["-c", &req.command]);
+                c
+            };
+            cmd.current_dir(&canon_wt_path)
                 .env_clear()
                 .envs(&child_env)
                 .stdin(Stdio::null())
@@ -1356,6 +1405,7 @@ impl BotOrchestrator {
             let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
+            let _ = sb_profile_path;
             cmd.spawn().map_err(|e| format!("spawn failed: {e}"))
         } else {
             // H3 + L5 + N1 + N7: wrapper preserves caller umask for the inner command,

@@ -6,6 +6,8 @@ mod wave3;
 pub use wave3::SessionCompactionWatermark;
 mod wave4;
 pub use wave4::AtomicWebhookAdmitOutcome;
+mod wave45;
+pub use wave45::{compute_activity_hash, NewActivityEvent, ACTIVITY_GENESIS_HASH};
 
 use chrono::Utc;
 use jeo_bot_policy::{
@@ -40,7 +42,7 @@ use thiserror::Error;
 
 pub const BOT_MEMORY_LINE_CAP: usize = 200;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 pub const CHANNEL_EVENTS_MAX_PER_CHANNEL: usize = 5000;
 pub const ROUTER_AUDIT_MAX_ROWS: usize = 2000;
 pub const MAX_SKILL_FILE_BYTES: u64 = 64 * 1024;
@@ -3005,6 +3007,17 @@ impl StateDb {
         }
         self.ensure_v8_enhancements()?;
         self.ensure_v8_enhancements_v2()?;
+        if version < 9 {
+            self.with_savepoint("sp_migrate_v9", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 9 {
+                    return Ok(());
+                }
+                conn.execute_batch(wave45::SCHEMA_V9_SQL)?;
+                conn.execute_batch("PRAGMA user_version = 9;")?;
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 

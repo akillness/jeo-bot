@@ -7,6 +7,7 @@ mod tui;
 mod wave1;
 mod wave3;
 mod wave4;
+mod wave45;
 
 use jeo_bot_bots::{
     estimate_tokens, probe_claude_cli, AddChannelParams, AddRouteParams, AskOptions,
@@ -468,6 +469,14 @@ fn run(args: &[String]) -> Result<(), String> {
         "linear" => wave4::handle_linear(&orch, rest),
         "google" => wave4::handle_google(&orch, rest),
         "telegram" => wave4::handle_telegram(&orch, rest),
+        "safety" => wave45::handle_safety(&orch, rest),
+        "approvals" | "approval" => wave45::handle_approvals(&orch, rest),
+        "security" => wave45::handle_security(&orch, rest),
+        "vault" => wave45::handle_vault(&orch, rest),
+        "activity" => wave45::handle_activity(&orch, rest),
+        "space" | "spaces" => wave45::handle_space(&orch, rest),
+        "goal" | "goals" => wave45::handle_goal(&orch, rest),
+        "browser" => wave45::handle_browser(&orch, rest),
         "evolve" => evolve::handle_evolve(&orch, rest),
         "orch" => handle_orch(&home, rest),
         "ui" => {
@@ -4375,6 +4384,29 @@ fn is_value_flag(arg: &str) -> bool {
             | "--token"
             | "--rate-limit"
             | "--mock-reply"
+            | "--scope"
+            | "--note"
+            | "--kg-namespace"
+            | "--sandbox"
+            | "--space"
+            | "--objective"
+            | "--criterion"
+            | "--pct"
+            | "--session"
+            | "--canary"
+            | "--egress"
+            | "--mode"
+            | "--label"
+            | "--origin"
+            | "--category"
+            | "--url"
+            | "--engine"
+            | "--selector"
+            | "--field-type"
+            | "--op"
+            | "--resource"
+            | "--text"
+            | "--status"
     )
 }
 

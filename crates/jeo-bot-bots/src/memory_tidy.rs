@@ -244,6 +244,24 @@ impl BotOrchestrator {
                 }
                 self.home
                     .write_memory_md_lines(bot_slug, &outcome.kept_lines)?;
+                let _ = db.append_activity_log(&jeo_bot_store::NewActivityEvent {
+                    space_slug: None,
+                    bot_slug: Some(bot_slug.to_string()),
+                    actor: "tidy_up".to_string(),
+                    category: "memory".to_string(),
+                    action: "tidy_up".to_string(),
+                    provenance_tier: "local_workspace".to_string(),
+                    safety_verdict: "allow".to_string(),
+                    summary: format!(
+                        "tidy-up {} -> {} lines (retired={}, archived={}, merged={})",
+                        lines.len(),
+                        outcome.kept_lines.len(),
+                        outcome.retired_lines.len(),
+                        outcome.archived_lines.len(),
+                        merged_originals_logged
+                    ),
+                    receipt_hash: None,
+                });
             }
 
             Ok(TidyUpRunReport {

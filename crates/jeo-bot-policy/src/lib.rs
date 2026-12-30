@@ -2,6 +2,7 @@
 
 pub mod agent_login;
 pub mod automation;
+pub mod browser;
 pub mod channels;
 pub mod connectors;
 pub mod cua_risk;
@@ -18,11 +19,14 @@ pub mod plugin_lifecycle_fsm;
 pub mod policy_gate;
 pub mod room_fsm;
 pub mod router;
+pub mod safety;
+pub mod sandbox;
 pub mod scheduler_fsm;
 pub mod sha256;
 pub mod skill_lifecycle_fsm;
 pub mod slack_cards;
 pub mod task_fsm;
+pub mod vault_crypto;
 pub mod verify;
 pub mod webhook_ledger_fsm;
 pub mod webhooks;
@@ -30,6 +34,7 @@ pub mod worktree;
 
 pub use agent_login::*;
 pub use automation::*;
+pub use browser::*;
 pub use channels::*;
 pub use connectors::*;
 pub use cua_risk::*;
@@ -59,11 +64,14 @@ pub use plugin_lifecycle_fsm::{
 pub use policy_gate::*;
 pub use room_fsm::*;
 pub use router::*;
+pub use safety::*;
+pub use sandbox::*;
 pub use scheduler_fsm::*;
 pub use sha256::*;
 pub use skill_lifecycle_fsm::*;
 pub use slack_cards::*;
 pub use task_fsm::*;
+pub use vault_crypto::*;
 pub use verify::*;
 pub use webhook_ledger_fsm::{
     can_grant_start, can_transition as can_transition_webhook_call, check_webhook_transition,

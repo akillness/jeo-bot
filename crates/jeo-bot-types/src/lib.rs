@@ -23,6 +23,8 @@ pub mod sessions;
 pub use sessions::*;
 pub mod wave4;
 pub use wave4::*;
+pub mod wave45;
+pub use wave45::*;
 pub mod worktree;
 pub use worktree::*;
 

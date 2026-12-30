@@ -35,16 +35,20 @@ pub struct LookAroundRunReport {
 fn read_bounded_bytes_chan<R: Read + Send + 'static>(
     mut r: R,
     cap: usize,
-) -> std::sync::mpsc::Receiver<Vec<u8>> {
+) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
         let mut buf = Vec::with_capacity(cap.min(4096));
         let mut chunk = [0u8; 2048];
+        let mut hit_cap = false;
         loop {
             match r.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let rem = cap.saturating_sub(buf.len());
+                    if n > rem {
+                        hit_cap = true;
+                    }
                     if rem > 0 {
                         buf.extend_from_slice(&chunk[..n.min(rem)]);
                     }
@@ -52,7 +56,7 @@ fn read_bounded_bytes_chan<R: Read + Send + 'static>(
                 }
             }
         }
-        let _ = tx.send(buf);
+        let _ = tx.send((buf, hit_cap));
     });
     rx
 }
@@ -64,7 +68,7 @@ fn read_bounded_chan<R: Read + Send + 'static>(
     let raw_rx = read_bounded_bytes_chan(r, cap);
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
-        let bytes = raw_rx.recv().unwrap_or_default();
+        let (bytes, _hit_cap) = raw_rx.recv().unwrap_or_default();
         let _ = tx.send(String::from_utf8_lossy(&bytes).to_string());
     });
     rx
@@ -81,6 +85,7 @@ const STATIC_GIT_HARDENING_KV: &[(&str, &str)] = &[
     ("credential.helper", ""),
     ("gpg.program", ""),
     ("gpg.ssh.program", ""),
+    ("gpg.x509.program", ""),
     ("core.editor", ""),
     ("sequence.editor", ""),
 ];
@@ -97,21 +102,42 @@ fn should_blank_git_config_key(key: &str) -> bool {
         ("filter", "clean" | "smudge" | "process")
             | ("diff", "textconv" | "command" | "external")
             | ("credential", "helper")
+            | ("remote", "uploadpack")
     )
 }
 
-/// M-P2: Discovers all effective repo/worktree/include/subdir git config keys by asking
+fn filter_required_override_key(key: &str) -> Option<String> {
+    let trimmed = key.trim();
+    let (first_dot, rest) = trimmed.split_once('.')?;
+    if !first_dot.eq_ignore_ascii_case("filter") {
+        return None;
+    }
+    let (prefix, leaf) = trimmed.rsplit_once('.')?;
+    if matches!(
+        leaf.to_ascii_lowercase().as_str(),
+        "clean" | "smudge" | "process"
+    ) && !rest.is_empty()
+    {
+        Some(format!("{prefix}.required"))
+    } else {
+        None
+    }
+}
+
+/// M-P2 + L-Q1: Discovers effective repo/worktree/include/subdir git config keys by asking
 /// git itself safely (`git config --list --name-only -z`) under isolated env + timeout + PGID kill.
-/// Fails closed if discovery errors or times out so target git commands never run unprotected.
+/// Fails closed if discovery errors, times out, hits the 256 KiB output cap, or yields a non-UTF-8 key.
 fn discover_repo_git_keys_to_neutralize(
     child_env: &BTreeMap<String, String>,
     cwd: Option<&std::path::Path>,
     timeout: Duration,
 ) -> Result<Vec<String>, String> {
+    const DISCOVERY_CAP_BYTES: usize = 256 * 1024;
     let mut env_for_cmd = child_env.clone();
     env_for_cmd.insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
     env_for_cmd.insert("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string());
     env_for_cmd.insert("GIT_ATTR_NOSYSTEM".to_string(), "1".to_string());
+    env_for_cmd.insert("GIT_NO_LAZY_FETCH".to_string(), "1".to_string());
     let mut c = Command::new("git");
     c.args([
         "-c",
@@ -144,7 +170,7 @@ fn discover_repo_git_keys_to_neutralize(
     let out_rx = child
         .stdout
         .take()
-        .map(|s| read_bounded_bytes_chan(s, 256 * 1024));
+        .map(|s| read_bounded_bytes_chan(s, DISCOVERY_CAP_BYTES));
     let err_rx = child.stderr.take().map(|s| read_bounded_chan(s, 4 * 1024));
     let start = Instant::now();
     let status = loop {
@@ -164,9 +190,12 @@ fn discover_repo_git_keys_to_neutralize(
         }
     };
     kill_child_process_group(&mut child);
-    let raw_out = out_rx
-        .and_then(|rx| rx.recv_timeout(Duration::from_millis(250)).ok())
-        .unwrap_or_default();
+    let (raw_out, hit_cap) = match out_rx {
+        Some(rx) => rx
+            .recv_timeout(Duration::from_millis(250))
+            .map_err(|_| "git config discovery stdout drain timed out".to_string())?,
+        None => return Err("git config discovery stdout unavailable".to_string()),
+    };
     let err_txt = err_rx
         .and_then(|rx| rx.recv_timeout(Duration::from_millis(250)).ok())
         .unwrap_or_default();
@@ -186,16 +215,19 @@ fn discover_repo_git_keys_to_neutralize(
             }
         }
         Some(_) => {
+            if hit_cap || raw_out.len() >= DISCOVERY_CAP_BYTES {
+                return Err("git config discovery output exceeded 256 KiB cap".to_string());
+            }
             let mut seen = std::collections::BTreeSet::new();
             let mut keys = Vec::new();
             for part in raw_out.split(|b| *b == 0) {
                 if part.is_empty() {
                     continue;
                 }
-                if let Ok(k) = std::str::from_utf8(part) {
-                    if should_blank_git_config_key(k) && seen.insert(k.to_string()) {
-                        keys.push(k.to_string());
-                    }
+                let k = std::str::from_utf8(part)
+                    .map_err(|_| "git config discovery encountered non-UTF-8 key".to_string())?;
+                if should_blank_git_config_key(k) && seen.insert(k.to_string()) {
+                    keys.push(k.to_string());
                 }
             }
             Ok(keys)
@@ -207,7 +239,9 @@ fn apply_git_config_count_env(env: &mut BTreeMap<String, String>, discovered_key
     env.insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
     env.insert("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string());
     env.insert("GIT_ATTR_NOSYSTEM".to_string(), "1".to_string());
+    env.insert("GIT_NO_LAZY_FETCH".to_string(), "1".to_string());
     let mut seen = std::collections::BTreeSet::new();
+    let mut seen_required = std::collections::BTreeSet::new();
     let mut pairs: Vec<(String, String)> = Vec::new();
     for &(k, v) in STATIC_GIT_HARDENING_KV {
         if seen.insert(k.to_ascii_lowercase()) {
@@ -218,6 +252,13 @@ fn apply_git_config_count_env(env: &mut BTreeMap<String, String>, discovered_key
         // Keys from `git config --list --name-only -z` preserve exact subsection casing
         // (and may contain `=`), which `GIT_CONFIG_KEY_<i>` / `GIT_CONFIG_VALUE_<i>` handle natively.
         pairs.push((k.clone(), String::new()));
+        // L-Q2: Clear `filter.<name>.required` so blanked filters marked `required = true`
+        // (e.g., `git lfs`) do not break `git diff`.
+        if let Some(req_key) = filter_required_override_key(k) {
+            if seen_required.insert(req_key.to_ascii_lowercase()) {
+                pairs.push((req_key, "false".to_string()));
+            }
+        }
     }
     env.insert("GIT_CONFIG_COUNT".to_string(), pairs.len().to_string());
     for (i, (k, v)) in pairs.into_iter().enumerate() {
@@ -904,6 +945,169 @@ mod tests {
                 "case '{case}' executed evil filter program!"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lq1_lq2_look_around_fails_closed_and_clears_required_filters() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("jeo-bot-w45-lq12-{}", random_hex(6).unwrap()));
+        let orch = BotOrchestrator::new(BotHome::new(dir.join("home")));
+
+        let make_bot = |slug: &str, ws: &std::path::Path| {
+            orch.create_bot(CreateBotParams {
+                name: slug.into(),
+                slug: Some(slug.into()),
+                description: Some("lq12".into()),
+                access_mode: AccessMode::Readonly,
+                workspace: ws.to_path_buf(),
+                model: None,
+                provider: Some("mock".into()),
+                agent: None,
+                role: None,
+                orca_account: None,
+                managed_account: None,
+                coding_workspace: None,
+                thinking: None,
+                tools_allow: None,
+                skills_allow: None,
+                skills_dirs: None,
+                allow_mcp_in_readonly: false,
+                template_id: None,
+                soul: None,
+            })
+            .unwrap();
+        };
+
+        // (a) L-Q2: required=true filter succeeds on git diff without executing marker
+        let lq2_repo = dir.join("lq2-repo");
+        std::fs::create_dir_all(&lq2_repo).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&lq2_repo)
+            .status()
+            .unwrap()
+            .success());
+        let lq2_marker = dir.join("lq2-marker");
+        let lq2_script = dir.join("lq2-clean.sh");
+        std::fs::write(
+            &lq2_script,
+            format!("#!/bin/sh\ntouch {}\ncat\n", lq2_marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&lq2_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(lq2_repo.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        std::fs::write(lq2_repo.join("data.bin"), "alpha\n").unwrap();
+        assert!(Command::new("git")
+            .args(["add", "."])
+            .current_dir(&lq2_repo)
+            .status()
+            .unwrap()
+            .success());
+        let mut cfg = std::fs::read_to_string(lq2_repo.join(".git/config")).unwrap();
+        cfg.push_str(&format!(
+            "\n[filter \"lfs\"]\n\tclean = {}\n\trequired = true\n",
+            lq2_script.display()
+        ));
+        std::fs::write(lq2_repo.join(".git/config"), cfg).unwrap();
+        std::fs::write(lq2_repo.join("data.bin"), "beta\n").unwrap();
+        let _ = std::fs::remove_file(&lq2_marker);
+        make_bot("lq2", &lq2_repo);
+        let rep = orch
+            .look_around_run("lq2", &["git status".into(), "git diff".into()], false)
+            .unwrap();
+        assert!(
+            rep.commands_failed.is_empty(),
+            "L-Q2: required=true filter broke git diff: {:?}",
+            rep.commands_failed
+        );
+        assert!(!lq2_marker.exists(), "L-Q2: marker must not execute");
+
+        // (b) L-Q1: non-UTF-8 filter key fails closed
+        let nonutf_repo = dir.join("nonutf-repo");
+        std::fs::create_dir_all(&nonutf_repo).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&nonutf_repo)
+            .status()
+            .unwrap()
+            .success());
+        let mut raw_cfg = std::fs::read(nonutf_repo.join(".git/config")).unwrap();
+        raw_cfg.extend_from_slice(b"\n[filter \"bad\xffname\"]\n\tclean = /usr/bin/true\n");
+        std::fs::write(nonutf_repo.join(".git/config"), raw_cfg).unwrap();
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let err =
+            discover_repo_git_keys_to_neutralize(&env, Some(&nonutf_repo), Duration::from_secs(5))
+                .unwrap_err();
+        assert!(
+            err.contains("non-UTF-8"),
+            "expected non-UTF-8 fail-closed error, got: {err}"
+        );
+
+        // (c) L-Q1: >256 KiB config key discovery output fails closed
+        let big_repo = dir.join("big-repo");
+        std::fs::create_dir_all(&big_repo).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&big_repo)
+            .status()
+            .unwrap()
+            .success());
+        let mut big_cfg = std::fs::read_to_string(big_repo.join(".git/config")).unwrap();
+        big_cfg.push_str("\n[big]\n");
+        for i in 0..9000 {
+            big_cfg.push_str(&format!("\tkey{i}padding0123456789abcdef = v\n"));
+        }
+        std::fs::write(big_repo.join(".git/config"), big_cfg).unwrap();
+        let big_err =
+            discover_repo_git_keys_to_neutralize(&env, Some(&big_repo), Duration::from_secs(5))
+                .unwrap_err();
+        assert!(
+            big_err.contains("256 KiB"),
+            "expected 256 KiB cap error, got: {big_err}"
+        );
+
+        // (d) L-Q1: gpg.x509.program blanked and GIT_NO_LAZY_FETCH=1 + remote.origin.uploadpack blanked
+        let mut applied = BTreeMap::new();
+        apply_git_config_count_env(
+            &mut applied,
+            &[
+                "filter.my=filter.clean".into(),
+                "remote.origin.uploadpack".into(),
+            ],
+        );
+        assert_eq!(
+            applied.get("GIT_NO_LAZY_FETCH").map(String::as_str),
+            Some("1")
+        );
+        assert!(should_blank_git_config_key("remote.origin.uploadpack"));
+        let count: usize = applied["GIT_CONFIG_COUNT"].parse().unwrap();
+        let kv: BTreeMap<String, String> = (0..count)
+            .map(|i| {
+                (
+                    applied[&format!("GIT_CONFIG_KEY_{i}")].clone(),
+                    applied[&format!("GIT_CONFIG_VALUE_{i}")].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(kv.get("gpg.x509.program").map(String::as_str), Some(""));
+        assert_eq!(
+            kv.get("filter.my=filter.clean").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            kv.get("filter.my=filter.required").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            kv.get("remote.origin.uploadpack").map(String::as_str),
+            Some("")
+        );
+
+        let _ = std::ffi::OsStr::from_bytes(b"");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

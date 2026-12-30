@@ -393,6 +393,8 @@ pub struct InboundConnectorEvent {
     #[serde(default)]
     pub is_direct_telegram_reply: bool,
     #[serde(default)]
+    pub is_from_bot: bool,
+    #[serde(default)]
     pub payload: Value,
 }
 
@@ -908,6 +910,12 @@ impl BotOrchestrator {
         }
 
         // L-N9: Persist thread's workspace on `external_conversation_links.account` so `bot_reply` inherits it.
+        // L-Q5: An accepted human inbound message resets `consecutive_bot_turns` to 0.
+        let next_consecutive_bot_turns = if req.is_from_bot {
+            link.as_ref().map_or(0, |l| l.consecutive_bot_turns)
+        } else {
+            0
+        };
         let ws_opt =
             (!req.workspace_id.trim().is_empty()).then(|| req.workspace_id.trim().to_string());
         let ts = now_iso();
@@ -921,7 +929,7 @@ impl BotOrchestrator {
             leave_line: link.as_ref().and_then(|l| l.leave_line.clone()),
             mirror: link.as_ref().is_some_and(|l| l.mirror),
             mentions_known: link.as_ref().is_none_or(|l| l.mentions_known),
-            consecutive_bot_turns: link.as_ref().map_or(0, |l| l.consecutive_bot_turns),
+            consecutive_bot_turns: next_consecutive_bot_turns,
             seen_at: ts.clone(),
             updated_at: ts,
         })?;
@@ -940,6 +948,24 @@ impl BotOrchestrator {
             }],
         };
         db.upsert_active_turn_journal(&req.bot_slug, &rec)?;
+        let screen =
+            jeo_bot_policy::screen_layer1(&req.text, jeo_bot_types::SafetySource::Connector, None);
+        let _ = db.append_activity_log(&jeo_bot_store::NewActivityEvent {
+            space_slug: None,
+            bot_slug: Some(req.bot_slug.clone()),
+            actor: format!("{}:{}", req.kind, req.requester_id),
+            category: "connector".to_string(),
+            action: "inbound_accepted".to_string(),
+            provenance_tier: "channel_verified".to_string(),
+            safety_verdict: screen.verdict.as_str().to_string(),
+            summary: format!(
+                "accepted {} inbound ws={} rules={}",
+                req.kind,
+                req.workspace_id,
+                screen.matched_rules.len()
+            ),
+            receipt_hash: Some(screen.receipt_sha256),
+        });
         Ok(InboundConnectorOutcome {
             allowed: true,
             auth_decision: auth,
@@ -1885,8 +1911,21 @@ impl BotOrchestrator {
         let api_base = active_binding
             .as_ref()
             .and_then(|b| extract_binding_api_base(&b.config_json));
+        let env_name = token_env
+            .or_else(|| active_binding.as_ref().and_then(|b| b.token_env.as_deref()))
+            .unwrap_or("TELEGRAM_BOT_TOKEN");
+        validate_env_var_name("token_env", env_name)?;
+        let tok_opt = std::env::var(env_name)
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        // L-Q4: Fingerprint the bot token so token rotation gets a fresh offset key
+        // without dropping lower update IDs from the new bot.
+        let token_sha12 = tok_opt
+            .as_deref()
+            .map(|t| jeo_bot_policy::sha256_hex(t.as_bytes())[..12].to_string())
+            .unwrap_or_else(|| "unset".to_string());
         let offset_key = format!(
-            "telegram_updates_offset:{}",
+            "telegram_updates_offset:{}:{token_sha12}",
             resolved_bot.as_deref().unwrap_or("default")
         );
         let saved_offset: Option<i64> = db
@@ -1911,13 +1950,7 @@ impl BotOrchestrator {
             }));
         }
 
-        let env_name = token_env
-            .or_else(|| active_binding.as_ref().and_then(|b| b.token_env.as_deref()))
-            .unwrap_or("TELEGRAM_BOT_TOKEN");
-        validate_env_var_name("token_env", env_name)?;
-        let tok = std::env::var(env_name)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
+        let tok = tok_opt
             .ok_or_else(|| BotsError::InvalidArg(format!("env var '{env_name}' not set")))?;
         let mut url = match api_base {
             Some(b) => format!("{b}/getUpdates"),
@@ -2004,6 +2037,11 @@ impl BotOrchestrator {
                         });
                         clean == bot_tag
                     });
+                    let from_is_bot = msg
+                        .get("from")
+                        .and_then(|f| f.get("is_bot"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let outcome = match self.connector_handle_inbound(&InboundConnectorEvent {
                         bot_slug: target_bot.clone(),
                         kind: ConnectorKind::Telegram,
@@ -2016,6 +2054,7 @@ impl BotOrchestrator {
                         text: txt.to_string(),
                         is_mention,
                         is_direct_telegram_reply: is_reply_to_bot,
+                        is_from_bot: from_is_bot,
                         payload: upd.clone(),
                     }) {
                         Ok(o) => o,
@@ -3551,6 +3590,185 @@ mod tests {
         let _ = h1.join();
         let _ = h2.join();
         let _ = h3.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lq4_lq5_telegram_token_fingerprint_offset_and_human_turn_reset() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let phase = Arc::new(AtomicUsize::new(0));
+        let phase_c = Arc::clone(&phase);
+        let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let paths_c = Arc::clone(&paths);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let p = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                paths_c.lock().unwrap().push(p);
+                let cur = phase_c.load(Ordering::Relaxed);
+                let body = if cur == 0 {
+                    json!({
+                        "ok": true,
+                        "result": [
+                            {"update_id": 106, "message": {"chat": {"id": 777}, "from": {"id": "alice", "is_bot": false}, "text": "@rotbot hello"}}
+                        ]
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "ok": true,
+                        "result": [
+                            {"update_id": 12, "message": {"chat": {"id": 777}, "from": {"id": "alice", "is_bot": false}, "text": "@rotbot after rotation"}}
+                        ]
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "jeo-bot-w45-lq45-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let orch = BotOrchestrator::new(BotHome::new(dir.join("home")));
+        orch.create_bot(CreateBotParams {
+            name: "RotBot".into(),
+            slug: Some("rotbot".into()),
+            description: None,
+            access_mode: jeo_bot_types::AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+            template_id: None,
+            soul: None,
+        })
+        .unwrap();
+        orch.connector_add(&ConnectorAddRequest {
+            bot_slug: "rotbot".into(),
+            kind: ConnectorKind::Telegram,
+            workspace_id: "777".into(),
+            display_name: None,
+            token_env: Some("JEO_LQ45_TG_TOK".into()),
+            auth_mode: None,
+            members: vec!["alice".into()],
+            allowed_role_ids: vec![],
+            google_enabled: false,
+            mentions_known: true,
+            config_json: Some(
+                json!({"api_base_url": format!("http://127.0.0.1:{port}")}).to_string(),
+            ),
+        })
+        .unwrap();
+
+        // Seed consecutive_bot_turns = 6 (at cap)
+        let ts = now_iso();
+        orch.home
+            .open_db()
+            .unwrap()
+            .upsert_external_conversation_link(&ExternalConversationLink {
+                source: "telegram".into(),
+                external_id: "777".into(),
+                session_id: None,
+                bot_slug: "rotbot".into(),
+                account: Some("777".into()),
+                muted: false,
+                leave_line: None,
+                mirror: false,
+                mentions_known: true,
+                consecutive_bot_turns: 6,
+                seen_at: ts.clone(),
+                updated_at: ts,
+            })
+            .unwrap();
+
+        // Poll with token A -> accepts update_id=106, offset=107, AND resets consecutive_bot_turns=0 (L-Q5)
+        std::env::set_var("JEO_LQ45_TG_TOK", "tok_alpha_111");
+        let r1 = orch
+            .telegram_process_updates_for_bot(Some("rotbot"), Some("JEO_LQ45_TG_TOK"), false)
+            .unwrap();
+        assert_eq!(r1["accepted"], 1);
+        assert_eq!(r1["next_offset"], 107);
+        let link = orch
+            .home
+            .open_db()
+            .unwrap()
+            .get_external_conversation_link("telegram", "777")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            link.consecutive_bot_turns, 0,
+            "L-Q5: human update must reset bot turn counter"
+        );
+
+        // Rotate to token B -> sends NO offset and accepts lower update_id=12 (L-Q4)
+        phase.store(1, Ordering::Relaxed);
+        std::env::set_var("JEO_LQ45_TG_TOK", "tok_beta_222");
+        let r2 = orch
+            .telegram_process_updates_for_bot(Some("rotbot"), Some("JEO_LQ45_TG_TOK"), false)
+            .unwrap();
+        assert_eq!(r2["accepted"], 1);
+        assert_eq!(r2["next_offset"], 13);
+        {
+            let p = paths.lock().unwrap();
+            assert_eq!(p[0], "/getUpdates");
+            assert_eq!(
+                p[1], "/getUpdates",
+                "L-Q4: rotated token must start with clean offset"
+            );
+        }
+
+        // Next --from-bot send succeeds (dry_run check passes since count was reset to 0)
+        let bot_send = orch
+            .telegram_send_message(
+                "rotbot",
+                "777",
+                "bot reply",
+                true,
+                Some("JEO_LQ45_TG_TOK"),
+                true,
+            )
+            .unwrap();
+        assert_eq!(bot_send["ok"], true);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = h.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
