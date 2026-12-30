@@ -5472,9 +5472,15 @@ fn read_ui_state_payload(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    // The bot a new page starts with: the one asked for, else the one that leads the team.
+    let team_host = || {
+        let host = orch.team_config().ok()?.host_slug?;
+        bots_by_slug.contains_key(host.as_str()).then_some(host)
+    };
     let active_bot = ui_state
         .active_bot
         .clone()
+        .or_else(team_host)
         .or_else(|| bots.first().map(|b| b.slug.clone()));
 
     let tmux_available = probe_tmux();

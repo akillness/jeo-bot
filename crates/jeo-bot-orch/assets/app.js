@@ -308,6 +308,7 @@
       waitingRunning: "Working…",
       waitingStagePrefix: "Stage: ",
       composerPlaceholder: "Send a prompt to the active bot…",
+      composerPlaceholderHost: "Ask {bot} for anything. Bigger jobs are shared with the team…",
       dryRunLabel: "Dry-run",
       dryRunForced: "Dry-run (server locked)",
       requireConfirmLabel: "Require confirm",
@@ -822,6 +823,7 @@
       waitingRunning: "처리 중…",
       waitingStagePrefix: "단계: ",
       composerPlaceholder: "활성 봇에게 프롬프트를 입력하세요…",
+      composerPlaceholderHost: "{bot}에게 무엇이든 부탁하세요. 큰일은 팀에 나눠 맡겨요…",
       dryRunLabel: "드라이런",
       dryRunForced: "드라이런 (서버 고정)",
       requireConfirmLabel: "승인 요청 포함",
@@ -2015,7 +2017,8 @@
 
   function initLang() {
     const saved = safeStorageGet(STORAGE_LANG_KEY);
-    if (saved === "ko" || saved === "en") state.lang = saved;
+    const own = String(window.navigator.language || "").toLowerCase().indexOf("ko") === 0 ? "ko" : "en";
+    state.lang = saved === "ko" || saved === "en" ? saved : own;
     applyStaticI18n();
   }
 
@@ -3750,8 +3753,12 @@
       set.add(ch.kind);
     }
 
-    for (let i = 0; i < state.bots.length; i += 1) {
-      const bot = state.bots[i];
+    // The bot that leads the team comes first.
+    const host = teamHostSlug();
+    const bots = state.bots.filter(function (b) { return b.slug === host; })
+      .concat(state.bots.filter(function (b) { return b.slug !== host; }));
+    for (let i = 0; i < bots.length; i += 1) {
+      const bot = bots[i];
       const selected = bot.slug === state.selectedBot;
       const btn = el("button", "bot-card" + (selected ? " is-selected" : ""));
       btn.type = "button";
@@ -3764,6 +3771,7 @@
       const body = el("div", "bot-card-body");
       const top = el("div", "bot-card-top");
       top.appendChild(el("span", "bot-card-name", bot.name || bot.slug));
+      if (bot.slug === host) top.appendChild(el("span", "meta-pill", t("teamHost")));
       if (bot.paused) top.appendChild(el("span", "meta-pill is-paused", t("botPaused")));
       body.appendChild(top);
       body.appendChild(el("span", "bot-card-slug", "@" + bot.slug));
@@ -6080,7 +6088,10 @@
       dom.sendBtn.textContent = state.composerBusy ? t("codingRunning") : t("codingSend");
       syncCodingWorkspaceDefault();
     } else {
-      dom.promptInput.setAttribute("placeholder", t("composerPlaceholder"));
+      const leads = state.selectedBot && state.selectedBot === teamHostSlug() && teamUi.live.auto_delegate;
+      dom.promptInput.setAttribute("placeholder", leads
+        ? tf("composerPlaceholderHost", { bot: botName(state.selectedBot) })
+        : t("composerPlaceholder"));
       dom.sendBtn.textContent = state.composerBusy ? t("sending") : t("send");
     }
     const readOnly = Boolean(sess && sess.status === "archived");
@@ -8584,6 +8595,12 @@
   }
 
   /* The live payload brings the newest runs. Members, their status and the report need a reload. */
+  /* The bot that leads the team while the team is on. */
+  function teamHostSlug() {
+    const live = teamUi.live;
+    return live && live.enabled && findBot(live.host_slug) ? live.host_slug : "";
+  }
+
   function applyTeamLive(live) {
     if (!live || typeof live !== "object") return;
     teamUi.live = live;

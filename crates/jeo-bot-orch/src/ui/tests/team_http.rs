@@ -3,6 +3,7 @@
 use super::team_demo::{seed, Demo};
 use super::*;
 use jeo_bot_store::NewDelegationInput;
+use jeo_bot_types::TeamConfigFile;
 
 /// As many newer runs as the page lists.
 const TEAM_PAGE_RUNS_IN_TEST: usize = 20;
@@ -158,6 +159,40 @@ fn a_new_home_shows_a_switched_off_team_and_the_starter_bots() {
         .map(|b| &b["name"])
         .collect();
     assert!(names.contains(&&json!("메모")) && names.contains(&&json!("Tok")));
+}
+
+#[test]
+fn a_new_page_opens_with_the_bot_that_leads_the_team() {
+    let (server, _) = Server::with_demo("team-first-bot");
+    let opens_with = |asked: Option<&str>| {
+        let state = UiServerState::with_token_scrub(
+            server.addr,
+            asked.map(str::to_string),
+            true,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
+        read_ui_state_payload(&server.home, &state, false, None).unwrap()["active_bot"].clone()
+    };
+    let lead_by = |slug: Option<&str>| {
+        let host = slug.map(str::to_string);
+        let change = |cfg: &mut TeamConfigFile| {
+            cfg.workers.retain(|w| Some(&w.slug) != host.as_ref());
+            cfg.rules.clear();
+            cfg.enabled = host.is_some();
+            cfg.host_slug = host.clone();
+            Ok(true)
+        };
+        server.home.update_team_config(change).unwrap();
+    };
+    let first = server.home.list_bots().unwrap()[0].slug.clone();
+    assert_ne!(first, "tok");
+    lead_by(Some("tok"));
+    assert_eq!(opens_with(None), "tok");
+    assert_eq!(opens_with(Some("nubi")), "nubi", "`--bot` wins");
+    lead_by(None);
+    assert_eq!(opens_with(None), first.as_str());
 }
 
 #[test]
