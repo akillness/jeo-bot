@@ -9369,8 +9369,8 @@
     card.appendChild(makeBotAvatar(byHost ? cfg.host_slug : pick, "is-lg"));
     const text = el("div", "team-pick-text");
     text.appendChild(el("strong", "", byHost ? t("teamShape_" + gate.shape) : botName(pick)));
-    // The reason of the pick names the rule, so "one of your rules fits" adds nothing.
-    const why = [gate.source === "rule" && !byHost ? "" : gateText(gate)];
+    // The reason of the pick names the rule or the mention, so the gate's sentence adds nothing.
+    const why = [(gate.source === "rule" || gate.source === "mention") && !byHost ? "" : gateText(gate)];
     if (!byHost) why.push(teamWhy(route, pick, cfg.host_slug));
     text.appendChild(el("p", "team-why", why.filter(Boolean).join(" ")));
     card.appendChild(text);
