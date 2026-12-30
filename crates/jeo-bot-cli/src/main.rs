@@ -30,6 +30,7 @@ use jeo_bot_types::{
     ScheduleKind, TaskActivityEvent, TaskState, ThinkingLevel,
 };
 use serde_json::json;
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -77,10 +78,28 @@ const TUI_VALUE_FLAGS: &[&str] = &[
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(err) = run(&args) {
-        eprintln!("error: {err}");
-        std::process::exit(1);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !reader_is_gone(info.payload()) {
+            hook(info);
+        }
+    }));
+    match std::panic::catch_unwind(|| run(&args)) {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+        Err(panic) if reader_is_gone(&*panic) => {}
+        Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+/// `jbs tasks list | head` closes the pipe before everything is printed, and `println!` then
+/// panics. The reader has got what it wanted, so this is no error.
+fn reader_is_gone(panic: &(dyn Any + Send)) -> bool {
+    let text = panic.downcast_ref::<String>().map_or("", String::as_str);
+    text.starts_with("failed printing to std") && text.contains("Broken pipe")
 }
 
 fn run(args: &[String]) -> Result<(), String> {
