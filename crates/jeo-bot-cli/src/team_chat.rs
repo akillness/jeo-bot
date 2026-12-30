@@ -1,6 +1,9 @@
 //! Team work that a chat message has started, in the TUI and in plain chat.
 
+mod card;
+
 use crate::tui::render::sanitize_tui_text;
+use crate::tui::state::TuiLang;
 use crate::tui::TuiApp;
 use crate::ReplHistory;
 use jeo_bot_bots::{
@@ -50,27 +53,82 @@ fn troubles(run: &DelegationRun) -> Vec<String> {
 
 /// What only the owner can decide about a run, besides the confirmation cards of its tasks,
 /// each with how to answer. `approve` and `resolve` start the commands to show.
-fn questions(run: &DelegationRun, approve: &str, resolve: &str) -> Vec<String> {
+fn questions(run: &DelegationRun, ko: bool, approve: &str, resolve: &str) -> Vec<String> {
     if run.state == DelegationState::AwaitingApproval {
-        return vec![format!("The plan is ready. To start it: {approve}")];
+        return vec![match ko {
+            true => format!("계획이 준비되었습니다. 시작하려면: {approve}"),
+            false => format!("The plan is ready. To start it: {approve}"),
+        }];
     }
     let ask = |item: &DelegationItem| {
-        let (what, answers) = match item.ask_owner? {
+        let (what, kor, answers) = match item.ask_owner? {
             OwnerQuestion::OutcomeUnknown => (
                 "may have changed files, and it is unclear whether it worked. Check the workspace",
+                "파일을 바꿨을 수 있지만 잘 되었는지 알 수 없습니다. 작업 폴더를 확인하세요",
                 "done|retry|stop",
             ),
             OwnerQuestion::NoWorker => (
                 "changes files, and no bot may do that right now",
+                "파일을 바꾸는 일인데 지금 맡을 수 있는 봇이 없습니다",
                 "retry|stop",
             ),
         };
         let (ordinal, title) = (item.ordinal, short(&item.title));
-        Some(format!(
-            "Part {ordinal} \"{title}\" {what}. Answer with: {resolve} {ordinal} {answers}"
-        ))
+        Some(match ko {
+            true => {
+                format!("{ordinal}번 \"{title}\": {kor}. 답하려면: {resolve} {ordinal} {answers}")
+            }
+            false => format!(
+                "Part {ordinal} \"{title}\" {what}. Answer with: {resolve} {ordinal} {answers}"
+            ),
+        })
     };
     run.items.iter().filter_map(ask).collect()
+}
+
+const TEAM_USAGE: &str = "usage /team [<run>] [approve | cancel | <part> done|retry|stop]";
+
+/// What the owner can say behind `/team`.
+#[derive(Clone, Copy)]
+enum Answer {
+    Approve,
+    Cancel,
+    Part(u32, ItemAction),
+}
+
+impl Answer {
+    fn parse(words: &[&str]) -> Option<Self> {
+        match words {
+            ["approve"] => Some(Self::Approve),
+            ["cancel"] => Some(Self::Cancel),
+            [part, action] => {
+                let part = part.trim_start_matches('#').parse().ok()?;
+                Some(Self::Part(part, ItemAction::parse(action).ok()?))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the run waits for this answer.
+    fn fits(self, run: &DelegationRun) -> bool {
+        match self {
+            Self::Approve => run.state == DelegationState::AwaitingApproval,
+            Self::Cancel => true,
+            Self::Part(part, _) => {
+                let asks = |i: &DelegationItem| i.ordinal == part && i.ask_owner.is_some();
+                run.items.iter().any(asks)
+            }
+        }
+    }
+
+    fn give(self, orch: &BotOrchestrator, id: &str) -> Result<(), String> {
+        let done = match self {
+            Self::Approve => orch.approve_team_run(id),
+            Self::Cancel => orch.cancel_team_run(id, Some("cancelled by the owner")),
+            Self::Part(part, action) => orch.resolve_team_item(id, part, action),
+        };
+        done.map(drop).map_err(|e| e.to_string())
+    }
 }
 
 /// The conversation of a TUI session. It has no chat session, so every message says itself
@@ -136,12 +194,14 @@ impl TuiChat {
     }
 }
 
-/// Runs that this TUI session has started.
+/// Runs that this TUI session has started or shown.
 #[derive(Default)]
 pub(crate) struct TuiRuns {
     open: Vec<String>,
     /// What was said last about each run, so that a notice appears once.
     said: BTreeMap<String, String>,
+    /// The task that shows the open runs in the main pane, and the text there.
+    card: Option<(u64, String)>,
 }
 
 impl TuiRuns {
@@ -164,18 +224,27 @@ impl TuiRuns {
                 app.notice = Some(finished(&run, app));
                 return false;
             }
-            let approve = format!("jbs team approve {id}");
-            let resolve = format!("jbs team resolve {id}");
-            let mut ask = questions(&run, &approve, &resolve);
+            let ko = app.lang == TuiLang::Ko;
+            let mut ask = questions(&run, ko, "/team approve", "/team");
+            let must_answer = !ask.is_empty();
             ask.extend(troubles(&run));
             let ask = ask.join(" ");
             if !ask.is_empty() && self.said.get(id) != Some(&ask) {
-                app.notice = Some(ask.clone());
+                // The line is short; a whole question is on the card.
+                let is_short = !must_answer || run.state == DelegationState::AwaitingApproval;
+                app.notice = Some(match (is_short, ko) {
+                    (true, _) => ask.clone(),
+                    (_, true) => {
+                        "팀이 답을 기다립니다. /team을 입력하면 볼 수 있습니다.".to_string()
+                    }
+                    (_, false) => "The team needs your answer. Type /team to see it.".to_string(),
+                });
                 self.said.insert(id.clone(), ask);
             }
             true
         });
         self.open = open;
+        self.refresh_card(orch, app);
     }
 }
 
@@ -230,8 +299,6 @@ pub(crate) struct PlainTeam {
     /// Runs this chat has started. From the second one on, a command names its run.
     started: usize,
 }
-
-const TEAM_USAGE: &str = "usage /team [<run>] [approve | <part> done|retry|stop]";
 
 impl PlainTeam {
     /// Give a message to the team if it is one for it, and print what comes of it. Returns
@@ -329,7 +396,7 @@ impl PlainTeam {
                 return;
             };
             for item in &run.items {
-                let line = item_line(item);
+                let line = item_line(item, false);
                 if shown.get(&item.ordinal) != Some(&line) {
                     let _ = writeln!(out, "  {line}");
                     shown.insert(item.ordinal, line);
@@ -372,6 +439,7 @@ impl PlainTeam {
             let error = sanitize_tui_text(error);
             let _ = match run.state {
                 DelegationState::Done => writeln!(out, "  note: {error}"),
+                DelegationState::Cancelled => writeln!(out, "  The team run is over: {error}"),
                 state => writeln!(out, "error: the team run is {state}: {error}"),
             };
         }
@@ -417,7 +485,7 @@ impl PlainTeam {
         }
     }
 
-    /// `/team`, `/team <run>`, `/team [<run>] approve` and
+    /// `/team`, `/team <run>`, `/team [<run>] approve|cancel` and
     /// `/team [<run>] <part> done|retry|stop`. `<run>` is its number or its id; it can be left
     /// out while only one run is open.
     pub(crate) fn command(
@@ -433,7 +501,9 @@ impl PlainTeam {
         }
         let words: Vec<&str> = arg.split_whitespace().collect();
         let (name, answer) = match words.as_slice() {
-            [] | ["approve"] | [_, "done" | "retry" | "stop"] => (None, words.as_slice()),
+            [] | ["approve" | "cancel"] | [_, "done" | "retry" | "stop"] => {
+                (None, words.as_slice())
+            }
             [name, answer @ ..] => (Some(*name), answer),
         };
         let is_named = |r: &&OpenRun| match name {
@@ -451,18 +521,10 @@ impl PlainTeam {
         };
         let answered = match answer {
             [] => Ok(()),
-            ["approve"] => orch
-                .approve_team_run(&id)
-                .map(drop)
-                .map_err(|e| e.to_string()),
-            [part, action] => match (part.parse::<u32>(), ItemAction::parse(action)) {
-                (Ok(part), Ok(action)) => orch
-                    .resolve_team_item(&id, part, action)
-                    .map(drop)
-                    .map_err(|e| e.to_string()),
-                _ => Err(TEAM_USAGE.to_string()),
+            words => match Answer::parse(words) {
+                Some(answer) => answer.give(orch, &id),
+                None => Err(TEAM_USAGE.to_string()),
             },
-            _ => Err(TEAM_USAGE.to_string()),
         };
         match answered {
             Ok(()) => self.follow(orch, history, &id, out),
@@ -501,13 +563,22 @@ impl PlainTeam {
     }
 }
 
-fn item_line(item: &DelegationItem) -> String {
+fn item_line(item: &DelegationItem, ko: bool) -> String {
     let title = short(&item.title);
     let who = item.worker_slug.as_deref().unwrap_or("-");
-    let state = match item.state.as_str() {
-        "needs_confirm" => "needs your OK",
-        "needs_owner" => "needs your answer",
-        other => other,
+    let state = match (item.state.as_str(), ko) {
+        ("needs_confirm", false) => "needs your OK",
+        ("needs_owner", false) => "needs your answer",
+        ("waiting", true) => "대기",
+        ("queued", true) => "순서 대기",
+        ("running", true) => "진행 중",
+        ("needs_confirm", true) => "승인 필요",
+        ("needs_owner", true) => "답변 필요",
+        ("done", true) => "완료",
+        ("failed", true) => "끝내지 못함",
+        ("cancelled", true) => "취소됨",
+        ("skipped", true) => "건너뜀",
+        (other, _) => other,
     };
     format!("{}. {title} (@{who}): {state}", item.ordinal)
 }
@@ -525,7 +596,7 @@ fn parked_tasks(orch: &BotOrchestrator, run: &DelegationRun) -> Vec<jeo_bot_type
 fn needs_owner(orch: &BotOrchestrator, run: &DelegationRun) -> bool {
     let at_work = |i: &DelegationItem| i.state == "queued" || i.state == "running";
     !run.items.iter().any(at_work)
-        && (!questions(run, "", "").is_empty() || !parked_tasks(orch, run).is_empty())
+        && (!questions(run, false, "", "").is_empty() || !parked_tasks(orch, run).is_empty())
 }
 
 /// Everything about an open run that the owner should see, a line each. `no`: the number of
@@ -540,19 +611,19 @@ fn open_points(orch: &BotOrchestrator, run: &DelegationRun, no: Option<usize>) -
             .extend(options.map(|(i, option)| format!("/confirm {} {}  {option}", task.id, i + 1)));
     }
     let team = no.map_or("/team".to_string(), |no| format!("/team {no}"));
-    points.extend(questions(run, &format!("{team} approve"), &team));
+    points.extend(questions(run, false, &format!("{team} approve"), &team));
     points.extend(troubles(run));
     points
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use jeo_bot_store::{random_hex, BotHome};
     use jeo_bot_types::{ExecutionMode, TeamApproval, ThinkingLevel};
     use std::path::PathBuf;
 
-    struct Home(PathBuf, BotOrchestrator);
+    pub(super) struct Home(PathBuf, pub(super) BotOrchestrator);
 
     impl Drop for Home {
         fn drop(&mut self) {
@@ -561,7 +632,7 @@ mod tests {
     }
 
     /// `jeo` leads `nubi`, who looks things up. The owner confirms every item.
-    fn home() -> Home {
+    pub(super) fn home() -> Home {
         let dir = std::env::temp_dir().join(format!("jeo-bot-chat-{}", random_hex(6).unwrap()));
         let orch = BotOrchestrator::new(BotHome::new(dir.join("home")));
         orch.init().unwrap();
@@ -766,6 +837,22 @@ mod tests {
     }
 
     #[test]
+    fn plain_chat_can_cancel_the_run() {
+        let home = home();
+        let out = chat(
+            &home,
+            "research the tides\n/team cancle\n/team 1 cancle\n/team cancel\n/quit\n",
+            dry(&[]),
+        );
+        assert!(out.contains("no open team run 'cancle'"), "{out}");
+        assert!(out.contains("usage /team [<run>] [approve | cancel"));
+        assert!(out.contains("The team run is over: cancelled by the owner"));
+        assert!(!out.contains("still open"), "{out}");
+        let run = home.1.list_team_runs(5).unwrap().remove(0);
+        assert_eq!(run.state, DelegationState::Cancelled);
+    }
+
+    #[test]
     fn plain_chat_says_why_the_host_answers_itself() {
         let home = home();
         let pause = jeo_bot_bots::EditBotParams {
@@ -800,15 +887,18 @@ mod tests {
             "created_at": "", "updated_at": "",
         }))
         .unwrap()];
-        let ask = questions(&run, "", "/team");
+        let ask = questions(&run, false, "", "/team");
         assert!(ask[0].starts_with("Part 2 \"Fix the bug\" may have changed files"));
         assert!(ask[0].ends_with("Answer with: /team 2 done|retry|stop"));
         run.items[0].ask_owner = Some(OwnerQuestion::NoWorker);
-        let ask = questions(&run, "", "jbs team resolve run-1");
-        assert!(ask[0].ends_with("jbs team resolve run-1 2 retry|stop"));
+        let ask = questions(&run, false, "", "/team run-1");
+        assert!(ask[0].ends_with("/team run-1 2 retry|stop"));
+        let ask = questions(&run, true, "", "/team");
+        assert!(ask[0].starts_with("2번 \"Fix the bug\":"), "{ask:?}");
+        assert!(ask[0].ends_with("답하려면: /team 2 retry|stop"));
         run.state = DelegationState::AwaitingApproval;
         assert_eq!(
-            questions(&run, "/team approve", ""),
+            questions(&run, false, "/team approve", ""),
             ["The plan is ready. To start it: /team approve"]
         );
     }
@@ -843,6 +933,17 @@ mod tests {
         };
         runs.add(&run);
         let end = Instant::now() + Duration::from_secs(20);
+        let parked = || !parked_tasks(orch, &orch.show_team_run(&run.id).unwrap()).is_empty();
+        while !parked() {
+            assert!(Instant::now() < end, "a task asks the owner");
+            thread::sleep(POLL);
+        }
+        runs.command(orch, &mut app, "");
+        let card = app.team_answers.values().next().unwrap();
+        for part in [run.id.as_str(), "/confirm "] {
+            assert!(card.contains(part), "{part}: {card}");
+        }
+        // The final answer takes the place of the card.
         let until = |ready: &dyn Fn(&TuiApp) -> bool, runs: &mut TuiRuns, app: &mut TuiApp| {
             while !ready(app) {
                 assert!(Instant::now() < end, "{:?}", app.notice);
@@ -855,13 +956,17 @@ mod tests {
                 thread::sleep(POLL);
             }
         };
-        until(&|app| !app.team_answers.is_empty(), &mut runs, &mut app);
+        until(
+            &|app| app.team_answers.values().any(|t| t.starts_with("Tides")),
+            &mut runs,
+            &mut app,
+        );
         let item = &orch.show_team_run(&run.id).unwrap().items[0];
         let task = item.task_id.unwrap();
         assert_eq!(app.team_answers[&task], "Tides follow the moon.");
         let notice = app.notice.unwrap();
         assert_eq!(notice, format!("The team is done: #{task} has the answer"));
-        assert!(runs.open.is_empty());
+        assert!(runs.open.is_empty() && runs.card.is_none());
         exec.shutdown_and_join();
     }
 

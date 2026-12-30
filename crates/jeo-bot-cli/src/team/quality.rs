@@ -52,8 +52,8 @@ pub(super) fn report(orch: &BotOrchestrator, args: &[String]) -> CliResult {
     ]);
     print_table(&["HOW WELL THE PICKS WORK", ""], &rows);
     println!(
-        "\nAgreeing is not being right. Only your corrections (\"Should have been\" on the\n\
-         Team page) show who was right."
+        "\nAgreeing is not being right. Only your corrections show who was right: `jbs team\n\
+         correct <run> <item> <bot>`, or \"Should have been\" on the Team page."
     );
     if r.suggest_strict {
         println!("JEV was right often enough. You can switch it on fully: jbs team jev strict");

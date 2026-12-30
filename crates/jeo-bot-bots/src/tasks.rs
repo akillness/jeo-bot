@@ -1,4 +1,4 @@
-//! Bounded multi-task executor and `NeedsConfirm` inbox backed by SQLite v5
+//! Bounded multi-task executor and `NeedsConfirm` inbox backed by SQLite
 //! (`tasks` / `task_events`) and the `task_fsm` Rattle mirror.
 
 use crate::chat_history::load_chat_history;

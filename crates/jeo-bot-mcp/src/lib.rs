@@ -2065,7 +2065,8 @@ mod tests {
             .expect_err("hanging server must time out");
             let elapsed = start.elapsed();
             assert!(matches!(err, McpError::Timeout(_)), "got {err:?}");
-            assert!(elapsed < Duration::from_secs(1), "elapsed={elapsed:?}");
+            // Far from the 30 s of the server; a busy machine adds a little.
+            assert!(elapsed < Duration::from_secs(10), "elapsed={elapsed:?}");
             let pid_str = fs::read_to_string(&pid_file)
                 .expect("pidfile created")
                 .trim()

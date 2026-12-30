@@ -540,6 +540,7 @@ mod tests {
     #[test]
     fn the_overview_tells_ready_busy_and_blocked_apart() {
         let t = TempOrch::with_team("health");
+        t.signed_in();
         let db = t.db();
         let mut live = params("look things up");
         live.dry_run = false;

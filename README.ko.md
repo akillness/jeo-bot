@@ -190,8 +190,8 @@ jbs auth login claude
 
 # 대화형 마법사입니다. 로그인된 CLI 에이전트, Orca 계정, 환경 변수의 API 키를 찾습니다.
 # 로그인된 CLI 에이전트가 있으면 API 키가 필요 없습니다. 비밀 값은 출력하지 않습니다.
-# 프로젝트 디렉터리에서 실행하고, 봇 이름을 물으면 `secretary`를 입력합니다.
-# 아래 예시에서 이 봇을 사용합니다.
+# Enter를 누르면 추천 값을 그대로 씁니다. 추천하는 봇 `secretary`는 아래 예시에서 사용합니다.
+# 봇에는 프로젝트 폴더가 필요합니다. 그 폴더에서 실행하거나, 물어볼 때 경로를 입력합니다.
 jbs setup
 
 # 질문 없이 같은 설정을 진행합니다. 라우터를 사용하는 `secretary` 봇을 만듭니다.
@@ -206,9 +206,9 @@ jbs doctor
 jbs doctor --json
 ```
 
-> `--yes`, `--non-interactive`, `--dry-run` 중 하나를 붙이지 않으면 `jbs setup`에는 대화형 터미널이 필요합니다. 기존 `router.json`을 덮어쓰려면 `--force`가 필요합니다. **`$HOME`이 아닌 프로젝트 디렉터리에서 `setup --default-bot ...`을 실행해야 합니다**: `$HOME`에는 `~/.jeo-bot`이 있어서 `router.json`을 쓴 다음 봇을 만드는 단계가 `overlaps protected config root` 오류로 실패합니다. 다시 시도할 때는 `--force`가 필요합니다.
+> `--yes`, `--non-interactive`, `--dry-run` 중 하나를 붙이지 않으면 `jbs setup`에는 대화형 터미널이 필요합니다. 기존 `router.json`을 덮어쓰려면 `--force`가 필요합니다. **새 봇에는 프로젝트 폴더가 필요하며 `$HOME`은 쓸 수 없습니다.** `$HOME`에는 `~/.jeo-bot`이 있기 때문입니다. 프로젝트 디렉터리에서 실행하거나 `--workspace <dir>`을 붙입니다. 쓸 수 없는 폴더라면 이유를 알려 주고 아무것도 저장하지 않습니다.
 
-> 연결된 모델이 없으면 봇이 터미널에서 `[dry-run:`으로 시작하는 예시 문구로 답합니다. 이 문구가 보이면 `jbs setup`을 다시 실행하세요.
+> 연결된 AI가 없으면 봇은 답하지 않고 "no AI is connected" 오류가 나옵니다. `jbs login`으로 로그인하거나 API 키를 넣거나 로컬 모델을 연결하세요. `jbs provider list`를 실행하면 준비된 것을 볼 수 있습니다. `[dry-run:`으로 시작하는 예시 문구는 `--dry-run`을 붙였을 때와 프로바이더를 `mock`으로 정한 봇에서만 나옵니다.
 
 ![JeoBts CLI 녹화 화면: version, doctor, ask, tasks, evolve status, policy verify](./docs/assets/cli-workflow.gif)
 
@@ -238,7 +238,7 @@ jbs ask secretary "안녕하세요" --provider gemini --model gemini-2.5-flash
 OLLAMA_HOST=http://127.0.0.1:11434 jbs ask secretary "안녕하세요" --provider ollama
 
 # 전체 터미널 UI (TTY가 없거나 --plain을 붙이면 텍스트 대화로 전환됩니다)
-# `jbs`만 실행하면 `secretary`라는 봇이 열립니다. --bot을 사용하면 팀의 대표 봇 같은 다른 봇을 열 수 있습니다.
+# `jbs`만 실행하면 팀의 대표 봇이 열립니다. 대표 봇이 없으면 `secretary` 봇, 그것도 없으면 첫 번째 봇이 열립니다. 다른 봇은 --bot으로 엽니다.
 # 단축키: Ctrl+M (모드/모델), Ctrl+T (사고 수준), Tab (포커스/자동 완성), x (취소)
 # 슬래시 명령에는 /login, /api, /logout, /provider config|set|unset|test 등이 있습니다.
 jbs
@@ -542,16 +542,16 @@ jbs evolve jev shadow-report
 
 ## 명령어 요약
 
-모든 명령어는 `jbs`, `jeobts`, 또는 짧은 별칭 `jb`로 동일하게 실행할 수 있습니다.
+모든 명령어는 `jbs`, `jeobts`, 또는 짧은 별칭 `jb`로 동일하게 실행할 수 있습니다. `jbs <command> --help`를 실행하면 그 명령의 옵션이 나옵니다. 붙여 넣은 목록처럼 `-`로 시작하는 요청도 그대로 쓸 수 있습니다. `--` 뒤에 오는 내용은 옵션으로 보지 않습니다.
 
 | 명령어 | 역할 |
 |---|---|
 | `jbs setup` | 라우터, 사고 수준, 첫 봇을 설정하는 안내 마법사(또는 `--non-interactive --yes`) |
 | `jbs doctor [--json]` | 홈 폴더, 데이터베이스, 라우터, 로그인 상태, 오케스트레이션 백엔드, 정책 미러 점검 |
-| `jbs [--plain\|--no-tui]` / `jbs tui` | 전체 터미널 UI(TTY가 없으면 텍스트 대화로 전환): `Ctrl+M`/`/mode`, `/agents`, `/role`, `/code`, `Ctrl+T` 사고 수준, `NeedsConfirm` 확인함 |
+| `jbs [--plain\|--no-tui]` / `jbs tui` | 전체 터미널 UI(TTY가 없으면 텍스트 대화로 전환): `Ctrl+M`/`/mode`, `/agents`, `/role`, `/code`, `Ctrl+T` 사고 수준, `/team`, `NeedsConfirm` 확인함 |
 | `jbs ui [--bot <slug>] [--port 4789] [--token-file <path>] [--public-origin https://<host>]` | 세션, 대화, 작업, 팀, 채널, 설정을 제공하는 웹 대시보드 |
 | `jbs team [status]` / `jbs team enable\|disable\|host\|add\|remove\|templates\|jev` | 봇 팀 확인 및 설정 |
-| `jbs team route\|run\|runs\|show\|why\|approve\|resolve\|cancel\|report\|eval` | 팀 작업 미리 보기, 시작, 진행 확인, 평가 |
+| `jbs team route\|run\|runs\|show\|why\|approve\|resolve\|cancel\|correct\|report\|eval` | 팀 작업 미리 보기, 시작, 진행 확인, 평가 |
 | `jbs service install\|uninstall\|start\|stop\|status\|logs [--dry-run] [--port 4789]` | 대시보드를 백그라운드에서 실행하고 로그인할 때마다 시작 |
 | `jbs proxy-key [show\|rotate]` | `jbs serve` 프록시를 사용하는 다른 프로그램용 키 |
 | `jbs login [provider]` / `jbs logout <agent\|provider>` | CLI 에이전트 로그인·로그아웃 또는 API·로컬 프로바이더 설정 |
@@ -561,7 +561,7 @@ jbs evolve jev shadow-report
 | `jbs code "<prompt>" [--agent <id>] [--model <id>] [--workspace <dir>] [--dry-run] [--confirm-owner]` | 보호 경로 검사, `ToolGate`, `Receipt v2` 적용 워크스페이스 코딩 에이전트 실행 |
 | `jbs tasks list\|show\|submit\|cancel\|confirm` | 작업 대기열 및 `NeedsConfirm` 확인함(한 번에 최대 4개 작업) |
 | `jbs ask <bot> <prompt>` | 단발 질의 (`--provider`, `--agent`, `--role`, `--workspace`, `--profile`, `--model`, `--thinking`, `--skills-dir`, `--dry-run`, `--json`) |
-| `jbs chat [--bot <slug>] [--live]` | 향상된 plain 비서 REPL (`/model /thinking /profile /tasks /team /status /confirm /cancel /followup /new /bot /help /quit`) |
+| `jbs chat [--bot <slug>] [--live]` | 한 줄씩 주고받는 대화와 명령 (`/model /thinking /profile /tasks /team /status /confirm /cancel /followup /new /bot /help /quit`) |
 | `jbs router init\|show\|add\|remove\|test\|status\|reset-health` | 스마트 라우터 라우트 및 서킷 브레이커 상태 관리 |
 | `jbs serve [--host 127.0.0.1] [--port 7878] [--ui] [--public-origin https://<host>]` | 루프백 HTTP/JSON-RPC 데몬, OpenAI/Anthropic 프록시, 서명 채널 인그레스 및 선택적 내장 UI |
 | `jbs create\|list\|show\|edit\|rm` | 봇 생성 및 변경(`--avatar`, `--soul-file` 포함, 기본값은 읽기 전용) |

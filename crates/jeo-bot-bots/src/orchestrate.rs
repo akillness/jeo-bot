@@ -20,6 +20,8 @@ use std::path::PathBuf;
 
 /// The template that becomes the host when the team has none.
 const HOST_TEMPLATE_ID: &str = "jeo";
+/// The bot that `jbs setup` creates.
+pub const DEFAULT_BOT: &str = "secretary";
 
 #[derive(Debug, Clone)]
 pub struct StartRunParams {
@@ -90,9 +92,32 @@ impl BotOrchestrator {
         Ok(cfg)
     }
 
+    /// The bot to talk to when the owner names none: the host of the team, else `secretary`,
+    /// else the first bot. `None` when there is no bot yet.
+    pub fn default_bot(&self) -> Option<String> {
+        let mut bots: Vec<String> = self.list_bots().ok()?.into_iter().map(|b| b.slug).collect();
+        let host = self.team_config().ok().and_then(|cfg| cfg.host_slug);
+        let first = [host.as_deref(), Some(DEFAULT_BOT)]
+            .into_iter()
+            .flatten()
+            .find_map(|slug| bots.iter().position(|b| b == slug));
+        (!bots.is_empty()).then(|| bots.swap_remove(first.unwrap_or(0)))
+    }
+
     /// Every bot, with its place in the team and whether it can take work right now.
     pub fn team_worker_overview(&self) -> Result<Vec<TeamWorkerOverview>, BotsError> {
-        let view = self.team_view(self.team_config()?, false)?;
+        self.team_worker_overview_for(false)
+    }
+
+    /// The same for a host that only does dry runs, which need no AI.
+    pub fn team_worker_overview_for(
+        &self,
+        dry_run: bool,
+    ) -> Result<Vec<TeamWorkerOverview>, BotsError> {
+        if !dry_run {
+            self.look_for_a_first_ai();
+        }
+        let view = self.team_view(self.team_config()?, dry_run)?;
         let cfg = &view.cfg;
         Ok(self
             .home
@@ -106,7 +131,10 @@ impl BotOrchestrator {
                         matches!(w.health.state, WorkerState::Ready | WorkerState::Busy),
                         describe_state(w),
                     ),
-                    None if is_host => (false, "leads the team".to_string()),
+                    None if is_host => {
+                        let problem = view.host_problem.unwrap_or("leads the team");
+                        (false, problem.to_string())
+                    }
                     None => (false, "not on the team".to_string()),
                 };
                 TeamWorkerOverview {
@@ -422,6 +450,20 @@ pub(crate) mod tests {
             t
         }
 
+        /// One agent is signed in, so nothing has to look for one on this machine.
+        pub(crate) fn signed_in(&self) {
+            let codex = serde_json::json!({
+                "agent": "codex", "display_name": "codex", "installed": true, "logged_in": true,
+                "supports_chat": true, "auth_source": "none", "active_managed_account": "system"
+            });
+            let logins = serde_json::from_value(serde_json::json!({
+                "checked_at": "", "orca_available": false, "logged_in_agents": ["codex"],
+                "total_available_models": 0, "agents": [codex]
+            }));
+            let hub = self.orch.runtime_hub();
+            hub.team.remember_logins(&logins.unwrap());
+        }
+
         pub(crate) fn db(&self) -> StateDb {
             self.orch.home.open_db().unwrap()
         }
@@ -616,8 +658,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_default_bot_is_the_host_then_secretary_then_the_first() {
+        let t = TempOrch::with_team("default");
+        assert_eq!(t.orch.default_bot().as_deref(), Some("jeo"));
+        // Also while the team is off. A host that is gone does not count.
+        let mut cfg = t.orch.team_config().unwrap();
+        cfg.enabled = false;
+        t.orch.save_team_config(cfg, None).unwrap();
+        assert_eq!(t.orch.default_bot().as_deref(), Some("jeo"));
+        t.orch.remove_bot("jeo").unwrap();
+        assert_eq!(t.orch.default_bot().as_deref(), Some("dalkak"));
+
+        let home = t.orch.home.clone();
+        fs::rename(home.bot_dir("memo"), home.bot_dir(DEFAULT_BOT)).unwrap();
+        let file = home.bot_dir(DEFAULT_BOT).join("bot.json");
+        let bot = fs::read_to_string(&file).unwrap();
+        fs::write(&file, bot.replace("\"memo\"", "\"secretary\"")).unwrap();
+        assert_eq!(t.orch.default_bot().as_deref(), Some(DEFAULT_BOT));
+
+        assert_eq!(TempOrch::new("no-bots").orch.default_bot(), None);
+    }
+
+    #[test]
     fn overview_explains_every_bot() {
         let t = TempOrch::with_team("overview");
+        t.signed_in();
         let mut cfg = t.orch.team_config().unwrap();
         cfg.workers.retain(|w| w.slug != "pixel");
         for w in &mut cfg.workers {

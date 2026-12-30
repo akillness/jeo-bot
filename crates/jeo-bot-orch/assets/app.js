@@ -5118,9 +5118,7 @@
       if (task.state === "needs_confirm") {
         botBubble.appendChild(el("div", "msg-confirm-note", task.confirm_question || t("needsConfirmHint")));
       }
-      if (task.error_text) {
-        botBubble.appendChild(el("div", "msg-error", safeStr(task.error_text)));
-      }
+      if (task.error_text) botBubble.appendChild(makeErrorNote(task.error_text));
 
       const footer = el("div", "msg-footer");
       const meta = el("div", "msg-meta");
@@ -5489,7 +5487,7 @@
     if (task.error_text) {
       const errSec = el("div", "detail-section");
       errSec.appendChild(el("h4", "detail-section-title", t("secError")));
-      errSec.appendChild(el("pre", "code-block is-error", safeStr(task.error_text)));
+      errSec.appendChild(el("pre", "code-block is-error", saysNoAi(task.error_text) ? t("teamNoAi") : safeStr(task.error_text)));
       dom.detailContent.appendChild(errSec);
     }
 
@@ -7547,12 +7545,14 @@
       teamHostHint: "The bot you talk to. It plans the work and writes the final answer.",
       teamHostNone: "Choose a bot",
       teamHostPaused: "{bot} is paused, so the team cannot start anything.",
+      teamNoAi: "No AI is connected yet, so no bot can answer. Sign in to one, add an API key or use a local model.",
+      teamNoAiGo: "Connect an AI",
       teamAuto: "Let the host bring in the team during chat",
       teamAutoHint: "Off: the team works only when you start it on this page or in the terminal.",
       teamJev: "JEV helps pick",
       teamJevHint: "JEV runs on this computer. If you set it up to use an online model, your request is sent there.",
       teamJevWorking: "Working, {ms} ms",
-      teamJevReady: "On. It has not been asked yet.",
+      teamJevReady: "On. Not asked since JeoBts was started.",
       teamJevDown: "Not reachable. Word rules are used.",
       teamJevOff: "Off. Word rules are used.",
       teamJevElsewhere: "JEV is off on the Providers page. The team uses its own switch.",
@@ -7638,6 +7638,7 @@
       teamReasonApp: "Its app is not installed",
       teamReasonKey: "Its API key is missing",
       teamReasonBroken: "Its settings cannot be read",
+      teamReasonNoAi: "No AI is connected",
       teamReasonNoSkill: "No word matches",
       teamReasonHost: "Leads the team",
       teamReasonNotMember: "Not on the team",
@@ -7900,12 +7901,14 @@
       teamHostHint: "대화를 받는 봇입니다. 일을 나누고 마지막 답을 씁니다.",
       teamHostNone: "봇을 고르세요",
       teamHostPaused: "{bot} 봇이 일시정지 상태라 팀이 일을 시작할 수 없습니다.",
+      teamNoAi: "아직 연결된 AI가 없어 봇이 답할 수 없습니다. AI 서비스에 로그인하거나 API 키를 넣거나 로컬 모델을 연결하세요.",
+      teamNoAiGo: "AI 연결하기",
       teamAuto: "채팅 중에도 대표 봇이 팀을 부르기",
       teamAutoHint: "끄면 이 화면이나 터미널에서 시작할 때만 팀이 움직입니다.",
       teamJev: "봇을 고를 때 JEV 참고하기",
       teamJevHint: "JEV는 이 컴퓨터에서 작동합니다. 온라인 모델을 쓰도록 설정했다면 요청 내용이 그곳으로 전송됩니다.",
       teamJevWorking: "작동 중, {ms}ms",
-      teamJevReady: "켜져 있습니다. 아직 물어본 적은 없습니다.",
+      teamJevReady: "켜져 있습니다. JeoBts를 시작한 뒤로는 아직 묻지 않았습니다.",
       teamJevDown: "연결되지 않아 단어 규칙으로 고릅니다.",
       teamJevOff: "꺼져 있어 단어 규칙으로 고릅니다.",
       teamJevElsewhere: "'프로바이더 · JEV' 화면의 JEV는 꺼져 있지만, 팀은 이 스위치만 따릅니다.",
@@ -7991,6 +7994,7 @@
       teamReasonApp: "앱이 설치되지 않음",
       teamReasonKey: "API 키 없음",
       teamReasonBroken: "설정을 읽을 수 없음",
+      teamReasonNoAi: "연결된 AI 없음",
       teamReasonNoSkill: "맞는 단어 없음",
       teamReasonHost: "팀의 대표 봇",
       teamReasonNotMember: "팀원이 아님",
@@ -8802,12 +8806,30 @@
     "its app is not installed": "teamReasonApp",
     "sign-in needed": "teamStCoolingOpen",
     "api key missing": "teamReasonKey",
-    "its settings cannot be read": "teamReasonBroken"
+    "its settings cannot be read": "teamReasonBroken",
+    "no ai is connected": "teamReasonNoAi"
   };
 
   function reasonText(reason) {
     const key = TEAM_REASON_KEYS[safeStr(reason).toLowerCase()];
     return key ? t(key) : safeStr(reason);
+  }
+
+  /* The server words this error for the terminal; here a button leads to the next step. */
+  function saysNoAi(error) {
+    const text = safeStr(error);
+    return text.indexOf("no AI is connected") >= 0 || text.indexOf("연결된 AI가 없습니다") >= 0;
+  }
+
+  function connectAiButton(action) {
+    return makeButton(action, "btn-ghost btn-xs", t("teamNoAiGo"), function () { setActiveView("jev"); });
+  }
+
+  function makeErrorNote(error) {
+    if (!saysNoAi(error)) return el("div", "msg-error", safeStr(error));
+    const note = el("div", "msg-error", t("teamNoAi") + " ");
+    note.appendChild(connectAiButton("connect-ai"));
+    return note;
   }
 
   /* The same reason in the middle of a sentence. */
@@ -9166,7 +9188,7 @@
     if (!page) return;
     const bots = state.bots.map(function (b) { return [b.slug, b.name, b.avatar, b.access_mode, b.paused]; });
     const openRuns = teamUi.live ? teamUi.live.active_runs : 0;
-    renderTeamPart("team-settings", [cfg.enabled, teamUi.base.enabled, cfg.host_slug, cfg.auto_delegate, cfg.use_jev, cfg.jev_mode, cfg.approval, page.jev, page.jev_elsewhere_off, bots, openRuns], mine, buildTeamSettings);
+    renderTeamPart("team-settings", [cfg.enabled, teamUi.base.enabled, cfg.host_slug, cfg.auto_delegate, cfg.use_jev, cfg.jev_mode, cfg.approval, page.jev, page.jev_elsewhere_off, bots, openRuns, teamHasNoAi()], mine, buildTeamSettings);
     renderTeamPart("team-members", [cfg.workers, cfg.host_slug, page.workers, bots, Array.from(teamUi.starters || [0]), teamUi.busy.has("starters")], mine, buildTeamMembers);
     renderTeamPart("team-try", [teamUi.tryResult, teamUi.tryError, teamUi.tryBusy, teamUi.busy.has("run"), teamUi.base.enabled, isTeamDirty(), page.executor_live, bots], mine, buildTeamTry);
     renderTeamRuns(mine);
@@ -9233,6 +9255,10 @@
     });
   }
 
+  function teamHasNoAi() {
+    return teamUi.page.workers.some(function (w) { return w.in_team && saysNoAi(w.reason); });
+  }
+
   function buildTeamSettings(box) {
     const cfg = teamConfig();
     box.appendChild(makeSwitch("team-enabled", t("teamOn"), t("teamOnHint"), cfg.enabled, function (on) {
@@ -9259,6 +9285,12 @@
       const note = el("div", "alert-banner is-warn team-banner");
       note.appendChild(el("span", "", tf("teamHostPaused", { bot: botName(cfg.host_slug) })));
       note.appendChild(resumeButton("team-host-resume", cfg.host_slug, "team-host"));
+      box.appendChild(note);
+    }
+    if (teamHasNoAi()) {
+      const note = el("div", "alert-banner is-warn team-banner");
+      note.appendChild(el("span", "", t("teamNoAi")));
+      note.appendChild(connectAiButton("team-connect-ai"));
       box.appendChild(note);
     }
     box.appendChild(makeSwitch("team-auto", t("teamAuto"), t("teamAutoHint"), cfg.auto_delegate, function (on) {
@@ -10063,7 +10095,7 @@
     }
     // A reason that a part already shows is not repeated.
     const said = run.items.some(function (item) { return item.error === run.error; });
-    if (run.error && !said) card.appendChild(el("div", run.state === "cancelled" ? "team-why" : "msg-error", run.error));
+    if (run.error && !said) card.appendChild(run.state === "cancelled" ? el("div", "team-why", run.error) : makeErrorNote(run.error));
 
     const actions = el("div", "creator-actions");
     const busy = teamUi.busy.has(run.id);
@@ -10133,7 +10165,7 @@
       main.appendChild(fold);
       correctIn = fold;
     }
-    if (item.error) main.appendChild(el("div", "msg-error", item.error));
+    if (item.error) main.appendChild(makeErrorNote(item.error));
 
     if (item.state === "needs_confirm" && item.task_id) {
       const task = state.tasksById.get(item.task_id);

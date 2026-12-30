@@ -34,9 +34,9 @@ jbs setup
 
 1. `$JEO_BOT_HOME` (`~/.jeo-bot`) 초기화
 2. 라우팅 전략(`task_auto`, `priority`, `cost`, `local_first`) 및 기본/폴백 프로바이더 선택
-3. 선택적으로 `router` 기반 기본 읽기 전용 비서 봇 생성
+3. 대화할 봇 선택. 팀의 대표 봇을, 없으면 `secretary`를 추천합니다. 새 이름을 입력하면 라우터를 사용하는 읽기 전용 봇을 만들고 프로젝트 폴더를 묻습니다. `none`을 입력하면 건너뜁니다
 4. 선택적으로 환경 변수 이름만으로 Discord/Slack 채널 연결
-5. 원자적 `0600` `$JEO_BOT_HOME/router.json` 저장 및 즉시 실행 가능한 `ask` / `serve` 예제 출력
+5. 원자적 `0600` `$JEO_BOT_HOME/router.json` 저장 후 다음 단계와 `jbs serve`용 export 출력. 이 파일은 마지막에 쓰므로 중간에 실패하면 `jbs setup`을 그대로 다시 실행하면 됩니다
 
 ### 비대화형 및 읽기 전용 드라이런
 
@@ -107,6 +107,8 @@ jbs doctor --json   # router_configured 및 router_available_routes 포함
 ## OpenAI & Anthropic 호환 텍스트 전용 채팅 프록시 (`jbs serve`)
 
 > **지원 범위 및 스트리밍 안내**: 이 프록시는 **텍스트 전용 OpenAI/Anthropic 채팅 프록시**입니다. 비어 있지 않은 `tools`, `functions`, `tool_choice`/`function_call`(`"none"` 제외), `tool`/`function` 메시지 역할, 비텍스트 콘텐츠 블록(`image`, `image_url`, `document`, `tool_use`, `tool_result` 등)은 HTTP `400`(`unsupported_feature` / `invalid_request_error`)으로 차단됩니다. 멀티턴 대화 이력은 HTTP 프로바이더로 그대로 전달되며 `claude-cli`에는 이스케이프된 역할 펜스로 직렬화되어 전달됩니다. `stream: true`는 업스트림 턴 완료 후 단일 델타를 전송하는 **버퍼형 SSE**(토큰 단위 스트리밍 및 keep-alive 미지원)입니다. 느린 LLM 완료 요청이 `GET /v1/models`, `GET /v1/router/status`, `/healthz` 및 서명된 Discord/Slack 웹훅을 막지 않도록 동시 완료 요청(`POST /v1/chat/completions`, `POST /v1/messages`)은 `MAX_CONNS`(`32`) 중 `16`개 슬롯으로 제한되며 초과 시 슬롯 선반환 `1초` 드레인과 함께 `503`을 반환합니다.
+
+연결된 AI가 없으면 프록시는 `503`으로 응답하고 그 이유를 알려 줍니다(`/v1/chat/completions`에서는 `no_provider_configured` 코드). 답을 지어내지 않습니다.
 
 루프백 프록시를 실행합니다.
 

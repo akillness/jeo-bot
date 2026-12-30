@@ -502,15 +502,21 @@ impl BotOrchestrator {
             match check {
                 StartCheck::Go(start) => return Ok(Some(Step::StartItem(item.id, start))),
                 // Only live work may ask the owner; a dry run must not wait for anybody.
-                StartCheck::Nobody { coding } if coding && !facts.run.dry_run => {
+                StartCheck::Nobody { coding }
+                    if coding && !facts.run.dry_run && !self.lacks_ai() =>
+                {
                     return Ok(Some(Step::AskOwner(item.id, OwnerQuestion::NoWorker)))
                 }
                 StartCheck::Nobody { .. } => {
                     // After an attempt its own error says more than "nobody".
                     let last = facts.last_attempt(item).and_then(|a| facts.task(a.task_id));
                     let error = last.and_then(|t| t.error_text.clone());
-                    let error =
-                        error.unwrap_or_else(|| reason::NOBODY.text(&facts.run).to_string());
+                    let why = if self.lacks_ai() {
+                        reason::NO_AI
+                    } else {
+                        reason::NOBODY
+                    };
+                    let error = error.unwrap_or_else(|| why.text(&facts.run).to_string());
                     return Ok(Some(Step::freeze(item, "failed", error)));
                 }
                 StartCheck::Wait => {}
@@ -919,10 +925,13 @@ fn leftovers(facts: &RunFacts) -> team_text::Leftovers {
     }
 }
 
-/// The host was asked for a plan and gave none, so one bot got the whole request.
+/// The host was asked for a plan and gave none, so one bot did the whole request.
 fn had_no_plan(facts: &RunFacts) -> bool {
     let run = &facts.run;
-    let is_whole = matches!(run.items.as_slice(), [only] if only.prompt == run.request);
+    let is_whole = matches!(
+        run.items.as_slice(),
+        [only] if only.prompt == run.request && only.state == "done"
+    );
     let plans = facts.tasks_of(DelegationTaskKind::Plan);
     is_whole
         && plans.last().is_some_and(|task| {

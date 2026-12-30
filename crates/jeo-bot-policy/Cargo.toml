@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Pure Rust mirror of jeo-bot's Rattle verified policy core (zero unsafe)"
+description = "Pure Rust mirror of jeo-bot's Rattle policy specs (static parity, zero unsafe)"
 
 [lints]
 workspace = true

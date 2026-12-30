@@ -99,6 +99,11 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         summary: "Cancel queued or running task #<id>",
     },
     SlashCommandSpec {
+        name: "/team",
+        args: "[approve|cancel|<part> done|retry|stop]",
+        summary: "Show the open team runs, or answer them",
+    },
+    SlashCommandSpec {
         name: "/followup",
         args: "<id> <prompt>",
         summary: "Submit a follow-up linked to task #<id>",
@@ -548,6 +553,10 @@ pub enum TuiAction {
     CancelTask {
         task_id: u64,
     },
+    /// `/team` and what follows it.
+    Team {
+        arg: String,
+    },
     SetMode(ExecutionMode),
     SetRole(AgentRole),
     SetThinking(ThinkingLevel),
@@ -641,6 +650,7 @@ impl fmt::Debug for TuiAction {
                 .debug_struct("CancelTask")
                 .field("task_id", task_id)
                 .finish(),
+            Self::Team { arg } => f.debug_struct("Team").field("arg", arg).finish(),
             Self::SetMode(m) => f.debug_tuple("SetMode").field(m).finish(),
             Self::SetRole(r) => f.debug_tuple("SetRole").field(r).finish(),
             Self::SetThinking(t) => f.debug_tuple("SetThinking").field(t).finish(),
@@ -2394,6 +2404,9 @@ impl TuiApp {
                 }
                 vec![TuiAction::CancelTask { task_id }]
             }
+            "/team" => vec![TuiAction::Team {
+                arg: rest_raw.to_string(),
+            }],
             "/followup" => {
                 let Some((id_raw, prompt_raw)) = rest_raw.split_once(char::is_whitespace) else {
                     self.set_notice("Usage: /followup <id> <prompt>");

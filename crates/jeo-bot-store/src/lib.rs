@@ -488,6 +488,19 @@ pub struct BotHome {
     pub root: PathBuf,
 }
 
+/// `path` without symbolic links, also when its last folders do not exist yet.
+fn resolve_links(path: PathBuf) -> PathBuf {
+    path.ancestors()
+        .find_map(|dir| {
+            Some(
+                fs::canonicalize(dir)
+                    .ok()?
+                    .join(path.strip_prefix(dir).ok()?),
+            )
+        })
+        .unwrap_or(path)
+}
+
 impl BotHome {
     pub fn resolve_default() -> PathBuf {
         Self::default_from(|key| std::env::var(key).ok())
@@ -1166,7 +1179,7 @@ impl BotHome {
                 roots.push(h.join(rel));
             }
         }
-        roots
+        roots.into_iter().map(resolve_links).collect()
     }
 
     pub fn create_bot(&self, config: &BotConfig, soul: &str) -> Result<BotConfig, StoreError> {
@@ -8636,6 +8649,18 @@ mod tests {
         }
     }
     use jeo_bot_types::AccessMode;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_home_behind_a_link_is_protected_before_it_exists() {
+        let dir = std::env::temp_dir().join(format!("jeo-bot-link-{}", random_hex(6).unwrap()));
+        fs::create_dir_all(dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let home = BotHome::new(dir.join("link/home"));
+        let real = fs::canonicalize(dir.join("real")).unwrap();
+        assert_eq!(home.forbidden_roots()[0], real.join("home"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn wal_savepoint_rollback_and_fts5_memory() {

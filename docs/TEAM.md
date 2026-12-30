@@ -10,7 +10,7 @@ The team is off until you turn it on. While it is off, every bot answers alone.
 
 ## Start in One Minute
 
-You need a working sign-in or API key first. If you have none yet, run `jbs setup`.
+You need a working sign-in or API key first. If you have none yet, run `jbs login`. It shows what you can connect.
 
 ### In the Web UI
 
@@ -204,7 +204,7 @@ Sometimes a part stops and needs your decision.
 jbs team resolve <run> 2 retry --wait
 ```
 
-In the plain chat, use `/team 2 retry`. `/team` alone shows the open run again, and `/team approve` starts a plan.
+In the terminal UI and the plain chat, use `/team 2 retry`. `/team` alone shows what is open, `/team approve` starts a plan, and `/team cancel` stops the run.
 
 Work that changes files is never repeated on its own. Only you can start it again.
 
@@ -260,7 +260,7 @@ For the technical side, see [Self-Evolving Architecture](./SELF_EVOLVING.md).
 
 ## Correct a Pick, Read the Report
 
-If the wrong bot got a part, say so. Open the finished run on the Team page and choose the right bot under **Should have been**. This does not start anything again. It only counts in the report. Test runs do not count.
+If the wrong bot got a part, say so. Open the finished run on the Team page and choose the right bot under **Should have been**, or run `jbs team correct <run> <item> <bot>`. Write `host` when the host bot should have done it. This does not start anything again. It only counts in the report. Test runs do not count.
 
 ```bash
 jbs team report
@@ -327,6 +327,7 @@ Options of `jbs team add`:
 | `jbs team approve <run> [--wait]` | Starts a plan that waits for you |
 | `jbs team resolve <run> <item> <done\|retry\|stop> [--wait]` | Answers a question about a part |
 | `jbs team cancel <run> [--reason <text>]` | Stops a run |
+| `jbs team correct <run> <item> <bot\|host>` | Says who should have had a part. Nothing runs again |
 | `jbs team report` | Shows how well the picks work |
 | `jbs team eval [--file <tsv>] [--jev]` | Checks the picks with a list of requests |
 | `jbs team help` | Shows the built-in help |
@@ -403,6 +404,7 @@ There is one more safety rule for Discord and Slack. A person in a channel may w
 | A bot is "Paused" | `jbs edit <bot> --resume` |
 | A bot is "Resting" | It failed twice in a row. It comes back on its own. Other bots work in the meantime |
 | "Sign-in or provider trouble" or "Sign-in needed" | Check the sign-in with `jbs auth status`, then sign in again with `jbs login` |
+| "No AI is connected" | Nothing is signed in, there is no API key and no local model. Run `jbs login`, or press **Connect an AI** on the Team page |
 | The coder writes text and changes no files | It may not change files, or **Who splits the request** is set to split only lists. See [Before Files Change](#before-files-change) |
 | The coder cannot find your project | It works in another folder. Set yours with `jbs edit <bot> --coding-workspace <folder>` |
 | A run stands still | It probably waits for you. Run `jbs team show <run> --wait`, or look at the pages **Team** and **Tasks & Queue** |

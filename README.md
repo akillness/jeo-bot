@@ -190,8 +190,8 @@ jbs auth login claude
 
 # Interactive wizard. It finds signed-in CLI agents, Orca accounts and API keys in the environment.
 # With a signed-in CLI agent you need no API key. Secret values are never printed.
-# Run it in a project directory. When it asks for a bot name, type `secretary`:
-# the examples below use that bot.
+# Press Enter to take what it suggests: a bot `secretary`, which the examples below use.
+# A bot needs a project folder, so run this in one or type its path when you are asked.
 jbs setup
 
 # The same without questions. Creates a `secretary` bot that uses the router.
@@ -206,9 +206,9 @@ jbs doctor
 jbs doctor --json
 ```
 
-> `jbs setup` needs an interactive terminal unless you pass `--yes`, `--non-interactive` or `--dry-run`. It needs `--force` to overwrite an existing `router.json`. **Run `setup --default-bot ...` in a project directory, not in `$HOME`**: `$HOME` contains `~/.jeo-bot`, so creating the bot fails with `overlaps protected config root` after `router.json` has already been written, and the next try needs `--force`.
+> `jbs setup` needs an interactive terminal unless you pass `--yes`, `--non-interactive` or `--dry-run`. It needs `--force` to overwrite an existing `router.json`. **A new bot needs a project folder, and `$HOME` cannot be one**, because it contains `~/.jeo-bot`. Run setup in a project directory or pass `--workspace <dir>`. If the folder cannot be used, setup says so and saves nothing.
 
-> Without a connected model, bots answer in the terminal with sample text that starts with `[dry-run:`. Run `jbs setup` again when you see it.
+> Without a connected AI, bots do not answer. You get the error "no AI is connected". Run `jbs login` to sign in, add an API key or use a local model. `jbs provider list` shows what is ready. Only `--dry-run`, and bots whose provider is set to `mock`, give sample text that starts with `[dry-run:`.
 
 ![JeoBts CLI recording: version, doctor, ask, tasks, evolve status, and policy verify](./docs/assets/cli-workflow.gif)
 
@@ -238,7 +238,7 @@ jbs ask secretary "Hello" --provider gemini --model gemini-2.5-flash
 OLLAMA_HOST=http://127.0.0.1:11434 jbs ask secretary "Hello" --provider ollama
 
 # Full terminal UI (falls back to plain chat without a TTY or with --plain)
-# `jbs` alone opens the bot named `secretary`; --bot opens another one, such as the host of your team
+# `jbs` alone opens the host of your team, else the bot `secretary`, else your first bot; --bot opens another one
 # Keys: Ctrl+M (mode/model), Ctrl+T (ThinkingLevel), Tab (focus/autocomplete), x (cancel)
 # Slash commands include /login, /api, /logout, and /provider config|set|unset|test
 jbs
@@ -542,16 +542,16 @@ See **[`docs/WEB_UI.md`](./docs/WEB_UI.md)** (Korean: **[`docs/WEB_UI.ko.md`](./
 
 ## Command Cheatsheet
 
-Every command works with `jbs`, `jeobts`, or the short alias `jb`.
+Every command works with `jbs`, `jeobts`, or the short alias `jb`. `jbs <command> --help` shows the options of one command. A request may start with a dash, such as a pasted list. `--` ends the options.
 
 | Command | Purpose |
 |---|---|
 | `jbs setup` | Guided wizard (or `--non-interactive --yes`) for the router, the thinking level and a first bot |
 | `jbs doctor [--json]` | Check home folder, database, router, sign-ins, orchestration backend and policy mirror |
-| `jbs [--plain\|--no-tui]` / `jbs tui` | Full terminal UI (falls back to plain chat without a TTY): `Ctrl+M`/`/mode`, `/agents`, `/role`, `/code`, `Ctrl+T` thinking, `NeedsConfirm` inbox |
+| `jbs [--plain\|--no-tui]` / `jbs tui` | Full terminal UI (falls back to plain chat without a TTY): `Ctrl+M`/`/mode`, `/agents`, `/role`, `/code`, `Ctrl+T` thinking, `/team`, `NeedsConfirm` inbox |
 | `jbs ui [--bot <slug>] [--port 4789] [--token-file <path>] [--public-origin https://<host>]` | Web dashboard with sessions, chat, tasks, team, channels and settings |
 | `jbs team [status]` / `jbs team enable\|disable\|host\|add\|remove\|templates\|jev` | Show and set up the bot team |
-| `jbs team route\|run\|runs\|show\|why\|approve\|resolve\|cancel\|report\|eval` | Try, start, follow and check team work |
+| `jbs team route\|run\|runs\|show\|why\|approve\|resolve\|cancel\|correct\|report\|eval` | Try, start, follow and check team work |
 | `jbs service install\|uninstall\|start\|stop\|status\|logs [--dry-run] [--port 4789]` | Run the dashboard in the background and at every login |
 | `jbs proxy-key [show\|rotate]` | Key for other programs that use the proxy of `jbs serve` |
 | `jbs login [provider]` / `jbs logout <agent\|provider>` | Sign in or out of a CLI agent, or set up an API or local provider |
@@ -561,7 +561,7 @@ Every command works with `jbs`, `jeobts`, or the short alias `jb`.
 | `jbs code "<prompt>" [--agent <id>] [--model <id>] [--workspace <dir>] [--dry-run] [--confirm-owner]` | Workspace-scoped coding agent run gated by protected-root checks, `ToolGate`, and `Receipt v2` |
 | `jbs tasks list\|show\|submit\|cancel\|confirm` | Task queue and `NeedsConfirm` inbox (up to 4 tasks at once) |
 | `jbs ask <bot> <prompt>` | Single turn (`--provider`, `--agent`, `--role`, `--workspace`, `--profile`, `--model`, `--thinking`, `--skills-dir`, `--dry-run`, `--json`) |
-| `jbs chat [--bot <slug>] [--live]` | Enhanced plain Secretary REPL (`/model /thinking /profile /tasks /team /status /confirm /cancel /followup /new /bot /help /quit`) |
+| `jbs chat [--bot <slug>] [--live]` | Chat line by line, with commands (`/model /thinking /profile /tasks /team /status /confirm /cancel /followup /new /bot /help /quit`) |
 | `jbs router init\|show\|add\|remove\|test\|status\|reset-health` | Manage Smart Router routes & circuit-breaker health |
 | `jbs serve [--host 127.0.0.1] [--port 7878] [--ui] [--public-origin https://<host>]` | Loopback HTTP/JSON-RPC daemon, OpenAI/Anthropic proxy, signed channel ingress, and optional embedded UI |
 | `jbs create\|list\|show\|edit\|rm` | Create and change bots, including `--avatar` and `--soul-file` (readonly by default) |

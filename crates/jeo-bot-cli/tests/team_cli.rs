@@ -1,6 +1,9 @@
 //! `jbs team` and the profile flags of `jbs create` and `jbs edit`, run as a separate process on
 //! a temp home. No model, no gateway: runs are dry and are moved through the store.
 
+mod common;
+
+use common::Jbs;
 use jeo_bot_store::{BotHome, NewDelegationInput, NewDelegationItem, StateDb};
 use jeo_bot_types::{
     DelegationOrigin, DelegationRun, DelegationState, OwnerQuestion, RouteReason, WorkerScore,
@@ -8,65 +11,17 @@ use jeo_bot_types::{
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-struct Jbs {
-    base: PathBuf,
-}
+use std::time::{Duration, Instant};
 
 impl Jbs {
-    fn new(tag: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let base =
-            std::env::temp_dir().join(format!("jbs-team-{tag}-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(base.join("project")).unwrap();
-        Self { base }
-    }
-
     /// All starter bots on the team, and the team switched on.
     fn with_team(tag: &str) -> Self {
         let jbs = Self::new(tag);
         jbs.ok(&["team", "templates", "install", "--all"]);
         jbs.ok(&["team", "enable"]);
         jbs
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_jbs"));
-        cmd.env_clear()
-            .env("HOME", self.base.join("user"))
-            .env("JEO_BOT_HOME", self.base.join("home"))
-            // No provider apps: nothing may look up a real sign-in.
-            .env("PATH", "/usr/bin:/bin")
-            .current_dir(self.base.join("project"))
-            .args(args);
-        cmd
-    }
-
-    fn output(&self, args: &[&str]) -> Output {
-        self.command(args).output().expect("run jbs")
-    }
-
-    fn ok(&self, args: &[&str]) -> String {
-        let out = self.output(args);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{args:?}: {stderr}");
-        String::from_utf8(out.stdout).unwrap()
-    }
-
-    fn json(&self, args: &[&str]) -> Value {
-        serde_json::from_str(&self.ok(args)).unwrap()
-    }
-
-    fn fails(&self, args: &[&str]) -> String {
-        let out = self.output(args);
-        assert!(!out.status.success(), "{args:?} should fail");
-        String::from_utf8(out.stderr).unwrap()
     }
 
     fn db(&self) -> StateDb {
@@ -93,12 +48,6 @@ impl Jbs {
             thread::sleep(Duration::from_millis(100));
         }
         done.join().unwrap()
-    }
-}
-
-impl Drop for Jbs {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.base);
     }
 }
 
@@ -183,7 +132,7 @@ fn settings_are_changed_step_by_step() {
     let status = jbs.ok(&["team", "status"]);
     for text in [
         "Host:       Jeo (@jeo)",
-        "JEV:        assist, not asked yet",
+        "JEV:        assist, not asked in the last 30 days",
         "Bookkeeper",
         "switched off in the team",
         "invoice, tax",
@@ -375,7 +324,7 @@ fn a_plan_waits_for_the_owner_and_goes_on_after_the_ok() {
 }
 
 /// A run with a done part, a part that needs an answer and text that tries to move the cursor.
-fn seeded_run(jbs: &Jbs) -> DelegationRun {
+fn seeded_run(jbs: &Jbs, dry_run: bool) -> DelegationRun {
     let db = jbs.db();
     let home = BotHome::new(jbs.base.join("home"));
     let run = db
@@ -383,7 +332,7 @@ fn seeded_run(jbs: &Jbs) -> DelegationRun {
             host_slug: "jeo".into(),
             session_id: None,
             origin: DelegationOrigin::Web,
-            dry_run: true,
+            dry_run,
             request: "Rename the photos\u{1b}[2J and tell the team".into(),
             config: home.load_team_config().unwrap().unwrap(),
             gate: None,
@@ -416,7 +365,7 @@ fn seeded_run(jbs: &Jbs) -> DelegationRun {
 #[test]
 fn an_open_question_shows_the_commands_that_answer_it() {
     let jbs = Jbs::with_team("resolve");
-    let id = seeded_run(&jbs).id;
+    let id = seeded_run(&jbs, true).id;
     let shown = jbs.ok(&["team", "show", &id]);
     for text in [
         "waiting for you, test run".to_string(),
@@ -481,6 +430,49 @@ fn an_open_question_shows_the_commands_that_answer_it() {
 }
 
 #[test]
+fn the_owner_says_who_should_have_had_a_part() {
+    let jbs = Jbs::with_team("correct");
+    let id = seeded_run(&jbs, false).id;
+    let why = jbs.ok(&["team", "why", &id]);
+    assert!(why.contains(&format!("jbs team correct {id} ")), "{why}");
+
+    let said = jbs.ok(&["team", "correct", &id, "2", "@memo"]);
+    assert!(
+        said.contains("part 2 should have been Memo (@memo)"),
+        "{said}"
+    );
+    assert!(said.contains("jbs team report"), "{said}");
+    let report = jbs.json(&["team", "report", "--json"]);
+    assert_eq!(report["corrected"], 1, "{report}");
+
+    // Both names of the host mean the same.
+    for host in ["host", "jeo"] {
+        let json = jbs.json(&["team", "correct", &id, "1", host, "--json"]);
+        assert_eq!(json["run"]["items"][0]["owner_worker"], "host");
+        assert_eq!(json["run"]["items"][0]["state"], "needs_owner");
+    }
+    let why = jbs.ok(&["team", "why", &id, "1"]);
+    assert!(
+        why.contains("You said it should have been Jeo (@jeo)."),
+        "{why}"
+    );
+
+    for (args, reason) in [
+        (["9", "memo"], "no item 9"),
+        (["1", "nobody"], "nobody"),
+        (["one", "memo"], "a number"),
+    ] {
+        let err = jbs.fails(&["team", "correct", &id, args[0], args[1]]);
+        assert!(err.contains(reason), "{err}");
+    }
+    assert!(jbs.fails(&["team", "correct", &id]).contains("usage:"));
+
+    let test = seeded_run(&jbs, true).id;
+    let said = jbs.ok(&["team", "correct", &test, "1", "memo"]);
+    assert!(said.contains("This was a test run"), "{said}");
+}
+
+#[test]
 fn a_run_can_be_left_to_the_running_app() {
     let jbs = Jbs::with_team("no-wait");
     let text = jbs.ok(&["team", "run", "Tidy up", "--dry-run", "--no-wait"]);
@@ -496,6 +488,41 @@ fn a_run_can_be_left_to_the_running_app() {
     assert!(off.contains("cancels 1 open run"), "{off}");
     let refused = jbs.fails(&["team", "run", "Tidy up", "--no-wait"]);
     assert!(refused.contains("team mode is off"), "{refused}");
+}
+
+#[test]
+fn without_an_ai_nothing_is_made_up() {
+    let jbs = Jbs::with_team("no-ai");
+    let seen = jbs.ok(&["team"]);
+    assert!(
+        seen.contains("AI:         none connected") && seen.contains("jbs login"),
+        "{seen}"
+    );
+    assert!(
+        seen.contains("no AI is connected") && !seen.contains("ready"),
+        "{seen}"
+    );
+    let rows = jbs.json(&["team", "--json"]);
+    assert_eq!(rows["workers"][0]["reason"], "no AI is connected");
+
+    for args in [
+        &["ask", "nubi", "look up the tides"][..],
+        &["team", "run", "look up the tides, then write a poem"],
+    ] {
+        let out = jbs.output(args);
+        let (said, err) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(!out.status.success(), "{args:?}: {said}");
+        assert!(!said.contains("[dry-run"), "{said}");
+        assert!(
+            err.contains("no AI is connected") && err.contains("jbs login"),
+            "{err}"
+        );
+    }
+    let sample = jbs.ok(&["ask", "nubi", "look up the tides", "--dry-run"]);
+    assert!(sample.contains("[dry-run:nubi]"), "{sample}");
 }
 
 #[test]

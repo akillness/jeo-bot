@@ -5,7 +5,8 @@ use crate::tui::render::sanitize_terminal_text;
 use jeo_bot_bots::BotOrchestrator;
 use jeo_bot_types::{
     Acceptance, DelegationItem, DelegationRun, DelegationState, GateDecision, JevRouteEvidence,
-    JevRuntimeMode, RouteReason, TeamJevStatus, TeamWorkerOverview, WorkerScore, WorkerState,
+    JevRuntimeMode, RouteReason, TeamJevStatus, TeamRouteReport, TeamWorkerOverview, WorkerScore,
+    WorkerState, HOST_TARGET,
 };
 use ratatui::text::Span;
 use std::collections::BTreeMap;
@@ -27,6 +28,15 @@ impl Names {
             Some(name) => format!("{} (@{slug})", one_line(name)),
             None => format!("@{slug}"),
         }
+    }
+
+    /// The same for a stored pick, where `host` stands for the bot that led the run.
+    pub(super) fn pick(&self, slug: &str, run: &DelegationRun) -> String {
+        self.bot(if slug == HOST_TARGET {
+            &run.host_slug
+        } else {
+            slug
+        })
     }
 }
 
@@ -300,7 +310,8 @@ pub(super) fn jev_mode(mode: JevRuntimeMode) -> &'static str {
     }
 }
 
-pub(super) fn jev_status(jev: &TeamJevStatus) -> String {
+/// `log` holds what earlier commands and the Web UI stored; this process has asked nothing yet.
+pub(super) fn jev_status(jev: &TeamJevStatus, log: &TeamRouteReport) -> String {
     let mut out = match (jev.mode, jev.effective) {
         (_, JevRuntimeMode::Off) => return "off, word rules are used".to_string(),
         (JevRuntimeMode::Enforce, JevRuntimeMode::Advisory) => {
@@ -308,16 +319,22 @@ pub(super) fn jev_status(jev: &TeamJevStatus) -> String {
         }
         (mode, _) => jev_mode(mode).to_string(),
     };
-    out.push_str(match jev.reachable {
-        None => ", not asked yet",
-        Some(true) => ", working",
-        Some(false) => ", not reachable, so word rules are used",
+    let (asked, silent, days) = (log.decisions, log.unavailable, log.days);
+    out.push_str(&match (jev.reachable, jev.latency_ms) {
+        (Some(true), Some(ms)) => format!(", working, {ms} ms"),
+        (Some(true), None) => ", working".to_string(),
+        (Some(false), _) => ", not reachable, so word rules are used".to_string(),
+        (None, _) if asked == 0 => format!(", not asked in the last {days} days"),
+        (None, _) if silent == 0 => format!(", asked {asked}x in the last {days} days"),
+        (None, _) => {
+            format!(", asked {asked}x in the last {days} days, {silent}x without an answer")
+        }
     });
-    if let (Some(true), Some(ms)) = (jev.reachable, jev.latency_ms) {
-        out.push_str(&format!(", {ms} ms"));
-    }
     out
 }
+
+/// The reason of a member that would find no AI at all.
+pub(super) const NO_AI: &str = "no AI is connected";
 
 /// What a member can do right now.
 pub(super) fn member_status(seen: &TeamWorkerOverview) -> String {
@@ -383,6 +400,31 @@ mod tests {
             eligible: reason == "ready",
             reason: reason.into(),
         }
+    }
+
+    #[test]
+    fn jev_that_was_asked_before_is_not_called_unasked() {
+        let mut jev = TeamJevStatus {
+            mode: JevRuntimeMode::Advisory,
+            effective: JevRuntimeMode::Advisory,
+            reachable: None,
+            tier: None,
+            latency_ms: None,
+        };
+        let mut log = TeamRouteReport {
+            days: 30,
+            ..TeamRouteReport::default()
+        };
+        let said = jev_status(&jev, &log);
+        assert_eq!(said, "assist, not asked in the last 30 days");
+        log.decisions = 12;
+        let said = jev_status(&jev, &log);
+        assert_eq!(said, "assist, asked 12x in the last 30 days");
+        log.unavailable = 3;
+        let said = jev_status(&jev, &log);
+        assert!(said.ends_with(", 3x without an answer"), "{said}");
+        (jev.reachable, jev.latency_ms) = (Some(true), Some(41));
+        assert_eq!(jev_status(&jev, &log), "assist, working, 41 ms");
     }
 
     fn to_host(detail: &str, candidates: Vec<WorkerScore>) -> RouteReason {

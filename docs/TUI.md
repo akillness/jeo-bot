@@ -35,7 +35,7 @@
 
 ## Slash Commands
 
-`/login [provider]`, `/api [provider]`, `/logout <agent|provider>`, `/provider [list|refresh|config <p>|set <p> ...|unset <p>|test <p>|select <p> [m]]`, `/model`, `/mode`, `/view <1..6|chat|tasks|skills|ontology|agents|cua>`, `/lang <en|ko>`, `/workspace <dir>`, `/dry-run [on|off]`, `/account [list|select <agent> <acct>]`, `/skill <approve|reject|restore> <name>`, `/ontology <rollback <ver>|confirm|cancel>`, `/sync`, `/cua`, `/agents [refresh]`, `/role [chat|coding]`, `/code <prompt>`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
+`/login [provider]`, `/api [provider]`, `/logout <agent|provider>`, `/provider [list|refresh|config <p>|set <p> ...|unset <p>|test <p>|select <p> [m]]`, `/model`, `/mode`, `/view <1..6|chat|tasks|skills|ontology|agents|cua>`, `/lang <en|ko>`, `/workspace <dir>`, `/dry-run [on|off]`, `/account [list|select <agent> <acct>]`, `/skill <approve|reject|restore> <name>`, `/ontology <rollback <ver>|confirm|cancel>`, `/sync`, `/cua`, `/agents [refresh]`, `/role [chat|coding]`, `/code <prompt>`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/team [approve|cancel|<part> done|retry|stop]`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
 
 - `/mode` is an alias of `/model`, and the `Ctrl+M` picker dynamically includes logged-in OAuth models (`agent:<kind>/<model>` tagged `[OAuth]`) AND configured API/local provider models (`pinned:<provider>/<model>` tagged `[API]`/`[Local]`, including custom model IDs) alongside `router:<profile>`.
 - `/login [provider]` opens the unified `LoginMenu` modal (or targets a specific OAuth CLI agent or API/local provider; `gemini` configures the Gemini API provider while `gemini-cli` runs CLI OAuth). `/api [provider]` opens the `ProviderConfig` modal directly with masked `*` API key input, `Ctrl+S` save, auth-mode toggle (`local`/`stored_key`/`env_var` for `llama-cpp` and `vllm`), base URL, and live test; secret flags on slash lines are rejected. `/logout <agent|provider>` logs out an OAuth agent or removes a stored API/local provider entry.
@@ -52,7 +52,8 @@ When [the bot team](./TEAM.md) is on, a normal message to the host bot can start
 - The notice line says "The team works on it", with the number of the run. The parts appear as tasks in the sidebar.
 - A part that changes files waits for you like any other task: choose it and press `1`, `2` or `3`.
 - At the end the notice says `The team is done: #<task> has the answer`. Choose that task to read the whole answer.
-- There is no `/team` command here. If a plan or a part waits for a decision, the notice shows the command to run in another terminal, for example `jbs team approve <run>`.
+- `/team` shows every open run in the main pane: its parts, what waits for you and what to type. This includes runs that you started on the web page or with `jbs team run`.
+- `/team approve` starts a plan, `/team <part> done|retry|stop` answers a question about a part, and `/team cancel` stops the run. If several runs are open, put the run first: `/team <run> cancel`.
 
 **In the plain chat** (`jbs --plain`, or `jbs chat --live`)
 
@@ -61,6 +62,7 @@ When [the bot team](./TEAM.md) is on, a normal message to the host bot can start
 | `/team` | Shows the open team run again and follows it |
 | `/team approve` | Starts a plan that waits for you |
 | `/team <part> done\|retry\|stop` | Answers a question about a part |
+| `/team cancel` | Stops the run |
 | `/confirm <id> <n>` | Confirms a part that changes files |
 
 The answer is printed when the run is done. If you close the chat earlier, the run stays open and goes on when JeoBts runs again. A message that starts with `@<bot>` goes straight to that bot, without the team.

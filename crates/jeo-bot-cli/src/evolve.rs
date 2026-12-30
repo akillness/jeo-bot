@@ -121,7 +121,7 @@ fn parse_args(
             i += 1;
             continue;
         }
-        if !after_dd && a.starts_with('-') && a != "-" {
+        if !after_dd && crate::is_option(a) {
             if let Some((flag, val)) = a.split_once('=') {
                 if allowed_val.contains(&flag) {
                     values.insert(flag.to_string(), val.to_string());

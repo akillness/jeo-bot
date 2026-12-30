@@ -6,6 +6,8 @@ pub mod channels;
 pub use channels::*;
 mod chat_history;
 pub mod evolve;
+#[cfg(all(test, feature = "test-loopback"))]
+mod no_ai_tests;
 pub use evolve::*;
 pub mod orchestrate;
 pub use orchestrate::*;
@@ -90,6 +92,14 @@ use thiserror::Error;
 pub const ROOM_LEASE_TTL_MS: i64 = 10 * 60 * 1_000;
 pub const IMPORT_READ_MAX_BYTES: u64 = 512 * 1024;
 
+/// "No AI is connected" says what to do next, so it stands alone.
+fn ai_error_text(e: &AiError) -> String {
+    match e {
+        AiError::NoProviderConfigured(_) => e.to_string(),
+        e => format!("ai error: {e}"),
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum BotsError {
     #[error("store error: {0}")]
@@ -98,7 +108,7 @@ pub enum BotsError {
     Kg(#[from] KgError),
     #[error("agent error: {0}")]
     Agent(#[from] AgentError),
-    #[error("ai error: {0}")]
+    #[error("{}", ai_error_text(.0))]
     Ai(#[from] AiError),
     #[error("mcp error: {0}")]
     Mcp(#[from] McpError),
@@ -248,7 +258,6 @@ pub struct AskOptions {
     /// the task executor for team work, whose answers may quote web pages or other bots.
     pub skip_memory_write: bool,
     pub skills_dirs: Vec<PathBuf>,
-    pub fail_on_unconfigured_provider: bool,
     pub router_profile: Option<RouterProfile>,
     /// Earlier turns of this conversation, oldest first; used by `ask` only, and as context
     /// when the message goes to the team.
@@ -1284,7 +1293,6 @@ impl BotOrchestrator {
             profile_dir: resolved_profile_dir.clone(),
             workspace: Some(bot.workspace.clone()),
             timeout_secs: opts.call_timeout_secs(),
-            fail_on_unconfigured_provider: opts.fail_on_unconfigured_provider,
             messages: messages_with_history(&opts.history, prompt),
             max_tokens: None,
             temperature: None,
@@ -1482,8 +1490,10 @@ impl BotOrchestrator {
                 }
             }
         };
+        // Sample text of a dry run is no answer, so the bot must not remember it.
+        let skip_memory_write = opts.skip_memory_write || resp.dry_run;
         if let Some(ref kg) = kg_db_opt {
-            let pipe = post_turn_hooks(opts.skip_memory_write);
+            let pipe = post_turn_hooks(skip_memory_write);
             pipe.run(
                 kg,
                 &TurnHookEvent {
@@ -1500,7 +1510,7 @@ impl BotOrchestrator {
                     tokens_saved: assembled.stats.estimated_tokens_saved as u32,
                 },
             );
-            if !opts.skip_memory_write {
+            if !skip_memory_write {
                 let _ = kg.ingest_episode(
                     &bot.slug,
                     "turn",
@@ -2073,8 +2083,6 @@ impl BotOrchestrator {
                                                     profile_dir,
                                                     workspace: Some(bot.workspace.clone()),
                                                     timeout_secs: opts.call_timeout_secs(),
-                                                    fail_on_unconfigured_provider: opts
-                                                        .fail_on_unconfigured_provider,
                                                     messages: None,
                                                     max_tokens: None,
                                                     temperature: None,

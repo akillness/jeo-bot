@@ -30,6 +30,8 @@ pub use jeo_bot_agent::worker_router::TEAM_ROUTE_SETS;
 const SYSTEM_ACCOUNT: &str = "system";
 /// A damaged `bot.json` takes that bot out of the team, not the team out of the chat.
 const UNREADABLE_BOT: &str = "its settings cannot be read";
+/// The Team page knows this reason by its words.
+const NO_AI: &str = "no AI is connected";
 
 /// The team as the router sees it at one moment.
 pub(crate) struct TeamView {
@@ -45,6 +47,8 @@ pub(crate) struct TeamView {
     /// What JEV may read about a worker, by slug.
     about: BTreeMap<String, String>,
     host_ready: bool,
+    /// Why the AI of the host cannot answer.
+    pub(crate) host_problem: Option<&'static str>,
 }
 
 impl TeamView {
@@ -209,7 +213,12 @@ impl<'a> ProviderCheck<'a> {
     /// mean starting a login check, and a failed attempt cools the login anyway.
     fn problem(&mut self, backend: Backend, bot: &BotConfig) -> Option<&'static str> {
         match backend {
-            Backend::Auto => None,
+            Backend::Auto => {
+                let (orch, logins) = (self.orch, self.logins.as_deref());
+                let missing = || orch.no_ai_connected(logins) == Some(true);
+                let ready = *self.keys.entry(AUTO_LANE).or_insert_with(|| !missing());
+                (!ready).then_some(NO_AI)
+            }
             Backend::Unknown => Some("unknown provider"),
             Backend::Agent(agent) => {
                 let logins = self.logins.as_ref()?;
@@ -269,6 +278,12 @@ pub struct TeamEvalMiss {
 }
 
 impl BotOrchestrator {
+    /// No AI is connected at all, so no bot can take any part.
+    pub(crate) fn lacks_ai(&self) -> bool {
+        let logins = self.runtime_hub().team.recent_logins();
+        self.no_ai_connected(logins.as_deref()) == Some(true)
+    }
+
     /// Look at every roster entry once. `dry_run` work needs no login.
     pub(crate) fn team_view(
         &self,
@@ -290,6 +305,7 @@ impl BotOrchestrator {
             cards: Vec::with_capacity(cfg.workers.len()),
             about: BTreeMap::new(),
             host_ready: false,
+            host_problem: None,
             cfg,
         };
         for worker in &view.cfg.workers {
@@ -357,14 +373,17 @@ impl BotOrchestrator {
             let host = self.find_bot(slug).ok().flatten();
             view.host_ready = host.is_some_and(|host| {
                 let backend = Backend::of(None, &host);
-                !host.paused && (dry_run || check.problem(backend, &host).is_none())
+                if !dry_run {
+                    view.host_problem = check.problem(backend, &host);
+                }
+                !host.paused && view.host_problem.is_none()
             });
         }
         Ok(view)
     }
 
     /// `false` only when a direct call would certainly fail for lack of a key.
-    fn may_have_api_key(&self, kind: ProviderKind) -> bool {
+    pub(crate) fn may_have_api_key(&self, kind: ProviderKind) -> bool {
         let provider = kind.as_str();
         match self.ai.resolve_api_provider_runtime(provider, None, None) {
             Ok((None, _, _)) => {
