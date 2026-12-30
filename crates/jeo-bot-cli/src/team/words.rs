@@ -130,8 +130,21 @@ pub(super) fn why(route: &RouteReason, worker: &str, host: &str) -> String {
             one_line(why_not)
         )
     };
-    if let Some((asked, why_not)) = asked_away(route) {
-        return format!("You asked for {}, but {}", at(asked), cannot(why_not));
+    match asked_away(route).as_slice() {
+        [] => {}
+        [(asked, why_not)] => {
+            return format!("You asked for {}, but {}", at(asked), cannot(why_not));
+        }
+        [first @ .., last] => {
+            let one =
+                |(slug, why_not): &(&str, &str)| format!("{} ({})", at(slug), one_line(why_not));
+            return format!(
+                "You asked for {} and {}, but they cannot take work now, so the host {host_bot} \
+                 does it.",
+                first.iter().map(one).collect::<Vec<_>>().join(", "),
+                one(last)
+            );
+        }
     }
     if let Some(rule) = route.rule.as_deref().map(one_line) {
         // The router keeps no target here; its log line tells whether the rule names the host.
@@ -218,15 +231,20 @@ const TRIED: &str = "already tried";
 /// From here on the words of a bot fit a request; see `GATE` in `worker_router/words.rs`.
 const FIT_MIN: f64 = 0.3;
 
-/// The bot the owner named and why it cannot work, when the host answers instead. The router
-/// keeps both only in its log line: `@pixel: bot is paused, so @jeo answers`.
-fn asked_away(route: &RouteReason) -> Option<(&str, &str)> {
-    if route.source != "fallback_host" {
-        return None;
-    }
-    let (asked, rest) = route.detail.strip_prefix('@')?.split_once(": ")?;
-    let (why_not, _) = rest.rsplit_once(", so @")?;
-    Some((asked, why_not))
+/// The bots the owner named and why each cannot work, when the host answers instead. The router
+/// keeps them only in its log line: `@pixel: bot is paused, @tok: not on the team, so @jeo answers`.
+fn asked_away(route: &RouteReason) -> Vec<(&str, &str)> {
+    let named = route
+        .detail
+        .strip_prefix('@')
+        .filter(|_| route.source == "fallback_host");
+    let Some((named, _)) = named.and_then(|rest| rest.rsplit_once(", so @")) else {
+        return Vec::new();
+    };
+    named
+        .split(", @")
+        .filter_map(|one| one.split_once(": "))
+        .collect()
 }
 
 /// The bot whose words fit best, when it could not take the work.
@@ -479,6 +497,29 @@ mod tests {
             why(&asked, "jeo", "jeo"),
             "You asked for @pixel, but it cannot take work now (bot is paused), so the host @jeo \
              does it."
+        );
+    }
+
+    #[test]
+    fn every_bot_the_owner_named_keeps_its_own_reason() {
+        let two = to_host(
+            "@nubi: its login had trouble, waiting a little, @tok: switched off in the team, so \
+             @jeo answers",
+            Vec::new(),
+        );
+        assert_eq!(
+            why(&two, "jeo", "jeo"),
+            "You asked for @nubi (its login had trouble, waiting a little) and @tok (switched off \
+             in the team), but they cannot take work now, so the host @jeo does it."
+        );
+        let three = to_host(
+            "@nubi: bot is paused, @tok: not on the team, @memo: busy, so @jeo answers",
+            Vec::new(),
+        );
+        assert_eq!(
+            why(&three, "jeo", "jeo"),
+            "You asked for @nubi (bot is paused), @tok (not on the team) and @memo (busy), but \
+             they cannot take work now, so the host @jeo does it."
         );
     }
 

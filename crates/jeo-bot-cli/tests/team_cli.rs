@@ -223,6 +223,15 @@ fn a_request_can_be_tried_without_running_it() {
         away.contains("You asked for @memo, but it cannot take work now (bot is paused)"),
         "{away}"
     );
+    jbs.ok(&["edit", "tok", "--pause"]);
+    let both = jbs.ok(&["team", "route", "@memo @tok please have a look"]);
+    assert!(
+        both.contains(
+            "You asked for @memo (bot is paused) and @tok (bot is paused), but they cannot take \
+             work now, so the host @jeo does it."
+        ),
+        "{both}"
+    );
     jbs.ok(&["edit", "jeo", "--pause"]);
     let status = jbs.ok(&["team"]);
     assert!(status.contains("jbs edit jeo --resume"), "{status}");
