@@ -80,6 +80,42 @@ fn init_says_what_to_do_next() {
 }
 
 #[test]
+fn the_setup_works_after_the_sign_in_that_it_asks_for() {
+    for start in ["setup --yes", "setup --dry-run", "router init"] {
+        let jbs = Jbs::new("sign-in");
+        jbs.let_codex_sign_in();
+        let args = |line: &str| -> Vec<String> { line.split(' ').map(str::to_string).collect() };
+        let run = |line: &str| {
+            let out = jbs.command(&[]).args(args(line)).output().unwrap();
+            let said = [out.stdout, out.stderr].concat();
+            (out.status.success(), String::from_utf8(said).unwrap())
+        };
+        let (_, said) = run(&format!("{start} --skip-ollama-probe"));
+        let hint = said.split('`').find(|t| t.starts_with("jbs auth login "));
+        let hint = hint.unwrap_or_else(|| panic!("{start}: {said}"));
+        // `jbs auth login <claude|codex|...> --option` with one of them chosen.
+        let (login, options) = hint.split_once(" <").unwrap();
+        let options = options.split_once('>').unwrap().1;
+        let login = format!("{login} codex{options}");
+        let (ok, said) = run(login.strip_prefix("jbs ").unwrap());
+        assert!(ok, "{login}: {said}");
+        let again = start.replace("--dry-run", "--yes");
+        let (ok, said) = run(&format!("{again} --skip-ollama-probe"));
+        assert!(ok, "{login}, then {again}: {said}");
+        let routes = jbs.json(&["router", "show", "--json"])["routes"].clone();
+        assert_eq!(routes[0]["provider"], "codex-cli", "{routes}");
+
+        // A second setup would overwrite the routes, and says what else can be done.
+        let (ok, said) = run("setup --yes --skip-ollama-probe");
+        assert!(!ok && said.contains("--force"), "{said}");
+        assert!(
+            said.contains("jbs create <name> --provider router"),
+            "{said}"
+        );
+    }
+}
+
+#[test]
 fn every_command_has_help() {
     let jbs = Jbs::new("help");
     let all = jbs.ok(&["--help"]);

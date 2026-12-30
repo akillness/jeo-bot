@@ -48,6 +48,20 @@ while [ $# -gt 0 ]; do [ "$1" = -o ] && echo 'High at noon.' > "$2"; shift; done
         );
     }
 
+    /// From now on `codex login` signs the owner in.
+    #[allow(dead_code)] // not every test file needs it
+    pub fn let_codex_sign_in(&self) {
+        let done = self.base.join("signed-in").display().to_string();
+        let script = format!(
+            r#"[ "$1" = --version ] && echo 'codex 1.0' && exit 0
+[ "$2" = status ] && [ -e "{done}" ] && echo 'Logged in using ChatGPT' && exit 0
+[ "$2" = status ] && exit 1
+[ "$1" = login ] && touch "{done}" && exit 0
+exit 1"#
+        );
+        self.stand_in("codex", &script);
+    }
+
     pub fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_jbs"));
         cmd.env_clear()

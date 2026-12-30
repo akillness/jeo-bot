@@ -44,6 +44,9 @@ const NEXT_STEPS: &str = "Next steps:
   3. Open the page:         jbs ui";
 /// What to do when there is no bot to talk to.
 const NO_BOT_YET: &str = "There is no bot yet. Run `jbs setup` in your project folder to create one, or `jbs team templates install --all` for the starter team.";
+/// What `setup` and `router init` say without any AI. They write router.json themselves, which
+/// `--no-sync` leaves to them.
+const CONNECT_AN_AI: &str = "No OAuth or API providers configured yet. Configure either an OAuth CLI agent (`jbs auth login <agy|claude|codex|jeo|gemini|opencode|pi> --no-sync`) or an API/local provider (`jbs provider set <openai|anthropic|gemini|openrouter|ollama|llama-cpp|vllm> --model <id> [--api-key-stdin | --api-key-env <VAR> | --local]`), or pass `--providers <list>`.";
 /// Per-bot REPL history limits; the token cap leaves room in a 32k-context local model.
 const REPL_HISTORY_MAX_MESSAGES: usize = 40;
 const REPL_HISTORY_MAX_TOKENS: usize = 16_000;
@@ -4375,7 +4378,10 @@ fn handle_setup_io<R: BufRead, W: Write>(
         );
     }
     if !dry_run && !force && orch.home.router_config_path().exists() {
-        return Err("router.json already exists; pass --force to overwrite".to_string());
+        return Err(
+            "router.json already exists; pass --force to overwrite. To keep it and only add a bot: jbs create <name> --provider router"
+                .to_string(),
+        );
     }
     let non_interactive = explicit_non_interactive || !stdin_is_tty;
     let skip_ollama = has_flag(args, "--skip-ollama-probe");
@@ -4413,8 +4419,6 @@ fn handle_setup_io<R: BufRead, W: Write>(
     if providers.is_empty() && !detection.suggested_providers.is_empty() {
         providers = detection.suggested_providers.clone();
     }
-
-    let neutral_guidance = "No OAuth or API providers configured yet. Configure either an OAuth CLI agent (`jbs auth login <agy|claude|codex|jeo|gemini|opencode|pi>`) or an API/local provider (`jbs provider set <openai|anthropic|gemini|openrouter|ollama|llama-cpp|vllm> --model <id> [--api-key-stdin | --api-key-env <VAR> | --local]`), or pass `--providers <list>`.";
 
     let mut channel_to_bind: Option<(String, ChannelKind, String, String)> = None;
     if !non_interactive && !dry_run {
@@ -4460,7 +4464,7 @@ fn handle_setup_io<R: BufRead, W: Write>(
             .map_err(|e| e.to_string())?;
         }
         if providers.is_empty() {
-            return Err(neutral_guidance.to_string());
+            return Err(CONNECT_AN_AI.to_string());
         }
         let strat_in = prompt_line_io(
             reader,
@@ -4562,7 +4566,7 @@ fn handle_setup_io<R: BufRead, W: Write>(
                         "ok": true,
                         "dry_run": true,
                         "providers_ready": false,
-                        "guidance": neutral_guidance,
+                        "guidance": CONNECT_AN_AI,
                         "detection": detection,
                         "router_config": serde_json::Value::Null,
                         "default_bot": default_bot,
@@ -4573,11 +4577,11 @@ fn handle_setup_io<R: BufRead, W: Write>(
                 .map_err(|e| e.to_string())?;
             } else {
                 writeln!(writer, "Setup dry-run (no files created):").map_err(|e| e.to_string())?;
-                writeln!(writer, "  {neutral_guidance}").map_err(|e| e.to_string())?;
+                writeln!(writer, "  {CONNECT_AN_AI}").map_err(|e| e.to_string())?;
             }
             return Ok(());
         }
-        return Err(neutral_guidance.to_string());
+        return Err(CONNECT_AN_AI.to_string());
     }
 
     let planned_cfg = orch
@@ -4811,10 +4815,7 @@ fn handle_router(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
                 if !det.suggested_providers.is_empty() {
                     providers = det.suggested_providers;
                 } else {
-                    return Err(
-                        "No OAuth or API providers configured yet. Configure either an OAuth CLI agent (`jbs auth login <agy|claude|codex|jeo|gemini|opencode|pi>`) or an API/local provider (`jbs provider set <openai|anthropic|gemini|openrouter|ollama|llama-cpp|vllm> --model <id> [--api-key-stdin | --api-key-env <VAR> | --local]`), or pass `--providers <list>`."
-                            .to_string(),
-                    );
+                    return Err(CONNECT_AN_AI.to_string());
                 }
             }
             let cfg = orch
