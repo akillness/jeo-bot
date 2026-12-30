@@ -7614,6 +7614,7 @@
       teamReasonProvider: "Its model is not known",
       teamReasonApp: "Its app is not installed",
       teamReasonKey: "Its API key is missing",
+      teamReasonBroken: "Its settings cannot be read",
       teamReasonNoSkill: "No word matches",
       teamReasonHost: "Leads the team",
       teamReasonNotMember: "Not on the team",
@@ -7954,6 +7955,7 @@
       teamReasonProvider: "모르는 모델",
       teamReasonApp: "앱이 설치되지 않음",
       teamReasonKey: "API 키 없음",
+      teamReasonBroken: "설정을 읽을 수 없음",
       teamReasonNoSkill: "맞는 단어 없음",
       teamReasonHost: "팀의 대표 봇",
       teamReasonNotMember: "팀원이 아님",
@@ -8697,7 +8699,8 @@
     "unknown provider": "teamReasonProvider",
     "its app is not installed": "teamReasonApp",
     "sign-in needed": "teamStCoolingOpen",
-    "api key missing": "teamReasonKey"
+    "api key missing": "teamReasonKey",
+    "its settings cannot be read": "teamReasonBroken"
   };
 
   function reasonText(reason) {
