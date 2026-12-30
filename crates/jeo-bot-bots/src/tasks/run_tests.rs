@@ -509,7 +509,7 @@ fn automatic_agent_choice_skips_agents_with_tools_for_a_channel() {
         CODEX_ANSWER,
     );
     // Only the fake agents exist: no login or API key of this machine may be used.
-    let use_agents = |f: &mut Fixture, with_claude: bool| {
+    let use_agents = |f: &mut Fixture, with_jeo: bool| {
         for agent in [
             CliAgentKind::Agy,
             CliAgentKind::Claude,
@@ -521,17 +521,20 @@ fn automatic_agent_choice_skips_agents_with_tools_for_a_channel() {
             let bin = f.dir.join(format!("no-{agent}"));
             f.bins = f.bins.clone().with_bin(agent, bin.to_string_lossy());
         }
-        if with_claude {
-            let bin = f.dir.join("claude");
-            let raw = f
-                .read("codex")
-                .replace(CODEX_ANSWER, "echo '{\"result\":\"from claude\"}'");
-            fs::write(&bin, raw).unwrap();
+        if with_jeo {
+            // `jeo` is listed after `codex`, so taking the first agent would be wrong.
+            let bin = f.dir.join("jeo");
+            let status = r#"{"defaultModel":"openai/gpt-5.4","providers":[{"name":"openai","ready":true,"authKind":"oauth","loggedIn":true}]}"#;
+            fs::write(
+                &bin,
+                format!("#!/bin/sh\ncase \"$1\" in\n  --version*) echo 'jeo 1.0';;\n  status) echo '{status}';;\n  *) cat > /dev/null; echo 'from jeo';;\nesac\n"),
+            )
+            .unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
             f.bins = f
                 .bins
                 .clone()
-                .with_bin(CliAgentKind::Claude, bin.to_string_lossy());
+                .with_bin(CliAgentKind::Jeo, bin.to_string_lossy());
         }
         AgentLoginManager::invalidate_cache();
         f.orch = BotOrchestrator::new(f.orch.home.clone()).with_binary_overrides(f.bins.clone());
@@ -568,7 +571,7 @@ fn automatic_agent_choice_skips_agents_with_tools_for_a_channel() {
         .orch
         .complete_chat(&request(RequestOrigin::Channel))
         .unwrap();
-    assert_eq!(resp.text, "from claude");
+    assert_eq!(resp.text, "from jeo");
 }
 
 #[test]

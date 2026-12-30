@@ -112,10 +112,9 @@ fn a_room_bot_that_cannot_answer_does_not_block_the_channel() {
         ..Default::default()
     };
     let report = listen(&orch, "disc-room", 3, &url, ask);
-    server.join().unwrap();
-
     assert_eq!(report.cursor.as_deref(), Some("21"));
     assert_eq!((report.poll_errors, report.replies_sent), (2, 1));
+    server.join().unwrap();
     let dead = db.list_dead_letter_events(Some("disc-room"), 10).unwrap();
     assert_eq!(dead.len(), 1);
     assert_eq!(dead[0].message_id, "20");
@@ -165,9 +164,9 @@ fn slack_poll_answers_replies_in_a_thread_it_already_answered() {
     assert_eq!((report.poll_errors, report.replies_sent), (1, 1));
     // The thread is remembered across a restart of the listener.
     let report = listen(&orch, "slack-thread", 2, &url, AskOptions::default());
-    server.join().unwrap();
     assert_eq!((report.poll_errors, report.replies_sent), (0, 2));
     assert_eq!(report.cursor.as_deref(), Some("101.500000"));
+    server.join().unwrap();
 
     let seen = seen.lock().unwrap();
     let reads: Vec<_> = seen
