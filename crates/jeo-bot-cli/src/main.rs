@@ -1808,6 +1808,21 @@ fn bots_to_talk_to(orch: &BotOrchestrator) -> Vec<String> {
     bots.filter(|b| !b.paused).map(|b| b.slug).collect()
 }
 
+/// The bot of that slug, or why nobody can talk to it. Bots may have been added, removed, paused
+/// or resumed in another window, so Ctrl+B gets a new round.
+fn bot_to_switch_to(
+    orch: &BotOrchestrator,
+    app: &mut tui::TuiApp,
+    slug: &str,
+) -> Result<BotConfig, String> {
+    app.available_bots = bots_to_talk_to(orch);
+    match orch.show_bot(slug) {
+        Ok(bot) if bot.paused => Err(format!("Bot '@{}' is paused; resume it first", bot.slug)),
+        Ok(bot) => Ok(bot),
+        Err(_) => Err(format!("Unknown bot '@{slug}'")),
+    }
+}
+
 fn refresh_tui_memory(orch: &BotOrchestrator, app: &mut tui::TuiApp) {
     if let Ok(stats) = orch.memory_stats(&app.active_bot) {
         app.memory_core_lines = stats.core_lines;
@@ -2040,29 +2055,24 @@ fn run_tui_session(
             app.thinking_source = "session".to_string();
             Ok(())
         }
-        tui::TuiAction::SwitchBot(Some(slug)) => match orch.show_bot(&slug) {
-            Ok(bot) if bot.paused => {
-                app.available_bots = bots_to_talk_to(orch);
-                app.notice = Some(format!("Bot '@{}' is paused; resume it first", bot.slug));
-                Ok(())
+        tui::TuiAction::SwitchBot(Some(slug)) => {
+            match bot_to_switch_to(orch, app, &slug) {
+                Ok(bot) => {
+                    app.active_bot = bot.slug;
+                    app.dry_run = default_opts.dry_run;
+                    chat.restart(None);
+                    let (m, th, src) =
+                        compute_mode_and_thinking(orch, &app.active_bot, &default_opts);
+                    app.mode = m;
+                    app.thinking = th;
+                    app.thinking_source = src;
+                    refresh_tui_memory(orch, app);
+                    app.notice = Some(format!("Switched to @{}", app.active_bot));
+                }
+                Err(why_not) => app.notice = Some(why_not),
             }
-            Ok(bot) => {
-                app.active_bot = bot.slug;
-                app.dry_run = default_opts.dry_run;
-                chat.restart(None);
-                let (m, th, src) = compute_mode_and_thinking(orch, &app.active_bot, &default_opts);
-                app.mode = m;
-                app.thinking = th;
-                app.thinking_source = src;
-                refresh_tui_memory(orch, app);
-                app.notice = Some(format!("Switched to @{}", app.active_bot));
-                Ok(())
-            }
-            Err(_) => {
-                app.notice = Some(format!("Unknown bot '@{slug}'"));
-                Ok(())
-            }
-        },
+            Ok(())
+        }
         tui::TuiAction::SwitchBot(None) => {
             app.available_bots = bots_to_talk_to(orch);
             app.notice = Some(format!("Bots: {}", app.available_bots.join(", ")));
@@ -4140,7 +4150,7 @@ OPTIONS:
 
 VIEWS & KEYBINDINGS:
   Alt+1..6 / F1..F6          Switch dashboard views (Chat, Tasks, Skills, Ontology, Agents/JEV, CUA)
-  Ctrl+B                     Cycle registered bots
+  Ctrl+B                     Cycle through the bots that are not paused
   Ctrl+M                     Open/close Model & Profile picker
   Ctrl+T                     Open/close ThinkingLevel picker
   Tab / Shift+Tab            Autocomplete slash commands or cycle pane focus
@@ -5744,6 +5754,28 @@ mod tests {
             let next = tui::TuiAction::SwitchBot(Some(next.into()));
             assert_eq!(app.handle_key(ctrl_b), [next], "{active}");
         }
+
+        // Changed in another window: @tok is gone, and @nubi is back.
+        orch.remove_bot("tok").unwrap();
+        let resume = EditBotParams {
+            paused: Some(false),
+            ..EditBotParams::default()
+        };
+        orch.edit_bot("nubi", resume).unwrap();
+        app.active_bot = "jeo".into();
+        let mut tried = Vec::new();
+        for _ in 0..3 {
+            let [tui::TuiAction::SwitchBot(Some(next))] = &app.handle_key(ctrl_b)[..] else {
+                panic!("Ctrl+B goes to another bot");
+            };
+            let found = bot_to_switch_to(&orch, &mut app, next);
+            tried.push((next.clone(), found.is_ok()));
+            if let Ok(bot) = found {
+                app.active_bot = bot.slug;
+            }
+        }
+        let expect = [("tok", false), ("nubi", true), ("jeo", true)];
+        assert_eq!(tried, expect.map(|(slug, ok)| (slug.to_string(), ok)));
         let _ = std::fs::remove_dir_all(dir);
     }
 
