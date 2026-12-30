@@ -21,16 +21,26 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Set by the first Ctrl+C or SIGTERM. The second one ends the process at once.
+/// Set by the first Ctrl+C or SIGTERM. The second one ends the process at once, except in the
+/// background service.
 #[cfg(unix)]
 pub(crate) fn stop_flag() -> Result<Arc<AtomicBool>, String> {
     use signal_hook::consts::{SIGINT, SIGTERM};
     let stop = Arc::new(AtomicBool::new(false));
+    let failed = |e: std::io::Error| format!("cannot handle stop signals: {e}");
     for signal in [SIGINT, SIGTERM] {
-        // The order matters: this handler looks at the flag before the next one sets it.
-        signal_hook::flag::register_conditional_shutdown(signal, 128 + signal, Arc::clone(&stop))
-            .and_then(|_| signal_hook::flag::register(signal, Arc::clone(&stop)))
-            .map_err(|e| format!("cannot handle stop signals: {e}"))?;
+        // A service manager restarts what exits with an error, so an impatient second
+        // `jbs service stop` must not turn a clean stop into a restart.
+        if !is_running_as_service() {
+            // The order matters: this handler looks at the flag before the next one sets it.
+            signal_hook::flag::register_conditional_shutdown(
+                signal,
+                128 + signal,
+                Arc::clone(&stop),
+            )
+            .map_err(failed)?;
+        }
+        signal_hook::flag::register(signal, Arc::clone(&stop)).map_err(failed)?;
     }
     Ok(stop)
 }

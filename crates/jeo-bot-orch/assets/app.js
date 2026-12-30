@@ -8265,7 +8265,15 @@
     window.history.replaceState(null, "", window.location.pathname);
     hostingUi.usePairing = true;
     hostingUi.pairCode.value = match[1];
-    if (!dom.authOverlay.hidden) showAuthOverlay("");
+    if (!dom.authOverlay.hidden) switchSignInForm();
+  }
+
+  /* Only the form changes: another tab may be signed in, so the stored token stays. */
+  function switchSignInForm() {
+    applyPairingScreen();
+    dom.authError.hidden = true;
+    hostingUi.pairError.hidden = true;
+    focusSignIn();
   }
 
   function applyPairingScreen() {
@@ -8643,7 +8651,7 @@
     hostingUi.pairForm.addEventListener("submit", submitPairing);
     hostingUi.modeToggle.addEventListener("click", function () {
       hostingUi.usePairing = !hostingUi.usePairing;
-      showAuthOverlay("");
+      switchSignInForm();
     });
     takePairCodeFromAddress();
     window.addEventListener("hashchange", takePairCodeFromAddress);

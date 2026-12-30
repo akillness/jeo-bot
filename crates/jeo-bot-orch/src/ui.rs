@@ -2882,7 +2882,7 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
 
     if !caller.is_owner()
         && method == "POST"
-        && !hosting::remote_workspace_allowed(home, ui_state.active_bot.as_deref(), &body)
+        && !hosting::remote_workspace_allowed(home, ui_state.active_bot.as_deref(), path, &body)
     {
         return write_ui_json_scrub(
             stream,
@@ -9848,6 +9848,8 @@ fn handle_ui_channels_remove(
         );
     }
     let _ = ui_state.stop_channel_listener(name);
+    // A later channel of the same name must not start listening by itself.
+    host_loops::remember_listener(home, name, None);
     let orch = make_orch(home, ui_state);
     match orch.channel_remove(name) {
         Ok(true) => {
@@ -16974,6 +16976,7 @@ exit 0
         assert_eq!(http_status(&r_stop), 200, "{r_stop}");
 
         // Clean up channel -> room -> session -> bot
+        host_loops::remember_listener(&home, "ops-slack", Some(30));
         let r_ch_rm = post_json_with_csrf(
             addr,
             "/api/ui/channels/ops-slack/remove",
@@ -16982,6 +16985,7 @@ exit 0
             &json!({}),
         );
         assert_eq!(http_status(&r_ch_rm), 200, "{r_ch_rm}");
+        assert!(host_loops::read_listeners(&home).is_empty());
         let r_room_rm = post_json_with_csrf(
             addr,
             &format!("/api/ui/rooms/{room_id}/remove"),

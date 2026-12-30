@@ -7,8 +7,8 @@
 
 use super::*;
 use jeo_bot_policy::{hmac_sha256, normalize_public_origin, sha256_hex, validate_hosting_config};
-use jeo_bot_types::HostingConfigFile;
-use std::sync::RwLock;
+use jeo_bot_types::{HostingConfigFile, PairedDevice};
+use std::sync::{OnceLock, RwLock};
 
 pub(crate) const UI_DEVICE_COOKIE_NAME: &str = "jeo_ui_device";
 
@@ -20,7 +20,7 @@ const PAIR_ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
 /// 32 symbols without 0, O, 1 and I, so ten of them carry 50 bits.
 const PAIR_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const PAIR_CODE_LEN: usize = 10;
-const DEVICE_CSRF_CONTEXT: &[u8] = b"jeobts paired device csrf v1";
+const DEVICE_CSRF_CONTEXT: &str = "jeobts paired device csrf v1";
 /// How long a device check is reused; a revoke in this process takes effect at once.
 const DEVICE_RECHECK: Duration = Duration::from_secs(1);
 /// A device that was valid stays connected through a short database problem, but not longer.
@@ -114,6 +114,18 @@ impl PublicOrigin {
         })
     }
 
+    /// The public host name with any port or a trailing dot. `is_host` decides what is let in;
+    /// this only makes sure that no spelling of the name counts as local.
+    fn names_public_host(&self, host: &str) -> bool {
+        fn name(authority: &str) -> &str {
+            let name = authority.split(':').next().unwrap_or_default();
+            name.strip_suffix('.').unwrap_or(name)
+        }
+        self.current().is_some_and(|origin| {
+            name(host.trim()).eq_ignore_ascii_case(name(origin.trim_start_matches("https://")))
+        })
+    }
+
     pub(crate) fn is_origin(&self, origin: &str) -> bool {
         self.current()
             .is_some_and(|own| origin.trim().eq_ignore_ascii_case(&own))
@@ -125,7 +137,9 @@ impl PublicOrigin {
         if self.current().is_none() {
             return false;
         }
-        headers.get("host").is_some_and(|h| self.is_host(h))
+        headers
+            .get("host")
+            .is_some_and(|h| self.names_public_host(h))
             || headers.get("origin").is_some_and(|o| self.is_origin(o))
             || [
                 "forwarded",
@@ -231,28 +245,60 @@ pub(crate) fn remote_may_post(path: &str, own_device_id: Option<&str>) -> bool {
 pub(crate) fn remote_workspace_allowed(
     home: &BotHome,
     active_bot: Option<&str>,
+    path: &str,
     body: &[u8],
 ) -> bool {
     let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
         // Not JSON: the handler answers with its own error.
         return true;
     };
-    let wanted = match parsed.get("workspace") {
-        None | Some(Value::Null) => return true,
-        Some(Value::String(s)) if s.trim().is_empty() => return true,
-        Some(Value::String(s)) => s.trim(),
-        Some(_) => return false,
+    let session = path
+        .strip_prefix("/api/ui/sessions/")
+        .and_then(|rest| rest.strip_suffix("/update"))
+        .map(|id| home.open_db().and_then(|db| db.get_session(id)));
+    let session = match session {
+        None => None,
+        // The handler answers for a session that does not exist.
+        Some(Ok(None)) => return true,
+        Some(Ok(found)) => found,
+        Some(Err(_)) => return false,
     };
-    let slug = ["bot", "bot_slug"]
-        .iter()
-        .find_map(|k| parsed.get(*k).and_then(Value::as_str))
-        .or(active_bot)
-        .unwrap_or_default()
-        .trim();
+    let text = |key: &str| {
+        let value = parsed.get(key).and_then(Value::as_str).map(str::trim);
+        value.filter(|s| !s.is_empty())
+    };
+    // Each route reads the bot from its own key and has its own default. Every bot this body
+    // names, and the default when the route's key is missing, must have been given the folder.
+    let creates_for_slug = path == "/api/ui/sessions" && parsed.get("bot_slug").is_some();
+    let key = if session.is_some() || creates_for_slug {
+        "bot_slug"
+    } else {
+        "bot"
+    };
+    let mut bots: Vec<&str> = ["bot", "bot_slug"].iter().filter_map(|k| text(k)).collect();
+    if text(key).is_none() {
+        let default = session.as_ref().map(|s| s.bot_slug.as_str());
+        bots.push(default.or(active_bot).unwrap_or_default());
+    }
+    let wanted = match parsed.get("workspace") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim(),
+        Some(Value::Null | Value::String(_)) => return true,
+        Some(_) => return false,
+        // A session that moves to another bot takes its folder along.
+        None => match session.as_ref().and_then(|s| s.workspace.as_deref()) {
+            Some(kept) if text("bot_slug").is_some() => kept,
+            _ => return true,
+        },
+    };
+    bots.iter()
+        .all(|slug| owner_gave_folder(home, slug, wanted))
+}
+
+fn owner_gave_folder(home: &BotHome, slug: &str, folder: &str) -> bool {
     let Ok(bot) = home.load_bot(slug) else {
         return false;
     };
-    if wanted == bot.workspace || bot.coding_workspace.as_deref() == Some(wanted) {
+    if folder == bot.workspace || bot.coding_workspace.as_deref() == Some(folder) {
         return true;
     }
     home.open_db()
@@ -260,7 +306,7 @@ pub(crate) fn remote_workspace_allowed(
         .is_ok_and(|sessions| {
             sessions
                 .iter()
-                .any(|s| s.workspace.as_deref() == Some(wanted))
+                .any(|s| s.workspace.as_deref() == Some(folder))
         })
 }
 
@@ -353,7 +399,7 @@ impl PairingCodes {
 #[derive(Clone)]
 pub(crate) struct DeviceAuth {
     pub(crate) id: String,
-    /// Derived from the device secret, so the server stores nothing extra for it.
+    /// Derived, so the server stores nothing extra for it (see `HostingState::device_csrf`).
     pub(crate) csrf: String,
     secret_hash: String,
     home: BotHome,
@@ -367,12 +413,20 @@ struct DeviceCheck {
 }
 
 #[derive(Default)]
+struct DeviceChecks {
+    by_secret: BTreeMap<String, DeviceCheck>,
+    /// Ids revoked by this process, for a check that read the database just before.
+    revoked: BTreeSet<String>,
+}
+
+#[derive(Default)]
 pub(crate) struct HostingState {
     pub(crate) public: PublicOrigin,
     codes: Mutex<PairingCodes>,
     /// Recent device checks by secret hash, so an open event stream does not query the
     /// database on every poll.
-    checks: Mutex<BTreeMap<String, DeviceCheck>>,
+    checks: Mutex<DeviceChecks>,
+    csrf_key: OnceLock<String>,
 }
 
 impl HostingState {
@@ -385,7 +439,7 @@ impl HostingState {
         let id = self.active_device_id(home, &secret_hash)?;
         Some(DeviceAuth {
             id,
-            csrf: device_csrf(secret),
+            csrf: self.device_csrf(home, secret)?,
             secret_hash,
             home: home.clone(),
         })
@@ -400,7 +454,7 @@ impl HostingState {
         let now = Instant::now();
         {
             let checks = self.checks.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(c) = checks.get(secret_hash) {
+            if let Some(c) = checks.by_secret.get(secret_hash) {
                 if now.duration_since(c.checked_at) < DEVICE_RECHECK {
                     return c.valid.then(|| c.id.clone());
                 }
@@ -413,13 +467,25 @@ impl HostingState {
             }
             Ok(device)
         });
-        let mut checks = self.checks.lock().unwrap_or_else(|e| e.into_inner());
+        self.settle_check(secret_hash, found, now)
+    }
+
+    /// Remember what the database said at `now`, unless this process revoked the device since.
+    fn settle_check(
+        &self,
+        secret_hash: &str,
+        found: Result<Option<PairedDevice>, StoreError>,
+        now: Instant,
+    ) -> Option<String> {
+        let mut guard = self.checks.lock().unwrap_or_else(|e| e.into_inner());
+        let DeviceChecks { by_secret, revoked } = &mut *guard;
         match found {
-            Ok(Some(device)) => {
-                if checks.len() >= MAX_UI_SESSIONS {
-                    checks.retain(|_, c| now.duration_since(c.checked_at) < DEVICE_DB_ERROR_GRACE);
+            Ok(Some(device)) if !revoked.contains(&device.id) => {
+                if by_secret.len() >= MAX_UI_SESSIONS {
+                    by_secret
+                        .retain(|_, c| now.duration_since(c.checked_at) < DEVICE_DB_ERROR_GRACE);
                 }
-                checks.insert(
+                by_secret.insert(
                     secret_hash.to_string(),
                     DeviceCheck {
                         id: device.id.clone(),
@@ -431,22 +497,45 @@ impl HostingState {
                 Some(device.id)
             }
             // Unknown secrets are not remembered, so made-up cookies cannot fill the map.
-            Ok(None) => {
-                checks.remove(secret_hash);
+            Ok(_) => {
+                by_secret.remove(secret_hash);
                 None
             }
-            Err(_) => checks
+            Err(_) => by_secret
                 .get(secret_hash)
                 .filter(|c| c.valid && now.duration_since(c.last_valid_at) < DEVICE_DB_ERROR_GRACE)
                 .map(|c| c.id.clone()),
         }
     }
 
+    /// CSRF token of a device. The cookie holds the secret and reaches every port of the host
+    /// name, so the key is something only this host has: `daemon.token`. It survives a restart;
+    /// replacing that file means pairing again.
+    fn device_csrf(&self, home: &BotHome, secret: &str) -> Option<String> {
+        let key = match self.csrf_key.get() {
+            Some(key) => key,
+            None => {
+                let key = crate::load_or_create_token(home, None).ok()?;
+                self.csrf_key.get_or_init(|| key)
+            }
+        };
+        let message = format!("{DEVICE_CSRF_CONTEXT}\n{secret}");
+        Some(
+            hmac_sha256(key.as_bytes(), message.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        )
+    }
+
     /// Revoke in the database first, then make every open connection of the device notice.
     pub(crate) fn revoke(&self, home: &BotHome, device_id: &str) -> Result<bool, StoreError> {
         let revoked = home.open_db()?.revoke_paired_device(device_id)?;
         let mut checks = self.checks.lock().unwrap_or_else(|e| e.into_inner());
-        for check in checks.values_mut().filter(|c| c.id == device_id) {
+        if revoked {
+            checks.revoked.insert(device_id.to_string());
+        }
+        for check in checks.by_secret.values_mut().filter(|c| c.id == device_id) {
             check.valid = false;
             check.checked_at = Instant::now();
         }
@@ -461,13 +550,6 @@ impl HostingState {
             }
         }
     }
-}
-
-fn device_csrf(secret: &str) -> String {
-    hmac_sha256(secret.as_bytes(), DEVICE_CSRF_CONTEXT)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 /// `Set-Cookie` value for a UI cookie. `Secure` whenever the request came over https.
@@ -812,13 +894,14 @@ pub(super) fn handle_pair<R: BufRead>(
         .flatten()
         .unwrap_or_default()
         .device_ttl_days;
-    let added = random_hex(32).and_then(|secret| {
-        let device =
-            home.open_db()?
-                .add_paired_device(label, &sha256_hex(secret.as_bytes()), ttl_days)?;
-        Ok((secret, device))
+    let added = random_hex(32).ok().and_then(|secret| {
+        let csrf = ui_state.hosting.device_csrf(home, &secret)?;
+        let hash = sha256_hex(secret.as_bytes());
+        let db = home.open_db().ok()?;
+        let device = db.add_paired_device(label, &hash, ttl_days).ok()?;
+        Some((secret, csrf, device))
     });
-    let Ok((secret, device)) = added else {
+    let Some((secret, csrf, device)) = added else {
         return error(500, "Internal Server Error", "pairing_failed");
     };
     ui_state.hosting.revoke_previous(home, headers);
@@ -840,7 +923,7 @@ pub(super) fn handle_pair<R: BufRead>(
         &json!({
             "ok": true,
             "authenticated": true,
-            "csrf_token": device_csrf(&secret),
+            "csrf_token": csrf,
             "csrf_header": "X-Jeo-Csrf-Token",
             "device": device,
         }),
@@ -939,6 +1022,19 @@ mod tests {
             assert!(!PublicOrigin::default().is_public_request(&headers));
         }
         assert!(!public.is_public_request(&request(&[local])));
+        // Not let in as the public address, and not taken for a local request either.
+        for host in [
+            "team.example.ts.net:8443",
+            "Team.example.ts.net.",
+            "team.example.ts.net.:443",
+        ] {
+            assert!(!public.is_host(host), "{host}");
+            assert!(
+                public.is_public_request(&request(&[("host", host)])),
+                "{host}"
+            );
+        }
+        assert!(!public.is_public_request(&request(&[("host", "x.team.example.ts.net")])));
         for host in [
             "evil.example",
             "team.example.ts.net.evil.example",
@@ -955,6 +1051,26 @@ mod tests {
         ] {
             assert!(!public.is_origin(origin), "{origin}");
         }
+    }
+
+    #[test]
+    fn a_device_check_that_raced_with_a_revoke_does_not_bring_the_device_back() {
+        let base = std::env::temp_dir().join(format!("jeo-bot-revoke-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(base.join("home"));
+        home.init().unwrap();
+        let hash = sha256_hex(b"secret");
+        let db = home.open_db().unwrap();
+        let device = db.add_paired_device("phone", &hash, 1).unwrap();
+        let hosting = HostingState::default();
+        // The database is read, then the owner revokes, then the answer is stored.
+        let read_before = db.find_paired_device_by_hash(&hash);
+        assert!(hosting.revoke(&home, &device.id).unwrap());
+        assert_eq!(
+            hosting.settle_check(&hash, read_before, Instant::now()),
+            None
+        );
+        assert_eq!(hosting.active_device_id(&home, &hash), None);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

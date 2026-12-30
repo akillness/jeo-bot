@@ -171,6 +171,9 @@ echo "codex 1.0.0""#,
     let mut child = Running(
         home.jbs()
             .env("PATH", &path)
+            // As the background service, where a second stop signal must not become an error
+            // exit: launchd would start the host again.
+            .env("JEO_BOT_SERVICE", "1")
             .args(["ui", "--port", &port.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -181,6 +184,8 @@ echo "codex 1.0.0""#,
     run(&["tasks", "submit", "coder", "wait forever"]);
     wait_until("agent start", || started.exists());
     let asked = Instant::now();
+    signal(&child, "-TERM");
+    thread::sleep(Duration::from_millis(500));
     signal(&child, "-TERM");
     let mut status = None;
     wait_until("server stop", || {

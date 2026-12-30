@@ -551,6 +551,7 @@ fn paired_devices_may_only_make_the_listed_changes() {
     assert!(hosting::remote_workspace_allowed(
         &s.home,
         None,
+        "/api/ui/code",
         own.to_string().as_bytes()
     ));
     let task = s.public(
@@ -560,6 +561,81 @@ fn paired_devices_may_only_make_the_listed_changes() {
         Some(&json!({ "bot": "sec", "prompt": "hello from the phone" })),
     );
     assert!(matches!(http_status(&task), 200..=202), "{task}");
+    s.stop();
+}
+
+#[test]
+fn a_paired_device_cannot_move_a_bot_into_the_folder_of_another_bot() {
+    let s = Server::start("folders");
+    let owner = s.owner();
+    s.set_public(&owner, Some(PUBLIC));
+    let (phone, _) = s.pair(&owner, "phone");
+    let own_folder = s.home.load_bot("sec").unwrap().workspace;
+    fs::create_dir_all(s.base.join("other-ws")).unwrap();
+    let foreign = fs::canonicalize(s.base.join("other-ws")).unwrap();
+    let foreign = foreign.to_string_lossy();
+    let made = s.local(
+        "POST",
+        "/api/ui/bots",
+        &owner,
+        Some(
+            &json!({ "name": "Other", "slug": "other", "provider": "mock", "workspace": foreign }),
+        ),
+    );
+    assert_eq!(http_status(&made), 201, "{made}");
+
+    let create = |who: &Browser, body: Value| {
+        http_json_body(&s.local("POST", "/api/ui/sessions", who, Some(&body)))["session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let secs = create(&owner, json!({ "bot": "sec", "title": "mine" }));
+    let others = create(
+        &owner,
+        json!({ "bot": "other", "title": "theirs", "workspace": foreign }),
+    );
+    let update_secs = format!("/api/ui/sessions/{secs}/update");
+    let update_others = format!("/api/ui/sessions/{others}/update");
+    // Every way to name one bot for the check and use another one.
+    for (path, body) in [
+        (
+            "/api/ui/sessions",
+            json!({ "bot": "other", "bot_slug": "sec", "title": "t", "workspace": foreign }),
+        ),
+        (
+            "/api/ui/sessions",
+            json!({ "bot": "other", "bot_slug": 5, "title": "t", "workspace": foreign }),
+        ),
+        (
+            "/api/ui/code",
+            json!({ "bot_slug": "other", "prompt": "hi", "workspace": foreign }),
+        ),
+        (
+            &update_secs,
+            json!({ "bot": "other", "workspace": foreign }),
+        ),
+        (&update_secs, json!({ "workspace": foreign })),
+        // The session would keep the other bot's folder.
+        (&update_others, json!({ "bot_slug": "sec" })),
+    ] {
+        let resp = s.public("POST", path, Some(&phone), Some(&body));
+        assert_eq!(http_status(&resp), 403, "{path} {body}: {resp}");
+        assert!(resp.contains("another folder"), "{path} {body}: {resp}");
+    }
+    // What the owner allowed still works.
+    for (path, body) in [
+        (&update_secs, json!({ "title": "renamed" })),
+        (&update_secs, json!({ "workspace": own_folder })),
+        (&update_others, json!({ "workspace": foreign })),
+        (
+            &update_others,
+            json!({ "workspace": null, "bot_slug": "sec" }),
+        ),
+    ] {
+        let resp = s.public("POST", path, Some(&phone), Some(&body));
+        assert_eq!(http_status(&resp), 200, "{path} {body}: {resp}");
+    }
     s.stop();
 }
 
@@ -653,6 +729,16 @@ fn a_cookie_alone_never_reveals_the_csrf_token() {
     };
     let resp = s.public("POST", "/api/ui/logout", Some(&mixed), Some(&json!({})));
     assert_eq!(http_status(&resp), 403, "{resp}");
+    // The device cookie reaches every port of the host name, so its token must not be something
+    // a reader of the cookie can work out: it depends on a key that only this host has.
+    let secret = phone.cookie.split('=').nth(1).unwrap();
+    let restarted = hosting::HostingState::default();
+    let same_host = restarted.authenticate(&s.home, secret).unwrap();
+    assert_eq!(same_host.csrf, phone.csrf, "stable across a restart");
+    fs::write(s.home.token_path(), "f".repeat(64)).unwrap();
+    let other_key = hosting::HostingState::default();
+    let other_key = other_key.authenticate(&s.home, secret).unwrap();
+    assert_ne!(other_key.csrf, phone.csrf, "derived from the cookie alone");
     // Bearer clients cannot sign in with a form, so they still read it from the state.
     assert!(!fetch_csrf_bearer(s.addr, &s.token).is_empty());
     s.stop();
