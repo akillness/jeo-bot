@@ -828,7 +828,8 @@ mod tests {
             only_me: true,
             owner: "0123456789abcdef0123456789abcdef".into(),
         };
-        let check = |origin: Option<&str>, change: fn(&mut PhoneAccess)| {
+        type Change = fn(&mut PhoneAccess);
+        let check = |origin: Option<&str>, change: Change| {
             let mut phone = good.clone();
             change(&mut phone);
             validate_hosting_config(&HostingConfigFile {
@@ -840,7 +841,7 @@ mod tests {
         let origin = Some("https://my-mac.example.ts.net:8443");
         assert_eq!(check(origin, |_| {}), Ok(()));
         assert_eq!(check(origin, |p| p.owner.clear()), Ok(()));
-        let bad: [(Option<&str>, fn(&mut PhoneAccess)); 10] = [
+        let bad: [(Option<&str>, Change); 10] = [
             (None, |_| {}),
             (Some("https://my-mac.example.ts.net"), |_| {}),
             (Some("https://bots.example.com:8443"), |_| {}),
