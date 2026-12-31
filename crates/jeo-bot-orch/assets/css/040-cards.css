@@ -147,6 +147,12 @@
   font-weight: 600;
 }
 
+@media (max-width: 1023px) {
+  .member-chip {
+    min-height: 44px;
+  }
+}
+
 .member-chip .bot-avatar {
   width: 30px;
   height: 30px;

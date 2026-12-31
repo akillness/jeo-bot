@@ -443,8 +443,7 @@
   }
 
   .name-line .btn,
-  .fold-body .btn,
-  .member-chip {
+  .fold-body .btn {
     min-height: 44px;
   }
 
