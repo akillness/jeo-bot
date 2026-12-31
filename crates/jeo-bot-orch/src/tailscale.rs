@@ -2249,8 +2249,13 @@ mod tests {
         let port = server.local_addr().unwrap().port();
         let here = IpAddr::from(Ipv4Addr::LOCALHOST);
         assert!(something_answers(here, port));
-        drop(server);
-        assert!(!something_answers(here, port));
+        // Nobody listens at the other end of a connection, and while it is open no other test can
+        // get that port.
+        let client = std::net::TcpStream::connect((here, port)).unwrap();
+        assert!(!something_answers(
+            here,
+            client.local_addr().unwrap().port()
+        ));
     }
 
     #[test]
