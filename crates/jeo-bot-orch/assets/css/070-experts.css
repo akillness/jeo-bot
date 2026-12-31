@@ -76,7 +76,8 @@
 /* The bot that a page for experts is about */
 .ev-bot .team-field { max-width: 360px; }
 
-.jev-mode-card .jev-mode-segmented { flex: 1 1 100%; }
+.jev-mode-card .jev-mode-segmented,
+.jev-mode-card .facts { flex: 1 1 100%; }
 
 .jev-mode-card .jev-mode-btn {
   flex: 1 1 0;

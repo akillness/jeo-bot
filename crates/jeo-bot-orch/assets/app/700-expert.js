@@ -370,8 +370,14 @@
     return { off: t("setOff"), shadow: t("setShadow"), advisory: t("setAdvisory"), enforce: t("setEnforce") }[mode] || mode;
   }
 
-  /* `mode` is empty as long as nobody knows it. */
-  function buildJevMode(mode) {
+  /* What JEV is asked can have a mode of its own in the settings file: [what, mode], where it differs. */
+  function jevExceptions(jev) {
+    const own = jev.op_modes && typeof jev.op_modes === "object" ? jev.op_modes : {};
+    return Object.keys(own).filter(function (name) { return own[name] !== jev.mode; }).map(function (name) { return [name, own[name]]; });
+  }
+
+  /* `mode` is empty as long as nobody knows it, also when the settings file cannot be read (`trouble`). */
+  function buildJevMode(mode, exceptions, trouble) {
     const card = holdFocus(el("div", "glass-card jev-mode-card"), "jev-mode");
     const seg = el("div", "jev-mode-segmented");
     seg.setAttribute("role", "group");
@@ -391,6 +397,14 @@
     card.appendChild(seg);
     const means = { off: "jevIsOff", shadow: "jevIsShadow", advisory: "jevIsAdvisory", enforce: "jevIsEnforce" }[mode];
     if (means) card.appendChild(el("p", "jev-mode-means", t(means)));
+    if (trouble) {
+      card.appendChild(el("p", "jev-mode-means", t("jevUnread")));
+      card.appendChild(el("p", "form-hint", trouble));
+    }
+    if (exceptions.length > 0) {
+      card.appendChild(el("p", "jev-mode-means", t("jevExcept")));
+      card.appendChild(makeFacts(exceptions.map(function (own) { return [own[0], jevModeName(own[1])]; })));
+    }
     return card;
   }
 
@@ -520,10 +534,12 @@
   /* The mode on top. Everything that is measured is in one fold below it. */
   function renderJevView(ev) {
     const jev = (ev && ev.jev) ? ev.jev : {};
-    const mode = safeStr(jev.mode);
+    const trouble = safeStr(jev.config_error);
+    const mode = trouble ? "" : safeStr(jev.mode);
+    const exceptions = trouble ? [] : jevExceptions(jev);
     const usable = Boolean(ev) && !ev.error;
     dom.jevModeBadge.hidden = true;
-    const parts = [{ key: "mode", sig: [mode, state.jevModeBusy], build: function () { return buildJevMode(mode); } }];
+    const parts = [{ key: "mode", sig: [mode, exceptions, trouble, state.jevModeBusy], build: function () { return buildJevMode(mode, exceptions, trouble); } }];
     if (usable) {
       parts.push({ key: "numbers", sig: "", build: function () {
         const fold = makeFold("jev-numbers", el("summary", "page-fold-head", t("numbers")), "page-fold");

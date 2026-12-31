@@ -79,6 +79,14 @@
   margin: 0;
 }
 
+.ai-trouble {
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: 14px;
+  color: var(--warn);
+  background: var(--warn-soft);
+}
+
 .ai-choice {
   display: flex;
   flex-direction: column;

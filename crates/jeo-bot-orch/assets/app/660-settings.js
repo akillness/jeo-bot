@@ -1,5 +1,8 @@
-  /* --- Page "settings": one row each with name, state in words and arrow --- */
+  /* --- Page "settings": one row each with name, state in words and arrow ---
+     What the server has not told yet is not said: an empty state, and never "off" or "none". */
   function aiState() {
+    if (state.providersVaultError) return t("setLookAt");
+    if (!state.agents) return "";
     const names = connectedAis();
     if (names.length === 0) return t("setAiNone");
     return names.length === 1 ? tf("setAiOne", { name: names[0] }) : tf("setAiMany", { name: names[0], n: names.length - 1 });
@@ -8,7 +11,8 @@
   function teamState() {
     if (isTeamDirty()) return t("notSaved");
     const live = teamUi.live;
-    if (!live || !live.enabled) return t("setOff");
+    if (!live) return "";
+    if (!live.enabled) return t("setOff");
     const n = teamUi.base ? teamUi.base.workers.length : 0;
     if (n === 0) return t("setOn");
     return tf(n === 1 ? "setTeamOnOne" : "setTeamOn", { bot: botName(live.host_slug), n: n });
@@ -21,7 +25,8 @@
   }
 
   function runState() {
-    const ex = state.executor || {};
+    const ex = state.executor;
+    if (!ex) return "";
     return t(!ex.enabled ? "setWatching" : (ex.dry_run ? "setTest" : "setRunning"));
   }
 
@@ -37,7 +42,10 @@
   }
 
   function jevState(evolve) {
-    return jevModeName(safeStr(evolve.jev && evolve.jev.mode) || "off");
+    const jev = evolve.jev || {};
+    if (jev.config_error) return t("setLookAt");
+    const mode = jevModeName(safeStr(jev.mode));
+    return jevExceptions(jev).length > 0 ? tf("setJevExcept", { mode: mode }) : mode;
   }
 
   function lookState() {
@@ -50,8 +58,9 @@
     const evolve = state.evolve && !state.evolve.error ? state.evolve : null;
     const waiting = evolve ? skillState(evolve) : "";
     const memory = evolve ? memoryState(evolve) : "";
+    const jev = evolve ? jevState(evolve) : "";
     [
-      ["nav-jev-state", aiState(), Boolean(state.agents) && connectedAis().length === 0],
+      ["nav-jev-state", aiState(), Boolean(state.providersVaultError || state.agents) && connectedAis().length === 0],
       ["nav-team-state", teamState(), isTeamDirty()],
       ["nav-channels-state", channelState(), state.channels.some(function (ch) { return !isChannelConnected(ch); })],
       ["nav-look-state", lookState()],
@@ -59,7 +68,7 @@
       ["nav-skills-state", waiting, waiting !== "" && waiting !== t("setQuiet")],
       ["nav-ontology-state", memory, memory === t("setLookAt")],
       ["nav-cua-state", evolve ? t(evolve.cua && evolve.cua.enabled ? "setOn" : "setOff") : ""],
-      ["nav-jev-mode-state", evolve ? jevState(evolve) : ""]
+      ["nav-jev-mode-state", jev, jev === t("setLookAt")]
     ].forEach(function (row) {
       const box = byId(row[0]);
       if (box.textContent !== row[1]) box.textContent = row[1];

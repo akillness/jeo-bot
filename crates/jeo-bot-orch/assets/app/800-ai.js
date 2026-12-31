@@ -30,10 +30,32 @@
   /* --- Page "ai": one row for each AI. A tap opens its form in place, and only one is open --- */
   // `open`: the open row. `order`: the rows as they stood when the page was opened, so that a row
   // does not walk away under the hand when its AI is connected.
-  const aiUi = { open: "", order: [], layer: null };
+  // `failed`: why an AI with a key or an address did not answer the last test. A key that is saved can
+  // still be a wrong one, and the server does not know. `doing`: what is saved, tested or removed now.
+  // `lost`: the list could not be loaded.
+  const aiUi = { open: "", order: [], layer: null, failed: {}, doing: "", lost: false };
 
   function aiName(item) {
     return safeStr(item.display_name || item.agent || item.provider).replace(/ (CLI|\(Local\))$/, "");
+  }
+
+  /* The name of an AI that is reached with a key or an address. */
+  function apiName(id) {
+    const item = state.apiProviders.find(function (p) { return p && p.provider === id; });
+    return item ? aiName(item) : safeStr(id);
+  }
+
+  /* Not while a new key is being saved: the AI has not been asked with it yet. */
+  function apiWorks(ap) {
+    return Boolean(ap && ap.available && !aiUi.failed[ap.provider] && aiUi.doing !== "save:" + ap.provider);
+  }
+
+  /* Why it does not answer, in the words of this page. What nobody foresaw stays as the server says it. */
+  function aiTrouble(text) {
+    const missing = /missing api key env (\S+)/i.exec(text);
+    if (missing) return tf("aiNoVariable", { name: missing[1] });
+    if (/\bHTTP 40[13]\b/.test(text)) return t("aiKeyRefused");
+    return /unreachable|connect|timed out|timeout|dns/i.test(text) ? t("aiNoAnswer") : text;
   }
 
   function agentList() {
@@ -43,7 +65,7 @@
   /* The names of all that can answer now. */
   function connectedAis() {
     return agentList().filter(function (a) { return a.logged_in; })
-      .concat(state.apiProviders.filter(function (p) { return p && p.available; })).map(aiName);
+      .concat(state.apiProviders.filter(apiWorks)).map(aiName);
   }
 
   /* All of them: connected first, then those that need only a sign-in, a key, an address, a program. */
@@ -53,8 +75,9 @@
       return { key: "agent:" + ag.agent, id: safeStr(ag.agent), agent: ag, name: aiName(ag), rank: at, state: ["aiOn", "aiSignIn", "", "", "aiMissing"][at], on: at === 0 };
     }).concat(state.apiProviders.filter(Boolean).map(function (ap) {
       const local = ap.kind === "local";
-      const at = ap.available ? 0 : (local ? 3 : 2);
-      const word = ap.available ? "aiOn" : (ap.configured ? "aiNotReady" : (local ? "aiNotSet" : "aiNeedsKey"));
+      const works = apiWorks(ap);
+      const at = works ? 0 : (local ? 3 : 2);
+      const word = works ? "aiOn" : (ap.configured ? "aiNotReady" : (local ? "aiNotSet" : "aiNeedsKey"));
       return { key: "api:" + ap.provider, id: safeStr(ap.provider), api: ap, name: aiName(ap), rank: at, state: word, on: at === 0 };
     }));
     if (aiUi.order.length === 0) {
@@ -226,7 +249,8 @@
     const kept = function (name, saved) { return typeof draft[name] === "string" ? draft[name] : safeStr(saved); };
     const form = el("form", "ai-body");
     form.noValidate = true;
-    if (ap.configured && !ap.available && ap.availability_reason) form.appendChild(el("p", "form-hint", safeStr(ap.availability_reason)));
+    const trouble = safeStr(aiUi.failed[id] || (ap.available ? "" : ap.availability_reason));
+    if (ap.configured && trouble) form.appendChild(el("p", "ai-trouble", aiTrouble(trouble)));
 
     const known = (Array.isArray(ap.models) && ap.models.length > 0 ? ap.models : [ap.default_model]).map(safeStr);
     const model = makeTextInput("ai-model-name:" + id, "text", kept("model", ap.default_model), t("aiModelName"), function (value) { saveProviderDraft(id, { model: value }); });
@@ -283,7 +307,7 @@
       } else if (body.auth_source === "env_var") body.api_key_env = variable.value.trim();
       saveProviderDraft(id, { model: model.value, base_url: address.value, auth_source: body.auth_source });
       if (variable) saveProviderDraft(id, { api_key_env: variable.value });
-      configureApiProvider(body, key);
+      configureApiProvider(body);
     };
     form.addEventListener("submit", function (e) {
       e.preventDefault();
@@ -297,36 +321,44 @@
   function buildProviderActions(ap, id, local, model) {
     const row = el("div", "provider-actions-row");
     const add = function (name, className, label, onClick) {
-      const button = makeButton("ai-" + name + ":" + id, className + " btn-sm", label, onClick, state.providersBusy);
+      const button = makeButton("ai-" + name + ":" + id, className + " btn-sm", providerButtonText(name, id) || label, onClick, state.providersBusy);
       button.setAttribute("data-provider-action", name);
       row.appendChild(button);
       return button;
     };
-    add("save", "btn-primary", t(state.providersBusy ? "providersSaving" : "providersSaveBtn"), function () {}).type = "submit";
-    if (ap.configured || ap.available || local) add("test", "btn-ghost", t(state.providersBusy ? "providersTesting" : "providersTestBtn"), function () { testApiProvider(id); });
-    if (ap.available && getSelectedBotObj()) {
+    add("save", "btn-primary", "", function () {}).type = "submit";
+    if (ap.configured || ap.available || local) add("test", "btn-ghost", "", function () { testApiProvider(id); });
+    if (apiWorks(ap) && getSelectedBotObj()) {
       add("use-bot", "btn-ghost", tf("aiUseFor", { bot: botName(state.selectedBot) }), function () {
         selectUnifiedProvider({ provider: id, model: model.value.trim() || undefined, bot: state.selectedBot, sync_router: false });
       });
     }
-    if (ap.available) {
+    if (apiWorks(ap)) {
       add("primary", "btn-ghost", t("aiDefault"), function () {
         selectUnifiedProvider({ provider: id, model: model.value.trim() || undefined, sync_router: true });
       });
     }
-    if (ap.configured) add("remove", "btn-ghost", t(state.providersBusy ? "providersRemoving" : "providersRemoveBtn"), function () { removeApiProvider(id); });
+    if (ap.configured) add("remove", "btn-ghost", "", function () { removeApiProvider(id); });
     return row;
   }
 
-  /* While something is saved or tested the form stays as it is, with what was typed. */
-  function updateProviderBusyButtons() {
+  /* Only the button that was pressed says that it works. */
+  function providerButtonText(name, id) {
     const words = {
       save: ["providersSaveBtn", "providersSaving"], test: ["providersTestBtn", "providersTesting"], remove: ["providersRemoveBtn", "providersRemoving"]
-    };
+    }[name];
+    return words ? t(words[aiUi.doing === name + ":" + id ? 1 : 0]) : "";
+  }
+
+  /* While something is saved or tested the form stays as it is, with what was typed.
+     `doing`: what is done to which AI. Empty: nothing any more. */
+  function setProvidersBusy(doing) {
+    aiUi.doing = doing;
+    state.providersBusy = doing !== "";
     dom.agentsRouterSection.querySelectorAll("[data-provider-action]").forEach(function (button) {
+      const text = providerButtonText(button.getAttribute("data-provider-action"), button.closest("[data-provider-card]").getAttribute("data-provider-card"));
       button.disabled = state.providersBusy;
-      const pair = words[button.getAttribute("data-provider-action")];
-      if (pair) button.textContent = t(pair[state.providersBusy ? 1 : 0]);
+      if (text) button.textContent = text;
     });
   }
 
@@ -340,7 +372,7 @@
   function patchApiProvidersGrid(list, rows, force) {
     const sigOf = function (item) {
       const sig = JSON.stringify([
-        state.lang, item.state, item.agent || item.api, state.isOwner, state.selectedBot, botName(state.selectedBot),
+        state.lang, item.state, item.agent || [item.api, aiUi.failed[item.id]], state.isOwner, state.selectedBot, botName(state.selectedBot),
         item.agent ? [state.agentsBusy, state.agents.orca_available] : ""
       ]);
       const row = findAiRow(item.key);
@@ -362,14 +394,17 @@
 
   function renderAiTools(box) {
     const busy = state.agentsBusy;
-    reconcileChildren(box, state.agents ? ["buttons"].concat(connectedAis().length === 0 && state.isOwner ? ["start"] : []) : ["loading"], String, function (name) {
-      return state.lang + name + busy;
+    let parts = [aiUi.lost ? "lost" : "loading"];
+    if (state.agents) parts = connectedAis().length === 0 && state.isOwner && !state.providersVaultError ? ["buttons", "start"] : ["buttons"];
+    else if (aiUi.lost) parts.push("buttons");
+    reconcileChildren(box, parts, String, function (name) {
+      return state.lang + name + busy + Boolean(state.agents);
     }, function (name) {
       if (name === "loading") return el("div", "empty-state", t("detLoading"));
-      if (name === "start") return el("p", "page-lead", t("aiStart"));
+      if (name !== "buttons") return el("p", "page-lead", t(name === "lost" ? "aiLost" : "aiStart"));
       const row = el("div", "page-actions");
       row.appendChild(makeButton("ai-look-again", "btn-ghost btn-sm", t(busy ? "aiLooking" : "aiLookAgain"), refreshAgents, busy));
-      row.appendChild(makeButton("ai-use-all", "btn-ghost btn-sm", t("aiUseAll"), syncAgentsRouter, busy));
+      if (state.agents) row.appendChild(makeButton("ai-use-all", "btn-ghost btn-sm", t("aiUseAll"), syncAgentsRouter, busy));
       return row;
     });
   }
@@ -389,7 +424,7 @@
   function renderAiNumbers(box) {
     const snap = state.agents;
     const agents = agentList();
-    const ready = state.apiProviders.filter(function (p) { return p && p.available; }).length;
+    const ready = state.apiProviders.filter(apiWorks).length;
     const profiles = snap && Array.isArray(snap.ready_router_profiles) ? snap.ready_router_profiles : [];
     const facts = snap ? [
       [t("aiCountSignedIn"), tf("stOf", { a: agents.filter(function (a) { return a.logged_in; }).length, n: agents.length })],
@@ -420,6 +455,7 @@
 
   function applyProvidersPayload(data, opts) {
     if (!data || typeof data !== "object") return;
+    aiUi.lost = false;
     state.providersVaultError = (typeof data.vault_error === "string" && data.vault_error) ? data.vault_error : null;
     if (data.oauth_providers && typeof data.oauth_providers === "object") {
       state.agents = data.oauth_providers;
@@ -441,6 +477,21 @@
     renderSidebar();
     syncStartSteps();
     setConnection();
+    // Its first row says how many are connected.
+    if (isPage("settings")) scheduleRender({ page: true });
+  }
+
+  /* An answer without the list. A key file that cannot be read is told on top of the page. */
+  function takeProvidersError(res, opts) {
+    const text = extractErrMsg(res.data, res.status);
+    const data = res.data && typeof res.data === "object" ? res.data : {};
+    showToast(text, "error");
+    if (data.vault_error || data.oauth_providers || Array.isArray(data.oauth_agents)) {
+      applyProvidersPayload(Object.assign({}, data, { vault_error: safeStr(data.vault_error || text), api_providers: [] }), opts);
+    } else if (!state.agents) {
+      aiUi.lost = true;
+      renderAgentsSection(opts);
+    }
   }
 
   async function loadProviders(forceRefresh, opts) {
@@ -457,19 +508,7 @@
       const res = await apiFetch("/api/ui/providers" + query);
       if (seq !== state.providersFetchSeq) return;
       if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-      if (!res.ok) {
-        const errMsg = extractErrMsg(res.data, res.status);
-        showToast(errMsg, "error");
-        if (res.data && typeof res.data === "object" && (res.data.vault_error || res.data.oauth_providers || Array.isArray(res.data.oauth_agents))) {
-          applyProvidersPayload(Object.assign({}, res.data, { vault_error: safeStr(res.data.vault_error || errMsg), api_providers: [] }), opts);
-        } else if (!state.agents) {
-          state.providersVaultError = errMsg;
-          state.apiProviders = [];
-          state.agents = { agents: [], logged_in_agents: [], orca_available: false, total_available_models: 0, ready_router_profiles: [] };
-          renderAgentsSection(opts);
-        }
-        return;
-      }
+      if (!res.ok) { takeProvidersError(res, opts); return; }
       state.lastProvidersAt = Date.now();
       state.providersStale = false;
       applyProvidersPayload(res.data, opts);
@@ -482,75 +521,94 @@
     }
   }
 
-  async function configureApiProvider(payload, keyInputEl) {
+  /* Ask the AI itself, with the key or the address that is saved. */
+  function askApiProvider(id) {
+    return apiFetch("/api/ui/providers/test", { method: "POST", body: { provider: id, timeout_ms: 3000 } });
+  }
+
+  /* Remember how the test ended. Returns why it does not answer. Empty: it answers, or nobody knows. */
+  function takeTest(id, res) {
+    if (!res.ok || !res.data) return "";
+    delete aiUi.failed[id];
+    if (res.data.ok === true) return "";
+    aiUi.failed[id] = safeStr(res.data.result && res.data.result.message) || t("aiNotReady");
+    return aiTrouble(aiUi.failed[id]);
+  }
+
+  /* A key that is saved can still be a wrong one: the AI is asked at once, before the page says how it stands. */
+  async function configureApiProvider(payload) {
     if (state.providersBusy) return;
-    state.providersBusy = true;
-    updateProviderBusyButtons();
+    const id = payload.provider;
+    setProvidersBusy("save:" + id);
     let res = null;
+    let test = null;
     try {
       res = await apiFetch("/api/ui/providers/configure", { method: "POST", body: payload });
+      if (res.ok) test = await askApiProvider(id);
     } finally {
-      state.providersBusy = false;
-      if (keyInputEl) keyInputEl.value = "";
-      updateProviderBusyButtons();
+      setProvidersBusy("");
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
-    clearProviderDraft(payload.provider);
-    if (res.data && res.data.providers) applyProvidersPayload(res.data.providers, { forceCard: payload.provider });
-    else await loadProviders(false, { forceCard: payload.provider });
-    showToast(t("providersToastSaved") + safeStr(payload.provider), "success");
+    clearProviderDraft(id);
+    // The key is saved now, so it must not stand in the page any longer. The form may be a new one since.
+    const row = findAiRow("api:" + id);
+    const typed = row ? row.querySelector("input[type='password']") : null;
+    if (typed && typed.value.trim() === payload.api_key) typed.value = "";
+    const trouble = takeTest(id, test);
+    await showProviders(test.ok ? test : res, id);
+    if (trouble) showToast(t("aiSavedOnly") + trouble, "error");
+    else showToast(t("providersToastSaved") + apiName(id), "success");
   }
 
-  async function removeApiProvider(providerId) {
-    if (state.providersBusy) return;
-    state.providersBusy = true;
-    updateProviderBusyButtons();
-    let res = null;
-    try {
-      res = await apiFetch("/api/ui/providers/remove", { method: "POST", body: { provider: providerId, sync_router: true } });
-    } finally {
-      state.providersBusy = false;
-      updateProviderBusyButtons();
-    }
-    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
-    clearProviderDraft(providerId);
-    if (res.data && res.data.providers) applyProvidersPayload(res.data.providers, { forceCard: providerId });
-    else await loadProviders(false, { forceCard: providerId });
-    showToast(t("providersToastRemoved") + safeStr(providerId), "success");
+  /* `id`: the AI that was saved, tested or removed. Its form shows what the server says now. */
+  async function showProviders(res, id) {
+    if (res.data && res.data.providers) applyProvidersPayload(res.data.providers, { forceCard: id });
+    else await loadProviders(false, { forceCard: id });
   }
 
-  async function testApiProvider(providerId) {
+  async function removeApiProvider(id) {
     if (state.providersBusy) return;
-    state.providersBusy = true;
-    updateProviderBusyButtons();
+    setProvidersBusy("remove:" + id);
     let res = null;
     try {
-      res = await apiFetch("/api/ui/providers/test", { method: "POST", body: { provider: providerId, timeout_ms: 3000 } });
+      res = await apiFetch("/api/ui/providers/remove", { method: "POST", body: { provider: id, sync_router: true } });
     } finally {
-      state.providersBusy = false;
-      updateProviderBusyButtons();
+      setProvidersBusy("");
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
-    if (res.data && res.data.providers) applyProvidersPayload(res.data.providers, { forceCard: providerId });
-    else await loadProviders(false, { forceCard: providerId });
-    const testRes = res.data && res.data.result ? res.data.result : null;
-    const msg = testRes && testRes.message ? safeStr(testRes.message) : safeStr(providerId);
-    showToast(t(res.data && res.data.ok === true ? "providersToastTestOk" : "providersToastTestFail") + msg, res.data && res.data.ok === true ? "success" : "error");
+    clearProviderDraft(id);
+    delete aiUi.failed[id];
+    await showProviders(res, id);
+    showToast(t("providersToastRemoved") + apiName(id), "success");
+  }
+
+  async function testApiProvider(id) {
+    if (state.providersBusy) return;
+    setProvidersBusy("test:" + id);
+    let res = null;
+    try {
+      res = await askApiProvider(id);
+    } finally {
+      setProvidersBusy("");
+    }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    const trouble = takeTest(id, res);
+    await showProviders(res, id);
+    if (trouble) showToast(t("providersToastTestFail") + trouble, "error");
+    else showToast(t("providersToastTestOk") + apiName(id), "success");
   }
 
   async function selectUnifiedProvider(payload) {
     if (state.providersBusy) return;
-    state.providersBusy = true;
-    updateProviderBusyButtons();
+    setProvidersBusy("select:" + payload.provider);
     let res = null;
     try {
       res = await apiFetch("/api/ui/providers/select", { method: "POST", body: payload });
     } finally {
-      state.providersBusy = false;
-      updateProviderBusyButtons();
+      setProvidersBusy("");
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
@@ -558,7 +616,7 @@
     if (res.data && res.data.providers) applyProvidersPayload(res.data.providers);
     else await loadProviders(false, { force: true });
     const sel = res.data && res.data.selection ? res.data.selection : payload;
-    showToast(t("providersToastSelected") + safeStr(sel.provider) + "/" + safeStr(sel.model || ""), "success");
+    showToast(t("providersToastSelected") + [apiName(sel.provider), safeStr(sel.model)].filter(Boolean).join(" / "), "success");
     if (payload.bot) checkChannelsOf(payload.bot);
   }
 
@@ -573,7 +631,7 @@
       state.agentsBusy = false;
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderAgentsSection(); return; }
+    if (!res.ok) { takeProvidersError(res); renderAgentsSection(); return; }
     applyProvidersPayload(res.data);
     showToast(t("agentsToastRefreshed"), "success");
   }

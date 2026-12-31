@@ -236,9 +236,9 @@ test("a key that is being typed for an AI stays while live data arrives", () => 
   let held = true;
   const { page, texts } = pageParts([
     ...BASICS, ...LISTS, "patchApiProvidersGrid", "aiRows", "aiName", "agentList", "findAiRow", "paintAiState", "buildAiRow", "buildApiProviderCard", "makeTextInput", "keySource",
-    "saveProviderDraft", "makeField", "buildProviderActions", "isAiRowHeld", "holdFocus"
+    "saveProviderDraft", "makeField", "buildProviderActions", "isAiRowHeld", "holdFocus", "apiWorks", "providerButtonText"
   ], {
-    ...lists(), state, aiUi: { open: "", order: [], layer: null }, dom: { agentsRouterSection: box }, isCardHeld: () => held, holdsBubble: () => false,
+    ...lists(), state, aiUi: { ...pageConst("aiUi"), failed: {} }, dom: { agentsRouterSection: box }, isCardHeld: () => held, holdsBubble: () => false,
     getSelectedBotObj: () => null, addName: () => null, isTerminalState: () => true
   });
   page.patchApiProvidersGrid(box, page.aiRows(), "");
@@ -266,14 +266,100 @@ test("the AIs that can answer come first, and no row walks away while the page i
     agents: { agents: [agent("missing", {}), agent("signed-out", { installed: true }), agent("ready", { installed: true, logged_in: true })] },
     apiProviders: [{ provider: "key", kind: "remote" }, { provider: "local", kind: "local" }]
   };
-  const aiUi = { open: "", order: [], layer: null };
-  const { page } = pageParts(["aiRows", "aiName", "agentList", "safeStr"], { state, aiUi });
+  const aiUi = { ...pageConst("aiUi"), failed: {} };
+  const { page } = pageParts(["aiRows", "aiName", "agentList", "safeStr", "apiWorks"], { state, aiUi });
   const names = () => page.aiRows().map((row) => row.id);
   assert.deepEqual(names(), ["ready", "signed-out", "key", "local", "missing"]);
   state.agents.agents[0] = agent("missing", { installed: true, logged_in: true });
   assert.deepEqual(names(), ["ready", "signed-out", "key", "local", "missing"]);
   aiUi.order = [];
   assert.deepEqual(names(), ["missing", "ready", "signed-out", "key", "local"], "opened again they are sorted again");
+});
+
+test("an AI with a wrong key is not called connected, and the key does not stay in the page", async () => {
+  const provider = { provider: "openai", display_name: "OpenAI", kind: "remote", available: true, configured: true };
+  const state = { apiProviders: [provider], agents: { agents: [] }, providersBusy: false, providerDrafts: { openai: {} } };
+  const aiUi = { ...pageConst("aiUi"), failed: {} };
+  const row = new PageNode("details");
+  const field = Object.assign(row.appendChild(new PageNode("input")), { type: "password", value: " made-up-key " });
+  row.querySelector = () => field;
+  const toasts = [];
+  const asked = [];
+  const providers = { api_providers: [provider] };
+  let test = { ok: true, status: 200, data: { ok: false, result: { message: "HTTP 401 from provider 'openai'" }, providers } };
+  const { page, texts } = pageParts([
+    ...BASICS, "configureApiProvider", "removeApiProvider", "testApiProvider", "askApiProvider", "takeTest", "showProviders", "aiTrouble", "apiName", "aiName", "apiWorks", "connectedAis", "agentList",
+    "clearProviderDraft"
+  ], {
+    state, aiUi, setProvidersBusy: (doing) => { aiUi.doing = doing; }, findAiRow: () => row, showToast: (text, kind) => toasts.push([text, kind]),
+    applyProvidersPayload: () => { assert.equal(field.value === " made-up-key ", false, "the new form must not take the saved key along"); },
+    apiFetch: async (path, options) => { asked.push([path.split("/").pop(), aiUi.doing, options.body.api_key]); return path.endsWith("/test") ? test : { ok: true, status: 200, data: { providers } }; }
+  });
+  await page.configureApiProvider({ provider: "openai", api_key: "made-up-key" });
+  assert.deepEqual(asked, [["configure", "save:openai", "made-up-key"], ["test", "save:openai", undefined]]);
+  assert.deepEqual(page.connectedAis(), []);
+  assert.deepEqual(toasts, [[texts.aiSavedOnly + texts.aiKeyRefused, "error"]]);
+  test = { ok: true, status: 200, data: { ok: true, providers } };
+  await page.testApiProvider("openai");
+  assert.deepEqual([page.connectedAis(), toasts.at(-1)], [["OpenAI"], [`${texts.providersToastTestOk}OpenAI`, "success"]]);
+  aiUi.failed.openai = "HTTP 401";
+  await page.removeApiProvider("openai");
+  assert.deepEqual({ ...aiUi.failed }, {}, "a new key starts anew");
+  for (const [said, shown] of [["missing API key env MY_KEY", texts.aiNoVariable.replace("{name}", "MY_KEY")], ["ollama configured but unreachable", texts.aiNoAnswer], ["disabled", "disabled"]]) assert.equal(page.aiTrouble(said), shown);
+});
+
+test("only the button that was pressed says that it works", () => {
+  const state = {};
+  const box = new PageNode("div");
+  const words = {};
+  const aiUi = { ...pageConst("aiUi") };
+  const { page, texts } = pageParts([...BASICS, "setProvidersBusy", "providerButtonText"], { state, aiUi, dom: { agentsRouterSection: box } });
+  for (const id of ["openai", "gemini"]) {
+    for (const name of ["save", "remove", "primary"]) {
+      const button = words[`${name}:${id}`] = box.appendChild(new PageNode("button"));
+      button.setAttribute("data-provider-action", name);
+      button.closest = () => ({ getAttribute: () => id });
+      button.textContent = name;
+    }
+  }
+  const said = () => Object.values(words).map((button) => button.textContent);
+  page.setProvidersBusy("save:openai");
+  assert.deepEqual(said(), [texts.providersSaving, texts.providersRemoveBtn, "primary", texts.providersSaveBtn, texts.providersRemoveBtn, "primary"]);
+  assert.ok(Object.values(words).every((button) => button.disabled) && state.providersBusy);
+  page.setProvidersBusy("");
+  assert.ok(Object.values(words).every((button) => !button.disabled) && !state.providersBusy);
+  assert.equal(words["save:openai"].textContent, texts.providersSaveBtn);
+});
+
+test("a key file that cannot be read is told on top of the page, also after Look again", async () => {
+  const state = { agentsBusy: false, agents: { agents: [] } };
+  const applied = [];
+  const { page } = pageParts([...BASICS, "refreshAgents", "takeProvidersError"], {
+    state, aiUi: { lost: false }, applyProvidersPayload: (data) => applied.push(data), extractErrMsg: (data) => (data ? data.error : "no network"),
+    apiFetch: async () => ({ ok: false, status: 500, data: { error: "broken", vault_error: "line 1", oauth_agents: [] } })
+  });
+  await page.refreshAgents();
+  assert.deepEqual([applied.length, applied[0].vault_error, applied[0].api_providers.length], [1, "line 1", 0]);
+  state.agents = null;
+  page.takeProvidersError({ ok: false, status: 0, data: null });
+  assert.equal(applied.length, 1, "no answer says nothing about the key file");
+});
+
+test("Settings says nothing about what the server has not told yet, and nothing false", () => {
+  const state = { agents: null, apiProviders: [], providersVaultError: null, executor: null };
+  const teamUi = { live: null, base: null };
+  const { page, texts } = pageParts([...BASICS, "aiState", "teamState", "runState", "jevState", "jevModeName", "jevExceptions", "connectedAis", "agentList", "apiWorks", "aiName"], {
+    state, teamUi, aiUi: { failed: {} }, isTeamDirty: () => false
+  });
+  assert.deepEqual([page.aiState(), page.teamState(), page.runState(), page.jevState({})], ["", "", "", ""]);
+  Object.assign(state, { agents: { agents: [] }, executor: { enabled: false } });
+  teamUi.live = { enabled: false };
+  assert.deepEqual([page.aiState(), page.teamState(), page.runState(), page.jevState({ jev: { mode: "off" } })], [texts.setAiNone, texts.setOff, texts.setWatching, texts.setOff]);
+  state.providersVaultError = "broken";
+  assert.equal(page.aiState(), texts.setLookAt);
+  assert.equal(page.jevState({ jev: { mode: "off", config_error: "broken" } }), texts.setLookAt);
+  assert.equal(page.jevState({ jev: { mode: "off", op_modes: { review: "off" } } }), texts.setOff);
+  assert.equal(page.jevState({ jev: { mode: "off", op_modes: { review: "enforce" } } }), texts.setJevExcept.replace("{mode}", texts.setOff));
 });
 
 test("a page for experts can be about another bot than the chat, until another chat is opened", async () => {
@@ -297,10 +383,13 @@ test("a page for experts can be about another bot than the chat, until another c
 
 test("no JEV mode is shown as chosen as long as nobody knows it", () => {
   const state = { jevModeBusy: false };
-  const { page, texts } = pageParts([...BASICS, "buildJevMode", "jevModeName", "holdFocus"], { state, document: pageDocument(), JEV_MODES: pageConst("JEV_MODES"), explain: () => new PageNode("p") });
-  const pressed = (mode) => page.buildJevMode(mode).querySelectorAll("[data-jev-mode]").filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.textContent);
+  const { page, texts } = pageParts([...BASICS, "buildJevMode", "jevModeName", "holdFocus", "makeFacts"], { state, document: pageDocument(), JEV_MODES: pageConst("JEV_MODES"), explain: () => new PageNode("p") });
+  const pressed = (mode) => page.buildJevMode(mode, [], "").querySelectorAll("[data-jev-mode]").filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.textContent);
   assert.deepEqual([pressed(""), pressed("shadow")], [[], [texts.setShadow]]);
-  assert.ok(page.buildJevMode("shadow").textContent.includes(texts.jevIsShadow));
+  assert.ok(page.buildJevMode("shadow", [], "").textContent.includes(texts.jevIsShadow));
+  const own = page.buildJevMode("off", [["review", "enforce"]], "").textContent;
+  assert.ok(own.includes(texts.jevExcept) && own.includes(`review${texts.setEnforce}`), "what has a mode of its own is named");
+  assert.ok(page.buildJevMode("", [], "line 3").textContent.endsWith(`${texts.jevUnread}line 3`));
 });
 
 test("a page is not drawn again under a finger that presses a button of it", () => {
