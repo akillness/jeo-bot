@@ -47,6 +47,9 @@
     return sess ? String(sess.id) : key;
   }
 
+  // The row of the list that page "about" was opened for, "" once it is left.
+  let aboutRow = "";
+
   /* The button that was pressed is not there any more: the focus goes on at `action`, or at the title. */
   function goOnAt(action) {
     if (!state.page) return;
@@ -55,9 +58,10 @@
     if (document.activeElement === document.body) dom.popupTitle.focus({ preventScroll: true });
   }
 
-  /* What the page was about is gone. */
+  /* What the page was about is gone. Another chat must not appear in its place. */
   function leaveAbout() {
-    if (!isPage("about")) return;
+    if (!isPage("about") || !aboutRow) return;
+    aboutRow = "";
     if (topLayer().arg) backPopup();
     else closePopup();
   }
@@ -80,10 +84,15 @@
     return state.sessions.filter(function (s) { return s.kind === "direct" && s.bot_slug === slug && s.status !== "archived"; }).sort(lastUsedFirst);
   }
 
+  /* The archive as it was loaded, without what was taken out of it somewhere else in the meantime. */
+  function storedArchive() {
+    const active = new Set(state.sessions.map(function (s) { return String(s.id); }));
+    return state.archivedSessions.filter(function (s) { return !active.has(String(s.id)); });
+  }
+
   /* How many conversations of this row are stored, with the archived ones. */
   function countEarlier(row) {
-    const active = state.sessions.filter(function (s) { return s.status !== "archived"; });
-    return active.concat(state.archivedSessions).filter(function (s) { return rowOfSession(s) === row; }).length;
+    return state.sessions.concat(storedArchive()).filter(function (s) { return rowOfSession(s) === row; }).length;
   }
 
   function makeAllRow(chat) {
@@ -168,9 +177,15 @@
       if (ch) parts.push(["channel", [ch, confirm, getRoomById(ch.room_id)], function () { return aboutSection(t("aboutChannel"), [buildChannelCard(ch)]); }]);
       here();
     }
-    // A group or a channel has one conversation. When it was archived there are more.
+    // A group or a channel has one conversation. There are more when it was archived, or for single threads.
     const count = countEarlier(chat.row);
-    if (chat.kind !== "bot" && count > (chat.session ? 1 : 0)) parts.push(["all", [count], function () { return aboutSection(t("aboutEarlier"), [makeLinkList([makeAllRow(chat)])]); }]);
+    const isThread = Boolean(chat.channel && chat.session && chat.session.external_thread_id);
+    if (chat.kind !== "bot" && (isThread || count > (chat.session ? 1 : 0))) {
+      parts.push(["all", [count, isThread], function () {
+        const rows = isThread ? [makeLinkRow("about-main", t("aboutMain"), "", function () { openChat(chat.row); })] : [];
+        return aboutSection(t("aboutEarlier"), [makeLinkList(rows.concat(count > 1 || !chat.session ? [makeAllRow(chat)] : []))]);
+      }]);
+    }
     return parts;
   }
 
@@ -185,18 +200,26 @@
   function renderAbout(arg) {
     if (isAboutInUse()) { state.dirty.page = true; return; }
     const chat = chatInfo(aboutKey(arg));
+    if (!aboutRow) return;
+    if (!chat || chat.row !== aboutRow) {
+      // For a group it is said already.
+      if (aboutRow.indexOf("room:") !== 0) showToast(t("aboutGone"), "warn");
+      leaveAbout();
+      return;
+    }
     reconcileChildren(dom.pgAbout, chat ? aboutParts(chat) : [], function (part) { return part[0]; }, function (part) {
       return JSON.stringify([state.lang, state.isOwner, chat.key, part[1]]);
     }, function (part) { return part[2](); });
   }
 
   PAGES.about = {
-    size: "page", node: "pg-about", marks: ["sidebar", "sessions", "channels", "team"],
+    size: "page", node: "pg-about", marks: ["sidebar", "sessions", "channels", "chat", "team"],
     title: function (arg) {
       const chat = chatInfo(aboutKey(arg));
       return chat ? chat.name : t("title");
     },
-    open: function () {
+    open: function (arg) {
+      aboutRow = (chatInfo(aboutKey(arg)) || {}).row || "";
       loadOrch();
       loadArchivedSessions();
       loadTeam();

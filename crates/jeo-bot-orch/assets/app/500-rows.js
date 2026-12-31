@@ -31,6 +31,7 @@
       rowGroup: "Group",
       rowMore: "More for: {name}",
       roomGone: "This group was removed somewhere else.",
+      aboutGone: "This was removed somewhere else.",
       firstChat: "First conversation",
       aboutHere: "This conversation",
       aboutName: "Name of the conversation",
@@ -85,14 +86,15 @@
       aboutMention: "Answers only messages with an @mention",
       aboutChannelId: "Channel ID: {id}",
       aboutAnswers: "{bot} answers here",
+      aboutMain: "Conversation for the whole channel",
       startAgain: "Start again from now",
       startAgainNote: "Messages that wait now get no answer.",
       more: "More",
       channelMissing: "Not connected yet. JeoBts does not find these variables on this computer: {names}.",
       channelNoWay: "Not connected yet. To hear new messages it needs a bot token and a channel ID.",
+      channelNoPost: "Not connected yet. To post a message it needs a bot token and a channel ID, or a webhook.",
       sessionConfirmDelete: "Delete it for good",
       sessionToastUpdated: "Saved.",
-      channelNoPost: "Not connected yet. To post a message it needs a bot token and a channel ID, or a webhook.",
       sessionToastDeleted: "The conversation is deleted.",
       sessionRoomMembersErr: "Choose at least one bot.",
       botConfirmRemove: "Delete it and its memory",
@@ -109,9 +111,9 @@
       roomToastRemoved: "The group is removed.",
       roomToastPosted: "Sent to the group.",
       roomToastNobody: "Sent, but nobody answers, because no bot was called. Write for example {bot}.",
+      roomUsedErr: "This group still answers in {channels}. Choose another group there, or remove the connection first.",
       channelsEmpty: "No channel is connected yet.",
       connectChannelBtn: "Connect Slack or Discord",
-      roomUsedErr: "This group still answers in {channels}. Choose another group there, or remove the connection first.",
       channelEdit: "Edit the connection",
       channelEditTitle: "Edit the connection",
       channelRemove: "Remove the connection",
@@ -169,19 +171,19 @@
       channelSecurityNote: "Never type a token or a password here. JeoBts only stores the name of the environment variable that holds it.",
       ccName: "Name of the connection",
       ccNameTip: "Only you see it. Small letters, digits and dashes, for example team-news.",
-      ccBot: "Bot that answers",
-      ccChannelId: "Channel ID",
       ccNameErr: "Use only small letters from a to z, digits and dashes, for example team-news.",
       ccNameTakenErr: "Another connection has this name.",
+      ccBot: "Bot that answers",
+      ccChannelId: "Channel ID",
       ccChannelIdTip_slack: "Open the details of the channel in Slack. The ID stands at the very bottom.",
       ccChannelIdTip_discord: "Turn on Developer Mode in Discord, then right-click the channel and choose Copy Channel ID.",
-      ccTokenEnv: "Variable with the bot token",
-      ccTokenTip: "With the token and the channel ID the bot can hear new messages and answer them.",
       ccIdErr_slack: "The ID of a Slack channel has only capital letters and digits, for example C0123456789.",
       ccIdErr_discord: "The ID of a Discord channel has only digits, for example 123456789012345678.",
+      ccTokenEnv: "Variable with the bot token",
+      ccTokenTip: "With the token and the channel ID the bot can hear new messages and answer them.",
+      ccEnvErr: "Enter the name of the variable, for example {name}, and never the secret itself.",
       ccAllowedUsers: "Who may ask",
       ccAllowedUsersPlaceholder: "everyone, or IDs: U01, U02",
-      ccEnvErr: "Enter the name of the variable, for example {name}, and never the secret itself.",
       ccRequireMention: "Answer only messages with an @mention (of anyone)",
       ccMore: "Webhooks and groups",
       ccWebhookEnv: "Variable with the webhook address",
@@ -200,9 +202,9 @@
       scTitleExample: "Questions about the release",
       scThread: "ID of the thread",
       scThreadTip: "What you post from this conversation goes into this thread. Empty: into the channel.",
+      scThreadErr: "The ID of a thread has only digits, for example {name}.",
       createSessionSubmit: "Open the conversation",
       modelAuto: "Automatic",
-      scThreadErr: "The ID of a thread has only digits, for example {name}.",
       thinkAuto: "Automatic",
       thinkOff: "Off",
       thinkLow: "Short",
@@ -218,9 +220,9 @@
       listSearchNote: "이름과 최근 메시지에서만 찾습니다.",
       listNothing: "찾은 것이 없습니다.",
       listNobody: "아직 봇이 없습니다.",
+      noBotErr: "먼저 봇을 추가하세요.",
       listShow: "골라 보기",
       listAll: "전체",
-      noBotErr: "먼저 봇을 추가하세요.",
       listBots: "봇",
       listGroups: "단체 대화",
       listChannels: "채널",
@@ -242,6 +244,7 @@
       rowGroup: "단체 대화",
       rowMore: "더 보기: {name}",
       roomGone: "이 단체 대화는 다른 곳에서 삭제되었습니다.",
+      aboutGone: "다른 곳에서 제거되었습니다.",
       firstChat: "첫 대화",
       aboutHere: "이 대화",
       aboutName: "대화 이름",
@@ -296,16 +299,17 @@
       aboutMention: "@멘션이 있는 메시지에만 답함",
       aboutChannelId: "채널 ID: {id}",
       aboutAnswers: "{bot} 봇이 답합니다",
+      aboutMain: "채널 전체의 대화",
       startAgain: "지금부터 다시 받기",
       startAgainNote: "지금 기다리는 메시지에는 답하지 않습니다.",
       more: "더 보기",
       channelMissing: "아직 연결되지 않았습니다. 이 컴퓨터에서 찾지 못한 환경 변수: {names}.",
       channelNoWay: "아직 연결되지 않았습니다. 새 메시지를 받으려면 봇 토큰과 채널 ID가 필요합니다.",
+      channelNoPost: "아직 연결되지 않았습니다. 메시지를 올리려면 봇 토큰과 채널 ID, 또는 웹훅이 필요합니다.",
       sessionConfirmDelete: "완전히 삭제",
       sessionToastUpdated: "저장했습니다.",
       sessionToastDeleted: "대화를 삭제했습니다.",
       sessionRoomMembersErr: "봇을 하나 이상 고르세요.",
-      channelNoPost: "아직 연결되지 않았습니다. 메시지를 올리려면 봇 토큰과 채널 ID, 또는 웹훅이 필요합니다.",
       botConfirmRemove: "봇과 기억 모두 삭제",
       botToastCreated: "봇을 추가했습니다: ",
       botToastPaused: "봇을 일시정지했습니다: ",
@@ -320,11 +324,11 @@
       roomToastRemoved: "단체 대화를 삭제했습니다.",
       roomToastPosted: "단체 대화에 보냈습니다.",
       roomToastNobody: "보냈지만 부른 봇이 없어 아무도 답하지 않습니다. 예를 들어 {bot}처럼 쓰세요.",
+      roomUsedErr: "이 단체 대화가 아직 {channels}에서 답합니다. 거기에서 다른 단체 대화를 고르거나 먼저 연결을 제거하세요.",
       channelsEmpty: "아직 연결된 채널이 없습니다.",
       connectChannelBtn: "Slack · Discord 연결",
       channelEdit: "연결 수정",
       channelEditTitle: "연결 수정",
-      roomUsedErr: "이 단체 대화가 아직 {channels}에서 답합니다. 거기에서 다른 단체 대화를 고르거나 먼저 연결을 제거하세요.",
       channelRemove: "연결 제거",
       channelConfirmRemove: "지금 제거",
       channelRecentEvents: "최근 이벤트",
@@ -380,21 +384,21 @@
       channelSecurityNote: "토큰이나 비밀번호를 여기에 입력하지 마세요. JeoBts는 그 값이 든 환경 변수의 이름만 저장합니다.",
       ccName: "연결 이름",
       ccNameTip: "나만 보는 이름입니다. 영문 소문자, 숫자, 하이픈만 쓰세요. 예: team-news",
+      ccNameErr: "영문 소문자, 숫자, 하이픈만 쓸 수 있습니다. 예: team-news",
+      ccNameTakenErr: "이 이름을 쓰는 연결이 이미 있습니다.",
       ccBot: "답하는 봇",
       ccChannelId: "채널 ID",
       ccChannelIdTip_slack: "Slack에서 채널 세부정보를 여세요. 맨 아래에 ID가 있습니다.",
       ccChannelIdTip_discord: "Discord에서 개발자 모드를 켜고 채널을 오른쪽 클릭해 채널 ID 복사를 누르세요.",
-      ccNameErr: "영문 소문자, 숫자, 하이픈만 쓸 수 있습니다. 예: team-news",
-      ccNameTakenErr: "이 이름을 쓰는 연결이 이미 있습니다.",
-      ccTokenEnv: "봇 토큰이 든 환경 변수",
-      ccTokenTip: "토큰과 채널 ID가 있으면 봇이 새 메시지를 받고 답할 수 있습니다.",
-      ccAllowedUsers: "질문할 수 있는 사람",
-      ccAllowedUsersPlaceholder: "모두, 또는 ID: U01, U02",
       ccIdErr_slack: "Slack 채널 ID는 영문 대문자와 숫자로 되어 있습니다. 예: C0123456789",
       ccIdErr_discord: "Discord 채널 ID는 숫자로만 되어 있습니다. 예: 123456789012345678",
+      ccTokenEnv: "봇 토큰이 든 환경 변수",
+      ccTokenTip: "토큰과 채널 ID가 있으면 봇이 새 메시지를 받고 답할 수 있습니다.",
+      ccEnvErr: "비밀 값이 아니라 환경 변수의 이름을 입력하세요. 예: {name}",
+      ccAllowedUsers: "질문할 수 있는 사람",
+      ccAllowedUsersPlaceholder: "모두, 또는 ID: U01, U02",
       ccRequireMention: "@멘션이 있는 메시지에만 답하기 (누구를 멘션하든)",
       ccMore: "웹훅과 단체 대화",
-      ccEnvErr: "비밀 값이 아니라 환경 변수의 이름을 입력하세요. 예: {name}",
       ccWebhookEnv: "웹훅 주소가 든 환경 변수",
       ccWebhookTip: "웹훅만으로는 채널에 올릴 수만 있고 읽을 수는 없습니다.",
       ccPubkeyEnv: "공개키가 든 환경 변수",
@@ -411,11 +415,11 @@
       scTitleExample: "출시 질문 모음",
       scThread: "스레드 ID",
       scThreadTip: "이 대화에서 올리는 글이 이 스레드로 갑니다. 비우면 채널로 갑니다.",
+      scThreadErr: "스레드 ID는 숫자로만 되어 있습니다. 예: {name}",
       createSessionSubmit: "대화 열기",
       modelAuto: "자동",
       thinkAuto: "자동",
       thinkOff: "끔",
-      scThreadErr: "스레드 ID는 숫자로만 되어 있습니다. 예: {name}",
       thinkLow: "짧게",
       thinkMedium: "보통",
       thinkHigh: "길게",
@@ -471,8 +475,8 @@
       const channel = findChannel(name);
       if (!channel && !sess) return null;
       return {
-        key: key, row: chatKey("channel", name), kind: "channel", name: channelTitle(channel ? channel.kind : sess.kind, name),
-        title: "", faces: [], bot: safeStr((sess && sess.bot_slug) || channel.bot_slug), room: null, session: sess, channel: channel
+        key: key, row: channel ? chatKey("channel", name) : rowOfSession(sess), kind: "channel", name: channelTitle(channel ? channel.kind : sess.kind, name),
+        title: sess && sess.external_thread_id ? safeStr(sess.title) : "", faces: [], bot: safeStr((sess && sess.bot_slug) || channel.bot_slug), room: null, session: sess, channel: channel
       };
     }
     const slug = sess ? sess.bot_slug : id;
@@ -503,9 +507,16 @@
     else if (kind === "channel" && !known) startChannelChat(id);
     else if (kind === "room") {
       const sess = sessionOfRoom(id);
-      if (sess) openSessionInChat(sess.id);
+      if (sess && sess.status !== "archived") openSessionInChat(sess.id);
       else openRoomInChat(id);
     } else if (kind === "bot") {
+      // What was chosen as an answer belongs to the other conversation, also when it is one with the same bot.
+      if (currentChatKey() !== key) {
+        state.replyParentId = null;
+        state.parentCleared = false;
+        state.parentClearedAfterId = 0;
+        closeCustomPinned();
+      }
       state.newChat = null;
       state.selectedSessionId = null;
       leaveRoom();
@@ -542,6 +553,8 @@
   /* After signing in: the chat of last time, else the bot that leads the team, else the first bot. */
   async function openLastPlace() {
     let key = "";
+    isPlaceKnown = false;
+    listFilter = "all";
     try { key = safeStr(JSON.parse(safeStorageGet(STORAGE_PLACE_KEY) || "{}").key); } catch (_err) { key = ""; }
     const before = currentChatKey();
     // The first answer of the server only has the bots. Groups, channels and stored conversations, and
@@ -646,9 +659,12 @@
   function chatRows(messages, isSeen) {
     const waits = waitingItems();
     const host = teamHostSlug();
-    const waitsIn = function (row) {
-      return waits.filter(function (item) { const info = item.key ? chatInfo(item.key) : null; return info && info.row === row; });
-    };
+    // An archived conversation is not in the list, and neither is its question. Page "activity" has it.
+    const rowOf = waits.map(function (item) {
+      const info = item.key ? chatInfo(item.key) : null;
+      return !info || (info.session && info.session.status === "archived") ? "" : info.row;
+    });
+    const waitsIn = function (row) { return waits.filter(function (_item, i) { return rowOf[i] === row; }); };
     const mineOf = function (row) { return messages.filter(function (item) { return item.row === row; }); };
     const isNews = function (item) { return item.isAnswer && !isSeen(item.key, item.at); };
     const bots = state.bots.map(function (bot) {
@@ -766,11 +782,13 @@
     return item;
   }
 
-  /* The open conversation of a bot stays open, unless another one has a question or a new answer. */
+  /* The open conversation of a bot stays open, unless it is archived or another one has a question or a
+     new answer. */
   function openRow(row) {
     if (row.message) { openChat(row.open, row.message); return; }
     const here = chatInfo(currentChatKey());
-    openChat(here && here.row === row.key && !row.waits && !row.isNew ? currentChatKey() : row.open);
+    const stays = here && here.row === row.key && !row.waits && !row.isNew && !(here.session && here.session.status === "archived");
+    openChat(stays ? currentChatKey() : row.open);
   }
 
   /* --- Search and the kinds of chats --- */
@@ -789,25 +807,58 @@
     };
   }
 
+  const HANGUL_FIRST = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ";
+  const HANGUL_LAST = " ㄱ ㄲ ㄱㅅ ㄴ ㄴㅈ ㄴㅎ ㄷ ㄹ ㄹㄱ ㄹㅁ ㄹㅂ ㄹㅅ ㄹㅌ ㄹㅍ ㄹㅎ ㅁ ㅂ ㅂㅅ ㅅ ㅆ ㅇ ㅈ ㅊ ㅋ ㅌ ㅍ ㅎ".split(" ");
+  // ㅗ, ㅜ and ㅡ, and the last vowel that each of them can become.
+  const HANGUL_VOWELS = { 8: 11, 13: 16, 18: 19 };
+
+  /* All that the last letter of a search can still become while a Korean syllable is typed: ㅁ finds 미나,
+     미 finds 민지, and 민, on the way to 미나, still finds 미나. Returns a part of a RegExp, "" for others. */
+  function openEnd(letter) {
+    const from = function (code, count) { return "[" + String.fromCharCode(code) + "-" + String.fromCharCode(code + count - 1) + "]"; };
+    const startsWith = function (first) { return from(0xAC00 + HANGUL_FIRST.indexOf(first) * 588, 588); };
+    if (HANGUL_FIRST.indexOf(letter) >= 0) return "(?:" + letter + "|" + startsWith(letter) + ")";
+    const place = letter.charCodeAt(0) - 0xAC00;
+    if (!(place >= 0 && place < 11172)) return "";
+    const last = place % 28;
+    const open = letter.charCodeAt(0) - last;
+    if (last === 0) {
+      const vowel = Math.floor(place / 28) % 21;
+      return from(open, ((HANGUL_VOWELS[vowel] || vowel) - vowel + 1) * 28);
+    }
+    const parts = HANGUL_LAST[last];
+    const more = HANGUL_LAST.map(function (word, i) { return word.indexOf(parts) === 0 ? String.fromCharCode(open + i) : ""; }).join("");
+    const before = String.fromCharCode(open + HANGUL_LAST.indexOf(parts.slice(0, -1)));
+    return "(?:[" + more + "]|" + before + startsWith(parts.slice(-1)) + ")";
+  }
+
+  /* The words of a search as a RegExp. */
+  function searchRule(query) {
+    const text = query.normalize("NFC");
+    const plain = function (words) { return words.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); };
+    const end = openEnd(text.slice(-1));
+    return new RegExp(end ? plain(text.slice(0, -1)) + end : plain(text), "i");
+  }
+
   /* The words around the place where it was found. */
-  function foundPiece(text, query) {
-    const at = text.toLowerCase().indexOf(query);
+  function foundPiece(text, rule) {
+    const at = text.search(rule);
     if (at < 0) return "";
     const from = at > 18 ? text.indexOf(" ", at - 18) + 1 : 0;
     return (from > 0 && from <= at ? "…" : "") + text.slice(from <= at ? from : at);
   }
 
   /* Conversations with a hit in their title or in a loaded message, each with its newest hit. */
-  function foundRows(query, messages) {
+  function foundRows(rule, messages) {
     const hits = new Map();
     messages.forEach(function (item) {
-      const piece = foundPiece(plainLine(item.said), query) || foundPiece(plainLine(item.asked), query);
+      const piece = foundPiece(plainLine(item.said), rule) || foundPiece(plainLine(item.asked), rule);
       if (piece && item.row && item.key && !hits.has(item.key)) hits.set(item.key, { piece: piece, item: item });
     });
     const rows = [];
     state.sessions.forEach(function (s) {
       const hit = hits.get(String(s.id));
-      if (s.status === "archived" || s.kind === "room" || (!hit && safeStr(s.title).toLowerCase().indexOf(query) < 0)) return;
+      if (s.status === "archived" || s.kind === "room" || (!hit && !rule.test(safeStr(s.title)))) return;
       rows.push(Object.assign(sessionRow(s, hit ? hit.piece : ""), hit ? { message: hit.item.id, time: hit.item.at } : {}));
     });
     state.bots.forEach(function (bot) {
@@ -819,13 +870,13 @@
   }
 
   /* A group is found by its name, its bots, its title and the messages that are loaded. */
-  function foundInGroup(row, query) {
+  function foundInGroup(row, rule) {
     const detail = state.activeRoomDetail;
     const said = detail && chatKey("room", detail.room.id) === row.key && Array.isArray(detail.messages) ? detail.messages : [];
     const sess = sessionOfRoom(row.key.slice(5));
     const texts = said.map(function (m) { return plainLine(m.text); }).reverse().concat(row.text, sess ? safeStr(sess.title) : "");
-    const text = texts.find(function (words) { return words.toLowerCase().indexOf(query) >= 0; });
-    return text ? foundPiece(text, query) : "";
+    const text = texts.find(function (words) { return rule.test(words); });
+    return text ? foundPiece(text, rule) : "";
   }
 
   function kindOfRow(row) {
@@ -834,18 +885,19 @@
 
   /* What the list shows for the search and the chosen kind. */
   function rowsToShow(all, messages, query) {
-    const has = function (words) { return safeStr(words).toLowerCase().indexOf(query) >= 0; };
+    const rule = query ? searchRule(query) : null;
+    const has = function (words) { return !rule || rule.test(words); };
     if (listFilter === "archived") {
-      return state.archivedSessions.map(function (s) { return sessionRow(s, ""); }).filter(function (row) { return has(row.name + " " + row.text); });
+      return storedArchive().map(function (s) { return sessionRow(s, ""); }).filter(function (row) { return has(row.name + " " + row.text); });
     }
     let rows = all;
     if (query) {
       rows = all.filter(function (row) { return has(row.name + " " + row.more); });
       all.forEach(function (row) {
-        const piece = row.kind === "room" && rows.indexOf(row) < 0 ? foundInGroup(row, query) : "";
+        const piece = row.kind === "room" && rows.indexOf(row) < 0 ? foundInGroup(row, rule) : "";
         if (piece) rows.push(Object.assign({}, row, { text: piece }));
       });
-      rows = rows.concat(foundRows(query, messages));
+      rows = rows.concat(foundRows(rule, messages));
     }
     return listFilter === "all" ? rows : rows.filter(function (row) { return kindOfRow(row) === listFilter; });
   }
@@ -875,22 +927,22 @@
   // The keys in the order of the last drawing. It does not change under a finger, the mouse or the keyboard.
   let rowOrder = [];
 
-  function isListInUse() {
-    const mouse = window.matchMedia("(hover: hover)").matches && dom.chatRows.querySelector(":hover");
-    return Boolean(mouse) || dom.chatRows.contains(document.activeElement);
+  function isInUse(rows) {
+    const mouse = window.matchMedia("(hover: hover)").matches && rows.querySelector(":hover");
+    return Boolean(mouse) || rows.contains(document.activeElement);
   }
 
   function renderChatRows() {
     // A row that is being pressed must not be replaced, or the click is lost.
     if (isCardHeld(dom.chatRows)) { state.dirty.sidebar = true; return; }
     const here = chatInfo(currentChatKey());
-    const query = dom.listSearch.value.trim().toLowerCase();
+    const query = dom.listSearch.value.trim();
     const messages = loadedMessages();
     const news = messages.filter(function (item) { return item.key; }).concat(state.rooms.filter(function (room) { return room.last_message; }).map(function (room) {
       return { key: chatKey("room", room.id), at: safeStr(room.last_message.created_at) };
     }));
     let rows = rowsToShow(chatRows(messages, trackSeen(news, isChatInSight())), messages, query);
-    if (isListInUse()) {
+    if (isInUse(dom.chatRows)) {
       const place = function (row) { const at = rowOrder.indexOf(row.key); return at < 0 ? rowOrder.length : at; };
       rows = rows.slice().sort(function (a, b) { return place(a) - place(b); });
     }
@@ -1008,10 +1060,14 @@
     });
     dom.chatRows.addEventListener("keydown", onRowKeys);
     dom.chatRows.addEventListener("focusin", function () { syncRowStops(); });
-    // Then the rows may take their new places.
-    dom.chatRows.addEventListener("focusout", later);
-    dom.chatRows.addEventListener("pointerleave", later);
-    // Until now the conversation was in sight, and when the window comes back it is again.
-    dom.mobileMenuBtn.addEventListener("click", later);
+    // Then the rows may take their new places, also the ones on page "earlier".
+    [[dom.chatRows, later], [dom.sessionsGrid, function () { if (isPage("earlier")) scheduleRender({ sessions: true }); }]].forEach(function (item) {
+      item[0].addEventListener("focusout", item[1]);
+      item[0].addEventListener("pointerleave", item[1]);
+    });
+    // Until now the conversation was in sight. So this comes before the list covers it.
+    dom.mobileMenuBtn.addEventListener("click", renderChatRows, true);
+    // When the window comes back the conversation is in sight again, and another tab may have shown one.
     document.addEventListener("visibilitychange", later);
+    window.addEventListener("storage", function (e) { if (e.key === STORAGE_SEEN_KEY) later(); });
   }

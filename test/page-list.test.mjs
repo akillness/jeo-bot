@@ -5,6 +5,17 @@ import { BASICS, FakeNode, HANGUL, asset, cssRule, pageConst, pageParts } from "
 
 /* What draws the soft lists of page "about". */
 const CARDS = [...BASICS, "makeActRow", "makeLossRow", "makeLinkRow", "makeLinkList", "aboutSection"];
+/* What draws page "earlier" in place. A real node that moves leaves its old place. */
+const IN_PLACE = ["renderSessionsView", "reconcileChildren", "storedArchive", "lastUsedFirst"];
+const HANGUL_PARTS = Object.fromEntries(["HANGUL_FIRST", "HANGUL_LAST", "HANGUL_VOWELS"].map((name) => [name, pageConst(name)]));
+class Grid extends FakeNode {
+  insertBefore(node, next) {
+    if (node.parentNode === this) this.children.splice(this.children.indexOf(node), 1);
+    return super.insertBefore(node, next);
+  }
+}
+const grids = () => Object.fromEntries(["sessionsFilterBar", "sessionsGrid"].map((n) => [n, new Grid("div")]));
+const cardOf = (s) => Object.assign(new FakeNode("div"), { sid: String(s.id) });
 const buttons = (node) => node.all((n) => n.tag === "button").map((n) => n.getAttribute("data-action").split(":")[0]);
 
 test("the toast after a session action says what really happened", async () => {
@@ -34,29 +45,38 @@ test("the toast after a session action says what really happened", async () => {
   assert.match(text, /nobody answers.*@nubi/);
 });
 
-test("conversations keep the order of the list when one is added", () => {
-  const dom = Object.fromEntries(["sessionsFilterBar", "sessionsGrid"].map((n) => [n, new FakeNode("div")]));
-  const session = (id) => ({ id, kind: "direct", status: "active", updated_at: `2026-01-0${id}` });
+test("conversations keep their cards and their places while one of them is used", () => {
+  const dom = grids();
+  const session = (id, title = "") => ({ id, title, kind: "direct", status: "active", updated_at: `2026-01-0${id}` });
   const state = { channels: [], bots: [], rooms: [], sessions: [session(2), session(1)], sessionFilter: "all", archivedSessions: [], dirty: {} };
   let held = "";
-  const { page } = pageParts([...BASICS, "renderSessionsView", "lastUsedFirst"], {
-    state, dom, captureActionFocus: () => () => {}, isCardHeld: (card) => card.getAttribute("data-session-card") === held,
-    buildEarlierRow: (s) => {
-      const card = new FakeNode("div");
-      card.setAttribute("data-session-card", s.id);
-      return card;
-    }
+  let used = false;
+  let built = [];
+  const { page } = pageParts([...BASICS, ...IN_PLACE], {
+    state, dom, renderedSigs: new WeakMap(), openEarlier: new Set(), captureActionFocus: () => () => {}, isInUse: () => used, isCardHeld: (card) => card.sid === held,
+    earlierRow: (s) => ({ name: s.title, faces: [] }), buildEarlierRow: (s) => { built.push(s.id); return cardOf(s); }
   });
-  const order = () => dom.sessionsGrid.children.map((c) => c.getAttribute("data-session-card")).join();
-  page.renderSessionsView();
-  assert.equal(order(), "2,1");
-  state.sessions.push(session(3));
+  const draw = () => { built = []; page.renderSessionsView(); return dom.sessionsGrid.children.map((c) => c.sid).join(); };
+  assert.equal(draw(), "2,1");
+  const first = dom.sessionsGrid.children[1];
+  state.sessions = [session(2), session(1), session(3)];
   held = "1";
-  page.renderSessionsView();
-  assert.equal(order(), "2,1,3", "nothing jumps while the owner writes in a card");
+  assert.equal(draw(), "2,1,3", "nothing jumps while the owner writes in a card");
+  assert.equal(state.dirty.sessions, true, "it is drawn later");
   held = "";
-  page.renderSessionsView();
-  assert.equal(order(), "3,2,1", "the newest one first");
+  used = true;
+  assert.equal(draw(), "2,1,3", "nor under the mouse or while the focus is there");
+  assert.deepEqual(built, []);
+  used = false;
+  assert.equal(draw(), "3,2,1", "the newest one first");
+  assert.deepEqual(built, [], "a card that says the same is not built again");
+  assert.equal(dom.sessionsGrid.children[2], first);
+  state.sessions = [session(1, "New name"), session(3)];
+  assert.equal(draw(), "3,1");
+  assert.deepEqual(built, [1]);
+  state.sessions = [];
+  assert.equal(draw(), "");
+  assert.equal(dom.sessionsGrid.children.length, 1, "one line says that there is none");
 });
 
 test("a channel that will not answer says why and leads to the setting", () => {
@@ -137,7 +157,8 @@ test("a slug that cannot be used is explained at its field", async () => {
   dom.botCreateForm.reset = () => {};
   let answer = {};
   const toasts = [];
-  const { page, texts } = pageParts([...BASICS, "createBot", "markField", "clearMark"], {
+  dom.botCreateForm.elements = [dom.botCreateSlug];
+  const { page, texts } = pageParts([...BASICS, "createBot", "markField", "clearMark", "clearMarks", "refuseField"], {
     dom, state: {}, showFormField: (field) => field.focus(), Event: class { constructor(type) { this.type = type; } },
     apiFetch: async () => answer, extractErrMsg: (data) => data.error, showToast: (text) => toasts.push(text)
   }, "ko");
@@ -173,12 +194,13 @@ test("each bot, group and channel has its row, and the row leads to it", () => {
     tasksById: new Map([task(1, "2026-01-01", { result_text: "**First** answer" }), task(2, "2026-01-03", { session_id: "s1", result_text: "# Newest\nanswer" }), task(3, "2026-01-09", { session_id: "s9" })].map((t) => [t.id, t]))
   };
   let waits = [];
+  let open = null;
   const { page, texts } = pageParts([
     "safeStr", "chatKey", "chatRows", "loadedMessages", "newestFirst", "plainLine", "firstLine", "chatOf", "chatInfo", "channelTitle", "kindLabel", "channelWord", "isChannelConnected", "sessionOfRoom", "rowOfSession",
     "getRoomById", "findChannel", "getSessionById", "openChat", "openRow", "currentChatKey"
   ], {
     state, waitingItems: () => waits, teamHostSlug: () => "jeo", teamRunList: () => [], sessionsOfBot: () => [], botDescription: (bot) => `about ${bot.slug}`,
-    botName: (slug) => slug, findBot: (slug) => state.bots.find((b) => b.slug === slug), isTeamTask: () => false, getActiveSession: () => null,
+    botName: (slug) => slug, findBot: (slug) => state.bots.find((b) => b.slug === slug), isTeamTask: () => false, getActiveSession: () => state.sessions.find((s) => s.id === open) ?? null,
     openSessionInChat: (id) => calls.push(`session ${id}`), openRoomInChat: (id) => calls.push(`room ${id}`), startChannelChat: (name) => calls.push(`channel ${name}`),
     switchBot: (slug) => calls.push(`bot ${slug}`), channelSession: () => null, isTeamQuestion: () => false, isRunOpen: () => false
   });
@@ -199,6 +221,103 @@ test("each bot, group and channel has its row, and the row leads to it", () => {
   assert.equal(tap(rows()[0]), "bot jeo", "and the row leads to it");
   const news = rows((key) => key !== "bot:jeo").find((row) => row.key === "bot:jeo");
   assert.deepEqual([news.isNew, news.waits], [true, 1]);
+  // What is archived is not in the list, and neither is its question. Its bot shows the newest one that is.
+  waits = [{ key: "s9", title: "Old question" }];
+  state.sessions[1].title = "Archived";
+  assert.equal(line(rows().find((row) => row.key === "bot:jeo")), `bot:jeo|jeo|Newest answer|${texts.rowLeads}|false|0`);
+  open = "s9";
+  assert.equal(tap(rows().find((row) => row.key === "bot:jeo")), "session s1", "an archived conversation is left with a tap on its bot");
+  // The channel of a conversation was removed. Its question stands at the bot, where the conversation is now.
+  state.sessions.push({ id: "s4", kind: "slack", status: "active", bot_slug: "nubi", channel_name: "gone", title: "gone" });
+  waits = [{ key: "s4", title: "In the channel" }];
+  assert.equal(line(rows()[0]), "bot:nubi|nubi|In the channel||false|1");
+  assert.equal(tap(rows()[0]), "session s4");
+});
+
+test("a chosen answer stays with its conversation, also when the next one is with the same bot", () => {
+  const state = { bots: [{ slug: "jeo" }] };
+  let key = "s1";
+  const { page } = pageParts(["safeStr", "openChat"], { state, currentChatKey: () => key, isNarrow: () => true });
+  const reply = () => { page.openChat("bot:jeo"); return state.replyParentId; };
+  state.replyParentId = 14;
+  assert.equal(reply(), null);
+  key = "bot:jeo";
+  state.replyParentId = 15;
+  assert.equal(reply(), 15, "the open conversation is opened again");
+});
+
+test("what page about was about is gone: the page is left, once, and shows no other chat", () => {
+  const state = { dirty: {}, page: "about" };
+  const done = [];
+  let chat = { row: "bot:mina" };
+  const { page, texts } = pageParts(["leaveAbout", "renderAbout"], {
+    state, aboutRow: "bot:mina", dom: {}, aboutKey: () => "", chatInfo: () => chat, isAboutInUse: () => false, isPage: (name) => name === state.page, topLayer: () => ({}),
+    reconcileChildren: () => done.push("drawn"), closePopup: () => done.push("left"), showToast: (text) => done.push(text), aboutParts: () => []
+  });
+  page.renderAbout();
+  chat = { row: "bot:mina", key: "sess-2" };
+  page.renderAbout();
+  assert.deepEqual(done.splice(0), ["drawn", "drawn"]);
+  chat = { row: "bot:jeo" };
+  page.renderAbout();
+  page.renderAbout();
+  assert.deepEqual(done, [texts.aboutGone, "left"]);
+});
+
+test("what the server would refuse is said at its field, and a token is not sent", async () => {
+  const names = ["ccName", "ccBot", "ccRoom", "ccChannelId", "ccWebhookEnv", "ccTokenEnv", "ccSigningEnv", "ccPubkeyEnv", "ccAllowedChannels", "ccAllowedUsers", "ccRequireMention"];
+  const dom = Object.fromEntries(names.map((id) => [id, Object.assign(new FakeNode("input"), { id })]));
+  dom.channelCreateForm = Object.assign(new FakeNode("form"), { elements: names.map((id) => dom[id]), reset() {} });
+  names.forEach((id) => dom.channelCreateForm.appendChild(dom[id]));
+  dom.channelCreateSubmit = new FakeNode("button");
+  dom.ccTokenEnv.placeholder = "SLACK_BOT_TOKEN";
+  const state = { channelCreateKind: "slack", editingChannelName: null, bots: [] };
+  const sent = [];
+  const { page, texts } = pageParts([...BASICS, "saveChannel", "wrongChannelField", "noBotText", "clearMarks", "clearMark", "markField", "refuseField", "chatKey"], {
+    state, dom, findChannel: (name) => (name === "news" ? {} : null), showFormField: (field) => field.focus(), Event: class { constructor(type) { this.type = type; } }, parseCsv: () => [],
+    apiFetch: async (path, options) => { sent.push([path, options.body]); return { ok: true, status: 201, data: {} }; }
+  });
+  dom.ccBot.value = "jeo";
+  const says = async (values) => {
+    for (const [id, value] of Object.entries(values)) dom[id].value = value;
+    sent.length = 0;
+    await page.saveChannel({ preventDefault() {} });
+    const notes = dom.channelCreateForm.all((n) => n.className === "msg-error");
+    assert.ok(notes.length <= 1, "one message at a time");
+    if (notes.length > 0) assert.equal(sent.length, 0);
+    return notes.length > 0 ? [FakeNode.focused.id, notes[0].textContent] : sent[0];
+  };
+  for (const name of ["Team News", "뉴스", "news-", "a--b"]) assert.deepEqual(await says({ ccName: name }), ["ccName", texts.ccNameErr]);
+  assert.deepEqual(await says({ ccName: "news" }), ["ccName", texts.ccNameTakenErr]);
+  assert.deepEqual(await says({ ccName: "ops", ccChannelId: "#general" }), ["ccChannelId", texts.ccIdErr_slack]);
+  for (const secret of ["xoxb-1234-abcd", "https://hooks.slack.com/x", "slack_token", "ABCDEF0123456789ABCDEF0123456789"]) {
+    assert.deepEqual(await says({ ccChannelId: "C0123456789", ccTokenEnv: secret }), ["ccTokenEnv", texts.ccEnvErr.replace("{name}", "SLACK_BOT_TOKEN")]);
+  }
+  // The field of the other platform is not in sight, and does not count.
+  const [path, body] = await says({ ccTokenEnv: "SLACK_BOT_TOKEN", ccPubkeyEnv: "typed for Discord" });
+  assert.deepEqual([path, body.name, body.token_env, body.public_key_env], ["/api/ui/channels", "ops", "SLACK_BOT_TOKEN", undefined]);
+  state.channelCreateKind = "discord";
+  assert.deepEqual(await says({ ccName: "ops", ccPubkeyEnv: "" }), ["ccChannelId", texts.ccIdErr_discord]);
+  // The name of a connection that is there cannot be changed.
+  state.editingChannelName = "news";
+  assert.equal((await says({ ccName: "news", ccChannelId: "123456789012345678" }))[0], "/api/ui/channels/news/update");
+  state.editingChannelName = null;
+  assert.deepEqual(await says({ ccName: "ops", ccBot: "" }), ["ccBot", texts.noBotErr]);
+});
+
+test("a bot that a channel still needs stays, and which channel it is stands there", async () => {
+  const toasts = [];
+  const state = { bots: [{ slug: "bot" }], channels: [{ name: "news", kind: "slack", bot_slug: "bot" }, { name: "ops", kind: "discord", bot_slug: "jeo" }], pendingConfirmKey: "del_bot:bot" };
+  const { page, texts } = pageParts([...BASICS, "removeBot", "toastStillUsed", "channelTitle", "kindLabel"], {
+    state, botName: () => "미나", extractErrMsg: (data) => data.error, showToast: (text) => toasts.push(text), apiFetch: async () => ({ ok: false, status: 409, data: { error: "still referenced" } })
+  }, "ko");
+  await page.removeBot("bot");
+  assert.deepEqual(toasts.splice(0), [texts.botUsedErr.replace("{bot}", "미나").replace("{channels}", "Slack #news")]);
+  assert.equal(state.pendingConfirmKey, null);
+  // Nobody here knows of a channel: then the words of the server.
+  state.channels = [];
+  await page.removeBot("bot");
+  assert.deepEqual(toasts, ["still referenced"]);
 });
 
 test("the rows keep their places while they are used, and nothing is replaced under a finger", () => {
@@ -209,7 +328,7 @@ test("the rows keep their places while they are used, and nothing is replaced un
   let used = false;
   let held = false;
   const { page } = pageParts(["renderChatRows"], {
-    state, dom, rowOrder: [], listFilter: "all", isCardHeld: () => held, isListInUse: () => used, chatInfo: () => null, loadedMessages: () => [], chatRows: () => [],
+    state, dom, rowOrder: [], listFilter: "all", isCardHeld: () => held, isInUse: () => used, chatInfo: () => null, loadedMessages: () => [], chatRows: () => [],
     rowsToShow: () => names.map((key) => ({ key, faces: [] })), reconcileChildren: (_box, rows) => { shown = rows.map((row) => row.key); }
   });
   const draw = () => { page.renderChatRows(); return shown.join(); };
@@ -260,8 +379,8 @@ test("the search finds names, titles and messages, and the kinds choose among th
     sessions: [session("s1", "Release questions"), session("s2", "Other"), session("s3", "Trip", { kind: "room", room_id: "r1" })],
     archivedSessions: [session("s8", "Old release")]
   };
-  const world = { state, listFilter: "all", botName: (slug) => slug, getSessionById: () => null, getActiveSession: () => null };
-  const names = ["safeStr", "chatKey", "rowsToShow", "foundRows", "foundInGroup", "foundPiece", "newestFirst", "kindOfRow", "sessionRow", "plainLine", "getRoomById", "channelTitle", "kindLabel", "sessionOfRoom"];
+  const world = { state, ...HANGUL_PARTS, listFilter: "all", botName: (slug) => slug, getSessionById: () => null, getActiveSession: () => null };
+  const names = ["safeStr", "chatKey", "rowsToShow", "foundRows", "foundInGroup", "foundPiece", "searchRule", "openEnd", "storedArchive", "newestFirst", "kindOfRow", "sessionRow", "plainLine", "getRoomById", "channelTitle", "kindLabel", "sessionOfRoom"];
   const { page, texts } = pageParts(names, world);
   const all = [
     { key: "bot:jeo", kind: "bot", name: "Jeo", more: "jeo", text: "", open: "bot:jeo" }, { key: "room:r1", kind: "room", name: "Trip", more: "jeo", text: "Nubi: pack the tent", open: "room:r1" },
@@ -284,19 +403,42 @@ test("the search finds names, titles and messages, and the kinds choose among th
   assert.deepEqual([find("", "archived").length, find("old", "archived").length, find("new", "archived").length], [1, 1, 0]);
 });
 
+test("a Korean word is found while it is being typed", () => {
+  const { page } = pageParts(["searchRule", "openEnd"], HANGUL_PARTS);
+  const finds = (query, name) => page.searchRule(query).test(name);
+  // All that stands in the field on the way to each of them.
+  const steps = {
+    미나: ["ㅁ", "미", "민", "미나"], 민지: ["ㅁ", "미", "민", "민ㅈ", "민지"], 과제: ["ㄱ", "고", "과", "괒", "과제"], 닭집: ["ㄷ", "다", "달", "닭", "닭ㅈ", "닭지", "닭집"],
+    달기: ["달", "닭", "달기"], 의사: ["ㅇ", "으", "의", "읫", "의사"], "회의 요약": ["호", "회", "횡", "회으", "회의", "회의 ", "회의 ㅇ", "회의 요", "회의 용", "회의 요야", "회의 요약"], 까치: ["ㄲ", "까", "깣", "까치"], 없음: ["어", "업", "없", "없으", "없음"]
+  };
+  for (const [name, typed] of Object.entries(steps)) for (const query of typed) assert.ok(finds(query, `새 ${name}`), `${query} finds ${name}`);
+  for (const [query, name] of [["미나", "민지"], ["민", "미지"], ["닭", "달비"], ["ㄴ", "가"], ["고", "가"], ["회", "호"]]) assert.ok(!finds(query, name), `${query} does not find ${name}`);
+  // Everything else is found as it is written, in small or capital letters, and no sign means anything.
+  assert.ok(finds("JEO", "Jeo") && finds("a.b (c", "x A.B (C)") && finds("c++", "C++") && finds("🌸", "봇 🌸") && finds("\\", "a\\b"));
+  assert.ok(!finds("a.b", "axb") && !finds(".", "abc"));
+});
+
 test("a channel gets one conversation, however often it is asked for", async () => {
-  const state = { sessions: [], selectedBot: "jeo" };
+  const state = { sessions: [], archivedSessions: [], selectedBot: "jeo" };
   const posts = [];
-  const { page } = pageParts(["ensureChannelSession", "makeChannelSession", "channelSession"], {
+  let isDown = false;
+  const { page } = pageParts(["safeStr", "ensureChannelSession", "makeChannelSession", "channelSession", "keepNewSession", "getSessionById"], {
     state, channelSessionsAsked: new Map(), findChannel: (name) => (name === "ops" ? { name, kind: "slack", bot_slug: "tok" } : null),
-    apiFetch: async (_path, options) => { posts.push(options.body); return { ok: true, status: 201, data: { session: { id: "s1" } } }; },
-    loadOrch: async () => { state.sessions = [{ id: "s1", kind: "slack", channel_name: "ops" }]; }
+    apiFetch: async (_path, options) => { posts.push(options.body); return { ok: true, status: 201, data: { session: { id: "s1", kind: "slack", channel_name: "ops" } } }; },
+    loadOrch: async () => { if (!isDown) state.sessions = [{ id: "s1", kind: "slack", channel_name: "ops" }]; }
   });
   // The first message, "Post" and "Look for new messages now" at the same time.
   assert.deepEqual(await Promise.all([1, 2, 3].map(() => page.ensureChannelSession("ops"))), ["s1", "s1", "s1"]);
   assert.equal(await page.ensureChannelSession("ops"), "s1");
   assert.deepEqual(posts.map((body) => ({ ...body })), [{ title: "ops", kind: "slack", channel_name: "ops", bot_slug: "tok" }]);
   assert.equal(await page.ensureChannelSession("gone"), null);
+  // The conversation of one thread is not the one of the channel.
+  state.sessions = [{ id: "s7", kind: "slack", channel_name: "ops", external_thread_id: "1.2" }];
+  assert.equal(page.channelSession("ops"), null);
+  // The new list does not come. The first message goes to the new conversation all the same, and so does the next one.
+  isDown = true;
+  posts.length = 0;
+  assert.deepEqual([await page.ensureChannelSession("ops"), await page.ensureChannelSession("ops"), posts.length], ["s1", "s1", 1]);
 });
 
 test("the last place opens again, else the bot that leads the team", async () => {
@@ -309,7 +451,7 @@ test("the last place opens again, else the bot that leads the team", async () =>
   let isDown = false;
   const { page } = pageParts(["safeStr", "chatKey", "openLastPlace"], {
     state, STORAGE_PLACE_KEY: "place", safeStorageGet: () => stored, currentChatKey: () => key, teamHostSlug: () => host,
-    chatInfo: (name) => known.includes(name), isPlaceKnown: false, loadOrch: async () => { known = ["room:r1", "bot:jeo", "bot:tok"]; host = "jeo"; if (isDown) throw new Error("no answer"); },
+    chatInfo: (name) => known.includes(name), isPlaceKnown: false, listFilter: "archived", loadOrch: async () => { known = ["room:r1", "bot:jeo", "bot:tok"]; host = "jeo"; if (isDown) throw new Error("no answer"); },
     openChat: (name) => opened.push(name)
   });
   const comeBack = async (place) => { known = ["bot:jeo", "bot:tok"]; host = ""; stored = place; await page.openLastPlace(); return opened.splice(0).join(); };
@@ -412,19 +554,19 @@ test("the two fields for the AI of a new bot stay inside the form", () => {
 });
 
 test("the page of earlier conversations has no English words left in Korean, and no count that nobody knows", () => {
-  const dom = Object.fromEntries(["sessionsKpiBar", "sessionsFilterBar", "sessionsGrid"].map((n) => [n, new FakeNode("div")]));
+  const dom = { ...grids(), sessionsKpiBar: new FakeNode("div") };
   const session = { id: 1, kind: "room", room_id: "r1", status: "paused", title: "회의", bot_slug: "nubi", task_count: 7 };
   const state = {
     channels: [{}], bots: [], rooms: [{ id: "r1", name: "회의실", members: [] }], sessions: [session], sessionFilter: "all", archivedSessions: [], dirty: {}, sessionDrafts: {}, isOwner: true
   };
-  const { page } = pageParts([...CARDS, "renderSessionsView", "lastUsedFirst", "renderKpiTiles", "buildEarlierRow", "sessionRow", "makeChatButton", "truncate", "buildSessionCard", "getRoomById", "makeStatCard"], {
-    state, dom, openEarlier: new Set(["1"]), captureActionFocus: () => () => {}, isCardHeld: () => false, isPage: () => false, rowTime: () => ""
+  const { page } = pageParts([...CARDS, ...IN_PLACE, "renderKpiTiles", "earlierRow", "buildEarlierRow", "sessionRow", "makeChatButton", "truncate", "buildSessionCard", "getRoomById", "makeStatCard"], {
+    state, dom, openEarlier: new Set(["1"]), renderedSigs: new WeakMap(), topLayer: () => null, isInUse: () => false, captureActionFocus: () => () => {}, isCardHeld: () => false, isPage: () => false, rowTime: () => ""
   }, "ko");
   const archived = () => dom.sessionsFilterBar.action("session-filter:archived").all((n) => n.className === "filter-tab-count").map((n) => n.textContent);
   page.renderSessionsView();
   page.renderKpiTiles();
   const shown = dom.sessionsGrid.all(() => true).flatMap((n) => [n.text, n.placeholder ?? "", n.getAttribute("aria-label") ?? ""]).join("|");
-  assert.match(shown, /회의.*잠시 멈춤.*회의실: 요청 7건.*더 보기: 회의.*재개.*보관.*삭제/s);
+  assert.match(shown, /회의.*잠시 멈춤.*회의실 · 요청 7건.*더 보기: 회의.*재개.*보관.*삭제/s);
   assert.doesNotMatch(shown, /[A-Za-z]/);
   assert.ok(dom.sessionsKpiBar.textContent.includes("채널 1개"));
   assert.deepEqual(archived(), []);
@@ -434,7 +576,7 @@ test("the page of earlier conversations has no English words left in Korean, and
 });
 
 test("Show all in a chat shows the conversations of that chat only, also the archived ones", () => {
-  const dom = Object.fromEntries(["sessionsFilterBar", "sessionsGrid"].map((n) => [n, new FakeNode("div")]));
+  const dom = grids();
   const session = (id, more) => ({ id, kind: "direct", status: "active", bot_slug: "jeo", ...more });
   const state = {
     sessions: [session(1), session(2, { bot_slug: "nubi" }), session(3, { kind: "room", room_id: "r1" }), session(4, { kind: "slack", channel_name: "news" })],
@@ -443,14 +585,14 @@ test("Show all in a chat shows the conversations of that chat only, also the arc
     archivedSessionsLoaded: true, sessionFilter: "all", selectedBot: "jeo", dirty: {}
   };
   let row;
-  const { page } = pageParts([...BASICS, "renderSessionsView", "lastUsedFirst", "rowOfSession", "chatKey", "countEarlier", "getRoomById", "findChannel"], {
-    state, dom, captureActionFocus: () => () => {}, isCardHeld: () => false, isPage: () => true, topLayer: () => ({ arg: row }),
-    buildEarlierRow: (s) => { const card = new FakeNode("div"); card.setAttribute("data-session-card", s.id); return card; }
+  const { page } = pageParts([...BASICS, ...IN_PLACE, "rowOfSession", "chatKey", "countEarlier", "getRoomById", "findChannel"], {
+    state, dom, renderedSigs: new WeakMap(), openEarlier: new Set(), captureActionFocus: () => () => {}, isCardHeld: () => false, isInUse: () => false, isPage: () => true, topLayer: () => ({ arg: row }),
+    earlierRow: () => ({ faces: [] }), buildEarlierRow: cardOf
   });
   const shown = (filter) => {
     state.sessionFilter = filter;
     page.renderSessionsView();
-    return dom.sessionsGrid.children.map((card) => card.getAttribute("data-session-card")).join();
+    return dom.sessionsGrid.children.map((card) => card.sid).join();
   };
   const tabs = () => dom.sessionsFilterBar.children.map((tab) => tab.getAttribute("data-action").split(":")[1]).join();
   assert.deepEqual([shown("all"), shown("archived"), tabs()], ["1,2,3,4", "5,6,7", "all,archived"]);
@@ -459,6 +601,10 @@ test("Show all in a chat shows the conversations of that chat only, also the arc
   row = "room:r1";
   assert.deepEqual([shown("all"), shown("archived"), page.countEarlier(row)], ["3", "6", 2]);
   assert.equal(page.countEarlier("channel:news"), 1);
+  // Restored on another device: the archive that was loaded before still has it.
+  state.sessions.push(session(5));
+  row = "bot:jeo";
+  assert.deepEqual([shown("all"), shown("archived"), page.countEarlier(row)], ["1,5", "7", 3], "each conversation counts once");
 });
 
 test("a group that was removed on another device is left, and said so once", () => {

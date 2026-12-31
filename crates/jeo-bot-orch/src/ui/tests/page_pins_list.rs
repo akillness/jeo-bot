@@ -7,7 +7,8 @@ use super::page_static::{body, has};
 fn cards_in_use_are_held_and_a_room_that_is_gone_is_left() {
     // Cards are held for editing or an open request, never just because a button has focus.
     has("renderSessionsView", "isCardHeld(existing)");
-    has("renderSessionsView", "captureActionFocus(");
+    has("renderSessionsView", "reconcileChildren(dom.sessionsGrid,");
+    has("renderSessionsView", "isInUse(dom.sessionsGrid)");
     has("isCardHeld", "isEditableElement(active)");
     has("renderSessionsView", "state.dirty.sessions = true");
     has("renderChannelsView", "reconcileChildren(dom.channelsGrid,");
@@ -21,7 +22,7 @@ fn cards_in_use_are_held_and_a_room_that_is_gone_is_left() {
     // A row keeps its place in the list while it is used, and a pressed one is not replaced.
     has("renderChatRows", "isCardHeld(dom.chatRows)");
     has("renderChatRows", "state.dirty.sidebar = true");
-    has("renderChatRows", "if (isListInUse())");
+    has("renderChatRows", "if (isInUse(dom.chatRows))");
     has("renderChatRows", "reconcileChildren(dom.chatRows,");
 
     // The workspace of an opened session is redacted, so it never becomes the text of the field.

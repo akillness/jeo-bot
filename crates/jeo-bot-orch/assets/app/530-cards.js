@@ -31,10 +31,10 @@
     const own = isPage("earlier") ? safeStr(topLayer().arg) : "";
     const isShown = function (s) { return !own || rowOfSession(s) === own; };
     const active = state.sessions.filter(function (s) { return isShown(s) && s.status !== "archived"; });
-    const archived = (state.archivedSessionsLoaded ? state.archivedSessions : state.sessions.filter(function (s) { return s.status === "archived"; })).filter(isShown);
-    const restoreTabFocus = captureActionFocus(dom.sessionsFilterBar);
-    clearNode(dom.sessionsFilterBar);
-    [["all", "listAll", active], ["archived", "listArchived", archived]].forEach(function (item) {
+    const archived = storedArchive().filter(isShown);
+    reconcileChildren(dom.sessionsFilterBar, [["all", "listAll", active], ["archived", "listArchived", archived]], function (item) { return item[0]; }, function (item) {
+      return JSON.stringify([state.lang, state.sessionFilter === item[0], item[2].length, state.archivedSessionsLoaded]);
+    }, function (item) {
       const name = item[0];
       const btn = makeButton("session-filter:" + name, "", "", function () {
         state.sessionFilter = name;
@@ -47,50 +47,36 @@
       btn.appendChild(el("span", "", t(item[1])));
       // Until the archived sessions are loaded, nobody knows how many there are.
       if (name !== "archived" || state.archivedSessionsLoaded) btn.appendChild(el("span", "filter-tab-count", String(item[2].length)));
-      dom.sessionsFilterBar.appendChild(btn);
+      return btn;
     });
-    restoreTabFocus();
 
-    // A card in which something is being typed or pressed stays as it is.
-    const filtered = (state.sessionFilter === "archived" ? archived : active).slice().sort(lastUsedFirst);
-    const restoreFocus = captureActionFocus(dom.sessionsGrid);
-
-    if (filtered.length === 0) {
-      clearNode(dom.sessionsGrid);
-      const isLoading = state.sessionFilter === "archived" && !state.archivedSessionsLoaded;
-      const empty = el("div", "empty-state", t(isLoading ? "listLoading" : (state.sessionFilter === "archived" ? "listNoArchived" : "aboutNoEarlier")));
-      dom.sessionsGrid.appendChild(empty);
-    } else {
-      const existingById = Object.create(null);
-      const oldNodes = Array.prototype.slice.call(dom.sessionsGrid.children);
-      for (let i = 0; i < oldNodes.length; i += 1) {
-        const sid = oldNodes[i].getAttribute("data-session-card");
-        if (sid) existingById[sid] = oldNodes[i];
-        else dom.sessionsGrid.removeChild(oldNodes[i]);
-      }
-      const desiredIds = new Set();
-      const inOrder = [];
-      let held = false;
-      for (let i = 0; i < filtered.length; i += 1) {
-        const s = filtered[i];
-        const sid = String(s.id);
-        desiredIds.add(sid);
-        const existing = existingById[sid] || null;
-        if (existing && isCardHeld(existing)) { held = true; state.dirty.sessions = true; continue; }
-        const card = buildEarlierRow(s);
-        if (existing) dom.sessionsGrid.replaceChild(card, existing);
-        else dom.sessionsGrid.appendChild(card);
-        inOrder.push(card);
-      }
-      Object.keys(existingById).forEach(function (sid) {
-        if (!desiredIds.has(sid) && existingById[sid].parentNode === dom.sessionsGrid) {
-          dom.sessionsGrid.removeChild(existingById[sid]);
-        }
-      });
-      // New cards were added at the end. A held card stays where it is, and so do the others.
-      if (!held) inOrder.forEach(function (card) { dom.sessionsGrid.appendChild(card); });
-      restoreFocus();
+    // The newest first. A card in which something is being typed or pressed stays as it is, and all keep
+    // their places while one of them is used.
+    const cards = Array.from(dom.sessionsGrid.children);
+    const places = new Map(cards.map(function (card, i) { return [card.getAttribute("data-node-key"), i]; }));
+    const heldCard = function (id) {
+      const existing = cards[places.get(id)];
+      return existing && isCardHeld(existing) ? existing : null;
+    };
+    const items = (state.sessionFilter === "archived" ? archived : active).slice().sort(lastUsedFirst).map(function (s) {
+      return { id: String(s.id), session: s, row: earlierRow(s), held: heldCard(String(s.id)) };
+    });
+    const isHeld = items.some(function (item) { return item.held; });
+    if (isHeld) state.dirty.sessions = true;
+    if (isHeld || isInUse(dom.sessionsGrid)) {
+      const place = function (item) { return places.has(item.id) ? places.get(item.id) : cards.length; };
+      items.sort(function (a, b) { return place(a) - place(b); });
     }
+    if (items.length === 0) items.push({ id: "none" });
+    const words = state.sessionFilter === "archived" ? (state.archivedSessionsLoaded ? "listNoArchived" : "listLoading") : "aboutNoEarlier";
+    reconcileChildren(dom.sessionsGrid, items, function (item) { return item.id; }, function (item) {
+      if (item.held) return renderedSigs.get(item.held);
+      const isOpen = openEarlier.has(item.id);
+      return JSON.stringify(item.session ? [
+        state.lang, state.isOwner, item.session, item.row, item.row.faces.map(function (slug) { return (findBot(slug) || {}).avatar; }),
+        isOpen && [state.pendingConfirmKey === "del_session:" + item.id, state.modeSelectSig]
+      ] : [state.lang, words]);
+    }, function (item) { return item.session ? buildEarlierRow(item.session, item.row) : el("div", "empty-state", t(words)); });
   }
 
   PAGES.earlier = {
@@ -114,18 +100,23 @@
     flushRender();
   }
 
+  /* What the row of a stored conversation says. */
+  function earlierRow(s) {
+    const count = s.task_count > 0 ? tf("aboutTasks", { n: s.task_count }) : "";
+    const row = sessionRow(s, "");
+    // On the page of one bot its name stands in the title.
+    if (count) row.text = (topLayer() || {}).arg ? count : row.text + " · " + count;
+    row.key = "earlier:" + s.id;
+    row.clock = rowTime(s.updated_at);
+    row.paused = s.status === "paused";
+    return row;
+  }
+
   /* One conversation: a tap opens it, and "..." unfolds its name and what can be done with it. */
-  function buildEarlierRow(s) {
+  function buildEarlierRow(s, row) {
     const sid = String(s.id);
     const box = el("div", "earlier-item");
     box.setAttribute("data-session-card", sid);
-    const count = s.task_count > 0 ? tf("aboutTasks", { n: s.task_count }) : "";
-    const row = sessionRow(s, count);
-    // On the page of one bot its name stands in the title.
-    if (count && topLayer().arg) row.text = count;
-    row.key = "earlier:" + sid;
-    row.clock = rowTime(s.updated_at);
-    row.paused = s.status === "paused";
     const line = el("div", "earlier-line");
     line.appendChild(makeChatButton(row, function () { openChat(sid); }));
     const isOpen = openEarlier.has(sid);
