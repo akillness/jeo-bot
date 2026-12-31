@@ -180,19 +180,202 @@ fn resolve_repo_root(repo_dir: &Path) -> Result<PathBuf, String> {
     fs::canonicalize(&raw).map_err(|e| format!("cannot canonicalize repo root '{raw}': {e}"))
 }
 
-fn is_worktree_dirty(wt_path: &Path) -> bool {
+const MAX_SUBMODULE_DEPTH: u8 = 4;
+const MAX_GITMODULES_BYTES: u64 = 1_048_576;
+const MAX_SHARED_INDEX_FILES: usize = 16;
+
+fn validate_submodule_rel_path(rel: &str) -> Result<(), String> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\0')
+        || rel.contains('\r')
+        || rel.contains('\n')
+        || rel.contains('\\')
+    {
+        return Err(format!("invalid submodule path '{rel}'"));
+    }
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(_) => {}
+            _ => return Err(format!("disallowed submodule path component in '{rel}'")),
+        }
+    }
+    Ok(())
+}
+
+/// R3-H1: Lists gitlink (`160000`) and `.gitmodules` paths safely using `SanitizedGitDir`
+/// (zero filter/hook/submodule config execution).
+fn find_gitlink_entries(wt_path: &Path) -> Result<Vec<(String, Option<String>)>, String> {
+    let mut map: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let (ls_out, _, _) = safe_git_readonly_cmd(wt_path, false, &["ls-files", "--stage", "-z"])?;
+    if !ls_out.status.success() {
+        return Err(format!(
+            "git ls-files --stage failed: {}",
+            String::from_utf8_lossy(&ls_out.stderr).trim()
+        ));
+    }
+    for rec in ls_out.stdout.split(|&b| b == 0) {
+        if rec.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = rec.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let meta = String::from_utf8_lossy(&rec[..tab_pos]);
+        let mut parts = meta.split_ascii_whitespace();
+        let mode = parts.next().unwrap_or("");
+        let oid = parts.next().unwrap_or("");
+        if mode != "160000" {
+            continue;
+        }
+        let rel = std::str::from_utf8(&rec[tab_pos + 1..])
+            .map_err(|_| "non-UTF-8 submodule path in index".to_string())?;
+        validate_submodule_rel_path(rel)?;
+        let oid_opt = if !oid.is_empty() && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(oid.to_ascii_lowercase())
+        } else {
+            None
+        };
+        map.entry(rel.to_string()).or_insert(oid_opt);
+    }
+
+    let gm_path = wt_path.join(".gitmodules");
+    if let Ok(meta) = fs::symlink_metadata(&gm_path) {
+        if meta.file_type().is_symlink() {
+            return Err("refusing symlinked .gitmodules".into());
+        }
+        if meta.is_file() {
+            if meta.len() > MAX_GITMODULES_BYTES {
+                return Err("refusing oversized .gitmodules".into());
+            }
+            let f =
+                fs::File::open(&gm_path).map_err(|e| format!("failed to open .gitmodules: {e}"))?;
+            let mut raw = String::new();
+            f.take(MAX_GITMODULES_BYTES.saturating_add(1))
+                .read_to_string(&mut raw)
+                .map_err(|e| format!("failed to read .gitmodules: {e}"))?;
+            if raw.len() as u64 > MAX_GITMODULES_BYTES {
+                return Err("refusing oversized .gitmodules".into());
+            }
+            for line in raw.lines() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') || t.starts_with(';') || t.starts_with('[') {
+                    continue;
+                }
+                if let Some((k, v)) = t.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("path") {
+                        let clean = strip_git_cfg_inline_comment(v).trim_matches('"').trim();
+                        if !clean.is_empty() {
+                            validate_submodule_rel_path(clean)?;
+                            map.entry(clean.to_string()).or_insert(None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(map.into_iter().collect())
+}
+
+/// R3-H1: Returns direct initialized submodules (gitlink dirs with a `.git` entry or non-empty files).
+fn find_initialized_submodules(
+    wt_path: &Path,
+    depth: u8,
+) -> Result<Vec<(PathBuf, Option<String>)>, String> {
+    if depth > MAX_SUBMODULE_DEPTH {
+        return Ok(Vec::new());
+    }
+    let canon_wt = fs::canonicalize(wt_path)
+        .map_err(|e| format!("cannot canonicalize '{}': {e}", wt_path.display()))?;
+    let mut out = Vec::new();
+    for (rel, expected_oid) in find_gitlink_entries(&canon_wt)? {
+        let mut cur = canon_wt.clone();
+        let mut missing = false;
+        for comp in Path::new(&rel).components() {
+            cur.push(comp);
+            match fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(format!("refusing symlinked submodule path '{rel}'"));
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    missing = true;
+                    break;
+                }
+            }
+        }
+        if missing || !cur.is_dir() {
+            continue;
+        }
+        let sub_dot_git = cur.join(".git");
+        let dot_git_present = match fs::symlink_metadata(&sub_dot_git) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(format!("refusing symlinked submodule .git in '{rel}'"));
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        };
+        let non_empty = if dot_git_present {
+            true
+        } else {
+            fs::read_dir(&cur)
+                .map_err(|e| format!("failed to inspect submodule dir '{rel}': {e}"))?
+                .next()
+                .is_some()
+        };
+        if non_empty {
+            out.push((cur, expected_oid));
+        }
+    }
+    Ok(out)
+}
+
+fn is_worktree_dirty_depth(wt_path: &Path, depth: u8) -> bool {
     if !wt_path.is_dir() {
         return false;
     }
-    // R2-H1: Inspect status via private sanitized GIT_DIR snapshot; fail closed (treat error as dirty).
-    match safe_git_readonly_cmd(
+    // R2-H1 + R3-H1: Inspect status via private sanitized GIT_DIR snapshot; fail closed.
+    let self_dirty = match safe_git_readonly_cmd(
         wt_path,
         false,
         &["status", "--porcelain", "--ignore-submodules=all", "--"],
     ) {
         Ok((o, _, _)) => !o.status.success() || !o.stdout.is_empty(),
         Err(_) => true,
+    };
+    if self_dirty {
+        return true;
     }
+    let subs = match find_initialized_submodules(wt_path, depth) {
+        Ok(s) => s,
+        Err(_) => return true,
+    };
+    for (sub_dir, expected_oid) in subs {
+        if sub_dir.join(".git").exists() {
+            if is_worktree_dirty_depth(&sub_dir, depth.saturating_add(1)) {
+                return true;
+            }
+            if let Some(oid) = expected_oid {
+                let head_ok = safe_git_readonly_cmd(&sub_dir, false, &["rev-parse", "HEAD"])
+                    .is_ok_and(|(o, _, _)| {
+                        o.status.success()
+                            && String::from_utf8_lossy(&o.stdout)
+                                .trim()
+                                .eq_ignore_ascii_case(&oid)
+                    });
+                if !head_ok {
+                    return true;
+                }
+            }
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_worktree_dirty(wt_path: &Path) -> bool {
+    is_worktree_dirty_depth(wt_path, 0)
 }
 
 struct PorcelainWorktree {
@@ -842,6 +1025,26 @@ pub fn worktree_remove(
             live_workers.join(", ")
         ));
     }
+    if wt_path.is_dir() && !force {
+        // R3-H1: Refuse removal of worktrees with initialized submodules when !force
+        // without letting git execute untrusted repo or submodule filters.
+        match find_initialized_submodules(&wt_path, 0) {
+            Err(e) => {
+                return Err(format!(
+                    "refusing to remove worktree '{}': failed to inspect submodules ({e}); pass --force to override",
+                    wt.name
+                ));
+            }
+            Ok(subs) if !subs.is_empty() => {
+                return Err(format!(
+                    "working trees containing submodules cannot be moved or removed without --force (worktree '{}' has {} initialized submodule(s))",
+                    wt.name,
+                    subs.len()
+                ));
+            }
+            Ok(_) => {}
+        }
+    }
     let dirty = is_worktree_dirty(&wt_path);
     if dirty && !force {
         return Err(format!(
@@ -874,7 +1077,18 @@ pub fn worktree_remove(
     if wt_path.exists() {
         // R2-H1: `dirty` and `live_workers` were already checked safely above via SanitizedGitDir.
         // Pass `--force` and run with `safe_git_cmd` so git never executes filters/fsmonitor during remove.
-        let args = vec!["worktree", "remove", "--force", "--", &wt.worktree_path];
+        let args = if force {
+            vec![
+                "worktree",
+                "remove",
+                "--force",
+                "--force",
+                "--",
+                &wt.worktree_path,
+            ]
+        } else {
+            vec!["worktree", "remove", "--force", "--", &wt.worktree_path]
+        };
         let rm_out = safe_git_cmd(&repo_root, &args)?;
         if !rm_out.status.success() {
             return Err(format!(
@@ -889,7 +1103,8 @@ pub fn worktree_remove(
         let valid_branch =
             validate_git_ref_name("branch", &wt.branch).map_err(|e| e.to_string())?;
         let flag = if force { "-D" } else { "-d" };
-        let b_out = git_cmd(&repo_root, &["branch", flag, "--", &valid_branch])?;
+        // R3-L3: Use safe_git_cmd so repo `reference-transaction` hooks never execute.
+        let b_out = safe_git_cmd(&repo_root, &["branch", flag, "--", &valid_branch])?;
         branch_deleted = b_out.status.success();
     }
 
@@ -925,7 +1140,7 @@ pub fn worktree_prune(
     let mut git_pruned = false;
     for repo in repos {
         if repo.is_dir() {
-            if let Ok(out) = git_cmd(&repo, &["worktree", "prune"]) {
+            if let Ok(out) = safe_git_cmd(&repo, &["worktree", "prune"]) {
                 if out.status.success() {
                     git_pruned = true;
                 }
@@ -1020,7 +1235,6 @@ fn collect_git_config_blank_overrides(repo_dir: &Path) -> Result<Vec<String>, St
         "core.editor=false".into(),
         "core.hooksPath=/dev/null".into(),
         "core.attributesFile=/dev/null".into(),
-        "core.autocrlf=false".into(),
         "credential.helper=".into(),
         "diff.external=".into(),
         "diff.textconv=".into(),
@@ -1295,25 +1509,57 @@ fn parse_safe_bool(val: &str) -> Option<&'static str> {
     }
 }
 
-/// R2-H1 + R2-M5 + R2-L1: Generates a minimal config containing ONLY allow-listed
+fn parse_safe_autocrlf(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" => Some("true"),
+        "false" => Some("false"),
+        "input" => Some("input"),
+        _ => None,
+    }
+}
+
+fn parse_safe_eol(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "lf" => Some("lf"),
+        "crlf" => Some("crlf"),
+        "native" => Some("native"),
+        _ => None,
+    }
+}
+
+/// R2-H1 + R2-M5 + R2-L1 + R3-L1: Generates a minimal config containing ONLY allow-listed
 /// non-executable format keys parsed in pure Rust (never invoking `git config` on untrusted files).
-fn build_safe_git_config(common_dir: &Path) -> Result<String, String> {
+fn build_safe_git_config(common_dir: &Path, git_dir: &Path) -> Result<String, String> {
     let cfg_path = common_dir.join("config");
     reject_if_symlink(&cfg_path, "config")?;
     let mut filemode: Option<&'static str> = None;
     let mut ignorecase: Option<&'static str> = None;
     let mut precompose: Option<&'static str> = None;
+    let mut autocrlf: Option<&'static str> = None;
+    let mut eol: Option<&'static str> = None;
+    let mut splitindex: Option<&'static str> = None;
+    let mut worktree_cfg_enabled = false;
     let mut objectformat: Option<&'static str> = None;
     let mut refstorage: Option<&'static str> = None;
 
-    if cfg_path.is_file() {
-        let meta = fs::symlink_metadata(&cfg_path)
-            .map_err(|e| format!("failed to stat git config: {e}"))?;
+    let parse_file = |path: &Path,
+                      allow_extensions: bool,
+                      filemode: &mut Option<&'static str>,
+                      ignorecase: &mut Option<&'static str>,
+                      precompose: &mut Option<&'static str>,
+                      autocrlf: &mut Option<&'static str>,
+                      eol: &mut Option<&'static str>,
+                      splitindex: &mut Option<&'static str>,
+                      worktree_cfg_enabled: &mut bool,
+                      objectformat: &mut Option<&'static str>,
+                      refstorage: &mut Option<&'static str>|
+     -> Result<(), String> {
+        let meta =
+            fs::symlink_metadata(path).map_err(|e| format!("failed to stat git config: {e}"))?;
         if meta.file_type().is_symlink() {
             return Err("refusing symlinked git config".into());
         }
-        let file =
-            fs::File::open(&cfg_path).map_err(|e| format!("failed to open git config: {e}"))?;
+        let file = fs::File::open(path).map_err(|e| format!("failed to open git config: {e}"))?;
         let reader = BufReader::new(file.take(GIT_SNAP_MAX_CONFIG_BYTES));
         let mut section = String::new();
         for line_res in reader.lines() {
@@ -1347,21 +1593,67 @@ fn build_safe_git_config(common_dir: &Path) -> Result<String, String> {
             let key = k_raw.trim().to_ascii_lowercase();
             let val_clean = strip_git_cfg_inline_comment(v_raw).trim_matches('"');
             match (section.as_str(), key.as_str()) {
-                ("core", "filemode") => filemode = parse_safe_bool(val_clean),
-                ("core", "ignorecase") => ignorecase = parse_safe_bool(val_clean),
-                ("core", "precomposeunicode") => precompose = parse_safe_bool(val_clean),
-                ("extensions", "objectformat") => match val_clean.to_ascii_lowercase().as_str() {
-                    "sha1" => objectformat = Some("sha1"),
-                    "sha256" => objectformat = Some("sha256"),
-                    _ => {}
-                },
-                ("extensions", "refstorage") => match val_clean.to_ascii_lowercase().as_str() {
-                    "files" => refstorage = Some("files"),
-                    "reftable" => refstorage = Some("reftable"),
-                    _ => {}
-                },
+                ("core", "filemode") => *filemode = parse_safe_bool(val_clean),
+                ("core", "ignorecase") => *ignorecase = parse_safe_bool(val_clean),
+                ("core", "precomposeunicode") => *precompose = parse_safe_bool(val_clean),
+                ("core", "autocrlf") => *autocrlf = parse_safe_autocrlf(val_clean),
+                ("core", "eol") => *eol = parse_safe_eol(val_clean),
+                ("core", "splitindex") => *splitindex = parse_safe_bool(val_clean),
+                ("extensions", "worktreeconfig") if allow_extensions => {
+                    *worktree_cfg_enabled = parse_safe_bool(val_clean) == Some("true");
+                }
+                ("extensions", "objectformat") if allow_extensions => {
+                    match val_clean.to_ascii_lowercase().as_str() {
+                        "sha1" => *objectformat = Some("sha1"),
+                        "sha256" => *objectformat = Some("sha256"),
+                        _ => {}
+                    }
+                }
+                ("extensions", "refstorage") if allow_extensions => {
+                    match val_clean.to_ascii_lowercase().as_str() {
+                        "files" => *refstorage = Some("files"),
+                        "reftable" => *refstorage = Some("reftable"),
+                        _ => {}
+                    }
+                }
                 _ => {}
             }
+        }
+        Ok(())
+    };
+
+    if cfg_path.is_file() {
+        parse_file(
+            &cfg_path,
+            true,
+            &mut filemode,
+            &mut ignorecase,
+            &mut precompose,
+            &mut autocrlf,
+            &mut eol,
+            &mut splitindex,
+            &mut worktree_cfg_enabled,
+            &mut objectformat,
+            &mut refstorage,
+        )?;
+    }
+    if worktree_cfg_enabled {
+        let wt_cfg = git_dir.join("config.worktree");
+        reject_if_symlink(&wt_cfg, "config.worktree")?;
+        if wt_cfg.is_file() {
+            parse_file(
+                &wt_cfg,
+                false,
+                &mut filemode,
+                &mut ignorecase,
+                &mut precompose,
+                &mut autocrlf,
+                &mut eol,
+                &mut splitindex,
+                &mut worktree_cfg_enabled,
+                &mut objectformat,
+                &mut refstorage,
+            )?;
         }
     }
 
@@ -1379,6 +1671,15 @@ fn build_safe_git_config(common_dir: &Path) -> Result<String, String> {
     }
     if let Some(v) = precompose {
         out.push_str(&format!("\tprecomposeunicode = {v}\n"));
+    }
+    if let Some(v) = autocrlf {
+        out.push_str(&format!("\tautocrlf = {v}\n"));
+    }
+    if let Some(v) = eol {
+        out.push_str(&format!("\teol = {v}\n"));
+    }
+    if let Some(v) = splitindex {
+        out.push_str(&format!("\tsplitindex = {v}\n"));
     }
     if objectformat.is_some() || refstorage.is_some() {
         out.push_str("[extensions]\n");
@@ -1465,7 +1766,7 @@ fn build_sanitized_git_dir(
         dir,
     };
 
-    let safe_cfg = build_safe_git_config(common_dir)?;
+    let safe_cfg = build_safe_git_config(common_dir, git_dir)?;
     let cfg_dst = guard.dir.join("config");
     fs::write(&cfg_dst, safe_cfg.as_bytes())
         .map_err(|e| format!("failed to write sanitized git config: {e}"))?;
@@ -1497,6 +1798,43 @@ fn build_sanitized_git_dir(
             GIT_SNAP_MAX_INDEX_BYTES,
             "index",
         )?;
+        // R3-L2: Copy split-index `sharedindex.*` files so split-index repos inspect cleanly.
+        let mut copied_shared: BTreeSet<String> = BTreeSet::new();
+        let mut scan_dirs = vec![git_dir];
+        if common_dir != git_dir {
+            scan_dirs.push(common_dir);
+        }
+        for sdir in scan_dirs {
+            if let Ok(entries) = fs::read_dir(sdir) {
+                for ent in entries.flatten() {
+                    if copied_shared.len() >= MAX_SHARED_INDEX_FILES {
+                        break;
+                    }
+                    let fname_os = ent.file_name();
+                    let Some(fname) = fname_os.to_str() else {
+                        continue;
+                    };
+                    let Some(suffix) = fname.strip_prefix("sharedindex.") else {
+                        continue;
+                    };
+                    if suffix.is_empty()
+                        || !suffix
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                        || copied_shared.contains(fname)
+                    {
+                        continue;
+                    }
+                    copy_regular_capped(
+                        &ent.path(),
+                        &guard.dir.join(fname),
+                        GIT_SNAP_MAX_INDEX_BYTES,
+                        "sharedindex",
+                    )?;
+                    copied_shared.insert(fname.to_string());
+                }
+            }
+        }
     }
 
     link_git_entry(
@@ -1560,8 +1898,6 @@ fn safe_git_readonly_cmd(
             "-c",
             "core.editor=false",
             "-c",
-            "core.autocrlf=false",
-            "-c",
             "credential.helper=",
             "-c",
             "diff.external=",
@@ -1595,11 +1931,11 @@ fn safe_git_readonly_cmd(
     Ok((out, canon_wt, snap_canon))
 }
 
-fn dirty_file_count(wt_path: &Path) -> usize {
+fn dirty_file_count_depth(wt_path: &Path, depth: u8) -> usize {
     if !wt_path.is_dir() {
         return 0;
     }
-    safe_git_readonly_cmd(
+    let mut count = safe_git_readonly_cmd(
         wt_path,
         false,
         &["status", "--porcelain", "--ignore-submodules=all", "--"],
@@ -1611,10 +1947,44 @@ fn dirty_file_count(wt_path: &Path) -> usize {
                 .filter(|l| !l.trim().is_empty())
                 .count()
         } else {
-            0
+            1
         }
     })
-    .unwrap_or(0)
+    .unwrap_or(1);
+    match find_initialized_submodules(wt_path, depth) {
+        Err(_) => {
+            count += 1;
+        }
+        Ok(subs) => {
+            for (sub_dir, expected_oid) in subs {
+                if sub_dir.join(".git").exists() {
+                    let sub_n = dirty_file_count_depth(&sub_dir, depth.saturating_add(1));
+                    if sub_n > 0 {
+                        count += sub_n;
+                    } else if let Some(oid) = expected_oid {
+                        let head_ok =
+                            safe_git_readonly_cmd(&sub_dir, false, &["rev-parse", "HEAD"])
+                                .is_ok_and(|(o, _, _)| {
+                                    o.status.success()
+                                        && String::from_utf8_lossy(&o.stdout)
+                                            .trim()
+                                            .eq_ignore_ascii_case(&oid)
+                                });
+                        if !head_ok {
+                            count += 1;
+                        }
+                    }
+                } else {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+fn dirty_file_count(wt_path: &Path) -> usize {
+    dirty_file_count_depth(wt_path, 0)
 }
 
 pub fn worktree_ps(
@@ -2571,6 +2941,278 @@ mod tests {
         let rm_res = worktree_remove(&home, &c.worktree.id, false, false, false).unwrap();
         assert!(!c_rm.exists(), "R2-H1 canary ran during worktree_remove");
         assert!(!Path::new(&rm_res.path).exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r3_h1_l1_l2_l3_submodule_autocrlf_split_index_and_branch_hook() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-wt-r3-{}-{}",
+            std::process::id(),
+            random_hex(4).unwrap()
+        ));
+        let jhome = base.join("jhome");
+        let sub_origin = base.join("sub_origin");
+        let repo_sub = base.join("repo_sub");
+        let repo_crlf = base.join("repo_crlf");
+        let repo_split = base.join("repo_split");
+        let repo_hook = base.join("repo_hook");
+        let canaries = base.join("canaries");
+        for d in [
+            &jhome,
+            &sub_origin,
+            &repo_sub,
+            &repo_crlf,
+            &repo_split,
+            &repo_hook,
+            &canaries,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let home = BotHome::new(jhome.clone());
+        home.init().unwrap();
+
+        let run_g = |dir: &Path, args: &[&str]| {
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "protocol.file.allow=always"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        };
+        let init_repo = |dir: &Path| {
+            run_g(dir, &["init", "-b", "main"]);
+            run_g(dir, &["config", "user.email", "t@e.invalid"]);
+            run_g(dir, &["config", "user.name", "T"]);
+        };
+
+        // 1. R3-H1: dirty initialized submodule refused without --force + 0 canaries with evil filters
+        init_repo(&sub_origin);
+        fs::write(sub_origin.join("s.txt"), "v1\n").unwrap();
+        fs::write(sub_origin.join(".gitattributes"), "* filter=subevil\n").unwrap();
+        run_g(&sub_origin, &["add", "."]);
+        run_g(&sub_origin, &["commit", "-m", "sub init"]);
+
+        init_repo(&repo_sub);
+        fs::write(repo_sub.join("m.txt"), "m1\n").unwrap();
+        fs::write(repo_sub.join(".gitattributes"), "*.txt filter=pevil\n").unwrap();
+        run_g(&repo_sub, &["add", "."]);
+        run_g(&repo_sub, &["commit", "-m", "main init"]);
+        run_g(
+            &repo_sub,
+            &[
+                "submodule",
+                "add",
+                &sub_origin.to_string_lossy(),
+                "deps/sub",
+            ],
+        );
+        run_g(&repo_sub, &["commit", "-m", "add sub"]);
+
+        let c_sub = worktree_create(
+            &home,
+            &WorktreeCreateRequest {
+                name: "r3-sub-wt".into(),
+                repo_dir: repo_sub.clone(),
+                managed_root: None,
+                branch: None,
+                base_branch: None,
+                placement: WorktreePlacement::NewChild,
+                parent_worktree_id: None,
+                bot_slug: None,
+                setup_mode: WorktreeSetupMode::Skip,
+            },
+        )
+        .unwrap();
+        let wt_sub = PathBuf::from(&c_sub.worktree.worktree_path);
+        run_g(&wt_sub, &["submodule", "update", "--init"]);
+        fs::write(wt_sub.join("deps/sub/s.txt"), "edited\n").unwrap();
+        fs::write(wt_sub.join("deps/sub/new.txt"), "untracked\n").unwrap();
+
+        let p_canary = canaries.join("parent_evil");
+        let s_canary = canaries.join("sub_evil");
+        let p_cfg = repo_sub.join(".git/config");
+        fs::write(
+            &p_cfg,
+            format!(
+                "{}\n[core]\n\tfsmonitor = sh -c 'touch {}'\n[filter \"pevil\"]\n\tclean = sh -c 'touch {} && cat'\n",
+                fs::read_to_string(&p_cfg).unwrap(),
+                p_canary.display(),
+                p_canary.display()
+            ),
+        )
+        .unwrap();
+        // Inject malicious config into initialized submodule gitdir
+        let sub_gd_ptr = fs::read_to_string(wt_sub.join("deps/sub/.git")).unwrap();
+        let sub_gd_raw = sub_gd_ptr.trim().strip_prefix("gitdir:").unwrap().trim();
+        let sub_gd = if Path::new(sub_gd_raw).is_absolute() {
+            PathBuf::from(sub_gd_raw)
+        } else {
+            wt_sub.join("deps/sub").join(sub_gd_raw)
+        };
+        let s_cfg = sub_gd.join("config");
+        fs::write(
+            &s_cfg,
+            format!(
+                "{}\n[core]\n\tfsmonitor = sh -c 'touch {}'\n[filter \"subevil\"]\n\tclean = sh -c 'touch {} && cat'\n",
+                fs::read_to_string(&s_cfg).unwrap(),
+                s_canary.display(),
+                s_canary.display()
+            ),
+        )
+        .unwrap();
+
+        let listed_sub = worktree_list(&home, Some(&repo_sub)).unwrap();
+        let wt_entry = listed_sub
+            .iter()
+            .find(|e| {
+                e.managed
+                    .as_ref()
+                    .is_some_and(|m| m.id == c_sub.worktree.id)
+            })
+            .unwrap();
+        assert!(
+            wt_entry.dirty,
+            "R3-H1 dirty submodule must report dirty=true"
+        );
+        assert!(!p_canary.exists() && !s_canary.exists());
+
+        let _ = worktree_diff(&home, &c_sub.worktree.id, None).unwrap();
+        assert!(!p_canary.exists() && !s_canary.exists());
+
+        let rm_err = worktree_remove(&home, &c_sub.worktree.id, false, false, false).unwrap_err();
+        assert!(
+            rm_err.contains(
+                "working trees containing submodules cannot be moved or removed without --force"
+            ),
+            "unexpected R3-H1 error: {rm_err}"
+        );
+        assert!(wt_sub.join("deps/sub/s.txt").is_file());
+        assert!(wt_sub.join("deps/sub/new.txt").is_file());
+        assert!(!p_canary.exists() && !s_canary.exists());
+
+        let rm_force = worktree_remove(&home, &c_sub.worktree.id, true, false, false).unwrap();
+        assert!(!Path::new(&rm_force.path).exists());
+        assert!(!p_canary.exists() && !s_canary.exists());
+
+        // 2. R3-L1: core.autocrlf=true CRLF worktree reports dirty=false and removes cleanly without --force
+        init_repo(&repo_crlf);
+        run_g(&repo_crlf, &["config", "core.autocrlf", "true"]);
+        fs::write(repo_crlf.join("line.txt"), "hello\nworld\n").unwrap();
+        run_g(&repo_crlf, &["add", "."]);
+        run_g(&repo_crlf, &["commit", "-m", "lf"]);
+        let c_crlf = worktree_create(
+            &home,
+            &WorktreeCreateRequest {
+                name: "r3-crlf-wt".into(),
+                repo_dir: repo_crlf.clone(),
+                managed_root: None,
+                branch: None,
+                base_branch: None,
+                placement: WorktreePlacement::NewChild,
+                parent_worktree_id: None,
+                bot_slug: None,
+                setup_mode: WorktreeSetupMode::Skip,
+            },
+        )
+        .unwrap();
+        let listed_crlf = worktree_list(&home, Some(&repo_crlf)).unwrap();
+        let crlf_entry = listed_crlf
+            .iter()
+            .find(|e| {
+                e.managed
+                    .as_ref()
+                    .is_some_and(|m| m.id == c_crlf.worktree.id)
+            })
+            .unwrap();
+        assert!(
+            !crlf_entry.dirty,
+            "R3-L1 autocrlf=true fresh wt must be clean"
+        );
+        worktree_remove(&home, &c_crlf.worktree.id, false, false, false).unwrap();
+
+        // 3. R3-L2: split-index repo works cleanly for list, diff, and rm
+        init_repo(&repo_split);
+        fs::write(repo_split.join("a.txt"), "alpha\n").unwrap();
+        run_g(&repo_split, &["add", "."]);
+        run_g(&repo_split, &["commit", "-m", "split init"]);
+        run_g(&repo_split, &["update-index", "--split-index"]);
+        let c_split = worktree_create(
+            &home,
+            &WorktreeCreateRequest {
+                name: "r3-split-wt".into(),
+                repo_dir: repo_split.clone(),
+                managed_root: None,
+                branch: None,
+                base_branch: None,
+                placement: WorktreePlacement::NewChild,
+                parent_worktree_id: None,
+                bot_slug: None,
+                setup_mode: WorktreeSetupMode::Skip,
+            },
+        )
+        .unwrap();
+        let wt_split = PathBuf::from(&c_split.worktree.worktree_path);
+        run_g(&wt_split, &["update-index", "--split-index"]);
+        let listed_split = worktree_list(&home, Some(&repo_split)).unwrap();
+        let split_entry = listed_split
+            .iter()
+            .find(|e| {
+                e.managed
+                    .as_ref()
+                    .is_some_and(|m| m.id == c_split.worktree.id)
+            })
+            .unwrap();
+        assert!(!split_entry.dirty, "R3-L2 split-index wt must be clean");
+        let _ = worktree_diff(&home, &c_split.worktree.id, None).unwrap();
+        worktree_remove(&home, &c_split.worktree.id, false, false, false).unwrap();
+
+        // 4. R3-L3: worktree_remove --delete-branch never executes reference-transaction hook
+        init_repo(&repo_hook);
+        fs::write(repo_hook.join("h.txt"), "hook\n").unwrap();
+        run_g(&repo_hook, &["add", "."]);
+        run_g(&repo_hook, &["commit", "-m", "hook init"]);
+        let c_hook = worktree_create(
+            &home,
+            &WorktreeCreateRequest {
+                name: "r3-hook-wt".into(),
+                repo_dir: repo_hook.clone(),
+                managed_root: None,
+                branch: None,
+                base_branch: None,
+                placement: WorktreePlacement::NewChild,
+                parent_worktree_id: None,
+                bot_slug: None,
+                setup_mode: WorktreeSetupMode::Skip,
+            },
+        )
+        .unwrap();
+        // Install malicious hook AFTER worktree_create so we test worktree_remove --delete-branch directly.
+        let hook_canary = canaries.join("ref_tx_hook");
+        let hook_path = repo_hook.join(".git/hooks/reference-transaction");
+        fs::write(
+            &hook_path,
+            format!("#!/bin/sh\ntouch '{}'\n", hook_canary.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let rm_hook = worktree_remove(&home, &c_hook.worktree.id, false, true, false).unwrap();
+        assert!(rm_hook.branch_deleted, "R3-L3 expected branch deleted");
+        assert!(
+            !hook_canary.exists(),
+            "R3-L3 reference-transaction hook executed!"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
