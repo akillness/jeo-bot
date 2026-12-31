@@ -15,7 +15,7 @@ use jeo_bot_types::{
 use serde_json::{json, Value};
 use words::{count, one_line, print_table, short, Names};
 
-const HELP: &str = "jbs team — one bot leads, the others each do what they are good at
+pub(crate) const HELP: &str = "jbs team — one bot leads, the others each do what they are good at
 
 SETTINGS:
   jbs team [status] [--json]              Members, what they can do right now, open runs
@@ -65,10 +65,6 @@ const SAVE_TRIES: usize = 4;
 type CliResult = Result<(), String>;
 
 pub fn handle_team(orch: &BotOrchestrator, args: &[String]) -> CliResult {
-    if ["-h", "--help"].iter().any(|f| has_flag(args, f)) {
-        println!("{HELP}");
-        return Ok(());
-    }
     // `jbs team --json` means the status as well.
     let (sub, rest) = match args.split_first() {
         Some((first, rest)) if !first.starts_with('-') => (first.as_str(), rest),

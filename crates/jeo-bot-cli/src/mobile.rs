@@ -9,7 +9,7 @@ mod words;
 pub(crate) use client::{who_answers, Who};
 
 use crate::host::Service;
-use crate::{flag_value, has_flag, host, positionals, validate_flags, wants_help};
+use crate::{flag_value, has_flag, host, positionals, validate_flags};
 use client::{page_status, request, Reply};
 use jeo_bot_orch::tailscale::{close, Own, Tailscale, DOWNLOAD_PAGE};
 use jeo_bot_orch::{qr, ui_token_path, DEFAULT_PORT, DEFAULT_UI_PORT};
@@ -202,16 +202,19 @@ impl From<io::Error> for Halt {
 
 type Done<T = ()> = Result<T, Halt>;
 
-pub(crate) fn handle_mobile(home: &BotHome, args: &[String]) -> Result<(), String> {
-    let lang = match has_flag(args, "--korean") {
+fn lang(args: &[String]) -> Lang {
+    match has_flag(args, "--korean") {
         true => Lang::Ko,
         false => Lang::En,
-    };
-    if wants_help(args) {
-        println!("{}", words::help(lang));
-        return Ok(());
     }
-    let wish = Wish::read(args, lang)?;
+}
+
+pub(crate) fn help(args: &[String]) -> &'static str {
+    words::help(lang(args))
+}
+
+pub(crate) fn handle_mobile(home: &BotHome, args: &[String]) -> Result<(), String> {
+    let wish = Wish::read(args, lang(args))?;
     let (stdin, stdout) = (io::stdin(), io::stdout());
     let shows = stdout.is_terminal();
     let env = std::env::var_os;

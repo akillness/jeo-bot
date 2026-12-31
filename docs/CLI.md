@@ -28,7 +28,7 @@ Everything that JeoBts can do in the terminal, sorted by task. For the page in t
 ## Good to know
 
 - `jbs`, `jb` and `jeobts` are the same command.
-- `jbs --help` lists all commands, `jbs <command> --help` shows one of them in short. The options are explained here.
+- `jbs --help` lists all commands, and `jbs <command> --help` shows all options of one, such as `jbs room post --help`. This page explains more about them.
 - `<bot>` is the short name of a bot, such as `jeo`. `@jeo` works too. `jbs list` shows it in the first column.
 - Put a text in quotes: `jbs ask jeo "Plan my day"`. It may start with a dash, such as a pasted list. `--` ends the options.
 - `--json` gives the answer in a form for scripts. Nearly all commands know it.
@@ -271,14 +271,14 @@ The addresses of local servers come from `OLLAMA_HOST` (only this computer), `LL
 | Command | What it does |
 |---|---|
 | `jbs login` | Choose an AI from a list and connect it |
-| `jbs login <name>` | Connect this one: `agy`, `claude`, `codex`, `jeo`, `gemini-cli`, `opencode`, `pi`, `openai`, `anthropic`, `gemini`, `openrouter`, `ollama`, `llama-cpp` or `vllm`. `gemini` is the key, `gemini-cli` the program |
+| `jbs login <name>` | Connect this one: `agy`, `claude`, `codex`, `jeo`, `gemini-cli`, `opencode`, `pi`, `openai`, `anthropic`, `gemini`, `openrouter`, `ollama`, `llama-cpp` or `vllm`. `gemini` is the key, `gemini-cli` the program. For a program it knows the options of `jbs auth login`, for a key those of `jbs provider set` |
 | `jbs logout <name>` | Sign out, or remove the key |
 | `jbs provider list` | All AIs and whether they are ready |
 | `jbs provider models [name]` | Models that can be used. `--all` shows the locked ones too |
 | `jbs provider test <name>` | Tries the connection. `--timeout-ms <n>` |
-| `jbs provider set <name>` | Set a key, a model or an address |
+| `jbs provider set <name>` | Set a key, a model or an address: `--api-key-stdin`, `--api-key-env <VAR>`, `--local`, `--model <name>`, `--base-url <url>` |
 | `jbs provider unset <name>` | Remove them |
-| `jbs provider select <name>` | Use this AI first. With `--bot <bot>` only for this bot |
+| `jbs provider select <name>` | Use this AI first, with `--model <name>` if you like. With `--bot <bot>` only for this bot |
 
 JeoBts asks each program with its own command whether you are signed in. It never reads tokens or private files of other programs.
 
@@ -298,7 +298,7 @@ jbs provider select openai --model gpt-4.1
 jbs provider select agy-cli --bot secretary
 ```
 
-`--sync-router` puts the AI into the list that the router uses, or takes it out. `list` and `models` also know `--refresh`, `--skip-local-probe` and `--claude-config-dir <dir>`.
+`--sync-router` puts the AI into the list that the router uses, or takes it out. `list` and `models` also know `--refresh` (ask again) and `--skip-local-probe` or `--skip-ollama-probe` (leave out the servers on this computer). `list`, `models` and `select` know `--claude-config-dir <dir>`.
 
 Keys are stored in `~/.jeo-bot/credentials.json`, which only you can read, and are never shown again. JeoBts looks for a key in this order:
 
@@ -314,11 +314,11 @@ Keys are stored in `~/.jeo-bot/credentials.json`, which only you can read, and a
 |---|---|
 | `jbs auth status` | Sign-ins and Orca accounts. `--refresh` asks again |
 | `jbs auth login <agent>`, `logout <agent>` | Sign in or out. Login knows `--device-auth`, `--via-orca` and `--no-sync` |
-| `jbs auth models [agent]` | Their models. `--all` shows the locked ones too |
+| `jbs auth models [agent]` | Their models. `--all` shows the locked ones too, `--refresh` asks again |
 | `jbs auth select --agent <agent>` | Choose its `--account`, `--model` and `--role chat\|coding\|both` |
 | `jbs auth sync-router` | Put all signed-in agents into the router |
 | `jbs account add --agent <agent> --label <name>` | Add an account. `--select` uses it from now on. `--device-auth`, `--no-sync`. For `jeo` also `--provider anthropic\|openai\|gemini\|antigravity\|ollama` |
-| `jbs account list` | All accounts |
+| `jbs account list` | All accounts. `--agent <agent>`, `--refresh` |
 | `jbs account select --agent <agent> --account <name>` | Use this one. `system` is the account of the program itself. `--model`, `--role chat\|coding\|both` |
 | `jbs account rm --agent <agent> --account <name> --confirm-owner` | Remove an account and its folder |
 
@@ -326,6 +326,8 @@ Keys are stored in `~/.jeo-bot/credentials.json`, which only you can read, and a
 jbs account add --agent claude --label work --select
 jbs ask secretary "Summarize my priorities" --agent claude --account work
 ```
+
+All `jbs auth` commands except `login` and `logout`, and `jbs account select`, also know `--claude-config-dir <dir>`.
 
 Accounts made with `jbs account` count at once for chats and for work on files. An account that you choose with `orca account select` counts only for programs that Orca starts.
 
@@ -352,7 +354,7 @@ jbs code "Add unit tests for the parser" --dry-run          # shows the plan
 jbs code "Add unit tests for the parser" --confirm-owner    # does it
 ```
 
-The agent works in the current folder, or in `--workspace <dir>`. Without `--confirm-owner` nothing is changed: `jbs` only says which agent would work where. Folders with private files, such as `~/.ssh`, are refused.
+The agent works in the current folder, or in `--workspace <dir>`. Without `--confirm-owner` nothing is changed: `jbs` only says which agent would work where. The exception is `--bot` with a bot that has [full access](#bots), in its own coding folder. Folders with private files, such as `~/.ssh`, are refused.
 
 Options: `--agent <agent>`, `--account <name>`, `--model <model>`, `--bot <bot>`, `--thinking <level>`, `--profile <name>`, `--timeout-secs <n>`, `--parent-task <id>`, `--claude-config-dir <dir>`, `--json`.
 
@@ -418,7 +420,7 @@ What you delete with `forget` cannot be stored again for 14 days, so that a bot 
 
 A bot for work on files always asks before such a job, even with full access, because nobody may be watching. `jbs schedule tick` and `jbs schedule list` then name the task that waits. Answer it on the page, or with `jbs tasks confirm <id> 1`.
 
-Answers stay on this computer, and `jbs schedule show <id>` prints them. To post them too, add `--delivery slack` or `--delivery discord`, together with `--channel <name>` for a connected channel or `--webhook-env <VAR>` for a webhook. With the other values `always`, `on_change`, `on_error` and `silent` nothing is posted.
+Answers stay on this computer, and `jbs schedule show <id>` prints them. To post them too, add `--delivery slack` or `--delivery discord`, together with `--channel <name>` for a connected channel or `--webhook-env <VAR>` (also `--webhook`) for a webhook. With the other values `always`, `on_change`, `on_error` and `silent` nothing is posted.
 
 ## Slack and Discord
 

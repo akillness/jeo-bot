@@ -28,7 +28,7 @@ JeoBts가 터미널에서 할 수 있는 모든 일을 목적별로 정리했습
 ## 알아 두기
 
 - `jbs`, `jb`, `jeobts`는 같은 명령입니다.
-- `jbs --help`는 모든 명령을, `jbs <command> --help`는 그 명령의 사용법을 짧게 보여 줍니다. 옵션은 이 문서에서 설명합니다.
+- `jbs --help`는 모든 명령을, `jbs <command> --help`는 그 명령의 모든 옵션을 보여 줍니다. 예를 들어 `jbs room post --help`처럼 씁니다. 도움말은 영어로 나오고, 자세한 설명은 이 문서에 있습니다.
 - `<bot>`에는 `jeo`처럼 짧은 봇 이름을 적습니다. `@jeo`라고 써도 됩니다. `jbs list`의 첫 번째 칸에 나옵니다.
 - 문장은 따옴표로 묶습니다: `jbs ask jeo "오늘 계획을 세워 줘"`. 붙여 넣은 목록처럼 `-`로 시작해도 됩니다. `--` 뒤에 오는 내용은 옵션으로 보지 않습니다.
 - `--json`을 붙이면 스크립트에서 쓰기 좋은 형태로 나옵니다. 거의 모든 명령에서 쓸 수 있습니다.
@@ -271,14 +271,14 @@ jbs team run "새 메모 앱으로 옮기는 일을 도와주세요:
 | 명령어 | 하는 일 |
 |---|---|
 | `jbs login` | 목록에서 AI를 골라 연결합니다 |
-| `jbs login <name>` | 이 AI를 연결합니다: `agy`, `claude`, `codex`, `jeo`, `gemini-cli`, `opencode`, `pi`, `openai`, `anthropic`, `gemini`, `openrouter`, `ollama`, `llama-cpp`, `vllm`. `gemini`는 키, `gemini-cli`는 프로그램입니다 |
+| `jbs login <name>` | 이 AI를 연결합니다: `agy`, `claude`, `codex`, `jeo`, `gemini-cli`, `opencode`, `pi`, `openai`, `anthropic`, `gemini`, `openrouter`, `ollama`, `llama-cpp`, `vllm`. `gemini`는 키, `gemini-cli`는 프로그램입니다. 프로그램에는 `jbs auth login`의 옵션을, 키에는 `jbs provider set`의 옵션을 쓸 수 있습니다 |
 | `jbs logout <name>` | 로그아웃하거나 키를 지웁니다 |
 | `jbs provider list` | 모든 AI와 준비 상태 |
 | `jbs provider models [name]` | 쓸 수 있는 모델. `--all`은 잠긴 모델도 보여 줍니다 |
 | `jbs provider test <name>` | 연결을 시험합니다. `--timeout-ms <n>` |
-| `jbs provider set <name>` | 키, 모델, 주소를 정합니다 |
+| `jbs provider set <name>` | 키, 모델, 주소를 정합니다: `--api-key-stdin`, `--api-key-env <VAR>`, `--local`, `--model <name>`, `--base-url <url>` |
 | `jbs provider unset <name>` | 지웁니다 |
-| `jbs provider select <name>` | 이 AI를 먼저 씁니다. `--bot <bot>`을 붙이면 이 봇만 바뀝니다 |
+| `jbs provider select <name>` | 이 AI를 먼저 씁니다. `--model <name>`으로 모델도 정할 수 있습니다. `--bot <bot>`을 붙이면 이 봇만 바뀝니다 |
 
 JeoBts는 각 프로그램의 명령으로 로그인 여부를 확인합니다. 다른 프로그램의 토큰이나 비공개 파일은 읽지 않습니다.
 
@@ -298,7 +298,7 @@ jbs provider select openai --model gpt-4.1
 jbs provider select agy-cli --bot secretary
 ```
 
-`--sync-router`는 라우터가 쓰는 목록에 AI를 넣거나 뺍니다. `list`와 `models`에는 `--refresh`, `--skip-local-probe`, `--claude-config-dir <dir>`도 쓸 수 있습니다.
+`--sync-router`는 라우터가 쓰는 목록에 AI를 넣거나 뺍니다. `list`와 `models`에는 `--refresh`(다시 확인)와 `--skip-local-probe` 또는 `--skip-ollama-probe`(이 컴퓨터의 서버는 빼기)도 쓸 수 있습니다. `--claude-config-dir <dir>`은 `list`, `models`, `select`에서 쓸 수 있습니다.
 
 키는 나만 읽을 수 있는 `~/.jeo-bot/credentials.json`에 저장되고 다시 표시되지 않습니다. JeoBts는 다음 순서로 키를 찾습니다.
 
@@ -314,11 +314,11 @@ jbs provider select agy-cli --bot secretary
 |---|---|
 | `jbs auth status` | 로그인 상태와 Orca 계정. `--refresh`는 다시 확인합니다 |
 | `jbs auth login <agent>`, `logout <agent>` | 로그인과 로그아웃. 로그인에는 `--device-auth`, `--via-orca`, `--no-sync`를 쓸 수 있습니다 |
-| `jbs auth models [agent]` | 모델 목록. `--all`은 잠긴 모델도 보여 줍니다 |
+| `jbs auth models [agent]` | 모델 목록. `--all`은 잠긴 모델도 보여 주고, `--refresh`는 다시 확인합니다 |
 | `jbs auth select --agent <agent>` | `--account`, `--model`, `--role chat\|coding\|both`를 고릅니다 |
 | `jbs auth sync-router` | 로그인한 에이전트를 모두 라우터에 넣습니다 |
 | `jbs account add --agent <agent> --label <name>` | 계정을 추가합니다. `--select`를 붙이면 바로 씁니다. `--device-auth`, `--no-sync`. `jeo`에는 `--provider anthropic\|openai\|gemini\|antigravity\|ollama`도 있습니다 |
-| `jbs account list` | 모든 계정 |
+| `jbs account list` | 모든 계정. `--agent <agent>`, `--refresh` |
 | `jbs account select --agent <agent> --account <name>` | 이 계정을 씁니다. `system`은 프로그램에 직접 로그인한 계정입니다. `--model`, `--role chat\|coding\|both` |
 | `jbs account rm --agent <agent> --account <name> --confirm-owner` | 계정과 그 폴더를 삭제합니다 |
 
@@ -326,6 +326,8 @@ jbs provider select agy-cli --bot secretary
 jbs account add --agent claude --label work --select
 jbs ask secretary "우선순위를 요약해 줘" --agent claude --account work
 ```
+
+`--claude-config-dir <dir>`은 `login`과 `logout`을 뺀 모든 `jbs auth` 명령과 `jbs account select`에서 쓸 수 있습니다.
 
 `jbs account`로 만든 계정은 대화와 파일 작업에 바로 적용됩니다. `orca account select`로 고른 계정은 Orca가 실행하는 프로그램에만 적용됩니다.
 
@@ -352,7 +354,7 @@ jbs code "파서 단위 테스트를 추가해 줘" --dry-run          # 계획�
 jbs code "파서 단위 테스트를 추가해 줘" --confirm-owner    # 실제로 실행
 ```
 
-에이전트는 현재 폴더나 `--workspace <dir>`에서 일합니다. `--confirm-owner`가 없으면 아무것도 바꾸지 않고, 어느 에이전트가 어디에서 일할지만 알려 줍니다. `~/.ssh`처럼 비공개 파일이 있는 폴더는 거부합니다.
+에이전트는 현재 폴더나 `--workspace <dir>`에서 일합니다. `--confirm-owner`가 없으면 아무것도 바꾸지 않고, 어느 에이전트가 어디에서 일할지만 알려 줍니다. 다만 `--bot`에 [전체 권한](#봇)이 있는 봇을 적으면, 그 봇의 코딩 폴더에서는 묻지 않고 바꿉니다. `~/.ssh`처럼 비공개 파일이 있는 폴더는 거부합니다.
 
 옵션: `--agent <agent>`, `--account <name>`, `--model <model>`, `--bot <bot>`, `--thinking <level>`, `--profile <name>`, `--timeout-secs <n>`, `--parent-task <id>`, `--claude-config-dir <dir>`, `--json`.
 
@@ -418,7 +420,7 @@ jbs room post <id> "@secretary 체크리스트 초안을 써 줘" --dry-run \
 
 파일을 다루는 봇은 전체 권한이 있어도 예약 작업을 하기 전에 항상 묻습니다. 그 시간에 보고 있는 사람이 없을 수 있기 때문입니다. 이때 `jbs schedule tick`과 `jbs schedule list`는 어떤 작업이 기다리는지 알려 줍니다. 웹 화면에서 답하거나 `jbs tasks confirm <id> 1`로 승인하세요.
 
-답은 이 컴퓨터에 남고, `jbs schedule show <id>`로 볼 수 있습니다. 다른 곳에도 올리려면 `--delivery slack`이나 `--delivery discord`를 붙이고, 연결된 채널은 `--channel <name>`으로, 웹훅은 `--webhook-env <VAR>`로 정합니다. 그 밖의 값인 `always`, `on_change`, `on_error`, `silent`를 쓰면 아무 데도 올리지 않습니다.
+답은 이 컴퓨터에 남고, `jbs schedule show <id>`로 볼 수 있습니다. 다른 곳에도 올리려면 `--delivery slack`이나 `--delivery discord`를 붙이고, 연결된 채널은 `--channel <name>`으로, 웹훅은 `--webhook-env <VAR>`(`--webhook`도 같음)로 정합니다. 그 밖의 값인 `always`, `on_change`, `on_error`, `silent`를 쓰면 아무 데도 올리지 않습니다.
 
 ## Slack과 Discord
 

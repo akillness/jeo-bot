@@ -44,9 +44,11 @@ fn is_safe_unknown_provider_flag(flag: &str) -> bool {
 
 fn unknown_provider_flag_error(flag: &str) -> String {
     if is_safe_unknown_provider_flag(flag) {
-        format!("unknown option '{flag}' for 'jbs provider' (run `jbs --help` for usage)")
+        format!(
+            "unknown option '{flag}' for 'jbs provider' (add --help instead to see all options)"
+        )
     } else {
-        "unknown option for 'jbs provider' (run `jbs --help` for usage; do not pass raw API keys on argv)"
+        "unknown option for 'jbs provider' (add --help instead to see all options; do not pass raw API keys on argv)"
             .to_string()
     }
 }

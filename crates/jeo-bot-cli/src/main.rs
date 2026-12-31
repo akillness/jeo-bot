@@ -3,6 +3,7 @@
 mod auth;
 mod bot_profile;
 mod evolve;
+mod help;
 mod host;
 mod mobile;
 mod provider;
@@ -52,8 +53,6 @@ const REPL_HISTORY_MAX_MESSAGES: usize = 40;
 const REPL_HISTORY_MAX_TOKENS: usize = 16_000;
 
 const TUI_BOOL_FLAGS: &[&str] = &[
-    "-h",
-    "--help",
     "--live",
     "--dry-run",
     "--plain",
@@ -131,9 +130,8 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
         );
     }
     let rest = &args[1..];
-    // These have a longer help of their own.
-    if wants_help(rest) && !matches!(cmd, "tui" | "team" | "mobile") {
-        if let Some(help) = command_help(cmd) {
+    if wants_help(rest) {
+        if let Some(help) = help::page(args) {
             println!("{help}");
             return Ok(());
         }
@@ -145,26 +143,14 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "-h" | "--help" | "help" => {
-            match rest.first().map(String::as_str) {
-                Some("tui") => print_tui_help(),
-                Some("team") => return team::handle_team(&orch, &["help".to_string()]),
-                Some("mobile") => return mobile::handle_mobile(&home, &["--help".to_string()]),
-                Some(topic) => {
-                    let help = command_help(topic).ok_or_else(|| {
-                        format!("unknown command '{topic}'. Run `jbs --help` for usage.")
-                    })?;
-                    println!("{help}");
-                }
-                None => println!("{}", help_text()),
-            }
+            let topic = rest.first().map_or("", String::as_str);
+            let help = help::page(rest)
+                .ok_or_else(|| format!("unknown command '{topic}'. Run `jbs --help` for usage."))?;
+            println!("{help}");
             Ok(())
         }
         "tui" => {
             validate_flags(rest, TUI_BOOL_FLAGS, TUI_VALUE_FLAGS)?;
-            if wants_help(rest) {
-                print_tui_help();
-                return Ok(());
-            }
             let (default_bot, default_opts) = default_repl_target(&orch);
             let explicit_bot = named_bot(&orch, rest)?;
             let bot = explicit_bot.as_deref().or(default_bot.as_deref());
@@ -3566,9 +3552,9 @@ fn unknown_option_error(tok: &str) -> String {
         || body.starts_with("AIza")
         || body.starts_with("AKIA");
     if looks_secret {
-        "unknown option (redacted). Run `jbs --help` for usage.".to_string()
+        "unknown option (redacted). Add --help instead to see all options.".to_string()
     } else {
-        format!("unknown option '{tok}'. Run `jbs --help` for usage.")
+        format!("unknown option '{tok}'. Add --help instead to see all options.")
     }
 }
 
@@ -3650,7 +3636,7 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
             i += 1;
             continue;
         }
-        if is_value_flag(&args[i]) {
+        if help::takes_value(&args[i]) {
             if args.get(i + 1).is_none() {
                 return Err(format!("missing value for '{}'", args[i]));
             }
@@ -4065,95 +4051,6 @@ fn handle_bot_rm_io<R: BufRead, W: Write>(
     Ok(())
 }
 
-fn is_value_flag(arg: &str) -> bool {
-    matches!(
-        arg,
-        "--slug"
-            | "--description"
-            | "--workspace"
-            | "--access"
-            | "--template"
-            | "--model"
-            | "--provider"
-            | "--agent"
-            | "--role"
-            | "--account"
-            | "--orca-account"
-            | "--parent-task"
-            | "--profile"
-            | "--thinking"
-            | "--strategy"
-            | "--state"
-            | "--title"
-            | "--followup"
-            | "--events-limit"
-            | "--reason"
-            | "--providers"
-            | "--default-bot"
-            | "--priority"
-            | "--timeout-ms"
-            | "--cost"
-            | "--api-key-env"
-            | "--base-url"
-            | "--max-context"
-            | "--cooldown-secs"
-            | "--claude-config-dir"
-            | "--timeout-secs"
-            | "--tools"
-            | "--skills"
-            | "--skills-dir"
-            | "--keep"
-            | "--name"
-            | "--members"
-            | "--max-hops"
-            | "--max-turns"
-            | "--sender"
-            | "--limit"
-            | "--bot"
-            | "--prompt"
-            | "--cron"
-            | "--every-ms"
-            | "--once-at"
-            | "--delivery"
-            | "--channel"
-            | "--webhook-env"
-            | "--webhook"
-            | "--kind"
-            | "--room"
-            | "--token-env"
-            | "--token-file"
-            | "--public-origin"
-            | "--lines"
-            | "--signing-secret-env"
-            | "--public-key-env"
-            | "--args-json"
-            | "--channel-id"
-            | "--allowed-channels"
-            | "--allowed-users"
-            | "--message"
-            | "--thread-ts"
-            | "--interval-secs"
-            | "--max-polls"
-            | "--source"
-            | "--tags"
-            | "--backend"
-            | "--host"
-            | "--port"
-            | "--token"
-            | "--rate-limit"
-            | "--mock-reply"
-            | "--avatar"
-            | "--soul-file"
-            | "--clear"
-            | "--use-when"
-            | "--avoid-when"
-            | "--max-parallel"
-            | "--session"
-            | "--mode"
-            | "--file"
-    )
-}
-
 fn flag_values(args: &[String], flag: &str) -> Vec<String> {
     let prefix = format!("{flag}=");
     let mut out = Vec::new();
@@ -4180,7 +4077,7 @@ fn flag_values(args: &[String], flag: &str) -> Vec<String> {
             i += 1;
             continue;
         }
-        if is_value_flag(&args[i]) {
+        if help::takes_value(&args[i]) {
             i += 2;
             continue;
         }
@@ -4198,7 +4095,7 @@ fn has_flag(args: &[String], flag: &str) -> bool {
         if args[i] == flag {
             return true;
         }
-        if is_value_flag(&args[i]) {
+        if help::takes_value(&args[i]) {
             i += 2;
             continue;
         }
@@ -4220,7 +4117,7 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
         if let Some(v) = args[i].strip_prefix(&prefix) {
             return Some(v.to_string());
         }
-        if is_value_flag(&args[i]) {
+        if help::takes_value(&args[i]) {
             i += 2;
             continue;
         }
@@ -4241,7 +4138,7 @@ fn positionals(args: &[String]) -> Vec<String> {
             continue;
         }
         if !after_double_dash && a.starts_with("--") && is_option(a) {
-            if !a.contains('=') && is_value_flag(a) {
+            if !a.contains('=') && help::takes_value(a) {
                 i += 2;
                 continue;
             }
@@ -4278,86 +4175,6 @@ fn bot_first(args: &[String]) -> Vec<String> {
 
 fn first_bot(args: &[String]) -> Option<String> {
     bot_first(args).into_iter().next()
-}
-
-/// The lines of the main help that belong to one command.
-fn command_help(cmd: &str) -> Option<String> {
-    let cmd = match cmd {
-        "agents" => "auth",
-        "providers" => "provider",
-        "accounts" => "account",
-        "remove" => "rm",
-        other => other,
-    };
-    let help = help_text();
-    let mut lines = Vec::new();
-    let mut ours = false;
-    for line in help.lines().skip_while(|l| *l != "COMMANDS:").skip(1) {
-        if let Some(entry) = line.strip_prefix("  ").filter(|l| !l.starts_with(' ')) {
-            ours = entry.split(' ').next() == Some(cmd);
-            if ours {
-                lines.push(format!("  jbs {entry}"));
-            }
-        } else if ours {
-            lines.push(line.to_string());
-        }
-    }
-    (!lines.is_empty()).then(|| format!("USAGE:\n{}\n\nAll commands: jbs --help", lines.join("\n")))
-}
-
-fn help_text() -> String {
-    format!(
-        "JeoBts v{VERSION} — A team of AI bots on your computer
-
-USAGE:
-  jbs [COMMAND] [OPTIONS]
-  jbs [--plain|--no-tui]                 Launch ratatui TUI (auto-falls back to plain REPL on non-TTY)
-
-COMMANDS:
-  tui [--bot <slug>] [--live|--dry-run] [--plain|--no-tui] [options] Full interactive terminal UI
-  chat [--bot <slug>] [--dry-run] [options] Chat line by line (plain mode)
-  tasks list|show|submit|cancel|confirm      Task queue, and the tasks that wait for your OK
-  doctor [--claude-config-dir <dir>] [--json] Check environment, Claude CLI, DB, orch, and policy mirror
-  init [--json]                              Initialize ~/.jeo-bot registry and SQLite WAL DB
-  setup [--non-interactive|--yes] [--force] [options] Guided setup wizard for smart router, thinking, bot, and proxy
-  auth status|login|logout|models|select|sync-router Manage OAuth CLI agents (agy|claude|codex|jeo|gemini|opencode|pi), Orca accounts & models (alias: agents)
-  login [provider] [options]                 Unified OAuth login or API/local provider configuration (gemini=API, gemini-cli=OAuth)
-  logout <agent|provider> [--json]           Log out OAuth CLI agent or remove API/local provider credentials
-  provider list|set|unset|select|models|test Manage unified OAuth + API/local providers (incl. llama-cpp, vllm) & 0600 vault (alias: providers)
-  account add|list|select|rm                 Manage isolated multi-provider/multi-account CLI profiles (incl. jeo)
-  code \"<prompt>\" [--agent <k>] [--model <m>] [--account <a>] [--workspace <dir>] [--dry-run] [--confirm-owner] Execute coding agent task
-  router init|show|add|remove|test|status|reset-health Manage smart router routes & circuit-breaker health
-  bot create|list|show|edit|rm [options]     Manage bot personas (alias for top-level create/list/show/edit/rm)
-  create <slug|name> [--name <display>] [--agent <k>] [--role chat|coding] [--thinking <lvl>] [options] Create a bot persona (default: readonly). A name gets the next free slug: bot, bot-2
-                                             [--access readonly|worktree-write|full] [--workspace <dir>] [--coding-workspace <dir>] [--description <text>]
-                                             [--provider <p>] [--model <m>] [--account <a>] [--slug <s>] [--template <id>] [--json]
-                                             [--avatar <id>] [--soul-file <path>] [--tools a,b] [--skills a,b] [--skills-dir <dir>]
-  list [--json]                              List registered bots
-  show <slug>                                Show bot config JSON
-  edit <slug> [--thinking <lvl>] [options]   Update bot config: [--pause|--resume] and the options of `create` except --slug and --template
-                                             [--clear avatar,tools,skills,skills-dirs,provider,agent,role] goes back to the default
-  rm <slug> [--yes] [--json]                 Remove a bot. The runs that it led as the team's host go with it, so jbs asks first (--yes skips the question)
-  ask <bot> <prompt> [options]               Ask a bot (--provider mock|anthropic|claude-cli|openai|gemini|openrouter|ollama|llama-cpp|vllm|router)
-                                             [--profile default|fast|coding|reasoning|cheap|local] [--model <m>] [--thinking auto|off|low|medium|high|max]
-                                             [--skills-dir <dir>] [--claude-config-dir <dir>] [--timeout-secs <n>] [--dry-run] [--json]
-  team status|enable|disable|host|add|remove|templates|jev Bot team: one bot leads, the others do what they are good at (see `team help`)
-  team route|run|runs|show|why|approve|resolve|cancel|correct|report|eval Try, run and check team work
-  room create|list|post|history|stop         Multi-bot rooms with atomic WAL @mention handoffs
-  channel add|list|show|remove|test|send|listen Discord & Slack channels (env-var-only secrets)
-  schedule add|list|show|tick|remove         Cron / interval / once scheduler; `show <id>` prints the last answer
-  memory add|list|search|stats|compact|forget 3-tier memory (Core / FTS5 Recall / Archival + 14d tombstone)
-  mcp list|check|call <bot> [...]            Per-bot MCP config check & JEV-gated tool call
-  evolve status|cua-status|cua-eval|kg|skill|jev|code Self-evolving status, CUA gate, KG, ontology, skill ledger, JEV, and code index
-  orch status|backends [--json]              Standalone native orchestration backend status
-  ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>|--token-file <path>] [--public-origin https://<host>] [--dry-run] [--no-executor] Embedded local Web dashboard & SSE live sync
-  serve [--host 127.0.0.1] [--port 7878] [--ui] [--public-origin https://<host>] Local loopback HTTP/JSON-RPC daemon + signed channel ingress
-  mobile [start|status|off] [--yes] [--no-wait] [--plain] [--korean] [--json] Use JeoBts on your phone: a private address through Tailscale and a QR code to scan (see `mobile --help`)
-  service install|uninstall|start|stop|status|logs [--dry-run] [--port 4789] Run `jbs ui` in the background and at login (launchd, systemd, Windows task)
-  proxy-key [show|rotate]                    Key for other apps that use the /v1 proxy of `jbs serve` (not the owner token)
-  import [--source <dir>] [--dry-run]        Portable secret-redacted bot directory import (SOUL.md/MEMORY.md/bot.json)
-  policy verify [--json]                     Run Rust mirror policy self-checks
-  --version, --help                          Show version or help"
-    )
 }
 
 fn format_tui_help() -> String {
@@ -4407,10 +4224,6 @@ SLASH COMMANDS:
   /ontology, /sync, /cua, /agents, /role, /code, /thinking, /profile, /tasks, /status,
   /confirm, /cancel, /team, /followup, /new, /bot, /help, /quit"
     )
-}
-
-fn print_tui_help() {
-    println!("{}", format_tui_help());
 }
 
 /// Ask one question; an empty answer means `default_val`. `None`: the input has ended.
@@ -5962,7 +5775,7 @@ mod tests {
 
     #[test]
     fn n6_args_json_is_recognized_as_value_flag() {
-        assert!(is_value_flag("--args-json"));
+        assert!(help::takes_value("--args-json"));
         let args: Vec<String> = ["bot", "srv", "tool", "--args-json", r#"{"a":1}"#]
             .into_iter()
             .map(str::to_string)
