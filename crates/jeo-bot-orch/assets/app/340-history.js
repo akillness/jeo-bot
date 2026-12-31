@@ -114,6 +114,11 @@
     return store.asked;
   }
 
+  /* JeoBts 0.0.4 knows no single conversation: it answers with the newest tasks of all, and without `runs`. */
+  function isHistoryPage(res) {
+    return Boolean(res.ok && res.data && Array.isArray(res.data.tasks) && Array.isArray(res.data.runs));
+  }
+
   async function askNewest(key, store) {
     const res = await apiFetch(historyPath(key, ""));
     store.asked = null;
@@ -121,7 +126,7 @@
     if (state.histories.get(key) !== store) return historyOf(key);
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return historyOf(key); }
     const first = store.state !== "ready";
-    if (res.ok && res.data && Array.isArray(res.data.tasks)) {
+    if (isHistoryPage(res)) {
       res.data.runs.forEach(function (run) { wholeRuns.add(run); });
       putNewest(store, res.data);
       store.state = "ready";
@@ -177,7 +182,7 @@
     // Meanwhile the conversation was loaded again, from another place on.
     if (state.histories.get(key) !== store || store.next !== from) { showHistory(key, false); return historyOf(key); }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return historyOf(key); }
-    if (res.ok && res.data && Array.isArray(res.data.tasks)) {
+    if (isHistoryPage(res)) {
       res.data.tasks.forEach(function (task) { if (!store.tasks.has(task.id)) store.tasks.set(task.id, task); });
       res.data.runs.forEach(function (run) { wholeRuns.add(run); store.runs.set(run.id, newerRun(store.runs.get(run.id), run)); });
       store.more = Boolean(res.data.more);

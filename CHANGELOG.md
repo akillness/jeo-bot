@@ -4,7 +4,7 @@ All notable changes to `JeoBts` (formerly `jeo-bot`) are documented in this file
 
 ## [0.0.5] - 2026-12-31
 
-The page of JeoBts is one screen now, like a messenger, and your phone connects with one press and a QR code. Your bots, settings and conversations stay as they are: `state.db` keeps its schema version 11, so `0.0.4` can still open it. If JeoBts runs in the background, run `jbs service install` once more after the update. **If you go back to `0.0.4`:** run `jbs mobile off` first, because `0.0.4` does not know the setting **Only my Tailscale account**.
+The page of JeoBts is one screen now, like a messenger, and your phone connects with one press and a QR code. Your bots, settings and conversations stay as they are: `state.db` keeps its schema version 11, so `0.0.4` can still open it. If JeoBts runs in the background, run `jbs service install` once more after the update. **If you go back to `0.0.4`:** if you connected a phone with **Connect my phone** or `jbs mobile`, run `jbs mobile off` first, because `0.0.4` does not know the setting **Only my Tailscale account**. If you had saved your own address in `0.0.4`, enter it again there afterwards. In all other cases there is nothing to do.
 
 ### New
 
@@ -45,7 +45,7 @@ The number keys `1` to `9` still open the same things, and `0` is new: `1` the l
 
 ### Changed
 
-- **Deleting a conversation keeps the work**: The messages leave the conversation, but what the bot did stays in Activity. Before, the old messages turned up again in the first conversation with this bot.
+- **Deleting a conversation keeps the work**: The messages leave the conversation, but what the bot did is kept, and Activity shows the newest of it. Before, the old messages turned up again in the first conversation with this bot.
 - **Your own tunnel still works.** Its address and the switches for scheduled jobs and channels are now under **Use on your phone** > **Other ways to connect**. Your devices are on the page **Use on your phone** itself.
 - **The page says why it lost JeoBts** and tries again by itself. It tells you what to do when a phone has no connection, when JeoBts was stopped, and when it was updated. A message that did not arrive stays in the field.
 - **Jobs at fixed times always ask before they change files**, also with `jbs schedule tick` and a bot with full access. A job asks once and then waits for your answer. `jbs schedule list` says which one waits for your OK.

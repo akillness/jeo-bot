@@ -469,7 +469,7 @@ function historyPage(pages, more = {}) {
   };
   const runs = [];
   const { page } = pageParts([
-    ...BASICS, "applySnapshot", "upsertTask", "historyOf", "takeLive", "newerRun", "runStamp", "isSameStep", "runStep", "hasHistory", "openHistory", "historyPath", "loadConversation",
+    ...BASICS, "applySnapshot", "upsertTask", "historyOf", "takeLive", "newerRun", "runStamp", "isSameStep", "runStep", "hasHistory", "openHistory", "historyPath", "loadConversation", "isHistoryPage",
     "askNewest", "putNewest", "loadOlder", "tryHistoryAgain", "taskById", "runById", "isTeamTask", "isChannelTask", "isTerminalState", "resolveComposerParentId"
   ], {
     state, HISTORIES_KEPT: 5, HISTORY_PAGE: 50, HISTORY_AGAIN_MS: 10000, wholeRuns: new WeakSet(),
@@ -571,6 +571,17 @@ test("messages that did not come are never shown as an empty conversation", asyn
   assert.deepEqual([state.histories.get("sess-old").older, page.historyOf("sess-old").tasks.size], ["failed", 1]);
   await page.loadOlder("sess-old");
   assert.deepEqual([state.histories.get("sess-old").older, page.historyOf("sess-old").tasks.size], ["", 2]);
+});
+
+test("an older JeoBts that knows no single conversation adds nothing foreign to it", async () => {
+  // It lists the newest tasks of all conversations, and no runs.
+  const old = { ok: true, status: 200, data: { tasks: [oldTask(9, { session_id: "sess-other" })], counts: {} } };
+  const { page, state } = historyPage([old, answer([oldTask(7)], [], `${clock(7)}~t7`), old]);
+  await page.loadConversation("sess-old");
+  assert.deepEqual([page.historyOf("sess-old").state, page.historyOf("sess-old").tasks.size], ["failed", 0]);
+  await page.loadConversation("sess-old");
+  await page.loadOlder("sess-old");
+  assert.deepEqual([state.histories.get("sess-old").older, page.historyOf("sess-old").tasks.size], ["failed", 1]);
 });
 
 test("a long answer of the team is whole, also when the live list has it cut", async () => {

@@ -519,7 +519,9 @@ impl StateDb {
             .prepare(&sql)?
             .query_map(params![capped], map_run_row)?
             .collect::<Result<Vec<_>, _>>()?;
-        runs.into_iter().map(|r| self.with_items(r)).collect()
+        runs.into_iter()
+            .map(|r| self.with_readable_items(r))
+            .collect()
     }
 
     /// The runs of a conversation that are older than `before`, newest first, items included.
@@ -549,7 +551,7 @@ impl StateDb {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         runs.into_iter()
-            .map(|(run, rowid)| Ok((self.with_items(run)?, rowid)))
+            .map(|(run, rowid)| Ok((self.with_readable_items(run)?, rowid)))
             .collect()
     }
 
@@ -1147,6 +1149,15 @@ impl StateDb {
             )));
         }
         Ok(())
+    }
+
+    /// For lists: a run whose parts cannot be read stays in its place without them, so that one
+    /// damaged row does not close a whole conversation. `get_delegation` still reports it.
+    fn with_readable_items(&self, run: DelegationRun) -> Result<DelegationRun, StoreError> {
+        match self.with_items(run.clone()) {
+            Err(StoreError::Json(_)) => Ok(run),
+            read => read,
+        }
     }
 
     fn with_items(&self, mut run: DelegationRun) -> Result<DelegationRun, StoreError> {
@@ -2651,6 +2662,34 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(of_ann().unwrap().tasks[0].id, mine.id, "{damaged:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_with_a_damaged_part_stays_in_its_place() {
+        let t = TempHome::with_team("damaged-part");
+        let db = t.home.open_db().unwrap();
+        let run = running(&db, &[item("a", &[])]);
+        let mine = db.create_task(task_for("host")).unwrap();
+        for column in ["skills_json", "depends_on_json", "done_when_json"] {
+            let set = |value: &str| {
+                let sql = format!("UPDATE delegation_items SET {column} = ?2 WHERE id = ?1");
+                db.conn
+                    .execute(&sql, params![run.items[0].id, value])
+                    .unwrap();
+            };
+            let page = || db.conversation_page(Conversation::First("host"), None, 50);
+            let before = page().unwrap();
+            assert_eq!(before.runs[0].items.len(), 1, "{column}");
+            set("nope");
+            let page = page().unwrap();
+            assert_eq!((page.runs[0].id.as_str(), page.runs.len()), (&*run.id, 1));
+            assert_eq!(page.runs[0].items, [], "{column}: without its parts");
+            assert_eq!(page.tasks[0].id, mine.id);
+            assert_eq!(db.list_delegations(50).unwrap().len(), 1);
+            // Whoever works on the run must not take the unreadable list for an empty one.
+            assert!(db.get_delegation(&run.id).is_err(), "{column}");
+            set("[]");
         }
     }
 

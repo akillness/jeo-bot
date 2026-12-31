@@ -180,7 +180,7 @@ Press the name at the top of the conversation.
 - **A group**: its members, how far the bots may go, **Stop the group** and **Remove the group**.
 - **A channel**: what is missing before it works, and the switch **Answer new messages**. While it is on, JeoBts looks for new messages every 15 seconds, or as often as you choose, and the bot answers them in Slack or Discord. **More** has the rest: change or remove the connection, a conversation for one thread, a test message, and what happened lately.
 
-If you delete a conversation, only the conversation goes away. What the bot did stays in **Activity**. The **First conversation** of a bot cannot be deleted. **Hide older messages** clears the screen there, and the messages come back when JeoBts restarts.
+If you delete a conversation, only the conversation goes away. What the bot did is kept, and **Activity** shows the newest of it. `jbs tasks list --bot <bot> --limit <number>` shows older work. The **First conversation** of a bot cannot be deleted. **Hide older messages** clears the screen there, and the messages come back when JeoBts restarts.
 
 ### Add a Bot
 
