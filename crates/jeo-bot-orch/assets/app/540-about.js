@@ -38,6 +38,16 @@
       .sort(function (a, b) { return a.updated_at < b.updated_at ? 1 : -1; });
   }
 
+  /* How many conversations of this row are stored, with the archived ones. */
+  function countEarlier(row) {
+    const active = state.sessions.filter(function (s) { return s.status !== "archived"; });
+    return active.concat(state.archivedSessions).filter(function (s) { return rowOfSession(s) === row; }).length;
+  }
+
+  function makeAllRow(chat) {
+    return makeLinkRow("about-all", tf("aboutAll", { n: countEarlier(chat.row) }), "", function () { openPopup("earlier", chat.row); });
+  }
+
   function buildEarlier(chat) {
     const all = sessionsOfBot(chat.bot);
     const go = function (key) { return function () { openChat(key); }; };
@@ -47,10 +57,7 @@
     all.filter(function (s) { return String(s.id) !== chat.key; }).slice(0, 5).forEach(function (s) {
       list.appendChild(makeLinkRow("about-chat:" + s.id, safeStr(s.title), rowTime(s.updated_at), go(String(s.id))));
     });
-    list.appendChild(makeLinkRow("about-all", tf("aboutAll", { n: all.length }), "", function () {
-      state.sessionFilter = "all";
-      openPopup("earlier");
-    }));
+    if (countEarlier(chat.row) > 0) list.appendChild(makeAllRow(chat));
     return list;
   }
 
@@ -77,7 +84,7 @@
     if (chat.kind === "bot") {
       const bot = findBot(chat.bot);
       const live = teamUi.live;
-      parts.push(["earlier", [chat.key, sessionsOfBot(chat.bot)], function () { return aboutSection(t("aboutEarlier"), [buildEarlier(chat)]); }]);
+      parts.push(["earlier", [chat.key, sessionsOfBot(chat.bot), countEarlier(chat.row)], function () { return aboutSection(t("aboutEarlier"), [buildEarlier(chat)]); }]);
       here();
       if (chat.key === chatKey("bot", chat.bot) && historyOf(chat.key).tasks.length > 0) {
         parts.push(["hide", [], function () { return aboutSection(t("aboutHere"), [buildHideOlder()]); }]);
@@ -106,6 +113,9 @@
       }
       here();
     }
+    // A group or a channel has one conversation. When it was archived there are more.
+    const count = countEarlier(chat.row);
+    if (chat.kind !== "bot" && count > (chat.session ? 1 : 0)) parts.push(["all", [count], function () { return aboutSection(t("aboutEarlier"), [makeLinkList([makeAllRow(chat)])]); }]);
     return parts;
   }
 
@@ -124,7 +134,10 @@
       const chat = chatInfo(currentChatKey());
       return chat ? chat.name : t("title");
     },
-    open: function () { loadOrch(); },
+    open: function () {
+      loadOrch();
+      loadArchivedSessions();
+    },
     draw: renderAbout
   };
 

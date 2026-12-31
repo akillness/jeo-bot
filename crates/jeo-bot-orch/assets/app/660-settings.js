@@ -103,7 +103,7 @@
   }
 
   function channelState() {
-    const silent = state.channels.filter(function (ch) { return ch.problems.length > 0; }).length;
+    const silent = state.channels.filter(function (ch) { return !isChannelConnected(ch); }).length;
     if (silent > 0) return tf("setCannot", { n: silent });
     return state.channels.length > 0 ? tf("setConnected", { n: state.channels.length }) : t("setNone");
   }

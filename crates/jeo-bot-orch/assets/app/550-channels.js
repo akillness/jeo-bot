@@ -91,6 +91,15 @@
     return el("span", cls, hasName ? (label + ": " + envName + " · " + status) : (label + ": " + status));
   }
 
+  /* Can its bot hear and answer there? It needs its secrets for that, or it listens already. */
+  function isChannelConnected(ch) {
+    const env = ch.env_status || {};
+    const asBot = Boolean(env.token_env_set && ch.channel_id);
+    const hears = asBot || Boolean(env.signing_secret_env_set || env.public_key_env_set);
+    const listens = Boolean(ch.listener && ch.listener.running);
+    return ch.problems.length === 0 && (listens || (hears && (asBot || Boolean(env.webhook_env_set))));
+  }
+
   function buildChannelCard(ch) {
     const card = el("div", "glass-card channel-card");
     card.setAttribute("data-channel-card", ch.name);

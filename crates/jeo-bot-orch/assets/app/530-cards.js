@@ -15,19 +15,26 @@
     dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiExecutor"), exLabel, "", ex.enabled && !ex.dry_run ? "is-ok" : "", true));
   }
 
-  /* Page "earlier": all conversations, also the archived ones. */
+  /* The row in the list of chats that a stored conversation belongs to. */
+  function rowOfSession(s) {
+    if (s.kind === "room") return chatKey("room", s.room_id);
+    return s.channel_name ? chatKey("channel", s.channel_name) : chatKey("bot", s.bot_slug);
+  }
+
+  /* Page "earlier": all conversations, also the archived ones. With a row of the list as its arg, only
+     the conversations of that row. */
   function renderSessionsView() {
+    const own = isPage("earlier") ? safeStr(topLayer().arg) : "";
+    const isShown = function (s) { return !own || rowOfSession(s) === own; };
+    const active = state.sessions.filter(function (s) { return isShown(s) && s.status !== "archived"; });
+    const archived = (state.archivedSessionsLoaded ? state.archivedSessions : state.sessions.filter(function (s) { return s.status === "archived"; })).filter(isShown);
     // Filter Tabs
     const restoreTabFocus = captureActionFocus(dom.sessionsFilterBar);
     clearNode(dom.sessionsFilterBar);
-    for (let i = 0; i < SESSION_FILTERS.length; i += 1) {
-      const f = SESSION_FILTERS[i];
-      const count = f === "archived"
-        ? (state.archivedSessionsLoaded ? state.archivedSessions.length : state.sessions.filter(function (s) { return s.status === "archived"; }).length)
-        : state.sessions.filter(function (s) {
-          if (f === "all") return s.status !== "archived";
-          return s.kind === f && s.status !== "archived";
-        }).length;
+    const filters = own ? ["all", "archived"] : SESSION_FILTERS;
+    for (let i = 0; i < filters.length; i += 1) {
+      const f = filters[i];
+      const count = f === "archived" ? archived.length : active.filter(function (s) { return f === "all" || s.kind === f; }).length;
       const lbl = f === "all" ? t("filterAll") : (f === "archived" ? t("filterArchived") : kindLabel(f));
       const btn = el("button", "filter-tab-btn" + (state.sessionFilter === f ? " is-active" : ""));
       btn.type = "button";
@@ -50,11 +57,8 @@
 
     // Sessions Grid (skip replacing a held card to preserve active typing)
     const filtered = state.sessionFilter === "archived"
-      ? (state.archivedSessionsLoaded ? state.archivedSessions : state.sessions.filter(function (s) { return s.status === "archived"; }))
-      : state.sessions.filter(function (s) {
-        if (state.sessionFilter === "all") return s.status !== "archived";
-        return s.kind === state.sessionFilter && s.status !== "archived";
-      });
+      ? archived
+      : active.filter(function (s) { return state.sessionFilter === "all" || s.kind === state.sessionFilter; });
     const restoreFocus = captureActionFocus(dom.sessionsGrid);
 
     if (filtered.length === 0) {
@@ -98,10 +102,14 @@
 
   PAGES.earlier = {
     size: "page", node: "view-sessions", marks: ["sessions"],
-    title: function () { return t("pageEarlier"); },
-    open: function () {
+    title: function (row) {
+      const chat = row ? chatInfo(row) : null;
+      return (chat ? chat.name + ": " : "") + t("pageEarlier");
+    },
+    open: function (row) {
+      if (row) state.sessionFilter = "all";
       loadOrch();
-      if (state.sessionFilter === "archived") loadArchivedSessions();
+      if (row || state.sessionFilter === "archived") loadArchivedSessions();
     },
     draw: renderSessionsView
   };
