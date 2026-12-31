@@ -786,7 +786,7 @@
   /* A task that waits stands above as a card with its buttons. The list shows it only to a search. */
   function matchesFilter(task) {
     if (task.state === "needs_confirm" && !state.searchQuery.trim()) return false;
-    if (state.filter === "bot") return task.bot_slug === state.selectedBot;
+    if (state.filter === "bot") return isOfBot(task);
     return state.filter === "all" || task.state === state.filter;
   }
 
@@ -813,11 +813,17 @@
     return teamRunList().filter(function (run) { return run.host_slug === state.selectedBot; });
   }
 
+  /* The tasks of the open bot. What it did for a request that it led itself stands in the row of that one. */
+  function isOfBot(task) {
+    if (task.bot_slug !== state.selectedBot) return false;
+    return !isTeamTask(task) || !runsOfBot().some(function (run) { return run.id === task.execution_options.delegation.run_id; });
+  }
+
   /* What the list "Show" offers: value, name, number. The numbers count all tasks of the server. How many
      a single bot has is only known when all of them are here: `true` says that there are more. */
   function activityChoices() {
     const c = state.counts;
-    const mine = activityTasks().filter(function (task) { return task.bot_slug === state.selectedBot; }).length + runsOfBot().length;
+    const mine = activityTasks().filter(isOfBot).length + runsOfBot().length;
     const whole = state.tasksById.size >= countAllTasks() || (state.filter === "bot" && olderTasks.of === shownTasks() && olderTasks.whole);
     return [
       ["all", t("actAll"), countAllTasks()],
