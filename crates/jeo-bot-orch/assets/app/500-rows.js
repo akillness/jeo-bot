@@ -412,6 +412,7 @@
   };
 
   function bindRows() {
+    bindRovingTablist(dom.sessionsFilterBar);
     dom.listAddBtn.addEventListener("click", function () { openPopup("add", undefined, { from: dom.listAddBtn }); });
     dom.listSearch.addEventListener("input", renderChatRows);
     dom.chatRows.addEventListener("keydown", onRowKeys);

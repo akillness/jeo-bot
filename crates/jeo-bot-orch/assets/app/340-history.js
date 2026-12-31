@@ -6,16 +6,20 @@
   }
 
   /* The messages of a conversation. For now these are the ones that are loaded: the newest 150 tasks
-     of all bots and the runs of the team. `more`: the server has older ones, from `next` on. */
+     of all bots and the runs of the team. `tasks` and `runs` are Maps by id; the tasks of a run are
+     only in the run. `more`: the server has older ones, from `next` on.
+     `state`: "loading", "ready" or "failed". */
   function historyOf(key) {
-    const mine = function (item) {
-      return key.indexOf("bot:") === 0
-        ? !item.session_id && "bot:" + (item.bot_slug || item.host_slug) === key
-        : String(item.session_id || "") === key;
+    const byIdOf = function (items) {
+      return new Map(items.filter(function (item) {
+        return key.indexOf("bot:") === 0
+          ? !item.session_id && "bot:" + (item.bot_slug || item.host_slug) === key
+          : String(item.session_id || "") === key;
+      }).map(function (item) { return [item.id, item]; }));
     };
     return {
-      tasks: Array.from(state.tasksById.values()).filter(mine),
-      runs: teamRunList().filter(mine),
+      tasks: byIdOf(Array.from(state.tasksById.values()).filter(function (task) { return !isTeamTask(task); })),
+      runs: byIdOf(teamRunList()),
       more: false,
       next: "",
       state: "ready"

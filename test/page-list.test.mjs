@@ -281,11 +281,12 @@ test("Show all in a chat shows the conversations of that chat only, also the arc
   const session = (id, more) => ({ id, kind: "direct", status: "active", bot_slug: "jeo", ...more });
   const state = {
     sessions: [session(1), session(2, { bot_slug: "nubi" }), session(3, { kind: "room", room_id: "r1" }), session(4, { kind: "slack", channel_name: "news" })],
-    archivedSessions: [session(5, { status: "archived" }), session(6, { kind: "room", room_id: "r1", status: "archived" })],
+    archivedSessions: [session(5, { status: "archived" }), session(6, { kind: "room", room_id: "r1", status: "archived" }), session(7, { kind: "slack", channel_name: "gone", status: "archived" })],
+    rooms: [{ id: "r1" }], channels: [{ name: "news" }],
     archivedSessionsLoaded: true, sessionFilter: "all", selectedBot: "jeo", dirty: {}
   };
   let row;
-  const { page } = pageParts([...BASICS, "renderSessionsView", "rowOfSession", "chatKey", "countEarlier"], {
+  const { page } = pageParts([...BASICS, "renderSessionsView", "rowOfSession", "chatKey", "countEarlier", "getRoomById", "findChannel"], {
     state, dom, SESSION_FILTERS: ["all", "direct", "archived"], captureActionFocus: () => () => {}, isCardHeld: () => false, isPage: () => true, topLayer: () => ({ arg: row }),
     buildSessionCard: (s) => { const card = new FakeNode("div"); card.setAttribute("data-session-card", s.id); return card; }
   });
@@ -295,9 +296,9 @@ test("Show all in a chat shows the conversations of that chat only, also the arc
     return dom.sessionsGrid.children.map((card) => card.getAttribute("data-session-card")).join();
   };
   const tabs = () => dom.sessionsFilterBar.children.map((tab) => tab.getAttribute("data-action").split(":")[1]).join();
-  assert.deepEqual([shown("all"), shown("archived"), tabs()], ["1,2,3,4", "5,6", "all,direct,archived"]);
+  assert.deepEqual([shown("all"), shown("archived"), tabs()], ["1,2,3,4", "5,6,7", "all,direct,archived"]);
   row = "bot:jeo";
-  assert.deepEqual([shown("all"), shown("archived"), tabs(), page.countEarlier(row)], ["1", "5", "all,archived", 2]);
+  assert.deepEqual([shown("all"), shown("archived"), tabs(), page.countEarlier(row)], ["1", "5,7", "all,archived", 3], "also the one of a channel that was removed");
   row = "room:r1";
   assert.deepEqual([shown("all"), shown("archived"), page.countEarlier(row)], ["3", "6", 2]);
   assert.equal(page.countEarlier("channel:news"), 1);

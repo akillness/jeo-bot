@@ -15,10 +15,11 @@
     dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiExecutor"), exLabel, "", ex.enabled && !ex.dry_run ? "is-ok" : "", true));
   }
 
-  /* The row in the list of chats that a stored conversation belongs to. */
+  /* The row in the list of chats that a stored conversation belongs to. When its group or channel was
+     removed it is found at the bot, which cannot be removed before it is deleted. */
   function rowOfSession(s) {
-    if (s.kind === "room") return chatKey("room", s.room_id);
-    return s.channel_name ? chatKey("channel", s.channel_name) : chatKey("bot", s.bot_slug);
+    if (s.kind === "room" && getRoomById(s.room_id)) return chatKey("room", s.room_id);
+    return s.channel_name && findChannel(s.channel_name) ? chatKey("channel", s.channel_name) : chatKey("bot", s.bot_slug);
   }
 
   /* Page "earlier": all conversations, also the archived ones. With a row of the list as its arg, only

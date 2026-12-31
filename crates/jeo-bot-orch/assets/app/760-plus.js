@@ -92,7 +92,7 @@
   /* The server adds earlier work of the team by itself. There the switch would not tell the truth. */
   function canStartFresh() {
     if (state.newChat || !state.selectedBot || state.selectedBot === teamHostSlug()) return false;
-    if (historyOf(currentChatKey()).runs.length > 0) return false;
+    if (historyOf(currentChatKey()).runs.size > 0) return false;
     return state.parentCleared || resolveComposerParentId() !== null;
   }
 

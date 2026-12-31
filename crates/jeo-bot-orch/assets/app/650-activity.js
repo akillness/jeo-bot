@@ -350,3 +350,42 @@
     }
   };
 
+  function bindActivity() {
+    bindRovingTablist(dom.tasksKpiBar);
+    const flushSearchQuery = function (val) {
+      if (state.searchTimer !== null) {
+        window.clearTimeout(state.searchTimer);
+        state.searchTimer = null;
+      }
+      state.searchQuery = val;
+      renderTaskRowsOnly();
+    };
+    const scheduleSearchQuery = function () {
+      if (state.searchTimer !== null) window.clearTimeout(state.searchTimer);
+      state.searchTimer = window.setTimeout(function () {
+        state.searchTimer = null;
+        const next = dom.taskSearchInput.value;
+        if (next === state.searchQuery) return;
+        state.searchQuery = next;
+        renderTaskRowsOnly();
+      }, SEARCH_DEBOUNCE_MS);
+    };
+    dom.taskSearchInput.addEventListener("compositionstart", function () {
+      state.searchComposing = true;
+    });
+    dom.taskSearchInput.addEventListener("compositionend", function () {
+      state.searchComposing = false;
+      // Safari Korean IME may fire `input` before `compositionend` and commit `.value` after.
+      scheduleSearchQuery();
+    });
+    dom.taskSearchInput.addEventListener("input", function (e) {
+      const val = dom.taskSearchInput.value;
+      if (val === "") {
+        flushSearchQuery("");
+        return;
+      }
+      if (e.isComposing || state.searchComposing) return;
+      scheduleSearchQuery();
+    });
+  }
+

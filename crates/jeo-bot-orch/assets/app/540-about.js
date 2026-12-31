@@ -86,7 +86,8 @@
       const live = teamUi.live;
       parts.push(["earlier", [chat.key, sessionsOfBot(chat.bot), countEarlier(chat.row)], function () { return aboutSection(t("aboutEarlier"), [buildEarlier(chat)]); }]);
       here();
-      if (chat.key === chatKey("bot", chat.bot) && historyOf(chat.key).tasks.length > 0) {
+      const history = historyOf(chat.key);
+      if (chat.key === chatKey("bot", chat.bot) && history.tasks.size + history.runs.size > 0) {
         parts.push(["hide", [], function () { return aboutSection(t("aboutHere"), [buildHideOlder()]); }]);
       }
       parts.push(["bot", [bot, confirm, hasBotEdits(chat.bot), live && [live.enabled, live.host_slug, live.led_runs]], function () { return aboutSection(t("aboutBot"), [buildFleetBotCard(bot)]); }]);

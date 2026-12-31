@@ -4,150 +4,6 @@
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
   }
 
-  function bindSignIn() {
-    dom.authForm.addEventListener("submit", async function (e) {
-      e.preventDefault();
-      const token = dom.authTokenInput.value.trim();
-      dom.authTokenInput.value = "";
-      if (!token) {
-        dom.authError.textContent = t("authErrEmpty");
-        dom.authError.hidden = false;
-        dom.authTokenInput.focus();
-        return;
-      }
-      dom.authSubmitBtn.disabled = true;
-      dom.authSubmitBtn.textContent = t("authSubmitting");
-      dom.authError.hidden = true;
-      try {
-        const res = await apiFetch("/api/ui/auth", { method: "POST", body: { token: token } });
-        if (res.ok) {
-          if (res.data && typeof res.data.csrf_token === "string" && res.data.csrf_token) storeCsrfToken(res.data.csrf_token);
-          hideAuthOverlay();
-          await bootstrapSession();
-        } else if (res.status === 401) {
-          dom.authError.textContent = t("authErr401");
-          dom.authError.hidden = false;
-          dom.authTokenInput.focus();
-        } else if (res.status === 429) {
-          dom.authError.textContent = t("authErr429");
-          dom.authError.hidden = false;
-        } else {
-          dom.authError.textContent = extractErrMsg(res.data, res.status);
-          dom.authError.hidden = false;
-        }
-      } catch (_err) {
-        dom.authError.textContent = t("authErrGeneric");
-        dom.authError.hidden = false;
-      } finally {
-        dom.authSubmitBtn.disabled = false;
-        dom.authSubmitBtn.textContent = t("authSubmit");
-      }
-    });
-
-    dom.logoutBtn.addEventListener("click", async function () {
-      dom.logoutBtn.disabled = true;
-      try { await apiFetch("/api/ui/logout", { method: "POST", body: {} }); }
-      finally { dom.logoutBtn.disabled = false; }
-      clearSessionData();
-      showAuthOverlay("");
-      showToast(t("toastSignedOut"), "success");
-    });
-  }
-
-  /* The forms that make something new. What was typed in them stays when their page is closed. */
-  function bindForms() {
-    dom.botCreateForm.addEventListener("submit", createBot);
-    dom.sessionCreateForm.addEventListener("submit", createSession);
-    dom.roomCreateForm.addEventListener("submit", createRoom);
-    dom.channelCreateForm.addEventListener("submit", saveChannel);
-    dom.channelCreateToggle.addEventListener("click", function () { openChannelCreateForm(null); });
-    dom.ccKindDiscord.addEventListener("click", function () { state.channelCreateKind = "discord"; syncChannelCreateKindFields(); });
-    dom.ccKindSlack.addEventListener("click", function () { state.channelCreateKind = "slack"; syncChannelCreateKindFields(); });
-  }
-
-  function bindComposer() {
-    dom.composerForm.addEventListener("submit", function (e) { e.preventDefault(); submitPrompt(); });
-    dom.promptInput.addEventListener("keydown", function (e) {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submitPrompt(); }
-    });
-    dom.modeSelect.addEventListener("change", function () {
-      const val = dom.modeSelect.value;
-      if (val === CUSTOM_PINNED_VALUE) { openCustomPinned(); return; }
-      state.customPinnedOpen = false;
-      dom.customPinnedWrap.hidden = true;
-      if (val || getComposerSession()) updateComposerConfig({ mode: val || null });
-    });
-    dom.customPinnedApply.addEventListener("click", applyCustomPinned);
-    dom.customPinnedCancel.addEventListener("click", closeCustomPinned);
-    dom.customPinnedInput.addEventListener("keydown", function (e) {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Enter") { e.preventDefault(); applyCustomPinned(); }
-      else if (e.key === "Escape") { e.preventDefault(); closeCustomPinned(); }
-    });
-    dom.thinkingSelect.addEventListener("change", function () {
-      updateComposerConfig({ thinking: dom.thinkingSelect.value ? dom.thinkingSelect.value : null });
-    });
-    dom.roleChatBtn.addEventListener("click", function () { setComposerRole("chat"); });
-    dom.roleCodingBtn.addEventListener("click", function () { setComposerRole("coding"); });
-    dom.composerParentClear.addEventListener("click", function () { setFresh(true); });
-    dom.resetChatBtn.addEventListener("click", resetChat);
-    dom.chatSessionSelect.addEventListener("change", function () {
-      const val = dom.chatSessionSelect.value;
-      if (!val) {
-        state.selectedSessionId = null;
-        leaveRoom();
-        closeCustomPinned();
-        syncSelectors();
-        syncCodingWorkspaceDefault();
-        markDirty({ chat: true, forceScrollThread: true });
-        flushRender();
-      } else if (val.indexOf("room:") === 0) {
-        openRoomInChat(val.slice(5));
-      } else {
-        openSessionInChat(val);
-      }
-    });
-  }
-
-  function bindTaskSearch() {
-    const flushSearchQuery = function (val) {
-      if (state.searchTimer !== null) {
-        window.clearTimeout(state.searchTimer);
-        state.searchTimer = null;
-      }
-      state.searchQuery = val;
-      renderTaskRowsOnly();
-    };
-    const scheduleSearchQuery = function () {
-      if (state.searchTimer !== null) window.clearTimeout(state.searchTimer);
-      state.searchTimer = window.setTimeout(function () {
-        state.searchTimer = null;
-        const next = dom.taskSearchInput.value;
-        if (next === state.searchQuery) return;
-        state.searchQuery = next;
-        renderTaskRowsOnly();
-      }, SEARCH_DEBOUNCE_MS);
-    };
-    dom.taskSearchInput.addEventListener("compositionstart", function () {
-      state.searchComposing = true;
-    });
-    dom.taskSearchInput.addEventListener("compositionend", function () {
-      state.searchComposing = false;
-      // Safari Korean IME may fire `input` before `compositionend` and commit `.value` after.
-      scheduleSearchQuery();
-    });
-    dom.taskSearchInput.addEventListener("input", function (e) {
-      const val = dom.taskSearchInput.value;
-      if (val === "") {
-        flushSearchQuery("");
-        return;
-      }
-      if (e.isComposing || state.searchComposing) return;
-      scheduleSearchQuery();
-    });
-  }
-
   /* The arrow keys choose in a row of filters. */
   function bindRovingTablist(container) {
     container.addEventListener("keydown", function (e) {
@@ -278,12 +134,10 @@
     bindPlus();
     bindAbout();
     bindForms();
-    bindTaskSearch();
+    bindActivity();
     bindSettings();
     bindTeam();
     bindPhone();
-    bindRovingTablist(dom.sessionsFilterBar);
-    bindRovingTablist(dom.tasksKpiBar);
     bindWindow();
 
     document.addEventListener("pointerdown", function (e) { state.pressedTarget = e.target; }, true);

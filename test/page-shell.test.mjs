@@ -70,7 +70,7 @@ test("the head says who you talk to, also before the bots are there", () => {
   let waiting = [];
   const { page, texts } = pageParts([...BASICS, "renderChatHead", "chatStatus"], {
     state, dom, renderedSigs: new WeakMap(), currentChatKey: () => "bot:jeo", chatInfo: () => chat, waitingItems: () => waiting,
-    historyOf: () => ({ tasks: [{ state: "running" }], runs: [] }), isTeamTask: () => false, isRunOpen: () => true, findBot: () => ({ slug: "jeo" }), botName: (slug) => slug
+    historyOf: () => ({ tasks: new Map([[1, { state: "running" }]]), runs: new Map() }), isRunOpen: () => true, findBot: () => ({ slug: "jeo" }), botName: (slug) => slug
   });
   page.renderChatHead();
   assert.deepEqual([dom.topbarTitle.textContent, dom.chatNameBtn.disabled, dom.listBadge.hidden], ["JeoBts", true, true]);
@@ -644,4 +644,34 @@ test("unsaved edits are asked about, and Keep editing goes back to the field", (
   assert.deepEqual([left, dropped, dom.popupFoot.hidden], [1, 1, true]);
   page.stepBack();
   assert.equal(left, 2, "nothing is unsaved, so nothing is asked");
+});
+
+test("the names that several parts of the page share keep their arguments", () => {
+  const js = asset("app.js");
+  for (const [name, args] of Object.entries({
+    openPopup: "name, arg, opts", backPopup: "", closePopup: "then", isPage: "name",
+    infoDot: "nameText, key, vars", explain: "control, nameText, key, vars", say: "text",
+    makeField: "label, control, hint", makeSwitch: "action, label, hint, checked, onChange, disabled",
+    waitingItems: "", chatKey: "kind, id", currentChatKey: "", openChat: "key, messageId", chatInfo: "key", startNewChat: "slug",
+    taskById: "id", historyOf: "key", loadConversation: "key", loadOlder: "key", draftOf: "key", keepDraft: "key, change",
+    ensureChannelSession: "name", setConnection: "next",
+    buildConfirmCard: "task, compactMode", buildRunCard: "run, where", buildSessionCard: "s", buildChannelCard: "ch",
+    buildStarters: "box, cfg", missingForCode: "readOnly, gap", openBotEditor: "slug, focusField, forCode", openInspector: "taskId, triggerEl"
+  })) assert.equal(js.match(new RegExp(`\\n  (?:async )?function ${name}\\((.*?)\\) \\{`))?.[1], args, name);
+});
+
+test("a stored conversation holds its messages by id, and the tasks of a run only in the run", () => {
+  const tasks = [
+    { id: 1, bot_slug: "jeo" }, { id: 2, bot_slug: "nubi" }, { id: 3, bot_slug: "jeo", session_id: "s1" },
+    { id: 4, bot_slug: "jeo", execution_options: { delegation: { id: "r1" } } }
+  ];
+  const { page } = pageParts(["historyOf", "isTeamTask"], {
+    state: { tasksById: new Map(tasks.map((task) => [task.id, task])) },
+    teamRunList: () => [{ id: "r1", host_slug: "jeo" }, { id: "r2", host_slug: "jeo", session_id: "s1" }]
+  });
+  const ids = (key) => {
+    const { tasks: own, runs, more, state } = page.historyOf(key);
+    return [[...own.keys()].join(), [...runs.keys()].join(), more, state].join("|");
+  };
+  assert.deepEqual(["bot:jeo", "bot:nubi", "s1"].map(ids), ["1|r1|false|ready", "2||false|ready", "3|r2|false|ready"]);
 });

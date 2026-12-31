@@ -320,3 +320,48 @@
     if (ok) { state.customPinnedOpen = false; dom.customPinnedWrap.hidden = true; }
   }
 
+  function bindComposer() {
+    dom.composerForm.addEventListener("submit", function (e) { e.preventDefault(); submitPrompt(); });
+    dom.promptInput.addEventListener("keydown", function (e) {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submitPrompt(); }
+    });
+    dom.modeSelect.addEventListener("change", function () {
+      const val = dom.modeSelect.value;
+      if (val === CUSTOM_PINNED_VALUE) { openCustomPinned(); return; }
+      state.customPinnedOpen = false;
+      dom.customPinnedWrap.hidden = true;
+      if (val || getComposerSession()) updateComposerConfig({ mode: val || null });
+    });
+    dom.customPinnedApply.addEventListener("click", applyCustomPinned);
+    dom.customPinnedCancel.addEventListener("click", closeCustomPinned);
+    dom.customPinnedInput.addEventListener("keydown", function (e) {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter") { e.preventDefault(); applyCustomPinned(); }
+      else if (e.key === "Escape") { e.preventDefault(); closeCustomPinned(); }
+    });
+    dom.thinkingSelect.addEventListener("change", function () {
+      updateComposerConfig({ thinking: dom.thinkingSelect.value ? dom.thinkingSelect.value : null });
+    });
+    dom.roleChatBtn.addEventListener("click", function () { setComposerRole("chat"); });
+    dom.roleCodingBtn.addEventListener("click", function () { setComposerRole("coding"); });
+    dom.composerParentClear.addEventListener("click", function () { setFresh(true); });
+    dom.resetChatBtn.addEventListener("click", resetChat);
+    dom.chatSessionSelect.addEventListener("change", function () {
+      const val = dom.chatSessionSelect.value;
+      if (!val) {
+        state.selectedSessionId = null;
+        leaveRoom();
+        closeCustomPinned();
+        syncSelectors();
+        syncCodingWorkspaceDefault();
+        markDirty({ chat: true, forceScrollThread: true });
+        flushRender();
+      } else if (val.indexOf("room:") === 0) {
+        openRoomInChat(val.slice(5));
+      } else {
+        openSessionInChat(val);
+      }
+    });
+  }
+

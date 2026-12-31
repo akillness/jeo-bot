@@ -821,3 +821,53 @@
   }
   /* ===== Devices & hosting: end ===== */
 
+  function bindSignIn() {
+    dom.authForm.addEventListener("submit", async function (e) {
+      e.preventDefault();
+      const token = dom.authTokenInput.value.trim();
+      dom.authTokenInput.value = "";
+      if (!token) {
+        dom.authError.textContent = t("authErrEmpty");
+        dom.authError.hidden = false;
+        dom.authTokenInput.focus();
+        return;
+      }
+      dom.authSubmitBtn.disabled = true;
+      dom.authSubmitBtn.textContent = t("authSubmitting");
+      dom.authError.hidden = true;
+      try {
+        const res = await apiFetch("/api/ui/auth", { method: "POST", body: { token: token } });
+        if (res.ok) {
+          if (res.data && typeof res.data.csrf_token === "string" && res.data.csrf_token) storeCsrfToken(res.data.csrf_token);
+          hideAuthOverlay();
+          await bootstrapSession();
+        } else if (res.status === 401) {
+          dom.authError.textContent = t("authErr401");
+          dom.authError.hidden = false;
+          dom.authTokenInput.focus();
+        } else if (res.status === 429) {
+          dom.authError.textContent = t("authErr429");
+          dom.authError.hidden = false;
+        } else {
+          dom.authError.textContent = extractErrMsg(res.data, res.status);
+          dom.authError.hidden = false;
+        }
+      } catch (_err) {
+        dom.authError.textContent = t("authErrGeneric");
+        dom.authError.hidden = false;
+      } finally {
+        dom.authSubmitBtn.disabled = false;
+        dom.authSubmitBtn.textContent = t("authSubmit");
+      }
+    });
+
+    dom.logoutBtn.addEventListener("click", async function () {
+      dom.logoutBtn.disabled = true;
+      try { await apiFetch("/api/ui/logout", { method: "POST", body: {} }); }
+      finally { dom.logoutBtn.disabled = false; }
+      clearSessionData();
+      showAuthOverlay("");
+      showToast(t("toastSignedOut"), "success");
+    });
+  }
+

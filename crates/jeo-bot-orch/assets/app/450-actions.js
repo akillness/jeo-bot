@@ -713,3 +713,14 @@
     }
   };
 
+  /* The forms that make something new. What was typed in them stays when their page is closed. */
+  function bindForms() {
+    dom.botCreateForm.addEventListener("submit", createBot);
+    dom.sessionCreateForm.addEventListener("submit", createSession);
+    dom.roomCreateForm.addEventListener("submit", createRoom);
+    dom.channelCreateForm.addEventListener("submit", saveChannel);
+    dom.channelCreateToggle.addEventListener("click", function () { openChannelCreateForm(null); });
+    dom.ccKindDiscord.addEventListener("click", function () { state.channelCreateKind = "discord"; syncChannelCreateKindFields(); });
+    dom.ccKindSlack.addEventListener("click", function () { state.channelCreateKind = "slack"; syncChannelCreateKindFields(); });
+  }
+
