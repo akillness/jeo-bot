@@ -116,7 +116,7 @@
       phoneErr_address_exists: "JeoBts already has another address. Look at it and choose again.",
       phoneErr_phone_busy: "Phone access is being changed right now. Wait a moment.",
       phoneErr_not_on_local_address: "JeoBts was started with --host for one other address, so Tailscale cannot reach it. Start it without --host.",
-      phoneErr_address_fixed: "JeoBts was started with --public-origin, so the address cannot be closed here. Start it without that.",
+      phoneErr_address_fixed: "JeoBts was started with --public-origin, so the address cannot be changed here. Start it without that.",
       phoneErr_only_me_not_possible: "Tailscale names no account for this computer, so this cannot be switched on.",
       phoneErr_phone_access_off: "Phone access is switched off, so there is nothing to change.",
       phoneErr_too_many_connections: "Too many devices are connecting at once. Try again in a few seconds.",
@@ -294,7 +294,7 @@
       phoneErr_address_exists: "JeoBts에 이미 다른 주소가 저장되어 있습니다. 확인하고 다시 고르세요.",
       phoneErr_phone_busy: "지금 휴대폰 접속 설정을 바꾸는 중입니다. 잠시 기다려 주세요.",
       phoneErr_not_on_local_address: "JeoBts가 --host로 다른 주소에서 시작되어 Tailscale이 연결할 수 없습니다. --host 없이 다시 시작하세요.",
-      phoneErr_address_fixed: "JeoBts가 --public-origin으로 시작되어 여기서 주소를 닫을 수 없습니다. 그 옵션 없이 다시 시작하세요.",
+      phoneErr_address_fixed: "JeoBts가 --public-origin으로 시작되어 여기서 주소를 바꿀 수 없습니다. 그 옵션 없이 다시 시작하세요.",
       phoneErr_only_me_not_possible: "Tailscale이 이 컴퓨터의 계정을 알려 주지 않아서 켤 수 없습니다.",
       phoneErr_phone_access_off: "휴대폰 접속이 꺼져 있어서 바꿀 것이 없습니다.",
       phoneErr_too_many_connections: "한꺼번에 너무 많은 기기가 연결하고 있습니다. 몇 초 뒤에 다시 시도하세요.",
@@ -725,17 +725,22 @@
   const PHONE_PUBLIC = ["ready", "address_changed", "other_address"];
   const PHONE_ALARMS = ["funnel_on", "unsafe_forward"];
 
+  /* What is still in Tailscale after phone access ended, and the command that takes it away. */
+  function addLeft(add) {
+    const left = phoneUi.left;
+    if (!left) return;
+    add("left", left.command, function () {
+      const box = el("div", "phone-part");
+      box.appendChild(el("p", "phone-text", t(left.failed ? "phoneLeftFailed" : "phoneLeft")));
+      box.appendChild(makeHostCommand(left.command));
+      return box;
+    });
+  }
+
   function phoneStep(view, data, vars, add) {
     // Before the first use. Later the page is about something else.
     if (["not_installed", "not_running", "off", "signed_out", "ready"].indexOf(view) >= 0) add("art", "", function () { return makeArt("phone", 360, 203); });
-    if (phoneUi.left) {
-      add("left", phoneUi.left.command, function () {
-        const box = el("div", "phone-part");
-        box.appendChild(el("p", "phone-text", t(phoneUi.left.failed ? "phoneLeftFailed" : "phoneLeft")));
-        box.appendChild(makeHostCommand(phoneUi.left.command));
-        return box;
-      });
-    }
+    addLeft(add);
     // On Linux a command does it; elsewhere there is an app with a menu.
     const runs = ["not_running", "off"].indexOf(view) >= 0 && data.command;
     const text = runs ? "phoneRunThis" : (view === "ready" && !data.only_me_possible ? "phone_ready_all" : "phone_" + view + "_text");

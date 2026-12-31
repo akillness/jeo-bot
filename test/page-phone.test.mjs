@@ -61,7 +61,7 @@ test("every state of phone access has a title, a sentence and a next step in bot
     port: 443, busy_port: null, message: "the node is locked", only_me_possible: true
   };
   for (const lang of ["en", "ko"]) {
-    const { page, texts } = pageParts([...BASICS, "phoneStep", "addPortNote", "phoneLine", "phoneButton", "phoneOutLink", "phoneTitle", "phoneVars", "withoutScheme"], {
+    const { page, texts } = pageParts([...BASICS, "phoneStep", "addLeft", "addPortNote", "phoneLine", "phoneButton", "phoneOutLink", "phoneTitle", "phoneVars", "withoutScheme"], {
       phoneUi: { data, arrived: null, left: null }, hostingUi: { data: null },
       PHONE_STARTS: pageConst("PHONE_STARTS"), PHONE_PUBLIC: pageConst("PHONE_PUBLIC"), PHONE_ALARMS: pageConst("PHONE_ALARMS")
     }, lang);
@@ -443,6 +443,35 @@ test("a press waits for the change before it and is not lost", async () => {
   assert.equal(sent[1][1].expected_updated_at, "one");
   assert.equal(sent[2][1].expected_updated_at, "two", "else the server takes it for a change made elsewhere");
   assert.equal(hostingUi.busy, null);
+});
+
+test("a new address is saved although its old entry in Tailscale stays, and the command to remove it is there", async () => {
+  const command = "tailscale serve --https=443 off";
+  for (const lang of ["en", "ko"]) {
+    const toasts = [];
+    const drawn = [];
+    let answer = { ok: false, status: 409, data: { error: "phone_entry_left", message: "words of the server", command } };
+    const hostingUi = { data: { config: { updated_at: "one" }, can_manage: true }, busy: null, fetchSeq: 0, addressDraft: "bots.example.com", section: new FakeNode("div") };
+    const phoneUi = { left: null };
+    const { page, texts } = pageParts([...BASICS, "postHosting", "saveHosting", "renderHosting", "addLeft", "makeHostCommand"], {
+      hostingUi, phoneUi, dom: {}, state: { authenticated: true }, showToast: (text, kind) => toasts.push([text, kind]), apiFetch: async () => answer,
+      loadHosting: async () => { hostingUi.data = { config: { updated_at: "two" }, can_manage: true }; },
+      drawBlocks: (_box, blocks) => { const left = blocks.find((block) => block.key === "left"); drawn.push(left ? left.build() : null); }
+    }, lang);
+    await page.saveHosting({ public_origin: "https://bots.example.com" });
+    assert.deepEqual(toasts.splice(0), [[texts.hostSaved, "success"]]);
+    assert.deepEqual([hostingUi.addressDraft, hostingUi.busy, hostingUi.data.config.updated_at], [null, null, "two"]);
+    page.renderHosting();
+    assert.ok(drawn[0].textContent.startsWith(texts.phoneLeftFailed + command));
+    assert.ok(drawn[0].action(`copy:${command}`), "it can be copied");
+    // A switch changes nothing about it, the next address does.
+    answer = { ok: true, status: 200, data: { config: { updated_at: "three" }, can_manage: true } };
+    await page.saveHosting({ run_schedules: true });
+    assert.equal(phoneUi.left.command, command);
+    await page.saveHosting({ public_origin: null });
+    page.renderHosting();
+    assert.equal(drawn[1], null);
+  }
 });
 
 test("the tasks of a bot that was removed elsewhere leave the page with it", () => {
