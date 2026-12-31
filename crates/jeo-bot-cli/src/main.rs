@@ -37,6 +37,103 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn parse_public_origins_cli(args: &[String]) -> Vec<String> {
+    let mut raw_parts = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--public-origin" {
+            if let Some(v) = args.get(i + 1) {
+                raw_parts.push(v.as_str());
+                i += 2;
+                continue;
+            }
+        } else if let Some(v) = args[i].strip_prefix("--public-origin=") {
+            raw_parts.push(v);
+        }
+        i += 1;
+    }
+    let env_val = std::env::var("JEO_BOT_PUBLIC_ORIGIN").unwrap_or_default();
+    if !env_val.trim().is_empty() {
+        raw_parts.push(env_val.as_str());
+    }
+    let mut out = Vec::new();
+    for chunk in raw_parts {
+        for part in chunk.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let s = part.to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+fn handle_healthcheck(args: &[String]) -> Result<(), String> {
+    use std::io::Read;
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+    validate_flags(args, &["--json"], &["--url"])?;
+    let url = flag_value(args, "--url")
+        .unwrap_or_else(|| format!("http://127.0.0.1:{DEFAULT_UI_PORT}/healthz"));
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "healthcheck --url must start with http://".to_string())?;
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, format!("/{p}")),
+        None => (rest, "/healthz".to_string()),
+    };
+    if authority.is_empty() || authority.contains('@') || path.chars().any(char::is_control) {
+        return Err(format!("invalid healthcheck URL '{url}'"));
+    }
+    let addr = authority
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve '{authority}': {e}"))?
+        .next()
+        .ok_or_else(|| format!("no socket address for '{authority}'"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .map_err(|e| format!("healthcheck connect failed ({url}): {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("healthcheck write failed: {e}"))?;
+    let mut buf = Vec::new();
+    stream
+        .take(64 * 1024)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("healthcheck read failed: {e}"))?;
+    let raw = String::from_utf8_lossy(&buf);
+    let (hdr, body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "healthcheck received malformed HTTP response".to_string())?;
+    let status_line = hdr.lines().next().unwrap_or("");
+    let status_ok = status_line.contains(" 200 ");
+    let json_ok = serde_json::from_str::<serde_json::Value>(body.trim())
+        .ok()
+        .is_some_and(|v| {
+            v.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
+                || v.get("status").and_then(serde_json::Value::as_str) == Some("ok")
+        });
+    if has_flag(args, "--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": status_ok && json_ok,
+                "url": url,
+                "status_line": status_line,
+            }))
+            .unwrap()
+        );
+    } else if status_ok && json_ok {
+        println!("ok ({url})");
+    }
+    if !(status_ok && json_ok) {
+        return Err(format!("healthcheck failed ({url}): {status_line}"));
+    }
+    Ok(())
+}
 const DEFAULT_REPL_BOT: &str = "secretary";
 /// Per-bot REPL history limits; the token cap leaves room in a 32k-context local model.
 const REPL_HISTORY_MAX_MESSAGES: usize = 40;
@@ -486,6 +583,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "self-update" => wave5a::handle_self_update(&orch, rest),
         "artifacts" | "artifact" => wave5a::handle_artifacts(&orch, rest),
         "files" | "file" => wave5a::handle_files(&orch, rest),
+        "healthcheck" => handle_healthcheck(rest),
         "evolve" => evolve::handle_evolve(&orch, rest),
         "orch" => handle_orch(&home, rest),
         "ui" => {
@@ -497,7 +595,14 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--allow-non-loopback",
                     "--trust-proxy-loopback",
                 ],
-                &["--bot", "--host", "--port", "--token-env", "--rate-limit"],
+                &[
+                    "--bot",
+                    "--host",
+                    "--port",
+                    "--token-env",
+                    "--rate-limit",
+                    "--public-origin",
+                ],
             )?;
             let host = flag_value(rest, "--host").unwrap_or_else(|| DEFAULT_HOST.to_string());
             let port = flag_value(rest, "--port")
@@ -519,21 +624,42 @@ fn run(args: &[String]) -> Result<(), String> {
                     ));
                 }
             }
-            let token_env_name = flag_value(rest, "--token-env");
-            let token = match token_env_name.as_deref() {
+            let (token_env_name, token) = match flag_value(rest, "--token-env") {
                 Some(var_name) => {
-                    validate_env_var_name("--token-env", var_name).map_err(|e| e.to_string())?;
-                    let val = std::env::var(var_name).map_err(|_| {
+                    validate_env_var_name("--token-env", &var_name).map_err(|e| e.to_string())?;
+                    let val = std::env::var(&var_name).map_err(|_| {
                         format!("environment variable '{var_name}' is not set or not valid UTF-8")
                     })?;
                     let trimmed = val.trim();
                     if trimmed.is_empty() {
                         return Err(format!("environment variable '{var_name}' is empty"));
                     }
-                    Some(trimmed.to_string())
+                    (Some(var_name), Some(trimmed.to_string()))
                 }
-                None => None,
+                None => match std::env::var("JEO_BOT_UI_TOKEN") {
+                    Ok(val) => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err("JEO_BOT_UI_TOKEN is set but empty".into());
+                        }
+                        if trimmed.len() < 16 {
+                            return Err(
+                                "JEO_BOT_UI_TOKEN must be at least 16 chars (32+ for non-loopback)"
+                                    .into(),
+                            );
+                        }
+                        (
+                            Some("JEO_BOT_UI_TOKEN".to_string()),
+                            Some(trimmed.to_string()),
+                        )
+                    }
+                    Err(std::env::VarError::NotPresent) => (None, None),
+                    Err(std::env::VarError::NotUnicode(_)) => {
+                        return Err("JEO_BOT_UI_TOKEN is not valid UTF-8".into());
+                    }
+                },
             };
+            let public_origins = parse_public_origins_cli(rest);
             let cfg = UiServeConfig {
                 host,
                 port,
@@ -544,6 +670,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 no_executor: has_flag(rest, "--no-executor"),
                 allow_non_loopback: has_flag(rest, "--allow-non-loopback"),
                 trust_proxy_loopback: has_flag(rest, "--trust-proxy-loopback"),
+                public_origins,
                 rate_limit_per_min,
                 scheduler_tick_secs: jeo_bot_orch::DEFAULT_SCHEDULER_TICK_SECS,
             };
@@ -558,7 +685,14 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--ui",
                     "--dry-run",
                 ],
-                &["--host", "--port", "--token", "--rate-limit", "--tick-secs"],
+                &[
+                    "--host",
+                    "--port",
+                    "--token",
+                    "--rate-limit",
+                    "--tick-secs",
+                    "--public-origin",
+                ],
             )?;
             let host = flag_value(rest, "--host").unwrap_or_else(|| DEFAULT_HOST.to_string());
             let port = flag_value(rest, "--port")
@@ -579,13 +713,37 @@ fn run(args: &[String]) -> Result<(), String> {
                 })
                 .transpose()?
                 .unwrap_or(jeo_bot_orch::DEFAULT_SCHEDULER_TICK_SECS);
+            let token = match flag_value(rest, "--token") {
+                Some(t) => Some(t),
+                None => match std::env::var("JEO_BOT_UI_TOKEN") {
+                    Ok(val) => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err("JEO_BOT_UI_TOKEN is set but empty".into());
+                        }
+                        if trimmed.len() < 16 {
+                            return Err(
+                                "JEO_BOT_UI_TOKEN must be at least 16 chars (32+ for non-loopback)"
+                                    .into(),
+                            );
+                        }
+                        Some(trimmed.to_string())
+                    }
+                    Err(std::env::VarError::NotPresent) => None,
+                    Err(std::env::VarError::NotUnicode(_)) => {
+                        return Err("JEO_BOT_UI_TOKEN is not valid UTF-8".into());
+                    }
+                },
+            };
+            let public_origins = parse_public_origins_cli(rest);
             let cfg = ServeConfig {
                 host,
                 port,
-                token: flag_value(rest, "--token"),
+                token,
                 rate_limit_per_min,
                 allow_non_loopback: has_flag(rest, "--allow-non-loopback"),
                 trust_proxy_loopback: has_flag(rest, "--trust-proxy-loopback"),
+                public_origins,
                 enable_ui: has_flag(rest, "--ui"),
                 dry_run: has_flag(rest, "--dry-run"),
                 scheduler_tick_secs,

@@ -13,27 +13,87 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-fn fetch_bounded_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, BotsError> {
+const MAX_UPDATE_REDIRECTS: usize = 3;
+
+fn resolve_redirect_url(current: &str, location: &str) -> Result<String, BotsError> {
+    let loc = location.trim();
+    if loc.is_empty() || loc.chars().any(char::is_control) {
+        return Err(BotsError::InvalidArg("invalid redirect Location".into()));
+    }
+    if loc.starts_with("https://") || loc.starts_with("http://") {
+        return Ok(loc.to_string());
+    }
+    if loc.starts_with('/') {
+        let (scheme, rest) = current
+            .split_once("://")
+            .ok_or_else(|| BotsError::InvalidArg("malformed base update URL".into()))?;
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return Ok(format!("{scheme}://{authority}{loc}"));
+    }
+    Err(BotsError::InvalidArg(format!(
+        "unsupported relative redirect Location '{loc}'"
+    )))
+}
+
+fn fetch_bounded_bytes(
+    url: &str,
+    max_bytes: usize,
+    allow_loopback_http: bool,
+) -> Result<Vec<u8>, BotsError> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(30))
         .redirects(0)
         .build();
-    let resp = agent
-        .get(url)
-        .call()
-        .map_err(|e| BotsError::InvalidArg(format!("update fetch failed: {e}")))?;
-    let mut reader = resp
-        .into_reader()
-        .take((max_bytes as u64).saturating_add(1));
-    let mut buf = Vec::new();
-    reader.read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(BotsError::InvalidArg(format!(
-            "downloaded payload exceeds cap ({max_bytes} bytes)"
-        )));
+    let mut current = validate_self_update_url(url, allow_loopback_http)
+        .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+    let mut hops = 0usize;
+    loop {
+        let resp = agent
+            .get(&current)
+            .call()
+            .map_err(|e| BotsError::InvalidArg(format!("update fetch failed: {e}")))?;
+        let code = resp.status();
+        if matches!(code, 301 | 302 | 303 | 307 | 308) {
+            if hops >= MAX_UPDATE_REDIRECTS {
+                return Err(BotsError::InvalidArg(format!(
+                    "update fetch exceeded max redirects ({MAX_UPDATE_REDIRECTS})"
+                )));
+            }
+            let Some(loc) = resp.header("Location") else {
+                return Err(BotsError::InvalidArg(
+                    "redirect missing Location header".into(),
+                ));
+            };
+            let next = resolve_redirect_url(&current, loc)?;
+            if current.starts_with("https://") && next.starts_with("http://") {
+                return Err(BotsError::InvalidArg(
+                    "refusing HTTPS to HTTP downgrade redirect".into(),
+                ));
+            }
+            // L-8: Re-run full SSRF / loopback check on every redirect hop.
+            current = validate_self_update_url(&next, allow_loopback_http)
+                .map_err(|e| BotsError::InvalidArg(format!("redirect blocked: {e}")))?;
+            hops += 1;
+            continue;
+        }
+        if !(200..300).contains(&code) {
+            return Err(BotsError::InvalidArg(format!(
+                "update fetch returned HTTP {code}"
+            )));
+        }
+        let mut reader = resp
+            .into_reader()
+            .take((max_bytes as u64).saturating_add(1));
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf)?;
+        if buf.len() > max_bytes {
+            return Err(BotsError::InvalidArg(format!(
+                "downloaded payload exceeds cap ({max_bytes} bytes)"
+            )));
+        }
+        return Ok(buf);
     }
-    Ok(buf)
 }
 
 fn ensure_non_symlink_parent(path: &Path) -> Result<(), BotsError> {
@@ -119,7 +179,11 @@ impl BotOrchestrator {
     ) -> Result<(SelfUpdateStatus, SelfUpdateManifest), BotsError> {
         let checked_url = validate_self_update_url(req.manifest_url, req.allow_loopback_http)
             .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
-        let manifest_bytes = fetch_bounded_bytes(&checked_url, SELF_UPDATE_MAX_MANIFEST_BYTES)?;
+        let manifest_bytes = fetch_bounded_bytes(
+            &checked_url,
+            SELF_UPDATE_MAX_MANIFEST_BYTES,
+            req.allow_loopback_http,
+        )?;
         let manifest_sha256 = sha256_hex(&manifest_bytes);
         let manifest: SelfUpdateManifest = serde_json::from_slice(&manifest_bytes)
             .map_err(|e| BotsError::InvalidArg(format!("invalid manifest JSON: {e}")))?;
@@ -163,6 +227,18 @@ impl BotOrchestrator {
         req: &SelfUpdateRequest<'_>,
     ) -> Result<SelfUpdateStatus, BotsError> {
         let (mut status, manifest) = self.self_update_check(req)?;
+        // L-8: Reject same-version re-apply unless --allow-downgrade so `.prev` is preserved.
+        let cand_ver = parse_simple_semver(&manifest.version)
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        let cur_ver = parse_simple_semver(req.current_version)
+            .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        if !req.allow_downgrade && cand_ver <= cur_ver {
+            return Err(BotsError::InvalidArg(format!(
+                "update version '{}' is not newer than current '{}' (pass --allow-downgrade to force re-apply)",
+                manifest.version.trim(),
+                req.current_version.trim()
+            )));
+        }
         ensure_non_symlink_parent(req.target_bin)?;
         let existed = ensure_non_symlink_regular_if_exists(req.target_bin, "target binary")?;
         if !existed {
@@ -174,7 +250,11 @@ impl BotOrchestrator {
         let prev = prev_backup_path(req.target_bin);
         let _ = ensure_non_symlink_regular_if_exists(&prev, "rollback backup")?;
 
-        let bin_bytes = fetch_bounded_bytes(&manifest.url, SELF_UPDATE_MAX_BINARY_BYTES)?;
+        let bin_bytes = fetch_bounded_bytes(
+            &manifest.url,
+            SELF_UPDATE_MAX_BINARY_BYTES,
+            req.allow_loopback_http,
+        )?;
         let actual_sha = sha256_hex(&bin_bytes);
         let expected_sha = manifest.sha256.trim().to_ascii_lowercase();
         if !constant_time_eq(actual_sha.as_bytes(), expected_sha.as_bytes()) {

@@ -1,7 +1,7 @@
 //! Pure-safe policy validation for signed `self-update` (`ed25519-dalek` + SHA-256 + SemVer).
 //!
 //! Security invariants:
-//! - Canonical signing payload binds `version`, `target`, `sha256`, and `url`.
+//! - Canonical signing payload binds `version`, `target`, `sha256`, `url`, and `notes`.
 //! - Plain `http://` is strictly rejected unless `allow_loopback_http == true` AND the host
 //!   is an explicit loopback IP (`127.0.0.1` or `::1`).
 //! - Public `https://` URLs pass full SSRF pinning (`validate_public_https_url_ssrf`).
@@ -34,16 +34,73 @@ pub enum SelfUpdatePolicyError {
     TargetMismatch { expected: String, actual: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimpleSemver {
     pub major: u64,
     pub minor: u64,
     pub patch: u64,
+    pub prerelease: Option<String>,
+}
+
+impl Ord for SimpleSemver {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch)) {
+            Ordering::Equal => match (&self.prerelease, &other.prerelease) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => {
+                    let mut ai = a.split('.');
+                    let mut bi = b.split('.');
+                    loop {
+                        match (ai.next(), bi.next()) {
+                            (None, None) => return Ordering::Equal,
+                            (None, Some(_)) => return Ordering::Less,
+                            (Some(_), None) => return Ordering::Greater,
+                            (Some(sa), Some(sb)) => {
+                                if sa == sb {
+                                    continue;
+                                }
+                                let na = sa.parse::<u64>().ok();
+                                let nb = sb.parse::<u64>().ok();
+                                return match (na, nb) {
+                                    (Some(x), Some(y)) => x.cmp(&y),
+                                    (Some(_), None) => Ordering::Less,
+                                    (None, Some(_)) => Ordering::Greater,
+                                    (None, None) => sa.cmp(sb),
+                                };
+                            }
+                        }
+                    }
+                }
+            },
+            ord => ord,
+        }
+    }
+}
+
+impl PartialOrd for SimpleSemver {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 pub fn parse_simple_semver(raw: &str) -> Result<SimpleSemver, SelfUpdatePolicyError> {
     let trimmed = raw.trim().trim_start_matches('v');
-    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, prerelease) = if let Some((c, pre)) = without_build.split_once('-') {
+        if pre.is_empty()
+            || pre.split('.').any(|seg| {
+                seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err(SelfUpdatePolicyError::InvalidSemver(raw.to_string()));
+        }
+        (c, Some(pre.to_string()))
+    } else {
+        (without_build, None)
+    };
     let mut parts = core.split('.');
     let major = parts
         .next()
@@ -67,6 +124,7 @@ pub fn parse_simple_semver(raw: &str) -> Result<SimpleSemver, SelfUpdatePolicyEr
         major,
         minor,
         patch,
+        prerelease,
     })
 }
 
@@ -139,12 +197,14 @@ pub fn validate_self_update_url(
 
 /// Canonical newline-delimited signing message covered by Ed25519 signature.
 pub fn canonical_self_update_message(manifest: &SelfUpdateManifest) -> Vec<u8> {
+    let notes = manifest.notes.as_deref().unwrap_or("").trim();
     format!(
-        "jeo-bot-release-v1\nversion={}\ntarget={}\nsha256={}\nurl={}\n",
+        "jeo-bot-release-v1\nversion={}\ntarget={}\nsha256={}\nurl={}\nnotes={}\n",
         manifest.version.trim(),
         manifest.target.trim(),
         manifest.sha256.trim().to_ascii_lowercase(),
         manifest.url.trim(),
+        notes,
     )
     .into_bytes()
 }
@@ -173,6 +233,15 @@ pub fn verify_self_update_manifest(
     if !is_valid_sha256_hex(&manifest.sha256) {
         return Err(SelfUpdatePolicyError::InvalidSha256(
             manifest.sha256.clone(),
+        ));
+    }
+    if manifest
+        .notes
+        .as_deref()
+        .is_some_and(|n| n.contains('\r') || n.contains('\n') || n.contains('\0'))
+    {
+        return Err(SelfUpdatePolicyError::InvalidSignature(
+            "manifest notes must not contain newline or NUL bytes".into(),
         ));
     }
     validate_self_update_url(&manifest.url, allow_loopback_http)?;
@@ -241,5 +310,22 @@ mod tests {
         assert!(validate_self_update_url("http://example.com/bin", true).is_err());
         assert!(validate_self_update_url("http://127.0.0.1:8080/bin", true).is_ok());
         assert!(validate_self_update_url("http://[::1]:8080/bin", true).is_ok());
+
+        // SemVer prerelease ordering
+        assert!(
+            parse_simple_semver("0.4.0-alpha").unwrap()
+                < parse_simple_semver("0.4.0-beta").unwrap()
+        );
+        assert!(parse_simple_semver("0.4.0-beta").unwrap() < parse_simple_semver("0.4.0").unwrap());
+        assert!(parse_simple_semver("0.4.0-2").unwrap() < parse_simple_semver("0.4.0-10").unwrap());
+        assert!(parse_simple_semver("0.4.0-").is_err());
+
+        // Tampered notes invalidates signature
+        let mut noted = m.clone();
+        noted.notes = Some("injected release note".into());
+        assert!(matches!(
+            verify_self_update_manifest(&noted, &pk_hex, "aarch64-macos", "0.4.0", false, true),
+            Err(SelfUpdatePolicyError::InvalidSignature(_))
+        ));
     }
 }

@@ -9,6 +9,26 @@ use jeo_bot_types::{ArtifactDetail, ArtifactFormat, ArtifactRecord, ArtifactVers
 use std::fs;
 use std::path::Path;
 
+const MAX_ARTIFACT_LANGUAGE_CHARS: usize = 64;
+const MAX_ARTIFACT_NOTE_CHARS: usize = 512;
+const MAX_ARTIFACT_VERSIONS: u32 = 200;
+
+fn validate_optional_meta(
+    val: Option<&str>,
+    max_chars: usize,
+    label: &str,
+) -> Result<Option<String>, BotsError> {
+    let Some(raw) = val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if raw.chars().count() > max_chars || raw.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(BotsError::InvalidArg(format!(
+            "{label} must be <= {max_chars} non-control characters"
+        )));
+    }
+    Ok(Some(raw.to_string()))
+}
+
 pub struct ArtifactCreateRequest<'a> {
     pub space_slug: &'a str,
     pub bot_slug: Option<&'a str>,
@@ -38,6 +58,9 @@ impl BotOrchestrator {
         }
         let title =
             validate_artifact_title(req.title).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        let language =
+            validate_optional_meta(req.language, MAX_ARTIFACT_LANGUAGE_CHARS, "language")?;
+        let note = validate_optional_meta(req.note, MAX_ARTIFACT_NOTE_CHARS, "note")?;
         let sandboxed_srcdoc = validate_artifact_content(req.format, req.content)
             .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
         let sha = sha256_hex(req.content.as_bytes());
@@ -51,10 +74,7 @@ impl BotOrchestrator {
                 .filter(|s| !s.is_empty()),
             title,
             format: req.format,
-            language: req
-                .language
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
+            language,
             current_version: 1,
             content_sha256: sha,
             size_bytes: req.content.len() as u64,
@@ -62,7 +82,7 @@ impl BotOrchestrator {
             updated_at: ts,
         };
         let db = self.home.open_db()?;
-        let ver = db.create_artifact(&art, req.content, req.note, req.actor)?;
+        let ver = db.create_artifact(&art, req.content, note.as_deref(), req.actor)?;
         let _ = db.append_activity_log(&NewActivityEvent {
             space_slug: Some(space),
             bot_slug: art.bot_slug.clone(),
@@ -95,23 +115,31 @@ impl BotOrchestrator {
         let Some(existing) = db.get_artifact(id.trim())? else {
             return Ok(None);
         };
+        if existing.current_version >= MAX_ARTIFACT_VERSIONS {
+            return Err(BotsError::InvalidArg(format!(
+                "artifact '{}' reached max version cap ({MAX_ARTIFACT_VERSIONS})",
+                existing.id
+            )));
+        }
         let clean_title = match title {
             Some(t) => {
                 Some(validate_artifact_title(t).map_err(|e| BotsError::InvalidArg(e.to_string()))?)
             }
             None => None,
         };
+        let clean_lang = validate_optional_meta(language, MAX_ARTIFACT_LANGUAGE_CHARS, "language")?;
+        let clean_note = validate_optional_meta(note, MAX_ARTIFACT_NOTE_CHARS, "note")?;
         let sandboxed_srcdoc = validate_artifact_content(existing.format, content)
             .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
         let sha = sha256_hex(content.as_bytes());
         let Some((art, ver)) = db.update_artifact_new_version(
             existing.id.as_str(),
             clean_title.as_deref(),
-            language,
+            clean_lang.as_deref(),
             content,
             &sha,
             content.len() as u64,
-            note,
+            clean_note.as_deref(),
             actor,
         )?
         else {
@@ -183,6 +211,14 @@ impl BotOrchestrator {
         actor: &str,
     ) -> Result<Option<ArtifactDetail>, BotsError> {
         let db = self.home.open_db()?;
+        if let Some(existing) = db.get_artifact(id.trim())? {
+            if existing.current_version >= MAX_ARTIFACT_VERSIONS {
+                return Err(BotsError::InvalidArg(format!(
+                    "artifact '{}' reached max version cap ({MAX_ARTIFACT_VERSIONS})",
+                    existing.id
+                )));
+            }
+        }
         let Some((art, ver)) = db.rollback_artifact_to_version(id.trim(), target_version, actor)?
         else {
             return Ok(None);

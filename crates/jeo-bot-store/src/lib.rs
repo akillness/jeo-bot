@@ -15,8 +15,9 @@ pub use sandbox_exec::{
 };
 mod db_crypto;
 pub use db_crypto::{
-    db_encryption_status, encrypt_database_file, file_has_sqlite_plaintext_header,
-    open_db_connection_with_optional_key, sqlcipher_compiled, verify_database_integrity,
+    check_db_not_locked, db_encryption_status, encrypt_database_file,
+    file_has_sqlite_plaintext_header, open_db_connection_with_optional_key, sqlcipher_compiled,
+    verify_database_integrity,
 };
 mod wave45;
 pub use wave45::{
@@ -328,11 +329,60 @@ fn remove_lock_if_nonce_matches(
 }
 
 pub fn ensure_private_dir(path: &Path) -> Result<(), StoreError> {
-    fs::create_dir_all(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(StoreError::InvalidArg(format!(
+                "path '{}' exists and is not a non-symlink directory",
+                path.display()
+            )));
+        }
+        // M-7: Never chmod pre-existing directories.
+        return Ok(());
+    }
+    let mut to_create = Vec::new();
+    let mut cur = path;
+    loop {
+        match fs::metadata(cur) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err(StoreError::InvalidArg(format!(
+                        "ancestor path '{}' is not a directory",
+                        cur.display()
+                    )));
+                }
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                to_create.push(cur.to_path_buf());
+                match cur.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => cur = p,
+                    _ => break,
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    to_create.reverse();
+    for seg in to_create {
+        match fs::create_dir(&seg) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&seg, fs::Permissions::from_mode(0o700));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Another thread/process created it; verify it's a dir and don't chmod.
+                if !seg.is_dir() {
+                    return Err(e.into());
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
 }
@@ -2604,9 +2654,12 @@ pub struct StateDb {
 
 impl StateDb {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        let conn = Connection::open(path)?;
+        let key_hex = db_crypto::resolve_env_db_key_hex()?;
+        let conn = db_crypto::open_db_connection_with_optional_key(path, key_hex.as_deref())?;
         // busy_timeout MUST precede journal_mode = WAL
         conn.execute_batch("PRAGMA busy_timeout = 10000;")?;
+        // Fail closed immediately if key is missing/wrong on an encrypted DB.
+        let _: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
         let current_mode: String = conn
             .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
             .unwrap_or_default();
@@ -3089,6 +3142,8 @@ impl StateDb {
                 Ok(())
             })?;
         }
+        // Additive table for existing v10 DBs (Wave 5A Pass 2 M-9: persistent capture queue).
+        self.conn.execute_batch(wave5a::PEER_CAPTURE_REQUESTS_SQL)?;
         Ok(())
     }
 

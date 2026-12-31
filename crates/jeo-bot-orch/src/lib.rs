@@ -218,6 +218,7 @@ pub struct ServeConfig {
     pub dry_run: bool,
     pub scheduler_tick_secs: u64,
     pub trust_proxy_loopback: bool,
+    pub public_origins: Vec<String>,
 }
 
 impl Default for ServeConfig {
@@ -232,6 +233,7 @@ impl Default for ServeConfig {
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
             trust_proxy_loopback: false,
+            public_origins: Vec::new(),
         }
     }
 }
@@ -713,7 +715,11 @@ pub fn serve_forever(home: BotHome, cfg: ServeConfig) -> Result<(), OrchError> {
             Arc::clone(&shutdown),
             Some(token.clone()),
         );
+        let (canon_origins, public_hosts) =
+            ui::parse_and_validate_public_origins(&cfg.public_origins)?;
         ui_state_inner.trust_proxy_loopback = cfg.trust_proxy_loopback;
+        ui_state_inner.public_origins = canon_origins;
+        ui_state_inner.public_hosts = public_hosts;
         let ui_state = Arc::new(ui_state_inner);
         let runtime = RuntimeIngressConfig {
             dry_run: cfg.dry_run,
@@ -1323,7 +1329,14 @@ fn handle_connection(
         let host_ok = headers
             .get("host")
             .zip(local_addr)
-            .is_some_and(|(h, addr)| ui::is_allowed_host(h, addr));
+            .is_some_and(|(h, addr)| {
+                let pub_hosts = runtime
+                    .ui
+                    .as_ref()
+                    .map(|u| u.public_hosts.as_slice())
+                    .unwrap_or(&[]);
+                ui::is_allowed_host_with_public(h, addr, pub_hosts)
+            });
         if !host_ok {
             return write_http_json_and_close(
                 &stream,
@@ -3469,6 +3482,7 @@ mod tests {
             rate_limit_per_min: 2,
             allow_non_loopback: false,
             trust_proxy_loopback: false,
+            public_origins: Vec::new(),
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -3721,6 +3735,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             trust_proxy_loopback: false,
+            public_origins: Vec::new(),
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -3937,6 +3952,7 @@ mod tests {
             rate_limit_per_min: 50,
             allow_non_loopback: false,
             trust_proxy_loopback: false,
+            public_origins: Vec::new(),
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -4048,6 +4064,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             trust_proxy_loopback: false,
+            public_origins: Vec::new(),
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -4254,6 +4271,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             trust_proxy_loopback: false,
+            public_origins: Vec::new(),
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -4496,6 +4514,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             trust_proxy_loopback: false,
+            public_origins: Vec::new(),
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -4660,6 +4679,7 @@ mod tests {
             rate_limit_per_min: 5,
             allow_non_loopback: false,
             trust_proxy_loopback: false,
+            public_origins: Vec::new(),
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -4835,6 +4855,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             trust_proxy_loopback: false,
+            public_origins: Vec::new(),
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -4955,6 +4976,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             trust_proxy_loopback: false,
+            public_origins: Vec::new(),
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -5137,6 +5159,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             trust_proxy_loopback: false,
+            public_origins: Vec::new(),
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -5279,6 +5302,7 @@ mod tests {
             rate_limit_per_min: 100,
             allow_non_loopback: false,
             trust_proxy_loopback: false,
+            public_origins: Vec::new(),
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,

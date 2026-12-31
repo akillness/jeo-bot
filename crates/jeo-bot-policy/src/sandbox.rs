@@ -15,15 +15,18 @@ use thiserror::Error;
 pub const JEO_BOT_HOME_SECRET_FILES: &[&str] = &[
     "credentials.json",
     "accounts.json",
+    "router.json",
     "webhook-secrets.json",
     "webhook-secrets.lock",
     "daemon.token",
     "state.db",
     "state.db-wal",
     "state.db-shm",
+    "state.db-journal",
     "kg.db",
     "kg.db-wal",
     "kg.db-shm",
+    "kg.db-journal",
     "vault.enc",
     "vault.key",
     "vault.lock",
@@ -1612,10 +1615,19 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
             });
         }
         let re_base = escape_sbpl_regex(hv_str.trim_end_matches('/'));
+        sb.push_str(&format!(
+            "  (subpath \"{esc_hv}\")\n",
+            esc_hv = validate_and_escape_sbpl_path(hv)?
+        ));
         sb.push_str(&format!("  (regex #\"^{re_base}/state\\.db.*$\")\n"));
         sb.push_str(&format!("  (regex #\"^{re_base}/kg\\.db.*$\")\n"));
         sb.push_str(&format!("  (regex #\"^{re_base}/vault\\..*$\")\n"));
         sb.push_str(&format!("  (regex #\"^{re_base}/activity.*$\")\n"));
+        sb.push_str(&format!("  (regex #\"^{re_base}/backups(/.*)?$\")\n"));
+        sb.push_str(&format!("  (regex #\"^{re_base}/telemetry(/.*)?$\")\n"));
+        sb.push_str(&format!(
+            "  (regex #\"^{re_base}/spaces/[^/]+/files(/.*)?$\")\n"
+        ));
         sb.push_str(&format!(
             "  (regex #\"^{re_base}/spaces/[^/]+/browser-profile(/.*)?$\")\n"
         ));
@@ -1653,6 +1665,41 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
             sb.push_str(&format!("  (subpath \"{esc}\")\n"));
         }
         sb.push_str(")\n");
+    } else if validated.workspace.starts_with(&validated.jeo_bot_home) {
+        // If a test or caller puts a regular workspace inside JEO_BOT_HOME, re-allow only
+        // that workspace subpath (never secret dirs/files/backups/telemetry/other spaces).
+        let ws_rel_ok = !validated
+            .workspace
+            .starts_with(validated.jeo_bot_home.join("backups"))
+            && !validated
+                .workspace
+                .starts_with(validated.jeo_bot_home.join("telemetry"));
+        if ws_rel_ok {
+            sb.push_str("(allow file-read* file-write*\n");
+            for p in &ws_variants {
+                let esc = validate_and_escape_sbpl_path(p)?;
+                sb.push_str(&format!("  (subpath \"{esc}\")\n"));
+            }
+            sb.push_str(")\n");
+        }
+    }
+    if canon_tmp.starts_with(&validated.jeo_bot_home) {
+        sb.push_str("(allow file-read* file-write*\n");
+        for p in &tmp_variants {
+            let esc = validate_and_escape_sbpl_path(p)?;
+            sb.push_str(&format!("  (subpath \"{esc}\")\n"));
+        }
+        sb.push_str(")\n");
+    }
+    // H-2: Re-allow exact literal UDS socket path ONLY (metadata/write-data for connect(2),
+    // never parent directory listing or sibling reads) when socket lives inside JEO_BOT_HOME.
+    if !uds_variants.is_empty() {
+        sb.push_str("(allow file-read-metadata file-write-data\n");
+        for p in &uds_variants {
+            let esc = validate_and_escape_sbpl_path(p)?;
+            sb.push_str(&format!("  (literal \"{esc}\")\n"));
+        }
+        sb.push_str(")\n");
     }
 
     // H-1: Placed VERY LAST (after all file-write* allow blocks): forbid renaming/unlinking
@@ -1678,7 +1725,7 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
 
 fn collect_existing_jeo_secret_files_and_profiles(jeo_home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut files = Vec::new();
-    let mut profile_dirs = Vec::new();
+    let mut masked_dirs = Vec::new();
     if let Ok(entries) = fs::read_dir(jeo_home) {
         for ent in entries.flatten() {
             let name = ent.file_name().to_string_lossy().to_string();
@@ -1691,12 +1738,15 @@ fn collect_existing_jeo_secret_files_and_profiles(jeo_home: &Path) -> (Vec<PathB
                     name.as_str(),
                     "credentials.json"
                         | "accounts.json"
+                        | "router.json"
                         | "webhook-secrets.json"
                         | "webhook-secrets.lock"
                         | "daemon.token"
                 );
             if is_secret && p.is_file() {
                 files.push(p);
+            } else if matches!(name.as_str(), "backups" | "telemetry") && p.is_dir() {
+                masked_dirs.push(p);
             }
         }
     }
@@ -1705,11 +1755,15 @@ fn collect_existing_jeo_secret_files_and_profiles(jeo_home: &Path) -> (Vec<PathB
         for sp in spaces.flatten() {
             let bp = sp.path().join("browser-profile");
             if bp.is_dir() {
-                profile_dirs.push(bp);
+                masked_dirs.push(bp);
+            }
+            let fp = sp.path().join("files");
+            if fp.is_dir() {
+                masked_dirs.push(fp);
             }
         }
     }
-    (files, profile_dirs)
+    (files, masked_dirs)
 }
 
 /// Builds safe Linux `bubblewrap` (`bwrap`) CLI arguments isolating PID, `/tmp`, secrets,
@@ -1918,6 +1972,31 @@ pub fn build_bwrap_args(spec: &SandboxSpec) -> Result<Vec<String>, SandboxError>
                 ]);
             }
         }
+    }
+    // H-3: Bind explicit UDS socket path AFTER `--tmpfs $JEO_BOT_HOME` and secret masking
+    // so Linux bubblewrap cells can reach `jeo-host.sock` while `$JEO_BOT_HOME` stays masked.
+    if let Some(ref uds) = spec.uds_socket_allow {
+        let canon_uds = resolve_canonical_for_sandbox(uds);
+        let _ = validate_and_escape_sbpl_path(&canon_uds)?;
+        if canon_uds.starts_with(&jeo_home) {
+            if let Some(parent) = canon_uds.parent() {
+                let mut rel_dirs = Vec::new();
+                let mut cur = parent;
+                while cur != jeo_home && cur.starts_with(&jeo_home) {
+                    rel_dirs.push(cur.to_path_buf());
+                    match cur.parent() {
+                        Some(p) => cur = p,
+                        None => break,
+                    }
+                }
+                rel_dirs.reverse();
+                for d in rel_dirs {
+                    args.extend(["--dir".to_string(), d.to_string_lossy().to_string()]);
+                }
+            }
+        }
+        let s = canon_uds.to_string_lossy().to_string();
+        args.extend(["--bind".to_string(), s.clone(), s]);
     }
     args.push("--".to_string());
     Ok(args)
@@ -2768,6 +2847,106 @@ mod tests {
             build_bwrap_args(&spec),
             Err(SandboxError::InvalidConfig(_))
         ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave5a_h2_h3_seatbelt_denies_jeo_home_and_bwrap_binds_uds_after_tmpfs() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-sb-w5a-h23-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let jeo_home = base.join("jeo");
+        let ws = base.join("ws");
+        let tmp = base.join("tmp");
+        let uds = jeo_home.join("run/jeo-host.sock");
+        fs::create_dir_all(jeo_home.join("backups")).unwrap();
+        fs::create_dir_all(jeo_home.join("telemetry")).unwrap();
+        fs::create_dir_all(jeo_home.join("spaces/other/files")).unwrap();
+        fs::create_dir_all(jeo_home.join("run")).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(jeo_home.join("router.json"), "{}").unwrap();
+        fs::write(jeo_home.join("activity.key"), "secret").unwrap();
+        fs::write(jeo_home.join("spaces/other/files/s.txt"), "secret").unwrap();
+
+        let spec = SandboxSpec {
+            mode: SandboxMode::Enforce,
+            egress: SandboxEgressPolicy::Deny,
+            workspace: ws.clone(),
+            temp_dir: tmp.clone(),
+            jeo_bot_home: jeo_home.clone(),
+            user_home: None,
+            extra_write_allow: vec![],
+            extra_write_literal_files: vec![],
+            validated_git_paths: ValidatedGitWorktreePaths::default(),
+            uds_socket_allow: Some(uds.clone()),
+        };
+
+        // Seatbelt default-denies JEO_BOT_HOME and re-allows ONLY literal UDS socket path
+        let sb = render_seatbelt_profile(&spec).unwrap();
+        let canon_home = fs::canonicalize(&jeo_home).unwrap();
+        let canon_uds = resolve_canonical_for_sandbox(&uds);
+        assert!(
+            sb.contains(&format!("(subpath \"{}\")", canon_home.display())),
+            "Seatbelt missing jeo_home subpath deny: {sb}"
+        );
+        assert!(sb.contains("/backups(/.*)?$"), "missing backups deny: {sb}");
+        assert!(
+            sb.contains("/telemetry(/.*)?$"),
+            "missing telemetry deny: {sb}"
+        );
+        assert!(
+            sb.contains("/spaces/[^/]+/files(/.*)?$"),
+            "missing spaces/*/files deny: {sb}"
+        );
+        assert!(
+            sb.contains(&format!(
+                "(allow file-read-metadata file-write-data\n  (literal \"{}\")",
+                canon_uds.display()
+            )) || sb.contains(&format!("(literal \"{}\")", canon_uds.display())),
+            "missing UDS literal re-allow: {sb}"
+        );
+
+        // bwrap masks JEO_BOT_HOME with --tmpfs and binds UDS socket AFTER it
+        let args = build_bwrap_args(&spec).unwrap();
+        let tmpfs_idx = args
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == canon_home.to_string_lossy())
+            .expect("bwrap missing --tmpfs jeo_home");
+        let bind_idx = args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--bind"
+                    && w[1] == canon_uds.to_string_lossy()
+                    && w[2] == canon_uds.to_string_lossy()
+            })
+            .expect("bwrap missing --bind uds_socket_allow");
+        assert!(
+            bind_idx > tmpfs_idx,
+            "UDS bind must come AFTER --tmpfs jeo_home"
+        );
+
+        // When workspace lives inside JEO_BOT_HOME, bwrap must mask backups, telemetry, router.json, activity.key, and spaces/*/files
+        let inner_ws = jeo_home.join("workspaces/w1");
+        fs::create_dir_all(&inner_ws).unwrap();
+        let inner_spec = SandboxSpec {
+            workspace: inner_ws,
+            ..spec
+        };
+        let inner_args = build_bwrap_args(&inner_spec).unwrap();
+        assert!(inner_args.iter().any(|a| a.ends_with("/backups")));
+        assert!(inner_args.iter().any(|a| a.ends_with("/telemetry")));
+        assert!(inner_args.iter().any(|a| a.ends_with("/router.json")));
+        assert!(inner_args.iter().any(|a| a.ends_with("/activity.key")));
+        assert!(inner_args
+            .iter()
+            .any(|a| a.ends_with("/spaces/other/files")));
 
         let _ = fs::remove_dir_all(&base);
     }

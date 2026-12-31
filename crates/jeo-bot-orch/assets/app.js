@@ -532,6 +532,15 @@ function openInspector(title, bodyNodes, footNodes = []) {
 function closeInspector() {
   const shell = document.getElementById("ade-shell");
   if (shell) shell.dataset.inspector = "closed";
+  const titleEl = document.getElementById("inspector-title");
+  const bodyEl = document.getElementById("inspector-body");
+  const footerEl = document.getElementById("inspector-footer");
+  if (titleEl) titleEl.textContent = "";
+  if (bodyEl) clearEl(bodyEl);
+  if (footerEl) {
+    clearEl(footerEl);
+    footerEl.hidden = true;
+  }
 }
 
 function openApprovalModal(rec) {
@@ -948,6 +957,7 @@ function toggleLang() {
 }
 
 function setDomain(domainId) {
+  closeInspector();
   const dom = DOMAINS.find((d) => d.id === domainId) || DOMAINS[0];
   state.domain = dom.id;
   state.subView = dom.defaultSub;
@@ -961,6 +971,7 @@ function setDomain(domainId) {
 }
 
 function setSubView(subId) {
+  closeInspector();
   state.subView = subId;
   const shell = document.getElementById("ade-shell");
   if (shell) shell.dataset.railOverlay = "closed";
@@ -1118,7 +1129,7 @@ function bindEvents() {
   on("rail-scrim", "click", () => {
     const shell = document.getElementById("ade-shell");
     shell.dataset.railOverlay = "closed";
-    shell.dataset.inspector = "closed";
+    closeInspector();
   });
   on("toggle-inspector-btn", "click", () => {
     const shell = document.getElementById("ade-shell");

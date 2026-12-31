@@ -121,6 +121,19 @@ impl BotOrchestrator {
         }
         let mime_type = infer_safe_mime_type(&clean_rel, explicit_mime)
             .map_err(|e| BotsError::InvalidArg(e.to_string()))?;
+        // L-9: Verify non-main space exists and reject case-insensitive filename collisions.
+        let db = self.home.open_db()?;
+        if slug != "main" && slug != "default" && db.get_space(&slug)?.is_none() {
+            return Err(BotsError::InvalidArg(format!(
+                "space '{slug}' does not exist"
+            )));
+        }
+        if let Some(existing) = db.has_case_insensitive_space_file_collision(&slug, &clean_rel)? {
+            return Err(BotsError::InvalidArg(format!(
+                "case-insensitive filename collision with existing '{existing}'"
+            )));
+        }
+        drop(db);
         let root = validate_space_files_dir(&self.home.root, &slug, true)?
             .ok_or_else(|| BotsError::InvalidArg("failed to prepare space files dir".into()))?;
         let dst = ensure_no_symlink_segments(&root, &clean_rel, true)?;

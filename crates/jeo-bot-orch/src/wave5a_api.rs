@@ -101,6 +101,25 @@ pub(crate) fn is_wave5a_post_route(path: &str) -> bool {
     )
 }
 
+pub(crate) fn is_wave5a_post_only_route(path: &str) -> bool {
+    let Some(rest) = strip_prefix(path) else {
+        return false;
+    };
+    if let Some((_, sub)) = parse_artifact_route(rest) {
+        return matches!(sub, "update" | "rollback" | "delete");
+    }
+    matches!(
+        rest,
+        "/host/acl/issue"
+            | "/host/acl/revoke"
+            | "/backup/create"
+            | "/backup/verify"
+            | "/self-update/check"
+            | "/files/put"
+            | "/files/delete"
+    )
+}
+
 pub(crate) fn is_wave5a_no_store_route(path: &str) -> bool {
     matches!(
         strip_prefix(path),
@@ -208,14 +227,28 @@ pub(crate) fn handle_wave5a_request(
                     Ok(x) => x,
                     Err(r) => return r,
                 };
-                let Some(target_ver) = v.get("version").and_then(Value::as_u64).map(|n| n as u32)
-                else {
+                // L-3: Use u32::try_from so overflowing values like 4294967297 return 400.
+                let Some(raw_ver) = v.get("version").and_then(Value::as_u64) else {
                     return Wave5aOutcome::Json(
                         400,
                         "Bad Request",
                         json!({ "error": "missing_version" }),
                     );
                 };
+                let Ok(target_ver) = u32::try_from(raw_ver) else {
+                    return Wave5aOutcome::Json(
+                        400,
+                        "Bad Request",
+                        json!({ "error": "invalid_version" }),
+                    );
+                };
+                if target_ver == 0 {
+                    return Wave5aOutcome::Json(
+                        400,
+                        "Bad Request",
+                        json!({ "error": "invalid_version" }),
+                    );
+                }
                 match orch.artifact_rollback(art_id, target_ver, "owner_ui") {
                     Ok(Some(detail)) => Wave5aOutcome::Json(200, "OK", json!(detail)),
                     Ok(None) => Wave5aOutcome::Json(
@@ -247,6 +280,10 @@ pub(crate) fn handle_wave5a_request(
             let uds_path = default_host_uds_path(home);
             let sock_exists = fs::symlink_metadata(&uds_path).is_ok();
             let tokens = list_peer_tokens(home, true).unwrap_or_default();
+            let capture_requests = home
+                .open_db()
+                .and_then(|db| db.list_peer_capture_requests(Some("pending")))
+                .unwrap_or_default();
             Wave5aOutcome::Json(
                 200,
                 "OK",
@@ -262,6 +299,7 @@ pub(crate) fn handle_wave5a_request(
                         "connector": CONNECTOR_PEER_METHODS,
                     },
                     "tokens": tokens,
+                    "capture_requests": capture_requests,
                 }),
             )
         }
@@ -364,12 +402,14 @@ pub(crate) fn handle_wave5a_request(
                 (false, _) => None,
             };
             let ext = if encrypt { "jeobkp.enc" } else { "jeobkp" };
+            let suffix = jeo_bot_store::random_hex(4).unwrap_or_else(|_| "00000000".into());
             let name = format!(
-                "backup-{}.{ext}",
+                "backup-{}-{suffix}.{ext}",
                 chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
             );
             let out_path = home.root.join("backups").join(&name);
-            match orch.backup_create(&out_path, encrypt, pass_val.as_deref()) {
+            // L-2: Random hex suffix + exclusive create_new(true) so same-second backups never overwrite.
+            match orch.backup_create_with_options(&out_path, encrypt, pass_val.as_deref(), true) {
                 Ok(manifest) => Wave5aOutcome::Json(
                     200,
                     "OK",
@@ -602,6 +642,11 @@ pub(crate) fn handle_wave5a_request(
                 }
             }
         }
+        _ if is_wave5a_route(path) => Wave5aOutcome::Json(
+            405,
+            "Method Not Allowed",
+            json!({ "error": "method_not_allowed" }),
+        ),
         _ => Wave5aOutcome::Json(404, "Not Found", json!({ "error": "not_found" })),
     }
 }

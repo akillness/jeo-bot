@@ -712,6 +712,7 @@ dependencies = [
  "jeo-bot-types",
  "ratatui",
  "serde_json",
+ "signal-hook",
 ]
 
 [[package]]

@@ -3480,8 +3480,8 @@ async function renderOpsSub(root, ctx) {
   root.appendChild(kpiStrip([
     { label: t("opsSqlcipherLabel"), value: String(Boolean(db.sqlcipher_compiled)), tone: db.sqlcipher_compiled ? "verified" : "warn" },
     { label: t("schemaKpi"), value: `v${db.schema_version ?? ctx.state.schemaVersion}` },
-    { label: t("opsBackupTitle").split(" ")[0], value: String(backups.length) },
-    { label: t("opsTelemetryTitle").split(" ")[0], value: String(tel.activity_entries ?? 0) },
+    { label: t("opsBackupsKpi"), value: String(backups.length) },
+    { label: t("opsActivityKpi"), value: String(tel.activity_entries ?? 0) },
   ]));
 
   root.appendChild(el("section", { class: "panel-card view-stack", id: "ops-db-backup-panel" }, [

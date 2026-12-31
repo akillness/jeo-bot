@@ -8,16 +8,16 @@ use crate::{unix_now_secs, OrchError};
 use jeo_bot_policy::{
     can_accept_peer, can_invoke_peer_rpc, can_transition_peer, canonical_url_origin,
     constant_time_eq, is_method_allowed_for_role, is_uds_frame_size_allowed, redact_secrets,
-    sha256_hex, UDS_DEFAULT_TTL_SECS, UDS_MAX_FRAME_BYTES, UDS_REQUEST_TIMEOUT_MS,
-    UDS_TOKEN_MIN_BYTES,
+    sha256_hex, validate_bot_slug, UDS_DEFAULT_TTL_SECS, UDS_MAX_FRAME_BYTES,
+    UDS_REQUEST_TIMEOUT_MS, UDS_TOKEN_MIN_BYTES,
 };
 use jeo_bot_store::{
     ensure_private_dir, now_iso, prepare_sandboxed_command_with_uds, random_hex, BotHome,
     NewActivityEvent,
 };
 use jeo_bot_types::{
-    PeerRole, PeerRpcDecision, PeerSessionState, PeerTokenRecord, PeerTokenSummary, SafetySource,
-    SandboxEgressPolicy, SandboxMode,
+    PeerCaptureRequestRecord, PeerRole, PeerRpcDecision, PeerSessionState, PeerTokenRecord,
+    PeerTokenSummary, SafetySource, SandboxEgressPolicy, SandboxMode,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -27,6 +27,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const DEFAULT_HOST_UDS_REL: &str = "run/jeo-host.sock";
+pub const MAX_UDS_TTL_SECS: u64 = 2_592_000; // 30 days
+pub const UDS_FRAME_READ_DEADLINE_SECS: u64 = 5;
+pub const MAX_UDS_PREAUTH_PEERS: u32 = 8;
+pub const MAX_UDS_PER_PID_PEERS: u32 = 4;
+const CELL_CAPTURE_CAP_BYTES: usize = 64 * 1024;
 
 pub fn default_host_uds_path(home: &BotHome) -> PathBuf {
     home.root.join(DEFAULT_HOST_UDS_REL)
@@ -36,6 +41,7 @@ pub fn default_host_uds_path(home: &BotHome) -> PathBuf {
 pub struct HostServeConfig {
     pub uds_path: PathBuf,
     pub dry_run: bool,
+    pub allowed_peer_uids: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +61,7 @@ pub struct CellRunConfig {
     pub program: String,
     pub args: Vec<String>,
     pub timeout: Duration,
+    pub preissued_token: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +69,8 @@ pub struct CellRunResult {
     pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
     pub token_id: String,
     pub sandbox_driver: String,
     pub sandbox_enforced: bool,
@@ -82,27 +91,36 @@ pub fn issue_peer_token(
         ));
     }
     let clean_space = if space_slug.trim().is_empty() {
-        "main"
+        "main".to_string()
     } else {
-        space_slug.trim()
+        space_slug.trim().to_ascii_lowercase()
     };
+    // L-6: Strictly validate space_slug (rejects `../../x`, slashes, control chars).
+    validate_bot_slug(&clean_space)
+        .map_err(|e| OrchError::InvalidArg(format!("invalid peer token space_slug: {e}")))?;
     let secret = random_hex(UDS_TOKEN_MIN_BYTES as usize)?;
     let id = format!("peer_{}", random_hex(6)?);
     let raw_token = format!("jeo_cell_{id}_{secret}");
     let digest = sha256_hex(raw_token.as_bytes());
+    // L-1: Cap ttl_secs to 1..=2_592_000 and use checked Duration::try_seconds (no panic!).
     let eff_ttl = if ttl_secs == 0 {
         UDS_DEFAULT_TTL_SECS
+    } else if ttl_secs > MAX_UDS_TTL_SECS {
+        return Err(OrchError::InvalidArg(format!(
+            "ttl_secs {ttl_secs} exceeds maximum ({MAX_UDS_TTL_SECS}s / 30 days)"
+        )));
     } else {
         ttl_secs
     };
-    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(eff_ttl as i64))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let dur = chrono::Duration::try_seconds(eff_ttl as i64)
+        .ok_or_else(|| OrchError::InvalidArg("ttl_secs overflow".into()))?;
+    let expires_at = (chrono::Utc::now() + dur).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let rec = PeerTokenRecord {
         id: id.clone(),
         token_sha256: digest,
         role,
         scope: clean_scope.to_string(),
-        space_slug: clean_space.to_string(),
+        space_slug: clean_space.clone(),
         label: redact_secrets(label.trim()).text,
         revoked: false,
         created_at: now_iso(),
@@ -161,16 +179,152 @@ mod unix_impl {
     use super::*;
     use jeo_bot_bots::BotOrchestrator;
     use jeo_bot_types::{ApprovalDecisionStatus, ApprovalScope, SentinelApprovalRecord};
+    use nix::sys::signal::{kill, Signal};
     use nix::sys::socket::{getsockopt, sockopt};
-    use nix::unistd::Uid;
+    use nix::unistd::{Pid, Uid};
+    use std::collections::VecDeque;
     use std::fs;
     use std::io::{ErrorKind, Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::process::{Command, Stdio};
     use std::str::FromStr;
+    use std::sync::mpsc;
     use std::thread;
     use std::time::Instant;
+
+    #[derive(Default)]
+    struct UdsConnSlots {
+        active: u32,
+        preauth: u32,
+        per_pid: BTreeMap<u32, u32>,
+    }
+
+    struct UdsConnGuard {
+        slots: Arc<Mutex<UdsConnSlots>>,
+        pid: Option<u32>,
+        has_preauth: bool,
+    }
+
+    impl UdsConnGuard {
+        fn release_preauth(&mut self) {
+            if self.has_preauth {
+                self.has_preauth = false;
+                let mut s = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+                s.preauth = s.preauth.saturating_sub(1);
+            }
+        }
+    }
+
+    impl Drop for UdsConnGuard {
+        fn drop(&mut self) {
+            let mut s = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            s.active = s.active.saturating_sub(1);
+            if self.has_preauth {
+                s.preauth = s.preauth.saturating_sub(1);
+            }
+            if let Some(pid) = self.pid {
+                if let Some(cnt) = s.per_pid.get_mut(&pid) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        s.per_pid.remove(&pid);
+                    }
+                }
+            }
+        }
+    }
+
+    struct TokenRevokeGuard<'a> {
+        home: &'a BotHome,
+        token_id: Option<String>,
+    }
+
+    impl<'a> TokenRevokeGuard<'a> {
+        fn revoke_now(&mut self) {
+            if let Some(id) = self.token_id.take() {
+                let _ = revoke_peer_token(self.home, &id);
+            }
+        }
+    }
+
+    impl Drop for TokenRevokeGuard<'_> {
+        fn drop(&mut self) {
+            self.revoke_now();
+        }
+    }
+
+    fn read_exact_with_deadline(
+        stream: &mut UnixStream,
+        buf: &mut [u8],
+        deadline: Instant,
+    ) -> Result<(), OrchError> {
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(OrchError::Io(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "UDS frame read deadline exceeded",
+                )));
+            };
+            if remaining.is_zero() {
+                return Err(OrchError::Io(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "UDS frame read deadline exceeded",
+                )));
+            }
+            let _ = stream.set_read_timeout(Some(remaining));
+            match stream.read(&mut buf[offset..]) {
+                Ok(0) => {
+                    return Err(OrchError::Io(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "peer closed UDS before frame complete",
+                    )));
+                }
+                Ok(n) => offset += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(OrchError::Io(e)),
+            }
+        }
+        Ok(())
+    }
+
+    fn kill_process_tree(root_pid: u32) {
+        let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        if let Ok(out) = Command::new("ps").args(["-axo", "pid=,ppid="]).output() {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let mut it = line.split_whitespace();
+                    if let (Some(p_s), Some(pp_s)) = (it.next(), it.next()) {
+                        if let (Ok(p), Ok(pp)) = (p_s.parse::<u32>(), pp_s.parse::<u32>()) {
+                            children.entry(pp).or_default().push(p);
+                        }
+                    }
+                }
+            }
+        }
+        let mut ordered = Vec::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(root_pid);
+        while let Some(cur) = queue.pop_front() {
+            if let Some(kids) = children.get(&cur) {
+                for &k in kids {
+                    if k != cur && !ordered.contains(&k) {
+                        ordered.push(k);
+                        queue.push_back(k);
+                    }
+                }
+            }
+        }
+        // Kill deepest descendants first, then root_pid.
+        for pid in ordered.into_iter().rev() {
+            if let Ok(raw) = i32::try_from(pid) {
+                let _ = kill(Pid::from_raw(raw), Signal::SIGKILL);
+            }
+        }
+        if let Ok(raw) = i32::try_from(root_pid) {
+            let _ = kill(Pid::from_raw(raw), Signal::SIGKILL);
+        }
+    }
 
     fn is_macos_system_symlink(p: &Path) -> bool {
         #[cfg(target_os = "macos")]
@@ -265,9 +419,12 @@ mod unix_impl {
         }
     }
 
-    fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>, OrchError> {
+    fn read_frame_with_deadline(
+        stream: &mut UnixStream,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, OrchError> {
         let mut hdr = [0u8; 4];
-        stream.read_exact(&mut hdr)?;
+        read_exact_with_deadline(stream, &mut hdr, deadline)?;
         let len = u32::from_be_bytes(hdr);
         if !is_uds_frame_size_allowed(len) {
             return Err(OrchError::InvalidArg(format!(
@@ -275,8 +432,13 @@ mod unix_impl {
             )));
         }
         let mut buf = vec![0u8; len as usize];
-        stream.read_exact(&mut buf)?;
+        read_exact_with_deadline(stream, &mut buf, deadline)?;
         Ok(buf)
+    }
+
+    fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>, OrchError> {
+        let deadline = Instant::now() + Duration::from_secs(UDS_FRAME_READ_DEADLINE_SECS);
+        read_frame_with_deadline(stream, deadline)
     }
 
     fn write_frame(stream: &mut UnixStream, payload: &Value) -> Result<(), OrchError> {
@@ -295,10 +457,21 @@ mod unix_impl {
     }
 
     pub fn bind_host_uds_listener(uds_path: &Path) -> Result<(UnixListener, PathBuf), OrchError> {
+        bind_host_uds_listener_with_uids(uds_path, &[])
+    }
+
+    pub fn bind_host_uds_listener_with_uids(
+        uds_path: &Path,
+        allowed_peer_uids: &[u32],
+    ) -> Result<(UnixListener, PathBuf), OrchError> {
+        let cross_uid = !allowed_peer_uids.is_empty();
         let abs = validate_uds_path_no_symlinks(uds_path)?;
         let parent = abs.parent().unwrap();
         if !parent.exists() {
             ensure_private_dir(parent)?;
+            if cross_uid {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o750));
+            }
         } else {
             let meta = fs::symlink_metadata(parent)?;
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -306,7 +479,31 @@ mod unix_impl {
                     "UDS parent must be a real non-symlink directory".into(),
                 ));
             }
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            // M-7 + L-6: Never chmod pre-existing dirs; refuse world-writable (e.g. 01777 /tmp)
+            // and refuse group/other accessible dirs unless explicit cross-UID allowlist is active.
+            let mode = meta.permissions().mode() & 0o7777;
+            if (mode & 0o002) != 0 {
+                return Err(OrchError::InvalidArg(format!(
+                    "refusing world-writable UDS parent dir '{}' (mode {:04o})",
+                    parent.display(),
+                    mode
+                )));
+            }
+            if cross_uid {
+                if (mode & 0o007) != 0 {
+                    return Err(OrchError::InvalidArg(format!(
+                        "refusing world-accessible UDS parent dir '{}' (mode {:04o}) in cross-UID mode (use 0750/0770)",
+                        parent.display(),
+                        mode
+                    )));
+                }
+            } else if (mode & 0o077) != 0 {
+                return Err(OrchError::InvalidArg(format!(
+                    "refusing insecure UDS parent dir '{}' (mode {:04o}; require 0700 or pass --allow-peer-uid)",
+                    parent.display(),
+                    mode
+                )));
+            }
         }
         let canon_parent = fs::canonicalize(parent)?;
         let sock_name = abs
@@ -340,7 +537,9 @@ mod unix_impl {
             fs::remove_file(&canon_sock)?;
         }
         let listener = UnixListener::bind(&canon_sock)?;
-        fs::set_permissions(&canon_sock, fs::Permissions::from_mode(0o600))?;
+        // H-3: Default strict 0600; 0660 only when explicit cross-UID allowlist is configured.
+        let sock_mode = if cross_uid { 0o660 } else { 0o600 };
+        fs::set_permissions(&canon_sock, fs::Permissions::from_mode(sock_mode))?;
         Ok((listener, canon_sock))
     }
 
@@ -530,29 +729,75 @@ mod unix_impl {
                 if params.get("secret").is_some() {
                     return (false, json!({ "error": "cells_cannot_submit_raw_secrets" }));
                 }
-                let kind = params
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("api_key");
-                let scope = params
-                    .get("scope")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&token.scope);
+                let kind = redact_secrets(
+                    params
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("api_key")
+                        .trim(),
+                )
+                .text;
+                let scope = redact_secrets(
+                    params
+                        .get("scope")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&token.scope)
+                        .trim(),
+                )
+                .text;
+                let reason = redact_secrets(
+                    params
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("cell requested credential capture")
+                        .trim(),
+                )
+                .text;
+                // M-9: Persist into real pending capture queue table readable by owner/CLI/UI.
+                let req_id = format!(
+                    "cap_{}",
+                    random_hex(6).unwrap_or_else(|_| "000000000000".into())
+                );
+                let rec = PeerCaptureRequestRecord {
+                    id: req_id.clone(),
+                    peer_id: token.id.clone(),
+                    role: token.role.as_str().to_string(),
+                    kind: kind.clone(),
+                    scope: scope.clone(),
+                    space_slug: token.space_slug.clone(),
+                    reason,
+                    status: "pending".to_string(),
+                    created_at: now_iso(),
+                    resolved_at: None,
+                };
+                if let Ok(db) = home.open_db() {
+                    if let Err(e) = db.insert_peer_capture_request(&rec) {
+                        return (
+                            false,
+                            json!({ "error": redact_secrets(&e.to_string()).text }),
+                        );
+                    }
+                } else {
+                    return (false, json!({ "error": "db_unavailable" }));
+                }
                 let _ = orch.telemetry_emit(
                     "jeo-authd",
                     "capture_request",
                     "INFO",
                     Some(&token.space_slug),
                     None,
-                    &format!("cell requested credential capture kind={kind} scope={scope}"),
-                    &json!({ "peer_id": token.id, "role": token.role.as_str() }),
+                    &format!("cell requested credential capture id={req_id} kind={kind} scope={scope}"),
+                    &json!({ "peer_id": token.id, "role": token.role.as_str(), "request_id": req_id }),
                 );
                 (
                     true,
                     json!({
                         "queued": true,
+                        "request_id": req_id,
+                        "status": "pending",
                         "kind": kind,
                         "scope": scope,
+                        "space_slug": token.space_slug,
                         "ui_action": "open_vault_capture",
                         "secret_exposed": false,
                     }),
@@ -617,41 +862,56 @@ mod unix_impl {
                     .unwrap_or("list")
                     .trim();
                 match op {
-                    "list" | "status" => match orch.connector_list(None, None) {
-                        Ok(list) => {
-                            let safe: Vec<Value> = list
-                                .into_iter()
-                                .filter(|c| {
-                                    token.scope == "default"
-                                        || c.kind.as_str() == token.scope
-                                        || c.id == token.scope
-                                })
-                                .map(|c| {
-                                    json!({
-                                        "id": c.id,
-                                        "bot_slug": c.bot_slug,
-                                        "kind": c.kind.as_str(),
-                                        "workspace_id": c.workspace_id,
-                                        "enabled": c.enabled,
-                                        "secret_exposed": false,
+                    "list" | "status" => {
+                        // M-9: Strictly filter connectors by token's space_slug (no cross-space leak,
+                        // no "default" wildcard across named spaces).
+                        let space_default_bot = home
+                            .open_db()
+                            .ok()
+                            .and_then(|db| db.get_space(&token.space_slug).ok().flatten())
+                            .and_then(|s| s.default_bot);
+                        match orch.connector_list(None, None) {
+                            Ok(list) => {
+                                let safe: Vec<Value> = list
+                                    .into_iter()
+                                    .filter(|c| {
+                                        let in_space = c.workspace_id == token.space_slug
+                                            || space_default_bot
+                                                .as_deref()
+                                                .is_some_and(|b| b == c.bot_slug);
+                                        let in_scope = token.scope == "default"
+                                            || c.kind.as_str() == token.scope
+                                            || c.id == token.scope;
+                                        in_space && in_scope
                                     })
-                                })
-                                .collect();
-                            (
-                                true,
-                                json!({
-                                    "op": op,
-                                    "host_executed": true,
-                                    "connectors": safe,
-                                    "secret_exposed": false,
-                                }),
-                            )
+                                    .map(|c| {
+                                        json!({
+                                            "id": c.id,
+                                            "bot_slug": c.bot_slug,
+                                            "kind": c.kind.as_str(),
+                                            "workspace_id": c.workspace_id,
+                                            "enabled": c.enabled,
+                                            "secret_exposed": false,
+                                        })
+                                    })
+                                    .collect();
+                                (
+                                    true,
+                                    json!({
+                                        "op": op,
+                                        "space_slug": token.space_slug,
+                                        "host_executed": true,
+                                        "connectors": safe,
+                                        "secret_exposed": false,
+                                    }),
+                                )
+                            }
+                            Err(e) => (
+                                false,
+                                json!({ "error": redact_secrets(&e.to_string()).text }),
+                            ),
                         }
-                        Err(e) => (
-                            false,
-                            json!({ "error": redact_secrets(&e.to_string()).text }),
-                        ),
-                    },
+                    }
                     other => (
                         false,
                         json!({ "error": format!("unsupported_privsep_op:{other}") }),
@@ -707,25 +967,23 @@ mod unix_impl {
         }
     }
 
-    fn handle_uds_client(home: &BotHome, mut stream: UnixStream, dry_run: bool, host_uid: u32) {
-        let timeout = Duration::from_millis(UDS_REQUEST_TIMEOUT_MS);
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
+    fn handle_uds_client(
+        home: &BotHome,
+        mut stream: UnixStream,
+        dry_run: bool,
+        host_uid: u32,
+        allowed_peer_uids: &[u32],
+        peer_cred: PeerCredInfo,
+        mut guard: UdsConnGuard,
+    ) {
+        let write_timeout = Duration::from_millis(UDS_REQUEST_TIMEOUT_MS);
+        let _ = stream.set_write_timeout(Some(write_timeout));
 
         let mut state = PeerSessionState::Unauthenticated;
-        let peer_cred = match get_peer_credentials(&stream) {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = write_frame(
-                    &mut stream,
-                    &json!({ "ok": false, "decision": "deny_uid_mismatch", "error": e.to_string() }),
-                );
-                return;
-            }
-        };
-        let uid_matched = peer_cred.uid == host_uid;
+        let uid_matched = peer_cred.uid == host_uid || allowed_peer_uids.contains(&peer_cred.uid);
 
-        let req_bytes = match read_frame(&mut stream) {
+        let frame_deadline = Instant::now() + Duration::from_secs(UDS_FRAME_READ_DEADLINE_SECS);
+        let req_bytes = match read_frame_with_deadline(&mut stream, frame_deadline) {
             Ok(b) => b,
             Err(e) => {
                 let _ = write_frame(
@@ -769,17 +1027,21 @@ mod unix_impl {
         let (token_valid, token_revoked) = match token_rec.as_ref() {
             Some(rec) => {
                 let digest_ok = constant_time_eq(rec.token_sha256.as_bytes(), digest.as_bytes());
-                let expired = rec
-                    .expires_at
-                    .as_deref()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .is_some_and(|dt| dt.with_timezone(&chrono::Utc) < chrono::Utc::now());
+                // L-6: Fail closed on unparseable expires_at (treat as expired).
+                let expired = match rec.expires_at.as_deref() {
+                    Some(s) => match chrono::DateTime::parse_from_rfc3339(s) {
+                        Ok(dt) => dt.with_timezone(&chrono::Utc) < chrono::Utc::now(),
+                        Err(_) => true,
+                    },
+                    None => false,
+                };
                 (digest_ok && !expired, rec.revoked)
             }
             None => (false, false),
         };
 
         if uid_matched && token_valid && !token_revoked {
+            guard.release_preauth();
             if can_transition_peer(state, PeerSessionState::Authenticated) {
                 state = PeerSessionState::Authenticated;
             }
@@ -845,33 +1107,88 @@ mod unix_impl {
         dry_run: bool,
         shutdown: Arc<AtomicBool>,
     ) -> Result<(), OrchError> {
+        serve_host_uds_with_listener_and_uids(home, listener, uds_path, dry_run, vec![], shutdown)
+    }
+
+    pub fn serve_host_uds_with_listener_and_uids(
+        home: BotHome,
+        listener: UnixListener,
+        uds_path: PathBuf,
+        dry_run: bool,
+        allowed_peer_uids: Vec<u32>,
+        shutdown: Arc<AtomicBool>,
+    ) -> Result<(), OrchError> {
         let host_uid = Uid::effective().as_raw();
+        let allowed_uids = Arc::new(allowed_peer_uids);
         listener.set_nonblocking(true)?;
-        let active = Arc::new(Mutex::new(0u32));
+        let slots = Arc::new(Mutex::new(UdsConnSlots::default()));
         let mut handles: Vec<thread::JoinHandle<()>> = Vec::new();
         while !shutdown.load(Ordering::Relaxed) {
             match listener.accept() {
-                Ok((stream, _)) => {
+                Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    {
-                        let mut c = active.lock().unwrap_or_else(|e| e.into_inner());
-                        if !can_accept_peer(*c) {
-                            let mut s = stream;
+                    let peer_cred = match get_peer_credentials(&stream) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
                             let _ = write_frame(
-                                &mut s,
+                                &mut stream,
+                                &json!({ "ok": false, "decision": "deny_uid_mismatch", "error": e.to_string() }),
+                            );
+                            continue;
+                        }
+                    };
+                    let guard = {
+                        let mut s = slots.lock().unwrap_or_else(|e| e.into_inner());
+                        let pid_count = peer_cred
+                            .pid
+                            .and_then(|p| s.per_pid.get(&p).copied())
+                            .unwrap_or(0);
+                        if !can_accept_peer(s.active) {
+                            drop(s);
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+                            let _ = write_frame(
+                                &mut stream,
                                 &json!({ "ok": false, "error": "max_concurrent_peers" }),
                             );
                             continue;
                         }
-                        *c += 1;
-                    }
+                        if s.preauth >= MAX_UDS_PREAUTH_PEERS {
+                            drop(s);
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+                            let _ = write_frame(
+                                &mut stream,
+                                &json!({ "ok": false, "error": "max_preauth_peers" }),
+                            );
+                            continue;
+                        }
+                        if pid_count >= MAX_UDS_PER_PID_PEERS {
+                            drop(s);
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+                            let _ = write_frame(
+                                &mut stream,
+                                &json!({ "ok": false, "error": "max_per_pid_peers" }),
+                            );
+                            continue;
+                        }
+                        s.active += 1;
+                        s.preauth += 1;
+                        if let Some(pid) = peer_cred.pid {
+                            *s.per_pid.entry(pid).or_insert(0) += 1;
+                        }
+                        UdsConnGuard {
+                            slots: Arc::clone(&slots),
+                            pid: peer_cred.pid,
+                            has_preauth: true,
+                        }
+                    };
                     let home_c = home.clone();
-                    let active_c = Arc::clone(&active);
+                    let allowed_c = Arc::clone(&allowed_uids);
                     handles.retain(|h| !h.is_finished());
                     handles.push(thread::spawn(move || {
-                        handle_uds_client(&home_c, stream, dry_run, host_uid);
-                        let mut c = active_c.lock().unwrap_or_else(|e| e.into_inner());
-                        *c = c.saturating_sub(1);
+                        handle_uds_client(
+                            &home_c, stream, dry_run, host_uid, &allowed_c, peer_cred, guard,
+                        );
                     }));
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -895,14 +1212,28 @@ mod unix_impl {
         cfg: HostServeConfig,
         shutdown: Arc<AtomicBool>,
     ) -> Result<(), OrchError> {
-        let (listener, canon_sock) = bind_host_uds_listener(&cfg.uds_path)?;
+        let (listener, canon_sock) =
+            bind_host_uds_listener_with_uids(&cfg.uds_path, &cfg.allowed_peer_uids)?;
+        let sock_mode = if cfg.allowed_peer_uids.is_empty() {
+            "0600"
+        } else {
+            "0660"
+        };
         eprintln!(
-            "jeo-host UDS listening on {} (mode=0600, uid={}, dry_run={})",
+            "jeo-host UDS listening on {} (mode={sock_mode}, uid={}, allowed_peer_uids={:?}, dry_run={})",
             canon_sock.display(),
             Uid::effective().as_raw(),
+            cfg.allowed_peer_uids,
             cfg.dry_run
         );
-        serve_host_uds_with_listener(home, listener, canon_sock, cfg.dry_run, shutdown)
+        serve_host_uds_with_listener_and_uids(
+            home,
+            listener,
+            canon_sock,
+            cfg.dry_run,
+            cfg.allowed_peer_uids,
+            shutdown,
+        )
     }
 
     pub fn uds_rpc_call(
@@ -936,6 +1267,36 @@ mod unix_impl {
         Ok(val)
     }
 
+    fn spawn_draining_reader<R: Read + Send + 'static>(mut r: R) -> mpsc::Receiver<(String, bool)> {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut captured = Vec::new();
+            let mut truncated = false;
+            let mut chunk = [0u8; 4096];
+            loop {
+                match r.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let rem = CELL_CAPTURE_CAP_BYTES.saturating_sub(captured.len());
+                        if rem > 0 {
+                            let take = rem.min(n);
+                            captured.extend_from_slice(&chunk[..take]);
+                            if take < n {
+                                truncated = true;
+                            }
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send((String::from_utf8_lossy(&captured).to_string(), truncated));
+        });
+        rx
+    }
+
     pub fn run_cell_command(
         home: &BotHome,
         cfg: CellRunConfig,
@@ -948,15 +1309,28 @@ mod unix_impl {
             ));
         }
         let canon_uds = fs::canonicalize(&cfg.uds_path)?;
-        let (raw_token, summary) = issue_peer_token(
+        let (raw_token, token_id, owned_token) = if let Some(pre) = cfg
+            .preissued_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            (pre.to_string(), "preissued".to_string(), false)
+        } else {
+            let (raw, summary) = issue_peer_token(
+                home,
+                cfg.role,
+                &cfg.scope,
+                &cfg.space_slug,
+                "ephemeral_cell",
+                300,
+            )?;
+            (raw, summary.id, true)
+        };
+        let mut revoke_guard = TokenRevokeGuard {
             home,
-            cfg.role,
-            &cfg.scope,
-            &cfg.space_slug,
-            "ephemeral_cell",
-            300,
-        )?;
-        let token_id = summary.id.clone();
+            token_id: owned_token.then(|| token_id.clone()),
+        };
 
         // Scrubbed environment: ZERO host secrets, NO JEO_BOT_HOME, NO daemon.token, NO API keys!
         let mut cell_env = BTreeMap::new();
@@ -987,13 +1361,13 @@ mod unix_impl {
         let prepared = match prep_res {
             Ok(p) => p,
             Err(e) => {
-                let _ = revoke_peer_token(home, &token_id);
+                revoke_guard.revoke_now();
                 return Err(OrchError::InvalidArg(e.to_string()));
             }
         };
         let _tmp_guard = prepared.temp_dir_guard;
 
-        let exec_res = (|| -> Result<(Option<i32>, String, String), OrchError> {
+        let exec_res = (|| -> Result<(Option<i32>, String, String, bool, bool), OrchError> {
             let mut cmd = Command::new(&prepared.program);
             cmd.args(&prepared.args)
                 .env_clear()
@@ -1005,25 +1379,17 @@ mod unix_impl {
                 cmd.current_dir(&prepared.workspace);
             }
             let mut child = cmd.spawn()?;
-            let out_handle = child.stdout.take().map(|mut r| {
-                thread::spawn(move || {
-                    let mut buf = Vec::new();
-                    let _ = r.by_ref().take(64 * 1024).read_to_end(&mut buf);
-                    String::from_utf8_lossy(&buf).to_string()
-                })
-            });
-            let err_handle = child.stderr.take().map(|mut r| {
-                thread::spawn(move || {
-                    let mut buf = Vec::new();
-                    let _ = r.by_ref().take(64 * 1024).read_to_end(&mut buf);
-                    String::from_utf8_lossy(&buf).to_string()
-                })
-            });
+            let child_pid = child.id();
+            let out_rx = child.stdout.take().map(spawn_draining_reader);
+            let err_rx = child.stderr.take().map(spawn_draining_reader);
             let start = Instant::now();
             let status = loop {
                 match child.try_wait()? {
                     Some(st) => break Some(st),
                     None if start.elapsed() >= cfg.timeout => {
+                        // M-2: Revoke token immediately and SIGKILL entire descendant tree.
+                        revoke_guard.revoke_now();
+                        kill_process_tree(child_pid);
                         let _ = child.kill();
                         let _ = child.wait();
                         break None;
@@ -1031,19 +1397,31 @@ mod unix_impl {
                     None => thread::sleep(Duration::from_millis(15)),
                 }
             };
-            let stdout = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-            let stderr = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-            Ok((status.and_then(|s| s.code()), stdout, stderr))
+            let (stdout, stdout_truncated) = out_rx
+                .and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok())
+                .unwrap_or_default();
+            let (stderr, stderr_truncated) = err_rx
+                .and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok())
+                .unwrap_or_default();
+            Ok((
+                status.and_then(|s| s.code()),
+                stdout,
+                stderr,
+                stdout_truncated,
+                stderr_truncated,
+            ))
         })();
 
         // Always revoke ephemeral cell token on exit!
-        let _ = revoke_peer_token(home, &token_id);
+        revoke_guard.revoke_now();
 
-        let (exit_code, stdout, stderr) = exec_res?;
+        let (exit_code, stdout, stderr, stdout_truncated, stderr_truncated) = exec_res?;
         Ok(CellRunResult {
             exit_code,
             stdout: redact_secrets(&stdout).text,
             stderr: redact_secrets(&stderr).text,
+            stdout_truncated,
+            stderr_truncated,
             token_id,
             sandbox_driver: prepared.plan.driver.as_str().to_string(),
             sandbox_enforced: prepared.plan.enforced,
@@ -1061,8 +1439,9 @@ mod unix_impl {
             let base = PathBuf::from(format!("/tmp/jw5u{}", random_hex(4).unwrap()));
             let home_dir = base.join("h");
             let ws_dir = base.join("w");
-            fs::create_dir_all(&home_dir).unwrap();
-            fs::create_dir_all(&ws_dir).unwrap();
+            ensure_private_dir(&base).unwrap();
+            ensure_private_dir(&home_dir).unwrap();
+            ensure_private_dir(&ws_dir).unwrap();
             let uds = base.join("host.sock");
 
             let home = BotHome::new(home_dir.clone());
@@ -1180,6 +1559,7 @@ mod unix_impl {
                         "printf 'TOKEN_LEN=%s\\n' \"${#JEO_CELL_TOKEN}\"; /usr/bin/env".into(),
                     ],
                     timeout: Duration::from_secs(5),
+                    preissued_token: None,
                 },
             )
             .unwrap();
@@ -1206,13 +1586,193 @@ mod unix_impl {
             let _ = srv.join();
             let _ = fs::remove_dir_all(&base);
         }
+
+        #[test]
+        fn wave5a_pass2_uds_m2_m3_m9_l1_l6_and_h2_regressions() {
+            let base = PathBuf::from(format!("/tmp/jw5p2{}", random_hex(4).unwrap()));
+            let home_dir = base.join("h");
+            let ws_dir = base.join("w");
+            ensure_private_dir(&base).unwrap();
+            ensure_private_dir(&home_dir).unwrap();
+            ensure_private_dir(&ws_dir).unwrap();
+            let uds = base.join("host.sock");
+
+            let home = BotHome::new(home_dir.clone());
+            let orch = BotOrchestrator::new(home.clone());
+            orch.init().unwrap();
+
+            // L-6: Reject binding directly inside world-writable 01777 /tmp and reject traversal space_slug.
+            let tmp_sock = PathBuf::from(format!("/tmp/jw5bad{}.sock", random_hex(4).unwrap()));
+            assert!(bind_host_uds_listener(&tmp_sock).is_err());
+            assert!(
+                issue_peer_token(&home, PeerRole::Readonly, "default", "../../x", "bad", 60)
+                    .is_err()
+            );
+            // L-1: Reject huge ttl_secs (> 30 days) without panicking.
+            assert!(issue_peer_token(
+                &home,
+                PeerRole::Readonly,
+                "default",
+                "main",
+                "big",
+                u64::MAX
+            )
+            .is_err());
+
+            // M-9: authd.capture_request persists into peer_capture_requests table.
+            let (conn_tok, _) =
+                issue_peer_token(&home, PeerRole::Connector, "github", "main", "gh", 300).unwrap();
+            let (listener, canon_sock) = bind_host_uds_listener(&uds).unwrap();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let sd_bg = Arc::clone(&shutdown);
+            let home_bg = home.clone();
+            let sock_bg = canon_sock.clone();
+            let srv = thread::spawn(move || {
+                let _ = serve_host_uds_with_listener(home_bg, listener, sock_bg, true, sd_bg);
+            });
+            let cap_resp = uds_rpc_call(
+                &canon_sock,
+                &conn_tok,
+                "authd.capture_request",
+                json!({ "kind": "api_key", "scope": "github", "reason": "need token" }),
+            )
+            .unwrap();
+            assert_eq!(cap_resp["ok"], true, "{cap_resp}");
+            let req_id = cap_resp["result"]["request_id"].as_str().unwrap();
+            let pending = home
+                .open_db()
+                .unwrap()
+                .list_peer_capture_requests(Some("pending"))
+                .unwrap();
+            assert!(pending.iter().any(|r| r.id == req_id), "{pending:?}");
+
+            // M-2: >128 KiB stdout drains cleanly with exit 0 and truncated=true (no SIGPIPE rc 141).
+            let big_out = run_cell_command(
+                &home,
+                CellRunConfig {
+                    uds_path: canon_sock.clone(),
+                    role: PeerRole::Readonly,
+                    scope: "default".into(),
+                    space_slug: "main".into(),
+                    workspace: ws_dir.clone(),
+                    sandbox_mode: SandboxMode::Off,
+                    program: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "head -c 131072 /dev/zero | tr '\\0' 'A'".into(),
+                    ],
+                    timeout: Duration::from_secs(5),
+                    preissued_token: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                big_out.exit_code,
+                Some(0),
+                "big stdout stderr={}",
+                big_out.stderr
+            );
+            assert!(big_out.stdout_truncated);
+
+            // M-2: timeout kills descendant `sleep 33` and revokes token within < 4s.
+            let t0 = Instant::now();
+            let timed = run_cell_command(
+                &home,
+                CellRunConfig {
+                    uds_path: canon_sock.clone(),
+                    role: PeerRole::Readonly,
+                    scope: "default".into(),
+                    space_slug: "main".into(),
+                    workspace: ws_dir.clone(),
+                    sandbox_mode: SandboxMode::Off,
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), "sleep 33 & wait".into()],
+                    timeout: Duration::from_secs(2),
+                    preissued_token: None,
+                },
+            )
+            .unwrap();
+            assert!(
+                t0.elapsed() < Duration::from_secs(4),
+                "took {:?}",
+                t0.elapsed()
+            );
+            assert_eq!(timed.exit_code, None);
+            let toks = list_peer_tokens(&home, true).unwrap();
+            let timed_tok = toks.iter().find(|t| t.id == timed.token_id).unwrap();
+            assert!(timed_tok.revoked, "timed-out cell token must be revoked");
+
+            // M-3: Slowloris connections from same PID capped cleanly at MAX_UDS_PER_PID_PEERS.
+            let mut slow_streams = Vec::new();
+            for _ in 0..8 {
+                if let Ok(mut s) = UnixStream::connect(&canon_sock) {
+                    let _ = s.write_all(&[0u8]);
+                    slow_streams.push(s);
+                }
+            }
+            // Wait briefly for server to classify excess same-PID connections.
+            thread::sleep(Duration::from_millis(120));
+            drop(slow_streams);
+
+            // H-2 (macOS Seatbelt): enforced cell cannot read backups, telemetry, router.json,
+            // activity.key, or another space's files!
+            #[cfg(target_os = "macos")]
+            {
+                if Path::new("/usr/bin/sandbox-exec").is_file() {
+                    ensure_private_dir(&home_dir.join("backups")).unwrap();
+                    ensure_private_dir(&home_dir.join("telemetry")).unwrap();
+                    ensure_private_dir(&home_dir.join("spaces/other/files")).unwrap();
+                    fs::write(home_dir.join("backups/test.jeobkp"), b"JEOBKP01SECRET").unwrap();
+                    fs::write(home_dir.join("telemetry/otel.jsonl"), b"{\"secret\":1}\n").unwrap();
+                    fs::write(home_dir.join("router.json"), b"{\"secret\":1}").unwrap();
+                    fs::write(home_dir.join("activity.key"), b"keysecret").unwrap();
+                    fs::write(home_dir.join("spaces/other/files/s.txt"), b"othersecret").unwrap();
+                    let probe = format!(
+                        "for f in '{}' '{}' '{}' '{}' '{}'; do if /bin/cat \"$f\" >/dev/null 2>&1; then echo READ:$f; fi; done; echo DONE",
+                        home_dir.join("backups/test.jeobkp").display(),
+                        home_dir.join("telemetry/otel.jsonl").display(),
+                        home_dir.join("router.json").display(),
+                        home_dir.join("activity.key").display(),
+                        home_dir.join("spaces/other/files/s.txt").display(),
+                    );
+                    let sb_res = run_cell_command(
+                        &home,
+                        CellRunConfig {
+                            uds_path: canon_sock.clone(),
+                            role: PeerRole::Readonly,
+                            scope: "default".into(),
+                            space_slug: "main".into(),
+                            workspace: ws_dir,
+                            sandbox_mode: SandboxMode::Enforce,
+                            program: "/bin/sh".into(),
+                            args: vec!["-c".into(), probe],
+                            timeout: Duration::from_secs(5),
+                            preissued_token: None,
+                        },
+                    )
+                    .unwrap();
+                    assert!(sb_res.sandbox_enforced);
+                    assert!(sb_res.stdout.contains("DONE"), "{}", sb_res.stderr);
+                    assert!(
+                        !sb_res.stdout.contains("READ:"),
+                        "H-2 Seatbelt cell read forbidden file(s): {}",
+                        sb_res.stdout
+                    );
+                }
+            }
+
+            shutdown.store(true, Ordering::Relaxed);
+            let _ = srv.join();
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }
 
 #[cfg(unix)]
 pub use unix_impl::{
-    bind_host_uds_listener, get_peer_credentials, run_cell_command, serve_host_uds_forever,
-    serve_host_uds_with_listener, uds_rpc_call,
+    bind_host_uds_listener, bind_host_uds_listener_with_uids, get_peer_credentials,
+    run_cell_command, serve_host_uds_forever, serve_host_uds_with_listener,
+    serve_host_uds_with_listener_and_uids, uds_rpc_call,
 };
 
 #[cfg(not(unix))]

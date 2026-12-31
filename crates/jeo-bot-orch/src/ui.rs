@@ -104,6 +104,7 @@ pub struct UiServeConfig {
     pub rate_limit_per_min: u32,
     pub scheduler_tick_secs: u64,
     pub trust_proxy_loopback: bool,
+    pub public_origins: Vec<String>,
 }
 
 impl Default for UiServeConfig {
@@ -120,6 +121,7 @@ impl Default for UiServeConfig {
             rate_limit_per_min: 120,
             scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
             trust_proxy_loopback: false,
+            public_origins: Vec::new(),
         }
     }
 }
@@ -236,6 +238,8 @@ pub(crate) struct UiServerState {
     pub(crate) agent_bins: AgentBinaryOverrides,
     pub(crate) trust_proxy_loopback: bool,
     pub(crate) proxy_csrf_tokens: Mutex<BTreeMap<String, String>>,
+    pub(crate) public_origins: Vec<String>,
+    pub(crate) public_hosts: Vec<String>,
 }
 
 impl UiServerState {
@@ -294,6 +298,8 @@ impl UiServerState {
             agent_bins,
             trust_proxy_loopback: false,
             proxy_csrf_tokens: Mutex::new(BTreeMap::new()),
+            public_origins: Vec::new(),
+            public_hosts: Vec::new(),
         }
     }
 
@@ -447,6 +453,7 @@ pub fn bind_ui_server(
             "--trust-proxy-loopback is only permitted on loopback binds (127.0.0.1 / ::1)".into(),
         ));
     }
+    let _ = parse_and_validate_public_origins(&cfg.public_origins)?;
     let (token, generated) = resolve_ui_token(ip, cfg)?;
     let listener = TcpListener::bind(SocketAddr::new(ip, cfg.port))?;
     let addr = listener.local_addr()?;
@@ -499,7 +506,7 @@ pub fn serve_ui_forever(home: BotHome, cfg: UiServeConfig) -> Result<(), OrchErr
             executor.clone(),
         ))
     };
-    let serve_res = serve_ui_with_listener_and_proxy(
+    let serve_res = serve_ui_with_listener_and_options(
         home,
         listener,
         addr,
@@ -511,6 +518,7 @@ pub fn serve_ui_forever(home: BotHome, cfg: UiServeConfig) -> Result<(), OrchErr
         None,
         Arc::clone(&shutdown),
         cfg.trust_proxy_loopback,
+        cfg.public_origins,
     );
     shutdown.store(true, Ordering::Relaxed);
     if let Some(s) = scheduler {
@@ -569,6 +577,38 @@ pub fn serve_ui_with_listener_and_proxy(
     shutdown: Arc<AtomicBool>,
     trust_proxy_loopback: bool,
 ) -> Result<(), OrchError> {
+    serve_ui_with_listener_and_options(
+        home,
+        listener,
+        bound_addr,
+        token,
+        active_bot,
+        dry_run,
+        executor,
+        rate_limit_per_min,
+        max_requests,
+        shutdown,
+        trust_proxy_loopback,
+        Vec::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn serve_ui_with_listener_and_options(
+    home: BotHome,
+    listener: TcpListener,
+    bound_addr: SocketAddr,
+    token: String,
+    active_bot: Option<String>,
+    dry_run: bool,
+    executor: Option<Arc<TaskExecutor>>,
+    rate_limit_per_min: u32,
+    max_requests: Option<usize>,
+    shutdown: Arc<AtomicBool>,
+    trust_proxy_loopback: bool,
+    public_origins: Vec<String>,
+) -> Result<(), OrchError> {
+    let (canon_origins, public_hosts) = parse_and_validate_public_origins(&public_origins)?;
     let mut ui_state_inner = UiServerState::with_token_scrub(
         bound_addr,
         active_bot,
@@ -578,6 +618,8 @@ pub fn serve_ui_with_listener_and_proxy(
         Some(token.clone()),
     );
     ui_state_inner.trust_proxy_loopback = trust_proxy_loopback;
+    ui_state_inner.public_origins = canon_origins;
+    ui_state_inner.public_hosts = public_hosts;
     let ui_state = Arc::new(ui_state_inner);
     let runtime = RuntimeIngressConfig {
         ui: Some(ui_state),
@@ -594,6 +636,73 @@ pub fn serve_ui_with_listener_and_proxy(
     )
 }
 
+/// Validates opt-in `--public-origin` entries (`http://host[:port]` or `https://host[:port]`)
+/// and returns `(canonical_origins, allowed_hosts)` for Host/Origin validation (H-4).
+pub(crate) fn parse_and_validate_public_origins(
+    raw: &[String],
+) -> Result<(Vec<String>, Vec<String>), OrchError> {
+    let mut origins = Vec::new();
+    let mut hosts = Vec::new();
+    for entry in raw {
+        let trimmed = entry.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(OrchError::InvalidArg(
+                "public origin must not contain control characters".into(),
+            ));
+        }
+        let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+            ("https", r)
+        } else if let Some(r) = trimmed.strip_prefix("http://") {
+            ("http", r)
+        } else {
+            return Err(OrchError::InvalidArg(format!(
+                "invalid --public-origin '{entry}': must start with https:// or http://"
+            )));
+        };
+        if rest.is_empty()
+            || rest.contains('/')
+            || rest.contains('?')
+            || rest.contains('#')
+            || rest.contains('@')
+            || rest.contains(char::is_whitespace)
+        {
+            return Err(OrchError::InvalidArg(format!(
+                "invalid --public-origin '{entry}': supply scheme://host[:port] only"
+            )));
+        }
+        let lower_host = rest.to_ascii_lowercase();
+        let default_port = if scheme == "https" { "443" } else { "80" };
+        let canonical = format!("{scheme}://{lower_host}");
+        if !origins.contains(&canonical) {
+            origins.push(canonical);
+        }
+        if !hosts.contains(&lower_host) {
+            hosts.push(lower_host.clone());
+        }
+        // Also accept explicit default port if omitted, or bare host if default port supplied.
+        let suffix = format!(":{default_port}");
+        if let Some(bare) = lower_host.strip_suffix(&suffix) {
+            let bare_s = bare.to_string();
+            if !hosts.contains(&bare_s) {
+                hosts.push(bare_s.clone());
+            }
+            let alt_origin = format!("{scheme}://{bare_s}");
+            if !origins.contains(&alt_origin) {
+                origins.push(alt_origin);
+            }
+        } else if !lower_host.starts_with('[') && !lower_host.contains(':') {
+            let with_port = format!("{lower_host}:{default_port}");
+            if !hosts.contains(&with_port) {
+                hosts.push(with_port);
+            }
+        }
+    }
+    Ok((origins, hosts))
+}
+
 fn format_bound_host(addr: SocketAddr) -> String {
     match addr.ip() {
         IpAddr::V6(v6) => format!("[{v6}]:{}", addr.port()),
@@ -601,10 +710,17 @@ fn format_bound_host(addr: SocketAddr) -> String {
     }
 }
 
-pub(crate) fn is_allowed_host(host: &str, bound_addr: SocketAddr) -> bool {
+pub(crate) fn is_allowed_host_with_public(
+    host: &str,
+    bound_addr: SocketAddr,
+    public_hosts: &[String],
+) -> bool {
     let h = host.trim();
     if h.is_empty() {
         return false;
+    }
+    if public_hosts.iter().any(|a| h.eq_ignore_ascii_case(a)) {
+        return true;
     }
     let port = bound_addr.port();
     if bound_addr.ip().is_loopback() {
@@ -635,10 +751,13 @@ pub(crate) fn is_allowed_host(host: &str, bound_addr: SocketAddr) -> bool {
     }
 }
 
-fn is_allowed_origin(origin: &str, bound_addr: SocketAddr) -> bool {
+fn is_allowed_origin(origin: &str, bound_addr: SocketAddr, public_origins: &[String]) -> bool {
     let o = origin.trim();
     if o.is_empty() {
         return false;
+    }
+    if public_origins.iter().any(|a| o.eq_ignore_ascii_case(a)) {
+        return true;
     }
     let port = bound_addr.port();
     if bound_addr.ip().is_loopback() {
@@ -1842,6 +1961,10 @@ fn security_headers_block() -> String {
     )
 }
 
+fn has_header_ctl(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 fn write_ui_bytes(
     mut stream: &TcpStream,
     status: u16,
@@ -1850,6 +1973,21 @@ fn write_ui_bytes(
     body: &[u8],
     extra_headers: &[(&str, &str)],
 ) -> Result<(), std::io::Error> {
+    // M-1: Reject any CR/LF/NUL/control character in response header metadata.
+    if has_header_ctl(reason) || has_header_ctl(content_type) {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "forbidden control char in HTTP response header",
+        ));
+    }
+    for (k, v) in extra_headers {
+        if has_header_ctl(k) || has_header_ctl(v) {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "forbidden control char in HTTP response header",
+            ));
+        }
+    }
     let mut header = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
@@ -1992,7 +2130,7 @@ fn is_post_only_route(path: &str) -> bool {
             | "/api/ui/evolve/ontology/rollback"
             | "/api/ui/evolve/skills/decision"
             | "/api/ui/evolve/skills/restore"
-    )
+    ) || crate::wave5a_api::is_wave5a_post_only_route(path)
 }
 
 fn is_get_only_evolve_route(path: &str) -> bool {
@@ -2176,7 +2314,7 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             &[],
         );
     };
-    if !is_allowed_host(host, ui_state.bound_addr) {
+    if !is_allowed_host_with_public(host, ui_state.bound_addr, &ui_state.public_hosts) {
         return write_ui_json(
             stream,
             403,
@@ -2186,9 +2324,9 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         );
     }
 
-    // 2. Exact loopback/bound Origin CSRF guard (zero wildcard CORS)
+    // 2. Exact loopback/bound/opt-in public Origin CSRF guard (zero wildcard CORS)
     if let Some(origin) = headers.get("origin") {
-        if !is_allowed_origin(origin, ui_state.bound_addr) {
+        if !is_allowed_origin(origin, ui_state.bound_addr, &ui_state.public_origins) {
             return write_ui_json(
                 stream,
                 403,
@@ -7251,6 +7389,7 @@ mod tests {
             no_executor: false,
             allow_non_loopback: false,
             trust_proxy_loopback: false,
+            public_origins: Vec::new(),
             rate_limit_per_min: 300,
             token_env_name: None,
             scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
@@ -12412,5 +12551,127 @@ exit 0
                 "missing native dialog {dlg}"
             );
         }
+    }
+
+    #[test]
+    fn wave5a_pass2_public_origin_and_header_ctl_guards() {
+        // M-1: write_ui_bytes rejects CR/LF/control chars in header metadata
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        assert!(write_ui_bytes(
+            &server,
+            200,
+            "OK",
+            "text/plain\r\nSet-Cookie: x=1",
+            b"hi",
+            &[],
+        )
+        .is_err());
+        assert!(write_ui_bytes(
+            &server,
+            200,
+            "OK",
+            "text/plain",
+            b"hi",
+            &[("X-Test", "ok\r\nEvil: 1")],
+        )
+        .is_err());
+        drop(client);
+        drop(server);
+
+        // H-4: --public-origin allows ONLY explicitly configured origin/host
+        let (pub_origins, pub_hosts) =
+            parse_and_validate_public_origins(&["https://bot.example.com".to_string()]).unwrap();
+        assert!(is_allowed_host_with_public(
+            "bot.example.com",
+            addr,
+            &pub_hosts
+        ));
+        assert!(is_allowed_host_with_public(
+            "bot.example.com:443",
+            addr,
+            &pub_hosts
+        ));
+        assert!(!is_allowed_host_with_public(
+            "evil.example.com",
+            addr,
+            &pub_hosts
+        ));
+        assert!(!is_allowed_host_with_public("bot.example.com", addr, &[]));
+        assert!(is_allowed_origin(
+            "https://bot.example.com",
+            addr,
+            &pub_origins
+        ));
+        assert!(!is_allowed_origin(
+            "https://evil.example.com",
+            addr,
+            &pub_origins
+        ));
+        assert!(!is_allowed_origin("https://bot.example.com", addr, &[]));
+        assert!(
+            parse_and_validate_public_origins(&["https://bot.example.com/path".into()]).is_err()
+        );
+        assert!(parse_and_validate_public_origins(&["ftp://bot.example.com".into()]).is_err());
+
+        // Live HTTP check with configured --public-origin
+        let base = std::env::temp_dir().join(format!("jeo-puborig-{}", random_hex(6).unwrap()));
+        fs::create_dir_all(&base).unwrap();
+        let home = BotHome::new(base.clone());
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap();
+        let tok = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
+        let sd = Arc::new(AtomicBool::new(false));
+        let sd2 = Arc::clone(&sd);
+        let h_srv = thread::spawn(move || {
+            let _ = serve_ui_with_listener_and_options(
+                home,
+                l,
+                a,
+                tok.to_string(),
+                None,
+                true,
+                None,
+                200,
+                Some(3),
+                sd2,
+                false,
+                vec!["https://bot.example.com".to_string()],
+            );
+        });
+        let send = |req: &str| -> String {
+            let mut s = TcpStream::connect(a).unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            s.write_all(req.as_bytes()).unwrap();
+            let mut out = String::new();
+            let _ = std::io::Read::read_to_string(&mut s, &mut out);
+            out
+        };
+        let ok_r = send(&format!(
+            "GET /api/ui/state HTTP/1.1\r\nHost: bot.example.com\r\nOrigin: https://bot.example.com\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(
+            ok_r.starts_with("HTTP/1.1 200 "),
+            "expected 200 got: {ok_r}"
+        );
+        let bad_h = send(&format!(
+            "GET /api/ui/state HTTP/1.1\r\nHost: evil.example.com\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(
+            bad_h.starts_with("HTTP/1.1 403 "),
+            "expected 403 got: {bad_h}"
+        );
+        let bad_o = send(&format!(
+            "GET /api/ui/state HTTP/1.1\r\nHost: bot.example.com\r\nOrigin: https://evil.example.com\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(
+            bad_o.starts_with("HTTP/1.1 403 "),
+            "expected 403 got: {bad_o}"
+        );
+        sd.store(true, Ordering::Relaxed);
+        let _ = h_srv.join();
+        let _ = fs::remove_dir_all(&base);
     }
 }

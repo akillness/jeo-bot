@@ -1,7 +1,7 @@
 //! D3: Host-side redacted OTel JSONL `telemetry-proxy` sink & export (`jeo-bot telemetry`).
 
 use crate::{BotOrchestrator, BotsError};
-use jeo_bot_policy::{redact_secrets, redact_secrets_and_pii};
+use jeo_bot_policy::{redact_secrets, redact_secrets_and_pii, validate_bot_slug};
 use jeo_bot_store::{ensure_private_dir, now_iso, NewActivityEvent};
 use jeo_bot_types::TelemetryStatus;
 use serde_json::{json, Value};
@@ -11,7 +11,10 @@ use std::path::PathBuf;
 
 pub const TELEMETRY_DIR_NAME: &str = "telemetry";
 pub const TELEMETRY_SINK_FILE: &str = "otel.jsonl";
+pub const TELEMETRY_ROTATED_FILE: &str = "otel.jsonl.1";
 pub const TELEMETRY_MAX_ATTR_CHARS: usize = 2048;
+pub const TELEMETRY_MAX_EVENT_CHARS: usize = 128;
+pub const TELEMETRY_MAX_SINK_BYTES: u64 = 10 * 1024 * 1024;
 
 fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -42,8 +45,32 @@ impl BotOrchestrator {
         message: &str,
         attrs: &Value,
     ) -> Result<Value, BotsError> {
-        let clean_source = redact_secrets(source.trim()).text;
-        let clean_name = redact_secrets(event_name.trim()).text;
+        // M-6: Strictly validate bot_slug (and space_slug when supplied) and redact EVERY string field.
+        let clean_bot = match bot_slug.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(b) => {
+                validate_bot_slug(b)
+                    .map_err(|e| BotsError::InvalidArg(format!("invalid bot_slug: {e}")))?;
+                Some(redact_secrets(b).text)
+            }
+            None => None,
+        };
+        let clean_space = match space_slug.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => {
+                let s_low = s.to_ascii_lowercase();
+                validate_bot_slug(&s_low)
+                    .map_err(|e| BotsError::InvalidArg(format!("invalid space_slug: {e}")))?;
+                Some(redact_secrets(&s_low).text)
+            }
+            None => None,
+        };
+        let clean_source = truncate_chars(
+            &redact_secrets(source.trim()).text,
+            TELEMETRY_MAX_EVENT_CHARS,
+        );
+        let clean_name = truncate_chars(
+            &redact_secrets(event_name.trim()).text,
+            TELEMETRY_MAX_EVENT_CHARS,
+        );
         let clean_sev = match severity.trim().to_ascii_uppercase().as_str() {
             "DEBUG" | "INFO" | "WARN" | "ERROR" => severity.trim().to_ascii_uppercase(),
             _ => "INFO".to_string(),
@@ -83,6 +110,18 @@ impl BotOrchestrator {
                     "telemetry sink must be a regular non-symlink file".into(),
                 ));
             }
+            // L-14: Rotate otel.jsonl when it exceeds TELEMETRY_MAX_SINK_BYTES.
+            if meta.len() >= TELEMETRY_MAX_SINK_BYTES {
+                let rotated = dir.join(TELEMETRY_ROTATED_FILE);
+                if let Ok(rm) = fs::symlink_metadata(&rotated) {
+                    if rm.file_type().is_symlink() {
+                        return Err(BotsError::InvalidArg(
+                            "rotated telemetry sink must not be a symlink".into(),
+                        ));
+                    }
+                }
+                let _ = fs::rename(&sink, &rotated);
+            }
         }
 
         let rec = json!({
@@ -91,8 +130,8 @@ impl BotOrchestrator {
             "severityText": clean_sev,
             "event": clean_name,
             "source": clean_source,
-            "space_slug": space_slug,
-            "bot_slug": bot_slug,
+            "space_slug": clean_space,
+            "bot_slug": clean_bot,
             "body": clean_msg,
             "attributes": clean_attrs,
         });
@@ -112,8 +151,8 @@ impl BotOrchestrator {
 
         if let Ok(db) = self.home.open_db() {
             let _ = db.append_activity_log(&NewActivityEvent {
-                space_slug: space_slug.map(|s| s.to_string()),
-                bot_slug: bot_slug.map(|s| s.to_string()),
+                space_slug: clean_space,
+                bot_slug: clean_bot,
                 actor: clean_source,
                 category: "telemetry".to_string(),
                 action: clean_name,
@@ -229,14 +268,33 @@ impl BotOrchestrator {
                             .and_then(Value::as_str)
                             .unwrap_or("jeo.event")
                             .to_string();
+                        let mut otel_attrs = vec![
+                            json!({ "key": "event.name", "value": { "stringValue": redact_secrets(&event_name).text } }),
+                            json!({ "key": "source", "value": { "stringValue": redact_secrets(r.get("source").and_then(Value::as_str).unwrap_or("host")).text } }),
+                        ];
+                        if let Some(sp) = r.get("space_slug").and_then(Value::as_str) {
+                            otel_attrs.push(json!({ "key": "space.slug", "value": { "stringValue": redact_secrets(sp).text } }));
+                        }
+                        if let Some(bt) = r.get("bot_slug").and_then(Value::as_str) {
+                            otel_attrs.push(json!({ "key": "bot.slug", "value": { "stringValue": redact_secrets(bt).text } }));
+                        }
+                        if let Some(obj) = r.get("attributes").and_then(Value::as_object) {
+                            for (k, v) in obj {
+                                let raw_val = match v {
+                                    Value::String(s) => s.clone(),
+                                    other => other.to_string(),
+                                };
+                                otel_attrs.push(json!({
+                                    "key": format!("attr.{}", redact_secrets(k).text),
+                                    "value": { "stringValue": redact_secrets_and_pii(&raw_val).text }
+                                }));
+                            }
+                        }
                         json!({
                             "timeUnixNano": ts,
                             "severityText": sev,
-                            "body": { "stringValue": body },
-                            "attributes": [
-                                { "key": "event.name", "value": { "stringValue": event_name } },
-                                { "key": "source", "value": { "stringValue": r.get("source").and_then(Value::as_str).unwrap_or("host") } },
-                            ],
+                            "body": { "stringValue": redact_secrets_and_pii(&body).text },
+                            "attributes": otel_attrs,
                         })
                     })
                     .collect();

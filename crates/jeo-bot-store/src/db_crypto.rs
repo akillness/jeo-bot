@@ -15,8 +15,36 @@ use std::path::Path;
 
 const SQLITE_PLAINTEXT_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
+pub const DB_KEY_ENV_VAR: &str = "JEO_BOT_DB_KEY";
+
 pub const fn sqlcipher_compiled() -> bool {
     cfg!(feature = "sqlcipher")
+}
+
+/// Resolves optional `JEO_BOT_DB_KEY` env var into a 64-char SQLCipher hex key.
+/// Accepts either a raw 64-hex-char key or a passphrase (derived via `derive_vault_key_from_passphrase`).
+/// Returns `Ok(None)` if unset or blank; fails closed if set on a non-sqlcipher build.
+pub fn resolve_env_db_key_hex() -> Result<Option<String>, StoreError> {
+    let raw = match std::env::var(DB_KEY_ENV_VAR) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !sqlcipher_compiled() {
+        return Err(StoreError::InvalidArg(
+            "JEO_BOT_DB_KEY provided, but binary was built without --features sqlcipher"
+                .to_string(),
+        ));
+    }
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(Some(trimmed.to_ascii_lowercase()));
+    }
+    let key = derive_vault_key_from_passphrase(trimmed)
+        .map_err(|e| StoreError::InvalidArg(e.to_string()))?;
+    Ok(Some(hex_encode(&key)))
 }
 
 pub fn file_has_sqlite_plaintext_header(path: &Path) -> bool {
@@ -32,8 +60,14 @@ pub fn db_encryption_status(home: &BotHome) -> DbEncryptionStatus {
     let db_exists = db_path.is_file();
     let plaintext = db_exists && file_has_sqlite_plaintext_header(&db_path);
     let (schema_version, journal_mode, cipher_version) = if db_exists {
-        match Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
-            Ok(conn) => {
+        let key_hex = resolve_env_db_key_hex().ok().flatten();
+        let opened = if key_hex.is_some() {
+            open_db_connection_with_optional_key(&db_path, key_hex.as_deref()).ok()
+        } else {
+            Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
+        };
+        match opened {
+            Some(conn) => {
                 let sv = conn
                     .query_row("PRAGMA user_version;", [], |r| r.get::<_, i64>(0))
                     .ok();
@@ -48,7 +82,7 @@ pub fn db_encryption_status(home: &BotHome) -> DbEncryptionStatus {
                 };
                 (sv, jm, cv)
             }
-            Err(_) => (None, None, None),
+            None => (None, None, None),
         }
     } else {
         (None, None, None)
@@ -180,11 +214,15 @@ pub fn verify_database_integrity(
     }
     let key_hex = match passphrase.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => {
-            let k = derive_vault_key_from_passphrase(p)
-                .map_err(|e| StoreError::InvalidArg(e.to_string()))?;
-            Some(hex_encode(&k))
+            if p.len() == 64 && p.bytes().all(|b| b.is_ascii_hexdigit()) {
+                Some(p.to_ascii_lowercase())
+            } else {
+                let k = derive_vault_key_from_passphrase(p)
+                    .map_err(|e| StoreError::InvalidArg(e.to_string()))?;
+                Some(hex_encode(&k))
+            }
         }
-        None => None,
+        None => resolve_env_db_key_hex()?,
     };
     let conn = open_db_connection_with_optional_key(path, key_hex.as_deref())?;
     let integrity: String = conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
@@ -193,6 +231,25 @@ pub fn verify_database_integrity(
         return Err(StoreError::UnsupportedSchemaVersion(ver));
     }
     Ok((integrity, ver))
+}
+
+/// Probes whether a SQLite database file is currently held with an active write lock.
+/// Returns `Err` if locked/busy or inaccessible.
+pub fn check_db_not_locked(path: &Path) -> Result<(), StoreError> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let key_hex = resolve_env_db_key_hex()?;
+    let conn = open_db_connection_with_optional_key(path, key_hex.as_deref())?;
+    conn.execute_batch("PRAGMA busy_timeout = 100;")?;
+    conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
+        .map_err(|e| {
+            StoreError::InvalidArg(format!(
+                "database '{}' is actively locked by a running process: {e}",
+                path.display()
+            ))
+        })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -226,6 +283,33 @@ mod tests {
             assert_eq!(ver, SCHEMA_VERSION);
             // Opening without key must fail.
             assert!(verify_database_integrity(&out_enc, None).is_err());
+
+            // M-11: Live BotHome::open_db() must honor JEO_BOT_DB_KEY (succeeds with right key, fails without/wrong)
+            let enc_home_dir = base.join("enc_home");
+            std::fs::create_dir_all(&enc_home_dir).unwrap();
+            std::fs::copy(&out_enc, enc_home_dir.join("state.db")).unwrap();
+            let enc_home = BotHome::new(enc_home_dir);
+            let prev = std::env::var_os(DB_KEY_ENV_VAR);
+            std::env::remove_var(DB_KEY_ENV_VAR);
+            assert!(
+                enc_home.open_db().is_err(),
+                "encrypted DB must fail without key"
+            );
+            std::env::set_var(DB_KEY_ENV_VAR, "wrong-passphrase-must-fail-5a");
+            assert!(
+                enc_home.open_db().is_err(),
+                "encrypted DB must fail with wrong key"
+            );
+            std::env::set_var(DB_KEY_ENV_VAR, "correct-horse-battery-staple-5a");
+            let live_db = enc_home
+                .open_db()
+                .expect("encrypted DB must open with JEO_BOT_DB_KEY");
+            assert!(live_db.list_artifacts(None, 10).is_ok());
+            drop(live_db);
+            match prev {
+                Some(v) => std::env::set_var(DB_KEY_ENV_VAR, v),
+                None => std::env::remove_var(DB_KEY_ENV_VAR),
+            }
         } else {
             let err = res.unwrap_err().to_string();
             assert!(err.contains("--features sqlcipher"), "got: {err}");

@@ -295,6 +295,21 @@ pub struct SpaceFileRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerCaptureRequestRecord {
+    pub id: String,
+    pub peer_id: String,
+    pub role: String,
+    pub kind: String,
+    pub scope: String,
+    pub space_slug: String,
+    pub reason: String,
+    pub status: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupFileEntry {
     pub rel_path: String,
     pub size_bytes: u64,
@@ -308,6 +323,10 @@ pub struct BackupManifest {
     pub schema_version: i64,
     pub encrypted: bool,
     pub files: Vec<BackupFileEntry>,
+    #[serde(default)]
+    pub excluded_files: Vec<String>,
+    #[serde(default)]
+    pub skipped_files: Vec<String>,
     pub manifest_sha256: String,
 }
 
@@ -320,6 +339,12 @@ pub struct BackupVerifyReport {
     pub schema_version: i64,
     pub manifest_sha256: String,
     pub db_integrity: String,
+    #[serde(default)]
+    pub excluded_files: Vec<String>,
+    #[serde(default)]
+    pub skipped_files: Vec<String>,
+    #[serde(default)]
+    pub notes: Vec<String>,
     #[serde(default)]
     pub errors: Vec<String>,
 }

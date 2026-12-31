@@ -49,21 +49,67 @@ fn read_passphrase_env_opt(args: &[String]) -> Result<Option<String>, String> {
     Ok(Some(trimmed.to_string()))
 }
 
+fn parse_peer_uids(args: &[String]) -> Result<Vec<u32>, String> {
+    let mut raw_parts = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--allow-peer-uid" {
+            if let Some(v) = args.get(i + 1) {
+                raw_parts.push(v.as_str());
+                i += 2;
+                continue;
+            }
+            return Err("--allow-peer-uid requires a numeric UID".into());
+        } else if let Some(v) = args[i].strip_prefix("--allow-peer-uid=") {
+            raw_parts.push(v);
+        }
+        i += 1;
+    }
+    let env_val = std::env::var("JEO_HOST_ALLOW_PEER_UIDS").unwrap_or_default();
+    if !env_val.trim().is_empty() {
+        raw_parts.push(env_val.as_str());
+    }
+    let mut out = Vec::new();
+    for chunk in raw_parts {
+        for part in chunk.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let uid = part
+                .parse::<u32>()
+                .map_err(|_| format!("invalid --allow-peer-uid '{part}'"))?;
+            if !out.contains(&uid) {
+                out.push(uid);
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn handle_host(home: &BotHome, args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     let rest = if args.is_empty() { args } else { &args[1..] };
     match sub {
         "serve" => {
-            validate_flags(rest, &["--dry-run"], &["--uds"])?;
+            validate_flags(rest, &["--dry-run"], &["--uds", "--allow-peer-uid"])?;
             let uds_path = flag_value(rest, "--uds")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| default_host_uds_path(home));
+            let allowed_peer_uids = parse_peer_uids(rest)?;
+            let shutdown = Arc::new(AtomicBool::new(false));
+            // L-10: Wire SIGTERM/SIGINT so host serve drains and unlinks its UDS socket cleanly.
+            #[cfg(unix)]
+            {
+                let _ = signal_hook::flag::register(
+                    signal_hook::consts::SIGTERM,
+                    Arc::clone(&shutdown),
+                );
+                let _ =
+                    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown));
+            }
             let cfg = HostServeConfig {
                 uds_path,
                 dry_run: has_flag(rest, "--dry-run"),
+                allowed_peer_uids,
             };
-            serve_host_uds_forever(home.clone(), cfg, Arc::new(AtomicBool::new(false)))
-                .map_err(|e| e.to_string())
+            serve_host_uds_forever(home.clone(), cfg, shutdown).map_err(|e| e.to_string())
         }
         "status" => {
             validate_flags(rest, &["--json"], &["--uds", "--token-env"])?;
@@ -72,6 +118,10 @@ pub(crate) fn handle_host(home: &BotHome, args: &[String]) -> Result<(), String>
                 .unwrap_or_else(|| default_host_uds_path(home));
             let sock_exists = fs::symlink_metadata(&uds_path).is_ok();
             let tokens = list_peer_tokens(home, true).map_err(|e| e.to_string())?;
+            let capture_requests = home
+                .open_db()
+                .and_then(|db| db.list_peer_capture_requests(Some("pending")))
+                .unwrap_or_default();
             let ping = if let Some(var) = flag_value(rest, "--token-env") {
                 validate_env_var_name("--token-env", &var).map_err(|e| e.to_string())?;
                 let tok = std::env::var(&var)
@@ -91,6 +141,7 @@ pub(crate) fn handle_host(home: &BotHome, args: &[String]) -> Result<(), String>
                 "default_ttl_secs": UDS_DEFAULT_TTL_SECS,
                 "active_token_count": tokens.iter().filter(|t| !t.revoked).count(),
                 "total_token_count": tokens.len(),
+                "pending_capture_requests": capture_requests,
                 "ping": ping,
             });
             if has_flag(rest, "--json") {
@@ -117,6 +168,10 @@ pub(crate) fn handle_host(home: &BotHome, args: &[String]) -> Result<(), String>
                     let include_revoked = has_flag(acl_rest, "--include-revoked");
                     let tokens =
                         list_peer_tokens(home, include_revoked).map_err(|e| e.to_string())?;
+                    let capture_requests = home
+                        .open_db()
+                        .and_then(|db| db.list_peer_capture_requests(Some("pending")))
+                        .unwrap_or_default();
                     let out = json!({
                         "roles": {
                             "readonly": READONLY_PEER_METHODS,
@@ -124,6 +179,7 @@ pub(crate) fn handle_host(home: &BotHome, args: &[String]) -> Result<(), String>
                             "connector": CONNECTOR_PEER_METHODS,
                         },
                         "tokens": tokens,
+                        "pending_capture_requests": capture_requests,
                     });
                     if has_flag(acl_rest, "--json") {
                         println!("{}", serde_json::to_string_pretty(&out).unwrap());
@@ -248,6 +304,7 @@ pub(crate) fn handle_cell(home: &BotHome, args: &[String]) -> Result<(), String>
                     "--workspace",
                     "--sandbox",
                     "--timeout-secs",
+                    "--token-env",
                 ],
             )?;
             let uds_path = flag_value(opt_args, "--uds")
@@ -284,6 +341,19 @@ pub(crate) fn handle_cell(home: &BotHome, args: &[String]) -> Result<(), String>
                 .transpose()?
                 .unwrap_or(60)
                 .clamp(1, 3600);
+            let preissued_token = match flag_value(opt_args, "--token-env") {
+                Some(var) => {
+                    validate_env_var_name("--token-env", &var).map_err(|e| e.to_string())?;
+                    let val = std::env::var(&var)
+                        .map_err(|_| format!("environment variable '{var}' is not set"))?;
+                    let trimmed = val.trim();
+                    if trimmed.is_empty() {
+                        return Err(format!("environment variable '{var}' is empty"));
+                    }
+                    Some(trimmed.to_string())
+                }
+                None => None,
+            };
             let res = run_cell_command(
                 home,
                 CellRunConfig {
@@ -296,6 +366,7 @@ pub(crate) fn handle_cell(home: &BotHome, args: &[String]) -> Result<(), String>
                     program: cmd_args[0].clone(),
                     args: cmd_args[1..].to_vec(),
                     timeout: Duration::from_secs(timeout_secs),
+                    preissued_token,
                 },
             )
             .map_err(|e| e.to_string())?;

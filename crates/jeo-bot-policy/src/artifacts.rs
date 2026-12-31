@@ -117,30 +117,69 @@ pub fn validate_space_file_rel_path(rel: &str) -> Result<String, ArtifactPolicyE
     Ok(cleaned.join("/"))
 }
 
+fn is_rfc_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_valid_rfc_mime_token_pair(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 127 || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Some((top, sub)) = raw.split_once('/') else {
+        return false;
+    };
+    if sub.contains('/') || top.is_empty() || sub.is_empty() {
+        return false;
+    }
+    top.bytes().all(is_rfc_tchar) && sub.bytes().all(is_rfc_tchar)
+}
+
 pub fn infer_safe_mime_type(
     rel_path: &str,
     explicit: Option<&str>,
 ) -> Result<String, ArtifactPolicyError> {
-    if let Some(m) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        let lower = m.to_ascii_lowercase();
-        let allowed = lower.starts_with("text/")
-            || matches!(
-                lower.as_str(),
-                "application/json"
-                    | "application/pdf"
-                    | "application/xml"
-                    | "application/octet-stream"
-                    | "application/yaml"
-                    | "image/png"
-                    | "image/jpeg"
-                    | "image/webp"
-                    | "image/gif"
-                    | "image/svg+xml"
-            );
-        if !allowed {
-            return Err(ArtifactPolicyError::DisallowedMime(m.to_string()));
+    if let Some(m) = explicit {
+        if !m.is_empty() {
+            if !is_valid_rfc_mime_token_pair(m) {
+                return Err(ArtifactPolicyError::DisallowedMime(m.to_string()));
+            }
+            let lower = m.to_ascii_lowercase();
+            let allowed = lower.starts_with("text/")
+                || matches!(
+                    lower.as_str(),
+                    "application/json"
+                        | "application/pdf"
+                        | "application/xml"
+                        | "application/octet-stream"
+                        | "application/yaml"
+                        | "image/png"
+                        | "image/jpeg"
+                        | "image/webp"
+                        | "image/gif"
+                        | "image/svg+xml"
+                );
+            if !allowed {
+                return Err(ArtifactPolicyError::DisallowedMime(m.to_string()));
+            }
+            return Ok(lower);
         }
-        return Ok(lower);
     }
     let ext = rel_path
         .rsplit('.')
@@ -168,15 +207,27 @@ pub fn infer_safe_mime_type(
 
 pub fn sanitize_download_filename(rel_path: &str) -> String {
     let base = rel_path.rsplit('/').next().unwrap_or("download.bin");
-    let clean: String = base
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        .take(120)
-        .collect();
+    let mut out = String::new();
+    let mut prev_space = false;
+    for c in base.chars() {
+        if c == ' ' {
+            if !out.is_empty() && !prev_space && out.len() < 120 {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+            if out.len() >= 120 {
+                break;
+            }
+            out.push(c);
+            prev_space = false;
+        }
+    }
+    let clean = out.trim_matches(|c| c == ' ' || c == '.');
     if clean.is_empty() {
         "download.bin".to_string()
     } else {
-        clean
+        clean.to_string()
     }
 }
 
@@ -222,9 +273,15 @@ mod tests {
             );
         }
         assert!(infer_safe_mime_type("x.exe", Some("application/x-msdownload")).is_err());
+        assert!(infer_safe_mime_type("x.txt", Some("text/plain\r\nSet-Cookie: x=1")).is_err());
+        assert!(infer_safe_mime_type("x.txt", Some("text/plain; charset=utf-8")).is_err());
+        assert!(infer_safe_mime_type("x.txt", Some("text/plain extra")).is_err());
         assert_eq!(
             infer_safe_mime_type("report.csv", None).unwrap(),
             "text/csv"
         );
+        assert_eq!(sanitize_download_filename("dir/a b.txt"), "a b.txt");
+        assert_eq!(sanitize_download_filename("a\"\\\r\nb.txt"), "ab.txt");
+        assert_eq!(sanitize_download_filename("..."), "download.bin");
     }
 }

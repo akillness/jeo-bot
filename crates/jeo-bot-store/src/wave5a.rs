@@ -3,11 +3,28 @@
 
 use crate::{now_iso, StateDb, StoreError};
 use jeo_bot_types::{
-    ArtifactFormat, ArtifactRecord, ArtifactVersionRecord, PeerRole, PeerTokenRecord,
-    SpaceFileRecord,
+    ArtifactFormat, ArtifactRecord, ArtifactVersionRecord, PeerCaptureRequestRecord, PeerRole,
+    PeerTokenRecord, SpaceFileRecord,
 };
 use rusqlite::{params, OptionalExtension, Row};
 use std::str::FromStr;
+
+pub const PEER_CAPTURE_REQUESTS_SQL: &str = "
+CREATE TABLE IF NOT EXISTS peer_capture_requests (
+    id TEXT PRIMARY KEY,
+    peer_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    space_slug TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_peer_capture_requests_status_created
+    ON peer_capture_requests(status, created_at DESC);
+";
 
 pub const SCHEMA_V10_SQL: &str = "
 CREATE TABLE IF NOT EXISTS peer_acl_tokens (
@@ -24,6 +41,21 @@ CREATE TABLE IF NOT EXISTS peer_acl_tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_peer_acl_tokens_role_revoked
     ON peer_acl_tokens(role, revoked);
+
+CREATE TABLE IF NOT EXISTS peer_capture_requests (
+    id TEXT PRIMARY KEY,
+    peer_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    space_slug TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_peer_capture_requests_status_created
+    ON peer_capture_requests(status, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS artifacts (
     id TEXT PRIMARY KEY,
@@ -71,10 +103,20 @@ CREATE INDEX IF NOT EXISTS idx_space_files_space_updated
 
 fn row_to_peer_token(row: &Row<'_>) -> rusqlite::Result<PeerTokenRecord> {
     let role_s: String = row.get(2)?;
+    let role = PeerRole::from_str(&role_s).map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            2,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unknown stored peer role '{role_s}'"),
+            )),
+        )
+    })?;
     Ok(PeerTokenRecord {
         id: row.get(0)?,
         token_sha256: row.get(1)?,
-        role: PeerRole::from_str(&role_s).unwrap_or(PeerRole::Readonly),
+        role,
         scope: row.get(3)?,
         space_slug: row.get(4)?,
         label: row.get(5)?,
@@ -82,6 +124,21 @@ fn row_to_peer_token(row: &Row<'_>) -> rusqlite::Result<PeerTokenRecord> {
         created_at: row.get(7)?,
         expires_at: row.get(8)?,
         revoked_at: row.get(9)?,
+    })
+}
+
+fn row_to_peer_capture_request(row: &Row<'_>) -> rusqlite::Result<PeerCaptureRequestRecord> {
+    Ok(PeerCaptureRequestRecord {
+        id: row.get(0)?,
+        peer_id: row.get(1)?,
+        role: row.get(2)?,
+        kind: row.get(3)?,
+        scope: row.get(4)?,
+        space_slug: row.get(5)?,
+        reason: row.get(6)?,
+        status: row.get(7)?,
+        created_at: row.get(8)?,
+        resolved_at: row.get(9)?,
     })
 }
 
@@ -202,6 +259,75 @@ impl StateDb {
              SET revoked = 1, revoked_at = COALESCE(revoked_at, ?2)
              WHERE id = ?1",
             params![id, ts],
+        )?;
+        Ok(n > 0)
+    }
+
+    // ---------- Peer credential capture requests (M-9) ----------
+
+    pub fn insert_peer_capture_request(
+        &self,
+        rec: &PeerCaptureRequestRecord,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO peer_capture_requests(
+                id, peer_id, role, kind, scope, space_slug, reason, status, created_at, resolved_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                rec.id,
+                rec.peer_id,
+                rec.role,
+                rec.kind,
+                rec.scope,
+                rec.space_slug,
+                rec.reason,
+                rec.status,
+                rec.created_at,
+                rec.resolved_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_peer_capture_requests(
+        &self,
+        status_filter: Option<&str>,
+    ) -> Result<Vec<PeerCaptureRequestRecord>, StoreError> {
+        let mut out = Vec::new();
+        if let Some(st) = status_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, peer_id, role, kind, scope, space_slug, reason, status, created_at, resolved_at
+                 FROM peer_capture_requests
+                 WHERE status = ?1
+                 ORDER BY created_at DESC
+                 LIMIT 200",
+            )?;
+            let rows = stmt.query_map(params![st], row_to_peer_capture_request)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, peer_id, role, kind, scope, space_slug, reason, status, created_at, resolved_at
+                 FROM peer_capture_requests
+                 ORDER BY created_at DESC
+                 LIMIT 200",
+            )?;
+            let rows = stmt.query_map([], row_to_peer_capture_request)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn resolve_peer_capture_request(&self, id: &str, status: &str) -> Result<bool, StoreError> {
+        let ts = now_iso();
+        let n = self.conn.execute(
+            "UPDATE peer_capture_requests
+             SET status = ?2, resolved_at = ?3
+             WHERE id = ?1",
+            params![id, status, ts],
         )?;
         Ok(n > 0)
     }
@@ -532,6 +658,23 @@ impl StateDb {
                  FROM space_files WHERE space_slug = ?1 AND rel_path = ?2",
                 params![space_slug, rel_path],
                 row_to_space_file,
+            )
+            .optional()?)
+    }
+
+    pub fn has_case_insensitive_space_file_collision(
+        &self,
+        space_slug: &str,
+        rel_path: &str,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT rel_path FROM space_files
+                 WHERE space_slug = ?1 AND LOWER(rel_path) = LOWER(?2) AND rel_path != ?2
+                 LIMIT 1",
+                params![space_slug, rel_path],
+                |r| r.get(0),
             )
             .optional()?)
     }

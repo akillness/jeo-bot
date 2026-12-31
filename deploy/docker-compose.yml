@@ -1,13 +1,31 @@
-# Single-node Option B deployment: jeo-bot + Caddy (auto-TLS & route split) + Litestream (WAL backup).
+# Single-node Option B deployment: Caddy (published 80/443 + auto-TLS & route split)
+# sharing network namespace with jeo-bot (loopback-only 127.0.0.1:4789) + Litestream (WAL backup).
 # Zero secrets hardcoded; supply credentials via host environment / .env (never committed).
 
 services:
+  caddy:
+    image: caddy:2.9.1-alpine
+    container_name: jeo-bot-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      JEO_DOMAIN: ${JEO_DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
   jeo-bot:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
     container_name: jeo-bot-node
     restart: unless-stopped
+    network_mode: service:caddy
+    depends_on:
+      - caddy
     user: "10001:10001"
     read_only: true
     tmpfs:
@@ -21,6 +39,7 @@ services:
       JEO_BOT_HOME: /data/.jeo-bot
       JEO_BOT_SANDBOX_MODE: enforce
       JEO_BOT_UI_TOKEN: ${JEO_BOT_UI_TOKEN:?set JEO_BOT_UI_TOKEN (>=32 chars)}
+      JEO_BOT_PUBLIC_ORIGIN: https://${JEO_DOMAIN:-localhost}
     volumes:
       - jeo_data:/data/.jeo-bot
     command:
@@ -32,21 +51,9 @@ services:
         "--port",
         "4789",
         "--trust-proxy-loopback",
+        "--public-origin",
+        "https://${JEO_DOMAIN:-localhost}",
       ]
-
-  caddy:
-    image: caddy:2.9.1-alpine
-    container_name: jeo-bot-caddy
-    restart: unless-stopped
-    network_mode: service:jeo-bot
-    depends_on:
-      - jeo-bot
-    environment:
-      JEO_DOMAIN: ${JEO_DOMAIN:-localhost}
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
 
   litestream:
     image: litestream/litestream:0.3.13

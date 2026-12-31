@@ -21,9 +21,10 @@
   <true/>
   <key>Umask</key>
   <integer>63</integer>
+  <!-- Replace REPLACE_WITH_USER with your macOS username and run: mkdir -p ~/Library/Logs/jeo-bot && chmod 700 ~/Library/Logs/jeo-bot -->
   <key>StandardOutPath</key>
-  <string>/tmp/com.jeobot.host.out.log</string>
+  <string>/Users/REPLACE_WITH_USER/Library/Logs/jeo-bot/com.jeobot.host.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/tmp/com.jeobot.host.err.log</string>
+  <string>/Users/REPLACE_WITH_USER/Library/Logs/jeo-bot/com.jeobot.host.err.log</string>
 </dict>
 </plist>
