@@ -215,8 +215,9 @@ fn load(home: &BotHome) -> Result<HostingConfigFile, StoreError> {
 }
 
 /// Asks Tailscale. This waits for a job that is at work.
-fn look(ui_state: &UiServerState, config: &HostingConfigFile) -> PhoneStatus {
+fn look(home: &BotHome, ui_state: &UiServerState, config: &HostingConfigFile) -> PhoneStatus {
     let status = ui_state.phone.tailscale.status(&Own {
+        home,
         port: ui_state.bound_addr.port(),
         config,
         fixed: ui_state.hosting.public.flag(),
@@ -251,13 +252,13 @@ fn current(home: &BotHome, ui_state: &UiServerState) -> Result<PhoneStatus, Stor
         }
     }
     let config = load(home)?;
-    let status = look(ui_state, &config);
+    let status = look(home, ui_state, &config);
     // A job may have changed the settings while this waited for its turn.
     let now = load(home)?;
     if now == config {
         return Ok(status);
     }
-    Ok(look(ui_state, &now))
+    Ok(look(home, ui_state, &now))
 }
 
 /// Tailscale leads to `127.0.0.1`. If this server does not listen there, another program could.
@@ -285,7 +286,7 @@ fn start(home: &BotHome, ui_state: &Arc<UiServerState>, body: &[u8]) -> Answer {
     }
 
     let job = Job::begin(ui_state)?;
-    let status = look(ui_state, &load(home)?);
+    let status = look(home, ui_state, &load(home)?);
     if let Some(error) = status.objection(&name, replace.as_deref()) {
         let message = match error {
             "name_changed" => "This computer has another name in Tailscale now.",
@@ -339,7 +340,7 @@ fn switch_on(
     public.follow(home);
     match done {
         Ok(config) => {
-            look(ui_state, &config);
+            look(home, ui_state, &config);
         }
         Err(status) => {
             let mut desk = ui_state.phone.desk();
@@ -365,7 +366,7 @@ fn stop(home: &BotHome, ui_state: &Arc<UiServerState>) -> Answer {
     let left = phone
         .tailscale
         .remove(block.as_ref(), ui_state.bound_addr.port());
-    let mut status = look(ui_state, &load(home)?);
+    let mut status = look(home, ui_state, &load(home)?);
     let stays = left.is_some();
     if let Some(left) = left {
         status.command = Some(left.command);
@@ -444,7 +445,7 @@ pub(super) fn account_for(
     if !on || phone.only_me {
         return Ok(None);
     }
-    look(ui_state, &config);
+    look(home, ui_state, &config);
     // Without an account to compare with, every phone would be shut out.
     let owner = ui_state.phone.tailscale.owner();
     owner.map(Some).ok_or_else(|| {
@@ -461,10 +462,10 @@ pub(crate) fn look_at_start(home: &BotHome, ui_state: &Arc<UiServerState>) {
     let Some(config) = load(home).ok().filter(|c| c.phone.is_some()) else {
         return;
     };
-    let ui_state = Arc::clone(ui_state);
+    let (home, ui_state) = (home.clone(), Arc::clone(ui_state));
     let _ = thread::Builder::new()
         .name("jbs-phone-look".to_string())
-        .spawn(move || look(&ui_state, &config));
+        .spawn(move || look(&home, &ui_state, &config));
 }
 
 // ---------------------------------------------------------------------------

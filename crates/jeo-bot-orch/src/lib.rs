@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[doc(hidden)]
+pub mod home_proof;
 mod proxy;
 mod proxy_key;
 #[doc(hidden)]
@@ -1347,14 +1349,21 @@ fn handle_connection(
 
     // Unauthenticated liveness probe (never reads request body, never rate-limited)
     if method == "GET" && path == "/healthz" {
-        return write_http_json_and_close(
-            &stream,
-            200,
-            "OK",
-            &json!({ "status": "ok", "service": "jeo-bot" }),
-            None,
-            false,
-        );
+        let mut says = json!({ "status": "ok", "service": "jeo-bot" });
+        // The proof is for programs on this computer, and those ask at 127.0.0.1. At another
+        // address somebody else may have the same port.
+        let here = stream
+            .local_addr()
+            .ok()
+            .filter(|addr| !is_public && addr.ip().to_canonical() == std::net::Ipv4Addr::LOCALHOST);
+        let nonce = query.strip_prefix("nonce=");
+        let proof = here
+            .zip(nonce)
+            .and_then(|(addr, nonce)| home_proof::home_proof(home, addr.port(), nonce));
+        if let Some(proof) = proof {
+            says["proof"] = json!(proof);
+        }
+        return write_http_json_and_close(&stream, 200, "OK", &says, None, false);
     }
 
     // Embedded local Web Dashboard routes (opt-in via `jbs ui` or `serve --ui`)

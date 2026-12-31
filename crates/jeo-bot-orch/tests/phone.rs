@@ -7,6 +7,7 @@
 //! The Tailscale of the person who runs this is never started: every case names its stand-in
 //! with `JEO_BOT_TAILSCALE` or looks only in folders of its own.
 
+use jeo_bot_orch::home_proof::home_proof;
 use jeo_bot_orch::tailscale::{close, Ask, Left, Os, Own, PhoneState, PhoneStatus, Tailscale};
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{HostingConfigFile, PhoneAccess};
@@ -155,6 +156,7 @@ impl Case {
     /// Asks again, without a remembered answer.
     fn look(&self, port: u16) -> PhoneStatus {
         let own = Own {
+            home: &self.home,
             port,
             config: &self.config(),
             fixed: None,
@@ -252,6 +254,7 @@ fn on_and_off(root: &Root) {
 fn one_answer_is_enough_for_two_seconds(root: &Root) {
     let c = root.case("cache", state(json!({})));
     let own = Own {
+        home: &c.home,
         port: PORT,
         config: &HostingConfigFile::default(),
         fixed: None,
@@ -331,6 +334,7 @@ fn the_link_for_https_is_found_at_once(root: &Root) {
     // It stays the state until somebody has agreed there.
     let config = c.config();
     let own = Own {
+        home: &c.home,
         port: PORT,
         config: &config,
         fixed: None,
@@ -651,16 +655,30 @@ fn a_later_change_is_noticed_and_repaired(root: &Root) {
     assert!(second.made_here && second.only_me);
     assert_eq!(c.changes(), [ADD], "the entry was right already");
 
-    // Another port of JeoBts, while something that is no JeoBts answers on the old one.
+    // Another port of JeoBts, while something else answers on the old one: a program, one that
+    // calls itself JeoBts, the JeoBts of another folder, and then the other window.
     let c = root.case("moved", state(json!({})));
+    c.home.init().unwrap();
+    let elsewhere = BotHome::new(c.dir().join("elsewhere"));
+    elsewhere.init().unwrap();
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let old_port = server.local_addr().unwrap().port();
+    let ours = c.home.clone();
     std::thread::spawn(move || {
         for (n, stream) in server.incoming().enumerate() {
             let mut stream = stream.unwrap();
-            let _ = stream.read(&mut [0; 512]);
-            let name = if n == 0 { "blog" } else { "jeo-bot" };
-            let body = json!({ "status": "ok", "service": name }).to_string();
+            let mut part = [0; 512];
+            let len = stream.read(&mut part).unwrap();
+            let request = String::from_utf8_lossy(&part[..len]);
+            let nonce = request.split_once("nonce=").unwrap().1;
+            let proof = |home| home_proof(home, old_port, &nonce[..64]);
+            let (name, proof) = match n {
+                0 => ("blog", None),
+                1 => ("jeo-bot", None),
+                2 => ("jeo-bot", proof(&elsewhere)),
+                _ => ("jeo-bot", proof(&ours)),
+            };
+            let body = json!({ "status": "ok", "service": name, "proof": proof }).to_string();
             let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
             let _ = stream.write_all((head + &body).as_bytes());
         }
@@ -669,11 +687,14 @@ fn a_later_change_is_noticed_and_repaired(root: &Root) {
         port: old_port,
         ..ask()
     });
-    let status = c.look(PORT);
-    assert_eq!(
-        (status.state, status.old_port),
-        (PhoneState::PortMoved, Some(old_port))
-    );
+    for who in ["a program", "one that says so", "another folder"] {
+        let status = c.look(PORT);
+        assert_eq!(
+            (status.state, status.old_port, status.link),
+            (PhoneState::PortMoved, Some(old_port), None),
+            "{who}"
+        );
+    }
     assert_eq!(c.look(PORT).state, PhoneState::OtherWindow);
     c.refuses(&c.ts, &ask(), PhoneState::OtherWindow);
     // That window is closed now.
@@ -817,6 +838,7 @@ fn only_safe_places_are_searched(root: &Root) {
         });
         let config = HostingConfigFile::default();
         let own = Own {
+            home: &BotHome::new(at("home")),
             port: PORT,
             config: &config,
             fixed: None,
@@ -899,6 +921,7 @@ fn many_at_once_ask_one_after_the_other(root: &Root) {
         for _ in 0..30 {
             scope.spawn(|| {
                 let own = Own {
+                    home: &c.home,
                     port: PORT,
                     config: &HostingConfigFile::default(),
                     fixed: None,
@@ -915,6 +938,7 @@ fn many_at_once_ask_one_after_the_other(root: &Root) {
 /// The variable names a file that is not there. Nothing else may be tried then.
 fn a_missing_stand_in_is_no_reason_to_look_elsewhere(root: &Root) {
     let own = Own {
+        home: &BotHome::new(root.0.join("missing")),
         port: PORT,
         config: &HostingConfigFile::default(),
         fixed: None,

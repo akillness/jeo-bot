@@ -282,6 +282,38 @@ fn public_origin_is_off_by_default_and_reaches_only_the_ui_health_and_webhooks()
     s.stop();
 }
 
+/// The proof is for `jbs mobile` on this computer. Nobody outside gets one.
+#[test]
+fn only_a_question_from_this_computer_gets_a_proof() {
+    let s = Server::start("proof");
+    let owner = s.owner();
+    s.set_public(&owner, Some(PUBLIC));
+    let nonce = random_hex(32).unwrap();
+    let path = crate::home_proof::question(&nonce);
+    let proof = |headers: &[(&str, &str)], path: &str| {
+        let resp = s.call("GET", path, headers, None);
+        assert_eq!(http_status(&resp), 200, "{resp}");
+        let says = http_json_body(&resp);
+        assert_eq!(says["service"], "jeo-bot");
+        says["proof"].as_str().map(str::to_string)
+    };
+    let ours = proof(&[], &path).unwrap();
+    let port = s.addr.port();
+    assert!(crate::home_proof::is_home_proof(
+        &s.home, port, &nonce, &ours
+    ));
+    assert_eq!(proof(&[], "/healthz"), None);
+    assert_eq!(proof(&[], "/healthz?nonce=1"), None);
+    for headers in [
+        &[("Host", PUBLIC_HOST)][..],
+        &[("X-Forwarded-For", "192.0.2.8")],
+        &[("Origin", PUBLIC)],
+    ] {
+        assert_eq!(proof(headers, &path), None, "{headers:?}");
+    }
+    s.stop();
+}
+
 #[test]
 fn hosting_config_updates_are_partial_and_conflict_checked() {
     let s = Server::start("hosting-config");

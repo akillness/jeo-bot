@@ -8,9 +8,10 @@
 //! - What Tailscale shows afterwards counts, never an exit code.
 //! - No name of another device and no account name leaves this file.
 
+use crate::home_proof::{is_home_proof, question};
 use crate::service::{default_path_dirs, is_trusted_dir, safe_path_env};
 use jeo_bot_policy::{sha256_hex, strip_ansi_bidi_and_controls, validate_hosting_config};
-use jeo_bot_store::{is_test_program, BotHome, StoreError};
+use jeo_bot_store::{is_test_program, random_hex, BotHome, StoreError};
 use jeo_bot_types::{
     https_origin, sanitize_agent_text, HostingConfigFile, PhoneAccess, PHONE_HTTPS_PORTS,
 };
@@ -898,6 +899,7 @@ fn is_service_name(name: &str) -> bool {
 /// What JeoBts knows about its own address.
 #[derive(Debug, Clone, Copy)]
 pub struct Own<'a> {
+    pub home: &'a BotHome,
     /// Where JeoBts listens on this computer.
     pub port: u16,
     pub config: &'a HostingConfigFile,
@@ -911,7 +913,7 @@ struct Around<'a> {
     link: Option<&'a str>,
     /// Does something answer on this port at the Tailscale address of this computer?
     answers: &'a dyn Fn(u16) -> bool,
-    /// Does a JeoBts answer on this local port?
+    /// Does a JeoBts of the same home answer on this local port?
     jeobts_at: &'a dyn Fn(u16) -> bool,
 }
 
@@ -1310,7 +1312,7 @@ impl Tailscale {
                 .filter(|(at, _)| at.elapsed() < LINK_KEPT)
                 .map(|(_, link)| link.as_str()),
             answers: &|port| ips.iter().any(|ip| (self.answers)(*ip, port)),
-            jeobts_at: &jeobts_answers,
+            jeobts_at: &|port| jeobts_answers(own.home, port),
         };
         decide(seen, own, self.os, &around)
     }
@@ -1353,6 +1355,7 @@ impl Tailscale {
             .map_err(|e| failed(PhoneStatus::new(self.os, None), e))?
             .unwrap_or_default();
         let own = Own {
+            home,
             port: ask.port,
             config: &config,
             fixed: ask.fixed,
@@ -1562,13 +1565,19 @@ fn something_answers(ip: IpAddr, port: u16) -> bool {
     TcpStream::connect_timeout(&SocketAddr::new(ip, port), PROBE_LIMIT).is_ok()
 }
 
-fn jeobts_answers(port: u16) -> bool {
+/// Only the JeoBts of `home` can prove that it is one. The owner is sent to its page, so the name
+/// alone is not enough.
+fn jeobts_answers(home: &BotHome, port: u16) -> bool {
+    let Ok(nonce) = random_hex(32) else {
+        return false;
+    };
+    let path = question(&nonce);
     let end = Instant::now() + HEALTH_LIMIT;
     let ask = || -> std::io::Result<Vec<u8>> {
         let place = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let mut stream = TcpStream::connect_timeout(&place, PROBE_LIMIT)?;
         stream.set_write_timeout(Some(HEALTH_LIMIT))?;
-        let request = format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
         stream.write_all(request.as_bytes())?;
         let mut reply = Vec::new();
         let mut part = [0; 1024];
@@ -1585,7 +1594,10 @@ fn jeobts_answers(port: u16) -> bool {
     };
     ask().is_ok_and(|reply| {
         let reply = String::from_utf8_lossy(&reply);
-        reply.starts_with("HTTP/1.1 200") && reply.contains(r#""service":"jeo-bot""#)
+        let body = reply.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+        let says: Value = serde_json::from_str(body).unwrap_or_default();
+        let proof = says["proof"].as_str().unwrap_or_default();
+        is_home_proof(home, port, &nonce, proof)
     })
 }
 
@@ -1699,6 +1711,7 @@ mod tests {
 
         fn judge(&self, seen: &Seen) -> PhoneStatus {
             let own = Own {
+                home: &BotHome::new(PathBuf::new()),
                 port: PORT,
                 config: &self.config,
                 fixed: self.fixed,
@@ -2359,7 +2372,8 @@ mod tests {
             }
         });
         let start = Instant::now();
-        assert!(!jeobts_answers(port));
+        let home = BotHome::new(std::env::temp_dir().join("jbs-no-such-home"));
+        assert!(!jeobts_answers(&home, port));
         assert!(start.elapsed() < HEALTH_LIMIT * 2, "{:?}", start.elapsed());
     }
 }
