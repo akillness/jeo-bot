@@ -2190,7 +2190,7 @@ pub fn build_security_posture(
         SecurityControlEntry {
             control: "HMAC-chained activity log + external head".into(),
             enforcement: "enforced".into(),
-            layer: "sqlite v10 + activity-head.json".into(),
+            layer: "sqlite v11 + activity-head.json".into(),
             detail: "Length-prefixed HMAC-SHA256 chain keyed by activity.key (0600) with authenticated external head/count checkpoint detects edits, NULL swaps, tail deletion, truncation, full wipe, and forged appends".into(),
         },
         SecurityControlEntry {

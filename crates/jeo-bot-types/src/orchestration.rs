@@ -50,6 +50,8 @@ pub struct OrchRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_slug: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_bot_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinator_id: Option<String>,
     pub status: OrchRunStatus,
     pub created_at: String,
@@ -121,6 +123,8 @@ pub struct OrchTask {
     pub item_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_bot_slug: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_summary: Option<String>,
     pub created_at: String,

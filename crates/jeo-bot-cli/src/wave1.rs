@@ -10,7 +10,8 @@ use jeo_bot_bots::{
     ItemSetRequest, MailSendRequest, WorkerStartRequest,
 };
 use jeo_bot_orch::{
-    worktree_create, worktree_list, worktree_prune, worktree_remove, WorktreeCreateRequest,
+    worktree_assign_bot, worktree_create, worktree_list, worktree_prune, worktree_ps,
+    worktree_remove, WorktreeCreateRequest,
 };
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{
@@ -84,7 +85,7 @@ pub(crate) fn handle_worktree(home: &BotHome, args: &[String]) -> Result<(), Str
             }
             Ok(())
         }
-        "list" | "ps" => {
+        "list" => {
             validate_flags(rest, &["--json"], &["--repo"])?;
             let repo = flag_value(rest, "--repo").map(PathBuf::from);
             let entries = worktree_list(home, repo.as_deref())?;
@@ -111,6 +112,52 @@ pub(crate) fn handle_worktree(home: &BotHome, args: &[String]) -> Result<(), Str
                         e.path
                     );
                 }
+            }
+            Ok(())
+        }
+        "ps" => {
+            validate_flags(rest, &["--json"], &["--since", "--repo"])?;
+            let since = flag_value(rest, "--since");
+            let repo = flag_value(rest, "--repo").map(PathBuf::from);
+            let entries = worktree_ps(home, since.as_deref(), repo.as_deref())?;
+            if has_flag(rest, "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "worktrees": entries })).unwrap()
+                );
+            } else if entries.is_empty() {
+                println!("No worktrees found.");
+            } else {
+                for e in entries {
+                    println!(
+                        "{:<18} branch={:<18} bot={:<12} state={:<5} dirty={} {}",
+                        e.name.as_deref().unwrap_or("(unmanaged)"),
+                        e.branch.as_deref().unwrap_or("-"),
+                        e.bot_slug.as_deref().unwrap_or("-"),
+                        e.sub_agent_state,
+                        e.dirty_file_count,
+                        e.path
+                    );
+                }
+            }
+            Ok(())
+        }
+        "assign-bot" => {
+            validate_flags(rest, &["--json"], &["--worktree", "--bot"])?;
+            let wt_sel = flag_value(rest, "--worktree")
+                .ok_or_else(|| "usage: jeo-bot worktree assign-bot --worktree <sel> --bot <slug> [--json]".to_string())?;
+            let bot = flag_value(rest, "--bot")
+                .ok_or_else(|| "worktree assign-bot requires --bot <slug>".to_string())?;
+            let wt = worktree_assign_bot(home, &wt_sel, &bot)?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&wt).unwrap());
+            } else {
+                println!(
+                    "Assigned worktree {} ({}) to @{}",
+                    wt.id,
+                    wt.name,
+                    wt.bot_slug.as_deref().unwrap_or("-")
+                );
             }
             Ok(())
         }
@@ -162,7 +209,7 @@ pub(crate) fn handle_worktree(home: &BotHome, args: &[String]) -> Result<(), Str
             Ok(())
         }
         other => Err(format!(
-            "unknown worktree subcommand '{other}' (expected: create, list, ps, rm, prune)"
+            "unknown worktree subcommand '{other}' (expected: create, list, ps, assign-bot, rm, prune)"
         )),
     }
 }
@@ -957,6 +1004,8 @@ pub(crate) fn handle_automation(orch: &BotOrchestrator, args: &[String]) -> Resu
                     "--for",
                     "--item",
                     "--worktree",
+                    "--chat-target",
+                    "--results-to",
                 ],
             )?;
             let bot = flag_value(rest, "--bot").unwrap_or_else(|| "secretary".to_string());
@@ -997,6 +1046,8 @@ pub(crate) fn handle_automation(orch: &BotOrchestrator, args: &[String]) -> Resu
                     for_dur: flag_value(rest, "--for"),
                     item_id,
                     worktree_id: flag_value(rest, "--worktree"),
+                    chat_target: flag_value(rest, "--chat-target"),
+                    results_to: flag_value(rest, "--results-to"),
                 })
                 .map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
@@ -1103,19 +1154,31 @@ pub(crate) fn handle_automation(orch: &BotOrchestrator, args: &[String]) -> Resu
             Ok(())
         }
         "trigger-options" => {
-            validate_flags(rest, &["--json"], &[])?;
-            let opts = orch.automation_trigger_options();
+            validate_flags(rest, &["--json"], &["--bot"])?;
+            let bot = flag_value(rest, "--bot");
+            let report = orch
+                .automation_trigger_options_for_bot(bot.as_deref())
+                .map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({ "trigger_options": opts })).unwrap()
-                );
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
             } else {
-                for o in opts {
+                println!("Available ({}):", report.available.len());
+                for o in report.available {
                     println!(
-                        "{}.{} owner={} — {}",
+                        "  {}.{} owner={} — {}",
                         o.source, o.event, o.supports_owner_events, o.description
                     );
+                }
+                if !report.unavailable.is_empty() {
+                    println!("Unavailable ({}):", report.unavailable.len());
+                    for o in report.unavailable {
+                        println!(
+                            "  {}.{} [{}]",
+                            o.source,
+                            o.event,
+                            o.reason.as_deref().unwrap_or("unavailable")
+                        );
+                    }
                 }
             }
             Ok(())

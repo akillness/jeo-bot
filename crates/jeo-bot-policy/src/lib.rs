@@ -31,6 +31,7 @@ pub mod slack_cards;
 pub mod task_fsm;
 pub mod vault_crypto;
 pub mod verify;
+pub mod wave5b;
 pub mod webhook_ledger_fsm;
 pub mod webhooks;
 pub mod worktree;
@@ -85,6 +86,7 @@ pub use slack_cards::*;
 pub use task_fsm::*;
 pub use vault_crypto::*;
 pub use verify::*;
+pub use wave5b::*;
 pub use webhook_ledger_fsm::{
     can_grant_start, can_transition as can_transition_webhook_call, check_webhook_transition,
     is_epoch_fresh, is_terminal_webhook_call_state, is_webhook_body_allowed,

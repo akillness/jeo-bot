@@ -68,7 +68,7 @@ pub const BUNDLED_STANDALONE_SKILLS: [BundledStandaloneSkill; 5] = [
 
 /// Standalone operational skills auto-bound when a connector is enabled (Req A).
 /// Zero Orca references; valid `jeo-bot` CLI examples only; every `SKILL.toon` <= 1536 B.
-pub const BUNDLED_CONNECTOR_SKILLS: [BundledStandaloneSkill; 7] = [
+pub const BUNDLED_CONNECTOR_SKILLS: [BundledStandaloneSkill; 9] = [
     BundledStandaloneSkill {
         name: "connector-github",
         description: "Operate standalone GitHub connector (21 events, own-event loop guard, bot-reply identity split)",
@@ -112,6 +112,20 @@ pub const BUNDLED_CONNECTOR_SKILLS: [BundledStandaloneSkill; 7] = [
         reference_cli_md: "# connector-google CLI Reference\n\n- `jeo-bot connector add --bot <slug> --kind google --workspace <account> --google-enabled [--json]`\n- `jeo-bot google draft --bot <slug> --to <addr> --subject <s> --body <b> [--requester <name>] [--non-owner] [--dry-run] [--json]`\n- `jeo-bot google event --bot <slug> --title <t> [--description <d>] [--requester <name>] [--non-owner] [--dry-run] [--json]`\n- `jeo-bot google drive-desc --bot <slug> --name <n> [--description <d>] [--requester <name>] [--non-owner] [--dry-run] [--json]`\n- `jeo-bot google trigger-check [--filter-json <json>] [--kind gmail.new_email] [--subject <s>] [--account <a>] [--labels <l>] [--minutes-until <n>] [--json]`\n",
     },
     BundledStandaloneSkill {
+        name: "connector-canva",
+        description: "Operate standalone Canva connector preset (Connect API or remote MCP via privsep)",
+        toon: "N:connector-canva\nD:Operate standalone Canva connector preset via jeo-bot connector canva and privsep with vault-only credentials.\nG:canva design connector mcp privsep\nU[2]:canva-setup,canva-designs\nR[1]:references/cli.md\n",
+        skill_md: "# connector-canva\n\nConfigure Canva via Connect API or official remote MCP (`https://mcp.canva.com/mcp`). Credentials live strictly in the encrypted vault.\n\n## Core Workflow\n- Inspect offer card: `jeo-bot connectors offer canva --json`\n- Configure via vault: `jeo-bot connector canva --key-env CANVA_API_KEY --mode mcp --json`\n",
+        reference_cli_md: "# connector-canva CLI Reference\n\n- `jeo-bot connectors offer canva [--workspace <name>] [--json]`\n- `jeo-bot connector canva --key-env <VAR> [--mode api|mcp] [--scopes <csv>] [--json]`\n",
+    },
+    BundledStandaloneSkill {
+        name: "connector-composio",
+        description: "Operate standalone Composio app broker with shared trigger routing and vault-only API key",
+        toon: "N:connector-composio\nD:Operate standalone Composio app broker via jeo-bot composio setup, connect, tools, and events.\nG:composio broker triggers webhook connector\nU[3]:composio-setup,composio-connect,composio-events\nR[1]:references/cli.md\n",
+        skill_md: "# connector-composio\n\nManage third-party app integrations through a host-only Composio API key stored in the encrypted vault.\n\n## Core Workflow\n- Setup key & shared webhook: `jeo-bot composio setup --key-env COMPOSIO_API_KEY --json`\n- Connect an app for a bot: `jeo-bot composio connect --app <slug> --bot <slug> --user-id <uid> --trigger <SLUG> --json`\n- List tools: `jeo-bot composio tools [--app <slug>] --json`\n",
+        reference_cli_md: "# connector-composio CLI Reference\n\n- `jeo-bot composio setup [--key-env <VAR>] [--json]`\n- `jeo-bot composio connect --app <slug> [--bot <slug>] [--user-id <id>] [--trigger <SLUG>] [--json]`\n- `jeo-bot composio tools [--app <slug>] [--json]`\n- `jeo-bot composio events [--hook <id>] [--trigger <SLUG>] [--user-id <id>] [--json]`\n",
+    },
+    BundledStandaloneSkill {
         name: "connector-webhook",
         description: "Operate standalone signed webhooks (6 HMAC adapters, shared rule matcher, epoch fencing)",
         toon: "N:connector-webhook\nD:Operate standalone signed webhooks via jeo-bot webhooks list, create, check, rotate, pause, resume, reveal, and calls (no secrets printed by default).\nG:webhook hmac signature matcher epoch\nU[3]:webhook-create,webhook-check,webhook-rotate\nR[1]:references/cli.md\n",
@@ -129,6 +143,8 @@ pub fn connector_skill_name(kind: &str) -> Option<&'static str> {
         "telegram" | "tg" => Some("connector-telegram"),
         "linear" => Some("connector-linear"),
         "google" | "workspace" | "google-workspace" => Some("connector-google"),
+        "canva" => Some("connector-canva"),
+        "composio" => Some("connector-composio"),
         "webhook" | "webhooks" => Some("connector-webhook"),
         _ => None,
     }

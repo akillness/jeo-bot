@@ -1277,15 +1277,28 @@ mod unix_impl {
                     .and_then(Value::as_str)
                     .unwrap_or("list")
                     .trim();
+                let req_bot = params
+                    .get("bot_slug")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 match op {
                     "list" | "status" => {
                         // M-9: Strictly filter connectors by token's space_slug (no cross-space leak,
                         // no "default" wildcard across named spaces).
-                        let space_default_bot = home
-                            .open_db()
-                            .ok()
+                        let db_opt = home.open_db().ok();
+                        let space_default_bot = db_opt
+                            .as_ref()
                             .and_then(|db| db.get_space(&token.space_slug).ok().flatten())
                             .and_then(|s| s.default_bot);
+                        let bot_grants = if let (Some(bot), Some(db)) = (req_bot, db_opt.as_ref()) {
+                            if validate_bot_slug(bot).is_err() {
+                                return (false, json!({ "error": "invalid_bot_slug" }));
+                            }
+                            Some(db.list_bot_connectors(Some(bot)).unwrap_or_default())
+                        } else {
+                            None
+                        };
                         match orch.connector_list(None, None) {
                             Ok(list) => {
                                 let safe: Vec<Value> = list
@@ -1305,7 +1318,21 @@ mod unix_impl {
                                         let in_scope = token.scope == "default"
                                             || c.kind.as_str() == token.scope
                                             || c.id == token.scope;
-                                        in_space && in_scope
+                                        let grant_ok = match bot_grants.as_ref() {
+                                            None => true,
+                                            Some(grants) => grants.iter().any(|g| {
+                                                g.enabled
+                                                    && (g.connector_id == c.id
+                                                        || g.connector_id == c.kind.as_str()
+                                                        || g.connector_id
+                                                            == format!(
+                                                                "{}:{}",
+                                                                c.kind.as_str(),
+                                                                c.workspace_id
+                                                            ))
+                                            }),
+                                        };
+                                        in_space && in_scope && grant_ok
                                     })
                                     .map(|c| {
                                         json!({
@@ -1334,6 +1361,109 @@ mod unix_impl {
                                 json!({ "error": redact_secrets(&e.to_string()).text }),
                             ),
                         }
+                    }
+                    "call"
+                    | "invoke"
+                    | "google.describe"
+                    | "canva.describe"
+                    | "composio.describe"
+                    | "google.calendar.list"
+                    | "google.gmail.search"
+                    | "google.drive.list"
+                    | "google.docs.read"
+                    | "google.sheets.read"
+                    | "canva.designs.list" => {
+                        let Some(bot_raw) = req_bot else {
+                            return (
+                                false,
+                                json!({ "error": "connector_grant_denied:missing_bot_slug" }),
+                            );
+                        };
+                        let bot_slug = bot_raw.trim().to_string();
+                        if validate_bot_slug(&bot_slug).is_err() {
+                            return (false, json!({ "error": "invalid_bot_slug" }));
+                        }
+                        let inferred = op.split('.').next().unwrap_or("");
+                        let connector_id = params
+                            .get("connector")
+                            .or_else(|| params.get("connector_id"))
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
+                                if matches!(inferred, "google" | "canva" | "composio") {
+                                    inferred.to_string()
+                                } else {
+                                    token.scope.to_ascii_lowercase()
+                                }
+                            });
+                        if connector_id.is_empty() || connector_id == "default" {
+                            return (
+                                false,
+                                json!({ "error": "connector_grant_denied:missing_connector" }),
+                            );
+                        }
+                        let db = match home.open_db() {
+                            Ok(d) => d,
+                            Err(e) => return (false, json!({ "error": e.to_string() })),
+                        };
+                        let service_prefix =
+                            connector_id.split(':').next().unwrap_or(&connector_id);
+                        let granted = db
+                            .list_bot_connectors(Some(&bot_slug))
+                            .unwrap_or_default()
+                            .into_iter()
+                            .find(|g| {
+                                g.enabled
+                                    && (g.connector_id == connector_id
+                                        || g.connector_id == service_prefix
+                                        || (matches!(
+                                            service_prefix,
+                                            "google" | "canva" | "composio"
+                                        ) && g
+                                            .connector_id
+                                            .starts_with(&format!("{service_prefix}:"))))
+                            });
+                        let Some(grant) = granted else {
+                            let _ = db.append_activity_log(&NewActivityEvent {
+                                space_slug: Some(token.space_slug.clone()),
+                                bot_slug: Some(bot_slug.clone()),
+                                actor: format!("peer:{}", token.id),
+                                category: "privsep".to_string(),
+                                action: "connector_grant_denied".to_string(),
+                                provenance_tier: "external_tool".to_string(),
+                                safety_verdict: "deny".to_string(),
+                                summary: cap_chars(
+                                    &format!("denied privsep op={op} connector={connector_id} for @{bot_slug}"),
+                                    MAX_HOST_ACTIVITY_SUMMARY_CHARS,
+                                ),
+                                receipt_hash: None,
+                            });
+                            return (
+                                false,
+                                json!({
+                                    "error": "connector_grant_denied",
+                                    "bot_slug": bot_slug,
+                                    "connector": connector_id,
+                                    "op": op,
+                                    "granted": false,
+                                    "secret_exposed": false,
+                                }),
+                            );
+                        };
+                        (
+                            true,
+                            json!({
+                                "op": op,
+                                "bot_slug": bot_slug,
+                                "connector": grant.connector_id,
+                                "acting_identity": grant.acting_identity,
+                                "scope": serde_json::from_str::<Value>(&grant.scope_json).unwrap_or_else(|_| json!({})),
+                                "host_executed": true,
+                                "granted": true,
+                                "secret_exposed": false,
+                            }),
+                        )
                     }
                     other => (
                         false,
@@ -2697,6 +2827,104 @@ mod unix_impl {
             })
             .unwrap();
             assert!(db.list_pending_peer_capture_requests().unwrap().is_empty());
+
+            shutdown.store(true, Ordering::Relaxed);
+            let _ = srv.join();
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn privsep_connector_call_enforces_bot_connector_grants() {
+            let base = PathBuf::from(format!("/tmp/jw5b-pc-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            ensure_private_dir(&base).unwrap();
+            let home_dir = base.join("home");
+            let ws = base.join("ws");
+            fs::create_dir_all(&home_dir).unwrap();
+            fs::create_dir_all(&ws).unwrap();
+            let home = BotHome::new(home_dir);
+            let orch = jeo_bot_bots::BotOrchestrator::new(home.clone());
+            orch.init().unwrap();
+            orch.create_bot(jeo_bot_bots::CreateBotParams {
+                name: "Alpha".into(),
+                slug: Some("alpha".into()),
+                description: None,
+                access_mode: jeo_bot_types::AccessMode::Readonly,
+                workspace: ws,
+                model: None,
+                provider: Some("mock".into()),
+                agent: None,
+                role: None,
+                orca_account: None,
+                managed_account: None,
+                coding_workspace: None,
+                thinking: None,
+                template_id: None,
+                soul: None,
+                tools_allow: None,
+                skills_allow: None,
+                skills_dirs: None,
+                allow_mcp_in_readonly: false,
+            })
+            .unwrap();
+
+            let sock_path = base.join("host.sock");
+            let (listener, canon_sock) = bind_host_uds_listener(&sock_path).unwrap();
+            let (conn_tok, _) =
+                issue_peer_token(&home, PeerRole::Connector, "google", "main", "pc", 3600).unwrap();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let sd_srv = Arc::clone(&shutdown);
+            let h_srv = home.clone();
+            let sock_srv = canon_sock.clone();
+            let srv = thread::spawn(move || {
+                let _ = serve_host_uds_with_listener(h_srv, listener, sock_srv, true, sd_srv);
+            });
+
+            // Without grant -> fails closed with connector_grant_denied + activity_log
+            let denied = uds_rpc_call(
+                &canon_sock,
+                &conn_tok,
+                "privsep.connector_call",
+                json!({ "bot_slug": "alpha", "op": "google.calendar.list", "connector": "google" }),
+            )
+            .unwrap();
+            assert_eq!(denied["ok"], false, "{denied}");
+            assert_eq!(denied["result"]["error"], "connector_grant_denied");
+            let logs = home
+                .open_db()
+                .unwrap()
+                .list_activity_log(None, None, None, 20)
+                .unwrap();
+            assert!(
+                logs.iter().any(|l| l.action == "connector_grant_denied"),
+                "expected connector_grant_denied activity log"
+            );
+
+            // Grant -> succeeds with secret_exposed=false
+            orch.bot_connectors_grant("alpha", "google", Some(r#"{"read":true}"#), None)
+                .unwrap();
+            let allowed = uds_rpc_call(
+                &canon_sock,
+                &conn_tok,
+                "privsep.connector_call",
+                json!({ "bot_slug": "alpha", "op": "google.calendar.list", "connector": "google" }),
+            )
+            .unwrap();
+            assert_eq!(allowed["ok"], true, "{allowed}");
+            assert_eq!(allowed["result"]["granted"], true);
+            assert_eq!(allowed["result"]["secret_exposed"], false);
+
+            // Revoke -> fails closed again
+            orch.bot_connectors_revoke("alpha", "google").unwrap();
+            let denied2 = uds_rpc_call(
+                &canon_sock,
+                &conn_tok,
+                "privsep.connector_call",
+                json!({ "bot_slug": "alpha", "op": "google.calendar.list", "connector": "google" }),
+            )
+            .unwrap();
+            assert_eq!(denied2["ok"], false, "{denied2}");
+            assert_eq!(denied2["result"]["error"], "connector_grant_denied");
 
             shutdown.store(true, Ordering::Relaxed);
             let _ = srv.join();

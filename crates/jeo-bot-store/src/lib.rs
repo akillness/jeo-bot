@@ -26,6 +26,8 @@ pub use wave45::{
 };
 mod wave5a;
 pub use wave5a::SCHEMA_V10_SQL;
+mod wave5b;
+pub use wave5b::SCHEMA_V11_SQL;
 
 use chrono::Utc;
 use jeo_bot_policy::{
@@ -60,7 +62,7 @@ use thiserror::Error;
 
 pub const BOT_MEMORY_LINE_CAP: usize = 200;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 pub const CHANNEL_EVENTS_MAX_PER_CHANNEL: usize = 5000;
 pub const ROUTER_AUDIT_MAX_ROWS: usize = 2000;
 pub const MAX_SKILL_FILE_BYTES: u64 = 64 * 1024;
@@ -3210,6 +3212,19 @@ impl StateDb {
         }
         // Additive table for existing v10 DBs (Wave 5A Pass 2 M-9: persistent capture queue).
         self.conn.execute_batch(wave5a::PEER_CAPTURE_REQUESTS_SQL)?;
+        if version < 11 {
+            self.with_savepoint("sp_migrate_v11", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 11 {
+                    return Ok(());
+                }
+                conn.execute_batch(wave5b::SCHEMA_V11_SQL)?;
+                wave5b::ensure_v11_columns(conn)?;
+                conn.execute_batch("PRAGMA user_version = 11;")?;
+                Ok(())
+            })?;
+        }
+        wave5b::ensure_v11_columns(&self.conn)?;
         Ok(())
     }
 

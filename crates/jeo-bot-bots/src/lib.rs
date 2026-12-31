@@ -49,6 +49,8 @@ pub use telemetry::*;
 pub mod vault;
 pub use vault::*;
 pub mod visuals;
+pub mod wave5b;
+pub use wave5b::*;
 pub mod webhooks;
 pub use webhooks::*;
 

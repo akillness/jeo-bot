@@ -2,7 +2,7 @@
 //!
 //! When built with `--features sqlcipher` (enabling `rusqlite/bundled-sqlcipher`),
 //! supports opening/exporting/verifying AES-256 SQLCipher-encrypted `state.db`.
-//! When built with default features, plaintext `state.db` upgrades (`v5 -> v10`) remain
+//! When built with default features, plaintext `state.db` upgrades (`v5 -> v11`) remain
 //! unaffected and `db status` honestly reports `sqlcipher_compiled: false`.
 
 use crate::{BotHome, StoreError, SCHEMA_VERSION};
@@ -90,7 +90,7 @@ pub fn db_encryption_status(home: &BotHome) -> DbEncryptionStatus {
     let note = if sqlcipher_compiled() {
         "SQLCipher support compiled in (--features sqlcipher). JEO_BOT_DB_KEY encrypts state.db only; kg.db remains plaintext SQLite (kg_db_encrypted: false) — use LUKS/FileVault or encrypted backups to protect kg.db at rest.".to_string()
     } else {
-        "Built without --features sqlcipher (default plaintext WAL for v5->v10 compatibility). JEO_BOT_DB_KEY encrypts state.db only when compiled with --features sqlcipher; kg.db remains plaintext SQLite (kg_db_encrypted: false). Use `jeo-bot backup create --encrypt` or Linux LUKS via `deploy/luks-setup.sh`.".to_string()
+        "Built without --features sqlcipher (default plaintext WAL for v5->v11 compatibility). JEO_BOT_DB_KEY encrypts state.db only when compiled with --features sqlcipher; kg.db remains plaintext SQLite (kg_db_encrypted: false). Use `jeo-bot backup create --encrypt` or Linux LUKS via `deploy/luks-setup.sh`.".to_string()
     };
     DbEncryptionStatus {
         db_path: db_path.to_string_lossy().to_string(),
@@ -197,7 +197,7 @@ pub fn encrypt_database_file(
         .map_err(|e| StoreError::InvalidArg(e.to_string()))?;
     let _ = hex_encode(&[]);
     Err(StoreError::InvalidArg(
-        "SQLCipher support is not compiled into this binary (default build keeps plaintext WAL for v5->v10 compatibility). Rebuild with `cargo build --release --features sqlcipher`, use `jeo-bot backup create --encrypt --passphrase-env <VAR>`, or configure Linux LUKS via `deploy/luks-setup.sh`.".to_string(),
+        "SQLCipher support is not compiled into this binary (default build keeps plaintext WAL for v5->v11 compatibility). Rebuild with `cargo build --release --features sqlcipher`, use `jeo-bot backup create --encrypt --passphrase-env <VAR>`, or configure Linux LUKS via `deploy/luks-setup.sh`.".to_string(),
     ))
 }
 

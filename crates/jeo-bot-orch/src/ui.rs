@@ -363,6 +363,7 @@ pub fn is_ui_route(path: &str) -> bool {
         || crate::wave4_api::is_wave4_route(path)
         || crate::wave45_api::is_wave45_route(path)
         || crate::wave5a_api::is_wave5a_route(path)
+        || crate::wave5b_api::is_wave5b_route(path)
 }
 
 fn parse_bind_ip(host: &str) -> Result<IpAddr, OrchError> {
@@ -2135,6 +2136,7 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
         || crate::wave4_api::is_wave4_post_route(path)
         || crate::wave45_api::is_wave45_post_route(path)
         || crate::wave5a_api::is_wave5a_post_route(path)
+        || crate::wave5b_api::is_wave5b_post_route(path)
 }
 
 fn is_post_only_route(path: &str) -> bool {
@@ -2155,6 +2157,7 @@ fn is_post_only_route(path: &str) -> bool {
             | "/api/ui/evolve/skills/decision"
             | "/api/ui/evolve/skills/restore"
     ) || crate::wave5a_api::is_wave5a_post_only_route(path)
+        || crate::wave5b_api::is_wave5b_post_only_route(path)
 }
 
 fn is_get_only_evolve_route(path: &str) -> bool {
@@ -2597,7 +2600,9 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             );
         }
     };
-    let max_body = crate::wave5a_api::max_body_bytes_for_wave5a(path).unwrap_or(MAX_UI_BODY_BYTES);
+    let max_body = crate::wave5a_api::max_body_bytes_for_wave5a(path)
+        .or_else(|| crate::wave5b_api::max_body_bytes_for_wave5b(path))
+        .unwrap_or(MAX_UI_BODY_BYTES);
     if content_len > max_body {
         return write_ui_reject_and_drain(
             stream,
@@ -2771,6 +2776,18 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
                 write_ui_bytes(stream, status, reason, &content_type, &bytes, &hdrs)
             }
         };
+    }
+
+    if crate::wave5b_api::is_wave5b_route(path) {
+        let extra_no_store = crate::wave5b_api::is_wave5b_no_store_route(path);
+        let (status, reason, payload) =
+            crate::wave5b_api::handle_wave5b_request(home, method, path, &query_params, &body);
+        let hdrs: Vec<(&str, &str)> = if extra_no_store {
+            vec![("Cache-Control", "no-store")]
+        } else {
+            vec![]
+        };
+        return write_ui_json_scrub(stream, status, reason, &payload, &hdrs, Some(server_token));
     }
 
     // 11b. REST route dispatch

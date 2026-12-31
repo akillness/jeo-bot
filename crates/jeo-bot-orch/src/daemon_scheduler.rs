@@ -186,6 +186,8 @@ mod tests {
                 for_dur: None,
                 item_id: None,
                 worktree_id: None,
+                chat_target: None,
+                results_to: None,
             })
             .unwrap();
 

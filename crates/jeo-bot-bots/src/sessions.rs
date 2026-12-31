@@ -357,6 +357,7 @@ impl BotOrchestrator {
         let rec = ProviderSessionRecord {
             id: session_id.clone(),
             bot_slug: req.bot_slug.clone(),
+            parent_bot_slug: Some(req.bot_slug.clone()),
             provider: provider.clone(),
             model,
             account_id,
@@ -771,6 +772,10 @@ impl BotOrchestrator {
         let child = ProviderSessionRecord {
             id: child_id.clone(),
             bot_slug: parent.bot_slug.clone(),
+            parent_bot_slug: parent
+                .parent_bot_slug
+                .clone()
+                .or_else(|| Some(parent.bot_slug.clone())),
             provider: parent.provider.clone(),
             model: parent.model.clone(),
             account_id: parent.account_id.clone(),

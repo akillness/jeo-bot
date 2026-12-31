@@ -938,6 +938,14 @@ pub(crate) fn handle_wave1_v1_request(
                         .get("worktree_id")
                         .and_then(Value::as_str)
                         .map(str::to_string),
+                    chat_target: v
+                        .get("chat_target")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    results_to: v
+                        .get("results_to")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                 };
                 match orch.automation_create(&req) {
                     Ok(rule) => {

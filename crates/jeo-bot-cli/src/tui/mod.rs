@@ -1772,6 +1772,7 @@ mod tests {
         app.sessions.push(jeo_bot_types::ProviderSessionRecord {
             id: "sess_demo42".into(),
             bot_slug: "alpha".into(),
+            parent_bot_slug: Some("alpha".into()),
             provider: "codex".into(),
             model: Some("gpt-5".into()),
             account_id: None,

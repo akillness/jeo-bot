@@ -313,8 +313,10 @@ pub(crate) fn handle_connector(orch: &BotOrchestrator, args: &[String]) -> Resul
             );
             Ok(())
         }
+        "offer" => crate::wave5b::handle_connector_offer(orch, rest),
+        "canva" => crate::wave5b::handle_canva_setup(orch, rest),
         other => Err(format!(
-            "unknown connector subcommand '{other}' (expected: list, add, remove, status, test, sync-skills, drain-outbox, check-access)"
+            "unknown connector subcommand '{other}' (expected: list, add, remove, status, test, sync-skills, drain-outbox, check-access, offer, canva)"
         )),
     }
 }
@@ -1027,8 +1029,9 @@ pub(crate) fn handle_bot_memory(orch: &BotOrchestrator, args: &[String]) -> Resu
             }
             Ok(())
         }
+        "bind-file" | "stale" => crate::wave5b::handle_memory_file_hash(orch, sub, rest),
         other => Err(format!(
-            "unknown bot memory subcommand '{other}' (expected: tidy-up, history, undo, forget, journal)"
+            "unknown bot memory subcommand '{other}' (expected: tidy-up, history, undo, forget, journal, bind-file, stale)"
         )),
     }
 }
@@ -1071,6 +1074,14 @@ pub(crate) fn handle_bot_new_chat(orch: &BotOrchestrator, args: &[String]) -> Re
 }
 
 pub(crate) fn handle_bot_chats(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
+    if let Some(sub) = args.first().map(String::as_str) {
+        if matches!(
+            sub,
+            "list" | "ls" | "new-home" | "create" | "open" | "close"
+        ) {
+            return crate::wave5b::handle_bot_chats_v2(orch, sub, &args[1..]);
+        }
+    }
     validate_flags(args, &["--all", "--json"], &["--bot", "--person"])?;
     let bot = flag_value(args, "--bot");
     let person = flag_value(args, "--person");
@@ -1380,8 +1391,9 @@ pub(crate) fn handle_google(orch: &BotOrchestrator, args: &[String]) -> Result<(
             );
             Ok(())
         }
+        "status" | "setup" => crate::wave5b::handle_google_wave5b(orch, sub, rest),
         other => Err(format!(
-            "unknown google subcommand '{other}' (expected: draft, event, drive-desc, trigger-check)"
+            "unknown google subcommand '{other}' (expected: draft, event, drive-desc, trigger-check, status, setup)"
         )),
     }
 }

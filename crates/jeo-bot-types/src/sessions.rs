@@ -49,6 +49,8 @@ impl FromStr for ProviderSessionState {
 pub struct ProviderSessionRecord {
     pub id: String,
     pub bot_slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_bot_slug: Option<String>,
     pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,

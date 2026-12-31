@@ -9,6 +9,7 @@ mod wave3_api;
 mod wave45_api;
 mod wave4_api;
 mod wave5a_api;
+mod wave5b_api;
 pub mod worktree;
 
 pub use daemon_scheduler::{DaemonScheduler, DEFAULT_SCHEDULER_TICK_SECS};
@@ -22,7 +23,8 @@ pub use ui::{
     MAX_SSE_CONNS, UI_CSP_HEADER, UI_CSRF_HEADER_NAME, UI_SESSION_COOKIE_NAME,
 };
 pub use worktree::{
-    worktree_create, worktree_list, worktree_prune, worktree_remove, WorktreeCreateRequest,
+    worktree_assign_bot, worktree_create, worktree_diff, worktree_list, worktree_prune,
+    worktree_ps, worktree_remove, WorktreeCreateRequest,
 };
 
 use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator};

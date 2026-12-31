@@ -350,7 +350,7 @@ impl StateDb {
         let mut stale_ids = Vec::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT r.id, r.created_at, t.id, t.revoked, t.revoked_at, t.expires_at
+                "SELECT r.id, r.peer_id, r.created_at, t.id, t.revoked, t.revoked_at, t.expires_at
                  FROM peer_capture_requests r
                  LEFT JOIN peer_acl_tokens t ON t.id = r.peer_id
                  WHERE r.status = 'pending'",
@@ -359,21 +359,23 @@ impl StateDb {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
                     row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
                 ))
             })?;
             for r in rows {
-                let (id, created_at, tok_id, revoked, revoked_at, expires_at) = r?;
-                let token_active = tok_id.is_some()
-                    && is_peer_token_active(
-                        revoked.unwrap_or(1) != 0,
-                        revoked_at.as_deref(),
-                        expires_at.as_deref(),
-                        now,
-                    );
+                let (id, peer_id, created_at, tok_id, revoked, revoked_at, expires_at) = r?;
+                let token_active = peer_id.starts_with("host:")
+                    || (tok_id.is_some()
+                        && is_peer_token_active(
+                            revoked.unwrap_or(1) != 0,
+                            revoked_at.as_deref(),
+                            expires_at.as_deref(),
+                            now,
+                        ));
                 let fresh_24h = chrono::DateTime::parse_from_rfc3339(&created_at)
                     .is_ok_and(|dt| dt.with_timezone(&chrono::Utc) > cutoff);
                 if !token_active || !fresh_24h {
@@ -401,9 +403,9 @@ impl StateDb {
         let cutoff = now - chrono::Duration::hours(24);
         let mut stmt = self.conn.prepare(
             "SELECT r.id, r.peer_id, r.role, r.kind, r.scope, r.space_slug, r.reason, r.status, r.created_at, r.resolved_at,
-                    t.revoked, t.revoked_at, t.expires_at
+                    t.id, t.revoked, t.revoked_at, t.expires_at
              FROM peer_capture_requests r
-             JOIN peer_acl_tokens t ON t.id = r.peer_id
+             LEFT JOIN peer_acl_tokens t ON t.id = r.peer_id
              WHERE r.status = 'pending'
              ORDER BY r.created_at DESC
              LIMIT 200",
@@ -411,16 +413,23 @@ impl StateDb {
         let rows = stmt.query_map([], |row| {
             Ok((
                 row_to_peer_capture_request(row)?,
-                row.get::<_, i64>(10)? != 0,
-                row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<i64>>(11)?,
                 row.get::<_, Option<String>>(12)?,
+                row.get::<_, Option<String>>(13)?,
             ))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (rec, revoked, revoked_at, expires_at) = r?;
-            let active =
-                is_peer_token_active(revoked, revoked_at.as_deref(), expires_at.as_deref(), now);
+            let (rec, tok_id, revoked, revoked_at, expires_at) = r?;
+            let active = rec.peer_id.starts_with("host:")
+                || (tok_id.is_some()
+                    && is_peer_token_active(
+                        revoked.unwrap_or(1) != 0,
+                        revoked_at.as_deref(),
+                        expires_at.as_deref(),
+                        now,
+                    ));
             let fresh_24h = chrono::DateTime::parse_from_rfc3339(&rec.created_at)
                 .is_ok_and(|dt| dt.with_timezone(&chrono::Utc) > cutoff);
             if active && fresh_24h {
@@ -492,24 +501,32 @@ impl StateDb {
         let cutoff = now - chrono::Duration::hours(24);
         let filter_pid = peer_id.map(str::trim).filter(|s| !s.is_empty());
         let mut stmt = self.conn.prepare(
-            "SELECT r.created_at, t.revoked, t.revoked_at, t.expires_at
+            "SELECT r.peer_id, r.created_at, t.id, t.revoked, t.revoked_at, t.expires_at
              FROM peer_capture_requests r
-             JOIN peer_acl_tokens t ON t.id = r.peer_id
+             LEFT JOIN peer_acl_tokens t ON t.id = r.peer_id
              WHERE r.status = 'pending' AND (?1 IS NULL OR r.peer_id = ?1)",
         )?;
         let rows = stmt.query_map(params![filter_pid], |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)? != 0,
+                row.get::<_, String>(1)?,
                 row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         })?;
         let mut count = 0usize;
         for r in rows {
-            let (created_at, revoked, revoked_at, expires_at) = r?;
-            let active =
-                is_peer_token_active(revoked, revoked_at.as_deref(), expires_at.as_deref(), now);
+            let (peer_id, created_at, tok_id, revoked, revoked_at, expires_at) = r?;
+            let active = peer_id.starts_with("host:")
+                || (tok_id.is_some()
+                    && is_peer_token_active(
+                        revoked.unwrap_or(1) != 0,
+                        revoked_at.as_deref(),
+                        expires_at.as_deref(),
+                        now,
+                    ));
             let fresh_24h = chrono::DateTime::parse_from_rfc3339(&created_at)
                 .is_ok_and(|dt| dt.with_timezone(&chrono::Utc) > cutoff);
             if active && fresh_24h {
@@ -959,7 +976,7 @@ mod tests {
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver1, SCHEMA_VERSION);
-        assert_eq!(ver1, 10);
+        assert!(ver1 >= 10);
         let kept: i64 = db1
             .conn
             .query_row(
@@ -982,7 +999,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver2, 10);
+        assert_eq!(ver2, SCHEMA_VERSION);
         let kept2: i64 = db2
             .conn
             .query_row(
@@ -1015,7 +1032,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v9_ver, 10);
+        assert_eq!(v9_ver, SCHEMA_VERSION);
         // Verify new tables exist and work
         let tok = PeerTokenRecord {
             id: "tok1".into(),

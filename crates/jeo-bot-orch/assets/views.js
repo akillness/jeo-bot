@@ -41,6 +41,7 @@ function localizeSecurityControl(c) {
     "policy + sqlite": t("secLayerPolicySqlite"),
     "vault.enc 0600": t("secLayerVaultFile"),
     "sqlite v10 + activity-head.json": t("secLayerSqliteHead"),
+    "sqlite v11 + activity-head.json": t("secLayerSqliteHead"),
     "process env": t("secLayerProcessEnv"),
     "policy + proxy": t("secLayerPolicyProxy"),
     "system prompt": t("secLayerSystemPrompt"),

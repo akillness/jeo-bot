@@ -96,6 +96,8 @@ pub(crate) fn handle_host(home: &BotHome, args: &[String]) -> Result<(), String>
             println!("  acl issue [--role <readonly|worker|connector>] [--scope <s>] [--space <sp>] [--ttl-secs <n>] [--json]");
             println!("  acl revoke --id <peer_id> [--json]");
             println!("  capture-resolve <id> [--dismiss] [--json]");
+            println!("  delegate --to-bot <slug> --title <...> [--description <...>] [--milestone <id>] [--worktree <sel>] [--dry-run] [--json]");
+            println!("  topology [--uds <path>] [--json]");
             Ok(())
         }
         "serve" => {
@@ -315,8 +317,10 @@ pub(crate) fn handle_host(home: &BotHome, args: &[String]) -> Result<(), String>
             }
             Ok(())
         }
+        "delegate" => crate::wave5b::handle_host_delegate(home, rest),
+        "topology" => crate::wave5b::handle_host_topology(home, rest),
         other => Err(format!(
-            "unknown host subcommand '{other}' (expected: serve, status, acl, capture-resolve)"
+            "unknown host subcommand '{other}' (expected: serve, status, acl, capture-resolve, delegate, topology)"
         )),
     }
 }

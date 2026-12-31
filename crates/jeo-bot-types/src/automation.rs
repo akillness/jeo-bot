@@ -105,6 +105,14 @@ pub struct EventTriggerSpec {
     pub allow_owner: bool,
 }
 
+fn default_chat_target() -> String {
+    "home_chat".to_string()
+}
+
+fn default_results_to() -> String {
+    "chat".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutomationRule {
     pub id: String,
@@ -129,6 +137,10 @@ pub struct AutomationRule {
     pub item_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_id: Option<String>,
+    #[serde(default = "default_chat_target")]
+    pub chat_target: String,
+    #[serde(default = "default_results_to")]
+    pub results_to: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_at: Option<String>,
     pub run_count: u64,

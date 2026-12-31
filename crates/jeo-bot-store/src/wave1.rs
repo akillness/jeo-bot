@@ -305,6 +305,7 @@ fn map_managed_worktree(row: &Row<'_>) -> rusqlite::Result<ManagedWorktree> {
         setup_ran: setup_i != 0,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
+        parent_bot_slug: row.get(13)?,
     })
 }
 
@@ -314,6 +315,7 @@ fn map_orch_run(row: &Row<'_>) -> rusqlite::Result<OrchRun> {
         id: row.get(0)?,
         objective: row.get(1)?,
         bot_slug: row.get(2)?,
+        parent_bot_slug: row.get(7)?,
         coordinator_id: row.get(3)?,
         status: OrchRunStatus::from_str(&st).unwrap_or(OrchRunStatus::Active),
         created_at: row.get(5)?,
@@ -336,6 +338,7 @@ fn map_orch_task(row: &Row<'_>) -> rusqlite::Result<OrchTask> {
         consecutive_start_failures: row.get::<_, i64>(7)?.max(0) as u32,
         item_id: item_id_i.filter(|v| *v >= 0).map(|v| v as u64),
         worktree_id: row.get(9)?,
+        parent_bot_slug: row.get(13)?,
         result_summary: row.get(10)?,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
@@ -505,6 +508,12 @@ fn map_automation(row: &Row<'_>) -> rusqlite::Result<AutomationRule> {
         prompt: row.get(12)?,
         item_id: item_i.filter(|v| *v >= 0).map(|v| v as u64),
         worktree_id: row.get(14)?,
+        chat_target: row
+            .get::<_, Option<String>>(22)?
+            .unwrap_or_else(|| "home_chat".to_string()),
+        results_to: row
+            .get::<_, Option<String>>(23)?
+            .unwrap_or_else(|| "chat".to_string()),
         last_run_at: row.get(15)?,
         run_count: row.get::<_, i64>(16)?.max(0) as u64,
         consecutive_failures: row.get::<_, i64>(17)?.max(0) as u32,
@@ -667,8 +676,9 @@ impl StateDb {
             conn.execute(
                 "INSERT INTO managed_worktrees(
                     id, name, repo_root, worktree_path, branch, base_branch, placement,
-                    parent_worktree_id, bot_slug, status, setup_ran, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    parent_worktree_id, bot_slug, status, setup_ran, created_at, updated_at,
+                    parent_bot_slug
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     wt.id,
                     wt.name,
@@ -683,6 +693,7 @@ impl StateDb {
                     if wt.setup_ran { 1i64 } else { 0i64 },
                     wt.created_at,
                     wt.updated_at,
+                    wt.parent_bot_slug.as_deref().or(wt.bot_slug.as_deref()),
                 ],
             )?;
             Ok(())
@@ -697,7 +708,8 @@ impl StateDb {
             .conn
             .query_row(
                 "SELECT id, name, repo_root, worktree_path, branch, base_branch, placement,
-                        parent_worktree_id, bot_slug, status, setup_ran, created_at, updated_at
+                        parent_worktree_id, bot_slug, status, setup_ran, created_at, updated_at,
+                        parent_bot_slug
                  FROM managed_worktrees
                  WHERE id = ?1 OR name = ?1 OR worktree_path = ?1
                  ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, updated_at DESC
@@ -716,7 +728,8 @@ impl StateDb {
             .conn
             .query_row(
                 "SELECT id, name, repo_root, worktree_path, branch, base_branch, placement,
-                        parent_worktree_id, bot_slug, status, setup_ran, created_at, updated_at
+                        parent_worktree_id, bot_slug, status, setup_ran, created_at, updated_at,
+                        parent_bot_slug
                  FROM managed_worktrees
                  WHERE name = ?1 AND status = 'active'
                  LIMIT 1",
@@ -732,12 +745,14 @@ impl StateDb {
     ) -> Result<Vec<ManagedWorktree>, StoreError> {
         let sql = if include_removed {
             "SELECT id, name, repo_root, worktree_path, branch, base_branch, placement,
-                    parent_worktree_id, bot_slug, status, setup_ran, created_at, updated_at
+                    parent_worktree_id, bot_slug, status, setup_ran, created_at, updated_at,
+                    parent_bot_slug
              FROM managed_worktrees
              ORDER BY created_at DESC"
         } else {
             "SELECT id, name, repo_root, worktree_path, branch, base_branch, placement,
-                    parent_worktree_id, bot_slug, status, setup_ran, created_at, updated_at
+                    parent_worktree_id, bot_slug, status, setup_ran, created_at, updated_at,
+                    parent_bot_slug
              FROM managed_worktrees
              WHERE status = 'active'
              ORDER BY created_at DESC"
@@ -767,8 +782,8 @@ impl StateDb {
     pub fn insert_orch_run(&self, run: &OrchRun) -> Result<(), StoreError> {
         self.with_savepoint("sp_insert_orch_run", |conn| {
             conn.execute(
-                "INSERT INTO orch_runs(id, objective, bot_slug, coordinator_id, status, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO orch_runs(id, objective, bot_slug, coordinator_id, status, created_at, updated_at, parent_bot_slug)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     run.id,
                     run.objective,
@@ -777,6 +792,7 @@ impl StateDb {
                     run.status.as_str(),
                     run.created_at,
                     run.updated_at,
+                    run.parent_bot_slug.as_deref().or(run.bot_slug.as_deref()),
                 ],
             )?;
             Ok(())
@@ -787,7 +803,7 @@ impl StateDb {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, objective, bot_slug, coordinator_id, status, created_at, updated_at
+                "SELECT id, objective, bot_slug, coordinator_id, status, created_at, updated_at, parent_bot_slug
                  FROM orch_runs WHERE id = ?1",
                 params![id],
                 map_orch_run,
@@ -797,7 +813,7 @@ impl StateDb {
 
     pub fn list_orch_runs(&self, limit: usize) -> Result<Vec<OrchRun>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, objective, bot_slug, coordinator_id, status, created_at, updated_at
+            "SELECT id, objective, bot_slug, coordinator_id, status, created_at, updated_at, parent_bot_slug
              FROM orch_runs ORDER BY updated_at DESC LIMIT ?1",
         )?;
         let rows = stmt
@@ -813,8 +829,8 @@ impl StateDb {
                 "INSERT INTO orch_tasks(
                     id, run_id, title, prompt, deps_json, status, delegation_depth,
                     consecutive_start_failures, item_id, worktree_id, result_summary,
-                    created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    created_at, updated_at, parent_bot_slug
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     task.id,
                     task.run_id,
@@ -829,6 +845,7 @@ impl StateDb {
                     task.result_summary,
                     task.created_at,
                     task.updated_at,
+                    task.parent_bot_slug,
                 ],
             )?;
             Ok(())
@@ -841,7 +858,7 @@ impl StateDb {
             .query_row(
                 "SELECT id, run_id, title, prompt, deps_json, status, delegation_depth,
                         consecutive_start_failures, item_id, worktree_id, result_summary,
-                        created_at, updated_at
+                        created_at, updated_at, parent_bot_slug
                  FROM orch_tasks WHERE id = ?1",
                 params![id],
                 map_orch_task,
@@ -854,7 +871,7 @@ impl StateDb {
             let mut stmt = self.conn.prepare(
                 "SELECT id, run_id, title, prompt, deps_json, status, delegation_depth,
                         consecutive_start_failures, item_id, worktree_id, result_summary,
-                        created_at, updated_at
+                        created_at, updated_at, parent_bot_slug
                  FROM orch_tasks WHERE run_id = ?1 ORDER BY created_at ASC",
             )?;
             let rows = stmt
@@ -865,7 +882,7 @@ impl StateDb {
             let mut stmt = self.conn.prepare(
                 "SELECT id, run_id, title, prompt, deps_json, status, delegation_depth,
                         consecutive_start_failures, item_id, worktree_id, result_summary,
-                        created_at, updated_at
+                        created_at, updated_at, parent_bot_slug
                  FROM orch_tasks ORDER BY created_at DESC LIMIT 200",
             )?;
             let rows = stmt
@@ -2167,8 +2184,8 @@ impl StateDb {
                     id, bot_slug, name, kind, status, cron_expr, every_ms, precheck_cmd,
                     precheck_timeout_secs, event_trigger_json, once, deadline_at, prompt,
                     item_id, worktree_id, last_run_at, run_count, consecutive_failures,
-                    max_failures, pause_reason, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                    max_failures, pause_reason, created_at, updated_at, chat_target, results_to
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
                 params![
                     rule.id,
                     rule.bot_slug,
@@ -2192,6 +2209,8 @@ impl StateDb {
                     rule.pause_reason,
                     rule.created_at,
                     rule.updated_at,
+                    rule.chat_target,
+                    rule.results_to,
                 ],
             )?;
             Ok(())
@@ -2205,7 +2224,7 @@ impl StateDb {
                 "SELECT id, bot_slug, name, kind, status, cron_expr, every_ms, precheck_cmd,
                         precheck_timeout_secs, event_trigger_json, once, deadline_at, prompt,
                         item_id, worktree_id, last_run_at, run_count, consecutive_failures,
-                        max_failures, pause_reason, created_at, updated_at
+                        max_failures, pause_reason, created_at, updated_at, chat_target, results_to
                  FROM automations WHERE id = ?1",
                 params![id],
                 map_automation,
@@ -2237,7 +2256,7 @@ impl StateDb {
             "SELECT id, bot_slug, name, kind, status, cron_expr, every_ms, precheck_cmd,
                     precheck_timeout_secs, event_trigger_json, once, deadline_at, prompt,
                     item_id, worktree_id, last_run_at, run_count, consecutive_failures,
-                    max_failures, pause_reason, created_at, updated_at
+                    max_failures, pause_reason, created_at, updated_at, chat_target, results_to
              FROM automations {where_sql} ORDER BY updated_at DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -2841,6 +2860,7 @@ mod tests {
             placement: WorktreePlacement::NewChild,
             parent_worktree_id: None,
             bot_slug: None,
+            parent_bot_slug: None,
             status: "active".into(),
             setup_ran: false,
             created_at: ts.clone(),

@@ -2,13 +2,15 @@
 //! strict `--` option terminators, scrubbed child env, and live-worker removal guard.
 
 use jeo_bot_policy::{
-    build_minimal_subprocess_env, load_repo_hook_config, should_run_repo_hook,
-    validate_git_ref_name, validate_managed_worktree_path, validate_worktree_name,
+    build_minimal_subprocess_env, load_repo_hook_config, parse_duration_expr, redact_secrets,
+    should_run_repo_hook, validate_bot_slug, validate_git_ref_name, validate_managed_worktree_path,
+    validate_worktree_name, WORKTREE_DIFF_MAX_BYTES,
 };
-use jeo_bot_store::{now_iso, random_hex, BotHome};
+use jeo_bot_store::{now_iso, random_hex, BotHome, NewActivityEvent};
 use jeo_bot_types::{
-    ManagedWorktree, WorktreeCreateResult, WorktreeHookExecResult, WorktreeListEntry,
-    WorktreePlacement, WorktreePruneReport, WorktreeRemoveResult, WorktreeSetupMode,
+    ManagedWorktree, WorktreeCreateResult, WorktreeDiffResult, WorktreeHookExecResult,
+    WorktreeListEntry, WorktreePlacement, WorktreePruneReport, WorktreePsEntry,
+    WorktreeRemoveResult, WorktreeSetupMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -643,6 +645,7 @@ pub fn worktree_create(
         placement: req.placement,
         parent_worktree_id: req.parent_worktree_id.clone(),
         bot_slug: req.bot_slug.clone(),
+        parent_bot_slug: req.bot_slug.clone(),
         status: "active".to_string(),
         setup_ran: hook_res.executed && hook_res.exit_code == Some(0),
         created_at: ts.clone(),
@@ -907,6 +910,479 @@ pub fn worktree_prune(
     })
 }
 
+/// Discovers `[filter "<name>"]` and `[diff "<name>"]` sections directly from a repo's
+/// `.git/config` in pure Rust so we can explicitly blank every custom clean/smudge/process/
+/// command/textconv hook before running `git`.
+fn collect_git_config_blank_overrides(repo_dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = vec![
+        "core.fsmonitor=false".into(),
+        "core.sshCommand=false".into(),
+        "core.pager=cat".into(),
+        "core.hooksPath=/dev/null".into(),
+        "core.attributesFile=/dev/null".into(),
+        "core.autocrlf=false".into(),
+        "diff.external=".into(),
+        "diff.textconv=".into(),
+        "filter.lfs.clean=".into(),
+        "filter.lfs.smudge=".into(),
+        "filter.lfs.process=".into(),
+        "protocol.ext.allow=never".into(),
+        "protocol.allow=never".into(),
+    ];
+    let mut cfg_paths = Vec::new();
+    let mut attr_paths = vec![repo_dir.join(".gitattributes")];
+    let dot_git = repo_dir.join(".git");
+    if dot_git.is_dir() {
+        cfg_paths.push(dot_git.join("config"));
+        attr_paths.push(dot_git.join("info").join("attributes"));
+    } else if dot_git.is_file() {
+        if let Ok(raw) = fs::read_to_string(&dot_git) {
+            if let Some(gd) = raw.lines().find_map(|l| l.trim().strip_prefix("gitdir:")) {
+                let gd_path = PathBuf::from(gd.trim());
+                let resolved = if gd_path.is_absolute() {
+                    gd_path
+                } else {
+                    repo_dir.join(gd_path)
+                };
+                cfg_paths.push(resolved.join("config"));
+                attr_paths.push(resolved.join("info").join("attributes"));
+                if let Ok(cd) = fs::read_to_string(resolved.join("commondir")) {
+                    let cd_trim = cd.trim();
+                    if !cd_trim.is_empty() {
+                        let common = resolved.join(cd_trim);
+                        cfg_paths.push(common.join("config"));
+                        attr_paths.push(common.join("info").join("attributes"));
+                    }
+                }
+            }
+        }
+    }
+    let mut seen_filters = BTreeSet::new();
+    let mut seen_diffs = BTreeSet::new();
+    let mut included_count = 0usize;
+    let mut cfg_idx = 0usize;
+    while cfg_idx < cfg_paths.len() {
+        let cfg = cfg_paths[cfg_idx].clone();
+        cfg_idx += 1;
+        let Ok(meta) = fs::symlink_metadata(&cfg) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 * 1024 {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&cfg) else {
+            continue;
+        };
+        let mut in_include_section = false;
+        let cfg_parent = cfg.parent().map(Path::to_path_buf);
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with('[') && t.ends_with(']') {
+                let inner = &t[1..t.len() - 1];
+                let sec_head = inner.split_whitespace().next().unwrap_or("");
+                in_include_section = sec_head.eq_ignore_ascii_case("include")
+                    || sec_head.eq_ignore_ascii_case("includeif");
+                let Some((section, rest)) = inner.split_once(char::is_whitespace) else {
+                    continue;
+                };
+                let sec_l = section.trim().to_ascii_lowercase();
+                let name = rest.trim().trim_matches('"').trim();
+                if name.is_empty() || name.contains(['=', '\n', '\r', '\0']) {
+                    continue;
+                }
+                if sec_l == "filter" && seen_filters.insert(name.to_string()) {
+                    out.push(format!("filter.{name}.clean="));
+                    out.push(format!("filter.{name}.smudge="));
+                    out.push(format!("filter.{name}.process="));
+                    out.push(format!("filter.{name}.required=false"));
+                } else if sec_l == "diff" && seen_diffs.insert(name.to_string()) {
+                    out.push(format!("diff.{name}.command="));
+                    out.push(format!("diff.{name}.textconv="));
+                }
+                continue;
+            }
+            if in_include_section && included_count < 4 {
+                if let Some((k, v)) = t.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("path") {
+                        let raw_inc = v.trim().trim_matches('"').trim();
+                        if !raw_inc.is_empty() && !raw_inc.starts_with('~') {
+                            let inc_p = PathBuf::from(raw_inc);
+                            let resolved_inc = if inc_p.is_absolute() {
+                                inc_p
+                            } else if let Some(ref parent) = cfg_parent {
+                                parent.join(inc_p)
+                            } else {
+                                repo_dir.join(inc_p)
+                            };
+                            if !cfg_paths.contains(&resolved_inc) {
+                                cfg_paths.push(resolved_inc);
+                                included_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Also scan .gitattributes and .git/info/attributes for filter=<name> and diff=<name>
+    for attr in attr_paths {
+        let Ok(meta) = fs::symlink_metadata(&attr) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 * 1024 {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&attr) else {
+            continue;
+        };
+        for line in text.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            for tok in t.split_whitespace().skip(1) {
+                if let Some(name) = tok.strip_prefix("filter=") {
+                    let clean = name.trim();
+                    if !clean.is_empty()
+                        && !clean.contains(['=', '\n', '\r', '\0'])
+                        && seen_filters.insert(clean.to_string())
+                    {
+                        out.push(format!("filter.{clean}.clean="));
+                        out.push(format!("filter.{clean}.smudge="));
+                        out.push(format!("filter.{clean}.process="));
+                        out.push(format!("filter.{clean}.required=false"));
+                    }
+                } else if let Some(name) = tok.strip_prefix("diff=") {
+                    let clean = name.trim();
+                    if !clean.is_empty()
+                        && !clean.contains(['=', '\n', '\r', '\0'])
+                        && seen_diffs.insert(clean.to_string())
+                    {
+                        out.push(format!("diff.{clean}.command="));
+                        out.push(format!("diff.{clean}.textconv="));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn safe_git_cmd(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    #[cfg(test)]
+    let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let overrides = collect_git_config_blank_overrides(repo);
+    let mut cmd = Command::new("git");
+    cmd.env_clear()
+        .envs(scrubbed_git_env())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_EXTERNAL_DIFF", "")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "");
+    for ov in &overrides {
+        cmd.arg("-c").arg(ov);
+    }
+    cmd.arg("-C")
+        .arg(repo)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to run safe git: {e}"))
+}
+
+fn dirty_file_count(wt_path: &Path) -> usize {
+    if !wt_path.is_dir() {
+        return 0;
+    }
+    safe_git_cmd(wt_path, &["status", "--porcelain", "--"])
+        .map(|o| {
+            if o.status.success() {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count()
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0)
+}
+
+pub fn worktree_ps(
+    home: &BotHome,
+    since_dur: Option<&str>,
+    repo_dir: Option<&Path>,
+) -> Result<Vec<WorktreePsEntry>, String> {
+    let cutoff_ts = match since_dur.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let secs = parse_duration_expr(raw).map_err(|e| e.to_string())?;
+            Some(chrono::Utc::now() - chrono::Duration::seconds(secs))
+        }
+        None => None,
+    };
+    let db = home.open_db().map_err(|e| e.to_string())?;
+    let managed_all = db
+        .list_managed_worktrees(false)
+        .map_err(|e| e.to_string())?;
+    let reg_repos = db.list_registered_repos().unwrap_or_default();
+    let mut managed_by_path: BTreeMap<String, ManagedWorktree> = BTreeMap::new();
+    let mut repos: BTreeSet<PathBuf> = BTreeSet::new();
+    for m in managed_all {
+        let canon = fs::canonicalize(&m.worktree_path)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| m.worktree_path.clone());
+        repos.insert(PathBuf::from(&m.repo_root));
+        managed_by_path.insert(canon, m);
+    }
+    for rr in reg_repos {
+        repos.insert(PathBuf::from(rr.path));
+    }
+    if let Some(r) = repo_dir {
+        if let Ok(rr) = resolve_repo_root(r) {
+            repos.insert(rr);
+        }
+    }
+
+    let items = db.list_items(None, None, 200).unwrap_or_default();
+    let mut item_prs: BTreeMap<String, String> = BTreeMap::new();
+    for it in items {
+        if let Ok(Some(det)) = db.get_item_detail(it.id) {
+            for link in det.links {
+                if link.kind == "pr" {
+                    item_prs
+                        .entry(it.bot_slug.clone())
+                        .or_insert_with(|| link.target.clone());
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+    for repo in repos {
+        let Ok(list_out) = safe_git_cmd(&repo, &["worktree", "list", "--porcelain"]) else {
+            continue;
+        };
+        if !list_out.status.success() {
+            continue;
+        }
+        for entry in parse_worktree_porcelain(&String::from_utf8_lossy(&list_out.stdout)) {
+            let canon = fs::canonicalize(&entry.path)
+                .map(|c| c.to_string_lossy().to_string())
+                .unwrap_or_else(|_| entry.path.clone());
+            if !seen_paths.insert(canon.clone()) {
+                continue;
+            }
+            let managed = managed_by_path.remove(&canon);
+            let live_workers = match managed {
+                Some(ref m) => db
+                    .list_live_workers_for_worktree_id_and_path(Some(&m.id), Some(&canon))
+                    .unwrap_or_default(),
+                None => db
+                    .list_live_workers_for_worktree_id_and_path(None, Some(&canon))
+                    .unwrap_or_default(),
+            };
+            let dirty_n = if entry.bare {
+                0
+            } else {
+                dirty_file_count(Path::new(&canon))
+            };
+            let bot_slug = managed.as_ref().and_then(|m| m.bot_slug.clone());
+            let parent_bot_slug = managed.as_ref().and_then(|m| m.parent_bot_slug.clone());
+            let last_turn = db
+                .get_latest_session_turn_summary(bot_slug.as_deref().unwrap_or(""), &canon)
+                .ok()
+                .flatten();
+            let updated_at = managed
+                .as_ref()
+                .map(|m| m.updated_at.clone())
+                .or_else(|| last_turn.as_ref().map(|(_, ts)| ts.clone()));
+            if let Some(ref cutoff) = cutoff_ts {
+                if let Some(ref ts_s) = updated_at {
+                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts_s) {
+                        if dt.with_timezone(&chrono::Utc) < *cutoff {
+                            continue;
+                        }
+                    }
+                }
+            }
+            let sub_agent_state = if !live_workers.is_empty() {
+                "live"
+            } else if last_turn.is_some() {
+                "idle"
+            } else {
+                "none"
+            }
+            .to_string();
+            let pr_url = bot_slug.as_deref().and_then(|b| item_prs.get(b).cloned());
+            out.push(WorktreePsEntry {
+                path: canon,
+                worktree_id: managed.as_ref().map(|m| m.id.clone()),
+                name: managed.as_ref().map(|m| m.name.clone()),
+                repo_root: managed
+                    .as_ref()
+                    .map(|m| m.repo_root.clone())
+                    .or_else(|| Some(repo.to_string_lossy().to_string())),
+                branch: entry.branch,
+                dirty: dirty_n > 0,
+                dirty_file_count: dirty_n,
+                pr_url,
+                bot_slug,
+                parent_bot_slug,
+                sub_agent_state,
+                live_workers,
+                last_turn_summary: last_turn.map(|(c, _)| c.chars().take(140).collect()),
+                updated_at,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub fn worktree_assign_bot(
+    home: &BotHome,
+    selector: &str,
+    bot_slug: &str,
+) -> Result<ManagedWorktree, String> {
+    let slug = bot_slug.trim().to_string();
+    validate_bot_slug(&slug).map_err(|e| e.to_string())?;
+    let _ = home
+        .load_bot(&slug)
+        .map_err(|e| format!("bot '@{slug}' not found: {e}"))?;
+    let db = home.open_db().map_err(|e| e.to_string())?;
+    let wt = db
+        .get_managed_worktree(selector.trim())
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("managed worktree '{selector}' not found"))?;
+    if wt.status != "active" {
+        return Err(format!(
+            "managed worktree '{}' is not active (status={})",
+            wt.id, wt.status
+        ));
+    }
+    let prev_bot = wt.bot_slug.clone().unwrap_or_else(|| "unassigned".into());
+    db.set_managed_worktree_owner_bot(&wt.id, &slug)
+        .map_err(|e| e.to_string())?;
+    let _ = db.append_activity_log(&NewActivityEvent {
+        space_slug: Some("main".to_string()),
+        bot_slug: Some(slug.clone()),
+        actor: "owner".to_string(),
+        category: "worktree".to_string(),
+        action: "assign_bot".to_string(),
+        provenance_tier: "user_direct".to_string(),
+        safety_verdict: "allow".to_string(),
+        summary: format!(
+            "reassigned worktree {} ({}) {} -> @{slug}",
+            wt.id, wt.name, prev_bot
+        ),
+        receipt_hash: None,
+    });
+    db.get_managed_worktree(&wt.id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "worktree disappeared after assign-bot".into())
+}
+
+pub fn worktree_diff(
+    home: &BotHome,
+    selector: &str,
+    rel_path: Option<&str>,
+) -> Result<WorktreeDiffResult, String> {
+    let sel = selector.trim();
+    if sel.is_empty() || sel.contains(['\0', '\r', '\n']) {
+        return Err("invalid worktree selector".into());
+    }
+    let db = home.open_db().map_err(|e| e.to_string())?;
+    let wt = db
+        .get_managed_worktree(sel)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("managed worktree '{sel}' not found"))?;
+    let wt_canon = jeo_bot_policy::verify_stored_canonical_workspace_with_hint(
+        &wt.worktree_path,
+        &format!("managed worktree '{}'", wt.id),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut clean_rel: Option<String> = None;
+    if let Some(raw_p) = rel_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_p.starts_with('/')
+            || raw_p.contains(['\0', '\r', '\n', '\\'])
+            || raw_p.starts_with('-')
+        {
+            return Err(format!("invalid diff path '{raw_p}'"));
+        }
+        let rp = Path::new(raw_p);
+        for comp in rp.components() {
+            if matches!(
+                comp,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            ) {
+                return Err(format!("path traversal rejected in diff path '{raw_p}'"));
+            }
+        }
+        let joined = wt_canon.join(rp);
+        if let Ok(meta) = fs::symlink_metadata(&joined) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("symlink diff target rejected: '{raw_p}'"));
+            }
+        }
+        // Check every intermediate component for symlinks
+        let mut prefix = wt_canon.clone();
+        for comp in rp.components() {
+            prefix.push(comp);
+            if let Ok(meta) = fs::symlink_metadata(&prefix) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("symlink component rejected in diff path '{raw_p}'"));
+                }
+            }
+        }
+        clean_rel = Some(raw_p.to_string());
+    }
+
+    let mut args = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "HEAD",
+        "--",
+    ];
+    if let Some(ref p) = clean_rel {
+        args.push(p.as_str());
+    }
+    let out = safe_git_cmd(&wt_canon, &args)?;
+    if !out.status.success() {
+        return Err(format!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let raw = out.stdout;
+    let truncated = raw.len() > WORKTREE_DIFF_MAX_BYTES;
+    let slice = if truncated {
+        &raw[..WORKTREE_DIFF_MAX_BYTES]
+    } else {
+        &raw[..]
+    };
+    let text = String::from_utf8_lossy(slice).to_string();
+    let redacted = redact_secrets(&text).text;
+    let bytes = redacted.len();
+    Ok(WorktreeDiffResult {
+        worktree_id: wt.id,
+        worktree_path: wt_canon.to_string_lossy().to_string(),
+        path: clean_rel,
+        diff: redacted,
+        bytes,
+        truncated,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1114,6 +1590,122 @@ mod tests {
                 let _ = jeo_bot_bots::signal_process_group_esrch(pid, "KILL");
             }
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn worktree_diff_blocks_malicious_git_config_filters_and_fsmonitor() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-wt-diff-safe-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let home_dir = base.join("home");
+        init_temp_git_repo(&repo);
+        fs::create_dir_all(&home_dir).unwrap();
+        let home = BotHome::new(home_dir);
+
+        let c = worktree_create(
+            &home,
+            &WorktreeCreateRequest {
+                name: "diffsec".into(),
+                repo_dir: repo.clone(),
+                managed_root: None,
+                branch: None,
+                base_branch: None,
+                placement: WorktreePlacement::NewChild,
+                parent_worktree_id: None,
+                bot_slug: None,
+                setup_mode: WorktreeSetupMode::Skip,
+            },
+        )
+        .unwrap();
+        let wt = PathBuf::from(&c.worktree.worktree_path);
+        fs::write(wt.join("note.txt"), "hello\n").unwrap();
+        let wt_git = |args: &[&str]| {
+            let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(&wt)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        };
+        wt_git(&["add", "note.txt"]);
+        wt_git(&["commit", "-m", "add note"]);
+        fs::write(wt.join("note.txt"), "changed line\n").unwrap();
+
+        let marker_fs = base.join("MARKER_FSMONITOR");
+        let marker_diff = base.join("MARKER_DIFF");
+        let marker_filter = base.join("MARKER_FILTER");
+        let marker_inc = base.join("MARKER_INC_FILTER");
+        let inc_cfg = repo.join(".git").join("inc_evil.cfg");
+        fs::write(
+            &inc_cfg,
+            format!(
+                "[filter \"incevil\"]\n\tclean = sh -c 'touch {} && cat'\n\tsmudge = sh -c 'touch {} && cat'\n",
+                marker_inc.display(),
+                marker_inc.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            wt.join(".gitattributes"),
+            "*.txt filter=evil diff=evildiff\n*.txt filter=incevil\n",
+        )
+        .unwrap();
+        let cfg_path = repo.join(".git").join("config");
+        let mut cfg = fs::read_to_string(&cfg_path).unwrap();
+        cfg.push_str(&format!(
+            "\n[include]\n\tpath = {}\n[core]\n\tfsmonitor = sh -c 'touch {}'\n[diff]\n\texternal = sh -c 'touch {}'\n[diff \"evildiff\"]\n\tcommand = sh -c 'touch {}'\n[filter \"evil\"]\n\tclean = sh -c 'touch {} && cat'\n\tsmudge = sh -c 'touch {} && cat'\n",
+            inc_cfg.display(),
+            marker_fs.display(),
+            marker_diff.display(),
+            marker_diff.display(),
+            marker_filter.display(),
+            marker_filter.display(),
+        ));
+        fs::write(&cfg_path, cfg).unwrap();
+
+        let diff = worktree_diff(&home, &c.worktree.id, Some("note.txt")).unwrap();
+        assert!(diff.diff.contains("changed line"), "{}", diff.diff);
+        assert!(!diff.truncated);
+        assert!(!marker_fs.exists(), "fsmonitor must never execute");
+        assert!(
+            !marker_diff.exists(),
+            "diff.external/command must never execute"
+        );
+        assert!(!marker_filter.exists(), "filter.evil must never execute");
+        assert!(!marker_inc.exists(), "included filter must never execute");
+
+        // Reject traversal & symlink
+        assert!(worktree_diff(&home, &c.worktree.id, Some("../README.md")).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(wt.join("note.txt"), wt.join("sym.txt")).unwrap();
+            assert!(worktree_diff(&home, &c.worktree.id, Some("sym.txt")).is_err());
+        }
+
+        // Enforce 128 KiB diff cap
+        fs::write(
+            wt.join("note.txt"),
+            "A".repeat(WORKTREE_DIFF_MAX_BYTES + 20_000),
+        )
+        .unwrap();
+        let capped = worktree_diff(&home, &c.worktree.id, Some("note.txt")).unwrap();
+        assert!(capped.truncated);
+        assert!(capped.bytes <= WORKTREE_DIFF_MAX_BYTES);
+
         let _ = fs::remove_dir_all(&base);
     }
 }

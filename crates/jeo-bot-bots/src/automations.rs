@@ -113,6 +113,8 @@ pub struct AutomationCreateRequest {
     pub for_dur: Option<String>,
     pub item_id: Option<u64>,
     pub worktree_id: Option<String>,
+    pub chat_target: Option<String>,
+    pub results_to: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -483,6 +485,14 @@ impl BotOrchestrator {
             None
         };
 
+        let chat_target = match req.chat_target.as_deref() {
+            Some(v) => jeo_bot_policy::validate_chat_target(v).map_err(BotsError::InvalidArg)?,
+            None => "home_chat".to_string(),
+        };
+        let results_to = match req.results_to.as_deref() {
+            Some(v) => jeo_bot_policy::validate_results_to(v).map_err(BotsError::InvalidArg)?,
+            None => "chat".to_string(),
+        };
         let ts = now_iso();
         let id = format!("auto_{}", &random_hex(6)?);
         let rule = AutomationRule {
@@ -501,6 +511,8 @@ impl BotOrchestrator {
             prompt: req.prompt.trim().to_string(),
             item_id: req.item_id,
             worktree_id: req.worktree_id.clone(),
+            chat_target,
+            results_to,
             last_run_at: None,
             run_count: 0,
             consecutive_failures: 0,
@@ -606,6 +618,8 @@ impl BotOrchestrator {
             prompt: prompt.unwrap_or(&default_prompt).to_string(),
             item_id,
             worktree_id: None,
+            chat_target: "home_chat".to_string(),
+            results_to: "chat".to_string(),
             last_run_at: None,
             run_count: 0,
             consecutive_failures: 0,
@@ -673,6 +687,8 @@ impl BotOrchestrator {
             prompt: prompt.unwrap_or(&default_prompt).to_string(),
             item_id,
             worktree_id: None,
+            chat_target: "home_chat".to_string(),
+            results_to: "chat".to_string(),
             last_run_at: None,
             run_count: 0,
             consecutive_failures: 0,
@@ -1200,6 +1216,8 @@ mod tests {
                 for_dur: None,
                 item_id: None,
                 worktree_id: None,
+                chat_target: None,
+                results_to: None,
             })
             .unwrap();
         let pass_rule = orch
@@ -1217,6 +1235,8 @@ mod tests {
                 for_dur: None,
                 item_id: None,
                 worktree_id: None,
+                chat_target: None,
+                results_to: None,
             })
             .unwrap();
         // C1 + N9: dry-run tick must NOT record runs, consume rules, or execute prechecks
@@ -1254,6 +1274,8 @@ mod tests {
                 for_dur: None,
                 item_id: None,
                 worktree_id: None,
+                chat_target: None,
+                results_to: None,
             })
             .unwrap();
         assert!(wait_rule.deadline_at.is_some());
@@ -1327,6 +1349,8 @@ mod tests {
                 for_dur: None,
                 item_id: None,
                 worktree_id: None,
+                chat_target: None,
+                results_to: None,
             })
             .unwrap();
         assert_eq!(orch.automation_tick(&dry, None).unwrap().expired, 1);
@@ -1357,6 +1381,8 @@ mod tests {
                 for_dur: None,
                 item_id: None,
                 worktree_id: None,
+                chat_target: None,
+                results_to: None,
             })
             .unwrap();
         assert_eq!(orch.automation_tick(&live, None).unwrap().failed, 1);
@@ -1381,6 +1407,8 @@ mod tests {
                 for_dur: None,
                 item_id: None,
                 worktree_id: None,
+                chat_target: None,
+                results_to: None,
             },
             AutomationCreateRequest {
                 bot_slug: "alpha".into(),
@@ -1396,6 +1424,8 @@ mod tests {
                 for_dur: None,
                 item_id: None,
                 worktree_id: None,
+                chat_target: None,
+                results_to: None,
             },
             AutomationCreateRequest {
                 bot_slug: "alpha".into(),
@@ -1411,6 +1441,8 @@ mod tests {
                 for_dur: None,
                 item_id: None,
                 worktree_id: None,
+                chat_target: None,
+                results_to: None,
             },
         ] {
             assert!(
@@ -1436,6 +1468,8 @@ mod tests {
                 for_dur: None,
                 item_id: None,
                 worktree_id: None,
+                chat_target: None,
+                results_to: None,
             })
             .unwrap();
         let ev_dedupe = orch
@@ -1453,6 +1487,8 @@ mod tests {
                 for_dur: None,
                 item_id: None,
                 worktree_id: None,
+                chat_target: None,
+                results_to: None,
             })
             .unwrap();
         let push_ev = IngestedEvent {
@@ -1575,6 +1611,8 @@ mod tests {
                 for_dur: None,
                 item_id: None,
                 worktree_id: None,
+                chat_target: None,
+                results_to: None,
             })
             .unwrap();
         let dry = AskOptions {
@@ -1601,6 +1639,8 @@ mod tests {
                 for_dur: None,
                 item_id: None,
                 worktree_id: None,
+                chat_target: None,
+                results_to: None,
             })
             .unwrap();
         let mut handles = Vec::new();
@@ -1664,6 +1704,8 @@ mod tests {
             prompt: "hi".into(),
             item_id: None,
             worktree_id: None,
+            chat_target: "home_chat".to_string(),
+            results_to: "chat".to_string(),
             last_run_at: None,
             run_count: 0,
             consecutive_failures: 0,

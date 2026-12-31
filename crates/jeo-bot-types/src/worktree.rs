@@ -99,6 +99,8 @@ pub struct ManagedWorktree {
     pub parent_worktree_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_bot_slug: Option<String>,
     pub status: String,
     pub setup_ran: bool,
     pub created_at: String,

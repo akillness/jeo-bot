@@ -9,6 +9,7 @@ mod wave3;
 mod wave4;
 mod wave45;
 mod wave5a;
+mod wave5b;
 
 use jeo_bot_bots::{
     estimate_tokens, probe_claude_cli, AddChannelParams, AddRouteParams, AskOptions,
@@ -502,9 +503,11 @@ fn run(args: &[String]) -> Result<(), String> {
                 "memory" => wave4::handle_bot_memory(&orch, sub_rest),
                 "new-chat" => wave4::handle_bot_new_chat(&orch, sub_rest),
                 "chats" => wave4::handle_bot_chats(&orch, sub_rest),
+                "connectors" => wave5b::handle_bot_connectors(&orch, sub_rest),
+                "skills" | "skill" => wave5b::handle_bot_skills(&orch, sub_rest),
                 "visual" => wave4::handle_bot_visual(&orch, sub_rest),
                 other => Err(format!(
-                    "unknown bot subcommand '{other}' (expected: create, list, show, edit, rm, tools, set-provider, reply, leave-thread, look-around, suggestions, memory, new-chat, chats, visual)"
+                    "unknown bot subcommand '{other}' (expected: create, list, show, edit, rm, tools, set-provider, reply, leave-thread, look-around, suggestions, memory, new-chat, chats, connectors, skills, visual)"
                 )),
             }
         }
@@ -553,7 +556,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "room" => handle_room(&orch, rest),
         "channel" => handle_channel(&orch, rest),
         "schedule" => handle_schedule(&orch, rest),
-        "automation" => wave1::handle_automation(&orch, rest),
+        "automation" | "automations" => wave1::handle_automation(&orch, rest),
         "item" => wave1::handle_item(&orch, rest),
         "worktree" => wave1::handle_worktree(&home, rest),
         "memory" => handle_memory(&orch, rest),
@@ -566,6 +569,9 @@ fn run(args: &[String]) -> Result<(), String> {
         "slack" => wave4::handle_slack(&orch, rest),
         "linear" => wave4::handle_linear(&orch, rest),
         "google" => wave4::handle_google(&orch, rest),
+        "composio" => wave5b::handle_composio(&orch, rest),
+        "milestone" | "milestones" => wave5b::handle_milestone(&orch, rest),
+        "repo" | "repos" => wave5b::handle_repo(&orch, rest),
         "telegram" => wave4::handle_telegram(&orch, rest),
         "safety" => wave45::handle_safety(&orch, rest),
         "approvals" | "approval" => wave45::handle_approvals(&orch, rest),
@@ -816,6 +822,7 @@ fn handle_channel(orch: &BotOrchestrator, args: &[String]) -> Result<(), String>
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let rest = if args.is_empty() { args } else { &args[1..] };
     match sub {
+        "bind-file" | "stale" => wave5b::handle_memory_file_hash(orch, sub, rest),
         "add" => {
             validate_flags(
                 rest,
@@ -1307,6 +1314,7 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let rest = if args.is_empty() { args } else { &args[1..] };
     match sub {
+        "bind-file" | "stale" => wave5b::handle_memory_file_hash(orch, sub, rest),
         "add" => {
             validate_flags(
                 rest,
@@ -1456,6 +1464,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let rest = if args.is_empty() { args } else { &args[1..] };
     match sub {
+        "bind-file" | "stale" => wave5b::handle_memory_file_hash(orch, sub, rest),
         "add" => {
             validate_flags(rest, &["--force", "--json"], &["--source", "--tags"])?;
             let pos = positionals(rest);
@@ -4747,6 +4756,10 @@ COMMANDS:
   ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [--trust-proxy-loopback] [--dry-run] [--no-executor] Embedded local Web dashboard & SSE live sync
   serve [--host 127.0.0.1] [--port 7878] [--ui] [--trust-proxy-loopback] [--dry-run] [--tick-secs <n>] Local loopback HTTP/JSON-RPC daemon + signed channel ingress
   host serve|status|acl [show|issue|revoke]|capture-resolve <id> [--dismiss] Split-privilege jeo-host UDS server, PeerACL (10th Rattle FSM) & capture queue
+  host delegate|topology [--to-bot <b> --title <t>] 3-tier JeoBts host delegation & topology snapshot
+  composio status|setup|connect|tools|events Shared Composio app broker & isolated trigger routing
+  milestone list|create|show|update|link|unlink|close Cross-entity milestones with weighted progress rollup
+  repo list|add|rm [--path <p>]              Multi-repo registry for workspace takeover
   cell run --uds <path> --role <r> -- <cmd>  Launch sandboxed zero-secret cell process (or `cell rpc`)
   db status|encrypt|verify [--passphrase-env <VAR>] Database status, optional SQLCipher encrypt & integrity verify
   backup create|verify|restore [--encrypt]   Atomic SQLite backup archive (plain or AEAD encrypted)
@@ -6377,9 +6390,9 @@ exit 0"#,
                         assert!(tokens.len() >= 3, "short example in {}: {cmd}", sk.name);
                         match (tokens[1], tokens[2]) {
                             (
-                                "connector",
+                                "connector" | "connectors",
                                 "add" | "list" | "test" | "remove" | "status" | "sync-skills"
-                                | "drain-outbox" | "check-access",
+                                | "drain-outbox" | "check-access" | "offer" | "canva",
                             )
                             | ("bot", "reply" | "leave-thread")
                             | ("slack", "post")
@@ -6389,7 +6402,12 @@ exit 0"#,
                                 "issue" | "search" | "list-issues" | "comment" | "status"
                                 | "create",
                             )
-                            | ("google", "draft" | "event" | "drive-desc" | "trigger-check")
+                            | (
+                                "google",
+                                "draft" | "event" | "drive-desc" | "trigger-check" | "status"
+                                | "setup",
+                            )
+                            | ("composio", "status" | "setup" | "connect" | "tools" | "events")
                             | (
                                 "webhooks",
                                 "list" | "create" | "update" | "rotate" | "reveal" | "drain"

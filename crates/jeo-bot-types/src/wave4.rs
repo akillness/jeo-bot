@@ -16,17 +16,21 @@ pub enum ConnectorKind {
     Telegram,
     Linear,
     Google,
+    Canva,
+    Composio,
     Webhook,
 }
 
 impl ConnectorKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Github,
         Self::Slack,
         Self::Discord,
         Self::Telegram,
         Self::Linear,
         Self::Google,
+        Self::Canva,
+        Self::Composio,
         Self::Webhook,
     ];
 
@@ -38,6 +42,8 @@ impl ConnectorKind {
             Self::Telegram => "telegram",
             Self::Linear => "linear",
             Self::Google => "google",
+            Self::Canva => "canva",
+            Self::Composio => "composio",
             Self::Webhook => "webhook",
         }
     }
@@ -50,6 +56,8 @@ impl ConnectorKind {
             Self::Telegram => "connector-telegram",
             Self::Linear => "connector-linear",
             Self::Google => "connector-google",
+            Self::Canva => "connector-canva",
+            Self::Composio => "connector-composio",
             Self::Webhook => "connector-webhook",
         }
     }
@@ -72,9 +80,11 @@ impl FromStr for ConnectorKind {
             "telegram" | "tg" => Ok(Self::Telegram),
             "linear" => Ok(Self::Linear),
             "google" | "workspace" | "google-workspace" => Ok(Self::Google),
+            "canva" => Ok(Self::Canva),
+            "composio" => Ok(Self::Composio),
             "webhook" | "webhooks" => Ok(Self::Webhook),
             other => Err(format!(
-                "invalid connector kind '{other}' (expected: github, slack, discord, telegram, linear, google, webhook)"
+                "invalid connector kind '{other}' (expected: github, slack, discord, telegram, linear, google, canva, composio, webhook)"
             )),
         }
     }

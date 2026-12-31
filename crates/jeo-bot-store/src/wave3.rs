@@ -109,6 +109,7 @@ fn map_provider_session(row: &Row<'_>) -> rusqlite::Result<ProviderSessionRecord
     Ok(ProviderSessionRecord {
         id: row.get(0)?,
         bot_slug: row.get(1)?,
+        parent_bot_slug: row.get(16)?,
         provider: row.get(2)?,
         model: row.get(3)?,
         account_id: row.get(4)?,
@@ -220,8 +221,8 @@ impl StateDb {
                 "INSERT INTO provider_sessions(
                     id, bot_slug, provider, model, account_id, worktree_path, native_session_id,
                     state, turn_count, parent_session_id, compacted_summary, capabilities_json,
-                    created_at, updated_at, stopped_at, live_preamble_delivered
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    created_at, updated_at, stopped_at, live_preamble_delivered, parent_bot_slug
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     rec.id,
                     rec.bot_slug,
@@ -239,6 +240,7 @@ impl StateDb {
                     rec.updated_at,
                     rec.stopped_at,
                     i64::from(rec.live_preamble_delivered),
+                    rec.parent_bot_slug.as_deref().or(Some(rec.bot_slug.as_str())),
                 ],
             )?;
             Ok(())
@@ -254,7 +256,7 @@ impl StateDb {
             .query_row(
                 "SELECT id, bot_slug, provider, model, account_id, worktree_path, native_session_id,
                         state, turn_count, parent_session_id, compacted_summary, capabilities_json,
-                        created_at, updated_at, stopped_at, live_preamble_delivered
+                        created_at, updated_at, stopped_at, live_preamble_delivered, parent_bot_slug
                  FROM provider_sessions WHERE id = ?1",
                 params![session_id],
                 map_provider_session,
@@ -273,7 +275,7 @@ impl StateDb {
         let mut stmt = self.conn.prepare(
             "SELECT id, bot_slug, provider, model, account_id, worktree_path, native_session_id,
                     state, turn_count, parent_session_id, compacted_summary, capabilities_json,
-                    created_at, updated_at, stopped_at, live_preamble_delivered
+                    created_at, updated_at, stopped_at, live_preamble_delivered, parent_bot_slug
              FROM provider_sessions
              WHERE (?1 IS NULL OR bot_slug = ?1)
                AND (?2 IS NULL OR state = ?2)
@@ -1021,6 +1023,7 @@ mod tests {
         db.insert_provider_session(&ProviderSessionRecord {
             id: "sess_1".into(),
             bot_slug: "alpha".into(),
+            parent_bot_slug: Some("alpha".into()),
             provider: "claude".into(),
             model: Some("claude-sonnet-4-6".into()),
             account_id: None,
