@@ -331,6 +331,14 @@
     return (first[0] + (words.length >= 2 ? Array.from(words[1])[0] : (first[1] || ""))).toUpperCase();
   }
 
+  /* Something is on its way. */
+  function makeWaitLine(text) {
+    const line = el("div", "wait-line");
+    line.appendChild(el("span", "spinner"));
+    if (text) line.appendChild(el("span", "", text));
+    return line;
+  }
+
   function kindLabel(kind) {
     if (kind === "discord") return t("kindDiscord");
     if (kind === "slack") return t("kindSlack");

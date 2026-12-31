@@ -701,18 +701,10 @@
     return tf("phone_" + view + "_title", vars);
   }
 
-  /* A sentence, with an "i" at its end when there is more to say. The "i" keeps the last words with it: alone
-     on a line it would belong to nothing. */
+  /* A sentence, with an "i" at its end when there is more to say. */
   function phoneLine(key, vars, tip) {
-    const line = el("div", "phone-text");
     const text = tf(key, vars || {});
-    if (!tip) { line.textContent = text; return line; }
-    const words = text.split(" ");
-    const end = el("span", "phone-text-end", words.splice(-3).join(" "));
-    end.appendChild(infoDot(t("navPhone"), tip));
-    line.appendChild(el("span", "", words.join(" ") + " "));
-    line.appendChild(end);
-    return line;
+    return tip ? textWithDot("phone-text", text, t("navPhone"), tip) : el("p", "phone-text", text);
   }
 
   function phoneButton(action, className, key, run) {
@@ -878,12 +870,7 @@
       return;
     }
     add("art", "", function () { return makeArt("phone", 360, 203); });
-    add("text", "loading", function () {
-      const line = el("div", "phone-working");
-      line.appendChild(el("span", "spinner"));
-      line.appendChild(el("span", "", t("hostLoading")));
-      return line;
-    });
+    add("text", "loading", function () { return makeWaitLine(t("hostLoading")); });
   }
 
   /* "29 Jan", and for today only the time when `clock` is asked for. */
@@ -1094,12 +1081,7 @@
     else if (view === "elsewhere") add("text", view, function () { return el("p", "phone-text", t("phoneElsewhere")); });
     else if (view === "loading") { if (!phoneUi.failed) loadingBlocks(add); }
     else if (view === "stopping" || view === "working") {
-      add("text", view, function () {
-        const line = el("div", "phone-working");
-        line.appendChild(el("span", "spinner"));
-        if (view === "working") line.appendChild(el("span", "", t("phone_working_text")));
-        return line;
-      });
+      add("text", view, function () { return makeWaitLine(view === "working" ? t("phone_working_text") : ""); });
     } else if (view === "connected") connectedBlocks(data, add);
     else if (view === "phone_missing") phoneMissingBlocks(data, vars, add);
     else if (view === "on") phoneCodeBlocks(data, vars, add);

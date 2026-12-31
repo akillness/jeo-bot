@@ -290,6 +290,19 @@
   min-width: 0;
 }
 
+/* The "i" of a sentence stays on the line of its last words. */
+.text-end {
+  white-space: nowrap;
+}
+
+.text-end .info {
+  vertical-align: middle;
+}
+
+.text-end .tip {
+  white-space: normal;
+}
+
 /* The name of a field or a switch, and its "i" beside it. */
 .field-name {
   position: relative;

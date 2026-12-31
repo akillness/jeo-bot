@@ -522,6 +522,18 @@ test("every explanation has a text in both languages", () => {
   for (const [tag] of html.matchAll(/<span[^>]* data-tip="[^>]*>/g)) assert.ok(html.includes(` id="${tag.match(/data-for="([^"]+)"/)?.[1]}"`), tag);
 });
 
+test("the i at the end of a sentence keeps the last words with it", () => {
+  const { page } = pageParts([...BASICS, "textWithDot"], { infoDot: () => Object.assign(new FakeNode("button"), { text: "(i)" }) });
+  for (const [text, end] of [["Nobody can open JeoBts with it.", "JeoBts with it."], ["Two words", "Two words"]]) {
+    const line = page.textWithDot("phone-text", text, "Phone", "aTip");
+    assert.equal(line.textContent, `${text}(i)`);
+    assert.equal(line.lastChild.textContent, `${end}(i)`);
+    assert.equal(line.lastChild.className, "text-end");
+  }
+  assert.match(cssRule(".text-end"), /white-space: nowrap/);
+  assert.match(cssRule(".text-end .tip"), /white-space: normal/, "the bubble stands in it");
+});
+
 test("Escape closes only the bubble, then only the page", () => {
   let bubble = true;
   let closed = 0;

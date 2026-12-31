@@ -62,6 +62,18 @@
     return both;
   }
 
+  /* A sentence with an "i" at its end. The last words and the "i" stay on one line: alone it would belong to
+     nothing. */
+  function textWithDot(className, text, nameText, key, vars) {
+    const line = el("div", className);
+    const words = text.split(" ");
+    const end = el("span", "text-end", words.splice(-3).join(" "));
+    end.appendChild(infoDot(nameText, key, vars));
+    line.appendChild(el("span", "", words.length > 0 ? words.join(" ") + " " : ""));
+    line.appendChild(end);
+    return line;
+  }
+
   function staysVisible(key) {
     return STAYS.has(key) || STAYS_LIKE.test(key);
   }

@@ -641,24 +641,43 @@
     dom.ccName.disabled = false;
     dom.channelCreateForm.reset();
     if (editingName && isPage("newchannel")) backPopup();
-    showToast(t(editingName ? "channelToastUpdated" : "channelToastSaved") + label, "success");
-    warnAboutChannel(label, res.data && res.data.problems);
     await loadOrch({ force: true });
+    const saved = findChannel(label);
+    const works = !saved || isChannelConnected(saved);
+    if (works) showToast(t("channelToastSaved") + label, "success");
     // Like a new bot and a new group, a new channel opens.
     if (!editingName) openChat(chatKey("channel", label));
+    // What is still missing stands on its page, with the way out. That is the only message then.
+    if (!works && !isPage("about")) openPopup("about", editingName ? chatKey("channel", label) : undefined);
   }
 
-  /* The bot itself has to be changed. Otherwise an AI has to be connected first. */
+  /* The bot itself has to be changed. Otherwise an AI has to be connected first. For a bot that is set to
+     one AI the server does not say what else is connected. */
   function isFixedInBot(problem) {
-    return problem.ready.length > 0 || ["no_provider", "routes_not_allowed"].indexOf(problem.code) < 0;
+    if (problem.ready.length > 0) return true;
+    if (problem.code === "agent_not_allowed") return !state.agents || hasChannelAi();
+    return ["no_provider", "routes_not_allowed"].indexOf(problem.code) < 0;
   }
 
-  /* Why bots of a channel cannot answer strangers, and what to do. The first one is explained. */
+  /* Is an AI connected that may answer other people? */
+  function hasChannelAi() {
+    return state.apiProviders.some(apiWorks) || agentList().some(function (ag) { return ag.logged_in && ["claude", "pi", "jeo"].indexOf(ag.agent) >= 0; });
+  }
+
+  /* The names of these AIs, as page "ai" has them. */
+  function aiNames(ids) {
+    return ids.map(function (id) {
+      const agent = agentList().find(function (ag) { return ag.agent === id; });
+      return agent ? aiName(agent) : apiName(id);
+    }).join(", ");
+  }
+
+  /* Why bots of a channel cannot answer other people, and what they need for it. The first one is explained. */
   function channelProblemText(problems) {
     const first = problems[0];
-    const out = [tf("channelProblem_" + first.code, { bot: botName(first.bot), agents: first.agents.join(", ") })];
-    if (isFixedInBot(first)) out.push(tf("channelChoose", { ais: first.ready.join(", ") || t("channelAllowedAis") }));
-    else out.push(t("channelConnect"));
+    const out = [tf("channelProblem_" + first.code, {
+      bot: botName(first.bot), agents: aiNames(first.agents), ais: aiNames(first.ready) || t("channelAllowedAis")
+    })];
     if (problems.length > 1) out.push(tf("channelProblemAlso", { bots: problems.slice(1).map(function (p) { return botName(p.bot); }).join(", ") }));
     return out.join(" ");
   }
@@ -690,7 +709,6 @@
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
     const dry = suffix === "/test" && Boolean(res.data && res.data.result && res.data.result.dry_run);
     if (dry || okMsg) showToast(dry ? t("channelToastDry") : okMsg, dry ? "warn" : "success");
-    if (suffix === "/listen/start") warnAboutChannel(name, res.data && res.data.problems);
     await loadOrch({ force: true });
     return true;
   }
@@ -727,6 +745,16 @@
   /* --- Pages with a form --- */
   let threadChannel = "";
 
+  /* The starter bots stand above the form for an own bot. It waits for them, or it would jump down. */
+  function renderNewBot() {
+    renderStarterBots();
+    const waits = !teamUi.page && !teamUi.loadError;
+    dom.botCreateForm.hidden = waits;
+    if (!waits) return;
+    renderedSigs.delete(dom.starterBots);
+    dom.starterBots.appendChild(makeWaitLine(t("teamLoading")));
+  }
+
   PAGES.newbot = {
     size: "page", node: "pg-newbot", owner: true, marks: ["team"],
     title: function () { return t("pageNewBot"); },
@@ -735,7 +763,7 @@
       syncFormOptions();
       loadTeam();
     },
-    draw: function () { renderStarterBots(); }
+    draw: renderNewBot
   };
 
   PAGES.newgroup = {

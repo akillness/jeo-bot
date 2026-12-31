@@ -191,7 +191,7 @@
       here();
     } else {
       const ch = chat.channel;
-      if (ch) parts.push(["channel", [ch, confirm, getRoomById(ch.room_id)], function () { return aboutSection(t("aboutChannel"), [buildChannelCard(ch)]); }]);
+      if (ch) parts.push(["channel", [ch, confirm, getRoomById(ch.room_id), ch.problems.length > 0 && channelProblemText(ch.problems)], function () { return aboutSection(t("aboutChannel"), [buildChannelCard(ch)]); }]);
       here();
     }
     // A group or a channel has one conversation. There are more when it was archived, or for single threads.

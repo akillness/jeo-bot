@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { BASICS, FakeNode, HANGUL, asset, cssRule, pageConst, pageParts } from "./page-parts.mjs";
 
+/* How the page calls an AI that the server names by its id. */
+const AI_NAMES = ["aiNames", "aiName", "apiName", "agentList", "hasChannelAi", "apiWorks", "isFixedInBot"];
 /* What draws the soft lists of page "about". */
 const CARDS = [...BASICS, "makeActRow", "makeLossRow", "makeLinkRow", "makeLinkList", "aboutSection"];
 /* What draws page "earlier" in place. */
@@ -92,8 +94,8 @@ test("conversations keep their cards and their places while one of them is used"
 
 test("a channel that will not answer says why and leads to the setting", () => {
   const opened = [];
-  const state = { channelPollDrafts: {}, executor: {}, lang: "en", isOwner: true };
-  const { page, texts } = pageParts([...CARDS, "buildChannelCard", "buildChannelProblem", "buildChannelTimes", "buildChannelMore", "channelWord", "isChannelConnected", "channelProblemText", "isFixedInBot"], {
+  const state = { channelPollDrafts: {}, executor: {}, lang: "en", isOwner: true, agents: null, apiProviders: [] };
+  const { page, texts } = pageParts([...CARDS, "buildChannelCard", "buildChannelProblem", "buildChannelTimes", "buildChannelMore", "channelWord", "isChannelConnected", "channelProblemText", "textWithDot", ...AI_NAMES], {
     state, botName: (slug) => slug, formatTimestamp: (at) => at,
     openBotEditor: (...args) => opened.push(args), openAiSetup: () => opened.push(["ai"])
   });
@@ -104,15 +106,24 @@ test("a channel that will not answer says why and leads to the setting", () => {
     return opened.splice(0)[0];
   };
   const pinned = card(problem("agent_not_allowed", ["codex"]));
-  assert.match(pinned.textContent, /codex/);
+  assert.match(pinned.textContent, /set to codex/);
   assert.deepEqual(fix(pinned), ["jeo", "mode"]);
+  // When it is known that nothing else is connected, the bot has nothing to be set to.
+  state.agents = { agents: [{ agent: "codex", display_name: "Codex CLI", logged_in: true }, { agent: "claude", display_name: "Claude", logged_in: false }] };
+  const only = card(problem("agent_not_allowed", ["codex"]));
+  assert.match(only.textContent, /set to Codex\./);
+  assert.deepEqual(fix(only), ["ai"]);
+  state.agents.agents[1].logged_in = true;
+  assert.deepEqual(fix(card(problem("agent_not_allowed", ["codex"]))), ["jeo", "mode"]);
   const none = card(problem("no_provider"));
   assert.equal(none.action("channel-fix:news").textContent, texts.channelFixAi);
   assert.deepEqual(fix(none), ["ai"]);
   // With an AI that may answer already connected, connecting one is a dead end.
-  assert.deepEqual(fix(card(problem("routes_not_allowed", ["codex"]))), ["ai"]);
+  const refused = card(problem("routes_not_allowed", ["codex"]));
+  assert.ok(refused.textContent.startsWith(`To answer here, jeo needs another AI than Codex: ${texts.channelAllowedAis}.`), "one sentence, and the button");
+  assert.deepEqual(fix(refused), ["ai"]);
   const chosen = card(problem("routes_not_allowed", ["codex"], ["claude"]));
-  assert.match(chosen.textContent, /Choose claude for this bot/);
+  assert.match(chosen.textContent, /than Codex: Claude\./);
   assert.deepEqual(fix(chosen), ["jeo", "mode"]);
   for (const code of ["webhook_needs_ai", "no_routes"]) {
     const text = card(problem(code, [], ["claude"])).textContent;
@@ -190,20 +201,32 @@ test("changing a bot warns about the channels it answers in, also through a room
       { name: "other", bot_slug: "tok", problems: [problem("tok")] }
     ]
   };
-  const { page } = pageParts([...BASICS, "checkChannelsOf", "getRoomById", "warnAboutChannel", "channelProblemText", "isFixedInBot"], {
-    state, botName: (slug) => slug, loadOrch: async () => {}, showToast: (text) => toasts.push(text)
+  const { page } = pageParts([...BASICS, "checkChannelsOf", "getRoomById", "warnAboutChannel", "channelProblemText", ...AI_NAMES], {
+    state: Object.assign(state, { agents: null, apiProviders: [] }), botName: (slug) => slug, loadOrch: async () => {}, showToast: (text) => toasts.push(text)
   });
   await page.checkChannelsOf("helper");
   assert.equal(toasts.length, 1);
-  assert.match(toasts[0], /^news: helper cannot.*Also not ready here: ops/);
+  assert.match(toasts[0], /^news: helper is set to codex\..*Also not ready here: ops/);
   // Now ops is repaired, but helper still cannot answer.
   toasts.length = 0;
   state.channels[0].problems.shift();
   await page.checkChannelsOf("ops");
-  assert.match(toasts[0], /^news: helper cannot/);
+  assert.match(toasts[0], /^news: helper is set to codex/);
   toasts.length = 0;
   await page.checkChannelsOf("nubi");
   assert.deepEqual(toasts, []);
+});
+
+test("the form for an own bot waits for the starter bots above it", () => {
+  const dom = { starterBots: new FakeNode("div"), botCreateForm: new FakeNode("form") };
+  const teamUi = { page: null, loadError: "" };
+  const { page, texts } = pageParts([...BASICS, "renderNewBot", "makeWaitLine"], { dom, teamUi, renderedSigs: new Map(), renderStarterBots: () => page.clearNode(dom.starterBots) });
+  const draw = () => { page.renderNewBot(); return [dom.starterBots.textContent, dom.botCreateForm.hidden]; };
+  assert.deepEqual([draw(), draw()], [[texts.teamLoading, true], [texts.teamLoading, true]]);
+  teamUi.loadError = "no answer";
+  assert.deepEqual(draw(), ["", false], "without the starter bots it can be used all the same");
+  Object.assign(teamUi, { page: {}, loadError: "" });
+  assert.deepEqual(draw(), ["", false]);
 });
 
 test("a slug that cannot be used is explained at its field", async () => {
@@ -398,6 +421,33 @@ test("what the server would refuse is said at its field, and a token is not sent
   assert.equal((await says({ ccName: "news", ccChannelId: "123456789012345678" }))[0], "/api/ui/channels/news/update");
   state.editingChannelName = null;
   assert.deepEqual(await says({ ccName: "ops", ccBot: "" }), ["ccBot", texts.noBotErr]);
+});
+
+test("after a connection is saved there is one message: that it works, or what is missing", async () => {
+  const names = ["ccName", "ccBot", "ccRoom", "ccChannelId", "ccWebhookEnv", "ccTokenEnv", "ccSigningEnv", "ccPubkeyEnv", "ccAllowedChannels", "ccAllowedUsers", "ccRequireMention"];
+  const dom = Object.fromEntries(names.map((id) => [id, Object.assign(new FakeNode("input"), { id, value: "" })]));
+  Object.assign(dom, { channelCreateForm: Object.assign(new FakeNode("form"), { elements: [], reset() {} }), channelCreateSubmit: new FakeNode("button") });
+  const state = { channelCreateKind: "slack", editingChannelName: null };
+  const done = [];
+  let page_ = "newchannel";
+  let env = {};
+  const { page, texts } = pageParts([...BASICS, "saveChannel", "isChannelConnected", "chatKey"], {
+    state, dom, wrongChannelField: () => null, parseCsv: () => [], apiFetch: async () => ({ ok: true, status: 201, data: {} }), isPage: (name) => name === page_, backPopup: () => { page_ = "about"; },
+    loadOrch: async () => {}, findChannel: () => ({ name: "ops", channel_id: "C1", env_status: env, problems: [] }),
+    showToast: (text) => done.push(text), openChat: (key) => { page_ = ""; done.push(`chat ${key}`); }, openPopup: (name, arg) => done.push(`page ${name} ${arg ?? ""}`)
+  });
+  const save = async (editing, value) => {
+    Object.assign(state, { editingChannelName: editing });
+    page_ = "newchannel";
+    dom.ccName.value = "ops";
+    env = value;
+    await page.saveChannel({ preventDefault() {} });
+    return done.splice(0);
+  };
+  assert.deepEqual(await save(null, { token_env_set: true }), [`${texts.channelToastSaved}ops`, "chat channel:ops"]);
+  assert.deepEqual(await save(null, {}), ["chat channel:ops", "page about "], "its page says what is missing");
+  assert.deepEqual(await save("ops", { token_env_set: true }), [`${texts.channelToastSaved}ops`]);
+  assert.deepEqual(await save("ops", {}), [], "the page below says it already");
 });
 
 test("a bot that a channel still needs stays, and which channel it is stands there", async () => {
