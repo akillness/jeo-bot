@@ -119,7 +119,7 @@ The steps go away when all three are done, or when you press **Hide these steps*
 
 Open the chat with a bot and press the pencil at the top right. The screen is empty, and the bot no longer looks at what you said before. Nothing is stored until you send the first message. Its first line becomes the name of the conversation.
 
-To go back to an older conversation, press the name of the bot at the top. **Earlier conversations** lists the newest ones, and **Show all** the rest. There you can also rename, pause, archive or delete the open conversation.
+To go back to an older conversation, press the name of the bot at the top. **Earlier conversations** lists the newest ones, and **Show all** the rest. There you can also rename, pause, archive or delete the open conversation. A paused or archived one says so above the message field, with a button to go on.
 
 If you never press the pencil, everything goes into the **First conversation** of the bot.
 
@@ -241,7 +241,7 @@ Press **+** next to **Chats**, then **Connect Slack or Discord**. Enter a name, 
 
 If only some people may ask the bot, enter their IDs under **Who may ask**. Empty means everyone in the channel.
 
-The new channel opens afterwards. Press its name and turn on **Answer new messages**. [CHANNELS.md](./CHANNELS.md) explains where to get the token, and which AIs may answer there.
+The page of the new channel opens afterwards. Turn on **Answer new messages** there. [CHANNELS.md](./CHANNELS.md) explains where to get the token, and which AIs may answer there.
 
 ![Adding a Slack channel in Settings: name, channel ID and the name of the token variable. The channel stays "Not connected" until the variable is set](./assets/ui-channels.gif)
 
@@ -277,7 +277,7 @@ Before you press the button, the page says that the name of this computer goes i
 
 Later the same page shows **Your devices**. **Remove** asks a second time and then signs the device out at once. **Switch phone access off** closes the address for all of them.
 
-**Other ways to connect** has the rest: the address of another tunnel, a pairing code to type, how many days a device stays signed in, and what runs in the background. [HOSTING.md](./HOSTING.md) explains all of it. In the terminal, `jbs mobile` does the same as the button.
+**Other ways to connect** has the rest: the address of another tunnel, a pairing code to type, how many days a device stays signed in, and whether scheduled jobs run. [HOSTING.md](./HOSTING.md) explains all of it. In the terminal, `jbs mobile` does the same as the button.
 
 ### Settings
 
@@ -291,7 +291,7 @@ One row for each AI, the connected ones first. Press a row to open it.
 - For an AI with a key, choose where the key is: saved in JeoBts, or in an environment variable. Press **Save**. A saved key stays on this computer and is never shown again. **Test** asks the AI once.
 - An AI on this computer, such as Ollama, needs no key. Check its address and press **Save**.
 
-**Use as the default** makes an AI the first choice for all bots that are set to **Automatic**. **Use for ...** gives it to the open bot only. **Use all connected AIs** lets JeoBts choose among them.
+**Use as the default** makes an AI the first choice for all bots that are set to **Automatic**. **Use for ...** gives it to the open bot only. **Use all connected AIs** lets JeoBts choose among them. A new AI changes nothing for the others: the one that says **Default** is still asked first. **Remove** asks a second time and says who used that AI.
 
 #### Team Page
 
@@ -299,7 +299,7 @@ Here you turn the team on, choose the bot that leads it, and see its members. **
 
 #### Slack and Discord
 
-One row for each channel. A press opens [About](#about-a-bot-a-group-or-a-channel). **Addresses for webhooks** are only needed if Slack or Discord should send messages to JeoBts by themselves.
+One row for each channel. A press opens [About](#about-a-bot-a-group-or-a-channel). The switch below them lets JeoBts listen to the same channels again after a restart. **Addresses for webhooks** are only needed if Slack or Discord should send messages to JeoBts by themselves.
 
 #### Look and Language
 

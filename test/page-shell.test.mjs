@@ -564,9 +564,10 @@ test("Escape closes only the bubble, then only the page", () => {
 test("an error stays until it is closed, and the next one waits for that", () => {
   const box = new FakeNode("div");
   const timers = [];
+  let line = null;
   const { page, texts } = pageParts([...BASICS, "showToast", "drawToast", "endToast"], {
     dom: { toastContainer: box, promptInput: new FakeNode("textarea") }, state: { page: "" }, laterErrors: [], TOAST_TTL_MS: 4000,
-    keepThreadEnd: (change) => change(), window: { setTimeout: (run, ms) => timers.push(ms) }
+    keepThreadEnd: (change) => change(), window: { setTimeout: (run, ms) => timers.push(ms) }, connectionNote: () => line
   });
   Object.defineProperty(FakeNode.prototype, "isConnected", { configurable: true, get() { return box.contains(this); } });
   box.querySelector = () => box.all((n) => n.tag === "button")[0];
@@ -588,6 +589,12 @@ test("an error stays until it is closed, and the next one waits for that", () =>
   assert.deepEqual(seen(), ["alert Not saved"]);
   close();
   assert.deepEqual(seen(), [], "each error once");
+
+  line = ["lost", "JeoBts is not running."];
+  page.showToast("JeoBts is not running.", "error");
+  assert.deepEqual(seen(), [], "the line under the head says it already");
+  page.showToast("Not saved", "error");
+  assert.deepEqual(seen(), ["alert Not saved"]);
   delete FakeNode.prototype.isConnected;
 });
 

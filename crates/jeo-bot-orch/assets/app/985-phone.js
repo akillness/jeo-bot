@@ -221,7 +221,7 @@
       phone_other_address_do: "Tailscale로 바꾸기",
       phone_other_address_keep: "그대로 두고 코드 보기",
       phone_fixed_title: "시작할 때 주소가 정해졌습니다",
-      phone_fixed_text: "JeoBts가 --public-origin {other}로 시작되었습니다. 휴대폰을 여기서 연결하려면 그 옵션 없이 다시 시작하세요.",
+      phone_fixed_text: "JeoBts가 --public-origin {other} 옵션으로 시작되었습니다. 휴대폰을 여기서 연결하려면 그 옵션 없이 다시 시작하세요.",
       phone_working_title: "주소를 만드는 중…",
       phone_working_text: "몇 초 걸립니다.",
       phone_stopping_title: "끄는 중…",

@@ -423,10 +423,10 @@ The browser on the computer itself, where you signed in with the token, stays si
 
 ## Schedules and channels in the background
 
-Open **Use on your phone**, then **Other ways to connect**. The part **Background work** has two switches. Both are off at first:
+Two switches let work go on by itself. Both are off at first:
 
-- **Run scheduled jobs while JeoBts is open**: runs jobs that you added with `jbs schedule add`. JeoBts looks for due jobs about every 20 seconds. `jbs schedule list` shows the ids of your jobs, and `jbs schedule show <id>` the last answer of one. A scheduled job can never confirm anything for you. Work that needs your OK waits in **Activity**, under **Waits for you**.
-- **Listen to the same channels again after a restart**: channels that answer new messages go on by themselves. Put their variables into [`service.env`](#variables-for-the-service). More in [CHANNELS.md](./CHANNELS.md).
+- **Run scheduled jobs while JeoBts is open** stands under **Use on your phone**, then **Other ways to connect**. It runs jobs that you added with `jbs schedule add`. JeoBts looks for due jobs about every 20 seconds. `jbs schedule list` shows the ids of your jobs, and `jbs schedule show <id>` the last answer of one. A scheduled job can never confirm anything for you. Work that needs your OK waits in **Activity**, under **Waits for you**.
+- **Listen to the same channels again after a restart** stands under **Settings**, then **Slack and Discord**, as soon as you have a channel. Channels that answer new messages go on by themselves. Put their variables into [`service.env`](#variables-for-the-service). More in [CHANNELS.md](./CHANNELS.md).
 
 They work with the service and with `jbs ui`, but not with `jbs ui --dry-run`, `jbs ui --no-executor` or `jbs serve`.
 
@@ -457,7 +457,7 @@ For the phone, see [When it does not work](#when-it-does-not-work).
 | The address of your own tunnel does not open | Check that the computer is awake, that `jbs service status` says "answering", and that the tunnel runs. |
 | There is no install icon | Use the HTTPS address. Some browsers cannot install pages. Use Safari, Chrome or Edge, or stay in a normal tab. |
 | "This change needs the computer that runs JeoBts." | Make this change at `http://127.0.0.1:4789` on that computer. |
-| Channels or schedules stopped after a restart | Turn on the switches under **Background work**, and check `service.env`. |
+| Channels or schedules stopped after a restart | Turn on the [two switches](#schedules-and-channels-in-the-background), and check `service.env`. |
 
 This guide was checked with a stand-in for Tailscale. The steps for Windows and for other tunnels were not tried by hand on real devices. If something looks different on yours, please [open an issue](https://github.com/akillness/jeo-bot/issues).
 
