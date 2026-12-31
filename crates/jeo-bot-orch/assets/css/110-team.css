@@ -230,7 +230,9 @@
 .team-tone::before {
   content: "";
   flex-shrink: 0;
-  align-self: center;
+  /* In the middle of the first line. */
+  align-self: flex-start;
+  margin-top: calc(0.5lh - 3.5px);
   width: 7px;
   height: 7px;
   border-radius: 50%;
