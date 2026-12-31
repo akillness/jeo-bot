@@ -1,6 +1,7 @@
 mod confirm_card;
 pub mod render;
 pub mod state;
+mod words;
 
 pub use state::{should_use_tui, TuiAction, TuiApp};
 
@@ -325,7 +326,6 @@ mod tests {
         );
         app.memory_core_lines = 42;
         app.memory_recall_count = 7;
-        app.token_saved_pct = None;
         app.apply_event(TaskActivityEvent::Submitted(sample_task(
             1,
             "Build parser",
@@ -342,17 +342,29 @@ mod tests {
         assert!(router_screen.contains("[dry-run]"));
         assert!(router_screen.contains("router:coding"));
         assert!(router_screen.contains("think:medium"));
-        assert!(router_screen.contains("RUN:1 · CONFIRM:0 · DONE:1"));
-        assert!(router_screen.contains("mem:42L/7R · saved:—"));
+        assert!(router_screen.contains("Working 1 · Waits for you 0 · Done 1"));
+        assert!(router_screen.contains("Memory: 42 lines, 7 notes"));
 
-        app.token_saved_pct = Some(68);
         app.mode = ExecutionMode::Pinned {
             provider: "openai".to_string(),
             model: Some("gpt-4o".to_string()),
         };
         let pinned_screen = render_to_string(&app, 120, 30);
         assert!(pinned_screen.contains("pinned:openai/gpt-4o"));
-        assert!(pinned_screen.contains("mem:42L/7R · saved:68%"));
+
+        // Without room the memory goes first, then the counts are letters. Nothing in the memory
+        // has nothing to say.
+        let narrow = render_to_string(&app, 80, 24);
+        assert!(narrow.contains("R:1 C:0 D:1"), "{narrow}");
+        app.lang = state::TuiLang::Ko;
+        let korean = render_to_string(&app, 120, 30);
+        assert!(
+            korean.contains("작업 중 1 · 확인할 일 0 · 완료 1"),
+            "{korean}"
+        );
+        assert!(korean.contains("기억: 42줄, 메모 7개"), "{korean}");
+        (app.memory_core_lines, app.memory_recall_count) = (0, 0);
+        assert!(!render_to_string(&app, 120, 30).contains("기억:"));
     }
 
     #[test]
@@ -497,7 +509,7 @@ mod tests {
         assert_eq!(app.selected_task().map(|t| t.id), Some(1));
 
         let screen = render_to_string(&app, 120, 30);
-        assert!(screen.contains("Needs Confirm — Task #1"));
+        assert!(screen.contains("Waits for you — Task #1"));
         assert!(screen.contains("1. Approve once"));
         assert!(screen.contains("2. Abort"));
         assert!(screen.contains("#2"));
@@ -683,6 +695,81 @@ mod tests {
     }
 
     #[test]
+    fn the_page_activity_opens_at_the_newest_task() {
+        let mut app = chat_app(vec![sample_task(1, "Old", TaskState::Done)]);
+        app.show_sent(&sample_task(2, "New", TaskState::Done));
+        let open = |app: &TuiApp| app.selected_task().map(|t| t.id);
+        app.handle_key(key(KeyCode::F(2)));
+        assert_eq!(open(&app), Some(2));
+
+        // What the owner has chosen there stays, also when another task comes.
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(open(&app), Some(1));
+        app.apply_event(TaskActivityEvent::Submitted(sample_task(
+            3,
+            "From the web page",
+            TaskState::Running,
+        )));
+        app.handle_key(key(KeyCode::F(1)));
+        app.handle_key(key(KeyCode::F(2)));
+        assert_eq!(open(&app), Some(1));
+
+        // With the next message the newest one opens again.
+        app.show_sent(&sample_task(4, "Next", TaskState::Running));
+        app.handle_key(key(KeyCode::F(1)));
+        app.handle_key(key(KeyCode::F(2)));
+        assert_eq!(open(&app), Some(4));
+    }
+
+    #[test]
+    fn the_pages_and_the_steps_have_the_words_of_the_web_page() {
+        let mut task = sample_task(1, "Ask", TaskState::Running);
+        task.stage = "calling_provider".to_string();
+        let mut app = chat_app(vec![task.clone()]);
+        app.apply_event(TaskActivityEvent::Updated(task));
+        for width in [80, 120] {
+            app.lang = state::TuiLang::En;
+            let screen = render_to_string(&app, width, 30);
+            let names = [
+                "Chat",
+                "Activity",
+                "Skills",
+                "Memory",
+                "AI accounts",
+                "Screen",
+            ];
+            for (i, name) in names.iter().enumerate() {
+                let (wide, narrow) = (format!("[{}] {name}", i + 1), format!("[{}]{name}", i + 1));
+                assert!(
+                    screen.contains(&wide) || screen.contains(&narrow),
+                    "{screen}"
+                );
+            }
+            assert!(screen.contains("Step: asking the AI"), "{screen}");
+            assert!(screen.contains("Task #1: asking the AI"), "{screen}");
+            assert!(!screen.contains("calling_provider"), "{screen}");
+            assert!(!screen.contains("fallbacks"), "{screen}");
+
+            app.lang = state::TuiLang::Ko;
+            let screen = render_to_string(&app, width, 30);
+            let tabs = "[1] 대화   [2] 활동   [3] 스킬   [4] 기억   [5] AI 계정   [6] 화면 조작";
+            assert!(screen.contains(tabs), "{screen}");
+            assert!(screen.contains("작업 #1 · 작업 중"), "{screen}");
+            assert!(screen.contains("단계: AI 호출"), "{screen}");
+        }
+        assert_eq!(state::TuiView::Cua.title(app.lang), "화면 조작");
+        for (name, view) in [
+            ("activity", state::TuiView::Tasks),
+            ("memory", state::TuiView::Ontology),
+            ("ontology", state::TuiView::Ontology),
+            ("screen", state::TuiView::Cua),
+            ("cua", state::TuiView::Cua),
+        ] {
+            assert_eq!(name.parse(), Ok(view));
+        }
+    }
+
+    #[test]
     fn slash_confirm_wrong_id_rejects_without_emitting() {
         let mut app = TuiApp::new(
             "secretary",
@@ -795,7 +882,7 @@ mod tests {
                 .find(text)
                 .unwrap_or_else(|| panic!("{text}:\n{first}"))
         };
-        assert!(at("Response:") < at("Take the light one."));
+        assert!(at("Answer:") < at("Take the light one."));
         assert!(at("Take the light one.") < at("Prompt (JeoBts wrote it"));
 
         // No row is left out on the way down, and the last one stays on the screen.

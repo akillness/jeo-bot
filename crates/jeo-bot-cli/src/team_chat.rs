@@ -270,7 +270,7 @@ impl TuiRuns {
     /// Follow a run that has just started, and say that it has.
     pub(crate) fn add(&mut self, run: &DelegationRun, app: &mut TuiApp) {
         self.open.push(run.id.clone());
-        app.selection_moved = false;
+        app.follow_newest();
         app.notice = Some(match app.lang {
             TuiLang::Ko => format!("팀이 일을 시작했습니다: {}", run.id),
             TuiLang::En => format!("The team works on it ({})", run.id),

@@ -1,4 +1,5 @@
 use super::render::first_line;
+use super::words::{state_word, step_word};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use jeo_bot_bots::{EvolveOverview, SkillHitlAction};
 use jeo_bot_types::{
@@ -125,7 +126,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     },
     SlashCommandSpec {
         name: "/view",
-        args: "<1..6|chat|tasks|skills|ontology|agents|cua>",
+        args: "<1..6|chat|activity|skills|memory|accounts|screen>",
         summary: "Switch dashboard view (Alt+1..6 or F1..F6)",
     },
     SlashCommandSpec {
@@ -151,12 +152,12 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "/skill",
         args: "<approve|reject|restore> <name>",
-        summary: "Approve, reject, or restore a skill in Skills HITL",
+        summary: "Approve, reject, or restore a skill",
     },
     SlashCommandSpec {
         name: "/ontology",
         args: "<rollback <ver>|confirm|cancel>",
-        summary: "Two-step confirmed ontology rollback",
+        summary: "Take the memory back to a saved state, in two steps",
     },
     SlashCommandSpec {
         name: "/sync",
@@ -166,7 +167,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "/cua",
         args: "",
-        summary: "Open Browser & CUA Gate view and refresh stats",
+        summary: "Open the page Screen control",
     },
     SlashCommandSpec {
         name: "/help",
@@ -410,36 +411,30 @@ impl TuiView {
         }
     }
 
+    /// The name of the page, as on the web page.
     pub const fn title(self, lang: TuiLang) -> &'static str {
         match (self, lang) {
             (Self::Chat, TuiLang::En) => "Chat",
-            (Self::Tasks, TuiLang::En) => "Tasks",
+            (Self::Tasks, TuiLang::En) => "Activity",
             (Self::Skills, TuiLang::En) => "Skills",
-            (Self::Ontology, TuiLang::En) => "Ontology",
-            (Self::AgentsJev, TuiLang::En) => "Agents·JEV",
-            (Self::Cua, TuiLang::En) => "CUA",
+            (Self::Ontology, TuiLang::En) => "Memory",
+            (Self::AgentsJev, TuiLang::En) => "AI accounts",
+            (Self::Cua, TuiLang::En) => "Screen control",
             (Self::Chat, TuiLang::Ko) => "대화",
-            (Self::Tasks, TuiLang::Ko) => "작업·확인함",
-            (Self::Skills, TuiLang::Ko) => "스킬 승인",
-            (Self::Ontology, TuiLang::Ko) => "지식·온톨로지",
-            (Self::AgentsJev, TuiLang::Ko) => "에이전트·계정·JEV",
-            (Self::Cua, TuiLang::Ko) => "브라우저·CUA",
+            (Self::Tasks, TuiLang::Ko) => "활동",
+            (Self::Skills, TuiLang::Ko) => "스킬",
+            (Self::Ontology, TuiLang::Ko) => "기억",
+            (Self::AgentsJev, TuiLang::Ko) => "AI 계정",
+            (Self::Cua, TuiLang::Ko) => "화면 조작",
         }
     }
+
+    /// The same where the full names have no room.
     pub const fn short_title(self, lang: TuiLang) -> &'static str {
         match (self, lang) {
-            (Self::Chat, TuiLang::En) => "Chat",
-            (Self::Tasks, TuiLang::En) => "Tasks",
-            (Self::Skills, TuiLang::En) => "Skills",
-            (Self::Ontology, TuiLang::En) => "Onto",
-            (Self::AgentsJev, TuiLang::En) => "Agents",
-            (Self::Cua, TuiLang::En) => "CUA",
-            (Self::Chat, TuiLang::Ko) => "대화",
-            (Self::Tasks, TuiLang::Ko) => "작업",
-            (Self::Skills, TuiLang::Ko) => "스킬",
-            (Self::Ontology, TuiLang::Ko) => "지식",
-            (Self::AgentsJev, TuiLang::Ko) => "계정",
-            (Self::Cua, TuiLang::Ko) => "CUA",
+            (Self::Cua, TuiLang::En) => "Screen",
+            (Self::Cua, TuiLang::Ko) => "화면",
+            _ => self.title(lang),
         }
     }
 }
@@ -450,15 +445,15 @@ impl FromStr for TuiView {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "1" | "chat" | "code" | "coding" => Ok(Self::Chat),
-            "2" | "tasks" | "task" | "inbox" | "queue" => Ok(Self::Tasks),
+            "2" | "activity" | "tasks" | "task" | "inbox" | "queue" => Ok(Self::Tasks),
             "3" | "skills" | "skill" | "hitl" => Ok(Self::Skills),
-            "4" | "ontology" | "kg" | "knowledge" => Ok(Self::Ontology),
-            "5" | "agents" | "agent" | "accounts" | "account" | "jev" | "router" => {
+            "4" | "memory" | "ontology" | "kg" | "knowledge" => Ok(Self::Ontology),
+            "5" | "ai" | "agents" | "agent" | "accounts" | "account" | "jev" | "router" => {
                 Ok(Self::AgentsJev)
             }
-            "6" | "cua" | "browser" => Ok(Self::Cua),
+            "6" | "screen" | "cua" | "browser" => Ok(Self::Cua),
             _ => Err(
-                "invalid view (expected: 1..6, chat, tasks, skills, ontology, agents, cua)"
+                "invalid view (expected: 1..6, chat, activity, skills, memory, accounts, screen)"
                     .to_string(),
             ),
         }
@@ -516,25 +511,12 @@ impl TaskFilter {
     pub const fn label(self, lang: TuiLang) -> &'static str {
         match (self, lang) {
             (Self::All, TuiLang::En) => "All",
-            (Self::NeedsConfirm, TuiLang::En) => "Needs Confirm",
-            (Self::Running, TuiLang::En) => "Running",
+            (Self::NeedsConfirm, TuiLang::En) => "Waits for you",
+            (Self::Running, TuiLang::En) => "Working",
             (Self::Done, TuiLang::En) => "Done",
             (Self::All, TuiLang::Ko) => "전체",
-            (Self::NeedsConfirm, TuiLang::Ko) => "확인 필요",
-            (Self::Running, TuiLang::Ko) => "실행 중",
-            (Self::Done, TuiLang::Ko) => "완료",
-        }
-    }
-
-    pub const fn short_label(self, lang: TuiLang) -> &'static str {
-        match (self, lang) {
-            (Self::All, TuiLang::En) => "All",
-            (Self::NeedsConfirm, TuiLang::En) => "Confirm",
-            (Self::Running, TuiLang::En) => "Run",
-            (Self::Done, TuiLang::En) => "Done",
-            (Self::All, TuiLang::Ko) => "전체",
-            (Self::NeedsConfirm, TuiLang::Ko) => "확인",
-            (Self::Running, TuiLang::Ko) => "실행",
+            (Self::NeedsConfirm, TuiLang::Ko) => "확인할 일",
+            (Self::Running, TuiLang::Ko) => "작업 중",
             (Self::Done, TuiLang::Ko) => "완료",
         }
     }
@@ -811,7 +793,6 @@ pub struct TuiApp {
     pub thinking_source: String,
     pub memory_core_lines: usize,
     pub memory_recall_count: usize,
-    pub token_saved_pct: Option<u8>,
     pub tasks: Vec<TaskRecord>,
     pub task_events: BTreeMap<u64, Vec<TaskEventRecord>>,
     /// Final answers of team runs, by the task that wrote the last step. They are shown
@@ -823,6 +804,8 @@ pub struct TuiApp {
     pub selected_task_idx: usize,
     /// The owner has gone to another task than the newest one since the last message.
     pub selection_moved: bool,
+    /// The same for the list of the page Activity.
+    pub tasks_view_moved: bool,
     /// When a card came to the screen by itself, or a message was sent.
     pub card_came_at: Option<Instant>,
     pub tasks_view_idx: usize,
@@ -885,13 +868,13 @@ impl TuiApp {
             thinking_source: thinking_source.into(),
             memory_core_lines: 0,
             memory_recall_count: 0,
-            token_saved_pct: None,
             tasks: Vec::new(),
             task_events: BTreeMap::new(),
             team_answers: BTreeMap::new(),
             team_card: None,
             selected_task_idx: 0,
             selection_moved: false,
+            tasks_view_moved: false,
             card_came_at: None,
             tasks_view_idx: 0,
             counts: TaskCounts::default(),
@@ -994,11 +977,17 @@ impl TuiApp {
             FocusPane::Main
         };
         if view == TuiView::Tasks {
-            let flen = self.filtered_tasks().len();
-            self.tasks_view_idx = self.tasks_view_idx.min(flen.saturating_sub(1));
+            let last = self.filtered_tasks().len().saturating_sub(1);
+            let at = match self.tasks_view_moved {
+                true => self.tasks_view_idx.min(last),
+                false => 0,
+            };
+            if at != self.tasks_view_idx {
+                (self.tasks_view_idx, self.confirm_cursor, self.body_scroll) = (at, 0, 0);
+            }
             self.clamp_confirm_cursor();
         }
-        self.set_notice(format!("View [{}] {}", view.index(), view.title(self.lang)));
+        self.set_notice(format!("[{}] {}", view.index(), view.title(self.lang)));
         match view {
             TuiView::Skills | TuiView::Ontology | TuiView::Cua => {
                 vec![TuiAction::RefreshEvolve]
@@ -1056,7 +1045,7 @@ impl TuiApp {
             ),
         };
         self.lang.pick(
-            format!("Task #{id} needs confirmation — /confirm {id} <n> {keys}"),
+            format!("Task #{id} waits for you — /confirm {id} <n> {keys}"),
             format!("작업 #{id}에 확인이 필요합니다 — /confirm {id} <n> {kor}"),
         )
     }
@@ -1072,8 +1061,13 @@ impl TuiApp {
             self.upsert_task(task.clone());
             self.recompute_counts();
         }
-        self.selection_moved = false;
+        self.follow_newest();
         self.select(task.id);
+    }
+
+    /// The owner has sent something: what was chosen before keeps no page from showing it.
+    pub(crate) fn follow_newest(&mut self) {
+        (self.selection_moved, self.tasks_view_moved) = (false, false);
     }
 
     /// Put a task on the screen that has news for the owner, such as a card that waits. It must
@@ -1110,23 +1104,25 @@ impl TuiApp {
         }
     }
 
-    pub fn answered_notice(&self, task: &TaskRecord) -> String {
-        let word = self.lang.pick("Task", "작업");
-        format!("{word} #{} -> {}", task.id, task.state.short_pill())
+    /// How a task stands after an answer of the owner, or after a request to stop it.
+    pub fn state_notice(&self, task: &TaskRecord) -> String {
+        let (word, state) = (self.lang.pick("Task", "작업"), self.word_of(task));
+        format!("{word} #{}: {state}", task.id)
     }
 
-    pub fn cancelled_notice(&self, task: &TaskRecord) -> String {
-        let (id, pill) = (task.id, task.state.short_pill());
-        self.lang.pick(
-            format!("Cancelled #{id} ({pill})"),
-            format!("작업 #{id} 취소됨 ({pill})"),
-        )
+    fn word_of(&self, task: &TaskRecord) -> &'static str {
+        state_word(task.state, self.lang, true)
+    }
+
+    fn rollback_left(&self) -> &'static str {
+        self.lang
+            .pick("The memory stays as it is", "기억을 그대로 둡니다")
     }
 
     fn already_over(&self, task: &TaskRecord) -> String {
-        let (id, state) = (task.id, task.state);
+        let (id, state) = (task.id, self.word_of(task));
         self.lang.pick(
-            format!("Task #{id} is already {state}"),
+            format!("Task #{id} is already over ({state})"),
             format!("이미 끝난 작업입니다: #{id} ({state})"),
         )
     }
@@ -1156,12 +1152,13 @@ impl TuiApp {
                 self.upsert_task(record);
                 if fallbacks > prev_fallbacks {
                     self.set_notice(self.lang.pick(
-                        format!("Task #{id} fallback ↺{fallbacks}"),
-                        format!("작업 #{id} 폴백 ↺{fallbacks}"),
+                        format!("Task #{id}: another AI takes over (↺{fallbacks})"),
+                        format!("작업 #{id}: 다른 AI로 전환 (↺{fallbacks})"),
                     ));
                 } else if !stage.is_empty() && state == TaskState::Running {
                     let task = self.lang.pick("Task", "작업");
-                    self.set_notice(format!("{task} #{id} [{stage}]"));
+                    let step = step_word(&stage, self.lang);
+                    self.set_notice(format!("{task} #{id}: {step}"));
                 }
             }
             TaskActivityEvent::Event(event) => {
@@ -1750,7 +1747,7 @@ impl TuiApp {
         if key.code == KeyCode::Esc {
             if self.pending_rollback_version.is_some() {
                 self.pending_rollback_version = None;
-                self.set_notice("Ontology rollback cancelled");
+                self.set_notice(self.rollback_left());
                 return Vec::new();
             }
             self.focus = FocusPane::Input;
@@ -1871,14 +1868,16 @@ impl TuiApp {
         match key.code {
             KeyCode::Char('f' | 'F') => {
                 self.task_filter = self.task_filter.next();
-                self.tasks_view_idx = 0;
+                (self.tasks_view_idx, self.tasks_view_moved) = (0, false);
                 self.confirm_cursor = 0;
                 self.body_scroll = 0;
                 self.clamp_confirm_cursor();
-                self.set_notice(format!("Filter: {}", self.task_filter.label(self.lang)));
+                let word = self.lang.pick("Filter", "필터");
+                self.set_notice(format!("{word}: {}", self.task_filter.label(self.lang)));
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.tasks_view_idx = self.tasks_view_idx.saturating_sub(1);
+                self.tasks_view_moved = self.tasks_view_idx > 0;
                 self.confirm_cursor = 0;
                 self.body_scroll = 0;
                 self.clamp_confirm_cursor();
@@ -1887,6 +1886,7 @@ impl TuiApp {
                 let len = self.filtered_tasks().len();
                 if self.tasks_view_idx + 1 < len {
                     self.tasks_view_idx += 1;
+                    self.tasks_view_moved = true;
                     self.confirm_cursor = 0;
                     self.body_scroll = 0;
                     self.clamp_confirm_cursor();
@@ -2009,9 +2009,10 @@ impl TuiApp {
             KeyCode::Char('r' | 'R') => {
                 if let Some(snap) = snaps.get(self.ontology_cursor) {
                     self.pending_rollback_version = Some(snap.version);
-                    self.set_notice(format!(
-                        "Confirm rollback to v{}? Press [y] to confirm or [n]/Esc to cancel.",
-                        snap.version
+                    let v = snap.version;
+                    self.set_notice(self.lang.pick(
+                        format!("Take the memory back to v{v}? [y] yes, [n]/Esc no"),
+                        format!("기억을 v{v} 상태로 되돌릴까요? [y] 예, [n]/Esc 아니요"),
                     ));
                 } else {
                     return vec![TuiAction::RefreshEvolve];
@@ -2024,7 +2025,7 @@ impl TuiApp {
             }
             KeyCode::Char('n' | 'N') => {
                 if self.pending_rollback_version.take().is_some() {
-                    self.set_notice("Ontology rollback cancelled");
+                    self.set_notice(self.rollback_left());
                 }
             }
             _ => {}
@@ -2600,7 +2601,9 @@ impl TuiApp {
             }
             "/view" => {
                 if rest_raw.is_empty() {
-                    self.set_notice("Usage: /view <1..6|chat|tasks|skills|ontology|agents|cua>");
+                    self.set_notice(
+                        "Usage: /view <1..6|chat|activity|skills|memory|accounts|screen>",
+                    );
                     return Vec::new();
                 }
                 match TuiView::from_str(rest_raw) {
@@ -2760,11 +2763,12 @@ impl TuiApp {
                             .parse::<i64>()
                         {
                             self.pending_rollback_version = Some(ver);
-                            self.set_notice(format!(
-                                "Rollback to v{ver} armed — type /ontology confirm (or press y) to execute"
+                            self.set_notice(self.lang.pick(
+                                format!("Take the memory back to v{ver}? /ontology confirm or [y] says yes"),
+                                format!("기억을 v{ver} 상태로 되돌릴까요? /ontology confirm 또는 [y]로 확정"),
                             ));
                         } else {
-                            self.set_notice("Invalid ontology version number");
+                            self.set_notice("This is not the number of a saved state");
                         }
                         Vec::new()
                     }
@@ -2772,15 +2776,13 @@ impl TuiApp {
                         if let Some(target_version) = self.pending_rollback_version.take() {
                             vec![TuiAction::RollbackOntology { target_version }]
                         } else {
-                            self.set_notice(
-                                "No rollback armed; run /ontology rollback <ver> first",
-                            );
+                            self.set_notice("First choose a saved state: /ontology rollback <ver>");
                             Vec::new()
                         }
                     }
                     "cancel" => {
                         self.pending_rollback_version = None;
-                        self.set_notice("Ontology rollback cancelled");
+                        self.set_notice(self.rollback_left());
                         Vec::new()
                     }
                     _ => {

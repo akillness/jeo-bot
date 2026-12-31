@@ -2002,7 +2002,6 @@ fn refresh_tui_memory(orch: &BotOrchestrator, app: &mut tui::TuiApp) {
     if let Ok(stats) = orch.memory_stats(&app.active_bot) {
         app.memory_core_lines = stats.core_lines;
         app.memory_recall_count = stats.recall_entries;
-        app.token_saved_pct = None;
     }
 }
 
@@ -2182,14 +2181,14 @@ fn run_tui_session(
                 }
                 e.to_string()
             })?;
-            app.notice = Some(app.answered_notice(&updated));
+            app.notice = Some(app.state_notice(&updated));
             Ok(())
         }
         tui::TuiAction::CancelTask { task_id } => {
             let updated = exec
                 .cancel_task(task_id, Some("cancelled from TUI"))
                 .map_err(|e| e.to_string())?;
-            app.notice = Some(app.cancelled_notice(&updated));
+            app.notice = Some(app.state_notice(&updated));
             Ok(())
         }
         tui::TuiAction::Team { arg } => {
@@ -2275,7 +2274,7 @@ fn run_tui_session(
                 app.replace_tasks(list);
             }
             refresh_tui_memory(orch, app);
-            app.notice = Some("Tasks refreshed".to_string());
+            app.notice = Some(app.lang.pick("Up to date", "새로 고쳤습니다").to_string());
             Ok(())
         }
         tui::TuiAction::SyncExternal => {
@@ -2295,7 +2294,7 @@ fn run_tui_session(
             match orch.evolve_overview(Some(&app.active_bot)) {
                 Ok(ov) => {
                     app.evolve_overview = Some(ov);
-                    app.notice = Some("Overview refreshed".to_string());
+                    app.notice = Some(app.lang.pick("Up to date", "새로 고쳤습니다").to_string());
                 }
                 Err(e) => {
                     app.notice = Some(format!("Overview error: {e}"));
@@ -2408,10 +2407,16 @@ fn run_tui_session(
         tui::TuiAction::RollbackOntology { target_version } => {
             match orch.evolve_rollback_ontology(&app.active_bot, target_version) {
                 Ok(sum) => {
-                    app.notice = Some(format!("Ontology rolled back to v{}", sum.version));
+                    app.notice = Some(app.lang.pick(
+                        format!("The memory is back at v{}", sum.version),
+                        format!("기억을 되돌렸습니다: v{}", sum.version),
+                    ));
                 }
                 Err(e) => {
-                    app.notice = Some(format!("Ontology rollback failed: {e}"));
+                    app.notice = Some(app.lang.pick(
+                        format!("The memory could not go back: {e}"),
+                        format!("기억을 되돌리지 못했습니다: {e}"),
+                    ));
                 }
             }
             if let Ok(ov) = orch.evolve_overview(Some(&app.active_bot)) {
@@ -4206,7 +4211,7 @@ OPTIONS:
   -h, --help                 Show this TUI help and exit
 
 VIEWS & KEYBINDINGS:
-  Alt+1..6 / F1..F6          Switch dashboard views (Chat, Tasks, Skills, Ontology, Agents/JEV, CUA)
+  Alt+1..6 / F1..F6          Switch pages (Chat, Activity, Skills, Memory, AI accounts, Screen control)
   Ctrl+B                     Cycle through the bots that are not paused
   Ctrl+M                     Open/close Model & Profile picker
   Ctrl+T                     Open/close ThinkingLevel picker
