@@ -493,6 +493,20 @@ impl BotOrchestrator {
             Some(v) => jeo_bot_policy::validate_results_to(v).map_err(BotsError::InvalidArg)?,
             None => "chat".to_string(),
         };
+        // R2-L8: Refuse results_to='item' unless linked to an existing item.
+        if results_to == "item" {
+            let Some(item_id) = req.item_id else {
+                return Err(BotsError::InvalidArg(
+                    "results_to='item' requires --item <id>".into(),
+                ));
+            };
+            let db_check = self.home.open_db()?;
+            if db_check.get_item(item_id)?.is_none() {
+                return Err(BotsError::InvalidArg(format!(
+                    "results_to='item' references nonexistent item #{item_id}"
+                )));
+            }
+        }
         let ts = now_iso();
         let id = format!("auto_{}", &random_hex(6)?);
         let rule = AutomationRule {
@@ -803,6 +817,17 @@ impl BotOrchestrator {
                         }
                     }
                     dest @ ("chat" | "slack" | "webhook") => {
+                        let delivery_mode = if dest == "chat" {
+                            "chat"
+                        } else {
+                            "internal_bot_mail"
+                        };
+                        let external_delivered = false;
+                        let subject = if dest == "chat" {
+                            format!("[Automation -> chat] {}", rule.name)
+                        } else {
+                            format!("[Automation -> internal_bot_mail ({dest})] {}", rule.name)
+                        };
                         if let Ok(db) = self.home.open_db() {
                             let _ = db.insert_agent_mail(&jeo_bot_store::NewAgentMailInput {
                                 run_id: None,
@@ -817,13 +842,16 @@ impl BotOrchestrator {
                                 resolved_targets: vec![rule.bot_slug.clone()],
                                 kind: AgentMailKind::Status,
                                 priority: MailPriority::Normal,
-                                subject: format!("[Automation -> {dest}] {}", rule.name),
+                                subject,
                                 body: clean_snippet.clone(),
                                 payload_json: Some(
                                     serde_json::json!({
                                         "automation_id": rule.id,
                                         "chat_target": rule.chat_target,
                                         "results_to": dest,
+                                        "requested_results_to": dest,
+                                        "delivery_mode": delivery_mode,
+                                        "external_delivered": external_delivered,
                                         "target_chat_id": target_chat_id,
                                     })
                                     .to_string(),
@@ -834,6 +862,10 @@ impl BotOrchestrator {
                     _ => {}
                 }
                 if let Ok(db) = self.home.open_db() {
+                    let delivery_mode = match rule.results_to.as_str() {
+                        "slack" | "webhook" => "internal_bot_mail",
+                        other => other,
+                    };
                     let _ = db.append_activity_log(&jeo_bot_store::NewActivityEvent {
                         space_slug: Some("main".to_string()),
                         bot_slug: Some(rule.bot_slug.clone()),
@@ -843,7 +875,7 @@ impl BotOrchestrator {
                         provenance_tier: "system_internal".to_string(),
                         safety_verdict: "allow".to_string(),
                         summary: format!(
-                            "automation={} chat_target={} results_to={} chat_id={}",
+                            "automation={} chat_target={} results_to={} delivery_mode={delivery_mode} chat_id={}",
                             rule.id,
                             rule.chat_target,
                             rule.results_to,
@@ -1983,9 +2015,11 @@ mod tests {
         assert!(mail
             .iter()
             .any(|m| m.subject.contains("[Automation -> chat]") && m.chat_id.is_some()));
-        assert!(mail
-            .iter()
-            .any(|m| m.subject.contains("[Automation -> slack]") && m.chat_id.is_some()));
+        assert!(mail.iter().any(|m| {
+            m.subject
+                .contains("[Automation -> internal_bot_mail (slack)]")
+                && m.chat_id.is_some()
+        }));
         let _ = fs::remove_dir_all(&base);
     }
 }

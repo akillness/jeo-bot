@@ -133,6 +133,9 @@ pub fn issue_peer_token_for_bot(
             let bl = b.to_ascii_lowercase();
             validate_bot_slug(&bl)
                 .map_err(|e| OrchError::InvalidArg(format!("invalid peer token bot_slug: {e}")))?;
+            // R2-L5: Verify the bound bot actually exists.
+            home.load_bot(&bl)
+                .map_err(|_| OrchError::InvalidArg(format!("peer token bot '@{bl}' not found")))?;
             Some(bl)
         }
         None => None,
@@ -1307,14 +1310,29 @@ mod unix_impl {
                     .filter(|s| !s.is_empty());
                 match op {
                     "list" | "status" => {
-                        // M-9: Strictly filter connectors by token's space_slug (no cross-space leak,
-                        // no "default" wildcard across named spaces).
+                        // M-9 + R2-L5: Strictly filter connectors by token's space_slug AND bound bot_slug.
+                        if let (Some(bound), Some(rb)) = (token.bot_slug.as_deref(), req_bot) {
+                            if !rb.eq_ignore_ascii_case(bound) {
+                                return (
+                                    false,
+                                    json!({
+                                        "error": "connector_grant_denied:token_bot_mismatch",
+                                        "bot_slug": rb,
+                                        "host_executed": false,
+                                        "secret_exposed": false,
+                                    }),
+                                );
+                            }
+                        }
+                        let effective_filter_bot = token.bot_slug.as_deref().or(req_bot);
                         let db_opt = home.open_db().ok();
                         let space_default_bot = db_opt
                             .as_ref()
                             .and_then(|db| db.get_space(&token.space_slug).ok().flatten())
                             .and_then(|s| s.default_bot);
-                        let bot_grants = if let (Some(bot), Some(db)) = (req_bot, db_opt.as_ref()) {
+                        let bot_grants = if let (Some(bot), Some(db)) =
+                            (effective_filter_bot, db_opt.as_ref())
+                        {
                             if validate_bot_slug(bot).is_err() {
                                 return (false, json!({ "error": "invalid_bot_slug" }));
                             }
@@ -1341,6 +1359,10 @@ mod unix_impl {
                                         let in_scope = token.scope == "default"
                                             || c.kind.as_str() == token.scope
                                             || c.id == token.scope;
+                                        let bot_ok = match token.bot_slug.as_deref() {
+                                            None => true,
+                                            Some(bound) => c.bot_slug == bound,
+                                        };
                                         let grant_ok = match bot_grants.as_ref() {
                                             None => true,
                                             Some(grants) => grants.iter().any(|g| {
@@ -1355,7 +1377,12 @@ mod unix_impl {
                                                             ))
                                             }),
                                         };
-                                        in_space && in_scope && grant_ok
+                                        let req_ok = if req_bot.is_some() {
+                                            bot_ok && grant_ok
+                                        } else {
+                                            bot_ok
+                                        };
+                                        in_space && in_scope && req_ok
                                     })
                                     .map(|c| {
                                         json!({
@@ -1373,7 +1400,7 @@ mod unix_impl {
                                     json!({
                                         "op": op,
                                         "space_slug": token.space_slug,
-                                        "host_executed": true,
+                                        "host_executed": false,
                                         "connectors": safe,
                                         "secret_exposed": false,
                                     }),

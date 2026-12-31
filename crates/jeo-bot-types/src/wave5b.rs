@@ -383,17 +383,19 @@ impl FromStr for BotSkillSourceType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub enum BotSkillVettedStatus {
+    #[serde(rename = "no_known_pattern_found", alias = "vetted")]
     Vetted,
+    #[serde(rename = "blocked")]
     Blocked,
+    #[serde(rename = "warning")]
     Warning,
 }
 
 impl BotSkillVettedStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Vetted => "vetted",
+            Self::Vetted => "no_known_pattern_found",
             Self::Blocked => "blocked",
             Self::Warning => "warning",
         }
@@ -405,7 +407,7 @@ impl FromStr for BotSkillVettedStatus {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "vetted" => Ok(Self::Vetted),
+            "no_known_pattern_found" | "vetted" => Ok(Self::Vetted),
             "blocked" => Ok(Self::Blocked),
             "warning" => Ok(Self::Warning),
             other => Err(format!("invalid vetted status '{other}'")),

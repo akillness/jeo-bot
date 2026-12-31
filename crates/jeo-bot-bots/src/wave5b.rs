@@ -81,6 +81,8 @@ struct PreparedSkillInstall {
     mcp_specs: Vec<SkillMcpSpec>,
     required_secrets: Vec<String>,
     setup_commands: Vec<String>,
+    /// R2-M3: Pre-scrub commands kept strictly in memory to compute distinct approval digests.
+    raw_setup_commands: Vec<String>,
 }
 
 fn validate_non_symlink_regular_file_path(path: &Path, label: &str) -> Result<PathBuf, BotsError> {
@@ -171,6 +173,40 @@ fn is_forbidden_memory_bind_file(path: &Path, canon_file: &Path, home_root: &Pat
             return true;
         }
     }
+    // R2-L9: Reject hard links (`nlink > 1`) and any file sharing `(dev, ino)` with files in `$JEO_BOT_HOME`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(target_meta) = fs::symlink_metadata(canon_file) {
+            if target_meta.nlink() > 1 {
+                return true;
+            }
+            let target_id = (target_meta.dev(), target_meta.ino());
+            let mut stack = vec![home_root.to_path_buf()];
+            let mut visited = 0usize;
+            while let Some(dir) = stack.pop() {
+                if visited > 4096 {
+                    break;
+                }
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for ent in entries.flatten() {
+                    visited += 1;
+                    let p = ent.path();
+                    let Ok(m) = fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if m.is_file() && (m.dev(), m.ino()) == target_id {
+                        return true;
+                    }
+                    if m.is_dir() && !m.file_type().is_symlink() {
+                        stack.push(p);
+                    }
+                }
+            }
+        }
+    }
     false
 }
 
@@ -256,38 +292,6 @@ fn validate_pr_url(raw: &str) -> Result<String, BotsError> {
         )));
     }
     Ok(validated)
-}
-
-fn check_worker_pid_liveness(pid: Option<u32>, worktree_path: &str) -> &'static str {
-    let Some(p) = pid.filter(|&n| n > 1) else {
-        return "unverifiable";
-    };
-    #[cfg(unix)]
-    {
-        let out = Command::new("ps")
-            .env("LC_ALL", "C")
-            .args(["-p", &p.to_string(), "-o", "pid="])
-            .stdin(Stdio::null())
-            .output();
-        match out {
-            Ok(o)
-                if o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty() =>
-            {
-                if Path::new(worktree_path).is_dir() {
-                    "live"
-                } else {
-                    "unverifiable"
-                }
-            }
-            Ok(_) => "exited",
-            Err(_) => "unverifiable",
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (p, worktree_path);
-        "unverifiable"
-    }
 }
 
 fn compute_regular_file_sha256(path: &Path, max_bytes: u64) -> Result<String, String> {
@@ -885,7 +889,20 @@ impl BotOrchestrator {
                 });
                 let liveness = match w.state {
                     WorkerDispatchState::Starting | WorkerDispatchState::Running => {
-                        check_worker_pid_liveness(w.pid, &w.worktree_path).to_string()
+                        // R2-L2: Use `probe_worker_liveness` (validates `proc_start_time` against PID reuse).
+                        let (verdict, _) = crate::orchestration::probe_worker_liveness(w);
+                        match verdict {
+                            jeo_bot_types::LivenessVerdict::Live => {
+                                if Path::new(&w.worktree_path).is_dir() {
+                                    "live"
+                                } else {
+                                    "unverifiable"
+                                }
+                            }
+                            jeo_bot_types::LivenessVerdict::Exited => "exited",
+                            jeo_bot_types::LivenessVerdict::Unverifiable => "unverifiable",
+                        }
+                        .to_string()
                     }
                     _ => "exited".to_string(),
                 };
@@ -1648,6 +1665,18 @@ impl BotOrchestrator {
             secret: raw_key.trim().to_string(),
             relay_handle: false,
         })?;
+        // R2-L3: Revoke prior active `canva` vault handles so re-import leaves exactly 1 active entry.
+        let stale_ids: Vec<String> = {
+            let db = self.home.open_db()?;
+            db.list_vault_entries(None)?
+                .into_iter()
+                .filter(|e| e.scope == "canva" && e.revoked_at.is_none() && e.id != receipt.handle)
+                .map(|e| e.id)
+                .collect()
+        };
+        for oid in stale_ids {
+            let _ = self.vault_revoke(&oid)?;
+        }
         let eff_scopes = if scopes.is_empty() {
             vec!["design:read".to_string(), "design:meta:read".to_string()]
         } else {
@@ -1708,6 +1737,20 @@ impl BotOrchestrator {
                 secret: k.trim().to_string(),
                 relay_handle: false,
             })?;
+            // R2-L3: Revoke prior active `composio` vault handles so re-import leaves exactly 1 active entry.
+            let stale_ids: Vec<String> = {
+                let db = self.home.open_db()?;
+                db.list_vault_entries(None)?
+                    .into_iter()
+                    .filter(|e| {
+                        e.scope == "composio" && e.revoked_at.is_none() && e.id != receipt.handle
+                    })
+                    .map(|e| e.id)
+                    .collect()
+            };
+            for oid in stale_ids {
+                let _ = self.vault_revoke(&oid)?;
+            }
             meta["vault_handle"] = json!(receipt.handle);
         }
 
@@ -2190,6 +2233,7 @@ impl BotOrchestrator {
                     mcp_specs: Vec::new(),
                     required_secrets: Vec::new(),
                     setup_commands: Vec::new(),
+                    raw_setup_commands: Vec::new(),
                 })
             }
             BotSkillSource::Url(raw_url) => {
@@ -2246,6 +2290,7 @@ impl BotOrchestrator {
                     mcp_specs: Vec::new(),
                     required_secrets: Vec::new(),
                     setup_commands: Vec::new(),
+                    raw_setup_commands: Vec::new(),
                 })
             }
             BotSkillSource::DocFile(doc_path) => {
@@ -2365,6 +2410,7 @@ impl BotOrchestrator {
             mcp_specs: parsed.mcp_specs,
             required_secrets: parsed.required_secrets,
             setup_commands: safe_commands,
+            raw_setup_commands: parsed.raw_setup_commands,
         })
     }
 
@@ -2426,13 +2472,14 @@ impl BotOrchestrator {
                 )));
             }
         }
-        // L5: Never silently ignore --approve-steps; fail closed unless every pending step has an
-        // explicit prior Approved (unconsumed) Sentinel approval ID. Never execute blindly!
+        // L5 + R2-M3: Never silently ignore --approve-steps; compute digest from original pre-scrub
+        // command so distinct commands never share an approval digest.
         if approve_steps && !prep.setup_commands.is_empty() {
             let sess_id = format!("skill:{safe_skill}");
             let mut missing_steps = Vec::new();
             for (idx, cmd) in prep.setup_commands.iter().enumerate() {
-                let digest = sha256_hex(cmd.as_bytes());
+                let raw_cmd = prep.raw_setup_commands.get(idx).unwrap_or(cmd);
+                let digest = sha256_hex(raw_cmd.as_bytes());
                 let approved = matches!(
                     db.find_skill_approval(&safe_slug, &sess_id, &digest)?,
                     Some((_, ApprovalDecisionStatus::Approved))
@@ -2518,7 +2565,10 @@ impl BotOrchestrator {
         let sess_id = format!("skill:{safe_skill}");
         for (idx, cmd) in prep.setup_commands.iter().enumerate() {
             let clean_cmd = scrub_skill_doc_secrets(cmd);
-            let digest = sha256_hex(clean_cmd.as_bytes());
+            // R2-M3: Compute approval digest from the original pre-scrub command (never stored plaintext!)
+            // so distinct commands whose arguments were scrubbed never collapse to one digest.
+            let raw_cmd = prep.raw_setup_commands.get(idx).unwrap_or(cmd);
+            let digest = sha256_hex(raw_cmd.as_bytes());
             // L6: Deduplicate pending/approved Sentinel approvals on reinstall.
             if let Some((existing_apr_id, existing_st)) =
                 db.find_skill_approval(&safe_slug, &sess_id, &digest)?

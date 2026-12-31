@@ -747,13 +747,14 @@ impl StateDb {
         Ok(out)
     }
 
-    /// L6: Deduplicate pending/approved `skill_setup` approval rows on reinstall.
+    /// L6 + R2-L4: Deduplicate valid (non-expired) pending/approved `skill_setup` approval rows on reinstall.
     pub fn find_skill_approval(
         &self,
         bot_slug: &str,
         session_id: &str,
         resource_digest: &str,
     ) -> Result<Option<(String, ApprovalDecisionStatus)>, StoreError> {
+        let now = now_iso();
         let row: Option<(String, String)> = self
             .conn
             .query_row(
@@ -764,8 +765,9 @@ impl StateDb {
                    AND resource_digest = ?3
                    AND status IN ('pending', 'approved')
                    AND consumed = 0
+                   AND (expires_at IS NULL OR expires_at > ?4)
                  ORDER BY created_at DESC LIMIT 1",
-                params![bot_slug, session_id, resource_digest],
+                params![bot_slug, session_id, resource_digest, now],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -776,7 +778,7 @@ impl StateDb {
         }))
     }
 
-    /// L6: Dismiss pending capture requests and expire pending setup approvals when a skill is removed.
+    /// L6 + R2-L4: Dismiss pending capture requests and expire pending/approved setup approvals when a skill is removed.
     pub fn cancel_pending_skill_queues(
         &self,
         bot_slug: &str,
@@ -792,7 +794,7 @@ impl StateDb {
              WHERE category = 'skill_setup'
                AND bot_slug = ?1
                AND session_id = ?2
-               AND status = 'pending'",
+               AND status IN ('pending', 'approved')",
             params![bot_slug, sess_id, ts],
         )?;
         Ok((cap_n, apr_n))
@@ -1157,9 +1159,11 @@ impl StateDb {
     }
 
     pub fn count_active_peer_tokens(&self) -> Result<usize, StoreError> {
+        let now = now_iso();
         let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM peer_acl_tokens WHERE revoked = 0",
-            [],
+            "SELECT COUNT(*) FROM peer_acl_tokens
+             WHERE revoked = 0 AND (expires_at IS NULL OR expires_at > ?1)",
+            params![now],
             |r| r.get(0),
         )?;
         Ok(n.max(0) as usize)

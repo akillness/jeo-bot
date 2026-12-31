@@ -1865,12 +1865,10 @@ impl BotHome {
         let mut skipped: Vec<SkippedSkill> = Vec::new();
         let forbidden = self.forbidden_roots();
         let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
-        // H4: Exclude any skill marked enabled = 0 in bot_skills.
+        // H4 + R2-L6: Exclude any skill marked enabled = 0 in bot_skills; fail closed on DB error.
         let disabled_skills: std::collections::BTreeSet<String> = if self.db_path().is_file() {
-            self.open_db()
-                .ok()
-                .and_then(|db| db.list_disabled_bot_skill_names(slug).ok())
-                .unwrap_or_default()
+            let db = self.open_db()?;
+            db.list_disabled_bot_skill_names(slug)?
         } else {
             std::collections::BTreeSet::new()
         };
