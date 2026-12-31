@@ -34,8 +34,8 @@ use jeo_bot_bots::{
 use jeo_bot_policy::env_filter::{is_invisible_or_bidi_char, REDACTED_LINE_MARKER};
 use jeo_bot_policy::{
     can_dispatch_in_session, clean_written_text, constant_time_eq, is_valid_channel_poll_interval,
-    redact_secrets, redact_secrets_and_pii, validate_agent_model_id, validate_bot_slug,
-    validate_channel_id, validate_channel_name, validate_cli_agent_name,
+    joiner_may_follow, redact_secrets, redact_secrets_and_pii, validate_agent_model_id,
+    validate_bot_slug, validate_channel_id, validate_channel_name, validate_cli_agent_name,
     validate_coding_workspace_path, validate_env_var_name, validate_orca_account_selector,
     RoomCalls, CHANNEL_POLL_MAX_INTERVAL_SECS, CHANNEL_POLL_MIN_INTERVAL_SECS,
     MAX_CHANNEL_LISTENERS,
@@ -1210,9 +1210,9 @@ fn strip_ansi_and_controls(s: &str) -> Cow<'_, str> {
             continue;
         }
         // Persian and many emoji need the joiners. After an ASCII character one could only split
-        // a secret.
-        let joins = matches!(ch, '\u{200c}' | '\u{200d}')
-            && out.chars().next_back().is_some_and(|c| !c.is_ascii());
+        // a secret, and a row of them could only hide a text.
+        let before = out.chars().next_back().filter(|c| !c.is_ascii());
+        let joins = matches!(ch, '\u{200c}' | '\u{200d}') && joiner_may_follow(before);
         if !joins && (ch == '\r' || ch.is_control() || is_invisible_or_bidi_char(ch)) {
             continue;
         }

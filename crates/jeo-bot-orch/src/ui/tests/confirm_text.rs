@@ -164,6 +164,12 @@ fn the_page_keeps_joined_letters_and_emoji() {
     assert_eq!(sanitize_and_redact_text(text, None), text);
     let split = sanitize_and_redact_text("sk-ant-\u{200D}api03-abcdefghijklmnopqrstuvwxyz", None);
     assert!(!split.contains("abcdefghij"), "{split}");
+    // A row of them joins nothing, but it could carry a text.
+    let row = "\u{200C}\u{200D}\u{200D}\u{200C}".repeat(4);
+    assert_eq!(
+        sanitize_and_redact_text(&format!("가{row}나 \u{A0}{row}다"), None),
+        "가\u{200C}나 \u{A0}다"
+    );
 }
 
 #[test]
