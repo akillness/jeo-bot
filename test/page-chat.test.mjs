@@ -395,9 +395,10 @@ test("the line above the field counts what cannot be seen, and leads to it", () 
   const seen = { "turn:1": 0, "turn:2": -1, "turn:3": -1 };
   let items = [];
   const looked = [];
-  const { page, texts } = pageParts([...BASICS, "waitingLine", "lookAtWaiting"], {
+  let session = null;
+  const { page, texts } = pageParts([...BASICS, "waitingLine", "closedLine", "lookAtWaiting"], {
     state: { lang: "en" }, waitingItems: () => items, currentChatKey: () => "bot:jeo", answerPlace: (item) => `turn:${item.id}`, placeInThread: (node) => seen[node],
-    botName: (slug) => slug, chatInfo: () => ({ session: null }), openChat: (key, id) => looked.push(`${key} ${id}`), openPopup: (name) => looked.push(name),
+    botName: (slug) => slug, chatInfo: () => ({ session }), updateSession: (id, patch) => looked.push(`${id} ${patch.status}`), openChat: (key, id) => looked.push(`${key} ${id}`), openPopup: (name) => looked.push(name),
     lookHere: (item) => looked.push(`here ${item.id}`), dom: {}
   });
   const item = (id, key = "bot:jeo") => ({ id, key, kind: "task", face: key.slice(4), title: `q${id}`, run: "" });
@@ -411,7 +412,15 @@ test("the line above the field counts what cannot be seen, and leads to it", () 
   assert.equal(line(), "tok: q7", "one of this chat is in sight, so the line leads to the other chat");
   items = [item(2), item(7, "bot:tok")];
   assert.equal(line(), "2 waiting · tok: q7", "both are out of sight");
-  assert.deepEqual(looked, ["here 2", "bot:tok turn:7", "activity"]);
+  assert.deepEqual(looked.splice(0), ["here 2", "bot:tok turn:7", "activity"]);
+  // Nobody can write in a conversation that is paused or archived: the way back stands there too.
+  items = [];
+  for (const [status, text, button] of [["paused", texts.chatPaused, texts.sessionResume], ["archived", texts.chatArchived, texts.sessionRestore]]) {
+    session = { id: "s1", status };
+    assert.deepEqual([page.waitingLine().button, line()], [button, text]);
+  }
+  session = { id: "s1", status: "active" };
+  assert.deepEqual([line(), looked], [null, ["s1 active", "s1 active"]]);
 });
 
 test("each of two questions in one card of the team is looked for at its own answers", () => {

@@ -661,6 +661,8 @@
       return note;
     }
     const text = safeStr(error);
+    // Nobody worked on it any longer, see recover_stale_running_tasks() of the server. Its words stand in the steps.
+    if (text.indexOf("recovered stale task") >= 0) return el("div", "msg-error", t("errClosed"));
     const failure = aiFailure(text);
     if (!failure) return el("div", "msg-error", text);
     // Before it may stand that the work goes on: "trying again: ".

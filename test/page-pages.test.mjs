@@ -221,7 +221,7 @@ test("a task that the owner stopped is not told as a mistake", () => {
   const { page } = pageParts([...BASICS, "detailParts", "stopReason", "isTeamTask", "isChannelTask", "isTerminalState", "chosenText"], {
     state: { lang: "en", taskEventsById: new Map() }, findBot: () => null, ownTitle: () => ""
   });
-  const why = (state, error_text) => page.detailParts({ id: 1, state, error_text }).filter((part) => part.key === "why").map((part) => [...part.sig]);
+  const why = (state, error_text) => page.detailParts({ id: 1, state, error_text }).filter((part) => part.key === "why").map((part) => [...part.sig].slice(0, 2));
   const [en, ko] = ["en", "ko"].map((lang) => pageParts([], {}, lang).texts.reasonCancelledUi);
   for (const text of [en, ko, "cancelled from TUI", "cancelled via confirmation choice", "cancelled by the submitter", undefined]) assert.equal(why("cancelled", text).length, 0, text);
   for (const text of ["The time of the team is over.", "cancelled by you while it was at work. Files may have changed; check the workspace."]) {

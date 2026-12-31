@@ -518,6 +518,8 @@
 
   function applyProvidersPayload(data, opts) {
     if (!data || typeof data !== "object") return;
+    // An error in a conversation names the AI.
+    if (!state.agents) scheduleRender({ chat: true, detail: true, team: true });
     aiUi.lost = false;
     state.providersVaultError = (typeof data.vault_error === "string" && data.vault_error) ? data.vault_error : null;
     if (data.oauth_providers && typeof data.oauth_providers === "object") {

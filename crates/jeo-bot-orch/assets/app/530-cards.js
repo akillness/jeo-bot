@@ -94,7 +94,6 @@
     } else if (count) row.text += " · " + count;
     row.key = "earlier:" + s.id;
     row.clock = rowTime(s.updated_at);
-    row.paused = s.status === "paused";
     return row;
   }
 

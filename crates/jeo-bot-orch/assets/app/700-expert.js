@@ -65,6 +65,8 @@
   }
 
   function makeOwnerCheck(key) {
+    // Nobody can say yes to a skill on a paired phone.
+    if (!state.isOwner) return el("p", "ev-quiet", t("evolveOnComputer"));
     const label = el("label", "checkbox-label");
     const box = el("input");
     box.type = "checkbox";
@@ -235,7 +237,7 @@
     const approveAllowed = wanted === "permanent_retire"
       ? cardData.can_approve_retire !== false
       : cardData.can_approve_promote !== false && !isChanged;
-    [["approve", "evolveApprove", "btn-primary"], ["reject", "evolveReject", "btn-danger"], ["defer", "evolveDefer", "btn-ghost"]].forEach(function (spec) {
+    [["approve", "evolveApprove", "btn-primary"], ["reject", "evolveReject", "btn-danger"]].forEach(function (spec) {
       actions.appendChild(makeButton("skill-" + spec[0] + ":" + rec.name, spec[2] + " btn-sm", t(spec[1]), function () {
         submitSkillDecision(safeStr(rec.bot_slug), safeStr(rec.name), safeStr(rec.content_sha256), spec[0], checkKey);
       }, busy || (spec[0] === "approve" && !approveAllowed)));
@@ -260,7 +262,7 @@
     card.appendChild(makeOwnerCheck(checkKey));
     const actions = el("div", "skill-actions");
     actions.appendChild(makeButton("skill-restore:" + batchId + ":" + rec.name, "btn-primary btn-sm", t("evolveRestore"), function () {
-      submitSkillRestore(safeStr(rec.bot_slug), batchId, safeStr(rec.content_sha256), checkKey);
+      submitSkillRestore(safeStr(rec.bot_slug), batchId, safeStr(rec.content_sha256), checkKey, safeStr(rec.name));
     }, !batchId || isChanged || state.evolveBusy.has(checkKey)));
     card.appendChild(actions);
     return card;

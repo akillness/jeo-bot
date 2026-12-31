@@ -465,6 +465,12 @@
     return { key: key, row: chatKey("bot", slug), kind: "bot", name: botName(slug), title: sess ? safeStr(sess.title) : "", faces: [slug], bot: slug, room: null, session: sess, channel: null };
   }
 
+  /* Nobody can write in a conversation that is paused. */
+  function isChatPaused(key) {
+    const chat = chatInfo(key);
+    return Boolean(chat && chat.session && chat.session.status === "paused");
+  }
+
   function channelTitle(kind, name) {
     return kindLabel(kind) + " #" + safeStr(name);
   }
@@ -657,12 +663,13 @@
       const works = said.some(function (item) { return item.works; });
       const latest = sessionsOfBot(bot.slug)[0];
       const go = mine[0] || news || last;
+      const open = (go && go.key) || key;
       return {
         key: key, kind: "bot", name: botName(bot.slug), faces: [bot.slug], waits: mine.length, isNew: Boolean(news),
         text: mine.length > 0 ? mine[0].title : (works ? t("rowWorking") : (last ? firstLine(last.said || last.asked) : (latest ? latest.title : botDescription(bot)))),
         time: last ? last.at : (latest ? latest.updated_at : ""),
-        tag: bot.slug === host ? t("rowLeads") : "", paused: Boolean(bot.paused), works: works,
-        more: bot.slug, open: (go && go.key) || key
+        tag: bot.slug === host ? t("rowLeads") : "", paused: Boolean(bot.paused) || isChatPaused(open), works: works,
+        more: bot.slug, open: open
       };
     });
     const rooms = state.rooms.map(function (room) {
@@ -673,7 +680,7 @@
       const byBot = Boolean(last) && ["human", "owner", "user"].indexOf(last.sender) < 0;
       const works = room.active_handoff_count > 0;
       return {
-        key: key, kind: "room", name: safeStr(room.name), faces: room.members || [], waits: mine.length, tag: "", paused: false, works: works,
+        key: key, kind: "room", name: safeStr(room.name), faces: room.members || [], waits: mine.length, tag: "", paused: isChatPaused(key), works: works,
         isNew: byBot && !isSeen(key, last.created_at),
         text: mine.length > 0 ? mine[0].title : (works ? t("rowWorking") : (last ? (byBot ? botName(last.sender) + ": " : "") + firstLine(last.text) : members)),
         time: last ? last.created_at : "", more: members, open: key
@@ -687,11 +694,14 @@
       const event = ch.recent_events.length > 0 ? safeStr(ch.recent_events[0].created_at) : "";
       const works = said.some(function (item) { return item.works; });
       const word = channelWord(ch);
+      const open = (mine[0] && mine[0].key) || (last && last.key) || key;
+      const stored = channelSession(ch.name);
       return {
-        key: key, kind: ch.kind, name: channelTitle(ch.kind, ch.name), faces: [], waits: mine.length, tag: "", paused: false,
+        key: key, kind: ch.kind, name: channelTitle(ch.kind, ch.name), faces: [], waits: mine.length, tag: "",
+        paused: isChatPaused(open === key && stored ? String(stored.id) : open),
         isNew: said.some(isNews), works: works && !word.isBad,
         text: word.isBad ? word.text : (mine.length > 0 ? mine[0].title : (works ? t("rowWorking") : (last ? firstLine(last.said || last.asked) : word.text))),
-        time: last && last.at > event ? last.at : event, more: botName(ch.bot_slug), open: (mine[0] && mine[0].key) || (last && last.key) || key
+        time: last && last.at > event ? last.at : event, more: botName(ch.bot_slug), open: open
       };
     });
     return bots.concat(rooms, channels).sort(function (a, b) {
@@ -800,7 +810,7 @@
     }
     return {
       key: "in:" + s.id, kind: isBot ? "bot" : s.kind, name: name, faces: room ? room.members : (isBot ? [s.bot_slug] : []),
-      text: text || about, time: s.updated_at, open: String(s.id)
+      text: text || about, time: s.updated_at, open: String(s.id), paused: s.status === "paused"
     };
   }
 

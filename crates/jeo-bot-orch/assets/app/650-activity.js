@@ -135,7 +135,6 @@
       jevModeToastUpdated: "JEV: ",
       evHeadUse: "In use",
       evNoneUsed: "No skill is in use yet.",
-      evolveDefer: "Later",
       evFrom_human_authored: "written by a person",
       evFrom_external_readonly: "from a skill folder",
       evFrom_auto_learned: "learned by itself",
@@ -256,6 +255,7 @@
       evolveNoReceipts: "No receipts yet.",
       evolveDriftHalted: "The memory has changed too much, so new kinds of notes are not approved by themselves. Look at the problems, and go back to a saved state if needed.",
       evolveOwnerConfirm: "I have looked at it myself",
+      evolveOnComputer: "Decide this on the computer that runs JeoBts.",
       evolveOwnerConfirmRequired: "First tick the box that says you have looked at it.",
       evolveRollback: "Go back to this",
       evolvePending: "Waits for you",
@@ -496,7 +496,6 @@
       jevModeToastUpdated: "JEV: ",
       evHeadUse: "사용 중인 스킬",
       evNoneUsed: "아직 사용 중인 스킬이 없습니다.",
-      evolveDefer: "나중에",
       evFrom_human_authored: "사람이 씀",
       evFrom_external_readonly: "스킬 폴더에서 가져옴",
       evFrom_auto_learned: "스스로 배움",
@@ -617,6 +616,7 @@
       evolveNoReceipts: "영수증이 아직 없습니다.",
       evolveDriftHalted: "기억이 너무 많이 바뀌어 새 항목을 자동으로 승인하지 않습니다. 문제를 확인하고, 필요하면 저장된 상태로 되돌리세요.",
       evolveOwnerConfirm: "직접 확인했습니다",
+      evolveOnComputer: "JeoBts가 실행 중인 컴퓨터에서 결정해 주세요.",
       evolveOwnerConfirmRequired: "먼저 ‘직접 확인했습니다’에 체크하세요.",
       evolveRollback: "이 상태로 되돌리기",
       evolvePending: "확인할 스킬",
@@ -1165,7 +1165,7 @@
     const stopped = task.state === "cancelled";
     const why = stopped ? stopReason(task.error_text) : safeStr(task.error_text);
     if (why) {
-      parts.push({ key: "why", sig: [why, stopped], build: function () {
+      parts.push({ key: "why", sig: [why, stopped, Boolean(state.agents)], build: function () {
         return stopped ? makeSection(t("detStopped"), el("div", "msg-body det-text", why)) : makeSection(t("detError"), makeErrorNote(why));
       } });
     }

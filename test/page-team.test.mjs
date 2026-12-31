@@ -491,7 +491,9 @@ test("an error of an AI is told in one plain sentence, and only what is sure", (
   assert.equal(note.children[0].open, false, "what the program said can be opened");
   assert.deepEqual(said(page.makeErrorNote(real("NotAuthenticated", "x")))[0], texts.pageAi, "the next step is one tap away");
   assert.equal(page.makeErrorNote(`cannot go on yet, trying again: ${raw}`).text, `cannot go on yet, trying again: ${codex("errAi")}`);
-  assert.ok(page.makeErrorNote(real("MissingApiKey")).text.includes("AI OpenAI."), "and not OpenAI API");
+  assert.ok(page.makeErrorNote(real("MissingApiKey")).text.includes(" OpenAI."), "and not OpenAI API");
+  const [, stale] = readFileSync(new URL("../crates/jeo-bot-store/src/lib.rs", import.meta.url), "utf8").match(/"(recovered stale task: dead[^"]*)"/);
+  assert.equal(page.makeErrorNote(stale).textContent, texts.errClosed);
   assert.deepEqual([page.makeErrorNote("disk full").textContent, page.makeErrorNote("no AI is connected").text.trim()], ["disk full", texts.teamNoAi]);
   Object.assign(state, { isOwner: false, agents: null });
   assert.deepEqual(said(page.makeErrorNote(real("NotAuthenticated", "x"))).length, 1, "nobody signs in from a phone");

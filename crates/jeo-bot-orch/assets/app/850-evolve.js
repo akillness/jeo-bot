@@ -132,11 +132,11 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderSkillsView(); return; }
     state.evolveOwnerChecks.delete(key);
-    showToast(t("evolveToastSkillDone") + skillName + " (" + t({ approve: "evolveApprove", reject: "evolveReject" }[action] || "evolveDefer") + ")", "success");
+    showToast(t("evolveToastSkillDone") + skillName + " (" + t(action === "approve" ? "evolveApprove" : "evolveReject") + ")", "success");
     await loadEvolveAgain();
   }
 
-  async function submitSkillRestore(botSlug, batchId, expectedSha, key) {
+  async function submitSkillRestore(botSlug, batchId, expectedSha, key, name) {
     if (!state.evolveOwnerChecks.get(key)) { showToast(t("evolveOwnerConfirmRequired"), "warn"); return; }
     if (state.evolveBusy.has(key)) return;
     state.evolveBusy.add(key);
@@ -153,7 +153,7 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderSkillsView(); return; }
     state.evolveOwnerChecks.delete(key);
-    showToast(t("evolveToastRestored") + batchId, "success");
+    showToast(t("evolveToastRestored") + name, "success");
     await loadEvolveAgain();
   }
 

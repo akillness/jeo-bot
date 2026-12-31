@@ -508,7 +508,9 @@
     return JSON.stringify([
       state.lang, state.isOwner, bot.avatar, bot.name, task.state, task.dry_run, task.confirm_choice_label, task.prompt || task.title,
       task.result_text, task.error_text, chatTime(task.created_at), isTerminalState(task.state) ? task.finished_at || task.updated_at : "",
-      asks, state.notices.get(task.id), state.pendingConfirm.has(task.id), state.pendingCancel.has(task.id)
+      asks, state.notices.get(task.id), state.pendingConfirm.has(task.id), state.pendingCancel.has(task.id),
+      // An error names the AI as its page does, once that is known.
+      Boolean(task.error_text && state.agents)
     ]);
   }
 
@@ -826,7 +828,7 @@
       return (isTeamRun(entry) ? "run:" : "turn:") + entry.id;
     }, function (entry) {
       if (entry.empty) return JSON.stringify([state.lang, entry.empty, bot.name, bot.avatar, botDescription(bot), sharesWithTeam(bot)]);
-      return isTeamRun(entry) ? state.isOwner + runSig(entry, "chat") : taskSig(entry);
+      return isTeamRun(entry) ? JSON.stringify([state.isOwner, Boolean(state.agents)]) + runSig(entry, "chat") : taskSig(entry);
     }, function (entry) {
       if (entry.empty) return entry.empty === "ready" ? buildEmptyChat(chatInfo(key), bot) : buildNoHistory(key, entry.empty === "failed");
       return isTeamRun(entry) ? buildTeamTurn(entry) : buildTaskTurn(entry);
