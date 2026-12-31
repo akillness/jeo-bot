@@ -624,8 +624,8 @@ impl BotOrchestrator {
                 error,
                 judge,
             } => {
-                if let Some(task) = judge {
-                    db.set_item_acceptance(item, acceptance_of(db, task))?;
+                if let Some(found) = judge.and_then(|task| acceptance_of(db, task)) {
+                    db.set_item_acceptance(item, found)?;
                 }
                 db.snapshot_item_result(item, state, result.as_deref(), error.as_deref())?;
                 Ok(())

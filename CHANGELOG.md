@@ -62,6 +62,7 @@ The number keys `1` to `9` still open the same things, and `0` is new: `1` the l
 - **The token of `jbs ui`**: While `jbs ui` runs with a token that it made itself, the token is in `~/.jeo-bot/ui-<port>.token`, readable only by you, so that `jbs mobile` finds it. The file goes away when `jbs ui` ends. With `--token-file` or `--token-env` nothing is written.
 - **Names that two members have**: The answer to a message for a group has a new list `shared` with the names that called nobody, because two members have them. `jbs room post --json` has the same list as `shared_names`, and only if there are any.
 - **Titles of coding tasks** no longer begin with `code: `. Tasks from `0.0.4` keep their titles.
+- **Checks of team work**: In the JSON of a team run, a part has `acceptance` only if JEV was asked to check it, also in runs from `0.0.4`. Before, it was `unverified` when nobody had asked for a check.
 - **`jbs schedule tick --json`** has a new list `waiting`: the jobs that did not start again, because their last task is still open.
 
 ### Fixed

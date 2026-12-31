@@ -434,7 +434,14 @@ fn an_item_with_a_question_waits_for_the_owner() {
     let got = db.require_delegation(&run.id).unwrap().items.remove(0);
     assert_eq!((got.state.as_str(), got.attempt), ("done", 2));
     assert_eq!(got.result.as_deref(), Some("Confirmed by you"));
-    assert_eq!(got.acceptance, Some(Acceptance::Unverified));
+    // `0.0.4` stored "unverified" also where nobody wanted a check. Only a check leaves an event.
+    assert_eq!(got.acceptance, None);
+    db.set_item_acceptance(id, Acceptance::Unverified).unwrap();
+    let said = || db.require_delegation(&run.id).unwrap().items[0].acceptance;
+    assert_eq!(said(), None);
+    db.append_task_event(task.id, "eval_run", None, "nobody answered", None)
+        .unwrap();
+    assert_eq!(said(), Some(Acceptance::Unverified));
     for late in [ItemAction::Done, ItemAction::Stop] {
         assert!(matches!(answer(0, late), Err(StoreError::Conflict(_))));
     }

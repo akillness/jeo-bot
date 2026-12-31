@@ -487,7 +487,6 @@ impl StateDb {
                         ));
                     }
                     let output = item.result.as_deref().filter(|r| !r.trim().is_empty());
-                    self.set_item_acceptance(item_id, Acceptance::Unverified)?;
                     self.snapshot_item_result(
                         item_id,
                         "done",

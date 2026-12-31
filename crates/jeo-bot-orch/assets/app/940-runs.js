@@ -142,7 +142,7 @@
       const bot = slug ? findBot(slug) : null;
       return bot ? [slug, bot.name, bot.avatar] : slug;
     });
-    return JSON.stringify([state.lang, where, run, tasks, busy, faces, teamUi.cancelAsk === run.id, run.cut ? wholeState(run) : "", isCheckingOn(), isJevSetUp()]);
+    return JSON.stringify([state.lang, where, run, tasks, busy, faces, teamUi.cancelAsk === run.id, run.cut ? wholeState(run) : "", isJevSetUp()]);
   }
 
   /* The list cuts long texts. Whether the whole ones are on their way: "asked", "lost" or "". */
@@ -155,18 +155,10 @@
     return list.filter(function (value, at) { return value && list.indexOf(value) === at; });
   }
 
-  /* Does JEV check a finished part now? Nobody knows it before the data of JEV is there. */
-  function isCheckingOn() {
-    const jev = (state.evolve && !state.evolve.error && state.evolve.jev) || {};
-    const mode = safeStr((jev.op_modes || {})["evaluate-run"] || jev.mode);
-    return !jev.config_error && mode !== "" && mode !== "off";
-  }
-
   /* What is said about the check of a part: "holds", "does_not_hold", "unverified", or "" for nothing.
-     The server keeps "unverified" also where nobody wanted a check. */
+     The server sends nothing where nobody wanted a check. */
   function checkOf(run, item) {
-    const found = run.dry_run ? "" : safeStr(item.acceptance);
-    return found === "unverified" && !isCheckingOn() ? "" : found;
+    return run.dry_run ? "" : safeStr(item.acceptance);
   }
 
   /* What decided, in short: [name, value]. */

@@ -10,9 +10,9 @@ use jeo_bot_store::{
     CompleteTaskInput, DelegatedTaskLink, NewDelegationInput, NewDelegationItem, NewTaskInput,
 };
 use jeo_bot_types::{
-    Acceptance, AttemptOutcome, DelegationRun, DelegationState, GateDecision, JevRouteEvidence,
-    OwnerQuestion, RequestLang, RequestShape, RouteMatch, RouteReason, RouteRule,
-    TaskExecutionOptions, WorkerPool, WorkerScore, BOT_AVATAR_IDS,
+    AttemptOutcome, DelegationRun, DelegationState, GateDecision, JevRouteEvidence, OwnerQuestion,
+    RequestLang, RequestShape, RouteMatch, RouteReason, RouteRule, TaskExecutionOptions,
+    WorkerPool, WorkerScore, BOT_AVATAR_IDS,
 };
 
 /// Ids of the seeded runs, by what they show.
@@ -215,9 +215,6 @@ impl Seeder<'_> {
         if let Some(id) = item_id {
             self.db
                 .finish_attempt(id, 1, AttemptOutcome::Ok, None, None)
-                .unwrap();
-            self.db
-                .set_item_acceptance(id, Acceptance::Unverified)
                 .unwrap();
             self.db
                 .snapshot_item_result(id, "done", Some(text), None)

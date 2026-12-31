@@ -88,7 +88,7 @@ If the request had only one part, you get the answer of that bot unchanged.
 
 *The same in the chat of the Web UI. A stand-in program wrote the answers for this recording, not a real model.*
 
-In the chat of the Web UI you see one row for each part while the team works. The final answer then takes the place of these rows. Below it stands a line such as "3 bots helped · results not checked". Press it to open the page **How it was done**: the plan, who did which part and why, and the result of each part.
+In the chat of the Web UI you see one row for each part while the team works. The final answer then takes the place of these rows. Below it stands a line such as "3 bots helped". Press it to open the page **How it was done**: the plan, who did which part and why, and the result of each part.
 
 ### When the Host Bot Answers Alone
 

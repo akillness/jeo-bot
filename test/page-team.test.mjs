@@ -146,7 +146,7 @@ test("a slow save of one bot leaves the edits of another bot alone", async () =>
 test("why the bots of a run were picked is in one closed fold, and only what went another way stands at the part", () => {
   const route = (more) => ({ source: "skills", detail: "nubi matches 'compare'", candidates: [], flags: [], jev: null, ...more });
   const names = [
-    "buildRunCard", "buildRunItem", "buildWhyFold", "runFacts", "checkOf", "isCheckingOn", "isJevSetUp", "makeFacts", "makeFold", "teamWhy", "pickNotes", "askedAwayText", "askedAway",
+    "buildRunCard", "buildRunItem", "buildWhyFold", "runFacts", "checkOf", "isJevSetUp", "makeFacts", "makeFold", "teamWhy", "pickNotes", "askedAwayText", "askedAway",
     "movedText", "gateText", "gatePartsText", "bestAway", "reasonText", "reasonInText", "atBot", "matchedWords", "quoteWords", "pickText", "asPercent"
   ];
   const { page, texts: words } = runWorld(names, { TEAM_FIT_MIN: 0.3, PICK_NOTES: pageConst("PICK_NOTES"), botName: (slug) => slug });
@@ -179,17 +179,11 @@ test("why the bots of a run were picked is in one closed fold, and only what wen
 });
 
 test("a check of a part is named only where one was wanted", () => {
-  const { page } = pageParts(["safeStr", "checkOf", "isCheckingOn"], { state: {} });
-  const ask = (evolve, acceptance, more = {}) => { page.state.evolve = evolve; return page.checkOf({ dry_run: false, ...more }, { acceptance }); };
-  const on = { jev: { mode: "advisory" } };
-  assert.equal(ask(null, "unverified"), "", "nobody knows yet whether it was wanted");
-  assert.equal(ask({ jev: { mode: "off" } }, "unverified"), "");
-  assert.equal(ask({ jev: { mode: "enforce", op_modes: { "evaluate-run": "off" } } }, "unverified"), "");
-  assert.equal(ask({ jev: { mode: "advisory", config_error: "line 3" } }, "unverified"), "");
-  assert.equal(ask(on, "unverified"), "unverified");
-  // What a check found is told whatever the switch says now.
-  for (const found of ["holds", "does_not_hold"]) for (const evolve of [null, on, { jev: { mode: "off" } }]) assert.equal(ask(evolve, found), found);
-  assert.equal(ask(on, "holds", { dry_run: true }), "", "a test run has nothing to check");
+  const { page } = pageParts(["safeStr", "checkOf"], { state: {} });
+  const ask = (acceptance, more = {}) => page.checkOf({ dry_run: false, ...more }, { acceptance });
+  assert.equal(ask(undefined), "", "the server sends nothing then");
+  for (const found of ["holds", "does_not_hold", "unverified"]) assert.equal(ask(found), found);
+  assert.equal(ask("holds", { dry_run: true }), "", "a test run has nothing to check");
 });
 
 test("without JEV the team page says so calmly, and only while JEV is switched on there", () => {
