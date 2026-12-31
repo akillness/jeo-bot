@@ -9,7 +9,9 @@
 
 use jeo_bot_orch::home_proof::home_proof;
 use jeo_bot_orch::load_or_create_token;
-use jeo_bot_orch::tailscale::{close, Ask, Left, Os, Own, PhoneState, PhoneStatus, Tailscale};
+use jeo_bot_orch::tailscale::{
+    close, Ask, Left, Os, Own, PhoneState, PhoneStatus, Tailscale, NO_PROGRAM,
+};
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{HostingConfigFile, PhoneAccess};
 use serde_json::{json, Value};
@@ -310,7 +312,7 @@ fn an_entry_made_by_hand_is_used_and_stays(root: &Root) {
         });
         assert_eq!((phone.made_here, phone.only_me), (false, !has_devices));
         let left = c.switch_off().unwrap();
-        assert_eq!(left.command, format!("tailscale {OFF}"));
+        assert_eq!(left.command, Some(format!("tailscale {OFF}")));
         assert_eq!(left.message, None);
         assert_eq!(c.changes(), [""; 0], "no command that changes something");
         assert_eq!(c.state()["serve"], mine(443));
@@ -327,8 +329,8 @@ fn an_entry_that_nobody_could_look_at_is_not_called_removed(root: &Root) {
         std::fs::rename(&c.program, c.dir().join("away")).unwrap();
         let left = c.switch_off();
         let expected = phone.made_here.then(|| Left {
-            command: format!("tailscale {OFF}"),
-            message: Some("the Tailscale program was not found".to_string()),
+            command: Some(format!("tailscale {OFF}")),
+            message: Some(NO_PROGRAM.to_string()),
         });
         assert_eq!((left, phone.made_here), (expected, name == "own"));
         assert_eq!(c.state()["serve"], mine(443), "it is still there");
@@ -808,7 +810,7 @@ fn switching_off_removes_only_what_is_still_ours(root: &Root) {
     let left = c.switch_off().expect("it still leads to JeoBts");
     assert_eq!(
         (left.command, left.message),
-        (format!("tailscale {OFF}"), None)
+        (Some(format!("tailscale {OFF}")), None)
     );
     assert_eq!(c.state()["serve"], mine(443));
 
@@ -825,7 +827,23 @@ fn switching_off_removes_only_what_is_still_ours(root: &Root) {
     c.change(|s| s["refuses"] = json!("is Tailscale running?"));
     let left = c.switch_off().unwrap();
     assert_eq!(left.message.as_deref(), Some("is Tailscale running?"));
-    assert_eq!(left.command, format!("tailscale {OFF}"));
+    assert_eq!(left.command, Some(format!("tailscale {OFF}")));
+
+    // The computer has another name by now. Nothing under the old one can be removed alone.
+    let c = root.case("off-renamed", state(json!({})));
+    c.switch_on(&ask());
+    let new_name = "new-mac.example.ts.net";
+    c.change(|s| {
+        s["status"]["Self"]["DNSName"] = json!(format!("{new_name}."));
+        s["status"]["CertDomains"] = json!([new_name]);
+    });
+    let left = c.switch_off().expect("it is still there");
+    assert_eq!(left.command, None);
+    assert!(left.message.unwrap().contains(NAME));
+    assert_eq!(
+        (c.changes(), c.state()["serve"].clone()),
+        (vec![ADD.to_string()], mine(443))
+    );
 
     // It says yes and does nothing.
     let c = root.case("off-nothing", state(json!({})));

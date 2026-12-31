@@ -1161,11 +1161,15 @@ pub struct Ask<'a> {
 /// An entry that stays in Tailscale after phone access was switched off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Left {
-    /// Removes it.
-    pub command: String,
+    /// Removes it. `None`: it stands under an earlier name of this computer. It leads nowhere
+    /// then, and Tailscale has no command that removes only that one.
+    pub command: Option<String>,
     /// Why JeoBts could not remove an entry of its own. `None`: it was made by hand.
     pub message: Option<String>,
 }
+
+/// The one reason in `Left` that is not in the words of Tailscale.
+pub const NO_PROGRAM: &str = "the Tailscale program was not found";
 
 #[derive(Default)]
 struct Memory {
@@ -1532,7 +1536,9 @@ impl Tailscale {
         let local_port = block.map_or(port, |b| b.local_port);
         let is_here = |to: &str| [local_port, port].map(|p| local_target(to, p)) != [None; 2];
         let left = |https_port: u16, message: Option<String>| {
-            let command = format!("tailscale serve --https={https_port} --set-path=/ off");
+            let command = Some(format!(
+                "tailscale serve --https={https_port} --set-path=/ off"
+            ));
             Some(Left { command, message })
         };
         let seen = self.look(&mut memory);
@@ -1541,7 +1547,7 @@ impl Tailscale {
             let block = block.filter(|b| b.made_here)?;
             let trouble = seen.net.as_ref().err().or(seen.serve.as_ref().err());
             let message = match seen.program {
-                None => Some("the Tailscale program was not found".to_string()),
+                None => Some(NO_PROGRAM.to_string()),
                 Some(_) => trouble.map(Trouble::message),
             };
             return left(block.https_port, message);
@@ -1553,7 +1559,19 @@ impl Tailscale {
                 && block.is_none_or(|b| b.https_port == e.port)
                 && root.is_some_and(|(_, to)| is_here(to))
         };
-        let entry = serve.entries.iter().find(leads_here)?;
+        let Some(entry) = serve.entries.iter().find(leads_here) else {
+            let is_old = |e: &Entry| {
+                e.leftovers
+                    .iter()
+                    .any(|(path, to)| path == "/" && is_here(to))
+            };
+            let mut old = serve.entries.iter().filter(|e| is_old(e));
+            let block = block.filter(|b| b.made_here && b.host != net.name)?;
+            return old.any(|e| e.port == block.https_port).then(|| Left {
+                command: None,
+                message: Some(format!("it belongs to the old name {}", block.host)),
+            });
+        };
         let https_port = entry.port;
         let is_own = block.is_some_and(|b| b.made_here && b.host == net.name);
         if !is_own || !entry.is_ours(local_port) {

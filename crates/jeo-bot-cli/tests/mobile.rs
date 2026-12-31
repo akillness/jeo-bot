@@ -544,6 +544,57 @@ fn off_works_whoever_answers(root: &Root) {
     assert_eq!(said, "Phone access is off already.\n");
 }
 
+/// The page at the address of the phone, for somebody with a phone of the owner.
+fn page_of_the_phone(port: u16) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        stream,
+        "GET / HTTP/1.1\r\nHost: {NAME}\r\nX-Forwarded-Host: {NAME}\r\nTailscale-User-Login: owner@example.com\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    answer.lines().next().unwrap_or_default().to_string()
+}
+
+/// `--public-origin` in an old start script, beside phone access that was switched on later.
+fn off_beside_an_address_of_the_start(root: &Root) {
+    let c = root.case("off-flag", state(json!({})));
+    let s = Server::start(&c, &format!("ui --public-origin {URL}"), &[]);
+    c.was_on(s.1, true);
+    let said = c.left(s.1, "off");
+    assert!(
+        said.starts_with("The saved phone access is off.\n"),
+        "{said}"
+    );
+    let open = format!("`--public-origin {URL}`, so it lets phones in at that address until");
+    assert!(said.contains(&open) && !said.contains("shut out"), "{said}");
+    assert_eq!(
+        (c.changes(), c.config().phone),
+        (vec![OFF.to_string()], None)
+    );
+    assert!(page_of_the_phone(s.1).contains("200"), "as it was said");
+    // Both reasons are told.
+    c.was_on(s.1, true);
+    c.change(|s| s["refuses"] = json!("tailscaled is on holiday"));
+    let said = c.left(s.1, "off");
+    assert!(
+        said.contains("on holiday") && said.contains(&open),
+        "{said}"
+    );
+    c.change(|s| s["refuses"] = json!(null));
+    let json = c.mobile(s.1, "off --json").1;
+    assert!(
+        json.contains("\"left\": false") && json.contains(&open),
+        "{json}"
+    );
+    drop(s);
+
+    // What was promised: without the option nobody comes in any more.
+    let s = Server::start(&c, "ui", &[]);
+    assert!(page_of_the_phone(s.1).contains("403"));
+}
+
 /// A port on which nobody listens. The system gives out higher ones, so nobody gets it meanwhile.
 fn silent_port() -> u16 {
     let start = 20_000 + (std::process::id() % 10_000) as u16;
@@ -631,6 +682,33 @@ fn off_without_a_server(root: &Root) {
         "{said}"
     );
     assert_eq!(c.config().phone, None);
+    c.was_on(port, true);
+    std::fs::rename(&program, &away).unwrap();
+    let said = c.left(port, "off --korean");
+    std::fs::rename(&away, &program).unwrap();
+    assert!(
+        said.contains("Tailscale 프로그램을 찾지 못했습니다"),
+        "{said}"
+    );
+
+    // The computer has another name by now, and the entry is still there under the old one.
+    let c = root.case("off-renamed", state(json!({})));
+    c.was_on(port, true);
+    c.change(|s| {
+        s["status"]["Self"]["DNSName"] = json!("new-mac.example.ts.net.");
+        s["status"]["CertDomains"] = json!(["new-mac.example.ts.net"]);
+    });
+    let said = c.done(port, "off");
+    assert!(
+        said.contains(&format!("stays under {NAME}")) && !said.contains("was removed"),
+        "{said}"
+    );
+    assert_eq!((c.changes(), c.config().phone), (vec![], None));
+    let s = Server::start(&c, "ui", &[]);
+    c.was_on(s.1, true);
+    let said = c.done(s.1, "off");
+    assert!(said.contains(&format!("stays under {NAME}")), "{said}");
+    drop(s);
 
     // Nobody may believe that it is off when it is not.
     std::fs::write(c.home.hosting_config_path(), "{ broken").unwrap();
@@ -773,6 +851,7 @@ fn main() {
             a_program_that_calls_itself_jeobts_gets_no_token,
         ),
         ("mobile_whoever", off_works_whoever_answers),
+        ("mobile_flag", off_beside_an_address_of_the_start),
         ("mobile_alone", off_without_a_server),
         ("mobile_tunnel", an_address_of_another_tunnel_stays),
         ("mobile_guide", the_guide_of_0_0_4_is_taken_over),

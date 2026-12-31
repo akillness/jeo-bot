@@ -136,6 +136,14 @@ impl Refusal {
         )
     }
 
+    /// `--public-origin` keeps its address open, whatever is saved.
+    fn fixed() -> Self {
+        Self::conflict(
+            "address_fixed",
+            "JeoBts was started with --public-origin, so it keeps this address open until you end it. Start it again without that.",
+        )
+    }
+
     pub(super) fn not_here() -> Self {
         let message = "Phone access is managed on the computer that runs JeoBts: open the local address there and sign in with the token.";
         let error = json!({ "error": "owner_session_required", "message": message });
@@ -368,7 +376,11 @@ fn switch_on(
 
 fn stop(home: &BotHome, ui_state: &Arc<UiServerState>) -> Answer {
     let _job = Job::begin(ui_state)?;
-    refuse_if_fixed(ui_state, load(home)?.phone.as_ref())?;
+    let saved = load(home)?.phone;
+    let is_fixed = is_fixed(ui_state, saved.as_ref());
+    if is_fixed && saved.is_none() {
+        return Err(Refusal::fixed());
+    }
     let public = &ui_state.hosting.public;
     let block = close(home)?;
     // From here on nobody gets in, whatever Tailscale does, and open live connections end.
@@ -378,9 +390,13 @@ fn stop(home: &BotHome, ui_state: &Arc<UiServerState>) -> Answer {
         .tailscale
         .remove(block.as_ref(), ui_state.bound_addr.port());
     let mut status = look(home, ui_state, &load(home)?);
+    // Only now: else the saved one would let phones in again after the next start.
+    if is_fixed {
+        return Err(Refusal::fixed());
+    }
     let stays = left.is_some();
     if let Some(left) = left {
-        status.command = Some(left.command);
+        status.command = left.command;
         status.message = left.message;
     }
     let mut payload = payload(home, status)?;
@@ -388,15 +404,10 @@ fn stop(home: &BotHome, ui_state: &Arc<UiServerState>) -> Answer {
     Ok((200, payload))
 }
 
-/// `--public-origin` keeps its address open, whatever is saved.
-fn refuse_if_fixed(ui_state: &UiServerState, saved: Option<&PhoneAccess>) -> Result<(), Refusal> {
-    match ui_state.hosting.public.flag() {
-        Some(flag) if saved.is_none_or(|phone| phone.origin() == flag) => Err(Refusal::conflict(
-            "address_fixed",
-            "JeoBts was started with --public-origin, so this address stays open until you start it without that.",
-        )),
-        _ => Ok(()),
-    }
+/// Phones come in at the address of `--public-origin`, and not only at one that is saved.
+fn is_fixed(ui_state: &UiServerState, saved: Option<&PhoneAccess>) -> bool {
+    let flag = ui_state.hosting.public.flag();
+    flag.is_some_and(|flag| saved.is_none_or(|phone| phone.origin() == flag))
 }
 
 /// Before `origin` is saved by hand: if that ends phone access, no `start` or `stop` gets in
@@ -410,7 +421,9 @@ pub(super) fn before_other_address(
     let Some(phone) = saved.filter(|phone| Some(phone.origin().as_str()) != origin) else {
         return Ok(None);
     };
-    refuse_if_fixed(ui_state, Some(&phone))?;
+    if is_fixed(ui_state, Some(&phone)) {
+        return Err(Refusal::fixed());
+    }
     Job::begin(ui_state).map(Some)
 }
 
@@ -422,17 +435,16 @@ pub(super) fn after_other_address(
 ) -> Result<(), Refusal> {
     let own = phone.made_here.then_some(phone);
     let port = ui_state.bound_addr.port();
-    let Some(left) = own.and_then(|own| ui_state.phone.tailscale.remove(Some(own), port)) else {
+    let left = own.and_then(|own| ui_state.phone.tailscale.remove(Some(own), port));
+    // One without a command leads nowhere any more.
+    let Some((command, why)) = left.and_then(|left| Some((left.command?, left.message))) else {
         return Ok(());
     };
-    let why = left
-        .message
-        .unwrap_or_else(|| "somebody has changed it since".to_string());
+    let why = why.unwrap_or_else(|| "somebody has changed it since".to_string());
     let message = format!(
-        "The address is saved, and phone access through Tailscale is off. But JeoBts could not remove its entry in Tailscale ({why}). To remove it yourself: {}",
-        left.command
+        "The address is saved, and phone access through Tailscale is off. But JeoBts could not remove its entry in Tailscale ({why}). To remove it yourself: {command}"
     );
-    let error = json!({ "error": "phone_entry_left", "message": message, "command": left.command });
+    let error = json!({ "error": "phone_entry_left", "message": message, "command": command });
     Err(Refusal::Because(409, error))
 }
 

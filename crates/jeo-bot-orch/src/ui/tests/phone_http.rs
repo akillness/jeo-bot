@@ -748,12 +748,14 @@ fn open_streams_end_when_their_reader_is_shut_out() {
 fn an_address_from_the_command_line_has_its_own_rules() {
     let base = std::env::temp_dir().join(format!("jeo-bot-phone-flag-{}", random_hex(6).unwrap()));
     let home = BotHome::new(base.join("home"));
-    let saved = home.update_hosting_config(|config| {
-        config.public_origin = Some(PUBLIC.into());
-        config.phone = Some(block(true));
-        Ok(true)
-    });
-    saved.unwrap();
+    let saved = || {
+        home.update_hosting_config(|config| {
+            config.public_origin = Some(PUBLIC.into());
+            config.phone = Some(block(true));
+            Ok(true)
+        })
+    };
+    saved().unwrap();
     let stranger = hosting::Visitor::of(&BTreeMap::new());
     for (flag, address, is_shut_out) in [
         (None, PUBLIC, true),
@@ -769,7 +771,8 @@ fn an_address_from_the_command_line_has_its_own_rules() {
         assert_eq!(public.shuts_out(&stranger), is_shut_out, "{flag:?}");
     }
 
-    // It stays open until JeoBts is started without it, so "off" does not pretend anything.
+    // It stays open until JeoBts is started without it, so "off" does not pretend anything. But
+    // what is saved goes: else the phones would be back right after that start.
     let off = |flag: &str| {
         let public = hosting::PublicOrigin::resolve(&home, Some(flag)).unwrap();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 4789));
@@ -782,7 +785,10 @@ fn an_address_from_the_command_line_has_its_own_rules() {
         panic!("{PUBLIC} is still open");
     };
     assert_eq!(error["error"], "address_fixed");
-    assert!(home.load_hosting_config().unwrap().unwrap().phone.is_some());
+    let next = hosting::PublicOrigin::resolve(&home, None).unwrap();
+    assert_eq!(next.current(), None);
+    assert_eq!(home.load_hosting_config().unwrap().unwrap().phone, None);
+    saved().unwrap();
     assert!(off("https://bots.example.com").is_ok());
     assert_eq!(home.load_hosting_config().unwrap().unwrap().phone, None);
     let _ = fs::remove_dir_all(base);

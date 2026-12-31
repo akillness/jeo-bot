@@ -832,6 +832,21 @@ fn who_is_on_a_port() {
     assert_eq!(who_answers(port, home), Who::Silent);
     let left = call(&s, &format!("--port {port}"), "y\n").left.unwrap();
     assert!(left.contains("does not answer"), "{left}");
+    // It may be the own one that is only busy, so nobody is promised too much.
+    let off = call(&s, &format!("off --port {port}"), "");
+    assert!(off.says.contains("could not be asked"), "{off:?}");
+    // Also on a port that is known only from the token file of a plain `jbs ui`.
+    let job = Job {
+        home: &s.home,
+        wish: &Wish::read(&["off".to_string()], Lang::En).unwrap(),
+        service: Service::Missing,
+        start_service: &|_| Ok(()),
+    };
+    let absent = job.find_on(vec![answers(wrong), port, named]).unwrap_err();
+    assert_eq!((absent.who, absent.unsure), (Who::Nobody, Some(port)));
+    let absent = job.find_on(vec![answers(wrong)]).unwrap_err();
+    assert_eq!(absent.unsure, None, "it is somebody else for sure");
+    assert_eq!(job.find_on(vec![port, s.port]).ok(), Some(s.port));
 
     // `jbs serve` has no page. One that has too much to do has one all the same.
     for (page, says) in [(401, "runs without its page"), (503, "does not answer")] {
