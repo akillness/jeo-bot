@@ -98,12 +98,16 @@
 
   /* A home without members gets the starter bots. Later the team is switched on there. */
   async function openStarterBots() {
+    // It opens at once and says itself that it loads. Which page it is, is known already most of the time.
+    const first = teamUi.live && teamUi.live.host_slug ? "team" : "newbot";
+    openPopup(first);
     await loadTeam();
+    if (!isPage(first)) return;
     const cfg = teamConfig();
-    if (cfg && cfg.host_slug && cfg.workers.length > 0) {
-      openPopup("team");
-      focusAction("team-enabled", true);
-    } else openPopup("newbot");
+    const hasTeam = Boolean(cfg && cfg.host_slug && cfg.workers.length > 0);
+    if (hasTeam !== (first === "team")) openPopup(hasTeam ? "team" : "newbot", undefined, { swap: true });
+    flushRender();
+    if (hasTeam) focusAction("team-enabled", true);
   }
 
   /* The button says "write now", so the field gets the focus on a phone as well. */

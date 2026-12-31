@@ -679,7 +679,7 @@ test("the names that several parts of the page share keep their arguments", () =
     taskById: "id", historyOf: "key", loadConversation: "key", loadOlder: "key", draftOf: "key", keepDraft: "key, change",
     ensureChannelSession: "name", setConnection: "next",
     buildConfirmCard: "task, compactMode", buildRunCard: "run, where", buildSessionCard: "s", buildChannelCard: "ch",
-    buildStarters: "box, cfg", missingForCode: "readOnly, gap", openBotEditor: "slug, focusField, forCode", openInspector: "taskId, triggerEl"
+    missingForCode: "readOnly, gap", openBotEditor: "slug, focusField, forCode", openInspector: "taskId, triggerEl"
   })) assert.equal(js.match(new RegExp(`\\n  (?:async )?function ${name}\\((.*?)\\) \\{`))?.[1], args, name);
 });
 

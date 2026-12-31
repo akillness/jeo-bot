@@ -746,12 +746,8 @@
   /* --- Pages with a form --- */
   /* The starter bots stand above the form for an own bot. It waits for them, or it would jump down. */
   function renderNewBot() {
+    dom.botCreateForm.hidden = !teamUi.page && !teamUi.loadError;
     renderStarterBots();
-    const waits = !teamUi.page && !teamUi.loadError;
-    dom.botCreateForm.hidden = waits;
-    if (!waits) return;
-    renderedSigs.delete(dom.starterBots);
-    dom.starterBots.appendChild(makeWaitLine(t("teamLoading")));
   }
 
   PAGES.newbot = {

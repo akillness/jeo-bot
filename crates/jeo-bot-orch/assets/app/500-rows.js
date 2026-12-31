@@ -576,7 +576,7 @@
     const tasks = Array.from(state.tasksById.values()).filter(function (task) { return !isTeamTask(task); }).map(function (task) {
       return {
         at: safeStr(task.updated_at || task.created_at), key: chatOf(task), row: place(task), id: "turn:" + task.id,
-        asked: safeStr(task.prompt || task.title), said: safeStr(task.result_text),
+        asked: safeStr(task.prompt || task.title), said: isTestLine(safeStr(task.result_text), task.bot_slug) ? t("testDone") : safeStr(task.result_text),
         works: task.state === "running" || task.state === "queued", isAnswer: task.state === "done" || task.state === "failed"
       };
     });

@@ -262,27 +262,17 @@
     syncModalInert();
   }
 
-  function recomputeCountsFallback() {
-    const c = { queued: 0, running: 0, needs_confirm: 0, done: 0, failed: 0, cancelled: 0 };
-    state.tasksById.forEach(function (task) {
-      if (task && c[task.state] !== undefined) c[task.state] += 1;
-    });
-    return c;
-  }
-
+  /* Only the server can count: the page never has all tasks. */
   function applyCounts(counts) {
-    if (counts && typeof counts === "object") {
-      state.counts = {
-        queued: Number(counts.queued || 0),
-        running: Number(counts.running || 0),
-        needs_confirm: Number(counts.needs_confirm || 0),
-        done: Number(counts.done || 0),
-        failed: Number(counts.failed || 0),
-        cancelled: Number(counts.cancelled || 0)
-      };
-    } else {
-      state.counts = recomputeCountsFallback();
-    }
+    if (!counts || typeof counts !== "object") return;
+    state.counts = {
+      queued: Number(counts.queued || 0),
+      running: Number(counts.running || 0),
+      needs_confirm: Number(counts.needs_confirm || 0),
+      done: Number(counts.done || 0),
+      failed: Number(counts.failed || 0),
+      cancelled: Number(counts.cancelled || 0)
+    };
   }
 
   function pruneTerminalTasks() {
@@ -446,8 +436,7 @@
       }
       pruneTerminalTasks();
     }
-    if (payload.counts) applyCounts(payload.counts);
-    else if (Array.isArray(payload.tasks)) applyCounts(null);
+    applyCounts(payload.counts);
 
     if (Array.isArray(payload.sessions) || Array.isArray(payload.channels) || Array.isArray(payload.rooms)) {
       state.lastOrchAt = Date.now();
@@ -480,4 +469,3 @@
       team: true
     });
   }
-

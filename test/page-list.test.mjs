@@ -217,16 +217,86 @@ test("changing a bot warns about the channels it answers in, also through a room
   assert.deepEqual(toasts, []);
 });
 
+/* Page "newbot" with two starter bots that the team does not have yet. */
+function starterPage(more = {}) {
+  const dom = { starterBots: new FakeNode("div"), botCreateForm: new FakeNode("form"), popupTitle: new FakeNode("h2") };
+  const templates = ["nubi", "tok"].map((id) => ({ id, name_en: id, name_ko: id, title_en: "", title_ko: "", description: "", avatar: "" }));
+  const team = { enabled: false, host_slug: "", workers: [] };
+  const teamUi = { page: null, loadError: "", base: team, draft: null, starters: null, busy: new Set(), live: null };
+  const steps = [];
+  const popup = { layers: [{ name: "newbot" }] };
+  const top = () => popup.layers.at(-1)?.name;
+  const { page, texts } = pageParts([
+    ...BASICS, "renderNewBot", "makeWaitLine", "teamConfig", "openStarters", "chosenStarters", "buildStarter", "buildStarterPart", "renderStarterBots",
+    "nameControl", "reconcileChildren", "addStarters", "openStarterBots"
+  ], {
+    dom, teamUi, popup, state: { lang: "en" }, renderedSigs: new WeakMap(), captureActionFocus: () => () => {}, isPage: (name) => top() === name,
+    cardHead: (title) => Object.assign(new FakeNode("div"), { text: title }), localHalf: (text) => text, isTeamDirty: () => false,
+    takeTeamConfig: (config) => { teamUi.base = config; }, loadTeam: async () => { teamUi.page ??= { templates }; }, showToast() {}, renderTeamView() {}, flushRender() {},
+    apiFetch: async (path, { body }) => { steps.push(["add", ...body.ids]); return { ok: true, status: 200, data: { config: { ...team, host_slug: "nubi", workers: [{ slug: "tok" }] }, workers: [] } }; },
+    openPopup: (name, _arg, opts) => { steps.push([opts?.swap ? "swap" : "open", name]); if (opts?.swap) popup.layers.pop(); popup.layers.push({ name }); },
+    backPopup: () => { steps.push(["back"]); popup.layers.pop(); }, focusAction: (action) => { steps.push(["focus", action]); }, ...more
+  });
+  return { page, texts, dom, teamUi, templates, popup, steps, team, ticks: () => dom.starterBots.all((n) => n.type === "checkbox"), add: () => dom.starterBots.action("starters-add") };
+}
+
 test("the form for an own bot waits for the starter bots above it", () => {
-  const dom = { starterBots: new FakeNode("div"), botCreateForm: new FakeNode("form") };
-  const teamUi = { page: null, loadError: "" };
-  const { page, texts } = pageParts([...BASICS, "renderNewBot", "makeWaitLine"], { dom, teamUi, renderedSigs: new Map(), renderStarterBots: () => page.clearNode(dom.starterBots) });
+  const { page, texts, dom, teamUi } = starterPage();
   const draw = () => { page.renderNewBot(); return [dom.starterBots.textContent, dom.botCreateForm.hidden]; };
   assert.deepEqual([draw(), draw()], [[texts.teamLoading, true], [texts.teamLoading, true]]);
   teamUi.loadError = "no answer";
   assert.deepEqual(draw(), ["", false], "without the starter bots it can be used all the same");
-  Object.assign(teamUi, { page: {}, loadError: "" });
+  Object.assign(teamUi, { page: { templates: [] }, loadError: "" });
   assert.deepEqual(draw(), ["", false]);
+});
+
+test("a starter bot keeps its row while others are ticked or something comes in live", () => {
+  const { page, texts, teamUi, templates, team, ticks, add } = starterPage();
+  teamUi.page = { templates };
+  page.renderNewBot();
+  const [nubi, tok, button] = [...ticks(), add()];
+  const now = () => [...ticks().map((n) => n.checked), add().textContent, add().disabled];
+  const word = (n) => texts.teamStarterAdd.replace("{n}", n);
+  assert.deepEqual(now(), [true, true, word(2), false], "a new team gets all of them");
+  for (const tick of [nubi, tok]) { tick.checked = false; tick.listeners.change(); }
+  assert.deepEqual(now(), [false, false, word(0), true]);
+  tok.checked = true;
+  tok.listeners.change();
+  assert.deepEqual(now(), [false, true, word(1), false]);
+  // Somebody else brought the first one into the team.
+  teamUi.base = { ...team, workers: [{ slug: "nubi" }] };
+  page.renderNewBot();
+  assert.deepEqual([ticks(), add()], [[tok], button], "the same elements, so a press and the focus stay");
+  assert.deepEqual(now(), [true, word(1), false]);
+});
+
+test("after the starter bots the page leads on to the team and its switch", async () => {
+  const first = starterPage();
+  first.teamUi.page = { templates: first.templates };
+  await first.page.addStarters(["nubi", "tok"]);
+  assert.deepEqual(first.steps, [["add", "nubi", "tok"], ["swap", "team"], ["focus", "team-enabled"]]);
+  const fromTeam = starterPage();
+  fromTeam.teamUi.page = { templates: fromTeam.templates };
+  fromTeam.popup.layers.unshift({ name: "team" });
+  await fromTeam.page.addStarters(["tok"]);
+  assert.deepEqual(fromTeam.steps, [["add", "tok"], ["back"]], "whoever came from the team goes back there");
+});
+
+test("the first steps open their page at once, before the team is loaded", async () => {
+  const start = async (live, base, more) => {
+    const field = starterPage(more);
+    field.popup.layers.length = 0;
+    Object.assign(field.teamUi, { live, base: { ...field.team, ...base } });
+    const done = field.page.openStarterBots();
+    const atOnce = field.steps.splice(0);
+    await done;
+    return [atOnce, field.steps];
+  };
+  const members = { host_slug: "jeo", workers: [{ slug: "tok" }] };
+  assert.deepEqual(await start(null, {}), [[["open", "newbot"]], []]);
+  assert.deepEqual(await start({ host_slug: "jeo" }, members), [[["open", "team"]], [["focus", "team-enabled"]]]);
+  assert.deepEqual(await start({ host_slug: "jeo" }, { host_slug: "jeo" }), [[["open", "team"]], [["swap", "newbot"]]], "a host without members");
+  assert.deepEqual(await start(null, members), [[["open", "newbot"]], [["swap", "team"], ["focus", "team-enabled"]]]);
 });
 
 test("a slug that cannot be used is explained at its field", async () => {
@@ -321,6 +391,8 @@ test("each bot, group and channel has its row, and the row leads to it", () => {
   state.rooms[0].last_message.text = "[dry-run:nubi] would run";
   const textOf = (key) => rows().find((row) => row.key === key).text;
   assert.deepEqual([textOf("bot:jeo"), textOf("room:r1")], [texts.testDone, `nubi: ${texts.testDone}`]);
+  state.tasksById.set(2, task(2, "2026-01-03", { session_id: "s1", result_text: "[dry-run] Planned coding run: codex exec" }));
+  assert.deepEqual([textOf("bot:jeo"), page.loadedMessages().find((item) => item.id === "turn:2").said], [texts.testDone, texts.testDone], "the search does not find the line of the program either");
   // Before any message the bot that leads the team stands first, and not where its name puts it.
   state.tasksById.clear();
   state.rooms.length = 0;

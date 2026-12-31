@@ -396,7 +396,8 @@
       if (sig !== null) build(slot);
       restoreFocus();
     };
-    fill(byId("plus-model-info"), "", function (slot) { slot.appendChild(explain(dom.modeSelect, t("plusModel"), "tipModel")); });
+    const tip = hasRouter() ? "tipModel" : "tipModelNoDefault";
+    fill(byId("plus-model-info"), tip, function (slot) { slot.appendChild(explain(dom.modeSelect, t("plusModel"), tip)); });
 
     const locked = Boolean(bot) && bot.access_mode === "readonly";
     fill(dom.plusFilesSlot, talks && bot ? [mine.files, locked, state.isOwner, Boolean(bot.coding_workspace), bot.slug] : null, function (slot) {

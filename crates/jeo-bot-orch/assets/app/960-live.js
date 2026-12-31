@@ -16,8 +16,7 @@
     if (eventName === "task_update" || eventName === "needs_confirm") {
       if (payload.task) upsertTask(payload.task);
       if (payload.task && payload.event) appendTaskEvent(payload.task.id, payload.event);
-      if (payload.counts) applyCounts(payload.counts);
-      else applyCounts(null);
+      applyCounts(payload.counts);
       scheduleRender({
         sidebar: true,
         topbar: true,
@@ -377,7 +376,7 @@
       for (let i = 0; i < res.data.tasks.length; i += 1) upsertTask(res.data.tasks[i], true);
       pruneTerminalTasks();
     }
-    if (res.data && res.data.counts) applyCounts(res.data.counts);
+    if (res.data) applyCounts(res.data.counts);
     renderAll(true);
     return true;
   }

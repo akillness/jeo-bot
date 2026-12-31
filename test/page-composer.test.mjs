@@ -174,6 +174,21 @@ test("a post goes out only by a click on the button Post", async () => {
   assert.equal(composer({ chat: "bot:nubi" }).row("plus:post"), undefined);
 });
 
+test("a post into a channel that nobody has written to makes its conversation once and goes there", async () => {
+  const asked = [];
+  const field = composer({ chat: "channel:ops", ensureChannelSession: async (name) => { asked.push(name); return "c1"; }, answer: () => ({ result: { dry_run: false } }) });
+  field.row("plus:post").click();
+  field.type("Release at 5");
+  await field.click();
+  assert.deepEqual(asked, ["ops"]);
+  assert.deepEqual(field.sent().filter((call) => call[0] !== "place"), [["sessions/c1/dispatch", { prompt: "Release at 5", action: "send", dry_run: false }], ["toast", field.texts.sessionToastDispatched]]);
+  assert.equal(field.state.selectedSessionId, "c1", "the next one goes to the same conversation");
+  field.page.choose({ post: true });
+  field.type("Moved to 6");
+  await field.click();
+  assert.deepEqual([asked.length, field.sent()[0][0]], [1, "sessions/c1/dispatch"]);
+});
+
 test("the list of models begins with how the bot is set, and lists only what is connected", () => {
   const { page, dom, options, set, state } = composer();
   assert.deepEqual(options(dom.modeSelect), [
@@ -210,7 +225,10 @@ test("without a router the list offers nothing that needs one", () => {
   assert.deepEqual(show({ configured: false, routes: [] }), []);
   assert.equal(options(dom.modeSelect).includes(texts.groupProfiles), false, "and no empty heading");
   assert.deepEqual(show({ configured: true, routes: [] }), ["router:default", "router:fast", "router:cheap", "router:night"]);
+  const bubble = () => { page.renderPlus(); return dom["plus-model-info"].textContent; };
+  assert.equal(bubble(), texts.tipModel);
   show({ configured: false });
+  assert.equal(bubble(), texts.tipModelNoDefault, "why they are missing is said only then");
   set("bot:memo");
   drafts["bot:memo"] = { text: "", mode: "router:cheap" };
   assert.deepEqual(show({ configured: false }), ["router:cheap"], "what is chosen stays in sight");
