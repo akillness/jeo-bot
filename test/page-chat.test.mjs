@@ -30,6 +30,7 @@ test("the first steps show what is left, lead there and can be hidden", () => {
   assert.equal(box.hidden, false);
   assert.deepEqual(done(), [false, false, false]);
   assert.equal(box.action("start-talk").disabled, true, "there is nobody to talk to yet");
+  assert.match(box.textContent, /Choose who should help you/);
   box.action("start-ai").click();
   box.action("start-bots").click();
 
@@ -44,10 +45,11 @@ test("the first steps show what is left, lead there and can be hidden", () => {
   state.apiProviders = [];
 
   state.agents = { agents: [{ agent: "codex", logged_in: true }] };
-  bots.push("jeo");
+  bots.push("jeo", "nubi");
   teamUi.live = { enabled: false, host_slug: "jeo", runs: [] };
   page.renderStartSteps();
   assert.deepEqual(done(), [true, false, false], "the team is not on yet");
+  assert.match(box.textContent, /Switch on the team.*Turn on "Use the team" and save\. Then JEO/, "the bots are here, so the button leads to the team");
   assert.match(box.textContent, /Talk to JEO/);
   box.action("start-talk").click();
   assert.deepEqual(opened, ["ai", "bots", "jeo"]);

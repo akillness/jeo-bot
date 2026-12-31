@@ -24,12 +24,12 @@
     const bot = host && findBot(host) ? host : state.selectedBot;
     // Bots of one's own are as good as the starter bots. A chosen team still has to be switched on.
     const own = !host && state.bots.length > 0;
+    const bots = Boolean(host) && state.bots.length > 1
+      ? { title: t("startTeam"), hint: tf("startTeamHint", { team: t("teamOn"), name: botName(host) }), button: t("startTeamBtn") }
+      : { title: t(own ? "startOwnBot" : "startBots"), hint: t("startBotsHint"), button: t("startBotsBtn") };
     return [
       { id: "ai", done: anAiIsConnected(), title: t("startAi"), hint: t("startAiHint"), button: t("startAiBtn"), open: openAiSetup },
-      {
-        id: "bots", done: own || Boolean(teamHostSlug()), title: t(own ? "startOwnBot" : "startBots"),
-        hint: tf("startBotsHint", { team: t("teamOn") }), button: t("startBotsBtn"), open: openStarterBots
-      },
+      { id: "bots", done: own || Boolean(teamHostSlug()), title: bots.title, hint: bots.hint, button: bots.button, open: openStarterBots },
       {
         id: "talk", done: hasRealAnswer(), blocked: !bot,
         title: tf("startTalk", { name: bot ? botName(bot) : t("startHostName") }),
