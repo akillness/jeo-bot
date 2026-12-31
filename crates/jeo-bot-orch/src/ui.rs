@@ -5372,8 +5372,14 @@ fn handle_ui_code(
         }
     }
 
+    // `~/app` may be typed here as in the bot editor. What is no whole path fails the check below.
+    let typed_workspace = raw_workspace.map(|raw| {
+        bot_folders::whole_path(raw, bot_folders::user_home().as_deref())
+            .map_or_else(|| raw.to_string(), |p| p.to_string_lossy().into_owned())
+    });
     // The browser only ever sees a redacted session workspace, so the stored path is the default here.
-    let ws_raw = raw_workspace
+    let ws_raw = typed_workspace
+        .as_deref()
         .or(session
             .as_ref()
             .and_then(|s| s.workspace.as_deref())
@@ -18421,6 +18427,39 @@ esac"#,
             "{json}"
         );
         assert_eq!(plan["model"], "gemini-4-neon-high", "{json}");
+        ui.stop();
+    }
+
+    /// The same words as in the bot editor, and the same checks as for a whole path.
+    #[test]
+    #[cfg(unix)]
+    fn a_coding_folder_may_start_with_the_home_folder() {
+        let ui = AgentUi::start("code-tilde");
+        let ws = ui.base.join("ws-tilde");
+        fs::create_dir_all(&ws).unwrap();
+        let run = |folder: &str| {
+            ui.post(
+                "/api/ui/code",
+                &json!({ "bot": "sec", "prompt": "x", "agent": "agy", "dry_run": true, "workspace": folder }),
+            )
+        };
+        // From the home folder up to `/`, so that nothing is made in a real home.
+        let home = fs::canonicalize(bot_folders::user_home().unwrap()).unwrap();
+        let up = "../".repeat(home.components().count());
+        let (status, json) = run(&format!("~/{up}{}", ws.display()));
+        assert_eq!(status, 200, "{json}");
+        let shown = json["result"]["plan"]["workspace"].as_str().unwrap();
+        assert!(shown.contains("ws-tilde"), "{json}");
+
+        for (folder, why) in [
+            ("~/", "home directory"),
+            ("~", "home directory"),
+            ("~nobody/app", "cannot canonicalize"),
+        ] {
+            let (status, json) = run(folder);
+            assert_eq!(status, 400, "{folder}: {json}");
+            assert!(json["error"].as_str().unwrap().contains(why), "{json}");
+        }
         ui.stop();
     }
 
