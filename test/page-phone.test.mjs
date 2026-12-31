@@ -313,3 +313,17 @@ test("a page under an address that is no longer the saved one says so", () => {
     assert.match(page.extractErrMsg({ error: "invalid_host" }, 403), sentence);
   }
 });
+
+test("a field that is edited keeps its part of the page, a switch shows at once what the server took", () => {
+  const field = { type: "text" };
+  const lever = { type: "checkbox" };
+  const node = { contains: (one) => one === field || one === lever };
+  const document = { activeElement: field };
+  const state = { pressedTarget: null };
+  const { page } = pageParts(["isBlockHeld"], { document, state, holdsBubble: () => false, isCardHeld: () => true });
+  assert.equal(page.isBlockHeld(node), true);
+  document.activeElement = lever;
+  assert.equal(page.isBlockHeld(node), false);
+  state.pressedTarget = lever;
+  assert.equal(page.isBlockHeld(node), true, "not while it is pressed");
+});

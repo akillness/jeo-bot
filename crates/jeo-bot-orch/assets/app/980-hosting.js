@@ -696,6 +696,13 @@
     return row;
   }
 
+  /* A switch has nothing typed in it: it has to show at once what the server took. */
+  function isBlockHeld(node) {
+    const active = document.activeElement;
+    if (holdsBubble(node)) return true;
+    return active && active.type === "checkbox" && node.contains(active) && !node.contains(state.pressedTarget) ? false : isCardHeld(node);
+  }
+
   /* The parts of a page, each drawn again only when what it shows has changed, and never while a field
      in it is edited, something in it is pressed or its bubble is read. `block`: {key, sig, build}.
      When the control with the focus is gone, `fallback` takes it: else a keyboard would start over. */
@@ -703,7 +710,7 @@
     const had = box.contains(document.activeElement);
     const held = new Map();
     Array.from(box.children).forEach(function (node) {
-      if (isCardHeld(node) || holdsBubble(node)) held.set(node.getAttribute("data-node-key"), renderedSigs.get(node));
+      if (isBlockHeld(node)) held.set(node.getAttribute("data-node-key"), renderedSigs.get(node));
     });
     let late = false;
     reconcileChildren(box, blocks, function (block) { return block.key; }, function (block) {

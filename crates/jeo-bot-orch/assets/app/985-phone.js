@@ -160,6 +160,7 @@
       phoneTryNow: "Try now",
       phoneRemoved: "This phone is not connected any more. Scan a new code on the computer.",
       phoneRemovedDevice: "This device is not connected any more. Scan a new code on the computer, or type it here.",
+      navThisPhoneDevice: "This device",
       phoneHere: "This device is a window to your computer. The bots and the files are there.",
       phoneUntil: "Signed in until {date}",
       phoneBadge: "Show the number on the icon",
@@ -337,6 +338,7 @@
       phoneTryNow: "지금 다시 시도",
       phoneRemoved: "이 휴대폰의 연결이 끝났습니다. 컴퓨터에서 새 코드를 스캔하세요.",
       phoneRemovedDevice: "이 기기의 연결이 끝났습니다. 컴퓨터에서 새 코드를 스캔하거나 여기에 입력하세요.",
+      navThisPhoneDevice: "이 기기",
       phoneHere: "이 기기는 컴퓨터를 보여 주는 창입니다. 봇과 파일은 컴퓨터에 있습니다.",
       phoneUntil: "{date}까지 로그인 유지",
       phoneBadge: "아이콘에 숫자 표시",
@@ -425,6 +427,8 @@
     if (net.starting && connection.shown && !(signIn.screen === "connecting" && connection.state === "lost")) showSignIn("wait");
     const box = dom.connectionLine;
     const note = connectionNote();
+    // A question that failed for the same reason has said it already.
+    if (note && note[0] === "lost") dropToast(note[1]);
     const sig = note ? note.slice(0, 3).join("|") : "";
     if ((renderedSigs.get(box) || "") === sig) return;
     renderedSigs.set(box, sig);
@@ -1064,7 +1068,7 @@
 
   PAGES.phone = {
     size: "page", node: "pg-phone", tip: "tipPhone", marks: [],
-    title: function () { return t(state.isOwner ? "navPhone" : "navThisPhone"); },
+    title: function () { return state.isOwner ? t("navPhone") : deviceText("navThisPhone"); },
     open: openPhonePage,
     draw: renderPhone
   };
