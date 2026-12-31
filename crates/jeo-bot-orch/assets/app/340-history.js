@@ -3,7 +3,6 @@
   const HISTORIES_KEPT = 5;
   const HISTORY_PAGE = 50;
   const HISTORY_AGAIN_MS = 10000;
-  const HISTORY_WAIT_MS = 8000;
 
   /* The conversations that were opened last, whole as the server gave them: chat key -> store. Never in
      `state.tasksById` or `teamUi.runs`: every new live connection empties the first, and both drop what
@@ -105,7 +104,7 @@
     if (!store) {
       store = {
         tasks: new Map(), runs: new Map(), more: false, next: "", state: "loading",
-        older: "", asked: null, source: null, seenTo: "", notBefore: 0, blocks: false
+        older: "", asked: null, source: null, seenTo: "", notBefore: 0
       };
       state.histories.set(key, store);
       if (state.histories.size > HISTORIES_KEPT) state.histories.delete(state.histories.keys().next().value);
@@ -125,14 +124,12 @@
       res.data.runs.forEach(function (run) { wholeRuns.add(run); });
       putNewest(store, res.data);
       store.state = "ready";
-      store.blocks = false;
       store.source = state.sseSource;
     } else {
       if (first) store.state = "failed";
       store.source = null;
       store.notBefore = Date.now() + HISTORY_AGAIN_MS;
       window.setTimeout(function () { showHistory(key, false); }, HISTORY_AGAIN_MS + 100);
-      await loadLastOf(key, store);
     }
     showHistory(key, first);
     return historyOf(key);
@@ -152,15 +149,6 @@
     page.tasks.forEach(function (task) { store.tasks.set(task.id, task); });
     page.runs.forEach(function (run) { store.runs.set(run.id, newerRun(store.runs.get(run.id), run)); });
     if (times.length > 0) store.seenTo = times[times.length - 1];
-  }
-
-  /* Without the old messages: at least the last one, so that an answer can go on from it. */
-  async function loadLastOf(key, store) {
-    const sess = getSessionById(key);
-    const id = sess ? Number(sess.last_task_id || 0) : 0;
-    if (!id || taskById(id)) return;
-    const res = await apiFetch("/api/ui/tasks/" + id);
-    if (res.ok && res.data && res.data.task && !isTeamTask(res.data.task)) store.tasks.set(id, res.data.task);
   }
 
   /* Messages that were loaded later are not news: a screen reader does not read them. */
@@ -216,19 +204,6 @@
     if (store.tasks.size + store.runs.size === 0) store.state = "loading";
     loadConversation(key);
     showHistory(key, false);
-  }
-
-  /* Before a message goes out: without the old messages the bot would answer as if nothing had been
-     said. Waits a few seconds for them. False: do not send, the line above the field says why. */
-  async function conversationReady(key) {
-    const known = state.histories.get(key);
-    if (!hasHistory(key) || (known && known.state === "ready") || state.parentCleared || state.replyParentId !== null) return true;
-    await Promise.race([loadConversation(key), new Promise(function (done) { window.setTimeout(done, HISTORY_WAIT_MS); })]);
-    const store = state.histories.get(key);
-    const ready = !store || store.state === "ready" || resolveComposerParentId() !== null;
-    if (store) store.blocks = !ready;
-    scheduleRender({ topbar: true, chat: true });
-    return ready;
   }
 
   /* The server does not have this task any more. */

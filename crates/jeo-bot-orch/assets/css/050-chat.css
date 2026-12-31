@@ -92,10 +92,6 @@
   gap: 10px;
 }
 
-.thread-turn:has(.coding-plan-card[hidden]) {
-  display: none;
-}
-
 .thread-time {
   align-self: center;
   font-size: 12.5px;
@@ -126,12 +122,12 @@
   max-width: 92%;
 }
 
-/* The card of the team, the plan and a question need the room. */
-.msg-row-with-avatar:has(.confirm-card, .team-run, .team-work, .coding-plan-card) {
+/* The card of the team and a question need the room. */
+.msg-row-with-avatar:has(.confirm-card, .team-run, .team-work) {
   max-width: 100%;
 }
 
-.msg-row-with-avatar:has(.confirm-card, .team-run, .team-work, .coding-plan-card) .msg-row {
+.msg-row-with-avatar:has(.confirm-card, .team-run) .msg-row {
   flex: 1 1 auto;
 }
 
@@ -354,9 +350,25 @@
   color: var(--accent);
 }
 
-.team-line {
+.team-work-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.team-stop {
   display: inline-flex;
   flex-wrap: wrap;
+  gap: 6px;
+}
+
+.team-parts + .team-work-foot {
+  margin-top: 12px;
+}
+
+.team-line {
+  display: inline-flex;
   align-items: center;
   min-height: 32px;
   padding: 2px 6px;
@@ -366,10 +378,16 @@
   color: var(--text-muted);
   font-size: 13px;
   text-align: left;
-  white-space: pre-wrap;
+}
+
+@media (max-width: 768px), (pointer: coarse) {
+  .team-line {
+    min-height: 44px;
+  }
 }
 
 .team-line .svg-icon {
+  flex-shrink: 0;
   width: 14px;
   height: 14px;
   margin-left: 4px;

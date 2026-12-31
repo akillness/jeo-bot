@@ -226,7 +226,7 @@ test("a question that has just appeared does not take a tap that was meant for s
 });
 
 test("a message from a channel does not stand on the side of the owner", () => {
-  const dom = Object.fromEntries(["roomStatusBar", "roomMentionChips", "threadScroll", "chatConfirmBanner", "codingPlanCard", "threadList"].map((n) => [n, new FakeNode("div")]));
+  const dom = Object.fromEntries(["roomStatusBar", "roomMentionChips", "threadScroll", "chatConfirmBanner", "threadList"].map((n) => [n, new FakeNode("div")]));
   for (const lang of ["en", "ko"]) {
     const tasks = new Map();
     ["queued", "running", "needs_confirm", "done", "failed", "cancelled"].forEach((name, i) => {
@@ -237,9 +237,9 @@ test("a message from a channel does not stand on the side of the owner", () => {
       ...BASICS, "renderThread", "drawThread", "withTimes", "needsTime", "chatTime", "buildTimeRow", "buildTaskTurn", "buildTaskAnswer", "buildAsked",
       "buildSaid", "isChannelTask", "isTeamRun", "isTestOnly", "taskSig", "unique"
     ], {
-      state: { notices: new Map(), pendingConfirm: new Set(), pendingCancel: new Set(), lang }, teamUi: {}, dom, renderedSigs: new WeakMap(), planChats: new WeakMap(),
+      state: { notices: new Map(), pendingConfirm: new Set(), pendingCancel: new Set(), lang }, teamUi: {}, dom, renderedSigs: new WeakMap(),
       getSelectedBotObj: () => ({ slug: "ops" }), getActiveSession: () => null, currentChatKey: () => "bot:ops",
-      historyOf: () => ({ tasks, runs: new Map(), more: false, state: "ready" }), holdPlace: (_end, change) => change(), threadNodeOf: () => null, planEntry: () => [],
+      historyOf: () => ({ tasks, runs: new Map(), more: false, state: "ready" }), holdPlace: (_end, change) => change(), threadNodeOf: () => null,
       isTeamTask: () => false, findBot: () => null, isTerminalState: () => false, withAvatar: (_slug, row) => row,
       reconcileChildren: (box, items, key, sig, build) => { box.textContent = ""; items.forEach((item) => { assert.ok(key(item)); sig(item); box.appendChild(build(item)); }); }
     }, lang);
@@ -276,11 +276,11 @@ function historyPage(pages, more = {}) {
   const runs = [];
   const { page } = pageParts([
     ...BASICS, "applySnapshot", "upsertTask", "historyOf", "takeLive", "newerRun", "runStamp", "isSameStep", "hasHistory", "openHistory", "historyPath", "loadConversation",
-    "askNewest", "putNewest", "loadLastOf", "loadOlder", "taskById", "runById", "isTeamTask", "isChannelTask", "isTerminalState", "resolveComposerParentId", "conversationReady"
+    "askNewest", "putNewest", "loadOlder", "tryHistoryAgain", "taskById", "runById", "isTeamTask", "isChannelTask", "isTerminalState", "resolveComposerParentId"
   ], {
-    state, HISTORIES_KEPT: 5, HISTORY_PAGE: 50, HISTORY_AGAIN_MS: 10000, HISTORY_WAIT_MS: 8000, wholeRuns: new WeakSet(),
+    state, HISTORIES_KEPT: 5, HISTORY_PAGE: 50, HISTORY_AGAIN_MS: 10000, wholeRuns: new WeakSet(),
     window: { setTimeout: () => 0 }, setBots: () => {}, teamRunList: () => runs, isRunOpen: (run) => run.state === "running",
-    getSelectedBotObj: () => state.bots[0], getActiveSession: () => ({ id: "sess-old" }), getSessionById: () => ({ id: "sess-old", last_task_id: 7 }), currentChatKey: () => "sess-old",
+    getSelectedBotObj: () => state.bots[0], getActiveSession: () => ({ id: "sess-old" }), currentChatKey: () => "sess-old",
     apiFetch: async (path) => { asked.push(path); return pages.shift() ?? { ok: false, status: 500, data: {} }; }, ...more
   });
   return { page, state, asked, runs };
@@ -343,16 +343,20 @@ test("after a new live connection the open chat asks again, and a gap is never h
   assert.deepEqual(ids(), [31, 40], "what is older waits for its page, except a question");
 });
 
-test("without the old messages nothing is sent that the bot would answer as if nothing was said", async () => {
+test("messages that did not come are never shown as an empty conversation", async () => {
   const failed = { ok: false, status: 500, data: {} };
-  const last = { ok: true, status: 200, data: { task: oldTask(7) } };
-  for (const [pages, ready, parent] of [[[failed, last], true, 7], [[failed, failed], false, null], [[answer([])], true, null]]) {
-    const { page, state, asked } = historyPage(pages);
-    assert.equal(await page.conversationReady("sess-old"), ready);
-    assert.equal(page.resolveComposerParentId(), parent);
-    assert.equal(state.histories.get("sess-old").blocks, !ready);
-    if (parent) assert.equal(asked.at(-1), "/api/ui/tasks/7");
-  }
+  const { page, state } = historyPage([failed, answer([oldTask(7)], [], `${clock(7)}~t7`), failed, answer([oldTask(6)])]);
+  await page.loadConversation("sess-old");
+  assert.equal(page.historyOf("sess-old").state, "failed");
+  page.tryHistoryAgain("sess-old");
+  assert.equal(page.historyOf("sess-old").state, "loading");
+  await page.loadConversation("sess-old");
+  assert.deepEqual([page.historyOf("sess-old").state, page.historyOf("sess-old").more], ["ready", true]);
+  // The same for the older ones: what is there stays, and the button tries it again.
+  await page.loadOlder("sess-old");
+  assert.deepEqual([state.histories.get("sess-old").older, page.historyOf("sess-old").tasks.size], ["failed", 1]);
+  await page.loadOlder("sess-old");
+  assert.deepEqual([state.histories.get("sess-old").older, page.historyOf("sess-old").tasks.size], ["", 2]);
 });
 
 test("a long answer of the team is whole, also when the live list has it cut", async () => {

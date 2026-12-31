@@ -413,45 +413,50 @@
   }
 
   /* --- Work of the team --- */
-  /* While it works: who does what. */
+  /* While it works: who does what, and what the host does before and after that. */
   function buildTeamWork(run) {
-    const box = el("div", "msg-bubble team-work");
-    const list = el("ul", "team-parts");
-    const add = function (slug, title, word, working) {
-      const row = el("li", "team-part-row");
-      row.appendChild(slug ? makeBotAvatar(slug, "is-sm") : el("span", "bot-avatar is-sm team-no-bot", "?"));
-      const text = el("span", "team-part-text");
-      text.appendChild(el("strong", "", slug ? botName(slug) : t("teamItemNoBot")));
-      if (title) text.appendChild(el("span", "team-part-title", title));
-      row.appendChild(text);
-      const side = el("span", "team-part-state" + (working ? " is-working" : ""));
-      if (working) side.appendChild(makeDots());
-      side.appendChild(el("span", "", word));
-      row.appendChild(side);
-      list.appendChild(row);
-    };
-    const words = { waiting: "partNext", queued: "partNext", running: "stWorking" };
-    run.items.forEach(function (item) {
-      add(item.worker_slug, item.title, t(words[item.state] || "teamItem_" + item.state), item.state === "running");
-    });
-    if (run.state !== "running") add(run.host_slug, "", t("teamRun_" + run.state), true);
-    box.appendChild(list);
+    const box = el("div", "msg-bubble " + (run.items.length > 0 ? "team-work" : "is-open"));
+    if (run.items.length > 0) {
+      const list = el("ul", "team-parts");
+      const words = { waiting: "partNext", queued: "partNext", running: "stWorking" };
+      run.items.forEach(function (item) {
+        const working = item.state === "running";
+        const row = el("li", "team-part-row");
+        row.appendChild(item.worker_slug ? makeBotAvatar(item.worker_slug, "is-sm") : el("span", "bot-avatar is-sm team-no-bot", "?"));
+        const text = el("span", "team-part-text");
+        text.appendChild(el("strong", "", item.worker_slug ? botName(item.worker_slug) : t("teamItemNoBot")));
+        text.appendChild(el("span", "team-part-title", item.title));
+        row.appendChild(text);
+        const side = el("span", "team-part-state" + (working ? " is-working" : ""));
+        if (working) side.appendChild(makeDots());
+        side.appendChild(el("span", "", t(words[item.state] || "teamItem_" + item.state)));
+        row.appendChild(side);
+        list.appendChild(row);
+      });
+      box.appendChild(list);
+    }
 
     const busy = teamUi.busy.has(run.id);
     const asked = teamUi.cancelAsk === run.id;
-    const row = el("div", "msg-buttons");
-    row.appendChild(makeButton("run-cancel:" + run.id, (asked ? "btn-danger" : "btn-ghost") + " btn-xs", t(asked ? "teamCancelSure" : "stop"), function () {
+    const row = el("div", "team-work-foot");
+    if (run.state !== "running") {
+      row.appendChild(makeDots());
+      row.appendChild(el("span", "msg-word", t("teamRun_" + run.state)));
+    }
+    const buttons = el("span", "team-stop");
+    buttons.appendChild(makeButton("run-cancel:" + run.id, (asked ? "btn-danger" : "btn-ghost") + " btn-xs", t(asked ? "teamCancelSure" : "stop"), function () {
       if (!asked) { teamUi.cancelAsk = run.id; refreshRuns(); return; }
       teamUi.cancelAsk = null;
       postRun(runPath(run.id, "/cancel"), { reason: t("teamCancelReason") }, run.id, "");
     }, busy));
     if (asked) {
-      row.appendChild(makeButton("run-keep:" + run.id, "btn-ghost btn-xs", t("teamCancelKeep"), function () {
+      buttons.appendChild(makeButton("run-keep:" + run.id, "btn-ghost btn-xs", t("teamCancelKeep"), function () {
         teamUi.cancelAsk = null;
         refreshRuns();
         focusAction("run-cancel:" + run.id);
       }));
     }
+    row.appendChild(buttons);
     box.appendChild(row);
     return box;
   }
@@ -475,13 +480,14 @@
     const words = [helpers.length === 0 ? t("howDone") : (helpers.length === 1 ? tf("helpedOne", { bot: botName(helpers[0]) }) : tf("helpedMany", { n: helpers.length }))];
     const line = makeButton("run-open:" + run.id, "", "", function () { openPopup("run", run.id, { from: line }); });
     line.className = "team-line";
-    line.appendChild(el("span", "", words[0]));
+    const text = el("span", "", words[0]);
     const bad = run.items.some(function (item) { return item.acceptance === "does_not_hold"; });
     if (bad || (run.state === "done" && !run.items.every(function (item) { return item.acceptance === "holds"; }))) {
       words.push(t(bad ? "teamChecks_does_not_hold" : "uncheckedNote"));
-      line.appendChild(document.createTextNode(" · "));
-      line.appendChild(el("span", bad ? "is-bad" : "", words[1]));
+      text.appendChild(document.createTextNode(" · "));
+      text.appendChild(el("span", bad ? "is-bad" : "", words[1]));
     }
+    line.appendChild(text);
     line.appendChild(makeSvgIcon("next", "is-sm"));
     line.setAttribute("aria-label", words.concat(helpers.length > 0 ? t("howDone") : []).join(", "));
     return line;
@@ -521,21 +527,6 @@
     button.setAttribute("aria-label", t("msgMenu") + ": " + truncate(text, 40));
     button.appendChild(makeSvgIcon("more", ""));
     return button;
-  }
-
-  /* The plan of a test run with files. Nothing of it is stored; it lives until the next message. */
-  const planChats = new WeakMap();
-  function planEntry(key) {
-    const plan = state.lastCodingPlan;
-    if (!plan || dom.codingPlanCard.hidden) return [];
-    if (!planChats.has(plan)) planChats.set(plan, key);
-    return planChats.get(plan) === key ? [{ plan: plan }] : [];
-  }
-
-  function buildPlanTurn() {
-    const turn = el("div", "thread-turn");
-    turn.appendChild(buildSaid(state.selectedBot, "", [dom.codingPlanCard], null));
-    return turn;
   }
 
   /* --- Nothing was said yet --- */
@@ -687,19 +678,16 @@
     });
     entries.forEach(function (entry) { if (isTeamRun(entry)) askWholeAnswer(entry); });
 
-    const shown = withTimes(entries).concat(planEntry(key));
+    const shown = withTimes(entries);
     if (shown.length === 0) shown.push({ empty: history.state });
     drawThread(shown, function (entry) {
       if (entry.empty) return "empty:" + key;
-      if (entry.plan) return "plan";
       return (isTeamRun(entry) ? "run:" : "turn:") + entry.id;
     }, function (entry) {
       if (entry.empty) return JSON.stringify([state.lang, entry.empty, bot.name, bot.avatar, botDescription(bot), sharesWithTeam(bot)]);
-      if (entry.plan) return state.lang + state.selectedBot;
       return isTeamRun(entry) ? state.isOwner + runSig(entry, "chat") : taskSig(entry);
     }, function (entry) {
       if (entry.empty) return entry.empty === "ready" ? buildEmptyChat(chatInfo(key), bot) : buildNoHistory(key, entry.empty === "failed");
-      if (entry.plan) return buildPlanTurn();
       return isTeamRun(entry) ? buildTeamTurn(entry) : buildTaskTurn(entry);
     }, forceScrollBottom, all.length > entries.length);
     renderWaitingLine();

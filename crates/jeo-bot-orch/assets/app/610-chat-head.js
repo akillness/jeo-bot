@@ -73,9 +73,6 @@
   /* What stands in the line: a question of another chat, then one of this chat that cannot be seen. */
   function waitingLine() {
     const here = currentChatKey();
-    const store = state.histories.get(here);
-    // Without the old messages nothing is sent, see conversationReady().
-    if (store && store.blocks) return { text: t("olderFailed"), button: t("tryAgain"), look: function () { tryHistoryAgain(here); } };
     const items = waitingItems().filter(function (item) { return item.kind !== "skill"; });
     const others = items.filter(function (item) { return item.key !== here; });
     const words = function (item) { return { n: others.length, bot: botName(item.face), title: item.title }; };
