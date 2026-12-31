@@ -117,13 +117,14 @@
 
   /* Start or stop listening. While it runs, a new choice needs a new start. */
   async function listenToChannel(ch, on, again) {
-    const poll = channelPoll(ch);
     const why = on ? whyNotRead(ch) : "";
     if (why) { showToast(why, "warn"); return false; }
+    const poll = channelPoll(ch);
     if (again && !(await channelAction(ch.name, "/listen/stop", {}, ""))) return false;
     if (!on) return channelAction(ch.name, "/listen/stop", {}, t("channelToastPollStop") + ch.name);
     const ok = await channelAction(ch.name, "/listen/start", poll, t("channelToastPollStart") + ch.name);
-    if (ok) delete state.channelPollDrafts[ch.name];
+    // Something else may have been chosen meanwhile.
+    if (ok && JSON.stringify(channelPoll(ch)) === JSON.stringify(poll)) delete state.channelPollDrafts[ch.name];
     return ok;
   }
 
@@ -133,7 +134,16 @@
     const isRunning = Boolean(ch.listener && ch.listener.running);
     const poll = channelPoll(ch);
     const keep = function (change) { state.channelPollDrafts[ch.name] = Object.assign(channelPoll(ch), change); };
-    const restart = function () { if (isRunning) busyWith(function () { return listenToChannel(ch, true, true); }); };
+    // Whether it runs, and how, is asked when it is its turn: another choice may be on its way.
+    const restart = function () {
+      busyWith(async function () {
+        const now = findChannel(ch.name);
+        const listener = (now && now.listener) || {};
+        const wants = channelPoll(now || ch);
+        const isNew = Number(listener.interval_secs) !== wants.interval_secs || Boolean(listener.dry_run) !== wants.dry_run;
+        return Boolean(listener.running) && isNew && listenToChannel(now, true, true);
+      });
+    };
 
     box.appendChild(makeSwitch("channel-listen:" + ch.name, t("aboutListen"), ["aboutListenTip", { bot: botName(ch.bot_slug) }], isRunning, function (on) {
       busyWith(function () { return listenToChannel(ch, on, false); });
@@ -195,7 +205,7 @@
   }
 
   /* What only few need: how it is set, what happened, and how to end it. */
-  function buildChannelMore(ch, busyWith) {
+  function buildChannelMore(ch, onceWith) {
     const fold = makeFold("channel:" + ch.name, el("summary", "team-fold-head", t("more")), "team-fold");
     const body = el("div", "fold-body");
     const env = ch.env_status || {};
@@ -226,11 +236,11 @@
       makeActRow("channel-test:" + ch.name, t("channelTest"), function () {
         const why = whyNotPost(ch);
         if (why) showToast(why, "warn");
-        else busyWith(function () { return channelAction(ch.name, "/test", dry, t("channelToastTested") + ch.name); });
+        else onceWith(function () { return channelAction(ch.name, "/test", dry, t("channelToastTested") + ch.name); });
       })
     ]);
     const again = makeActRow("channel-cursor:" + ch.name, t("startAgain"), function () {
-      busyWith(function () { return channelAction(ch.name, "/reset-cursor", {}, t("channelToastCursorReset") + ch.name); });
+      onceWith(function () { return channelAction(ch.name, "/reset-cursor", {}, t("channelToastCursorReset") + ch.name); });
     });
     list.appendChild(again);
     list.appendChild(explain(again, t("startAgain"), "startAgainNote"));
@@ -245,27 +255,35 @@
   function buildChannelCard(ch) {
     const card = el("div", "about-parts channel-card");
     card.setAttribute("data-channel-card", ch.name);
-    // Until the server has answered the card stays as it is. Then the switch shows what is true.
-    const busyWith = async function (work) {
+    // Until the server has answered the card stays as it is. Then the switch shows what is true. What is
+    // chosen meanwhile comes after it, or a start would meet the stop of another choice.
+    let works = 0;
+    let queue = Promise.resolve();
+    const busyWith = function (work) {
+      works += 1;
       card.setAttribute("data-busy", "1");
-      try {
-        return await work();
-      } finally {
+      queue = queue.then(work).finally(function () {
+        works -= 1;
+        if (works > 0) return;
         card.removeAttribute("data-busy");
         renderedSigs.delete(card.closest("[data-node-key]"));
         scheduleRender({ channels: true });
-      }
+      });
+      return queue;
     };
+    // A row that does something once. A double tap must not do it twice.
+    const onceWith = function (work) { if (works === 0) busyWith(work); };
     if (!isChannelConnected(ch)) card.appendChild(buildChannelProblem(ch));
     const list = el("div", "link-list");
     if (state.isOwner) list.appendChild(buildListening(ch, busyWith));
     const times = buildChannelTimes(ch);
     if (times.childNodes.length > 0) list.appendChild(times);
-    if (state.isOwner) {
+    // While it listens it looks by itself, and the server refuses a second look.
+    if (state.isOwner && !(ch.listener && ch.listener.running)) {
       const look = makeActRow("channel-poll:" + ch.name, t("aboutPollOnce"), function () {
         const why = whyNotRead(ch);
         if (why) { showToast(why, "warn"); return; }
-        busyWith(async function () {
+        onceWith(async function () {
           const id = await ensureChannelSession(ch.name);
           return Boolean(id) && dispatchSession(id, "", "poll_once");
         });
@@ -274,7 +292,7 @@
       list.appendChild(explain(look, t("aboutPollOnce"), "sessionPollOnceHint"));
     }
     if (list.childNodes.length > 0) card.appendChild(list);
-    if (state.isOwner) card.appendChild(buildChannelMore(ch, busyWith));
+    if (state.isOwner) card.appendChild(buildChannelMore(ch, onceWith));
     return card;
   }
 

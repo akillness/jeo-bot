@@ -34,6 +34,11 @@
   font-size: 13px;
 }
 
+/* The red row fills its whole height. */
+.act-row.is-asking + .form-hint {
+  margin-top: 8px;
+}
+
 .card-note {
   margin: 0;
   font-size: 13px;

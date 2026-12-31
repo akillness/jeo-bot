@@ -53,7 +53,7 @@ fn what_a_paired_phone_may_not_do_is_not_drawn_for_it() {
         ("buildFleetRoomCard", "makeLossRow(\"room-remove:\""),
         ("buildChannelCard", "buildListening(ch, busyWith)"),
         ("buildChannelCard", "makeActRow(\"channel-poll:\""),
-        ("buildChannelCard", "buildChannelMore(ch, busyWith)"),
+        ("buildChannelCard", "buildChannelMore(ch, onceWith)"),
         ("buildChannelProblem", "makeButton(\"channel-fix:\""),
         ("buildChannelProblem", "makeButton(\"channel-edit-now:\""),
         ("buildIngress", "makeButton(\"ingress-address\""),

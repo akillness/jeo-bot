@@ -120,6 +120,55 @@ test("a channel that will not answer says why and leads to the setting", () => {
   for (const action of ["channel-poll", "channel-edit", "channel-test", "channel-cursor", "channel-remove", "about-thread"]) assert.ok(buttons(card()).includes(action), action);
 });
 
+test("what is chosen for a channel runs one after the other, and a double tap counts once", async () => {
+  const running = { interval_secs: 15, dry_run: false, running: true };
+  const ch = { name: "news", kind: "slack", bot_slug: "jeo", problems: [], token_env: "NEWS_TOKEN", channel_id: "C0123456789", env_status: { token_env_set: true }, listener: running };
+  const state = { channelPollDrafts: {}, executor: {}, isOwner: true, channels: [ch] };
+  const calls = [];
+  let open = 0;
+  const { page, texts } = pageParts([...CARDS, "buildChannelCard", "buildListening", "buildChannelMore", "channelPoll", "listenToChannel", "isChannelConnected", "findChannel", "whyNotRead", "whyNotPost"], {
+    state, renderedSigs: new WeakMap(), buildChannelProblem: () => new FakeNode("div"),
+    document: { createElement: (tag) => Object.assign(new FakeNode(tag), { closest: () => null }) },
+    makeField: (_label, control) => { const field = new FakeNode("div"); field.appendChild(control); return field; },
+    makeSwitch: (action, _label, _tip, checked, onChange) => page.makeButton(action, "", "", () => onChange(!checked)),
+    makeNumber: (action, value) => Object.assign(page.makeButton(action, "", "", () => {}), { value }),
+    channelAction: async (_name, path, body) => {
+      open += 1;
+      assert.equal(open, 1, "never two at the same time");
+      calls.push(path + (body.interval_secs ? ` ${body.interval_secs} ${body.dry_run}` : ""));
+      await new Promise((done) => setTimeout(done, 2));
+      open -= 1;
+      ch.listener = { ...running, ...body, running: path === "/listen/start" };
+      return true;
+    },
+    ensureChannelSession: async () => "s1", dispatchSession: async () => { calls.push("look"); await new Promise((done) => setTimeout(done, 2)); return true; }, showToast: (text) => calls.push(text)
+  });
+  const draw = () => { const box = new FakeNode("div"); box.appendChild(page.buildChannelCard(ch)); return box; };
+  const settle = async () => { for (let i = 0; i < 12; i += 1) await new Promise((done) => setTimeout(done, 2)); return calls.splice(0); };
+  let card = draw();
+  assert.equal(card.action("channel-poll:news"), undefined, "while it listens the server refuses another look");
+  // The number is left with a click on the switch below it.
+  const secs = card.action("channel-secs:news");
+  secs.value = "7";
+  secs.listeners.change();
+  card.action("channel-dry:news").click();
+  assert.deepEqual(await settle(), ["/listen/stop", "/listen/start 7 true"], "one start has both");
+  assert.deepEqual({ ...state.channelPollDrafts }, {});
+  card = draw();
+  card.action("channel-listen:news").click();
+  assert.deepEqual(await settle(), ["/listen/stop"]);
+  card = draw();
+  card.action("channel-poll:news").click();
+  card.action("channel-poll:news").click();
+  assert.deepEqual(await settle(), ["look"]);
+  // Without a token nothing is asked of the server, and the reason stands there.
+  ch.env_status = {};
+  card = draw();
+  card.action("channel-poll:news").click();
+  card.action("channel-listen:news").click();
+  assert.deepEqual(await settle(), [1, 2].map(() => texts.channelMissing.replace("{names}", "NEWS_TOKEN")));
+});
+
 test("changing a bot warns about the channels it answers in, also through a room", async () => {
   const toasts = [];
   const problem = (bot) => ({ code: "agent_not_allowed", bot, agents: ["codex"], ready: [] });
