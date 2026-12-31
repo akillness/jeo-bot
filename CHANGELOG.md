@@ -70,6 +70,7 @@ The number keys `1` to `9` still open the same things, and `0` is new: `1` the l
 
 ### Fixed
 
+- **An AI that you have just connected answers at once.** After the page had found it, the bots could still say for up to 30 seconds that no AI is connected.
 - **A lost connection loses no message**: If the connection breaks off while you send, your text stays in the field and the page tells you to look before you send it again. When JeoBts is back, the page looks for the message itself and empties the field if it arrived.
 - **Strangers get nothing**: Over the Tailscale address, everybody whom you did not let in gets the same page for every path. Only signed Slack and Discord webhooks pass.
 - **A phone cannot move a conversation with Slack or Discord** to another channel or thread. Your next message from the computer would have gone there.

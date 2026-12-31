@@ -3540,6 +3540,13 @@ fn global_preflight_probe_cache() -> &'static Mutex<PreflightProbeCache> {
     CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+/// For tests that count on what the two caches hold: they are shared by the whole program.
+#[cfg(all(test, unix))]
+pub(crate) fn login_caches_alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AgentLoginManager {
     overrides: AgentBinaryOverrides,
@@ -3566,12 +3573,11 @@ impl AgentLoginManager {
         claude_config_dir: Option<&str>,
         active_profiles: &BTreeMap<CliAgentKind, PathBuf>,
     ) -> LoginRouterSnapshot {
-        let use_cache = !refresh
-            && self.overrides.bins.is_empty()
+        let cacheable = self.overrides.bins.is_empty()
             && self.overrides.orca_bin == DEFAULT_ORCA_BIN
             && claude_config_dir.is_none()
             && active_profiles.is_empty();
-        if use_cache {
+        if cacheable && !refresh {
             if let Some((ts, snap)) = global_login_cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -3583,7 +3589,11 @@ impl AgentLoginManager {
             }
         }
         let snap = self.discover_uncached(claude_config_dir, active_profiles);
-        if use_cache {
+        if refresh {
+            // What was found before is out of date for everybody, also for the bots that answer.
+            Self::invalidate_cache();
+        }
+        if cacheable {
             *global_login_cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), snap.clone()));
@@ -4175,6 +4185,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn mock_cli_discovery_honest_orca_mismatch_and_graceful_degradation() {
+        let _alone = login_caches_alone();
         let dir = make_stub_dir("discover");
         let agy_bin = write_exec(
             &dir,
@@ -4288,6 +4299,48 @@ esac"#,
         assert!(!snap2.orca_available);
         assert!(snap2.orca_error.is_some());
         assert!(snap2.logged_in_agents.contains(&CliAgentKind::Agy));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Looking again finds an AI that was just connected, and the bots answer with it at once.
+    #[cfg(unix)]
+    #[test]
+    fn a_refresh_ends_what_was_remembered_before() {
+        let _alone = login_caches_alone();
+        let dir = make_stub_dir("refresh");
+        let missing = dir.join("missing").to_string_lossy().to_string();
+        let codex = dir.join("codex").to_string_lossy().to_string();
+        let mut bins = AgentBinaryOverrides::default().with_orca_bin(&missing);
+        for kind in CliAgentKind::ALL {
+            bins = bins.with_bin(kind, &missing);
+        }
+        let mgr = AgentLoginManager::new(bins.with_bin(CliAgentKind::Codex, &codex));
+        let answers = || {
+            mgr.probe_single_cached_for_preflight(CliAgentKind::Codex, None, None)
+                .logged_in
+        };
+
+        let before = mgr.discover(true, None);
+        assert!(before.logged_in_agents.is_empty() && !answers());
+        *global_login_cache().lock().unwrap() = Some((Instant::now(), before.clone()));
+
+        write_exec(
+            &dir,
+            "codex",
+            r#"case "${1:-}" in
+  --version) echo "codex-cli 0.172.0";;
+  login) echo "Logged in using ChatGPT";;
+esac"#,
+        );
+        assert!(!answers(), "remembered for a while");
+        let now = mgr.discover(true, None);
+        assert_eq!(now.logged_in_agents, vec![CliAgentKind::Codex]);
+        let kept = global_login_cache().lock().unwrap().clone();
+        assert!(
+            kept.is_none_or(|(_, snap)| snap.checked_at != before.checked_at),
+            "the old list must not live on"
+        );
+        assert!(answers());
         let _ = fs::remove_dir_all(&dir);
     }
 
