@@ -362,6 +362,18 @@ test("the line above the field counts what cannot be seen, and leads to it", () 
   assert.deepEqual(looked, ["here 2", "bot:tok turn:7", "activity"]);
 });
 
+test("each of two questions in one card of the team is looked for at its own answers", () => {
+  const asked = [];
+  const run = { querySelector: (selector) => { asked.push(selector); return { closest: () => `answers of ${/\d+/.exec(selector)}` }; } };
+  const { page } = pageParts(["answerPlace"], { threadNode: (key) => (key === "run:r1" ? run : null) });
+  assert.equal(page.answerPlace({ kind: "task", id: 42, run: "r1" }), "answers of 42");
+  assert.equal(page.answerPlace({ kind: "task", id: 43, run: "r1" }), "answers of 43");
+  page.answerPlace({ kind: "team", id: "r1", run: "r1" });
+  assert.match(asked.at(-1), /run-approve:/);
+  assert.ok(!asked[0].includes("run-approve"));
+  assert.equal(page.answerPlace({ kind: "task", id: 42, run: "" }), null, "not drawn yet");
+});
+
 test("a group that could not be loaded stays open and is asked for again", async () => {
   const answers = [];
   const asked = [];

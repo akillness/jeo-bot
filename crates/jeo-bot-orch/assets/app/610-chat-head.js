@@ -58,7 +58,11 @@
   /* The place where a question of this chat is answered. */
   function answerPlace(item) {
     const node = threadNode(item.run ? "run:" + item.run : "turn:" + item.id);
-    return node ? node.querySelector(".confirm-choices, [data-action^='run-approve:'], [data-action^='item-task:']") || node : null;
+    if (!node) return null;
+    // Two parts of one run can ask at the same time: each has its own answers.
+    const button = node.querySelector(item.kind === "team" ? "[data-action^='run-approve:']"
+      : "[data-action^='confirm-choice:" + item.id + ":'], [data-action='confirm-cancel:" + item.id + "']");
+    return button ? button.closest(".confirm-choices") || button : node;
   }
 
   /* -1: scrolled out above, 1: below, 0: in sight. A finger's width of it is enough. */
@@ -108,7 +112,10 @@
   function lookHere(item) {
     showMessage(item.run ? "run:" + item.run : "turn:" + item.id);
     const node = answerPlace(item);
-    if (node && placeInThread(node) !== 0) node.scrollIntoView({ block: "nearest" });
+    const card = node && node.closest(".confirm-card");
+    // The question with its answers. If there is no room for both, the answers and the end of the question.
+    if (card) card.scrollIntoView({ block: card.offsetHeight < dom.threadScroll.clientHeight ? "center" : "end" });
+    else if (node && placeInThread(node) !== 0) node.scrollIntoView({ block: "nearest" });
   }
 
   /* To the question itself, when it is the only one and there is a conversation that shows it. */
