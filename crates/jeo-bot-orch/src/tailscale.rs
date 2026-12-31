@@ -303,12 +303,32 @@ fn places(
     found
 }
 
+/// Not everybody can put another program there: neither in this folder nor in one that a link
+/// leads to.
+fn is_in_trusted_dirs(program: &Path) -> bool {
+    let mut place = program.to_path_buf();
+    // As many links as a system follows.
+    for _ in 0..40 {
+        let Some(dir) = place.parent().filter(|dir| is_trusted_dir(dir)) else {
+            return false;
+        };
+        match std::fs::read_link(&place) {
+            Ok(to) => place = dir.join(to),
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
 /// A program file that not everybody can replace. Never a `.cmd` or `.bat`: those run in a shell.
 fn may_start(program: &Path, os: Os) -> bool {
     // A test only starts what it made itself, never the Tailscale of the person who runs it.
-    let is_test = cfg!(test) || is_test_program();
-    if is_test && !program.starts_with(std::env::temp_dir()) {
-        return false;
+    if cfg!(test) || is_test_program() {
+        let real = |path: &Path| std::fs::canonicalize(path).ok();
+        let temp = real(&std::env::temp_dir());
+        if !real(program).is_some_and(|p| temp.is_some_and(|temp| p.starts_with(temp))) {
+            return false;
+        }
     }
     let Ok(meta) = std::fs::metadata(program) else {
         return false;
@@ -328,7 +348,7 @@ fn may_start(program: &Path, os: Os) -> bool {
     };
     program.is_absolute()
         && meta.is_file()
-        && program.parent().is_some_and(is_trusted_dir)
+        && is_in_trusted_dirs(program)
         && (os != Os::Windows || is_exe())
 }
 
