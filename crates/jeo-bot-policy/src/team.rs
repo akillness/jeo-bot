@@ -303,7 +303,10 @@ fn check_phone_access(phone: &PhoneAccess, public_origin: Option<&str>) -> Resul
         return Err("owner must be empty or 32 lower-case hex characters".to_string());
     }
     if phone.host.contains(':') || public_origin != Some(phone.origin().as_str()) {
-        return Err("host and https_port must give public_origin".to_string());
+        return Err(
+            "host and https_port must give public_origin; without this block, any address is fine"
+                .to_string(),
+        );
     }
     Ok(())
 }

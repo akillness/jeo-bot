@@ -9,7 +9,7 @@
 //! - No name of another device and no account name leaves this file.
 
 use crate::service::{default_path_dirs, is_trusted_dir, safe_path_env};
-use jeo_bot_policy::sha256_hex;
+use jeo_bot_policy::{sha256_hex, strip_ansi_bidi_and_controls, validate_hosting_config};
 use jeo_bot_store::{is_test_program, BotHome, StoreError};
 use jeo_bot_types::{
     https_origin, sanitize_agent_text, HostingConfigFile, PhoneAccess, PHONE_HTTPS_PORTS,
@@ -526,12 +526,22 @@ fn read_lines(pipe: PipeReader, is_err: bool, tx: mpsc::SyncSender<(bool, String
 
 /// The first line that says something, short and without private details.
 fn clean(text: &str) -> Option<String> {
-    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let mut lines = text
+        .lines()
+        .map(|line| {
+            let start: String = line.chars().take(10 * MAX_MESSAGE_CHARS).collect();
+            strip_ansi_bidi_and_controls(&start).trim().to_string()
+        })
+        .filter(|line| !line.is_empty());
     // It warns when the command and the service have different versions.
-    let first = lines.clone().find(|l| !l.starts_with("Warning:"));
-    let line = sanitize_agent_text(first.or_else(|| lines.next())?);
-    let line = line.chars().filter(|c| !c.is_control());
-    Some(line.take(MAX_MESSAGE_CHARS).collect())
+    let is_warning = |line: &String| line.starts_with("Warning:");
+    let first = lines.next()?;
+    let line = match is_warning(&first) {
+        true => lines.find(|line| !is_warning(line)).unwrap_or(first),
+        false => first,
+    };
+    let line = sanitize_agent_text(&line);
+    Some(line.chars().take(MAX_MESSAGE_CHARS).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -543,7 +553,7 @@ fn clean(text: &str) -> Option<String> {
 struct Net {
     state: String,
     version: Option<String>,
-    /// Empty if it is not there or not a host name.
+    /// Empty if it is not there or cannot be the host of an address.
     name: String,
     ips: Vec<IpAddr>,
     /// Tailscale gets certificates for `name`.
@@ -567,7 +577,15 @@ fn read_net(raw: &str) -> Option<Net> {
     let me = &v["Self"];
     let name = me["DNSName"].as_str().unwrap_or_default();
     let name = name.trim_end_matches('.').to_ascii_lowercase();
-    let is_name = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'.';
+    // The rules of `hosting.json`, before anything is made that could not be saved.
+    let can_be_saved = |name: &String| {
+        let public_origin = Some(https_origin(name, PHONE_HTTPS_PORTS[0]));
+        validate_hosting_config(&HostingConfigFile {
+            public_origin,
+            ..HostingConfigFile::default()
+        })
+        .is_ok()
+    };
     let tagged = me["Tags"].as_array().is_some_and(|t| !t.is_empty());
     let login = v["User"][me["UserID"].to_string()]["LoginName"].as_str();
     let version: String = v["Version"]
@@ -604,9 +622,7 @@ fn read_net(raw: &str) -> Option<Net> {
             .and_then(account_key),
         phones: phones.len(),
         phones_online: phones.iter().filter(|p| p["Online"] == true).count(),
-        name: Some(name)
-            .filter(|n| n.bytes().all(is_name))
-            .unwrap_or_default(),
+        name: Some(name).filter(can_be_saved).unwrap_or_default(),
     })
 }
 
@@ -861,6 +877,13 @@ impl Seen {
 // Which state that is
 // ---------------------------------------------------------------------------
 
+/// `svc:` and a host name without dots. Anything else has no place in a command to copy.
+fn is_service_name(name: &str) -> bool {
+    let is_part = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+    name.strip_prefix("svc:")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(is_part))
+}
+
 /// What JeoBts knows about its own address.
 #[derive(Debug, Clone, Copy)]
 pub struct Own<'a> {
@@ -1001,15 +1024,15 @@ fn work_out(s: &mut PhoneStatus, seen: &Seen, own: &Own<'_>, around: &Around<'_>
             continue;
         };
         let service = match &entry.layer {
-            Layer::Service(name) => format!("--service={name} "),
-            _ => String::new(),
+            Layer::Service(name) => Some(name)
+                .filter(|name| is_service_name(name))
+                .map(|name| format!("--service={name} ")),
+            _ => Some(String::new()),
         };
         let kind = if tls { "tls-terminated-tcp" } else { "tcp" };
         s.port = Some(entry.port);
-        s.command = Some(format!(
-            "tailscale serve {service}--{kind}={} off",
-            entry.port
-        ));
+        s.command =
+            service.map(|service| format!("tailscale serve {service}--{kind}={} off", entry.port));
         return PhoneState::UnsafeForward;
     }
     if let Some(entry) = leading_here.find(|e| e.opens_page(own.port)) {
@@ -1218,7 +1241,9 @@ impl Tailscale {
         let mut seen = Seen {
             program: None,
             net: Err(Trouble::Said(None)),
-            serve: Err(Trouble::Said(None)),
+            serve: Err(Trouble::Said(Some(
+                "Tailscale is not connected".to_string(),
+            ))),
         };
         for program in self.places.iter().filter(|p| may_start(p, self.os)) {
             let net = self.ask(program, &["status", "--json"], read_net);
@@ -1281,7 +1306,9 @@ impl Tailscale {
     ) -> Result<HostingConfigFile, Box<PhoneStatus>> {
         let mut memory = self.memory();
         let failed = |status: PhoneStatus, e: StoreError| {
-            Box::new(PhoneStatus::failed(status, clean(&e.to_string())))
+            // An error about its content does not name the file.
+            let message = clean(&format!("hosting.json: {e}"));
+            Box::new(PhoneStatus::failed(status, message))
         };
         let config = home
             .load_hosting_config()
@@ -2105,11 +2132,16 @@ mod tests {
         let text = "\nWarning: client version \"1.80\" != tailscaled server version \"1.82\"\n\
                     error: \x1b[1mno\x07 for owner@example.com\nmore\n";
         let message = clean(text).unwrap();
-        assert!(message.starts_with("error: [1mno for"), "{message}");
+        assert!(message.starts_with("error: no for"), "{message}");
         assert!(!message.contains("owner@"), "{message}");
         assert_eq!(clean("Warning: old\n").as_deref(), Some("Warning: old"));
         assert_eq!(clean(&"x".repeat(999)).unwrap().len(), MAX_MESSAGE_CHARS);
         assert_eq!(clean(" \n\n"), None);
+        // Nothing that a terminal acts on, that turns the text round or that nobody sees.
+        let odd = "\x1b[0m\n\x1b]0;title\x07no\u{202e} way\u{200b}\u{9b}2J\r\n";
+        assert_eq!(clean(odd).as_deref(), Some("no way"));
+        let endless = "owner@example.com ".repeat(400_000);
+        assert_eq!(clean(&endless).unwrap().len(), MAX_MESSAGE_CHARS);
     }
 
     #[test]
