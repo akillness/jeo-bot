@@ -1222,6 +1222,14 @@ fn main() {
         ),
         ("server_busy", server::one_job_at_a_time),
         (
+            "server_typed_in",
+            server::an_address_typed_in_during_a_start_wins,
+        ),
+        (
+            "server_hangs",
+            server::a_server_that_ends_takes_a_hanging_command_along,
+        ),
+        (
             "server_failure",
             server::a_failure_stays_until_the_next_press,
         ),

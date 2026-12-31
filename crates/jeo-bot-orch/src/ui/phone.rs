@@ -59,9 +59,15 @@ impl Phone {
     pub(super) fn forget(&self, config: &HostingConfigFile) {
         let mut desk = self.desk();
         desk.failure = None;
-        if config.phone.is_none() {
+        // A job at work says itself how things stand when it is done.
+        if config.phone.is_none() && !desk.is_busy {
             desk.last = None;
         }
+    }
+
+    /// The server ends: no command takes much longer now.
+    pub(crate) fn end_soon(&self) {
+        self.tailscale.end_soon();
     }
 
     /// Waits for a `start` that is still at work. Without that, an address could stay in Tailscale

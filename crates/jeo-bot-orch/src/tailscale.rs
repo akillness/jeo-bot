@@ -22,7 +22,7 @@ use std::io::{BufRead, BufReader, PipeReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{mpsc, Mutex, MutexGuard};
+use std::sync::{mpsc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Names the program with a full path. Then only this one is used, also when it is missing.
@@ -56,6 +56,10 @@ const PASSED_ON: [&str; 22] = [
 const READ_LIMIT: Duration = Duration::from_secs(5);
 const ADD_LIMIT: Duration = Duration::from_secs(20);
 const REMOVE_LIMIT: Duration = Duration::from_secs(15);
+/// When JeoBts ends: how long a command that is at work may take, and how much longer the looks at
+/// what it did. Together it is less than `STOP_GRACE`.
+const LAST_LIMIT: Duration = Duration::from_secs(5);
+const LAST_LOOKS: Duration = Duration::from_secs(2);
 /// How long the rest of the output may take after the program has ended.
 const DRAIN_LIMIT: Duration = Duration::from_secs(2);
 /// JeoBts writes this behind the output of a program, so that nobody reads on for ever.
@@ -412,13 +416,15 @@ fn find_link(line: &str) -> Option<String> {
 }
 
 /// Runs a command until it ends, its limit is reached, or, with `stop_at_link`, it has printed a
-/// link. Whatever the reason, nothing of it is left running.
+/// link. Whatever the reason, nothing of it is left running. It does not run on after `last`, if
+/// that is set meanwhile.
 fn run(
     program: &Path,
     args: &[&str],
     env: &BTreeMap<&'static str, OsString>,
     limit: Duration,
     stop_at_link: bool,
+    last: impl Fn() -> Option<Instant>,
 ) -> std::io::Result<Ran> {
     let mut cmd = Command::new(program);
     #[cfg(unix)]
@@ -455,6 +461,7 @@ fn run(
     let mut ran = Ran::default();
     let mut has_ended = false;
     loop {
+        let end = last().map_or(end, |last| end.min(last));
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             ran.timed_out = true;
@@ -1157,6 +1164,8 @@ pub struct Tailscale {
     limit: Duration,
     answers: fn(IpAddr, u16) -> bool,
     memory: Mutex<Memory>,
+    /// Set when this program ends.
+    last: OnceLock<Instant>,
 }
 
 impl Tailscale {
@@ -1194,7 +1203,14 @@ impl Tailscale {
             limit: ADD_LIMIT,
             answers: something_answers,
             memory: Mutex::default(),
+            last: OnceLock::new(),
         }
+    }
+
+    /// JeoBts ends soon. A command that hangs must not live on without it: it could make the
+    /// address much later, when nobody expects it any more.
+    pub(crate) fn end_soon(&self) {
+        let _ = self.last.set(Instant::now() + LAST_LIMIT);
     }
 
     /// For tests: no command runs longer than `limit`, and `answers` stands in for the network.
@@ -1223,6 +1239,14 @@ impl Tailscale {
             &self.env,
             limit.min(self.limit),
             stop_at_link,
+            || {
+                let more = if stop_at_link {
+                    Duration::ZERO
+                } else {
+                    LAST_LOOKS
+                };
+                self.last.get().map(|last| *last + more)
+            },
         )
     }
 

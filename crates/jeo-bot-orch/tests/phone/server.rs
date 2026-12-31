@@ -320,6 +320,38 @@ pub fn one_job_at_a_time(root: &Root) {
     assert_eq!(c.state()["serve"], web(443, "/", &s.target()));
 }
 
+pub fn an_address_typed_in_during_a_start_wins(root: &Root) {
+    let c = root.case("server-by-hand", state(json!({})));
+    c.change(|s| s["on_add"] = json!("slow"));
+    let s = Server::start(&c);
+    assert_eq!(s.post(START, press()).0, 202);
+    let address = "https://bots.example.com";
+    assert_eq!(s.post(CONFIG, json!({ "public_origin": address })).0, 200);
+    // At once, and not when the command is done.
+    let asked = Instant::now();
+    assert_eq!(s.status()["state"], "working");
+    assert!(asked.elapsed() < Duration::from_secs(1));
+    let end = wait_for(|| Some(s.status()).filter(|s| s["state"] != "working"));
+    assert_eq!(end["state"], "failed");
+    let config = c.config();
+    assert_eq!(config.public_origin.as_deref(), Some(address));
+    assert_eq!(config.phone, None);
+    assert_eq!(c.state()["serve"].to_string(), "{}", "taken back");
+}
+
+pub fn a_server_that_ends_takes_a_hanging_command_along(root: &Root) {
+    let c = root.case("server-hangs", state(json!({})));
+    c.change(|s| s["on_add"] = json!("wait"));
+    let mut s = Server::start(&c);
+    assert_eq!(s.post(START, press()).0, 202);
+    wait_for(|| c.dir().join("beat.txt").exists().then_some(()));
+    let asked = Instant::now();
+    s.stop();
+    assert!(asked.elapsed() < Duration::from_secs(9), "before the grace");
+    c.is_quiet();
+    assert_eq!(c.config().phone, None);
+}
+
 pub fn a_failure_stays_until_the_next_press(root: &Root) {
     let c = root.case("server-failure", state(json!({})));
     c.change(|s| s["on_add"] = json!("nothing"));

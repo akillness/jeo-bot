@@ -938,6 +938,9 @@ fn serve_with_runtime(
     }
     // Refuse new connections while the open ones finish.
     drop(listener);
+    if let Some(ref ui) = runtime.ui {
+        ui.phone.end_soon();
+    }
     let stop_grace = runtime.stop_grace;
     if stop_grace.is_some() {
         if let Some(ref ui) = runtime.ui {
