@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, PipeReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -56,8 +56,10 @@ const PASSED_ON: [&str; 22] = [
 const READ_LIMIT: Duration = Duration::from_secs(5);
 const ADD_LIMIT: Duration = Duration::from_secs(20);
 const REMOVE_LIMIT: Duration = Duration::from_secs(15);
-/// How long an open pipe is read after the program has ended.
+/// How long the rest of the output may take after the program has ended.
 const DRAIN_LIMIT: Duration = Duration::from_secs(2);
+/// JeoBts writes this behind the output of a program, so that nobody reads on for ever.
+const OUTPUT_END: &[u8] = b"\0end of output\0\n";
 const MAX_OUTPUT: u64 = 8 * 1024 * 1024;
 /// How long an answer is reused for `status`.
 const REUSE: Duration = Duration::from_secs(2);
@@ -386,35 +388,35 @@ fn run(
         // CREATE_NO_WINDOW
         cmd.creation_flags(0x0800_0000);
     }
+    let (out, mut out_end) = std::io::pipe()?;
+    let (err, mut err_end) = std::io::pipe()?;
     cmd.args(args)
         .env_clear()
         .envs(env)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(out_end.try_clone()?)
+        .stderr(err_end.try_clone()?);
     if let Some(dir) = program.parent() {
         cmd.current_dir(dir);
     }
     let mut child = cmd.spawn()?;
+    // It holds the ends of the pipes that the program got.
+    drop(cmd);
     // A program that prints faster than this reads has to wait.
     let (tx, rx) = mpsc::sync_channel(256);
-    if let Some(pipe) = child.stdout.take() {
-        read_lines(pipe, false, tx.clone());
-    }
-    if let Some(pipe) = child.stderr.take() {
-        read_lines(pipe, true, tx.clone());
-    }
-    drop(tx);
+    read_lines(out, false, tx.clone());
+    read_lines(err, true, tx);
 
     let end = Instant::now() + limit;
     let mut ran = Ran::default();
+    let mut has_ended = false;
     loop {
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             ran.timed_out = true;
             break;
         }
-        match rx.recv_timeout(left.min(Duration::from_millis(50))) {
+        match rx.recv_timeout(left.min(Duration::from_millis(10))) {
             Ok(line) => {
                 ran.take(line);
                 if stop_at_link && ran.link.is_some() {
@@ -423,33 +425,27 @@ fn run(
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            // Both pipes are closed, so it is about to end.
+            // It printed more than is read.
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                std::thread::sleep(left.min(Duration::from_millis(5)));
+                std::thread::sleep(left.min(Duration::from_millis(10)));
             }
         }
         match child.try_wait() {
             Ok(None) => {}
             Ok(Some(status)) => {
                 ran.ok = status.success();
-                let end = Instant::now() + DRAIN_LIMIT;
-                while Instant::now() < end {
-                    match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
-                        Ok(line) => ran.take(line),
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(ran),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    }
-                }
-                // Something that it started still holds a pipe.
+                has_ended = true;
                 break;
             }
             Err(_) => break,
         }
     }
+    // Something that it started may live on, and hold the pipes too.
     #[cfg(unix)]
     {
         let _ = Command::new("/bin/kill")
             .args(["-s", "KILL", "--", &format!("-{}", child.id())])
+            .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -457,22 +453,30 @@ fn run(
     }
     let _ = child.kill();
     let _ = child.wait();
+    // In a thread of its own, because a full pipe makes the writer wait.
+    std::thread::spawn(move || {
+        let _ = out_end.write_all(OUTPUT_END);
+        let _ = err_end.write_all(OUTPUT_END);
+    });
+    if has_ended {
+        let end = Instant::now() + DRAIN_LIMIT;
+        while let Ok(line) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            ran.take(line);
+        }
+    }
     Ok(ran)
 }
 
-/// Reads in a thread of its own that nobody waits for: a pipe that stays open must not hold up
-/// anything.
-fn read_lines(
-    pipe: impl Read + Send + 'static,
-    is_err: bool,
-    tx: mpsc::SyncSender<(bool, String)>,
-) {
+/// Reads in a thread of its own, up to `OUTPUT_END` or as long as somebody takes the lines. So it
+/// ends even if a program that nobody could end keeps the pipe open.
+fn read_lines(pipe: PipeReader, is_err: bool, tx: mpsc::SyncSender<(bool, String)>) {
     std::thread::spawn(move || {
         let mut lines = BufReader::new(pipe.take(MAX_OUTPUT));
         let mut raw = Vec::new();
         while lines.read_until(b'\n', &mut raw).is_ok_and(|n| n > 0) {
-            let line = String::from_utf8_lossy(&raw).into_owned();
-            if tx.send((is_err, line)).is_err() {
+            let last = raw.strip_suffix(OUTPUT_END);
+            let line = String::from_utf8_lossy(last.unwrap_or(&raw)).into_owned();
+            if tx.send((is_err, line)).is_err() || last.is_some() {
                 return;
             }
             raw.clear();
@@ -1441,18 +1445,28 @@ fn something_answers(ip: IpAddr, port: u16) -> bool {
 }
 
 fn jeobts_answers(port: u16) -> bool {
-    let ask = || -> std::io::Result<String> {
+    let end = Instant::now() + HEALTH_LIMIT;
+    let ask = || -> std::io::Result<Vec<u8>> {
         let place = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let mut stream = TcpStream::connect_timeout(&place, PROBE_LIMIT)?;
-        stream.set_read_timeout(Some(HEALTH_LIMIT))?;
         stream.set_write_timeout(Some(HEALTH_LIMIT))?;
         let request = format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
         stream.write_all(request.as_bytes())?;
-        let mut reply = String::new();
-        stream.take(4096).read_to_string(&mut reply)?;
+        let mut reply = Vec::new();
+        let mut part = [0; 1024];
+        while reply.len() < 4096 {
+            // No time left is an error too.
+            let left = end.saturating_duration_since(Instant::now());
+            stream.set_read_timeout(Some(left))?;
+            match stream.read(&mut part)? {
+                0 => break,
+                n => reply.extend_from_slice(&part[..n]),
+            }
+        }
         Ok(reply)
     };
     ask().is_ok_and(|reply| {
+        let reply = String::from_utf8_lossy(&reply);
         reply.starts_with("HTTP/1.1 200") && reply.contains(r#""service":"jeo-bot""#)
     })
 }
