@@ -77,9 +77,9 @@
     draw: renderSessionsView
   };
 
-  /* The same card stands on page "earlier" and under the name of the chat. */
+  /* The same card stands on page "earlier" and under the name of the chat. An AI can be removed too. */
   function redrawCards() {
-    markDirty({ sessions: true, channels: true });
+    markDirty({ sessions: true, channels: true, page: isPage("ai") });
     flushRender();
   }
 

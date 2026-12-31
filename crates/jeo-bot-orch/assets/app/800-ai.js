@@ -58,6 +58,12 @@
     return /unreachable|connect|timed out|timeout|dns/i.test(text) ? t("aiNoAnswer") : text;
   }
 
+  /* The one that is asked first. "" while the list is empty: then the server takes any that is connected. */
+  function defaultAi() {
+    const first = usedRoutes().sort(function (a, b) { return Number(a.priority) - Number(b.priority); })[0];
+    return first ? safeStr(first.provider) : "";
+  }
+
   function agentList() {
     return state.agents && Array.isArray(state.agents.agents) ? state.agents.agents.filter(Boolean) : [];
   }
@@ -70,15 +76,19 @@
 
   /* All of them: connected first, then those that need only a sign-in, a key, an address, a program. */
   function aiRows() {
+    const first = defaultAi();
     const rows = agentList().map(function (ag) {
       const at = ag.logged_in ? 0 : (ag.installed ? 1 : 4);
-      return { key: "agent:" + ag.agent, id: safeStr(ag.agent), agent: ag, name: aiName(ag), rank: at, state: ["aiOn", "aiSignIn", "", "", "aiMissing"][at], on: at === 0 };
+      return {
+        key: "agent:" + ag.agent, id: safeStr(ag.agent), agent: ag, name: aiName(ag), rank: at,
+        state: ["aiOn", "aiSignIn", "", "", "aiMissing"][at], on: at === 0, first: Boolean(first) && ag.provider === first
+      };
     }).concat(state.apiProviders.filter(Boolean).map(function (ap) {
       const local = ap.kind === "local";
       const works = apiWorks(ap);
       const at = works ? 0 : (local ? 3 : 2);
       const word = works ? "aiOn" : (ap.configured ? "aiNotReady" : (local ? "aiNotSet" : "aiNeedsKey"));
-      return { key: "api:" + ap.provider, id: safeStr(ap.provider), api: ap, name: aiName(ap), rank: at, state: word, on: at === 0 };
+      return { key: "api:" + ap.provider, id: safeStr(ap.provider), api: ap, name: aiName(ap), rank: at, state: word, on: at === 0, first: ap.provider === first };
     }));
     if (aiUi.order.length === 0) {
       aiUi.order = rows.slice().sort(function (a, b) { return a.rank - b.rank; }).map(function (row) { return row.key; });
@@ -100,7 +110,7 @@
 
   function paintAiState(row, item) {
     const word = row.querySelector(".ai-state");
-    word.textContent = t(item.state);
+    word.textContent = t(item.state) + (item.first ? " · " + t("aiFirst") : "");
     word.classList.toggle("is-on", item.on);
   }
 
@@ -122,6 +132,7 @@
     row.addEventListener("toggle", function () {
       if (!row.open) {
         if (aiUi.open === item.key) aiUi.open = "";
+        if (item.api && isRemoving(item.id)) { state.pendingConfirmKey = null; redrawCards(); }
         return;
       }
       aiUi.open = item.key;
@@ -317,8 +328,33 @@
       e.preventDefault();
       save();
     });
+    if (isRemoving(id)) {
+      const loss = el("p", "alert-banner is-warn card-banner", aiLossText(ap));
+      loss.id = "ai-remove-loss";
+      form.appendChild(loss);
+    }
     form.appendChild(buildProviderActions(ap, id, local, model));
     return form;
+  }
+
+  /* The first tap on "Remove" asks, the second one does it. */
+  function isRemoving(id) {
+    return state.pendingConfirmKey === "del_ai:" + id;
+  }
+
+  /* What stops when this AI is removed: the bots that are set to it, with their channels, or everything. */
+  function aiLossText(ap) {
+    const bots = state.bots.filter(function (b) { return b.provider === ap.provider; });
+    const isIn = function (slug) { return bots.some(function (b) { return b.slug === slug; }); };
+    const names = bots.map(function (b) { return safeStr(b.name || b.slug); }).concat(state.channels.filter(function (ch) {
+      const room = getRoomById(ch.room_id);
+      return isIn(ch.bot_slug) || Boolean(room && room.members.some(isIn));
+    }).map(function (ch) { return channelTitle(ch.kind, ch.name); }));
+    const out = [];
+    if (apiWorks(ap) && connectedAis().length === 1) out.push(t("aiRemoveLast"));
+    else if (names.length > 0) out.push(tf("aiRemoveUsed", { names: names.join(", ") }));
+    if (ap.has_stored_key || out.length === 0) out.push(t(ap.has_stored_key ? "aiRemoveKey" : "aiRemoveSettings"));
+    return out.join(" ");
   }
 
   /* Only what can be done now is offered. */
@@ -342,14 +378,23 @@
         selectUnifiedProvider({ provider: id, model: model.value.trim() || undefined, sync_router: true });
       });
     }
-    if (ap.configured) add("remove", "btn-ghost", "", function () { removeApiProvider(id); });
+    if (ap.configured) {
+      const asks = isRemoving(id);
+      const remove = add("remove", asks ? "btn-danger" : "btn-ghost", "", function () {
+        if (asks) { removeApiProvider(id); return; }
+        state.pendingConfirmKey = "del_ai:" + id;
+        renderAgentsSection({ forceCard: id });
+      });
+      if (asks) remove.setAttribute("aria-describedby", "ai-remove-loss");
+    }
     return row;
   }
 
   /* Only the button that was pressed says that it works. */
   function providerButtonText(name, id) {
     const words = {
-      save: ["providersSaveBtn", "providersSaving"], test: ["providersTestBtn", "providersTesting"], remove: ["providersRemoveBtn", "providersRemoving"]
+      save: ["providersSaveBtn", "providersSaving"], test: ["providersTestBtn", "providersTesting"],
+      remove: [isRemoving(id) ? "channelConfirmRemove" : "providersRemoveBtn", "providersRemoving"]
     }[name];
     return words ? t(words[aiUi.doing === name + ":" + id ? 1 : 0]) : "";
   }
@@ -390,7 +435,7 @@
         return renderedSigs.get(item.kept);
       }
       const sig = JSON.stringify([
-        state.lang, item.state, item.agent || [item.api, aiUi.failed[item.id]], state.isOwner, state.selectedBot, botName(state.selectedBot),
+        state.lang, item.state, item.first, item.agent || [item.api, aiUi.failed[item.id], isRemoving(item.id)], state.isOwner, state.selectedBot, botName(state.selectedBot),
         item.agent ? [state.agentsBusy, state.agents.orca_available] : ""
       ]);
       const row = findAiRow(item.key);
@@ -553,6 +598,40 @@
     return aiTrouble(aiUi.failed[id]);
   }
 
+  function isRouted(id) {
+    return Boolean(state.router && Array.isArray(state.router.routes)) && state.router.routes.some(function (r) { return r && r.provider === id; });
+  }
+
+  /* While the list of routes is empty the bots use what is connected. The first entry gets every message,
+     so what has answered until now goes in before `id`. Returns what the server refused, or null. */
+  async function keepUsedAis(id) {
+    if (usedRoutes().length > 0) return null;
+    const steps = agentList().some(function (ag) { return ag.logged_in; }) ? [["/api/ui/agents/sync-router", {}]] : [];
+    // Without the list the server asks a key first, then a model on this computer. Each call puts one on top.
+    const others = state.apiProviders.filter(function (ap) { return ap.provider !== id && apiWorks(ap); }).reverse();
+    others.sort(function (a, b) { return Number(b.kind === "local") - Number(a.kind === "local"); });
+    for (let i = 0; i < others.length; i += 1) {
+      const test = await askApiProvider(others[i].provider);
+      takeTest(others[i].provider, test);
+      if (apiWorks(others[i])) steps.push(["/api/ui/providers/select", { provider: others[i].provider, sync_router: true }]);
+    }
+    for (let i = 0; i < steps.length; i += 1) {
+      const res = await apiFetch(steps[i][0], { method: "POST", body: steps[i][1] });
+      if (!res.ok) return res;
+      if (res.data && res.data.router) state.router = res.data.router;
+    }
+    return null;
+  }
+
+  /* Asks the AI, and lets the bots use it when it has answered: a wrong key must not get their messages.
+     Returns [what the test said, the last answer that has the list of AIs]. */
+  async function tryApiProvider(id, isNew) {
+    const test = await askApiProvider(id);
+    if (!isNew || !test.ok || !test.data || test.data.ok !== true) return [test, test];
+    const added = await apiFetch("/api/ui/providers/configure", { method: "POST", body: { provider: id, sync_router: true } });
+    return [added.ok ? test : added, added];
+  }
+
   /* A key that is saved can still be a wrong one: the AI is asked at once, before the page says how it stands. */
   async function configureApiProvider(payload) {
     if (state.providersBusy) return;
@@ -560,9 +639,12 @@
     setProvidersBusy("save:" + id);
     let res = null;
     let test = null;
+    let last = null;
     try {
-      res = await apiFetch("/api/ui/providers/configure", { method: "POST", body: payload });
-      if (res.ok) test = await askApiProvider(id);
+      res = await keepUsedAis(id);
+      const known = isRouted(id);
+      if (!res) res = await apiFetch("/api/ui/providers/configure", { method: "POST", body: Object.assign({}, payload, { sync_router: known }) });
+      if (res.ok) [test, last] = await tryApiProvider(id, !known);
     } finally {
       setProvidersBusy("");
     }
@@ -573,14 +655,15 @@
     const row = findAiRow("api:" + id);
     const typed = row ? row.querySelector("input[type='password']") : null;
     if (typed && typed.value.trim() === payload.api_key) typed.value = "";
-    const trouble = takeTest(id, test);
-    await showProviders(test.ok ? test : res, id);
+    const trouble = test.ok ? takeTest(id, test) : extractErrMsg(test.data, test.status);
+    await showProviders(last.ok ? last : res, id);
     if (trouble) showToast(t("aiSavedOnly") + trouble, "error");
     else showToast(t("providersToastSaved") + apiName(id), "success");
   }
 
   /* `id`: the AI that was saved, tested or removed. Its form shows what the server says now. */
   async function showProviders(res, id) {
+    if (res.data && res.data.router) state.router = res.data.router;
     if (res.data && res.data.providers) applyProvidersPayload(res.data.providers, { forceCard: id });
     else await loadProviders(false, { forceCard: id });
   }
@@ -596,6 +679,7 @@
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    state.pendingConfirmKey = null;
     clearProviderDraft(id);
     delete aiUi.failed[id];
     await showProviders(res, id);
@@ -604,17 +688,22 @@
 
   async function testApiProvider(id) {
     if (state.providersBusy) return;
+    const saved = state.apiProviders.some(function (ap) { return ap.provider === id && ap.configured; });
     setProvidersBusy("test:" + id);
     let res = null;
+    let last = null;
     try {
-      res = await askApiProvider(id);
+      // It was saved with a key that did not work then, or while its program was off.
+      const isNew = saved && !isRouted(id);
+      res = isNew ? await keepUsedAis(id) : null;
+      if (!res) [res, last] = await tryApiProvider(id, isNew);
     } finally {
       setProvidersBusy("");
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     const trouble = takeTest(id, res);
-    await showProviders(res, id);
+    await showProviders(last, id);
     if (trouble) showToast(t("providersToastTestFail") + trouble, "error");
     else showToast(t("providersToastTestOk") + apiName(id), "success");
   }
@@ -661,13 +750,20 @@
     let res = null;
     try {
       res = await apiFetch("/api/ui/agents/sync-router", { method: "POST", body: {} });
+      if (res.ok && res.data && res.data.router) state.router = res.data.router;
+      // The server adds only the ones with a sign-in.
+      const rest = res.ok ? state.apiProviders.filter(function (ap) { return ap.configured && apiWorks(ap) && !isRouted(ap.provider); }) : [];
+      for (let i = 0; i < rest.length; i += 1) {
+        const [test, last] = await tryApiProvider(rest[i].provider, true);
+        takeTest(rest[i].provider, test);
+        if (last.ok && last.data && last.data.router) state.router = last.data.router;
+      }
     } finally {
       state.agentsBusy = false;
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderAgentsSection(); return; }
     if (res.data && res.data.agents) state.agents = res.data.agents;
-    if (res.data && res.data.router) state.router = res.data.router;
     state.modeSelectSig = "";
     syncSelectors();
     renderAgentsSection();

@@ -195,8 +195,18 @@ pub struct SkillHitlCard {
     pub can_approve_retire: bool,
 }
 
+/// A skill that waits for the owner, of any bot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingSkill {
+    pub bot_slug: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillsOverviewView {
+    /// Of all bots. Everything else here is only about the bot of the overview.
+    #[serde(default)]
+    pub waiting: Vec<WaitingSkill>,
     pub pending_confirm: Vec<SkillHitlCard>,
     pub quarantined: Vec<SkillHitlCard>,
     pub all_skills: Vec<SkillRegistryRecord>,
@@ -1211,6 +1221,7 @@ impl BotOrchestrator {
             shadow_report,
             recent_shadow,
             recent_recalls,
+            waiting,
             pending_confirm,
             quarantined,
             all_skills,
@@ -1254,7 +1265,21 @@ impl BotOrchestrator {
             let recent_recalls = kg
                 .list_recent_tool_recalls(effective_bot.as_deref(), 15)
                 .unwrap_or_default();
-            let skills = kg.list_skills(effective_bot.as_deref())?;
+            let bots = self.list_bots().unwrap_or_default();
+            let mut skills = kg.list_skills(None)?;
+            // What a removed bot has left behind waits for nobody.
+            let waits = |rec: &&SkillRegistryRecord| {
+                rec.state == "needs_confirm" && bots.iter().any(|b| b.slug == rec.bot_slug)
+            };
+            let waiting: Vec<_> = (skills.iter().filter(waits))
+                .map(|rec| WaitingSkill {
+                    bot_slug: rec.bot_slug.clone(),
+                    name: rec.name.clone(),
+                })
+                .collect();
+            if let Some(slug) = &effective_bot {
+                skills.retain(|rec| rec.bot_slug == *slug);
+            }
             let mut pending = Vec::new();
             let mut qlist = Vec::new();
             for rec in &skills {
@@ -1305,6 +1330,7 @@ impl BotOrchestrator {
                 shadow_report,
                 recent_shadow,
                 recent_recalls,
+                waiting,
                 pending,
                 qlist,
                 skills,
@@ -1327,6 +1353,7 @@ impl BotOrchestrator {
                 },
                 empty_ontology_drift(effective_bot.clone().unwrap_or_default()),
                 empty_shadow_report(),
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -1391,6 +1418,7 @@ impl BotOrchestrator {
                 drift,
             },
             skills: SkillsOverviewView {
+                waiting,
                 pending_confirm,
                 quarantined,
                 all_skills,

@@ -8,7 +8,7 @@ const settle = () => new Promise((done) => setTimeout(done, 5));
 
 const PARTS = [
   ...BASICS, "truncate",
-  "isAutoMode", "isFixedMode", "hasRouter", "connectedAgents", "modeName", "levelName", "modeGroups", "chosenOptions", "botThinking", "addOptions", "fillSelect", "syncSelectors",
+  "isAutoMode", "isFixedMode", "usedRoutes", "hasRouter", "connectedAgents", "modeName", "levelName", "modeGroups", "chosenOptions", "botThinking", "addOptions", "fillSelect", "syncSelectors",
   "choicesOf", "setChoices", "choose", "afterOption", "openChoices", "syncChoices", "setFresh", "canStartFresh", "isWithHost", "canGiveTeam", "channelName", "shortFolder",
   "composerChips", "renderChips", "isTestLine", "buildSendNote", "buildPlusSwitch", "buildFilesMissing", "buildPlusRow", "buildAlways", "buildPostRow", "renderPlus", "replyTo", "copyMessage", "messageRows", "callSomebody",
   "syncComposerRoleUi", "setSendButton", "defaultCodingWorkspace", "syncCodingWorkspaceDefault", "folderErrorText", "showFolderError", "renderCodingPlanCard",
@@ -224,7 +224,9 @@ test("without a router the list offers nothing that needs one", () => {
   const show = (router) => { state.router = router; page.syncSelectors(); return offered(); };
   assert.deepEqual(show({ configured: false, routes: [] }), []);
   assert.equal(options(dom.modeSelect).includes(texts.groupProfiles), false, "and no empty heading");
-  assert.deepEqual(show({ configured: true, routes: [] }), ["router:default", "router:fast", "router:cheap", "router:night"]);
+  const route = (enabled) => ({ configured: true, routes: [{ provider: "codex-cli", model: "gpt-x", enabled }] });
+  assert.deepEqual([show({ configured: true, routes: [] }), show(route(false))], [[], []], "after the last AI was removed");
+  assert.deepEqual(show(route(true)), ["router:default", "router:fast", "router:cheap", "router:night"]);
   const bubble = () => { page.renderPlus(); return dom["plus-model-info"].textContent; };
   assert.equal(bubble(), texts.tipModel);
   show({ configured: false });

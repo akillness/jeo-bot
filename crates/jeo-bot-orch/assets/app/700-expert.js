@@ -52,6 +52,12 @@
     }
     pill.hidden = true;
     const options = botOptions(state.bots.map(function (bot) { return bot.slug; }));
+    if (action === "evolve-bot:skills") {
+      options.forEach(function (option) {
+        const n = waitingSkills().filter(function (skill) { return skill.bot_slug === option[0]; }).length;
+        if (n > 0) option[1] += " · " + tf("setWaits", { n: n });
+      });
+    }
     const chosen = evolveBot();
     reconcileChildren(box, options.length > 0 ? [options] : [], function () { return "bot"; }, function (list) { return JSON.stringify([state.lang, list, chosen]); }, function (list) {
       return makeField(t("evBot"), makeSelect(action, list, chosen, showEvolveOf), "");
@@ -768,7 +774,7 @@
   PAGES.skills = {
     size: "page", node: "view-skills", tip: "tipSkills", marks: ["skills", "sidebar"], looks: /^evolve-bot:/,
     title: function () { return t("pageSkills"); },
-    open: openEvolve,
+    open: openSkills,
     draw: function () { renderSkillsView(); keepPickFresh(); }
   };
 

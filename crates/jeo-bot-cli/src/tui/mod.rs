@@ -1334,6 +1334,7 @@ mod tests {
                 },
             },
             skills: jeo_bot_bots::SkillsOverviewView {
+                waiting: Vec::new(),
                 pending_confirm: Vec::new(),
                 quarantined: Vec::new(),
                 all_skills: Vec::new(),
@@ -1642,6 +1643,7 @@ mod tests {
                 },
             },
             skills: jeo_bot_bots::SkillsOverviewView {
+                waiting: Vec::new(),
                 pending_confirm: pending_skills,
                 quarantined: Vec::new(),
                 all_skills: Vec::new(),

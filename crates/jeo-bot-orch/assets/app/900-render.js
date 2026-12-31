@@ -20,12 +20,13 @@
       if (!isTeamQuestion(run)) return;
       list.push({ key: chatOf(run), title: truncate(run.request, 80), face: run.host_slug, kind: "team", id: run.id, run: run.id, at: safeStr(run.created_at) });
     });
-    const skills = state.isOwner && state.evolve && state.evolve.skills ? state.evolve.skills.pending_confirm : null;
     list.sort(function (a, b) { return a.at === b.at ? 0 : (a.at < b.at ? -1 : 1); });
-    (Array.isArray(skills) ? skills : []).forEach(function (skill) {
-      const record = skill.record || {};
-      list.push({ key: "", title: safeStr(record.name), face: safeStr(record.bot_slug), kind: "skill", id: safeStr(record.name), run: "", at: "" });
-    });
+    // A paired phone cannot approve one.
+    if (state.isOwner) {
+      waitingSkills().forEach(function (skill) {
+        list.push({ key: "", title: safeStr(skill.name), face: safeStr(skill.bot_slug), kind: "skill", id: safeStr(skill.name), run: "", at: "" });
+      });
+    }
     return list;
   }
 

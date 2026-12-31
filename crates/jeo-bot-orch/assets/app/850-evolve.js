@@ -25,6 +25,21 @@
     return state.evolve && state.evolve.error ? safeStr(state.evolve.error) : evolveError;
   }
 
+  /* The skills of all bots that wait for the owner. The rest of the state is only about one bot. */
+  function waitingSkills() {
+    const skills = state.evolve && state.evolve.skills;
+    return skills && Array.isArray(skills.waiting) ? skills.waiting : [];
+  }
+
+  /* Page "skills" begins with `bot`, or where something waits when that is not so for the bot of the chat. */
+  function openSkills(bot) {
+    openEvolve();
+    const waits = waitingSkills();
+    const isMine = waits.some(function (skill) { return skill.bot_slug === state.selectedBot; });
+    const slug = safeStr(bot) || (waits.length > 0 && !isMine ? waits[0].bot_slug : "");
+    if (slug && slug !== state.selectedBot) showEvolveOf(slug);
+  }
+
   function openEvolve() {
     evolvePick.bot = "";
     loadEvolveOverview();

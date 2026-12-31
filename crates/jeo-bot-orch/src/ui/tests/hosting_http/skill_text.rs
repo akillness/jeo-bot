@@ -156,3 +156,29 @@ fn the_owner_reads_the_whole_skill_before_the_yes_and_a_phone_does_not() {
     }
     s.stop();
 }
+
+/// The overview is about one bot. That a skill of another one waits has to be seen all the same.
+#[test]
+fn a_waiting_skill_is_told_whichever_bot_the_page_is_about() {
+    let s = Server::start("skillwaits");
+    let owner = s.owner();
+    let made = json!({ "name": "Nubi", "slug": "nubi" });
+    let made = s.local("POST", "/api/ui/bots", &owner, Some(&made));
+    assert_eq!(http_status(&made), 201, "{made}");
+    let dir = s.home.bot_dir("sec").join("skills/notes");
+    fs::create_dir_all(&dir).unwrap();
+    let text = "---\nname: notes\ndescription: Notes\n---\nBe brief.\n";
+    fs::write(dir.join("SKILL.md"), text).unwrap();
+    waits(&s.home, "notes");
+    let skills = |bot: &str| {
+        let path = format!("/api/ui/evolve/overview?bot={bot}");
+        http_json_body(&s.local("GET", &path, &owner, None))["skills"].clone()
+    };
+    let all = json!([{ "bot_slug": "sec", "name": "notes" }]);
+    for (bot, own) in [("sec", 1), ("nubi", 0)] {
+        let got = skills(bot);
+        assert_eq!(got["waiting"], all, "{bot}");
+        assert_eq!(got["pending_confirm"].as_array().map(Vec::len), Some(own));
+        assert_eq!(got["all_skills"].as_array().map(Vec::len), Some(own));
+    }
+}

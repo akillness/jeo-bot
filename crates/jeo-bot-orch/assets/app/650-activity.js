@@ -85,6 +85,11 @@
       aiAddressOther: "Another address (optional)",
       aiUseFor: "Use for {bot}",
       aiDefault: "Use as the default",
+      aiFirst: "Default",
+      aiRemoveLast: "No other AI is connected. Without it no bot can answer.",
+      aiRemoveUsed: "Set to this AI: {names}. They cannot answer without it.",
+      aiRemoveKey: "The saved key is deleted.",
+      aiRemoveSettings: "Its settings are deleted.",
       aiAccount: "Account",
       aiAccountNow: "Signed in as",
       aiModels: "Models that can be used",
@@ -441,6 +446,11 @@
       aiAddressOther: "다른 주소 (선택)",
       aiUseFor: "{bot} 봇에 쓰기",
       aiDefault: "기본으로 쓰기",
+      aiFirst: "기본",
+      aiRemoveLast: "연결된 다른 AI가 없습니다. 제거하면 어떤 봇도 답할 수 없습니다.",
+      aiRemoveUsed: "이 AI로 정해 둔 곳: {names}. 제거하면 답할 수 없습니다.",
+      aiRemoveKey: "저장한 키가 지워집니다.",
+      aiRemoveSettings: "저장한 설정이 지워집니다.",
       aiAccount: "계정",
       aiAccountNow: "로그인한 계정",
       aiModels: "쓸 수 있는 모델",
@@ -964,8 +974,7 @@
       .map(function (item) { return state.tasksById.get(item.id); }).filter(Boolean);
     const skills = waits.filter(function (item) { return item.kind === "skill"; });
     // A paired phone cannot approve a skill. It says so, and does not count it.
-    const own = state.isOwner || !state.evolve || !state.evolve.skills ? [] : state.evolve.skills.pending_confirm;
-    const elsewhere = Array.isArray(own) ? own.length : 0;
+    const elsewhere = state.isOwner ? 0 : waitingSkills().length;
     dom.tasksConfirmSection.hidden = waits.length + elsewhere === 0;
     dom.confirmSectionCount.hidden = waits.length === 0;
     dom.confirmSectionCount.textContent = String(waits.length);
@@ -977,11 +986,11 @@
       });
     }
     const rows = skills.map(function (item) { return { skill: item }; }).concat(elsewhere > 0 ? [{ n: elsewhere }] : []);
-    reconcileChildren(byId("waits-skills"), rows, function (row) { return row.skill ? "skill:" + row.skill.id : "elsewhere"; }, function (row) {
+    reconcileChildren(byId("waits-skills"), rows, function (row) { return row.skill ? "skill:" + row.skill.face + ":" + row.skill.id : "elsewhere"; }, function (row) {
       return JSON.stringify([state.lang, row, row.skill ? botName(row.skill.face) : ""]);
     }, function (row) {
       if (!row.skill) return el("p", "act-elsewhere", tf("actOnComputer", { n: row.n }));
-      return makeLinkRow("skill-waits:" + row.skill.id, tf("actSkill", { name: row.skill.id }), botName(row.skill.face), function () { openPopup("skills"); });
+      return makeLinkRow("skill-waits:" + row.skill.face + ":" + row.skill.id, tf("actSkill", { name: row.skill.id }), botName(row.skill.face), function () { openPopup("skills", row.skill.face); });
     });
     return tasks;
   }

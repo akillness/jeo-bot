@@ -519,9 +519,9 @@ test("after a connection is saved there is one message: that it works, or what i
   const done = [];
   let page_ = "newchannel";
   let env = {};
-  const { page, texts } = pageParts([...BASICS, "saveChannel", "isChannelConnected", "chatKey"], {
+  const { page, texts } = pageParts([...BASICS, "saveChannel", "isChannelConnected", "whyNotRead", "chatKey"], {
     state, dom, wrongChannelField: () => null, parseCsv: () => [], apiFetch: async () => ({ ok: true, status: 201, data: {} }), isPage: (name) => name === page_, backPopup: () => { page_ = "about"; },
-    loadOrch: async () => {}, findChannel: () => ({ name: "ops", channel_id: "C1", env_status: env, problems: [] }),
+    loadOrch: async () => {}, findChannel: () => ({ name: "ops", channel_id: "C1", token_env: "SLACK_BOT_TOKEN", env_status: env, problems: [] }),
     showToast: (text) => done.push(text), openChat: (key) => { page_ = ""; done.push(`chat ${key}`); }, openPopup: (name, arg) => done.push(`page ${name} ${arg ?? ""}`)
   });
   const save = async (editing, value) => {
@@ -532,7 +532,9 @@ test("after a connection is saved there is one message: that it works, or what i
     await page.saveChannel({ preventDefault() {} });
     return done.splice(0);
   };
-  assert.deepEqual(await save(null, { token_env_set: true }), [`${texts.channelToastSaved}ops`, "chat channel:ops"]);
+  const next = texts.channelToastNext.replace("{name}", "ops");
+  assert.ok(next.includes(texts.aboutListen), "the switch by its name");
+  assert.deepEqual(await save(null, { token_env_set: true }), [next, "chat channel:ops", "page about "], "the switch that lets the bot answer is still off");
   assert.deepEqual(await save(null, {}), ["chat channel:ops", "page about "], "its page says what is missing");
   assert.deepEqual(await save("ops", { token_env_set: true }), [`${texts.channelToastSaved}ops`]);
   assert.deepEqual(await save("ops", {}), [], "the page below says it already");
