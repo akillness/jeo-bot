@@ -1021,24 +1021,29 @@ fn a_dry_run_executor_leaves_live_runs_alone() {
 /// Test 16.
 #[test]
 fn a_late_confirmation_does_not_bring_back_a_withdrawn_right() {
-    let t = Team::new();
-    t.plan(json!([
-        coding(1, "Rename the module"),
-        part(2, "Write", "ben")
-    ]));
-    let exec = t.executor();
-    let id = t.start("Two things");
-    let card = t.wait_item(&id, 1, "needs_confirm").task_id.unwrap();
-    t.save(|cfg| cfg.workers.iter_mut().for_each(|w| w.allow_coding = false));
-    exec.confirm_task(card, 0).unwrap();
-    let run = t.wait_end(&id);
-    assert_eq!(t.count("cid"), 0, "no agent was started");
-    assert_eq!(run.items[0].state, "failed");
-    let error = run.items[0].error.as_deref().unwrap();
-    assert!(error.contains("no longer allowed"), "{error}");
-    assert_eq!(run.items[0].attempt, 1);
-    assert!(run.partial, "{run:#?}");
-    exec.shutdown_and_join();
+    for (request, why) in [
+        ("Two things", "no longer allowed"),
+        ("두 가지 일", "이제 팀에서 파일을 바꿀 수 없습니다"),
+    ] {
+        let t = Team::new();
+        t.plan(json!([
+            coding(1, "Rename the module"),
+            part(2, "Write", "ben")
+        ]));
+        let exec = t.executor();
+        let id = t.start(request);
+        let card = t.wait_item(&id, 1, "needs_confirm").task_id.unwrap();
+        t.save(|cfg| cfg.workers.iter_mut().for_each(|w| w.allow_coding = false));
+        exec.confirm_task(card, 0).unwrap();
+        let run = t.wait_end(&id);
+        assert_eq!(t.count("cid"), 0, "no agent was started");
+        assert_eq!(run.items[0].state, "failed");
+        let error = run.items[0].error.as_deref().unwrap();
+        assert!(error.contains(why), "{error}");
+        assert_eq!(run.items[0].attempt, 1);
+        assert!(run.partial, "{run:#?}");
+        exec.shutdown_and_join();
+    }
 }
 
 /// Test 17.

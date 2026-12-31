@@ -901,12 +901,14 @@ fn harvest(db: &StateDb, facts: &RunFacts, item: &DelegationItem) -> Option<Step
             if again {
                 Step::Reopen(item.id, attempt.attempt)
             } else {
-                let fallback = match code {
-                    code::ECHO => reason::ECHO,
-                    code::EMPTY => reason::EMPTY,
-                    _ => reason::NO_ANSWER,
+                let error = match code {
+                    code::ECHO => error(reason::ECHO),
+                    code::EMPTY => error(reason::EMPTY),
+                    // The task itself has only words for a log.
+                    code::RECOVERED => reason::RECOVERED.text(&facts.run).to_string(),
+                    _ => error(reason::NO_ANSWER),
                 };
-                Step::freeze(item, "failed", error(fallback))
+                Step::freeze(item, "failed", error)
             }
         }
     })

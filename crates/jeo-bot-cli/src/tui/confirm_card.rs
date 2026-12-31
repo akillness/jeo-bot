@@ -70,8 +70,8 @@ impl<'a> ConfirmCard<'a> {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::Yellow))
             .title(app.lang.pick(
-                format!(" Needs Confirm — Task #{id} "),
-                format!(" 확인 필요 — 작업 #{id} "),
+                format!(" Waits for you — Task #{id} "),
+                format!(" 확인할 일 — 작업 #{id} "),
             ));
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -242,7 +242,7 @@ mod tests {
         for width in [80, 120] {
             let screen = check(&app, width);
             assert!(screen.contains("1. Proceed"), "{screen}");
-            assert!(screen.contains("[needs_confirm] @dalkak wants"), "{screen}");
+            assert!(screen.contains("[needs confirm] @dalkak wants"), "{screen}");
         }
 
         // The same in the error of a task, and in what `/team` shows.
@@ -441,7 +441,7 @@ mod tests {
         let notice = app.notice.clone().unwrap();
         assert!(notice.contains("확인이 필요합니다"), "{notice}");
         let screen = render_to_string(&app, 100, 30);
-        for text in ["확인 필요 — 작업 #7", "위/아래 + Enter 또는 /confirm 7 <n>"] {
+        for text in ["확인할 일 — 작업 #7", "위/아래 + Enter 또는 /confirm 7 <n>"] {
             assert!(screen.contains(text), "{text}:\n{screen}");
         }
         let small = render_to_string(&app, 80, 12);
@@ -465,12 +465,11 @@ mod tests {
             assert_eq!(say(&mut app, line), "없는 작업입니다: #8");
         }
         app.tasks[0].state = TaskState::Done;
-        let over = "이미 끝난 작업입니다: #7 (done)";
+        let over = "이미 끝난 작업입니다: #7 (완료)";
         assert_eq!(say(&mut app, "/cancel 7"), over);
         let idle = "확인을 기다리는 작업이 아닙니다: #7";
         assert_eq!(say(&mut app, "/confirm 7 1"), idle);
-        assert_eq!(app.answered_notice(&app.tasks[0]), "작업 #7 -> DONE");
-        assert_eq!(app.cancelled_notice(&app.tasks[0]), "작업 #7 취소됨 (DONE)");
+        assert_eq!(app.state_notice(&app.tasks[0]), "작업 #7: 완료");
     }
 
     #[test]

@@ -5372,11 +5372,8 @@ fn handle_ui_code(
         }
     }
 
-    // `~/app` may be typed here as in the bot editor. What is no whole path fails the check below.
-    let typed_workspace = raw_workspace.map(|raw| {
-        bot_folders::whole_path(raw, bot_folders::user_home().as_deref())
-            .map_or_else(|| raw.to_string(), |p| p.to_string_lossy().into_owned())
-    });
+    // `~/app` may be typed here as in the bot editor.
+    let typed_workspace = raw_workspace.map(bot_folders::typed_folder);
     // The browser only ever sees a redacted session workspace, so the stored path is the default here.
     let ws_raw = typed_workspace
         .as_deref()
@@ -8376,7 +8373,8 @@ fn handle_ui_bot_create(
         Some(ref ws_str) => {
             let forbidden = home.forbidden_roots();
             let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
-            match validate_coding_workspace_path(Path::new(ws_str), &forbidden_refs) {
+            let folder = bot_folders::typed_folder(ws_str);
+            match validate_coding_workspace_path(Path::new(&folder), &forbidden_refs) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     return write_ui_json_scrub(
@@ -8849,8 +8847,7 @@ fn handle_ui_sessions_create(
         }
     };
     let workspace = match parse_optional_opt_string_field(&parsed, "workspace", server_token) {
-        Ok(Some(v)) => v,
-        Ok(None) => None,
+        Ok(v) => v.flatten().as_deref().map(bot_folders::typed_folder),
         Err(e) => {
             return write_ui_json_scrub(
                 stream,
@@ -9194,7 +9191,7 @@ fn handle_ui_sessions_update(
         }
     };
     let workspace = match parse_optional_opt_string_field(&parsed, "workspace", server_token) {
-        Ok(v) => v,
+        Ok(v) => v.map(|ws| ws.as_deref().map(bot_folders::typed_folder)),
         Err(e) => {
             return write_ui_json_scrub(
                 stream,
@@ -18443,7 +18440,7 @@ esac"#,
     /// The same words as in the bot editor, and the same checks as for a whole path.
     #[test]
     #[cfg(unix)]
-    fn a_coding_folder_may_start_with_the_home_folder() {
+    fn a_folder_may_start_with_the_home_folder() {
         let ui = AgentUi::start("code-tilde");
         let ws = ui.base.join("ws-tilde");
         fs::create_dir_all(&ws).unwrap();
@@ -18470,6 +18467,35 @@ esac"#,
             assert_eq!(status, 400, "{folder}: {json}");
             assert!(json["error"].as_str().unwrap().contains(why), "{json}");
         }
+
+        // The folder of a chat, new and changed, and of a new bot.
+        let folder = format!("~/{up}{}", ws.display());
+        let mut chat = json!({
+            "title": "Repo", "kind": "direct", "bot_slug": "sec", "workspace": folder,
+        });
+        let made = ui.create_session(&chat);
+        chat["workspace"] = Value::Null;
+        let changed = ui.create_session(&chat);
+        let update = format!("/api/ui/sessions/{changed}/update");
+        let (status, json) = ui.post(&update, &json!({ "workspace": folder }));
+        assert_eq!(status, 200, "{json}");
+        let db = ui.home.open_db().unwrap();
+        for id in [made, changed] {
+            let stored = db.get_session(&id).unwrap().unwrap().workspace.unwrap();
+            assert_eq!(Path::new(&stored), fs::canonicalize(&ws).unwrap());
+        }
+        let (status, json) = ui.post(&update, &json!({ "workspace": "~/" }));
+        assert_eq!(status, 400, "{json}");
+        let (status, json) = ui.post(
+            "/api/ui/bots",
+            &json!({ "name": "Tilde", "workspace": folder }),
+        );
+        assert_eq!(status, 201, "{json}");
+        let bot = ui
+            .home
+            .load_bot(json["bot"]["slug"].as_str().unwrap())
+            .unwrap();
+        assert!(bot.workspace.ends_with("ws-tilde"), "{}", bot.workspace);
         ui.stop();
     }
 

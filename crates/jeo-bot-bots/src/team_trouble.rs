@@ -86,16 +86,16 @@ pub(crate) fn plain_error(text: &str) -> &str {
 
 impl BotOrchestrator {
     /// The error in words, with the name of the file when a settings file is the cause.
-    fn explain_trouble(&self, e: &BotsError) -> String {
+    fn explain_trouble(&self, run: &DelegationRun, e: &BotsError) -> String {
         let router = self.home.load_router_config().err().map(BotsError::from);
         let text = e.to_string();
         let same = router.is_some_and(|cause| cause.to_string() == text);
-        let text = plain_error(&text);
-        if same {
-            format!("router.json cannot be used ({text})")
+        let text = if same {
+            format!("router.json cannot be used ({})", plain_error(&text))
         } else {
-            text.to_string()
-        }
+            text
+        };
+        team_text::team_error(&run.request, &text)
     }
 
     /// Whether one more failure of this step is the last one. Counts nothing.
@@ -126,7 +126,7 @@ impl BotOrchestrator {
         keep: bool,
         now: i64,
     ) -> Option<String> {
-        let why = self.explain_trouble(e);
+        let why = self.explain_trouble(run, e);
         let key = (run.id.clone(), item);
         let trouble = self.runtime_hub().team.troubles().count(key, now);
         let ordinal = item.and_then(|id| run.items.iter().find(|i| i.id == id));

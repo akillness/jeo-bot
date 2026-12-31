@@ -259,12 +259,15 @@ impl BotOrchestrator {
             code,
             message: message.to_string(),
         };
-        let gone = || stop(code::NOT_ON_TEAM, "the team run has ended");
         let run = db.get_delegation(&link.run_id).ok().flatten();
-        let run = run.filter(|r| !r.state.is_terminal()).ok_or_else(gone)?;
-        let today = self
-            .team_config()
-            .map_err(|e| stop(code::NOT_ON_TEAM, &e.to_string()))?;
+        let run = run.ok_or_else(|| stop(code::NOT_ON_TEAM, reason::RUN_IS_OVER.en))?;
+        if run.state.is_terminal() {
+            return Err(stop(code::NOT_ON_TEAM, reason::RUN_IS_OVER.text(&run)));
+        }
+        let today = self.team_config().map_err(|e| {
+            let why = team_text::team_error(&run.request, &e.to_string());
+            stop(code::NOT_ON_TEAM, &why)
+        })?;
         if link.kind == DelegationTaskKind::Item {
             let coding = task.execution_options.role == Some(AgentRole::Coding);
             let slug = task.bot_slug.as_str();
@@ -276,10 +279,7 @@ impl BotOrchestrator {
             if coding {
                 let writes = bot.is_some_and(|b| b.access_mode != AccessMode::Readonly);
                 if !(on_team && writes && worker.is_some_and(|w| w.allow_coding)) {
-                    return Err(stop(
-                        code::NOT_ALLOWED,
-                        "this bot is no longer allowed to change files for the team",
-                    ));
+                    return Err(stop(code::NOT_ALLOWED, reason::NO_CODING.text(&run)));
                 }
                 let folder = task.execution_options.workspace_override.as_deref();
                 let folder = folder.unwrap_or_default();
@@ -291,10 +291,7 @@ impl BotOrchestrator {
                     return Err(stop(code::NO_FOLDER, &format!("{why}{folder}")));
                 }
             } else if !on_team {
-                return Err(stop(
-                    code::NOT_ON_TEAM,
-                    "this bot no longer works for the team",
-                ));
+                return Err(stop(code::NOT_ON_TEAM, reason::OFF_TEAM.text(&run)));
             }
         }
         Ok(TeamTaskStart {

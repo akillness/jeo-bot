@@ -4,7 +4,7 @@
 
 use crate::team_router::JevUse;
 use crate::team_routing::checked_request;
-use crate::team_text::{cancelled_with_changes, in_korean};
+use crate::team_text::{cancelled_with_changes, in_korean, TEAM_IS_OFF};
 use crate::{BotOrchestrator, BotsError, CreateBotParams};
 use jeo_bot_agent::worker_router::{describe_state, NO_FILE_CHANGES};
 use jeo_bot_policy::{can_dispatch_in_session, clean_written_text, validate_team_config};
@@ -204,9 +204,7 @@ impl BotOrchestrator {
         }
         let config = self.team_config()?;
         if !config.enabled {
-            return Err(BotsError::InvalidArg(
-                "team mode is off; turn it on first".to_string(),
-            ));
+            return Err(BotsError::InvalidArg(TEAM_IS_OFF.to_string()));
         }
         // Validation guarantees a host for an enabled team; it may still have been deleted.
         let host_slug = config.host_slug.clone().unwrap_or_default();

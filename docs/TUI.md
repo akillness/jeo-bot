@@ -6,26 +6,26 @@
 
 ## Layout (6 Views)
 
-`jbs tui` has six views (`Alt+1..6`, `F1..F6`, or `/view <1..6|chat|tasks|skills|ontology|agents|cua>`) with the same data as the web page. `/lang en|ko` switches the language at once; some short notices and the help of the slash commands stay in English.
+`jbs tui` has six views (`Alt+1..6`, `F1..F6`, or `/view <1..6|chat|activity|skills|memory|accounts|screen>`) with the same data and the same names as the web page. `/lang en|ko` switches the language at once; some short notices and the help of the slash commands stay in English.
 
 | View | Where it is on the web page |
 |---|---|
 | Chat | The conversation |
-| Tasks | **Activity** |
+| Activity | **Activity** |
 | Skills | **Settings**, then **Skills** |
-| Ontology | **Settings**, then **Memory** |
-| Agents·JEV | **Settings**, then **AI accounts** and **JEV** |
-| CUA | **Settings**, then **Screen control** |
+| Memory | **Settings**, then **Memory** |
+| AI accounts | **Settings**, then **AI accounts** and **JEV** |
+| Screen control | **Settings**, then **Screen control** |
 
 The team, Slack and Discord channels, groups and your phone are set up on the web page or with `jbs team`, `jbs channel`, `jbs room` and `jbs mobile`.
 
-- **Top status header & 6-view tab strip**: active `@bot` (`[dry-run]` / `[code]`), mode, `think:<level>`, live task counters, and the tab bar (`[1] Chat  [2] Tasks  [3] Skills  [4] Ontology  [5] Agents·JEV  [6] CUA`). A terminal of 80 columns gets shorter names and counters (`R:`, `C:`, `D:`); the memory summary needs 100 columns.
-- **View 1: Chat & Coding Agent (`대화`)**: dual-pane `Tasks & Inbox` sidebar + correlated answer/confirmation pane with scrubbed workspace (`redact_workspace_display`), a confirmation card with numbered answers, and non-clobbering UTF-8/CJK input bar. A task that changes files has three answers (go ahead, only read, cancel); any other task has two (go ahead, cancel). The message that you have just sent is selected, so its answer appears here. A card that starts to wait comes up by itself too, unless you have chosen an older task, are writing or have another card or a picker open. The notice line then names the keys that open it.
-- **View 2: Tasks & Queue (`작업·확인함`)**: filter bar (`f` cycles `All | Needs Confirm | Running | Done`), task list, detail inspector, and `x` cancel. The keys `1` to `3` give the answer with that number at once, and `Up`/`Down` choose the task.
-- **View 3: Skills HITL (`스킬 승인`)**: pending approval queue (`skill_name`, SHA-256 verification badge, `D3 Stage-2` bps, `rubric` bps, `PASS`/`FAIL`) + quarantined list with `[a]` approve, `[d]` reject, and `[u]` restore (all enforced by server `skill_lifecycle_fsm` / SHA-256 gates).
-- **View 4: Knowledge & Ontology (`지식·온톨로지`)**: KG counts, drift vs threshold, storage budget, violations, snapshots `v1..vN`, and **two-step confirmed rollback** (`r` arms rollback; `y` executes; `n`/`Esc` cancels).
-- **View 5: OAuth & API Providers / JEV (`에이전트·계정·JEV`)**: all 7 CLI agents tagged `[OAuth]` with login state, masked active managed account, `Discovered`/`Catalog` model counts, inline managed-account switcher (`Left`/`Right` or `h`/`l`, then `Enter`), `[r]` refresh, `[s]` sync router, PLUS all 7 API/local providers tagged `[API]` / `[Local]` (`openai`, `anthropic`, `gemini`, `openrouter`, `ollama`, `llama-cpp`, `vllm` with `auth_source`, `ON`/`CFG`/`OFF` state, default/custom model), `/login` menu, `[c]`/`[e]` (or `[l]` on API rows) provider config modal, `[t]` live connectivity test, and JEV mode, breakers, P2 eval counters, RTK savings, and Receipt v2 hashes.
-- **View 6: Browser & CUA Gate (`브라우저·CUA`)**: opt-in status (`DISABLED (Opt-in Required)` / `ENABLED`), rate/step/repeat limits, Receipt v2 coverage %, counts, and recent allow/deny audit entries.
+- **Top status header & 6-view tab strip**: active `@bot` (`[dry-run]` / `[code]`), mode, `think:<level>`, live task counters, and the tab bar (`[1] Chat  [2] Activity  [3] Skills  [4] Memory  [5] AI accounts  [6] Screen control`). The counters are in words (`Working`, `Waits for you`, `Done`, `Failed`). Where a window has no room for them, the size of the memory goes first, then `Failed`, and then letters stand for the words: `R:`, `C:` and `D:`.
+- **View 1: Chat & Coding Agent (`대화`)**: dual-pane sidebar with the tasks + correlated answer/confirmation pane with scrubbed workspace (`redact_workspace_display`), a confirmation card with numbered answers, and non-clobbering UTF-8/CJK input bar. A task that changes files has three answers (go ahead, only read, cancel); any other task has two (go ahead, cancel). The message that you have just sent is selected, so its answer appears here. A card that starts to wait comes up by itself too, unless you have chosen an older task, are writing or have another card or a picker open. The notice line then names the keys that open it.
+- **View 2: Activity (`활동`)**: filter bar (`f` cycles `All | Waits for you | Working | Done`), task list, detail inspector, and `x` cancel. The keys `1` to `3` give the answer with that number at once, and `Up`/`Down` choose the task. The view opens at the newest task, unless you have chosen another one there since your last message.
+- **View 3: Skills (`스킬`)**: the skills that wait for you (name, `Test passed` or `Test failed`, the score, and a warning if the file on the disk is a different one) and the skills that are set aside, with `[a]` approve, `[d]` reject, and `[u]` restore (all enforced by server `skill_lifecycle_fsm` / SHA-256 gates).
+- **View 4: Memory (`기억`)**: how much is in the memory, drift and its limit, problems, the saved states `v1..vN`, and the way back to one of them in **two steps** (`r` asks, `y` says yes, `n`/`Esc` says no).
+- **View 5: AI accounts (`AI 계정`)**: all 7 CLI agents tagged `[OAuth]` with their state (`Connected`, `Sign-in needed`, `Not installed`), masked active managed account, number of models, inline managed-account switcher (`Left`/`Right` or `h`/`l`, then `Enter`), `[r]` refresh, `[s]` sync router, PLUS all 7 API/local providers tagged `[API]` / `[Local]` (`openai`, `anthropic`, `gemini`, `openrouter`, `ollama`, `llama-cpp`, `vllm` with `auth_source`, their state (`Connected`, `Does not answer yet`, `Needs a key`, `Not set up`), default/custom model), `/login` menu, `[c]`/`[e]` (or `[l]` on API rows) provider config modal, `[t]` live connectivity test, and below them the mode and the last answers of JEV, what RTK has saved, and the last receipts.
+- **View 6: Screen control (`화면 조작`)**: whether it is on, the limits, how many requests were allowed, refused or asked you first, how many have a receipt, and the last entries.
 - **Privacy parity**: every rendered task result, error, workspace, account label, and audit row passes through ANSI/BiDi stripping, secret redaction, email masking (`a***@example.test`), and host-path scrubbing (`~/...` / `.../<basename>`).
 
 ## Keybindings
@@ -35,7 +35,7 @@ The team, Slack and Discord channels, groups and your phone are set up on the we
 | `Ctrl+M` | Open/close Model & Profile picker popup (`router:<profile>` vs `pinned:<provider>/<model>`). On legacy non-kitty terminals where `Ctrl+M` maps to Enter, use `/model`. |
 | `Ctrl+T` | Open/close `ThinkingLevel` picker popup (`auto`, `off`, `low`, `medium`, `high`, `max`). |
 | `Tab` / `Shift+Tab` | Autocomplete `/` slash commands, or cycle focus (`Input -> Sidebar -> Main`). |
-| `Alt+1..6` / `F1..F6` | Switch directly between the 6 dashboard views (`Chat`, `Tasks`, `Skills`, `Ontology`, `Agents·JEV`, `CUA`). |
+| `Alt+1..6` / `F1..F6` | Switch directly between the 6 views (`Chat`, `Activity`, `Skills`, `Memory`, `AI accounts`, `Screen control`). |
 | `Ctrl+B` | Cycle through the bots that are not paused. |
 | `Alt+7..9` | Jump to the 7th to 9th task in the sidebar. |
 | `Up` / `Down` | Move task selection (`Sidebar`), confirmation choice (`NeedsConfirm` in `Main` of view 1 or empty `Input`), or scroll answer body (`Main` of view 1). |
@@ -48,7 +48,7 @@ The team, Slack and Discord channels, groups and your phone are set up on the we
 
 ## Slash Commands
 
-`/login [provider]`, `/api [provider]`, `/logout <agent|provider>`, `/provider [list|refresh|config <p>|set <p> ...|unset <p>|test <p>|select <p> [m]]`, `/model`, `/mode`, `/view <1..6|chat|tasks|skills|ontology|agents|cua>`, `/lang <en|ko>`, `/workspace <dir>`, `/dry-run [on|off]`, `/account [list|select <agent> <acct>]`, `/skill <approve|reject|restore> <name>`, `/ontology <rollback <ver>|confirm|cancel>`, `/sync`, `/cua`, `/agents [refresh]`, `/role [chat|coding]`, `/code <prompt>`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/team [approve|cancel|<part> done|retry|stop]`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
+`/login [provider]`, `/api [provider]`, `/logout <agent|provider>`, `/provider [list|refresh|config <p>|set <p> ...|unset <p>|test <p>|select <p> [m]]`, `/model`, `/mode`, `/view <1..6|chat|activity|skills|memory|accounts|screen>`, `/lang <en|ko>`, `/workspace <dir>`, `/dry-run [on|off]`, `/account [list|select <agent> <acct>]`, `/skill <approve|reject|restore> <name>`, `/ontology <rollback <ver>|confirm|cancel>`, `/sync`, `/cua`, `/agents [refresh]`, `/role [chat|coding]`, `/code <prompt>`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/team [approve|cancel|<part> done|retry|stop]`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
 
 - `/mode` is an alias of `/model`, and the `Ctrl+M` picker dynamically includes logged-in OAuth models (`agent:<kind>/<model>` tagged `[OAuth]`) AND configured API/local provider models (`pinned:<provider>/<model>` tagged `[API]`/`[Local]`, including custom model IDs) alongside `router:<profile>`.
 - `/login [provider]` opens the unified `LoginMenu` modal (or targets a specific OAuth CLI agent or API/local provider; `gemini` configures the Gemini API provider while `gemini-cli` runs CLI OAuth). `/api [provider]` opens the `ProviderConfig` modal directly with masked `*` API key input, `Ctrl+S` save, auth-mode toggle (`local`/`stored_key`/`env_var` for `llama-cpp` and `vllm`), base URL, and live test; secret flags on slash lines are rejected. `/logout <agent|provider>` logs out an OAuth agent or removes a stored API/local provider entry.
@@ -63,7 +63,7 @@ When [the bot team](./TEAM.md) is on, a normal message to the host bot can start
 **In the terminal UI**
 
 - The notice line says "The team works on it", with the number of the run. The parts appear as tasks in the sidebar.
-- A part that changes files waits for you like any other task. The notice line names the command, for example `/confirm 7 <n>`, and the card of the task lists the answers. A later notice may take its place, but the counter in the header (`C:` or `CONFIRM:`) stays until you have answered.
+- A part that changes files waits for you like any other task. The notice line names the command, for example `/confirm 7 <n>`, and the card of the task lists the answers. A later notice may take its place, but the counter in the header (`Waits for you` or `C:`) stays until you have answered.
 - At the end the notice says `The team is done: #<task> has the answer`. The answer comes up by itself unless you are busy with something else; choose that task to read it then. In every task the answer comes first and the prompt follows. `PageUp` and `PageDown` scroll the text, also while you write.
 - `/team` shows every open run in the main pane: what waits for you, what to type and the parts. If no bot can take a part that changes files, it also says why. This includes runs that you started on the web page or with `jbs team run`. Scroll with `PageUp` and `PageDown`, and choose another task to leave it.
 - `/team approve` starts a plan, `/team <part> done|retry|stop` answers a question about a part, and `/team cancel` stops the run. If several runs are open, put the run first: `/team <run> cancel`.

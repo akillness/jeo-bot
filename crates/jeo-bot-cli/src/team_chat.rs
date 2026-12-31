@@ -7,8 +7,8 @@ use crate::tui::state::TuiLang;
 use crate::tui::TuiApp;
 use crate::ReplHistory;
 use jeo_bot_bots::{
-    AskOptions, BotOrchestrator, BotsError, ChatOutcome, ChatSubmission, SubmitTaskOptions,
-    TaskExecutor, TeamTry,
+    team_not_started, AskOptions, BotOrchestrator, BotsError, ChatOutcome, ChatSubmission,
+    SubmitTaskOptions, TaskExecutor, TeamTry,
 };
 use jeo_bot_store::StoreError;
 use jeo_bot_types::{
@@ -33,6 +33,19 @@ fn one_line(text: &str) -> String {
 
 fn short(text: &str) -> String {
     one_line(text).chars().take(TITLE_CHARS).collect()
+}
+
+/// The answer of a run, or of one of its parts, for a person. The sample text of a test repeats
+/// what JeoBts itself has asked a bot, so words take its place; a canned reply stays.
+pub(crate) fn answer_words(text: &str, dry_run: bool, lang: TuiLang) -> &str {
+    if dry_run && text.lines().any(|line| line.starts_with("[dry-run:")) {
+        lang.pick(
+            "This was a test. No AI was asked, so there is no answer.",
+            "시험이었습니다. AI에게 묻지 않았으므로 답변이 없습니다.",
+        )
+    } else {
+        text
+    }
 }
 
 /// Why an open run, or a part of it, does not move although nobody has to answer anything.
@@ -257,7 +270,7 @@ impl TuiRuns {
     /// Follow a run that has just started, and say that it has.
     pub(crate) fn add(&mut self, run: &DelegationRun, app: &mut TuiApp) {
         self.open.push(run.id.clone());
-        app.selection_moved = false;
+        app.follow_newest();
         app.notice = Some(match app.lang {
             TuiLang::Ko => format!("팀이 일을 시작했습니다: {}", run.id),
             TuiLang::En => format!("The team works on it ({})", run.id),
@@ -341,7 +354,7 @@ fn finished(run: &DelegationRun, app: &mut TuiApp) -> String {
             false => format!("Team run {id} is done."),
         };
     };
-    let mut text = answer.clone();
+    let mut text = answer_words(answer, run.dry_run, app.lang).to_string();
     if !error.is_empty() {
         text += &format!("\n\n{error}");
     }
@@ -429,7 +442,7 @@ impl PlainTeam {
             match TaskExecutor::start_with_options(engine, None, ask.dry_run) {
                 Ok(exec) => self.exec = Some(exec),
                 Err(e) => {
-                    let _ = orch.cancel_team_run(&run.id, Some("the team could not start"));
+                    let _ = orch.cancel_team_run(&run.id, Some(team_not_started(&run)));
                     let _ = writeln!(out, "  The team could not start: {e}");
                     return false;
                 }
@@ -521,7 +534,8 @@ impl PlainTeam {
         };
         let known = self.open.remove(at);
         if let Some(answer) = &run.result {
-            let _ = writeln!(out, "{}", sanitize_tui_text(answer));
+            let shown = answer_words(answer, run.dry_run, TuiLang::En);
+            let _ = writeln!(out, "{}", sanitize_tui_text(shown));
             if !known.is_old {
                 history.record(&known.slug, &known.prompt, answer);
             }

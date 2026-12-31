@@ -889,8 +889,8 @@ impl Job<'_> {
                 if saved.is_some_and(|config| is_on(&config)) {
                     self.tell(
                         screen,
-                        "Phone access: on, but no phone gets in while JeoBts is not running",
-                        "휴대폰 접속: 켜짐. 하지만 JeoBts가 꺼져 있는 동안에는 휴대폰에서 열 수 없습니다",
+                        "Phone access: on, but no phone gets in right now",
+                        "휴대폰 접속: 켜짐. 하지만 지금은 휴대폰에서 열 수 없습니다",
                     )?;
                 }
                 return self.not_here(port, Who::Nobody);

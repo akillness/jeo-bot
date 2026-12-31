@@ -6,26 +6,26 @@
 
 ## 화면 구성 (6개 뷰)
 
-`jbs tui`에는 뷰가 여섯 개 있으며(`Alt+1..6`, `F1..F6` 또는 `/view <1..6|chat|tasks|skills|ontology|agents|cua>`), 웹 페이지와 같은 데이터를 보여 줍니다. `/lang en|ko`를 입력하면 언어가 바로 바뀝니다. 짧은 알림 일부와 슬래시 명령 설명은 영어로 남습니다.
+`jbs tui`에는 뷰가 여섯 개 있으며(`Alt+1..6`, `F1..F6` 또는 `/view <1..6|chat|activity|skills|memory|accounts|screen>`), 웹 페이지와 같은 데이터를 같은 이름으로 보여 줍니다. `/lang en|ko`를 입력하면 언어가 바로 바뀝니다. 짧은 알림 일부와 슬래시 명령 설명은 영어로 남습니다.
 
 | 뷰 | 웹 페이지에서 볼 수 있는 곳 |
 |---|---|
 | 대화 | 대화 화면 |
-| 작업·확인함 | **활동** |
-| 스킬 승인 | **설정**의 **스킬** |
-| 지식·온톨로지 | **설정**의 **기억** |
-| 에이전트·계정·JEV | **설정**의 **AI 계정**과 **JEV** |
-| 브라우저·CUA | **설정**의 **화면 조작** |
+| 활동 | **활동** |
+| 스킬 | **설정**의 **스킬** |
+| 기억 | **설정**의 **기억** |
+| AI 계정 | **설정**의 **AI 계정**과 **JEV** |
+| 화면 조작 | **설정**의 **화면 조작** |
 
 팀, Slack · Discord 채널, 단체 대화, 휴대폰은 웹 페이지에서 설정하거나 `jbs team`, `jbs channel`, `jbs room`, `jbs mobile` 명령으로 설정합니다.
 
-- **상단 상태 헤더 및 6-뷰 탭 바**: 활성 `@bot`(`[dry-run]` / `[code]`), 실행 모드, `think:<level>`, 실시간 작업 카운터, 탭 바(`[1] 대화  [2] 작업·확인함  [3] 스킬 승인  [4] 지식·온톨로지  [5] 에이전트·계정·JEV  [6] 브라우저·CUA`). 80열 터미널에서는 이름과 카운터(`R:`, `C:`, `D:`)가 짧게 표시되고, 메모리 요약은 100열부터 보입니다.
-- **뷰 1: 대화 · 코딩 에이전트 (`Chat`)**: 이중 패널(`Tasks & Inbox` + 응답/확인 카드), 마스킹된 워크스페이스(`redact_workspace_display`), 번호가 붙은 선택지를 보여 주는 확인 카드, UTF-8/한글 안전 입력창. 파일을 바꾸는 작업은 선택지가 세 개(진행, 읽기 전용으로 실행, 취소)이고, 그 밖의 작업은 두 개(진행, 취소)입니다. 방금 보낸 메시지가 선택되므로 답변이 여기에 바로 나타납니다. 새로 승인을 기다리는 카드도 저절로 나타납니다. 다만 이전 작업을 골라 두었거나, 글을 쓰고 있거나, 다른 카드나 선택 창이 열려 있으면 그대로 둡니다. 그때는 알림 줄에 카드를 여는 키가 표시됩니다.
-- **뷰 2: 작업 · 확인함 (`Tasks`)**: 필터 바(`f`: `전체 | 확인 필요 | 실행 중 | 완료`), 작업 목록, 상세 인스펙터, `x` 취소. `1`~`3` 키를 누르면 그 번호의 선택지로 바로 답하고, `Up`/`Down`으로 작업을 고릅니다.
-- **뷰 3: 스킬 승인 (`Skills HITL`)**: 대기 승인 큐(`skill_name`, SHA-256 검증 배지, `D3 Stage-2` bps, `rubric` bps, `PASS`/`FAIL`) 및 격리 목록. `[a]` 승인, `[d]` 거절, `[u]` 격리 복구(서버 `skill_lifecycle_fsm` / SHA-256 게이트 적용).
-- **뷰 4: 지식 · 온톨로지 (`Ontology`)**: KG 지표, 드리프트/임계치, 저장 용량, 위반 내역, 스냅샷 `v1..vN`, **2단계 확정 롤백**(`r` 대기 → `y` 확정 / `n`·`Esc` 취소).
-- **뷰 5: OAuth·API 프로바이더 · JEV (`Agents·JEV`)**: `[OAuth]` 태그가 붙은 7개 CLI 에이전트(로그인 상태, 마스킹된 활성 관리 계정, `Discovered`/`Catalog` 모델 수, `Left`/`Right` 또는 `h`/`l` + `Enter` 계정 전환, `[r]` 새로고침, `[s]` 라우터 동기화)와 `[API]`/`[Local]` 태그가 붙은 7개 API·로컬 프로바이더(`openai`, `anthropic`, `gemini`, `openrouter`, `ollama`, `llama-cpp`, `vllm`. `auth_source`, `ON`/`CFG`/`OFF`, 기본/커스텀 모델), `/login` 메뉴, `[c]`/`[e]`(API 행에서는 `[l]`도 가능) 프로바이더 설정 모달, `[t]` 실시간 연결 테스트, 그리고 JEV 모드·서킷 브레이커·유휴 P2·RTK 절감·Receipt v2 해시를 함께 표시합니다.
-- **뷰 6: 브라우저 · CUA (`CUA`)**: 옵트인 상태(`DISABLED (Opt-in Required)` / `ENABLED`), 비율·스텝·반복 한도, Receipt v2 커버리지 %, 허용/거부 건수 및 최근 감사 로그.
+- **상단 상태 헤더 및 6-뷰 탭 바**: 활성 `@bot`(`[dry-run]` / `[code]`), 실행 모드, `think:<level>`, 실시간 작업 카운터, 탭 바(`[1] 대화  [2] 활동  [3] 스킬  [4] 기억  [5] AI 계정  [6] 화면 조작`). 카운터는 말로 표시됩니다(`작업 중`, `확인할 일`, `완료`, `실패`). 자리가 모자라면 기억의 크기가 먼저 빠지고, 그다음 `실패`가 빠지며, 그래도 모자라면 `R:`, `C:`, `D:`로 줄여 씁니다.
+- **뷰 1: 대화 · 코딩 에이전트 (`Chat`)**: 이중 패널(작업 목록 + 응답/확인 카드), 마스킹된 워크스페이스(`redact_workspace_display`), 번호가 붙은 선택지를 보여 주는 확인 카드, UTF-8/한글 안전 입력창. 파일을 바꾸는 작업은 선택지가 세 개(진행, 읽기 전용으로 실행, 취소)이고, 그 밖의 작업은 두 개(진행, 취소)입니다. 방금 보낸 메시지가 선택되므로 답변이 여기에 바로 나타납니다. 새로 승인을 기다리는 카드도 저절로 나타납니다. 다만 이전 작업을 골라 두었거나, 글을 쓰고 있거나, 다른 카드나 선택 창이 열려 있으면 그대로 둡니다. 그때는 알림 줄에 카드를 여는 키가 표시됩니다.
+- **뷰 2: 활동 (`Activity`)**: 필터 바(`f`: `전체 | 확인할 일 | 작업 중 | 완료`), 작업 목록, 상세 인스펙터, `x` 취소. `1`~`3` 키를 누르면 그 번호의 선택지로 바로 답하고, `Up`/`Down`으로 작업을 고릅니다. 이 뷰는 가장 새 작업에서 열립니다. 마지막 메시지를 보낸 뒤 여기서 다른 작업을 골랐다면 그 작업이 그대로 열립니다.
+- **뷰 3: 스킬 (`Skills`)**: 확인할 스킬(이름, `시험 통과` 또는 `시험 실패`, 점수, 디스크의 파일이 다르면 경고)과 따로 빼 둔 스킬. `[a]` 승인, `[d]` 거절, `[u]` 복원(서버 `skill_lifecycle_fsm` / SHA-256 게이트 적용).
+- **뷰 4: 기억 (`Memory`)**: 기억에 든 양, 변화 정도와 한도, 문제, 저장된 상태 `v1..vN`. 저장된 상태로 되돌리는 일은 **두 단계**로 합니다(`r`로 묻고 `y`로 확정, `n`·`Esc`로 취소).
+- **뷰 5: AI 계정 (`AI accounts`)**: `[OAuth]` 태그가 붙은 7개 CLI 에이전트(상태 `연결됨`·`로그인 필요`·`설치 안 됨`, 마스킹된 활성 관리 계정, 모델 수, `Left`/`Right` 또는 `h`/`l` + `Enter` 계정 전환, `[r]` 새로고침, `[s]` 라우터 동기화)와 `[API]`/`[Local]` 태그가 붙은 7개 API·로컬 프로바이더(`openai`, `anthropic`, `gemini`, `openrouter`, `ollama`, `llama-cpp`, `vllm`. `auth_source`, 상태 `연결됨`·`아직 응답 없음`·`키 필요`·`설정 안 함`, 기본/커스텀 모델), `/login` 메뉴, `[c]`/`[e]`(API 행에서는 `[l]`도 가능) 프로바이더 설정 모달, `[t]` 실시간 연결 테스트, 그리고 그 아래에 JEV의 모드와 최근 답, RTK로 줄인 양, 최근 영수증을 표시합니다.
+- **뷰 6: 화면 조작 (`Screen control`)**: 켜져 있는지, 한도, 허용·거절·먼저 물어본 횟수, 영수증이 있는 요청의 비율, 최근 기록.
 - **개인정보 마스킹 패리티**: 모든 작업 결과, 오류, 워크스페이스, 계정 라벨, 감사 행은 ANSI/BiDi 제거, 비밀 마스킹, 이메일 마스킹(`a***@example.test`), 호스트 경로 축약(`~/...` / `.../<basename>`)을 거쳐 렌더링됩니다.
 
 ## 단축키
@@ -35,7 +35,7 @@
 | `Ctrl+M` | 모델/프로필 선택 팝업 열기·닫기(`router:<profile>` vs `pinned:<provider>/<model>`). `Ctrl+M`이 Enter로 전달되는 레거시 터미널에서는 `/model`을 사용하세요. |
 | `Ctrl+T` | `ThinkingLevel` 선택 팝업 열기·닫기(`auto`, `off`, `low`, `medium`, `high`, `max`). |
 | `Tab` / `Shift+Tab` | `/` 명령 자동완성 또는 포커스 순환(`Input -> Sidebar -> Main`). |
-| `Alt+1..6` / `F1..F6` | 6개 대시보드 뷰(`대화`, `작업·확인함`, `스킬 승인`, `지식·온톨로지`, `에이전트·계정·JEV`, `브라우저·CUA`) 즉시 전환. |
+| `Alt+1..6` / `F1..F6` | 6개 뷰(`대화`, `활동`, `스킬`, `기억`, `AI 계정`, `화면 조작`) 즉시 전환. |
 | `Ctrl+B` | 일시정지되지 않은 봇 순환 전환. |
 | `Alt+7..9` | 사이드바의 7~9번째 작업 즉시 선택. |
 | `Up` / `Down` | 작업 이동(`Sidebar`), 확인 선택지 이동(뷰 1의 `Main` 또는 빈 `Input`에서 `NeedsConfirm` 작업), 본문 스크롤(뷰 1의 `Main`). |
@@ -48,7 +48,7 @@
 
 ## 슬래시 명령
 
-`/login [provider]`, `/api [provider]`, `/logout <agent|provider>`, `/provider [list|refresh|config <p>|set <p> ...|unset <p>|test <p>|select <p> [m]]`, `/model`, `/mode`, `/view <1..6|chat|tasks|skills|ontology|agents|cua>`, `/lang <en|ko>`, `/workspace <dir>`, `/dry-run [on|off]`, `/account [list|select <agent> <acct>]`, `/skill <approve|reject|restore> <name>`, `/ontology <rollback <ver>|confirm|cancel>`, `/sync`, `/cua`, `/agents [refresh]`, `/role [chat|coding]`, `/code <prompt>`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/team [approve|cancel|<part> done|retry|stop]`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
+`/login [provider]`, `/api [provider]`, `/logout <agent|provider>`, `/provider [list|refresh|config <p>|set <p> ...|unset <p>|test <p>|select <p> [m]]`, `/model`, `/mode`, `/view <1..6|chat|activity|skills|memory|accounts|screen>`, `/lang <en|ko>`, `/workspace <dir>`, `/dry-run [on|off]`, `/account [list|select <agent> <acct>]`, `/skill <approve|reject|restore> <name>`, `/ontology <rollback <ver>|confirm|cancel>`, `/sync`, `/cua`, `/agents [refresh]`, `/role [chat|coding]`, `/code <prompt>`, `/thinking`, `/profile`, `/tasks`, `/status`, `/confirm <id> <n>`, `/cancel <id>`, `/team [approve|cancel|<part> done|retry|stop]`, `/followup <id> <prompt>`, `/new`, `/bot [slug]`, `/help`, `/quit`.
 
 - `/mode`는 `/model`의 별칭이며, `Ctrl+M` 선택기는 `router:<profile>`과 함께 로그인된 OAuth 모델(`agent:<kind>/<model>`, `[OAuth]` 태그) 및 설정된 API/로컬 프로바이더 모델(`pinned:<provider>/<model>`, `[API]`/`[Local]` 태그, 커스텀 모델 ID 포함)을 동적으로 포함합니다.
 - `/login [provider]`는 통합 `LoginMenu` 모달을 열거나 특정 OAuth CLI 에이전트·API/로컬 프로바이더 로그인을 실행합니다(`gemini`는 Gemini API 설정, `gemini-cli`는 CLI OAuth). `/api [provider]`는 마스킹된 `*` API 키 입력, `Ctrl+S` 저장, `llama-cpp`/`vllm`용 인증 모드 전환(`local`/`stored_key`/`env_var`), 기본 URL, 실시간 테스트를 지원하는 `ProviderConfig` 모달을 엽니다(슬래시 줄의 비밀 플래그는 거부). `/logout <agent|provider>`는 OAuth 에이전트 로그아웃 또는 저장된 API/로컬 프로바이더 항목 제거를 수행합니다.
@@ -63,7 +63,7 @@
 **터미널 UI에서**
 
 - 알림 줄에 "팀이 일을 시작했습니다"와 실행 번호가 표시됩니다. 각 부분은 사이드바에 작업으로 나타납니다.
-- 파일을 바꾸는 부분은 다른 작업과 마찬가지로 사용자 승인을 기다립니다. 알림 줄에 `/confirm 7 <n>`처럼 입력할 명령이 표시되고, 선택지는 그 작업의 카드에 나옵니다. 이 알림은 다음 알림으로 바뀔 수 있지만, 헤더의 카운터(`C:` 또는 `CONFIRM:`)는 답할 때까지 남아 있습니다.
+- 파일을 바꾸는 부분은 다른 작업과 마찬가지로 사용자 승인을 기다립니다. 알림 줄에 `/confirm 7 <n>`처럼 입력할 명령이 표시되고, 선택지는 그 작업의 카드에 나옵니다. 이 알림은 다음 알림으로 바뀔 수 있지만, 헤더의 카운터(`확인할 일` 또는 `C:`)는 답할 때까지 남아 있습니다.
 - 작업이 끝나면 알림 줄에 `팀이 일을 마쳤습니다: 답변은 #<task>에 있습니다`라고 표시됩니다. 다른 일을 하고 있지 않으면 답변이 저절로 나타나고, 그렇지 않으면 그 작업을 선택해 읽을 수 있습니다. 모든 작업에서 답변이 먼저 나오고 프롬프트는 그 아래에 있습니다. 글을 입력하는 중에도 `PageUp`과 `PageDown`으로 스크롤할 수 있습니다.
 - `/team`을 입력하면 진행 중인 모든 실행이 본문에 나타납니다. 답을 기다리는 일, 입력할 명령어, 각 부분의 상태를 볼 수 있습니다. 파일을 바꾸는 부분을 맡을 봇이 없으면 그 이유도 나옵니다. 웹 페이지나 `jbs team run`으로 시작한 실행도 함께 보입니다. `PageUp`과 `PageDown`으로 스크롤하고, 다른 작업을 고르면 닫힙니다.
 - `/team approve`는 계획을 시작하고, `/team <part> done|retry|stop`은 한 부분에 대한 질문에 답하며, `/team cancel`은 실행을 멈춥니다. 여러 실행이 열려 있으면 실행 번호를 먼저 적습니다. 예: `/team <run> cancel`

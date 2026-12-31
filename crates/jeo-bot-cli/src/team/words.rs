@@ -80,6 +80,23 @@ pub(super) fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// `head` and the bots behind it. A window breaks a long line anywhere, also inside a name, so
+/// the line ends behind a bot before that. With 0 `columns`, for a script, it stays one line.
+pub(super) fn bot_line(head: &str, bots: &[String], columns: u16) -> String {
+    let (mut out, mut used) = (head.to_string(), Span::raw(head).width());
+    for (i, bot) in bots.iter().enumerate() {
+        let comma = if i + 1 < bots.len() { "," } else { "" };
+        let width = Span::raw(bot).width() + comma.len();
+        if columns > 0 && i > 0 && used + 1 + width > usize::from(columns) {
+            out += "\n ";
+            used = 1;
+        }
+        out += &format!(" {bot}{comma}");
+        used += 1 + width;
+    }
+    out
+}
+
 /// Columns as wide as the terminal shows them; Hangul takes two cells.
 pub(super) fn print_table(head: &[&str], rows: &[Vec<String>]) {
     let width = |s: &str| Span::raw(s).width();
@@ -440,6 +457,27 @@ mod tests {
             eligible: reason == "ready",
             reason: reason.into(),
         }
+    }
+
+    #[test]
+    fn a_list_of_bots_is_never_broken_inside_a_name() {
+        let bots = ["제오 (@jeo)", "Jaekkak (@jaekkak)", "Memo (@memo)"].map(String::from);
+        let one = "On the team: 제오 (@jeo), Jaekkak (@jaekkak), Memo (@memo)";
+        assert_eq!(bot_line("On the team:", &bots, 0), one);
+        assert_eq!(bot_line("On the team:", &bots, 80), one);
+        for columns in [30, 44, 45, 60] {
+            let text = bot_line("On the team:", &bots, columns);
+            let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(words, one, "nothing is lost");
+            for line in text.lines() {
+                assert!(
+                    Span::raw(line).width() <= columns.into(),
+                    "{columns}: {text}"
+                );
+                assert!(!line.ends_with(')') || line.ends_with("(@memo)"), "{text}");
+            }
+        }
+        assert_eq!(bot_line("On the team:", &bots, 45).lines().count(), 2);
     }
 
     #[test]

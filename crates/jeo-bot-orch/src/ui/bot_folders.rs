@@ -141,6 +141,13 @@ pub(super) fn whole_path(raw: &str, user_home: Option<&Path>) -> Option<PathBuf>
     path.is_absolute().then_some(path)
 }
 
+/// A folder as it was typed on the page, with `~/` spelled out. What is no whole path stays as it
+/// is and fails the check that follows.
+pub(super) fn typed_folder(raw: &str) -> String {
+    whole_path(raw, user_home().as_deref())
+        .map_or_else(|| raw.to_string(), |p| p.to_string_lossy().into_owned())
+}
+
 /// Why this bot cannot change files where it works now. `none`: it has no project folder, for
 /// example a starter bot, whose working folder lies in a hidden folder. `gone`: the folder it was
 /// given cannot be used, for example because it was renamed.

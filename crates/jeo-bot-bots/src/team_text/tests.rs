@@ -84,7 +84,7 @@ fn a_good_plan_is_read_and_cleaned() {
     assert_eq!(items[0].suggested_worker.as_deref(), Some("nubi"));
     assert_eq!(items[1].depends_on, [1]);
     assert!(!items[1].wants_coding, "only a real `true` counts");
-    assert_eq!(items[1].done_when, [DEFAULT_CHECK]);
+    assert_eq!(items[1].done_when, ["Answers the objective"]);
     assert_eq!(items[1].suggested_worker, None);
     assert_eq!(strangers, BTreeSet::from([2]));
 }
@@ -336,4 +336,40 @@ fn notes_cover_checks_and_a_replaced_bot() {
     };
     let text = note_of(&named, &ok(""));
     assert_eq!(text, "Fix (@jeo): @nubi could not do it, so @jeo did.");
+}
+
+#[test]
+fn what_the_team_says_follows_the_language_of_the_request() {
+    let (korean, other) = (run("이름을 바꿔 줘", &[]), run("Rename it", &[]));
+    let hangul = |text: &str| request_lang(text) == RequestLang::Ko;
+
+    // The reasons that the page, the terminal and JeoBts itself send are English.
+    for sent in ["cancelled by the owner", "cancelled", STOPPED_WITH_JEOBTS] {
+        let said = cancelled_with_changes(&korean, Some(sent));
+        assert!(hangul(&said) && !said.contains("cancelled"), "{said}");
+        let said = cancelled_with_changes(&other, Some(sent));
+        assert!(said.starts_with(sent), "{said}");
+    }
+    // What the owner has written stays.
+    let said = cancelled_with_changes(&korean, Some("never mind"));
+    assert!(said.starts_with("never mind. 코딩"), "{said}");
+
+    let why = "team.json cannot be used (key must be a string)";
+    assert_eq!(team_error(&other.request, why), why);
+    assert_eq!(
+        team_error(&korean.request, why),
+        "team.json 파일을 쓸 수 없습니다 (key must be a string)"
+    );
+    assert!(hangul(&team_error(&korean.request, TEAM_IS_OFF)));
+    assert_eq!(team_error(&other.request, TEAM_IS_OFF), TEAM_IS_OFF);
+    assert_eq!(team_not_started(&korean), "팀을 시작하지 못했습니다");
+
+    let reply = plan(json!([
+        {"id": 1, "title": "조사", "objective": "노트북 가격을 찾는다"},
+        {"id": 2, "title": "요약", "objective": "표로 정리한다"},
+    ]));
+    let PlanReply::Items { items, .. } = parse_plan(&reply, &team()).unwrap() else {
+        panic!("items");
+    };
+    assert_eq!(items[0].done_when, ["맡긴 일에 답합니다"]);
 }

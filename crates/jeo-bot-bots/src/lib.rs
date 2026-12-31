@@ -36,6 +36,7 @@ pub mod team_routing;
 pub use team_routing::*;
 mod team_run;
 mod team_text;
+pub use team_text::team_not_started;
 mod team_trouble;
 
 use chrono::{DateTime, TimeZone, Utc};
@@ -354,6 +355,18 @@ pub struct ScheduleTickReport {
     pub skipped_leased: usize,
     pub deferred: usize,
     pub runs: Vec<ScheduleRun>,
+    /// Jobs that were due and did not start, because what they asked for last is still open.
+    pub waiting: Vec<ScheduleWait>,
+}
+
+/// A job at a fixed time whose last task is not over yet, so it does not start a second one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleWait {
+    pub rule_id: String,
+    pub slug: String,
+    pub name: String,
+    pub task_id: u64,
+    pub state: TaskState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2428,8 +2441,9 @@ impl BotOrchestrator {
         let mut eligible = Vec::new();
         let mut by_id = BTreeMap::new();
         let mut skipped_leased = 0usize;
+        let mut waiting = Vec::new();
 
-        for rule in rules {
+        for mut rule in rules {
             if !rule.enabled {
                 continue;
             }
@@ -2441,6 +2455,28 @@ impl BotOrchestrator {
             let matched = match_rule_due(&rule, now, now_ms_u);
             if matched.is_none() && pending_ms.is_none() {
                 continue;
+            }
+            let last = self.schedule_runs(&rule.id, 1)?.into_iter().next();
+            let asked = last.map(|run| self.schedule_run_task(&run)).transpose()?;
+            if let Some(task) = asked.flatten() {
+                if !task.state.is_terminal() {
+                    waiting.push(ScheduleWait {
+                        rule_id: rule.id,
+                        slug: rule.slug,
+                        name: rule.name,
+                        task_id: task.id,
+                        state: task.state,
+                    });
+                    continue;
+                }
+                // "Every hour" counts from the end of the work, not from the question about it:
+                // the owner has just answered, and the next one can wait for its time.
+                if rule.schedule_kind == ScheduleKind::Interval && pending_ms.is_none() {
+                    rule.last_run_at = rule.last_run_at.max(task.finished_at);
+                    if match_rule_due(&rule, now, now_ms_u).is_none() {
+                        continue;
+                    }
+                }
             }
             let due_ms = effective_due_timestamp(pending_ms, matched.unwrap_or(now_ms_u));
             let lease_key = format!("auto:{}", rule.id);
@@ -2508,11 +2544,11 @@ impl BotOrchestrator {
                 .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
                 .unwrap_or_else(now_iso);
 
-            let mut waiting = None;
-            let res = self.ask_or_wait(&rule.slug, &rule.prompt, opts, &mut waiting);
+            let mut asks = None;
+            let res = self.ask_or_wait(&rule.slug, &rule.prompt, opts, &mut asks);
             match res {
                 Ok(mut resp) => {
-                    if let Some(task) = waiting {
+                    if let Some(task) = asks {
                         resp.text = format!("{ASKS_WITH_TASK}{task} asks for your OK first.");
                     }
                     let quiet = is_quiet_reply(&resp.text);
@@ -2563,7 +2599,7 @@ impl BotOrchestrator {
                             delivery_status = "missing_channel_target";
                         }
                     }
-                    let status = match waiting {
+                    let status = match asks {
                         Some(_) => TaskState::NeedsConfirm.as_str(),
                         None if quiet => "quiet",
                         None => "ok",
@@ -2619,6 +2655,7 @@ impl BotOrchestrator {
             skipped_leased,
             deferred: plan.defer.len(),
             runs,
+            waiting,
         })
     }
 
@@ -3825,6 +3862,76 @@ mod tests {
             assert!(!rule.enabled);
         }
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_job_does_not_ask_again_while_its_last_question_is_open() {
+        let (base, ws, orch) = temp_orch();
+        let params = json!({
+            "name": "sched",
+            "workspace": ws,
+            "access_mode": "readonly",
+            "allow_mcp_in_readonly": false,
+        });
+        orch.create_bot(serde_json::from_value(params).unwrap())
+            .unwrap();
+        let every = Some(3_600_000);
+        let on_change = DeliveryMode::OnChange;
+        let interval = ScheduleKind::Interval;
+        let rule = orch
+            .schedule_add(
+                "sched", "tidy", interval, None, every, None, "Tidy", on_change, None,
+            )
+            .unwrap();
+        let db = orch.home.open_db().unwrap();
+        let input = jeo_bot_store::NewTaskInput {
+            bot_slug: "sched".into(),
+            title: "Tidy".into(),
+            prompt: "Tidy".into(),
+            mode: "agent:codex".into(),
+            requested_thinking: ThinkingLevel::Auto,
+            parent_task_id: None,
+            execution_options: Default::default(),
+        };
+        let answers = ["Go ahead".to_string(), "Cancel task".to_string()];
+        let task = db
+            .create_task_needing_confirm(input, "May I?", &answers)
+            .unwrap();
+        let text = format!("{ASKS_WITH_TASK}{} asks for your OK first.", task.id);
+        let run = db.record_schedule_run_success(
+            &rule.id,
+            "sched",
+            TaskState::NeedsConfirm.as_str(),
+            &text,
+            "hash",
+            false,
+            "silent",
+            &now_iso(),
+            false,
+            None,
+        );
+        let asked_at = DateTime::parse_from_rfc3339(&run.unwrap().started_at).unwrap();
+        let dry = AskOptions {
+            dry_run: true,
+            ..Default::default()
+        };
+        let tick = |ms: i64| {
+            let at = asked_at.to_utc() + chrono::Duration::milliseconds(3_600_000 + ms);
+            orch.schedule_tick(&dry, Some(at)).unwrap()
+        };
+        // Its time comes, and nobody has answered yet.
+        for ms in [0, 7_200_000] {
+            let report = tick(ms);
+            assert_eq!((report.ran, report.waiting.len()), (0, 1));
+            assert_eq!(report.waiting[0].task_id, task.id);
+        }
+        // After the answer it takes an hour again, however old the question was.
+        std::thread::sleep(Duration::from_millis(30));
+        db.cancel_task(task.id, None).unwrap();
+        let report = tick(10);
+        assert_eq!((report.ran, report.waiting.len()), (0, 0));
+        assert_eq!(tick(7_200_000).ran, 1);
         let _ = fs::remove_dir_all(&base);
     }
 
