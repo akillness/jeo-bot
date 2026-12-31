@@ -625,11 +625,11 @@ fn items(v: &Value) -> impl Iterator<Item = (&String, &Value)> + Clone {
     v.as_object().into_iter().flatten()
 }
 
+/// No answer at all is not "nothing is set": then the ports of the owner would look free.
 fn read_serve(raw: &str, name: &str) -> Option<Serve> {
-    let text = raw.trim();
-    let raw: Value = match text {
-        "" | "null" => json!({}),
-        _ => serde_json::from_str(text).ok()?,
+    let raw: Value = match raw.trim() {
+        "null" => json!({}),
+        text => serde_json::from_str(text).ok()?,
     };
     raw.as_object()?;
     let mut entries = read_layer(&raw, Layer::Permanent, name)?;
@@ -1289,8 +1289,7 @@ impl Tailscale {
         });
         saved.map_err(|e| {
             if is_new {
-                self.take_out(&before, https_port);
-                memory.seen = None;
+                self.undo(&mut memory, &access);
             }
             failed(status, e)
         })
@@ -1322,29 +1321,35 @@ impl Tailscale {
             memory.link = Some((Instant::now(), link));
             return Err((PhoneState::HttpsOff, None));
         }
-        let said = ran.err.to_ascii_lowercase();
-        if self.os != Os::Windows
-            && ["access denied", "permission denied"]
-                .iter()
-                .any(|t| said.contains(t))
-        {
-            return Err((PhoneState::NoPermission, None));
-        }
 
-        let after = self.look(memory);
+        let mut after = self.look(memory);
+        if after.serve.is_err() {
+            // Nobody can say then what is there now, so ask once more.
+            after = self.look(memory);
+        }
         let entry = after
             .entries()
             .iter()
             .find(|e| e.port == https_port && e.is_ours(port));
         let https = after.net.as_ref().map_or(true, |n| n.https);
+        let name = |seen: &Seen| seen.serve.as_ref().ok().map(|s| s.name.clone());
         let rest = |seen: &Seen| seen.serve.as_ref().ok().map(|s| s.without(https_port));
-        let untouched = rest(before) == rest(&after);
+        let untouched = name(before) == name(&after) && rest(before) == rest(&after);
         if https && untouched && entry.is_some_and(|e| !e.funnel) {
             return Ok(is_new);
         }
         if entry.is_some() && is_new {
-            self.take_out(before, https_port);
+            self.take_out(&after, https_port);
             memory.seen = None;
+        }
+        let said = ran.err.to_ascii_lowercase();
+        let is_refusal = |text: &&str| said.contains(*text);
+        if self.os != Os::Windows
+            && ["access denied", "permission denied"]
+                .iter()
+                .any(is_refusal)
+        {
+            return Err((PhoneState::NoPermission, None));
         }
         if !https {
             memory.link = Some((Instant::now(), HTTPS_PAGE.to_string()));
@@ -1357,6 +1362,17 @@ impl Tailscale {
             Ok(_) => clean(&ran.err).unwrap_or_else(|| "the address is not there".to_string()),
         };
         Err((PhoneState::Failed, Some(message)))
+    }
+
+    /// Takes back an entry that `add` made, unless somebody has changed it since.
+    fn undo(&self, memory: &mut Memory, made: &PhoneAccess) {
+        let now = self.look(memory);
+        let is_same = now.serve.as_ref().is_ok_and(|s| s.name == made.host);
+        let mut entries = now.entries().iter();
+        if is_same && entries.any(|e| e.port == made.https_port && e.is_ours(made.local_port)) {
+            self.take_out(&now, made.https_port);
+            memory.seen = None;
+        }
     }
 
     /// Removes "/" on this port and nothing else. Only for an entry that JeoBts made.
@@ -1373,6 +1389,7 @@ impl Tailscale {
     pub fn remove(&self, block: Option<&PhoneAccess>, port: u16) -> Option<Left> {
         let mut memory = self.memory();
         let local_port = block.map_or(port, |b| b.local_port);
+        let is_here = |to: &str| [local_port, port].map(|p| local_target(to, p)) != [None; 2];
         let left = |https_port: u16, message: Option<String>| {
             let command = format!("tailscale serve --https={https_port} --set-path=/ off");
             Some(Left { command, message })
@@ -1389,7 +1406,7 @@ impl Tailscale {
             e.layer == Layer::Permanent
                 && e.kind == Kind::Https
                 && block.is_none_or(|b| b.https_port == e.port)
-                && root.is_some_and(|(_, to)| local_target(to, local_port).is_some())
+                && root.is_some_and(|(_, to)| is_here(to))
         };
         let entry = serve.entries.iter().find(leads_here)?;
         let https_port = entry.port;
@@ -1966,13 +1983,15 @@ mod tests {
             let status = Case::new(json!({})).net("/Self/DNSName", json!(odd)).status;
             assert_eq!(read_net(&status.to_string()).unwrap().name, "");
         }
-        for empty in ["", " \n", "null", "{}", r#"{"TCP":null,"Web":{}}"#] {
+        for empty in ["null\n", "{}", r#"{"TCP":null,"Web":{}}"#] {
             assert!(
                 read_serve(empty, NAME).unwrap().entries.is_empty(),
                 "{empty}"
             );
         }
         for bad in [
+            "",
+            " \n",
             "{",
             "[]",
             "5",
