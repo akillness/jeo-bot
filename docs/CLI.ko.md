@@ -134,7 +134,7 @@ export JEO_BOT_UI_TOKEN="$(openssl rand -hex 24)"
 jbs ui --bot secretary --token-env JEO_BOT_UI_TOKEN
 ```
 
-**`jbs mobile`**을 쓰려면 이 컴퓨터와 휴대폰에 Tailscale이 있고, 같은 계정으로 로그인되어 있고, JeoBts가 실행 중이어야 합니다.
+`jbs mobile`을 쓰려면 이 컴퓨터와 휴대폰에 Tailscale이 있고, 같은 계정으로 로그인되어 있고, JeoBts가 실행 중이어야 합니다.
 
 | `jbs mobile`의 옵션 | 뜻 |
 |---|---|
@@ -147,7 +147,7 @@ jbs ui --bot secretary --token-env JEO_BOT_UI_TOKEN
 
 종료 코드 0은 완료, 1은 아직 할 일이 있다는 뜻이며 무엇인지는 화면에 나옵니다. 모든 순서는 [`HOSTING.ko.md`](./HOSTING.ko.md)에 있습니다.
 
-**`jbs service`**는 macOS에서는 launchd, Linux에서는 systemd 사용자 유닛, Windows에서는 예약 작업을 씁니다. `--port <n>`은 포트를 바꾸고, `--dry-run`은 무엇을 쓸지만 보여 줍니다. 서비스는 `~/.jeo-bot/daemon.token`에 있는, 바뀌지 않는 토큰을 씁니다.
+`jbs service`는 macOS에서는 launchd, Linux에서는 systemd 사용자 유닛, Windows에서는 예약 작업을 씁니다. `--port <n>`은 포트를 바꾸고, `--dry-run`은 무엇을 쓸지만 보여 줍니다. 서비스는 `~/.jeo-bot/daemon.token`에 있는, 바뀌지 않는 토큰을 씁니다.
 
 ## 실행 중이거나 기다리는 작업
 
