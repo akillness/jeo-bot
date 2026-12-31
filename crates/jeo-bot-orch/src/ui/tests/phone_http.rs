@@ -419,6 +419,50 @@ fn a_stranger_at_the_webhooks_does_not_lock_the_owner_out() {
     s.stop();
 }
 
+/// `jbs mobile off` without this server, or a second one with the same home.
+#[test]
+fn what_another_jeobts_saves_counts_here_too() {
+    let s = Server::start("phone-window");
+    let owner = s.owner();
+    switch_on(&s, &owner, false);
+    let (phone, _) = s.pair(&owner, "phone");
+    let visit = |account: &str| {
+        let mut headers = through_tailscale(Some(account));
+        headers.push(("Cookie", &phone.cookie));
+        s.call("GET", "/api/ui/state", &headers, None)
+    };
+    assert_eq!(http_status(&visit("mina@example.com")), 200);
+    let elsewhere = |change: &dyn Fn(&mut HostingConfigFile)| {
+        let saved = s.home.update_hosting_config(|config| {
+            change(config);
+            Ok(true)
+        });
+        saved.unwrap();
+    };
+    elsewhere(&|config| config.phone = Some(block(true)));
+    assert_kept_out(&visit("mina@example.com"));
+    assert_eq!(http_status(&visit(OWNER)), 200);
+
+    let mut stream = connect_loopback_with_retry(s.addr);
+    write!(
+        stream,
+        "GET /api/ui/events HTTP/1.1\r\nHost: {PUBLIC_HOST}\r\nTailscale-User-Login: {OWNER}\r\nCookie: {}\r\n\r\n",
+        phone.cookie
+    )
+    .unwrap();
+    read_sse_until(&mut stream, "event: snapshot", Duration::from_secs(60));
+    crate::tailscale::close(&s.home).unwrap();
+    assert!(server_closes(&mut stream), "phone access is off");
+    assert_eq!(error_of(&visit(OWNER)), "public_address_not_saved");
+
+    // With a file that nobody can read, nobody gets in.
+    switch_on(&s, &owner, true);
+    assert_eq!(http_status(&visit(OWNER)), 200);
+    fs::write(s.home.hosting_config_path(), "{").unwrap();
+    assert_eq!(error_of(&visit(OWNER)), "public_address_not_saved");
+    s.stop();
+}
+
 #[test]
 fn the_account_of_the_owner_is_in_no_answer() {
     let s = Server::start("phone-account");

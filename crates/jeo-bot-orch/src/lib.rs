@@ -1312,6 +1312,7 @@ fn handle_connection(
     }
 
     let public = runtime.public_origin();
+    public.keep_up(home);
     let is_public = public.is_public_request(&headers);
 
     // Before anything that answers or counts, so that a stranger in the network of the owner

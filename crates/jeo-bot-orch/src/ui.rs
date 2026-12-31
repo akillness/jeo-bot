@@ -11696,6 +11696,7 @@ fn handle_ui_sse(
 
     let mut last_ping = Instant::now();
     loop {
+        ui_state.hosting.public.keep_up(home);
         if ui_state.shutdown.load(Ordering::Relaxed)
             || !ui_state.is_sse_auth_still_valid(&auth)
             || is_stream_disconnected(stream)

@@ -14,6 +14,7 @@ use jeo_bot_policy::{
 use jeo_bot_store::{device_label, MAX_DEVICE_LABEL_CHARS};
 use jeo_bot_types::{HostingConfigFile, PairedDevice, PhoneAccess};
 use std::sync::{OnceLock, RwLock, RwLockReadGuard};
+use std::time::SystemTime;
 
 pub(crate) const UI_DEVICE_COOKIE_NAME: &str = "jeo_ui_device";
 
@@ -58,22 +59,30 @@ with the account that your computer uses.
 비공개 페이지입니다. 내 페이지라면 이 기기의 Tailscale 앱에서 컴퓨터와 같은 계정으로 로그인하세요.
 ";
 
+/// When a file was written and how long it is. Every save makes another one.
+type Stamp = Option<(SystemTime, u64)>;
+
 /// The part of `hosting.json` that decides who gets in.
 #[derive(Debug, Default)]
 struct SavedAddress {
     origin: Option<String>,
     phone: Option<PhoneAccess>,
+    /// Of the file that this comes from.
+    stamp: Stamp,
 }
 
 impl SavedAddress {
     /// With a broken `hosting.json` there is no public address, so forwarded requests are refused.
     fn read(home: &BotHome) -> Self {
+        // First the stamp: a file that is replaced right now is read again next time.
+        let stamp = Self::stamp(home).unwrap_or_default();
         match home.load_hosting_config() {
             Ok(config) => {
                 let config = config.unwrap_or_default();
                 Self {
                     origin: config.public_origin,
                     phone: config.phone,
+                    stamp,
                 }
             }
             Err(e) => {
@@ -81,8 +90,19 @@ impl SavedAddress {
                     "Ignoring hosting.json: {}",
                     sanitize_agent_text(&e.to_string())
                 );
-                Self::default()
+                Self {
+                    stamp,
+                    ..Self::default()
+                }
             }
+        }
+    }
+
+    fn stamp(home: &BotHome) -> std::io::Result<Stamp> {
+        match std::fs::metadata(home.hosting_config_path()) {
+            Ok(meta) => Ok(Some((meta.modified()?, meta.len()))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
     }
 }
@@ -143,6 +163,14 @@ impl PublicOrigin {
     pub(super) fn follow(&self, home: &BotHome) {
         let mut saved = self.saved.write().unwrap_or_else(|e| e.into_inner());
         *saved = SavedAddress::read(home);
+    }
+
+    /// Another JeoBts of the same home may have switched phone access off, and nobody tells this
+    /// one. So it looks at the file before it lets somebody in.
+    pub(crate) fn keep_up(&self, home: &BotHome) {
+        if SavedAddress::stamp(home).is_ok_and(|now| now != self.saved().stamp) {
+            self.follow(home);
+        }
     }
 
     /// Phone access is for devices of the owner's own Tailscale network, and with `only_me` for
