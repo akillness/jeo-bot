@@ -79,7 +79,7 @@ use jeo_bot_types::{
     AccessMode, AgentRole, BotConfig, BotSessionRecord, ChannelKind, CliAgentKind, CuaRiskDecision,
     DeliveryMode, HandoffStatus, MemoryCompactResult, MemoryEntry, MemoryStats, RequestOrigin,
     RoomHandoff, RoomMessage, RoomState, RouterExecutionTrace, RouterProfile, ScheduleKind,
-    ScheduleRule, ScheduleRun, SessionKind, SessionStatus, ThinkingLevel,
+    ScheduleRule, ScheduleRun, SessionKind, SessionStatus, TaskRecord, TaskState, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -92,6 +92,8 @@ use thiserror::Error;
 
 pub const ROOM_LEASE_TTL_MS: i64 = 10 * 60 * 1_000;
 pub const IMPORT_READ_MAX_BYTES: u64 = 512 * 1024;
+/// How the text of a scheduled run starts that left a task for the owner's OK.
+const ASKS_WITH_TASK: &str = "Task #";
 
 /// An error that says what to do next stands alone.
 fn ai_error_text(e: &AiError) -> String {
@@ -1115,6 +1117,18 @@ impl BotOrchestrator {
         prompt: &str,
         opts: &AskOptions,
     ) -> Result<ChatResponse, BotsError> {
+        self.ask_or_wait(slug, prompt, opts, &mut None)
+    }
+
+    /// Like [`Self::ask`], and `waiting` gets the task that waits for the owner's OK when the
+    /// bot may not work without it.
+    fn ask_or_wait(
+        &self,
+        slug: &str,
+        prompt: &str,
+        opts: &AskOptions,
+        waiting: &mut Option<u64>,
+    ) -> Result<ChatResponse, BotsError> {
         let _turn_guard = self.enter_interactive_turn_guard();
         let control = opts.run_control(&self.stop);
         let bot = opts.bot_to_run(self.home.load_bot(slug)?);
@@ -1252,6 +1266,7 @@ impl BotOrchestrator {
                 },
             )?;
             let provider_kind = ProviderKind::from_cli_agent(res.plan.agent);
+            *waiting = res.task_id;
             return Ok(ChatResponse {
                 provider: provider_kind,
                 model: res.plan.model,
@@ -2374,16 +2389,34 @@ impl BotOrchestrator {
         Ok(runs)
     }
 
+    /// The task that a run of a schedule left for the owner's OK, as it is now.
+    pub fn schedule_run_task(&self, run: &ScheduleRun) -> Result<Option<TaskRecord>, BotsError> {
+        let waits = run.status == TaskState::NeedsConfirm.as_str();
+        let text = run.output.as_deref().filter(|_| waits);
+        let id = text.and_then(|text| text.strip_prefix(ASKS_WITH_TASK)?.split(' ').next());
+        match id.and_then(|id| id.parse().ok()) {
+            Some(id) => Ok(self.home.open_db()?.get_task(id)?),
+            None => Ok(None),
+        }
+    }
+
     pub fn schedule_remove(&self, id: &str) -> Result<bool, BotsError> {
         let db = self.home.open_db()?;
         Ok(db.remove_schedule_rule(id)?)
     }
 
+    /// Run what is due. Nobody watches a job at a fixed time, so it never confirms for the
+    /// owner: what needs an OK becomes a task that waits, no matter who calls this.
     pub fn schedule_tick(
         &self,
         opts: &AskOptions,
         at: Option<DateTime<Utc>>,
     ) -> Result<ScheduleTickReport, BotsError> {
+        let opts = &AskOptions {
+            http_origin: true,
+            confirm_owner: false,
+            ..opts.clone()
+        };
         let db = self.home.open_db()?;
         let now = at.unwrap_or_else(Utc::now);
         let now_ms_u = now.timestamp_millis().max(0) as u64;
@@ -2472,9 +2505,13 @@ impl BotOrchestrator {
                 .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
                 .unwrap_or_else(now_iso);
 
-            let res = self.ask(&rule.slug, &rule.prompt, opts);
+            let mut waiting = None;
+            let res = self.ask_or_wait(&rule.slug, &rule.prompt, opts, &mut waiting);
             match res {
-                Ok(resp) => {
+                Ok(mut resp) => {
+                    if let Some(task) = waiting {
+                        resp.text = format!("{ASKS_WITH_TASK}{task} asks for your OK first.");
+                    }
                     let quiet = is_quiet_reply(&resp.text);
                     let hash = if quiet {
                         rule.last_output_hash.clone().unwrap_or_default()
@@ -2523,7 +2560,11 @@ impl BotOrchestrator {
                             delivery_status = "missing_channel_target";
                         }
                     }
-                    let status = if quiet { "quiet" } else { "ok" };
+                    let status = match waiting {
+                        Some(_) => TaskState::NeedsConfirm.as_str(),
+                        None if quiet => "quiet",
+                        None => "ok",
+                    };
                     let disable_after = rule.schedule_kind == ScheduleKind::Once;
                     let pause_reason = if disable_after {
                         Some("completed_once")

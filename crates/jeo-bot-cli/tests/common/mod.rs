@@ -44,6 +44,22 @@ while [ $# -gt 0 ]; do [ "$1" = -o ] && echo 'High at noon.' > "$2"; shift; done
         );
     }
 
+    /// From now on the owner is signed in to Codex, which writes `changed.txt` in its folder.
+    #[allow(dead_code)] // not every test file needs it
+    pub fn let_codex_change_files(&self) {
+        self.stand_in(
+            "codex",
+            r#"[ "$1" = login ] && echo 'Logged in using ChatGPT' && exit 0
+[ "$1" = --version ] && echo 'codex 1.0' && exit 0
+cat > /dev/null
+while [ $# -gt 0 ]; do
+  [ "$1" = -C ] && echo changed > "$2/changed.txt"
+  [ "$1" = -o ] && echo 'Changed.' > "$2"
+  shift
+done"#,
+        );
+    }
+
     /// From now on `codex login` signs the owner in.
     #[allow(dead_code)] // not every test file needs it
     pub fn let_codex_sign_in(&self) {

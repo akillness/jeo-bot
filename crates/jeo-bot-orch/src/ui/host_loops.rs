@@ -43,13 +43,7 @@ pub(super) fn run_due_schedules(home: &BotHome, ui_state: &UiServerState) -> usi
     if !hosting_config(home).run_schedules {
         return 0;
     }
-    // Nobody is at the keyboard: like a channel message, a job can never confirm for the owner.
-    let opts = AskOptions {
-        http_origin: true,
-        confirm_owner: false,
-        ..Default::default()
-    };
-    match make_orch(home, ui_state).schedule_tick(&opts, None) {
+    match make_orch(home, ui_state).schedule_tick(&AskOptions::default(), None) {
         Ok(report) => report.ran,
         Err(e) => {
             eprintln!(

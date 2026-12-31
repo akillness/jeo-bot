@@ -29,7 +29,7 @@ Everything that JeoBts can do in the terminal, sorted by task. For the page in t
 
 - `jbs`, `jb` and `jeobts` are the same command.
 - `jbs --help` lists all commands, `jbs <command> --help` shows one of them in short. The options are explained here.
-- `<bot>` is the short name of a bot, such as `jeo`, without `@`. `jbs list` shows it in the first column.
+- `<bot>` is the short name of a bot, such as `jeo`. `@jeo` works too. `jbs list` shows it in the first column.
 - Put a text in quotes: `jbs ask jeo "Plan my day"`. It may start with a dash, such as a pasted list. `--` ends the options.
 - `--json` gives the answer in a form for scripts. Nearly all commands know it.
 - `--dry-run` is a test. It asks no AI, and its answers are sample text that starts with `[dry-run:`.
@@ -204,7 +204,7 @@ jbs create Reviewer --workspace ~/my-project --avatar kkom
 jbs edit reviewer --thinking high --description "Reads changes before I send them"
 ```
 
-**Be careful with `--access full`.** A coding bot with full access does not ask before it changes files in its own coding folder when you give it work in the terminal. The same goes for its jobs when you run `jbs schedule tick`. In the browser, in the team, in channels and in jobs that JeoBts starts by itself it still asks.
+**Be careful with `--access full`.** A coding bot with full access does not ask before it changes files in its own coding folder when you give it work in the terminal. In the browser, in the team, in channels and in [jobs at fixed times](#fixed-times) it still asks.
 
 Each bot has a folder `~/.jeo-bot/bots/<bot>/` with `SOUL.md` (its personality), `MEMORY.md` (what it always remembers), `skills/` and `bot.json` (its settings).
 
@@ -364,13 +364,13 @@ jbs create coder --agent claude --role coding --access worktree-write --coding-w
 
 ## Groups
 
-In a group, a bot passes a message on by writing `@` and the short name of another bot. In the terminal a group is called a room.
+In a group, only the bots that are called with `@` answer: by their short name, such as `@nubi`, or by the name that you see, such as `@Nubi`. Bots call each other the same way. If two members have the same name, it calls neither of them, and `jbs` says so. In the terminal a group is called a room.
 
 | Command | What it does |
 |---|---|
 | `jbs room create <name> --members <a,b>` | A new group. `--max-hops <n>` (default 4) limits how often a message is passed on, `--max-turns <n>` (default 12) how many answers there are |
 | `jbs room list` | All groups with their ids |
-| `jbs room post <id> "<text>"` | Write to the group. Name a bot by its short name, such as `@jeo`, or nobody answers |
+| `jbs room post <id> "<text>"` | Write to the group. Call a bot with `@`, or nobody answers |
 | `jbs room history <id> [--limit <n>]` | The latest messages |
 | `jbs room stop <id>` | Stops what is running. Later messages start again |
 
@@ -403,7 +403,7 @@ What you delete with `forget` cannot be stored again for 14 days, so that a bot 
 | Command | What it does |
 |---|---|
 | `jbs schedule add --bot <bot> --name <name> --prompt "<text>"` | A new job, with one of the times below |
-| `jbs schedule list [--bot <bot>]` | All jobs with their ids and last runs |
+| `jbs schedule list [--bot <bot>]` | All jobs with their ids and last runs, and which one waits for your OK |
 | `jbs schedule show <id> [--limit <n>]` | The answers of a job |
 | `jbs schedule remove <id>` | Remove a job |
 | `jbs schedule tick` | Run what is due now, once. `--dry-run` and the [options for the AI](#talk-to-your-bots) work too |
@@ -415,6 +415,8 @@ What you delete with `forget` cannot be stored again for 14 days, so that a bot 
 | `--once-at 2027-01-04T09:00:00+09:00` | Once. The time zone at the end is needed |
 
 `jbs ui` and the background service run the jobs by themselves if you switch on **Run scheduled jobs while JeoBts is open** on the page. You find it under **Use on your phone** > **Other ways to connect**. Otherwise a job runs only when you use `jbs schedule tick`.
+
+A bot for work on files always asks before such a job, even with full access, because nobody may be watching. `jbs schedule tick` and `jbs schedule list` then name the task that waits. Answer it on the page, or with `jbs tasks confirm <id> 1`.
 
 Answers stay on this computer, and `jbs schedule show <id>` prints them. To post them too, add `--delivery slack` or `--delivery discord`, together with `--channel <name>` for a connected channel or `--webhook-env <VAR>` for a webhook. With the other values `always`, `on_change`, `on_error` and `silent` nothing is posted.
 

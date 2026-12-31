@@ -29,7 +29,7 @@ JeoBts가 터미널에서 할 수 있는 모든 일을 목적별로 정리했습
 
 - `jbs`, `jb`, `jeobts`는 같은 명령입니다.
 - `jbs --help`는 모든 명령을, `jbs <command> --help`는 그 명령의 사용법을 짧게 보여 줍니다. 옵션은 이 문서에서 설명합니다.
-- `<bot>`에는 `jeo`처럼 짧은 봇 이름을 `@` 없이 적습니다. `jbs list`의 첫 번째 칸에 나옵니다.
+- `<bot>`에는 `jeo`처럼 짧은 봇 이름을 적습니다. `@jeo`라고 써도 됩니다. `jbs list`의 첫 번째 칸에 나옵니다.
 - 문장은 따옴표로 묶습니다: `jbs ask jeo "오늘 계획을 세워 줘"`. 붙여 넣은 목록처럼 `-`로 시작해도 됩니다. `--` 뒤에 오는 내용은 옵션으로 보지 않습니다.
 - `--json`을 붙이면 스크립트에서 쓰기 좋은 형태로 나옵니다. 거의 모든 명령에서 쓸 수 있습니다.
 - `--dry-run`은 시험입니다. AI에게 묻지 않으며, 답은 `[dry-run:`으로 시작하는 예시 문구입니다.
@@ -204,7 +204,7 @@ jbs create Reviewer --workspace ~/my-project --avatar kkom
 jbs edit reviewer --thinking high --description "보내기 전에 바뀐 내용을 읽어 줍니다"
 ```
 
-**`--access full`은 신중하게 쓰세요.** 전체 권한이 있는 코딩 봇은 터미널에서 일을 맡기면 자기 작업 폴더의 파일을 묻지 않고 바꿉니다. `jbs schedule tick`으로 예약 작업을 실행할 때도 묻지 않습니다. 브라우저, 팀, 채널, 그리고 JeoBts가 스스로 시작하는 예약 작업에서는 그대로 묻습니다.
+**`--access full`은 신중하게 쓰세요.** 전체 권한이 있는 코딩 봇은 터미널에서 일을 맡기면 자기 작업 폴더의 파일을 묻지 않고 바꿉니다. 브라우저, 팀, 채널, [예약 작업](#정해진-시간에-실행)에서는 그대로 묻습니다.
 
 봇마다 `~/.jeo-bot/bots/<bot>/` 폴더가 있습니다. `SOUL.md`는 성격, `MEMORY.md`는 늘 기억하는 내용, `skills/`는 스킬, `bot.json`은 설정입니다.
 
@@ -364,13 +364,13 @@ jbs create coder --agent claude --role coding --access worktree-write --coding-w
 
 ## 단체 대화
 
-단체 대화에서는 봇이 `@` 뒤에 다른 봇의 짧은 이름을 적어 말을 넘깁니다. 터미널에서는 단체 대화를 room이라고 부릅니다.
+단체 대화에서는 `@`로 부른 봇만 답합니다. `@nubi`처럼 짧은 이름으로도, `@누비`처럼 화면에 보이는 이름으로도 부를 수 있습니다. 봇끼리도 이렇게 서로 부릅니다. `@제오님`처럼 이름 바로 뒤에 다른 글자를 붙이면 부른 것으로 보지 않으니, 이름 뒤는 띄어 쓰세요. 이름이 같은 봇이 둘이면 그 이름으로는 아무도 부르지 않고, `jbs`가 그렇다고 알려 줍니다. 터미널에서는 단체 대화를 room이라고 부릅니다.
 
 | 명령어 | 하는 일 |
 |---|---|
 | `jbs room create <name> --members <a,b>` | 새 단체 대화. `--max-hops <n>`(기본값 4)은 말을 넘기는 횟수, `--max-turns <n>`(기본값 12)은 답의 수를 제한합니다 |
 | `jbs room list` | 모든 단체 대화와 번호 |
-| `jbs room post <id> "<text>"` | 단체 대화에 글을 씁니다. `@jeo`처럼 짧은 이름으로 봇을 불러야 답합니다. `@제오`라고 쓰면 답하지 않습니다 |
+| `jbs room post <id> "<text>"` | 단체 대화에 글을 씁니다. `@`로 봇을 불러야 답합니다 |
 | `jbs room history <id> [--limit <n>]` | 최근 메시지 |
 | `jbs room stop <id>` | 진행 중인 답을 멈춥니다. 다음에 글을 쓰면 다시 시작합니다 |
 
@@ -403,7 +403,7 @@ jbs room post <id> "@secretary 체크리스트 초안을 써 줘" --dry-run \
 | 명령어 | 하는 일 |
 |---|---|
 | `jbs schedule add --bot <bot> --name <name> --prompt "<text>"` | 새 예약 작업. 아래에서 시간을 하나 고릅니다 |
-| `jbs schedule list [--bot <bot>]` | 모든 예약 작업과 번호, 마지막 실행 |
+| `jbs schedule list [--bot <bot>]` | 모든 예약 작업과 번호, 마지막 실행, 승인을 기다리는 작업 |
 | `jbs schedule show <id> [--limit <n>]` | 예약 작업의 답 |
 | `jbs schedule remove <id>` | 예약 작업을 삭제합니다 |
 | `jbs schedule tick` | 지금 할 차례인 작업을 한 번 실행합니다. `--dry-run`과 [AI 옵션](#봇과-대화하기)도 쓸 수 있습니다 |
@@ -415,6 +415,8 @@ jbs room post <id> "@secretary 체크리스트 초안을 써 줘" --dry-run \
 | `--once-at 2027-01-04T09:00:00+09:00` | 한 번만 실행합니다. 끝의 시간대를 꼭 적어야 합니다 |
 
 웹 화면에서 **JeoBts가 켜져 있는 동안 예약 작업 실행**을 켜 두면 `jbs ui`와 백그라운드 서비스가 예약 작업을 스스로 실행합니다. 이 설정은 **휴대폰에서 쓰기** > **다른 연결 방법**에 있습니다. 켜지 않으면 `jbs schedule tick`을 쓸 때만 실행됩니다.
+
+파일을 다루는 봇은 전체 권한이 있어도 예약 작업을 하기 전에 항상 묻습니다. 그 시간에 보고 있는 사람이 없을 수 있기 때문입니다. 이때 `jbs schedule tick`과 `jbs schedule list`는 어떤 작업이 기다리는지 알려 줍니다. 웹 화면에서 답하거나 `jbs tasks confirm <id> 1`로 승인하세요.
 
 답은 이 컴퓨터에 남고, `jbs schedule show <id>`로 볼 수 있습니다. 다른 곳에도 올리려면 `--delivery slack`이나 `--delivery discord`를 붙이고, 연결된 채널은 `--channel <name>`으로, 웹훅은 `--webhook-env <VAR>`로 정합니다. 그 밖의 값인 `always`, `on_change`, `on_error`, `silent`를 쓰면 아무 데도 올리지 않습니다.
 

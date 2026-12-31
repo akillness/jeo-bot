@@ -1199,12 +1199,18 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
 const LISTED_ANSWER_LINES: usize = 3;
 
 /// When a schedule ran and how it went: `2026-12-31 09:00 UTC, done`.
-fn run_state(run: &ScheduleRun) -> String {
+///
+/// `asks` is the task that the run left for the owner's OK, as it is now.
+fn run_state(run: &ScheduleRun, asks: Option<&TaskRecord>) -> String {
     let at = run.started_at.get(..16).unwrap_or(&run.started_at);
     let state = match run.status.as_str() {
         "ok" => "done",
         "quiet" => "done, nothing to report",
         "error" => "failed",
+        "needs_confirm" => match asks.map(|task| task.state) {
+            Some(TaskState::NeedsConfirm) => "waits for your OK",
+            _ => "asked for your OK",
+        },
         other => other,
     };
     let sent = match run.delivery_status.as_deref() {
@@ -1215,10 +1221,27 @@ fn run_state(run: &ScheduleRun) -> String {
 }
 
 /// The answer of a run, or why there is none. A bot with nothing to report sends a code word.
-fn run_text(run: &ScheduleRun) -> String {
+fn run_text(run: &ScheduleRun, asks: Option<&TaskRecord>) -> String {
+    if let Some(task) = asks {
+        return match task.state {
+            TaskState::NeedsConfirm => how_to_answer(task.id),
+            state => format!(
+                "Task #{} is {}. See: jbs tasks show {0}",
+                task.id,
+                state.as_str()
+            ),
+        };
+    }
     let text = run.error.as_ref().or(run.output.as_ref());
     let text = text.filter(|_| run.status != "quiet");
     tui::render::written_text(text.map_or("", String::as_str).trim())
+}
+
+/// Where a task that waits for the owner's OK gets it.
+fn how_to_answer(task: u64) -> String {
+    format!(
+        "Task #{task}: answer on the page (jbs ui), or allow it with: jbs tasks confirm {task} 1"
+    )
 }
 
 fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
@@ -1338,8 +1361,9 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                         println!("  No run yet.");
                         continue;
                     };
-                    println!("  Last run: {}", run_state(&run));
-                    let text = run_text(&run);
+                    let asks = orch.schedule_run_task(&run).map_err(|e| e.to_string())?;
+                    println!("  Last run: {}", run_state(&run, asks.as_ref()));
+                    let text = run_text(&run, asks.as_ref());
                     let lines: Vec<&str> = text
                         .lines()
                         .filter(|line| !line.trim().is_empty())
@@ -1382,9 +1406,11 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                 println!("\nNo run yet.");
             }
             for run in &runs {
-                match run_text(run).as_str() {
-                    "" => println!("\n{}", run_state(run)),
-                    text => println!("\n{}:\n{text}", run_state(run)),
+                let asks = orch.schedule_run_task(run).map_err(|e| e.to_string())?;
+                let state = run_state(run, asks.as_ref());
+                match run_text(run, asks.as_ref()).as_str() {
+                    "" => println!("\n{state}"),
+                    text => println!("\n{state}:\n{text}"),
                 }
             }
             Ok(())
@@ -1412,6 +1438,16 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                     "Scheduler tick: ran={} deferred={} skipped_leased={}",
                     report.ran, report.deferred, report.skipped_leased
                 );
+                for run in &report.runs {
+                    let asks = orch.schedule_run_task(run).map_err(|e| e.to_string())?;
+                    if let Some(task) = asks {
+                        println!(
+                            "@{} waits for your OK. {}",
+                            run.slug,
+                            how_to_answer(task.id)
+                        );
+                    }
+                }
             }
             Ok(())
         }
