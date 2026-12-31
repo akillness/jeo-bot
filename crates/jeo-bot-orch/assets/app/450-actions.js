@@ -255,7 +255,9 @@
 
   async function removeBot(slug) {
     const name = botName(slug);
+    goingRow = chatKey("bot", slug);
     const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(slug) + "/remove", { method: "POST", body: {} });
+    if (!res.ok) goingRow = "";
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { toastStillUsed(res, state.channels.filter(function (ch) { return ch.bot_slug === slug; }), "botUsedErr", name); return; }
     // Before another bot takes its place in the chat.
@@ -714,7 +716,9 @@
 
   async function removeChannel(name) {
     state.pendingConfirmKey = null;
+    goingRow = chatKey("channel", name);
     if (await channelAction(name, "/remove", {}, t("channelToastRemoved") + name)) leaveAbout();
+    else goingRow = "";
   }
 
   async function setJevMode(mode) {

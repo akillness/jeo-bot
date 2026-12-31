@@ -300,7 +300,7 @@ test("what page about was about is gone: the page is left, once, and shows no ot
   const done = [];
   let chat = { row: "bot:mina" };
   const { page, texts } = pageParts(["leaveAbout", "renderAbout"], {
-    state, aboutRow: "bot:mina", dom: {}, aboutKey: () => "", chatInfo: () => chat, isAboutInUse: () => false, isPage: (name) => name === state.page, topLayer: () => ({}),
+    state, aboutRow: "bot:mina", dom: {}, aboutKey: () => "", chatInfo: (key) => (key === "bot:mina" ? null : (key === "bot:tok" ? {} : chat)), goingRow: "", isAboutInUse: () => false, isPage: (name) => name === state.page, topLayer: () => ({}),
     reconcileChildren: () => done.push("drawn"), closePopup: () => done.push("left"), showToast: (text) => done.push(text), aboutParts: () => []
   });
   page.renderAbout();
@@ -310,7 +310,31 @@ test("what page about was about is gone: the page is left, once, and shows no ot
   chat = { row: "bot:jeo" };
   page.renderAbout();
   page.renderAbout();
-  assert.deepEqual(done, [texts.aboutGone, "left"]);
+  assert.deepEqual(done.splice(0), [texts.aboutGone, "left"]);
+  // The live connection may tell it before the answer to this device is here.
+  Object.assign(page, { aboutRow: "bot:mina", goingRow: "bot:mina" });
+  page.renderAbout();
+  assert.deepEqual(done.splice(0), ["left"]);
+  // It is still there, and only another chat is opening.
+  Object.assign(page, { aboutRow: "bot:tok", goingRow: "" });
+  page.renderAbout();
+  assert.deepEqual(done, ["left"]);
+});
+
+test("the empty chat of a channel goes with its channel, and who removed it here is not told", () => {
+  const state = { channels: [{ name: "news" }], newChat: { bot: "tok", channel: "news" }, dirty: { topbar: false, chat: false } };
+  const said = [];
+  const { page, texts } = pageParts(["safeStr", "chatKey", "leaveGoneChannel", "findChannel", "markDirty"], { state, goingRow: "", showToast: (text) => said.push(text) });
+  page.leaveGoneChannel();
+  assert.equal(state.newChat.channel, "news");
+  state.channels = [];
+  page.leaveGoneChannel();
+  page.leaveGoneChannel();
+  assert.deepEqual([state.newChat, state.dirty.chat, said.splice(0)], [null, true, [texts.aboutGone]]);
+  Object.assign(state, { newChat: { bot: "tok", channel: "news" } });
+  page.goingRow = "channel:news";
+  page.leaveGoneChannel();
+  assert.deepEqual([state.newChat, said], [null, []]);
 });
 
 test("what the server would refuse is said at its field, and a token is not sent", async () => {
@@ -357,7 +381,7 @@ test("what the server would refuse is said at its field, and a token is not sent
 test("a bot that a channel still needs stays, and which channel it is stands there", async () => {
   const toasts = [];
   const state = { bots: [{ slug: "bot" }], channels: [{ name: "news", kind: "slack", bot_slug: "bot" }, { name: "ops", kind: "discord", bot_slug: "jeo" }], pendingConfirmKey: "del_bot:bot" };
-  const { page, texts } = pageParts([...BASICS, "removeBot", "toastStillUsed", "channelTitle", "kindLabel"], {
+  const { page, texts } = pageParts([...BASICS, "removeBot", "toastStillUsed", "channelTitle", "kindLabel", "chatKey"], {
     state, botName: () => "미나", extractErrMsg: (data) => data.error, showToast: (text) => toasts.push(text), apiFetch: async () => ({ ok: false, status: 409, data: { error: "still referenced" } })
   }, "ko");
   await page.removeBot("bot");

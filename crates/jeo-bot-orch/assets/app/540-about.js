@@ -49,6 +49,8 @@
 
   // The row of the list that page "about" was opened for, "" once it is left.
   let aboutRow = "";
+  // What is being removed on this device. The live connection may tell it before the answer is here.
+  let goingRow = "";
 
   /* The button that was pressed is not there any more: the focus goes on at `action`, or at the title. */
   function goOnAt(action) {
@@ -202,8 +204,8 @@
     const chat = chatInfo(aboutKey(arg));
     if (!aboutRow) return;
     if (!chat || chat.row !== aboutRow) {
-      // For a group it is said already.
-      if (aboutRow.indexOf("room:") !== 0) showToast(t("aboutGone"), "warn");
+      // Another chat may just be opening. For a group it is said already.
+      if (!chatInfo(aboutRow) && aboutRow.indexOf("room:") !== 0 && aboutRow !== goingRow) showToast(t("aboutGone"), "warn");
       leaveAbout();
       return;
     }
