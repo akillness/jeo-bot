@@ -1,30 +1,54 @@
-  /* --- Bot editor --- */
+  /* --- Bot editor: page "botedit" --- */
   // `forCode`: opened to let the bot change files. `refused`: the field the server did not take.
-  const botEditor = { slug: "", saved: null, draft: null, detail: null, forCode: false, refused: null, saving: false, asking: false, pressed: false, seq: 0, trigger: null };
-
-  function botEditorDialog() {
-    return byId("bot-editor");
-  }
+  // `kept`: edits of other bots that were left with Back and not saved, by slug.
+  const botEditor = { slug: "", saved: null, draft: null, detail: null, forCode: false, refused: null, saving: false, pressed: false, seq: 0, kept: new Map() };
 
   function isBotEditorDirty() {
     return Boolean(botEditor.draft) && stableJson(botEditor.draft) !== stableJson(botEditor.saved);
   }
 
+  function hasBotEdits(slug) {
+    return botEditor.slug === slug ? isBotEditorDirty() : botEditor.kept.has(slug);
+  }
+
   async function openBotEditor(slug, focusField, forCode) {
-    const dialog = botEditorDialog();
-    Object.assign(botEditor, { slug: slug, saved: null, draft: null, detail: null, forCode: Boolean(forCode), refused: null, saving: false, asking: false, trigger: document.activeElement });
+    const waits = keepBotEdits(slug);
+    botEditor.forCode = Boolean(forCode);
+    openPopup("botedit", slug);
+    if (!waits && !(await loadBotEditor(slug))) return;
+    buildBotEditor();
+    // Nothing can be changed on a paired device, and no field takes the focus by itself.
+    if (!state.isOwner || !focusField || !isPage("botedit")) return;
+    // Nothing can be saved while the working folder is gone, so that comes first.
+    const folders = botEditor.detail.folders;
+    focusEditorField(focusField === "coding_workspace" && folders && folders.problems.workspace ? "workspace" : focusField);
+  }
+
+  /* Put the edits of the bot before aside. True: this bot has edits that wait. */
+  function keepBotEdits(slug) {
+    if (botEditor.slug === slug) return isBotEditorDirty();
+    if (isBotEditorDirty()) {
+      botEditor.kept.set(botEditor.slug, { saved: botEditor.saved, draft: botEditor.draft, detail: botEditor.detail });
+    }
+    const waits = botEditor.kept.get(slug) || null;
+    botEditor.kept.delete(slug);
+    Object.assign(botEditor, { slug: slug, saved: null, draft: null, detail: null, refused: null, saving: false, seq: botEditor.seq + 1 }, waits);
+    showEditorError("");
+    return Boolean(waits);
+  }
+
+  async function loadBotEditor(slug) {
+    Object.assign(botEditor, { slug: slug, saved: null, draft: null, detail: null, refused: null, saving: false });
     const seq = ++botEditor.seq;
-    byId("bot-editor-title").textContent = tf("botEditTitle", { bot: botName(slug) });
     const body = byId("bot-editor-body");
     clearNode(body);
     body.appendChild(el("div", "empty-state", t("teamLoading")));
     showEditorError("");
     renderEditorBar();
-    if (!dialog.open) dialog.showModal();
     const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(slug));
-    if (seq !== botEditor.seq || !dialog.open) return;
-    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { clearNode(body); showEditorError(extractErrMsg(res.data, res.status)); return; }
+    if (seq !== botEditor.seq) return false;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
+    if (!res.ok) { clearNode(body); showEditorError(extractErrMsg(res.data, res.status)); return false; }
     const d = res.data;
     botEditor.detail = d;
     botEditor.saved = {
@@ -45,12 +69,7 @@
       botEditor.saved.workspace = safeStr(d.folders.workspace);
     }
     botEditor.draft = cloneJson(botEditor.saved);
-    buildBotEditor();
-    // On a paired device nothing can be changed, and the note at the top says so.
-    if (!state.isOwner) { byId("bot-editor-cancel").focus(); return; }
-    // Nothing can be saved while the working folder is gone, so that comes first.
-    const field = focusField === "coding_workspace" && d.folders && d.folders.problems.workspace ? "workspace" : focusField;
-    if (!field || !focusEditorField(field)) body.querySelector("input").focus();
+    return true;
   }
 
   function focusEditorField(key) {
@@ -90,7 +109,6 @@
 
   function editBot(key, value, rebuild) {
     botEditor.draft[key] = value;
-    botEditor.asking = false;
     if (rebuild) rebuildBotEditor();
     renderEditorBar();
   }
@@ -106,12 +124,14 @@
     const box = byId("bot-editor-error");
     box.textContent = text;
     box.hidden = !text;
+    // It stands below the fields, right above the bar with the button that was pressed.
+    if (text) box.scrollIntoView({ block: "nearest" });
   }
 
   function buildBotEditor() {
     const body = byId("bot-editor-body");
     const restoreFocus = captureActionFocus(body);
-    const top = body.scrollTop;
+    const top = dom.popupBody.scrollTop;
     const d = botEditor.draft;
     const act = "bot-edit:";
     clearNode(body);
@@ -176,8 +196,9 @@
       body.appendChild(box);
     }
     if (!state.isOwner) body.querySelectorAll("input, textarea, select, button").forEach(function (c) { c.disabled = true; });
-    body.scrollTop = top;
+    dom.popupBody.scrollTop = top;
     restoreFocus();
+    renderEditorBar();
   }
 
   /* The choices of the composer's model menu, without the ones that belong to an open session. */
@@ -214,36 +235,29 @@
   }
 
   function renderEditorBar() {
-    const ask = botEditor.asking && isBotEditorDirty();
-    byId("bot-editor-ask").textContent = ask ? t("botEditAsk") : "";
-    const close = byId("bot-editor-cancel");
-    close.textContent = ask ? t("botEditKeep") : t(isBotEditorDirty() ? "cancel" : "botEditClose");
-    const drop = byId("bot-editor-drop");
-    drop.textContent = t("botEditDrop");
-    drop.hidden = !ask;
+    renderPopupFoot();
+    byId("bot-editor-text").textContent = t("teamUnsaved");
+    const discard = byId("bot-editor-cancel");
+    discard.textContent = t("teamDiscard");
+    discard.disabled = botEditor.saving;
     const save = byId("bot-editor-save");
     save.textContent = botEditor.saving ? t("teamSaving") : t("teamSave");
     save.disabled = botEditor.saving || !state.isOwner || !isBotEditorDirty() || !botEditor.draft.name.trim();
   }
 
-  /* `force` closes without asking, for example when the session ended. */
-  function closeBotEditor(force) {
-    const dialog = botEditorDialog();
-    if (!dialog.open) return;
-    if (!force && isBotEditorDirty()) {
-      botEditor.asking = true;
-      renderEditorBar();
-      byId("bot-editor-cancel").focus();
-      return;
-    }
-    const trigger = botEditor.trigger;
-    Object.assign(botEditor, { saved: null, draft: null, detail: null, trigger: null, seq: botEditor.seq + 1 });
-    dialog.close();
-    if (!trigger) return;
-    // A rebuild may have replaced the button that opened the editor.
-    const action = trigger.getAttribute("data-action");
-    const again = trigger.isConnected ? trigger : (action ? document.querySelector("[data-action='" + action + "']") : null);
-    if (again) again.focus();
+  function discardBotEdits() {
+    if (!botEditor.saved) return;
+    botEditor.draft = cloneJson(botEditor.saved);
+    botEditor.refused = null;
+    showEditorError("");
+    buildBotEditor();
+  }
+
+  /* The session ended: nothing of it stays. */
+  function dropBotEdits() {
+    botEditor.kept.clear();
+    Object.assign(botEditor, { slug: "", saved: null, draft: null, detail: null, refused: null, saving: false, seq: botEditor.seq + 1 });
+    clearNode(byId("bot-editor-body"));
   }
 
   async function saveBotEditor() {
@@ -260,6 +274,8 @@
     const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(slug) + "/config", { method: "POST", body: patch });
     botEditor.saving = false;
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    // It was left while saving. The edits wait there, and the owner still hears about it.
+    if (!res.ok && !isPage("botedit")) showToast(extractErrMsg(res.data, res.status), "error");
     if (!res.ok) {
       const field = safeStr(res.data && res.data.field);
       if (field && field in botEditor.draft) {
@@ -276,29 +292,24 @@
     }
     state.modeSelectSig = "";
     syncSelectors();
-    closeBotEditor(true);
+    Object.assign(botEditor, { slug: "", saved: null, draft: null, detail: null });
+    if (isPage("botedit")) backPopup();
     showToast(t("botEditSaved"), "success");
     renderAll(false);
     if ("mode" in patch) checkChannelsOf(slug);
-    if (state.activeView === "team") loadTeam(true);
+    loadTeam(true);
   }
 
+  PAGES.botedit = {
+    size: "page", node: "bot-editor", foot: "bot-editor-bar", marks: [],
+    title: function (slug) { return tf("pageBotEdit", { bot: botName(slug) }); },
+    // Back to the editor of one bot after the editor of another one was open.
+    draw: function (slug) { if (botEditor.slug !== slug) openBotEditor(slug); },
+    dirty: isBotEditorDirty,
+    drop: discardBotEdits
+  };
+
   function bindBotEditor() {
-    const dialog = botEditorDialog();
-    dialog.addEventListener("cancel", function (e) {
-      e.preventDefault();
-      if (botEditor.asking) { botEditor.asking = false; renderEditorBar(); }
-      else closeBotEditor(false);
-    });
-    dialog.addEventListener("keydown", function (e) {
-      // Page shortcuts must not act behind the dialog.
-      e.stopPropagation();
-      if (e.key !== "Escape" || e.isComposing) return;
-      // Without this, browsers close a dialog on the second Escape and the edits are lost.
-      e.preventDefault();
-      if (botEditor.asking) { botEditor.asking = false; renderEditorBar(); }
-      else closeBotEditor(false);
-    });
     byId("bot-editor-body").addEventListener("pointerdown", function (e) { botEditor.pressed = e.button === 0 && Boolean(e.target.closest("button")); });
     // The click comes right after the release, so the parts are rebuilt behind it.
     ["pointerup", "pointercancel"].forEach(function (name) {
@@ -306,10 +317,8 @@
     });
     byId("bot-editor-form").addEventListener("submit", function (e) { e.preventDefault(); saveBotEditor(); });
     byId("bot-editor-cancel").addEventListener("click", function () {
-      if (botEditor.asking) { botEditor.asking = false; renderEditorBar(); }
-      else closeBotEditor(false);
+      discardBotEdits();
+      dom.popupTitle.focus({ preventScroll: true });
     });
-    byId("bot-editor-drop").addEventListener("click", function () { closeBotEditor(true); });
   }
   /* ===== Team: end ===== */
-

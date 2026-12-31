@@ -540,3 +540,31 @@
     dom.cuaContent.appendChild(denCard);
   }
 
+  /* --- The pages for experts --- */
+  PAGES.skills = {
+    size: "page", node: "view-skills", tip: "tipSkills", marks: ["skills"],
+    title: function () { return t("pageSkills"); },
+    open: function () { loadEvolveOverview(); },
+    draw: function () { renderSkillsView(state.evolve); }
+  };
+
+  PAGES.memory = {
+    size: "page", node: "view-ontology", tip: "tipMemory", marks: ["ontology"],
+    title: function () { return t("pageMemory"); },
+    open: function () { loadEvolveOverview(); },
+    draw: function () { renderOntologyView(state.evolve); }
+  };
+
+  PAGES.screen = {
+    size: "page", node: "view-cua", tip: "tipScreen", marks: ["cua"],
+    title: function () { return t("pageScreen"); },
+    open: function () { loadEvolveOverview(); },
+    draw: function () { renderCuaView(state.evolve); }
+  };
+
+  PAGES.jev = {
+    size: "page", node: "view-jev", tip: "tipJev", marks: ["jev"],
+    title: function () { return t("pageJev"); },
+    open: function () { loadEvolveOverview(); },
+    draw: function () { renderJevView(state.evolve); }
+  };

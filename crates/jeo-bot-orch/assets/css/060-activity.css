@@ -36,8 +36,6 @@
 .kpi-filter-label {
   font-size: 10.5px;
   font-weight: 700;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
   color: var(--text-muted);
 }
 
@@ -122,3 +120,105 @@
   flex-shrink: 0;
 }
 
+.activity-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Settings. Name, state in words, arrow. */
+.settings-page {
+  gap: 10px;
+}
+
+.settings-page > .menu-group-title {
+  margin: 10px 4px 0;
+}
+
+.settings-name {
+  flex: 0 1 auto;
+}
+
+.settings-state {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 13.5px;
+  color: var(--text-muted);
+  text-align: right;
+}
+
+.settings-row::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  margin-right: 3px;
+  border-top: 1.8px solid var(--text-muted);
+  border-right: 1.8px solid var(--text-muted);
+  transform: rotate(45deg);
+  flex-shrink: 0;
+}
+
+.settings-row.is-logout {
+  color: var(--err);
+}
+
+.settings-row.is-logout .nav-item-icon {
+  color: inherit;
+}
+
+.settings-row.is-logout::after {
+  display: none;
+}
+
+/* Look and language */
+.look-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  min-height: 44px;
+}
+
+.look-row .field-label {
+  font-size: 15px;
+  font-weight: 400;
+  color: var(--text);
+}
+
+.key-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.keys {
+  margin: 4px 0 0;
+}
+
+.key-row {
+  display: grid;
+  grid-template-columns: 120px minmax(0, 1fr);
+  align-items: center;
+  min-height: 34px;
+}
+
+.key-row dd {
+  margin: 0;
+}
+
+.key-row kbd {
+  display: inline-block;
+  min-width: 28px;
+  padding: 2px 8px;
+  border: 1px solid var(--border-strong);
+  border-bottom-width: 2px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface-2);
+  font-family: inherit;
+  font-size: 13px;
+  text-align: center;
+}

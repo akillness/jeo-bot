@@ -12,7 +12,7 @@ test("the first steps show what is left, lead there and can be hidden", () => {
   };
   const teamUi = { live: null };
   const { bots } = state;
-  const dom = { startSteps: new FakeNode("section"), sessionCreateToggle: new FakeNode("button") };
+  const dom = { startSteps: new FakeNode("section"), promptInput: new FakeNode("textarea") };
   const { page } = pageParts([...BASICS, "anAiIsConnected", "teamHostSlug", "hasRealAnswer", "startSteps", "renderStartSteps"], {
     state, teamUi, dom, STORAGE_START_KEY: "steps",
     safeStorageGet: (key) => store[key] ?? null, safeStorageSet: (key, value) => { store[key] = value; },
@@ -46,7 +46,7 @@ test("the first steps show what is left, lead there and can be hidden", () => {
 
   box.action("start-hide").click();
   assert.equal(box.hidden, true);
-  assert.equal(FakeNode.focused, dom.sessionCreateToggle, "the focus does not get lost");
+  assert.equal(FakeNode.focused, dom.promptInput, "the focus does not get lost");
   page.renderStartSteps();
   assert.equal(box.hidden, true, "it stays hidden");
 
@@ -213,7 +213,7 @@ test("only as many waiting cards stand above the chat as fit there, also after t
     Object.assign(window, { innerWidth, innerHeight });
     assert.equal(page.maxChatCards(), cards, `${innerWidth}x${innerHeight}`);
   }
-  assert.match(asset("app.js"), /if \(maxChatCards\(\) !== state\.lastMaxChatCards\) \{\n\s+state\.lastMaxChatCards = maxChatCards\(\);\n\s+if \(state\.activeView === "chat"\) renderThread\(false\);/);
+  assert.match(asset("app.js"), /if \(maxChatCards\(\) !== state\.lastMaxChatCards\) \{\n\s+state\.lastMaxChatCards = maxChatCards\(\);\n\s+renderThread\(false\);/);
 });
 
 test("a message from a channel does not stand under the name of the owner", () => {

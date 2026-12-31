@@ -677,7 +677,8 @@
     syncSelectors();
     renderAgentsSection(opts);
     renderSidebar();
-    renderStartSteps();
+    syncStartSteps();
+    setConnection();
   }
 
   async function loadProviders(forceRefresh, opts) {
@@ -880,3 +881,17 @@
     showToast(t("agentsAccountSwitched"), "success");
   }
 
+  PAGES.ai = {
+    size: "page", node: "pg-ai", tip: "tipAi", marks: ["jev"],
+    title: function () { return t("pageAi"); },
+    open: function () { loadProviders(false); },
+    draw: function () {
+      const replayProviders = state.providersRenderDeferred;
+      state.providersRenderDeferred = false;
+      if (state.authenticated && state.providersStale && !state.providersInFlight) {
+        state.providersStale = false;
+        loadProviders(false, { force: true });
+      }
+      renderAgentsSection(replayProviders ? { forceAll: true } : undefined);
+    }
+  };

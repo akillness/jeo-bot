@@ -4,7 +4,7 @@
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
   }
 
-  function bindEvents() {
+  function bindSignIn() {
     dom.authForm.addEventListener("submit", async function (e) {
       e.preventDefault();
       const token = dom.authTokenInput.value.trim();
@@ -52,127 +52,46 @@
       showAuthOverlay("");
       showToast(t("toastSignedOut"), "success");
     });
+  }
 
-    // Primary Navigation
-    const navButtons = [
-      dom.navSessions, dom.navChannels, dom.navChat, dom.navTasks,
-      dom.navJev, dom.navSkills, dom.navOntology, dom.navCua, dom.navTeam
-    ];
-    for (let i = 0; i < navButtons.length; i += 1) {
-      navButtons[i].addEventListener("click", function () {
-        setActiveView(this.getAttribute("data-view"));
-      });
-    }
-
-    // Mobile Bottom Navigation
-    [dom.mobNavSessions, dom.mobNavChannels, dom.mobNavChat, dom.mobNavTasks].forEach(function (btn) {
-      btn.addEventListener("click", function () { setActiveView(this.getAttribute("data-mob-view")); });
-    });
-    dom.mobNavMore.addEventListener("click", openDrawer);
-
-    // Topbar Bot Pill opens sidebar drawer on mobile / scrolls switcher on desktop
-    dom.topbarBotPill.addEventListener("click", function () {
-      if (window.innerWidth < 1024) openDrawer();
-      else dom.botSwitcher.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    });
-
-    dom.mobileMenuBtn.addEventListener("click", function () {
-      if (state.drawerOpen) closeDrawer();
-      else openDrawer();
-    });
-    dom.sidebarCloseBtn.addEventListener("click", closeDrawer);
-    dom.sidebarBackdrop.addEventListener("click", closeDrawer);
-    dom.inspectorCloseBtn.addEventListener("click", closeInspector);
-    dom.inspectorBackdrop.addEventListener("click", closeInspector);
-
-    // Theme 3-way segmented control
-    [dom.themeOptLight, dom.themeOptDark, dom.themeOptSystem].forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        applyThemeMode(this.getAttribute("data-theme-mode"), true);
-      });
-    });
-
-    // Design mode toggle (framed | compact)
-    dom.designToggle.addEventListener("click", function () {
-      applyDesignMode(state.designMode === "compact" ? "framed" : "compact", true);
-    });
-
-    dom.langToggle.addEventListener("click", function () {
-      state.lang = state.lang === "en" ? "ko" : "en";
-      safeStorageSet(STORAGE_LANG_KEY, state.lang);
-      applyStaticI18n();
-      renderAll(false);
-      renderAgentsSection({ forceAll: true });
-    });
-
-    // Bot Creator
-    const toggleBotForm = function (open) {
-      const next = open !== undefined ? open : dom.botCreateForm.hidden;
-      dom.botCreateForm.hidden = !next;
-      dom.botCreateToggle.setAttribute("aria-expanded", next ? "true" : "false");
-      if (next) { clearMark(dom.botCreateSlug); syncFormOptions(); dom.botCreateName.focus(); }
-    };
-    dom.botCreateToggle.addEventListener("click", function () { toggleBotForm(); });
-    dom.fleetBotAddBtn.addEventListener("click", function () {
-      if (window.innerWidth < 1024) openDrawer();
-      toggleBotForm(true);
-    });
-    dom.botCreateCancel.addEventListener("click", function () { toggleBotForm(false); });
-    dom.botCreateCancelTop.addEventListener("click", function () { toggleBotForm(false); });
+  /* The forms that make something new. What was typed in them stays when their page is closed. */
+  function bindForms() {
     dom.botCreateForm.addEventListener("submit", createBot);
-
-    dom.sidebarSessionAdd.addEventListener("click", function () {
-      setActiveView("sessions");
-      dom.sessionCreateCard.hidden = false;
-      dom.sessionCreateToggle.setAttribute("aria-expanded", "true");
-      syncFormOptions();
-      dom.scTitle.focus();
-    });
-
-    // Session Creator
-    const toggleSessionForm = function (open) {
-      const next = open !== undefined ? open : dom.sessionCreateCard.hidden;
-      dom.sessionCreateCard.hidden = !next;
-      dom.sessionCreateToggle.setAttribute("aria-expanded", next ? "true" : "false");
-      if (next) { syncFormOptions(); dom.scTitle.focus(); }
-    };
-    dom.sessionCreateToggle.addEventListener("click", function () { toggleSessionForm(); });
-    dom.sessionCreateClose.addEventListener("click", function () { toggleSessionForm(false); });
-    dom.sessionCreateCancel.addEventListener("click", function () { toggleSessionForm(false); });
-    dom.scKind.addEventListener("change", function () { syncFormOptions(); syncSessionCreateKindFields(); });
-    dom.scRoomSelect.addEventListener("change", syncSessionCreateKindFields);
     dom.sessionCreateForm.addEventListener("submit", createSession);
-
-    // Room Creator
-    const toggleRoomForm = function (open) {
-      const next = open !== undefined ? open : dom.roomCreateCard.hidden;
-      dom.roomCreateCard.hidden = !next;
-      dom.roomCreateToggle.setAttribute("aria-expanded", next ? "true" : "false");
-      if (next) { syncFormOptions(); dom.rcName.focus(); }
-    };
-    dom.roomCreateToggle.addEventListener("click", function () { toggleRoomForm(); });
-    dom.roomCreateClose.addEventListener("click", function () { toggleRoomForm(false); });
-    dom.roomCreateCancel.addEventListener("click", function () { toggleRoomForm(false); });
     dom.roomCreateForm.addEventListener("submit", createRoom);
-
-    // Channel Creator
-    dom.channelCreateToggle.addEventListener("click", function () {
-      if (dom.channelCreateCard.hidden || state.editingChannelName) openChannelCreateForm(null);
-      else { dom.channelCreateCard.hidden = true; dom.channelCreateToggle.setAttribute("aria-expanded", "false"); }
-    });
-    const closeChannelForm = function () {
-      state.editingChannelName = null;
-      dom.ccName.disabled = false;
-      dom.channelCreateCard.hidden = true;
-      dom.channelCreateToggle.setAttribute("aria-expanded", "false");
-    };
-    dom.channelCreateClose.addEventListener("click", closeChannelForm);
-    dom.channelCreateCancel.addEventListener("click", closeChannelForm);
+    dom.channelCreateForm.addEventListener("submit", saveChannel);
+    dom.channelCreateToggle.addEventListener("click", function () { openChannelCreateForm(null); });
     dom.ccKindDiscord.addEventListener("click", function () { state.channelCreateKind = "discord"; syncChannelCreateKindFields(); });
     dom.ccKindSlack.addEventListener("click", function () { state.channelCreateKind = "slack"; syncChannelCreateKindFields(); });
-    dom.channelCreateForm.addEventListener("submit", saveChannel);
+  }
 
-    // Chat Session Bar & Composer Options Toggle
+  function bindComposer() {
+    dom.composerForm.addEventListener("submit", function (e) { e.preventDefault(); submitPrompt(); });
+    dom.promptInput.addEventListener("keydown", function (e) {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submitPrompt(); }
+    });
+    dom.modeSelect.addEventListener("change", function () {
+      const val = dom.modeSelect.value;
+      if (val === CUSTOM_PINNED_VALUE) { openCustomPinned(); return; }
+      state.customPinnedOpen = false;
+      dom.customPinnedWrap.hidden = true;
+      if (val || getComposerSession()) updateComposerConfig({ mode: val || null });
+    });
+    dom.customPinnedApply.addEventListener("click", applyCustomPinned);
+    dom.customPinnedCancel.addEventListener("click", closeCustomPinned);
+    dom.customPinnedInput.addEventListener("keydown", function (e) {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter") { e.preventDefault(); applyCustomPinned(); }
+      else if (e.key === "Escape") { e.preventDefault(); closeCustomPinned(); }
+    });
+    dom.thinkingSelect.addEventListener("change", function () {
+      updateComposerConfig({ thinking: dom.thinkingSelect.value ? dom.thinkingSelect.value : null });
+    });
+    dom.roleChatBtn.addEventListener("click", function () { setComposerRole("chat"); });
+    dom.roleCodingBtn.addEventListener("click", function () { setComposerRole("coding"); });
+    dom.composerParentClear.addEventListener("click", function () { setFresh(true); });
+    dom.resetChatBtn.addEventListener("click", resetChat);
     dom.chatSessionSelect.addEventListener("change", function () {
       const val = dom.chatSessionSelect.value;
       if (!val) {
@@ -188,65 +107,9 @@
         openSessionInChat(val);
       }
     });
-    dom.chatNewSessionBtn.addEventListener("click", function () {
-      setActiveView("sessions");
-      toggleSessionForm(true);
-    });
-    dom.composerOptionsToggle.addEventListener("click", function () {
-      state.composerOptionsOpen = !state.composerOptionsOpen;
-      syncComposerRoleUi();
-    });
+  }
 
-    dom.needsYouBtn.addEventListener("click", function () {
-      const pendingSkills = (state.evolve && state.evolve.skills && Array.isArray(state.evolve.skills.pending_confirm))
-        ? state.evolve.skills.pending_confirm.length
-        : 0;
-      if (Number(state.counts.needs_confirm || 0) > 0) { state.filter = "needs_confirm"; setActiveView("tasks"); renderTaskList(); }
-      else if (teamQuestions() > 0) setActiveView("team");
-      else if (pendingSkills > 0) setActiveView("skills");
-      else showToast(t("toastNoPending"), "warn");
-    });
-
-    dom.globalRefreshBtn.addEventListener("click", async function () {
-      if (!state.authenticated) return;
-      const res = await apiFetch("/api/ui/state");
-      if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-      if (res.ok && res.data) {
-        applySnapshot(res.data, false);
-        if (!state.sseSource) {
-          state.sseForbidden = false;
-          state.sseAttempt = 0;
-          connectSse();
-        }
-      }
-      const jobs = [loadTasksInitial(), loadOrch({ force: true }), loadEvolveOverview({ force: true })];
-      if (state.activeView === "jev" || state.activeView === "chat") jobs.push(loadProviders(false, { force: true }));
-      else state.providersStale = true;
-      if (state.activeView === "chat") jobs.push(reloadActiveRoom());
-      await Promise.all(jobs);
-      if (state.inspectorOpen && state.selectedTaskId !== null) selectTask(state.selectedTaskId);
-    });
-
-    dom.modeSelect.addEventListener("change", function () {
-      const val = dom.modeSelect.value;
-      if (val === CUSTOM_PINNED_VALUE) { openCustomPinned(); return; }
-      state.customPinnedOpen = false;
-      dom.customPinnedWrap.hidden = true;
-      if (val || getComposerSession()) updateComposerConfig({ mode: val || null });
-    });
-
-    dom.customPinnedApply.addEventListener("click", applyCustomPinned);
-    dom.customPinnedCancel.addEventListener("click", closeCustomPinned);
-    dom.customPinnedInput.addEventListener("keydown", function (e) {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Enter") { e.preventDefault(); applyCustomPinned(); }
-      else if (e.key === "Escape") { e.preventDefault(); closeCustomPinned(); }
-    });
-
-    dom.thinkingSelect.addEventListener("change", function () {
-      updateComposerConfig({ thinking: dom.thinkingSelect.value ? dom.thinkingSelect.value : null });
-    });
-
+  function bindTaskSearch() {
     const flushSearchQuery = function (val) {
       if (state.searchTimer !== null) {
         window.clearTimeout(state.searchTimer);
@@ -282,102 +145,46 @@
       if (e.isComposing || state.searchComposing) return;
       scheduleSearchQuery();
     });
+  }
 
-    const bindRovingTablist = function (container) {
-      if (!container) return;
-      container.addEventListener("keydown", function (e) {
-        const tabs = Array.prototype.slice.call(container.querySelectorAll("[role='tab']"));
-        if (tabs.length === 0) return;
-        const curIdx = tabs.indexOf(document.activeElement);
-        let nextIdx = -1;
-        if (e.key === "ArrowRight") nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % tabs.length;
-        else if (e.key === "ArrowLeft") nextIdx = curIdx < 0 ? tabs.length - 1 : (curIdx - 1 + tabs.length) % tabs.length;
-        else if (e.key === "Home") nextIdx = 0;
-        else if (e.key === "End") nextIdx = tabs.length - 1;
-        if (nextIdx < 0) return;
-        e.preventDefault();
-        tabs[nextIdx].click();
-        const rebuilt = container.querySelectorAll("[role='tab']");
-        if (rebuilt[nextIdx] && typeof rebuilt[nextIdx].focus === "function") rebuilt[nextIdx].focus();
-      });
-    };
-    bindRovingTablist(dom.sessionsFilterBar);
-    bindRovingTablist(dom.tasksKpiBar);
-
-    dom.botSwitcher.addEventListener("keydown", function (e) {
-      const opts = Array.prototype.slice.call(dom.botSwitcher.querySelectorAll("[role='option']"));
-      if (opts.length === 0) return;
-      const curIdx = opts.indexOf(document.activeElement);
+  /* The arrow keys choose in a row of filters. */
+  function bindRovingTablist(container) {
+    container.addEventListener("keydown", function (e) {
+      const tabs = Array.prototype.slice.call(container.querySelectorAll("[role='tab']"));
+      if (tabs.length === 0) return;
+      const curIdx = tabs.indexOf(document.activeElement);
       let nextIdx = -1;
-      if (e.key === "ArrowDown") nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % opts.length;
-      else if (e.key === "ArrowUp") nextIdx = curIdx < 0 ? opts.length - 1 : (curIdx - 1 + opts.length) % opts.length;
+      if (e.key === "ArrowRight") nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % tabs.length;
+      else if (e.key === "ArrowLeft") nextIdx = curIdx < 0 ? tabs.length - 1 : (curIdx - 1 + tabs.length) % tabs.length;
       else if (e.key === "Home") nextIdx = 0;
-      else if (e.key === "End") nextIdx = opts.length - 1;
+      else if (e.key === "End") nextIdx = tabs.length - 1;
       if (nextIdx < 0) return;
       e.preventDefault();
-      const targetSlug = opts[nextIdx].getAttribute("data-bot-slug") || "";
-      opts[nextIdx].click();
-      if (targetSlug) {
-        const rebuilt = dom.botSwitcher.querySelectorAll("[role='option']");
-        for (let i = 0; i < rebuilt.length; i += 1) {
-          if (rebuilt[i].getAttribute("data-bot-slug") === targetSlug && typeof rebuilt[i].focus === "function") {
-            rebuilt[i].focus();
-            break;
-          }
-        }
-      }
+      tabs[nextIdx].click();
+      const rebuilt = container.querySelectorAll("[role='tab']");
+      if (rebuilt[nextIdx] && typeof rebuilt[nextIdx].focus === "function") rebuilt[nextIdx].focus();
     });
+  }
 
-    dom.roleChatBtn.addEventListener("click", function () {
-      state.composerRole = "chat";
-      state.modeSelectSig = "";
-      syncSelectors();
-      syncComposerRoleUi();
-    });
+  /* Cards skipped by isCardHeld stay dirty; render them once the user is done with them. */
+  function flushHeldCards() {
+    window.setTimeout(function () {
+      const d = state.dirty;
+      if (!state.pressedTarget && (d.sidebar || d.sessions || d.channels || d.team || d.page)) scheduleRender({});
+    }, 0);
+  }
 
-    dom.roleCodingBtn.addEventListener("click", function () {
-      state.composerRole = "coding";
-      if (window.innerWidth <= 768) state.composerOptionsOpen = true;
-      state.modeSelectSig = "";
-      syncSelectors();
-      syncComposerRoleUi();
-    });
-
-    dom.composerParentClear.addEventListener("click", function () {
-      let maxId = 0;
-      const bot = getSelectedBotObj();
-      if (bot) {
-        state.tasksById.forEach(function (task) {
-          if (task && task.bot_slug === bot.slug) {
-            const tid = Number(task.id || 0);
-            if (tid > maxId) maxId = tid;
-          }
-        });
-      }
-      state.replyParentId = null;
-      state.parentCleared = true;
-      state.parentClearedAfterId = maxId;
-      renderComposerParentBar();
-    });
-
-    dom.composerForm.addEventListener("submit", function (e) { e.preventDefault(); submitPrompt(); });
-    dom.promptInput.addEventListener("keydown", function (e) {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submitPrompt(); }
-    });
-    dom.resetChatBtn.addEventListener("click", resetChat);
-
+  function bindWindow() {
     let resizeRafId = null;
     window.addEventListener("resize", function () {
       if (resizeRafId !== null) return;
       const runResize = function () {
         resizeRafId = null;
-        if (window.innerWidth >= 1024 && state.drawerOpen) closeDrawer();
-        else syncModalInert();
+        if (!isNarrow() && state.drawerOpen) closeDrawer();
+        syncModalInert();
         if (maxChatCards() !== state.lastMaxChatCards) {
           state.lastMaxChatCards = maxChatCards();
-          if (state.activeView === "chat") renderThread(false);
-          else state.dirty.chat = true;
+          renderThread(false);
         }
       };
       if (typeof window.requestAnimationFrame === "function") {
@@ -402,13 +209,75 @@
         }
       }
     });
-    // Cards skipped by isCardHeld stay dirty; render them once the user is done with them.
-    const flushHeldCards = function () {
-      window.setTimeout(function () {
-        if (state.pressedTarget) return;
-        if (state.dirty.sessions || state.dirty.channels || state.dirty.team) scheduleRender({});
-      }, 0);
-    };
+  }
+
+  /* --- Keys --- */
+  const PAGE_KEYS = { 2: "channels", 4: "activity", 5: "ai", 6: "skills", 7: "memory", 8: "screen", 9: "team", 0: "phone" };
+
+  /* The keys 1 to 0. With an open popup they turn it to the other page. */
+  function openByKey(key) {
+    const page = PAGES[state.page];
+    // A key pressed by mistake must not take unsaved edits off the screen.
+    if (page && page.dirty && page.dirty()) return;
+    popup.clicked = null;
+    if (key === "1") closePopup(function () { openDrawer(); focusOpenRow(); });
+    else if (key === "3") showChat(function () { dom.promptInput.focus(); });
+    else openPopup(PAGE_KEYS[key], undefined, { swap: true });
+  }
+
+  /* One step back, the smallest thing first. */
+  function onEscape(e) {
+    // Korean input uses Escape itself, a held key must not close everything, and the browser
+    // closes an open bubble without our help.
+    if (e.defaultPrevented || e.repeat || e.isComposing || e.keyCode === 229 || isBubbleOpen()) return;
+    const field = e.target;
+    if (field && field.type === "search" && field.value) {
+      e.preventDefault();
+      field.value = "";
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    } else if (state.customPinnedOpen) closeCustomPinned();
+    else if (state.pendingRollbackConfirmKey) { state.pendingRollbackConfirmKey = null; renderOntologyView(state.evolve); }
+    else if (state.pendingConfirmKey) { state.pendingConfirmKey = null; redrawCards(); }
+    else if (popup.layers.length > 0) { e.preventDefault(); stepBack(); }
+    // From here Tab and the keys 1 to 0 work again.
+    else if (field === dom.promptInput && !isNarrow()) dom.chatNameBtn.focus();
+  }
+
+  function onPageKey(e) {
+    if (!dom.authOverlay.hidden) {
+      if (e.key === "Tab") trapModalTab(e, dom.authOverlay.querySelector(".auth-card") || dom.authOverlay);
+      return;
+    }
+    if (e.key === "Tab") {
+      if (state.page) trapModalTab(e, dom.popup);
+      else if (state.drawerOpen && isNarrow()) trapModalTab(e, dom.navSidebar);
+      return;
+    }
+    if (e.key === "Escape") { onEscape(e); return; }
+    if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.repeat || isEditableElement(e.target)) return;
+    if (!/^[0-9]$/.test(e.key)) return;
+    e.preventDefault();
+    openByKey(e.key);
+  }
+
+  function bindEvents() {
+    bindSignIn();
+    bindPopup();
+    bindHistory();
+    bindRows();
+    bindChatHead();
+    bindComposer();
+    bindPlus();
+    bindAbout();
+    bindForms();
+    bindTaskSearch();
+    bindSettings();
+    bindTeam();
+    bindPhone();
+    bindRovingTablist(dom.sessionsFilterBar);
+    bindRovingTablist(dom.tasksKpiBar);
+    bindWindow();
+
     document.addEventListener("pointerdown", function (e) { state.pressedTarget = e.target; }, true);
     // Space presses a button from keydown to keyup. Any other key ends a press whose pointerup never came.
     document.addEventListener("keydown", function (e) { state.pressedTarget = e.key === " " ? e.target : null; }, true);
@@ -425,7 +294,6 @@
     [dom.sessionsGrid, dom.channelsGrid, dom.viewTeam].forEach(function (grid) {
       grid.addEventListener("focusout", function (e) { if (isEditableElement(e.target)) flushHeldCards(); });
     });
-    bindTeam();
     document.addEventListener("compositionstart", function () {
       state.isComposing = true;
     }, true);
@@ -434,13 +302,7 @@
       const flushAfterCompose = function () {
         if (state.isComposing) return;
         if (state.providersRenderDeferred) state.dirty.jev = true;
-        const d = state.dirty;
-        if (
-          d.sidebar || d.topbar || d.sessions || d.channels || d.chat ||
-          d.tasks || d.detail || d.jev || d.skills || d.ontology || d.cua || d.team
-        ) {
-          flushRender();
-        }
+        if (Object.keys(state.dirty).some(function (name) { return state.dirty[name]; })) flushRender();
       };
       if (typeof window.requestAnimationFrame === "function") {
         window.requestAnimationFrame(flushAfterCompose);
@@ -448,33 +310,7 @@
         window.setTimeout(flushAfterCompose, 0);
       }
     }, true);
-
-    document.addEventListener("keydown", function (e) {
-      if (!dom.authOverlay.hidden) {
-        if (e.key === "Tab") trapModalTab(e, dom.authOverlay.querySelector(".auth-card") || dom.authOverlay);
-        return;
-      }
-      if (e.key === "Tab") {
-        if (state.inspectorOpen) trapModalTab(e, dom.inspectorDrawer);
-        else if (state.drawerOpen && window.innerWidth < 1024) trapModalTab(e, dom.navSidebar);
-        return;
-      }
-      if (e.key === "Escape") {
-        if (state.customPinnedOpen) closeCustomPinned();
-        else if (state.pendingRollbackConfirmKey) { state.pendingRollbackConfirmKey = null; renderOntologyView(state.evolve); }
-        else if (state.pendingConfirmKey) { state.pendingConfirmKey = null; renderOrchDependentViews(); }
-        else if (state.inspectorOpen) closeInspector();
-        else if (state.drawerOpen) closeDrawer();
-        return;
-      }
-      if (state.inspectorOpen || state.drawerOpen || state.customPinnedOpen) return;
-      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || isEditableElement(e.target)) return;
-      const idx = ["1", "2", "3", "4", "5", "6", "7", "8", "9"].indexOf(e.key);
-      if (idx >= 0) {
-        e.preventDefault();
-        setActiveView(VIEWS[idx]);
-      }
-    });
+    document.addEventListener("keydown", onPageKey);
     syncModalInert();
   }
 

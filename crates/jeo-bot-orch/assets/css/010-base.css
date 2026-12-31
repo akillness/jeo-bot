@@ -2,10 +2,10 @@
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", "Nanum Gothic", system-ui, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", "Apple SD Gothic Neo", "Noto Sans KR", monospace;
 
-  --sidebar-w: 272px;
-  --topbar-h: 54px;
-  --inspector-w: 440px;
-  --mob-nav-h: 56px;
+  --list-w: 300px;
+  --head-h: 60px;
+  /* The messages and the field below them are never wider. */
+  --chat-w: 760px;
 
   --radius-xs: 6px;
   --radius-sm: 8px;
@@ -18,8 +18,7 @@
 }
 
 :root[data-design="compact"] {
-  --sidebar-w: 248px;
-  --topbar-h: 48px;
+  --head-h: 52px;
   --radius-md: 8px;
   --radius-lg: 10px;
   --radius-xl: 12px;
@@ -27,7 +26,6 @@
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --shell-frame: #f5f5f5;
   --bg: #f5f5f5;
   --bg-sidebar: #f5f5f5;
   --bg-sidebar-hover: #eaeaea;
@@ -38,7 +36,6 @@
   --bg-muted: #f5f5f5;
   --bg-input: #ffffff;
   --bg-topbar: #ffffff;
-  --bg-inspector: #ffffff;
   --bg-hover: rgba(0, 0, 0, 0.04);
   --bg-active: #ffffff;
 
@@ -47,9 +44,7 @@
   --border-active: #2563eb;
   --ring: #a1a1a1;
 
-  --shadow-pane: 0 0 0 1px rgba(0, 0, 0, 0.04), 0 1px 2px rgba(0, 0, 0, 0.02), 0 4px 14px rgba(0, 0, 0, 0.03);
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.03), 0 0 0 1px rgba(0, 0, 0, 0.04);
-  --shadow-drawer: -10px 0 32px rgba(0, 0, 0, 0.12);
   --shadow-modal: 0 20px 50px rgba(0, 0, 0, 0.16), 0 0 0 1px rgba(0, 0, 0, 0.05);
   --overlay: rgba(10, 10, 10, 0.36);
   --meter-track: #e5e5e5;
@@ -100,11 +95,13 @@
   --bubble-user: #f4f4f5;
   --bubble-user-border: #e4e4e7;
   --bubble-bot: #ffffff;
+
+  --tip-bg: #1f2937;
+  --tip-ink: #ffffff;
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --shell-frame: #0d0d0d;
   --bg: #0d0d0d;
   --bg-sidebar: #121212;
   --bg-sidebar-hover: #1e1e1e;
@@ -115,7 +112,6 @@
   --bg-muted: #141414;
   --bg-input: #141414;
   --bg-topbar: #171717;
-  --bg-inspector: #171717;
   --bg-hover: rgba(255, 255, 255, 0.06);
   --bg-active: #232326;
 
@@ -124,9 +120,7 @@
   --border-active: #3b82f6;
   --ring: #52525b;
 
-  --shadow-pane: 0 0 0 1px rgba(255, 255, 255, 0.04), 0 8px 24px rgba(0, 0, 0, 0.38);
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(255, 255, 255, 0.03);
-  --shadow-drawer: -12px 0 40px rgba(0, 0, 0, 0.56);
   --shadow-modal: 0 24px 60px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.06);
   --overlay: rgba(0, 0, 0, 0.66);
   --meter-track: #2a2a2e;
@@ -177,6 +171,9 @@
   --bubble-user: #222226;
   --bubble-user-border: #323238;
   --bubble-bot: #171717;
+
+  --tip-bg: #f4f4f5;
+  --tip-ink: #171717;
 }
 
 *,
@@ -190,7 +187,7 @@ body {
   margin: 0;
   padding: 0;
   height: 100%;
-  background: var(--shell-frame);
+  background: var(--bg);
   color: var(--text);
   font-family: var(--font-sans);
   font-size: 14px;
@@ -239,6 +236,7 @@ button:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible,
+summary:focus-visible,
 [tabindex]:focus-visible {
   outline: 2px solid var(--border-active);
   outline-offset: 2px;
@@ -263,11 +261,10 @@ textarea:focus-visible,
   border-radius: var(--radius-pill);
 }
 
-/* Ambient glow disabled for crisp Orca paper aesthetic */
-.ambient-glow {
-  display: none;
-  opacity: 0;
-  pointer-events: none;
+@media (max-width: 1023px) {
+  :root {
+    --head-h: 56px;
+  }
 }
 
 /* SVG Icons */
@@ -289,4 +286,3 @@ textarea:focus-visible,
   border-radius: inherit;
   display: block;
 }
-

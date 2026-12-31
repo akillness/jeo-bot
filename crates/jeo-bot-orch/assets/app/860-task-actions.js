@@ -2,7 +2,7 @@
   async function selectTask(taskId) {
     state.selectedTaskId = taskId;
     const seq = ++state.taskDetailFetchSeq;
-    markDirty({ detail: state.inspectorOpen, tasks: true, chat: true });
+    markDirty({ detail: isPage("details"), tasks: true, chat: true });
     flushRender();
     const res = await apiFetch("/api/ui/tasks/" + encodeURIComponent(String(taskId)));
     if (seq !== state.taskDetailFetchSeq || state.selectedTaskId !== taskId) return;
@@ -14,15 +14,14 @@
     }
     if (res.data && res.data.task) upsertTask(res.data.task);
     if (res.data && Array.isArray(res.data.events)) state.taskEventsById.set(taskId, res.data.events);
-    scheduleRender({ detail: state.inspectorOpen, tasks: true, chat: true });
+    scheduleRender({ detail: isPage("details"), tasks: true, chat: true });
   }
 
   async function confirmTask(taskId, choiceIndex) {
     if (state.pendingConfirm.has(taskId)) return;
     state.pendingConfirm.add(taskId);
-    renderThread(false);
-    renderTaskList();
-    renderDetail();
+    markDirty({ chat: true, tasks: true, detail: true });
+    flushRender();
     let res = null;
     try {
       res = await apiFetch("/api/ui/tasks/" + encodeURIComponent(String(taskId)) + "/confirm", {
@@ -49,9 +48,8 @@
   async function cancelTask(taskId) {
     if (state.pendingCancel.has(taskId)) return;
     state.pendingCancel.add(taskId);
-    renderThread(false);
-    renderTaskList();
-    renderDetail();
+    markDirty({ chat: true, tasks: true, detail: true });
+    flushRender();
     let res = null;
     try {
       res = await apiFetch("/api/ui/tasks/" + encodeURIComponent(String(taskId)) + "/cancel", {

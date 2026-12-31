@@ -1,40 +1,282 @@
-  /* Modal / Drawer Focus Management */
-  let lastDrawerTrigger = null;
-  let lastInspectorTrigger = null;
-  let lastInspectorTriggerMeta = null;
+  /* --- The popup --- */
+  /* One popup at a time, and it turns its pages. Every part of the page registers its own pages here:
 
-  function syncModalInert() {
-    const authOpen = !dom.authOverlay.hidden;
-    const isMobile = window.innerWidth < 1024;
-    if (dom.appShell) dom.appShell.inert = authOpen;
-    if (authOpen) return;
-    if (state.inspectorOpen) {
-      dom.navSidebar.inert = true;
-      if (dom.mainColumn) dom.mainColumn.inert = true;
-      dom.inspectorDrawer.inert = false;
-    } else if (isMobile && state.drawerOpen) {
-      dom.navSidebar.inert = false;
-      if (dom.mainColumn) dom.mainColumn.inert = true;
-      dom.inspectorDrawer.inert = true;
-    } else {
-      dom.navSidebar.inert = isMobile;
-      if (dom.mainColumn) dom.mainColumn.inert = false;
-      dom.inspectorDrawer.inert = true;
-    }
+       size   "page" or "menu"                 title  (arg) => text
+       tip    key of the bubble at the title   node   id of the container
+       open   (arg) => load what it needs      draw   (arg) => called by flushRender()
+       marks  what makes it draw again: names in state.dirty; without them it draws every time
+       dirty  () => are there unsaved edits    drop   () => throw them away
+       foot   id of its bar in the foot, which the page itself shows and hides */
+  const PAGES = Object.create(null);
+
+  // `layers` is what lies on top of the conversation: the list (only on a phone) and the pages. Each
+  // of them is one entry in the history, numbered {jbs: 1}, {jbs: 2}, so that Back takes one away.
+  const popup = { layers: [], target: null, after: [], timer: null, asked: null, clicked: null, anchor: null };
+  const LIST_LAYER = "list:";
+
+  function isNarrow() {
+    return window.innerWidth < 1024;
   }
 
+  function topLayer() {
+    return popup.layers[popup.layers.length - 1] || null;
+  }
+
+  function isPage(name) {
+    return state.page === name;
+  }
+
+  /* How many layers belong to the list: the popup closes down to here. */
+  function listLayers() {
+    return popup.layers.length > 0 && popup.layers[0].name === LIST_LAYER ? 1 : 0;
+  }
+
+  /* --- History: one travel at a time ---
+     history.go() answers later. A second click on X, a held Escape key or a double tap must not ask
+     again, or the browser walks out of JeoBts. So a travel under way only gets a lower target. */
+  function goTo(depth, then) {
+    if (then) popup.after.push(then);
+    if (popup.target !== null) { popup.target = Math.min(popup.target, depth); return; }
+    if (depth >= popup.layers.length) { runAfter(); return; }
+    travel(depth, depth - popup.layers.length);
+  }
+
+  function travel(target, steps) {
+    popup.target = target;
+    // The answer is an event. If a browser never sends it, the popup must not stay stuck.
+    popup.timer = window.setTimeout(function () { arriveAt(popup.target); }, 1500);
+    window.history.go(steps);
+  }
+
+  function runAfter() {
+    while (popup.target === null && popup.after.length > 0) popup.after.shift()();
+  }
+
+  function arriveAt(depth) {
+    if (popup.timer !== null) window.clearTimeout(popup.timer);
+    popup.timer = null;
+    popup.target = null;
+    const gone = popup.layers.splice(depth);
+    if (gone.length > 0) {
+      popup.asked = null;
+      paintLayers();
+      state.dirty.page = true;
+      flushRender();
+      focusAfterClosing(gone[0]);
+    }
+    runAfter();
+  }
+
+  function onPopState(e) {
+    const depth = e.state && e.state.jbs ? e.state.jbs : 0;
+    // Forward, after something was closed: nothing opens by itself, the page goes back.
+    if (depth > popup.layers.length) { window.history.go(popup.layers.length - depth); return; }
+    if (popup.target !== null && depth > popup.target) {
+      popup.layers.length = depth;
+      window.history.go(popup.target - depth);
+      return;
+    }
+    arriveAt(depth);
+  }
+
+  function pushLayer(layer) {
+    popup.layers.push(layer);
+    window.history.pushState({ jbs: popup.layers.length }, "");
+  }
+
+  /* --- Open and close --- */
+  /* `opts.from`: the button that opened it. `opts.swap`: take the place of the open page. */
+  function openPopup(name, arg, opts) {
+    const page = PAGES[name];
+    if (!page || !dom.authOverlay.hidden) return;
+    if (popup.target !== null) { popup.after.push(function () { openPopup(name, arg, opts); }); return; }
+    const top = topLayer();
+    if (top && top.name === name && top.arg === arg) return;
+    const layer = { name: name, arg: arg, from: openerOf(opts && opts.from), scroll: 0 };
+    const open = top && top.name !== LIST_LAYER ? top : null;
+    if (open) open.scroll = dom.popupBody.scrollTop;
+    // A menu makes room for the page it leads to.
+    if (open && ((opts && opts.swap) || PAGES[open.name].size === "menu")) {
+      layer.from = open.from;
+      popup.layers[popup.layers.length - 1] = layer;
+      window.history.replaceState({ jbs: popup.layers.length }, "");
+    } else pushLayer(layer);
+    popup.asked = null;
+    paintLayers();
+    if (page.open) page.open(arg);
+    state.dirty.page = true;
+    flushRender();
+    focusOpened();
+  }
+
+  /* One step back: the page before, or the conversation. */
+  function backPopup() {
+    const depth = Math.max(0, (popup.target === null ? popup.layers.length : popup.target) - 1);
+    goTo(depth === listLayers() ? lowestLayer() : depth);
+  }
+
+  /* The list lies under the pages only while the window is narrow. It may have grown meanwhile. */
+  function lowestLayer() {
+    return isNarrow() && popup.layers.length > listLayers() ? listLayers() : 0;
+  }
+
+  /* Close the popup with all its pages. On a phone the list is there again if it was open before. */
+  function closePopup(then) {
+    goTo(isNarrow() ? listLayers() : 0, typeof then === "function" ? then : null);
+  }
+
+  /* Close the popup and the list, so that the conversation is seen. */
+  function showChat(then) {
+    goTo(0, typeof then === "function" ? then : null);
+  }
+
+  /* What the owner does to leave a page. With unsaved edits the foot asks first. */
+  function leavePage(leave) {
+    const page = PAGES[state.page];
+    if (popup.target !== null || !page || !page.dirty || !page.dirty()) { leave(); return; }
+    popup.asked = leave;
+    renderPopupFoot();
+    dom.popupAskKeep.focus();
+  }
+
+  function keepEditing() {
+    popup.asked = null;
+    renderPopupFoot();
+    dom.popupTitle.focus();
+  }
+
+  function dropEdits() {
+    const leave = popup.asked;
+    const page = PAGES[state.page];
+    popup.asked = null;
+    if (page && page.drop) page.drop();
+    renderPopupFoot();
+    if (leave) leave();
+  }
+
+  /* --- Drawing the frame --- */
+  function paintLayers() {
+    const top = topLayer();
+    const open = top && top.name !== LIST_LAYER ? top : null;
+    state.page = open ? open.name : "";
+    state.drawerOpen = listLayers() === 1;
+    dom.navSidebar.classList.toggle("is-open", state.drawerOpen);
+    dom.mobileMenuBtn.setAttribute("aria-expanded", state.drawerOpen ? "true" : "false");
+    dom.popup.hidden = !open;
+    dom.popupBackdrop.hidden = !open;
+    const shown = open ? PAGES[open.name].node : "";
+    Object.keys(PAGES).forEach(function (name) { byId(PAGES[name].node).hidden = PAGES[name].node !== shown; });
+    if (popup.anchor) popup.anchor.classList.remove("is-popup-anchor");
+    popup.anchor = null;
+    if (open) {
+      const size = PAGES[open.name].size;
+      dom.popup.setAttribute("data-size", size);
+      dom.popup.setAttribute("data-page", open.name);
+      if (size === "menu") {
+        popup.anchor = findOpener(open.from);
+        if (popup.anchor) popup.anchor.classList.add("is-popup-anchor");
+      }
+      dom.popupBack.hidden = popup.layers.length - listLayers() < 2;
+      renderPopupHead(true);
+      dom.popupBody.scrollTop = open.scroll;
+    }
+    renderPopupFoot();
+    syncModalInert();
+  }
+
+  /* The title follows the language and the name of a bot. */
+  function renderPopupHead(fresh) {
+    const top = topLayer();
+    if (!state.page || !top) return;
+    const page = PAGES[state.page];
+    const title = page.title(top.arg);
+    if (dom.popupTitle.textContent !== title) dom.popupTitle.textContent = title;
+    const sig = state.lang + (page.tip || "") + title;
+    if (fresh || renderedSigs.get(dom.popupInfo) !== sig) {
+      renderedSigs.set(dom.popupInfo, sig);
+      clearNode(dom.popupInfo);
+      if (page.tip) dom.popupInfo.appendChild(infoDot(title, page.tip));
+    }
+    const waiting = waitingItems().length;
+    dom.popupWaiting.hidden = waiting === 0 || page.size === "menu" || state.page === "activity";
+    dom.popupWaiting.textContent = String(waiting);
+    dom.popupWaiting.setAttribute("aria-label", tf("rowWaits", { n: waiting }));
+    dom.popupWaiting.title = tf("rowWaits", { n: waiting });
+  }
+
+  function renderPopupFoot() {
+    const page = PAGES[state.page];
+    const asking = Boolean(popup.asked) && Boolean(page);
+    dom.popupAsk.hidden = !asking;
+    let bar = false;
+    Object.keys(PAGES).forEach(function (name) {
+      const foot = PAGES[name].foot;
+      if (!foot) return;
+      const mine = Boolean(page) && page.foot === foot && page.dirty() && !asking;
+      byId(foot).hidden = !mine;
+      bar = bar || mine;
+    });
+    dom.popupFoot.hidden = !asking && !bar;
+  }
+
+  /* --- Focus --- */
+  function syncModalInert() {
+    const signIn = !dom.authOverlay.hidden;
+    dom.popup.inert = signIn;
+    dom.appShell.inert = signIn || Boolean(state.page);
+    dom.navSidebar.inert = isNarrow() && !state.drawerOpen;
+    dom.mainColumn.inert = isNarrow() && state.drawerOpen;
+  }
+
+  /* Safari gives no focus to a button that was clicked, so the last click is remembered too. */
+  function openerOf(button) {
+    const active = document.activeElement;
+    const node = button || (active && active !== document.body ? active : popup.clicked);
+    if (!node || !node.getAttribute) return null;
+    return { node: node, id: node.id || "", action: node.getAttribute("data-action") || "" };
+  }
+
+  /* The button that opened a page. A list that was drawn again has a new one with the same name. */
+  function findOpener(from) {
+    if (!from) return null;
+    const usable = function (node) {
+      return node && node.isConnected && !node.closest("[hidden]") && !node.closest("[inert]:not(#app-shell):not(#main-column)");
+    };
+    if (usable(from.node)) return from.node;
+    if (from.id && usable(byId(from.id))) return byId(from.id);
+    if (!from.action) return null;
+    return Array.from(document.querySelectorAll("[data-action]")).find(function (node) {
+      return node.getAttribute("data-action") === from.action && usable(node);
+    }) || null;
+  }
+
+  function focusOpened() {
+    const page = PAGES[state.page];
+    if (!page) return;
+    const first = page.size === "menu" ? getFocusableElements(byId(page.node))[0] : null;
+    (first || dom.popupTitle).focus({ preventScroll: true });
+  }
+
+  function focusAfterClosing(layer) {
+    if (state.page) { focusOpened(); return; }
+    if (layer.name === "plus") { (isNarrow() ? dom.plusBtn : dom.promptInput).focus(); return; }
+    const back = layer.name === LIST_LAYER ? dom.mobileMenuBtn : findOpener(layer.from);
+    if (back) back.focus({ preventScroll: true });
+    if (!back || document.activeElement !== back) (isNarrow() ? dom.chatNameBtn : dom.promptInput).focus({ preventScroll: true });
+  }
+
+  /* What Tab stops at. A <summary> is one of them; what is inside a closed <details> is not. */
   function getFocusableElements(container) {
     if (!container) return [];
     const nodes = container.querySelectorAll(
-      "button, [href], input, select, textarea, [tabindex]:not([tabindex=\"-1\"])"
+      "button, [href], input, select, textarea, summary, [tabindex]:not([tabindex=\"-1\"])"
     );
-    const out = [];
-    for (let i = 0; i < nodes.length; i += 1) {
-      const node = nodes[i];
-      if (node.disabled || node.hidden || node.closest("[hidden]")) continue;
-      if (node.offsetParent !== null || node.getClientRects().length > 0) out.push(node);
-    }
-    return out;
+    return Array.from(nodes).filter(function (node) {
+      if (node.disabled || node.closest("[hidden]")) return false;
+      const fold = node.closest("details:not([open])");
+      if (fold && !(node.localName === "summary" && node.parentElement === fold)) return false;
+      return node.checkVisibility ? node.checkVisibility() : node.getClientRects().length > 0;
+    });
   }
 
   function trapModalTab(e, container) {
@@ -43,149 +285,76 @@
     const first = items[0];
     const last = items[items.length - 1];
     const active = document.activeElement;
-    if (!container.contains(active)) {
+    // The title has the focus after opening, but Tab never comes back to it.
+    const before = active === dom.popupTitle || active === dom.listTitle;
+    if (!container.contains(active) || (e.shiftKey ? active === first || before : active === last)) {
       e.preventDefault();
       (e.shiftKey ? last : first).focus();
-      return;
     }
-    if (e.shiftKey && active === first) { e.preventDefault(); last.focus(); }
-    else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus(); }
   }
 
-  function findInspectorTriggerFallback(meta) {
-    if (!meta || meta.taskId === null || meta.taskId === undefined) return null;
-    const idStr = String(meta.taskId);
-    const exactBtns = document.querySelectorAll("[data-inspect-task]");
-    let fallbackBtn = null;
-    for (let i = 0; i < exactBtns.length; i += 1) {
-      const btn = exactBtns[i];
-      if (btn.getAttribute("data-inspect-task") !== idStr) continue;
-      if (btn.closest("[hidden]")) continue;
-      if (meta.source && btn.getAttribute("data-inspect-source") === meta.source) return btn;
-      if (!fallbackBtn) fallbackBtn = btn;
-    }
-    return fallbackBtn;
-  }
-
+  /* --- The list on a phone --- */
   function openDrawer() {
-    lastDrawerTrigger = document.activeElement;
-    state.drawerOpen = true;
-    dom.navSidebar.classList.add("is-open");
-    dom.sidebarBackdrop.hidden = false;
-    dom.mobileMenuBtn.setAttribute("aria-expanded", "true");
-    if (dom.mobNavMore) dom.mobNavMore.setAttribute("aria-expanded", "true");
-    syncModalInert();
-    dom.sidebarCloseBtn.focus();
+    if (!isNarrow() || popup.layers.length > 0 || popup.target !== null) return;
+    pushLayer({ name: LIST_LAYER, arg: "", from: openerOf(dom.mobileMenuBtn), scroll: 0 });
+    paintLayers();
+    dom.listTitle.focus({ preventScroll: true });
   }
 
   function closeDrawer() {
-    const wasOpen = state.drawerOpen;
-    state.drawerOpen = false;
-    dom.navSidebar.classList.remove("is-open");
-    dom.sidebarBackdrop.hidden = true;
-    dom.mobileMenuBtn.setAttribute("aria-expanded", "false");
-    if (dom.mobNavMore) dom.mobNavMore.setAttribute("aria-expanded", "false");
-    syncModalInert();
-    if (wasOpen && lastDrawerTrigger && lastDrawerTrigger.isConnected && typeof lastDrawerTrigger.focus === "function") {
-      lastDrawerTrigger.focus();
-      lastDrawerTrigger = null;
-    }
+    if (popup.layers.length === listLayers()) goTo(0);
+  }
+
+  /* --- The names of the old pages --- */
+  const PAGE_OF_VIEW = {
+    sessions: "earlier", channels: "channels", tasks: "activity", jev: "ai",
+    skills: "skills", ontology: "memory", cua: "screen", team: "team"
+  };
+
+  function setActiveView(view) {
+    if (view !== "chat") { openPopup(PAGE_OF_VIEW[view] || "earlier"); return; }
+    markDirty({ sidebar: true, topbar: true, chat: true, forceScrollThread: true });
+    flushRender();
+    if (state.authenticated) reloadActiveRoom();
+    showChat();
   }
 
   function openInspector(taskId, triggerEl) {
-    if (!state.inspectorOpen) {
-      const activeEl = triggerEl || document.activeElement;
-      lastInspectorTrigger = activeEl;
-      lastInspectorTriggerMeta = {
-        taskId: (taskId !== undefined && taskId !== null) ? taskId : null,
-        source: activeEl && activeEl.getAttribute ? activeEl.getAttribute("data-inspect-source") : "",
-        view: state.activeView
-      };
-    }
-    state.inspectorOpen = true;
-    dom.inspectorDrawer.hidden = false;
-    dom.inspectorBackdrop.hidden = false;
-    syncModalInert();
-    if (taskId !== undefined && taskId !== null) selectTask(taskId);
-    else renderDetail();
-    dom.inspectorCloseBtn.focus();
+    openPopup("details", taskId === undefined || taskId === null ? state.selectedTaskId : taskId, { from: triggerEl });
   }
 
   function closeInspector() {
-    const wasOpen = state.inspectorOpen;
-    const savedTrigger = lastInspectorTrigger;
-    const savedMeta = lastInspectorTriggerMeta;
-    lastInspectorTrigger = null;
-    lastInspectorTriggerMeta = null;
-    state.inspectorOpen = false;
-    dom.inspectorDrawer.hidden = true;
-    dom.inspectorBackdrop.hidden = true;
-    syncModalInert();
-    if (!wasOpen) return;
-    if (savedTrigger && savedTrigger.isConnected && !savedTrigger.closest("[hidden]") && typeof savedTrigger.focus === "function") {
-      savedTrigger.focus();
-      return;
-    }
-    const fallback = findInspectorTriggerFallback(savedMeta);
-    if (fallback && typeof fallback.focus === "function") fallback.focus();
+    if (isPage("details")) backPopup();
   }
 
-  function setActiveView(view) {
-    const next = VIEWS.indexOf(view) >= 0 ? view : "sessions";
-    state.activeView = next;
-    renderTopbar();
+  /* --- Clicks and keys --- */
+  function stepBack() {
+    if (popup.asked) keepEditing();
+    else leavePage(backPopup);
+  }
 
-    const paneMap = {
-      sessions: dom.viewSessions,
-      channels: dom.viewChannels,
-      chat: dom.viewChat,
-      tasks: dom.viewTasks,
-      jev: dom.viewJev,
-      skills: dom.viewSkills,
-      ontology: dom.viewOntology,
-      cua: dom.viewCua,
-      team: dom.viewTeam
-    };
-    const navMap = {
-      sessions: dom.navSessions,
-      channels: dom.navChannels,
-      chat: dom.navChat,
-      tasks: dom.navTasks,
-      jev: dom.navJev,
-      skills: dom.navSkills,
-      ontology: dom.navOntology,
-      cua: dom.navCua,
-      team: dom.navTeam
-    };
+  function closeByOwner() {
+    leavePage(closePopup);
+  }
 
-    for (let i = 0; i < VIEWS.length; i += 1) {
-      const k = VIEWS[i];
-      const active = k === next;
-      paneMap[k].hidden = !active;
-      navMap[k].classList.toggle("is-active", active);
-      if (active) navMap[k].setAttribute("aria-current", "page");
-      else navMap[k].removeAttribute("aria-current");
-    }
-
-    const mobBtns = [dom.mobNavSessions, dom.mobNavChannels, dom.mobNavChat, dom.mobNavTasks];
-    for (let i = 0; i < mobBtns.length; i += 1) {
-      const mv = mobBtns[i].getAttribute("data-mob-view");
-      mobBtns[i].classList.toggle("is-active", mv === next);
-    }
-
-    if (window.innerWidth < 1024) closeDrawer();
-    if (next === "chat") {
-      if (state.authenticated) reloadActiveRoom();
-      state.dirty.chat = true;
-      state.dirty.forceScrollThread = true;
-    }
-    if (next === "team") state.dirty.team = true;
-    flushRender();
-    if (!state.authenticated) return;
-    if (next === "team") loadTeam();
-    if (next === "sessions" || next === "channels") loadOrch();
-    if (next === "skills" || next === "ontology" || next === "jev" || next === "cua") loadEvolveOverview();
-    if (next === "jev" || next === "chat") loadProviders(false);
-    if (next === "jev" || next === "channels") loadHosting();
+  function bindPopup() {
+    window.addEventListener("popstate", onPopState);
+    // Entries that are left over from before a reload.
+    if (window.history.state && window.history.state.jbs) travel(0, -window.history.state.jbs);
+    document.addEventListener("click", function (e) {
+      popup.clicked = e.target && e.target.closest ? e.target.closest("button, summary, a, [tabindex]") : null;
+    }, true);
+    dom.popupBack.addEventListener("click", stepBack);
+    dom.popupClose.addEventListener("click", closeByOwner);
+    dom.popupBackdrop.addEventListener("click", closeByOwner);
+    dom.popupWaiting.addEventListener("click", function () { openPopup("activity"); });
+    dom.popupAskKeep.addEventListener("click", keepEditing);
+    dom.popupAskDrop.addEventListener("click", dropEdits);
+    dom.mobileMenuBtn.addEventListener("click", openDrawer);
+    dom.sidebarCloseBtn.addEventListener("click", closeDrawer);
+    dom.sidebarBackdrop.addEventListener("click", closeDrawer);
+    document.querySelectorAll("[data-page]").forEach(function (button) {
+      if (button.localName === "button") button.addEventListener("click", function () { openPopup(button.getAttribute("data-page"), undefined, { from: button }); });
+    });
   }
 

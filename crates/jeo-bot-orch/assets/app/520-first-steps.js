@@ -1,22 +1,3 @@
-  function renderTopbar() {
-    dom.topbarTitle.textContent = t(viewTitleKey(state.activeView));
-    const bot = getSelectedBotObj();
-    if (bot && state.activeView !== "team") {
-      dom.topbarBotPill.hidden = false;
-      dom.topbarBotPill.textContent = "@" + bot.slug;
-    } else {
-      dom.topbarBotPill.hidden = true;
-    }
-    const pendingSkills = (state.evolve && state.evolve.skills && Array.isArray(state.evolve.skills.pending_confirm))
-      ? state.evolve.skills.pending_confirm.length
-      : 0;
-    const totalNeedsYou = Number(state.counts.needs_confirm || 0) + pendingSkills + teamQuestions();
-    dom.needsYouBtn.hidden = totalNeedsYou === 0;
-    // On a narrow phone there is no room for both.
-    dom.topbarBotPill.classList.toggle("is-beside-waiting", totalNeedsYou > 0);
-    dom.needsYouCount.textContent = String(totalNeedsYou);
-  }
-
   function makeStatCard(label, value, note, toneClass, smallValue) {
     const card = el("div", "stat-card" + (toneClass ? " " + toneClass : ""));
     card.appendChild(el("span", "stat-card-label", label));
@@ -86,7 +67,7 @@
     head.appendChild(makeButton("start-hide", "btn-ghost btn-xs", t("startHide"), function () {
       safeStorageSet(STORAGE_START_KEY, "hidden");
       renderStartSteps();
-      dom.sessionCreateToggle.focus();
+      dom.promptInput.focus();
     }));
     box.appendChild(head);
     const list = el("ol", "start-list");
@@ -110,24 +91,29 @@
     restoreFocus();
   }
 
-  function openAiSetup() {
-    setActiveView("jev");
-    dom.agentsRouterSection.focus();
+  /* They stand under an empty conversation with a bot and go away with its first message. */
+  function syncStartSteps() {
+    renderStartSteps();
+    const chat = chatInfo(currentChatKey());
+    if (dom.threadList.querySelector(".thread-turn") || (chat && chat.kind !== "bot")) dom.startSteps.hidden = true;
   }
 
+  function openAiSetup() {
+    openPopup("ai");
+  }
+
+  /* A home without members gets the starter bots. Later the team is switched on there. */
   async function openStarterBots() {
     teamUi.open.add("starters");
-    setActiveView("team");
     await loadTeam();
-    if (state.activeView !== "team") return;
-    renderTeamView(true);
     const cfg = teamConfig();
-    focusAction(cfg.host_slug && cfg.workers.length > 0 ? "team-enabled" : "starters-add", true);
+    if (cfg && cfg.host_slug && cfg.workers.length > 0) {
+      openPopup("team");
+      focusAction("team-enabled", true);
+    } else openPopup("newbot");
   }
 
   function openChatWith(slug) {
-    if (slug) switchBot(slug, false);
-    setActiveView("chat");
-    dom.promptInput.focus();
+    if (slug) openChat(chatKey("bot", slug));
+    else showChat(function () { dom.promptInput.focus(); });
   }
-

@@ -151,12 +151,13 @@ test("the editor of a bot shows a starter text in the language of the page", asy
     // What the owner wrote stays whole, or saving a small change would drop the rest.
     ["en", own, own.description], ["ko", own, own.description]
   ]) {
-    const botEditor = { seq: 0 };
-    const { page } = pageParts([...BASICS, "localHalf", "botDescription", "openBotEditor", "cloneJson"], {
-      state: { lang }, botEditor, botEditorDialog: () => ({ open: true }), byId: () => new FakeNode("div"),
+    const botEditor = { seq: 0, kept: new Map() };
+    const { page } = pageParts([...BASICS, "localHalf", "botDescription", "loadBotEditor", "cloneJson"], {
+      state: { lang }, botEditor, isPage: () => true, byId: () => new FakeNode("div"),
       apiFetch: async () => ({ ok: true, data: { bot } })
     }, lang);
-    await page.openBotEditor("nubi");
+    botEditor.slug = "nubi";
+    await page.loadBotEditor("nubi");
     assert.equal(botEditor.draft.description, half);
     assert.equal(botEditor.saved.description, half, "nothing counts as changed");
   }

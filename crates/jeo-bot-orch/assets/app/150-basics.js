@@ -131,9 +131,11 @@
       svg.appendChild(svgEl("path", { d: "M8.8 7.4L10.8 15.2M15.2 7.4L13.2 15.2M9 6h6" }));
     } else if (name === "jev") {
       svg.appendChild(svgEl("path", { d: "M13 2L3 14h8l-1 8 10-12h-8z" }));
+    } else if (name === "jev-mode") {
+      svg.appendChild(svgEl("path", { d: "M12 3v18M7 21h10M5 7h14M5 7l-3 7h6zM19 7l-3 7h6z" }));
     } else if (name === "cua") {
-      svg.appendChild(svgEl("path", { d: "M12 2l8 4v6c0 5-3.4 9.7-8 10-4.6-.3-8-5-8-10V6l8-4z" }));
-      svg.appendChild(svgEl("path", { d: "M9 12l2 2 4-4" }));
+      svg.appendChild(svgEl("rect", { x: "3", y: "4", width: "18", height: "12", rx: "2" }));
+      svg.appendChild(svgEl("path", { d: "M8 20h8M12 16v4" }));
     } else if (name === "team") {
       svg.appendChild(svgEl("circle", { cx: "12", cy: "6", r: "3" }));
       svg.appendChild(svgEl("circle", { cx: "5", cy: "17", r: "2.5" }));
@@ -155,6 +157,32 @@
     } else if (name === "refresh") {
       svg.appendChild(svgEl("path", { d: "M21 12a9 9 0 1 1-2.64-6.36" }));
       svg.appendChild(svgEl("path", { d: "M21 3v6h-6" }));
+    } else if (name === "plus") {
+      svg.appendChild(svgEl("path", { d: "M12 5v14M5 12h14" }));
+    } else if (name === "back") {
+      svg.appendChild(svgEl("path", { d: "M15 5l-7 7 7 7" }));
+    } else if (name === "next") {
+      svg.appendChild(svgEl("path", { d: "M9 5l7 7-7 7" }));
+    } else if (name === "pencil") {
+      svg.appendChild(svgEl("path", { d: "M12 20H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5" }));
+      svg.appendChild(svgEl("path", { d: "M18.4 3.6a2 2 0 0 1 2.8 2.8L13 14.6 9 15.6l1-4z" }));
+    } else if (name === "send") {
+      svg.appendChild(svgEl("path", { d: "M12 19V5M6 11l6-6 6 6" }));
+    } else if (name === "info") {
+      svg.appendChild(svgEl("circle", { cx: "12", cy: "12", r: "9" }));
+      svg.appendChild(svgEl("path", { d: "M12 11v5.5M12 7.6v.1" }));
+    } else if (name === "phone") {
+      svg.appendChild(svgEl("rect", { x: "7", y: "2.5", width: "10", height: "19", rx: "2.5" }));
+      svg.appendChild(svgEl("path", { d: "M11 18.2h2" }));
+    } else if (name === "settings") {
+      svg.appendChild(svgEl("path", { d: "M4 7h9M19 7h1M4 17h1M11 17h9" }));
+      svg.appendChild(svgEl("circle", { cx: "16", cy: "7", r: "2.6" }));
+      svg.appendChild(svgEl("circle", { cx: "8", cy: "17", r: "2.6" }));
+    } else if (name === "look") {
+      svg.appendChild(svgEl("circle", { cx: "12", cy: "12", r: "4" }));
+      svg.appendChild(svgEl("path", { d: "M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6L7 7M17 17l1.4 1.4M18.4 5.6L17 7M7 17l-1.4 1.4" }));
+    } else if (name === "status") {
+      svg.appendChild(svgEl("path", { d: "M3 12h4l3-8 4 16 3-8h4" }));
     } else if (name === "shield") {
       svg.appendChild(svgEl("path", { d: "M12 2l8 4v6c0 5-3.4 9.7-8 10-4.6-.3-8-5-8-10V6l8-4z" }));
     }
@@ -169,33 +197,22 @@
   }
 
   function mountStaticIcons() {
-    clearNode(dom.authLogoSlot);
-    dom.authLogoSlot.appendChild(makeBrandIcon());
-    clearNode(dom.brandLogoSlot);
-    dom.brandLogoSlot.appendChild(makeBrandIcon());
-    clearNode(dom.sidebarCloseBtn);
-    dom.sidebarCloseBtn.appendChild(makeSvgIcon("close", ""));
-    clearNode(dom.mobileMenuBtn);
-    dom.mobileMenuBtn.appendChild(makeSvgIcon("menu", ""));
-    clearNode(dom.inspectorCloseBtn);
-    dom.inspectorCloseBtn.appendChild(makeSvgIcon("close", ""));
-    clearNode(dom.globalRefreshIcon);
-    dom.globalRefreshIcon.appendChild(makeSvgIcon("refresh", "is-sm"));
-    clearNode(dom.logoutIcon);
-    dom.logoutIcon.appendChild(makeSvgIcon("logout", "is-sm"));
-
-    const iconSlots = document.querySelectorAll(".nav-item-icon[data-icon]");
-    for (let i = 0; i < iconSlots.length; i += 1) {
-      const slot = iconSlots[i];
+    [dom.authLogoSlot, dom.brandLogoSlot].forEach(function (slot) {
+      clearNode(slot);
+      slot.appendChild(makeBrandIcon());
+    });
+    [
+      [dom.listAddBtn, "plus"], [dom.sidebarCloseBtn, "close"], [dom.mobileMenuIcon, "back"], [dom.chatNewSessionBtn, "pencil"],
+      [dom.plusBtn, "plus"], [dom.sendIcon, "send"], [dom.popupBack, "back"], [dom.popupClose, "close"],
+      [dom.globalRefreshIcon, "refresh"], [dom.logoutIcon, "logout"]
+    ].forEach(function (item) {
+      clearNode(item[0]);
+      item[0].appendChild(makeSvgIcon(item[1], ""));
+    });
+    document.querySelectorAll(".nav-item-icon[data-icon]").forEach(function (slot) {
       clearNode(slot);
       slot.appendChild(makeSvgIcon(slot.getAttribute("data-icon"), ""));
-    }
-    const mobSlots = document.querySelectorAll(".mob-nav-icon[data-mob-icon]");
-    for (let i = 0; i < mobSlots.length; i += 1) {
-      const slot = mobSlots[i];
-      clearNode(slot);
-      slot.appendChild(makeSvgIcon(slot.getAttribute("data-mob-icon"), ""));
-    }
+    });
   }
 
   function safeStr(val) {

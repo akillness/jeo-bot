@@ -208,24 +208,28 @@ test("choosing the direct thread or the room in that list goes there", () => {
 });
 
 test("removing a bot says what the team loses with it", () => {
-  const dom = { fleetBotsGrid: new FakeNode("div") };
+  const box = new FakeNode("div");
   const state = { bots: [{ slug: "jeo" }, { slug: "nubi", description: "Slack 채널 요약 봇" }], pendingConfirmKey: "", dirty: {} };
   const teamUi = { live: null };
-  const { page, texts } = pageParts([...BASICS, "renderFleetBots", "teamLossText", "truncate", "localHalf", "botDescription"], {
-    dom, state, teamUi, isCardHeld: () => false, captureActionFocus: () => () => {}
+  const { page, texts } = pageParts([...BASICS, "buildFleetBotCard", "teamLossText", "truncate", "localHalf", "botDescription"], {
+    state, teamUi, hasBotEdits: () => false, redrawCards: () => draw()
   });
-  const button = (slug) => dom.fleetBotsGrid.action(`bot-remove:${slug}`);
+  const draw = () => {
+    box.textContent = "";
+    state.bots.forEach((bot) => box.appendChild(page.buildFleetBotCard(bot)));
+  };
+  const button = (slug) => box.action(`bot-remove:${slug}`);
   const warning = (slug) => {
     state.pendingConfirmKey = "";
-    page.renderFleetBots();
+    draw();
     assert.ok(!button(slug).getAttribute("aria-describedby"));
     button(slug).click();
     const id = button(slug).getAttribute("aria-describedby");
-    return id ? dom.fleetBotsGrid.all((n) => n.id === id)[0].textContent : "";
+    return id ? box.all((n) => n.id === id)[0].textContent : "";
   };
   const runs = (n) => texts.botRemoveRuns.replace("{n}", n);
   assert.equal(warning("jeo"), "", "without a team");
-  assert.ok(dom.fleetBotsGrid.textContent.includes("Slack 채널 요약 봇"), "the owner's own words stay whole");
+  assert.ok(box.textContent.includes("Slack 채널 요약 봇"), "the owner's own words stay whole");
   teamUi.live = { enabled: true, host_slug: "jeo", led_runs: { jeo: 3 } };
   assert.equal(warning("nubi"), "", "any other bot goes alone");
   assert.equal(warning("jeo"), `${texts.botRemoveHost} ${runs(3)}`);
@@ -248,12 +252,13 @@ test("the sessions page has no English words left in Korean, and no count that n
     channels: [{}], bots: [], rooms: [], sessions: [session], sessionFilter: "all", archivedSessions: [], dirty: {},
     thinkingLevels: [], sessionDrafts: {}
   };
-  const { page } = pageParts([...BASICS, "renderSessionsView", "buildSessionCard", "knownText", "kindLabel", "makeStatCard"], {
+  const { page } = pageParts([...BASICS, "renderSessionsView", "renderKpiTiles", "buildSessionCard", "knownText", "kindLabel", "makeStatCard"], {
     state, dom, SESSION_FILTERS: ["all", "archived"], DEFAULT_THINKING: [], captureActionFocus: () => () => {}, isCardHeld: () => false,
     formatTimestamp: () => "", roomCallExample: () => "@nubi"
   }, "ko");
   const archived = () => dom.sessionsFilterBar.action("session-filter:archived").all((n) => n.className === "filter-tab-count").map((n) => n.textContent);
   page.renderSessionsView();
+  page.renderKpiTiles();
   const shown = dom.sessionsGrid.all((n) => n.children.length === 0).flatMap((n) => [n.textContent, n.placeholder ?? ""]).join("|");
   assert.match(shown, /활성.*룸: 회의실.*작업 7개.*모드.*기본값/s);
   assert.doesNotMatch(shown.replaceAll("@nubi", ""), /[A-Za-z]/);

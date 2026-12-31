@@ -1,3 +1,33 @@
+  /* --- The conversation --- */
+  const CHAT_I18N = {
+    en: {
+      newChat: "New conversation",
+      headWaits: "waits for your OK",
+      headWorkingBots: "{n} bots are working",
+      channelEmpty: "Here you talk with {bot} alone. Messages from {channel} and the answers there are not shown here.",
+      older: "Older messages",
+      emptyHost: "{bot} shares your request with the team.",
+      waitOne: "{bot}: {title}",
+      waitMany: "{n} waiting · {bot}: {title}",
+      look: "Look",
+      msgMenu: "More for this message"
+    },
+    ko: {
+      newChat: "새 대화",
+      headWaits: "승인을 기다리는 중",
+      headWorkingBots: "봇 {n}개가 작업 중",
+      channelEmpty: "여기서는 {bot} 봇과 둘이서만 이야기합니다. {channel}의 메시지와 답변은 여기에 나오지 않습니다.",
+      older: "이전 메시지",
+      emptyHost: "{bot} 봇이 요청을 팀에 나눠 맡깁니다.",
+      waitOne: "{bot}: {title}",
+      waitMany: "{n}건 대기 · {bot}: {title}",
+      look: "보기",
+      msgMenu: "이 메시지 메뉴"
+    }
+  };
+  Object.assign(I18N.en, CHAT_I18N.en);
+  Object.assign(I18N.ko, CHAT_I18N.ko);
+
   /* Chat & Multi-Bot Rooms */
   function renderChatSessionBar() {
     const activeSess = getActiveSession();
@@ -353,14 +383,46 @@
     return window.innerWidth <= 768 || window.innerHeight < 1000 ? 1 : 2;
   }
 
+  /* Nothing was said yet: the face of the bot, and what it is there for. It is not a message. */
+  function buildEmptyChat(chat, bot) {
+    const box = el("div", "chat-empty");
+    if (chat && chat.kind === "channel") {
+      box.appendChild(makeRowFace({ kind: (chat.channel || chat.session).kind, faces: [] }));
+      box.appendChild(el("h2", "chat-empty-name", chat.name));
+      box.appendChild(el("p", "chat-empty-text", tf("channelEmpty", { bot: bot.name || bot.slug, channel: chat.name })));
+      return box;
+    }
+    box.appendChild(makeBotAvatar(bot, "is-huge"));
+    box.appendChild(el("h2", "chat-empty-name", bot.name || bot.slug));
+    const about = botDescription(bot);
+    if (about) box.appendChild(el("p", "chat-empty-text", about));
+    if (teamUi.live && teamUi.live.auto_delegate && bot.slug === teamHostSlug()) {
+      box.appendChild(el("p", "chat-empty-text", tf("emptyHost", { bot: bot.name || bot.slug })));
+    }
+    return box;
+  }
+
+  /* "...": what else can be done with a message. `arg`: "task:12" or "run:abc". */
+  function makeMoreButton(arg, text) {
+    const button = makeButton("more:" + arg, "", "", function () { openMessageMenu(arg, button); });
+    button.className = "msg-more";
+    button.setAttribute("aria-haspopup", "dialog");
+    button.setAttribute("aria-label", t("msgMenu") + ": " + truncate(text, 40));
+    button.appendChild(makeSvgIcon("more", ""));
+    return button;
+  }
+
   function renderThread(forceScrollBottom) {
     renderChatSessionBar();
+    renderHistory();
     const sess = getActiveSession();
-    const isRoom = Boolean((sess && sess.kind === "room") || (!sess && state.activeRoomDetail));
+    const isRoom = Boolean((sess && sess.kind === "room") || (!sess && (state.activeRoomDetail || state.roomDetailLoadingId)));
     syncComposerRoleUi();
 
     if (isRoom) {
       const targetRoomId = (sess && sess.room_id) || (state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.id);
+      if (!state.activeRoomDetail) clearNode(dom.threadList);
+      dom.chatConfirmBanner.hidden = true;
       if (state.activeRoomDetail && (!targetRoomId || String(state.activeRoomDetail.room.id) === String(targetRoomId))) {
         renderRoomThread(state.activeRoomDetail, forceScrollBottom);
       } else if (targetRoomId && state.roomDetailLoadingId !== String(targetRoomId)) {
@@ -378,13 +440,12 @@
     const prevGap = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
     const wasNearBottom = prevGap < 96;
 
-    const pendingForBot = getSortedTasks().filter(function (task) {
-      return task.state === "needs_confirm" && (!bot || task.bot_slug === bot.slug);
+    // The questions of this conversation. The ones of the team stand in its run, the others in the
+    // line above the message field.
+    const here = currentChatKey();
+    const bannerTasks = getSortedTasks().filter(function (task) {
+      return task.state === "needs_confirm" && !isTeamTask(task) && chatOf(task) === here;
     });
-    const pendingOther = getSortedTasks().filter(function (task) {
-      return task.state === "needs_confirm" && bot && task.bot_slug !== bot.slug;
-    });
-    const bannerTasks = pendingForBot.length > 0 ? pendingForBot : pendingOther;
     if (bannerTasks.length === 0) {
       clearNode(dom.chatConfirmBanner);
       dom.chatConfirmBanner.hidden = true;
@@ -404,11 +465,7 @@
         const moreBtn = el("button", "btn btn-confirm btn-xs", t("inlineConfirmMorePrefix") + remaining + t("inlineConfirmMoreSuffix"));
         moreBtn.type = "button";
         moreBtn.setAttribute("data-action", "confirm-more");
-        moreBtn.addEventListener("click", function () {
-          state.filter = "needs_confirm";
-          setActiveView("tasks");
-          renderTaskList();
-        });
+        moreBtn.addEventListener("click", function () { openPopup("activity"); });
         moreBar.appendChild(moreBtn);
         inner.appendChild(moreBar);
       }
@@ -418,7 +475,9 @@
     clearNode(dom.threadHeaderMeta);
     if (!bot) {
       clearNode(dom.threadList);
-      const none = el("div", "empty-state", t("chatNoBot"));
+      const none = el("div", "chat-empty");
+      none.appendChild(makeArt("sleep", 140, 112));
+      none.appendChild(el("p", "chat-empty-text", t("chatNoBot")));
       if (state.isOwner) none.appendChild(makeButton("chat-add-bots", "btn-primary btn-sm", t("startBots"), openStarterBots));
       dom.threadList.appendChild(none);
       renderComposerParentBar();
@@ -428,7 +487,7 @@
     const resetAfter = sess ? 0 : Number(bot.reset_after_task_id || 0);
     let turns = [];
     state.tasksById.forEach(function (task) {
-      if (isTeamTask(task)) return;
+      if (isTeamTask(task) || state.newChat) return;
       if (sess) {
         if (String(task.session_id || "") !== String(sess.id)) return;
       } else {
@@ -437,7 +496,7 @@
       turns.push(task);
     });
     turns.sort(function (a, b) { return Number(a.id || 0) - Number(b.id || 0); });
-    turns = withTeamRuns(turns, bot, sess, resetAfter);
+    if (!state.newChat) turns = withTeamRuns(turns, bot, sess, resetAfter);
 
     const leftText = sess
       ? safeStr(sess.title) + " · @" + safeStr(sess.bot_slug || bot.slug)
@@ -448,8 +507,9 @@
     dom.threadHeaderMeta.appendChild(el("span", "task-time", rightParts.join(" · ")));
 
     if (turns.length === 0) {
-      clearNode(dom.threadList);
-      dom.threadList.appendChild(el("div", "empty-state", t("threadEmpty")));
+      reconcileChildren(dom.threadList, [bot], function () { return "empty:" + here; }, function () {
+        return JSON.stringify([state.lang, bot.name, bot.avatar, botDescription(bot), teamHostSlug()]);
+      }, function () { return buildEmptyChat(chatInfo(here), bot); });
       renderComposerParentBar();
       return;
     }
@@ -505,32 +565,7 @@
       if (latText) meta.appendChild(el("span", "meta-pill is-latency", latText));
       footer.appendChild(meta);
 
-      const actions = el("div", "msg-actions");
-      const replyBtn = el("button", "btn btn-ghost btn-xs", t("replyTurn"));
-      replyBtn.type = "button";
-      replyBtn.setAttribute("data-action", "turn-reply:" + task.id);
-      replyBtn.addEventListener("click", (function (taskId) {
-        return function () {
-          state.replyParentId = taskId;
-          state.parentCleared = false;
-          state.parentClearedAfterId = 0;
-          renderComposerParentBar();
-          dom.promptInput.focus();
-        };
-      })(task.id));
-      actions.appendChild(replyBtn);
-
-      const inspectBtn = el("button", "btn btn-ghost btn-xs", t("viewDetail"));
-      inspectBtn.type = "button";
-      inspectBtn.setAttribute("data-action", "turn-detail:" + task.id);
-      inspectBtn.setAttribute("data-inspect-task", String(task.id));
-      inspectBtn.setAttribute("data-inspect-source", "chat");
-      inspectBtn.addEventListener("click", (function (taskId, btnEl) {
-        return function () { openInspector(taskId, btnEl); };
-      })(task.id, inspectBtn));
-      actions.appendChild(inspectBtn);
-      footer.appendChild(actions);
-
+      footer.appendChild(makeMoreButton("task:" + task.id, safeStr(task.result_text || task.prompt || task.title)));
       botBubble.appendChild(footer);
       botRow.appendChild(botBubble);
       turn.appendChild(withAvatar(safeStr(task.bot_slug), botRow));

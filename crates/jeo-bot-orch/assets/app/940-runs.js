@@ -187,7 +187,7 @@
       if (asked) {
         actions.appendChild(makeButton("run-keep:" + run.id, "btn-ghost btn-sm", t("teamCancelKeep"), function () {
           teamUi.cancelAsk = null;
-          const view = this.closest(".view-pane");
+          const view = this.closest("#popup-body, #thread-list");
           refreshRuns();
           const back = view.querySelector("[data-action='run-cancel:" + run.id + "']");
           if (back) back.focus();
@@ -339,6 +339,9 @@
     const botRow = el("div", "msg-row is-assistant team-run-row");
     const box = el("div", "msg-bubble team-run-bubble");
     box.appendChild(buildRunCard(run, "chat"));
+    const foot = el("div", "msg-footer");
+    foot.appendChild(makeMoreButton("run:" + run.id, run.result || run.request));
+    box.appendChild(foot);
     botRow.appendChild(box);
     turn.appendChild(withAvatar(run.host_slug, botRow));
     return turn;
@@ -369,27 +372,25 @@
     card.appendChild(fold);
   }
 
-  /* Runs that wait for the owner without a task in "Tasks & Queue": plans and open questions. */
-  function teamQuestions() {
-    let n = 0;
-    teamUi.runs.forEach(function (run) {
-      if (!isRunOpen(run)) return;
-      if (run.state === "awaiting_approval" || run.items.some(function (item) { return item.state === "needs_owner"; })) n += 1;
-    });
-    return n;
+  /* A run that waits for the owner without a task: its plan, or a question of the host. */
+  function isTeamQuestion(run) {
+    return isRunOpen(run) && (run.state === "awaiting_approval" || run.items.some(function (item) { return item.state === "needs_owner"; }));
   }
 
-  function renderTeamBadge() {
-    const badge = byId("nav-team-badge");
-    const waiting = teamUi.live ? teamUi.live.waiting_runs : 0;
-    const dirty = isTeamDirty();
-    badge.hidden = waiting === 0 && !dirty;
-    badge.className = "nav-badge" + (waiting > 0 ? " is-confirm" : "");
-    badge.textContent = waiting > 0 ? String(waiting) : "•";
-    badge.title = waiting > 0 ? t("teamRun_awaiting_approval") : t("teamUnsaved");
-    badge.setAttribute("aria-label", badge.title + (waiting > 0 ? ": " + waiting : ""));
-    byId("nav-team-label").textContent = t("navTeam");
-  }
+  PAGES.run = {
+    size: "page", node: "pg-run", marks: ["team", "chat"],
+    title: function () { return t("pageRun"); },
+    open: function (id) {
+      const run = teamRunList().find(function (item) { return item.id === id; });
+      if (!run || run.cut) loadWholeRun(id, Boolean(run));
+    },
+    draw: function (id) {
+      const run = teamRunList().filter(function (item) { return item.id === id; });
+      reconcileChildren(byId("pg-run"), run.length > 0 ? run : [null], function (item) { return item ? "run:" + item.id : "none"; }, function (item) {
+        return item ? runSig(item, "page") : state.lang;
+      }, function (item) { return item ? buildRunCard(item, "page") : el("div", "empty-state", t("teamLoading")); });
+    }
+  };
 
   function bindTeam() {
     byId("team-save").addEventListener("click", saveTeam);
@@ -399,7 +400,7 @@
       renderTeamRuns(true);
     });
     window.addEventListener("beforeunload", function (e) {
-      if (isTeamDirty() || isBotEditorDirty()) e.preventDefault();
+      if (isTeamDirty() || isBotEditorDirty() || botEditor.kept.size > 0) e.preventDefault();
     });
     bindBotEditor();
   }

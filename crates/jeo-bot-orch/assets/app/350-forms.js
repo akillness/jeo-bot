@@ -5,9 +5,6 @@
     const botsSig = state.bots.map(function (b) {
       return safeStr(b.slug) + "\x1e" + safeStr(b.name);
     }).join("\x1f") + "|" + safeStr(state.selectedBot);
-    const channelsSig = state.channels.map(function (ch) {
-      return safeStr(ch.name) + "\x1e" + safeStr(ch.kind);
-    }).join("\x1f");
     const roomsSig = state.rooms.map(function (rm) {
       return safeStr(rm.id) + "\x1e" + safeStr(rm.name) + "\x1e" + (Array.isArray(rm.members) ? rm.members.join(",") : "");
     }).join("\x1f");
@@ -51,54 +48,26 @@
       else if (state.selectedBot) sel.value = state.selectedBot;
       state.formSigs[sigKey] = sig;
     };
-    fillBots(dom.scBot, "scBot");
     fillBots(dom.ccBot, "ccBot");
 
-    // Channel selector in session form
-    const scKind = dom.scKind.value;
-    if (dom.scChannel && activeEl !== dom.scChannel) {
-      const scChanSig = langTag + "|" + scKind + "|" + channelsSig;
-      if (state.formSigs.scChannel !== scChanSig || dom.scChannel.options.length === 0) {
-        const prevChan = dom.scChannel.value;
-        clearNode(dom.scChannel);
-        const emptyChan = el("option", "", t("scNoChannelOpt"));
-        emptyChan.value = "";
-        dom.scChannel.appendChild(emptyChan);
-        for (let i = 0; i < state.channels.length; i += 1) {
-          const ch = state.channels[i];
-          if (scKind === "discord" || scKind === "slack") {
-            if (ch.kind !== scKind) continue;
-          }
-          const opt = el("option", "", ch.name + " (" + ch.kind + ")");
-          opt.value = ch.name;
-          dom.scChannel.appendChild(opt);
-        }
-        if (prevChan) dom.scChannel.value = prevChan;
-        state.formSigs.scChannel = scChanSig;
-      }
-    }
-
-    // Room selectors
-    const fillRooms = function (sel, sigKey, includeNew) {
-      if (!sel || activeEl === sel) return;
-      const sig = langTag + "|" + (includeNew ? "1" : "0") + "|" + roomsSig;
-      if (state.formSigs[sigKey] === sig && sel.options.length > 0) return;
-      const prev = sel.value;
-      clearNode(sel);
-      const noneOpt = el("option", "", includeNew ? t("scRoomNewOpt") : t("scNoChannelOpt"));
-      noneOpt.value = includeNew ? "__new__" : "";
-      sel.appendChild(noneOpt);
+    // Room selector
+    const roomSel = dom.ccRoom;
+    const roomSig = langTag + "|" + roomsSig;
+    if (activeEl !== roomSel && (state.formSigs.ccRoom !== roomSig || roomSel.options.length === 0)) {
+      const prev = roomSel.value;
+      clearNode(roomSel);
+      const noneOpt = el("option", "", t("scNoChannelOpt"));
+      noneOpt.value = "";
+      roomSel.appendChild(noneOpt);
       for (let i = 0; i < state.rooms.length; i += 1) {
         const rm = state.rooms[i];
         const opt = el("option", "", rm.name + " (" + (Array.isArray(rm.members) ? rm.members.join(", ") : "") + ")");
         opt.value = rm.id;
-        sel.appendChild(opt);
+        roomSel.appendChild(opt);
       }
-      if (prev) sel.value = prev;
-      state.formSigs[sigKey] = sig;
-    };
-    fillRooms(dom.scRoomSelect, "scRoom", true);
-    fillRooms(dom.ccRoom, "ccRoom", false);
+      if (prev) roomSel.value = prev;
+      state.formSigs.ccRoom = roomSig;
+    }
 
     // Member checkboxes (preserve checked state)
     const renderMemberChecks = function (container, sigKey, prefix) {
@@ -125,25 +94,13 @@
         cb.name = prefix + "_members";
         cb.checked = prevChecked.has(b.slug);
         lbl.appendChild(cb);
-        lbl.appendChild(el("span", "", "@" + b.slug));
+        lbl.appendChild(makeBotAvatar(b, ""));
+        lbl.appendChild(el("span", "", b.name || b.slug));
         container.appendChild(lbl);
       }
       state.formSigs[sigKey] = sig;
     };
-    renderMemberChecks(dom.scMembersChecks, "scMembers", "sc");
     renderMemberChecks(dom.rcMembersChecks, "rcMembers", "rc");
-    syncSessionCreateKindFields();
-  }
-
-  function syncSessionCreateKindFields() {
-    const kind = dom.scKind.value;
-    const isRoom = kind === "room";
-    const isExt = kind === "discord" || kind === "slack";
-    dom.scRoomConfig.hidden = !isRoom;
-    dom.scChannelWrap.hidden = !isExt;
-    dom.scThreadWrap.hidden = !isExt;
-    dom.scNewRoomFields.hidden = !isRoom || dom.scRoomSelect.value !== "__new__";
-    dom.scBotWrap.hidden = isRoom;
   }
 
   function syncChannelCreateKindFields() {

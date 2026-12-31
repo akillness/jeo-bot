@@ -1,6 +1,5 @@
-  /* Sessions & Orchestrator View */
-  function renderSessionsView() {
-    renderStartSteps();
+  /* Page "status": what runs, in numbers. */
+  function renderKpiTiles() {
     const orch = state.orch || {};
     const backendName = safeStr(orch.resolved || orch.configured || "headless");
     const backendAvail = orch.tmux_available ? t("kpiAvailable") : (backendName === "headless" ? t("kpiAvailable") : t("kpiUnavailable"));
@@ -14,7 +13,10 @@
     dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiListeners"), listenerCount, tf("kpiChannels", { n: state.channels.length }), listenerCount > 0 ? "is-ok" : ""));
     dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiRooms"), state.rooms.length, "", state.rooms.length > 0 ? "is-accent" : ""));
     dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiExecutor"), exLabel, "", ex.enabled && !ex.dry_run ? "is-ok" : "", true));
+  }
 
+  /* Page "earlier": all conversations, also the archived ones. */
+  function renderSessionsView() {
     // Filter Tabs
     const restoreTabFocus = captureActionFocus(dom.sessionsFilterBar);
     clearNode(dom.sessionsFilterBar);
@@ -59,15 +61,7 @@
       clearNode(dom.sessionsGrid);
       const none = state.sessionFilter === "all" && state.sessions.length === 0;
       const empty = el("div", "empty-state", t(none ? "sessionsNone" : "sessionsEmpty"));
-      const cta = el("button", "btn btn-primary btn-sm", t("sessionsEmptyCta"));
-      cta.type = "button";
-      cta.addEventListener("click", function () {
-        dom.sessionCreateCard.hidden = false;
-        dom.sessionCreateToggle.setAttribute("aria-expanded", "true");
-        syncFormOptions();
-        dom.scTitle.focus();
-      });
-      empty.appendChild(cta);
+      if (state.selectedBot) empty.appendChild(makeButton("sessions-new", "btn-primary btn-sm", t("newChat"), function () { startNewChat(state.selectedBot); }));
       dom.sessionsGrid.appendChild(empty);
     } else {
       const existingById = Object.create(null);
@@ -100,9 +94,22 @@
       if (!held) inOrder.forEach(function (card) { dom.sessionsGrid.appendChild(card); });
       restoreFocus();
     }
+  }
 
-    renderFleetBots();
-    renderFleetRooms();
+  PAGES.earlier = {
+    size: "page", node: "view-sessions", marks: ["sessions"],
+    title: function () { return t("pageEarlier"); },
+    open: function () {
+      loadOrch();
+      if (state.sessionFilter === "archived") loadArchivedSessions();
+    },
+    draw: renderSessionsView
+  };
+
+  /* The same card stands on page "earlier" and under the name of the chat. */
+  function redrawCards() {
+    markDirty({ sessions: true, channels: true });
+    flushRender();
   }
 
   function buildSessionCard(s) {
@@ -297,149 +304,88 @@
     delBtn.setAttribute("data-action", "session-delete:" + sid);
     delBtn.addEventListener("click", function () {
       if (isConfirmDel) deleteSession(s.id);
-      else { state.pendingConfirmKey = delKey; renderSessionsView(); }
+      else { state.pendingConfirmKey = delKey; redrawCards(); }
     });
-    rightActs.appendChild(delBtn);
+    // A paired phone may not delete.
+    if (state.isOwner !== false) rightActs.appendChild(delBtn);
     actions.appendChild(rightActs);
     card.appendChild(actions);
     return card;
   }
 
-  function renderFleetBots() {
-    if (isCardHeld(dom.fleetBotsGrid)) { state.dirty.sessions = true; return; }
-    const restoreFocus = captureActionFocus(dom.fleetBotsGrid);
-    clearNode(dom.fleetBotsGrid);
-    if (state.bots.length === 0) {
-      dom.fleetBotsGrid.appendChild(el("div", "empty-state", t("fleetBotsEmpty")));
-      return;
+  /* What a bot is set to, and what can be done with it. */
+  function buildFleetBotCard(b) {
+    const card = el("div", "glass-card");
+    const head = el("div", "card-head");
+    const left = el("div", "confirm-card-idline");
+    left.appendChild(makeBotAvatar(b, ""));
+    const titles = el("div");
+    titles.appendChild(el("div", "agent-name", safeStr(b.name || b.slug)));
+    titles.appendChild(el("div", "mono-cell agent-slug", "@" + safeStr(b.slug)));
+    left.appendChild(titles);
+    head.appendChild(left);
+    if (b.paused) head.appendChild(el("span", "badge badge-danger", t("botPaused")));
+    card.appendChild(head);
+
+    const meta = el("div", "session-meta-row");
+    if (b.access_mode) meta.appendChild(el("span", "meta-pill", safeStr(b.access_mode)));
+    const rt = [b.provider, b.model].filter(Boolean).join("/") || "auto";
+    meta.appendChild(el("span", "meta-pill", truncate(rt, 28)));
+    if (b.effective_thinking) meta.appendChild(el("span", "meta-pill is-thinking", safeStr(b.effective_thinking)));
+    card.appendChild(meta);
+    if (b.description) card.appendChild(el("div", "confirm-context", truncate(botDescription(b), 100)));
+
+    const acts = el("div", "session-actions-group");
+    acts.appendChild(makeButton("bot-pause:" + b.slug, "btn-ghost btn-sm", b.paused ? t("botResume") : t("botPause"), function () { toggleBotPause(b.slug, !b.paused); }));
+    acts.appendChild(makeButton("bot-edit-open:" + b.slug, "btn-ghost btn-sm", t("botEdit") + (hasBotEdits(b.slug) ? " · " + t("notSaved") : ""), function () { openBotEditor(b.slug); }));
+
+    const key = "del_bot:" + b.slug;
+    const confirming = state.pendingConfirmKey === key;
+    const remove = makeButton("bot-remove:" + b.slug, "btn-danger btn-sm", confirming ? t("botConfirmRemove") : t("botRemove"), function () {
+      if (confirming) removeBot(b.slug);
+      else { state.pendingConfirmKey = key; redrawCards(); }
+    });
+    if (state.isOwner !== false) acts.appendChild(remove);
+    const loss = confirming ? teamLossText(b.slug) : "";
+    if (loss) {
+      const warning = el("div", "alert-banner is-warn", loss);
+      warning.id = "bot-remove-loss";
+      remove.setAttribute("aria-describedby", warning.id);
+      card.appendChild(warning);
     }
-    for (let i = 0; i < state.bots.length; i += 1) {
-      const b = state.bots[i];
-      const card = el("div", "glass-card");
-      const head = el("div", "card-head");
-      const left = el("div", "confirm-card-idline");
-      left.appendChild(makeBotAvatar(b, ""));
-      const titles = el("div");
-      titles.appendChild(el("div", "agent-name", safeStr(b.name || b.slug)));
-      titles.appendChild(el("div", "mono-cell agent-slug", "@" + safeStr(b.slug)));
-      left.appendChild(titles);
-      head.appendChild(left);
-      if (b.paused) head.appendChild(el("span", "badge badge-danger", t("botPaused")));
-      card.appendChild(head);
-
-      const meta = el("div", "session-meta-row");
-      if (b.access_mode) meta.appendChild(el("span", "meta-pill", safeStr(b.access_mode)));
-      const rt = [b.provider, b.model].filter(Boolean).join("/") || "auto";
-      meta.appendChild(el("span", "meta-pill", truncate(rt, 28)));
-      if (b.effective_thinking) meta.appendChild(el("span", "meta-pill is-thinking", safeStr(b.effective_thinking)));
-      card.appendChild(meta);
-      if (b.description) card.appendChild(el("div", "confirm-context", truncate(botDescription(b), 100)));
-
-      const acts = el("div", "session-actions-group");
-      const pBtn = el("button", "btn btn-ghost btn-xs", b.paused ? t("botResume") : t("botPause"));
-      pBtn.type = "button";
-      pBtn.setAttribute("data-action", "bot-pause:" + b.slug);
-      pBtn.addEventListener("click", (function (slug, isPaused) {
-        return function () { toggleBotPause(slug, !isPaused); };
-      })(b.slug, Boolean(b.paused)));
-      acts.appendChild(pBtn);
-
-      acts.appendChild(makeButton("bot-edit-open:" + b.slug, "btn-ghost btn-xs", t("botEdit"), (function (slug) {
-        return function () { openBotEditor(slug); };
-      })(b.slug)));
-
-      const rmKey = "del_bot:" + b.slug;
-      const confirming = state.pendingConfirmKey === rmKey;
-      const rmBtn = el("button", "btn btn-danger btn-xs", confirming ? t("botConfirmRemove") : t("botRemove"));
-      rmBtn.type = "button";
-      rmBtn.setAttribute("data-action", "bot-remove:" + b.slug);
-      rmBtn.addEventListener("click", (function (slug, k, isConf) {
-        return function () {
-          if (isConf) removeBot(slug);
-          else { state.pendingConfirmKey = k; renderFleetBots(); }
-        };
-      })(b.slug, rmKey, confirming));
-      acts.appendChild(rmBtn);
-      const loss = confirming ? teamLossText(b.slug) : "";
-      if (loss) {
-        const warning = el("div", "alert-banner is-warn", loss);
-        warning.id = "bot-remove-loss";
-        rmBtn.setAttribute("aria-describedby", warning.id);
-        card.appendChild(warning);
-      }
-      card.appendChild(acts);
-      dom.fleetBotsGrid.appendChild(card);
-    }
-    restoreFocus();
+    card.appendChild(acts);
+    return card;
   }
 
-  function renderFleetRooms() {
-    if (isCardHeld(dom.fleetRoomsGrid)) { state.dirty.sessions = true; return; }
-    const restoreFocus = captureActionFocus(dom.fleetRoomsGrid);
-    clearNode(dom.fleetRoomsGrid);
-    if (state.rooms.length === 0) {
-      dom.fleetRoomsGrid.appendChild(el("div", "empty-state", t("roomsEmpty")));
-      return;
+  /* The members and the limits of a group, and what can be done with it. */
+  function buildFleetRoomCard(rm) {
+    const card = el("div", "glass-card");
+    const head = el("div", "card-head");
+    const left = el("div", "confirm-card-idline");
+    left.appendChild(makeKindBadge("room"));
+    left.appendChild(el("h4", "card-title", safeStr(rm.name)));
+    head.appendChild(left);
+    if (rm.active_handoff_count > 0) {
+      head.appendChild(el("span", "badge badge-confirm", rm.active_handoff_count + " " + t("roomActiveLabel")));
     }
-    for (let i = 0; i < state.rooms.length; i += 1) {
-      const rm = state.rooms[i];
-      const card = el("div", "glass-card");
-      const head = el("div", "card-head");
-      const left = el("div", "confirm-card-idline");
-      left.appendChild(makeKindBadge("room"));
-      left.appendChild(el("h4", "card-title", safeStr(rm.name)));
-      head.appendChild(left);
-      if (rm.active_handoff_count > 0) {
-        head.appendChild(el("span", "badge badge-confirm", rm.active_handoff_count + " " + t("roomActiveLabel")));
-      }
-      card.appendChild(head);
+    card.appendChild(head);
 
-      const meta = el("div", "session-meta-row");
-      const members = Array.isArray(rm.members) ? rm.members : [];
-      for (let m = 0; m < members.length; m += 1) {
-        meta.appendChild(el("span", "meta-pill is-bot", "@" + members[m]));
-      }
-      meta.appendChild(el("span", "meta-pill", Number(rm.message_count || 0) + " " + t("roomMessagesLabel")));
-      meta.appendChild(el("span", "meta-pill", Number(rm.handoff_count || 0) + " " + t("roomHandoffsLabel")));
-      meta.appendChild(el("span", "meta-pill", tf("roomLimits", { hops: Number(rm.max_hops || 4), turns: Number(rm.max_turns || 8) })));
-      card.appendChild(meta);
+    const meta = el("div", "session-meta-row");
+    (Array.isArray(rm.members) ? rm.members : []).forEach(function (slug) { meta.appendChild(el("span", "meta-pill is-bot", "@" + slug)); });
+    meta.appendChild(el("span", "meta-pill", Number(rm.message_count || 0) + " " + t("roomMessagesLabel")));
+    meta.appendChild(el("span", "meta-pill", Number(rm.handoff_count || 0) + " " + t("roomHandoffsLabel")));
+    meta.appendChild(el("span", "meta-pill", tf("roomLimits", { hops: Number(rm.max_hops || 4), turns: Number(rm.max_turns || 8) })));
+    card.appendChild(meta);
 
-      const acts = el("div", "session-actions-group");
-      const openBtn = el("button", "btn btn-accent btn-xs", t("roomOpen"));
-      openBtn.type = "button";
-      openBtn.setAttribute("data-action", "room-open:" + rm.id);
-      openBtn.addEventListener("click", (function (room) {
-        return function () {
-          const matching = state.sessions.find(function (s) { return s.kind === "room" && String(s.room_id) === String(room.id); });
-          if (matching) openSessionInChat(matching.id);
-          else openRoomInChat(room.id);
-        };
-      })(rm));
-      acts.appendChild(openBtn);
-
-      const stopBtn = el("button", "btn btn-confirm btn-xs", t("roomStop"));
-      stopBtn.type = "button";
-      stopBtn.setAttribute("data-action", "room-stop:" + rm.id);
-      stopBtn.addEventListener("click", (function (rid) {
-        return function () { stopRoom(rid); };
-      })(rm.id));
-      acts.appendChild(stopBtn);
-
-      const rmKey = "del_room:" + rm.id;
-      const confirming = state.pendingConfirmKey === rmKey;
-      const rmBtn = el("button", "btn btn-danger btn-xs", confirming ? t("roomConfirmRemove") : t("roomRemove"));
-      rmBtn.type = "button";
-      rmBtn.setAttribute("data-action", "room-remove:" + rm.id);
-      rmBtn.addEventListener("click", (function (rid, k, isConf) {
-        return function () {
-          if (isConf) removeRoom(rid);
-          else { state.pendingConfirmKey = k; renderFleetRooms(); }
-        };
-      })(rm.id, rmKey, confirming));
-      acts.appendChild(rmBtn);
-      card.appendChild(acts);
-      dom.fleetRoomsGrid.appendChild(card);
-    }
-    restoreFocus();
+    const acts = el("div", "session-actions-group");
+    acts.appendChild(makeButton("room-stop:" + rm.id, "btn-confirm btn-sm", t("roomStop"), function () { stopRoom(rm.id); }));
+    const key = "del_room:" + rm.id;
+    const confirming = state.pendingConfirmKey === key;
+    const remove = makeButton("room-remove:" + rm.id, "btn-danger btn-sm", confirming ? t("roomConfirmRemove") : t("roomRemove"), function () {
+      if (confirming) removeRoom(rm.id);
+      else { state.pendingConfirmKey = key; redrawCards(); }
+    });
+    if (state.isOwner !== false) acts.appendChild(remove);
+    card.appendChild(acts);
+    return card;
   }
-

@@ -119,50 +119,6 @@
   font-weight: 600;
 }
 
-.team-switch input,
-.team-rule-bar input {
-  appearance: none;
-  flex-shrink: 0;
-  position: relative;
-  width: 38px;
-  height: 22px;
-  margin: 0;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border-strong);
-  background: var(--meter-track);
-  cursor: inherit;
-  transition: background var(--transition-fast), border-color var(--transition-fast);
-}
-
-.team-switch input::after,
-.team-rule-bar input::after {
-  content: "";
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
-  transition: transform var(--transition-fast);
-}
-
-.team-switch input:checked,
-.team-rule-bar input:checked {
-  background: var(--accent-strong);
-  border-color: transparent;
-}
-
-.team-switch input:checked::after,
-.team-rule-bar input:checked::after {
-  transform: translateX(16px);
-}
-
-.team-switch input:disabled {
-  opacity: 0.45;
-}
-
 .team-host {
   display: flex;
   align-items: flex-start;
@@ -844,83 +800,20 @@
 }
 
 /* Unsaved changes stay in sight while the page scrolls. */
-.team-savebar {
-  position: sticky;
-  bottom: -20px;
-  z-index: 5;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  padding: 10px 14px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
-  background: var(--bg-surface-solid);
-  box-shadow: var(--shadow-modal);
-}
-
-.team-savebar-text {
-  flex: 1 1 200px;
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.team-savebar-text:empty {
-  display: none;
-}
-
-.team-savebar-text.is-problem {
-  color: var(--err);
-}
 
 /* Bot editor */
-.bot-editor {
-  width: min(620px, calc(100vw - 24px));
-  max-height: min(860px, calc(100dvh - 24px));
-  padding: 0;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-xl);
-  background: var(--bg-surface-solid);
-  color: var(--text);
-  box-shadow: var(--shadow-modal);
-}
-
-.bot-editor::backdrop {
-  background: var(--overlay);
-}
 
 .bot-editor-form {
   display: flex;
   flex-direction: column;
-  max-height: inherit;
-}
-
-.bot-editor-form > .card-title {
-  padding: 16px 18px 12px;
-}
-
-.bot-editor-form > .msg-error {
-  margin: 0 18px 10px;
+  gap: 14px;
 }
 
 .bot-editor-body {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 2px 18px 16px;
-}
-
-.bot-editor-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  padding: 12px 18px;
-  border-top: 1px solid var(--border);
+  min-width: 0;
 }
 
 .team-face {
@@ -977,55 +870,14 @@
   }
 }
 
-@media (max-width: 1023px) {
+/* The page is as wide as the popup, whatever the window is. */
+@container popup (max-width: 768px) {
   .team-layout {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .team-savebar {
-    bottom: -12px;
-  }
-}
-
-@media (max-width: 768px) {
-  .team-switch,
-  .team-starter,
-  .team-check,
-  .team-fold-head {
-    min-height: 44px;
-  }
-
-  .team-switch {
-    align-items: center;
-  }
-
-  /* The question on a line of its own, the buttons together below it. */
-  .team-savebar .team-savebar-text,
-  .bot-editor-bar .team-savebar-text {
-    flex-basis: 100%;
-  }
-
   .team-jev-row {
     gap: 0;
-  }
-
-  .team-field .text-input,
-  .team-field .select-input {
-    min-height: 44px;
-  }
-
-  .team-chip-x {
-    min-width: 36px;
-    min-height: 36px;
-    margin-block: -8px;
-  }
-
-  .team-chip {
-    padding-block: 5px;
-  }
-
-  .team-chips.is-preview .team-chip {
-    padding-block: 2px;
   }
 
   .team-member-head {
@@ -1073,6 +925,50 @@
   .team-rule-bar input {
     margin-right: auto;
   }
+}
+
+/* The same card of a run in the conversation */
+@media (max-width: 768px) {
+  .thread-list .team-run-head {
+    flex-direction: column;
+  }
+
+  .thread-list .team-run-side {
+    justify-content: flex-start;
+  }
+}
+
+/* Big enough for a finger */
+@media (max-width: 1023px) {
+  .team-switch,
+  .team-starter,
+  .team-check,
+  .team-fold-head {
+    min-height: 44px;
+  }
+
+  .team-switch {
+    align-items: center;
+  }
+
+  .team-field .text-input,
+  .team-field .select-input {
+    min-height: 44px;
+  }
+
+  .team-chip-x {
+    min-width: 36px;
+    min-height: 36px;
+    margin-block: -8px;
+  }
+
+  .team-chip {
+    padding-block: 5px;
+  }
+
+  .team-chips.is-preview .team-chip {
+    padding-block: 2px;
+  }
 
   .team-arrow {
     min-width: 44px;
@@ -1081,24 +977,5 @@
   .team-correct .select-input {
     min-height: 44px;
   }
-
-  .bot-editor {
-    width: 100vw;
-    max-width: 100vw;
-    height: 100dvh;
-    max-height: 100dvh;
-    border: 0;
-    border-radius: 0;
-  }
-
-  .bot-editor-form {
-    height: 100%;
-    padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
-  }
-
-  .bot-editor-body {
-    flex: 1 1 auto;
-  }
 }
 /* ===== Team: end ===== */
-

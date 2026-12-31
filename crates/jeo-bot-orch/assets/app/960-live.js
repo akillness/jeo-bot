@@ -6,8 +6,8 @@
       applySnapshot(payload, true);
       if (!Array.isArray(payload.tasks) && !state.hasTasksSnapshot) loadTasksInitial();
       // The stream replays nothing written while it was down, so refetch what the snapshot leaves out.
-      if (state.activeView === "chat") reloadActiveRoom();
-      if (state.inspectorOpen && state.selectedTaskId !== null) selectTask(state.selectedTaskId);
+      reloadActiveRoom();
+      if (isPage("details") && state.selectedTaskId !== null) selectTask(state.selectedTaskId);
       return;
     }
     if (eventName === "task_update" || eventName === "needs_confirm") {
@@ -33,7 +33,7 @@
     if (eventName === "bot_update") {
       applySnapshot(payload, false);
       state.providersStale = true;
-      if (state.activeView === "jev" || state.activeView === "chat") loadProviders(false, { force: true });
+      loadProviders(false, { force: true });
       return;
     }
     if (eventName === "orch_update") {
@@ -42,7 +42,7 @@
       syncSelectors();
       syncFormOptions();
       scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true, team: true });
-      if (state.activeView === "chat") reloadActiveRoom();
+      reloadActiveRoom();
       return;
     }
     if (eventName === "evolve_update") {
@@ -173,7 +173,8 @@
       if (state.authenticated) {
         connectSse();
         loadProviders(false);
-        if (state.activeView === "jev" || state.activeView === "channels") loadHosting();
+        openLastPlace();
+        if (isPage("hosting") || isPage("channels")) loadHosting();
         if (state.sessionFilter === "archived") loadArchivedSessions();
       }
     } catch (_err) {

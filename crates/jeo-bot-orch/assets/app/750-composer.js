@@ -1,41 +1,48 @@
   /* Composer Role & Coding Plan */
   function syncComposerRoleUi() {
     const sess = getActiveSession();
-    const isRoom = Boolean((sess && sess.kind === "room") || (!sess && state.activeRoomDetail));
+    const chat = chatInfo(currentChatKey());
+    const isRoom = Boolean((sess && sess.kind === "room") || (!sess && (state.activeRoomDetail || state.roomDetailLoadingId)));
     const isCoding = !isRoom && state.composerRole === "coding";
     dom.composerRoleSwitch.hidden = isRoom;
     dom.composerOptionsToggle.hidden = isRoom;
     dom.resetChatBtn.hidden = isRoom || Boolean(sess);
-    dom.composerSelectors.hidden = isRoom;
     dom.roleChatBtn.classList.toggle("is-active", !isCoding);
     dom.roleChatBtn.setAttribute("aria-pressed", isCoding ? "false" : "true");
     dom.roleCodingBtn.classList.toggle("is-active", isCoding);
     dom.roleCodingBtn.setAttribute("aria-pressed", isCoding ? "true" : "false");
+    // In a group the bots answer as they are set. Changing files always asks first.
+    dom.plusStayTitle.hidden = isRoom;
     dom.codingWorkspaceBar.hidden = !isCoding;
-    if (isRoom) {
-      const room = (sess && getRoomById(sess.room_id)) || (state.activeRoomDetail && state.activeRoomDetail.room);
-      dom.promptInput.setAttribute("placeholder", tf("roomComposerPlaceholder", { bot: roomCallExample(room) }));
-      dom.sendBtn.textContent = state.composerBusy ? t("sending") : t("roomSendBtn");
-    } else if (isCoding) {
-      dom.promptInput.setAttribute("placeholder", t("codingComposerPlaceholder"));
-      dom.sendBtn.textContent = state.composerBusy ? t("codingRunning") : t("codingSend");
-      syncCodingWorkspaceDefault();
-    } else {
-      const leads = state.selectedBot && state.selectedBot === teamHostSlug() && teamUi.live.auto_delegate;
-      const inChannel = Boolean(sess) && (sess.kind === "discord" || sess.kind === "slack");
-      dom.promptInput.setAttribute("placeholder", inChannel || leads
-        ? tf(inChannel ? "composerPlaceholderChannel" : "composerPlaceholderHost", { bot: botName(state.selectedBot) })
-        : t("composerPlaceholder"));
-      dom.sendBtn.textContent = state.composerBusy ? t("sending") : t("send");
-    }
+    dom.modeControlWrap.hidden = isRoom;
+    dom.thinkingControlWrap.hidden = isRoom;
+    dom.requireConfirmWrap.hidden = isRoom || isCoding;
+    if (isCoding) syncCodingWorkspaceDefault();
     const readOnly = Boolean(sess && sess.status === "archived");
-    if (readOnly) dom.promptInput.setAttribute("placeholder", t("sessionArchivedReadOnly"));
+    const bot = botName(state.selectedBot);
+    dom.promptInput.setAttribute("placeholder", readOnly ? t("sessionArchivedReadOnly")
+      : isRoom ? t("fieldGroup")
+        : isCoding ? t("fieldFiles")
+          : tf(chat && chat.kind === "channel" ? "fieldChannel" : "fieldBot", { bot: bot }));
     dom.promptInput.readOnly = readOnly;
     dom.sendBtn.disabled = readOnly || state.composerBusy;
-    dom.composerForm.classList.toggle("is-options-open", !isRoom && state.composerOptionsOpen);
+    setSendButton(isCoding ? "sendStart" : "send");
     dom.composerOptionsToggle.setAttribute("aria-expanded", state.composerOptionsOpen ? "true" : "false");
     dom.composerOptionsToggle.textContent = state.composerOptionsOpen ? t("chatOptionsHide") : t("chatOptionsToggle");
     renderCodingPlanCard();
+    renderChips();
+  }
+
+  /* An arrow. When the button does something else than send, it has a word. */
+  function setSendButton(key) {
+    const word = key === "send" ? "" : t(key);
+    dom.sendIcon.hidden = Boolean(word);
+    dom.sendLabel.hidden = !word;
+    dom.sendLabel.textContent = word;
+    dom.sendBtn.setAttribute("aria-label", t(key));
+    dom.sendBtn.title = t(key);
+    dom.sendBtn.classList.toggle("has-word", Boolean(word));
+    dom.sendBtn.classList.toggle("is-busy", state.composerBusy);
   }
 
   // The server sends redacted paths, so a default is shown in the input but never posted back.

@@ -1,0 +1,27 @@
+/* The line under the head. It is there only when something is not normal. */
+.connection-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 12px;
+  min-height: 40px;
+  padding: 5px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-surface-2);
+  font-size: 13.5px;
+  color: var(--text-secondary);
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.connection-line.is-lost,
+.connection-line.is-no-ai {
+  border-bottom-color: var(--confirm-border);
+  background: var(--confirm-soft);
+  color: var(--text);
+}
+
+.connection-line .btn {
+  border-radius: var(--radius-pill);
+}

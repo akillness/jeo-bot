@@ -37,8 +37,10 @@
     return getSessionById(state.selectedSessionId);
   }
 
-  // The open session whose own mode, thinking and workspace the composer shows and edits.
+  // The open session whose own mode, thinking and workspace the composer shows and edits. A new
+  // conversation is stored with its first message; until then its choices are in `state.newOptions`.
   function getComposerSession() {
+    if (state.newChat) return Object.assign({ id: "", kind: "direct", mode: null, thinking: null, workspace: "" }, state.newOptions);
     const s = getActiveSession();
     return s && s.kind !== "room" ? s : null;
   }

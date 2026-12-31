@@ -286,22 +286,7 @@
     const mkSessBtn = el("button", "btn btn-accent btn-xs", t("channelCreateSession"));
     mkSessBtn.type = "button";
     mkSessBtn.setAttribute("data-action", "channel-session:" + ch.name);
-    mkSessBtn.addEventListener("click", async function () {
-      const res = await apiFetch("/api/ui/sessions", {
-        method: "POST",
-        body: {
-          title: ch.name + " (" + ch.kind + ")",
-          kind: ch.kind,
-          bot_slug: ch.bot_slug || state.selectedBot,
-          channel_name: ch.name
-        }
-      });
-      if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-      if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
-      showToast(t("sessionToastCreated") + ch.name, "success");
-      await loadOrch({ force: true });
-      if (res.data && res.data.session) openSessionInChat(res.data.session.id);
-    });
+    mkSessBtn.addEventListener("click", function () { openChat(chatKey("channel", ch.name)); });
     leftActs.appendChild(mkSessBtn);
     acts.appendChild(leftActs);
 
@@ -313,7 +298,7 @@
     auditBtn.addEventListener("click", function () {
       if (expanded) state.expandedChannelAudit.delete(ch.name);
       else state.expandedChannelAudit.add(ch.name);
-      renderChannelsView();
+      redrawCards();
     });
     rightActs.appendChild(auditBtn);
 
@@ -328,7 +313,7 @@
         channelAction(ch.name, "/remove", {}, t("channelToastRemoved") + ch.name);
       } else {
         state.pendingConfirmKey = rmKey;
-        renderChannelsView();
+        redrawCards();
       }
     });
     rightActs.appendChild(rmBtn);
@@ -377,3 +362,12 @@
     return card;
   }
 
+  PAGES.channels = {
+    size: "page", node: "view-channels", tip: "tipChannels", marks: ["channels"],
+    title: function () { return t("pageChannels"); },
+    open: function () {
+      loadOrch();
+      loadHosting();
+    },
+    draw: renderChannelsView
+  };

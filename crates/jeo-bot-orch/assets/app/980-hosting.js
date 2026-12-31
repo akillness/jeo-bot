@@ -458,7 +458,7 @@
     hostingUi.pairCode.focus();
   }
 
-  /* --- Section in "Providers & JEV" --- */
+  /* --- Page "hosting" --- */
   async function loadHosting() {
     hostingUi.fetchSeq += 1;
     const seq = hostingUi.fetchSeq;
@@ -468,11 +468,11 @@
     hostingUi.failed = !res.ok;
     if (res.ok) hostingUi.data = res.data;
     renderHosting();
-    if (state.activeView === "channels") renderChannelsView();
+    if (isPage("channels")) renderChannelsView();
   }
 
   function openHostingAddress() {
-    setActiveView("jev");
+    openPopup("hosting");
     const field = byId("hosting-address");
     if (field) field.focus();
   }
@@ -542,7 +542,7 @@
       window.clearInterval(hostingUi.pairTimer);
       hostingUi.pairTimer = null;
       renderHosting();
-    } else if (left % 5 === 0 && state.activeView === "jev" && !document.hidden) {
+    } else if (left % 5 === 0 && isPage("hosting") && !document.hidden) {
       watchForNewDevice();
     }
   }
@@ -789,6 +789,13 @@
     const again = focused ? byId(focused) : null;
     if (again) again.focus();
   }
+
+  PAGES.hosting = {
+    size: "page", node: "pg-hosting",
+    title: function () { return t("pageHosting"); },
+    open: function () { loadHosting(); },
+    draw: function () { /* renderHosting() draws it when an answer arrives and with every click in it. */ }
+  };
 
   function initHosting() {
     hostingUi.usePairing = !isLocalAddress();

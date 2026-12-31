@@ -2,7 +2,7 @@
 .auth-overlay {
   position: fixed;
   inset: 0;
-  z-index: 100;
+  z-index: 120;
   background: var(--overlay);
   display: flex;
   align-items: center;
@@ -12,7 +12,7 @@
 
 .auth-card {
   width: 100%;
-  max-width: 400px;
+  max-width: 420px;
   background: var(--bg-surface-solid);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-xl);
@@ -76,4 +76,3 @@
   min-height: 38px;
   margin-top: 2px;
 }
-

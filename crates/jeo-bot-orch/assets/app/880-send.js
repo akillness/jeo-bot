@@ -38,6 +38,12 @@
   function updateComposerConfig(patch) {
     const sess = getComposerSession();
     if (!sess) return updateBotConfig(patch);
+    if (!sess.id) {
+      Object.assign(state.newOptions, patch);
+      syncSelectors();
+      afterOption();
+      return Promise.resolve(true);
+    }
     return queueConfigUpdate(async function () {
       const ok = await updateSession(sess.id, patch);
       if (!ok) syncSelectors();
@@ -76,11 +82,89 @@
     showToast(t("toastChatReset") + bot.reset_after_task_id, "success");
   }
 
+  /* --- A new conversation. Nothing is saved before its first message. --- */
+  function beginChat(slug, channel) {
+    state.replyParentId = null;
+    state.parentCleared = false;
+    state.parentClearedAfterId = 0;
+    state.lastCodingPlan = null;
+    state.selectedSessionId = null;
+    state.newOptions = {};
+    leaveRoom();
+    closeCustomPinned();
+    switchBot(slug, false);
+    state.newChat = { bot: slug, channel: channel };
+    state.modeSelectSig = "";
+    state.thinkingSelectSig = "";
+    syncSelectors();
+    markDirty({ sidebar: true, topbar: true, chat: true, forceScrollThread: true });
+  }
+
+  function startNewChat(slug) {
+    if (!findBot(slug)) return;
+    beginChat(slug, "");
+    showChat(function () {
+      flushRender();
+      dom.promptInput.focus();
+    });
+  }
+
+  /* The conversation with the bot of a channel you have not written to yet. */
+  function startChannelChat(name) {
+    const channel = findChannel(name);
+    if (channel) beginChat(channel.bot_slug || state.selectedBot, name);
+  }
+
+  /* The first line of the message, cut at a space. */
+  function titleFromText(text) {
+    const line = text.trim().split("\n")[0].trim();
+    if (Array.from(line).length <= 40) return line;
+    const cut = Array.from(line).slice(0, 40).join("");
+    return cut.lastIndexOf(" ") > 15 ? cut.slice(0, cut.lastIndexOf(" ")) : cut;
+  }
+
+  /* Stores the new conversation, and opens it. If the message then fails, the next try goes there. */
+  async function saveNewChat(text) {
+    const chat = state.newChat;
+    let id = null;
+    if (chat.channel) id = await ensureChannelSession(chat.channel);
+    else {
+      const body = { title: titleFromText(text), kind: "direct", bot_slug: chat.bot };
+      if (state.newOptions.mode) body.mode = state.newOptions.mode;
+      if (state.newOptions.thinking) body.thinking = state.newOptions.thinking;
+      const res = await apiFetch("/api/ui/sessions", { method: "POST", body: body });
+      if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
+      if (!res.ok || !res.data || !res.data.session) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
+      id = String(res.data.session.id);
+      if (!getSessionById(id)) state.sessions = [res.data.session].concat(state.sessions);
+    }
+    // Another chat may have been opened in the meantime.
+    if (!id || state.newChat !== chat) return false;
+    const key = currentChatKey();
+    keepDraft(id, draftOf(key));
+    keepDraft(key, { text: "" });
+    state.newChat = null;
+    state.newOptions = {};
+    state.selectedSessionId = id;
+    state.draftKey = id;
+    keepPlace();
+    return true;
+  }
+
   async function submitPrompt() {
     if (state.composerBusy) return;
     const prompt = dom.promptInput.value.trim();
     if (!prompt) { showToast(t("toastEmptyPrompt"), "warn"); return; }
 
+    if (state.newChat) {
+      state.composerBusy = true;
+      syncComposerRoleUi();
+      let saved = false;
+      try { saved = await saveNewChat(prompt); }
+      finally { state.composerBusy = false; syncComposerRoleUi(); }
+      if (!saved) return;
+    }
+    const draftKey = state.draftKey;
     const activeSess = getActiveSession();
     if (activeSess && activeSess.status === "archived") { showToast(t("sessionArchivedReadOnly"), "warn"); return; }
     const isRoom = Boolean((activeSess && activeSess.kind === "room") || (!activeSess && state.activeRoomDetail));
@@ -92,7 +176,7 @@
       const ok = await postRoomMessage(targetRoomId, prompt);
       state.composerBusy = false;
       dom.sendBtn.disabled = false;
-      if (ok) dom.promptInput.value = "";
+      if (ok) clearSent(draftKey);
       dom.promptInput.focus();
       return;
     }
@@ -103,7 +187,7 @@
     state.composerBusy = true;
     dom.sendBtn.disabled = true;
     const isCoding = state.composerRole === "coding";
-    dom.sendBtn.textContent = isCoding ? t("codingRunning") : t("sending");
+    syncComposerRoleUi();
 
     let res = null;
     try {
@@ -167,7 +251,7 @@
     if (!res) return;
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
-    dom.promptInput.value = "";
+    clearSent(draftKey);
     state.replyParentId = null;
     state.parentCleared = false;
     if (isCoding) {
@@ -195,6 +279,16 @@
     }
     renderAll(true);
     dom.promptInput.focus();
+  }
+
+  /* The message is on its way. Its text goes, also when another chat was opened in the meantime.
+     "Only for the next message" switches itself off. */
+  function clearSent(key) {
+    if (state.draftKey === key) setPromptText("");
+    else keepDraft(key, { text: "" });
+    dom.requireConfirmCheckbox.checked = false;
+    dom.dryRunCheckbox.checked = Boolean(state.executor.dry_run);
+    afterOption();
   }
 
   function openCustomPinned() {

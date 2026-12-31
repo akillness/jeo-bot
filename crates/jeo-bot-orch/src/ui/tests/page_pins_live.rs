@@ -1,6 +1,7 @@
 //! Pins of live updates, keys and clicks, see `page_static::body`.
 
 use super::page_static::has;
+use super::*;
 
 #[test]
 fn live_updates_reload_what_is_open_and_a_press_ends_everywhere() {
@@ -8,8 +9,9 @@ fn live_updates_reload_what_is_open_and_a_press_ends_everywhere() {
     has("handleSseJson", "selectTask(state.selectedTaskId)");
     has("applySnapshot", "switchBot(next, false)");
 
-    // Model lists load for the chat view.
-    has("setActiveView", "next === \"jev\" || next === \"chat\"");
+    // Model lists load at the start, for the conversation, and again with the page of the AI accounts.
+    has("bootstrapSession", "loadProviders(false)");
+    assert!(UI_APP_JS.contains("open: function () { loadProviders(false); },"));
 
     // A press ends on keyup and on a context menu too, and only a field's focusout flushes:
     // a rebuilt card's button also loses focus, which would render in a loop.

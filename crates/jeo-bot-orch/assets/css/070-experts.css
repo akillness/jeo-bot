@@ -1,4 +1,3 @@
-/* KPI Grids */
 /* First steps on the first page */
 .start-list {
   display: flex;
@@ -44,11 +43,37 @@
   font-size: 13.5px;
 }
 
-@media (max-width: 600px) {
+.start-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: var(--bg-surface-2);
+  container: steps / inline-size;
+}
+
+.start-steps .card-head {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+
+/* Nothing that must be done, so it looks like a word and not like a button. */
+.start-steps .card-head .btn {
+  margin: -6px -8px 0 0;
+  border-color: transparent;
+  background: none;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+@container steps (max-width: 600px) {
   .start-step { grid-template-columns: 28px minmax(0, 1fr); align-items: start; }
   .start-step .btn { grid-column: 2; justify-self: start; }
 }
 
+/* Numbers */
 .kpi-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(156px, 1fr));
@@ -96,8 +121,6 @@
 .stat-card-label {
   font-size: 10.5px;
   font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
   color: var(--text-muted);
 }
 
@@ -169,8 +192,6 @@
   font-size: 11px;
   font-weight: 700;
   color: var(--text-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
 }
 
 .skill-actions {
@@ -268,8 +289,6 @@
   padding: 8px 11px;
   font-size: 10.5px;
   font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
   color: var(--text-muted);
   background: var(--bg-surface-2);
   border-bottom: 1px solid var(--border);
@@ -376,4 +395,3 @@
   font-size: 12.5px;
   color: var(--text);
 }
-

@@ -1,13 +1,14 @@
 /* Buttons & Inputs */
 .btn {
+  min-height: 36px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
   border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  padding: 7px 13px;
-  font-size: 12.5px;
+  border-radius: var(--radius-md);
+  padding: 7px 15px;
+  font-size: 14px;
   font-weight: 600;
   white-space: nowrap;
   transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
@@ -15,14 +16,14 @@
 
 .btn-sm {
   min-height: 32px;
-  padding: 5px 11px;
-  font-size: 12.5px;
+  padding: 5px 13px;
+  font-size: 13.5px;
 }
 
 .btn-xs {
-  min-height: 26px;
-  padding: 3px 8px;
-  font-size: 11.5px;
+  min-height: 32px;
+  padding: 4px 11px;
+  font-size: 13px;
 }
 
 .btn-primary {
@@ -87,8 +88,9 @@
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   color: var(--text);
-  padding: 6px 10px;
-  font-size: 13px;
+  min-height: 36px;
+  padding: 7px 11px;
+  font-size: 14px;
   transition: border-color var(--transition-fast), background var(--transition-fast);
 }
 
@@ -98,7 +100,53 @@
 }
 
 .search-input {
-  min-width: 220px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+/* A switch is a checkbox that is always shown as on or off. */
+input[role="switch"],
+.team-rule-bar input {
+  appearance: none;
+  flex-shrink: 0;
+  position: relative;
+  width: 38px;
+  height: 22px;
+  margin: 0;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--meter-track);
+  cursor: inherit;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+
+input[role="switch"]::after,
+.team-rule-bar input::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  transition: transform var(--transition-fast);
+}
+
+input[role="switch"]:checked,
+.team-rule-bar input:checked {
+  background: var(--accent-strong);
+  border-color: transparent;
+}
+
+input[role="switch"]:checked::after,
+.team-rule-bar input:checked::after {
+  transform: translateX(16px);
+}
+
+input[role="switch"]:disabled {
+  opacity: 0.45;
 }
 
 /* Badges & Kind Pills */
@@ -108,11 +156,8 @@
   gap: 5px;
   padding: 2px 8px;
   border-radius: var(--radius-pill);
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  font-size: 12px;
+  font-weight: 600;
   white-space: nowrap;
 }
 
@@ -152,23 +197,14 @@
   color: var(--err);
 }
 
-.badge-violet {
-  background: var(--violet-soft);
-  border: 1px solid rgba(109, 40, 217, 0.25);
-  color: var(--violet);
-}
-
 .kind-badge {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   padding: 2px 8px;
   border-radius: var(--radius-pill);
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
+  font-size: 12px;
+  font-weight: 600;
   border: 1px solid transparent;
   white-space: nowrap;
 }
@@ -203,11 +239,8 @@
   gap: 5px;
   padding: 2px 8px;
   border-radius: var(--radius-pill);
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
+  font-size: 12px;
+  font-weight: 600;
   white-space: nowrap;
 }
 
@@ -249,10 +282,9 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 7px;
+  padding: 2px 8px;
   border-radius: var(--radius-xs);
-  font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   background: var(--bg-surface-2);
   border: 1px solid var(--border);
@@ -479,7 +511,7 @@
 
 .card-title {
   margin: 0;
-  font-size: 14.5px;
+  font-size: 15px;
   font-weight: 700;
   letter-spacing: -0.01em;
   color: var(--text);
@@ -487,10 +519,8 @@
 
 .section-label {
   margin: 0;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  font-size: 13px;
+  font-weight: 600;
   color: var(--text-muted);
 }
 
@@ -522,10 +552,6 @@
 }
 
 /* Form Grids & Creators */
-.creator-card {
-  background: var(--bg-surface-2);
-  border-color: var(--border-strong);
-}
 
 .creator-form {
   display: flex;
@@ -550,15 +576,6 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-}
-
-.room-inline-config,
-.new-room-subfields {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
 }
 
 .member-checks {
@@ -595,12 +612,13 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 12px;
+  min-height: 32px;
+  padding: 5px 13px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border);
   background: var(--bg-surface);
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 600;
   transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
 }
@@ -629,10 +647,3 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
 }
-
-.cards-grid-3 {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-}
-

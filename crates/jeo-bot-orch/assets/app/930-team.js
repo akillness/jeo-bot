@@ -314,11 +314,11 @@
         if (isRunOpen(run) && !listed.has(run.id)) loadWholeRun(run.id, true);
       });
     }
-    if (state.activeView !== "team" || !teamUi.page || teamUi.refreshTimer !== null) return;
+    if (!isPage("team") || !teamUi.page || teamUi.refreshTimer !== null) return;
     const wait = Math.max(150, TEAM_REFRESH_MS - (Date.now() - teamUi.lastAt));
     teamUi.refreshTimer = window.setTimeout(function () {
       teamUi.refreshTimer = null;
-      if (state.activeView === "team") loadTeam(true);
+      if (isPage("team")) loadTeam(true);
     }, wait);
   }
 
@@ -334,7 +334,7 @@
       inFlight: null, lastAt: 0, refreshTimer: null, allRuns: false, starters: null, tryText: "",
       tryResult: null, tryError: "", tryBusy: false, cancelAsk: null
     });
-    closeBotEditor(true);
+    dropBotEdits();
   }
 
   async function saveTeam() {
@@ -366,16 +366,20 @@
     }
     renderTeamView(true);
     // The button was off for a moment, and the bar may be gone.
-    if (document.activeElement === document.body) byId(isTeamDirty() ? "team-save" : "team-title").focus({ preventScroll: true });
+    if (document.activeElement === document.body) (isTeamDirty() ? byId("team-save") : dom.popupTitle).focus({ preventScroll: true });
     renderSidebar();
   }
 
-  function discardTeam() {
+  function dropTeamEdits() {
     teamUi.draft = null;
     teamUi.notice = null;
     renderTeamView(true);
     renderSidebar();
-    byId("team-title").focus({ preventScroll: true });
+  }
+
+  function discardTeam() {
+    dropTeamEdits();
+    dom.popupTitle.focus({ preventScroll: true });
     showToast(t("teamDiscarded"), "success");
   }
 
@@ -383,6 +387,7 @@
     if (teamUi.busy.has("starters")) return;
     teamUi.busy.add("starters");
     renderTeamView(true);
+    renderStarterBots();
     const res = await apiFetch("/api/ui/team/templates", { method: "POST", body: { ids: ids, lang: state.lang === "ko" ? "ko" : "en" } });
     teamUi.busy.delete("starters");
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
@@ -398,6 +403,7 @@
       await loadTeam(true);
     }
     renderTeamView(true);
+    renderStarterBots();
     // Its button is gone. The starter host is not a member.
     const first = teamConfig().workers.find(function (w) { return ids.indexOf(w.slug) >= 0; });
     if (first) focusAction("fold:member:" + first.slug);
@@ -426,7 +432,7 @@
 
   function refreshRuns() {
     markDirty({ team: true, chat: true, sidebar: true, topbar: true });
-    if (state.activeView === "team") renderTeamView(true);
+    if (isPage("team")) renderTeamView(true);
     flushRender();
   }
 
@@ -524,11 +530,7 @@
   }
 
   function connectAiButton(action, label) {
-    return makeButton(action, "btn-ghost btn-xs", t(label), function () {
-      setActiveView("jev");
-      flushRender();
-      dom.agentsRouterSection.scrollIntoView({ block: "start" });
-    });
+    return makeButton(action, "btn-ghost btn-xs", t(label), openAiSetup);
   }
 
   function makeErrorNote(error) {
@@ -734,15 +736,6 @@
     return note;
   }
 
-  function makeField(label, control, hint) {
-    const wrap = el("label", "team-field");
-    wrap.appendChild(el("span", "compact-label", label));
-    wrap.appendChild(control);
-    const note = describeControl(control, label, hint);
-    if (note) wrap.appendChild(note);
-    return wrap;
-  }
-
   /* Say below a field why its value was not taken. Typing in it takes the message away. */
   function markField(field, control, text) {
     const note = el("span", "msg-error", text);
@@ -763,24 +756,6 @@
   /* Take the message away before the value is sent again, as if something was typed. */
   function clearMark(control) {
     if (control.getAttribute("aria-invalid")) control.dispatchEvent(new Event("input"));
-  }
-
-  function makeSwitch(action, label, hint, checked, onChange, disabled) {
-    const wrap = el("label", "team-switch" + (disabled ? " is-disabled" : ""));
-    const box = el("input");
-    box.type = "checkbox";
-    box.setAttribute("role", "switch");
-    nameControl(box, action);
-    box.checked = Boolean(checked);
-    box.disabled = Boolean(disabled);
-    box.addEventListener("change", function () { onChange(box.checked); });
-    const text = el("span", "team-switch-text");
-    text.appendChild(el("span", "team-switch-label", label));
-    const note = describeControl(box, label, hint);
-    if (note) text.appendChild(note);
-    wrap.appendChild(text);
-    wrap.appendChild(box);
-    return wrap;
   }
 
   function makeSelect(action, options, value, onChange) {
@@ -925,8 +900,6 @@
   function renderTeamView(mine) {
     const cfg = teamConfig();
     const page = teamUi.page;
-    byId("team-title").textContent = t("navTeam");
-    byId("team-subtitle").textContent = t("teamSubtitle");
     byId("team-layout").hidden = !page;
     byId("team-advanced").hidden = !page || cfg.workers.length === 0;
     byId("team-activity").hidden = !page || cfg.workers.length === 0;
@@ -963,10 +936,8 @@
   }
 
   function renderTeamSaveBar() {
-    const bar = byId("team-savebar");
-    const dirty = isTeamDirty();
-    bar.hidden = !dirty;
-    if (!dirty) return;
+    renderPopupFoot();
+    if (!isTeamDirty()) return;
     const problem = teamProblem(teamUi.draft);
     const text = byId("team-savebar-text");
     const words = problem || t("teamUnsaved");
@@ -1265,6 +1236,7 @@
         else next.delete(p.id);
         teamUi.starters = next;
         renderTeamView(true);
+        renderStarterBots();
       });
       row.appendChild(tick);
       const name = state.lang === "ko" ? p.name_ko : p.name_en;
@@ -1283,6 +1255,17 @@
       addStarters(ids);
     }, ids.length === 0 || teamUi.busy.has("starters")));
     box.appendChild(fold);
+  }
+
+  /* The same choice on page "newbot". */
+  function renderStarterBots() {
+    const box = dom.starterBots;
+    if (!isPage("newbot")) return;
+    const cfg = teamConfig();
+    if (!teamUi.page || !cfg) { clearNode(box); return; }
+    renderTeamPart("starter-bots", [cfg.workers.map(function (w) { return w.slug; }), cfg.host_slug, Array.from(teamUi.starters || [0]), teamUi.busy.has("starters")], true, function (part) {
+      buildStarters(part, cfg);
+    });
   }
 
   /* --- Try it --- */
@@ -1689,4 +1672,13 @@
     box.appendChild(el("p", "form-hint", t("teamReportNote")));
     if (r.suggest_strict) box.appendChild(el("div", "alert-banner is-info", t("teamReportStrict")));
   }
+
+  PAGES.team = {
+    size: "page", node: "view-team", tip: "tipTeam", marks: ["team"], foot: "team-savebar",
+    title: function () { return t("pageTeam"); },
+    open: function () { loadTeam(); },
+    draw: function () { renderTeamView(false); },
+    dirty: isTeamDirty,
+    drop: dropTeamEdits
+  };
 

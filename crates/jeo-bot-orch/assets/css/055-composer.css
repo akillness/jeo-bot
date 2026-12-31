@@ -1,0 +1,251 @@
+/* Below the messages: what waits elsewhere, what is not normal, the field */
+.composer-dock {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px calc(14px + env(safe-area-inset-bottom));
+  background: var(--bg-surface);
+  flex-shrink: 0;
+}
+
+.composer-dock > * {
+  width: 100%;
+  max-width: var(--chat-w);
+}
+
+.waiting-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 5px 6px 5px 16px;
+  border: 1px solid var(--confirm-border);
+  border-radius: 22px;
+  background: var(--confirm-soft);
+}
+
+.waiting-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.waiting-line .btn {
+  border-radius: var(--radius-pill);
+  flex-shrink: 0;
+}
+
+.composer-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-height: 34px;
+  padding-left: 14px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.chip.is-files,
+.chip.is-post {
+  background: var(--confirm-soft);
+  color: var(--confirm);
+}
+
+.chip-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chip-off {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: inherit;
+  flex-shrink: 0;
+}
+
+.chip-off .svg-icon {
+  width: 15px;
+  height: 15px;
+}
+
+.composer-form {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.composer-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  field-sizing: content;
+  min-height: 44px;
+  /* Six lines, then it scrolls. */
+  max-height: calc(6lh + 22px);
+  padding: 10px 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: 22px;
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1.5;
+  resize: none;
+}
+
+.composer-input:focus-visible {
+  outline: 2px solid var(--border-active);
+  outline-offset: -1px;
+}
+
+.composer-input::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}
+
+.composer-round {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.composer-round .svg-icon {
+  width: 22px;
+  height: 22px;
+}
+
+.send-btn {
+  padding: 0;
+}
+
+.send-btn.has-word {
+  width: auto;
+  padding: 0 18px;
+  border-radius: 22px;
+}
+
+/* The menu "plus" */
+.plus-page {
+  gap: 6px;
+  padding-inline: 6px;
+}
+
+.plus-page > .menu-group-title:not(:first-child) {
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.plus-slot:empty {
+  display: none;
+}
+
+.plus-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-block: 4px;
+}
+
+.plus-name {
+  display: flex;
+  align-items: center;
+  min-height: 24px;
+}
+
+.plus-name .field-label,
+.plus-switch-label {
+  font-size: 15px;
+  font-weight: 400;
+  color: var(--text);
+}
+
+.plus-field .select-input {
+  width: 100%;
+  min-height: 40px;
+}
+
+.plus-switch {
+  display: flex;
+  align-items: center;
+  min-height: 40px;
+}
+
+.plus-switch.is-forced {
+  opacity: 0.65;
+}
+
+.plus-switch input {
+  margin-left: auto;
+}
+
+.custom-pinned-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.custom-pinned-input {
+  flex: 1 1 150px;
+  min-width: 0;
+}
+
+.coding-workspace-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 0 6px;
+}
+
+.coding-workspace-input {
+  width: 100%;
+  min-height: 40px;
+}
+
+@media (max-width: 1023px) {
+  .composer-dock {
+    padding: 8px 10px calc(10px + env(safe-area-inset-bottom));
+  }
+
+  .composer-form {
+    gap: 6px;
+  }
+
+  .chip-off {
+    width: 44px;
+    height: 44px;
+    margin-block: -5px;
+  }
+
+  .plus-switch {
+    min-height: 48px;
+  }
+
+  .plus-field .select-input,
+  .coding-workspace-input {
+    min-height: 44px;
+  }
+}

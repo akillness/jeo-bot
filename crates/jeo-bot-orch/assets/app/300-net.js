@@ -66,12 +66,8 @@
     state.formSigs = {
       botThinking: "",
       scThinking: "",
-      scBot: "",
       ccBot: "",
-      scChannel: "",
-      scRoom: "",
       ccRoom: "",
-      scMembers: "",
       rcMembers: ""
     };
   }
@@ -90,6 +86,7 @@
     d.ontology = false;
     d.cua = false;
     d.team = false;
+    d.page = false;
     d.forceScrollThread = false;
   }
 
@@ -139,6 +136,8 @@
     state.taskDetailFetchSeq += 1;
     state.lastRenderedDetailTaskId = null;
     state.selectedSessionId = null;
+    state.newChat = null;
+    state.newOptions = {};
     state.activeRoomDetail = null;
     state.roomFetchSeq += 1;
     state.editingChannelName = null;
@@ -166,7 +165,6 @@
     state.tasksById.clear();
     state.taskEventsById.clear();
     state.selectedTaskId = null;
-    state.inspectorOpen = false;
     state.replyParentId = null;
     state.parentCleared = false;
     state.parentClearedAfterId = 0;
@@ -179,9 +177,9 @@
     state.sessionsBarSig = "";
     resetFormSigs();
     if (dom.promptInput) dom.promptInput.value = "";
+    clearHistory();
     clearTeam();
-    closeInspector();
-    closeDrawer();
+    showChat();
     renderAll(false);
   }
 
@@ -191,7 +189,8 @@
     clearHosting();
     applyPairingScreen();
     closeSse();
-    closeBotEditor(true);
+    dropBotEdits();
+    showChat();
     updateSseBadge("auth");
     // A refused sign-in is reported by the forms; a reason given here means the session ended.
     hostingUi.pairError.textContent = errorText ? t("hostSignInAgain") : "";
@@ -374,7 +373,10 @@
     if (!payload || typeof payload !== "object") return;
     if (Array.isArray(payload.bots)) setBots(payload.bots);
     if (typeof payload.active_bot === "string") state.activeBot = payload.active_bot;
-    if (typeof payload.is_owner === "boolean") state.isOwner = payload.is_owner;
+    if (typeof payload.is_owner === "boolean" && payload.is_owner !== state.isOwner) {
+      state.isOwner = payload.is_owner;
+      applyAriaLabels();
+    }
     if (payload.router && typeof payload.router === "object") state.router = payload.router;
     if (payload.executor && typeof payload.executor === "object") state.executor = payload.executor;
     if (Array.isArray(payload.thinking_levels) && payload.thinking_levels.length > 0) {
@@ -428,7 +430,7 @@
       channels: true,
       chat: true,
       tasks: true,
-      detail: state.inspectorOpen,
+      detail: isPage("details"),
       jev: true,
       skills: true,
       ontology: true,

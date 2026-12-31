@@ -27,7 +27,6 @@
   const STALE_AFTER_MS = 3000;
   const SEARCH_DEBOUNCE_MS = 120;
   const MAX_TERMINAL_TASKS = 500;
-  const VIEWS = ["sessions", "channels", "chat", "tasks", "jev", "skills", "ontology", "cua", "team"];
   const SESSION_FILTERS = ["all", "direct", "discord", "slack", "room", "archived"];
   const JEV_MODES = ["off", "shadow", "advisory", "enforce"];
 
@@ -1382,12 +1381,14 @@
     profiles: DEFAULT_PROFILES.slice(),
     schemaVersion: 5,
     latestEventId: 0,
-    activeView: "sessions",
+    page: "",
     filter: "all",
     searchQuery: "",
     selectedTaskId: null,
-    inspectorOpen: false,
     drawerOpen: false,
+    newChat: null,
+    newOptions: {},
+    draftKey: "",
     replyParentId: null,
     parentCleared: false,
     parentClearedAfterId: 0,
@@ -1413,12 +1414,8 @@
     formSigs: {
       botThinking: "",
       scThinking: "",
-      scBot: "",
       ccBot: "",
-      scChannel: "",
-      scRoom: "",
       ccRoom: "",
-      scMembers: "",
       rcMembers: ""
     },
     dirty: {
@@ -1434,6 +1431,7 @@
       ontology: false,
       cua: false,
       team: false,
+      page: false,
       forceScrollThread: false
     },
     renderRafId: null,

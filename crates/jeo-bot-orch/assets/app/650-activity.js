@@ -78,7 +78,7 @@
       const task = filtered[i];
       const row = el("div", "task-row");
       row.setAttribute("role", "listitem");
-      if (task.id === state.selectedTaskId && state.inspectorOpen) row.classList.add("is-selected");
+      if (task.id === state.selectedTaskId && isPage("details")) row.classList.add("is-selected");
       if (task.state === "needs_confirm") row.classList.add("is-needs-confirm");
       else if (task.state === "running") row.classList.add("is-running");
       else if (task.state === "failed") row.classList.add("is-failed");
@@ -194,8 +194,8 @@
       clearNode(dom.detailContent);
       return;
     }
-    const preserveScroll = state.lastRenderedDetailTaskId === id && Boolean(dom.inspectorScroll);
-    const savedScrollTop = preserveScroll ? dom.inspectorScroll.scrollTop : 0;
+    const preserveScroll = state.lastRenderedDetailTaskId === id;
+    const savedScrollTop = preserveScroll ? dom.popupBody.scrollTop : 0;
     const task = state.tasksById.get(id);
     dom.inspectorHeaderId.textContent = "#" + task.id + " · @" + safeStr(task.bot_slug);
     dom.detailEmpty.hidden = true;
@@ -335,7 +335,25 @@
     }
     dom.detailContent.appendChild(evtSec);
     state.lastRenderedDetailTaskId = id;
-    if (dom.inspectorScroll) dom.inspectorScroll.scrollTop = preserveScroll ? savedScrollTop : 0;
+    dom.popupBody.scrollTop = savedScrollTop;
     restoreFocus();
   }
+
+  PAGES.activity = {
+    size: "page", node: "view-tasks", tip: "tipActivity", marks: ["tasks"],
+    title: function () { return t("navActivity"); },
+    draw: function () { renderTaskList(); }
+  };
+
+  /* `arg`: the number of a task. Each task is a page of its own, so Back leads to the one before. */
+  PAGES.details = {
+    size: "page", node: "pg-details", marks: ["detail"],
+    title: function () { return t("pageDetails"); },
+    open: function (taskId) { if (taskId !== null && taskId !== undefined) selectTask(taskId); },
+    draw: function (taskId) {
+      // One page back: the task of that page is shown again.
+      if (taskId !== state.selectedTaskId && state.tasksById.has(taskId)) { selectTask(taskId); return; }
+      renderDetail();
+    }
+  };
 

@@ -104,26 +104,24 @@ fn ui_i18n_en_and_ko_have_exact_key_parity_and_no_forbidden_urls() {
 
 #[test]
 fn ui_wave5_static_a11y_and_room_bounds_audit() {
-    let more_pos = UI_INDEX_HTML
-        .find("id=\"mob-nav-more\"")
-        .expect("mob-nav-more button must exist");
-    let more_tag_end = UI_INDEX_HTML[more_pos..]
+    let menu_pos = UI_INDEX_HTML
+        .find("id=\"mobile-menu-btn\"")
+        .expect("mobile-menu-btn button must exist");
+    let menu_tag_end = UI_INDEX_HTML[menu_pos..]
         .find('>')
-        .expect("mob-nav-more opening tag must close")
-        + more_pos;
-    let more_tag = &UI_INDEX_HTML[more_pos..=more_tag_end];
+        .expect("mobile-menu-btn opening tag must close")
+        + menu_pos;
+    let menu_tag = &UI_INDEX_HTML[menu_pos..=menu_tag_end];
     assert!(
-        more_tag.contains("aria-controls=\"nav-sidebar\""),
-        "mob-nav-more must declare aria-controls=\"nav-sidebar\": {more_tag}"
+        menu_tag.contains("aria-controls=\"nav-sidebar\""),
+        "mobile-menu-btn must declare aria-controls=\"nav-sidebar\": {menu_tag}"
     );
     assert!(
-        more_tag.contains("aria-expanded="),
-        "mob-nav-more must declare aria-expanded: {more_tag}"
+        menu_tag.contains("aria-expanded="),
+        "mobile-menu-btn must declare aria-expanded: {menu_tag}"
     );
 
     for (id, expected_max, expected_val) in [
-        ("sc-max-hops", "max=\"20\"", "value=\"4\""),
-        ("sc-max-turns", "max=\"64\"", "value=\"12\""),
         ("rc-max-hops", "max=\"20\"", "value=\"4\""),
         ("rc-max-turns", "max=\"64\"", "value=\"12\""),
     ] {
