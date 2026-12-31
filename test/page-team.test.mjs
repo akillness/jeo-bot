@@ -63,7 +63,7 @@ test("the editor names a stored project folder that is gone", () => {
       botEditor: { slug: "dalkak", saved, draft: { ...saved }, detail: { folders }, refused: null },
       makeText: (action, value) => {
         const input = new FakeNode("input");
-        Object.assign(input, { name: action, value, classList: { add() {} } });
+        Object.assign(input, { name: action, value });
         input.setAttribute("data-action", action);
         return input;
       }
@@ -81,6 +81,65 @@ test("the editor names a stored project folder that is gone", () => {
   const starter = editor({ gap: "none", problems: fine }, "");
   assert.equal(starter.field.getAttribute("aria-invalid"), null, "nothing is wrong, it is only empty");
   assert.ok(starter.body.textContent.includes(starter.texts.botEditCodeFolderNeeded));
+});
+
+test("a slow save of one bot leaves the edits of another bot alone", async () => {
+  const answers = [];
+  const toasts = [];
+  const nodes = {};
+  const botEditor = { slug: "", saved: null, draft: null, detail: null, refused: null, saving: false, seq: 0, kept: new Map() };
+  const state = { authenticated: true, bots: [], isOwner: true, page: "botedit" };
+  let back = 0;
+  const { page, texts } = pageParts([
+    ...BASICS, "saveBotEditor", "showSaveError", "keepBotEdits", "isBotEditorDirty", "hasBotEdits", "renderEditorBar",
+    "showEditorError", "cloneJson", "stableJson", "isRecord"
+  ], {
+    botEditor, state, popup: { asked: null }, byId: (id) => Object.assign(nodes[id] ??= new FakeNode("div"), { scrollIntoView() {} }), TEAM_I18N: { en: {} },
+    apiFetch: (path, options) => new Promise((done) => answers.push({ path, body: options.body, done })),
+    isPage: (name) => state.page === name, backPopup: () => { back += 1; }, showToast: (text, kind) => toasts.push([kind, text]),
+    botName: (slug) => slug, extractErrMsg: (data) => data.error
+  });
+  const edit = (slug, name) => {
+    const waits = page.keepBotEdits(slug);
+    if (!waits) Object.assign(botEditor, { saved: { name: slug }, detail: {} });
+    botEditor.draft = { name };
+    return waits;
+  };
+
+  edit("nubi", "Nubi 2");
+  const first = page.saveBotEditor();
+  edit("pixel", "Pixel 2");
+  answers.shift().done({ ok: true, status: 200, data: {} });
+  await first;
+  assert.deepEqual([botEditor.slug, botEditor.draft.name, back], ["pixel", "Pixel 2", 0], "the editor of the other bot stays");
+  assert.equal(page.hasBotEdits("nubi"), false, "what was saved does not wait any more");
+  assert.deepEqual(toasts.splice(0), [["success", texts.botEditSaved]]);
+
+  // Refused: the edits wait at their own bot, and the message says whose they are.
+  const second = page.saveBotEditor();
+  assert.equal(edit("nubi", "Nubi 3"), false);
+  answers.shift().done({ ok: false, status: 400, data: { error: "too long", field: "name", reason: "long" } });
+  await second;
+  assert.deepEqual(toasts.splice(0), [["error", "pixel: too long"]]);
+  assert.equal(nodes["bot-editor-error"].textContent, "", "not in the editor of the other bot");
+  assert.equal(page.keepBotEdits("pixel"), true);
+  assert.deepEqual([botEditor.draft.name, botEditor.saving, botEditor.refused.text], ["Pixel 2", false, "too long"]);
+
+  // Back at the same bot while it is saved: it can not be sent twice, and later edits stay unsaved.
+  const third = page.saveBotEditor();
+  page.keepBotEdits("nubi");
+  page.keepBotEdits("pixel");
+  assert.equal(botEditor.saving, true);
+  botEditor.draft.name = "Pixel 3";
+  answers.shift().done({ ok: true, status: 200, data: {} });
+  await third;
+  assert.deepEqual([botEditor.saved.name, botEditor.draft.name, botEditor.saving, back], ["Pixel 2", "Pixel 3", false, 0]);
+
+  const fourth = page.saveBotEditor();
+  answers.shift().done({ ok: true, status: 200, data: {} });
+  await fourth;
+  assert.deepEqual([botEditor.slug, back], ["", 1], "saved and still open: one step back");
+  assert.equal(page.hasBotEdits("nubi"), true);
 });
 
 test("the steps of a run count its parts and do not call that a check", () => {

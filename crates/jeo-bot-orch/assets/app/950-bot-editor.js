@@ -1,6 +1,7 @@
   /* --- Bot editor: page "botedit" --- */
   // `forCode`: opened to let the bot change files. `refused`: the field the server did not take.
-  // `kept`: edits of other bots that were left with Back and not saved, by slug.
+  // `kept`: edits of other bots that were left with Back and not saved, by slug. They have the same
+  // fields as this one, so an answer that comes late finds its place there.
   const botEditor = { slug: "", saved: null, draft: null, detail: null, forCode: false, refused: null, saving: false, pressed: false, seq: 0, kept: new Map() };
 
   function isBotEditorDirty() {
@@ -28,7 +29,8 @@
   function keepBotEdits(slug) {
     if (botEditor.slug === slug) return isBotEditorDirty();
     if (isBotEditorDirty()) {
-      botEditor.kept.set(botEditor.slug, { saved: botEditor.saved, draft: botEditor.draft, detail: botEditor.detail });
+      const { saved, draft, detail, refused, saving } = botEditor;
+      botEditor.kept.set(botEditor.slug, { saved, draft, detail, refused, saving });
     }
     const waits = botEditor.kept.get(slug) || null;
     botEditor.kept.delete(slug);
@@ -267,36 +269,58 @@
       if (stableJson(botEditor.draft[key]) !== stableJson(botEditor.saved[key])) patch[key] = botEditor.draft[key];
     });
     if (typeof patch.name === "string") patch.name = patch.name.trim();
+    const sent = cloneJson(botEditor.draft);
     botEditor.saving = true;
     showEditorError("");
     renderEditorBar();
     const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(slug) + "/config", { method: "POST", body: patch });
-    botEditor.saving = false;
+    // Meanwhile the owner may have gone on to another bot, or signed out.
+    const found = botEditor.slug === slug ? botEditor : botEditor.kept.get(slug);
+    const edits = found && found.draft ? found : null;
+    const shown = edits === botEditor && isPage("botedit");
+    if (edits) edits.saving = false;
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    // It was left while saving. The edits wait there, and the owner still hears about it.
-    if (!res.ok && !isPage("botedit")) showToast(extractErrMsg(res.data, res.status), "error");
-    if (!res.ok) {
-      const field = safeStr(res.data && res.data.field);
-      if (field && field in botEditor.draft) {
-        const key = "botEditFolder_" + res.data.reason;
-        botEditor.refused = { field: field, text: TEAM_I18N.en[key] ? t(key) : extractErrMsg(res.data, res.status) };
-        buildBotEditor();
-        focusEditorField(field);
-      } else showEditorError(extractErrMsg(res.data, res.status));
-      renderEditorBar();
-      return;
-    }
+    if (!state.authenticated) return;
+    if (!res.ok) { showSaveError(slug, edits, shown, res); return; }
     if (res.data.bot) {
       state.bots = state.bots.map(function (b) { return b.slug === slug ? res.data.bot : b; });
     }
     state.modeSelectSig = "";
     syncSelectors();
-    Object.assign(botEditor, { slug: "", saved: null, draft: null, detail: null });
-    if (isPage("botedit")) backPopup();
+    if (edits && [stableJson(sent), stableJson(edits.saved)].indexOf(stableJson(edits.draft)) < 0) {
+      // Edited further while it was saved: only the rest is unsaved now.
+      edits.saved = sent;
+      if (edits.detail.folders) Object.keys(patch).forEach(function (key) { delete edits.detail.folders.problems[key]; });
+      if (shown) renderEditorBar();
+    } else {
+      if (edits === botEditor) Object.assign(botEditor, { slug: "", saved: null, draft: null, detail: null });
+      else botEditor.kept.delete(slug);
+      // To where the owner wanted to go, if that was asked meanwhile.
+      if (shown) (popup.asked || backPopup)();
+    }
     showToast(t("botEditSaved"), "success");
     renderAll(false);
     if ("mode" in patch) checkChannelsOf(slug);
     loadTeam(true);
+  }
+
+  /* The edits of `slug` were not taken. They may wait behind another page or another bot. */
+  function showSaveError(slug, edits, shown, res) {
+    const text = extractErrMsg(res.data, res.status);
+    const field = safeStr(res.data && res.data.field);
+    if (edits && field in edits.draft) {
+      const key = "botEditFolder_" + res.data.reason;
+      edits.refused = { field: field, text: TEAM_I18N.en[key] ? t(key) : text };
+    }
+    if (!shown) {
+      showToast(botName(slug) + ": " + text, "error");
+      return;
+    }
+    if (field in edits.draft) {
+      buildBotEditor();
+      focusEditorField(field);
+    } else showEditorError(text);
+    renderEditorBar();
   }
 
   PAGES.botedit = {
@@ -304,7 +328,7 @@
     title: function (slug) { return tf("pageBotEdit", { bot: botName(slug) }); },
     // Back to the editor of one bot after the editor of another one was open.
     draw: function (slug) { if (botEditor.slug !== slug) openBotEditor(slug); },
-    dirty: isBotEditorDirty,
+    dirty: function (slug) { return slug === undefined ? isBotEditorDirty() : hasBotEdits(slug); },
     drop: discardBotEdits
   };
 

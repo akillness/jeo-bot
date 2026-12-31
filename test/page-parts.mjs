@@ -24,6 +24,12 @@ export class FakeNode {
     Object.assign(this, { tag, children: [], attributes: {}, listeners: {}, text: "", value: "", disabled: false, hidden: false });
   }
   get localName() { return this.tag; }
+  get childNodes() { return this.children; }
+  get classList() {
+    const names = () => new Set((this.className ?? "").split(" ").filter(Boolean));
+    const set = (name, on) => { const all = names(); all[on ? "add" : "delete"](name); this.className = [...all].join(" "); };
+    return { add: (name) => set(name, true), remove: (name) => set(name, false), toggle: (name, on) => set(name, on ?? !names().has(name)), contains: (name) => names().has(name) };
+  }
   get firstChild() { return this.children[0]; }
   get lastChild() { return this.children.at(-1); }
   get textContent() { return this.text + this.children.map((c) => c.textContent).join(""); }
