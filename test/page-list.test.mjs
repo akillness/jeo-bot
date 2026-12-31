@@ -438,22 +438,6 @@ test("what page about was about is gone: the page is left, once, and shows no ot
   assert.deepEqual(done, ["left"]);
 });
 
-test("the empty chat of a channel goes with its channel, and who removed it here is not told", () => {
-  const state = { channels: [{ name: "news" }], newChat: { bot: "tok", channel: "news" }, dirty: { topbar: false, chat: false } };
-  const said = [];
-  const { page, texts } = pageParts(["safeStr", "chatKey", "leaveGoneChannel", "findChannel", "markDirty"], { state, goingRow: "", showToast: (text) => said.push(text) });
-  page.leaveGoneChannel();
-  assert.equal(state.newChat.channel, "news");
-  state.channels = [];
-  page.leaveGoneChannel();
-  page.leaveGoneChannel();
-  assert.deepEqual([state.newChat, state.dirty.chat, said.splice(0)], [null, true, [texts.aboutGone]]);
-  Object.assign(state, { newChat: { bot: "tok", channel: "news" } });
-  page.goingRow = "channel:news";
-  page.leaveGoneChannel();
-  assert.deepEqual([state.newChat, said], [null, []]);
-});
-
 test("what the server would refuse is said at its field, and a token is not sent", async () => {
   const names = ["ccName", "ccBot", "ccRoom", "ccChannelId", "ccWebhookEnv", "ccTokenEnv", "ccSigningEnv", "ccPubkeyEnv", "ccAllowedChannels", "ccAllowedUsers", "ccRequireMention"];
   const dom = Object.fromEntries(names.map((id) => [id, Object.assign(new FakeNode("input"), { id })]));
@@ -821,21 +805,63 @@ test("Show all in a chat shows the conversations of that chat only, also the arc
   assert.deepEqual([shown("all"), shown("archived"), page.countEarlier(row)], ["1,5", "7", 3], "each conversation counts once");
 });
 
-test("a group that was removed on another device is left, and said so once", () => {
-  const state = { sessions: [], rooms: [{ id: "r1" }], channels: [], selectedSessionId: null, activeRoomDetail: { room: { id: "r1" } }, removingRoomId: "" };
-  const done = [];
-  const { page, texts } = pageParts(["applyOrchPayload", "leaveGoneRoom", "getRoomById"], {
-    state, currentChatKey: () => (state.activeRoomDetail ? "room:r1" : "bot:jeo"), isPage: (name) => name === "about",
-    leaveRoom: () => { state.activeRoomDetail = null; }, closePopup: () => done.push("closed"), showToast: (text) => done.push(text)
-  });
-  page.applyOrchPayload({ rooms: [{ id: "r1" }] });
-  assert.deepEqual(done, []);
-  page.applyOrchPayload({ rooms: [] });
-  page.applyOrchPayload({ rooms: [] });
-  assert.deepEqual(done.splice(0), ["closed", texts.roomGone]);
-  Object.assign(state, { activeRoomDetail: { room: { id: "r1" } }, removingRoomId: "r1" });
-  page.applyOrchPayload({ rooms: [] });
-  assert.deepEqual(done, ["closed"], "not for the one who removed it here");
+test("what is removed on another device takes the open chat with it, and that is said once", () => {
+  const session = (id, more) => ({ id, status: "active", kind: "slack", bot_slug: "tok", ...more });
+  const all = { rooms: [{ id: "r1", name: "Garden" }], channels: [{ name: "news", kind: "slack", bot_slug: "tok" }], sessions: [session("s1", { channel_name: "news" }), session("s2", { kind: "web" })] };
+  const bots = [{ slug: "jeo", name: "Jeo" }, { slug: "tok", name: "Tok" }];
+  const world = (open, more) => {
+    const state = { ...structuredClone(all), bots: bots.slice(), archivedSessions: [], newChat: null, selectedSessionId: null, activeRoomDetail: null, selectedBot: "tok", dirty: {}, tasksById: new Map(), goneBots: new Set(), thinkingLevels: [], profiles: [], ...open };
+    const done = [];
+    const { page, texts } = pageParts([
+      "applyOrchPayload", "applySnapshot", "leaveGoneChat", "leaveGoneBot", "sayGone", "setBots", "chatInfo", "currentChatKey", "chatKey", "channelSession", "channelTitle", "rowOfSession",
+      "sessionOfRoom", "getRoomById", "getSessionById", "getActiveSession", "findChannel", "normalizeChannel", "botName", "safeStr", "tf", "markDirty"
+    ], {
+      state, teamUi: {}, aboutRow: "", goingRow: "", isPlaceKnown: true, findBot: (slug) => state.bots.find((b) => b.slug === slug) || null, kindLabel: () => "Slack",
+      leaveRoom: () => { state.activeRoomDetail = null; }, leaveAbout: () => done.push("page left"), showToast: (text) => done.push(text), isPage: () => false,
+      switchBot: (slug, keep) => { state.selectedBot = slug; if (!keep) Object.assign(state, { newChat: null, selectedSessionId: null, activeRoomDetail: null }); }, ...more
+    });
+    return { state, page, says: (name) => texts.chatGone.replace("{name}", name), done };
+  };
+  const without = (kind) => ({ ...structuredClone(all), [kind]: [] });
+
+  // A group, and the page about it.
+  let at = world({ activeRoomDetail: { room: { id: "r1" } } }, { aboutRow: "room:r1" });
+  at.page.applyOrchPayload(all);
+  assert.deepEqual([at.page.currentChatKey(), at.done], ["room:r1", []]);
+  at.page.applyOrchPayload(without("rooms"));
+  at.page.applyOrchPayload(without("rooms"));
+  assert.deepEqual([at.page.currentChatKey(), at.done], ["bot:tok", ["page left", at.says("Garden")]]);
+
+  // A channel, written to or not. The one removed long ago is only read again: nothing happens.
+  for (const open of [{ selectedSessionId: "s1" }, { newChat: { bot: "tok", channel: "news" } }]) {
+    at = world(open);
+    at.page.applyOrchPayload(without("channels"));
+    at.page.applyOrchPayload(without("channels"));
+    assert.deepEqual([at.page.currentChatKey(), at.done], ["bot:tok", [at.says("Slack #news")]]);
+    if (!open.selectedSessionId) continue;
+    at.state.selectedSessionId = "s1";
+    at.page.applyOrchPayload(without("channels"));
+    assert.deepEqual([at.page.currentChatKey(), at.done.length], ["s1", 1]);
+  }
+
+  // A bot: its own chat, one of its earlier ones, a new one. A group stays open without it.
+  for (const [open, place] of [[{}, "bot:jeo"], [{ selectedSessionId: "s2" }, "bot:jeo"], [{ newChat: { bot: "tok" } }, "bot:jeo"], [{ activeRoomDetail: { room: { id: "r1" } } }, "room:r1"]]) {
+    at = world(open);
+    at.page.applySnapshot({ bots });
+    at.page.applySnapshot({ bots: [bots[0]] });
+    at.page.applySnapshot({ bots: [bots[0]] });
+    assert.deepEqual([at.page.currentChatKey(), at.state.selectedBot, at.done], [place, "jeo", place === "bot:jeo" ? [at.says("Tok")] : []]);
+  }
+  at = world({ selectedSessionId: "s2" });
+  at.page.applySnapshot({ bots: [], sessions: [] });
+  assert.deepEqual([at.page.currentChatKey(), at.done], ["", [at.says("Tok")]], "the last bot");
+
+  // Not for the one who removed it here, and not for a chat that nobody has seen yet.
+  for (const quiet of [{ goingRow: "bot:tok" }, { isPlaceKnown: false }]) {
+    at = world({}, quiet);
+    at.page.applySnapshot({ bots: [bots[0]] });
+    assert.deepEqual([at.page.currentChatKey(), at.done], ["bot:jeo", []]);
+  }
 });
 
 test("Settings counts a channel as connected only when its bot can hear and answer", () => {

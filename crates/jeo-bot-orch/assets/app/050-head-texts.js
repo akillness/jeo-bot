@@ -352,7 +352,6 @@
     ingressPaths: { slack: "/v1/channels/slack/events", discord: "/v1/channels/discord/interactions" },
     selectedSessionId: null,
     activeRoomDetail: null,
-    removingRoomId: "",
     roomDetailLoadingId: null,
     roomFetchSeq: 0,
     sessionFilter: "all",

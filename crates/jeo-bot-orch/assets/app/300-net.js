@@ -370,17 +370,43 @@
     }
   }
 
-  /* The open group is not there any more: it was removed on another device or in the terminal. */
-  function leaveGoneRoom(roomId) {
+  /* The bot, group or channel of the open chat is not there any more. When it was removed on another
+     device or in the terminal, that is said once. Who removed it here knows it. */
+  function sayGone(row, name) {
+    if (isPlaceKnown && goingRow !== row) showToast(tf("chatGone", { name: name }), "warn");
+    goingRow = row;
+  }
+
+  /* `chat`: what was open before the news came. The bot stays and takes the place of its group or channel. */
+  function leaveGoneChat(chat) {
+    const isGone = chat.kind === "room" ? !getRoomById(chat.room.id) : Boolean(chat.channel) && !findChannel(chat.channel.name);
+    if (!isGone) return;
+    state.newChat = null;
     state.selectedSessionId = null;
     leaveRoom();
-    if (isPage("about")) closePopup();
-    if (state.removingRoomId !== roomId) showToast(t("roomGone"), "warn");
+    markDirty({ forceScrollThread: true });
+    if (aboutRow === chat.row) leaveAbout();
+    sayGone(chat.row, chat.name);
+  }
+
+  /* The chosen bot is not there any more. In a group nothing changes: there it only was the last one. */
+  function leaveGoneBot(chat, next) {
+    const isOpen = Boolean(chat) && chat.bot === state.selectedBot;
+    if (next) {
+      switchBot(next, Boolean(chat) && chat.kind === "room");
+    } else {
+      state.selectedBot = "";
+      state.selectedSessionId = null;
+      leaveRoom();
+    }
+    if (!isOpen) return;
+    if (aboutRow === chat.row) leaveAbout();
+    sayGone(chat.row, chat.name);
   }
 
   function applyOrchPayload(payload) {
     if (!payload || typeof payload !== "object") return;
-    const here = currentChatKey();
+    const chat = chatInfo(currentChatKey());
     if (payload.orch && typeof payload.orch === "object") state.orch = payload.orch;
     if (Array.isArray(payload.sessions)) state.sessions = payload.sessions.slice();
     if (Array.isArray(payload.channels)) state.channels = payload.channels.map(normalizeChannel).filter(Boolean);
@@ -392,7 +418,7 @@
       };
     }
     if (payload.team) applyTeamLive(payload.team);
-    if (here.indexOf("room:") === 0 && Array.isArray(payload.rooms) && !getRoomById(here.slice(5))) leaveGoneRoom(here.slice(5));
+    if (chat) leaveGoneChat(chat);
     if (state.selectedSessionId && !getSessionById(state.selectedSessionId) && Array.isArray(payload.sessions)) {
       state.selectedSessionId = null;
       leaveRoom();
@@ -401,6 +427,7 @@
 
   function applySnapshot(payload, replaceTasks) {
     if (!payload || typeof payload !== "object") return;
+    const chat = chatInfo(currentChatKey());
     if (Array.isArray(payload.bots)) setBots(payload.bots);
     if (typeof payload.active_bot === "string") state.activeBot = payload.active_bot;
     if (typeof payload.is_owner === "boolean" && payload.is_owner !== state.isOwner) {
@@ -448,7 +475,7 @@
       let next = state.bots.length > 0 ? state.bots[0].slug : "";
       if (state.activeBot && state.bots.some(function (b) { return b.slug === state.activeBot; })) next = state.activeBot;
       // A bot removed by the CLI or another tab must not leave its session open or the stream on it.
-      if (state.selectedBot && next) switchBot(next, false);
+      if (state.selectedBot) leaveGoneBot(chat, next);
       else state.selectedBot = next;
     }
     updateExecutorUi();

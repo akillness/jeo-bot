@@ -518,13 +518,12 @@
   }
 
   async function removeRoom(roomId) {
-    // The live connection may tell it before the answer is here.
-    state.removingRoomId = String(roomId);
+    goingRow = chatKey("room", roomId);
     const res = await apiFetch("/api/ui/rooms/" + encodeURIComponent(String(roomId)) + "/remove", {
       method: "POST",
       body: {}
     });
-    if (!res.ok) state.removingRoomId = "";
+    if (!res.ok) goingRow = "";
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { toastStillUsed(res, state.channels.filter(function (ch) { return String(ch.room_id) === String(roomId); }), "roomUsedErr", ""); return; }
     state.pendingConfirmKey = null;
