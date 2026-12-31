@@ -2,11 +2,11 @@
 
 `jbs`(또는 `jbs tui`)는 대화형 TTY에서 `ratatui` + `crossterm` 기반 전체 터미널 UI를 실행하며, 비-TTY 환경이나 `--plain` / `--no-tui` 옵션 지정 시 자동으로 향상된 plain REPL로 폴백합니다.
 
-![터미널에서 실행한 JeoBts: 대화에 답이 나오고, 여섯 개 뷰를 차례로 보여 준 뒤 한국어로 바뀌는 모습](./assets/tui-workflow.gif)
+![터미널 화면의 JeoBts: 제오에게 생일 파티 계획을 부탁하고 답을 읽은 뒤 작업 목록으로 옮겨 갑니다](./assets/tui-workflow.gif)
 
 ## 화면 구성 (6개 뷰)
 
-`jbs tui`에는 뷰가 여섯 개 있으며(`Alt+1..6`, `F1..F6` 또는 `/view <1..6|chat|activity|skills|memory|accounts|screen>`), 웹 페이지와 같은 데이터를 같은 이름으로 보여 줍니다. `/lang en|ko`를 입력하면 언어가 바로 바뀝니다. 짧은 알림 일부와 슬래시 명령 설명은 영어로 남습니다.
+`jbs tui`에는 뷰가 여섯 개 있으며(`Alt+1..6`, `F1..F6` 또는 `/view <1..6|chat|activity|skills|memory|accounts|screen>`), 웹 페이지와 같은 데이터를 대부분 같은 이름으로 보여 줍니다. `/lang en|ko`를 입력하면 언어가 바로 바뀝니다. 짧은 알림 일부와 슬래시 명령 설명은 영어로 남습니다.
 
 | 뷰 | 웹 페이지에서 볼 수 있는 곳 |
 |---|---|
@@ -16,6 +16,8 @@
 | 기억 | **설정**의 **기억** |
 | AI 계정 | **설정**의 **AI 계정**과 **JEV** |
 | 화면 조작 | **설정**의 **화면 조작** |
+
+여기서는 두 가지의 이름이 다릅니다. JEV의 방식은 관찰만, 의견만, 적용으로 나옵니다. 웹 페이지에서는 **지켜보기만**, **돕기**, **엄격하게**입니다. 질문에 대한 답은 영어로 나옵니다. 예를 들어 "Proceed as requested"는 **요청대로 진행**입니다. 번호는 같습니다.
 
 팀, Slack · Discord 채널, 단체 대화, 휴대폰은 웹 페이지에서 설정하거나 `jbs team`, `jbs channel`, `jbs room`, `jbs mobile` 명령으로 설정합니다.
 

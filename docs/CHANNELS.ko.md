@@ -12,7 +12,7 @@ Slack이나 Discord 채널을 봇에 연결할 수 있습니다. 사람들이 �
 
 ## 페이지에서 채널 연결하기
 
-![설정의 Slack · Discord: Slack 채널을 연결하고, 채널 정보에 봇이 아직 답할 수 없는 이유와 도움이 되는 버튼이 나오는 모습](./assets/ui-channels.gif)
+![설정에서 Slack 채널을 추가합니다. 토큰이 든 환경 변수를 찾기 전에는 "연결 안 됨"으로 남습니다](./assets/ui-channels.gif)
 
 ### 1. 봇 토큰 받기
 

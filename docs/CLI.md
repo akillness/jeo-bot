@@ -4,7 +4,7 @@
 
 Everything that JeoBts can do in the terminal, sorted by task. For the page in the browser you need only `jbs ui`.
 
-![The command line: jbs doctor checks the installation, jbs ask gets an answer, a task waits for an OK and is confirmed, and jbs policy verify lists its checks](./assets/cli-workflow.gif)
+![In the terminal: the starter team is installed and switched on, a request is tried with a dry run, and the state of phone access is shown](./assets/cli-workflow.gif)
 
 - [Good to know](#good-to-know)
 - [First start in the terminal](#first-start-in-the-terminal)
@@ -121,7 +121,7 @@ The thinking level comes from the command or the conversation first, then from t
 | Option of `jbs ui` | Meaning |
 |---|---|
 | `--port <n>`, `--host <address>` | Where the page is. Default: port 4789 on 127.0.0.1 |
-| `--bot <bot>` | Open this bot first |
+| `--bot <bot>` | The bot for [requests of other programs](./WEB_UI.md#rest-api) that name no bot |
 | `--token-file <path>`, `--token-env <VAR>` | Use your own token, from a file that only you can read or from an environment variable |
 | `--public-origin https://<host>` | The public address of your own tunnel |
 | `--dry-run` | Test mode: every answer is sample text |
@@ -366,7 +366,7 @@ jbs create coder --agent claude --role coding --access worktree-write --coding-w
 
 ## Groups
 
-In a group, only the bots that are called with `@` answer: by their short name, such as `@nubi`, or by the name that you see, such as `@Nubi`. A Korean ending may follow the name directly, as in `@제오야` or `@누비한테`. Bots call each other the same way. If two members have the same name, it calls neither of them, and `jbs` says so. In the terminal a group is called a room.
+In a group, only the bots that are called with `@` answer: by their short name, such as `@nubi`, or by the name that you see, such as `@Nubi`. A Korean ending may follow the name directly, as in `@제오야` or `@누비한테`. If the name becomes another word, as in `@메모장`, it calls nobody. Bots call each other the same way. If two members have the same name, it calls neither of them, and `jbs` says so. Then use the short name, which belongs to one bot only. In the terminal a group is called a room.
 
 | Command | What it does |
 |---|---|
