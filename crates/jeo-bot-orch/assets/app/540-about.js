@@ -18,7 +18,7 @@
   /* A row that does something at once. It has no arrow, because it leads nowhere. */
   function makeActRow(action, label, onClick) {
     const row = makeButton(action, "", label, onClick);
-    row.className = "link-row act-row";
+    row.className = "link-row do-row";
     return row;
   }
 

@@ -75,6 +75,8 @@ test("every state of phone access has a title, a sentence and a next step in bot
       const keys = [];
       page.phoneStep(view, { ...data, link }, vars, (key, sig, build) => { keys.push(key); box.appendChild(build()); });
       assert.equal(new Set(keys).size, keys.length, `${view}: two parts with one key are drawn again and again`);
+      const isFirstUse = ["not_installed", "not_running", "off", "signed_out", "ready"].includes(view);
+      assert.equal(keys.includes("art"), isFirstUse, `${view}: a picture only before the first use`);
       for (const text of [title, box.textContent]) {
         assert.ok(text && !/[{}]|undefined|null/.test(text), `${lang} ${view}: ${text}`);
         assert.equal(HANGUL.test(text), lang === "ko", text);

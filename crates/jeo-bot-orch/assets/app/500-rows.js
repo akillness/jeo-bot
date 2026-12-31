@@ -33,7 +33,6 @@
       rowMore: "More for: {name}",
       roomGone: "This group was removed somewhere else.",
       aboutGone: "This was removed somewhere else.",
-      firstChat: "First conversation",
       aboutHere: "This conversation",
       aboutName: "Name of the conversation",
       aboutEarlier: "Earlier conversations",
@@ -108,9 +107,7 @@
       roomRemove: "Remove the group",
       roomConfirmRemove: "Delete it and its messages",
       roomToastCreated: "New group: ",
-      roomToastStopped: "The group is stopped.",
       roomToastRemoved: "The group is removed.",
-      roomToastPosted: "Sent to the group.",
       roomToastNobody: "Sent, but nobody answers, because no bot was called. Write for example {bot}.",
       roomUsedErr: "This group still answers in {channels}. Choose another group there, or remove the connection first.",
       channelsEmpty: "No channel is connected yet.",
@@ -204,15 +201,7 @@
       scThread: "ID of the thread",
       scThreadTip: "What you post from this conversation goes into this thread. Empty: into the channel.",
       scThreadErr: "The ID of a thread has only digits, for example {name}.",
-      createSessionSubmit: "Open the conversation",
-      modelAuto: "Automatic",
-      thinkAuto: "Automatic",
-      thinkOff: "Off",
-      thinkLow: "Short",
-      thinkMedium: "Normal",
-      thinkHigh: "Long",
-      thinkXhigh: "Very long",
-      thinkMax: "Longest"
+      createSessionSubmit: "Open the conversation"
     },
     ko: {
       listTitle: "대화",
@@ -247,7 +236,6 @@
       rowMore: "더 보기: {name}",
       roomGone: "이 단체 대화는 다른 곳에서 삭제되었습니다.",
       aboutGone: "다른 곳에서 제거되었습니다.",
-      firstChat: "첫 대화",
       aboutHere: "이 대화",
       aboutName: "대화 이름",
       aboutEarlier: "지난 대화",
@@ -322,9 +310,7 @@
       roomRemove: "단체 대화 삭제",
       roomConfirmRemove: "대화와 메시지 모두 삭제",
       roomToastCreated: "단체 대화를 만들었습니다: ",
-      roomToastStopped: "단체 대화를 멈췄습니다.",
       roomToastRemoved: "단체 대화를 삭제했습니다.",
-      roomToastPosted: "단체 대화에 보냈습니다.",
       roomToastNobody: "보냈지만 부른 봇이 없어 아무도 답하지 않습니다. 예를 들어 {bot}처럼 쓰세요.",
       roomUsedErr: "이 단체 대화가 아직 {channels}에서 답합니다. 거기에서 다른 단체 대화를 고르거나 먼저 연결을 제거하세요.",
       channelsEmpty: "아직 연결된 채널이 없습니다.",
@@ -418,15 +404,7 @@
       scThread: "스레드 ID",
       scThreadTip: "이 대화에서 올리는 글이 이 스레드로 갑니다. 비우면 채널로 갑니다.",
       scThreadErr: "스레드 ID는 숫자로만 되어 있습니다. 예: {name}",
-      createSessionSubmit: "대화 열기",
-      modelAuto: "자동",
-      thinkAuto: "자동",
-      thinkOff: "끔",
-      thinkLow: "짧게",
-      thinkMedium: "보통",
-      thinkHigh: "길게",
-      thinkXhigh: "아주 길게",
-      thinkMax: "가장 길게"
+      createSessionSubmit: "대화 열기"
     }
   };
   Object.assign(I18N.en, LIST_I18N.en);
@@ -537,9 +515,8 @@
   function showMessage(id) {
     const node = Array.from(dom.threadList.children).find(function (turn) { return turn.getAttribute("data-node-key") === id; });
     if (node) node.scrollIntoView({ block: "center" });
-    // Some questions stand above the messages. Without a card to go to, the focus must not get lost.
-    const card = (node && node.querySelector(".confirm-card, .team-run"))
-      || dom.chatConfirmBanner.querySelector("[data-action='confirm-card:" + id.slice(id.indexOf(":") + 1) + "']");
+    // Without a card to go to, the focus must not get lost.
+    const card = node && node.querySelector(".confirm-card, .team-run");
     (card || (isNarrow() ? dom.chatNameBtn : dom.promptInput)).focus({ preventScroll: true });
   }
 
@@ -587,7 +564,7 @@
 
   /* What a row shows of a long answer. */
   function firstLine(text) {
-    return plainLine(safeStr(text).slice(0, 400));
+    return isTestLine(safeStr(text)) ? t("testDone") : plainLine(safeStr(text).slice(0, 400));
   }
 
   /* The loaded messages of all conversations with a bot, newest first. `id` is the one of
@@ -718,6 +695,8 @@
     return bots.concat(rooms, channels).sort(function (a, b) {
       if ((a.waits > 0) !== (b.waits > 0)) return a.waits > 0 ? -1 : 1;
       if (a.time !== b.time) return a.time > b.time ? -1 : 1;
+      // Before any message the bot that leads the team is the one to start with.
+      if (Boolean(a.tag) !== Boolean(b.tag)) return a.tag ? -1 : 1;
       return a.name.localeCompare(b.name);
     });
   }

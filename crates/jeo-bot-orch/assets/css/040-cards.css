@@ -7,23 +7,23 @@
 }
 
 /* A row that does something at once, or takes something away. */
-.act-row {
+.do-row {
   justify-content: flex-start;
   font-weight: 400;
 }
 
-.act-row.is-loss {
+.do-row.is-loss {
   color: var(--err);
 }
 
-.act-row.is-asking {
+.do-row.is-asking {
   background: var(--err);
   color: var(--bg-surface-solid);
   font-weight: 650;
 }
 
 @media (hover: hover) {
-  .act-row.is-asking:hover {
+  .do-row.is-asking:hover {
     background: var(--err);
   }
 }
@@ -35,7 +35,7 @@
 }
 
 /* The red row fills its whole height. */
-.act-row.is-asking + .form-hint {
+.do-row.is-asking + .form-hint {
   margin-top: 8px;
 }
 
@@ -244,11 +244,6 @@
 #cc-kind-tabs .role-btn.is-active {
   background: var(--bg-active);
   box-shadow: 0 0 0 1px var(--border-strong);
-}
-
-.member-checks .member-check-pill {
-  font-family: inherit;
-  font-size: 14px;
 }
 
 .form-pair {

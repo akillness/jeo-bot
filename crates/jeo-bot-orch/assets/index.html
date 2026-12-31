@@ -26,12 +26,10 @@
         <span id="auth-logo-slot" class="brand-logo-slot" aria-hidden="true"></span>
         <span class="brand-name">JeoBts</span>
       </div>
-      <h1 id="auth-title" class="auth-title">Sign in to Web UI</h1>
-      <p id="auth-subtitle" class="auth-subtitle">
-        Enter the session token printed by the local server. It is exchanged for a sign-in cookie; the token itself is never saved in the browser.
-      </p>
+      <h1 id="auth-title" class="auth-title">Sign in</h1>
+      <p id="auth-subtitle" class="auth-subtitle"></p>
       <form id="auth-form" class="auth-form" autocomplete="off">
-        <label id="auth-token-label" for="auth-token-input" class="field-label">UI Access Token</label>
+        <label id="auth-token-label" for="auth-token-input" class="field-label">Access token</label>
         <input
           id="auth-token-input"
           class="text-input auth-input"
@@ -39,11 +37,11 @@
           name="token"
           autocomplete="off"
           spellcheck="false"
-          placeholder="Paste access token"
+          placeholder="Paste the access token"
           required
         >
         <div id="auth-error" class="auth-error" role="alert" hidden></div>
-        <button id="auth-submit-btn" class="btn btn-primary auth-submit" type="submit">Unlock Dashboard</button>
+        <button id="auth-submit-btn" class="btn btn-primary auth-submit" type="submit">Sign in</button>
       </form>
       <!-- Devices & hosting: pairing screen -->
       <form id="pair-form" class="auth-form" autocomplete="off" hidden>
@@ -78,13 +76,13 @@
       <header class="list-head">
         <span id="brand-logo-slot" class="list-logo" aria-hidden="true"></span>
         <h1 id="list-title" class="list-title" tabindex="-1">Chats</h1>
-        <span id="list-info" class="info-slot" data-tip="tipChats" data-name="listTitle" data-for="list-title"></span>
+        <span class="info-slot" data-tip="tipChats" data-name="listTitle" data-for="list-title"></span>
         <button id="list-add-btn" class="icon-btn" type="button" aria-haspopup="dialog" aria-label="Add"></button>
         <button id="sidebar-close-btn" class="icon-btn mobile-only" type="button" aria-label="Close"></button>
       </header>
       <input id="list-search" class="text-input list-search" type="search" autocomplete="off" spellcheck="false" placeholder="Search bots and messages" aria-label="Search bots and messages">
       <div id="list-filters" class="list-filters" role="group" hidden></div>
-      <nav id="bot-switcher" class="list-scroll" aria-labelledby="list-title">
+      <nav class="list-scroll" aria-labelledby="list-title">
         <ul id="chat-rows" class="chat-rows"></ul>
       </nav>
       <p id="list-note" class="list-note" hidden></p>
@@ -124,7 +122,7 @@
       </header>
       <div id="connection-line" class="connection-line" role="status" hidden></div>
 
-      <section id="view-chat" class="view-chat" aria-labelledby="topbar-title">
+      <section class="view-chat" aria-labelledby="topbar-title">
         <h2 id="chat-heading" class="sr-only"></h2>
         <div id="room-status-bar" class="room-status-bar" hidden></div>
         <div id="chat-confirm-banner" class="inline-confirm-banner" hidden></div>
@@ -147,8 +145,8 @@
           <div id="room-mention-chips" class="room-mention-chips" hidden></div>
           <form id="composer-form" class="composer-form" autocomplete="off">
             <button id="plus-btn" class="icon-btn composer-round" type="button" aria-haspopup="dialog" aria-label="Options for your messages"></button>
-            <label for="prompt-input" id="prompt-input-label" class="sr-only">Prompt</label>
-            <textarea id="prompt-input" class="composer-input" rows="1" placeholder="Message the bot"></textarea>
+            <label for="prompt-input" id="prompt-input-label" class="sr-only">Message</label>
+            <textarea id="prompt-input" class="composer-input" rows="1" placeholder="Message"></textarea>
             <button id="send-btn" class="btn btn-primary composer-round send-btn" type="submit" aria-label="Send">
               <span id="send-icon" class="btn-icon-slot" aria-hidden="true"></span>
               <span id="send-label" class="send-label" hidden></span>
@@ -186,7 +184,7 @@
             spellcheck="false"
             placeholder="/path/to/project"
           >
-          <span id="coding-mode-hint" class="form-hint">Write-capable runs require [1] HITL confirmation.</span>
+          <span id="coding-mode-hint" class="form-hint"></span>
         </div>
         <div class="plus-field" id="mode-control-wrap">
           <div class="plus-name">
@@ -201,8 +199,8 @@
               type="text"
               autocomplete="off"
               spellcheck="false"
-              placeholder="provider/model"
-              aria-label="Custom pinned provider and model"
+              placeholder="openai/gpt-4.1"
+              aria-label="AI service and model"
             >
             <button id="custom-pinned-apply" class="btn btn-primary btn-sm" type="button">Apply</button>
             <button id="custom-pinned-cancel" class="btn btn-ghost btn-sm" type="button">Cancel</button>
@@ -238,7 +236,7 @@
 
       <!-- earlier -->
       <section id="view-sessions" class="popup-page" hidden>
-        <div id="sessions-filter-bar" class="filter-tabs" role="tablist" aria-label="Filter sessions"></div>
+        <div id="sessions-filter-bar" class="filter-tabs" role="tablist" aria-label="Which conversations to show"></div>
         <div id="sessions-grid" class="cards-grid-2"></div>
       </section>
 
@@ -248,27 +246,27 @@
         <div id="starter-bots"></div>
         <form id="bot-create-form" class="creator-form" autocomplete="off">
           <h3 id="bot-create-title" class="card-title">Your own bot</h3>
-          <input id="bot-create-name" class="text-input input-sm" type="text" placeholder="Display name" required>
-          <input id="bot-create-slug" name="bot-slug" class="text-input input-sm mono-input" type="text" placeholder="slug (optional)" spellcheck="false">
-          <input id="bot-create-desc" class="text-input input-sm" type="text" placeholder="Description (optional)">
+          <input id="bot-create-name" class="text-input input-sm" type="text" placeholder="Mina" required>
+          <input id="bot-create-slug" name="bot-slug" class="text-input input-sm mono-input" type="text" placeholder="mina" spellcheck="false">
+          <input id="bot-create-desc" class="text-input input-sm" type="text" placeholder="Sums up long reports">
           <label class="field-mini">
-            <span id="bot-create-access-label" class="compact-label">Access Mode</span>
+            <span id="bot-create-access-label" class="compact-label"></span>
             <select id="bot-create-access" class="select-input input-sm">
               <option value="readonly">readonly</option>
               <option value="worktree-write">worktree-write</option>
             </select>
           </label>
-          <p id="bot-create-access-hint" class="form-hint">Full access mode is CLI-only for safety.</p>
+          <p id="bot-create-access-hint" class="form-hint"></p>
           <div class="sidebar-create-row">
-            <input id="bot-create-provider" class="text-input input-sm mono-input" type="text" placeholder="provider (opt)" spellcheck="false">
-            <input id="bot-create-model" class="text-input input-sm mono-input" type="text" placeholder="model (opt)" spellcheck="false">
+            <input id="bot-create-provider" class="text-input input-sm mono-input" type="text" placeholder="automatic" spellcheck="false">
+            <input id="bot-create-model" class="text-input input-sm mono-input" type="text" placeholder="automatic" spellcheck="false">
           </div>
           <label class="field-mini">
-            <span id="bot-create-thinking-label" class="compact-label">Thinking</span>
+            <span id="bot-create-thinking-label" class="compact-label"></span>
             <select id="bot-create-thinking" class="select-input input-sm"></select>
           </label>
           <div class="creator-actions">
-            <button id="bot-create-submit" class="btn btn-primary" type="submit">Create</button>
+            <button id="bot-create-submit" class="btn btn-primary" type="submit">Add the bot</button>
           </div>
         </form>
       </div>
@@ -279,78 +277,76 @@
         <form id="room-create-form" class="creator-form" autocomplete="off">
           <div class="form-grid-3">
             <label class="provider-field">
-              <span id="rc-name-label" class="compact-label">Room Name</span>
-              <input id="rc-name" class="text-input" type="text" placeholder="war-room" required>
+              <span id="rc-name-label" class="compact-label"></span>
+              <input id="rc-name" class="text-input" type="text" placeholder="Trip to Busan" required>
             </label>
             <label class="provider-field">
-              <span id="rc-max-hops-label" class="compact-label">Max Hops</span>
+              <span id="rc-max-hops-label" class="compact-label"></span>
               <input id="rc-max-hops" class="text-input mono-input" type="number" min="1" max="20" value="4">
             </label>
             <label class="provider-field">
-              <span id="rc-max-turns-label" class="compact-label">Max Turns</span>
+              <span id="rc-max-turns-label" class="compact-label"></span>
               <input id="rc-max-turns" class="text-input mono-input" type="number" min="1" max="64" value="12">
             </label>
           </div>
           <div class="provider-field">
-            <span id="rc-members-label" class="compact-label">Members</span>
+            <span id="rc-members-label" class="compact-label"></span>
             <div id="rc-members-checks" class="member-checks"></div>
           </div>
           <div class="creator-actions">
-            <button id="room-create-submit" class="btn btn-primary" type="submit">Create Room</button>
+            <button id="room-create-submit" class="btn btn-primary" type="submit">Make the group</button>
           </div>
         </form>
       </div>
 
       <!-- newchannel -->
       <div id="pg-newchannel" class="popup-page" hidden>
-        <div id="cc-kind-tabs" class="role-switch" role="group" aria-label="Channel platform">
+        <div id="cc-kind-tabs" class="role-switch" role="group" aria-label="Kind of channel">
           <button id="cc-kind-discord" class="role-btn is-active" type="button" aria-pressed="true">Discord</button>
           <button id="cc-kind-slack" class="role-btn" type="button" aria-pressed="false">Slack</button>
         </div>
-        <div class="alert-banner is-info" id="cc-security-note">
-          Raw tokens and secrets are never stored in the dashboard. Enter server environment variable names only.
-        </div>
+        <div class="alert-banner is-info" id="cc-security-note">Never type a token or a password here. JeoBts only stores the name of the environment variable that holds it.</div>
         <form id="channel-create-form" class="creator-form" autocomplete="off">
           <div class="form-grid-2">
             <label class="provider-field">
-              <span id="cc-name-label" class="compact-label">Connection Name</span>
-              <input id="cc-name" class="text-input mono-input" type="text" spellcheck="false" placeholder="ops-alerts" required>
+              <span id="cc-name-label" class="compact-label"></span>
+              <input id="cc-name" class="text-input mono-input" type="text" spellcheck="false" placeholder="team-news" required>
             </label>
             <label class="provider-field">
-              <span id="cc-bot-label" class="compact-label">Bot</span>
+              <span id="cc-bot-label" class="compact-label"></span>
               <select id="cc-bot" class="select-input"></select>
             </label>
             <label class="provider-field">
-              <span id="cc-room-label" class="compact-label">Room (optional)</span>
+              <span id="cc-room-label" class="compact-label"></span>
               <select id="cc-room" class="select-input"></select>
             </label>
             <label class="provider-field">
-              <span id="cc-channel-id-label" class="compact-label">Channel ID (optional)</span>
+              <span id="cc-channel-id-label" class="compact-label"></span>
               <input id="cc-channel-id" class="text-input mono-input" type="text" spellcheck="false" placeholder="channel id">
             </label>
             <label class="provider-field">
-              <span id="cc-webhook-env-label" class="compact-label">Webhook Env Var</span>
+              <span id="cc-webhook-env-label" class="compact-label"></span>
               <input id="cc-webhook-env" class="text-input mono-input" type="text" spellcheck="false" placeholder="DISCORD_WEBHOOK_URL">
             </label>
             <label class="provider-field">
-              <span id="cc-token-env-label" class="compact-label">Bot Token Env Var</span>
+              <span id="cc-token-env-label" class="compact-label"></span>
               <input id="cc-token-env" class="text-input mono-input" type="text" spellcheck="false" placeholder="DISCORD_BOT_TOKEN">
             </label>
             <label id="cc-pubkey-wrap" class="provider-field">
-              <span id="cc-pubkey-env-label" class="compact-label">Ed25519 Public Key Env Var</span>
+              <span id="cc-pubkey-env-label" class="compact-label"></span>
               <input id="cc-pubkey-env" class="text-input mono-input" type="text" spellcheck="false" placeholder="DISCORD_PUBLIC_KEY">
             </label>
             <label id="cc-signing-wrap" class="provider-field" hidden>
-              <span id="cc-signing-env-label" class="compact-label">Signing Secret Env Var</span>
+              <span id="cc-signing-env-label" class="compact-label"></span>
               <input id="cc-signing-env" class="text-input mono-input" type="text" spellcheck="false" placeholder="SLACK_SIGNING_SECRET">
             </label>
             <label class="provider-field">
-              <span id="cc-allowed-channels-label" class="compact-label">Allowed channels (webhooks only)</span>
-              <input id="cc-allowed-channels" class="text-input mono-input" type="text" spellcheck="false" placeholder="channel ids">
+              <span id="cc-allowed-channels-label" class="compact-label"></span>
+              <input id="cc-allowed-channels" class="text-input mono-input" type="text" spellcheck="false" placeholder="only the channel ID above">
             </label>
             <label class="provider-field">
-              <span id="cc-allowed-users-label" class="compact-label">Allowed users</span>
-              <input id="cc-allowed-users" class="text-input mono-input" type="text" spellcheck="false" placeholder="user ids">
+              <span id="cc-allowed-users-label" class="compact-label"></span>
+              <input id="cc-allowed-users" class="text-input mono-input" type="text" spellcheck="false" placeholder="everyone, or IDs: U01, U02">
             </label>
           </div>
           <label class="checkbox-label">
@@ -358,7 +354,7 @@
             <span id="cc-require-mention-label">Answer only messages with an @mention (of anyone)</span>
           </label>
           <div class="creator-actions">
-            <button id="channel-create-submit" class="btn btn-primary" type="submit">Save Channel</button>
+            <button id="channel-create-submit" class="btn btn-primary" type="submit">Connect</button>
           </div>
         </form>
       </div>
@@ -368,24 +364,24 @@
         <form id="session-create-form" class="creator-form" autocomplete="off">
           <div class="form-grid-2">
             <label class="provider-field">
-              <span id="sc-title-label" class="compact-label">Title</span>
+              <span id="sc-title-label" class="compact-label"></span>
               <input id="sc-title" class="text-input" type="text" placeholder="Release triage" required>
             </label>
-            <label id="sc-thread-wrap" class="provider-field">
-              <span id="sc-thread-label" class="compact-label">External Thread ID (optional)</span>
+            <label class="provider-field">
+              <span id="sc-thread-label" class="compact-label"></span>
               <input id="sc-thread" class="text-input mono-input" type="text" spellcheck="false" placeholder="thread id">
             </label>
             <label class="provider-field">
-              <span id="sc-mode-label" class="compact-label">Mode (optional)</span>
+              <span id="sc-mode-label" class="compact-label"></span>
               <input id="sc-mode" class="text-input mono-input" type="text" spellcheck="false" placeholder="router:default">
             </label>
             <label class="provider-field">
-              <span id="sc-thinking-label" class="compact-label">Thinking (optional)</span>
+              <span id="sc-thinking-label" class="compact-label"></span>
               <select id="sc-thinking" class="select-input"></select>
             </label>
           </div>
           <div class="creator-actions">
-            <button id="session-create-submit" class="btn btn-primary" type="submit">Create Session</button>
+            <button id="session-create-submit" class="btn btn-primary" type="submit">Open the conversation</button>
           </div>
         </form>
       </div>
@@ -413,11 +409,11 @@
           >
           <span id="task-total-pill" class="count-total-pill">0</span>
         </div>
-        <div id="tasks-kpi-bar" class="kpi-filter-bar" role="tablist" aria-label="Filter tasks"></div>
+        <div id="tasks-kpi-bar" class="kpi-filter-bar" role="tablist" aria-label="Which tasks to show"></div>
 
-        <section id="tasks-confirm-section" class="confirm-section" aria-label="Pending approvals" hidden>
+        <section id="tasks-confirm-section" class="confirm-section" aria-label="Waits for you" hidden>
           <div class="confirm-section-header">
-            <h3 id="confirm-section-title" class="section-label">Needs you — Pending Decisions</h3>
+            <h3 id="confirm-section-title" class="section-label">Waits for you</h3>
             <span id="confirm-section-count" class="badge badge-confirm">0</span>
           </div>
           <div id="tasks-confirm-list" class="confirm-list"></div>
@@ -429,7 +425,7 @@
       <!-- details -->
       <div id="pg-details" class="popup-page" hidden>
         <span id="inspector-header-id" class="inspector-id"></span>
-        <div id="detail-empty" class="empty-state">Select a task to inspect its metadata, output, and event timeline.</div>
+        <div id="detail-empty" class="empty-state"></div>
         <div id="detail-content" class="detail-content" hidden></div>
       </div>
 
@@ -534,7 +530,6 @@
             <details id="team-advanced" class="glass-card team-advanced">
               <summary class="team-advanced-head">
                 <span id="team-advanced-title" class="card-title">Advanced</span>
-                <span id="team-advanced-hint" class="form-hint"></span>
               </summary>
               <section id="team-adv-jev" class="team-part"></section>
               <section id="team-adv-rules" class="team-part"></section>
@@ -551,7 +546,7 @@
       <!-- channels -->
       <section id="view-channels" class="popup-page" hidden>
         <div class="page-actions">
-          <button id="channel-create-toggle" class="btn btn-primary btn-sm" type="button" aria-haspopup="dialog">+ Connect Discord / Slack</button>
+          <button id="channel-create-toggle" class="btn btn-primary btn-sm" type="button" aria-haspopup="dialog">Connect Slack or Discord</button>
         </div>
         <div id="channels-grid" class="stack-lg"></div>
         <div id="ingress-banner" class="glass-card ingress-card"></div>
@@ -580,8 +575,8 @@
       <!-- look -->
       <div id="pg-look" class="popup-page look-page" hidden>
         <div class="look-row">
-          <span id="look-theme-label" class="field-label">Theme</span>
-          <div id="theme-segmented" class="theme-segmented" role="group" aria-label="Theme mode">
+          <span id="look-theme-label" class="field-label">Colours</span>
+          <div id="theme-segmented" class="theme-segmented" role="group" aria-label="Light or dark">
             <button id="theme-opt-light" class="theme-seg-btn" type="button" data-theme-mode="light" aria-pressed="true">Light</button>
             <button id="theme-opt-dark" class="theme-seg-btn" type="button" data-theme-mode="dark" aria-pressed="false">Dark</button>
             <button id="theme-opt-system" class="theme-seg-btn" type="button" data-theme-mode="system" aria-pressed="false">Auto</button>
@@ -595,7 +590,7 @@
         </div>
         <div class="look-row">
           <span id="look-lang-label" class="field-label">Language</span>
-          <button id="lang-toggle" class="btn btn-ghost" type="button" aria-labelledby="look-lang-label lang-toggle">KO</button>
+          <button id="lang-toggle" class="btn btn-ghost" type="button" aria-labelledby="look-lang-label lang-toggle">한국어로 바꾸기</button>
         </div>
         <div id="key-list" class="key-list"></div>
       </div>
@@ -603,10 +598,10 @@
       <!-- status -->
       <div id="pg-status" class="popup-page" hidden>
         <div class="page-actions">
-          <span id="executor-badge" class="badge badge-neutral">OBSERVER</span>
-          <button id="global-refresh-btn" class="btn btn-ghost btn-sm" type="button" aria-label="Refresh">
+          <span id="executor-badge" class="badge badge-neutral"></span>
+          <button id="global-refresh-btn" class="btn btn-ghost btn-sm" type="button" aria-label="Load again">
             <span id="global-refresh-icon" class="btn-icon-slot" aria-hidden="true"></span>
-            <span id="global-refresh-label">Refresh</span>
+            <span id="global-refresh-label">Load again</span>
           </button>
         </div>
         <div id="sessions-kpi-bar" class="kpi-grid"></div>
@@ -635,27 +630,21 @@
   <!-- One sentence for screen readers. It stands outside the part that is switched off while the popup is open. -->
   <p id="say" class="sr-only" role="status"></p>
 
-  <!-- What some old functions still read. Nobody sees or reaches it; it goes away with these functions. -->
+  <!-- What some old functions still read or write. Nobody sees or reaches it, and each line goes away with its function. -->
   <div id="old-parts" hidden inert>
-    <div id="chat-session-bar" class="chat-session-bar">
-      <div class="chat-session-left">
-        <span id="chat-session-kind-pill" class="kind-badge is-direct">Direct</span>
-        <label for="chat-session-select" id="chat-session-select-label" class="sr-only">Active session</label>
-        <select id="chat-session-select" class="select-input chat-session-select" aria-label="Active session or room"></select>
-      </div>
-    </div>
+    <span id="chat-session-kind-pill"></span>
+    <label id="chat-session-select-label" for="chat-session-select"></label>
+    <select id="chat-session-select"></select>
     <div id="thread-header-meta"></div>
-    <div id="composer-role-switch" class="role-switch" role="group" aria-label="Composer role">
-      <button id="role-chat-btn" class="role-btn is-active" type="button" aria-pressed="true">Chat</button>
-      <button id="role-coding-btn" class="role-btn" type="button" aria-pressed="false">Coding Agent</button>
-    </div>
-    <div id="composer-parent-bar" class="composer-parent-bar" hidden>
-      <span id="composer-parent-label" class="composer-parent-label"></span>
-      <button id="composer-parent-clear" class="parent-clear-btn" type="button" aria-label="Start fresh turn">×</button>
-    </div>
-    <button id="composer-options-toggle" class="btn btn-ghost btn-xs mobile-composer-opt-btn" type="button" aria-expanded="false" aria-controls="composer-options-panel">Options</button>
+    <div id="composer-role-switch"></div>
+    <button id="role-chat-btn" type="button"></button>
+    <button id="role-coding-btn" type="button"></button>
+    <div id="composer-parent-bar"></div>
+    <span id="composer-parent-label"></span>
+    <button id="composer-parent-clear" type="button"></button>
+    <button id="composer-options-toggle" type="button"></button>
     <span id="composer-hint"></span>
-    <button id="reset-chat-btn" type="button">/new Reset</button>
+    <button id="reset-chat-btn" type="button"></button>
   </div>
 </body>
 </html>

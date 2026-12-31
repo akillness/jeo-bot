@@ -359,7 +359,8 @@
   /* What a change of a conversation means, for the ones that are more than "Saved". */
   const SESSION_TOASTS = { active: "aboutResumed", paused: "aboutPaused", archived: "aboutArchived" };
 
-  async function updateSession(sessionId, patch) {
+  /* `quiet`: the chat shows the change itself, so only a failure is said. */
+  async function updateSession(sessionId, patch, quiet) {
     const res = await apiFetch("/api/ui/sessions/" + encodeURIComponent(String(sessionId)) + "/update", {
       method: "POST",
       body: patch
@@ -368,7 +369,7 @@
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
     const was = getSessionById(sessionId);
     if (patch.title !== undefined) delete state.sessionDrafts[String(sessionId)];
-    showToast(t(was && was.status === "archived" && patch.status === "active" ? "aboutRestored" : (SESSION_TOASTS[patch.status] || "sessionToastUpdated")), "success");
+    if (!quiet) showToast(t(was && was.status === "archived" && patch.status === "active" ? "aboutRestored" : (SESSION_TOASTS[patch.status] || "sessionToastUpdated")), "success");
     // First the archive: an open conversation that moves there must not be gone in between.
     if (patch.status || (was && was.status === "archived")) await loadArchivedSessions({ force: true });
     await loadOrch({ force: true });
@@ -399,40 +400,19 @@
     await loadOrch({ force: true });
   }
 
-  async function dispatchSession(sessionId, prompt, action) {
-    const body = {
-      prompt: prompt,
-      action: action || "send",
-      dry_run: state.executor.dry_run ? true : false
-    };
+  /* Looks for new messages of the channel once, and says what came of it. */
+  async function pollChannelOnce(sessionId) {
     const res = await apiFetch("/api/ui/sessions/" + encodeURIComponent(String(sessionId)) + "/dispatch", {
       method: "POST",
-      body: body
+      body: { prompt: "", action: "poll_once", dry_run: Boolean(state.executor.dry_run) }
     });
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
-    if (res.data && res.data.run) {
-      keepRun(res.data.run);
-    } else if (res.data && res.data.task) {
-      upsertTask(res.data.task);
-      applyCounts(null);
-      if (res.data.notice) {
-        state.notices.set(res.data.task.id, res.data.notice);
-        // It was sent from a card, and the message itself is not in sight.
-        showToast(res.data.notice, "warn");
-      }
-    } else if (action === "poll_once") {
-      const report = (res.data && res.data.report) || {};
-      const done = tf("sessionToastPolled", { done: Number(report.messages_processed || 0), skipped: Number(report.messages_skipped || 0) });
-      // A test run does not keep the place where to start.
-      if (report.dry_run) showToast(t("channelToastDry") + (report.first_poll ? "" : " " + done), "warn");
-      else showToast(report.first_poll ? t("sessionToastFirstPoll") : done, "success");
-    } else if (res.data && res.data.room_id) {
-      toastRoomPosted(res.data.room_id, res.data);
-    } else {
-      const dry = Boolean(res.data && res.data.result && res.data.result.dry_run);
-      showToast(t(dry ? "channelToastDry" : "sessionToastDispatched"), dry ? "warn" : "success");
-    }
+    const report = (res.data && res.data.report) || {};
+    const done = tf("sessionToastPolled", { done: Number(report.messages_processed || 0), skipped: Number(report.messages_skipped || 0) });
+    // A test run does not keep the place where to start.
+    if (report.dry_run) showToast(t("channelToastDry") + (report.first_poll ? "" : " " + done), "warn");
+    else showToast(report.first_poll ? t("sessionToastFirstPoll") : done, "success");
     await loadOrch({ force: true });
     scheduleRender({ sidebar: true, topbar: true, sessions: true, channels: true, chat: true, tasks: true });
     return true;
@@ -500,10 +480,10 @@
     flushRender();
   }
 
-  function toastRoomPosted(roomId, data) {
-    const nobody = Array.isArray(data.called) && data.called.length === 0;
-    if (nobody) showToast(tf("roomToastNobody", { bot: roomCallExample(getRoomById(roomId)) }), "warn");
-    else showToast(t("roomToastPosted"), "success");
+  /* The message stands in the conversation. Only that nobody answers it cannot be seen there. */
+  function warnIfNobodyCalled(roomId, data) {
+    if (!Array.isArray(data.called) || data.called.length > 0) return;
+    showToast(tf("roomToastNobody", { bot: roomCallExample(getRoomById(roomId)) }), "warn");
   }
 
   async function postRoomMessage(roomId, text) {
@@ -517,7 +497,7 @@
     });
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
-    toastRoomPosted(roomId, res.data);
+    warnIfNobodyCalled(roomId, res.data);
     await reloadActiveRoom();
     loadOrch({ force: true });
     return true;
@@ -740,7 +720,7 @@
     if (!state.evolve) state.evolve = {};
     if (res.data && res.data.jev) state.evolve.jev = res.data.jev;
     else if (state.evolve.jev) state.evolve.jev.mode = mode;
-    showToast(t("jevModeToastUpdated") + mode.toUpperCase(), "success");
+    showToast(t("jevModeToastUpdated") + jevModeName(mode), "success");
     scheduleRender({ sidebar: true, topbar: true, jev: true, skills: true, ontology: true, cua: true });
   }
 
@@ -753,7 +733,6 @@
     open: function () {
       arrangeBotForm();
       syncFormOptions();
-      teamUi.open.add("starters");
       loadTeam();
     },
     draw: function () { renderStarterBots(); }

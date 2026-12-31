@@ -36,16 +36,6 @@
   background: var(--primary-hover);
 }
 
-.btn-accent {
-  background: var(--accent);
-  color: var(--accent-ink);
-  border-color: transparent;
-}
-
-.btn-accent:hover:not(:disabled) {
-  background: var(--accent-strong);
-}
-
 .btn-ghost {
   background: var(--bg-surface);
   color: var(--text-secondary);
@@ -173,12 +163,6 @@ input[role="switch"]:disabled {
   white-space: nowrap;
 }
 
-.badge-bot {
-  background: var(--accent-soft);
-  border: 1px solid rgba(37, 99, 235, 0.25);
-  color: var(--accent-on-soft);
-}
-
 .badge-live {
   background: var(--ok-soft);
   border: 1px solid var(--ok-border);
@@ -257,8 +241,6 @@ input[role="switch"]:disabled {
 }
 
 .status-queued,
-.status-paused,
-.status-archived,
 .status-quiet,
 .status-cancelled,
 .status-cancelled_by_stop {
@@ -267,8 +249,7 @@ input[role="switch"]:disabled {
   border: 1px solid var(--border);
 }
 
-.status-running,
-.status-active {
+.status-running {
   background: var(--accent-soft);
   color: var(--accent-on-soft);
 }
@@ -319,18 +300,10 @@ input[role="switch"]:disabled {
   background: var(--indigo-soft);
 }
 
-.meta-pill.is-thinking {
-  color: var(--violet);
-}
-
 .meta-pill.is-fallback {
   color: var(--confirm);
   border-color: var(--confirm-border);
   background: var(--confirm-soft);
-}
-
-.meta-pill.is-latency {
-  color: var(--text-muted);
 }
 
 .meta-pill.is-paused {
@@ -509,10 +482,6 @@ input[role="switch"]:disabled {
   border-color: var(--ok-border);
 }
 
-.glass-card.is-hero-warn {
-  border-color: var(--confirm-border);
-}
-
 .card-head {
   display: flex;
   flex-wrap: wrap;
@@ -604,8 +573,7 @@ input[role="switch"]:disabled {
   border-radius: var(--radius-pill);
   border: 1px solid var(--border);
   background: var(--bg-surface);
-  font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 14px;
   cursor: pointer;
 }
 

@@ -87,7 +87,7 @@ fn ui_i18n_en_and_ko_have_exact_key_parity_and_no_forbidden_urls() {
     let end_idx = UI_APP_JS[ko_start..].find("\n    }\n  };").unwrap() + ko_start;
     let en_keys = extract_keys(&UI_APP_JS[en_start..ko_pos]);
     let ko_keys = extract_keys(&UI_APP_JS[ko_start..end_idx]);
-    assert!(en_keys.contains("providersApiSubhead"));
+    assert!(en_keys.contains("startTitle"));
     assert_eq!(
         en_keys,
         ko_keys,
