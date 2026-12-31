@@ -435,9 +435,14 @@
     if ((renderedSigs.get(box) || "") === sig) return;
     renderedSigs.set(box, sig);
     const restoreFocus = captureActionFocus(box);
+    const had = box.contains(document.activeElement);
     clearNode(box);
     box.hidden = !note;
-    if (!note) return;
+    if (!note) {
+      // The button that brought the connection back is gone: a keyboard goes on at the chat.
+      if (had) (isNarrow() ? dom.chatNameBtn : dom.promptInput).focus({ preventScroll: true });
+      return;
+    }
     box.className = "connection-line is-" + note[0];
     box.appendChild(el("span", "connection-text", note[1]));
     if (note[2]) box.appendChild(makeButton("connection:" + note[0], "btn-ghost btn-sm", note[2], note[3]));
