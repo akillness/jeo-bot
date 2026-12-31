@@ -314,7 +314,7 @@ Shows whether the page is connected, how many tasks run right now, and how many 
 
 JeoBts works well without these four pages. On the first three you choose at the top which **Bot** you look at.
 
-**Skills**: ways of working that a bot suggests to keep. None is used before you tick **I have looked at it myself** and press **Approve**. Skills that were set aside can be restored.
+**Skills**: ways of working that a bot suggests to keep. Press **Read the text of this skill** to see all of it. None is used before you tick **I have looked at it myself** and press **Approve**. If its files changed after the bot suggested it, the page says so, and you cannot approve it. Skills that were set aside can be restored.
 
 ![Skills: a suggested skill is read, the box "I have looked at it myself" is ticked, and Approve is pressed](./assets/ui-skills.gif)
 
@@ -496,6 +496,7 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `GET /api/ui/evolve/skills` | Pending `NeedsConfirm` promotion/retirement cards (`content_sha256`, lint findings, eval metrics, grace days) and `.quarantine/` entries. |
 | `GET /api/ui/evolve/cua` | Gated CUA opt-in state (`enabled = false` default), `Receipt v2` coverage (`null` when `evaluated_count = 0`), recent receipts, and denial log. Optional `?bot=<slug>&limit=<n>`. |
 | `POST /api/ui/evolve/ontology/rollback` | CSRF-protected atomic ontology snapshot rollback (`{bot?, version}` with `version > 0`; `GET` returns `405`). Emits SSE `evolve_update`. |
+| `GET /api/ui/evolve/skills/text?bot=&skill=` | All files of one skill for the owner (`files` with `name`, `is_text`, `hidden`, `text`) and `on_disk_sha256`, the fingerprint of these files. Secrets are masked; above 256 KiB only `too_long: true`; a paired device gets `403 owner_session_required`. |
 | `POST /api/ui/evolve/skills/decision` | CSRF-protected HITL skill decision (`approve\|reject\|defer`). Requires `owner_confirmed: true` and matching `expected_content_sha256`; routed through `jeo-bot-policy::skill_lifecycle_fsm` and `jeo-bot-kg`. Emits SSE `evolve_update`. |
 | `POST /api/ui/evolve/skills/restore` | CSRF-protected `.quarantine/` restore requiring `owner_confirmed: true` and matching `expected_content_sha256`. Emits SSE `evolve_update`. |
 | `GET /api/ui/agents` | Sanitized `LoginRouterSnapshot` (`?refresh=1` optional) listing `agy`, `claude`, `codex`, `jeo` (+ extensible adapters), `Discovered` vs `Catalog` vs locked models, masked Orca account summaries (raw emails omitted), `orca_selection_applies_to_direct_cli: false`, safe CLI `login_hint` commands, and ready router profiles. |

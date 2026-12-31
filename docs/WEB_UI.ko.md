@@ -314,7 +314,7 @@ AI마다 한 줄이 있고 연결된 AI가 먼저 나옵니다. 줄을 누르면
 
 이 네 화면을 몰라도 JeoBts를 쓰는 데 문제가 없습니다. 앞의 세 화면에서는 어느 **봇**의 내용을 볼지 맨 위에서 고릅니다.
 
-**스킬**: 봇이 계속 쓰자고 제안한 일하는 방법입니다. **직접 확인했습니다**를 체크하고 **승인**을 눌러야 쓰입니다. 치워 둔 스킬은 복원할 수 있습니다.
+**스킬**: 봇이 계속 쓰자고 제안한 일하는 방법입니다. **스킬 내용 읽기**를 누르면 전체 내용이 보입니다. **직접 확인했습니다**를 체크하고 **승인**을 눌러야 쓰입니다. 제안된 뒤에 파일이 바뀌었으면 그렇다고 알려 주고, 승인할 수 없습니다. 치워 둔 스킬은 복원할 수 있습니다.
 
 ![스킬: 제안된 스킬을 읽고, 직접 확인했습니다를 체크하고, 승인을 누릅니다](./assets/ui-skills.gif)
 
@@ -496,6 +496,7 @@ AI마다 한 줄이 있고 연결된 AI가 먼저 나옵니다. 줄을 누르면
 | `GET /api/ui/evolve/skills` | `NeedsConfirm` 승격/은퇴 승인 카드(`content_sha256`, 린트 결과, 평가 지표, 유예 일수) 및 `.quarantine/` 목록 조회. |
 | `GET /api/ui/evolve/cua` | 옵트인 CUA 게이트 상태(기본 `enabled = false`), `Receipt v2` 커버리지(`evaluated_count = 0`일 때 `null`), 최근 영수증 및 거부 로그 조회. `?bot=<slug>&limit=<n>` 선택 지원. |
 | `POST /api/ui/evolve/ontology/rollback` | CSRF 보호 원자적 온톨로지 스냅샷 롤백(`{bot?, version}`, `version > 0`; `GET`은 `405`). SSE `evolve_update` 발행. |
+| `GET /api/ui/evolve/skills/text?bot=&skill=` | 소유자에게 스킬 하나의 모든 파일(`files`: `name`, `is_text`, `hidden`, `text`)과 그 파일들의 지문 `on_disk_sha256`을 반환합니다. 비밀 값은 가려지고, 256 KiB를 넘으면 `too_long: true`만, 연결된 기기에는 `403 owner_session_required`를 반환합니다. |
 | `POST /api/ui/evolve/skills/decision` | CSRF 보호 스킬 HITL 결정(`approve\|reject\|defer`). `owner_confirmed: true` 및 `expected_content_sha256` 필수, `jeo-bot-policy::skill_lifecycle_fsm` 및 `jeo-bot-kg` 경유. SSE `evolve_update` 발행. |
 | `POST /api/ui/evolve/skills/restore` | CSRF 보호 `.quarantine/` 복원(`owner_confirmed: true` 및 `expected_content_sha256` 필수). SSE `evolve_update` 발행. |
 | `GET /api/ui/agents` | 정제된 `LoginRouterSnapshot`(`?refresh=1` 선택) 조회. `agy`/`claude`/`codex`/`jeo`(+ 확장 어댑터), `Discovered` vs `Catalog` vs 잠긴 모델, 마스킹된 Orca 계정 요약(원본 이메일 생략), `orca_selection_applies_to_direct_cli: false`, 안전한 CLI `login_hint` 명령 및 준비된 라우터 프로필 반환. |

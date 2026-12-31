@@ -489,6 +489,81 @@ test("the pages for experts speak plainly, and what only the program knows is in
   }
 });
 
+test("a skill can be read whole before the yes, and the yes is only for that text", async () => {
+  const rec = { bot_slug: "memo", name: "mail list", content_sha256: "aa", confirm_intent: "promote_to_active", quarantine_batch_id: "q1" };
+  const card = { record: rec, inspection: { on_disk_sha256: "aa" }, can_approve_promote: true };
+  const file = (name, text, more) => ({ name, text, is_text: true, hidden: false, ...more });
+  const whole = { on_disk_sha256: "aa", too_long: false, files: [file("SKILL.md", "# Mail\n<b>Be</b> kind\n[redacted]\n"), file("more/a.md", "Be brief", { hidden: true }), file("x.png", "", { is_text: false })] };
+  for (const lang of ["en", "ko"]) {
+    const state = { lang, isOwner: true, evolveBusy: new Set(), evolveOwnerChecks: new Map() };
+    const skillTexts = new Map();
+    const asked = [];
+    let again = 0;
+    let answer = null;
+    const { page, texts } = pageParts([
+      ...BASICS, "holdFocus", "makeOwnerCheck", "nameControl", "dropOldChecks", "decisionPrefix", "restorePrefix", "loadSkillText", "isSkillChanged", "buildSkillFile", "buildSkillText", "makeFold",
+      "buildPendingSkill", "buildSetAsideSkill"
+    ], {
+      document: pageDocument(), state, skillTexts, teamUi: { open: new Set() }, loadEvolveAgain: () => { again += 1; }, extractErrMsg: (data) => data.error,
+      apiFetch: async (path) => { asked.push(path); return answer; }
+    }, lang);
+    const waits = () => page.buildPendingSkill(card);
+    const aside = () => page.buildSetAsideSkill(card);
+    const foldOf = (node) => node.querySelector("details");
+    const open = async (build, res) => {
+      answer = { ok: true, status: 200, data: res, ...(res.error ? { ok: false, status: 500 } : {}) };
+      const fold = foldOf(build());
+      fold.open = true;
+      fold.dispatchEvent({ type: "toggle" });
+      assert.ok(foldOf(build()).textContent.endsWith(texts.detLoading));
+      await new Promise(setImmediate);
+      return build();
+    };
+    const shut = (node) => { foldOf(node).open = false; foldOf(node).dispatchEvent({ type: "toggle" }); };
+
+    let node = waits();
+    const parts = node.children.map((child) => child.tag);
+    assert.ok(parts.indexOf("details") >= 0 && parts.indexOf("details") < parts.indexOf("label"), "the text stands before the tick");
+    assert.equal(asked.length, 0, "nothing is loaded before it is opened");
+
+    node = await open(waits, whole);
+    assert.deepEqual(asked, ["/api/ui/evolve/skills/text?bot=memo&skill=mail%20list"]);
+    const box = node.querySelector(".ev-text");
+    assert.deepEqual(node.querySelectorAll(".ev-file-text").map((n) => n.textContent), [whole.files[0].text, "Be brief"], "as text, with its lines");
+    assert.deepEqual([box.tabIndex, box.getAttribute("role")], [0, "region"], "the keys can scroll it");
+    for (const said of ["skillReadHidden", "skillReadMasked", "skillReadNoText"]) assert.equal(box.textContent.split(texts[said]).length, 2, said);
+    assert.deepEqual([node.action("skill-approve:mail list").disabled, again], [false, 0]);
+    shut(node);
+    assert.equal(skillTexts.size, 0, "opened again it is asked for anew");
+
+    // The file is another one now: its text is shown, and there is no yes for it.
+    node = await open(waits, { ...whole, on_disk_sha256: "bb" });
+    assert.ok(node.textContent.includes(texts.evolveHashMismatch) && node.textContent.includes("Be brief"));
+    assert.deepEqual([node.action("skill-approve:mail list").disabled, node.action("skill-reject:mail list").disabled, again], [true, false, 1]);
+    shut(node);
+    node = await open(aside, { ...whole, on_disk_sha256: "bb" });
+    assert.ok(node.action("skill-restore:q1:mail list").disabled && node.textContent.includes(texts.evolveHashMismatch));
+    shut(node);
+    assert.ok(!aside().action("skill-restore:q1:mail list").disabled);
+
+    node = await open(waits, { on_disk_sha256: "aa", too_long: true, files: [] });
+    assert.ok(foldOf(node).textContent.endsWith(texts.skillReadLong));
+    shut(node);
+    node = await open(waits, { on_disk_sha256: null, too_long: false, files: [] });
+    assert.ok(foldOf(node).textContent.endsWith(texts.skillReadGone) && !node.textContent.includes(texts.evolveHashMismatch));
+    shut(node);
+    node = await open(waits, { error: "The disk is full" });
+    assert.ok(foldOf(node).textContent.includes("The disk is full"));
+    answer = { ok: true, status: 200, data: whole };
+    node.action("skill-text-again:decision:memo:mail list:aa").click();
+    await new Promise(setImmediate);
+    assert.ok(waits().textContent.includes("Be brief"));
+
+    state.isOwner = false;
+    assert.deepEqual([foldOf(waits()), foldOf(aside())], [null, null], "a paired phone does not get the text");
+  }
+});
+
 test("an answer of JEV says what it said about the work, and never that somebody is asked when nobody is", () => {
   const { page, texts } = expertPage("en");
   const words = (op, more, receipts = []) => page.buildDecisions([{ op, backend: "api", ...more }], receipts).all((n) => /^badge /.test(n.className ?? "")).map((n) => n.textContent);

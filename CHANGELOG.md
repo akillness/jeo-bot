@@ -19,6 +19,7 @@ The page of JeoBts is one screen now, like a messenger, and your phone connects 
 - **AI accounts**: One row for each AI. A press opens its sign-in, key or address in place. An AI that refused its key in a test is shown as not working, also after you load the page again.
 - **About a chat**: The name at the top of a conversation opens the page of this bot, group or channel, with its earlier conversations.
 - **Call a bot by the name that you see**: In a group, `@제오` works as well as the short name `@jeo`, also with a Korean ending, such as `@제오야` or `@누비한테`. Bots call each other this way too, so a message that nobody answered in `0.0.4` can start a bot now. If two members have the same name, it calls neither.
+- **Read a skill before you approve it**: On the page **Skills**, **Read the text of this skill** shows all its files. If they changed after the bot suggested the skill, the page says so, and you cannot approve it.
 - **New drawings**: The eight bots have a new, softer style, on the page, in the app icon and in the guides.
 - **New guides**: The README is much shorter. All commands are in [`docs/CLI.md`](./docs/CLI.md), grouped by what you want to do.
 - **Help for every command**: `jbs <command> --help` shows all options of every command.
@@ -63,6 +64,7 @@ The number keys `1` to `9` still open the same things, and `0` is new: `1` the l
 - **Names that two members have**: The answer to a message for a group has a new list `shared` with the names that called nobody, because two members have them. `jbs room post --json` has the same list as `shared_names`, and only if there are any.
 - **Titles of coding tasks** no longer begin with `code: `. Tasks from `0.0.4` keep their titles.
 - **Checks of team work**: In the JSON of a team run, a part has `acceptance` only if JEV was asked to check it, also in runs from `0.0.4`. Before, it was `unverified` when nobody had asked for a check.
+- **The text of a skill**: `GET /api/ui/evolve/skills/text?bot=<bot>&skill=<name>` returns its `files` and `on_disk_sha256`, the fingerprint of these files. Keys and passwords are masked. It answers only the owner at this computer.
 - **`jbs schedule tick --json`** has a new list `waiting`: the jobs that did not start again, because their last task is still open.
 
 ### Fixed
@@ -73,6 +75,7 @@ The number keys `1` to `9` still open the same things, and `0` is new: `1` the l
 - **Changes count at once**: If you switch phone access off in one window or in the terminal, every running JeoBts with the same data follows immediately.
 - **Another public address**: Saving one also removes the entry that JeoBts made in Tailscale.
 - **Korean reasons for a Korean request**: When the team stops or cannot go on, JeoBts says why in the language of your request. Some reasons were always English. A Korean request counts as Korean also when most of it is foreign, such as "Notion, Obsidian, Apple Notes 비교해 줘". The team answered those in English.
+- **More hidden characters are removed from messages**: Some of them could still carry a whole sentence that only the bot reads.
 - **One damaged task no longer closes its conversation.**
 - **Small phones, the keyboard and screen readers**: Buttons are big enough for a finger, long names no longer push anything out of sight, and the keyboard keeps its place when new messages arrive.
 
