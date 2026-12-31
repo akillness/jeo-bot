@@ -600,10 +600,12 @@
     state.editingChannelName = null;
     dom.ccName.disabled = false;
     dom.channelCreateForm.reset();
-    if (isPage("newchannel")) backPopup();
+    if (editingName && isPage("newchannel")) backPopup();
     showToast(t(editingName ? "channelToastUpdated" : "channelToastSaved") + label, "success");
     warnAboutChannel(label, res.data && res.data.problems);
     await loadOrch({ force: true });
+    // Like a new bot and a new group, a new channel opens.
+    if (!editingName) openChat(chatKey("channel", label));
   }
 
   /* The bot itself has to be changed. Otherwise an AI has to be connected first. */
