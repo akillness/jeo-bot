@@ -52,20 +52,6 @@
     });
 
     window.addEventListener("pagehide", closeSse);
-    window.addEventListener("online", function () {
-      if (state.authenticated && !state.sseForbidden && !state.sseSource) {
-        state.sseAttempt = 0;
-        connectSse();
-      }
-    });
-    document.addEventListener("visibilitychange", function () {
-      if (document.visibilityState === "visible" && state.authenticated && !state.sseForbidden) {
-        if (!state.sseSource || Date.now() - state.lastSseActivityAt > SSE_WATCHDOG_MS) {
-          state.sseAttempt = 0;
-          connectSse();
-        }
-      }
-    });
   }
 
   /* --- Keys --- */

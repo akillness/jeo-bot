@@ -179,11 +179,13 @@ test("everything that waits stands in Activity once, and a paired phone is told 
   const parts = { "waits-team": new PageNode("div"), "waits-skills": new PageNode("div") };
   const dom = { tasksConfirmSection: new PageNode("section"), confirmSectionCount: new PageNode("span") };
   const state = { lang: "en", isOwner: true, dirty: {}, tasksById: new Map([[4, { id: 4 }], [5, { id: 5 }]]), evolve: { skills: { pending_confirm: [{}, {}] } } };
+  const asked = [];
   const { page, texts } = pageParts([...BASICS, ...LISTS, "renderWaits"], {
-    ...lists(), state, dom, byId: (id) => parts[id], waitingItems: () => waits, teamRunList: () => [run], isTeamHeld: () => false, runSig: () => "",
+    askWholeRun: (id, of) => asked.push([id, of]), ...lists(), state, dom, byId: (id) => parts[id], waitingItems: () => waits, teamRunList: () => [run], isTeamHeld: () => false, runSig: () => "",
     makeLinkRow: (action) => { const row = new PageNode("button"); row.setAttribute("data-action", action); return row; }
   });
   assert.deepEqual(page.renderWaits().map((task) => task.id), [5], "the question of a part stands in the card of its run");
+  assert.deepEqual(asked, [["r1", run]], "nothing of a plan is cut");
   assert.deepEqual([parts["waits-team"].children.length, parts["waits-skills"].children.length, dom.confirmSectionCount.textContent], [1, 1, "4"]);
   assert.ok(parts["waits-skills"].action("skill-waits:short-replies"));
   state.isOwner = false;
@@ -362,13 +364,16 @@ test("a key file that cannot be read is told on top of the page, also after Look
 test("Settings says nothing about what the server has not told yet, and nothing false", () => {
   const state = { agents: null, apiProviders: [], providersVaultError: null, executor: null };
   const teamUi = { live: null, base: null };
+  let dirtyBot = false;
   const { page, texts } = pageParts([...BASICS, "aiState", "teamState", "runState", "jevState", "jevModeName", "jevExceptions", "connectedAis", "agentList", "apiWorks", "aiName"], {
-    state, teamUi, aiUi: { failed: {} }, isTeamDirty: () => false
+    state, teamUi, aiUi: { failed: {} }, isTeamDirty: () => false, isAnyBotDirty: () => dirtyBot
   });
   assert.deepEqual([page.aiState(), page.teamState(), page.runState(), page.jevState({})], ["", "", "", ""]);
   Object.assign(state, { agents: { agents: [] }, executor: { enabled: false } });
   teamUi.live = { enabled: false };
   assert.deepEqual([page.aiState(), page.teamState(), page.runState(), page.jevState({ jev: { mode: "off" } })], [texts.setAiNone, texts.setOff, texts.setWatching, texts.setOff]);
+  dirtyBot = true;
+  assert.equal(page.teamState(), texts.notSaved, "what was changed in the editor of a bot waits behind this row");
   state.providersVaultError = "broken";
   assert.equal(page.aiState(), texts.setLookAt);
   assert.equal(page.jevState({ jev: { mode: "off", config_error: "broken" } }), texts.setLookAt);
@@ -404,6 +409,12 @@ test("no JEV mode is shown as chosen as long as nobody knows it", () => {
   const own = page.buildJevMode("off", [["review", "enforce"]], "").textContent;
   assert.ok(own.includes(texts.jevExcept) && own.includes(`review${texts.setEnforce}`), "what has a mode of its own is named");
   assert.ok(page.buildJevMode("", [], "line 3").textContent.endsWith(`${texts.jevUnread}line 3`));
+});
+
+test("one part of the page alone brings the live connection back", () => {
+  const app = asset("app.js");
+  assert.deepEqual([...app.matchAll(/addEventListener\("online", (.*?)\);?\n/g)].map((found) => found[1]), ["connectNow"]);
+  assert.doesNotMatch(app, /sseForbidden|sseAttempt/);
 });
 
 test("a page is not drawn again under a finger that presses a button of it", () => {

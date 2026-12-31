@@ -91,7 +91,7 @@
     byId("task-search-label").textContent = t("ariaSearchTasks");
     NAV_LABELS.forEach(function (item) {
       const btn = byId(item[0]);
-      const name = t(item[0] === "nav-phone" && !state.isOwner ? "navThisPhone" : item[1]);
+      const name = t(item[0] === "nav-phone" && !state.isOwner ? deviceKey("navThisPhone") : item[1]);
       const key = btn.getAttribute("aria-keyshortcuts");
       byId(item[0] + "-label").textContent = name;
       if (key || btn.getAttribute("title")) btn.setAttribute("title", key ? name + " (" + key + ")" : name);

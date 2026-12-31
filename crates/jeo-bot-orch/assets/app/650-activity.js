@@ -25,7 +25,6 @@
       actSearched: "Only the newest tasks were searched.",
       actMissing: "The older tasks could not be loaded.",
       actAtLeast: "{name} ({n}+)",
-      toastTaskCancelled: "Stopped: task #",
       detLoading: "Loading…",
       detFailed: "This task could not be loaded.",
       detStopped: "Why it was stopped",
@@ -265,7 +264,6 @@
       actSearched: "최근 작업에서만 찾았습니다.",
       actMissing: "이전 작업을 불러오지 못했습니다.",
       actAtLeast: "{name} ({n}+)",
-      toastTaskCancelled: "멈춘 작업: #",
       detLoading: "불러오는 중…",
       detFailed: "이 작업을 불러오지 못했습니다.",
       detStopped: "멈춘 이유",
@@ -725,6 +723,8 @@
     const runs = waits.filter(function (item) { return item.kind === "team"; }).map(function (item) {
       return teamRunList().find(function (run) { return run.id === item.id; });
     }).filter(Boolean);
+    // A plan is read before it starts, and the list cuts long texts.
+    runs.forEach(function (run) { askWholeRun(run.id, run); });
     // The card of a run already shows the questions of its parts.
     const inRuns = new Set(runs.map(function (run) { return run.id; }));
     const tasks = waits.filter(function (item) { return item.kind === "task" && !inRuns.has(item.run); })
