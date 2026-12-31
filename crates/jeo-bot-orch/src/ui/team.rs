@@ -319,7 +319,7 @@ impl Request<'_> {
 
     fn full_run(&self, run: &DelegationRun) -> Value {
         let paths = private_paths(&self.orch.list_bots().unwrap_or_default());
-        run_json(run, &paths, None)
+        run_json(run, &paths, RunTexts::Whole)
     }
 
     /// Tell every open tab to reload the team.
@@ -353,37 +353,60 @@ fn newest_and_open(db: &StateDb, newest: usize) -> Result<Vec<DelegationRun>, St
 fn listed_runs(runs: &[DelegationRun], bots: &[BotConfig]) -> Vec<Value> {
     let paths = private_paths(bots);
     runs.iter()
-        .map(|run| run_json(run, &paths, Some(LISTED_TEXT_CHARS)))
+        .map(|run| run_json(run, &paths, RunTexts::Short))
         .collect()
 }
 
-/// A run for the browser. With a `limit`, long texts are shortened (`"cut": true` says so) and
-/// the settings snapshot is left out.
-fn run_json(run: &DelegationRun, paths: &[String], limit: Option<usize>) -> Value {
+/// The runs of one page of a conversation. There the answer of the team is a message, so it is
+/// whole.
+pub(crate) fn runs_of_conversation(home: &BotHome, runs: &[DelegationRun]) -> Vec<Value> {
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    let paths = private_paths(&home.list_bots().unwrap_or_default());
+    runs.iter()
+        .map(|run| run_json(run, &paths, RunTexts::ShortParts))
+        .collect()
+}
+
+/// Which texts of a run are shortened to `LISTED_TEXT_CHARS`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunTexts {
+    /// None, and the settings snapshot comes along.
+    Whole,
+    /// Those of its parts.
+    ShortParts,
+    /// All.
+    Short,
+}
+
+/// A run for the browser. `"cut": true` says that a text was shortened.
+fn run_json(run: &DelegationRun, paths: &[String], texts: RunTexts) -> Value {
     let mut cut = false;
-    let mut tidy = |text: &mut String| {
+    let mut tidy = |text: &mut String, shorten: bool| {
         let clean = scrub_ui_text_with_workspaces(text, paths);
-        *text = match limit {
-            Some(max) if clean.chars().count() > max => {
-                cut = true;
-                clean.chars().take(max).collect()
-            }
-            _ => clean,
+        *text = if shorten && clean.chars().count() > LISTED_TEXT_CHARS {
+            cut = true;
+            clean.chars().take(LISTED_TEXT_CHARS).collect()
+        } else {
+            clean
         };
     };
+    let short_run = texts == RunTexts::Short;
+    let short_parts = texts != RunTexts::Whole;
     let mut run = run.clone();
-    tidy(&mut run.request);
+    tidy(&mut run.request, short_run);
     for text in [&mut run.result, &mut run.error].into_iter().flatten() {
-        tidy(text);
+        tidy(text, short_run);
     }
     for item in &mut run.items {
-        tidy(&mut item.prompt);
+        tidy(&mut item.prompt, short_parts);
         for text in [&mut item.result, &mut item.error].into_iter().flatten() {
-            tidy(text);
+            tidy(text, short_parts);
         }
     }
     let mut value = json!(run);
-    if let (Some(obj), Some(_)) = (value.as_object_mut(), limit) {
+    if let (Some(obj), true) = (value.as_object_mut(), short_parts) {
         obj.remove("config");
         obj.insert("cut".to_string(), json!(cut));
     }
@@ -426,7 +449,8 @@ pub(crate) fn chat_outcome_json(
         }
         ChatOutcome::Run(run) => {
             let paths = private_paths(&home.list_bots().unwrap_or_default());
-            payload.insert("run".to_string(), run_json(run, &paths, None));
+            let run = run_json(run, &paths, RunTexts::Whole);
+            payload.insert("run".to_string(), run);
             (202, "Accepted", payload)
         }
     }

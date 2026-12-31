@@ -40,7 +40,10 @@ use jeo_bot_policy::{
     validate_orca_account_selector, CHANNEL_POLL_MAX_INTERVAL_SECS, CHANNEL_POLL_MIN_INTERVAL_SECS,
     MAX_CHANNEL_LISTENERS,
 };
-use jeo_bot_store::{now_iso, random_hex, BotHome, StateDb, StoreError, SCHEMA_VERSION};
+use jeo_bot_store::{
+    now_iso, random_hex, BotHome, Conversation, ConversationMark, StateDb, StoreError,
+    SCHEMA_VERSION,
+};
 use jeo_bot_types::{
     home_as_tilde, mask_email_in_text, parse_execution_mode, redact_workspace_display,
     sanitize_agent_text, AccessMode, AgentRole, BotConfig, BotSessionRecord, ChannelKind,
@@ -5785,6 +5788,13 @@ fn handle_ui_list_tasks(
     query: &BTreeMap<String, String>,
     server_token: &str,
 ) -> Result<(), std::io::Error> {
+    if let Some(key) = query.get("conversation") {
+        let (status, reason, payload) = match read_ui_conversation(home, query, key, server_token) {
+            Ok(payload) => (200, "OK", payload),
+            Err((status, reason, error)) => (status, reason, json!({ "error": error })),
+        };
+        return write_ui_json_scrub(stream, status, reason, &payload, &[], Some(server_token));
+    }
     let bot = query
         .get("bot")
         .map(String::as_str)
@@ -5809,20 +5819,14 @@ fn handle_ui_list_tasks(
             }
         },
     };
-    let limit = match query.get("limit").filter(|s| !s.trim().is_empty()) {
-        None => 50usize,
-        Some(raw) => match raw.parse::<usize>() {
-            Ok(n) => n.clamp(1, 200),
-            Err(_) => {
-                return write_ui_json(
-                    stream,
-                    400,
-                    "Bad Request",
-                    &json!({ "error": "invalid_limit" }),
-                    &[],
-                );
-            }
-        },
+    let Some(limit) = parse_tasks_limit(query) else {
+        return write_ui_json(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_limit" }),
+            &[],
+        );
     };
 
     let res = {
@@ -5853,6 +5857,69 @@ fn handle_ui_list_tasks(
             Some(server_token),
         ),
     }
+}
+
+/// `None` if the limit is not a number.
+fn parse_tasks_limit(query: &BTreeMap<String, String>) -> Option<usize> {
+    match query.get("limit").filter(|s| !s.trim().is_empty()) {
+        None => Some(50),
+        Some(raw) => raw.parse::<usize>().ok().map(|n| n.clamp(1, 200)),
+    }
+}
+
+/// `sess-...` is everything with this session, `bot:<slug>` the first conversation with a bot.
+fn parse_conversation<'k>(key: &'k str, server_token: &str) -> Option<Conversation<'k>> {
+    if contains_active_token(key, server_token) {
+        return None;
+    }
+    if let Some(slug) = key.strip_prefix("bot:") {
+        let known_form = validate_bot_slug(slug).is_ok();
+        return known_form.then_some(Conversation::First(slug));
+    }
+    let id = key.strip_prefix("sess-").filter(|id| !id.is_empty());
+    (id.is_some() && is_safe_path_id(key)).then_some(Conversation::Session(key))
+}
+
+/// The answer to `GET /api/ui/tasks?conversation=<key>`: one page of a conversation, the newest or
+/// the one older than `before`. `next` is the `before` of the page after it.
+fn read_ui_conversation(
+    home: &BotHome,
+    query: &BTreeMap<String, String>,
+    key: &str,
+    server_token: &str,
+) -> Result<Value, (u16, &'static str, String)> {
+    let bad = |error: &str| (400, "Bad Request", error.to_string());
+    let of = parse_conversation(key, server_token).ok_or_else(|| bad("invalid_conversation"))?;
+    let given = |name: &str| query.get(name).is_some_and(|v| !v.trim().is_empty());
+    if given("bot") || given("state") {
+        return Err(bad("conversation_filter_alone"));
+    }
+    let before = query.get("before").map(|raw| raw.parse());
+    let before: Option<ConversationMark> = before.transpose().map_err(|_| bad("invalid_before"))?;
+    let limit = parse_tasks_limit(query).ok_or_else(|| bad("invalid_limit"))?;
+
+    let read = || {
+        let db = home.open_db()?;
+        let page = db.conversation_page(of, before.as_ref(), limit)?;
+        Ok((page, db.task_counts()?))
+    };
+    let (page, counts) =
+        read().map_err(|e: StoreError| (500, "Internal Server Error", e.to_string()))?;
+    let tasks: Vec<Value> = page
+        .tasks
+        .iter()
+        .map(|t| sanitize_task_for_ui_with_home(home, t))
+        .collect();
+    let mut answer = json!({
+        "tasks": tasks,
+        "runs": team::runs_of_conversation(home, &page.runs),
+        "more": page.next.is_some(),
+        "counts": counts,
+    });
+    if let Some(next) = page.next {
+        answer["next"] = json!(next.to_string());
+    }
+    Ok(answer)
 }
 
 fn handle_ui_show_task(
@@ -11777,6 +11844,7 @@ mod tests {
     mod chat_links;
     mod chat_to_team;
     mod confirm_text;
+    mod conversation;
     mod hosting_http;
     mod page_pins_chat;
     mod page_pins_composer;
