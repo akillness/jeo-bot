@@ -161,9 +161,10 @@
   const hostingUi = {
     data: null,
     failed: false,
-    busy: false,
+    busy: null,
     fetchSeq: 0,
     pair: null,
+    making: false,
     pairTimer: null,
     arrived: "",
     addressDraft: null,
@@ -572,12 +573,23 @@
     hostingUi.pair = null;
   }
 
-  async function postHosting(path, body) {
-    if (hostingUi.busy) return null;
-    hostingUi.busy = true;
-    const res = await apiFetch("/api/ui/hosting" + path, { method: "POST", body: body });
-    hostingUi.busy = false;
-    if (res.ok) return res.data;
+  /* One change after the other. What is pressed while another one is on its way waits for it: a device
+     that was not removed, or a switch that only looks switched on, would be worse than the wait.
+     `makeBody` runs when it is its turn, so it knows what the one before has changed. */
+  async function postHosting(path, makeBody) {
+    while (hostingUi.busy) await hostingUi.busy;
+    if (!state.authenticated) return null;
+    const turn = apiFetch("/api/ui/hosting" + path, { method: "POST", body: makeBody() });
+    hostingUi.busy = turn;
+    const res = await turn;
+    hostingUi.busy = null;
+    if (res.ok) {
+      if (path === "/config") {
+        hostingUi.fetchSeq += 1;
+        hostingUi.data = res.data;
+      }
+      return res.data;
+    }
     // Whatever was switched on the page has to go back.
     hostingUi.tries += 1;
     if (res.status === 401) { showAuthOverlay(t("hostSignInAgain")); return null; }
@@ -601,11 +613,10 @@
   }
 
   async function saveHosting(change) {
-    const body = Object.assign({ expected_updated_at: hostingUi.data.config.updated_at }, change);
-    const data = await postHosting("/config", body);
+    const data = await postHosting("/config", function () {
+      return Object.assign({ expected_updated_at: hostingUi.data ? hostingUi.data.config.updated_at : null }, change);
+    });
     if (!data) return;
-    hostingUi.fetchSeq += 1;
-    hostingUi.data = data;
     if (change.public_origin !== undefined) {
       hostingUi.addressDraft = null;
       dropPairCode();
@@ -618,14 +629,17 @@
   /* A new code, with the chat that is open here: the device goes on there. Null: refused, and said so. */
   async function askPairCode() {
     const key = currentChatKey().replace(/^new:/, "bot:");
-    const data = await postHosting("/pair-code", key && key.indexOf("channel:") !== 0 ? { open: { key: key } } : {});
+    const data = await postHosting("/pair-code", function () { return key && key.indexOf("channel:") !== 0 ? { open: { key: key } } : {}; });
     if (!data) return null;
     return { code: data.code, url: data.url, qr: data.qr, isPublic: data.is_public, endsAt: Date.now() + data.expires_in_secs * 1000 };
   }
 
   async function createPairCode() {
+    if (hostingUi.making) return;
+    hostingUi.making = true;
     const before = new Set((hostingUi.data ? hostingUi.data.devices : []).map(function (device) { return device.id; }));
     const pair = await askPairCode();
+    hostingUi.making = false;
     if (!pair) return;
     dropPairCode();
     hostingUi.arrived = "";
@@ -682,7 +696,7 @@
     if (Date.now() - hostingUi.askedAt < 400) return;
     hostingUi.revokeAsk = null;
     const own = hostingUi.data && hostingUi.data.current_device_id === id;
-    const data = await postHosting("/devices/" + encodeURIComponent(id) + "/revoke", {});
+    const data = await postHosting("/devices/" + encodeURIComponent(id) + "/revoke", function () { return {}; });
     if (!data) return;
     if (own) { clearSessionData(); showAuthOverlay(""); }
     showToast(t("hostRevoked"), "success");

@@ -338,16 +338,38 @@ test("an address or a number of days that is refused is explained with the words
     }, lang);
     for (const reason of ["https", "port", "host", "ip", "localhost", "days"]) {
       data = { error: "invalid_config", reason, message: "public_origin must look like https://bots.example.com" };
-      await page.postHosting("/config", {});
+      await page.postHosting("/config", () => ({}));
       const [text] = toasts.splice(0);
       assert.ok(text.includes(texts[reason === "days" ? "hostTtlLabel" : "hostAddressLabel"]), `${lang} ${reason}: ${text}`);
       assert.ok(!/public_origin|device_ttl|[{}]/.test(text), text);
       assert.equal(HANGUL.test(text), lang === "ko");
     }
     data = { error: "invalid_config", reason: "file", message: "team.toml: line 3" };
-    await page.postHosting("/config", {});
+    await page.postHosting("/config", () => ({}));
     assert.deepEqual(toasts, ["team.toml: line 3"], "a broken file has its own message");
   }
+});
+
+test("a press waits for the change before it and is not lost", async () => {
+  const sent = [];
+  const answers = [];
+  const hostingUi = { data: { config: { updated_at: "one" } }, busy: null, fetchSeq: 0, revokeAsk: "dev-1", askedAt: 0 };
+  const { page } = pageParts([...BASICS, "postHosting", "saveHosting", "askPairCode", "revokeDevice"], {
+    hostingUi, state: { authenticated: true }, currentChatKey: () => "bot:jeo", showToast: () => {}, redrawHosting: () => {}, loadHosting: () => {},
+    apiFetch: (path, options) => { sent.push([path.replace("/api/ui/hosting", ""), options.body]); return new Promise((done) => answers.push(done)); }
+  });
+  const answer = async (data) => { answers.shift()({ ok: true, status: 200, data }); for (let i = 0; i < 20; i += 1) await null; };
+  const all = [page.askPairCode(), page.saveHosting({ run_schedules: true }), page.saveHosting({ resume_channels: true }), page.revokeDevice("dev-1")];
+  assert.equal(sent.length, 1);
+  await answer({ code: "ABCDE-FGHJK", expires_in_secs: 300 });
+  await answer({ config: { updated_at: "two", run_schedules: true } });
+  await answer({ config: { updated_at: "three", run_schedules: true, resume_channels: true } });
+  await answer({});
+  await Promise.all(all);
+  assert.deepEqual(sent.map(([path]) => path), ["/pair-code", "/config", "/config", "/devices/dev-1/revoke"]);
+  assert.equal(sent[1][1].expected_updated_at, "one");
+  assert.equal(sent[2][1].expected_updated_at, "two", "else the server takes it for a change made elsewhere");
+  assert.equal(hostingUi.busy, null);
 });
 
 test("the tasks of a bot that was removed elsewhere leave the page with it", () => {
