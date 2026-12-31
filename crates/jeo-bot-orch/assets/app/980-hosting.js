@@ -687,7 +687,7 @@
     if (!own) loadHosting();
   }
 
-  function makeCommand(command) {
+  function makeHostCommand(command) {
     const row = el("div", "command-row");
     row.appendChild(el("code", "", command));
     const copy = makeButton("copy:" + command, "btn-ghost btn-sm", t("hostCopy"), function () { copyText(command); });
@@ -762,7 +762,7 @@
       form,
       data.config.phone && !byFlag ? el("p", "form-hint", t("hostEndsPhone")) : null,
       el("p", "form-hint", t("hostTunnelHint")),
-      makeCommand("tailscale serve --bg " + safeStr(data.bound).split(":").pop())
+      makeHostCommand("tailscale serve --bg " + safeStr(data.bound).split(":").pop())
     ]);
   }
 
@@ -820,10 +820,10 @@
   /* Whether JeoBts goes on without its terminal window, and the command for it. */
   function serviceNodes(service) {
     if (!service || !service.supported) return [el("p", "form-hint", t("hostServiceUnsupported"))];
-    if (service.running_as_service) return [el("p", "form-hint", t("hostServiceRunning")), makeCommand(service.status_command)];
+    if (service.running_as_service) return [el("p", "form-hint", t("hostServiceRunning")), makeHostCommand(service.status_command)];
     return [
       el("p", "form-hint", t(service.installed ? "hostServiceInstalled" : "hostServiceMissing")),
-      makeCommand(service.installed ? service.start_command : service.install_command)
+      makeHostCommand(service.installed ? service.start_command : service.install_command)
     ];
   }
 

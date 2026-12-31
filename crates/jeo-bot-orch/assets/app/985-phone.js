@@ -727,7 +727,7 @@
       add("left", phoneUi.left.command, function () {
         const box = el("div", "phone-part");
         box.appendChild(el("p", "phone-text", t(phoneUi.left.failed ? "phoneLeftFailed" : "phoneLeft")));
-        box.appendChild(makeCommand(phoneUi.left.command));
+        box.appendChild(makeHostCommand(phoneUi.left.command));
         return box;
       });
     }
@@ -738,7 +738,7 @@
     const tip = PHONE_I18N.en["phone_" + view + "_tip"] ? "phone_" + view + "_tip" : "";
     add("text", view + said + JSON.stringify(vars), function () { return phoneLine(said, vars, tip); });
     if (data.in_terminal) add("terminal", "", function () { return el("p", "phone-text", t("phoneCloseTerminal")); });
-    if (data.command && !phoneUi.left) add("command", data.command, function () { return makeCommand(data.command); });
+    if (data.command && !phoneUi.left) add("command", data.command, function () { return makeHostCommand(data.command); });
     if (PHONE_PUBLIC.indexOf(view) >= 0 && data.name) {
       if (data.adopt) add("adopt", data.name, function () { return el("p", "phone-text", tf("phone_ready_adopt", vars)); });
       else add("public", data.name, function () { return phoneLine("phone_public_name", vars, "phone_public_name_tip"); });
