@@ -299,13 +299,13 @@
 
   function buildMemoryNumbers(drift) {
     const kpi = el("div", "kpi-grid");
-    kpi.appendChild(makeStatCard(t("evolveTypes"), Number(drift.active_types || 0), tf("evolveCandidates", { n: Number(drift.candidate_types || 0) }), ""));
+    kpi.appendChild(makeStatCard(t("evolveTypes"), Number(drift.active_types || 0), drift.candidate_types > 0 ? tf("evolveCandidates", { n: Number(drift.candidate_types) }) : "", ""));
     kpi.appendChild(makeStatCard(t("evolvePredicates"), Number(drift.active_predicates || 0), "", ""));
     kpi.appendChild(makeStatCard(t("evolveEntities"), Number(drift.entities || 0), "", ""));
     kpi.appendChild(makeStatCard(t("evolveEdges"), Number(drift.relations || 0), "", ""));
     const score = Number(drift.drift_score || 0);
     const limit = Number(drift.drift_threshold || 0.25);
-    kpi.appendChild(makeStatCard(t("evolveDrift"), score.toFixed(3), t("evolveDriftThreshold") + " " + limit.toFixed(2), drift.drift_halted ? "is-danger" : (score >= limit * 0.7 ? "is-confirm" : "is-ok")));
+    kpi.appendChild(makeStatCard(t("evolveDrift"), score.toFixed(3), t("evolveDriftThreshold") + " " + limit.toFixed(2), drift.drift_halted ? "is-danger" : (score >= limit * 0.7 ? "is-confirm" : "")));
     return kpi;
   }
 
@@ -560,10 +560,9 @@
 
   function buildScreenNumbers(cua) {
     const kpi = el("div", "kpi-grid");
-    const covVal = (cua.receipt_coverage_pct === null || cua.receipt_coverage_pct === undefined)
-      ? (Number(cua.receipt_count || 0) + "/" + Number(cua.evaluated_count || 0))
-      : (Number(cua.receipt_coverage_pct) + "%");
-    kpi.appendChild(makeStatCard(t("evolveCuaCoverage"), covVal, Number(cua.receipt_count || 0) + "/" + Number(cua.evaluated_count || 0), ""));
+    const count = Number(cua.receipt_count || 0) + "/" + Number(cua.evaluated_count || 0);
+    const measured = cua.receipt_coverage_pct !== null && cua.receipt_coverage_pct !== undefined;
+    kpi.appendChild(makeStatCard(t("evolveCuaCoverage"), measured ? Number(cua.receipt_coverage_pct) + "%" : count, measured ? count : "", ""));
     kpi.appendChild(makeStatCard(t("evolveCuaAllowed"), Number(cua.allowed_count || 0), "", ""));
     kpi.appendChild(makeStatCard(t("evolveCuaDenied"), Number(cua.denied_count || 0), "", ""));
     kpi.appendChild(makeStatCard(t("evolveCuaConfirm"), Number(cua.needs_confirm_count || 0), "", ""));
