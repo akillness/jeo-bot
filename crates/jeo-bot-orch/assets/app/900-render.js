@@ -104,8 +104,10 @@
     renderPopupFoot();
     const marks = page.marks || [];
     if (!d.page && page.marks && !marks.some(function (name) { return was[name] || d[name]; })) return;
-    // Later, or the text that is being composed or the bubble that is being read would go away.
-    if (isComposingInside(byId(page.node)) || holdsBubble(byId(page.node))) { d.page = true; return; }
+    // Later, or the text that is being composed, the bubble that is being read or the button that is
+    // being pressed would go away.
+    const node = byId(page.node);
+    if (isComposingInside(node) || holdsBubble(node) || (state.pressedTarget && node.contains(state.pressedTarget))) { d.page = true; return; }
     d.page = false;
     if (!page.draw) return;
     // A part that cannot be drawn now, because the owner uses it, sets its mark again.

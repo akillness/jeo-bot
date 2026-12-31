@@ -71,11 +71,6 @@
   background: var(--bg-surface-2);
 }
 
-.task-row.is-selected {
-  border-color: var(--border-active);
-  background: var(--accent-soft);
-}
-
 .task-row.is-needs-confirm { border-left: 3px solid var(--confirm); }
 .task-row.is-running { border-left: 3px solid var(--accent); }
 .task-row.is-failed { border-left: 3px solid var(--err); }

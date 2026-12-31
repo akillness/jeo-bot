@@ -15,25 +15,20 @@
       ["cancelled", t("filterCancelled"), c.cancelled, ""],
       ["bot", t("filterBot"), botCount, ""]
     ];
-    const restoreFocus = captureActionFocus(dom.tasksKpiBar);
-    clearNode(dom.tasksKpiBar);
-    for (let i = 0; i < specs.length; i += 1) {
-      const sp = specs[i];
+    reconcileChildren(dom.tasksKpiBar, specs, function (sp) { return sp[0]; }, function (sp) {
+      return JSON.stringify([sp, state.filter === sp[0]]);
+    }, function (sp) {
       const active = state.filter === sp[0];
-      const cls = "kpi-filter-btn" + (sp[3] ? " " + sp[3] : "") + (sp[2] > 0 ? " is-nonzero" : "") + (active ? " is-active" : "");
-      const btn = el("button", cls);
+      const btn = el("button", "kpi-filter-btn" + (sp[3] ? " " + sp[3] : "") + (sp[2] > 0 ? " is-nonzero" : "") + (active ? " is-active" : ""));
       btn.type = "button";
       btn.setAttribute("role", "tab");
       btn.setAttribute("aria-selected", active ? "true" : "false");
       btn.setAttribute("data-action", "task-filter:" + sp[0]);
       btn.appendChild(el("span", "kpi-filter-label", sp[1]));
       btn.appendChild(el("span", "kpi-filter-val", String(sp[2])));
-      btn.addEventListener("click", (function (filterKey) {
-        return function () { state.filter = filterKey; renderTaskList(); };
-      })(sp[0]));
-      dom.tasksKpiBar.appendChild(btn);
-    }
-    restoreFocus();
+      btn.addEventListener("click", function () { state.filter = sp[0]; renderTaskList(); });
+      return btn;
+    });
   }
 
   function matchesFilter(task) {
@@ -64,77 +59,75 @@
     return hay.indexOf(q) >= 0;
   }
 
+  /* What a row shows, as texts. Only a row that shows something else now is built again: the list keeps
+     its place while the live data comes in, and a click on it is never lost. */
+  function taskRowTexts(task) {
+    const time = formatTimestamp(task.updated_at || task.created_at, false);
+    const title = truncate(taskTitle(task) || task.prompt || t("untitledTask"), 120);
+    return { title: title, route: truncate(routeBadgeText(task), 38), thinking: thinkingBadgeText(task), took: formatLatency(task.latency_ms), time: time };
+  }
+
+  function taskRowSig(task) {
+    const bot = findBot(task.bot_slug) || {};
+    return JSON.stringify([
+      state.lang, taskRowTexts(task), task.state, task.dry_run, task.parent_task_id, task.fallback_count, task.bot_slug, bot.avatar, bot.name,
+      state.pendingCancel.has(task.id)
+    ]);
+  }
+
+  function buildTaskRow(task) {
+    const texts = taskRowTexts(task);
+    const row = el("div", "task-row");
+    row.setAttribute("role", "listitem");
+    if (task.state === "needs_confirm") row.classList.add("is-needs-confirm");
+    else if (task.state === "running") row.classList.add("is-running");
+    else if (task.state === "failed") row.classList.add("is-failed");
+
+    const main = el("div", "task-row-main");
+    const top = el("div", "task-row-top");
+    top.appendChild(el("span", "task-id", "#" + task.id));
+    top.appendChild(makeStatusPill(task.state));
+    top.appendChild(makeBotAvatar(safeStr(task.bot_slug), "is-sm"));
+    top.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(task.bot_slug)));
+    if (task.dry_run) top.appendChild(el("span", "meta-pill is-dry", "dry-run"));
+    if (task.parent_task_id) top.appendChild(el("span", "meta-pill", "↳ #" + task.parent_task_id));
+    main.appendChild(top);
+
+    main.appendChild(el("div", "task-row-title", texts.title));
+
+    const meta = el("div", "task-row-meta");
+    if (texts.route) meta.appendChild(el("span", "meta-pill", texts.route));
+    if (texts.thinking) meta.appendChild(el("span", "meta-pill is-thinking", texts.thinking));
+    if (typeof task.fallback_count === "number" && task.fallback_count > 0) {
+      meta.appendChild(el("span", "meta-pill is-fallback", "↺" + task.fallback_count));
+    }
+    if (texts.took) meta.appendChild(el("span", "meta-pill is-latency", texts.took));
+    meta.appendChild(el("span", "task-time", texts.time));
+    main.appendChild(meta);
+    row.appendChild(main);
+
+    const side = el("div", "task-row-side");
+    const inspectBtn = makeButton("task-detail:" + task.id, "btn-ghost btn-sm", t("viewDetail"), function () { openInspector(task.id, inspectBtn); });
+    side.appendChild(inspectBtn);
+    if (!isTerminalState(task.state)) {
+      const isCancelling = state.pendingCancel.has(task.id);
+      side.appendChild(makeButton("task-cancel:" + task.id, "btn-danger btn-sm", t(isCancelling ? "cancelling" : "cancel"), function () { cancelTask(task.id); }, isCancelling));
+    }
+    row.appendChild(side);
+    return row;
+  }
+
   function renderTaskRowsOnly(allSorted) {
     const sorted = Array.isArray(allSorted) ? allSorted : getSortedTasks();
     const filtered = sorted.filter(function (task) { return matchesFilter(task) && matchesSearch(task); });
-    const restoreFocus = captureActionFocus(dom.taskList);
-    clearNode(dom.taskList);
-    if (filtered.length === 0) {
-      dom.taskList.appendChild(el("div", "empty-state", t(state.tasksById.size > 0 ? "emptyTasks" : "emptyTasksNone")));
-      return;
-    }
-
-    for (let i = 0; i < filtered.length; i += 1) {
-      const task = filtered[i];
-      const row = el("div", "task-row");
-      row.setAttribute("role", "listitem");
-      if (task.id === state.selectedTaskId && isPage("details")) row.classList.add("is-selected");
-      if (task.state === "needs_confirm") row.classList.add("is-needs-confirm");
-      else if (task.state === "running") row.classList.add("is-running");
-      else if (task.state === "failed") row.classList.add("is-failed");
-
-      const main = el("div", "task-row-main");
-      const top = el("div", "task-row-top");
-      top.appendChild(el("span", "task-id", "#" + task.id));
-      top.appendChild(makeStatusPill(task.state));
-      top.appendChild(makeBotAvatar(safeStr(task.bot_slug), "is-sm"));
-      top.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(task.bot_slug)));
-      if (task.dry_run) top.appendChild(el("span", "meta-pill is-dry", "dry-run"));
-      if (task.parent_task_id) top.appendChild(el("span", "meta-pill", "↳ #" + task.parent_task_id));
-      main.appendChild(top);
-
-      main.appendChild(el("div", "task-row-title", truncate(taskTitle(task) || task.prompt || t("untitledTask"), 120)));
-
-      const meta = el("div", "task-row-meta");
-      const routeText = routeBadgeText(task);
-      if (routeText) meta.appendChild(el("span", "meta-pill", truncate(routeText, 38)));
-      const thinkText = thinkingBadgeText(task);
-      if (thinkText) meta.appendChild(el("span", "meta-pill is-thinking", thinkText));
-      if (typeof task.fallback_count === "number" && task.fallback_count > 0) {
-        meta.appendChild(el("span", "meta-pill is-fallback", "↺" + task.fallback_count));
-      }
-      const latText = formatLatency(task.latency_ms);
-      if (latText) meta.appendChild(el("span", "meta-pill is-latency", latText));
-      meta.appendChild(el("span", "task-time", formatTimestamp(task.updated_at || task.created_at, false)));
-      main.appendChild(meta);
-      row.appendChild(main);
-
-      const side = el("div", "task-row-side");
-      const inspectBtn = el("button", "btn btn-ghost btn-sm", t("viewDetail"));
-      inspectBtn.type = "button";
-      inspectBtn.setAttribute("data-action", "task-detail:" + task.id);
-      inspectBtn.setAttribute("data-inspect-task", String(task.id));
-      inspectBtn.setAttribute("data-inspect-source", "tasks");
-      inspectBtn.addEventListener("click", (function (taskId, btnEl) {
-        return function () { openInspector(taskId, btnEl); };
-      })(task.id, inspectBtn));
-      side.appendChild(inspectBtn);
-
-      if (!isTerminalState(task.state)) {
-        const isCancelling = state.pendingCancel.has(task.id);
-        const cancelBtn = el("button", "btn btn-danger btn-sm", isCancelling ? t("cancelling") : t("cancel"));
-        cancelBtn.type = "button";
-        cancelBtn.setAttribute("data-action", "task-cancel:" + task.id);
-        cancelBtn.disabled = isCancelling;
-        cancelBtn.addEventListener("click", (function (taskId) {
-          return function () { cancelTask(taskId); };
-        })(task.id));
-        side.appendChild(cancelBtn);
-      }
-      row.appendChild(side);
-      dom.taskList.appendChild(row);
-    }
-    restoreFocus();
+    const none = t(state.tasksById.size > 0 ? "emptyTasks" : "emptyTasksNone");
+    reconcileChildren(dom.taskList, filtered.length > 0 ? filtered : [null], function (task) {
+      return task ? "task:" + task.id : "none";
+    }, function (task) {
+      return task ? taskRowSig(task) : none;
+    }, function (task) {
+      return task ? buildTaskRow(task) : el("div", "empty-state", none);
+    });
   }
 
   function renderTaskList() {
