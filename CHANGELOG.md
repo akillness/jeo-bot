@@ -11,15 +11,15 @@ The page of JeoBts is one screen now, like a messenger, and your phone connects 
 - **One screen**: The page shows your chats and the conversation beside them. Everything else, such as Activity, Settings or the editor of a bot, opens on top of the conversation. Back or `Escape` goes one step back and in the end to the conversation, and what you have typed there is still in the field.
 - **Use on your phone**: Press **Use on your phone** and **Connect my phone**, then scan the QR code. JeoBts makes the private connection through Tailscale itself. The page says in plain words what is missing, for example that Tailscale is not installed, and goes on by itself when it is done. The code works once and for 5 minutes, and the phone stays signed in for 30 days. With **Only my Tailscale account**, other people in your Tailscale network do not get in. See [`docs/HOSTING.md`](./docs/HOSTING.md).
 - **`jbs mobile`**: The same from the terminal, with the QR code in the terminal window. `jbs mobile status` shows what is on, and `jbs mobile off` stops it, also while JeoBts is not running.
-- **Help where you need it**: Explanations stand behind a small "i" and open as a speech bubble, so the page itself has much less text.
+- **Help where you need it**: Explanations are behind a small "i" and open as a speech bubble, so the page itself has much less text.
 - **A list of chats**: Search for names and the newest messages, show only bots, groups, channels or archived conversations, and see at a glance who works, who has a new answer and where something waits for you. The `+` above the list makes a new group, adds a bot or connects Slack or Discord.
-- **A conversation that reads like a messenger**: Older messages come page by page. A question of a bot stands at its message with the same three answers everywhere. When the team worked on an answer, press the line below it, such as "3 bots helped", to see who did what.
-- **`+` beside the message field**: Choose the model, the thinking time and a project folder there. **Ask me before it starts** and **Test only** are there too. What you chose stands above the field.
+- **A conversation that reads like a messenger**: Older messages come page by page. A question of a bot appears at its message, with the same answers everywhere. When the team worked on an answer, press the line below it, such as "3 bots helped", to see who did what.
+- **`+` beside the message field**: Choose the model, the thinking time and a project folder there. **Ask me before it starts** and **Test only** are there too. What you chose is shown above the field.
 - **Activity**: One page shows what waits for you and all work, old and new. **Details** shows one piece of work: the question, the answer, and step by step how it was done.
 - **AI accounts**: One row for each AI. A press opens its sign-in, key or address in place.
 - **About a chat**: The name at the top of a conversation opens the page of this bot, group or channel, with its earlier conversations.
 - **New drawings**: The eight bots have a new, softer style, on the page, in the app icon and in the guides.
-- **New guides**: The README is much shorter. All commands stand in [`docs/CLI.md`](./docs/CLI.md), grouped by what you want to do.
+- **New guides**: The README is much shorter. All commands are in [`docs/CLI.md`](./docs/CLI.md), grouped by what you want to do.
 
 ### Where things are now
 
@@ -39,21 +39,21 @@ The page of JeoBts is one screen now, like a messenger, and your phone connects 
 | Light or dark, language, Framed or Compact | **Settings** > **Look and language** |
 | Tiles with numbers, Refresh | **Settings** > **Status** |
 
-The number keys still open the same things: `1` the list, `2` Slack and Discord, `3` the conversation, `4` Activity, `5` AI accounts, `6` Skills, `7` Memory, `8` Screen control, `9` Team, `0` Use on your phone.
+The number keys `1` to `9` still open the same things, and `0` is new: `1` the list, `2` Slack and Discord, `3` the conversation, `4` Activity, `5` AI accounts, `6` Skills, `7` Memory, `8` Screen control, `9` Team, `0` Use on your phone.
 
 ### Changed
 
 - **Deleting a conversation keeps the work**: The messages leave the conversation, but what the bot did stays in Activity. Before, the old messages turned up again in the first conversation with this bot.
-- **Your own tunnel still works.** Its address and the switches for scheduled jobs and channels are now under **Use on your phone** > **Other ways to connect**. Your devices stand on the page **Use on your phone** itself.
+- **Your own tunnel still works.** Its address and the switches for scheduled jobs and channels are now under **Use on your phone** > **Other ways to connect**. Your devices are on the page **Use on your phone** itself.
 - **The page says why it lost JeoBts** and tries again by itself. It tells you what to do when a phone has no connection, when JeoBts was stopped, and when it was updated. A message that did not arrive stays in the field.
 
 ### For scripts and other programs
 
-- **One conversation page by page**: `GET /api/ui/tasks?conversation=<key>` returns the newest messages of one conversation. The key is `bot:<bot>` for the first conversation with a bot, or the `sess-...` id of a conversation. The answer has `tasks`, `runs`, `counts`, `more` and `next`; send `next` as `before=` to get older ones. `limit` is 1 to 200, and 50 without it. Together with `bot=` or `state=` it answers `400 conversation_filter_alone`. Without `conversation=` the answer is the same as in `0.0.4`.
+- **One conversation page by page**: `GET /api/ui/tasks?conversation=<key>` returns the newest messages of one conversation. The key is `bot:<bot>` for the first conversation with a bot, or the `sess-...` id of a conversation. The answer has `tasks`, `runs`, `counts` and `more`. If there are older ones, it also has `next`; send that as `before=` to get them. `limit` is 1 to 200, and 50 without it. Together with `bot=` or `state=` it answers `400 conversation_filter_alone`. Without `conversation=` the answer is the same as in `0.0.4`.
 - **`last_message` of a group**: Each room in `GET /api/ui/state` and `GET /api/ui/rooms` has `last_message` with `sender`, `text` (one line, at most 120 characters) and `created_at`, or `null` for a group without messages.
 - **Deleted conversations**: `GET /api/ui/tasks` still lists the tasks of a deleted conversation, and each keeps its `session_id`. A script must not expect that a conversation with this id exists.
 - **`jbs mobile --json`** prints the state for a script, asks nothing and does not wait. Exit code `0` means done, `1` means that something is left to do. `start` needs `--yes`, because the name of your computer becomes public. The routes behind it are `GET /api/ui/hosting/phone` and `POST /api/ui/hosting/phone/start` and `/stop`, for the owner at this computer only.
-- **Pairing codes** now come with `open`, the chat that the phone shows first, and `qr`, the picture of the code.
+- **Pairing codes**: `POST /api/ui/hosting/pair-code` takes `open`, such as `{"open": {"key": "bot:jeo"}}`, for the chat that the phone shows first, and answers with `qr`, the picture of the code. `POST /api/ui/pair` gives `open` back to the phone.
 - **The token of `jbs ui`**: While `jbs ui` runs with a token that it made itself, the token is in `~/.jeo-bot/ui-<port>.token`, readable only by you, so that `jbs mobile` finds it. The file goes away when `jbs ui` ends. With `--token-file` or `--token-env` nothing is written.
 
 ### Fixed

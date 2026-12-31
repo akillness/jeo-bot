@@ -28,8 +28,8 @@ Everything that JeoBts can do in the terminal, sorted by task. For the page in t
 ## Good to know
 
 - `jbs`, `jb` and `jeobts` are the same command.
-- `jbs --help` lists all commands, `jbs <command> --help` the options of one.
-- `<bot>` is the short name of a bot, such as `jeo`. `jbs list` shows it in the first column.
+- `jbs --help` lists all commands, `jbs <command> --help` shows one of them in short. The options are explained here.
+- `<bot>` is the short name of a bot, such as `jeo`, without `@`. `jbs list` shows it in the first column.
 - Put a text in quotes: `jbs ask jeo "Plan my day"`. It may start with a dash, such as a pasted list. `--` ends the options.
 - `--json` gives the answer in a form for scripts. Nearly all commands know it.
 - `--dry-run` is a test. It asks no AI, and its answers are sample text that starts with `[dry-run:`.
@@ -93,10 +93,12 @@ These options work with `ask`, `chat` and `tui`:
 | `--role chat\|coding` | Answer questions, or work on files |
 | `--workspace <dir>` | The folder for this conversation |
 | `--skills-dir <dir>` | One more folder with skills |
-| `--timeout-secs <n>` | Stop waiting after this time |
+| `--timeout-secs <n>` | Stop waiting after so many seconds |
 | `--confirm-owner` | Say yes in advance where the bot would ask |
 | `--dry-run` | Test without an AI. `--mock-reply <bot>=<text>` sets the sample answer |
 | `--claude-config-dir <dir>` | Another settings folder for `claude` |
+
+Where a section below says **options for the AI**, it means only these: `--provider`, `--profile`, `--model`, `--timeout-secs`, `--skills-dir`, `--claude-config-dir` and `--mock-reply`.
 
 `tui` and `chat` also know `--plain` (line by line, without the full screen; `--no-tui` is the same) and `--live` (real answers, which is the default). Without a terminal, `jbs` chats line by line by itself.
 
@@ -149,22 +151,24 @@ Exit code 0 means done. 1 means that something is left to do, and the text says 
 
 ## Work that runs and waits
 
-Every message to a bot is a task. The terminal and the page show the same tasks. Up to 4 run at once.
+What you write on the page or in the full screen (`jbs`) becomes a task, and so does each part of a team request. `jbs ask` and `jbs chat` answer directly, so they are not in this list. The terminal and the page show the same tasks. Up to 4 run at once.
 
 | Command | What it does |
 |---|---|
-| `jbs tasks list` | All tasks. `--bot <bot>`, `--state <state>` and `--limit <n>` narrow the list |
-| `jbs tasks show <id>` | One task with its question, answer and steps. `--events-limit <n>` |
+| `jbs tasks list` | The newest 50 tasks. `--limit <n>` changes the number, `--bot <bot>` and `--state <state>` narrow the list |
+| `jbs tasks show <id>` | One task with its question, the answers you can give, the result and the steps. `--events-limit <n>` |
 | `jbs tasks submit <bot> "<text>"` | Put a task into the list. It runs while `jbs` or `jbs ui` is open |
-| `jbs tasks confirm <id> 1` | Answer a question. [1] = Proceed as requested, [2] = Run read-only / dry-run instead, [3] = Cancel task |
+| `jbs tasks confirm <id> <answer>` | Answer a question with a number: 1 = Proceed as requested, 2 = Run read-only / dry-run instead, 3 = Cancel task |
 | `jbs tasks cancel <id>` | Stop a task. `--reason <text>` |
+
+A part of a team request that changes no files has only two answers: 1 = Proceed as requested, 2 = Cancel task. `jbs tasks show <id>` lists the answers of a task with their numbers.
 
 The states are `queued`, `running`, `needs_confirm`, `done`, `failed` and `cancelled`. `jbs tasks submit` also knows `--require-confirm` (ask me before it starts), `--title <text>`, `--followup <id>` (go on from this task), `--thinking <level>`, `--provider`, `--profile`, `--model`, `--skills-dir`, `--timeout-secs`, `--claude-config-dir`, `--mock-reply` and `--dry-run`.
 
 ```bash
 jbs tasks submit secretary "Summarize the release notes" --thinking high --require-confirm
 jbs tasks list
-jbs tasks confirm 1 1    # the number from the list, then your answer
+jbs tasks confirm <id> 1    # the number from the list, then your answer
 ```
 
 ## Bots
@@ -200,7 +204,7 @@ jbs create Reviewer --workspace ~/my-project --avatar kkom
 jbs edit reviewer --thinking high --description "Reads changes before I send them"
 ```
 
-**Be careful with `--access full`.** A coding bot with full access does not ask before it changes files in its own coding folder when you give it work in the terminal. In the browser, in the team, in channels and at fixed times it still asks.
+**Be careful with `--access full`.** A coding bot with full access does not ask before it changes files in its own coding folder when you give it work in the terminal. The same goes for its jobs when you run `jbs schedule tick`. In the browser, in the team, in channels and in jobs that JeoBts starts by itself it still asks.
 
 Each bot has a folder `~/.jeo-bot/bots/<bot>/` with `SOUL.md` (its personality), `MEMORY.md` (what it always remembers), `skills/` and `bot.json` (its settings).
 
@@ -239,11 +243,12 @@ Leave it out for the real work. After that you can simply write to Jeo, for exam
 | `jbs team runs [--limit <n>]` | The newest runs |
 | `jbs team show <run>` | One run. `--full` shows whole answers, `--wait` keeps working on it |
 | `jbs team why <run> [part]` | Why each bot was picked |
-| `jbs team approve <run>` | Say yes to a plan |
-| `jbs team resolve <run> <part> done\|retry\|stop` | Decide about a part that needs you |
-| `jbs team cancel <run>` | Stop a run |
+| `jbs team approve <run>` | Say yes to a plan. `--wait` works on it at once |
+| `jbs team resolve <run> <part> done\|retry\|stop` | Decide about a part that needs you. `--wait` goes on at once |
+| `jbs team cancel <run>` | Stop a run. `--reason <text>` |
 | `jbs team correct <run> <part> <bot>` | Say who should have had a part, so that you find it in the report |
-| `jbs team report`, `jbs team eval` | How well the picks work. `eval` tries a list of requests |
+| `jbs team report` | How well the picks have worked |
+| `jbs team eval` | Tries a list of sample requests. `--file <tsv>` takes your own list, `--jev` asks JEV too |
 
 Options of `jbs team add`: `--title <text>`, `--skills <a,b>`, `--use-when <text>`, `--avoid-when <text>`, `--priority <0-10>`, `--max-parallel <1-3>`, `--mode <mode>`, `--allow-coding` or `--no-coding`, `--on` or `--off`. [`TEAM.md`](./TEAM.md) explains them.
 
@@ -312,9 +317,9 @@ Keys are stored in `~/.jeo-bot/credentials.json`, which only you can read, and a
 | `jbs auth models [agent]` | Their models. `--all` shows the locked ones too |
 | `jbs auth select --agent <agent>` | Choose its `--account`, `--model` and `--role chat\|coding\|both` |
 | `jbs auth sync-router` | Put all signed-in agents into the router |
-| `jbs account add --agent <agent> --label <name>` | Add an account. `--select` uses it from now on. For `jeo` also `--provider anthropic\|openai\|gemini\|antigravity\|ollama` |
+| `jbs account add --agent <agent> --label <name>` | Add an account. `--select` uses it from now on. `--device-auth`, `--no-sync`. For `jeo` also `--provider anthropic\|openai\|gemini\|antigravity\|ollama` |
 | `jbs account list` | All accounts |
-| `jbs account select --agent <agent> --account <name>` | Use this one. `system` is the account of the program itself |
+| `jbs account select --agent <agent> --account <name>` | Use this one. `system` is the account of the program itself. `--model`, `--role chat\|coding\|both` |
 | `jbs account rm --agent <agent> --account <name> --confirm-owner` | Remove an account and its folder |
 
 ```bash
@@ -359,13 +364,13 @@ jbs create coder --agent claude --role coding --access worktree-write --coding-w
 
 ## Groups
 
-In a group, bots pass a message on to each other when they write `@name`. In the terminal a group is called a room.
+In a group, a bot passes a message on by writing `@` and the short name of another bot. In the terminal a group is called a room.
 
 | Command | What it does |
 |---|---|
 | `jbs room create <name> --members <a,b>` | A new group. `--max-hops <n>` (default 4) limits how often a message is passed on, `--max-turns <n>` (default 12) how many answers there are |
 | `jbs room list` | All groups with their ids |
-| `jbs room post <id> "<text>"` | Write to the group. Name a bot with `@name`, or nobody answers |
+| `jbs room post <id> "<text>"` | Write to the group. Name a bot by its short name, such as `@jeo`, or nobody answers |
 | `jbs room history <id> [--limit <n>]` | The latest messages |
 | `jbs room stop <id>` | Stops what is running. Later messages start again |
 
@@ -376,7 +381,7 @@ jbs room post <id> "Draft a checklist @secretary" --dry-run \
   --mock-reply "secretary=Please check @reviewer" --mock-reply "reviewer=NO_REPLY"
 ```
 
-A bot that has nothing to add answers `NO_REPLY`, and the group shows nothing. `post` also knows `--sender <name>` and the options for the AI.
+A bot that has nothing to add answers `NO_REPLY`, and the group shows nothing. `post` also knows `--sender <name>`, `--dry-run` and the [options for the AI](#talk-to-your-bots).
 
 ## Memory
 
@@ -401,17 +406,17 @@ What you delete with `forget` cannot be stored again for 14 days, so that a bot 
 | `jbs schedule list [--bot <bot>]` | All jobs with their ids and last runs |
 | `jbs schedule show <id> [--limit <n>]` | The answers of a job |
 | `jbs schedule remove <id>` | Remove a job |
-| `jbs schedule tick` | Run what is due now, once. `--dry-run` and the options for the AI work too |
+| `jbs schedule tick` | Run what is due now, once. `--dry-run` and the [options for the AI](#talk-to-your-bots) work too |
 
 | Time | Meaning |
 |---|---|
 | `--cron "0 9 * * 1-5"` | Minute, hour, day, month and weekday, in **UTC**. The example is 9:00 UTC, Monday to Friday |
-| `--every-ms <n>` | Again after so many milliseconds, for example `3600000` for one hour |
+| `--every-ms <n>` | Again after so many milliseconds, at least 1000. One hour is `3600000` |
 | `--once-at 2027-01-04T09:00:00+09:00` | Once. The time zone at the end is needed |
 
-Jobs run while JeoBts is open if you switch on **Run scheduled jobs while JeoBts is open** on the page. You find it under **Use on your phone** > **Other ways to connect**. Without that, only `jbs schedule tick` runs them.
+`jbs ui` and the background service run the jobs by themselves if you switch on **Run scheduled jobs while JeoBts is open** on the page. You find it under **Use on your phone** > **Other ways to connect**. Otherwise a job runs only when you use `jbs schedule tick`.
 
-Answers stay on this computer. `--delivery slack --channel <name>` or `--delivery discord --channel <name>` posts them in a channel, and `--webhook-env <VAR>` to a webhook. Other values of `--delivery` are `always`, `on_change`, `on_error` and `silent`.
+Answers stay on this computer, and `jbs schedule show <id>` prints them. To post them too, add `--delivery slack` or `--delivery discord`, together with `--channel <name>` for a connected channel or `--webhook-env <VAR>` for a webhook. With the other values `always`, `on_change`, `on_error` and `silent` nothing is posted.
 
 ## Slack and Discord
 
@@ -423,7 +428,7 @@ JeoBts stores only the names of environment variables, never the tokens or webho
 | `jbs channel list`, `jbs channel show <name>` | What is connected, and which variables are missing |
 | `jbs channel test <name>` | Send a test message. `--message <text>`, `--dry-run` |
 | `jbs channel send <name> --message "<text>"` | Post something. `--thread-ts <id>`, `--dry-run` |
-| `jbs channel listen <name>` | Answer new messages. `--once`, `--interval-secs <n>` (at least 5), `--max-polls <n>`, `--dry-run` and the options for the AI |
+| `jbs channel listen <name>` | Answer new messages. `--once`, `--interval-secs <n>` (at least 5), `--max-polls <n>`, `--dry-run` and the [options for the AI](#talk-to-your-bots) |
 | `jbs channel remove <name>` | Remove the connection |
 
 Options of `jbs channel add`: `--channel-id <id>`, `--token-env <VAR>`, `--webhook-env <VAR>`, `--signing-secret-env <VAR>` (Slack), `--public-key-env <VAR>` (Discord), `--room <id>` (a group answers), `--allowed-channels <a,b>`, `--allowed-users <a,b>`, `--require-mention` (default) or `--no-require-mention`.
@@ -481,6 +486,17 @@ curl -fsS http://127.0.0.1:7878/v1/chat/completions \
   -d '{"model":"router:coding","messages":[{"role":"user","content":"Explain Result in Rust"}]}'
 ```
 
+Many programs take the address and the key from these variables:
+
+```bash
+export OPENAI_BASE_URL=http://127.0.0.1:7878/v1
+export OPENAI_API_KEY="$JEO_BOT_TOKEN"
+export ANTHROPIC_BASE_URL=http://127.0.0.1:7878
+export ANTHROPIC_API_KEY="$JEO_BOT_TOKEN"
+```
+
+Set them only in the terminal in which the other program runs. JeoBts reads the same variables, and with these addresses it cannot use OpenAI or Anthropic itself.
+
 | Command | What it does |
 |---|---|
 | `jbs serve` | Start the server. `--host`, `--port <n>`, `--rate-limit <n>` (default 60), `--public-origin`, `--allow-non-loopback`. `--token` replaces the token in `~/.jeo-bot/daemon.token`; better leave it out, because other programs on the computer can see it |
@@ -524,9 +540,9 @@ Screen control is switched off at first (`cua.enabled` in `~/.jeo-bot/jev.json`)
 | Command | What it does |
 |---|---|
 | `jbs --version` | The version |
-| `jbs doctor [--json]` | Checks the installation |
+| `jbs doctor [--json]` | Checks the installation. `--claude-config-dir <dir>` |
 | `jbs policy verify [--json]` | Runs the rules of JeoBts against test cases. It does not run the Rattle compiler and says so (`Rattle compiler executed: false`) |
-| `jbs orch status`, `jbs orch backends` | How background work is started: with `tmux` if it is there, else without |
+| `jbs orch status`, `jbs orch backends` | How background work is started: with `tmux` if it is there, else without. `status --backend auto\|tmux\|headless` |
 | `jbs import --source <dir>` | Takes over a bot from a folder with `SOUL.md`, `MEMORY.md` and `bot.json`, without secrets. Without `--source` it looks in `~/.jeo/bots`. `--dry-run` only shows what it finds |
 
 ## Install, update and uninstall
@@ -547,7 +563,7 @@ Screen control is switched off at first (`cua.enabled` in `~/.jeo-bot/jev.json`)
 
 The URLs are on the [releases page](https://github.com/akillness/jeo-bot/releases). If you use the background service, run `jbs service uninstall` before you uninstall, and `jbs service install` again after an update.
 
-None of this deletes `~/.jeo-bot`, which holds your bots, settings and memory. With Bun or npm, each version also leaves its program in `~/.jeo-bot/bin/<version>/`. You can delete the folders of old versions.
+None of this deletes `~/.jeo-bot`, which holds your bots, settings and memory, or `~/.jeo-bot-workspaces`, the project folders of the starter bots. With Bun or npm, each version also leaves its program in `~/.jeo-bot/bin/<version>/`. You can delete the folders of old versions.
 
 ### Which program runs
 

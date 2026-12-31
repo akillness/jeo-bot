@@ -28,8 +28,8 @@ JeoBts가 터미널에서 할 수 있는 모든 일을 목적별로 정리했습
 ## 알아 두기
 
 - `jbs`, `jb`, `jeobts`는 같은 명령입니다.
-- `jbs --help`는 모든 명령을, `jbs <command> --help`는 한 명령의 옵션을 보여 줍니다.
-- `<bot>`은 `jeo`처럼 짧은 봇 이름입니다. `jbs list`의 첫 번째 칸에 나옵니다.
+- `jbs --help`는 모든 명령을, `jbs <command> --help`는 그 명령의 사용법을 짧게 보여 줍니다. 옵션은 이 문서에서 설명합니다.
+- `<bot>`에는 `jeo`처럼 짧은 봇 이름을 `@` 없이 적습니다. `jbs list`의 첫 번째 칸에 나옵니다.
 - 문장은 따옴표로 묶습니다: `jbs ask jeo "오늘 계획을 세워 줘"`. 붙여 넣은 목록처럼 `-`로 시작해도 됩니다. `--` 뒤에 오는 내용은 옵션으로 보지 않습니다.
 - `--json`을 붙이면 스크립트에서 쓰기 좋은 형태로 나옵니다. 거의 모든 명령에서 쓸 수 있습니다.
 - `--dry-run`은 시험입니다. AI에게 묻지 않으며, 답은 `[dry-run:`으로 시작하는 예시 문구입니다.
@@ -68,7 +68,7 @@ jbs                                          # 제오에게 말 걸기
 
 | 명령어 | 하는 일 |
 |---|---|
-| `jbs` | 터미널 전체 화면입니다. 대화와 작업 등이 있습니다. 팀의 대표 봇을 열고, 없으면 `secretary`, 그것도 없으면 첫 번째 봇을 엽니다 |
+| `jbs` | 터미널 전체 화면입니다. 대화, 작업 목록 등을 볼 수 있습니다. 팀의 대표 봇을 열고, 없으면 `secretary`, 그것도 없으면 첫 번째 봇을 엽니다 |
 | `jbs tui --bot <bot>` | 다른 봇으로 같은 화면을 엽니다 |
 | `jbs chat --bot <bot>` | 한 줄씩 주고받는 대화입니다. `/help`는 명령 목록, `/new`는 새로 시작, `/quit`은 끝내기입니다 |
 | `jbs ask <bot> "<text>"` | 한 번 묻고 답을 받습니다 |
@@ -93,12 +93,14 @@ jbs ask secretary "안녕하세요" --provider claude-cli
 | `--role chat\|coding` | 질문에 답하거나 파일 작업을 합니다 |
 | `--workspace <dir>` | 이 대화에 쓸 폴더 |
 | `--skills-dir <dir>` | 스킬이 있는 폴더 하나 더 |
-| `--timeout-secs <n>` | 이 시간이 지나면 기다리지 않습니다 |
+| `--timeout-secs <n>` | 이만큼의 초가 지나면 더 기다리지 않습니다 |
 | `--confirm-owner` | 봇이 물어볼 일을 미리 승인합니다 |
 | `--dry-run` | AI 없이 시험합니다. `--mock-reply <bot>=<text>`로 예시 답을 정합니다 |
 | `--claude-config-dir <dir>` | `claude`의 다른 설정 폴더 |
 
-`tui`와 `chat`에는 `--plain`(전체 화면 없이 한 줄씩, `--no-tui`와 같음)과 `--live`(실제 답변, 기본값)도 있습니다. 터미널이 없으면 `jbs`는 자동으로 한 줄씩 대화합니다.
+아래에서 **AI 옵션**이라고 하면 이 가운데 `--provider`, `--profile`, `--model`, `--timeout-secs`, `--skills-dir`, `--claude-config-dir`, `--mock-reply`를 말합니다.
+
+`tui`와 `chat`에는 `--plain`(전체 화면 없이 한 줄씩, `--no-tui`와 같음)과 `--live`(실제 답변, 기본값)도 있습니다. 터미널이 아닌 곳에서 실행하면 `jbs`는 자동으로 한 줄씩 대화합니다.
 
 생각하는 시간은 명령이나 대화에서 정한 값, 봇에 정한 값, `router.json`의 값 순으로 적용됩니다. 봇에 정한 값은 JeoBts나 JEV가 스스로 고르는 값의 상한이기도 합니다. 전체 화면의 단축키와 명령은 [`TUI.ko.md`](./TUI.ko.md)에서 설명합니다.
 
@@ -149,22 +151,24 @@ jbs ui --bot secretary --token-env JEO_BOT_UI_TOKEN
 
 ## 실행 중이거나 기다리는 작업
 
-봇에게 보낸 메시지는 모두 작업이 됩니다. 터미널과 화면에는 같은 작업이 나옵니다. 한 번에 4개까지 실행합니다.
+웹 화면이나 터미널 전체 화면(`jbs`)에서 보낸 메시지는 작업이 됩니다. 팀에 맡긴 요청은 부분마다 작업이 됩니다. `jbs ask`와 `jbs chat`은 바로 답하므로 이 목록에 나오지 않습니다. 터미널과 웹 화면에는 같은 작업이 나옵니다. 한 번에 4개까지 실행합니다.
 
 | 명령어 | 하는 일 |
 |---|---|
-| `jbs tasks list` | 모든 작업. `--bot <bot>`, `--state <state>`, `--limit <n>`으로 좁힙니다 |
-| `jbs tasks show <id>` | 작업 하나의 질문, 답, 단계를 보여 줍니다. `--events-limit <n>` |
+| `jbs tasks list` | 최근 작업 50개. `--limit <n>`은 개수를 바꾸고, `--bot <bot>`과 `--state <state>`는 목록을 좁힙니다 |
+| `jbs tasks show <id>` | 작업 하나의 질문, 고를 수 있는 답, 결과, 진행 단계를 보여 줍니다. `--events-limit <n>` |
 | `jbs tasks submit <bot> "<text>"` | 작업을 목록에 넣습니다. `jbs`나 `jbs ui`가 열려 있는 동안 실행됩니다 |
-| `jbs tasks confirm <id> 1` | 질문에 답합니다. [1] = 요청대로 진행, [2] = 파일은 바꾸지 않고 시험 실행, [3] = 이 작업만 취소 |
+| `jbs tasks confirm <id> <answer>` | 질문에 번호로 답합니다. 1 = 요청대로 진행, 2 = 파일은 바꾸지 않고 시험 실행, 3 = 이 작업만 취소 |
 | `jbs tasks cancel <id>` | 작업을 멈춥니다. `--reason <text>` |
+
+팀에 맡긴 요청에서 파일을 바꾸지 않는 부분에는 답이 두 가지뿐입니다. 1 = 요청대로 진행, 2 = 이 작업만 취소. `jbs tasks show <id>`를 실행하면 그 작업에서 고를 수 있는 답과 번호가 나옵니다.
 
 상태는 `queued`, `running`, `needs_confirm`, `done`, `failed`, `cancelled`입니다. `jbs tasks submit`에는 `--require-confirm`(시작하기 전에 묻기), `--title <text>`, `--followup <id>`(이 작업에 이어서), `--thinking <level>`, `--provider`, `--profile`, `--model`, `--skills-dir`, `--timeout-secs`, `--claude-config-dir`, `--mock-reply`, `--dry-run`도 쓸 수 있습니다.
 
 ```bash
 jbs tasks submit secretary "릴리스 노트를 요약해 줘" --thinking high --require-confirm
 jbs tasks list
-jbs tasks confirm 1 1    # 목록의 번호, 그다음 답
+jbs tasks confirm <id> 1    # 목록의 번호, 그다음 답
 ```
 
 ## 봇
@@ -200,7 +204,7 @@ jbs create Reviewer --workspace ~/my-project --avatar kkom
 jbs edit reviewer --thinking high --description "보내기 전에 바뀐 내용을 읽어 줍니다"
 ```
 
-**`--access full`은 신중하게 쓰세요.** 전체 권한이 있는 코딩 봇은 터미널에서 일을 맡기면 자기 작업 폴더의 파일을 묻지 않고 바꿉니다. 브라우저, 팀, 채널, 정해진 시간의 작업에서는 그대로 묻습니다.
+**`--access full`은 신중하게 쓰세요.** 전체 권한이 있는 코딩 봇은 터미널에서 일을 맡기면 자기 작업 폴더의 파일을 묻지 않고 바꿉니다. `jbs schedule tick`으로 예약 작업을 실행할 때도 묻지 않습니다. 브라우저, 팀, 채널, 그리고 JeoBts가 스스로 시작하는 예약 작업에서는 그대로 묻습니다.
 
 봇마다 `~/.jeo-bot/bots/<bot>/` 폴더가 있습니다. `SOUL.md`는 성격, `MEMORY.md`는 늘 기억하는 내용, `skills/`는 스킬, `bot.json`은 설정입니다.
 
@@ -239,11 +243,12 @@ jbs team run "새 메모 앱으로 옮기는 일을 도와주세요:
 | `jbs team runs [--limit <n>]` | 최근 실행 |
 | `jbs team show <run>` | 실행 하나. `--full`은 답을 모두 보여 주고, `--wait`은 이어서 실행합니다 |
 | `jbs team why <run> [part]` | 봇을 고른 이유 |
-| `jbs team approve <run>` | 계획을 승인합니다 |
-| `jbs team resolve <run> <part> done\|retry\|stop` | 결정이 필요한 부분을 어떻게 할지 정합니다 |
-| `jbs team cancel <run>` | 실행을 멈춥니다 |
+| `jbs team approve <run>` | 계획을 승인합니다. `--wait`을 붙이면 바로 실행합니다 |
+| `jbs team resolve <run> <part> done\|retry\|stop` | 결정이 필요한 부분을 어떻게 할지 정합니다. `--wait`을 붙이면 바로 이어서 실행합니다 |
+| `jbs team cancel <run>` | 실행을 멈춥니다. `--reason <text>` |
 | `jbs team correct <run> <part> <bot>` | 누가 맡았어야 하는지 적어 둡니다. 보고서에 반영됩니다 |
-| `jbs team report`, `jbs team eval` | 봇을 얼마나 잘 골랐는지 보여 줍니다. `eval`은 요청 목록으로 시험합니다 |
+| `jbs team report` | 지금까지 봇을 얼마나 잘 골랐는지 보여 줍니다 |
+| `jbs team eval` | 예시 요청 목록으로 시험합니다. `--file <tsv>`는 직접 만든 목록을 쓰고, `--jev`는 JEV에게도 묻습니다 |
 
 `jbs team add`의 옵션: `--title <text>`, `--skills <a,b>`, `--use-when <text>`, `--avoid-when <text>`, `--priority <0-10>`, `--max-parallel <1-3>`, `--mode <mode>`, `--allow-coding` 또는 `--no-coding`, `--on` 또는 `--off`. 뜻은 [`TEAM.ko.md`](./TEAM.ko.md)에서 설명합니다.
 
@@ -312,9 +317,9 @@ jbs provider select agy-cli --bot secretary
 | `jbs auth models [agent]` | 모델 목록. `--all`은 잠긴 모델도 보여 줍니다 |
 | `jbs auth select --agent <agent>` | `--account`, `--model`, `--role chat\|coding\|both`를 고릅니다 |
 | `jbs auth sync-router` | 로그인한 에이전트를 모두 라우터에 넣습니다 |
-| `jbs account add --agent <agent> --label <name>` | 계정을 추가합니다. `--select`를 붙이면 바로 씁니다. `jeo`에는 `--provider anthropic\|openai\|gemini\|antigravity\|ollama`도 있습니다 |
+| `jbs account add --agent <agent> --label <name>` | 계정을 추가합니다. `--select`를 붙이면 바로 씁니다. `--device-auth`, `--no-sync`. `jeo`에는 `--provider anthropic\|openai\|gemini\|antigravity\|ollama`도 있습니다 |
 | `jbs account list` | 모든 계정 |
-| `jbs account select --agent <agent> --account <name>` | 이 계정을 씁니다. `system`은 프로그램에 직접 로그인한 계정입니다 |
+| `jbs account select --agent <agent> --account <name>` | 이 계정을 씁니다. `system`은 프로그램에 직접 로그인한 계정입니다. `--model`, `--role chat\|coding\|both` |
 | `jbs account rm --agent <agent> --account <name> --confirm-owner` | 계정과 그 폴더를 삭제합니다 |
 
 ```bash
@@ -359,13 +364,13 @@ jbs create coder --agent claude --role coding --access worktree-write --coding-w
 
 ## 단체 대화
 
-단체 대화에서는 봇이 `@이름`을 적어 다른 봇에게 말을 넘깁니다. 터미널에서는 단체 대화를 room이라고 부릅니다.
+단체 대화에서는 봇이 `@` 뒤에 다른 봇의 짧은 이름을 적어 말을 넘깁니다. 터미널에서는 단체 대화를 room이라고 부릅니다.
 
 | 명령어 | 하는 일 |
 |---|---|
 | `jbs room create <name> --members <a,b>` | 새 단체 대화. `--max-hops <n>`(기본값 4)은 말을 넘기는 횟수, `--max-turns <n>`(기본값 12)은 답의 수를 제한합니다 |
 | `jbs room list` | 모든 단체 대화와 번호 |
-| `jbs room post <id> "<text>"` | 단체 대화에 글을 씁니다. `@이름`으로 봇을 불러야 답합니다 |
+| `jbs room post <id> "<text>"` | 단체 대화에 글을 씁니다. `@jeo`처럼 짧은 이름으로 봇을 불러야 답합니다. `@제오`라고 쓰면 답하지 않습니다 |
 | `jbs room history <id> [--limit <n>]` | 최근 메시지 |
 | `jbs room stop <id>` | 진행 중인 답을 멈춥니다. 다음에 글을 쓰면 다시 시작합니다 |
 
@@ -376,7 +381,7 @@ jbs room post <id> "@secretary 체크리스트 초안을 써 줘" --dry-run \
   --mock-reply "secretary=@reviewer 확인해 주세요" --mock-reply "reviewer=NO_REPLY"
 ```
 
-더할 말이 없는 봇은 `NO_REPLY`라고 답하고, 단체 대화에는 아무것도 나오지 않습니다. `post`에는 `--sender <name>`과 AI 옵션도 쓸 수 있습니다.
+더할 말이 없는 봇은 `NO_REPLY`라고 답하고, 단체 대화에는 아무것도 나오지 않습니다. `post`에는 `--sender <name>`, `--dry-run`, [AI 옵션](#봇과-대화하기)도 쓸 수 있습니다.
 
 ## 기억
 
@@ -401,17 +406,17 @@ jbs room post <id> "@secretary 체크리스트 초안을 써 줘" --dry-run \
 | `jbs schedule list [--bot <bot>]` | 모든 예약 작업과 번호, 마지막 실행 |
 | `jbs schedule show <id> [--limit <n>]` | 예약 작업의 답 |
 | `jbs schedule remove <id>` | 예약 작업을 삭제합니다 |
-| `jbs schedule tick` | 지금 할 차례인 작업을 한 번 실행합니다. `--dry-run`과 AI 옵션도 쓸 수 있습니다 |
+| `jbs schedule tick` | 지금 할 차례인 작업을 한 번 실행합니다. `--dry-run`과 [AI 옵션](#봇과-대화하기)도 쓸 수 있습니다 |
 
 | 시간 | 뜻 |
 |---|---|
 | `--cron "0 0 * * 1-5"` | 분, 시, 일, 월, 요일을 **UTC**로 적습니다. 이 예는 월요일부터 금요일까지 UTC 0시, 한국 시간 오전 9시입니다 |
-| `--every-ms <n>` | 이만큼의 밀리초마다 다시 실행합니다. 한 시간은 `3600000`입니다 |
+| `--every-ms <n>` | 이만큼의 밀리초마다 다시 실행합니다. 1000 이상이어야 하고, 한 시간은 `3600000`입니다 |
 | `--once-at 2027-01-04T09:00:00+09:00` | 한 번만 실행합니다. 끝의 시간대를 꼭 적어야 합니다 |
 
-화면에서 **JeoBts가 켜져 있는 동안 예약 작업 실행**을 켜 두면 JeoBts가 열려 있는 동안 실행됩니다. **휴대폰에서 쓰기** > **다른 연결 방법**에 있습니다. 켜지 않으면 `jbs schedule tick`을 실행할 때만 실행됩니다.
+웹 화면에서 **JeoBts가 켜져 있는 동안 예약 작업 실행**을 켜 두면 `jbs ui`와 백그라운드 서비스가 예약 작업을 스스로 실행합니다. 이 설정은 **휴대폰에서 쓰기** > **다른 연결 방법**에 있습니다. 켜지 않으면 `jbs schedule tick`을 쓸 때만 실행됩니다.
 
-답은 이 컴퓨터에 남습니다. `--delivery slack --channel <name>`이나 `--delivery discord --channel <name>`을 붙이면 채널에 올리고, `--webhook-env <VAR>`을 붙이면 웹훅으로 보냅니다. `--delivery`에는 `always`, `on_change`, `on_error`, `silent`도 쓸 수 있습니다.
+답은 이 컴퓨터에 남고, `jbs schedule show <id>`로 볼 수 있습니다. 다른 곳에도 올리려면 `--delivery slack`이나 `--delivery discord`를 붙이고, 연결된 채널은 `--channel <name>`으로, 웹훅은 `--webhook-env <VAR>`로 정합니다. 그 밖의 값인 `always`, `on_change`, `on_error`, `silent`를 쓰면 아무 데도 올리지 않습니다.
 
 ## Slack과 Discord
 
@@ -423,7 +428,7 @@ JeoBts는 환경 변수의 이름만 저장합니다. 토큰이나 웹훅 주소
 | `jbs channel list`, `jbs channel show <name>` | 연결된 채널과 빠진 환경 변수 |
 | `jbs channel test <name>` | 시험 메시지를 보냅니다. `--message <text>`, `--dry-run` |
 | `jbs channel send <name> --message "<text>"` | 글을 올립니다. `--thread-ts <id>`, `--dry-run` |
-| `jbs channel listen <name>` | 새 메시지에 답합니다. `--once`, `--interval-secs <n>`(5 이상), `--max-polls <n>`, `--dry-run`, AI 옵션 |
+| `jbs channel listen <name>` | 새 메시지에 답합니다. `--once`, `--interval-secs <n>`(5 이상), `--max-polls <n>`, `--dry-run`, [AI 옵션](#봇과-대화하기) |
 | `jbs channel remove <name>` | 연결을 지웁니다 |
 
 `jbs channel add`의 옵션: `--channel-id <id>`, `--token-env <VAR>`, `--webhook-env <VAR>`, `--signing-secret-env <VAR>`(Slack), `--public-key-env <VAR>`(Discord), `--room <id>`(단체 대화가 답함), `--allowed-channels <a,b>`, `--allowed-users <a,b>`, `--require-mention`(기본값) 또는 `--no-require-mention`.
@@ -481,6 +486,17 @@ curl -fsS http://127.0.0.1:7878/v1/chat/completions \
   -d '{"model":"router:coding","messages":[{"role":"user","content":"Rust의 Result를 설명해 줘"}]}'
 ```
 
+많은 프로그램이 주소와 키를 다음 환경 변수에서 읽습니다.
+
+```bash
+export OPENAI_BASE_URL=http://127.0.0.1:7878/v1
+export OPENAI_API_KEY="$JEO_BOT_TOKEN"
+export ANTHROPIC_BASE_URL=http://127.0.0.1:7878
+export ANTHROPIC_API_KEY="$JEO_BOT_TOKEN"
+```
+
+그 프로그램을 실행하는 터미널에서만 설정하세요. JeoBts도 같은 변수를 읽으므로, 이 주소가 있으면 JeoBts가 OpenAI나 Anthropic을 직접 쓰지 못합니다.
+
 | 명령어 | 하는 일 |
 |---|---|
 | `jbs serve` | 서버를 시작합니다. `--host`, `--port <n>`, `--rate-limit <n>`(기본값 60), `--public-origin`, `--allow-non-loopback`. `--token`은 `~/.jeo-bot/daemon.token`의 토큰을 대신하지만, 컴퓨터의 다른 프로그램이 볼 수 있으니 쓰지 않는 편이 낫습니다 |
@@ -524,9 +540,9 @@ OpenAI와 Anthropic 라이브러리 설정, 더 많은 예시, 모든 제한은 
 | 명령어 | 하는 일 |
 |---|---|
 | `jbs --version` | 버전 |
-| `jbs doctor [--json]` | 설치를 점검합니다 |
+| `jbs doctor [--json]` | 설치를 점검합니다. `--claude-config-dir <dir>` |
 | `jbs policy verify [--json]` | JeoBts의 규칙을 시험 사례로 검사합니다. Rattle 컴파일러는 실행하지 않으며 결과에도 그렇게 나옵니다(`Rattle compiler executed: false`) |
-| `jbs orch status`, `jbs orch backends` | 백그라운드 작업을 시작하는 방법. `tmux`가 있으면 쓰고, 없으면 없이 시작합니다 |
+| `jbs orch status`, `jbs orch backends` | 백그라운드 작업을 시작하는 방법. `tmux`가 있으면 쓰고, 없으면 없이 시작합니다. `status --backend auto\|tmux\|headless` |
 | `jbs import --source <dir>` | `SOUL.md`, `MEMORY.md`, `bot.json`이 있는 폴더에서 봇을 가져옵니다. 비밀 값은 가져오지 않습니다. `--source`가 없으면 `~/.jeo/bots`에서 찾습니다. `--dry-run`은 찾은 것만 보여 줍니다 |
 
 ## 설치, 업데이트, 삭제
@@ -547,7 +563,7 @@ OpenAI와 Anthropic 라이브러리 설정, 더 많은 예시, 모든 제한은 
 
 주소는 [릴리스 페이지](https://github.com/akillness/jeo-bot/releases)에 있습니다. 백그라운드 서비스를 쓴다면 삭제하기 전에 `jbs service uninstall`을, 업데이트한 뒤에는 `jbs service install`을 다시 실행합니다.
 
-어떤 방법으로 삭제해도 봇, 설정, 기억이 들어 있는 `~/.jeo-bot`은 남습니다. Bun이나 npm으로 설치했다면 버전마다 내려받은 프로그램도 `~/.jeo-bot/bin/<버전>/`에 남습니다. 이전 버전 폴더는 지워도 됩니다.
+어떤 방법으로 삭제해도 봇, 설정, 기억이 들어 있는 `~/.jeo-bot`과 기본 봇의 프로젝트 폴더인 `~/.jeo-bot-workspaces`는 남습니다. Bun이나 npm으로 설치했다면 버전마다 내려받은 프로그램도 `~/.jeo-bot/bin/<버전>/`에 남습니다. 이전 버전 폴더는 지워도 됩니다.
 
 ### 실행되는 프로그램
 

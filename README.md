@@ -22,7 +22,7 @@ JeoBts (short for **Jeo Bots**, command `jbs`) runs AI bots on your own computer
 
 - **Write to your bots like in a messenger**: in the browser, on your phone, in the terminal, or through Slack and Discord.
 - **Use the AI you already have**: a program you are signed in to, such as `claude`, `codex` or `agy`, an API key, or a model on your computer, such as Ollama. If the first one does not answer, JeoBts can go on with another.
-- **Keep your data at home**: bots, settings, memory and conversations stay in the folder `~/.jeo-bot`. The AI you choose gets only what a bot needs for its answer, such as your message and fitting memories.
+- **Keep your data at home**: bots, settings, memory and conversations stay in the folder `~/.jeo-bot`. The AI you choose gets only what a bot needs for its answer, such as your message and related memories.
 - **Stay in charge**: new bots can only read. Before a bot changes files, it asks you.
 
 New in `0.0.5`: one screen for everything, your phone connected with one press and a QR code, and new drawings. [`CHANGELOG.md`](./CHANGELOG.md) has the full list.
@@ -36,8 +36,8 @@ Start JeoBts with `jbs ui` and open the address it prints in your browser. You s
 *In the recordings here, a stand-in program wrote the answers. Answers of a real AI look different.*
 
 - **Write** in the field at the bottom and press `Enter`.
-- **Answer a question** right at its message. When a bot needs your OK, choose **Proceed as requested**, **Run read-only / dry-run instead** or **Cancel task**.
-- **Press `+` beside the field** to choose a model, a longer thinking time or a project folder. There you also find **Ask me before it starts** and **Test only**.
+- **Answer a question** right at its message. When a bot needs your OK, choose **Proceed as requested** or **Cancel task**. Most questions also offer **Run read-only / dry-run instead**.
+- **Press `+` beside the field** to choose the model, the thinking time or a project folder. There you also find **Ask me before it starts** and **Test only**.
 - **Press `+` above the list** for a **New group**, to **Add a bot** or to **Connect Slack or Discord**.
 - **At the foot of the list** are **Activity** (all work, and what waits for you), **Use on your phone** and **Settings**.
 - **Press a small "i"** when you want to know more. The explanation opens as a speech bubble.
@@ -53,10 +53,10 @@ The page is in English and Korean, light and dark. [`docs/WEB_UI.md`](./docs/WEB
 JeoBts stays on your computer. Your phone opens the same page through [Tailscale](https://tailscale.com/), a private connection between your own devices.
 
 1. Install [Tailscale](https://tailscale.com/download) on this computer and on your phone. Sign in with the same account on both.
-2. In JeoBts press **Use on your phone**, then **Connect my phone**. In the terminal, `jbs mobile` does the same.
-3. Scan the QR code with the camera of your phone. An iPhone first asks where you want JeoBts: on the home screen or in the browser.
+2. On the JeoBts page press **Use on your phone**, then **Connect my phone**. If something is still missing in Tailscale, the page says what to do. While JeoBts is running, `jbs mobile` in the terminal does the same.
+3. Scan the QR code with the camera of your phone. On an iPhone you first choose between **Put it on the home screen** and **Just open it here**.
 
-![Use on your phone: a press on Connect my phone, a QR code appears, and a moment later the phone stands there as connected](./docs/assets/ui-phone.gif)
+![Use on your phone: a press on Connect my phone, a QR code appears, and a moment later the phone is listed as connected](./docs/assets/ui-phone.gif)
 
 - **The code works once and for 5 minutes.** After that a new one appears. Your phone then stays signed in for 30 days.
 - **What your phone may do**: read all your chats, start and stop work, and confirm it, **including changes to files**. It cannot post to Slack or Discord or change settings, bots or logins. It can use only folders that a bot already has.
@@ -180,7 +180,7 @@ Nubi compares the apps, Jaekkak turns the switch into dates and steps, and Tok d
 ## Safety
 
 - **Only you get in.** The page answers only on this computer until you connect a phone or a tunnel, and everybody has to sign in.
-- **Rights in steps.** A new bot can only read. It changes files only in a folder that you choose, and asks before it starts. Only a bot that you give full access in the terminal may skip that question there.
+- **Rights in steps.** A new bot can only read. If you allow it to change files, it does so only in the folder you choose, and it asks before it starts. Only a bot that you give full access in the terminal may skip that question there.
 - **You see what you confirm.** The question shows the whole task. In the terminal the answers have numbers: `jbs tasks confirm <id> 1` ([1] = Proceed as requested).
 - **Strangers get no tools.** Bots answer people in Slack and Discord only through an AI that cannot use tools.
 - **A text gives no rights.** Whatever a bot, a stranger or a document writes, it cannot allow a bot to do more.
@@ -209,7 +209,7 @@ The page needs only `jbs ui`. These commands are used most:
 | `jbs channel add` | Connect Slack or Discord |
 | `jbs serve` | Let other programs use your AIs like the OpenAI or Anthropic API |
 
-`jbs <command> --help` shows the options of a command. [`docs/CLI.md`](./docs/CLI.md) has all commands, sorted by task.
+`jbs --help` lists all commands. [`docs/CLI.md`](./docs/CLI.md) explains them with their options, sorted by task.
 
 ## How it is built
 
