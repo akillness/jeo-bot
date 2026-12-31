@@ -385,6 +385,8 @@
       botEditMcp: "May use connected tools (MCP) while read-only",
       botEditMcpHint: "These tools can change things in other apps, even while the bot is read-only.",
       botEditSaved: "Bot saved",
+      botEditNoName: "The bot needs a name.",
+      botEditRemoved: "This bot was removed, so nothing can be saved here.",
       botEditChanged: "This bot was changed elsewhere. You see the new values.",
       botEditMerged: "This bot was changed elsewhere. Your unsaved edits are kept on top of it."
     },
@@ -771,6 +773,8 @@
       botEditMcp: "읽기 전용일 때도 연결된 도구(MCP) 쓰기",
       botEditMcpHint: "봇이 읽기 전용이어도 이 도구들은 다른 앱의 내용을 바꿀 수 있습니다.",
       botEditSaved: "봇을 저장했습니다",
+      botEditNoName: "봇의 이름을 적어 주세요.",
+      botEditRemoved: "이 봇은 삭제되어 저장할 수 없습니다.",
       botEditChanged: "다른 곳에서 이 봇이 바뀌었습니다. 바뀐 값을 보여 줍니다.",
       botEditMerged: "다른 곳에서 이 봇이 바뀌었습니다. 저장하지 않은 내 변경은 그대로 있습니다."
     }

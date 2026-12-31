@@ -482,6 +482,9 @@
     // The button that was pressed is gone: go on at its run.
     const run = res.ok ? res.data.run.id : "";
     if (run) { focusAction("run-open:" + run); focusAction("run:" + run); }
+    // A long card that became one row leaves the page far below it.
+    const at = document.activeElement;
+    if (run && /^run(-open)?:/.test(at.getAttribute("data-action") || "")) at.scrollIntoView({ block: "nearest" });
     return res.ok;
   }
 
@@ -1810,7 +1813,11 @@
       teamUi.open.forEach(function (key) { if (key.indexOf("acted:") === 0) teamUi.open.delete(key); });
       loadTeam();
     },
-    draw: function () { renderTeamView(false); },
+    draw: function () {
+      renderTeamView(false);
+      // Back from another page: what changed meanwhile was not loaded. Right after a load this does nothing.
+      loadTeam();
+    },
     dirty: isTeamDirty,
     drop: dropTeamEdits
   };

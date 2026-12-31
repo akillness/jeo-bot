@@ -3,8 +3,9 @@
   // `kept`: edits of other bots that were left with Back and not saved, by slug. They have the same
   // fields as this one, so an answer that comes late finds its place there.
   // `seen`: how the list of bots had this one when the server was asked for it. `notice`: it was changed elsewhere.
+  // `gone`: it was removed.
   const botEditor = {
-    slug: "", saved: null, draft: null, detail: null, forCode: false, refused: null, saving: false, pressed: false, seq: 0, seen: "", notice: "", kept: new Map()
+    slug: "", saved: null, draft: null, detail: null, forCode: false, refused: null, saving: false, pressed: false, seq: 0, seen: "", notice: "", gone: false, kept: new Map()
   };
   const BOT_LABELS = {
     name: "botEditName", description: "botEditDesc", avatar: "botEditAvatar", soul: "botEditSoul", mode: "botEditMode",
@@ -13,7 +14,7 @@
   };
 
   function isBotEditorDirty() {
-    return Boolean(botEditor.draft) && stableJson(botEditor.draft) !== stableJson(botEditor.saved);
+    return Boolean(botEditor.draft) && !botEditor.gone && stableJson(botEditor.draft) !== stableJson(botEditor.saved);
   }
 
   function hasBotEdits(slug) {
@@ -50,13 +51,13 @@
     }
     const waits = botEditor.kept.get(slug) || null;
     botEditor.kept.delete(slug);
-    Object.assign(botEditor, { slug: slug, saved: null, draft: null, detail: null, refused: null, saving: false, notice: "", seen: listedBot(slug), seq: botEditor.seq + 1 }, waits);
+    Object.assign(botEditor, { slug: slug, saved: null, draft: null, detail: null, refused: null, saving: false, notice: "", gone: false, seen: listedBot(slug), seq: botEditor.seq + 1 }, waits);
     showEditorError("");
     return Boolean(waits);
   }
 
   async function loadBotEditor(slug) {
-    Object.assign(botEditor, { slug: slug, saved: null, draft: null, detail: null, refused: null, saving: false, notice: "", seen: listedBot(slug) });
+    Object.assign(botEditor, { slug: slug, saved: null, draft: null, detail: null, refused: null, saving: false, notice: "", gone: false, seen: listedBot(slug) });
     const seq = ++botEditor.seq;
     const body = byId("bot-editor-body");
     clearNode(body);
@@ -110,7 +111,14 @@
 
   function followBot() {
     const now = listedBot(botEditor.slug);
-    if (!botEditor.saved || botEditor.saving || !now || now === botEditor.seen) return;
+    if (!botEditor.saved || botEditor.saving || now === botEditor.seen) return;
+    if (!now) {
+      // Nothing can be saved any more. What was typed stays there to copy, and nobody is asked about it.
+      Object.assign(botEditor, { gone: true, seen: "" });
+      showEditorError(t("botEditRemoved"));
+      renderEditorBar();
+      return;
+    }
     // A field that is being filled in stays as it is. The page looks again when the owner has left it.
     if (isTeamHeld(byId("bot-editor-body"))) state.dirty.page = true;
     else refreshBotEditor();
@@ -140,6 +148,8 @@
     const same = [botEditor.saved, botFields(before)].some(function (fields) { return stableJson(fields) === stableJson(now); });
     const edited = isBotEditorDirty();
     const clashes = [];
+    if (botEditor.gone) showEditorError("");
+    botEditor.gone = false;
     botEditor.detail = d;
     botEditor.draft = cloneJson(mergeTeam(botEditor.saved, botEditor.draft, now, "", clashes));
     botEditor.saved = now;
@@ -334,13 +344,17 @@
 
   function renderEditorBar() {
     renderPopupFoot();
-    byId("bot-editor-text").textContent = t("teamUnsaved");
+    const nameless = Boolean(botEditor.draft) && !botEditor.draft.name.trim();
+    const text = byId("bot-editor-text");
+    const words = t(nameless ? "botEditNoName" : "teamUnsaved");
+    if (text.textContent !== words) text.textContent = words;
+    text.classList.toggle("is-problem", nameless);
     const discard = byId("bot-editor-cancel");
     discard.textContent = t("teamDiscard");
     discard.disabled = botEditor.saving;
     const save = byId("bot-editor-save");
     save.textContent = botEditor.saving ? t("teamSaving") : t("teamSave");
-    save.disabled = botEditor.saving || !state.isOwner || !isBotEditorDirty() || !botEditor.draft.name.trim();
+    save.disabled = botEditor.saving || !state.isOwner || !isBotEditorDirty() || nameless;
   }
 
   function discardBotEdits() {
@@ -406,7 +420,7 @@
 
   /* The edits of `slug` were not taken. They may wait behind another page or another bot. */
   function showSaveError(slug, edits, shown, res) {
-    const text = extractErrMsg(res.data, res.status);
+    const text = res.status === 404 ? t("botEditRemoved") : extractErrMsg(res.data, res.status);
     const field = safeStr(res.data && res.data.field);
     if (edits && field in edits.draft) {
       const key = "botEditFolder_" + res.data.reason;
@@ -440,6 +454,7 @@
   };
 
   function bindBotEditor() {
+    byId("bot-editor-text").setAttribute("role", "status");
     byId("bot-editor-body").addEventListener("pointerdown", function (e) { botEditor.pressed = e.button === 0 && Boolean(e.target.closest("button")); });
     // The click comes right after the release, so the parts are rebuilt behind it.
     ["pointerup", "pointercancel"].forEach(function (name) {

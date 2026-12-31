@@ -435,14 +435,14 @@ function editorWorld() {
   const stored = { bot: { slug: "nubi", name: "Nubi", description: "Finds", access_mode: "readonly", execution_mode: "auto", updated_at: "1" }, soul: "Be kind." };
   const state = { lang: "en", isOwner: true, authenticated: true, bots: [{ ...stored.bot }], page: "botedit", dirty: {} };
   const botEditor = { slug: "", saved: null, draft: null, detail: null, refused: null, saving: false, seq: 0, seen: "", notice: "", kept: new Map() };
-  const world = { stored, state, botEditor, asked: 0, held: false, told: [], drawn: 0 };
+  const world = { stored, state, botEditor, asked: 0, held: false, told: [], errors: [], drawn: 0 };
   const parts = pageParts([
     ...BASICS, "loadBotEditor", "botFields", "botDescription", "localHalf", "listedBot", "followBot", "refreshBotEditor", "takeBotConfig", "mergeTeam",
     "keepBotEdits", "dropBotEdits", "isBotEditorDirty", "hasBotEdits", "cloneJson", "stableJson", "isRecord"
   ], {
     state, botEditor, BOT_LABELS: pageConst("BOT_LABELS"), byId: () => new FakeNode("div"), isPage: () => true, isTeamHeld: () => world.held,
     apiFetch: async () => { world.asked += 1; return { ok: true, status: 200, data: structuredClone(stored) }; },
-    buildBotEditor: () => { world.drawn += 1; }, tellNotice: (text) => world.told.push(text), showEditorError: () => {}
+    buildBotEditor: () => { world.drawn += 1; }, tellNotice: (text) => world.told.push(text), showEditorError: (text) => world.errors.push(text)
   });
   const change = (more) => { Object.assign(stored.bot, more, { updated_at: stored.bot.updated_at + "1" }); state.bots = [{ ...stored.bot }]; };
   const live = async () => { parts.page.followBot(); await new Promise(setImmediate); };
@@ -489,6 +489,15 @@ test("the open editor follows a bot that is changed elsewhere, and keeps what th
   w.held = false;
   await w.live();
   assert.equal(botEditor.draft.access_mode, "worktree-write");
+
+  // Removed: nothing is unsaved any more, and what was typed is still there.
+  w.state.bots = [];
+  await w.live();
+  assert.deepEqual([w.errors.at(-1), w.page.isBotEditorDirty(), botEditor.draft.name], [texts.botEditRemoved, false, "Mine"]);
+  // And there again, as when it was taken back from the store.
+  w.change({});
+  await w.live();
+  assert.deepEqual([w.errors.at(-1), w.page.isBotEditorDirty()], ["", true]);
 });
 
 test("edits of a bot wait when the session ends, and signing out forgets them", async () => {
