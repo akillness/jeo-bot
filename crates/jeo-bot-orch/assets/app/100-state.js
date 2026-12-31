@@ -58,6 +58,7 @@
     rcMaxHops: byId("rc-max-hops"),
     rcMaxTurns: byId("rc-max-turns"),
     rcMembersChecks: byId("rc-members-checks"),
+    rcMembersNote: byId("rc-members-note"),
     roomCreateSubmit: byId("room-create-submit"),
     channelCreateToggle: byId("channel-create-toggle"),
     ingressBanner: byId("ingress-banner"),

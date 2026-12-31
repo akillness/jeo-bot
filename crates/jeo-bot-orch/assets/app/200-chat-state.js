@@ -26,10 +26,35 @@
     return null;
   }
 
-  /* How to call a bot of this room, as an example. Only the short name works, not the shown one. */
+  /* How to call a bot of this room, as an example. The short name belongs to one bot only. */
   function roomCallExample(room) {
     const members = (room && room.members) || [];
     return atBot(members[0] || "jeo");
+  }
+
+  /* The names that more than one of these bots has, as [name, short names]. In a group such a name calls
+     nobody. A name that is also the short name of one of them calls that one. */
+  function sharedNames(slugs) {
+    const found = new Map();
+    slugs.forEach(function (slug) {
+      const name = botName(slug).trim();
+      const key = name.toLowerCase();
+      if (slugs.indexOf(key) >= 0) return;
+      if (!found.has(key)) found.set(key, [name, []]);
+      found.get(key)[1].push(slug);
+    });
+    return Array.from(found.values()).filter(function (one) { return one[1].length > 1; });
+  }
+
+  function sharedNameText(names) {
+    return names.map(function (one) { return tf("sameName", { name: one[0], bots: one[1].map(atBot).join(", ") }); }).join(" ");
+  }
+
+  /* The name of a bot among others: with its short name when another one is called the same. */
+  function nameAmong(slug, slugs) {
+    const name = botName(slug);
+    const isShared = slugs.some(function (other) { return other !== slug && botName(other).trim().toLowerCase() === name.trim().toLowerCase(); });
+    return isShared ? name + " " + atBot(slug) : name;
   }
 
   function getActiveSession() {

@@ -480,10 +480,14 @@
     flushRender();
   }
 
-  /* The message stands in the conversation. Only that nobody answers it cannot be seen there. */
+  /* The message stands in the conversation. Only that a bot does not answer it cannot be seen there. */
   function warnIfNobodyCalled(roomId, data) {
-    if (!Array.isArray(data.called) || data.called.length > 0) return;
-    showToast(tf("roomToastNobody", { bot: roomCallExample(getRoomById(roomId)) }), "warn");
+    const room = getRoomById(roomId);
+    // As they were written.
+    const written = (data.shared || []).map(function (name) { return name.toLowerCase(); });
+    const same = sharedNames((room && room.members) || []).filter(function (one) { return written.indexOf(one[0].toLowerCase()) >= 0; });
+    if (same.length > 0) showToast(sharedNameText(same), "warn");
+    else if (Array.isArray(data.called) && data.called.length === 0) showToast(tf("roomToastNobody", { bot: roomCallExample(room) }), "warn");
   }
 
   async function postRoomMessage(roomId, text, test) {
@@ -790,6 +794,7 @@
     dom.botCreateForm.addEventListener("submit", createBot);
     dom.sessionCreateForm.addEventListener("submit", createSession);
     dom.roomCreateForm.addEventListener("submit", createRoom);
+    dom.rcMembersChecks.addEventListener("change", renderSameNames);
     dom.channelCreateForm.addEventListener("submit", saveChannel);
     // The browser cannot show a problem in a field that is folded away.
     [dom.botCreateForm, dom.sessionCreateForm, dom.roomCreateForm, dom.channelCreateForm].forEach(function (form) {

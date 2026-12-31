@@ -251,12 +251,12 @@
     };
   }
 
-  function buildMemberChip(slug) {
+  function buildMemberChip(slug, members) {
     const chip = makeButton("group-member:" + slug, "", "", function () { openChat(chatKey("bot", slug)); });
     chip.className = "member-chip";
     chip.disabled = !findBot(slug);
     chip.appendChild(makeBotAvatar(slug, ""));
-    chip.appendChild(el("span", "", botName(slug)));
+    chip.appendChild(el("span", "", nameAmong(slug, members)));
     return chip;
   }
 
@@ -264,8 +264,9 @@
   function buildFleetRoomCard(rm) {
     const box = el("div", "about-parts");
     const members = el("div", "member-chips");
-    rm.members.forEach(function (slug) { members.appendChild(buildMemberChip(slug)); });
-    box.appendChild(aboutSection(t("aboutMembers"), [members]));
+    rm.members.forEach(function (slug) { members.appendChild(buildMemberChip(slug, rm.members)); });
+    const same = sharedNameText(sharedNames(rm.members));
+    box.appendChild(aboutSection(t("aboutMembers"), same ? [members, el("p", "card-note", same)] : [members]));
 
     const work = groupWork(rm);
     const card = el("div", "link-list");

@@ -12,13 +12,15 @@ const IN_PLACE = ["renderSessionsView", "reconcileChildren", "storedArchive", "l
 const HANGUL_PARTS = Object.fromEntries(["HANGUL_FIRST", "HANGUL_LAST", "HANGUL_VOWELS"].map((name) => [name, pageConst(name)]));
 const grids = () => Object.fromEntries(["sessionsFilterBar", "sessionsGrid"].map((n) => [n, new FakeNode("div")]));
 const cardOf = (s) => Object.assign(new FakeNode("div"), { sid: String(s.id) });
+const SAME_NAMES = ["sharedNames", "sharedNameText", "nameAmong", "botName", "atBot"];
+const named = (slug) => ({ slug, name: { nubi: "Nubi", mina: "Mina", "bot-1": "Mina K", "bot-2": "Mina K", "bot-3": "mina" }[slug] });
 const buttons = (node) => node.all((n) => n.tag === "button").map((n) => n.getAttribute("data-action").split(":")[0]);
 
 test("the toast after a look for new messages says what really happened, and a sent message needs none", async () => {
   const toasts = [];
   let answer = {};
-  const { page, texts } = pageParts([...BASICS, "pollChannelOnce", "warnIfNobodyCalled", "getRoomById", "roomCallExample", "atBot"], {
-    state: { executor: {}, rooms: [{ id: "r1", members: ["nubi"] }] },
+  const { page, texts } = pageParts([...BASICS, "pollChannelOnce", "warnIfNobodyCalled", "getRoomById", "roomCallExample", ...SAME_NAMES], {
+    state: { executor: {}, rooms: [{ id: "r1", members: ["nubi", "mina", "bot-1", "bot-2"] }] }, findBot: named,
     apiFetch: async () => ({ ok: true, status: 202, data: answer }),
     showToast: (text, kind) => toasts.push([text, kind])
   });
@@ -39,7 +41,37 @@ test("the toast after a look for new messages says what really happened, and a s
   assert.deepEqual(toasts, [], "the message stands in the conversation");
   page.warnIfNobodyCalled("r1", { called: [] });
   assert.equal(toasts[0][1], "warn");
-  assert.match(toasts[0][0], /nobody answers.*@nubi/);
+  assert.match(toasts.splice(0)[0][0], /nobody answers.*@nubi/);
+  // Two members have the name that was written. That is said also when somebody else answers.
+  for (const called of [[], ["nubi"]]) {
+    page.warnIfNobodyCalled("r1", { called, shared: ["MINA K"] });
+    assert.deepEqual(toasts.splice(0), [[texts.sameName.replaceAll("{name}", "Mina K").replace("{bots}", "@bot-1, @bot-2"), "warn"]]);
+  }
+});
+
+test("bots with the same name are told apart where a group is made and looked at", () => {
+  for (const lang of ["en", "ko"]) {
+    const dom = { rcMembersNote: new FakeNode("p"), rcMembersChecks: { querySelectorAll: () => chosen.map((value) => ({ value })) } };
+    let chosen = [];
+    const { page, texts } = pageParts([...CARDS, "renderSameNames", ...SAME_NAMES, "buildFleetRoomCard", "buildMemberChip"], { dom, state: {}, groupWork: () => null, findBot: named }, lang);
+    const note = (...slugs) => {
+      chosen = slugs;
+      page.renderSameNames();
+      return [dom.rcMembersNote.hidden, dom.rcMembersNote.textContent];
+    };
+    const same = texts.sameName.replaceAll("{name}", "Mina K").replace("{bots}", "@bot-1, @bot-2");
+    assert.deepEqual(note("nubi", "bot-1"), [true, ""]);
+    assert.deepEqual(note("nubi", "bot-1", "bot-2"), [false, same]);
+    assert.deepEqual(note("bot-1"), [true, ""]);
+    // "mina" is a short name too, and that one is heard.
+    assert.deepEqual(note("mina", "bot-3"), [true, ""]);
+    assert.deepEqual(["mina", "bot-3", "nubi"].map((slug) => page.nameAmong(slug, ["mina", "bot-3", "nubi"])), ["Mina @mina", "mina @bot-3", "Nubi"]);
+
+    const card = page.buildFleetRoomCard({ id: "r1", members: ["nubi", "bot-1", "bot-2"] });
+    assert.ok(card.textContent.includes(same));
+    assert.deepEqual(card.all((n) => n.className === "member-chip").map((n) => n.children.at(-1).textContent), ["Nubi", "Mina K @bot-1", "Mina K @bot-2"]);
+    assert.ok(!page.buildFleetRoomCard({ id: "r2", members: ["nubi", "bot-1"] }).textContent.includes("@bot-1"));
+  }
 });
 
 test("a change that the chat shows itself is not said again, a failure is", async () => {
@@ -737,7 +769,7 @@ test("a group shows how far its bots went since your last message", () => {
   const pass = (root, hop, status) => ({ root_human_seq: root, hop, status, to_bot: "tok" });
   const room = { id: "r1", members: ["tok"], max_hops: 4, max_turns: 12 };
   const state = { isOwner: false, activeRoomDetail: { room, messages: [message(1, 1), message(2, 1), message(3, 3), message(4, 3)], handoffs: [pass(1, 3, "done"), pass(3, 1, "done"), pass(3, 2, "running"), pass(3, 3, "capped")] } };
-  const { page, texts } = pageParts([...CARDS, "groupWork", "buildFleetRoomCard", "buildMemberChip"], { state, knownText: (prefix, word) => texts[prefix + word], findBot: () => ({}), botName: (slug) => slug });
+  const { page, texts } = pageParts([...CARDS, "groupWork", "buildFleetRoomCard", "buildMemberChip", ...SAME_NAMES], { state, knownText: (prefix, word) => texts[prefix + word], findBot: () => ({}), botName: (slug) => slug });
   const card = page.buildFleetRoomCard(room);
   assert.ok(card.textContent.includes(texts.aboutHops.replace("{a}", 2).replace("{b}", 4)));
   assert.ok(card.textContent.includes(texts.aboutTurns.replace("{a}", 2).replace("{b}", 12)), "a pass over the limit is no answer");
