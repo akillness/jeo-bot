@@ -169,6 +169,7 @@ impl PhoneState {
             self,
             Self::NotInstalled
                 | Self::NotRunning
+                | Self::Working
                 | Self::Off
                 | Self::SignedOut
                 | Self::NeedsApproval

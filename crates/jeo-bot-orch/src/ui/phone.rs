@@ -612,7 +612,7 @@ case "$1" in serve) echo '{}' ;; *) cat "$here/status.json" ;; esac
         };
 
         // The service of a computer that has just started.
-        tailscale_says("NoState", "my-mac");
+        tailscale_says("Starting", "my-mac");
         assert_eq!(after(2 * 3600), (0, false), "no phone access is saved");
         home.update_hosting_config(|config| {
             config.public_origin = Some("https://my-mac.example.ts.net".into());
@@ -628,11 +628,15 @@ case "$1" in serve) echo '{}' ;; *) cat "$here/status.json" ;; esac
         })
         .unwrap();
         assert_eq!(after(0), (1, false));
-        // Tailscale is there now, with another name. Its last answer counts for 2 seconds.
-        tailscale_says("Running", "new-mac");
+        // It takes a while. The last answer of Tailscale counts for 2 seconds.
+        tailscale_says("NoState", "my-mac");
         thread::sleep(Duration::from_millis(2100));
         assert_eq!(after(30), (1, false), "not every time");
-        assert_eq!(after(70), (3, true));
+        assert_eq!(after(70), (2, false));
+        // Tailscale is there now, with another name.
+        tailscale_says("Running", "new-mac");
+        thread::sleep(Duration::from_millis(2100));
+        assert_eq!(after(140), (4, true));
 
         // From here on once an hour is enough, and never while the owner changes something.
         let looked_at = || ui_state.phone.desk().last.as_ref().map(|(at, _)| *at);
