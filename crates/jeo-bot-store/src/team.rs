@@ -1250,16 +1250,10 @@ impl StateDb {
                 "device lifetime must be {MIN_DEVICE_TTL_DAYS} to {MAX_DEVICE_TTL_DAYS} days"
             )));
         }
-        let label = redact_and_collapse_single_line(&strip_ansi_bidi_and_controls(label));
-        let label: String = label.trim().chars().take(MAX_DEVICE_LABEL_CHARS).collect();
         let now = Utc::now();
         let device = PairedDevice {
             id: format!("dev-{}", random_hex(8)?),
-            label: if label.is_empty() {
-                "device".to_string()
-            } else {
-                label
-            },
+            label: device_label(label),
             created_at: iso(now),
             last_seen_at: iso(now),
             expires_at: iso(now + Duration::days(i64::from(ttl_days))),
@@ -1359,6 +1353,16 @@ impl StateDb {
         self.append_audit_event("hosting", action, None, None, json!({ "device": id }))?;
         Ok(())
     }
+}
+
+/// The name of a device the way it is stored.
+pub fn device_label(raw: &str) -> String {
+    let label = redact_and_collapse_single_line(&strip_ansi_bidi_and_controls(raw));
+    let label: String = label.trim().chars().take(MAX_DEVICE_LABEL_CHARS).collect();
+    if label.is_empty() {
+        return "device".to_string();
+    }
+    label
 }
 
 fn iso(t: DateTime<Utc>) -> String {
