@@ -11,8 +11,9 @@
 use crate::{flag_value, has_flag, positionals, validate_flags};
 use jeo_bot_bots::{ArtifactCreateRequest, BotOrchestrator, SelfUpdateRequest};
 use jeo_bot_orch::uds_host::{
-    default_host_uds_path, issue_peer_token, list_peer_tokens, revoke_peer_token, run_cell_command,
-    serve_host_uds_forever, uds_rpc_call, CellRunConfig, HostServeConfig,
+    default_host_uds_path, issue_peer_token, list_peer_tokens, resolve_peer_capture_request,
+    revoke_peer_token, run_cell_command, serve_host_uds_forever, uds_rpc_call, CellRunConfig,
+    HostServeConfig,
 };
 use jeo_bot_policy::{
     validate_env_var_name, CONNECTOR_PEER_METHODS, READONLY_PEER_METHODS, UDS_DEFAULT_TTL_SECS,
@@ -120,7 +121,7 @@ pub(crate) fn handle_host(home: &BotHome, args: &[String]) -> Result<(), String>
             let tokens = list_peer_tokens(home, true).map_err(|e| e.to_string())?;
             let capture_requests = home
                 .open_db()
-                .and_then(|db| db.list_peer_capture_requests(Some("pending")))
+                .and_then(|db| db.list_pending_peer_capture_requests())
                 .unwrap_or_default();
             let ping = if let Some(var) = flag_value(rest, "--token-env") {
                 validate_env_var_name("--token-env", &var).map_err(|e| e.to_string())?;
@@ -170,7 +171,7 @@ pub(crate) fn handle_host(home: &BotHome, args: &[String]) -> Result<(), String>
                         list_peer_tokens(home, include_revoked).map_err(|e| e.to_string())?;
                     let capture_requests = home
                         .open_db()
-                        .and_then(|db| db.list_peer_capture_requests(Some("pending")))
+                        .and_then(|db| db.list_pending_peer_capture_requests())
                         .unwrap_or_default();
                     let out = json!({
                         "roles": {
@@ -271,8 +272,41 @@ pub(crate) fn handle_host(home: &BotHome, args: &[String]) -> Result<(), String>
                 )),
             }
         }
+        "capture-resolve" => {
+            validate_flags(rest, &["--dismiss", "--json"], &["--id"])?;
+            let id = flag_value(rest, "--id")
+                .or_else(|| positionals(rest).into_iter().next())
+                .ok_or_else(|| {
+                    "usage: jeo-bot host capture-resolve <id> [--dismiss] [--json]".to_string()
+                })?;
+            let status = if has_flag(rest, "--dismiss") {
+                "dismissed"
+            } else {
+                "resolved"
+            };
+            let resolved =
+                resolve_peer_capture_request(home, &id, status).map_err(|e| e.to_string())?;
+            if has_flag(rest, "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": resolved,
+                        "id": id,
+                        "status": status,
+                        "resolved": resolved,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!("Capture request {id} -> {status}: {resolved}");
+            }
+            if !resolved {
+                return Err(format!("pending capture request '{id}' not found"));
+            }
+            Ok(())
+        }
         other => Err(format!(
-            "unknown host subcommand '{other}' (expected: serve, status, acl)"
+            "unknown host subcommand '{other}' (expected: serve, status, acl, capture-resolve)"
         )),
     }
 }

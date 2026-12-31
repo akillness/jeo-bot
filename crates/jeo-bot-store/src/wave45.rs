@@ -1561,6 +1561,43 @@ impl StateDb {
         )?)
     }
 
+    /// P3-L6: Counts unexpired `pending` Sentinel approvals owned by active (unrevoked, unexpired)
+    /// `peer_acl_tokens` rows (filtered to `peer_token_id` when `Some`).
+    pub fn count_pending_sentinel_approvals_for_peer_token(
+        &self,
+        peer_token_id: Option<&str>,
+    ) -> Result<usize, StoreError> {
+        let _ = self.expire_stale_sentinel_approvals()?;
+        let now = chrono::Utc::now();
+        let filter_id = peer_token_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut stmt = self.conn.prepare(
+            "SELECT t.revoked, t.revoked_at, t.expires_at
+             FROM sentinel_approvals a
+             JOIN peer_acl_tokens t ON t.id = a.session_id
+             WHERE a.status = 'pending' AND (?1 IS NULL OR a.session_id = ?1)",
+        )?;
+        let rows = stmt.query_map(params![filter_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)? != 0,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut count = 0usize;
+        for r in rows {
+            let (revoked, revoked_at, expires_at) = r?;
+            if crate::wave5a::is_peer_token_active(
+                revoked,
+                revoked_at.as_deref(),
+                expires_at.as_deref(),
+                now,
+            ) {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     pub fn list_sentinel_approvals(
         &self,
         status: Option<ApprovalDecisionStatus>,

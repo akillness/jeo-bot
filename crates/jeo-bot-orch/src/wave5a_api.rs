@@ -9,7 +9,8 @@
 //!   `GET /api/ui/files/download`, `POST /api/ui/files/delete`
 
 use crate::uds_host::{
-    default_host_uds_path, issue_peer_token, list_peer_tokens, revoke_peer_token,
+    default_host_uds_path, issue_peer_token, list_peer_tokens, resolve_peer_capture_request,
+    revoke_peer_token,
 };
 use jeo_bot_bots::{ArtifactCreateRequest, BotOrchestrator, SelfUpdateRequest};
 use jeo_bot_policy::{
@@ -67,6 +68,7 @@ pub(crate) fn is_wave5a_route(path: &str) -> bool {
             "/host/status"
                 | "/host/acl/issue"
                 | "/host/acl/revoke"
+                | "/host/captures/resolve"
                 | "/backup/status"
                 | "/backup/create"
                 | "/backup/verify"
@@ -92,6 +94,7 @@ pub(crate) fn is_wave5a_post_route(path: &str) -> bool {
         rest,
         "/host/acl/issue"
             | "/host/acl/revoke"
+            | "/host/captures/resolve"
             | "/backup/create"
             | "/backup/verify"
             | "/self-update/check"
@@ -112,6 +115,7 @@ pub(crate) fn is_wave5a_post_only_route(path: &str) -> bool {
         rest,
         "/host/acl/issue"
             | "/host/acl/revoke"
+            | "/host/captures/resolve"
             | "/backup/create"
             | "/backup/verify"
             | "/self-update/check"
@@ -282,7 +286,7 @@ pub(crate) fn handle_wave5a_request(
             let tokens = list_peer_tokens(home, true).unwrap_or_default();
             let capture_requests = home
                 .open_db()
-                .and_then(|db| db.list_peer_capture_requests(Some("pending")))
+                .and_then(|db| db.list_pending_peer_capture_requests())
                 .unwrap_or_default();
             Wave5aOutcome::Json(
                 200,
@@ -340,6 +344,38 @@ pub(crate) fn handle_wave5a_request(
             };
             match revoke_peer_token(home, id) {
                 Ok(revoked) => Wave5aOutcome::Json(200, "OK", json!({ "revoked": revoked })),
+                Err(e) => {
+                    Wave5aOutcome::Json(400, "Bad Request", json!({ "error": e.to_string() }))
+                }
+            }
+        }
+        ("POST", "/host/captures/resolve") => {
+            let v = match parse_json(body) {
+                Ok(x) => x,
+                Err(r) => return r,
+            };
+            let Some(id) = s_opt(&v, "id") else {
+                return Wave5aOutcome::Json(400, "Bad Request", json!({ "error": "missing_id" }));
+            };
+            let status = s_opt(&v, "status").unwrap_or("resolved");
+            if !matches!(status, "resolved" | "dismissed") {
+                return Wave5aOutcome::Json(
+                    400,
+                    "Bad Request",
+                    json!({ "error": "invalid_status" }),
+                );
+            }
+            match resolve_peer_capture_request(home, id, status) {
+                Ok(true) => Wave5aOutcome::Json(
+                    200,
+                    "OK",
+                    json!({ "ok": true, "id": id, "status": status, "resolved": true }),
+                ),
+                Ok(false) => Wave5aOutcome::Json(
+                    404,
+                    "Not Found",
+                    json!({ "error": "capture_request_not_found" }),
+                ),
                 Err(e) => {
                     Wave5aOutcome::Json(400, "Bad Request", json!({ "error": e.to_string() }))
                 }

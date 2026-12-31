@@ -119,6 +119,25 @@ pub fn unicode_case_fold_path(s: &str) -> String {
     out
 }
 
+/// P3-M1 / P3-L6: Fail-closed check whether a `peer_acl_tokens` row is currently active.
+pub(crate) fn is_peer_token_active(
+    revoked: bool,
+    revoked_at: Option<&str>,
+    expires_at: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if revoked || revoked_at.is_some() {
+        return false;
+    }
+    match expires_at {
+        Some(s) => match chrono::DateTime::parse_from_rfc3339(s) {
+            Ok(dt) => dt.with_timezone(&chrono::Utc) > now,
+            Err(_) => false,
+        },
+        None => true,
+    }
+}
+
 fn row_to_peer_token(row: &Row<'_>) -> rusqlite::Result<PeerTokenRecord> {
     let role_s: String = row.get(2)?;
     let role = PeerRole::from_str(&role_s).map_err(|_| {
@@ -307,12 +326,103 @@ impl StateDb {
         Ok(())
     }
 
+    pub fn expire_stale_peer_capture_requests(&self) -> Result<usize, StoreError> {
+        let now = chrono::Utc::now();
+        let cutoff = now - chrono::Duration::hours(24);
+        let now_s = now_iso();
+        let mut stale_ids = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT r.id, r.created_at, t.id, t.revoked, t.revoked_at, t.expires_at
+                 FROM peer_capture_requests r
+                 LEFT JOIN peer_acl_tokens t ON t.id = r.peer_id
+                 WHERE r.status = 'pending'",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })?;
+            for r in rows {
+                let (id, created_at, tok_id, revoked, revoked_at, expires_at) = r?;
+                let token_active = tok_id.is_some()
+                    && is_peer_token_active(
+                        revoked.unwrap_or(1) != 0,
+                        revoked_at.as_deref(),
+                        expires_at.as_deref(),
+                        now,
+                    );
+                let fresh_24h = chrono::DateTime::parse_from_rfc3339(&created_at)
+                    .is_ok_and(|dt| dt.with_timezone(&chrono::Utc) > cutoff);
+                if !token_active || !fresh_24h {
+                    stale_ids.push(id);
+                }
+            }
+        }
+        let mut expired = 0usize;
+        for id in stale_ids {
+            expired += self.conn.execute(
+                "UPDATE peer_capture_requests
+                 SET status = 'expired', resolved_at = COALESCE(resolved_at, ?2)
+                 WHERE id = ?1 AND status = 'pending'",
+                params![id, now_s],
+            )?;
+        }
+        Ok(expired)
+    }
+
+    pub fn list_pending_peer_capture_requests(
+        &self,
+    ) -> Result<Vec<PeerCaptureRequestRecord>, StoreError> {
+        let _ = self.expire_stale_peer_capture_requests()?;
+        let now = chrono::Utc::now();
+        let cutoff = now - chrono::Duration::hours(24);
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, r.peer_id, r.role, r.kind, r.scope, r.space_slug, r.reason, r.status, r.created_at, r.resolved_at,
+                    t.revoked, t.revoked_at, t.expires_at
+             FROM peer_capture_requests r
+             JOIN peer_acl_tokens t ON t.id = r.peer_id
+             WHERE r.status = 'pending'
+             ORDER BY r.created_at DESC
+             LIMIT 200",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row_to_peer_capture_request(row)?,
+                row.get::<_, i64>(10)? != 0,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(12)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (rec, revoked, revoked_at, expires_at) = r?;
+            let active =
+                is_peer_token_active(revoked, revoked_at.as_deref(), expires_at.as_deref(), now);
+            let fresh_24h = chrono::DateTime::parse_from_rfc3339(&rec.created_at)
+                .is_ok_and(|dt| dt.with_timezone(&chrono::Utc) > cutoff);
+            if active && fresh_24h {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn list_peer_capture_requests(
         &self,
         status_filter: Option<&str>,
     ) -> Result<Vec<PeerCaptureRequestRecord>, StoreError> {
+        let trimmed = status_filter.map(str::trim).filter(|s| !s.is_empty());
+        if trimmed == Some("pending") {
+            return self.list_pending_peer_capture_requests();
+        }
         let mut out = Vec::new();
-        if let Some(st) = status_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(st) = trimmed {
             let mut stmt = self.conn.prepare(
                 "SELECT id, peer_id, role, kind, scope, space_slug, reason, status, created_at, resolved_at
                  FROM peer_capture_requests
@@ -340,12 +450,18 @@ impl StateDb {
     }
 
     pub fn resolve_peer_capture_request(&self, id: &str, status: &str) -> Result<bool, StoreError> {
+        let clean_status = status.trim();
+        if !matches!(clean_status, "resolved" | "dismissed") {
+            return Err(StoreError::InvalidArg(format!(
+                "invalid capture request status '{clean_status}' (expected: resolved, dismissed)"
+            )));
+        }
         let ts = now_iso();
         let n = self.conn.execute(
             "UPDATE peer_capture_requests
              SET status = ?2, resolved_at = ?3
-             WHERE id = ?1",
-            params![id, status, ts],
+             WHERE id = ?1 AND status = 'pending'",
+            params![id, clean_status, ts],
         )?;
         Ok(n > 0)
     }
@@ -354,20 +470,36 @@ impl StateDb {
         &self,
         peer_id: Option<&str>,
     ) -> Result<usize, StoreError> {
-        let count: i64 = if let Some(pid) = peer_id.map(str::trim).filter(|s| !s.is_empty()) {
-            self.conn.query_row(
-                "SELECT COUNT(*) FROM peer_capture_requests WHERE status = 'pending' AND peer_id = ?1",
-                params![pid],
-                |r| r.get(0),
-            )?
-        } else {
-            self.conn.query_row(
-                "SELECT COUNT(*) FROM peer_capture_requests WHERE status = 'pending'",
-                [],
-                |r| r.get(0),
-            )?
-        };
-        Ok(count.max(0) as usize)
+        let _ = self.expire_stale_peer_capture_requests()?;
+        let now = chrono::Utc::now();
+        let cutoff = now - chrono::Duration::hours(24);
+        let filter_pid = peer_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut stmt = self.conn.prepare(
+            "SELECT r.created_at, t.revoked, t.revoked_at, t.expires_at
+             FROM peer_capture_requests r
+             JOIN peer_acl_tokens t ON t.id = r.peer_id
+             WHERE r.status = 'pending' AND (?1 IS NULL OR r.peer_id = ?1)",
+        )?;
+        let rows = stmt.query_map(params![filter_pid], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)? != 0,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        let mut count = 0usize;
+        for r in rows {
+            let (created_at, revoked, revoked_at, expires_at) = r?;
+            let active =
+                is_peer_token_active(revoked, revoked_at.as_deref(), expires_at.as_deref(), now);
+            let fresh_24h = chrono::DateTime::parse_from_rfc3339(&created_at)
+                .is_ok_and(|dt| dt.with_timezone(&chrono::Utc) > cutoff);
+            if active && fresh_24h {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     // ---------- Artifact Builder ----------

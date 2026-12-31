@@ -37,6 +37,8 @@ pub const MAX_CAPTURE_SCOPE_CHARS: usize = 128;
 pub const MAX_CAPTURE_REASON_CHARS: usize = 512;
 pub const MAX_PENDING_CAPTURES_PER_TOKEN: usize = 16;
 pub const MAX_PENDING_CAPTURES_GLOBAL: usize = 128;
+pub const MAX_PENDING_APPROVALS_PER_TOKEN: usize = 16;
+pub const MAX_PENDING_APPROVALS_GLOBAL: usize = 128;
 pub const MAX_HOST_ACTIVITY_SUMMARY_CHARS: usize = 1024;
 const CELL_CAPTURE_CAP_BYTES: usize = 64 * 1024;
 
@@ -187,6 +189,43 @@ pub fn revoke_peer_token(home: &BotHome, id: &str) -> Result<bool, OrchError> {
             safety_verdict: "allow".to_string(),
             summary: cap_chars(
                 &format!("revoked peer token {}", id.trim()),
+                MAX_HOST_ACTIVITY_SUMMARY_CHARS,
+            ),
+            receipt_hash: None,
+        });
+    }
+    Ok(ok)
+}
+
+/// P3-M1: Owner resolution/dismissal for pending `peer_capture_requests`.
+pub fn resolve_peer_capture_request(
+    home: &BotHome,
+    id: &str,
+    status: &str,
+) -> Result<bool, OrchError> {
+    let clean_id = id.trim();
+    let clean_status = status.trim();
+    if clean_id.is_empty() {
+        return Err(OrchError::InvalidArg("missing capture request id".into()));
+    }
+    if !matches!(clean_status, "resolved" | "dismissed") {
+        return Err(OrchError::InvalidArg(format!(
+            "invalid capture request status '{clean_status}' (expected: resolved, dismissed)"
+        )));
+    }
+    let db = home.open_db()?;
+    let ok = db.resolve_peer_capture_request(clean_id, clean_status)?;
+    if ok {
+        let _ = db.append_activity_log(&NewActivityEvent {
+            space_slug: None,
+            bot_slug: None,
+            actor: "host".to_string(),
+            category: "peer_acl".to_string(),
+            action: "resolve_capture".to_string(),
+            provenance_tier: "system_internal".to_string(),
+            safety_verdict: "allow".to_string(),
+            summary: cap_chars(
+                &format!("capture request {clean_id} marked {clean_status}"),
                 MAX_HOST_ACTIVITY_SUMMARY_CHARS,
             ),
             receipt_hash: None,
@@ -350,48 +389,134 @@ mod unix_impl {
         Ok(())
     }
 
-    /// R2-M2: Poll `ps -axo pid=,ppid=,pgid=` and accumulate every descendant PID/PGID
-    /// of the cell (catches processes that later reparent to PID 1 or call `setsid()`).
-    fn snapshot_cell_processes(
+    /// P3-L2: Adaptive poll interval (50 ms initially, 250 ms up to 2 s, 1000 ms thereafter).
+    fn cell_poll_interval(elapsed: Duration) -> Duration {
+        if elapsed < Duration::from_millis(500) {
+            Duration::from_millis(50)
+        } else if elapsed < Duration::from_secs(2) {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(1)
+        }
+    }
+
+    /// P3-L3: Parse a `ps -axo pid=,ppid=,pgid=,lstart=` line keeping full `lstart` timestamp.
+    fn parse_ps_lstart_line(line: &str) -> Option<(u32, u32, u32, String)> {
+        let trimmed = line.trim();
+        let mut rest = trimmed;
+        let take_num = |s: &mut &str| -> Option<u32> {
+            let t = s.trim_start();
+            let end = t.find(char::is_whitespace)?;
+            let n = t[..end].parse::<u32>().ok()?;
+            *s = &t[end..];
+            Some(n)
+        };
+        let pid = take_num(&mut rest)?;
+        let ppid = take_num(&mut rest)?;
+        let pgid = take_num(&mut rest)?;
+        let lstart = rest.trim();
+        if pid <= 1 || lstart.is_empty() {
+            return None;
+        }
+        Some((pid, ppid, pgid, lstart.to_string()))
+    }
+
+    type LiveProcTable = BTreeMap<u32, (u32, u32, String)>;
+
+    fn read_live_process_table() -> Option<LiveProcTable> {
+        let out = Command::new("ps")
+            .env("LC_ALL", "C")
+            .args(["-axo", "pid=,ppid=,pgid=,lstart="])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let mut table = BTreeMap::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((pid, ppid, pgid, lstart)) = parse_ps_lstart_line(line) {
+                table.insert(pid, (ppid, pgid, lstart));
+            }
+        }
+        Some(table)
+    }
+
+    fn read_single_process_lstart(pid: u32) -> Option<String> {
+        let out = Command::new("ps")
+            .env("LC_ALL", "C")
+            .args(["-p", &pid.to_string(), "-o", "pid=,ppid=,pgid=,lstart="])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((p, _, _, lstart)) = parse_ps_lstart_line(line) {
+                if p == pid {
+                    return Some(lstart);
+                }
+            }
+        }
+        None
+    }
+
+    /// Cheap child check (~3.5 ms CPU vs ~15 ms for full `ps -axo`).
+    /// Returns `None` if `pgrep` is unavailable so caller falls back to full table snapshot.
+    fn has_direct_children_fast(pid: u32) -> Option<bool> {
+        let status = Command::new("pgrep")
+            .args(["-P", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .ok()?;
+        match status.code() {
+            Some(0) => Some(true),
+            Some(1) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// P3-L3: Prune exited/reused PIDs by comparing `lstart`, then expand live descendants
+    /// and retain only `tracked_pgids` that still contain a verified live tracked process.
+    fn reconcile_process_tree(
         my_pgid: u32,
-        tracked_pids: &mut BTreeSet<u32>,
+        self_pid: u32,
+        table: &LiveProcTable,
+        tracked_pids: &mut BTreeMap<u32, Option<String>>,
         tracked_pgids: &mut BTreeSet<u32>,
     ) {
-        let Ok(out) = Command::new("ps")
-            .args(["-axo", "pid=,ppid=,pgid="])
-            .output()
-        else {
-            return;
-        };
-        if !out.status.success() {
-            return;
-        }
-        let mut rows = Vec::new();
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let mut it = line.split_whitespace();
-            if let (Some(p_s), Some(pp_s), Some(pg_s)) = (it.next(), it.next(), it.next()) {
-                if let (Ok(p), Ok(pp), Ok(pg)) =
-                    (p_s.parse::<u32>(), pp_s.parse::<u32>(), pg_s.parse::<u32>())
-                {
-                    if p > 1 {
-                        rows.push((p, pp, pg));
+        // 1. Prune exited PIDs and PIDs whose start time changed (PID reuse protection!).
+        let mut next_pids = BTreeMap::new();
+        let mut rejected_pids = BTreeSet::new();
+        for (pid, expected_start) in tracked_pids.iter() {
+            if let Some((_, _, live_start)) = table.get(pid) {
+                match expected_start {
+                    Some(prev) if prev != live_start => {
+                        rejected_pids.insert(*pid);
+                        tracked_pgids.remove(pid);
+                    }
+                    _ => {
+                        next_pids.insert(*pid, Some(live_start.clone()));
                     }
                 }
             }
         }
-        let self_pid = std::process::id();
-        // Fixed-point expansion catches multi-generation forks in one snapshot.
+        *tracked_pids = next_pids;
+
+        // 2. Fixed-point expand from surviving tracked PIDs and tracked PGIDs
+        //    (catches children left in the cell's pgroup even if child_pid just exited).
         let mut changed = true;
         while changed {
             changed = false;
-            for &(p, pp, pg) in &rows {
-                if p == self_pid {
+            for (&p, &(pp, pg, ref live_start)) in table {
+                if p <= 1 || p == self_pid || rejected_pids.contains(&p) {
                     continue;
                 }
-                let in_tree = tracked_pids.contains(&pp)
+                let in_tree = tracked_pids.contains_key(&pp)
                     || (pg > 1 && pg != my_pgid && tracked_pgids.contains(&pg));
                 if in_tree {
-                    if tracked_pids.insert(p) {
+                    if let std::collections::btree_map::Entry::Vacant(e) = tracked_pids.entry(p) {
+                        e.insert(Some(live_start.clone()));
                         changed = true;
                     }
                     if pg > 1 && pg != my_pgid && tracked_pgids.insert(pg) {
@@ -400,6 +525,27 @@ mod unix_impl {
                 }
             }
         }
+
+        // 3. Prune PGIDs that no longer have any verified live tracked PID.
+        let live_pgids: BTreeSet<u32> = tracked_pids
+            .keys()
+            .filter_map(|p| table.get(p).map(|x| x.1))
+            .filter(|&pg| pg > 1 && pg != my_pgid)
+            .collect();
+        tracked_pgids.retain(|pg| live_pgids.contains(pg));
+    }
+
+    /// R2-M2 + P3-L3: Poll `ps -axo pid=,ppid=,pgid=,lstart=`, prune exited/reused PIDs,
+    /// and track verified descendant `(pid, lstart)` pairs.
+    fn snapshot_cell_processes(
+        my_pgid: u32,
+        tracked_pids: &mut BTreeMap<u32, Option<String>>,
+        tracked_pgids: &mut BTreeSet<u32>,
+    ) -> Option<LiveProcTable> {
+        let table = read_live_process_table()?;
+        let self_pid = std::process::id();
+        reconcile_process_tree(my_pgid, self_pid, &table, tracked_pids, tracked_pgids);
+        Some(table)
     }
 
     fn find_pids_with_run_id(run_id: &str) -> Vec<u32> {
@@ -472,30 +618,67 @@ mod unix_impl {
 
     fn kill_cell_descendants(
         my_pgid: u32,
-        tracked_pids: &mut BTreeSet<u32>,
+        tracked_pids: &mut BTreeMap<u32, Option<String>>,
         tracked_pgids: &mut BTreeSet<u32>,
         run_id: &str,
     ) {
         let self_pid = std::process::id();
         for pass in 0..2 {
-            snapshot_cell_processes(my_pgid, tracked_pids, tracked_pgids);
+            let Some(table) = snapshot_cell_processes(my_pgid, tracked_pids, tracked_pgids) else {
+                break;
+            };
             for pid in find_pids_with_run_id(run_id) {
-                tracked_pids.insert(pid);
-            }
-            // Kill process groups first (covers subshells and background jobs in the cell's pgroup).
-            for &pgid in tracked_pgids.iter() {
-                if pgid > 1 && pgid != my_pgid {
-                    if let Ok(raw) = i32::try_from(pgid) {
-                        let _ = killpg(Pid::from_raw(raw), Signal::SIGKILL);
+                if pid <= 1 || pid == self_pid {
+                    continue;
+                }
+                if let Some(&(_, pg, ref live_start)) = table.get(&pid) {
+                    tracked_pids.insert(pid, Some(live_start.clone()));
+                    if pg > 1 && pg != my_pgid {
+                        tracked_pgids.insert(pg);
                     }
+                } else if let Some(ls) = read_single_process_lstart(pid) {
+                    tracked_pids.insert(pid, Some(ls));
                 }
             }
-            // Kill every tracked descendant PID (covers reparented and setsid children).
-            for &pid in tracked_pids.iter().rev() {
-                if pid > 1 && pid != self_pid {
-                    if let Ok(raw) = i32::try_from(pid) {
-                        let _ = kill(Pid::from_raw(raw), Signal::SIGKILL);
+            let verified_pids: Vec<u32> = tracked_pids
+                .iter()
+                .filter_map(|(&pid, expected)| {
+                    if pid <= 1 || pid == self_pid {
+                        return None;
                     }
+                    let exp = expected.as_deref()?;
+                    let (_, _, live_start) = table.get(&pid)?;
+                    (live_start == exp).then_some(pid)
+                })
+                .collect();
+            let verified_pgids: Vec<u32> = tracked_pgids
+                .iter()
+                .copied()
+                .filter(|&pgid| {
+                    if pgid <= 1 || pgid == my_pgid {
+                        return false;
+                    }
+                    let members: Vec<u32> = table
+                        .iter()
+                        .filter_map(|(&p, &(_, pg, _))| (pg == pgid).then_some(p))
+                        .collect();
+                    !members.is_empty() && members.iter().all(|p| verified_pids.contains(p))
+                })
+                .collect();
+            if verified_pids.is_empty() && verified_pgids.is_empty() {
+                break;
+            }
+            // Kill process groups first (covers subshells and background jobs in the cell's pgroup),
+            // only when every live member matches a verified `(pid, lstart)` tracked entry.
+            for pgid in verified_pgids {
+                if let Ok(raw) = i32::try_from(pgid) {
+                    let _ = killpg(Pid::from_raw(raw), Signal::SIGKILL);
+                }
+            }
+            // Kill every verified tracked descendant PID (covers reparented and setsid children).
+            for pid in verified_pids.into_iter().rev() {
+                if let Ok(raw) = i32::try_from(pid) {
+                    let _ = kill(Pid::from_raw(raw), Signal::SIGKILL);
                 }
             }
             if pass == 0 {
@@ -810,8 +993,22 @@ mod unix_impl {
                     Ok(d) => d,
                     Err(e) => return (false, json!({ "error": e.to_string() })),
                 };
+                // P3-L6: Cap pending approvals per active token (and globally) so one cell cannot flood the queue.
+                let token_pending = db
+                    .count_pending_sentinel_approvals_for_peer_token(Some(&token.id))
+                    .unwrap_or(0);
+                let global_pending = db
+                    .count_pending_sentinel_approvals_for_peer_token(None)
+                    .unwrap_or(0);
+                if token_pending >= MAX_PENDING_APPROVALS_PER_TOKEN
+                    || global_pending >= MAX_PENDING_APPROVALS_GLOBAL
+                {
+                    return (false, json!({ "error": "approval_queue_full" }));
+                }
                 let digest = jeo_bot_policy::canonical_resource_digest(resource);
                 let ts = now_iso();
+                let expires_at = (chrono::Utc::now() + chrono::Duration::hours(24))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
                 let rec = SentinelApprovalRecord {
                     id: format!(
                         "apr_{}",
@@ -836,7 +1033,7 @@ mod unix_impl {
                     consumed: false,
                     decided_by: None,
                     decision_note: None,
-                    expires_at: None,
+                    expires_at: Some(expires_at),
                     receipt_hash: None,
                     created_at: ts.clone(),
                     updated_at: ts,
@@ -1644,19 +1841,29 @@ mod unix_impl {
             let mut child = cmd.spawn()?;
             let child_pid = child.id();
             let my_pgid = getpgrp().as_raw().max(0) as u32;
-            let mut tracked_pids = BTreeSet::new();
+            let mut tracked_pids: BTreeMap<u32, Option<String>> = BTreeMap::new();
             let mut tracked_pgids = BTreeSet::new();
-            tracked_pids.insert(child_pid);
+            tracked_pids.insert(child_pid, read_single_process_lstart(child_pid));
             if child_pid > 1 && child_pid != my_pgid {
                 tracked_pgids.insert(child_pid);
             }
             let out_cap = child.stdout.take().map(spawn_draining_reader);
             let err_cap = child.stderr.take().map(spawn_draining_reader);
             let start = Instant::now();
-            let mut last_poll = Instant::now() - Duration::from_millis(100);
+            let mut last_poll = Instant::now();
             let status = loop {
-                if last_poll.elapsed() >= Duration::from_millis(35) {
-                    snapshot_cell_processes(my_pgid, &mut tracked_pids, &mut tracked_pgids);
+                if last_poll.elapsed() >= cell_poll_interval(start.elapsed()) {
+                    let only_root =
+                        tracked_pids.len() == 1 && tracked_pids.contains_key(&child_pid);
+                    let need_full = if only_root {
+                        has_direct_children_fast(child_pid).unwrap_or(true)
+                    } else {
+                        true
+                    };
+                    if need_full {
+                        let _ =
+                            snapshot_cell_processes(my_pgid, &mut tracked_pids, &mut tracked_pgids);
+                    }
                     last_poll = Instant::now();
                 }
                 match child.try_wait()? {
@@ -2287,6 +2494,197 @@ mod unix_impl {
                 let _ = h.kill();
                 let _ = h.wait();
             }
+
+            shutdown.store(true, Ordering::Relaxed);
+            let _ = srv.join();
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn wave5a_pass4_p3_m1_l2_l3_l6_regressions() {
+            // P3-L2: Adaptive polling backoff tiers.
+            assert_eq!(
+                cell_poll_interval(Duration::from_millis(100)),
+                Duration::from_millis(50)
+            );
+            assert_eq!(
+                cell_poll_interval(Duration::from_millis(1000)),
+                Duration::from_millis(250)
+            );
+            assert_eq!(
+                cell_poll_interval(Duration::from_secs(3)),
+                Duration::from_secs(1)
+            );
+
+            // P3-L3: ps lstart parser + exited/PID-reuse pruning.
+            let parsed = parse_ps_lstart_line("  4200  4100  4200 Thu Dec 31 12:50:01 2026    ")
+                .expect("parse lstart");
+            assert_eq!(
+                parsed,
+                (4200, 4100, 4200, "Thu Dec 31 12:50:01 2026".into())
+            );
+            let mut table = LiveProcTable::new();
+            table.insert(100, (1, 100, "T1".into()));
+            table.insert(200, (100, 100, "T2".into()));
+            // PID 300 was reused with a DIFFERENT start time than tracked ("OLD_T").
+            table.insert(300, (1, 300, "NEW_T".into()));
+            let mut tracked_pids = BTreeMap::new();
+            tracked_pids.insert(100, Some("T1".into()));
+            tracked_pids.insert(300, Some("OLD_T".into()));
+            tracked_pids.insert(400, Some("GONE".into()));
+            let mut tracked_pgids = BTreeSet::new();
+            tracked_pgids.insert(100);
+            tracked_pgids.insert(300);
+            reconcile_process_tree(999, 10, &table, &mut tracked_pids, &mut tracked_pgids);
+            assert!(tracked_pids.contains_key(&100));
+            assert!(tracked_pids.contains_key(&200));
+            assert!(
+                !tracked_pids.contains_key(&300),
+                "reused PID must be pruned"
+            );
+            assert!(
+                !tracked_pids.contains_key(&400),
+                "exited PID must be pruned"
+            );
+            assert!(tracked_pgids.contains(&100));
+            assert!(!tracked_pgids.contains(&300));
+
+            // P3-M1 & P3-L6 live UDS tests.
+            let base = PathBuf::from(format!("/tmp/jw5p4{}", random_hex(4).unwrap()));
+            let home_dir = base.join("h");
+            ensure_private_dir(&base).unwrap();
+            ensure_private_dir(&home_dir).unwrap();
+            let uds = base.join("host.sock");
+            let home = BotHome::new(home_dir);
+            let orch = BotOrchestrator::new(home.clone());
+            orch.init().unwrap();
+
+            let (wk1_tok, wk1_sum) =
+                issue_peer_token(&home, PeerRole::Worker, "default", "main", "wk1", 300).unwrap();
+            let (wk2_tok, _wk2_sum) =
+                issue_peer_token(&home, PeerRole::Worker, "default", "main", "wk2", 300).unwrap();
+            let _ = &wk2_tok;
+
+            let (listener, canon_sock) = bind_host_uds_listener(&uds).unwrap();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let sd_bg = Arc::clone(&shutdown);
+            let home_bg = home.clone();
+            let sock_bg = canon_sock.clone();
+            let srv = thread::spawn(move || {
+                let _ = serve_host_uds_with_listener(home_bg, listener, sock_bg, true, sd_bg);
+            });
+
+            // P3-M1: Fill 16 pending captures on wk1 -> 17th rejected -> resolve/dismiss frees slots -> revoke clears remainder.
+            let mut cap_ids = Vec::new();
+            for idx in 0..MAX_PENDING_CAPTURES_PER_TOKEN {
+                let r = uds_rpc_call(
+                    &canon_sock,
+                    &wk1_tok,
+                    "authd.capture_request",
+                    json!({ "kind": "api_key", "scope": format!("c{idx}"), "reason": "ok" }),
+                )
+                .unwrap();
+                assert_eq!(r["ok"], true, "{r}");
+                cap_ids.push(r["result"]["request_id"].as_str().unwrap().to_string());
+            }
+            let r17 = uds_rpc_call(
+                &canon_sock,
+                &wk1_tok,
+                "authd.capture_request",
+                json!({ "kind": "api_key", "scope": "over", "reason": "ok" }),
+            )
+            .unwrap();
+            assert_eq!(r17["result"]["error"], "capture_queue_full");
+            assert!(resolve_peer_capture_request(&home, &cap_ids[0], "dismissed").unwrap());
+            let r_ok = uds_rpc_call(
+                &canon_sock,
+                &wk1_tok,
+                "authd.capture_request",
+                json!({ "kind": "api_key", "scope": "after_dismiss", "reason": "ok" }),
+            )
+            .unwrap();
+            assert_eq!(r_ok["ok"], true, "{r_ok}");
+
+            // P3-L6: Fill 16 pending approvals on wk1 -> 17th rejected -> revoking wk1 frees global slot for wk2.
+            let mut apr_ids = Vec::new();
+            for idx in 0..MAX_PENDING_APPROVALS_PER_TOKEN {
+                let r = uds_rpc_call(
+                    &canon_sock,
+                    &wk1_tok,
+                    "sentinel.request_approval",
+                    json!({ "category": "cell_op", "action": "exec", "resource": format!("r{idx}"), "summary": "s" }),
+                )
+                .unwrap();
+                assert_eq!(r["ok"], true, "{r}");
+                apr_ids.push(r["result"]["approval_id"].as_str().unwrap().to_string());
+            }
+            let a17 = uds_rpc_call(
+                &canon_sock,
+                &wk1_tok,
+                "sentinel.request_approval",
+                json!({ "category": "cell_op", "action": "exec", "resource": "over", "summary": "s" }),
+            )
+            .unwrap();
+            assert_eq!(a17["result"]["error"], "approval_queue_full");
+            // Deny one approval to free wk1 slot.
+            assert!(home
+                .open_db()
+                .unwrap()
+                .decide_sentinel_approval(
+                    &apr_ids[0],
+                    false,
+                    ApprovalScope::Once,
+                    "owner",
+                    None,
+                    None
+                )
+                .unwrap()
+                .is_some());
+            let a_ok = uds_rpc_call(
+                &canon_sock,
+                &wk1_tok,
+                "sentinel.request_approval",
+                json!({ "category": "cell_op", "action": "exec", "resource": "after_deny", "summary": "s" }),
+            )
+            .unwrap();
+            assert_eq!(a_ok["ok"], true, "{a_ok}");
+
+            // Revoke wk1 -> its pending captures immediately drop out of pending count and list.
+            assert!(revoke_peer_token(&home, &wk1_sum.id).unwrap());
+            let db = home.open_db().unwrap();
+            assert_eq!(
+                db.count_pending_peer_capture_requests(Some(&wk1_sum.id))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                db.count_pending_sentinel_approvals_for_peer_token(Some(&wk1_sum.id))
+                    .unwrap(),
+                0
+            );
+            // Backdated >24h capture on wk2 auto-expires.
+            let old_ts = (chrono::Utc::now() - chrono::Duration::hours(25))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let wk2_id = list_peer_tokens(&home, true)
+                .unwrap()
+                .into_iter()
+                .find(|t| t.label == "wk2")
+                .unwrap()
+                .id;
+            db.insert_peer_capture_request(&PeerCaptureRequestRecord {
+                id: "cap_stale25h".into(),
+                peer_id: wk2_id,
+                role: "worker".into(),
+                kind: "api_key".into(),
+                scope: "old".into(),
+                space_slug: "main".into(),
+                reason: "stale".into(),
+                status: "pending".into(),
+                created_at: old_ts,
+                resolved_at: None,
+            })
+            .unwrap();
+            assert!(db.list_pending_peer_capture_requests().unwrap().is_empty());
 
             shutdown.store(true, Ordering::Relaxed);
             let _ = srv.join();

@@ -3171,6 +3171,37 @@ export async function renderGovernanceDomain(root, ctx) {
       { label: t("hostScopeLabel"), render: (r) => el("span", { class: "mono", text: `${r.space_slug || "main"}/${r.scope || "default"}` }) },
       { label: t("hostCaptureReasonCol"), render: (r) => el("span", { text: r.reason || "" }) },
       { label: t("statusLabel"), render: (r) => createStateChip(r.status || "pending") },
+      {
+        label: t("opsLabel"),
+        render: (r) => el("div", { class: "cell-actions" }, [
+          el("button", {
+            class: "btn btn-sm btn-primary",
+            type: "button",
+            text: t("hostCaptureResolveBtn"),
+            onClick: async (e) => {
+              e.stopPropagation();
+              try {
+                await ctx.api("POST", "/api/ui/host/captures/resolve", { id: r.id, status: "resolved" });
+                showToast(t("actionOk"), "verified");
+                ctx.refreshView();
+              } catch (err) { showToast(err.message, "deny"); }
+            },
+          }),
+          el("button", {
+            class: "btn btn-sm btn-danger",
+            type: "button",
+            text: t("hostCaptureDismissBtn"),
+            onClick: async (e) => {
+              e.stopPropagation();
+              try {
+                await ctx.api("POST", "/api/ui/host/captures/resolve", { id: r.id, status: "dismissed" });
+                showToast(t("actionOk"), "verified");
+                ctx.refreshView();
+              } catch (err) { showToast(err.message, "deny"); }
+            },
+          }),
+        ]),
+      },
     ], hs.capture_requests || []),
   ]));
 }

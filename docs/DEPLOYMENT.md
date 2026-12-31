@@ -73,6 +73,7 @@ docker compose -f deploy/docker-compose.yml up -d --build
 
 - Linux: `deploy/systemd/jeo-host.service` and `deploy/systemd/jeo-cell@.service` (aligned `jeobot` user/group by default; for cross-UID separation, pass `--allow-peer-uid <uid>` or `JEO_HOST_ALLOW_PEER_UIDS=<uid>` to `jeo-host` with a `0750` group-owned socket dir and `0660` socket mode).
   - For each cell instance `%i`, create `/run/jeo-bot/cell-%i.env` (mode `0600`) containing `JEO_CELL_TOKEN=<token>` issued by `jeo-bot host acl issue`; `StateDirectory=jeo-bot/workspaces/%i` creates `/var/lib/jeo-bot/workspaces/%i` (`0700`) automatically (or pre-create it manually owned by `jeobot:jeobot`).
+  - **Descendant termination guarantee (Linux vs. macOS)**: On Linux, `bubblewrap` enforces `--unshare-pid --die-with-parent` so detached or reparented children are terminated atomically at the kernel PID-namespace level. On macOS (where Seatbelt has no unprivileged PID namespace), a child process that calls `setsid()`, clears `JEO_CELL_RUN_ID` from its environment, and whose parent exits immediately before the first adaptive process poll can escape the user-space process-tree and run-ID sweep; such a residual process remains confined by Seatbelt (`--sandbox enforce`) and its ephemeral `JEO_CELL_TOKEN` is revoked immediately when the cell exits or times out.
 - macOS: `deploy/launchd/com.jeobot.host.plist` (replace `REPLACE_WITH_USER`; logs go to `~/Library/Logs/jeo-bot/`).
 
 ## 6. Telemetry & Signed Self-Updates
