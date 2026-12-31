@@ -340,6 +340,18 @@ WantedBy=default.target
         })
     }
 
+    /// Is an installed unit for this very home?
+    pub fn names_this_home(&self, unit: &str) -> bool {
+        let home = text(&self.bot_home);
+        unit.contains(&match self.platform {
+            ServicePlatform::Launchd => format!("<string>{}</string>", xml_escape(&home)),
+            ServicePlatform::Systemd => systemd_quote(&format!("JEO_BOT_HOME={home}")),
+            ServicePlatform::WindowsTask => {
+                format!("\"JEO_BOT_HOME={}\"", home.replace('%', "%%"))
+            }
+        })
+    }
+
     fn launchd_target(&self) -> String {
         format!("gui/{}/{LAUNCHD_LABEL}", self.uid)
     }
@@ -691,6 +703,29 @@ mod tests {
         ));
         assert!(script.contains("host.log\" 2>&1\r\n"));
         assert!(!script.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn a_unit_says_which_binary_and_which_home_it_is_for() {
+        for platform in [
+            ServicePlatform::Launchd,
+            ServicePlatform::Systemd,
+            ServicePlatform::WindowsTask,
+        ] {
+            let ours = spec(platform);
+            let unit = String::from_utf8(ours.files().pop().unwrap().1).unwrap();
+            assert!(ours.names_this_binary(&unit) && ours.names_this_home(&unit));
+            let mut other = spec(platform);
+            other.exe = "/opt/jbs".into();
+            // A folder above that one, and one next to it with a longer name.
+            for home in [
+                "/Users/홍 길동/my $HOME \"q\"",
+                "/Users/홍 길동/my $HOME \"q\"/.jeo-bot-2",
+            ] {
+                other.bot_home = home.into();
+                assert!(!other.names_this_binary(&unit) && !other.names_this_home(&unit));
+            }
+        }
     }
 
     #[test]
