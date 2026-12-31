@@ -1210,10 +1210,10 @@ fn strip_ansi_and_controls(s: &str) -> Cow<'_, str> {
             out.push(ch);
             continue;
         }
-        // Persian and many emoji need the joiners. After an ASCII character one could only split
-        // a secret, and a row of them could only hide a text.
-        let before = out.chars().next_back().filter(|c| !c.is_ascii());
-        let joins = matches!(ch, '\u{200c}' | '\u{200d}') && joiner_may_follow(before);
+        // Persian and many emoji need the joiners. Elsewhere one could only split a secret or
+        // hide a text.
+        let joins =
+            matches!(ch, '\u{200c}' | '\u{200d}') && joiner_may_follow(ch, out.chars().next_back());
         if !joins && (ch == '\r' || ch.is_control() || is_invisible_or_bidi_char(ch)) {
             continue;
         }

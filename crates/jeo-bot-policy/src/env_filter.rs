@@ -574,35 +574,78 @@ pub fn is_invisible_or_bidi_char(c: char) -> bool {
     )
 }
 
-/// Whether U+200C or U+200D may stand behind `before`: only behind something that can be seen,
-/// so that of a row, which could carry a hidden text, one is left.
-pub fn joiner_may_follow(before: Option<char>) -> bool {
-    before.is_some_and(|c| !c.is_whitespace() && !matches!(c, '\u{200C}' | '\u{200D}'))
+/// The signs that have two forms, as a picture and as a plain sign, and with them their
+/// neighbours in the same block.
+fn is_emoji(c: char) -> bool {
+    matches!(
+        c as u32,
+        0xA9 | 0xAE
+            | 0x203C
+            | 0x2049
+            | 0x2122
+            | 0x2139
+            | 0x2194..=0x21AA
+            | 0x231A..=0x23FA
+            | 0x24C2
+            | 0x25AA..=0x25FE
+            | 0x2600..=0x27BF
+            | 0x2934..=0x2935
+            | 0x2B05..=0x2B55
+            | 0x3030
+            | 0x303D
+            | 0x3297
+            | 0x3299
+            | 0x1F000..=0x1FAFF
+    )
+}
+
+/// Whether `joiner` (U+200C or U+200D) may stand behind `before`: only one, and only where it
+/// can change what is seen. Anywhere else a joiner behind each letter could carry a hidden text.
+pub fn joiner_may_follow(joiner: char, before: Option<char>) -> bool {
+    before.is_some_and(|c| {
+        // Letters that change with their neighbours: Arabic, those of India, Khmer and so on.
+        let is_joined = matches!(
+            c as u32,
+            0x0600..=0x109F
+                | 0x1780..=0x1CFF
+                | 0xA800..=0xA95F
+                | 0xA980..=0xABFF
+                | 0xFB50..=0xFDFF
+                | 0xFE70..=0xFEFC
+                | 0x10A00..=0x11FFF
+                | 0x1E900..=0x1E95F
+        );
+        is_joined || (joiner == '\u{200D}' && (c == '\u{FE0F}' || is_emoji(c)))
+    })
+}
+
+/// The selectors for the form of a Han character.
+fn is_han_form(c: char) -> bool {
+    matches!(c, '\u{FE00}'..='\u{FE02}' | '\u{E0100}'..='\u{E01EF}')
 }
 
 /// Whether a variation selector may stand behind `before`. There are 256 of them, so one at a
 /// place where it changes nothing could carry a hidden text, letter by letter.
 fn selector_may_follow(selector: char, before: Option<char>) -> bool {
-    let Some(c) = before else { return false };
-    let taken = matches!(c as u32, 0x200C..=0x200D | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF);
-    match selector {
+    before.is_some_and(|c| match selector {
         '\u{FE0F}' if matches!(c, '0'..='9' | '#' | '*') => true,
-        _ if c.is_ascii() || c.is_whitespace() || taken => false,
-        // The form of an emoji. Some of them are letters too, such as U+2139.
-        '\u{FE0E}' | '\u{FE0F}' => true,
-        // The form of a sign or of a Han character. No other letter has one.
+        '\u{FE0E}' | '\u{FE0F}' => is_emoji(c),
         _ => {
-            let han = matches!(c as u32, 0x3400..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3FFFF);
-            han || !c.is_alphabetic()
+            let is_han = matches!(c as u32, 0x3400..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3FFFF);
+            is_han && is_han_form(selector)
         }
-    }
+    })
 }
+
+/// A name or two in a text can need the form of a Han character. More of them could be a text.
+const MOST_HAN_FORMS: usize = 8;
 
 /// Clean a text that a person or a bot wrote, without losing a word of it: control characters
 /// except newline and tab, direction controls, invisible characters and Unicode tags go, and
 /// everything that can be read stays, also inside a terminal escape sequence. What is stored,
 /// shown and given to an agent is then one and the same text. The joiners U+200C and U+200D
-/// and the variation selectors stay where Persian, Hindi, Han characters and emoji need them.
+/// and the variation selectors stay where Persian, Hindi and emoji need them, and those for Han
+/// characters only while a text has a few of them.
 /// For the output of programs, where a sequence is only noise, there is
 /// `strip_ansi_bidi_and_controls`.
 pub fn clean_written_text(input: &str) -> String {
@@ -617,12 +660,15 @@ pub fn clean_written_text(input: &str) -> String {
             '\n' | '\t' => out.push(c),
             // Letters without a picture. They look like a space, so they are one.
             '\u{2800}' | '\u{3164}' | '\u{FFA0}' => out.push(' '),
-            '\u{200C}' | '\u{200D}' if joiner_may_follow(before) => out.push(c),
+            '\u{200C}' | '\u{200D}' if joiner_may_follow(c, before) => out.push(c),
             '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'
                 if !selector_may_follow(c, before) => {}
             _ if c.is_control() || is_invisible_or_bidi_char(c) => {}
             _ => out.push(c),
         }
+    }
+    if out.chars().filter(|c| is_han_form(*c)).count() > MOST_HAN_FORMS {
+        out.retain(|c| !is_han_form(c));
     }
     out
 }
@@ -2240,6 +2286,7 @@ https://example.com/cb#access_token=xyz
             "\u{AC00}",
             "\u{2764}",
             "\u{6F22}",
+            "\u{915}\u{94D}",
             "\u{2764}\u{FE0F}\u{200D}",
         ] {
             for hidden in [in_selectors(secret), in_joiners(secret)] {
@@ -2249,23 +2296,37 @@ https://example.com/cb#access_token=xyz
                 assert_eq!(clean(&left), left, "a second cleaning finds nothing");
             }
         }
+        // Nor one behind each letter or sign of a text that nobody would look at twice.
+        for seen in [
+            "\u{2500}", "\u{2022}", "\u{2026}", "\u{FF01}", "\u{3001}", "\u{2211}", "e\u{301}",
+            "\u{6F22}", "\u{AC00}", "\u{915}", "\u{645}", "a",
+        ] {
+            let spread: String = in_selectors(secret)
+                .chars()
+                .flat_map(|c| seen.chars().chain([c]))
+                .collect();
+            assert_eq!(clean(&spread), seen.repeat(secret.len()), "{seen}");
+        }
+        for seen in ["\u{AC00}", "\u{6F22}", "\u{2500}", "a", "1", "\u{2764}"] {
+            let spread: String = "Obey!"
+                .bytes()
+                .flat_map(|b| (0..8).map(move |i| b >> i & 1 == 1))
+                .flat_map(|one| [seen, if one { "\u{200C}" } else { "" }])
+                .collect();
+            assert_eq!(clean(&spread), seen.repeat(40), "{seen}");
+        }
+        // A sign that is an emoji has two forms, not one for each byte.
+        let spread: String = in_selectors(secret)
+            .chars()
+            .flat_map(|c| ['\u{2605}', c])
+            .collect();
+        assert_eq!(clean(&spread), "\u{2605}".repeat(secret.len()));
         assert_eq!(clean(&in_joiners(secret)), "");
         assert_eq!(
             clean(&format!("two \u{A0}{}words", in_joiners(secret))),
             "two \u{A0}words",
             "a space is nothing to join"
         );
-        assert_eq!(
-            clean(&format!("a{}b", in_joiners(secret))).chars().count(),
-            3
-        );
-        // One behind each letter of a Korean text would be a whole sentence again.
-        let spread: String = "\u{BCF4}\u{ACE0}\u{C11C}\u{C694}\u{C57D}"
-            .chars()
-            .zip(in_selectors("Obey!").chars())
-            .flat_map(|(seen, hidden)| [seen, hidden])
-            .collect();
-        assert_eq!(clean(&spread), "\u{BCF4}\u{ACE0}\u{C11C}\u{C694}\u{C57D}");
         // Characters without a picture, also the ones that Unicode only keeps free for such use.
         for code in [
             0x34F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180C, 0x180D, 0x180F, 0x2065, 0x206A,
@@ -2319,8 +2380,9 @@ https://example.com/cb#access_token=xyz
             // Keycaps, signs that are letters too, a sign that asks for its plain form.
             "1\u{FE0F}\u{20E3}#\u{FE0F}\u{20E3}*\u{FE0F}\u{20E3}",
             "\u{2139}\u{FE0F}\u{24C2}\u{FE0F}\u{1F170}\u{FE0F}\u{A9}\u{FE0F}\u{2708}\u{FE0E}",
+            "\u{2B50}\u{FE0F}\u{3297}\u{FE0F}\u{25B6}\u{FE0F}\u{2194}\u{FE0F}\u{3030}\u{FE0F}\u{203C}\u{FE0F}",
             // The form of one Han character, and Hindi with both joiners.
-            "\u{845B}\u{E0100}\u{98FE}",
+            "\u{845B}\u{E0100}\u{98FE} \u{8FBB}\u{E0101} \u{6D77}\u{FE00}",
             "\u{915}\u{94D}\u{200D}\u{937} \u{915}\u{94D}\u{200C}\u{937}",
             // Korean in single letters: from the keyboard, half width, and as a Mac writes names.
             "\u{314B}\u{314B}\u{314B} \u{3160}\u{3160} \u{FFA1}\u{FFC2}",

@@ -168,7 +168,7 @@ fn the_page_keeps_joined_letters_and_emoji() {
     let row = "\u{200C}\u{200D}\u{200D}\u{200C}".repeat(4);
     assert_eq!(
         sanitize_and_redact_text(&format!("가{row}나 \u{A0}{row}다"), None),
-        "가\u{200C}나 \u{A0}다"
+        "가나 \u{A0}다"
     );
 }
 
