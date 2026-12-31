@@ -83,7 +83,7 @@
     if (places.length === 0 || at.indexOf(0) >= 0) return null;
     return {
       text: at[0] < 0 ? t("waitHere") : tf("waitOne", words(places[0].item)), button: t("look"),
-      look: function () { showMessage(places[0].item.run ? "run:" + places[0].item.run : "turn:" + places[0].item.id); }
+      look: function () { lookHere(places[0].item); }
     };
   }
 
@@ -98,6 +98,13 @@
     }
     if (dom.waitingText.textContent !== line.text) dom.waitingText.textContent = line.text;
     if (dom.waitingLook.textContent !== line.button) dom.waitingLook.textContent = line.button;
+  }
+
+  /* A plan can be higher than the window. Then its buttons are what is looked for. */
+  function lookHere(item) {
+    showMessage(item.run ? "run:" + item.run : "turn:" + item.id);
+    const node = answerPlace(item);
+    if (node && placeInThread(node) !== 0) node.scrollIntoView({ block: "nearest" });
   }
 
   /* To the question itself, when there is one conversation that shows it. */

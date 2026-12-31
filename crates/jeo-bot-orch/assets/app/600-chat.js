@@ -81,7 +81,7 @@
       howDone: "처리 과정",
       talking: "봇 {n}개가 이야기 중",
       talkingOne: "{bot} 봇이 쓰는 중…",
-      roomEmpty: "아직 아무도 쓰지 않았습니다. {bot}처럼 @와 봇 이름을 쓰세요. 부른 봇만 답합니다.",
+      roomEmpty: "아직 아무도 쓰지 않았습니다. {bot}처럼 @\u2060와 봇 이름을 쓰세요. 부른 봇만 답합니다.",
       roomToastStopped: "이 단체 대화의 봇들이 멈췄습니다."
     }
   };
@@ -701,6 +701,8 @@
 
     // One line, and only while the bots talk. The numbers are in "About".
     const talking = unique(handoffs.filter(function (h) { return h.status === "running" || h.status === "queued"; }).map(function (h) { return h.to_bot; }));
+    // The button to stop them goes away with the line.
+    if (talking.length === 0 && dom.roomStatusBar.contains(document.activeElement)) (isNarrow() ? dom.chatNameBtn : dom.promptInput).focus();
     dom.roomStatusBar.hidden = talking.length === 0;
     const line = talking.length === 0 ? "" : (talking.length === 1 ? tf("talkingOne", { bot: botName(talking[0]) }) : tf("talking", { n: talking.length }));
     if (renderedSigs.get(dom.roomStatusBar) !== line + room.id) {

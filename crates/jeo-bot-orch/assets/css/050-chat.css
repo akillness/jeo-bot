@@ -66,6 +66,7 @@
   overscroll-behavior: contain;
   /* The page keeps the place of the reader itself, see holdPlace(). */
   overflow-anchor: none;
+  scroll-padding-block: 14px;
   padding: 20px 16px 16px;
   background: var(--bg-surface);
 }
