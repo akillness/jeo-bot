@@ -487,7 +487,7 @@
     if (run) { focusAction("run-open:" + run); focusAction("run:" + run); }
     // A long card that became one row leaves the page far below it.
     const at = document.activeElement;
-    if (run && /^run(-open)?:/.test(at.getAttribute("data-action") || "")) at.scrollIntoView({ block: "nearest" });
+    if (run && dom.popupBody.contains(at)) at.scrollIntoView({ block: "nearest" });
     return res.ok;
   }
 
