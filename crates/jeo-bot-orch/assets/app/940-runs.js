@@ -247,8 +247,10 @@
     const actions = el("div", "creator-actions");
     const busy = teamUi.busy.has(run.id);
     if (run.state === "awaiting_approval") {
-      actions.appendChild(makeButton("run-approve:" + run.id, "btn-primary btn-sm", t("teamApprove"), function () {
-        postRun(runPath(run.id, "/approve"), {}, run.id, "");
+      // A plan can come just where a finger comes down, like the question of a task.
+      noteQuestion("plan:" + run.id);
+      actions.appendChild(makeButton("run-approve:" + run.id, "btn-primary btn-sm", t("teamApprove"), function (event) {
+        if (mayAnswer("plan:" + run.id, event)) postRun(runPath(run.id, "/approve"), {}, run.id, "");
       }, busy));
     }
     if (!over) {
@@ -369,9 +371,10 @@
     if (task && task.error_text && task.error_text !== item.error) box.appendChild(el("p", "team-why", tf("teamAskReported", { text: safeStr(task.error_text) })));
     const row = el("div", "confirm-choices");
     const key = run.id + ":" + item.ordinal;
+    noteQuestion("part:" + key);
     const answer = function (action, label, className) {
-      const btn = makeButton("answer:" + key + ":" + action, className, t(label), function () {
-        postRun(runPath(run.id, "/items/" + item.ordinal + "/resolve"), { action: action }, key, "");
+      const btn = makeButton("answer:" + key + ":" + action, className, t(label), function (event) {
+        if (mayAnswer("part:" + key, event)) postRun(runPath(run.id, "/items/" + item.ordinal + "/resolve"), { action: action }, key, "");
       }, teamUi.busy.has(key));
       row.appendChild(btn);
     };

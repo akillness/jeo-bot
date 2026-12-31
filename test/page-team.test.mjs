@@ -288,6 +288,26 @@ test("work that goes well is a row, and work that waits for the owner shows all 
   assert.deepEqual(list.children[1].all((n) => n.tag === "details").map((n) => n.open), [false, true]);
 });
 
+test("a tap that was on its way when a plan or a question came up does not answer it", () => {
+  let now = 1000;
+  const sent = [];
+  const { page } = runWorld(["buildRunCard", "buildRunItem", "buildOwnerQuestion", "noteQuestion", "mayAnswer"], {
+    QUESTION_WAIT_MS: pageConst("QUESTION_WAIT_MS"), questionsDrawn: new Map(), Date: { now: () => now }, postRun: (path) => sent.push(path.split("/").slice(-2).join("/"))
+  });
+  const cards = () => [
+    page.buildRunCard(work("a", "awaiting_approval", [part(1, "waiting")]), "chat").action("run-approve:a"),
+    page.buildRunCard(work("b", "running", [part(1, "needs_owner", { ask_owner: "no_bot" })]), "chat").action("answer:b:1:retry")
+  ];
+  const tap = (detail) => cards().forEach((button) => button.listeners.click({ detail }));
+  tap(1);
+  assert.deepEqual(sent, []);
+  tap(0);
+  assert.deepEqual(sent.splice(0), ["a/approve", "1/resolve"], "a key cannot miss like that");
+  now += 400;
+  tap(1);
+  assert.deepEqual(sent, ["a/approve", "1/resolve"], "and drawing it again does not start the wait again");
+});
+
 test("a row that turns into a card keeps the focus at its work", () => {
   const moved = [];
   const { page } = runWorld([], { focusAction: (action) => moved.push(action) });
