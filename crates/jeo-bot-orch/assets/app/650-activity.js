@@ -28,6 +28,7 @@
       toastTaskCancelled: "Stopped: task #",
       detLoading: "Loading…",
       detFailed: "This task could not be loaded.",
+      detStopped: "Why it was stopped",
       detAgain: "Try again",
       detHowNow: "How it is done",
       detAnswer: "Answer",
@@ -247,7 +248,7 @@
       actInLine: "차례를 기다림",
       actDone: "완료",
       actFailed: "실패",
-      actStopped: "중지됨",
+      actStopped: "멈춤",
       actThisBot: "이 봇: {bot}",
       actTeam: "팀 작업",
       actCount: "{name} ({n})",
@@ -267,6 +268,7 @@
       toastTaskCancelled: "멈춘 작업: #",
       detLoading: "불러오는 중…",
       detFailed: "이 작업을 불러오지 못했습니다.",
+      detStopped: "멈춘 이유",
       detAgain: "다시 시도",
       detHowNow: "처리 과정",
       detAnswer: "답변",
@@ -613,7 +615,8 @@
     return {
       title: truncate(taskTitle(task) || task.prompt || t("untitledTask"), 160),
       state: task.state === "done" ? "" : (TASK_WORDS[task.state] ? t(TASK_WORDS[task.state]) : safeStr(task.state)),
-      time: rowTime(task.updated_at || task.created_at)
+      // The newest stands first, so the time says when it was asked.
+      time: rowTime(task.created_at)
     };
   }
 
@@ -899,6 +902,12 @@
     return label ? tf("detChosen", { choice: confirmChoiceText(label) }) : "";
   }
 
+  /* Why it was stopped. "" when the owner did it: that is no news, and nothing went wrong. */
+  function stopReason(task) {
+    const text = safeStr(task.error_text);
+    return /^cancelled (from|by|via|before|during) /i.test(text) || text === I18N.ko.reasonCancelledUi ? "" : text;
+  }
+
   /* The parts of the page. Each one is built again only when it shows something else. */
   function detailParts(task) {
     const events = state.taskEventsById.get(task.id) || [];
@@ -911,8 +920,12 @@
     if (task.result_text) {
       parts.push({ key: "answer", sig: [task.result_text], build: function () { return makeSection(t("detAnswer"), el("div", "msg-body det-text", safeStr(task.result_text))); } });
     }
-    if (task.error_text) {
-      parts.push({ key: "error", sig: [task.error_text], build: function () { return makeSection(t("detError"), makeErrorNote(task.error_text)); } });
+    const stopped = task.state === "cancelled";
+    const why = stopped ? stopReason(task) : safeStr(task.error_text);
+    if (why) {
+      parts.push({ key: "why", sig: [why, stopped], build: function () {
+        return stopped ? makeSection(t("detStopped"), el("div", "msg-body det-text", why)) : makeSection(t("detError"), makeErrorNote(why));
+      } });
     }
     if (task.prompt) {
       const mine = !isTeamTask(task) && !isChannelTask(task);

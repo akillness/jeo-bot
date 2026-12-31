@@ -209,6 +209,17 @@ test("Back leads to the task of the page before, also to an old one", () => {
   assert.deepEqual([asked, drawn], [[3, 7], 2], "a page that closes asks for nothing any more");
 });
 
+test("a task that the owner stopped is not told as a mistake", () => {
+  const { page } = pageParts([...BASICS, "detailParts", "stopReason", "isTeamTask", "isChannelTask", "isTerminalState", "chosenText"], {
+    state: { lang: "en", taskEventsById: new Map() }, findBot: () => null, ownTitle: () => ""
+  });
+  const why = (state, error_text) => page.detailParts({ id: 1, state, error_text }).filter((part) => part.key === "why").map((part) => [...part.sig]);
+  const [en, ko] = ["en", "ko"].map((lang) => pageParts([], {}, lang).texts.reasonCancelledUi);
+  for (const text of [en, ko, "cancelled via confirmation choice", "cancelled by the submitter", undefined]) assert.equal(why("cancelled", text).length, 0, text);
+  assert.deepEqual([...why("cancelled", "The time of the team is over.")], [["The time of the team is over.", true]]);
+  assert.deepEqual([...why("failed", "disk full")], [["disk full", false]]);
+});
+
 test("a task that could not be loaded says so and can be asked for again", async () => {
   const state = { lang: "en", selectedTaskId: null };
   const dom = { detailEmpty: new PageNode("div") };
