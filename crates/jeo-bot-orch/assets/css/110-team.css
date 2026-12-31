@@ -10,10 +10,10 @@
 }
 
 .bot-avatar.is-xl {
-  width: 52px;
-  height: 52px;
-  border-radius: 12px;
-  font-size: 16px;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1;
+  font-size: 20px;
 }
 
 .bot-avatar-img {
@@ -29,27 +29,48 @@
   color: var(--text-muted);
 }
 
-.team-layout {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: start;
-  gap: 16px;
-}
-
-.team-column,
-.team-stack,
-.team-part,
-.team-runs {
+/* One column of parts. */
+.team-layout,
+.team-column {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 24px;
   min-width: 0;
 }
 
 .team-column.is-tight,
 .team-stack,
 .team-part {
-  gap: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.team-column.is-tight {
+  gap: 10px;
+}
+
+#team-settings,
+#team-try,
+.team-advanced {
+  gap: 16px;
+  padding: 16px;
+  border-radius: 14px;
+  box-shadow: none;
+}
+
+/* The list has a frame of its own. */
+#team-members {
+  gap: 10px;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+
+#team-members .link-list {
+  background: none;
 }
 
 .team-stack:empty {
@@ -68,8 +89,16 @@
 .team-field {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
+}
+
+/* A name looks the same above a field and beside a switch. */
+.team-field .compact-label,
+.team-switch-label {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
 }
 
 .team-field .text-input,
@@ -79,9 +108,33 @@
   min-height: 34px;
 }
 
-.team-field .msg-error {
-  margin-top: 0;
+.team-field .msg-error,
+.team-run .msg-error,
+.bot-editor-form .msg-error {
+  margin: 0;
   font-family: inherit;
+  font-size: 13px;
+}
+
+.team-run .msg-error .btn {
+  display: flex;
+  margin-top: 8px;
+}
+
+/* A number needs no whole line. */
+.team-field:has(> .team-number) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 88px;
+  align-items: center;
+  gap: 4px 14px;
+}
+
+.team-field > .team-number {
+  text-align: right;
+}
+
+.team-field:has(> .team-number) > :nth-child(n + 3) {
+  grid-column: 1 / -1;
 }
 
 .team-textarea,
@@ -93,11 +146,23 @@
 
 .team-switch {
   position: relative;
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 14px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 14px;
   cursor: pointer;
+}
+
+.team-switch-text {
+  display: contents;
+}
+
+.team-switch > input {
+  grid-area: 1 / 2;
+}
+
+.team-switch .form-hint {
+  grid-column: 1 / -1;
 }
 
 /* A click anywhere in the row switches it, except on the "i". */
@@ -110,6 +175,7 @@
 
 .team-switch .field-name {
   position: static;
+  grid-area: 1 / 1;
 }
 
 .team-switch .info {
@@ -126,26 +192,16 @@
   color: var(--text-muted);
 }
 
-.team-switch-text {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.team-switch-label {
-  font-size: 13px;
-  font-weight: 600;
-}
-
 .team-host {
   display: flex;
-  align-items: flex-start;
+  align-items: flex-end;
   gap: 12px;
 }
 
 .team-host .bot-avatar {
-  margin-top: 20px;
+  width: 44px;
+  height: 44px;
+  font-size: 15px;
 }
 
 .team-host .team-field {
@@ -155,7 +211,7 @@
 .team-jev-row {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
 }
 
 .team-inline-btn {
@@ -167,13 +223,16 @@
   display: inline-flex;
   align-items: baseline;
   gap: 6px;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-secondary);
 }
 
 .team-tone::before {
   content: "";
   flex-shrink: 0;
+  /* In the middle of the first line. */
+  align-self: flex-start;
+  margin-top: calc(0.5lh - 3.5px);
   width: 7px;
   height: 7px;
   border-radius: 50%;
@@ -242,56 +301,55 @@
   color: var(--text-secondary);
 }
 
+.team-fold-head:hover {
+  color: var(--text);
+}
+
 .team-fold[open] > .team-fold-head {
   margin-bottom: 6px;
 }
 
+.team-advanced {
+  display: block;
+  padding: 0;
+}
+
 .team-advanced-head {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 2px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 52px;
+  padding: 0 16px;
+  border-radius: 14px;
 }
 
-.team-advanced-head .form-hint {
-  grid-column: 1;
-}
-
-.team-advanced-head::after {
-  grid-column: 2;
-  grid-row: 1 / span 2;
+.team-advanced-head .form-hint:empty {
+  display: none;
 }
 
 .team-part {
-  padding: 16px 0;
+  padding: 18px 16px;
   border-top: 1px solid var(--border);
-}
-
-.team-advanced-head {
-  padding-bottom: 0;
-}
-
-.team-advanced[open] > .team-advanced-head {
-  padding-bottom: 14px;
-}
-
-.team-part:last-of-type {
-  padding-bottom: 0;
 }
 
 /* Members */
 .team-member-list {
-  display: flex;
-  flex-direction: column;
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: 14px;
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.team-member-list:empty {
+  display: none;
 }
 
 .team-member + .team-member {
   border-top: 1px solid var(--border);
 }
 
-.team-member.is-off .bot-avatar,
-.team-member.is-off .team-member-main,
+.team-member.is-off > .team-member-head > .bot-avatar,
 .team-rule.is-off .team-rule-head {
   opacity: 0.6;
 }
@@ -299,89 +357,104 @@
 .team-member-head {
   display: flex;
   align-items: center;
-  gap: 11px;
-  padding: 10px 12px;
+  gap: 12px;
+  min-height: 60px;
+  padding: 10px 16px 10px 14px;
+}
+
+.team-member-head > .bot-avatar {
+  width: 40px;
+  height: 40px;
 }
 
 .team-member-head:hover,
-.team-group-head:hover {
+.team-group-head:hover,
+.team-advanced-head:hover {
   background: var(--bg-hover);
+}
+
+.team-member-head:focus-visible,
+.work-row:focus-visible {
+  outline-offset: -2px;
 }
 
 .team-member-main {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 1px;
   flex: 1 1 auto;
   min-width: 0;
 }
 
-.team-member-name {
+.team-member-name,
+.team-member-state {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 2px 8px;
-  font-size: 13.5px;
+  gap: 0 8px;
+  font-size: 15px;
+}
+
+/* A dot between two words. At the start of a line it lies outside the box and is not seen. */
+.team-member-state,
+.work-under {
+  column-gap: 17px;
+  overflow: hidden;
+}
+
+.team-member-state .team-member-title,
+.work-word {
+  position: relative;
 }
 
 .team-member-title {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-muted);
 }
 
-.team-member-side {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 4px;
-  flex-shrink: 0;
-  max-width: 42%;
-  text-align: right;
-  word-break: keep-all;
+.team-member-state .team-member-title::before,
+.work-word + .work-word::before {
+  content: "\00b7";
+  position: absolute;
+  left: -10px;
 }
 
 .team-member-body {
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding: 6px 12px 14px;
+  gap: 16px;
+  padding: 4px 16px 16px;
 }
 
 .team-toggles {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
 .team-chips {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
 }
 
 .team-chip {
   display: inline-flex;
   align-items: center;
   max-width: 100%;
-  padding: 2px 8px;
+  padding: 3px 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius-pill);
   background: var(--bg-surface-2);
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: 13px;
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
 
 .team-chip.is-borrowed {
   border-style: dashed;
-  background: transparent;
-  color: var(--text-muted);
-}
-
-.team-chip.is-more {
-  border-color: transparent;
   background: transparent;
   color: var(--text-muted);
 }
@@ -405,7 +478,7 @@
 .team-field .team-chip-input {
   flex: 1 1 130px;
   width: auto;
-  min-height: 30px;
+  min-height: 32px;
   padding: 3px 9px;
 }
 
@@ -427,8 +500,8 @@
 .team-starter {
   display: flex;
   align-items: center;
-  gap: 11px;
-  padding: 7px 8px;
+  gap: 12px;
+  padding: 8px;
   border-radius: var(--radius-md);
   cursor: pointer;
 }
@@ -446,8 +519,8 @@
 .team-starter input,
 .team-check input {
   flex-shrink: 0;
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   margin: 0;
   accent-color: var(--accent-strong);
 }
@@ -463,12 +536,18 @@
   display: none;
 }
 
+/* Plain words, not a line of the terminal. */
+.team-try-out .msg-error {
+  font-family: inherit;
+  font-size: 13px;
+}
+
 .team-pick {
   display: flex;
   gap: 11px;
   padding: 11px 12px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: 14px;
   background: var(--bg-surface-2);
 }
 
@@ -478,7 +557,7 @@
 
 .team-why {
   margin: 0;
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.5;
   color: var(--text-muted);
 }
@@ -503,7 +582,7 @@
 }
 
 .team-compare-name {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
 }
 
@@ -516,29 +595,87 @@
   container-type: inline-size;
 }
 
-.team-runs > .team-run {
-  padding: 14px 16px;
+/* A list like the other ones: a row for each work, and the whole card for one that waits. */
+.team-runs {
   border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
+  border-radius: 14px;
   background: var(--bg-surface);
-  box-shadow: var(--shadow-card);
+  overflow: hidden;
 }
 
-.team-runs > .team-run.is-waiting {
-  border-color: var(--confirm-border);
+.team-runs:empty {
+  display: none;
+}
+
+.team-runs > * + * {
+  border-top: 1px solid var(--border);
+}
+
+.team-runs > .team-run {
+  padding: 14px 16px 16px;
+  box-shadow: inset 3px 0 0 var(--confirm);
+}
+
+.work-row {
+  gap: 14px;
+  padding: 10px 14px;
+}
+
+.work-row .chat-row-face {
+  --face: 40px;
+}
+
+.work-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.work-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.work-under {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  row-gap: 2px;
+  font-size: 13px;
+  color: var(--text-muted);
 }
 
 .team-run-head {
   display: flex;
-  align-items: flex-start;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: space-between;
-  gap: 8px 14px;
+  gap: 6px 14px;
+}
+
+/* On a page of its own. */
+#pg-run > .team-run {
+  gap: 14px;
+}
+
+.team-run-asked {
+  margin-top: -8px;
+}
+
+.team-run-none {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
 }
 
 .team-run-title {
   margin: 0;
   min-width: 0;
-  font-size: 13.5px;
+  font-size: 15px;
   font-weight: 600;
   overflow-wrap: anywhere;
   display: -webkit-box;
@@ -551,9 +688,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: flex-end;
   gap: 5px 8px;
-  flex-shrink: 0;
 }
 
 .team-steps {
@@ -651,11 +786,11 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 8px;
-  font-size: 13px;
+  font-size: 14px;
 }
 
 .team-item-title {
-  font-size: 13px;
+  font-size: 14px;
   color: var(--text);
   overflow-wrap: anywhere;
 }
@@ -665,15 +800,14 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 8px;
-  margin-top: 2px;
-  font-size: 12px;
+  margin-top: 8px;
+  font-size: 13px;
   color: var(--text-muted);
 }
 
 .team-correct .select-input {
-  padding: 3px 8px;
   max-width: 100%;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .team-ask {
@@ -685,7 +819,7 @@
   border: 1px solid var(--confirm-border);
   border-radius: var(--radius-md);
   background: var(--confirm-soft);
-  font-size: 13px;
+  font-size: 14px;
 }
 
 .team-ask p {
@@ -709,6 +843,17 @@
   width: 100%;
 }
 
+/* All of a request is there to read before the answer. */
+.team-run.is-waiting .team-run-title {
+  display: block;
+  white-space: pre-wrap;
+}
+
+.team-run .confirm-question {
+  max-height: none;
+  overflow: visible;
+}
+
 .team-run:focus:not(:focus-visible) {
   outline: none;
 }
@@ -727,24 +872,28 @@
 .team-rule {
   position: relative;
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: 12px;
 }
 
 .team-rule-head {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  min-height: 48px;
-  padding: 10px 140px 10px 12px;
+  padding: 58px 12px 12px;
 }
 
 .team-rule-bar {
   position: absolute;
-  top: 9px;
-  right: 10px;
+  top: 6px;
+  left: 12px;
+  right: 6px;
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.team-rule-bar input {
+  margin-right: auto;
 }
 
 .team-arrow {
@@ -761,6 +910,12 @@
   gap: 6px;
 }
 
+/* A long choice ends before the arrow. */
+#view-team .select-input,
+#bot-editor .select-input {
+  text-overflow: ellipsis;
+}
+
 .team-target .select-input {
   flex: 1 1 auto;
   min-width: 0;
@@ -768,28 +923,45 @@
 
 .team-group {
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: 12px;
+  overflow: hidden;
 }
 
 .team-group-head {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 9px 12px;
-  font-size: 13px;
+  min-height: 48px;
+  padding: 8px 14px 8px 12px;
+  font-size: 14px;
 }
 
+.team-group-head strong {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The faces of a group overlap a little, like in the list of chats. */
 .team-faces {
   display: flex;
-  flex: 1 1 auto;
-  gap: 3px;
+  flex-shrink: 0;
+  padding-left: 8px;
+}
+
+.team-faces .bot-avatar {
+  margin-left: -8px;
+  border: 2px solid var(--bg-surface);
+  box-sizing: content-box;
+  width: 24px;
+  height: 24px;
 }
 
 .team-checks,
 .team-faces-pick {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 4px;
+  gap: 6px;
   margin: 0;
   padding: 0;
   border: 0;
@@ -798,8 +970,10 @@
 
 .team-checks legend,
 .team-faces-pick legend {
-  margin-bottom: 5px;
+  margin-bottom: 6px;
   padding: 0;
+  font-size: 14px;
+  color: var(--text);
 }
 
 .team-check {
@@ -809,63 +983,70 @@
   padding: 5px 10px 5px 8px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  font-size: 12.5px;
+  font-size: 13px;
   cursor: pointer;
 }
 
 .team-report-line {
   margin: 0;
-  font-size: 13px;
+  font-size: 14px;
 }
-
-/* Unsaved changes stay in sight while the page scrolls. */
 
 /* Bot editor */
-
-.bot-editor-form {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
+.bot-editor-form,
 .bot-editor-body {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 18px;
   min-width: 0;
 }
 
+/* A command has a line of its own, and breaks between its words. */
+.bot-edit-command {
+  display: block;
+  margin-top: 3px;
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+}
+
+.bot-edit-command span {
+  white-space: nowrap;
+}
+
+/* The faces to choose from, five in a row. */
+.team-faces-pick {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 64px));
+  gap: 14px 16px;
+}
+
+.team-faces-pick legend {
+  margin-bottom: 10px;
+}
+
 .team-face {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
-  width: 61px;
-  padding: 6px 3px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-md);
+  position: relative;
+  display: block;
+  border-radius: 50%;
   cursor: pointer;
 }
 
 .team-face:hover {
-  background: var(--bg-hover);
+  box-shadow: 0 0 0 2px var(--bg-surface), 0 0 0 4px var(--border-strong);
 }
 
 .team-face.is-chosen {
-  border-color: var(--border-active);
-  background: var(--accent-soft);
+  box-shadow: 0 0 0 2px var(--bg-surface), 0 0 0 5px var(--accent);
 }
 
 .team-face:focus-within {
   outline: 2px solid var(--border-active);
-  outline-offset: 1px;
+  outline-offset: 7px;
 }
 
-.team-face-name {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-size: 11px;
+/* A text that is locked here looks like one that is only there to read. */
+#bot-editor .text-input:read-only {
+  background: var(--bg-surface-2);
   color: var(--text-secondary);
 }
 
@@ -874,86 +1055,28 @@
   font-size: 12px;
 }
 
-@container (max-width: 480px) {
+@container (max-width: 560px) {
   .team-steps {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px 0;
+  }
+
+  /* No arrow where a line ends. */
+  .team-step:nth-child(4)::after {
+    display: none;
   }
 
   .team-step-value {
-    /* The arrow sits next to the name, so the value may use the space below it. */
-    margin-right: -16px;
+    /* The arrow sits next to the name, so the value may use some of the space below it. */
+    margin-right: -10px;
     white-space: normal;
     word-break: keep-all;
     overflow-wrap: anywhere;
   }
-}
 
-/* The page is as wide as the popup, whatever the window is. */
-@container popup (max-width: 768px) {
-  .team-layout {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .team-jev-row {
-    gap: 0;
-  }
-
-  .team-member-head {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    gap: 6px 11px;
-  }
-
-  .team-member-head > .bot-avatar,
-  .team-member-head::after {
-    grid-row: 1 / span 2;
-  }
-
-  .team-member-side {
-    grid-column: 2;
-    flex-flow: row wrap;
-    align-items: center;
-    gap: 4px 10px;
-    max-width: none;
-    text-align: left;
-  }
-
-  .team-member-head::after {
-    grid-column: 3;
-  }
-
-  .team-run-head {
-    flex-direction: column;
-  }
-
-  .team-run-side {
-    justify-content: flex-start;
-  }
-
-  .team-rule-head {
-    padding: 58px 12px 10px;
-  }
-
-  .team-rule-bar {
-    left: 12px;
-    right: 12px;
-    top: 6px;
-  }
-
-  .team-rule-bar input {
-    margin-right: auto;
-  }
-}
-
-/* The same card of a run in the conversation */
-@media (max-width: 768px) {
-  .thread-list .team-run-head {
-    flex-direction: column;
-  }
-
-  .thread-list .team-run-side {
-    justify-content: flex-start;
+  .team-step:last-child .team-step-value {
+    margin-right: 0;
   }
 }
 
@@ -967,30 +1090,28 @@
     min-height: 44px;
   }
 
-  .team-switch {
-    align-items: center;
-  }
-
   .team-field .text-input,
   .team-field .select-input {
     min-height: 44px;
   }
 
   .team-chip-x {
-    min-width: 36px;
-    min-height: 36px;
-    margin-block: -8px;
+    min-width: 44px;
+    min-height: 44px;
+    margin: -12px -14px -12px -6px;
   }
 
   .team-chip {
     padding-block: 5px;
   }
 
-  .team-chips.is-preview .team-chip {
-    padding-block: 2px;
+  /* So that no two of these buttons lie on each other. */
+  .team-chips {
+    row-gap: 12px;
   }
 
-  .team-arrow {
+  .team-arrow,
+  .team-target .btn {
     min-width: 44px;
   }
 

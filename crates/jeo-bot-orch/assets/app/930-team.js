@@ -146,22 +146,25 @@
     };
   }
 
-  /* Change the draft. Text fields pass `false`: the page already shows what was typed. */
+  /* Change the draft. Text fields pass `false`: the page already shows what was typed. "left" comes from
+     a field while the focus goes on to the next control. The page is drawn when it has arrived there,
+     or it would be lost. */
   function editTeam(change, rebuild) {
     if (!teamUi.base) return;
     if (!teamUi.draft) teamUi.draft = cloneJson(teamUi.base);
     change(teamUi.draft);
     dropTryResult();
-    if (rebuild !== false && !state.pressedTarget) renderTeamView(true);
+    if (rebuild !== false && rebuild !== "left" && !state.pressedTarget) renderTeamView(true);
     else {
       state.dirty.team = true;
       renderTeamSaveBar();
     }
+    if (rebuild === "left") window.setTimeout(function () { if (!state.pressedTarget && teamUi.page) renderTeamView(true); }, 0);
   }
 
   /* The first thing the server would refuse, in plain words. */
   function teamProblem(cfg) {
-    if (cfg.enabled && !cfg.host_slug) return t("teamBadHost");
+    if (cfg.enabled && !cfg.host_slug) return t(state.bots.length > 0 ? "teamBadHost" : "teamBadNoBot");
     const inRange = function (value, min, max) { return Number.isInteger(value) && value >= min && value <= max; };
     for (let i = 0; i < TEAM_NUMBERS.length; i += 1) {
       const n = TEAM_NUMBERS[i];
@@ -222,7 +225,9 @@
         teamUi.loadError = "";
         teamUi.page = res.data;
         // While a save is on its way, its own answer brings the newer settings.
+        const told = teamUi.notice;
         if (!teamUi.saving) takeTeamConfig(res.data.config, "teamMerged");
+        if (teamUi.notice !== told && isPage("team")) tellNotice(teamUi.notice.text);
         res.data.runs.forEach(keepListedRun);
       }
       scheduleRender({ team: true, chat: true, sidebar: true });
@@ -240,24 +245,37 @@
     return run.items.reduce(function (last, item) { return item.updated_at > last ? item.updated_at : last; }, run.updated_at);
   }
 
+  function runStep(run) {
+    return JSON.stringify([run.state, run.updated_at, run.items.map(function (item) {
+      return [item.state, item.attempt, item.updated_at, item.worker_slug, item.owner_worker, item.acceptance];
+    })]);
+  }
+
   function isSameStep(a, b) {
-    const mark = function (run) {
-      return JSON.stringify([run.state, run.updated_at, run.items.map(function (item) {
-        return [item.state, item.attempt, item.updated_at, item.worker_slug, item.owner_worker, item.acceptance];
-      })]);
-    };
-    return mark(a) === mark(b);
+    return runStep(a) === runStep(b);
   }
 
   function keepRun(run) {
     if (!run || !run.id) return;
-    const known = teamUi.runs.get(run.id);
+    const listed = teamUi.runs.get(run.id);
+    const whole = teamUi.fullRuns.get(run.id);
+    const known = listed || whole;
     if (known && runStamp(known) > runStamp(run)) return;
-    teamUi.runs.set(run.id, run);
     if (run.cut === undefined) teamUi.fullRuns.set(run.id, run);
+    refreshOldRun(run);
+    // An old one that only a page asked for does not stand among the newest.
+    if (!listed && whole && !isRunOpen(run)) return;
+    teamUi.runs.set(run.id, run);
     if (teamUi.runs.size <= TEAM_RUNS_KEPT) return;
     const oldest = teamRunList().filter(function (r) { return !isRunOpen(r); }).pop();
     if (oldest) forgetRun(oldest.id);
+  }
+
+  /* The open chat has its own copy of its older messages. One with whole texts stays until the run goes on. */
+  function refreshOldRun(run) {
+    const old = historyOf(currentChatKey()).runs;
+    const known = old.get(run.id);
+    if (known && !(run.cut && isSameStep(known, run)) && runStamp(known) <= runStamp(run)) old.set(run.id, run);
   }
 
   function forgetRun(runId) {
@@ -271,38 +289,64 @@
     const now = teamUi.runs.get(run.id);
     const full = teamUi.fullRuns.get(run.id);
     if (!now || !full || isSameStep(now, full)) return;
-    if (now.cut) loadWholeRun(run.id, true);
+    if (now.cut) askWholeRun(run.id, now);
     else teamUi.fullRuns.delete(run.id);
   }
 
-  /* Newest first. A run whose whole text was loaded is shown whole until it changes. */
+  /* A run whose whole text was loaded is shown whole until it changes. */
+  function wholeRun(run) {
+    const full = teamUi.fullRuns.get(run.id);
+    return full && isSameStep(full, run) ? full : run;
+  }
+
+  /* Newest first. */
   function teamRunList() {
-    const list = [];
-    teamUi.runs.forEach(function (run) {
-      const full = teamUi.fullRuns.get(run.id);
-      list.push(full && isSameStep(full, run) ? full : run);
-    });
+    const list = Array.from(teamUi.runs.values()).map(wholeRun);
     list.sort(function (a, b) { return a.created_at < b.created_at ? 1 : -1; });
     return list;
   }
 
-  /* `quiet`: the page asks by itself, so a failure is not worth a message. */
+  /* Also one that is only among the older messages, or that a page asked for. `null`: not loaded yet. */
+  function findRun(runId) {
+    const run = teamUi.runs.get(runId) || historyOf(currentChatKey()).runs.get(runId);
+    return run ? wholeRun(run) : teamUi.fullRuns.get(runId) || null;
+  }
+
+  /* A page that shows a run wants its whole texts. It asks once at each step, so a failure does not
+     make it ask again and again. */
+  function askWholeRun(runId, run) {
+    if (run && !run.cut) return;
+    if (teamUi.asked.get(runId) !== (run ? runStep(run) : "")) loadWholeRun(runId, true);
+  }
+
+  /* `quiet`: the page asks by itself, so a failure is not worth a message. It stands on the card. */
   async function loadWholeRun(runId, quiet) {
+    const now = findRun(runId);
+    teamUi.asked.set(runId, now ? runStep(now) : "");
+    teamUi.lost.delete(runId);
     const res = await apiFetch("/api/ui/team/runs/" + encodeURIComponent(runId));
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (res.status === 404) forgetRun(runId);
-    if (!res.ok && !quiet) showToast(extractErrMsg(res.data, res.status), "error");
-    if (res.ok) keepRun(res.data.run);
+    if (res.ok) {
+      teamUi.asked.delete(runId);
+      // Without a place in the list it is an old one: only its page shows it.
+      if (!teamUi.runs.has(runId)) teamUi.fullRuns.set(runId, res.data.run);
+      keepRun(res.data.run);
+    } else {
+      const text = res.status === 404 ? t("teamRunGone") : extractErrMsg(res.data, res.status);
+      teamUi.lost.set(runId, text);
+      if (!quiet) showToast(text, "error");
+    }
     scheduleRender({ team: true, chat: true });
   }
 
-  /* The live payload brings the newest runs. Members, their status and the report need a reload. */
   /* The bot that leads the team while the team is on. */
   function teamHostSlug() {
     const live = teamUi.live;
     return live && live.enabled && findBot(live.host_slug) ? live.host_slug : "";
   }
 
+  /* The live payload brings the newest runs. Members, their status and the report need a reload. */
   function applyTeamLive(live) {
     if (!live || typeof live !== "object") return;
     teamUi.live = live;
@@ -329,14 +373,16 @@
     teamUi.fullRuns.clear();
     teamUi.busy.clear();
     teamUi.open.clear();
+    teamUi.asked.clear();
+    teamUi.lost.clear();
     Object.assign(teamUi, {
       page: null, live: null, base: null, draft: null, notice: null, loadError: "", saving: false,
-      inFlight: null, lastAt: 0, refreshTimer: null, allRuns: false, starters: null, tryText: "",
+      inFlight: null, lastAt: 0, refreshTimer: null, starters: null, tryText: "",
       tryResult: null, tryError: "", tryBusy: false, cancelAsk: null
     });
     clearNode(byId("team-try"));
     renderedSigs.delete(byId("team-try"));
-    dropBotEdits();
+    dropBotEdits(true);
   }
 
   async function saveTeam() {
@@ -394,7 +440,6 @@
   async function addStarters(ids) {
     if (teamUi.busy.has("starters")) return;
     teamUi.busy.add("starters");
-    renderTeamView(true);
     renderStarterBots();
     const res = await apiFetch("/api/ui/team/templates", { method: "POST", body: { ids: ids, lang: state.lang === "ko" ? "ko" : "en" } });
     teamUi.busy.delete("starters");
@@ -412,9 +457,11 @@
     }
     renderTeamView(true);
     renderStarterBots();
-    // Its button is gone. The starter host is not a member.
-    const first = teamConfig().workers.find(function (w) { return ids.indexOf(w.slug) >= 0; });
-    if (first) focusAction("fold:member:" + first.slug);
+    // Back to the team, where the new members are now.
+    const below = popup.layers[popup.layers.length - 2];
+    if (res.ok && isPage("newbot") && below && below.name === "team") backPopup();
+    // The button that was pressed may be gone.
+    else if (document.activeElement === document.body) dom.popupTitle.focus({ preventScroll: true });
   }
 
   /* --- Runs: start, answer, correct --- */
@@ -435,6 +482,12 @@
       if (okText) showToast(okText, "success");
     }
     refreshRuns();
+    // The button that was pressed is gone: go on at its run.
+    const run = res.ok ? res.data.run.id : "";
+    if (run) { focusAction("run-open:" + run); focusAction("run:" + run); }
+    // A long card that became one row leaves the page far below it.
+    const at = document.activeElement;
+    if (run && dom.popupBody.contains(at)) at.scrollIntoView({ block: "nearest" });
     return res.ok;
   }
 
@@ -462,6 +515,14 @@
     const text = teamUi.tryText.trim();
     if (!text || teamUi.tryBusy) return;
     const seq = ++teamUi.trySeq;
+    // The server would refuse settings that are not finished, in words for the terminal.
+    const problem = isTeamDirty() ? teamProblem(teamUi.draft) : "";
+    if (problem) {
+      teamUi.tryResult = null;
+      teamUi.tryError = problem;
+      renderTeamView(true);
+      return;
+    }
     teamUi.tryBusy = true;
     teamUi.tryError = "";
     renderTeamView(true);
@@ -488,6 +549,8 @@
     byId("team-try-text").value = "";
     renderTeamView(true);
     syncTryButtons();
+    // It stands right below, and on a phone that is below the edge.
+    if (isPage("team")) byId("team-runs").scrollIntoView({ block: "nearest" });
   }
 
   /* --- Plain words for what the router did --- */
@@ -723,8 +786,9 @@
   function focusAction(action, force) {
     const active = document.activeElement;
     if (!force && active && active !== document.body) return;
+    // The conversation below an open page shows the same runs, but nothing in it can take the focus.
     const next = Array.from(document.querySelectorAll("[data-action]")).find(function (node) {
-      return node.getAttribute("data-action") === action && node.offsetParent !== null;
+      return node.getAttribute("data-action") === action && node.offsetParent !== null && !node.closest("[inert]");
     });
     if (next) next.focus({ preventScroll: !force });
   }
@@ -799,14 +863,15 @@
     return e.isComposing || e.keyCode === 229;
   }
 
-  /* A list of words: each can be removed, Enter or a comma adds the typed one. */
+  /* A list of words: each can be removed, Enter or a comma adds the typed one. `onChange(list, left)`:
+     "left" when the field was left with a word in it, see editTeam(). */
   function makeChips(action, label, list, max, addLabel, onChange) {
     const wrap = el("div", "team-chips");
     wrap.setAttribute("role", "group");
     wrap.setAttribute("aria-label", label);
     // Leaving the field adds a typed word before a click on another one arrives here.
     let now = list;
-    const update = function (next) { now = next; onChange(next); };
+    const update = function (next, left) { now = next; onChange(next, left); };
     list.forEach(function (word) {
       const chip = el("span", "team-chip", word);
       const remove = el("button", "team-chip-x", "×");
@@ -822,14 +887,15 @@
       chip.appendChild(remove);
       wrap.appendChild(chip);
     });
-    if (list.length >= max) return wrap;
+    // On a paired device a list is only there to read.
+    if (list.length >= max || !state.isOwner) return wrap;
     const input = el("input", "text-input team-chip-input");
     input.type = "text";
     input.maxLength = TEAM_MAX.word * 2;
     input.placeholder = addLabel;
     input.setAttribute("aria-label", label + ": " + addLabel);
     nameControl(input, action + ":add");
-    const add = function () {
+    const add = function (left) {
       const known = now.map(function (w) { return w.toLowerCase(); });
       const fresh = [];
       input.value.split(",").forEach(function (raw) {
@@ -839,36 +905,52 @@
         fresh.push(word);
       });
       input.value = "";
-      if (fresh.length > 0) update(now.concat(fresh).slice(0, max));
+      if (fresh.length > 0) update(now.concat(fresh).slice(0, max), left);
     };
     input.addEventListener("keydown", function (e) {
       if (isImeKey(e) || (e.key !== "Enter" && e.key !== ",")) return;
       e.preventDefault();
       add();
     });
-    input.addEventListener("change", add);
+    input.addEventListener("change", function () { add("left"); });
     wrap.appendChild(input);
     return wrap;
   }
 
-  /* An expandable part that stays open across rebuilds. */
-  function makeFold(key, summary, className) {
+  /* An expandable part that stays open across rebuilds. `open`: it is open until the owner closes it. */
+  function makeFold(key, summary, className, open) {
     const fold = el("details", className);
-    fold.open = teamUi.open.has(key);
+    const shut = "shut:" + key;
+    fold.open = teamUi.open.has(key) || (Boolean(open) && !teamUi.open.has(shut));
     summary.setAttribute("data-action", "fold:" + key);
     fold.appendChild(summary);
+    let was = fold.open;
     fold.addEventListener("toggle", function () {
-      if (fold.open) teamUi.open.add(key);
-      else teamUi.open.delete(key);
+      // It also comes for a fold that was made open.
+      if (fold.open === was) return;
+      was = fold.open;
+      teamUi.open.delete(was ? shut : key);
+      if (was) teamUi.open.add(key);
+      else if (open) teamUi.open.add(shut);
     });
     return fold;
   }
 
-  function cardHead(title, side) {
+  /* `tip`: the key of its explanation. It describes `control`, or else the title itself. */
+  function cardHead(title, side, tip, control) {
     const head = el("div", "card-head");
-    head.appendChild(el("h3", "card-title", title));
+    const name = el("h3", "card-title", title);
+    head.appendChild(tip ? withTip(name, title, tip, control) : name);
     if (side) head.appendChild(side);
     return head;
+  }
+
+  /* A name and its "i" beside it. */
+  function withTip(name, text, tip, control) {
+    const row = el("div", "field-name");
+    row.appendChild(name);
+    row.appendChild(explain(control || name, text, tip));
+    return row;
   }
 
   function botOptions(slugs) {
@@ -906,14 +988,14 @@
     renderTeamSaveBar();
     if (!page) return;
     const bots = state.bots.map(function (b) { return [b.slug, b.name, b.avatar, b.access_mode, b.paused]; });
-    const openRuns = teamUi.live ? teamUi.live.active_runs : 0;
-    renderTeamPart("team-settings", [cfg.enabled, teamUi.base.enabled, cfg.host_slug, cfg.auto_delegate, cfg.use_jev, cfg.jev_mode, cfg.approval, page.jev, page.jev_elsewhere_off, bots, openRuns, teamNoAiKeys()], mine, buildTeamSettings);
-    renderTeamPart("team-members", [cfg.workers, cfg.host_slug, page.workers, page.no_coding_folder, bots, Array.from(teamUi.starters || [0]), teamUi.busy.has("starters")], mine, buildTeamMembers);
+    renderTeamPart("team-settings", [cfg.enabled, teamUi.base.enabled, cfg.host_slug, cfg.auto_delegate, cfg.use_jev, cfg.jev_mode, cfg.approval, page.jev_elsewhere_off, bots, runsThatEnd(cfg), teamNoAiKeys()], mine, buildTeamSettings);
+    renderJevStatus();
+    renderTeamPart("team-members", [cfg.workers.length, cfg.host_slug, freeBots(cfg), openStarters(cfg).length, state.isOwner], mine, buildTeamMembers);
+    renderMemberList(mine);
     renderTeamPart("team-try", [teamUi.tryResult, teamUi.tryError, teamUi.tryBusy, teamUi.busy.has("run"), teamUi.base.enabled, isTeamDirty(), page.executor_live, bots], mine, buildTeamTry);
     renderTeamRuns(mine);
     byId("team-advanced-title").textContent = t("teamAdvanced");
-    byId("team-advanced-hint").textContent = t("teamAdvancedHint");
-    renderTeamPart("team-adv-jev", [cfg.use_jev, cfg.jev_mode, cfg.min_confidence_pct, page.jev], mine, buildTeamJev);
+    renderTeamPart("team-adv-jev", [cfg.use_jev, cfg.jev_mode, cfg.min_confidence_pct, (page.jev || {}).effective], mine, buildTeamJev);
     renderTeamPart("team-adv-rules", [cfg.rules, cfg.pools, cfg.workers, cfg.host_slug, bots], mine, buildTeamRules);
     renderTeamPart("team-adv-groups", [cfg.pools, cfg.workers, bots], mine, buildTeamGroups);
     renderTeamPart("team-adv-limits", [cfg.routing, cfg.max_items, cfg.max_parallel, cfg.max_retries, cfg.item_timeout_secs, cfg.outlier, cfg.planner, cfg.synthesize, cfg.fallback_to_host, cfg.save_to_memory], mine, buildTeamLimits);
@@ -932,6 +1014,12 @@
     if (teamUi.loadError) banner("danger", t("teamLoadFailed") + " " + teamUi.loadError, retry);
     else if (!teamUi.page) box.appendChild(el("div", "empty-state", t("teamLoading")));
     if (teamUi.notice) banner(teamUi.notice.kind, teamUi.notice.text);
+  }
+
+  /* A notice stands at the top of its page. Further down it is said once in a short message. */
+  function tellNotice(text) {
+    if (dom.popupBody.scrollTop > 0) showToast(text);
+    else say(text);
   }
 
   function renderTeamSaveBar() {
@@ -959,6 +1047,21 @@
     return ["off", t("teamJevReady")];
   }
 
+  /* It changes with each answer of JEV, so only this line is written again. */
+  function renderJevStatus() {
+    const line = byId("team-jev-status");
+    const status = jevStatus(teamConfig());
+    const look = "team-tone is-" + status[0];
+    if (!line) return;
+    if (line.className !== look) line.className = look;
+    if (line.textContent !== status[1]) line.textContent = status[1];
+  }
+
+  /* Work that ends when the team is saved as off. */
+  function runsThatEnd(cfg) {
+    return !cfg.enabled && teamUi.base.enabled && teamUi.live ? teamUi.live.active_runs : 0;
+  }
+
   function toneLine(status) {
     return el("span", "team-tone is-" + status[0], status[1]);
   }
@@ -979,12 +1082,18 @@
 
   function buildTeamSettings(box) {
     const cfg = teamConfig();
+    if (!teamUi.base.enabled) box.appendChild(makeArt("team", 528, 165));
     box.appendChild(makeSwitch("team-enabled", t("teamOn"), "teamOnHint", cfg.enabled, function (on) {
       editTeam(function (c) { c.enabled = on; });
     }));
-    const openRuns = teamUi.live ? teamUi.live.active_runs : 0;
-    if (!cfg.enabled && teamUi.base.enabled && openRuns > 0) {
-      box.appendChild(el("div", "alert-banner is-warn", tf("teamOffWarn", { n: openRuns })));
+    const openRuns = runsThatEnd(cfg);
+    if (openRuns > 0) box.appendChild(el("div", "alert-banner is-warn", tf("teamOffWarn", { n: openRuns })));
+    // With no bot there is no host to choose, so the first step stands here.
+    if (state.bots.length === 0) {
+      const first = el("div", "alert-banner is-info team-banner");
+      first.appendChild(el("span", "", t("teamNoBots")));
+      if (state.isOwner) first.appendChild(makeButton("team-first-bots", "btn-primary btn-sm", t("teamNoBotsGo"), function () { openPopup("newbot"); }));
+      box.appendChild(first);
     }
     const slugs = state.bots.map(function (b) { return b.slug; });
     if (cfg.host_slug && slugs.indexOf(cfg.host_slug) < 0) slugs.unshift(cfg.host_slug);
@@ -1023,8 +1132,10 @@
         if (on && c.jev_mode === "off") c.jev_mode = "advisory";
       });
     }));
-    jevRow.appendChild(toneLine(jevStatus(cfg)));
-    if (jevOn && teamUi.page.jev_elsewhere_off) jevRow.appendChild(el("span", "form-hint", t("teamJevElsewhere")));
+    const status = toneLine(jevStatus(cfg));
+    status.id = "team-jev-status";
+    jevRow.appendChild(status);
+    if (jevOn && teamUi.page.jev_elsewhere_off) jevRow.appendChild(el("p", "form-hint", t("teamJevElsewhere")));
     box.appendChild(jevRow);
     box.appendChild(makeField(t("teamApproval"), makeSelect("team-approval", ["coding_only", "plan", "every_item"].map(function (v) {
       return [v, t("teamApproval_" + v)];
@@ -1057,11 +1168,9 @@
     const emptied = cfg.rules.filter(function (rule) { return rule.send_to.length === 0; });
     cfg.rules = cfg.rules.filter(function (rule) { return rule.send_to.length > 0; });
     emptied.forEach(function (rule) { gone.push(rule.name); });
-    if (gone.length > 0) teamUi.notice = { kind: "info", text: tf("teamRemoveAlso", { list: gone.join(", ") }) };
-  }
-
-  function isKorean(word) {
-    return /[\uac00-\ud7a3]/.test(word);
+    if (gone.length === 0) return;
+    teamUi.notice = { kind: "info", text: tf("teamRemoveAlso", { list: gone.join(", ") }) };
+    tellNotice(teamUi.notice.text);
   }
 
   function editMember(slug, change, rebuild) {
@@ -1071,24 +1180,65 @@
     }, rebuild);
   }
 
+  /* Bots that could join. */
+  function freeBots(cfg) {
+    if (cfg.workers.length >= TEAM_MAX.workers) return [];
+    return botOptions(state.bots.map(function (b) { return b.slug; }).filter(function (slug) {
+      return slug !== cfg.host_slug && !cfg.workers.some(function (w) { return w.slug === slug; });
+    }));
+  }
+
+  function openStarters(cfg) {
+    return teamUi.page.templates.filter(function (p) {
+      return p.id !== cfg.host_slug && !cfg.workers.some(function (w) { return w.slug === p.id; });
+    });
+  }
+
+  /* The list and what adds to it. The members themselves are drawn one by one. */
   function buildTeamMembers(box) {
     const cfg = teamConfig();
     const count = el("span", "group-count-pill", tf("teamMembersCount", { n: cfg.workers.length }));
-    box.appendChild(cardHead(t("teamMembers"), count));
+    box.appendChild(cardHead(t("teamMembers"), cfg.workers.length > 0 ? count : null));
     if (cfg.workers.length === 0) box.appendChild(el("p", "form-hint", t("teamMembersEmpty")));
     const list = el("div", "team-member-list");
-    cfg.workers.forEach(function (worker) { list.appendChild(buildMember(worker)); });
-    if (cfg.workers.length > 0) box.appendChild(list);
-
-    const free = state.bots.filter(function (b) {
-      return b.slug !== cfg.host_slug && !cfg.workers.some(function (w) { return w.slug === b.slug; });
-    });
-    if (cfg.workers.length < TEAM_MAX.workers && free.length > 0) {
-      box.appendChild(makeField(t("teamAddBot"), makeSelect("team-add-bot", [["", t("teamAddBotPick")]].concat(botOptions(free.map(function (b) { return b.slug; }))), "", function (slug) {
-        if (slug) editTeam(function (c) { c.workers.push(newMember(slug)); });
-      })));
+    list.id = "team-member-list";
+    box.appendChild(list);
+    renderMemberList(true);
+    // The server lets a paired device change nothing here.
+    if (!state.isOwner) return;
+    const left = openStarters(cfg).length;
+    if (left > 0) {
+      const more = makeLinkRow("team-starters", t("teamStarter"), tf("teamStarterLeft", { n: left }), function () { openPopup("newbot"); });
+      box.appendChild(makeLinkList([more]));
     }
-    buildStarters(box, cfg);
+    const free = freeBots(cfg);
+    if (free.length === 0) return;
+    box.appendChild(makeField(t("teamAddBot"), makeSelect("team-add-bot", [["", t("teamAddBotPick")]].concat(free), "", function (slug) {
+      if (slug) editTeam(function (c) { c.workers.push(newMember(slug)); });
+    })));
+  }
+
+  /* One member changes while another one is edited. A member the owner types in waits. */
+  function renderMemberList(mine) {
+    const list = byId("team-member-list");
+    if (!list) return;
+    const keyOf = function (worker) { return "member:" + worker.slug; };
+    reconcileChildren(list, teamConfig().workers, keyOf, function (worker) {
+      const card = Array.from(list.children).find(function (node) { return node.getAttribute("data-node-key") === keyOf(worker); });
+      if (mine || !card || !isTeamHeld(card)) return memberSig(worker);
+      state.dirty.team = true;
+      return renderedSigs.get(card);
+    }, buildMember);
+  }
+
+  function memberSig(worker) {
+    const page = teamUi.page;
+    const seen = page.workers.find(function (w) { return w.slug === worker.slug; }) || {};
+    const bot = findBot(worker.slug) || {};
+    return JSON.stringify([
+      state.lang, worker, memberTitle(worker), memberStatus(worker, seen.slug ? seen : null), seen.borrowed_role, seen.paused,
+      bot.name, bot.avatar, bot.access_mode || seen.access, page.no_coding_folder[worker.slug], state.isOwner, hasBotEdits(worker.slug)
+    ]);
   }
 
   /* The job title. An unchanged one of a starter bot is shown in the language of the page. */
@@ -1114,6 +1264,7 @@
     const borrowed = worker.skills.length === 0 && starter ? starter.skills : [];
     const words = worker.skills.length > 0 ? worker.skills : borrowed;
 
+    // First line: face, name, how it is. What it is good at stands in the fold.
     const summary = el("summary", "team-member-head");
     summary.appendChild(makeBotAvatar(slug, "is-lg"));
     const main = el("span", "team-member-main");
@@ -1121,21 +1272,14 @@
     name.appendChild(el("strong", "", botName(slug)));
     name.appendChild(el("span", "team-member-title", memberTitle(worker) || atBot(slug)));
     main.appendChild(name);
-    const chips = el("span", "team-chips is-preview");
-    // Words in the language of the page come first; the rest only counts.
-    const own = words.filter(function (word) { return isKorean(word) === (state.lang === "ko"); });
-    own.concat(words.filter(function (word) { return own.indexOf(word) < 0; })).slice(0, 4).forEach(function (word) {
-      chips.appendChild(el("span", "team-chip" + (borrowed.length > 0 ? " is-borrowed" : ""), word));
-    });
-    if (words.length > 4) chips.appendChild(el("span", "team-chip is-more", tf("teamMoreWords", { n: words.length - 4 })));
-    main.appendChild(chips);
-    summary.appendChild(main);
-    const side = el("span", "team-member-side");
-    side.appendChild(toneLine(memberStatus(worker, seen)));
     const access = (findBot(slug) || {}).access_mode || (seen && seen.access);
     const missing = missingForCode(access === "readonly", teamUi.page.no_coding_folder[slug]);
-    if (worker.allow_coding && !missing) side.appendChild(el("span", "meta-pill", t("teamMayChange")));
-    summary.appendChild(side);
+    const line = el("span", "team-member-state");
+    line.appendChild(toneLine(memberStatus(worker, seen)));
+    if (worker.allow_coding && !missing) line.appendChild(el("span", "team-member-title", t("teamMayChange")));
+    if (hasBotEdits(slug)) line.appendChild(el("span", "team-member-title", t("notSaved")));
+    main.appendChild(line);
+    summary.appendChild(main);
 
     const card = makeFold("member:" + slug, summary, "team-member" + (worker.enabled ? "" : " is-off"));
     const body = el("div", "team-member-body");
@@ -1160,22 +1304,28 @@
     }
 
     const skills = el("div", "team-field");
-    skills.appendChild(el("span", "compact-label", t("teamSkills")));
+    const own = makeChips(act + "skill", t("teamSkills"), worker.skills, TEAM_MAX.skills, t("teamSkillAdd"), function (list, left) {
+      editMember(slug, function (w) { w.skills = list; }, left);
+    });
+    own.id = "words-" + slug;
+    skills.appendChild(withTip(el("span", "compact-label", t("teamSkills")), t("teamSkills"), "teamSkillsHint", own));
+    if (own.childNodes.length > 0) skills.appendChild(own);
+    if (words.length === 0) skills.appendChild(el("p", "form-hint", t("teamNoSkills")));
     if (borrowed.length > 0) {
       const lent = el("div", "team-chips");
+      lent.id = "lent-" + slug;
+      lent.setAttribute("role", "group");
+      lent.setAttribute("aria-label", t("teamBorrowedName"));
       borrowed.forEach(function (word) { lent.appendChild(el("span", "team-chip is-borrowed", word)); });
-      skills.appendChild(lent);
       const row = el("div", "team-borrow");
-      row.appendChild(el("span", "form-hint", t("teamBorrowed")));
+      row.appendChild(withTip(el("span", "form-hint", t("teamBorrowedName")), t("teamBorrowedName"), "teamBorrowed", lent));
       row.appendChild(makeButton(act + "borrow", "btn-ghost btn-xs", t("teamUseThese"), function () {
         editMember(slug, function (w) { w.skills = borrowed.slice(0, TEAM_MAX.skills); });
+        focusAction(act + "skill:add");
       }));
       skills.appendChild(row);
+      skills.appendChild(lent);
     }
-    skills.appendChild(makeChips(act + "skill", t("teamSkills"), worker.skills, TEAM_MAX.skills, t("teamSkillAdd"), function (list) {
-      editMember(slug, function (w) { w.skills = list; });
-    }));
-    skills.appendChild(el("span", "form-hint", words.length === 0 ? t("teamNoSkills") : t("teamSkillsHint")));
     body.appendChild(skills);
 
     const more = makeFold("member-more:" + slug, el("summary", "team-fold-head", t("teamMoreSettings")), "team-fold");
@@ -1188,20 +1338,18 @@
     text("title", "teamTitleField", TEAM_MAX.title, 0);
     text("use_when", "teamUseWhen", TEAM_MAX.hint, 2);
     text("avoid_when", "teamAvoidWhen", TEAM_MAX.hint, 2);
-    const pair = el("div", "form-grid-2");
-    pair.appendChild(makeField(t("teamPriority"), makeNumber(act + "priority", worker.priority, 0, 10, function (value) {
+    grid.appendChild(makeField(t("teamPriority"), makeNumber(act + "priority", worker.priority, 0, 10, function (value) {
       editMember(slug, function (w) { w.priority = value; }, false);
     }), "teamPriorityHint"));
-    pair.appendChild(makeField(t("teamParallel"), makeNumber(act + "parallel", worker.max_parallel, 1, 3, function (value) {
+    grid.appendChild(makeField(t("teamParallel"), makeNumber(act + "parallel", worker.max_parallel, 1, 3, function (value) {
       editMember(slug, function (w) { w.max_parallel = value; }, false);
     })));
-    grid.appendChild(pair);
     more.appendChild(grid);
     body.appendChild(more);
 
     const actions = el("div", "creator-actions");
     if (seen && seen.paused) actions.appendChild(resumeButton(act + "resume", slug, "fold:member:" + slug));
-    actions.appendChild(makeButton(act + "edit", "btn-ghost btn-sm", t("teamEditBot"), function () { openBotEditor(slug); }));
+    actions.appendChild(makeButton(act + "edit", "btn-ghost btn-sm", t("teamEditBot") + (hasBotEdits(slug) ? " · " + t("notSaved") : ""), function () { openBotEditor(slug); }));
     actions.appendChild(makeButton(act + "remove", "btn-danger btn-sm", t("teamRemove"), function () {
       editTeam(function (c) { dropMember(c, slug); });
       focusAction("team-add-bot");
@@ -1211,17 +1359,13 @@
     return card;
   }
 
+  /* The ready-made bots, on page "newbot". */
   function buildStarters(box, cfg) {
-    const taken = function (id) {
-      return id === cfg.host_slug || cfg.workers.some(function (w) { return w.slug === id; });
-    };
-    const open = teamUi.page.templates.filter(function (p) { return !taken(p.id); });
+    const open = openStarters(cfg);
     if (open.length === 0) return;
-    if (cfg.workers.length === 0) teamUi.open.add("starters");
     const chosen = teamUi.starters || new Set(cfg.workers.length === 0 ? open.map(function (p) { return p.id; }) : []);
     const ids = open.map(function (p) { return p.id; }).filter(function (id) { return chosen.has(id); });
-    const fold = makeFold("starters", el("summary", "team-fold-head", t("teamStarter")), "team-fold");
-    fold.appendChild(el("p", "form-hint", t("teamStarterHint")));
+    box.appendChild(cardHead(t("teamStarter"), null, "teamStarterHint"));
     const grid = el("div", "team-starters");
     open.forEach(function (p) {
       const row = el("label", "team-starter");
@@ -1234,7 +1378,6 @@
         if (tick.checked) next.add(p.id);
         else next.delete(p.id);
         teamUi.starters = next;
-        renderTeamView(true);
         renderStarterBots();
       });
       row.appendChild(tick);
@@ -1249,14 +1392,12 @@
       row.appendChild(text);
       grid.appendChild(row);
     });
-    fold.appendChild(grid);
-    fold.appendChild(makeButton("starters-add", "btn-primary btn-sm team-inline-btn", tf("teamStarterAdd", { n: ids.length }), function () {
+    box.appendChild(grid);
+    box.appendChild(makeButton("starters-add", "btn-primary btn-sm team-inline-btn", tf("teamStarterAdd", { n: ids.length }), function () {
       addStarters(ids);
     }, ids.length === 0 || teamUi.busy.has("starters")));
-    box.appendChild(fold);
   }
 
-  /* The same choice on page "newbot". */
   function renderStarterBots() {
     const box = dom.starterBots;
     if (!isPage("newbot")) return;
@@ -1269,9 +1410,6 @@
 
   /* --- Try it --- */
   function buildTeamTry(box) {
-    const hint = el("p", "form-hint", t("teamTryHint"));
-    box.appendChild(cardHead(t("teamTry")));
-    box.appendChild(hint);
     const input = makeText("team-try-text", teamUi.tryText, 20000, t("teamTryPlaceholder"), function (value) {
       teamUi.tryText = value;
       dropTryResult();
@@ -1279,6 +1417,7 @@
     }, 3);
     input.id = "team-try-text";
     input.setAttribute("aria-label", t("teamTryLabel"));
+    box.appendChild(cardHead(t("teamTry"), null, "teamTryHint", input));
     input.addEventListener("keydown", function (e) {
       if (isImeKey(e) || e.key !== "Enter" || e.shiftKey) return;
       e.preventDefault();
@@ -1383,8 +1522,8 @@
 
   function buildTeamRules(box) {
     const cfg = teamConfig();
-    box.appendChild(cardHead(t("teamRules")));
-    box.appendChild(el("p", "form-hint", cfg.rules.length === 0 ? t("teamRulesEmpty") : t("teamRulesHint")));
+    box.appendChild(cardHead(t("teamRules"), null, "teamRulesHint"));
+    if (cfg.rules.length === 0) box.appendChild(el("p", "form-hint", t("teamRulesEmpty")));
     const list = el("ol", "team-rule-list");
     cfg.rules.forEach(function (rule, at) { list.appendChild(buildRule(cfg, rule, at)); });
     if (cfg.rules.length > 0) box.appendChild(list);
@@ -1420,9 +1559,10 @@
     const arrow = function (key, sign, to) {
       const btn = makeButton(act + key, "btn-ghost btn-xs team-arrow", sign, function () {
         editTeam(function (c) { moveEntry(c.rules, at, to); });
-        // Follow the rule to its new place.
+        // Follow the rule to its new place. At the end of the list this arrow is off, so go to the rule itself:
+        // the same arrow of its neighbor would take it back.
         const moved = document.querySelector("[data-action='rule:" + to + ":" + key + "']");
-        if (moved && !moved.disabled) moved.focus();
+        (moved && !moved.disabled ? moved : document.querySelector("[data-action='rule-fold:" + to + "']")).focus();
       }, to < 0 || to >= cfg.rules.length);
       btn.setAttribute("aria-label", tf(key === "up" ? "teamRuleUp" : "teamRuleDown", { name: rule.name }));
       return btn;
@@ -1444,31 +1584,30 @@
       }, false);
     })));
     if (oldName) summary.setAttribute("data-action", "rule-fold:" + at);
-    body.appendChild(el("span", "section-label", t("teamRuleWhen")));
-    body.appendChild(el("span", "form-hint", t("teamRuleWhenHint")));
+    const whenName = el("span", "section-label", t("teamRuleWhen"));
+    whenName.id = "rule-when-" + at;
+    body.appendChild(withTip(whenName, t("teamRuleWhen"), "teamRuleWhenHint"));
     const words = function (key, label) {
       const wrap = el("div", "team-field");
       wrap.appendChild(el("span", "compact-label", t(label)));
-      wrap.appendChild(makeChips(act + key, t(label), rule.when[key], TEAM_MAX.terms, t("teamSkillAdd"), function (next) {
-        edit(function (r) { r.when[key] = next; });
+      wrap.appendChild(makeChips(act + key, t(label), rule.when[key], TEAM_MAX.terms, t("teamSkillAdd"), function (next, left) {
+        edit(function (r) { r.when[key] = next; }, left);
       }));
       body.appendChild(wrap);
     };
     words("keywords", "teamRuleWords");
     words("skills", "teamRuleSkills");
-    const pair = el("div", "form-grid-2");
     const files = typeof rule.when.wants_coding === "boolean" ? (rule.when.wants_coding ? "yes" : "no") : "any";
-    pair.appendChild(makeField(t("teamRuleFiles"), makeSelect(act + "files", ["any", "yes", "no"].map(function (v) {
+    body.appendChild(makeField(t("teamRuleFiles"), makeSelect(act + "files", ["any", "yes", "no"].map(function (v) {
       return [v, t("teamRuleFiles_" + v)];
     }), files, function (value) {
       edit(function (r) { r.when.wants_coding = value === "any" ? null : value === "yes"; });
     })));
-    pair.appendChild(makeField(t("teamRuleLang"), makeSelect(act + "lang", ["any", "ko", "other"].map(function (v) {
+    body.appendChild(makeField(t("teamRuleLang"), makeSelect(act + "lang", ["any", "ko", "other"].map(function (v) {
       return [v, t("teamRuleLang_" + v)];
     }), rule.when.lang || "any", function (value) {
       edit(function (r) { r.when.lang = value === "any" ? null : value; });
     })));
-    body.appendChild(pair);
     if (isCatchAll(rule)) body.appendChild(el("p", "form-hint", t("teamRuleAlways")));
 
     body.appendChild(el("span", "section-label", t("teamRuleTo")));
@@ -1515,8 +1654,8 @@
 
   function buildTeamGroups(box) {
     const cfg = teamConfig();
-    box.appendChild(cardHead(t("teamGroups")));
-    box.appendChild(el("p", "form-hint", cfg.pools.length === 0 ? t("teamGroupsEmpty") + " " + t("teamGroupsHint") : t("teamGroupsHint")));
+    box.appendChild(cardHead(t("teamGroups"), null, "teamGroupsHint"));
+    if (cfg.pools.length === 0) box.appendChild(el("p", "form-hint", t("teamGroupsEmpty")));
     cfg.pools.forEach(function (pool, at) { box.appendChild(buildGroup(cfg, pool, at)); });
     box.appendChild(makeButton("group-add", "btn-ghost btn-sm team-inline-btn", t("teamGroupAdd"), function () {
       let place = 0;
@@ -1557,7 +1696,7 @@
         c.rules.forEach(function (rule) {
           rule.send_to = rule.send_to.map(function (to) { return to === old ? next : to; });
         });
-      });
+      }, "left");
     });
     body.appendChild(makeField(t("teamRuleName"), name));
     const members = el("fieldset", "team-checks");
@@ -1583,14 +1722,12 @@
       members.appendChild(label);
     });
     body.appendChild(members);
-    const pair = el("div", "form-grid-2");
-    pair.appendChild(makeField(t("teamShare"), sharingSelect(act + "lb", pool.lb, function (value) {
+    body.appendChild(makeField(t("teamShare"), sharingSelect(act + "lb", pool.lb, function (value) {
       edit(function (p) { p.lb = value; });
     })));
-    pair.appendChild(makeField(t("teamMaxParallel"), makeNumber(act + "parallel", pool.max_parallel, 1, 3, function (value) {
+    body.appendChild(makeField(t("teamMaxParallel"), makeNumber(act + "parallel", pool.max_parallel, 1, 3, function (value) {
       edit(function (p) { p.max_parallel = value; }, false);
     })));
-    body.appendChild(pair);
     const remove = makeButton(act + "delete", "btn-danger btn-xs team-inline-btn", t("teamDelete"), function () {
       editTeam(function (c) {
         const name = c.pools[at].name;
@@ -1626,19 +1763,17 @@
     }), cfg.planner, function (value) {
       editTeam(function (c) { c.planner = value; });
     }), cfg.planner === "rules" ? "teamPlannerRulesHint" : ""));
-    const grid = el("div", "form-grid-2");
     TEAM_NUMBERS.slice(0, 4).forEach(function (n) {
-      grid.appendChild(makeField(t(n[1]), makeNumber("team-" + n[0], cfg[n[0]], n[2], n[3], function (value) {
+      box.appendChild(makeField(t(n[1]), makeNumber("team-" + n[0], cfg[n[0]], n[2], n[3], function (value) {
         editTeam(function (c) { c[n[0]] = value; }, false);
       })));
     });
-    grid.appendChild(makeField(t("teamRestAfter"), makeNumber("team-rest-after", cfg.outlier.failures, 0, 10, function (value) {
+    box.appendChild(makeField(t("teamRestAfter"), makeNumber("team-rest-after", cfg.outlier.failures, 0, 10, function (value) {
       editTeam(function (c) { c.outlier.failures = value; }, false);
     }), "teamRestAfterHint"));
-    grid.appendChild(makeField(t("teamRestSecs"), makeNumber("team-rest-secs", cfg.outlier.rest_secs, 10, 1800, function (value) {
+    box.appendChild(makeField(t("teamRestSecs"), makeNumber("team-rest-secs", cfg.outlier.rest_secs, 10, 1800, function (value) {
       editTeam(function (c) { c.outlier.rest_secs = value; }, false);
     })));
-    box.appendChild(grid);
     [["synthesize", "teamSynthesize", ""], ["fallback_to_host", "teamFallback", ""], ["save_to_memory", "teamMemory", "teamMemoryHint"]].forEach(function (s) {
       box.appendChild(makeSwitch("team-" + s[0], t(s[1]), s[2], cfg[s[0]], function (on) {
         editTeam(function (c) { c[s[0]] = on; });
@@ -1677,8 +1812,17 @@
     // To try a request, to run it, and to answer for a run.
     looks: /^(team-(try|run|retry)|run-|item-task:|answer:|correct:|confirm-|member:[^:]+:edit$)/,
     title: function () { return t("pageTeam"); },
-    open: function () { loadTeam(); },
-    draw: function () { renderTeamView(false); },
+    open: function () {
+      // A question of the last visit, and what was answered then, is over.
+      teamUi.cancelAsk = null;
+      teamUi.open.forEach(function (key) { if (key.indexOf("acted:") === 0) teamUi.open.delete(key); });
+      loadTeam();
+    },
+    draw: function () {
+      renderTeamView(false);
+      // Back from another page: what changed meanwhile was not loaded. Right after a load this does nothing.
+      loadTeam();
+    },
     dirty: isTeamDirty,
     drop: dropTeamEdits
   };
