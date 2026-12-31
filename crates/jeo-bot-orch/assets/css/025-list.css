@@ -52,6 +52,11 @@
   flex-shrink: 0;
 }
 
+.list-search::-webkit-search-cancel-button {
+  opacity: 0.45;
+  filter: grayscale(1);
+}
+
 .list-filters {
   display: flex;
   gap: 1px;
@@ -370,11 +375,14 @@
 }
 
 .about-name {
+  max-width: 100%;
   font-size: 19px;
+  overflow-wrap: anywhere;
 }
 
 .about-text {
-  max-width: 42ch;
+  max-width: min(42ch, 100%);
+  overflow-wrap: anywhere;
   margin: 0;
   text-wrap: balance;
   color: var(--text-muted);

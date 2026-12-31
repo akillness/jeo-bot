@@ -147,7 +147,8 @@
   function buildChannelTimes(ch) {
     const listener = ch.listener || {};
     const box = el("div", "card-facts");
-    if (!state.isOwner) box.appendChild(el("p", "", channelWord(ch).text));
+    // For the owner the switch says it, and the line above why it does not work.
+    if (!state.isOwner && isChannelConnected(ch)) box.appendChild(el("p", "", channelWord(ch).text));
     if (listener.last_poll_at) box.appendChild(el("p", "", tf("aboutLastLook", { time: formatTimestamp(listener.last_poll_at, true) })));
     if (listener.last_error) box.appendChild(el("p", "msg-error", tf("aboutLastErr", { text: safeStr(listener.last_error) })));
     return box;
@@ -256,7 +257,7 @@
       list.appendChild(look);
       list.appendChild(explain(look, t("aboutPollOnce"), "sessionPollOnceHint"));
     }
-    card.appendChild(list);
+    if (list.childNodes.length > 0) card.appendChild(list);
     if (state.isOwner) card.appendChild(buildChannelMore(ch, busyWith));
     return card;
   }
