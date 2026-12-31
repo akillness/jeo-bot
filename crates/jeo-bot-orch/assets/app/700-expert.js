@@ -376,6 +376,12 @@
     return Object.keys(own).filter(function (name) { return own[name] !== jev.mode; }).map(function (name) { return [name, own[name]]; });
   }
 
+  /* The words of the settings file for what JEV is asked. One the page does not know stays as it is. */
+  function jevAskName(name) {
+    const key = "jevAsk_" + name.replace(/-/g, "_");
+    return I18N.en[key] ? t(key) : name;
+  }
+
   /* `mode` is empty as long as nobody knows it, also when the settings file cannot be read (`trouble`). */
   function buildJevMode(mode, exceptions, trouble) {
     const card = holdFocus(el("div", "glass-card jev-mode-card"), "jev-mode");
@@ -403,7 +409,7 @@
     }
     if (exceptions.length > 0) {
       card.appendChild(el("p", "jev-mode-means", t("jevExcept")));
-      card.appendChild(makeFacts(exceptions.map(function (own) { return [own[0], jevModeName(own[1])]; })));
+      card.appendChild(makeFacts(exceptions.map(function (own) { return [jevAskName(own[0]), jevModeName(own[1])]; })));
     }
     return card;
   }

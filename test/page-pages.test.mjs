@@ -402,12 +402,13 @@ test("a page for experts can be about another bot than the chat, until another c
 
 test("no JEV mode is shown as chosen as long as nobody knows it", () => {
   const state = { jevModeBusy: false };
-  const { page, texts } = pageParts([...BASICS, "buildJevMode", "jevModeName", "holdFocus", "makeFacts"], { state, document: pageDocument(), JEV_MODES: pageConst("JEV_MODES"), explain: () => new PageNode("p") });
+  const { page, texts } = pageParts([...BASICS, "buildJevMode", "jevModeName", "jevAskName", "holdFocus", "makeFacts"], { state, I18N: { en: pageParts([], {}).texts }, document: pageDocument(), JEV_MODES: pageConst("JEV_MODES"), explain: () => new PageNode("p") });
   const pressed = (mode) => page.buildJevMode(mode, [], "").querySelectorAll("[data-jev-mode]").filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.textContent);
   assert.deepEqual([pressed(""), pressed("shadow")], [[], [texts.setShadow]]);
   assert.ok(page.buildJevMode("shadow", [], "").textContent.includes(texts.jevIsShadow));
-  const own = page.buildJevMode("off", [["review", "enforce"]], "").textContent;
-  assert.ok(own.includes(texts.jevExcept) && own.includes(`review${texts.setEnforce}`), "what has a mode of its own is named");
+  const own = page.buildJevMode("off", [["route-skills", "enforce"], ["new-question", "shadow"]], "").textContent;
+  assert.ok(own.includes(texts.jevExcept) && own.includes(`${texts.jevAsk_route_skills}${texts.setEnforce}`), "what has a mode of its own is named");
+  assert.ok(own.includes(`new-question${texts.setShadow}`), "one that nobody named yet stays as it is");
   assert.ok(page.buildJevMode("", [], "line 3").textContent.endsWith(`${texts.jevUnread}line 3`));
 });
 
