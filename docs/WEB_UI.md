@@ -99,7 +99,7 @@ If the connection breaks, a line under the head says so. The page connects again
 
 ### The Message Field
 
-Write into the field at the bottom. `Enter` sends, `Shift+Enter` starts a new line. What you have typed stays in its chat when you open another one.
+Write into the field at the bottom. `Enter` sends, `Shift+Enter` starts a new line. On a phone, `Enter` starts a new line and the arrow sends. What you have typed stays in its chat when you open another one.
 
 **+** beside the field opens [options for your messages](#the--menu).
 
@@ -362,7 +362,7 @@ The number keys work while you are not writing in a field. On a computer, `Esc` 
 | `9` | Team |
 | `0` | Use on your phone |
 | `Esc` | One step back |
-| `Enter` | Send |
+| `Enter` | Send. On a phone: new line |
 | `Shift` + `Enter` | New line |
 
 In the list, the arrow keys move up and down and `Enter` opens a chat. The number keys do nothing together with `Ctrl`, `Alt`, `Cmd` or `Shift`, or while the open page has changes that are not saved.

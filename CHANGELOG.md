@@ -47,6 +47,7 @@ The number keys `1` to `9` still open the same things, and `0` is new: `1` the l
 ### Changed
 
 - **Deleting a conversation keeps the work**: The messages leave the conversation, but what the bot did is kept, and Activity shows the newest of it. Before, the old messages turned up again in the first conversation with this bot.
+- **On a phone, `Enter` makes a new line**, as in other messengers, and the arrow sends. On a computer, `Enter` still sends.
 - **Your own tunnel still works.** Its address and the switches for scheduled jobs and channels are now under **Use on your phone** > **Other ways to connect**. Your devices are on the page **Use on your phone** itself.
 - **The page says why it lost JeoBts** and tries again by itself. It tells you what to do when a phone has no connection, when JeoBts was stopped, and when it was updated. A message that did not arrive stays in the field.
 - **Jobs at fixed times always ask before they change files**, also with `jbs schedule tick` and a bot with full access. A job asks once and then waits for your answer. `jbs schedule list` says which one waits for your OK.

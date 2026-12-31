@@ -391,6 +391,21 @@ test("the second click of a double click does not hit what the first one brought
   assert.ok(click(name));
 });
 
+test("a held Enter key is one press", () => {
+  const { page } = pageParts(["onHeldEnter"], {});
+  const stopped = (localName, more = {}) => {
+    let no = false;
+    page.onHeldEnter({ key: "Enter", repeat: true, target: { localName }, preventDefault: () => { no = true; }, ...more });
+    return no;
+  };
+  assert.ok(stopped("button"), "the first press turned Remove into the last question; the second one must be a new one");
+  assert.ok(stopped("input"), "nor does it send a form again and again");
+  assert.ok(!stopped("button", { repeat: false }));
+  assert.ok(!stopped("textarea"), "new lines go on");
+  assert.ok(!stopped("button", { key: "ArrowDown" }));
+  assert.match(asset("app.js"), /\n    document\.addEventListener\("keydown", onHeldEnter, true\);\n/);
+});
+
 test("Tab stops at a fold and not at what is inside a closed one", () => {
   const { page } = pageParts(["getFocusableElements"], {});
   const fold = { summary: null };
