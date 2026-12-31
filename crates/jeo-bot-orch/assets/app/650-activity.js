@@ -1,45 +1,467 @@
-  /* Tasks & Queue View */
-  function renderTasksKpiBar() {
-    const c = state.counts;
-    const total = c.queued + c.running + c.needs_confirm + c.done + c.failed + c.cancelled;
-    const botCount = getSortedTasks().filter(function (task) { return task.bot_slug === state.selectedBot; }).length;
-    dom.taskTotalPill.textContent = String(total);
+  /* --- Texts of the pages "activity", "details", "settings", "look", "status", "ai" and those for experts --- */
+  const PAGES_I18N = {
+    en: {
+      actWaits: "Waits for you",
+      actShow: "Show",
+      actAll: "All",
+      actWorking: "Working",
+      actInLine: "Waiting in line",
+      actDone: "Done",
+      actFailed: "Failed",
+      actStopped: "Stopped",
+      actThisBot: "This bot: {bot}",
+      actTeam: "Team work",
+      actCount: "{name} ({n})",
+      actParts: "{done} of {n} parts",
+      actOnePart: "{done} of 1 part",
+      actSkill: "Skill to approve: {name}",
+      actOnComputer: "On your computer: {n}",
+      actStop: "Stop",
+      actStopping: "Stopping…",
+      actTest: "Test only",
+      actNothing: "Nothing found.",
+      actEmpty: "Nothing here now.",
+      actNewest: "Only the newest tasks are listed here.",
+      toastTaskCancelled: "Stopped: task #",
+      detLoading: "Loading…",
+      detHowNow: "How it is done",
+      detAnswer: "Answer",
+      detError: "What went wrong",
+      detAsked: "What you asked",
+      detAskedBot: "What the bot was asked",
+      detChosen: "Your choice: {choice}",
+      detSteps: "Every step",
+      detReply: "Reply",
+      detAuto: "Automatic",
+      detNumber: "Number",
+      detKind: "Model setting",
+      detAi: "AI",
+      detThink: "Thinking",
+      detThinkWhy: "Why this much thinking",
+      detStep: "Step",
+      detTries: "Changes to another AI",
+      detTook: "Time needed",
+      detSeconds: "{s} seconds",
+      detMinutes: "{m} min {s} s",
+      detCreated: "Asked",
+      detStarted: "Started",
+      detFinished: "Finished",
+      detBefore: "Earlier task",
+      setExperts: "For experts",
+      aiOn: "Connected",
+      aiSignIn: "Sign-in needed",
+      aiMissing: "Not installed",
+      aiNeedsKey: "Needs a key",
+      aiNotSet: "Not set up",
+      aiNotReady: "Does not answer yet",
+      aiStart: "No AI yet. Open one of them and follow its steps.",
+      aiLookAgain: "Look again",
+      aiLooking: "Looking…",
+      aiUseAll: "Use all connected AIs",
+      aiKeyNote: "Saved only on this computer. It is never shown again.",
+      aiModel: "Model",
+      aiModelName: "Name of the model",
+      aiOtherModel: "Other model…",
+      aiKey: "Key",
+      aiKeyFrom: "Where the key is",
+      aiKeySaved: "Saved in JeoBts",
+      aiKeyVariable: "In an environment variable",
+      aiKeyNone: "No key needed",
+      aiKeyPaste: "Paste the key",
+      aiKeyReplace: "A key is saved. Paste a new one to replace it.",
+      aiVariable: "Name of the variable",
+      aiAddress: "Address",
+      aiAddressOther: "Another address (optional)",
+      aiUseFor: "Use for {bot}",
+      aiDefault: "Use as the default",
+      aiAccount: "Account",
+      aiAccountNow: "Signed in as",
+      aiModels: "Models that can be used",
+      aiVersion: "Version",
+      aiNoModels: "No model can be used yet.",
+      aiSystemAccount: "The account of the program itself",
+      aiSwitch: "Switch",
+      aiOrcaAccount: "Account in Orca",
+      aiSignInHow: "Run this in the terminal on this computer. Then come back and tap Look again.",
+      aiInstallHow: "Install this program on this computer first. Then run this in the terminal:",
+      aiAddAccount: "Add another account in the terminal:",
+      aiAddOrca: "Add an account in Orca:",
+      aiCountSignedIn: "Programs with a sign-in",
+      aiCountKeys: "Keys and local models",
+      aiProfiles: "Profiles that are ready",
+      aiOrca: "Connection to Orca",
+      numbers: "Numbers for experts",
+      evBot: "Bot",
+      evWantsUse: "Wants to be used",
+      evWantsOut: "Wants to be removed for good",
+      evGrace: "Set aside for {n} of {max} days",
+      evCuaLimits: "{a} actions a minute, {s} steps, {r} repeats",
+      jevIsOff: "JEV is not asked.",
+      jevIsShadow: "JEV is asked, but its answer changes nothing.",
+      jevIsAdvisory: "The answer of JEV is taken into account.",
+      jevIsEnforce: "JEV can stop an action, also when it does not answer.",
+      jevModeCardTitle: "What JEV may do",
+      jevModeToastUpdated: "JEV: ",
+      evolveEmpty: "There is nothing to show yet.",
+      evolveNoSkills: "No skill waits for you, and none is set aside.",
+      evolveNoSnapshots: "No saved states yet.",
+      evolveNoDecisions: "JEV has not answered yet.",
+      evolveNoReceipts: "No receipts yet.",
+      evolveNoDenials: "Nothing was refused.",
+      evolveDriftHalted: "The memory has changed too much, so new kinds of notes are not approved by themselves. Look at the problems, and go back to a saved state if needed.",
+      evolveOwnerConfirm: "I have looked at it myself",
+      evolveOwnerConfirmRequired: "First tick the box that says you have looked at it.",
+      evolveRollback: "Go back to this",
+      evolveRollbackPromptPrefix: "Go back to v",
+      evolveRollbackPromptSuffix: "? Types and predicates that it does not have are switched off.",
+      evolvePending: "Waits for you",
+      evolveQuarantined: "Set aside",
+      evolveAllSkills: "All skills",
+      evolveActiveSuffix: "in use",
+      evolveCandidates: "{n} more suggested",
+      evolveDrift: "Drift",
+      evolveDriftThreshold: "Limit",
+      evolveKgSize: "Size of the memory",
+      evolveViolations: "Problems",
+      evolveSnapshots: "Saved states",
+      evolveMode: "Mode",
+      evolveBulkhead: "Right now",
+      evolveBulkheadQueue: "waiting",
+      evolveBreakers: "Connections",
+      evolveNoBreakers: "Nothing yet. They show up after the first question to JEV.",
+      evolveRtkSaved: "Saved by RTK",
+      evolveP2Eval: "Checks in quiet times",
+      evolveP2Ok: "done",
+      evolveP2Yield: "gave way",
+      evolveP2Def: "put off",
+      evolveRecentDecisions: "Last answers",
+      evolveReceipts: "Receipts",
+      evolveColOp: "What",
+      evolveColLane: "Lane",
+      evolveColBackend: "Who",
+      evolveColVerdict: "Answer",
+      evolveColLatency: "Time",
+      evolveColOrigin: "From",
+      evolveColRev: "Version",
+      evolveCuaDisabledDesc: "Off. Bots cannot use a browser or your screen. This version has no driver for them.",
+      evolveCuaEnabledDesc: "On. Every request passes the risk rules, the guard against repeating and the receipt log. This version has no driver for a browser or the screen, so nothing is clicked for real.",
+      evolveCuaCoverage: "With a receipt",
+      evolveCuaDenied: "Refused",
+      evolveCuaConfirm: "Asked you first",
+      evolveCuaLimits: "Limits",
+      evolveDenials: "Refused lately",
+      evolveLintFindings: "What the check found",
+      evolveEvalRubric: "Score",
+      evolveEvalDelta: "Compared with before",
+      evolveEvalPass: "Test passed",
+      evolveEvalFail: "Test failed",
+      evolveHashMismatch: "The file on the disk is a different one",
+      evolveHashExpand: "Shows or hides the whole value",
+      evolveToastSkillDone: "Saved: ",
+      evolveToastRestored: "Back again: ",
+      evolveToastRollback: "The memory is back at v",
+      providersTestBtn: "Test",
+      providersToastSaved: "Saved: ",
+      providersToastRemoved: "Removed: ",
+      providersToastSelected: "In use now: ",
+      providersToastTestOk: "It answers: ",
+      providersToastTestFail: "It does not answer: ",
+      providersKeyRequired: "Paste the key first, or choose another place for it.",
+      providersVaultErrorTitle: "The file with your keys cannot be read",
+      providersVaultErrorHint: "Repair or replace ~/.jeo-bot/credentials.json, then tap Look again. AIs with a sign-in of their own still work.",
+      agentsManagedNote: "Counts at once for all chats and all work with this AI.",
+      agentsOrcaNote: "Counts only for work that runs in Orca. Everything else uses the sign-in of the program itself.",
+      agentsToastRefreshed: "Looked again.",
+      agentsToastSynced: "All connected AIs can be used now.",
+      agentsToastSelected: "Saved.",
+      agentsAccountSwitched: "Account changed.",
+      stLink: "Connection to this page",
+      stLive: "Connected",
+      stLinking: "Connecting…",
+      stLost: "Interrupted",
+      stNow: "Tasks right now",
+      stBots: "Bots",
+      stGroups: "Groups",
+      stChannels: "Channels that listen",
+      stOf: "{a} of {n}",
+      stPlace: "Bots work",
+      stQuietPlace: "In the background",
+      setAiNone: "No AI yet",
+      setAiOne: "{name} is connected",
+      setAiMany: "{name} and {n} more",
+      setTeamOn: "On · {bot} leads {n} bots",
+      setTeamOnOne: "On · {bot} leads 1 bot",
+      setOff: "Off",
+      setOn: "On",
+      setNone: "None",
+      setConnected: "{n} connected",
+      setCannot: "{n} cannot answer yet",
+      setRunning: "Running",
+      setWatching: "Only watching",
+      setTest: "Test mode",
+      setWaits: "{n} waits for you",
+      setQuiet: "Nothing waits",
+      setFine: "No problems",
+      setLookAt: "Needs a look",
+      setShadow: "Shadow",
+      setAdvisory: "Advisory",
+      setEnforce: "Enforce",
+      loadAgain: "Load again",
+      lookTheme: "Colours",
+      lookLayout: "Layout",
+      lookLang: "Language",
+      lookWide: "Roomy",
+      lookTight: "Compact",
+      langToggle: "한국어로 바꾸기",
+      langNow: "English",
+      keysTitle: "Keys",
+      keysNote: "They work while no field is being written in.",
+      keyList: "The list of chats",
+      keyField: "Back to the conversation",
+      keyBack: "One step back",
+      keySend: "Send",
+      keyLine: "New line",
+      keyEnter: "Enter",
+      keyShiftEnter: "Shift + Enter"
+    },
+    ko: {
+      actWaits: "확인할 일",
+      actShow: "보기",
+      actAll: "전체",
+      actWorking: "작업 중",
+      actInLine: "차례를 기다림",
+      actDone: "완료",
+      actFailed: "실패",
+      actStopped: "중지됨",
+      actThisBot: "이 봇: {bot}",
+      actTeam: "팀 작업",
+      actCount: "{name} ({n})",
+      actParts: "{n}개 중 {done}개 완료",
+      actOnePart: "1개 중 {done}개 완료",
+      actSkill: "승인할 스킬: {name}",
+      actOnComputer: "컴퓨터에서 확인할 일: {n}건",
+      actStop: "멈추기",
+      actStopping: "멈추는 중…",
+      actTest: "시험만",
+      actNothing: "찾은 것이 없습니다.",
+      actEmpty: "지금은 아무것도 없습니다.",
+      actNewest: "최근 작업만 표시됩니다.",
+      toastTaskCancelled: "멈춘 작업: #",
+      detLoading: "불러오는 중…",
+      detHowNow: "처리 과정",
+      detAnswer: "답변",
+      detError: "문제가 생긴 이유",
+      detAsked: "요청한 내용",
+      detAskedBot: "봇이 받은 요청",
+      detChosen: "내 선택: {choice}",
+      detSteps: "모든 단계",
+      detReply: "답장",
+      detAuto: "자동",
+      detNumber: "번호",
+      detKind: "모델 설정",
+      detAi: "AI",
+      detThink: "생각 깊이",
+      detThinkWhy: "이만큼 생각한 이유",
+      detStep: "단계",
+      detTries: "다른 AI로 바꾼 횟수",
+      detTook: "걸린 시간",
+      detSeconds: "{s}초",
+      detMinutes: "{m}분 {s}초",
+      detCreated: "요청한 때",
+      detStarted: "시작한 때",
+      detFinished: "끝난 때",
+      detBefore: "앞선 작업",
+      setExperts: "전문가용",
+      aiOn: "연결됨",
+      aiSignIn: "로그인 필요",
+      aiMissing: "설치 안 됨",
+      aiNeedsKey: "키 필요",
+      aiNotSet: "설정 안 함",
+      aiNotReady: "아직 응답 없음",
+      aiStart: "아직 AI가 없습니다. 하나를 열어 안내대로 연결하세요.",
+      aiLookAgain: "다시 찾기",
+      aiLooking: "찾는 중…",
+      aiUseAll: "연결된 AI 모두 쓰기",
+      aiKeyNote: "이 컴퓨터에만 저장되고 다시 표시되지 않습니다.",
+      aiModel: "모델",
+      aiModelName: "모델 이름",
+      aiOtherModel: "다른 모델…",
+      aiKey: "키",
+      aiKeyFrom: "키가 있는 곳",
+      aiKeySaved: "JeoBts에 저장",
+      aiKeyVariable: "환경 변수",
+      aiKeyNone: "키 없이 사용",
+      aiKeyPaste: "키 붙여넣기",
+      aiKeyReplace: "저장된 키가 있습니다. 바꾸려면 새 키를 붙여넣으세요.",
+      aiVariable: "환경 변수 이름",
+      aiAddress: "주소",
+      aiAddressOther: "다른 주소 (선택)",
+      aiUseFor: "{bot} 봇에 쓰기",
+      aiDefault: "기본으로 쓰기",
+      aiAccount: "계정",
+      aiAccountNow: "로그인한 계정",
+      aiModels: "쓸 수 있는 모델",
+      aiVersion: "버전",
+      aiNoModels: "아직 쓸 수 있는 모델이 없습니다.",
+      aiSystemAccount: "프로그램에 로그인한 계정",
+      aiSwitch: "바꾸기",
+      aiOrcaAccount: "Orca 계정",
+      aiSignInHow: "이 컴퓨터의 터미널에서 실행한 다음, 여기로 돌아와 다시 찾기를 누르세요.",
+      aiInstallHow: "먼저 이 컴퓨터에 프로그램을 설치하세요. 그다음 터미널에서 실행하세요.",
+      aiAddAccount: "터미널에서 계정 더 추가하기",
+      aiAddOrca: "Orca에서 계정 추가하기",
+      aiCountSignedIn: "로그인한 프로그램",
+      aiCountKeys: "키와 로컬 모델",
+      aiProfiles: "준비된 프로필",
+      aiOrca: "Orca 연결",
+      numbers: "전문가용 수치",
+      evBot: "봇",
+      evWantsUse: "사용 승인 요청",
+      evWantsOut: "완전 삭제 요청",
+      evGrace: "격리 {max}일 중 {n}일째",
+      evCuaLimits: "1분에 {a}번, 최대 {s}단계, 반복 {r}번",
+      jevIsOff: "JEV에 묻지 않습니다.",
+      jevIsShadow: "JEV에 묻기만 하고, 답은 반영하지 않습니다.",
+      jevIsAdvisory: "JEV의 답을 참고합니다.",
+      jevIsEnforce: "JEV가 작업을 막을 수 있습니다. JEV가 답하지 않을 때도 막습니다.",
+      jevModeCardTitle: "JEV의 역할",
+      jevModeToastUpdated: "JEV: ",
+      evolveEmpty: "아직 보여 드릴 내용이 없습니다.",
+      evolveNoSkills: "확인할 스킬도, 따로 빼 둔 스킬도 없습니다.",
+      evolveNoSnapshots: "저장된 상태가 아직 없습니다.",
+      evolveNoDecisions: "아직 JEV의 답이 없습니다.",
+      evolveNoReceipts: "영수증이 아직 없습니다.",
+      evolveNoDenials: "거절된 작업이 없습니다.",
+      evolveDriftHalted: "기억이 너무 많이 바뀌어 새 항목을 자동으로 승인하지 않습니다. 문제를 확인하고, 필요하면 저장된 상태로 되돌리세요.",
+      evolveOwnerConfirm: "직접 확인했습니다",
+      evolveOwnerConfirmRequired: "먼저 ‘직접 확인했습니다’에 체크하세요.",
+      evolveRollback: "이 상태로 되돌리기",
+      evolveRollbackPromptPrefix: "저장된 상태 v",
+      evolveRollbackPromptSuffix: ": 여기로 되돌릴까요? 이 상태에 없는 타입과 술어는 꺼집니다.",
+      evolvePending: "확인할 스킬",
+      evolveQuarantined: "따로 빼 둔 스킬",
+      evolveAllSkills: "모든 스킬",
+      evolveActiveSuffix: "사용 중",
+      evolveCandidates: "제안 {n}개",
+      evolveDrift: "변화 정도",
+      evolveDriftThreshold: "한도",
+      evolveKgSize: "기억의 크기",
+      evolveViolations: "문제",
+      evolveSnapshots: "저장된 상태",
+      evolveMode: "모드",
+      evolveBulkhead: "지금",
+      evolveBulkheadQueue: "대기",
+      evolveBreakers: "연결 상태",
+      evolveNoBreakers: "아직 없습니다. JEV에 처음 물은 뒤에 나타납니다.",
+      evolveRtkSaved: "RTK로 줄인 양",
+      evolveP2Eval: "한가할 때 하는 점검",
+      evolveP2Ok: "완료",
+      evolveP2Yield: "양보",
+      evolveP2Def: "미룸",
+      evolveRecentDecisions: "최근 답",
+      evolveReceipts: "영수증",
+      evolveColOp: "작업",
+      evolveColLane: "순위",
+      evolveColBackend: "답한 곳",
+      evolveColVerdict: "답",
+      evolveColLatency: "걸린 시간",
+      evolveColOrigin: "출처",
+      evolveColRev: "버전",
+      evolveCuaDisabledDesc: "꺼짐. 봇은 브라우저나 화면을 쓸 수 없습니다. 이 버전에는 조작 기능이 없습니다.",
+      evolveCuaEnabledDesc: "켜짐. 모든 요청은 위험 규칙, 반복 방지, 영수증 기록을 거칩니다. 이 버전에는 조작 기능이 없어 실제로 클릭하지는 않습니다.",
+      evolveCuaCoverage: "영수증이 있는 요청",
+      evolveCuaDenied: "거절",
+      evolveCuaConfirm: "먼저 물어봄",
+      evolveCuaLimits: "한도",
+      evolveDenials: "최근 거절",
+      evolveLintFindings: "검사에서 나온 점",
+      evolveEvalRubric: "점수",
+      evolveEvalDelta: "이전과 비교",
+      evolveEvalPass: "시험 통과",
+      evolveEvalFail: "시험 실패",
+      evolveHashMismatch: "디스크의 파일이 다릅니다",
+      evolveHashExpand: "전체 값을 펼치거나 접습니다",
+      evolveToastSkillDone: "저장됨: ",
+      evolveToastRestored: "복원됨: ",
+      evolveToastRollback: "기억을 되돌렸습니다: v",
+      providersTestBtn: "시험",
+      providersToastSaved: "저장됨: ",
+      providersToastRemoved: "삭제됨: ",
+      providersToastSelected: "지금 사용 중: ",
+      providersToastTestOk: "응답함: ",
+      providersToastTestFail: "응답 없음: ",
+      providersKeyRequired: "먼저 키를 붙여넣거나 키가 있는 다른 곳을 고르세요.",
+      providersVaultErrorTitle: "키를 저장한 파일을 읽을 수 없습니다",
+      providersVaultErrorHint: "~/.jeo-bot/credentials.json 파일을 고치거나 바꾼 다음 다시 찾기를 누르세요. 따로 로그인한 AI는 계속 쓸 수 있습니다.",
+      agentsManagedNote: "이 AI로 하는 모든 대화와 작업에 바로 적용됩니다.",
+      agentsOrcaNote: "Orca에서 실행하는 작업에만 적용됩니다. 다른 작업은 프로그램에 로그인한 계정을 씁니다.",
+      agentsToastRefreshed: "다시 찾았습니다.",
+      agentsToastSynced: "이제 연결된 AI를 모두 쓸 수 있습니다.",
+      agentsToastSelected: "저장했습니다.",
+      agentsAccountSwitched: "계정을 바꿨습니다.",
+      stLink: "이 화면과의 연결",
+      stLive: "연결됨",
+      stLinking: "연결 중…",
+      stLost: "끊김",
+      stNow: "지금 하는 작업",
+      stBots: "봇",
+      stGroups: "단체 대화",
+      stChannels: "듣고 있는 채널",
+      stOf: "{n}개 중 {a}개",
+      stPlace: "봇이 일하는 곳",
+      stQuietPlace: "백그라운드",
+      setAiNone: "아직 AI가 없음",
+      setAiOne: "{name} 연결됨",
+      setAiMany: "{name} 외 {n}개",
+      setTeamOn: "켜짐 · 대표 {bot}, 봇 {n}개",
+      setTeamOnOne: "켜짐 · 대표 {bot}, 봇 1개",
+      setOff: "꺼짐",
+      setOn: "켜짐",
+      setNone: "없음",
+      setConnected: "{n}개 연결됨",
+      setCannot: "{n}개가 아직 답할 수 없음",
+      setRunning: "실행 중",
+      setWatching: "보기만 함",
+      setTest: "시험 모드",
+      setWaits: "확인할 일 {n}건",
+      setQuiet: "확인할 일 없음",
+      setFine: "문제 없음",
+      setLookAt: "확인 필요",
+      setShadow: "관찰만",
+      setAdvisory: "의견만",
+      setEnforce: "적용",
+      loadAgain: "다시 불러오기",
+      lookTheme: "색",
+      lookLayout: "간격",
+      lookLang: "언어",
+      lookWide: "넓게",
+      lookTight: "좁게",
+      langToggle: "Switch to English",
+      langNow: "한국어",
+      keysTitle: "단축키",
+      keysNote: "입력란에 글을 쓰고 있지 않을 때 작동합니다.",
+      keyList: "대화 목록",
+      keyField: "대화로 돌아가기",
+      keyBack: "한 단계 뒤로",
+      keySend: "보내기",
+      keyLine: "줄 바꿈",
+      keyEnter: "Enter",
+      keyShiftEnter: "Shift + Enter"
+    }
+  };
+  Object.assign(I18N.en, PAGES_I18N.en);
+  Object.assign(I18N.ko, PAGES_I18N.ko);
 
-    const specs = [
-      ["all", t("filterAll"), total, ""],
-      ["needs_confirm", t("filterNeedsConfirm"), c.needs_confirm, "is-confirm"],
-      ["running", t("filterRunning"), c.running, "is-running"],
-      ["queued", t("filterQueued"), c.queued, ""],
-      ["done", t("filterDone"), c.done, "is-done"],
-      ["failed", t("filterFailed"), c.failed, "is-failed"],
-      ["cancelled", t("filterCancelled"), c.cancelled, ""],
-      ["bot", t("filterBot"), botCount, ""]
-    ];
-    reconcileChildren(dom.tasksKpiBar, specs, function (sp) { return sp[0]; }, function (sp) {
-      return JSON.stringify([sp, state.filter === sp[0]]);
-    }, function (sp) {
-      const active = state.filter === sp[0];
-      const btn = el("button", "kpi-filter-btn" + (sp[3] ? " " + sp[3] : "") + (sp[2] > 0 ? " is-nonzero" : "") + (active ? " is-active" : ""));
-      btn.type = "button";
-      btn.setAttribute("role", "tab");
-      btn.setAttribute("aria-selected", active ? "true" : "false");
-      btn.setAttribute("data-action", "task-filter:" + sp[0]);
-      btn.appendChild(el("span", "kpi-filter-label", sp[1]));
-      btn.appendChild(el("span", "kpi-filter-val", String(sp[2])));
-      btn.addEventListener("click", function () { state.filter = sp[0]; renderTaskList(); });
-      return btn;
-    });
-  }
+  /* --- Page "activity": what waits for you, then everything you asked for --- */
+  const TASK_WORDS = {
+    needs_confirm: "actWaits", running: "actWorking", queued: "actInLine", done: "actDone", failed: "actFailed", cancelled: "actStopped"
+  };
 
+  /* A task that waits stands above as a card with its buttons. The list shows it only to a search. */
   function matchesFilter(task) {
-    if (state.filter === "needs_confirm") return task.state === "needs_confirm";
-    if (state.filter === "running") return task.state === "running";
-    if (state.filter === "queued") return task.state === "queued";
-    if (state.filter === "done") return task.state === "done";
-    if (state.filter === "failed") return task.state === "failed";
-    if (state.filter === "cancelled") return task.state === "cancelled";
+    if (task.state === "needs_confirm" && !state.searchQuery.trim()) return false;
     if (state.filter === "bot") return task.bot_slug === state.selectedBot;
-    return true;
+    return state.filter === "all" || task.state === state.filter;
   }
 
   function matchesSearch(task) {
@@ -49,6 +471,7 @@
       "#" + task.id,
       safeStr(task.bot_slug),
       "@" + safeStr(task.bot_slug),
+      botName(task.bot_slug),
       safeStr(task.title),
       taskTitle(task),
       safeStr(task.prompt),
@@ -59,102 +482,210 @@
     return hay.indexOf(q) >= 0;
   }
 
+  /* What the list "Show" offers: value, name, number. The numbers count all tasks of the server. */
+  function activityChoices() {
+    const c = state.counts;
+    const tasks = getSortedTasks();
+    const total = c.queued + c.running + c.needs_confirm + c.done + c.failed + c.cancelled;
+    return [
+      ["all", t("actAll"), total],
+      ["running", t("actWorking"), c.running],
+      ["queued", t("actInLine"), c.queued],
+      ["done", t("actDone"), c.done],
+      ["failed", t("actFailed"), c.failed],
+      ["cancelled", t("actStopped"), c.cancelled],
+      ["bot", tf("actThisBot", { bot: botName(state.selectedBot) }), tasks.filter(function (task) { return task.bot_slug === state.selectedBot; }).length],
+      ["team", t("actTeam"), teamRunList().length]
+    ];
+  }
+
+  /* The list stays the same control, so that it can be open while live data arrives. */
+  function renderTasksKpiBar() {
+    const choices = activityChoices();
+    let select = dom.tasksKpiBar.querySelector("select");
+    if (!select) {
+      const label = el("label", "compact-label");
+      select = makeSelect("task-show", choices, state.filter, function (value) {
+        state.filter = value;
+        renderTaskRowsOnly();
+      });
+      select.id = "task-show";
+      label.setAttribute("for", select.id);
+      dom.tasksKpiBar.appendChild(label);
+      dom.tasksKpiBar.appendChild(select);
+    }
+    const label = dom.tasksKpiBar.querySelector("label");
+    if (label.textContent !== t("actShow")) label.textContent = t("actShow");
+    choices.forEach(function (choice, at) {
+      const option = select.options[at];
+      const text = tf("actCount", { name: choice[1], n: choice[2] });
+      if (option.textContent !== text) option.textContent = text;
+    });
+    if (select.value !== state.filter) select.value = state.filter;
+  }
+
   /* What a row shows, as texts. Only a row that shows something else now is built again: the list keeps
      its place while the live data comes in, and a click on it is never lost. */
   function taskRowTexts(task) {
-    const time = formatTimestamp(task.updated_at || task.created_at, false);
-    const title = truncate(taskTitle(task) || task.prompt || t("untitledTask"), 120);
-    return { title: title, route: truncate(routeBadgeText(task), 38), thinking: thinkingBadgeText(task), took: formatLatency(task.latency_ms), time: time };
+    return {
+      title: truncate(taskTitle(task) || task.prompt || t("untitledTask"), 160),
+      state: task.state === "done" ? "" : (TASK_WORDS[task.state] ? t(TASK_WORDS[task.state]) : safeStr(task.state)),
+      time: rowTime(task.updated_at || task.created_at)
+    };
   }
 
   function taskRowSig(task) {
     const bot = findBot(task.bot_slug) || {};
     return JSON.stringify([
-      state.lang, taskRowTexts(task), task.state, task.dry_run, task.parent_task_id, task.fallback_count, task.bot_slug, bot.avatar, bot.name,
-      state.pendingCancel.has(task.id)
+      state.lang, taskRowTexts(task), task.state, task.dry_run, task.bot_slug, bot.avatar, bot.name, state.pendingCancel.has(task.id)
     ]);
+  }
+
+  /* One row: face, title, whose it is and how it stands, time. */
+  function buildActivityRow(key, action, slug, texts, tone, open) {
+    const row = el("div", "act-row" + (tone ? " is-" + tone : ""));
+    row.setAttribute("role", "listitem");
+    row.setAttribute("tabindex", "-1");
+    row.setAttribute("data-action", key);
+    const main = makeButton(action, "", "", function () { open(main); });
+    main.className = "act-open";
+    main.appendChild(makeBotAvatar(slug, ""));
+    const text = el("span", "act-main");
+    text.appendChild(el("span", "act-title", texts.title));
+    const under = el("span", "act-under");
+    under.appendChild(el("span", "", botName(slug)));
+    if (texts.test) under.appendChild(el("span", "act-word", texts.test));
+    if (texts.state) under.appendChild(el("span", "act-word act-state", texts.state));
+    text.appendChild(under);
+    main.appendChild(text);
+    main.appendChild(el("span", "act-time", texts.time));
+    row.appendChild(main);
+    return row;
   }
 
   function buildTaskRow(task) {
     const texts = taskRowTexts(task);
-    const row = el("div", "task-row");
-    row.setAttribute("role", "listitem");
-    if (task.state === "needs_confirm") row.classList.add("is-needs-confirm");
-    else if (task.state === "running") row.classList.add("is-running");
-    else if (task.state === "failed") row.classList.add("is-failed");
-
-    const main = el("div", "task-row-main");
-    const top = el("div", "task-row-top");
-    top.appendChild(el("span", "task-id", "#" + task.id));
-    top.appendChild(makeStatusPill(task.state));
-    top.appendChild(makeBotAvatar(safeStr(task.bot_slug), "is-sm"));
-    top.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(task.bot_slug)));
-    if (task.dry_run) top.appendChild(el("span", "meta-pill is-dry", "dry-run"));
-    if (task.parent_task_id) top.appendChild(el("span", "meta-pill", "↳ #" + task.parent_task_id));
-    main.appendChild(top);
-
-    main.appendChild(el("div", "task-row-title", texts.title));
-
-    const meta = el("div", "task-row-meta");
-    if (texts.route) meta.appendChild(el("span", "meta-pill", texts.route));
-    if (texts.thinking) meta.appendChild(el("span", "meta-pill is-thinking", texts.thinking));
-    if (typeof task.fallback_count === "number" && task.fallback_count > 0) {
-      meta.appendChild(el("span", "meta-pill is-fallback", "↺" + task.fallback_count));
-    }
-    if (texts.took) meta.appendChild(el("span", "meta-pill is-latency", texts.took));
-    meta.appendChild(el("span", "task-time", texts.time));
-    main.appendChild(meta);
-    row.appendChild(main);
-
-    const side = el("div", "task-row-side");
-    const inspectBtn = makeButton("task-detail:" + task.id, "btn-ghost btn-sm", t("viewDetail"), function () { openInspector(task.id, inspectBtn); });
-    side.appendChild(inspectBtn);
-    if (!isTerminalState(task.state)) {
-      const isCancelling = state.pendingCancel.has(task.id);
-      side.appendChild(makeButton("task-cancel:" + task.id, "btn-danger btn-sm", t(isCancelling ? "cancelling" : "cancel"), function () { cancelTask(task.id); }, isCancelling));
-    }
-    row.appendChild(side);
+    if (task.dry_run) texts.test = t("actTest");
+    const row = buildActivityRow("task:" + task.id, "task-detail:" + task.id, safeStr(task.bot_slug), texts, task.state, function (button) { openInspector(task.id, button); });
+    if (!isTerminalState(task.state)) row.appendChild(makeStopButton("task-cancel:", task));
     return row;
   }
 
+  function makeStopButton(action, task) {
+    const stopping = state.pendingCancel.has(task.id);
+    return makeButton(action + task.id, "btn-danger btn-sm act-stop", t(stopping ? "actStopping" : "actStop"), function () { cancelTask(task.id); }, stopping);
+  }
+
+  /* Work of the team: how many parts are done. A tap shows all of them. */
+  function runRowTexts(run) {
+    const n = run.items.length;
+    const done = run.items.filter(function (item) { return item.state === "done"; }).length;
+    const shown = run.state === "done" && run.partial ? "partial" : (runWaits(run) ? "awaiting_approval" : run.state);
+    return {
+      title: truncate(run.request, 160),
+      test: n > 0 ? tf(n === 1 ? "actOnePart" : "actParts", { done: done, n: n }) : "",
+      state: shown === "done" ? "" : knownText("teamRun_", shown),
+      time: rowTime(run.created_at)
+    };
+  }
+
+  function buildRunRow(run) {
+    const tone = runWaits(run) ? "needs_confirm" : (isRunOpen(run) ? "running" : run.state);
+    return buildActivityRow("run-row:" + run.id, "run-open:" + run.id, run.host_slug, runRowTexts(run), tone, function (button) { openPopup("run", run.id, { from: button }); });
+  }
+
+  function runRowSig(run) {
+    const bot = findBot(run.host_slug) || {};
+    return JSON.stringify([state.lang, runRowTexts(run), run.state, run.host_slug, bot.avatar, bot.name]);
+  }
+
+  function matchesRunSearch(run) {
+    const q = state.searchQuery.trim().toLowerCase();
+    return !q || (run.request + " " + run.id + " " + botName(run.host_slug)).toLowerCase().indexOf(q) >= 0;
+  }
+
+  function makeRowNote(row) {
+    const note = el("div", row.empty ? "empty-state" : "act-note", row.note);
+    note.setAttribute("role", "listitem");
+    return note;
+  }
+
   function renderTaskRowsOnly(allSorted) {
+    const team = state.filter === "team";
     const sorted = Array.isArray(allSorted) ? allSorted : getSortedTasks();
-    const filtered = sorted.filter(function (task) { return matchesFilter(task) && matchesSearch(task); });
-    const none = t(state.tasksById.size > 0 ? "emptyTasks" : "emptyTasksNone");
-    reconcileChildren(dom.taskList, filtered.length > 0 ? filtered : [null], function (task) {
-      return task ? "task:" + task.id : "none";
-    }, function (task) {
-      return task ? taskRowSig(task) : none;
-    }, function (task) {
-      return task ? buildTaskRow(task) : el("div", "empty-state", none);
+    const shown = team ? teamRunList().filter(matchesRunSearch) : sorted.filter(function (task) { return matchesFilter(task) && matchesSearch(task); });
+    const searching = Boolean(state.searchQuery.trim());
+    const rows = shown.map(function (item) { return team ? { run: item } : { task: item }; });
+    // The server counts more tasks than the page has loaded.
+    const cut = !team && !searching && state.tasksById.size < activityChoices()[0][2];
+    if (rows.length === 0) {
+      const waits = !searching && state.filter === "all" && sorted.length > 0;
+      if (!waits) rows.push({ note: searching ? t("actNothing") : (team || sorted.length > 0 ? t("actEmpty") : t("emptyTasksNone")), empty: true });
+    } else if (cut) rows.push({ note: t("actNewest") });
+    reconcileChildren(dom.taskList, rows, function (row) {
+      return row.note ? "note" : (row.run ? "run:" + row.run.id : "task:" + row.task.id);
+    }, function (row) {
+      return row.note || (row.run ? runRowSig(row.run) : taskRowSig(row.task));
+    }, function (row) {
+      if (row.note) return makeRowNote(row);
+      return row.run ? buildRunRow(row.run) : buildTaskRow(row.task);
     });
   }
 
-  function renderTaskList() {
-    renderTasksKpiBar();
-    const allSorted = getSortedTasks();
-    const pending = allSorted.filter(function (task) { return task.state === "needs_confirm"; });
-    dom.tasksConfirmSection.hidden = pending.length === 0;
-    if (pending.length > 0) dom.confirmSectionCount.textContent = String(pending.length);
-    syncConfirmCards(dom.tasksConfirmList, pending, false);
-    renderTaskRowsOnly(allSorted);
-  }
-
-  function addKv(grid, label, value, asButtonHandler) {
-    if (value === null || value === undefined || value === "") return;
-    const card = el("div", "kv-card");
-    card.appendChild(el("span", "kv-label", label));
-    if (asButtonHandler) {
-      const btn = el("button", "kv-link", safeStr(value));
-      btn.type = "button";
-      btn.addEventListener("click", asButtonHandler);
-      card.appendChild(btn);
-    } else {
-      card.appendChild(el("span", "kv-value", safeStr(value)));
+  /* --- What waits for you: questions of tasks, plans and parts of the team, a row for each skill ---
+     Returns the tasks that ask on their own. */
+  function renderWaits() {
+    const waits = waitingItems();
+    const runs = waits.filter(function (item) { return item.kind === "team"; }).map(function (item) {
+      return teamRunList().find(function (run) { return run.id === item.id; });
+    }).filter(Boolean);
+    // The card of a run already shows the questions of its parts.
+    const inRuns = new Set(runs.map(function (run) { return run.id; }));
+    const tasks = waits.filter(function (item) { return item.kind === "task" && !inRuns.has(item.run); })
+      .map(function (item) { return state.tasksById.get(item.id); }).filter(Boolean);
+    const skills = waits.filter(function (item) { return item.kind === "skill"; });
+    // A paired phone cannot approve a skill. It says so, and does not count it.
+    const own = state.isOwner || !state.evolve || !state.evolve.skills ? [] : state.evolve.skills.pending_confirm;
+    const elsewhere = Array.isArray(own) ? own.length : 0;
+    dom.tasksConfirmSection.hidden = waits.length + elsewhere === 0;
+    dom.confirmSectionCount.hidden = waits.length === 0;
+    dom.confirmSectionCount.textContent = String(waits.length);
+    const team = byId("waits-team");
+    if (isTeamHeld(team)) state.dirty.team = true;
+    else {
+      reconcileChildren(team, runs, function (run) { return "run:" + run.id; }, function (run) { return runSig(run, "team"); }, function (run) {
+        return buildRunCard(run, "team");
+      });
     }
-    grid.appendChild(card);
+    const rows = skills.map(function (item) { return { skill: item }; }).concat(elsewhere > 0 ? [{ n: elsewhere }] : []);
+    reconcileChildren(byId("waits-skills"), rows, function (row) { return row.skill ? "skill:" + row.skill.id : "elsewhere"; }, function (row) {
+      return JSON.stringify([state.lang, row, row.skill ? botName(row.skill.face) : ""]);
+    }, function (row) {
+      if (!row.skill) return el("p", "act-elsewhere", tf("actOnComputer", { n: row.n }));
+      return makeLinkRow("skill-waits:" + row.skill.id, tf("actSkill", { name: row.skill.id }), botName(row.skill.face), function () { openPopup("skills"); });
+    });
+    return tasks;
   }
 
+  /* A control that is gone, because its question is answered, must not take the focus with it. */
+  function keepFocusIn(part, draw) {
+    const had = part.contains(document.activeElement);
+    draw();
+    if (!had || part.contains(document.activeElement)) return;
+    const next = part.querySelector(".confirm-card, .team-run.is-waiting");
+    (next || dom.popupTitle).focus({ preventScroll: true });
+  }
+
+  function renderTaskList() {
+    const view = byId("view-tasks");
+    keepFocusIn(view, function () {
+      renderTasksKpiBar();
+      syncConfirmCards(dom.tasksConfirmList, renderWaits(), false);
+      renderTaskRowsOnly();
+    });
+  }
+
+  /* --- Page "details": one task. The question, the answer, what was asked, and how it was done --- */
   function formatPayloadJson(raw) {
     if (raw === null || raw === undefined || raw === "") return "";
     if (typeof raw === "object") {
@@ -177,164 +708,212 @@
     }
   }
 
-  function renderDetail() {
-    const id = state.selectedTaskId;
-    if (id === null || !state.tasksById.has(id)) {
-      state.lastRenderedDetailTaskId = null;
-      dom.inspectorHeaderId.textContent = "";
-      dom.detailEmpty.hidden = false;
-      dom.detailContent.hidden = true;
-      clearNode(dom.detailContent);
-      return;
+  function lastingText(ms) {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "";
+    if (ms < 60000) return tf("detSeconds", { s: (ms / 1000).toFixed(ms < 10000 ? 1 : 0) });
+    return tf("detMinutes", { m: Math.floor(ms / 60000), s: Math.round((ms % 60000) / 1000) });
+  }
+
+  /* A setting as the menu of the message field calls it. A value without a name shows itself. */
+  function settingText(prefix, value) {
+    const word = safeStr(value);
+    if (word === "auto") return t("detAuto");
+    const key = prefix + word.charAt(0).toUpperCase() + word.slice(1);
+    return I18N.en[key] ? t(key) : word;
+  }
+
+  function makeFacts(rows) {
+    const list = el("dl", "facts");
+    rows.forEach(function (row) {
+      if (row[1] === null || row[1] === undefined || row[1] === "") return;
+      const line = el("div", "fact");
+      line.appendChild(el("dt", "", row[0]));
+      const value = el("dd", "");
+      if (typeof row[1] === "object") value.appendChild(row[1]);
+      else value.textContent = safeStr(row[1]);
+      line.appendChild(value);
+      list.appendChild(line);
+    });
+    return list;
+  }
+
+  function taskFacts(task) {
+    const before = task.parent_task_id;
+    let link = "";
+    if (before !== null && before !== undefined && before !== "") {
+      link = makeButton("detail-parent:" + before, "", "#" + before, function () { openInspector(Number(before), link); });
+      link.className = "text-link";
     }
-    const preserveScroll = state.lastRenderedDetailTaskId === id;
-    const savedScrollTop = preserveScroll ? dom.popupBody.scrollTop : 0;
-    const task = state.tasksById.get(id);
-    dom.inspectorHeaderId.textContent = "#" + task.id + " · @" + safeStr(task.bot_slug);
-    dom.detailEmpty.hidden = true;
-    dom.detailContent.hidden = false;
-    const restoreFocus = captureActionFocus(dom.detailContent);
-    clearNode(dom.detailContent);
+    const wanted = settingText("think", task.requested_thinking);
+    const used = settingText("think", task.effective_thinking);
+    const over = isTerminalState(task.state);
+    return makeFacts([
+      [t("detNumber"), "#" + task.id],
+      [t("detAi"), [task.model, task.provider].filter(Boolean).join(" · ")],
+      [t("detKind"), settingText("model", task.mode)],
+      [t("detThink"), used && wanted && used !== wanted ? wanted + " → " + used : used || wanted],
+      [t("detThinkWhy"), task.thinking_note],
+      [t("detStep"), !over && task.stage ? knownText("taskStep_", task.stage) : ""],
+      [t("detTries"), task.fallback_count > 0 ? String(task.fallback_count) : ""],
+      [t("detTook"), lastingText(task.latency_ms)],
+      [t("detCreated"), formatTimestamp(task.created_at, false)],
+      [t("detStarted"), task.started_at ? formatTimestamp(task.started_at, false) : ""],
+      [t("detFinished"), over && (task.finished_at || task.updated_at) ? formatTimestamp(task.finished_at || task.updated_at, false) : ""],
+      [t("detBefore"), link]
+    ]);
+  }
 
-    const head = el("div", "detail-head");
-    const headMain = el("div", "detail-head-main");
-    const badges = el("div", "detail-head-badges");
-    badges.appendChild(el("span", "task-id", "#" + task.id));
-    badges.appendChild(makeStatusPill(task.state));
-    badges.appendChild(makeBotAvatar(safeStr(task.bot_slug), "is-sm"));
-    badges.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(task.bot_slug)));
-    if (task.dry_run) badges.appendChild(el("span", "meta-pill is-dry", "dry-run"));
-    if (typeof task.fallback_count === "number" && task.fallback_count > 0) {
-      badges.appendChild(el("span", "meta-pill is-fallback", "↺" + task.fallback_count));
-    }
-    headMain.appendChild(badges);
-    headMain.appendChild(el("h3", "detail-heading", taskTitle(task) || truncate(task.prompt, 120)));
-    head.appendChild(headMain);
+  function buildTimeline(task, events) {
+    if (events.length === 0) return el("p", "act-note", t("detailNoEvents"));
+    const list = el("ol", "timeline-list");
+    events.forEach(function (evt) {
+      const kind = safeStr(evt.event_kind || "event");
+      const item = el("li", "timeline-item is-" + kind.replace(/[^a-z0-9_-]/gi, ""));
+      const head = el("div", "timeline-head");
+      head.appendChild(el("span", "timeline-kind", evt.message ? eventText(task, evt) : knownText("taskStep_", kind)));
+      head.appendChild(el("span", "timeline-time", formatTimestamp(evt.created_at, true)));
+      item.appendChild(head);
+      const payload = formatPayloadJson(evt.payload_json);
+      if (payload) item.appendChild(el("pre", "timeline-payload", payload));
+      list.appendChild(item);
+    });
+    return list;
+  }
 
-    if (!isTerminalState(task.state)) {
-      const pending = state.pendingCancel.has(task.id);
-      const cancelBtn = el("button", "btn btn-danger btn-sm", pending ? t("cancelling") : t("cancel"));
-      cancelBtn.type = "button";
-      cancelBtn.setAttribute("data-action", "detail-cancel:" + task.id);
-      cancelBtn.disabled = pending;
-      cancelBtn.addEventListener("click", function () { cancelTask(task.id); });
-      head.appendChild(cancelBtn);
-    }
-    dom.detailContent.appendChild(head);
+  /* The title, unless it is only the beginning of what was asked. That stands below anyway. */
+  function ownTitle(task) {
+    const start = safeStr(task.title).replace(/(\.\.\.|…)$/, "").replace(/\s+/g, " ").trim();
+    const asked = safeStr(task.prompt).replace(/\s+/g, " ").trim();
+    return start && asked.indexOf(start) === 0 ? "" : truncate(taskTitle(task), 160);
+  }
 
-    const grid = el("div", "detail-grid");
-    addKv(grid, t("fieldMode"), task.mode);
-    addKv(grid, t("fieldDryRun"), task.dry_run ? t("yes") : t("no"));
-    addKv(grid, t("fieldRoute"), [task.provider, task.model].filter(Boolean).join("/") || "—");
-    addKv(grid, t("fieldRouteSummary"), task.route_summary);
-    addKv(grid, t("fieldReqThinking"), task.requested_thinking);
-    addKv(grid, t("fieldEffThinking"), task.effective_thinking);
-    addKv(grid, t("fieldStage"), task.stage ? knownText("taskStep_", task.stage) : "");
-    if (typeof task.fallback_count === "number") addKv(grid, t("fieldFallbacks"), String(task.fallback_count));
-    const latText = formatLatency(task.latency_ms);
-    if (latText) addKv(grid, t("fieldLatency"), latText);
-    if (task.parent_task_id !== null && task.parent_task_id !== undefined && task.parent_task_id !== "") {
-      const parentId = Number(task.parent_task_id);
-      const hasParent = Number.isFinite(parentId) && state.tasksById.has(parentId);
-      addKv(grid, t("fieldParent"), "#" + task.parent_task_id, hasParent ? function () { openInspector(parentId); } : null);
-    }
-    addKv(grid, t("fieldCreated"), formatTimestamp(task.created_at, false));
-    if (task.started_at) addKv(grid, t("fieldStarted"), formatTimestamp(task.started_at, false));
-    if (task.finished_at) addKv(grid, t("fieldFinished"), formatTimestamp(task.finished_at, false));
-    else if (task.updated_at) addKv(grid, t("fieldUpdated"), formatTimestamp(task.updated_at, false));
-    dom.detailContent.appendChild(grid);
+  function buildDetailHead(task) {
+    const head = el("div", "det-head is-" + safeStr(task.state));
+    head.appendChild(makeBotAvatar(safeStr(task.bot_slug), ""));
+    const main = el("div", "act-main");
+    main.appendChild(el("h3", "det-name", botName(task.bot_slug)));
+    const under = el("span", "act-under");
+    under.appendChild(el("span", "act-word act-state", TASK_WORDS[task.state] ? t(TASK_WORDS[task.state]) : safeStr(task.state)));
+    if (task.dry_run) under.appendChild(el("span", "act-word", t("actTest")));
+    under.appendChild(el("span", "act-word", rowTime(task.updated_at || task.created_at)));
+    main.appendChild(under);
+    head.appendChild(main);
+    return head;
+  }
 
-    if (task.thinking_note) {
-      const noteSec = el("div", "detail-section");
-      noteSec.appendChild(el("h4", "detail-section-title", t("secThinkingNote")));
-      noteSec.appendChild(el("div", "detail-note", safeStr(task.thinking_note)));
-      dom.detailContent.appendChild(noteSec);
-    }
+  function makeSection(name, body) {
+    const section = el("section", "det-section");
+    section.appendChild(el("h4", "menu-group-title", name));
+    section.appendChild(body);
+    return section;
+  }
 
-    if (task.confirm_question || (Array.isArray(task.confirm_options) && task.confirm_options.length > 0)) {
-      const cSec = el("div", "detail-section");
-      cSec.appendChild(el("h4", "detail-section-title", t("secConfirm")));
-      const cBox = el("div", "detail-confirm-box");
-      if (task.confirm_question) cBox.appendChild(el("div", "confirm-question", confirmText(task)));
-      if (task.state === "needs_confirm" && Array.isArray(task.confirm_options) && task.confirm_options.length > 0) {
-        const busy = state.pendingConfirm.has(task.id);
-        const choices = el("div", "confirm-choices");
-        for (let i = 0; i < task.confirm_options.length; i += 1) {
-          const label = safeStr(task.confirm_options[i]);
-          const isCancelOpt = task.confirm_options.length >= 2 && i === task.confirm_options.length - 1 && /cancel|취소/i.test(label);
-          const btn = el("button", "confirm-choice-btn " + (i === 0 ? "is-primary-choice" : (isCancelOpt ? "is-danger-choice" : "is-neutral-choice")));
-          btn.type = "button";
-          btn.setAttribute("data-action", "detail-choice:" + task.id + ":" + i);
-          btn.disabled = busy;
-          btn.appendChild(el("span", "choice-idx", "[" + (i + 1) + "]"));
-          btn.appendChild(document.createTextNode(busy ? t("confirming") : confirmChoiceText(label)));
-          btn.addEventListener("click", (function (taskId, choiceIndex) {
-            return function () { confirmTask(taskId, choiceIndex); };
-          })(task.id, i));
-          choices.appendChild(btn);
-        }
-        cBox.appendChild(choices);
-      } else if (task.confirm_choice_index !== null && task.confirm_choice_index !== undefined) {
-        const idx0 = Number(task.confirm_choice_index);
-        const label = task.confirm_choice_label || (Array.isArray(task.confirm_options) ? task.confirm_options[idx0] : "");
-        cBox.appendChild(el("div", "msg-body", t("choiceSelected") + ": [" + (idx0 + 1) + "] " + confirmChoiceText(label)));
-      }
-      cSec.appendChild(cBox);
-      dom.detailContent.appendChild(cSec);
-    }
+  /* What the owner chose, when there was a question. */
+  function chosenText(task) {
+    const at = task.confirm_choice_index;
+    if (at === null || at === undefined) return "";
+    const label = task.confirm_choice_label || (Array.isArray(task.confirm_options) ? task.confirm_options[Number(at)] : "");
+    return label ? tf("detChosen", { choice: confirmChoiceText(label) }) : "";
+  }
 
-    const promptSec = el("div", "detail-section");
-    promptSec.appendChild(el("h4", "detail-section-title", t("secPrompt")));
-    promptSec.appendChild(el("pre", "code-block is-text", safeStr(task.prompt)));
-    dom.detailContent.appendChild(promptSec);
-
+  /* The parts of the page. Each one is built again only when it shows something else. */
+  function detailParts(task) {
+    const events = state.taskEventsById.get(task.id) || [];
+    const waits = task.state === "needs_confirm";
+    const parts = [];
+    // The card of the question says who asks.
+    if (!waits) parts.push({ key: "head", sig: [taskRowTexts(task), task.state, task.dry_run, findBot(task.bot_slug)], build: function () { return buildDetailHead(task); } });
+    const title = waits ? "" : ownTitle(task);
+    if (title) parts.push({ key: "title", sig: [title], build: function () { return el("p", "det-title", title); } });
     if (task.result_text) {
-      const resSec = el("div", "detail-section");
-      resSec.appendChild(el("h4", "detail-section-title", t("secResult")));
-      resSec.appendChild(el("pre", "code-block is-text", safeStr(task.result_text)));
-      dom.detailContent.appendChild(resSec);
+      parts.push({ key: "answer", sig: [task.result_text], build: function () { return makeSection(t("detAnswer"), el("div", "msg-body det-text", safeStr(task.result_text))); } });
     }
     if (task.error_text) {
-      const errSec = el("div", "detail-section");
-      errSec.appendChild(el("h4", "detail-section-title", t("secError")));
-      errSec.appendChild(el("pre", "code-block is-error", noAiKeys(task.error_text) ? t(noAiKeys(task.error_text)[0]) : safeStr(task.error_text)));
-      dom.detailContent.appendChild(errSec);
+      parts.push({ key: "error", sig: [task.error_text], build: function () { return makeSection(t("detError"), makeErrorNote(task.error_text)); } });
     }
+    if (task.prompt) {
+      const mine = !isTeamTask(task) && !isChannelTask(task);
+      parts.push({ key: "asked", sig: [task.prompt, mine], build: function () {
+        const text = el("div", "msg-body det-text", safeStr(task.prompt));
+        if (!isTeamTask(task)) return makeSection(t(mine ? "detAsked" : "detAskedBot"), text);
+        // The host wrote this for the bot. It is long, and the owner already sees the title.
+        const fold = makeFold("asked:" + task.id, el("summary", "page-fold-head", t("detAskedBot")), "page-fold");
+        fold.appendChild(text);
+        return fold;
+      } });
+    }
+    const chosen = waits ? "" : chosenText(task);
+    if (chosen) parts.push({ key: "chosen", sig: [chosen], build: function () { return el("p", "act-note", chosen); } });
+    parts.push({ key: "how", sig: [task], build: function () {
+      const fold = makeFold("how:" + task.id, el("summary", "page-fold-head", t(isTerminalState(task.state) ? "pageRun" : "detHowNow")), "page-fold");
+      fold.appendChild(taskFacts(task));
+      return fold;
+    } });
+    parts.push({ key: "steps", sig: [events, task.confirm_question], build: function () {
+      const fold = makeFold("steps:" + task.id, el("summary", "page-fold-head", t("detSteps")), "page-fold");
+      fold.appendChild(buildTimeline(task, events));
+      return fold;
+    } });
+    return parts;
+  }
 
-    const evtSec = el("div", "detail-section");
-    evtSec.appendChild(el("h4", "detail-section-title", t("secEvents")));
-    const events = state.taskEventsById.get(task.id) || [];
-    if (events.length === 0) {
-      evtSec.appendChild(el("div", "empty-state", t("detailNoEvents")));
-    } else {
-      const timeline = el("div", "timeline-list");
-      for (let i = 0; i < events.length; i += 1) {
-        const evt = events[i];
-        const kind = safeStr(evt.event_kind || "event");
-        const item = el("div", "timeline-item is-" + kind.replace(/[^a-z0-9_-]/gi, ""));
-        const tHead = el("div", "timeline-head");
-        const tLeft = el("div", "timeline-head-left");
-        tLeft.appendChild(el("span", "timeline-kind", knownText("taskStep_", kind)));
-        if (evt.stage) tLeft.appendChild(el("span", "meta-pill", knownText("taskStep_", evt.stage)));
-        tHead.appendChild(tLeft);
-        tHead.appendChild(el("span", "timeline-time", formatTimestamp(evt.created_at, false)));
-        item.appendChild(tHead);
-        if (evt.message) item.appendChild(el("div", "timeline-msg", eventText(task, evt)));
-        const prettyPayload = formatPayloadJson(evt.payload_json);
-        if (prettyPayload) item.appendChild(el("pre", "timeline-payload", prettyPayload));
-        timeline.appendChild(item);
+  /* Where the conversation of a task is, or "" when it cannot go on there. */
+  function replyChat(task) {
+    if (!isTerminalState(task.state) || isTeamTask(task)) return "";
+    const key = chatOf(task);
+    const chat = key ? chatInfo(key) : null;
+    return chat && chat.kind !== "room" && !(chat.session && chat.session.status === "archived") ? key : "";
+  }
+
+  function renderDetailFoot(task) {
+    const working = task.state === "running" || task.state === "queued";
+    const chat = working ? "" : replyChat(task);
+    const foot = byId("detail-foot");
+    foot.hidden = !working && !chat;
+    reconcileChildren(foot, foot.hidden ? [] : [task], function () { return working ? "stop:" + task.id : "reply:" + task.id; }, function () {
+      return JSON.stringify([state.lang, state.pendingCancel.has(task.id), chat]);
+    }, function () {
+      if (working) return makeStopButton("detail-cancel:", task);
+      return makeButton("detail-reply:" + task.id, "btn-primary", t("detReply"), function () {
+        openChat(chat);
+        showChat(function () { replyTo(task.id); });
+      });
+    });
+  }
+
+  /* The same card as in the conversation. Its button "Details" would lead to this page. */
+  function renderDetailQuestion(task) {
+    const box = byId("detail-question");
+    syncConfirmCards(box, task && task.state === "needs_confirm" ? [task] : [], false);
+    const here = box.querySelector("[data-action^='confirm-detail:']");
+    if (here) here.hidden = true;
+  }
+
+  function renderDetail() {
+    const id = state.selectedTaskId;
+    const task = id === null ? null : taskById(id);
+    dom.detailEmpty.hidden = Boolean(task);
+    dom.detailContent.hidden = !task;
+    dom.detailEmpty.textContent = t("detLoading");
+    keepFocusIn(byId("pg-details"), function () {
+      renderDetailQuestion(task);
+      if (!task) {
+        clearNode(dom.detailContent);
+        byId("detail-foot").hidden = true;
+        return;
       }
-      evtSec.appendChild(timeline);
-    }
-    dom.detailContent.appendChild(evtSec);
-    state.lastRenderedDetailTaskId = id;
-    dom.popupBody.scrollTop = savedScrollTop;
-    restoreFocus();
+      reconcileChildren(dom.detailContent, detailParts(task), function (part) { return part.key + ":" + task.id; }, function (part) {
+        return JSON.stringify([state.lang, part.sig]);
+      }, function (part) { return part.build(); });
+      renderDetailFoot(task);
+    });
+    state.lastRenderedDetailTaskId = task ? id : null;
   }
 
   PAGES.activity = {
-    size: "page", node: "view-tasks", tip: "tipActivity", marks: ["tasks"],
+    size: "page", node: "view-tasks", tip: "tipActivity", marks: ["tasks", "team", "skills"],
     title: function () { return t("navActivity"); },
+    open: function () { loadTeam(); },
     draw: function () { renderTaskList(); }
   };
 
@@ -344,14 +923,34 @@
     title: function () { return t("pageDetails"); },
     open: function (taskId) { if (taskId !== null && taskId !== undefined) selectTask(taskId); },
     draw: function (taskId) {
-      // One page back: the task of that page is shown again.
-      if (taskId !== state.selectedTaskId && state.tasksById.has(taskId)) { selectTask(taskId); return; }
+      // One page back: the task of that page is shown again. Not while a page that is gone is still closing.
+      const known = taskId !== null && taskId !== undefined;
+      if (known && taskId !== state.selectedTaskId && popup.target === null) { selectTask(taskId); return; }
       renderDetail();
     }
   };
 
   function bindActivity() {
-    bindRovingTablist(dom.tasksKpiBar);
+    const view = byId("view-tasks");
+    const tools = dom.taskSearchInput.parentNode;
+    // What waits comes first, also for the keyboard. Then the search and the list "Show" side by side.
+    view.insertBefore(dom.tasksConfirmSection, tools);
+    dom.tasksKpiBar.setAttribute("role", "group");
+    tools.appendChild(dom.tasksKpiBar);
+    dom.taskTotalPill.hidden = true;
+    const team = el("div", "confirm-list");
+    team.id = "waits-team";
+    const skills = el("div", "link-list act-skills");
+    skills.id = "waits-skills";
+    dom.tasksConfirmSection.appendChild(team);
+    dom.tasksConfirmSection.appendChild(skills);
+    const question = el("div", "confirm-list");
+    question.id = "detail-question";
+    const foot = el("div", "det-foot");
+    foot.id = "detail-foot";
+    dom.inspectorHeaderId.hidden = true;
+    dom.detailContent.parentNode.insertBefore(question, dom.detailEmpty);
+    dom.detailContent.parentNode.appendChild(foot);
     const flushSearchQuery = function (val) {
       if (state.searchTimer !== null) {
         window.clearTimeout(state.searchTimer);
@@ -388,4 +987,3 @@
       scheduleSearchQuery();
     });
   }
-

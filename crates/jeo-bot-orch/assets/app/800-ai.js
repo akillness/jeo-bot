@@ -1,4 +1,4 @@
-  /* Providers & Agents Section */
+  /* --- What is chosen or typed and not saved yet --- */
   function saveProviderDraft(provId, patch) {
     if (!provId || !patch || typeof patch !== "object") return;
     const key = String(provId);
@@ -27,650 +27,396 @@
     Object.keys(state.agentPicks).forEach(function (key) { if (key.indexOf(agent + ":") === 0) delete state.agentPicks[key]; });
   }
 
-  function updateProviderBusyButtons() {
-    if (!dom.agentsRouterSection) return;
-    const cards = dom.agentsRouterSection.querySelectorAll(".provider-api-card");
-    for (let i = 0; i < cards.length; i += 1) {
-      const card = cards[i];
-      const isAvail = card.getAttribute("data-provider-available") === "1";
-      const hasBot = Boolean(getSelectedBotObj());
-      const saveBtn = card.querySelector("[data-provider-action='save']");
-      if (saveBtn) { saveBtn.disabled = state.providersBusy; saveBtn.textContent = state.providersBusy ? t("providersSaving") : t("providersSaveBtn"); }
-      const testBtn = card.querySelector("[data-provider-action='test']");
-      if (testBtn) { testBtn.disabled = state.providersBusy; testBtn.textContent = state.providersBusy ? t("providersTesting") : t("providersTestBtn"); }
-      const useBotBtn = card.querySelector("[data-provider-action='use-bot']");
-      if (useBotBtn) useBotBtn.disabled = state.providersBusy || !isAvail || !hasBot;
-      const primaryBtn = card.querySelector("[data-provider-action='primary']");
-      if (primaryBtn) primaryBtn.disabled = state.providersBusy || !isAvail;
-      const rmBtn = card.querySelector("[data-provider-action='remove']");
-      if (rmBtn) { rmBtn.disabled = state.providersBusy; rmBtn.textContent = state.providersBusy ? t("providersRemoving") : t("providersRemoveBtn"); }
-    }
+  /* --- Page "ai": one row for each AI. A tap opens its form in place, and only one is open --- */
+  // `open`: the open row. `order`: the rows as they stood when the page was opened, so that a row
+  // does not walk away under the hand when its AI is connected.
+  const aiUi = { open: "", order: [], layer: null };
+
+  function aiName(item) {
+    return safeStr(item.display_name || item.agent || item.provider).replace(/ (CLI|\(Local\))$/, "");
   }
 
-  function renderAgentsSection(opts) {
-    const forceAll = Boolean(opts && opts.forceAll);
-    const forceCard = opts && opts.forceCard ? String(opts.forceCard) : "";
-    const snap = state.agents;
+  function agentList() {
+    return state.agents && Array.isArray(state.agents.agents) ? state.agents.agents.filter(Boolean) : [];
+  }
 
-    let headerSlot = dom.agentsRouterSection.querySelector(".providers-header-slot");
-    let apiSlot = dom.agentsRouterSection.querySelector(".providers-api-slot");
-    let oauthSlot = dom.agentsRouterSection.querySelector(".providers-oauth-slot");
-    const activeEl = document.activeElement;
-    const composingInsideAgents = Boolean(state.isComposing && activeEl && dom.agentsRouterSection.contains(activeEl));
-    if (forceAll && composingInsideAgents) {
-      state.providersRenderDeferred = true;
-      state.dirty.jev = true;
+  /* The names of all that can answer now. */
+  function connectedAis() {
+    return agentList().filter(function (a) { return a.logged_in; })
+      .concat(state.apiProviders.filter(function (p) { return p && p.available; })).map(aiName);
+  }
+
+  /* All of them: connected first, then those that need only a sign-in, a key, an address, a program. */
+  function aiRows() {
+    const rows = agentList().map(function (ag) {
+      const at = ag.logged_in ? 0 : (ag.installed ? 1 : 4);
+      return { key: "agent:" + ag.agent, id: safeStr(ag.agent), agent: ag, name: aiName(ag), rank: at, state: ["aiOn", "aiSignIn", "", "", "aiMissing"][at], on: at === 0 };
+    }).concat(state.apiProviders.filter(Boolean).map(function (ap) {
+      const local = ap.kind === "local";
+      const at = ap.available ? 0 : (local ? 3 : 2);
+      const word = ap.available ? "aiOn" : (ap.configured ? "aiNotReady" : (local ? "aiNotSet" : "aiNeedsKey"));
+      return { key: "api:" + ap.provider, id: safeStr(ap.provider), api: ap, name: aiName(ap), rank: at, state: word, on: at === 0 };
+    }));
+    if (aiUi.order.length === 0) {
+      aiUi.order = rows.slice().sort(function (a, b) { return a.rank - b.rank; }).map(function (row) { return row.key; });
     }
-    if ((forceAll && !composingInsideAgents) || !headerSlot || !apiSlot || !oauthSlot) {
-      clearNode(dom.agentsRouterSection);
-      headerSlot = el("div", "providers-header-slot");
-      apiSlot = el("div", "providers-api-slot");
-      oauthSlot = el("div", "providers-oauth-slot");
-      dom.agentsRouterSection.appendChild(headerSlot);
-      dom.agentsRouterSection.appendChild(apiSlot);
-      dom.agentsRouterSection.appendChild(oauthSlot);
+    const place = function (row) {
+      const at = aiUi.order.indexOf(row.key);
+      return at < 0 ? aiUi.order.length : at;
+    };
+    return rows.sort(function (a, b) { return place(a) - place(b); });
+  }
+
+  function findAiRow(key) {
+    return Array.from(dom.agentsRouterSection.querySelectorAll(".ai-row")).find(function (row) { return row.getAttribute("data-node-key") === key; }) || null;
+  }
+
+  function paintAiState(row, item) {
+    const word = row.querySelector(".ai-state");
+    word.textContent = t(item.state);
+    word.classList.toggle("is-on", item.on);
+  }
+
+  function buildAiRow(item) {
+    const row = el("details", "page-fold ai-row");
+    row.setAttribute("name", "ai");
+    row.setAttribute("tabindex", "-1");
+    row.setAttribute("data-action", "ai-row:" + item.key);
+    if (item.api) {
+      row.setAttribute("data-provider-card", item.id);
+      row.setAttribute("data-provider-available", item.on ? "1" : "0");
     }
-
-    clearNode(headerSlot);
-
-    const headerCard = el("div", "glass-card");
-    const head = el("div", "card-head");
-    const titleWrap = el("div", "agents-head-copy");
-    titleWrap.appendChild(el("h3", "card-title", t("agentsSectionTitle")));
-    titleWrap.appendChild(el("p", "view-subtitle", t("agentsSectionSubtitle")));
-    head.appendChild(titleWrap);
-
-    const actions = el("div", "agents-head-actions");
-    if (snap) {
-      actions.appendChild(el("span", "badge " + (snap.orca_available ? "badge-live" : "badge-neutral"), snap.orca_available ? t("agentsOrcaReady") : t("agentsOrcaOffline")));
-    }
-    const refreshBtn = el("button", "btn btn-ghost btn-sm", state.agentsBusy ? t("agentsRefreshing") : t("agentsRefreshBtn"));
-    refreshBtn.type = "button";
-    refreshBtn.disabled = state.agentsBusy;
-    refreshBtn.addEventListener("click", refreshAgents);
-    actions.appendChild(refreshBtn);
-
-    const syncBtn = el("button", "btn btn-primary btn-sm", state.agentsBusy ? t("agentsSyncing") : t("agentsSyncBtn"));
-    syncBtn.type = "button";
-    syncBtn.disabled = state.agentsBusy;
-    syncBtn.addEventListener("click", syncAgentsRouter);
-    actions.appendChild(syncBtn);
-    head.appendChild(actions);
-    headerCard.appendChild(head);
-
-    if (!snap) {
-      headerCard.appendChild(el("div", "empty-state", t("agentsLoading")));
-      headerSlot.appendChild(headerCard);
-      clearNode(apiSlot);
-      return;
-    }
-
-    const agentsList = Array.isArray(snap.agents) ? snap.agents : [];
-    const loggedInCount = Array.isArray(snap.logged_in_agents) ? snap.logged_in_agents.length : 0;
-    const apiList = Array.isArray(state.apiProviders) ? state.apiProviders : [];
-    const readyApiCount = apiList.filter(function (p) { return p && p.available; }).length;
-    const summaryRow = el("div", "agents-summary-row");
-    summaryRow.appendChild(el("span", "meta-pill is-bot", loggedInCount + " / " + agentsList.length + " " + t("providersSummaryOauth")));
-    summaryRow.appendChild(el("span", "meta-pill", readyApiCount + " / " + apiList.length + " " + t("providersSummaryApi")));
-    summaryRow.appendChild(el("span", "meta-pill", Number(snap.total_available_models || 0) + " " + t("agentsSummaryAvailable")));
-    if (Array.isArray(snap.ready_router_profiles) && snap.ready_router_profiles.length > 0) {
-      summaryRow.appendChild(el("span", "meta-pill", t("agentsReadyProfiles") + ": " + snap.ready_router_profiles.join(", ")));
-    }
-    headerCard.appendChild(summaryRow);
-    headerSlot.appendChild(headerCard);
-
-    const composingInsideApi = Boolean(state.isComposing && activeEl && apiSlot.contains(activeEl));
-    if (state.providersVaultError) {
-      if (composingInsideApi) {
-        state.providersRenderDeferred = true;
-        state.dirty.jev = true;
-      } else {
-        clearNode(apiSlot);
-        const apiSubErr = el("div", "providers-subhead");
-        apiSubErr.appendChild(el("h4", "providers-subhead-title", t("providersApiSubhead")));
-        apiSubErr.appendChild(el("span", "badge badge-danger", t("providersVaultErrorBadge")));
-        apiSlot.appendChild(apiSubErr);
-        const banner = el("div", "alert-banner is-danger providers-vault-error");
-        banner.setAttribute("role", "alert");
-        banner.appendChild(el("strong", "", t("providersVaultErrorTitle")));
-        banner.appendChild(el("div", "providers-vault-error-msg", safeStr(state.providersVaultError)));
-        banner.appendChild(el("div", "providers-vault-error-hint", t("providersVaultErrorHint")));
-        apiSlot.appendChild(banner);
+    row.open = aiUi.open === item.key;
+    const head = el("summary", "page-fold-head");
+    head.setAttribute("data-action", "ai-open:" + item.key);
+    head.appendChild(el("span", "ai-name", item.name));
+    head.appendChild(el("span", "ai-state"));
+    row.appendChild(head);
+    row.appendChild(state.isOwner ? (item.api ? buildApiProviderCard(item.api) : buildOAuthAgentCard(item.agent, state.agents)) : buildAiFacts(item));
+    row.addEventListener("toggle", function () {
+      if (!row.open) {
+        if (aiUi.open === item.key) aiUi.open = "";
+        return;
       }
-    } else if (apiList.length > 0) {
-      let apiSub = apiSlot.querySelector(".providers-subhead");
-      let apiGrid = apiSlot.querySelector(".providers-api-grid");
-      if (!apiSub || !apiGrid) {
-        clearNode(apiSlot);
-        apiSub = el("div", "providers-subhead");
-        apiGrid = el("div", "providers-api-grid");
-        apiSlot.appendChild(apiSub);
-        apiSlot.appendChild(apiGrid);
-      }
-      clearNode(apiSub);
-      apiSub.appendChild(el("h4", "providers-subhead-title", t("providersApiSubhead")));
-      apiSub.appendChild(el("span", "badge badge-neutral", readyApiCount + " / " + apiList.length));
-      patchApiProvidersGrid(apiGrid, apiList, forceAll, forceCard);
-    } else if (composingInsideApi) {
-      state.providersRenderDeferred = true;
-      state.dirty.jev = true;
-    } else {
-      clearNode(apiSlot);
-    }
+      aiUi.open = item.key;
+      // Browsers that do not know the name of a group leave the others open.
+      dom.agentsRouterSection.querySelectorAll(".ai-row[open]").forEach(function (other) { if (other !== row) other.open = false; });
+    });
+    paintAiState(row, item);
+    return row;
+  }
 
-    let oauthSub = oauthSlot.querySelector(".providers-subhead");
-    let oauthEmpty = oauthSlot.querySelector(".empty-state");
-    let oauthGrid = oauthSlot.querySelector(".agents-grid");
-    if (!oauthSub) {
-      oauthSub = el("div", "providers-subhead");
-      oauthSlot.insertBefore(oauthSub, oauthSlot.firstChild);
-    }
-    clearNode(oauthSub);
-    oauthSub.appendChild(el("h4", "providers-subhead-title", t("providersOauthSubhead")));
-    oauthSub.appendChild(el("span", "badge badge-neutral", loggedInCount + " / " + agentsList.length));
+  /* On a paired phone: how it stands, without a form that cannot be sent. */
+  function buildAiFacts(item) {
+    const body = el("div", "ai-body");
+    const models = item.agent ? readyModels(item.agent).length : 0;
+    body.appendChild(makeFacts(item.agent ? [
+      [t("aiAccount"), item.agent.account_label], [t("aiModel"), item.agent.default_model], [t("aiModels"), String(models)], [t("aiVersion"), item.agent.version]
+    ] : [
+      [t("aiModel"), item.api.default_model], [t("aiAddress"), item.api.base_url]
+    ]));
+    return body;
+  }
 
-    if (agentsList.length === 0) {
-      if (oauthGrid && oauthGrid.parentNode === oauthSlot) oauthSlot.removeChild(oauthGrid);
-      if (!oauthEmpty) {
-        oauthEmpty = el("div", "empty-state", t("agentsEmpty"));
-        oauthSlot.appendChild(oauthEmpty);
-      } else {
-        oauthEmpty.textContent = t("agentsEmpty");
-      }
-      return;
-    }
+  /* --- An AI with a program of its own on this computer --- */
+  function readyModels(ag) {
+    return (Array.isArray(ag.models) ? ag.models : []).filter(function (m) { return m && m.available; });
+  }
 
-    if (oauthEmpty && oauthEmpty.parentNode === oauthSlot) oauthSlot.removeChild(oauthEmpty);
-    if (!oauthGrid) {
-      oauthGrid = el("div", "agents-grid");
-      oauthSlot.appendChild(oauthGrid);
-    }
-    patchOAuthAgentsGrid(oauthGrid, agentsList, snap, forceAll, forceCard);
+  function makeCommand(label, command, action) {
+    const box = el("div", "ai-command");
+    box.appendChild(el("p", "ai-command-label", label));
+    const row = el("div", "agent-cmd-row");
+    row.appendChild(el("code", "agent-cmd-code", command));
+    row.appendChild(makeButton(action, "btn-ghost btn-sm", t("agentsCopyBtn"), function () { copyText(command); }));
+    box.appendChild(row);
+    return box;
+  }
+
+  /* A list and the buttons that use what is chosen in it. */
+  function makeChoice(label, select, hint, buttons) {
+    const box = el("div", "ai-choice");
+    box.appendChild(makeField(label, select, hint));
+    const row = el("div", "provider-actions-row");
+    buttons.forEach(function (button) { row.appendChild(button); });
+    box.appendChild(row);
+    return box;
   }
 
   function buildOAuthAgentCard(ag, snap) {
-      const card = el("div", "glass-card agent-card" + (ag.logged_in ? " is-online" : ""));
-      card.setAttribute("data-agent-card", safeStr(ag.agent));
-      const cHead = el("div", "agent-card-head");
-      const nameWrap = el("div", "agent-title-wrap");
-      nameWrap.appendChild(el("span", "badge badge-neutral", t("providersOauthBadge")));
-      nameWrap.appendChild(el("strong", "agent-name", safeStr(ag.display_name || ag.agent)));
-      nameWrap.appendChild(el("span", "mono-cell agent-slug", safeStr(ag.agent)));
-      cHead.appendChild(nameWrap);
+    const body = el("div", "ai-body");
+    const name = safeStr(ag.agent);
+    const bot = getSelectedBotObj();
+    if (!ag.logged_in && ag.login_hint) {
+      body.appendChild(makeCommand(t(ag.installed ? "aiSignInHow" : "aiInstallHow"), safeStr(ag.login_hint), "copy:login:" + name));
+    }
 
-      let badgeCls = "badge-neutral";
-      let badgeTxt = t("agentsNotInstalled");
-      if (ag.logged_in) { badgeCls = "badge-live"; badgeTxt = t("agentsLoggedIn"); }
-      else if (ag.installed) { badgeCls = "badge-confirm"; badgeTxt = t("agentsSignedOut"); }
-      cHead.appendChild(el("span", "badge " + badgeCls, badgeTxt));
-      card.appendChild(cHead);
+    const models = readyModels(ag);
+    if (ag.logged_in && models.length > 0) {
+      const chosen = models.find(function (m) { return m.id === ag.default_model || m.is_default; }) || models[0];
+      const list = makeSelect("ai-agent-model:" + name, models.map(function (m) { return [m.id, m.id]; }), chosen.id, function () {});
+      keepPick(list, name + ":model");
+      body.appendChild(makeChoice(t("aiModel"), list, "", [
+        makeButton("ai-use:" + name, "btn-primary btn-sm", tf("aiUseFor", { bot: botName(state.selectedBot) }), function () {
+          updateBotConfig({ mode: "agent:" + name + "/" + list.value });
+        }, !bot),
+        makeButton("ai-default:" + name, "btn-ghost btn-sm", t("aiDefault"), function () {
+          selectAgentOption({ agent: name, model: list.value, role: "both" });
+        }, state.agentsBusy)
+      ]));
+    } else if (ag.logged_in) body.appendChild(el("p", "form-hint", t("aiNoModels")));
 
-      const meta = el("div", "agent-meta-row");
-      if (ag.auth_source) meta.appendChild(el("span", "meta-pill", safeStr(ag.auth_source)));
-      if (ag.account_label) meta.appendChild(el("span", "meta-pill is-bot", safeStr(ag.account_label)));
-      if (ag.version) meta.appendChild(el("span", "meta-pill", truncate(ag.version, 22)));
-      const models = Array.isArray(ag.models) ? ag.models : [];
-      const availModels = models.filter(function (m) { return m && m.available; });
-      const lockedCount = models.length - availModels.length;
-      const discCount = availModels.filter(function (m) { return m.source === "discovered"; }).length;
-      const catCount = availModels.length - discCount;
-      meta.appendChild(el(
-        "span",
-        "meta-pill",
-        availModels.length + " " + t("agentsModelsCount") +
-          (availModels.length > 0 ? " (" + discCount + " " + t("agentsDiscoveredTag") + " / " + catCount + " " + t("agentsCatalogTag") + ")" : "") +
-          (lockedCount > 0 ? " · " + lockedCount + " " + t("agentsLockedCount") : "")
-      ));
-      card.appendChild(meta);
+    const accounts = Array.isArray(ag.managed_accounts) ? ag.managed_accounts : [];
+    if (accounts.length > 1) {
+      const active = accounts.find(function (a) { return a.active || a.id === ag.active_managed_account; }) || accounts[0];
+      const list = makeSelect("ai-account:" + name, accounts.map(function (a) {
+        return [safeStr(a.id), (a.is_system ? t("aiSystemAccount") : safeStr(a.label || a.id)) + (a.jeo_provider ? " (" + safeStr(a.jeo_provider) + ")" : "")];
+      }), safeStr(active.id), function () {});
+      keepPick(list, name + ":account");
+      body.appendChild(makeChoice(t("aiAccount"), list, "agentsManagedNote", [
+        makeButton("ai-switch:" + name, "btn-ghost btn-sm", t("aiSwitch"), function () { switchManagedAccount(name, list.value); }, state.agentsBusy)
+      ]));
+    }
 
-      if (ag.logged_in && availModels.length > 0) {
-        const modelRow = el("div", "agent-select-row");
-        const modelSel = el("select", "select-input agent-select");
-        modelSel.setAttribute("aria-label", ag.agent + " " + t("agentsDefaultModelLabel"));
-        for (let m = 0; m < availModels.length; m += 1) {
-          const item = availModels[m];
-          const srcTag = item.source === "discovered" ? t("agentsDiscoveredTag") : t("agentsCatalogTag");
-          const opt = el("option", "", item.id + " [" + srcTag + "]");
-          opt.value = item.id;
-          if (item.id === ag.default_model || item.is_default) opt.selected = true;
-          modelSel.appendChild(opt);
-        }
-        keepPick(modelSel, ag.agent + ":model");
-        modelRow.appendChild(modelSel);
+    const orca = Array.isArray(ag.orca_accounts) ? ag.orca_accounts : [];
+    if (snap.orca_available && orca.length > 0) {
+      const active = orca.find(function (a) { return a.active || a.selected; }) || orca[0];
+      const list = makeSelect("ai-orca:" + name, orca.map(function (a) { return [safeStr(a.selector || a.id), safeStr(a.masked_label || a.id)]; }), safeStr(active.selector || active.id), function () {});
+      keepPick(list, name + ":orca");
+      body.appendChild(makeChoice(t("aiOrcaAccount"), list, "agentsOrcaNote", [
+        makeButton("ai-orca-use:" + name, "btn-ghost btn-sm", t("aiSwitch"), function () { selectAgentOption({ agent: name, account: list.value }); }, state.agentsBusy)
+      ]));
+    }
 
-        const setBtn = el("button", "btn btn-ghost btn-xs", t("agentsSetDefault"));
-        setBtn.type = "button";
-        setBtn.disabled = state.agentsBusy;
-        setBtn.addEventListener("click", (function (agentId, selEl) {
-          return function () { selectAgentOption({ agent: agentId, model: selEl.value, role: "both" }); };
-        })(ag.agent, modelSel));
-        modelRow.appendChild(setBtn);
-
-        const useBtn = el("button", "btn btn-primary btn-xs", t("agentsUseNow"));
-        useBtn.type = "button";
-        useBtn.disabled = !getSelectedBotObj();
-        useBtn.addEventListener("click", (function (agentId, selEl) {
-          return function () { updateBotConfig({ mode: "agent:" + agentId + "/" + selEl.value }); };
-        })(ag.agent, modelSel));
-        modelRow.appendChild(useBtn);
-        card.appendChild(modelRow);
-      } else if (ag.logged_in) {
-        card.appendChild(el("div", "agent-orca-note", t("agentsNoModelsReady")));
-      }
-
-      const managedAccounts = Array.isArray(ag.managed_accounts) ? ag.managed_accounts : [];
-      if (managedAccounts.length > 0) {
-        const mgWrap = el("div", "agent-managed-box");
-        const mgHead = el("div", "agent-box-head");
-        mgHead.appendChild(el("span", "compact-label", t("agentsManagedAccountLabel")));
-        mgHead.appendChild(el("span", "badge badge-live", t("agentsDirectCliBadge")));
-        mgWrap.appendChild(mgHead);
-        const mgRow = el("div", "agent-select-row");
-        const mgSel = el("select", "select-input agent-select");
-        mgSel.setAttribute("aria-label", ag.agent + " " + t("agentsManagedAccountLabel"));
-        for (let mIdx = 0; mIdx < managedAccounts.length; mIdx += 1) {
-          const ma = managedAccounts[mIdx];
-          const baseLbl = ma.is_system ? t("agentsSystemDefault") : safeStr(ma.label || ma.id);
-          const provTag = ma.jeo_provider ? " [" + safeStr(ma.jeo_provider) + "]" : "";
-          const countTag = ma.logged_in ? " (" + Number(ma.model_count || 0) + ")" : "";
-          const opt = el("option", "", baseLbl + provTag + countTag);
-          opt.value = safeStr(ma.id);
-          if (ma.active || ma.id === ag.active_managed_account) opt.selected = true;
-          mgSel.appendChild(opt);
-        }
-        keepPick(mgSel, ag.agent + ":account");
-        mgRow.appendChild(mgSel);
-        const switchBtn = el("button", "btn btn-primary btn-xs", state.agentsBusy ? t("agentsSwitchingAccount") : t("agentsSwitchAccountBtn"));
-        switchBtn.type = "button";
-        switchBtn.disabled = state.agentsBusy;
-        switchBtn.addEventListener("click", (function (agentId, selEl) {
-          return function () { switchManagedAccount(agentId, selEl.value); };
-        })(ag.agent, mgSel));
-        mgRow.appendChild(switchBtn);
-        mgWrap.appendChild(mgRow);
-        mgWrap.appendChild(el("div", "agent-orca-note", t("agentsManagedNote")));
-        card.appendChild(mgWrap);
-      }
-
-      const orcaAccounts = Array.isArray(ag.orca_accounts) ? ag.orca_accounts : [];
-      if (snap.orca_available && orcaAccounts.length > 0) {
-        const orcaWrap = el("div", "agent-orca-box");
-        const orcaHead = el("div", "agent-box-head");
-        orcaHead.appendChild(el("span", "compact-label", t("agentsOrcaAccountLabel")));
-        orcaHead.appendChild(el("span", "badge badge-neutral", t("agentsOrcaHostBadge")));
-        orcaWrap.appendChild(orcaHead);
-        const orcaRow = el("div", "agent-select-row");
-        const acctSel = el("select", "select-input agent-select");
-        acctSel.setAttribute("aria-label", ag.agent + " " + t("agentsOrcaAccountLabel"));
-        for (let a = 0; a < orcaAccounts.length; a += 1) {
-          const acct = orcaAccounts[a];
-          const opt = el("option", "", safeStr(acct.masked_label || acct.id));
-          opt.value = safeStr(acct.selector || acct.id);
-          if (acct.active || acct.selected) opt.selected = true;
-          acctSel.appendChild(opt);
-        }
-        keepPick(acctSel, ag.agent + ":orca");
-        orcaRow.appendChild(acctSel);
-        const applyBtn = el("button", "btn btn-ghost btn-xs", t("agentsApplyOrca"));
-        applyBtn.type = "button";
-        applyBtn.disabled = state.agentsBusy;
-        applyBtn.addEventListener("click", (function (agentId, selEl) {
-          return function () { selectAgentOption({ agent: agentId, account: selEl.value }); };
-        })(ag.agent, acctSel));
-        orcaRow.appendChild(applyBtn);
-        orcaWrap.appendChild(orcaRow);
-        orcaWrap.appendChild(el("div", "agent-orca-note", t("agentsOrcaNote")));
-        card.appendChild(orcaWrap);
-      }
-
-      const addHint = safeStr(ag.account_add_hint || "");
-      if (addHint || (!ag.logged_in && ag.login_hint)) {
-        const cmdBox = el("div", "agent-cmd-box");
-        if (addHint) {
-          cmdBox.appendChild(el("span", "compact-label", t("agentsAddAccountHintLabel")));
-          const addRow = el("div", "agent-cmd-row");
-          addRow.appendChild(el("code", "agent-cmd-code", addHint));
-          const addCopy = el("button", "btn btn-ghost btn-xs", t("agentsCopyBtn"));
-          addCopy.type = "button";
-          addCopy.setAttribute("data-action", "copy:add:" + ag.agent);
-          addCopy.addEventListener("click", (function (cmd) { return function () { copyText(cmd); }; })(addHint));
-          addRow.appendChild(addCopy);
-          cmdBox.appendChild(addRow);
-        }
-        if (!ag.logged_in && ag.login_hint) {
-          cmdBox.appendChild(el("span", "compact-label", t("agentsLoginCmdLabel")));
-          const cmdRow = el("div", "agent-cmd-row");
-          cmdRow.appendChild(el("code", "agent-cmd-code", safeStr(ag.login_hint)));
-          const copyBtn = el("button", "btn btn-ghost btn-xs", t("agentsCopyBtn"));
-          copyBtn.type = "button";
-          copyBtn.setAttribute("data-action", "copy:login:" + ag.agent);
-          copyBtn.addEventListener("click", (function (cmd) { return function () { copyText(cmd); }; })(safeStr(ag.login_hint)));
-          cmdRow.appendChild(copyBtn);
-          cmdBox.appendChild(cmdRow);
-        }
-        if (ag.orca_add_hint) {
-          cmdBox.appendChild(el("span", "compact-label", t("agentsOrcaAddLabel")));
-          const oRow = el("div", "agent-cmd-row");
-          oRow.appendChild(el("code", "agent-cmd-code", safeStr(ag.orca_add_hint)));
-          const oCopy = el("button", "btn btn-ghost btn-xs", t("agentsCopyBtn"));
-          oCopy.type = "button";
-          oCopy.setAttribute("data-action", "copy:orca:" + ag.agent);
-          oCopy.addEventListener("click", (function (cmd) { return function () { copyText(cmd); }; })(safeStr(ag.orca_add_hint)));
-          oRow.appendChild(oCopy);
-          cmdBox.appendChild(oRow);
-        }
-        card.appendChild(cmdBox);
-      }
-      return card;
+    if (ag.logged_in && ag.account_add_hint) body.appendChild(makeCommand(t("aiAddAccount"), safeStr(ag.account_add_hint), "copy:add:" + name));
+    if (ag.orca_add_hint && snap.orca_available) body.appendChild(makeCommand(t("aiAddOrca"), safeStr(ag.orca_add_hint), "copy:orca:" + name));
+    if (ag.installed) {
+      body.appendChild(makeFacts([
+        [t("aiAccountNow"), ag.account_label], [t("aiModels"), ag.logged_in ? String(models.length) : ""], [t("aiVersion"), ag.version]
+      ]));
+    }
+    return body;
   }
 
-  function patchOAuthAgentsGrid(grid, agentsList, snap, forceAll, forceAgent) {
-    const existingByAgent = Object.create(null);
-    const oldChildren = Array.prototype.slice.call(grid.children);
-    for (let i = 0; i < oldChildren.length; i += 1) {
-      const aid = oldChildren[i].getAttribute("data-agent-card");
-      if (aid) existingByAgent[aid] = oldChildren[i];
-    }
-    const desiredIds = new Set();
-    const activeEl = document.activeElement;
-    for (let i = 0; i < agentsList.length; i += 1) {
-      const ag = agentsList[i];
-      const aid = safeStr(ag.agent);
-      desiredIds.add(aid);
-      const existing = existingByAgent[aid] || null;
-      const isFocused = Boolean(existing && activeEl && existing.contains(activeEl));
-      const wantsForce = Boolean(forceAll || forceAgent === aid);
-      if (existing && isFocused && state.isComposing) {
-        if (wantsForce) {
-          state.providersRenderDeferred = true;
-          state.dirty.jev = true;
-        }
-        continue;
-      }
-      if (existing && isFocused && !wantsForce) continue;
-      const nextCard = buildOAuthAgentCard(ag, snap);
-      if (existing) grid.replaceChild(nextCard, existing);
-      else grid.appendChild(nextCard);
-    }
-    for (let i = 0; i < oldChildren.length; i += 1) {
-      const aid = oldChildren[i].getAttribute("data-agent-card");
-      if (aid && !desiredIds.has(aid) && oldChildren[i].parentNode === grid) {
-        if (state.isComposing && activeEl && oldChildren[i].contains(activeEl)) {
-          state.providersRenderDeferred = true;
-          state.dirty.jev = true;
-          continue;
-        }
-        grid.removeChild(oldChildren[i]);
-      }
-    }
+  /* --- An AI that is reached with a key, or a model on this computer --- */
+  function makeTextInput(action, type, value, placeholder, onInput) {
+    const input = el("input", "text-input");
+    nameControl(input, action);
+    input.type = type;
+    input.autocomplete = type === "password" ? "new-password" : "off";
+    input.spellcheck = false;
+    input.value = value;
+    input.placeholder = placeholder;
+    if (onInput) input.addEventListener("input", function () { onInput(input.value); });
+    return input;
+  }
+
+  /* Where the key comes from: what is chosen now, or what is saved. */
+  function keySource(ap, draft, hasKey, local) {
+    if (!hasKey) return "local";
+    if (typeof draft.auth_source === "string") return draft.auth_source;
+    if (local) return ap.has_stored_key ? "stored_key" : (ap.auth_source === "env_var" || ap.env_key_present ? "env_var" : "local");
+    return ap.auth_source === "stored_key" || !ap.env_key_present ? "stored_key" : "env_var";
   }
 
   function buildApiProviderCard(ap) {
-    const isLocal = ap.kind === "local";
-    const supportsApiKey = ap.supports_api_key !== false && ap.provider !== "ollama";
-    const supportsKeylessLocal = ap.supports_keyless_local === true || isLocal;
-    const provKey = safeStr(ap.provider);
-    const draft = state.providerDrafts[provKey] || {};
-    const effectiveModel = typeof draft.model === "string" ? draft.model : safeStr(ap.default_model);
-    const effectiveBase = typeof draft.base_url === "string" ? draft.base_url : safeStr(ap.base_url || "");
-    const effectiveEnv = typeof draft.api_key_env === "string" ? draft.api_key_env : safeStr(ap.api_key_env || "");
-    let effectiveAuth = "local";
-    if (!supportsApiKey) {
-      effectiveAuth = "local";
-    } else if (supportsKeylessLocal) {
-      effectiveAuth = typeof draft.auth_source === "string"
-        ? draft.auth_source
-        : (ap.has_stored_key ? "stored_key" : (ap.auth_source === "env_var" || ap.env_key_present ? "env_var" : "local"));
-    } else {
-      effectiveAuth = typeof draft.auth_source === "string"
-        ? draft.auth_source
-        : ((ap.auth_source === "stored_key" || !ap.env_key_present) ? "stored_key" : "env_var");
-    }
+    const id = safeStr(ap.provider);
+    const local = ap.supports_keyless_local === true || ap.kind === "local";
+    const hasKey = ap.supports_api_key !== false && id !== "ollama";
+    const draft = state.providerDrafts[id] || {};
+    const kept = function (name, saved) { return typeof draft[name] === "string" ? draft[name] : safeStr(saved); };
+    const form = el("form", "ai-body");
+    form.noValidate = true;
+    if (ap.configured && !ap.available && ap.availability_reason) form.appendChild(el("p", "form-hint", safeStr(ap.availability_reason)));
 
-    const card = el("div", "glass-card provider-api-card" + (ap.available ? " is-online" : ""));
-    card.setAttribute("data-provider-card", provKey);
-    card.setAttribute("data-provider-available", ap.available ? "1" : "0");
+    const known = (Array.isArray(ap.models) && ap.models.length > 0 ? ap.models : [ap.default_model]).map(safeStr);
+    const model = makeTextInput("ai-model-name:" + id, "text", kept("model", ap.default_model), t("aiModelName"), function (value) { saveProviderDraft(id, { model: value }); });
+    const other = known.indexOf(model.value) < 0;
+    const list = makeSelect("ai-model:" + id, known.map(function (name) { return [name, name]; }).concat([["", t("aiOtherModel")]]), other ? "" : model.value, function (value) {
+      nameField.hidden = value !== "";
+      model.value = value;
+      saveProviderDraft(id, { model: value });
+      if (value === "") model.focus();
+    });
+    const nameField = makeField(t("aiModelName"), model, "");
+    nameField.hidden = !other;
+    form.appendChild(makeField(t("aiModel"), list, ""));
+    form.appendChild(nameField);
 
-    const cHead = el("div", "agent-card-head");
-    const nameWrap = el("div", "agent-title-wrap");
-    nameWrap.appendChild(el("span", "badge " + (isLocal ? "badge-neutral" : "badge-bot"), isLocal ? t("providersLocalBadge") : t("providersApiBadge")));
-    nameWrap.appendChild(el("strong", "agent-name", safeStr(ap.display_name || ap.provider)));
-    nameWrap.appendChild(el("span", "mono-cell agent-slug", provKey));
-    cHead.appendChild(nameWrap);
-
-    let statusCls = "badge-neutral";
-    let statusTxt = t("providersNotConfigured");
-    if (ap.has_stored_key) { statusCls = "badge-live"; statusTxt = t("providersStoredKeyBadge"); }
-    else if (ap.available && !isLocal) { statusCls = "badge-live"; statusTxt = t("providersEnvReadyBadge"); }
-    else if (ap.available) { statusCls = "badge-live"; statusTxt = t("providersConfigured"); }
-    else if (ap.configured) { statusCls = "badge-confirm"; statusTxt = t("providersConfigured"); }
-    cHead.appendChild(el("span", "badge " + statusCls, statusTxt));
-    card.appendChild(cHead);
-
-    const form = el("div", "provider-form-grid");
-    const modelField = el("div", "provider-field");
-    modelField.appendChild(el("span", "compact-label", t("providersModelLabel")));
-    const modelSel = el("select", "select-input");
-    modelSel.setAttribute("aria-label", provKey + " model preset");
-    const curated = Array.isArray(ap.models) && ap.models.length > 0 ? ap.models : [ap.default_model];
-    for (let m = 0; m < curated.length; m += 1) {
-      const opt = el("option", "", safeStr(curated[m]));
-      opt.value = safeStr(curated[m]);
-      if (safeStr(curated[m]) === effectiveModel) opt.selected = true;
-      modelSel.appendChild(opt);
-    }
-    const modelInput = el("input", "text-input");
-    modelInput.type = "text";
-    modelInput.autocomplete = "off";
-    modelInput.spellcheck = false;
-    modelInput.value = effectiveModel;
-    modelInput.placeholder = t("providersModelCustomPlaceholder");
-    modelInput.setAttribute("aria-label", provKey + " custom model id");
-    modelSel.addEventListener("change", (function (pId, inp) {
-      return function () { inp.value = this.value; saveProviderDraft(pId, { model: this.value }); };
-    })(provKey, modelInput));
-    modelInput.addEventListener("input", (function (pId) {
-      return function () { saveProviderDraft(pId, { model: this.value }); };
-    })(provKey));
-    modelField.appendChild(modelSel);
-    modelField.appendChild(modelInput);
-    form.appendChild(modelField);
-
-    let authSel = null;
-    let keyInput = null;
-    let envInput = null;
-
-    if (supportsApiKey) {
-      const authField = el("div", "provider-field");
-      authField.appendChild(el("span", "compact-label", t("providersAuthSourceLabel")));
-      authSel = el("select", "select-input");
-      authSel.setAttribute("aria-label", provKey + " auth source");
-      if (supportsKeylessLocal) {
-        const optLocal = el("option", "", t("providersAuthLocalOption"));
-        optLocal.value = "local";
-        if (effectiveAuth === "local") optLocal.selected = true;
-        authSel.appendChild(optLocal);
-      }
-      const optStored = el("option", "", t("providersAuthStoredKey"));
-      optStored.value = "stored_key";
-      const optEnv = el("option", "", t("providersAuthEnvVar"));
-      optEnv.value = "env_var";
-      if (effectiveAuth === "env_var") optEnv.selected = true;
-      else if (effectiveAuth === "stored_key" || !supportsKeylessLocal) optStored.selected = true;
-      authSel.appendChild(optStored);
-      authSel.appendChild(optEnv);
-      authField.appendChild(authSel);
-      form.appendChild(authField);
-
-      const keyField = el("div", "provider-field");
-      keyField.appendChild(el("span", "compact-label", t("providersApiKeyLabel")));
-      keyInput = el("input", "text-input");
-      keyInput.type = "password";
-      keyInput.autocomplete = "new-password";
-      keyInput.spellcheck = false;
-      keyInput.placeholder = ap.has_stored_key ? t("providersApiKeyReplacePlaceholder") : t("providersApiKeyPlaceholder");
-      keyInput.setAttribute("aria-label", provKey + " api key");
-      keyField.appendChild(keyInput);
+    let source = null;
+    let key = null;
+    let variable = null;
+    if (hasKey) {
+      source = makeSelect("ai-source:" + id, (local ? [["local", t("aiKeyNone")]] : []).concat([["stored_key", t("aiKeySaved")], ["env_var", t("aiKeyVariable")]]), keySource(ap, draft, hasKey, local), function (value) {
+        saveProviderDraft(id, { auth_source: value });
+        showSource();
+      });
+      key = makeTextInput("ai-key:" + id, "password", "", t(ap.has_stored_key ? "aiKeyReplace" : "aiKeyPaste"), null);
+      // A key that is typed and not saved yet stands only in this field. It moves to the new one.
+      const before = findAiRow("api:" + id);
+      const typed = before ? before.querySelector("input[type='password']") : null;
+      if (typed) key.value = typed.value;
+      variable = makeTextInput("ai-variable:" + id, "text", kept("api_key_env", ap.api_key_env), "", function (value) { saveProviderDraft(id, { api_key_env: value }); });
+      const keyField = makeField(t("aiKey"), key, "aiKeyNote");
+      const variableField = makeField(t("aiVariable"), variable, "");
+      const showSource = function () {
+        keyField.hidden = source.value !== "stored_key";
+        variableField.hidden = source.value !== "env_var";
+      };
+      showSource();
+      form.appendChild(makeField(t("aiKeyFrom"), source, ""));
       form.appendChild(keyField);
-
-      const envField = el("div", "provider-field");
-      envField.appendChild(el("span", "compact-label", t("providersEnvVarLabel")));
-      envInput = el("input", "text-input");
-      envInput.type = "text";
-      envInput.autocomplete = "off";
-      envInput.spellcheck = false;
-      envInput.value = effectiveEnv;
-      envInput.setAttribute("aria-label", provKey + " env var name");
-      envInput.addEventListener("input", (function (pId) {
-        return function () { saveProviderDraft(pId, { api_key_env: this.value }); };
-      })(provKey));
-      envField.appendChild(envInput);
-      form.appendChild(envField);
-
-      const syncAuthVisibility = function () {
-        keyField.hidden = authSel.value !== "stored_key";
-        envField.hidden = authSel.value !== "env_var";
-      };
-      authSel.addEventListener("change", (function (pId) {
-        return function () { saveProviderDraft(pId, { auth_source: this.value }); syncAuthVisibility(); };
-      })(provKey));
-      syncAuthVisibility();
-    } else {
-      form.appendChild(el("div", "agent-orca-note", t("providersAuthLocal")));
+      form.appendChild(variableField);
     }
+    const address = makeTextInput("ai-address:" + id, "text", kept("base_url", ap.base_url), safeStr(ap.default_base_url), function (value) { saveProviderDraft(id, { base_url: value }); });
+    form.appendChild(makeField(t(local ? "aiAddress" : "aiAddressOther"), address, ""));
 
-    const baseField = el("div", "provider-field");
-    baseField.appendChild(el("span", "compact-label", t("providersBaseUrlLabel")));
-    const baseInput = el("input", "text-input");
-    baseInput.type = "text";
-    baseInput.autocomplete = "off";
-    baseInput.spellcheck = false;
-    baseInput.value = effectiveBase;
-    baseInput.placeholder = safeStr(ap.default_base_url || "");
-    baseInput.setAttribute("aria-label", provKey + " base url");
-    baseInput.addEventListener("input", (function (pId) {
-      return function () { saveProviderDraft(pId, { base_url: this.value }); };
-    })(provKey));
-    baseField.appendChild(baseInput);
-    form.appendChild(baseField);
-    card.appendChild(form);
-
-    const actions = el("div", "provider-actions-row");
-    const saveBtn = el("button", "btn btn-primary btn-xs", state.providersBusy ? t("providersSaving") : t("providersSaveBtn"));
-    saveBtn.type = "button";
-    saveBtn.setAttribute("data-provider-action", "save");
-    saveBtn.disabled = state.providersBusy;
-    saveBtn.addEventListener("click", (function (provId, mInp, aSel, kInp, eInp, bInp, hasKey, apiKeyFlag) {
-      return function () {
-        const body = {
-          provider: provId,
-          model: mInp.value.trim() || undefined,
-          base_url: bInp.value.trim(),
-          sync_router: true
-        };
-        const draftPatch = { model: mInp.value, base_url: bInp.value };
-        if (!apiKeyFlag) {
-          body.auth_source = "local";
-          draftPatch.auth_source = "local";
-        } else {
-          const src = aSel.value;
-          body.auth_source = src;
-          draftPatch.auth_source = src;
-          if (src === "stored_key") {
-            const kv = kInp.value.trim();
-            if (!kv && !hasKey) { showToast(t("providersKeyRequired"), "warn"); return; }
-            if (kv) body.api_key = kv;
-          } else if (src === "env_var") {
-            body.api_key_env = eInp.value.trim();
-            draftPatch.api_key_env = eInp.value;
-          }
+    const save = function () {
+      const body = { provider: id, model: model.value.trim() || undefined, base_url: address.value.trim(), sync_router: true, auth_source: source ? source.value : "local" };
+      const typedKey = key ? key.value.trim() : "";
+      if (body.auth_source === "stored_key") {
+        if (!typedKey && ap.has_stored_key !== true) {
+          showToast(t("providersKeyRequired"), "warn");
+          key.focus();
+          return;
         }
-        saveProviderDraft(provId, draftPatch);
-        configureApiProvider(body, kInp);
-      };
-    })(provKey, modelInput, authSel, keyInput, envInput, baseInput, ap.has_stored_key === true, supportsApiKey));
-    actions.appendChild(saveBtn);
-
-    const testBtn = el("button", "btn btn-ghost btn-xs", state.providersBusy ? t("providersTesting") : t("providersTestBtn"));
-    testBtn.type = "button";
-    testBtn.setAttribute("data-provider-action", "test");
-    testBtn.disabled = state.providersBusy;
-    testBtn.addEventListener("click", (function (provId) { return function () { testApiProvider(provId); }; })(provKey));
-    actions.appendChild(testBtn);
-
-    const useBotBtn = el("button", "btn btn-ghost btn-xs", t("providersUseBotBtn"));
-    useBotBtn.type = "button";
-    useBotBtn.setAttribute("data-provider-action", "use-bot");
-    useBotBtn.disabled = state.providersBusy || !ap.available || !getSelectedBotObj();
-    useBotBtn.addEventListener("click", (function (provId, mInp) {
-      return function () {
-        selectUnifiedProvider({ provider: provId, model: mInp.value.trim() || undefined, bot: state.selectedBot, sync_router: false });
-      };
-    })(provKey, modelInput));
-    actions.appendChild(useBotBtn);
-
-    const primaryBtn = el("button", "btn btn-ghost btn-xs", t("providersSetPrimaryBtn"));
-    primaryBtn.type = "button";
-    primaryBtn.setAttribute("data-provider-action", "primary");
-    primaryBtn.disabled = state.providersBusy || !ap.available;
-    primaryBtn.addEventListener("click", (function (provId, mInp) {
-      return function () {
-        selectUnifiedProvider({ provider: provId, model: mInp.value.trim() || undefined, sync_router: true });
-      };
-    })(provKey, modelInput));
-    actions.appendChild(primaryBtn);
-
-    if (ap.configured) {
-      const rmBtn = el("button", "btn btn-ghost btn-xs", state.providersBusy ? t("providersRemoving") : t("providersRemoveBtn"));
-      rmBtn.type = "button";
-      rmBtn.setAttribute("data-provider-action", "remove");
-      rmBtn.disabled = state.providersBusy;
-      rmBtn.addEventListener("click", (function (provId) { return function () { removeApiProvider(provId); }; })(provKey));
-      actions.appendChild(rmBtn);
-    }
-    card.appendChild(actions);
-    return card;
+        if (typedKey) body.api_key = typedKey;
+      } else if (body.auth_source === "env_var") body.api_key_env = variable.value.trim();
+      saveProviderDraft(id, { model: model.value, base_url: address.value, auth_source: body.auth_source });
+      if (variable) saveProviderDraft(id, { api_key_env: variable.value });
+      configureApiProvider(body, key);
+    };
+    form.addEventListener("submit", function (e) {
+      e.preventDefault();
+      save();
+    });
+    form.appendChild(buildProviderActions(ap, id, local, model));
+    return form;
   }
 
-  function patchApiProvidersGrid(grid, apiList, forceAll, forceCard) {
-    const existingByProvider = Object.create(null);
-    const oldChildren = Array.prototype.slice.call(grid.children);
-    for (let i = 0; i < oldChildren.length; i += 1) {
-      const pid = oldChildren[i].getAttribute("data-provider-card");
-      if (pid) existingByProvider[pid] = oldChildren[i];
+  /* Only what can be done now is offered. */
+  function buildProviderActions(ap, id, local, model) {
+    const row = el("div", "provider-actions-row");
+    const add = function (name, className, label, onClick) {
+      const button = makeButton("ai-" + name + ":" + id, className + " btn-sm", label, onClick, state.providersBusy);
+      button.setAttribute("data-provider-action", name);
+      row.appendChild(button);
+      return button;
+    };
+    add("save", "btn-primary", t(state.providersBusy ? "providersSaving" : "providersSaveBtn"), function () {}).type = "submit";
+    if (ap.configured || ap.available || local) add("test", "btn-ghost", t(state.providersBusy ? "providersTesting" : "providersTestBtn"), function () { testApiProvider(id); });
+    if (ap.available && getSelectedBotObj()) {
+      add("use-bot", "btn-ghost", tf("aiUseFor", { bot: botName(state.selectedBot) }), function () {
+        selectUnifiedProvider({ provider: id, model: model.value.trim() || undefined, bot: state.selectedBot, sync_router: false });
+      });
     }
-    const desiredIds = new Set();
-    const activeEl = document.activeElement;
-    for (let i = 0; i < apiList.length; i += 1) {
-      const ap = apiList[i];
-      const pid = safeStr(ap.provider);
-      desiredIds.add(pid);
-      const existing = existingByProvider[pid] || null;
-      const isFocused = Boolean(existing && activeEl && existing.contains(activeEl));
-      const wantsForce = Boolean(forceAll || forceCard === pid);
-      if (existing && isFocused && state.isComposing) {
-        if (wantsForce) {
-          state.providersRenderDeferred = true;
-          state.dirty.jev = true;
-        }
-        continue;
-      }
-      if (existing && isFocused && !wantsForce) continue;
-      const nextCard = buildApiProviderCard(ap);
-      if (existing) grid.replaceChild(nextCard, existing);
-      else grid.appendChild(nextCard);
+    if (ap.available) {
+      add("primary", "btn-ghost", t("aiDefault"), function () {
+        selectUnifiedProvider({ provider: id, model: model.value.trim() || undefined, sync_router: true });
+      });
     }
-    for (let i = 0; i < oldChildren.length; i += 1) {
-      const pid = oldChildren[i].getAttribute("data-provider-card");
-      if (pid && !desiredIds.has(pid) && oldChildren[i].parentNode === grid) {
-        if (state.isComposing && activeEl && oldChildren[i].contains(activeEl)) {
-          state.providersRenderDeferred = true;
-          state.dirty.jev = true;
-          continue;
-        }
-        grid.removeChild(oldChildren[i]);
-      }
+    if (ap.configured) add("remove", "btn-ghost", t(state.providersBusy ? "providersRemoving" : "providersRemoveBtn"), function () { removeApiProvider(id); });
+    return row;
+  }
+
+  /* While something is saved or tested the form stays as it is, with what was typed. */
+  function updateProviderBusyButtons() {
+    const words = {
+      save: ["providersSaveBtn", "providersSaving"], test: ["providersTestBtn", "providersTesting"], remove: ["providersRemoveBtn", "providersRemoving"]
+    };
+    dom.agentsRouterSection.querySelectorAll("[data-provider-action]").forEach(function (button) {
+      button.disabled = state.providersBusy;
+      const pair = words[button.getAttribute("data-provider-action")];
+      if (pair) button.textContent = t(pair[state.providersBusy ? 1 : 0]);
+    });
+  }
+
+  /* --- The list --- */
+  /* Somebody is choosing or writing in this row, or reads its bubble: it must not be built again now. */
+  function isAiRowHeld(row) {
+    return isCardHeld(row) || holdsBubble(row);
+  }
+
+  /* `force`: "all", or the id of the AI that was just saved. A row that is in use shows only its new state. */
+  function patchApiProvidersGrid(list, rows, force) {
+    const sigOf = function (item) {
+      const sig = JSON.stringify([
+        state.lang, item.state, item.agent || item.api, state.isOwner, state.selectedBot, botName(state.selectedBot),
+        item.agent ? [state.agentsBusy, state.agents.orca_available] : ""
+      ]);
+      const row = findAiRow(item.key);
+      if (!row || renderedSigs.get(row) === sig) return sig;
+      const composing = state.isComposing && row.contains(document.activeElement);
+      const forced = force === "all" || force === item.id;
+      if (!composing && (forced || !isAiRowHeld(row))) return sig;
+      if (composing && forced) state.providersRenderDeferred = true;
+      paintAiState(row, item);
+      state.dirty.page = true;
+      return renderedSigs.get(row);
+    };
+    // Saved or tested: the form shows what the server says now.
+    const row = force && force !== "all" ? rows.find(function (item) { return item.id === force; }) : null;
+    const node = row ? findAiRow(row.key) : null;
+    if (node && !(state.isComposing && node.contains(document.activeElement))) renderedSigs.delete(node);
+    reconcileChildren(list, rows, function (item) { return item.key; }, sigOf, buildAiRow);
+  }
+
+  function renderAiTools(box) {
+    const busy = state.agentsBusy;
+    reconcileChildren(box, state.agents ? ["buttons"].concat(connectedAis().length === 0 && state.isOwner ? ["start"] : []) : ["loading"], String, function (name) {
+      return state.lang + name + busy;
+    }, function (name) {
+      if (name === "loading") return el("div", "empty-state", t("detLoading"));
+      if (name === "start") return el("p", "page-lead", t("aiStart"));
+      const row = el("div", "page-actions");
+      row.appendChild(makeButton("ai-look-again", "btn-ghost btn-sm", t(busy ? "aiLooking" : "aiLookAgain"), refreshAgents, busy));
+      row.appendChild(makeButton("ai-use-all", "btn-ghost btn-sm", t("aiUseAll"), syncAgentsRouter, busy));
+      return row;
+    });
+  }
+
+  /* The file with the keys cannot be read: always on top, with what to do. */
+  function renderAiError(box) {
+    reconcileChildren(box, state.providersVaultError ? [safeStr(state.providersVaultError)] : [], function () { return "error"; }, function (text) { return state.lang + text; }, function (text) {
+      const banner = el("div", "alert-banner is-danger providers-vault-error");
+      banner.setAttribute("role", "alert");
+      banner.appendChild(el("strong", "", t("providersVaultErrorTitle")));
+      banner.appendChild(el("div", "providers-vault-error-msg", text));
+      banner.appendChild(explain(banner, t("providersVaultErrorTitle"), "providersVaultErrorHint"));
+      return banner;
+    });
+  }
+
+  function renderAiNumbers(box) {
+    const snap = state.agents;
+    const agents = agentList();
+    const ready = state.apiProviders.filter(function (p) { return p && p.available; }).length;
+    const profiles = snap && Array.isArray(snap.ready_router_profiles) ? snap.ready_router_profiles : [];
+    const facts = snap ? [
+      [t("aiCountSignedIn"), tf("stOf", { a: agents.filter(function (a) { return a.logged_in; }).length, n: agents.length })],
+      [t("aiCountKeys"), tf("stOf", { a: ready, n: state.apiProviders.length })],
+      [t("aiModels"), String(Number(snap.total_available_models || 0))],
+      [t("aiProfiles"), profiles.join(", ")],
+      [t("aiOrca"), t(snap.orca_available ? "setOn" : "setOff")]
+    ] : [];
+    reconcileChildren(box, snap ? [facts] : [], function () { return "numbers"; }, function (item) { return JSON.stringify([state.lang, item]); }, function (item) {
+      const fold = makeFold("ai-numbers", el("summary", "page-fold-head", t("numbers")), "page-fold");
+      fold.appendChild(makeFacts(item));
+      return fold;
+    });
+  }
+
+  /* `opts.forceAll`: all rows, also the one that is in use. `opts.forceCard`: the AI that was just saved. */
+  function renderAgentsSection(opts) {
+    const force = opts && opts.forceAll ? "all" : safeStr(opts && opts.forceCard);
+    const box = dom.agentsRouterSection;
+    if (box.children.length === 0) {
+      ["ai-error", "ai-tools", "ai-list", "ai-numbers"].forEach(function (name) { box.appendChild(el("div", name)); });
     }
+    renderAiError(box.querySelector(".ai-error"));
+    renderAiTools(box.querySelector(".ai-tools"));
+    patchApiProvidersGrid(box.querySelector(".ai-list"), aiRows(), force);
+    renderAiNumbers(box.querySelector(".ai-numbers"));
   }
 
   function applyProvidersPayload(data, opts) {
@@ -901,10 +647,17 @@
   }
 
   PAGES.ai = {
-    size: "page", node: "pg-ai", tip: "tipAi", marks: ["jev"], looks: true,
+    size: "page", node: "pg-ai", tip: "tipAi", marks: ["jev"],
+    // To look again changes nothing, so a paired phone may do it too.
+    looks: /^ai-look-again$/,
     title: function () { return t("pageAi"); },
     open: function () { loadProviders(false); },
     draw: function () {
+      // Opened anew: the connected ones stand first again.
+      if (aiUi.layer !== topLayer()) {
+        aiUi.layer = topLayer();
+        aiUi.order = [];
+      }
       const replayProviders = state.providersRenderDeferred;
       state.providersRenderDeferred = false;
       if (state.authenticated && state.providersStale && !state.providersInFlight) {
