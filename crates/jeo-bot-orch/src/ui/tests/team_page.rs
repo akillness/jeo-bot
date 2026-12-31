@@ -165,7 +165,10 @@ fn no_team_string_is_left_over() {
             // `makeTeamPill("teamItem", state)`, `t("teamShare_" + v)` and `t(w[1] + "Hint")`.
             let family = key.split_once('_').map_or(key.as_str(), |(name, _)| name);
             let field = key.trim_end_matches("Hint");
-            !(quoted(key) || quoted(family) || quoted(&format!("{family}_")) || quoted(field))
+            // The reason of a stop is taken by its name: it is always sent in English.
+            let named = UI_APP_JS.contains(&format!("I18N.en.{key}"));
+            let quoted_family = quoted(family) || quoted(&format!("{family}_"));
+            !(quoted(key) || quoted_family || quoted(field) || named)
         })
         .collect();
     assert!(left.is_empty(), "nobody shows {left:?}");
@@ -250,13 +253,11 @@ fn the_page_knows_the_words_for_no_ai() {
     ] {
         assert!(UI_APP_JS.contains(&part), "{part} is missing");
     }
-    // The text sends the owner to two buttons, so it has to use their names.
-    for key in ["agentsSetDefault", "providersSetPrimaryBtn"] {
-        let labels = values_of(key);
-        for (text, label) in values_of("teamNotRouted").iter().zip(&labels) {
-            let named = format!("\\\"{label}\\\"");
-            assert!(text.contains(&named), "{label}: {text}");
-        }
+    // The text sends the owner to a button, so it has to use its name.
+    let labels = values_of("aiDefault");
+    for (text, label) in values_of("teamNotRouted").iter().zip(&labels) {
+        let named = format!("\\\"{label}\\\"");
+        assert!(text.contains(&named), "{label}: {text}");
     }
 }
 

@@ -242,7 +242,7 @@
     }
     // A reason that a part already shows is not repeated.
     const said = run.items.some(function (item) { return item.error === run.error; });
-    if (run.error && !said) card.appendChild(run.state === "cancelled" ? el("div", "team-why", run.error) : makeErrorNote(run.error));
+    if (run.error && !said) appendEndReason(card, run);
 
     const actions = el("div", "creator-actions");
     const busy = teamUi.busy.has(run.id);
@@ -255,8 +255,7 @@
       const asked = teamUi.cancelAsk === run.id;
       actions.appendChild(makeButton("run-cancel:" + run.id, (asked ? "btn-danger" : "btn-ghost") + " btn-sm", t(asked ? "teamCancelSure" : "teamCancelRun"), function () {
         if (!asked) { teamUi.cancelAsk = run.id; refreshRuns(); return; }
-        teamUi.cancelAsk = null;
-        postRun(runPath(run.id, "/cancel"), { reason: t("teamCancelReason") }, run.id, "");
+        cancelRun(run);
       }, busy));
       if (asked) {
         actions.appendChild(makeButton("run-keep:" + run.id, "btn-ghost btn-sm", t("teamCancelKeep"), function () {
@@ -276,6 +275,21 @@
     }
     if (actions.childNodes.length > 0) card.appendChild(actions);
     return card;
+  }
+
+  /* The server keeps the reason for ever, so it is the same in every language. The page knows it again
+     and leaves it out, see stopReason(). */
+  function cancelRun(run) {
+    teamUi.cancelAsk = null;
+    postRun(runPath(run.id, "/cancel"), { reason: TEAM_I18N.en.teamCancelReason }, run.id, "");
+  }
+
+  /* Why a run or a part ended without an answer. Something that was stopped has not failed: a quiet
+     line, and none when it says nothing new. */
+  function appendEndReason(box, entry) {
+    if (entry.state !== "cancelled") { box.appendChild(makeErrorNote(entry.error)); return; }
+    const why = stopReason(entry.error);
+    if (why) box.appendChild(el("p", "team-why", why));
   }
 
   function wholeButton(runId, label) {
@@ -322,7 +336,7 @@
       main.appendChild(fold);
       correctIn = fold;
     }
-    if (item.error) main.appendChild(makeErrorNote(item.error));
+    if (item.error) appendEndReason(main, item);
 
     if (item.state === "needs_confirm" && item.task_id) {
       const task = state.tasksById.get(item.task_id);
@@ -388,48 +402,10 @@
     return label;
   }
 
-  /* --- Runs inside the host's chat --- */
-  /* The turns of a thread with the runs of that chat between them, oldest first. */
-  function withTeamRuns(turns, bot, sess, resetAfter) {
-    if (teamUi.live && teamUi.live.host_slug === bot.slug && !teamUi.page && !teamUi.loadError) loadTeam();
-    const runs = teamRunList().filter(function (run) {
-      if (run.host_slug !== bot.slug) return false;
-      if (sess) return String(run.session_id || "") === String(sess.id);
-      if (run.session_id) return false;
-      // "Reset chat" hides finished runs together with the turns around them.
-      const ids = run.items.map(function (item) { return Number(item.task_id || 0); }).filter(Boolean);
-      return isRunOpen(run) || ids.length === 0 || Math.max.apply(null, ids) > resetAfter;
-    });
-    if (runs.length === 0) return turns;
-    return turns.concat(runs).sort(function (a, b) {
-      return a.created_at === b.created_at ? 0 : (a.created_at < b.created_at ? -1 : 1);
-    });
-  }
-
+  /* --- Runs in a chat --- */
+  /* A chat has messages and runs. */
   function isTeamRun(entry) {
     return Array.isArray(entry.items);
-  }
-
-  function buildRunTurn(run) {
-    const turn = el("div", "thread-turn");
-    const userRow = el("div", "msg-row is-user");
-    const bubble = el("div", "msg-bubble");
-    const head = el("div", "msg-head");
-    head.appendChild(el("span", "msg-author", t("youLabel")));
-    head.appendChild(el("span", "task-time", formatTimestamp(run.created_at, true)));
-    bubble.appendChild(head);
-    bubble.appendChild(el("div", "msg-body", run.request));
-    userRow.appendChild(bubble);
-    turn.appendChild(userRow);
-    const botRow = el("div", "msg-row is-assistant team-run-row");
-    const box = el("div", "msg-bubble team-run-bubble");
-    box.appendChild(buildRunCard(run, "chat"));
-    const foot = el("div", "msg-footer");
-    foot.appendChild(makeMoreButton("run:" + run.id, run.result || run.request));
-    box.appendChild(foot);
-    botRow.appendChild(box);
-    turn.appendChild(withAvatar(run.host_slug, botRow));
-    return turn;
   }
 
   function withAvatar(slug, row) {

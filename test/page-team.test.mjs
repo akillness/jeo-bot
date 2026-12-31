@@ -228,27 +228,29 @@ const TIME = "2026-08-02T10:00:00Z";
 const part = (id, state, more = {}) => ({ id, ordinal: id, title: `Part ${id}`, prompt: `Do part ${id}`, state, attempt: 1, worker_slug: "nubi", depends_on: [], done_when: [], updated_at: TIME, ...more });
 const work = (id, state, items = [], more = {}) => ({ id, state, items, request: `Request ${id}`, host_slug: "jeo", created_at: TIME, updated_at: TIME, ...more });
 const RUN_PARTS = [
-  ...BASICS, "keepRun", "refreshOldRun", "forgetRun", "keepListedRun", "runStamp", "runStep", "isSameStep", "wholeRun", "teamRunList", "findRun",
+  ...BASICS, "keepRun", "refreshOldRun", "forgetRun", "keepListedRun", "runStamp", "runStep", "isSameStep", "wholeRun", "teamRunList", "findRun", "runById", "newerRun",
   "askWholeRun", "loadWholeRun", "keepRunFocus", "isRunOpen", "runWaits", "hostQuestion", "runWord", "runParts", "runBots", "unique", "wholeState", "runPath"
 ];
-function runWorld(names, more = {}) {
+function runWorld(names, { lang = "en", ...more } = {}) {
   const old = new Map();
+  // The conversation that is open, and one that was opened before.
+  const histories = new Map([["sess-7", { runs: new Map() }], ["bot:jeo", { runs: old }]]);
   const asked = [];
   const nodes = {};
   const teamUi = {
     runs: new Map(), fullRuns: new Map(), asked: new Map(), lost: new Map(), open: new Set(), busy: new Set(), cancelAsk: null, live: null
   };
   const parts = pageParts([...RUN_PARTS, ...names], {
-    teamUi, state: { lang: "en", tasksById: new Map(), dirty: {}, pressedTarget: null }, TEAM_RUNS_KEPT: 2, TEAM_RUNS_SHOWN: 1,
+    teamUi, state: { lang, tasksById: new Map(), dirty: {}, pressedTarget: null, histories }, TEAM_RUNS_KEPT: 2, TEAM_RUNS_SHOWN: 1,
     OPEN_RUN_STATES: ["planning", "awaiting_approval", "running", "synthesizing"], TEAM_OPEN_ITEMS: ["waiting", "queued", "running", "needs_owner"],
-    TEAM_PILL: {}, renderedSigs: new WeakMap(), historyOf: () => ({ runs: old }), currentChatKey: () => "bot:jeo",
+    TEAM_PILL: {}, renderedSigs: new WeakMap(),
     apiFetch: (path) => new Promise((done) => asked.push({ id: path.split("/").pop(), done })),
     byId: (id) => (nodes[id] ??= new FakeNode("div")), isTeamHeld: () => false, truncate: (text) => text, rowTime: () => "10:00", dayAndTime: () => "2 Aug",
     extractErrMsg: (data) => data.error, showToast: () => {}, captureActionFocus: () => () => {}, runSteps: () => [], runSig: (run, where) => JSON.stringify([where, run, teamUi.asked.size, teamUi.lost.size]),
     ...more
-  });
+  }, lang);
   parts.page.document.createTextNode = (text) => Object.assign(new FakeNode("#text"), { text });
-  return { ...parts, teamUi, old, asked, nodes };
+  return { ...parts, teamUi, old, histories, asked, nodes };
 }
 const buttons = (node) => node.all((n) => n.tag === "button").map((n) => n.getAttribute("data-action"));
 
@@ -343,7 +345,7 @@ test("the page of a run shows the whole texts and asks for them once", async () 
 });
 
 test("old work that is opened does not take the place of newer work, and the chat gets what is new", async () => {
-  const { page, teamUi, asked, old } = runWorld([]);
+  const { page, teamUi, asked, old, histories } = runWorld([]);
   const at = (hour) => TIME.replace("10:", `${hour}:`);
   for (const [id, hour] of [["b", 11], ["c", 12]]) page.keepRun(work(id, "done", [], { created_at: at(hour), cut: true }));
   old.set("a", work("a", "running", [part(1, "running")]));
@@ -356,6 +358,55 @@ test("old work that is opened does not take the place of newer work, and the cha
   // Whole texts of the chat stay until there is a newer step.
   page.keepListedRun(work("a", "done", [part(1, "done")], { updated_at: at(13), cut: true }));
   assert.equal(old.get("a").cut, undefined);
+
+  // Work of a conversation that is not open any more is found at once, and stays when it goes on.
+  const before = histories.get("sess-7").runs;
+  before.set("z", work("z", "running", [part(1, "running")], { cut: true }));
+  assert.equal(page.findRun("z").state, "running");
+  page.askWholeRun("z", page.findRun("z"));
+  asked.pop().done({ ok: true, status: 200, data: { run: work("z", "done", [part(1, "done")], { updated_at: at(14) }) } });
+  await new Promise(setImmediate);
+  assert.deepEqual([page.findRun("z").state, before.get("z").state, teamUi.runs.has("z")], ["done", "done", false]);
+});
+
+test("a part that was stopped has not failed, and a stop is told in the same words in every language", () => {
+  const cards = ["buildRunCard", "buildRunItem", "appendItemBrief", "makeFold", "makeTeamPill", "appendEndReason", "cancelRun", "makeErrorNote", "noAiKeys", "stopReason"];
+  const words = (lang) => pageParts([], {}, lang).texts;
+  const sent = [];
+  for (const lang of ["en", "ko"]) {
+    const { page, teamUi } = runWorld(cards, { lang, postRun: (path, body) => sent.push([path, body.reason]), I18N: { en: words("en"), ko: words("ko") }, gateText: () => "", teamWhy: () => "" });
+    const errors = (run) => page.buildRunCard(run, "page").all((n) => ["msg-error", "team-why"].includes(n.className)).map((n) => [n.className, n.textContent]);
+    const stopped = (error) => errors(work("a", "done", [part(1, "cancelled", { error })]));
+    assert.deepEqual(stopped("cancelled via confirmation choice"), [], "the owner knows");
+    assert.deepEqual(stopped("cancelled by the owner"), []);
+    assert.deepEqual(stopped("not done, because you chose a dry run"), [["team-why", "not done, because you chose a dry run"]]);
+    assert.equal(errors(work("a", "done", [part(1, "failed", { error: "disk full" })]))[0][0], "msg-error");
+    for (const error of ["cancelled by the owner", "사용자가 취소함"]) assert.deepEqual(errors(work("a", "cancelled", [], { error })), [], error);
+    assert.deepEqual(errors(work("a", "cancelled", [], { error: "changed my mind" })), [["team-why", "changed my mind"]]);
+
+    teamUi.cancelAsk = "a";
+    page.buildRunCard(work("a", "running", [part(1, "running")]), "page").action("run-cancel:a").click();
+    assert.equal(teamUi.cancelAsk, null);
+  }
+  assert.deepEqual(sent, Array(2).fill(["/api/ui/team/runs/a/cancel", "cancelled by the owner"]));
+});
+
+test("the editor names the AI of a bot also when it is not offered, and knows one Automatic", () => {
+  const menu = (saved, current = saved) => {
+    const { page, texts } = pageParts([...BASICS, "makeModeSelect", "makeSelect", "nameControl", "addOptions", "isAutoMode", "modeName"], {
+      botEditor: { saved: { mode: saved } }, connectedAgents: () => [], PROFILE_NAMES: new Map([["fast", "modelFast"]]),
+      modeGroups: () => [{ label: "Codex", options: [["agent:codex/gpt-x", "GPT X"]] }], editBot: () => {}
+    });
+    const select = page.makeModeSelect(current);
+    return { texts, value: select.value, names: select.all((n) => n.tag === "option").map((n) => [n.value, n.textContent]) };
+  };
+  const { texts, ...first } = menu("auto");
+  assert.deepEqual(first, { value: "auto", names: [["auto", texts.botEditModeAuto], ["agent:codex/gpt-x", "GPT X"]] });
+  assert.deepEqual(menu("router:default").names.map((option) => option[1]), [texts.botEditModeAuto, "GPT X"], "not a second one with the same name");
+  assert.equal(menu("router:default").value, "router:default", "looking at it changes nothing");
+  assert.deepEqual(menu("router:fast").names[1], ["router:fast", texts.modelFast]);
+  assert.deepEqual(menu("pinned:gemini/pro").names[1], ["pinned:gemini/pro", "pro"], "an AI that is not connected any more");
+  assert.equal(menu("router:default", "agent:codex/gpt-x").names.length, 2);
 });
 
 test("the editor always shows the way to full access and what the list of tools does not cover", () => {
@@ -363,7 +414,7 @@ test("the editor always shows the way to full access and what the list of tools 
     const { page, texts } = pageParts([
       ...BASICS, "buildBotEditor", "buildAllowList", "keepCommand", "makeField", "makeSwitch", "addName", "describeControl", "explain", "infoDot", "staysVisible", "makeSelect", "makeText", "nameControl", "safeStr"
     ], {
-      bubbleCount: 0, hasPopover: () => true, STAYS: pageConst("STAYS"), STAYS_LIKE: pageConst("STAYS_LIKE"), AVATAR_IDS: [], byId: () => body, dom: { popupBody: {} },
+      bubbleCount: 0, hasPopover: () => true, STAYS: pageConst("STAYS"), STAYS_LIKE: pageConst("STAYS_LIKE"), AVATAR_IDS: [], byId: () => body, dom: { popupBody: {} }, makeModeSelect: () => page.makeSelect("bot-edit:mode", [], "", () => {}),
       state: { lang: "en", isOwner: true }, teamUi: { open: new Set() }, captureActionFocus: () => () => {},
       botEditor: { slug: "nubi", saved: { access_mode: was }, detail: { soul_editable: true }, draft: { name: "Nubi", access_mode: now, avatar: null, tools_allow: null, skills_allow: null } }
     });

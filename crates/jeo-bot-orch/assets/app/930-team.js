@@ -271,11 +271,12 @@
     if (oldest) forgetRun(oldest.id);
   }
 
-  /* The open chat has its own copy of its older messages. One with whole texts stays until the run goes on. */
+  /* A loaded conversation has its own copy of its runs. One with whole texts stays until the run goes on. */
   function refreshOldRun(run) {
-    const old = historyOf(currentChatKey()).runs;
-    const known = old.get(run.id);
-    if (known && !(run.cut && isSameStep(known, run)) && runStamp(known) <= runStamp(run)) old.set(run.id, run);
+    state.histories.forEach(function (store) {
+      const known = store.runs.get(run.id);
+      if (known && !(run.cut && isSameStep(known, run)) && runStamp(known) <= runStamp(run)) store.runs.set(run.id, run);
+    });
   }
 
   function forgetRun(runId) {
@@ -306,9 +307,10 @@
     return list;
   }
 
-  /* Also one that is only among the older messages, or that a page asked for. `null`: not loaded yet. */
+  /* `runById` knows the newest runs and those of the loaded conversations. This one knows as well what
+     only a page asked for, and takes the whole texts where they are loaded. `null`: not loaded yet. */
   function findRun(runId) {
-    const run = teamUi.runs.get(runId) || historyOf(currentChatKey()).runs.get(runId);
+    const run = runById(runId);
     return run ? wholeRun(run) : teamUi.fullRuns.get(runId) || null;
   }
 

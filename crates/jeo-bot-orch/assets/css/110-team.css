@@ -834,11 +834,6 @@
   border-top: 1px solid var(--border);
 }
 
-.team-run-row {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
 .msg-bubble.team-run-bubble {
   width: 100%;
 }

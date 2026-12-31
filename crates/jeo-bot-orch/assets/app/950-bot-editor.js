@@ -269,9 +269,7 @@
     soul.classList.add("team-soul");
     body.appendChild(makeField(t("botEditSoul"), soul, locked ? "botEditSoulLocked" : "botEditSoulHint"));
 
-    const mode = makeSelect(act + "mode", [["auto", t("botEditModeAuto")]], "auto", function (v) { editBot("mode", v); });
-    copyModeOptions(mode, d.mode);
-    body.appendChild(makeField(t("botEditMode"), mode, "botEditModeLater"));
+    body.appendChild(makeField(t("botEditMode"), makeModeSelect(d.mode), "botEditModeLater"));
 
     const folders = botEditor.detail.folders;
     if (botEditor.forCode && folders) {
@@ -311,20 +309,24 @@
     renderEditorBar();
   }
 
-  /* The choices of the composer's model menu, without the ones that belong to an open session. */
-  function copyModeOptions(select, current) {
-    const seen = ["auto"];
-    dom.modeSelect.querySelectorAll("optgroup").forEach(function (group) {
-      if (group.label === t("groupCurrent")) return;
-      select.appendChild(group.cloneNode(true));
-      for (let i = 0; i < group.children.length; i += 1) seen.push(group.children[i].value);
+  /* The AIs that can answer in a chat. What the bot has stands there too when its AI is not connected
+     any more, or when it was typed somewhere else. */
+  function makeModeSelect(current) {
+    const saved = safeStr(botEditor.saved.mode);
+    // There are two words for it on the server, and one name.
+    const first = [[isAutoMode(saved) ? saved : "auto", t("botEditModeAuto")]];
+    const groups = modeGroups(false);
+    const offered = first.concat.apply(first, groups.map(function (group) { return group.options; }));
+    if (!offered.some(function (option) { return option[0] === current; })) first.push([current, modeName(current)]);
+    const select = makeSelect("bot-edit:mode", first, current, function (v) { editBot("mode", v); });
+    groups.forEach(function (group) {
+      const box = el("optgroup");
+      box.setAttribute("label", group.label);
+      addOptions(box, group.options);
+      select.appendChild(box);
     });
-    if (seen.indexOf(current) < 0) {
-      const own = el("option", "", current);
-      own.value = current;
-      select.insertBefore(own, select.children[1] || null);
-    }
     select.value = current;
+    return select;
   }
 
   /* `null` follows the default, a list allows only its entries, an empty list allows none. */
