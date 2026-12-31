@@ -47,11 +47,24 @@
     more.textContent = t("teamRunsMore");
     if (!mine && isTeamHeld(box)) { state.dirty.team = true; return; }
     shown.filter(runWaits).forEach(function (run) { askWholeRun(run.id, run); });
-    reconcileChildren(box, shown, function (run) { return "run:" + run.id; }, function (run) {
-      return runWaits(run) ? runSig(run, "team") : workSig(run);
-    }, function (run) {
-      return runWaits(run) ? buildRunCard(run, "team") : buildWorkRow(run);
+    keepRunFocus(box, function () {
+      reconcileChildren(box, shown, function (run) { return "run:" + run.id; }, function (run) {
+        return runWaits(run) ? runSig(run, "team") : workSig(run);
+      }, function (run) {
+        return runWaits(run) ? buildRunCard(run, "team") : buildWorkRow(run);
+      });
     });
+  }
+
+  /* A row turns into a card when it waits, and back. What had the focus is gone, so its work takes it. */
+  function keepRunFocus(box, draw) {
+    const active = document.activeElement;
+    const entry = active && box.contains(active) ? active.closest("[data-node-key]") : null;
+    draw();
+    if (!entry || box.contains(document.activeElement)) return;
+    const key = entry.getAttribute("data-node-key");
+    focusAction(key.replace("run:", "run-open:"));
+    focusAction(key);
   }
 
   /* The word for how it stands: a clean end is not worth one. */
@@ -462,9 +475,11 @@
     askWholeRun(id, run);
     const box = byId("pg-run");
     if (isTeamHeld(box)) { state.dirty.team = true; return; }
-    reconcileChildren(box, [id], function () { return "run:" + id; }, function () {
-      return run ? runSig(run, "page") : JSON.stringify([state.lang, teamUi.lost.get(id)]);
-    }, function () { return buildRunPage(id, run); });
+    keepRunFocus(box, function () {
+      reconcileChildren(box, [id], function () { return "run:" + id; }, function () {
+        return run ? runSig(run, "page") : JSON.stringify([state.lang, teamUi.lost.get(id)]);
+      }, function () { return buildRunPage(id, run); });
+    });
   }
 
   PAGES.run = {

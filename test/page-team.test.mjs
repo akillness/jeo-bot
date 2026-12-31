@@ -229,7 +229,7 @@ const part = (id, state, more = {}) => ({ id, ordinal: id, title: `Part ${id}`, 
 const work = (id, state, items = [], more = {}) => ({ id, state, items, request: `Request ${id}`, host_slug: "jeo", created_at: TIME, updated_at: TIME, ...more });
 const RUN_PARTS = [
   ...BASICS, "keepRun", "refreshOldRun", "forgetRun", "keepListedRun", "runStamp", "runStep", "isSameStep", "wholeRun", "teamRunList", "findRun",
-  "askWholeRun", "loadWholeRun", "isRunOpen", "runWaits", "hostQuestion", "runWord", "runParts", "runBots", "unique", "wholeState", "runPath"
+  "askWholeRun", "loadWholeRun", "keepRunFocus", "isRunOpen", "runWaits", "hostQuestion", "runWord", "runParts", "runBots", "unique", "wholeState", "runPath"
 ];
 function runWorld(names, more = {}) {
   const old = new Map();
@@ -283,6 +283,20 @@ test("work that goes well is a row, and work that waits for the owner shows all 
   teamUi.busy.add("a");
   page.renderTeamRuns(true);
   assert.deepEqual(list.children[1].all((n) => n.tag === "details").map((n) => n.open), [false, true]);
+});
+
+test("a row that turns into a card keeps the focus at its work", () => {
+  const moved = [];
+  const { page } = runWorld([], { focusAction: (action) => moved.push(action) });
+  const box = new FakeNode("div");
+  const row = box.appendChild(new FakeNode("button"));
+  row.setAttribute("data-node-key", "run:a");
+  row.closest = () => row;
+  page.document.activeElement = row;
+  page.keepRunFocus(box, () => {});
+  assert.deepEqual(moved, [], "nothing was drawn again");
+  page.keepRunFocus(box, () => { box.removeChild(row); page.document.activeElement = null; });
+  assert.deepEqual(moved, ["run-open:a", "run:a"]);
 });
 
 test("the page of a run shows the whole texts and asks for them once", async () => {
