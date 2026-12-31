@@ -194,7 +194,7 @@ test("the choices of a confirmation are translated and keep their numbers", () =
   }, false);
   const buttons = card.all((n) => n.tag === "button" && /^\d/.test(n.textContent));
   assert.equal(buttons.length, 4);
-  const labels = ["요청대로 진행", "파일은 바꾸지 않고 시험 실행", "이 작업만 취소", "Ask @kim"];
+  const labels = ["요청대로 진행", "바꾸지 않고 시험만 하기", "이 작업만 취소", "Ask @kim"];
   buttons.forEach((button, i) => {
     assert.ok(button.textContent.includes(labels[i]), button.textContent);
     assert.ok(button.textContent.includes(String(i + 1)));
@@ -340,6 +340,7 @@ test("a test run is marked, alone and in a group, and a real answer stays as it 
   const words = (node) => node.children.map((n) => [n.className, n.textContent]);
   const task = { id: 1, bot_slug: "ops", state: "done", dry_run: true, result_text: "[dry-run:ops] acknowledged: hello" };
   assert.deepEqual(words(page.buildTaskAnswer(task)), [["msg-word", texts.testDone]]);
+  assert.deepEqual(words(page.buildTaskAnswer({ ...task, result_text: "[dry-run] Planned coding run: codex-cli (gpt-5.4) in .../website" })), [["msg-word", texts.testDone]]);
   assert.deepEqual(words(page.buildTaskAnswer({ ...task, dry_run: false, confirm_choice_label: "Run read-only / dry-run instead", result_text: "I only looked." })),
     [["msg-body", "I only looked."], ["msg-word", texts.testDone]]);
   assert.deepEqual(words(page.buildTaskAnswer({ ...task, dry_run: false, result_text: "[dry-run: what is it?]" })), [["msg-body", "[dry-run: what is it?]"]]);

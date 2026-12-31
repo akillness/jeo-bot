@@ -27,6 +27,9 @@
       waitOne: "{bot}: {title}",
       waitMany: "{n} waiting · {bot}: {title}",
       waitHere: "Your answer is needed above.",
+      confirmOptProceed: "Go ahead",
+      confirmOptDryRun: "Only test it, change nothing",
+      confirmOptCancel: "Cancel this task",
       look: "Look",
       msgMenu: "More for this message",
       msgDetails: "Details",
@@ -91,6 +94,9 @@
       waitOne: "{bot}: {title}",
       waitMany: "{n}건 대기 · {bot}: {title}",
       waitHere: "위에 답할 질문이 있습니다.",
+      confirmOptProceed: "요청대로 진행",
+      confirmOptDryRun: "바꾸지 않고 시험만 하기",
+      confirmOptCancel: "이 작업만 취소",
       look: "보기",
       msgMenu: "이 메시지 메뉴",
       msgDetails: "자세히",
@@ -145,7 +151,7 @@
     }, function (task) {
       return JSON.stringify([
         state.lang, compactMode, task.bot_slug, task.dry_run, task.confirm_question, task.confirm_options,
-        task.title || task.prompt, state.pendingConfirm.has(task.id), state.pendingCancel.has(task.id)
+        taskTitle(task) || task.prompt, state.pendingConfirm.has(task.id), state.pendingCancel.has(task.id)
       ]);
     }, function (task) {
       return buildConfirmCard(task, compactMode);
@@ -185,11 +191,15 @@
     return I18N.en[prefix + word] ? t(prefix + word) : safeStr(word);
   }
 
-  /* The host's own two tasks of a team run are named after the request. */
+  /* The host's own two tasks of a team run are named after the request. A task that changes files was
+     stored as "code: ..." before 0.0.5. */
   function taskTitle(task, title) {
     const text = safeStr(title === undefined ? task.title : title);
     const own = isTeamTask(task) ? /^(Plan|Summary): ([\s\S]*)$/.exec(text) : null;
-    return own ? tf("taskTitle_" + own[1], { text: own[2] }) : text;
+    if (own) return tf("taskTitle_" + own[1], { text: own[2] });
+    const mark = /^(\[channel\] )?code: /;
+    const isMarked = Boolean(task.execution_options) && task.execution_options.role === "coding" && !mark.test(safeStr(task.prompt));
+    return isMarked ? text.replace(mark, "$1") : text;
   }
 
   const EVENT_TEXTS = [
@@ -251,7 +261,7 @@
     question.appendChild(el("strong", "", lines[0]));
     if (lines.length > 1) question.appendChild(el("span", "", "\n" + lines.slice(1).join("\n")));
     text.appendChild(question);
-    const about = truncate(task.title || task.prompt, 150);
+    const about = truncate(taskTitle(task) || task.prompt, 150);
     if (!task.confirm_card && about && lines.join("\n").toLowerCase().indexOf(about.toLowerCase()) < 0) {
       text.appendChild(el("div", "confirm-context", about));
     }
@@ -418,9 +428,10 @@
     return (test ? t("testOnly") + " · " : "") + t(key);
   }
 
-  /* A test run has no answer, only a line of the program. It is in the details. `slug` is left out where
-     the line can be that of another bot: the host passes on what the team said. */
+  /* A test run has no answer, only a line of the program. The details have it, below "How it was done".
+     `slug` is left out where the line can be that of another bot: the host passes on what the team said. */
   function isTestLine(text, slug) {
+    if (/^\[dry-run\] Planned coding run: /.test(text)) return true;
     const hit = /^\[dry-run:([^\]\s]+)\]/.exec(text);
     return Boolean(hit) && (slug === undefined || hit[1] === slug);
   }
@@ -459,13 +470,13 @@
 
   function buildTaskTurn(task) {
     const turn = el("div", "thread-turn");
-    turn.appendChild(buildAsked(safeStr(task.prompt || task.title), task.created_at, isChannelTask(task)));
+    turn.appendChild(buildAsked(safeStr(task.prompt) || taskTitle(task), task.created_at, isChannelTask(task)));
     // Why the team did not take it.
     const notice = state.notices.get(task.id);
     if (notice) turn.appendChild(el("p", "msg-notice", notice));
     const end = isTerminalState(task.state) ? task.finished_at || task.updated_at : "";
     if (end && needsTime(task.created_at, end)) turn.appendChild(buildTimeRow(end));
-    const more = makeMoreButton("task:" + task.id, safeStr(task.result_text || task.prompt || task.title));
+    const more = makeMoreButton("task:" + task.id, safeStr(task.result_text || task.prompt) || taskTitle(task));
     turn.appendChild(task.state === "needs_confirm" ? buildCardSaid(task.bot_slug, buildTaskAnswer(task), more) : buildSaid(task.bot_slug, end, [buildTaskAnswer(task)], more));
     return turn;
   }

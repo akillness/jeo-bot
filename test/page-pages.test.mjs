@@ -36,6 +36,12 @@ test("the history of a task is told in the language of the page", () => {
   assert.equal(ko.page.knownText("taskStep_", "new_kind"), "new_kind");
   assert.equal(ko.page.taskTitle(task), "계획: Compare two laptops");
   assert.equal(ko.page.taskTitle({ title: "Plan: a trip" }), "Plan: a trip", "the owner's own words stay whole");
+  // The program once wrote "code: " in front of work that changes files.
+  const old = (title, prompt, role = "coding") => en.page.taskTitle({ title, prompt, execution_options: { role } });
+  assert.equal(old("code: Make the photo smaller", "Make the photo smaller"), "Make the photo smaller");
+  assert.equal(old("[channel] code: Make it smaller", "Make it smaller"), "[channel] Make it smaller");
+  assert.equal(old("code: a haiku", "code: a haiku"), "code: a haiku", "what the owner wrote");
+  assert.equal(old("code: a haiku", "a haiku", "chat"), "code: a haiku");
 });
 
 /* A node that can also be asked for its parts, by the few selectors that these pages use. */

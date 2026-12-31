@@ -15701,6 +15701,7 @@ esac"#,
         assert_eq!(live_json["needs_confirm"], true);
         let task_id = live_json["task_id"].as_u64().unwrap();
         assert_eq!(live_json["task"]["state"], "needs_confirm");
+        assert_eq!(live_json["task"]["title"], "implement parser");
         // M7: Confirm question must include agent, model, and scrubbed workspace.
         let cq = live_json["task"]["confirm_question"].as_str().unwrap_or("");
         assert!(

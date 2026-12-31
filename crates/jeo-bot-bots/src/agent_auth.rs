@@ -1952,7 +1952,7 @@ impl BotOrchestrator {
                     SubmitTaskOptions {
                         ask,
                         mode: Some(ExecutionMode::agent(primary_agent, primary_model.clone())),
-                        title: Some(format!("code: {}", trimmed_prompt)),
+                        title: None,
                         parent_task_id: opts.parent_task_id,
                         session_id: None,
                         require_confirm: true,

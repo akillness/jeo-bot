@@ -10,7 +10,7 @@ const PARTS = [
   ...BASICS, "truncate",
   "isAutoMode", "isFixedMode", "hasRouter", "connectedAgents", "modeName", "levelName", "modeGroups", "chosenOptions", "botThinking", "addOptions", "fillSelect", "syncSelectors",
   "choicesOf", "setChoices", "choose", "afterOption", "openChoices", "syncChoices", "setFresh", "canStartFresh", "isWithHost", "canGiveTeam", "channelName", "shortFolder",
-  "composerChips", "renderChips", "buildSendNote", "buildPlusSwitch", "buildFilesMissing", "buildPlusRow", "buildAlways", "buildPostRow", "renderPlus", "replyTo", "copyMessage", "messageRows", "callSomebody",
+  "composerChips", "renderChips", "isTestLine", "buildSendNote", "buildPlusSwitch", "buildFilesMissing", "buildPlusRow", "buildAlways", "buildPostRow", "renderPlus", "replyTo", "copyMessage", "messageRows", "callSomebody",
   "syncComposerRoleUi", "setSendButton", "defaultCodingWorkspace", "syncCodingWorkspaceDefault", "folderErrorText", "showFolderError", "renderCodingPlanCard",
   "updateBotConfig", "updateComposerConfig", "keepForBot", "queueConfigUpdate", "beginChat", "startNewChat", "titleFromText", "saveNewChat", "setSendNote", "waitForHistory", "notLoaded", "lastAnswer", "followedTask",
   "loadForSending", "sayNotSent", "typedFolderProblem", "submitPrompt", "sendErrorText", "keepAnswer", "keepFolder", "takeSentText", "takeWaitingText", "clearSent", "openCustomPinned", "closeCustomPinned", "applyCustomPinned", "bindComposer",

@@ -52,6 +52,7 @@
       detStarted: "Started",
       detFinished: "Finished",
       detBefore: "Earlier task",
+      detTestLine: "What the test said",
       setExperts: "For experts",
       aiOn: "Connected",
       aiSignIn: "Sign-in needed",
@@ -303,6 +304,7 @@
       detStarted: "시작한 때",
       detFinished: "끝난 때",
       detBefore: "앞선 작업",
+      detTestLine: "시험 기록",
       setExperts: "전문가용",
       aiOn: "연결됨",
       aiSignIn: "로그인 필요",
@@ -576,7 +578,6 @@
       safeStr(task.bot_slug),
       "@" + safeStr(task.bot_slug),
       botName(task.bot_slug),
-      safeStr(task.title),
       taskTitle(task),
       safeStr(task.prompt),
       safeStr(task.provider),
@@ -869,7 +870,8 @@
       [t("detCreated"), formatTimestamp(task.created_at, false)],
       [t("detStarted"), task.started_at ? formatTimestamp(task.started_at, false) : ""],
       [t("detFinished"), over && (task.finished_at || task.updated_at) ? formatTimestamp(task.finished_at || task.updated_at, false) : ""],
-      [t("detBefore"), link]
+      [t("detBefore"), link],
+      [t("detTestLine"), isTestLine(safeStr(task.result_text), task.bot_slug) ? task.result_text : ""]
     ]);
   }
 
@@ -892,9 +894,10 @@
 
   /* The title, unless it is only the beginning of what was asked. That stands below anyway. */
   function ownTitle(task) {
-    const start = safeStr(task.title).replace(/(\.\.\.|…)$/, "").replace(/\s+/g, " ").trim();
+    const title = taskTitle(task);
+    const start = title.replace(/(\.\.\.|…)$/, "").replace(/\s+/g, " ").trim();
     const asked = safeStr(task.prompt).replace(/\s+/g, " ").trim();
-    return start && asked.indexOf(start) === 0 ? "" : truncate(taskTitle(task), 160);
+    return start && asked.indexOf(start) === 0 ? "" : truncate(title, 160);
   }
 
   function buildDetailHead(task) {
@@ -935,8 +938,9 @@
     if (!waits) parts.push({ key: "head", sig: [taskRowTexts(task), task.state, task.dry_run, findBot(task.bot_slug)], build: function () { return buildDetailHead(task); } });
     const title = waits ? "" : ownTitle(task);
     if (title) parts.push({ key: "title", sig: [title], build: function () { return el("p", "det-title", title); } });
-    if (task.result_text) {
-      parts.push({ key: "answer", sig: [task.result_text], build: function () { return makeSection(t("detAnswer"), el("div", "msg-body det-text", safeStr(task.result_text))); } });
+    const answer = safeStr(task.result_text);
+    if (answer) {
+      parts.push({ key: "answer", sig: [answer], build: function () { return makeSection(t("detAnswer"), el("div", "msg-body det-text", isTestLine(answer, task.bot_slug) ? t("testDone") : answer)); } });
     }
     const stopped = task.state === "cancelled";
     const why = stopped ? stopReason(task.error_text) : safeStr(task.error_text);

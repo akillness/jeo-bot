@@ -298,7 +298,7 @@
       if (own.thinking) add("think", tf("chipThink", { level: levelName(own.thinking) }), function () { updateComposerConfig({ thinking: null }); });
       if (mine.ask && !mine.files) add("ask", t("chipAsk"), drop({ ask: false }), alone);
       const reply = mine.reply !== null ? taskById(mine.reply) : null;
-      if (reply) add("reply", tf("chipReply", { text: truncate(safeStr(reply.result_text || reply.title || reply.prompt).replace(/\s+/g, " "), 60) }), drop({ reply: null }), alone);
+      if (reply) add("reply", tf("chipReply", { text: truncate((isTestLine(safeStr(reply.result_text), reply.bot_slug) ? taskTitle(reply) : safeStr(reply.result_text) || taskTitle(reply) || safeStr(reply.prompt)).replace(/\s+/g, " "), 60) }), drop({ reply: null }), alone);
       else if (mine.fresh) add("fresh", t("chipFresh"), function () { setFresh(false); });
     }
     // A server that only makes tests says so under the head.
