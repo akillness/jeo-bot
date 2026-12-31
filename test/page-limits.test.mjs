@@ -261,7 +261,7 @@ function findings({ js, css, html }) {
 
   /* (c) Fields of `dom`, and ids of the page. */
   const domBlock = blockOf(js, "dom");
-  const fields = [...js.slice(domBlock.from, domBlock.to).matchAll(/^    (\w+): byId\("([^"]+)"\)/gm)];
+  const fields = [...js.slice(domBlock.from, domBlock.to).matchAll(/^    (\w+):(?: byId\("([^"]+)"\))?/gm)];
   assert.ok(fields.length > 100, `${fields.length} fields of dom`);
   const asked = new Set([...code.matchAll(/\bdom\.(\w+)/g)].filter((m) => isAlive(m.index)).map((m) => m[1]));
   const usedIds = new Set([
@@ -399,6 +399,7 @@ test("each rule finds what it is made for", () => {
   assert.deepEqual(planted(texts('      lonelyText: "Hello",\n', '      lonelyText: "안녕",\n')), ["text lonelyText"]);
   assert.deepEqual(planted(texts('      listTitle: "Rows",\n', '      listTitle: "줄",\n')), ["text listTitle, which a later block replaces"]);
   assert.deepEqual(planted([["js", "  const dom = {\n", '  const dom = {\n    lonelyField: byId("lonely-part"),\n'], ["html", '<div id="popup-backdrop"', '<div id="lonely-part"></div><div id="popup-backdrop"']]), ["field dom.lonelyField", "id lonely-part"]);
+  assert.deepEqual(planted([["js", "  const dom = {\n", '  const dom = {\n    lonelyField: document.querySelector(".chat-row"),\n']]), ["field dom.lonelyField"]);
   assert.deepEqual(planted([["css", "\n.popup {", "\n.lonely-class .popup {\n  color: red;\n}\n\n#lonely-id {\n  color: red;\n}\n\n.popup {"]]), ["style .lonely-class", "style #lonely-id"]);
   const long = `${"word ".repeat(25)}word.`;
   assert.deepEqual(planted([...texts(`      tipLonely: "${long}",\n`, '      tipLonely: "길어요",\n'), ["js", 'tip: "tipChannels"', 'tip: "tipLonely", also: "tipChannels"']]), ["bubble tipLonely has 26 words"]);
