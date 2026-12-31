@@ -608,7 +608,7 @@ test("in a group the menu calls a bot, and only a test can be chosen", async () 
 test("the message field says to whom it goes, also to a screen reader", () => {
   for (const lang of ["en", "ko"]) {
     const dom = new Proxy({}, { get: (all, name) => (all[name] ??= new FakeNode("div")) });
-    const state = { composerRole: "chat", selectedBot: "", activeRoomDetail: null, roomDetailLoadingId: null };
+    const state = { selectedBot: "", activeRoomDetail: null, roomDetailLoadingId: null };
     let chat = null;
     const { page, texts } = pageParts([...BASICS, "syncComposerRoleUi"], {
       dom, state, syncChoices: () => ({ files: false, post: false }), getActiveSession: () => null, chatInfo: () => chat, currentChatKey: () => "", findBot: (slug) => (slug ? { slug } : null), botName: () => "Nubi"

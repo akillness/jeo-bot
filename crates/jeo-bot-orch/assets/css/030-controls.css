@@ -300,12 +300,6 @@ input[role="switch"]:disabled {
   background: var(--indigo-soft);
 }
 
-.meta-pill.is-fallback {
-  color: var(--confirm);
-  border-color: var(--confirm-border);
-  background: var(--confirm-soft);
-}
-
 .meta-pill.is-paused {
   color: var(--err);
   background: var(--err-soft);
@@ -350,65 +344,6 @@ input[role="switch"]:disabled {
   word-break: break-all;
 }
 
-.breaker-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.breaker-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 6px 12px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--ok-border);
-  background: var(--ok-soft);
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  color: var(--text);
-  white-space: nowrap;
-}
-
-.breaker-pill.is-open {
-  border-color: var(--err-border);
-  background: var(--err-soft);
-}
-
-.breaker-pill.is-half_open {
-  border-color: var(--confirm-border);
-  background: var(--confirm-soft);
-}
-
-.breaker-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--ok);
-  flex-shrink: 0;
-}
-
-.breaker-pill.is-open .breaker-dot { background: var(--err); }
-.breaker-pill.is-half_open .breaker-dot { background: var(--confirm); }
-.breaker-state { color: var(--ok); }
-.breaker-pill.is-open .breaker-state { color: var(--err); }
-.breaker-pill.is-half_open .breaker-state { color: var(--confirm); }
-.breaker-fails { color: var(--text-muted); font-weight: 500; }
-
-.count-total-pill {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  padding: 4px 10px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-surface-2);
-  border: 1px solid var(--border);
-  color: var(--text-secondary);
-}
-
 .spinner {
   display: inline-block;
   width: 10px;
@@ -419,42 +354,6 @@ input[role="switch"]:disabled {
   animation: spin 0.72s linear infinite;
   flex-shrink: 0;
 }
-
-/* Native Progress Meters */
-.meter {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 100%;
-  height: 7px;
-  border: none;
-  border-radius: var(--radius-pill);
-  overflow: hidden;
-  background: var(--meter-track);
-  display: block;
-}
-
-.meter::-webkit-progress-bar {
-  background: var(--meter-track);
-  border-radius: var(--radius-pill);
-}
-
-.meter::-webkit-progress-value {
-  background: var(--accent);
-  border-radius: var(--radius-pill);
-  transition: width 200ms ease;
-}
-
-.meter::-moz-progress-bar {
-  background: var(--accent);
-  border-radius: var(--radius-pill);
-}
-
-.meter.is-ok::-webkit-progress-value { background: var(--ok); }
-.meter.is-ok::-moz-progress-bar { background: var(--ok); }
-.meter.is-warn::-webkit-progress-value { background: var(--confirm); }
-.meter.is-warn::-moz-progress-bar { background: var(--confirm); }
-.meter.is-danger::-webkit-progress-value { background: var(--err); }
-.meter.is-danger::-moz-progress-bar { background: var(--err); }
 
 /* Paper Cards */
 .glass-card {

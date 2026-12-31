@@ -6,48 +6,6 @@ import test from "node:test";
 import vm from "node:vm";
 import { asset, pageConst, partAt } from "./page-parts.mjs";
 
-/* Still in files of the other lanes. Each line is one finding, word for word as the test says it. Whoever
-   takes the thing out also takes its line out: a line without a finding fails too. A finished page has
-   none, and then this list goes away. */
-const STILL_THERE = `
-  function routeBadgeText   app/200-chat-state.js
-  function thinkingBadgeText   app/200-chat-state.js
-  function renderChatSessionBar   app/600-chat.js
-  text chatNoSessionOpt   app/050-head-texts.js
-  text filterArchived   app/050-head-texts.js
-  text modelRouter   app/760-plus.js
-  field dom.designToggleLabel   app/100-state.js
-  field dom.ccPubkeyWrap   app/100-state.js
-  field dom.ccSigningWrap   app/100-state.js
-  field dom.chatSessionKindPill   app/100-state.js
-  field dom.threadHeaderMeta   app/100-state.js
-  field dom.composerRoleSwitch   app/100-state.js
-  field dom.composerParentBar   app/100-state.js
-  field dom.composerParentLabel   app/100-state.js
-  style .task-id   css/050-chat.css
-  style .msg-actions   css/050-chat.css
-  style .coding-plan-grid   css/050-chat.css
-  style .is-accent   css/070-experts.css
-  id cc-pubkey-wrap   index.html
-  id cc-signing-wrap   index.html
-  id old-parts   index.html
-  id chat-session-kind-pill   index.html
-  id thread-header-meta   index.html
-  id composer-parent-bar   index.html
-  id composer-parent-label   index.html
-  words of teamStCooling, EN: provider   app/920-team-texts.js
-  field state.backends   app/050-head-texts.js
-  field state.sessionsCount   app/050-head-texts.js
-  field state.channelsCount   app/050-head-texts.js
-  field state.roomsCount   app/050-head-texts.js
-  field state.expandedChannelAudit   app/050-head-texts.js
-  field state.channelDrafts   app/050-head-texts.js
-  field state.schemaVersion   app/050-head-texts.js
-  field state.sseProbing   app/050-head-texts.js
-  field state.sessionsBarSig   app/050-head-texts.js
-  field state.lastRenderedDetailTaskId   app/050-head-texts.js
-`;
-
 /* --- Names that the script puts together while it runs --- */
 /* [the texts, what stands in the script, why]. Both sides must exist, so the list cannot get old. */
 const BUILT_TEXTS = [
@@ -78,7 +36,18 @@ const BUILT_TEXTS = [
   [/^hostGuide(?:Iphone|Android|Mac|Windows)\d$/, '"hostGuideIphone", 3', "the steps of a guide, by number"],
   [/^phoneErr_/, '"phoneErr_" + ', "a refusal of the server"],
   [/^phone_[a-z_]+_(?:title|text|do|tip)$/, '"phone_" + view + ', "a state of the phone access, from the server"],
-  [/^(?:phone|nav)\w+Device$/, 'key + "Device"', "the words for a device that is no phone"]
+  [/^(?:phone|nav)\w+Device$/, 'key + "Device"', "the words for a device that is no phone"],
+  // The lists of the program for these ten stand in page_pins_pages.rs. A word that it cannot send has no text.
+  [/^evFrom_/, 'knownText("evFrom_", ', "where a skill comes from, from the server"],
+  [/^evState_/, 'knownText("evState_", ', "how a skill stands, from the server"],
+  [/^evWho_/, 'knownText("evWho_", ', "who answered for JEV, from the server"],
+  [/^evSaid_/, 'knownText("evSaid_", ', "what JEV said, from the server"],
+  [/^evLane_/, 'knownText("evLane_", ', "how much a question to JEV matters, from the server"],
+  [/^evLink_/, 'knownText("evLink_", ', "how the way to a JEV server stands, from the server"],
+  [/^evVerdict_/, 'knownText("evVerdict_", ', "what the check of the memory said, from the server"],
+  [/^evOdd_/, '"evOdd_" + ', "what is odd in the memory, from the server"],
+  [/^evDid_/, 'knownText("evDid_", ', "what a bot did in a program, from the server"],
+  [/^evWhy_/, '"evWhy_" + ', "why that was refused, from the server"]
 ];
 /* [the ids, what stands in the script, why] */
 const BUILT_IDS = [
@@ -92,12 +61,10 @@ const BUILT_CLASSES = [
   ["status-queued status-running status-needs_confirm status-done status-failed status-cancelled", '"status-pill status-" + tone', "a run of the team and its parts"],
   ["status-quiet status-capped status-cancelled_by_stop status-dead_mail", '"status-pill status-" + pass[1]', "a pass between two bots, from the server"],
   ["is-success is-error is-warn", '" is-" + kind', "a short message"],
-  ["is-files is-note", '"chip is-" + ', "a chip above the message field"],
+  ["is-files", '"chip is-" + ', "a chip above the message field"],
   ["is-running is-needs_confirm is-failed", '"act-row" + (tone ? " is-" + tone', "a row of Activity, and the head of Details"],
   ["is-completed is-failure is-error", '"timeline-item is-" + ', "a step of a task, from the server"],
-  ["is-half_open is-open", '"breaker-pill is-" + ', "a breaker of JEV, from the server"],
   ["is-bad is-ok is-off", '"team-tone is-" + ', "how JEV answers"],
-  ["is-now is-you", '"team-step is-" + ', "a step of a run"],
   ["is-lost is-no-ai", '"connection-line is-" + ', "the line under the head"],
   ["badge-live badge-dry badge-neutral", '"badge badge-" + ', "what runs, on page Status"]
 ];
@@ -111,7 +78,8 @@ const OTHER_MEANINGS = [
   ["called a session", "the word of the terminal, said once"], ["세션이라고 부릅니다", "the same in Korean"],
   ["home screen", "of a phone"], ["홈 화면", "of a phone"],
   ["Screen control", "the name of a page"], ["화면 조작", "the name of a page"], ["화면과 언어", "the name of a page"],
-  ["the screen", "what a bot would click on"], ["on a screen", "what a bot would click on"], ["your screen", "what a bot would click on"], ["브라우저나 화면", "what a bot would click on"],
+  ["the screen", "what a bot would click on"], ["on a screen", "what a bot would click on"], ["your screen", "what a bot would click on"], ["브라우저나 화면", "what a bot would click on"], ["화면 사진 찍기", "what a bot would click on"],
+  ["화면 크기 보기", "what a bot would click on"], ["봇은 화면을 쓸 수", "what a bot would click on"], ["화면에서는 아무 일도", "what a bot would click on"],
   ["밝은 화면 또는 어두운 화면", "light or dark"],
   ["Tailscale page", "at Tailscale"], ["Tailscale 페이지", "at Tailscale"], ["Open the page and agree", "at Tailscale"], ["페이지를 열고 동의", "at Tailscale"],
   ["그 페이지", "at Tailscale"], ["download page", "at Tailscale"], ["다운로드 페이지", "at Tailscale"],
@@ -347,9 +315,7 @@ const page = () => ({ js: asset("app.js"), css: asset("app.css"), html: asset("i
 
 test("nothing stays in the page that nobody uses, and its words are short and name no old place", () => {
   const found = findings(page()).map(({ what, file, at }) => `${what}   ${partAt(file, at)}`);
-  const allowed = STILL_THERE.split("\n").map((line) => line.trim()).filter(Boolean);
-  assert.deepEqual(found.filter((line) => !allowed.includes(line)), [], "take it out, or use it");
-  assert.deepEqual(allowed.filter((line) => !found.includes(line)), [], "it is gone, so its line in STILL_THERE goes too");
+  assert.deepEqual(found, [], "take it out, or use it");
 });
 
 test("the names that are put together are still put together", () => {

@@ -145,7 +145,7 @@
     const botMode = bot ? safeStr(bot.execution_mode) : "";
     const modes = [["", isAutoMode(botMode) ? t("modelAuto") : asSet(modeName(botMode))]];
     if (!isAutoMode(botMode) && hasRouter()) modes.push(["router:default", t("modelAuto")]);
-    const groups = modeGroups(state.composerRole === "coding");
+    const groups = modeGroups(openChoices().files);
     const listed = modes.concat.apply(modes, groups.map(function (group) { return group.options; }));
     // Its AI may not be connected any more, or it was typed under "Other model".
     if (!listed.some(function (option) { return option[0] === own.mode; })) {
@@ -166,6 +166,5 @@
     const readOnly = Boolean(sess && sess.status === "archived");
     dom.modeSelect.disabled = !bot || readOnly;
     dom.thinkingSelect.disabled = !bot || readOnly;
-    dom.resetChatBtn.disabled = !bot;
   }
 

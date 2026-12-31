@@ -296,7 +296,7 @@ test("a question that has just appeared does not take a tap that was meant for s
 });
 
 test("a message from a channel does not stand on the side of the owner", () => {
-  const dom = Object.fromEntries(["roomStatusBar", "roomMentionChips", "threadScroll", "chatConfirmBanner", "threadList"].map((n) => [n, new FakeNode("div")]));
+  const dom = Object.fromEntries(["roomStatusBar", "roomMentionChips", "threadScroll", "threadList"].map((n) => [n, new FakeNode("div")]));
   for (const lang of ["en", "ko"]) {
     const tasks = new Map();
     ["queued", "running", "needs_confirm", "done", "failed", "cancelled"].forEach((name, i) => {

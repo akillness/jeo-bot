@@ -161,13 +161,9 @@
     state.activeBot = null;
     state.selectedBot = "";
     state.orch = null;
-    state.backends = [];
     state.sessions = [];
     state.channels = [];
     state.rooms = [];
-    state.sessionsCount = 0;
-    state.channelsCount = 0;
-    state.roomsCount = 0;
     state.archivedSessions = [];
     state.archivedSessionsLoaded = false;
     state.hasTasksSnapshot = false;
@@ -185,15 +181,12 @@
     state.evolveInFlight = null;
     state.evolveInFlightBot = "";
     state.taskDetailFetchSeq += 1;
-    state.lastRenderedDetailTaskId = null;
     state.selectedSessionId = null;
     state.newChat = null;
     state.activeRoomDetail = null;
     state.roomFetchSeq += 1;
     state.editingChannelName = null;
-    state.expandedChannelAudit.clear();
     state.channelPollDrafts = Object.create(null);
-    state.channelDrafts = Object.create(null);
     state.sessionDrafts = Object.create(null);
     state.pendingConfirmKey = null;
     state.router = null;
@@ -204,7 +197,6 @@
     state.providersVaultError = null;
     state.providerDrafts = Object.create(null);
     state.agentPicks = Object.create(null);
-    state.composerRole = "chat";
     state.lastCodingPlan = null;
     state.evolve = null;
     state.evolveFetchSeq += 1;
@@ -228,7 +220,6 @@
     state.counts = { queued: 0, running: 0, needs_confirm: 0, done: 0, failed: 0, cancelled: 0 };
     state.modeSelectSig = "";
     state.thinkingSelectSig = "";
-    state.sessionsBarSig = "";
     resetFormSigs();
     state.searchQuery = "";
     clearFields();
@@ -400,25 +391,9 @@
     if (!payload || typeof payload !== "object") return;
     const here = currentChatKey();
     if (payload.orch && typeof payload.orch === "object") state.orch = payload.orch;
-    if (Array.isArray(payload.backends)) state.backends = payload.backends.slice();
-    if (Array.isArray(payload.sessions)) {
-      state.sessions = payload.sessions.slice();
-      state.sessionsCount = state.sessions.length;
-    } else if (typeof payload.sessions_count === "number") {
-      state.sessionsCount = payload.sessions_count;
-    }
-    if (Array.isArray(payload.channels)) {
-      state.channels = payload.channels.map(normalizeChannel).filter(Boolean);
-      state.channelsCount = state.channels.length;
-    } else if (typeof payload.channels_count === "number") {
-      state.channelsCount = payload.channels_count;
-    }
-    if (Array.isArray(payload.rooms)) {
-      state.rooms = payload.rooms.slice();
-      state.roomsCount = state.rooms.length;
-    } else if (typeof payload.rooms_count === "number") {
-      state.roomsCount = payload.rooms_count;
-    }
+    if (Array.isArray(payload.sessions)) state.sessions = payload.sessions.slice();
+    if (Array.isArray(payload.channels)) state.channels = payload.channels.map(normalizeChannel).filter(Boolean);
+    if (Array.isArray(payload.rooms)) state.rooms = payload.rooms.slice();
     if (payload.ingress_paths && typeof payload.ingress_paths === "object") {
       state.ingressPaths = {
         slack: safeStr(payload.ingress_paths.slack || state.ingressPaths.slack),
@@ -452,7 +427,6 @@
     if (Array.isArray(payload.profiles) && payload.profiles.length > 0) {
       state.profiles = payload.profiles.slice();
     }
-    if (typeof payload.schema_version === "number") state.schemaVersion = payload.schema_version;
     if (typeof payload.csrf_token === "string" && payload.csrf_token) state.csrfToken = payload.csrf_token;
     if (payload.evolve && typeof payload.evolve === "object") {
       if (!state.selectedBot || !payload.evolve.bot || payload.evolve.bot === state.selectedBot) {

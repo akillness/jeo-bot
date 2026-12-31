@@ -68,7 +68,6 @@
     state.parentCleared = false;
     state.parentClearedAfterId = 0;
     if (sess.kind === "room") {
-      state.composerRole = "chat";
       markDirty({
         sidebar: true,
         topbar: true,

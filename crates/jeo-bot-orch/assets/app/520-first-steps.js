@@ -1,11 +1,3 @@
-  function makeStatCard(label, value, note, toneClass, smallValue) {
-    const card = el("div", "stat-card" + (toneClass ? " " + toneClass : ""));
-    card.appendChild(el("span", "stat-card-label", label));
-    card.appendChild(el("span", "stat-card-value" + (smallValue ? " is-sm" : ""), safeStr(value)));
-    if (note) card.appendChild(el("span", "stat-card-note", safeStr(note)));
-    return card;
-  }
-
   /* --- First steps, under an empty conversation --- */
   function anAiIsConnected() {
     return connectedAis().length > 0;

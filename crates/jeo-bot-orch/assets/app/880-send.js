@@ -85,13 +85,7 @@
   async function resetChat() {
     const bot = getSelectedBotObj();
     if (!bot) return;
-    dom.resetChatBtn.disabled = true;
-    let res = null;
-    try {
-      res = await apiFetch("/api/ui/bots/" + encodeURIComponent(bot.slug) + "/reset-chat", { method: "POST", body: {} });
-    } finally {
-      dom.resetChatBtn.disabled = !getSelectedBotObj();
-    }
+    const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(bot.slug) + "/reset-chat", { method: "POST", body: {} });
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     bot.reset_after_task_id = res.data && res.data.reset_after_task_id !== undefined ? Number(res.data.reset_after_task_id) : 0;
@@ -480,27 +474,7 @@
     dom.thinkingSelect.addEventListener("change", function () {
       updateComposerConfig({ thinking: dom.thinkingSelect.value ? dom.thinkingSelect.value : null });
     });
-    dom.roleChatBtn.addEventListener("click", function () { setComposerRole("chat"); });
-    dom.roleCodingBtn.addEventListener("click", function () { setComposerRole("coding"); });
     // Where the messages end. The place in the page is for what stands above the field.
     dom.threadList.after(dom.codingPlanCard);
-    dom.composerParentClear.addEventListener("click", function () { setFresh(true); });
-    dom.resetChatBtn.addEventListener("click", resetChat);
-    dom.chatSessionSelect.addEventListener("change", function () {
-      const val = dom.chatSessionSelect.value;
-      if (!val) {
-        state.selectedSessionId = null;
-        leaveRoom();
-        closeCustomPinned();
-        syncSelectors();
-        syncCodingWorkspaceDefault();
-        markDirty({ chat: true, forceScrollThread: true });
-        flushRender();
-      } else if (val.indexOf("room:") === 0) {
-        openRoomInChat(val.slice(5));
-      } else {
-        openSessionInChat(val);
-      }
-    });
   }
 

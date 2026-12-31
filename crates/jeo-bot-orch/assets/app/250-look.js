@@ -66,7 +66,6 @@
   const ARIA_LABELS = [
     ["list-search", "listSearch"], ["theme-segmented", "ariaTheme"],
     ["global-refresh-btn", "loadAgain"], ["sessions-filter-bar", "ariaSessionFilter"], ["cc-kind-tabs", "ariaChannelKind"],
-    ["chat-session-select", "ariaOpenChat"], ["composer-role-switch", "roleSwitchAria"], ["composer-parent-clear", "parentClearAria"],
     ["custom-pinned-input", "ariaCustomPinned"],
     ["bot-create-name", "botNamePlaceholder"], ["bot-create-slug", "botSlugPlaceholder"], ["bot-create-desc", "botDescPlaceholder"],
     ["bot-create-provider", "botProviderPlaceholder"], ["bot-create-model", "botModelPlaceholder"],
@@ -87,7 +86,6 @@
   function applyAriaLabels() {
     ARIA_LABELS.concat(ICON_LABELS).forEach(function (item) { byId(item[0]).setAttribute("aria-label", t(item[1])); });
     ICON_LABELS.forEach(function (item) { byId(item[0]).setAttribute("title", t(item[1])); });
-    byId("chat-session-select-label").textContent = t("ariaOpenChat");
     byId("task-search-label").textContent = t("ariaSearchTasks");
     NAV_LABELS.forEach(function (item) {
       const btn = byId(item[0]);
@@ -171,15 +169,10 @@
     dom.customPinnedInput.setAttribute("placeholder", t("customPinnedPlaceholder"));
     dom.customPinnedApply.textContent = t("apply");
     dom.customPinnedCancel.textContent = t("cancel");
-    dom.roleChatBtn.textContent = t("roleChat");
-    dom.roleCodingBtn.textContent = t("roleCoding");
     dom.labelCodingWorkspace.textContent = t("plusFolder");
     dom.codingWorkspaceInput.setAttribute("placeholder", t("codingWorkspacePlaceholder"));
     dom.codingModeHint.textContent = t("codingModeHint");
     dom.requireConfirmLabel.textContent = t("plusAsk");
-    dom.composerHint.textContent = t("composerHint");
-    dom.resetChatBtn.textContent = t("resetChat");
-    dom.composerOptionsToggle.textContent = state.composerOptionsOpen ? t("chatOptionsHide") : t("chatOptionsToggle");
     dom.taskSearchInput.setAttribute("placeholder", t("searchPlaceholder"));
     dom.confirmSectionTitle.textContent = t("actWaits");
     updateSseBadge(state.sseStatus);
@@ -187,7 +180,6 @@
     syncComposerRoleUi();
     state.modeSelectSig = "";
     state.thinkingSelectSig = "";
-    state.sessionsBarSig = "";
     resetFormSigs();
     syncSelectors();
   }

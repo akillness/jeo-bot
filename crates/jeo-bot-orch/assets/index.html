@@ -125,7 +125,6 @@
       <section class="view-chat" aria-labelledby="topbar-title">
         <h2 id="chat-heading" class="sr-only"></h2>
         <div id="room-status-bar" class="room-status-bar" hidden></div>
-        <div id="chat-confirm-banner" class="inline-confirm-banner" hidden></div>
 
         <div id="thread-scroll" class="thread-scroll">
           <div class="thread-container">
@@ -332,11 +331,11 @@
               <span id="cc-token-env-label" class="compact-label"></span>
               <input id="cc-token-env" class="text-input mono-input" type="text" spellcheck="false" placeholder="DISCORD_BOT_TOKEN">
             </label>
-            <label id="cc-pubkey-wrap" class="provider-field">
+            <label class="provider-field">
               <span id="cc-pubkey-env-label" class="compact-label"></span>
               <input id="cc-pubkey-env" class="text-input mono-input" type="text" spellcheck="false" placeholder="DISCORD_PUBLIC_KEY">
             </label>
-            <label id="cc-signing-wrap" class="provider-field" hidden>
+            <label class="provider-field">
               <span id="cc-signing-env-label" class="compact-label"></span>
               <input id="cc-signing-env" class="text-input mono-input" type="text" spellcheck="false" placeholder="SLACK_SIGNING_SECRET">
             </label>
@@ -407,7 +406,6 @@
             spellcheck="false"
             placeholder="Search tasks, #id, @bot…"
           >
-          <span id="task-total-pill" class="count-total-pill">0</span>
         </div>
         <div id="tasks-kpi-bar" class="kpi-filter-bar" role="tablist" aria-label="Which tasks to show"></div>
 
@@ -424,7 +422,6 @@
 
       <!-- details -->
       <div id="pg-details" class="popup-page" hidden>
-        <span id="inspector-header-id" class="inspector-id"></span>
         <div id="detail-empty" class="empty-state"></div>
         <div id="detail-content" class="detail-content" hidden></div>
       </div>
@@ -505,7 +502,6 @@
 
       <!-- jev -->
       <section id="view-jev" class="popup-page" hidden>
-        <span id="jev-mode-badge" class="badge badge-neutral">off</span>
         <div id="jev-content" class="stack-lg"></div>
       </section>
 
@@ -555,7 +551,6 @@
       <!-- skills -->
       <section id="view-skills" class="popup-page" hidden>
         <span id="skills-bot-pill" class="meta-pill is-bot" hidden></span>
-        <div id="skills-kpi-bar" class="kpi-grid"></div>
         <div id="skills-content" class="stack-lg"></div>
       </section>
 
@@ -584,9 +579,7 @@
         </div>
         <div class="look-row">
           <span id="look-density-label" class="field-label">Layout</span>
-          <button id="design-toggle" class="btn btn-ghost" type="button" aria-labelledby="look-density-label design-toggle-label">
-            <span id="design-toggle-label">Framed</span>
-          </button>
+          <div id="density-segmented" class="theme-segmented" role="group" aria-labelledby="look-density-label"></div>
         </div>
         <div class="look-row">
           <span id="look-lang-label" class="field-label">Language</span>
@@ -629,22 +622,5 @@
 
   <!-- One sentence for screen readers. It stands outside the part that is switched off while the popup is open. -->
   <p id="say" class="sr-only" role="status"></p>
-
-  <!-- What some old functions still read or write. Nobody sees or reaches it, and each line goes away with its function. -->
-  <div id="old-parts" hidden inert>
-    <span id="chat-session-kind-pill"></span>
-    <label id="chat-session-select-label" for="chat-session-select"></label>
-    <select id="chat-session-select"></select>
-    <div id="thread-header-meta"></div>
-    <div id="composer-role-switch"></div>
-    <button id="role-chat-btn" type="button"></button>
-    <button id="role-coding-btn" type="button"></button>
-    <div id="composer-parent-bar"></div>
-    <span id="composer-parent-label"></span>
-    <button id="composer-parent-clear" type="button"></button>
-    <button id="composer-options-toggle" type="button"></button>
-    <span id="composer-hint"></span>
-    <button id="reset-chat-btn" type="button"></button>
-  </div>
 </body>
 </html>

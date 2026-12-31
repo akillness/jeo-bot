@@ -766,7 +766,6 @@
     const sess = getActiveSession();
     const isRoom = Boolean((sess && sess.kind === "room") || (!sess && (state.activeRoomDetail || state.roomDetailLoadingId)));
     syncComposerRoleUi();
-    dom.chatConfirmBanner.hidden = true;
     if (isRoom) {
       const roomId = sess ? sess.room_id : (state.activeRoomDetail ? state.activeRoomDetail.room.id : state.roomDetailLoadingId);
       const known = state.activeRoomDetail && String(state.activeRoomDetail.room.id) === String(roomId);
@@ -917,45 +916,3 @@
       return chip;
     });
   }
-
-  /* --- Left from the page before 0.0.5: hidden elements and the window still ask for these two --- */
-  function renderChatSessionBar() {
-    const activeSess = getActiveSession();
-    const kind = activeSess ? safeStr(activeSess.kind) : (state.activeRoomDetail ? "room" : "direct");
-    dom.chatSessionKindPill.className = "kind-badge is-" + (["direct", "discord", "slack", "room"].indexOf(kind) >= 0 ? kind : "direct");
-    dom.chatSessionKindPill.textContent = kindLabel(kind);
-
-    if (document.activeElement === dom.chatSessionSelect) return;
-    const activeList = state.sessions.filter(function (s) { return s.status !== "archived"; });
-    if (activeSess && activeList.indexOf(activeSess) < 0) activeList.unshift(activeSess);
-    const room = !activeSess && state.activeRoomDetail ? state.activeRoomDetail.room : null;
-    const sig = state.lang + "|" + safeStr(state.selectedSessionId) + "|" + JSON.stringify(room && [room.id, room.name]) + "|" + activeList.map(function (s) {
-      return safeStr(s.id) + "\x1e" + safeStr(s.kind) + "\x1e" + safeStr(s.status) + "\x1e" + safeStr(s.title);
-    }).join("\x1f");
-    if (state.sessionsBarSig === sig && dom.chatSessionSelect.options.length > 0) return;
-
-    clearNode(dom.chatSessionSelect);
-    const noneOpt = el("option", "", t("chatNoSessionOpt"));
-    noneOpt.value = "";
-    dom.chatSessionSelect.appendChild(noneOpt);
-    if (room) {
-      const roomOpt = el("option", "", "[" + kindLabel("room") + "] " + safeStr(room.name));
-      roomOpt.value = "room:" + room.id;
-      dom.chatSessionSelect.appendChild(roomOpt);
-    }
-    for (let i = 0; i < activeList.length; i += 1) {
-      const s = activeList[i];
-      const tag = s.status === "archived" ? t("filterArchived") : kindLabel(s.kind);
-      const opt = el("option", "", "[" + tag + "] " + safeStr(s.title));
-      opt.value = String(s.id);
-      if (String(state.selectedSessionId) === String(s.id)) opt.selected = true;
-      dom.chatSessionSelect.appendChild(opt);
-    }
-    dom.chatSessionSelect.value = state.selectedSessionId ? String(state.selectedSessionId) : (room ? "room:" + room.id : "");
-    state.sessionsBarSig = sig;
-  }
-
-  function maxChatCards() {
-    return window.innerWidth <= 768 || window.innerHeight < 1000 ? 1 : 2;
-  }
-

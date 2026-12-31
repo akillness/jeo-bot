@@ -134,7 +134,6 @@ test("the page has six controls at rest, one popup and every container once", ()
     "pg-plus", "coding-workspace-bar", "mode-control-wrap", "thinking-control-wrap", "dry-run-wrap", "require-confirm-wrap"
   ]) assert.ok(popup.includes(` id="${id}"`), `#${id} is not in the popup`);
   assert.ok(!element("app-shell").includes('id="say"'), "it speaks while the rest of the page is off");
-  assert.match(html, /<div id="old-parts" hidden inert>/);
 });
 
 test("the script asks only for elements that are there", () => {
@@ -428,7 +427,7 @@ const MUST_STAY = `
   hostPairHint hostPairLocalOnly hostPairIosHint hostPairSubtitle hostTunnelHint hostNoAddress authSubtitle
   botRemoveHost botRemoveRun botRemoveRuns teamRemoveAlso teamRemovedNote teamOffWarn hideOlderNote startAgainNote aboutDeleteNote
   evolveRollbackPrompt*
-  uncheckedNote teamReportNote evolveCuaDisabledDesc evolveCuaEnabledDesc evolveRattleNote teamJevStrictNote testDone lookOnly
+  uncheckedNote teamReportNote evolveCuaDisabledDesc evolveCuaEnabledDesc teamJevStrictNote testDone lookOnly
   channelEmpty noAiLine
   *Err* channelProblem_* botEditFolder_* botEditNeed_* teamNeed_* botEditSoulLocked botEditFolderLocked botAccessHint teamConflict
   teamClash teamBad* hostOwnerOnly hostRemoteNote startAiHint startBotsHint`.trim().split(/\s+/);

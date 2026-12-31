@@ -11,7 +11,7 @@
     "hostPairHint", "hostPairLocalOnly", "hostPairIosHint", "hostPairSubtitle", "hostTunnelHint", "hostNoAddress", "authSubtitle",
     "botRemoveHost", "botRemoveRun", "botRemoveRuns", "teamRemoveAlso", "teamRemovedNote", "teamOffWarn",
     "hideOlderNote", "startAgainNote", "aboutDeleteNote",
-    "uncheckedNote", "teamReportNote", "evolveCuaDisabledDesc", "evolveCuaEnabledDesc", "evolveRattleNote",
+    "uncheckedNote", "teamReportNote", "evolveCuaDisabledDesc", "evolveCuaEnabledDesc",
     "teamJevStrictNote", "testDone", "lookOnly", "channelEmpty", "noAiLine",
     "botEditSoulLocked", "botEditFolderLocked", "botAccessHint", "teamConflict", "teamClash",
     "hostOwnerOnly", "hostRemoteNote", "startAiHint", "startBotsHint", "plusTestFixed", "plusFolderPhone"

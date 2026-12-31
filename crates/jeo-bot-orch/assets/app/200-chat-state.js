@@ -58,19 +58,3 @@
       (!s && isGroupFailed() && state.roomDetailLoadingId);
     return rid ? loadRoomDetail(rid) : Promise.resolve();
   }
-
-  function routeBadgeText(task) {
-    if (task.provider && task.model) return task.provider + "/" + task.model;
-    if (task.model) return task.model;
-    if (task.provider) return task.provider;
-    if (task.route_summary) return truncate(task.route_summary, 28);
-    return "";
-  }
-
-  function thinkingBadgeText(task) {
-    const req = safeStr(task.requested_thinking);
-    const eff = safeStr(task.effective_thinking);
-    if (eff && req && eff !== req && req !== "auto") return req + "→" + eff;
-    return eff || req;
-  }
-

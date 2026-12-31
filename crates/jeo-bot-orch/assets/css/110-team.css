@@ -803,11 +803,6 @@
   white-space: pre-wrap;
 }
 
-.team-run .confirm-question {
-  max-height: none;
-  overflow: visible;
-}
-
 .team-run:focus:not(:focus-visible) {
   outline: none;
 }

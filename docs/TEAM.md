@@ -475,7 +475,7 @@ There is one more safety rule for Discord and Slack. A person in a channel may w
 | The wrong bot gets the work | Look at `jbs team why <run>`. Then change the words, the priority, or add a rule |
 | A bot is "Paused" | Open the bot on the page **Team** and press **Resume**, or run `jbs edit <bot> --resume` |
 | A bot is "Resting" | It failed twice in a row. It comes back on its own. Other bots work in the meantime |
-| "Sign-in or provider trouble" or "Sign-in needed" | Check the sign-in with `jbs auth status`, then sign in again with `jbs login` |
+| "Sign-in or service trouble" or "Sign-in needed" | Check the sign-in with `jbs auth status`, then sign in again with `jbs login` |
 | "No AI is connected" | Nothing is signed in, there is no API key and no local model. Run `jbs login`, or press **Connect an AI** on the page **Team** |
 | "The router does not use the connected AI" | You are signed in, but `router.json` does not name that AI. Run the command that `jbs team` shows, for example `jbs provider select codex-cli`, or press **Choose an AI** on the page **Team** |
 | The coder writes text and changes no files | It may not change files, or **Who splits the request** is set to split only lists. See [Before Files Change](#before-files-change) |
