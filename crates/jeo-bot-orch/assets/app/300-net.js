@@ -48,7 +48,8 @@
     } catch (_err) {
       if (isChange) checkConnection();
       if (message && !wasOffline) keepUnsure(message);
-      const why = wasOffline ? "phoneNoNet" : (message ? "phoneMaybeSent" : "networkError");
+      // Only a change has to be tried again by hand; the page asks its questions again by itself.
+      const why = wasOffline ? "phoneNoNet" : (message ? "phoneMaybeSent" : (isChange ? "networkError" : "phoneNoAnswer"));
       return { ok: false, status: 0, data: { error: deviceText(why) } };
     } finally {
       timers.forEach(function (timer) { window.clearTimeout(timer); });

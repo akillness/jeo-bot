@@ -3,6 +3,7 @@
   const PHONE_I18N = {
     en: {
       networkError: "JeoBts did not answer. Try again.",
+      phoneNoAnswer: "JeoBts did not answer.",
       phone_not_installed_title: "Tailscale is missing on this computer",
       phone_not_installed_text: "Tailscale connects your own devices privately. Install it here and on your phone, and sign in with the same account on both.",
       phone_not_installed_do: "Get Tailscale",
@@ -181,6 +182,7 @@
     },
     ko: {
       networkError: "JeoBts가 응답하지 않습니다. 다시 시도하세요.",
+      phoneNoAnswer: "JeoBts가 응답하지 않습니다.",
       phone_not_installed_title: "이 컴퓨터에 Tailscale이 없습니다",
       phone_not_installed_text: "Tailscale은 내 기기끼리만 안전하게 이어 주는 앱입니다. 이 컴퓨터와 휴대폰에 설치하고 같은 계정으로 로그인하세요.",
       phone_not_installed_do: "Tailscale 받기",
@@ -745,7 +747,6 @@
     }
     addPortNote(data, vars, add);
     if (data.link && PHONE_I18N.en["phone_" + view + "_do"]) add("link", view + data.link, function () { return phoneOutLink("phone:link", "phone_" + view + "_do", data.link); });
-    if (view === "other_window") add("link", data.old_port, function () { return phoneOutLink("phone:link", "phone_other_window_do", "http:" + "//127.0.0.1:" + data.old_port); });
     if (view === "no_port") add("start", view, function () { return phoneButton("phone:other", "btn-primary", "phone_no_port_do", openOtherWays); });
     if (view === "no_permission") add("start", view, function () { return phoneButton("phone:start", "btn-primary", "phone_failed_do", startPhone); });
     if (view === "other_address") add("keep", "", function () { return phoneButton("phone:keep", "btn-primary", "phone_other_address_keep", keepAddress); });
@@ -754,7 +755,7 @@
       add("start", view, function () { return phoneButton("phone:start", "btn-primary", "phone_" + view + "_do", startPhone); });
     }
     const waits = ["not_installed", "too_old", "not_running", "off", "signed_out", "needs_approval", "other_user", "https_off"].indexOf(view) >= 0;
-    if (waits || data.in_terminal) add("goes-on", "", function () { return el("p", "form-hint", t("phoneGoesOn")); });
+    if (waits || (PHONE_ALARMS.indexOf(view) >= 0 && (data.command || data.in_terminal))) add("goes-on", "", function () { return el("p", "form-hint", t("phoneGoesOn")); });
   }
 
   function addPortNote(data, vars, add) {

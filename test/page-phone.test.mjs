@@ -70,9 +70,11 @@ test("every state of phone access has a title, a sentence and a next step in bot
       const box = new FakeNode("div");
       const vars = page.phoneVars();
       const title = page.phoneTitle(view, vars);
-      // The server knows the page to open, except for the other window of JeoBts.
-      const link = presses[view]?.includes("link") && view !== "other_window" ? "https://tailscale.com/download" : null;
-      page.phoneStep(view, { ...data, link }, vars, (key, sig, build) => box.appendChild(build()));
+      // The server knows the page to open, also the one of the other window of JeoBts.
+      const link = presses[view]?.includes("link") ? "https://tailscale.com/download" : null;
+      const keys = [];
+      page.phoneStep(view, { ...data, link }, vars, (key, sig, build) => { keys.push(key); box.appendChild(build()); });
+      assert.equal(new Set(keys).size, keys.length, `${view}: two parts with one key are drawn again and again`);
       for (const text of [title, box.textContent]) {
         assert.ok(text && !/[{}]|undefined|null/.test(text), `${lang} ${view}: ${text}`);
         assert.equal(HANGUL.test(text), lang === "ko", text);
@@ -149,8 +151,8 @@ test("a phone that is connected does not use up a code, another one uses it once
 });
 
 const CONNECTION = ["askState", "markConnection", "scheduleSseReconnect", "loseConnection", "tellWhy", "forgetLoss", "endLoss", "whyLost", "isPhoneOffline"];
-const LIMITS = Object.fromEntries(["ANSWER_WAIT_MS", "REFRESH_WAIT_MS", "CHANGE_CHECK_MS", "MESSAGE_PATHS", "GIVE_UP_MS", "SHORT_MS", "SSE_BASE_BACKOFF_MS", "SSE_MAX_BACKOFF_MS"].map((name) => [name, pageConst(name)]));
-const lostAt = () => ({ since: 0, why: "", words: "", attempt: 0, probed: false, seq: 0, asking: null, openTimer: null, tellTimer: null, giveUpTimer: null, openedAt: 0, hiddenAt: 0, starting: false, unsure: null });
+const LIMITS = Object.fromEntries(["ANSWER_WAIT_MS", "REFRESH_WAIT_MS", "CHANGE_CHECK_MS", "MESSAGE_PATHS", "GIVE_UP_MS", "SHORT_MS", "SSE_WATCHDOG_MS", "SSE_BASE_BACKOFF_MS", "SSE_MAX_BACKOFF_MS"].map((name) => [name, pageConst(name)]));
+const lostAt = () => ({ since: 0, why: "", words: "", heard: false, attempt: 0, probed: false, seq: 0, asking: null, openTimer: null, tellTimer: null, giveUpTimer: null, openedAt: 0, hiddenAt: 0, starting: false, unsure: [] });
 
 test("the start of the page goes on trying until the computer answers", async () => {
   const clock = pretendTime();
@@ -193,7 +195,7 @@ test("a question without an answer ends after 8 seconds, a message is sent once 
   await clock.pass(7_900);
   assert.equal(question.at, null);
   await clock.pass(200);
-  assert.deepEqual([question.at, question.res.status, question.res.data.error, long.at], [8, 0, texts.networkError, null]);
+  assert.deepEqual([question.at, question.res.status, question.res.data.error, long.at], [8, 0, texts.phoneNoAnswer, null]);
   await clock.pass(60_000);
   assert.equal(long.at, 60);
 
@@ -212,16 +214,77 @@ test("a question without an answer ends after 8 seconds, a message is sent once 
 });
 
 test("a message whose answer was lost leaves the field only when it is in the conversation", async () => {
-  for (const [found, cleared] of [["Remember the milk", ["bot:memo"]], ["Something else", []]]) {
-    const net = { unsure: { key: "bot:memo", text: "Remember the milk", task: 4, runs: new Set() } };
+  const long = "Compare the two laptops for travel. ".repeat(60).trim();
+  const cases = [
+    ["Remember the milk", "Remember the milk", true], ["Remember the milk", "Something else", false], ["Remember the milk", "Remember the bread", false],
+    // What the server shows is masked, and a very long text is cut.
+    ["Write to anna@example.com about ~/notes", "Write to a***@example.com about ~/notes", true],
+    ["Read /Users/anna/notes/list.txt first", "Read ~/notes/list.txt first", true], [long, long.slice(0, 2000), true], [long, long.slice(0, 40), false]
+  ];
+  for (const [text, shown, arrived] of cases) {
+    const message = { key: "bot:memo", text, task: 4, runs: new Set() };
+    const net = { unsure: [message] };
     const gone = [];
-    const { page } = pageParts(["findUnsure", "hasArrived", "safeStr"], {
-      net, state: { draftKey: "bot:memo" }, dom: { promptInput: { value: "Remember the milk" } }, clearSent: (key) => gone.push(key),
-      loadConversation: async () => ({ state: "ready", runs: new Map(), tasks: new Map([[4, { id: 4, prompt: "Remember the milk" }], [5, { id: 5, prompt: found }]]) }),
+    const dropped = [];
+    const { page, texts } = pageParts([...BASICS, "findUnsure", "hasArrived", "isSameText", "safeStr"], {
+      net, state: { draftKey: "bot:memo" }, dom: { promptInput: { value: text } }, clearSent: (key) => gone.push(key), dropToast: (one) => dropped.push(one),
+      CUT_TEXT_CHARS: pageConst("CUT_TEXT_CHARS"),
+      loadConversation: async () => ({ state: "ready", runs: new Map(), tasks: new Map([[4, { id: 4, prompt: text }], [5, { id: 5, prompt: shown }]]) }),
       apiFetch: () => assert.fail("nothing is sent")
     });
     await page.findUnsure();
-    assert.deepEqual([gone, net.unsure], [cleared, null]);
+    assert.deepEqual([gone, net.unsure, dropped], [arrived ? ["bot:memo"] : [], [], arrived ? [texts.phoneMaybeSent] : []], shown);
+  }
+});
+
+test("two messages whose answers were lost are looked for in their own chats", async () => {
+  const net = { unsure: [] };
+  const drafts = { "bot:tok": { text: "First" }, "bot:pixel": { text: "Second" } };
+  const gone = [];
+  const dropped = [];
+  const { page, texts } = pageParts([...BASICS, "keepUnsure", "findUnsure", "hasArrived", "isSameText", "safeStr"], {
+    net, state: { draftKey: "bot:memo" }, dom: { promptInput: { value: "" } }, draftOf: (key) => drafts[key], clearSent: (key) => gone.push(key),
+    dropToast: (one) => dropped.push(one), CUT_TEXT_CHARS: pageConst("CUT_TEXT_CHARS"), apiFetch: () => assert.fail("nothing is sent"),
+    loadConversation: async (key) => ({ state: "ready", runs: new Map(), tasks: new Map(key === "bot:tok" ? [[5, { id: 5, prompt: "First" }]] : []) })
+  });
+  page.keepUnsure({ key: "bot:tok", text: "First", task: 4, runs: new Set() });
+  page.keepUnsure({ key: "bot:pixel", text: "Second", task: 4, runs: new Set() });
+  assert.deepEqual(dropped.splice(0), [texts.phoneNoAnswer, texts.phoneNoAnswer], "the warning must not wait behind a smaller one");
+  await page.findUnsure();
+  assert.deepEqual([gone, net.unsure, dropped], [["bot:tok"], [], []], "the warning stays for the one that is not there");
+});
+
+test("a stream that ends as soon as it is open is asked for less and less, a refused one is no silence", async () => {
+  for (const kind of ["short", "refused", "silent", "asleep"]) {
+    const clock = pretendTime();
+    const net = lostAt();
+    const state = { authenticated: true, sseSource: null, sseRetryTimer: null, sseWatchdogTimer: null, selectedBot: "memo", hasTasksSnapshot: true, lastSseActivityAt: 0 };
+    const asked = [];
+    const said = [];
+    let ended = 0;
+    class Stream {
+      constructor() {
+        const on = {};
+        Object.assign(this, { addEventListener: (name, run) => { on[name] = run; }, close() {} });
+        if (kind === "short") clock.setTimeout(() => on.open(), 10);
+        if (["short", "refused"].includes(kind)) clock.setTimeout(() => on.error(), 60);
+      }
+    }
+    const { page } = pageParts([
+      ...BASICS, "connectSse", "endStream", "onSseLost", "closeSse", "scheduleSseReconnect", "probeStateAfterSseError", "askState", "loseConnection",
+      "isUnheard", "tellWhy", "forgetLoss", "endLoss", "whyLost"
+    ], {
+      ...clock.world, ...LIMITS, window: { ...clock, setInterval: () => 1, clearInterval: () => {} }, EventSource: Stream, net, state, isPhoneOffline: () => false,
+      apiFetch: async () => { asked.push(clock.now); return kind === "asleep" ? { ok: false, status: 0, data: {} } : { ok: true, status: 200, data: {} }; }, markConnection: () => {}, markSseActivity: () => {}, endOldMessages: () => {},
+      setConnection: (why) => said.push(why), applySnapshot: () => {}, dropToast: () => {}, giveUpChanges: () => { ended += 1; }
+    });
+    page.connectSse();
+    await clock.pass(60_000);
+    assert.ok(asked.length <= 8, `${kind}: ${asked.length} questions in a minute`);
+    const reasons = said.filter((why, i) => !["", "lost", said[i - 1]].includes(why));
+    // Before the first answer nobody knows better.
+    assert.deepEqual(reasons, { short: [], refused: [], silent: ["no_computer"], asleep: ["no_computer"] }[kind], kind);
+    assert.equal(ended, kind === "asleep" ? 1 : 0, `${kind}: what is being sent only counts as lost when nobody answers`);
   }
 });
 

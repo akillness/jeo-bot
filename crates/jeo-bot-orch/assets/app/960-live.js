@@ -65,12 +65,13 @@
 
   /* --- The connection: lost, why, and back again without a tap ---
      `since`: when it was lost, 0 while all is well. `why`: the reason, see setConnection(). `words`:
-     what the server said, for "refused". `probed`: the first question went out without a pause.
+     what the server said, for "refused". `heard`: the last question was answered. `probed`: the first
+     question went out without a pause. `openedAt`: since when the stream is open, 0 if it never was.
      `seq` and `asking`: the last question, an older one is over. `starting`: the page has not got
-     anything yet. `unsure`: a message that may have arrived. */
+     anything yet. `unsure`: the messages that may have arrived. */
   const net = {
-    since: 0, why: "", words: "", attempt: 0, probed: false, seq: 0, asking: null, openTimer: null, tellTimer: null,
-    giveUpTimer: null, openedAt: 0, hiddenAt: 0, starting: false, unsure: null
+    since: 0, why: "", words: "", heard: false, attempt: 0, probed: false, seq: 0, asking: null, openTimer: null, tellTimer: null,
+    giveUpTimer: null, openedAt: 0, hiddenAt: 0, starting: false, unsure: []
   };
   const GIVE_UP_MS = 10000;
   const SHORT_MS = 5000;
@@ -93,11 +94,16 @@
     if (net.since === 0) {
       net.since = since || Date.now();
       const left = function (ms) { return Math.max(0, net.since + ms - Date.now()); };
-      net.tellTimer = window.setTimeout(function () { if (!net.why) tellWhy(isPhoneOffline() ? "offline" : "no_computer"); }, left(ANSWER_WAIT_MS));
-      net.giveUpTimer = window.setTimeout(giveUpChanges, left(GIVE_UP_MS));
+      net.tellTimer = window.setTimeout(function () { if (!net.why && isUnheard()) tellWhy(isPhoneOffline() ? "offline" : "no_computer"); }, left(ANSWER_WAIT_MS));
+      net.giveUpTimer = window.setTimeout(function () { if (isUnheard()) giveUpChanges(); }, left(GIVE_UP_MS));
     }
     markConnection("reconnecting");
     setConnection(net.why || "lost");
+  }
+
+  /* Nobody answers. When only the stream is refused, the computer does answer: then it is not away. */
+  function isUnheard() {
+    return !net.heard || Boolean(net.asking);
   }
 
   function tellWhy(why, words) {
@@ -118,13 +124,12 @@
   /* The connection is there again, or there is nothing to connect to: "live" or "auth". */
   function endLoss(status) {
     forgetLoss();
-    net.attempt = 0;
-    net.probed = false;
     net.starting = false;
     if (net.asking) net.asking.abort();
     net.seq += 1;
     markConnection(status);
     setConnection("");
+    dropToast(t("phoneNoAnswer"));
   }
 
   /* What an answer that is no answer of JeoBts says about the reason: "" as long as nobody can know. */
@@ -160,6 +165,7 @@
     const res = await apiFetch("/api/ui/state", { stop: net.asking });
     if (seq !== net.seq) return null;
     net.asking = null;
+    net.heard = res.status !== 0;
     if (res.ok || res.status === 401) return res;
     loseConnection(askedAt);
     tellWhy(whyLost(res), extractErrMsg(res.data, res.status));
@@ -192,10 +198,21 @@
     });
   }
 
+  /* Only a stream that has lasted lets the pauses begin anew: one that ends as soon as it is open must
+     not be asked for in a loop. True: it was such a short one. */
+  function endStream() {
+    const lasted = net.openedAt === 0 ? 0 : Date.now() - net.openedAt;
+    const isShort = net.openedAt !== 0 && lasted < SHORT_MS;
+    if (lasted >= SHORT_MS) Object.assign(net, { attempt: 0, probed: false, heard: false });
+    net.openedAt = 0;
+    closeSse();
+    return isShort;
+  }
+
   /* Opens a new stream. Until it is there the connection counts as lost, but nobody sees that in the
      first two seconds. */
   function connectSse() {
-    closeSse();
+    endStream();
     if (!state.authenticated) return;
     forgetLoss();
     loseConnection();
@@ -235,18 +252,17 @@
 
   function onSseLost(source) {
     if (state.sseSource !== source) return;
-    closeSse();
+    const isShort = endStream();
     loseConnection();
-    // Once without a pause. A stream that ends as soon as it is open must not be asked for in a loop.
-    if (net.probed || Date.now() - net.openedAt < SHORT_MS) { scheduleSseReconnect(); return; }
+    // Once without a pause.
+    if (net.probed || isShort) { scheduleSseReconnect(); return; }
     net.probed = true;
     probeStateAfterSseError();
   }
 
   /* "Try now", the network is back, or the page is seen again: at once, without waiting for the next try. */
   function connectNow() {
-    net.attempt = 0;
-    net.probed = false;
+    Object.assign(net, { attempt: 0, probed: false, heard: false });
     if (state.authenticated) connectSse();
     else if (net.starting) { forgetLoss(); bootstrapSession(); }
   }
@@ -294,7 +310,23 @@
   }
 
   function keepUnsure(message) {
-    net.unsure = message;
+    net.unsure = net.unsure.concat(message);
+    // More important than a question of the page that found nobody.
+    dropToast(t("phoneNoAnswer"));
+  }
+
+  /* The server shows a message a little otherwise than it was typed: addresses and folders are masked,
+     and a very long one is cut. */
+  const CUT_TEXT_CHARS = 1000;
+  function isSameText(shown, typed) {
+    const seen = safeStr(shown).trim();
+    if (seen === typed || (seen.length >= CUT_TEXT_CHARS && typed.indexOf(seen) === 0)) return true;
+    const words = seen.split(/\s+/);
+    const own = typed.split(/\s+/);
+    const isCut = seen.length >= CUT_TEXT_CHARS && words.length < own.length;
+    return (isCut || words.length === own.length) && words.every(function (word, i) {
+      return word === own[i] || (/[*~\[]/.test(word) && /[@\/\\]/.test(own[i])) || (isCut && i === words.length - 1 && own[i].indexOf(word) === 0);
+    });
   }
 
   /* Is there a message with this text now that was not there before? True, false, or null: not loaded. */
@@ -302,28 +334,33 @@
     if (message.key.indexOf("room:") === 0) {
       const res = await apiFetch("/api/ui/rooms/" + encodeURIComponent(message.key.slice(5)));
       if (!res.ok || !Array.isArray(res.data.messages)) return null;
-      return res.data.messages.some(function (post) { return Number(post.sequence || 0) > message.post && safeStr(post.text).trim() === message.text; });
+      return res.data.messages.some(function (post) { return Number(post.sequence || 0) > message.post && isSameText(post.text, message.text); });
     }
     const history = await loadConversation(message.key);
     if (!history || history.state !== "ready") return null;
-    return Array.from(history.tasks.values()).some(function (task) { return task.id > message.task && safeStr(task.prompt).trim() === message.text; })
-      || Array.from(history.runs.values()).some(function (run) { return !message.runs.has(run.id) && safeStr(run.request).trim() === message.text; });
+    return Array.from(history.tasks.values()).some(function (task) { return task.id > message.task && isSameText(task.prompt, message.text); })
+      || Array.from(history.runs.values()).some(function (run) { return !message.runs.has(run.id) && isSameText(run.request, message.text); });
   }
 
+  /* Each message is looked for in its own conversation. The warning goes when all of them are there. */
   async function findUnsure() {
-    const message = net.unsure;
-    if (!message) return;
-    const arrived = await hasArrived(message);
-    if (arrived === null || net.unsure !== message) return;
-    net.unsure = null;
-    if (!arrived) return;
-    // Meanwhile something else may have been typed.
-    const typed = safeStr(state.draftKey === message.key ? dom.promptInput.value : draftOf(message.key).text);
-    if (typed.trim() === message.text) clearSent(message.key, typed);
-    dropToast(t("phoneMaybeSent"));
+    if (net.unsure.length === 0) return;
+    const found = await Promise.all(net.unsure.map(async function (message) {
+      const arrived = await hasArrived(message);
+      if (arrived === null || net.unsure.indexOf(message) < 0) return false;
+      net.unsure = net.unsure.filter(function (other) { return other !== message; });
+      if (!arrived) return false;
+      // Meanwhile something else may have been typed.
+      const typed = safeStr(state.draftKey === message.key ? dom.promptInput.value : draftOf(message.key).text);
+      if (typed.trim() === message.text) clearSent(message.key, typed);
+      return true;
+    }));
+    if (found.every(Boolean)) dropToast(t("phoneMaybeSent"));
   }
 
+  /* Takes a short message away, also one that waits for its turn. */
   function dropToast(text) {
+    laterErrors = laterErrors.filter(function (later) { return later !== text; });
     Array.from(dom.toastContainer.children).forEach(function (toast) {
       if (toast.firstChild && toast.firstChild.textContent === text) endToast(toast);
     });
