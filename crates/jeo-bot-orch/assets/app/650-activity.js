@@ -22,8 +22,13 @@
       actNothing: "Nothing found.",
       actEmpty: "Nothing here now.",
       actNewest: "Only the newest tasks are listed here.",
+      actSearched: "Only the newest tasks were searched.",
+      actMissing: "The older tasks could not be loaded.",
+      actAtLeast: "{name} ({n}+)",
       toastTaskCancelled: "Stopped: task #",
       detLoading: "Loading…",
+      detFailed: "This task could not be loaded.",
+      detAgain: "Try again",
       detHowNow: "How it is done",
       detAnswer: "Answer",
       detError: "What went wrong",
@@ -248,8 +253,13 @@
       actNothing: "찾은 것이 없습니다.",
       actEmpty: "지금은 아무것도 없습니다.",
       actNewest: "최근 작업만 표시됩니다.",
+      actSearched: "최근 작업에서만 찾았습니다.",
+      actMissing: "이전 작업을 불러오지 못했습니다.",
+      actAtLeast: "{name} ({n}+)",
       toastTaskCancelled: "멈춘 작업: #",
       detLoading: "불러오는 중…",
+      detFailed: "이 작업을 불러오지 못했습니다.",
+      detAgain: "다시 시도",
       detHowNow: "처리 과정",
       detAnswer: "답변",
       detError: "문제가 생긴 이유",
@@ -461,6 +471,56 @@
     needs_confirm: "actWaits", running: "actWorking", queued: "actInLine", done: "actDone", failed: "actFailed", cancelled: "actStopped"
   };
 
+  /* The page holds only the newest tasks, but the list "Show" counts all of them. The older ones of what
+     is shown are asked for when it is chosen. They stay here: among the others they would also turn up in
+     the chats, with holes between them. `whole`: the server has no more of them. */
+  const olderTasks = { of: "", list: [], whole: false, state: "", seq: 0 };
+  // The most that the server gives at once.
+  const OLDER_TASKS = 200;
+
+  function shownTasks() {
+    return state.filter === "bot" ? "bot=" + encodeURIComponent(state.selectedBot) : "state=" + state.filter;
+  }
+
+  /* How many tasks the server has, and whether all of them are here. */
+  function countAllTasks() {
+    const c = state.counts;
+    return c.queued + c.running + c.needs_confirm + c.done + c.failed + c.cancelled;
+  }
+
+  /* Are there tasks of this kind that the page does not have? */
+  function isShownCut(tasks) {
+    if (state.tasksById.size >= countAllTasks()) return false;
+    if (state.filter === "all") return true;
+    if (state.filter === "bot") return !(olderTasks.of === shownTasks() && olderTasks.whole);
+    return tasks.filter(function (task) { return task.state === state.filter; }).length < state.counts[state.filter];
+  }
+
+  async function loadOlderTasks() {
+    const of = shownTasks();
+    if (olderTasks.of !== of) Object.assign(olderTasks, { of: of, list: [], whole: false });
+    olderTasks.state = "";
+    if (state.filter === "all" || state.filter === "team" || !isShownCut(activityTasks())) return;
+    const seq = olderTasks.seq += 1;
+    olderTasks.state = "loading";
+    const res = await apiFetch("/api/ui/tasks?" + of + "&limit=" + OLDER_TASKS);
+    if (seq !== olderTasks.seq) return;
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    const list = res.ok && res.data ? res.data.tasks : null;
+    olderTasks.state = Array.isArray(list) ? "" : "failed";
+    if (Array.isArray(list)) Object.assign(olderTasks, { list: list, whole: list.length < OLDER_TASKS });
+    if (isPage("activity")) renderTaskList();
+  }
+
+  /* The tasks of this page, newest first. What the live data says about one of them counts. */
+  function activityTasks() {
+    const tasks = getSortedTasks();
+    const older = olderTasks.of === shownTasks() ? olderTasks.list.filter(function (task) {
+      return !state.tasksById.has(task.id) && !state.goneBots.has(task.bot_slug);
+    }) : [];
+    return older.length === 0 ? tasks : tasks.concat(older).sort(function (a, b) { return b.id - a.id; });
+  }
+
   /* A task that waits stands above as a card with its buttons. The list shows it only to a search. */
   function matchesFilter(task) {
     if (task.state === "needs_confirm" && !state.searchQuery.trim()) return false;
@@ -481,24 +541,26 @@
       safeStr(task.prompt),
       safeStr(task.provider),
       safeStr(task.model),
-      safeStr(task.state)
+      safeStr(task.state),
+      TASK_WORDS[task.state] ? t(TASK_WORDS[task.state]) : ""
     ].join(" ").toLowerCase();
     return hay.indexOf(q) >= 0;
   }
 
-  /* What the list "Show" offers: value, name, number. The numbers count all tasks of the server. */
+  /* What the list "Show" offers: value, name, number. The numbers count all tasks of the server. How many
+     a single bot has is only known when all of them are here: `true` says that there are more. */
   function activityChoices() {
     const c = state.counts;
-    const tasks = getSortedTasks();
-    const total = c.queued + c.running + c.needs_confirm + c.done + c.failed + c.cancelled;
+    const mine = activityTasks().filter(function (task) { return task.bot_slug === state.selectedBot; }).length;
+    const whole = state.tasksById.size >= countAllTasks() || (state.filter === "bot" && olderTasks.of === shownTasks() && olderTasks.whole);
     return [
-      ["all", t("actAll"), total],
+      ["all", t("actAll"), countAllTasks()],
       ["running", t("actWorking"), c.running],
       ["queued", t("actInLine"), c.queued],
       ["done", t("actDone"), c.done],
       ["failed", t("actFailed"), c.failed],
       ["cancelled", t("actStopped"), c.cancelled],
-      ["bot", tf("actThisBot", { bot: botName(state.selectedBot) }), tasks.filter(function (task) { return task.bot_slug === state.selectedBot; }).length],
+      ["bot", tf("actThisBot", { bot: botName(state.selectedBot) }), mine, !whole],
       ["team", t("actTeam"), teamRunList().length]
     ];
   }
@@ -511,6 +573,7 @@
       const label = el("label", "compact-label");
       select = makeSelect("task-show", choices, state.filter, function (value) {
         state.filter = value;
+        loadOlderTasks();
         renderTaskRowsOnly();
       });
       select.id = "task-show";
@@ -522,7 +585,7 @@
     if (label.textContent !== t("actShow")) label.textContent = t("actShow");
     choices.forEach(function (choice, at) {
       const option = select.options[at];
-      const text = tf("actCount", { name: choice[1], n: choice[2] });
+      const text = tf(choice[3] ? "actAtLeast" : "actCount", { name: choice[1], n: choice[2] });
       if (option.textContent !== text) option.textContent = text;
     });
     if (select.value !== state.filter) select.value = state.filter;
@@ -614,18 +677,18 @@
     return note;
   }
 
-  function renderTaskRowsOnly(allSorted) {
+  function renderTaskRowsOnly() {
     const team = state.filter === "team";
-    const sorted = Array.isArray(allSorted) ? allSorted : getSortedTasks();
+    const sorted = activityTasks();
     const shown = team ? teamRunList().filter(matchesRunSearch) : sorted.filter(function (task) { return matchesFilter(task) && matchesSearch(task); });
     const searching = Boolean(state.searchQuery.trim());
     const rows = shown.map(function (item) { return team ? { run: item } : { task: item }; });
-    // The server counts more tasks than the page has loaded.
-    const cut = !team && !searching && state.tasksById.size < activityChoices()[0][2];
-    if (rows.length === 0) {
-      const waits = !searching && state.filter === "all" && sorted.length > 0;
-      if (!waits) rows.push({ note: searching ? t("actNothing") : (team || sorted.length > 0 ? t("actEmpty") : t("emptyTasksNone")), empty: true });
-    } else if (cut) rows.push({ note: t("actNewest") });
+    const note = team || !isShownCut(sorted) ? "" : t({ loading: "detLoading", failed: "actMissing" }[olderTasks.state] || (searching ? "actSearched" : "actNewest"));
+    if (rows.length > 0) {
+      if (note) rows.push({ note: note });
+    } else if (searching) rows.push({ note: [t("actNothing"), note].filter(Boolean).join(" "), empty: true });
+    // What waits stands above as a card.
+    else if (state.filter !== "all" || sorted.length === 0) rows.push({ note: note || t(team || sorted.length > 0 ? "actEmpty" : "emptyTasksNone"), empty: true });
     reconcileChildren(dom.taskList, rows, function (row) {
       return row.note ? "note" : (row.run ? "run:" + row.run.id : "task:" + row.task.id);
     }, function (row) {
@@ -893,15 +956,36 @@
     if (here) here.hidden = true;
   }
 
+  // The task that the server did not answer for.
+  let detailFailed = null;
+
+  async function loadDetail(taskId) {
+    detailFailed = null;
+    await selectTask(taskId);
+    if (state.selectedTaskId !== taskId || taskById(taskId)) return;
+    detailFailed = taskId;
+    if (isPage("details")) renderDetail();
+  }
+
+  /* No task to show: it is on its way, or it could not be loaded. */
+  function renderNoDetail(id) {
+    const failed = id !== null && detailFailed === id;
+    reconcileChildren(dom.detailEmpty, [failed], String, function () { return state.lang + failed + id; }, function () {
+      const box = el("div", "det-none", t(failed ? "detFailed" : "detLoading"));
+      if (failed) box.appendChild(makeButton("detail-again:" + id, "btn-ghost btn-sm", t("detAgain"), function () { loadDetail(id); renderDetail(); }));
+      return box;
+    });
+  }
+
   function renderDetail() {
     const id = state.selectedTaskId;
     const task = id === null ? null : taskById(id);
     dom.detailEmpty.hidden = Boolean(task);
     dom.detailContent.hidden = !task;
-    dom.detailEmpty.textContent = t("detLoading");
     keepFocusIn(byId("pg-details"), function () {
       renderDetailQuestion(task);
       if (!task) {
+        renderNoDetail(id);
         clearNode(dom.detailContent);
         byId("detail-foot").hidden = true;
         return;
@@ -921,6 +1005,7 @@
       loadTeam();
       // The skills that wait.
       loadEvolveOverview();
+      loadOlderTasks();
     },
     draw: function () { renderTaskList(); }
   };
@@ -929,11 +1014,11 @@
   PAGES.details = {
     size: "page", node: "pg-details", marks: ["detail"],
     title: function () { return t("pageDetails"); },
-    open: function (taskId) { if (taskId !== null && taskId !== undefined) selectTask(taskId); },
+    open: function (taskId) { if (taskId !== null && taskId !== undefined) loadDetail(taskId); },
     draw: function (taskId) {
       // One page back: the task of that page is shown again. Not while a page that is gone is still closing.
       const known = taskId !== null && taskId !== undefined;
-      if (known && taskId !== state.selectedTaskId && popup.target === null) { selectTask(taskId); return; }
+      if (known && taskId !== state.selectedTaskId && popup.target === null) { loadDetail(taskId); return; }
       renderDetail();
     }
   };

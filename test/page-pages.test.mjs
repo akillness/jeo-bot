@@ -66,17 +66,18 @@ function pageEntry(name, world) {
 
 const ROWS = [
   ...BASICS, ...LISTS, "renderTaskRowsOnly", "taskRowTexts", "taskRowSig", "buildActivityRow", "buildTaskRow", "makeStopButton", "makeRowNote", "renderTasksKpiBar",
-  "activityChoices", "matchesFilter", "matchesSearch", "taskTitle", "isTeamTask", "isTerminalState"
+  "activityChoices", "matchesFilter", "matchesSearch", "taskTitle", "isTeamTask", "isTerminalState", "activityTasks", "shownTasks", "countAllTasks", "isShownCut",
+  "loadOlderTasks"
 ];
 function activity(tasks, more) {
   const state = {
     lang: "en", tasksById: new Map(tasks.map((task) => [task.id, task])), searchQuery: "", filter: "all", pendingCancel: new Set(), selectedBot: "nubi",
-    counts: { queued: 0, running: tasks.length, needs_confirm: 0, done: 0, failed: 0, cancelled: 0 }
+    counts: { queued: 0, running: tasks.length, needs_confirm: 0, done: 0, failed: 0, cancelled: 0 }, goneBots: new Set()
   };
   const dom = { taskList: new PageNode("div"), tasksKpiBar: new PageNode("div") };
   return { state, dom, ...pageParts(ROWS, {
     ...lists(), state, dom, TASK_WORDS: pageConst("TASK_WORDS"), getSortedTasks: () => tasks, findBot: () => ({ name: "Nubi" }), botName: () => "Nubi",
-    truncate: (text) => text, rowTime: () => "now", teamRunList: () => [], ...more
+    truncate: (text) => text, rowTime: () => "now", teamRunList: () => [], olderTasks: { ...pageConst("olderTasks") }, OLDER_TASKS: 200, isPage: () => true, ...more
   }) };
 }
 const running = (id) => ({ id, bot_slug: "nubi", state: "running", title: `Task ${id}`, prompt: "", created_at: "2026-01-01T00:00:00Z" });
@@ -109,9 +110,58 @@ test("the list that says what is shown stays open while its numbers change", () 
   assert.deepEqual(list.options.map((option) => option.textContent.match(/\d+/)[0]), ["4", "3", "0", "0", "1", "0", "3", "0"]);
   assert.ok(options.every((option, at) => option === list.options[at]));
   list.value = "failed";
+  state.counts.failed = 0;
   list.listeners.change();
   assert.equal(state.filter, "failed");
   assert.equal(dom.taskList.textContent, texts.actEmpty);
+});
+
+test("older tasks than the page holds are asked for when they are to be shown", async () => {
+  const old = [7, 5].map((id) => ({ ...running(id), state: "failed" }));
+  const asked = [];
+  let answer = { ok: true, status: 200, data: { tasks: old } };
+  const { state, dom, page, texts } = activity([running(90), { ...running(80), state: "failed" }], {
+    apiFetch: async (path) => { asked.push(path); return answer; }, renderTaskList: () => page.renderTaskRowsOnly()
+  });
+  const rows = () => dom.taskList.children.map((row) => row.getAttribute("data-action") ?? row.textContent);
+  const show = async (filter) => {
+    state.filter = filter;
+    const done = page.loadOlderTasks();
+    page.renderTaskRowsOnly();
+    const first = rows();
+    await done;
+    return [first, rows()];
+  };
+  Object.assign(state.counts, { running: 100, failed: 3, cancelled: 2 });
+  page.renderTaskRowsOnly();
+  assert.deepEqual(rows(), ["task:90", "task:80", texts.actNewest]);
+  assert.deepEqual(await show("failed"), [["task:80", texts.detLoading], ["task:80", "task:7", "task:5"]]);
+  assert.deepEqual(asked, ["/api/ui/tasks?state=failed&limit=200"]);
+  assert.equal(state.tasksById.size, 2, "they do not turn up in the chats");
+  state.tasksById.set(5, { ...old[1], state: "queued" });
+  state.counts.failed = 2;
+  page.renderTaskRowsOnly();
+  assert.deepEqual(rows(), ["task:80", "task:7"], "what the live data says counts");
+  state.tasksById.delete(5);
+  answer = { ok: false, status: 0, data: null };
+  assert.deepEqual((await show("cancelled"))[1], [texts.actMissing], "nothing is hidden behind an empty list");
+  answer = { ok: true, status: 200, data: { tasks: [running(90), running(3)] } };
+  assert.equal(page.activityChoices()[6][3], true, "nobody knows yet how many there are of one bot");
+  await show("bot");
+  assert.equal(asked.at(-1), "/api/ui/tasks?bot=nubi&limit=200");
+  assert.deepEqual([...page.activityChoices()[6]].slice(2), [3, false]);
+  state.filter = "all";
+  state.searchQuery = "nothing like that";
+  page.renderTaskRowsOnly();
+  assert.equal(dom.taskList.textContent, `${texts.actNothing} ${texts.actSearched}`, "the older ones were not searched");
+});
+
+test("a search knows how a task stands, in the words of the page", () => {
+  const { state, page, texts } = activity([{ ...running(1), state: "failed" }]);
+  state.searchQuery = texts.actFailed;
+  assert.equal(page.matchesSearch(state.tasksById.get(1)), true);
+  state.searchQuery = texts.actStopped;
+  assert.equal(page.matchesSearch(state.tasksById.get(1)), false);
 });
 
 test("a task that waits stands above the list with its question, and only a search finds it below", () => {
@@ -148,7 +198,7 @@ test("Back leads to the task of the page before, also to an old one", () => {
   const state = { selectedTaskId: 7 };
   const popup = { target: null };
   let drawn = 0;
-  const page = pageEntry("details", { state, popup, selectTask: (id) => { asked.push(id); state.selectedTaskId = id; }, renderDetail: () => { drawn += 1; } });
+  const page = pageEntry("details", { state, popup, loadDetail: (id) => { asked.push(id); state.selectedTaskId = id; }, renderDetail: () => { drawn += 1; } });
   page.open(3);
   page.draw(3);
   assert.deepEqual([asked, drawn], [[3], 1]);
@@ -157,6 +207,26 @@ test("Back leads to the task of the page before, also to an old one", () => {
   popup.target = 0;
   page.draw(3);
   assert.deepEqual([asked, drawn], [[3, 7], 2], "a page that closes asks for nothing any more");
+});
+
+test("a task that could not be loaded says so and can be asked for again", async () => {
+  const state = { lang: "en", selectedTaskId: null };
+  const dom = { detailEmpty: new PageNode("div") };
+  const tasks = new Map();
+  let asked = 0;
+  const names = ["loadDetail", "renderNoDetail"];
+  const world = {
+    ...lists(), state, dom, taskById: (id) => tasks.get(id), isPage: () => true, selectTask: async (id) => { asked += 1; state.selectedTaskId = id; }, detailFailed: null
+  };
+  const { page, texts } = pageParts([...BASICS, ...LISTS, ...names], { ...world, renderDetail: () => page.renderNoDetail(state.selectedTaskId) });
+  page.renderNoDetail(7);
+  assert.equal(dom.detailEmpty.textContent, texts.detLoading);
+  await page.loadDetail(7);
+  assert.ok(dom.detailEmpty.textContent.startsWith(texts.detFailed));
+  tasks.set(7, { id: 7 });
+  dom.detailEmpty.action("detail-again:7").listeners.click();
+  assert.equal(asked, 2);
+  assert.equal(dom.detailEmpty.textContent, texts.detLoading);
 });
 
 test("a key that is being typed for an AI stays while live data arrives", () => {

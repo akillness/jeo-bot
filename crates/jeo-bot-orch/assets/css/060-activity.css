@@ -61,6 +61,10 @@
   margin-inline: -8px;
 }
 
+.task-rows-list > .empty-state {
+  margin-inline: 8px;
+}
+
 .act-row {
   display: flex;
   align-items: center;
