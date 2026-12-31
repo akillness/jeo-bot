@@ -760,6 +760,11 @@ esac
   assert.equal(retry(notAcquired), true);
   assert.equal(retry("The run was canceled by its owner."), false);
   assert.equal(retry(notAcquired, { id: 3, name: "Verify", conclusion: "failure", steps: [{}] }), false);
+  // So ended run 52981189389: without the macOS build this job had nothing to put together.
+  const assemble = { id: 4, name: "Assemble assets", conclusion: "failure", steps: [{}] };
+  assert.match(readWorkflow("npm-publish.yml"), /^ {4}name: Assemble assets$/m);
+  assert.equal(retry(notAcquired, assemble), true);
+  assert.equal(retry("The run was canceled by its owner.", assemble), false);
 });
 
 // On npm, `jbs` belongs to nobody and `jb` to somebody else. Where jeobts is not installed, a

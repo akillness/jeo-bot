@@ -394,8 +394,9 @@ jobs:
   assemble:
     name: Assemble assets
     needs: [plan, earlier, verify, build-macos, build-linux, build-windows]
-    # A dry run skips "earlier", and by default that would skip this job too.
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    # A dry run skips "earlier", and by default that would skip this job too. The builds are named one
+    # by one, because the result of one that never got a runner is not reliably "cancelled".
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && needs.verify.result == 'success' && needs.build-macos.result == 'success' && needs.build-linux.result == 'success' && needs.build-windows.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:

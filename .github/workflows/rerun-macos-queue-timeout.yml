@@ -53,9 +53,10 @@ jobs:
           const unacquired = jobs.filter(
             (j) => j.conclusion === "cancelled" && (j.steps || []).length === 0 && neverAcquired(j)
           );
+          // This job needs all builds, so it cannot end well when one of them never ran.
           const realFailures = jobs.filter(
             (j) =>
-              j.conclusion === "failure" ||
+              (j.conclusion === "failure" && !(unacquired.length > 0 && j.name === "Assemble assets")) ||
               j.conclusion === "timed_out" ||
               (j.conclusion === "cancelled" && !unacquired.includes(j))
           );
