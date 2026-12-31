@@ -468,7 +468,7 @@ fn on_and_off(root: &Root) {
         "note": null, "busy_port": null, "adopt": false,
         "old_name": null, "old_port": null, "other": null,
         "platform": Os::current(), "version": "1.102.2",
-        "command": null, "link": null, "message": null,
+        "command": null, "in_terminal": false, "link": null, "message": null,
         "made_here": true, "only_me": true, "only_me_possible": true,
         "phones": 2, "phones_online": 1,
     });

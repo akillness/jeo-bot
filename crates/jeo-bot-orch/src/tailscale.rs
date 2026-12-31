@@ -207,6 +207,9 @@ pub struct PhoneStatus {
     pub version: Option<String>,
     /// For the owner to copy into a terminal.
     pub command: Option<String>,
+    /// `funnel_on` and `unsafe_forward`: the entry was made without `--bg`. No command removes it;
+    /// it ends when the terminal that it runs in is closed.
+    pub in_terminal: bool,
     pub link: Option<String>,
     /// What Tailscale said, cleaned, for `failed`.
     pub message: Option<String>,
@@ -233,6 +236,7 @@ impl PhoneStatus {
             platform: os,
             version: None,
             command: None,
+            in_terminal: false,
             link: None,
             message: None,
             made_here: block.is_some_and(|b| b.made_here),
@@ -1027,10 +1031,12 @@ fn work_out(s: &mut PhoneStatus, seen: &Seen, own: &Own<'_>, around: &Around<'_>
             Layer::Service(name) => Some(name)
                 .filter(|name| is_service_name(name))
                 .map(|name| format!("--service={name} ")),
-            _ => Some(String::new()),
+            Layer::Permanent => Some(String::new()),
+            Layer::Terminal => None,
         };
         let kind = if tls { "tls-terminated-tcp" } else { "tcp" };
         s.port = Some(entry.port);
+        s.in_terminal = entry.layer == Layer::Terminal;
         s.command =
             service.map(|service| format!("tailscale serve {service}--{kind}={} off", entry.port));
         return PhoneState::UnsafeForward;
@@ -1039,7 +1045,8 @@ fn work_out(s: &mut PhoneStatus, seen: &Seen, own: &Own<'_>, around: &Around<'_>
         s.at(name, entry.port);
         s.made_here = entry.is_ours(own.port)
             && block.is_some_and(|b| b.made_here && b.origin() == https_origin(name, entry.port));
-        if !s.made_here {
+        s.in_terminal = entry.layer == Layer::Terminal;
+        if !s.made_here && !s.in_terminal {
             s.command = Some(format!("tailscale funnel --https={} off", entry.port));
         }
         return PhoneState::FunnelOn;
@@ -1295,6 +1302,13 @@ impl Tailscale {
             .map(|(_, seen)| seen.clone());
         let seen = known.unwrap_or_else(|| self.look(&mut memory));
         self.judge(&memory, &seen, own)
+    }
+
+    /// The account of this computer in the form of `hosting.json`, from the last answer.
+    pub(crate) fn owner(&self) -> Option<String> {
+        let memory = self.memory();
+        let (_, seen) = memory.seen.as_ref()?;
+        seen.net.as_ref().ok()?.owner.clone()
     }
 
     /// Switches phone access on, or repairs it, and saves the address in `hosting.json`. The
@@ -1768,26 +1782,28 @@ mod tests {
         for (serve, command) in [
             (
                 raw(json!({ "TCPForward": "127.0.0.1:4789" })),
-                "tailscale serve --tcp=8443 off",
+                Some("tailscale serve --tcp=8443 off"),
             ),
             (
                 raw(json!({ "TCPForward": "localhost:4789", "TerminateTLS": NAME })),
-                "tailscale serve --tls-terminated-tcp=8443 off",
+                Some("tailscale serve --tls-terminated-tcp=8443 off"),
             ),
+            // "off" only finds permanent entries.
             (
                 json!({ "Foreground": { "s1": raw(json!({ "TCPForward": "127.0.0.1:4789" })) } }),
-                "tailscale serve --tcp=8443 off",
+                None,
             ),
             (
                 json!({ "Services": { "svc:bots": raw(json!({ "TCPForward": "127.0.0.1:4789" })) } }),
-                "tailscale serve --service=svc:bots --tcp=8443 off",
+                Some("tailscale serve --service=svc:bots --tcp=8443 off"),
             ),
         ] {
             let mut case = Case::saved(serve, |_| {});
             case.fixed = Some("https://bots.example.com");
             let status = case.gives(PhoneState::UnsafeForward);
             assert_eq!(status.port, Some(8443));
-            assert_eq!(status.command.as_deref(), Some(command));
+            assert_eq!(status.command.as_deref(), command);
+            assert_eq!(status.in_terminal, command.is_none());
         }
         // Raw forwarding to something else is none of our business.
         Case::new(raw(json!({ "TCPForward": "127.0.0.1:5432" }))).gives(PhoneState::Ready);
@@ -1795,7 +1811,10 @@ mod tests {
         let mut funnel = mine(443);
         funnel["AllowFunnel"] = json!({ "my-mac.example.ts.net:443": true });
         let own = Case::saved(funnel.clone(), |_| {}).gives(PhoneState::FunnelOn);
-        assert!(own.made_here && own.command.is_none());
+        assert!(own.made_here && own.command.is_none() && !own.in_terminal);
+        let terminal = Case::new(json!({ "Foreground": { "s1": funnel } }));
+        let terminal = terminal.gives(PhoneState::FunnelOn);
+        assert!(terminal.in_terminal && terminal.command.is_none() && !terminal.made_here);
         for case in [
             Case::new(funnel.clone()),
             Case::saved(funnel.clone(), |b| b.made_here = false),
