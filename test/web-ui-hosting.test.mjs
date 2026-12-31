@@ -31,6 +31,7 @@ function loadWorker(network) {
       }
     },
     URL,
+    AbortController,
     setTimeout,
     clearTimeout
   });
@@ -82,4 +83,16 @@ test("a tunnel login page or an error never becomes the stored shell", async () 
     const worker = loadWorker(async (path) => (path === "/" ? bad : page(path)));
     await assert.rejects(worker.run("install"));
   }
+});
+
+test("a phone with another account sees the page of JeoBts, not a bare refusal", async () => {
+  let status = 200;
+  const worker = loadWorker(async (path) => page(status === 200 ? path : "refused", status));
+  await worker.run("install");
+  status = 403;
+  assert.equal((await worker.get("/")).body, "net /");
+  assert.equal((await worker.get("/assets/app.js")).body, "net /assets/app.js");
+  // Without a stored copy the refusal itself is all there is.
+  worker.stores.get("jbs-shell-new").delete("/");
+  assert.equal((await worker.get("/")).status, 403);
 });

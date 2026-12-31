@@ -20,9 +20,17 @@ const SHELL = [
   "/assets/avatars/tok.webp",
   "/assets/avatars/jaekkak.webp",
   "/assets/avatars/memo.webp",
-  "/assets/avatars/pixel.webp"
+  "/assets/avatars/pixel.webp",
+  // What is seen while the computer does not answer.
+  "/assets/art/sleep.webp",
+  "/assets/art/hello.webp"
 ];
 const NETWORK_WAIT_MS = 5000;
+// The page and its parts are asked for one after the other. When the computer has just let one of
+// them wait, the next one gets this long: a start without the computer must not add up the waits.
+const NEXT_WAIT_MS = 400;
+const SLOW_FOR_MS = 30000;
+let slowAt = 0;
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -56,21 +64,31 @@ async function fresh(request, path) {
   const cache = await caches.open(CACHE);
   let timer;
   const late = new Promise((resolve) => {
-    timer = setTimeout(resolve, NETWORK_WAIT_MS);
+    timer = setTimeout(() => {
+      slowAt = Date.now();
+      resolve();
+    }, Date.now() - slowAt < SLOW_FOR_MS ? NEXT_WAIT_MS : NETWORK_WAIT_MS);
   });
-  const network = fetch(request);
+  const stop = new AbortController();
+  const network = fetch(request, { signal: stop.signal });
   // Awaited below; this only silences a failure that comes after the stored copy was used.
   network.catch(() => {});
   try {
     const response = await Promise.race([network, late]);
-    // Tunnels answer 502 to 504 while the host is off.
-    if (response && response.status < 500) return response;
+    if (response) slowAt = 0;
+    // Tunnels answer 502 to 504 while the host is off, and 403 when this device uses an account that
+    // may not come in. The stored page says so; a bare answer has not even a button to try again.
+    if (response && response.status < 500 && response.status !== 403) return response;
   } catch (_) {
     // Offline: fall through to the stored copy.
   } finally {
     clearTimeout(timer);
   }
-  return (await cache.match(path)) || network;
+  const stored = await cache.match(path);
+  if (!stored) return network;
+  // A question that hangs would keep a connection that the page needs to try again.
+  stop.abort();
+  return stored;
 }
 
 self.addEventListener("fetch", (event) => {
