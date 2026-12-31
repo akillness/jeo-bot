@@ -96,10 +96,10 @@ pub(crate) mod reason {
         NOT_CONFIRMED: "not confirmed in time", "제때 확인을 받지 못했습니다";
         NO_TIME: "the time for this run was used up", "이 작업에 정해진 시간이 다 되었습니다";
         NOBODY: "no bot could take it", "맡을 수 있는 봇이 없었습니다";
-        NO_AI: "no AI is connected; connect one with `jbs login` or in the Web UI under Providers & JEV",
-            "연결된 AI가 없습니다. `jbs login`이나 웹 화면의 '프로바이더 · JEV'에서 연결해 주세요";
-        NOT_ROUTED: "the router does not use the connected AI; choose it with `jbs provider select <name>` or in the Web UI under Providers & JEV",
-            "라우터가 연결된 AI를 쓰지 않습니다. `jbs provider select <이름>`이나 웹 화면의 '프로바이더 · JEV'에서 골라 주세요";
+        NO_AI: "no AI is connected; connect one with `jbs login` or in the Web UI under Settings > AI accounts",
+            "연결된 AI가 없습니다. `jbs login`이나 웹 화면 설정의 'AI 계정'에서 연결해 주세요";
+        NOT_ROUTED: "the router does not use the connected AI; choose it with `jbs provider select <name>` or in the Web UI under Settings > AI accounts",
+            "라우터가 연결된 AI를 쓰지 않습니다. `jbs provider select <이름>`이나 웹 화면 설정의 'AI 계정'에서 골라 주세요";
         UNKNOWN: "outcome unknown; files may have changed",
             "어떻게 끝났는지 알 수 없습니다. 파일이 바뀌었을 수 있습니다";
         NOT_STARTED: "could not be started: ", "시작하지 못했습니다: ";

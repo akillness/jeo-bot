@@ -66,11 +66,11 @@ use jeo_bot_mcp::{
 };
 use jeo_bot_policy::{
     build_bot_child_env, can_session_transition, clean_written_text, effective_due_timestamp,
-    extract_room_mentions, hash_normalized_output, is_mcp_allowed, is_minute_bucket_fresh,
+    find_room_calls, hash_normalized_output, is_mcp_allowed, is_minute_bucket_fresh,
     is_never_read_import_path, is_quiet_reply, numbered_bot_slug, plan_tick_batch,
     redact_and_collapse_single_line, redact_secrets, scan_risk_findings, should_deliver,
     slugify_bot_name, transition_after_failure, validate_env_var_name, CandidateJob,
-    ChannelPolicyError, CronExpr, CuaSecurityContext, RiskFinding, CATCHUP_WINDOW_SECS,
+    ChannelPolicyError, CronExpr, CuaSecurityContext, RiskFinding, RoomCalls, CATCHUP_WINDOW_SECS,
     DEFAULT_CORE_MEMORY_BUDGET_CHARS, DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_RECALL_TOP_K,
     DEFAULT_SCHEDULER_MAX_CONCURRENT, MAX_SESSION_TITLE_CHARS, MIN_INTERVAL_MS,
 };
@@ -79,7 +79,7 @@ use jeo_bot_types::{
     AccessMode, AgentRole, BotConfig, BotSessionRecord, ChannelKind, CliAgentKind, CuaRiskDecision,
     DeliveryMode, HandoffStatus, MemoryCompactResult, MemoryEntry, MemoryStats, RequestOrigin,
     RoomHandoff, RoomMessage, RoomState, RouterExecutionTrace, RouterProfile, ScheduleKind,
-    ScheduleRule, ScheduleRun, SessionKind, SessionStatus, ThinkingLevel,
+    ScheduleRule, ScheduleRun, SessionKind, SessionStatus, TaskRecord, TaskState, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -92,6 +92,8 @@ use thiserror::Error;
 
 pub const ROOM_LEASE_TTL_MS: i64 = 10 * 60 * 1_000;
 pub const IMPORT_READ_MAX_BYTES: u64 = 512 * 1024;
+/// How the text of a scheduled run starts that left a task for the owner's OK.
+const ASKS_WITH_TASK: &str = "Task #";
 
 /// An error that says what to do next stands alone.
 fn ai_error_text(e: &AiError) -> String {
@@ -341,6 +343,9 @@ pub struct RoomPostOutcome {
     /// Handoffs that failed during this call, with the kind of failure.
     #[serde(skip)]
     pub failures: Vec<RoomHandoffFailure>,
+    /// Names in the message that more than one member has, so they called nobody.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -378,23 +383,25 @@ pub struct ImportReport {
     pub imported: Vec<String>,
 }
 
-pub fn starter_soul(template_id: &str, name: &str) -> String {
-    match template_id {
-        "coding-reviewer" => format!(
-            "# {name}\nYou are a focused read-only code review secretary. Highlight bugs, security risks, and missing tests concisely.\n"
-        ),
-        "release-ops" => format!(
-            "# {name}\nYou are a release operations secretary. Track release checklists, changelogs, CI checks, and rollback readiness.\n"
-        ),
-        "research-analyst" => format!(
-            "# {name}\nYou are a research analyst secretary. Synthesize cited facts, trade-offs, and concise decision briefs.\n"
-        ),
-        "triage-assistant" => format!(
-            "# {name}\nYou are a triage secretary. Classify incoming tasks by priority, owner, and concrete next action.\n"
-        ),
-        _ => format!(
-            "# {name}\nYou are a helpful, disciplined SuperAgent secretary. Be concise, accurate, and protect user secrets.\n"
-        ),
+/// The ready-made personalities for `jbs create --template`: name and what the bot is.
+const STARTER_SOULS: [(&str, &str); 5] = [
+    ("secretary", "You are a helpful, disciplined SuperAgent secretary. Be concise, accurate, and protect user secrets."),
+    ("coding-reviewer", "You are a focused read-only code review secretary. Highlight bugs, security risks, and missing tests concisely."),
+    ("release-ops", "You are a release operations secretary. Track release checklists, changelogs, CI checks, and rollback readiness."),
+    ("research-analyst", "You are a research analyst secretary. Synthesize cited facts, trade-offs, and concise decision briefs."),
+    ("triage-assistant", "You are a triage secretary. Classify incoming tasks by priority, owner, and concrete next action."),
+];
+
+/// The `SOUL.md` of a new bot. An unknown template is an error that lists the names.
+pub fn starter_soul(template_id: &str, name: &str) -> Result<String, BotsError> {
+    match STARTER_SOULS.iter().find(|(id, _)| *id == template_id) {
+        Some((_, text)) => Ok(format!("# {name}\n{text}\n")),
+        None => {
+            let known = STARTER_SOULS.map(|(id, _)| id).join(", ");
+            Err(BotsError::InvalidArg(format!(
+                "no template '{template_id}'. Choose one of: {known}"
+            )))
+        }
     }
 }
 
@@ -761,9 +768,10 @@ impl BotOrchestrator {
         let template_id = params
             .template_id
             .unwrap_or_else(|| "secretary".to_string());
-        let soul = params
-            .soul
-            .unwrap_or_else(|| starter_soul(&template_id, &params.name));
+        let soul = match params.soul {
+            Some(soul) => soul,
+            None => starter_soul(&template_id, &params.name)?,
+        };
         let provider = match params.provider {
             Some(p) => Some(
                 ProviderKind::from_str(&p)
@@ -1112,6 +1120,18 @@ impl BotOrchestrator {
         prompt: &str,
         opts: &AskOptions,
     ) -> Result<ChatResponse, BotsError> {
+        self.ask_or_wait(slug, prompt, opts, &mut None)
+    }
+
+    /// Like [`Self::ask`], and `waiting` gets the task that waits for the owner's OK when the
+    /// bot may not work without it.
+    fn ask_or_wait(
+        &self,
+        slug: &str,
+        prompt: &str,
+        opts: &AskOptions,
+        waiting: &mut Option<u64>,
+    ) -> Result<ChatResponse, BotsError> {
         let _turn_guard = self.enter_interactive_turn_guard();
         let control = opts.run_control(&self.stop);
         let bot = opts.bot_to_run(self.home.load_bot(slug)?);
@@ -1249,6 +1269,7 @@ impl BotOrchestrator {
                 },
             )?;
             let provider_kind = ProviderKind::from_cli_agent(res.plan.agent);
+            *waiting = res.task_id;
             return Ok(ChatResponse {
                 provider: provider_kind,
                 model: res.plan.model,
@@ -1874,6 +1895,13 @@ impl BotOrchestrator {
         Ok(db.delete_session(id)?)
     }
 
+    /// Which of `members` a message in their room calls, by the short or the shown name.
+    pub fn room_calls(&self, members: &[String], text: &str, sender: &str) -> RoomCalls {
+        let shown = |slug: &String| self.home.load_bot(slug).map_or(String::new(), |b| b.name);
+        let members: Vec<_> = members.iter().map(|m| (m.clone(), shown(m))).collect();
+        find_room_calls(text, &members, Some(sender))
+    }
+
     pub fn room_post(
         &self,
         room_id: &str,
@@ -1921,11 +1949,13 @@ impl BotOrchestrator {
             None => None,
         };
         let is_repeat = earlier.is_some();
+        let mut shared_names = Vec::new();
         let human_msg = match earlier {
             Some(msg) => msg,
             None => {
-                let mentions = extract_room_mentions(text, &room.members, Some(sender));
-                db.post_human_message_and_reserve(room_id, sender, text, &mentions)?
+                let calls = self.room_calls(&room.members, text, sender);
+                shared_names = calls.shared;
+                db.post_human_message_and_reserve(room_id, sender, text, &calls.called)?
                     .0
             }
         };
@@ -2189,7 +2219,8 @@ impl BotOrchestrator {
                     let followups = if quiet {
                         Vec::new()
                     } else {
-                        extract_room_mentions(&reply_text, &active_members, Some(&handoff.to_bot))
+                        self.room_calls(&active_members, &reply_text, &handoff.to_bot)
+                            .called
                     };
                     let (final_status, maybe_msg, reserved) = match db
                         .append_bot_reply_and_reserve_followups(
@@ -2254,6 +2285,7 @@ impl BotOrchestrator {
             handoffs: all_handoffs,
             router_traces,
             failures,
+            shared_names,
         })
     }
 
@@ -2360,16 +2392,34 @@ impl BotOrchestrator {
         Ok(runs)
     }
 
+    /// The task that a run of a schedule left for the owner's OK, as it is now.
+    pub fn schedule_run_task(&self, run: &ScheduleRun) -> Result<Option<TaskRecord>, BotsError> {
+        let waits = run.status == TaskState::NeedsConfirm.as_str();
+        let text = run.output.as_deref().filter(|_| waits);
+        let id = text.and_then(|text| text.strip_prefix(ASKS_WITH_TASK)?.split(' ').next());
+        match id.and_then(|id| id.parse().ok()) {
+            Some(id) => Ok(self.home.open_db()?.get_task(id)?),
+            None => Ok(None),
+        }
+    }
+
     pub fn schedule_remove(&self, id: &str) -> Result<bool, BotsError> {
         let db = self.home.open_db()?;
         Ok(db.remove_schedule_rule(id)?)
     }
 
+    /// Run what is due. Nobody watches a job at a fixed time, so it never confirms for the
+    /// owner: what needs an OK becomes a task that waits, no matter who calls this.
     pub fn schedule_tick(
         &self,
         opts: &AskOptions,
         at: Option<DateTime<Utc>>,
     ) -> Result<ScheduleTickReport, BotsError> {
+        let opts = &AskOptions {
+            http_origin: true,
+            confirm_owner: false,
+            ..opts.clone()
+        };
         let db = self.home.open_db()?;
         let now = at.unwrap_or_else(Utc::now);
         let now_ms_u = now.timestamp_millis().max(0) as u64;
@@ -2458,9 +2508,13 @@ impl BotOrchestrator {
                 .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
                 .unwrap_or_else(now_iso);
 
-            let res = self.ask(&rule.slug, &rule.prompt, opts);
+            let mut waiting = None;
+            let res = self.ask_or_wait(&rule.slug, &rule.prompt, opts, &mut waiting);
             match res {
-                Ok(resp) => {
+                Ok(mut resp) => {
+                    if let Some(task) = waiting {
+                        resp.text = format!("{ASKS_WITH_TASK}{task} asks for your OK first.");
+                    }
                     let quiet = is_quiet_reply(&resp.text);
                     let hash = if quiet {
                         rule.last_output_hash.clone().unwrap_or_default()
@@ -2509,7 +2563,11 @@ impl BotOrchestrator {
                             delivery_status = "missing_channel_target";
                         }
                     }
-                    let status = if quiet { "quiet" } else { "ok" };
+                    let status = match waiting {
+                        Some(_) => TaskState::NeedsConfirm.as_str(),
+                        None if quiet => "quiet",
+                        None => "ok",
+                    };
                     let disable_after = rule.schedule_kind == ScheduleKind::Once;
                     let pause_reason = if disable_after {
                         Some("completed_once")
@@ -3151,7 +3209,7 @@ impl BotOrchestrator {
                     });
                 jeo_bot_store::ensure_private_dir(&ws_target)?;
                 let final_soul = if soul.trim().is_empty() {
-                    starter_soul("secretary", &dir_name)
+                    starter_soul("secretary", &dir_name)?
                 } else {
                     soul
                 };

@@ -442,6 +442,73 @@ pub fn phones_are_out_also_when_tailscale_does_not_help(root: &Root) {
     assert_eq!((config.public_origin, config.phone), (None, None));
 }
 
+pub fn another_address_takes_the_entry_of_jeobts_away(root: &Root) {
+    let c = root.case("server-moves", state(json!({})));
+    let s = Server::start(&c);
+    let save = |origin: Value| s.post(CONFIG, json!({ "public_origin": origin }));
+    let other = json!("https://bots.example.com");
+    assert_eq!(s.press(press())["state"], "on");
+    // The same address is no other one, and one that is refused changes nothing.
+    assert_eq!(save(json!(URL)).0, 200);
+    assert_eq!(save(json!("http://bots.example.com")).0, 400);
+    let old = json!({ "public_origin": other, "expected_updated_at": "yesterday" });
+    s.is_refused(CONFIG, old, "conflict");
+    assert!(c.config().phone.is_some());
+    assert_eq!(c.changes().len(), 1);
+
+    for origin in [other.clone(), json!(null)] {
+        assert_eq!(
+            s.press(json!({ "name": NAME, "replace": other }))["state"],
+            "on"
+        );
+        let (status, answer) = save(origin.clone());
+        assert_eq!((status, &answer["public_origin"]), (200, &origin));
+        assert_eq!(c.changes().last().unwrap(), OFF);
+        assert_eq!(c.state()["serve"].to_string(), "{}", "as it was before");
+        assert_eq!(c.config().phone, None);
+    }
+
+    // Tailscale does nothing: the address is saved, and the owner hears what is left.
+    assert_eq!(s.press(press())["state"], "on");
+    c.change(|s| s["on_off"] = json!("nothing"));
+    let left = s.is_refused(
+        CONFIG,
+        json!({ "public_origin": other }),
+        "phone_entry_left",
+    );
+    let command = format!("tailscale {OFF}");
+    assert_eq!(left["command"], command);
+    let message = left["message"].as_str().unwrap();
+    assert!(message.starts_with("The address is saved") && message.ends_with(&command));
+    assert_eq!(c.config().public_origin.as_deref(), other.as_str());
+    assert_eq!(s.visit("GET", "/", "owner@example.com", "").0, 403);
+
+    // What somebody else made is not touched, and neither is what somebody has changed.
+    let c = root.case("server-moves-hand", state(json!({})));
+    let s = Server::start(&c);
+    let by_hand = web(443, "/", &s.target());
+    c.change(|state| state["serve"] = by_hand.clone());
+    assert_eq!(s.press(press())["made_here"], false);
+    let save = json!({ "public_origin": other });
+    assert_eq!(s.post(CONFIG, save.clone()).0, 200);
+    assert_eq!(c.changes(), [""; 0]);
+    assert_eq!(c.state()["serve"], by_hand);
+
+    let c = root.case("server-moves-changed", state(json!({})));
+    let s = Server::start(&c);
+    assert_eq!(s.press(press())["state"], "on");
+    let blog = json!({ "Proxy": "http://127.0.0.1:3000" });
+    c.change(|s| {
+        s["serve"]["Web"]["my-mac.example.ts.net:443"]["Handlers"]["/blog"] = blog.clone()
+    });
+    let left = s.is_refused(CONFIG, save, "phone_entry_left");
+    assert!(left["message"]
+        .as_str()
+        .unwrap()
+        .contains("changed it since"));
+    assert_eq!(c.changes().len(), 1, "only the one that made it");
+}
+
 pub fn another_address_is_replaced_only_if_the_owner_says_so(root: &Root) {
     let c = root.case("server-other", state(json!({})));
     let other = "https://bots.example.com";

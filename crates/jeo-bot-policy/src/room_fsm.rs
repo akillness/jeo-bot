@@ -86,6 +86,15 @@ pub fn decide_handoff(
     }
 }
 
+/// Whom a message in a room calls.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoomCalls {
+    /// Short names of members, in the order of the text.
+    pub called: Vec<String>,
+    /// Names, as written, that more than one member has. They call nobody.
+    pub shared: Vec<String>,
+}
+
 /// Extract `@slug` mentions from prose while ignoring `>` blockquote lines,
 /// line-start fenced code blocks (```` ``` ```` and `~~~` with exact length
 /// matching), and multi-backtick inline code spans.
@@ -94,9 +103,25 @@ pub fn extract_room_mentions(
     member_slugs: &[String],
     sender: Option<&str>,
 ) -> Vec<String> {
-    let members: BTreeSet<String> = member_slugs
+    let members: Vec<_> = member_slugs
         .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|slug| (slug.clone(), String::new()))
+        .collect();
+    find_room_calls(text, &members, sender).called
+}
+
+/// Like `extract_room_mentions`, for members with their short and shown name (slug, name).
+/// `@` and either of the two calls a member; upper and lower case are the same. The longest
+/// name that fits counts. A short name belongs to one bot, so it wins over a shown name that
+/// is the same.
+pub fn find_room_calls(
+    text: &str,
+    members: &[(String, String)],
+    sender: Option<&str>,
+) -> RoomCalls {
+    let slugs: BTreeSet<String> = members
+        .iter()
+        .map(|(slug, _)| slug.trim().to_ascii_lowercase())
         .collect();
     let sender_norm = sender.map(|s| s.trim().to_ascii_lowercase());
 
@@ -105,54 +130,70 @@ pub fn extract_room_mentions(
     let no_fences = strip_fenced_blocks(&no_quotes);
     let stripped = strip_inline_code_spans(&no_fences);
     let bytes = stripped.as_bytes();
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
+    let mut calls = RoomCalls::default();
     let mut i = 0;
 
     while i < bytes.len() {
-        if bytes[i] == b'@' {
-            let valid_prefix = if i == 0 {
-                true
-            } else {
-                let prev = bytes[i - 1] as char;
-                prev.is_ascii_whitespace() || matches!(prev, '(' | '[' | '{' | '"' | '\'')
-            };
-            if valid_prefix && i + 1 < bytes.len() {
-                let start = i + 1;
-                let mut end = start;
-                while end < bytes.len() {
-                    let b = bytes[end];
-                    if b.is_ascii_alphanumeric() || b == b'-' {
-                        end += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if end > start {
-                    let raw_candidate = &stripped[start..end];
-                    let trimmed = raw_candidate.trim_end_matches('-');
-                    let boundary_ok = if end >= bytes.len() {
-                        true
-                    } else {
-                        let next = bytes[end];
-                        !(next.is_ascii_alphanumeric() || next == b'_' || next == b'-')
-                    };
-                    if boundary_ok && !trimmed.is_empty() && !trimmed.starts_with('-') {
-                        let slug = trimmed.to_ascii_lowercase();
-                        let is_sender = sender_norm.as_deref() == Some(slug.as_str());
-                        if !is_sender && members.contains(&slug) && seen.insert(slug.clone()) {
-                            out.push(slug);
-                        }
-                    }
-                }
-                i = end;
-                continue;
-            }
+        let is_start = i == 0 || {
+            let prev = bytes[i - 1] as char;
+            prev.is_ascii_whitespace() || matches!(prev, '(' | '[' | '{' | '"' | '\'')
+        };
+        if bytes[i] != b'@' || !is_start {
+            i += 1;
+            continue;
         }
         i += 1;
+        let rest = &stripped[i..];
+        let slug = slug_in_front(rest).filter(|slug| slugs.contains(slug));
+        let slug_len = slug.as_ref().map_or(0, String::len);
+        let fits = |(slug, name): &(String, String)| {
+            let len = shown_name_in_front(rest, name.trim())?;
+            (len > slug_len).then(|| (len, slug.trim().to_ascii_lowercase()))
+        };
+        let named: Vec<(usize, String)> = members.iter().filter_map(fits).collect();
+        let len = named.iter().map(|(len, _)| *len).max().unwrap_or(slug_len);
+        let longest: BTreeSet<String> = named
+            .into_iter()
+            .filter(|(l, _)| *l == len)
+            .map(|(_, slug)| slug)
+            .collect();
+        if longest.len() > 1 {
+            let name = rest[..len].to_string();
+            if !calls.shared.contains(&name) {
+                calls.shared.push(name);
+            }
+        } else if let Some(slug) = longest.into_iter().next().or(slug) {
+            if sender_norm.as_deref() != Some(&*slug) && !calls.called.contains(&slug) {
+                calls.called.push(slug);
+            }
+        }
+        i += len;
     }
+    calls
+}
 
-    out
+/// The short name at the start of `rest`, in lower case. A letter of another script may
+/// follow: `@jeo야`.
+fn slug_in_front(rest: &str) -> Option<String> {
+    let is_part = |b: &u8| b.is_ascii_alphanumeric() || *b == b'-';
+    let end = rest.bytes().take_while(is_part).count();
+    let slug = rest[..end].trim_end_matches('-');
+    let is_whole = !rest[end..].starts_with('_') && !slug.is_empty() && !slug.starts_with('-');
+    is_whole.then(|| slug.to_ascii_lowercase())
+}
+
+/// How much of `rest` the shown name takes, if it stands there and is no part of a longer word.
+fn shown_name_in_front(rest: &str, name: &str) -> Option<usize> {
+    let mut chars = rest.char_indices();
+    for wanted in name.chars() {
+        let (_, c) = chars.next()?;
+        if !c.to_lowercase().eq(wanted.to_lowercase()) {
+            return None;
+        }
+    }
+    let next = chars.next();
+    let goes_on = next.is_some_and(|(_, c)| c.is_alphanumeric() || c == '_' || c == '-');
+    (!name.is_empty() && !goes_on).then(|| next.map_or(rest.len(), |(end, _)| end))
 }
 
 fn drop_blockquotes(text: &str) -> String {
@@ -444,6 +485,48 @@ Also ask (@beta-ops) and @alpha again and @nonexistent.\n";
         assert_eq!(
             extract_room_mentions("mail user@sec.com, @sec and @ops", &members, Some("sec")),
             vec!["ops".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_member_is_called_by_its_short_or_its_shown_name() {
+        let members = [
+            ("jeo", "제오"),
+            ("nubi", "누비"),
+            ("bot", "번역 봇"),
+            ("bot-2", "번역 봇 둘"),
+            ("ops", "Jeo"),
+            ("a", "쌍둥이"),
+            ("b", "쌍둥이"),
+        ]
+        .map(|(slug, name)| (slug.to_string(), name.to_string()));
+        let calls = |text: &str| find_room_calls(text, &members, Some("nubi"));
+        for (text, called) in [
+            ("@제오 안녕", &["jeo"][..]),
+            ("(@제오)", &["jeo"]),
+            ("@jeo야, @제오.", &["jeo"]),
+            // The longest name counts, and a short name wins over the same shown one.
+            ("@번역 봇 둘, 해줘", &["bot-2"]),
+            ("@번역 봇 두 개", &["bot"]),
+            ("@JEO hi @OPS", &["jeo", "ops"]),
+            // The sender, a part of a word, an address, code and quotes call nobody.
+            ("@누비 @제오님 @제 mail@제오 `@제오`\n> @제오", &[]),
+            ("@bot-22 @bot_1 @-bot", &[]),
+        ] {
+            assert_eq!(calls(text).called, called, "{text}");
+            assert!(calls(text).shared.is_empty(), "{text}");
+        }
+        // Nobody can tell which one is meant.
+        let both = calls("@쌍둥이 @쌍둥이 and @a");
+        assert_eq!(
+            (both.called, both.shared),
+            (vec!["a".into()], vec!["쌍둥이".into()])
+        );
+        // A bot without a shown name, as for the team.
+        assert!(
+            find_room_calls("@ @. hi", &[("x".into(), " ".into())], None)
+                .called
+                .is_empty()
         );
     }
 

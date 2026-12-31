@@ -788,10 +788,15 @@ fn an_ai_that_the_router_leaves_out_is_named() {
 #[test]
 fn help_and_unknown_words() {
     let jbs = Jbs::new("help");
-    for args in [vec!["team", "help"], vec!["team", "run", "--help"]] {
+    for args in [vec!["team", "help"], vec!["team", "--help"]] {
         assert!(jbs.ok(&args).contains("jbs team resolve <run> <item>"));
     }
-    assert!(jbs.ok(&["--help"]).contains("team route|run|runs"));
+    assert!(jbs.ok(&["team", "run", "--help"]).contains("--no-wait"));
+    let all = jbs.ok(&["--help"]);
+    assert!(
+        all.contains("  team ") && all.contains(" route, run, runs,"),
+        "{all}"
+    );
     assert!(jbs.fails(&["team", "dance"]).contains("jbs team help"));
     assert!(jbs
         .fails(&["team", "status", "--colour"])

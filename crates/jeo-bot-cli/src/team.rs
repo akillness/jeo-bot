@@ -15,7 +15,7 @@ use jeo_bot_types::{
 use serde_json::{json, Value};
 use words::{count, one_line, print_table, short, Names};
 
-const HELP: &str = "jbs team — one bot leads, the others each do what they are good at
+pub(crate) const HELP: &str = "jbs team — one bot leads, the others each do what they are good at
 
 SETTINGS:
   jbs team [status] [--json]              Members, what they can do right now, open runs
@@ -55,8 +55,8 @@ QUALITY:
   jbs team eval [--file <tsv>] [--jev] [--json]
                                           Try a labelled set of requests against this team
 
-Rules, groups, limits and instructions are edited on the Team page of the Web UI (jbs ui)
-or in team.json.";
+Rules, groups, limits and instructions are edited in the Web UI (jbs ui) under
+Settings > Team, or in team.json.";
 
 const LISTED_RUNS: usize = 20;
 /// Saves by other processes to work around before giving up.
@@ -65,10 +65,6 @@ const SAVE_TRIES: usize = 4;
 type CliResult = Result<(), String>;
 
 pub fn handle_team(orch: &BotOrchestrator, args: &[String]) -> CliResult {
-    if ["-h", "--help"].iter().any(|f| has_flag(args, f)) {
-        println!("{HELP}");
-        return Ok(());
-    }
     // `jbs team --json` means the status as well.
     let (sub, rest) = match args.split_first() {
         Some((first, rest)) if !first.starts_with('-') => (first.as_str(), rest),

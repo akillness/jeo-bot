@@ -478,7 +478,7 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `POST /api/ui/channels/<name>/update` · `/remove` · `/test` · `/send` · `/reset-cursor` | Cursor-preserving in-place update, remove, probe test, outbound send, and cursor reset. |
 | `POST /api/ui/channels/<name>/listen/start` · `/listen/stop` | Starts or stops a cancellable background `channel_listen_with_stop` polling thread. |
 | `GET\|POST /api/ui/rooms` · `GET /api/ui/rooms/<id>` | Lists, creates, and inspects multi-bot rooms (`room`, `messages`, `handoffs`). The page calls them groups. A room in a list has `last_message` with `sender`, `text` (one line, at most 120 characters) and `created_at`, or `null`. |
-| `POST /api/ui/rooms/<id>/post` · `/stop` · `/remove` | Async per-room FIFO post (`202`), stop, which also ends the agents at work, and guarded removal (`409` if bound to a channel). |
+| `POST /api/ui/rooms/<id>/post` · `/stop` · `/remove` | Async per-room FIFO post (`202` with `called`, the bots it asks, and `shared`, names that more than one member has, so that they call nobody), stop, which also ends the agents at work, and guarded removal (`409` if bound to a channel). |
 | `GET /api/ui/team` | Team settings, members with their state, starter bots, JEV state, report and the newest runs. |
 | `POST /api/ui/team/config` | Saves the team. `409` if somebody else saved it in the meantime. |
 | `POST /api/ui/team/templates` | Creates starter bots and puts them on the team. |
@@ -487,7 +487,7 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `GET /api/ui/team/runs/<id>` · `POST .../approve` · `POST .../cancel` | Reads, approves or cancels a run. |
 | `POST /api/ui/team/runs/<id>/items/<n>/resolve` · `/worker` | Answers a question about a part, or records which bot would have been right. |
 | `GET /api/ui/hosting` | Public address, devices and service state. A paired device sees only itself in the list. |
-| `POST /api/ui/hosting/config` · `/pair-code` | Saves the hosting settings, or creates a pairing code (`code`, `url`, `qr`, `expires_at`). With `{"open": {"key": "bot:jeo"}}` the new device opens that chat first. Only on the computer that runs `JeoBts`. A refused setting answers `400` with a `reason`. |
+| `POST /api/ui/hosting/config` · `/pair-code` | Saves the hosting settings, or creates a pairing code (`code`, `url`, `qr`, `expires_at`). With `{"open": {"key": "bot:jeo"}}` the new device opens that chat first. Only on the computer that runs `JeoBts`. A refused setting answers `400` with a `reason`. `409` with `phone_entry_left`: another address is saved and phone access is off, but Tailscale kept the entry of `JeoBts`; `message` and `command` say how to remove it. |
 | `GET /api/ui/hosting/phone` | Phone access through Tailscale: `state` (for example `ready`, `on`, `not_installed`), the address, and what the owner has to do next. Only for the owner at this computer. |
 | `POST /api/ui/hosting/phone/start` · `/stop` | Switches phone access on or off. Starting needs the name that the `GET` returned, for example `{"name": "my-mac.example.ts.net"}`. It answers `202`; ask with `GET` until the state changes. `replace` is needed when another address is saved. |
 | `POST /api/ui/hosting/devices/<id>/revoke` | Removes a device. A paired device can only remove itself. |

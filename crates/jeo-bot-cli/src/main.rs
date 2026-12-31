@@ -3,6 +3,7 @@
 mod auth;
 mod bot_profile;
 mod evolve;
+mod help;
 mod host;
 mod mobile;
 mod provider;
@@ -52,8 +53,6 @@ const REPL_HISTORY_MAX_MESSAGES: usize = 40;
 const REPL_HISTORY_MAX_TOKENS: usize = 16_000;
 
 const TUI_BOOL_FLAGS: &[&str] = &[
-    "-h",
-    "--help",
     "--live",
     "--dry-run",
     "--plain",
@@ -131,9 +130,8 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
         );
     }
     let rest = &args[1..];
-    // These have a longer help of their own.
-    if wants_help(rest) && !matches!(cmd, "tui" | "team" | "mobile") {
-        if let Some(help) = command_help(cmd) {
+    if wants_help(rest) {
+        if let Some(help) = help::page(args) {
             println!("{help}");
             return Ok(());
         }
@@ -145,26 +143,14 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "-h" | "--help" | "help" => {
-            match rest.first().map(String::as_str) {
-                Some("tui") => print_tui_help(),
-                Some("team") => return team::handle_team(&orch, &["help".to_string()]),
-                Some("mobile") => return mobile::handle_mobile(&home, &["--help".to_string()]),
-                Some(topic) => {
-                    let help = command_help(topic).ok_or_else(|| {
-                        format!("unknown command '{topic}'. Run `jbs --help` for usage.")
-                    })?;
-                    println!("{help}");
-                }
-                None => println!("{}", help_text()),
-            }
+            let topic = rest.first().map_or("", String::as_str);
+            let help = help::page(rest)
+                .ok_or_else(|| format!("unknown command '{topic}'. Run `jbs --help` for usage."))?;
+            println!("{help}");
             Ok(())
         }
         "tui" => {
             validate_flags(rest, TUI_BOOL_FLAGS, TUI_VALUE_FLAGS)?;
-            if wants_help(rest) {
-                print_tui_help();
-                return Ok(());
-            }
             let (default_bot, default_opts) = default_repl_target(&orch);
             let explicit_bot = named_bot(&orch, rest)?;
             let bot = explicit_bot.as_deref().or(default_bot.as_deref());
@@ -471,7 +457,7 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
                     "--mock-reply",
                 ],
             )?;
-            let pos = positionals(rest);
+            let pos = bot_first(rest);
             if pos.len() < 2 {
                 return Err("usage: jbs ask <bot> <prompt> [--thinking auto|off|low|medium|high|max] [--dry-run] [--json]".to_string());
             }
@@ -525,7 +511,7 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
                 })
                 .transpose()?
                 .unwrap_or(120);
-            let bot = flag_value(rest, "--bot");
+            let bot = bot_flag(rest);
             if let Some(ref slug) = bot {
                 if orch.show_bot(slug).is_err() {
                     return Err(format!(
@@ -692,8 +678,8 @@ fn handle_channel(orch: &BotOrchestrator, args: &[String]) -> Result<(), String>
             let kind_s = flag_value(rest, "--kind")
                 .ok_or_else(|| "channel add requires --kind discord|slack".to_string())?;
             let kind = ChannelKind::from_str(&kind_s)?;
-            let bot_slug = flag_value(rest, "--bot")
-                .ok_or_else(|| "channel add requires --bot <slug>".to_string())?;
+            let bot_slug =
+                bot_flag(rest).ok_or_else(|| "channel add requires --bot <slug>".to_string())?;
             let req_yes = has_flag(rest, "--require-mention");
             let req_no = has_flag(rest, "--no-require-mention");
             if req_yes && req_no {
@@ -1014,7 +1000,7 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             let members: Vec<String> = flag_value(rest, "--members")
                 .map(|s| {
                     s.split(',')
-                        .map(|m| m.trim().to_string())
+                        .map(|m| bot_name(m.trim()))
                         .filter(|m| !m.is_empty())
                         .collect()
                 })
@@ -1099,6 +1085,7 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 println!("{}", serde_json::to_string_pretty(&out).unwrap());
             } else {
                 let said = &out.human_message;
+                let nobody_called = out.handoffs.is_empty();
                 let label = format!("[#{} {}]: ", said.sequence, said.sender);
                 println!("{}", tui::render::question_text(&label, &said.text));
                 for m in out.bot_messages {
@@ -1111,6 +1098,29 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                         let error = h.error.unwrap_or_default();
                         println!("{}", tui::render::question_text(&label, &error));
                     }
+                }
+                if out.shared_names.is_empty() && !nobody_called {
+                    return Ok(());
+                }
+                let rooms = orch.room_list().map_err(|e| e.to_string())?;
+                let room = rooms.into_iter().find(|r| r.id == pos[0]);
+                let members = room.map(|r| r.members).unwrap_or_default();
+                let members: Vec<_> = members.iter().flat_map(|m| orch.show_bot(m)).collect();
+                for name in &out.shared_names {
+                    let same = members.iter().filter(|b| is_named(b, name));
+                    let slugs: Vec<_> = same.map(|b| format!("@{}", b.slug)).collect();
+                    println!(
+                        "{} have the name {}, so it called nobody. Use the short name.",
+                        slugs.join(" and "),
+                        tui::render::written_text(name)
+                    );
+                }
+                if out.shared_names.is_empty() {
+                    let members: Vec<_> = members.iter().map(called).collect();
+                    println!(
+                        "No bot was called, so nobody answers. Name a member: {}",
+                        members.join(", ")
+                    );
                 }
             }
             Ok(())
@@ -1175,12 +1185,18 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
 const LISTED_ANSWER_LINES: usize = 3;
 
 /// When a schedule ran and how it went: `2026-12-31 09:00 UTC, done`.
-fn run_state(run: &ScheduleRun) -> String {
+///
+/// `asks` is the task that the run left for the owner's OK, as it is now.
+fn run_state(run: &ScheduleRun, asks: Option<&TaskRecord>) -> String {
     let at = run.started_at.get(..16).unwrap_or(&run.started_at);
     let state = match run.status.as_str() {
         "ok" => "done",
         "quiet" => "done, nothing to report",
         "error" => "failed",
+        "needs_confirm" => match asks.map(|task| task.state) {
+            Some(TaskState::NeedsConfirm) => "waits for your OK",
+            _ => "asked for your OK",
+        },
         other => other,
     };
     let sent = match run.delivery_status.as_deref() {
@@ -1191,10 +1207,27 @@ fn run_state(run: &ScheduleRun) -> String {
 }
 
 /// The answer of a run, or why there is none. A bot with nothing to report sends a code word.
-fn run_text(run: &ScheduleRun) -> String {
+fn run_text(run: &ScheduleRun, asks: Option<&TaskRecord>) -> String {
+    if let Some(task) = asks {
+        return match task.state {
+            TaskState::NeedsConfirm => how_to_answer(task.id),
+            state => format!(
+                "Task #{} is {}. See: jbs tasks show {0}",
+                task.id,
+                state.as_str()
+            ),
+        };
+    }
     let text = run.error.as_ref().or(run.output.as_ref());
     let text = text.filter(|_| run.status != "quiet");
     tui::render::written_text(text.map_or("", String::as_str).trim())
+}
+
+/// Where a task that waits for the owner's OK gets it.
+fn how_to_answer(task: u64) -> String {
+    format!(
+        "Task #{task}: answer on the page (jbs ui), or allow it with: jbs tasks confirm {task} 1"
+    )
 }
 
 fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
@@ -1218,7 +1251,7 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                     "--webhook",
                 ],
             )?;
-            let slug = flag_value(rest, "--bot")
+            let slug = bot_flag(rest)
                 .ok_or_else(|| "usage: jbs schedule add --bot <slug> --name <n> --prompt <p> [--cron <expr> | --every-ms <ms> | --once-at <iso>]".to_string())?;
             let name = flag_value(rest, "--name").unwrap_or_else(|| "scheduled-task".to_string());
             let prompt = flag_value(rest, "--prompt")
@@ -1279,7 +1312,7 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
         }
         "list" => {
             validate_flags(rest, &["--json"], &["--bot"])?;
-            let bot = flag_value(rest, "--bot");
+            let bot = bot_flag(rest);
             let rules = orch
                 .schedule_list(bot.as_deref())
                 .map_err(|e| e.to_string())?;
@@ -1314,8 +1347,9 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                         println!("  No run yet.");
                         continue;
                     };
-                    println!("  Last run: {}", run_state(&run));
-                    let text = run_text(&run);
+                    let asks = orch.schedule_run_task(&run).map_err(|e| e.to_string())?;
+                    println!("  Last run: {}", run_state(&run, asks.as_ref()));
+                    let text = run_text(&run, asks.as_ref());
                     let lines: Vec<&str> = text
                         .lines()
                         .filter(|line| !line.trim().is_empty())
@@ -1358,9 +1392,11 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                 println!("\nNo run yet.");
             }
             for run in &runs {
-                match run_text(run).as_str() {
-                    "" => println!("\n{}", run_state(run)),
-                    text => println!("\n{}:\n{text}", run_state(run)),
+                let asks = orch.schedule_run_task(run).map_err(|e| e.to_string())?;
+                let state = run_state(run, asks.as_ref());
+                match run_text(run, asks.as_ref()).as_str() {
+                    "" => println!("\n{state}"),
+                    text => println!("\n{state}:\n{text}"),
                 }
             }
             Ok(())
@@ -1388,6 +1424,16 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                     "Scheduler tick: ran={} deferred={} skipped_leased={}",
                     report.ran, report.deferred, report.skipped_leased
                 );
+                for run in &report.runs {
+                    let asks = orch.schedule_run_task(run).map_err(|e| e.to_string())?;
+                    if let Some(task) = asks {
+                        println!(
+                            "@{} waits for your OK. {}",
+                            run.slug,
+                            how_to_answer(task.id)
+                        );
+                    }
+                }
             }
             Ok(())
         }
@@ -1423,7 +1469,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
     match sub {
         "add" => {
             validate_flags(rest, &["--force", "--json"], &["--source", "--tags"])?;
-            let pos = positionals(rest);
+            let pos = bot_first(rest);
             if pos.len() < 2 {
                 return Err("usage: jbs memory add <bot> <fact...> [--source user] [--tags a,b] [--force] [--json]".to_string());
             }
@@ -1454,7 +1500,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
         }
         "list" => {
             validate_flags(rest, &["--json"], &["--bot", "--limit"])?;
-            let bot = flag_value(rest, "--bot");
+            let bot = bot_flag(rest);
             let limit: usize = flag_value(rest, "--limit")
                 .map(|s| {
                     s.parse::<usize>()
@@ -1482,7 +1528,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
             let query = first_positional(rest).ok_or_else(|| {
                 "usage: jbs memory search <query> [--bot <slug>] [--json]".to_string()
             })?;
-            let bot = flag_value(rest, "--bot");
+            let bot = bot_flag(rest);
             let limit: usize = flag_value(rest, "--limit")
                 .map(|s| {
                     s.parse::<usize>()
@@ -1538,7 +1584,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
         }
         "stats" => {
             validate_flags(rest, &["--json"], &[])?;
-            let slug = first_positional(rest)
+            let slug = first_bot(rest)
                 .ok_or_else(|| "usage: jbs memory stats <bot> [--json]".to_string())?;
             let stats = orch.memory_stats(&slug).map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
@@ -1574,7 +1620,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
         }
         "compact" => {
             validate_flags(rest, &["--json"], &["--keep"])?;
-            let slug = first_positional(rest).ok_or_else(|| {
+            let slug = first_bot(rest).ok_or_else(|| {
                 "usage: jbs memory compact <bot> [--keep <n>] [--json]".to_string()
             })?;
             let keep = flag_value(rest, "--keep")
@@ -1612,8 +1658,8 @@ fn handle_mcp(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     match sub {
         "list" => {
             validate_flags(rest, &["--json"], &[])?;
-            let slug = first_positional(rest)
-                .ok_or_else(|| "usage: jbs mcp list <bot> [--json]".to_string())?;
+            let slug =
+                first_bot(rest).ok_or_else(|| "usage: jbs mcp list <bot> [--json]".to_string())?;
             let servers = orch.mcp_list(&slug).map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
                 println!(
@@ -1634,8 +1680,8 @@ fn handle_mcp(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
         }
         "check" => {
             validate_flags(rest, &["--json"], &[])?;
-            let slug = first_positional(rest)
-                .ok_or_else(|| "usage: jbs mcp check <bot> [--json]".to_string())?;
+            let slug =
+                first_bot(rest).ok_or_else(|| "usage: jbs mcp check <bot> [--json]".to_string())?;
             let servers = orch.mcp_list(&slug).map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
                 println!(
@@ -1655,7 +1701,7 @@ fn handle_mcp(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
         }
         "call" => {
             validate_flags(rest, &["--json", "--confirm-owner"], &["--args-json"])?;
-            let pos = positionals(rest);
+            let pos = bot_first(rest);
             if pos.len() != 3 {
                 return Err(
                     "usage: jbs mcp call <bot> <server> <tool> [--args-json <json>] [--confirm-owner] [--json]"
@@ -1892,7 +1938,7 @@ fn no_bot_yet(orch: &BotOrchestrator) -> String {
 
 /// The bot of `--bot`, if there is one of that name.
 fn named_bot(orch: &BotOrchestrator, args: &[String]) -> Result<Option<String>, String> {
-    let Some(slug) = flag_value(args, "--bot") else {
+    let Some(slug) = bot_flag(args) else {
         return Ok(None);
     };
     if orch.show_bot(&slug).is_err() {
@@ -2728,7 +2774,7 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     match sub {
         "list" => {
             validate_flags(rest, &["--json"], &["--bot", "--state", "--limit"])?;
-            let bot = flag_value(rest, "--bot");
+            let bot = bot_flag(rest);
             let state = flag_value(rest, "--state")
                 .map(|s| TaskState::from_str(&s))
                 .transpose()?;
@@ -2875,7 +2921,7 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                     "--mock-reply",
                 ],
             )?;
-            let pos = positionals(rest);
+            let pos = bot_first(rest);
             if pos.len() < 2 {
                 return Err(
                     "usage: jbs tasks submit <bot> <prompt...> [--thinking <lvl>] [--title <t>] [--followup <id>] [--require-confirm] [--dry-run] [--json]"
@@ -3303,11 +3349,14 @@ fn run_repl_io<R: BufRead, W: Write>(
                         for b in orch.list_bots().unwrap_or_default() {
                             println!("  {} ({})", b.slug, b.access_mode);
                         }
-                    } else if orch.show_bot(arg).is_ok() {
-                        active_bot = Some(arg.to_string());
-                        println!("  switched to @{arg}");
                     } else {
-                        println!("error: bot '@{arg}' not found");
+                        let slug = bot_name(arg);
+                        if orch.show_bot(&slug).is_ok() {
+                            println!("  switched to @{slug}");
+                            active_bot = Some(slug);
+                        } else {
+                            println!("error: bot '@{slug}' not found");
+                        }
                     }
                 }
                 "/bots" => {
@@ -3503,9 +3552,9 @@ fn unknown_option_error(tok: &str) -> String {
         || body.starts_with("AIza")
         || body.starts_with("AKIA");
     if looks_secret {
-        "unknown option (redacted). Run `jbs --help` for usage.".to_string()
+        "unknown option (redacted). Add --help instead to see all options.".to_string()
     } else {
-        format!("unknown option '{tok}'. Run `jbs --help` for usage.")
+        format!("unknown option '{tok}'. Add --help instead to see all options.")
     }
 }
 
@@ -3575,19 +3624,19 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
                 .get(i + 1)
                 .ok_or_else(|| "missing value for --mock-reply".to_string())?;
             if let Some((k, v)) = val.split_once('=') {
-                mock_replies.insert(k.trim().to_string(), v.to_string());
+                mock_replies.insert(bot_name(k.trim()), v.to_string());
             }
             i += 2;
             continue;
         }
         if let Some(rest) = args[i].strip_prefix("--mock-reply=") {
             if let Some((k, v)) = rest.split_once('=') {
-                mock_replies.insert(k.trim().to_string(), v.to_string());
+                mock_replies.insert(bot_name(k.trim()), v.to_string());
             }
             i += 1;
             continue;
         }
-        if is_value_flag(&args[i]) {
+        if help::takes_value(&args[i]) {
             if args.get(i + 1).is_none() {
                 return Err(format!("missing value for '{}'", args[i]));
             }
@@ -3720,6 +3769,10 @@ fn handle_bot_create(orch: &BotOrchestrator, rest: &[String]) -> Result<(), Stri
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let template_id = flag_value(rest, "--template");
+    if let Some(id) = &template_id {
+        // Also with --soul-file, which would hide a wrong name.
+        jeo_bot_bots::starter_soul(id, &name).map_err(|e| e.to_string())?;
+    }
     let model = flag_value(rest, "--model");
     let provider = flag_value(rest, "--provider");
     let agent = flag_value(rest, "--agent")
@@ -3824,8 +3877,7 @@ fn handle_bot_list(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
 
 fn handle_bot_show(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
     validate_flags(rest, &["--json"], &[])?;
-    let slug =
-        first_positional(rest).ok_or_else(|| "usage: jbs show <slug> [--json]".to_string())?;
+    let slug = first_bot(rest).ok_or_else(|| "usage: jbs show <slug> [--json]".to_string())?;
     let mut bot = orch.show_bot(&slug).map_err(|e| e.to_string())?;
     if let Some(ref acct) = bot.orca_account {
         if acct.contains('@') {
@@ -3861,7 +3913,7 @@ fn handle_bot_edit(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
             "--clear",
         ],
     )?;
-    let slug = first_positional(rest).ok_or_else(|| {
+    let slug = first_bot(rest).ok_or_else(|| {
         "usage: jbs edit <slug> [--name <n>] [--access <mode>] [--coding-workspace <dir>] [--pause|--resume] [--model <m>] [--avatar <id>] [--soul-file <path>] [--clear <avatar|tools|skills|skills-dirs|provider|agent|role>]"
             .to_string()
     })?;
@@ -3962,8 +4014,8 @@ fn handle_bot_rm_io<R: BufRead, W: Write>(
     writer: &mut W,
 ) -> Result<(), String> {
     validate_flags(rest, &["--yes", "--json"], &[])?;
-    let slug = first_positional(rest)
-        .ok_or_else(|| "usage: jbs rm <slug> [--yes] [--json]".to_string())?;
+    let slug =
+        first_bot(rest).ok_or_else(|| "usage: jbs rm <slug> [--yes] [--json]".to_string())?;
     let json_out = has_flag(rest, "--json");
     let say = |writer: &mut W, line: &str| writeln!(writer, "{line}").map_err(|e| e.to_string());
 
@@ -3999,95 +4051,6 @@ fn handle_bot_rm_io<R: BufRead, W: Write>(
     Ok(())
 }
 
-fn is_value_flag(arg: &str) -> bool {
-    matches!(
-        arg,
-        "--slug"
-            | "--description"
-            | "--workspace"
-            | "--access"
-            | "--template"
-            | "--model"
-            | "--provider"
-            | "--agent"
-            | "--role"
-            | "--account"
-            | "--orca-account"
-            | "--parent-task"
-            | "--profile"
-            | "--thinking"
-            | "--strategy"
-            | "--state"
-            | "--title"
-            | "--followup"
-            | "--events-limit"
-            | "--reason"
-            | "--providers"
-            | "--default-bot"
-            | "--priority"
-            | "--timeout-ms"
-            | "--cost"
-            | "--api-key-env"
-            | "--base-url"
-            | "--max-context"
-            | "--cooldown-secs"
-            | "--claude-config-dir"
-            | "--timeout-secs"
-            | "--tools"
-            | "--skills"
-            | "--skills-dir"
-            | "--keep"
-            | "--name"
-            | "--members"
-            | "--max-hops"
-            | "--max-turns"
-            | "--sender"
-            | "--limit"
-            | "--bot"
-            | "--prompt"
-            | "--cron"
-            | "--every-ms"
-            | "--once-at"
-            | "--delivery"
-            | "--channel"
-            | "--webhook-env"
-            | "--webhook"
-            | "--kind"
-            | "--room"
-            | "--token-env"
-            | "--token-file"
-            | "--public-origin"
-            | "--lines"
-            | "--signing-secret-env"
-            | "--public-key-env"
-            | "--args-json"
-            | "--channel-id"
-            | "--allowed-channels"
-            | "--allowed-users"
-            | "--message"
-            | "--thread-ts"
-            | "--interval-secs"
-            | "--max-polls"
-            | "--source"
-            | "--tags"
-            | "--backend"
-            | "--host"
-            | "--port"
-            | "--token"
-            | "--rate-limit"
-            | "--mock-reply"
-            | "--avatar"
-            | "--soul-file"
-            | "--clear"
-            | "--use-when"
-            | "--avoid-when"
-            | "--max-parallel"
-            | "--session"
-            | "--mode"
-            | "--file"
-    )
-}
-
 fn flag_values(args: &[String], flag: &str) -> Vec<String> {
     let prefix = format!("{flag}=");
     let mut out = Vec::new();
@@ -4114,7 +4077,7 @@ fn flag_values(args: &[String], flag: &str) -> Vec<String> {
             i += 1;
             continue;
         }
-        if is_value_flag(&args[i]) {
+        if help::takes_value(&args[i]) {
             i += 2;
             continue;
         }
@@ -4132,7 +4095,7 @@ fn has_flag(args: &[String], flag: &str) -> bool {
         if args[i] == flag {
             return true;
         }
-        if is_value_flag(&args[i]) {
+        if help::takes_value(&args[i]) {
             i += 2;
             continue;
         }
@@ -4154,7 +4117,7 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
         if let Some(v) = args[i].strip_prefix(&prefix) {
             return Some(v.to_string());
         }
-        if is_value_flag(&args[i]) {
+        if help::takes_value(&args[i]) {
             i += 2;
             continue;
         }
@@ -4175,7 +4138,7 @@ fn positionals(args: &[String]) -> Vec<String> {
             continue;
         }
         if !after_double_dash && a.starts_with("--") && is_option(a) {
-            if !a.contains('=') && is_value_flag(a) {
+            if !a.contains('=') && help::takes_value(a) {
                 i += 2;
                 continue;
             }
@@ -4192,84 +4155,26 @@ fn first_positional(args: &[String]) -> Option<String> {
     positionals(args).into_iter().next()
 }
 
-/// The lines of the main help that belong to one command.
-fn command_help(cmd: &str) -> Option<String> {
-    let cmd = match cmd {
-        "agents" => "auth",
-        "providers" => "provider",
-        "accounts" => "account",
-        "remove" => "rm",
-        other => other,
-    };
-    let help = help_text();
-    let mut lines = Vec::new();
-    let mut ours = false;
-    for line in help.lines().skip_while(|l| *l != "COMMANDS:").skip(1) {
-        if let Some(entry) = line.strip_prefix("  ").filter(|l| !l.starts_with(' ')) {
-            ours = entry.split(' ').next() == Some(cmd);
-            if ours {
-                lines.push(format!("  jbs {entry}"));
-            }
-        } else if ours {
-            lines.push(line.to_string());
-        }
-    }
-    (!lines.is_empty()).then(|| format!("USAGE:\n{}\n\nAll commands: jbs --help", lines.join("\n")))
+/// The short name of a bot as the owner typed it: `jeo`, or `@jeo` as everywhere in the texts.
+fn bot_name(typed: &str) -> String {
+    typed.strip_prefix('@').unwrap_or(typed).to_string()
 }
 
-fn help_text() -> String {
-    format!(
-        "JeoBts v{VERSION} — A team of AI bots on your computer
+fn bot_flag(args: &[String]) -> Option<String> {
+    flag_value(args, "--bot").map(|name| bot_name(&name))
+}
 
-USAGE:
-  jbs [COMMAND] [OPTIONS]
-  jbs [--plain|--no-tui]                 Launch ratatui TUI (auto-falls back to plain REPL on non-TTY)
+/// `positionals` of a command whose first word is the name of a bot.
+fn bot_first(args: &[String]) -> Vec<String> {
+    let mut words = positionals(args);
+    if let Some(name) = words.first_mut() {
+        *name = bot_name(name);
+    }
+    words
+}
 
-COMMANDS:
-  tui [--bot <slug>] [--live|--dry-run] [--plain|--no-tui] [options] Full interactive terminal UI
-  chat [--bot <slug>] [--dry-run] [options] Chat line by line (plain mode)
-  tasks list|show|submit|cancel|confirm      Task queue, and the tasks that wait for your OK
-  doctor [--claude-config-dir <dir>] [--json] Check environment, Claude CLI, DB, orch, and policy mirror
-  init [--json]                              Initialize ~/.jeo-bot registry and SQLite WAL DB
-  setup [--non-interactive|--yes] [--force] [options] Guided setup wizard for smart router, thinking, bot, and proxy
-  auth status|login|logout|models|select|sync-router Manage OAuth CLI agents (agy|claude|codex|jeo|gemini|opencode|pi), Orca accounts & models (alias: agents)
-  login [provider] [options]                 Unified OAuth login or API/local provider configuration (gemini=API, gemini-cli=OAuth)
-  logout <agent|provider> [--json]           Log out OAuth CLI agent or remove API/local provider credentials
-  provider list|set|unset|select|models|test Manage unified OAuth + API/local providers (incl. llama-cpp, vllm) & 0600 vault (alias: providers)
-  account add|list|select|rm                 Manage isolated multi-provider/multi-account CLI profiles (incl. jeo)
-  code \"<prompt>\" [--agent <k>] [--model <m>] [--account <a>] [--workspace <dir>] [--dry-run] [--confirm-owner] Execute coding agent task
-  router init|show|add|remove|test|status|reset-health Manage smart router routes & circuit-breaker health
-  bot create|list|show|edit|rm [options]     Manage bot personas (alias for top-level create/list/show/edit/rm)
-  create <slug|name> [--name <display>] [--agent <k>] [--role chat|coding] [--thinking <lvl>] [options] Create a bot persona (default: readonly). A name gets the next free slug: bot, bot-2
-                                             [--access readonly|worktree-write|full] [--workspace <dir>] [--coding-workspace <dir>] [--description <text>]
-                                             [--provider <p>] [--model <m>] [--account <a>] [--slug <s>] [--template <id>] [--json]
-                                             [--avatar <id>] [--soul-file <path>] [--tools a,b] [--skills a,b] [--skills-dir <dir>]
-  list [--json]                              List registered bots
-  show <slug>                                Show bot config JSON
-  edit <slug> [--thinking <lvl>] [options]   Update bot config: [--pause|--resume] and the options of `create` except --slug and --template
-                                             [--clear avatar,tools,skills,skills-dirs,provider,agent,role] goes back to the default
-  rm <slug> [--yes] [--json]                 Remove a bot. The runs that it led as the team's host go with it, so jbs asks first (--yes skips the question)
-  ask <bot> <prompt> [options]               Ask a bot (--provider mock|anthropic|claude-cli|openai|gemini|openrouter|ollama|llama-cpp|vllm|router)
-                                             [--profile default|fast|coding|reasoning|cheap|local] [--model <m>] [--thinking auto|off|low|medium|high|max]
-                                             [--skills-dir <dir>] [--claude-config-dir <dir>] [--timeout-secs <n>] [--dry-run] [--json]
-  team status|enable|disable|host|add|remove|templates|jev Bot team: one bot leads, the others do what they are good at (see `team help`)
-  team route|run|runs|show|why|approve|resolve|cancel|correct|report|eval Try, run and check team work
-  room create|list|post|history|stop         Multi-bot rooms with atomic WAL @mention handoffs
-  channel add|list|show|remove|test|send|listen Discord & Slack channels (env-var-only secrets)
-  schedule add|list|show|tick|remove         Cron / interval / once scheduler; `show <id>` prints the last answer
-  memory add|list|search|stats|compact|forget 3-tier memory (Core / FTS5 Recall / Archival + 14d tombstone)
-  mcp list|check|call <bot> [...]            Per-bot MCP config check & JEV-gated tool call
-  evolve status|cua-status|cua-eval|kg|skill|jev|code Self-evolving status, CUA gate, KG, ontology, skill ledger, JEV, and code index
-  orch status|backends [--json]              Standalone native orchestration backend status
-  ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>|--token-file <path>] [--public-origin https://<host>] [--dry-run] [--no-executor] Embedded local Web dashboard & SSE live sync
-  serve [--host 127.0.0.1] [--port 7878] [--ui] [--public-origin https://<host>] Local loopback HTTP/JSON-RPC daemon + signed channel ingress
-  mobile [start|status|off] [--yes] [--no-wait] [--plain] [--korean] [--json] Use JeoBts on your phone: a private address through Tailscale and a QR code to scan (see `mobile --help`)
-  service install|uninstall|start|stop|status|logs [--dry-run] [--port 4789] Run `jbs ui` in the background and at login (launchd, systemd, Windows task)
-  proxy-key [show|rotate]                    Key for other apps that use the /v1 proxy of `jbs serve` (not the owner token)
-  import [--source <dir>] [--dry-run]        Portable secret-redacted bot directory import (SOUL.md/MEMORY.md/bot.json)
-  policy verify [--json]                     Run Rust mirror policy self-checks
-  --version, --help                          Show version or help"
-    )
+fn first_bot(args: &[String]) -> Option<String> {
+    bot_first(args).into_iter().next()
 }
 
 fn format_tui_help() -> String {
@@ -4319,10 +4224,6 @@ SLASH COMMANDS:
   /ontology, /sync, /cua, /agents, /role, /code, /thinking, /profile, /tasks, /status,
   /confirm, /cancel, /team, /followup, /new, /bot, /help, /quit"
     )
-}
-
-fn print_tui_help() {
-    println!("{}", format_tui_help());
 }
 
 /// Ask one question; an empty answer means `default_val`. `None`: the input has ended.
@@ -4386,13 +4287,19 @@ fn ask_bot_name<R: BufRead, W: Write>(
     }
 }
 
+fn is_named(bot: &BotConfig, name: &str) -> bool {
+    bot.name.trim().to_lowercase() == name.trim().to_lowercase()
+}
+
 /// The bot that the owner means, by its slug or, if that cannot be one, by its name.
 fn known_bot(orch: &BotOrchestrator, name: &str) -> Option<BotConfig> {
     if let Some(slug) = typed_slug(name) {
         return orch.show_bot(&slug).ok();
     }
-    let same_name = |b: &BotConfig| b.name.to_lowercase() == name.to_lowercase();
-    orch.list_bots().ok()?.into_iter().find(same_name)
+    orch.list_bots()
+        .ok()?
+        .into_iter()
+        .find(|b| is_named(b, name))
 }
 
 /// A bot of this name exists, or a new bot can have it.
@@ -5868,7 +5775,7 @@ mod tests {
 
     #[test]
     fn n6_args_json_is_recognized_as_value_flag() {
-        assert!(is_value_flag("--args-json"));
+        assert!(help::takes_value("--args-json"));
         let args: Vec<String> = ["bot", "srv", "tool", "--args-json", r#"{"a":1}"#]
             .into_iter()
             .map(str::to_string)

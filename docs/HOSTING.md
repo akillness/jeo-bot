@@ -211,7 +211,7 @@ Choose a private tunnel if you can, where only your own devices can open the add
 
 The address looks like `https://bots.example.com` or `https://bots.example.com:8443`. Not accepted are `http://`, a path, an IP address, `localhost` and wildcards.
 
-JeoBts has one address at a time. If phone access through Tailscale is on, [switch it off](#switch-it-off) first, so that JeoBts also removes its entry in Tailscale. Saving another address ends phone access too, but the entry stays there. The rule **Only my Tailscale account** does not hold for an address that you save here.
+JeoBts has one address at a time. If phone access through Tailscale is on and you save another address, phone access ends, and JeoBts removes the entry that it made in Tailscale. If it cannot remove it, it says so and names the command that does. The rule **Only my Tailscale account** does not hold for an address that you save here.
 
 ### Tailscale by hand
 

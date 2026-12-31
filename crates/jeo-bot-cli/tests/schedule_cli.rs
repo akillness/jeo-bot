@@ -84,3 +84,58 @@ fn a_new_schedule_says_where_its_answers_are() {
         "{said}"
     );
 }
+
+/// Nobody watches a job at a fixed time, so it asks even where the owner may skip the question.
+#[test]
+fn a_job_that_changes_files_waits_for_the_owner() {
+    let jbs = Jbs::new("schedule-waits");
+    jbs.ok(&["init"]);
+    jbs.let_codex_change_files();
+    let code = jbs.base.join("code");
+    std::fs::create_dir_all(&code).unwrap();
+    let folder = code.to_str().unwrap();
+    let create = "create dev --role coding --agent codex --access full --coding-workspace";
+    let create: Vec<&str> = create.split(' ').chain([folder]).collect();
+    jbs.ok(&create);
+    let changed = code.join("changed.txt");
+    // At the keyboard this bot does not ask.
+    jbs.ok(&["ask", "dev", "Tidy up"]);
+    assert!(changed.exists());
+    std::fs::remove_file(&changed).unwrap();
+
+    let add = "schedule add --bot dev --name tidy --prompt Tidy --every-ms 1000 --json";
+    let add: Vec<&str> = add.split(' ').collect();
+    let rule = jbs.json(&add)["id"].as_str().unwrap().to_string();
+    let said = jbs.ok(&["schedule", "tick"]);
+    assert!(!changed.exists(), "{said}");
+    let waiting = jbs.json(&["tasks", "list", "--state", "needs_confirm", "--json"]);
+    assert_eq!(waiting["tasks"].as_array().unwrap().len(), 1, "{waiting}");
+    let task = waiting["tasks"][0]["id"].to_string();
+    let answer = format!(
+        "Task #{task}: answer on the page (jbs ui), or allow it with: jbs tasks confirm {task} 1\n"
+    );
+    assert!(
+        said.ends_with(&format!("\n@dev waits for your OK. {answer}")),
+        "{said}"
+    );
+    for args in [&["schedule", "list"][..], &["schedule", "show", &rule]] {
+        let shown = jbs.ok(args);
+        assert!(shown.contains(" UTC, waits for your OK"), "{shown}");
+        assert!(
+            shown.ends_with(&answer) && !shown.contains("done"),
+            "{shown}"
+        );
+    }
+    let json = jbs.json(&["schedule", "list", "--json"]);
+    let run = &json["rules"][0]["last_run"];
+    assert_eq!(run["status"], "needs_confirm", "{json}");
+    let text = format!("Task #{task} asks for your OK first.");
+    assert_eq!(run["output"], text.as_str());
+
+    // After the answer the list no longer says that it waits.
+    jbs.ok(&["tasks", "confirm", &task, "3"]);
+    let shown = jbs.ok(&["schedule", "list"]);
+    let state =
+        format!("asked for your OK\n  | Task #{task} is cancelled. See: jbs tasks show {task}\n");
+    assert!(shown.ends_with(&state), "{shown}");
+}

@@ -579,7 +579,7 @@ pub fn handle_code(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                 model,
                 managed_account: flag_value(args, "--account"),
                 workspace,
-                bot_slug: flag_value(args, "--bot"),
+                bot_slug: crate::bot_flag(args),
                 thinking,
                 profile,
                 timeout_secs,

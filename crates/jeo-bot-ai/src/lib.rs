@@ -166,11 +166,11 @@ pub enum AiError {
     MissingApiKey(&'static str, &'static str),
     /// No sign-in, API key or local model at all. Holds the bot that was asked. Every text the
     /// owner sees starts with the same words; the Web UI recognizes them.
-    #[error("no AI is connected, so there is no answer. Connect one with `jbs login` (sign in, API key or local model) or in the Web UI under Providers & JEV. `jbs provider list` shows what is ready.")]
+    #[error("no AI is connected, so there is no answer. Connect one with `jbs login` (sign in, API key or local model) or in the Web UI under Settings > AI accounts. `jbs provider list` shows what is ready.")]
     NoProviderConfigured(String),
     /// No route of `router.json` can answer, but this provider could. The Web UI recognizes the
     /// words here as well.
-    #[error("the router does not use {0}, which is connected, and nothing else can answer. To use it, run `jbs provider select {0}`, or open Providers & JEV in the Web UI.")]
+    #[error("the router does not use {0}, which is connected, and nothing else can answer. To use it, run `jbs provider select {0}`, or open Settings > AI accounts in the Web UI.")]
     NotRouted(&'static str),
     #[error("http error from provider '{provider}': {message}")]
     Http {

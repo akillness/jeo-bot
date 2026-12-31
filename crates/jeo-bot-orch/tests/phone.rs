@@ -1001,6 +1001,10 @@ fn main() {
             server::phones_are_out_also_when_tailscale_does_not_help,
         ),
         (
+            "server_moves",
+            server::another_address_takes_the_entry_of_jeobts_away,
+        ),
+        (
             "server_other",
             server::another_address_is_replaced_only_if_the_owner_says_so,
         ),

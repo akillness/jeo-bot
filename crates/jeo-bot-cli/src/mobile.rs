@@ -9,7 +9,7 @@ mod words;
 pub(crate) use client::{who_answers, Who};
 
 use crate::host::Service;
-use crate::{flag_value, has_flag, host, positionals, validate_flags, wants_help};
+use crate::{flag_value, has_flag, host, positionals, validate_flags};
 use client::{page_status, request, Reply};
 use jeo_bot_orch::tailscale::{close, Own, Tailscale, DOWNLOAD_PAGE};
 use jeo_bot_orch::{qr, ui_token_path, DEFAULT_PORT, DEFAULT_UI_PORT};
@@ -202,16 +202,19 @@ impl From<io::Error> for Halt {
 
 type Done<T = ()> = Result<T, Halt>;
 
-pub(crate) fn handle_mobile(home: &BotHome, args: &[String]) -> Result<(), String> {
-    let lang = match has_flag(args, "--korean") {
+fn lang(args: &[String]) -> Lang {
+    match has_flag(args, "--korean") {
         true => Lang::Ko,
         false => Lang::En,
-    };
-    if wants_help(args) {
-        println!("{}", words::help(lang));
-        return Ok(());
     }
-    let wish = Wish::read(args, lang)?;
+}
+
+pub(crate) fn help(args: &[String]) -> &'static str {
+    words::help(lang(args))
+}
+
+pub(crate) fn handle_mobile(home: &BotHome, args: &[String]) -> Result<(), String> {
+    let wish = Wish::read(args, lang(args))?;
     let (stdin, stdout) = (io::stdin(), io::stdout());
     let shows = stdout.is_terminal();
     let env = std::env::var_os;
@@ -1018,7 +1021,7 @@ impl Job<'_> {
             let mut status = status;
             status["left"] = json!(false);
             self.give_json(screen, &status)?;
-            return self.off_already(screen, origin);
+            return self.off_already(screen, origin, &status);
         }
         let had_entry = phone["made_here"] == true;
         if screen.is_terminal {
@@ -1074,14 +1077,15 @@ impl Job<'_> {
             false => None,
         };
         let devices = self.devices();
-        if self.wish.json {
+        let mut status = Value::Null;
+        if self.wish.json || !is_on {
             let now = self.home.load_hosting_config().map_err(broken)?;
             let own = Own {
                 port,
                 config: &now.unwrap_or_default(),
                 fixed: None,
             };
-            let mut status = json!(tailscale.status(&own));
+            status = json!(tailscale.status(&own));
             if let Some(left) = &left {
                 status["command"] = json!(left.command);
                 status["message"] = json!(left.message);
@@ -1091,7 +1095,7 @@ impl Job<'_> {
             self.give_json(screen, &status)?;
         }
         if !is_on {
-            return self.off_already(screen, config.public_origin.as_deref());
+            return self.off_already(screen, config.public_origin.as_deref(), &status);
         }
         let left = left.map(|left| (left.command, left.message));
         let had_entry = block.is_some_and(|block| block.made_here);
@@ -1121,18 +1125,29 @@ impl Job<'_> {
         devices.iter().filter(is_valid).count()
     }
 
-    fn off_already(&self, screen: &mut Screen<'_>, other: Option<&str>) -> Done {
-        let Some(other) = other.map(|other| text(&json!(other))) else {
-            return self.tell(
+    fn off_already(&self, screen: &mut Screen<'_>, other: Option<&str>, status: &Value) -> Done {
+        match other.map(|other| text(&json!(other))) {
+            None => self.tell(
                 screen,
                 "Phone access is off already.",
                 "휴대폰 접속은 이미 꺼져 있습니다.",
-            );
-        };
-        self.tell(
-            screen,
+            )?,
+            Some(other) => self.tell(
+                screen,
             &format!("Phone access with Tailscale is off already.\nThe address {other} stays: it does not lead through Tailscale. You can remove it on the page of JeoBts, under \"Other ways to connect\"."),
             &format!("Tailscale을 통한 휴대폰 접속은 이미 꺼져 있습니다.\n{other} 주소는 Tailscale 주소가 아니라서 그대로 둡니다. JeoBts 페이지의 '다른 연결 방법'에서 지울 수 있습니다."),
+            )?,
+        }
+        // Without a saved phone access nobody can tell whether JeoBts made this one.
+        let port = status["port"].as_u64().filter(|_| status["adopt"] == true);
+        let Some(port) = port else {
+            return Ok(());
+        };
+        let command = format!("tailscale serve --https={port} --set-path=/ off");
+        self.tell(
+            screen,
+            &format!("Tailscale still has an entry that leads to JeoBts. JeoBts does not know who made it, so it stays. To remove it:\n\n  {command}"),
+            &format!("Tailscale에 JeoBts로 이어지는 설정이 남아 있습니다. 누가 만들었는지 알 수 없어 그대로 둡니다. 지우려면:\n\n  {command}"),
         )
     }
 

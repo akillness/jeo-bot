@@ -44,9 +44,11 @@ fn is_safe_unknown_provider_flag(flag: &str) -> bool {
 
 fn unknown_provider_flag_error(flag: &str) -> String {
     if is_safe_unknown_provider_flag(flag) {
-        format!("unknown option '{flag}' for 'jbs provider' (run `jbs --help` for usage)")
+        format!(
+            "unknown option '{flag}' for 'jbs provider' (add --help instead to see all options)"
+        )
     } else {
-        "unknown option for 'jbs provider' (run `jbs --help` for usage; do not pass raw API keys on argv)"
+        "unknown option for 'jbs provider' (add --help instead to see all options; do not pass raw API keys on argv)"
             .to_string()
     }
 }
@@ -403,7 +405,7 @@ pub fn handle_provider_io<R: BufRead, W: Write>(
                 .provider_select(ProviderSelectParams {
                     provider,
                     model: flag_value(rest, "--model"),
-                    bot_slug: flag_value(rest, "--bot"),
+                    bot_slug: crate::bot_flag(rest),
                     sync_router: has_flag(rest, "--sync-router"),
                     claude_config_dir: flag_value(rest, "--claude-config-dir"),
                 })
