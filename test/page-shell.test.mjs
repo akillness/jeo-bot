@@ -406,6 +406,44 @@ test("a held Enter key is one press", () => {
   assert.match(asset("app.js"), /\n    document\.addEventListener\("keydown", onHeldEnter, true\);\n/);
 });
 
+test("one step back leads to the button that opened the page", () => {
+  const dom = { popupBody: new FakeNode("div"), popupTitle: new FakeNode("h2"), promptInput: new FakeNode("textarea") };
+  const row = dom.popupBody.appendChild(new FakeNode("button"));
+  let opener = row;
+  const { page } = pageParts(["focusAfterClosing", "focusOpened"], {
+    dom, state: { page: "activity" }, PAGES: { activity: { size: "page" } }, isNarrow: () => false, findOpener: () => opener, LIST_LAYER: "list:"
+  });
+  Object.defineProperty(page.document, "activeElement", { get: () => FakeNode.focused });
+  const back = () => { FakeNode.focused = null; page.focusAfterClosing({ name: "details", from: {} }); return FakeNode.focused; };
+  assert.equal(back(), row);
+  opener = null;
+  assert.equal(back(), dom.popupTitle, "the row is gone");
+  opener = new FakeNode("button");
+  assert.equal(back(), dom.popupTitle, "a button outside of the page did not lead away from it");
+  // Closing the last page is as it was.
+  page.state.page = "";
+  assert.equal(back(), opener);
+  opener = null;
+  assert.equal(back(), dom.promptInput);
+});
+
+test("a menu opens beside its button, also when that was scrolled out of sight", () => {
+  const dom = new Proxy({}, { get: (all, name) => (all[name] ??= new FakeNode("div")) });
+  const popup = { layers: [], anchor: null };
+  const seen = [];
+  const opener = Object.assign(new FakeNode("button"), { scrollIntoView: (how) => seen.push(how.block) });
+  const { page } = pageParts(["paintLayers", "topLayer", "listLayers"], {
+    dom, popup, state: {}, LIST_LAYER: "list:", byId: (id) => dom[id], findOpener: () => opener,
+    PAGES: { msg: { size: "menu", node: "pg-menu" }, activity: { size: "page", node: "pg-activity" } }
+  });
+  popup.layers = [{ name: "activity", from: {}, scroll: 0 }];
+  page.paintLayers();
+  assert.deepEqual([seen, popup.anchor], [[], null], "a page has its own place");
+  popup.layers = [{ name: "msg", from: {}, scroll: 0 }];
+  page.paintLayers();
+  assert.deepEqual([seen, popup.anchor], [["nearest"], opener]);
+});
+
 test("Tab stops at a fold and not at what is inside a closed one", () => {
   const { page } = pageParts(["getFocusableElements"], {});
   const fold = { summary: null };
