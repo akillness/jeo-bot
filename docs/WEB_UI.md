@@ -1,306 +1,483 @@
-# `JeoBts` Embedded Web UI Guide
+# `JeoBts` Web UI Guide
 
 [English](./WEB_UI.md) · [한국어](./WEB_UI.ko.md)
 
-`jbs ui` serves a zero-build web dashboard embedded directly inside the `JeoBts` binary (no external CDN, no external fonts, no Node build step). It listens on this computer only. It shares SQLite WAL `state.db` (`SCHEMA_VERSION = 11`, isolated from `kg.db` v1) with `jbs tui` and `jbs tasks`.
+`jbs ui` opens JeoBts as a page in your browser. Everything happens on one screen: your chats on the left, the conversation beside them. Everything else opens in a window on top and closes again.
 
-> **New in `0.0.4`**: the [Team page](#team-page), [bot pictures and the bot editor](#bot-pictures-and-the-bot-editor), and [Devices & hosting](#devices--hosting) with pairing codes and an installable app. The language and the first bot are now chosen for you. An older `state.db` is upgraded by itself at the first start.
+The page is part of the program. It loads nothing from other websites, and only this computer can open it until you [connect your phone](#use-on-your-phone).
 
-## Quick Start
+> **New in `0.0.5`**: one screen for everything, **Use on your phone** with a QR code, and short explanations behind a small **i**. If you know `0.0.4`, see [Where is ... now?](#where-is--now)
+
+## Start and Sign In
 
 ```bash
-# Default loopback bind (127.0.0.1:4789) with CSPRNG startup token
 jbs ui
-
-# Pin an existing bot and use an explicit token env var
-jbs ui --bot secretary --token-env JEO_BOT_UI_TOKEN
-
-# Keep the same token after every restart (the file is created if it is missing)
-jbs ui --token-file ~/.jeo-bot/daemon.token
-
-# Offline dry-run mode or read-only dashboard without TaskExecutor
-jbs ui --dry-run
-jbs ui --no-executor
-
-# Also available on the daemon/proxy (default 127.0.0.1:7878) without starting a background TaskExecutor
-jbs serve --ui
 ```
 
-CLI signature:
+1. Open the address that the terminal shows, normally `http://127.0.0.1:4789`.
+2. Copy the token from the terminal into the field **UI Access Token** and press **Unlock Dashboard**.
+
+This browser then stays signed in for 24 hours, or until you stop JeoBts. `Ctrl+C` in the terminal stops it. It first finishes what it is doing, for up to 20 seconds. A second `Ctrl+C` ends it at once.
+
+If you do not want a new token at every start, use the file that JeoBts makes for this:
+
+```bash
+jbs ui --token-file ~/.jeo-bot/daemon.token
+```
+
+To keep JeoBts running in the background, see [HOSTING.md](./HOSTING.md).
+
+### Options of `jbs ui`
 
 ```bash
 jbs ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR> | --token-file <path>]
   [--public-origin https://<host>] [--dry-run] [--no-executor] [--allow-non-loopback] [--rate-limit <n>]
 ```
 
-- Passing an unknown explicit `--bot <slug>` fails cleanly before binding the socket or starting `TaskExecutor`.
-- To keep the Web UI running in the background and to open it on a phone, see [HOSTING.md](./HOSTING.md).
-- `--token-file` needs a file that only you can read (`chmod 600`). Use either `--token-env` or `--token-file`, not both.
-- Default bind is `127.0.0.1:4789`. Non-loopback binds are refused fail-closed unless **both** `--allow-non-loopback` **and** an explicit token (`>= 32` characters via `--token-env <VAR>` or `--token-file <path>`) are provided. For other devices, a tunnel with `--public-origin` is the better way.
-- Without a tunnel, non-loopback binds transmit bearer tokens and the `jeo_ui_session` cookie (no `Secure` flag over local HTTP) in plaintext unless placed behind a TLS reverse proxy, and enforce exact literal `Host`/`Origin` matching fail-closed.
-- `jbs serve --ui` mounts the same embedded dashboard on `serve` (default `http://127.0.0.1:7878/`, vs `http://127.0.0.1:4789/` for standalone `jbs ui`) without starting a background `TaskExecutor`, reusing the same token validation rules (`>= 16` chars loopback / `>= 32` chars non-loopback, no whitespace/control chars).
-- `Ctrl+C` stops `jbs ui` in an orderly way on macOS and Linux: it finishes open requests (up to 10 seconds) and gives running tasks up to 10 seconds more. A second `Ctrl+C` ends it at once. On Windows it always ends at once.
-
-## Language, Look and First Bot
-
-- **Language:** the page starts in Korean if your browser is set to Korean, otherwise in English. The button `KO` / `EN` changes it, and the browser remembers your choice.
-- **Look:** `Light`, `Dark` or `Auto`, and `Framed` or `Compact`, at the bottom of the sidebar.
-- **First bot:** the page opens with the bot from `--bot`. Without it, it opens the host of your team, or your first bot if there is no team. The host stands first in the list and has the label "Host".
-- **Get started:** the first page lists three steps: connect an AI, add the starter bots and talk to Jeo. Each has a button that takes you there, and a tick when it is done. Your own bots count as well as the starter bots, and the last step needs a real answer. The list disappears when all three are done or when you choose **Hide these steps**. Your browser remembers that. Paired devices do not see it.
-
-## Layout & Navigation
-
-The dashboard uses an **Orca-inspired bright light-first framed shell** (default `Light` + `Framed`; toggle `Light`/`Dark`/`Auto` and `Framed`/`Compact` in the sidebar footer, `272px` framed / `248px` compact left sidebar, collapsible slide-over drawer `< 1024px`, fixed **5-tab mobile bottom nav** `<= 768px`, `54px` top bar, and slide-over **Task Inspector** drawer):
-
-- **Bots Switcher & Active Sessions**: interactive bot cards (`+ Bot`, `D`/`S` channel pills, pause badge, pending dot) plus quick-jump **Active Sessions** list (1 click switches directly into any Direct, Discord, Slack, or Multi-Bot Room session).
-- **Grouped Feature Menus** (see [Keyboard Shortcuts](#keyboard-shortcuts)):
-  - *Orchestrator*: **Bot Sessions** (`1`), **Discord & Slack** (`2`), **Chat & Rooms** (`3`), **Tasks & Queue** (`4`), **Team** (`9`)
-  - *Self-Evolving & JEV*: **Providers & JEV** (`5`), **Skills HITL** (`6`), **Knowledge & Ontology** (`7`), **Browser & CUA Gate** (`8`)
-- **Mobile-first (`<= 768px`)**: bottom navigation (`Sessions`, `Channels`, `Chat`, `Tasks`, `More`; **Team** and **Providers & JEV** are under `More`), tappable `@bot` topbar pill, `16px` inputs/selects (no iOS zoom), `44px` tap targets, `env(safe-area-inset-*)` padding, single-scroll Chat thread, and collapsible composer `Options` toggle.
-- **Top Bar**: mobile drawer button, active view title + bot/thinking pill, global **Needs you** jump badge (task confirmations + pending skill HITL), live SSE status pill, and Refresh.
-- **Safety & UX highlights**:
-  - `NeedsConfirm` choice buttons show **`1`-based labels (`[1]`, `[2]`, `[3]`)** matching CLI `tasks confirm <id> 1` and TUI `/confirm`, while `POST /api/ui/tasks/<id>/confirm` continues to accept **0-based `choice_index`**. The question and its choices are shown in the language of the page. `confirm_card` in the task carries the facts (kind, bot, agent, model, folder, text from a channel or from other bots), next to the English `confirm_question`.
-  - Chat composer automatically links `parent_task_id` to the latest completed turn (or explicit **Reply** target; dismiss with `×` or `/new Reset`). It skips tasks that came from a Discord or Slack channel, unless you choose **Reply** on one.
-  - Ontology snapshot **Rollback** requires an inline two-step confirmation before posting.
-  - Inline SVG icons are built safely via `document.createElementNS("http://www.w3.org/2000/svg", ...)` with zero `innerHTML`, zero inline `<style>`, and native `<progress>` meters.
-
-### Keyboard Shortcuts
-
-| Key | What it does |
+| Option | What it does |
 |---|---|
-| `1` | Bot Sessions |
-| `2` | Discord & Slack |
-| `3` | Chat & Rooms |
-| `4` | Tasks & Queue |
-| `5` | Providers & JEV |
-| `6` | Skills HITL |
-| `7` | Knowledge & Ontology |
-| `8` | Browser & CUA Gate |
-| `9` | Team |
-| `Esc` | Closes the open question, Task Inspector, drawer or bot editor |
-| `Enter` | Sends the message |
-| `Shift+Enter` | Starts a new line in the message |
+| `--port <n>` | Another port than 4789 |
+| `--token-file <path>` | Reads the token from a file that only you can read (`chmod 600`). `~/.jeo-bot/daemon.token` is made if it is missing. |
+| `--token-env <VAR>` | Reads the token from an environment variable. Use this or `--token-file`, not both. |
+| `--dry-run` | Test mode: no AI is asked and nothing changes. |
+| `--no-executor` | The page only watches. Nothing starts here. |
+| `--public-origin https://<host>` | A fixed address of your own tunnel. See [HOSTING.md](./HOSTING.md). |
+| `--bot <slug>` | The bot for [API](#rest-api) requests that name no bot. A slug that does not exist ends the start. |
+| `--rate-limit <n>` | Requests per minute, 120 at first |
+| `--host`, `--allow-non-loopback` | Opens the port to your network. See the warning below. |
 
-The number keys do nothing while you type in a text field, hold `Ctrl`, `Alt`, `Cmd` or `Shift`, or have a drawer, the Task Inspector or the bot editor open.
+A token of your own needs at least 16 characters, and 32 with `--allow-non-loopback`.
 
-## Team Page
+**Do not use `--allow-non-loopback` to reach JeoBts from your phone.** The token and your messages then travel without encryption. [Use on your phone](#use-on-your-phone) is easier and private.
 
-A team is one **host** and several other bots. You talk to the host. It hands each part of a request to the bot that fits best and writes one answer from the results. Open the page with **Team** in the sidebar or with `9`. The main settings are also available as `jbs team ...` in the terminal. [TEAM.md](./TEAM.md) explains how a team works.
+`jbs serve --ui` shows the same page at `http://127.0.0.1:7878`, next to the interface for other apps. It starts no work of its own.
 
-![Team page: the settings and members, and "Try it" shows that Tok would take a reply to a customer](./assets/ui-team-settings.gif)
+## The Screen
 
-*The Team page. **Show who takes it** runs nothing.*
+![The page of JeoBts: a message goes to a bot and the answer follows, the window Activity opens and closes, and a small bubble explains a button](./assets/ui-chat.gif)
 
-Changed settings count only after you choose **Save**. **Discard changes** goes back to the saved settings. If somebody else saved the team in the meantime, your edits stay on the page, and you can check them and save again.
+*A stand-in program wrote the answers in the recordings of this guide, not a real AI model. Nothing was sent to Slack or Discord.*
 
-### Start a team
+### The List
 
-1. If you have no team yet, tick the **Starter bots** you want and choose **Add the chosen bots**. This creates them at once, as read-only bots. Jeo leads, Nubi does research, Dalkak code, Kkom review, Tok messages, Jaekkak the schedule, Memo notes and Pixel design. They are normal bots, and you can change everything later. You can also use **Add one of your bots**.
-2. Check the **Host**.
-3. Turn on **Use the team** and choose **Save**. The team is off until you do this.
-4. Write a request under **Try it** and choose **Show who takes it**.
-5. Go to **Chat & Rooms**, choose the host and write as usual. A small question stays with the host. A request with several jobs, or one that fits another bot, goes to the team.
+The list **Chats** has one row for each bot, each group and each channel in Slack or Discord.
 
-The host answers alone when you chose something special for the message: a certain model, the **Coding Agent**, **Require confirm**, or an older answer with **Reply**. Messages to other bots never go to the team.
+- A press on a row opens it.
+- The second line shows the newest message, or what the bot does now.
+- A number means that a bot waits for your answer. A dot means that there is a new answer.
+- Chats with a question for you come first, then the newest ones.
+- The bot that leads your [team](./TEAM.md) has the label **Leads the team**.
 
-### Main settings
+**+** next to **Chats** adds something: **New group**, **Add a bot** or **Connect Slack or Discord**.
 
-| Setting | At first | Meaning |
-|---|---|---|
-| Use the team | Off | On: the host may bring in other bots. Off: every bot answers alone. Turning it off and saving cancels all open runs. |
-| Host | None, or Jeo with the starter bots | The bot you talk to. It plans the work and writes the final answer. If it is paused, the team cannot start anything. |
-| Let the host bring in the team during chat | On | Off: the team works only when you start it on this page or in the terminal. |
-| JEV helps pick | On | JEV runs on this computer. If you set it up to use an online model, your request is sent there. Without an answer from JEV, word rules decide. |
-| Ask me first | Only before files are changed | When the team waits for your OK. The other choices are "Before every plan starts" and "Before every single step". Changing files always needs your OK. |
+The field **Search bots and messages** looks through the names and the newest messages. While you search, you can choose **All**, **Bots**, **Groups**, **Channels** or **Archived**.
 
-### Members
+Below the list stand **Activity**, **Use on your phone** and **Settings**.
 
-Each member has a card with its picture and its state, for example Ready, Busy, Resting, Paused or Sign-in needed. A team has at most 16 members.
+![The list of chats: a search finds a bot, the filter shows the groups, and a new conversation starts](./assets/ui-list.gif)
 
-| Setting | At first | Meaning |
-|---|---|---|
-| Gets work | On | Off: the bot stays on the team but gets nothing. |
-| May change files | Off | The bot may get parts that change files. You confirm each of these parts before it starts. If the bot is read-only, or its project folder is missing or cannot be found any more, the bot editor opens at that field. You can do this only on the computer that runs JeoBts. Starter bots need both; see [TEAM.md](./TEAM.md#before-files-change). |
-| Good at | Suggested from its description | Words from a request that point to this bot. Type a word and press `Enter`, up to 32. |
-| Job title | Empty | A short name for its role |
-| Ask this bot when, Do not ask it when | Empty | One sentence each. They help the host to plan. |
-| Priority (0 to 10) | 5 | Higher wins when two bots fit equally well. |
-| Tasks at the same time (1 to 3) | 1 | How many parts it does at once |
+### The Conversation
 
-**Edit bot** opens the [bot editor](#bot-pictures-and-the-bot-editor). **Remove from team** takes the bot off the team and does not delete it.
+The head shows who you talk to and what the bot does now. A press on the name opens [About](#about-a-bot-a-group-or-a-channel). The pencil starts a [new conversation](#start-a-new-conversation).
 
-### Try it
+Your messages stand on the right, the answers on the left. While a bot works, you see **Working** and the button **Stop**.
 
-- **Show who takes it** shows which bot would get the request and why. Nothing runs, and settings that you have not saved yet count too. "How every bot compares" shows the other bots.
-- **Run with the team** starts real work with the saved settings. The team must be on.
+If the host shares your request with the team, each part has its own row with the bot and its state. Afterwards you get one answer. The line below it, for example "3 bots helped", opens [How it was done](#details-and-how-it-was-done).
 
-### Runs
+The button **...** at a message opens a small menu:
 
-A run is one request that the team works on. The same card also appears in the chat with the host.
+| Entry | What it does |
+|---|---|
+| **Reply** | Your next message follows this answer. The team does not help then. |
+| **Copy text** | Copies the message |
+| **Details** | Shows how the answer came about, or what went wrong |
+| **How it was done** | At an answer of the team, instead of Reply and Details |
 
-- The card shows the steps Request, JEV, Rule, Group, Bot, Parts and Answer. Parts counts the parts that are finished; it does not say that a result was checked. "not asked" under JEV means that JEV had nothing to do with it.
-- **Waiting for you** with **Start this plan**: look at the plan, then start it or choose **Cancel run**.
-- **Needs your OK**: a part wants to change files. Choose **See the question** to read what the bot will be told, then confirm or refuse it.
-- **Needs your answer**: it is unclear whether a part worked and files may have changed, or no bot may change files right now. Look at the files, then choose **It worked**, **Try again** or **Leave it**.
-- **Should have been**: tell JeoBts which bot would have been right. This changes nothing in the run. It counts in the report "How well the picks work".
+**Older messages** at the top loads what came before.
 
-The page lists the open runs and the newest ones. **Show all** lists the rest. At most 5 runs can be open. When there are more requests, the host answers alone and says so.
+If the connection breaks, a line under the head says so. The page connects again by itself. **Try now** does it at once.
 
-### Advanced
+### The Message Field
 
-You can leave everything here as it is.
+Write into the field at the bottom. `Enter` sends, `Shift+Enter` starts a new line. What you have typed stays in its chat when you open another one.
 
-**JEV**
+**+** beside the field opens [options for your messages](#the--menu).
 
-| Setting | At first | Meaning |
-|---|---|---|
-| How JEV counts | Assist | **Watch only**: JEV is asked, but its answer changes nothing. **Assist**: JEV adds points to bots that already qualify. **Strict**: a clear JEV answer decides among the bots your rules allow. Strict works like Assist until the JEV model is calibrated. |
-| Lowest JEV confidence that counts | 45% | Answers below this are ignored. |
+In a group, only the bots that you call with `@` answer. The names of the bots stand above the field, so one press is enough. In a channel, you talk with your bot alone: nothing goes to Slack or Discord until you choose **Post in #...**. What other people write there does not appear here.
 
-**Rules** are checked from top to bottom, and the first one that fits decides. A rule can look for words in the request, for skills, for file changes and for the language (Korean or not Korean). Everything you fill in must fit. Then choose up to four places to send the work to, in order: a bot, a group, the host or the whole team. A rule without a condition always fits, so keep it last. You can have 16 rules. Rules always win over JEV.
+### The First Steps
 
-**Groups** give a name to bots that do the same job, so that a rule can send work to all of them. For each group you choose who gets the work: the best fit, the host's suggestion, the least busy bot, or everyone in turn. You can have 8 groups.
+As long as something is missing, an empty conversation shows **Get started**:
 
-**Limits and planning**
+1. **Connect an AI**. Your bots need one to answer.
+2. **Add the starter bots**. Tick the bots you want and press **Add the chosen bots**. Then open **Settings**, **Team**, turn on **Use the team** and press **Save**.
+3. **Talk to Jeo**. Write what you need.
 
-| Setting | At first | Allowed |
-|---|---|---|
-| Who gets the work | The best fit, then the least busy | Four choices, as for groups |
-| Who splits the request | The host bot writes a plan | Or: only lists are split, without a model. Then no part can change files |
-| Parts per request | 5 | 1 to 8 |
-| Parts at the same time | 3 | 1 to 3 |
-| Extra tries per part | 1 | 0 to 2 |
-| Seconds per part | 180 | 30 to 600 |
-| Rest after failures in a row | 2 | 0 to 10; 0 means never |
-| Seconds of rest | 120 | 10 to 1800 |
-| The host writes one final answer from the parts | On | Off: you get the results of the parts |
-| The host steps in when no bot can take a part | On | Off: such a part is not done |
-| Bots remember what they did for the team | Off | Off keeps text from web pages and other bots out of their long-term memory. |
+The steps go away when all three are done, or when you press **Hide these steps**.
 
-**Instructions** are two texts for the host: one for the plan and one for the final answer, for example "at most ten lines".
+## Start a New Conversation
 
-**How well the picks work** shows how often JEV and the word rules gave the same pick, and who was right in the parts that you corrected. Agreeing is not being right; only your corrections show who was right.
+Press the pencil at the top right. The screen is empty, and the bot no longer looks at what you said before. Nothing is stored until you send the first message. Its first line becomes the name of the conversation.
 
-## Bot Pictures and the Bot Editor
+To go back to an older conversation, press the name of the bot at the top. **Earlier conversations** lists the newest ones, and **Show all** the rest. There you can also rename, pause, archive or delete the open conversation.
 
-Every bot can have one of eight pictures: Jeo, Nubi, Dalkak, Kkom, Tok, Jaekkak, Memo or Pixel. Without a picture, the page shows its initials.
+Everything you write without the pencil goes into the **First conversation** of the bot.
 
-Choose **Edit** on a bot card on the **Bot Sessions** page, or **Edit bot** on the Team page:
+## The + Menu
+
+Everything here has a normal setting. What you change stands above the field as a small label, and **x** takes it away again.
+
+**For this conversation**
+
+| Option | What it does |
+|---|---|
+| **Change files in a project** | The bot may change files in the folder below. It always asks you before it starts. The send button says **Start**. If the bot may only read, **Set it up** opens the right setting. |
+| **Folder** | The folder of your project, as a whole path that starts with `/`. A paired phone can only choose folders that the bot already has. |
+| **Model** | Which AI answers: **Automatic**, a purpose such as **Fast** or **Thinks longer**, or one certain model. With one certain model the team does not help. |
+| **Thinking time** | From **Off** to **Longest**. A longer time can help with hard questions, but you wait longer. |
+| **Always for ...** | Appears after you chose a model or a thinking time. It makes your choice the setting of the bot. A purpose such as **Fast** counts until JeoBts is started again, one certain model stays. |
+
+**Only for the next message**
+
+| Option | What it does |
+|---|---|
+| **Ask me before it starts** | You see what the bot will do and say yes or no. |
+| **Test only** | No AI is asked and nothing changes. You only see what would happen. |
+| **Without the earlier messages** | The bot does not see what was said before. This stands there only where it works. For the bot that leads the team, use the pencil. |
+| **Give it to the team** | Only for the bot that leads the team, and only if it does not [bring in the team](./TEAM.md#hand-over-one-message-yourself) by itself |
+| **Call a bot** | In a group: puts an `@` into your message |
+| **Post in #...** | In a channel: sends your text to Slack or Discord as it is. Everybody there can read it. The send button says **Post**, and `Enter` only starts a new line. |
+
+After you load the page again, files, posting, the team and Reply are off. The model, the thinking time, **Ask me before it starts** and **Test only** stay.
+
+## When a Bot Asks You
+
+Before a bot changes files, it asks: "May Dalkak change files for this task?" The card shows the AI, the folder and the task. If the task contains text from other people or from other bots, the card says so. Read such text as information, not as an order.
+
+| Answer | What happens |
+|---|---|
+| **1 Proceed as requested** | The bot starts. |
+| **2 Run read-only / dry-run instead** | You see an example. No file changes. |
+| **3 Cancel task** | Nothing happens. |
+
+Some questions have only the first and the last answer.
+
+You find a question in three places: at its message in the chat, in [Activity](#activity) and in **Details**. If you are in another chat, a line above the message field names the bot. Press **Look** to go there. The same question also stands in the terminal, so you can answer it in either place.
+
+Your answer counts once, before the start. The bot then does not ask again for each file.
+
+## The Pages
+
+Everything that is not the conversation opens in one window: at the right side on a computer, from the bottom on a phone. One step back is **<**, `Esc` or the Back button of the browser. **X** or a press beside the window closes it.
+
+If you have changed something and not saved it, the window asks before it closes.
+
+### About a Bot, a Group or a Channel
+
+Press the name at the top of the conversation.
+
+- **A bot**: its earlier conversations, the open conversation, what the bot may do, its AI, and **Edit**, **Pause** and **Remove**. Remove asks a second time, because the memory of the bot goes away too.
+- **A group**: its members, how far the bots may go, **Stop the group** and **Remove the group**.
+- **A channel**: what is missing before it works, and the switch **Answer new messages**. While it is on, JeoBts looks for new messages every 15 seconds, or as often as you choose, and the bot answers them in Slack or Discord. **More** has the rest: change or remove the connection, a conversation for one thread, a test message, and what happened lately.
+
+If you delete a conversation, only the conversation goes away. What the bot did stays in **Activity**. The **First conversation** of a bot cannot be deleted. **Hide older messages** clears the screen there, and the messages come back when JeoBts restarts.
+
+### Add a Bot
+
+Press **+** next to **Chats**, then **Add a bot**.
+
+- **Starter bots** are ready-made bots with a job each. [TEAM.md](./TEAM.md#the-starter-bots) lists them.
+- **Your own bot** needs a name. Say in one sentence what it is good at, because the team uses this to find the right bot. Under **More** you can choose its short name, its AI and its thinking time.
+
+A new bot only reads, unless you choose that it may change files. Full access can only be given in the terminal.
+
+### Edit a Bot
+
+Press the name of the bot, then **Edit**.
 
 | Field | Meaning |
 |---|---|
-| Name, What it does | Shown on the cards. The team also uses the description to find the right bot. |
-| Picture | One of the eight pictures, or initials |
+| Name, What it does | The list shows them. The team also uses the description to find the right bot. |
+| Picture | One of eight pictures, or the initials |
 | Personality and rules (SOUL.md) | These words go into every request to this bot. If the text contains something that looks like a password or key, you can only change it in the file. |
-| Model | "Automatic" or a certain model. It applies to the next task. |
-| Access | Read-only, or may change files in its project folder. JeoBts still asks you before each task that may change files. It asks once per task, not once per file. |
+| Model | **Automatic** or one certain model. It counts from the next task on. |
+| Access | Read-only, or may change files in its project folder. JeoBts still asks you once before each task that may change files. |
 | Project folder for code | The folder in which the bot changes files, for example `~/projects/my-app`. If it is empty, the bot uses its working folder. |
-| Working folder | The bot starts here when it chats. Some agents can read the files in it. |
-| May use connected tools (MCP) while read-only | Lets a read-only bot use its connected tools |
+| Working folder | The bot starts here when it chats. Some AI programs can read the files in it. |
+| May use connected tools (MCP) while read-only | These tools can change things in other apps, even while the bot is read-only. |
 | Tools, Skills | Default, only the ones you choose, or none |
-| Extra skill folders | You can only stop using them here |
+| Extra skill folders | You can only stop using them here. |
 
-You see and change the two folders only on the computer that runs JeoBts, not on a paired device. The folder must exist. If a stored folder was renamed or its drive is not connected, the editor says so at the field. Your home folder itself, hidden folders, `~/Library`, system folders and the folder of JeoBts are refused, also when a link leads there. This is the same check as for `jbs edit <slug> --coding-workspace <folder>`. The folders of a bot with full access can only be changed in the terminal.
+A folder must exist. Your home folder itself, hidden folders, `~/Library`, system folders and the folder of JeoBts are refused, also when a link leads there.
 
-Full access can only be given in the terminal: `jbs edit <slug> --access full`. Be careful with it: a coding bot with full access does not ask before it changes files in its own coding folder when you give it work in the terminal. In the browser, in the team, in channels and in scheduled jobs it still asks. The picture and the personality can be set there too:
+Some things only work in the terminal, for example full access:
+
+```bash
+jbs edit helper --access full
+```
+
+Be careful with it: a coding bot with full access does not ask before it changes files in its own coding folder when you give it work in the terminal. In the browser, in the team, in channels and in scheduled jobs it still asks.
+
+The picture and the personality can be set there too:
 
 ```bash
 jbs edit helper --avatar memo --soul-file ./SOUL.md
 jbs edit helper --clear avatar
 ```
 
-If you close the editor with changes, it asks before it drops them.
+### New Group
 
-## Devices & Hosting
+In a group, several bots talk with you and with each other. Press **+** next to **Chats**, then **New group**. Give it a name, choose the members and press **Make the group**.
 
-This part is at the bottom of the **Providers & JEV** page (`5`). Here you save the public address of your tunnel, create pairing codes, see and remove your devices, and switch on scheduled jobs and channels in the background. It also shows how to install the page as an app.
+Only a bot that you call with `@` answers. Bots can call each other too. Under **Limits** you choose how far they may go before they stop and wait for you: 4 passes from bot to bot and 12 answers to one message at first.
 
-Only the computer that runs JeoBts can change these settings. [HOSTING.md](./HOSTING.md) explains each step and lists what a paired device may do.
+### Connect Slack or Discord
 
-## Recordings
+Press **+** next to **Chats**, then **Connect Slack or Discord**. Enter a name, the bot that answers, the channel ID and the name of the environment variable that holds the bot token.
 
-These recordings show the real page. In the first four and in the one from the phone, a stand-in program for the `codex` command writes the answers, not a real model, and nothing was sent to Slack.
+**Never type the token itself.** JeoBts only stores the name of the variable.
 
-![Bot Sessions page: a new session is created, the list is filtered by rooms, and the bots and rooms follow below](./assets/ui-orchestrator.gif)
+If only some people may ask the bot, enter their IDs under **Who may ask**. Empty means everyone in the channel.
 
-*Bot Sessions: your chats, rooms and channel sessions as cards. Create one, filter the list, or write from the card.*
+The new channel opens afterwards. Press its name and turn on **Answer new messages**. [CHANNELS.md](./CHANNELS.md) explains where to get the token, and which AIs may answer there.
 
-![Discord and Slack page: a Slack channel is connected, and its card says that the bot cannot answer there yet and what to do](./assets/ui-channels.gif)
+![Connecting a Slack channel: the form is filled in with the names of variables, the new channel opens, and About shows what is still missing](./assets/ui-channels.gif)
 
-*Discord & Slack: connect a channel with the names of environment variables. The card shows which variables are set, and why a bot cannot answer.*
+### Activity
 
-![Chat page: a question gets an answer, a second task waits for a confirmation, and then a room with several bots opens](./assets/ui-chat.gif)
+Everything you asked a bot to do.
 
-*Chat & Rooms: ask, confirm a task with **Require confirm** by pressing `[1]`, and switch to a room with several bots.*
+- **Waits for you** stands at the top: questions, plans of the team and skills to approve. Answer them right here.
+- Below, a search and the list **Show** help you to find older work: **All**, **Working**, **Waiting in line**, **Done**, **Failed**, **Stopped**, only the open bot, or **Team work**.
+- **Stop** ends work that is still going on.
 
-![Tasks page: a search narrows the list, and Inspect opens the details of a task](./assets/ui-tasks.gif)
+![Activity: a question is answered, the list shows only finished work, and one entry opens with its details](./assets/ui-tasks.gif)
 
-*Tasks & Queue: what waits for you comes first. Search, filter, and open **Inspect** for the details.*
+### Details, and How It Was Done
+
+A press on an entry in Activity opens **Details**: the answer or what went wrong, what you asked, which AI did it and how long it took, and every step.
+
+For work of the team, **How it was done** shows the plan, each part with its bot, the reason why that bot was picked, and the result. While it is still going on, **Cancel team work** ends it. [TEAM.md](./TEAM.md#why-was-this-bot-picked) explains this page.
+
+### Use on Your Phone
+
+This is the easiest way to JeoBts from your phone. You need the free app Tailscale on this computer and on the phone, signed in with the same account. It connects only your own devices. Your bots and files stay on this computer.
+
+1. Press **Use on your phone** below the list.
+2. Press **Connect my phone**. The page tells you if something is missing, and what to do.
+3. Point the camera of the phone at the code. JeoBts opens there and is signed in.
+
+A code connects one device and is valid for 5 minutes. A new one then appears by itself.
+
+![Use on your phone: Connect my phone is pressed, a QR code appears, and then the phone is connected](./assets/ui-phone.gif)
+
+Before you press the button, the page says that the name of this computer goes into a public list. That is so for every secure web address. Nobody can open JeoBts with the name alone. If the name tells too much, rename the computer in Tailscale first.
+
+Later the same page shows **Your devices**. **Remove** signs a device out at once. **Switch phone access off** closes the address for all of them.
+
+**Other ways to connect** has the rest: the address of another tunnel, a pairing code to type, how many days a device stays signed in, and what runs in the background. [HOSTING.md](./HOSTING.md) explains all of it. In the terminal, `jbs mobile` does the same as the button.
+
+### Settings
+
+**Settings** lists the pages below. Each row also says how things are, for example "OpenAI Codex is connected".
+
+#### AI Accounts
+
+One row for each AI, the connected ones first. Press a row to open it.
+
+- For an AI with a sign-in of its own, such as Codex or Claude Code, the row shows the command for the terminal. Run it, come back and press **Look again**.
+- For an AI with a key, choose where the key is: saved in JeoBts, or in an environment variable. A saved key stays on this computer and is never shown again. **Test** asks the AI once.
+- An AI on this computer, such as Ollama, needs no key.
+
+**Use as the default** makes an AI the first choice for all bots that are set to **Automatic**. **Use for ...** gives it to the open bot only. **Use all connected AIs** lets JeoBts choose among them.
+
+#### Team Page
+
+Here you turn the team on, choose the bot that leads it, and see its members. **Try it** shows who would take a request, without starting anything. Changes count only after you press **Save**. [TEAM.md](./TEAM.md) explains every setting.
+
+#### Slack and Discord
+
+One row for each channel. A press opens [About](#about-a-bot-a-group-or-a-channel). **Addresses for webhooks** are only needed if Slack or Discord should send messages to JeoBts by themselves.
+
+#### Look and Language
+
+- **Colours**: Light, Dark or Auto
+- **Layout**: Roomy or Compact
+- **Language**: English or Korean. At first the page follows your browser.
+- **Keys**: the list of [keys](#keys)
+
+#### Status
+
+Shows whether the page is connected, how many tasks run right now, and how many bots, groups and channels there are. **Load again** fetches everything anew.
+
+#### For Experts
+
+JeoBts works well without these four pages.
+
+**Skills**: ways of working that a bot suggests to keep. None is used before you tick **I have looked at it myself** and press **Approve**. Skills that were set aside can be restored.
+
+![Skills: a suggested skill is read, the box "I have looked at it myself" is ticked, and Approve is pressed](./assets/ui-skills.gif)
+
+**Memory**: what a bot stored as facts, and how large this memory is. **Go back to this** returns to an earlier state, after you confirm it a second time.
+
+![Memory: the numbers and the size of the memory of a bot, and the list of saved states](./assets/ui-ontology.gif)
+
+**Screen control**: the rules for bots that want to use a browser or the screen. It is off, and this version has no driver for it, so nothing is clicked for real. The page shows requests that were tested with `jbs evolve cua-eval`.
+
+![Screen control: it is off, and the numbers show how many requests were refused](./assets/ui-cua.gif)
+
+**JEV**: a small decision service that can run on your computer and give a second opinion. It is off at first.
+
+| Choice | What it does |
+|---|---|
+| **Off** | JEV is not asked. |
+| **Shadow** | JEV is asked, but its answer changes nothing. |
+| **Advisory** | The answer of JEV is taken into account. |
+| **Enforce** | JEV can stop an action, also when it does not answer. |
+
+This counts for all bots at once. The team has [a switch of its own](./TEAM.md#jev-an-optional-second-opinion).
+
+![JEV in Korean and in light colours: the choice changes from Off to Advisory, and the fold with the numbers opens](./assets/ui-jev-ko-light.gif)
+
+## The Small i
+
+An **i** beside a word explains it. Press it, and a bubble opens. Press it again, press somewhere else or use `Esc`, and it closes. It never opens by itself. Warnings that you must see are never hidden there.
+
+## Keys
+
+The number keys work while no field is being written in. On a computer, `Esc` leaves the message field.
+
+| Key | What it does |
+|---|---|
+| `1` | The list of chats |
+| `2` | Slack and Discord |
+| `3` | Back to the conversation |
+| `4` | Activity |
+| `5` | AI accounts |
+| `6` | Skills |
+| `7` | Memory |
+| `8` | Screen control |
+| `9` | Team |
+| `0` | Use on your phone |
+| `Esc` | One step back |
+| `Enter` | Send |
+| `Shift` + `Enter` | New line |
+
+In the list, the arrow keys move up and down and `Enter` opens a chat. The number keys do nothing together with `Ctrl`, `Alt`, `Cmd` or `Shift`, or while the open page has changes that are not saved.
+
+## On a Paired Phone
+
+You see the same chats as on the computer. **<** at the top left opens the list. The pages come up from the bottom, and the Back gesture closes them one by one.
 
 <p align="center">
-  <img src="./assets/ui-mobile-ko.gif" alt="JeoBts on a phone in Korean: a request in the chat with Jeo goes to three bots, and the final answer follows" width="320" />
+  <img src="./assets/ui-mobile-ko.gif" alt="JeoBts on a phone in Korean: a message to Jeo goes to the team, the answer follows, and the list of chats opens" width="320" />
 </p>
 
-*On a phone (`390×844`), in Korean: a request to the team, from the plan to the final answer.*
+From the phone you can write, start and stop work, answer questions, make groups, and pause or archive conversations. Changing files also works, in the folders that the bot already has.
 
-The next four are older. They were made before the Team page was added, with real signed-in agents (`agy-cli` / `claude-cli`), the local JEV gateway in `advisory` mode and real `jbs evolve cua-eval` receipts. Your menu shows one entry more, and **Providers & JEV** now starts with **Connect an AI**. The pointer dot marks clicks.
+These things need the computer that runs JeoBts:
 
-![JeoBts Skills HITL](./assets/ui-skills.gif)
+- adding, changing, pausing or removing a bot
+- the settings of the team, the AI accounts and the pages for experts
+- connecting or changing a channel, and posting in it
+- deleting a conversation, removing a group and connecting other devices
 
-*Skills HITL: real empty state (zero mock data) ready for owner-gated promotion and quarantine restore.*
+These pages say so at the top: "You can look here. Changes need the computer that runs JeoBts." If skills wait for you, Activity only shows how many there are.
 
-![JeoBts Providers and live JEV Routing in Korean bright Orca mode](./assets/ui-jev-ko-light.gif)
+On the phone, **Use on your phone** is called **This phone**. It shows how long the phone stays signed in, how to put JeoBts on the home screen, and **Remove this phone**.
 
-*Providers & JEV (bright Orca, KO): live logged-in OAuth CLI, API/local provider cards, and live local JEV `advisory` mode switcher & telemetry.*
+If the computer sleeps or Tailscale is off, the page says what it knows and connects again by itself.
 
-![JeoBts Knowledge and Ontology](./assets/ui-ontology.gif)
+## What the Page Stores
 
-*Knowledge & Ontology: real `kg.db` capacity meter, invariant checks, and drift monitoring (zero mock data).*
+Your chats are stored on the computer that runs JeoBts, not in the browser. The browser only keeps small things:
 
-![JeoBts Browser and CUA Gate](./assets/ui-cua.gif)
+| What | Until when |
+|---|---|
+| That you are signed in (a cookie that scripts cannot read, and a number that protects against foreign websites) | You sign out, or the sign-in ends |
+| Colours, layout, language, hidden steps | You clear the data of the website |
+| The chat that was open last, and which answers you have seen | You clear the data of the website |
+| Text that you have typed but not sent, with its options | You close the tab or sign out |
+| The look of the page (texts of the buttons, pictures), so that it opens while the computer is away | The next version replaces it |
 
-*Browser & CUA Gate: disabled by default, with real `100%` `Receipt v2` coverage (`2/2`) from `jbs evolve cua-eval` and both attempts `BLOCKED`.*
+Keys, tokens and answers of the bots are never stored there.
 
-## Security Model
+## Where Is ... Now?
+
+For people who know `0.0.4`:
+
+| In `0.0.4` | Now |
+|---|---|
+| The menu at the left, the bar at the bottom of the phone | The list of chats with three rows below it: Activity, Use on your phone, Settings |
+| Bot Sessions: the cards of the sessions | The list. Older conversations: the name at the top, **Earlier conversations** |
+| Create Session | The pencil. For a group or a channel: **+** next to **Chats** |
+| Bots: + Bot, Edit, Pause, Remove | **+** next to **Chats**, then **Add a bot**. The rest: the name at the top |
+| Discord & Slack | **+** next to **Chats** to connect, the name at the top of a channel for its settings |
+| Answer new messages (once) | The name of the channel, **Look for new messages now** |
+| Chat & Rooms, Room | The screen itself. A room is called a group. |
+| Chat / Coding Agent | **+** at the message field, **Change files in a project** |
+| Model, Thinking, Require confirm, Dry-run | **+** at the message field. The last two are called **Ask me before it starts** and **Test only**. |
+| /new Reset | The pencil. To hide old messages: the name at the top, **Hide older messages** |
+| Tasks & Queue, Needs you | **Activity** |
+| Inspect | **...** at the message, then **Details** |
+| Team | **Settings**, **Team** |
+| Starter bots | **+** next to **Chats**, then **Add a bot** |
+| Runs, Cancel run | **Activity**, **Show: Team work**, and **Cancel team work** |
+| Providers & JEV | **Settings**, **AI accounts** and **JEV** |
+| Set Primary, Sync to Router | **Use as the default** and **Use all connected AIs** in **AI accounts** |
+| Devices & hosting | **Use on your phone**. The address of another tunnel and the pairing code: **Other ways to connect** |
+| Skills HITL, Knowledge & Ontology, Browser & CUA Gate | **Settings**, **For experts**: **Skills**, **Memory**, **Screen control** |
+| LIVE, OBSERVER, DRY-RUN | **Settings**, **Status**. The conversation shows a line only when something is not normal. |
+| Light, Dark, KO, EN, Framed, Compact | **Settings**, **Look and language** |
+| Refresh | **Settings**, **Status**, **Load again** |
+
+The keys `1` to `9` open the same things as before. `0` is new.
+
+## For Developers
+
+The rest of this page is about the server behind the page: how it protects itself, its interface, and how it shares its data with the terminal.
+
+### Security Model
 
 | Layer | Enforcement |
 |---|---|
 | Connection budgets | Dedicated `MAX_SSE_CONNS = 16` budget, separate from `MAX_CONNS = 32` and `MAX_PROXY_CONNS = 16`, released via RAII drop guard on disconnect, error, or panic. |
 | Host, Origin & CSRF | Strict `Host` validation (DNS-rebinding protection), exact loopback `Origin` (`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`) or the one public `https` origin that you set, `Sec-Fetch-Site` check, and constant-time per-session `X-Jeo-Csrf-Token` header verification on every mutating `POST /api/ui/*` route (except `POST /api/ui/auth` and `POST /api/ui/pair`). External/lookalike/wrong-port `Origin` and missing/mismatched CSRF return HTTP `403`. Mutating routes reject `GET` with HTTP `405`. Zero wildcard `*` CORS. |
-| Public address & paired devices | Requests through the public origin reach only the Web UI, `/healthz` and the signed Slack and Discord webhooks; everything else returns `403 public_origin_forbidden`. While no public address is saved, a request that came through a tunnel or proxy gets `403 public_address_not_saved`, except for the signed webhooks. A paired device gets its own `jeo_ui_device` cookie (`HttpOnly; SameSite=Strict`, `Secure` on the public origin); SQLite keeps only the SHA-256 of its secret. Paired devices, and anybody who signs in on the public origin, may only make the changes listed in [HOSTING.md](./HOSTING.md#what-a-paired-device-may-do); all others return `403 owner_session_required`. |
-| Auth & session cookie | CSPRNG token (`getrandom`) printed once on startup and never stored, or your own token from `--token-env <VAR>` or `--token-file <path>` (compared in constant time). A sign-in with the token lasts 24 hours or until `JeoBts` stops. Accepts `Authorization: Bearer <token>` (invalid `Authorization` fails closed without falling back to cookie) or the `jeo_ui_session` cookie (`HttpOnly; SameSite=Strict; Path=/`) issued by `POST /api/ui/auth` so browser `EventSource` authenticates without URL tokens. Query-string `token`, `auth`, `api_key`, `api-key`, `x-api-key`, `apikey`, `access_token`, `authorization`, `bearer`, `jeo_ui_session`, `session`, and `key` are rejected with HTTP `400`. |
+| Public address & paired devices | Requests through the public origin reach only the Web UI, `/healthz` and the signed Slack and Discord webhooks; everything else returns `403 public_origin_forbidden`. While no public address is saved, a request that came through a tunnel or proxy gets `403 public_address_not_saved`, except for the signed webhooks. A paired device gets its own `jeo_ui_device` cookie (`HttpOnly; SameSite=Strict`, `Secure` on the public origin); SQLite keeps only the SHA-256 of its secret. Paired devices, and anybody who signs in on the public origin, may only write, start and stop work, answer questions, and make or change conversations and groups ([On a Paired Phone](#on-a-paired-phone)). Every other change returns `403 owner_session_required`. While **Only my Tailscale account** is on, a visitor with another account gets `403` for every path except the signed webhooks. |
+| Auth & session cookie | CSPRNG token (`getrandom`) printed once on startup, or your own token from `--token-env <VAR>` or `--token-file <path>` (compared in constant time). A token that JeoBts made is also in `~/.jeo-bot/ui-<port>.token`, readable only by you, so that `jbs mobile` finds the running JeoBts. `Ctrl+C` removes this file. A sign-in with the token lasts 24 hours or until `JeoBts` stops. Accepts `Authorization: Bearer <token>` (invalid `Authorization` fails closed without falling back to cookie) or the `jeo_ui_session` cookie (`HttpOnly; SameSite=Strict; Path=/`) issued by `POST /api/ui/auth` so browser `EventSource` authenticates without URL tokens. Query-string `token`, `auth`, `api_key`, `api-key`, `x-api-key`, `apikey`, `access_token`, `authorization`, `bearer`, `jeo_ui_session`, `session`, and `key` are rejected with HTTP `400`. |
 | Response headers | Applied to static, UI API, UI error, and SSE responses: `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`. (Malformed transport-level requests rejected before UI routing return minimal JSON errors.) |
 | Asset & payload safety | Embedded assets via `include_str!` (no external CDN/fonts/Node build), `textContent`-only DOM updates + `createElementNS` SVG icons (zero `innerHTML`/`outerHTML`/`insertAdjacentHTML`/inline JS/inline styles), ANSI / C1 / invisible & zero-width / BiDi (`is_invisible_or_bidi_char`) / OSC 52 stripping **before** `redact_secrets` (plus `redact_secrets_and_pii` on all self-evolving REST/SSE payloads while preserving exact 64-hex hash fields unless matching the active token), newline-split secret and active UI token redaction across REST and SSE, and rejection of active UI tokens before persisting config/task fields into `bot.json` or `state.db`. |
 
-## REST API
+### REST API
 
 All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (except `POST /api/ui/auth` and `POST /api/ui/pair`, which start a session).
 
 | Endpoint | Purpose |
 |---|---|
 | `POST /api/ui/auth` | Exchanges the access token for an `HttpOnly; SameSite=Strict; Path=/` `jeo_ui_session` cookie. |
-| `POST /api/ui/pair` | Exchanges a pairing code (`{code, label}`) for a `jeo_ui_device` cookie. `401` for a wrong, used or expired code, `429` after 10 attempts in a minute. |
+| `POST /api/ui/pair` | Exchanges a pairing code (`{code, label}`) for a `jeo_ui_device` cookie. `open` in the answer is the chat that came with the code, or `null`. `401` for a wrong, used or expired code, `429` after 10 attempts in a minute. |
 | `POST /api/ui/logout` | Ends the session and clears its cookie. On a paired device this also removes the device. |
-| `GET /api/ui/state` | Current dashboard snapshot (active bots, defaults, queue summary, runtime flags). |
+| `GET /api/ui/state` | Current state (bots, defaults, queue summary, runtime flags). Only the owner at this computer also gets `phone_needs_look`: `true` when phone access has a problem. |
 | `GET /api/ui/tasks` | Lists tasks with optional `?bot=<slug>&state=<state>&limit=<n>` filters. |
+| `GET /api/ui/tasks?conversation=<id>` | The tasks and team runs of one conversation, the newest first. See [below](#messages-of-one-conversation). |
 | `GET /api/ui/tasks/<id>` | Fetches task detail and correlated event history. |
 | `POST /api/ui/tasks` | Enqueues a new task (`201` with `task`), or starts a team run when the host takes the message to the team (`202` with `run`); honors `MAX_TASK_QUEUE_DEPTH = 64`, dry-run floor, router `--model` rejection, and confirmation risk gate. |
 | `POST /api/ui/tasks/<id>/confirm` | Executes an atomic `BEGIN IMMEDIATE` confirmation choice (`choice_index` is 0-based on the REST wire; Web UI buttons, CLI `tasks confirm`, and TUI `/confirm` all display 1-based `[1]`/`[2]`/`[3]` labels). |
 | `POST /api/ui/tasks/<id>/cancel` | Cancels a non-terminal task. |
 | `GET /api/ui/bots/<slug>` | Everything the bot editor shows, including the personality text. The folders are included only for the owner at this computer. |
 | `POST /api/ui/bots/<slug>/config` | Updates name, description, picture, personality, access, folders (`workspace`, `coding_workspace`), tools, skills, model/provider and `ThinkingLevel` (enforces router `--model` rejection and maps `#[serde(alias = "xhigh")]` to `max`). A refused folder answers `400` with `field` and `reason`. |
-| `POST /api/ui/bots/<slug>/reset-chat` | Advances the process-local UI display watermark (`/new` thread cutoff; not stored in `state.db`). Requires `X-Jeo-Csrf-Token`. |
+| `POST /api/ui/bots/<slug>/reset-chat` | Hides the older messages of the first conversation until JeoBts restarts. Nothing is deleted. |
 | `GET /api/ui/evolve/overview` | Aggregated self-evolving snapshot (JEV routing trace, bulkhead/circuit-breakers, RTK savings, idle P2 eval, ontology drift & ring-16 snapshots, `kg.db` vs `256 MiB`, `NeedsConfirm`/quarantined skills, CUA gate). Optional `?bot=<slug>`. |
 | `POST /api/ui/evolve/jev/mode` | CSRF-protected live JEV mode toggle (`off\|shadow\|advisory\|enforce`) updating `jev.json` and emitting SSE `evolve_update`. |
-| `GET /api/ui/orch` | Combined orchestrator bootstrap (`orch`, `backends`, `sessions`, `channels`, `rooms`, `ingress_paths`). |
+| `GET /api/ui/orch` | Everything for the list in one answer (`orch`, `backends`, `sessions`, `channels`, `rooms`, `ingress_paths`). |
 | `POST /api/ui/bots` | Creates a bot (`readonly` or `worktree-write`; `full` over HTTP returns `403`). Without a `slug` it is made from the name, and a number is added if that one is taken (`bot`, `bot-2`). A `slug` that you sent and that is taken answers `409`; an answer about the slug has `field` and `reason`. |
 | `POST /api/ui/bots/<slug>/pause` · `/remove` | Pauses/resumes or removes a bot (`409` if referenced by channels or sessions). Removing the host turns the team off. Removing a bot that has led team runs deletes those runs, even if another bot is the host now. The page says so before it asks a second time. |
 | `GET\|POST /api/ui/sessions` | Lists or creates persistent `bot_sessions` (`direct\|room\|discord\|slack`). |
-| `POST /api/ui/sessions/<id>/update` · `/delete` · `/dispatch` | Updates, deletes, or dispatches a prompt (`direct` task, async `room` post, or Discord/Slack `send`/`ask_and_send`/`poll_once`). A paused or archived session returns `409`. Discord/Slack actions from a paired device or the public address return `403`. |
+| `POST /api/ui/sessions/<id>/update` · `/delete` · `/dispatch` | Updates, deletes, or dispatches a prompt (`direct` task, async `room` post, or Discord/Slack `send`/`ask_and_send`/`poll_once`). A paused or archived session returns `409`. Discord/Slack actions from a paired device or the public address return `403`. Deleting a session does not delete its tasks: they keep their `session_id`, stay in `GET /api/ui/tasks`, and appear in no conversation of the page. |
 | `GET\|POST /api/ui/channels` | Lists (with env readiness, cursor, audit, live listener state) or adds Discord/Slack channels (env-var names only). `problems` lists the bots that cannot answer there and why; it is empty when all is well. |
 | `POST /api/ui/channels/<name>/update` · `/remove` · `/test` · `/send` · `/reset-cursor` | Cursor-preserving in-place update, remove, probe test, outbound send, and cursor reset. |
 | `POST /api/ui/channels/<name>/listen/start` · `/listen/stop` | Starts or stops a cancellable background `channel_listen_with_stop` polling thread. |
-| `GET\|POST /api/ui/rooms` · `GET /api/ui/rooms/<id>` | Lists, creates, and inspects multi-bot rooms (`room`, `messages`, `handoffs`). |
+| `GET\|POST /api/ui/rooms` · `GET /api/ui/rooms/<id>` | Lists, creates, and inspects multi-bot rooms (`room`, `messages`, `handoffs`). The page calls them groups. A room in a list has `last_message` with `sender`, `text` (one line, at most 120 characters) and `created_at`, or `null`. |
 | `POST /api/ui/rooms/<id>/post` · `/stop` · `/remove` | Async per-room FIFO post (`202`), stop, which also ends the agents at work, and guarded removal (`409` if bound to a channel). |
 | `GET /api/ui/team` | Team settings, members with their state, starter bots, JEV state, report and the newest runs. |
 | `POST /api/ui/team/config` | Saves the team. `409` if somebody else saved it in the meantime. |
@@ -310,7 +487,9 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `GET /api/ui/team/runs/<id>` · `POST .../approve` · `POST .../cancel` | Reads, approves or cancels a run. |
 | `POST /api/ui/team/runs/<id>/items/<n>/resolve` · `/worker` | Answers a question about a part, or records which bot would have been right. |
 | `GET /api/ui/hosting` | Public address, devices and service state. A paired device sees only itself in the list. |
-| `POST /api/ui/hosting/config` · `/pair-code` | Saves the hosting settings, or creates a pairing code. Only on the computer that runs `JeoBts`. A refused setting answers `400` with a `reason`. |
+| `POST /api/ui/hosting/config` · `/pair-code` | Saves the hosting settings, or creates a pairing code (`code`, `url`, `qr`, `expires_at`). With `{"open": {"key": "bot:jeo"}}` the new device opens that chat first. Only on the computer that runs `JeoBts`. A refused setting answers `400` with a `reason`. |
+| `GET /api/ui/hosting/phone` | Phone access through Tailscale: `state` (for example `ready`, `on`, `not_installed`), the address, and what the owner has to do next. Only for the owner at this computer. |
+| `POST /api/ui/hosting/phone/start` · `/stop` | Switches phone access on or off. Starting needs the name that the `GET` returned, for example `{"name": "my-mac.example.ts.net"}`. It answers `202`; ask with `GET` until the state changes. `replace` is needed when another address is saved. |
 | `POST /api/ui/hosting/devices/<id>/revoke` | Removes a device. A paired device can only remove itself. |
 | `GET /api/ui/evolve/jev` | JEV routing decisions, bulkhead/breaker state, `Receipt v2` audit entries, RTK compression summary, and idle-only P2 eval counters. |
 | `GET /api/ui/evolve/ontology` | Ontology type/predicate/entity/edge counts, drift ratio, `drift_halted` status, invariant violations, `kg.db` size vs `256 MiB`, and ring-16 snapshots. |
@@ -331,40 +510,48 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `POST /api/ui/agents/sync-router` | CSRF-protected non-destructive sync of logged-in CLI agents and models into `router.json` (`default` and `coding` profiles). |
 | `POST /api/ui/code` | CSRF-protected Coding Agent runner (`bot`, `prompt`, optional `agent`, `model`, `workspace`, `thinking`, `dry_run`, `parent_task_id`). Enforces `validate_coding_workspace_path`, `ToolGate`, and `Receipt v2`; always ignores client-supplied `confirm_owner` and requires HITL confirmation (`NeedsConfirm` `[1]`/`[2]`/`[3]`) on **every** HTTP-origin non-dry-run coding run (even on `full` bots; setting `role=coding` on `full` bots over HTTP is forbidden with `403`). Raw host workspace paths are redacted in REST/SSE responses and `bot_audit_events`. |
 
+#### Messages of One Conversation
+
+`GET /api/ui/tasks?conversation=<id>&before=<next>&limit=<n>` reads one conversation. `<id>` is the id of a session (`sess-...`), or `bot:<slug>` for the first conversation of a bot. `limit` goes up to 200 and is 50 if it is missing. A paired device may read this too.
+
+```json
+{ "tasks": [], "runs": [], "more": false, "counts": {} }
+```
+
+- `tasks` and `runs` (the work of the team) come together, the newest first. The parts of a run are not listed again under `tasks`.
+- If `more` is `true`, send the value of `next` as `before` to get older ones.
+- A run has its whole request, answer and error. Texts of its parts longer than 2,000 characters are cut, and the run has `"cut": true`. `GET /api/ui/team/runs/<id>` has everything.
+- `400` comes with `invalid_conversation`, `invalid_before`, or `conversation_filter_alone` when `bot` or `state` is there too.
+
+#### The CSRF Header
+
 All mutating `POST /api/ui/*` routes except `POST /api/ui/auth` and `POST /api/ui/pair` require the per-session `X-Jeo-Csrf-Token` header. Browsers get it from `POST /api/ui/auth` or `POST /api/ui/pair` and keep it in `localStorage`, so that a reload needs no new sign-in. It is worthless without the `HttpOnly` cookie. `GET /api/ui/state` returns it only to clients that send the bearer token.
 
-## SSE Live Stream
+### SSE Live Stream
 
 `GET /api/ui/events` (optional validated `?bot=<slug>` query scoping `snapshot.evolve` and `evolve_update` to the selected bot; invalid slug returns `400`, unknown bot returns `404`) streams server-sent events with automatic exponential-backoff reconnection in the browser:
 
 - Event types: `snapshot` (includes `evolve`, `orch`, `backends`, `sessions`, `channels`, `rooms`, `team`, `ingress_paths`), `task_update`, `needs_confirm`, `bot_update`, `orch_update` (sessions, channels, rooms and team), `evolve_update` (includes `bot`), `ping`.
-- Switching bots in the SPA closes the prior `EventSource`, reconnects `/api/ui/events?bot=<slug>`, and ignores any `evolve_update` whose `payload.bot !== state.selectedBot`.
+- When you open a chat with another bot, the page closes the stream and opens `/api/ui/events?bot=<slug>` for the new bot. It ignores an `evolve_update` of another bot.
 - Uses short SQLite WAL reads only (`state.db` and `kg.db` handles are dropped strictly before writing frames or sleeping).
 - Checks session validity before every emitted frame (including `evolve_update`) so logout immediately closes active cookie SSE streams.
 - Performs non-blocking disconnect detection so closed tabs promptly release their `MAX_SSE_CONNS` slot.
 
-## Dedicated Self-Evolving & JEV Views (EN/KO, Dark/Light)
+### How Prompts Reach the AI Programs
 
-Each control-plane surface owns a dedicated full-width view in the left sidebar (`5`–`8`), built with `textContent`-only bilingual DOM updates, native `<progress>` meters, and clickable truncated SHA-256 / receipt hash pills:
-1. **Skills HITL (`6`)**: `NeedsConfirm` promotion/retirement cards with explicit `owner_confirmed` checkbox (keyed by `decision:<bot>:<skill>:<content_sha256>` / `restore:<bot>:<batch>:<content_sha256>` so hash changes reset confirmation), `content_sha256` & on-disk hash mismatch warning, lint findings, visual eval progress bars (`d3_stage2_preserved_bps`, `rubric_score_bps`, `comparative_delta_bps`, `passed`, `jev_receipt_sha256`), quarantine grace days, `can_approve_promote`/`can_approve_retire` gating, Approve/Reject/Defer buttons, `.quarantine/` Restore cards, and registered skills inventory table.
-2. **Knowledge & Ontology (`7`)**: `drift_halted` alert banner, KPI stat cards (types, predicates, entities, edges, drift score), `kg.db` capacity `<progress>` bar vs `256 MiB` (`max_page_count = 65536`), invariant violations, and Ring-16 snapshots with **inline two-step Rollback confirmation** before firing CSRF POST rollback.
-3. **Providers & JEV (`5`)**: starts with **Connect an AI**, which combines **OAuth CLI Providers** (`[OAuth]` badges, managed account switcher [`applies_to_direct_cli: true`], separate masked Orca host selector [`applies_to_direct_cli: false`], `Refresh Providers` / `Sync to Router`) and **API & Local Providers** (`openai`, `anthropic`, `gemini`, `openrouter`, `ollama`, `llama-cpp`, `vllm` glass cards with curated+custom model ID input, 3-option auth selector `Local (keyless)` / `Stored API Key` / `Env Var` for `llama-cpp` and `vllm`, Stored API Key `0600` password field OR env-var name, SSRF-validated base URL, `Save` / `Test Saved` / `Use for the selected bot` / `Set Primary` / `Remove`; raw API keys are never echoed or stored in browser storage), plus runtime mode hero, RTK compression savings hero, bulkhead & idle-only P2 eval cards, per-backend circuit-breaker pills, Recent Routing Decisions table, and `Receipt v2` audit entries.
-4. **Browser & CUA Gate (`8`)**: disabled-by-default opt-in safety hero for live-wired policy/gate evaluation (`jbs evolve cua-eval` & `/rpc` `cua.evaluate`; no external OS GUI driver is shipped), honest `Receipt v2` coverage (`0/0` when unevaluated), allowed/denied/`needs_confirm` KPI cards, guardrails summary, and recent denial log.
+- The model list of the page comes from `GET /api/ui/providers`. A choice is stored as `router:<profile>`, `agent:<kind>/<model>` for a program with a sign-in of its own, or `pinned:<provider>/<model>` for a provider with a key and for a local model. Programs without a sign-in are left out.
+- `router:<profile>` as the setting of a bot lives only as long as JeoBts runs. As the choice of a conversation it is stored.
+- `opencode` can only change files. It has no verified read-only mode, so it does not answer messages.
+- **What other programs on this computer can see**: `claude`, `codex`, `pi` and `jeo chat` get the prompt through **stdin**. Programs that cannot do that without a terminal get it as an **argument** (`agy` with `-p=<prompt>`, `jeo launch`, `gemini -p`, `opencode run -- <prompt>`), and arguments are visible in `ps`. Do not put secrets into prompts for these programs.
 
-### Dynamic OAuth & API Model Picker & Coding Agent Composer
-
-- **Mode / Model Picker**: dynamically populated from `GET /api/ui/providers` alongside router profiles (`router:*`), grouping logged-in CLI models as **`OAuth Models [OAuth]`** (`agent:<kind>/<model>`) and configured API/local provider models (default + custom + curated) as **`API & Local Models [API/Local]`** (`pinned:<provider>/<model>`), plus configured routes and `Custom pinned…`. Signed-out agents remain visibly locked and are excluded from live selection. `opencode` is **Coding-role only** (`supports_chat: false`) because it exposes no verified read-only/no-shell chat flag.
-- **Chat ↔ Coding Agent Role Switch**: toggle the composer between **Chat** (`POST /api/ui/tasks`) and **Coding Agent** (`POST /api/ui/code`) with a workspace path input and `Dry-run` toggle. Dry-run renders the planned command preview and `Receipt v2` hash inline; write-capable runs surface a `NeedsConfirm` `[1]`/`[2]`/`[3]` HITL confirmation card (naming the exact `agent`, `model`, and redacted workspace) over SSE.
-- **CLI Prompt Transport (stdin vs argv)**: `claude`, `codex`, `pi`, and `jeo chat` pass prompts via **stdin**; adapters whose installed CLIs do not support stdin in headless mode pass prompts in **argv** (`agy` via `-p=<prompt>`, `jeo launch`, `gemini -p`, `opencode run -- <prompt>`), so avoid placing raw secrets in prompts passed to argv-based CLIs (visible in local `ps`).
-
-## Live Sync with `jbs tui` & `state.db` v11
+### Live Sync with `jbs tui` & `state.db` v11
 
 `jbs ui` and `jbs tui` share SQLite WAL `state.db` at `SCHEMA_VERSION = 11` (sessions, tasks, team runs and paired devices; isolated from `kg.db` v1) for live cross-surface visibility and execution:
 
 - **Dry-run isolation (`only_dry_run`)**: a `--dry-run` executor claims only tasks persisted with `--dry-run`, leaving live queued tasks untouched in `queued`.
 - **Atomic claim + lease**: task claims and leases are acquired atomically inside SQLite `BEGIN IMMEDIATE` transactions.
 - **Orderly stop & periodic stale-task recovery**: on macOS and Linux, `Ctrl+C` or `SIGTERM` makes `jbs ui` stop taking new requests, wait up to 10 seconds for open ones and up to 10 seconds for its running tasks, and then cancel what is left. Work owned by another executor is not touched. A second `Ctrl+C` exits at once, and so does any stop on Windows. Tasks left `running` by a sudden exit are cleaned up by the periodic dead-PID / expired-lease check of the next running `TaskExecutor`.
-- **Bidirectional TUI sync**: a running `jbs tui` polls `latest_task_event_id` (~500 ms) via short SQLite WAL reads and refreshes tasks plus the `NeedsConfirm` inbox when the watermark advances, so tasks and confirmation requests created in the Web UI appear automatically without manual `/tasks` refresh.
-- Note: per-bot router profile overrides selected in the UI and `/new` `reset_after_task_id` display watermarks are process-local UI state (not persisted in `state.db`).
+- **Both ways**: a running `jbs tui` polls `latest_task_event_id` (~500 ms) via short SQLite WAL reads and refreshes tasks plus the `NeedsConfirm` inbox when the watermark advances, so tasks and confirmation requests created in the Web UI appear automatically without manual `/tasks` refresh.
+- Not stored in `state.db`: a router profile such as **Fast** as the setting of a bot, and what **Hide older messages** hides (`reset_after_task_id`). Both are gone after a restart.
 
 > Note: Task state/queue bounds mirrored with `rattle/crates/task_fsm` are verified via static parity checks and Rust tests; `rattleCompilerExecuted: false` on macOS `arm64`.
