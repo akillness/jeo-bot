@@ -80,8 +80,6 @@
   function buildAiRow(item) {
     const row = el("details", "page-fold ai-row");
     row.setAttribute("name", "ai");
-    row.setAttribute("tabindex", "-1");
-    row.setAttribute("data-action", "ai-row:" + item.key);
     if (item.api) {
       row.setAttribute("data-provider-card", item.id);
       row.setAttribute("data-provider-available", item.on ? "1" : "0");
@@ -92,7 +90,8 @@
     head.appendChild(el("span", "ai-name", item.name));
     head.appendChild(el("span", "ai-state"));
     row.appendChild(head);
-    row.appendChild(state.isOwner ? (item.api ? buildApiProviderCard(item.api) : buildOAuthAgentCard(item.agent, state.agents)) : buildAiFacts(item));
+    // Not on the row itself: Tab would go past everything in it.
+    row.appendChild(holdFocus(state.isOwner ? (item.api ? buildApiProviderCard(item.api) : buildOAuthAgentCard(item.agent, state.agents)) : buildAiFacts(item), "ai-form:" + item.key));
     row.addEventListener("toggle", function () {
       if (!row.open) {
         if (aiUi.open === item.key) aiUi.open = "";

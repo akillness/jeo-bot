@@ -36,8 +36,8 @@
   border-radius: 0;
 }
 
-.ai-row:focus-visible {
-  outline-offset: -2px;
+.ai-body:focus-visible {
+  border-radius: 10px;
 }
 
 .ai-row[open] > .page-fold-head {

@@ -166,7 +166,7 @@ test("a key that is being typed for an AI stays while live data arrives", () => 
   let held = true;
   const { page, texts } = pageParts([
     ...BASICS, ...LISTS, "patchApiProvidersGrid", "aiRows", "aiName", "agentList", "findAiRow", "paintAiState", "buildAiRow", "buildApiProviderCard", "makeTextInput", "keySource",
-    "saveProviderDraft", "makeField", "buildProviderActions", "isAiRowHeld"
+    "saveProviderDraft", "makeField", "buildProviderActions", "isAiRowHeld", "holdFocus"
   ], {
     ...lists(), state, aiUi: { open: "", order: [], layer: null }, dom: { agentsRouterSection: box }, isCardHeld: () => held, holdsBubble: () => false,
     getSelectedBotObj: () => null, addName: () => null, isTerminalState: () => true
@@ -180,6 +180,7 @@ test("a key that is being typed for an AI stays while live data arrives", () => 
   assert.equal(box.children[0], row, "a row that is in use is not built again");
   assert.equal(box.querySelector(".ai-state").textContent, texts.aiOn, "but it says how the AI stands now");
   assert.equal(state.dirty.page, true, "the rest comes later");
+  assert.equal(row.getAttribute("tabindex"), null, "Tab would go past the whole row");
   held = false;
   page.patchApiProvidersGrid(box, page.aiRows(), "");
   assert.notEqual(box.children[0], row);
