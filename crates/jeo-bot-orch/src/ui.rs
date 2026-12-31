@@ -3137,7 +3137,8 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
     }
     let peer_is_loopback = stream.peer_addr().is_ok_and(|a| a.ip().is_loopback());
 
-    let turn = once::key(method, path, headers).map(|key| ui_state.once.turn(key, stream));
+    let turn =
+        once::key(method, path, headers, &auth_kind).map(|key| ui_state.once.turn(key, stream));
     match &turn {
         Some(once::Turn::Again(first)) => {
             return write_ui_bytes(
