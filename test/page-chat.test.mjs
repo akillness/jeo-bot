@@ -432,7 +432,7 @@ function historyPage(pages, more = {}) {
   };
   const runs = [];
   const { page } = pageParts([
-    ...BASICS, "applySnapshot", "upsertTask", "historyOf", "takeLive", "newerRun", "runStamp", "isSameStep", "hasHistory", "openHistory", "historyPath", "loadConversation",
+    ...BASICS, "applySnapshot", "upsertTask", "historyOf", "takeLive", "newerRun", "runStamp", "isSameStep", "runStep", "hasHistory", "openHistory", "historyPath", "loadConversation",
     "askNewest", "putNewest", "loadOlder", "tryHistoryAgain", "taskById", "runById", "isTeamTask", "isChannelTask", "isTerminalState", "resolveComposerParentId"
   ], {
     state, HISTORIES_KEPT: 5, HISTORY_PAGE: 50, HISTORY_AGAIN_MS: 10000, wholeRuns: new WeakSet(),

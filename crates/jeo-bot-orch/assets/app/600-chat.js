@@ -362,10 +362,12 @@
     return el("div", "msg-error", t(keys[0] === "teamNoAi" ? "noAiPhone" : keys[0]));
   }
 
-  /* The owner stopped it with a button of this page: that says nothing new. */
+  /* Why something was stopped. "" when the owner did it: that says nothing new. Only whole sentences:
+     "Files may have changed" after such a word has to be read. */
   function stopReason(error) {
-    const own = ["cancelled via confirmation choice", I18N.en.reasonCancelledUi, I18N.ko.reasonCancelledUi, I18N.en.teamCancelReason, I18N.ko.teamCancelReason];
-    return own.indexOf(error) >= 0 ? "" : safeStr(error);
+    const text = safeStr(error);
+    const own = [I18N.en.reasonCancelledUi, I18N.ko.reasonCancelledUi, I18N.en.teamCancelReason, I18N.ko.teamCancelReason];
+    return own.indexOf(text) >= 0 || /^cancelled (from (TUI|REPL)|via confirmation choice|by the submitter|before execution|during eval)$/.test(text) ? "" : text;
   }
 
   /* "Test only", as it was sent or as it was answered. */

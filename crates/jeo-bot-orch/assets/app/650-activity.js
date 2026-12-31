@@ -902,12 +902,6 @@
     return label ? tf("detChosen", { choice: confirmChoiceText(label) }) : "";
   }
 
-  /* Why it was stopped. "" when the owner did it: that is no news, and nothing went wrong. */
-  function stopReason(task) {
-    const text = safeStr(task.error_text);
-    return /^cancelled (from|by|via|before|during) /i.test(text) || text === I18N.ko.reasonCancelledUi ? "" : text;
-  }
-
   /* The parts of the page. Each one is built again only when it shows something else. */
   function detailParts(task) {
     const events = state.taskEventsById.get(task.id) || [];
@@ -921,7 +915,7 @@
       parts.push({ key: "answer", sig: [task.result_text], build: function () { return makeSection(t("detAnswer"), el("div", "msg-body det-text", safeStr(task.result_text))); } });
     }
     const stopped = task.state === "cancelled";
-    const why = stopped ? stopReason(task) : safeStr(task.error_text);
+    const why = stopped ? stopReason(task.error_text) : safeStr(task.error_text);
     if (why) {
       parts.push({ key: "why", sig: [why, stopped], build: function () {
         return stopped ? makeSection(t("detStopped"), el("div", "msg-body det-text", why)) : makeSection(t("detError"), makeErrorNote(why));
