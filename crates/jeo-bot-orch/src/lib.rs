@@ -11,8 +11,9 @@ mod ui;
 
 pub use proxy_key::{load_or_create_proxy_key, proxy_key_path, rotate_proxy_key, PROXY_KEY_FILE};
 pub use ui::{
-    bind_ui_server, serve_ui_forever, serve_ui_with, serve_ui_with_listener, UiServeConfig,
-    DEFAULT_UI_PORT, MAX_SSE_CONNS, UI_CSP_HEADER, UI_CSRF_HEADER_NAME, UI_SESSION_COOKIE_NAME,
+    bind_ui_server, phone::ui_token_path, serve_ui_forever, serve_ui_with, serve_ui_with_listener,
+    UiServeConfig, DEFAULT_UI_PORT, MAX_SSE_CONNS, UI_CSP_HEADER, UI_CSRF_HEADER_NAME,
+    UI_SESSION_COOKIE_NAME,
 };
 
 use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator, BotsError, CancelToken};
@@ -707,7 +708,9 @@ pub fn serve_with(home: BotHome, cfg: ServeConfig, host: HostOptions) -> Result<
             host.shutdown,
             Some(token.clone()),
         );
-        runtime.ui = Some(Arc::new(ui_state.with_public_origin(public)));
+        let ui_state = Arc::new(ui_state.with_public_origin(public));
+        ui::phone::look_at_start(&home, &ui_state);
+        runtime.ui = Some(ui_state);
         return serve_with_runtime(home, listener, token, cfg.rate_limit_per_min, None, runtime);
     }
     runtime.public_origin = Arc::new(public);
@@ -947,6 +950,7 @@ fn serve_with_runtime(
         }
         if let Some(ref ui_state) = runtime.ui {
             ui_state.shutdown_channel_listeners();
+            ui_state.phone.finish();
         }
         // Dropping `pool` closes the bounded queue and joins all background channel workers.
         drop(pool);
@@ -1302,9 +1306,9 @@ fn handle_connection(
 
     // The public origin reaches the Web UI, /healthz and signed webhooks. Nothing else, whatever
     // credential the request carries.
-    if runtime.public_origin().is_public_request(&headers)
-        && !ui::hosting::is_public_route(method, path)
-    {
+    let public = runtime.public_origin();
+    let is_public = public.is_public_request(&headers);
+    if is_public && !ui::hosting::is_public_route(method, path) {
         let payload = if is_proxy_route {
             proxy::proxy_error_payload(
                 path,
@@ -1316,6 +1320,12 @@ fn handle_connection(
             json!({ "error": "public_origin_forbidden" })
         };
         return write_http_json_and_close(&stream, 403, "Forbidden", &payload, None, false);
+    }
+
+    // Before anything that answers or counts, so that a stranger in the network of the owner
+    // neither learns what runs here nor uses up the attempts of the owner.
+    if is_public && ui::hosting::visitor_refused(public, method, path, &headers) {
+        return ui::hosting::refuse_visitor(&stream, &headers, runtime.drain_deadline);
     }
 
     // Unauthenticated liveness probe (never reads request body, never rate-limited)

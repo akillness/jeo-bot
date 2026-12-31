@@ -68,6 +68,7 @@ mod chat_links;
 mod host_loops;
 pub(crate) mod hosting;
 mod page_files;
+pub(crate) mod phone;
 pub(crate) mod reader;
 pub(crate) mod static_assets;
 pub(crate) mod team;
@@ -210,6 +211,7 @@ enum UiAuthKind {
 struct StreamAuth {
     who: UiAuthKind,
     address: Option<String>,
+    visitor: hosting::Visitor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,6 +346,7 @@ pub(crate) struct UiServerState {
     pub(crate) active_token_scrub: Option<String>,
     pub(crate) agent_bins: AgentBinaryOverrides,
     pub(crate) hosting: hosting::HostingState,
+    pub(crate) phone: phone::Phone,
     /// Stops agents that answer outside of tasks: rooms, channels, schedules, requests.
     pub(crate) work: CancelToken,
 }
@@ -397,6 +400,7 @@ impl UiServerState {
             active_token_scrub,
             agent_bins,
             hosting: hosting::HostingState::default(),
+            phone: phone::Phone::from_env(),
             work: CancelToken::new(),
         }
     }
@@ -583,7 +587,10 @@ impl UiServerState {
     }
 
     fn is_sse_auth_still_valid(&self, auth: &StreamAuth) -> bool {
-        if auth.address.is_some() && auth.address != self.hosting.public.current() {
+        let public = &self.hosting.public;
+        if auth.address.is_some()
+            && (auth.address != public.current() || public.shuts_out(&auth.visitor))
+        {
             return false;
         }
         match &auth.who {
@@ -727,6 +734,10 @@ pub fn serve_ui_with(
             "live"
         }
     );
+    // `jbs mobile` finds a token there that nobody else knows. It goes away with this server.
+    let _token_file = generated
+        .then(|| phone::TokenFile::write(&home, addr.port(), &token))
+        .flatten();
     if generated {
         eprintln!("Auth token (printed once): {token}");
     } else if let Some(ref env_name) = cfg.token_env_name {
@@ -759,6 +770,7 @@ pub fn serve_ui_with(
         )
         .with_public_origin(public),
     );
+    phone::look_at_start(&home, &ui_state);
     let host_loop = (executor.is_some() && !cfg.dry_run)
         .then(|| host_loops::spawn(home.clone(), Arc::clone(&ui_state)))
         .flatten();
@@ -2488,6 +2500,8 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
             | "/api/ui/evolve/skills/restore"
             | "/api/ui/hosting/config"
             | "/api/ui/hosting/pair-code"
+            | phone::START
+            | phone::STOP
     ) || (path.starts_with("/api/ui/hosting/devices/") && path.ends_with("/revoke"))
         || (path.starts_with("/api/ui/tasks/")
             && (path.ends_with("/confirm") || path.ends_with("/cancel")))
@@ -2535,6 +2549,8 @@ fn is_post_only_route(path: &str) -> bool {
             | "/api/ui/evolve/skills/restore"
             | "/api/ui/hosting/config"
             | "/api/ui/hosting/pair-code"
+            | phone::START
+            | phone::STOP
     ) || (path.starts_with("/api/ui/hosting/devices/") && path.ends_with("/revoke"))
         || (path.starts_with("/api/ui/bots/")
             && (path.ends_with("/config")
@@ -2573,6 +2589,7 @@ fn is_get_only_evolve_route(path: &str) -> bool {
             | "/api/ui/evolve/skills"
             | "/api/ui/evolve/cua"
             | "/api/ui/hosting"
+            | phone::STATUS
     ) || path
         .strip_prefix("/api/ui/rooms/")
         .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
@@ -2623,7 +2640,12 @@ fn write_ui_reject_and_drain(
     s.write_all(&body)?;
     s.flush()?;
     let _ = stream.shutdown(Shutdown::Write);
+    drain(stream, drain_deadline);
+    Ok(())
+}
 
+/// Reads for a moment what the caller still sends, so that the answer gets through.
+fn drain(stream: &TcpStream, drain_deadline: Duration) {
     let deadline = Instant::now() + drain_deadline.min(Duration::from_millis(150));
     let mut drained = 0usize;
     let mut buf = [0u8; 4096];
@@ -2644,7 +2666,6 @@ fn write_ui_reject_and_drain(
             Err(_) => break,
         }
     }
-    Ok(())
 }
 
 fn respond_ui_unauth_rate_limited(
@@ -3029,6 +3050,7 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         let auth = StreamAuth {
             who: auth_kind,
             address: public_address.filter(|_| public),
+            visitor: hosting::Visitor::of(headers),
         };
         return handle_ui_sse(
             home, stream, runtime, active_sse, conn_guard, ui_state, auth, sse_bot,
@@ -3123,7 +3145,17 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             server_token,
         ),
         ("POST", "/api/ui/hosting/pair-code") => {
-            hosting::handle_pair_code(stream, ui_state, server_token)
+            hosting::handle_pair_code(home, stream, ui_state, &body, server_token)
+        }
+        (_, phone::STATUS | phone::START | phone::STOP) => {
+            let answer = if caller.is_owner() && peer_is_loopback {
+                // For a program with the bearer token, as in `/api/ui/state`.
+                let csrf = matches!(auth_kind, UiAuthKind::Bearer).then_some(expected_csrf);
+                phone::answer(home, ui_state, path, &body, csrf)
+            } else {
+                Err(phone::Refusal::not_here())
+            };
+            phone::write(stream, answer, server_token)
         }
         ("POST", p) if p.starts_with("/api/ui/hosting/devices/") => {
             let id = p["/api/ui/hosting/devices/".len()..]
@@ -3144,6 +3176,10 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
                         obj.insert("csrf_header".to_string(), json!("X-Jeo-Csrf-Token"));
                         // A paired device hides what only the computer with JeoBts may change.
                         obj.insert("is_owner".to_string(), json!(caller.is_owner()));
+                        if caller.is_owner() && peer_is_loopback {
+                            let needs_look = ui_state.phone.needs_look();
+                            obj.insert("phone_needs_look".to_string(), json!(needs_look));
+                        }
                     }
                     write_ui_json_scrub(stream, 200, "OK", &v, &[], Some(server_token))
                 }
@@ -11923,6 +11959,7 @@ mod tests {
     mod page_pins_live;
     mod page_pins_pages;
     mod page_static;
+    mod phone_http;
     mod team_demo;
     mod team_http;
     mod team_page;
