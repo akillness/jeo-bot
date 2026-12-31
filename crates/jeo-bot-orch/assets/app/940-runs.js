@@ -30,24 +30,71 @@
     return Boolean(task && task.execution_options && task.execution_options.delegation);
   }
 
+  /* The newest work on page "team": a row for each. What waits for an answer is the whole card. */
   function renderTeamRuns(mine) {
     byId("team-runs-title").textContent = t("teamRuns");
     const runs = teamRunList();
     const box = byId("team-runs");
-    if (!mine && isTeamHeld(box)) { state.dirty.team = true; return; }
     const empty = byId("team-runs-empty");
     empty.hidden = runs.length > 0;
     empty.textContent = t("teamRunsEmpty");
-    // Open runs, and runs the owner just acted on, are never hidden behind "Show all".
-    const shown = teamUi.allRuns ? runs : runs.filter(function (run, at) {
+    const more = byId("team-runs-more");
+    // Open work, and what the owner just acted on, is never left out.
+    const shown = runs.filter(function (run, at) {
       return at < TEAM_RUNS_SHOWN || isRunOpen(run) || teamUi.open.has("acted:" + run.id);
     });
-    reconcileChildren(box, shown, function (run) { return "run:" + run.id; }, function (run) { return runSig(run, "team"); }, function (run) {
-      return buildRunCard(run, "team");
+    more.hidden = shown.length === runs.length;
+    more.textContent = t("teamRunsMore");
+    if (!mine && isTeamHeld(box)) { state.dirty.team = true; return; }
+    shown.filter(runWaits).forEach(function (run) { askWholeRun(run.id, run); });
+    reconcileChildren(box, shown, function (run) { return "run:" + run.id; }, function (run) {
+      return runWaits(run) ? runSig(run, "team") : workSig(run);
+    }, function (run) {
+      return runWaits(run) ? buildRunCard(run, "team") : buildWorkRow(run);
     });
-    const more = byId("team-runs-more");
-    more.hidden = !teamUi.allRuns && shown.length === runs.length;
-    more.textContent = teamUi.allRuns ? t("teamRunsLess") : tf("teamRunsMore", { n: runs.length });
+  }
+
+  /* The word for how it stands: a clean end is not worth one. */
+  function runWord(run) {
+    if (run.state === "done") return run.partial ? "partial" : "";
+    return runWaits(run) ? "awaiting_approval" : run.state;
+  }
+
+  function runParts(run) {
+    const done = run.items.filter(function (item) { return item.state === "done"; }).length;
+    return run.items.length > 0 ? tf("teamRunParts", { done: done, all: run.items.length }) : "";
+  }
+
+  function runBots(run) {
+    return unique(run.items.map(function (item) { return item.worker_slug; }));
+  }
+
+  function workSig(run) {
+    const bots = [run.host_slug].concat(runBots(run)).map(function (slug) {
+      const bot = findBot(slug) || {};
+      return [slug, bot.name, bot.avatar];
+    });
+    return JSON.stringify([state.lang, truncate(run.request, 160), runParts(run), runWord(run), rowTime(run.created_at), run.dry_run, bots]);
+  }
+
+  /* One line of work: who did it, what it was, how far it is. A tap shows all of it. */
+  function buildWorkRow(run) {
+    const row = makeButton("run-open:" + run.id, "", "", function () { openPopup("run", run.id); });
+    row.className = "link-row work-row";
+    const bots = runBots(run);
+    row.appendChild(makeRowFace({ kind: "room", faces: bots.length > 0 ? bots : [run.host_slug] }));
+    const main = el("span", "work-main");
+    main.appendChild(el("span", "work-title", truncate(run.request, 160)));
+    const under = el("span", "work-under");
+    const word = runWord(run);
+    if (word) under.appendChild(makeTeamPill("teamRun", word));
+    [run.dry_run ? t("teamDry") : "", runParts(run), rowTime(run.created_at)].filter(Boolean).forEach(function (text) {
+      under.appendChild(el("span", "work-word", text));
+    });
+    main.appendChild(under);
+    row.appendChild(main);
+    row.appendChild(makeSvgIcon("next", "is-sm"));
+    return row;
   }
 
   /* The host's own question while it writes the plan or the final answer, if it has one. */
@@ -82,7 +129,13 @@
       const bot = slug ? findBot(slug) : null;
       return bot ? [slug, bot.name, bot.avatar] : slug;
     });
-    return JSON.stringify([state.lang, where, run, tasks, busy, faces, teamUi.cancelAsk === run.id]);
+    return JSON.stringify([state.lang, where, run, tasks, busy, faces, teamUi.cancelAsk === run.id, run.cut ? wholeState(run) : ""]);
+  }
+
+  /* The list cuts long texts. Whether the whole ones are on their way: "asked", "lost" or "". */
+  function wholeState(run) {
+    if (teamUi.lost.has(run.id)) return "lost " + teamUi.lost.get(run.id);
+    return teamUi.asked.get(run.id) === runStep(run) ? "asked" : "";
   }
 
   function unique(list) {
@@ -102,7 +155,7 @@
     const groups = unique(routes.map(function (route) { return route.pool; })).filter(function (pool) {
       return pool !== "team" && pool !== "host" && pool.charAt(0) !== "@";
     });
-    const bots = unique(run.items.map(function (item) { return item.worker_slug; }));
+    const bots = runBots(run);
     const count = run.items.length;
     const done = run.items.filter(function (item) { return item.state === "done"; }).length;
     const over = !isRunOpen(run);
@@ -120,6 +173,14 @@
     return steps;
   }
 
+  function dayAndTime(raw) {
+    const date = new Date(raw);
+    if (Number.isNaN(date.getTime())) return safeStr(raw);
+    return date.toLocaleString(state.lang === "ko" ? "ko-KR" : "en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+  }
+
+  /* `where`: "chat" below the message with the request, "page" with the whole request on a page of its
+     own, "team" in a list. */
   function buildRunCard(run, where) {
     const over = !isRunOpen(run);
     const waits = runWaits(run);
@@ -127,15 +188,15 @@
     card.setAttribute("tabindex", "-1");
     card.setAttribute("data-action", "run:" + run.id);
     const head = el("div", "team-run-head");
-    const title = el(where === "chat" ? "span" : (where === "page" ? "h3" : "h4"), "team-run-title", where === "chat" ? t("navTeam") : run.request);
-    head.appendChild(title);
+    if (where === "page") head.appendChild(el("h3", "section-label", t("teamAsked")));
+    else head.appendChild(el(where === "chat" ? "span" : "h4", "team-run-title", where === "chat" ? t("navTeam") : run.request));
     const side = el("div", "team-run-side");
     if (run.dry_run) side.appendChild(el("span", "meta-pill is-dry", t("teamDry")));
-    side.appendChild(el("span", "task-time", formatTimestamp(run.created_at, true)));
-    const shown = run.state === "done" && run.partial ? "partial" : (waits ? "awaiting_approval" : run.state);
-    side.appendChild(makeTeamPill("teamRun", shown));
+    side.appendChild(el("span", "task-time", where === "page" ? dayAndTime(run.created_at) : rowTime(run.created_at)));
+    side.appendChild(makeTeamPill("teamRun", runWord(run) || "done"));
     head.appendChild(side);
     card.appendChild(head);
+    if (where === "page") card.appendChild(el("div", "msg-body team-run-asked", run.request));
 
     const steps = el("ol", "team-steps");
     runSteps(run).forEach(function (step) {
@@ -162,7 +223,7 @@
     }
     if (run.result) {
       const answer = el("div", "team-answer");
-      answer.appendChild(el("span", "section-label", t("teamAnswer")));
+      answer.appendChild(el(where === "page" ? "h3" : "span", "section-label", t("teamAnswer")));
       answer.appendChild(el("div", "msg-body", run.result));
       card.appendChild(answer);
     }
@@ -195,14 +256,23 @@
       }
     }
     if (run.cut) {
-      actions.appendChild(makeButton("run-all:" + run.id, "btn-ghost btn-sm", t("teamShowAll"), async function () {
-        await loadWholeRun(run.id);
-        flushRender();
-        focusAction("run:" + run.id);
-      }));
+      const whole = wholeState(run);
+      if (whole === "asked") actions.appendChild(el("span", "form-hint", t("teamRunLoading")));
+      else actions.appendChild(wholeButton(run.id, whole ? "teamRetry" : "teamShowAll"));
+      if (whole && whole !== "asked") card.appendChild(el("p", "msg-error", teamUi.lost.get(run.id)));
     }
     if (actions.childNodes.length > 0) card.appendChild(actions);
     return card;
+  }
+
+  function wholeButton(runId, label) {
+    return makeButton("run-all:" + runId, "btn-ghost btn-sm", t(label), async function () {
+      const loads = loadWholeRun(runId);
+      refreshRuns();
+      await loads;
+      flushRender();
+      focusAction("run:" + runId);
+    });
   }
 
   function buildRunItem(run, item) {
@@ -229,7 +299,8 @@
       });
       main.appendChild(el("p", "team-why", tf("teamItemAfter", { list: names.join(", ") })));
     }
-    if (TEAM_OPEN_ITEMS.indexOf(item.state) >= 0) appendItemBrief(main, item);
+    // Nothing of a plan is folded away before it is approved.
+    if (TEAM_OPEN_ITEMS.indexOf(item.state) >= 0) appendItemBrief(main, item, run.state === "awaiting_approval");
     // With a result the correction sits below it, out of the way of the answer.
     let correctIn = main;
     if (item.result && item.state !== "needs_owner") {
@@ -252,11 +323,11 @@
   }
 
   /* What the bot is asked to do, to read before a plan starts. Some parts are only their title. */
-  function appendItemBrief(box, item) {
+  function appendItemBrief(box, item, open) {
     const text = safeStr(item.prompt).trim();
     const checks = item.done_when || [];
     if ((!text || text === safeStr(item.title).trim()) && checks.length === 0) return;
-    const fold = makeFold("ask:" + item.id, el("summary", "team-fold-head", t("teamItemBrief")), "team-fold");
+    const fold = makeFold("ask:" + item.id, el("summary", "team-fold-head", t("teamItemBrief")), "team-fold", open);
     fold.appendChild(el("div", "msg-body", text));
     if (checks.length > 0) fold.appendChild(el("p", "team-why", tf("teamItemDoneWhen", { list: checks.join("; ") })));
     box.appendChild(fold);
@@ -377,30 +448,48 @@
     return isRunOpen(run) && (run.state === "awaiting_approval" || run.items.some(function (item) { return item.state === "needs_owner"; }));
   }
 
+  /* The work itself, or a line why there is none. */
+  function buildRunPage(id, run) {
+    if (run) return buildRunCard(run, "page");
+    const box = el("div", "empty-state team-run-none", teamUi.lost.get(id) || t("teamRunLoading"));
+    if (teamUi.lost.has(id)) box.appendChild(wholeButton(id, "teamRetry"));
+    return box;
+  }
+
+  /* Always the whole texts, also when the work goes on while the page is open. */
+  function renderRunPage(id) {
+    const run = findRun(id);
+    askWholeRun(id, run);
+    const box = byId("pg-run");
+    if (isTeamHeld(box)) { state.dirty.team = true; return; }
+    reconcileChildren(box, [id], function () { return "run:" + id; }, function () {
+      return run ? runSig(run, "page") : JSON.stringify([state.lang, teamUi.lost.get(id)]);
+    }, function () { return buildRunPage(id, run); });
+  }
+
   PAGES.run = {
     size: "page", node: "pg-run", marks: ["team", "chat"],
     title: function () { return t("pageRun"); },
     open: function (id) {
-      const run = teamRunList().find(function (item) { return item.id === id; });
-      if (!run || run.cut) loadWholeRun(id, Boolean(run));
+      teamUi.cancelAsk = null;
+      // What failed before may work now.
+      teamUi.asked.delete(id);
+      teamUi.lost.delete(id);
     },
-    draw: function (id) {
-      const run = teamRunList().filter(function (item) { return item.id === id; });
-      reconcileChildren(byId("pg-run"), run.length > 0 ? run : [null], function (item) { return item ? "run:" + item.id : "none"; }, function (item) {
-        return item ? runSig(item, "page") : state.lang;
-      }, function (item) { return item ? buildRunCard(item, "page") : el("div", "empty-state", t("teamLoading")); });
-    }
+    draw: renderRunPage
   };
 
   function bindTeam() {
     byId("team-save").addEventListener("click", saveTeam);
     byId("team-discard").addEventListener("click", discardTeam);
-    byId("team-runs-more").addEventListener("click", function () {
-      teamUi.allRuns = !teamUi.allRuns;
-      renderTeamRuns(true);
+    const more = byId("team-runs-more");
+    more.setAttribute("data-action", "team-runs-more");
+    more.addEventListener("click", function () {
+      state.filter = "team";
+      openPopup("activity");
     });
     window.addEventListener("beforeunload", function (e) {
-      if (isTeamDirty() || isBotEditorDirty() || botEditor.kept.size > 0) e.preventDefault();
+      if (isTeamDirty() || isAnyBotDirty()) e.preventDefault();
     });
     bindBotEditor();
   }

@@ -148,7 +148,7 @@ test("the steps of a run count its parts and do not call that a check", () => {
     items: [1, 2, 3].map((id) => ({ id, state: "done", worker_slug: "nubi", route: null }))
   };
   for (const [lang, name] of [["en", "Parts"], ["ko", "부분"]]) {
-    const { page, texts } = pageParts(["tf", "safeStr", "runSteps", "unique", "asPercent"], {
+    const { page, texts } = pageParts(["tf", "safeStr", "runSteps", "runBots", "unique", "asPercent"], {
       isRunOpen: () => false, runWaits: () => false, botName: (slug) => slug
     }, lang);
     const steps = page.runSteps(run).map((step) => [texts[step[0]], step[1]]);
@@ -220,5 +220,182 @@ test("the editor of a bot shows a starter text in the language of the page", asy
     await page.loadBotEditor("nubi");
     assert.equal(botEditor.draft.description, half);
     assert.equal(botEditor.saved.description, half, "nothing counts as changed");
+  }
+});
+
+/* Runs as the list has them, and what the page needs to keep and to show them. */
+const TIME = "2026-08-02T10:00:00Z";
+const part = (id, state, more = {}) => ({ id, ordinal: id, title: `Part ${id}`, prompt: `Do part ${id}`, state, attempt: 1, worker_slug: "nubi", depends_on: [], done_when: [], updated_at: TIME, ...more });
+const work = (id, state, items = [], more = {}) => ({ id, state, items, request: `Request ${id}`, host_slug: "jeo", created_at: TIME, updated_at: TIME, ...more });
+const RUN_PARTS = [
+  ...BASICS, "keepRun", "refreshOldRun", "forgetRun", "keepListedRun", "runStamp", "runStep", "isSameStep", "wholeRun", "teamRunList", "findRun",
+  "askWholeRun", "loadWholeRun", "isRunOpen", "runWaits", "hostQuestion", "runWord", "runParts", "runBots", "unique", "wholeState", "runPath"
+];
+function runWorld(names, more = {}) {
+  const old = new Map();
+  const asked = [];
+  const nodes = {};
+  const teamUi = {
+    runs: new Map(), fullRuns: new Map(), asked: new Map(), lost: new Map(), open: new Set(), busy: new Set(), cancelAsk: null, live: null
+  };
+  const parts = pageParts([...RUN_PARTS, ...names], {
+    teamUi, state: { lang: "en", tasksById: new Map(), dirty: {}, pressedTarget: null }, TEAM_RUNS_KEPT: 2, TEAM_RUNS_SHOWN: 1,
+    OPEN_RUN_STATES: ["planning", "awaiting_approval", "running", "synthesizing"], TEAM_OPEN_ITEMS: ["waiting", "queued", "running", "needs_owner"],
+    TEAM_PILL: {}, renderedSigs: new WeakMap(), historyOf: () => ({ runs: old }), currentChatKey: () => "bot:jeo",
+    apiFetch: (path) => new Promise((done) => asked.push({ id: path.split("/").pop(), done })),
+    byId: (id) => (nodes[id] ??= new FakeNode("div")), isTeamHeld: () => false, truncate: (text) => text, rowTime: () => "10:00", dayAndTime: () => "2 Aug",
+    extractErrMsg: (data) => data.error, showToast: () => {}, captureActionFocus: () => () => {}, runSteps: () => [], runSig: (run, where) => JSON.stringify([where, run, teamUi.asked.size, teamUi.lost.size]),
+    ...more
+  });
+  parts.page.document.createTextNode = (text) => Object.assign(new FakeNode("#text"), { text });
+  return { ...parts, teamUi, old, asked, nodes };
+}
+const buttons = (node) => node.all((n) => n.tag === "button").map((n) => n.getAttribute("data-action"));
+
+test("work that goes well is a row, and work that waits for the owner shows all its buttons", () => {
+  const { page, teamUi, nodes, texts, asked } = runWorld(["renderTeamRuns", "buildWorkRow", "workSig", "reconcileChildren", "buildRunCard", "buildRunItem", "buildOwnerQuestion", "appendItemBrief", "makeFold", "makeTeamPill"]);
+  const list = nodes["team-runs"] = new FakeNode("div");
+  const later = (run, at) => ({ ...run, created_at: TIME.replace("10:", `${at}:`) });
+  const plan = work("a", "awaiting_approval", [part(1, "waiting"), part(2, "waiting")], { cut: true });
+  const asks = work("b", "running", [part(1, "done"), part(2, "needs_owner", { ask_owner: "outcome_unknown" }), part(3, "needs_owner", { ask_owner: "no_bot", worker_slug: null })]);
+  const done = work("c", "done", [part(1, "done"), part(2, "done")]);
+  const older = work("d", "failed");
+  teamUi.runs = new Map([later(done, 13), later(plan, 12), later(asks, 11), older].map((run) => [run.id, run]));
+  page.renderTeamRuns(true);
+
+  assert.deepEqual(list.children.map((n) => n.className), ["link-row work-row", "team-run is-waiting", "team-run is-waiting"]);
+  assert.equal(list.children[0].getAttribute("data-action"), "run-open:c");
+  assert.ok(list.children[0].textContent.includes(texts.teamRunParts.replace("{done}", 2).replace("{all}", 2)));
+  assert.equal(nodes["team-runs-more"].hidden, false, "the older one is in Activity");
+  assert.deepEqual(buttons(list.children[1]), ["run-approve:a", "run-cancel:a"], "a plan can be started or stopped");
+  assert.deepEqual(buttons(list.children[2]), [
+    "answer:b:2:done", "answer:b:2:retry", "answer:b:2:stop", "answer:b:3:retry", "answer:b:3:stop", "run-cancel:b"
+  ]);
+  // The owner sees what each bot would be told, without opening anything, and all of it.
+  const folds = list.children[1].all((n) => n.tag === "details");
+  assert.deepEqual(folds.map((n) => n.open), [true, true]);
+  assert.deepEqual(asked.map((one) => one.id), ["a"], "only a card that waits needs the whole texts");
+  assert.ok(list.children[1].textContent.includes(texts.teamRunLoading));
+
+  // A fold of the plan that was closed stays closed.
+  folds[0].open = false;
+  folds[0].listeners.toggle();
+  teamUi.busy.add("a");
+  page.renderTeamRuns(true);
+  assert.deepEqual(list.children[1].all((n) => n.tag === "details").map((n) => n.open), [false, true]);
+});
+
+test("the page of a run shows the whole texts and asks for them once", async () => {
+  const { page, teamUi, nodes, asked, texts, old } = runWorld(["renderRunPage", "buildRunPage", "buildRunCard", "wholeButton", "reconcileChildren", "makeErrorNote", "noAiKeys"]);
+  const shown = () => nodes["pg-run"].textContent;
+  const long = "x".repeat(3000);
+  page.keepListedRun(work("a", "done", [], { result: "xx…", cut: true }));
+  page.renderRunPage("a");
+  page.renderRunPage("a");
+  assert.equal(asked.length, 1, "drawing the page again does not ask again");
+  assert.ok(shown().includes(texts.teamRunLoading));
+  asked.shift().done({ ok: true, status: 200, data: { run: work("a", "done", [], { result: long, request: "All of the request" }) } });
+  await new Promise(setImmediate);
+  page.renderRunPage("a");
+  assert.ok(shown().includes(long) && shown().includes("All of the request"), "nothing is cut");
+  assert.ok(!shown().includes(texts.teamRunLoading));
+  assert.equal(asked.length, 0);
+
+  // The work goes on: the list brings the next step, cut again.
+  page.keepListedRun(work("a", "done", [], { result: "yy…", cut: true, updated_at: TIME.replace("10:", "11:") }));
+  page.renderRunPage("a");
+  assert.equal(asked.length, 1, "asked once more, for the new step");
+  asked.shift().done({ ok: false, status: 500, data: { error: "The disk is full" } });
+  await new Promise(setImmediate);
+  page.renderRunPage("a");
+  page.renderRunPage("a");
+  assert.equal(asked.length, 0, "a failure is not asked again and again");
+  assert.ok(shown().includes("The disk is full"));
+  const again = nodes["pg-run"].action("run-all:a");
+  assert.equal(again.textContent, texts.teamRetry);
+  again.click();
+  assert.equal(asked.length, 1);
+
+  // One that is only among the older messages of the chat, and one that is nowhere.
+  old.set("m", work("m", "done", [], { request: "From the older messages" }));
+  page.renderRunPage("m");
+  assert.ok(shown().includes("From the older messages"));
+  page.renderRunPage("gone");
+  asked.pop().done({ ok: false, status: 404, data: { error: "no such run" } });
+  await new Promise(setImmediate);
+  page.renderRunPage("gone");
+  assert.ok(shown().includes(texts.teamRunGone), shown());
+  assert.equal(teamUi.runs.has("m") || teamUi.runs.has("gone"), false);
+});
+
+test("old work that is opened does not take the place of newer work, and the chat gets what is new", async () => {
+  const { page, teamUi, asked, old } = runWorld([]);
+  const at = (hour) => TIME.replace("10:", `${hour}:`);
+  for (const [id, hour] of [["b", 11], ["c", 12]]) page.keepRun(work(id, "done", [], { created_at: at(hour), cut: true }));
+  old.set("a", work("a", "running", [part(1, "running")]));
+  page.askWholeRun("a", null);
+  asked.shift().done({ ok: true, status: 200, data: { run: work("a", "done", [part(1, "done")], { updated_at: at(13) }) } });
+  await new Promise(setImmediate);
+  assert.deepEqual([...teamUi.runs.keys()].join(), "b,c");
+  assert.equal(page.findRun("a").state, "done");
+  assert.equal(old.get("a").state, "done", "the older messages show the end too");
+  // Whole texts of the chat stay until there is a newer step.
+  page.keepListedRun(work("a", "done", [part(1, "done")], { updated_at: at(13), cut: true }));
+  assert.equal(old.get("a").cut, undefined);
+});
+
+test("the editor always shows the way to full access and what the list of tools does not cover", () => {
+  for (const [was, now] of [["readonly", "readonly"], ["readonly", "worktree-write"], ["full", "full"]]) {
+    const { page, texts } = pageParts([
+      ...BASICS, "buildBotEditor", "buildAllowList", "keepCommand", "makeField", "makeSwitch", "addName", "describeControl", "explain", "infoDot", "staysVisible", "makeSelect", "makeText", "nameControl", "safeStr"
+    ], {
+      bubbleCount: 0, hasPopover: () => true, STAYS: pageConst("STAYS"), STAYS_LIKE: pageConst("STAYS_LIKE"), AVATAR_IDS: [], byId: () => body, dom: { popupBody: {} },
+      state: { lang: "en", isOwner: true }, teamUi: { open: new Set() }, captureActionFocus: () => () => {},
+      botEditor: { slug: "nubi", saved: { access_mode: was }, detail: { soul_editable: true }, draft: { name: "Nubi", access_mode: now, avatar: null, tools_allow: null, skills_allow: null } }
+    });
+    const body = new FakeNode("div");
+    page.document.createTextNode = (text) => Object.assign(new FakeNode("#text"), { text });
+    FakeNode.prototype.querySelectorAll = function (rule) { return this.all((n) => n !== this && n.classList.contains(rule.slice(1))); };
+    page.buildBotEditor();
+    delete FakeNode.prototype.querySelectorAll;
+    const lines = body.all((n) => n.classList.contains("form-hint")).map((n) => n.textContent);
+    assert.ok(lines.includes(texts.botEditToolsHint), "tools");
+    assert.ok(lines.includes(texts.botEditAccessFull.replace("{slug}", "nubi")), `${was} to ${now}`);
+    const code = body.all((n) => n.tag === "code")[0];
+    assert.equal(code.textContent, "jbs edit nubi --access full", "it can be copied as it is");
+    assert.equal(lines.includes(texts.botEditAccessUp), was !== now);
+    const read = body.action("bot-edit:access_mode").getAttribute("aria-describedby").split(" ");
+    assert.equal(read.length, was !== now ? 2 : 1, "a screen reader says every line that is there");
+    assert.ok(read.every((id) => body.all((n) => n.id === id).length === 1), read.join());
+  }
+});
+
+test("edits of a bot are told at its button, and only bots that are there keep the page open", () => {
+  const botEditor = { slug: "nubi", saved: { name: "Nubi" }, draft: { name: "Nubi 2" }, kept: new Map([["gone", {}]]) };
+  const state = { lang: "en", isOwner: true, bots: [{ slug: "nubi" }, { slug: "tok" }] };
+  const { page, texts } = pageParts([...BASICS, "buildMember", "missingForCode", "hasBotEdits", "isAnyBotDirty", "isBotEditorDirty", "stableJson", "isRecord"], {
+    state, botEditor, teamUi: { page: { workers: [], templates: [], no_coding_folder: {} } }, findBot: () => ({ access_mode: "readonly" }), TEAM_MAX: {}
+  });
+  const label = (slug) => page.buildMember({ slug, skills: [], enabled: true }).action(`member:${slug}:edit`).textContent;
+  assert.equal(label("nubi"), `${texts.teamEditBot} · ${texts.notSaved}`);
+  assert.equal(label("tok"), texts.teamEditBot);
+  assert.equal(page.isAnyBotDirty(), true);
+  botEditor.draft.name = "Nubi";
+  assert.equal(page.isAnyBotDirty(), false, "a bot that was removed cannot be saved any more");
+});
+
+test("only the owner gets what adds to the team", () => {
+  for (const isOwner of [true, false]) {
+    const box = new FakeNode("div");
+    const nodes = {};
+    const { page } = pageParts([...BASICS, "buildTeamMembers", "freeBots", "openStarters", "makeChips", "makeSelect", "makeField", "addName", "describeControl", "nameControl", "makeLinkList", "makeLinkRow"], {
+      state: { lang: "en", isOwner, bots: [{ slug: "jeo" }, { slug: "nubi" }, { slug: "mina" }] }, TEAM_MAX: { workers: 8, word: 40 }, byId: (id) => (nodes[id] ??= new FakeNode("div")),
+      teamConfig: () => ({ host_slug: "jeo", workers: [{ slug: "nubi" }] }), teamUi: { page: { templates: [{ id: "nubi" }, { id: "tok" }] } }, botOptions: (list) => list.map((slug) => [slug, slug])
+    });
+    page.buildTeamMembers(box);
+    assert.equal(Boolean(box.action("team-starters")), isOwner);
+    const add = box.action("team-add-bot");
+    assert.deepEqual(add?.children.map((n) => n.value), isOwner ? ["", "mina"] : undefined);
+    assert.equal(Boolean(page.makeChips("words", "Words", ["mail"], 8, "Add", () => {}).action("words:add")), isOwner);
   }
 });

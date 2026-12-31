@@ -155,6 +155,22 @@ fn every_team_string_used_by_the_page_is_defined() {
     }
 }
 
+/// A text that no part of the page asks for any more is only read by translators.
+#[test]
+fn no_team_string_is_left_over() {
+    let quoted = |name: &str| UI_APP_JS.contains(&format!("\"{name}\""));
+    let left: Vec<_> = team_strings("en")
+        .into_keys()
+        .filter(|key| {
+            // `makeTeamPill("teamItem", state)`, `t("teamShare_" + v)` and `t(w[1] + "Hint")`.
+            let family = key.split_once('_').map_or(key.as_str(), |(name, _)| name);
+            let field = key.trim_end_matches("Hint");
+            !(quoted(key) || quoted(family) || quoted(&format!("{family}_")) || quoted(field))
+        })
+        .collect();
+    assert!(left.is_empty(), "nobody shows {left:?}");
+}
+
 /// `t("teamRun_" + state)`: the names the script puts together from what the server sends.
 #[test]
 fn every_state_the_server_can_send_has_a_text() {

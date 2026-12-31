@@ -12,6 +12,11 @@
     return botEditor.slug === slug ? isBotEditorDirty() : botEditor.kept.has(slug);
   }
 
+  /* Edits of a bot that was removed meanwhile are not worth a question. */
+  function isAnyBotDirty() {
+    return state.bots.some(function (bot) { return hasBotEdits(bot.slug); });
+  }
+
   async function openBotEditor(slug, focusField, forCode) {
     const waits = keepBotEdits(slug);
     botEditor.forCode = Boolean(forCode);
@@ -50,7 +55,12 @@
     const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(slug));
     if (seq !== botEditor.seq) return false;
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
-    if (!res.ok) { clearNode(body); showEditorError(extractErrMsg(res.data, res.status)); return false; }
+    if (!res.ok) {
+      clearNode(body);
+      body.appendChild(makeButton("bot-edit-retry", "btn-ghost btn-sm team-inline-btn", t("teamRetry"), function () { openBotEditor(slug, "name"); }));
+      showEditorError(extractErrMsg(res.data, res.status));
+      return false;
+    }
     const d = res.data;
     botEditor.detail = d;
     botEditor.saved = {
@@ -82,6 +92,20 @@
     return true;
   }
 
+  /* A command in a text breaks only between its words, and is copied as one line. */
+  function keepCommand(field) {
+    const line = Array.from(field.querySelectorAll(".form-hint")).find(function (hint) { return hint.textContent.indexOf("jbs ") >= 0; });
+    if (!line) return;
+    const at = line.textContent.indexOf("jbs ");
+    const code = el("code", "bot-edit-command");
+    line.textContent.slice(at).split(" ").forEach(function (word, n) {
+      if (n > 0) code.appendChild(document.createTextNode(" "));
+      code.appendChild(el("span", "", word));
+    });
+    line.textContent = line.textContent.slice(0, at);
+    line.appendChild(code);
+  }
+
   /* The two folders, for the owner at the computer with JeoBts. Elsewhere the server leaves them out. */
   function buildFolderFields(body) {
     const folders = botEditor.detail.folders;
@@ -98,6 +122,7 @@
       input.setAttribute("autocapitalize", "off");
       input.readOnly = folders.locked;
       const field = makeField(t(label), input, hint);
+      if (folders.locked) keepCommand(field);
       const refused = botEditor.refused;
       const stored = d[key] === botEditor.saved[key] ? folders.problems[key] : null;
       if (refused && refused.field === key) markField(field, input, refused.text);
@@ -137,15 +162,14 @@
     const d = botEditor.draft;
     const act = "bot-edit:";
     clearNode(body);
-    const pair = el("div", "form-grid-2");
-    pair.appendChild(makeField(t("botEditName"), makeText(act + "name", d.name, 64, "", function (v) { editBot("name", v); })));
-    pair.appendChild(makeField(t("botEditDesc"), makeText(act + "description", d.description, 500, "", function (v) { editBot("description", v); })));
-    body.appendChild(pair);
+    body.appendChild(makeField(t("botEditName"), makeText(act + "name", d.name, 64, "", function (v) { editBot("name", v); })));
+    body.appendChild(makeField(t("botEditDesc"), makeText(act + "description", d.description, 500, "", function (v) { editBot("description", v); })));
 
     const faces = el("fieldset", "team-faces-pick");
     faces.appendChild(el("legend", "compact-label", t("botEditAvatar")));
     [null].concat(AVATAR_IDS).forEach(function (id) {
       const label = el("label", "team-face" + (d.avatar === id ? " is-chosen" : ""));
+      label.title = id || t("botEditNoAvatar");
       const radio = el("input", "sr-only");
       radio.type = "radio";
       radio.name = "bot-edit-avatar";
@@ -155,7 +179,6 @@
       radio.addEventListener("change", function () { editBot("avatar", id, true); });
       label.appendChild(radio);
       label.appendChild(makeAvatar(id, id ? botMonogram(id) : botMonogram(d.name || botEditor.slug), id || botEditor.slug, "is-xl"));
-      label.appendChild(el("span", "team-face-name", id || t("botEditNoAvatar")));
       faces.appendChild(label);
     });
     body.appendChild(faces);
@@ -179,8 +202,14 @@
     const access = makeSelect(act + "access_mode", levels.map(function (v) {
       return [v, t("botEditAccess_" + v.replace("-", "_"))];
     }), d.access_mode, function (v) { editBot("access_mode", v, true); });
-    const raised = was === "readonly" && d.access_mode !== "readonly";
-    body.appendChild(makeField(t("botEditAccess"), access, raised ? "botEditAccessUp" : (was === "full" ? "" : ["botEditAccessFull", { slug: botEditor.slug }])));
+    const field = makeField(t("botEditAccess"), access, ["botEditAccessFull", { slug: botEditor.slug }]);
+    if (was === "readonly" && d.access_mode !== "readonly") {
+      const command = access.getAttribute("aria-describedby");
+      field.insertBefore(explain(access, t("botEditAccess"), "botEditAccessUp"), access.nextSibling);
+      access.setAttribute("aria-describedby", access.getAttribute("aria-describedby") + " " + command);
+    }
+    keepCommand(field);
+    body.appendChild(field);
     buildFolderFields(body);
     if (d.access_mode === "readonly") {
       body.appendChild(makeSwitch(act + "mcp", t("botEditMcp"), "botEditMcpHint", d.allow_mcp_in_readonly, function (on) { editBot("allow_mcp_in_readonly", on); }));
