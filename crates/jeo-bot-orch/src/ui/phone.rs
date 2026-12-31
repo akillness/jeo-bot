@@ -7,7 +7,7 @@
 use super::*;
 use crate::tailscale::{close, Ask, Own, PhoneState, PhoneStatus, Tailscale, DOWNLOAD_PAGE};
 use jeo_bot_store::write_private_file;
-use jeo_bot_types::HostingConfigFile;
+use jeo_bot_types::{HostingConfigFile, PhoneAccess};
 use std::sync::MutexGuard;
 
 pub(super) const STATUS: &str = "/api/ui/hosting/phone";
@@ -85,7 +85,7 @@ impl Phone {
 }
 
 /// While it lives, no other job begins.
-struct Job(Arc<UiServerState>);
+pub(super) struct Job(Arc<UiServerState>);
 
 impl Job {
     fn begin(ui_state: &Arc<UiServerState>) -> Result<Self, Refusal> {
@@ -356,16 +356,8 @@ fn switch_on(
 
 fn stop(home: &BotHome, ui_state: &Arc<UiServerState>) -> Answer {
     let _job = Job::begin(ui_state)?;
+    refuse_if_fixed(ui_state, load(home)?.phone.as_ref())?;
     let public = &ui_state.hosting.public;
-    if let Some(flag) = public.flag() {
-        let saved = load(home)?.phone;
-        if saved.is_none_or(|phone| phone.origin() == flag) {
-            return Err(Refusal::conflict(
-                "address_fixed",
-                "JeoBts was started with --public-origin, so this address stays open until you start it without that.",
-            ));
-        }
-    }
     let block = close(home)?;
     // From here on nobody gets in, whatever Tailscale does, and open live connections end.
     public.follow(home);
@@ -382,6 +374,54 @@ fn stop(home: &BotHome, ui_state: &Arc<UiServerState>) -> Answer {
     let mut payload = payload(home, status)?;
     payload["left"] = json!(stays);
     Ok((200, payload))
+}
+
+/// `--public-origin` keeps its address open, whatever is saved.
+fn refuse_if_fixed(ui_state: &UiServerState, saved: Option<&PhoneAccess>) -> Result<(), Refusal> {
+    match ui_state.hosting.public.flag() {
+        Some(flag) if saved.is_none_or(|phone| phone.origin() == flag) => Err(Refusal::conflict(
+            "address_fixed",
+            "JeoBts was started with --public-origin, so this address stays open until you start it without that.",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Before `origin` is saved by hand: if that ends phone access, no `start` or `stop` gets in
+/// between while the job lives.
+pub(super) fn before_other_address(
+    home: &BotHome,
+    ui_state: &Arc<UiServerState>,
+    origin: Option<&str>,
+) -> Result<Option<Job>, Refusal> {
+    let saved = load(home)?.phone;
+    let Some(phone) = saved.filter(|phone| Some(phone.origin().as_str()) != origin) else {
+        return Ok(None);
+    };
+    refuse_if_fixed(ui_state, Some(&phone))?;
+    Job::begin(ui_state).map(Some)
+}
+
+/// Another address is saved instead of the one of `phone`: what JeoBts made for that one in
+/// Tailscale goes, as in `stop`. An error only tells what is left there.
+pub(super) fn after_other_address(
+    ui_state: &UiServerState,
+    phone: &PhoneAccess,
+) -> Result<(), Refusal> {
+    let own = phone.made_here.then_some(phone);
+    let port = ui_state.bound_addr.port();
+    let Some(left) = own.and_then(|own| ui_state.phone.tailscale.remove(Some(own), port)) else {
+        return Ok(());
+    };
+    let why = left
+        .message
+        .unwrap_or_else(|| "somebody has changed it since".to_string());
+    let message = format!(
+        "The address is saved, and phone access through Tailscale is off. But the entry that JeoBts made in Tailscale is still there ({why}). To remove it yourself: {}",
+        left.command
+    );
+    let error = json!({ "error": "phone_entry_left", "message": message, "command": left.command });
+    Err(Refusal::Because(409, error))
 }
 
 /// Before "only my account" is switched `on`: the account that this computer has now. `None` if
