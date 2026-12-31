@@ -286,7 +286,7 @@
   async function createSession(e) {
     e.preventDefault();
     const title = dom.scTitle.value.trim();
-    const channel = findChannel(threadChannel);
+    const channel = findChannel(state.threadForm.channel);
     if (!title || !channel) return;
     const payload = { title: title, kind: channel.kind, channel_name: channel.name, bot_slug: channel.bot_slug || state.selectedBot };
     const threadId = dom.scThread.value.trim();
@@ -296,7 +296,7 @@
       return;
     }
     if (threadId) payload.external_thread_id = threadId;
-    if (dom.scMode.value.trim()) payload.mode = dom.scMode.value.trim();
+    if (state.threadForm.mode) payload.mode = state.threadForm.mode;
     if (dom.scThinking.value) payload.thinking = dom.scThinking.value;
     dom.sessionCreateSubmit.disabled = true;
     const res = await apiFetch("/api/ui/sessions", { method: "POST", body: payload });
@@ -304,6 +304,7 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     dom.sessionCreateForm.reset();
+    state.threadForm.mode = "";
     const sess = res.data && res.data.session;
     await loadOrch({ force: true });
     keepNewSession(sess);
@@ -485,9 +486,9 @@
     showToast(tf("roomToastNobody", { bot: roomCallExample(getRoomById(roomId)) }), "warn");
   }
 
-  async function postRoomMessage(roomId, text) {
+  async function postRoomMessage(roomId, text, test) {
     const sess = getActiveSession();
-    const body = { text: text, dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked) };
+    const body = { text: text, dry_run: test };
     if (sess && sess.thinking) body.thinking = sess.thinking;
     if (sess && sess.mode) body.mode = sess.mode;
     const res = await apiFetch("/api/ui/rooms/" + encodeURIComponent(String(roomId)) + "/post", {
@@ -743,8 +744,6 @@
   }
 
   /* --- Pages with a form --- */
-  let threadChannel = "";
-
   /* The starter bots stand above the form for an own bot. It waits for them, or it would jump down. */
   function renderNewBot() {
     renderStarterBots();
@@ -785,7 +784,7 @@
     size: "page", node: "pg-thread", owner: true,
     title: function () { return t("pageThread"); },
     open: function (name) {
-      threadChannel = name || "";
+      state.threadForm.channel = name || "";
       arrangeThreadForm();
       syncFormOptions();
     }

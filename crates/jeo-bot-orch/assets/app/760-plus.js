@@ -281,7 +281,8 @@
     } else if (chat && chat.kind !== "room") {
       const own = chosenOptions();
       if (mine.files) {
-        const folder = dom.codingWorkspaceInput.value.trim();
+        const bot = getSelectedBotObj();
+        const folder = safeStr(draftOf(currentChatKey()).folder) || (bot ? defaultCodingWorkspace(bot) : "");
         add("files", folder ? tf("chipFiles", { folder: shortFolder(folder) }) : t("chipFilesNone"), drop({ files: false }), alone);
       }
       // Files are changed by an agent. Another choice counts again for the next question.

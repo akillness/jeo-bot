@@ -269,13 +269,14 @@
     const folderProblem = mine.files ? typedFolderProblem(key, getSelectedBotObj()) : "";
     if (folderProblem) { showFolderError(key, folderProblem); return; }
 
+    const dryRun = Boolean(state.executor.dry_run) || mine.test;
     let res = null;
     let newFolder = "";
     state.composerBusy = true;
     syncComposerRoleUi();
     try {
       if (isRoom) {
-        if (await postRoomMessage(key.slice(5), prompt)) clearSent(key, typed);
+        if (await postRoomMessage(key.slice(5), prompt, dryRun)) clearSent(key, typed);
         return;
       }
       const isNew = Boolean(state.newChat);
@@ -290,7 +291,6 @@
       if (!bot) { showToast(t("toastNoBot"), "warn"); return; }
       const activeSess = getActiveSession();
       const own = chosenOptions();
-      const dryRun = state.executor.dry_run ? true : mine.test;
 
       if (mine.post) {
         const path = "/api/ui/sessions/" + encodeURIComponent(String(activeSess.id)) + "/dispatch";

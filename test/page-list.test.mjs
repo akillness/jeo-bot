@@ -615,8 +615,8 @@ test("removing a bot says what the team loses with it", () => {
   const box = new FakeNode("div");
   const state = { isOwner: true, bots: [{ slug: "jeo" }, { slug: "nubi", access_mode: "worktree-write", execution_mode: "router:coding", effective_thinking: "high" }], pendingConfirmKey: "", dirty: {} };
   const teamUi = { live: null };
-  const { page, texts } = pageParts([...CARDS, "buildFleetBotCard", "teamLossText", "botAiName", "thinkingWord"], {
-    state, teamUi, knownText: (prefix, word) => texts[prefix + word], dom: { modeSelect: { options: [{ value: "router:coding", textContent: "Coding" }] } }, hasBotEdits: () => false, redrawCards: () => draw()
+  const { page, texts } = pageParts([...CARDS, "buildFleetBotCard", "teamLossText", "botAiName", "modeName", "isAutoMode", "thinkingWord"], {
+    state, teamUi, knownText: (prefix, word) => texts[prefix + word], PROFILE_NAMES: pageConst("PROFILE_NAMES"), hasBotEdits: () => false, redrawCards: () => draw()
   });
   const draw = () => {
     box.textContent = "";
@@ -694,8 +694,7 @@ test("a group shows how far its bots went since your last message", () => {
 });
 
 test("the two fields for the AI of a new bot stay inside the form", () => {
-  assert.match(cssRule(".sidebar-create-row"), /grid-template-columns: minmax\(0, 1fr\) minmax\(0, 1fr\);/);
-  assert.match(cssRule(".sidebar-create-row", "  "), /grid-template-columns: minmax\(0, 1fr\);/);
+  assert.match(cssRule(".form-pair"), /grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/);
 });
 
 test("the page of earlier conversations has no English words left in Korean, and no count that nobody knows", () => {

@@ -186,6 +186,7 @@
     state.activeRoomDetail = null;
     state.roomFetchSeq += 1;
     state.editingChannelName = null;
+    state.threadForm = { channel: "", mode: "" };
     state.channelPollDrafts = Object.create(null);
     state.sessionDrafts = Object.create(null);
     state.pendingConfirmKey = null;

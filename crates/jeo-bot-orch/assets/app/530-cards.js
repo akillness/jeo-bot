@@ -209,8 +209,7 @@
     const mode = safeStr(bot.execution_mode);
     const fixed = [bot.provider, bot.model].filter(Boolean).join("/");
     if (!mode || mode === "auto" || mode === "router:default") return fixed || t("modelAuto");
-    const known = Array.from(dom.modeSelect.options).find(function (option) { return option.value === mode; });
-    return known ? known.textContent : mode.slice(mode.indexOf(":") + 1);
+    return modeName(mode);
   }
 
   /* What a bot is set to, and what can be done with it. */

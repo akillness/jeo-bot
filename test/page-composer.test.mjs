@@ -94,7 +94,7 @@ function composer({ lang = "en", chat = "bot:nubi", owner = true, team = {}, nar
     upsertTask: (task) => { state.tasksById.set(task.id, task); },
     withAvatar: (slug, row) => row, makeFold: (key, summary) => { const fold = new FakeNode("details"); fold.appendChild(summary); return fold; },
     updateSession: async (id, patch) => { calls.push(["session", id, { ...patch }]); return true; },
-    postRoomMessage: async (id, text) => { calls.push(["room", id, text]); return true; },
+    postRoomMessage: async (id, text, test) => { calls.push(["room", id, text, test]); return true; },
     answer: () => ({ task: { id: 9, state: "queued" } }),
     apiFetch: async (path, opts) => {
       if (opts) calls.push([path.replace("/api/ui/", ""), JSON.parse(JSON.stringify(opts.body))]);
@@ -599,10 +599,14 @@ test("in a group the menu calls a bot, and only a test can be chosen", async () 
   assert.equal(field.dom.promptInput.value, "dinner on friday @");
   field.page.choose({ files: true, test: true });
   assert.deepEqual(field.chips(), ["Test only"]);
-  assert.equal(field.dom.dryRunCheckbox.checked, true, "the group reads it there");
+  assert.equal(field.dom.dryRunCheckbox.checked, true, "the switch shows it");
   await field.click();
-  assert.deepEqual(field.sent(), [["room", "r1", "dinner on friday @"]]);
+  assert.deepEqual(field.sent(), [["room", "r1", "dinner on friday @", true]]);
   assert.deepEqual([field.chips(), field.dom.dryRunCheckbox.checked], [[], false]);
+  field.state.executor.dry_run = true;
+  field.type("again");
+  await field.click();
+  assert.deepEqual(field.sent(), [["room", "r1", "again", true]], "a server that only makes tests");
 });
 
 test("the message field says to whom it goes, also to a screen reader", () => {

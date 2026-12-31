@@ -67,8 +67,6 @@
     ["list-search", "listSearch"], ["theme-segmented", "ariaTheme"],
     ["global-refresh-btn", "loadAgain"], ["sessions-filter-bar", "ariaSessionFilter"], ["cc-kind-tabs", "ariaChannelKind"],
     ["custom-pinned-input", "ariaCustomPinned"],
-    ["bot-create-name", "botNamePlaceholder"], ["bot-create-slug", "botSlugPlaceholder"], ["bot-create-desc", "botDescPlaceholder"],
-    ["bot-create-provider", "botProviderPlaceholder"], ["bot-create-model", "botModelPlaceholder"],
     ["tasks-kpi-bar", "ariaTaskFilter"], ["tasks-confirm-section", "actWaits"], ["send-btn", "send"]
   ];
   /* Buttons that are only a picture: the name is shown to the mouse too. */
@@ -109,11 +107,8 @@
     dom.botCreateName.setAttribute("placeholder", t("botNamePlaceholder"));
     dom.botCreateSlug.setAttribute("placeholder", t("botSlugPlaceholder"));
     dom.botCreateDesc.setAttribute("placeholder", t("botDescPlaceholder"));
-    dom.botCreateAccessLabel.textContent = t("botAccessLabel");
-    dom.botCreateAccessHint.textContent = t("botAccessHint");
     dom.botCreateProvider.setAttribute("placeholder", t("botProviderPlaceholder"));
     dom.botCreateModel.setAttribute("placeholder", t("botModelPlaceholder"));
-    dom.botCreateThinkingLabel.textContent = t("labelThinking");
     dom.botCreateSubmit.textContent = t("botCreateSubmit");
     dom.listTitle.textContent = t("listTitle");
     dom.listSearch.setAttribute("placeholder", t("listSearch"));
@@ -138,29 +133,11 @@
     dom.langToggle.textContent = t("langToggle");
     dom.logoutLabel.textContent = t("signOut");
     dom.globalRefreshLabel.textContent = t("loadAgain");
-    dom.scTitleLabel.textContent = t("scTitle");
-    dom.scThreadLabel.textContent = t("scThread");
-    dom.scModeLabel.textContent = t("scMode");
-    dom.scThinkingLabel.textContent = t("scThinking");
     dom.sessionCreateSubmit.textContent = t("createSessionSubmit");
-    dom.rcNameLabel.textContent = t("rcName");
-    dom.rcMaxHopsLabel.textContent = t("scMaxHops");
-    dom.rcMaxTurnsLabel.textContent = t("scMaxTurns");
-    dom.rcMembersLabel.textContent = t("rcMembers");
     dom.roomCreateSubmit.textContent = t("roomCreateSubmit");
     dom.channelCreateToggle.textContent = t("connectChannelBtn");
     dom.ccSecurityNote.textContent = t("channelSecurityNote");
-    dom.ccNameLabel.textContent = t("ccName");
-    dom.ccBotLabel.textContent = t("ccBot");
-    dom.ccRoomLabel.textContent = t("ccRoom");
-    dom.ccChannelIdLabel.textContent = t("ccChannelId");
-    dom.ccWebhookEnvLabel.textContent = t("ccWebhookEnv");
-    dom.ccTokenEnvLabel.textContent = t("ccTokenEnv");
-    dom.ccPubkeyEnvLabel.textContent = t("ccPubkeyEnv");
-    dom.ccSigningEnvLabel.textContent = t("ccSigningEnv");
-    dom.ccAllowedChannelsLabel.textContent = t("ccAllowedChannels");
     dom.ccAllowedChannels.placeholder = t("ccAllowedChannelsPlaceholder");
-    dom.ccAllowedUsersLabel.textContent = t("ccAllowedUsers");
     dom.ccAllowedUsers.placeholder = t("ccAllowedUsersPlaceholder");
     dom.ccRequireMentionLabel.textContent = t("ccRequireMention");
     dom.channelCreateSubmit.textContent = t("channelSaveBtn");

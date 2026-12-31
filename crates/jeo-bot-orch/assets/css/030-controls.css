@@ -454,18 +454,6 @@ input[role="switch"]:disabled {
   gap: 12px;
 }
 
-.form-grid-2 {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.form-grid-3 {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
-
 .creator-actions {
   display: flex;
   flex-wrap: wrap;

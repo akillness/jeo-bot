@@ -149,9 +149,6 @@
   }
 
   function formField(label, control, hint) {
-    // Its name stands above it now, not only in the field.
-    control.removeAttribute("aria-label");
-    control.classList.remove("input-sm");
     return makeField(t(label), control, hint);
   }
 
@@ -267,14 +264,12 @@
     clearMarks(dom.sessionCreateForm);
     limitFields([[dom.scTitle, 120]]);
     dom.scTitle.placeholder = t("scTitleExample");
-    dom.scThread.placeholder = (findChannel(threadChannel) || {}).kind === "slack" ? "1700000000.123456" : "123456789012345678";
-    dom.scMode.hidden = true;
+    dom.scThread.placeholder = (findChannel(state.threadForm.channel) || {}).kind === "slack" ? "1700000000.123456" : "123456789012345678";
     fillForm(dom.sessionCreateSubmit, [
       formField("scTitle", dom.scTitle),
       formField("scThread", dom.scThread, "scThreadTip"),
-      formField("formModel", makeModeChoice("thread-mode", t("defaultOption"), dom.scMode.value, function (value) { dom.scMode.value = value; })),
-      formField("formThink", dom.scThinking),
-      dom.scMode
+      formField("formModel", makeModeChoice("thread-mode", t("defaultOption"), state.threadForm.mode, function (value) { state.threadForm.mode = value; })),
+      formField("formThink", dom.scThinking)
     ]);
   }
 

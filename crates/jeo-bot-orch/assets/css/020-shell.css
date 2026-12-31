@@ -271,19 +271,6 @@
   color: var(--text-muted);
 }
 
-/* Small parts of the forms */
-.sidebar-create-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 10px;
-}
-
-.field-mini {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
 .mono-input {
   font-family: var(--font-mono);
   font-size: 13px;

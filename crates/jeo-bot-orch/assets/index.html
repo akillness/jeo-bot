@@ -239,31 +239,22 @@
         <div id="sessions-grid" class="cards-grid-2"></div>
       </section>
 
-      <!-- newbot -->
+      <!-- newbot. The names of the fields and their order come from the script, also in the next three forms. -->
       <div id="pg-newbot" class="popup-page" hidden>
         <img class="page-art" src="/assets/art/team.webp" alt="" width="528" height="165" loading="lazy" decoding="async">
         <div id="starter-bots"></div>
         <form id="bot-create-form" class="creator-form" autocomplete="off">
           <h3 id="bot-create-title" class="card-title">Your own bot</h3>
-          <input id="bot-create-name" class="text-input input-sm" type="text" placeholder="Mina" required>
-          <input id="bot-create-slug" name="bot-slug" class="text-input input-sm mono-input" type="text" placeholder="mina" spellcheck="false">
-          <input id="bot-create-desc" class="text-input input-sm" type="text" placeholder="Sums up long reports">
-          <label class="field-mini">
-            <span id="bot-create-access-label" class="compact-label"></span>
-            <select id="bot-create-access" class="select-input input-sm">
-              <option value="readonly">readonly</option>
-              <option value="worktree-write">worktree-write</option>
-            </select>
-          </label>
-          <p id="bot-create-access-hint" class="form-hint"></p>
-          <div class="sidebar-create-row">
-            <input id="bot-create-provider" class="text-input input-sm mono-input" type="text" placeholder="automatic" spellcheck="false">
-            <input id="bot-create-model" class="text-input input-sm mono-input" type="text" placeholder="automatic" spellcheck="false">
-          </div>
-          <label class="field-mini">
-            <span id="bot-create-thinking-label" class="compact-label"></span>
-            <select id="bot-create-thinking" class="select-input input-sm"></select>
-          </label>
+          <input id="bot-create-name" class="text-input" type="text" placeholder="Mina" required>
+          <input id="bot-create-slug" name="bot-slug" class="text-input mono-input" type="text" placeholder="mina" spellcheck="false">
+          <input id="bot-create-desc" class="text-input" type="text" placeholder="Sums up long reports">
+          <select id="bot-create-access" class="select-input">
+            <option value="readonly">readonly</option>
+            <option value="worktree-write">worktree-write</option>
+          </select>
+          <input id="bot-create-provider" class="text-input mono-input" type="text" placeholder="automatic" spellcheck="false">
+          <input id="bot-create-model" class="text-input mono-input" type="text" placeholder="automatic" spellcheck="false">
+          <select id="bot-create-thinking" class="select-input"></select>
           <div class="creator-actions">
             <button id="bot-create-submit" class="btn btn-primary" type="submit">Add the bot</button>
           </div>
@@ -274,24 +265,10 @@
       <div id="pg-newgroup" class="popup-page" hidden>
         <img class="page-art" src="/assets/art/chatroom.webp" alt="" width="360" height="203" loading="lazy" decoding="async">
         <form id="room-create-form" class="creator-form" autocomplete="off">
-          <div class="form-grid-3">
-            <label class="provider-field">
-              <span id="rc-name-label" class="compact-label"></span>
-              <input id="rc-name" class="text-input" type="text" placeholder="Trip to Busan" required>
-            </label>
-            <label class="provider-field">
-              <span id="rc-max-hops-label" class="compact-label"></span>
-              <input id="rc-max-hops" class="text-input mono-input" type="number" min="1" max="20" value="4">
-            </label>
-            <label class="provider-field">
-              <span id="rc-max-turns-label" class="compact-label"></span>
-              <input id="rc-max-turns" class="text-input mono-input" type="number" min="1" max="64" value="12">
-            </label>
-          </div>
-          <div class="provider-field">
-            <span id="rc-members-label" class="compact-label"></span>
-            <div id="rc-members-checks" class="member-checks"></div>
-          </div>
+          <input id="rc-name" class="text-input" type="text" placeholder="Trip to Busan" required>
+          <input id="rc-max-hops" class="text-input mono-input" type="number" min="1" max="20" value="4">
+          <input id="rc-max-turns" class="text-input mono-input" type="number" min="1" max="64" value="12">
+          <div id="rc-members-checks" class="member-checks"></div>
           <div class="creator-actions">
             <button id="room-create-submit" class="btn btn-primary" type="submit">Make the group</button>
           </div>
@@ -306,48 +283,16 @@
         </div>
         <div class="alert-banner is-info" id="cc-security-note">Never type a token or a password here. JeoBts only stores the name of the environment variable that holds it.</div>
         <form id="channel-create-form" class="creator-form" autocomplete="off">
-          <div class="form-grid-2">
-            <label class="provider-field">
-              <span id="cc-name-label" class="compact-label"></span>
-              <input id="cc-name" class="text-input mono-input" type="text" spellcheck="false" placeholder="team-news" required>
-            </label>
-            <label class="provider-field">
-              <span id="cc-bot-label" class="compact-label"></span>
-              <select id="cc-bot" class="select-input"></select>
-            </label>
-            <label class="provider-field">
-              <span id="cc-room-label" class="compact-label"></span>
-              <select id="cc-room" class="select-input"></select>
-            </label>
-            <label class="provider-field">
-              <span id="cc-channel-id-label" class="compact-label"></span>
-              <input id="cc-channel-id" class="text-input mono-input" type="text" spellcheck="false" placeholder="channel id">
-            </label>
-            <label class="provider-field">
-              <span id="cc-webhook-env-label" class="compact-label"></span>
-              <input id="cc-webhook-env" class="text-input mono-input" type="text" spellcheck="false" placeholder="DISCORD_WEBHOOK_URL">
-            </label>
-            <label class="provider-field">
-              <span id="cc-token-env-label" class="compact-label"></span>
-              <input id="cc-token-env" class="text-input mono-input" type="text" spellcheck="false" placeholder="DISCORD_BOT_TOKEN">
-            </label>
-            <label class="provider-field">
-              <span id="cc-pubkey-env-label" class="compact-label"></span>
-              <input id="cc-pubkey-env" class="text-input mono-input" type="text" spellcheck="false" placeholder="DISCORD_PUBLIC_KEY">
-            </label>
-            <label class="provider-field">
-              <span id="cc-signing-env-label" class="compact-label"></span>
-              <input id="cc-signing-env" class="text-input mono-input" type="text" spellcheck="false" placeholder="SLACK_SIGNING_SECRET">
-            </label>
-            <label class="provider-field">
-              <span id="cc-allowed-channels-label" class="compact-label"></span>
-              <input id="cc-allowed-channels" class="text-input mono-input" type="text" spellcheck="false" placeholder="only the channel ID above">
-            </label>
-            <label class="provider-field">
-              <span id="cc-allowed-users-label" class="compact-label"></span>
-              <input id="cc-allowed-users" class="text-input mono-input" type="text" spellcheck="false" placeholder="everyone, or IDs: U01, U02">
-            </label>
-          </div>
+          <input id="cc-name" class="text-input mono-input" type="text" spellcheck="false" placeholder="team-news" required>
+          <select id="cc-bot" class="select-input"></select>
+          <select id="cc-room" class="select-input"></select>
+          <input id="cc-channel-id" class="text-input mono-input" type="text" spellcheck="false" placeholder="channel id">
+          <input id="cc-webhook-env" class="text-input mono-input" type="text" spellcheck="false" placeholder="DISCORD_WEBHOOK_URL">
+          <input id="cc-token-env" class="text-input mono-input" type="text" spellcheck="false" placeholder="DISCORD_BOT_TOKEN">
+          <input id="cc-pubkey-env" class="text-input mono-input" type="text" spellcheck="false" placeholder="DISCORD_PUBLIC_KEY">
+          <input id="cc-signing-env" class="text-input mono-input" type="text" spellcheck="false" placeholder="SLACK_SIGNING_SECRET">
+          <input id="cc-allowed-channels" class="text-input mono-input" type="text" spellcheck="false" placeholder="only the channel ID above">
+          <input id="cc-allowed-users" class="text-input mono-input" type="text" spellcheck="false" placeholder="everyone, or IDs: U01, U02">
           <label class="checkbox-label">
             <input id="cc-require-mention" type="checkbox">
             <span id="cc-require-mention-label">Answer only messages with an @mention (of anyone)</span>
@@ -361,24 +306,9 @@
       <!-- thread -->
       <div id="pg-thread" class="popup-page" hidden>
         <form id="session-create-form" class="creator-form" autocomplete="off">
-          <div class="form-grid-2">
-            <label class="provider-field">
-              <span id="sc-title-label" class="compact-label"></span>
-              <input id="sc-title" class="text-input" type="text" placeholder="Release triage" required>
-            </label>
-            <label class="provider-field">
-              <span id="sc-thread-label" class="compact-label"></span>
-              <input id="sc-thread" class="text-input mono-input" type="text" spellcheck="false" placeholder="thread id">
-            </label>
-            <label class="provider-field">
-              <span id="sc-mode-label" class="compact-label"></span>
-              <input id="sc-mode" class="text-input mono-input" type="text" spellcheck="false" placeholder="router:default">
-            </label>
-            <label class="provider-field">
-              <span id="sc-thinking-label" class="compact-label"></span>
-              <select id="sc-thinking" class="select-input"></select>
-            </label>
-          </div>
+          <input id="sc-title" class="text-input" type="text" placeholder="Release triage" required>
+          <input id="sc-thread" class="text-input mono-input" type="text" spellcheck="false" placeholder="thread id">
+          <select id="sc-thinking" class="select-input"></select>
           <div class="creator-actions">
             <button id="session-create-submit" class="btn btn-primary" type="submit">Open the conversation</button>
           </div>
