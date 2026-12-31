@@ -5,12 +5,14 @@ filegroup(
     srcs = [
         "//crates/env_filter:env_filter_files",
         "//crates/items_fsm:items_fsm_files",
+        "//crates/peer_acl_fsm:peer_acl_fsm_files",
         "//crates/plugin_lifecycle_fsm:plugin_lifecycle_fsm_files",
         "//crates/policy_gate:policy_gate_files",
         "//crates/room_fsm:room_fsm_files",
         "//crates/scheduler_fsm:scheduler_fsm_files",
         "//crates/skill_lifecycle_fsm:skill_lifecycle_fsm_files",
         "//crates/task_fsm:task_fsm_files",
+        "//crates/webhook_ledger_fsm:webhook_ledger_fsm_files",
     ],
     visibility = ["//visibility:public"],
 )

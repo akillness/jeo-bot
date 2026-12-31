@@ -72,6 +72,8 @@ pub struct SandboxSpec {
     /// M-1: Pre-validated canonical linked git worktree paths resolved ONCE before profile rendering.
     /// Neither `render_seatbelt_profile` nor `build_bwrap_args` ever re-canonicalizes these paths.
     pub validated_git_paths: ValidatedGitWorktreePaths,
+    /// Optional exact canonical Unix Domain Socket path allowed for `jeo-host` ↔ `jeo-cell` RPC.
+    pub uds_socket_allow: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1402,10 +1404,23 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
         )
     });
 
+    let mut uds_variants = BTreeSet::new();
+    if let Some(ref uds) = spec.uds_socket_allow {
+        push_lexical_macos_aliases(&mut uds_variants, uds);
+    }
+
     // M-2: Scoped egress + Unix socket policy (NO blanket local/remote unix-socket allows!).
     match spec.egress {
         SandboxEgressPolicy::Deny => {
             sb.push_str("(deny network-outbound)\n");
+            if !uds_variants.is_empty() {
+                sb.push_str("(allow network-outbound\n");
+                for p in &uds_variants {
+                    let esc = validate_and_escape_sbpl_path(p)?;
+                    sb.push_str(&format!("  (remote unix-socket (literal \"{esc}\"))\n"));
+                }
+                sb.push_str(")\n");
+            }
         }
         SandboxEgressPolicy::LoopbackOnly => {
             sb.push_str("(deny network-outbound)\n");
@@ -1414,6 +1429,10 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
             for p in &tmp_variants {
                 let esc = validate_and_escape_sbpl_path(p)?;
                 sb.push_str(&format!("  (remote unix-socket (subpath \"{esc}\"))\n"));
+            }
+            for p in &uds_variants {
+                let esc = validate_and_escape_sbpl_path(p)?;
+                sb.push_str(&format!("  (remote unix-socket (literal \"{esc}\"))\n"));
             }
             if ws_is_own_browser_profile {
                 for p in &ws_variants {
@@ -1432,6 +1451,10 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
             for p in &tmp_variants {
                 let esc = validate_and_escape_sbpl_path(p)?;
                 sb.push_str(&format!("  (remote unix-socket (subpath \"{esc}\"))\n"));
+            }
+            for p in &uds_variants {
+                let esc = validate_and_escape_sbpl_path(p)?;
+                sb.push_str(&format!("  (remote unix-socket (literal \"{esc}\"))\n"));
             }
             sb.push_str("  (remote unix-socket (literal \"/private/var/run/mDNSResponder\"))\n");
             sb.push_str("  (remote unix-socket (literal \"/var/run/mDNSResponder\"))\n");
@@ -2062,7 +2085,7 @@ pub fn build_security_posture(
         SecurityControlEntry {
             control: "HMAC-chained activity log + external head".into(),
             enforcement: "enforced".into(),
-            layer: "sqlite v9 + activity-head.json".into(),
+            layer: "sqlite v10 + activity-head.json".into(),
             detail: "Length-prefixed HMAC-SHA256 chain keyed by activity.key (0600) with authenticated external head/count checkpoint detects edits, NULL swaps, tail deletion, truncation, full wipe, and forged appends".into(),
         },
         SecurityControlEntry {
@@ -2141,6 +2164,7 @@ mod tests {
             extra_write_allow: vec![],
             extra_write_literal_files: vec![],
             validated_git_paths: ValidatedGitWorktreePaths::default(),
+            uds_socket_allow: None,
         };
         let sb = render_seatbelt_profile(&spec).unwrap();
         let allow_pos = sb.find("(allow file-write*").unwrap();
@@ -2182,6 +2206,7 @@ mod tests {
             extra_write_allow: vec![],
             extra_write_literal_files: vec![],
             validated_git_paths: ValidatedGitWorktreePaths::default(),
+            uds_socket_allow: None,
         };
         assert!(matches!(
             render_seatbelt_profile(&spec),
@@ -2205,6 +2230,7 @@ mod tests {
             extra_write_allow: vec![],
             extra_write_literal_files: vec![],
             validated_git_paths: ValidatedGitWorktreePaths::default(),
+            uds_socket_allow: None,
         };
         let err = plan_sandbox_execution(&spec, Some(Path::new("/nonexistent/sandbox-exec")))
             .unwrap_err();
@@ -2230,6 +2256,7 @@ mod tests {
             extra_write_allow: vec![],
             extra_write_literal_files: vec![],
             validated_git_paths: ValidatedGitWorktreePaths::default(),
+            uds_socket_allow: None,
         };
         let args = build_bwrap_args(&spec).unwrap();
         let _ = fs::remove_dir_all(&base);
@@ -2285,6 +2312,7 @@ mod tests {
             extra_write_allow: vec![],
             extra_write_literal_files: vec![],
             validated_git_paths: ValidatedGitWorktreePaths::default(),
+            uds_socket_allow: None,
         };
         let sb = render_seatbelt_profile(&spec).unwrap();
         let canon_own = resolve_canonical_for_sandbox(&own_bp);
@@ -2543,6 +2571,7 @@ mod tests {
             extra_write_allow: vec![],
             extra_write_literal_files: vec![],
             validated_git_paths: ValidatedGitWorktreePaths::default(),
+            uds_socket_allow: None,
         };
         let sb = render_seatbelt_profile(&spec).unwrap();
         #[cfg(unix)]
@@ -2675,6 +2704,7 @@ mod tests {
             extra_write_allow: vec![],
             extra_write_literal_files: vec![],
             validated_git_paths: ValidatedGitWorktreePaths::default(),
+            uds_socket_allow: None,
         };
         let sb = render_seatbelt_profile(&spec).unwrap();
         let bwrap = build_bwrap_args(&spec).unwrap();

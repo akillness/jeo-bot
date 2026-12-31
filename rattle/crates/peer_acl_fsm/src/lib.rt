@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: MIT
+// Mirrors crates/jeo-bot-policy/src/peer_acl_fsm.rs
+// Target: anthropics/rattle @ 3237c1496bb7566637d2bacf51c67d8c984d4e56
+
+#![targets("x86_64-linux")]
+
+pub const UDS_MAX_FRAME_BYTES: u32 = 262144;
+pub const UDS_MAX_CONCURRENT_PEERS: u32 = 32;
+pub const UDS_MAX_METHODS_PER_ROLE: u32 = 12;
+pub const UDS_TOKEN_MIN_BYTES: u32 = 32;
+pub const UDS_REQUEST_TIMEOUT_MS: u64 = 15000;
+pub const UDS_DEFAULT_TTL_SECS: u64 = 3600;
+
+#[derive(Drop, Copy)]
+pub enum PeerSessionState {
+    Unauthenticated,
+    Authenticated,
+    Scoped,
+    Denied,
+    Revoked,
+    Closed,
+}
+
+#[derive(Drop, Copy)]
+pub enum PeerTransitionDecision {
+    Allow,
+    RejectTerminal,
+    RejectInvalidTransition,
+}
+
+#[derive(Drop, Copy)]
+pub enum PeerRpcDecision {
+    Allow,
+    DenyUidMismatch,
+    DenyInvalidToken,
+    DenyRevoked,
+    DenyMethodNotAllowed,
+    DenyInvalidState,
+    DenyPayloadTooLarge,
+}
+
+#[total]
+pub fn is_terminal_peer_state(state: PeerSessionState) -> bool
+    ensures {
+        result ≡ specs.is_terminal_peer_state_spec state
+    }
+{
+    match state {
+        PeerSessionState::Revoked => true,
+        PeerSessionState::Closed => true,
+        PeerSessionState::Unauthenticated => false,
+        PeerSessionState::Authenticated => false,
+        PeerSessionState::Scoped => false,
+        PeerSessionState::Denied => false,
+    }
+}
+
+#[total]
+pub fn can_transition(from: PeerSessionState, to: PeerSessionState) -> bool
+    ensures {
+        result ≡ specs.can_transition_spec from to
+    }
+{
+    match from {
+        PeerSessionState::Unauthenticated => match to {
+            PeerSessionState::Authenticated => true,
+            PeerSessionState::Denied => true,
+            PeerSessionState::Revoked => true,
+            PeerSessionState::Closed => true,
+            PeerSessionState::Unauthenticated => false,
+            PeerSessionState::Scoped => false,
+        },
+        PeerSessionState::Authenticated => match to {
+            PeerSessionState::Scoped => true,
+            PeerSessionState::Denied => true,
+            PeerSessionState::Revoked => true,
+            PeerSessionState::Closed => true,
+            PeerSessionState::Unauthenticated => false,
+            PeerSessionState::Authenticated => false,
+        },
+        PeerSessionState::Scoped => match to {
+            PeerSessionState::Scoped => true,
+            PeerSessionState::Denied => true,
+            PeerSessionState::Revoked => true,
+            PeerSessionState::Closed => true,
+            PeerSessionState::Unauthenticated => false,
+            PeerSessionState::Authenticated => false,
+        },
+        PeerSessionState::Denied => match to {
+            PeerSessionState::Closed => true,
+            PeerSessionState::Unauthenticated => false,
+            PeerSessionState::Authenticated => false,
+            PeerSessionState::Scoped => false,
+            PeerSessionState::Denied => false,
+            PeerSessionState::Revoked => false,
+        },
+        PeerSessionState::Revoked => false,
+        PeerSessionState::Closed => false,
+    }
+}
+
+#[total]
+pub fn check_peer_transition(
+    from: PeerSessionState,
+    to: PeerSessionState,
+) -> PeerTransitionDecision
+    ensures {
+        result ≡ specs.check_peer_transition_spec from to
+    }
+{
+    if is_terminal_peer_state(from) {
+        return PeerTransitionDecision::RejectTerminal;
+    }
+    if can_transition(from, to) {
+        PeerTransitionDecision::Allow
+    } else {
+        PeerTransitionDecision::RejectInvalidTransition
+    }
+}
+
+#[total]
+pub fn can_invoke_peer_rpc(
+    state: PeerSessionState,
+    uid_matched: bool,
+    token_valid: bool,
+    token_revoked: bool,
+    method_allowed: bool,
+    frame_bytes: u32,
+) -> PeerRpcDecision
+    ensures {
+        result ≡ specs.can_invoke_peer_rpc_spec state uid_matched token_valid token_revoked method_allowed frame_bytes
+    }
+{
+    if !uid_matched {
+        return PeerRpcDecision::DenyUidMismatch;
+    }
+    if token_revoked {
+        return PeerRpcDecision::DenyRevoked;
+    }
+    if !token_valid {
+        return PeerRpcDecision::DenyInvalidToken;
+    }
+    if frame_bytes > UDS_MAX_FRAME_BYTES {
+        return PeerRpcDecision::DenyPayloadTooLarge;
+    }
+    match state {
+        PeerSessionState::Scoped => {
+            if method_allowed {
+                PeerRpcDecision::Allow
+            } else {
+                PeerRpcDecision::DenyMethodNotAllowed
+            }
+        }
+        PeerSessionState::Unauthenticated => PeerRpcDecision::DenyInvalidState,
+        PeerSessionState::Authenticated => PeerRpcDecision::DenyInvalidState,
+        PeerSessionState::Denied => PeerRpcDecision::DenyInvalidState,
+        PeerSessionState::Revoked => PeerRpcDecision::DenyRevoked,
+        PeerSessionState::Closed => PeerRpcDecision::DenyInvalidState,
+    }
+}
+
+#[total]
+pub fn is_uds_frame_size_allowed(frame_bytes: u32) -> bool
+    ensures {
+        result ≡ specs.is_uds_frame_size_allowed_spec frame_bytes
+    }
+{
+    frame_bytes > 0 && frame_bytes <= UDS_MAX_FRAME_BYTES
+}
+
+#[total]
+pub fn can_accept_peer(active_peers: u32) -> bool
+    ensures {
+        result ≡ specs.can_accept_peer_spec active_peers
+    }
+{
+    active_peers < UDS_MAX_CONCURRENT_PEERS
+}

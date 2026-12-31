@@ -1122,6 +1122,7 @@ mod tests {
             token: Some(token.clone()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,

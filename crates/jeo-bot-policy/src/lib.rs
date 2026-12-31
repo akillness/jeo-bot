@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agent_login;
+pub mod artifacts;
 pub mod automation;
 pub mod browser;
 pub mod channels;
@@ -15,6 +16,7 @@ pub mod look_around;
 pub mod memory_tidy;
 pub mod orchestration;
 pub mod output_compress;
+pub mod peer_acl_fsm;
 pub mod plugin_lifecycle_fsm;
 pub mod policy_gate;
 pub mod room_fsm;
@@ -22,6 +24,7 @@ pub mod router;
 pub mod safety;
 pub mod sandbox;
 pub mod scheduler_fsm;
+pub mod self_update;
 pub mod sha256;
 pub mod skill_lifecycle_fsm;
 pub mod slack_cards;
@@ -33,6 +36,7 @@ pub mod webhooks;
 pub mod worktree;
 
 pub use agent_login::*;
+pub use artifacts::*;
 pub use automation::*;
 pub use browser::*;
 pub use channels::*;
@@ -54,6 +58,13 @@ pub use look_around::*;
 pub use memory_tidy::*;
 pub use orchestration::*;
 pub use output_compress::*;
+pub use peer_acl_fsm::{
+    allowed_methods_for_role, can_accept_peer, can_invoke_peer_rpc,
+    can_transition as can_transition_peer, check_peer_transition, is_method_allowed_for_role,
+    is_terminal_peer_state, is_uds_frame_size_allowed, CONNECTOR_PEER_METHODS,
+    READONLY_PEER_METHODS, UDS_DEFAULT_TTL_SECS, UDS_MAX_CONCURRENT_PEERS, UDS_MAX_FRAME_BYTES,
+    UDS_MAX_METHODS_PER_ROLE, UDS_REQUEST_TIMEOUT_MS, UDS_TOKEN_MIN_BYTES, WORKER_PEER_METHODS,
+};
 pub use plugin_lifecycle_fsm::{
     can_acquire_worker_slot, can_activate_plugin, can_transition as can_transition_plugin,
     check_plugin_transition, is_killlist_cache_fresh, is_sandboxed_ui_size_allowed,
@@ -67,6 +78,7 @@ pub use router::*;
 pub use safety::*;
 pub use sandbox::*;
 pub use scheduler_fsm::*;
+pub use self_update::*;
 pub use sha256::*;
 pub use skill_lifecycle_fsm::*;
 pub use slack_cards::*;

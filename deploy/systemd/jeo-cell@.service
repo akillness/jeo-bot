@@ -1,0 +1,23 @@
+[Unit]
+Description=jeo-bot Untrusted Runtime Cell (%i)
+Requires=jeo-host.service
+After=jeo-host.service
+
+[Service]
+Type=simple
+User=jeobot-cell
+Group=jeobot-cell
+ExecStart=/usr/local/bin/jeo-bot cell run --uds /var/lib/jeo-bot/run/jeo-host.sock --role worker --scope %i --sandbox enforce -- /usr/local/bin/jeo-bot worker-entrypoint
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateNetwork=true
+ProtectSystem=strict
+ProtectHome=true
+UMask=0077
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

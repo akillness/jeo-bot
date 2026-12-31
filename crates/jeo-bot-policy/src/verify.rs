@@ -30,6 +30,13 @@ use crate::output_compress::{
     is_compress_bypass_env_val, is_compress_bypass_flags, is_do_not_distort_command,
     looks_like_structured_or_hash_payload,
 };
+use crate::peer_acl_fsm::{
+    can_accept_peer, can_invoke_peer_rpc, can_transition as can_transition_peer,
+    check_peer_transition, is_method_allowed_for_role, is_terminal_peer_state,
+    is_uds_frame_size_allowed, CONNECTOR_PEER_METHODS, READONLY_PEER_METHODS, UDS_DEFAULT_TTL_SECS,
+    UDS_MAX_CONCURRENT_PEERS, UDS_MAX_FRAME_BYTES, UDS_MAX_METHODS_PER_ROLE,
+    UDS_REQUEST_TIMEOUT_MS, UDS_TOKEN_MIN_BYTES, WORKER_PEER_METHODS,
+};
 use crate::plugin_lifecycle_fsm::{
     can_acquire_worker_slot, can_activate_plugin, can_transition as can_transition_plugin,
     check_plugin_transition, is_killlist_cache_fresh, is_sandboxed_ui_size_allowed,
@@ -79,8 +86,9 @@ use crate::webhook_ledger_fsm::{
 };
 use crate::RATTLE_UPSTREAM_COMMIT;
 use jeo_bot_types::{
-    AccessMode, ItemState, JevAttestationTier, JevBackendKind, JevGateVerdict,
-    PluginLifecycleState, ScheduleKind, TaskKind, TaskState, WebhookCallState,
+    AccessMode, ItemState, JevAttestationTier, JevBackendKind, JevGateVerdict, PeerRole,
+    PeerRpcDecision, PeerSessionState, PeerTransitionDecision, PluginLifecycleState, ScheduleKind,
+    TaskKind, TaskState, WebhookCallState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -566,6 +574,48 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         crate_name: "webhook_ledger_fsm".to_string(),
         passed: webhook_fsm_ok,
         detail: "15-state webhook ledger FSM, monotonic epoch fencing, 100 KiB cap, exactly-once start grant".to_string(),
+    });
+
+    // 16. peer_acl_fsm (10th Rattle FSM)
+    let peer_acl_ok = UDS_MAX_FRAME_BYTES == 262_144
+        && UDS_MAX_CONCURRENT_PEERS == 32
+        && UDS_MAX_METHODS_PER_ROLE == 12
+        && UDS_TOKEN_MIN_BYTES == 32
+        && UDS_REQUEST_TIMEOUT_MS == 15_000
+        && UDS_DEFAULT_TTL_SECS == 3_600
+        && READONLY_PEER_METHODS.len() <= UDS_MAX_METHODS_PER_ROLE as usize
+        && WORKER_PEER_METHODS.len() <= UDS_MAX_METHODS_PER_ROLE as usize
+        && CONNECTOR_PEER_METHODS.len() <= UDS_MAX_METHODS_PER_ROLE as usize
+        && is_terminal_peer_state(PeerSessionState::Revoked)
+        && is_terminal_peer_state(PeerSessionState::Closed)
+        && !is_terminal_peer_state(PeerSessionState::Scoped)
+        && can_transition_peer(
+            PeerSessionState::Unauthenticated,
+            PeerSessionState::Authenticated,
+        )
+        && !can_transition_peer(PeerSessionState::Unauthenticated, PeerSessionState::Scoped)
+        && check_peer_transition(PeerSessionState::Revoked, PeerSessionState::Closed)
+            == PeerTransitionDecision::RejectTerminal
+        && can_invoke_peer_rpc(PeerSessionState::Scoped, false, true, false, true, 64)
+            == PeerRpcDecision::DenyUidMismatch
+        && can_invoke_peer_rpc(PeerSessionState::Scoped, true, true, true, true, 64)
+            == PeerRpcDecision::DenyRevoked
+        && can_invoke_peer_rpc(PeerSessionState::Scoped, true, true, false, false, 64)
+            == PeerRpcDecision::DenyMethodNotAllowed
+        && can_invoke_peer_rpc(PeerSessionState::Scoped, true, true, false, true, 64)
+            == PeerRpcDecision::Allow
+        && is_uds_frame_size_allowed(262_144)
+        && !is_uds_frame_size_allowed(0)
+        && !is_uds_frame_size_allowed(262_145)
+        && can_accept_peer(31)
+        && !can_accept_peer(32)
+        && is_method_allowed_for_role(PeerRole::Readonly, "sentinel.check")
+        && !is_method_allowed_for_role(PeerRole::Readonly, "privsep.connector_call");
+    checks.push(PolicyCheckResult {
+        crate_name: "peer_acl_fsm".to_string(),
+        passed: peer_acl_ok,
+        detail: "6-state UDS PeerACL FSM, kernel UID/token/revocation/frame/method enforcement"
+            .to_string(),
     });
 
     let all_passed = checks.iter().all(|c| c.passed);

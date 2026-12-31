@@ -272,6 +272,14 @@ fn rattle_fsms_manifest() -> Value {
             "states": 15,
             "state_names": ["Received", "Queued", "Ignored", "Paused", "Delivered", "Cancelled", "WaitingCapacity", "Started", "Folded", "Refused", "Missed", "Unavailable", "Completed", "Failed", "Unverifiable"],
             "invariant": "225-pair .antt/.rt/.rs parity; 100 KiB body cap; epoch fence; 200/hr hook, 300/hr acct, 10k/day"
+        },
+        {
+            "name": "peer_acl_fsm",
+            "crate_path": "rattle/crates/peer_acl_fsm",
+            "rust_mirror": "crates/jeo-bot-policy/src/peer_acl_fsm.rs",
+            "states": 6,
+            "state_names": ["Unauthenticated", "Authenticated", "Scoped", "Denied", "Revoked", "Closed"],
+            "invariant": "36-pair .antt/.rt/.rs parity; SO_PEERCRED/LOCAL_PEERCRED UID match; 256 KiB UDS frame cap; role method ACL"
         }
     ])
 }

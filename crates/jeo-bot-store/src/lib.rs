@@ -8,16 +8,23 @@ mod wave4;
 pub use wave4::AtomicWebhookAdmitOutcome;
 mod sandbox_exec;
 pub use sandbox_exec::{
-    create_per_run_sandbox_temp_dir, prepare_sandboxed_command, resolve_effective_sandbox_config,
-    resolve_effective_sandbox_config_with_default_egress, resolve_sandbox_mode_for_home,
-    resolve_sandbox_mode_for_workspace, stricter_egress, PreparedSandboxCommand,
-    SandboxTempDirGuard,
+    create_per_run_sandbox_temp_dir, prepare_sandboxed_command, prepare_sandboxed_command_with_uds,
+    resolve_effective_sandbox_config, resolve_effective_sandbox_config_with_default_egress,
+    resolve_sandbox_mode_for_home, resolve_sandbox_mode_for_workspace, stricter_egress,
+    PreparedSandboxCommand, SandboxTempDirGuard,
+};
+mod db_crypto;
+pub use db_crypto::{
+    db_encryption_status, encrypt_database_file, file_has_sqlite_plaintext_header,
+    open_db_connection_with_optional_key, sqlcipher_compiled, verify_database_integrity,
 };
 mod wave45;
 pub use wave45::{
     compute_activity_hash, compute_activity_hash_keyed, NewActivityEvent, ACTIVITY_GENESIS_HASH,
     ACTIVITY_HEAD_FILE_NAME, ACTIVITY_KEY_FILE_NAME,
 };
+mod wave5a;
+pub use wave5a::SCHEMA_V10_SQL;
 
 use chrono::Utc;
 use jeo_bot_policy::{
@@ -52,7 +59,7 @@ use thiserror::Error;
 
 pub const BOT_MEMORY_LINE_CAP: usize = 200;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 pub const CHANNEL_EVENTS_MAX_PER_CHANNEL: usize = 5000;
 pub const ROUTER_AUDIT_MAX_ROWS: usize = 2000;
 pub const MAX_SKILL_FILE_BYTES: u64 = 64 * 1024;
@@ -3071,6 +3078,17 @@ impl StateDb {
         }
         self.ensure_v9_enhancements_v2()?;
         self.ensure_v9_enhancements_v3()?;
+        if version < 10 {
+            self.with_savepoint("sp_migrate_v10", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 10 {
+                    return Ok(());
+                }
+                conn.execute_batch(wave5a::SCHEMA_V10_SQL)?;
+                conn.execute_batch("PRAGMA user_version = 10;")?;
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 

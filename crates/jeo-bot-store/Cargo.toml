@@ -10,6 +10,10 @@ description = "SQLite WAL store with SAVEPOINT transactions, bot registry, FTS5 
 [lints]
 workspace = true
 
+[features]
+default = []
+sqlcipher = ["rusqlite/bundled-sqlcipher"]
+
 [dependencies]
 chrono.workspace = true
 getrandom.workspace = true

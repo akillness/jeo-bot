@@ -47,7 +47,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_UI_PORT: u16 = 4789;
-pub const MAX_SSE_CONNS: usize = 16;
+pub const MAX_SSE_CONNS: usize = 64;
 pub const MAX_UI_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_UI_AUTH_BODY_BYTES: usize = 4096;
 pub const MAX_UI_SESSIONS: usize = 64;
@@ -103,6 +103,7 @@ pub struct UiServeConfig {
     pub allow_non_loopback: bool,
     pub rate_limit_per_min: u32,
     pub scheduler_tick_secs: u64,
+    pub trust_proxy_loopback: bool,
 }
 
 impl Default for UiServeConfig {
@@ -118,6 +119,7 @@ impl Default for UiServeConfig {
             allow_non_loopback: false,
             rate_limit_per_min: 120,
             scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
+            trust_proxy_loopback: false,
         }
     }
 }
@@ -205,6 +207,7 @@ impl UiSessionStore {
 enum UiAuthKind {
     Bearer,
     Cookie(String),
+    TrustedProxy(String),
 }
 
 pub(crate) struct UiServerState {
@@ -231,6 +234,8 @@ pub(crate) struct UiServerState {
     pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) active_token_scrub: Option<String>,
     pub(crate) agent_bins: AgentBinaryOverrides,
+    pub(crate) trust_proxy_loopback: bool,
+    pub(crate) proxy_csrf_tokens: Mutex<BTreeMap<String, String>>,
 }
 
 impl UiServerState {
@@ -287,6 +292,8 @@ impl UiServerState {
             shutdown,
             active_token_scrub,
             agent_bins,
+            trust_proxy_loopback: false,
+            proxy_csrf_tokens: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -298,6 +305,16 @@ impl UiServerState {
             UiAuthKind::Cookie(sid) => {
                 let mut store = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 store.verify_and_get_csrf(sid)
+            }
+            UiAuthKind::TrustedProxy(user) => {
+                let mut map = self
+                    .proxy_csrf_tokens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let tok = map
+                    .entry(user.clone())
+                    .or_insert_with(|| random_hex(32).unwrap_or_default());
+                (!tok.is_empty()).then(|| tok.clone())
             }
         }
     }
@@ -314,7 +331,7 @@ impl UiServerState {
 
     fn is_sse_auth_still_valid(&self, auth: &UiAuthKind) -> bool {
         match auth {
-            UiAuthKind::Bearer => true,
+            UiAuthKind::Bearer | UiAuthKind::TrustedProxy(_) => true,
             UiAuthKind::Cookie(sid) => {
                 let mut store = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 store.verify_constant_time(sid)
@@ -339,6 +356,7 @@ pub fn is_ui_route(path: &str) -> bool {
         || crate::wave3_api::is_wave3_route(path)
         || crate::wave4_api::is_wave4_route(path)
         || crate::wave45_api::is_wave45_route(path)
+        || crate::wave5a_api::is_wave5a_route(path)
 }
 
 fn parse_bind_ip(host: &str) -> Result<IpAddr, OrchError> {
@@ -424,6 +442,11 @@ pub fn bind_ui_server(
         }
     }
     let ip = parse_bind_ip(&cfg.host)?;
+    if cfg.trust_proxy_loopback && !ip.is_loopback() {
+        return Err(OrchError::InvalidArg(
+            "--trust-proxy-loopback is only permitted on loopback binds (127.0.0.1 / ::1)".into(),
+        ));
+    }
     let (token, generated) = resolve_ui_token(ip, cfg)?;
     let listener = TcpListener::bind(SocketAddr::new(ip, cfg.port))?;
     let addr = listener.local_addr()?;
@@ -476,7 +499,7 @@ pub fn serve_ui_forever(home: BotHome, cfg: UiServeConfig) -> Result<(), OrchErr
             executor.clone(),
         ))
     };
-    let serve_res = serve_ui_with_listener(
+    let serve_res = serve_ui_with_listener_and_proxy(
         home,
         listener,
         addr,
@@ -487,6 +510,7 @@ pub fn serve_ui_forever(home: BotHome, cfg: UiServeConfig) -> Result<(), OrchErr
         cfg.rate_limit_per_min,
         None,
         Arc::clone(&shutdown),
+        cfg.trust_proxy_loopback,
     );
     shutdown.store(true, Ordering::Relaxed);
     if let Some(s) = scheduler {
@@ -516,14 +540,45 @@ pub fn serve_ui_with_listener(
     max_requests: Option<usize>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), OrchError> {
-    let ui_state = Arc::new(UiServerState::with_token_scrub(
+    serve_ui_with_listener_and_proxy(
+        home,
+        listener,
+        bound_addr,
+        token,
+        active_bot,
+        dry_run,
+        executor,
+        rate_limit_per_min,
+        max_requests,
+        shutdown,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn serve_ui_with_listener_and_proxy(
+    home: BotHome,
+    listener: TcpListener,
+    bound_addr: SocketAddr,
+    token: String,
+    active_bot: Option<String>,
+    dry_run: bool,
+    executor: Option<Arc<TaskExecutor>>,
+    rate_limit_per_min: u32,
+    max_requests: Option<usize>,
+    shutdown: Arc<AtomicBool>,
+    trust_proxy_loopback: bool,
+) -> Result<(), OrchError> {
+    let mut ui_state_inner = UiServerState::with_token_scrub(
         bound_addr,
         active_bot,
         dry_run,
         executor,
         Arc::clone(&shutdown),
         Some(token.clone()),
-    ));
+    );
+    ui_state_inner.trust_proxy_loopback = trust_proxy_loopback;
+    let ui_state = Arc::new(ui_state_inner);
     let runtime = RuntimeIngressConfig {
         ui: Some(ui_state),
         shutdown: Some(shutdown),
@@ -1917,6 +1972,7 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
         || crate::wave3_api::is_wave3_post_route(path)
         || crate::wave4_api::is_wave4_post_route(path)
         || crate::wave45_api::is_wave45_post_route(path)
+        || crate::wave5a_api::is_wave5a_post_route(path)
 }
 
 fn is_post_only_route(path: &str) -> bool {
@@ -2034,6 +2090,7 @@ fn verify_ui_auth(
     headers: &BTreeMap<String, String>,
     server_token: &str,
     ui_state: &UiServerState,
+    peer_ip: &str,
 ) -> Option<UiAuthKind> {
     // Fail closed if an Authorization header is present and invalid; never fall through to cookie.
     if let Some(raw_auth) = headers.get("authorization") {
@@ -2043,15 +2100,33 @@ fn verify_ui_auth(
         return constant_time_eq(bearer.as_bytes(), server_token.as_bytes())
             .then_some(UiAuthKind::Bearer);
     }
-    match extract_session_cookie(headers) {
-        Ok(Some(sid)) => {
-            let mut store = ui_state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            store
-                .verify_constant_time(&sid)
-                .then_some(UiAuthKind::Cookie(sid))
+    if let Ok(Some(sid)) = extract_session_cookie(headers) {
+        let mut store = ui_state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if store.verify_constant_time(&sid) {
+            return Some(UiAuthKind::Cookie(sid));
         }
-        _ => None,
+        return None;
     }
+    // Optional trusted reverse-proxy identity header (strictly DISABLED by default and ONLY
+    // honored when BOTH bound_addr and peer TCP IP are loopback).
+    if ui_state.trust_proxy_loopback && ui_state.bound_addr.ip().is_loopback() {
+        let peer_is_loopback = peer_ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if peer_is_loopback {
+            let user = headers
+                .get("x-forwarded-user")
+                .or_else(|| headers.get("tailscale-user-login"))
+                .map(|s| s.trim())
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 160
+                        && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+                });
+            if let Some(u) = user {
+                return Some(UiAuthKind::TrustedProxy(u.to_string()));
+            }
+        }
+    }
+    None
 }
 
 fn parse_strict_task_id(raw: &str) -> Option<u64> {
@@ -2239,8 +2314,8 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         );
     }
 
-    // 7. Constant-time Bearer or HttpOnly cookie session verification
-    let Some(auth_kind) = verify_ui_auth(headers, server_token, ui_state) else {
+    // 7. Constant-time Bearer, HttpOnly cookie session, or opt-in loopback trusted proxy header
+    let Some(auth_kind) = verify_ui_auth(headers, server_token, ui_state, peer_ip) else {
         return respond_ui_unauth_rate_limited(stream, limiters, peer_ip, "unauthorized");
     };
 
@@ -2284,7 +2359,10 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
     // 7c. Per-session constant-time CSRF check on mutating POST/DELETE routes
     let require_csrf = if is_wave1_v1 {
         matches!(method, "POST" | "DELETE" | "PUT" | "PATCH")
-            && (matches!(auth_kind, UiAuthKind::Cookie(_)) || headers.contains_key("origin"))
+            && (matches!(
+                auth_kind,
+                UiAuthKind::Cookie(_) | UiAuthKind::TrustedProxy(_)
+            ) || headers.contains_key("origin"))
     } else {
         is_csrf_protected_mutation(method, path)
     };
@@ -2352,7 +2430,8 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             );
         }
     };
-    if content_len > MAX_UI_BODY_BYTES {
+    let max_body = crate::wave5a_api::max_body_bytes_for_wave5a(path).unwrap_or(MAX_UI_BODY_BYTES);
+    if content_len > max_body {
         return write_ui_reject_and_drain(
             stream,
             413,
@@ -2482,6 +2561,44 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             &extra_hdrs,
             Some(server_token),
         );
+    }
+
+    if crate::wave5a_api::is_wave5a_route(path) {
+        let extra_no_store = crate::wave5a_api::is_wave5a_no_store_route(path);
+        return match crate::wave5a_api::handle_wave5a_request(
+            home,
+            method,
+            path,
+            &query_params,
+            &body,
+        ) {
+            crate::wave5a_api::Wave5aOutcome::Json(status, reason, payload) => {
+                let hdrs: Vec<(&str, &str)> = if extra_no_store {
+                    vec![("Cache-Control", "no-store")]
+                } else {
+                    vec![]
+                };
+                if path == "/api/ui/host/acl/issue" && status < 400 {
+                    write_ui_json(stream, status, reason, &payload, &hdrs)
+                } else {
+                    write_ui_json_scrub(stream, status, reason, &payload, &hdrs, Some(server_token))
+                }
+            }
+            crate::wave5a_api::Wave5aOutcome::Download {
+                status,
+                reason,
+                content_type,
+                filename,
+                bytes,
+            } => {
+                let disp = format!("attachment; filename=\"{filename}\"");
+                let hdrs = [
+                    ("Content-Disposition", disp.as_str()),
+                    ("Cache-Control", "no-store"),
+                ];
+                write_ui_bytes(stream, status, reason, &content_type, &bytes, &hdrs)
+            }
+        };
     }
 
     // 11b. REST route dispatch
@@ -7133,6 +7250,7 @@ mod tests {
             dry_run: true,
             no_executor: false,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             rate_limit_per_min: 300,
             token_env_name: None,
             scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,

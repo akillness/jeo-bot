@@ -1,0 +1,27 @@
+# Litestream continuous SQLite WAL replication to S3 / Cloudflare R2
+# Supply credentials via environment variables (never commit secrets).
+
+dbs:
+  - path: /data/.jeo-bot/state.db
+    replicas:
+      - type: s3
+        bucket: ${LITESTREAM_S3_BUCKET}
+        path: jeo-bot/state.db
+        endpoint: ${LITESTREAM_S3_ENDPOINT}
+        access-key-id: ${LITESTREAM_ACCESS_KEY_ID}
+        secret-access-key: ${LITESTREAM_SECRET_ACCESS_KEY}
+        sync-interval: 1s
+        retention: 168h
+        snapshot-interval: 24h
+
+  - path: /data/.jeo-bot/kg.db
+    replicas:
+      - type: s3
+        bucket: ${LITESTREAM_S3_BUCKET}
+        path: jeo-bot/kg.db
+        endpoint: ${LITESTREAM_S3_ENDPOINT}
+        access-key-id: ${LITESTREAM_ACCESS_KEY_ID}
+        secret-access-key: ${LITESTREAM_SECRET_ACCESS_KEY}
+        sync-interval: 5s
+        retention: 168h
+        snapshot-interval: 24h

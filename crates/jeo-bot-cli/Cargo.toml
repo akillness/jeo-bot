@@ -14,6 +14,10 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+default = []
+sqlcipher = ["jeo-bot-store/sqlcipher"]
+
 [dependencies]
 crossterm = "0.28.1"
 jeo-bot-bots.workspace = true

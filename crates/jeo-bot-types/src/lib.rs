@@ -25,6 +25,8 @@ pub mod wave4;
 pub use wave4::*;
 pub mod wave45;
 pub use wave45::*;
+pub mod wave5a;
+pub use wave5a::*;
 pub mod worktree;
 pub use worktree::*;
 

@@ -40,7 +40,7 @@ function localizeSecurityControl(c) {
     compiler: t("secLayerCompiler"),
     "policy + sqlite": t("secLayerPolicySqlite"),
     "vault.enc 0600": t("secLayerVaultFile"),
-    "sqlite v9 + activity-head.json": t("secLayerSqliteHead"),
+    "sqlite v10 + activity-head.json": t("secLayerSqliteHead"),
     "process env": t("secLayerProcessEnv"),
     "policy + proxy": t("secLayerPolicyProxy"),
     "system prompt": t("secLayerSystemPrompt"),
@@ -80,6 +80,7 @@ export function localizeFsmInvariant(f) {
   if (name === "skill_lifecycle_fsm") return t("fsmInvSkillLifecycle");
   if (name === "plugin_lifecycle_fsm") return t("fsmInvPluginLifecycle");
   if (name === "webhook_ledger_fsm") return t("fsmInvWebhookLedger");
+  if (name === "peer_acl_fsm") return t("fsmInvPeerAcl");
   return (f && f.invariant) || "";
 }
 
@@ -188,7 +189,7 @@ export async function renderApprovalsDomain(root, ctx) {
     { label: t("approvalsPending"), value: pending.length, tone: pending.length ? "rust" : "verified" },
     { label: t("taintedBadge"), value: taintedCount, tone: taintedCount ? "deny" : "neutral" },
     { label: t("approvalsDecided"), value: decided.length },
-    { label: t("schemaKpi"), value: `v${ctx.state.schemaVersion || 9}` },
+    { label: t("schemaKpi"), value: `v${ctx.state.schemaVersion || 10}` },
   ]));
 
   const cols = [
@@ -562,11 +563,13 @@ export async function renderStudioDomain(root, ctx) {
     { id: "sessions", label: t("subSessions") },
     { id: "rooms", label: t("subRooms") },
     { id: "visuals", label: t("subVisuals") },
+    { id: "artifacts", label: t("subArtifacts") },
   ], sub, (id) => ctx.setSubView(id)));
 
   if (sub === "sessions") return renderSessionsSub(root, ctx);
   if (sub === "rooms") return renderRoomsSub(root, ctx);
   if (sub === "visuals") return renderVisualsSub(root, ctx);
+  if (sub === "artifacts") return renderArtifactsSub(root, ctx);
 
   const botSlug = ctx.state.selectedBot;
   const [chatsRes, visRes] = await Promise.all([
@@ -1852,10 +1855,12 @@ export async function renderKnowledgeDomain(root, ctx) {
     { id: "memory", label: t("subMemory") },
     { id: "kg", label: t("subKg") },
     { id: "skills", label: t("subSkills") },
+    { id: "files", label: t("subFiles") },
   ], sub, (id) => ctx.setSubView(id)));
 
   if (sub === "kg") return renderKgSub(root, ctx);
   if (sub === "skills") return renderSkillsSub(root, ctx);
+  if (sub === "files") return renderFilesSub(root, ctx);
 
   const bot = ctx.state.selectedBot;
   const [memRes, histRes, jRes, tidyRes] = await Promise.all([
@@ -2487,7 +2492,7 @@ async function renderProxySub(root, ctx) {
   const res = await fetchOrBanner(ctx, "/api/ui/proxy/status", root);
   if (!res) return;
   root.appendChild(kpiStrip([
-    { label: t("proxyActiveConns"), value: `${res.active_proxy_conns ?? 0}/${res.max_proxy_conns ?? 16}`, tone: "verified" },
+    { label: t("proxyActiveConns"), value: `${res.active_proxy_conns ?? 0}/${res.max_proxy_conns ?? 32}`, tone: "verified" },
     { label: t("proxyMaxTools"), value: res.max_tools ?? 64 },
     { label: t("proxyMaxImages"), value: res.max_images_per_request ?? 8 },
     { label: t("proxyMaxMsgs"), value: res.max_messages ?? 128 },
@@ -2972,19 +2977,22 @@ export async function renderGovernanceDomain(root, ctx) {
   const sub = ctx.state.subView;
   root.appendChild(subtabs([
     { id: "security", label: t("subSecurity") },
+    { id: "ops", label: t("subOps") },
     { id: "vault", label: t("subVault") },
     { id: "cua", label: t("subCua") },
     { id: "cloud", label: t("subCloud") },
   ], sub, (id) => ctx.setSubView(id)));
 
+  if (sub === "ops") return renderOpsSub(root, ctx);
   if (sub === "vault") return renderVaultSub(root, ctx);
   if (sub === "cua") return renderCuaSub(root, ctx);
   if (sub === "cloud") return renderCloudSub(root, ctx);
 
-  const [rattle, brStatus, brProfiles] = await Promise.all([
+  const [rattle, brStatus, brProfiles, hostSt] = await Promise.all([
     fetchOrBanner(ctx, "/api/ui/security/rattle", root),
     fetchOrBanner(ctx, "/api/ui/browser/status", root),
     fetchOrBanner(ctx, "/api/ui/browser/profiles", root),
+    fetchOrBanner(ctx, "/api/ui/host/status", root),
   ]);
   const posture = (rattle && rattle.posture) || {};
   const fsms = (rattle && rattle.fsms) || [];
@@ -3079,6 +3087,83 @@ export async function renderGovernanceDomain(root, ctx) {
     ]),
     el("pre", { class: "code-block", text: JSON.stringify({ status: brStatus || {}, profiles: (brProfiles && brProfiles.profiles) || [] }, null, 2).slice(0, 900) }),
   ]));
+
+  // Wave 5A D1: Split-Privilege Host/Cell UDS & PeerACL
+  const hs = hostSt || {};
+  const aclMap = hs.peer_acl || {};
+  const aclRows = Object.entries(aclMap).map(([role, methods]) => ({
+    role,
+    methods: Array.isArray(methods) ? methods.join(", ") : "",
+  }));
+  const roleSel = el("select", { class: "select select-sm" }, ["readonly", "worker", "connector"].map((r) => el("option", { value: r, text: r })));
+  const scopeIn = el("input", { class: "input mono", value: "default", placeholder: t("hostScopeLabel") });
+  const tokOut = el("div", { hidden: true, class: "alert-banner", dataset: { tone: "verified" } });
+  root.appendChild(el("section", { class: "panel-card view-stack", id: "host-peer-acl-panel" }, [
+    el("div", { class: "panel-head" }, [
+      el("h3", { class: "panel-title", text: t("hostTitle") }),
+      createStateChip(hs.socket_exists ? "live" : "exited", hs.socket_exists ? "UDS" : "IDLE"),
+    ]),
+    kv([
+      [t("hostSocketLabel"), hs.uds_path || "run/jeo-host.sock"],
+      [t("cloudBindKpi"), `max_peers=${hs.max_concurrent_peers ?? 32} · max_frame=${hs.max_frame_bytes ?? 262144}`],
+    ]),
+    createDataTable([
+      { label: t("hostRoleLabel"), render: (r) => el("span", { class: "tag mono", text: r.role }) },
+      { label: t("hostMethodsCol"), render: (r) => el("span", { class: "mono", text: r.methods }) },
+    ], aclRows),
+    el("div", { class: "form-row-wrap" }, [
+      roleSel,
+      scopeIn,
+      el("button", {
+        class: "btn btn-sm btn-primary",
+        type: "button",
+        text: t("hostIssueToken"),
+        onClick: async () => {
+          try {
+            const resp = await ctx.api("POST", "/api/ui/host/acl/issue", {
+              role: roleSel.value,
+              scope: scopeIn.value.trim() || "default",
+              space_slug: ctx.state.selectedSpace || "main",
+              label: "ui_issued",
+            });
+            tokOut.textContent = `${t("hostTokenOnceNote")} ${resp.summary ? resp.summary.id : ""}`;
+            tokOut.hidden = false;
+            showToast(t("actionOk"), "verified");
+            ctx.openInspector(t("hostIssueToken"), [
+              el("div", { class: "alert-banner", dataset: { tone: "warn" }, text: t("hostTokenOnceNote") }),
+              el("pre", { class: "code-block mono", text: resp.token_once || "" }),
+              el("button", { class: "btn btn-sm", type: "button", text: t("copy"), onClick: () => copyToClipboard(resp.token_once || "") }),
+            ]);
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      }),
+    ]),
+    tokOut,
+    createDataTable([
+      { label: t("idLabel"), render: (r) => el("span", { class: "mono", text: r.id }) },
+      { label: t("hostRoleLabel"), render: (r) => el("span", { class: "tag mono", text: r.role }) },
+      { label: t("hostScopeLabel"), render: (r) => el("span", { class: "mono", text: r.scope }) },
+      { label: t("statusLabel"), render: (r) => createStateChip(r.revoked ? "revoked" : "active") },
+      {
+        label: t("opsLabel"),
+        render: (r) => r.revoked
+          ? el("span", { class: "muted", text: "—" })
+          : el("button", {
+              class: "btn btn-sm btn-danger",
+              type: "button",
+              text: t("revoke"),
+              onClick: async (e) => {
+                e.stopPropagation();
+                try {
+                  await ctx.api("POST", "/api/ui/host/acl/revoke", { id: r.id });
+                  showToast(t("actionOk"), "verified");
+                  ctx.refreshView();
+                } catch (err) { showToast(err.message, "deny"); }
+              },
+            }),
+      },
+    ], hs.tokens || []),
+  ]));
 }
 
 async function renderVaultSub(root, ctx) {
@@ -3130,8 +3215,8 @@ async function renderCloudSub(root, ctx) {
   root.appendChild(kpiStrip([
     { label: t("cloudBindKpi"), value: p5a.bind_addr || "127.0.0.1" },
     { label: t("cloudSessionsKpi"), value: `${p5a.active_ui_session_count ?? 0}/${p5a.max_ui_sessions ?? 64}`, tone: "rust" },
-    { label: t("cloudSseKpi"), value: `${p5a.active_sse_conns ?? 0}/${p5a.max_sse_conns ?? 16}`, tone: "verified" },
-    { label: t("cloudProxyKpi"), value: `${p5a.active_proxy_conns ?? 0}/${p5a.max_proxy_conns ?? 16}` },
+    { label: t("cloudSseKpi"), value: `${p5a.active_sse_conns ?? 0}/${p5a.max_sse_conns ?? 64}`, tone: "verified" },
+    { label: t("cloudProxyKpi"), value: `${p5a.active_proxy_conns ?? 0}/${p5a.max_proxy_conns ?? 32}` },
   ]));
   root.appendChild(el("section", { class: "panel-card view-stack" }, [
     el("div", { class: "panel-head" }, [
@@ -3161,6 +3246,338 @@ async function renderCloudSub(root, ctx) {
     el("div", { class: "split-2" }, [
       el("div", { class: "posture-item" }, [el("strong", { text: t("cloudRelayTitle") }), el("span", { class: "field-hint", text: t("cloudRelayNote") })]),
       el("div", { class: "posture-item" }, [el("strong", { text: t("cloudVmTitle") }), el("span", { class: "field-hint", text: t("cloudVmNote") })]),
+    ]),
+  ]));
+}
+
+// ---------- Wave 5A D5: Studio -> Artifact Builder ----------
+async function renderArtifactsSub(root, ctx) {
+  const space = ctx.state.selectedSpace || "main";
+  const res = await fetchOrBanner(ctx, `/api/ui/artifacts?space=${encodeURIComponent(space)}`, root);
+  if (!res) return;
+  const list = res.artifacts || [];
+
+  const titleIn = el("input", { class: "input", placeholder: t("titleLabel") });
+  const fmtSel = el("select", { class: "select select-sm" }, ["markdown", "html", "svg", "code", "csv", "json"].map((f) => el("option", { value: f, text: f })));
+  const noteIn = el("input", { class: "input", placeholder: t("artifactNotePlaceholder") });
+  const contentIn = el("textarea", { class: "textarea", placeholder: t("artifactContentPlaceholder") });
+
+  root.appendChild(el("section", { class: "panel-card view-stack", id: "artifacts-builder-panel" }, [
+    el("div", { class: "panel-head" }, [
+      el("h3", { class: "panel-title", text: t("artifactsTitle") }),
+      el("span", { class: "tag mono", text: `space:${space}` }),
+    ]),
+    el("div", { class: "form-grid" }, [
+      el("div", { class: "field" }, [el("label", { class: "field-label", text: t("titleLabel") }), titleIn]),
+      el("div", { class: "field" }, [el("label", { class: "field-label", text: t("artifactFormatLabel") }), fmtSel]),
+    ]),
+    el("div", { class: "field" }, [el("label", { class: "field-label", text: t("bodyLabel") }), contentIn]),
+    el("div", { class: "form-row-wrap" }, [
+      noteIn,
+      el("button", {
+        class: "btn btn-sm btn-primary",
+        type: "button",
+        text: t("artifactCreate"),
+        onClick: async () => {
+          try {
+            await ctx.api("POST", "/api/ui/artifacts", {
+              space_slug: space,
+              bot_slug: ctx.state.selectedBot || undefined,
+              title: titleIn.value.trim(),
+              format: fmtSel.value,
+              content: contentIn.value,
+              note: noteIn.value.trim() || undefined,
+            });
+            titleIn.value = "";
+            contentIn.value = "";
+            noteIn.value = "";
+            showToast(t("saveOk"), "verified");
+            ctx.refreshView();
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      }),
+    ]),
+    createDataTable([
+      { label: t("titleLabel"), render: (r) => el("strong", { text: r.title }) },
+      { label: t("artifactFormatLabel"), render: (r) => el("span", { class: "tag mono", text: r.format }) },
+      { label: t("idLabel"), render: (r) => el("span", { class: "mono", text: `v${r.current_version} · ${r.id}` }) },
+      { label: t("filesSizeCol"), render: (r) => el("span", { class: "mono", text: `${r.size_bytes}B` }) },
+      {
+        label: t("opsLabel"),
+        render: (r) => el("div", { class: "form-row" }, [
+          el("button", {
+            class: "btn btn-sm btn-danger",
+            type: "button",
+            text: t("delete"),
+            onClick: (e) => {
+              e.stopPropagation();
+              ctx.openConfirmModal(t("delete"), t("artifactConfirmDelete"), false, async () => {
+                await ctx.api("POST", `/api/ui/artifacts/${encodeURIComponent(r.id)}/delete`, {});
+                showToast(t("actionOk"), "verified");
+                ctx.refreshView();
+              });
+            },
+          }),
+        ]),
+      },
+    ], list, async (row) => {
+      try {
+        const [detail, versRes] = await Promise.all([
+          ctx.api("GET", `/api/ui/artifacts/${encodeURIComponent(row.id)}`),
+          ctx.api("GET", `/api/ui/artifacts/${encodeURIComponent(row.id)}/versions`),
+        ]);
+        const art = detail.artifact || row;
+        const ver = detail.version || {};
+        const editArea = el("textarea", { class: "textarea", value: ver.content || "" });
+        const editNote = el("input", { class: "input", placeholder: t("artifactNotePlaceholder") });
+        const nodes = [
+          el("div", { class: "form-row-wrap" }, [
+            el("span", { class: "tag mono", text: art.format }),
+            el("span", { class: "mono", text: `v${art.current_version} · ${shortDigest(ver.content_sha256 || "")}` }),
+            el("button", { class: "btn btn-sm", type: "button", text: t("artifactCopyContent"), onClick: () => copyToClipboard(ver.content || "") }),
+          ]),
+        ];
+        if ((art.format === "html" || art.format === "svg") && detail.sandboxed_srcdoc) {
+          nodes.push(el("h4", { class: "field-label", text: t("artifactPreviewTitle") }));
+          nodes.push(createVisualIframe({ file: art.title, srcdoc: detail.sandboxed_srcdoc }, ctx.state.theme, false));
+        } else {
+          nodes.push(el("pre", { class: "code-block", text: (ver.content || "").slice(0, 4000) }));
+        }
+        nodes.push(el("div", { class: "field" }, [el("label", { class: "field-label", text: t("bodyLabel") }), editArea]));
+        nodes.push(el("div", { class: "form-row-wrap" }, [
+          editNote,
+          el("button", {
+            class: "btn btn-sm btn-primary",
+            type: "button",
+            text: t("artifactUpdate"),
+            onClick: async () => {
+              try {
+                await ctx.api("POST", `/api/ui/artifacts/${encodeURIComponent(art.id)}/update`, {
+                  content: editArea.value,
+                  note: editNote.value.trim() || undefined,
+                });
+                showToast(t("saveOk"), "verified");
+                ctx.refreshView();
+                ctx.closeInspector();
+              } catch (e) { showToast(e.message, "deny"); }
+            },
+          }),
+        ]));
+        nodes.push(el("h4", { class: "field-label", text: t("artifactVersions") }));
+        nodes.push(createDataTable([
+          { label: t("idLabel"), render: (v) => el("span", { class: "mono", text: `v${v.version}` }) },
+          { label: t("filesSizeCol"), render: (v) => el("span", { class: "mono", text: `${v.size_bytes}B` }) },
+          { label: t("filesShaCol"), render: (v) => el("span", { class: "mono", text: shortDigest(v.content_sha256 || "") }) },
+          {
+            label: t("opsLabel"),
+            render: (v) => el("button", {
+              class: "btn btn-sm",
+              type: "button",
+              text: t("artifactRollback"),
+              onClick: async () => {
+                try {
+                  await ctx.api("POST", `/api/ui/artifacts/${encodeURIComponent(art.id)}/rollback`, { version: v.version });
+                  showToast(t("actionOk"), "verified");
+                  ctx.refreshView();
+                  ctx.closeInspector();
+                } catch (e) { showToast(e.message, "deny"); }
+              },
+            }),
+          },
+        ], (versRes && versRes.versions) || []));
+        ctx.openInspector(art.title, nodes);
+      } catch (e) { showToast(e.message, "deny"); }
+    }),
+  ]));
+}
+
+// ---------- Wave 5A D5: Knowledge -> Your Files Vault ----------
+async function renderFilesSub(root, ctx) {
+  const space = ctx.state.selectedSpace || "main";
+  const res = await fetchOrBanner(ctx, `/api/ui/files?space=${encodeURIComponent(space)}`, root);
+  if (!res) return;
+  const files = res.files || [];
+
+  const pathIn = el("input", { class: "input mono", placeholder: t("filesPathPlaceholder") });
+  const mimeIn = el("input", { class: "input mono", placeholder: "text/plain" });
+  const contentIn = el("textarea", { class: "textarea", placeholder: t("bodyLabel") });
+
+  root.appendChild(el("section", { class: "panel-card view-stack", id: "space-files-panel" }, [
+    el("div", { class: "panel-head" }, [
+      el("h3", { class: "panel-title", text: t("filesTitle") }),
+      el("span", { class: "tag mono", text: `space:${space}` }),
+    ]),
+    el("div", { class: "form-grid" }, [
+      el("div", { class: "field" }, [el("label", { class: "field-label", text: t("filesPathLabel") }), pathIn]),
+      el("div", { class: "field" }, [el("label", { class: "field-label", text: t("filesMimeLabel") }), mimeIn]),
+    ]),
+    el("div", { class: "field" }, [el("label", { class: "field-label", text: t("bodyLabel") }), contentIn]),
+    el("div", { class: "form-row" }, [
+      el("button", {
+        class: "btn btn-sm btn-primary",
+        type: "button",
+        text: t("filesUpload"),
+        onClick: async () => {
+          try {
+            await ctx.api("POST", "/api/ui/files/put", {
+              space_slug: space,
+              path: pathIn.value.trim(),
+              content: contentIn.value,
+              mime_type: mimeIn.value.trim() || undefined,
+            });
+            pathIn.value = "";
+            contentIn.value = "";
+            mimeIn.value = "";
+            showToast(t("saveOk"), "verified");
+            ctx.refreshView();
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      }),
+    ]),
+    createDataTable([
+      { label: t("pathLabel"), render: (r) => el("span", { class: "mono", text: r.rel_path }) },
+      { label: t("kindLabel"), render: (r) => el("span", { class: "tag mono", text: r.mime_type }) },
+      { label: t("filesSizeCol"), render: (r) => el("span", { class: "mono", text: `${r.size_bytes}B` }) },
+      { label: t("filesShaCol"), render: (r) => el("span", { class: "mono", text: shortDigest(r.sha256 || "") }) },
+      {
+        label: t("opsLabel"),
+        render: (r) => el("div", { class: "form-row" }, [
+          el("a", {
+            class: "btn btn-sm",
+            href: `/api/ui/files/download?space=${encodeURIComponent(space)}&path=${encodeURIComponent(r.rel_path)}`,
+            download: "",
+            text: t("filesDownload"),
+          }),
+          el("button", {
+            class: "btn btn-sm btn-danger",
+            type: "button",
+            text: t("delete"),
+            onClick: (e) => {
+              e.stopPropagation();
+              ctx.openConfirmModal(t("delete"), t("filesConfirmDelete"), false, async () => {
+                await ctx.api("POST", "/api/ui/files/delete", { space_slug: space, path: r.rel_path });
+                showToast(t("actionOk"), "verified");
+                ctx.refreshView();
+              });
+            },
+          }),
+        ]),
+      },
+    ], files),
+  ]));
+}
+
+// ---------- Wave 5A D2/D3/D4: Governance -> Ops (DB / Backup / Telemetry / Self-Update) ----------
+async function renderOpsSub(root, ctx) {
+  const [bkpSt, updSt] = await Promise.all([
+    fetchOrBanner(ctx, "/api/ui/backup/status", root),
+    fetchOrBanner(ctx, "/api/ui/self-update/status", root),
+  ]);
+  const db = (bkpSt && bkpSt.db_encryption) || {};
+  const tel = (bkpSt && bkpSt.telemetry) || {};
+  const backups = (bkpSt && bkpSt.backups) || [];
+
+  root.appendChild(kpiStrip([
+    { label: t("opsSqlcipherLabel"), value: String(Boolean(db.sqlcipher_compiled)), tone: db.sqlcipher_compiled ? "verified" : "warn" },
+    { label: t("schemaKpi"), value: `v${db.schema_version ?? ctx.state.schemaVersion}` },
+    { label: t("opsBackupTitle").split(" ")[0], value: String(backups.length) },
+    { label: t("opsTelemetryTitle").split(" ")[0], value: String(tel.activity_entries ?? 0) },
+  ]));
+
+  root.appendChild(el("section", { class: "panel-card view-stack", id: "ops-db-backup-panel" }, [
+    el("div", { class: "panel-head" }, [
+      el("h3", { class: "panel-title", text: t("opsDbTitle") }),
+      el("button", {
+        class: "btn btn-sm btn-primary",
+        type: "button",
+        text: t("opsBackupCreate"),
+        onClick: async () => {
+          try {
+            await ctx.api("POST", "/api/ui/backup/create", { encrypt: false });
+            showToast(t("actionOk"), "verified");
+            ctx.refreshView();
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      }),
+    ]),
+    kv([
+      [t("pathLabel"), db.db_path || "state.db"],
+      [t("opsSqlcipherLabel"), String(Boolean(db.sqlcipher_compiled))],
+      [t("statusLabel"), db.note || ""],
+    ]),
+    el("h4", { class: "field-label", text: t("opsBackupTitle") }),
+    createDataTable([
+      { label: t("nameLabel"), render: (r) => el("span", { class: "mono", text: r.name }) },
+      { label: t("filesSizeCol"), render: (r) => el("span", { class: "mono", text: `${r.size_bytes}B` }) },
+      {
+        label: t("opsLabel"),
+        render: (r) => el("button", {
+          class: "btn btn-sm",
+          type: "button",
+          text: t("opsBackupVerify"),
+          onClick: async (e) => {
+            e.stopPropagation();
+            try {
+              const rep = await ctx.api("POST", "/api/ui/backup/verify", { name: r.name });
+              showToast(rep.ok ? t("actionOk") : t("actionFailed"), rep.ok ? "verified" : "deny");
+              ctx.openInspector(t("opsBackupVerify"), [el("pre", { class: "code-block", text: JSON.stringify(rep, null, 2) })]);
+            } catch (err) { showToast(err.message, "deny"); }
+          },
+        }),
+      },
+    ], backups),
+  ]));
+
+  const telOut = el("pre", { class: "code-block", hidden: true });
+  root.appendChild(el("section", { class: "panel-card view-stack", id: "ops-telemetry-panel" }, [
+    el("div", { class: "panel-head" }, [
+      el("h3", { class: "panel-title", text: t("opsTelemetryTitle") }),
+      el("button", {
+        class: "btn btn-sm",
+        type: "button",
+        text: t("opsTelemetryExport"),
+        onClick: async () => {
+          try {
+            const resp = await ctx.api("GET", "/api/ui/telemetry/export?format=otel-json&limit=20");
+            telOut.textContent = (resp.content || "").slice(0, 4000);
+            telOut.hidden = false;
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      }),
+    ]),
+    kv([
+      [t("pathLabel"), tel.sink_path || "telemetry/otel.jsonl"],
+      [t("statusLabel"), `lines=${tel.sink_lines ?? 0} · activity=${tel.activity_entries ?? 0} · redacted=${Boolean(tel.redaction_enabled)}`],
+    ]),
+    telOut,
+  ]));
+
+  const mUrlIn = el("input", { class: "input mono", placeholder: "releases.example.com/manifest.json" });
+  const pkIn = el("input", { class: "input mono", placeholder: "64-hex ed25519 pubkey" });
+  root.appendChild(el("section", { class: "panel-card view-stack", id: "ops-self-update-panel" }, [
+    el("h3", { class: "panel-title", text: t("opsSelfUpdateTitle") }),
+    kv([
+      [t("statusLabel"), `v${(updSt && updSt.current_version) || "—"} (${(updSt && updSt.target) || "—"}) · rollback=${Boolean(updSt && updSt.rollback_available)}`],
+    ]),
+    el("div", { class: "form-grid" }, [
+      el("div", { class: "field" }, [el("label", { class: "field-label", text: t("opsManifestUrlLabel") }), mUrlIn]),
+      el("div", { class: "field" }, [el("label", { class: "field-label", text: t("opsPubkeyHexLabel") }), pkIn]),
+    ]),
+    el("div", { class: "form-row" }, [
+      el("button", {
+        class: "btn btn-sm",
+        type: "button",
+        text: t("opsSelfUpdateCheck"),
+        onClick: async () => {
+          try {
+            const resp = await ctx.api("POST", "/api/ui/self-update/check", {
+              manifest_url: mUrlIn.value.trim(),
+              pubkey_hex: pkIn.value.trim(),
+            });
+            ctx.openInspector(t("opsSelfUpdateTitle"), [el("pre", { class: "code-block", text: JSON.stringify(resp, null, 2) })]);
+          } catch (e) { showToast(e.message, "deny"); }
+        },
+      }),
     ]),
   ]));
 }

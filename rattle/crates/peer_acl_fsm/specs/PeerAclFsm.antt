@@ -1,0 +1,77 @@
+-- SPDX-License-Identifier: MIT
+-- Specification for jeo-bot peer_acl_fsm (mirrors crates/jeo-bot-policy/src/peer_acl_fsm.rs)
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, cond, false, leb, ltb, not, true, ◌&&◌
+from Rattle.peer_acl_fsm.types use Allow, Authenticated, Closed, Denied, DenyInvalidState, DenyInvalidToken, DenyMethodNotAllowed, DenyPayloadTooLarge, DenyRevoked, DenyUidMismatch, PeerRpcDecision, PeerSessionState, PeerTransitionDecision, RejectInvalidTransition, RejectTerminal, Revoked, Scoped, Unauthenticated
+
+abbrev pub uds_max_frame_bytes : ℕ
+uds_max_frame_bytes = 262144
+
+abbrev pub uds_max_concurrent_peers : ℕ
+uds_max_concurrent_peers = 32
+
+abbrev pub uds_max_methods_per_role : ℕ
+uds_max_methods_per_role = 12
+
+abbrev pub uds_token_min_bytes : ℕ
+uds_token_min_bytes = 32
+
+abbrev pub uds_request_timeout_ms : ℕ
+uds_request_timeout_ms = 15000
+
+abbrev pub uds_default_ttl_secs : ℕ
+uds_default_ttl_secs = 3600
+
+abbrev pub is_terminal_peer_state_spec : PeerSessionState → Bool
+is_terminal_peer_state_spec Revoked = true
+is_terminal_peer_state_spec Closed = true
+is_terminal_peer_state_spec Unauthenticated = false
+is_terminal_peer_state_spec Authenticated = false
+is_terminal_peer_state_spec Scoped = false
+is_terminal_peer_state_spec Denied = false
+
+abbrev pub can_transition_spec : PeerSessionState → PeerSessionState → Bool
+can_transition_spec Unauthenticated Authenticated = true
+can_transition_spec Unauthenticated Denied = true
+can_transition_spec Unauthenticated Revoked = true
+can_transition_spec Unauthenticated Closed = true
+can_transition_spec Authenticated Scoped = true
+can_transition_spec Authenticated Denied = true
+can_transition_spec Authenticated Revoked = true
+can_transition_spec Authenticated Closed = true
+can_transition_spec Scoped Scoped = true
+can_transition_spec Scoped Denied = true
+can_transition_spec Scoped Revoked = true
+can_transition_spec Scoped Closed = true
+can_transition_spec Denied Closed = true
+can_transition_spec _ _ = false
+
+abbrev pub check_peer_transition_spec : PeerSessionState → PeerSessionState → PeerTransitionDecision
+check_peer_transition_spec from to =
+  cond (is_terminal_peer_state_spec from)
+    RejectTerminal
+    (cond (can_transition_spec from to)
+      Allow
+      RejectInvalidTransition)
+
+abbrev pub can_invoke_peer_rpc_spec : PeerSessionState → Bool → Bool → Bool → Bool → ℕ → PeerRpcDecision
+can_invoke_peer_rpc_spec state uid_matched token_valid token_revoked method_allowed frame_bytes =
+  cond (not uid_matched)
+    DenyUidMismatch
+    (cond token_revoked
+      DenyRevoked
+      (cond (not token_valid)
+        DenyInvalidToken
+        (cond (ltb uds_max_frame_bytes frame_bytes)
+          DenyPayloadTooLarge
+          (match state where
+            Scoped → cond method_allowed Allow DenyMethodNotAllowed
+            Revoked → DenyRevoked
+            _ → DenyInvalidState))))
+
+abbrev pub is_uds_frame_size_allowed_spec : ℕ → Bool
+is_uds_frame_size_allowed_spec frame_bytes = ltb 0 frame_bytes && leb frame_bytes uds_max_frame_bytes
+
+abbrev pub can_accept_peer_spec : ℕ → Bool
+can_accept_peer_spec active_peers = ltb active_peers uds_max_concurrent_peers

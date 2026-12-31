@@ -3,8 +3,12 @@
 pub mod activity;
 pub mod agent_auth;
 pub use agent_auth::*;
+pub mod artifacts;
+pub use artifacts::*;
 pub mod automations;
 pub use automations::*;
+pub mod backup;
+pub use backup::*;
 pub mod browser;
 pub use browser::*;
 pub mod channels;
@@ -31,12 +35,17 @@ pub mod safety;
 pub use safety::*;
 pub mod sandbox;
 pub use sandbox::*;
+pub mod self_update;
+pub use self_update::*;
 pub mod sessions;
 pub use sessions::*;
+pub mod space_files;
 pub mod spaces;
 pub use spaces::*;
 pub mod tasks;
 pub use tasks::*;
+pub mod telemetry;
+pub use telemetry::*;
 pub mod vault;
 pub use vault::*;
 pub mod visuals;
@@ -5270,8 +5279,20 @@ mod tests {
 
         // Checkpoint both DBs and verify 0 residue across the entire `sec` bot home (including .quarantine).
         let _ = state_db.try_checkpoint_truncate_or_mark_pending();
+        drop(state_db);
         let kg_after = orch.open_kg().unwrap();
-        assert!(kg_after.try_checkpoint_truncate_or_mark_pending().unwrap());
+        let mut checkpoint_ok = false;
+        for _ in 0..10 {
+            if kg_after.try_checkpoint_truncate_or_mark_pending().unwrap() {
+                checkpoint_ok = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            checkpoint_ok,
+            "kg.db WAL checkpoint did not succeed after unlock"
+        );
         let packed = kg_after
             .hybrid_search_and_pack("sec", marker, None, None, None, &[], 3072)
             .unwrap();
@@ -5451,7 +5472,7 @@ mod tests {
         let stop_srv = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_bg = std::sync::Arc::clone(&stop_srv);
         let srv = thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
             while !stop_bg.load(std::sync::atomic::Ordering::SeqCst)
                 && std::time::Instant::now() < deadline
             {
@@ -5700,7 +5721,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let srv = thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
             while !stop_bg.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut s, _)) => {

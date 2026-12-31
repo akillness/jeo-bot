@@ -205,6 +205,17 @@ impl KgDb {
         self.db_path.as_deref()
     }
 
+    /// Atomic online SQLite backup snapshot via `VACUUM INTO` to a nonexistent destination path.
+    pub fn vacuum_into(&self, dst: &Path) -> Result<(), KgError> {
+        let escaped = dst
+            .to_str()
+            .ok_or_else(|| KgError::InvalidArg("non-UTF-8 backup destination".into()))?
+            .replace('\'', "''");
+        self.conn
+            .execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
+        Ok(())
+    }
+
     pub fn journal_mode(&self) -> Result<String, KgError> {
         Ok(self
             .conn
@@ -387,6 +398,140 @@ impl KgDb {
                 "ALTER TABLE kg_tombstones ADD COLUMN allow_subspan_match INTEGER NOT NULL DEFAULT 1;",
             ),
         ];
+        let fts_repairs: &[(&str, &str, &[&str], &str)] = &[
+            (
+                "kg_fts",
+                "entity_id",
+                &[
+                    "trg_kg_entities_ai",
+                    "trg_kg_entities_ad",
+                    "trg_kg_entities_au",
+                ],
+                KG_FTS_DDL,
+            ),
+            (
+                "code_chunks_fts",
+                "chunk_id",
+                &[
+                    "trg_code_chunks_ai",
+                    "trg_code_chunks_ad",
+                    "trg_code_chunks_au",
+                ],
+                CODE_CHUNKS_FTS_DDL,
+            ),
+            (
+                "skill_catalog_fts",
+                "skill_id",
+                &[
+                    "trg_skill_registry_ai",
+                    "trg_skill_registry_ad",
+                    "trg_skill_registry_au",
+                ],
+                SKILL_CATALOG_FTS_DDL,
+            ),
+        ];
+
+        // Perform read-only inspection first so opening an already-migrated kg.db
+        // never acquires an unnecessary BEGIN IMMEDIATE write lock (prevents lock contention flakes).
+        let mut missing_cols = false;
+        for &(table, col, _) in migrations {
+            if !has_col(&self.conn, table, col)? {
+                missing_cols = true;
+                break;
+            }
+        }
+        let mut missing_indexes = false;
+        if !missing_cols {
+            for idx_name in [
+                "idx_code_chunks_bot",
+                "idx_jev_cache_bot",
+                "idx_jev_shadow_bot",
+                "idx_tool_recall_bot",
+            ] {
+                let exists: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                        params![idx_name],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if exists.is_none() {
+                    missing_indexes = true;
+                    break;
+                }
+            }
+        }
+        let episodic_needs_upgrade = self
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'episodic_turns'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .is_some_and(|sql| sql.contains("content_hash TEXT NOT NULL UNIQUE"));
+        let mut fts_needs_repair = false;
+        for &(fts_table, legacy_col, triggers, _) in fts_repairs {
+            let table_sql: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![fts_table],
+                    |r| r.get(0),
+                )
+                .ok();
+            let mut needs = match table_sql.as_deref() {
+                None => true,
+                Some(s) => s.to_ascii_lowercase().contains(legacy_col),
+            };
+            if !needs {
+                needs = has_col(&self.conn, fts_table, legacy_col)?;
+            }
+            if !needs {
+                for &trg in triggers {
+                    let trg_sql: Option<String> = self
+                        .conn
+                        .query_row(
+                            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                            params![trg],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    if trg_sql
+                        .as_deref()
+                        .is_none_or(|s| s.to_ascii_lowercase().contains(legacy_col))
+                    {
+                        needs = true;
+                        break;
+                    }
+                }
+            }
+            if needs {
+                fts_needs_repair = true;
+                break;
+            }
+        }
+        let missing_bootstrap_snapshots: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM (SELECT DISTINCT bot_slug FROM ontology_versions) v
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM ontology_snapshots s WHERE s.bot_slug = v.bot_slug
+                 )",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if !missing_cols
+            && !missing_indexes
+            && !episodic_needs_upgrade
+            && !fts_needs_repair
+            && missing_bootstrap_snapshots == 0
+        {
+            return Ok(());
+        }
+
         self.with_immediate("sp_kg_v1_cols", |conn| {
             for &(table, col, ddl) in migrations {
                 if !has_col(conn, table, col)? {
@@ -446,40 +591,6 @@ impl KgDb {
                     )?;
                 }
             }
-            // Repair legacy external-content FTS5 tables whose UNINDEXED ID column did not match
-            // the base table's `id` column (`entity_id`, `chunk_id`, `skill_id`).
-            let fts_repairs: &[(&str, &str, &[&str], &str)] = &[
-                (
-                    "kg_fts",
-                    "entity_id",
-                    &[
-                        "trg_kg_entities_ai",
-                        "trg_kg_entities_ad",
-                        "trg_kg_entities_au",
-                    ],
-                    KG_FTS_DDL,
-                ),
-                (
-                    "code_chunks_fts",
-                    "chunk_id",
-                    &[
-                        "trg_code_chunks_ai",
-                        "trg_code_chunks_ad",
-                        "trg_code_chunks_au",
-                    ],
-                    CODE_CHUNKS_FTS_DDL,
-                ),
-                (
-                    "skill_catalog_fts",
-                    "skill_id",
-                    &[
-                        "trg_skill_registry_ai",
-                        "trg_skill_registry_ad",
-                        "trg_skill_registry_au",
-                    ],
-                    SKILL_CATALOG_FTS_DDL,
-                ),
-            ];
             for &(fts_table, legacy_col, triggers, recreate_ddl) in fts_repairs {
                 let table_sql: Option<String> = conn
                     .query_row(

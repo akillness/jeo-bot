@@ -1823,6 +1823,265 @@ fn handle_openai_chat(
     write_proxy_json(stream, 200, "OK", &payload, &jeo_headers)
 }
 
+/// Host-side reusable OpenAI-compatible chat execution for `jeo-host` UDS `inference.chat`.
+/// Reuses the exact body cap, tool/message validation, SSRF pinning, and secret redaction.
+pub(crate) fn execute_openai_chat_json(
+    home: &BotHome,
+    runtime: &RuntimeIngressConfig,
+    body: &[u8],
+) -> (u16, Value) {
+    const PATH: &str = "/v1/chat/completions";
+    if body.len() > MAX_PROXY_REQUEST_BODY_BYTES as usize && !body_contains_image_hint(body) {
+        return (
+            413,
+            proxy_error_payload(
+                PATH,
+                "invalid_request_error",
+                "proxy_request_body_too_large",
+                "proxy_request_body_too_large",
+            ),
+        );
+    }
+    let parsed = match serde_json::from_slice::<Value>(body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return (
+                400,
+                proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    "invalid_json_body",
+                    "invalid_json_body",
+                ),
+            );
+        }
+    };
+    let (tools, tool_choice) = match parse_openai_tools(&parsed) {
+        Ok(res) => res,
+        Err(err) => {
+            return (
+                400,
+                proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    err.code,
+                    &redact_secrets(&err.message).text,
+                ),
+            );
+        }
+    };
+    let router_cfg = load_router_config_for_runtime(home, runtime);
+    let model_raw = parsed["model"].as_str().unwrap_or("");
+    let target = match parse_proxy_model_target(model_raw, router_cfg.as_ref()) {
+        Ok(t) => t,
+        Err(msg) => {
+            return (
+                400,
+                proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    "invalid_model",
+                    &redact_secrets(&msg).text,
+                ),
+            );
+        }
+    };
+    let (system_parts, messages) = match parse_messages_array(parsed.get("messages"), true) {
+        Ok(res) => res,
+        Err(err) => {
+            return (
+                400,
+                proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    err.code,
+                    &redact_secrets(&err.message).text,
+                ),
+            );
+        }
+    };
+    let image_data_bytes = sum_validated_image_data_bytes(&messages);
+    if body.len().saturating_sub(image_data_bytes) > MAX_PROXY_REQUEST_BODY_BYTES as usize
+        || (body.len() > MAX_PROXY_REQUEST_BODY_BYTES as usize && !messages_have_images(&messages))
+    {
+        return (
+            413,
+            proxy_error_payload(
+                PATH,
+                "invalid_request_error",
+                "proxy_request_body_too_large",
+                "proxy_request_body_too_large",
+            ),
+        );
+    }
+    let parallel_tool_calls = parsed.get("parallel_tool_calls").and_then(Value::as_bool);
+    let max_completion_tokens = match parse_optional_max_tokens(parsed.get("max_completion_tokens"))
+    {
+        Ok(v) => v,
+        Err(msg) => {
+            return (
+                400,
+                proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    "invalid_request",
+                    &redact_secrets(&msg).text,
+                ),
+            );
+        }
+    };
+    let max_tokens_raw = match parse_optional_max_tokens(parsed.get("max_tokens")) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (
+                400,
+                proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    "invalid_request",
+                    &redact_secrets(&msg).text,
+                ),
+            );
+        }
+    };
+    let max_tokens = max_completion_tokens.or(max_tokens_raw);
+    let temperature = match parse_optional_temperature(parsed.get("temperature")) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (
+                400,
+                proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    "invalid_request",
+                    &redact_secrets(&msg).text,
+                ),
+            );
+        }
+    };
+    let thinking = match parse_optional_thinking(parsed.get("reasoning_effort")) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (
+                400,
+                proxy_error_payload(
+                    PATH,
+                    "invalid_request_error",
+                    "invalid_request",
+                    &redact_secrets(&msg).text,
+                ),
+            );
+        }
+    };
+    let system_prompt = system_parts.join("\n\n");
+    let prompt_tokens = estimate_prompt_tokens(&system_prompt, &messages);
+    let ProxyExecutionOutput {
+        resp,
+        provider: hdr_provider,
+        model: hdr_model,
+        fallbacks: hdr_fallbacks,
+    } = match execute_proxy_target(
+        home,
+        runtime,
+        ProxyExecutionInput {
+            target: &target,
+            router_cfg: router_cfg.as_ref(),
+            system_prompt,
+            messages,
+            max_tokens,
+            temperature,
+            thinking,
+            tools,
+            tool_choice,
+            parallel_tool_calls,
+        },
+    ) {
+        Ok(r) => r,
+        Err((status, _reason, err_type, code, msg)) => {
+            return (status, proxy_error_payload(PATH, err_type, code, &msg));
+        }
+    };
+    let id = format!(
+        "chatcmpl-{}",
+        random_hex(6).unwrap_or_else(|_| "000000000000".to_string())
+    );
+    let created = unix_now_secs();
+    let model_out = format!("{hdr_provider}/{hdr_model}");
+    let openai_tool_calls: Vec<Value> = resp
+        .tool_calls
+        .iter()
+        .map(|tc| {
+            let args_s = match &tc.arguments {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            json!({
+                "id": tc.id,
+                "type": "function",
+                "function": {
+                    "name": tc.name,
+                    "arguments": args_s,
+                }
+            })
+        })
+        .collect();
+    let finish_reason = if !openai_tool_calls.is_empty() {
+        "tool_calls"
+    } else if resp.stop_reason.as_deref() == Some("length") {
+        "length"
+    } else {
+        "stop"
+    };
+    let (final_prompt_tokens, final_completion_tokens, final_total_tokens) =
+        if let Some(ref u) = resp.usage {
+            (u.input_tokens, u.output_tokens, u.total_tokens)
+        } else {
+            let tc_tokens: usize = resp
+                .tool_calls
+                .iter()
+                .map(|tc| estimate_tokens(&tc.name) + estimate_tokens(&tc.arguments.to_string()))
+                .sum();
+            let comp = estimate_tokens(&resp.text).saturating_add(tc_tokens);
+            (
+                prompt_tokens as u64,
+                comp as u64,
+                prompt_tokens.saturating_add(comp) as u64,
+            )
+        };
+    let mut msg_obj = json!({
+        "role": "assistant",
+        "content": if resp.text.is_empty() && !openai_tool_calls.is_empty() {
+            Value::Null
+        } else {
+            Value::String(resp.text.clone())
+        },
+    });
+    if !openai_tool_calls.is_empty() {
+        msg_obj["tool_calls"] = Value::Array(openai_tool_calls);
+    }
+    (
+        200,
+        json!({
+            "id": id,
+            "object": "chat.completion",
+            "created": created,
+            "model": model_out,
+            "provider": hdr_provider,
+            "fallbacks": hdr_fallbacks,
+            "choices": [{
+                "index": 0,
+                "message": msg_obj,
+                "finish_reason": finish_reason,
+            }],
+            "usage": {
+                "prompt_tokens": final_prompt_tokens,
+                "completion_tokens": final_completion_tokens,
+                "total_tokens": final_total_tokens,
+            },
+        }),
+    )
+}
+
 fn handle_anthropic_messages(
     home: &BotHome,
     runtime: &RuntimeIngressConfig,
@@ -2721,6 +2980,7 @@ mod tests {
             token: Some(PROXY_TOKEN.into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
@@ -2971,6 +3231,7 @@ mod tests {
             token: Some(PROXY_TOKEN.into()),
             rate_limit_per_min: 1,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
@@ -3079,6 +3340,7 @@ mod tests {
             token: Some(PROXY_TOKEN.into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
@@ -3201,6 +3463,7 @@ mod tests {
             token: Some(PROXY_TOKEN.into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
@@ -3420,6 +3683,7 @@ mod tests {
             token: Some(PROXY_TOKEN.into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
@@ -3587,6 +3851,7 @@ mod tests {
             token: Some(PROXY_TOKEN.into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
@@ -3744,6 +4009,7 @@ mod tests {
             token: Some(PROXY_TOKEN.into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
@@ -3947,6 +4213,7 @@ mod tests {
             token: Some(PROXY_TOKEN.into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,
@@ -4319,6 +4586,7 @@ exit 0
             token: Some(PROXY_TOKEN.into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: crate::DEFAULT_SCHEDULER_TICK_SECS,

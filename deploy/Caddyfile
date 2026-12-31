@@ -1,0 +1,61 @@
+# Option B Caddyfile for single-node jeo-bot
+# - Auto-TLS via Let's Encrypt / ZeroSSL
+# - Strict security headers
+# - Separates HMAC-verified webhook/channel ingress from authenticated UI/API routes
+# - Strips spoofed identity headers on webhook routes and supports SSE flush_interval -1
+
+{$JEO_DOMAIN:localhost} {
+	encode gzip zstd
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	# HMAC/Ed25519 signed webhook & channel ingress — NO proxy identity headers trusted
+	handle /v1/webhooks/* {
+		request_header -X-Forwarded-User
+		request_header -Tailscale-User-Login
+		request_header -Remote-User
+		reverse_proxy 127.0.0.1:4789 {
+			header_up Host 127.0.0.1:4789
+		}
+	}
+
+	handle /v1/channels/* {
+		request_header -X-Forwarded-User
+		request_header -Tailscale-User-Login
+		request_header -Remote-User
+		reverse_proxy 127.0.0.1:4789 {
+			header_up Host 127.0.0.1:4789
+		}
+	}
+
+	# SSE live telemetry stream — disable proxy buffering
+	handle /api/ui/events* {
+		# Replace with your forward_auth OIDC / Passkey provider (e.g. Authelia / Pocket ID / oauth2-proxy)
+		reverse_proxy 127.0.0.1:4789 {
+			flush_interval -1
+			header_up Host 127.0.0.1:4789
+			header_up -X-Forwarded-User
+			header_up -Tailscale-User-Login
+		}
+	}
+
+	# Main UI & API routes
+	handle {
+		# Example OIDC/Passkey forward_auth block (uncomment when deploying behind Authelia/oauth2-proxy):
+		# forward_auth 127.0.0.1:9091 {
+		#     uri /api/authz/forward-auth
+		#     copy_headers Remote-User Remote-Email
+		# }
+		reverse_proxy 127.0.0.1:4789 {
+			header_up Host 127.0.0.1:4789
+			header_up -X-Forwarded-User
+			header_up -Tailscale-User-Login
+		}
+	}
+}

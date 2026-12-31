@@ -2,14 +2,21 @@
 
 pub mod daemon_scheduler;
 mod proxy;
+pub mod uds_host;
 mod ui;
 mod wave1_api;
 mod wave3_api;
 mod wave45_api;
 mod wave4_api;
+mod wave5a_api;
 pub mod worktree;
 
 pub use daemon_scheduler::{DaemonScheduler, DEFAULT_SCHEDULER_TICK_SECS};
+pub use uds_host::{
+    default_host_uds_path, issue_peer_token, list_peer_tokens, revoke_peer_token, run_cell_command,
+    serve_host_uds_forever, uds_rpc_call, CellRunConfig, CellRunResult, HostServeConfig,
+    PeerCredInfo, DEFAULT_HOST_UDS_REL,
+};
 pub use ui::{
     bind_ui_server, serve_ui_forever, serve_ui_with_listener, UiServeConfig, DEFAULT_UI_PORT,
     MAX_SSE_CONNS, UI_CSP_HEADER, UI_CSRF_HEADER_NAME, UI_SESSION_COOKIE_NAME,
@@ -49,8 +56,9 @@ pub const DEFAULT_PORT: u16 = 7878;
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub const MAX_RATE_BUCKETS: usize = 1024;
-pub const MAX_CONNS: usize = 32;
-pub const MAX_PROXY_CONNS: usize = 16;
+pub const MAX_CONNS: usize = 128;
+pub const MAX_PROXY_CONNS: usize = 32;
+pub const MAX_WEBHOOK_CONNS: usize = 32;
 pub const MIN_NON_LOOPBACK_TOKEN_LEN: usize = 32;
 pub const REQUEST_READ_DEADLINE_SECS: u64 = 10;
 pub const DRAIN_REJECT_DEADLINE_SECS: u64 = 1;
@@ -209,6 +217,7 @@ pub struct ServeConfig {
     pub enable_ui: bool,
     pub dry_run: bool,
     pub scheduler_tick_secs: u64,
+    pub trust_proxy_loopback: bool,
 }
 
 impl Default for ServeConfig {
@@ -222,6 +231,7 @@ impl Default for ServeConfig {
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
+            trust_proxy_loopback: false,
         }
     }
 }
@@ -477,6 +487,7 @@ struct RuntimeIngressConfig {
     max_conns: usize,
     max_proxy_conns: usize,
     max_sse_conns: usize,
+    max_webhook_conns: usize,
     sse_poll_interval: Duration,
     sse_ping_interval: Duration,
     dry_run: bool,
@@ -511,6 +522,7 @@ impl Default for RuntimeIngressConfig {
             max_conns: MAX_CONNS,
             max_proxy_conns: MAX_PROXY_CONNS,
             max_sse_conns: MAX_SSE_CONNS,
+            max_webhook_conns: MAX_WEBHOOK_CONNS,
             sse_poll_interval: Duration::from_millis(200),
             sse_ping_interval: Duration::from_secs(15),
             dry_run: false,
@@ -651,6 +663,11 @@ pub fn bind_server(
     {
         return Err(OrchError::UnsafeBind(cfg.host.clone()));
     }
+    if cfg.trust_proxy_loopback && !ip.is_loopback() {
+        return Err(OrchError::InvalidArg(
+            "--trust-proxy-loopback is only permitted on loopback binds (127.0.0.1 / ::1)".into(),
+        ));
+    }
     let token = load_or_create_token(&home, cfg.token.as_deref())?;
     let listener = TcpListener::bind(SocketAddr::new(ip, cfg.port))?;
     let addr = listener.local_addr()?;
@@ -688,14 +705,16 @@ pub fn serve_forever(home: BotHome, cfg: ServeConfig) -> Result<(), OrchError> {
             Arc::clone(&shutdown),
             executor.clone(),
         );
-        let ui_state = Arc::new(ui::UiServerState::with_token_scrub(
+        let mut ui_state_inner = ui::UiServerState::with_token_scrub(
             addr,
             None,
             cfg.dry_run,
             executor.clone(),
             Arc::clone(&shutdown),
             Some(token.clone()),
-        ));
+        );
+        ui_state_inner.trust_proxy_loopback = cfg.trust_proxy_loopback;
+        let ui_state = Arc::new(ui_state_inner);
         let runtime = RuntimeIngressConfig {
             dry_run: cfg.dry_run,
             ui: Some(ui_state),
@@ -781,6 +800,7 @@ fn serve_with_runtime(
     let active = Arc::new(Mutex::new(0usize));
     let active_proxy = Arc::new(Mutex::new(0usize));
     let active_sse = Arc::new(Mutex::new(0usize));
+    let active_webhook = Arc::new(Mutex::new(0usize));
     let mut handled = 0usize;
     let mut conn_handles: Vec<thread::JoinHandle<()>> = Vec::new();
     let max_conns = runtime.max_conns;
@@ -809,6 +829,7 @@ fn serve_with_runtime(
         let runtime_c = Arc::clone(&runtime);
         let active_proxy_c = Arc::clone(&active_proxy);
         let active_sse_c = Arc::clone(&active_sse);
+        let active_webhook_c = Arc::clone(&active_webhook);
         let guard = ActiveConnGuard::new(Arc::clone(&active));
 
         let spawn_stream = {
@@ -828,6 +849,7 @@ fn serve_with_runtime(
                 &runtime_c,
                 &active_proxy_c,
                 &active_sse_c,
+                &active_webhook_c,
                 guard,
             );
         });
@@ -1025,6 +1047,7 @@ fn handle_connection(
     runtime: &RuntimeIngressConfig,
     active_proxy: &Arc<Mutex<usize>>,
     active_sse: &Arc<Mutex<usize>>,
+    active_webhook: &Arc<Mutex<usize>>,
     mut conn_guard: ActiveConnGuard,
 ) -> Result<(), std::io::Error> {
     let deadline = Instant::now() + runtime.read_deadline;
@@ -1187,6 +1210,9 @@ fn handle_connection(
                 | "x-slack-request-timestamp"
                 | "x-signature-ed25519"
                 | "x-signature-timestamp"
+                | "x-forwarded-user"
+                | "tailscale-user-login"
+                | "remote-user"
         ) && headers.contains_key(&kl)
         {
             duplicate_auth_or_host = true;
@@ -1327,6 +1353,26 @@ fn handle_connection(
     // and enforce a stricter 256 KiB payload cap plus isolated unauth/verified rate buckets.
     let is_slack_ingress = method == "POST" && path == "/v1/channels/slack/events";
     let is_discord_ingress = method == "POST" && path == "/v1/channels/discord/interactions";
+    let _webhook_guard = if is_slack_ingress
+        || is_discord_ingress
+        || (method == "POST" && path.starts_with("/v1/webhooks/ingress/"))
+    {
+        match try_acquire_slot(active_webhook, runtime.max_webhook_conns) {
+            Some(g) => Some(g),
+            None => {
+                return write_http_json_and_close(
+                    &stream,
+                    503,
+                    "Service Unavailable",
+                    &json!({ "error": "webhook_busy" }),
+                    Some(("Retry-After", "5")),
+                    false,
+                );
+            }
+        }
+    } else {
+        None
+    };
     if method == "POST" && path.starts_with("/v1/webhooks/ingress/") {
         let hook_id = path.trim_start_matches("/v1/webhooks/ingress/").trim();
         // M5 + L-N3: Charge per-IP rate limit pre-auth; per-hook quota is charged strictly post-HMAC!
@@ -3422,6 +3468,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 2,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -3673,6 +3720,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -3888,6 +3936,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 50,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -3998,6 +4047,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -4203,6 +4253,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -4444,6 +4495,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -4607,6 +4659,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 5,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -4781,6 +4834,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -4900,6 +4954,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -5081,6 +5136,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,
@@ -5222,6 +5278,7 @@ mod tests {
             token: Some("0123456789abcdef0123456789abcdef".into()),
             rate_limit_per_min: 100,
             allow_non_loopback: false,
+            trust_proxy_loopback: false,
             enable_ui: false,
             dry_run: false,
             scheduler_tick_secs: DEFAULT_SCHEDULER_TICK_SECS,

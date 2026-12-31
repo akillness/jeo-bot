@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.jeobot.host</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/jeo-bot</string>
+    <string>host</string>
+    <string>serve</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>JEO_BOT_SANDBOX_MODE</key>
+    <string>enforce</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>StandardOutPath</key>
+  <string>/tmp/com.jeobot.host.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/com.jeobot.host.err.log</string>
+</dict>
+</plist>

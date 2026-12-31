@@ -8,6 +8,7 @@ mod wave1;
 mod wave3;
 mod wave4;
 mod wave45;
+mod wave5a;
 
 use jeo_bot_bots::{
     estimate_tokens, probe_claude_cli, AddChannelParams, AddRouteParams, AskOptions,
@@ -477,12 +478,25 @@ fn run(args: &[String]) -> Result<(), String> {
         "space" | "spaces" => wave45::handle_space(&orch, rest),
         "goal" | "goals" => wave45::handle_goal(&orch, rest),
         "browser" => wave45::handle_browser(&orch, rest),
+        "host" => wave5a::handle_host(&home, rest),
+        "cell" => wave5a::handle_cell(&home, rest),
+        "db" => wave5a::handle_db(&home, rest),
+        "backup" => wave5a::handle_backup(&orch, rest),
+        "telemetry" => wave5a::handle_telemetry(&orch, rest),
+        "self-update" => wave5a::handle_self_update(&orch, rest),
+        "artifacts" | "artifact" => wave5a::handle_artifacts(&orch, rest),
+        "files" | "file" => wave5a::handle_files(&orch, rest),
         "evolve" => evolve::handle_evolve(&orch, rest),
         "orch" => handle_orch(&home, rest),
         "ui" => {
             validate_flags(
                 rest,
-                &["--dry-run", "--no-executor", "--allow-non-loopback"],
+                &[
+                    "--dry-run",
+                    "--no-executor",
+                    "--allow-non-loopback",
+                    "--trust-proxy-loopback",
+                ],
                 &["--bot", "--host", "--port", "--token-env", "--rate-limit"],
             )?;
             let host = flag_value(rest, "--host").unwrap_or_else(|| DEFAULT_HOST.to_string());
@@ -529,6 +543,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 dry_run: has_flag(rest, "--dry-run"),
                 no_executor: has_flag(rest, "--no-executor"),
                 allow_non_loopback: has_flag(rest, "--allow-non-loopback"),
+                trust_proxy_loopback: has_flag(rest, "--trust-proxy-loopback"),
                 rate_limit_per_min,
                 scheduler_tick_secs: jeo_bot_orch::DEFAULT_SCHEDULER_TICK_SECS,
             };
@@ -537,7 +552,12 @@ fn run(args: &[String]) -> Result<(), String> {
         "serve" => {
             validate_flags(
                 rest,
-                &["--allow-non-loopback", "--ui", "--dry-run"],
+                &[
+                    "--allow-non-loopback",
+                    "--trust-proxy-loopback",
+                    "--ui",
+                    "--dry-run",
+                ],
                 &["--host", "--port", "--token", "--rate-limit", "--tick-secs"],
             )?;
             let host = flag_value(rest, "--host").unwrap_or_else(|| DEFAULT_HOST.to_string());
@@ -565,6 +585,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 token: flag_value(rest, "--token"),
                 rate_limit_per_min,
                 allow_non_loopback: has_flag(rest, "--allow-non-loopback"),
+                trust_proxy_loopback: has_flag(rest, "--trust-proxy-loopback"),
                 enable_ui: has_flag(rest, "--ui"),
                 dry_run: has_flag(rest, "--dry-run"),
                 scheduler_tick_secs,
@@ -4565,8 +4586,16 @@ COMMANDS:
   webhooks list|create|update|rotate|pause|resume|delete|calls|check [--json] Signed webhooks (URL/secret never printed)
   bot reply|leave-thread|look-around|suggestions|memory|new-chat|chats|visual Bot Wave 4 UX & guardrails
   slack post | linear <op> | google <op> | telegram <op> Standalone connector CLIs (zero Orca runtime dependency)
-  ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [--dry-run] [--no-executor] Embedded local Web dashboard & SSE live sync
-  serve [--host 127.0.0.1] [--port 7878] [--ui] [--dry-run] [--tick-secs <n>] Local loopback HTTP/JSON-RPC daemon + signed channel ingress
+  ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [--trust-proxy-loopback] [--dry-run] [--no-executor] Embedded local Web dashboard & SSE live sync
+  serve [--host 127.0.0.1] [--port 7878] [--ui] [--trust-proxy-loopback] [--dry-run] [--tick-secs <n>] Local loopback HTTP/JSON-RPC daemon + signed channel ingress
+  host serve|status|acl [show|issue|revoke]  Split-privilege jeo-host UDS server & PeerACL (10th Rattle FSM)
+  cell run --uds <path> --role <r> -- <cmd>  Launch sandboxed zero-secret cell process (or `cell rpc`)
+  db status|encrypt|verify [--passphrase-env <VAR>] Database status, optional SQLCipher encrypt & integrity verify
+  backup create|verify|restore [--encrypt]   Atomic SQLite backup archive (plain or AEAD encrypted)
+  telemetry status|export|tail [--format otel-json|jsonl] Redacted OTel JSONL telemetry-proxy sink
+  self-update --check|--apply|--rollback     Ed25519-signed release update with atomic .prev rollback
+  artifacts list|create|update|versions|show|rollback|export|rm Multi-format Artifact Builder (<=512 KiB)
+  files list|put|get|rm [--space <s>]        Managed per-Space Your files vault (<=10 MiB, SHA-256)
   import [--source <dir>] [--dry-run]        Portable secret-redacted bot directory import (SOUL.md/MEMORY.md/bot.json)
   policy verify [--json]                     Run Rust mirror policy self-checks
   --version, --help                          Show version or help"

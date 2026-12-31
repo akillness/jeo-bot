@@ -30,13 +30,13 @@ import {
 
 const DOMAINS = [
   { id: "approvals", key: "1", icon: "sentinel", labelKey: "domApprovals", microKey: "microApprovals", defaultSub: "queue", subs: [["queue", "subQueue"], ["activity", "subActivity"], ["upcoming", "subUpcoming"], ["spaces", "subSpaces"]] },
-  { id: "studio", key: "2", icon: "studio", labelKey: "domStudio", microKey: "microStudio", defaultSub: "chat", subs: [["chat", "subChat"], ["sessions", "subSessions"], ["rooms", "subRooms"], ["visuals", "subVisuals"]] },
+  { id: "studio", key: "2", icon: "studio", labelKey: "domStudio", microKey: "microStudio", defaultSub: "chat", subs: [["chat", "subChat"], ["sessions", "subSessions"], ["rooms", "subRooms"], ["visuals", "subVisuals"], ["artifacts", "subArtifacts"]] },
   { id: "orchestrator", key: "3", icon: "orchestrator", labelKey: "domOrchestrator", microKey: "microOrch", defaultSub: "runs", subs: [["runs", "subRuns"], ["mail", "subMail"], ["worktrees", "subWorktrees"], ["tasks", "subTasks"]] },
   { id: "automations", key: "4", icon: "automations", labelKey: "domAutomations", microKey: "microAuto", defaultSub: "schedules", subs: [["schedules", "subSchedules"], ["lookaround", "subLookAround"]] },
-  { id: "knowledge", key: "5", icon: "knowledge", labelKey: "domKnowledge", microKey: "microKnowledge", defaultSub: "memory", subs: [["memory", "subMemory"], ["kg", "subKg"], ["skills", "subSkills"]] },
+  { id: "knowledge", key: "5", icon: "knowledge", labelKey: "domKnowledge", microKey: "microKnowledge", defaultSub: "memory", subs: [["memory", "subMemory"], ["kg", "subKg"], ["skills", "subSkills"], ["files", "subFiles"]] },
   { id: "providers", key: "6", icon: "foundry", labelKey: "domProviders", microKey: "microProviders", defaultSub: "cli", subs: [["cli", "subCliAgents"], ["api", "subApiProviders"], ["router", "subRouter"], ["jev", "subJev"], ["proxy", "subProxy"]] },
   { id: "connectors", key: "7", icon: "connectors", labelKey: "domConnectors", microKey: "microConnectors", defaultSub: "connectors", subs: [["connectors", "subConnectors"], ["webhooks", "subWebhooks"], ["plugins", "subPlugins"], ["mcp-client", "subMcpClient"], ["mcp-server", "subMcpServer"]] },
-  { id: "governance", key: "8", icon: "governance", labelKey: "domGovernance", microKey: "microGovernance", defaultSub: "security", subs: [["security", "subSecurity"], ["vault", "subVault"], ["cua", "subCua"], ["cloud", "subCloud"]] },
+  { id: "governance", key: "8", icon: "governance", labelKey: "domGovernance", microKey: "microGovernance", defaultSub: "security", subs: [["security", "subSecurity"], ["ops", "subOps"], ["vault", "subVault"], ["cua", "subCua"], ["cloud", "subCloud"]] },
 ];
 
 const FALLBACK_TEMPLATES = [
@@ -92,7 +92,7 @@ const state = {
   selectedBot: null,
   selectedSpace: "main",
   pendingApprovalsCount: 0,
-  schemaVersion: 9,
+  schemaVersion: 10,
   executor: { enabled: false, dry_run: true },
   jevModeLabel: "off",
   kgBytesLabel: "—",
@@ -240,7 +240,7 @@ async function reloadState() {
   state.authed = true;
   state.csrfToken = data.csrf_token || state.csrfToken;
   state.bots = data.bots || [];
-  state.schemaVersion = data.schema_version || 9;
+  state.schemaVersion = data.schema_version || 10;
   state.executor = data.executor || state.executor;
   if (!state.selectedBot) {
     state.selectedBot = data.active_bot || (state.bots[0] && state.bots[0].slug) || null;

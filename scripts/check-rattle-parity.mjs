@@ -14,7 +14,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const errors = [];
 
 const EXPECTED_COMMIT = "3237c1496bb7566637d2bacf51c67d8c984d4e56";
-const RATTLE_CRATES = ["policy_gate", "room_fsm", "env_filter", "scheduler_fsm", "task_fsm", "items_fsm", "skill_lifecycle_fsm", "plugin_lifecycle_fsm", "webhook_ledger_fsm"];
+const RATTLE_CRATES = ["policy_gate", "room_fsm", "env_filter", "scheduler_fsm", "task_fsm", "items_fsm", "skill_lifecycle_fsm", "plugin_lifecycle_fsm", "webhook_ledger_fsm", "peer_acl_fsm"];
 
 function read(rel) {
   return fs.readFileSync(path.join(root, rel), "utf8");
@@ -319,6 +319,32 @@ const constantChecks = [
   ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "pub fn effective_hook_hourly_cap(", "effective_hook_hourly_cap"],
   ["rattle/crates/webhook_ledger_fsm/src/lib.rt", "pub fn can_grant_start(", "can_grant_start"],
   ["crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", "pub fn can_grant_start(", "can_grant_start"],
+  ["rattle/crates/peer_acl_fsm/src/lib.rt", "UDS_MAX_FRAME_BYTES: u32 = 262144;", "UDS_MAX_FRAME_BYTES"],
+  ["crates/jeo-bot-policy/src/peer_acl_fsm.rs", "UDS_MAX_FRAME_BYTES: u32 = 262144;", "UDS_MAX_FRAME_BYTES"],
+  ["rattle/crates/peer_acl_fsm/src/lib.rt", "UDS_MAX_CONCURRENT_PEERS: u32 = 32;", "UDS_MAX_CONCURRENT_PEERS"],
+  ["crates/jeo-bot-policy/src/peer_acl_fsm.rs", "UDS_MAX_CONCURRENT_PEERS: u32 = 32;", "UDS_MAX_CONCURRENT_PEERS"],
+  ["rattle/crates/peer_acl_fsm/src/lib.rt", "UDS_MAX_METHODS_PER_ROLE: u32 = 12;", "UDS_MAX_METHODS_PER_ROLE"],
+  ["crates/jeo-bot-policy/src/peer_acl_fsm.rs", "UDS_MAX_METHODS_PER_ROLE: u32 = 12;", "UDS_MAX_METHODS_PER_ROLE"],
+  ["rattle/crates/peer_acl_fsm/src/lib.rt", "UDS_TOKEN_MIN_BYTES: u32 = 32;", "UDS_TOKEN_MIN_BYTES"],
+  ["crates/jeo-bot-policy/src/peer_acl_fsm.rs", "UDS_TOKEN_MIN_BYTES: u32 = 32;", "UDS_TOKEN_MIN_BYTES"],
+  ["rattle/crates/peer_acl_fsm/src/lib.rt", "UDS_REQUEST_TIMEOUT_MS: u64 = 15000;", "UDS_REQUEST_TIMEOUT_MS"],
+  ["crates/jeo-bot-policy/src/peer_acl_fsm.rs", "UDS_REQUEST_TIMEOUT_MS: u64 = 15000;", "UDS_REQUEST_TIMEOUT_MS"],
+  ["rattle/crates/peer_acl_fsm/src/lib.rt", "UDS_DEFAULT_TTL_SECS: u64 = 3600;", "UDS_DEFAULT_TTL_SECS"],
+  ["crates/jeo-bot-policy/src/peer_acl_fsm.rs", "UDS_DEFAULT_TTL_SECS: u64 = 3600;", "UDS_DEFAULT_TTL_SECS"],
+  ["rattle/crates/peer_acl_fsm/src/lib.rt", "pub enum PeerSessionState", "PeerSessionState enum"],
+  ["crates/jeo-bot-types/src/wave5a.rs", "pub enum PeerSessionState", "PeerSessionState enum"],
+  ["rattle/crates/peer_acl_fsm/src/lib.rt", "pub fn is_terminal_peer_state(", "is_terminal_peer_state"],
+  ["crates/jeo-bot-policy/src/peer_acl_fsm.rs", "pub fn is_terminal_peer_state(", "is_terminal_peer_state"],
+  ["rattle/crates/peer_acl_fsm/src/lib.rt", "pub fn can_transition(from: PeerSessionState, to: PeerSessionState) -> bool", "peer_acl_fsm can_transition"],
+  ["crates/jeo-bot-policy/src/peer_acl_fsm.rs", "pub fn can_transition(from: PeerSessionState, to: PeerSessionState) -> bool", "peer_acl_fsm can_transition"],
+  ["rattle/crates/peer_acl_fsm/src/lib.rt", "pub fn check_peer_transition(", "check_peer_transition"],
+  ["crates/jeo-bot-policy/src/peer_acl_fsm.rs", "pub fn check_peer_transition(", "check_peer_transition"],
+  ["rattle/crates/peer_acl_fsm/src/lib.rt", "pub fn can_invoke_peer_rpc(", "can_invoke_peer_rpc"],
+  ["crates/jeo-bot-policy/src/peer_acl_fsm.rs", "pub fn can_invoke_peer_rpc(", "can_invoke_peer_rpc"],
+  ["rattle/crates/peer_acl_fsm/src/lib.rt", "pub fn is_uds_frame_size_allowed(", "is_uds_frame_size_allowed"],
+  ["crates/jeo-bot-policy/src/peer_acl_fsm.rs", "pub fn is_uds_frame_size_allowed(", "is_uds_frame_size_allowed"],
+  ["rattle/crates/peer_acl_fsm/src/lib.rt", "pub fn can_accept_peer(", "can_accept_peer"],
+  ["crates/jeo-bot-policy/src/peer_acl_fsm.rs", "pub fn can_accept_peer(", "can_accept_peer"],
 ];
 for (const [file, needle, label] of constantChecks) {
   assertIncludes(file, needle, label);
@@ -378,6 +404,13 @@ const transitionSpecs = [
     rs: "crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs",
     enumName: "PluginLifecycleState",
     states: ["Discovered", "Verified", "Enabled", "Active", "Disabled", "Quarantined", "Revoked"],
+  },
+  {
+    name: "peer_acl_fsm",
+    rt: "rattle/crates/peer_acl_fsm/src/lib.rt",
+    rs: "crates/jeo-bot-policy/src/peer_acl_fsm.rs",
+    enumName: "PeerSessionState",
+    states: ["Unauthenticated", "Authenticated", "Scoped", "Denied", "Revoked", "Closed"],
   },
 ];
 
@@ -582,6 +615,37 @@ for (const [label, sig] of webhookBodyParityChecks) {
   const rsBody = extractFnBody("crates/jeo-bot-policy/src/webhook_ledger_fsm.rs", sig);
   if (rtBody !== null && rsBody !== null && rtBody !== rsBody) {
     errors.push(`webhook_ledger_fsm ${label} body mismatch:\n    .rt: ${rtBody}\n    .rs: ${rsBody}`);
+  }
+}
+
+// 4e. Cross-check `peer_acl_fsm` `.antt` spec transitions and body logic against `.rt` and `.rs`
+const peerStates = ["Unauthenticated", "Authenticated", "Scoped", "Denied", "Revoked", "Closed"];
+const anttPeerMap = parseItemsAnttTransitions("rattle/crates/peer_acl_fsm/specs/PeerAclFsm.antt", peerStates);
+const rtPeerMap = parseCanTransitionMap("rattle/crates/peer_acl_fsm/src/lib.rt", "PeerSessionState", peerStates);
+const rsPeerMap = parseCanTransitionMap("crates/jeo-bot-policy/src/peer_acl_fsm.rs", "PeerSessionState", peerStates);
+if (anttPeerMap && rtPeerMap && rsPeerMap) {
+  for (const [edge, anttVal] of anttPeerMap.entries()) {
+    const rtVal = rtPeerMap.get(edge);
+    const rsVal = rsPeerMap.get(edge);
+    if (anttVal !== rtVal || anttVal !== rsVal) {
+      errors.push(`peer_acl_fsm .antt parity mismatch on ${edge}: .antt=${anttVal} .rt=${rtVal} .rs=${rsVal}`);
+    }
+    transitionChecks += 1;
+  }
+}
+
+const peerBodyParityChecks = [
+  ["is_terminal_peer_state", "pub fn is_terminal_peer_state("],
+  ["check_peer_transition", "pub fn check_peer_transition("],
+  ["can_invoke_peer_rpc", "pub fn can_invoke_peer_rpc("],
+  ["is_uds_frame_size_allowed", "pub fn is_uds_frame_size_allowed("],
+  ["can_accept_peer", "pub fn can_accept_peer("],
+];
+for (const [label, sig] of peerBodyParityChecks) {
+  const rtBody = extractFnBody("rattle/crates/peer_acl_fsm/src/lib.rt", sig);
+  const rsBody = extractFnBody("crates/jeo-bot-policy/src/peer_acl_fsm.rs", sig);
+  if (rtBody !== null && rsBody !== null && rtBody !== rsBody) {
+    errors.push(`peer_acl_fsm ${label} body mismatch:\n    .rt: ${rtBody}\n    .rs: ${rsBody}`);
   }
 }
 

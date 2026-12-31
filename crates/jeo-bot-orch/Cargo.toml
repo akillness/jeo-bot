@@ -11,6 +11,7 @@ description = "Standalone native orchestration backend resolver and loopback HTT
 workspace = true
 
 [dependencies]
+chrono.workspace = true
 jeo-bot-ai.workspace = true
 jeo-bot-bots.workspace = true
 jeo-bot-kg.workspace = true
@@ -22,6 +23,9 @@ jeo-bot-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true

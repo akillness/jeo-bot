@@ -305,6 +305,33 @@ pub fn prepare_sandboxed_command(
     args: &[String],
     base_child_env: &BTreeMap<String, String>,
 ) -> Result<PreparedSandboxCommand, SandboxError> {
+    prepare_sandboxed_command_with_uds(
+        mode,
+        egress,
+        workspace,
+        jeo_bot_home,
+        extra_write_allow,
+        extra_write_literal_files,
+        None,
+        program,
+        args,
+        base_child_env,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_sandboxed_command_with_uds(
+    mode: SandboxMode,
+    egress: SandboxEgressPolicy,
+    workspace: &Path,
+    jeo_bot_home: &Path,
+    extra_write_allow: &[PathBuf],
+    extra_write_literal_files: &[PathBuf],
+    uds_socket_allow: Option<&Path>,
+    program: &str,
+    args: &[String],
+    base_child_env: &BTreeMap<String, String>,
+) -> Result<PreparedSandboxCommand, SandboxError> {
     if mode == SandboxMode::Off {
         let mut env = base_child_env.clone();
         let temp_dir = std::env::temp_dir();
@@ -357,6 +384,7 @@ pub fn prepare_sandboxed_command(
         extra_write_allow: extra_write_allow.to_vec(),
         extra_write_literal_files: extra_write_literal_files.to_vec(),
         validated_git_paths,
+        uds_socket_allow: uds_socket_allow.map(Path::to_path_buf),
     };
     let plan = plan_sandbox_execution(&spec, None)?;
 
