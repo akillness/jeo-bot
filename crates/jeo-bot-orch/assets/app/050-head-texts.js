@@ -1334,6 +1334,7 @@
     roomsCount: 0,
     selectedSessionId: null,
     activeRoomDetail: null,
+    removingRoomId: "",
     roomDetailLoadingId: null,
     roomFetchSeq: 0,
     sessionFilter: "all",
@@ -1358,6 +1359,8 @@
     providersBusy: false,
     providersVaultError: null,
     providerDrafts: Object.create(null),
+    // What was chosen in the lists of an AI account and not saved, by agent and list.
+    agentPicks: Object.create(null),
     composerRole: "chat",
     lastCodingPlan: null,
     executor: { enabled: false, dry_run: false, in_flight: 0 },

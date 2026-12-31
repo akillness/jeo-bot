@@ -268,6 +268,14 @@
   color: var(--text-muted);
 }
 
+/* Beside the list there is the same picture and the same button, only bigger. */
+@media (min-width: 1024px) {
+  .chat-list-empty .page-art,
+  .chat-list-empty .btn {
+    display: none;
+  }
+}
+
 .chat-list-empty p,
 .list-note {
   margin: 0;

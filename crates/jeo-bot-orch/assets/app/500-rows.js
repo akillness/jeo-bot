@@ -18,6 +18,7 @@
       rowListens: "Answers new messages",
       rowSilent: "Does not listen now",
       rowGroup: "Group",
+      roomGone: "This group was removed somewhere else.",
       botCreateTitle: "Your own bot",
       firstChat: "First conversation",
       aboutEarlier: "Earlier conversations",
@@ -51,6 +52,7 @@
       rowListens: "새 메시지에 답하는 중",
       rowSilent: "지금은 듣지 않음",
       rowGroup: "단체 대화",
+      roomGone: "이 단체 대화는 다른 곳에서 삭제되었습니다.",
       botCreateTitle: "직접 만드는 봇",
       firstChat: "첫 대화",
       aboutEarlier: "지난 대화",
@@ -155,10 +157,11 @@
 
   function showMessage(id) {
     const node = Array.from(dom.threadList.children).find(function (turn) { return turn.getAttribute("data-node-key") === id; });
-    if (!node) return;
-    node.scrollIntoView({ block: "center" });
-    const card = node.querySelector(".confirm-card, .team-run");
-    if (card) card.focus({ preventScroll: true });
+    if (node) node.scrollIntoView({ block: "center" });
+    // Some questions stand above the messages. Without a card to go to, the focus must not get lost.
+    const card = (node && node.querySelector(".confirm-card, .team-run"))
+      || dom.chatConfirmBanner.querySelector("[data-action='confirm-card:" + id.slice(id.indexOf(":") + 1) + "']");
+    (card || (isNarrow() ? dom.chatNameBtn : dom.promptInput)).focus({ preventScroll: true });
   }
 
   /* --- The last place --- */

@@ -334,6 +334,8 @@
       inFlight: null, lastAt: 0, refreshTimer: null, allRuns: false, starters: null, tryText: "",
       tryResult: null, tryError: "", tryBusy: false, cancelAsk: null
     });
+    clearNode(byId("team-try"));
+    renderedSigs.delete(byId("team-try"));
     dropBotEdits();
   }
 
@@ -365,6 +367,12 @@
       loadTeam(true);
     }
     renderTeamView(true);
+    if (teamUi.notice) {
+      // What was not saved, or saved in another way, stands at the top. The button is at the bottom.
+      if (isPage("team")) byId("team-notice").scrollIntoView({ block: "nearest" });
+      else if (!res.ok) showToast(t("pageTeam") + ": " + teamUi.notice.text, "error");
+      say(teamUi.notice.text);
+    }
     // The button was off for a moment, and the bar may be gone.
     if (document.activeElement === document.body) (isTeamDirty() ? byId("team-save") : dom.popupTitle).focus({ preventScroll: true });
     renderSidebar();

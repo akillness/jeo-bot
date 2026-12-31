@@ -83,3 +83,33 @@ test("a page is not drawn again under a finger that presses a button of it", () 
   page.renderPage({});
   assert.deepEqual([drawn, state.dirty.page, state.dirty.tasks], [1, false, false]);
 });
+
+test("a model that was chosen for an account and not saved stays when the page is drawn again", () => {
+  const state = { agentPicks: {} };
+  const { page } = pageParts(["keepPick", "clearPicks"], { state });
+  const list = (...values) => Object.assign(new FakeNode("select"), { options: values.map((value) => ({ value })), value: values[0] });
+  const first = list("gpt-a", "gpt-b");
+  page.keepPick(first, "codex:model");
+  first.value = "gpt-b";
+  first.listeners.change();
+  const drawnAgain = list("gpt-a", "gpt-b");
+  page.keepPick(drawnAgain, "codex:model");
+  assert.equal(drawnAgain.value, "gpt-b");
+  const without = list("gpt-a");
+  page.keepPick(without, "codex:model");
+  assert.equal(without.value, "gpt-a", "a model that is gone is not chosen");
+  page.clearPicks("codex");
+  assert.deepEqual(Object.keys(state.agentPicks), []);
+});
+
+test("signing out leaves nothing that was typed", () => {
+  const field = (value) => Object.assign(new FakeNode("input"), { value, checked: true });
+  let resets = 0;
+  const dom = { popupBody: { querySelectorAll: (rule) => (rule === "form" ? [{ reset: () => { resets += 1; } }] : []) }, agentsRouterSection: new FakeNode("div") };
+  for (const name of ["promptInput", "listSearch", "taskSearchInput", "codingWorkspaceInput", "customPinnedInput", "requireConfirmCheckbox"]) dom[name] = field("secret");
+  dom.agentsRouterSection.appendChild(field("a key"));
+  const { page } = pageParts(["clearFields", "clearNode"], { dom });
+  page.clearFields();
+  assert.deepEqual([resets, dom.agentsRouterSection.children.length, dom.requireConfirmCheckbox.checked], [1, 0, false]);
+  assert.deepEqual(["promptInput", "listSearch", "taskSearchInput", "codingWorkspaceInput", "customPinnedInput"].filter((name) => dom[name].value), []);
+});

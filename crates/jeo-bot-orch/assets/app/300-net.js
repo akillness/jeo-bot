@@ -90,6 +90,14 @@
     d.forceScrollThread = false;
   }
 
+  /* What was typed and not sent, on every page. The keys of an AI account are among it. */
+  function clearFields() {
+    dom.popupBody.querySelectorAll("form").forEach(function (form) { form.reset(); });
+    [dom.promptInput, dom.listSearch, dom.taskSearchInput, dom.codingWorkspaceInput, dom.customPinnedInput].forEach(function (field) { field.value = ""; });
+    dom.requireConfirmCheckbox.checked = false;
+    clearNode(dom.agentsRouterSection);
+  }
+
   function clearSessionData() {
     if (state.renderRafId !== null && typeof window.cancelAnimationFrame === "function") {
       window.cancelAnimationFrame(state.renderRafId);
@@ -153,6 +161,7 @@
     state.providersBusy = false;
     state.providersVaultError = null;
     state.providerDrafts = Object.create(null);
+    state.agentPicks = Object.create(null);
     state.composerRole = "chat";
     state.lastCodingPlan = null;
     state.evolve = null;
@@ -179,7 +188,8 @@
     state.thinkingSelectSig = "";
     state.sessionsBarSig = "";
     resetFormSigs();
-    if (dom.promptInput) dom.promptInput.value = "";
+    state.searchQuery = "";
+    clearFields();
     clearHistory();
     clearTeam();
     showChat();
@@ -338,8 +348,17 @@
     }
   }
 
+  /* The open group is not there any more: it was removed on another device or in the terminal. */
+  function leaveGoneRoom(roomId) {
+    state.selectedSessionId = null;
+    leaveRoom();
+    if (isPage("about")) closePopup();
+    if (state.removingRoomId !== roomId) showToast(t("roomGone"), "warn");
+  }
+
   function applyOrchPayload(payload) {
     if (!payload || typeof payload !== "object") return;
+    const here = currentChatKey();
     if (payload.orch && typeof payload.orch === "object") state.orch = payload.orch;
     if (Array.isArray(payload.backends)) state.backends = payload.backends.slice();
     if (Array.isArray(payload.sessions)) {
@@ -367,6 +386,7 @@
       };
     }
     if (payload.team) applyTeamLive(payload.team);
+    if (here.indexOf("room:") === 0 && Array.isArray(payload.rooms) && !getRoomById(here.slice(5))) leaveGoneRoom(here.slice(5));
     if (state.selectedSessionId && !getSessionById(state.selectedSessionId) && Array.isArray(payload.sessions)) {
       state.selectedSessionId = null;
       leaveRoom();

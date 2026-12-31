@@ -275,3 +275,79 @@ test("the sessions page has no English words left in Korean, and no count that n
   page.renderSessionsView();
   assert.deepEqual(archived(), ["0"]);
 });
+
+test("Show all in a chat shows the conversations of that chat only, also the archived ones", () => {
+  const dom = Object.fromEntries(["sessionsFilterBar", "sessionsGrid"].map((n) => [n, new FakeNode("div")]));
+  const session = (id, more) => ({ id, kind: "direct", status: "active", bot_slug: "jeo", ...more });
+  const state = {
+    sessions: [session(1), session(2, { bot_slug: "nubi" }), session(3, { kind: "room", room_id: "r1" }), session(4, { kind: "slack", channel_name: "news" })],
+    archivedSessions: [session(5, { status: "archived" }), session(6, { kind: "room", room_id: "r1", status: "archived" })],
+    archivedSessionsLoaded: true, sessionFilter: "all", selectedBot: "jeo", dirty: {}
+  };
+  let row;
+  const { page } = pageParts([...BASICS, "renderSessionsView", "rowOfSession", "chatKey", "countEarlier"], {
+    state, dom, SESSION_FILTERS: ["all", "direct", "archived"], captureActionFocus: () => () => {}, isCardHeld: () => false, isPage: () => true, topLayer: () => ({ arg: row }),
+    buildSessionCard: (s) => { const card = new FakeNode("div"); card.setAttribute("data-session-card", s.id); return card; }
+  });
+  const shown = (filter) => {
+    state.sessionFilter = filter;
+    page.renderSessionsView();
+    return dom.sessionsGrid.children.map((card) => card.getAttribute("data-session-card")).join();
+  };
+  const tabs = () => dom.sessionsFilterBar.children.map((tab) => tab.getAttribute("data-action").split(":")[1]).join();
+  assert.deepEqual([shown("all"), shown("archived"), tabs()], ["1,2,3,4", "5,6", "all,direct,archived"]);
+  row = "bot:jeo";
+  assert.deepEqual([shown("all"), shown("archived"), tabs(), page.countEarlier(row)], ["1", "5", "all,archived", 2]);
+  row = "room:r1";
+  assert.deepEqual([shown("all"), shown("archived"), page.countEarlier(row)], ["3", "6", 2]);
+  assert.equal(page.countEarlier("channel:news"), 1);
+});
+
+test("a group that was removed on another device is left, and said so once", () => {
+  const state = { sessions: [], rooms: [{ id: "r1" }], channels: [], selectedSessionId: null, activeRoomDetail: { room: { id: "r1" } }, removingRoomId: "" };
+  const done = [];
+  const { page, texts } = pageParts(["applyOrchPayload", "leaveGoneRoom", "getRoomById"], {
+    state, currentChatKey: () => (state.activeRoomDetail ? "room:r1" : "bot:jeo"), isPage: (name) => name === "about",
+    leaveRoom: () => { state.activeRoomDetail = null; }, closePopup: () => done.push("closed"), showToast: (text) => done.push(text)
+  });
+  page.applyOrchPayload({ rooms: [{ id: "r1" }] });
+  assert.deepEqual(done, []);
+  page.applyOrchPayload({ rooms: [] });
+  page.applyOrchPayload({ rooms: [] });
+  assert.deepEqual(done.splice(0), ["closed", texts.roomGone]);
+  Object.assign(state, { activeRoomDetail: { room: { id: "r1" } }, removingRoomId: "r1" });
+  page.applyOrchPayload({ rooms: [] });
+  assert.deepEqual(done, ["closed"], "not for the one who removed it here");
+});
+
+test("Settings counts a channel as connected only when its bot can hear and answer", () => {
+  const state = { channels: [] };
+  const { page, texts } = pageParts(["channelState", "isChannelConnected", "tf"], { state });
+  const says = (...channels) => {
+    state.channels = channels.map((ch) => ({ problems: [], ...ch }));
+    return page.channelState();
+  };
+  const token = { channel_id: "C1", env_status: { token_env_set: true } };
+  assert.equal(says(), texts.setNone);
+  assert.equal(says({}), texts.setCannot.replace("{n}", 1), "its secrets are missing");
+  assert.equal(says(token, { env_status: { webhook_env_set: true } }), texts.setCannot.replace("{n}", 1), "it could only talk");
+  assert.equal(says(token, { env_status: { webhook_env_set: true, signing_secret_env_set: true } }, { listener: { running: true } }), texts.setConnected.replace("{n}", 3));
+  assert.equal(says({ ...token, problems: [{}] }), texts.setCannot.replace("{n}", 1));
+});
+
+test("Look goes to the question, and never loses the focus", () => {
+  const card = new FakeNode("div");
+  const promptInput = new FakeNode("textarea");
+  const turn = { getAttribute: () => "turn:7", scrollIntoView() {}, querySelector: () => null };
+  const asked = [];
+  let inBanner = card;
+  const { page } = pageParts(["showMessage"], {
+    dom: { threadList: { children: [turn] }, promptInput, chatConfirmBanner: { querySelector: (rule) => { asked.push(rule); return inBanner; } } }, isNarrow: () => false
+  });
+  page.showMessage("turn:7");
+  assert.equal(FakeNode.focused, card, "it stands above the messages");
+  assert.deepEqual(asked, ["[data-action='confirm-card:7']"]);
+  inBanner = null;
+  page.showMessage("turn:9");
+  assert.equal(FakeNode.focused, promptInput);
+});

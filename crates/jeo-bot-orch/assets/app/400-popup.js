@@ -194,7 +194,7 @@
       dom.popupBody.scrollTop = open.scroll;
     }
     renderPopupFoot();
-    lockPage();
+    onPageDrawn();
     syncModalInert();
   }
 
@@ -258,6 +258,17 @@
       // Only when it is new: every change calls this again.
       if (!control.disabled) control.disabled = true;
     });
+  }
+
+  /* The arrow keys scroll what has the focus. A page without any control takes it itself. */
+  function letPageScroll() {
+    if (state.page && getFocusableElements(byId(PAGES[state.page].node)).length === 0) dom.popupBody.tabIndex = 0;
+    else dom.popupBody.removeAttribute("tabindex");
+  }
+
+  function onPageDrawn() {
+    lockPage();
+    letPageScroll();
   }
 
   /* --- Focus --- */
@@ -440,7 +451,7 @@
     // Entries that are left over from before a reload.
     if (window.history.state && window.history.state.jbs) travel(0, -window.history.state.jbs);
     // Many parts of a page are drawn again on their own.
-    new MutationObserver(lockPage).observe(dom.popupBody, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled"] });
+    new MutationObserver(onPageDrawn).observe(dom.popupBody, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled"] });
     document.addEventListener("click", onAnyClick, true);
     // The keyboard of a phone and the list of a select come up before the click.
     document.addEventListener("mousedown", function (e) { if (isStrayClick(e)) e.preventDefault(); }, true);

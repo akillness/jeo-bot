@@ -454,8 +454,11 @@
     state.roomDetailLoadingId = String(roomId);
     const res = await apiFetch("/api/ui/rooms/" + encodeURIComponent(String(roomId)));
     if (seq !== state.roomFetchSeq) return;
+    if (res.status === 401) { state.roomDetailLoadingId = null; showAuthOverlay(t("authErr401")); return; }
+    // The new list of groups does not have it either, and leads away from here.
+    if (res.status === 404) await loadOrch({ force: true });
+    if (seq !== state.roomFetchSeq) return;
     state.roomDetailLoadingId = null;
-    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     state.activeRoomDetail = res.data;
     markDirty({ chat: true });
@@ -500,10 +503,13 @@
   }
 
   async function removeRoom(roomId) {
+    // The live connection may tell it before the answer is here.
+    state.removingRoomId = String(roomId);
     const res = await apiFetch("/api/ui/rooms/" + encodeURIComponent(String(roomId)) + "/remove", {
       method: "POST",
       body: {}
     });
+    if (!res.ok) state.removingRoomId = "";
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     state.pendingConfirmKey = null;

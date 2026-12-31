@@ -16,6 +16,17 @@
     delete state.providerDrafts[String(provId)];
   }
 
+  /* The page is drawn again now and then. What was chosen in a list stays until it is saved. */
+  function keepPick(select, key) {
+    const pick = state.agentPicks[key];
+    if (Array.from(select.options).some(function (option) { return option.value === pick; })) select.value = pick;
+    select.addEventListener("change", function () { state.agentPicks[key] = select.value; });
+  }
+
+  function clearPicks(agent) {
+    Object.keys(state.agentPicks).forEach(function (key) { if (key.indexOf(agent + ":") === 0) delete state.agentPicks[key]; });
+  }
+
   function updateProviderBusyButtons() {
     if (!dom.agentsRouterSection) return;
     const cards = dom.agentsRouterSection.querySelectorAll(".provider-api-card");
@@ -224,6 +235,7 @@
           if (item.id === ag.default_model || item.is_default) opt.selected = true;
           modelSel.appendChild(opt);
         }
+        keepPick(modelSel, ag.agent + ":model");
         modelRow.appendChild(modelSel);
 
         const setBtn = el("button", "btn btn-ghost btn-xs", t("agentsSetDefault"));
@@ -266,6 +278,7 @@
           if (ma.active || ma.id === ag.active_managed_account) opt.selected = true;
           mgSel.appendChild(opt);
         }
+        keepPick(mgSel, ag.agent + ":account");
         mgRow.appendChild(mgSel);
         const switchBtn = el("button", "btn btn-primary btn-xs", state.agentsBusy ? t("agentsSwitchingAccount") : t("agentsSwitchAccountBtn"));
         switchBtn.type = "button";
@@ -296,6 +309,7 @@
           if (acct.active || acct.selected) opt.selected = true;
           acctSel.appendChild(opt);
         }
+        keepPick(acctSel, ag.agent + ":orca");
         orcaRow.appendChild(acctSel);
         const applyBtn = el("button", "btn btn-ghost btn-xs", t("agentsApplyOrca"));
         applyBtn.type = "button";
@@ -852,6 +866,7 @@
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderAgentsSection(); return; }
+    clearPicks(payload.agent);
     if (res.data && res.data.agents) state.agents = res.data.agents;
     if (res.data && res.data.router) state.router = res.data.router;
     state.modeSelectSig = "";
@@ -873,6 +888,7 @@
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderAgentsSection(); return; }
+    clearPicks(agentId);
     if (res.data && res.data.agents) {
       state.agents = res.data.agents;
       if (res.data.agents.router) state.router = res.data.agents.router;
