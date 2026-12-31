@@ -29,6 +29,7 @@
       rowListens: "Answers new messages",
       rowSilent: "Does not listen now",
       rowGroup: "Group",
+      rowGroupGone: "Group, removed",
       rowMore: "More for: {name}",
       roomGone: "This group was removed somewhere else.",
       aboutGone: "This was removed somewhere else.",
@@ -242,6 +243,7 @@
       rowListens: "새 메시지에 답하는 중",
       rowSilent: "지금은 듣지 않음",
       rowGroup: "단체 대화",
+      rowGroupGone: "삭제된 단체 대화",
       rowMore: "더 보기: {name}",
       roomGone: "이 단체 대화는 다른 곳에서 삭제되었습니다.",
       aboutGone: "다른 곳에서 제거되었습니다.",
@@ -799,8 +801,9 @@
   function sessionRow(s, text) {
     const room = s.kind === "room" ? getRoomById(s.room_id) : null;
     const isBot = s.kind === "direct" || (s.kind === "room" && !room);
-    // A group and its conversation mostly have the same name.
-    const who = room ? (room.name === s.title ? t("rowGroup") : safeStr(room.name)) : (s.channel_name ? channelTitle(s.kind, s.channel_name) : botName(s.bot_slug));
+    // A group and its conversation mostly have the same name. The conversation stays when its group was removed.
+    const who = room ? (room.name === s.title ? t("rowGroup") : safeStr(room.name))
+      : (s.kind === "room" ? t("rowGroupGone") : (s.channel_name ? channelTitle(s.kind, s.channel_name) : botName(s.bot_slug)));
     return {
       key: "in:" + s.id, kind: isBot ? "bot" : s.kind, name: safeStr(s.title), faces: room ? room.members : (isBot ? [s.bot_slug] : []),
       text: who + (text ? ": " + text : ""), time: s.updated_at, open: String(s.id)

@@ -112,19 +112,21 @@
     return row;
   }
 
-  /* One conversation: a tap opens it, and "..." unfolds its name and what can be done with it. */
+  /* One conversation: a tap opens it, and "..." unfolds its name and what can be done with it. The messages
+     of a group that was removed are gone, so there is nothing to open. */
   function buildEarlierRow(s, row) {
     const sid = String(s.id);
     const box = el("div", "earlier-item");
     box.setAttribute("data-session-card", sid);
     const line = el("div", "earlier-line");
-    line.appendChild(makeChatButton(row, function () { openChat(sid); }));
     const isOpen = openEarlier.has(sid);
-    const more = makeButton("session-more:" + sid, "", "", function () {
+    const unfold = function () {
       if (isOpen) openEarlier.delete(sid);
       else openEarlier.add(sid);
       redrawCards();
-    });
+    };
+    line.appendChild(makeChatButton(row, s.kind === "room" && !getRoomById(s.room_id) ? unfold : function () { openChat(sid); }));
+    const more = makeButton("session-more:" + sid, "", "", unfold);
     more.className = "icon-btn earlier-more";
     more.setAttribute("aria-label", tf("rowMore", { name: safeStr(s.title) }));
     more.setAttribute("aria-expanded", isOpen ? "true" : "false");
@@ -198,7 +200,7 @@
       }));
     };
     card.appendChild(buildSessionName(s));
-    if (s.kind === "room") card.appendChild(buildGroupChoices(s));
+    if (s.kind === "room" && getRoomById(s.room_id)) card.appendChild(buildGroupChoices(s));
     if (s.status === "archived") change("session-restore", "sessionRestore", "active", "session-archive");
     else {
       if (s.status === "paused") change("session-pause", "sessionResume", "active");
