@@ -15,15 +15,17 @@ You need a working sign-in or API key first. If you have none yet, run `jbs logi
 ### In the Web UI
 
 1. Run `jbs ui` and open the address it prints.
-2. Open **Team** in the menu.
-3. Under **Starter bots**, choose the bots you want and press **Add the chosen bots**. If you have no host bot yet, include Jeo.
+2. Press **+** next to **Chats** and choose **Add a bot**. Under **Starter bots**, tick the bots you want and press **Add the chosen bots**. In a new JeoBts, all of them are ticked already. If you have no host bot yet, include Jeo.
+3. Open **Settings**, then **Team**. The key `9` opens it too.
 4. Turn on **Use the team** and press **Save**.
 5. Type a request under **Try it** and press **Show who takes it**. Nothing runs yet. You see which bot would get the work, and why.
-6. Press **Run with the team**, or go to the chat and write to the host bot.
+6. Press **Run with the team**, or close the page and write to the host bot.
 
-![Team page: the settings and members, and "Try it" shows that Tok would take a reply to a customer](./assets/ui-team-settings.gif)
+![The page Team: "Use the team" is on, and "Try it" shows that Tok would take a reply to a customer](./assets/ui-team-settings.gif)
 
 *Step 5: who would take a request. Nothing runs yet.*
+
+[The Web UI guide](./WEB_UI.md) explains the rest of the page.
 
 ### On the Command Line
 
@@ -64,7 +66,7 @@ To see the steps without calling an AI model, add `--dry-run`.
 
 Starter bots are normal bots. You can rename them, change their text, or remove them from the team. A bot that already exists keeps its settings when you install the starter bots again. For Korean names, use `jbs team templates install --all --korean`.
 
-You can also use your own bots. A team can have up to 16 worker bots. The host bot cannot be a worker bot at the same time.
+You can also use your own bots: choose them on the page **Team** under **Add one of your bots**. A team can have up to 16 worker bots. The host bot cannot be a worker bot at the same time.
 
 ## What Happens to a Request
 
@@ -82,11 +84,27 @@ You can also use your own bots. A team can have up to 16 worker bots. The host b
 
 If the request had only one part, you get the answer of that bot unchanged.
 
-![Chat with Jeo: a request with three jobs goes to Nubi, Tok and Kkom, each part shows its state, and one final answer follows](./assets/ui-team.gif)
+![Chat with Jeo: a request with three jobs goes to Nubi, Tok and Kkom. Each part shows its state, then one answer follows with the line "3 bots helped"](./assets/ui-team.gif)
 
 *The same in the chat of the Web UI. A stand-in program wrote the answers for this recording, not a real model.*
 
-Only plain messages to the host bot go to the team. If you choose a fixed model, an account or a coding agent for a message, the host bot answers it alone. If the team cannot start for any reason, the host bot still answers and tells you why in one line.
+In the chat of the Web UI you see one row for each part while the team works. The final answer then takes the place of these rows. Below it stands a line such as "3 bots helped · results not checked". Press it to open the page **How it was done**: the plan, who did which part and why, and the result of each part.
+
+### When the Host Bot Answers Alone
+
+Only plain messages to the host bot go to the team. It answers alone when you choose something special for a message:
+
+- a certain model, **Change files in a project** or **Ask me before it starts** in the menu **+** at the message field
+- **Reply** in the menu of an older answer
+- a fixed model, an account or a coding agent in the terminal
+
+In the Web UI, the choice above the message field then ends with "only Jeo answers". Model choices such as **Fast** and the thinking time do not keep the team out.
+
+If the team cannot start for any reason, the host bot still answers and tells you why in one line.
+
+### Hand Over One Message Yourself
+
+**Let the host bring in the team** is on at first. If you turn it off, the host bot answers alone in the chat, and the team works only when you ask for it. To hand over one message, press **+** at the message field, turn on **Give it to the team** and send it.
 
 ## How a Bot Is Picked
 
@@ -113,7 +131,7 @@ Without a name, JeoBts compares the words of your request with the words of each
 3. The bot that the host bot suggested in its plan
 4. The bot that has waited longest for work
 
-These settings decide it. You find them on the Team page when you open a member.
+These settings decide it. Open a member on the page **Team** to see them. The two sentences, the priority and the number of tasks are under **More settings**.
 
 | Setting | What it does |
 |---|---|
@@ -135,11 +153,11 @@ jbs team add nubi --skills "research,compare,market" \
 
 `--skills` replaces the old list. Run `jbs team route "<text>"` afterwards to see the effect.
 
-A bot without words is compared by its description. If the description looks like one of the starter bots, JeoBts suggests the words of that starter bot. On the Team page, press **Use these** and save to make them the bot's own words.
+A bot without words is compared by its description. If the description looks like one of the starter bots, JeoBts suggests the words of that starter bot. Open the member on the page **Team**, press **Use these** and save to make them the bot's own words.
 
 ### Rules
 
-A rule sends certain requests to certain bots. Open **Advanced**, then **Rules** on the Team page.
+A rule sends certain requests to certain bots. Open **Advanced**, then **Rules** on the page **Team**.
 
 - Rules are checked from top to bottom. The first one that fits decides.
 - A rule can look at words, at needed skills, at whether files have to change, and at the language (Korean or not).
@@ -151,11 +169,13 @@ A rule only chooses the bot. It never gives a bot the right to change files.
 
 ### Groups
 
-A group is a name for bots that do the same kind of work. You can then write a rule that sends work to the group. For each group you choose who gets the work: the best fit, the suggestion of the host bot, the least busy bot, or everyone in turn.
+A group is a name for bots that do the same kind of work. It has nothing to do with a group chat. You can write a rule that sends work to the group. For each group you choose who gets the work: the best fit, the suggestion of the host bot, the least busy bot, or everyone in turn.
 
 ### Why Was This Bot Picked?
 
-Open the run on the Team page, or ask on the command line:
+In the Web UI, open the page **How it was done**. Press the line under the answer in the chat, for example "3 bots helped". For older work, open **Activity**, choose **Team work** under **Show** and press the work. Each part says why its bot was picked.
+
+On the command line, one request that the team works on is called a run:
 
 ```bash
 jbs team why <run>
@@ -178,9 +198,9 @@ A starter bot such as Dalkak is read-only and has no project folder. Its own fol
 
 **In the Web UI**, on the computer that runs JeoBts:
 
-1. On the Team page, open Dalkak and turn on **May change files**. The bot editor opens at the setting that is missing. A paired device shows only a note, because it cannot change bots.
+1. On the page **Team**, open Dalkak and turn on **May change files**. The page **Edit Dalkak** opens at the setting that is missing. A paired device shows only a note, because it cannot change bots.
 2. Under **Access**, choose that it may change files. Under **Project folder for code**, enter your folder, for example `~/projects/my-app`. Save.
-3. Save the team too.
+3. Saving takes you back to **Team**. Save there too.
 
 **On the command line**, put your own folder into the first command:
 
@@ -200,7 +220,7 @@ Before the part starts, you see the coding agent, its model, the folder and the 
 
 | Where you are | How you confirm |
 |---|---|
-| Web UI | Press a button on the card in the chat, or on the **Tasks & Queue** page |
+| Web UI | Press an answer on the card in the chat, or on the page **Activity** under **Waits for you** |
 | Terminal UI | Type `/confirm <task id> <n>`. In the tasks view (`F2`), you can also choose the task and press the number of your answer |
 | Plain chat | `/confirm <task id> <n>` |
 | Command line | `jbs tasks confirm <task id> <n>`, then `jbs team show <run> --wait` |
@@ -221,7 +241,7 @@ JeoBts also asks first when a request contains a risky phrase such as `rm -rf`, 
 
 ### Before a Plan or a Step Starts
 
-**Ask me first** on the Team page has three choices:
+**Ask me first** on the page **Team** has three choices:
 
 - **Only before files are changed** (the default)
 - **Before every plan starts**: you see all parts, then press **Start this plan** or run `jbs team approve <run> --wait`
@@ -231,7 +251,7 @@ When you start a plan, each part stays with the bot you saw there, as long as th
 
 ### A Question About a Part
 
-Sometimes a part stops and needs your decision.
+Sometimes a part stops and needs your decision. In the Web UI, the question stands in the chat and on the page **Activity**.
 
 | Question | Your answers |
 |---|---|
@@ -269,6 +289,18 @@ These limits are fixed:
 
 An extra try happens only when a bot gives no usable answer, for example an empty one, or when its sign-in or provider has trouble.
 
+**Limits and planning** also decides how the team works:
+
+| Setting | At first | What it does |
+|---|---|---|
+| **Who gets the work** | The best fit, then the least busy | The same four choices as in a [group](#groups) |
+| **Who splits the request** | The host bot writes a plan | The other choice only splits lists, without a model. Then no part can change files |
+| **The host writes one final answer from the parts** | On | Off: you get the answers of the parts one after another |
+| **The host steps in when no bot can take a part** | On | Off: nobody does such a part |
+| **Bots remember what they did for the team** | Off | Off keeps text from web pages and other bots out of their long-term memory |
+
+Under **Advanced**, **Instructions**, you can tell the host bot in your own words what to keep in mind, **For the plan** and **For the final answer**. For example: "at most ten lines".
+
 ## JEV, an Optional Second Opinion
 
 JEV is a small decision service that can run on your computer. The team can ask it which bot fits a request, and whether a request holds one job or several.
@@ -290,21 +322,23 @@ jbs team jev assist
 
 In every mode, a bot you named and your rules win over JEV. JEV cannot add a bot to the team, allow file changes or skip your confirmation.
 
-The team has its own JEV switch. It does not depend on the JEV mode on the **Providers & JEV** page.
+The team has its own JEV switch. It does not depend on the page **JEV** in the settings of the Web UI.
 
 **Where your data goes.** JeoBts sends JEV a shortened version of the request, plus the job titles and "Ask this bot when" texts of the bots. If a bot has neither, its name and description are sent. Passwords, keys and personal data that JeoBts recognizes, such as email addresses, are removed first, and file paths are cut off. The address of JEV must be on this computer. If you set up your JEV service to use an online model, that service sends the request on to that model. If you do not want that, choose `off`.
+
+Below a certain confidence, an answer of JEV does not count. At first this is 45%. You can change it with **Lowest JEV confidence that counts (%)**.
 
 For the technical side, see [Self-Evolving Architecture](./SELF_EVOLVING.md).
 
 ## Correct a Pick, Read the Report
 
-If the wrong bot got a part, say so. Open the finished run on the Team page and choose the right bot under **Should have been**, or run `jbs team correct <run> <item> <bot>`. Write `host` when the host bot should have done it. This does not start anything again. It only counts in the report. Test runs do not count.
+If the wrong bot got a part, say so. Open the page [How it was done](#why-was-this-bot-picked), open **Result** at that part and choose the right bot under **Should have been**, or run `jbs team correct <run> <item> <bot>`. Write `host` when the host bot should have done it. This does not start anything again. It only counts in the report. Test runs do not count.
 
 ```bash
 jbs team report
 ```
 
-The report shows how often JEV and the word rules picked the same bot, and how often each was right in the parts you corrected. Agreeing is not being right: only your corrections show who was right.
+In the Web UI, you find the same report on the page **Team** under **Advanced**, **How well the picks work**. It shows how often JEV and the word rules picked the same bot, and how often each was right in the parts you corrected. Agreeing is not being right: only your corrections show who was right.
 
 You can also check the picks with a list of your own requests. Write a text file with one request per line: the expected bot, a tab, then the request.
 
@@ -364,7 +398,7 @@ Options of `jbs team add`:
 | `jbs team why <run> [item]` | Shows why each bot was picked |
 | `jbs team approve <run> [--wait]` | Starts a plan that waits for you |
 | `jbs team resolve <run> <item> <done\|retry\|stop> [--wait]` | Answers a question about a part |
-| `jbs team cancel <run> [--reason <text>]` | Stops a run |
+| `jbs team cancel <run> [--reason <text>]` | Stops a run. In the Web UI: **Stop** in the chat, or **Cancel team work** on the page **How it was done** |
 | `jbs team correct <run> <item> <bot\|host>` | Says who should have had a part. Nothing runs again |
 | `jbs team report` | Shows how well the picks work |
 | `jbs team eval [--file <tsv>] [--jev]` | Checks the picks with a list of requests |
@@ -376,7 +410,7 @@ A run needs a JeoBts process that does the work: `jbs ui`, the terminal UI, or a
 
 ## The Settings File
 
-Everything on the Team page is stored in `team.json` in the JeoBts folder, normally `~/.jeo-bot/team.json`. The Team page is the easier way to change it. Rules, groups, limits, instructions and the "Ask me first" setting have no command, so without the Web UI you edit them here.
+All settings on the page **Team** are stored in `team.json` in the JeoBts folder, normally `~/.jeo-bot/team.json`. The page is the easier way to change them. Rules, groups, limits, instructions and the "Ask me first" setting have no command, so without the Web UI you edit them here.
 
 Fields you leave out get their default value. A shortened example:
 
@@ -407,7 +441,7 @@ Fields you leave out get their default value. A shortened example:
 
 | Field | Values |
 |---|---|
-| `auto_delegate` | `true`: the host bot may bring in the team during chat. `false`: the team works only when you start it |
+| `auto_delegate` | `true`: the host bot may bring in the team in a chat. `false`: the team works only when you ask for it |
 | `approval` | `coding_only`, `plan` or `every_item` |
 | `planner` | `llm`: the host bot writes the plan. `rules`: only lists are split, without a model. Then no part can change files |
 | `routing`, and `lb` in a group | `auto`, `host_pick`, `least_busy` or `round_robin` |
@@ -427,7 +461,7 @@ Do not write passwords or keys into this file. JeoBts refuses to save them. Afte
 - **You**, on this computer: everything.
 - **Your paired phone or other device**: it may start runs, answer questions, confirm, cancel and correct a pick. It may not change the team settings or add starter bots. See [how to pair a device](./HOSTING.md).
 - **People who write in Discord or Slack**: they do not reach the team. If a channel is connected to your host bot, that one bot answers alone.
-- **Schedules, rooms and other apps that use the proxy** (`jbs serve`): they talk to the bot you chose, not to the team.
+- **Schedules, group chats (rooms) and other apps that use the proxy** (`jbs serve`): they talk to the bot you chose, not to the team.
 
 There is one more safety rule for Discord and Slack. A person in a channel may write anything, so JeoBts lets them reach only chat **without tools**: the agents `claude`, `pi` and `jeo`, or an API provider. A bot that is fixed to another agent, such as `codex` or `gemini-cli`, refuses the message. Give the bot one of the allowed agents, or leave its model on automatic. See [Discord & Slack Channels](./CHANNELS.md).
 
@@ -436,21 +470,21 @@ There is one more safety rule for Discord and Slack. A person in a channel may w
 | What you see | What to do |
 |---|---|
 | The host bot answers alone, but you expected the team | Run `jbs team route "<text>"`. It shows the reason and how well each bot fits. Add words under **Good at**, or name the bot with `@` |
-| Nothing goes to the team during chat | Check that the team is on, that you write to the host bot, and that **Let the host bring in the team during chat** is on. Do not choose a fixed model for the message |
+| Nothing goes to the team during chat | Check that the team is on, that you write to the host bot, and that **Let the host bring in the team** is on. Look above the message field: a choice that ends with "only Jeo answers" keeps the team out. Remove it with **x** |
 | "The team is off, so nothing goes this way yet" | Run `jbs team enable` |
 | The wrong bot gets the work | Look at `jbs team why <run>`. Then change the words, the priority, or add a rule |
-| A bot is "Paused" | `jbs edit <bot> --resume` |
+| A bot is "Paused" | Open the bot on the page **Team** and press **Resume**, or run `jbs edit <bot> --resume` |
 | A bot is "Resting" | It failed twice in a row. It comes back on its own. Other bots work in the meantime |
 | "Sign-in or provider trouble" or "Sign-in needed" | Check the sign-in with `jbs auth status`, then sign in again with `jbs login` |
-| "No AI is connected" | Nothing is signed in, there is no API key and no local model. Run `jbs login`, or press **Connect an AI** on the Team page |
-| "The router does not use the connected AI" | You are signed in, but `router.json` does not name that AI. Run the command that `jbs team` shows, for example `jbs provider select codex-cli`, or press **Choose an AI** on the Team page |
+| "No AI is connected" | Nothing is signed in, there is no API key and no local model. Run `jbs login`, or press **Connect an AI** on the page **Team** |
+| "The router does not use the connected AI" | You are signed in, but `router.json` does not name that AI. Run the command that `jbs team` shows, for example `jbs provider select codex-cli`, or press **Choose an AI** on the page **Team** |
 | The coder writes text and changes no files | It may not change files, or **Who splits the request** is set to split only lists. See [Before Files Change](#before-files-change) |
-| The coder cannot find your project | It works in another folder, or the folder was renamed. Set yours under **Project folder for code** in the bot editor, or with `jbs edit <bot> --coding-workspace <folder>` |
-| A run stands still | It probably waits for you. Run `jbs team show <run> --wait`, or look at the pages **Team** and **Tasks & Queue** |
+| The coder cannot find your project | It works in another folder, or the folder was renamed. Set yours under **Project folder for code** where you edit the bot, or with `jbs edit <bot> --coding-workspace <folder>` |
+| The work stands still | It probably waits for you. Look at the page **Activity** under **Waits for you**, or run `jbs team show <run> --wait` |
 | "nothing was changed, because this project folder cannot be used" | The project folder of the coder was moved, renamed or deleted. Set the right one with `jbs edit <bot> --coding-workspace <folder>`, then ask again |
 | "it could not start, so nothing was changed" | The bot was signed out, or one of its settings no longer fits. Check with `jbs auth status`, sign in with `jbs login`, then ask again |
 | "team.json cannot be used" | There is a mistake in the [settings file](#the-settings-file). The text in brackets says what is wrong. Until you fix it, every bot answers alone |
-| "This page only watches" | This `jbs ui` was started with `--no-executor`, or you use `jbs serve`. Start `jbs ui` without that option |
+| "This page only watches. Nothing starts here." | This `jbs ui` was started with `--no-executor`, or you use `jbs serve`. Start `jbs ui` without that option |
 | "Too many runs are open" | Finish or cancel runs that wait for you: `jbs team runs`, then `jbs team cancel <run>` |
 | "… could not plan this request, so one bot got all of it" | The host was asked to split the request but gave no usable plan. Ask again, name the bots with `@`, or give the host a stronger model |
 | The answer has a "Not finished" list | Those parts failed or were skipped. `jbs team show <run> --full` shows the details |

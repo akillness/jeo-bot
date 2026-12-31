@@ -4,7 +4,7 @@
 
 ## 저장소 분리 (`state.db` v11 + `kg.db` v1)
 
-- `~/.jeo-bot/state.db` (`user_version = 10`)에는 작업과 대기열 이벤트(`tasks`, `task_events`, `options_json`)가 저장됩니다. `bot_leases.lease_epoch`, `state_meta.pending_wal_scrub`, `bot_audit_events.task_id`, `tasks.kg_episode_id`와 채팅 세션, 팀 실행, 연결한 기기 정보도 함께 저장됩니다. 이전 버전 데이터베이스는 JeoBts가 열 때 업그레이드됩니다. 팀 테이블은 [아키텍처](./ARCHITECTURE.md)에서 확인할 수 있습니다.
+- `~/.jeo-bot/state.db` (`user_version = 11`)에는 작업과 대기열 이벤트(`tasks`, `task_events`, `options_json`)가 저장됩니다. `bot_leases.lease_epoch`, `state_meta.pending_wal_scrub`, `bot_audit_events.task_id`, `tasks.kg_episode_id`와 채팅 세션, 팀 실행, 연결한 기기 정보도 함께 저장됩니다. 이전 버전 데이터베이스는 JeoBts가 열 때 업그레이드됩니다. 팀 테이블은 [아키텍처](./ARCHITECTURE.md)에서 확인할 수 있습니다.
 - `~/.jeo-bot/kg.db` (`user_version = 1`)는 물리적으로 분리된 WAL 저장소로 `busy_timeout = 10000` → `journal_mode = WAL` → `synchronous = NORMAL`, `foreign_keys = ON`, `secure_delete = ON`, `auto_vacuum = INCREMENTAL`, `wal_autocheckpoint = 1000`, `journal_size_limit = 8388608`, `max_page_count = 65536`(256 MiB 하드 상한) 순서로 열립니다.
 - 모든 FTS5 인덱스(`kg_fts`, `episodic_fts`, `code_chunks_fts`, `skill_catalog_fts`)는 SQLite 트리거 전용으로 동기화되며 Rust 코드에서 직접 `DELETE FROM <fts>`를 실행하지 않습니다.
 - `jeo-bot-kg`는 `rusqlite`(bundled)만 의존하며 `ureq` 의존성이 전혀 없습니다. 임베딩·리랭크는 trait(`EmbeddingProvider`, `RerankClient`)으로 주입합니다.
@@ -30,8 +30,8 @@
 - 손상된 `jev.json`은 `off`로 조용히 폴백하지 않고 `ask`/라우터/`authorize_tool_guarded`에서 명시적 오류를 반환합니다.
 - `jbs evolve` 명령은 봇 존재 여부를 검증하며, `skill approve`는 디스크 `content_sha256` 일치 검증(미존재 시 거부), `skill retire`는 DB `quarantined_at` 경과일만 사용합니다.
 
-**웹 대시보드, 옵트인 CUA 게이트 및 유휴 P2 평가:**
-- `jbs ui` Orca 3-영역 웹 대시보드 내 4개 전용 자가진화 · JEV 뷰(`스킬 승인`, `지식·온톨로지`, `JEV 라우팅·압축`, `브라우저·CUA`): `/api/ui/evolve/{overview,jev,ontology,skills,cua}` REST, CSRF 보호 POST(`ontology/rollback`, `skills/decision`, `skills/restore`), 봇 범위 짧은 WAL 읽기 SSE(`GET /api/ui/events?bot=<slug>`, `snapshot.evolve`/`evolve_update`), 모든 변경 POST의 `X-Jeo-Csrf-Token` 강제, 해시 기반 확인 체크박스, 쓰기 경계·출력 `sanitize_for_storage_and_display` 마스킹, `textContent` 전용 한/영 다크/라이트 카드.
+**웹 화면, 옵트인 CUA 게이트 및 유휴 P2 평가:**
+- [웹 화면](./WEB_UI.ko.md#전문가용)의 **설정**, **전문가용**에 있는 네 화면(**스킬**, **기억**, **화면 조작**, **JEV**): `/api/ui/evolve/{overview,jev,ontology,skills,cua}` REST, CSRF 보호 POST(`ontology/rollback`, `skills/decision`, `skills/restore`), 봇 범위 짧은 WAL 읽기 SSE(`GET /api/ui/events?bot=<slug>`, `snapshot.evolve`/`evolve_update`), 모든 변경 POST의 `X-Jeo-Csrf-Token` 강제, 해시 기반 확인 체크박스, 쓰기 경계·출력 `sanitize_for_storage_and_display` 마스킹, `textContent` 전용 한/영 다크/라이트 카드.
 - 엔드포인트별 공유 `Arc<JevRouter>` 기반 실시간 `route-model`(P1) 및 `gate-tool`(P0) `Receipt v2` 감사·스냅샷 기록(서킷 브레이커 실패 횟수 턴 간 누적, `JevRuntimeMode::Shadow`는 라우팅·게이트 결과를 절대 바꾸지 않음). `route-model`은 `bots/src/router.rs`, `orch/src/proxy.rs`에서 실행되며, `gate-tool`은 `jbs mcp call`, `/rpc` `mcp.call`·`tool.gate`, `BotOrchestrator::call_open_ontologies_op`, 그리고 `gate_tool != off` 및 `cua.enabled = true`일 때 CUA `ToolGate`에서 실행됩니다.
 - 실시간 연결된 옵트인 브라우저 / CUA 정책 게이트(`jbs evolve cua-eval`, `/rpc` `cua.evaluate`, `BotOrchestrator::authorize_cua_action`; 기본 `cua.enabled = false`): 옵트인 검사 → 강화된 `CuaRiskEvaluator`(전 앱 `type` 스캔, 위험 명령 및 미모델링 터미널 키 편집 스티키 taint) → 실시간 `ToolGate`(봇 단위 속도 제한·텍스트/taint 버퍼를 모든 세션에서 공유) → 세션별 `LoopGuard`(설정 실시간 반영) → `owner_confirmed: true`일 때도 중첩 청크(`<= 5` 청크, `3584`자 + `512` 중첩, 최대 `16_384`자) 전부를 검사하며 전체 정규화 페이로드를 `Receipt v2`에 바인딩하는 Jev `P0 enforce`(shed/타임아웃/초과 크기/영수증 저장 실패 시 fail-closed). 평가 0건 시 `null`(`0/0 (n/a)`)로 정직하게 보고합니다. **외부 OS GUI 드라이버 및 OS GUI 주입 기능은 포함되어 있지 않습니다.**
 - 유휴 전용 P2 백그라운드 평가 러너: 제한된 지연 큐(`P2_EVAL_QUEUE_CAP = 64`)로 유휴 태스크 실행기 폴에서 재시도하며, 프로세스 내 `InteractiveTurnGuard`(`tasks.rs`, `ask`, `POST /v1/bots`, `proxy.rs`, `channels.rs`, CLI `ask`/`chat`, `mcp call`) 및 `$JEO_BOT_HOME/runtime/active-turns/` 프로세스 간 락파일(살아 있는 PID 락파일은 경과 시간과 무관하게 절대 삭제하지 않음; dead-PID 또는 손상 파일만 정리; 스키마 변경 없음) 모두를 감지해 양보합니다.

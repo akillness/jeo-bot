@@ -30,7 +30,7 @@
 jbs setup
 ```
 
-The wizard performs safe boolean-only local detection (`claude auth status`, presence of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, optional Ollama loopback probe, and Discord/Slack env presence — never printing secret values), then guides you through:
+The wizard performs safe boolean-only local detection (`claude auth status`, presence of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, optional Ollama loopback probe, and Discord/Slack env presence; never printing secret values), then guides you through:
 
 1. Initializing `$JEO_BOT_HOME` (`~/.jeo-bot`).
 2. Selecting routing strategy (`task_auto`, `priority`, `cost`, `local_first`) and primary/fallback providers.
