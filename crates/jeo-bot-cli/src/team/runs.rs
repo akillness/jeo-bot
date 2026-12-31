@@ -2,8 +2,9 @@
 
 use super::words::{self, indented, one_line, print_table, short, Names};
 use super::{number, print_json, text, waiting_runs, CliResult, LISTED_RUNS};
-use crate::team_chat::coders_out;
+use crate::team_chat::{answer_words, coders_out};
 use crate::tui::render::question_text;
+use crate::tui::state::TuiLang;
 use crate::{first_positional, flag_value, has_flag, positionals, validate_flags};
 use jeo_bot_bots::{BotOrchestrator, StartRunParams, TaskExecutor};
 use jeo_bot_types::{
@@ -226,13 +227,18 @@ fn waits_for_owner(orch: &BotOrchestrator, run: &DelegationRun) -> bool {
         })
 }
 
+/// An answer of `run` as the owner reads it.
+fn said(answer: &str, run: &DelegationRun) -> String {
+    indented(answer_words(answer, run.dry_run, TuiLang::En), 0)
+}
+
 /// Print how a run stands now. A run that did not work out ends the command with an error.
 fn finish(orch: &BotOrchestrator, run: &DelegationRun, args: &[String]) -> CliResult {
     if has_flag(args, "--json") {
         print_json(&json!({ "run": run }));
     } else if run.state == DelegationState::Done {
         if let Some(answer) = &run.result {
-            println!("\n{}", indented(answer, 0));
+            println!("\n{}", said(answer, run));
         }
         if run.partial {
             println!("\nNot every part worked out: jbs team show {}", run.id);
@@ -434,14 +440,14 @@ pub(super) fn show(orch: &BotOrchestrator, args: &[String]) -> CliResult {
             println!("     Should have been: {}", names.bot(slug));
         }
         if let Some(result) = &item.result {
-            part("Result", result);
+            part("Result", answer_words(result, run.dry_run, TuiLang::En));
         }
         if let Some(error) = &item.error {
             part("Problem", words::problem(error));
         }
     }
     if let Some(answer) = &run.result {
-        println!("\nAnswer:\n{}", indented(answer, 0));
+        println!("\nAnswer:\n{}", said(answer, &run));
     }
     if let Some(error) = &run.error {
         let label = match run.state {

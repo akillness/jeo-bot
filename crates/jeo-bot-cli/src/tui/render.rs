@@ -41,11 +41,15 @@ const BAR: &str = "  | ";
 /// event or an error. Every row after the first one stands behind a bar, so that this text cannot
 /// pass for the answers below it.
 pub fn question_text(label: &str, text: &str) -> String {
-    let columns = match std::io::stdout().is_terminal() {
+    quoted(label, text, terminal_columns())
+}
+
+/// How wide the window is that stdout goes to; 0 when it goes elsewhere.
+pub fn terminal_columns() -> u16 {
+    match std::io::stdout().is_terminal() {
         true => crossterm::terminal::size().map_or(0, |(columns, _)| columns),
         false => 0,
-    };
-    quoted(label, text, columns)
+    }
 }
 
 /// The same in a window of so many `columns`, which would else break a long line without a bar.

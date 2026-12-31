@@ -5,6 +5,7 @@ mod quality;
 mod runs;
 mod words;
 
+use crate::tui::render::terminal_columns;
 use crate::{first_positional, flag_value, has_flag, positionals, validate_flags};
 use jeo_bot_bots::{parse_team_jev_mode, BotOrchestrator, BotsError};
 use jeo_bot_store::StoreError;
@@ -13,7 +14,7 @@ use jeo_bot_types::{
     TeamApproval, TeamConfigFile, TeamWorker,
 };
 use serde_json::{json, Value};
-use words::{count, one_line, print_table, short, Names};
+use words::{bot_line, count, one_line, print_table, short, Names};
 
 pub(crate) const HELP: &str = "jbs team — one bot leads, the others each do what they are good at
 
@@ -447,7 +448,7 @@ fn add(orch: &BotOrchestrator, args: &[String]) -> CliResult {
         args,
         &saved,
         &removed,
-        &format!("On the team: {}", list.join(", ")),
+        &bot_line("On the team:", &list, terminal_columns()),
     );
     if has_flag(args, "--json") {
         return Ok(());
@@ -484,7 +485,7 @@ fn remove(orch: &BotOrchestrator, args: &[String]) -> CliResult {
     })?;
     let names = Names::load(orch);
     let list: Vec<String> = bots.iter().map(|slug| names.bot(slug)).collect();
-    let done = format!("Off the team: {}. The bots stay.", list.join(", "));
+    let done = bot_line("Off the team:", &list, terminal_columns()) + ". The bots stay.";
     print_saved(args, &saved, &removed, &done);
     Ok(())
 }
@@ -556,7 +557,7 @@ fn templates(orch: &BotOrchestrator, args: &[String]) -> CliResult {
             let saved = orch.install_team_templates_in(&ids, lang).map_err(text)?;
             let names = Names::load(orch);
             let list: Vec<String> = ids.iter().map(|id| names.bot(id)).collect();
-            let done = format!("Ready on the team: {}", list.join(", "));
+            let done = bot_line("Ready on the team:", &list, terminal_columns());
             print_saved(args, &saved, &[], &done);
             if !saved.enabled && !json_out {
                 println!("The team is still off: jbs team enable");

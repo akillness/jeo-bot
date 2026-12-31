@@ -32,7 +32,7 @@ Everything that JeoBts can do in the terminal, sorted by task. For the page in t
 - `<bot>` is the short name of a bot, such as `jeo`. `@jeo` works too. `jbs list` shows it in the first column.
 - Put a text in quotes: `jbs ask jeo "Plan my day"`. It may start with a dash, such as a pasted list. `--` ends the options.
 - `--json` gives the answer in a form for scripts. Nearly all commands know it.
-- `--dry-run` is a test. It asks no AI, and its answers are sample text that starts with `[dry-run:`.
+- `--dry-run` is a test. It asks no AI. A bot then answers with sample text that starts with `[dry-run:`, and a team run says that it was only a test.
 - A command ends with exit code 0, or with 1 and a line that says what went wrong.
 - Keys of an AI are never accepted as an option, because other programs on the computer could see them there.
 - Your data is in `~/.jeo-bot`. With `JEO_BOT_HOME` you choose another folder.

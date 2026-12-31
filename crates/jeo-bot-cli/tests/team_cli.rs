@@ -334,7 +334,12 @@ fn a_run_is_followed_to_its_end() {
     let run = jbs.db().list_delegations(1).unwrap().remove(0);
     assert_eq!(run.origin, DelegationOrigin::Cli);
     assert!(run.dry_run && run.state == DelegationState::Done);
-    assert!(text.contains(run.result.as_deref().unwrap()), "{text}");
+    // The engine may have been faster than the test, and its answer is sample text.
+    let answer = match run.result.as_deref().unwrap() {
+        sample if sample.starts_with("[dry-run:") => "This was a test.",
+        answer => answer,
+    };
+    assert!(text.contains(answer), "{text}");
 
     // With --json, stdout holds only the run.
     let args = ["team", "run", "Write a poem", "--dry-run", "--json"];
@@ -350,6 +355,33 @@ fn a_run_is_followed_to_its_end() {
     let json: Value = serde_json::from_slice(&out.stdout).unwrap();
     let failed = json["run"]["state"] == "failed";
     assert_eq!(out.status.success(), !failed, "a failed run is an error");
+}
+
+/// Nobody is asked in a test, and the sample text of the bots repeats what JeoBts itself wrote
+/// for them. That is no answer for the owner.
+#[test]
+fn a_test_run_says_that_it_was_a_test() {
+    let jbs = Jbs::with_team("test-only");
+    let test = "This was a test. No AI was asked, so there is no answer.";
+    let one = "Summarize the board minutes";
+    let several = "1. Compare the park and the lake\n2. Write the invitation mail";
+    for request in [one, several] {
+        let said = jbs.ok(&["team", "run", request, "--dry-run"]);
+        assert!(said.ends_with(&format!(": done\n\n{test}\n")), "{said}");
+        let run = jbs.db().list_delegations(1).unwrap().remove(0);
+        let shown = jbs.ok(&["team", "show", &run.id, "--full"]);
+        for text in [&said, &shown] {
+            assert!(
+                !text.contains("[dry-run") && !text.contains("final"),
+                "{text}"
+            );
+        }
+        assert!(shown.contains(&format!("     Result: {test}\n")), "{shown}");
+        // A script gets what is stored.
+        let json = jbs.json(&["team", "show", &run.id, "--json"]);
+        let stored = json["run"]["result"].as_str().unwrap();
+        assert!(stored.starts_with("[dry-run:"), "{stored}");
+    }
 }
 
 /// The planner answers with a sentence instead of a plan, so one bot gets everything.

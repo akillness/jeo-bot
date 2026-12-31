@@ -35,6 +35,19 @@ fn short(text: &str) -> String {
     one_line(text).chars().take(TITLE_CHARS).collect()
 }
 
+/// The answer of a run, or of one of its parts, for a person. The sample text of a test repeats
+/// what JeoBts itself has asked a bot, so words take its place; a canned reply stays.
+pub(crate) fn answer_words(text: &str, dry_run: bool, lang: TuiLang) -> &str {
+    if dry_run && text.lines().any(|line| line.starts_with("[dry-run:")) {
+        lang.pick(
+            "This was a test. No AI was asked, so there is no answer.",
+            "시험이었습니다. AI에게 묻지 않았으므로 답변이 없습니다.",
+        )
+    } else {
+        text
+    }
+}
+
 /// Why an open run, or a part of it, does not move although nobody has to answer anything.
 fn troubles(run: &DelegationRun, ko: bool) -> Vec<String> {
     if run.state.is_terminal() {
@@ -341,7 +354,7 @@ fn finished(run: &DelegationRun, app: &mut TuiApp) -> String {
             false => format!("Team run {id} is done."),
         };
     };
-    let mut text = answer.clone();
+    let mut text = answer_words(answer, run.dry_run, app.lang).to_string();
     if !error.is_empty() {
         text += &format!("\n\n{error}");
     }
@@ -521,7 +534,8 @@ impl PlainTeam {
         };
         let known = self.open.remove(at);
         if let Some(answer) = &run.result {
-            let _ = writeln!(out, "{}", sanitize_tui_text(answer));
+            let shown = answer_words(answer, run.dry_run, TuiLang::En);
+            let _ = writeln!(out, "{}", sanitize_tui_text(shown));
             if !known.is_old {
                 history.record(&known.slug, &known.prompt, answer);
             }
