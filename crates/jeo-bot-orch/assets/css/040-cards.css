@@ -211,6 +211,12 @@
   flex: 1 1 0;
 }
 
+/* In the dark the chosen one had the colour of the page. */
+#cc-kind-tabs .role-btn.is-active {
+  background: var(--bg-active);
+  box-shadow: 0 0 0 1px var(--border-strong);
+}
+
 .member-checks .member-check-pill {
   font-family: inherit;
   font-size: 14px;
