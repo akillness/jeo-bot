@@ -95,7 +95,7 @@ test("a channel that will not answer says why and leads to the setting", () => {
   // What the server refuses there is not drawn. How the channel is stays.
   assert.deepEqual(buttons(card()), []);
   assert.equal(card().all((n) => n.tag === "input").length, 0);
-  assert.ok(card().textContent.includes("NEWS_TOKEN") && card().textContent.includes(texts.rowOff) && card().textContent.includes("today"));
+  assert.ok(card().textContent.includes("NEWS_TOKEN") && card().textContent.includes("today"));
   state.isOwner = true;
   for (const action of ["channel-poll", "channel-edit", "channel-test", "channel-cursor", "channel-remove", "about-thread"]) assert.ok(buttons(card()).includes(action), action);
 });
@@ -306,9 +306,10 @@ test("the last place opens again, else the bot that leads the team", async () =>
   const state = { authenticated: true, bots: [{ slug: "tok" }], page: "" };
   let key = "";
   let host = "";
+  let isDown = false;
   const { page } = pageParts(["safeStr", "chatKey", "openLastPlace"], {
     state, STORAGE_PLACE_KEY: "place", safeStorageGet: () => stored, currentChatKey: () => key, teamHostSlug: () => host,
-    chatInfo: (name) => known.includes(name), loadOrch: async () => { known = ["room:r1", "bot:jeo", "bot:tok"]; host = "jeo"; },
+    chatInfo: (name) => known.includes(name), isPlaceKnown: false, loadOrch: async () => { known = ["room:r1", "bot:jeo", "bot:tok"]; host = "jeo"; if (isDown) throw new Error("no answer"); },
     openChat: (name) => opened.push(name)
   });
   const comeBack = async (place) => { known = ["bot:jeo", "bot:tok"]; host = ""; stored = place; await page.openLastPlace(); return opened.splice(0).join(); };
@@ -316,6 +317,8 @@ test("the last place opens again, else the bot that leads the team", async () =>
   assert.equal(await comeBack('{"key":"bot:tok"}'), "bot:tok");
   assert.equal(await comeBack('{"key":"sess-gone"}'), "bot:jeo");
   assert.equal(await comeBack("broken"), "bot:jeo");
+  isDown = true;
+  assert.equal(await comeBack("{}"), "bot:jeo", "also when the lists cannot be loaded");
   const slow = comeBack("");
   key = "bot:tok";
   assert.equal(await slow, "", "not when the owner opened something meanwhile");

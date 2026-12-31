@@ -524,14 +524,18 @@
     if (state.authenticated && key && key.indexOf("new:") !== 0) safeStorageSet(STORAGE_PLACE_KEY, JSON.stringify({ key: key }));
   }
 
+  // Before the last place is open, some other chat stands there for a moment. Nobody has seen that one.
+  let isPlaceKnown = false;
+
   /* After signing in: the chat of last time, else the bot that leads the team, else the first bot. */
   async function openLastPlace() {
     let key = "";
     try { key = safeStr(JSON.parse(safeStorageGet(STORAGE_PLACE_KEY) || "{}").key); } catch (_err) { key = ""; }
     const before = currentChatKey();
     // The first answer of the server only has the bots. Groups, channels and stored conversations, and
-    // who leads the team, come with this one.
-    if (key.indexOf("bot:") !== 0 || !chatInfo(key)) await loadOrch();
+    // who leads the team, come with this one. Without it a bot can be opened all the same.
+    if (key.indexOf("bot:") !== 0 || !chatInfo(key)) await loadOrch().catch(function () {});
+    isPlaceKnown = true;
     // Meanwhile the owner may have opened something.
     if (!state.authenticated || currentChatKey() !== before || state.page) return;
     const first = teamHostSlug() || (state.bots[0] || {}).slug;
@@ -623,7 +627,7 @@
 
   /* Is the open conversation in front of the owner? On a phone the list covers it. */
   function isChatInSight() {
-    return document.visibilityState !== "hidden" && !(isNarrow() && state.drawerOpen);
+    return isPlaceKnown && document.visibilityState !== "hidden" && !(isNarrow() && state.drawerOpen);
   }
 
   /* --- Rows --- */
