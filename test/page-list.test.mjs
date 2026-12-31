@@ -476,7 +476,7 @@ test("the search finds names, titles and messages, and the kinds choose among th
   };
   const world = { state, ...HANGUL_PARTS, listFilter: "all", botName: (slug) => slug, getSessionById: () => null, getActiveSession: () => null };
   const names = ["safeStr", "chatKey", "rowsToShow", "foundRows", "foundInGroup", "foundPiece", "searchRule", "openEnd", "storedArchive", "newestFirst", "kindOfRow", "sessionRow", "plainLine", "getRoomById", "channelTitle", "kindLabel", "sessionOfRoom"];
-  const { page, texts } = pageParts(names, world);
+  const { page } = pageParts(names, world);
   const all = [
     { key: "bot:jeo", kind: "bot", name: "Jeo", more: "jeo", text: "", open: "bot:jeo" }, { key: "room:r1", kind: "room", name: "Trip", more: "jeo", text: "Nubi: pack the tent", open: "room:r1" },
     { key: "channel:ops", kind: "slack", name: "Slack #ops", more: "jeo", text: "", open: "channel:ops" }
@@ -490,8 +490,8 @@ test("the search finds names, titles and messages, and the kinds choose among th
     return page.rowsToShow(all, messages, query).map((row) => [row.open, row.name, row.text, row.message ?? ""].join("|"));
   };
   assert.equal(find("").length, 3);
-  assert.deepEqual(find("release"), ["s2|Other|jeo: The release is on Friday, right after lunch|turn:2", "s1|Release questions|jeo|"]);
-  assert.deepEqual(find("tent"), ["room:r1|Trip|Nubi: pack the tent|", `bot:jeo|${texts.firstChat}|jeo: Is the tent dry?|turn:1`]);
+  assert.deepEqual(find("release"), ["s2|jeo|The release is on Friday, right after lunch|turn:2", "s1|jeo|Release questions|"]);
+  assert.deepEqual(find("tent"), ["room:r1|Trip|Nubi: pack the tent|", "bot:jeo|jeo|Is the tent dry?|turn:1"], "whose conversation it is stands first");
   assert.deepEqual(find("zebra"), []);
   assert.deepEqual([find("", "bots").length, find("", "groups").length, find("", "channels").length], [1, 1, 1]);
   assert.deepEqual(find("release", "groups"), []);
@@ -660,7 +660,7 @@ test("the page of earlier conversations has no English words left in Korean, and
   const archived = () => dom.sessionsFilterBar.action("session-filter:archived").all((n) => n.className === "filter-tab-count").map((n) => n.textContent);
   page.renderSessionsView();
   const shown = dom.sessionsGrid.all(() => true).flatMap((n) => [n.text, n.placeholder ?? "", n.getAttribute("aria-label") ?? ""]).join("|");
-  assert.match(shown, /회의.*잠시 멈춤.*회의실 · 요청 7건.*더 보기: 회의.*재개.*보관.*삭제/s);
+  assert.match(shown, /회의실.*잠시 멈춤.*회의 · 요청 7건.*더 보기: 회의.*재개.*보관.*삭제/s);
   assert.doesNotMatch(shown, /[A-Za-z]/);
   assert.deepEqual(archived(), []);
   state.archivedSessionsLoaded = true;
@@ -735,12 +735,19 @@ test("Settings counts a channel as connected only when its bot can hear and answ
 test("Look goes to the question, and never loses the focus", () => {
   const card = new FakeNode("div");
   const promptInput = new FakeNode("textarea");
+  const seen = [];
+  card.scrollIntoView = ({ block }) => seen.push(`card ${block}`);
   let inside = card;
-  const turn = { getAttribute: () => "turn:7", scrollIntoView() {}, querySelector: () => inside };
-  const { page } = pageParts(["showMessage"], { dom: { threadList: { children: [turn] }, promptInput }, isNarrow: () => false });
+  const turn = { getAttribute: () => "turn:7", scrollIntoView: ({ block }) => seen.push(`turn ${block}`), querySelector: () => inside, offsetHeight: 300 };
+  const { page } = pageParts(["showMessage"], { dom: { threadList: { children: [turn] }, threadScroll: { clientHeight: 500 }, promptInput }, isNarrow: () => false });
   page.showMessage("turn:7");
   assert.equal(FakeNode.focused, card);
+  // Of a question that is higher than the window the beginning is shown, not its middle.
+  card.offsetHeight = 900;
+  page.showMessage("turn:7");
   inside = null;
+  page.showMessage("turn:7");
+  assert.deepEqual(seen, ["card center", "card start", "turn center"]);
   for (const id of ["turn:7", "turn:9"]) {
     FakeNode.focused = null;
     page.showMessage(id);

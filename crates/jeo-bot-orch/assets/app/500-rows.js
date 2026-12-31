@@ -36,7 +36,7 @@
       aboutHere: "This conversation",
       aboutName: "Name of the conversation",
       aboutEarlier: "Earlier conversations",
-      aboutAll: "Show all ({n})",
+      aboutAll: "Show all",
       aboutHide: "Hide older messages",
       hideOlderNote: "Nothing is deleted. They come back when JeoBts restarts.",
       aboutDeleteNote: "The conversation goes away. What the bot did stays in Activity.",
@@ -239,7 +239,7 @@
       aboutHere: "이 대화",
       aboutName: "대화 이름",
       aboutEarlier: "지난 대화",
-      aboutAll: "모두 보기 ({n})",
+      aboutAll: "모두 보기",
       aboutHide: "이전 메시지 숨기기",
       hideOlderNote: "삭제되지 않습니다. JeoBts를 다시 시작하면 다시 보입니다.",
       aboutDeleteNote: "대화가 사라집니다. 봇이 한 일은 활동에 남습니다.",
@@ -514,9 +514,11 @@
 
   function showMessage(id) {
     const node = Array.from(dom.threadList.children).find(function (turn) { return turn.getAttribute("data-node-key") === id; });
-    if (node) node.scrollIntoView({ block: "center" });
     // Without a card to go to, the focus must not get lost.
     const card = node && node.querySelector(".confirm-card, .team-run");
+    const spot = card || node;
+    // Of a card that is higher than the window its beginning must be seen: there stands what it is about.
+    if (spot) spot.scrollIntoView({ block: spot.offsetHeight > dom.threadScroll.clientHeight ? "start" : "center" });
     (card || (isNarrow() ? dom.chatNameBtn : dom.promptInput)).focus({ preventScroll: true });
   }
 
@@ -776,16 +778,29 @@
   const LIST_FILTERS = [["all", "listAll"], ["bots", "listBots"], ["groups", "listGroups"], ["channels", "listChannels"], ["archived", "listArchived"]];
   let listFilter = "all";
 
-  /* The row of one stored conversation: its title, and with whom it is. */
+  /* The row of one stored conversation: with whom it is, and below that its title, or `text` that was found
+     in it. */
   function sessionRow(s, text) {
     const room = s.kind === "room" ? getRoomById(s.room_id) : null;
     const isBot = s.kind === "direct" || (s.kind === "room" && !room);
-    // A group and its conversation mostly have the same name. The conversation stays when its group was removed.
-    const who = room ? (room.name === s.title ? t("rowGroup") : safeStr(room.name))
-      : (s.kind === "room" ? t("rowGroupGone") : (s.channel_name ? channelTitle(s.kind, s.channel_name) : botName(s.bot_slug)));
+    const title = safeStr(s.title);
+    let name = botName(s.bot_slug);
+    let about = title;
+    // A group or a channel and its conversation mostly have the same name.
+    if (room) {
+      name = safeStr(room.name);
+      if (name === title) about = t("rowGroup");
+    } else if (s.kind === "room") {
+      // The conversation stays when its group was removed.
+      name = title;
+      about = t("rowGroupGone");
+    } else if (s.channel_name) {
+      name = channelTitle(s.kind, s.channel_name);
+      if (s.channel_name === title) about = t("aboutMain");
+    }
     return {
-      key: "in:" + s.id, kind: isBot ? "bot" : s.kind, name: safeStr(s.title), faces: room ? room.members : (isBot ? [s.bot_slug] : []),
-      text: who + (text ? ": " + text : ""), time: s.updated_at, open: String(s.id)
+      key: "in:" + s.id, kind: isBot ? "bot" : s.kind, name: name, faces: room ? room.members : (isBot ? [s.bot_slug] : []),
+      text: text || about, time: s.updated_at, open: String(s.id)
     };
   }
 
@@ -846,7 +861,7 @@
     state.bots.forEach(function (bot) {
       const key = chatKey("bot", bot.slug);
       const hit = hits.get(key);
-      if (hit) rows.push({ key: "in:" + key, kind: "bot", name: t("firstChat"), faces: [bot.slug], text: botName(bot.slug) + ": " + hit.piece, time: hit.item.at, open: key, message: hit.item.id });
+      if (hit) rows.push({ key: "in:" + key, kind: "bot", name: botName(bot.slug), faces: [bot.slug], text: hit.piece, time: hit.item.at, open: key, message: hit.item.id });
     });
     return rows.sort(function (a, b) { return newestFirst({ at: a.time }, { at: b.time }); }).slice(0, 40);
   }
