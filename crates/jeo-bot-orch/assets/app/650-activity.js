@@ -558,8 +558,8 @@
     text.appendChild(el("span", "act-title", texts.title));
     const under = el("span", "act-under");
     under.appendChild(el("span", "", botName(slug)));
-    if (texts.test) under.appendChild(el("span", "act-word", texts.test));
     if (texts.state) under.appendChild(el("span", "act-word act-state", texts.state));
+    if (texts.more) under.appendChild(el("span", "act-word", texts.more));
     text.appendChild(under);
     main.appendChild(text);
     main.appendChild(el("span", "act-time", texts.time));
@@ -569,7 +569,7 @@
 
   function buildTaskRow(task) {
     const texts = taskRowTexts(task);
-    if (task.dry_run) texts.test = t("actTest");
+    if (task.dry_run) texts.more = t("actTest");
     const row = buildActivityRow("task:" + task.id, "task-detail:" + task.id, safeStr(task.bot_slug), texts, task.state, function (button) { openInspector(task.id, button); });
     if (!isTerminalState(task.state)) row.appendChild(makeStopButton("task-cancel:", task));
     return row;
@@ -587,7 +587,7 @@
     const shown = run.state === "done" && run.partial ? "partial" : (runWaits(run) ? "awaiting_approval" : run.state);
     return {
       title: truncate(run.request, 160),
-      test: n > 0 ? tf(n === 1 ? "actOnePart" : "actParts", { done: done, n: n }) : "",
+      more: n > 0 ? tf(n === 1 ? "actOnePart" : "actParts", { done: done, n: n }) : "",
       state: shown === "done" ? "" : knownText("teamRun_", shown),
       time: rowTime(run.created_at)
     };

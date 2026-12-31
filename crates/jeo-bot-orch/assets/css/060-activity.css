@@ -9,6 +9,16 @@
   display: none;
 }
 
+/* A plan of the team that waits looks like the other questions. */
+#waits-team > .team-run {
+  padding: 14px;
+  border: 1px solid var(--confirm-border);
+  border-left: 3px solid var(--confirm);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-solid);
+  box-shadow: var(--shadow-card);
+}
+
 .act-elsewhere {
   margin: 0;
   padding: 12px 14px;
