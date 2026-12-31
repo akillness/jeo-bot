@@ -22,7 +22,7 @@
   const I18N = {
     en: {
       authTitle: "Sign in",
-      authSubtitle: "Enter the access token of this JeoBts. The terminal shows it when JeoBts starts. If you started it with your own token file or variable, use that token. This browser then stays signed in with a cookie; the token itself is not saved.",
+      authSubtitle: "Paste the token that the terminal showed when JeoBts started. If you started it with your own token, use that one.",
       authTokenLabel: "Access token",
       authTokenPlaceholder: "Paste the access token",
       authSubmit: "Sign in",
@@ -178,7 +178,7 @@
     },
     ko: {
       authTitle: "로그인",
-      authSubtitle: "이 JeoBts의 접속 토큰을 입력하세요. 토큰은 JeoBts를 시작할 때 터미널에 표시됩니다. 토큰 파일이나 환경 변수로 시작했다면 그 토큰을 쓰세요. 로그인은 쿠키로 유지되며, 토큰은 브라우저에 저장되지 않습니다.",
+      authSubtitle: "JeoBts를 시작할 때 터미널에 나온 토큰을 붙여 넣으세요. 직접 정한 토큰으로 시작했다면 그 토큰을 쓰세요.",
       authTokenLabel: "접속 토큰",
       authTokenPlaceholder: "접속 토큰 붙여넣기",
       authSubmit: "로그인",

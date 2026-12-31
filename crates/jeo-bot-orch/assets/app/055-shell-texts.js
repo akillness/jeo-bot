@@ -89,7 +89,7 @@
       pageJev: "JEV",
       pageLook: "화면과 언어",
       pageStatus: "상태",
-      tipChats: "한 줄이 봇, 단체 대화 또는 채널입니다. 터미널에서는 대화를 세션이라고 부릅니다.",
+      tipChats: "봇, 단체 대화, 채널이 한 줄에 하나씩 나옵니다. 터미널에서는 대화를 세션이라고 부릅니다.",
       tipActivity: "봇에게 맡긴 일이 모두 있습니다. 내 답을 기다리는 일이 맨 위에 옵니다.",
       tipAi: "봇이 답하려면 AI가 필요합니다. OpenAI Codex는 ChatGPT, Claude Code는 Claude, Antigravity는 Google 계정으로 로그인합니다. 키나 로컬 모델을 입력해도 됩니다.",
       tipTeam: "대표 봇이 요청을 나눠, 가장 잘하는 봇에게 맡깁니다.",
