@@ -123,7 +123,7 @@ fn allowed(home: &BotHome, path: &Path) -> Option<PathBuf> {
     validate_coding_workspace_path(path, &forbidden).ok()
 }
 
-fn user_home() -> Option<PathBuf> {
+pub(super) fn user_home() -> Option<PathBuf> {
     let set = |name| std::env::var_os(name).filter(|v| !v.is_empty());
     set("HOME")
         .or_else(|| set("USERPROFILE"))
@@ -131,7 +131,7 @@ fn user_home() -> Option<PathBuf> {
 }
 
 /// `~` is spelled out here, because no shell does it for a text from the page.
-fn whole_path(raw: &str, user_home: Option<&Path>) -> Option<PathBuf> {
+pub(super) fn whole_path(raw: &str, user_home: Option<&Path>) -> Option<PathBuf> {
     let raw = raw.trim();
     let path = match raw.strip_prefix('~') {
         Some("") => user_home?.to_path_buf(),

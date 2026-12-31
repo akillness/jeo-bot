@@ -3,21 +3,29 @@
 use super::*;
 
 #[test]
-fn a_long_confirmation_keeps_its_lines_and_scrolls() {
-    for class in [".confirm-question", ".msg-confirm-note"] {
+fn a_long_confirmation_keeps_its_lines_and_is_never_cut() {
+    let rule = |class: &str| {
         assert!(
             UI_APP_JS.contains(&format!("\"{}\"", &class[1..])),
             "{class}"
         );
         let rule = UI_APP_CSS.split_once(&format!("\n{class} {{"));
-        let (rule, _) = rule.unwrap().1.split_once('}').unwrap();
-        for line in [
-            "white-space: pre-wrap;",
-            "max-height: ",
-            "overflow-y: auto;",
-        ] {
-            assert!(rule.contains(line), "{class} without {line}");
-        }
+        rule.unwrap().1.split_once('}').unwrap().0
+    };
+    // The question is answered, so all of it is there to read.
+    let question = rule(".confirm-question");
+    assert!(question.contains("white-space: pre-wrap;"));
+    for line in ["max-height:", "overflow:", "overflow-y:", "line-clamp"] {
+        assert!(!question.contains(line), "{line}");
+    }
+    // The bots whose words are in it.
+    let note = rule(".msg-confirm-note");
+    for line in [
+        "white-space: pre-wrap;",
+        "max-height: ",
+        "overflow-y: auto;",
+    ] {
+        assert!(note.contains(line), "{line}");
     }
 }
 

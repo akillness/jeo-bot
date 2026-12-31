@@ -8,9 +8,7 @@
 
   /* --- First steps, under an empty conversation --- */
   function anAiIsConnected() {
-    const agents = state.agents && Array.isArray(state.agents.agents) ? state.agents.agents : [];
-    return agents.some(function (a) { return a && a.logged_in; }) ||
-      state.apiProviders.some(function (p) { return p && p.available; });
+    return connectedAis().length > 0;
   }
 
   /* An answer of a real AI. A dry run and the stand-in of a home without an AI do not count. */
@@ -26,12 +24,12 @@
     const bot = host && findBot(host) ? host : state.selectedBot;
     // Bots of one's own are as good as the starter bots. A chosen team still has to be switched on.
     const own = !host && state.bots.length > 0;
+    const bots = Boolean(host) && state.bots.length > 1
+      ? { title: t("startTeam"), hint: tf("startTeamHint", { team: t("teamOn"), name: botName(host) }), button: t("startTeamBtn") }
+      : { title: t(own ? "startOwnBot" : "startBots"), hint: t("startBotsHint"), button: t("startBotsBtn") };
     return [
       { id: "ai", done: anAiIsConnected(), title: t("startAi"), hint: t("startAiHint"), button: t("startAiBtn"), open: openAiSetup },
-      {
-        id: "bots", done: own || Boolean(teamHostSlug()), title: t(own ? "startOwnBot" : "startBots"),
-        hint: tf("startBotsHint", { team: t("teamOn") }), button: t("startBotsBtn"), open: openStarterBots
-      },
+      { id: "bots", done: own || Boolean(teamHostSlug()), title: bots.title, hint: bots.hint, button: bots.button, open: openStarterBots },
       {
         id: "talk", done: hasRealAnswer(), blocked: !bot,
         title: tf("startTalk", { name: bot ? botName(bot) : t("startHostName") }),
@@ -108,7 +106,6 @@
 
   /* A home without members gets the starter bots. Later the team is switched on there. */
   async function openStarterBots() {
-    teamUi.open.add("starters");
     await loadTeam();
     const cfg = teamConfig();
     if (cfg && cfg.host_slug && cfg.workers.length > 0) {

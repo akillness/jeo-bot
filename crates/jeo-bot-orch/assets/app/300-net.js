@@ -74,10 +74,14 @@
       if (data.error === "invalid_host") return t("hostWrongAddress");
       if (isTaskGone({ status: status, data: data })) return t("taskGone");
       if (PHONE_I18N.en["phoneErr_" + data.error]) return t("phoneErr_" + data.error);
+      // "bot not found: nubi" is "bot_not_found" here, and "bot 'nubi' is paused" is "bot_is_paused".
+      const word = "serverErr_" + safeStr(data.error).replace(/ '[^']*'|:[\s\S]*$/g, "").replace(/ /g, "_");
+      if (CHAT_I18N.en[word]) return t(word);
       if (typeof data.error === "string" && data.error) return data.error;
       if (typeof data.message === "string" && data.message) return data.message;
       // JeoBts always says why. These answers come from what stands in front of it.
       if (status >= 502 && status <= 504) return t("phoneNoJbs");
+      if (status === 429) return t("serverErr_rate_limited");
       if (status === 403) return deviceText("phoneOtherAccount");
     }
     return t("toastLoadFailed") + " (" + status + ")";
@@ -184,7 +188,6 @@
     state.lastRenderedDetailTaskId = null;
     state.selectedSessionId = null;
     state.newChat = null;
-    state.newOptions = {};
     state.activeRoomDetail = null;
     state.roomFetchSeq += 1;
     state.editingChannelName = null;

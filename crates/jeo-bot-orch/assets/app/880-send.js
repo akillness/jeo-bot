@@ -98,7 +98,7 @@
     setChoices(chatKey("bot", bot.slug), { reply: null, fresh: false, after: 0 });
     markDirty({ chat: true });
     flushRender();
-    showToast(t("toastChatReset") + bot.reset_after_task_id, "success");
+    showToast(t("toastChatReset"), "success");
   }
 
   /* --- A new conversation. Nothing is saved before its first message. --- */
@@ -199,6 +199,12 @@
     return historyOf(key).state === "ready";
   }
 
+  /* What to say when it did not come. Something may stand there already, that came in live. */
+  function notLoaded(key) {
+    const history = historyOf(key);
+    return history.tasks.size + history.runs.size > 0 ? "olderFailed" : "chatFailed";
+  }
+
   /* The newest answer, as the server knows it, or null. Only a stored conversation has one. */
   async function lastAnswer(key) {
     const sess = getSessionById(key);
@@ -214,7 +220,7 @@
     if (mine.reply !== null || (await waitForHistory(key))) return resolveComposerParentId();
     const last = await lastAnswer(key);
     if (last !== null) return last;
-    setSendNote(key, "olderFailed");
+    setSendNote(key, notLoaded(key));
     return undefined;
   }
 
@@ -222,7 +228,7 @@
   async function loadForSending() {
     const key = currentChatKey();
     setSendNote(key, "sendWaits");
-    if (!(await waitForHistory(key))) setSendNote(key, "olderFailed");
+    if (!(await waitForHistory(key))) setSendNote(key, notLoaded(key));
     markDirty({ chat: true });
     flushRender();
     // The pressed button is gone. On a phone the field would bring the keyboard up over the answers.
@@ -239,7 +245,7 @@
      never looked at. */
   function typedFolderProblem(key, bot) {
     const typed = safeStr(draftOf(key).folder);
-    if (typed) return /^(\/|\\\\|[A-Za-z]:[\\/])/.test(typed) ? "" : t("plusErrWhole");
+    if (typed) return /^(~?\/|~\\|\\\\|[A-Za-z]:[\\/])/.test(typed) ? "" : t("plusErrWhole");
     return defaultCodingWorkspace(bot) ? "" : t("codingWorkspaceRequired");
   }
 
@@ -363,7 +369,6 @@
     } else if (data.task) {
       upsertTask(data.task);
       state.selectedTaskId = data.task.id;
-      applyCounts(null);
       // Why the team did not take it. It stands under the message.
       if (data.notice) state.notices.set(data.task.id, data.notice);
     } else if (data.dry_run && result.plan) {

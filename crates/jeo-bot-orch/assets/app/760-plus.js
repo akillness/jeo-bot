@@ -10,21 +10,18 @@
       send: "Send",
       sendStart: "Start",
       sendPost: "Post",
-      sendWaits: "Loading this conversation first…",
       sendLeft: "Not sent, because another conversation was opened. Your text is still in the one with {bot}.",
       sendChatPaused: "This conversation is paused. Tap the name on top, then Resume.",
       sendBotPaused: "{bot} is paused. Tap the name on top, then Resume.",
       sendBotPausedPhone: "{bot} is paused. Resume it on the computer that runs JeoBts.",
       toastEmptyPrompt: "Write something first.",
       sessionArchivedReadOnly: "This conversation is archived. Restore it to write here.",
-      olderFailed: "Older messages could not be loaded.",
-      tryAgain: "Try again",
       plusStay: "For this conversation",
       plusNext: "Only for the next message",
       plusFiles: "Change files in a project",
       plusFolder: "Folder",
       plusFolderPhone: "This phone can only use folders that the bot already has. Choose another one on the computer.",
-      plusErrWhole: "Write the whole path, starting with /.",
+      plusErrWhole: "Write the whole path, starting with / or ~/.",
       plusModel: "Model",
       plusThink: "Thinking time",
       plusAlways: "Always for {bot}",
@@ -51,6 +48,7 @@
       customPinnedInvalid: "Write the AI and the model with a slash between them, like openai/gpt-4.1.",
       codingWorkspaceRequired: "Enter the folder of the project.",
       toastConfigUpdated: "Saved for this bot.",
+      toastChatReset: "The older messages are hidden here. They come back when JeoBts restarts.",
       thinkAuto: "Automatic",
       thinkOff: "Off",
       thinkLow: "Short",
@@ -70,14 +68,12 @@
       chipPost: "Everybody in {channel} can read this",
       chipAlone: " · only {bot} answers",
       chipOff: "Remove: {name}",
-      testDone: "Test only. Nothing was done.",
       planFolder: "Folder",
       planAi: "AI",
       planHow: "What it would run",
       planReceipt: "Receipt",
       msgReply: "Reply",
       msgCopy: "Copy text",
-      msgDetails: "Details",
       msgCopied: "Copied.",
       msgCopyFailed: "This browser did not copy the text. Select it and copy it yourself."
     },
@@ -91,21 +87,18 @@
       send: "보내기",
       sendStart: "시작",
       sendPost: "올리기",
-      sendWaits: "이 대화를 먼저 불러오는 중…",
       sendLeft: "다른 대화를 열어서 보내지 않았습니다. 쓴 글은 {bot} 봇과의 대화에 그대로 있습니다.",
       sendChatPaused: "이 대화는 일시정지되어 있습니다. 위의 이름을 누르고 재개를 누르세요.",
       sendBotPaused: "{bot} 봇이 일시정지되어 있습니다. 위의 이름을 누르고 재개를 누르세요.",
       sendBotPausedPhone: "{bot} 봇이 일시정지되어 있습니다. JeoBts가 실행 중인 컴퓨터에서 재개하세요.",
       toastEmptyPrompt: "먼저 메시지를 쓰세요.",
       sessionArchivedReadOnly: "보관된 대화입니다. 여기에 쓰려면 복원하세요.",
-      olderFailed: "이전 메시지를 불러오지 못했습니다.",
-      tryAgain: "다시 시도",
       plusStay: "이 대화에서 계속",
       plusNext: "다음 메시지 하나만",
       plusFiles: "프로젝트 파일 바꾸기",
       plusFolder: "폴더",
       plusFolderPhone: "휴대폰에서는 봇에 이미 지정된 폴더만 쓸 수 있습니다. 다른 폴더는 컴퓨터에서 고르세요.",
-      plusErrWhole: "/로 시작하는 전체 경로를 입력하세요.",
+      plusErrWhole: "/ 또는 ~/로 시작하는 전체 경로를 입력하세요.",
       plusModel: "모델",
       plusThink: "생각하는 시간",
       plusAlways: "{bot} 봇에 항상 쓰기",
@@ -132,6 +125,7 @@
       customPinnedInvalid: "AI와 모델 사이에 /를 넣어 입력하세요. 예: openai/gpt-4.1",
       codingWorkspaceRequired: "프로젝트 폴더를 입력하세요.",
       toastConfigUpdated: "이 봇에 저장했습니다.",
+      toastChatReset: "이전 메시지를 숨겼습니다. JeoBts를 다시 시작하면 다시 보입니다.",
       thinkAuto: "자동",
       thinkOff: "끔",
       thinkLow: "짧게",
@@ -151,14 +145,12 @@
       chipPost: "{channel}의 모든 사람이 볼 수 있습니다",
       chipAlone: " · {bot} 봇만 답합니다",
       chipOff: "해제: {name}",
-      testDone: "시험만 했습니다. 실제로 한 일은 없습니다.",
       planFolder: "폴더",
       planAi: "AI",
       planHow: "실행할 명령",
       planReceipt: "영수증",
       msgReply: "답장",
       msgCopy: "글 복사",
-      msgDetails: "자세히",
       msgCopied: "복사했습니다.",
       msgCopyFailed: "브라우저가 글을 복사하지 못했습니다. 글을 직접 선택해서 복사하세요."
     }
@@ -342,10 +334,11 @@
 
   /* Why a message is not sent yet. It stands where the chips are, right above the field. */
   function buildSendNote(key) {
-    const line = el("div", "send-note" + (key === "olderFailed" ? " is-bad" : ""));
-    line.setAttribute("role", key === "olderFailed" ? "alert" : "status");
+    const failed = key !== "sendWaits";
+    const line = el("div", "send-note" + (failed ? " is-bad" : ""));
+    line.setAttribute("role", failed ? "alert" : "status");
     line.appendChild(el("span", "send-note-text", t(key)));
-    if (key === "olderFailed") line.appendChild(makeButton("send-retry", "btn-ghost btn-sm", t("tryAgain"), loadForSending));
+    if (failed) line.appendChild(makeButton("send-retry", "btn-ghost btn-sm", t("tryAgain"), loadForSending));
     return line;
   }
 
@@ -501,8 +494,7 @@
     const id = safeStr(arg).slice(at + 1);
     const copy = function (text) { return { action: "msg-copy", icon: "tasks", label: t("msgCopy"), open: function () { copyMessage(text); } }; };
     if (safeStr(arg).slice(0, at) === "run") {
-      // The conversation knows more runs than the list of the newest ones, and their whole texts.
-      const run = historyOf(currentChatKey()).runs.get(id) || teamRunList().find(function (item) { return item.id === id; });
+      const run = runById(id);
       return run ? [copy(safeStr(run.result || run.request)), { action: "msg-run", icon: "team", label: t("pageRun"), open: function () { openPopup("run", id); } }] : [];
     }
     const task = taskById(id);
@@ -528,9 +520,5 @@
     dom.plusBtn.addEventListener("click", function () { openPopup("plus", undefined, { from: dom.plusBtn }); });
     dom.dryRunCheckbox.addEventListener("change", function () { choose({ test: dom.dryRunCheckbox.checked }); });
     dom.requireConfirmCheckbox.addEventListener("change", function () { choose({ ask: dom.requireConfirmCheckbox.checked }); });
-    // The names above the field write into it: what was begun with "Call a bot" becomes one word.
-    dom.roomMentionChips.addEventListener("click", function () {
-      setPromptText(dom.promptInput.value.replace(/(^|\s)@\s+(?=@)/g, "$1"));
-    });
     bindFolder();
   }

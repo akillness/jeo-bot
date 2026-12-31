@@ -12,7 +12,7 @@ const PARTS = [
   "choicesOf", "setChoices", "choose", "afterOption", "openChoices", "syncChoices", "setFresh", "canStartFresh", "isWithHost", "canGiveTeam", "channelName", "shortFolder",
   "composerChips", "renderChips", "buildSendNote", "buildPlusSwitch", "buildFilesMissing", "buildPlusRow", "buildAlways", "buildPostRow", "renderPlus", "replyTo", "copyMessage", "messageRows", "callSomebody",
   "syncComposerRoleUi", "setSendButton", "defaultCodingWorkspace", "syncCodingWorkspaceDefault", "folderErrorText", "showFolderError", "renderCodingPlanCard",
-  "updateBotConfig", "updateComposerConfig", "keepForBot", "queueConfigUpdate", "beginChat", "startNewChat", "titleFromText", "saveNewChat", "setSendNote", "waitForHistory", "lastAnswer", "followedTask",
+  "updateBotConfig", "updateComposerConfig", "keepForBot", "queueConfigUpdate", "beginChat", "startNewChat", "titleFromText", "saveNewChat", "setSendNote", "waitForHistory", "notLoaded", "lastAnswer", "followedTask",
   "loadForSending", "sayNotSent", "typedFolderProblem", "submitPrompt", "sendErrorText", "keepAnswer", "keepFolder", "takeSentText", "takeWaitingText", "clearSent", "openCustomPinned", "closeCustomPinned", "applyCustomPinned", "bindComposer",
   "missingForCode"
 ];
@@ -81,7 +81,7 @@ function composer({ lang = "en", chat = "bot:nubi", owner = true, team = {}, nar
     draftOf: (key) => drafts[key] ?? { text: "" }, keepDraft: (key, change) => { drafts[key] = { text: "", ...drafts[key], ...change }; },
     setPromptText: (text) => { dom.promptInput.value = text; world.keepDraft(state.draftKey, { text }); },
     historyOf: () => history, loadConversation: async () => history,
-    taskById: (id) => state.tasksById.get(id) ?? null, isTeamTask: () => false, isChannelTask: (task) => Boolean(task.channel),
+    taskById: (id) => state.tasksById.get(id) ?? null, runById: (id) => history.runs.get(id) ?? null, isTeamTask: () => false, isChannelTask: (task) => Boolean(task.channel),
     resolveComposerParentId: () => (state.replyParentId ?? (state.parentCleared ? null : [...state.tasksById.keys()].at(-1) ?? null)),
     chatKey: (kind, id) => `${kind}:${id}`, chatOf: (task) => task.session_id ?? `bot:${task.bot_slug}`, openChat: (key) => set(key),
     isPage: (name) => state.page === name, isNarrow: () => narrow, makeSvgIcon: () => new FakeNode("svg"), byId: (id) => dom[id],
@@ -192,6 +192,15 @@ test("the list of models begins with how the bot is set, and lists only what is 
   page.afterOption();
   assert.deepEqual([dom.modeSelect.value, dom.thinkingSelect.value], ["pinned:gemini/pro", "high"], "what the conversation has is shown, also when its AI is gone");
   assert.deepEqual(options(dom.modeSelect).slice(-3), ["Chosen now", ["pinned:gemini/pro", "pro"], ["__custom_pinned__", "Other model…"]]);
+});
+
+test("a purpose has a name in both languages wherever it is shown", () => {
+  for (const [lang, names] of [["en", ["Automatic", "Fast", "Coding", "Thinks longer", "Cheap"]], ["ko", null]]) {
+    const { page } = composer({ lang });
+    const shown = ["default", "fast", "coding", "reasoning", "cheap"].map((name) => page.modeName(`router:${name}`));
+    if (names) assert.deepEqual(shown, names);
+    else for (const name of shown) assert.match(name, HANGUL);
+  }
 });
 
 test("without a router the list offers nothing that needs one", () => {
@@ -354,9 +363,10 @@ test("what is wrong with the folder stands at the folder, and the text stays", a
       assert.equal(state.page, "plus", "the menu opens at the field");
       return field.sent();
     };
-    // The page shows a folder as "~/site" or ".../site". Such a text never goes back as a path.
-    for (const typed of ["site", "~/site", ".../site"]) assert.deepEqual(await tryFolder(typed), [["at the field", texts.plusErrWhole]], "nothing is sent");
+    // The page shortens a folder to ".../site". Such a text never goes back as a path, and "~" alone is no project.
+    for (const typed of ["site", "~", "~site", ".../site", "\\site"]) assert.deepEqual(await tryFolder(typed), [["at the field", texts.plusErrWhole]], "nothing is sent");
     const at = async (...args) => { const [[path, body], said] = await tryFolder(...args); assert.equal(path, "code"); return [body.workspace, said]; };
+    assert.deepEqual((await at("~/site", 400, "invalid coding workspace: cannot canonicalize path"))[0], "~/site", "the server knows whose home it is");
     assert.deepEqual(await at("/nope", 400, "invalid coding workspace: cannot canonicalize path: No such file"), ["/nope", ["at the field", texts.botEditFolder_missing]]);
     assert.deepEqual(await at("/a.txt", 400, "invalid coding workspace: workspace path is not a directory"), ["/a.txt", ["at the field", texts.botEditFolder_not_a_folder]]);
     assert.deepEqual(await at("/etc", 400, "invalid coding workspace: workspace overlaps protected system root '/etc'"), ["/etc", ["at the field", texts.botEditFolder_protected]]);
@@ -428,7 +438,13 @@ test("a message waits until the messages before it are there", async () => {
   field.answer = () => ({ task: { id: 7, state: "running" } });
   assert.deepEqual(await send(), [], "nobody can say what it follows, so it is not sent");
   assert.equal(dom.promptInput.value, "and that one?");
-  assert.deepEqual(field.chips(), [texts.olderFailed + texts.tryAgain]);
+  assert.deepEqual(field.chips(), [texts.chatFailed + texts.tryAgain], "nothing of the conversation is here");
+  const note = dom.composerChips.children[0];
+  assert.deepEqual([note.getAttribute("role"), /is-bad/.test(note.className)], ["alert", true]);
+  history.tasks.set(3, { id: 3 });
+  await send();
+  assert.deepEqual(field.chips(), [texts.olderFailed + texts.tryAgain], "something is here, that came in live");
+  history.tasks.clear();
   page.loadConversation = async () => { history.state = "ready"; };
   await dom.composerChips.action("send-retry").click();
   assert.deepEqual(field.chips(), []);
