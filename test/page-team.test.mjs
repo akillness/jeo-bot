@@ -424,7 +424,7 @@ test("a part that was stopped has not failed, and a stop is told in the same wor
 
 /* The errors and the words come from the files of the server, so a new text there is noticed here. */
 test("an error of an AI is told in one plain sentence, and only what is sure", () => {
-  const rust = (file) => readFileSync(new URL(`../crates/jeo-bot-ai/src/${file}`, import.meta.url), "utf8");
+  const rust = (file) => readFileSync(new URL(`../crates/jeo-bot-ai/src/${file}`, import.meta.url), "utf8").replaceAll("\r\n", "\n");
   const [, block] = rust("lib.rs").match(/pub enum AiError \{([\s\S]*?)\n\}/);
   const errors = new Map([...block.matchAll(/#\[error\("(.*)"\)\]\n\s+(\w+)/g)].map((found) => [found[2], found[1]]));
   const real = (name, message = "", more = {}) => `ai error: ${errors.get(name).replace(/\{(\w+)\}/g, (_all, key) => ({ provider: "codex-cli", message, 0: "OPENAI_API_KEY", 1: "openai", ...more })[key])}`;
