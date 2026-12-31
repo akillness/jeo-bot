@@ -1,12 +1,199 @@
+/* The page "phone" */
+.phone-title {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 1.35;
+  text-wrap: balance;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+.phone-title:focus {
+  outline: none;
+}
+
+.phone-title.is-alarm {
+  color: var(--err);
+}
+
+.phone-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.phone-text {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.55;
+  text-wrap: pretty;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+.phone-text.form-hint {
+  font-size: 13.5px;
+}
+
+/* The "i" stands in the line, right after the last word. */
+.phone-text .info {
+  vertical-align: middle;
+}
+
+.phone-body > .form-hint {
+  font-size: 13.5px;
+}
+
+.phone-do {
+  width: 100%;
+  min-height: 46px;
+  border-radius: 14px;
+  font-size: 15px;
+  text-decoration: none;
+  white-space: normal;
+}
+
+.phone-body .team-switch-label,
+.hosting-part .team-switch-label {
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.phone-part {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.phone-part > .command-row,
+.phone-part > .team-switch {
+  align-self: stretch;
+}
+
+.phone-working {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 120px;
+  font-size: 15px;
+  color: var(--text-secondary);
+}
+
+.code-qr.is-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  width: 232px;
+  height: 232px;
+  padding: 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 14px;
+  text-align: center;
+}
+
+.code-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.device-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-surface);
+}
+
+.device-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+}
+
+.device-row + .device-row {
+  border-top: 1px solid var(--border);
+}
+
+.device-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.device-name {
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.device-row .btn {
+  flex-shrink: 0;
+}
+
+.phone-off {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+@container popup (max-width: 520px) {
+  .code-qr {
+    align-self: center;
+  }
+
+  .phone-body > .page-art {
+    max-width: 300px;
+  }
+}
+
+@media (pointer: coarse) {
+  .phone-body .btn {
+    min-height: 44px;
+  }
+}
+
+/* The row in the list, when phone access needs the owner. */
+.phone-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: -6px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--confirm);
+  flex-shrink: 0;
+}
+
+.phone-mark::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
 /* The line under the head. It is there only when something is not normal. */
 .connection-line {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: center;
-  gap: 4px 12px;
+  gap: 6px 12px;
   min-height: 40px;
-  padding: 5px 16px;
+  padding: 6px 16px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-surface-2);
   font-size: 13.5px;
@@ -22,6 +209,35 @@
   color: var(--text);
 }
 
+.connection-text {
+  text-wrap: pretty;
+  word-break: keep-all;
+}
+
 .connection-line .btn {
+  border-radius: var(--radius-pill);
+}
+
+/* Android: whether JeoBts goes to the home screen. */
+.install-ask {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  max-width: var(--chat-w);
+  padding: 8px 8px 8px 16px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: var(--accent-soft);
+  font-size: 14.5px;
+}
+
+.install-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: keep-all;
+}
+
+.install-ask .btn {
   border-radius: var(--radius-pill);
 }

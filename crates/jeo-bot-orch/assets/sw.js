@@ -20,9 +20,15 @@ const SHELL = [
   "/assets/avatars/tok.webp",
   "/assets/avatars/jaekkak.webp",
   "/assets/avatars/memo.webp",
-  "/assets/avatars/pixel.webp"
+  "/assets/avatars/pixel.webp",
+  // What is seen while the computer does not answer.
+  "/assets/art/sleep.webp",
+  "/assets/art/hello.webp"
 ];
 const NETWORK_WAIT_MS = 5000;
+// The pages that were opened from the store. Their parts come from there too: a page of the version of
+// yesterday with the script of today would not run, and nobody waits a second time for the computer.
+const storedPages = new Set();
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -52,25 +58,34 @@ self.addEventListener("activate", (event) => {
   );
 });
 
-async function fresh(request, path) {
+/* `opens`: the page that this answer becomes. `asks`: the page that wants one of its parts. */
+async function fresh(request, path, opens, asks) {
   const cache = await caches.open(CACHE);
+  const stored = await cache.match(path);
+  if (stored && storedPages.has(asks)) return stored;
   let timer;
   const late = new Promise((resolve) => {
     timer = setTimeout(resolve, NETWORK_WAIT_MS);
   });
-  const network = fetch(request);
+  const stop = new AbortController();
+  const network = fetch(request, { signal: stop.signal });
   // Awaited below; this only silences a failure that comes after the stored copy was used.
   network.catch(() => {});
   try {
     const response = await Promise.race([network, late]);
-    // Tunnels answer 502 to 504 while the host is off.
-    if (response && response.status < 500) return response;
+    // Tunnels answer 502 to 504 while the host is off, and 403 when this device uses an account that
+    // may not come in. The stored page says so; a bare answer has not even a button to try again.
+    if (response && response.status < 500 && response.status !== 403) return response;
   } catch (_) {
     // Offline: fall through to the stored copy.
   } finally {
     clearTimeout(timer);
   }
-  return (await cache.match(path)) || network;
+  if (!stored) return network;
+  if (opens) storedPages.add(opens);
+  // A question that hangs would keep a connection that the page needs to try again.
+  stop.abort();
+  return stored;
 }
 
 self.addEventListener("fetch", (event) => {
@@ -78,5 +93,5 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (request.method !== "GET" || url.origin !== self.location.origin) return;
   if (!SHELL.includes(url.pathname) || url.search) return;
-  event.respondWith(fresh(request, url.pathname));
+  event.respondWith(fresh(request, url.pathname, event.resultingClientId, event.clientId));
 });

@@ -1,57 +1,99 @@
-/* Auth Modal */
+/* Signing in: a page of its own. Nothing of the conversation is seen behind it. */
 .auth-overlay {
   position: fixed;
   inset: 0;
   z-index: 120;
-  background: var(--overlay);
+  background: var(--bg);
   display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
+  padding: calc(20px + env(safe-area-inset-top)) 20px calc(20px + env(safe-area-inset-bottom));
+  overflow-y: auto;
 }
 
+/* Margins of its own instead of centring: a card that is higher than the window can be scrolled whole. */
 .auth-card {
   width: 100%;
   max-width: 420px;
+  margin: auto;
   background: var(--bg-surface-solid);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-xl);
-  padding: 24px 22px;
-  box-shadow: var(--shadow-modal);
+  border: 1px solid var(--border);
+  border-radius: 22px;
+  padding: 26px 24px;
+  box-shadow: var(--shadow-card);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
 }
 
 .auth-brand {
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 9px;
+  gap: 6px;
+}
+
+.auth-brand .brand-logo-slot {
+  width: auto;
+  height: auto;
+}
+
+.auth-brand .page-art {
+  width: 120px;
+  border-radius: 0;
+}
+
+.auth-overlay[data-screen="wait"] .auth-brand .page-art {
+  width: 140px;
 }
 
 .auth-title {
   margin: 0;
-  font-size: 19px;
+  font-size: 20px;
   font-weight: 700;
-  letter-spacing: -0.02em;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  text-align: center;
+  text-wrap: balance;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+/* The end of the way: only a sentence, not a heading that shouts. */
+.auth-overlay[data-screen="wait"] .auth-title,
+.auth-overlay[data-screen="connecting"] .auth-title {
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.5;
+  letter-spacing: 0;
+}
+
+.auth-title:focus {
+  outline: none;
 }
 
 .auth-subtitle {
   margin: 0;
-  font-size: 13px;
+  font-size: 14px;
   color: var(--text-muted);
   line-height: 1.5;
+  text-align: center;
+  text-wrap: pretty;
+  word-break: keep-all;
 }
 
-.auth-form {
+.auth-form,
+.sign-in-more {
   display: flex;
   flex-direction: column;
   gap: 9px;
   margin-top: 2px;
 }
 
+.sign-in-more:empty {
+  display: none;
+}
+
 .field-label {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text-secondary);
 }
@@ -63,16 +105,66 @@
 }
 
 .auth-error {
-  padding: 8px 10px;
-  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  border-radius: var(--radius-lg);
   background: var(--err-soft);
   border: 1px solid var(--err-border);
   color: var(--err);
-  font-size: 12.5px;
+  font-size: 14px;
+  line-height: 1.45;
 }
 
 .auth-submit {
   width: 100%;
-  min-height: 38px;
+  min-height: 44px;
   margin-top: 2px;
+  border-radius: var(--radius-lg);
+  white-space: normal;
+}
+
+.sign-in-note {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 2px 0 0;
+  font-size: 13.5px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.sign-in-code {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+
+.pair-code-input {
+  font-size: 18px;
+  letter-spacing: 0.08em;
+  text-align: center;
+  text-transform: uppercase;
+}
+
+.pair-name-input {
+  width: 100%;
+  padding: 9px 11px;
+}
+
+/* On a small phone the fields matter more than the picture. */
+@media (max-width: 480px), (max-height: 700px) {
+  .auth-overlay {
+    padding-inline: 14px;
+  }
+
+  .auth-card {
+    padding: 20px 18px;
+  }
+
+  .auth-overlay[data-screen="code"] .auth-brand .page-art,
+  .auth-overlay[data-screen="token"] .auth-brand .page-art,
+  .auth-overlay[data-screen="steps"] .auth-brand .page-art {
+    width: 72px;
+  }
 }
