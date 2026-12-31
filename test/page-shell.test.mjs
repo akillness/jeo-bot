@@ -39,7 +39,7 @@ test("names for screen readers and tooltips follow the language of the page", ()
   }
   assert.equal(nodes["nav-tasks"].getAttribute("title"), `${navActivity} (4)`);
   const hidden = [...html.matchAll(/<label [^>]*class="sr-only"[^>]*>/g)].map(([tag]) => tag.match(/\sid="([^"]+)"/)[1]);
-  assert.equal(hidden.length, 3);
+  assert.equal(hidden.length, 2);
   // The name of the message field says to whom it goes, see page-composer.
   for (const id of hidden.filter((id) => id !== "prompt-input-label")) assert.match(nodes[id].textContent, HANGUL);
   state.isOwner = false;

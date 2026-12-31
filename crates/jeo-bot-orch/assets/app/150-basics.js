@@ -289,12 +289,6 @@
     return n + " B";
   }
 
-  function formatLatency(ms) {
-    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "";
-    if (ms >= 1000) return (ms / 1000).toFixed(ms >= 10000 ? 1 : 2) + "s";
-    return Math.round(ms) + "ms";
-  }
-
   function formatTimestamp(raw, compact) {
     if (raw === null || raw === undefined || raw === "") return "—";
     let date = null;
@@ -351,28 +345,6 @@
 
   function isTerminalState(taskState) {
     return taskState === "done" || taskState === "failed" || taskState === "cancelled";
-  }
-
-  function statusLabel(taskState) {
-    if (taskState === "queued") return t("statusQueued");
-    if (taskState === "running") return t("statusRunning");
-    if (taskState === "needs_confirm") return t("statusNeedsConfirm");
-    if (taskState === "done") return t("statusDone");
-    if (taskState === "failed") return t("statusFailed");
-    if (taskState === "cancelled") return t("statusCancelled");
-    return safeStr(taskState);
-  }
-
-  function makeStatusPill(taskState) {
-    const safeState = safeStr(taskState).replace(/[^a-z0-9_]/gi, "") || "queued";
-    const pill = el("span", "status-pill status-" + safeState);
-    if (safeState === "running") {
-      const spin = el("span", "spinner");
-      spin.setAttribute("aria-hidden", "true");
-      pill.appendChild(spin);
-    }
-    pill.appendChild(document.createTextNode(statusLabel(safeState)));
-    return pill;
   }
 
   /* --- Short messages: one at a time, in a place of their own, so that they never cover a question --- */
