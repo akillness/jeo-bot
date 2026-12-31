@@ -1,7 +1,6 @@
   /* --- The list "Chats": one row is a bot, a group or a Slack or Discord channel --- */
   const LIST_I18N = {
     en: {
-      // The list, and the page About
       listTitle: "Chats",
       openList: "Open the list of chats",
       listSearch: "Search bots and messages",
@@ -90,7 +89,6 @@
       more: "More",
       channelMissing: "Not connected yet. JeoBts does not find these variables on this computer: {names}.",
       channelNoWay: "Not connected yet. To hear new messages it needs a bot token and a channel ID.",
-      // Words of older texts that said it in the language of the program
       sessionConfirmDelete: "Delete it for good",
       sessionToastUpdated: "Saved.",
       sessionToastDeleted: "The conversation is deleted.",
@@ -135,7 +133,6 @@
       ingressSubtitle: "Enter these in the developer portal of Slack or Discord. “Answer new messages” works without them.",
       ingressSlackSig: "Signature is checked",
       ingressDiscordSig: "Signature is checked",
-      // The forms
       botCreateTitle: "Your own bot",
       formName: "Name",
       formGoodAt: "What it is good at",
@@ -155,7 +152,6 @@
       botAccessLabel: "What it may do",
       botAccessHint: "Full access can only be given in the terminal.",
       botCreateSubmit: "Add the bot",
-      botSlugErr_taken: "Another bot already has this short name. Type a different one, or leave this field empty to get a free one.",
       rcName: "Name of the group",
       rcNameExample: "Trip to Busan",
       rcMembers: "Members",
@@ -206,7 +202,6 @@
       thinkMax: "Longest"
     },
     ko: {
-      // The list, and the page About
       listTitle: "대화",
       openList: "대화 목록 열기",
       listSearch: "봇과 메시지 검색",
@@ -295,7 +290,6 @@
       more: "더 보기",
       channelMissing: "아직 연결되지 않았습니다. 이 컴퓨터에서 찾지 못한 환경 변수: {names}.",
       channelNoWay: "아직 연결되지 않았습니다. 새 메시지를 받으려면 봇 토큰과 채널 ID가 필요합니다.",
-      // Words of older texts that said it in the language of the program
       sessionConfirmDelete: "완전히 삭제",
       sessionToastUpdated: "저장했습니다.",
       sessionToastDeleted: "대화를 삭제했습니다.",
@@ -340,7 +334,6 @@
       ingressSubtitle: "Slack이나 Discord의 개발자 포털에 입력하는 주소입니다. ‘새 메시지에 답하기’에는 필요하지 않습니다.",
       ingressSlackSig: "서명 확인",
       ingressDiscordSig: "서명 확인",
-      // The forms
       botCreateTitle: "직접 만드는 봇",
       formName: "이름",
       formGoodAt: "잘하는 일",
@@ -360,7 +353,6 @@
       botAccessLabel: "할 수 있는 일",
       botAccessHint: "전체 권한은 터미널에서만 줄 수 있습니다.",
       botCreateSubmit: "봇 추가",
-      botSlugErr_taken: "다른 봇이 이미 쓰는 짧은 이름입니다. 다른 이름을 입력하세요. 이 칸을 비워 두면 자동으로 정해집니다.",
       rcName: "단체 대화 이름",
       rcNameExample: "부산 여행",
       rcMembers: "참여 봇",
