@@ -55,8 +55,8 @@ QUALITY:
   jbs team eval [--file <tsv>] [--jev] [--json]
                                           Try a labelled set of requests against this team
 
-Rules, groups, limits and instructions are edited on the Team page of the Web UI (jbs ui)
-or in team.json.";
+Rules, groups, limits and instructions are edited in the Web UI (jbs ui) under
+Settings > Team, or in team.json.";
 
 const LISTED_RUNS: usize = 20;
 /// Saves by other processes to work around before giving up.

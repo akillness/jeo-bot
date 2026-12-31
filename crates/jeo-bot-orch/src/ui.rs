@@ -11967,6 +11967,7 @@ mod tests {
     mod confirm_text;
     mod conversation;
     mod hosting_http;
+    mod message_names;
     mod page_pins_chat;
     mod page_pins_composer;
     mod page_pins_list;

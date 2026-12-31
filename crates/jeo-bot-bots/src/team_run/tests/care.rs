@@ -1022,8 +1022,8 @@ fn korean_reasons_name_the_menu_as_the_korean_page_does() {
     let run = t.run(&t.start("보고서를 써줘"));
     for reason in [reason::NO_AI, reason::NOT_ROUTED] {
         let text = reason.text(&run);
-        assert!(text.contains("'프로바이더 · JEV'"), "{text}");
-        assert!(!text.contains("Providers"), "{text}");
+        assert!(text.contains("설정의 'AI 계정'"), "{text}");
+        assert!(!text.contains("Settings"), "{text}");
     }
 }
 

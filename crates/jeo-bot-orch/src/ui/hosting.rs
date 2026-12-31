@@ -49,7 +49,7 @@ const FORWARDING_HEADERS: [&str; 7] = [
 ];
 
 /// The answer of the Web UI to a forwarded request while no public address is saved.
-const NO_PUBLIC_ADDRESS: &str = "This request came through a tunnel or proxy, but no public address is saved yet: on the computer that runs JeoBts, open the local address, go to Providers & JEV, then Devices & hosting, and save the public address first.";
+pub(super) const NO_PUBLIC_ADDRESS: &str = "This request came through a tunnel or proxy, but no public address is saved yet: on the computer that runs JeoBts, open the local address, go to \"Use on your phone\", then \"Other ways to connect\", and save the public address first.";
 
 /// What somebody gets who may not open the page of phone access. It is the only 403 without JSON;
 /// the page of a paired phone knows by that what happened.
