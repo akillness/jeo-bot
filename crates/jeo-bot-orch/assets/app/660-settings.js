@@ -9,7 +9,7 @@
   }
 
   function teamState() {
-    if (isTeamDirty()) return t("notSaved");
+    if (isTeamDirty() || isAnyBotDirty()) return t("notSaved");
     const live = teamUi.live;
     if (!live) return "";
     if (!live.enabled) return t("setOff");
@@ -61,7 +61,7 @@
     const jev = evolve ? jevState(evolve) : "";
     [
       ["nav-jev-state", aiState(), Boolean(state.providersVaultError || state.agents) && connectedAis().length === 0],
-      ["nav-team-state", teamState(), isTeamDirty()],
+      ["nav-team-state", teamState(), isTeamDirty() || isAnyBotDirty()],
       ["nav-channels-state", channelState(), state.channels.some(function (ch) { return !isChannelConnected(ch); })],
       ["nav-look-state", lookState()],
       ["nav-status-state", runState()],
@@ -185,11 +185,7 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (res.ok && res.data) {
       applySnapshot(res.data, false);
-      if (!state.sseSource) {
-        state.sseForbidden = false;
-        state.sseAttempt = 0;
-        connectSse();
-      }
+      if (!state.sseSource) connectSse();
     }
     await Promise.all([
       loadTasksInitial(), loadOrch({ force: true }), loadEvolveOverview({ force: true }), loadProviders(false, { force: true }), reloadActiveRoom()

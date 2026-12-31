@@ -25,7 +25,6 @@
       actSearched: "Only the newest tasks were searched.",
       actMissing: "The older tasks could not be loaded.",
       actAtLeast: "{name} ({n}+)",
-      toastTaskCancelled: "Stopped: task #",
       detLoading: "Loading…",
       detFailed: "This task could not be loaded.",
       detStopped: "Why it was stopped",
@@ -112,6 +111,18 @@
       jevIsAdvisory: "The answer of JEV is taken into account.",
       jevIsEnforce: "JEV can stop an action, also when it does not answer.",
       jevExcept: "Except for these. They have a mode of their own:",
+      jevAsk_review: "Looking at a plan before it is done",
+      jevAsk_gate_tool: "Letting a tool run",
+      jevAsk_decide_action: "Acting on a screen",
+      jevAsk_moderate: "Checking what a message says",
+      jevAsk_route_skills: "Choosing the skills",
+      jevAsk_route_model: "Choosing the AI model",
+      jevAsk_route_worker: "Choosing the bot in a team",
+      jevAsk_rerank: "Choosing what fits from the memory",
+      jevAsk_prune_context: "Leaving out old text",
+      jevAsk_evaluate_run: "Judging a finished task",
+      jevAsk_manage_memory: "Tidying the memory",
+      jevAsk_calibrate_judge: "Checking JEV itself",
       jevUnread: "The settings of JEV cannot be read:",
       setJevExcept: "{mode}, with exceptions",
       jevModeCardTitle: "What JEV may do",
@@ -265,7 +276,6 @@
       actSearched: "최근 작업에서만 찾았습니다.",
       actMissing: "이전 작업을 불러오지 못했습니다.",
       actAtLeast: "{name} ({n}+)",
-      toastTaskCancelled: "멈춘 작업: #",
       detLoading: "불러오는 중…",
       detFailed: "이 작업을 불러오지 못했습니다.",
       detStopped: "멈춘 이유",
@@ -352,6 +362,18 @@
       jevIsAdvisory: "JEV의 답을 참고합니다.",
       jevIsEnforce: "JEV가 작업을 막을 수 있습니다. JEV가 답하지 않을 때도 막습니다.",
       jevExcept: "다음 항목은 따로 정한 방식을 씁니다.",
+      jevAsk_review: "실행 전에 계획 살피기",
+      jevAsk_gate_tool: "도구 실행 허용하기",
+      jevAsk_decide_action: "화면 조작 확인하기",
+      jevAsk_moderate: "메시지 내용 살피기",
+      jevAsk_route_skills: "스킬 고르기",
+      jevAsk_route_model: "AI 모델 고르기",
+      jevAsk_route_worker: "팀에서 봇 고르기",
+      jevAsk_rerank: "기억에서 맞는 내용 고르기",
+      jevAsk_prune_context: "오래된 내용 덜어 내기",
+      jevAsk_evaluate_run: "끝난 작업 평가하기",
+      jevAsk_manage_memory: "기억 정리하기",
+      jevAsk_calibrate_judge: "JEV 스스로 점검하기",
       jevUnread: "JEV 설정을 읽을 수 없습니다.",
       setJevExcept: "{mode}, 예외 있음",
       jevModeCardTitle: "JEV의 역할",
@@ -725,6 +747,8 @@
     const runs = waits.filter(function (item) { return item.kind === "team"; }).map(function (item) {
       return teamRunList().find(function (run) { return run.id === item.id; });
     }).filter(Boolean);
+    // A plan is read before it starts, and the list cuts long texts.
+    runs.forEach(function (run) { askWholeRun(run.id, run); });
     // The card of a run already shows the questions of its parts.
     const inRuns = new Set(runs.map(function (run) { return run.id; }));
     const tasks = waits.filter(function (item) { return item.kind === "task" && !inRuns.has(item.run); })

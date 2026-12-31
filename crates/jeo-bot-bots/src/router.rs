@@ -500,7 +500,7 @@ impl BotOrchestrator {
 
         let login_snap = self.auth_status(false, claude_config_dir);
         let (api_providers, credentials_vault_error) =
-            match self.try_list_api_providers(probe_ollama) {
+            match self.api_providers_as_set_up(probe_ollama) {
                 Ok(list) => (list, None),
                 Err(e) => (
                     Vec::new(),

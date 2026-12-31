@@ -20,8 +20,12 @@ use jeo_bot_types::{
     RoutingStrategy, ThinkingLevel, API_PROVIDER_NAMES,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::hash::BuildHasher;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,8 +214,89 @@ fn collect_api_models(
     out
 }
 
+/// A key that its service did not accept when it was tested last.
+struct RefusedKey {
+    mark: u64,
+    reason: String,
+}
+
+/// By home folder and provider, as long as this program runs. A file could not tell whether the
+/// key was replaced since; here a new key, address or variable has another mark.
+fn refused_keys() -> &'static Mutex<BTreeMap<(PathBuf, String), RefusedKey>> {
+    static REFUSED: OnceLock<Mutex<BTreeMap<(PathBuf, String), RefusedKey>>> = OnceLock::new();
+    REFUSED.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Tells one key and address from another, and is of no use to anybody who wants the key: it is
+/// hashed with a secret that only this process has.
+fn key_mark(base_url: &str, key: &str) -> u64 {
+    static SECRET: OnceLock<RandomState> = OnceLock::new();
+    SECRET
+        .get_or_init(RandomState::new)
+        .hash_one((base_url, key))
+}
+
+/// Whether the answer to a test says that the key is wrong. No network, a busy service or a key
+/// that may not list the models says nothing about that. Google answers 400 to a wrong key.
+fn is_key_refused(provider: &str, message: &str) -> bool {
+    let status = |code: u16| message == format!("HTTP {code} from provider '{provider}'");
+    status(401) || (provider == "gemini" && status(400))
+}
+
 impl BotOrchestrator {
+    /// Keep what a test said about this key. `failure`: why it failed.
+    fn note_key_test(&self, provider: &str, base_url: &str, key: &str, failure: Option<&str>) {
+        let at = (self.home.root.clone(), provider.to_string());
+        let mut refused = refused_keys().lock().unwrap_or_else(|e| e.into_inner());
+        match failure {
+            None => {
+                refused.remove(&at);
+            }
+            Some(reason) if is_key_refused(provider, reason) => {
+                let mark = key_mark(base_url, key);
+                let reason = reason.to_string();
+                refused.insert(at, RefusedKey { mark, reason });
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Why the key that would be used now is known not to work.
+    fn refused_reason(&self, provider: &str) -> Option<String> {
+        let at = (self.home.root.clone(), provider.to_string());
+        let refused = || refused_keys().lock().unwrap_or_else(|e| e.into_inner());
+        let (mark, reason) = refused().get(&at).map(|k| (k.mark, k.reason.clone()))?;
+        let ai = AiRouter::new().with_home(self.home.clone());
+        let (key, base_url, _) = ai.resolve_api_provider_runtime(provider, None, None).ok()?;
+        if key.is_some_and(|key| key_mark(&base_url, &key) == mark) {
+            return Some(reason);
+        }
+        // Another key by now. Its own test may have been faster.
+        let mut refused = refused();
+        if refused.get(&at).is_some_and(|k| k.mark == mark) {
+            refused.remove(&at);
+        }
+        None
+    }
+
+    /// Every provider with a key or an address, and whether it can answer as far as is known. A
+    /// key that was refused in its last test does not work, also when the page is loaded anew.
     pub fn try_list_api_providers(
+        &self,
+        probe_local: bool,
+    ) -> Result<Vec<ApiProviderStatus>, BotsError> {
+        let mut list = self.api_providers_as_set_up(probe_local)?;
+        for status in list.iter_mut().filter(|s| s.kind == "api" && s.available) {
+            if let Some(reason) = self.refused_reason(&status.provider) {
+                status.available = false;
+                status.availability_reason = Some(reason);
+            }
+        }
+        Ok(list)
+    }
+
+    /// The same, only from the settings: enough to choose a provider or to write its routes.
+    pub(crate) fn api_providers_as_set_up(
         &self,
         probe_local: bool,
     ) -> Result<Vec<ApiProviderStatus>, BotsError> {
@@ -988,7 +1073,7 @@ impl BotOrchestrator {
         } else {
             let creds = self.home.load_provider_credentials()?;
             let cred_entry = creds.providers.get(&norm).cloned();
-            let statuses = self.try_list_api_providers(false)?;
+            let statuses = self.api_providers_as_set_up(false)?;
             let st = statuses.iter().find(|p| p.provider == norm);
             if !st.is_some_and(|s| s.available) {
                 let hint = if norm == "ollama" {
@@ -1458,7 +1543,14 @@ impl BotOrchestrator {
                 latency_ms: start.elapsed().as_millis() as u64,
             });
         };
-        match probe_cloud_provider_models(&norm, &base_url, key, eff_timeout) {
+        let answer = probe_cloud_provider_models(&norm, &base_url, key, eff_timeout);
+        self.note_key_test(
+            &norm,
+            &base_url,
+            key,
+            answer.as_ref().err().map(String::as_str),
+        );
+        match answer {
             Ok(models) => Ok(ProviderTestResult {
                 provider: norm.clone(),
                 kind: "api".to_string(),
@@ -2344,6 +2436,74 @@ mod tests {
         assert_eq!(fixed.role, Some(AgentRole::Coding));
         assert_eq!(fixed.provider, None);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The page asks for the list again when it is loaded, with an orchestrator of its own.
+    #[test]
+    fn a_key_that_was_refused_is_known_until_there_is_another_one() {
+        let dir = std::env::temp_dir().join(format!("jeo-bot-refused-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let set = |provider: &str, key: &str| {
+            let params = ProviderSetParams {
+                provider: provider.into(),
+                auth_source: Some(ApiAuthSource::StoredKey),
+                api_key: Some(key.into()),
+                enabled: Some(true),
+                ..Default::default()
+            };
+            let orch = BotOrchestrator::new(home.clone());
+            orch.provider_set(params).unwrap().provider.available
+        };
+        let tested = |provider: &str, failure: Option<&str>| {
+            let ai = AiRouter::new().with_home(home.clone());
+            let runtime = ai.resolve_api_provider_runtime(provider, None, None);
+            let (key, base_url, _) = runtime.unwrap();
+            let orch = BotOrchestrator::new(home.clone());
+            orch.note_key_test(provider, &base_url, &key.unwrap(), failure);
+        };
+        let listed = |provider: &str| {
+            let orch = BotOrchestrator::new(home.clone());
+            let list = orch.try_list_api_providers(false).unwrap();
+            let status = list.into_iter().find(|s| s.provider == provider).unwrap();
+            assert!(status.configured && status.has_stored_key);
+            (status.available, status.availability_reason.unwrap())
+        };
+        let refused = "HTTP 401 from provider 'openai'";
+        let wrong = "sk-proj-MADEUPWRONGKEY0011223344";
+        assert!(set("openai", wrong));
+        assert!(set("gemini", "AIzaMADEUPKEY00112233445566778899aabbc"));
+
+        tested("openai", Some(refused));
+        assert_eq!(listed("openai"), (false, refused.to_string()));
+        assert!(listed("gemini").0, "only the key that was refused");
+        // Without a network nobody knows more than before.
+        tested("openai", Some("dns error: no such host"));
+        tested("gemini", Some("HTTP 503 from provider 'gemini'"));
+        assert!(!listed("openai").0 && listed("gemini").0);
+        // The owner may still choose it: the settings are fine.
+        let chosen = BotOrchestrator::new(home.clone()).provider_select(ProviderSelectParams {
+            provider: "openai".into(),
+            sync_router: true,
+            ..Default::default()
+        });
+        assert!(chosen.is_ok(), "{chosen:?}");
+        assert!(!set("openai", wrong), "the same wrong key again");
+
+        assert!(set("openai", "sk-proj-MADEUPNEWKEY99887766554433"));
+        assert!(listed("openai").0, "nobody has refused the new key");
+        assert!(set("openai", wrong));
+        assert!(listed("openai").0, "and the old result is gone");
+        tested("openai", Some(refused));
+        tested("openai", None);
+        assert!(listed("openai").0, "the service takes it now");
+        tested("gemini", Some("HTTP 400 from provider 'gemini'"));
+        assert!(!listed("gemini").0, "so Google says that a key is wrong");
+
+        let known = refused_keys().lock().unwrap();
+        assert!(known.values().all(|k| !k.reason.contains("MADEUP")));
+        drop(known);
         let _ = fs::remove_dir_all(&dir);
     }
 

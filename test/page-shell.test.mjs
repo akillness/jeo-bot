@@ -25,7 +25,7 @@ test("names for screen readers and tooltips follow the language of the page", ()
   };
   const state = { isOwner: true };
   const label = (lang) => {
-    const { page, texts } = pageParts(["applyAriaLabels"], { ...tables, byId, state }, lang);
+    const { page, texts } = pageParts(["applyAriaLabels"], { ...tables, byId, state, deviceKey: (key) => key }, lang);
     page.applyAriaLabels();
     return texts;
   };

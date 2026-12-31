@@ -271,11 +271,12 @@
     if (oldest) forgetRun(oldest.id);
   }
 
-  /* The open chat has its own copy of its older messages. One with whole texts stays until the run goes on. */
+  /* A loaded conversation has its own copy of its runs. One with whole texts stays until the run goes on. */
   function refreshOldRun(run) {
-    const old = historyOf(currentChatKey()).runs;
-    const known = old.get(run.id);
-    if (known && !(run.cut && isSameStep(known, run)) && runStamp(known) <= runStamp(run)) old.set(run.id, run);
+    state.histories.forEach(function (store) {
+      const known = store.runs.get(run.id);
+      if (known && !(run.cut && isSameStep(known, run)) && runStamp(known) <= runStamp(run)) store.runs.set(run.id, run);
+    });
   }
 
   function forgetRun(runId) {
@@ -306,9 +307,10 @@
     return list;
   }
 
-  /* Also one that is only among the older messages, or that a page asked for. `null`: not loaded yet. */
+  /* `runById` knows the newest runs and those of the loaded conversations. This one knows as well what
+     only a page asked for, and takes the whole texts where they are loaded. `null`: not loaded yet. */
   function findRun(runId) {
-    const run = teamUi.runs.get(runId) || historyOf(currentChatKey()).runs.get(runId);
+    const run = runById(runId);
     return run ? wholeRun(run) : teamUi.fullRuns.get(runId) || null;
   }
 
@@ -604,12 +606,66 @@
     return makeButton(action, "btn-ghost btn-xs", t(label), openAiSetup);
   }
 
+  /* An error of an AI as the server words it, see AiError in jeo-bot-ai. The words of the AI or of its
+     program come last. */
+  const AI_ERROR = /(?:(?:http error|http \d{3}|cli error|timeout|unexpected response) from provider|cli agent|missing API key env var '[^']*' for provider) '([a-z.-]+)'[\s\S]*/;
+  /* What such an error says for sure, the first line that fits. The words of a program are sorted as in
+     cli_failure_code() of the server. A limit first: a plan that is used up is often called "unauthorized". */
+  const AI_ERROR_KINDS = [
+    ["errAiMissing", /^cli agent '[^']*' is not installed/],
+    ["errAiSignIn", /^cli agent '[^']*' is not authenticated/],
+    ["errAiNoKey", /^missing api key/],
+    ["errAiSlow", /^timeout from/],
+    ["errAiNoNetwork", /^http error from/],
+    ["errAiKey", /^http 401 from/],
+    ["errAiLimit", /^http 429 from|hit your limit|(session|usage|spend|5-hour|rate)[ _]limit|limit reached|usage credits|credit balance|quota exceeded|exceeded your current quota|insufficient_quota|too many requests/],
+    ["errAiKey", /(invalid|incorrect) api key|api key not valid/],
+    ["errAiSignIn", /^cli error [\s\S]*(token expired|invalid_grant|re-authenticate|unauthorized|not (signed|logged) in|signed out|sign in|log in|\/login|login required|(auth|session) expired|authentication failed|unauthenticated|no credential for)/],
+    ["errAiNoNetwork", /^cli error [\s\S]*(fetch failed|enotfound|econnrefused|eai_again|getaddrinfo|network is unreachable|could not resolve host)/]
+  ];
+
+  /* The part of an error that comes from an AI, its key and the id of the AI. `null`: it comes from
+     somewhere else. What no line fits is only said to have failed: a guess would send the owner the
+     wrong way. */
+  function aiFailure(text) {
+    const found = AI_ERROR.exec(text);
+    if (!found) {
+      const at = text.search(/ai error: (?!the run was cancelled)/);
+      return at < 0 ? null : { at: at, key: "errAiNone", ai: "" };
+    }
+    const words = found[0].replace(/[\u2018\u2019]/g, "'").toLowerCase();
+    const kind = AI_ERROR_KINDS.find(function (item) { return item[1].test(words); });
+    return { at: text.slice(0, found.index).replace(/ai error: $/, "").length, key: kind ? kind[0] : "errAi", ai: found[1] };
+  }
+
+  /* "codex-cli" is "OpenAI Codex", and "Codex" as long as the list of the AIs is not loaded. */
+  function shortAiName(id) {
+    const agent = agentList().find(function (a) { return a.agent === id || a.agent + "-cli" === id; });
+    const name = agent ? aiName(agent) : apiName(id);
+    if (name !== id) return name.replace(/ (API|Server)$/, "");
+    return id.charAt(0).toUpperCase() + id.slice(1).replace(/-cli$/, "");
+  }
+
+  /* An error in plain words. What an AI or its program said itself stays readable below. */
   function makeErrorNote(error) {
     if (error === "bot_removed") return el("div", "msg-error", t("teamStGone"));
     const keys = noAiKeys(error);
-    if (!keys) return el("div", "msg-error", safeStr(error));
-    const note = el("div", "msg-error", t(keys[0]) + " ");
-    note.appendChild(connectAiButton("connect-ai", keys[1]));
+    if (keys) {
+      const note = el("div", "msg-error", t(keys[0]) + " ");
+      note.appendChild(connectAiButton("connect-ai", keys[1]));
+      return note;
+    }
+    const text = safeStr(error);
+    const failure = aiFailure(text);
+    if (!failure) return el("div", "msg-error", text);
+    // Before it may stand that the work goes on: "trying again: ".
+    const note = el("div", "msg-error", text.slice(0, failure.at) + tf(failure.key, { ai: shortAiName(failure.ai) }));
+    if (state.isOwner && ["errAiMissing", "errAiSignIn", "errAiNoKey", "errAiKey"].indexOf(failure.key) >= 0) {
+      note.appendChild(connectAiButton("connect-ai", "pageAi"));
+    }
+    const fold = makeFold("said:" + truncate(text, 160), el("summary", "team-fold-head", t("errAiSaid")), "team-fold said-fold");
+    fold.appendChild(el("pre", "code-block is-text", text));
+    note.appendChild(fold);
     return note;
   }
 

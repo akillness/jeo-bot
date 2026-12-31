@@ -1,5 +1,6 @@
 // The team, its runs and the bot editor.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { asset, BASICS, FakeNode, pageConst, pageParts } from "./page-parts.mjs";
 
@@ -157,6 +158,16 @@ test("the steps of a run count its parts and do not call that a check", () => {
   }
 });
 
+test("a run that somebody stopped has no step in red, a failed one has", () => {
+  const { page } = pageParts(["tf", "safeStr", "runSteps", "runBots", "unique", "asPercent"], {
+    isRunOpen: () => false, runWaits: () => false, botName: (slug) => slug
+  });
+  const items = [1, 2].map((id) => ({ id, state: id === 1 ? "done" : "cancelled", worker_slug: "nubi", route: null }));
+  const tones = (state) => page.runSteps({ state, request: "x", gate: null, items }).map((step) => step[2]);
+  assert.ok(!tones("cancelled").includes("bad"), tones("cancelled").join());
+  assert.ok(tones("failed").includes("bad"), tones("failed").join());
+});
+
 test("trying a request says which bot would fit but is resting", () => {
   const { page } = pageParts([
     ...BASICS, "buildTryResult", "teamWhy", "gateText", "gatePartsText", "bestAway", "reasonInText", "atBot",
@@ -228,27 +239,29 @@ const TIME = "2026-08-02T10:00:00Z";
 const part = (id, state, more = {}) => ({ id, ordinal: id, title: `Part ${id}`, prompt: `Do part ${id}`, state, attempt: 1, worker_slug: "nubi", depends_on: [], done_when: [], updated_at: TIME, ...more });
 const work = (id, state, items = [], more = {}) => ({ id, state, items, request: `Request ${id}`, host_slug: "jeo", created_at: TIME, updated_at: TIME, ...more });
 const RUN_PARTS = [
-  ...BASICS, "keepRun", "refreshOldRun", "forgetRun", "keepListedRun", "runStamp", "runStep", "isSameStep", "wholeRun", "teamRunList", "findRun",
+  ...BASICS, "keepRun", "refreshOldRun", "forgetRun", "keepListedRun", "runStamp", "runStep", "isSameStep", "wholeRun", "teamRunList", "findRun", "runById", "newerRun",
   "askWholeRun", "loadWholeRun", "keepRunFocus", "isRunOpen", "runWaits", "hostQuestion", "runWord", "runParts", "runBots", "unique", "wholeState", "runPath"
 ];
-function runWorld(names, more = {}) {
+function runWorld(names, { lang = "en", ...more } = {}) {
   const old = new Map();
+  // The conversation that is open, and one that was opened before.
+  const histories = new Map([["sess-7", { runs: new Map() }], ["bot:jeo", { runs: old }]]);
   const asked = [];
   const nodes = {};
   const teamUi = {
     runs: new Map(), fullRuns: new Map(), asked: new Map(), lost: new Map(), open: new Set(), busy: new Set(), cancelAsk: null, live: null
   };
   const parts = pageParts([...RUN_PARTS, ...names], {
-    teamUi, state: { lang: "en", tasksById: new Map(), dirty: {}, pressedTarget: null }, TEAM_RUNS_KEPT: 2, TEAM_RUNS_SHOWN: 1,
+    teamUi, state: { lang, tasksById: new Map(), dirty: {}, pressedTarget: null, histories }, TEAM_RUNS_KEPT: 2, TEAM_RUNS_SHOWN: 1,
     OPEN_RUN_STATES: ["planning", "awaiting_approval", "running", "synthesizing"], TEAM_OPEN_ITEMS: ["waiting", "queued", "running", "needs_owner"],
-    TEAM_PILL: {}, renderedSigs: new WeakMap(), historyOf: () => ({ runs: old }), currentChatKey: () => "bot:jeo",
+    TEAM_PILL: {}, renderedSigs: new WeakMap(),
     apiFetch: (path) => new Promise((done) => asked.push({ id: path.split("/").pop(), done })),
     byId: (id) => (nodes[id] ??= new FakeNode("div")), isTeamHeld: () => false, truncate: (text) => text, rowTime: () => "10:00", dayAndTime: () => "2 Aug",
     extractErrMsg: (data) => data.error, showToast: () => {}, captureActionFocus: () => () => {}, runSteps: () => [], runSig: (run, where) => JSON.stringify([where, run, teamUi.asked.size, teamUi.lost.size]),
     ...more
-  });
+  }, lang);
   parts.page.document.createTextNode = (text) => Object.assign(new FakeNode("#text"), { text });
-  return { ...parts, teamUi, old, asked, nodes };
+  return { ...parts, teamUi, old, histories, asked, nodes };
 }
 const buttons = (node) => node.all((n) => n.tag === "button").map((n) => n.getAttribute("data-action"));
 
@@ -283,6 +296,26 @@ test("work that goes well is a row, and work that waits for the owner shows all 
   teamUi.busy.add("a");
   page.renderTeamRuns(true);
   assert.deepEqual(list.children[1].all((n) => n.tag === "details").map((n) => n.open), [false, true]);
+});
+
+test("a tap that was on its way when a plan or a question came up does not answer it", () => {
+  let now = 1000;
+  const sent = [];
+  const { page } = runWorld(["buildRunCard", "buildRunItem", "buildOwnerQuestion", "noteQuestion", "mayAnswer"], {
+    QUESTION_WAIT_MS: pageConst("QUESTION_WAIT_MS"), questionsDrawn: new Map(), Date: { now: () => now }, postRun: (path) => sent.push(path.split("/").slice(-2).join("/"))
+  });
+  const cards = () => [
+    page.buildRunCard(work("a", "awaiting_approval", [part(1, "waiting")]), "chat").action("run-approve:a"),
+    page.buildRunCard(work("b", "running", [part(1, "needs_owner", { ask_owner: "no_bot" })]), "chat").action("answer:b:1:retry")
+  ];
+  const tap = (detail) => cards().forEach((button) => button.listeners.click({ detail }));
+  tap(1);
+  assert.deepEqual(sent, []);
+  tap(0);
+  assert.deepEqual(sent.splice(0), ["a/approve", "1/resolve"], "a key cannot miss like that");
+  now += 400;
+  tap(1);
+  assert.deepEqual(sent, ["a/approve", "1/resolve"], "and drawing it again does not start the wait again");
 });
 
 test("a row that turns into a card keeps the focus at its work", () => {
@@ -343,7 +376,7 @@ test("the page of a run shows the whole texts and asks for them once", async () 
 });
 
 test("old work that is opened does not take the place of newer work, and the chat gets what is new", async () => {
-  const { page, teamUi, asked, old } = runWorld([]);
+  const { page, teamUi, asked, old, histories } = runWorld([]);
   const at = (hour) => TIME.replace("10:", `${hour}:`);
   for (const [id, hour] of [["b", 11], ["c", 12]]) page.keepRun(work(id, "done", [], { created_at: at(hour), cut: true }));
   old.set("a", work("a", "running", [part(1, "running")]));
@@ -356,6 +389,131 @@ test("old work that is opened does not take the place of newer work, and the cha
   // Whole texts of the chat stay until there is a newer step.
   page.keepListedRun(work("a", "done", [part(1, "done")], { updated_at: at(13), cut: true }));
   assert.equal(old.get("a").cut, undefined);
+
+  // Work of a conversation that is not open any more is found at once, and stays when it goes on.
+  const before = histories.get("sess-7").runs;
+  before.set("z", work("z", "running", [part(1, "running")], { cut: true }));
+  assert.equal(page.findRun("z").state, "running");
+  page.askWholeRun("z", page.findRun("z"));
+  asked.pop().done({ ok: true, status: 200, data: { run: work("z", "done", [part(1, "done")], { updated_at: at(14) }) } });
+  await new Promise(setImmediate);
+  assert.deepEqual([page.findRun("z").state, before.get("z").state, teamUi.runs.has("z")], ["done", "done", false]);
+});
+
+test("a part that was stopped has not failed, and a stop is told in the same words in every language", () => {
+  const cards = ["buildRunCard", "buildRunItem", "appendItemBrief", "makeFold", "makeTeamPill", "appendEndReason", "cancelRun", "makeErrorNote", "noAiKeys", "aiFailure", "stopReason"];
+  const words = (lang) => pageParts([], {}, lang).texts;
+  const sent = [];
+  for (const lang of ["en", "ko"]) {
+    const { page, teamUi } = runWorld(cards, { lang, postRun: (path, body) => sent.push([path, body.reason]), I18N: { en: words("en"), ko: words("ko") }, gateText: () => "", teamWhy: () => "", AI_ERROR: pageConst("AI_ERROR") });
+    const errors = (run) => page.buildRunCard(run, "page").all((n) => ["msg-error", "team-why"].includes(n.className)).map((n) => [n.className, n.textContent]);
+    const stopped = (error) => errors(work("a", "done", [part(1, "cancelled", { error })]));
+    assert.deepEqual(stopped("cancelled via confirmation choice"), [], "the owner knows");
+    assert.deepEqual(stopped("cancelled by the owner"), []);
+    assert.deepEqual(stopped("not done, because you chose a dry run"), [["team-why", "not done, because you chose a dry run"]]);
+    assert.equal(errors(work("a", "done", [part(1, "failed", { error: "disk full" })]))[0][0], "msg-error");
+    for (const error of ["cancelled by the owner", "사용자가 취소함"]) assert.deepEqual(errors(work("a", "cancelled", [], { error })), [], error);
+    assert.deepEqual(errors(work("a", "cancelled", [], { error: "changed my mind" })), [["team-why", "changed my mind"]]);
+
+    teamUi.cancelAsk = "a";
+    page.buildRunCard(work("a", "running", [part(1, "running")]), "page").action("run-cancel:a").click();
+    assert.equal(teamUi.cancelAsk, null);
+  }
+  assert.deepEqual(sent, Array(2).fill(["/api/ui/team/runs/a/cancel", "cancelled by the owner"]));
+});
+
+/* The errors and the words come from the files of the server, so a new text there is noticed here. */
+test("an error of an AI is told in one plain sentence, and only what is sure", () => {
+  const rust = (file) => readFileSync(new URL(`../crates/jeo-bot-ai/src/${file}`, import.meta.url), "utf8");
+  const [, block] = rust("lib.rs").match(/pub enum AiError \{([\s\S]*?)\n\}/);
+  const errors = new Map([...block.matchAll(/#\[error\("(.*)"\)\]\n\s+(\w+)/g)].map((found) => [found[2], found[1]]));
+  const real = (name, message = "", more = {}) => `ai error: ${errors.get(name).replace(/\{(\w+)\}/g, (_all, key) => ({ provider: "codex-cli", message, 0: "OPENAI_API_KEY", 1: "openai", ...more })[key])}`;
+  const state = { lang: "en", isOwner: true, apiProviders: [{ provider: "openai", display_name: "OpenAI API" }], agents: { agents: [{ agent: "codex", display_name: "OpenAI Codex CLI" }] } };
+  const names = [...BASICS, "makeErrorNote", "noAiKeys", "connectAiButton", "aiFailure", "shortAiName", "aiName", "apiName", "agentList", "makeFold", "truncate"];
+  const world = { state, teamUi: { open: new Set() }, openAiSetup: () => {}, AI_ERROR: pageConst("AI_ERROR"), AI_ERROR_KINDS: pageConst("AI_ERROR_KINDS") };
+  const { page, texts } = pageParts(names, world);
+  const kind = (text) => page.aiFailure(text)?.key;
+  const codex = (key) => texts[key].replace("{ai}", "OpenAI Codex");
+
+  for (const [text, key] of [
+    [real("NotInstalled", "codex was not found"), "errAiMissing"], [real("NotAuthenticated", "run codex login"), "errAiSignIn"], [real("MissingApiKey"), "errAiNoKey"],
+    [real("Timeout", "", { timeout_secs: 180 }), "errAiSlow"], [real("Http", "Connection refused"), "errAiNoNetwork"], [real("BadResponse", "empty reply"), "errAi"],
+    [real("HttpStatus", "no", { status: 401 }), "errAiKey"], [real("HttpStatus", "slow down", { status: 429 }), "errAiLimit"], [real("HttpStatus", "Your country is not supported", { status: 403 }), "errAi"],
+    [real("HttpStatus", "API key not valid. Please pass a valid API key.", { status: 400 }), "errAiKey"], [real("HttpStatus", "Your credit balance is too low", { status: 400 }), "errAiLimit"],
+    [real("Cli", "Not logged in \u00b7 Please run /login"), "errAiSignIn"], [real("Cli", "Invalid API key"), "errAiKey"], [real("Cli", "You\u2019ve hit your limit \u00b7 resets 3pm"), "errAiLimit"],
+    [real("Cli", "403: usage limit reached for your plan"), "errAiLimit"], [real("Cli", "Rate limit reached, try again in 2s"), "errAiLimit"], [real("Cli", "fetch failed"), "errAiNoNetwork"],
+    [real("Cli", "503 overloaded"), "errAi"], [real("Cli", "it crashed in line 401"), "errAi"], [real("Router", "no route is left"), "errAiNone"],
+    [real("Cancelled"), undefined], ["disk full", undefined]
+  ]) assert.equal(kind(text), key, text);
+
+  // The words by which the server itself sorts what a program says.
+  const words = (code) => [...code.matchAll(/^\s+"([^"]+)",$/gm)].map((found) => found[1]).filter((word) => !/^\d+$/.test(word));
+  const sorts = rust("router.rs").match(/pub fn cli_failure_code[\s\S]*?\n\}/)[0].split("is_cli_auth_error_raw");
+  const signIn = rust("lib.rs").match(/fn is_cli_auth_error_raw[\s\S]*?\n\}/)[0];
+  assert.ok(words(sorts[0]).length > 8 && words(signIn).length > 8);
+  for (const word of words(sorts[0])) assert.equal(kind(real("Cli", `Error: ${word}.`)), "errAiLimit", word);
+  for (const word of words(sorts[1]).concat(words(signIn))) assert.match(kind(real("Cli", `Error: ${word}.`)), /^errAi(SignIn|Key)$/, word);
+
+  const raw = real("Cli", "it crashed");
+  const note = page.makeErrorNote(raw);
+  const said = (one) => one.children.map((n) => n.textContent);
+  assert.deepEqual([note.className, note.text, said(note)], ["msg-error", codex("errAi"), [texts.errAiSaid + raw]]);
+  assert.equal(note.children[0].open, false, "what the program said can be opened");
+  assert.deepEqual(said(page.makeErrorNote(real("NotAuthenticated", "x")))[0], texts.pageAi, "the next step is one tap away");
+  assert.equal(page.makeErrorNote(`cannot go on yet, trying again: ${raw}`).text, `cannot go on yet, trying again: ${codex("errAi")}`);
+  assert.ok(page.makeErrorNote(real("MissingApiKey")).text.includes("AI OpenAI."), "and not OpenAI API");
+  assert.deepEqual([page.makeErrorNote("disk full").textContent, page.makeErrorNote("no AI is connected").text.trim()], ["disk full", texts.teamNoAi]);
+  Object.assign(state, { isOwner: false, agents: null });
+  assert.deepEqual(said(page.makeErrorNote(real("NotAuthenticated", "x"))).length, 1, "nobody signs in from a phone");
+  assert.equal(page.makeErrorNote(raw).text, texts.errAi.replace("{ai}", "Codex"));
+  const ko = pageParts(names, world, "ko");
+  assert.equal(ko.page.makeErrorNote(raw).text, ko.texts.errAi.replace("{ai}", "Codex"));
+});
+
+test("the editor names the AI of a bot also when it is not offered, and knows one Automatic", () => {
+  const menu = (saved, current = saved) => {
+    const { page, texts } = pageParts([...BASICS, "makeModeSelect", "makeSelect", "nameControl", "addOptions", "isAutoMode", "modeName"], {
+      botEditor: { saved: { mode: saved } }, connectedAgents: () => [], PROFILE_NAMES: new Map([["fast", "modelFast"]]),
+      modeGroups: () => [{ label: "Codex", options: [["agent:codex/gpt-x", "GPT X"]] }], editBot: () => {}
+    });
+    const select = page.makeModeSelect(current);
+    return { texts, value: select.value, names: select.all((n) => n.tag === "option").map((n) => [n.value, n.textContent]) };
+  };
+  const { texts, ...first } = menu("auto");
+  assert.deepEqual(first, { value: "auto", names: [["auto", texts.botEditModeAuto], ["agent:codex/gpt-x", "GPT X"]] });
+  assert.deepEqual(menu("router:default").names.map((option) => option[1]), [texts.botEditModeAuto, "GPT X"], "not a second one with the same name");
+  assert.equal(menu("router:default").value, "router:default", "looking at it changes nothing");
+  assert.deepEqual(menu("router:fast").names[1], ["router:fast", texts.modelFast]);
+  assert.deepEqual(menu("pinned:gemini/pro").names[1], ["pinned:gemini/pro", "pro"], "an AI that is not connected any more");
+  assert.equal(menu("router:default", "agent:codex/gpt-x").names.length, 2);
+});
+
+test("the models in the editor follow an AI that is found later, but not under the finger", () => {
+  class Node extends FakeNode {
+    get options() { return this.all((n) => n.tag === "option"); }
+    querySelector() { return this.action("bot-edit:mode"); }
+  }
+  const body = new Node("div");
+  const document = { createElement: (tag) => new Node(tag), activeElement: null };
+  const state = { dirty: {}, pressedTarget: null };
+  let groups = [];
+  const { page } = pageParts([
+    ...BASICS, "makeModeSelect", "followModes", "makeSelect", "nameControl", "addOptions", "isAutoMode", "modeName", "stableJson", "isRecord", "clearNode"
+  ], {
+    document, state, botEditor: { saved: { mode: "auto" }, draft: { mode: "auto" } }, byId: () => body, modeGroups: () => groups, connectedAgents: () => [], editBot: () => {}
+  });
+  const select = body.appendChild(page.makeModeSelect("auto"));
+  const values = () => select.options.map((option) => option.value).join();
+  const drawn = select.firstChild;
+  page.followModes();
+  assert.equal(select.firstChild, drawn, "nothing new, nothing drawn");
+  groups = [{ label: "Codex", options: [["agent:codex/gpt-x", "GPT X"]] }];
+  document.activeElement = select;
+  page.followModes();
+  assert.deepEqual([values(), state.dirty.page], ["auto", true], "it waits until the list is left");
+  document.activeElement = null;
+  page.followModes();
+  assert.deepEqual([values(), select.value, body.children.length], ["auto,agent:codex/gpt-x", "auto", 1]);
 });
 
 test("the editor always shows the way to full access and what the list of tools does not cover", () => {
@@ -363,7 +521,7 @@ test("the editor always shows the way to full access and what the list of tools 
     const { page, texts } = pageParts([
       ...BASICS, "buildBotEditor", "buildAllowList", "keepCommand", "makeField", "makeSwitch", "addName", "describeControl", "explain", "infoDot", "staysVisible", "makeSelect", "makeText", "nameControl", "safeStr"
     ], {
-      bubbleCount: 0, hasPopover: () => true, STAYS: pageConst("STAYS"), STAYS_LIKE: pageConst("STAYS_LIKE"), AVATAR_IDS: [], byId: () => body, dom: { popupBody: {} },
+      bubbleCount: 0, hasPopover: () => true, STAYS: pageConst("STAYS"), STAYS_LIKE: pageConst("STAYS_LIKE"), AVATAR_IDS: [], byId: () => body, dom: { popupBody: {} }, makeModeSelect: () => page.makeSelect("bot-edit:mode", [], "", () => {}),
       state: { lang: "en", isOwner: true }, teamUi: { open: new Set() }, captureActionFocus: () => () => {},
       botEditor: { slug: "nubi", saved: { access_mode: was }, detail: { soul_editable: true }, draft: { name: "Nubi", access_mode: now, avatar: null, tools_allow: null, skills_allow: null } }
     });

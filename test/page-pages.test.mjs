@@ -179,11 +179,13 @@ test("everything that waits stands in Activity once, and a paired phone is told 
   const parts = { "waits-team": new PageNode("div"), "waits-skills": new PageNode("div") };
   const dom = { tasksConfirmSection: new PageNode("section"), confirmSectionCount: new PageNode("span") };
   const state = { lang: "en", isOwner: true, dirty: {}, tasksById: new Map([[4, { id: 4 }], [5, { id: 5 }]]), evolve: { skills: { pending_confirm: [{}, {}] } } };
+  const asked = [];
   const { page, texts } = pageParts([...BASICS, ...LISTS, "renderWaits"], {
-    ...lists(), state, dom, byId: (id) => parts[id], waitingItems: () => waits, teamRunList: () => [run], isTeamHeld: () => false, runSig: () => "",
+    askWholeRun: (id, of) => asked.push([id, of]), ...lists(), state, dom, byId: (id) => parts[id], waitingItems: () => waits, teamRunList: () => [run], isTeamHeld: () => false, runSig: () => "",
     makeLinkRow: (action) => { const row = new PageNode("button"); row.setAttribute("data-action", action); return row; }
   });
   assert.deepEqual(page.renderWaits().map((task) => task.id), [5], "the question of a part stands in the card of its run");
+  assert.deepEqual(asked, [["r1", run]], "nothing of a plan is cut");
   assert.deepEqual([parts["waits-team"].children.length, parts["waits-skills"].children.length, dom.confirmSectionCount.textContent], [1, 1, "4"]);
   assert.ok(parts["waits-skills"].action("skill-waits:short-replies"));
   state.isOwner = false;
@@ -248,7 +250,7 @@ test("a key that is being typed for an AI stays while live data arrives", () => 
   const box = new PageNode("div");
   let held = true;
   const { page, texts } = pageParts([
-    ...BASICS, ...LISTS, "patchApiProvidersGrid", "aiRows", "aiName", "agentList", "findAiRow", "paintAiState", "buildAiRow", "buildApiProviderCard", "makeTextInput", "keySource",
+    ...BASICS, ...LISTS, "patchApiProvidersGrid", "keptAiRows", "aiRows", "inAiOrder", "aiName", "agentList", "findAiRow", "paintAiState", "buildAiRow", "buildApiProviderCard", "makeTextInput", "keySource",
     "saveProviderDraft", "makeField", "buildProviderActions", "isAiRowHeld", "holdFocus", "apiWorks", "providerButtonText"
   ], {
     ...lists(), state, aiUi: { ...pageConst("aiUi"), failed: {} }, dom: { agentsRouterSection: box }, isCardHeld: () => held, holdsBubble: () => false,
@@ -268,9 +270,20 @@ test("a key that is being typed for an AI stays while live data arrives", () => 
   page.patchApiProvidersGrid(box, page.aiRows(), "");
   assert.notEqual(box.children[0], row);
   assert.equal(key().value, "made-up-key", "and what was typed moves to the new form");
-  state.apiProviders = [];
+
+  // The file with the keys is found broken meanwhile: the server names no AI any more.
+  const typedIn = box.children[0];
+  Object.assign(state, { apiProviders: [], providersVaultError: "line 3" });
   page.patchApiProvidersGrid(box, page.aiRows(), "");
-  assert.equal(box.children.length, 0);
+  assert.deepEqual([box.children[0], key().value], [typedIn, "made-up-key"], "what was typed is not lost");
+  assert.equal(box.querySelector(".ai-state").textContent, texts.aiNotReady, "and it is not called connected");
+  Object.assign(state, { apiProviders: [provider], providersVaultError: null });
+  page.patchApiProvidersGrid(box, page.aiRows(), "");
+  assert.equal(key().value, "made-up-key", "the file was repaired");
+  key().value = "";
+  Object.assign(state, { apiProviders: [], providersVaultError: "line 3" });
+  page.patchApiProvidersGrid(box, page.aiRows(), "");
+  assert.equal(box.children.length, 0, "nothing was typed, so nothing is kept");
 });
 
 test("the AIs that can answer come first, and no row walks away while the page is open", () => {
@@ -280,7 +293,7 @@ test("the AIs that can answer come first, and no row walks away while the page i
     apiProviders: [{ provider: "key", kind: "remote" }, { provider: "local", kind: "local" }]
   };
   const aiUi = { ...pageConst("aiUi"), failed: {} };
-  const { page } = pageParts(["aiRows", "aiName", "agentList", "safeStr", "apiWorks"], { state, aiUi });
+  const { page } = pageParts(["aiRows", "inAiOrder", "aiName", "agentList", "safeStr", "apiWorks"], { state, aiUi });
   const names = () => page.aiRows().map((row) => row.id);
   assert.deepEqual(names(), ["ready", "signed-out", "key", "local", "missing"]);
   state.agents.agents[0] = agent("missing", { installed: true, logged_in: true });
@@ -362,13 +375,16 @@ test("a key file that cannot be read is told on top of the page, also after Look
 test("Settings says nothing about what the server has not told yet, and nothing false", () => {
   const state = { agents: null, apiProviders: [], providersVaultError: null, executor: null };
   const teamUi = { live: null, base: null };
+  let dirtyBot = false;
   const { page, texts } = pageParts([...BASICS, "aiState", "teamState", "runState", "jevState", "jevModeName", "jevExceptions", "connectedAis", "agentList", "apiWorks", "aiName"], {
-    state, teamUi, aiUi: { failed: {} }, isTeamDirty: () => false
+    state, teamUi, aiUi: { failed: {} }, isTeamDirty: () => false, isAnyBotDirty: () => dirtyBot
   });
   assert.deepEqual([page.aiState(), page.teamState(), page.runState(), page.jevState({})], ["", "", "", ""]);
   Object.assign(state, { agents: { agents: [] }, executor: { enabled: false } });
   teamUi.live = { enabled: false };
   assert.deepEqual([page.aiState(), page.teamState(), page.runState(), page.jevState({ jev: { mode: "off" } })], [texts.setAiNone, texts.setOff, texts.setWatching, texts.setOff]);
+  dirtyBot = true;
+  assert.equal(page.teamState(), texts.notSaved, "what was changed in the editor of a bot waits behind this row");
   state.providersVaultError = "broken";
   assert.equal(page.aiState(), texts.setLookAt);
   assert.equal(page.jevState({ jev: { mode: "off", config_error: "broken" } }), texts.setLookAt);
@@ -397,13 +413,20 @@ test("a page for experts can be about another bot than the chat, until another c
 
 test("no JEV mode is shown as chosen as long as nobody knows it", () => {
   const state = { jevModeBusy: false };
-  const { page, texts } = pageParts([...BASICS, "buildJevMode", "jevModeName", "holdFocus", "makeFacts"], { state, document: pageDocument(), JEV_MODES: pageConst("JEV_MODES"), explain: () => new PageNode("p") });
+  const { page, texts } = pageParts([...BASICS, "buildJevMode", "jevModeName", "jevAskName", "holdFocus", "makeFacts"], { state, I18N: { en: pageParts([], {}).texts }, document: pageDocument(), JEV_MODES: pageConst("JEV_MODES"), explain: () => new PageNode("p") });
   const pressed = (mode) => page.buildJevMode(mode, [], "").querySelectorAll("[data-jev-mode]").filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.textContent);
   assert.deepEqual([pressed(""), pressed("shadow")], [[], [texts.setShadow]]);
   assert.ok(page.buildJevMode("shadow", [], "").textContent.includes(texts.jevIsShadow));
-  const own = page.buildJevMode("off", [["review", "enforce"]], "").textContent;
-  assert.ok(own.includes(texts.jevExcept) && own.includes(`review${texts.setEnforce}`), "what has a mode of its own is named");
+  const own = page.buildJevMode("off", [["route-skills", "enforce"], ["new-question", "shadow"]], "").textContent;
+  assert.ok(own.includes(texts.jevExcept) && own.includes(`${texts.jevAsk_route_skills}${texts.setEnforce}`), "what has a mode of its own is named");
+  assert.ok(own.includes(`new-question${texts.setShadow}`), "one that nobody named yet stays as it is");
   assert.ok(page.buildJevMode("", [], "line 3").textContent.endsWith(`${texts.jevUnread}line 3`));
+});
+
+test("one part of the page alone brings the live connection back", () => {
+  const app = asset("app.js");
+  assert.deepEqual([...app.matchAll(/addEventListener\("online", (.*?)\);?\n/g)].map((found) => found[1]), ["connectNow"]);
+  assert.doesNotMatch(app, /sseForbidden|sseAttempt/);
 });
 
 test("a page is not drawn again under a finger that presses a button of it", () => {
