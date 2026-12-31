@@ -70,6 +70,7 @@ pub(crate) mod hosting;
 mod page_files;
 pub(crate) mod phone;
 pub(crate) mod reader;
+mod skill_text;
 pub(crate) mod static_assets;
 pub(crate) mod team;
 
@@ -2587,6 +2588,7 @@ fn is_get_only_evolve_route(path: &str) -> bool {
             | "/api/ui/evolve/jev"
             | "/api/ui/evolve/ontology"
             | "/api/ui/evolve/skills"
+            | skill_text::ROUTE
             | "/api/ui/evolve/cua"
             | "/api/ui/hosting"
             | phone::STATUS
@@ -3251,6 +3253,9 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         }
         ("GET", "/api/ui/evolve/skills") => {
             handle_ui_evolve_slice(home, stream, &query_params, server_token, "skills")
+        }
+        ("GET", skill_text::ROUTE) => {
+            skill_text::handle(home, stream, &query_params, &caller, server_token)
         }
         ("GET", "/api/ui/evolve/cua") => {
             handle_ui_evolve_cua(home, stream, &query_params, server_token)
@@ -14260,6 +14265,7 @@ mod tests {
             ("GET", "/api/ui/evolve/jev", ""),
             ("GET", "/api/ui/evolve/ontology", ""),
             ("GET", "/api/ui/evolve/skills", ""),
+            ("GET", "/api/ui/evolve/skills/text", ""),
             ("GET", "/api/ui/evolve/cua", ""),
             (
                 "POST",
@@ -14325,6 +14331,7 @@ mod tests {
             "/api/ui/evolve/jev",
             "/api/ui/evolve/ontology",
             "/api/ui/evolve/skills",
+            "/api/ui/evolve/skills/text",
             "/api/ui/evolve/cua",
         ] {
             let resp = send_http(
