@@ -250,7 +250,7 @@ test("a key that is being typed for an AI stays while live data arrives", () => 
   const box = new PageNode("div");
   let held = true;
   const { page, texts } = pageParts([
-    ...BASICS, ...LISTS, "patchApiProvidersGrid", "aiRows", "aiName", "agentList", "findAiRow", "paintAiState", "buildAiRow", "buildApiProviderCard", "makeTextInput", "keySource",
+    ...BASICS, ...LISTS, "patchApiProvidersGrid", "keptAiRows", "aiRows", "inAiOrder", "aiName", "agentList", "findAiRow", "paintAiState", "buildAiRow", "buildApiProviderCard", "makeTextInput", "keySource",
     "saveProviderDraft", "makeField", "buildProviderActions", "isAiRowHeld", "holdFocus", "apiWorks", "providerButtonText"
   ], {
     ...lists(), state, aiUi: { ...pageConst("aiUi"), failed: {} }, dom: { agentsRouterSection: box }, isCardHeld: () => held, holdsBubble: () => false,
@@ -270,9 +270,20 @@ test("a key that is being typed for an AI stays while live data arrives", () => 
   page.patchApiProvidersGrid(box, page.aiRows(), "");
   assert.notEqual(box.children[0], row);
   assert.equal(key().value, "made-up-key", "and what was typed moves to the new form");
-  state.apiProviders = [];
+
+  // The file with the keys is found broken meanwhile: the server names no AI any more.
+  const typedIn = box.children[0];
+  Object.assign(state, { apiProviders: [], providersVaultError: "line 3" });
   page.patchApiProvidersGrid(box, page.aiRows(), "");
-  assert.equal(box.children.length, 0);
+  assert.deepEqual([box.children[0], key().value], [typedIn, "made-up-key"], "what was typed is not lost");
+  assert.equal(box.querySelector(".ai-state").textContent, texts.aiNotReady, "and it is not called connected");
+  Object.assign(state, { apiProviders: [provider], providersVaultError: null });
+  page.patchApiProvidersGrid(box, page.aiRows(), "");
+  assert.equal(key().value, "made-up-key", "the file was repaired");
+  key().value = "";
+  Object.assign(state, { apiProviders: [], providersVaultError: "line 3" });
+  page.patchApiProvidersGrid(box, page.aiRows(), "");
+  assert.equal(box.children.length, 0, "nothing was typed, so nothing is kept");
 });
 
 test("the AIs that can answer come first, and no row walks away while the page is open", () => {
@@ -282,7 +293,7 @@ test("the AIs that can answer come first, and no row walks away while the page i
     apiProviders: [{ provider: "key", kind: "remote" }, { provider: "local", kind: "local" }]
   };
   const aiUi = { ...pageConst("aiUi"), failed: {} };
-  const { page } = pageParts(["aiRows", "aiName", "agentList", "safeStr", "apiWorks"], { state, aiUi });
+  const { page } = pageParts(["aiRows", "inAiOrder", "aiName", "agentList", "safeStr", "apiWorks"], { state, aiUi });
   const names = () => page.aiRows().map((row) => row.id);
   assert.deepEqual(names(), ["ready", "signed-out", "key", "local", "missing"]);
   state.agents.agents[0] = agent("missing", { installed: true, logged_in: true });

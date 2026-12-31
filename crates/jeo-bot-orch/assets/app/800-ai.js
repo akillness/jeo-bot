@@ -83,6 +83,10 @@
     if (aiUi.order.length === 0) {
       aiUi.order = rows.slice().sort(function (a, b) { return a.rank - b.rank; }).map(function (row) { return row.key; });
     }
+    return inAiOrder(rows);
+  }
+
+  function inAiOrder(rows) {
     const place = function (row) {
       const at = aiUi.order.indexOf(row.key);
       return at < 0 ? aiUi.order.length : at;
@@ -368,9 +372,23 @@
     return isCardHeld(row) || holdsBubble(row);
   }
 
+  /* While the file with the keys cannot be read, the server names none of the AIs that take a key. A row
+     stays all the same as long as it is in use, or a key is typed in it: that stands nowhere else. */
+  function keptAiRows(list, rows) {
+    if (!state.providersVaultError) return [];
+    return Array.from(list.children).filter(function (row) {
+      const key = row.querySelector("input[type='password']");
+      return !rows.some(function (item) { return item.key === row.getAttribute("data-node-key"); }) && (isAiRowHeld(row) || Boolean(key && key.value));
+    }).map(function (row) { return { key: row.getAttribute("data-node-key"), kept: row }; });
+  }
+
   /* `force`: "all", or the id of the AI that was just saved. A row that is in use shows only its new state. */
   function patchApiProvidersGrid(list, rows, force) {
     const sigOf = function (item) {
+      if (item.kept) {
+        paintAiState(item.kept, { state: "aiNotReady", on: false });
+        return renderedSigs.get(item.kept);
+      }
       const sig = JSON.stringify([
         state.lang, item.state, item.agent || [item.api, aiUi.failed[item.id]], state.isOwner, state.selectedBot, botName(state.selectedBot),
         item.agent ? [state.agentsBusy, state.agents.orca_available] : ""
@@ -389,7 +407,7 @@
     const row = force && force !== "all" ? rows.find(function (item) { return item.id === force; }) : null;
     const node = row ? findAiRow(row.key) : null;
     if (node && !(state.isComposing && node.contains(document.activeElement))) renderedSigs.delete(node);
-    reconcileChildren(list, rows, function (item) { return item.key; }, sigOf, buildAiRow);
+    reconcileChildren(list, inAiOrder(rows.concat(keptAiRows(list, rows))), function (item) { return item.key; }, sigOf, buildAiRow);
   }
 
   function renderAiTools(box) {
