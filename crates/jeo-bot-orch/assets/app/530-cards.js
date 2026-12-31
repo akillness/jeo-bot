@@ -119,7 +119,10 @@
     const sid = String(s.id);
     const box = el("div", "earlier-item");
     box.setAttribute("data-session-card", sid);
-    const row = sessionRow(s, s.task_count > 0 ? tf("aboutTasks", { n: s.task_count }) : "");
+    const count = s.task_count > 0 ? tf("aboutTasks", { n: s.task_count }) : "";
+    const row = sessionRow(s, count);
+    // On the page of one bot its name stands in the title.
+    if (count && topLayer().arg) row.text = count;
     row.key = "earlier:" + sid;
     row.clock = rowTime(s.updated_at);
     row.paused = s.status === "paused";
@@ -151,8 +154,10 @@
     const save = async function () {
       if (!canSave()) return;
       saveBtn.disabled = true;
-      await updateSession(s.id, { title: input.value.trim() });
+      const isSaved = await updateSession(s.id, { title: input.value.trim() });
       saveBtn.disabled = !canSave();
+      // The button is off now and has lost the focus.
+      if (isSaved) goOnAt((s.status === "archived" ? "session-restore:" : "session-pause:") + sid);
     };
     const input = makeText("session-name:" + sid, typed === undefined ? stored() : typed, 120, "", function (text) {
       if (text === stored()) delete state.sessionDrafts[sid];
@@ -196,19 +201,24 @@
     const sid = String(s.id);
     const card = el("div", "link-list");
     card.setAttribute("data-session-card", sid);
-    const change = function (action, label, status) {
-      card.appendChild(makeActRow(action + ":" + sid, t(label), function () { updateSession(s.id, { status: status }); }));
+    const change = function (action, label, status, next) {
+      card.appendChild(makeActRow(action + ":" + sid, t(label), async function () {
+        if (await updateSession(s.id, { status: status })) goOnAt((next || action) + ":" + sid);
+      }));
     };
     card.appendChild(buildSessionName(s));
     if (s.kind === "room") card.appendChild(buildGroupChoices(s));
-    if (s.status === "archived") change("session-restore", "sessionRestore", "active");
+    if (s.status === "archived") change("session-restore", "sessionRestore", "active", "session-archive");
     else {
       if (s.status === "paused") change("session-pause", "sessionResume", "active");
       else change("session-pause", "sessionPause", "paused");
-      change("session-archive", "sessionArchive", "archived");
+      change("session-archive", "sessionArchive", "archived", "session-restore");
     }
     if (state.isOwner) {
-      const remove = makeLossRow("session-delete:" + sid, "del_session:" + sid, "sessionDelete", "sessionConfirmDelete", function () { deleteSession(s.id); });
+      const remove = makeLossRow("session-delete:" + sid, "del_session:" + sid, "sessionDelete", "sessionConfirmDelete", async function () {
+        await deleteSession(s.id);
+        goOnAt("session-filter:" + state.sessionFilter);
+      });
       card.appendChild(remove);
       card.appendChild(explain(remove, t("sessionDelete"), "aboutDeleteNote"));
     }

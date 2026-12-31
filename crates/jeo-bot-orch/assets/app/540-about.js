@@ -47,6 +47,14 @@
     return sess ? String(sess.id) : key;
   }
 
+  /* The button that was pressed is not there any more: the focus goes on at `action`, or at the title. */
+  function goOnAt(action) {
+    if (!state.page) return;
+    flushRender();
+    focusAction(action);
+    if (document.activeElement === document.body) dom.popupTitle.focus({ preventScroll: true });
+  }
+
   /* What the page was about is gone. */
   function leaveAbout() {
     if (!isPage("about")) return;
