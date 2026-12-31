@@ -77,6 +77,11 @@ pub const DOWNLOAD_PAGE: &str = "https://tailscale.com/download";
 const LOGIN_SITE: &str = "https://login.tailscale.com/";
 const MACHINES_PAGE: &str = "https://login.tailscale.com/admin/machines";
 const HTTPS_PAGE: &str = "https://login.tailscale.com/admin/dns";
+/// The two signed webhooks. Slack and Discord call them from the internet.
+const WEBHOOKS: [&str; 2] = [
+    "v1/channels/slack/events",
+    "v1/channels/discord/interactions",
+];
 
 // ---------------------------------------------------------------------------
 // States
@@ -153,6 +158,20 @@ impl PhoneState {
         )
     }
 
+    /// The states that `start` can do something about. For `funnel_on` it depends.
+    const fn can_start(self) -> bool {
+        matches!(
+            self,
+            Self::Ready
+                | Self::HttpsOff
+                | Self::OtherAddress
+                | Self::AddressChanged
+                | Self::AccountChanged
+                | Self::PortMoved
+                | Self::Gone
+        )
+    }
+
     /// The command to copy and the page to open that belong to the state itself.
     fn next_step(self, os: Os) -> (Option<&'static str>, Option<&'static str>) {
         match self {
@@ -182,7 +201,7 @@ pub struct PhoneStatus {
     pub adopt: bool,
     pub old_name: Option<String>,
     pub old_port: Option<u16>,
-    /// The other address of `other_address` and `fixed`.
+    /// The other address of `other_address` and `fixed`. `https_off` keeps it.
     pub other: Option<String>,
     pub platform: Os,
     pub version: Option<String>,
@@ -248,7 +267,8 @@ impl PhoneStatus {
     pub fn objection(&self, name: &str, replace: Option<&str>) -> Option<&'static str> {
         if self.name.as_deref().is_some_and(|now| now != name) {
             Some("name_changed")
-        } else if self.state == PhoneState::OtherAddress && self.other.as_deref() != replace {
+        } else if self.state.can_start() && self.other.is_some() && self.other.as_deref() != replace
+        {
             Some("address_exists")
         } else {
             None
@@ -755,6 +775,13 @@ impl Entry {
             .any(|(_, to)| local_target(to, port).is_some())
     }
 
+    /// Lets the whole internet at the page of JeoBts, not only at its webhooks.
+    fn opens_page(&self, port: u16) -> bool {
+        let is_page = |path: &str| !WEBHOOKS.contains(&path.trim_end_matches('/'));
+        let mut paths = self.targets.iter().filter_map(|t| local_target(&t.1, port));
+        self.funnel && paths.any(is_page)
+    }
+
     /// Nothing but what an earlier name of this computer left behind, and it led to JeoBts.
     fn is_leftover(&self, ports: &[u16]) -> bool {
         let ours = |to: &str| ports.iter().any(|p| local_target(to, *p).is_some());
@@ -877,8 +904,25 @@ fn is_free(port: u16, entries: &[Entry], own: &Own<'_>, around: &Around<'_>) -> 
 
 /// The port that `start` would use.
 fn plan(name: &str, entries: &[Entry], own: &Own<'_>, around: &Around<'_>) -> Option<Plan> {
+    let block = own.config.phone.as_ref();
+    let is_own_old = |b: &&PhoneAccess| {
+        let mut there = entries.iter().filter(|e| e.port == b.https_port);
+        b.made_here
+            && b.host == name
+            && b.local_port != own.port
+            && there.any(|e| e.is_ours(b.local_port))
+    };
+    // The phones keep their address.
+    if let Some(b) = block.filter(is_own_old) {
+        return Some(Plan {
+            port: b.https_port,
+            adopt: false,
+        });
+    }
     let saved = own.config.public_origin.as_deref();
-    let ours = entries.iter().filter(|e| e.is_ours(own.port));
+    let ours = entries
+        .iter()
+        .filter(|e| e.is_ours(own.port) && PHONE_HTTPS_PORTS.contains(&e.port));
     // An entry that leads here is used as it is, the one with the saved address first.
     if let Some(entry) = ours.min_by_key(|e| Some(&*https_origin(name, e.port)) != saved) {
         return Some(Plan {
@@ -886,27 +930,27 @@ fn plan(name: &str, entries: &[Entry], own: &Own<'_>, around: &Around<'_>) -> Op
             adopt: true,
         });
     }
-    let block = own.config.phone.as_ref();
-    let is_own_old = |b: &&PhoneAccess| {
-        let mut there = entries.iter().filter(|e| e.port == b.https_port);
-        b.made_here && b.host == name && there.any(|e| e.is_ours(b.local_port))
-    };
-    let port = match block.filter(is_own_old) {
-        Some(b) => b.https_port,
-        // The saved port first, so that the phones keep their address.
-        None => block
-            .map(|b| b.https_port)
-            .into_iter()
-            .chain(PHONE_HTTPS_PORTS)
-            .find(|port| is_free(*port, entries, own, around))?,
-    };
+    // The saved port first.
+    let port = block
+        .map(|b| b.https_port)
+        .into_iter()
+        .chain(PHONE_HTTPS_PORTS)
+        .find(|port| is_free(*port, entries, own, around))?;
     Some(Plan { port, adopt: false })
 }
 
 /// The same input always gives the same state.
 fn decide(seen: &Seen, own: &Own<'_>, os: Os, around: &Around<'_>) -> PhoneStatus {
     let mut status = PhoneStatus::new(os, own.config.phone.as_ref());
-    let state = work_out(&mut status, seen, own, around);
+    let mut state = work_out(&mut status, seen, own, around);
+    // The owner pressed the button already, whatever for, and only has to agree on that page.
+    let https = seen.net.as_ref().is_ok_and(|net| net.https);
+    if let Some(link) = around.link.filter(|_| state.can_start() && !https) {
+        if !status.adopt {
+            status.link = Some(link.to_string());
+            state = PhoneState::HttpsOff;
+        }
+    }
     status.into_state(state)
 }
 
@@ -968,7 +1012,7 @@ fn work_out(s: &mut PhoneStatus, seen: &Seen, own: &Own<'_>, around: &Around<'_>
         ));
         return PhoneState::UnsafeForward;
     }
-    if let Some(entry) = leading_here.find(|e| e.funnel) {
+    if let Some(entry) = leading_here.find(|e| e.opens_page(own.port)) {
         s.at(name, entry.port);
         s.made_here = entry.is_ours(own.port)
             && block.is_some_and(|b| b.made_here && b.origin() == https_origin(name, entry.port));
@@ -1032,10 +1076,6 @@ fn work_out(s: &mut PhoneStatus, seen: &Seen, own: &Own<'_>, around: &Around<'_>
             s.other = Some(saved.clone());
             return PhoneState::OtherAddress;
         }
-    }
-    if let Some(link) = around.link.filter(|_| !net.https && !s.adopt) {
-        s.link = Some(link.to_string());
-        return PhoneState::HttpsOff;
     }
     match plan {
         Some(_) => PhoneState::Ready,
@@ -1256,16 +1296,9 @@ impl Tailscale {
         let status = self.judge(&memory, &before, &own);
         let may_go_on = match status.state {
             PhoneState::On => return Ok(config),
-            PhoneState::Ready
-            | PhoneState::HttpsOff
-            | PhoneState::OtherAddress
-            | PhoneState::AddressChanged
-            | PhoneState::AccountChanged
-            | PhoneState::PortMoved
-            | PhoneState::Gone => true,
             // A Funnel that the owner switched on by hand is up to the owner.
             PhoneState::FunnelOn => status.made_here,
-            _ => false,
+            state => state.can_start(),
         };
         if !may_go_on || status.objection(ask.name, ask.replace).is_some() {
             return Err(Box::new(status));
@@ -1786,11 +1819,17 @@ mod tests {
             "TCP": { "443": { "HTTPS": true } },
             "Web": { "my-mac.example.ts.net:443": { "Handlers": { "/blog": { "Proxy": "http://127.0.0.1:3000" } } } },
         });
+        // JeoBts itself, but not as the whole address.
+        let app = json!({
+            "TCP": { "443": { "HTTPS": true } },
+            "Web": { "my-mac.example.ts.net:443": { "Handlers": { "/app": { "Proxy": "http://127.0.0.1:4789" } } } },
+        });
         let mut with_blog = mine(443);
         with_blog["Web"]["my-mac.example.ts.net:443"]["Handlers"]["/blog"] =
             json!({ "Proxy": "http://127.0.0.1:3000" });
         for serve in [
             blog,
+            app,
             with_blog,
             json!({ "Foreground": { "s1": mine(443) } }),
             json!({ "TCP": { "443": { "TCPForward": "127.0.0.1:22" } } }),
