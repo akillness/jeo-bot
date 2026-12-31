@@ -15,9 +15,9 @@ jbs ui
 ```
 
 1. Open the address that the terminal shows, normally `http://127.0.0.1:4789`.
-2. Copy the token from the terminal into the field **UI Access Token** and press **Unlock Dashboard**.
+2. Copy the token from the terminal into the field on the page and press the button below it.
 
-This browser then stays signed in for 24 hours, or until you stop JeoBts. `Ctrl+C` in the terminal stops it. It first finishes what it is doing, for up to 20 seconds. A second `Ctrl+C` ends it at once.
+This browser then stays signed in for 24 hours, or until you stop JeoBts. `Ctrl+C` in the terminal stops it. It first finishes what it is doing, for up to 20 seconds. A second `Ctrl+C` ends it at once. On Windows, the first one already does.
 
 If you do not want a new token at every start, use the file that JeoBts makes for this:
 
@@ -72,15 +72,15 @@ The list **Chats** has one row for each bot, each group and each channel in Slac
 
 The field **Search bots and messages** looks through the names and the newest messages. While you search, you can choose **All**, **Bots**, **Groups**, **Channels** or **Archived**.
 
-Below the list stand **Activity**, **Use on your phone** and **Settings**.
+Below the list are **Activity**, **Use on your phone** and **Settings**.
 
 ![The list of chats: a search finds a bot, the filter shows the groups, and a new conversation starts](./assets/ui-list.gif)
 
 ### The Conversation
 
-The head shows who you talk to and what the bot does now. A press on the name opens [About](#about-a-bot-a-group-or-a-channel). The pencil starts a [new conversation](#start-a-new-conversation).
+The head shows who you talk to and what the bot does now. A press on the name opens [About](#about-a-bot-a-group-or-a-channel). In a chat with a bot, the pencil starts a [new conversation](#start-a-new-conversation).
 
-Your messages stand on the right, the answers on the left. While a bot works, you see **Working** and the button **Stop**.
+Your messages are on the right, the answers on the left. While a bot works, you see **Working** and the button **Stop**.
 
 If the host shares your request with the team, each part has its own row with the bot and its state. Afterwards you get one answer. The line below it, for example "3 bots helped", opens [How it was done](#details-and-how-it-was-done).
 
@@ -103,37 +103,37 @@ Write into the field at the bottom. `Enter` sends, `Shift+Enter` starts a new li
 
 **+** beside the field opens [options for your messages](#the--menu).
 
-In a group, only the bots that you call with `@` answer. The names of the bots stand above the field, so one press is enough. In a channel, you talk with your bot alone: nothing goes to Slack or Discord until you choose **Post in #...**. What other people write there does not appear here.
+In a group, only the bots that you call with `@` answer. The names of the bots are above the field, so one press is enough. In a channel, you talk with your bot alone: nothing goes to Slack or Discord until you choose **Post in #...**. What other people write there does not appear here.
 
 ### The First Steps
 
 As long as something is missing, an empty conversation shows **Get started**:
 
 1. **Connect an AI**. Your bots need one to answer.
-2. **Add the starter bots**. Tick the bots you want and press **Add the chosen bots**. Then open **Settings**, **Team**, turn on **Use the team** and press **Save**.
+2. **Add the starter bots**. Press **Choose bots**. All of them are ticked at first. Untick the ones you do not want and press **Add the chosen bots**. Then open **Settings**, **Team**, turn on **Use the team** and press **Save**.
 3. **Talk to Jeo**. Write what you need.
 
 The steps go away when all three are done, or when you press **Hide these steps**.
 
 ## Start a New Conversation
 
-Press the pencil at the top right. The screen is empty, and the bot no longer looks at what you said before. Nothing is stored until you send the first message. Its first line becomes the name of the conversation.
+Open the chat with a bot and press the pencil at the top right. The screen is empty, and the bot no longer looks at what you said before. Nothing is stored until you send the first message. Its first line becomes the name of the conversation.
 
 To go back to an older conversation, press the name of the bot at the top. **Earlier conversations** lists the newest ones, and **Show all** the rest. There you can also rename, pause, archive or delete the open conversation.
 
-Everything you write without the pencil goes into the **First conversation** of the bot.
+If you never press the pencil, everything goes into the **First conversation** of the bot.
 
 ## The + Menu
 
-Everything here has a normal setting. What you change stands above the field as a small label, and **x** takes it away again.
+Everything here has a normal setting. What you change appears above the field as a small label, and **x** takes it away again. You only see what works in the open chat. In a group, for example, that is **Test only** and **Call a bot**.
 
 **For this conversation**
 
 | Option | What it does |
 |---|---|
 | **Change files in a project** | The bot may change files in the folder below. It always asks you before it starts. The send button says **Start**. If the bot may only read, **Set it up** opens the right setting. |
-| **Folder** | The folder of your project, as a whole path that starts with `/`. A paired phone can only choose folders that the bot already has. |
-| **Model** | Which AI answers: **Automatic**, a purpose such as **Fast** or **Thinks longer**, or one certain model. With one certain model the team does not help. |
+| **Folder** | The folder of your project, as a whole path, for example `/Users/me/projects/my-app`. A paired phone can only choose folders that the bot already has. |
+| **Model** | Which AI answers: **Automatic** or one certain model. With one certain model the team does not help. Purposes such as **Fast** or **Thinks longer** are in the list once you have pressed **Use as the default** or **Use all connected AIs** under [AI accounts](#ai-accounts). |
 | **Thinking time** | From **Off** to **Longest**. A longer time can help with hard questions, but you wait longer. |
 | **Always for ...** | Appears after you chose a model or a thinking time. It makes your choice the setting of the bot. A purpose such as **Fast** counts until JeoBts is started again, one certain model stays. |
 
@@ -143,16 +143,16 @@ Everything here has a normal setting. What you change stands above the field as 
 |---|---|
 | **Ask me before it starts** | You see what the bot will do and say yes or no. |
 | **Test only** | No AI is asked and nothing changes. You only see what would happen. |
-| **Without the earlier messages** | The bot does not see what was said before. This stands there only where it works. For the bot that leads the team, use the pencil. |
+| **Without the earlier messages** | The bot does not see what was said before. For the bot that leads the team, use the pencil instead. |
 | **Give it to the team** | Only for the bot that leads the team, and only if it does not [bring in the team](./TEAM.md#hand-over-one-message-yourself) by itself |
 | **Call a bot** | In a group: puts an `@` into your message |
 | **Post in #...** | In a channel: sends your text to Slack or Discord as it is. Everybody there can read it. The send button says **Post**, and `Enter` only starts a new line. |
 
-After you load the page again, files, posting, the team and Reply are off. The model, the thinking time, **Ask me before it starts** and **Test only** stay.
+After you load the page again, changing files, posting, the team, Reply and **Without the earlier messages** are off. The model, the thinking time, **Ask me before it starts** and **Test only** stay.
 
 ## When a Bot Asks You
 
-Before a bot changes files, it asks: "May Dalkak change files for this task?" The card shows the AI, the folder and the task. If the task contains text from other people or from other bots, the card says so. Read such text as information, not as an order.
+Before a bot changes files, it asks: "May @dalkak change files for this task?" The card shows the AI, the folder and the task. If the task contains text from other people or from other bots, the card says so. Read such text as information, not as an order.
 
 | Answer | What happens |
 |---|---|
@@ -162,13 +162,13 @@ Before a bot changes files, it asks: "May Dalkak change files for this task?" Th
 
 Some questions have only the first and the last answer.
 
-You find a question in three places: at its message in the chat, in [Activity](#activity) and in **Details**. If you are in another chat, a line above the message field names the bot. Press **Look** to go there. The same question also stands in the terminal, so you can answer it in either place.
+You find a question in three places: at its message in the chat, in [Activity](#activity) and in **Details**. If you are in another chat, a line above the message field names the bot. **Look** takes you there, or to Activity if several questions wait. You can also answer in the terminal: in `jbs tui`, or with `jbs tasks confirm <id> <n>`.
 
 Your answer counts once, before the start. The bot then does not ask again for each file.
 
 ## The Pages
 
-Everything that is not the conversation opens in one window: at the right side on a computer, from the bottom on a phone. One step back is **<**, `Esc` or the Back button of the browser. **X** or a press beside the window closes it.
+Everything that is not the conversation opens in one window: at the right side on a computer, from the bottom on a phone. `Esc` or the Back button of the browser goes one step back, and so does **<** when you came from another page. **X** or a press beside the window closes it.
 
 If you have changed something and not saved it, the window asks before it closes.
 
@@ -176,7 +176,7 @@ If you have changed something and not saved it, the window asks before it closes
 
 Press the name at the top of the conversation.
 
-- **A bot**: its earlier conversations, the open conversation, what the bot may do, its AI, and **Edit**, **Pause** and **Remove**. Remove asks a second time, because the memory of the bot goes away too.
+- **A bot**: its earlier conversations, the open conversation, what the bot may do, its AI, and the buttons to edit, **Pause** and **Remove** it. Remove asks a second time, because the memory of the bot goes away too.
 - **A group**: its members, how far the bots may go, **Stop the group** and **Remove the group**.
 - **A channel**: what is missing before it works, and the switch **Answer new messages**. While it is on, JeoBts looks for new messages every 15 seconds, or as often as you choose, and the bot answers them in Slack or Discord. **More** has the rest: change or remove the connection, a conversation for one thread, a test message, and what happened lately.
 
@@ -193,7 +193,7 @@ A new bot only reads, unless you choose that it may change files. Full access ca
 
 ### Edit a Bot
 
-Press the name of the bot, then **Edit**.
+Press the name of the bot, then the button with its name, for example **Edit Dalkak**.
 
 | Field | Meaning |
 |---|---|
@@ -208,7 +208,7 @@ Press the name of the bot, then **Edit**.
 | Tools, Skills | Default, only the ones you choose, or none |
 | Extra skill folders | You can only stop using them here. |
 
-A folder must exist. Your home folder itself, hidden folders, `~/Library`, system folders and the folder of JeoBts are refused, also when a link leads there.
+The folder must exist. Your home folder itself, hidden folders, `~/Library`, system folders and the folder of JeoBts are refused, also when a link leads there.
 
 Some things only work in the terminal, for example full access:
 
@@ -247,7 +247,7 @@ The new channel opens afterwards. Press its name and turn on **Answer new messag
 
 Everything you asked a bot to do.
 
-- **Waits for you** stands at the top: questions, plans of the team and skills to approve. Answer them right here.
+- **Waits for you** is at the top: questions, plans of the team and skills to approve. Answer them right here.
 - Below, a search and the list **Show** help you to find older work: **All**, **Working**, **Waiting in line**, **Done**, **Failed**, **Stopped**, only the open bot, or **Team work**.
 - **Stop** ends work that is still going on.
 
@@ -265,29 +265,29 @@ This is the easiest way to JeoBts from your phone. You need the free app Tailsca
 
 1. Press **Use on your phone** below the list.
 2. Press **Connect my phone**. The page tells you if something is missing, and what to do.
-3. Point the camera of the phone at the code. JeoBts opens there and is signed in.
+3. Point the camera of the phone at the code. JeoBts opens there and is signed in. An iPhone or iPad asks first: **Put it on the home screen** or **Just open it here**. [HOSTING.md](./HOSTING.md#iphone-and-ipad) explains the difference.
 
-A code connects one device and is valid for 5 minutes. A new one then appears by itself.
+A code connects one device and is valid for 5 minutes. A new one then appears by itself. After a few codes you press **New code**.
 
 ![Use on your phone: Connect my phone is pressed, a QR code appears, and then the phone is connected](./assets/ui-phone.gif)
 
-Before you press the button, the page says that the name of this computer goes into a public list. That is so for every secure web address. Nobody can open JeoBts with the name alone. If the name tells too much, rename the computer in Tailscale first.
+Before you press the button, the page says that the name of this computer goes into a public list. That is so for every secure web address, and it cannot be taken back. Nobody can open JeoBts with the name alone. If the name tells too much, rename the computer in Tailscale first.
 
-Later the same page shows **Your devices**. **Remove** signs a device out at once. **Switch phone access off** closes the address for all of them.
+Later the same page shows **Your devices**. **Remove** asks a second time and then signs the device out at once. **Switch phone access off** closes the address for all of them.
 
 **Other ways to connect** has the rest: the address of another tunnel, a pairing code to type, how many days a device stays signed in, and what runs in the background. [HOSTING.md](./HOSTING.md) explains all of it. In the terminal, `jbs mobile` does the same as the button.
 
 ### Settings
 
-**Settings** lists the pages below. Each row also says how things are, for example "OpenAI Codex is connected".
+**Settings** lists the pages below. Each row also says how things are, for example "OpenAI Codex is connected". The last row, **Sign out**, signs this browser out.
 
 #### AI Accounts
 
 One row for each AI, the connected ones first. Press a row to open it.
 
 - For an AI with a sign-in of its own, such as Codex or Claude Code, the row shows the command for the terminal. Run it, come back and press **Look again**.
-- For an AI with a key, choose where the key is: saved in JeoBts, or in an environment variable. A saved key stays on this computer and is never shown again. **Test** asks the AI once.
-- An AI on this computer, such as Ollama, needs no key.
+- For an AI with a key, choose where the key is: saved in JeoBts, or in an environment variable. Press **Save**. A saved key stays on this computer and is never shown again. **Test** asks the AI once.
+- An AI on this computer, such as Ollama, needs no key. Check its address and press **Save**.
 
 **Use as the default** makes an AI the first choice for all bots that are set to **Automatic**. **Use for ...** gives it to the open bot only. **Use all connected AIs** lets JeoBts choose among them.
 
@@ -312,7 +312,7 @@ Shows whether the page is connected, how many tasks run right now, and how many 
 
 #### For Experts
 
-JeoBts works well without these four pages.
+JeoBts works well without these four pages. On the first three you choose at the top which **Bot** you look at.
 
 **Skills**: ways of working that a bot suggests to keep. None is used before you tick **I have looked at it myself** and press **Approve**. Skills that were set aside can be restored.
 
@@ -345,7 +345,7 @@ An **i** beside a word explains it. Press it, and a bubble opens. Press it again
 
 ## Keys
 
-The number keys work while no field is being written in. On a computer, `Esc` leaves the message field.
+The number keys work while you are not writing in a field. On a computer, `Esc` leaves the message field.
 
 | Key | What it does |
 |---|---|
@@ -384,9 +384,9 @@ These things need the computer that runs JeoBts:
 
 These pages say so at the top: "You can look here. Changes need the computer that runs JeoBts." If skills wait for you, Activity only shows how many there are.
 
-On the phone, **Use on your phone** is called **This phone**. It shows how long the phone stays signed in, how to put JeoBts on the home screen, and **Remove this phone**.
+On the phone, **Use on your phone** is called **This phone**. It shows how long the phone stays signed in, how to put JeoBts on the home screen, and **Remove this phone**. **Sign out** in the settings removes the phone too. You then need a new code from the computer.
 
-If the computer sleeps or Tailscale is off, the page says what it knows and connects again by itself.
+If the phone cannot reach JeoBts, the page says what to check, for example whether the computer is awake. It connects again by itself.
 
 ## What the Page Stores
 
@@ -400,7 +400,7 @@ Your chats are stored on the computer that runs JeoBts, not in the browser. The 
 | Text that you have typed but not sent, with its options | You close the tab or sign out |
 | The look of the page (texts of the buttons, pictures), so that it opens while the computer is away | The next version replaces it |
 
-Keys, tokens and answers of the bots are never stored there.
+Your access token, the keys of your AIs and the answers of the bots are never stored there.
 
 ## Where Is ... Now?
 
@@ -460,7 +460,7 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `GET /api/ui/state` | Current state (bots, defaults, queue summary, runtime flags). Only the owner at this computer also gets `phone_needs_look`: `true` when phone access has a problem. |
 | `GET /api/ui/tasks` | Lists tasks with optional `?bot=<slug>&state=<state>&limit=<n>` filters. |
 | `GET /api/ui/tasks?conversation=<id>` | The tasks and team runs of one conversation, the newest first. See [below](#messages-of-one-conversation). |
-| `GET /api/ui/tasks/<id>` | Fetches task detail and correlated event history. |
+| `GET /api/ui/tasks/<id>` | Fetches task detail and correlated event history. While a task waits for an answer, `confirm_card` holds the facts for the question (kind, bot, agent, model, folder, text from a channel or from other bots), next to the English `confirm_question`. |
 | `POST /api/ui/tasks` | Enqueues a new task (`201` with `task`), or starts a team run when the host takes the message to the team (`202` with `run`); honors `MAX_TASK_QUEUE_DEPTH = 64`, dry-run floor, router `--model` rejection, and confirmation risk gate. |
 | `POST /api/ui/tasks/<id>/confirm` | Executes an atomic `BEGIN IMMEDIATE` confirmation choice (`choice_index` is 0-based on the REST wire; Web UI buttons, CLI `tasks confirm`, and TUI `/confirm` all display 1-based `[1]`/`[2]`/`[3]` labels). |
 | `POST /api/ui/tasks/<id>/cancel` | Cancels a non-terminal task. |
@@ -469,7 +469,7 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `POST /api/ui/bots/<slug>/reset-chat` | Hides the older messages of the first conversation until JeoBts restarts. Nothing is deleted. |
 | `GET /api/ui/evolve/overview` | Aggregated self-evolving snapshot (JEV routing trace, bulkhead/circuit-breakers, RTK savings, idle P2 eval, ontology drift & ring-16 snapshots, `kg.db` vs `256 MiB`, `NeedsConfirm`/quarantined skills, CUA gate). Optional `?bot=<slug>`. |
 | `POST /api/ui/evolve/jev/mode` | CSRF-protected live JEV mode toggle (`off\|shadow\|advisory\|enforce`) updating `jev.json` and emitting SSE `evolve_update`. |
-| `GET /api/ui/orch` | Everything for the list in one answer (`orch`, `backends`, `sessions`, `channels`, `rooms`, `ingress_paths`). |
+| `GET /api/ui/orch` | The conversations, channels, groups and the team in one answer (`orch`, `backends`, `sessions`, `channels`, `rooms`, `team`, `ingress_paths`). The bots are in `GET /api/ui/state`. |
 | `POST /api/ui/bots` | Creates a bot (`readonly` or `worktree-write`; `full` over HTTP returns `403`). Without a `slug` it is made from the name, and a number is added if that one is taken (`bot`, `bot-2`). A `slug` that you sent and that is taken answers `409`; an answer about the slug has `field` and `reason`. |
 | `POST /api/ui/bots/<slug>/pause` · `/remove` | Pauses/resumes or removes a bot (`409` if referenced by channels or sessions). Removing the host turns the team off. Removing a bot that has led team runs deletes those runs, even if another bot is the host now. The page says so before it asks a second time. |
 | `GET\|POST /api/ui/sessions` | Lists or creates persistent `bot_sessions` (`direct\|room\|discord\|slack`). |

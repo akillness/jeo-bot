@@ -15,7 +15,7 @@ You need a working sign-in or API key first. If you have none yet, run `jbs logi
 ### In the Web UI
 
 1. Run `jbs ui` and open the address it prints.
-2. Press **+** next to **Chats** and choose **Add a bot**. Under **Starter bots**, tick the bots you want and press **Add the chosen bots**. If you have no host bot yet, include Jeo.
+2. Press **+** next to **Chats** and choose **Add a bot**. Under **Starter bots**, tick the bots you want and press **Add the chosen bots**. In a new JeoBts, all of them are ticked already. If you have no host bot yet, include Jeo.
 3. Open **Settings**, then **Team**. The key `9` opens it too.
 4. Turn on **Use the team** and press **Save**.
 5. Type a request under **Try it** and press **Show who takes it**. Nothing runs yet. You see which bot would get the work, and why.
@@ -66,7 +66,7 @@ To see the steps without calling an AI model, add `--dry-run`.
 
 Starter bots are normal bots. You can rename them, change their text, or remove them from the team. A bot that already exists keeps its settings when you install the starter bots again. For Korean names, use `jbs team templates install --all --korean`.
 
-You can also use your own bots. A team can have up to 16 worker bots. The host bot cannot be a worker bot at the same time.
+You can also use your own bots: choose them on the page **Team** under **Add one of your bots**. A team can have up to 16 worker bots. The host bot cannot be a worker bot at the same time.
 
 ## What Happens to a Request
 
@@ -200,7 +200,7 @@ A starter bot such as Dalkak is read-only and has no project folder. Its own fol
 
 1. On the page **Team**, open Dalkak and turn on **May change files**. The page **Edit Dalkak** opens at the setting that is missing. A paired device shows only a note, because it cannot change bots.
 2. Under **Access**, choose that it may change files. Under **Project folder for code**, enter your folder, for example `~/projects/my-app`. Save.
-3. Go back to **Team** and save there too.
+3. Saving takes you back to **Team**. Save there too.
 
 **On the command line**, put your own folder into the first command:
 
@@ -289,6 +289,18 @@ These limits are fixed:
 
 An extra try happens only when a bot gives no usable answer, for example an empty one, or when its sign-in or provider has trouble.
 
+**Limits and planning** also decides how the team works:
+
+| Setting | At first | What it does |
+|---|---|---|
+| **Who gets the work** | The best fit, then the least busy | The same four choices as in a [group](#groups) |
+| **Who splits the request** | The host bot writes a plan | The other choice only splits lists, without a model. Then no part can change files |
+| **The host writes one final answer from the parts** | On | Off: you get the answers of the parts one after another |
+| **The host steps in when no bot can take a part** | On | Off: nobody does such a part |
+| **Bots remember what they did for the team** | Off | Off keeps text from web pages and other bots out of their long-term memory |
+
+Under **Advanced**, **Instructions**, you can tell the host bot in your own words what to keep in mind, **For the plan** and **For the final answer**. For example: "at most ten lines".
+
 ## JEV, an Optional Second Opinion
 
 JEV is a small decision service that can run on your computer. The team can ask it which bot fits a request, and whether a request holds one job or several.
@@ -314,6 +326,8 @@ The team has its own JEV switch. It does not depend on the page **JEV** in the s
 
 **Where your data goes.** JeoBts sends JEV a shortened version of the request, plus the job titles and "Ask this bot when" texts of the bots. If a bot has neither, its name and description are sent. Passwords, keys and personal data that JeoBts recognizes, such as email addresses, are removed first, and file paths are cut off. The address of JEV must be on this computer. If you set up your JEV service to use an online model, that service sends the request on to that model. If you do not want that, choose `off`.
 
+Below a certain confidence, an answer of JEV does not count. At first this is 45%. You can change it with **Lowest JEV confidence that counts (%)**.
+
 For the technical side, see [Self-Evolving Architecture](./SELF_EVOLVING.md).
 
 ## Correct a Pick, Read the Report
@@ -324,7 +338,7 @@ If the wrong bot got a part, say so. Open the page [How it was done](#why-was-th
 jbs team report
 ```
 
-The report shows how often JEV and the word rules picked the same bot, and how often each was right in the parts you corrected. Agreeing is not being right: only your corrections show who was right.
+In the Web UI, you find the same report on the page **Team** under **Advanced**, **How well the picks work**. It shows how often JEV and the word rules picked the same bot, and how often each was right in the parts you corrected. Agreeing is not being right: only your corrections show who was right.
 
 You can also check the picks with a list of your own requests. Write a text file with one request per line: the expected bot, a tab, then the request.
 
@@ -465,7 +479,7 @@ There is one more safety rule for Discord and Slack. A person in a channel may w
 | "No AI is connected" | Nothing is signed in, there is no API key and no local model. Run `jbs login`, or press **Connect an AI** on the page **Team** |
 | "The router does not use the connected AI" | You are signed in, but `router.json` does not name that AI. Run the command that `jbs team` shows, for example `jbs provider select codex-cli`, or press **Choose an AI** on the page **Team** |
 | The coder writes text and changes no files | It may not change files, or **Who splits the request** is set to split only lists. See [Before Files Change](#before-files-change) |
-| The coder cannot find your project | It works in another folder, or the folder was renamed. Set yours under **Project folder for code** on the page **Edit** of the bot, or with `jbs edit <bot> --coding-workspace <folder>` |
+| The coder cannot find your project | It works in another folder, or the folder was renamed. Set yours under **Project folder for code** where you edit the bot, or with `jbs edit <bot> --coding-workspace <folder>` |
 | The work stands still | It probably waits for you. Look at the page **Activity** under **Waits for you**, or run `jbs team show <run> --wait` |
 | "nothing was changed, because this project folder cannot be used" | The project folder of the coder was moved, renamed or deleted. Set the right one with `jbs edit <bot> --coding-workspace <folder>`, then ask again |
 | "it could not start, so nothing was changed" | The bot was signed out, or one of its settings no longer fits. Check with `jbs auth status`, sign in with `jbs login`, then ask again |
