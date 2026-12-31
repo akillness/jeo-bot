@@ -86,7 +86,7 @@
       state.evolve = res.data;
       evolveError = "";
       state.lastEvolveAt = Date.now();
-      scheduleRender({ sidebar: true, topbar: true, jev: true, skills: true, ontology: true, cua: true });
+      scheduleRender({ sidebar: true, topbar: true, chat: true, team: true, jev: true, skills: true, ontology: true, cua: true });
     })();
     state.evolveInFlight = p;
     state.evolveInFlightBot = targetBot;
@@ -142,7 +142,7 @@
     await loadEvolveAgain();
   }
 
-  async function submitOntologyRollback(botSlug, version, key) {
+  async function submitOntologyRollback(botSlug, version, key, name) {
     if (state.evolveBusy.has(key)) return;
     state.evolveBusy.add(key);
     renderOntologyView();
@@ -155,7 +155,7 @@
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderOntologyView(); return; }
-    showToast(t("evolveToastRollback") + version, "success");
+    showToast(tf("evolveToastRollback", { name: name }), "success");
     await loadEvolveAgain();
   }
 

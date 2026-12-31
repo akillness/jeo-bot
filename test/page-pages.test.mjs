@@ -429,6 +429,79 @@ test("no JEV mode is shown as chosen as long as nobody knows it", () => {
   assert.ok(page.buildJevMode("", [], "line 3").textContent.endsWith(`${texts.jevUnread}line 3`));
 });
 
+/* The pages for experts, drawn with made-up answers of the server. */
+const EXPERT = [
+  ...BASICS, "makeDetails", "tipWord", "makeDetailBlock", "hashOrNothing", "makeFacts", "makeFold", "knownText", "toneLine", "unique", "formatBytes", "holdFocus",
+  "buildSkillList", "buildSkillDetails", "signedPercent", "stateName", "stateNamed", "wentBackTo", "buildSnapshotRow", "buildViolations", "buildMemoryState", "buildMemoryDetails",
+  "buildEventRow", "buildEventList", "buildJevAnswer", "jevSaid", "buildBreakers", "buildDecisions", "buildReceipts", "jevAskName", "stopWhy", "buildStops", "buildScreenDetails"
+];
+function expertPage(lang) {
+  const parts = pageParts(EXPERT, {
+    ...lists(), I18N: { en: pageParts([], {}).texts }, state: { lang, expandedHashes: new Set(), evolveBusy: new Set(), pendingRollbackConfirmKey: null },
+    withTip: (node, _name, tip) => { node.setAttribute("tip", tip); return node; }, makeHashPill: (hash) => Object.assign(new PageNode("button"), { text: hash.slice(0, 8) }),
+    teamUi: { open: new Set() }, JEV_TONES: pageConst("JEV_TONES"), JEV_GATES: pageConst("JEV_GATES"), chatTime: (at) => (at ? "17:10" : "")
+  }, lang);
+  return parts;
+}
+/* What is read without opening a fold. */
+const openText = (node) => (node.tag === "details" ? node.children[0].textContent : node.children.length === 0 ? node.textContent : node.children.map(openText).join(" "));
+
+test("the pages for experts speak plainly, and what only the program knows is in a closed fold", () => {
+  const SKILL = { name: "Kurz", description: "Tok", state: "active", origin: "auto_learned", revision: 2, decayed_score_milli: 910, content_sha256: "ab".repeat(32) };
+  const SAVED = [{ version: 4, label: "rollback-to-v2-0a1b2c3d" }, { version: 2, label: "" }, { version: 1, label: "v1-bootstrap" }];
+  const RAW = /_|\b(P[0-2]|SHA|D3|CUA|opt|tier|drift|blocked|[0-9a-f]{8})\b/i;
+  for (const lang of ["en", "ko"]) {
+    const { page, texts } = expertPage(lang);
+    const said = [
+      page.buildSkillList([SKILL]), page.buildSkillDetails([SKILL], {}),
+      page.buildMemoryState({ entities: 18, relations: 13 }, false, 0), page.buildMemoryState({ entities: 0 }, true, 91),
+      page.buildViolations([{ kind: "required_provenance", detail: "rel-1" }, { kind: "required_provenance", detail: "rel-2" }]),
+      page.buildMemoryDetails({ active_types: 8, violations: [] }, {}, [{ kind: "domain_range", detail: "rel-3" }], [{ version: 1, label: "v1-bootstrap", conservative_verdict: "unchecked" }]),
+      ...SAVED.map((snap) => page.buildSnapshotRow(snap, SAVED, "jeo")),
+      page.buildJevAnswer("evaluate-run", { verdict: "needswork", backend: "local_qev_gateway", lane: "P2", latency_ms: 38 }, "x"),
+      page.buildBreakers([{ backend: "local_direct_llama", state: "half_open", consecutive_failures: 3 }]),
+      page.buildStops([{ action: "double_click", stage: "opt_in", tier: "blocked", reason: "browser/CUA execution is disabled by default (opt-in required)", created_at: "x" }], true),
+      page.buildScreenDetails({}, [{ action: "click", stage: "opt_in", tier: "blocked", reason: "opt-in required", receipt_sha256: "cd".repeat(32) }])
+    ].map(openText);
+    for (const text of said) {
+      assert.doesNotMatch(text, RAW, `${lang}: ${text}`);
+      if (lang === "ko") assert.doesNotMatch(text.replace(/JEV|Kurz|Tok|Llama|ms/g, ""), /[A-Za-z]/, text);
+    }
+    assert.ok(said[4].includes(texts.evOddMany.replace("{text}", texts.evOdd_required_provenance).replace("{n}", 2)), "the same problem is said once");
+    const second = texts.evStateNumber.replace("{n}", 2);
+    assert.ok(said[6].includes(texts.evStateBack.replace("{name}", second)) && said[7].includes(second) && said[8].includes(texts.evStateStart));
+    assert.equal(page.stateNamed(4, SAVED), second, "one that went back is the other one");
+    // The words of the program are not gone, and each one is explained.
+    const fold = page.buildScreenDetails({}, [{ action: "click", stage: "opt_in", tier: "blocked", reason: "opt-in required", receipt_sha256: "cd".repeat(32) }]);
+    assert.ok(!fold.open);
+    for (const word of ["opt_in", "blocked", "opt-in required", "cdcdcdcd"]) assert.ok(fold.textContent.includes(word), word);
+    const tips = fold.all((n) => n.getAttribute?.("tip")).map((n) => n.getAttribute("tip"));
+    assert.ok(tips.includes("evTipStage") && tips.includes("evTipTier"), tips.join());
+  }
+});
+
+test("an answer of JEV says what it said about the work, and never that somebody is asked when nobody is", () => {
+  const { page, texts } = expertPage("en");
+  const words = (op, more, receipts = []) => page.buildDecisions([{ op, backend: "api", ...more }], receipts).all((n) => /^badge /.test(n.className ?? "")).map((n) => n.textContent);
+  assert.deepEqual(words("gate-tool", { verdict: "needs_confirm" }), [texts.evSaid_needs_confirm]);
+  assert.deepEqual(words("evaluate-run", { verdict: "needs_confirm" }), [], "the program notes this word for every question");
+  assert.deepEqual(words("route-skills", { verdict: "unavailable" }), [texts.evSaid_unavailable]);
+  const receipt = { action: "evaluate-run", detail: { verdict: "pass", receipt_sha256: "f5" } };
+  assert.deepEqual(words("evaluate-run", { verdict: "needs_confirm", receipt_sha256: "f5" }, [receipt]), [texts.evSaid_pass], "the receipt knows more");
+});
+
+test("a step on the screen that was stopped says why, and not once more what stands above it", () => {
+  const { page, texts } = expertPage("en");
+  const why = (entry, enabled = true) => page.buildStops([{ action: "click", ...entry }], enabled).all((n) => n.className === "ev-about").map((n) => n.textContent);
+  assert.deepEqual(why({ stage: "opt_in" }, false), []);
+  assert.deepEqual(why({ stage: "opt_in" }), [texts.evWhy_opt_in]);
+  assert.deepEqual(why({ stage: "risk_policy", needs_confirm: true }), [texts.evWhyAsk]);
+  assert.deepEqual(why({ stage: "tool_gate", reason: "action 'drag' is not in allowed_actions" }), [texts.evWhyNotListed]);
+  assert.deepEqual(why({ stage: "tool_gate", reason: "action rate budget exceeded" }), [texts.evWhyTooFast]);
+  assert.deepEqual(why({ stage: "tool_gate", reason: "agent may not" }), [texts.evWhy_tool_gate]);
+  assert.deepEqual(why({ stage: "new_gate", reason: "The new gate said no" }), ["The new gate said no"], "a reason nobody named yet stays as it is");
+});
+
 test("one part of the page alone brings the live connection back", () => {
   const app = asset("app.js");
   assert.deepEqual([...app.matchAll(/addEventListener\("online", (.*?)\);?\n/g)].map((found) => found[1]), ["connectNow"]);
