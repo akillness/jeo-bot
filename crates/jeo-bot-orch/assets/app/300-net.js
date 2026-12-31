@@ -1,8 +1,21 @@
+  /* --- Requests ---
+     A computer that sleeps, or a phone whose Tailscale is off, gives no answer at all, and no error
+     either. So a question waits this long and no longer. A change may take minutes, so it has no fixed
+     limit: when the connection is lost for good, giveUpChanges() ends it. */
+  const ANSWER_WAIT_MS = 8000;
+  const REFRESH_WAIT_MS = 60000;
+  const CHANGE_CHECK_MS = 3000;
+  const MESSAGE_PATHS = /^\/api\/ui\/(tasks|code|team\/run|rooms\/[^/]+\/post|sessions\/[^/]+\/dispatch)$/;
+  // The changes that are on their way: AbortController -> since when, and the message if it is one.
+  const openChanges = new Map();
+
+  /* `limit`: another time to wait, in ms. `stop`: an AbortController of the caller. */
   async function apiFetch(path, options) {
     const opts = options || {};
     const method = (opts.method || "GET").toUpperCase();
+    const isChange = method !== "GET" && method !== "HEAD";
     const headers = { Accept: "application/json" };
-    if (method !== "GET" && method !== "HEAD" && path !== "/api/ui/auth" && path !== "/api/ui/pair") {
+    if (isChange && path !== "/api/ui/auth" && path !== "/api/ui/pair") {
       headers["X-Jeo-Csrf-Token"] = readCsrfToken();
     }
     let body = undefined;
@@ -10,23 +23,36 @@
       headers["Content-Type"] = "application/json";
       body = JSON.stringify(opts.body);
     }
+    const stop = opts.stop || new AbortController();
+    const limit = opts.limit || (isChange ? 0 : (/[?&]refresh=1/.test(path) ? REFRESH_WAIT_MS : ANSWER_WAIT_MS));
+    const timers = limit ? [window.setTimeout(function () { stop.abort(); }, limit)] : [];
+    const wasOffline = isPhoneOffline();
+    const message = isChange && MESSAGE_PATHS.test(path) ? sentMessage(path, opts.body || {}) : null;
+    if (isChange) {
+      openChanges.set(stop, { at: Date.now(), message: message });
+      // Whoever only waits for the answer to a change would never learn that nobody is there.
+      timers.push(window.setTimeout(function () { checkConnection(stop); }, CHANGE_CHECK_MS));
+    }
     let res = null;
+    let data = {};
     try {
       res = await fetch(path, {
         method: method,
         credentials: "same-origin",
         headers: headers,
-        body: body
+        body: body,
+        signal: stop.signal
       });
-    } catch (_err) {
-      return { ok: false, status: 0, data: { error: t("networkError") } };
-    }
-    let data = null;
-    try {
       const text = await res.text();
-      data = text ? JSON.parse(text) : {};
+      try { data = text ? JSON.parse(text) : {}; } catch (_err) { data = {}; }
     } catch (_err) {
-      data = {};
+      if (isChange) checkConnection();
+      if (message && !wasOffline) keepUnsure(message);
+      const why = wasOffline ? "phoneNoNet" : (message ? "phoneMaybeSent" : "networkError");
+      return { ok: false, status: 0, data: { error: deviceText(why) } };
+    } finally {
+      timers.forEach(function (timer) { window.clearTimeout(timer); });
+      openChanges.delete(stop);
     }
     // Another sign-in replaced this one, or its token is gone from storage.
     if (res.status === 403 && data && data.error === "invalid_or_missing_csrf_token" && state.authenticated) {
@@ -35,19 +61,32 @@
     return { ok: res.ok, status: res.status, data: data };
   }
 
+  /* Nobody has answered for long enough: what is still being sent counts as lost. */
+  function giveUpChanges() {
+    Array.from(openChanges.keys()).forEach(function (stop) { stop.abort(); });
+  }
+
   function extractErrMsg(data, status) {
     if (data && typeof data === "object") {
       if (data.error === "owner_session_required") return t("hostOwnerOnly");
       if (data.error === "public_address_not_saved") return t("hostNoAddress");
       if (data.error === "invalid_host") return t("hostWrongAddress");
       if (isTaskGone({ status: status, data: data })) return t("taskGone");
+      if (PHONE_I18N.en["phoneErr_" + data.error]) return t("phoneErr_" + data.error);
       if (typeof data.error === "string" && data.error) return data.error;
       if (typeof data.message === "string" && data.message) return data.message;
+      // JeoBts always says why. These answers come from what stands in front of it.
+      if (status >= 502 && status <= 504) return t("phoneNoJbs");
+      if (status === 403) return deviceText("phoneOtherAccount");
     }
     return t("toastLoadFailed") + " (" + status + ")";
   }
 
   function closeSse() {
+    if (net.openTimer !== null) {
+      window.clearTimeout(net.openTimer);
+      net.openTimer = null;
+    }
     if (state.sseRetryTimer !== null) {
       window.clearTimeout(state.sseRetryTimer);
       state.sseRetryTimer = null;
@@ -111,7 +150,6 @@
     state.isComposing = false;
     state.providersRenderDeferred = false;
     state.lastSseActivityAt = 0;
-    state.sseForbidden = false;
     clearDirtyFlags();
     state.csrfToken = "";
     state.bots = [];
@@ -196,34 +234,32 @@
     renderAll(false);
   }
 
+  /* `errorText`: the session has ended. A refused sign-in is reported by the forms. */
   function showAuthOverlay(errorText) {
     state.authenticated = false;
     storeCsrfToken("");
     clearHosting();
-    applyPairingScreen();
     closeSse();
+    endLoss("auth");
     dropBotEdits();
     closeBubble();
     showChat();
-    updateSseBadge("auth");
-    // A refused sign-in is reported by the forms; a reason given here means the session ended.
-    hostingUi.pairError.textContent = errorText ? t("hostSignInAgain") : "";
-    hostingUi.pairError.hidden = !errorText;
-    if (errorText) {
-      dom.authError.textContent = t("hostSignInAgain");
-      dom.authError.hidden = false;
-    } else {
-      dom.authError.textContent = "";
-      dom.authError.hidden = true;
-    }
+    signIn.why = errorText ? (isLocalAddress() ? "hostSignInAgain" : deviceKey("phoneRemoved")) : "";
+    showPairError(signIn.why);
+    dom.authError.textContent = signIn.why ? t(signIn.why) : "";
+    dom.authError.hidden = !signIn.why;
+    signIn.screen = hostingUi.usePairing ? "code" : "token";
     dom.authOverlay.hidden = false;
+    applyPairingScreen();
     syncModalInert();
     window.setTimeout(focusSignIn, 20);
   }
 
   function hideAuthOverlay() {
     state.authenticated = true;
-    state.sseForbidden = false;
+    // Whoever is signed in needs no code. It stays good for another device.
+    Object.assign(signIn, { screen: "", code: "", sent: "", why: "", copied: false, here: false, tries: 0 });
+    showPairError("");
     dom.authError.hidden = true;
     dom.authError.textContent = "";
     dom.authOverlay.hidden = true;
@@ -402,6 +438,8 @@
       applyAriaLabels();
       lockPage();
     }
+    // Only the answer about the state says who is asking.
+    if (typeof payload.is_owner === "boolean") notePhoneState(payload);
     if (payload.router && typeof payload.router === "object") state.router = payload.router;
     if (payload.executor && typeof payload.executor === "object") state.executor = payload.executor;
     if (Array.isArray(payload.thinking_levels) && payload.thinking_levels.length > 0) {

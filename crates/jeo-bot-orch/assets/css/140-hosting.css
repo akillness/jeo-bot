@@ -1,160 +1,193 @@
 /* ===== Devices & hosting: begin ===== */
-.pair-code-input {
-  font-size: 18px;
-  letter-spacing: 0.08em;
-  text-align: center;
-  text-transform: uppercase;
+/* The page "hosting", and what it shares with the page "phone": the code, a command, a list of steps. */
+#hosting-section {
+  display: flex;
+  flex-direction: column;
+  gap: 26px;
 }
 
-.pair-name-input {
-  width: 100%;
-  padding: 9px 11px;
-}
-
-.hosting-card .section-label {
-  margin-top: 8px;
-  padding-top: 14px;
-  border-top: 1px solid var(--border);
-}
-
-.hosting-card .form-hint {
-  font-size: 12.5px;
-  line-height: 1.5;
+.hosting-part {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
 }
 
 .hosting-form {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
+  align-items: flex-end;
+  gap: 8px;
 }
 
-.hosting-input-row,
-.hosting-actions {
+.hosting-form .team-field {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.hosting-form .btn {
+  min-height: 36px;
+}
+
+.hosting-days {
+  width: 88px;
+}
+
+.hosting-actions,
+.phone-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 
-.hosting-input-row .text-input {
-  flex: 1 1 200px;
-  min-width: 0;
-}
-
-.hosting-input-row .hosting-ttl {
-  flex: 0 0 72px;
-}
-
-.hosting-command {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 6px 6px 12px;
-  background: var(--bg-muted);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-}
-
-.hosting-command code,
-.hosting-link {
-  min-width: 0;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  overflow-wrap: anywhere;
-}
-
-.hosting-pair {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 16px;
-}
-
-.hosting-qr {
-  width: 188px;
-  height: 188px;
-  border-radius: var(--radius-sm);
-}
-
-.hosting-pair-info {
-  flex: 1 1 200px;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.hosting-code {
-  font-family: var(--font-mono);
-  font-size: 24px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  user-select: all;
-}
-
-.hosting-devices {
+.hosting-arrived {
   margin: 0;
-  padding: 0;
-  list-style: none;
+  font-size: 16px;
+  font-weight: 700;
 }
 
-.hosting-device {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 8px 0;
-}
-
-.hosting-device + .hosting-device {
-  border-top: 1px solid var(--border);
-}
-
-.hosting-device-info {
-  min-width: 0;
-}
-
-.hosting-device-name {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  font-size: 13.5px;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-
-.hosting-switch {
-  align-items: flex-start;
-  font-size: 13px;
-  white-space: normal;
+.hosting-guide {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-surface);
 }
 
 .hosting-guide summary {
-  padding: 6px 0;
-  font-size: 13px;
+  padding: 12px 14px;
+  font-size: 14.5px;
   font-weight: 600;
   cursor: pointer;
 }
 
-.hosting-guide ol {
-  margin: 0 0 8px;
-  padding-left: 20px;
+.hosting-guide .phone-steps {
+  padding: 0 14px 14px;
+}
+
+.command-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 6px 6px 14px;
+  background: var(--bg-muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+}
+
+.command-row code,
+.code-link {
+  min-width: 0;
+  font-family: var(--font-mono);
   font-size: 13px;
-  line-height: 1.6;
-  color: var(--text-secondary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.command-row .btn {
+  flex-shrink: 0;
+}
+
+/* A QR code and what belongs to it: side by side, and on a phone the code first. */
+.code-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px 22px;
+}
+
+.code-side {
+  flex: 1 1 200px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+/* The white border is part of the code, also on a dark page. */
+.qr {
+  display: block;
+  width: 232px;
+  height: 232px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: #ffffff;
+}
+
+.phone-code {
+  font-family: var(--font-mono);
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+  user-select: all;
+}
+
+/* Numbered steps, each number in a soft circle. */
+.phone-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+}
+
+.phone-steps li {
+  position: relative;
+  min-height: 24px;
+  padding-left: 34px;
+  font-size: 14.5px;
+  line-height: 24px;
+  counter-increment: step;
+}
+
+.phone-steps li::before {
+  content: counter(step);
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent-on-soft);
+  font-size: 13px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.phone-steps .svg-icon {
+  display: inline-block;
+  width: 20px;
+  height: 20px;
+  margin-left: 6px;
+  vertical-align: -4px;
+  color: var(--accent);
+}
+
+@container popup (max-width: 520px) {
+  .code-box {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .code-side {
+    flex-basis: auto;
+  }
+
+  .qr {
+    margin-inline: auto;
+  }
 }
 
 @media (pointer: coarse) {
-  .hosting-card .btn,
+  .hosting-part .btn,
+  .hosting-form .btn,
+  .command-row .btn,
   .hosting-guide summary {
     min-height: 44px;
-  }
-
-  .hosting-switch {
-    min-height: 44px;
-    align-items: center;
   }
 }
 /* ===== Devices & hosting: end ===== */
