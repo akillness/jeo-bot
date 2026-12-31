@@ -378,6 +378,25 @@ test("a key file that cannot be read is told on top of the page, also after Look
   assert.equal(applied.length, 1, "no answer says nothing about the key file");
 });
 
+test("Look again names the AI that can answer now, or says that there is none", async () => {
+  const state = { isOwner: true, agentsBusy: false, agents: { agents: [] }, apiProviders: [] };
+  const toasts = [];
+  let found = [];
+  const { page, texts } = pageParts([...BASICS, "refreshAgents", "connectedAis", "agentList", "apiWorks", "aiName"], {
+    state, aiUi: { failed: {}, doing: "" }, showToast: (text, kind) => toasts.push([text, kind]),
+    applyProvidersPayload: (data) => { state.agents = { agents: data.oauth_agents }; },
+    apiFetch: async () => ({ ok: true, status: 200, data: { oauth_agents: found } })
+  });
+  await page.refreshAgents();
+  assert.deepEqual(toasts.pop(), [texts.aiStart, "warn"]);
+  state.isOwner = false;
+  await page.refreshAgents();
+  assert.deepEqual(toasts.pop(), [texts.noAiPhone, "warn"], "a paired phone has no steps to follow");
+  found = [{ agent: "codex", display_name: "OpenAI Codex CLI", logged_in: true }, { agent: "claude", display_name: "Claude Code CLI", logged_in: false }];
+  await page.refreshAgents();
+  assert.deepEqual(toasts.pop(), ["Connected: OpenAI Codex", "success"]);
+});
+
 test("Settings says nothing about what the server has not told yet, and nothing false", () => {
   const state = { agents: null, apiProviders: [], providersVaultError: null, executor: null };
   const teamUi = { live: null, base: null };

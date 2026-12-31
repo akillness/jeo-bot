@@ -287,7 +287,7 @@ jbs edit helper --clear avatar
 
 AI마다 한 줄이 있고 연결된 AI가 먼저 나옵니다. 줄을 누르면 열립니다.
 
-- Codex나 Claude Code처럼 따로 로그인하는 AI는 터미널에서 실행할 명령을 보여 줍니다. 실행한 뒤 돌아와서 **다시 찾기**를 누르세요.
+- Codex나 Claude Code처럼 따로 로그인하는 AI는 터미널에서 실행할 명령을 보여 줍니다. 실행한 뒤 돌아와서 **다시 찾기**를 누르세요. OpenAI Codex는 ChatGPT, Claude Code는 Claude, Antigravity는 Google 계정으로 로그인합니다.
 - 키를 쓰는 AI는 키가 있는 곳을 고릅니다. JeoBts에 저장하거나 환경 변수에 둡니다. 그다음 **저장**을 누릅니다. 저장한 키는 이 컴퓨터에만 있고 다시 표시되지 않습니다. **시험**을 누르면 AI에게 한 번 물어봅니다.
 - Ollama처럼 이 컴퓨터에서 실행하는 AI에는 키가 필요 없습니다. 주소를 확인하고 **저장**을 누르세요.
 

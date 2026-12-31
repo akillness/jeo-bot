@@ -287,7 +287,7 @@ Later the same page shows **Your devices**. **Remove** asks a second time and th
 
 One row for each AI, the connected ones first. Press a row to open it.
 
-- For an AI with a sign-in of its own, such as Codex or Claude Code, the row shows the command for the terminal. Run it, come back and press **Look again**.
+- For an AI with a sign-in of its own, such as Codex or Claude Code, the row shows the command for the terminal. Run it, come back and press **Look again**. OpenAI Codex signs in with ChatGPT, Claude Code with Claude, and Antigravity with Google.
 - For an AI with a key, choose where the key is: saved in JeoBts, or in an environment variable. Press **Save**. A saved key stays on this computer and is never shown again. **Test** asks the AI once.
 - An AI on this computer, such as Ollama, needs no key. Check its address and press **Save**.
 
