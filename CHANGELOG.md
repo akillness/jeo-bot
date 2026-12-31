@@ -64,7 +64,7 @@ The number keys `1` to `9` still open the same things, and `0` is new: `1` the l
 - **Names that two members have**: The answer to a message for a group has a new list `shared` with the names that called nobody, because two members have them. `jbs room post --json` has the same list as `shared_names`, and only if there are any.
 - **Titles of coding tasks** no longer begin with `code: `. Tasks from `0.0.4` keep their titles.
 - **Checks of team work**: In the JSON of a team run, a part has `acceptance` only if JEV was asked to check it, also in runs from `0.0.4`. Before, it was `unverified` when nobody had asked for a check.
-- **The text of a skill**: `GET /api/ui/evolve/skills/text?bot=<bot>&skill=<name>` returns its `files` and `on_disk_sha256`, the fingerprint of these files. Keys and passwords are masked. It answers only the owner at this computer.
+- **The text of a skill**: `GET /api/ui/evolve/skills/text?bot=<bot>&skill=<name>` returns its `files` and `on_disk_sha256`, the fingerprint of these files. Keys and passwords are masked, and `masked` says in which file. `hidden` marks a file with characters that nobody sees. It answers only the owner at this computer.
 - **`jbs schedule tick --json`** has a new list `waiting`: the jobs that did not start again, because their last task is still open.
 
 ### Fixed
@@ -74,7 +74,7 @@ The number keys `1` to `9` still open the same things, and `0` is new: `1` the l
 - **Others cannot use up all connections**: Sign-ins that never end no longer keep you out. At most 8 are open at once, and more get `503 too_many_connections`. Webhooks have a limit of their own.
 - **Changes count at once**: If you switch phone access off in one window or in the terminal, every running JeoBts with the same data follows immediately.
 - **Another public address**: Saving one also removes the entry that JeoBts made in Tailscale.
-- **Korean reasons for a Korean request**: When the team stops or cannot go on, JeoBts says why in the language of your request. Some reasons were always English. A Korean request counts as Korean also when most of it is foreign, such as "Notion, Obsidian, Apple Notes 비교해 줘". The team answered those in English.
+- **Korean reasons for a Korean request**: When the team stops or cannot go on, JeoBts says why in the language of your request. Some reasons were always English. JeoBts now also recognises most Korean requests that are full of foreign names, such as "Notion, Obsidian, Apple Notes 비교해 줘". The team answered those in English.
 - **More hidden characters are removed from messages**: Some of them could still carry a whole sentence that only the bot reads.
 - **One damaged task no longer closes its conversation.**
 - **Small phones, the keyboard and screen readers**: Buttons are big enough for a finger, long names no longer push anything out of sight, and the keyboard keeps its place when new messages arrive.
