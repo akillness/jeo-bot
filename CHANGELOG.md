@@ -60,7 +60,7 @@ The number keys `1` to `9` still open the same things, and `0` is new: `1` the l
 - **`jbs mobile --json`** prints the state for a script, asks nothing and does not wait. Exit code `0` means done, `1` means that something is left to do. `start` needs `--yes`, because the name of your computer becomes public. The routes behind it are `GET /api/ui/hosting/phone` and `POST /api/ui/hosting/phone/start` and `/stop`, for the owner at this computer only.
 - **Pairing codes**: `POST /api/ui/hosting/pair-code` takes `open`, such as `{"open": {"key": "bot:jeo"}}`, for the chat that the phone shows first, and answers with `qr`, the picture of the code. `POST /api/ui/pair` gives `open` back to the phone.
 - **The token of `jbs ui`**: While `jbs ui` runs with a token that it made itself, the token is in `~/.jeo-bot/ui-<port>.token`, readable only by you, so that `jbs mobile` finds it. The file goes away when you end `jbs ui` with `Ctrl+C`. One that a closed window leaves behind opens nothing, and the next start removes it. With `--token-file` or `--token-env` nothing is written.
-- **Whose JeoBts is it?** `GET /healthz?nonce=<64 hex digits>` at `127.0.0.1` also answers with `proof`. Only a JeoBts with the same `~/.jeo-bot/daemon.token` can give it. Without `nonce` the answer is the same as in `0.0.4`.
+- **Whose JeoBts is it?** `GET /healthz?nonce=<64 hex digits>` at `127.0.0.1` also answers with `proof`. Only a JeoBts with the same `~/.jeo-bot/daemon.token` can give it, and only if that token has at least 32 characters. `jbs mobile` and `jbs service` ask this way and tell you when another program has the port. Without `nonce` the answer is the same as in `0.0.4`.
 - **`jbs schedule tick --json`** has a new list `waiting`: the jobs that did not start again, because their last task is still open.
 
 ### Fixed
@@ -70,7 +70,7 @@ The number keys `1` to `9` still open the same things, and `0` is new: `1` the l
 - **A phone cannot move a conversation with Slack or Discord** to another channel or thread. Your next message from the computer would have gone there.
 - **A cookie of another website no longer signs your phone out**, for example one of another computer in your Tailscale network.
 - **Others cannot use up all connections**: Sign-ins that never end no longer keep you out. At most 8 are open at once, and more get `503 too_many_connections`. Webhooks have a limit of their own.
-- **Changes count at once**: If you switch phone access off in one window or in the terminal, every running JeoBts with the same data follows immediately.
+- **Changes count at once**: If you switch phone access off in one window or in the terminal, every running JeoBts with the same data follows immediately. One that was started with `--public-origin` keeps that address open until you end it, and `jbs mobile off` says so.
 - **Another public address**: Saving one also removes the entry that JeoBts made in Tailscale.
 - **Korean reasons for a Korean request**: When the team stops or cannot go on, JeoBts says why in the language of your request. Some reasons were always English.
 - **One damaged task no longer closes its conversation.**
