@@ -1,7 +1,7 @@
 // The team, its runs and the bot editor.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { BASICS, FakeNode, pageConst, pageParts } from "./page-parts.mjs";
+import { asset, BASICS, FakeNode, pageConst, pageParts } from "./page-parts.mjs";
 
 test("a member that may change files but cannot leads to the missing setting", () => {
   const { page } = pageParts(["safeStr", "missingForCode"], {});
@@ -212,7 +212,7 @@ test("the editor of a bot shows a starter text in the language of the page", asy
     ["en", own, own.description], ["ko", own, own.description]
   ]) {
     const botEditor = { seq: 0, kept: new Map() };
-    const { page } = pageParts([...BASICS, "localHalf", "botDescription", "loadBotEditor", "cloneJson"], {
+    const { page } = pageParts([...BASICS, "localHalf", "botDescription", "loadBotEditor", "botFields", "cloneJson"], {
       state: { lang }, botEditor, isPage: () => true, byId: () => new FakeNode("div"),
       apiFetch: async () => ({ ok: true, data: { bot } })
     }, lang);
@@ -393,6 +393,9 @@ test("edits of a bot are told at its button, and only bots that are there keep t
   const label = (slug) => page.buildMember({ slug, skills: [], enabled: true }).action(`member:${slug}:edit`).textContent;
   assert.equal(label("nubi"), `${texts.teamEditBot} · ${texts.notSaved}`);
   assert.equal(label("tok"), texts.teamEditBot);
+  const head = (slug) => page.buildMember({ slug, skills: [], enabled: true }).children[0].textContent;
+  assert.ok(head("nubi").includes(texts.notSaved), "also while its row is closed");
+  assert.ok(!head("tok").includes(texts.notSaved));
   assert.equal(page.isAnyBotDirty(), true);
   botEditor.draft.name = "Nubi";
   assert.equal(page.isAnyBotDirty(), false, "a bot that was removed cannot be saved any more");
@@ -425,4 +428,126 @@ test("a bot that cannot be loaded says why, with a button to try again", async (
   assert.equal(body.textContent, "The file cannot be read" + texts.teamRetry);
   body.action("bot-edit-retry").click();
   assert.deepEqual(again, [["tok", "name"]]);
+});
+
+/* The editor of one bot, a server that has that bot, and the list of bots as live data brings it. */
+function editorWorld() {
+  const stored = { bot: { slug: "nubi", name: "Nubi", description: "Finds", access_mode: "readonly", execution_mode: "auto", updated_at: "1" }, soul: "Be kind." };
+  const state = { lang: "en", isOwner: true, authenticated: true, bots: [{ ...stored.bot }], page: "botedit", dirty: {} };
+  const botEditor = { slug: "", saved: null, draft: null, detail: null, refused: null, saving: false, seq: 0, seen: "", notice: "", kept: new Map() };
+  const world = { stored, state, botEditor, asked: 0, held: false, told: [], drawn: 0 };
+  const parts = pageParts([
+    ...BASICS, "loadBotEditor", "botFields", "botDescription", "localHalf", "listedBot", "followBot", "refreshBotEditor", "takeBotConfig", "mergeTeam",
+    "keepBotEdits", "dropBotEdits", "isBotEditorDirty", "hasBotEdits", "cloneJson", "stableJson", "isRecord"
+  ], {
+    state, botEditor, BOT_LABELS: pageConst("BOT_LABELS"), byId: () => new FakeNode("div"), isPage: () => true, isTeamHeld: () => world.held,
+    apiFetch: async () => { world.asked += 1; return { ok: true, status: 200, data: structuredClone(stored) }; },
+    buildBotEditor: () => { world.drawn += 1; }, tellNotice: (text) => world.told.push(text), showEditorError: () => {}
+  });
+  const change = (more) => { Object.assign(stored.bot, more, { updated_at: stored.bot.updated_at + "1" }); state.bots = [{ ...stored.bot }]; };
+  const live = async () => { parts.page.followBot(); await new Promise(setImmediate); };
+  return Object.assign(world, parts, { change, live });
+}
+
+test("the open editor follows a bot that is changed elsewhere, and keeps what the owner typed", async () => {
+  const w = editorWorld();
+  const { botEditor, texts } = w;
+  await w.page.loadBotEditor("nubi");
+  await w.live();
+  assert.equal(w.asked, 1, "nothing new, nothing asked");
+
+  // Rights that were raised at the command line are not shown as before.
+  w.change({ access_mode: "worktree-write" });
+  await w.live();
+  assert.deepEqual([botEditor.draft.access_mode, w.page.isBotEditorDirty()], ["worktree-write", false]);
+  assert.deepEqual(w.told.splice(0), [texts.botEditChanged]);
+  await w.live();
+  assert.equal(w.asked, 2, "asked once for each change");
+
+  // While the owner is in a field nothing is drawn again. It comes when the field is left.
+  botEditor.draft.description = "Finds and sums up";
+  botEditor.draft.name = "Mine";
+  const drawn = w.drawn;
+  w.held = true;
+  w.change({ access_mode: "readonly", name: "Theirs" });
+  await w.live();
+  assert.deepEqual([w.drawn, w.asked, w.state.dirty.page], [drawn, 2, true]);
+  w.held = false;
+  await w.live();
+  assert.deepEqual(
+    [botEditor.draft.access_mode, botEditor.draft.description, botEditor.draft.name, botEditor.saved.name],
+    ["readonly", "Finds and sums up", "Mine", "Theirs"]
+  );
+  assert.deepEqual(w.told.splice(0), [`${texts.botEditMerged} ${texts.teamClash.replace("{list}", texts.botEditName)}`]);
+
+  // The owner went into a field while the server answered: the answer waits too.
+  w.change({ access_mode: "worktree-write" });
+  w.page.followBot();
+  w.held = true;
+  await new Promise(setImmediate);
+  assert.equal(botEditor.draft.access_mode, "readonly");
+  w.held = false;
+  await w.live();
+  assert.equal(botEditor.draft.access_mode, "worktree-write");
+});
+
+test("edits of a bot wait when the session ends, and signing out forgets them", async () => {
+  const w = editorWorld();
+  await w.page.loadBotEditor("nubi");
+  w.botEditor.draft.description = "Half written";
+  w.page.dropBotEdits();
+  assert.deepEqual([w.botEditor.slug, w.botEditor.draft, w.page.hasBotEdits("nubi")], ["", null, true]);
+  w.state.isOwner = false;
+  assert.equal(w.page.hasBotEdits("nubi"), false, "a paired device that signs in here sees nothing of it");
+  w.state.isOwner = true;
+  assert.equal(w.page.keepBotEdits("nubi"), true);
+  assert.equal(w.botEditor.draft.description, "Half written");
+  w.page.dropBotEdits(true);
+  assert.equal(w.page.hasBotEdits("nubi"), false);
+  assert.ok(asset("app.js").split("function clearTeam(")[1].split("\n  }\n")[0].includes("dropBotEdits(true)"), "signing out");
+});
+
+test("without any bot the page Team shows the first step and says what is missing", () => {
+  for (const [bots, isOwner, first, problem] of [
+    [[], true, true, "teamBadNoBot"], [[], false, false, "teamBadNoBot"], [[{ slug: "jeo" }], true, false, "teamBadHost"]
+  ]) {
+    const opened = [];
+    const { page, texts } = pageParts([...BASICS, "buildTeamSettings", "teamProblem"], {
+      state: { lang: "en", isOwner, bots }, teamConfig: () => ({ enabled: true, host_slug: "" }), teamUi: { base: {}, page: {} }, openPopup: (name) => opened.push(name),
+      findBot: () => null, teamNoAiKeys: () => null, runsThatEnd: () => 0
+    });
+    const box = new FakeNode("div");
+    page.buildTeamSettings(box);
+    assert.equal(box.textContent.includes(texts.teamNoBots), bots.length === 0);
+    assert.equal(Boolean(box.action("team-first-bots")), first);
+    box.action("team-first-bots")?.click();
+    assert.deepEqual(opened, first ? ["newbot"] : []);
+    assert.equal(page.teamProblem({ enabled: true, host_slug: "" }), texts[problem]);
+  }
+});
+
+test("Try it with settings that are not finished says what is missing and asks nobody", async () => {
+  const sent = [];
+  const teamUi = { tryText: "Compare them", trySeq: 0, tryBusy: false, tryResult: {}, tryError: "", draft: { bad: true } };
+  const { page } = pageParts([...BASICS, "tryTeam"], {
+    teamUi, isTeamDirty: () => true, teamProblem: (cfg) => (cfg.bad ? "Group 1 is empty" : ""), teamConfig: () => ({}),
+    apiFetch: async (path, options) => { sent.push(JSON.stringify(options.body)); return { ok: true, data: { shape: "direct" } }; }
+  });
+  await page.tryTeam();
+  assert.deepEqual([sent.length, teamUi.tryError, teamUi.tryResult, teamUi.tryBusy], [0, "Group 1 is empty", null, false]);
+  teamUi.draft = { fine: true };
+  await page.tryTeam();
+  assert.deepEqual([sent.join(), teamUi.tryError], ['{"text":"Compare them","config":{"fine":true}}', ""]);
+});
+
+test("a part that asks what became of it says the reported trouble once", () => {
+  for (const [error, times] of [["The connection was lost", 0], ["another", 1], [null, 1]]) {
+    const { page, texts } = pageParts([...BASICS, "buildOwnerQuestion", "runPath"], {
+      teamUi: { busy: new Set() }, state: { tasksById: new Map([[7, { id: 7, error_text: "The connection was lost" }]]) }
+    });
+    const box = page.buildOwnerQuestion({ id: "a" }, { ordinal: 1, task_id: 7, ask_owner: "outcome_unknown", error });
+    assert.equal(box.textContent.split("The connection was lost").length - 1, times);
+    assert.ok(box.textContent.includes(texts.teamAskOutcome));
+    assert.equal(buttons(box).length, 3);
+  }
 });

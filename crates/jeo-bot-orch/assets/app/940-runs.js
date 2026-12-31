@@ -351,7 +351,8 @@
     const unknown = item.ask_owner === "outcome_unknown";
     box.appendChild(el("p", "", t(unknown ? "teamAskOutcome" : "teamAskNoBot")));
     const task = unknown && item.task_id ? state.tasksById.get(item.task_id) : null;
-    if (task && task.error_text) box.appendChild(el("p", "team-why", tf("teamAskReported", { text: safeStr(task.error_text) })));
+    // What stands right above is not repeated.
+    if (task && task.error_text && task.error_text !== item.error) box.appendChild(el("p", "team-why", tf("teamAskReported", { text: safeStr(task.error_text) })));
     const row = el("div", "confirm-choices");
     const key = run.id + ":" + item.ordinal;
     const answer = function (action, label, className) {

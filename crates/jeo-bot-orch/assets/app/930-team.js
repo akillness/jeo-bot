@@ -161,7 +161,7 @@
 
   /* The first thing the server would refuse, in plain words. */
   function teamProblem(cfg) {
-    if (cfg.enabled && !cfg.host_slug) return t("teamBadHost");
+    if (cfg.enabled && !cfg.host_slug) return t(state.bots.length > 0 ? "teamBadHost" : "teamBadNoBot");
     const inRange = function (value, min, max) { return Number.isInteger(value) && value >= min && value <= max; };
     for (let i = 0; i < TEAM_NUMBERS.length; i += 1) {
       const n = TEAM_NUMBERS[i];
@@ -222,7 +222,9 @@
         teamUi.loadError = "";
         teamUi.page = res.data;
         // While a save is on its way, its own answer brings the newer settings.
+        const told = teamUi.notice;
         if (!teamUi.saving) takeTeamConfig(res.data.config, "teamMerged");
+        if (teamUi.notice !== told && isPage("team")) tellNotice(teamUi.notice.text);
         res.data.runs.forEach(keepListedRun);
       }
       scheduleRender({ team: true, chat: true, sidebar: true });
@@ -377,7 +379,7 @@
     });
     clearNode(byId("team-try"));
     renderedSigs.delete(byId("team-try"));
-    dropBotEdits();
+    dropBotEdits(true);
   }
 
   async function saveTeam() {
@@ -507,6 +509,14 @@
     const text = teamUi.tryText.trim();
     if (!text || teamUi.tryBusy) return;
     const seq = ++teamUi.trySeq;
+    // The server would refuse settings that are not finished, in words for the terminal.
+    const problem = isTeamDirty() ? teamProblem(teamUi.draft) : "";
+    if (problem) {
+      teamUi.tryResult = null;
+      teamUi.tryError = problem;
+      renderTeamView(true);
+      return;
+    }
     teamUi.tryBusy = true;
     teamUi.tryError = "";
     renderTeamView(true);
@@ -999,6 +1009,12 @@
     if (teamUi.notice) banner(teamUi.notice.kind, teamUi.notice.text);
   }
 
+  /* A notice stands at the top of its page. Further down it is said once in a short message. */
+  function tellNotice(text) {
+    if (dom.popupBody.scrollTop > 0) showToast(text);
+    else say(text);
+  }
+
   function renderTeamSaveBar() {
     renderPopupFoot();
     if (!isTeamDirty()) return;
@@ -1065,6 +1081,13 @@
     }));
     const openRuns = runsThatEnd(cfg);
     if (openRuns > 0) box.appendChild(el("div", "alert-banner is-warn", tf("teamOffWarn", { n: openRuns })));
+    // With no bot there is no host to choose, so the first step stands here.
+    if (state.bots.length === 0) {
+      const first = el("div", "alert-banner is-info team-banner");
+      first.appendChild(el("span", "", t("teamNoBots")));
+      if (state.isOwner) first.appendChild(makeButton("team-first-bots", "btn-primary btn-sm", t("teamNoBotsGo"), function () { openPopup("newbot"); }));
+      box.appendChild(first);
+    }
     const slugs = state.bots.map(function (b) { return b.slug; });
     if (cfg.host_slug && slugs.indexOf(cfg.host_slug) < 0) slugs.unshift(cfg.host_slug);
     const hostRow = el("div", "team-host");
@@ -1138,7 +1161,9 @@
     const emptied = cfg.rules.filter(function (rule) { return rule.send_to.length === 0; });
     cfg.rules = cfg.rules.filter(function (rule) { return rule.send_to.length > 0; });
     emptied.forEach(function (rule) { gone.push(rule.name); });
-    if (gone.length > 0) teamUi.notice = { kind: "info", text: tf("teamRemoveAlso", { list: gone.join(", ") }) };
+    if (gone.length === 0) return;
+    teamUi.notice = { kind: "info", text: tf("teamRemoveAlso", { list: gone.join(", ") }) };
+    tellNotice(teamUi.notice.text);
   }
 
   function editMember(slug, change, rebuild) {
@@ -1245,6 +1270,7 @@
     const line = el("span", "team-member-state");
     line.appendChild(toneLine(memberStatus(worker, seen)));
     if (worker.allow_coding && !missing) line.appendChild(el("span", "team-member-title", t("teamMayChange")));
+    if (hasBotEdits(slug)) line.appendChild(el("span", "team-member-title", t("notSaved")));
     main.appendChild(line);
     summary.appendChild(main);
 

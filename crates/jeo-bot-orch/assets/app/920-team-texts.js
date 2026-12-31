@@ -13,6 +13,8 @@
       teamHost: "Host",
       teamHostHint: "The bot you talk to. It plans the work and writes the final answer.",
       teamHostNone: "Choose a bot",
+      teamNoBots: "You have no bots yet. The starter bots are ready to work as a team.",
+      teamNoBotsGo: "Add starter bots",
       teamHostPaused: "{bot} is paused, so the team cannot start anything.",
       teamNoAi: "No AI is connected yet, so no bot can answer. Sign in to one, add an API key or use a local model.",
       teamNoAiGo: "Connect an AI",
@@ -324,6 +326,7 @@
       teamMerged: "The team was changed elsewhere. Your unsaved edits are kept on top of it.",
       teamClash: "Changed in both places, yours is shown: {list}.",
       teamBadHost: "Choose a host before turning the team on.",
+      teamBadNoBot: "Add a bot before turning the team on.",
       teamBadRange: "{field}: use a number from {min} to {max}.",
       teamBadRuleName: "Every rule needs a name of its own.",
       teamBadRuleTo: "Rule '{name}': choose who gets the work.",
@@ -381,7 +384,9 @@
       botEditFoldersCleared: "The folders are removed when you save.",
       botEditMcp: "May use connected tools (MCP) while read-only",
       botEditMcpHint: "These tools can change things in other apps, even while the bot is read-only.",
-      botEditSaved: "Bot saved"
+      botEditSaved: "Bot saved",
+      botEditChanged: "This bot was changed elsewhere. You see the new values.",
+      botEditMerged: "This bot was changed elsewhere. Your unsaved edits are kept on top of it."
     },
     ko: {
       navTeam: "팀",
@@ -394,6 +399,8 @@
       teamHost: "대표 봇",
       teamHostHint: "대화를 받는 봇입니다. 일을 나누고 마지막 답을 씁니다.",
       teamHostNone: "봇을 고르세요",
+      teamNoBots: "아직 봇이 없습니다. 기본 봇을 추가하면 바로 팀으로 일할 수 있습니다.",
+      teamNoBotsGo: "기본 봇 추가",
       teamHostPaused: "{bot} 봇이 일시정지 상태라 팀이 일을 시작할 수 없습니다.",
       teamNoAi: "아직 연결된 AI가 없어 봇이 답할 수 없습니다. AI 서비스에 로그인하거나 API 키를 넣거나 로컬 모델을 연결하세요.",
       teamNoAiGo: "AI 연결하기",
@@ -705,6 +712,7 @@
       teamMerged: "다른 곳에서 팀이 바뀌었습니다. 저장하지 않은 내 변경은 그대로 있습니다.",
       teamClash: "양쪽에서 바뀌어 내 것을 보여 줍니다: {list}.",
       teamBadHost: "팀을 켜려면 먼저 대표 봇을 고르세요.",
+      teamBadNoBot: "팀을 켜려면 먼저 봇을 추가하세요.",
       teamBadRange: "{field}: {min}~{max} 사이 숫자를 넣으세요.",
       teamBadRuleName: "규칙마다 서로 다른 이름이 필요합니다.",
       teamBadRuleTo: "규칙 '{name}': 맡길 곳을 고르세요.",
@@ -762,7 +770,9 @@
       botEditFoldersCleared: "저장하면 폴더가 빠집니다.",
       botEditMcp: "읽기 전용일 때도 연결된 도구(MCP) 쓰기",
       botEditMcpHint: "봇이 읽기 전용이어도 이 도구들은 다른 앱의 내용을 바꿀 수 있습니다.",
-      botEditSaved: "봇을 저장했습니다"
+      botEditSaved: "봇을 저장했습니다",
+      botEditChanged: "다른 곳에서 이 봇이 바뀌었습니다. 바뀐 값을 보여 줍니다.",
+      botEditMerged: "다른 곳에서 이 봇이 바뀌었습니다. 저장하지 않은 내 변경은 그대로 있습니다."
     }
   };
   Object.assign(I18N.en, TEAM_I18N.en);
