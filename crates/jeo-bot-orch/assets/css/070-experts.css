@@ -211,6 +211,36 @@
   overflow-wrap: anywhere;
 }
 
+/* The text of a skill, as it is written: it scrolls in its own box, so the tick below stays near. */
+.ev-text {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-height: 50vh;
+  overflow-y: auto;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-surface-2);
+}
+
+.ev-file {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ev-file h5,
+.ev-file p { margin: 0; }
+
+.page-fold > .ev-quiet + .btn { margin-top: 8px; }
+
+.ev-file-text {
+  font-size: 13.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .hash-row {
   display: flex;
   flex-wrap: wrap;

@@ -1169,7 +1169,13 @@ impl StateDb {
                     CASE WHEN i.final_state IS NULL THEN t.result_text ELSE i.result_text END,
                     CASE WHEN i.final_state IS NULL
                          THEN COALESCE(t.error_text, i.error_text) ELSE i.error_text END,
-                    i.done_when_json, i.acceptance, i.ask_owner, i.owner_worker,
+                    i.done_when_json,
+                    -- 0.0.4 stored 'unverified' also where nobody wanted a check.
+                    CASE WHEN i.acceptance = 'unverified' AND NOT EXISTS
+                              (SELECT 1 FROM task_events e
+                               WHERE e.task_id = i.task_id AND e.event_kind = 'eval_run')
+                         THEN NULL ELSE i.acceptance END,
+                    i.ask_owner, i.owner_worker,
                     i.cleared_attempts, i.owner_retry
              FROM delegation_items i LEFT JOIN tasks t ON t.id = i.task_id
              WHERE i.delegation_id = ?1 ORDER BY i.ordinal",

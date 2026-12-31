@@ -202,6 +202,8 @@
     state.evolve = null;
     state.evolveFetchSeq += 1;
     state.evolveOwnerChecks.clear();
+    skillTexts.clear();
+    clearNode(dom.skillsContent);
     state.evolveBusy.clear();
     state.expandedHashes.clear();
     state.pendingRollbackConfirmKey = null;

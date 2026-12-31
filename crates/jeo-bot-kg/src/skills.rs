@@ -136,6 +136,14 @@ pub struct SkillDiskInspection {
     pub lint_findings: Vec<String>,
 }
 
+/// One file of a skill, for a person who has to look at it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillFile {
+    pub name: String,
+    /// `None` when it is no text.
+    pub text: Option<String>,
+}
+
 pub fn compute_quarantine_grace_days_elapsed(quarantined_at: Option<&str>) -> u32 {
     quarantined_at
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -753,25 +761,32 @@ impl KgDb {
         skill_name: &str,
         origin: SkillOrigin,
     ) -> SkillDiskInspection {
-        if let Err(err) = validate_skill_name(skill_name) {
-            return SkillDiskInspection {
-                on_disk_present: false,
-                on_disk_sha256: None,
-                declarative_only: false,
-                lint_findings: vec![err.to_string()],
-            };
-        }
-        let skill_dir = match ensure_direct_child_real_dir(skills_root, skill_name) {
+        self.read_skill_dir(skills_root, skill_name, origin).0
+    }
+
+    /// The same with the files, read once: the fingerprint is the one of these texts. The file
+    /// that a bot reads first comes first.
+    pub fn read_skill_dir(
+        &self,
+        skills_root: &Path,
+        skill_name: &str,
+        origin: SkillOrigin,
+    ) -> (SkillDiskInspection, Vec<SkillFile>) {
+        let skill_dir = match validate_skill_name(skill_name)
+            .and_then(|()| ensure_direct_child_real_dir(skills_root, skill_name))
+        {
             Ok(d) => d,
             Err(err) => {
-                return SkillDiskInspection {
+                let missing = SkillDiskInspection {
                     on_disk_present: false,
                     on_disk_sha256: None,
                     declarative_only: false,
                     lint_findings: vec![err.to_string()],
                 };
+                return (missing, Vec::new());
             }
         };
+        let mut files = Vec::new();
         let mut findings = Vec::new();
         let mut file_digests: BTreeMap<String, String> = BTreeMap::new();
         let mut declarative_only = true;
@@ -782,6 +797,7 @@ impl KgDb {
             declarative_only: &mut bool,
             findings: &mut Vec<String>,
             out: &mut BTreeMap<String, String>,
+            files: &mut Vec<SkillFile>,
         ) {
             let Ok(entries) = fs::read_dir(dir) else {
                 *declarative_only = false;
@@ -811,7 +827,7 @@ impl KgDb {
                     continue;
                 }
                 if meta.is_dir() {
-                    walk_inspect(root, &path, origin, declarative_only, findings, out);
+                    walk_inspect(root, &path, origin, declarative_only, findings, out, files);
                 } else if meta.is_file() {
                     if !is_declarative_skill_path(&rel) {
                         *declarative_only = false;
@@ -830,23 +846,28 @@ impl KgDb {
                         findings.push(format!("unreadable file: {rel}"));
                         continue;
                     };
+                    out.insert(rel.clone(), sha256_hex(&bytes));
+                    let text = std::str::from_utf8(&bytes).ok();
+                    files.push(SkillFile {
+                        name: rel.clone(),
+                        text: text.map(str::to_string),
+                    });
                     if has_binary_magic_bytes(&bytes) {
                         *declarative_only = false;
                         findings.push(format!("binary magic detected: {rel}"));
                         continue;
                     }
-                    match std::str::from_utf8(&bytes) {
-                        Ok(text) => {
+                    match text {
+                        Some(text) => {
                             for f in lint_skill_content_for_origin(text, origin) {
                                 findings.push(format!("{rel}: {} ({})", f.class, f.detail));
                             }
                         }
-                        Err(_) => {
+                        None => {
                             *declarative_only = false;
                             findings.push(format!("non-UTF-8 file: {rel}"));
                         }
                     }
-                    out.insert(rel, sha256_hex(&bytes));
                 }
             }
         }
@@ -857,7 +878,9 @@ impl KgDb {
             &mut declarative_only,
             &mut findings,
             &mut file_digests,
+            &mut files,
         );
+        files.sort_by_key(|f| (!f.name.starts_with("SKILL."), f.name.clone()));
         let on_disk_sha256 = if file_digests.is_empty() {
             declarative_only = false;
             findings.push("skill directory is empty".to_string());
@@ -872,12 +895,13 @@ impl KgDb {
             }
             Some(sha256_hex(combined.as_bytes()))
         };
-        SkillDiskInspection {
+        let inspection = SkillDiskInspection {
             on_disk_present: true,
             on_disk_sha256,
             declarative_only,
             lint_findings: findings,
-        }
+        };
+        (inspection, files)
     }
 
     /// Fail-closed HITL promotion verifying explicit `owner_confirmed`, declarative-only tree,

@@ -346,6 +346,113 @@ fn language_small_talk_and_lists() {
 }
 
 #[test]
+fn a_korean_request_full_of_foreign_names_is_korean() {
+    for text in [
+        // It ends like a request or a question.
+        "Notion, Obsidian, Apple Notes 비교해 줘",
+        "Notion, Obsidian, Apple Notes, Google Keep 비교해줘!! 🙏",
+        "MacBook Air, ThinkPad X1 Carbon, Dell XPS 중에 뭐가 좋아? ㅎㅎ",
+        "GitHub Copilot, Cursor, Claude Code, Codex 어느 게 나을까",
+        "Slack, Microsoft Teams, Google Chat 가격 알려 주세요 ㅠㅠ",
+        "Kubernetes, Docker Swarm, HashiCorp Nomad 차이가 뭐예요~",
+        "Stable Diffusion, Midjourney, Ideogram 비교 부탁드립니다.",
+        "Visual Studio Code, IntelliJ IDEA, Xcode 비교",
+        "Google Translate, DeepL, Microsoft Translator 비교해 줘",
+        "Q3 roadmap for Project Phoenix.docx 요약좀",
+        // A name or an error message may be made of English words.
+        "How to Win Friends and Influence People 요약해 줘",
+        "The Lord of the Rings: The Return of the King 줄거리 알려 줘",
+        "TypeError: undefined is not a function (evaluating 'x.map') 고쳐 줘",
+        "next.js app router with trpc and prisma 예제 만들어 줘",
+        // A particle hangs on a foreign word.
+        "Python으로 fibonacci generator benchmark script",
+        "TypeScript, JavaScript, WebAssembly와 Rust performance benchmark",
+        "GitHub에서는 pull request, GitLab에서는 merge request",
+        // An address says nothing about the language.
+        "이 글 요약해 줘 https://example.com/blog/how-to-write-a-good-changelog",
+        "https://example.com/blog/how-to-write-a-good-changelog 번역",
+        // The request comes first, and then a foreign text.
+        "이 글을 번역해 줘:\n\nThe quick brown fox jumps over the lazy dog near the bank.",
+        "왜 이런지 알려 주세요\nerror[E0382]: borrow of moved value: `config` in main.rs",
+        "비교해 줘: Notion, Obsidian, Apple Notes, Google Keep",
+        "좀 비교해 줘 (Notion, Obsidian, Apple Notes, Google Keep)",
+        "이 에러 고쳐 줘 TypeError: undefined is not a function (evaluating 'x.map')",
+        "이 PR 리뷰해 줘. Focus on security, performance, error handling and tests",
+        "이거 요약해 줘 - The Lord of the Rings: The Return of the King",
+        "안녕하세요!\nNotion, Obsidian, Apple Notes, Google Keep 비교 부탁드려요\n- price\n- platform",
+        // What stands in quotation marks is not the request, unless there is nothing else.
+        "이 문장 번역해 줘 \"I would like to say thank you to all of my friends\"",
+        "\u{201C}To be or not to be\u{201D} 무슨 뜻이야?",
+        "\"봄날이다\", 'Dynamite', \"What are you waiting for\" 줄거리 말고 뜻만 알려 줘",
+        "\"Notion, Obsidian, Apple Notes 비교해 줘\"",
+        "13\" MacBook Air, 15\" MacBook Air, ThinkPad X1 Carbon 비교해 줘",
+        // Without a verb, in the way of a chat, and with a polite word at the end.
+        "Notion, Obsidian, Apple Notes, Google Keep 장단점",
+        "MacBook Air M4, ThinkPad X1 Carbon 가격",
+        "Notion, Obsidian, Apple Notes 비교 바람",
+        "Notion, Obsidian, Apple Notes 비교해라",
+        "Notion, Obsidian, Apple Notes 비교해 줘 please",
+        "Notion, Obsidian, Apple Notes 비교해 줘. 감사합니다!",
+        "Make, Zapier, IFTTT, Power Automate 비교해 줘",
+        // As before: many Korean letters.
+        "이 PR 리뷰해줘",
+        "회의 녹취록 요약",
+    ] {
+        assert_eq!(request_lang(text), RequestLang::Ko, "{text}");
+    }
+    for text in [
+        "Translate 안녕 into French please",
+        "What does 안녕 mean?",
+        "How do I say 사랑해",
+        "How do I say 도와주세요 in a polite way",
+        "How would you write 고마워",
+        "Translate into Korean: 안녕하세요",
+        "Please translate this sentence into English: 도와주세요",
+        "Can you explain the meaning of 사랑해?",
+        "What is the difference between 은 and 는?",
+        "What is the polite form of 도와줘",
+        "Rename the button in the settings dialog to 저장해요",
+        "Reply to the customer with \"지금 확인해 주세요\"",
+        "Fix the label \"Submit을 누르세요\" in the settings form and add tests for the English version",
+        "Compare the texts 'Python으로 작성' and \"written in Python\" and rewrite both for our readers",
+        "The log line says \"Server가 종료됨\" and then the program stops. Why does this happen?",
+        "Replace Python으로 작성 with Written in Python in the README file",
+        "English translation: 도와주세요",
+        "Korean word of the day: 추천",
+        "Button text should be 확인해 주세요",
+        "change title: 여행 추천",
+        "Tell Mina 사랑해",
+        "Define 정리",
+        "Pronunciation guide 안녕하세요",
+        "There is a typo in the menu item 추천",
+        "I heard someone shout 도와주세요! What should I have done in this moment?",
+        "도와주세요 is what she said to me yesterday. What does that mean in English?",
+        "Korean word list: hello, thanks, please, 안녕, 감사, 주세요",
+        "Find a good restaurant near 강남역",
+        "Recommend three songs like 강남스타일",
+        "Write a short poem with the title 사랑해",
+        "My teacher wrote 나는 학교에 가요 on the board, is that right?",
+        "안녕! Can you help me with my English homework today?",
+        "東京 旅行",
+        "Notion と Obsidian を比較して",
+        "Compare Notion, Obsidian and Apple Notes",
+        "https://example.com/요약해-줘",
+        "123",
+        "ㅋㅋ that was a really good answer",
+        "",
+    ] {
+        assert_eq!(request_lang(text), RequestLang::Other, "{text}");
+    }
+    // The bot that a Korean request names last gets the job, also behind foreign names.
+    let cards = cards(&starter_team());
+    let got = best(
+        &cards,
+        "Zoom, Google Meet, Microsoft Teams 회의 녹취록 요약해 줘",
+    );
+    assert_eq!(got.slug, "memo");
+}
+
+#[test]
 fn a_bot_without_skills_borrows_the_role_it_describes() {
     let role = |title: &str, name: &str, about: &str| {
         let mut w = worker("x");

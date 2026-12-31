@@ -1,4 +1,25 @@
   /* --- The pages for experts: skills, memory, screen, JEV --- */
+  const SKILL_I18N = {
+    en: {
+      skillRead: "Read the text of this skill",
+      skillReadGone: "The files of this skill are not there any more.",
+      skillReadHidden: "This file also has characters that nobody can see. The bot reads them. Approve it only if you know who wrote it.",
+      skillReadLong: "This skill is too long to be shown here. Look at its files on this computer before you approve it.",
+      skillReadMasked: "A line that looks like a key or a password is not shown whole. The bot reads all of it.",
+      skillReadNoText: "This file is not a text, so it is not shown here."
+    },
+    ko: {
+      skillRead: "스킬 내용 읽기",
+      skillReadGone: "이 스킬의 파일이 더는 없습니다.",
+      skillReadHidden: "이 파일에는 눈에 보이지 않는 글자도 있습니다. 봇은 그 글자도 읽습니다. 누가 썼는지 알 때만 승인하세요.",
+      skillReadLong: "너무 길어서 여기에 보여 줄 수 없습니다. 승인하기 전에 이 컴퓨터에서 파일을 직접 확인하세요.",
+      skillReadMasked: "키나 비밀번호처럼 보이는 줄은 일부나 전부를 가렸습니다. 봇은 그 줄을 모두 읽습니다.",
+      skillReadNoText: "글이 아닌 파일이라 여기에 보여 줄 수 없습니다."
+    }
+  };
+  Object.assign(I18N.en, SKILL_I18N.en);
+  Object.assign(I18N.ko, SKILL_I18N.ko);
+
   /* The parts of a page: `[{ key, sig, build }]`. A part is built again only when it shows something else,
      so the focus and the place stay while live data arrives. */
   function drawParts(box, parts) {
@@ -56,6 +77,83 @@
     });
   }
 
+  function decisionPrefix(rec) {
+    return "decision:" + safeStr(rec.bot_slug) + ":" + safeStr(rec.name) + ":";
+  }
+
+  function restorePrefix(rec) {
+    return "restore:" + safeStr(rec.bot_slug) + ":" + safeStr(rec.quarantine_batch_id) + ":";
+  }
+
+  /* The texts that were opened, by the key of the tick below them. */
+  const skillTexts = new Map();
+
+  /* What a card shows of its text, in short: the same files have the same fingerprint. */
+  function textState(prefix, rec) {
+    const seen = skillTexts.get(prefix + safeStr(rec.content_sha256));
+    return seen && [seen.loading, seen.error, seen.data && seen.data.on_disk_sha256];
+  }
+
+  async function loadSkillText(rec, insp, key) {
+    const seen = { loading: true, error: "", data: null };
+    skillTexts.set(key, seen);
+    scheduleRender({ skills: true });
+    const res = await apiFetch("/api/ui/evolve/skills/text?bot=" + encodeURIComponent(safeStr(rec.bot_slug)) + "&skill=" + encodeURIComponent(safeStr(rec.name)));
+    if (skillTexts.get(key) !== seen) return;
+    seen.loading = false;
+    if (res.ok) seen.data = res.data;
+    else seen.error = extractErrMsg(res.data, res.status);
+    scheduleRender({ skills: true });
+    if (res.status === 401) showAuthOverlay(t("authErr401"));
+    // The card is about other files than these.
+    if (res.ok && res.data.on_disk_sha256 !== insp.on_disk_sha256) loadEvolveAgain();
+  }
+
+  /* Whether other files stand there now than the ones that were suggested. */
+  function isSkillChanged(rec, insp, key) {
+    const seen = skillTexts.get(key);
+    return [insp.on_disk_sha256, seen && seen.data && seen.data.on_disk_sha256].some(function (sha) {
+      return Boolean(sha) && sha !== rec.content_sha256;
+    });
+  }
+
+  function buildSkillFile(file) {
+    const box = el("section", "ev-file");
+    box.appendChild(el("h5", "hash-label", safeStr(file.name)));
+    if (file.hidden) box.appendChild(el("p", "msg-error", t("skillReadHidden")));
+    if (file.masked) box.appendChild(el("p", "ev-quiet", t("skillReadMasked")));
+    box.appendChild(file.is_text ? el("div", "ev-file-text", safeStr(file.text)) : el("p", "ev-quiet", t("skillReadNoText")));
+    return box;
+  }
+
+  /* The whole text, to be read before the tick. Each opening asks for it anew. */
+  function buildSkillText(rec, insp, key) {
+    const fold = makeFold("skill-text:" + key, el("summary", "page-fold-head", t("skillRead")), "page-fold");
+    fold.addEventListener("toggle", function () {
+      if (!fold.open) skillTexts.delete(key);
+      else if (!skillTexts.has(key)) loadSkillText(rec, insp, key);
+    });
+    const seen = skillTexts.get(key);
+    if (!seen) return fold;
+    if (!seen.data) {
+      fold.appendChild(el("p", "ev-quiet", seen.loading ? t("detLoading") : seen.error));
+      if (!seen.loading) fold.appendChild(makeButton("skill-text-again:" + key, "btn-ghost btn-sm", t("teamRetry"), function () { loadSkillText(rec, insp, key); }));
+      return fold;
+    }
+    const files = Array.isArray(seen.data.files) ? seen.data.files : [];
+    if (files.length === 0) {
+      fold.appendChild(el("p", "ev-quiet", t(seen.data.too_long ? "skillReadLong" : "skillReadGone")));
+      return fold;
+    }
+    const text = el("div", "ev-text");
+    text.tabIndex = 0;
+    text.setAttribute("role", "region");
+    text.setAttribute("aria-label", t("skillRead") + ": " + safeStr(rec.name));
+    files.forEach(function (file) { text.appendChild(buildSkillFile(file)); });
+    fold.appendChild(text);
+    return fold;
+  }
+
   /* What only experts want to know, closed at first. `words`: [name, key of its explanation]. */
   function makeDetails(key, words, nodes) {
     const fold = makeFold(key, el("summary", "page-fold-head", t("numbers")), "page-fold");
@@ -93,7 +191,7 @@
     const rec = cardData.record || {};
     const insp = cardData.inspection || {};
     const evalRun = cardData.eval || null;
-    const checkPrefix = "decision:" + safeStr(rec.bot_slug) + ":" + safeStr(rec.name) + ":";
+    const checkPrefix = decisionPrefix(rec);
     const checkKey = checkPrefix + safeStr(rec.content_sha256);
     dropOldChecks(checkPrefix, checkKey);
 
@@ -111,7 +209,8 @@
       wish.push(tf("evGrace", { n: Number(cardData.quarantine_grace_days_elapsed || 0), max: Number(cardData.quarantine_grace_min_days || 14) }));
     }
     if (wish[0]) card.appendChild(el("p", "ev-wish", wish.join(" · ")));
-    if (insp.on_disk_sha256 && insp.on_disk_sha256 !== rec.content_sha256) card.appendChild(el("p", "msg-error", t("evolveHashMismatch")));
+    const isChanged = isSkillChanged(rec, insp, checkKey);
+    if (isChanged) card.appendChild(el("p", "msg-error", t("evolveHashMismatch")));
 
     const findings = Array.isArray(insp.lint_findings) ? insp.lint_findings : [];
     if (findings.length > 0) {
@@ -121,13 +220,15 @@
       card.appendChild(ul);
     }
 
+    if (state.isOwner) card.appendChild(buildSkillText(rec, insp, checkKey));
     card.appendChild(makeOwnerCheck(checkKey));
 
     const actions = el("div", "skill-actions");
     const busy = state.evolveBusy.has(checkKey);
+    // A yes to use a skill is only for the files that were suggested. One that goes for good may go with whatever is there.
     const approveAllowed = wanted === "permanent_retire"
       ? cardData.can_approve_retire !== false
-      : cardData.can_approve_promote !== false;
+      : cardData.can_approve_promote !== false && !isChanged;
     [["approve", "evolveApprove", "btn-primary"], ["reject", "evolveReject", "btn-danger"], ["defer", "evolveDefer", "btn-ghost"]].forEach(function (spec) {
       actions.appendChild(makeButton("skill-" + spec[0] + ":" + rec.name, spec[2] + " btn-sm", t(spec[1]), function () {
         submitSkillDecision(safeStr(rec.bot_slug), safeStr(rec.name), safeStr(rec.content_sha256), spec[0], checkKey);
@@ -140,17 +241,21 @@
   function buildSetAsideSkill(q) {
     const rec = q.record || {};
     const batchId = safeStr(rec.quarantine_batch_id);
-    const checkPrefix = "restore:" + safeStr(rec.bot_slug) + ":" + batchId + ":";
+    const checkPrefix = restorePrefix(rec);
     const checkKey = checkPrefix + safeStr(rec.content_sha256);
     dropOldChecks(checkPrefix, checkKey);
     const card = holdFocus(el("div", "glass-card"), "skill-aside:" + batchId + ":" + rec.name);
     card.appendChild(el("h4", "card-title", safeStr(rec.name)));
     if (rec.description) card.appendChild(el("p", "ev-about", safeStr(rec.description)));
+    const insp = q.inspection || {};
+    const isChanged = isSkillChanged(rec, insp, checkKey);
+    if (isChanged) card.appendChild(el("p", "msg-error", t("evolveHashMismatch")));
+    if (state.isOwner) card.appendChild(buildSkillText(rec, insp, checkKey));
     card.appendChild(makeOwnerCheck(checkKey));
     const actions = el("div", "skill-actions");
     actions.appendChild(makeButton("skill-restore:" + batchId + ":" + rec.name, "btn-primary btn-sm", t("evolveRestore"), function () {
       submitSkillRestore(safeStr(rec.bot_slug), batchId, safeStr(rec.content_sha256), checkKey);
-    }, !batchId || state.evolveBusy.has(checkKey)));
+    }, !batchId || isChanged || state.evolveBusy.has(checkKey)));
     card.appendChild(actions);
     return card;
   }
@@ -230,7 +335,7 @@
     if (pending.length > 0) parts.push(headingPart("evolvePending"));
     pending.forEach(function (card) {
       const rec = card.record || {};
-      parts.push({ key: "waits:" + rec.bot_slug + ":" + rec.name, sig: [card, skillBusy(card)], build: function () { return buildPendingSkill(card); } });
+      parts.push({ key: "waits:" + rec.bot_slug + ":" + rec.name, sig: [card, skillBusy(card), textState(decisionPrefix(rec), rec)], build: function () { return buildPendingSkill(card); } });
     });
     if (used.length > 0) {
       parts.push(headingPart("evHeadUse"));
@@ -242,7 +347,7 @@
     if (setAside.length > 0) parts.push(headingPart("evolveQuarantined"));
     setAside.forEach(function (card) {
       const rec = card.record || {};
-      parts.push({ key: "aside:" + rec.quarantine_batch_id + ":" + rec.name, sig: [card, skillBusy(card)], build: function () { return buildSetAsideSkill(card); } });
+      parts.push({ key: "aside:" + rec.quarantine_batch_id + ":" + rec.name, sig: [card, skillBusy(card), textState(restorePrefix(rec), rec)], build: function () { return buildSetAsideSkill(card); } });
     });
     if (all.length > 0) {
       const tests = {};

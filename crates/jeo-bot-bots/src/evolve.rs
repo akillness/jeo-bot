@@ -15,7 +15,7 @@ use jeo_bot_jev::{
 use jeo_bot_kg::{
     compute_quarantine_grace_days_elapsed, JevShadowEntry, JevShadowReport, KgError,
     OntologyDriftOverview, OntologyVersionSummary, QuarantineManifest, SkillDiskInspection,
-    SkillEvalRunRecord, SkillRegistryRecord, ToolRecallSummary, KG_MAX_PAGE_COUNT,
+    SkillEvalRunRecord, SkillFile, SkillRegistryRecord, ToolRecallSummary, KG_MAX_PAGE_COUNT,
     ONTOLOGY_DRIFT_HALT_THRESHOLD,
 };
 use jeo_bot_policy::{
@@ -842,6 +842,42 @@ impl BotOrchestrator {
         Ok(rolled)
     }
 
+    /// The files of a skill that waits for the owner or is set aside, read from where a yes would
+    /// take them, and what was found in them.
+    pub fn evolve_skill_files(
+        &self,
+        bot_slug: &str,
+        skill_name: &str,
+    ) -> Result<(SkillDiskInspection, Vec<SkillFile>), BotsError> {
+        let _ = self.home.load_bot(bot_slug)?;
+        let unknown = || BotsError::Kg(KgError::NotFound(format!("skill '{skill_name}'")));
+        if !self.home.kg_db_path().exists() {
+            return Err(unknown());
+        }
+        let kg = self.open_kg()?;
+        let rec = kg
+            .list_skills(Some(bot_slug))?
+            .into_iter()
+            .find(|s| s.name == skill_name)
+            .ok_or_else(unknown)?;
+        Ok(kg.read_skill_dir(
+            &self.skill_folder(&rec),
+            &rec.name,
+            parse_skill_origin(&rec.origin),
+        ))
+    }
+
+    /// Where the folder of this skill lies. One that is set aside, or goes for ever, has a folder
+    /// of its own.
+    fn skill_folder(&self, rec: &SkillRegistryRecord) -> PathBuf {
+        let skills_root = self.home.bot_dir(&rec.bot_slug).join("skills");
+        let is_aside = rec.state == "quarantined" || rec.confirm_intent == "permanent_retire";
+        match rec.quarantine_batch_id.as_deref() {
+            Some(batch) if is_aside => skills_root.join(".quarantine").join(batch),
+            _ => skills_root,
+        }
+    }
+
     pub fn evolve_skill_hitl_decision(
         &self,
         bot_slug: &str,
@@ -1223,18 +1259,9 @@ impl BotOrchestrator {
             let mut qlist = Vec::new();
             for rec in &skills {
                 if rec.state == "needs_confirm" || rec.state == "quarantined" {
-                    let skills_root = self.home.bot_dir(&rec.bot_slug).join("skills");
                     let origin = parse_skill_origin(&rec.origin);
-                    let inspection = if rec.state == "quarantined" {
-                        let qdir = rec
-                            .quarantine_batch_id
-                            .as_deref()
-                            .map(|b| skills_root.join(".quarantine").join(b))
-                            .unwrap_or_else(|| skills_root.clone());
-                        kg.inspect_skill_dir_lint(&qdir, &rec.name, origin)
-                    } else {
-                        kg.inspect_skill_dir_lint(&skills_root, &rec.name, origin)
-                    };
+                    let inspection =
+                        kg.inspect_skill_dir_lint(&self.skill_folder(rec), &rec.name, origin);
                     let eval = kg.latest_skill_eval_run(&rec.id).ok().flatten();
                     let grace_elapsed =
                         compute_quarantine_grace_days_elapsed(rec.quarantined_at.as_deref());

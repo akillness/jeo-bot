@@ -34,8 +34,8 @@ use jeo_bot_bots::{
 use jeo_bot_policy::env_filter::{is_invisible_or_bidi_char, REDACTED_LINE_MARKER};
 use jeo_bot_policy::{
     can_dispatch_in_session, clean_written_text, constant_time_eq, is_valid_channel_poll_interval,
-    redact_secrets, redact_secrets_and_pii, validate_agent_model_id, validate_bot_slug,
-    validate_channel_id, validate_channel_name, validate_cli_agent_name,
+    joiner_may_follow, redact_secrets, redact_secrets_and_pii, validate_agent_model_id,
+    validate_bot_slug, validate_channel_id, validate_channel_name, validate_cli_agent_name,
     validate_coding_workspace_path, validate_env_var_name, validate_orca_account_selector,
     RoomCalls, CHANNEL_POLL_MAX_INTERVAL_SECS, CHANNEL_POLL_MIN_INTERVAL_SECS,
     MAX_CHANNEL_LISTENERS,
@@ -70,6 +70,7 @@ pub(crate) mod hosting;
 mod page_files;
 pub(crate) mod phone;
 pub(crate) mod reader;
+mod skill_text;
 pub(crate) mod static_assets;
 pub(crate) mod team;
 
@@ -1209,10 +1210,10 @@ fn strip_ansi_and_controls(s: &str) -> Cow<'_, str> {
             out.push(ch);
             continue;
         }
-        // Persian and many emoji need the joiners. After an ASCII character one could only split
-        // a secret.
-        let joins = matches!(ch, '\u{200c}' | '\u{200d}')
-            && out.chars().next_back().is_some_and(|c| !c.is_ascii());
+        // Persian and many emoji need the joiners. Elsewhere one could only split a secret or
+        // hide a text.
+        let joins =
+            matches!(ch, '\u{200c}' | '\u{200d}') && joiner_may_follow(ch, out.chars().next_back());
         if !joins && (ch == '\r' || ch.is_control() || is_invisible_or_bidi_char(ch)) {
             continue;
         }
@@ -2587,6 +2588,7 @@ fn is_get_only_evolve_route(path: &str) -> bool {
             | "/api/ui/evolve/jev"
             | "/api/ui/evolve/ontology"
             | "/api/ui/evolve/skills"
+            | skill_text::ROUTE
             | "/api/ui/evolve/cua"
             | "/api/ui/hosting"
             | phone::STATUS
@@ -3251,6 +3253,9 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         }
         ("GET", "/api/ui/evolve/skills") => {
             handle_ui_evolve_slice(home, stream, &query_params, server_token, "skills")
+        }
+        ("GET", skill_text::ROUTE) => {
+            skill_text::handle(home, stream, &query_params, &caller, server_token)
         }
         ("GET", "/api/ui/evolve/cua") => {
             handle_ui_evolve_cua(home, stream, &query_params, server_token)
@@ -14260,6 +14265,7 @@ mod tests {
             ("GET", "/api/ui/evolve/jev", ""),
             ("GET", "/api/ui/evolve/ontology", ""),
             ("GET", "/api/ui/evolve/skills", ""),
+            ("GET", "/api/ui/evolve/skills/text", ""),
             ("GET", "/api/ui/evolve/cua", ""),
             (
                 "POST",
@@ -14325,6 +14331,7 @@ mod tests {
             "/api/ui/evolve/jev",
             "/api/ui/evolve/ontology",
             "/api/ui/evolve/skills",
+            "/api/ui/evolve/skills/text",
             "/api/ui/evolve/cua",
         ] {
             let resp = send_http(

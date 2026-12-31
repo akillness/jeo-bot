@@ -11,7 +11,8 @@ use crate::{
 use jeo_bot_ai::AgentBinaryOverrides;
 use jeo_bot_store::{random_hex, BotHome, CompleteTaskInput};
 use jeo_bot_types::{
-    AccessMode, CliAgentKind, DelegationOrigin, ItemAction, SessionKind, MAX_OPEN_TEAM_RUNS,
+    Acceptance, AccessMode, CliAgentKind, DelegationOrigin, ItemAction, SessionKind,
+    MAX_OPEN_TEAM_RUNS,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -439,6 +440,49 @@ fn one_item_keeps_the_answer_of_its_bot_byte_for_byte() {
     assert_eq!(run.result.as_deref().unwrap().trim(), answer.trim());
     assert_eq!(run.items[0].prompt, "@ana research the tides");
     exec.shutdown_and_join();
+}
+
+#[test]
+fn a_part_says_something_about_a_check_only_when_one_was_wanted() {
+    let t = Team::new();
+    let id = t.planned(
+        "Collect facts about tides, then write two posts",
+        json!([
+            part(1, "Find three facts about tides", "ana"),
+            part(2, "Write a headline about tides", "ben"),
+            part(3, "Write a post about tides", "cid"),
+        ]),
+    );
+    let verdicts = [
+        ("ana", None),
+        ("ben", Some(json!({ "status": "yielded_busy" }))),
+        (
+            "cid",
+            Some(json!({ "status": "fail", "tier": "validated", "fallback_used": false })),
+        ),
+    ];
+    for _ in &verdicts {
+        let task = t.claim();
+        let (_, verdict) = verdicts.iter().find(|v| v.0 == task.bot_slug).unwrap();
+        if let Some(payload) = verdict {
+            let db = t.db();
+            db.append_task_event(task.id, "eval_run", None, "checked", Some(payload))
+                .unwrap();
+        }
+        t.finish(&task, "Here it is.");
+    }
+    t.step(&id);
+    let run = t.run(&id);
+    assert!(run.items.iter().all(|i| i.state == "done"), "{run:#?}");
+    let found: Vec<_> = run.items.iter().map(|i| i.acceptance).collect();
+    assert_eq!(
+        found,
+        [
+            None,
+            Some(Acceptance::Unverified),
+            Some(Acceptance::DoesNotHold)
+        ]
+    );
 }
 
 /// Test 3.

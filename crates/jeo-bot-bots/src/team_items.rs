@@ -565,19 +565,17 @@ pub(crate) fn failure_code_of(db: &StateDb, task_id: u64) -> Option<String> {
 }
 
 /// What JEV's evaluation of a finished task is worth: a label, and only when the model that
-/// gave it is calibrated.
-pub(crate) fn acceptance_of(db: &StateDb, task_id: u64) -> Acceptance {
-    let Some(verdict) = last_event_payload(db, task_id, "eval_run") else {
-        return Acceptance::Unverified;
-    };
+/// gave it is calibrated. `None` when nobody wanted a check.
+pub(crate) fn acceptance_of(db: &StateDb, task_id: u64) -> Option<Acceptance> {
+    let verdict = last_event_payload(db, task_id, "eval_run")?;
     let text = |key: &str| verdict.get(key).and_then(Value::as_str).unwrap_or("");
     let fallback = verdict.get("fallback_used") != Some(&Value::Bool(false));
-    match text("status") {
+    Some(match text("status") {
         _ if fallback || !is_calibrated_tier(text("tier")) => Acceptance::Unverified,
         "pass" => Acceptance::Holds,
         "" => Acceptance::Unverified,
         _ => Acceptance::DoesNotHold,
-    }
+    })
 }
 
 #[cfg(test)]

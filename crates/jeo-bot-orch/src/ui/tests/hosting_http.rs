@@ -1,6 +1,7 @@
 //! Public origin, pairing, paired-device scope, proxy key and owner confirmation, over HTTP.
 
 mod remote_reader;
+mod skill_text;
 
 use super::*;
 use jeo_bot_types::HostingConfigFile;
