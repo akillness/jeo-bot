@@ -383,12 +383,6 @@
   text-align: left;
 }
 
-@media (max-width: 768px), (pointer: coarse) {
-  .team-line {
-    min-height: 44px;
-  }
-}
-
 .team-line .svg-icon {
   flex-shrink: 0;
   width: 14px;
@@ -589,6 +583,14 @@
 .chat-try:hover {
   border-color: var(--border-strong);
   background: var(--bg-hover);
+}
+
+/* Big enough for a finger */
+@media (max-width: 768px), (pointer: coarse) {
+  .team-line,
+  .chat-try {
+    min-height: 44px;
+  }
 }
 
 /* NeedsConfirm Decision Cards */
