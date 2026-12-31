@@ -79,6 +79,15 @@
     return !isLocalAddress() && navigator.onLine === false;
   }
 
+  /* The page "status" names it while it is open. */
+  function markConnection(status) {
+    const changed = state.sseStatus !== status;
+    state.sseStatus = status;
+    if (!changed || !isPage("status")) return;
+    state.dirty.page = true;
+    scheduleRender({});
+  }
+
   /* The computer cannot be reached since `since`. What the page shows stays there. */
   function loseConnection(since) {
     if (net.since === 0) {
@@ -87,7 +96,7 @@
       net.tellTimer = window.setTimeout(function () { if (!net.why) tellWhy(isPhoneOffline() ? "offline" : "no_computer"); }, left(ANSWER_WAIT_MS));
       net.giveUpTimer = window.setTimeout(giveUpChanges, left(GIVE_UP_MS));
     }
-    state.sseStatus = "reconnecting";
+    markConnection("reconnecting");
     setConnection(net.why || "lost");
   }
 
@@ -114,7 +123,7 @@
     net.starting = false;
     if (net.asking) net.asking.abort();
     net.seq += 1;
-    state.sseStatus = status;
+    markConnection(status);
     setConnection("");
   }
 

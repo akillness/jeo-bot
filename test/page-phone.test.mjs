@@ -148,7 +148,7 @@ test("a phone that is connected does not use up a code, another one uses it once
   assert.deepEqual([fresh.state.authenticated, fresh.signIn.open, fresh.signIn.code], [true, "bot:nubi", ""]);
 });
 
-const CONNECTION = ["askState", "scheduleSseReconnect", "loseConnection", "tellWhy", "forgetLoss", "endLoss", "whyLost", "isPhoneOffline"];
+const CONNECTION = ["askState", "markConnection", "scheduleSseReconnect", "loseConnection", "tellWhy", "forgetLoss", "endLoss", "whyLost", "isPhoneOffline"];
 const LIMITS = Object.fromEntries(["ANSWER_WAIT_MS", "REFRESH_WAIT_MS", "CHANGE_CHECK_MS", "MESSAGE_PATHS", "GIVE_UP_MS", "SHORT_MS", "SSE_BASE_BACKOFF_MS", "SSE_MAX_BACKOFF_MS"].map((name) => [name, pageConst(name)]));
 const lostAt = () => ({ since: 0, why: "", words: "", attempt: 0, probed: false, seq: 0, asking: null, openTimer: null, tellTimer: null, giveUpTimer: null, openedAt: 0, hiddenAt: 0, starting: false, unsure: null });
 
