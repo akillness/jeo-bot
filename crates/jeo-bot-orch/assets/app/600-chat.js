@@ -41,6 +41,10 @@
       partNext: "Next",
       testOnly: "Test only",
       testDone: "Test only. Nothing was done.",
+      stopLeadGone: "The bot that led this was removed.",
+      stopTeamOver: "The work of the team was already over.",
+      stopWithJeobts: "JeoBts was closed.",
+      stopFiles: "A bot was changing files. Some may have changed.",
       helpedOne: "{bot} helped",
       helpedMany: "{n} bots helped",
       uncheckedNote: "no check result",
@@ -108,6 +112,10 @@
       partNext: "다음 차례",
       testOnly: "시험만",
       testDone: "시험만 했습니다. 실제로 한 일은 없습니다.",
+      stopLeadGone: "이 일을 이끌던 봇이 제거되었습니다.",
+      stopTeamOver: "팀 작업이 이미 끝났습니다.",
+      stopWithJeobts: "JeoBts가 종료되었습니다.",
+      stopFiles: "봇이 파일을 바꾸던 중이었습니다. 일부 파일이 바뀌었을 수 있습니다.",
       helpedOne: "{bot} 봇이 도왔습니다",
       helpedMany: "봇 {n}개가 도왔습니다",
       uncheckedNote: "검사 결과 없음",
@@ -409,13 +417,26 @@
     return el("div", "msg-error", t(keys[0] === "teamNoAi" ? "noAiPhone" : keys[0]));
   }
 
-  /* Why something was stopped. "" when the text only says that it was stopped: that is nothing new. Only
-     whole sentences: "Files may have changed" after such a word has to be read. */
+  /* Why something was stopped. "" when the text only says that it was stopped: that is nothing new. */
   function stopReason(error) {
-    const text = safeStr(error);
+    // What the server keeps, in the language of the request or in English. The page has better words.
+    const known = {
+      "host bot removed": "stopLeadGone",
+      "team run ended": "stopTeamOver",
+      "the team run has ended": "stopTeamOver",
+      "팀 작업이 이미 끝났습니다": "stopTeamOver",
+      "cancelled because JeoBts was stopped": "stopWithJeobts",
+      "JeoBts가 종료되어 취소되었습니다": "stopWithJeobts"
+    };
+    // Stands after any reason. That has to be read in every case.
+    const files = /(?:; a coding task was running, so files may have changed|\. 코딩 작업이 진행 중이었으므로 파일이 바뀌었을 수 있습니다)$/;
+    const text = safeStr(error).replace(files, "");
     // The page sent the first two in its own language before 0.0.5. The others are of the team.
-    const own = [I18N.ko.reasonCancelledUi, I18N.ko.teamCancelReason, "team run cancelled", "every part was cancelled", "취소했습니다", "모든 작업이 취소되었습니다"];
-    return own.indexOf(text) >= 0 || /^cancelled( (from (TUI|REPL|Web UI)|via confirmation choice|by the (owner|submitter)|before execution|during eval))?$/.test(text) ? "" : text;
+    const own = [I18N.ko.reasonCancelledUi, I18N.ko.teamCancelReason, "team run cancelled", "every part was cancelled", "취소했습니다", "취소되었습니다", "팀 작업이 취소되었습니다", "모든 작업이 취소되었습니다"];
+    const isNothingNew = own.indexOf(text) >= 0 || /^cancelled( (from (TUI|REPL|Web UI)|via confirmation choice|by the (owner|submitter)|before execution|during eval))?$/.test(text);
+    const why = isNothingNew ? "" : (known[text] ? t(known[text]) : text);
+    if (text === safeStr(error)) return why;
+    return (why && !/[.!?]$/.test(why) ? why + "." : why) + (why ? " " : "") + t("stopFiles");
   }
 
   /* "Test only", as it was sent or as it was answered. */

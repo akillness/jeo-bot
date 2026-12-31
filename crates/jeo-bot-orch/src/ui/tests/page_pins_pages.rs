@@ -158,3 +158,38 @@ fn a_skill_is_only_decided_after_the_owner_ticked_the_box() {
         has(name, "if (!state.evolveOwnerChecks.get(key))");
     }
 }
+
+/// The page puts its own sentence in the place of these, so it must know them letter for letter.
+#[test]
+fn the_page_knows_why_the_program_stops_a_task() {
+    let runs = include_str!("../../../../jeo-bot-store/src/team.rs");
+    let texts = include_str!("../../../../jeo-bot-bots/src/team_text.rs");
+    let tasks = include_str!("../../../../jeo-bot-bots/src/tasks.rs");
+    let page = UI_APP_JS.split_once("  function stopReason(").unwrap().1;
+    let page = page.split_once("\n  }\n").unwrap().0;
+    for (source, word) in [
+        (runs, "host bot removed"),
+        (runs, "team run ended"),
+        (texts, "the team run has ended"),
+        (texts, "팀 작업이 이미 끝났습니다"),
+        (tasks, "cancelled because JeoBts was stopped"),
+        (texts, "JeoBts가 종료되어 취소되었습니다"),
+        (texts, "team run cancelled"),
+        (texts, "팀 작업이 취소되었습니다"),
+        (texts, "every part was cancelled"),
+        (texts, "모든 작업이 취소되었습니다"),
+        (texts, "취소했습니다"),
+        (texts, "취소되었습니다"),
+    ] {
+        let quoted = format!("\"{word}\"");
+        assert!(source.contains(&quoted), "the program: {word}");
+        assert!(page.contains(&quoted), "the page: {word}");
+    }
+    for end in [
+        "; a coding task was running, so files may have changed",
+        ". 코딩 작업이 진행 중이었으므로 파일이 바뀌었을 수 있습니다",
+    ] {
+        assert!(texts.contains(&format!("{end}\"")), "the program: {end}");
+        assert!(page.contains(&end[2..]), "the page: {end}");
+    }
+}

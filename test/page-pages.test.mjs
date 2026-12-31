@@ -224,7 +224,7 @@ test("a task that the owner stopped is not told as a mistake", () => {
   const why = (state, error_text) => page.detailParts({ id: 1, state, error_text }).filter((part) => part.key === "why").map((part) => [...part.sig]);
   const [en, ko] = ["en", "ko"].map((lang) => pageParts([], {}, lang).texts.reasonCancelledUi);
   for (const text of [en, ko, "cancelled from TUI", "cancelled via confirmation choice", "cancelled by the submitter", undefined]) assert.equal(why("cancelled", text).length, 0, text);
-  for (const text of ["The time of the team is over.", "cancelled by you while it was at work. Files may have changed; check the workspace.", "cancelled because JeoBts was stopped"]) {
+  for (const text of ["The time of the team is over.", "cancelled by you while it was at work. Files may have changed; check the workspace."]) {
     assert.deepEqual([...why("cancelled", text)], [[text, true]]);
   }
   assert.deepEqual([...why("failed", "disk full")], [["disk full", false]]);
