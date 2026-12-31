@@ -2,6 +2,69 @@
 
 All notable changes to `JeoBts` (formerly `jeo-bot`) are documented in this file.
 
+## [0.0.5] - 2026-12-31
+
+The page of JeoBts is one screen now, like a messenger, and your phone connects with one press and a QR code. Your bots, settings and conversations stay as they are: `state.db` keeps its schema version 11, so `0.0.4` can still open it. If JeoBts runs in the background, run `jbs service install` once more after the update. **If you go back to `0.0.4`:** run `jbs mobile off` first, because `0.0.4` does not know the setting **Only my Tailscale account**.
+
+### New
+
+- **One screen**: The page shows your chats and the conversation beside them. Everything else, such as Activity, Settings or the editor of a bot, opens on top of the conversation. Back or `Escape` goes one step back and in the end to the conversation, and what you have typed there is still in the field.
+- **Use on your phone**: Press **Use on your phone** and **Connect my phone**, then scan the QR code. JeoBts makes the private connection through Tailscale itself. The page says in plain words what is missing, for example that Tailscale is not installed, and goes on by itself when it is done. The code works once and for 5 minutes, and the phone stays signed in for 30 days. With **Only my Tailscale account**, other people in your Tailscale network do not get in. See [`docs/HOSTING.md`](./docs/HOSTING.md).
+- **`jbs mobile`**: The same from the terminal, with the QR code in the terminal window. `jbs mobile status` shows what is on, and `jbs mobile off` stops it, also while JeoBts is not running.
+- **Help where you need it**: Explanations stand behind a small "i" and open as a speech bubble, so the page itself has much less text.
+- **A list of chats**: Search for names and the newest messages, show only bots, groups, channels or archived conversations, and see at a glance who works, who has a new answer and where something waits for you. The `+` above the list makes a new group, adds a bot or connects Slack or Discord.
+- **A conversation that reads like a messenger**: Older messages come page by page. A question of a bot stands at its message with the same three answers everywhere. When the team worked on an answer, press the line below it, such as "3 bots helped", to see who did what.
+- **`+` beside the message field**: Choose the model, the thinking time and a project folder there. **Ask me before it starts** and **Test only** are there too. What you chose stands above the field.
+- **Activity**: One page shows what waits for you and all work, old and new. **Details** shows one piece of work: the question, the answer, and step by step how it was done.
+- **AI accounts**: One row for each AI. A press opens its sign-in, key or address in place.
+- **About a chat**: The name at the top of a conversation opens the page of this bot, group or channel, with its earlier conversations.
+- **New drawings**: The eight bots have a new, softer style, on the page, in the app icon and in the guides.
+- **New guides**: The README is much shorter. All commands stand in [`docs/CLI.md`](./docs/CLI.md), grouped by what you want to do.
+
+### Where things are now
+
+| In 0.0.4 | In 0.0.5 |
+|---|---|
+| Bot Sessions | The list **Chats**. Name, pause, archive and delete: press the name at the top of the conversation |
+| Bots Fleet, + Bot | The list; `+` above it > **Add a bot** |
+| Chat & Rooms | The conversation. Rooms are called groups: `+` above the list > **New group** |
+| Discord & Slack | **Settings** > **Slack and Discord** |
+| Tasks & Queue, Task Inspector | **Activity** and **Details** |
+| Team | **Settings** > **Team** |
+| Providers & JEV | **Settings** > **AI accounts**, and **Settings** > **JEV** under **For experts** |
+| Devices & hosting | **Use on your phone**; your own address and background work: **Other ways to connect** there |
+| Skills HITL | **Settings** > **Skills** under **For experts** |
+| Knowledge & Ontology | **Settings** > **Memory** under **For experts** |
+| Browser & CUA Gate | **Settings** > **Screen control** under **For experts** |
+| Light or dark, language, Framed or Compact | **Settings** > **Look and language** |
+| Tiles with numbers, Refresh | **Settings** > **Status** |
+
+The number keys still open the same things: `1` the list, `2` Slack and Discord, `3` the conversation, `4` Activity, `5` AI accounts, `6` Skills, `7` Memory, `8` Screen control, `9` Team, `0` Use on your phone.
+
+### Changed
+
+- **Deleting a conversation keeps the work**: The messages leave the conversation, but what the bot did stays in Activity. Before, the old messages turned up again in the first conversation with this bot.
+- **Your own tunnel still works.** Its address and the switches for scheduled jobs and channels are now under **Use on your phone** > **Other ways to connect**. Your devices stand on the page **Use on your phone** itself.
+- **The page says why it lost JeoBts** and tries again by itself. It tells you what to do when a phone has no connection, when JeoBts was stopped, and when it was updated. A message that did not arrive stays in the field.
+
+### For scripts and other programs
+
+- **One conversation page by page**: `GET /api/ui/tasks?conversation=<key>` returns the newest messages of one conversation. The key is `bot:<bot>` for the first conversation with a bot, or the `sess-...` id of a conversation. The answer has `tasks`, `runs`, `counts`, `more` and `next`; send `next` as `before=` to get older ones. `limit` is 1 to 200, and 50 without it. Together with `bot=` or `state=` it answers `400 conversation_filter_alone`. Without `conversation=` the answer is the same as in `0.0.4`.
+- **`last_message` of a group**: Each room in `GET /api/ui/state` and `GET /api/ui/rooms` has `last_message` with `sender`, `text` (one line, at most 120 characters) and `created_at`, or `null` for a group without messages.
+- **Deleted conversations**: `GET /api/ui/tasks` still lists the tasks of a deleted conversation, and each keeps its `session_id`. A script must not expect that a conversation with this id exists.
+- **`jbs mobile --json`** prints the state for a script, asks nothing and does not wait. Exit code `0` means done, `1` means that something is left to do. `start` needs `--yes`, because the name of your computer becomes public. The routes behind it are `GET /api/ui/hosting/phone` and `POST /api/ui/hosting/phone/start` and `/stop`, for the owner at this computer only.
+- **Pairing codes** now come with `open`, the chat that the phone shows first, and `qr`, the picture of the code.
+- **The token of `jbs ui`**: While `jbs ui` runs with a token that it made itself, the token is in `~/.jeo-bot/ui-<port>.token`, readable only by you, so that `jbs mobile` finds it. The file goes away when `jbs ui` ends. With `--token-file` or `--token-env` nothing is written.
+
+### Fixed
+
+- **A lost connection loses no message**: If the connection breaks off while you send, your text stays in the field and the page tells you to look before you send it again. When JeoBts is back, the page looks for the message itself and empties the field if it arrived.
+- **Strangers get nothing**: Over the Tailscale address, everybody whom you did not let in gets the same page for every path. Only signed Slack and Discord webhooks pass.
+- **Others cannot use up all connections**: Sign-ins that never end no longer keep you out. At most 8 are open at once, and more get `503 too_many_connections`. Webhooks have a limit of their own.
+- **Changes count at once**: If you switch phone access off in one window or in the terminal, every running JeoBts with the same data follows immediately.
+- **One damaged task no longer closes its conversation.**
+- **Small phones, the keyboard and screen readers**: Buttons are big enough for a finger, long names no longer push anything out of sight, and the keyboard keeps its place when new messages arrive.
+
 ## [0.0.4] - 2026-12-31
 
 JeoBts bots can now work as a team, keep running in the background and be used from your phone. Installers replace the manual download. **Before you update:** `state.db` moves to schema version 11. Version 0.0.3 cannot open it afterwards, so copy `~/.jeo-bot` first if you may want to go back.
