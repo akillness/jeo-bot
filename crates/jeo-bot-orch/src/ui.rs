@@ -81,7 +81,6 @@ pub const MAX_UI_SESSIONS: usize = 64;
 pub const UI_SESSION_TTL_SECS: u64 = 24 * 60 * 60;
 pub const MIN_LOOPBACK_TOKEN_LEN: usize = 16;
 pub const UI_SESSION_COOKIE_NAME: &str = "jeo_ui_session";
-const MAX_SAME_COOKIES: usize = 8;
 pub const UI_CSRF_HEADER_NAME: &str = "x-jeo-csrf-token";
 pub const UI_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 /// Longest text of the newest message in the short form of a room.
@@ -995,7 +994,7 @@ fn has_forbidden_query_token(params: &BTreeMap<String, String>) -> bool {
 
 /// Every value that this browser sent for the cookie `name`. A page on another computer of the
 /// same network can add cookies of that name, so each one is checked and none takes the place of
-/// the own one.
+/// the own one. JeoBts gives out 64 hex digits; nothing else is worth a look.
 fn cookie_values<'a>(
     headers: &'a BTreeMap<String, String>,
     name: &'a str,
@@ -1003,9 +1002,9 @@ fn cookie_values<'a>(
     let raw = headers.get("cookie").map_or("", String::as_str);
     raw.split(';')
         .filter_map(|part| part.split_once('='))
-        .filter(move |(k, v)| k.trim() == name && !v.trim().is_empty())
+        .filter(move |(k, _)| k.trim() == name)
         .map(|(_, v)| v.trim())
-        .take(MAX_SAME_COOKIES)
+        .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn is_json_content_type(headers: &BTreeMap<String, String>) -> bool {

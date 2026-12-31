@@ -437,8 +437,9 @@ fn pairing_creates_a_persistent_device_with_a_strict_cookie() {
     // The session works, and works after a restart: nothing about it is in memory only.
     let state = s.public("GET", "/api/ui/state", Some(&phone), None);
     assert_eq!(http_status(&state), 200, "{state}");
+    let headers = BTreeMap::from([("cookie".to_string(), phone.cookie.clone())]);
     let other = hosting::HostingState::default();
-    assert!(other.authenticate(&s.home, &secret).is_some());
+    assert!(other.device_of(&s.home, &headers).is_some());
     let hosting = http_json_body(&s.public("GET", "/api/ui/hosting", Some(&phone), None));
     assert_eq!(hosting["current_device_id"], paired["device"]["id"]);
     assert_eq!(hosting["can_manage"], false);
@@ -800,6 +801,13 @@ fn a_cookie_of_somebody_else_signs_no_phone_out() {
     let (phone, _) = s.pair(&owner, "phone");
     let device = format!("{}=x", hosting::UI_DEVICE_COOKIE_NAME);
     let session = format!("{UI_SESSION_COOKIE_NAME}=x");
+    // Cookies with a longer path come first, and nothing limits how many somebody sets.
+    let many = |name: &str| {
+        let cookies = (0..80).map(|n| format!("{name}={n:064x}; "));
+        cookies.collect::<String>()
+    };
+    let devices_first = many(hosting::UI_DEVICE_COOKIE_NAME);
+    let sessions_first = many(UI_SESSION_COOKIE_NAME);
     let good = |cookie: &str| {
         let headers = [("Host", PUBLIC_HOST), ("Cookie", cookie)];
         http_status(&s.call("GET", "/api/ui/state", &headers, None))
@@ -811,6 +819,10 @@ fn a_cookie_of_somebody_else_signs_no_phone_out() {
         format!("{device}{}; {own}", "0".repeat(63)),
         format!("{session}; {session}y; {own}"),
         format!("{session}; {session}y; {}", owner.cookie),
+        format!("{}{own}", format!("{device}; ").repeat(40)),
+        format!("{devices_first}{own}"),
+        format!("{sessions_first}{own}"),
+        format!("{sessions_first}{}", owner.cookie),
     ] {
         assert_eq!(good(&with), 200, "{with}");
     }
@@ -824,7 +836,7 @@ fn a_cookie_of_somebody_else_signs_no_phone_out() {
     // Pairing once more and signing out find the own device among them too.
     let devices = || hosting::valid_devices(&s.home).unwrap().len();
     let code = s.pair_code(&owner)["code"].as_str().unwrap().to_string();
-    let cookie = format!("{device}; {own}");
+    let cookie = format!("{devices_first}{own}");
     let resp = s.call(
         "POST",
         "/api/ui/pair",
@@ -839,7 +851,7 @@ fn a_cookie_of_somebody_else_signs_no_phone_out() {
     assert_eq!(good(own), 401, "the old one");
     assert_eq!(devices(), 1);
     let again = Browser {
-        cookie: format!("{device}; {}", again.cookie),
+        cookie: format!("{devices_first}{}", again.cookie),
         csrf: again.csrf,
     };
     let resp = s.public("POST", "/api/ui/logout", Some(&again), Some(&json!({})));
@@ -1054,13 +1066,13 @@ fn a_cookie_alone_never_reveals_the_csrf_token() {
     assert_eq!(http_status(&resp), 403, "{resp}");
     // The device cookie reaches every port of the host name, so its token must not be something
     // a reader of the cookie can work out: it depends on a key that only this host has.
-    let secret = phone.cookie.split('=').nth(1).unwrap();
+    let headers = BTreeMap::from([("cookie".to_string(), phone.cookie.clone())]);
     let restarted = hosting::HostingState::default();
-    let same_host = restarted.authenticate(&s.home, secret).unwrap();
+    let same_host = restarted.device_of(&s.home, &headers).unwrap();
     assert_eq!(same_host.csrf, phone.csrf, "stable across a restart");
     fs::write(s.home.token_path(), "f".repeat(64)).unwrap();
     let other_key = hosting::HostingState::default();
-    let other_key = other_key.authenticate(&s.home, secret).unwrap();
+    let other_key = other_key.device_of(&s.home, &headers).unwrap();
     assert_ne!(other_key.csrf, phone.csrf, "derived from the cookie alone");
     // Bearer clients cannot sign in with a form, so they still read it from the state.
     assert!(!fetch_csrf_bearer(s.addr, &s.token).is_empty());

@@ -11,8 +11,9 @@ use crate::tailscale::account_key;
 use jeo_bot_policy::{
     hmac_sha256, normalize_public_origin, sha256_hex, validate_hosting_config, TeamPolicyError,
 };
-use jeo_bot_store::{device_label, MAX_DEVICE_LABEL_CHARS};
+use jeo_bot_store::{device_label, StateDb, MAX_DEVICE_LABEL_CHARS};
 use jeo_bot_types::{HostingConfigFile, PairedDevice, PhoneAccess};
+use std::cell::OnceCell;
 use std::sync::{OnceLock, RwLock, RwLockReadGuard};
 use std::time::SystemTime;
 
@@ -615,14 +616,14 @@ pub(crate) struct HostingState {
     naming: Mutex<()>,
 }
 
+/// The database, opened once at most, and only if a check needs it.
+type LazyDb = OnceCell<Option<StateDb>>;
+
 impl HostingState {
     /// The active device behind a cookie value, if any.
-    pub(crate) fn authenticate(&self, home: &BotHome, secret: &str) -> Option<DeviceAuth> {
-        if secret.len() != 64 || !secret.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
+    fn authenticate(&self, home: &BotHome, db: &LazyDb, secret: &str) -> Option<DeviceAuth> {
         let secret_hash = sha256_hex(secret.as_bytes());
-        let id = self.active_device_id(home, &secret_hash)?;
+        let id = self.active_device_id(home, db, &secret_hash)?;
         Some(DeviceAuth {
             id,
             csrf: self.device_csrf(home, secret)?,
@@ -632,11 +633,11 @@ impl HostingState {
     }
 
     pub(crate) fn is_still_valid(&self, auth: &DeviceAuth) -> bool {
-        self.active_device_id(&auth.home, &auth.secret_hash)
+        self.active_device_id(&auth.home, &LazyDb::new(), &auth.secret_hash)
             .is_some()
     }
 
-    fn active_device_id(&self, home: &BotHome, secret_hash: &str) -> Option<String> {
+    fn active_device_id(&self, home: &BotHome, db: &LazyDb, secret_hash: &str) -> Option<String> {
         let now = Instant::now();
         {
             let checks = self.checks.lock().unwrap_or_else(|e| e.into_inner());
@@ -646,27 +647,29 @@ impl HostingState {
                 }
             }
         }
-        let found = home.open_db().and_then(|db| {
-            let device = db.find_paired_device_by_hash(secret_hash)?;
+        let db = db.get_or_init(|| home.open_db().ok()).as_ref();
+        let found = db.and_then(|db| {
+            let device = db.find_paired_device_by_hash(secret_hash).ok()?;
             if let Some(d) = &device {
-                db.touch_paired_device(&d.id)?;
+                db.touch_paired_device(&d.id).ok()?;
             }
-            Ok(device)
+            Some(device)
         });
         self.settle_check(secret_hash, found, now)
     }
 
     /// Remember what the database said at `now`, unless this process revoked the device since.
+    /// `None`: it could not be read.
     fn settle_check(
         &self,
         secret_hash: &str,
-        found: Result<Option<PairedDevice>, StoreError>,
+        found: Option<Option<PairedDevice>>,
         now: Instant,
     ) -> Option<String> {
         let mut guard = self.checks.lock().unwrap_or_else(|e| e.into_inner());
         let DeviceChecks { by_secret, revoked } = &mut *guard;
         match found {
-            Ok(Some(device)) if !revoked.contains(&device.id) => {
+            Some(Some(device)) if !revoked.contains(&device.id) => {
                 if by_secret.len() >= MAX_UI_SESSIONS {
                     by_secret
                         .retain(|_, c| now.duration_since(c.checked_at) < DEVICE_DB_ERROR_GRACE);
@@ -683,11 +686,11 @@ impl HostingState {
                 Some(device.id)
             }
             // Unknown secrets are not remembered, so made-up cookies cannot fill the map.
-            Ok(_) => {
+            Some(_) => {
                 by_secret.remove(secret_hash);
                 None
             }
-            Err(_) => by_secret
+            None => by_secret
                 .get(secret_hash)
                 .filter(|c| c.valid && now.duration_since(c.last_valid_at) < DEVICE_DB_ERROR_GRACE)
                 .map(|c| c.id.clone()),
@@ -734,8 +737,9 @@ impl HostingState {
         home: &BotHome,
         headers: &BTreeMap<String, String>,
     ) -> Option<DeviceAuth> {
+        let db = LazyDb::new();
         cookie_values(headers, UI_DEVICE_COOKIE_NAME)
-            .find_map(|secret| self.authenticate(home, secret))
+            .find_map(|secret| self.authenticate(home, &db, secret))
     }
 
     /// Drop the device a browser was using before it signed in another way.
@@ -1363,13 +1367,13 @@ mod tests {
         let device = db.add_paired_device("phone", &hash, 1).unwrap();
         let hosting = HostingState::default();
         // The database is read, then the owner revokes, then the answer is stored.
-        let read_before = db.find_paired_device_by_hash(&hash);
+        let read_before = db.find_paired_device_by_hash(&hash).ok();
         assert!(hosting.revoke(&home, &device.id).unwrap());
         assert_eq!(
             hosting.settle_check(&hash, read_before, Instant::now()),
             None
         );
-        assert_eq!(hosting.active_device_id(&home, &hash), None);
+        assert_eq!(hosting.active_device_id(&home, &LazyDb::new(), &hash), None);
         let _ = std::fs::remove_dir_all(base);
     }
 
