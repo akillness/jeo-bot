@@ -1,5 +1,5 @@
 //! Wave 5A CLI handlers:
-//! - `jeo-bot host serve|status|acl`
+//! - `jeo-bot host serve|status|acl|capture-resolve`
 //! - `jeo-bot cell run|rpc`
 //! - `jeo-bot db status|encrypt|verify`
 //! - `jeo-bot backup create|verify|restore`
@@ -88,6 +88,16 @@ pub(crate) fn handle_host(home: &BotHome, args: &[String]) -> Result<(), String>
     let sub = args.first().map(String::as_str).unwrap_or("status");
     let rest = if args.is_empty() { args } else { &args[1..] };
     match sub {
+        "--help" | "-h" | "help" => {
+            println!("Usage: jeo-bot host <subcommand> [options]");
+            println!("  serve [--uds <path>] [--allow-peer-uid <uid>] [--dry-run]");
+            println!("  status [--uds <path>] [--token-env <VAR>] [--json]");
+            println!("  acl show [--include-revoked] [--json]");
+            println!("  acl issue [--role <readonly|worker|connector>] [--scope <s>] [--space <sp>] [--ttl-secs <n>] [--json]");
+            println!("  acl revoke --id <peer_id> [--json]");
+            println!("  capture-resolve <id> [--dismiss] [--json]");
+            Ok(())
+        }
         "serve" => {
             validate_flags(rest, &["--dry-run"], &["--uds", "--allow-peer-uid"])?;
             let uds_path = flag_value(rest, "--uds")

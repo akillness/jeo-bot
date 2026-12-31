@@ -1551,14 +1551,64 @@ impl StateDb {
 
     pub fn expire_stale_sentinel_approvals(&self) -> Result<usize, StoreError> {
         let now = now_iso();
-        Ok(self.conn.execute(
+        let mut expired = self.conn.execute(
             "UPDATE sentinel_approvals
              SET status = 'expired', updated_at = ?1
              WHERE status IN ('pending', 'approved')
                AND expires_at IS NOT NULL
                AND expires_at <= ?1",
             params![now],
-        )?)
+        )?;
+        // P4-L3: Also expire pending Sentinel approvals whose owning peer_acl_tokens row is revoked/expired.
+        let has_peer_tokens: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'peer_acl_tokens'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if has_peer_tokens {
+            let now_utc = chrono::Utc::now();
+            let mut stale_ids = Vec::new();
+            {
+                let mut stmt = self.conn.prepare(
+                    "SELECT a.id, t.revoked, t.revoked_at, t.expires_at
+                     FROM sentinel_approvals a
+                     JOIN peer_acl_tokens t ON t.id = a.session_id
+                     WHERE a.status = 'pending'",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)? != 0,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })?;
+                for r in rows {
+                    let (id, revoked, revoked_at, expires_at) = r?;
+                    if !crate::wave5a::is_peer_token_active(
+                        revoked,
+                        revoked_at.as_deref(),
+                        expires_at.as_deref(),
+                        now_utc,
+                    ) {
+                        stale_ids.push(id);
+                    }
+                }
+            }
+            for id in stale_ids {
+                expired += self.conn.execute(
+                    "UPDATE sentinel_approvals
+                     SET status = 'expired', updated_at = ?2
+                     WHERE id = ?1 AND status = 'pending'",
+                    params![id, now],
+                )?;
+            }
+        }
+        Ok(expired)
     }
 
     /// P3-L6: Counts unexpired `pending` Sentinel approvals owned by active (unrevoked, unexpired)

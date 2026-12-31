@@ -4746,7 +4746,7 @@ COMMANDS:
   slack post | linear <op> | google <op> | telegram <op> Standalone connector CLIs (zero Orca runtime dependency)
   ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>] [--trust-proxy-loopback] [--dry-run] [--no-executor] Embedded local Web dashboard & SSE live sync
   serve [--host 127.0.0.1] [--port 7878] [--ui] [--trust-proxy-loopback] [--dry-run] [--tick-secs <n>] Local loopback HTTP/JSON-RPC daemon + signed channel ingress
-  host serve|status|acl [show|issue|revoke]  Split-privilege jeo-host UDS server & PeerACL (10th Rattle FSM)
+  host serve|status|acl [show|issue|revoke]|capture-resolve <id> [--dismiss] Split-privilege jeo-host UDS server, PeerACL (10th Rattle FSM) & capture queue
   cell run --uds <path> --role <r> -- <cmd>  Launch sandboxed zero-secret cell process (or `cell rpc`)
   db status|encrypt|verify [--passphrase-env <VAR>] Database status, optional SQLCipher encrypt & integrity verify
   backup create|verify|restore [--encrypt]   Atomic SQLite backup archive (plain or AEAD encrypted)

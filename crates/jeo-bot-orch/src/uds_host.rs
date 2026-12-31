@@ -2662,6 +2662,18 @@ mod unix_impl {
                     .unwrap(),
                 0
             );
+            // P4-L3: Revoking wk1 also expires its pending Sentinel approvals in DB (not just excluded from count).
+            let wk1_pending_rows: Vec<_> = db
+                .list_sentinel_approvals(Some(ApprovalDecisionStatus::Pending), None, 200)
+                .unwrap()
+                .into_iter()
+                .filter(|a| a.session_id.as_deref() == Some(wk1_sum.id.as_str()))
+                .collect();
+            assert!(
+                wk1_pending_rows.is_empty(),
+                "P4-L3 expected 0 pending approvals for revoked token, got {}",
+                wk1_pending_rows.len()
+            );
             // Backdated >24h capture on wk2 auto-expires.
             let old_ts = (chrono::Utc::now() - chrono::Duration::hours(25))
                 .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);

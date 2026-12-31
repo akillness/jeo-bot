@@ -291,13 +291,30 @@ impl StateDb {
 
     pub fn revoke_peer_token(&self, id: &str) -> Result<bool, StoreError> {
         let ts = now_iso();
-        let n = self.conn.execute(
-            "UPDATE peer_acl_tokens
-             SET revoked = 1, revoked_at = COALESCE(revoked_at, ?2)
-             WHERE id = ?1",
-            params![id, ts],
-        )?;
-        Ok(n > 0)
+        self.with_savepoint("sp_revoke_peer_token", |conn| {
+            let n = conn.execute(
+                "UPDATE peer_acl_tokens
+                 SET revoked = 1, revoked_at = COALESCE(revoked_at, ?2)
+                 WHERE id = ?1",
+                params![id, ts],
+            )?;
+            if n > 0 {
+                // P4-L3: Expire pending capture requests and pending Sentinel approvals owned by this token.
+                let _ = conn.execute(
+                    "UPDATE peer_capture_requests
+                     SET status = 'expired', resolved_at = COALESCE(resolved_at, ?2)
+                     WHERE peer_id = ?1 AND status = 'pending'",
+                    params![id, ts],
+                )?;
+                let _ = conn.execute(
+                    "UPDATE sentinel_approvals
+                     SET status = 'expired', updated_at = ?2
+                     WHERE session_id = ?1 AND status = 'pending'",
+                    params![id, ts],
+                )?;
+            }
+            Ok(n > 0)
+        })
     }
 
     // ---------- Peer credential capture requests (M-9) ----------
