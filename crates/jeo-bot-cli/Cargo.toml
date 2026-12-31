@@ -11,6 +11,11 @@ description = "JeoBts CLI binary and interactive Secretary REPL"
 name = "jbs"
 path = "src/main.rs"
 
+# Its program is also the stand-in for `tailscale`, so it has a main() of its own.
+[[test]]
+name = "mobile"
+harness = false
+
 [lints]
 workspace = true
 

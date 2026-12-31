@@ -64,6 +64,8 @@ exit 1"#
             .env("HOME", self.base.join("user"))
             .env("JEO_BOT_HOME", self.base.join("home"))
             .env("PATH", format!("{}/bin:/usr/bin:/bin", self.base.display()))
+            // Never the Tailscale of the person who runs this.
+            .env("JEO_BOT_TAILSCALE", self.base.join("no-tailscale"))
             .current_dir(self.base.join("project"))
             .args(args);
         cmd

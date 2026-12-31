@@ -42,6 +42,7 @@ const COMMANDS: &[&str] = &[
     "orch",
     "ui",
     "serve",
+    "mobile",
     "service",
     "proxy-key",
     "import",
@@ -67,7 +68,12 @@ fn typed(jbs: &Jbs, args: &[&str], lines: &str) -> String {
 fn init_says_what_to_do_next() {
     let jbs = Jbs::new("init");
     let said = jbs.ok(&["init"]);
-    for step in ["jbs login", "jbs team templates install --all", "jbs ui"] {
+    for step in [
+        "jbs login",
+        "jbs team templates install --all",
+        "jbs ui",
+        "jbs mobile",
+    ] {
         assert!(said.contains(step), "{step}: {said}");
     }
     let json = jbs.json(&["init", "--json"]);
@@ -131,6 +137,12 @@ fn every_command_has_help() {
     assert!(jbs.ok(&["tasks", "submit", "-h"]).contains("jbs tasks"));
     let service = jbs.ok(&["service", "install", "--help"]);
     assert!(service.contains("jbs service install|"), "{service}");
+    for args in [&["mobile", "off", "-h"][..], &["help", "mobile"]] {
+        assert!(jbs.ok(args).contains("--no-wait"), "{args:?}");
+    }
+    let korean = jbs.ok(&["mobile", "--korean", "--help"]);
+    assert!(korean.contains("휴대폰에서 JeoBts 쓰기"), "{korean}");
+    assert!(jbs.fails(&["mobile", "on"]).contains("usage: jbs mobile"));
     assert!(!jbs.base.join("home").exists(), "help writes nothing");
     assert!(jbs
         .fails(&["nonsense", "--help"])

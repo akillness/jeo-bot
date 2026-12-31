@@ -34,6 +34,8 @@ impl TempHome {
         cmd.env_clear()
             .env("HOME", self.0.join("home"))
             .env("JEO_BOT_HOME", self.bot_home())
+            // Never the Tailscale of the person who runs this.
+            .env("JEO_BOT_TAILSCALE", self.0.join("no-tailscale"))
             .env("PATH", "/usr/bin:/bin");
         cmd
     }
@@ -560,8 +562,34 @@ fn service_install_start_stop_and_uninstall() {
     let logs = service(&home, &["logs", "--lines", "2"]);
     assert_eq!(String::from_utf8(logs.stdout).unwrap(), "two\nthree\n");
 
+    // `jbs mobile` finds the service on the port that it was installed with, and its token.
+    let host = home
+        .jbs()
+        .args(["ui", "--no-executor", "--port", &port_s, "--token-file"])
+        .arg(home.bot_home().join("daemon.token"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let host = Running(host);
+    wait_until("server start", || healthy(port));
+    let out = home.jbs().args(["mobile", "status"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let said = text(&out);
+    assert!(said.contains("Tailscale is missing"), "{said}");
+    drop(host);
+
     let out = service(&home, &["uninstall"]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(!unit.exists());
     assert!(home.bot_home().join("daemon.token").exists());
+    assert!(!text(&out).contains("jbs mobile"), "{}", text(&out));
+
+    // Phones do not go away with the service.
+    let hosting = r#"{"version":1,"public_origin":"https://my-mac.example.ts.net","phone":{"host":"my-mac.example.ts.net","https_port":443,"local_port":4789,"made_here":true,"only_me":false,"owner":""}}"#;
+    fs::write(home.bot_home().join("hosting.json"), hosting).unwrap();
+    fs::write(&unit, written).unwrap();
+    let out = text(&service(&home, &["uninstall"]));
+    let hint = "Phone access is still on. To switch it off: jbs mobile off\n";
+    assert!(out.ends_with(hint), "{out}");
 }

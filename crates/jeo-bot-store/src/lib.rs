@@ -5,7 +5,7 @@ pub use engine_state::*;
 mod team;
 pub use team::*;
 
-use chrono::Utc;
+use chrono::{DateTime, Local, Utc};
 use jeo_bot_policy::{
     assert_no_raw_bot_secrets, available_task_slots, can_enqueue, can_session_transition,
     can_transition, check_transition, clamp_fallback_hops, clamp_max_hops, clamp_max_turns,
@@ -153,6 +153,27 @@ pub enum StoreError {
 
 pub fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// A saved time as the clock of this computer shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalTime {
+    /// `2026-12-31`
+    pub day: String,
+    /// `09:12`
+    pub clock: String,
+    pub days_ago: i64,
+}
+
+pub fn local_time(iso: &str) -> Option<LocalTime> {
+    let at = DateTime::parse_from_rfc3339(iso)
+        .ok()?
+        .with_timezone(&Local);
+    Some(LocalTime {
+        day: at.format("%Y-%m-%d").to_string(),
+        clock: at.format("%H:%M").to_string(),
+        days_ago: (Local::now().date_naive() - at.date_naive()).num_days(),
+    })
 }
 
 pub fn now_ms() -> i64 {
@@ -8903,6 +8924,25 @@ fn map_router_health_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RouterHealth
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_time_is_shown_on_the_clock_of_this_computer() {
+        // The same instant, written in two ways. Which hour it is depends on this computer.
+        let noon = local_time("2020-01-15T12:00:00.000Z").unwrap();
+        assert_eq!(
+            Some(&noon),
+            local_time("2020-01-15T21:00:00+09:00").as_ref()
+        );
+        assert!(
+            noon.days_ago > 0 && noon.day.starts_with("2020-01-1"),
+            "{noon:?}"
+        );
+        assert_eq!((noon.clock.len(), &noon.clock[2..3]), (5, ":"));
+        assert_eq!(local_time("yesterday"), None);
+        let today = local_time(&now_iso()).unwrap();
+        // Unless midnight has just passed.
+        assert!((0..=1).contains(&today.days_ago), "{today:?}");
+    }
 
     #[test]
     fn a_test_cannot_use_the_real_home() {

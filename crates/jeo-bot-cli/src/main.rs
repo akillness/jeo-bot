@@ -4,6 +4,7 @@ mod auth;
 mod bot_profile;
 mod evolve;
 mod host;
+mod mobile;
 mod provider;
 mod team;
 mod team_chat;
@@ -19,9 +20,8 @@ use jeo_bot_orch::{
     UiServeConfig, DEFAULT_HOST, DEFAULT_PORT, DEFAULT_UI_PORT,
 };
 use jeo_bot_policy::{
-    run_policy_verification, validate_cli_agent_name, validate_env_var_name,
-    CHANNEL_POLL_MIN_INTERVAL_SECS, DEFAULT_ROOM_MAX_HOPS, DEFAULT_ROOM_MAX_TURNS,
-    RATTLE_UPSTREAM_COMMIT,
+    run_policy_verification, validate_cli_agent_name, CHANNEL_POLL_MIN_INTERVAL_SECS,
+    DEFAULT_ROOM_MAX_HOPS, DEFAULT_ROOM_MAX_TURNS, RATTLE_UPSTREAM_COMMIT,
 };
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{
@@ -42,7 +42,8 @@ const NEXT_STEPS: &str = "Next steps:
   1. Connect an AI:         jbs login
   2. Add the starter team:  jbs team templates install --all
                             jbs team enable
-  3. Open the page:         jbs ui";
+  3. Open the page:         jbs ui
+  4. Use it on your phone:  jbs mobile";
 /// What `setup` and `router init` say without any AI. They write router.json themselves, which
 /// `--no-sync` leaves to them.
 const CONNECT_AN_AI: &str = "No OAuth or API providers configured yet. Configure either an OAuth CLI agent (`jbs auth login <agy|claude|codex|jeo|gemini|opencode|pi> --no-sync`) or an API/local provider (`jbs provider set <openai|anthropic|gemini|openrouter|ollama|llama-cpp|vllm> --model <id> [--api-key-stdin | --api-key-env <VAR> | --local]`), or pass `--providers <list>`.";
@@ -89,7 +90,10 @@ fn main() {
         // `writeln!` gives back what `println!` panics with.
         Ok(Err(err)) if err == "Broken pipe (os error 32)" => {}
         Ok(Err(err)) => {
-            eprintln!("error: {err}");
+            // Without a text the command has said itself what is left to do.
+            if !err.is_empty() {
+                eprintln!("error: {err}");
+            }
             std::process::exit(1);
         }
         Err(panic) if reader_is_gone(&*panic) => {}
@@ -127,8 +131,8 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
         );
     }
     let rest = &args[1..];
-    // `tui` and `team` have a longer help of their own.
-    if wants_help(rest) && !matches!(cmd, "tui" | "team") {
+    // These have a longer help of their own.
+    if wants_help(rest) && !matches!(cmd, "tui" | "team" | "mobile") {
         if let Some(help) = command_help(cmd) {
             println!("{help}");
             return Ok(());
@@ -144,6 +148,7 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
             match rest.first().map(String::as_str) {
                 Some("tui") => print_tui_help(),
                 Some("team") => return team::handle_team(&orch, &["help".to_string()]),
+                Some("mobile") => return mobile::handle_mobile(&home, &["--help".to_string()]),
                 Some(topic) => {
                     let help = command_help(topic).ok_or_else(|| {
                         format!("unknown command '{topic}'. Run `jbs --help` for usage.")
@@ -529,37 +534,16 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
                     ));
                 }
             }
-            let token_env_name = flag_value(rest, "--token-env");
-            let token = match token_env_name.as_deref() {
-                Some(var_name) => {
-                    validate_env_var_name("--token-env", var_name).map_err(|e| e.to_string())?;
-                    let val = std::env::var(var_name).map_err(|_| {
-                        format!("environment variable '{var_name}' is not set or not valid UTF-8")
-                    })?;
-                    let trimmed = val.trim();
-                    if trimmed.is_empty() {
-                        return Err(format!("environment variable '{var_name}' is empty"));
-                    }
-                    Some(trimmed.to_string())
-                }
-                None => None,
-            };
-            let token = match flag_value(rest, "--token-file").map(PathBuf::from) {
-                Some(_) if token.is_some() => {
-                    return Err("use either --token-env or --token-file".to_string());
-                }
-                Some(path) => {
-                    eprintln!("Auth token is read from {}", path.display());
-                    Some(host::token_from_file(&home, &path)?)
-                }
-                None => token,
-            };
+            let token = host::token_from_args(rest, |path| {
+                eprintln!("Auth token is read from {}", path.display());
+                host::token_from_file(&home, path)
+            })?;
             let cfg = UiServeConfig {
                 host,
                 port,
                 bot,
                 token,
-                token_env_name,
+                token_env_name: flag_value(rest, "--token-env"),
                 dry_run: has_flag(rest, "--dry-run"),
                 no_executor: has_flag(rest, "--no-executor"),
                 allow_non_loopback: has_flag(rest, "--allow-non-loopback"),
@@ -612,6 +596,7 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
             warn(orch.channel_warnings(&channels));
             serve_with(home, cfg, options).map_err(|e| e.to_string())
         }
+        "mobile" => mobile::handle_mobile(&home, rest),
         "service" => host::handle_service(&home, rest),
         "proxy-key" => host::handle_proxy_key(&home, rest),
         "import" => {
@@ -4278,6 +4263,7 @@ COMMANDS:
   orch status|backends [--json]              Standalone native orchestration backend status
   ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR>|--token-file <path>] [--public-origin https://<host>] [--dry-run] [--no-executor] Embedded local Web dashboard & SSE live sync
   serve [--host 127.0.0.1] [--port 7878] [--ui] [--public-origin https://<host>] Local loopback HTTP/JSON-RPC daemon + signed channel ingress
+  mobile [start|status|off] [--yes] [--no-wait] [--plain] [--korean] [--json] Use JeoBts on your phone: a private address through Tailscale and a QR code to scan (see `mobile --help`)
   service install|uninstall|start|stop|status|logs [--dry-run] [--port 4789] Run `jbs ui` in the background and at login (launchd, systemd, Windows task)
   proxy-key [show|rotate]                    Key for other apps that use the /v1 proxy of `jbs serve` (not the owner token)
   import [--source <dir>] [--dry-run]        Portable secret-redacted bot directory import (SOUL.md/MEMORY.md/bot.json)
@@ -4926,7 +4912,7 @@ fn handle_setup_io<R: BufRead, W: Write>(
         .map_err(|e| e.to_string())?;
         writeln!(
             writer,
-            "  jbs team templates install --all, then jbs team enable   (the starter team)\n  jbs ui   (the web page)"
+            "  jbs team templates install --all, then jbs team enable   (the starter team)\n  jbs ui   (the web page)\n  jbs mobile   (the same page on your phone)"
         )
         .map_err(|e| e.to_string())?;
         writeln!(

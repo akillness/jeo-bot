@@ -1,6 +1,7 @@
 //! Running this computer as a JeoBts host: stop signals, the token file, the proxy key and the
 //! background service.
 
+use crate::mobile::{who_answers, Who};
 use crate::{flag_value, has_flag, positionals, validate_flags};
 use jeo_bot_orch::service::{
     default_path_dirs, is_running_as_service, log_path, safe_path_env, ServiceCommand,
@@ -13,8 +14,8 @@ use jeo_bot_orch::{
 use jeo_bot_policy::{redact_secrets, validate_env_var_name};
 use jeo_bot_store::{ensure_private_dir, BotHome};
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::io::Write;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
@@ -82,6 +83,11 @@ pub(crate) fn token_from_file(home: &BotHome, path: &Path) -> Result<String, Str
     if path == home.token_path() {
         load_or_create_token(home, None).map_err(|e| e.to_string())?;
     }
+    read_token(path)
+}
+
+/// A token that somebody has saved.
+pub(crate) fn read_token(path: &Path) -> Result<String, String> {
     let token = read_private_file(path)?
         .ok_or_else(|| format!("token file {} does not exist", path.display()))?
         .trim()
@@ -90,6 +96,40 @@ pub(crate) fn token_from_file(home: &BotHome, path: &Path) -> Result<String, Str
         return Err(format!("token file {} is empty", path.display()));
     }
     Ok(token)
+}
+
+/// `--token-env` or `--token-file`; `read` opens the file.
+pub(crate) fn token_from_args(
+    args: &[String],
+    read: impl Fn(&Path) -> Result<String, String>,
+) -> Result<Option<String>, String> {
+    let file = flag_value(args, "--token-file").map(PathBuf::from);
+    let Some(name) = flag_value(args, "--token-env") else {
+        return file.map(|path| read(&path)).transpose();
+    };
+    validate_env_var_name("--token-env", &name).map_err(|e| e.to_string())?;
+    let value = std::env::var(&name)
+        .map_err(|_| format!("environment variable '{name}' is not set or not valid UTF-8"))?;
+    let token = value.trim();
+    if token.is_empty() {
+        return Err(format!("environment variable '{name}' is empty"));
+    }
+    if file.is_some() {
+        return Err("use either --token-env or --token-file".to_string());
+    }
+    Ok(Some(token.to_string()))
+}
+
+/// `--port` of a server that is there, so not 0.
+pub(crate) fn port_from_args(args: &[String]) -> Result<Option<u16>, String> {
+    flag_value(args, "--port")
+        .map(|s| {
+            s.parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or_else(|| format!("invalid port '{s}'"))
+        })
+        .transpose()
 }
 
 /// A service does not see the variables of a shell profile, so channel secrets may live in
@@ -153,14 +193,7 @@ pub(crate) fn handle_service(home: &BotHome, args: &[String]) -> Result<(), Stri
     let [action] = pos.as_slice() else {
         return Err(SERVICE_USAGE.to_string());
     };
-    let port = flag_value(args, "--port")
-        .map(|s| {
-            s.parse::<u16>()
-                .ok()
-                .filter(|p| *p != 0)
-                .ok_or_else(|| format!("invalid port '{s}'"))
-        })
-        .transpose()?;
+    let port = port_from_args(args)?;
     let lines = flag_value(args, "--lines")
         .map(|s| {
             s.parse::<usize>()
@@ -221,6 +254,10 @@ pub(crate) fn handle_service(home: &BotHome, args: &[String]) -> Result<(), Stri
                 }])?;
             }
             println!("Removed the JeoBts service. Your bots, token and logs are untouched.");
+            let config = home.load_hosting_config().ok().flatten();
+            if config.is_some_and(|config| config.phone.is_some()) {
+                println!("Phone access is still on. To switch it off: jbs mobile off");
+            }
             Ok(())
         }
         "start" | "stop" => {
@@ -299,6 +336,11 @@ fn installed_text(spec: &ServiceSpec) -> Option<String> {
     fs::read(path)
         .ok()
         .map(|raw| String::from_utf8_lossy(&raw).into_owned())
+}
+
+/// The port of the background service, if there is one.
+pub(crate) fn installed_port(home: &BotHome) -> Option<u16> {
+    port_in_unit(&installed_text(&current_spec(home).ok()?)?)
 }
 
 fn port_in_unit(unit: &str) -> Option<u16> {
@@ -465,18 +507,7 @@ fn prepare_log(bot_home: &Path) -> Result<(), String> {
 }
 
 fn answers(port: u16) -> bool {
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let wait = Duration::from_millis(500);
-    let Ok(mut stream) = TcpStream::connect_timeout(&address, wait) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(wait));
-    let request = format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
-    let mut reply = String::new();
-    stream.write_all(request.as_bytes()).is_ok()
-        && stream.take(4096).read_to_string(&mut reply).is_ok()
-        && reply.starts_with("HTTP/1.1 200")
-        && reply.contains("jeo-bot")
+    who_answers(port) == Who::JeoBts
 }
 
 fn report_answer(home: &BotHome, port: u16) -> Result<(), String> {
