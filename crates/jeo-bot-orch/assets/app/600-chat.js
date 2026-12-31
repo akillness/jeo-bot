@@ -43,7 +43,7 @@
       testDone: "Test only. Nothing was done.",
       helpedOne: "{bot} helped",
       helpedMany: "{n} bots helped",
-      uncheckedNote: "results not checked",
+      uncheckedNote: "no check result",
       howDone: "How it was done",
       talking: "{n} bots are talking",
       talkingOne: "{bot} is writing…",
@@ -110,7 +110,7 @@
       testDone: "시험만 했습니다. 실제로 한 일은 없습니다.",
       helpedOne: "{bot} 봇이 도왔습니다",
       helpedMany: "봇 {n}개가 도왔습니다",
-      uncheckedNote: "결과 검사 안 함",
+      uncheckedNote: "검사 결과 없음",
       howDone: "처리 과정",
       talking: "봇 {n}개가 이야기 중",
       talkingOne: "{bot} 봇이 쓰는 중…",
@@ -559,15 +559,17 @@
     return bubble;
   }
 
-  /* "3 bots helped · results not checked": opens how it was done. In a test nobody did anything. */
+  /* "3 bots helped": opens how it was done. In a test nobody did anything. A word about the check stands
+     here only when it found something, or was wanted and brought nothing. */
   function buildTeamLine(run) {
     const helpers = run.dry_run ? [] : unique(run.items.filter(function (item) { return item.state === "done" && item.worker_slug; }).map(function (item) { return item.worker_slug; }));
     const words = [helpers.length === 0 ? t("howDone") : (helpers.length === 1 ? tf("helpedOne", { bot: botName(helpers[0]) }) : tf("helpedMany", { n: helpers.length }))];
     const line = makeButton("run-open:" + run.id, "", "", function () { openPopup("run", run.id, { from: line }); });
     line.className = "team-line";
     const text = el("span", "", words[0]);
-    const bad = run.items.some(function (item) { return item.acceptance === "does_not_hold"; });
-    if (bad || (run.state === "done" && !run.dry_run && !run.items.every(function (item) { return item.acceptance === "holds"; }))) {
+    const checks = run.items.map(function (item) { return checkOf(run, item); });
+    const bad = checks.indexOf("does_not_hold") >= 0;
+    if (bad || (run.state === "done" && checks.indexOf("unverified") >= 0)) {
       words.push(t(bad ? "teamChecks_does_not_hold" : "uncheckedNote"));
       text.appendChild(document.createTextNode(" · "));
       text.appendChild(el("span", bad ? "is-bad" : "", words[1]));

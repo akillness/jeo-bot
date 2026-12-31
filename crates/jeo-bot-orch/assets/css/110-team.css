@@ -602,7 +602,6 @@
   flex-direction: column;
   gap: 11px;
   min-width: 0;
-  container-type: inline-size;
 }
 
 /* A list like the other ones: a row for each work, and the whole card for one that waits. */
@@ -701,70 +700,20 @@
   gap: 5px 8px;
 }
 
-.team-steps {
-  display: flex;
-  gap: 6px 0;
-  margin: 0;
-  padding: 0;
-  list-style: none;
+/* Why these bots: one reason below the other, then what decided. */
+.team-why-fold > :not(summary) {
+  margin-top: 8px;
 }
 
-.team-step {
-  display: flex;
-  flex-direction: column;
-  position: relative;
-  flex: 0 0 auto;
-  min-width: 0;
-  padding-right: 20px;
-  font-size: 11.5px;
-  line-height: 1.4;
+.team-why-part {
+  font-size: 13px;
+  overflow-wrap: anywhere;
 }
 
-/* Names of groups and bots can be long, so these two give way. */
-.team-step:nth-child(4),
-.team-step:nth-child(5) {
-  flex-shrink: 1;
+.team-why-fold > .facts {
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
 }
-
-.team-step:last-child {
-  padding-right: 0;
-}
-
-.team-step:not(:last-child)::after {
-  content: "";
-  position: absolute;
-  right: 8px;
-  top: 6px;
-  width: 5px;
-  height: 5px;
-  border-top: 1.5px solid var(--border-strong);
-  border-right: 1.5px solid var(--border-strong);
-  transform: rotate(45deg);
-}
-
-.team-step-name {
-  white-space: nowrap;
-  font-weight: 700;
-  color: var(--text);
-}
-
-.team-step-value {
-  max-width: 130px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-secondary);
-}
-
-.team-step.is-off .team-step-name,
-.team-step.is-off .team-step-value {
-  color: var(--text-muted);
-  font-weight: 500;
-}
-
-.team-step.is-now .team-step-value { color: var(--accent); }
-.team-step.is-you .team-step-value { color: var(--confirm); }
-.team-step.is-bad .team-step-value { color: var(--err); }
 
 .team-items {
   display: flex;
@@ -1058,31 +1007,6 @@
 .team-soul {
   font-family: var(--font-mono);
   font-size: 12px;
-}
-
-@container (max-width: 560px) {
-  .team-steps {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 8px 0;
-  }
-
-  /* No arrow where a line ends. */
-  .team-step:nth-child(4)::after {
-    display: none;
-  }
-
-  .team-step-value {
-    /* The arrow sits next to the name, so the value may use some of the space below it. */
-    margin-right: -10px;
-    white-space: normal;
-    word-break: keep-all;
-    overflow-wrap: anywhere;
-  }
-
-  .team-step:last-child .team-step-value {
-    margin-right: 0;
-  }
 }
 
 /* Big enough for a finger */

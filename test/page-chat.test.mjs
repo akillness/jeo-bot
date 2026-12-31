@@ -331,7 +331,7 @@ test("a message from a channel does not stand on the side of the owner", () => {
 test("a test run is marked, alone and in a group, and a real answer stays as it is", () => {
   const { page, texts } = pageParts([
     ...BASICS, "buildTaskAnswer", "isTestLine", "isTestOnly", "stateWord", "buildReason", "makeErrorNote", "noAiKeys", "connectAiButton", "stopReason", "makeDots",
-    "buildRoomMessage", "buildTeamAnswer", "buildTeamLine", "buildTeamWork", "unique"
+    "buildRoomMessage", "buildTeamAnswer", "buildTeamLine", "buildTeamWork", "checkOf", "isCheckingOn", "unique"
   ], {
     state: { lang: "en", isOwner: true, pendingCancel: new Set() }, buildSaid: (_slug, _at, nodes) => nodes.at(-1), botName: (slug) => slug,
     makeSvgIcon: () => new FakeNode("svg"), makeBotAvatar: () => new FakeNode("span"), openAiSetup: () => {}, teamUi: { busy: new Set(), cancelAsk: null },
@@ -367,7 +367,12 @@ test("a test run is marked, alone and in a group, and a real answer stays as it 
   assert.deepEqual(words(page.buildTeamAnswer(run)), [["msg-word", texts.testDone]]);
   assert.equal(page.buildTeamLine(run).getAttribute("aria-label"), texts.howDone);
   assert.deepEqual(words(page.buildTeamAnswer({ ...run, dry_run: false, result: "Done." })), [["msg-body", "Done."]]);
-  assert.match(page.buildTeamLine({ ...run, dry_run: false }).getAttribute("aria-label"), new RegExp(texts.uncheckedNote));
+  // The server says "unverified" also where nobody wanted a check, so nothing is said about it then.
+  const line = (more) => page.buildTeamLine({ ...run, dry_run: false, items: [{ ...run.items[0], acceptance: "unverified" }], ...more }).getAttribute("aria-label");
+  assert.ok(!line().includes(texts.uncheckedNote), line());
+  page.state.evolve = { jev: { mode: "off", op_modes: { "evaluate-run": "shadow" } } };
+  assert.ok(line().includes(texts.uncheckedNote), line());
+  assert.ok(!line({ dry_run: true }).includes(texts.uncheckedNote));
   assert.match(page.buildTeamAnswer({ ...run, state: "failed", result: "" }).textContent, new RegExp(`${texts.testOnly} · ${texts.stFailed}`));
   assert.match(page.buildTeamWork({ ...run, state: "running" }).textContent, new RegExp(texts.testOnly));
 });

@@ -143,34 +143,70 @@ test("a slow save of one bot leaves the edits of another bot alone", async () =>
   assert.equal(page.hasBotEdits("nubi"), true);
 });
 
-test("the steps of a run count its parts and do not call that a check", () => {
-  const run = {
-    state: "done", request: "x", gate: null,
-    items: [1, 2, 3].map((id) => ({ id, state: "done", worker_slug: "nubi", route: null }))
-  };
-  for (const [lang, name] of [["en", "Parts"], ["ko", "부분"]]) {
-    const { page, texts } = pageParts(["tf", "safeStr", "runSteps", "runBots", "unique", "asPercent"], {
-      isRunOpen: () => false, runWaits: () => false, botName: (slug) => slug
-    }, lang);
-    const steps = page.runSteps(run).map((step) => [texts[step[0]], step[1]]);
-    assert.equal(steps.filter((step) => /3.*3/.test(step[1])).join(), `${name},${texts.teamStepOf.replace("{done}", 3).replace("{all}", 3)}`);
-    assert.ok(!steps.some((step) => /^(Check|확인|검사)$/.test(step[0])));
-  }
+test("why the bots of a run were picked is in one closed fold, and only what went another way stands at the part", () => {
+  const route = (more) => ({ source: "skills", detail: "nubi matches 'compare'", candidates: [], flags: [], jev: null, ...more });
+  const names = [
+    "buildRunCard", "buildRunItem", "buildWhyFold", "runFacts", "checkOf", "isCheckingOn", "isJevSetUp", "makeFacts", "makeFold", "teamWhy", "pickNotes", "askedAwayText", "askedAway",
+    "movedText", "gateText", "gatePartsText", "bestAway", "reasonText", "reasonInText", "atBot", "matchedWords", "quoteWords", "pickText", "asPercent"
+  ];
+  const { page, texts: words } = runWorld(names, { TEAM_FIT_MIN: 0.3, PICK_NOTES: pageConst("PICK_NOTES"), botName: (slug) => slug });
+  const card = (run) => page.buildRunCard(run, "page");
+  const fold = (node) => node.all((n) => n.tag === "details" && /team-why-fold/.test(n.className))[0];
+  const picked = card(work("a", "done", [part(1, "done", { route: route({}) })]));
+  assert.ok(!fold(picked).open);
+  assert.ok(fold(picked).textContent.startsWith(words.teamWhyFold));
+  assert.ok(fold(picked).textContent.includes("compare"));
+  const outside = (node) => node.textContent.replace(fold(node).textContent, "");
+  assert.ok(!outside(picked).includes("compare"), outside(picked));
+
+  // Another bot had it first: that stands at the part, and once.
+  const moved = card(work("b", "done", [part(1, "done", { route: route({ candidates: [{ slug: "tok", eligible: false, reason: "already tried", score: 0 }], flags: ["rerouted"] }) })]));
+  const said = words.teamWhyMoved.replace("{bots}", "@tok");
+  assert.ok(outside(moved).includes(said), outside(moved));
+  assert.ok(!fold(moved).textContent.includes(said));
+
+  const agreed = card(work("e", "done", [part(1, "done", { route: route({ jev: { note: "agreed", p: 0.86 } }) })]));
+  assert.ok(fold(agreed).textContent.includes("86%") && !outside(agreed).includes("86%"), agreed.textContent);
+
+  // JEV that nobody set up is not talked about.
+  assert.ok(!fold(picked).textContent.includes(words.teamStepNoAnswer));
+  const silent = work("c", "done", [part(1, "done", { route: route({ jev: { note: "unavailable" } }) })]);
+  assert.ok(!card(silent).textContent.includes(words.teamStepNoAnswer), card(silent).textContent);
+  page.teamUi.page = { jev_elsewhere_off: false };
+  assert.ok(fold(card(silent)).textContent.includes(words.teamStepNoAnswer));
+  // A run without a plan has no reasons yet.
+  assert.equal(fold(card(work("d", "planning"))), undefined);
 });
 
-test("a run that somebody stopped has no step in red, a failed one has", () => {
-  const { page } = pageParts(["tf", "safeStr", "runSteps", "runBots", "unique", "asPercent"], {
-    isRunOpen: () => false, runWaits: () => false, botName: (slug) => slug
-  });
-  const items = [1, 2].map((id) => ({ id, state: id === 1 ? "done" : "cancelled", worker_slug: "nubi", route: null }));
-  const tones = (state) => page.runSteps({ state, request: "x", gate: null, items }).map((step) => step[2]);
-  assert.ok(!tones("cancelled").includes("bad"), tones("cancelled").join());
-  assert.ok(tones("failed").includes("bad"), tones("failed").join());
+test("a check of a part is named only where one was wanted", () => {
+  const { page } = pageParts(["safeStr", "checkOf", "isCheckingOn"], { state: {} });
+  const ask = (evolve, acceptance, more = {}) => { page.state.evolve = evolve; return page.checkOf({ dry_run: false, ...more }, { acceptance }); };
+  const on = { jev: { mode: "advisory" } };
+  assert.equal(ask(null, "unverified"), "", "nobody knows yet whether it was wanted");
+  assert.equal(ask({ jev: { mode: "off" } }, "unverified"), "");
+  assert.equal(ask({ jev: { mode: "enforce", op_modes: { "evaluate-run": "off" } } }, "unverified"), "");
+  assert.equal(ask({ jev: { mode: "advisory", config_error: "line 3" } }, "unverified"), "");
+  assert.equal(ask(on, "unverified"), "unverified");
+  // What a check found is told whatever the switch says now.
+  for (const found of ["holds", "does_not_hold"]) for (const evolve of [null, on, { jev: { mode: "off" } }]) assert.equal(ask(evolve, found), found);
+  assert.equal(ask(on, "holds", { dry_run: true }), "", "a test run has nothing to check");
+});
+
+test("without JEV the team page says so calmly, and only while JEV is switched on there", () => {
+  const { page, texts } = pageParts(["jevStatus", "isJevSetUp", "isJevInTeam", "tf"], { state: {}, teamUi: { page: {} } });
+  const status = (jev, more = {}, cfg = {}) => {
+    page.teamUi.page = { jev, jev_elsewhere_off: true, route_report: { decisions: 0, unavailable: 0 }, ...more };
+    return page.jevStatus({ use_jev: true, jev_mode: "advisory", ...cfg });
+  };
+  assert.deepEqual([...status({ reachable: false }, {}, { use_jev: false })], ["off", ""]);
+  assert.deepEqual([...status({ reachable: false })], ["off", texts.teamJevMissing]);
+  assert.deepEqual([...status({ reachable: false }, { jev_elsewhere_off: false })], ["warn", texts.teamJevDown]);
+  assert.deepEqual([...status({ reachable: false }, { route_report: { decisions: 5, unavailable: 3 } })], ["warn", texts.teamJevDown], "it has answered before");
 });
 
 test("trying a request says which bot would fit but is resting", () => {
   const { page } = pageParts([
-    ...BASICS, "buildTryResult", "teamWhy", "gateText", "gatePartsText", "bestAway", "reasonInText", "atBot",
+    ...BASICS, "buildTryResult", "teamWhy", "askedAwayText", "askedAway", "movedText", "gateText", "gatePartsText", "bestAway", "reasonInText", "atBot",
     "matchedWords", "pickText"
   ], { teamConfig: () => ({ host_slug: "jeo" }), botName: (slug) => slug, teamUi: { page: {} }, state: { lang: "en" }, TEAM_FIT_MIN: 0.3 });
   const away = { slug: "nubi", eligible: false, score: 0.67, reason: "resting after bad results" };
@@ -189,7 +225,7 @@ test("every bot that was asked for and is out keeps its own reason", () => {
   const keys = { "bot is paused": "teamStPaused", "not on the team": "teamReasonNotMember", "its login had trouble, waiting a little": "teamReasonLogin" };
   for (const lang of ["en", "ko"]) {
     const { page } = pageParts([
-      ...BASICS, "buildTryResult", "teamWhy", "askedAway", "gateText", "gatePartsText", "bestAway", "reasonText", "reasonInText",
+      ...BASICS, "buildTryResult", "teamWhy", "askedAwayText", "askedAway", "movedText", "gateText", "gatePartsText", "bestAway", "reasonText", "reasonInText",
       "atBot", "matchedWords", "pickText"
     ], { teamConfig: () => ({ host_slug: "jeo" }), botName: (slug) => slug, teamUi: { page: {} }, state: { lang }, TEAM_FIT_MIN: 0.3, TEAM_REASON_KEYS: keys }, lang);
     const why = (detail) => {
@@ -257,7 +293,7 @@ function runWorld(names, { lang = "en", ...more } = {}) {
     TEAM_PILL: {}, renderedSigs: new WeakMap(),
     apiFetch: (path) => new Promise((done) => asked.push({ id: path.split("/").pop(), done })),
     byId: (id) => (nodes[id] ??= new FakeNode("div")), isTeamHeld: () => false, truncate: (text) => text, rowTime: () => "10:00", dayAndTime: () => "2 Aug",
-    extractErrMsg: (data) => data.error, showToast: () => {}, captureActionFocus: () => () => {}, runSteps: () => [], runSig: (run, where) => JSON.stringify([where, run, teamUi.asked.size, teamUi.lost.size]),
+    extractErrMsg: (data) => data.error, showToast: () => {}, captureActionFocus: () => () => {}, buildWhyFold: () => null, checkOf: () => "", pickNotes: () => [], runSig: (run, where) => JSON.stringify([where, run, teamUi.asked.size, teamUi.lost.size]),
     ...more
   }, lang);
   parts.page.document.createTextNode = (text) => Object.assign(new FakeNode("#text"), { text });
