@@ -2896,6 +2896,19 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             &[("Allow", "POST")],
         );
     }
+    let signs_in = method == "POST" && matches!(path, "/api/ui/pair" | "/api/ui/auth");
+    let place = (signs_in && public)
+        .then(|| try_acquire_slot(&limiters.sign_ins, crate::MAX_PUBLIC_SIGN_INS));
+    if let Some(None) = place {
+        return write_ui_reject_and_drain(
+            stream,
+            503,
+            "Service Unavailable",
+            &json!({ "error": "too_many_connections" }),
+            Some(("Retry-After", "5")),
+            runtime.drain_deadline,
+        );
+    }
     if path == "/api/ui/pair" {
         return hosting::handle_pair(
             home, stream, reader, deadline, headers, peer_ip, limiters, runtime, ui_state, public,

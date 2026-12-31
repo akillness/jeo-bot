@@ -371,7 +371,7 @@ fn a_stranger_cannot_use_up_the_attempts_of_the_owner() {
 
 /// The two webhooks are open to the internet, also when phone access keeps strangers out.
 #[test]
-fn a_stranger_at_the_webhooks_does_not_lock_the_owner_out() {
+fn a_stranger_does_not_lock_the_owner_out() {
     let s = Server::start("phone-webhooks");
     let owner = s.owner();
     switch_on(&s, &owner, true);
@@ -387,22 +387,37 @@ fn a_stranger_at_the_webhooks_does_not_lock_the_owner_out() {
     let resp = s.call("GET", "/api/ui/state", &[], None);
     assert_eq!(http_status(&resp), 401, "the sign-in page: {resp}");
 
-    // Requests that never end.
-    let open: Vec<TcpStream> = (0..crate::MAX_CONNS)
+    let webhooks = never_ending(&s, path, crate::MAX_WEBHOOK_READS);
+    // Without "only my account" everybody in the network may try to sign in.
+    switch_on(&s, &owner, false);
+    let pairs = never_ending(&s, "/api/ui/pair", crate::MAX_PUBLIC_SIGN_INS);
+    let stranger = through_tailscale(Some("mina@example.com"));
+    let guess = json!({ "token": "x" });
+    let resp = s.call("POST", "/api/ui/auth", &stranger, Some(&guess));
+    assert_eq!(http_json_body(&resp)["error"], "too_many_connections");
+    assert_eq!(http_status(&s.call("GET", "/", &stranger, None)), 200);
+    s.owner();
+    drop((webhooks, pairs));
+    s.stop();
+}
+
+/// Requests from outside whose body never comes. The server waits for `limit` of them and has to
+/// refuse the others at once.
+fn never_ending(s: &Server, path: &str, limit: usize) -> Vec<TcpStream> {
+    let open: Vec<TcpStream> = (0..limit + 4)
         .map(|_| {
             let mut stream = connect_loopback_with_retry(s.addr);
             write!(
                 stream,
-                "POST {path} HTTP/1.1\r\nHost: {PUBLIC_HOST}\r\nX-Slack-Signature: v0=0\r\nX-Slack-Request-Timestamp: 1\r\nContent-Length: 9\r\n\r\n{{"
+                "POST {path} HTTP/1.1\r\nHost: {PUBLIC_HOST}\r\nTailscale-User-Login: mina@example.com\r\nContent-Type: application/json\r\nX-Slack-Signature: v0=0\r\nX-Slack-Request-Timestamp: 1\r\nContent-Length: 9\r\n\r\n{{"
             )
             .unwrap();
             stream
         })
         .collect();
-    // Those that are too many get their answer; the others are still waited for.
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut refused = BTreeSet::new();
-    while refused.len() < crate::MAX_CONNS - crate::MAX_WEBHOOK_READS {
+    while refused.len() < open.len() - limit {
         assert!(Instant::now() < deadline, "{} refused", refused.len());
         for (n, mut stream) in open.iter().enumerate() {
             stream.set_nonblocking(true).unwrap();
@@ -414,9 +429,7 @@ fn a_stranger_at_the_webhooks_does_not_lock_the_owner_out() {
         }
         thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(http_status(&s.call("GET", "/", &[], None)), 200);
-    drop(open);
-    s.stop();
+    open
 }
 
 /// `jbs mobile off` without this server, or a second one with the same home.

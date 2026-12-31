@@ -53,6 +53,8 @@ pub const MAX_PROXY_CONNS: usize = 16;
 /// Slack and Discord send a webhook at once. The whole internet may call these two routes, so
 /// requests that never end must not take the place of the owner.
 const MAX_WEBHOOK_READS: usize = 8;
+/// The same for sign-ins through the public address, which need no session yet.
+const MAX_PUBLIC_SIGN_INS: usize = 8;
 pub const MIN_NON_LOOPBACK_TOKEN_LEN: usize = 32;
 pub const REQUEST_READ_DEADLINE_SECS: u64 = 10;
 pub const DRAIN_REJECT_DEADLINE_SECS: u64 = 1;
@@ -312,6 +314,8 @@ struct RateLimiters {
     proxy: Mutex<RateLimiter>,
     /// Webhooks that are still being sent.
     webhooks: Arc<Mutex<usize>>,
+    /// Sign-ins through the public address that are not answered yet.
+    sign_ins: Arc<Mutex<usize>>,
 }
 
 impl RateLimiters {
@@ -321,6 +325,7 @@ impl RateLimiters {
             verified: Mutex::new(RateLimiter::new(limit_per_min)),
             proxy: Mutex::new(RateLimiter::new(limit_per_min)),
             webhooks: Arc::default(),
+            sign_ins: Arc::default(),
         }
     }
 
