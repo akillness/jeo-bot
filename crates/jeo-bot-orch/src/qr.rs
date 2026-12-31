@@ -384,30 +384,81 @@ mod tests {
         assert_eq!(rows(&"x".repeat(135)), None);
     }
 
-    #[test]
-    fn the_terminal_shows_the_same_modules_with_a_light_edge() {
-        let rows = rows("https://my-mac.example.ts.net/#pair=ABCDE-FGH23").unwrap();
-        assert_eq!(rows.len(), 29);
-        for colour in [true, false] {
-            let text = terminal(&rows, colour)
-                .replace("\x1b[38;5;16;48;5;231m", "")
-                .replace("\x1b[0m", "");
-            let lines: Vec<Vec<char>> = text.lines().map(|l| l.chars().collect()).collect();
-            assert_eq!(lines.len(), 19);
-            assert!(lines.iter().all(|l| l.len() == 37));
-            for y in 0..37 {
-                for x in 0..37 {
-                    let drawn = match lines[y / 2][x] {
-                        '\u{2588}' => true,
-                        '\u{2580}' => y % 2 == 0,
-                        '\u{2584}' => y % 2 == 1,
-                        _ => false,
+    /// What a camera sees of `text` in a terminal: `1` where it is dark. A block has the colour of
+    /// the text, everything else that of the background.
+    fn seen(text: &str, is_dark_terminal: bool) -> Vec<String> {
+        const BLACK_ON_WHITE: &str = "[38;5;16;48;5;231m";
+        let own = (!is_dark_terminal, is_dark_terminal);
+        let (mut ink, mut paper) = own;
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            let (mut upper, mut lower) = (String::new(), String::new());
+            for (i, part) in line.split('\x1b').enumerate() {
+                let part = match (i, part.strip_prefix(BLACK_ON_WHITE)) {
+                    (0, _) => part,
+                    (_, Some(rest)) => {
+                        (ink, paper) = (true, false);
+                        rest
+                    }
+                    _ => {
+                        (ink, paper) = own;
+                        part.strip_prefix("[0m").unwrap()
+                    }
+                };
+                for block in part.chars() {
+                    let (up, down) = match block {
+                        '\u{2588}' => (ink, ink),
+                        '\u{2580}' => (ink, paper),
+                        '\u{2584}' => (paper, ink),
+                        ' ' => (paper, paper),
+                        other => panic!("{other:?}"),
                     };
-                    let edge = !(4..33).contains(&x) || !(4..33).contains(&y);
-                    let dark = !edge && rows[y - 4].as_bytes()[x - 4] == b'1';
-                    assert_eq!(drawn == colour, dark, "{x} {y}");
+                    upper.push(if up { '1' } else { '0' });
+                    lower.push(if down { '1' } else { '0' });
                 }
             }
+            rows.extend([upper, lower]);
         }
+        rows
+    }
+
+    /// Takes the light edge away, which has to be there.
+    fn inside(seen: &[String]) -> Vec<String> {
+        let edge = QUIET as usize;
+        let size = seen[0].len() - 2 * edge;
+        // Two rows go into one line, so there is one more below.
+        assert_eq!(seen.len(), size + 2 * edge + 1);
+        let is_light = |row: &str| row.bytes().all(|b| b == b'0');
+        let (above, rest) = seen.split_at(edge);
+        let (code, below) = rest.split_at(size);
+        assert!(above.iter().chain(&below[..edge]).all(|row| is_light(row)));
+        let cut = code.iter().map(|row| {
+            assert_eq!(row.len(), size + 2 * edge);
+            assert!(is_light(&row[..edge]) && is_light(&row[edge + size..]));
+            row[edge..edge + size].to_string()
+        });
+        cut.collect()
+    }
+
+    #[test]
+    fn a_code_in_the_terminal_reads_back() {
+        let link = "https://my-mac.example.ts.net/#pair=ABCDE-FGH23";
+        for text in [link, "https://tailscale.com/download", &"x".repeat(134)] {
+            let rows = rows(text).unwrap();
+            // Black on white, whatever the terminal looks like.
+            let coloured = terminal(&rows, true);
+            for is_dark_terminal in [true, false] {
+                let seen = seen(&coloured, is_dark_terminal);
+                assert_eq!(read(&inside(&seen)), text, "dark: {is_dark_terminal}");
+            }
+            let plain = terminal(&rows, false);
+            assert!(!plain.contains('\x1b'));
+            assert_eq!(read(&inside(&seen(&plain, true))), text);
+            // On a light terminal it is the negative of a code. Many phones read that too.
+            let swap = |row: &String| row.replace('0', "x").replace('1', "0").replace('x', "1");
+            let negative: Vec<String> = seen(&plain, false).iter().map(swap).collect();
+            assert_eq!(read(&inside(&negative)), text);
+        }
+        assert_eq!(terminal(&rows(link).unwrap(), true).lines().count(), 19);
     }
 }
