@@ -7401,7 +7401,8 @@ impl StateDb {
     }
 
     /// The newest `limit` entries of a conversation that are older than `before`, tasks and team
-    /// runs in one row of time. `limit` is kept within `1..=CONVERSATION_PAGE_MAX`.
+    /// runs in one row of time. `limit` is kept within `1..=CONVERSATION_PAGE_MAX`. Very long
+    /// answers end the page earlier, see `CONVERSATION_PAGE_BYTES`.
     pub fn conversation_page(
         &self,
         of: Conversation<'_>,
@@ -7425,9 +7426,23 @@ impl StateDb {
                 .map(|(r, id)| ConversationMark::new(&r.created_at, ConversationEntry::Run(id))),
         );
         row.sort_by(|a, b| b.cmp(a));
-        let more = row.len() > limit;
-        row.truncate(limit);
         // Both lists have the same order as the row, so what is left out stands at their ends.
+        let (mut next_task, mut next_run) = (tasks.iter(), runs.iter());
+        let mut bytes = 0;
+        let kept = row
+            .iter()
+            .take(limit)
+            .take_while(|m| {
+                bytes += match m.entry {
+                    ConversationEntry::Task(_) => next_task.next().map_or(0, task_text_bytes),
+                    ConversationEntry::Run(_) => next_run.next().map_or(0, run_text_bytes),
+                };
+                bytes <= CONVERSATION_PAGE_BYTES
+            })
+            .count()
+            .max(1);
+        let more = row.len() > kept;
+        row.truncate(kept);
         let kept_runs = row
             .iter()
             .filter(|m| matches!(m.entry, ConversationEntry::Run(_)))
@@ -7824,6 +7839,25 @@ impl StateDb {
 
 /// Most entries that `conversation_page` returns.
 pub const CONVERSATION_PAGE_MAX: usize = 200;
+
+/// A page of a conversation holds about this much text, or one entry that is longer. The answers
+/// are whole, and 50 of the longest would be 100 MB for a phone.
+pub const CONVERSATION_PAGE_BYTES: usize = 1024 * 1024;
+
+fn task_text_bytes(task: &TaskRecord) -> usize {
+    let texts = [&task.result_text, &task.error_text, &task.confirm_question];
+    task.prompt.len() + texts.into_iter().flatten().map(String::len).sum::<usize>()
+}
+
+fn run_text_bytes(run: &DelegationRun) -> usize {
+    // The browser gets no more than the start of a text of a part.
+    const PART: usize = 6_000;
+    let whole = |text: &Option<String>| text.as_ref().map_or(0, String::len);
+    let parts = run.items.iter().map(|item| {
+        item.prompt.len().min(PART) + whole(&item.result).min(PART) + whole(&item.error).min(PART)
+    });
+    run.request.len() + whole(&run.result) + whole(&run.error) + parts.sum::<usize>()
+}
 
 /// One conversation of the owner with a bot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

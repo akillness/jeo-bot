@@ -1492,7 +1492,7 @@ fn map_device_row(r: &Row<'_>) -> rusqlite::Result<PairedDevice> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CompleteTaskInput, SCHEMA_VERSION};
+    use crate::{CompleteTaskInput, CONVERSATION_PAGE_BYTES, SCHEMA_VERSION};
     use jeo_bot_types::{
         AccessMode, BotConfig, TaskExecutionOptions, TeamApproval, TeamWorker, ThinkingLevel,
     };
@@ -2552,6 +2552,60 @@ mod tests {
         assert_eq!(first.concat(), all);
         let gone = pages_of(&db, Conversation::Session("s-host"), 50, &names);
         assert_eq!(gone, [["session t", "session r"]]);
+    }
+
+    #[test]
+    fn very_long_answers_end_a_page_earlier_and_none_is_left_out() {
+        let t = TempHome::with_team("conversation-long");
+        let db = t.home.open_db().unwrap();
+        let mut names = BTreeMap::new();
+        let mut entry = |name: &'static str, second: u32, bytes: usize| {
+            let table = match name.starts_with('r') {
+                true => "delegations",
+                false => "tasks",
+            };
+            let id = if table == "tasks" {
+                db.create_task(task_for("host")).unwrap().id.to_string()
+            } else {
+                let run = db.create_delegation(run_input("plan")).unwrap();
+                db.insert_delegation_items(&run.id, &[item("a", &[])])
+                    .unwrap();
+                // The page shows only the start of what a part said.
+                db.conn
+                    .execute(
+                        "UPDATE delegation_items SET result_text = ?2 WHERE delegation_id = ?1",
+                        params![run.id, "p".repeat(CONVERSATION_PAGE_BYTES)],
+                    )
+                    .unwrap();
+                db.cancel_delegation(&run.id, None).unwrap();
+                run.id
+            };
+            let sql = format!("UPDATE {table} SET created_at = ?2, result_text = ?3 WHERE id = ?1");
+            let at = format!("2026-01-02T03:04:{second:02}.000Z");
+            db.conn
+                .execute(&sql, params![id, at, "a".repeat(bytes)])
+                .unwrap();
+            names.insert(id, name);
+        };
+        const PAGE: usize = CONVERSATION_PAGE_BYTES;
+        entry("t1", 1, 10);
+        entry("t2", 2, 3 * PAGE);
+        entry("r3", 3, PAGE / 4);
+        entry("t4", 4, PAGE / 4);
+        entry("r5", 5, PAGE / 4);
+        entry("t6", 6, PAGE / 2);
+        entry("t7", 7, 2 * PAGE);
+        let pages = pages_of(&db, Conversation::First("host"), 50, &names);
+        assert_eq!(
+            pages,
+            [
+                vec!["t7"],
+                vec!["t6", "r5"],
+                vec!["t4", "r3"],
+                vec!["t2"],
+                vec!["t1"]
+            ]
+        );
     }
 
     #[test]
