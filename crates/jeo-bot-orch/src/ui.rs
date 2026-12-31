@@ -3120,6 +3120,19 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         }
     };
 
+    if !caller.is_owner() && method == "POST" && hosting::re_aims_channel(path, &body) {
+        return write_ui_json_scrub(
+            stream,
+            403,
+            "Forbidden",
+            &json!({
+                "error": "owner_session_required",
+                "message": "Choosing another channel or thread needs the computer that runs JeoBts.",
+            }),
+            &[],
+            Some(server_token),
+        );
+    }
     if !caller.is_owner()
         && method == "POST"
         && !hosting::remote_workspace_allowed(home, ui_state.active_bot.as_deref(), path, &body)

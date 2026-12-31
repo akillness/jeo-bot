@@ -407,6 +407,22 @@ pub(crate) fn dispatches_to_channel(home: &BotHome, path: &str) -> bool {
     }
 }
 
+/// Would this change where the messages of a conversation go? That is up to the owner too: the next
+/// one from the computer would land in the other channel or thread. A new conversation has no
+/// messages of the owner yet, so a phone may begin one with the bot of a channel.
+pub(crate) fn re_aims_channel(path: &str, body: &[u8]) -> bool {
+    let is_update = path
+        .strip_prefix("/api/ui/sessions/")
+        .is_some_and(|rest| rest.ends_with("/update"));
+    // Not JSON: the handler answers with its own error.
+    is_update
+        && serde_json::from_slice::<Value>(body).is_ok_and(|change| {
+            ["channel_name", "external_thread_id"]
+                .iter()
+                .any(|key| change.get(key).is_some())
+        })
+}
+
 /// A remote caller may only work in folders the owner has already given to that bot, through
 /// the bot itself or one of its sessions.
 pub(crate) fn remote_workspace_allowed(

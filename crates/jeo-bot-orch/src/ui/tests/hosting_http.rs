@@ -727,6 +727,70 @@ fn only_the_owner_here_can_post_to_slack_or_discord() {
     s.stop();
 }
 
+/// What a phone may not write to, it may not aim at another place either.
+#[test]
+fn a_phone_cannot_lead_a_channel_conversation_to_another_channel_or_thread() {
+    let s = Server::start("re-aim");
+    let owner = s.owner();
+    s.set_public(&owner, Some(PUBLIC));
+    let (phone, _) = s.pair(&owner, "phone");
+    for (name, id) in [("board", "C0BOARD001"), ("everyone", "C0EVERYONE")] {
+        let made = s.local(
+            "POST",
+            "/api/ui/channels",
+            &owner,
+            Some(&json!({
+                "name": name, "kind": "slack", "bot_slug": "sec",
+                "token_env": "JEO_TEST_NO_SUCH_TOKEN", "channel_id": id,
+            })),
+        );
+        assert_eq!(http_status(&made), 201, "{made}");
+    }
+    let talk = json!({ "bot": "sec", "title": "t", "kind": "slack", "channel_name": "board" });
+    let id = create_session(&s, &owner, talk.clone());
+    let path = format!("/api/ui/sessions/{id}/update");
+    let aim = || {
+        let session = s.home.open_db().unwrap().get_session(&id).unwrap();
+        let session = session.unwrap();
+        (session.channel_name, session.external_thread_id)
+    };
+    let before = aim();
+    assert_eq!(before.0.as_deref(), Some("board"));
+
+    for change in [
+        json!({ "channel_name": "everyone" }),
+        json!({ "channel_name": null }),
+        json!({ "external_thread_id": "1700000000.000100" }),
+        json!({ "title": "t", "channel_name": "board" }),
+    ] {
+        for resp in [
+            s.public("POST", &path, Some(&phone), Some(&change)),
+            s.local("POST", &path, &phone, Some(&change)),
+        ] {
+            assert_eq!(http_status(&resp), 403, "{change}: {resp}");
+            assert!(resp.contains("owner_session_required"), "{resp}");
+        }
+        assert_eq!(aim(), before, "{change}");
+    }
+    // The rest works from a phone: its name, and a new conversation with the bot of a channel.
+    for change in [json!({ "title": "new" }), json!({ "thinking": "high" })] {
+        let resp = s.public("POST", &path, Some(&phone), Some(&change));
+        assert_eq!(http_status(&resp), 200, "{change}: {resp}");
+    }
+    let resp = s.public("POST", "/api/ui/sessions", Some(&phone), Some(&talk));
+    assert_eq!(http_status(&resp), 201, "{resp}");
+    let body = json!({ "bot": "sec", "prompt": "hi", "session_id": id });
+    let resp = s.public("POST", "/api/ui/tasks", Some(&phone), Some(&body));
+    assert!(matches!(http_status(&resp), 200..=202), "{resp}");
+
+    let change = json!({ "channel_name": "everyone", "external_thread_id": "1700000000.000100" });
+    let resp = s.local("POST", &path, &owner, Some(&change));
+    assert_eq!(http_status(&resp), 200, "{resp}");
+    let after = (Some("everyone".into()), Some("1700000000.000100".into()));
+    assert_eq!(aim(), after);
+    s.stop();
+}
+
 #[test]
 fn a_session_that_is_not_active_takes_no_work() {
     let s = Server::start("archived");
