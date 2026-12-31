@@ -119,13 +119,22 @@
     return (state.thinkingLevels.length > 0 ? state.thinkingLevels : DEFAULT_THINKING).map(function (level) { return [level, thinkingWord(level)]; });
   }
 
-  /* A list of the models, as the message field has it. `none`: the words for "nothing chosen here". */
+  /* A list of the models, as the message field has it. `none`: the words for "nothing chosen here". What is
+     chosen stands there too when its AI is not connected any more. */
   function makeModeChoice(action, none, value, onChange) {
-    const select = makeSelect(action, [["", none], ["router:default", t("modelAuto")]], "", onChange);
-    copyModeOptions(select, value && value !== "router:default" ? value : "auto");
-    // Automatic stands above already.
-    Array.from(select.querySelectorAll("optgroup option[value='router:default']")).forEach(function (option) { option.remove(); });
-    select.value = safeStr(value);
+    const current = safeStr(value);
+    const first = [["", none], ["router:default", t("modelAuto")]];
+    const groups = modeGroups(false);
+    const offered = first.concat.apply(first, groups.map(function (group) { return group.options; }));
+    if (!offered.some(function (option) { return option[0] === current; })) first.push([current, modeName(current)]);
+    const select = makeSelect(action, first, current, onChange);
+    groups.forEach(function (group) {
+      const box = el("optgroup");
+      box.setAttribute("label", group.label);
+      addOptions(box, group.options);
+      select.appendChild(box);
+    });
+    select.value = current;
     return select;
   }
 
