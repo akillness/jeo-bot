@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 const NAME: &str = "my-mac.example.ts.net";
 const URL: &str = "https://my-mac.example.ts.net";
 const OTHER: &str = "https://bots.example.com";
-const TOKEN: &str = "0123456789abcdef";
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
 /// What the stand-in knows.
 struct Desk {
@@ -27,6 +27,8 @@ struct Desk {
     expires_in_secs: u64,
     /// The status of a file of the page.
     page: u16,
+    /// JeoBts 0.0.4 did not.
+    proves: bool,
     hosting: Value,
 }
 
@@ -78,16 +80,17 @@ impl Stand {
             tokens: Vec::new(),
             expires_in_secs: 300,
             page: 200,
+            proves: true,
             hosting: json!({
                 "config": { "phone": { "made_here": true } },
                 "public_origin": URL,
                 "devices": [{ "id": "dev-1", "label": "Old iPhone" }],
             }),
         }));
-        let answers = Arc::clone(&desk);
+        let (answers, home_of) = (Arc::clone(&desk), home.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let _ = answer(stream, &answers);
+                let _ = answer(stream, &answers, &home_of);
             }
         });
         Self { desk, port, home }
@@ -111,7 +114,7 @@ fn save_token(path: &std::path::Path, token: &str) {
     jeo_bot_store::write_private_file(path, token.as_bytes()).unwrap();
 }
 
-fn answer(mut stream: std::net::TcpStream, desk: &Mutex<Desk>) -> io::Result<()> {
+fn answer(mut stream: std::net::TcpStream, desk: &Mutex<Desk>, home: &BotHome) -> io::Result<()> {
     let mut raw = Vec::new();
     let mut part = [0; 4096];
     let (head, body) = loop {
@@ -133,6 +136,7 @@ fn answer(mut stream: std::net::TcpStream, desk: &Mutex<Desk>) -> io::Result<()>
     };
     let mut words = head.split(' ');
     let (method, path) = (words.next().unwrap(), words.next().unwrap());
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let mut desk = desk.lock().unwrap();
     let token = head
         .lines()
@@ -143,7 +147,14 @@ fn answer(mut stream: std::net::TcpStream, desk: &Mutex<Desk>) -> io::Result<()>
         desk.posts.push(format!("{path} {body}"));
     }
     let (status, answer) = match path {
-        "/healthz" => (200, json!({ "status": "ok", "service": "jeo-bot" })),
+        "/healthz" => {
+            let port = stream.local_addr()?.port();
+            let nonce = query.strip_prefix("nonce=").unwrap();
+            let proof = jeo_bot_orch::home_proof::home_proof(home, port, nonce);
+            let proof = proof.filter(|_| desk.proves);
+            let says = json!({ "status": "ok", "service": "jeo-bot", "proof": proof });
+            (200, says)
+        }
         "/sw.js" => (desk.page, Value::Null),
         _ if token != Some(desk.token) => (401, json!({ "error": "unauthorized" })),
         // A JeoBts of an earlier version.
@@ -227,7 +238,7 @@ fn call_next_to(
     set(&mut screen);
     let left = match job.run(&mut screen) {
         Ok(()) => None,
-        Err(Halt::Say(text)) => Some(text),
+        Err(Halt::Say(text) | Halt::Unasked(text)) => Some(text),
         Err(Halt::Io(e)) => panic!("{e}"),
     };
     Run {
@@ -578,6 +589,20 @@ fn what_breaks_while_it_waits_is_said() {
     s.change(|desk| desk.expires_in_secs = 1);
     let run = breaks(&s, with("off", json!({ "other": OTHER })));
     assert!(run.left.unwrap().contains("The code is over"));
+    // JeoBts has ended, and another program has its port. It does not get the token.
+    let s = Stand::new(phone("on"));
+    let left = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            s.change(|desk| desk.proves = false);
+            // What was on its way arrives before that.
+            std::thread::sleep(Duration::from_millis(50));
+            s.change(|desk| desk.tokens.clear());
+        });
+        call(&s, "", "n\n").left.unwrap()
+    });
+    assert!(left.starts_with("JeoBts has ended"), "{left}");
+    s.change(|desk| assert_eq!(desk.tokens, [""; 0]));
 }
 
 #[test]
@@ -671,9 +696,18 @@ fn off_waits_for_its_turn_and_says_what_stays() {
 #[test]
 fn a_jeobts_of_an_earlier_version_is_to_be_started_again() {
     let s = Stand::new(Value::Null);
-    for args in ["", "status", "off"] {
-        let left = call(&s, args, "y\n").left.unwrap();
-        assert!(left.contains("older than this command"), "{args}: {left}");
+    for proves in [true, false] {
+        s.change(|desk| desk.proves = proves);
+        for args in ["", "status"] {
+            let left = call(&s, args, "y\n").left.unwrap();
+            assert!(left.contains("older than this command"), "{args}: {left}");
+        }
+        // `off` does its part all the same, and names the one that it could not ask.
+        let off = call(&s, "off", "");
+        assert_eq!(off.left, None);
+        assert!(off.says.contains("older than this command"), "{off:?}");
+        s.change(|desk| assert_eq!(desk.tokens.is_empty(), !proves));
+        s.change(|desk| desk.tokens.clear());
     }
 }
 
@@ -725,7 +759,7 @@ fn a_jeobts_that_does_not_run_is_started_only_after_a_yes() {
     let port = ports
         .cycle()
         .skip(start)
-        .find(|port| who_answers(*port) == Who::Nobody)
+        .find(|port| who_answers(*port, None) == Who::Nobody)
         .unwrap();
     let args = format!("--yes --port {port}");
     let says = "JeoBts is not running. Start it in the background now? [Y/n] ";
@@ -773,18 +807,29 @@ fn who_is_on_a_port() {
         });
         port
     };
-    let ours = "HTTP/1.1 200 OK\r\n\r\n{\"service\":\"jeo-bot\"}";
-    assert_eq!(who_answers(answers(ours)), Who::JeoBts);
+    let s = Stand::new(phone("on"));
+    let home = Some(&s.home);
+    // The name is enough where no token goes, and nowhere else.
+    let named = answers("HTTP/1.1 200 OK\r\n\r\n{\"service\":\"jeo-bot\"}");
+    assert_eq!(who_answers(named, None), Who::JeoBts);
+    assert_eq!(who_answers(named, home), Who::Older);
+    let wrong = "HTTP/1.1 200 OK\r\n\r\n{\"service\":\"jeo-bot\",\"proof\":\"00\"}";
+    assert_eq!(who_answers(answers(wrong), home), Who::Another);
+    assert_eq!(who_answers(s.port, home), Who::JeoBts);
+    let elsewhere = Stand::new(phone("on"));
+    save_token(&elsewhere.home.token_path(), &"f".repeat(64));
+    assert_eq!(who_answers(elsewhere.port, home), Who::Another);
     for other in [
         "HTTP/1.1 200 OK\r\n\r\njeo-bot",
         "HTTP/1.1 404 Not Found\r\n\r\n{\"service\":\"jeo-bot\"}",
         "SSH-2.0-OpenSSH\r\n",
     ] {
-        assert_eq!(who_answers(answers(other)), Who::Another, "{other}");
+        for home in [None, home] {
+            assert_eq!(who_answers(answers(other), home), Who::Another, "{other}");
+        }
     }
-    let s = Stand::new(phone("on"));
     let port = answers("");
-    assert_eq!(who_answers(port), Who::Silent);
+    assert_eq!(who_answers(port, home), Who::Silent);
     let left = call(&s, &format!("--port {port}"), "y\n").left.unwrap();
     assert!(left.contains("does not answer"), "{left}");
 
@@ -809,20 +854,20 @@ fn the_token_of_the_service_comes_first_and_then_that_of_a_plain_jbs_ui() {
         desk.token = "one-that-the-owner-chose";
         desk.tokens.clear();
     });
-    for args in ["", "status", "off"] {
+    for args in ["", "status"] {
         let left = call(&s, args, "").left.unwrap();
         assert!(left.contains("Add the same --token-file or --token-env here."));
-        // Such as a plain `jbs ui` of 0.0.4 that runs on after an update.
-        assert!(left.contains("If you gave it none, it is older than this command"));
+        assert!(left.contains("If you gave it none, end it and start it again."));
     }
-    // The one of the service is broken, which a plain `jbs ui` does not care about.
-    save_token(&s.home.token_path(), "");
-    s.change(|desk| desk.token = plain);
+    // One broken file is no matter if the other one fits.
+    let ui = ui_token_path(&s.home, s.port);
+    save_token(&ui, "");
+    s.change(|desk| desk.token = TOKEN);
     assert_eq!(call(&s, "--no-wait", "").left, None);
     s.change(|desk| desk.token = "one-that-the-owner-chose");
     let left = call(&s, "status", "").left.unwrap();
-    assert!(left.contains("daemon.token is empty\n"), "{left}");
-    save_token(&s.home.token_path(), TOKEN);
+    assert!(left.contains(".token is empty\n"), "{left}");
+    save_token(&ui, plain);
     // The one that the owner gives is the only one that is sent.
     let file = s.home.root.join("mine.txt");
     save_token(&file, "wrong-token-0123456");

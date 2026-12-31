@@ -523,7 +523,7 @@ fn prepare_log(bot_home: &Path) -> Result<(), String> {
 }
 
 fn answers(port: u16) -> bool {
-    who_answers(port) == Who::JeoBts
+    who_answers(port, None) == Who::JeoBts
 }
 
 fn report_answer(home: &BotHome, port: u16) -> Result<(), String> {

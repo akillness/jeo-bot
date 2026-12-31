@@ -191,6 +191,8 @@ impl Screen<'_> {
 enum Halt {
     /// Says what is left to do.
     Say(String),
+    /// The same, because JeoBts could not be asked. `off` does not need it.
+    Unasked(String),
     Io(io::Error),
 }
 
@@ -247,7 +249,7 @@ pub(crate) fn handle_mobile(home: &BotHome, args: &[String]) -> Result<(), Strin
     match job.run(&mut screen) {
         Ok(()) => Ok(()),
         Err(Halt::Io(e)) => Err(e.to_string()),
-        Err(Halt::Say(text)) => {
+        Err(Halt::Say(text) | Halt::Unasked(text)) => {
             let size = window(io::stderr().is_terminal());
             eprintln!("{}", fitted(&text, size));
             Err(String::new())
@@ -308,6 +310,10 @@ impl Job<'_> {
 
     fn halt<T>(&self, en: impl Into<String>, ko: impl Into<String>) -> Done<T> {
         Err(Halt::Say(self.lang().of(en.into(), ko.into())))
+    }
+
+    fn unasked<T>(&self, en: impl Into<String>, ko: impl Into<String>) -> Done<T> {
+        Err(Halt::Unasked(self.lang().of(en.into(), ko.into())))
     }
 
     /// For a person. A script gets one JSON and nothing else.
@@ -417,12 +423,18 @@ impl Job<'_> {
         ports
     }
 
+    /// Only the JeoBts of this home gets its token. Who gives a token has named the server too.
+    fn who(&self, port: u16) -> Who {
+        let must_prove = self.wish.token.is_none();
+        who_answers(port, must_prove.then_some(self.home))
+    }
+
     /// The JeoBts with a page, or who answers instead where it belongs.
     fn find(&self) -> Result<u16, (u16, Who)> {
         let own_port = self.own_port();
         let mut instead = Who::Nobody;
         for port in self.ports() {
-            let mut who = who_answers(port);
+            let mut who = self.who(port);
             if who == Who::JeoBts {
                 match page_status(port) {
                     Some(200) => return Ok(port),
@@ -442,8 +454,12 @@ impl Job<'_> {
         let start = words::how_to_start(self.lang());
         match who {
             Who::Another => self.halt(
-                format!("Port {port} belongs to another program, not to JeoBts. It got no token.\nIf JeoBts runs on another port, add it: --port <n>\nIf it does not run, start it on a free port: jbs service install --port <n>"),
-                format!("{port}번 포트에서는 JeoBts가 아닌 다른 프로그램이 실행 중입니다. 토큰은 보내지 않았습니다.\nJeoBts가 다른 포트에서 실행 중이면 포트를 지정하세요: --port <n>\n실행 중이 아니면 빈 포트에서 시작하세요: jbs service install --port <n>"),
+                format!("Port {port} belongs to another program, or to the JeoBts of another folder. It got no token.\nIf JeoBts runs on another port, add it: --port <n>\nIf it does not run, start it on a free port: jbs service install --port <n>"),
+                format!("{port}번 포트에서는 다른 프로그램이나 다른 폴더의 JeoBts가 실행 중입니다. 토큰은 보내지 않았습니다.\nJeoBts가 다른 포트에서 실행 중이면 포트를 지정하세요: --port <n>\n실행 중이 아니면 빈 포트에서 시작하세요: jbs service install --port <n>"),
+            ),
+            Who::Older => self.halt(
+                format!("The JeoBts on port {port} is older than this command, so it cannot show that it is yours. It got no token.\nStart it again: with `jbs service install` if it runs in the background, else end it and run `jbs ui`.\nIf it is not yours, start your own on a free port: jbs service install --port <n>"),
+                format!("{port}번 포트의 JeoBts는 이 명령보다 오래된 버전이라 내 것인지 확인할 수 없습니다. 토큰은 보내지 않았습니다.\n다시 시작하세요. 백그라운드에서 실행 중이면 `jbs service install`, 아니면 종료한 다음 `jbs ui`입니다.\n내 것이 아니면 빈 포트에서 시작하세요: jbs service install --port <n>"),
             ),
             Who::Silent => self.halt(
                 format!("Something listens on port {port}, but it does not answer. If it is JeoBts, it is just ending or very busy: try again in a moment."),
@@ -529,20 +545,20 @@ impl Job<'_> {
             }
         }
         if self.wish.token.is_some() {
-            return self.halt(
+            return self.unasked(
                 format!("The JeoBts on port {port} does not accept this token. It needs the one that it was started with."),
                 format!("{port}번 포트의 JeoBts가 이 토큰을 받지 않습니다. JeoBts를 시작할 때 쓴 토큰이 필요합니다."),
             );
         }
         if let Some(why) = broken {
-            return self.halt(
+            return self.unasked(
                 format!("{why}\nIf that does not help, delete the file and start JeoBts again: it makes a new one."),
                 format!("{why}\n해결되지 않으면 그 파일을 지우고 JeoBts를 다시 시작하세요. 새 파일이 만들어집니다."),
             );
         }
-        self.halt(
-            "This JeoBts was started with a token of its own. Add the same --token-file or --token-env here.\nIf you gave it none, it is older than this command or belongs to another folder: end it and start it again.",
-            "이 JeoBts는 직접 정한 토큰으로 시작되었습니다. 여기에도 같은 --token-file 또는 --token-env를 붙이세요.\n토큰을 정한 적이 없으면 이 명령보다 오래된 버전이거나 다른 폴더의 JeoBts입니다. 종료한 다음 다시 시작하세요.",
+        self.unasked(
+            "This JeoBts was started with a token of its own. Add the same --token-file or --token-env here.\nIf you gave it none, end it and start it again.",
+            "이 JeoBts는 직접 정한 토큰으로 시작되었습니다. 여기에도 같은 --token-file 또는 --token-env를 붙이세요.\n토큰을 정한 적이 없으면 종료한 다음 다시 시작하세요.",
         )
     }
 
@@ -849,7 +865,7 @@ impl Job<'_> {
                 Ok(reply) if reply.status == 401 => missed += 1,
                 // Too much to do right now.
                 Ok(_) => {}
-                Err(_) if who_answers(server.port) == Who::JeoBts => {}
+                Err(_) if self.who(server.port) == Who::JeoBts => {}
                 Err(_) => missed += 1,
             }
             if missed >= MAX_MISSED {
@@ -1003,11 +1019,15 @@ impl Job<'_> {
     // -----------------------------------------------------------------------
 
     fn off(&self, screen: &mut Screen<'_>) -> Done {
-        match self.find() {
-            Ok(port) => self.off_by_server(screen, port),
+        let (port, unasked) = match self.find() {
+            Ok(port) => match self.off_by_server(screen, port) {
+                Err(Halt::Unasked(_)) => (port, true),
+                done => return done,
+            },
             // Whoever answers there instead: phones must not reach that program either.
-            Err((port, _)) => self.off_without_server(screen, port),
-        }
+            Err((port, who)) => (port, who == Who::Older),
+        };
+        self.off_without_server(screen, port, unasked)
     }
 
     fn off_by_server(&self, screen: &mut Screen<'_>, port: u16) -> Done {
@@ -1041,7 +1061,7 @@ impl Job<'_> {
             std::thread::sleep(WORK_PAUSE);
         };
         self.give_json(screen, &answer)?;
-        self.say_off(screen)?;
+        self.say_off(screen, None)?;
         let left = (answer["left"] == true).then(|| {
             let message = answer["message"].as_str().map(str::to_string);
             (text(&answer["command"]), message)
@@ -1051,8 +1071,8 @@ impl Job<'_> {
     }
 
     /// The same three steps as in the server. One that runs after all looks at the settings
-    /// before it lets the next phone in.
-    fn off_without_server(&self, screen: &mut Screen<'_>, port: u16) -> Done {
+    /// before it lets the next phone in. `unasked`: one is there, and nobody knows whether it does.
+    fn off_without_server(&self, screen: &mut Screen<'_>, port: u16, unasked: bool) -> Done {
         let broken = |e: jeo_bot_store::StoreError| {
             let says = self.broken_settings(&e.to_string());
             Halt::Say(self.lang().of(
@@ -1067,8 +1087,9 @@ impl Job<'_> {
             true => close(self.home).map_err(broken)?,
             false => None,
         };
+        let doubt = unasked.then(|| self.doubt(port));
         if is_on {
-            self.say_off(screen)?;
+            self.say_off(screen, doubt.as_deref())?;
             screen.out.flush()?;
         }
         let tailscale = Tailscale::from_env();
@@ -1081,6 +1102,7 @@ impl Job<'_> {
         if self.wish.json || !is_on {
             let now = self.home.load_hosting_config().map_err(broken)?;
             let own = Own {
+                home: self.home,
                 port,
                 config: &now.unwrap_or_default(),
                 fixed: None,
@@ -1090,12 +1112,16 @@ impl Job<'_> {
                 status["command"] = json!(left.command);
                 status["message"] = json!(left.message);
             }
+            if let Some(doubt) = doubt.as_ref().filter(|_| status["message"].is_null()) {
+                status["message"] = json!(doubt);
+            }
             status["left"] = json!(left.is_some());
             status["devices"] = json!(devices);
             self.give_json(screen, &status)?;
         }
         if !is_on {
-            return self.off_already(screen, config.public_origin.as_deref(), &status);
+            self.off_already(screen, config.public_origin.as_deref(), &status)?;
+            return doubt.map_or(Ok(()), |doubt| self.show(screen, &doubt));
         }
         let left = left.map(|left| (left.command, left.message));
         let had_entry = block.is_some_and(|block| block.made_here);
@@ -1151,12 +1177,24 @@ impl Job<'_> {
         )
     }
 
-    fn say_off(&self, screen: &mut Screen<'_>) -> Done {
-        self.tell(
-            screen,
-            "Phone access is off. Phones are shut out now.",
-            "휴대폰 접속을 껐습니다. 이제 휴대폰에서 들어올 수 없습니다.",
+    /// The settings are changed, but the JeoBts on `port` could not be asked.
+    fn doubt(&self, port: u16) -> String {
+        self.lang().of(
+            format!("The JeoBts on port {port} could not be asked. It follows this by itself, unless it is older than this command or was started with --public-origin: then phones still get in there until you end it."),
+            format!("{port}번 포트의 JeoBts에는 직접 요청하지 못했습니다. 바뀐 설정을 스스로 따르지만, 이 명령보다 오래된 버전이거나 --public-origin으로 시작했다면 종료할 때까지 휴대폰에서 계속 들어올 수 있습니다."),
         )
+    }
+
+    fn say_off(&self, screen: &mut Screen<'_>, doubt: Option<&str>) -> Done {
+        let Some(doubt) = doubt else {
+            return self.tell(
+                screen,
+                "Phone access is off. Phones are shut out now.",
+                "휴대폰 접속을 껐습니다. 이제 휴대폰에서 들어올 수 없습니다.",
+            );
+        };
+        self.tell(screen, "Phone access is off.", "휴대폰 접속을 껐습니다.")?;
+        self.show(screen, doubt)
     }
 
     /// `left`: the command that removes an entry which is still there, and why JeoBts could not
@@ -1233,28 +1271,36 @@ struct Server<'a> {
 
 impl Server<'_> {
     fn send(&self, method: &str, path: &str, body: Option<&Value>, limit: Duration) -> Done<Reply> {
+        let gone = || {
+            self.job.unasked(
+                format!("JeoBts on port {} does not answer any more.", self.port),
+                format!("{}번 포트의 JeoBts가 더 이상 응답하지 않습니다.", self.port),
+            )
+        };
+        let late = || {
+            self.job.unasked(
+                "JeoBts did not answer in time. Try again in a moment.",
+                "JeoBts가 제때 응답하지 않았습니다. 잠시 후 다시 시도하세요.",
+            )
+        };
+        // JeoBts may have ended since the last request, and another program has its port now.
+        if self.job.wish.token.is_none() {
+            match self.job.who(self.port) {
+                Who::JeoBts => {}
+                Who::Silent => return late(),
+                Who::Older | Who::Another | Who::Nobody => return gone(),
+            }
+        }
         let bearer = format!("Bearer {}", self.token);
         let headers = [
             ("Authorization", bearer.as_str()),
             ("X-Jeo-Csrf-Token", self.csrf.as_str()),
         ];
+        use io::ErrorKind::{TimedOut, WouldBlock};
         match request(self.port, method, path, &headers, body, limit) {
             Ok(reply) => Ok(reply),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                self.job.halt(
-                    "JeoBts did not answer in time. Try again in a moment.",
-                    "JeoBts가 제때 응답하지 않았습니다. 잠시 후 다시 시도하세요.",
-                )
-            }
-            Err(_) => self.job.halt(
-                format!("JeoBts on port {} does not answer any more.", self.port),
-                format!("{}번 포트의 JeoBts가 더 이상 응답하지 않습니다.", self.port),
-            ),
+            Err(e) if matches!(e.kind(), TimedOut | WouldBlock) => late(),
+            Err(_) => gone(),
         }
     }
 
@@ -1281,20 +1327,23 @@ impl Server<'_> {
                 let says = self.job.broken_settings(why);
                 (format!("Nothing was changed. {says}"), format!("아무것도 바뀌지 않았습니다. {says}"))
             }
-            _ if reply.status == 429 => (
-                "JeoBts gets too many requests right now. Try again in a minute.".into(),
-                "지금 JeoBts에 요청이 너무 많습니다. 1분 뒤에 다시 시도하세요.".into(),
+            _ if reply.status == 429 => return self.job.unasked(
+                "JeoBts gets too many requests right now. Try again in a minute.",
+                "지금 JeoBts에 요청이 너무 많습니다. 1분 뒤에 다시 시도하세요.",
             ),
-            _ if reply.status == 404 => (
-                "The JeoBts that is running is older than this command. Start it again: with `jbs service install` if it runs in the background, else `jbs ui`.".into(),
-                "실행 중인 JeoBts가 이 명령보다 오래된 버전입니다. 다시 시작하세요. 백그라운드에서 실행 중이면 `jbs service install`, 아니면 `jbs ui`입니다.".into(),
+            _ if reply.status == 404 => return self.job.unasked(
+                "The JeoBts that is running is older than this command. Start it again: with `jbs service install` if it runs in the background, else `jbs ui`.",
+                "실행 중인 JeoBts가 이 명령보다 오래된 버전입니다. 다시 시작하세요. 백그라운드에서 실행 중이면 `jbs service install`, 아니면 `jbs ui`입니다.",
             ),
             error => {
                 let said = match reply.body["message"].as_str() {
                     Some(message) => text(&json!(message)),
                     None => text(&json!(format!("{} {error}", reply.status))),
                 };
-                (format!("JeoBts refused: {said}"), format!("JeoBts가 거절했습니다: {said}"))
+                return self.job.unasked(
+                    format!("JeoBts refused: {said}"),
+                    format!("JeoBts가 거절했습니다: {said}"),
+                );
             }
         };
         self.job.halt::<Value>(en, ko)
