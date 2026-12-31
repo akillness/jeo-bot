@@ -473,7 +473,7 @@
   async function runTeam() {
     const text = teamUi.tryText.trim();
     if (!text) return;
-    const ok = await postRun("/api/ui/team/run", { request: text }, "run", t("teamRunStarted"));
+    const ok = await postRun("/api/ui/team/run", { request: text }, "run", "");
     if (!ok) return;
     teamUi.tryText = "";
     teamUi.tryResult = null;
@@ -721,19 +721,10 @@
     if (next) next.focus({ preventScroll: !force });
   }
 
-  /* The action names a control for focus and forms; the label names it for screen readers. */
+  /* The action names a control for focus and forms. */
   function nameControl(control, action) {
     control.setAttribute("data-action", action);
     control.name = action;
-  }
-
-  function describeControl(control, label, hint) {
-    control.setAttribute("aria-label", label);
-    if (!hint) return null;
-    const note = el("span", "form-hint", hint);
-    note.id = "hint-" + control.name.replace(/[^a-z0-9-]+/gi, "-");
-    control.setAttribute("aria-describedby", note.id);
-    return note;
   }
 
   /* Say below a field why its value was not taken. Typing in it takes the message away. */
@@ -980,7 +971,7 @@
 
   function buildTeamSettings(box) {
     const cfg = teamConfig();
-    box.appendChild(makeSwitch("team-enabled", t("teamOn"), t("teamOnHint"), cfg.enabled, function (on) {
+    box.appendChild(makeSwitch("team-enabled", t("teamOn"), "teamOnHint", cfg.enabled, function (on) {
       editTeam(function (c) { c.enabled = on; });
     }));
     const openRuns = teamUi.live ? teamUi.live.active_runs : 0;
@@ -998,7 +989,7 @@
         // The host leads, so it cannot also be a member.
         if (slug) dropMember(c, slug);
       });
-    }), t("teamHostHint")));
+    }), "teamHostHint"));
     box.appendChild(hostRow);
     if ((findBot(cfg.host_slug) || {}).paused) {
       const note = el("div", "alert-banner is-warn team-banner");
@@ -1013,12 +1004,12 @@
       note.appendChild(connectAiButton("team-connect-ai", noAi[1]));
       box.appendChild(note);
     }
-    box.appendChild(makeSwitch("team-auto", t("teamAuto"), t("teamAutoHint"), cfg.auto_delegate, function (on) {
+    box.appendChild(makeSwitch("team-auto", t("teamAuto"), "teamAutoHint", cfg.auto_delegate, function (on) {
       editTeam(function (c) { c.auto_delegate = on; });
     }));
     const jevOn = cfg.use_jev && cfg.jev_mode !== "off";
     const jevRow = el("div", "team-jev-row");
-    jevRow.appendChild(makeSwitch("team-jev", t("teamJev"), t("teamJevHint"), jevOn, function (on) {
+    jevRow.appendChild(makeSwitch("team-jev", t("teamJev"), "teamJevHint", jevOn, function (on) {
       editTeam(function (c) {
         c.use_jev = on;
         if (on && c.jev_mode === "off") c.jev_mode = "advisory";
@@ -1031,7 +1022,7 @@
       return [v, t("teamApproval_" + v)];
     }), cfg.approval, function (value) {
       editTeam(function (c) { c.approval = value; });
-    }), t("teamApprovalHint")));
+    }), "teamApprovalHint"));
   }
 
   /* --- Members --- */
@@ -1146,7 +1137,7 @@
       editMember(slug, function (w) { w.enabled = on; });
     }));
     const setUp = function () { openBotEditor(slug, missing === "folder" || missing === "gone" ? "coding_workspace" : "access_mode", true); };
-    toggles.appendChild(makeSwitch(act + "code", t("teamMayChange"), t("teamMayChangeHint"), worker.allow_coding, function (on) {
+    toggles.appendChild(makeSwitch(act + "code", t("teamMayChange"), "teamMayChangeHint", worker.allow_coding, function (on) {
       editMember(slug, function (w) { w.allow_coding = on; });
       // The switch alone would do nothing, so go on where the rest is set.
       if (on && missing && state.isOwner) setUp();
@@ -1192,7 +1183,7 @@
     const pair = el("div", "form-grid-2");
     pair.appendChild(makeField(t("teamPriority"), makeNumber(act + "priority", worker.priority, 0, 10, function (value) {
       editMember(slug, function (w) { w.priority = value; }, false);
-    }), t("teamPriorityHint")));
+    }), "teamPriorityHint"));
     pair.appendChild(makeField(t("teamParallel"), makeNumber(act + "parallel", worker.max_parallel, 1, 3, function (value) {
       editMember(slug, function (w) { w.max_parallel = value; }, false);
     })));
@@ -1359,7 +1350,7 @@
       editTeam(function (c) { c.jev_mode = value; });
     });
     pick.disabled = !on;
-    box.appendChild(makeField(t("teamJevMode"), pick, t("teamJevModeHint_" + mode)));
+    box.appendChild(makeField(t("teamJevMode"), pick, "teamJevModeHint_" + mode));
     // The status knows only the saved mode, so an unsaved switch to Strict gets the note as well.
     if (on && mode === "enforce" && teamUi.page.jev.effective !== "enforce") {
       box.appendChild(el("div", "alert-banner is-warn", t("teamJevStrictNote")));
@@ -1626,7 +1617,7 @@
       return [v, t("teamPlanner_" + v)];
     }), cfg.planner, function (value) {
       editTeam(function (c) { c.planner = value; });
-    }), cfg.planner === "rules" ? t("teamPlannerRulesHint") : ""));
+    }), cfg.planner === "rules" ? "teamPlannerRulesHint" : ""));
     const grid = el("div", "form-grid-2");
     TEAM_NUMBERS.slice(0, 4).forEach(function (n) {
       grid.appendChild(makeField(t(n[1]), makeNumber("team-" + n[0], cfg[n[0]], n[2], n[3], function (value) {
@@ -1635,13 +1626,13 @@
     });
     grid.appendChild(makeField(t("teamRestAfter"), makeNumber("team-rest-after", cfg.outlier.failures, 0, 10, function (value) {
       editTeam(function (c) { c.outlier.failures = value; }, false);
-    }), t("teamRestAfterHint")));
+    }), "teamRestAfterHint"));
     grid.appendChild(makeField(t("teamRestSecs"), makeNumber("team-rest-secs", cfg.outlier.rest_secs, 10, 1800, function (value) {
       editTeam(function (c) { c.outlier.rest_secs = value; }, false);
     })));
     box.appendChild(grid);
     [["synthesize", "teamSynthesize", ""], ["fallback_to_host", "teamFallback", ""], ["save_to_memory", "teamMemory", "teamMemoryHint"]].forEach(function (s) {
-      box.appendChild(makeSwitch("team-" + s[0], t(s[1]), s[2] ? t(s[2]) : "", cfg[s[0]], function (on) {
+      box.appendChild(makeSwitch("team-" + s[0], t(s[1]), s[2], cfg[s[0]], function (on) {
         editTeam(function (c) { c[s[0]] = on; });
       }));
     });

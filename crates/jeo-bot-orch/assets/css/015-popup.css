@@ -281,6 +281,15 @@
   min-width: 0;
 }
 
+/* The name of a field or a switch, and its "i" beside it. */
+.field-name {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 20px;
+}
+
 .info {
   display: inline-flex;
   align-items: center;
@@ -302,23 +311,20 @@
 }
 
 .info:hover,
+.info[aria-expanded="true"] {
+  color: var(--accent);
+}
+
+/* A rule of its own: a browser that does not know it would drop the rule above too. */
 .info:has(+ .tip:popover-open) {
   color: var(--accent);
 }
 
-.info:has(+ .tip:popover-open) {
-  anchor-name: --tip;
-}
-
 .tip {
-  position-anchor: --tip;
   inset: auto;
-  position-area: top span-all;
-  justify-self: anchor-center;
-  position-try-fallbacks: flip-block;
   width: max-content;
   max-width: min(290px, 100vw - 24px);
-  margin: 2px 12px;
+  margin: 4px 12px;
   padding: 10px 14px;
   border: 0;
   border-radius: 14px;
@@ -329,16 +335,84 @@
   line-height: 1.45;
   text-align: left;
   word-break: keep-all;
+  overflow-wrap: break-word;
+  overflow: visible;
 }
 
-/* Older iPhones cannot place it beside its button: a box above the message field. */
+/* Above its button, or below when there is no room. All of it stands in here: a browser that knows only
+   a part of these rules would put the bubble far away. */
+@supports (position-area: top) {
+  .info:has(+ .tip:popover-open) {
+    anchor-name: --tip;
+  }
+
+  .tip {
+    position-anchor: --tip;
+    position-area: top span-all;
+    justify-self: anchor-center;
+    position-try-fallbacks: flip-block;
+    position-visibility: anchors-visible;
+  }
+
+  /* The tail: a square on its corner, half behind the bubble. It has its own place beside the button and
+     inherits the side of the bubble, so it points at the button also when the bubble was moved aside. */
+  .tip[popover]::before {
+    content: "";
+    position: fixed;
+    z-index: -1;
+    position-anchor: --tip;
+    position-area: inherit;
+    justify-self: anchor-center;
+    inset: -8px;
+    width: 16px;
+    height: 16px;
+    margin: inherit;
+    background: inherit;
+    clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
+    pointer-events: none;
+  }
+}
+
+/* Older iPhones cannot place it beside its button: a box above the message field, or at the top when the
+   button is in the lower half. */
 @supports not (position-area: top) {
   .tip {
     inset: auto 12px calc(84px + env(safe-area-inset-bottom)) 12px;
     width: auto;
     max-width: 420px;
     margin: 0 auto;
+    box-shadow: var(--shadow-modal);
   }
+
+  .tip.is-high {
+    inset: calc(12px + env(safe-area-inset-top)) 12px auto 12px;
+  }
+}
+
+/* Browsers that know no popover at all: the box stands under the row. */
+.tip:not([popover]) {
+  display: none;
+}
+
+.tip:not([popover]).is-open {
+  display: block;
+  position: absolute;
+  inset: 100% 0 auto;
+  z-index: 5;
+  width: auto;
+  margin: 4px 0;
+}
+
+.popup-head,
+.list-head,
+.plus-name,
+.plus-switch {
+  position: relative;
+}
+
+.popup-head .tip:not([popover]),
+.list-head .tip:not([popover]) {
+  margin-inline: 12px;
 }
 
 @media (min-width: 1024px) {

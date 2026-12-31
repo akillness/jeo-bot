@@ -12,7 +12,7 @@
 
   // `layers` is what lies on top of the conversation: the list (only on a phone) and the pages. Each
   // of them is one entry in the history, numbered {jbs: 1}, {jbs: 2}, so that Back takes one away.
-  const popup = { layers: [], target: null, after: [], timer: null, asked: null, clicked: null, anchor: null };
+  const popup = { layers: [], target: null, after: [], timer: null, asked: null, clicked: null, anchor: null, edited: null };
   const LIST_LAYER = "list:";
 
   function isNarrow() {
@@ -135,15 +135,18 @@
   function leavePage(leave) {
     const page = PAGES[state.page];
     if (popup.target !== null || !page || !page.dirty || !page.dirty()) { leave(); return; }
+    const active = document.activeElement;
+    popup.edited = !isNarrow() && isEditableElement(active) && dom.popupBody.contains(active) ? active : null;
     popup.asked = leave;
     renderPopupFoot();
     dom.popupAskKeep.focus();
   }
 
+  /* Back to the field that was left with Escape. On a phone that would open the keyboard. */
   function keepEditing() {
     popup.asked = null;
     renderPopupFoot();
-    dom.popupTitle.focus();
+    (popup.edited && popup.edited.isConnected ? popup.edited : dom.popupTitle).focus();
   }
 
   function dropEdits() {
@@ -157,6 +160,7 @@
 
   /* --- Drawing the frame --- */
   function paintLayers() {
+    closeBubble();
     const top = topLayer();
     const open = top && top.name !== LIST_LAYER ? top : null;
     state.page = open ? open.name : "";
@@ -196,7 +200,8 @@
     if (fresh || renderedSigs.get(dom.popupInfo) !== sig) {
       renderedSigs.set(dom.popupInfo, sig);
       clearNode(dom.popupInfo);
-      if (page.tip) dom.popupInfo.appendChild(infoDot(title, page.tip));
+      dom.popupTitle.removeAttribute("aria-describedby");
+      if (page.tip) dom.popupInfo.appendChild(explain(dom.popupTitle, title, page.tip));
     }
     dom.popupLook.hidden = state.isOwner || !page.looks;
     dom.popupLook.textContent = t("lookOnly");
@@ -229,6 +234,8 @@
     dom.appShell.inert = signIn || Boolean(state.page);
     dom.navSidebar.inert = isNarrow() && !state.drawerOpen;
     dom.mainColumn.inert = isNarrow() && state.drawerOpen;
+    // A short message in a part that is switched off is neither seen nor heard.
+    placeToasts();
   }
 
   /* Safari gives no focus to a button that was clicked, so the last click is remembered too. */

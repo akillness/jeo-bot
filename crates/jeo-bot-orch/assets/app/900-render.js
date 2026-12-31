@@ -29,6 +29,39 @@
     return list;
   }
 
+  /* A question is said once, also while a page lies over it. What waited before the page was opened is
+     not news. */
+  function sayNewQuestions() {
+    const waits = new Set();
+    waitingItems().forEach(function (item) {
+      if (item.kind === "skill") return;
+      const id = item.kind + ":" + item.id;
+      waits.add(id);
+      if (state.knowsQuestions && !state.notifiedConfirmIds.has(id)) say(tf("sayWaits", { bot: botName(item.face) }));
+    });
+    state.notifiedConfirmIds = waits;
+    state.knowsQuestions = state.hasTasksSnapshot;
+  }
+
+  /* A screen reader reads what is new in the conversation. Another conversation, or messages that were
+     loaded later, are not new: without this it would read all of them. */
+  function hushThread() {
+    dom.threadList.setAttribute("aria-live", "off");
+    dom.threadList.setAttribute("aria-busy", "true");
+    window.requestAnimationFrame(function () {
+      dom.threadList.setAttribute("aria-live", "polite");
+      dom.threadList.removeAttribute("aria-busy");
+    });
+  }
+
+  function hushNewThread() {
+    const loading = !state.hasTasksSnapshot || !teamUi.live || (state.roomDetailLoadingId !== null && !state.activeRoomDetail);
+    const thread = currentChatKey() + (loading ? " loading" : "");
+    if (state.readThread === thread) return;
+    state.readThread = thread;
+    hushThread();
+  }
+
   /* --- Drawing --- */
   function markDirty(flags) {
     if (!flags || typeof flags !== "object") return;
@@ -49,12 +82,13 @@
     const d = state.dirty;
     const was = Object.assign({}, d);
     if (d.sidebar && !isComposingInside(dom.navSidebar)) { d.sidebar = false; renderSidebar(); }
-    if (d.topbar) { d.topbar = false; renderTopbar(); }
+    if (d.topbar) { d.topbar = false; renderTopbar(); sayNewQuestions(); }
     if (d.chat) {
       const forceScroll = d.forceScrollThread;
       d.chat = false;
       d.forceScrollThread = false;
       if (!isComposingInside(dom.composerForm)) syncDraft();
+      hushNewThread();
       renderThread(forceScroll);
       syncStartSteps();
     }
@@ -70,7 +104,8 @@
     renderPopupFoot();
     const marks = page.marks || [];
     if (!d.page && page.marks && !marks.some(function (name) { return was[name] || d[name]; })) return;
-    if (isComposingInside(byId(page.node))) return;
+    // Later, or the text that is being composed or the bubble that is being read would go away.
+    if (isComposingInside(byId(page.node)) || holdsBubble(byId(page.node))) { d.page = true; return; }
     d.page = false;
     if (!page.draw) return;
     // A part that cannot be drawn now, because the owner uses it, sets its mark again.

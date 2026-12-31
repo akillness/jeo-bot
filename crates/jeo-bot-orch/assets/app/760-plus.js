@@ -153,7 +153,7 @@
     box.addEventListener("change", function () { onChange(box.checked); });
     label.htmlFor = box.id;
     row.appendChild(label);
-    row.appendChild(infoDot(t(key), tip));
+    row.appendChild(explain(box, t(key), tip));
     row.appendChild(box);
     return row;
   }

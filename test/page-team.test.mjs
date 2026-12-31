@@ -1,7 +1,7 @@
 // The team, its runs and the bot editor.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { BASICS, FakeNode, pageParts } from "./page-parts.mjs";
+import { BASICS, FakeNode, pageConst, pageParts } from "./page-parts.mjs";
 
 test("a member that may change files but cannot leads to the missing setting", () => {
   const { page } = pageParts(["safeStr", "missingForCode"], {});
@@ -58,7 +58,8 @@ test("the editor names a stored project folder that is gone", () => {
   const editor = (folders, coding) => {
     const saved = { workspace: "~/notes", coding_workspace: coding, access_mode: "worktree-write" };
     const body = new FakeNode("div");
-    const { page, texts } = pageParts([...BASICS, "buildFolderFields", "makeField", "describeControl", "markField"], {
+    const { page, texts } = pageParts([...BASICS, "buildFolderFields", "makeField", "addName", "describeControl", "explain", "infoDot", "staysVisible", "markField"], {
+      bubbleCount: 0, hasPopover: () => true, STAYS: pageConst("STAYS"), STAYS_LIKE: pageConst("STAYS_LIKE"),
       botEditor: { slug: "dalkak", saved, draft: { ...saved }, detail: { folders }, refused: null },
       makeText: (action, value) => {
         const input = new FakeNode("input");

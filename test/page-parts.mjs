@@ -23,7 +23,9 @@ export class FakeNode {
   constructor(tag) {
     Object.assign(this, { tag, children: [], attributes: {}, listeners: {}, text: "", value: "", disabled: false, hidden: false });
   }
+  get localName() { return this.tag; }
   get firstChild() { return this.children[0]; }
+  get lastChild() { return this.children.at(-1); }
   get textContent() { return this.text + this.children.map((c) => c.textContent).join(""); }
   set textContent(value) { this.text = value; this.children = []; }
   appendChild(node) {
@@ -81,12 +83,19 @@ export function pageParts(names, world, lang = "en") {
   const context = vm.createContext({
     ...stubs,
     ...dicts,
-    document: { createElement: (tag) => new FakeNode(tag), activeElement: null },
+    document: { createElement: (tag) => new FakeNode(tag), createDocumentFragment: () => new FakeNode("#fragment"), activeElement: null },
     t: (key) => { assert.ok(texts[key], `no text ${key}`); return texts[key]; },
     ...world
   });
   vm.runInContext(code.join("\n"), context);
   return { page: context, texts };
+}
+
+/* A `const` of the script that needs nothing else of it. */
+export function pageConst(name) {
+  const found = asset("app.js").match(new RegExp(`^  const ${name} = [\\s\\S]*?;$`, "m"));
+  assert.ok(found, `app.js has no const ${name}`);
+  return vm.runInNewContext(`${found[0]}\n${name}`);
 }
 
 export const BASICS = ["el", "clearNode", "safeStr", "tf", "makeButton"];

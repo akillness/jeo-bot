@@ -100,7 +100,8 @@
         closeCustomPinned();
         syncSelectors();
         syncCodingWorkspaceDefault();
-        renderThread(true);
+        markDirty({ chat: true, forceScrollThread: true });
+        flushRender();
       } else if (val.indexOf("room:") === 0) {
         openRoomInChat(val.slice(5));
       } else {
@@ -227,9 +228,13 @@
 
   /* One step back, the smallest thing first. */
   function onEscape(e) {
-    // Korean input uses Escape itself, a held key must not close everything, and the browser
-    // closes an open bubble without our help.
-    if (e.defaultPrevented || e.repeat || e.isComposing || e.keyCode === 229 || isBubbleOpen()) return;
+    // Korean input uses Escape itself, and a held key must not close everything.
+    if (e.defaultPrevented || e.repeat || e.isComposing || e.keyCode === 229) return;
+    // Only the bubble. Most browsers do that without our help.
+    if (isBubbleOpen()) {
+      if (!hasPopover()) closeBubble();
+      return;
+    }
     const field = e.target;
     if (field && field.type === "search" && field.value) {
       e.preventDefault();
@@ -244,6 +249,8 @@
   }
 
   function onPageKey(e) {
+    // Who goes on with the keyboard has read it.
+    if (e.key === "Tab") closeBubble();
     if (!dom.authOverlay.hidden) {
       if (e.key === "Tab") trapModalTab(e, dom.authOverlay.querySelector(".auth-card") || dom.authOverlay);
       return;
@@ -263,6 +270,7 @@
   function bindEvents() {
     bindSignIn();
     bindPopup();
+    bindBubbles();
     bindHistory();
     bindRows();
     bindChatHead();

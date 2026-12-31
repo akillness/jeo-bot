@@ -78,7 +78,7 @@
       <header class="list-head">
         <span id="brand-logo-slot" class="list-logo" aria-hidden="true"></span>
         <h1 id="list-title" class="list-title" tabindex="-1">Chats</h1>
-        <span id="list-info" class="info-slot" data-tip="tipChats" data-name="listTitle"></span>
+        <span id="list-info" class="info-slot" data-tip="tipChats" data-name="listTitle" data-for="list-title"></span>
         <button id="list-add-btn" class="icon-btn" type="button" aria-haspopup="dialog" aria-label="Add"></button>
         <button id="sidebar-close-btn" class="icon-btn mobile-only" type="button" aria-label="Close"></button>
       </header>
@@ -211,7 +211,7 @@
         <div class="plus-field" id="thinking-control-wrap">
           <div class="plus-name">
             <label id="label-thinking-select" class="field-label" for="thinking-select">Thinking time</label>
-            <span class="info-slot" data-tip="tipThink" data-name="plusThink"></span>
+            <span class="info-slot" data-tip="tipThink" data-name="plusThink" data-for="thinking-select"></span>
           </div>
           <select id="thinking-select" class="select-input thinking-select" aria-label="Thinking level"></select>
           <div id="plus-think-slot" class="plus-slot"></div>
@@ -219,12 +219,12 @@
         <p id="plus-next-title" class="menu-group-title">Only for the next message</p>
         <div class="plus-switch" id="require-confirm-wrap">
           <label class="plus-switch-label" for="require-confirm-checkbox" id="require-confirm-label">Ask me before it starts</label>
-          <span class="info-slot" data-tip="tipAsk" data-name="plusAsk"></span>
+          <span class="info-slot" data-tip="tipAsk" data-name="plusAsk" data-for="require-confirm-checkbox"></span>
           <input type="checkbox" role="switch" id="require-confirm-checkbox">
         </div>
         <div class="plus-switch" id="dry-run-wrap">
           <label class="plus-switch-label" for="dry-run-checkbox" id="dry-run-label">Test only</label>
-          <span class="info-slot" data-tip="tipTest" data-name="plusTest"></span>
+          <span class="info-slot" data-tip="tipTest" data-name="plusTest" data-for="dry-run-checkbox"></span>
           <input type="checkbox" role="switch" id="dry-run-checkbox">
         </div>
         <div id="plus-next-slot" class="plus-slot"></div>

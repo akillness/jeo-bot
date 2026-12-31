@@ -92,6 +92,7 @@
 }
 
 .team-switch {
+  position: relative;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -99,7 +100,25 @@
   cursor: pointer;
 }
 
-.team-switch.is-disabled {
+/* A click anywhere in the row switches it, except on the "i". */
+.team-switch-label::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  cursor: pointer;
+}
+
+.team-switch .field-name {
+  position: static;
+}
+
+.team-switch .info {
+  position: relative;
+  z-index: 1;
+}
+
+.team-switch.is-disabled,
+.team-switch.is-disabled .team-switch-label::after {
   cursor: not-allowed;
 }
 

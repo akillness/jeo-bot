@@ -103,8 +103,8 @@
       body.appendChild(field);
     };
     const codeHint = d.access_mode === "readonly" ? "botEditCodeFolderLater" : (fromChat && !d.coding_workspace.trim() ? "botEditCodeFolderNeeded" : "botEditCodeFolderHint");
-    add("coding_workspace", "botEditCodeFolder", folders.locked ? tf("botEditFolderLocked", { slug: botEditor.slug }) : t(codeHint), "~/projects/my-app");
-    add("workspace", "botEditFolder", t("botEditFolderHint"), "");
+    add("coding_workspace", "botEditCodeFolder", folders.locked ? ["botEditFolderLocked", { slug: botEditor.slug }] : codeHint, "~/projects/my-app");
+    add("workspace", "botEditFolder", "botEditFolderHint", "");
   }
 
   function editBot(key, value, rebuild) {
@@ -161,11 +161,11 @@
     const soul = makeText(act + "soul", d.soul, 100000, "", function (v) { editBot("soul", v); }, 8);
     soul.readOnly = !botEditor.detail.soul_editable;
     soul.classList.add("team-soul");
-    body.appendChild(makeField(t("botEditSoul"), soul, t(soul.readOnly ? "botEditSoulLocked" : "botEditSoulHint")));
+    body.appendChild(makeField(t("botEditSoul"), soul, soul.readOnly ? "botEditSoulLocked" : "botEditSoulHint"));
 
     const mode = makeSelect(act + "mode", [["auto", t("botEditModeAuto")]], "auto", function (v) { editBot("mode", v); });
     copyModeOptions(mode, d.mode);
-    body.appendChild(makeField(t("botEditMode"), mode, t("botEditModeLater")));
+    body.appendChild(makeField(t("botEditMode"), mode, "botEditModeLater"));
 
     const folders = botEditor.detail.folders;
     if (botEditor.forCode && folders) {
@@ -178,12 +178,12 @@
       return [v, t("botEditAccess_" + v.replace("-", "_"))];
     }), d.access_mode, function (v) { editBot("access_mode", v, true); });
     const raised = was === "readonly" && d.access_mode !== "readonly";
-    body.appendChild(makeField(t("botEditAccess"), access, raised ? t("botEditAccessUp") : (was === "full" ? "" : tf("botEditAccessFull", { slug: botEditor.slug }))));
+    body.appendChild(makeField(t("botEditAccess"), access, raised ? "botEditAccessUp" : (was === "full" ? "" : ["botEditAccessFull", { slug: botEditor.slug }])));
     buildFolderFields(body);
     if (d.access_mode === "readonly") {
-      body.appendChild(makeSwitch(act + "mcp", t("botEditMcp"), t("botEditMcpHint"), d.allow_mcp_in_readonly, function (on) { editBot("allow_mcp_in_readonly", on); }));
+      body.appendChild(makeSwitch(act + "mcp", t("botEditMcp"), "botEditMcpHint", d.allow_mcp_in_readonly, function (on) { editBot("allow_mcp_in_readonly", on); }));
     }
-    buildAllowList(body, "tools_allow", "botEditTools", "botEditToolAdd", botEditor.detail.tools_known, t("botEditToolsHint"));
+    buildAllowList(body, "tools_allow", "botEditTools", "botEditToolAdd", botEditor.detail.tools_known, "botEditToolsHint");
     buildAllowList(body, "skills_allow", "botEditSkills", "botEditSkillAdd", botEditor.detail.skills_known);
     if (botEditor.saved.skills_dirs) {
       const box = el("div", "team-field");

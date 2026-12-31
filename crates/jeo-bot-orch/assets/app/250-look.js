@@ -121,7 +121,7 @@
     dom.listSearch.setAttribute("placeholder", t("listSearch"));
     document.querySelectorAll(".info-slot[data-tip]").forEach(function (slot) {
       clearNode(slot);
-      slot.appendChild(infoDot(t(slot.getAttribute("data-name")), slot.getAttribute("data-tip")));
+      slot.appendChild(explain(byId(slot.getAttribute("data-for")), t(slot.getAttribute("data-name")), slot.getAttribute("data-tip")));
     });
     dom.olderBtn.textContent = t("older");
     dom.waitingLook.textContent = t("look");

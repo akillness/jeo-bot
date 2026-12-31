@@ -193,6 +193,7 @@
     applyPairingScreen();
     closeSse();
     dropBotEdits();
+    closeBubble();
     showChat();
     updateSseBadge("auth");
     // A refused sign-in is reported by the forms; a reason given here means the session ended.
