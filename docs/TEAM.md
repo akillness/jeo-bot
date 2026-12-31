@@ -16,14 +16,14 @@ You need a working sign-in or API key first. If you have none yet, run `jbs logi
 
 1. Run `jbs ui` and open the address it prints.
 2. Press **+** next to **Chats** and choose **Add a bot**. Under **Starter bots**, tick the bots you want and press **Add the chosen bots**. In a new JeoBts, all of them are ticked already. If you have no host bot yet, include Jeo.
-3. Open **Settings**, then **Team**. The key `9` opens it too.
+3. The page **Team** opens. Later you find it under **Settings**, and the key `9` opens it too.
 4. Turn on **Use the team** and press **Save**.
 5. Type a request under **Try it** and press **Show who takes it**. Nothing runs yet. You see which bot would get the work, and why.
 6. Press **Run with the team**, or close the page and write to the host bot.
 
-![The page Team: "Use the team" is on, and "Try it" shows that Tok would take a reply to a customer](./assets/ui-team-settings.gif)
+![Team settings: trying out who takes a request, then adding a word to a rule and saving it](./assets/ui-team-settings.gif)
 
-*Step 5: who would take a request. Nothing runs yet.*
+*First step 5: who would take a request, while nothing runs yet. Then a [rule](#rules) gets one more word.*
 
 [The Web UI guide](./WEB_UI.md) explains the rest of the page.
 
@@ -84,11 +84,11 @@ You can also use your own bots: choose them on the page **Team** under **Add one
 
 If the request had only one part, you get the answer of that bot unchanged.
 
-![Chat with Jeo: a request with three jobs goes to Nubi, Tok and Kkom. Each part shows its state, then one answer follows with the line "3 bots helped"](./assets/ui-team.gif)
+![Jeo splits one request between three bots and gives a single answer, and How it was done shows what each bot did](./assets/ui-team.gif)
 
 *The same in the chat of the Web UI. A stand-in program wrote the answers for this recording, not a real model.*
 
-In the chat of the Web UI you see one row for each part while the team works. The final answer then takes the place of these rows. Below it stands a line such as "3 bots helped · results not checked". Press it to open the page **How it was done**: the plan, who did which part and why, and the result of each part.
+In the chat of the Web UI you see one row for each part while the team works. The final answer then takes the place of these rows. Below it stands a line such as "3 bots helped". Press it to open the page **How it was done**: the plan, who did which part and why, and the result of each part.
 
 ### When the Host Bot Answers Alone
 
@@ -173,7 +173,7 @@ A group is a name for bots that do the same kind of work. It has nothing to do w
 
 ### Why Was This Bot Picked?
 
-In the Web UI, open the page **How it was done**. Press the line under the answer in the chat, for example "3 bots helped". For older work, open **Activity**, choose **Team work** under **Show** and press the work. Each part says why its bot was picked.
+In the Web UI, open the page **How it was done**. Press the line under the answer in the chat, for example "3 bots helped". For older work, open **Activity**, choose **Team work** under **Show** and press the work. **Why these bots?** shows for each part why its bot was picked.
 
 On the command line, one request that the team works on is called a run:
 
@@ -225,19 +225,19 @@ Before the part starts, you see the coding agent, its model, the folder and the 
 | Plain chat | `/confirm <task id> <n>` |
 | Command line | `jbs tasks confirm <task id> <n>`, then `jbs team show <run> --wait` |
 
-A part that changes files has three answers:
+A part that changes files has three answers. On the web page they have shorter names than in the other places:
 
 | Answer | What happens |
 |---|---|
-| "Proceed as requested" | The bot does the part |
-| "Run read-only / dry-run instead" | You see a short sample text. No coding agent starts and no file changes. The part counts as **not done**, and the final answer says so |
-| "Cancel task" | The part is not done |
+| `1` "Go ahead" (elsewhere "Proceed as requested") | The bot does the part |
+| `2` "Only test it, change nothing" (elsewhere "Run read-only / dry-run instead") | You see a short sample text. No coding agent starts and no file changes. The part counts as **not done**, and the final answer says so |
+| `3` "Cancel this task" (elsewhere "Cancel task") | The part is not done |
 
 You confirm the part once, before it starts. After that, the bot may change several files in that folder without asking again.
 
 A bot that may not change files answers in text instead, and the final answer says so.
 
-JeoBts also asks first when a request contains a risky phrase such as `rm -rf`, `drop table`, `force push` or `npm publish`, even if no file would change. A part that changes no files, whatever the reason for the question, has only two answers: `1` is "Proceed as requested" and `2` is "Cancel task".
+JeoBts also asks first when a request contains a risky phrase such as `rm -rf`, `drop table`, `force push` or `npm publish`, even if no file would change. A part that changes no files, whatever the reason for the question, has only two answers: with `1` the bot goes ahead, and `2` cancels the part.
 
 ### Before a Plan or a Step Starts
 
@@ -315,8 +315,8 @@ jbs team jev assist
 
 | Mode | Command | What it does |
 |---|---|---|
-| Off | `off` | JEV is not asked |
-| Watch only | `watch` | JEV is asked, but its answer changes nothing. Good for comparing first |
+| Off | `off` | JEV is not asked. On the page, switch **JEV helps pick** off |
+| Watch | `watch` | JEV is asked, but its answer changes nothing. Good for comparing first |
 | Assist (default) | `assist` | JEV adds points to bots that are already allowed to do the work |
 | Strict | `strict` | A clear JEV answer decides among the allowed bots. It works like Assist until the JEV model is calibrated |
 
@@ -332,7 +332,7 @@ For the technical side, see [Self-Evolving Architecture](./SELF_EVOLVING.md).
 
 ## Correct a Pick, Read the Report
 
-If the wrong bot got a part, say so. Open the page [How it was done](#why-was-this-bot-picked), open **Result** at that part and choose the right bot under **Should have been**, or run `jbs team correct <run> <item> <bot>`. Write `host` when the host bot should have done it. This does not start anything again. It only counts in the report. Test runs do not count.
+If the wrong bot got a part, say so. Open the page [How it was done](#why-was-this-bot-picked), open **Result** at that part and choose the right bot under **Was another bot better for this?**, or run `jbs team correct <run> <item> <bot>`. Write `host` when the host bot should have done it. This does not start anything again. It only counts in the report. Test runs do not count.
 
 ```bash
 jbs team report
@@ -475,7 +475,7 @@ There is one more safety rule for Discord and Slack. A person in a channel may w
 | The wrong bot gets the work | Look at `jbs team why <run>`. Then change the words, the priority, or add a rule |
 | A bot is "Paused" | Open the bot on the page **Team** and press **Resume**, or run `jbs edit <bot> --resume` |
 | A bot is "Resting" | It failed twice in a row. It comes back on its own. Other bots work in the meantime |
-| "Sign-in or provider trouble" or "Sign-in needed" | Check the sign-in with `jbs auth status`, then sign in again with `jbs login` |
+| "Sign-in or service trouble" or "Sign-in needed" | Check the sign-in with `jbs auth status`, then sign in again with `jbs login` |
 | "No AI is connected" | Nothing is signed in, there is no API key and no local model. Run `jbs login`, or press **Connect an AI** on the page **Team** |
 | "The router does not use the connected AI" | You are signed in, but `router.json` does not name that AI. Run the command that `jbs team` shows, for example `jbs provider select codex-cli`, or press **Choose an AI** on the page **Team** |
 | The coder writes text and changes no files | It may not change files, or **Who splits the request** is set to split only lists. See [Before Files Change](#before-files-change) |
@@ -488,4 +488,4 @@ There is one more safety rule for Discord and Slack. A person in a channel may w
 | "Too many runs are open" | Finish or cancel runs that wait for you: `jbs team runs`, then `jbs team cancel <run>` |
 | "… could not plan this request, so one bot got all of it" | The host was asked to split the request but gave no usable plan. Ask again, name the bots with `@`, or give the host a stronger model |
 | The answer has a "Not finished" list | Those parts failed or were skipped. `jbs team show <run> --full` shows the details |
-| JEV "Not reachable" | The team works without it. To stop asking, run `jbs team jev off` |
+| "No JEV answers on this computer" or "JEV does not answer right now" | The team works without it. To stop asking, run `jbs team jev off` |

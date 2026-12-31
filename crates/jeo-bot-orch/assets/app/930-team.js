@@ -459,11 +459,16 @@
     }
     renderTeamView(true);
     renderStarterBots();
-    // Back to the team, where the new members are now.
+    // On to the team, where the new members are now, and the switch.
     const below = popup.layers[popup.layers.length - 2];
-    if (res.ok && isPage("newbot") && below && below.name === "team") backPopup();
+    if (res.ok && isPage("newbot")) {
+      if (below && below.name === "team") backPopup();
+      else {
+        openPopup("team", undefined, { swap: true });
+        focusAction("team-enabled", true);
+      }
     // The button that was pressed may be gone.
-    else if (document.activeElement === document.body) dom.popupTitle.focus({ preventScroll: true });
+    } else if (document.activeElement === document.body) dom.popupTitle.focus({ preventScroll: true });
   }
 
   /* --- Runs: start, answer, correct --- */
@@ -1448,53 +1453,63 @@
     return card;
   }
 
-  /* The ready-made bots, on page "newbot". */
-  function buildStarters(box, cfg) {
-    const open = openStarters(cfg);
-    if (open.length === 0) return;
-    const chosen = teamUi.starters || new Set(cfg.workers.length === 0 ? open.map(function (p) { return p.id; }) : []);
-    const ids = open.map(function (p) { return p.id; }).filter(function (id) { return chosen.has(id); });
-    box.appendChild(cardHead(t("teamStarter"), null, "teamStarterHint"));
-    const grid = el("div", "team-starters");
-    open.forEach(function (p) {
-      const row = el("label", "team-starter");
-      const tick = el("input");
-      tick.type = "checkbox";
-      tick.checked = chosen.has(p.id);
-      nameControl(tick, "starter:" + p.id);
-      tick.addEventListener("change", function () {
-        const next = new Set(ids);
-        if (tick.checked) next.add(p.id);
-        else next.delete(p.id);
-        teamUi.starters = next;
-        renderStarterBots();
-      });
-      row.appendChild(tick);
-      const name = state.lang === "ko" ? p.name_ko : p.name_en;
-      row.appendChild(makeAvatar(p.avatar, botMonogram(p.name_en), p.id, "is-lg"));
-      const text = el("span", "team-starter-text");
-      const head = el("span", "team-member-name");
-      head.appendChild(el("strong", "", name));
-      head.appendChild(el("span", "team-member-title", state.lang === "ko" ? p.title_ko : p.title_en));
-      text.appendChild(head);
-      text.appendChild(el("span", "form-hint", localHalf(p.description)));
-      row.appendChild(text);
-      grid.appendChild(row);
+  /* The ready-made bots, on page "newbot". The ids of the ticked ones. */
+  function chosenStarters() {
+    const cfg = teamConfig();
+    return openStarters(cfg).map(function (p) { return p.id; }).filter(function (id) {
+      // All of them for a new team, none for one that has members.
+      return teamUi.starters ? teamUi.starters.has(id) : cfg.workers.length === 0;
     });
-    box.appendChild(grid);
-    box.appendChild(makeButton("starters-add", "btn-primary btn-sm team-inline-btn", tf("teamStarterAdd", { n: ids.length }), function () {
-      addStarters(ids);
-    }, ids.length === 0 || teamUi.busy.has("starters")));
   }
 
-  function renderStarterBots() {
-    const box = dom.starterBots;
-    if (!isPage("newbot")) return;
-    const cfg = teamConfig();
-    if (!teamUi.page || !cfg) { clearNode(box); return; }
-    renderTeamPart("starter-bots", [cfg.workers.map(function (w) { return w.slug; }), cfg.host_slug, Array.from(teamUi.starters || [0]), teamUi.busy.has("starters")], true, function (part) {
-      buildStarters(part, cfg);
+  function buildStarter(p) {
+    const row = el("label", "team-starter");
+    const tick = el("input");
+    tick.type = "checkbox";
+    nameControl(tick, "starter:" + p.id);
+    tick.addEventListener("change", function () {
+      const next = new Set(chosenStarters());
+      if (tick.checked) next.add(p.id);
+      else next.delete(p.id);
+      teamUi.starters = next;
+      renderStarterBots();
     });
+    row.appendChild(tick);
+    const name = state.lang === "ko" ? p.name_ko : p.name_en;
+    row.appendChild(makeAvatar(p.avatar, botMonogram(p.name_en), p.id, "is-lg"));
+    const text = el("span", "team-starter-text");
+    const head = el("span", "team-member-name");
+    head.appendChild(el("strong", "", name));
+    head.appendChild(el("span", "team-member-title", state.lang === "ko" ? p.title_ko : p.title_en));
+    text.appendChild(head);
+    text.appendChild(el("span", "form-hint", localHalf(p.description)));
+    row.appendChild(text);
+    return row;
+  }
+
+  function buildStarterPart(part) {
+    if (part === "wait") return makeWaitLine(t("teamLoading"));
+    if (part === "head") return cardHead(t("teamStarter"), null, "teamStarterHint");
+    if (part === "list") return el("div", "team-starters");
+    return makeButton("starters-add", "btn-primary btn-sm team-inline-btn", "", function () { addStarters(chosenStarters()); });
+  }
+
+  /* Each row stays the same element while its bot is offered, so a tick or something that comes in live
+     takes neither the focus nor a press away. */
+  function renderStarterBots() {
+    if (!isPage("newbot")) return;
+    const box = dom.starterBots;
+    const open = teamUi.page ? openStarters(teamConfig()) : [];
+    const waits = !teamUi.page && !teamUi.loadError;
+    reconcileChildren(box, open.length > 0 ? ["head", "list", "add"] : waits ? ["wait"] : [], function (part) { return part; }, function () { return state.lang; }, buildStarterPart);
+    if (open.length === 0) return;
+    const chosen = chosenStarters();
+    const list = box.children[1];
+    reconcileChildren(list, open, function (p) { return p.id; }, function (p) { return JSON.stringify([state.lang, p]); }, buildStarter);
+    open.forEach(function (p, i) { list.children[i].firstChild.checked = chosen.indexOf(p.id) >= 0; });
+    const add = box.children[2];
+    add.textContent = tf("teamStarterAdd", { n: chosen.length });
+    add.disabled = chosen.length === 0 || teamUi.busy.has("starters");
   }
 
   /* --- Try it --- */

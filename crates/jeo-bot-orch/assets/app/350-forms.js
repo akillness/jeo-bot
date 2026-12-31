@@ -101,12 +101,21 @@
         cb.checked = prevChecked.has(b.slug);
         lbl.appendChild(cb);
         lbl.appendChild(makeBotAvatar(b, ""));
-        lbl.appendChild(el("span", "", b.name || b.slug));
+        lbl.appendChild(el("span", "", nameAmong(b.slug, state.bots.map(function (bot) { return bot.slug; }))));
         container.appendChild(lbl);
       }
       state.formSigs[sigKey] = sig;
     };
     renderMemberChecks(dom.rcMembersChecks, "rcMembers", "rc");
+    renderSameNames();
+  }
+
+  /* Below the bots of a new group: which of the chosen ones cannot be called by their names. */
+  function renderSameNames() {
+    const chosen = Array.from(dom.rcMembersChecks.querySelectorAll("input:checked")).map(function (box) { return box.value; });
+    const text = sharedNameText(sharedNames(chosen));
+    dom.rcMembersNote.hidden = !text;
+    if (dom.rcMembersNote.textContent !== text) dom.rcMembersNote.textContent = text;
   }
 
   /* --- Words of the choices --- */
@@ -149,9 +158,6 @@
   }
 
   function formField(label, control, hint) {
-    // Its name stands above it now, not only in the field.
-    control.removeAttribute("aria-label");
-    control.classList.remove("input-sm");
     return makeField(t(label), control, hint);
   }
 
@@ -223,6 +229,7 @@
     dom.rcMembersChecks.setAttribute("aria-label", t("rcMembers"));
     members.appendChild(name);
     members.appendChild(dom.rcMembersChecks);
+    members.appendChild(dom.rcMembersNote);
     fillForm(dom.roomCreateSubmit, [
       formField("rcName", dom.rcName),
       members,
@@ -267,14 +274,12 @@
     clearMarks(dom.sessionCreateForm);
     limitFields([[dom.scTitle, 120]]);
     dom.scTitle.placeholder = t("scTitleExample");
-    dom.scThread.placeholder = (findChannel(threadChannel) || {}).kind === "slack" ? "1700000000.123456" : "123456789012345678";
-    dom.scMode.hidden = true;
+    dom.scThread.placeholder = (findChannel(state.threadForm.channel) || {}).kind === "slack" ? "1700000000.123456" : "123456789012345678";
     fillForm(dom.sessionCreateSubmit, [
       formField("scTitle", dom.scTitle),
       formField("scThread", dom.scThread, "scThreadTip"),
-      formField("formModel", makeModeChoice("thread-mode", t("defaultOption"), dom.scMode.value, function (value) { dom.scMode.value = value; })),
-      formField("formThink", dom.scThinking),
-      dom.scMode
+      formField("formModel", makeModeChoice("thread-mode", t("defaultOption"), state.threadForm.mode, function (value) { state.threadForm.mode = value; })),
+      formField("formThink", dom.scThinking)
     ]);
   }
 

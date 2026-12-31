@@ -54,7 +54,7 @@ A token of your own needs at least 16 characters, and 32 with `--allow-non-loopb
 
 ## The Screen
 
-![The page of JeoBts: a message goes to a bot and the answer follows, the window Activity opens and closes, and a small bubble explains a button](./assets/ui-chat.gif)
+![Writing to the bot Tok in JeoBts: the answer appears, then the + menu opens and an info bubble explains one option](./assets/ui-chat.gif)
 
 *A stand-in program wrote the answers in the recordings of this guide, not a real AI model. Nothing was sent to Slack or Discord.*
 
@@ -74,7 +74,7 @@ The field **Search bots and messages** looks through the names and the newest me
 
 Below the list are **Activity**, **Use on your phone** and **Settings**.
 
-![The list of chats: a search finds a bot, the filter shows the groups, and a new conversation starts](./assets/ui-list.gif)
+![The chat list: an unread answer, a search for "picnic", the filter for groups, and the earlier conversations of a bot](./assets/ui-list.gif)
 
 ### The Conversation
 
@@ -110,7 +110,7 @@ In a group, only the bots that you call with `@` answer. The names of the bots a
 As long as something is missing, an empty conversation shows **Get started**:
 
 1. **Connect an AI**. Your bots need one to answer.
-2. **Add the starter bots**. Press **Choose bots**. All of them are ticked at first. Untick the ones you do not want and press **Add the chosen bots**. Then open **Settings**, **Team**, turn on **Use the team** and press **Save**.
+2. **Add the starter bots**. Press **Choose bots**. All of them are ticked at first. Untick the ones you do not want and press **Add the chosen bots**. The page **Team** opens. Turn on **Use the team** and press **Save**. If the bots are there but the team is still off, this step is called **Switch on the team**.
 3. **Talk to Jeo**. Write what you need.
 
 The steps go away when all three are done, or when you press **Hide these steps**.
@@ -156,13 +156,13 @@ Before a bot changes files, it asks: "May @dalkak change files for this task?" T
 
 | Answer | What happens |
 |---|---|
-| **1 Proceed as requested** | The bot starts. |
-| **2 Run read-only / dry-run instead** | You see an example. No file changes. |
-| **3 Cancel task** | Nothing happens. |
+| **1 Go ahead** | The bot starts. |
+| **2 Only test it, change nothing** | You see an example. No file changes. |
+| **3 Cancel this task** | Nothing happens. |
 
 Some questions have only the first and the last answer.
 
-You find a question in three places: at its message in the chat, in [Activity](#activity) and in **Details**. If you are in another chat, a line above the message field names the bot. **Look** takes you there, or to Activity if several questions wait. You can also answer in the terminal: in `jbs tui`, or with `jbs tasks confirm <id> <n>`.
+You find a question in three places: at its message in the chat, in [Activity](#activity) and in **Details**. If you are in another chat, a line above the message field names the bot. **Look** takes you there, or to Activity if several questions wait. You can also answer in the terminal: in `jbs tui`, or with `jbs tasks confirm <id> <n>`. There the answers have other names, but the numbers are the same.
 
 Your answer counts once, before the start. The bot then does not ask again for each file.
 
@@ -231,6 +231,8 @@ In a group, several bots talk with you and with each other. Press **+** next to 
 
 Only a bot that you call with `@` answers. Bots can call each other too. Under **Limits** you choose how far they may go before they stop and wait for you: 4 passes from bot to bot and 12 answers to one message at first.
 
+If two members have the same name, that name may call neither of them. The page then says so and shows what to write instead, for example `@bot-2`.
+
 ### Connect Slack or Discord
 
 Press **+** next to **Chats**, then **Connect Slack or Discord**. Enter a name, the bot that answers, the channel ID and the name of the environment variable that holds the bot token.
@@ -241,7 +243,7 @@ If only some people may ask the bot, enter their IDs under **Who may ask**. Empt
 
 The new channel opens afterwards. Press its name and turn on **Answer new messages**. [CHANNELS.md](./CHANNELS.md) explains where to get the token, and which AIs may answer there.
 
-![Connecting a Slack channel: the form is filled in with the names of variables, the new channel opens, and About shows what is still missing](./assets/ui-channels.gif)
+![Adding a Slack channel in Settings: name, channel ID and the name of the token variable. The channel stays "Not connected" until the variable is set](./assets/ui-channels.gif)
 
 ### Activity
 
@@ -251,13 +253,13 @@ Everything you asked a bot to do.
 - Below, a search and the list **Show** help you to find older work: **All**, **Working**, **Waiting in line**, **Done**, **Failed**, **Stopped**, only the open bot, or **Team work**.
 - **Stop** ends work that is still going on.
 
-![Activity: a question is answered, the list shows only finished work, and one entry opens with its details](./assets/ui-tasks.gif)
+![The page Activity: a bot asks before it changes files, gets a yes, and finishes the task](./assets/ui-tasks.gif)
 
 ### Details, and How It Was Done
 
 A press on an entry in Activity opens **Details**: the answer or what went wrong, what you asked, which AI did it and how long it took, and every step.
 
-For work of the team, **How it was done** shows the plan, each part with its bot, the reason why that bot was picked, and the result. While it is still going on, **Cancel team work** ends it. [TEAM.md](./TEAM.md#why-was-this-bot-picked) explains this page.
+For work of the team, **How it was done** shows the plan, each part with its bot, and the result. **Why these bots?** opens the reasons. While it is still going on, **Cancel team work** ends it. [TEAM.md](./TEAM.md#why-was-this-bot-picked) explains this page.
 
 ### Use on Your Phone
 
@@ -269,7 +271,7 @@ This is the easiest way to JeoBts from your phone. You need the free app Tailsca
 
 A code connects one device and is valid for 5 minutes. A new one then appears by itself. After a few codes you press **New code**.
 
-![Use on your phone: Connect my phone is pressed, a QR code appears, and then the phone is connected](./assets/ui-phone.gif)
+![Connecting a phone: one button makes a QR code, and after the scan the phone appears in the list of devices](./assets/ui-phone.gif)
 
 Before you press the button, the page says that the name of this computer goes into a public list. That is so for every secure web address, and it cannot be taken back. Nobody can open JeoBts with the name alone. If the name tells too much, rename the computer in Tailscale first.
 
@@ -316,28 +318,28 @@ JeoBts works well without these four pages. On the first three you choose at the
 
 **Skills**: ways of working that a bot suggests to keep. None is used before you tick **I have looked at it myself** and press **Approve**. Skills that were set aside can be restored.
 
-![Skills: a suggested skill is read, the box "I have looked at it myself" is ticked, and Approve is pressed](./assets/ui-skills.gif)
+![The page Skills: a bot suggests a way of working, and it is used only after the owner approves it](./assets/ui-skills.gif)
 
-**Memory**: what a bot stored as facts, and how large this memory is. **Go back to this** returns to an earlier state, after you confirm it a second time.
+**Memory**: how many things a bot has noted, how many links there are between them, and whether something looks odd. Below **Saved states**, **Go back to this** returns to an earlier state, after you confirm it a second time. The size of the memory is under **Technical details**.
 
-![Memory: the numbers and the size of the memory of a bot, and the list of saved states](./assets/ui-ontology.gif)
+![The page Memory: how much a bot has noted, and saved states that you can go back to after a confirmation](./assets/ui-ontology.gif)
 
-**Screen control**: the rules for bots that want to use a browser or the screen. It is off, and this version has no driver for it, so nothing is clicked for real. The page shows requests that were tested with `jbs evolve cua-eval`.
+**Screen control**: the rules for bots that want to use a browser or the screen. It is off, and this version has nothing to click or type with, so nothing happens on your screen. Requests that were tested with `jbs evolve cua-eval` and refused stand under **Stopped lately**. The numbers are under **Technical details**.
 
-![Screen control: it is off, and the numbers show how many requests were refused](./assets/ui-cua.gif)
+![The page Screen control: it is off, and every step a bot wanted to take on the screen was refused](./assets/ui-cua.gif)
 
 **JEV**: a small decision service that can run on your computer and give a second opinion. It is off at first.
 
 | Choice | What it does |
 |---|---|
 | **Off** | JEV is not asked. |
-| **Shadow** | JEV is asked, but its answer changes nothing. |
-| **Advisory** | The answer of JEV is taken into account. |
-| **Enforce** | JEV can stop an action, also when it does not answer. |
+| **Watch** | JEV is asked, but its answer changes nothing. |
+| **Assist** | The answer of JEV is taken into account. |
+| **Strict** | JEV can stop an action, also when it does not answer. |
 
 This counts for all bots at once. The team has [a switch of its own](./TEAM.md#jev-an-optional-second-opinion).
 
-![JEV in Korean and in light colours: the choice changes from Off to Advisory, and the fold with the numbers opens](./assets/ui-jev-ko-light.gif)
+![The page JEV in Korean and in light colours: choosing whether JEV is off, only watches or helps](./assets/ui-jev-ko-light.gif)
 
 ## The Small i
 
@@ -370,7 +372,7 @@ In the list, the arrow keys move up and down and `Enter` opens a chat. The numbe
 You see the same chats as on the computer. **<** at the top left opens the list. The pages come up from the bottom, and the Back gesture closes them one by one.
 
 <p align="center">
-  <img src="./assets/ui-mobile-ko.gif" alt="JeoBts on a phone in Korean: a message to Jeo goes to the team, the answer follows, and the list of chats opens" width="320" />
+  <img src="./assets/ui-mobile-ko.gif" alt="JeoBts on a phone in Korean: a conversation opens, Jeo answers a question about dinner, and the options for a message open" width="320" />
 </p>
 
 From the phone you can write, start and stop work, answer questions, make groups, and pause or archive conversations. Changing files also works, in the folders that the bot already has.

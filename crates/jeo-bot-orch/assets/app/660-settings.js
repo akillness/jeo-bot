@@ -202,12 +202,6 @@
         applyThemeMode(this.getAttribute("data-theme-mode"), true);
       });
     });
-    const density = el("div", "theme-segmented");
-    density.id = "density-segmented";
-    density.setAttribute("role", "group");
-    density.setAttribute("aria-labelledby", dom.lookDensityLabel.id);
-    dom.designToggle.parentNode.insertBefore(density, dom.designToggle);
-    dom.designToggle.hidden = true;
     dom.langToggle.addEventListener("click", function () {
       state.lang = state.lang === "en" ? "ko" : "en";
       safeStorageSet(STORAGE_LANG_KEY, state.lang);

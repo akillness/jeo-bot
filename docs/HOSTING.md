@@ -18,7 +18,7 @@ New in 0.0.5.
 
 JeoBts uses [Tailscale](https://tailscale.com), a free app for private use. It connects your own devices privately, wherever they are. JeoBts sets up the address for you.
 
-![Use on your phone: the button Connect my phone is pressed, a QR code appears, and the phone shows up as connected](./assets/ui-phone.gif)
+![Connecting a phone: one button makes a QR code, and after the scan the phone appears in the list of devices](./assets/ui-phone.gif)
 
 ### What you need
 

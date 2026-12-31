@@ -595,6 +595,13 @@
       }
       return res.data;
     }
+    // The address is saved all the same. Only the entry for the old one is still in Tailscale.
+    if (res.data && res.data.error === "phone_entry_left") {
+      hostingUi.busy = loadHosting();
+      await hostingUi.busy;
+      hostingUi.busy = null;
+      return { left: res.data.command };
+    }
     // Whatever was switched on the page has to go back.
     hostingUi.tries += 1;
     if (res.status === 401) { showAuthOverlay(t("hostSignInAgain")); return null; }
@@ -624,6 +631,7 @@
     if (!data) return;
     if (change.public_origin !== undefined) {
       hostingUi.addressDraft = null;
+      phoneUi.left = data.left ? { command: data.left, failed: true } : null;
       dropPairCode();
       dropPhoneCode();
     }
@@ -780,9 +788,11 @@
       const full = /\/\//.test(typed) ? typed : "https:" + "//" + typed;
       saveHosting({ public_origin: typed ? full : null });
     });
+    const ends = el("p", "form-hint", t("hostEndsPhone"));
+    ends.id = "hosting-ends-phone";
     return hostingPart("hostStep1", [
       form,
-      data.config.phone && !byFlag ? el("p", "form-hint", t("hostEndsPhone")) : null,
+      byFlag ? null : ends,
       el("p", "form-hint", t("hostTunnelHint")),
       makeHostCommand("tailscale serve --bg " + safeStr(data.bound).split(":").pop())
     ]);
@@ -888,7 +898,8 @@
     add("intro", intro, function () { return el("p", "page-lead", t(intro)); });
     if (data && data.can_manage) {
       const pair = hostingUi.pair;
-      add("address", [data.public_origin, data.public_origin_source, Boolean(data.config.phone)].join("|"), function () { return buildAddress(data); });
+      addLeft(add);
+      add("address", [data.public_origin, data.public_origin_source].join("|"), function () { return buildAddress(data); });
       add("pairing", [pair ? pair.code : "", Boolean(pair) && secondsLeft(pair) > 0, hostingUi.arrived].join("|"), function () { return buildPairing(pair); });
       add("days", data.config.device_ttl_days + "|" + hostingUi.tries, function () { return buildDays(data); });
       add("background", [data.config.run_schedules, data.config.resume_channels, hostingUi.tries].join("|"), function () { return buildBackground(data); });
@@ -896,6 +907,9 @@
     }
     if (data) add("guides", Boolean(hostingUi.installPrompt), buildGuides);
     drawBlocks(hostingUi.section, blocks, dom.popupTitle);
+    // Also while the address above it is being typed.
+    const ends = byId("hosting-ends-phone");
+    if (ends) ends.hidden = !(data && data.config.phone);
     focusAddress();
   }
 

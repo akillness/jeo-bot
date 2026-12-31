@@ -270,18 +270,6 @@
     return wrap;
   }
 
-  function makeMeter(value, maxVal, toneClass, ariaLabel) {
-    const bar = document.createElement("progress");
-    bar.className = "meter" + (toneClass ? " " + toneClass : "");
-    const maxNum = Number(maxVal || 100);
-    bar.setAttribute("max", String(maxNum));
-    const clamped = Math.max(0, Math.min(maxNum, Number(value || 0)));
-    bar.setAttribute("value", String(clamped));
-    if (ariaLabel) bar.setAttribute("aria-label", ariaLabel);
-    bar.value = clamped;
-    return bar;
-  }
-
   function formatBytes(bytes) {
     const n = Number(bytes || 0);
     if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + " MiB";
@@ -438,4 +426,3 @@
       showToast(t("agentsCopyFallback") + text, "error");
     }
   }
-

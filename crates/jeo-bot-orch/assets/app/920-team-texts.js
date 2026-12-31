@@ -51,7 +51,7 @@
       teamStBusy: "Busy",
       teamStResting: "Resting until {time}",
       teamStRestingOpen: "Resting",
-      teamStCooling: "Sign-in or provider trouble, next try {time}",
+      teamStCooling: "Sign-in or service trouble, next try {time}",
       teamStCoolingOpen: "Sign-in needed",
       teamStOff: "Off in the team",
       teamStPaused: "Paused",

@@ -18,7 +18,7 @@ JeoBts는 Mac, Windows PC, Linux 컴퓨터 중 한 대에서 실행됩니다. �
 
 JeoBts는 [Tailscale](https://tailscale.com)을 사용합니다. 개인은 무료로 쓸 수 있는 앱이며, 어디에 있든 내 기기끼리만 안전하게 이어 줍니다. 주소는 JeoBts가 알아서 만듭니다.
 
-![휴대폰에서 쓰기: '내 휴대폰 연결' 버튼을 누르면 QR 코드가 나타나고, 휴대폰이 연결되었다고 표시됩니다](./assets/ui-phone.gif)
+![휴대폰 연결: 버튼 하나로 QR 코드가 나오고, 연결된 휴대폰이 기기 목록에 나타납니다](./assets/ui-phone.gif)
 
 ### 준비할 것
 

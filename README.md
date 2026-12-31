@@ -31,12 +31,12 @@ New in `0.0.5`: one screen for everything, your phone connected with one press a
 
 Start JeoBts with `jbs ui` and open the address it prints in your browser. You see one screen: the list **Chats** on the left and the conversation beside it. Everything else opens on top of the conversation, and Back leads you back to it.
 
-![The JeoBts page: a message goes to Jeo and the answer arrives, a page opens on top of the conversation and closes again, and a small i shows its speech bubble](./docs/assets/ui-chat.gif)
+![Writing to the bot Tok in JeoBts: the answer appears, then the + menu opens and an info bubble explains one option](./docs/assets/ui-chat.gif)
 
 *In the recordings here, a stand-in program wrote the answers. Answers of a real AI look different.*
 
 - **Write** in the field at the bottom and press `Enter`.
-- **Answer a question** right at its message. When a bot needs your OK, choose **Proceed as requested** or **Cancel task**. Most questions also offer **Run read-only / dry-run instead**.
+- **Answer a question** right at its message. When a bot needs your OK, choose **Go ahead** or **Cancel this task**. Most questions also offer **Only test it, change nothing**.
 - **Press `+` beside the field** to choose the model, the thinking time or a project folder. There you also find **Ask me before it starts** and **Test only**.
 - **Press `+` above the list** for a **New group**, to **Add a bot** or to **Connect Slack or Discord**.
 - **At the foot of the list** are **Activity** (all work, and what waits for you), **Use on your phone** and **Settings**.
@@ -56,7 +56,7 @@ JeoBts stays on your computer. Your phone opens the same page through [Tailscale
 2. On the JeoBts page press **Use on your phone**, then **Connect my phone**. If something is still missing in Tailscale, the page says what to do. While JeoBts is running, `jbs mobile` in the terminal does the same.
 3. Scan the QR code with the camera of your phone. On an iPhone you first choose between **Put it on the home screen** and **Just open it here**.
 
-![Use on your phone: a press on Connect my phone, a QR code appears, and a moment later the phone is listed as connected](./docs/assets/ui-phone.gif)
+![Connecting a phone: one button makes a QR code, and after the scan the phone appears in the list of devices](./docs/assets/ui-phone.gif)
 
 - **The code works once and for 5 minutes.** After that a new one appears. Your phone then stays signed in for 30 days.
 - **What your phone may do**: read all your chats, start and stop work, and confirm it, **including changes to files**. It cannot post to Slack or Discord or change settings, bots or logins. It can use only folders that a bot already has.
@@ -136,7 +136,7 @@ jbs ui
 Open the address it prints and sign in with the token below it. **Get started** then leads you through three steps:
 
 1. **Connect an AI**: press **Choose an AI**, open one of them and follow its steps.
-2. **Add the starter bots**: press **Choose bots**, then **Add the chosen bots (8)**. After that open **Settings** > **Team**, switch on **Use the team** and press **Save**.
+2. **Add the starter bots**: press **Choose bots**, then **Add the chosen bots (8)**. The page **Team** opens: switch on **Use the team** and press **Save**.
 3. **Talk to Jeo**: press **Open the chat** and write what you need.
 
 Bots cannot answer before an AI is connected. `jbs doctor` shows what is ready. If you prefer the terminal, follow [First start in the terminal](./docs/CLI.md#first-start-in-the-terminal).
@@ -169,7 +169,7 @@ Help us move to a new notes app:
 
 Nubi compares the apps, Jaekkak turns the switch into dates and steps, and Tok drafts the email. Jeo puts the three results into one answer. The line **3 bots helped** below it opens how it was done. Jeo decides how to split a request, so the parts can differ from this example.
 
-![A chat with Jeo: a request goes to several bots, each part shows its state, and one answer follows](./docs/assets/ui-team.gif)
+![Jeo splits one request between three bots and gives a single answer, and How it was done shows what each bot did](./docs/assets/ui-team.gif)
 
 - They are normal bots. You can change, pause or remove them, and add your own to the team.
 - They can only read at first. If you allow a bot to change files, every such part still waits for your OK.

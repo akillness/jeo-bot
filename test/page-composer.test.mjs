@@ -94,7 +94,7 @@ function composer({ lang = "en", chat = "bot:nubi", owner = true, team = {}, nar
     upsertTask: (task) => { state.tasksById.set(task.id, task); },
     withAvatar: (slug, row) => row, makeFold: (key, summary) => { const fold = new FakeNode("details"); fold.appendChild(summary); return fold; },
     updateSession: async (id, patch) => { calls.push(["session", id, { ...patch }]); return true; },
-    postRoomMessage: async (id, text) => { calls.push(["room", id, text]); return true; },
+    postRoomMessage: async (id, text, test) => { calls.push(["room", id, text, test]); return true; },
     answer: () => ({ task: { id: 9, state: "queued" } }),
     apiFetch: async (path, opts) => {
       if (opts) calls.push([path.replace("/api/ui/", ""), JSON.parse(JSON.stringify(opts.body))]);
@@ -174,6 +174,21 @@ test("a post goes out only by a click on the button Post", async () => {
   assert.equal(composer({ chat: "bot:nubi" }).row("plus:post"), undefined);
 });
 
+test("a post into a channel that nobody has written to makes its conversation once and goes there", async () => {
+  const asked = [];
+  const field = composer({ chat: "channel:ops", ensureChannelSession: async (name) => { asked.push(name); return "c1"; }, answer: () => ({ result: { dry_run: false } }) });
+  field.row("plus:post").click();
+  field.type("Release at 5");
+  await field.click();
+  assert.deepEqual(asked, ["ops"]);
+  assert.deepEqual(field.sent().filter((call) => call[0] !== "place"), [["sessions/c1/dispatch", { prompt: "Release at 5", action: "send", dry_run: false }], ["toast", field.texts.sessionToastDispatched]]);
+  assert.equal(field.state.selectedSessionId, "c1", "the next one goes to the same conversation");
+  field.page.choose({ post: true });
+  field.type("Moved to 6");
+  await field.click();
+  assert.deepEqual([asked.length, field.sent()[0][0]], [1, "sessions/c1/dispatch"]);
+});
+
 test("the list of models begins with how the bot is set, and lists only what is connected", () => {
   const { page, dom, options, set, state } = composer();
   assert.deepEqual(options(dom.modeSelect), [
@@ -210,7 +225,10 @@ test("without a router the list offers nothing that needs one", () => {
   assert.deepEqual(show({ configured: false, routes: [] }), []);
   assert.equal(options(dom.modeSelect).includes(texts.groupProfiles), false, "and no empty heading");
   assert.deepEqual(show({ configured: true, routes: [] }), ["router:default", "router:fast", "router:cheap", "router:night"]);
+  const bubble = () => { page.renderPlus(); return dom["plus-model-info"].textContent; };
+  assert.equal(bubble(), texts.tipModel);
   show({ configured: false });
+  assert.equal(bubble(), texts.tipModelNoDefault, "why they are missing is said only then");
   set("bot:memo");
   drafts["bot:memo"] = { text: "", mode: "router:cheap" };
   assert.deepEqual(show({ configured: false }), ["router:cheap"], "what is chosen stays in sight");
@@ -599,16 +617,20 @@ test("in a group the menu calls a bot, and only a test can be chosen", async () 
   assert.equal(field.dom.promptInput.value, "dinner on friday @");
   field.page.choose({ files: true, test: true });
   assert.deepEqual(field.chips(), ["Test only"]);
-  assert.equal(field.dom.dryRunCheckbox.checked, true, "the group reads it there");
+  assert.equal(field.dom.dryRunCheckbox.checked, true, "the switch shows it");
   await field.click();
-  assert.deepEqual(field.sent(), [["room", "r1", "dinner on friday @"]]);
+  assert.deepEqual(field.sent(), [["room", "r1", "dinner on friday @", true]]);
   assert.deepEqual([field.chips(), field.dom.dryRunCheckbox.checked], [[], false]);
+  field.state.executor.dry_run = true;
+  field.type("again");
+  await field.click();
+  assert.deepEqual(field.sent(), [["room", "r1", "again", true]], "a server that only makes tests");
 });
 
 test("the message field says to whom it goes, also to a screen reader", () => {
   for (const lang of ["en", "ko"]) {
     const dom = new Proxy({}, { get: (all, name) => (all[name] ??= new FakeNode("div")) });
-    const state = { composerRole: "chat", selectedBot: "", activeRoomDetail: null, roomDetailLoadingId: null };
+    const state = { selectedBot: "", activeRoomDetail: null, roomDetailLoadingId: null };
     let chat = null;
     const { page, texts } = pageParts([...BASICS, "syncComposerRoleUi"], {
       dom, state, syncChoices: () => ({ files: false, post: false }), getActiveSession: () => null, chatInfo: () => chat, currentChatKey: () => "", findBot: (slug) => (slug ? { slug } : null), botName: () => "Nubi"

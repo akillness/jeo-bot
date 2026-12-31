@@ -42,7 +42,6 @@
       modelReasoning: "Thinks longer",
       modelCheap: "Cheap",
       modelLocal: "On this computer",
-      modelRouter: "Default of the router",
       modelOther: "Other model…",
       customPinnedPlaceholder: "openai/gpt-4.1",
       customPinnedInvalid: "Write the AI and the model with a slash between them, like openai/gpt-4.1.",
@@ -119,7 +118,6 @@
       modelReasoning: "깊이 생각",
       modelCheap: "저렴하게",
       modelLocal: "이 컴퓨터에서",
-      modelRouter: "라우터 기본값",
       modelOther: "다른 모델…",
       customPinnedPlaceholder: "openai/gpt-4.1",
       customPinnedInvalid: "AI와 모델 사이에 /를 넣어 입력하세요. 예: openai/gpt-4.1",
@@ -223,17 +221,12 @@
   function syncChoices() {
     if (!state.authenticated) { chosenIn.clear(); sendNotes.clear(); }
     const mine = openChoices();
-    state.composerRole = mine.files ? "coding" : "chat";
     state.replyParentId = mine.reply;
     state.parentCleared = mine.fresh;
     state.parentClearedAfterId = mine.after;
     dom.requireConfirmCheckbox.checked = mine.ask;
     dom.dryRunCheckbox.checked = Boolean(state.executor.dry_run) || mine.test;
     return mine;
-  }
-
-  function setComposerRole(role) {
-    choose({ files: role === "coding" });
   }
 
   /* The next message begins anew: nothing of what was said goes with it. Later ones go on from there. */
@@ -288,7 +281,8 @@
     } else if (chat && chat.kind !== "room") {
       const own = chosenOptions();
       if (mine.files) {
-        const folder = dom.codingWorkspaceInput.value.trim();
+        const bot = getSelectedBotObj();
+        const folder = safeStr(draftOf(currentChatKey()).folder) || (bot ? defaultCodingWorkspace(bot) : "");
         add("files", folder ? tf("chipFiles", { folder: shortFolder(folder) }) : t("chipFilesNone"), drop({ files: false }), alone);
       }
       // Files are changed by an agent. Another choice counts again for the next question.
@@ -402,7 +396,8 @@
       if (sig !== null) build(slot);
       restoreFocus();
     };
-    fill(byId("plus-model-info"), "", function (slot) { slot.appendChild(explain(dom.modeSelect, t("plusModel"), "tipModel")); });
+    const tip = hasRouter() ? "tipModel" : "tipModelNoDefault";
+    fill(byId("plus-model-info"), tip, function (slot) { slot.appendChild(explain(dom.modeSelect, t("plusModel"), tip)); });
 
     const locked = Boolean(bot) && bot.access_mode === "readonly";
     fill(dom.plusFilesSlot, talks && bot ? [mine.files, locked, state.isOwner, Boolean(bot.coding_workspace), bot.slug] : null, function (slot) {

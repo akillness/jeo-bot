@@ -215,7 +215,6 @@
   function drawSkills() {
     const ev = evolveShown();
     renderBotChoice(dom.skillsBotPill, "evolve-bot:skills");
-    dom.skillsKpiBar.hidden = true;
     if (!ev || ev.error) {
       drawParts(dom.skillsContent, [nothingPart()]);
       return;
@@ -562,7 +561,6 @@
     const mode = trouble ? "" : safeStr(jev.mode);
     const exceptions = trouble ? [] : jevExceptions(jev);
     const usable = Boolean(ev) && !ev.error;
-    dom.jevModeBadge.hidden = true;
     // The team does not follow this page, so "JEV is not asked" alone would be wrong.
     const cfg = teamUi.base;
     const teamMode = !trouble && cfg && cfg.enabled && isJevInTeam(cfg) ? cfg.jev_mode : "";

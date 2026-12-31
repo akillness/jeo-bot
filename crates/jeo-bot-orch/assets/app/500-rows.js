@@ -31,7 +31,7 @@
       rowGroup: "Group",
       rowGroupGone: "Group, removed",
       rowMore: "More for: {name}",
-      roomGone: "This group was removed somewhere else.",
+      chatGone: "{name} was removed somewhere else.",
       aboutGone: "This was removed somewhere else.",
       aboutHere: "This conversation",
       aboutName: "Name of the conversation",
@@ -158,6 +158,7 @@
       rcNameExample: "Trip to Busan",
       rcMembers: "Members",
       rcMembersTip: "Only a bot that you call with @ answers. The bots can call each other too.",
+      sameName: "More than one bot here is called {name}, so @{name} calls nobody. Write one of these: {bots}",
       rcLimits: "Limits",
       scMaxHops: "Passes between bots",
       rcHopsTip: "How often one bot may call the next one after one message from you.",
@@ -232,7 +233,7 @@
       rowGroup: "단체 대화",
       rowGroupGone: "삭제된 단체 대화",
       rowMore: "더 보기: {name}",
-      roomGone: "이 단체 대화는 다른 곳에서 삭제되었습니다.",
+      chatGone: "다른 곳에서 제거되었습니다: {name}",
       aboutGone: "다른 곳에서 제거되었습니다.",
       aboutHere: "이 대화",
       aboutName: "대화 이름",
@@ -359,6 +360,7 @@
       rcNameExample: "부산 여행",
       rcMembers: "참여 봇",
       rcMembersTip: "@로 부른 봇만 답합니다. 봇끼리도 서로 부를 수 있습니다.",
+      sameName: "이름이 {name}인 봇이 둘 이상이라 @{name}만으로는 아무도 부르지 못합니다. 대신 이렇게 쓰세요: {bots}",
       rcLimits: "한도",
       scMaxHops: "봇끼리 넘기는 횟수",
       rcHopsTip: "내 메시지 하나에 봇이 다음 봇을 몇 번까지 부를 수 있는지 정합니다.",
@@ -576,7 +578,7 @@
     const tasks = Array.from(state.tasksById.values()).filter(function (task) { return !isTeamTask(task); }).map(function (task) {
       return {
         at: safeStr(task.updated_at || task.created_at), key: chatOf(task), row: place(task), id: "turn:" + task.id,
-        asked: safeStr(task.prompt || task.title), said: safeStr(task.result_text),
+        asked: safeStr(task.prompt || task.title), said: isTestLine(safeStr(task.result_text), task.bot_slug) ? t("testDone") : safeStr(task.result_text),
         works: task.state === "running" || task.state === "queued", isAnswer: task.state === "done" || task.state === "failed"
       };
     });

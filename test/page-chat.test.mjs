@@ -296,7 +296,7 @@ test("a question that has just appeared does not take a tap that was meant for s
 });
 
 test("a message from a channel does not stand on the side of the owner", () => {
-  const dom = Object.fromEntries(["roomStatusBar", "roomMentionChips", "threadScroll", "chatConfirmBanner", "threadList"].map((n) => [n, new FakeNode("div")]));
+  const dom = Object.fromEntries(["roomStatusBar", "roomMentionChips", "threadScroll", "threadList"].map((n) => [n, new FakeNode("div")]));
   for (const lang of ["en", "ko"]) {
     const tasks = new Map();
     ["queued", "running", "needs_confirm", "done", "failed", "cancelled"].forEach((name, i) => {
@@ -639,12 +639,28 @@ test("an answer or a stop asks for no new count, and the reason is the same in b
 test("what was stopped shows a reason only when it says more than that", () => {
   const { texts: ko } = pageParts([], {}, "ko");
   const { reasonCancelledUi, teamCancelReason } = ko;
-  const { page } = pageParts([...BASICS, "stopReason"], { I18N: { ko } });
+  const { page, texts } = pageParts([...BASICS, "stopReason"], { I18N: { ko } });
   // The last ones are what the page and the team wrote in earlier versions.
   for (const text of ["", undefined, null, "cancelled", "cancelled from Web UI", "cancelled by the owner", "team run cancelled", "every part was cancelled", reasonCancelledUi, teamCancelReason]) {
     assert.equal(page.stopReason(text), "", text);
   }
-  for (const text of ["cancelled by the owner. Files may have changed", "The bot was removed"]) assert.equal(page.stopReason(text), text);
+  assert.equal(page.stopReason("no time"), "no time");
+  // Changed files are said in every case, and the word in front of them only when it says something.
+  const [en, kr] = ["; a coding task was running, so files may have changed", ". 코딩 작업이 진행 중이었으므로 파일이 바뀌었을 수 있습니다"];
+  for (const text of ["cancelled by the owner" + en, "team run cancelled" + en, "every part was cancelled" + en, "취소되었습니다" + kr, "팀 작업이 취소되었습니다" + kr, "모든 작업이 취소되었습니다" + kr]) {
+    assert.equal(page.stopReason(text), texts.stopFiles, text);
+  }
+  assert.equal(page.stopReason("no time" + en), "no time. " + texts.stopFiles);
+  assert.equal(page.stopReason("cancelled because JeoBts was stopped" + en), texts.stopWithJeobts + " " + texts.stopFiles);
+});
+
+test("a short word of the server about a stop becomes a sentence in the language of the page", () => {
+  for (const lang of ["en", "ko"]) {
+    const { page, texts } = pageParts([...BASICS, "stopReason"], {}, lang);
+    for (const [text, name] of [["host bot removed", "stopLeadGone"], ["team run ended", "stopTeamOver"], ["the team run has ended", "stopTeamOver"], ["팀 작업이 이미 끝났습니다", "stopTeamOver"], ["JeoBts가 종료되어 취소되었습니다", "stopWithJeobts"]]) {
+      assert.equal(page.stopReason(text), texts[name], text);
+    }
+  }
 });
 
 test("a cut text is asked for whole: what waits for an OK, and an answer", () => {

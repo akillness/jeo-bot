@@ -209,8 +209,7 @@
     const mode = safeStr(bot.execution_mode);
     const fixed = [bot.provider, bot.model].filter(Boolean).join("/");
     if (!mode || mode === "auto" || mode === "router:default") return fixed || t("modelAuto");
-    const known = Array.from(dom.modeSelect.options).find(function (option) { return option.value === mode; });
-    return known ? known.textContent : mode.slice(mode.indexOf(":") + 1);
+    return modeName(mode);
   }
 
   /* What a bot is set to, and what can be done with it. */
@@ -252,12 +251,12 @@
     };
   }
 
-  function buildMemberChip(slug) {
+  function buildMemberChip(slug, members) {
     const chip = makeButton("group-member:" + slug, "", "", function () { openChat(chatKey("bot", slug)); });
     chip.className = "member-chip";
     chip.disabled = !findBot(slug);
     chip.appendChild(makeBotAvatar(slug, ""));
-    chip.appendChild(el("span", "", botName(slug)));
+    chip.appendChild(el("span", "", nameAmong(slug, members)));
     return chip;
   }
 
@@ -265,8 +264,9 @@
   function buildFleetRoomCard(rm) {
     const box = el("div", "about-parts");
     const members = el("div", "member-chips");
-    rm.members.forEach(function (slug) { members.appendChild(buildMemberChip(slug)); });
-    box.appendChild(aboutSection(t("aboutMembers"), [members]));
+    rm.members.forEach(function (slug) { members.appendChild(buildMemberChip(slug, rm.members)); });
+    const same = sharedNameText(sharedNames(rm.members));
+    box.appendChild(aboutSection(t("aboutMembers"), same ? [members, el("p", "card-note", same)] : [members]));
 
     const work = groupWork(rm);
     const card = el("div", "link-list");

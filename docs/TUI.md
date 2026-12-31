@@ -2,11 +2,11 @@
 
 `jbs` (and `jbs tui`) launches a full `ratatui` + `crossterm` terminal UI when attached to an interactive TTY, with automatic plain REPL fallback when non-TTY or when `--plain` / `--no-tui` is passed.
 
-![JeoBts in the terminal: a chat with an answer, the six views one after the other, and the switch to Korean](./assets/tui-workflow.gif)
+![JeoBts inside the terminal: Jeo gets a request for a birthday plan and answers, then the list of tasks opens](./assets/tui-workflow.gif)
 
 ## Layout (6 Views)
 
-`jbs tui` has six views (`Alt+1..6`, `F1..F6`, or `/view <1..6|chat|activity|skills|memory|accounts|screen>`) with the same data and the same names as the web page. `/lang en|ko` switches the language at once; some short notices and the help of the slash commands stay in English.
+`jbs tui` has six views (`Alt+1..6`, `F1..F6`, or `/view <1..6|chat|activity|skills|memory|accounts|screen>`) with the same data and mostly the same names as the web page. `/lang en|ko` switches the language at once; some short notices and the help of the slash commands stay in English.
 
 | View | Where it is on the web page |
 |---|---|
@@ -16,6 +16,8 @@
 | Memory | **Settings**, then **Memory** |
 | AI accounts | **Settings**, then **AI accounts** and **JEV** |
 | Screen control | **Settings**, then **Screen control** |
+
+Two things have other names here. The modes of JEV are called Shadow, Advisory and Enforce; on the web page they are **Watch**, **Assist** and **Strict**. The answers to a question are longer, for example "Proceed as requested" for **Go ahead**, but their numbers are the same.
 
 The team, Slack and Discord channels, groups and your phone are set up on the web page or with `jbs team`, `jbs channel`, `jbs room` and `jbs mobile`.
 

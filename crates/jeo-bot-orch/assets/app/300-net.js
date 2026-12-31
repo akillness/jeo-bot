@@ -161,13 +161,9 @@
     state.activeBot = null;
     state.selectedBot = "";
     state.orch = null;
-    state.backends = [];
     state.sessions = [];
     state.channels = [];
     state.rooms = [];
-    state.sessionsCount = 0;
-    state.channelsCount = 0;
-    state.roomsCount = 0;
     state.archivedSessions = [];
     state.archivedSessionsLoaded = false;
     state.hasTasksSnapshot = false;
@@ -185,15 +181,13 @@
     state.evolveInFlight = null;
     state.evolveInFlightBot = "";
     state.taskDetailFetchSeq += 1;
-    state.lastRenderedDetailTaskId = null;
     state.selectedSessionId = null;
     state.newChat = null;
     state.activeRoomDetail = null;
     state.roomFetchSeq += 1;
     state.editingChannelName = null;
-    state.expandedChannelAudit.clear();
+    state.threadForm = { channel: "", mode: "" };
     state.channelPollDrafts = Object.create(null);
-    state.channelDrafts = Object.create(null);
     state.sessionDrafts = Object.create(null);
     state.pendingConfirmKey = null;
     state.router = null;
@@ -204,7 +198,6 @@
     state.providersVaultError = null;
     state.providerDrafts = Object.create(null);
     state.agentPicks = Object.create(null);
-    state.composerRole = "chat";
     state.lastCodingPlan = null;
     state.evolve = null;
     state.evolveFetchSeq += 1;
@@ -228,7 +221,6 @@
     state.counts = { queued: 0, running: 0, needs_confirm: 0, done: 0, failed: 0, cancelled: 0 };
     state.modeSelectSig = "";
     state.thinkingSelectSig = "";
-    state.sessionsBarSig = "";
     resetFormSigs();
     state.searchQuery = "";
     clearFields();
@@ -270,27 +262,17 @@
     syncModalInert();
   }
 
-  function recomputeCountsFallback() {
-    const c = { queued: 0, running: 0, needs_confirm: 0, done: 0, failed: 0, cancelled: 0 };
-    state.tasksById.forEach(function (task) {
-      if (task && c[task.state] !== undefined) c[task.state] += 1;
-    });
-    return c;
-  }
-
+  /* Only the server can count: the page never has all tasks. */
   function applyCounts(counts) {
-    if (counts && typeof counts === "object") {
-      state.counts = {
-        queued: Number(counts.queued || 0),
-        running: Number(counts.running || 0),
-        needs_confirm: Number(counts.needs_confirm || 0),
-        done: Number(counts.done || 0),
-        failed: Number(counts.failed || 0),
-        cancelled: Number(counts.cancelled || 0)
-      };
-    } else {
-      state.counts = recomputeCountsFallback();
-    }
+    if (!counts || typeof counts !== "object") return;
+    state.counts = {
+      queued: Number(counts.queued || 0),
+      running: Number(counts.running || 0),
+      needs_confirm: Number(counts.needs_confirm || 0),
+      done: Number(counts.done || 0),
+      failed: Number(counts.failed || 0),
+      cancelled: Number(counts.cancelled || 0)
+    };
   }
 
   function pruneTerminalTasks() {
@@ -388,37 +370,46 @@
     }
   }
 
-  /* The open group is not there any more: it was removed on another device or in the terminal. */
-  function leaveGoneRoom(roomId) {
+  /* The bot, group or channel of the open chat is not there any more. When it was removed on another
+     device or in the terminal, that is said once. Who removed it here knows it. */
+  function sayGone(row, name) {
+    if (isPlaceKnown && goingRow !== row) showToast(tf("chatGone", { name: name }), "warn");
+  }
+
+  /* `chat`: what was open before the news came. The bot stays and takes the place of its group or channel. */
+  function leaveGoneChat(chat) {
+    const isGone = chat.kind === "room" ? !getRoomById(chat.room.id) : Boolean(chat.channel) && !findChannel(chat.channel.name);
+    if (!isGone) return;
+    state.newChat = null;
     state.selectedSessionId = null;
     leaveRoom();
-    if (isPage("about")) closePopup();
-    if (state.removingRoomId !== roomId) showToast(t("roomGone"), "warn");
+    markDirty({ forceScrollThread: true });
+    if (aboutRow === chat.row) leaveAbout();
+    sayGone(chat.row, chat.name);
+  }
+
+  /* The chosen bot is not there any more. In a group nothing changes: there it only was the last one. */
+  function leaveGoneBot(chat, next) {
+    const isOpen = Boolean(chat) && chat.bot === state.selectedBot;
+    if (next) {
+      switchBot(next, Boolean(chat) && chat.kind === "room");
+    } else {
+      state.selectedBot = "";
+      state.selectedSessionId = null;
+      leaveRoom();
+    }
+    if (!isOpen) return;
+    if (aboutRow === chat.row) leaveAbout();
+    sayGone(chat.row, chat.name);
   }
 
   function applyOrchPayload(payload) {
     if (!payload || typeof payload !== "object") return;
-    const here = currentChatKey();
+    const chat = chatInfo(currentChatKey());
     if (payload.orch && typeof payload.orch === "object") state.orch = payload.orch;
-    if (Array.isArray(payload.backends)) state.backends = payload.backends.slice();
-    if (Array.isArray(payload.sessions)) {
-      state.sessions = payload.sessions.slice();
-      state.sessionsCount = state.sessions.length;
-    } else if (typeof payload.sessions_count === "number") {
-      state.sessionsCount = payload.sessions_count;
-    }
-    if (Array.isArray(payload.channels)) {
-      state.channels = payload.channels.map(normalizeChannel).filter(Boolean);
-      state.channelsCount = state.channels.length;
-    } else if (typeof payload.channels_count === "number") {
-      state.channelsCount = payload.channels_count;
-    }
-    if (Array.isArray(payload.rooms)) {
-      state.rooms = payload.rooms.slice();
-      state.roomsCount = state.rooms.length;
-    } else if (typeof payload.rooms_count === "number") {
-      state.roomsCount = payload.rooms_count;
-    }
+    if (Array.isArray(payload.sessions)) state.sessions = payload.sessions.slice();
+    if (Array.isArray(payload.channels)) state.channels = payload.channels.map(normalizeChannel).filter(Boolean);
+    if (Array.isArray(payload.rooms)) state.rooms = payload.rooms.slice();
     if (payload.ingress_paths && typeof payload.ingress_paths === "object") {
       state.ingressPaths = {
         slack: safeStr(payload.ingress_paths.slack || state.ingressPaths.slack),
@@ -426,7 +417,7 @@
       };
     }
     if (payload.team) applyTeamLive(payload.team);
-    if (here.indexOf("room:") === 0 && Array.isArray(payload.rooms) && !getRoomById(here.slice(5))) leaveGoneRoom(here.slice(5));
+    if (chat) leaveGoneChat(chat);
     if (state.selectedSessionId && !getSessionById(state.selectedSessionId) && Array.isArray(payload.sessions)) {
       state.selectedSessionId = null;
       leaveRoom();
@@ -435,6 +426,7 @@
 
   function applySnapshot(payload, replaceTasks) {
     if (!payload || typeof payload !== "object") return;
+    const chat = chatInfo(currentChatKey());
     if (Array.isArray(payload.bots)) setBots(payload.bots);
     if (typeof payload.active_bot === "string") state.activeBot = payload.active_bot;
     if (typeof payload.is_owner === "boolean" && payload.is_owner !== state.isOwner) {
@@ -452,7 +444,6 @@
     if (Array.isArray(payload.profiles) && payload.profiles.length > 0) {
       state.profiles = payload.profiles.slice();
     }
-    if (typeof payload.schema_version === "number") state.schemaVersion = payload.schema_version;
     if (typeof payload.csrf_token === "string" && payload.csrf_token) state.csrfToken = payload.csrf_token;
     if (payload.evolve && typeof payload.evolve === "object") {
       if (!state.selectedBot || !payload.evolve.bot || payload.evolve.bot === state.selectedBot) {
@@ -471,8 +462,7 @@
       }
       pruneTerminalTasks();
     }
-    if (payload.counts) applyCounts(payload.counts);
-    else if (Array.isArray(payload.tasks)) applyCounts(null);
+    applyCounts(payload.counts);
 
     if (Array.isArray(payload.sessions) || Array.isArray(payload.channels) || Array.isArray(payload.rooms)) {
       state.lastOrchAt = Date.now();
@@ -484,7 +474,7 @@
       let next = state.bots.length > 0 ? state.bots[0].slug : "";
       if (state.activeBot && state.bots.some(function (b) { return b.slug === state.activeBot; })) next = state.activeBot;
       // A bot removed by the CLI or another tab must not leave its session open or the stream on it.
-      if (state.selectedBot && next) switchBot(next, false);
+      if (state.selectedBot) leaveGoneBot(chat, next);
       else state.selectedBot = next;
     }
     updateExecutorUi();
@@ -505,4 +495,3 @@
       team: true
     });
   }
-

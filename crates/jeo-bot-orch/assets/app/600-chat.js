@@ -41,6 +41,10 @@
       partNext: "Next",
       testOnly: "Test only",
       testDone: "Test only. Nothing was done.",
+      stopLeadGone: "The bot that led this was removed.",
+      stopTeamOver: "The work of the team was already over.",
+      stopWithJeobts: "JeoBts was closed.",
+      stopFiles: "A bot was changing files. Some may have changed.",
       helpedOne: "{bot} helped",
       helpedMany: "{n} bots helped",
       uncheckedNote: "no check result",
@@ -108,6 +112,10 @@
       partNext: "다음 차례",
       testOnly: "시험만",
       testDone: "시험만 했습니다. 실제로 한 일은 없습니다.",
+      stopLeadGone: "이 일을 이끌던 봇이 제거되었습니다.",
+      stopTeamOver: "팀 작업이 이미 끝났습니다.",
+      stopWithJeobts: "JeoBts가 종료되었습니다.",
+      stopFiles: "봇이 파일을 바꾸던 중이었습니다. 일부 파일이 바뀌었을 수 있습니다.",
       helpedOne: "{bot} 봇이 도왔습니다",
       helpedMany: "봇 {n}개가 도왔습니다",
       uncheckedNote: "검사 결과 없음",
@@ -409,13 +417,26 @@
     return el("div", "msg-error", t(keys[0] === "teamNoAi" ? "noAiPhone" : keys[0]));
   }
 
-  /* Why something was stopped. "" when the text only says that it was stopped: that is nothing new. Only
-     whole sentences: "Files may have changed" after such a word has to be read. */
+  /* Why something was stopped. "" when the text only says that it was stopped: that is nothing new. */
   function stopReason(error) {
-    const text = safeStr(error);
+    // What the server keeps, in the language of the request or in English. The page has better words.
+    const known = {
+      "host bot removed": "stopLeadGone",
+      "team run ended": "stopTeamOver",
+      "the team run has ended": "stopTeamOver",
+      "팀 작업이 이미 끝났습니다": "stopTeamOver",
+      "cancelled because JeoBts was stopped": "stopWithJeobts",
+      "JeoBts가 종료되어 취소되었습니다": "stopWithJeobts"
+    };
+    // Stands after any reason. That has to be read in every case.
+    const files = /(?:; a coding task was running, so files may have changed|\. 코딩 작업이 진행 중이었으므로 파일이 바뀌었을 수 있습니다)$/;
+    const text = safeStr(error).replace(files, "");
     // The page sent the first two in its own language before 0.0.5. The others are of the team.
-    const own = [I18N.ko.reasonCancelledUi, I18N.ko.teamCancelReason, "team run cancelled", "every part was cancelled", "취소했습니다", "모든 작업이 취소되었습니다"];
-    return own.indexOf(text) >= 0 || /^cancelled( (from (TUI|REPL|Web UI)|via confirmation choice|by the (owner|submitter)|before execution|during eval))?$/.test(text) ? "" : text;
+    const own = [I18N.ko.reasonCancelledUi, I18N.ko.teamCancelReason, "team run cancelled", "every part was cancelled", "취소했습니다", "취소되었습니다", "팀 작업이 취소되었습니다", "모든 작업이 취소되었습니다"];
+    const isNothingNew = own.indexOf(text) >= 0 || /^cancelled( (from (TUI|REPL|Web UI)|via confirmation choice|by the (owner|submitter)|before execution|during eval))?$/.test(text);
+    const why = isNothingNew ? "" : (known[text] ? t(known[text]) : text);
+    if (text === safeStr(error)) return why;
+    return (why && !/[.!?]$/.test(why) ? why + "." : why) + (why ? " " : "") + t("stopFiles");
   }
 
   /* "Test only", as it was sent or as it was answered. */
@@ -766,7 +787,6 @@
     const sess = getActiveSession();
     const isRoom = Boolean((sess && sess.kind === "room") || (!sess && (state.activeRoomDetail || state.roomDetailLoadingId)));
     syncComposerRoleUi();
-    dom.chatConfirmBanner.hidden = true;
     if (isRoom) {
       const roomId = sess ? sess.room_id : (state.activeRoomDetail ? state.activeRoomDetail.room.id : state.roomDetailLoadingId);
       const known = state.activeRoomDetail && String(state.activeRoomDetail.room.id) === String(roomId);
@@ -917,45 +937,3 @@
       return chip;
     });
   }
-
-  /* --- Left from the page before 0.0.5: hidden elements and the window still ask for these two --- */
-  function renderChatSessionBar() {
-    const activeSess = getActiveSession();
-    const kind = activeSess ? safeStr(activeSess.kind) : (state.activeRoomDetail ? "room" : "direct");
-    dom.chatSessionKindPill.className = "kind-badge is-" + (["direct", "discord", "slack", "room"].indexOf(kind) >= 0 ? kind : "direct");
-    dom.chatSessionKindPill.textContent = kindLabel(kind);
-
-    if (document.activeElement === dom.chatSessionSelect) return;
-    const activeList = state.sessions.filter(function (s) { return s.status !== "archived"; });
-    if (activeSess && activeList.indexOf(activeSess) < 0) activeList.unshift(activeSess);
-    const room = !activeSess && state.activeRoomDetail ? state.activeRoomDetail.room : null;
-    const sig = state.lang + "|" + safeStr(state.selectedSessionId) + "|" + JSON.stringify(room && [room.id, room.name]) + "|" + activeList.map(function (s) {
-      return safeStr(s.id) + "\x1e" + safeStr(s.kind) + "\x1e" + safeStr(s.status) + "\x1e" + safeStr(s.title);
-    }).join("\x1f");
-    if (state.sessionsBarSig === sig && dom.chatSessionSelect.options.length > 0) return;
-
-    clearNode(dom.chatSessionSelect);
-    const noneOpt = el("option", "", t("chatNoSessionOpt"));
-    noneOpt.value = "";
-    dom.chatSessionSelect.appendChild(noneOpt);
-    if (room) {
-      const roomOpt = el("option", "", "[" + kindLabel("room") + "] " + safeStr(room.name));
-      roomOpt.value = "room:" + room.id;
-      dom.chatSessionSelect.appendChild(roomOpt);
-    }
-    for (let i = 0; i < activeList.length; i += 1) {
-      const s = activeList[i];
-      const tag = s.status === "archived" ? t("filterArchived") : kindLabel(s.kind);
-      const opt = el("option", "", "[" + tag + "] " + safeStr(s.title));
-      opt.value = String(s.id);
-      if (String(state.selectedSessionId) === String(s.id)) opt.selected = true;
-      dom.chatSessionSelect.appendChild(opt);
-    }
-    dom.chatSessionSelect.value = state.selectedSessionId ? String(state.selectedSessionId) : (room ? "room:" + room.id : "");
-    state.sessionsBarSig = sig;
-  }
-
-  function maxChatCards() {
-    return window.innerWidth <= 768 || window.innerHeight < 1000 ? 1 : 2;
-  }
-

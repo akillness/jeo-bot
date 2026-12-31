@@ -12,13 +12,15 @@ const IN_PLACE = ["renderSessionsView", "reconcileChildren", "storedArchive", "l
 const HANGUL_PARTS = Object.fromEntries(["HANGUL_FIRST", "HANGUL_LAST", "HANGUL_VOWELS"].map((name) => [name, pageConst(name)]));
 const grids = () => Object.fromEntries(["sessionsFilterBar", "sessionsGrid"].map((n) => [n, new FakeNode("div")]));
 const cardOf = (s) => Object.assign(new FakeNode("div"), { sid: String(s.id) });
+const SAME_NAMES = ["sharedNames", "sharedNameText", "nameAmong", "botName", "atBot"];
+const named = (slug) => ({ slug, name: { nubi: "Nubi", mina: "Mina", "bot-1": "Mina K", "bot-2": "Mina K", "bot-3": "mina" }[slug] });
 const buttons = (node) => node.all((n) => n.tag === "button").map((n) => n.getAttribute("data-action").split(":")[0]);
 
 test("the toast after a look for new messages says what really happened, and a sent message needs none", async () => {
   const toasts = [];
   let answer = {};
-  const { page, texts } = pageParts([...BASICS, "pollChannelOnce", "warnIfNobodyCalled", "getRoomById", "roomCallExample", "atBot"], {
-    state: { executor: {}, rooms: [{ id: "r1", members: ["nubi"] }] },
+  const { page, texts } = pageParts([...BASICS, "pollChannelOnce", "warnIfNobodyCalled", "getRoomById", "roomCallExample", ...SAME_NAMES], {
+    state: { executor: {}, rooms: [{ id: "r1", members: ["nubi", "mina", "bot-1", "bot-2"] }] }, findBot: named,
     apiFetch: async () => ({ ok: true, status: 202, data: answer }),
     showToast: (text, kind) => toasts.push([text, kind])
   });
@@ -39,7 +41,37 @@ test("the toast after a look for new messages says what really happened, and a s
   assert.deepEqual(toasts, [], "the message stands in the conversation");
   page.warnIfNobodyCalled("r1", { called: [] });
   assert.equal(toasts[0][1], "warn");
-  assert.match(toasts[0][0], /nobody answers.*@nubi/);
+  assert.match(toasts.splice(0)[0][0], /nobody answers.*@nubi/);
+  // Two members have the name that was written. That is said also when somebody else answers.
+  for (const called of [[], ["nubi"]]) {
+    page.warnIfNobodyCalled("r1", { called, shared: ["MINA K"] });
+    assert.deepEqual(toasts.splice(0), [[texts.sameName.replaceAll("{name}", "Mina K").replace("{bots}", "@bot-1, @bot-2"), "warn"]]);
+  }
+});
+
+test("bots with the same name are told apart where a group is made and looked at", () => {
+  for (const lang of ["en", "ko"]) {
+    const dom = { rcMembersNote: new FakeNode("p"), rcMembersChecks: { querySelectorAll: () => chosen.map((value) => ({ value })) } };
+    let chosen = [];
+    const { page, texts } = pageParts([...CARDS, "renderSameNames", ...SAME_NAMES, "buildFleetRoomCard", "buildMemberChip"], { dom, state: {}, groupWork: () => null, findBot: named }, lang);
+    const note = (...slugs) => {
+      chosen = slugs;
+      page.renderSameNames();
+      return [dom.rcMembersNote.hidden, dom.rcMembersNote.textContent];
+    };
+    const same = texts.sameName.replaceAll("{name}", "Mina K").replace("{bots}", "@bot-1, @bot-2");
+    assert.deepEqual(note("nubi", "bot-1"), [true, ""]);
+    assert.deepEqual(note("nubi", "bot-1", "bot-2"), [false, same]);
+    assert.deepEqual(note("bot-1"), [true, ""]);
+    // "mina" is a short name too, and that one is heard.
+    assert.deepEqual(note("mina", "bot-3"), [true, ""]);
+    assert.deepEqual(["mina", "bot-3", "nubi"].map((slug) => page.nameAmong(slug, ["mina", "bot-3", "nubi"])), ["Mina @mina", "mina @bot-3", "Nubi"]);
+
+    const card = page.buildFleetRoomCard({ id: "r1", members: ["nubi", "bot-1", "bot-2"] });
+    assert.ok(card.textContent.includes(same));
+    assert.deepEqual(card.all((n) => n.className === "member-chip").map((n) => n.children.at(-1).textContent), ["Nubi", "Mina K @bot-1", "Mina K @bot-2"]);
+    assert.ok(!page.buildFleetRoomCard({ id: "r2", members: ["nubi", "bot-1"] }).textContent.includes("@bot-1"));
+  }
 });
 
 test("a change that the chat shows itself is not said again, a failure is", async () => {
@@ -217,16 +249,86 @@ test("changing a bot warns about the channels it answers in, also through a room
   assert.deepEqual(toasts, []);
 });
 
+/* Page "newbot" with two starter bots that the team does not have yet. */
+function starterPage(more = {}) {
+  const dom = { starterBots: new FakeNode("div"), botCreateForm: new FakeNode("form"), popupTitle: new FakeNode("h2") };
+  const templates = ["nubi", "tok"].map((id) => ({ id, name_en: id, name_ko: id, title_en: "", title_ko: "", description: "", avatar: "" }));
+  const team = { enabled: false, host_slug: "", workers: [] };
+  const teamUi = { page: null, loadError: "", base: team, draft: null, starters: null, busy: new Set(), live: null };
+  const steps = [];
+  const popup = { layers: [{ name: "newbot" }] };
+  const top = () => popup.layers.at(-1)?.name;
+  const { page, texts } = pageParts([
+    ...BASICS, "renderNewBot", "makeWaitLine", "teamConfig", "openStarters", "chosenStarters", "buildStarter", "buildStarterPart", "renderStarterBots",
+    "nameControl", "reconcileChildren", "addStarters", "openStarterBots"
+  ], {
+    dom, teamUi, popup, state: { lang: "en" }, renderedSigs: new WeakMap(), captureActionFocus: () => () => {}, isPage: (name) => top() === name,
+    cardHead: (title) => Object.assign(new FakeNode("div"), { text: title }), localHalf: (text) => text, isTeamDirty: () => false,
+    takeTeamConfig: (config) => { teamUi.base = config; }, loadTeam: async () => { teamUi.page ??= { templates }; }, showToast() {}, renderTeamView() {}, flushRender() {},
+    apiFetch: async (path, { body }) => { steps.push(["add", ...body.ids]); return { ok: true, status: 200, data: { config: { ...team, host_slug: "nubi", workers: [{ slug: "tok" }] }, workers: [] } }; },
+    openPopup: (name, _arg, opts) => { steps.push([opts?.swap ? "swap" : "open", name]); if (opts?.swap) popup.layers.pop(); popup.layers.push({ name }); },
+    backPopup: () => { steps.push(["back"]); popup.layers.pop(); }, focusAction: (action) => { steps.push(["focus", action]); }, ...more
+  });
+  return { page, texts, dom, teamUi, templates, popup, steps, team, ticks: () => dom.starterBots.all((n) => n.type === "checkbox"), add: () => dom.starterBots.action("starters-add") };
+}
+
 test("the form for an own bot waits for the starter bots above it", () => {
-  const dom = { starterBots: new FakeNode("div"), botCreateForm: new FakeNode("form") };
-  const teamUi = { page: null, loadError: "" };
-  const { page, texts } = pageParts([...BASICS, "renderNewBot", "makeWaitLine"], { dom, teamUi, renderedSigs: new Map(), renderStarterBots: () => page.clearNode(dom.starterBots) });
+  const { page, texts, dom, teamUi } = starterPage();
   const draw = () => { page.renderNewBot(); return [dom.starterBots.textContent, dom.botCreateForm.hidden]; };
   assert.deepEqual([draw(), draw()], [[texts.teamLoading, true], [texts.teamLoading, true]]);
   teamUi.loadError = "no answer";
   assert.deepEqual(draw(), ["", false], "without the starter bots it can be used all the same");
-  Object.assign(teamUi, { page: {}, loadError: "" });
+  Object.assign(teamUi, { page: { templates: [] }, loadError: "" });
   assert.deepEqual(draw(), ["", false]);
+});
+
+test("a starter bot keeps its row while others are ticked or something comes in live", () => {
+  const { page, texts, teamUi, templates, team, ticks, add } = starterPage();
+  teamUi.page = { templates };
+  page.renderNewBot();
+  const [nubi, tok, button] = [...ticks(), add()];
+  const now = () => [...ticks().map((n) => n.checked), add().textContent, add().disabled];
+  const word = (n) => texts.teamStarterAdd.replace("{n}", n);
+  assert.deepEqual(now(), [true, true, word(2), false], "a new team gets all of them");
+  for (const tick of [nubi, tok]) { tick.checked = false; tick.listeners.change(); }
+  assert.deepEqual(now(), [false, false, word(0), true]);
+  tok.checked = true;
+  tok.listeners.change();
+  assert.deepEqual(now(), [false, true, word(1), false]);
+  // Somebody else brought the first one into the team.
+  teamUi.base = { ...team, workers: [{ slug: "nubi" }] };
+  page.renderNewBot();
+  assert.deepEqual([ticks(), add()], [[tok], button], "the same elements, so a press and the focus stay");
+  assert.deepEqual(now(), [true, word(1), false]);
+});
+
+test("after the starter bots the page leads on to the team and its switch", async () => {
+  const first = starterPage();
+  first.teamUi.page = { templates: first.templates };
+  await first.page.addStarters(["nubi", "tok"]);
+  assert.deepEqual(first.steps, [["add", "nubi", "tok"], ["swap", "team"], ["focus", "team-enabled"]]);
+  const fromTeam = starterPage();
+  fromTeam.teamUi.page = { templates: fromTeam.templates };
+  fromTeam.popup.layers.unshift({ name: "team" });
+  await fromTeam.page.addStarters(["tok"]);
+  assert.deepEqual(fromTeam.steps, [["add", "tok"], ["back"]], "whoever came from the team goes back there");
+});
+
+test("the first steps open their page at once, before the team is loaded", async () => {
+  const start = async (live, base, more) => {
+    const field = starterPage(more);
+    field.popup.layers.length = 0;
+    Object.assign(field.teamUi, { live, base: { ...field.team, ...base } });
+    const done = field.page.openStarterBots();
+    const atOnce = field.steps.splice(0);
+    await done;
+    return [atOnce, field.steps];
+  };
+  const members = { host_slug: "jeo", workers: [{ slug: "tok" }] };
+  assert.deepEqual(await start(null, {}), [[["open", "newbot"]], []]);
+  assert.deepEqual(await start({ host_slug: "jeo" }, members), [[["open", "team"]], [["focus", "team-enabled"]]]);
+  assert.deepEqual(await start({ host_slug: "jeo" }, { host_slug: "jeo" }), [[["open", "team"]], [["swap", "newbot"]]], "a host without members");
+  assert.deepEqual(await start(null, members), [[["open", "newbot"]], [["swap", "team"], ["focus", "team-enabled"]]]);
 });
 
 test("a slug that cannot be used is explained at its field", async () => {
@@ -321,6 +423,8 @@ test("each bot, group and channel has its row, and the row leads to it", () => {
   state.rooms[0].last_message.text = "[dry-run:nubi] would run";
   const textOf = (key) => rows().find((row) => row.key === key).text;
   assert.deepEqual([textOf("bot:jeo"), textOf("room:r1")], [texts.testDone, `nubi: ${texts.testDone}`]);
+  state.tasksById.set(2, task(2, "2026-01-03", { session_id: "s1", result_text: "[dry-run] Planned coding run: codex exec" }));
+  assert.deepEqual([textOf("bot:jeo"), page.loadedMessages().find((item) => item.id === "turn:2").said], [texts.testDone, texts.testDone], "the search does not find the line of the program either");
   // Before any message the bot that leads the team stands first, and not where its name puts it.
   state.tasksById.clear();
   state.rooms.length = 0;
@@ -364,22 +468,6 @@ test("what page about was about is gone: the page is left, once, and shows no ot
   Object.assign(page, { aboutRow: "bot:tok", goingRow: "" });
   page.renderAbout();
   assert.deepEqual(done, ["left"]);
-});
-
-test("the empty chat of a channel goes with its channel, and who removed it here is not told", () => {
-  const state = { channels: [{ name: "news" }], newChat: { bot: "tok", channel: "news" }, dirty: { topbar: false, chat: false } };
-  const said = [];
-  const { page, texts } = pageParts(["safeStr", "chatKey", "leaveGoneChannel", "findChannel", "markDirty"], { state, goingRow: "", showToast: (text) => said.push(text) });
-  page.leaveGoneChannel();
-  assert.equal(state.newChat.channel, "news");
-  state.channels = [];
-  page.leaveGoneChannel();
-  page.leaveGoneChannel();
-  assert.deepEqual([state.newChat, state.dirty.chat, said.splice(0)], [null, true, [texts.aboutGone]]);
-  Object.assign(state, { newChat: { bot: "tok", channel: "news" } });
-  page.goingRow = "channel:news";
-  page.leaveGoneChannel();
-  assert.deepEqual([state.newChat, said], [null, []]);
 });
 
 test("what the server would refuse is said at its field, and a token is not sent", async () => {
@@ -615,8 +703,8 @@ test("removing a bot says what the team loses with it", () => {
   const box = new FakeNode("div");
   const state = { isOwner: true, bots: [{ slug: "jeo" }, { slug: "nubi", access_mode: "worktree-write", execution_mode: "router:coding", effective_thinking: "high" }], pendingConfirmKey: "", dirty: {} };
   const teamUi = { live: null };
-  const { page, texts } = pageParts([...CARDS, "buildFleetBotCard", "teamLossText", "botAiName", "thinkingWord"], {
-    state, teamUi, knownText: (prefix, word) => texts[prefix + word], dom: { modeSelect: { options: [{ value: "router:coding", textContent: "Coding" }] } }, hasBotEdits: () => false, redrawCards: () => draw()
+  const { page, texts } = pageParts([...CARDS, "buildFleetBotCard", "teamLossText", "botAiName", "modeName", "isAutoMode", "thinkingWord"], {
+    state, teamUi, knownText: (prefix, word) => texts[prefix + word], PROFILE_NAMES: pageConst("PROFILE_NAMES"), hasBotEdits: () => false, redrawCards: () => draw()
   });
   const draw = () => {
     box.textContent = "";
@@ -681,7 +769,7 @@ test("a group shows how far its bots went since your last message", () => {
   const pass = (root, hop, status) => ({ root_human_seq: root, hop, status, to_bot: "tok" });
   const room = { id: "r1", members: ["tok"], max_hops: 4, max_turns: 12 };
   const state = { isOwner: false, activeRoomDetail: { room, messages: [message(1, 1), message(2, 1), message(3, 3), message(4, 3)], handoffs: [pass(1, 3, "done"), pass(3, 1, "done"), pass(3, 2, "running"), pass(3, 3, "capped")] } };
-  const { page, texts } = pageParts([...CARDS, "groupWork", "buildFleetRoomCard", "buildMemberChip"], { state, knownText: (prefix, word) => texts[prefix + word], findBot: () => ({}), botName: (slug) => slug });
+  const { page, texts } = pageParts([...CARDS, "groupWork", "buildFleetRoomCard", "buildMemberChip", ...SAME_NAMES], { state, knownText: (prefix, word) => texts[prefix + word], findBot: () => ({}), botName: (slug) => slug });
   const card = page.buildFleetRoomCard(room);
   assert.ok(card.textContent.includes(texts.aboutHops.replace("{a}", 2).replace("{b}", 4)));
   assert.ok(card.textContent.includes(texts.aboutTurns.replace("{a}", 2).replace("{b}", 12)), "a pass over the limit is no answer");
@@ -694,8 +782,7 @@ test("a group shows how far its bots went since your last message", () => {
 });
 
 test("the two fields for the AI of a new bot stay inside the form", () => {
-  assert.match(cssRule(".sidebar-create-row"), /grid-template-columns: minmax\(0, 1fr\) minmax\(0, 1fr\);/);
-  assert.match(cssRule(".sidebar-create-row", "  "), /grid-template-columns: minmax\(0, 1fr\);/);
+  assert.match(cssRule(".form-pair"), /grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/);
 });
 
 test("the page of earlier conversations has no English words left in Korean, and no count that nobody knows", () => {
@@ -750,21 +837,63 @@ test("Show all in a chat shows the conversations of that chat only, also the arc
   assert.deepEqual([shown("all"), shown("archived"), page.countEarlier(row)], ["1,5", "7", 3], "each conversation counts once");
 });
 
-test("a group that was removed on another device is left, and said so once", () => {
-  const state = { sessions: [], rooms: [{ id: "r1" }], channels: [], selectedSessionId: null, activeRoomDetail: { room: { id: "r1" } }, removingRoomId: "" };
-  const done = [];
-  const { page, texts } = pageParts(["applyOrchPayload", "leaveGoneRoom", "getRoomById"], {
-    state, currentChatKey: () => (state.activeRoomDetail ? "room:r1" : "bot:jeo"), isPage: (name) => name === "about",
-    leaveRoom: () => { state.activeRoomDetail = null; }, closePopup: () => done.push("closed"), showToast: (text) => done.push(text)
-  });
-  page.applyOrchPayload({ rooms: [{ id: "r1" }] });
-  assert.deepEqual(done, []);
-  page.applyOrchPayload({ rooms: [] });
-  page.applyOrchPayload({ rooms: [] });
-  assert.deepEqual(done.splice(0), ["closed", texts.roomGone]);
-  Object.assign(state, { activeRoomDetail: { room: { id: "r1" } }, removingRoomId: "r1" });
-  page.applyOrchPayload({ rooms: [] });
-  assert.deepEqual(done, ["closed"], "not for the one who removed it here");
+test("what is removed on another device takes the open chat with it, and that is said once", () => {
+  const session = (id, more) => ({ id, status: "active", kind: "slack", bot_slug: "tok", ...more });
+  const all = { rooms: [{ id: "r1", name: "Garden" }], channels: [{ name: "news", kind: "slack", bot_slug: "tok" }], sessions: [session("s1", { channel_name: "news" }), session("s2", { kind: "web" })] };
+  const bots = [{ slug: "jeo", name: "Jeo" }, { slug: "tok", name: "Tok" }];
+  const world = (open, more) => {
+    const state = { ...structuredClone(all), bots: bots.slice(), archivedSessions: [], newChat: null, selectedSessionId: null, activeRoomDetail: null, selectedBot: "tok", dirty: {}, tasksById: new Map(), goneBots: new Set(), thinkingLevels: [], profiles: [], ...open };
+    const done = [];
+    const { page, texts } = pageParts([
+      "applyOrchPayload", "applySnapshot", "leaveGoneChat", "leaveGoneBot", "sayGone", "setBots", "chatInfo", "currentChatKey", "chatKey", "channelSession", "channelTitle", "rowOfSession",
+      "sessionOfRoom", "getRoomById", "getSessionById", "getActiveSession", "findChannel", "normalizeChannel", "botName", "safeStr", "tf", "markDirty"
+    ], {
+      state, teamUi: {}, aboutRow: "", goingRow: "", isPlaceKnown: true, findBot: (slug) => state.bots.find((b) => b.slug === slug) || null, kindLabel: () => "Slack",
+      leaveRoom: () => { state.activeRoomDetail = null; }, leaveAbout: () => done.push("page left"), showToast: (text) => done.push(text), isPage: () => false,
+      switchBot: (slug, keep) => { state.selectedBot = slug; if (!keep) Object.assign(state, { newChat: null, selectedSessionId: null, activeRoomDetail: null }); }, ...more
+    });
+    return { state, page, says: (name) => texts.chatGone.replace("{name}", name), done };
+  };
+  const without = (kind) => ({ ...structuredClone(all), [kind]: [] });
+
+  // A group, and the page about it.
+  let at = world({ activeRoomDetail: { room: { id: "r1" } } }, { aboutRow: "room:r1" });
+  at.page.applyOrchPayload(all);
+  assert.deepEqual([at.page.currentChatKey(), at.done], ["room:r1", []]);
+  at.page.applyOrchPayload(without("rooms"));
+  at.page.applyOrchPayload(without("rooms"));
+  assert.deepEqual([at.page.currentChatKey(), at.done], ["bot:tok", ["page left", at.says("Garden")]]);
+
+  // A channel, written to or not. The one removed long ago is only read again: nothing happens.
+  for (const open of [{ selectedSessionId: "s1" }, { newChat: { bot: "tok", channel: "news" } }]) {
+    at = world(open);
+    at.page.applyOrchPayload(without("channels"));
+    at.page.applyOrchPayload(without("channels"));
+    assert.deepEqual([at.page.currentChatKey(), at.done], ["bot:tok", [at.says("Slack #news")]]);
+    if (!open.selectedSessionId) continue;
+    at.state.selectedSessionId = "s1";
+    at.page.applyOrchPayload(without("channels"));
+    assert.deepEqual([at.page.currentChatKey(), at.done.length], ["s1", 1]);
+  }
+
+  // A bot: its own chat, one of its earlier ones, a new one. A group stays open without it.
+  for (const [open, place] of [[{}, "bot:jeo"], [{ selectedSessionId: "s2" }, "bot:jeo"], [{ newChat: { bot: "tok" } }, "bot:jeo"], [{ activeRoomDetail: { room: { id: "r1" } } }, "room:r1"]]) {
+    at = world(open);
+    at.page.applySnapshot({ bots });
+    at.page.applySnapshot({ bots: [bots[0]] });
+    at.page.applySnapshot({ bots: [bots[0]] });
+    assert.deepEqual([at.page.currentChatKey(), at.state.selectedBot, at.done], [place, "jeo", place === "bot:jeo" ? [at.says("Tok")] : []]);
+  }
+  at = world({ selectedSessionId: "s2" });
+  at.page.applySnapshot({ bots: [], sessions: [] });
+  assert.deepEqual([at.page.currentChatKey(), at.done], ["", [at.says("Tok")]], "the last bot");
+
+  // Not for the one who removed it here, and not for a chat that nobody has seen yet.
+  for (const quiet of [{ goingRow: "bot:tok" }, { isPlaceKnown: false }]) {
+    at = world({}, quiet);
+    at.page.applySnapshot({ bots: [bots[0]] });
+    assert.deepEqual([at.page.currentChatKey(), at.done], ["bot:jeo", []]);
+  }
 });
 
 test("Settings counts a channel as connected only when its bot can hear and answer", () => {

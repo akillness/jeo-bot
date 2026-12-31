@@ -219,8 +219,8 @@
     const chat = chatInfo(aboutKey(arg));
     if (!aboutRow) return;
     if (!chat || chat.row !== aboutRow) {
-      // Another chat may just be opening. For a group it is said already.
-      if (!chatInfo(aboutRow) && aboutRow.indexOf("room:") !== 0 && aboutRow !== goingRow) showToast(t("aboutGone"), "warn");
+      // Another chat may just be opening.
+      if (!chatInfo(aboutRow) && aboutRow !== goingRow) showToast(t("aboutGone"), "warn");
       leaveAbout();
       return;
     }

@@ -66,10 +66,7 @@
   const ARIA_LABELS = [
     ["list-search", "listSearch"], ["theme-segmented", "ariaTheme"],
     ["global-refresh-btn", "loadAgain"], ["sessions-filter-bar", "ariaSessionFilter"], ["cc-kind-tabs", "ariaChannelKind"],
-    ["chat-session-select", "ariaOpenChat"], ["composer-role-switch", "roleSwitchAria"], ["composer-parent-clear", "parentClearAria"],
     ["custom-pinned-input", "ariaCustomPinned"],
-    ["bot-create-name", "botNamePlaceholder"], ["bot-create-slug", "botSlugPlaceholder"], ["bot-create-desc", "botDescPlaceholder"],
-    ["bot-create-provider", "botProviderPlaceholder"], ["bot-create-model", "botModelPlaceholder"],
     ["tasks-kpi-bar", "ariaTaskFilter"], ["tasks-confirm-section", "actWaits"], ["send-btn", "send"]
   ];
   /* Buttons that are only a picture: the name is shown to the mouse too. */
@@ -87,7 +84,6 @@
   function applyAriaLabels() {
     ARIA_LABELS.concat(ICON_LABELS).forEach(function (item) { byId(item[0]).setAttribute("aria-label", t(item[1])); });
     ICON_LABELS.forEach(function (item) { byId(item[0]).setAttribute("title", t(item[1])); });
-    byId("chat-session-select-label").textContent = t("ariaOpenChat");
     byId("task-search-label").textContent = t("ariaSearchTasks");
     NAV_LABELS.forEach(function (item) {
       const btn = byId(item[0]);
@@ -111,11 +107,8 @@
     dom.botCreateName.setAttribute("placeholder", t("botNamePlaceholder"));
     dom.botCreateSlug.setAttribute("placeholder", t("botSlugPlaceholder"));
     dom.botCreateDesc.setAttribute("placeholder", t("botDescPlaceholder"));
-    dom.botCreateAccessLabel.textContent = t("botAccessLabel");
-    dom.botCreateAccessHint.textContent = t("botAccessHint");
     dom.botCreateProvider.setAttribute("placeholder", t("botProviderPlaceholder"));
     dom.botCreateModel.setAttribute("placeholder", t("botModelPlaceholder"));
-    dom.botCreateThinkingLabel.textContent = t("labelThinking");
     dom.botCreateSubmit.textContent = t("botCreateSubmit");
     dom.listTitle.textContent = t("listTitle");
     dom.listSearch.setAttribute("placeholder", t("listSearch"));
@@ -140,29 +133,11 @@
     dom.langToggle.textContent = t("langToggle");
     dom.logoutLabel.textContent = t("signOut");
     dom.globalRefreshLabel.textContent = t("loadAgain");
-    dom.scTitleLabel.textContent = t("scTitle");
-    dom.scThreadLabel.textContent = t("scThread");
-    dom.scModeLabel.textContent = t("scMode");
-    dom.scThinkingLabel.textContent = t("scThinking");
     dom.sessionCreateSubmit.textContent = t("createSessionSubmit");
-    dom.rcNameLabel.textContent = t("rcName");
-    dom.rcMaxHopsLabel.textContent = t("scMaxHops");
-    dom.rcMaxTurnsLabel.textContent = t("scMaxTurns");
-    dom.rcMembersLabel.textContent = t("rcMembers");
     dom.roomCreateSubmit.textContent = t("roomCreateSubmit");
     dom.channelCreateToggle.textContent = t("connectChannelBtn");
     dom.ccSecurityNote.textContent = t("channelSecurityNote");
-    dom.ccNameLabel.textContent = t("ccName");
-    dom.ccBotLabel.textContent = t("ccBot");
-    dom.ccRoomLabel.textContent = t("ccRoom");
-    dom.ccChannelIdLabel.textContent = t("ccChannelId");
-    dom.ccWebhookEnvLabel.textContent = t("ccWebhookEnv");
-    dom.ccTokenEnvLabel.textContent = t("ccTokenEnv");
-    dom.ccPubkeyEnvLabel.textContent = t("ccPubkeyEnv");
-    dom.ccSigningEnvLabel.textContent = t("ccSigningEnv");
-    dom.ccAllowedChannelsLabel.textContent = t("ccAllowedChannels");
     dom.ccAllowedChannels.placeholder = t("ccAllowedChannelsPlaceholder");
-    dom.ccAllowedUsersLabel.textContent = t("ccAllowedUsers");
     dom.ccAllowedUsers.placeholder = t("ccAllowedUsersPlaceholder");
     dom.ccRequireMentionLabel.textContent = t("ccRequireMention");
     dom.channelCreateSubmit.textContent = t("channelSaveBtn");
@@ -171,15 +146,10 @@
     dom.customPinnedInput.setAttribute("placeholder", t("customPinnedPlaceholder"));
     dom.customPinnedApply.textContent = t("apply");
     dom.customPinnedCancel.textContent = t("cancel");
-    dom.roleChatBtn.textContent = t("roleChat");
-    dom.roleCodingBtn.textContent = t("roleCoding");
     dom.labelCodingWorkspace.textContent = t("plusFolder");
     dom.codingWorkspaceInput.setAttribute("placeholder", t("codingWorkspacePlaceholder"));
     dom.codingModeHint.textContent = t("codingModeHint");
     dom.requireConfirmLabel.textContent = t("plusAsk");
-    dom.composerHint.textContent = t("composerHint");
-    dom.resetChatBtn.textContent = t("resetChat");
-    dom.composerOptionsToggle.textContent = state.composerOptionsOpen ? t("chatOptionsHide") : t("chatOptionsToggle");
     dom.taskSearchInput.setAttribute("placeholder", t("searchPlaceholder"));
     dom.confirmSectionTitle.textContent = t("actWaits");
     updateSseBadge(state.sseStatus);
@@ -187,7 +157,6 @@
     syncComposerRoleUi();
     state.modeSelectSig = "";
     state.thinkingSelectSig = "";
-    state.sessionsBarSig = "";
     resetFormSigs();
     syncSelectors();
   }

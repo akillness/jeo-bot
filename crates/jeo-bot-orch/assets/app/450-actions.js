@@ -68,7 +68,6 @@
     state.parentCleared = false;
     state.parentClearedAfterId = 0;
     if (sess.kind === "room") {
-      state.composerRole = "chat";
       markDirty({
         sidebar: true,
         topbar: true,
@@ -263,6 +262,8 @@
     // Before another bot takes its place in the chat.
     leaveAbout();
     if (res.data && Array.isArray(res.data.bots)) setBots(res.data.bots);
+    // One with the same name may come and go later.
+    goingRow = "";
     state.pendingConfirmKey = null;
     if (state.selectedBot === slug) {
       if (state.bots.length > 0) {
@@ -287,7 +288,7 @@
   async function createSession(e) {
     e.preventDefault();
     const title = dom.scTitle.value.trim();
-    const channel = findChannel(threadChannel);
+    const channel = findChannel(state.threadForm.channel);
     if (!title || !channel) return;
     const payload = { title: title, kind: channel.kind, channel_name: channel.name, bot_slug: channel.bot_slug || state.selectedBot };
     const threadId = dom.scThread.value.trim();
@@ -297,7 +298,7 @@
       return;
     }
     if (threadId) payload.external_thread_id = threadId;
-    if (dom.scMode.value.trim()) payload.mode = dom.scMode.value.trim();
+    if (state.threadForm.mode) payload.mode = state.threadForm.mode;
     if (dom.scThinking.value) payload.thinking = dom.scThinking.value;
     dom.sessionCreateSubmit.disabled = true;
     const res = await apiFetch("/api/ui/sessions", { method: "POST", body: payload });
@@ -305,6 +306,7 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     dom.sessionCreateForm.reset();
+    state.threadForm.mode = "";
     const sess = res.data && res.data.session;
     await loadOrch({ force: true });
     keepNewSession(sess);
@@ -480,15 +482,19 @@
     flushRender();
   }
 
-  /* The message stands in the conversation. Only that nobody answers it cannot be seen there. */
+  /* The message stands in the conversation. Only that a bot does not answer it cannot be seen there. */
   function warnIfNobodyCalled(roomId, data) {
-    if (!Array.isArray(data.called) || data.called.length > 0) return;
-    showToast(tf("roomToastNobody", { bot: roomCallExample(getRoomById(roomId)) }), "warn");
+    const room = getRoomById(roomId);
+    // As they were written.
+    const written = (data.shared || []).map(function (name) { return name.toLowerCase(); });
+    const same = sharedNames((room && room.members) || []).filter(function (one) { return written.indexOf(one[0].toLowerCase()) >= 0; });
+    if (same.length > 0) showToast(sharedNameText(same), "warn");
+    else if (Array.isArray(data.called) && data.called.length === 0) showToast(tf("roomToastNobody", { bot: roomCallExample(room) }), "warn");
   }
 
-  async function postRoomMessage(roomId, text) {
+  async function postRoomMessage(roomId, text, test) {
     const sess = getActiveSession();
-    const body = { text: text, dry_run: state.executor.dry_run ? true : Boolean(dom.dryRunCheckbox.checked) };
+    const body = { text: text, dry_run: test };
     if (sess && sess.thinking) body.thinking = sess.thinking;
     if (sess && sess.mode) body.mode = sess.mode;
     const res = await apiFetch("/api/ui/rooms/" + encodeURIComponent(String(roomId)) + "/post", {
@@ -518,13 +524,12 @@
   }
 
   async function removeRoom(roomId) {
-    // The live connection may tell it before the answer is here.
-    state.removingRoomId = String(roomId);
+    goingRow = chatKey("room", roomId);
     const res = await apiFetch("/api/ui/rooms/" + encodeURIComponent(String(roomId)) + "/remove", {
       method: "POST",
       body: {}
     });
-    if (!res.ok) state.removingRoomId = "";
+    if (!res.ok) goingRow = "";
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { toastStillUsed(res, state.channels.filter(function (ch) { return String(ch.room_id) === String(roomId); }), "roomUsedErr", ""); return; }
     state.pendingConfirmKey = null;
@@ -535,6 +540,7 @@
     leaveAbout();
     showToast(t("roomToastRemoved"), "success");
     await loadOrch({ force: true });
+    goingRow = "";
   }
 
   function openChannelCreateForm(existingChannel) {
@@ -718,7 +724,7 @@
     state.pendingConfirmKey = null;
     goingRow = chatKey("channel", name);
     if (await channelAction(name, "/remove", {}, t("channelToastRemoved") + name)) leaveAbout();
-    else goingRow = "";
+    goingRow = "";
   }
 
   async function setJevMode(mode) {
@@ -744,16 +750,10 @@
   }
 
   /* --- Pages with a form --- */
-  let threadChannel = "";
-
   /* The starter bots stand above the form for an own bot. It waits for them, or it would jump down. */
   function renderNewBot() {
+    dom.botCreateForm.hidden = !teamUi.page && !teamUi.loadError;
     renderStarterBots();
-    const waits = !teamUi.page && !teamUi.loadError;
-    dom.botCreateForm.hidden = waits;
-    if (!waits) return;
-    renderedSigs.delete(dom.starterBots);
-    dom.starterBots.appendChild(makeWaitLine(t("teamLoading")));
   }
 
   PAGES.newbot = {
@@ -786,7 +786,7 @@
     size: "page", node: "pg-thread", owner: true,
     title: function () { return t("pageThread"); },
     open: function (name) {
-      threadChannel = name || "";
+      state.threadForm.channel = name || "";
       arrangeThreadForm();
       syncFormOptions();
     }
@@ -797,6 +797,7 @@
     dom.botCreateForm.addEventListener("submit", createBot);
     dom.sessionCreateForm.addEventListener("submit", createSession);
     dom.roomCreateForm.addEventListener("submit", createRoom);
+    dom.rcMembersChecks.addEventListener("change", renderSameNames);
     dom.channelCreateForm.addEventListener("submit", saveChannel);
     // The browser cannot show a problem in a field that is folded away.
     [dom.botCreateForm, dom.sessionCreateForm, dom.roomCreateForm, dom.channelCreateForm].forEach(function (form) {

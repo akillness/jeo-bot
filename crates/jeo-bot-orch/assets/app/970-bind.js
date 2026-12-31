@@ -39,10 +39,6 @@
         resizeRafId = null;
         if (!isNarrow() && state.drawerOpen) closeDrawer();
         syncModalInert();
-        if (maxChatCards() !== state.lastMaxChatCards) {
-          state.lastMaxChatCards = maxChatCards();
-          renderThread(false);
-        }
       };
       if (typeof window.requestAnimationFrame === "function") {
         resizeRafId = window.requestAnimationFrame(runResize);

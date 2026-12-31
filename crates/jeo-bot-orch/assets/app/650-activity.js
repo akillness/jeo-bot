@@ -177,7 +177,7 @@
       evTipTypes: "The kinds of things, for example place, person or date.",
       evTipPredicates: "The kinds of links, for example “is near” or “brings”.",
       evTipDrift: "How much the kinds have changed since the last saved state. Above the limit, no new kind is approved by itself.",
-      evTipSize: "The room on this computer that the memory of all bots takes.",
+      evTipSize: "How much space the memory of all bots takes on this computer.",
       evVerdict: "Compared with before",
       evTipVerdict: "Whether everything from the state before still means the same.",
       evVerdict_unchecked: "not looked at",
@@ -203,7 +203,6 @@
       evWho_local_bge_reranker: "Sorting by fit (BGE)",
       evWho_harness_subprocess: "The JEV program",
       evWho_offline_fallback: "Rules, without JEV",
-      evWho_mock: "A stand-in for tests",
       evSaid_permit: "Yes",
       evSaid_proposal_only: "Only a suggestion",
       evSaid_needs_confirm: "Ask you first",
@@ -238,7 +237,6 @@
       evDid_keypress: "Press a key",
       evDid_paste: "Paste text",
       evDid_navigate: "Open an address",
-      evDid_open_url: "Open an address",
       evWhyAsk: "Needs your OK first.",
       evWhyNotListed: "This step is not on the list of allowed steps.",
       evWhyTooFast: "Too many steps in one minute.",
@@ -561,7 +559,6 @@
       evWho_local_bge_reranker: "맞는 순서로 정렬 (BGE)",
       evWho_harness_subprocess: "JEV 프로그램",
       evWho_offline_fallback: "JEV 없이 규칙으로",
-      evWho_mock: "시험용 대역",
       evSaid_permit: "허용",
       evSaid_proposal_only: "제안만",
       evSaid_needs_confirm: "먼저 물어보기",
@@ -596,7 +593,6 @@
       evDid_keypress: "키 누르기",
       evDid_paste: "붙여넣기",
       evDid_navigate: "주소 열기",
-      evDid_open_url: "주소 열기",
       evWhyAsk: "먼저 승인이 필요합니다.",
       evWhyNotListed: "허용한 동작 목록에 없습니다.",
       evWhyTooFast: "1분에 너무 많은 동작을 하려고 했습니다.",
@@ -1261,7 +1257,6 @@
       }, function (part) { return part.build(); });
       renderDetailFoot(task);
     });
-    state.lastRenderedDetailTaskId = task ? id : null;
   }
 
   PAGES.activity = {
@@ -1296,7 +1291,6 @@
     view.insertBefore(dom.tasksConfirmSection, tools);
     dom.tasksKpiBar.setAttribute("role", "group");
     tools.appendChild(dom.tasksKpiBar);
-    dom.taskTotalPill.hidden = true;
     const team = el("div", "confirm-list");
     team.id = "waits-team";
     const skills = el("div", "link-list act-skills");
@@ -1307,7 +1301,6 @@
     question.id = "detail-question";
     const foot = el("div", "det-foot");
     foot.id = "detail-foot";
-    dom.inspectorHeaderId.hidden = true;
     dom.detailContent.parentNode.insertBefore(question, dom.detailEmpty);
     dom.detailContent.parentNode.appendChild(foot);
     const flushSearchQuery = function (val) {

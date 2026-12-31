@@ -77,11 +77,6 @@
   background: var(--bg-hover);
 }
 
-/* The questions stand at their messages. */
-.inline-confirm-banner {
-  display: none;
-}
-
 .thread-scroll {
   flex: 1 1 0;
   min-height: 0;
@@ -323,18 +318,10 @@
   overflow-y: auto;
 }
 
-.task-id,
 .task-time {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--text-muted);
-}
-
-.msg-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex-shrink: 0;
 }
 
 /* Work of the team */
@@ -435,6 +422,7 @@
 }
 
 .role-btn {
+  flex: 1 1 0;
   border: none;
   background: transparent;
   color: var(--text-muted);
@@ -451,16 +439,11 @@
   color: var(--text);
 }
 
+/* In the dark another ground would have the colour of the page. */
 .role-btn.is-active {
-  background: var(--bg-surface);
+  background: var(--bg-active);
   color: var(--text);
-  box-shadow: var(--shadow-card);
-}
-
-.coding-mode-hint {
-  font-size: 12.5px;
-  color: var(--text-muted);
-  overflow-wrap: anywhere;
+  box-shadow: 0 0 0 1px var(--border-strong);
 }
 
 .coding-plan-card {
@@ -471,12 +454,6 @@
   background: var(--bg-hover);
   display: flex;
   flex-direction: column;
-  gap: 8px;
-}
-
-.coding-plan-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
   gap: 8px;
 }
 

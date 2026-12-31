@@ -1,12 +1,6 @@
 /* What is inside the popup asks how wide the popup is, never how wide the window is. */
 @container popup (max-width: 768px) {
-  .form-grid-2,
-  .form-grid-3,
   .cards-grid-2 {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .sidebar-create-row {
     grid-template-columns: minmax(0, 1fr);
   }
 

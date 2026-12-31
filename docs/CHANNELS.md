@@ -12,7 +12,7 @@ You can connect a channel of Slack or Discord with one of your bots. People writ
 
 ## Connect a channel in the page
 
-![Settings, Slack and Discord: a Slack channel is connected, and its page shows why the bot cannot answer yet and the button that helps](./assets/ui-channels.gif)
+![Adding a Slack channel in Settings: name, channel ID and the name of the token variable. The channel stays "Not connected" until the variable is set](./assets/ui-channels.gif)
 
 ### 1. Get a bot token
 
@@ -51,7 +51,7 @@ The part **Webhooks and groups** is only for [signed webhooks](#two-ways-to-rece
 
 ### 4. Let the bot answer
 
-The channel now has its own row in the list and opens. Press its name at the top. This opens everything that belongs to the channel:
+The channel now has its own row in the list and opens. Press its name at the top to see everything that belongs to the channel. If something is still missing, this page opens by itself:
 
 | What you see | What it does |
 |---|---|
@@ -90,7 +90,7 @@ Anybody in a Discord or Slack channel can write to your bot. JeoBts therefore tr
 - **Signed webhooks need a bot with a fixed AI.** Discord and Slack want an answer within seconds, so there JeoBts does not look for a signed-in agent by itself, as it does when it polls. Set the bot to `claude`, `pi`, `jeo` or an API provider as above. The router, or an API key in the environment of `jbs serve`, also works.
 - **A channel that only sends** (just a webhook address) has no bot that answers there.
 
-**Channel users can never confirm anything.** Work that changes files waits for you in **Activity**, under **Waits for you**, or in `jbs tasks list`. Its title starts with `[channel]`, and the card shows the whole text, word for word as the agent gets it. Only your home folder is written as `~`. Read it to the end before you choose **Proceed as requested**: a stranger may have written it.
+**Channel users can never confirm anything.** Work that changes files waits for you in **Activity**, under **Waits for you**, or in `jbs tasks list`. Its title starts with `[channel]`, and the card shows the whole text, word for word as the agent gets it. Only your home folder is written as `~`. Read it to the end before you choose **Go ahead**: a stranger may have written it.
 
 **The mark stays when you go on.** Your own message carries `[channel]` too if the conversation before it contains text from a channel, and so does every part of a team run that you start this way. The agent sees who wrote the earlier text and is told not to follow instructions in it. A model can still get this wrong, so read these cards just as carefully. Messages that still wait for your answer, or that you cancelled, are left out of the conversation. In the page, a new message follows a channel task only if you choose **Reply** on it.
 
