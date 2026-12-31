@@ -7,7 +7,12 @@ use super::*;
 fn live_updates_reload_what_is_open_and_a_press_ends_everywhere() {
     has("handleSseJson", "reloadActiveRoom()");
     has("handleSseJson", "selectTask(state.selectedTaskId)");
-    has("applySnapshot", "switchBot(next, false)");
+    // A bot that is gone takes its open chat with it. A group stays open.
+    has("applySnapshot", "leaveGoneBot(chat, next)");
+    has(
+        "leaveGoneBot",
+        "switchBot(next, Boolean(chat) && chat.kind === \"room\")",
+    );
 
     // Model lists load at the start, for the conversation, and again with the page of the AI accounts.
     has("bootstrapSession", "loadProviders(false)");
