@@ -57,19 +57,20 @@
   }
 
   /* What came in live belongs to the stored conversation as well, and is newer. Something older than the
-     first loaded message waits for "Older messages": between the two there may be a gap. */
+     first loaded message waits for "Older messages": between the two there may be a gap. Only what is
+     still open stands there already, and then it stays to the end. */
   function takeLive(store, tasks, runs) {
     const from = store.more ? store.next.split("~")[0] : "";
-    const take = function (item, isOpen) {
-      if (item.created_at < from && !isOpen) return false;
+    const take = function (item, isOpen, isHere) {
+      if (item.created_at < from && !isOpen && !isHere) return false;
       if (store.source === state.sseSource && item.created_at > store.seenTo) store.seenTo = item.created_at;
       return true;
     };
     tasks.forEach(function (task) {
-      if (take(task, !isTerminalState(task.state))) store.tasks.set(task.id, task);
+      if (take(task, !isTerminalState(task.state), store.tasks.has(task.id))) store.tasks.set(task.id, task);
     });
     runs.forEach(function (run) {
-      if (take(run, isRunOpen(run))) store.runs.set(run.id, newerRun(run, store.runs.get(run.id)));
+      if (take(run, isRunOpen(run), store.runs.has(run.id))) store.runs.set(run.id, newerRun(run, store.runs.get(run.id)));
     });
   }
 
@@ -135,11 +136,16 @@
     return historyOf(key);
   }
 
-  /* `page` is the newest page. What was loaded before stays, if nothing can be missing between the two. */
+  /* `page` is the newest page. What was loaded before stays, if nothing can be missing between the two and
+     nothing in it can have changed: an open task that nobody tells about any more has ended meanwhile. */
   function putNewest(store, page) {
     const items = page.tasks.concat(page.runs);
     const times = items.map(function (item) { return item.created_at; }).sort();
-    const goesOn = page.more && store.seenTo && times[0] <= store.seenTo;
+    const ended = Array.from(store.tasks.values()).some(function (task) {
+      return !isTerminalState(task.state) && !state.tasksById.has(task.id) &&
+        !page.tasks.some(function (now) { return now.id === task.id; });
+    });
+    const goesOn = page.more && store.seenTo && times[0] <= store.seenTo && !ended;
     if (!goesOn) {
       store.tasks = new Map();
       store.runs = new Map();
@@ -169,7 +175,7 @@
     const res = await apiFetch(historyPath(key, from));
     store.older = "";
     // Meanwhile the conversation was loaded again, from another place on.
-    if (state.histories.get(key) !== store || store.next !== from) return historyOf(key);
+    if (state.histories.get(key) !== store || store.next !== from) { showHistory(key, false); return historyOf(key); }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return historyOf(key); }
     if (res.ok && res.data && Array.isArray(res.data.tasks)) {
       res.data.tasks.forEach(function (task) { if (!store.tasks.has(task.id)) store.tasks.set(task.id, task); });
@@ -199,6 +205,7 @@
   }
 
   function tryHistoryAgain(key) {
+    if (key.indexOf("room:") === 0) { loadRoomDetail(key.slice(5)); showHistory(key, false); return; }
     const store = state.histories.get(key);
     if (!store || store.state === "ready") { loadOlder(key); return; }
     if (store.tasks.size + store.runs.size === 0) store.state = "loading";

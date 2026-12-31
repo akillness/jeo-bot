@@ -206,13 +206,13 @@
     // Only this part scrolls when it is long, so that the answers below it are always in sight.
     const text = el("div", "confirm-card-text");
     const lines = confirmText(task).split("\n");
-    if (lines.length > 8 || lines.join("").length > 600) {
-      text.setAttribute("tabindex", "0");
-      text.setAttribute("role", "group");
-      text.setAttribute("aria-label", t("secConfirm"));
-      text.setAttribute("data-action", "confirm-text:" + task.id);
-    }
     const question = el("div", "confirm-question");
+    if (lines.length > 8 || lines.join("").length > 600) {
+      question.setAttribute("tabindex", "0");
+      question.setAttribute("role", "group");
+      question.setAttribute("aria-label", t("secConfirm"));
+      question.setAttribute("data-action", "confirm-text:" + task.id);
+    }
     question.appendChild(el("strong", "", lines[0]));
     if (lines.length > 1) question.appendChild(el("span", "", "\n" + lines.slice(1).join("\n")));
     text.appendChild(question);
@@ -360,37 +360,48 @@
     return Boolean(entry.dry_run) || entry.confirm_choice_label === "Run read-only / dry-run instead";
   }
 
-  /* A test run has no answer, only a line of the program. It is in the details. */
+  /* What is not a normal answer yet, or never becomes one: "Failed", or "Test only · Failed". */
+  function stateWord(key, test) {
+    return (test ? t("testOnly") + " · " : "") + t(key);
+  }
+
+  /* A test run has no answer, only a line of the program. It is in the details. `slug` is left out where
+     the line can be that of another bot: the host passes on what the team said. */
   function isTestLine(text, slug) {
-    return text.indexOf("[dry-run:" + slug + "]") === 0;
+    const hit = /^\[dry-run:([^\]\s]+)\]/.exec(text);
+    return Boolean(hit) && (slug === undefined || hit[1] === slug);
   }
 
   function buildTaskAnswer(task) {
     if (task.state === "needs_confirm") return buildConfirmCard(task, true);
     const botBubble = el("div", "msg-bubble");
+    const test = isTestOnly(task);
     if (task.state === "queued" || task.state === "running") {
       const stopping = state.pendingCancel.has(task.id);
       botBubble.className += " is-open";
       if (task.state === "running") botBubble.appendChild(makeDots());
-      botBubble.appendChild(el("span", "msg-word", t(stopping ? "cancelling" : (task.state === "running" ? "stWorking" : "stWaiting"))));
+      botBubble.appendChild(el("span", "msg-word", stateWord(stopping ? "cancelling" : (task.state === "running" ? "stWorking" : "stWaiting"), test)));
       botBubble.appendChild(makeButton("task-stop:" + task.id, "btn-ghost btn-xs", t("stop"), function () { cancelTask(task.id); }, stopping));
       return botBubble;
     }
     const answer = safeStr(task.result_text);
     if (answer && !isTestLine(answer, task.bot_slug)) botBubble.appendChild(el("div", "msg-body", answer));
     if (task.state === "failed") {
-      botBubble.appendChild(el("strong", "msg-word is-bad", t("stFailed")));
-      if (!state.isOwner && noAiKeys(task.error_text)) botBubble.appendChild(buildReason(task.error_text));
-      else if (task.error_text) botBubble.appendChild(makeErrorNote(task.error_text));
+      botBubble.appendChild(el("strong", "msg-word is-bad", stateWord("stFailed", test)));
       const row = el("div", "msg-buttons");
+      if (task.error_text) {
+        const reason = botBubble.appendChild(buildReason(task.error_text));
+        // "Connect an AI" stands beside "Details".
+        Array.from(reason.children).forEach(function (button) { row.appendChild(button); });
+      }
       const details = makeButton("task-details:" + task.id, "btn-ghost btn-xs", t("msgDetails"), function () { openInspector(task.id, details); });
       row.appendChild(details);
       botBubble.appendChild(row);
     } else if (task.state === "cancelled") {
       const reason = stopReason(task.error_text);
-      botBubble.appendChild(el("strong", "msg-word", t("stStopped")));
+      botBubble.appendChild(el("strong", "msg-word", stateWord("stStopped", test)));
       if (reason) botBubble.appendChild(el("div", "msg-reason", reason));
-    } else if (isTestOnly(task)) botBubble.appendChild(el("p", "msg-word", t("testDone")));
+    } else if (test) botBubble.appendChild(el("p", "msg-word", t("testDone")));
     return botBubble;
   }
 
@@ -445,8 +456,8 @@
     const row = el("div", "team-work-foot");
     if (run.state !== "running") {
       row.appendChild(makeDots());
-      row.appendChild(el("span", "msg-word", t("teamRun_" + run.state)));
-    }
+      row.appendChild(el("span", "msg-word", stateWord("teamRun_" + run.state, run.dry_run)));
+    } else if (run.dry_run) row.appendChild(el("span", "msg-word", t("testOnly")));
     const buttons = el("span", "team-stop");
     buttons.appendChild(makeButton("run-cancel:" + run.id, (asked ? "btn-danger" : "btn-ghost") + " btn-xs", t(asked ? "teamCancelSure" : "stop"), function () {
       if (!asked) { teamUi.cancelAsk = run.id; refreshRuns(); return; }
@@ -468,9 +479,9 @@
   /* When it is finished: the answer first, like any other. */
   function buildTeamAnswer(run) {
     const bubble = el("div", "msg-bubble");
-    if (run.result) bubble.appendChild(el("div", "msg-body", run.result));
-    if (run.state === "failed") bubble.appendChild(el("strong", "msg-word is-bad", t("stFailed")));
-    else if (run.state === "cancelled") bubble.appendChild(el("strong", "msg-word", t("stStopped")));
+    if (run.result && !(run.dry_run && isTestLine(run.result))) bubble.appendChild(el("div", "msg-body", run.result));
+    if (run.state === "failed") bubble.appendChild(el("strong", "msg-word is-bad", stateWord("stFailed", run.dry_run)));
+    else if (run.state === "cancelled") bubble.appendChild(el("strong", "msg-word", stateWord("stStopped", run.dry_run)));
     else if (run.partial) bubble.appendChild(el("strong", "msg-word is-warn", t("teamRun_partial")));
     if (run.error && run.state !== "cancelled") bubble.appendChild(buildReason(run.error));
     else if (run.error && stopReason(run.error)) bubble.appendChild(el("div", "msg-reason", stopReason(run.error)));
@@ -478,15 +489,15 @@
     return bubble;
   }
 
-  /* "3 bots helped · results not checked": opens how it was done. */
+  /* "3 bots helped · results not checked": opens how it was done. In a test nobody did anything. */
   function buildTeamLine(run) {
-    const helpers = unique(run.items.filter(function (item) { return item.state === "done" && item.worker_slug; }).map(function (item) { return item.worker_slug; }));
+    const helpers = run.dry_run ? [] : unique(run.items.filter(function (item) { return item.state === "done" && item.worker_slug; }).map(function (item) { return item.worker_slug; }));
     const words = [helpers.length === 0 ? t("howDone") : (helpers.length === 1 ? tf("helpedOne", { bot: botName(helpers[0]) }) : tf("helpedMany", { n: helpers.length }))];
     const line = makeButton("run-open:" + run.id, "", "", function () { openPopup("run", run.id, { from: line }); });
     line.className = "team-line";
     const text = el("span", "", words[0]);
     const bad = run.items.some(function (item) { return item.acceptance === "does_not_hold"; });
-    if (bad || (run.state === "done" && !run.items.every(function (item) { return item.acceptance === "holds"; }))) {
+    if (bad || (run.state === "done" && !run.dry_run && !run.items.every(function (item) { return item.acceptance === "holds"; }))) {
       words.push(t(bad ? "teamChecks_does_not_hold" : "uncheckedNote"));
       text.appendChild(document.createTextNode(" · "));
       text.appendChild(el("span", bad ? "is-bad" : "", words[1]));
@@ -639,6 +650,18 @@
     if (document.activeElement === document.body || !document.activeElement) next.focus({ preventScroll: true });
   }
 
+  /* "Hide older messages" hides what is older than the task `resetAfter`, and finished runs of the team
+     together with the messages around them. What still waits or works then stays, also when it ends. */
+  const keptOpen = new Set();
+  function isHiddenByOwner(entry, resetAfter) {
+    const run = isTeamRun(entry);
+    const ids = run ? entry.items.map(function (item) { return item.task_id; }).concat(entry.plan_task_id, entry.synthesis_task_id).map(Number).filter(Boolean) : [Number(entry.id)];
+    if (ids.length === 0 || Math.max.apply(null, ids) > resetAfter) return false;
+    const mark = entry.id + " " + resetAfter;
+    if (run ? isRunOpen(entry) : !isTerminalState(entry.state)) keptOpen.add(mark);
+    return !keptOpen.has(mark);
+  }
+
   function renderThread(forceScrollBottom) {
     const sess = getActiveSession();
     const isRoom = Boolean((sess && sess.kind === "room") || (!sess && (state.activeRoomDetail || state.roomDetailLoadingId)));
@@ -668,14 +691,8 @@
     if (teamUi.live && teamUi.live.host_slug === bot.slug && !teamUi.page && !teamUi.loadError) loadTeam();
     const history = historyOf(key);
     const resetAfter = sess ? 0 : Number(bot.reset_after_task_id || 0);
-    // "Hide older messages" hides finished runs together with the messages around them.
-    const isHidden = function (entry) {
-      if (!isTeamRun(entry)) return Number(entry.id) <= resetAfter;
-      const ids = entry.items.map(function (item) { return item.task_id; }).concat(entry.plan_task_id, entry.synthesis_task_id).map(Number).filter(Boolean);
-      return !isRunOpen(entry) && ids.length > 0 && Math.max.apply(null, ids) <= resetAfter;
-    };
     const all = Array.from(history.tasks.values()).concat(Array.from(history.runs.values()));
-    const entries = all.filter(function (entry) { return !isHidden(entry); });
+    const entries = all.filter(function (entry) { return !isHiddenByOwner(entry, resetAfter); });
     entries.sort(function (a, b) {
       if (a.created_at !== b.created_at) return a.created_at < b.created_at ? -1 : 1;
       return Number(a.id) - Number(b.id) || 0;
@@ -698,6 +715,17 @@
   }
 
   /* --- A group --- */
+  /* The messages of a group did not come. It stays open, or the next message would go to another chat. */
+  function groupNotLoaded() {
+    state.roomFailed = state.roomFetchSeq;
+    showHistory(currentChatKey(), false);
+  }
+
+  /* Until the group is asked for again, or left. */
+  function isGroupFailed() {
+    return !state.activeRoomDetail && state.roomFailed === state.roomFetchSeq;
+  }
+
   function renderRoomThread(roomDetail, forceScrollBottom) {
     const room = roomDetail ? roomDetail.room : {};
     const messages = roomDetail && Array.isArray(roomDetail.messages) ? roomDetail.messages : [];
@@ -730,7 +758,7 @@
       return a.created_at === b.created_at ? 0 : (a.created_at < b.created_at ? -1 : 1);
     });
     const shown = withTimes(entries);
-    if (shown.length === 0) shown.push({ empty: roomDetail ? "ready" : "loading" });
+    if (shown.length === 0) shown.push({ empty: roomDetail ? "ready" : (isGroupFailed() ? "failed" : "loading") });
     drawThread(shown, function (m) {
       if (m.empty) return "empty:" + m.empty + safeStr(room.id);
       return "room:" + safeStr(room.id) + ":" + (m.handoff || m.sequence);
@@ -738,7 +766,7 @@
       const bot = findBot(m.sender || m.slug) || {};
       return JSON.stringify([state.lang, m, bot.name, bot.avatar, m.empty ? room.members : null, m.created_at ? chatTime(m.created_at) : ""]);
     }, function (m) {
-      if (m.empty) return roomDetail ? buildEmptyRoom(room) : buildNoHistory("", false);
+      if (m.empty) return roomDetail ? buildEmptyRoom(room) : buildNoHistory(currentChatKey(), m.empty === "failed");
       return buildRoomMessage(m);
     }, forceScrollBottom, true);
   }

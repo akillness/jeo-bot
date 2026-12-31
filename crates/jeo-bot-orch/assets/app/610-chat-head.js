@@ -75,12 +75,16 @@
     const here = currentChatKey();
     const items = waitingItems().filter(function (item) { return item.kind !== "skill"; });
     const others = items.filter(function (item) { return item.key !== here; });
-    const words = function (item) { return { n: others.length, bot: botName(item.face), title: item.title }; };
-    if (others.length > 0) return { text: tf(others.length === 1 ? "waitOne" : "waitMany", words(others[0])), button: t("look"), look: lookAtWaiting };
-    // The first one that cannot be seen, if none can.
-    const places = items.map(function (item) { return { item: item, node: answerPlace(item) }; }).filter(function (place) { return place.node; });
+    const places = items.map(function (item) {
+      return { item: item, node: item.key === here ? answerPlace(item) : null };
+    }).filter(function (place) { return place.node; });
     const at = places.map(function (place) { return placeInThread(place.node); });
-    if (places.length === 0 || at.indexOf(0) >= 0) return null;
+    // Those of this chat, if none can be seen.
+    const unseen = at.indexOf(0) >= 0 ? 0 : places.length;
+    const n = others.length + unseen;
+    const words = function (item) { return { n: n, bot: botName(item.face), title: item.title }; };
+    if (others.length > 0) return { text: tf(n === 1 ? "waitOne" : "waitMany", words(others[0])), button: t("look"), look: function () { lookAtWaiting(n); } };
+    if (unseen === 0) return null;
     return {
       text: at[0] < 0 ? t("waitHere") : tf("waitOne", words(places[0].item)), button: t("look"),
       look: function () { lookHere(places[0].item); }
@@ -107,11 +111,11 @@
     if (node && placeInThread(node) !== 0) node.scrollIntoView({ block: "nearest" });
   }
 
-  /* To the question itself, when there is one conversation that shows it. */
-  function lookAtWaiting() {
+  /* To the question itself, when it is the only one and there is a conversation that shows it. */
+  function lookAtWaiting(n) {
     const here = currentChatKey();
     const items = waitingItems().filter(function (item) { return item.kind !== "skill" && item.key !== here; });
-    const chat = items.length === 1 && items[0].key ? chatInfo(items[0].key) : null;
+    const chat = n === 1 && items[0].key ? chatInfo(items[0].key) : null;
     if (!chat || (chat.session && chat.session.status === "archived")) { openPopup("activity", undefined, { from: dom.waitingLook }); return; }
     openChat(items[0].key, items[0].run ? "run:" + items[0].run : "turn:" + items[0].id);
   }

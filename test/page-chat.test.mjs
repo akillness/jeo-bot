@@ -206,12 +206,15 @@ test("the answers to a question are never in the part that scrolls", () => {
         if (execution_options.delegation) assert.ok(text.textContent.includes(texts.teamConfirmBrief), "what the bot is told is there too");
         assert.equal(choices.parentNode, card);
         assert.ok(card.children.indexOf(choices) > card.children.indexOf(text));
-        assert.equal(text.getAttribute("tabindex"), "0", "the keyboard can scroll it");
-        assert.ok(text.getAttribute("aria-label"));
+        // The keyboard scrolls the part that has the focus: it must be the one that scrolls.
+        const scrolls = part(card, "confirm-question");
+        assert.equal(scrolls.getAttribute("tabindex"), "0", "the keyboard can scroll it");
+        assert.ok(scrolls.getAttribute("aria-label"));
+        assert.equal(text.getAttribute("tabindex"), null, "one stop, not two");
         assert.equal(Boolean(card.action("confirm-detail:5")), !compact, "in the conversation the details are in the menu of the message");
       }
       const short = page.buildConfirmCard({ ...task, confirm_card: { kind: "run", title: "Fix it" } }, true);
-      assert.equal(part(short, "confirm-card-text").getAttribute("tabindex"), null, "no stop for the keyboard where nothing scrolls");
+      assert.equal(part(short, "confirm-question").getAttribute("tabindex"), null, "no stop for the keyboard where nothing scrolls");
     }
   }
   assert.match(cssRule(".confirm-question"), /max-height: 40d?vh;[\s\S]*overflow-y: auto/);
@@ -242,8 +245,9 @@ test("a message from a channel does not stand on the side of the owner", () => {
     tasks.set(9, { id: 9, bot_slug: "ops", state: "done", prompt: "my own", created_at: "2026-01-05T10:00:00.000Z", execution_options: { origin: "owner_web_ui" } });
     const { page, texts } = pageParts([
       ...BASICS, "renderThread", "drawThread", "withTimes", "needsTime", "chatTime", "buildTimeRow", "buildTaskTurn", "buildTaskAnswer", "buildAsked",
-      "buildSaid", "isChannelTask", "isTeamRun", "isTestOnly", "taskSig", "unique"
+      "buildSaid", "isChannelTask", "isTeamRun", "isTestOnly", "stateWord", "isHiddenByOwner", "taskSig", "unique"
     ], {
+      keptOpen: new Set(),
       state: { notices: new Map(), pendingConfirm: new Set(), pendingCancel: new Set(), lang }, teamUi: {}, dom, renderedSigs: new WeakMap(),
       getSelectedBotObj: () => ({ slug: "ops" }), getActiveSession: () => null, currentChatKey: () => "bot:ops",
       historyOf: () => ({ tasks, runs: new Map(), more: false, state: "ready" }), holdPlace: (_end, change) => change(), threadNodeOf: () => null,
@@ -265,8 +269,13 @@ test("a message from a channel does not stand on the side of the owner", () => {
 });
 
 test("a test run is marked, alone and in a group, and a real answer stays as it is", () => {
-  const { page, texts } = pageParts([...BASICS, "buildTaskAnswer", "isTestLine", "isTestOnly", "buildRoomMessage"], {
-    state: { lang: "en", isOwner: true }, buildSaid: (_slug, _at, nodes) => nodes.at(-1), botName: (slug) => slug
+  const { page, texts } = pageParts([
+    ...BASICS, "buildTaskAnswer", "isTestLine", "isTestOnly", "stateWord", "buildReason", "makeErrorNote", "noAiKeys", "connectAiButton", "stopReason", "makeDots",
+    "buildRoomMessage", "buildTeamAnswer", "buildTeamLine", "buildTeamWork", "unique"
+  ], {
+    state: { lang: "en", isOwner: true, pendingCancel: new Set() }, buildSaid: (_slug, _at, nodes) => nodes.at(-1), botName: (slug) => slug,
+    makeSvgIcon: () => new FakeNode("svg"), makeBotAvatar: () => new FakeNode("span"), openAiSetup: () => {}, teamUi: { busy: new Set(), cancelAsk: null },
+    document: { createElement: (tag) => new FakeNode(tag), createTextNode: (text) => Object.assign(new FakeNode("#text"), { text }) }
   });
   const words = (node) => node.children.map((n) => [n.className, n.textContent]);
   const task = { id: 1, bot_slug: "ops", state: "done", dry_run: true, result_text: "[dry-run:ops] acknowledged: hello" };
@@ -276,6 +285,63 @@ test("a test run is marked, alone and in a group, and a real answer stays as it 
   assert.deepEqual(words(page.buildTaskAnswer({ ...task, dry_run: false, result_text: "[dry-run: what is it?]" })), [["msg-body", "[dry-run: what is it?]"]]);
   assert.deepEqual(words(page.buildRoomMessage({ sender: "ops", text: task.result_text })), [["msg-word", texts.testDone]]);
   assert.deepEqual(words(page.buildRoomMessage({ sender: "ops", text: "Hello" })), [["msg-body", "Hello"]]);
+
+  // Not only at the end: a test that works, was stopped or failed says so as well.
+  for (const [name, key] of [["queued", "stWaiting"], ["running", "stWorking"], ["cancelled", "stStopped"], ["failed", "stFailed"]]) {
+    const word = (dry_run) => page.buildTaskAnswer({ ...task, state: name, dry_run, result_text: "" }).all((n) => /^msg-word/.test(n.className ?? ""))[0].textContent;
+    assert.equal(word(true), `${texts.testOnly} · ${texts[key]}`);
+    assert.equal(word(false), texts[key]);
+  }
+  // Without an AI the way out stands beside "Details".
+  const failed = page.buildTaskAnswer({ ...task, state: "failed", dry_run: false, result_text: "", error_text: "no AI is connected" });
+  assert.deepEqual(failed.all((n) => n.className === "msg-buttons")[0].children.map((n) => n.textContent), [texts.teamNoAiGo, texts.msgDetails]);
+
+  // The host passes on the line of another bot, and nobody helped.
+  const run = { id: "r", host_slug: "jeo", state: "done", dry_run: true, items: [{ state: "done", worker_slug: "ops" }], result: "[dry-run:ops] acknowledged: hello" };
+  assert.deepEqual(words(page.buildTeamAnswer(run)), [["msg-word", texts.testDone]]);
+  assert.equal(page.buildTeamLine(run).getAttribute("aria-label"), texts.howDone);
+  assert.deepEqual(words(page.buildTeamAnswer({ ...run, dry_run: false, result: "Done." })), [["msg-body", "Done."]]);
+  assert.match(page.buildTeamLine({ ...run, dry_run: false }).getAttribute("aria-label"), new RegExp(texts.uncheckedNote));
+  assert.match(page.buildTeamAnswer({ ...run, state: "failed", result: "" }).textContent, new RegExp(`${texts.testOnly} · ${texts.stFailed}`));
+  assert.match(page.buildTeamWork({ ...run, state: "running" }).textContent, new RegExp(texts.testOnly));
+});
+
+test("a question is never hidden with the older messages, and its answer stays as well", () => {
+  const { page } = pageParts(["isHiddenByOwner", "isTeamRun"], {
+    keptOpen: new Set(), isTerminalState: (name) => name === "done", isRunOpen: (run) => run.state !== "done"
+  });
+  assert.equal(page.isHiddenByOwner({ id: 3, state: "done" }, 5), true);
+  assert.equal(page.isHiddenByOwner({ id: 6, state: "done" }, 5), false);
+  assert.equal(page.isHiddenByOwner({ id: 4, state: "needs_confirm" }, 5), false);
+  assert.equal(page.isHiddenByOwner({ id: 4, state: "done" }, 5), false, "it was answered here a moment ago");
+  assert.equal(page.isHiddenByOwner({ id: 4, state: "done" }, 7), true, "hidden once more");
+  const run = (name) => ({ id: "run-1", state: name, items: [{ task_id: 4 }, { task_id: null }], plan_task_id: 3 });
+  assert.equal(page.isHiddenByOwner(run("done"), 5), true);
+  assert.equal(page.isHiddenByOwner(run("running"), 5), false);
+  assert.equal(page.isHiddenByOwner({ ...run("done"), items: [], plan_task_id: null }, 5), false, "nobody knows how old it is");
+});
+
+test("the line above the field counts what cannot be seen, and leads to it", () => {
+  const seen = { "turn:1": 0, "turn:2": -1, "turn:3": -1 };
+  let items = [];
+  const looked = [];
+  const { page, texts } = pageParts([...BASICS, "waitingLine", "lookAtWaiting"], {
+    state: { lang: "en" }, waitingItems: () => items, currentChatKey: () => "bot:jeo", answerPlace: (item) => `turn:${item.id}`, placeInThread: (node) => seen[node],
+    botName: (slug) => slug, chatInfo: () => ({ session: null }), openChat: (key, id) => looked.push(`${key} ${id}`), openPopup: (name) => looked.push(name),
+    lookHere: (item) => looked.push(`here ${item.id}`), dom: {}
+  });
+  const item = (id, key = "bot:jeo") => ({ id, key, kind: "task", face: key.slice(4), title: `q${id}`, run: "" });
+  const line = () => { const now = page.waitingLine(); if (now) now.look(); return now && now.text; };
+  assert.equal(line(), null);
+  items = [item(1), { ...item(9), kind: "skill" }];
+  assert.equal(line(), null, "it is in sight");
+  items = [item(2), item(3)];
+  assert.equal(line(), texts.waitHere);
+  items = [item(1), item(2), item(7, "bot:tok")];
+  assert.equal(line(), "tok: q7", "one of this chat is in sight, so the line leads to the other chat");
+  items = [item(2), item(7, "bot:tok")];
+  assert.equal(line(), "2 waiting · tok: q7", "both are out of sight");
+  assert.deepEqual(looked, ["here 2", "bot:tok turn:7", "activity"]);
 });
 
 test("the time stands once for messages less than ten minutes apart, and at every new day", () => {
@@ -362,6 +428,26 @@ test("after a new live connection the open chat asks again, and a gap is never h
   state.tasksById.set(30, oldTask(30));
   state.tasksById.set(31, oldTask(31, { state: "needs_confirm" }));
   assert.deepEqual(ids(), [31, 40], "what is older waits for its page, except a question");
+  // It was answered: the message goes on to its end and does not stand there as "Working" for ever.
+  state.tasksById.set(31, oldTask(31, { state: "running" }));
+  assert.equal(page.historyOf("sess-old").tasks.get(31).state, "running");
+  state.tasksById.set(31, oldTask(31, { result_text: "here it is" }));
+  assert.equal(page.historyOf("sess-old").tasks.get(31).result_text, "here it is");
+});
+
+test("a question that was answered elsewhere while the connection was down does not stay", async () => {
+  const { page, state } = historyPage([
+    answer([oldTask(40)], [], `${clock(40)}~t40`), answer([oldTask(41), oldTask(40)], [], `${clock(40)}~t40`)
+  ]);
+  state.tasksById.set(31, oldTask(31, { state: "needs_confirm" }));
+  await page.loadConversation("sess-old");
+  const ids = () => [...page.historyOf("sess-old").tasks.keys()].sort((a, b) => a - b);
+  assert.deepEqual(ids(), [31, 40]);
+  // The new connection does not name it any more, and it is older than the newest page.
+  page.applySnapshot({ tasks: [oldTask(41), oldTask(40)] }, true);
+  state.sseSource = { id: 2 };
+  await page.loadConversation("sess-old");
+  assert.deepEqual([ids(), page.historyOf("sess-old").more], [[40, 41], true]);
 });
 
 test("messages that did not come are never shown as an empty conversation", async () => {

@@ -116,7 +116,8 @@
     } else openPopup("newbot");
   }
 
+  /* The button says "write now", so the field gets the focus on a phone as well. */
   function openChatWith(slug) {
     if (slug) openChat(chatKey("bot", slug));
-    else showChat(function () { dom.promptInput.focus(); });
+    showChat(function () { dom.promptInput.focus(); });
   }
