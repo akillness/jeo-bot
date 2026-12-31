@@ -1,175 +1,168 @@
+  /* --- The lists Model and Thinking time of the menu "plus" --- */
+  const PROFILE_NAMES = new Map([
+    ["fast", "modelFast"], ["coding", "modelCoding"], ["reasoning", "modelReasoning"], ["cheap", "modelCheap"], ["local", "modelLocal"]
+  ]);
+
+  function isAutoMode(mode) {
+    return !mode || mode === "auto" || mode === "router:default";
+  }
+
+  /* One model for every message. With such a choice the team does not help. */
+  function isFixedMode(mode) {
+    return /^(pinned|agent):/.test(safeStr(mode));
+  }
+
+  function connectedAgents() {
+    const all = state.agents && Array.isArray(state.agents.agents) ? state.agents.agents : [];
+    return all.filter(function (agent) { return agent && agent.logged_in === true; });
+  }
+
+  /* What a person calls it: "agent:codex/gpt-5.4" is "GPT-5.4". A word without a name stays as it is. */
+  function modeName(mode) {
+    if (isAutoMode(mode)) return t("modelAuto");
+    const kind = mode.slice(0, mode.indexOf(":"));
+    const rest = mode.slice(mode.indexOf(":") + 1);
+    if (kind === "router") return PROFILE_NAMES.has(rest) ? t(PROFILE_NAMES.get(rest)) : rest;
+    const model = rest.indexOf("/") < 0 ? "" : rest.slice(rest.indexOf("/") + 1);
+    if (kind !== "agent") return model || rest;
+    const agent = connectedAgents().find(function (a) { return a.agent === rest.split("/")[0]; });
+    const known = agent && (agent.models || []).find(function (m) { return m && m.id === model; });
+    return known ? known.display_name || model : model || (agent && agent.display_name) || rest;
+  }
+
+  function levelName(level) {
+    const key = "think" + level.charAt(0).toUpperCase() + level.slice(1);
+    return t(key) === key ? level : t(key);
+  }
+
+  /* Without a router every message with "Fast" or "Coding" fails, and so does a real "Automatic". That
+     is so for everybody who connected an AI on the page and never ran the setup in the terminal. */
+  function hasRouter() {
+    return !(state.router && state.router.configured === false);
+  }
+
+  /* Every choice but the first: by purpose, then the models of each AI that is connected. `coding`: with
+     the agents that only change files. */
+  function modeGroups(coding) {
+    const seen = new Set();
+    const groups = [];
+    const addGroup = function (label, options) {
+      const names = new Set();
+      const fresh = options.filter(function (option) {
+        if (seen.has(option[0])) return false;
+        seen.add(option[0]);
+        return true;
+      }).map(function (option) {
+        const name = names.has(option[1]) ? option[1] + " (" + option[0].slice(option[0].indexOf("/") + 1) + ")" : option[1];
+        names.add(name);
+        return [option[0], name];
+      });
+      if (fresh.length > 0) groups.push({ label: label, options: fresh });
+    };
+    const profiles = !hasRouter() ? [] : (state.profiles.length > 0 ? state.profiles : DEFAULT_PROFILES);
+    const routes = (state.router && Array.isArray(state.router.routes) ? state.router.routes : []).filter(function (r) {
+      return r && r.enabled !== false && r.provider && r.model;
+    });
+    const routesOf = function (provider) {
+      return routes.filter(function (r) { return r.provider === provider; }).map(function (r) { return "pinned:" + r.provider + "/" + r.model; });
+    };
+    addGroup(t("groupProfiles"), profiles.filter(function (name) { return name !== "default"; }).map(function (name) {
+      return ["router:" + name, modeName("router:" + name)];
+    }));
+    connectedAgents().forEach(function (agent) {
+      if (!coding && agent.supports_chat === false) return;
+      const models = (agent.models || []).filter(function (m) { return m && m.available && m.id; });
+      const ids = models.map(function (m) { return m.id; });
+      addGroup(agent.display_name || agent.agent, models.map(function (m) {
+        return ["agent:" + agent.agent + "/" + m.id, m.display_name || m.id];
+      }).concat(routesOf(agent.agent + "-cli").map(function (mode) {
+        return [mode, modeName(mode)];
+      }).filter(function (option) { return ids.indexOf(option[1]) < 0; })));
+    });
+    (Array.isArray(state.apiProviders) ? state.apiProviders : []).forEach(function (api) {
+      if (!api || api.available !== true || !api.provider) return;
+      const models = Array.isArray(api.models) && api.models.length > 0 ? api.models : [api.default_model];
+      addGroup(api.display_name || api.provider, models.map(safeStr).filter(Boolean).map(function (id) {
+        return "pinned:" + api.provider + "/" + id;
+      }).concat(routesOf(api.provider)).map(function (mode) { return [mode, modeName(mode)]; }));
+    });
+    return groups;
+  }
+
+  /* What is chosen for the open chat; "" means "as the bot is set". A stored conversation keeps it on
+     the server. The first conversation of a bot and a new one have no such place: there it stands
+     beside the typed text. */
+  function chosenOptions() {
+    const sess = getActiveSession();
+    const kept = sess ? { mode: sess.mode, thinking: sess.thinking } : draftOf(currentChatKey());
+    const bot = getSelectedBotObj();
+    const own = { mode: safeStr(kept.mode), thinking: safeStr(kept.thinking) };
+    // For the server "auto" is the setting of the bot.
+    if (own.mode === "auto" || (own.mode === "router:default" && isAutoMode(bot && bot.execution_mode))) own.mode = "";
+    if (own.thinking === "auto" && botThinking(bot) === "auto") own.thinking = "";
+    return own;
+  }
+
+  function botThinking(bot) {
+    return safeStr(bot && bot.effective_thinking) || safeStr(state.router && state.router.default_thinking) || "auto";
+  }
+
+  function addOptions(box, options) {
+    options.forEach(function (option) {
+      const node = el("option", "", option[1]);
+      node.value = option[0];
+      box.appendChild(node);
+    });
+  }
+
+  /* Draws the list again when it has other entries, but never under the finger: an open list would
+     close. Only what is chosen has to be in it. `sigName`: "" in the state of the page means that it
+     must be drawn. */
+  function fillSelect(select, sigName, first, groups, last, value) {
+    const sig = JSON.stringify([first, groups, last]);
+    const used = isPage("plus") && (document.activeElement === select || state.pressedTarget === select);
+    const missing = value !== null && !Array.from(select.options).some(function (option) { return option.value === value; });
+    if (state[sigName] !== sig && (!used || missing)) {
+      state[sigName] = sig;
+      clearNode(select);
+      addOptions(select, first);
+      groups.forEach(function (group) {
+        const box = el("optgroup");
+        box.setAttribute("label", group.label);
+        addOptions(box, group.options);
+        select.appendChild(box);
+      });
+      addOptions(select, last);
+    }
+    if (value !== null) select.value = value;
+  }
+
   function syncSelectors() {
     const bot = getSelectedBotObj();
-    const sess = getComposerSession();
+    const own = chosenOptions();
+    const asSet = function (value) { return bot ? tf("plusAsSet", { bot: botName(bot.slug), value: value }) : value; };
+
     const botMode = bot ? safeStr(bot.execution_mode) : "";
-    const currentMode = composerMode();
-
-    const profiles = state.profiles.length > 0 ? state.profiles : DEFAULT_PROFILES;
-    const loggedInAgents = (state.agents && Array.isArray(state.agents.agents))
-      ? state.agents.agents.filter(function (a) { return a && a.logged_in === true; })
-      : [];
-    const availApiProviders = Array.isArray(state.apiProviders)
-      ? state.apiProviders.filter(function (p) { return p && p.available === true && p.provider; })
-      : [];
-    const routes = (state.router && Array.isArray(state.router.routes))
-      ? state.router.routes.filter(function (r) { return r && r.enabled !== false && r.provider && r.model; })
-      : [];
-    const agentsModePart = loggedInAgents.map(function (a) {
-      const ms = Array.isArray(a.models) ? a.models.filter(function (m) { return m && m.available; }) : [];
-      return a.agent + ":" + (a.supports_chat === false ? "nc:" : "c:") + ms.map(function (m) { return m.id + "[" + safeStr(m.source) + "]"; }).join("+");
-    }).join(";");
-    const apiModePart = availApiProviders.map(function (p) {
-      const ms = Array.isArray(p.models) ? p.models : [];
-      return p.provider + ":" + safeStr(p.kind) + ":" + safeStr(p.auth_source) + ":" + ms.join("+");
-    }).join(";");
-    const modeSig = state.lang + "|" + state.composerRole + "|" + profiles.join(",") + "|" + agentsModePart + "|" + apiModePart + "|" +
-      routes.map(function (r) { return r.provider + "/" + r.model + ":" + safeStr(r.cost_tier); }).join(",") +
-      "|" + currentMode + "|" + (sess ? "session:" + botMode : "");
-
-    if (modeSig !== state.modeSelectSig) {
-      state.modeSelectSig = modeSig;
-      clearNode(dom.modeSelect);
-      const seen = new Set();
-      if (sess) {
-        const inheritMode = el("option", "", t("thinkingInheritPrefix") + (botMode || "auto") + ")");
-        inheritMode.value = "";
-        dom.modeSelect.appendChild(inheritMode);
-      }
-
-      const grpProfiles = el("optgroup");
-      grpProfiles.setAttribute("label", t("groupProfiles"));
-      for (let i = 0; i < profiles.length; i += 1) {
-        const val = "router:" + profiles[i];
-        if (!seen.has(val)) {
-          seen.add(val);
-          const opt = el("option", "", val);
-          opt.value = val;
-          grpProfiles.appendChild(opt);
-        }
-      }
-      dom.modeSelect.appendChild(grpProfiles);
-
-      if (loggedInAgents.length > 0) {
-        const grpAgents = el("optgroup");
-        grpAgents.setAttribute("label", t("groupAgents"));
-        let agentOpts = 0;
-        for (let i = 0; i < loggedInAgents.length; i += 1) {
-          const ag = loggedInAgents[i];
-          if (state.composerRole !== "coding" && ag.supports_chat === false) continue;
-          const models = Array.isArray(ag.models) ? ag.models : [];
-          for (let j = 0; j < models.length; j += 1) {
-            const m = models[j];
-            if (!m || !m.available || !m.id) continue;
-            const val = "agent:" + ag.agent + "/" + m.id;
-            if (!seen.has(val)) {
-              seen.add(val);
-              const srcTag = m.source === "discovered" ? t("agentsDiscoveredTag") : t("agentsCatalogTag");
-              const opt = el("option", "", ag.agent + " / " + m.id + " [" + srcTag + "]");
-              opt.value = val;
-              grpAgents.appendChild(opt);
-              agentOpts += 1;
-            }
-          }
-        }
-        if (agentOpts > 0) dom.modeSelect.appendChild(grpAgents);
-      }
-
-      if (availApiProviders.length > 0) {
-        const grpApi = el("optgroup");
-        grpApi.setAttribute("label", t("groupApiModels"));
-        let apiOpts = 0;
-        for (let i = 0; i < availApiProviders.length; i += 1) {
-          const ap = availApiProviders[i];
-          const models = Array.isArray(ap.models) && ap.models.length > 0 ? ap.models : [ap.default_model];
-          const tag = ap.kind === "local" ? t("providersLocalBadge") : t("providersApiBadge");
-          for (let j = 0; j < models.length; j += 1) {
-            const mId = safeStr(models[j]);
-            if (!mId) continue;
-            const val = "pinned:" + ap.provider + "/" + mId;
-            if (!seen.has(val)) {
-              seen.add(val);
-              const opt = el("option", "", ap.provider + " / " + mId + " [" + tag + "]");
-              opt.value = val;
-              grpApi.appendChild(opt);
-              apiOpts += 1;
-            }
-          }
-        }
-        if (apiOpts > 0) dom.modeSelect.appendChild(grpApi);
-      }
-
-      if (routes.length > 0) {
-        const grpRoutes = el("optgroup");
-        grpRoutes.setAttribute("label", t("groupRoutes"));
-        let routeOpts = 0;
-        for (let i = 0; i < routes.length; i += 1) {
-          const r = routes[i];
-          if (state.composerRole !== "coding" && r.provider === "opencode-cli") continue;
-          const val = "pinned:" + r.provider + "/" + r.model;
-          if (!seen.has(val)) {
-            seen.add(val);
-            const suffix = r.cost_tier ? " (" + r.cost_tier + ")" : "";
-            const opt = el("option", "", val + suffix);
-            opt.value = val;
-            grpRoutes.appendChild(opt);
-            routeOpts += 1;
-          }
-        }
-        if (routeOpts > 0) dom.modeSelect.appendChild(grpRoutes);
-      }
-
-      const grpPresets = el("optgroup");
-      grpPresets.setAttribute("label", t("groupPresets"));
-      let presetAdded = 0;
-      for (let i = 0; i < COMMON_PINNED_PRESETS.length; i += 1) {
-        const val = "pinned:" + COMMON_PINNED_PRESETS[i];
-        if (!seen.has(val)) {
-          seen.add(val);
-          const opt = el("option", "", val);
-          opt.value = val;
-          grpPresets.appendChild(opt);
-          presetAdded += 1;
-        }
-      }
-      if (presetAdded > 0) dom.modeSelect.appendChild(grpPresets);
-
-      if (currentMode && !seen.has(currentMode)) {
-        const grpCurrent = el("optgroup");
-        grpCurrent.setAttribute("label", t("groupCurrent"));
-        const opt = el("option", "", currentMode);
-        opt.value = currentMode;
-        grpCurrent.appendChild(opt);
-        dom.modeSelect.appendChild(grpCurrent);
-      }
-
-      const customOpt = el("option", "", t("customPinnedOption"));
-      customOpt.value = CUSTOM_PINNED_VALUE;
-      dom.modeSelect.appendChild(customOpt);
+    const modes = [["", isAutoMode(botMode) ? t("modelAuto") : asSet(modeName(botMode))]];
+    if (!isAutoMode(botMode) && hasRouter()) modes.push(["router:default", t("modelAuto")]);
+    const groups = modeGroups(state.composerRole === "coding");
+    const listed = modes.concat.apply(modes, groups.map(function (group) { return group.options; }));
+    // Its AI may not be connected any more, or it was typed under "Other model".
+    if (!listed.some(function (option) { return option[0] === own.mode; })) {
+      groups.push({ label: t("groupCurrent"), options: [[own.mode, modeName(own.mode)]] });
     }
+    fillSelect(dom.modeSelect, "modeSelectSig", modes, groups, [[CUSTOM_PINNED_VALUE, t("modelOther")]], state.customPinnedOpen ? null : own.mode);
 
-    if (!state.customPinnedOpen && (currentMode || sess)) {
-      dom.modeSelect.value = currentMode;
-    }
+    const botLevel = botThinking(bot);
+    const levels = (state.thinkingLevels.length > 0 ? state.thinkingLevels : DEFAULT_THINKING).filter(function (level) {
+      return level !== "auto" || botLevel !== "auto";
+    });
+    if (own.thinking && levels.indexOf(own.thinking) < 0) levels.push(own.thinking);
+    fillSelect(dom.thinkingSelect, "thinkingSelectSig", [["", botLevel === "auto" ? t("thinkAuto") : asSet(levelName(botLevel))]], [], levels.map(function (level) {
+      return [level, levelName(level)];
+    }), own.thinking);
 
-    const levels = state.thinkingLevels.length > 0 ? state.thinkingLevels : DEFAULT_THINKING;
-    const inheritedLevel = (bot && (sess || !bot.thinking) && bot.effective_thinking)
-      ? bot.effective_thinking
-      : ((state.router && state.router.default_thinking) ? state.router.default_thinking : "auto");
-    const thinkSig = state.lang + "|" + inheritedLevel + "|" + levels.join(",");
-    if (thinkSig !== state.thinkingSelectSig) {
-      state.thinkingSelectSig = thinkSig;
-      clearNode(dom.thinkingSelect);
-      const inheritOpt = el("option", "", t("thinkingInheritPrefix") + inheritedLevel + ")");
-      inheritOpt.value = "";
-      dom.thinkingSelect.appendChild(inheritOpt);
-      for (let i = 0; i < levels.length; i += 1) {
-        const opt = el("option", "", levels[i]);
-        opt.value = levels[i];
-        dom.thinkingSelect.appendChild(opt);
-      }
-    }
-    const ownThinking = sess ? sess.thinking : (bot && bot.thinking);
-    dom.thinkingSelect.value = ownThinking || "";
+    const sess = getActiveSession();
     const readOnly = Boolean(sess && sess.status === "archived");
     dom.modeSelect.disabled = !bot || readOnly;
     dom.thinkingSelect.disabled = !bot || readOnly;

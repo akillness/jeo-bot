@@ -40,10 +40,13 @@
   flex-shrink: 0;
 }
 
+/* On a small screen many chips scroll in themselves, so the messages stay in sight. */
 .composer-chips {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  max-height: 25vh;
+  overflow-y: auto;
 }
 
 .chip {
@@ -52,7 +55,8 @@
   max-width: 100%;
   min-height: 34px;
   padding-left: 14px;
-  border-radius: var(--radius-pill);
+  /* Also with two lines it is no egg. */
+  border-radius: 17px;
   background: var(--accent-soft);
   color: var(--accent-on-soft);
   font-size: 13.5px;
@@ -65,11 +69,35 @@
   color: var(--confirm);
 }
 
-.chip-text {
+/* Who answers goes into a second line when both do not fit. */
+.chip-words {
+  display: flex;
+  flex-wrap: wrap;
   min-width: 0;
+  padding-block: 5px;
+  line-height: 1.4;
+}
+
+.chip-text {
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* That files change, or that everybody can read it, stands at the end in Korean. */
+.chip.is-files .chip-text,
+.chip.is-post .chip-text {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* This is never cut, however long the name of the bot is. */
+.chip-more {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-weight: 400;
 }
 
 .chip-off {
@@ -89,6 +117,26 @@
 .chip-off .svg-icon {
   width: 15px;
   height: 15px;
+}
+
+/* Why a message is not sent yet */
+.send-note {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 34px;
+  padding-left: 14px;
+  font-size: 13.5px;
+  color: var(--text-secondary);
+}
+
+.send-note.is-bad {
+  color: var(--err);
+}
+
+.send-note .btn {
+  border-radius: var(--radius-pill);
 }
 
 .composer-form {
@@ -156,6 +204,16 @@
   border-radius: 22px;
 }
 
+/* Everybody in the channel reads what this button sends. */
+.send-btn.is-post {
+  background: var(--confirm);
+  color: var(--confirm-ink);
+}
+
+.send-btn.is-busy {
+  opacity: 0.6;
+}
+
 /* The menu "plus" */
 .plus-page {
   gap: 6px;
@@ -166,6 +224,13 @@
   margin-top: 8px;
   padding-top: 12px;
   border-top: 1px solid var(--border);
+}
+
+/* In a group there is only one part. */
+.plus-page > .menu-group-title[hidden] ~ .menu-group-title {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
 }
 
 .plus-slot:empty {
@@ -186,6 +251,7 @@
 }
 
 .plus-name .field-label,
+.plus-label,
 .plus-switch-label {
   font-size: 15px;
   font-weight: 400;
@@ -202,6 +268,57 @@
   display: flex;
   align-items: center;
   min-height: 40px;
+}
+
+.plus-label {
+  margin: 0;
+}
+
+/* What a list means here: a line, a button, or both */
+.plus-field .plus-slot {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.plus-field .plus-slot:empty {
+  display: none;
+}
+
+.plus-slot .btn {
+  max-width: 100%;
+  border-radius: 22px;
+  white-space: normal;
+}
+
+.plus-missing {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding-block: 8px;
+}
+
+/* Rows that leave the menu */
+.plus-rows {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.plus-rows .menu-row {
+  padding-inline: 0;
+}
+
+.plus-rows .form-hint {
+  padding: 0 0 6px 31px;
+}
+
+.plus-page .msg-error {
+  margin-top: 0;
+  font-family: inherit;
 }
 
 /* A click anywhere in the row switches it, except on the "i". */
@@ -243,9 +360,78 @@
   padding: 0 0 6px;
 }
 
+.coding-workspace-bar .field-label {
+  font-size: 13.5px;
+  font-weight: 400;
+}
+
 .coding-workspace-input {
   width: 100%;
   min-height: 40px;
+}
+
+/* The plan of a test: a message and its answer, below the other ones */
+.thread-container > .coding-plan-card {
+  max-width: none;
+  padding: 0 0 6px;
+  border: 0;
+  background: none;
+  gap: 8px;
+}
+
+.thread-container > .coding-plan-card[hidden] {
+  display: none;
+}
+
+/* Then something was said, so the empty conversation makes room. */
+.thread-container:has(> .coding-plan-card:not([hidden])) {
+  min-height: 0;
+}
+
+.thread-container:has(> .coding-plan-card:not([hidden])) > .thread-list:has(.chat-empty) {
+  display: none;
+}
+
+.plan-done {
+  margin: 0;
+  font-weight: 600;
+}
+
+.plan-facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 2px 12px;
+  margin: 8px 0 0;
+  font-size: 14px;
+}
+
+.plan-facts dt {
+  color: var(--text-muted);
+}
+
+.plan-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The closed line is as high as a finger. It needs no more room below it. */
+.plan-fold {
+  margin: 4px 0 -8px;
+}
+
+.plan-fold[open] {
+  margin-bottom: 0;
+}
+
+.plan-fold .code-block {
+  margin: 0;
+}
+
+.plan-receipt {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
 }
 
 @media (max-width: 1023px) {
@@ -273,6 +459,11 @@
 
   .plus-switch {
     min-height: 48px;
+  }
+
+  .send-note .btn,
+  .plus-slot .btn {
+    min-height: 44px;
   }
 
   .plus-field .select-input,
