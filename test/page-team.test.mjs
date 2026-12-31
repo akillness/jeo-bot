@@ -399,3 +399,16 @@ test("only the owner gets what adds to the team", () => {
     assert.equal(Boolean(page.makeChips("words", "Words", ["mail"], 8, "Add", () => {}).action("words:add")), isOwner);
   }
 });
+
+test("a bot that cannot be loaded says why, with a button to try again", async () => {
+  const body = new FakeNode("div");
+  const again = [];
+  const { page, texts } = pageParts([...BASICS, "loadBotEditor"], {
+    botEditor: { seq: 0, kept: new Map() }, byId: () => body, openBotEditor: (...args) => again.push(args),
+    apiFetch: async () => ({ ok: false, status: 500, data: { error: "The file cannot be read" } }), extractErrMsg: (data) => data.error
+  });
+  assert.equal(await page.loadBotEditor("tok"), false);
+  assert.equal(body.textContent, "The file cannot be read" + texts.teamRetry);
+  body.action("bot-edit-retry").click();
+  assert.deepEqual(again, [["tok", "name"]]);
+});

@@ -57,8 +57,10 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
     if (!res.ok) {
       clearNode(body);
+      const why = el("p", "msg-error", extractErrMsg(res.data, res.status));
+      why.setAttribute("role", "alert");
+      body.appendChild(why);
       body.appendChild(makeButton("bot-edit-retry", "btn-ghost btn-sm team-inline-btn", t("teamRetry"), function () { openBotEditor(slug, "name"); }));
-      showEditorError(extractErrMsg(res.data, res.status));
       return false;
     }
     const d = res.data;
@@ -184,9 +186,10 @@
     body.appendChild(faces);
 
     const soul = makeText(act + "soul", d.soul, 100000, "", function (v) { editBot("soul", v); }, 8);
-    soul.readOnly = !botEditor.detail.soul_editable;
+    const locked = !botEditor.detail.soul_editable;
+    soul.readOnly = locked || !state.isOwner;
     soul.classList.add("team-soul");
-    body.appendChild(makeField(t("botEditSoul"), soul, soul.readOnly ? "botEditSoulLocked" : "botEditSoulHint"));
+    body.appendChild(makeField(t("botEditSoul"), soul, locked ? "botEditSoulLocked" : "botEditSoulHint"));
 
     const mode = makeSelect(act + "mode", [["auto", t("botEditModeAuto")]], "auto", function (v) { editBot("mode", v); });
     copyModeOptions(mode, d.mode);
@@ -352,7 +355,9 @@
   }
 
   PAGES.botedit = {
-    size: "page", node: "bot-editor", foot: "bot-editor-bar", marks: [], looks: true,
+    size: "page", node: "bot-editor", foot: "bot-editor-bar", marks: [],
+    // The long text can only be scrolled while its field is on. It is read-only there.
+    looks: /^bot-edit:soul$/,
     title: function (slug) { return tf("pageBotEdit", { bot: botName(slug) }); },
     // Back to the editor of one bot after the editor of another one was open.
     draw: function (slug) { if (botEditor.slug !== slug) openBotEditor(slug); },

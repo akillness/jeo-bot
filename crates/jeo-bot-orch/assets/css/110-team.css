@@ -108,9 +108,17 @@
   min-height: 34px;
 }
 
-.team-field .msg-error {
-  margin-top: 0;
+.team-field .msg-error,
+.team-run .msg-error,
+.bot-editor-form .msg-error {
+  margin: 0;
   font-family: inherit;
+  font-size: 13px;
+}
+
+.team-run .msg-error .btn {
+  display: flex;
+  margin-top: 8px;
 }
 
 /* A number needs no whole line. */
@@ -775,7 +783,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 8px;
-  margin-top: 2px;
+  margin-top: 8px;
   font-size: 13px;
   color: var(--text-muted);
 }
@@ -894,10 +902,25 @@
   font-size: 14px;
 }
 
+.team-group-head strong {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The faces of a group overlap a little, like in the list of chats. */
 .team-faces {
   display: flex;
-  flex: 1 1 auto;
-  gap: 3px;
+  flex-shrink: 0;
+  padding-left: 8px;
+}
+
+.team-faces .bot-avatar {
+  margin-left: -8px;
+  border: 2px solid var(--bg-surface);
+  box-sizing: content-box;
+  width: 24px;
+  height: 24px;
 }
 
 .team-checks,
@@ -1011,6 +1034,10 @@
     word-break: keep-all;
     overflow-wrap: anywhere;
   }
+
+  .team-step:last-child .team-step-value {
+    margin-right: 0;
+  }
 }
 
 /* Big enough for a finger */
@@ -1038,7 +1065,8 @@
     padding-block: 5px;
   }
 
-  .team-arrow {
+  .team-arrow,
+  .team-target .btn {
     min-width: 44px;
   }
 
