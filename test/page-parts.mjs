@@ -10,12 +10,17 @@ const PARTS = { "app.js": "app/", "app.css": "css/" };
 // Git on Windows may check the files out with CRLF.
 const read = (path) => readFileSync(new URL(path, ASSETS), "utf8").replaceAll("\r\n", "\n");
 
+/* The parts of a file by their names. macOS may leave a .DS_Store there. */
+const partsOf = (folder) => readdirSync(new URL(folder, ASSETS)).filter((file) => !file.startsWith(".")).sort().map((file) => folder + file);
+
 export function asset(name) {
-  const folder = PARTS[name];
-  if (!folder) return read(name);
-  // macOS may leave a .DS_Store there.
-  const files = readdirSync(new URL(folder, ASSETS)).filter((file) => !file.startsWith("."));
-  return files.sort().map((file) => read(folder + file)).join("");
+  return PARTS[name] ? partsOf(PARTS[name]).map(read).join("") : read(name);
+}
+
+/* The part in which the letter `at` of a joined file stands. */
+export function partAt(name, at) {
+  let end = 0;
+  return PARTS[name] ? partsOf(PARTS[name]).find((part) => (end += read(part).length) > at) : name;
 }
 
 /* Just enough of a DOM node to build a card, read it and press its buttons. */
@@ -41,6 +46,7 @@ export class FakeNode {
     return node;
   }
   replaceChild(node, old) {
+    node.parentNode?.removeChild(node);
     node.parentNode = this;
     this.children[this.children.indexOf(old)] = node;
     old.parentNode = null;
@@ -53,6 +59,9 @@ export class FakeNode {
   getAttribute(name) { return this.attributes[name] ?? null; }
   removeAttribute(name) { delete this.attributes[name]; }
   insertBefore(node, next) {
+    if (next === node) return node;
+    // A node stands in one place: when it is moved it leaves the old one.
+    node.parentNode?.removeChild(node);
     node.parentNode = this;
     this.children.splice(next ? this.children.indexOf(next) : this.children.length, 0, node);
     return node;

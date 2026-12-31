@@ -5,7 +5,7 @@
     const waiting = waitingItems().length;
     setNavBadge(dom.navTasksBadge, waiting, tf("rowWaits", { n: waiting }));
     // Edits of the team that are not saved wait behind Settings.
-    dom.navSettingsBadge.hidden = !isTeamDirty();
+    dom.navSettingsBadge.hidden = !(isTeamDirty() || isAnyBotDirty());
     dom.navSettingsBadge.className = "nav-badge is-dot";
     dom.navSettingsBadge.setAttribute("aria-label", t("notSaved"));
     dom.navSettingsBadge.title = t("notSaved");

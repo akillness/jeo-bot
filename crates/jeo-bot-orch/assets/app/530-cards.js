@@ -1,20 +1,3 @@
-  /* Page "status": what runs, in numbers. */
-  function renderKpiTiles() {
-    const orch = state.orch || {};
-    const backendName = safeStr(orch.resolved || orch.configured || "headless");
-    const backendAvail = orch.tmux_available ? t("kpiAvailable") : (backendName === "headless" ? t("kpiAvailable") : t("kpiUnavailable"));
-    const listenerCount = state.channels.filter(function (ch) { return ch.listener && ch.listener.running; }).length;
-    const ex = state.executor || { enabled: false, dry_run: false };
-    const exLabel = !ex.enabled ? t("execObserver") : (ex.dry_run ? t("execDryRun") : t("execLive"));
-
-    clearNode(dom.sessionsKpiBar);
-    dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiBackend"), backendName, backendAvail, orch.tmux_available ? "is-ok" : "is-accent", true));
-    dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiBots"), state.bots.length, "", ""));
-    dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiListeners"), listenerCount, tf("kpiChannels", { n: state.channels.length }), listenerCount > 0 ? "is-ok" : ""));
-    dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiRooms"), state.rooms.length, "", state.rooms.length > 0 ? "is-accent" : ""));
-    dom.sessionsKpiBar.appendChild(makeStatCard(t("kpiExecutor"), exLabel, "", ex.enabled && !ex.dry_run ? "is-ok" : "", true));
-  }
-
   /* The row in the list of chats that a stored conversation belongs to. When its group or channel was
      removed it is found at the bot, which cannot be removed before it is deleted. */
   function rowOfSession(s) {

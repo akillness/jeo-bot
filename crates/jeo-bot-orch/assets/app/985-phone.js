@@ -731,7 +731,8 @@
   const PHONE_ALARMS = ["funnel_on", "unsafe_forward"];
 
   function phoneStep(view, data, vars, add) {
-    if (view === "ready") add("art", "", function () { return makeArt("phone", 360, 203); });
+    // Before the first use. Later the page is about something else.
+    if (["not_installed", "not_running", "off", "signed_out", "ready"].indexOf(view) >= 0) add("art", "", function () { return makeArt("phone", 360, 203); });
     if (phoneUi.left) {
       add("left", phoneUi.left.command, function () {
         const box = el("div", "phone-part");

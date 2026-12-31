@@ -285,7 +285,7 @@
         if (why) { showToast(why, "warn"); return; }
         onceWith(async function () {
           const id = await ensureChannelSession(ch.name);
-          return Boolean(id) && dispatchSession(id, "", "poll_once");
+          return Boolean(id) && pollChannelOnce(id);
         });
       });
       list.appendChild(look);
