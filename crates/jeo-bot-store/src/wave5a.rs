@@ -101,6 +101,24 @@ CREATE INDEX IF NOT EXISTS idx_space_files_space_updated
     ON space_files(space_slug, updated_at DESC);
 ";
 
+/// R2-M6: Unicode case-folding for cross-filesystem collision checks (APFS folds Unicode,
+/// including `é`/`É` and sharp-s `ß`/`ẞ` -> `"ss"`).
+pub fn unicode_case_fold_path(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            'ß' | 'ẞ' => out.push_str("ss"),
+            'İ' | 'ı' => out.push('i'),
+            _ => {
+                for lc in c.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn row_to_peer_token(row: &Row<'_>) -> rusqlite::Result<PeerTokenRecord> {
     let role_s: String = row.get(2)?;
     let role = PeerRole::from_str(&role_s).map_err(|_| {
@@ -330,6 +348,26 @@ impl StateDb {
             params![id, status, ts],
         )?;
         Ok(n > 0)
+    }
+
+    pub fn count_pending_peer_capture_requests(
+        &self,
+        peer_id: Option<&str>,
+    ) -> Result<usize, StoreError> {
+        let count: i64 = if let Some(pid) = peer_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.conn.query_row(
+                "SELECT COUNT(*) FROM peer_capture_requests WHERE status = 'pending' AND peer_id = ?1",
+                params![pid],
+                |r| r.get(0),
+            )?
+        } else {
+            self.conn.query_row(
+                "SELECT COUNT(*) FROM peer_capture_requests WHERE status = 'pending'",
+                [],
+                |r| r.get(0),
+            )?
+        };
+        Ok(count.max(0) as usize)
     }
 
     // ---------- Artifact Builder ----------
@@ -667,16 +705,19 @@ impl StateDb {
         space_slug: &str,
         rel_path: &str,
     ) -> Result<Option<String>, StoreError> {
-        Ok(self
+        // R2-M6: Unicode case-fold in Rust (SQLite LOWER() is ASCII-only while APFS folds Unicode).
+        let target_folded = unicode_case_fold_path(rel_path);
+        let mut stmt = self
             .conn
-            .query_row(
-                "SELECT rel_path FROM space_files
-                 WHERE space_slug = ?1 AND LOWER(rel_path) = LOWER(?2) AND rel_path != ?2
-                 LIMIT 1",
-                params![space_slug, rel_path],
-                |r| r.get(0),
-            )
-            .optional()?)
+            .prepare("SELECT rel_path FROM space_files WHERE space_slug = ?1")?;
+        let rows = stmt.query_map(params![space_slug], |r| r.get::<_, String>(0))?;
+        for r in rows {
+            let existing = r?;
+            if existing != rel_path && unicode_case_fold_path(&existing) == target_folded {
+                return Ok(Some(existing));
+            }
+        }
+        Ok(None)
     }
 
     pub fn delete_space_file(&self, space_slug: &str, rel_path: &str) -> Result<bool, StoreError> {
@@ -846,6 +887,55 @@ mod tests {
             .is_some());
         drop(v9_db);
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave5a_pass3_r2_l4_and_m6_store_regressions() {
+        // R2-M6: Unicode case-folding matches accented and sharp-s variants.
+        assert_eq!(
+            unicode_case_fold_path("é노트.txt"),
+            unicode_case_fold_path("É노트.txt")
+        );
+        assert_eq!(
+            unicode_case_fold_path("ß.txt"),
+            unicode_case_fold_path("ẞ.txt")
+        );
+        assert_ne!(
+            unicode_case_fold_path("a.txt"),
+            unicode_case_fold_path("b.txt")
+        );
+
+        // R2-L4: write_private_file succeeds through symlinked parent dir without chmodding parent,
+        // and refuses a symlinked leaf file.
+        let base = std::env::temp_dir().join(format!("jeo-r2l4-{}", crate::random_hex(6).unwrap()));
+        let real_parent = base.join("real");
+        std::fs::create_dir_all(&real_parent).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&real_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let link_parent = base.join("linkdir");
+            std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+            let out = link_parent.join("out.json");
+            crate::write_private_file(&out, b"{\"ok\":true}").unwrap();
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), "{\"ok\":true}");
+            assert_eq!(
+                std::fs::symlink_metadata(&real_parent)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755,
+                "pre-existing parent mode must remain 0755"
+            );
+            let leaf_link = base.join("leaf-link.json");
+            std::os::unix::fs::symlink(&out, &leaf_link).unwrap();
+            assert!(
+                crate::write_private_file(&leaf_link, b"nope").is_err(),
+                "symlinked leaf file must be refused"
+            );
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

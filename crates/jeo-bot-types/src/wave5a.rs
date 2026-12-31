@@ -391,6 +391,8 @@ pub struct DbEncryptionStatus {
     pub db_exists: bool,
     pub sqlcipher_compiled: bool,
     pub db_header_plaintext_sqlite: bool,
+    #[serde(default)]
+    pub kg_db_encrypted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cipher_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

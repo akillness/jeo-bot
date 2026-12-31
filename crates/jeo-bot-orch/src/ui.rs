@@ -751,6 +751,30 @@ pub(crate) fn is_allowed_host_with_public(
     }
 }
 
+fn should_set_secure_cookie(
+    ui_state: &UiServerState,
+    headers: &BTreeMap<String, String>,
+    peer_ip: &str,
+) -> bool {
+    if ui_state
+        .public_origins
+        .iter()
+        .any(|o| o.to_ascii_lowercase().starts_with("https://"))
+    {
+        return true;
+    }
+    if ui_state.trust_proxy_loopback
+        && ui_state.bound_addr.ip().is_loopback()
+        && peer_ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        && headers
+            .get("x-forwarded-proto")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    false
+}
+
 fn is_allowed_origin(origin: &str, bound_addr: SocketAddr, public_origins: &[String]) -> bool {
     let o = origin.trim();
     if o.is_empty() {
@@ -2521,8 +2545,13 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             let mut store = ui_state.sessions.lock().unwrap_or_else(|e| e.into_inner());
             store.revoke(&sid);
         }
+        let sec = if should_set_secure_cookie(ui_state, headers, peer_ip) {
+            "; Secure"
+        } else {
+            ""
+        };
         let clear_cookie =
-            format!("{UI_SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+            format!("{UI_SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict{sec}; Path=/; Max-Age=0");
         return write_ui_json_scrub(
             stream,
             200,
@@ -2682,8 +2711,13 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             &body,
             &mut ctx,
         );
+        let sec = if should_set_secure_cookie(ui_state, headers, peer_ip) {
+            "; Secure"
+        } else {
+            ""
+        };
         let clear_cookie_hdr =
-            format!("{UI_SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+            format!("{UI_SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict{sec}; Path=/; Max-Age=0");
         let mut extra_hdrs: Vec<(&str, &str)> = Vec::new();
         if crate::wave45_api::is_wave45_no_store_route(path) {
             extra_hdrs.push(("Cache-Control", "no-store"));
@@ -3067,7 +3101,13 @@ fn handle_ui_auth<R: BufRead>(
         let mut store = ui_state.sessions.lock().unwrap_or_else(|e| e.into_inner());
         store.insert(sid.clone(), csrf_token.clone());
     }
-    let set_cookie = format!("{UI_SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict; Path=/");
+    let sec = if should_set_secure_cookie(ui_state, headers, peer_ip) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let set_cookie =
+        format!("{UI_SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict{sec}; Path=/");
     write_ui_json(
         stream,
         200,
@@ -12635,7 +12675,7 @@ exit 0
                 true,
                 None,
                 200,
-                Some(3),
+                Some(10),
                 sd2,
                 false,
                 vec!["https://bot.example.com".to_string()],
@@ -12656,6 +12696,41 @@ exit 0
             ok_r.starts_with("HTTP/1.1 200 "),
             "expected 200 got: {ok_r}"
         );
+        // R2-H1: GET / with no Origin returns 200; empty Origin: header returns 403.
+        let get_root = send("GET / HTTP/1.1\r\nHost: bot.example.com\r\nConnection: close\r\n\r\n");
+        assert!(
+            get_root.starts_with("HTTP/1.1 200 "),
+            "R2-H1 GET / no Origin expected 200 got: {get_root}"
+        );
+        let empty_o = send(
+            "GET / HTTP/1.1\r\nHost: bot.example.com\r\nOrigin: \r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            empty_o.starts_with("HTTP/1.1 403 "),
+            "R2-H1 empty Origin expected 403 got: {empty_o}"
+        );
+        // R2-H1 + R2-L9: Authenticated POST with valid https:// public-origin returns 200 + Secure cookie.
+        let auth_body = format!("{{\"token\":\"{tok}\"}}");
+        let auth_ok = send(&format!(
+            "POST /api/ui/auth HTTP/1.1\r\nHost: bot.example.com\r\nOrigin: https://bot.example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{auth_body}",
+            auth_body.len()
+        ));
+        assert!(
+            auth_ok.starts_with("HTTP/1.1 200 "),
+            "R2-H1 POST auth expected 200 got: {auth_ok}"
+        );
+        assert!(
+            auth_ok.contains("; Secure;"),
+            "R2-L9 expected Secure cookie with https:// public-origin, got: {auth_ok}"
+        );
+        let auth_empty_o = send(&format!(
+            "POST /api/ui/auth HTTP/1.1\r\nHost: bot.example.com\r\nOrigin: \r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{auth_body}",
+            auth_body.len()
+        ));
+        assert!(
+            auth_empty_o.starts_with("HTTP/1.1 403 "),
+            "R2-H1 POST empty Origin expected 403 got: {auth_empty_o}"
+        );
         let bad_h = send(&format!(
             "GET /api/ui/state HTTP/1.1\r\nHost: evil.example.com\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
         ));
@@ -12672,6 +12747,59 @@ exit 0
         );
         sd.store(true, Ordering::Relaxed);
         let _ = h_srv.join();
+
+        // R2-L9: plain loopback omits `; Secure`; X-Forwarded-Proto: https with --trust-proxy-loopback sets `; Secure`.
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let sd_a = Arc::new(AtomicBool::new(false));
+        let sd_b = Arc::clone(&sd_a);
+        let home2 = BotHome::new(base.clone());
+        let h_srv2 = thread::spawn(move || {
+            let _ = serve_ui_with_listener_and_options(
+                home2,
+                l2,
+                a2,
+                tok.to_string(),
+                None,
+                true,
+                None,
+                200,
+                Some(5),
+                sd_b,
+                true,
+                vec![],
+            );
+        });
+        let send2 = |req: &str| -> String {
+            let mut s = TcpStream::connect(a2).unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            s.write_all(req.as_bytes()).unwrap();
+            let mut out = String::new();
+            let _ = std::io::Read::read_to_string(&mut s, &mut out);
+            out
+        };
+        let plain_auth = send2(&format!(
+            "POST /api/ui/auth HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{auth_body}",
+            a2.port(),
+            auth_body.len()
+        ));
+        assert!(plain_auth.starts_with("HTTP/1.1 200 "), "{plain_auth}");
+        assert!(
+            !plain_auth.contains("; Secure"),
+            "plain loopback HTTP must not emit Secure: {plain_auth}"
+        );
+        let xfp_auth = send2(&format!(
+            "POST /api/ui/auth HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Forwarded-Proto: https\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{auth_body}",
+            a2.port(),
+            auth_body.len()
+        ));
+        assert!(xfp_auth.starts_with("HTTP/1.1 200 "), "{xfp_auth}");
+        assert!(
+            xfp_auth.contains("; Secure;"),
+            "X-Forwarded-Proto: https with --trust-proxy-loopback must emit Secure: {xfp_auth}"
+        );
+        sd_a.store(true, Ordering::Relaxed);
+        let _ = h_srv2.join();
         let _ = fs::remove_dir_all(&base);
     }
 }

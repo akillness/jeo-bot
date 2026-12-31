@@ -622,10 +622,34 @@ pub struct ValidatedSandboxPaths {
     pub user_home: Option<PathBuf>,
 }
 
-/// M-1 + L-1 + M7 + L-10: Validates and resolves workspace, `JEO_BOT_HOME`, and `HOME` ONCE,
+/// R2-L3: Returns true only for explicitly permitted workspace subtrees inside `$JEO_BOT_HOME`:
+/// a single space's `browser-profile/`, `worktrees/<name>`, or `workspaces/<name>`.
+/// Refuses `$JEO_BOT_HOME` itself, `spaces/`, `spaces/<slug>`, `spaces/<slug>/files`,
+/// `backups/`, `telemetry/`, `bots/`, `run/`, etc.
+fn is_allowed_workspace_inside_jeo_home(c_ws: &Path, c_home: &Path) -> bool {
+    let spaces = c_home.join("spaces");
+    let is_own_browser_profile = c_ws.starts_with(&spaces)
+        && c_ws.file_name().is_some_and(|n| n == "browser-profile")
+        && c_ws.parent().and_then(|p| p.parent()) == Some(spaces.as_path());
+    if is_own_browser_profile {
+        return true;
+    }
+    let worktrees = c_home.join("worktrees");
+    if c_ws.starts_with(&worktrees) && c_ws != worktrees {
+        return true;
+    }
+    let workspaces = c_home.join("workspaces");
+    if c_ws.starts_with(&workspaces) && c_ws != workspaces {
+        return true;
+    }
+    false
+}
+
+/// M-1 + L-1 + M7 + L-10 + R2-L3: Validates and resolves workspace, `JEO_BOT_HOME`, and `HOME` ONCE,
 /// refusing any symlinked workspace component (including pre-collapse `..`), equal to or containing
-/// `$JEO_BOT_HOME`, OR equal to or containing `$HOME`. Callers MUST reuse the returned canonical
-/// paths instead of re-resolving them later.
+/// `$JEO_BOT_HOME`, residing inside restricted `$JEO_BOT_HOME` paths (including `spaces/` and
+/// `spaces/<slug>/files`), OR equal to or containing `$HOME`. Callers MUST reuse the returned
+/// canonical paths instead of re-resolving them later.
 pub fn validate_and_resolve_workspace_paths(
     workspace: &Path,
     jeo_bot_home: &Path,
@@ -638,6 +662,15 @@ pub fn validate_and_resolve_workspace_paths(
             path: workspace.to_string_lossy().to_string(),
             reason: format!(
                 "workspace must not equal or contain JEO_BOT_HOME ('{}')",
+                c_home.display()
+            ),
+        });
+    }
+    if c_ws.starts_with(&c_home) && !is_allowed_workspace_inside_jeo_home(&c_ws, &c_home) {
+        return Err(SandboxError::InvalidPath {
+            path: workspace.to_string_lossy().to_string(),
+            reason: format!(
+                "workspace must not reside inside JEO_BOT_HOME ('{}') or its spaces/backups/telemetry directories",
                 c_home.display()
             ),
         });
@@ -1666,15 +1699,8 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxErro
         }
         sb.push_str(")\n");
     } else if validated.workspace.starts_with(&validated.jeo_bot_home) {
-        // If a test or caller puts a regular workspace inside JEO_BOT_HOME, re-allow only
-        // that workspace subpath (never secret dirs/files/backups/telemetry/other spaces).
-        let ws_rel_ok = !validated
-            .workspace
-            .starts_with(validated.jeo_bot_home.join("backups"))
-            && !validated
-                .workspace
-                .starts_with(validated.jeo_bot_home.join("telemetry"));
-        if ws_rel_ok {
+        // Defense-in-depth (R2-L3): re-allow ONLY explicitly permitted workspace subtrees.
+        if is_allowed_workspace_inside_jeo_home(&validated.workspace, &validated.jeo_bot_home) {
             sb.push_str("(allow file-read* file-write*\n");
             for p in &ws_variants {
                 let esc = validate_and_escape_sbpl_path(p)?;
@@ -2947,6 +2973,34 @@ mod tests {
         assert!(inner_args
             .iter()
             .any(|a| a.ends_with("/spaces/other/files")));
+
+        // R2-M2: bwrap always sets --unshare-pid and --die-with-parent.
+        assert!(inner_args.iter().any(|a| a == "--unshare-pid"));
+        assert!(inner_args.iter().any(|a| a == "--die-with-parent"));
+
+        // R2-L3: workspaces inside JEO_BOT_HOME/spaces (except own browser-profile), backups,
+        // telemetry, and arbitrary subdirs are rejected; worktrees/workspaces subdirs are allowed.
+        for bad in [
+            jeo_home.join("spaces"),
+            jeo_home.join("spaces/other"),
+            jeo_home.join("spaces/other/files"),
+            jeo_home.join("backups"),
+            jeo_home.join("telemetry"),
+            jeo_home.join("random"),
+        ] {
+            fs::create_dir_all(&bad).unwrap();
+            assert!(
+                validate_and_resolve_workspace_paths(&bad, &jeo_home, None).is_err(),
+                "R2-L3 expected rejection for workspace '{}'",
+                bad.display()
+            );
+        }
+        let own_bp = jeo_home.join("spaces/other/browser-profile");
+        let wt_ok = jeo_home.join("worktrees/wt1");
+        fs::create_dir_all(&own_bp).unwrap();
+        fs::create_dir_all(&wt_ok).unwrap();
+        assert!(validate_and_resolve_workspace_paths(&own_bp, &jeo_home, None).is_ok());
+        assert!(validate_and_resolve_workspace_paths(&wt_ok, &jeo_home, None).is_ok());
 
         let _ = fs::remove_dir_all(&base);
     }

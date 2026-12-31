@@ -4,7 +4,7 @@
 
 services:
   caddy:
-    image: caddy:2.9.1-alpine
+    image: caddy:2.9.1-alpine@sha256:b4e3952384eb9524a887633ce65c752dd7c71314d2c2acf98cd5c715aaa534f0
     container_name: jeo-bot-caddy
     restart: unless-stopped
     ports:
@@ -56,7 +56,7 @@ services:
       ]
 
   litestream:
-    image: litestream/litestream:0.3.13
+    image: litestream/litestream:0.3.13@sha256:027eda2a89a86015b9797d2129d4dd447e8953097b4190e1d5a30b73e76d8d58
     container_name: jeo-bot-litestream
     restart: unless-stopped
     depends_on:

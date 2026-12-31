@@ -333,9 +333,20 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), StoreError> {
         return Ok(());
     }
     if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if meta.file_type().is_symlink() {
+            // R2-L4: Allow pre-existing symlinked directory targets (e.g. macOS `/tmp -> /private/tmp`
+            // or a user-provided symlinked output dir) without modifying their permissions.
+            if fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+                return Ok(());
+            }
             return Err(StoreError::InvalidArg(format!(
-                "path '{}' exists and is not a non-symlink directory",
+                "path '{}' is a broken symlink or points to a non-directory",
+                path.display()
+            )));
+        }
+        if !meta.is_dir() {
+            return Err(StoreError::InvalidArg(format!(
+                "path '{}' exists and is not a directory",
                 path.display()
             )));
         }
@@ -387,11 +398,66 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-pub fn write_private_file(path: &Path, content: &[u8]) -> Result<(), StoreError> {
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
+/// R2-L4: Canonicalizes pre-existing user-supplied output parent directories (so
+/// `--out /tmp/<dir>/x.json` succeeds on macOS where `/tmp -> /private/tmp`) while
+/// refusing symlinked or directory leaf paths and never mutating existing parent permissions.
+pub fn resolve_writable_output_path(path: &Path) -> Result<PathBuf, StoreError> {
+    if path.as_os_str().is_empty() {
+        return Err(StoreError::InvalidArg("output path cannot be empty".into()));
     }
-    let tmp = path.with_extension(format!("tmp.{}", random_hex(6)?));
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(StoreError::InvalidArg(format!(
+                "refusing to write to symlink or directory '{}'",
+                path.display()
+            )));
+        }
+    }
+    let Some(file_name) = path.file_name() else {
+        return Err(StoreError::InvalidArg(format!(
+            "output path '{}' is missing a file name",
+            path.display()
+        )));
+    };
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(path.to_path_buf());
+    };
+    let mut missing = Vec::new();
+    let mut cur = parent;
+    let canon_base = loop {
+        match fs::metadata(cur) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err(StoreError::InvalidArg(format!(
+                        "output parent '{}' is not a directory",
+                        cur.display()
+                    )));
+                }
+                break fs::canonicalize(cur)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(name) = cur.file_name() {
+                    missing.push(name.to_os_string());
+                }
+                match cur.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => cur = p,
+                    _ => break std::env::current_dir()?,
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let mut canon_parent = canon_base;
+    for seg in missing.into_iter().rev() {
+        canon_parent.push(seg);
+    }
+    ensure_private_dir(&canon_parent)?;
+    Ok(canon_parent.join(file_name))
+}
+
+pub fn write_private_file(path: &Path, content: &[u8]) -> Result<(), StoreError> {
+    let target = resolve_writable_output_path(path)?;
+    let tmp = target.with_extension(format!("tmp.{}", random_hex(6)?));
     let write_res: Result<(), std::io::Error> = (|| {
         use std::io::Write;
         let mut opts = fs::OpenOptions::new();
@@ -410,14 +476,14 @@ pub fn write_private_file(path: &Path, content: &[u8]) -> Result<(), StoreError>
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
     }
-    if let Err(err) = fs::rename(&tmp, path) {
+    if let Err(err) = fs::rename(&tmp, &target) {
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
 }

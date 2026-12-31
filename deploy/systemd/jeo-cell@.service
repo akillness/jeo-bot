@@ -12,9 +12,11 @@ User=jeobot
 Group=jeobot
 Environment=JEO_BOT_HOME=/var/lib/jeo-bot
 Environment=JEO_BOT_SANDBOX_MODE=enforce
-# Optional host-issued scoped cell token (`JEO_CELL_TOKEN=...`), mode 0600.
-EnvironmentFile=-/run/jeo-bot/cell-%i.env
-ExecStart=/usr/local/bin/jeo-bot cell run --uds /var/lib/jeo-bot/run/jeo-host.sock --role worker --scope %i --sandbox enforce --workspace /var/lib/jeo-bot/workspaces/%i -- /usr/local/bin/jeo-bot cell rpc --method host.ping
+# Mandatory host-issued scoped cell token (`JEO_CELL_TOKEN=...`), mode 0600.
+EnvironmentFile=/run/jeo-bot/cell-%i.env
+StateDirectory=jeo-bot/workspaces/%i
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/jeo-bot cell run --uds /var/lib/jeo-bot/run/jeo-host.sock --role worker --scope %i --sandbox enforce --token-env JEO_CELL_TOKEN --workspace /var/lib/jeo-bot/workspaces/%i -- /usr/local/bin/jeo-bot cell rpc --method host.ping
 Restart=on-failure
 RestartSec=10
 NoNewPrivileges=true
@@ -22,10 +24,10 @@ PrivateTmp=true
 PrivateNetwork=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/jeo-bot/workspaces/%i
+ReadWritePaths=-/var/lib/jeo-bot/workspaces/%i
 UMask=0077
 CapabilityBoundingSet=
-RestrictAddressFamilies=AF_UNIX
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target

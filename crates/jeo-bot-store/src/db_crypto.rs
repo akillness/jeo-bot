@@ -88,15 +88,16 @@ pub fn db_encryption_status(home: &BotHome) -> DbEncryptionStatus {
         (None, None, None)
     };
     let note = if sqlcipher_compiled() {
-        "SQLCipher support compiled in (--features sqlcipher). Use `jeo-bot db encrypt --passphrase-env <VAR> --out <path>` to export an encrypted copy.".to_string()
+        "SQLCipher support compiled in (--features sqlcipher). JEO_BOT_DB_KEY encrypts state.db only; kg.db remains plaintext SQLite (kg_db_encrypted: false) — use LUKS/FileVault or encrypted backups to protect kg.db at rest.".to_string()
     } else {
-        "Built without --features sqlcipher (default plaintext WAL for v5->v10 compatibility). Rebuild with `cargo build --release --features sqlcipher`, use `jeo-bot backup create --encrypt`, or enable Linux LUKS via `deploy/luks-setup.sh`.".to_string()
+        "Built without --features sqlcipher (default plaintext WAL for v5->v10 compatibility). JEO_BOT_DB_KEY encrypts state.db only when compiled with --features sqlcipher; kg.db remains plaintext SQLite (kg_db_encrypted: false). Use `jeo-bot backup create --encrypt` or Linux LUKS via `deploy/luks-setup.sh`.".to_string()
     };
     DbEncryptionStatus {
         db_path: db_path.to_string_lossy().to_string(),
         db_exists,
         sqlcipher_compiled: sqlcipher_compiled(),
         db_header_plaintext_sqlite: plaintext,
+        kg_db_encrypted: false,
         cipher_version,
         schema_version,
         journal_mode,
@@ -152,10 +153,8 @@ pub fn encrypt_database_file(
             dst.display()
         )));
     }
-    if let Some(parent) = dst.parent() {
-        crate::ensure_private_dir(parent)?;
-    }
-    let dst_s = dst
+    let resolved_dst = crate::resolve_writable_output_path(dst)?;
+    let dst_s = resolved_dst
         .to_str()
         .ok_or_else(|| StoreError::InvalidArg("non-UTF-8 output path".into()))?
         .replace('\'', "''");
@@ -172,10 +171,10 @@ pub fn encrypt_database_file(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(&resolved_dst, fs::Permissions::from_mode(0o600));
     }
     // Verify encrypted copy opens with key and is no longer plaintext SQLite.
-    let vconn = open_db_connection_with_optional_key(dst, Some(&key_hex))?;
+    let vconn = open_db_connection_with_optional_key(&resolved_dst, Some(&key_hex))?;
     let integrity: String = vconn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
     if integrity != "ok" {
         return Err(StoreError::InvalidArg(format!(
@@ -233,22 +232,50 @@ pub fn verify_database_integrity(
     Ok((integrity, ver))
 }
 
+fn is_sqlite_lock_or_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
 /// Probes whether a SQLite database file is currently held with an active write lock.
-/// Returns `Err` if locked/busy or inaccessible.
+/// R2-M4: Treats ONLY `SQLITE_BUSY` / `SQLITE_LOCKED` as actively locked so restoring
+/// over a corrupt or garbage `state.db` succeeds cleanly.
 pub fn check_db_not_locked(path: &Path) -> Result<(), StoreError> {
     if !path.is_file() {
         return Ok(());
     }
     let key_hex = resolve_env_db_key_hex()?;
-    let conn = open_db_connection_with_optional_key(path, key_hex.as_deref())?;
-    conn.execute_batch("PRAGMA busy_timeout = 100;")?;
-    conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
-        .map_err(|e| {
-            StoreError::InvalidArg(format!(
+    let conn = match open_db_connection_with_optional_key(path, key_hex.as_deref()) {
+        Ok(c) => c,
+        Err(StoreError::Sqlite(e)) if is_sqlite_lock_or_busy(&e) => {
+            return Err(StoreError::InvalidArg(format!(
                 "database '{}' is actively locked by a running process: {e}",
                 path.display()
-            ))
-        })?;
+            )));
+        }
+        Err(StoreError::Sqlite(_)) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if let Err(e) = conn.execute_batch("PRAGMA busy_timeout = 100;") {
+        if is_sqlite_lock_or_busy(&e) {
+            return Err(StoreError::InvalidArg(format!(
+                "database '{}' is actively locked by a running process: {e}",
+                path.display()
+            )));
+        }
+        return Ok(());
+    }
+    if let Err(e) = conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;") {
+        if is_sqlite_lock_or_busy(&e) {
+            return Err(StoreError::InvalidArg(format!(
+                "database '{}' is actively locked by a running process: {e}",
+                path.display()
+            )));
+        }
+        return Ok(());
+    }
     Ok(())
 }
 
@@ -268,7 +295,13 @@ mod tests {
         let st = db_encryption_status(&home);
         assert!(st.db_exists);
         assert!(st.db_header_plaintext_sqlite);
+        assert!(!st.kg_db_encrypted);
         assert_eq!(st.schema_version, Some(SCHEMA_VERSION));
+
+        // R2-M4: garbage/corrupt DB must NOT be reported as locked by check_db_not_locked.
+        let garbage_db = base.join("garbage.db");
+        std::fs::write(&garbage_db, b"this is definitely not a sqlite database").unwrap();
+        assert!(check_db_not_locked(&garbage_db).is_ok());
 
         let out_enc = base.join("state.enc.db");
         let res =

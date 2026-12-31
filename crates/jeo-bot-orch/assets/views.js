@@ -3163,6 +3163,15 @@ export async function renderGovernanceDomain(root, ctx) {
             }),
       },
     ], hs.tokens || []),
+    el("h4", { class: "field-label", text: t("hostCaptureRequestsTitle") }),
+    createDataTable([
+      { label: t("idLabel"), render: (r) => el("span", { class: "mono", text: r.id }) },
+      { label: t("hostRoleLabel"), render: (r) => el("span", { class: "tag mono", text: r.role }) },
+      { label: t("kindLabel"), render: (r) => el("span", { class: "mono", text: r.kind }) },
+      { label: t("hostScopeLabel"), render: (r) => el("span", { class: "mono", text: `${r.space_slug || "main"}/${r.scope || "default"}` }) },
+      { label: t("hostCaptureReasonCol"), render: (r) => el("span", { text: r.reason || "" }) },
+      { label: t("statusLabel"), render: (r) => createStateChip(r.status || "pending") },
+    ], hs.capture_requests || []),
   ]));
 }
 

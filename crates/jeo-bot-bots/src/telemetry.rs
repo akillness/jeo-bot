@@ -158,7 +158,7 @@ impl BotOrchestrator {
                 action: clean_name,
                 provenance_tier: "system_internal".to_string(),
                 safety_verdict: "allow".to_string(),
-                summary: clean_msg,
+                summary: truncate_chars(&clean_msg, 1024),
                 receipt_hash: None,
             });
         }

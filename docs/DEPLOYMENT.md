@@ -62,6 +62,7 @@ docker compose -f deploy/docker-compose.yml up -d --build
    # Run live commands against an encrypted state.db by supplying JEO_BOT_DB_KEY (64-hex or passphrase):
    JEO_BOT_DB_KEY="$(cat ~/.jeo-bot-db.pass)" jeo-bot db verify --json
    ```
+   > **Scope note**: `JEO_BOT_DB_KEY` encrypts **`state.db` only**; **`kg.db` remains plaintext SQLite** (`kg_db_encrypted: false` in `jeo-bot db status --json`). Use full-volume encryption (Linux LUKS2 / macOS FileVault) or encrypted backups (`jeo-bot backup create --encrypt`) to protect `kg.db` at rest.
 3. **Linux LUKS2 Full-Volume Encryption**:
    ```sh
    # Dry-run plan first (destructive once --apply --i-understand-data-loss are passed!):
@@ -71,6 +72,7 @@ docker compose -f deploy/docker-compose.yml up -d --build
 ## 5. Systemd / Launchd Service Units
 
 - Linux: `deploy/systemd/jeo-host.service` and `deploy/systemd/jeo-cell@.service` (aligned `jeobot` user/group by default; for cross-UID separation, pass `--allow-peer-uid <uid>` or `JEO_HOST_ALLOW_PEER_UIDS=<uid>` to `jeo-host` with a `0750` group-owned socket dir and `0660` socket mode).
+  - For each cell instance `%i`, create `/run/jeo-bot/cell-%i.env` (mode `0600`) containing `JEO_CELL_TOKEN=<token>` issued by `jeo-bot host acl issue`; `StateDirectory=jeo-bot/workspaces/%i` creates `/var/lib/jeo-bot/workspaces/%i` (`0700`) automatically (or pre-create it manually owned by `jeobot:jeobot`).
 - macOS: `deploy/launchd/com.jeobot.host.plist` (replace `REPLACE_WITH_USER`; logs go to `~/Library/Logs/jeo-bot/`).
 
 ## 6. Telemetry & Signed Self-Updates

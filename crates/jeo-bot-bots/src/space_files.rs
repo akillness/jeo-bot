@@ -133,12 +133,39 @@ impl BotOrchestrator {
                 "case-insensitive filename collision with existing '{existing}'"
             )));
         }
+        let existing_exact = db.get_space_file(&slug, &clean_rel)?.is_some();
         drop(db);
         let root = validate_space_files_dir(&self.home.root, &slug, true)?
             .ok_or_else(|| BotsError::InvalidArg("failed to prepare space files dir".into()))?;
         let dst = ensure_no_symlink_segments(&root, &clean_rel, true)?;
         let sha = sha256_hex(bytes);
-        write_private_file(&dst, bytes)?;
+        if existing_exact {
+            write_private_file(&dst, bytes)?;
+        } else {
+            // R2-M6: Use O_CREAT|O_EXCL so filesystem Unicode/case collisions fail instead of overwriting.
+            use std::io::Write;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&dst).map_err(|e| {
+                if e.kind() == ErrorKind::AlreadyExists {
+                    BotsError::InvalidArg(format!(
+                        "filename collision on filesystem for '{clean_rel}'"
+                    ))
+                } else {
+                    BotsError::Io(e)
+                }
+            })?;
+            if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+                drop(f);
+                let _ = fs::remove_file(&dst);
+                return Err(BotsError::Io(e));
+            }
+        }
 
         let ts = now_iso();
         let rec = SpaceFileRecord {
@@ -232,5 +259,44 @@ impl BotOrchestrator {
             });
         }
         Ok(ok)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jeo_bot_store::BotHome;
+
+    #[test]
+    fn wave5a_pass3_r2_m6_unicode_case_collision_rejected() {
+        let base = std::env::temp_dir().join(format!("jeo-sf-m6-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(base.join("home"));
+        ensure_private_dir(&home.root).unwrap();
+        let orch = BotOrchestrator::new(home);
+        orch.init().unwrap();
+
+        // Accented variant collision: é노트.txt vs É노트.txt
+        orch.space_file_put("main", "é노트.txt", b"FIRST_A", None)
+            .unwrap();
+        assert!(
+            orch.space_file_put("main", "É노트.txt", b"SECOND_C", None)
+                .is_err(),
+            "R2-M6 expected Unicode case collision error for É노트.txt"
+        );
+        let (_, bytes_a) = orch.space_file_get("main", "é노트.txt").unwrap();
+        assert_eq!(bytes_a, b"FIRST_A");
+
+        // Sharp-s collision: ß.txt vs ẞ.txt
+        orch.space_file_put("main", "ß.txt", b"SHARP_ORIG", None)
+            .unwrap();
+        assert!(
+            orch.space_file_put("main", "ẞ.txt", b"SHARP_OVERWRITE", None)
+                .is_err(),
+            "R2-M6 expected Unicode case collision error for ẞ.txt"
+        );
+        let (_, bytes_s) = orch.space_file_get("main", "ß.txt").unwrap();
+        assert_eq!(bytes_s, b"SHARP_ORIG");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

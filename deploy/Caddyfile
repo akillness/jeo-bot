@@ -3,7 +3,8 @@
 # - Strict security headers
 # - Strips ALL inbound spoofed identity headers BEFORE forward_auth
 # - Separates HMAC-verified webhook/channel ingress from authenticated UI/API routes
-# - Preserves Host/Origin matching jeo-bot's explicit `--public-origin https://{$JEO_DOMAIN}`
+# - Preserves Host matching jeo-bot's explicit `--public-origin https://{$JEO_DOMAIN}`
+#   (Caddy forwards Origin automatically when present and omits it on navigation GETs)
 # - Supports SSE flush_interval -1
 
 {$JEO_DOMAIN:localhost} {
@@ -54,7 +55,6 @@
 		reverse_proxy 127.0.0.1:4789 {
 			flush_interval -1
 			header_up Host {http.request.host}
-			header_up Origin {http.request.header.Origin}
 		}
 	}
 
@@ -70,7 +70,6 @@
 		# }
 		reverse_proxy 127.0.0.1:4789 {
 			header_up Host {http.request.host}
-			header_up Origin {http.request.header.Origin}
 		}
 	}
 }

@@ -1133,7 +1133,11 @@ function bindEvents() {
   });
   on("toggle-inspector-btn", "click", () => {
     const shell = document.getElementById("ade-shell");
-    shell.dataset.inspector = shell.dataset.inspector === "closed" ? "open" : "closed";
+    if (shell.dataset.inspector === "closed") {
+      shell.dataset.inspector = "open";
+    } else {
+      closeInspector();
+    }
   });
   on("inspector-wide-btn", "click", () => {
     const shell = document.getElementById("ade-shell");

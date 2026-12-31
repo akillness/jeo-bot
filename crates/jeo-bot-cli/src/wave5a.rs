@@ -377,6 +377,8 @@ pub(crate) fn handle_cell(home: &BotHome, args: &[String]) -> Result<(), String>
                         "exit_code": res.exit_code,
                         "stdout": res.stdout,
                         "stderr": res.stderr,
+                        "stdout_truncated": res.stdout_truncated,
+                        "stderr_truncated": res.stderr_truncated,
                         "token_id": res.token_id,
                         "sandbox_driver": res.sandbox_driver,
                         "sandbox_enforced": res.sandbox_enforced,
@@ -454,6 +456,7 @@ pub(crate) fn handle_db(home: &BotHome, args: &[String]) -> Result<(), String> {
                 println!("  exists:            {}", st.db_exists);
                 println!("  sqlcipher_compiled: {}", st.sqlcipher_compiled);
                 println!("  plaintext_sqlite:  {}", st.db_header_plaintext_sqlite);
+                println!("  kg_db_encrypted:   {}", st.kg_db_encrypted);
                 println!("  schema_version:    {:?}", st.schema_version);
                 println!("  journal_mode:      {:?}", st.journal_mode);
                 println!("  luks_helper:       {}", st.luks_helper_path);
@@ -647,6 +650,13 @@ pub(crate) fn handle_backup(orch: &BotOrchestrator, args: &[String]) -> Result<(
                     target.display(),
                     report.db_integrity
                 );
+                // R2-L6: Surface excluded files and plaintext activity-chain warnings clearly.
+                if !report.excluded_files.is_empty() {
+                    eprintln!("Excluded files: {}", report.excluded_files.join(", "));
+                }
+                for note in &report.notes {
+                    eprintln!("Warning: {note}");
+                }
             }
             Ok(())
         }

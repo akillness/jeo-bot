@@ -29,9 +29,24 @@ use std::time::Duration;
 pub const DEFAULT_HOST_UDS_REL: &str = "run/jeo-host.sock";
 pub const MAX_UDS_TTL_SECS: u64 = 2_592_000; // 30 days
 pub const UDS_FRAME_READ_DEADLINE_SECS: u64 = 5;
+pub const UDS_PREAUTH_READ_DEADLINE_SECS: u64 = 1;
 pub const MAX_UDS_PREAUTH_PEERS: u32 = 8;
 pub const MAX_UDS_PER_PID_PEERS: u32 = 4;
+pub const MAX_CAPTURE_KIND_CHARS: usize = 64;
+pub const MAX_CAPTURE_SCOPE_CHARS: usize = 128;
+pub const MAX_CAPTURE_REASON_CHARS: usize = 512;
+pub const MAX_PENDING_CAPTURES_PER_TOKEN: usize = 16;
+pub const MAX_PENDING_CAPTURES_GLOBAL: usize = 128;
+pub const MAX_HOST_ACTIVITY_SUMMARY_CHARS: usize = 1024;
 const CELL_CAPTURE_CAP_BYTES: usize = 64 * 1024;
+
+fn cap_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect()
+    }
+}
 
 pub fn default_host_uds_path(home: &BotHome) -> PathBuf {
     home.root.join(DEFAULT_HOST_UDS_REL)
@@ -137,7 +152,10 @@ pub fn issue_peer_token(
         action: "issue_token".to_string(),
         provenance_tier: "system_internal".to_string(),
         safety_verdict: "allow".to_string(),
-        summary: format!("issued peer token {id} role={role} scope={clean_scope}"),
+        summary: cap_chars(
+            &format!("issued peer token {id} role={role} scope={clean_scope}"),
+            MAX_HOST_ACTIVITY_SUMMARY_CHARS,
+        ),
         receipt_hash: Some(rec.token_sha256.clone()),
     });
     Ok((raw_token, PeerTokenSummary::from(rec)))
@@ -167,7 +185,10 @@ pub fn revoke_peer_token(home: &BotHome, id: &str) -> Result<bool, OrchError> {
             action: "revoke_token".to_string(),
             provenance_tier: "system_internal".to_string(),
             safety_verdict: "allow".to_string(),
-            summary: format!("revoked peer token {}", id.trim()),
+            summary: cap_chars(
+                &format!("revoked peer token {}", id.trim()),
+                MAX_HOST_ACTIVITY_SUMMARY_CHARS,
+            ),
             receipt_hash: None,
         });
     }
@@ -179,29 +200,70 @@ mod unix_impl {
     use super::*;
     use jeo_bot_bots::BotOrchestrator;
     use jeo_bot_types::{ApprovalDecisionStatus, ApprovalScope, SentinelApprovalRecord};
-    use nix::sys::signal::{kill, Signal};
+    use nix::sys::signal::{kill, killpg, Signal};
     use nix::sys::socket::{getsockopt, sockopt};
-    use nix::unistd::{Pid, Uid};
-    use std::collections::VecDeque;
+    use nix::unistd::{getpgrp, Pid, Uid};
+    use std::collections::{BTreeSet, VecDeque};
     use std::fs;
     use std::io::{ErrorKind, Read, Write};
+    use std::net::Shutdown;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::str::FromStr;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Instant;
 
+    struct PreauthEntry {
+        conn_id: u64,
+        pid: Option<u32>,
+        stream: UnixStream,
+    }
+
     #[derive(Default)]
     struct UdsConnSlots {
+        next_conn_id: u64,
         active: u32,
-        preauth: u32,
         per_pid: BTreeMap<u32, u32>,
+        preauth_queue: VecDeque<PreauthEntry>,
+    }
+
+    impl UdsConnSlots {
+        /// Fairly evicts one unauthenticated idle connection: prefers the oldest entry
+        /// from whichever PID currently holds the most pre-auth slots (>= 2), falling
+        /// back to global FIFO oldest when every slot belongs to a distinct PID.
+        fn evict_one_preauth(&mut self) -> Option<UnixStream> {
+            if self.preauth_queue.is_empty() {
+                return None;
+            }
+            let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+            for e in &self.preauth_queue {
+                if let Some(pid) = e.pid {
+                    *counts.entry(pid).or_insert(0) += 1;
+                }
+            }
+            let worst_pid = counts
+                .into_iter()
+                .filter(|&(_, c)| c >= 2)
+                .max_by_key(|&(_, c)| c)
+                .map(|(p, _)| p);
+            let idx = if let Some(pid) = worst_pid {
+                self.preauth_queue
+                    .iter()
+                    .position(|e| e.pid == Some(pid))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            self.preauth_queue.remove(idx).map(|e| e.stream)
+        }
     }
 
     struct UdsConnGuard {
         slots: Arc<Mutex<UdsConnSlots>>,
+        conn_id: u64,
         pid: Option<u32>,
         has_preauth: bool,
     }
@@ -211,7 +273,7 @@ mod unix_impl {
             if self.has_preauth {
                 self.has_preauth = false;
                 let mut s = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-                s.preauth = s.preauth.saturating_sub(1);
+                s.preauth_queue.retain(|e| e.conn_id != self.conn_id);
             }
         }
     }
@@ -221,7 +283,7 @@ mod unix_impl {
             let mut s = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             s.active = s.active.saturating_sub(1);
             if self.has_preauth {
-                s.preauth = s.preauth.saturating_sub(1);
+                s.preauth_queue.retain(|e| e.conn_id != self.conn_id);
             }
             if let Some(pid) = self.pid {
                 if let Some(cnt) = s.per_pid.get_mut(&pid) {
@@ -288,41 +350,157 @@ mod unix_impl {
         Ok(())
     }
 
-    fn kill_process_tree(root_pid: u32) {
-        let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        if let Ok(out) = Command::new("ps").args(["-axo", "pid=,ppid="]).output() {
-            if out.status.success() {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    let mut it = line.split_whitespace();
-                    if let (Some(p_s), Some(pp_s)) = (it.next(), it.next()) {
-                        if let (Ok(p), Ok(pp)) = (p_s.parse::<u32>(), pp_s.parse::<u32>()) {
-                            children.entry(pp).or_default().push(p);
+    /// R2-M2: Poll `ps -axo pid=,ppid=,pgid=` and accumulate every descendant PID/PGID
+    /// of the cell (catches processes that later reparent to PID 1 or call `setsid()`).
+    fn snapshot_cell_processes(
+        my_pgid: u32,
+        tracked_pids: &mut BTreeSet<u32>,
+        tracked_pgids: &mut BTreeSet<u32>,
+    ) {
+        let Ok(out) = Command::new("ps")
+            .args(["-axo", "pid=,ppid=,pgid="])
+            .output()
+        else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let mut rows = Vec::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut it = line.split_whitespace();
+            if let (Some(p_s), Some(pp_s), Some(pg_s)) = (it.next(), it.next(), it.next()) {
+                if let (Ok(p), Ok(pp), Ok(pg)) =
+                    (p_s.parse::<u32>(), pp_s.parse::<u32>(), pg_s.parse::<u32>())
+                {
+                    if p > 1 {
+                        rows.push((p, pp, pg));
+                    }
+                }
+            }
+        }
+        let self_pid = std::process::id();
+        // Fixed-point expansion catches multi-generation forks in one snapshot.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(p, pp, pg) in &rows {
+                if p == self_pid {
+                    continue;
+                }
+                let in_tree = tracked_pids.contains(&pp)
+                    || (pg > 1 && pg != my_pgid && tracked_pgids.contains(&pg));
+                if in_tree {
+                    if tracked_pids.insert(p) {
+                        changed = true;
+                    }
+                    if pg > 1 && pg != my_pgid && tracked_pgids.insert(pg) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn find_pids_with_run_id(run_id: &str) -> Vec<u32> {
+        let needle = format!("JEO_CELL_RUN_ID={run_id}");
+        let my_uid = Uid::effective().as_raw();
+        let self_pid = std::process::id();
+        let mut hits = Vec::new();
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            if let Ok(rd) = fs::read_dir("/proc") {
+                for ent in rd.flatten() {
+                    let name = ent.file_name();
+                    let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                        continue;
+                    };
+                    if pid <= 1 || pid == self_pid {
+                        continue;
+                    }
+                    if let Ok(meta) = fs::metadata(ent.path()) {
+                        use std::os::unix::fs::MetadataExt;
+                        if meta.uid() != my_uid {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                    if let Ok(env_bytes) = fs::read(ent.path().join("environ")) {
+                        if env_bytes
+                            .split(|&b| b == 0)
+                            .any(|entry| entry == needle.as_bytes())
+                        {
+                            hits.push(pid);
                         }
                     }
                 }
             }
         }
-        let mut ordered = Vec::new();
-        let mut queue = VecDeque::new();
-        queue.push_back(root_pid);
-        while let Some(cur) = queue.pop_front() {
-            if let Some(kids) = children.get(&cur) {
-                for &k in kids {
-                    if k != cur && !ordered.contains(&k) {
-                        ordered.push(k);
-                        queue.push_back(k);
+
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = Command::new("ps")
+                .args(["eww", "-axo", "uid=,pid=,command="])
+                .output()
+            {
+                if out.status.success() {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        let trimmed = line.trim_start();
+                        let mut it = trimmed.split_whitespace();
+                        let (Some(uid_s), Some(pid_s)) = (it.next(), it.next()) else {
+                            continue;
+                        };
+                        let (Ok(uid), Ok(pid)) = (uid_s.parse::<u32>(), pid_s.parse::<u32>())
+                        else {
+                            continue;
+                        };
+                        if uid != my_uid || pid <= 1 || pid == self_pid {
+                            continue;
+                        }
+                        if line.contains(&needle) {
+                            hits.push(pid);
+                        }
                     }
                 }
             }
         }
-        // Kill deepest descendants first, then root_pid.
-        for pid in ordered.into_iter().rev() {
-            if let Ok(raw) = i32::try_from(pid) {
-                let _ = kill(Pid::from_raw(raw), Signal::SIGKILL);
+
+        hits
+    }
+
+    fn kill_cell_descendants(
+        my_pgid: u32,
+        tracked_pids: &mut BTreeSet<u32>,
+        tracked_pgids: &mut BTreeSet<u32>,
+        run_id: &str,
+    ) {
+        let self_pid = std::process::id();
+        for pass in 0..2 {
+            snapshot_cell_processes(my_pgid, tracked_pids, tracked_pgids);
+            for pid in find_pids_with_run_id(run_id) {
+                tracked_pids.insert(pid);
             }
-        }
-        if let Ok(raw) = i32::try_from(root_pid) {
-            let _ = kill(Pid::from_raw(raw), Signal::SIGKILL);
+            // Kill process groups first (covers subshells and background jobs in the cell's pgroup).
+            for &pgid in tracked_pgids.iter() {
+                if pgid > 1 && pgid != my_pgid {
+                    if let Ok(raw) = i32::try_from(pgid) {
+                        let _ = killpg(Pid::from_raw(raw), Signal::SIGKILL);
+                    }
+                }
+            }
+            // Kill every tracked descendant PID (covers reparented and setsid children).
+            for &pid in tracked_pids.iter().rev() {
+                if pid > 1 && pid != self_pid {
+                    if let Ok(raw) = i32::try_from(pid) {
+                        let _ = kill(Pid::from_raw(raw), Signal::SIGKILL);
+                    }
+                }
+            }
+            if pass == 0 {
+                thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 
@@ -545,6 +723,8 @@ mod unix_impl {
 
     fn record_acl_denial(home: &BotHome, method: &str, reason: &str, peer_pid: Option<u32>) {
         if let Ok(db) = home.open_db() {
+            let safe_m = cap_chars(method, 128);
+            let safe_r = cap_chars(reason, 256);
             let _ = db.append_activity_log(&NewActivityEvent {
                 space_slug: None,
                 bot_slug: None,
@@ -553,7 +733,10 @@ mod unix_impl {
                 action: "deny".to_string(),
                 provenance_tier: "untrusted".to_string(),
                 safety_verdict: "deny".to_string(),
-                summary: format!("denied UDS rpc '{method}': {reason}"),
+                summary: cap_chars(
+                    &format!("denied UDS rpc '{safe_m}': {safe_r}"),
+                    MAX_HOST_ACTIVITY_SUMMARY_CHARS,
+                ),
                 receipt_hash: None,
             });
         }
@@ -616,6 +799,13 @@ mod unix_impl {
                     .get("summary")
                     .and_then(Value::as_str)
                     .unwrap_or("cell elevation request");
+                if category.chars().count() > 64
+                    || action.chars().count() > 64
+                    || resource.chars().count() > 512
+                    || summary.chars().count() > 512
+                {
+                    return (false, json!({ "error": "approval_field_too_long" }));
+                }
                 let db = match home.open_db() {
                     Ok(d) => d,
                     Err(e) => return (false, json!({ "error": e.to_string() })),
@@ -729,31 +919,45 @@ mod unix_impl {
                 if params.get("secret").is_some() {
                     return (false, json!({ "error": "cells_cannot_submit_raw_secrets" }));
                 }
-                let kind = redact_secrets(
-                    params
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or("api_key")
-                        .trim(),
-                )
-                .text;
-                let scope = redact_secrets(
-                    params
-                        .get("scope")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&token.scope)
-                        .trim(),
-                )
-                .text;
-                let reason = redact_secrets(
-                    params
-                        .get("reason")
-                        .and_then(Value::as_str)
-                        .unwrap_or("cell requested credential capture")
-                        .trim(),
-                )
-                .text;
-                // M-9: Persist into real pending capture queue table readable by owner/CLI/UI.
+                let raw_kind = params
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("api_key")
+                    .trim();
+                let raw_scope = params
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&token.scope)
+                    .trim();
+                let raw_reason = params
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cell requested credential capture")
+                    .trim();
+                // R2-M7: Enforce strict field length caps and reject control chars.
+                if raw_kind.is_empty()
+                    || raw_kind.chars().count() > MAX_CAPTURE_KIND_CHARS
+                    || raw_kind.chars().any(char::is_control)
+                {
+                    return (false, json!({ "error": "invalid_capture_kind" }));
+                }
+                if raw_scope.is_empty()
+                    || raw_scope.chars().count() > MAX_CAPTURE_SCOPE_CHARS
+                    || raw_scope.chars().any(char::is_control)
+                {
+                    return (false, json!({ "error": "invalid_capture_scope" }));
+                }
+                if raw_reason.chars().count() > MAX_CAPTURE_REASON_CHARS
+                    || raw_reason
+                        .chars()
+                        .any(|c| c.is_control() && c != '\n' && c != '\t')
+                {
+                    return (false, json!({ "error": "invalid_capture_reason" }));
+                }
+                let kind = redact_secrets(raw_kind).text;
+                let scope = redact_secrets(raw_scope).text;
+                let reason = redact_secrets(raw_reason).text;
+                // M-9 + R2-M7: Persist into real pending capture queue with per-token & global caps.
                 let req_id = format!(
                     "cap_{}",
                     random_hex(6).unwrap_or_else(|_| "000000000000".into())
@@ -771,6 +975,15 @@ mod unix_impl {
                     resolved_at: None,
                 };
                 if let Ok(db) = home.open_db() {
+                    let token_pending = db
+                        .count_pending_peer_capture_requests(Some(&token.id))
+                        .unwrap_or(0);
+                    let global_pending = db.count_pending_peer_capture_requests(None).unwrap_or(0);
+                    if token_pending >= MAX_PENDING_CAPTURES_PER_TOKEN
+                        || global_pending >= MAX_PENDING_CAPTURES_GLOBAL
+                    {
+                        return (false, json!({ "error": "capture_queue_full" }));
+                    }
                     if let Err(e) = db.insert_peer_capture_request(&rec) {
                         return (
                             false,
@@ -780,13 +993,19 @@ mod unix_impl {
                 } else {
                     return (false, json!({ "error": "db_unavailable" }));
                 }
+                let tel_msg = cap_chars(
+                    &format!(
+                        "cell requested credential capture id={req_id} kind={kind} scope={scope}"
+                    ),
+                    MAX_HOST_ACTIVITY_SUMMARY_CHARS,
+                );
                 let _ = orch.telemetry_emit(
                     "jeo-authd",
                     "capture_request",
                     "INFO",
                     Some(&token.space_slug),
                     None,
-                    &format!("cell requested credential capture id={req_id} kind={kind} scope={scope}"),
+                    &tel_msg,
                     &json!({ "peer_id": token.id, "role": token.role.as_str(), "request_id": req_id }),
                 );
                 (
@@ -875,10 +1094,17 @@ mod unix_impl {
                                 let safe: Vec<Value> = list
                                     .into_iter()
                                     .filter(|c| {
-                                        let in_space = c.workspace_id == token.space_slug
-                                            || space_default_bot
+                                        // R2-L2: Space-first isolation — when a connector has a non-empty
+                                        // workspace_id it MUST match token.space_slug (never leak another
+                                        // space's connector through a shared default bot).
+                                        let ws = c.workspace_id.trim();
+                                        let in_space = if !ws.is_empty() {
+                                            ws.eq_ignore_ascii_case(&token.space_slug)
+                                        } else {
+                                            space_default_bot
                                                 .as_deref()
-                                                .is_some_and(|b| b == c.bot_slug);
+                                                .is_some_and(|b| b == c.bot_slug)
+                                        };
                                         let in_scope = token.scope == "default"
                                             || c.kind.as_str() == token.scope
                                             || c.id == token.scope;
@@ -982,7 +1208,8 @@ mod unix_impl {
         let mut state = PeerSessionState::Unauthenticated;
         let uid_matched = peer_cred.uid == host_uid || allowed_peer_uids.contains(&peer_cred.uid);
 
-        let frame_deadline = Instant::now() + Duration::from_secs(UDS_FRAME_READ_DEADLINE_SECS);
+        // R2-M3: Dedicated shorter pre-auth read deadline (1s).
+        let frame_deadline = Instant::now() + Duration::from_secs(UDS_PREAUTH_READ_DEADLINE_SECS);
         let req_bytes = match read_frame_with_deadline(&mut stream, frame_deadline) {
             Ok(b) => b,
             Err(e) => {
@@ -1144,21 +1371,29 @@ mod unix_impl {
                             .pid
                             .and_then(|p| s.per_pid.get(&p).copied())
                             .unwrap_or(0);
+                        // R2-M3: Fairly evict an idle unauthenticated connection (preferring PIDs
+                        // holding multiple pre-auth slots) so legitimate peers are never starved.
+                        while s.preauth_queue.len() >= MAX_UDS_PREAUTH_PEERS as usize {
+                            if let Some(oldest) = s.evict_one_preauth() {
+                                let _ = oldest.shutdown(Shutdown::Both);
+                            } else {
+                                break;
+                            }
+                        }
+                        if !can_accept_peer(s.active) {
+                            if let Some(oldest) = s.evict_one_preauth() {
+                                let _ = oldest.shutdown(Shutdown::Both);
+                                drop(s);
+                                thread::sleep(Duration::from_millis(10));
+                                s = slots.lock().unwrap_or_else(|e| e.into_inner());
+                            }
+                        }
                         if !can_accept_peer(s.active) {
                             drop(s);
                             let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
                             let _ = write_frame(
                                 &mut stream,
                                 &json!({ "ok": false, "error": "max_concurrent_peers" }),
-                            );
-                            continue;
-                        }
-                        if s.preauth >= MAX_UDS_PREAUTH_PEERS {
-                            drop(s);
-                            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-                            let _ = write_frame(
-                                &mut stream,
-                                &json!({ "ok": false, "error": "max_preauth_peers" }),
                             );
                             continue;
                         }
@@ -1171,13 +1406,22 @@ mod unix_impl {
                             );
                             continue;
                         }
+                        s.next_conn_id = s.next_conn_id.wrapping_add(1);
+                        let conn_id = s.next_conn_id;
                         s.active += 1;
-                        s.preauth += 1;
+                        if let Ok(dup) = stream.try_clone() {
+                            s.preauth_queue.push_back(PreauthEntry {
+                                conn_id,
+                                pid: peer_cred.pid,
+                                stream: dup,
+                            });
+                        }
                         if let Some(pid) = peer_cred.pid {
                             *s.per_pid.entry(pid).or_insert(0) += 1;
                         }
                         UdsConnGuard {
                             slots: Arc::clone(&slots),
+                            conn_id,
                             pid: peer_cred.pid,
                             has_preauth: true,
                         }
@@ -1267,34 +1511,50 @@ mod unix_impl {
         Ok(val)
     }
 
-    fn spawn_draining_reader<R: Read + Send + 'static>(mut r: R) -> mpsc::Receiver<(String, bool)> {
-        let (tx, rx) = mpsc::channel();
+    struct SharedPipeCapture {
+        buf: Arc<Mutex<(Vec<u8>, bool)>>,
+        done_rx: mpsc::Receiver<()>,
+    }
+
+    impl SharedPipeCapture {
+        fn take_after_wait(self, wait: Duration) -> (String, bool) {
+            let _ = self.done_rx.recv_timeout(wait);
+            let guard = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+            (String::from_utf8_lossy(&guard.0).to_string(), guard.1)
+        }
+    }
+
+    /// R2-M5: Incrementally capture stdout/stderr into a shared buffer so partial output
+    /// read before timeout or lingering-FD exit is NEVER lost.
+    fn spawn_draining_reader<R: Read + Send + 'static>(mut r: R) -> SharedPipeCapture {
+        let buf = Arc::new(Mutex::new((Vec::new(), false)));
+        let buf_c = Arc::clone(&buf);
+        let (done_tx, done_rx) = mpsc::channel();
         thread::spawn(move || {
-            let mut captured = Vec::new();
-            let mut truncated = false;
             let mut chunk = [0u8; 4096];
             loop {
                 match r.read(&mut chunk) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let rem = CELL_CAPTURE_CAP_BYTES.saturating_sub(captured.len());
+                        let mut g = buf_c.lock().unwrap_or_else(|e| e.into_inner());
+                        let rem = CELL_CAPTURE_CAP_BYTES.saturating_sub(g.0.len());
                         if rem > 0 {
                             let take = rem.min(n);
-                            captured.extend_from_slice(&chunk[..take]);
+                            g.0.extend_from_slice(&chunk[..take]);
                             if take < n {
-                                truncated = true;
+                                g.1 = true;
                             }
                         } else {
-                            truncated = true;
+                            g.1 = true;
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
-            let _ = tx.send((String::from_utf8_lossy(&captured).to_string(), truncated));
+            let _ = done_tx.send(());
         });
-        rx
+        SharedPipeCapture { buf, done_rx }
     }
 
     pub fn run_cell_command(
@@ -1333,6 +1593,7 @@ mod unix_impl {
         };
 
         // Scrubbed environment: ZERO host secrets, NO JEO_BOT_HOME, NO daemon.token, NO API keys!
+        let run_id = random_hex(12)?;
         let mut cell_env = BTreeMap::new();
         for key in ["PATH", "LANG", "LC_ALL", "TERM"] {
             if let Ok(val) = std::env::var(key) {
@@ -1345,6 +1606,7 @@ mod unix_impl {
         );
         cell_env.insert("JEO_CELL_TOKEN".to_string(), raw_token);
         cell_env.insert("JEO_CELL_ROLE".to_string(), cfg.role.as_str().to_string());
+        cell_env.insert("JEO_CELL_RUN_ID".to_string(), run_id.clone());
 
         let prep_res = prepare_sandboxed_command_with_uds(
             cfg.sandbox_mode,
@@ -1374,22 +1636,49 @@ mod unix_impl {
                 .envs(&prepared.env)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+                .stderr(Stdio::piped())
+                .process_group(0);
             if prepared.workspace.is_dir() {
                 cmd.current_dir(&prepared.workspace);
             }
             let mut child = cmd.spawn()?;
             let child_pid = child.id();
-            let out_rx = child.stdout.take().map(spawn_draining_reader);
-            let err_rx = child.stderr.take().map(spawn_draining_reader);
+            let my_pgid = getpgrp().as_raw().max(0) as u32;
+            let mut tracked_pids = BTreeSet::new();
+            let mut tracked_pgids = BTreeSet::new();
+            tracked_pids.insert(child_pid);
+            if child_pid > 1 && child_pid != my_pgid {
+                tracked_pgids.insert(child_pid);
+            }
+            let out_cap = child.stdout.take().map(spawn_draining_reader);
+            let err_cap = child.stderr.take().map(spawn_draining_reader);
             let start = Instant::now();
+            let mut last_poll = Instant::now() - Duration::from_millis(100);
             let status = loop {
+                if last_poll.elapsed() >= Duration::from_millis(35) {
+                    snapshot_cell_processes(my_pgid, &mut tracked_pids, &mut tracked_pgids);
+                    last_poll = Instant::now();
+                }
                 match child.try_wait()? {
-                    Some(st) => break Some(st),
+                    Some(st) => {
+                        // R2-M2 + R2-M5: Kill any lingering descendants on normal exit too.
+                        kill_cell_descendants(
+                            my_pgid,
+                            &mut tracked_pids,
+                            &mut tracked_pgids,
+                            &run_id,
+                        );
+                        break Some(st);
+                    }
                     None if start.elapsed() >= cfg.timeout => {
-                        // M-2: Revoke token immediately and SIGKILL entire descendant tree.
+                        // M-2 + R2-M2: Revoke token immediately and SIGKILL entire tree/pgroup/run-id.
                         revoke_guard.revoke_now();
-                        kill_process_tree(child_pid);
+                        kill_cell_descendants(
+                            my_pgid,
+                            &mut tracked_pids,
+                            &mut tracked_pgids,
+                            &run_id,
+                        );
                         let _ = child.kill();
                         let _ = child.wait();
                         break None;
@@ -1397,11 +1686,11 @@ mod unix_impl {
                     None => thread::sleep(Duration::from_millis(15)),
                 }
             };
-            let (stdout, stdout_truncated) = out_rx
-                .and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok())
+            let (stdout, stdout_truncated) = out_cap
+                .map(|c| c.take_after_wait(Duration::from_millis(500)))
                 .unwrap_or_default();
-            let (stderr, stderr_truncated) = err_rx
-                .and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok())
+            let (stderr, stderr_truncated) = err_cap
+                .map(|c| c.take_after_wait(Duration::from_millis(500)))
                 .unwrap_or_default();
             Ok((
                 status.and_then(|s| s.code()),
@@ -1759,6 +2048,244 @@ mod unix_impl {
                         sb_res.stdout
                     );
                 }
+            }
+
+            shutdown.store(true, Ordering::Relaxed);
+            let _ = srv.join();
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn wave5a_pass3_r2_m2_m3_m5_m7_l2_regressions() {
+            let base = PathBuf::from(format!("/tmp/jw5p3{}", random_hex(4).unwrap()));
+            let home_dir = base.join("h");
+            let ws_dir = base.join("w");
+            ensure_private_dir(&base).unwrap();
+            ensure_private_dir(&home_dir).unwrap();
+            ensure_private_dir(&ws_dir).unwrap();
+            let uds = base.join("host.sock");
+
+            let home = BotHome::new(home_dir.clone());
+            let orch = BotOrchestrator::new(home.clone());
+            orch.init().unwrap();
+
+            // R2-L2: Space-first connector isolation even when a bot is shared default of fin and ops.
+            {
+                let db = home.open_db().unwrap();
+                db.insert_space(&jeo_bot_types::SpaceRecord {
+                    slug: "fin".into(),
+                    display_name: "Finance".into(),
+                    workspace_path: ws_dir.to_string_lossy().to_string(),
+                    default_bot: Some("sharedbot".into()),
+                    access_mode: "read_write".into(),
+                    kg_namespace: "fin".into(),
+                    browser_profile_id: None,
+                    sandbox_mode: SandboxMode::Auto,
+                    archived: false,
+                    created_at: now_iso(),
+                    updated_at: now_iso(),
+                })
+                .unwrap();
+                db.insert_space(&jeo_bot_types::SpaceRecord {
+                    slug: "ops".into(),
+                    display_name: "Ops".into(),
+                    workspace_path: ws_dir.to_string_lossy().to_string(),
+                    default_bot: Some("sharedbot".into()),
+                    access_mode: "read_write".into(),
+                    kg_namespace: "ops".into(),
+                    browser_profile_id: None,
+                    sandbox_mode: SandboxMode::Auto,
+                    archived: false,
+                    created_at: now_iso(),
+                    updated_at: now_iso(),
+                })
+                .unwrap();
+                db.upsert_connector_binding(&jeo_bot_types::ConnectorBinding {
+                    id: "conn_fin".into(),
+                    bot_slug: "sharedbot".into(),
+                    kind: jeo_bot_types::ConnectorKind::Slack,
+                    workspace_id: "fin".into(),
+                    display_name: "fin-slack".into(),
+                    enabled: true,
+                    token_env: Some("FIN_TOK".into()),
+                    auth_mode: "token_env".into(),
+                    members: vec![],
+                    allowed_role_ids: vec![],
+                    google_enabled: false,
+                    mentions_known: false,
+                    skill_bound: false,
+                    config_json: "{}".into(),
+                    created_at: now_iso(),
+                    updated_at: now_iso(),
+                })
+                .unwrap();
+                db.upsert_connector_binding(&jeo_bot_types::ConnectorBinding {
+                    id: "conn_ops".into(),
+                    bot_slug: "sharedbot".into(),
+                    kind: jeo_bot_types::ConnectorKind::Slack,
+                    workspace_id: "ops".into(),
+                    display_name: "ops-slack".into(),
+                    enabled: true,
+                    token_env: Some("OPS_TOK".into()),
+                    auth_mode: "token_env".into(),
+                    members: vec![],
+                    allowed_role_ids: vec![],
+                    google_enabled: false,
+                    mentions_known: false,
+                    skill_bound: false,
+                    config_json: "{}".into(),
+                    created_at: now_iso(),
+                    updated_at: now_iso(),
+                })
+                .unwrap();
+            }
+
+            let (fin_tok, _) =
+                issue_peer_token(&home, PeerRole::Connector, "default", "fin", "fin", 300).unwrap();
+            let (worker_tok, _) =
+                issue_peer_token(&home, PeerRole::Worker, "default", "main", "wk", 300).unwrap();
+
+            let (listener, canon_sock) = bind_host_uds_listener(&uds).unwrap();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let sd_bg = Arc::clone(&shutdown);
+            let home_bg = home.clone();
+            let sock_bg = canon_sock.clone();
+            let srv = thread::spawn(move || {
+                let _ = serve_host_uds_with_listener(home_bg, listener, sock_bg, true, sd_bg);
+            });
+
+            // R2-L2 check: fin token sees conn_fin ONLY (never conn_ops).
+            let fin_conns = uds_rpc_call(
+                &canon_sock,
+                &fin_tok,
+                "privsep.connector_call",
+                json!({ "op": "list" }),
+            )
+            .unwrap();
+            assert_eq!(fin_conns["ok"], true, "{fin_conns}");
+            let s_conns = fin_conns.to_string();
+            assert!(s_conns.contains("conn_fin"), "{s_conns}");
+            assert!(
+                !s_conns.contains("conn_ops"),
+                "R2-L2 cross-space connector leak: {s_conns}"
+            );
+
+            // R2-M7: reject oversized fields and >16 pending capture requests per token.
+            let big = "x".repeat(60_000);
+            let bad_cap = uds_rpc_call(
+                &canon_sock,
+                &worker_tok,
+                "authd.capture_request",
+                json!({ "kind": big, "scope": "s", "reason": "r" }),
+            )
+            .unwrap();
+            assert_eq!(bad_cap["ok"], false, "{bad_cap}");
+            for idx in 0..MAX_PENDING_CAPTURES_PER_TOKEN {
+                let r = uds_rpc_call(
+                    &canon_sock,
+                    &worker_tok,
+                    "authd.capture_request",
+                    json!({ "kind": "api_key", "scope": format!("s{idx}"), "reason": "ok" }),
+                )
+                .unwrap();
+                assert_eq!(r["ok"], true, "req {idx} failed: {r}");
+            }
+            let overflow_cap = uds_rpc_call(
+                &canon_sock,
+                &worker_tok,
+                "authd.capture_request",
+                json!({ "kind": "api_key", "scope": "overflow", "reason": "too many" }),
+            )
+            .unwrap();
+            assert_eq!(overflow_cap["ok"], false, "{overflow_cap}");
+            assert_eq!(overflow_cap["result"]["error"], "capture_queue_full");
+
+            // R2-M5: `echo RESULT; sleep 333 & exit 0` keeps stdout and exits quickly.
+            let t5 = Instant::now();
+            let res5 = run_cell_command(
+                &home,
+                CellRunConfig {
+                    uds_path: canon_sock.clone(),
+                    role: PeerRole::Readonly,
+                    scope: "default".into(),
+                    space_slug: "main".into(),
+                    workspace: ws_dir.clone(),
+                    sandbox_mode: SandboxMode::Off,
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), "echo RESULT; sleep 333 & exit 0".into()],
+                    timeout: Duration::from_secs(5),
+                    preissued_token: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(res5.exit_code, Some(0), "{res5:?}");
+            assert!(
+                res5.stdout.contains("RESULT"),
+                "R2-M5 lost stdout: {res5:?}"
+            );
+            assert!(
+                t5.elapsed() < Duration::from_secs(3),
+                "R2-M5 took {:?}",
+                t5.elapsed()
+            );
+
+            // R2-M2: timeout kills subshell background, detached, and setsid children.
+            let t2 = Instant::now();
+            let res2 = run_cell_command(
+                &home,
+                CellRunConfig {
+                    uds_path: canon_sock.clone(),
+                    role: PeerRole::Readonly,
+                    scope: "default".into(),
+                    space_slug: "main".into(),
+                    workspace: ws_dir,
+                    sandbox_mode: SandboxMode::Off,
+                    program: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "(sleep 331 &); nohup sleep 332 >/dev/null 2>&1 & /usr/bin/python3 -c 'import subprocess,time; subprocess.Popen([\"sleep\",\"334\"], start_new_session=True); time.sleep(10)'".into(),
+                    ],
+                    timeout: Duration::from_secs(2),
+                    preissued_token: None,
+                },
+            )
+            .unwrap();
+            assert!(
+                t2.elapsed() < Duration::from_secs(4),
+                "R2-M2 took {:?}",
+                t2.elapsed()
+            );
+            assert_eq!(res2.exit_code, None);
+            let ps_out = Command::new("ps")
+                .args(["-axo", "pid=,command="])
+                .output()
+                .unwrap();
+            let ps_txt = String::from_utf8_lossy(&ps_out.stdout);
+            for marker in ["sleep 331", "sleep 332", "sleep 333", "sleep 334"] {
+                let alive = ps_txt
+                    .lines()
+                    .any(|l| l.contains(marker) && !l.contains("/bin/sh -c"));
+                assert!(!alive, "R2-M2 survivor found for '{marker}':\n{ps_txt}");
+            }
+
+            // R2-M3: 3 separate child processes holding 4 idle connections each must NOT block pings.
+            let py = "import socket,sys,time; s=[socket.socket(socket.AF_UNIX) for _ in range(4)]; [x.connect(sys.argv[1]) for x in s]; [x.sendall(b'\\x00') for x in s]; time.sleep(3)";
+            let hogs: Vec<std::process::Child> = (0..3)
+                .map(|_| {
+                    Command::new("/usr/bin/python3")
+                        .args(["-c", py, &canon_sock.to_string_lossy()])
+                        .spawn()
+                        .unwrap()
+                })
+                .collect();
+            thread::sleep(Duration::from_millis(300));
+            for i in 0..10 {
+                let p = uds_rpc_call(&canon_sock, &worker_tok, "host.ping", json!({})).unwrap();
+                assert_eq!(p["ok"], true, "R2-M3 ping {i} blocked: {p}");
+            }
+            for mut h in hogs {
+                let _ = h.kill();
+                let _ = h.wait();
             }
 
             shutdown.store(true, Ordering::Relaxed);

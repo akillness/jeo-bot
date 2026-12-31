@@ -45,9 +45,7 @@ const SQLITE_SIDECAR_FILES: &[&str] = &[
 ];
 
 fn write_private_file_exclusive(path: &Path, bytes: &[u8]) -> Result<(), BotsError> {
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
-    }
+    let resolved = jeo_bot_store::resolve_writable_output_path(path)?;
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -55,7 +53,7 @@ fn write_private_file_exclusive(path: &Path, bytes: &[u8]) -> Result<(), BotsErr
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut f = opts.open(path)?;
+    let mut f = opts.open(&resolved)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(())
@@ -460,6 +458,17 @@ impl BotOrchestrator {
                 "--encrypt requires --passphrase-env <VAR>".into(),
             ));
         }
+        // R2-L5: Fail cleanly if required state.db is missing before creating staging/archive.
+        let db_path = self.home.db_path();
+        match fs::symlink_metadata(&db_path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
+            _ => {
+                return Err(BotsError::InvalidArg(format!(
+                    "cannot create backup: required state.db not found at '{}'",
+                    db_path.display()
+                )));
+            }
+        }
         let stage = std::env::temp_dir().join(format!("jeo-bkp-stage-{}", random_hex(6)?));
         ensure_private_dir(&stage)?;
         let res = (|| -> Result<BackupManifest, BotsError> {
@@ -467,16 +476,13 @@ impl BotOrchestrator {
             let mut skipped_files = Vec::new();
             let mut total_bytes = 0usize;
 
-            let db_path = self.home.db_path();
-            if db_path.is_file() {
-                let db = self.home.open_db()?;
-                let snap = stage.join("state.db");
-                db.vacuum_into(&snap)?;
-                drop(db);
-                let bytes = fs::read(&snap)?;
-                total_bytes = total_bytes.saturating_add(bytes.len());
-                data_map.insert("state.db".to_string(), bytes);
-            }
+            let db = self.home.open_db()?;
+            let snap = stage.join("state.db");
+            db.vacuum_into(&snap)?;
+            drop(db);
+            let bytes = fs::read(&snap)?;
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            data_map.insert("state.db".to_string(), bytes);
             let kg_path = self.home.kg_db_path();
             if kg_path.is_file() {
                 // M-5: Propagate kg.db open/backup corruption errors instead of swallowing them.
@@ -646,9 +652,9 @@ impl BotOrchestrator {
             }
         }
 
-        // Extract and verify inside a private sibling staging directory first.
-        let stage_parent = canon_target.parent().unwrap_or(&canon_target);
-        let stage = stage_parent.join(format!(".jeo-restore-stage-{}", random_hex(6)?));
+        // R2-M4: Stage restore files INSIDE the target directory (works even when the
+        // target's parent directory is read-only, e.g. systemd /var/lib or Compose /data).
+        let stage = canon_target.join(format!(".jeo-restore-staging-{}", random_hex(6)?));
         ensure_private_dir(&stage)?;
         let res = (|| -> Result<BackupVerifyReport, BotsError> {
             for (rel, bytes) in &data_map {
@@ -738,6 +744,17 @@ impl BotOrchestrator {
                     return Err(BotsError::InvalidArg(format!(
                         "restored target kg.db integrity check failed: {integ}"
                     )));
+                }
+            }
+            if !report.encrypted {
+                // R2-L6: Warn explicitly on plaintext restore that activity.key/head were excluded.
+                let warn = "plaintext restore omits activity.key/activity-head.json; if this home already logged activity entries, `jeo-bot activity verify-chain` may report TAMPERED/mismatch (use --encrypt to preserve the chain)".to_string();
+                if !report
+                    .notes
+                    .iter()
+                    .any(|n| n.contains("activity verify-chain") || n.contains("verify-chain"))
+                {
+                    report.notes.push(warn);
                 }
             }
             Ok(report)
@@ -893,6 +910,44 @@ mod tests {
         assert!(orch
             .backup_create(&base.join("corruptkg.jeobkp"), false, None)
             .is_err());
+        let _ = fs::remove_file(home_dir.join("kg.db"));
+
+        // R2-L5: backup_create fails cleanly when state.db is missing (never creates 0-file archive).
+        let empty_home = BotOrchestrator::new(BotHome::new(base.join("empty_home")));
+        fs::create_dir_all(&empty_home.home.root).unwrap();
+        let empty_out = base.join("empty.jeobkp");
+        assert!(empty_home.backup_create(&empty_out, false, None).is_err());
+        assert!(!empty_out.exists());
+
+        // R2-M4: Restoring over garbage/corrupt live state.db succeeds with --confirm-live-overwrite.
+        fs::write(home_dir.join("state.db"), b"GARBAGE NOT A SQLITE DB").unwrap();
+        let r_garbage = orch
+            .backup_restore(&plain_bkp, &home_dir, None, true, true)
+            .unwrap();
+        assert_eq!(r_garbage.db_integrity, "ok");
+        // R2-L6: Plaintext restore reports activity-chain warning note.
+        assert!(
+            r_garbage
+                .notes
+                .iter()
+                .any(|n| n.contains("activity.key") && n.contains("verify-chain")),
+            "expected R2-L6 warning note, got {:?}",
+            r_garbage.notes
+        );
+
+        // R2-M4: Restore succeeds when target's parent directory is read-only (0555).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_parent = base.join("ro_parent");
+            let writable_target = ro_parent.join("target");
+            ensure_private_dir(&writable_target).unwrap();
+            fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_res = orch.backup_restore(&plain_bkp, &writable_target, None, false, false);
+            let _ = fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o755));
+            let ro_rep = ro_res.expect("R2-M4 restore must succeed with 0555 parent dir");
+            assert_eq!(ro_rep.db_integrity, "ok");
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
