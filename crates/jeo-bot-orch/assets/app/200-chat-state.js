@@ -59,10 +59,12 @@
     state.roomDetailLoadingId = null;
   }
 
-  // Refetch the room Chat shows now, which may no longer be the one an earlier request was for.
+  // Refetch the room Chat shows now, which may no longer be the one an earlier request was for. One that
+  // could not be loaded gets another try.
   function reloadActiveRoom() {
     const s = getActiveSession();
-    const rid = (s && s.kind === "room" && s.room_id) || (!s && state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.id);
+    const rid = (s && s.kind === "room" && s.room_id) || (!s && state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.id) ||
+      (!s && isGroupFailed() && state.roomDetailLoadingId);
     return rid ? loadRoomDetail(rid) : Promise.resolve();
   }
 

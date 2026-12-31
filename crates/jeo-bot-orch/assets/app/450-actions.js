@@ -458,6 +458,7 @@
     // The new list of groups does not have it either, and leads away from here.
     if (res.status === 404) await loadOrch({ force: true });
     if (seq !== state.roomFetchSeq) return;
+    if (!res.ok && !state.activeRoomDetail) { groupNotLoaded(); return; }
     state.roomDetailLoadingId = null;
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     state.activeRoomDetail = res.data;
