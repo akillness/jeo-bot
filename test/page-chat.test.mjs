@@ -264,6 +264,20 @@ test("a message from a channel does not stand on the side of the owner", () => {
   }
 });
 
+test("a test run is marked, alone and in a group, and a real answer stays as it is", () => {
+  const { page, texts } = pageParts([...BASICS, "buildTaskAnswer", "isTestLine", "isTestOnly", "buildRoomMessage"], {
+    state: { lang: "en", isOwner: true }, buildSaid: (_slug, _at, nodes) => nodes.at(-1), botName: (slug) => slug
+  });
+  const words = (node) => node.children.map((n) => [n.className, n.textContent]);
+  const task = { id: 1, bot_slug: "ops", state: "done", dry_run: true, result_text: "[dry-run:ops] acknowledged: hello" };
+  assert.deepEqual(words(page.buildTaskAnswer(task)), [["msg-word", texts.testDone]]);
+  assert.deepEqual(words(page.buildTaskAnswer({ ...task, dry_run: false, confirm_choice_label: "Run read-only / dry-run instead", result_text: "I only looked." })),
+    [["msg-body", "I only looked."], ["msg-word", texts.testDone]]);
+  assert.deepEqual(words(page.buildTaskAnswer({ ...task, dry_run: false, result_text: "[dry-run: what is it?]" })), [["msg-body", "[dry-run: what is it?]"]]);
+  assert.deepEqual(words(page.buildRoomMessage({ sender: "ops", text: task.result_text })), [["msg-word", texts.testDone]]);
+  assert.deepEqual(words(page.buildRoomMessage({ sender: "ops", text: "Hello" })), [["msg-body", "Hello"]]);
+});
+
 test("the time stands once for messages less than ten minutes apart, and at every new day", () => {
   const { page } = pageParts(["needsTime"], {});
   const at = (day, hour, minute) => new Date(2026, 0, day, hour, minute).toISOString();

@@ -360,6 +360,11 @@
     return Boolean(entry.dry_run) || entry.confirm_choice_label === "Run read-only / dry-run instead";
   }
 
+  /* A test run has no answer, only a line of the program. It is in the details. */
+  function isTestLine(text, slug) {
+    return text.indexOf("[dry-run:" + slug + "]") === 0;
+  }
+
   function buildTaskAnswer(task) {
     if (task.state === "needs_confirm") return buildConfirmCard(task, true);
     const botBubble = el("div", "msg-bubble");
@@ -371,9 +376,8 @@
       botBubble.appendChild(makeButton("task-stop:" + task.id, "btn-ghost btn-xs", t("stop"), function () { cancelTask(task.id); }, stopping));
       return botBubble;
     }
-    // A test run has no answer, only a line of the program. It is in the details.
     const answer = safeStr(task.result_text);
-    if (answer && answer.indexOf("[dry-run:") !== 0) botBubble.appendChild(el("div", "msg-body", answer));
+    if (answer && !isTestLine(answer, task.bot_slug)) botBubble.appendChild(el("div", "msg-body", answer));
     if (task.state === "failed") {
       botBubble.appendChild(el("strong", "msg-word is-bad", t("stFailed")));
       if (!state.isOwner && noAiKeys(task.error_text)) botBubble.appendChild(buildReason(task.error_text));
@@ -749,7 +753,8 @@
     if (m.handoff) {
       bubble.appendChild(el("strong", "msg-word is-bad", t("stFailed")));
       if (m.error) bubble.appendChild(buildReason(m.error));
-    } else bubble.appendChild(el("div", "msg-body", safeStr(m.text)));
+    } else if (isTestLine(safeStr(m.text), sender)) bubble.appendChild(el("p", "msg-word", t("testDone")));
+    else bubble.appendChild(el("div", "msg-body", safeStr(m.text)));
     return buildSaid(sender, m.created_at, [name, bubble], null);
   }
 
