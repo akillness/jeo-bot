@@ -10,7 +10,8 @@
       waitOne: "{bot}: {title}",
       waitMany: "{n} waiting · {bot}: {title}",
       look: "Look",
-      msgMenu: "More for this message"
+      msgMenu: "More for this message",
+      inlineConfirmMoreSuffix: " more waiting → Activity"
     },
     ko: {
       newChat: "새 대화",
@@ -22,7 +23,8 @@
       waitOne: "{bot}: {title}",
       waitMany: "{n}건 대기 · {bot}: {title}",
       look: "보기",
-      msgMenu: "이 메시지 메뉴"
+      msgMenu: "이 메시지 메뉴",
+      inlineConfirmMoreSuffix: "건 승인 대기 → 활동"
     }
   };
   Object.assign(I18N.en, CHAT_I18N.en);

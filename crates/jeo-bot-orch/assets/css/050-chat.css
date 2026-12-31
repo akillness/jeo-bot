@@ -92,10 +92,10 @@
   overflow-y: auto;
 }
 
-/* 626px is what a phone needs around the text: the bars, the answers and the message box.
+/* 500px is what a phone needs around the text: the bars, the answers and the message box.
    The shade at the lower edge stays until the end of the text is reached. */
 .inline-confirm-banner .confirm-card-text {
-  max-height: clamp(40px, calc(100dvh - 626px), var(--card-text-max));
+  max-height: clamp(40px, calc(100dvh - 500px), var(--card-text-max));
   overflow-y: auto;
   background:
     linear-gradient(transparent, var(--bg-surface-solid) 75%) bottom / 100% 28px no-repeat local,
