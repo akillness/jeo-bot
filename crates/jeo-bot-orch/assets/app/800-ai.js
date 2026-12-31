@@ -495,8 +495,8 @@
     renderSidebar();
     syncStartSteps();
     setConnection();
-    // Its first row says how many are connected.
-    if (isPage("settings")) scheduleRender({ page: true });
+    // One says how many are connected, the other lists their models.
+    if (isPage("settings") || isPage("botedit")) scheduleRender({ page: true });
   }
 
   /* An answer without the list. A key file that cannot be read is told on top of the page. */

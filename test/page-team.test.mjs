@@ -488,6 +488,34 @@ test("the editor names the AI of a bot also when it is not offered, and knows on
   assert.equal(menu("router:default", "agent:codex/gpt-x").names.length, 2);
 });
 
+test("the models in the editor follow an AI that is found later, but not under the finger", () => {
+  class Node extends FakeNode {
+    get options() { return this.all((n) => n.tag === "option"); }
+    querySelector() { return this.action("bot-edit:mode"); }
+  }
+  const body = new Node("div");
+  const document = { createElement: (tag) => new Node(tag), activeElement: null };
+  const state = { dirty: {}, pressedTarget: null };
+  let groups = [];
+  const { page } = pageParts([
+    ...BASICS, "makeModeSelect", "followModes", "makeSelect", "nameControl", "addOptions", "isAutoMode", "modeName", "stableJson", "isRecord", "clearNode"
+  ], {
+    document, state, botEditor: { saved: { mode: "auto" }, draft: { mode: "auto" } }, byId: () => body, modeGroups: () => groups, connectedAgents: () => [], editBot: () => {}
+  });
+  const select = body.appendChild(page.makeModeSelect("auto"));
+  const values = () => select.options.map((option) => option.value).join();
+  const drawn = select.firstChild;
+  page.followModes();
+  assert.equal(select.firstChild, drawn, "nothing new, nothing drawn");
+  groups = [{ label: "Codex", options: [["agent:codex/gpt-x", "GPT X"]] }];
+  document.activeElement = select;
+  page.followModes();
+  assert.deepEqual([values(), state.dirty.page], ["auto", true], "it waits until the list is left");
+  document.activeElement = null;
+  page.followModes();
+  assert.deepEqual([values(), select.value, body.children.length], ["auto,agent:codex/gpt-x", "auto", 1]);
+});
+
 test("the editor always shows the way to full access and what the list of tools does not cover", () => {
   for (const [was, now] of [["readonly", "readonly"], ["readonly", "worktree-write"], ["full", "full"]]) {
     const { page, texts } = pageParts([

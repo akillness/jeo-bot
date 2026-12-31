@@ -329,6 +329,19 @@
     return select;
   }
 
+  /* An AI that was found or signed in later. Never under the finger: an open list would close. */
+  function followModes() {
+    const select = byId("bot-editor-body").querySelector("[data-action='bot-edit:mode']");
+    if (!select) return;
+    const fresh = makeModeSelect(botEditor.draft.mode);
+    const names = function (list) { return stableJson(Array.from(list.options, function (option) { return [option.value, option.textContent]; })); };
+    if (names(select) === names(fresh)) return;
+    if (document.activeElement === select || state.pressedTarget === select) { state.dirty.page = true; return; }
+    clearNode(select);
+    while (fresh.firstChild) select.appendChild(fresh.firstChild);
+    select.value = botEditor.draft.mode;
+  }
+
   /* `null` follows the default, a list allows only its entries, an empty list allows none. */
   function buildAllowList(body, key, title, addLabel, known, hint) {
     const list = botEditor.draft[key];
@@ -450,8 +463,9 @@
       // It was saved, and the way back is not finished yet.
       if (popup.target !== null) return;
       // Back to the editor of one bot after the editor of another one was open.
-      if (botEditor.slug !== slug) openBotEditor(slug);
-      else followBot();
+      if (botEditor.slug !== slug) { openBotEditor(slug); return; }
+      followBot();
+      followModes();
     },
     dirty: function (slug) { return slug === undefined ? isBotEditorDirty() : hasBotEdits(slug); },
     drop: discardBotEdits
