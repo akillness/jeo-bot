@@ -15,6 +15,8 @@ use jeo_bot_types::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -993,6 +995,98 @@ pub fn worktree_list(
     Ok(entries)
 }
 
+fn normalize_possibly_missing_path(p: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(p) {
+        return canon;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = p.to_path_buf();
+    loop {
+        if let Ok(canon) = fs::canonicalize(&cur) {
+            let mut out = canon;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name().map(|s| s.to_os_string()) else {
+            return p.to_path_buf();
+        };
+        tail.push(name);
+        if !cur.pop() {
+            return p.to_path_buf();
+        }
+    }
+}
+
+fn read_lock_reason(lock_file: &Path) -> Option<String> {
+    if fs::symlink_metadata(lock_file).is_err() {
+        return None;
+    }
+    let reason = fs::read(lock_file)
+        .ok()
+        .map(|b| {
+            let cap = b.len().min(512);
+            String::from_utf8_lossy(&b[..cap]).trim().to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "locked".to_string());
+    Some(reason)
+}
+
+/// R4-L5 + R5-L4: Detects a worktree lock even when the worktree folder is missing (e.g. unplugged
+/// disk) by inspecting `<repo_common_dir>/worktrees/*/gitdir` and `<entry>/locked`.
+fn find_locked_worktree_reason(repo_root: &Path, wt_path: &Path) -> Option<String> {
+    if fs::symlink_metadata(wt_path)
+        .ok()
+        .is_some_and(|m| m.is_dir())
+    {
+        if let Ok((_canon_wt, wt_git_dir, _common_dir)) = resolve_git_dirs_no_symlinks(wt_path) {
+            if let Some(reason) = read_lock_reason(&wt_git_dir.join("locked")) {
+                return Some(reason);
+            }
+        }
+    }
+    let (_canon_repo, _repo_git_dir, common_dir) = resolve_git_dirs_no_symlinks(repo_root).ok()?;
+    let admin_root = common_dir.join("worktrees");
+    let entries = fs::read_dir(&admin_root).ok()?;
+    let target_norm = normalize_possibly_missing_path(wt_path);
+    for ent in entries.flatten() {
+        let ep = ent.path();
+        let Ok(meta) = fs::symlink_metadata(&ep) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let gitdir_file = ep.join("gitdir");
+        let Ok(gd_meta) = fs::symlink_metadata(&gitdir_file) else {
+            continue;
+        };
+        if gd_meta.file_type().is_symlink()
+            || !gd_meta.is_file()
+            || gd_meta.len() > GIT_SNAP_MAX_HEAD_BYTES
+        {
+            continue;
+        }
+        let Ok(gd_raw) = fs::read_to_string(&gitdir_file) else {
+            continue;
+        };
+        let gd_trim = gd_raw.trim();
+        if gd_trim.is_empty() {
+            continue;
+        }
+        let gd_path = PathBuf::from(gd_trim);
+        let wt_candidate = gd_path.parent().unwrap_or(&gd_path);
+        if normalize_possibly_missing_path(wt_candidate) == target_norm {
+            if let Some(reason) = read_lock_reason(&ep.join("locked")) {
+                return Some(reason);
+            }
+        }
+    }
+    None
+}
+
 pub fn worktree_remove(
     home: &BotHome,
     selector: &str,
@@ -1006,6 +1100,15 @@ pub fn worktree_remove(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("managed worktree '{selector}' not found"))?;
     let wt_path = PathBuf::from(&wt.worktree_path);
+    let repo_root = PathBuf::from(&wt.repo_root);
+    // R4-L5 + R5-L4: Check worktree lock BEFORE missing-folder / canonical-path checks so a
+    // locked worktree whose directory is missing is refused without deleting the DB record.
+    if let Some(reason) = find_locked_worktree_reason(&repo_root, &wt_path) {
+        return Err(format!(
+            "refusing to remove locked worktree '{}' ({reason}); unlock it first with `git worktree unlock`",
+            wt.name
+        ));
+    }
     let canon_wt_buf = jeo_bot_policy::verify_stored_canonical_workspace_with_hint(
         &wt.worktree_path,
         &format!("managed worktree '{}'", wt.id),
@@ -1052,27 +1155,6 @@ pub fn worktree_remove(
         ));
     }
 
-    let repo_root = PathBuf::from(&wt.repo_root);
-    if wt_path.is_dir() {
-        // R4-L5: Never remove a locked worktree on a single `--force` (matching git & Pass 3).
-        if let Ok((_canon_wt, wt_git_dir, _common_dir)) = resolve_git_dirs_no_symlinks(&wt_path) {
-            let lock_file = wt_git_dir.join("locked");
-            if fs::symlink_metadata(&lock_file).is_ok() {
-                let reason = fs::read(&lock_file)
-                    .ok()
-                    .map(|b| {
-                        let cap = b.len().min(512);
-                        String::from_utf8_lossy(&b[..cap]).trim().to_string()
-                    })
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "locked".to_string());
-                return Err(format!(
-                    "refusing to remove locked worktree '{}' ({reason}); unlock it first with `git worktree unlock`",
-                    wt.name
-                ));
-            }
-        }
-    }
     let archive_hook = if run_archive_hook && wt_path.is_dir() {
         match load_repo_hook_config(&repo_root).map_err(|e| e.to_string())? {
             Some(cfg) => match cfg.archive_command {
@@ -1551,9 +1633,157 @@ fn default_global_git_configs() -> Vec<PathBuf> {
     out
 }
 
-/// R2-H1 + R2-M5 + R2-L1 + R3-L1 + R4-L3: Generates a minimal config containing ONLY allow-listed
-/// non-executable format keys parsed in pure Rust (never invoking `git config` on untrusted files).
-/// Reads only `core.autocrlf` and `core.eol` from non-symlink global git config as fallback.
+fn current_user_uid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            if let Ok(m) = fs::metadata(home) {
+                return Some(m.uid());
+            }
+        }
+        fs::metadata(std::env::temp_dir()).ok().map(|m| m.uid())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+fn open_safe_user_owned_global_git_config(
+    path: &Path,
+    expected_uid: Option<u32>,
+) -> Option<(PathBuf, fs::File)> {
+    let canon = fs::canonicalize(path).ok()?;
+    let meta = fs::metadata(&canon).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    if let Some(uid) = expected_uid {
+        if meta.uid() != uid {
+            return None;
+        }
+    }
+    let file = fs::File::open(&canon).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    if let Some(uid) = expected_uid {
+        if fmeta.uid() != uid {
+            return None;
+        }
+    }
+    Some((canon, file))
+}
+
+fn resolve_global_include_path(raw: &str, base_dir: &Path) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")?;
+        return Some(PathBuf::from(home).join(rest));
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_absolute() {
+        Some(p)
+    } else {
+        Some(base_dir.join(p))
+    }
+}
+
+/// R5-L4: Reads ONLY allow-listed `core.autocrlf` and `core.eol` from user-owned global git
+/// configs, following symlinks to regular user-owned files and bounded `[include]` `path = ...`
+/// directives (`depth <= 4`, cycle-safe, total file budget `<= 16`, zero subprocess execution).
+#[allow(clippy::too_many_arguments)]
+fn parse_global_git_config_crlf(
+    path: &Path,
+    expected_uid: Option<u32>,
+    depth: u8,
+    active: &mut BTreeSet<PathBuf>,
+    budget: &mut u8,
+    autocrlf: &mut Option<&'static str>,
+    eol: &mut Option<&'static str>,
+) {
+    if depth > 4 || *budget == 0 {
+        return;
+    }
+    let Some((canon, file)) = open_safe_user_owned_global_git_config(path, expected_uid) else {
+        return;
+    };
+    if !active.insert(canon.clone()) {
+        return;
+    }
+    *budget = budget.saturating_sub(1);
+    let base_dir = canon.parent().unwrap_or_else(|| Path::new("."));
+    let reader = BufReader::new(file.take(GIT_SNAP_MAX_CONFIG_BYTES));
+    let mut section = String::new();
+    for line_res in reader.lines() {
+        let Ok(raw_line) = line_res else {
+            break;
+        };
+        let mut rest = raw_line.trim();
+        if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
+            continue;
+        }
+        if let Some(after_open) = rest.strip_prefix('[') {
+            if let Some(close_idx) = after_open.find(']') {
+                let header = after_open[..close_idx].trim();
+                section = if header.contains([' ', '\t', '"']) {
+                    String::new()
+                } else {
+                    header.to_ascii_lowercase()
+                };
+                rest = after_open[close_idx + 1..].trim();
+                if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
+        let Some((k_raw, v_raw)) = rest.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim().to_ascii_lowercase();
+        let val_clean = strip_git_cfg_inline_comment(v_raw).trim_matches('"');
+        match (section.as_str(), key.as_str()) {
+            ("core", "autocrlf") => {
+                if let Some(v) = parse_safe_autocrlf(val_clean) {
+                    *autocrlf = Some(v);
+                }
+            }
+            ("core", "eol") => {
+                if let Some(v) = parse_safe_eol(val_clean) {
+                    *eol = Some(v);
+                }
+            }
+            ("include", "path") => {
+                if let Some(inc_path) = resolve_global_include_path(val_clean, base_dir) {
+                    parse_global_git_config_crlf(
+                        &inc_path,
+                        expected_uid,
+                        depth + 1,
+                        active,
+                        budget,
+                        autocrlf,
+                        eol,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    active.remove(&canon);
+}
+
+/// R2-H1 + R2-M5 + R2-L1 + R3-L1 + R4-L3 + R5-L4: Generates a minimal config containing ONLY
+/// allow-listed non-executable format keys parsed in pure Rust (never invoking `git config` on
+/// untrusted files). Reads only `core.autocrlf` and `core.eol` from user-owned global git config
+/// (following symlinks to user-owned regular files and bounded `[include]` directives).
 fn build_safe_git_config(common_dir: &Path, git_dir: &Path) -> Result<String, String> {
     let globals = default_global_git_configs();
     build_safe_git_config_with_globals(common_dir, git_dir, &globals)
@@ -1680,21 +1910,19 @@ fn build_safe_git_config_with_globals(
         Ok(())
     };
 
+    let expected_uid = current_user_uid();
+    let mut g_active = BTreeSet::new();
+    let mut g_budget = 16u8;
     for gpath in global_cfgs {
-        if fs::symlink_metadata(gpath).is_ok() {
-            let _ = parse_file(
+        if gpath.exists() || fs::symlink_metadata(gpath).is_ok() {
+            parse_global_git_config_crlf(
                 gpath,
-                true,
-                false,
-                &mut filemode,
-                &mut ignorecase,
-                &mut precompose,
+                expected_uid,
+                0,
+                &mut g_active,
+                &mut g_budget,
                 &mut autocrlf,
                 &mut eol,
-                &mut splitindex,
-                &mut worktree_cfg_enabled,
-                &mut objectformat,
-                &mut refstorage,
             );
         }
     }
@@ -3520,6 +3748,113 @@ mod tests {
         assert!(wt_lk.join("k.txt").is_file());
         run_g(&repo_lk, &["worktree", "unlock", &wt_lk.to_string_lossy()]);
         worktree_remove(&home, &c_lk.worktree.id, true, false, false).unwrap();
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r5_l4_symlink_include_global_gitconfig_and_locked_missing_worktree() {
+        let base = std::env::temp_dir().join(format!("jeo-bot-wt-r5l4-{}", random_hex(8).unwrap()));
+        let _ = fs::remove_dir_all(&base);
+        let jhome = base.join("jhome");
+        let dot_dir = base.join("dotfiles");
+        let fake_home = base.join("home");
+        let repo = base.join("repo");
+        let repo_lk = base.join("repo_lk");
+        fs::create_dir_all(&jhome).unwrap();
+        fs::create_dir_all(&dot_dir).unwrap();
+        fs::create_dir_all(&fake_home).unwrap();
+        let home = BotHome::new(jhome);
+        home.init().unwrap();
+
+        let run_g = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let init_repo = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            run_g(dir, &["init", "-b", "main"]);
+            run_g(dir, &["config", "user.email", "t@example.invalid"]);
+            run_g(dir, &["config", "user.name", "Tester"]);
+        };
+
+        // 1. Symlinked global gitconfig + relative & cycle-safe [include] setting core.autocrlf = true
+        let inc_a = dot_dir.join("inc-a.gitconfig");
+        let inc_b = dot_dir.join("inc-b.gitconfig");
+        let real_gc = dot_dir.join("real.gitconfig");
+        fs::write(&inc_a, "[include]\n\tpath = inc-b.gitconfig\n").unwrap();
+        fs::write(
+            &inc_b,
+            "[core]\n\tautocrlf = true\n[include]\n\tpath = inc-a.gitconfig\n",
+        )
+        .unwrap();
+        fs::write(&real_gc, "[include]\n\tpath = inc-a.gitconfig\n").unwrap();
+        let sym_gc = fake_home.join(".gitconfig");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_gc, &sym_gc).unwrap();
+        #[cfg(not(unix))]
+        fs::copy(&real_gc, &sym_gc).unwrap();
+
+        init_repo(&repo);
+        let (_cr, _gr, cd) = resolve_git_dirs_no_symlinks(&repo).unwrap();
+        let safe_cfg =
+            build_safe_git_config_with_globals(&cd, &cd, std::slice::from_ref(&sym_gc)).unwrap();
+        assert!(
+            safe_cfg.contains("autocrlf = true"),
+            "R5-L4 symlink+[include] global gitconfig should set autocrlf=true:\n{safe_cfg}"
+        );
+
+        // 2. Locked worktree whose folder is missing MUST be refused on --force with DB record intact
+        init_repo(&repo_lk);
+        fs::write(repo_lk.join("k.txt"), "keep\n").unwrap();
+        run_g(&repo_lk, &["add", "."]);
+        run_g(&repo_lk, &["commit", "-m", "init"]);
+        let c_lk = worktree_create(
+            &home,
+            &WorktreeCreateRequest {
+                name: "r5-locked-missing".into(),
+                repo_dir: repo_lk.clone(),
+                managed_root: None,
+                branch: None,
+                base_branch: None,
+                placement: WorktreePlacement::NewChild,
+                parent_worktree_id: None,
+                bot_slug: None,
+                setup_mode: WorktreeSetupMode::Skip,
+            },
+        )
+        .unwrap();
+        let wt_lk = PathBuf::from(&c_lk.worktree.worktree_path);
+        run_g(
+            &repo_lk,
+            &[
+                "worktree",
+                "lock",
+                "--reason",
+                "unplugged-disk",
+                &wt_lk.to_string_lossy(),
+            ],
+        );
+        fs::remove_dir_all(&wt_lk).unwrap();
+        let rm_err = worktree_remove(&home, &c_lk.worktree.id, true, false, false).unwrap_err();
+        assert!(
+            rm_err.contains("locked worktree") && rm_err.contains("unplugged-disk"),
+            "R5-L4 expected locked refusal on missing folder, got: {rm_err}"
+        );
+        let db = home.open_db().unwrap();
+        let still = db.get_managed_worktree(&c_lk.worktree.id).unwrap().unwrap();
+        assert_eq!(still.status, "active", "R5-L4 DB record must remain active");
 
         let _ = fs::remove_dir_all(&base);
     }
