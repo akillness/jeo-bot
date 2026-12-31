@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import vm from "node:vm";
-import { BASICS, FakeNode, HANGUL, asset, cssRule, pageParts } from "./page-parts.mjs";
+import { BASICS, FakeNode, HANGUL, asset, cssRule, pageConst, pageParts } from "./page-parts.mjs";
 
 test("the parts of the script are one valid script together", () => {
   // They stand inside one function, so no part can be checked alone.
@@ -262,4 +262,246 @@ test("Tab stops at a fold and not at what is inside a closed one", () => {
   const found = page.getFocusableElements({ querySelectorAll: (rule) => { asked = rule; return all; } });
   assert.equal(found.map((n) => n.name).join(), "first,in an open fold,summary");
   assert.match(asked, /summary/);
+});
+
+const BUBBLE = [...BASICS, "infoDot", "explain", "staysVisible", "describeControl", "addName", "makeField", "makeSwitch"];
+function bubbleWorld(more, lang) {
+  return pageParts(BUBBLE.filter((name) => !more[name]), {
+    bubbleCount: 0, hasPopover: () => true, STAYS: pageConst("STAYS"), STAYS_LIKE: pageConst("STAYS_LIKE"),
+    nameControl: (node, name) => { node.name = name; node.setAttribute("data-action", name); }, ...more
+  }, lang);
+}
+
+/* Who does not read one of these could lose something, send something out, let somebody in, or not
+   get on. `*`: every text whose name begins, ends or goes on like that. */
+const MUST_STAY = `
+  confirmAsk_* confirmAgent confirmFolder confirmTitle confirmFromChannel confirmAfterChannel confirmFromBots teamConfirmFrom
+  teamAskOutcome teamAskNoBot teamAskReported
+  codingModeHint teamMayChangeHint teamApprovalHint botEditAccessUp botEditCodeFolderNeeded botEditMcpHint teamPlannerRulesHint
+  botEditFolderHint botEditToolsHint botEditAccessFull
+  sessionPostHint sessionPollOnceHint teamJevHint teamMemoryHint teamJevElsewhere chipPost
+  channelSecurityNote aiKeyNote providersVaultErrorHint
+  hostPairHint hostPairLocalOnly hostPairIosHint hostPairSubtitle hostTunnelHint hostNoAddress authSubtitle
+  botRemoveHost botRemoveRun botRemoveRuns teamRemoveAlso teamRemovedNote teamOffWarn hideOlderNote startAgainNote aboutDeleteNote
+  evolveRollbackPrompt*
+  uncheckedNote teamReportNote evolveCuaDisabledDesc evolveCuaEnabledDesc evolveRattleNote teamJevStrictNote testDone lookOnly
+  channelEmpty noAiLine
+  *Err* channelProblem_* botEditFolder_* botEditNeed_* teamNeed_* botEditSoulLocked botEditFolderLocked botAccessHint teamConflict
+  teamClash teamBad* hostOwnerOnly hostRemoteNote startAiHint startBotsHint`.trim().split(/\s+/);
+
+test("what could cost the owner something is never hidden in a bubble", () => {
+  const { page, texts } = bubbleWorld({ tf: (key) => key });
+  const like = (name) => new RegExp(`^${name.replaceAll("*", ".*")}$`);
+  // Some of these texts come with a later part of the work. Their names are kept already.
+  const names = MUST_STAY.flatMap((name) => (name.includes("*") ? Object.keys(texts).filter((key) => like(name).test(key)) : [name]));
+  assert.ok(names.length > 100, `${names.length} texts`);
+  for (const key of names) {
+    const control = new FakeNode("input");
+    const line = page.explain(control, "Name", key);
+    assert.deepEqual([line.tag, line.className, line.textContent], ["p", "form-hint", key]);
+    assert.equal(line.all((n) => n.tag === "button").length, 0, key);
+    assert.equal(control.getAttribute("aria-describedby"), line.id, key);
+  }
+  for (const key of ["teamOnHint", "teamJevModeHint_off", "tipTeam", "tipPhone", "botEditSoulHint", "botEditCodeFolderHint", "jevModeCardSubtitle"]) {
+    const control = new FakeNode("input");
+    control.id = "it";
+    const made = page.explain(control, "Name", key);
+    const [button, bubble] = made.children;
+    assert.deepEqual([button.tag, button.className, bubble.className, bubble.textContent], ["button", "info", "tip", key]);
+    assert.equal(button.getAttribute("popovertarget"), bubble.id);
+    assert.deepEqual([bubble.getAttribute("popover"), bubble.getAttribute("role")], ["auto", "note"]);
+    assert.equal(control.getAttribute("aria-describedby"), bubble.id, "it is read without opening anything");
+    assert.equal(button.getAttribute("data-action"), "info:it", "the focus finds it again when the page is drawn anew");
+  }
+});
+
+test("a field has its name for screen readers, and the i stands beside it", () => {
+  for (const lang of ["en", "ko"]) {
+    const { texts } = pageParts([], {}, lang);
+    const { page } = bubbleWorld({ t: (key) => texts[key] ?? key }, lang);
+    const control = (name) => Object.assign(new FakeNode("input"), { name });
+    const input = control("team:priority 1");
+    const field = page.makeField(texts.teamPriority, input, "teamPriorityHint");
+    const label = field.all((n) => n.tag === "label")[0];
+    const dot = field.all((n) => n.className === "info")[0];
+    assert.equal(field.tag, "div", "a click on the i must not go to the field");
+    assert.deepEqual([label.htmlFor, label.textContent], [input.id, texts.teamPriority]);
+    assert.ok(input.id && !label.contains(dot) && label.parentNode.contains(dot));
+    assert.equal(dot.getAttribute("aria-label"), texts.aboutTip.replace("{name}", texts.teamPriority));
+
+    const box = page.makeSwitch("team-jev", texts.teamJev, "teamJevHint", true, () => {});
+    assert.equal(box.all((n) => n.className === "info").length, 0);
+    assert.ok(box.textContent.includes(texts.teamJevHint), "this one is always seen");
+    // A text that is no key, and a key with a value in it.
+    assert.ok(page.makeField("Name", control("a"), "Just words.").textContent.includes("Just words."));
+    const command = page.makeField("Name", control("b"), ["botEditAccessFull", { slug: "nubi" }]);
+    assert.ok(command.textContent.includes("jbs edit nubi"));
+  }
+});
+
+/* What stands between the brackets of every call of `name` in the script. */
+function callsOf(name) {
+  const source = asset("app.js");
+  return [...source.matchAll(new RegExp(`(?<!function )\\b${name}\\(`, "g"))].map((found) => {
+    let depth = 0;
+    let at = found.index + name.length;
+    do {
+      if (source[at] === "(") depth += 1;
+      if (source[at] === ")") depth -= 1;
+      at += 1;
+    } while (depth > 0);
+    return source.slice(found.index, at);
+  });
+}
+
+test("every explanation has a text in both languages", () => {
+  const html = asset("index.html");
+  const source = asset("app.js");
+  const asked = new Set();
+  for (const name of ["infoDot", "explain", "makeField", "makeSwitch", "describeControl", "addName"]) {
+    const calls = callsOf(name);
+    assert.ok(calls.length > 0, name);
+    for (const [, key] of calls.join("\n").matchAll(/"([a-z]+[A-Z]\w*)"/g)) asked.add(key);
+  }
+  for (const [, key] of source.matchAll(/^ .* tip: "(\w+)"/gm)) asked.add(key);
+  for (const [, key] of html.matchAll(/ data-(?:tip|name)="(\w+)"/g)) asked.add(key);
+  // Some come from a list: these names are only given to texts.
+  for (const [, key] of source.matchAll(/"((?:tip|team|botEdit)[A-Z]\w*Hint|tip[A-Z]\w*)"/g)) asked.add(key);
+  assert.ok(asked.size > 45, `${asked.size} names`);
+  for (const lang of ["en", "ko"]) {
+    const { texts } = pageParts([], {}, lang);
+    for (const key of asked) {
+      assert.ok(key.endsWith("_") ? Object.keys(texts).some((name) => name.startsWith(key)) : texts[key], `${lang}: no text ${key}`);
+    }
+  }
+  // Each "i" of the page itself belongs to a control.
+  for (const [tag] of html.matchAll(/<span[^>]* data-tip="[^>]*>/g)) assert.ok(html.includes(` id="${tag.match(/data-for="([^"]+)"/)?.[1]}"`), tag);
+});
+
+test("Escape closes only the bubble, then only the page", () => {
+  let bubble = true;
+  let closed = 0;
+  let steps = 0;
+  const popup = { layers: [{ name: "team" }] };
+  const world = { popup, state: {}, dom: {}, isBubbleOpen: () => bubble, hasPopover: () => true, closeBubble: () => { closed += 1; }, stepBack: () => { steps += 1; } };
+  const { page } = pageParts(["onEscape"], world);
+  const key = { target: null, preventDefault() {} };
+  page.onEscape(key);
+  assert.deepEqual([closed, steps], [0, 0], "the browser closes it, and nothing else happens");
+  page.hasPopover = () => false;
+  page.onEscape(key);
+  assert.deepEqual([closed, steps], [1, 0]);
+  bubble = false;
+  for (const no of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }, { defaultPrevented: true }]) page.onEscape({ ...key, ...no });
+  assert.equal(steps, 0, "a held key and Korean input close nothing");
+  page.onEscape(key);
+  assert.equal(steps, 1);
+});
+
+test("an error stays until it is closed, and the next one waits for that", () => {
+  const box = new FakeNode("div");
+  const timers = [];
+  const { page, texts } = pageParts([...BASICS, "showToast", "drawToast", "endToast"], {
+    dom: { toastContainer: box, promptInput: new FakeNode("textarea") }, state: { page: "" }, laterErrors: [], TOAST_TTL_MS: 4000,
+    keepThreadEnd: (change) => change(), window: { setTimeout: (run, ms) => timers.push(ms) }
+  });
+  Object.defineProperty(FakeNode.prototype, "isConnected", { configurable: true, get() { return box.contains(this); } });
+  box.querySelector = () => box.all((n) => n.tag === "button")[0];
+  const seen = () => box.children.map((toast) => [toast.getAttribute("role"), toast.firstChild.textContent].join(" "));
+  const close = () => box.all((n) => n.tag === "button")[0].click();
+
+  page.showToast("Saved", "success");
+  page.showToast("Copied", "success");
+  assert.deepEqual(seen(), ["status Copied"], "one at a time");
+  assert.ok(timers.length === 2 && timers.every((ms) => ms > 4000), "it goes by itself, a longer one later");
+
+  page.showToast("No answer", "error");
+  page.showToast("Not saved", "error");
+  page.showToast("Not saved", "error");
+  page.showToast("No answer", "error");
+  assert.deepEqual([seen(), timers.length], [["alert No answer"], 2]);
+  assert.equal(box.all((n) => n.tag === "button")[0].getAttribute("aria-label"), texts.popupClose);
+  close();
+  assert.deepEqual(seen(), ["alert Not saved"]);
+  close();
+  assert.deepEqual(seen(), [], "each error once");
+  delete FakeNode.prototype.isConnected;
+});
+
+test("a question is said once, and not when it was there before", () => {
+  const said = [];
+  let waits = [{ kind: "task", id: 1, face: "kkom" }];
+  const state = { knowsQuestions: false, hasTasksSnapshot: false, notifiedConfirmIds: new Set() };
+  const { page, texts } = pageParts(["safeStr", "tf", "sayNewQuestions"], { state, waitingItems: () => waits, botName: () => "Kkom", say: (text) => said.push(text) });
+  page.sayNewQuestions();
+  state.hasTasksSnapshot = true;
+  page.sayNewQuestions();
+  assert.deepEqual(said, []);
+  waits = [...waits, { kind: "run", id: 1, face: "jeo" }, { kind: "skill", id: 1, face: "jeo" }];
+  page.sayNewQuestions();
+  page.sayNewQuestions();
+  assert.deepEqual(said, [texts.sayWaits.replace("{bot}", "Kkom")]);
+  // Answered, and the same one waits again.
+  waits = [];
+  page.sayNewQuestions();
+  waits = [{ kind: "task", id: 1, face: "kkom" }];
+  page.sayNewQuestions();
+  assert.equal(said.length, 2);
+});
+
+test("a screen reader does not read a whole conversation that was only opened", () => {
+  const list = new FakeNode("div");
+  list.setAttribute("aria-live", "polite");
+  let chat = "bot:jeo";
+  let frame = null;
+  const state = { hasTasksSnapshot: true, roomDetailLoadingId: null, activeRoomDetail: null, readThread: "" };
+  const { page } = pageParts(["hushThread", "hushNewThread"], {
+    state, dom: { threadList: list }, teamUi: { live: true }, currentChatKey: () => chat, window: { requestAnimationFrame: (run) => { frame = run; } }
+  });
+  const now = () => [list.getAttribute("aria-live"), list.getAttribute("aria-busy")];
+  const nextFrame = () => { frame?.(); frame = null; };
+  page.hushNewThread();
+  assert.deepEqual(now(), ["off", "true"]);
+  nextFrame();
+  assert.deepEqual(now(), ["polite", null]);
+  page.hushNewThread();
+  assert.deepEqual([now(), frame], [["polite", null], null], "a new message of the same conversation is read");
+  chat = "room:2";
+  page.hushNewThread();
+  assert.deepEqual(now(), ["off", "true"]);
+  nextFrame();
+  // A group that is loaded again while it is open stays loud.
+  Object.assign(state, { roomDetailLoadingId: 2, activeRoomDetail: { id: 2 } });
+  page.hushNewThread();
+  assert.deepEqual(now(), ["polite", null]);
+});
+
+test("unsaved edits are asked about, and Keep editing goes back to the field", () => {
+  let dirty = true;
+  let left = 0;
+  let dropped = 0;
+  const nodes = {};
+  const dom = new Proxy(nodes, { get: (all, name) => (all[name] ??= new FakeNode("div")) });
+  const field = dom.popupBody.appendChild(new FakeNode("input"));
+  field.isConnected = true;
+  const popup = { target: null, asked: null, edited: null };
+  const { page } = pageParts(["leavePage", "keepEditing", "dropEdits", "renderPopupFoot", "stepBack"], {
+    popup, dom, state: { page: "team" }, byId: (id) => dom[id], isNarrow: () => false, isEditableElement: () => true, backPopup: () => { left += 1; },
+    PAGES: { team: { foot: "bar", dirty: () => dirty, drop: () => { dropped += 1; dirty = false; } } }
+  });
+  page.document.activeElement = field;
+  page.renderPopupFoot();
+  assert.deepEqual([dom.popupFoot.hidden, dom.bar.hidden, dom.popupAsk.hidden], [false, false, true]);
+  page.stepBack();
+  assert.deepEqual([left, dom.bar.hidden, dom.popupAsk.hidden], [0, true, false]);
+  assert.equal(FakeNode.focused, dom.popupAskKeep, "Enter keeps the edits");
+  // Escape a second time means: no, stay.
+  page.stepBack();
+  assert.deepEqual([left, dom.bar.hidden, dom.popupAsk.hidden], [0, false, true]);
+  assert.equal(FakeNode.focused, field);
+  page.stepBack();
+  page.dropEdits();
+  assert.deepEqual([left, dropped, dom.popupFoot.hidden], [1, 1, true]);
+  page.stepBack();
+  assert.equal(left, 2, "nothing is unsaved, so nothing is asked");
 });
