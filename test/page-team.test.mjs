@@ -158,6 +158,16 @@ test("the steps of a run count its parts and do not call that a check", () => {
   }
 });
 
+test("a run that somebody stopped has no step in red, a failed one has", () => {
+  const { page } = pageParts(["tf", "safeStr", "runSteps", "runBots", "unique", "asPercent"], {
+    isRunOpen: () => false, runWaits: () => false, botName: (slug) => slug
+  });
+  const items = [1, 2].map((id) => ({ id, state: id === 1 ? "done" : "cancelled", worker_slug: "nubi", route: null }));
+  const tones = (state) => page.runSteps({ state, request: "x", gate: null, items }).map((step) => step[2]);
+  assert.ok(!tones("cancelled").includes("bad"), tones("cancelled").join());
+  assert.ok(tones("failed").includes("bad"), tones("failed").join());
+});
+
 test("trying a request says which bot would fit but is resting", () => {
   const { page } = pageParts([
     ...BASICS, "buildTryResult", "teamWhy", "gateText", "gatePartsText", "bestAway", "reasonInText", "atBot",
