@@ -338,9 +338,25 @@ fn installed_text(spec: &ServiceSpec) -> Option<String> {
         .map(|raw| String::from_utf8_lossy(&raw).into_owned())
 }
 
-/// The port of the background service, if there is one.
-pub(crate) fn installed_port(home: &BotHome) -> Option<u16> {
-    port_in_unit(&installed_text(&current_spec(home).ok()?)?)
+/// The background service of this computer. There is only one, whatever home it is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Service {
+    Missing,
+    /// For this home, with its port.
+    Ours(Option<u16>),
+    /// For another `JEO_BOT_HOME`.
+    OfAnotherHome,
+}
+
+pub(crate) fn installed_service(home: &BotHome) -> Service {
+    let Ok(spec) = current_spec(home) else {
+        return Service::Missing;
+    };
+    match installed_text(&spec) {
+        None => Service::Missing,
+        Some(unit) if spec.names_this_home(&unit) => Service::Ours(port_in_unit(&unit)),
+        Some(_) => Service::OfAnotherHome,
+    }
 }
 
 fn port_in_unit(unit: &str) -> Option<u16> {

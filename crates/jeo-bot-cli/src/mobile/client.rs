@@ -44,9 +44,10 @@ pub(crate) fn who_answers(port: u16) -> Who {
     }
 }
 
-/// `jbs serve` without `--ui` has no page, and so no phone access.
-pub(super) fn has_page(port: u16) -> bool {
-    request(port, "GET", "/sw.js", &[], None, HEALTH_LIMIT).is_ok_and(|r| r.status == 200)
+/// The answer for a file of the page, or `None` if there is none in time.
+pub(super) fn page_status(port: u16) -> Option<u16> {
+    let reply = request(port, "GET", "/sw.js", &[], None, HEALTH_LIMIT);
+    reply.ok().map(|reply| reply.status)
 }
 
 /// One request, answered within `limit`.

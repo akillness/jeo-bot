@@ -8,17 +8,19 @@ mod words;
 
 pub(crate) use client::{who_answers, Who};
 
-use crate::{has_flag, host, positionals, validate_flags, wants_help};
-use client::{has_page, request, Reply};
+use crate::host::Service;
+use crate::{flag_value, has_flag, host, positionals, validate_flags, wants_help};
+use client::{page_status, request, Reply};
 use jeo_bot_orch::tailscale::{close, Own, Tailscale, DOWNLOAD_PAGE};
 use jeo_bot_orch::{qr, ui_token_path, DEFAULT_PORT, DEFAULT_UI_PORT};
 use jeo_bot_store::{now_iso, BotHome};
 use jeo_bot_types::HostingConfigFile;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::time::{Duration, Instant};
-use words::{text, Lang};
+use words::{fold, text, Lang};
 
 const USAGE: &str = "usage: jbs mobile [start|status|off] [--port N] [--token-file <path> | --token-env <VAR>] [--yes] [--no-wait] [--plain] [--korean] [--json]";
 
@@ -40,10 +42,13 @@ const WORK_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 1
 const PHONE_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 30 } else { 3000 });
 /// When a phone that does not come gets a hint.
 const HINT_AFTER: Duration = Duration::from_secs(45);
-/// After so many looks at which JeoBts was not there it has ended.
+/// After so many looks in a row something is wrong for good: JeoBts has ended, or Tailscale does
+/// not lead to it any more.
 const MAX_MISSED: u32 = 3;
 /// Light modules on both sides of the QR code.
 const QR_EDGE: usize = 8;
+/// Lines longer than this are hard to read, however wide the window is.
+const MAX_LINE: usize = 88;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -60,6 +65,8 @@ struct Wish {
     no_wait: bool,
     json: bool,
     lang: Lang,
+    /// What the owner gave to find this JeoBts, for the next command to copy.
+    given: String,
 }
 
 impl Wish {
@@ -83,6 +90,15 @@ impl Wish {
         {
             return Err("the token must be one word on one line".to_string());
         }
+        let mut given = String::new();
+        for option in ["--port", "--token-file", "--token-env"] {
+            if let Some(value) = flag_value(args, option) {
+                given += &format!(" {option} {}", quoted(&value));
+            }
+        }
+        if lang == Lang::Ko {
+            given += " --korean";
+        }
         Ok(Self {
             action,
             port: host::port_from_args(args)?,
@@ -91,6 +107,7 @@ impl Wish {
             no_wait: has_flag(args, "--no-wait"),
             json: has_flag(args, "--json"),
             lang,
+            given,
         })
     }
 }
@@ -102,28 +119,71 @@ struct Screen<'a> {
     /// A person sees the questions and types the answers. Text from a pipe is no answer.
     is_terminal: bool,
     has_colours: bool,
-    columns: usize,
+    /// Columns and rows, if it is a window.
+    size: Option<(usize, usize)>,
+}
+
+/// A value as a shell takes it back.
+fn quoted(value: &str) -> String {
+    let is_plain = |c: char| c.is_alphanumeric() || "/._-".contains(c);
+    if value.chars().all(is_plain) {
+        value.to_string()
+    } else if cfg!(windows) {
+        format!("\"{value}\"")
+    } else {
+        format!("'{}'", value.replace('\'', r"'\''"))
+    }
+}
+
+/// Lines for a window. Without one they stay whole, so that a script finds what it looks for.
+fn fitted(text: &str, size: Option<(usize, usize)>) -> String {
+    match size {
+        Some((columns, _)) => fold(text, columns.min(MAX_LINE)),
+        None => text.to_string(),
+    }
 }
 
 impl Screen<'_> {
     fn say(&mut self, text: &str) -> io::Result<()> {
-        writeln!(self.out, "{text}")
+        writeln!(self.out, "{}", fitted(text, self.size))
     }
 
     fn agrees(&mut self, question: &str, default: bool) -> io::Result<bool> {
         let choice = if default { "[Y/n]" } else { "[y/N]" };
-        write!(self.out, "{question} {choice} ")?;
-        self.out.flush()?;
-        let mut answer = String::new();
-        if self.input.read_line(&mut answer)? == 0 {
-            self.say("")?;
-            return Ok(false);
-        }
-        Ok(match answer.trim().to_lowercase().as_str() {
-            "" => default,
-            "y" | "yes" | "예" | "네" => true,
+        let question = fitted(&format!("{question} {choice}"), self.size);
+        write!(self.out, "{question} ")?;
+        Ok(match self.answer()?.as_deref() {
+            Some("") => default,
+            Some("y" | "yes" | "예" | "네") => true,
             _ => false,
         })
+    }
+
+    /// Is there room for a QR code, and a line below it?
+    fn fits(&self, picture: &[String]) -> bool {
+        let modules = picture.len() + QR_EDGE;
+        !picture.is_empty()
+            && self
+                .size
+                .is_none_or(|(columns, rows)| columns >= modules && rows > modules.div_ceil(2))
+    }
+
+    fn draw(&mut self, picture: &[String]) -> io::Result<()> {
+        let code = qr::terminal(picture, self.has_colours);
+        write!(self.out, "\n{code}")
+    }
+
+    /// The next line, or `None` if there is no more. A key that was only half deleted leaves
+    /// bytes that are no text; that is no reason to break off.
+    fn answer(&mut self) -> io::Result<Option<String>> {
+        self.out.flush()?;
+        let mut line = Vec::new();
+        if self.input.read_until(b'\n', &mut line)? == 0 {
+            writeln!(self.out)?;
+            return Ok(None);
+        }
+        let line = String::from_utf8_lossy(&line);
+        Ok(Some(line.trim().to_lowercase()))
     }
 }
 
@@ -154,13 +214,20 @@ pub(crate) fn handle_mobile(home: &BotHome, args: &[String]) -> Result<(), Strin
     let wish = Wish::read(args, lang)?;
     let (stdin, stdout) = (io::stdin(), io::stdout());
     let shows = stdout.is_terminal();
+    let env = std::env::var_os;
+    let window = |shows: bool| match crossterm::terminal::size() {
+        Ok((columns, rows)) if shows && columns > 0 && rows > 0 => {
+            Some((columns.into(), rows.into()))
+        }
+        _ => None,
+    };
     let mut screen = Screen {
         is_terminal: stdin.is_terminal() && shows,
-        has_colours: shows && !has_flag(args, "--plain") && takes_colours(),
-        columns: match crossterm::terminal::size() {
-            Ok((columns, _)) if shows && columns > 0 => columns.into(),
-            _ => usize::MAX,
-        },
+        has_colours: shows
+            && !has_flag(args, "--plain")
+            && takes_colours(env("NO_COLOR"), env("TERM"))
+            && knows_colours(),
+        size: window(shows),
         input: &mut stdin.lock(),
         out: &mut stdout.lock(),
     };
@@ -171,26 +238,34 @@ pub(crate) fn handle_mobile(home: &BotHome, args: &[String]) -> Result<(), Strin
     let job = Job {
         home,
         wish: &wish,
+        service: host::installed_service(home),
         start_service: &start_service,
     };
     match job.run(&mut screen) {
         Ok(()) => Ok(()),
         Err(Halt::Io(e)) => Err(e.to_string()),
         Err(Halt::Say(text)) => {
-            eprintln!("{text}");
+            let size = window(io::stderr().is_terminal());
+            eprintln!("{}", fitted(&text, size));
             Err(String::new())
         }
     }
 }
 
+/// Not if the owner wants none (no-color.org), and not where the codes for them show as text.
+fn takes_colours(no_color: Option<OsString>, term: Option<OsString>) -> bool {
+    let is_unwanted = no_color.is_some_and(|value| !value.is_empty());
+    !is_unwanted && term.is_none_or(|term| term != "dumb")
+}
+
 /// An old window on Windows shows the codes for colours as text.
 #[cfg(windows)]
-fn takes_colours() -> bool {
+fn knows_colours() -> bool {
     crossterm::ansi_support::supports_ansi()
 }
 
 #[cfg(not(windows))]
-fn takes_colours() -> bool {
+fn knows_colours() -> bool {
     true
 }
 
@@ -210,6 +285,7 @@ fn leads_to_tailscale(origin: Option<&str>) -> bool {
 struct Job<'a> {
     home: &'a BotHome,
     wish: &'a Wish,
+    service: Service,
     /// Does what `jbs service install` does.
     start_service: &'a dyn Fn(u16) -> Result<(), String>,
 }
@@ -249,17 +325,40 @@ impl Job<'_> {
             if let Some(status) = status.as_object_mut() {
                 status.remove("csrf_token");
             }
-            screen.say(&serde_json::to_string_pretty(&status).unwrap_or_default())?;
+            let status = serde_json::to_string_pretty(&status).unwrap_or_default();
+            writeln!(screen.out, "{status}")?;
         }
         Ok(())
+    }
+
+    /// The command to run next, with the same way to this JeoBts.
+    fn next(&self) -> String {
+        format!("jbs mobile{}", self.wish.given)
+    }
+
+    /// Waits for a Tailscale that is just starting, or for somebody else who is at work.
+    fn once_settled(
+        &self,
+        screen: &mut Screen<'_>,
+        server: &Server<'_>,
+        now: Value,
+    ) -> Done<Value> {
+        if now["state"] == "working" {
+            self.tell(
+                screen,
+                "Tailscale is still busy. Waiting for it ...",
+                "Tailscale이 아직 준비 중입니다. 기다리는 중 ...",
+            )?;
+            screen.out.flush()?;
+        }
+        server.settled(now)
     }
 
     /// Ends the command, because the owner has to do something first.
     fn stuck<T>(&self, screen: &mut Screen<'_>, status: &Value) -> Done<T> {
         self.give_json(screen, status)?;
-        let state = status["state"].as_str().unwrap_or_default();
         let mut says = words::problem(self.lang(), status);
-        let again = words::again(self.lang(), state);
+        let again = words::again(self.lang(), status);
         if !again.is_empty() {
             says.push_str(&format!("\n\n{again}"));
         }
@@ -275,13 +374,28 @@ impl Job<'_> {
         config.phone.map(|phone| phone.local_port)
     }
 
+    fn service_port(&self) -> Option<u16> {
+        match self.service {
+            Service::Ours(port) => port,
+            Service::OfAnotherHome | Service::Missing => None,
+        }
+    }
+
+    /// Where JeoBts belongs. A file `ui-<port>.token` does not count: that `jbs ui` may be long
+    /// gone, and nobody wants a service on its port.
+    fn own_port(&self) -> u16 {
+        let port = self.wish.port.or_else(|| self.saved_port());
+        port.or_else(|| self.service_port())
+            .unwrap_or(DEFAULT_UI_PORT)
+    }
+
     /// Where JeoBts may listen, the most likely place first.
     fn ports(&self) -> Vec<u16> {
         if let Some(port) = self.wish.port {
             return vec![port];
         }
         let mut ports: Vec<u16> = self.saved_port().into_iter().collect();
-        ports.extend(host::installed_port(self.home));
+        ports.extend(self.service_port());
         // A plain `jbs ui` puts its port into the name of the file with its token.
         let files = std::fs::read_dir(&self.home.root).into_iter().flatten();
         let mut plain: Vec<u16> = files
@@ -300,34 +414,50 @@ impl Job<'_> {
         ports
     }
 
-    /// The JeoBts with a page, or who answers instead at the first place.
+    /// The JeoBts with a page, or who answers instead where it belongs.
     fn find(&self) -> Result<u16, (u16, Who)> {
-        let mut first = None;
+        let own_port = self.own_port();
+        let mut instead = Who::Nobody;
         for port in self.ports() {
-            let who = who_answers(port);
-            if who == Who::JeoBts && has_page(port) {
-                return Ok(port);
+            let mut who = who_answers(port);
+            if who == Who::JeoBts {
+                match page_status(port) {
+                    Some(200) => return Ok(port),
+                    // `jbs serve` without `--ui` knows no such path and asks for its token.
+                    Some(401 | 404) => {}
+                    _ => who = Who::Silent,
+                }
             }
-            first.get_or_insert((port, who));
+            if port == own_port {
+                instead = who;
+            }
         }
-        Err(first.unwrap_or((DEFAULT_UI_PORT, Who::Nobody)))
+        Err((own_port, instead))
     }
 
     fn not_here<T>(&self, port: u16, who: Who) -> Done<T> {
         let start = words::how_to_start(self.lang());
         match who {
             Who::Another => self.halt(
-                format!("Port {port} belongs to another program, not to JeoBts. It got no token.\nIf JeoBts runs on another port, add it: --port <n>"),
-                format!("{port}번 포트에서는 JeoBts가 아닌 다른 프로그램이 실행 중입니다. 토큰은 보내지 않았습니다.\nJeoBts가 다른 포트에서 실행 중이면 포트를 지정하세요: --port <n>"),
+                format!("Port {port} belongs to another program, not to JeoBts. It got no token.\nIf JeoBts runs on another port, add it: --port <n>\nIf it does not run, start it on a free port: jbs service install --port <n>"),
+                format!("{port}번 포트에서는 JeoBts가 아닌 다른 프로그램이 실행 중입니다. 토큰은 보내지 않았습니다.\nJeoBts가 다른 포트에서 실행 중이면 포트를 지정하세요: --port <n>\n실행 중이 아니면 빈 포트에서 시작하세요: jbs service install --port <n>"),
             ),
             Who::Silent => self.halt(
-                format!("Something listens on port {port}, but it does not answer. If it is JeoBts, it is just ending\nor very busy: try again in a moment."),
-                format!("{port}번 포트에서 응답이 없습니다. JeoBts라면 종료 중이거나 매우 바쁜 상태입니다.\n잠시 후 다시 시도하세요."),
+                format!("Something listens on port {port}, but it does not answer. If it is JeoBts, it is just ending or very busy: try again in a moment."),
+                format!("{port}번 포트에서 응답이 없습니다. JeoBts라면 종료 중이거나 매우 바쁜 상태입니다. 잠시 후 다시 시도하세요."),
             ),
             Who::JeoBts => self.halt(
                 format!("The JeoBts on port {port} runs without its page, and phones need the page.\nStart it with `jbs serve --ui`, or use `jbs ui`."),
                 format!("{port}번 포트의 JeoBts는 웹 페이지 없이 실행 중입니다. 휴대폰에서는 웹 페이지가 필요합니다.\n`jbs serve --ui`로 시작하거나 `jbs ui`를 쓰세요."),
             ),
+            // There is only one service, and installing it here would end the other.
+            Who::Nobody if self.service == Service::OfAnotherHome => {
+                let folder = self.home.root.display();
+                self.halt(
+                    format!("JeoBts is not running for {folder}. The background service of this computer belongs to another folder. Start this JeoBts in a terminal window that stays open, then run this command again:\n\n  jbs ui"),
+                    format!("{folder} 폴더의 JeoBts가 실행 중이 아닙니다. 이 컴퓨터의 백그라운드 서비스는 다른 폴더의 것입니다. 열어 둘 터미널 창에서 시작한 다음 이 명령을 다시 실행하세요:\n\n  jbs ui"),
+                )
+            }
             Who::Nobody => self.halt(
                 format!("JeoBts is not running. {start}"),
                 format!("JeoBts가 실행 중이 아닙니다. {start}"),
@@ -341,7 +471,8 @@ impl Job<'_> {
             Ok(port) => return Ok(port),
             Err(found) => found,
         };
-        if who != Who::Nobody || !self.asks(screen) {
+        let is_taken = self.service == Service::OfAnotherHome;
+        if who != Who::Nobody || !self.asks(screen) || is_taken {
             return self.not_here(port, who);
         }
         let question = self.lang().of(
@@ -352,8 +483,7 @@ impl Job<'_> {
             return Err(Halt::Say(words::how_to_start(self.lang()).to_string()));
         }
         // A service that is installed already keeps its port.
-        let service = host::installed_port(self.home);
-        let port = self.wish.port.or(service).unwrap_or(port);
+        let port = self.wish.port.or(self.service_port()).unwrap_or(port);
         (self.start_service)(port).map_err(Halt::Say)?;
         self.show(screen, "")?;
         Ok(port)
@@ -365,14 +495,21 @@ impl Job<'_> {
 
     /// The first answer about phone access also shows which token is the right one.
     fn sign_in(&self, port: u16) -> Done<(Server<'_>, Value)> {
+        // One of the two files is enough: a plain `jbs ui` does not care about the other.
+        let mut broken = None;
         let tokens = match &self.wish.token {
             Some(token) => vec![token.clone()],
             None => [self.home.token_path(), ui_token_path(self.home, port)]
                 .iter()
                 .filter(|path| path.exists())
-                .map(|path| host::read_token(path))
-                .collect::<Result<_, _>>()
-                .map_err(Halt::Say)?,
+                .filter_map(|path| match host::read_token(path) {
+                    Ok(token) => Some(token),
+                    Err(why) => {
+                        broken.get_or_insert(why);
+                        None
+                    }
+                })
+                .collect(),
         };
         for token in tokens {
             let mut server = Server {
@@ -394,9 +531,15 @@ impl Job<'_> {
                 format!("{port}번 포트의 JeoBts가 이 토큰을 받지 않습니다. JeoBts를 시작할 때 쓴 토큰이 필요합니다."),
             );
         }
+        if let Some(why) = broken {
+            return self.halt(
+                format!("{why}\nIf that does not help, delete the file and start JeoBts again: it makes a new one."),
+                format!("{why}\n해결되지 않으면 그 파일을 지우고 JeoBts를 다시 시작하세요. 새 파일이 만들어집니다."),
+            );
+        }
         self.halt(
-            "This JeoBts was started with a token of its own. Add the same --token-file or --token-env here.",
-            "이 JeoBts는 직접 정한 토큰으로 시작되었습니다. 여기에도 같은 --token-file 또는 --token-env를 붙이세요.",
+            "This JeoBts was started with a token of its own. Add the same --token-file or --token-env here.\nIf you gave it none, it is older than this command or belongs to another folder: end it and start it again.",
+            "이 JeoBts는 직접 정한 토큰으로 시작되었습니다. 여기에도 같은 --token-file 또는 --token-env를 붙이세요.\n토큰을 정한 적이 없으면 이 명령보다 오래된 버전이거나 다른 폴더의 JeoBts입니다. 종료한 다음 다시 시작하세요.",
         )
     }
 
@@ -407,7 +550,7 @@ impl Job<'_> {
     fn start(&self, screen: &mut Screen<'_>) -> Done {
         let port = self.find_or_start(screen)?;
         let (server, status) = self.sign_in(port)?;
-        let mut status = server.settled(status)?;
+        let mut status = self.once_settled(screen, &server, status)?;
         // The name or the address can change while the owner reads the question.
         for _ in 0..3 {
             if status["state"] == "on" {
@@ -428,15 +571,17 @@ impl Job<'_> {
             if is_outdated {
                 std::thread::sleep(WORK_PAUSE);
                 let now = server.accept(server.send("GET", STATUS, None, ASK_LIMIT)?)?;
-                status = server.settled(now)?;
+                status = self.once_settled(screen, &server, now)?;
                 continue;
             }
             let at_work = server.accept(reply)?;
-            self.tell(
-                screen,
-                "Making the address... This takes a few seconds.",
-                "주소를 만드는 중... 몇 초 걸립니다.",
-            )?;
+            if status["adopt"] != true {
+                self.tell(
+                    screen,
+                    "Making the address... This takes a few seconds.",
+                    "주소를 만드는 중... 몇 초 걸립니다.",
+                )?;
+            }
             status = server.settled(at_work)?;
             break;
         }
@@ -471,9 +616,10 @@ impl Job<'_> {
             let says = words::problem(lang, &about);
             if !self.asks(screen) {
                 self.give_json(screen, status)?;
+                let next = self.next();
                 return self.halt(
-                    format!("{says}\n\nRun `jbs mobile` in a terminal to decide."),
-                    format!("{says}\n\n터미널에서 `jbs mobile`을 실행해 결정하세요."),
+                    format!("{says}\n\nTo decide, run this in a terminal: {next}"),
+                    format!("{says}\n\n터미널에서 실행해 결정하세요: {next}"),
                 );
             }
             self.show(screen, &says)?;
@@ -569,30 +715,26 @@ impl Job<'_> {
                 " 휴대폰에서 Tailscale이 켜져 있어야 합니다.",
             ),
         };
-        if self.draw(screen, &code["qr"])? {
-            self.show(
+        let picture = picture(&code["qr"]);
+        let fits = screen.fits(&picture);
+        let how = match fits {
+            true => lang.of(
+                format!("\nScan the code with the camera of your phone.{tailscale}"),
+                format!("\n휴대폰 카메라로 코드를 스캔하세요.{tailscale}"),
+            ),
+            false => lang.of(
+                format!("Link:     {link}\n\nOpen the link on your phone.{tailscale}"),
+                format!("링크:  {link}\n\n휴대폰에서 링크를 여세요.{tailscale}"),
+            ),
+        };
+        self.show(screen, &how)?;
+        // A very long address has no picture at all.
+        if !fits && !picture.is_empty() {
+            self.tell(
                 screen,
-                &lang.of(
-                    format!("Scan the code with the camera of your phone.{tailscale}"),
-                    format!("휴대폰 카메라로 코드를 스캔하세요.{tailscale}"),
-                ),
+                "A larger window also shows a QR code.",
+                "창을 키우면 QR 코드도 나옵니다.",
             )?;
-        } else {
-            self.show(
-                screen,
-                &lang.of(
-                    format!("Link:     {link}\n\nOpen the link on your phone.{tailscale}"),
-                    format!("링크:  {link}\n\n휴대폰에서 링크를 여세요.{tailscale}"),
-                ),
-            )?;
-            // A very long address has no picture at all.
-            if !code["qr"].is_null() {
-                self.tell(
-                    screen,
-                    "A wider window also shows a QR code.",
-                    "창을 넓히면 QR 코드도 나옵니다.",
-                )?;
-            }
         }
         if is_ours && status["phones"] != 0 && status["phones_online"] == 0 {
             self.tell(
@@ -600,6 +742,10 @@ impl Job<'_> {
                 "Tailscale is switched off on your phone. Open the Tailscale app there and switch it on.",
                 "휴대폰의 Tailscale이 꺼져 있습니다. 휴대폰에서 Tailscale 앱을 열고 켜세요.",
             )?;
+        }
+        // The last thing: whatever comes above it moves out of a small window first.
+        if fits {
+            screen.draw(&picture)?;
         }
         if self.wish.no_wait {
             return Ok(());
@@ -610,17 +756,21 @@ impl Job<'_> {
             "휴대폰을 기다리는 중 ...  (Ctrl+C를 눌러도 기다리기만 끝나고 휴대폰 접속은 그대로입니다)",
         )?;
         screen.out.flush()?;
-        let status = self.wait_for_phone(screen, server, &known, ends)?;
+        let status = self.wait_for_phone(screen, server, &known, ends, is_ours)?;
         let label = text(&status["newest_device"]["label"]);
         self.show(
             screen,
             &lang.of(format!("Connected: {label}"), format!("연결됨: {label}")),
         )?;
         if status["running_as_service"] == false {
-            self.tell(
+            // On another port the address would lead nowhere.
+            let install = format!("jbs service install --port {}", server.port);
+            self.show(
                 screen,
-                "JeoBts stops when you close its terminal window. To keep it running, end it there and\nrun: jbs service install",
-                "JeoBts의 터미널 창을 닫으면 JeoBts도 꺼집니다. 계속 켜 두려면 그 창에서 끝낸 다음\n실행하세요: jbs service install",
+                &lang.of(
+                    format!("JeoBts stops when you close its terminal window. To keep it running, end it there and run: {install}"),
+                    format!("JeoBts의 터미널 창을 닫으면 JeoBts도 꺼집니다. 계속 켜 두려면 그 창에서 끝낸 다음 실행하세요: {install}"),
+                ),
             )?;
         }
         Ok(())
@@ -637,30 +787,22 @@ impl Job<'_> {
         if self.wish.no_wait || !self.asks(screen) {
             return Ok(());
         }
-        // One code at a time: a camera that sees two of them takes the wrong one.
-        self.draw(screen, qr)?;
-        write!(
-            screen.out,
-            "{} ",
-            self.lang().of(
-                "Press Enter when the phone is ready.",
-                "휴대폰 준비가 끝나면 Enter를 누르세요."
-            )
-        )?;
-        screen.out.flush()?;
-        screen.input.read_line(&mut String::new())?;
-        Ok(())
-    }
-
-    /// Draws a QR code if the window is wide enough.
-    fn draw(&self, screen: &mut Screen<'_>, rows: &Value) -> Done<bool> {
-        let rows: Vec<String> = serde_json::from_value(rows.clone()).unwrap_or_default();
-        if rows.is_empty() || self.wish.json || screen.columns < rows.len() + QR_EDGE {
-            return Ok(false);
+        let picture = picture(qr);
+        let fits = screen.fits(&picture);
+        if fits {
+            screen.draw(&picture)?;
         }
-        let code = qr::terminal(&rows, screen.has_colours);
-        write!(screen.out, "\n{code}\n")?;
-        Ok(true)
+        let press = self.lang().of(
+            "Press Enter when the phone is ready.",
+            "휴대폰 준비가 끝나면 Enter를 누르세요.",
+        );
+        write!(screen.out, "{} ", fitted(press, screen.size))?;
+        screen.answer()?;
+        // A camera that sees two codes may take the wrong one, so this one moves out of the window.
+        if let Some((_, rows)) = screen.size.filter(|_| fits) {
+            write!(screen.out, "{}", "\n".repeat(rows))?;
+        }
+        Ok(())
     }
 
     fn wait_for_phone(
@@ -669,10 +811,11 @@ impl Job<'_> {
         server: &Server<'_>,
         known: &[Value],
         ends: Instant,
+        is_ours: bool,
     ) -> Done<Value> {
         let hint_at = Instant::now() + HINT_AFTER;
         let mut has_hint = false;
-        let mut missed = 0;
+        let (mut missed, mut troubled) = (0, 0);
         loop {
             // The last look is after the end: the phone may have come in between.
             let is_last = Instant::now() >= ends;
@@ -689,6 +832,14 @@ impl Job<'_> {
                             "Phone access was switched off meanwhile.",
                             "그 사이에 휴대폰 접속이 꺼졌습니다.",
                         );
+                    }
+                    // An address of another tunnel does not need Tailscale.
+                    let is_well =
+                        !is_ours || status["state"] == "on" || status["state"] == "working";
+                    troubled = if is_well { 0 } else { troubled + 1 };
+                    if troubled >= MAX_MISSED {
+                        self.show(screen, "")?;
+                        return self.stuck(screen, &status);
                     }
                 }
                 // Another JeoBts is there now, with another token and without this code.
@@ -714,8 +865,8 @@ impl Job<'_> {
                 has_hint = true;
                 self.tell(
                     screen,
-                    "Does the page not open? Check that Tailscale is on, on the phone, with the same account.\nThe very first time can take a minute.",
-                    "페이지가 열리지 않나요? 휴대폰에서 Tailscale이 켜져 있고 같은 계정인지 확인하세요.\n맨 처음에는 1분쯤 걸릴 수 있습니다.",
+                    "Does the page not open? Check that Tailscale is on, on the phone, with the same account. The very first time can take a minute.",
+                    "페이지가 열리지 않나요? 휴대폰에서 Tailscale이 켜져 있고 같은 계정인지 확인하세요. 맨 처음에는 1분쯤 걸릴 수 있습니다.",
                 )?;
             }
             std::thread::sleep(PHONE_PAUSE.min(ends.saturating_duration_since(Instant::now())));
@@ -744,7 +895,7 @@ impl Job<'_> {
             Err((port, who)) => return self.not_here(port, who),
         };
         let (server, status) = self.sign_in(port)?;
-        let status = server.settled(status)?;
+        let status = self.once_settled(screen, &server, status)?;
         let hosting = server.accept(server.send("GET", HOSTING, None, ASK_LIMIT)?)?;
         self.give_json(screen, &status)?;
 
@@ -801,19 +952,44 @@ impl Job<'_> {
         }
         if needs_step {
             let mut says = words::problem(lang, &status);
-            if is_on && may_start(&status) {
-                says.push_str(lang.of("\n\nTo repair it: jbs mobile", "\n\n고치려면: jbs mobile"));
+            let passes = matches!(state, "failed" | "timeout" | "working");
+            let (what, action) = match (is_on, may_start(&status)) {
+                (true, true) => (lang.of("To repair it:", "고치려면:"), ""),
+                (_, false) if passes => (lang.of("To look again:", "다시 확인하려면:"), " status"),
+                (_, true) if passes => (lang.of("To try again:", "다시 시도하려면:"), ""),
+                // The phones get in again as soon as that is done.
+                (true, false) => ("", ""),
+                (false, _) => (
+                    lang.of("After that, switch it on:", "그런 다음 켜려면:"),
+                    "",
+                ),
+            };
+            if !what.is_empty() {
+                let next = format!("jbs mobile{action}{}", self.wish.given);
+                says.push_str(&format!("\n\n{what} {next}"));
             }
             let gap = if self.wish.json { "" } else { "\n" };
             return Err(Halt::Say(format!("{gap}{says}")));
         }
+        let next = self.next();
         if !is_on && address.is_none() {
-            self.tell(screen, "To switch it on: jbs mobile", "켜려면: jbs mobile")?;
+            self.tell(
+                screen,
+                &format!("To switch it on: {next}"),
+                &format!("켜려면: {next}"),
+            )?;
+        } else if devices.is_empty() && state == "fixed" {
+            // `jbs mobile` itself does nothing with an address of `--public-origin`.
+            self.tell(
+                screen,
+                "No device is connected yet. To connect one, make a code on the page of JeoBts, under \"Other ways to connect\".",
+                "아직 연결된 기기가 없습니다. JeoBts 페이지의 '다른 연결 방법'에서 코드를 만들어 연결하세요.",
+            )?;
         } else if devices.is_empty() {
             self.tell(
                 screen,
-                "No device is connected yet. To connect one: jbs mobile",
-                "아직 연결된 기기가 없습니다. 연결하려면: jbs mobile",
+                &format!("No device is connected yet. To connect one: {next}"),
+                &format!("아직 연결된 기기가 없습니다. 연결하려면: {next}"),
             )?;
         }
         Ok(())
@@ -845,6 +1021,14 @@ impl Job<'_> {
             return self.off_already(screen, origin);
         }
         let had_entry = phone["made_here"] == true;
+        if screen.is_terminal {
+            // A Tailscale that hangs takes a while.
+            self.tell(
+                screen,
+                "Switching phone access off ...",
+                "휴대폰 접속을 끄는 중 ...",
+            )?;
+        }
         let end = Instant::now() + BUSY_LIMIT;
         let answer = loop {
             let reply = server.send("POST", STOP, Some(&json!({})), STOP_LIMIT)?;
@@ -867,10 +1051,10 @@ impl Job<'_> {
     /// before it lets the next phone in.
     fn off_without_server(&self, screen: &mut Screen<'_>, port: u16) -> Done {
         let broken = |e: jeo_bot_store::StoreError| {
-            let e = text(&json!(e.to_string()));
+            let says = self.broken_settings(&e.to_string());
             Halt::Say(self.lang().of(
-                format!("Phone access could NOT be switched off. {e}"),
-                format!("휴대폰 접속을 끄지 못했습니다. {e}"),
+                format!("Phone access could NOT be switched off. {says}"),
+                format!("휴대폰 접속을 끄지 못했습니다. {says}"),
             ))
         };
         let config = self.home.load_hosting_config().map_err(broken)?;
@@ -914,6 +1098,16 @@ impl Job<'_> {
         self.say_what_stays(screen, left, had_entry, devices)
     }
 
+    /// `hosting.json` cannot be read or saved.
+    fn broken_settings(&self, why: &str) -> String {
+        let file = self.home.hosting_config_path();
+        let (file, why) = (file.display(), text(&json!(why)));
+        self.lang().of(
+            format!("JeoBts cannot read or save its settings in {file} ({why}).\nRepair that file or delete it, then run this command again. Without it phone access is off."),
+            format!("JeoBts가 {file} 설정 파일을 읽거나 저장할 수 없습니다 ({why}).\n그 파일을 고치거나 지운 다음 이 명령을 다시 실행하세요. 파일이 없으면 휴대폰 접속은 꺼진 상태입니다."),
+        )
+    }
+
     /// How many devices are paired.
     fn devices(&self) -> usize {
         let Ok(devices) = self.home.open_db().and_then(|db| db.list_paired_devices()) else {
@@ -937,8 +1131,8 @@ impl Job<'_> {
         };
         self.tell(
             screen,
-            &format!("Phone access with Tailscale is off already.\nThe address {other} stays: it does not lead through Tailscale. You can remove it on\nthe page of JeoBts, under \"Other ways to connect\"."),
-            &format!("Tailscale을 통한 휴대폰 접속은 이미 꺼져 있습니다.\n{other} 주소는 Tailscale 주소가 아니라서 그대로 둡니다. JeoBts 페이지의\n'다른 연결 방법'에서 지울 수 있습니다."),
+            &format!("Phone access with Tailscale is off already.\nThe address {other} stays: it does not lead through Tailscale. You can remove it on the page of JeoBts, under \"Other ways to connect\"."),
+            &format!("Tailscale을 통한 휴대폰 접속은 이미 꺼져 있습니다.\n{other} 주소는 Tailscale 주소가 아니라서 그대로 둡니다. JeoBts 페이지의 '다른 연결 방법'에서 지울 수 있습니다."),
         )
     }
 
@@ -996,6 +1190,11 @@ impl Job<'_> {
     }
 }
 
+/// The rows of a QR code; none if the text is too long for one.
+fn picture(rows: &Value) -> Vec<String> {
+    serde_json::from_value(rows.clone()).unwrap_or_default()
+}
+
 /// `start` can do something about this state.
 fn may_start(status: &Value) -> bool {
     let is_repair = status["command"].is_null() && status["in_terminal"] != true;
@@ -1049,31 +1248,31 @@ impl Server<'_> {
         if (200..300).contains(&reply.status) {
             return Ok(reply.body);
         }
-        let file = self.job.home.hosting_config_path();
         let (en, ko) = match reply.body["error"].as_str().unwrap_or_default() {
             "phone_busy" => (
                 "Phone access is being changed right now. Try again in a moment.".into(),
                 "휴대폰 접속 설정을 바꾸는 중입니다. 잠시 후 다시 시도하세요.".into(),
             ),
             "address_fixed" => (
-                "JeoBts was started with --public-origin, so this address stays open until you start it\nwithout that.".into(),
-                "JeoBts가 --public-origin으로 시작되어 이 주소는 계속 열려 있습니다.\n닫으려면 그 옵션 없이 다시 시작하세요.".into(),
+                "JeoBts was started with --public-origin, so this address stays open until you start it without that.".into(),
+                "JeoBts가 --public-origin으로 시작되어 이 주소는 계속 열려 있습니다. 닫으려면 그 옵션 없이 다시 시작하세요.".into(),
             ),
             "not_on_local_address" => (
                 "Tailscale leads to 127.0.0.1. Start JeoBts without --host to use it on a phone.".into(),
                 "Tailscale은 127.0.0.1로 연결됩니다. 휴대폰에서 쓰려면 --host 없이 JeoBts를 시작하세요.".into(),
             ),
-            "invalid_hosting_config" | "hosting_store_error" => (
-                format!("JeoBts cannot read or save its settings in {}.\nNothing was changed.", file.display()),
-                format!("JeoBts가 {} 설정 파일을 읽거나 저장할 수 없습니다.\n아무것도 바뀌지 않았습니다.", file.display()),
-            ),
+            "invalid_hosting_config" | "hosting_store_error" => {
+                let why = reply.body["message"].as_str().unwrap_or_default();
+                let says = self.job.broken_settings(why);
+                (format!("Nothing was changed. {says}"), format!("아무것도 바뀌지 않았습니다. {says}"))
+            }
             _ if reply.status == 429 => (
                 "JeoBts gets too many requests right now. Try again in a minute.".into(),
                 "지금 JeoBts에 요청이 너무 많습니다. 1분 뒤에 다시 시도하세요.".into(),
             ),
             _ if reply.status == 404 => (
-                "The JeoBts that is running is older than this command. Start it again: with\n`jbs service install` if it runs in the background, else `jbs ui`.".into(),
-                "실행 중인 JeoBts가 이 명령보다 오래된 버전입니다. 다시 시작하세요.\n백그라운드에서 실행 중이면 `jbs service install`, 아니면 `jbs ui`입니다.".into(),
+                "The JeoBts that is running is older than this command. Start it again: with `jbs service install` if it runs in the background, else `jbs ui`.".into(),
+                "실행 중인 JeoBts가 이 명령보다 오래된 버전입니다. 다시 시작하세요. 백그라운드에서 실행 중이면 `jbs service install`, 아니면 `jbs ui`입니다.".into(),
             ),
             error => {
                 let said = match reply.body["message"].as_str() {

@@ -581,6 +581,18 @@ fn service_install_start_stop_and_uninstall() {
     let said = text(&out);
     assert!(said.contains("Tailscale is missing"), "{said}");
     drop(host);
+    // There is one service for all folders, so another one must not take it over.
+    let mobile = |folder: PathBuf| {
+        let mut jbs = home.jbs();
+        jbs.env("JEO_BOT_HOME", folder)
+            .args(["mobile", "--port", &port_s]);
+        text(&jbs.output().unwrap())
+    };
+    let said = mobile(home.0.join("another"));
+    assert!(said.contains("belongs to another folder"), "{said}");
+    assert!(!said.contains("service install"), "{said}");
+    let said = mobile(home.bot_home());
+    assert!(said.contains("jbs service install "), "{said}");
 
     let out = service(&home, &["uninstall"]);
     assert!(out.status.success(), "{}", text(&out));

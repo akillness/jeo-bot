@@ -82,7 +82,7 @@ impl Case {
             .args(args.split_whitespace())
             .args(["--port", &port.to_string()])
             .envs(env.iter().copied());
-        let out: Output = jbs.output().unwrap();
+        let out = within(Duration::from_secs(60), jbs);
         let said = [&*out.stdout, &*out.stderr].map(|o| String::from_utf8(o.to_vec()).unwrap());
         self.said.lock().unwrap().push_str(&said.concat());
         match out.status.code() {
@@ -163,6 +163,28 @@ fn add(port: u16) -> String {
     format!("serve --bg --https=443 {}", target(port))
 }
 
+/// Like `output`, but a command that waits for a phone or an answer that never comes is a failure
+/// and no test that hangs.
+#[track_caller]
+fn within(limit: Duration, mut command: Command) -> Output {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + limit;
+    // What it says fits into a pipe.
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > end {
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
+            panic!("it does not end: {out:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output().unwrap()
+}
+
 /// A `jbs ui` or `jbs serve`.
 struct Server(Child, u16);
 
@@ -237,7 +259,10 @@ fn on_and_off(root: &Root) {
     let s = Server::start(&c, "ui", &[]);
     let port = s.1;
     let off = c.done(port, "status");
-    assert_eq!(off, "Phone access: off\nTo switch it on: jbs mobile\n");
+    assert_eq!(
+        off,
+        format!("Phone access: off\nTo switch it on: jbs mobile --port {port}\n")
+    );
 
     // Nobody can answer, so nothing happens.
     let asked = c.left(port, "");
@@ -307,8 +332,9 @@ fn the_phone_that_comes(root: &Root) {
     pair(s.1, &code.unwrap(), "iPhone");
     let rest: Vec<String> = lines.map_while(Result::ok).collect();
     assert_eq!(rest[0], "Connected: iPhone");
-    // This one is no background service.
-    assert!(rest[2].contains("jbs service install"), "{rest:?}");
+    // This one is no background service. On another port the phone would not find it again.
+    let install = format!("run: jbs service install --port {}", s.1);
+    assert!(rest[1].ends_with(&install), "{rest:?}");
     assert!(waiting.wait().unwrap().success());
 }
 
@@ -333,7 +359,10 @@ fn three_ways_to_a_token(root: &Root) {
     let s = Server::start(&c, "ui --token-env MY_TOKEN", &env);
     for args in ["--yes", "status", "off"] {
         let said = c.left(s.1, args);
-        assert_eq!(said, "This JeoBts was started with a token of its own. Add the same --token-file or --token-env here.\n");
+        assert!(
+            said.starts_with("This JeoBts was started with a token of its own. Add the same --token-file or --token-env here.\n"),
+            "{said}"
+        );
     }
     let (ok, said) = c.mobile_with(s.1, "status --token-env MY_TOKEN", &env);
     assert!(ok, "{said}");
@@ -344,6 +373,12 @@ fn three_ways_to_a_token(root: &Root) {
     let (ok, said) = c.mobile_with(s.1, "status --token-env MY_TOKEN", &wrong);
     assert!(!ok && said.contains("does not accept this token"), "{said}");
     assert!(!c.said.lock().unwrap().contains(OWN_TOKEN));
+
+    // A plain `jbs ui` has a token file of its own, so a broken one of the service is no matter.
+    let s = Server::start(&c, "ui", &[]);
+    std::fs::write(&daemon, "").unwrap();
+    c.done(s.1, "status");
+    std::fs::remove_file(&daemon).unwrap();
 
     // Without the page there is nothing to open on a phone.
     let s = Server::start(&c, "serve", &[]);
@@ -495,6 +530,10 @@ fn an_address_of_another_tunnel_stays(root: &Root) {
     let s = Server::start(&c, &format!("ui --public-origin {other}"), &[]);
     let said = c.left(s.1, "off");
     assert!(said.contains("--public-origin"), "{said}");
+    // `jbs mobile` has no code for that one, so it is not named as the way to one.
+    let said = c.done(s.1, "status");
+    assert!(said.contains("make a code on the page"), "{said}");
+    assert!(!said.contains("jbs mobile"), "{said}");
 }
 
 fn the_guide_of_0_0_4_is_taken_over(root: &Root) {
