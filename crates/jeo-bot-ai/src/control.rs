@@ -328,10 +328,11 @@ mod tests {
 
     #[test]
     fn http_call_stops_waiting_on_cancel_and_on_deadline() {
-        for cancel_it in [true, false] {
+        let stops = |cancel_it: bool| {
             let (url, server) = silent_server();
+            // The server keeps the line open until this time is over, and the test waits for it.
             let agent = ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(60))
+                .timeout(Duration::from_secs(15))
                 .build();
             let token = CancelToken::new();
             let deadline = (!cancel_it).then(|| Instant::now() + Duration::from_millis(300));
@@ -351,7 +352,7 @@ mod tests {
                 RunLimits::new(600, &control),
             )
             .unwrap_err();
-            assert!(start.elapsed() < Duration::from_secs(30), "{err}");
+            assert!(start.elapsed() < Duration::from_secs(10), "{err}");
             if cancel_it {
                 assert!(matches!(err, AiError::Cancelled { .. }), "{err}");
             } else {
@@ -359,6 +360,10 @@ mod tests {
             }
             canceller.join().unwrap();
             server.join().unwrap();
-        }
+        };
+        thread::scope(|both| {
+            both.spawn(|| stops(true));
+            both.spawn(|| stops(false));
+        });
     }
 }
