@@ -121,6 +121,16 @@
   margin-top: 8px;
 }
 
+/* What an AI said itself, below the sentence of the page or beside the buttons of a message. */
+.said-fold {
+  min-width: 0;
+  white-space: normal;
+}
+
+.said-fold[open] {
+  flex-basis: 100%;
+}
+
 /* A number needs no whole line. */
 .team-field:has(> .team-number) {
   display: grid;

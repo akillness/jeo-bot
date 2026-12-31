@@ -1,5 +1,6 @@
 // The team, its runs and the bot editor.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { asset, BASICS, FakeNode, pageConst, pageParts } from "./page-parts.mjs";
 
@@ -370,11 +371,11 @@ test("old work that is opened does not take the place of newer work, and the cha
 });
 
 test("a part that was stopped has not failed, and a stop is told in the same words in every language", () => {
-  const cards = ["buildRunCard", "buildRunItem", "appendItemBrief", "makeFold", "makeTeamPill", "appendEndReason", "cancelRun", "makeErrorNote", "noAiKeys", "stopReason"];
+  const cards = ["buildRunCard", "buildRunItem", "appendItemBrief", "makeFold", "makeTeamPill", "appendEndReason", "cancelRun", "makeErrorNote", "noAiKeys", "aiFailure", "stopReason"];
   const words = (lang) => pageParts([], {}, lang).texts;
   const sent = [];
   for (const lang of ["en", "ko"]) {
-    const { page, teamUi } = runWorld(cards, { lang, postRun: (path, body) => sent.push([path, body.reason]), I18N: { en: words("en"), ko: words("ko") }, gateText: () => "", teamWhy: () => "" });
+    const { page, teamUi } = runWorld(cards, { lang, postRun: (path, body) => sent.push([path, body.reason]), I18N: { en: words("en"), ko: words("ko") }, gateText: () => "", teamWhy: () => "", AI_ERROR: pageConst("AI_ERROR") });
     const errors = (run) => page.buildRunCard(run, "page").all((n) => ["msg-error", "team-why"].includes(n.className)).map((n) => [n.className, n.textContent]);
     const stopped = (error) => errors(work("a", "done", [part(1, "cancelled", { error })]));
     assert.deepEqual(stopped("cancelled via confirmation choice"), [], "the owner knows");
@@ -389,6 +390,54 @@ test("a part that was stopped has not failed, and a stop is told in the same wor
     assert.equal(teamUi.cancelAsk, null);
   }
   assert.deepEqual(sent, Array(2).fill(["/api/ui/team/runs/a/cancel", "cancelled by the owner"]));
+});
+
+/* The errors and the words come from the files of the server, so a new text there is noticed here. */
+test("an error of an AI is told in one plain sentence, and only what is sure", () => {
+  const rust = (file) => readFileSync(new URL(`../crates/jeo-bot-ai/src/${file}`, import.meta.url), "utf8");
+  const [, block] = rust("lib.rs").match(/pub enum AiError \{([\s\S]*?)\n\}/);
+  const errors = new Map([...block.matchAll(/#\[error\("(.*)"\)\]\n\s+(\w+)/g)].map((found) => [found[2], found[1]]));
+  const real = (name, message = "", more = {}) => `ai error: ${errors.get(name).replace(/\{(\w+)\}/g, (_all, key) => ({ provider: "codex-cli", message, 0: "OPENAI_API_KEY", 1: "openai", ...more })[key])}`;
+  const state = { lang: "en", isOwner: true, apiProviders: [{ provider: "openai", display_name: "OpenAI API" }], agents: { agents: [{ agent: "codex", display_name: "OpenAI Codex CLI" }] } };
+  const names = [...BASICS, "makeErrorNote", "noAiKeys", "connectAiButton", "aiFailure", "shortAiName", "aiName", "apiName", "agentList", "makeFold", "truncate"];
+  const world = { state, teamUi: { open: new Set() }, openAiSetup: () => {}, AI_ERROR: pageConst("AI_ERROR"), AI_ERROR_KINDS: pageConst("AI_ERROR_KINDS") };
+  const { page, texts } = pageParts(names, world);
+  const kind = (text) => page.aiFailure(text)?.key;
+  const codex = (key) => texts[key].replace("{ai}", "OpenAI Codex");
+
+  for (const [text, key] of [
+    [real("NotInstalled", "codex was not found"), "errAiMissing"], [real("NotAuthenticated", "run codex login"), "errAiSignIn"], [real("MissingApiKey"), "errAiNoKey"],
+    [real("Timeout", "", { timeout_secs: 180 }), "errAiSlow"], [real("Http", "Connection refused"), "errAiNoNetwork"], [real("BadResponse", "empty reply"), "errAi"],
+    [real("HttpStatus", "no", { status: 401 }), "errAiKey"], [real("HttpStatus", "slow down", { status: 429 }), "errAiLimit"], [real("HttpStatus", "Your country is not supported", { status: 403 }), "errAi"],
+    [real("HttpStatus", "API key not valid. Please pass a valid API key.", { status: 400 }), "errAiKey"], [real("HttpStatus", "Your credit balance is too low", { status: 400 }), "errAiLimit"],
+    [real("Cli", "Not logged in \u00b7 Please run /login"), "errAiSignIn"], [real("Cli", "Invalid API key"), "errAiKey"], [real("Cli", "You\u2019ve hit your limit \u00b7 resets 3pm"), "errAiLimit"],
+    [real("Cli", "403: usage limit reached for your plan"), "errAiLimit"], [real("Cli", "Rate limit reached, try again in 2s"), "errAiLimit"], [real("Cli", "fetch failed"), "errAiNoNetwork"],
+    [real("Cli", "503 overloaded"), "errAi"], [real("Cli", "it crashed in line 401"), "errAi"], [real("Router", "no route is left"), "errAiNone"],
+    [real("Cancelled"), undefined], ["disk full", undefined]
+  ]) assert.equal(kind(text), key, text);
+
+  // The words by which the server itself sorts what a program says.
+  const words = (code) => [...code.matchAll(/^\s+"([^"]+)",$/gm)].map((found) => found[1]).filter((word) => !/^\d+$/.test(word));
+  const sorts = rust("router.rs").match(/pub fn cli_failure_code[\s\S]*?\n\}/)[0].split("is_cli_auth_error_raw");
+  const signIn = rust("lib.rs").match(/fn is_cli_auth_error_raw[\s\S]*?\n\}/)[0];
+  assert.ok(words(sorts[0]).length > 8 && words(signIn).length > 8);
+  for (const word of words(sorts[0])) assert.equal(kind(real("Cli", `Error: ${word}.`)), "errAiLimit", word);
+  for (const word of words(sorts[1]).concat(words(signIn))) assert.match(kind(real("Cli", `Error: ${word}.`)), /^errAi(SignIn|Key)$/, word);
+
+  const raw = real("Cli", "it crashed");
+  const note = page.makeErrorNote(raw);
+  const said = (one) => one.children.map((n) => n.textContent);
+  assert.deepEqual([note.className, note.text, said(note)], ["msg-error", codex("errAi"), [texts.errAiSaid + raw]]);
+  assert.equal(note.children[0].open, false, "what the program said can be opened");
+  assert.deepEqual(said(page.makeErrorNote(real("NotAuthenticated", "x")))[0], texts.pageAi, "the next step is one tap away");
+  assert.equal(page.makeErrorNote(`cannot go on yet, trying again: ${raw}`).text, `cannot go on yet, trying again: ${codex("errAi")}`);
+  assert.ok(page.makeErrorNote(real("MissingApiKey")).text.includes("AI OpenAI."), "and not OpenAI API");
+  assert.deepEqual([page.makeErrorNote("disk full").textContent, page.makeErrorNote("no AI is connected").text.trim()], ["disk full", texts.teamNoAi]);
+  Object.assign(state, { isOwner: false, agents: null });
+  assert.deepEqual(said(page.makeErrorNote(real("NotAuthenticated", "x"))).length, 1, "nobody signs in from a phone");
+  assert.equal(page.makeErrorNote(raw).text, texts.errAi.replace("{ai}", "Codex"));
+  const ko = pageParts(names, world, "ko");
+  assert.equal(ko.page.makeErrorNote(raw).text, ko.texts.errAi.replace("{ai}", "Codex"));
 });
 
 test("the editor names the AI of a bot also when it is not offered, and knows one Automatic", () => {
