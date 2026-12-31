@@ -16,9 +16,9 @@ The page of JeoBts is one screen now, like a messenger, and your phone connects 
 - **A conversation that reads like a messenger**: Older messages come page by page. A question of a bot appears at its message, with the same answers everywhere. When the team worked on an answer, press the line below it, such as "3 bots helped", to see who did what.
 - **`+` beside the message field**: Choose the model, the thinking time and a project folder there. **Ask me before it starts** and **Test only** are there too. What you chose is shown above the field.
 - **Activity**: One page shows what waits for you and all work, old and new. **Details** shows one piece of work: the question, the answer, and step by step how it was done.
-- **AI accounts**: One row for each AI. A press opens its sign-in, key or address in place.
+- **AI accounts**: One row for each AI. A press opens its sign-in, key or address in place. An AI that refused its key in a test is shown as not working, also after you load the page again.
 - **About a chat**: The name at the top of a conversation opens the page of this bot, group or channel, with its earlier conversations.
-- **Call a bot by the name that you see**: In a group, `@제오` works as well as the short name `@jeo`, also with a Korean ending, such as `@제오야` or `@누비한테`.
+- **Call a bot by the name that you see**: In a group, `@제오` works as well as the short name `@jeo`, also with a Korean ending, such as `@제오야` or `@누비한테`. Bots call each other this way too, so a message that nobody answered in `0.0.4` can start a bot now. If two members have the same name, it calls neither.
 - **New drawings**: The eight bots have a new, softer style, on the page, in the app icon and in the guides.
 - **New guides**: The README is much shorter. All commands are in [`docs/CLI.md`](./docs/CLI.md), grouped by what you want to do.
 - **Help for every command**: `jbs <command> --help` shows all options of every command.
@@ -60,6 +60,8 @@ The number keys `1` to `9` still open the same things, and `0` is new: `1` the l
 - **`jbs mobile --json`** prints the state for a script, asks nothing and does not wait. Exit code `0` means done, `1` means that something is left to do. `start` needs `--yes`, because the name of your computer becomes public. The routes behind it are `GET /api/ui/hosting/phone` and `POST /api/ui/hosting/phone/start` and `/stop`, for the owner at this computer only.
 - **Pairing codes**: `POST /api/ui/hosting/pair-code` takes `open`, such as `{"open": {"key": "bot:jeo"}}`, for the chat that the phone shows first, and answers with `qr`, the picture of the code. `POST /api/ui/pair` gives `open` back to the phone.
 - **The token of `jbs ui`**: While `jbs ui` runs with a token that it made itself, the token is in `~/.jeo-bot/ui-<port>.token`, readable only by you, so that `jbs mobile` finds it. The file goes away when `jbs ui` ends. With `--token-file` or `--token-env` nothing is written.
+- **Names that two members have**: The answer to a message for a group has a new list `shared` with the names that called nobody, because two members have them. `jbs room post --json` has the same list as `shared_names`, and only if there are any.
+- **Titles of coding tasks** no longer begin with `code: `. Tasks from `0.0.4` keep their titles.
 - **`jbs schedule tick --json`** has a new list `waiting`: the jobs that did not start again, because their last task is still open.
 
 ### Fixed

@@ -2477,7 +2477,7 @@ fn run_tui_session(
             let mut opts = SubmitTaskOptions {
                 ask,
                 mode: Some(app.mode.clone()),
-                title: Some(format!("code: {prompt}")),
+                title: None,
                 parent_task_id: None,
                 session_id: None,
                 require_confirm: !default_opts.dry_run,
