@@ -34,10 +34,15 @@
 
     const fillBots = function (sel, sigKey) {
       if (!sel || activeEl === sel) return;
-      const sig = botsSig;
-      if (state.formSigs[sigKey] === sig && (sel.options.length > 0 || state.bots.length === 0)) return;
+      const sig = langTag + "|" + botsSig;
+      if (state.formSigs[sigKey] === sig && sel.options.length > 0) return;
       const prev = sel.value;
       clearNode(sel);
+      if (state.bots.length === 0) {
+        const none = el("option", "", t("listNobody"));
+        none.value = "";
+        sel.appendChild(none);
+      }
       for (let i = 0; i < state.bots.length; i += 1) {
         const b = state.bots[i];
         const opt = el("option", "", (b.name || b.slug) + " (@" + b.slug + ")");
@@ -82,6 +87,7 @@
       clearNode(container);
       if (state.bots.length === 0) {
         container.appendChild(el("p", "card-note", t("listNobody")));
+        if (state.isOwner) container.appendChild(makeButton("group-add-bot", "btn-ghost btn-sm", t("addBot"), function () { openPopup("newbot"); }));
         state.formSigs[sigKey] = sig;
         return;
       }
@@ -156,6 +162,23 @@
     return row;
   }
 
+  /* As long as the server takes, and no longer than a row or a title can show. */
+  function limitFields(fields) {
+    fields.forEach(function (item) { item[0].maxLength = item[1]; });
+  }
+
+  /* Take away what stands at the fields of the form about their last values. */
+  function clearMarks(form) {
+    Array.from(form.elements).forEach(clearMark);
+  }
+
+  /* Say at the field why its value cannot be used, instead of sending it. */
+  function refuseField(control, text) {
+    control.name = control.name || control.id;
+    markField(control.parentNode, control, text);
+    showFormField(control);
+  }
+
   /* A field in a closed fold must be seen before it can be used. */
   function showFormField(control, stay) {
     const fold = control.closest("details");
@@ -164,6 +187,8 @@
   }
 
   function arrangeBotForm() {
+    clearMarks(dom.botCreateForm);
+    limitFields([[dom.botCreateName, 64], [dom.botCreateSlug, 48], [dom.botCreateDesc, 200]]);
     Array.from(dom.botCreateAccess.options).forEach(function (option) { option.textContent = t("botEditAccess_" + option.value.replace("-", "_")); });
     fillForm(dom.botCreateSubmit, [
       dom.botCreateTitle,
@@ -179,6 +204,7 @@
   }
 
   function arrangeGroupForm() {
+    limitFields([[dom.rcName, 60]]);
     dom.rcName.placeholder = t("rcNameExample");
     const members = el("div", "team-field");
     const name = el("div", "field-name");
@@ -199,6 +225,8 @@
   }
 
   function arrangeChannelForm() {
+    clearMarks(dom.channelCreateForm);
+    limitFields([[dom.ccName, 48]]);
     const isDiscord = state.channelCreateKind === "discord";
     const mention = dom.ccRequireMention.closest("label");
     const key = formField("ccPubkeyEnv", dom.ccPubkeyEnv, "ccPubkeyTip");
@@ -227,6 +255,8 @@
   }
 
   function arrangeThreadForm() {
+    clearMarks(dom.sessionCreateForm);
+    limitFields([[dom.scTitle, 120]]);
     dom.scTitle.placeholder = t("scTitleExample");
     dom.scThread.placeholder = (findChannel(threadChannel) || {}).kind === "slack" ? "1700000000.123456" : "123456789012345678";
     dom.scMode.hidden = true;

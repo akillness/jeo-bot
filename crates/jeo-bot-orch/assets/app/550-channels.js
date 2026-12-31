@@ -76,6 +76,16 @@
     return ch.problems.length === 0 && (listens || (hears && (asBot || Boolean(env.webhook_env_set))));
   }
 
+  /* What keeps JeoBts from reading a channel, or from posting there. The server would refuse both. */
+  function whyNotRead(ch) {
+    if (!ch.token_env || !ch.channel_id) return t("channelNoWay");
+    return (ch.env_status || {}).token_env_set ? "" : tf("channelMissing", { names: ch.token_env });
+  }
+
+  function whyNotPost(ch) {
+    return ch.webhook_env || (ch.token_env && ch.channel_id) ? "" : t("channelNoPost");
+  }
+
   /* Why the bot cannot answer in the channel, and the button that leads to where it is changed. */
   function buildChannelProblem(ch) {
     const note = el("div", "alert-banner is-warn team-banner");
@@ -108,6 +118,8 @@
   /* Start or stop listening. While it runs, a new choice needs a new start. */
   async function listenToChannel(ch, on, again) {
     const poll = channelPoll(ch);
+    const why = on ? whyNotRead(ch) : "";
+    if (why) { showToast(why, "warn"); return false; }
     if (again && !(await channelAction(ch.name, "/listen/stop", {}, ""))) return false;
     if (!on) return channelAction(ch.name, "/listen/stop", {}, t("channelToastPollStop") + ch.name);
     const ok = await channelAction(ch.name, "/listen/start", poll, t("channelToastPollStart") + ch.name);
@@ -212,7 +224,9 @@
       makeLinkRow("channel-edit:" + ch.name, t("channelEdit"), "", function () { openChannelCreateForm(ch); }),
       makeLinkRow("about-thread", t("aboutThread"), "", function () { openPopup("thread", ch.name); }),
       makeActRow("channel-test:" + ch.name, t("channelTest"), function () {
-        busyWith(function () { return channelAction(ch.name, "/test", dry, t("channelToastTested") + ch.name); });
+        const why = whyNotPost(ch);
+        if (why) showToast(why, "warn");
+        else busyWith(function () { return channelAction(ch.name, "/test", dry, t("channelToastTested") + ch.name); });
       })
     ]);
     const again = makeActRow("channel-cursor:" + ch.name, t("startAgain"), function () {
@@ -249,6 +263,8 @@
     if (times.childNodes.length > 0) list.appendChild(times);
     if (state.isOwner) {
       const look = makeActRow("channel-poll:" + ch.name, t("aboutPollOnce"), function () {
+        const why = whyNotRead(ch);
+        if (why) { showToast(why, "warn"); return; }
         busyWith(async function () {
           const id = await ensureChannelSession(ch.name);
           return Boolean(id) && dispatchSession(id, "", "poll_once");

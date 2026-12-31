@@ -158,6 +158,24 @@
   height: 30px;
 }
 
+/* A long name is cut, and the chip stays on the page. */
+.member-chip,
+.member-checks .member-check-pill {
+  max-width: 100%;
+}
+
+.member-chip > span:last-child,
+.member-check-pill > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.member-check-pill > input {
+  flex-shrink: 0;
+}
+
 /* Page "earlier" */
 .earlier-item {
   display: flex;
