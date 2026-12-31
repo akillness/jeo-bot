@@ -102,7 +102,7 @@ irm https://github.com/akillness/jeo-bot/releases/latest/download/install.ps1 | 
 ### Bun 또는 npm
 
 ```bash
-bun add -g https://github.com/akillness/jeo-bot/releases/download/v0.0.4/jeobts-0.0.4.tgz
+bun add -g https://github.com/akillness/jeo-bot/releases/download/v0.0.5/jeobts-0.0.5.tgz
 ```
 
 `jbs`를 처음 실행하면 시스템에 맞는 프로그램을 한 번만 내려받고 SHA-256을 확인합니다. 이 패키지에는 `postinstall` 스크립트가 없습니다. Node.js 20 이상이 있으면 같은 주소로 `npm install -g`를 써도 됩니다.

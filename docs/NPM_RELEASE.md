@@ -6,26 +6,15 @@ One tag push builds, tests and publishes everything. The npm package is **`jeobt
 
 ```bash
 npm run bump:patch                    # package.json, Cargo.toml and Cargo.lock: strictly +0.0.1
+# then put the new version into the `bun add -g` line of README.md and README.ko.md:
+# both ship in the npm package, and `npm test` fails until they name it
 node scripts/check-version.mjs
 # commit, merge to main, wait for CI, then:
-git tag -a v0.0.4 -m "JeoBts v0.0.4"
-git push origin v0.0.4
+git tag -a v0.0.5 -m "JeoBts v0.0.5"
+git push origin v0.0.5
 ```
 
 **Pushing a `v*` tag starts a real release.** Do not create the GitHub release by hand. Versions move by exactly `+0.0.1`, so the previous version must have its tag too. The old `jeo-bot` tags `v0.1.0` to `v0.5.0` are ignored.
-
-### Once, before the bump to 0.0.4
-
-Version 0.0.3 was merged without a tag, so the version check refuses 0.0.4. Tag exactly this commit:
-
-```bash
-git tag -a v0.0.3 c50d6cb -m "JeoBts v0.0.3"
-git push origin v0.0.3
-```
-
-This starts nothing, because the workflow in that commit does not react to tags. The same tag on a later commit would release 0.0.3.
-
-The bump itself must also bring the new installation text of `README.md` and `README.ko.md`, because both ship in the npm package. `npm test` fails until it does.
 
 ### Trying the pipeline
 
@@ -77,7 +66,7 @@ Anybody who can push branches or tags to this repository. Their code runs in a r
 Use "Re-run failed jobs", or start the workflow for the same tag. Without `dry_run=false` it only makes a dry run:
 
 ```bash
-gh workflow run npm-publish.yml --ref v0.0.4 -f ref=v0.0.4 -f dry_run=false
+gh workflow run npm-publish.yml --ref v0.0.5 -f ref=v0.0.5 -f dry_run=false
 ```
 
 An uploaded asset is never replaced. A new run downloads what is already there, adds only what is missing, and uses the uploaded bytes for the smoke test and npm.
@@ -85,7 +74,7 @@ An uploaded asset is never replaced. A new run downloads what is already there, 
 - **A file in the draft is bad**, for example because the smoke test fails: every new run would test the same file again. Delete the draft and start the workflow again with the command above. This keeps the tag.
 
   ```bash
-  gh release delete v0.0.4 --yes
+  gh release delete v0.0.5 --yes
   ```
 
 - **The code is wrong and the release is still a draft:** delete the draft first, then move the tag. A run stops when the draft was filled from another commit.
@@ -98,8 +87,8 @@ An uploaded asset is never replaced. A new run downloads what is already there, 
 Cancel the run. To make sure that nothing can continue it, also delete the draft, if there is one, and the tag:
 
 ```bash
-gh release delete v0.0.4 --yes
-git push origin :refs/tags/v0.0.4
+gh release delete v0.0.5 --yes
+git push origin :refs/tags/v0.0.5
 ```
 
 ## Publishing to npm
@@ -110,7 +99,7 @@ npm trusted publishing (OIDC) does not work for this repository because of its i
 
 ```bash
 npm login
-npm publish https://github.com/akillness/jeo-bot/releases/download/v0.0.4/jeobts-0.0.4.tgz --access public
+npm publish https://github.com/akillness/jeo-bot/releases/download/v0.0.5/jeobts-0.0.5.tgz --access public
 ```
 
 Always publish that tarball. A checkout has no manifest, so a package made from it could not download its binary, and an npm version can never be replaced. `prepublishOnly` refuses such a publish.
@@ -119,7 +108,7 @@ Always publish that tarball. A checkout has no manifest, so a package made from 
 
 ```bash
 gh secret set NPM_TOKEN -R akillness/jeo-bot
-gh workflow run npm-publish.yml -R akillness/jeo-bot --ref v0.0.4 -f ref=v0.0.4 -f dry_run=false
+gh workflow run npm-publish.yml -R akillness/jeo-bot --ref v0.0.5 -f ref=v0.0.5 -f dry_run=false
 ```
 
 ## Signing
@@ -176,4 +165,4 @@ Installers, `install.sh` and `install.ps1` need neither Bun nor Node.js.
 - Start an installed `jbs` as `jbs` or by its path, never through `bunx`, `npx` or a similar runner. On npm the name `jbs` is unregistered and `jb` belongs to somebody else, so where JeoBts is not installed, a runner would download and run a stranger's code. `test/packaging.test.mjs` fails when a file recommends this.
 - The same is true for `jeobts` until its first version is on npm: anybody can still register the name. Until then, use the tarball URL of the GitHub release in place of the name, also for `bun add -g`.
 - To update an install made from a tarball, run `bun remove -g jeobts` first. Bun 1.3 stops with "dependency loop" when one tarball replaces another.
-- Once `jeobts` is on npm, update with `bun add -g jeobts`. `bun update -g jeobts` reports success and does nothing, because Bun saves `^0.0.4` and that range does not include `0.0.5`.
+- Once `jeobts` is on npm, update with `bun add -g jeobts`. `bun update -g jeobts` reports success and does nothing, because Bun saves `^0.0.5` and that range does not include `0.0.6`.

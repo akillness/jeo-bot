@@ -102,7 +102,7 @@ The script checks the SHA-256 of the download, installs to `~/.jeo-bot/bin` and 
 ### Bun or npm
 
 ```bash
-bun add -g https://github.com/akillness/jeo-bot/releases/download/v0.0.4/jeobts-0.0.4.tgz
+bun add -g https://github.com/akillness/jeo-bot/releases/download/v0.0.5/jeobts-0.0.5.tgz
 ```
 
 The first `jbs` downloads the program for your system once and checks its SHA-256. The package has no `postinstall` script. With Node.js 20 or newer, `npm install -g` and the same URL work too.
