@@ -247,10 +247,12 @@
     try { window.sessionStorage.setItem(STORAGE_DRAFTS_KEY, JSON.stringify(all)); } catch (_err) { /* no room, or not allowed */ }
   }
 
-  /* Another chat is open: its text goes into the field. */
+  /* Another chat is open: its text goes into the field. What was written before there was any bot goes
+     to the first one. */
   function syncDraft() {
     const key = currentChatKey();
     if (key === state.draftKey) return;
+    if (!state.draftKey && dom.promptInput.value && !draftOf(key).text) keepDraft(key, { text: dom.promptInput.value });
     state.draftKey = key;
     dom.promptInput.value = safeStr(draftOf(key).text);
     fitPromptInput();

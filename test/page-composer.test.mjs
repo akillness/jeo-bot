@@ -202,6 +202,27 @@ test("Enter sends once, and on a phone it makes a new line", async () => {
   assert.deepEqual(phone.sent().map((call) => call[0]), ["tasks"], "the arrow sends");
 });
 
+test("what was written before there was a bot goes to the first one", () => {
+  const drafts = { "bot:memo": { text: "from before" } };
+  const state = { draftKey: "" };
+  const dom = { promptInput: new FakeNode("textarea") };
+  let key = "";
+  const { page } = pageParts(["safeStr", "syncDraft"], {
+    state, dom, currentChatKey: () => key, draftOf: (name) => drafts[name] ?? { text: "" },
+    keepDraft: (name, change) => { if (name) drafts[name] = { ...drafts[name], ...change }; }
+  });
+  const go = (to) => { key = to; page.syncDraft(); return dom.promptInput.value; };
+  dom.promptInput.value = "Hello";
+  assert.equal(go(""), "Hello");
+  assert.deepEqual([go("bot:jeo"), drafts["bot:jeo"].text], ["Hello", "Hello"]);
+  assert.equal(go("bot:nubi"), "", "it belongs to the first chat only");
+  assert.equal(drafts["bot:nubi"], undefined);
+  assert.equal(go("bot:jeo"), "Hello");
+  // A text that waits there already is not written over.
+  Object.assign(state, { draftKey: "" });
+  assert.deepEqual([go("bot:memo"), drafts["bot:memo"].text], ["from before", "from before"]);
+});
+
 test("a post into a channel that nobody has written to makes its conversation once and goes there", async () => {
   const asked = [];
   const field = composer({ chat: "channel:ops", ensureChannelSession: async (name) => { asked.push(name); return "c1"; }, answer: () => ({ result: { dry_run: false } }) });

@@ -40,12 +40,18 @@
     if (chat.kind === "room") working = Number(chat.room.active_handoff_count || 0);
     else if (key.indexOf("new:") !== 0) {
       const history = historyOf(key);
+      // Bots, not messages: one bot can have several of them to answer.
+      const busy = new Set();
       history.runs.forEach(function (run) {
-        if (isRunOpen(run)) working += Math.max(1, run.items.filter(function (item) { return item.state === "running"; }).length);
+        if (!isRunOpen(run)) return;
+        const items = run.items.filter(function (item) { return item.state === "running"; });
+        if (items.length === 0) busy.add(run.host_slug);
+        items.forEach(function (item) { busy.add(item.worker_slug || run.host_slug); });
       });
       history.tasks.forEach(function (task) {
-        if (task.state === "running" || task.state === "queued") working += 1;
+        if (task.state === "running" || task.state === "queued") busy.add(task.bot_slug);
       });
+      working = busy.size;
     }
     if (working > 0) return [working === 1 ? t("rowWorking") : tf("headWorkingBots", { n: working }), " is-working"];
     const bot = chat.kind === "bot" ? findBot(chat.bot) : null;

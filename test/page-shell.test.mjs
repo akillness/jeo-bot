@@ -80,9 +80,10 @@ test("the head says who you talk to, also before the bots are there", () => {
   const state = { bots: [] };
   let chat = null;
   let waiting = [];
+  const history = { tasks: new Map([[1, { state: "running", bot_slug: "jeo" }]]), runs: new Map() };
   const { page, texts } = pageParts([...BASICS, "renderChatHead", "chatStatus"], {
     state, dom, renderedSigs: new WeakMap(), currentChatKey: () => "bot:jeo", chatInfo: () => chat, waitingItems: () => waiting,
-    historyOf: () => ({ tasks: new Map([[1, { state: "running" }]]), runs: new Map() }), isRunOpen: () => true, findBot: () => ({ slug: "jeo" }), botName: (slug) => slug
+    historyOf: () => history, isRunOpen: (run) => run.state === "running", findBot: () => ({ slug: "jeo" }), botName: (slug) => slug
   });
   page.renderChatHead();
   assert.deepEqual([dom.topbarTitle.textContent, dom.chatNameBtn.disabled, dom.listBadge.hidden], ["JeoBts", true, true]);
@@ -90,6 +91,19 @@ test("the head says who you talk to, also before the bots are there", () => {
   chat = { name: "Jeo", title: "", kind: "bot", bot: "jeo", row: "bot:jeo", faces: ["jeo"] };
   page.renderChatHead();
   assert.deepEqual([dom.topbarTitle.textContent, dom.chatStatus.textContent, dom.chatNameBtn.disabled], ["Jeo", texts.rowWorking, false]);
+  // It counts the bots: two messages in a row are still for one of them.
+  history.tasks.set(2, { state: "queued", bot_slug: "jeo" });
+  page.renderChatHead();
+  assert.equal(dom.chatStatus.textContent, texts.rowWorking);
+  const parts = (...items) => ({ state: "running", host_slug: "jeo", items: items.map(([worker_slug, state]) => ({ worker_slug, state })) });
+  history.tasks.clear();
+  history.runs.set("r1", parts(["nubi", "running"], ["tok", "running"], ["memo", "queued"]));
+  page.renderChatHead();
+  assert.equal(dom.chatStatus.textContent, texts.headWorkingBots.replace("{n}", "2"));
+  history.runs.set("r1", parts(["nubi", "queued"]));
+  history.runs.set("r2", { ...parts(["tok", "running"]), state: "completed" });
+  page.renderChatHead();
+  assert.equal(dom.chatStatus.textContent, texts.rowWorking, "the host plans, and a run that has ended does not count");
   waiting = [{ key: "bot:jeo" }, { key: "bot:nubi" }];
   page.renderChatHead();
   assert.equal(dom.chatStatus.textContent, texts.headWaits, "a question goes before work");

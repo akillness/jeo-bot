@@ -143,6 +143,26 @@ test("a slow save of one bot leaves the edits of another bot alone", async () =>
   assert.equal(page.hasBotEdits("nubi"), true);
 });
 
+test("a bot that may change files now is saved with the next step", async () => {
+  const toasts = [];
+  const botEditor = { saving: false, kept: new Map() };
+  const state = { authenticated: true, bots: [{ slug: "nubi", access_mode: "readonly" }, { slug: "memo", access_mode: "worktree-write" }] };
+  const { page, texts } = pageParts([...BASICS, "saveBotEditor", "findBot", "cloneJson", "stableJson", "isRecord"], {
+    botEditor, state, isBotEditorDirty: () => true, isPage: () => false, showToast: (text) => toasts.push(text),
+    apiFetch: async (path, { body }) => ({ ok: true, status: 200, data: { bot: { ...state.bots.find((b) => path.includes(b.slug)), ...body } } })
+  });
+  const save = async (slug, saved, draft) => {
+    Object.assign(botEditor, { slug, saved, draft, detail: {} });
+    await page.saveBotEditor();
+    return toasts.pop();
+  };
+  const next = texts.botEditSavedFiles.replace("{name}", texts.plusFiles);
+  assert.equal(await save("nubi", { access_mode: "readonly" }, { access_mode: "worktree-write" }), next);
+  assert.match(next, /Change files in a project/);
+  assert.equal(await save("nubi", { name: "Nubi" }, { name: "Nubi 2" }), texts.botEditSaved);
+  assert.equal(await save("memo", { access_mode: "worktree-write" }, { access_mode: "readonly" }), texts.botEditSaved);
+});
+
 test("why the bots of a run were picked is in one closed fold, and only what went another way stands at the part", () => {
   const route = (more) => ({ source: "skills", detail: "nubi matches 'compare'", candidates: [], flags: [], jev: null, ...more });
   const names = [
