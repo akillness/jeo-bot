@@ -152,6 +152,15 @@ fn parse_args(
         i += 1;
     }
 
+    // Here the first word is always the name of a bot.
+    for name in values
+        .get_mut("--bot")
+        .into_iter()
+        .chain(positionals.first_mut())
+    {
+        *name = crate::bot_name(name);
+    }
+
     Ok(ParsedArgs {
         flags,
         values,

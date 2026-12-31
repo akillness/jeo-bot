@@ -471,7 +471,7 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
                     "--mock-reply",
                 ],
             )?;
-            let pos = positionals(rest);
+            let pos = bot_first(rest);
             if pos.len() < 2 {
                 return Err("usage: jbs ask <bot> <prompt> [--thinking auto|off|low|medium|high|max] [--dry-run] [--json]".to_string());
             }
@@ -525,7 +525,7 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
                 })
                 .transpose()?
                 .unwrap_or(120);
-            let bot = flag_value(rest, "--bot");
+            let bot = bot_flag(rest);
             if let Some(ref slug) = bot {
                 if orch.show_bot(slug).is_err() {
                     return Err(format!(
@@ -692,8 +692,8 @@ fn handle_channel(orch: &BotOrchestrator, args: &[String]) -> Result<(), String>
             let kind_s = flag_value(rest, "--kind")
                 .ok_or_else(|| "channel add requires --kind discord|slack".to_string())?;
             let kind = ChannelKind::from_str(&kind_s)?;
-            let bot_slug = flag_value(rest, "--bot")
-                .ok_or_else(|| "channel add requires --bot <slug>".to_string())?;
+            let bot_slug =
+                bot_flag(rest).ok_or_else(|| "channel add requires --bot <slug>".to_string())?;
             let req_yes = has_flag(rest, "--require-mention");
             let req_no = has_flag(rest, "--no-require-mention");
             if req_yes && req_no {
@@ -1014,7 +1014,7 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
             let members: Vec<String> = flag_value(rest, "--members")
                 .map(|s| {
                     s.split(',')
-                        .map(|m| m.trim().to_string())
+                        .map(|m| bot_name(m.trim()))
                         .filter(|m| !m.is_empty())
                         .collect()
                 })
@@ -1218,7 +1218,7 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                     "--webhook",
                 ],
             )?;
-            let slug = flag_value(rest, "--bot")
+            let slug = bot_flag(rest)
                 .ok_or_else(|| "usage: jbs schedule add --bot <slug> --name <n> --prompt <p> [--cron <expr> | --every-ms <ms> | --once-at <iso>]".to_string())?;
             let name = flag_value(rest, "--name").unwrap_or_else(|| "scheduled-task".to_string());
             let prompt = flag_value(rest, "--prompt")
@@ -1279,7 +1279,7 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
         }
         "list" => {
             validate_flags(rest, &["--json"], &["--bot"])?;
-            let bot = flag_value(rest, "--bot");
+            let bot = bot_flag(rest);
             let rules = orch
                 .schedule_list(bot.as_deref())
                 .map_err(|e| e.to_string())?;
@@ -1423,7 +1423,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
     match sub {
         "add" => {
             validate_flags(rest, &["--force", "--json"], &["--source", "--tags"])?;
-            let pos = positionals(rest);
+            let pos = bot_first(rest);
             if pos.len() < 2 {
                 return Err("usage: jbs memory add <bot> <fact...> [--source user] [--tags a,b] [--force] [--json]".to_string());
             }
@@ -1454,7 +1454,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
         }
         "list" => {
             validate_flags(rest, &["--json"], &["--bot", "--limit"])?;
-            let bot = flag_value(rest, "--bot");
+            let bot = bot_flag(rest);
             let limit: usize = flag_value(rest, "--limit")
                 .map(|s| {
                     s.parse::<usize>()
@@ -1482,7 +1482,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
             let query = first_positional(rest).ok_or_else(|| {
                 "usage: jbs memory search <query> [--bot <slug>] [--json]".to_string()
             })?;
-            let bot = flag_value(rest, "--bot");
+            let bot = bot_flag(rest);
             let limit: usize = flag_value(rest, "--limit")
                 .map(|s| {
                     s.parse::<usize>()
@@ -1538,7 +1538,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
         }
         "stats" => {
             validate_flags(rest, &["--json"], &[])?;
-            let slug = first_positional(rest)
+            let slug = first_bot(rest)
                 .ok_or_else(|| "usage: jbs memory stats <bot> [--json]".to_string())?;
             let stats = orch.memory_stats(&slug).map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
@@ -1574,7 +1574,7 @@ fn handle_memory(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> 
         }
         "compact" => {
             validate_flags(rest, &["--json"], &["--keep"])?;
-            let slug = first_positional(rest).ok_or_else(|| {
+            let slug = first_bot(rest).ok_or_else(|| {
                 "usage: jbs memory compact <bot> [--keep <n>] [--json]".to_string()
             })?;
             let keep = flag_value(rest, "--keep")
@@ -1612,8 +1612,8 @@ fn handle_mcp(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     match sub {
         "list" => {
             validate_flags(rest, &["--json"], &[])?;
-            let slug = first_positional(rest)
-                .ok_or_else(|| "usage: jbs mcp list <bot> [--json]".to_string())?;
+            let slug =
+                first_bot(rest).ok_or_else(|| "usage: jbs mcp list <bot> [--json]".to_string())?;
             let servers = orch.mcp_list(&slug).map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
                 println!(
@@ -1634,8 +1634,8 @@ fn handle_mcp(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
         }
         "check" => {
             validate_flags(rest, &["--json"], &[])?;
-            let slug = first_positional(rest)
-                .ok_or_else(|| "usage: jbs mcp check <bot> [--json]".to_string())?;
+            let slug =
+                first_bot(rest).ok_or_else(|| "usage: jbs mcp check <bot> [--json]".to_string())?;
             let servers = orch.mcp_list(&slug).map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {
                 println!(
@@ -1655,7 +1655,7 @@ fn handle_mcp(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
         }
         "call" => {
             validate_flags(rest, &["--json", "--confirm-owner"], &["--args-json"])?;
-            let pos = positionals(rest);
+            let pos = bot_first(rest);
             if pos.len() != 3 {
                 return Err(
                     "usage: jbs mcp call <bot> <server> <tool> [--args-json <json>] [--confirm-owner] [--json]"
@@ -1892,7 +1892,7 @@ fn no_bot_yet(orch: &BotOrchestrator) -> String {
 
 /// The bot of `--bot`, if there is one of that name.
 fn named_bot(orch: &BotOrchestrator, args: &[String]) -> Result<Option<String>, String> {
-    let Some(slug) = flag_value(args, "--bot") else {
+    let Some(slug) = bot_flag(args) else {
         return Ok(None);
     };
     if orch.show_bot(&slug).is_err() {
@@ -2728,7 +2728,7 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
     match sub {
         "list" => {
             validate_flags(rest, &["--json"], &["--bot", "--state", "--limit"])?;
-            let bot = flag_value(rest, "--bot");
+            let bot = bot_flag(rest);
             let state = flag_value(rest, "--state")
                 .map(|s| TaskState::from_str(&s))
                 .transpose()?;
@@ -2875,7 +2875,7 @@ fn handle_tasks(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                     "--mock-reply",
                 ],
             )?;
-            let pos = positionals(rest);
+            let pos = bot_first(rest);
             if pos.len() < 2 {
                 return Err(
                     "usage: jbs tasks submit <bot> <prompt...> [--thinking <lvl>] [--title <t>] [--followup <id>] [--require-confirm] [--dry-run] [--json]"
@@ -3303,11 +3303,14 @@ fn run_repl_io<R: BufRead, W: Write>(
                         for b in orch.list_bots().unwrap_or_default() {
                             println!("  {} ({})", b.slug, b.access_mode);
                         }
-                    } else if orch.show_bot(arg).is_ok() {
-                        active_bot = Some(arg.to_string());
-                        println!("  switched to @{arg}");
                     } else {
-                        println!("error: bot '@{arg}' not found");
+                        let slug = bot_name(arg);
+                        if orch.show_bot(&slug).is_ok() {
+                            println!("  switched to @{slug}");
+                            active_bot = Some(slug);
+                        } else {
+                            println!("error: bot '@{slug}' not found");
+                        }
                     }
                 }
                 "/bots" => {
@@ -3575,14 +3578,14 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
                 .get(i + 1)
                 .ok_or_else(|| "missing value for --mock-reply".to_string())?;
             if let Some((k, v)) = val.split_once('=') {
-                mock_replies.insert(k.trim().to_string(), v.to_string());
+                mock_replies.insert(bot_name(k.trim()), v.to_string());
             }
             i += 2;
             continue;
         }
         if let Some(rest) = args[i].strip_prefix("--mock-reply=") {
             if let Some((k, v)) = rest.split_once('=') {
-                mock_replies.insert(k.trim().to_string(), v.to_string());
+                mock_replies.insert(bot_name(k.trim()), v.to_string());
             }
             i += 1;
             continue;
@@ -3824,8 +3827,7 @@ fn handle_bot_list(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
 
 fn handle_bot_show(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String> {
     validate_flags(rest, &["--json"], &[])?;
-    let slug =
-        first_positional(rest).ok_or_else(|| "usage: jbs show <slug> [--json]".to_string())?;
+    let slug = first_bot(rest).ok_or_else(|| "usage: jbs show <slug> [--json]".to_string())?;
     let mut bot = orch.show_bot(&slug).map_err(|e| e.to_string())?;
     if let Some(ref acct) = bot.orca_account {
         if acct.contains('@') {
@@ -3861,7 +3863,7 @@ fn handle_bot_edit(orch: &BotOrchestrator, rest: &[String]) -> Result<(), String
             "--clear",
         ],
     )?;
-    let slug = first_positional(rest).ok_or_else(|| {
+    let slug = first_bot(rest).ok_or_else(|| {
         "usage: jbs edit <slug> [--name <n>] [--access <mode>] [--coding-workspace <dir>] [--pause|--resume] [--model <m>] [--avatar <id>] [--soul-file <path>] [--clear <avatar|tools|skills|skills-dirs|provider|agent|role>]"
             .to_string()
     })?;
@@ -3962,8 +3964,8 @@ fn handle_bot_rm_io<R: BufRead, W: Write>(
     writer: &mut W,
 ) -> Result<(), String> {
     validate_flags(rest, &["--yes", "--json"], &[])?;
-    let slug = first_positional(rest)
-        .ok_or_else(|| "usage: jbs rm <slug> [--yes] [--json]".to_string())?;
+    let slug =
+        first_bot(rest).ok_or_else(|| "usage: jbs rm <slug> [--yes] [--json]".to_string())?;
     let json_out = has_flag(rest, "--json");
     let say = |writer: &mut W, line: &str| writeln!(writer, "{line}").map_err(|e| e.to_string());
 
@@ -4190,6 +4192,28 @@ fn positionals(args: &[String]) -> Vec<String> {
 
 fn first_positional(args: &[String]) -> Option<String> {
     positionals(args).into_iter().next()
+}
+
+/// The short name of a bot as the owner typed it: `jeo`, or `@jeo` as everywhere in the texts.
+fn bot_name(typed: &str) -> String {
+    typed.strip_prefix('@').unwrap_or(typed).to_string()
+}
+
+fn bot_flag(args: &[String]) -> Option<String> {
+    flag_value(args, "--bot").map(|name| bot_name(&name))
+}
+
+/// `positionals` of a command whose first word is the name of a bot.
+fn bot_first(args: &[String]) -> Vec<String> {
+    let mut words = positionals(args);
+    if let Some(name) = words.first_mut() {
+        *name = bot_name(name);
+    }
+    words
+}
+
+fn first_bot(args: &[String]) -> Option<String> {
+    bot_first(args).into_iter().next()
 }
 
 /// The lines of the main help that belong to one command.

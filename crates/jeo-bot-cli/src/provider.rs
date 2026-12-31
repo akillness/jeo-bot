@@ -403,7 +403,7 @@ pub fn handle_provider_io<R: BufRead, W: Write>(
                 .provider_select(ProviderSelectParams {
                     provider,
                     model: flag_value(rest, "--model"),
-                    bot_slug: flag_value(rest, "--bot"),
+                    bot_slug: crate::bot_flag(rest),
                     sync_router: has_flag(rest, "--sync-router"),
                     claude_config_dir: flag_value(rest, "--claude-config-dir"),
                 })

@@ -2595,7 +2595,7 @@ impl TuiApp {
                 if rest_raw.is_empty() {
                     vec![TuiAction::SwitchBot(None)]
                 } else {
-                    vec![TuiAction::SwitchBot(Some(rest_raw.to_string()))]
+                    vec![TuiAction::SwitchBot(Some(crate::bot_name(rest_raw)))]
                 }
             }
             "/view" => {
