@@ -280,7 +280,7 @@ pub(crate) fn refuse_visitor(
     write_ui_bytes(stream, 403, "Forbidden", text, PRIVATE_PAGE.as_bytes(), &[])?;
     // Closing a connection with something unread in it can take the answer away from Tailscale,
     // and the phone would be told that JeoBts is not running.
-    if parse_content_length(headers) != Ok(0) {
+    if headers.contains_key("transfer-encoding") || parse_content_length(headers) != Ok(0) {
         drain(stream, drain_deadline);
     }
     Ok(())

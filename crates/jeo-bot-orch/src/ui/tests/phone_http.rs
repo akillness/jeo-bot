@@ -323,8 +323,27 @@ fn phone_access_keeps_everybody_else_out() {
             let mut headers = own.clone();
             headers.insert(at, ("tailscale-user-LOGIN", other));
             let resp = s.call("GET", "/", &headers, None);
-            assert_eq!(http_status(&resp), 400, "{resp}");
+            assert!(matches!(http_status(&resp), 400 | 403), "{resp}");
         }
+    }
+    // Nor does a request that JeoBts cannot read tell a stranger which program this is.
+    let closed = s.call("GET", "/", &strangers[2], None);
+    let twice = [("Authorization", "Bearer a"), ("Authorization", "Bearer b")];
+    let chunked = [("Transfer-Encoding", "chunked")];
+    let chunks = json!({ "a": "x".repeat(40_000) });
+    for (method, odd, body, status) in [
+        ("GET", &twice[..], None, 400),
+        ("POST", &chunked[..], Some(&chunks), 501),
+    ] {
+        let mut headers = strangers[2].clone();
+        headers.extend(odd);
+        let resp = s.call(method, "/api/ui/state", &headers, body);
+        assert_kept_out(&resp);
+        assert_eq!(resp, closed);
+        let mut headers = own.clone();
+        headers.extend(odd);
+        let resp = s.call(method, "/api/ui/state", &headers, body);
+        assert_eq!(http_status(&resp), status, "{resp}");
     }
     // A large message gets the same answer, not a connection that breaks: Tailscale would tell the
     // phone then that nothing runs here.

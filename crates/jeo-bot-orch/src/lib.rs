@@ -1286,6 +1286,16 @@ fn handle_connection(
         }
     }
 
+    let public = runtime.public_origin();
+    public.keep_up(home);
+    let is_public = public.is_public_request(&headers);
+
+    // Before anything that answers or counts, so that a stranger in the network of the owner
+    // neither learns what runs here nor uses up the attempts of the owner.
+    if is_public && ui::hosting::visitor_refused(public, method, path, &headers) {
+        return ui::hosting::refuse_visitor(&stream, &headers, runtime.drain_deadline);
+    }
+
     if duplicate_cl || duplicate_auth_or_host {
         let payload = if is_proxy_route {
             proxy::proxy_error_payload(
@@ -1319,16 +1329,6 @@ fn handle_connection(
             &mut conn_guard,
             runtime.drain_deadline,
         );
-    }
-
-    let public = runtime.public_origin();
-    public.keep_up(home);
-    let is_public = public.is_public_request(&headers);
-
-    // Before anything that answers or counts, so that a stranger in the network of the owner
-    // neither learns what runs here nor uses up the attempts of the owner.
-    if is_public && ui::hosting::visitor_refused(public, method, path, &headers) {
-        return ui::hosting::refuse_visitor(&stream, &headers, runtime.drain_deadline);
     }
 
     // The public origin reaches the Web UI, /healthz and signed webhooks. Nothing else, whatever
