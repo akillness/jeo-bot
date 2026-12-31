@@ -63,9 +63,11 @@
     head.appendChild(title);
     head.appendChild(makeButton("start-hide", "btn-ghost btn-xs", t("startHide"), function () {
       safeStorageSet(STORAGE_START_KEY, "hidden");
-      renderStartSteps();
+      // Without a bot the conversation offers the starter bots itself from now on.
+      markDirty({ chat: true });
+      flushRender();
       // On a phone the field would open the keyboard.
-      (isNarrow() ? dom.chatNameBtn : dom.promptInput).focus();
+      (dom.threadList.querySelector("[data-action='chat-add-bots']") || (isNarrow() ? dom.chatNameBtn : dom.promptInput)).focus();
     }));
     box.appendChild(head);
     const list = el("ol", "start-list");

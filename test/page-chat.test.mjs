@@ -12,14 +12,15 @@ test("the first steps show what is left, lead there and can be hidden", () => {
   };
   const teamUi = { live: null };
   const { bots } = state;
-  const dom = { startSteps: new FakeNode("section"), promptInput: new FakeNode("textarea") };
+  let addBots = null;
+  const dom = { startSteps: new FakeNode("section"), promptInput: new FakeNode("textarea"), threadList: { querySelector: () => addBots } };
   const { page } = pageParts([...BASICS, "anAiIsConnected", "teamHostSlug", "hasRealAnswer", "startSteps", "renderStartSteps"], {
     state, teamUi, dom, STORAGE_START_KEY: "steps",
     safeStorageGet: (key) => store[key] ?? null, safeStorageSet: (key, value) => { store[key] = value; },
     captureActionFocus: () => () => {}, isNarrow: () => false,
     findBot: (slug) => bots.find((b) => b === slug), botName: (slug) => slug.toUpperCase(),
     openAiSetup: () => opened.push("ai"), openStarterBots: () => opened.push("bots"),
-    openChatWith: (slug) => opened.push(slug)
+    openChatWith: (slug) => opened.push(slug), flushRender: () => page.renderStartSteps()
   });
   const box = dom.startSteps;
   const done = () => box.all((n) => n.tag === "li").map((n) => n.className.includes("is-done"));
@@ -49,6 +50,12 @@ test("the first steps show what is left, lead there and can be hidden", () => {
   assert.equal(FakeNode.focused, dom.promptInput, "the focus does not get lost");
   page.renderStartSteps();
   assert.equal(box.hidden, true, "it stays hidden");
+
+  delete store.steps;
+  page.renderStartSteps();
+  addBots = new FakeNode("button");
+  box.action("start-hide").click();
+  assert.equal(FakeNode.focused, addBots, "without a bot the button for the starter bots comes next");
 
   delete store.steps;
   const real = { state: "done", dry_run: false, provider: "claude-cli" };
