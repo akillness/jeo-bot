@@ -412,6 +412,9 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!state.authenticated) return;
     if (!res.ok) { showSaveError(slug, edits, shown, res); return; }
+    const was = findBot(slug);
+    // It may change files now. That is not on by itself, so the message says where.
+    const opened = Boolean(was && res.data.bot) && was.access_mode === "readonly" && res.data.bot.access_mode !== "readonly";
     if (res.data.bot) {
       state.bots = state.bots.map(function (b) { return b.slug === slug ? res.data.bot : b; });
     }
@@ -429,7 +432,7 @@
       // To where the owner wanted to go, if that was asked meanwhile.
       if (shown) (popup.asked || backPopup)();
     }
-    showToast(t("botEditSaved"), "success");
+    showToast(opened ? tf("botEditSavedFiles", { name: t("plusFiles") }) : t("botEditSaved"), "success");
     renderAll(false);
     if ("mode" in patch) checkChannelsOf(slug);
     loadTeam(true);

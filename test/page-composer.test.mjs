@@ -13,7 +13,7 @@ const PARTS = [
   "composerChips", "renderChips", "isTestLine", "buildSendNote", "buildPlusSwitch", "buildFilesMissing", "buildPlusRow", "buildAlways", "buildPostRow", "renderPlus", "replyTo", "copyMessage", "messageRows", "callSomebody",
   "syncComposerRoleUi", "setSendButton", "defaultCodingWorkspace", "syncCodingWorkspaceDefault", "folderErrorText", "showFolderError", "renderCodingPlanCard",
   "updateBotConfig", "updateComposerConfig", "keepForBot", "queueConfigUpdate", "beginChat", "startNewChat", "titleFromText", "saveNewChat", "setSendNote", "waitForHistory", "notLoaded", "lastAnswer", "followedTask",
-  "loadForSending", "sayNotSent", "typedFolderProblem", "submitPrompt", "sendErrorText", "keepAnswer", "keepFolder", "takeSentText", "takeWaitingText", "clearSent", "openCustomPinned", "closeCustomPinned", "applyCustomPinned", "bindComposer",
+  "loadForSending", "sayNotSent", "typedFolderProblem", "submitPrompt", "sendErrorText", "keepAnswer", "keepFolder", "takeSentText", "takeWaitingText", "clearSent", "openCustomPinned", "closeCustomPinned", "applyCustomPinned", "onTouch", "bindComposer",
   "missingForCode"
 ];
 
@@ -172,6 +172,55 @@ test("a post goes out only by a click on the button Post", async () => {
   phone.page.choose({ post: true });
   assert.deepEqual(phone.chips(), []);
   assert.equal(composer({ chat: "bot:nubi" }).row("plus:post"), undefined);
+});
+
+test("Enter sends once, and on a phone it makes a new line", async () => {
+  const pressed = (field, more) => {
+    let kept = true;
+    field.dom.promptInput.listeners.keydown({ key: "Enter", preventDefault() { kept = false; }, ...more });
+    return kept;
+  };
+  const desk = composer({ answer: () => ({ task: { id: 9 } }) });
+  desk.type("A draft that is not ready yet");
+  // The press that opened this chat goes on: it is no new line, and it does not send the draft.
+  assert.equal(pressed(desk, { repeat: true }), false);
+  await settle();
+  assert.deepEqual([desk.sent(), desk.dom.promptInput.value], [[], "A draft that is not ready yet"]);
+  assert.equal(pressed(desk, { shiftKey: true, repeat: true }), true, "held Shift+Enter goes on making lines");
+  assert.equal(pressed(desk), false);
+  await settle();
+  assert.deepEqual(desk.sent().map((call) => call[0]), ["tasks"]);
+
+  const phone = composer({
+    answer: () => ({ task: { id: 9 } }), window: { setTimeout, clearTimeout, matchMedia: (query) => ({ matches: query === "(pointer: coarse)" }) }
+  });
+  phone.type("First line");
+  assert.equal(pressed(phone), true);
+  await settle();
+  assert.deepEqual(phone.sent(), []);
+  await phone.click();
+  assert.deepEqual(phone.sent().map((call) => call[0]), ["tasks"], "the arrow sends");
+});
+
+test("what was written before there was a bot goes to the first one", () => {
+  const drafts = { "bot:memo": { text: "from before" } };
+  const state = { draftKey: "" };
+  const dom = { promptInput: new FakeNode("textarea") };
+  let key = "";
+  const { page } = pageParts(["safeStr", "syncDraft"], {
+    state, dom, currentChatKey: () => key, draftOf: (name) => drafts[name] ?? { text: "" },
+    keepDraft: (name, change) => { if (name) drafts[name] = { ...drafts[name], ...change }; }
+  });
+  const go = (to) => { key = to; page.syncDraft(); return dom.promptInput.value; };
+  dom.promptInput.value = "Hello";
+  assert.equal(go(""), "Hello");
+  assert.deepEqual([go("bot:jeo"), drafts["bot:jeo"].text], ["Hello", "Hello"]);
+  assert.equal(go("bot:nubi"), "", "it belongs to the first chat only");
+  assert.equal(drafts["bot:nubi"], undefined);
+  assert.equal(go("bot:jeo"), "Hello");
+  // A text that waits there already is not written over.
+  Object.assign(state, { draftKey: "" });
+  assert.deepEqual([go("bot:memo"), drafts["bot:memo"].text], ["from before", "from before"]);
 });
 
 test("a post into a channel that nobody has written to makes its conversation once and goes there", async () => {

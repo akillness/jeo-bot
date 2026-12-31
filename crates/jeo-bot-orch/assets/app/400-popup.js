@@ -190,7 +190,11 @@
       dom.popup.setAttribute("data-page", open.name);
       if (size === "menu") {
         popup.anchor = findOpener(open.from);
-        if (popup.anchor) popup.anchor.classList.add("is-popup-anchor");
+        if (popup.anchor) {
+          popup.anchor.classList.add("is-popup-anchor");
+          // It may be scrolled out of sight, and the menu stands beside it.
+          popup.anchor.scrollIntoView({ block: "nearest" });
+        }
       }
       dom.popupBack.hidden = popup.layers.length - listLayers() < 2;
       renderPopupHead(true);
@@ -320,7 +324,12 @@
   }
 
   function focusAfterClosing(layer) {
-    if (state.page) { focusOpened(); return; }
+    if (state.page) {
+      const row = findOpener(layer.from);
+      if (row && dom.popupBody.contains(row)) row.focus({ preventScroll: true });
+      if (!row || document.activeElement !== row) focusOpened();
+      return;
+    }
     if (layer.name === LIST_LAYER && !isNarrow()) return;
     if (layer.name === "plus") { (isNarrow() ? dom.plusBtn : dom.promptInput).focus(); return; }
     const back = layer.name === LIST_LAYER ? dom.mobileMenuBtn : findOpener(layer.from);

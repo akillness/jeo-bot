@@ -80,9 +80,10 @@ test("the head says who you talk to, also before the bots are there", () => {
   const state = { bots: [] };
   let chat = null;
   let waiting = [];
-  const { page, texts } = pageParts([...BASICS, "renderChatHead", "chatStatus"], {
+  const history = { tasks: new Map([[1, { state: "running", bot_slug: "jeo" }]]), runs: new Map() };
+  const { page, texts } = pageParts([...BASICS, "renderChatHead", "chatStatus", "talkingBots", "unique"], {
     state, dom, renderedSigs: new WeakMap(), currentChatKey: () => "bot:jeo", chatInfo: () => chat, waitingItems: () => waiting,
-    historyOf: () => ({ tasks: new Map([[1, { state: "running" }]]), runs: new Map() }), isRunOpen: () => true, findBot: () => ({ slug: "jeo" }), botName: (slug) => slug
+    historyOf: () => history, isRunOpen: (run) => run.state === "running", findBot: () => ({ slug: "jeo" }), botName: (slug) => slug
   });
   page.renderChatHead();
   assert.deepEqual([dom.topbarTitle.textContent, dom.chatNameBtn.disabled, dom.listBadge.hidden], ["JeoBts", true, true]);
@@ -90,6 +91,28 @@ test("the head says who you talk to, also before the bots are there", () => {
   chat = { name: "Jeo", title: "", kind: "bot", bot: "jeo", row: "bot:jeo", faces: ["jeo"] };
   page.renderChatHead();
   assert.deepEqual([dom.topbarTitle.textContent, dom.chatStatus.textContent, dom.chatNameBtn.disabled], ["Jeo", texts.rowWorking, false]);
+  // It counts the bots: two messages in a row are still for one of them.
+  history.tasks.set(2, { state: "queued", bot_slug: "jeo" });
+  page.renderChatHead();
+  assert.equal(dom.chatStatus.textContent, texts.rowWorking);
+  const parts = (...items) => ({ state: "running", host_slug: "jeo", items: items.map(([worker_slug, state]) => ({ worker_slug, state })) });
+  history.tasks.clear();
+  history.runs.set("r1", parts(["nubi", "running"], ["tok", "running"], ["memo", "queued"]));
+  page.renderChatHead();
+  assert.equal(dom.chatStatus.textContent, texts.headWorkingBots.replace("{n}", "2"));
+  history.runs.set("r1", parts(["nubi", "queued"]));
+  history.runs.set("r2", { ...parts(["tok", "running"]), state: "completed" });
+  page.renderChatHead();
+  assert.equal(dom.chatStatus.textContent, texts.rowWorking, "the host plans, and a run that has ended does not count");
+  // In a group, too: two bots called the same one.
+  const bots = chat;
+  chat = { ...bots, kind: "room", room: { id: "g1", active_handoff_count: 2 } };
+  page.renderChatHead();
+  assert.equal(dom.chatStatus.textContent, texts.headWorkingBots.replace("{n}", "2"), "its messages are not there yet");
+  state.activeRoomDetail = { room: { id: "g1" }, handoffs: [["nubi", "done"], ["kkom", "running"], ["kkom", "queued"]].map(([to_bot, status]) => ({ to_bot, status })) };
+  page.renderChatHead();
+  assert.equal(dom.chatStatus.textContent, texts.rowWorking);
+  chat = bots;
   waiting = [{ key: "bot:jeo" }, { key: "bot:nubi" }];
   page.renderChatHead();
   assert.equal(dom.chatStatus.textContent, texts.headWaits, "a question goes before work");
@@ -391,6 +414,75 @@ test("the second click of a double click does not hit what the first one brought
   assert.ok(click(name));
 });
 
+test("a held Enter key is one press", () => {
+  const { page } = pageParts(["onHeldEnter"], {});
+  const stopped = (localName, more = {}) => {
+    let no = false;
+    page.onHeldEnter({ key: "Enter", repeat: true, target: { localName }, preventDefault: () => { no = true; }, ...more });
+    return no;
+  };
+  assert.ok(stopped("button"), "the first press turned Remove into the last question; the second one must be a new one");
+  assert.ok(stopped("input"), "nor does it send a form again and again");
+  assert.ok(!stopped("button", { repeat: false }));
+  assert.ok(!stopped("textarea"), "new lines go on");
+  assert.ok(!stopped("button", { key: "ArrowDown" }));
+  assert.match(asset("app.js"), /\n    document\.addEventListener\("keydown", onHeldEnter, true\);\n/);
+});
+
+test("one step back leads to the button that opened the page", () => {
+  const dom = { popupBody: new FakeNode("div"), popupTitle: new FakeNode("h2"), promptInput: new FakeNode("textarea") };
+  const row = dom.popupBody.appendChild(new FakeNode("button"));
+  let opener = row;
+  const { page } = pageParts(["focusAfterClosing", "focusOpened"], {
+    dom, state: { page: "activity" }, PAGES: { activity: { size: "page" } }, isNarrow: () => false, findOpener: () => opener, LIST_LAYER: "list:"
+  });
+  Object.defineProperty(page.document, "activeElement", { get: () => FakeNode.focused });
+  const back = () => { FakeNode.focused = null; page.focusAfterClosing({ name: "details", from: {} }); return FakeNode.focused; };
+  assert.equal(back(), row);
+  opener = null;
+  assert.equal(back(), dom.popupTitle, "the row is gone");
+  opener = new FakeNode("button");
+  assert.equal(back(), dom.popupTitle, "a button outside of the page did not lead away from it");
+  // Closing the last page is as it was.
+  page.state.page = "";
+  assert.equal(back(), opener);
+  opener = null;
+  assert.equal(back(), dom.promptInput);
+});
+
+test("a menu opens beside its button, also when that was scrolled out of sight", () => {
+  const dom = new Proxy({}, { get: (all, name) => (all[name] ??= new FakeNode("div")) });
+  const popup = { layers: [], anchor: null };
+  const seen = [];
+  const opener = Object.assign(new FakeNode("button"), { scrollIntoView: (how) => seen.push(how.block) });
+  const { page } = pageParts(["paintLayers", "topLayer", "listLayers"], {
+    dom, popup, state: {}, LIST_LAYER: "list:", byId: (id) => dom[id], findOpener: () => opener,
+    PAGES: { msg: { size: "menu", node: "pg-menu" }, activity: { size: "page", node: "pg-activity" } }
+  });
+  popup.layers = [{ name: "activity", from: {}, scroll: 0 }];
+  page.paintLayers();
+  assert.deepEqual([seen, popup.anchor], [[], null], "a page has its own place");
+  popup.layers = [{ name: "msg", from: {}, scroll: 0 }];
+  page.paintLayers();
+  assert.deepEqual([seen, popup.anchor], [["nearest"], opener]);
+});
+
+test("with the colours of a contrast theme a switch still shows whether it is on", () => {
+  const css = asset("app.css");
+  const from = css.indexOf("@media (forced-colors: active) {");
+  assert.ok(from >= 0);
+  const block = css.slice(from, css.indexOf("\n}", from));
+  const rule = (selector) => block.slice(block.indexOf(selector)).match(/\{([^}]*)\}/)[1];
+  assert.match(rule('input[role="switch"]:checked,'), /background: Highlight;\s+forced-color-adjust: none/);
+  assert.match(rule('input[role="switch"]::after,'), /background: ButtonText;\s+forced-color-adjust: none/);
+  assert.match(rule('button[aria-pressed="true"]'), /outline: 2px solid Highlight/);
+});
+
+test("the name of a tick box is big enough for a finger everywhere", () => {
+  // In 130-narrow.css it gets 44 px. A stronger rule elsewhere would take that back.
+  assert.doesNotMatch(asset("app.css"), /[^\s,] \.checkbox-label \{[^}]*min-height/);
+});
+
 test("Tab stops at a fold and not at what is inside a closed one", () => {
   const { page } = pageParts(["getFocusableElements"], {});
   const fold = { summary: null };
@@ -624,7 +716,7 @@ test("a screen reader does not read a whole conversation that was only opened", 
   list.setAttribute("aria-live", "polite");
   let chat = "bot:jeo";
   let frame = null;
-  const state = { hasTasksSnapshot: true, roomDetailLoadingId: null, activeRoomDetail: null, readThread: "" };
+  const state = { hasTasksSnapshot: true, roomDetailLoadingId: null, activeRoomDetail: null, readThread: "", threadHush: 0 };
   const { page } = pageParts(["hushThread", "hushNewThread"], {
     state, dom: { threadList: list }, teamUi: { live: true }, currentChatKey: () => chat, window: { requestAnimationFrame: (run) => { frame = run; } }
   });

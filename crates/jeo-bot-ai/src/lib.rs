@@ -5344,6 +5344,7 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
     #[test]
     fn live_cli_complete_uses_cached_probe_and_dry_run_honors_flag() {
         use std::os::unix::fs::PermissionsExt;
+        let _alone = cli_agents::login_caches_alone();
         let dir = std::env::temp_dir().join(format!(
             "jeo-bot-cli-cache-{}",
             jeo_bot_store::random_hex(6).unwrap()

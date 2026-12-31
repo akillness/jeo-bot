@@ -86,6 +86,12 @@
     else if (field === dom.promptInput && !isNarrow()) dom.chatNameBtn.focus();
   }
 
+  /* One press is one click. A held Enter key must not answer the last question before removing, which
+     it has just brought up. In a text it goes on making new lines. */
+  function onHeldEnter(e) {
+    if (e.key === "Enter" && e.repeat && (!e.target || e.target.localName !== "textarea")) e.preventDefault();
+  }
+
   function onPageKey(e) {
     // Who goes on with the keyboard has read it.
     if (e.key === "Tab") closeBubble();
@@ -125,6 +131,7 @@
     document.addEventListener("pointerdown", function (e) { state.pressedTarget = e.target; }, true);
     // Space presses a button from keydown to keyup. Any other key ends a press whose pointerup never came.
     document.addEventListener("keydown", function (e) { state.pressedTarget = e.key === " " ? e.target : null; }, true);
+    document.addEventListener("keydown", onHeldEnter, true);
     // A context menu or a native select popup swallows pointerup.
     ["pointerup", "pointercancel", "keyup", "contextmenu", "change"].forEach(function (evtName) {
       document.addEventListener(evtName, function () {

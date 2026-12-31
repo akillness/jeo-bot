@@ -448,6 +448,11 @@
     updateComposerConfig({ mode: "pinned:" + raw });
   }
 
+  /* The keyboard of a phone has no Shift+Enter: there Enter makes a new line, and the arrow sends. */
+  function onTouch() {
+    return Boolean(window.matchMedia) && window.matchMedia("(pointer: coarse)").matches;
+  }
+
   function bindComposer() {
     dom.composerForm.addEventListener("submit", function (e) { e.preventDefault(); submitPrompt(true); });
     // Some keyboards write the syllable only after this event.
@@ -455,9 +460,10 @@
     dom.promptInput.addEventListener("keydown", function (e) {
       if (e.isComposing || e.keyCode === 229) return;
       // With the chip "Post" it makes a new line, like in every other text.
-      if (e.key !== "Enter" || e.shiftKey || openChoices().post) return;
+      if (e.key !== "Enter" || e.shiftKey || onTouch() || openChoices().post) return;
       e.preventDefault();
-      submitPrompt(false);
+      // The press that opened this chat may still be held: it does not send the draft.
+      if (!e.repeat) submitPrompt(false);
     });
     dom.modeSelect.addEventListener("change", function () {
       const val = dom.modeSelect.value;

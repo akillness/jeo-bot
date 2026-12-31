@@ -742,7 +742,10 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { takeProvidersError(res); renderAgentsSection(); return; }
     applyProvidersPayload(res.data);
-    showToast(t("agentsToastRefreshed"), "success");
+    // Which one was found: its row may stand below, out of sight.
+    const names = connectedAis();
+    if (names.length > 0) showToast(tf("agentsToastFound", { names: names.join(", ") }), "success");
+    else showToast(t(state.isOwner ? "aiStart" : "noAiPhone"), "warn");
   }
 
   async function syncAgentsRouter() {
@@ -770,7 +773,9 @@
     syncSelectors();
     renderAgentsSection();
     renderSidebar();
-    showToast(t("agentsToastSynced"), "success");
+    // Without a connected AI there was nothing to take in.
+    if (usedRoutes().length > 0) showToast(t("agentsToastSynced"), "success");
+    else showToast(t("aiStart"), "warn");
   }
 
   async function selectAgentOption(payload) {

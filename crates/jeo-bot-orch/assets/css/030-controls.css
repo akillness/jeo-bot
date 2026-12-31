@@ -56,7 +56,7 @@
 
 .btn-danger:hover:not(:disabled) {
   background: var(--err);
-  color: #ffffff;
+  color: var(--bg-surface-solid);
   border-color: transparent;
 }
 
@@ -149,6 +149,40 @@ input[role="switch"]:checked::after,
 
 input[role="switch"]:disabled {
   opacity: 0.45;
+}
+
+/* A contrast theme of Windows takes all colours away. What is on or chosen must still be seen. */
+@media (forced-colors: active) {
+  input[role="switch"]::after,
+  .team-rule-bar input::after {
+    background: ButtonText;
+    forced-color-adjust: none;
+  }
+
+  input[role="switch"]:checked,
+  .team-rule-bar input:checked {
+    background: Highlight;
+    forced-color-adjust: none;
+  }
+
+  input[role="switch"]:checked::after,
+  .team-rule-bar input:checked::after {
+    background: HighlightText;
+  }
+
+  /* The ring of the focus goes before it. */
+  button[aria-pressed="true"]:not(:focus-visible),
+  [role="tab"][aria-selected="true"]:not(:focus-visible),
+  .chat-row[aria-current="true"]:not(:focus-visible),
+  .team-face.is-chosen:not(:focus-within) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  /* The picture lies over it. */
+  .team-face.is-chosen:not(:focus-within) {
+    outline-offset: 3px;
+  }
 }
 
 /* Badges & Kind Pills */

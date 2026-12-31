@@ -35,7 +35,7 @@ Start JeoBts with `jbs ui` and open the address it prints in your browser. You s
 
 *In the recordings here, a stand-in program wrote the answers. Answers of a real AI look different.*
 
-- **Write** in the field at the bottom and press `Enter`.
+- **Write** in the field at the bottom and press `Enter`. On a phone, the arrow sends.
 - **Answer a question** right at its message. When a bot needs your OK, choose **Go ahead** or **Cancel this task**. Most questions also offer **Only test it, change nothing**.
 - **Press `+` beside the field** to choose the model, the thinking time or a project folder. There you also find **Ask me before it starts** and **Test only**.
 - **Press `+` above the list** for a **New group**, to **Add a bot** or to **Connect Slack or Discord**.

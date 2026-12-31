@@ -47,6 +47,7 @@ The number keys `1` to `9` still open the same things, and `0` is new: `1` the l
 ### Changed
 
 - **Deleting a conversation keeps the work**: The messages leave the conversation, but what the bot did is kept, and Activity shows the newest of it. Before, the old messages turned up again in the first conversation with this bot.
+- **On a phone, `Enter` makes a new line**, as in other messengers, and the arrow sends. On a computer, `Enter` still sends.
 - **Your own tunnel still works.** Its address and the switches for scheduled jobs and channels are now under **Use on your phone** > **Other ways to connect**. Your devices are on the page **Use on your phone** itself.
 - **The page says why it lost JeoBts** and tries again by itself. It tells you what to do when a phone has no connection, when JeoBts was stopped, and when it was updated. A message that did not arrive stays in the field.
 - **Jobs at fixed times always ask before they change files**, also with `jbs schedule tick` and a bot with full access. A job asks once and then waits for your answer. `jbs schedule list` says which one waits for your OK.
@@ -70,6 +71,10 @@ The number keys `1` to `9` still open the same things, and `0` is new: `1` the l
 
 ### Fixed
 
+- **One tap makes one message.** If the connection breaks off just after a message arrived, the browser sends it a second time by itself, and two bots worked on it.
+- **A new AI does not take over.** When you add a key or a local model, the AI that answered until now stays the first choice, and the new one is used only after it has answered a test. Before, all bots set to **Automatic** changed to the new one at once, even if its key was wrong. **Remove** now asks a second time and says who uses this AI.
+- **The team works again after you remove the last AI that you added** while another one is still connected.
+- **An AI that you have just connected answers at once.** After the page had found it, the bots could still say for up to 30 seconds that no AI is connected.
 - **A lost connection loses no message**: If the connection breaks off while you send, your text stays in the field and the page tells you to look before you send it again. When JeoBts is back, the page looks for the message itself and empties the field if it arrived.
 - **Strangers get nothing**: Over the Tailscale address, everybody whom you did not let in gets the same page for every path. Only signed Slack and Discord webhooks pass.
 - **A phone cannot move a conversation with Slack or Discord** to another channel or thread. Your next message from the computer would have gone there.
