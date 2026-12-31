@@ -18,8 +18,10 @@ The page of JeoBts is one screen now, like a messenger, and your phone connects 
 - **Activity**: One page shows what waits for you and all work, old and new. **Details** shows one piece of work: the question, the answer, and step by step how it was done.
 - **AI accounts**: One row for each AI. A press opens its sign-in, key or address in place.
 - **About a chat**: The name at the top of a conversation opens the page of this bot, group or channel, with its earlier conversations.
+- **Call a bot by the name that you see**: In a group, `@제오` works as well as the short name `@jeo`, also with a Korean ending, such as `@제오야` or `@누비한테`.
 - **New drawings**: The eight bots have a new, softer style, on the page, in the app icon and in the guides.
 - **New guides**: The README is much shorter. All commands are in [`docs/CLI.md`](./docs/CLI.md), grouped by what you want to do.
+- **Help for every command**: `jbs <command> --help` shows all options of every command.
 
 ### Where things are now
 
@@ -46,6 +48,9 @@ The number keys `1` to `9` still open the same things, and `0` is new: `1` the l
 - **Deleting a conversation keeps the work**: The messages leave the conversation, but what the bot did stays in Activity. Before, the old messages turned up again in the first conversation with this bot.
 - **Your own tunnel still works.** Its address and the switches for scheduled jobs and channels are now under **Use on your phone** > **Other ways to connect**. Your devices are on the page **Use on your phone** itself.
 - **The page says why it lost JeoBts** and tries again by itself. It tells you what to do when a phone has no connection, when JeoBts was stopped, and when it was updated. A message that did not arrive stays in the field.
+- **Jobs at fixed times always ask before they change files**, also with `jbs schedule tick` and a bot with full access. A job asks once and then waits for your answer. `jbs schedule list` says which one waits for your OK.
+- **The terminal page has the names of the web page**, such as Activity, Memory and Screen control. The keys are the same as before.
+- **Names in commands**: Commands take the name of a bot with or without `@`. `jbs create --template` stops at an unknown name and lists the names.
 
 ### For scripts and other programs
 
@@ -55,6 +60,7 @@ The number keys `1` to `9` still open the same things, and `0` is new: `1` the l
 - **`jbs mobile --json`** prints the state for a script, asks nothing and does not wait. Exit code `0` means done, `1` means that something is left to do. `start` needs `--yes`, because the name of your computer becomes public. The routes behind it are `GET /api/ui/hosting/phone` and `POST /api/ui/hosting/phone/start` and `/stop`, for the owner at this computer only.
 - **Pairing codes**: `POST /api/ui/hosting/pair-code` takes `open`, such as `{"open": {"key": "bot:jeo"}}`, for the chat that the phone shows first, and answers with `qr`, the picture of the code. `POST /api/ui/pair` gives `open` back to the phone.
 - **The token of `jbs ui`**: While `jbs ui` runs with a token that it made itself, the token is in `~/.jeo-bot/ui-<port>.token`, readable only by you, so that `jbs mobile` finds it. The file goes away when `jbs ui` ends. With `--token-file` or `--token-env` nothing is written.
+- **`jbs schedule tick --json`** has a new list `waiting`: the jobs that did not start again, because their last task is still open.
 
 ### Fixed
 
@@ -62,6 +68,8 @@ The number keys `1` to `9` still open the same things, and `0` is new: `1` the l
 - **Strangers get nothing**: Over the Tailscale address, everybody whom you did not let in gets the same page for every path. Only signed Slack and Discord webhooks pass.
 - **Others cannot use up all connections**: Sign-ins that never end no longer keep you out. At most 8 are open at once, and more get `503 too_many_connections`. Webhooks have a limit of their own.
 - **Changes count at once**: If you switch phone access off in one window or in the terminal, every running JeoBts with the same data follows immediately.
+- **Another public address**: Saving one also removes the entry that JeoBts made in Tailscale.
+- **Korean reasons for a Korean request**: When the team stops or cannot go on, JeoBts says why in the language of your request. Some reasons were always English.
 - **One damaged task no longer closes its conversation.**
 - **Small phones, the keyboard and screen readers**: Buttons are big enough for a finger, long names no longer push anything out of sight, and the keyboard keeps its place when new messages arrive.
 
