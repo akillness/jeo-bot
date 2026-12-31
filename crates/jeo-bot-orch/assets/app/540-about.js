@@ -49,8 +49,7 @@
 
   // The row of the list that page "about" was opened for, "" once it is left.
   let aboutRow = "";
-  // What is being removed on this device, or what is said to be gone. Nobody has to be told of it again.
-  // The live connection may tell it before the answer to this device is here.
+  // What is being removed on this device. The live connection may tell it before the answer is here.
   let goingRow = "";
 
   /* The button that was pressed is not there any more: the focus goes on at `action`, or at the title. */

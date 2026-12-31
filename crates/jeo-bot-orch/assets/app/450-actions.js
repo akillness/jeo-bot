@@ -262,6 +262,8 @@
     // Before another bot takes its place in the chat.
     leaveAbout();
     if (res.data && Array.isArray(res.data.bots)) setBots(res.data.bots);
+    // One with the same name may come and go later.
+    goingRow = "";
     state.pendingConfirmKey = null;
     if (state.selectedBot === slug) {
       if (state.bots.length > 0) {
@@ -538,6 +540,7 @@
     leaveAbout();
     showToast(t("roomToastRemoved"), "success");
     await loadOrch({ force: true });
+    goingRow = "";
   }
 
   function openChannelCreateForm(existingChannel) {
@@ -721,7 +724,7 @@
     state.pendingConfirmKey = null;
     goingRow = chatKey("channel", name);
     if (await channelAction(name, "/remove", {}, t("channelToastRemoved") + name)) leaveAbout();
-    else goingRow = "";
+    goingRow = "";
   }
 
   async function setJevMode(mode) {

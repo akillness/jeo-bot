@@ -374,7 +374,6 @@
      device or in the terminal, that is said once. Who removed it here knows it. */
   function sayGone(row, name) {
     if (isPlaceKnown && goingRow !== row) showToast(tf("chatGone", { name: name }), "warn");
-    goingRow = row;
   }
 
   /* `chat`: what was open before the news came. The bot stays and takes the place of its group or channel. */
