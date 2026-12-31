@@ -14,7 +14,7 @@ jobs:
     name: Retry failed jobs if runner was never acquired
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    if: ${{ github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 3 }}
+    if: ${{ github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 10 }}
     steps:
       - name: Check for unacquired runner cancellation and retry failed jobs
         env:

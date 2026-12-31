@@ -767,6 +767,35 @@ esac
   assert.equal(retry("The run was canceled by its owner.", assemble), false);
 });
 
+test("release workflow acquires macos-15 only once and raises the queue retry cap", () => {
+  const workflow = readWorkflow("npm-publish.yml");
+  const jobs = jobsOf(workflow);
+  const uncommented = (text) =>
+    text
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("#"))
+      .join("\n");
+  assert.deepEqual(
+    jobs.filter(({ text }) => /macos-15/.test(uncommented(text))).map(({ name }) => name),
+    ["build-macos"],
+  );
+
+  const buildMacos = jobs.find(({ name }) => name === "build-macos").text;
+  const smokeIndex = buildMacos.indexOf("node packaging/smoke-test.mjs");
+  const pkgIndex = buildMacos.indexOf("sudo installer -pkg dist/jeobts-macos.pkg -target /");
+  const uploadIndex = buildMacos.indexOf("actions/upload-artifact@");
+  assert.ok(smokeIndex > 0 && pkgIndex > smokeIndex && uploadIndex > pkgIndex);
+  assert.match(buildMacos, /mktemp -d/);
+  assert.match(buildMacos, /bin\/native-manifest\.json/);
+
+  const smokeTest = uncommented(jobs.find(({ name }) => name === "smoke-test").text);
+  assert.doesNotMatch(smokeTest, /macos-15/);
+  assert.doesNotMatch(smokeTest, /Install the \.pkg/);
+
+  const retryWorkflow = readWorkflow("rerun-macos-queue-timeout.yml");
+  assert.match(retryWorkflow, /github\.event\.workflow_run\.run_attempt < 10/);
+});
+
 // On npm, `jbs` belongs to nobody and `jb` to somebody else. Where jeobts is not installed, a
 // package runner that gets one of these names downloads and runs that stranger's code. The same is
 // true for `jeobts` until its first version is on npm; then remove it from this test.
