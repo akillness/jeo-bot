@@ -151,6 +151,7 @@
     if (ch.cursor) pStatus.appendChild(el("span", "meta-pill", "cursor: " + truncate(safeStr(ch.cursor), 18)));
     pHead.appendChild(pStatus);
 
+    // A paired device sees how the channel is, and may not listen, write or change anything there.
     const pControls = el("div", "poll-controls");
     const intLbl = el("label", "compact-control");
     intLbl.appendChild(el("span", "compact-label", t("pollIntervalLabel")));
@@ -196,7 +197,7 @@
       });
       pControls.appendChild(startBtn);
     }
-    pHead.appendChild(pControls);
+    if (state.isOwner) pHead.appendChild(pControls);
     pollBox.appendChild(pHead);
 
     const counters = el("div", "poll-counters");
@@ -256,7 +257,7 @@
     });
     sendRow.appendChild(sendInp);
     sendRow.appendChild(sendBtn);
-    card.appendChild(sendRow);
+    if (state.isOwner) card.appendChild(sendRow);
 
     // Actions Row
     const acts = el("div", "session-actions");
@@ -267,13 +268,13 @@
     testBtn.addEventListener("click", function () {
       channelAction(ch.name, "/test", { dry_run: state.executor.dry_run ? true : false }, t("channelToastTested") + ch.name);
     });
-    leftActs.appendChild(testBtn);
+    if (state.isOwner) leftActs.appendChild(testBtn);
 
     const editBtn = el("button", "btn btn-ghost btn-xs", t("channelEdit"));
     editBtn.type = "button";
     editBtn.setAttribute("data-action", "channel-edit:" + ch.name);
     editBtn.addEventListener("click", function () { openChannelCreateForm(ch); });
-    leftActs.appendChild(editBtn);
+    if (state.isOwner) leftActs.appendChild(editBtn);
 
     const cursorBtn = el("button", "btn btn-ghost btn-xs", t("channelResetCursor"));
     cursorBtn.type = "button";
@@ -281,7 +282,7 @@
     cursorBtn.addEventListener("click", function () {
       channelAction(ch.name, "/reset-cursor", {}, t("channelToastCursorReset") + ch.name);
     });
-    leftActs.appendChild(cursorBtn);
+    if (state.isOwner) leftActs.appendChild(cursorBtn);
 
     const mkSessBtn = el("button", "btn btn-accent btn-xs", t("channelCreateSession"));
     mkSessBtn.type = "button";
@@ -316,7 +317,7 @@
         redrawCards();
       }
     });
-    rightActs.appendChild(rmBtn);
+    if (state.isOwner) rightActs.appendChild(rmBtn);
     acts.appendChild(rightActs);
     card.appendChild(acts);
 
@@ -363,7 +364,7 @@
   }
 
   PAGES.channels = {
-    size: "page", node: "view-channels", tip: "tipChannels", marks: ["channels"], looks: true,
+    size: "page", node: "view-channels", tip: "tipChannels", marks: ["channels"], looks: /^(ingress-copy|channel-session|channel-audit):/,
     title: function () { return t("pageChannels"); },
     open: function () {
       loadOrch();

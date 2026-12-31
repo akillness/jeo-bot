@@ -196,7 +196,6 @@
       } else box.appendChild(el("span", "form-hint", t("botEditFoldersCleared")));
       body.appendChild(box);
     }
-    if (!state.isOwner) body.querySelectorAll("input, textarea, select, button").forEach(function (c) { c.disabled = true; });
     dom.popupBody.scrollTop = top;
     restoreFocus();
     renderEditorBar();

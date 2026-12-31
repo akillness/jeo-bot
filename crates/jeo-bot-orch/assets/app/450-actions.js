@@ -675,7 +675,7 @@
   let threadChannel = "";
 
   PAGES.newbot = {
-    size: "page", node: "pg-newbot", marks: ["team"],
+    size: "page", node: "pg-newbot", owner: true, marks: ["team"],
     title: function () { return t("pageNewBot"); },
     open: function () {
       clearMark(dom.botCreateSlug);
@@ -693,13 +693,13 @@
   };
 
   PAGES.newchannel = {
-    size: "page", node: "pg-newchannel",
+    size: "page", node: "pg-newchannel", owner: true,
     title: function (name) { return name ? t("channelEditTitle") + ": " + name : t("pageNewChannel"); },
     open: fillChannelForm
   };
 
   PAGES.thread = {
-    size: "page", node: "pg-thread",
+    size: "page", node: "pg-thread", owner: true,
     title: function () { return t("pageThread"); },
     open: function (name) {
       threadChannel = name || "";

@@ -100,6 +100,11 @@
   margin: 0 0 16px;
 }
 
+/* What a paired device may not do. A button that shows a choice stays, and is only off. */
+.popup-page button.is-locked:not([aria-pressed]) {
+  display: none;
+}
+
 /* Such as the starter bots when all of them are there. */
 .popup-page > :empty:not(img, input, select, textarea) {
   display: none;

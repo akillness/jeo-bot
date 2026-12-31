@@ -318,6 +318,7 @@
           addRow.appendChild(el("code", "agent-cmd-code", addHint));
           const addCopy = el("button", "btn btn-ghost btn-xs", t("agentsCopyBtn"));
           addCopy.type = "button";
+          addCopy.setAttribute("data-action", "copy:add:" + ag.agent);
           addCopy.addEventListener("click", (function (cmd) { return function () { copyText(cmd); }; })(addHint));
           addRow.appendChild(addCopy);
           cmdBox.appendChild(addRow);
@@ -328,6 +329,7 @@
           cmdRow.appendChild(el("code", "agent-cmd-code", safeStr(ag.login_hint)));
           const copyBtn = el("button", "btn btn-ghost btn-xs", t("agentsCopyBtn"));
           copyBtn.type = "button";
+          copyBtn.setAttribute("data-action", "copy:login:" + ag.agent);
           copyBtn.addEventListener("click", (function (cmd) { return function () { copyText(cmd); }; })(safeStr(ag.login_hint)));
           cmdRow.appendChild(copyBtn);
           cmdBox.appendChild(cmdRow);
@@ -338,6 +340,7 @@
           oRow.appendChild(el("code", "agent-cmd-code", safeStr(ag.orca_add_hint)));
           const oCopy = el("button", "btn btn-ghost btn-xs", t("agentsCopyBtn"));
           oCopy.type = "button";
+          oCopy.setAttribute("data-action", "copy:orca:" + ag.agent);
           oCopy.addEventListener("click", (function (cmd) { return function () { copyText(cmd); }; })(safeStr(ag.orca_add_hint)));
           oRow.appendChild(oCopy);
           cmdBox.appendChild(oRow);

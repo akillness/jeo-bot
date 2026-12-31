@@ -147,7 +147,7 @@
     // Inline Bot / Mode / Thinking controls
     const cfg = el("div", "session-config-grid");
     const botSel = el("select", "select-input input-sm");
-    botSel.setAttribute("aria-label", s.title + " bot");
+    botSel.setAttribute("aria-label", safeStr(s.title) + " " + t("ccBot"));
     for (let i = 0; i < state.bots.length; i += 1) {
       const opt = el("option", "", "@" + state.bots[i].slug);
       opt.value = state.bots[i].slug;
@@ -157,8 +157,10 @@
     const modeInp = el("input", "text-input input-sm mono-input");
     modeInp.type = "text";
     modeInp.placeholder = t("labelMode");
+    modeInp.setAttribute("aria-label", safeStr(s.title) + " " + t("labelMode"));
     modeInp.value = draft.mode !== undefined ? draft.mode : safeStr(s.mode);
     const thinkSel = el("select", "select-input input-sm");
+    thinkSel.setAttribute("aria-label", safeStr(s.title) + " " + t("labelThinking"));
     const levels = state.thinkingLevels.length > 0 ? state.thinkingLevels : DEFAULT_THINKING;
     const defOpt = el("option", "", t("defaultOption"));
     defOpt.value = "";
@@ -247,8 +249,9 @@
       btn.setAttribute("aria-describedby", line.id);
     };
     if (isChannel) addButton(makeButton("session-ask:" + sid, "btn-primary btn-xs", t("sessionAskBtn"), ask), "sessionAskHint");
-    addButton(dispBtn, isChannel ? "sessionPostHint" : "");
-    if (isChannel) {
+    // Only the owner speaks and listens in a channel.
+    if (!isChannel || state.isOwner) addButton(dispBtn, isChannel ? "sessionPostHint" : "");
+    if (isChannel && state.isOwner) {
       addButton(makeButton("session-poll:" + sid, "btn-ghost btn-xs", t("sessionPollOnceBtn"), function () {
         dispatchSession(s.id, "", "poll_once");
       }), "sessionPollOnceHint");
@@ -307,7 +310,7 @@
       else { state.pendingConfirmKey = delKey; redrawCards(); }
     });
     // A paired phone may not delete.
-    if (state.isOwner !== false) rightActs.appendChild(delBtn);
+    if (state.isOwner) rightActs.appendChild(delBtn);
     actions.appendChild(rightActs);
     card.appendChild(actions);
     return card;
@@ -336,7 +339,7 @@
     if (b.description) card.appendChild(el("div", "confirm-context", truncate(botDescription(b), 100)));
 
     const acts = el("div", "session-actions-group");
-    acts.appendChild(makeButton("bot-pause:" + b.slug, "btn-ghost btn-sm", b.paused ? t("botResume") : t("botPause"), function () { toggleBotPause(b.slug, !b.paused); }));
+    if (state.isOwner) acts.appendChild(makeButton("bot-pause:" + b.slug, "btn-ghost btn-sm", b.paused ? t("botResume") : t("botPause"), function () { toggleBotPause(b.slug, !b.paused); }));
     acts.appendChild(makeButton("bot-edit-open:" + b.slug, "btn-ghost btn-sm", t("botEdit") + (hasBotEdits(b.slug) ? " · " + t("notSaved") : ""), function () { openBotEditor(b.slug); }));
 
     const key = "del_bot:" + b.slug;
@@ -345,7 +348,7 @@
       if (confirming) removeBot(b.slug);
       else { state.pendingConfirmKey = key; redrawCards(); }
     });
-    if (state.isOwner !== false) acts.appendChild(remove);
+    if (state.isOwner) acts.appendChild(remove);
     const loss = confirming ? teamLossText(b.slug) : "";
     if (loss) {
       const warning = el("div", "alert-banner is-warn", loss);
@@ -385,7 +388,7 @@
       if (confirming) removeRoom(rm.id);
       else { state.pendingConfirmKey = key; redrawCards(); }
     });
-    if (state.isOwner !== false) acts.appendChild(remove);
+    if (state.isOwner) acts.appendChild(remove);
     card.appendChild(acts);
     return card;
   }

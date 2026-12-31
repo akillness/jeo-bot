@@ -94,6 +94,10 @@ test("a channel that will not answer says why and leads to the setting", () => {
   assert.equal(card().action("channel-fix:news"), undefined);
   state.isOwner = false;
   assert.equal(card(problem("no_provider")).action("channel-fix:news"), undefined, "a paired device can do neither");
+  // What the server refuses there is not drawn. What only shows something is.
+  const actions = card().all((n) => n.tag === "button").map((n) => n.getAttribute("data-action")).sort();
+  assert.deepEqual(actions, ["channel-audit:news", "channel-session:news"]);
+  assert.equal(card().all((n) => n.tag === "input").length, 0);
 });
 
 test("changing a bot warns about the channels it answers in, also through a room", async () => {
@@ -209,7 +213,7 @@ test("choosing the direct thread or the room in that list goes there", () => {
 
 test("removing a bot says what the team loses with it", () => {
   const box = new FakeNode("div");
-  const state = { bots: [{ slug: "jeo" }, { slug: "nubi", description: "Slack 채널 요약 봇" }], pendingConfirmKey: "", dirty: {} };
+  const state = { isOwner: true, bots: [{ slug: "jeo" }, { slug: "nubi", description: "Slack 채널 요약 봇" }], pendingConfirmKey: "", dirty: {} };
   const teamUi = { live: null };
   const { page, texts } = pageParts([...BASICS, "buildFleetBotCard", "teamLossText", "truncate", "localHalf", "botDescription"], {
     state, teamUi, hasBotEdits: () => false, redrawCards: () => draw()
@@ -238,6 +242,9 @@ test("removing a bot says what the team loses with it", () => {
   assert.equal(warning("nubi"), texts.botRemoveHost);
   teamUi.live = { enabled: false, host_slug: "jeo", led_runs: { jeo: 1 } };
   assert.equal(warning("jeo"), texts.botRemoveRun, "a team that is off cannot be turned off");
+  state.isOwner = false;
+  draw();
+  assert.deepEqual([box.action("bot-pause:nubi"), button("nubi")], [undefined, undefined], "a paired device may not");
 });
 
 test("the two fields for the AI of a new bot stay inside the form", () => {

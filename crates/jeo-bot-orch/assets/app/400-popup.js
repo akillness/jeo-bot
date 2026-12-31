@@ -8,7 +8,9 @@
        dirty  (arg) => are there unsaved edits, without arg on the open page
        drop   () => throw them away
        foot   id of its bar in the foot
-       looks  true: a paired device may only look here, and a line at the top says so */
+       looks  a paired device may only look here, and a line at the top says so. true, or a RegExp for
+              the `data-action` of what works there as well
+       owner  true: a page only for the owner. On a paired device it does not open */
   const PAGES = Object.create(null);
 
   // `layers` is what lies on top of the conversation: the list (only on a phone) and the pages. Each
@@ -92,7 +94,7 @@
   /* `opts.from`: the button that opened it. `opts.swap`: take the place of the open page. */
   function openPopup(name, arg, opts) {
     const page = PAGES[name];
-    if (!page || !dom.authOverlay.hidden) return;
+    if (!page || !dom.authOverlay.hidden || (page.owner && !state.isOwner)) return;
     if (popup.target !== null) { popup.after.push(function () { openPopup(name, arg, opts); }); return; }
     const top = topLayer();
     if (top && top.name === name && top.arg === arg) return;
@@ -192,6 +194,7 @@
       dom.popupBody.scrollTop = open.scroll;
     }
     renderPopupFoot();
+    lockPage();
     syncModalInert();
   }
 
@@ -231,6 +234,30 @@
       bar = bar || mine;
     });
     dom.popupFoot.hidden = !asking && !bar;
+  }
+
+  /* --- A paired device on a page with `looks` ---
+     It sees everything and changes nothing, because the server would refuse it. The page draws itself as
+     for the owner. After each drawing this takes away the buttons that change something, and turns off
+     the fields and what only shows a choice. */
+  const LOOKS_ANYWHERE = /^(info|copy|hash):/;
+
+  function lockPage() {
+    const page = PAGES[state.page];
+    if (!page) return;
+    const node = byId(page.node);
+    if (state.isOwner) {
+      node.querySelectorAll(".is-locked").forEach(function (control) { control.classList.remove("is-locked"); control.disabled = false; });
+      return;
+    }
+    if (!page.looks) return;
+    node.querySelectorAll("button, input, select, textarea").forEach(function (control) {
+      const action = control.getAttribute("data-action") || "";
+      if (LOOKS_ANYWHERE.test(action) || (page.looks !== true && page.looks.test(action))) return;
+      control.classList.add("is-locked");
+      // Only when it is new: every change calls this again.
+      if (!control.disabled) control.disabled = true;
+    });
   }
 
   /* --- Focus --- */
@@ -412,6 +439,8 @@
     window.addEventListener("popstate", onPopState);
     // Entries that are left over from before a reload.
     if (window.history.state && window.history.state.jbs) travel(0, -window.history.state.jbs);
+    // Many parts of a page are drawn again on their own.
+    new MutationObserver(lockPage).observe(dom.popupBody, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled"] });
     document.addEventListener("click", onAnyClick, true);
     // The keyboard of a phone and the list of a select come up before the click.
     document.addEventListener("mousedown", function (e) { if (isStrayClick(e)) e.preventDefault(); }, true);

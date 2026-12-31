@@ -40,7 +40,8 @@ test("names for screen readers and tooltips follow the language of the page", ()
   assert.equal(nodes["nav-tasks"].getAttribute("title"), `${navActivity} (4)`);
   const hidden = [...html.matchAll(/<label [^>]*class="sr-only"[^>]*>/g)].map(([tag]) => tag.match(/\sid="([^"]+)"/)[1]);
   assert.equal(hidden.length, 3);
-  for (const id of hidden) assert.match(nodes[id].textContent, HANGUL);
+  // The name of the message field says to whom it goes, see page-composer.
+  for (const id of hidden.filter((id) => id !== "prompt-input-label")) assert.match(nodes[id].textContent, HANGUL);
   state.isOwner = false;
   label("ko");
   assert.equal(nodes["nav-phone-label"].textContent, navThisPhone, "a paired phone is not used from another phone");
@@ -285,6 +286,50 @@ test("X over a page with unsaved edits comes back to it and asks", () => {
   popup.asked();
   arrive();
   assert.deepEqual(names(), []);
+});
+
+test("a paired device sees everything of a page and changes nothing", () => {
+  const node = new FakeNode("section");
+  node.querySelectorAll = (rule) => node.all((n) => (rule === ".is-locked" ? n.classList.contains("is-locked") : ["button", "input"].includes(n.tag)));
+  const control = (tag, action, more = {}) => {
+    const made = node.appendChild(new FakeNode(tag));
+    made.setAttribute("data-action", action);
+    return Object.assign(made, more);
+  };
+  const save = control("button", "save");
+  const name = control("input", "team-host");
+  const works = [control("button", "info:team-host"), control("button", "copy:address"), control("button", "team-try"), control("input", "team-try-text")];
+  const PAGES = { team: { node: "view-team", looks: /^team-try/ }, skills: { node: "view-team", looks: true }, plus: { node: "view-team" } };
+  const state = { page: "team", isOwner: true };
+  const { page } = pageParts(["lockPage"], { state, PAGES, LOOKS_ANYWHERE: pageConst("LOOKS_ANYWHERE"), byId: () => node });
+  const locked = () => node.children.filter((n) => n.disabled && n.classList.contains("is-locked"));
+  page.lockPage();
+  assert.deepEqual(locked(), []);
+  state.isOwner = false;
+  page.lockPage();
+  assert.deepEqual(locked(), [save, name]);
+  state.isOwner = true;
+  page.lockPage();
+  assert.ok(node.children.every((n) => !n.disabled), "the owner signs in on the same page");
+  Object.assign(state, { isOwner: false, page: "plus" });
+  page.lockPage();
+  assert.deepEqual(locked(), [], "only pages that say so");
+  state.page = "skills";
+  page.lockPage();
+  assert.deepEqual(locked(), [save, name, ...works.slice(2)], "what explains and what copies always works");
+  assert.match(cssRule(".popup-page button.is-locked:not([aria-pressed])"), /display: none/);
+});
+
+test("the pages that make something new open only for the owner, except a group", () => {
+  const state = { isOwner: false, lang: "en" };
+  const { PAGES } = registeredPages({ state, chatInfo: () => null, botName: (slug) => slug, currentChatKey: () => "", dom: {} }, "en").page;
+  assert.deepEqual(Object.keys(PAGES).filter((name) => PAGES[name].owner).sort(), ["newbot", "newchannel", "thread"]);
+  const popup = { layers: [], target: null };
+  const { page } = pageParts(["openPopup"], {
+    state, PAGES, popup, dom: { authOverlay: { hidden: true } }, topLayer: () => null, pushLayer: (layer) => popup.layers.push(layer.name)
+  });
+  page.openPopup("newbot");
+  assert.deepEqual(popup.layers, []);
 });
 
 test("the second click of a double click does not hit what the first one brought up", () => {

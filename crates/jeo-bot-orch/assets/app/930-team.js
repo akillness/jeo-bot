@@ -1665,7 +1665,9 @@
   }
 
   PAGES.team = {
-    size: "page", node: "view-team", tip: "tipTeam", marks: ["team"], foot: "team-savebar", looks: true,
+    size: "page", node: "view-team", tip: "tipTeam", marks: ["team"], foot: "team-savebar",
+    // To try a request, to run it, and to answer for a run.
+    looks: /^(team-(try|run|retry)|run-|item-task:|answer:|correct:|confirm-|member:[^:]+:edit$)/,
     title: function () { return t("pageTeam"); },
     open: function () { loadTeam(); },
     draw: function () { renderTeamView(false); },

@@ -259,6 +259,7 @@
     const expanded = state.expandedHashes.has(full);
     const btn = el("button", "hash-pill" + (expanded ? " is-expanded" : ""), expanded ? full : shortHash(full));
     btn.type = "button";
+    btn.setAttribute("data-action", "hash:" + full);
     btn.setAttribute("title", full + " — " + t("evolveHashExpand"));
     btn.addEventListener("click", function () {
       if (state.expandedHashes.has(full)) state.expandedHashes.delete(full);

@@ -114,7 +114,7 @@
     if (isCardHeld(dom.pgAbout) || dom.pgAbout.querySelector("[data-busy]")) { state.dirty.page = true; return; }
     const chat = chatInfo(currentChatKey());
     reconcileChildren(dom.pgAbout, chat ? aboutParts(chat) : [], function (part) { return part[0]; }, function (part) {
-      return JSON.stringify([state.lang, chat.key, part[1]]);
+      return JSON.stringify([state.lang, state.isOwner, chat.key, part[1]]);
     }, function (part) { return part[2](); });
   }
 

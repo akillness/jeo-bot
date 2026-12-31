@@ -380,6 +380,7 @@
     if (typeof payload.is_owner === "boolean" && payload.is_owner !== state.isOwner) {
       state.isOwner = payload.is_owner;
       applyAriaLabels();
+      lockPage();
     }
     if (payload.router && typeof payload.router === "object") state.router = payload.router;
     if (payload.executor && typeof payload.executor === "object") state.executor = payload.executor;
