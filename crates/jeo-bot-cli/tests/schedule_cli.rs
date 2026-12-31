@@ -122,15 +122,28 @@ fn a_job_that_changes_files_waits_for_the_owner() {
         let shown = jbs.ok(args);
         assert!(shown.contains(" UTC, waits for your OK"), "{shown}");
         assert!(
-            shown.ends_with(&answer) && !shown.contains("done"),
+            shown.contains(&answer) && !shown.contains("done"),
             "{shown}"
         );
+        let last = "Until then this job does not start again.\n";
+        assert!(shown.ends_with(last), "{shown}");
     }
     let json = jbs.json(&["schedule", "list", "--json"]);
     let run = &json["rules"][0]["last_run"];
     assert_eq!(run["status"], "needs_confirm", "{json}");
     let text = format!("Task #{task} asks for your OK first.");
     assert_eq!(run["output"], text.as_str());
+
+    // Its time comes again, but one question at a time is enough.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let said = jbs.ok(&["schedule", "tick"]);
+    let open = format!("The job \"tidy\" (@dev) did not start again: task #{task} is still open.");
+    assert!(said.contains("ran=0"), "{said}");
+    assert!(said.ends_with(&format!("\n{open}\n{answer}")), "{said}");
+    let report = jbs.json(&["schedule", "tick", "--json"]);
+    assert_eq!(report["waiting"][0]["task_id"].to_string(), task);
+    let waiting = jbs.json(&["tasks", "list", "--state", "needs_confirm", "--json"]);
+    assert_eq!(waiting["tasks"].as_array().unwrap().len(), 1, "{waiting}");
 
     // After the answer the list no longer says that it waits.
     jbs.ok(&["tasks", "confirm", &task, "3"]);

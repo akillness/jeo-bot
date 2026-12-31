@@ -418,7 +418,7 @@ jbs room post <id> "@secretary 체크리스트 초안을 써 줘" --dry-run \
 
 웹 화면에서 **JeoBts가 켜져 있는 동안 예약 작업 실행**을 켜 두면 `jbs ui`와 백그라운드 서비스가 예약 작업을 스스로 실행합니다. 이 설정은 **휴대폰에서 쓰기** > **다른 연결 방법**에 있습니다. 켜지 않으면 `jbs schedule tick`을 쓸 때만 실행됩니다.
 
-파일을 다루는 봇은 전체 권한이 있어도 예약 작업을 하기 전에 항상 묻습니다. 그 시간에 보고 있는 사람이 없을 수 있기 때문입니다. 이때 `jbs schedule tick`과 `jbs schedule list`는 어떤 작업이 기다리는지 알려 줍니다. 웹 화면에서 답하거나 `jbs tasks confirm <id> 1`로 승인하세요.
+파일을 다루는 봇은 전체 권한이 있어도 예약 작업을 하기 전에 항상 묻습니다. 그 시간에 보고 있는 사람이 없을 수 있기 때문입니다. 이때 `jbs schedule tick`과 `jbs schedule list`는 어떤 작업이 기다리는지 알려 줍니다. 웹 화면에서 답하거나 `jbs tasks confirm <id> 1`로 승인하세요. 그 작업이 끝날 때까지 같은 예약 작업은 다시 시작하지 않습니다.
 
 답은 이 컴퓨터에 남고, `jbs schedule show <id>`로 볼 수 있습니다. 다른 곳에도 올리려면 `--delivery slack`이나 `--delivery discord`를 붙이고, 연결된 채널은 `--channel <name>`으로, 웹훅은 `--webhook-env <VAR>`(`--webhook`도 같음)로 정합니다. 그 밖의 값인 `always`, `on_change`, `on_error`, `silent`를 쓰면 아무 데도 올리지 않습니다.
 

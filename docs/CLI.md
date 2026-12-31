@@ -418,7 +418,7 @@ What you delete with `forget` cannot be stored again for 14 days, so that a bot 
 
 `jbs ui` and the background service run the jobs by themselves if you switch on **Run scheduled jobs while JeoBts is open** on the page. You find it under **Use on your phone** > **Other ways to connect**. Otherwise a job runs only when you use `jbs schedule tick`.
 
-A bot for work on files always asks before such a job, even with full access, because nobody may be watching. `jbs schedule tick` and `jbs schedule list` then name the task that waits. Answer it on the page, or with `jbs tasks confirm <id> 1`.
+A bot for work on files always asks before such a job, even with full access, because nobody may be watching. `jbs schedule tick` and `jbs schedule list` then name the task that waits. Answer it on the page, or with `jbs tasks confirm <id> 1`. Until that task is over, the job does not start again.
 
 Answers stay on this computer, and `jbs schedule show <id>` prints them. To post them too, add `--delivery slack` or `--delivery discord`, together with `--channel <name>` for a connected channel or `--webhook-env <VAR>` (also `--webhook`) for a webhook. With the other values `always`, `on_change`, `on_error` and `silent` nothing is posted.
 

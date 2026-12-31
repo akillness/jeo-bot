@@ -1210,7 +1210,10 @@ fn run_state(run: &ScheduleRun, asks: Option<&TaskRecord>) -> String {
 fn run_text(run: &ScheduleRun, asks: Option<&TaskRecord>) -> String {
     if let Some(task) = asks {
         return match task.state {
-            TaskState::NeedsConfirm => how_to_answer(task.id),
+            TaskState::NeedsConfirm => format!(
+                "{}\nUntil then this job does not start again.",
+                how_to_answer(task.id)
+            ),
             state => format!(
                 "Task #{} is {}. See: jbs tasks show {0}",
                 task.id,
@@ -1432,6 +1435,16 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                             run.slug,
                             how_to_answer(task.id)
                         );
+                    }
+                }
+                for wait in &report.waiting {
+                    let name = tui::render::written_text(&wait.name);
+                    let (slug, task) = (&wait.slug, wait.task_id);
+                    println!(
+                        "The job \"{name}\" (@{slug}) did not start again: task #{task} is still open."
+                    );
+                    if wait.state == TaskState::NeedsConfirm {
+                        println!("{}", how_to_answer(task));
                     }
                 }
             }
