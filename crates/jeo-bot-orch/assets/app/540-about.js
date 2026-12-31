@@ -15,6 +15,24 @@
     return list;
   }
 
+  /* A row that does something at once. It has no arrow, because it leads nowhere. */
+  function makeActRow(action, label, onClick) {
+    const row = makeButton(action, "", label, onClick);
+    row.className = "link-row act-row";
+    return row;
+  }
+
+  /* A row that takes something away. The first tap only asks, with other words on the same row. */
+  function makeLossRow(action, key, label, sure, onSure) {
+    const asks = state.pendingConfirmKey === key;
+    const row = makeActRow(action, t(asks ? sure : label), function () {
+      if (asks) onSure();
+      else { state.pendingConfirmKey = key; redrawCards(); }
+    });
+    row.classList.add(asks ? "is-asking" : "is-loss");
+    return row;
+  }
+
   function aboutSection(title, nodes) {
     const box = el("section", "about-part");
     if (title) box.appendChild(el("h3", "menu-group-title", title));
@@ -22,20 +40,36 @@
     return box;
   }
 
+  /* Which chat the page is about: the open one, or the channel that was tapped on page "channels". */
+  function aboutKey(arg) {
+    const key = safeStr(arg) || currentChatKey();
+    const sess = key.indexOf("channel:") === 0 ? channelSession(key.slice(8)) : null;
+    return sess ? String(sess.id) : key;
+  }
+
+  /* What the page was about is gone. */
+  function leaveAbout() {
+    if (!isPage("about")) return;
+    if (topLayer().arg) backPopup();
+    else closePopup();
+  }
+
   function buildAboutHead(chat) {
     const box = el("div", "about-head");
     if (chat.kind === "bot") box.appendChild(makeBotAvatar(chat.bot, "is-about"));
     else box.appendChild(makeRowFace({ kind: chat.kind === "channel" ? (chat.channel || chat.session).kind : "room", faces: chat.faces }));
-    box.appendChild(el("strong", "about-name", chat.name));
     const bot = chat.kind === "bot" ? findBot(chat.bot) : null;
-    const text = bot ? botDescription(bot) : (chat.kind === "room" ? chat.faces.map(botName).join(", ") : botName(chat.bot));
+    const line = el("div", "about-line");
+    line.appendChild(el("strong", "about-name", chat.name));
+    if (bot && bot.paused) line.appendChild(el("span", "chat-row-tag is-paused", t("rowPaused")));
+    box.appendChild(line);
+    const text = bot ? botDescription(bot) : (chat.kind === "channel" ? tf("aboutAnswers", { bot: botName(chat.bot) }) : "");
     if (text) box.appendChild(el("p", "about-text", text));
     return box;
   }
 
   function sessionsOfBot(slug) {
-    return state.sessions.filter(function (s) { return s.kind === "direct" && s.bot_slug === slug && s.status !== "archived"; })
-      .sort(function (a, b) { return a.updated_at < b.updated_at ? 1 : -1; });
+    return state.sessions.filter(function (s) { return s.kind === "direct" && s.bot_slug === slug && s.status !== "archived"; }).sort(lastUsedFirst);
   }
 
   /* How many conversations of this row are stored, with the archived ones. */
@@ -49,12 +83,12 @@
   }
 
   function buildEarlier(chat) {
-    const all = sessionsOfBot(chat.bot);
     const go = function (key) { return function () { openChat(key); }; };
-    const list = el("div", "link-list");
-    list.appendChild(makeLinkRow("about-new", t("newChat"), "", function () { startNewChat(chat.bot); }));
+    const first = makeLinkRow("about-new", t("newChat"), "", function () { startNewChat(chat.bot); });
+    first.insertBefore(makeSvgIcon("pencil", "is-sm"), first.firstChild);
+    const list = makeLinkList([first]);
     if (chat.key !== chatKey("bot", chat.bot)) list.appendChild(makeLinkRow("about-first", t("firstChat"), "", go(chatKey("bot", chat.bot))));
-    all.filter(function (s) { return String(s.id) !== chat.key; }).slice(0, 5).forEach(function (s) {
+    sessionsOfBot(chat.bot).filter(function (s) { return String(s.id) !== chat.key; }).slice(0, 5).forEach(function (s) {
       list.appendChild(makeLinkRow("about-chat:" + s.id, safeStr(s.title), rowTime(s.updated_at), go(String(s.id))));
     });
     if (countEarlier(chat.row) > 0) list.appendChild(makeAllRow(chat));
@@ -63,14 +97,38 @@
 
   /* The first conversation is not stored as one. Its older messages can only be hidden. */
   function buildHideOlder() {
-    const box = el("div", "glass-card");
-    const note = el("p", "form-hint", t("hideOlderNote"));
-    const button = makeButton("about-hide", "btn-ghost btn-sm", t("aboutHide"), function () { closePopup(resetChat); });
-    note.id = "about-hide-note";
-    button.setAttribute("aria-describedby", note.id);
-    box.appendChild(button);
-    box.appendChild(note);
-    return box;
+    const row = makeActRow("about-hide", t("aboutHide"), function () { closePopup(resetChat); });
+    const list = makeLinkList([row]);
+    list.appendChild(explain(row, t("aboutHide"), "hideOlderNote"));
+    return list;
+  }
+
+  function buildTeamRow(slug) {
+    const live = teamUi.live;
+    if (slug === live.host_slug) {
+      const workers = ((teamUi.page || {}).config || {}).workers;
+      const count = Array.isArray(workers) ? workers.filter(function (w) { return w.enabled && w.slug !== slug; }).length : 0;
+      return makeLinkRow("about-team", t("aboutTeam"), count > 0 ? tf(count === 1 ? "aboutTeamOne" : "aboutTeamMany", { n: count }) : t("rowLeads"), function () { openPopup("team"); });
+    }
+    return makeLinkRow("about-team", t("aboutTeamRole"), "", function () {
+      // Its part of the page stands open, and in sight.
+      const key = "member:" + slug;
+      teamUi.open.add(key);
+      openPopup("team");
+      loadTeam().then(function () {
+        if (!isPage("team")) return;
+        flushRender();
+        focusAction("fold:" + key, true);
+      });
+    });
+  }
+
+  /* Is the bot in the team? Before the team is loaded nobody knows. */
+  function isInTeam(slug) {
+    const live = teamUi.live;
+    if (!live || !live.enabled) return false;
+    const workers = ((teamUi.page || {}).config || {}).workers;
+    return slug === live.host_slug || (Array.isArray(workers) && workers.some(function (w) { return w.slug === slug; }));
   }
 
   /* The parts of the page from top to bottom: [name, what it was made from, how it is made]. */
@@ -79,7 +137,7 @@
     const parts = [["head", [chat.name, chat.faces.map(findBot), chat.bot], function () { return buildAboutHead(chat); }]];
     const here = function () {
       if (!chat.session) return;
-      parts.push(["here", [chat.session, confirm, state.bots.length, state.rooms], function () { return aboutSection(t("aboutHere"), [buildSessionCard(chat.session)]); }]);
+      parts.push(["here", [chat.session, confirm], function () { return aboutSection(t("aboutHere"), [buildSessionCard(chat.session)]); }]);
     };
     if (chat.kind === "bot") {
       const bot = findBot(chat.bot);
@@ -91,27 +149,15 @@
         parts.push(["hide", [], function () { return aboutSection(t("aboutHere"), [buildHideOlder()]); }]);
       }
       parts.push(["bot", [bot, confirm, hasBotEdits(chat.bot), live && [live.enabled, live.host_slug, live.led_runs]], function () { return aboutSection(t("aboutBot"), [buildFleetBotCard(bot)]); }]);
-      if (live && live.enabled) {
-        const leads = chat.bot === live.host_slug;
-        parts.push(["team", [leads], function () {
-          const row = makeLinkRow("about-team", t(leads ? "aboutTeam" : "aboutTeamRole"), leads ? t("rowLeads") : "", function () { openPopup("team"); });
-          return aboutSection("", [makeLinkList([row])]);
-        }]);
+      if (isInTeam(chat.bot)) {
+        parts.push(["team", [live.host_slug, ((teamUi.page || {}).config || {}).workers], function () { return aboutSection("", [makeLinkList([buildTeamRow(chat.bot)])]); }]);
       }
     } else if (chat.kind === "room") {
-      parts.push(["room", [chat.room, confirm], function () { return aboutSection(t("aboutGroup"), [buildFleetRoomCard(chat.room)]); }]);
+      parts.push(["room", [chat.room, confirm, chat.room.members.map(findBot), groupWork(chat.room)], function () { return buildFleetRoomCard(chat.room); }]);
       here();
     } else {
       const ch = chat.channel;
-      if (ch) {
-        parts.push(["channel", [ch, confirm, state.expandedChannelAudit.has(ch.name)], function () { return aboutSection(t("aboutChannel"), [buildChannelCard(ch)]); }]);
-        if (state.isOwner) {
-          parts.push(["thread", [ch.name], function () {
-            const row = makeLinkRow("about-thread", t("aboutThread"), "", function () { openPopup("thread", ch.name); });
-            return aboutSection("", [makeLinkList([row])]);
-          }]);
-        }
-      }
+      if (ch) parts.push(["channel", [ch, confirm, getRoomById(ch.room_id)], function () { return aboutSection(t("aboutChannel"), [buildChannelCard(ch)]); }]);
       here();
     }
     // A group or a channel has one conversation. When it was archived there are more.
@@ -120,10 +166,17 @@
     return parts;
   }
 
-  function renderAbout() {
-    // A field in it is being edited, or something in it is being pressed.
-    if (isCardHeld(dom.pgAbout) || dom.pgAbout.querySelector("[data-busy]")) { state.dirty.page = true; return; }
-    const chat = chatInfo(currentChatKey());
+  /* Is something in it being typed, chosen or pressed, or does it wait for the server? A switch keeps
+     the focus after it was used, and that alone holds nothing. */
+  function isAboutInUse() {
+    const active = document.activeElement;
+    const isOnSwitch = Boolean(active) && active.type === "checkbox" && !state.pressedTarget && dom.pgAbout.contains(active);
+    return (!isOnSwitch && isCardHeld(dom.pgAbout)) || Boolean(dom.pgAbout.querySelector("[data-busy]"));
+  }
+
+  function renderAbout(arg) {
+    if (isAboutInUse()) { state.dirty.page = true; return; }
+    const chat = chatInfo(aboutKey(arg));
     reconcileChildren(dom.pgAbout, chat ? aboutParts(chat) : [], function (part) { return part[0]; }, function (part) {
       return JSON.stringify([state.lang, state.isOwner, chat.key, part[1]]);
     }, function (part) { return part[2](); });
@@ -131,13 +184,14 @@
 
   PAGES.about = {
     size: "page", node: "pg-about", marks: ["sidebar", "sessions", "channels", "team"],
-    title: function () {
-      const chat = chatInfo(currentChatKey());
+    title: function (arg) {
+      const chat = chatInfo(aboutKey(arg));
       return chat ? chat.name : t("title");
     },
     open: function () {
       loadOrch();
       loadArchivedSessions();
+      loadTeam();
     },
     draw: renderAbout
   };
