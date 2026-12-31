@@ -819,6 +819,7 @@
     });
     entries.forEach(function (entry) { if (isTeamRun(entry)) askCutTexts(entry); });
 
+    hushSteps(entries);
     const shown = withTimes(entries);
     if (shown.length === 0) shown.push({ empty: history.state });
     drawThread(shown, function (entry) {

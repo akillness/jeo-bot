@@ -405,6 +405,9 @@
     knowsQuestions: false,
     notices: new Map(),
     readThread: "",
+    // For a screen reader: the messages whose work has ended, and what hushThread() was asked for.
+    endedIds: new Set(),
+    threadHush: 0,
     snapshotBot: "",
     composerBusy: false,
     pendingConfigPromise: Promise.resolve(),

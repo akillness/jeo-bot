@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { BASICS, FakeNode, GONE, HANGUL, cssRule, pageConst, pageParts } from "./page-parts.mjs";
+import { BASICS, FakeNode, GONE, HANGUL, asset, cssRule, pageConst, pageParts } from "./page-parts.mjs";
 
 test("the first steps show what is left, lead there and can be hidden", () => {
   const store = {};
@@ -448,6 +448,39 @@ test("a group that could not be loaded stays open and is asked for again", async
   assert.equal(page.currentChatKey(), "bot:tok");
   await page.reloadActiveRoom();
   assert.equal(asked.length, 2, "a group that was left is not asked for");
+});
+
+test("a screen reader hears a message once, when its work has ended", () => {
+  const list = new FakeNode("div");
+  let frames = [];
+  const state = { endedIds: new Set(), threadHush: 0 };
+  const { page } = pageParts(["hushThread", "hushSteps", "isTeamRun", "isTerminalState"], {
+    state, dom: { threadList: list }, isRunOpen: (run) => run.state === "running", window: { requestAnimationFrame: (run) => { frames.push(run); } }
+  });
+  /* One frame with these drawings, each a list of messages. Tells whether it is read. */
+  const isRead = (...drawings) => {
+    drawings.forEach((entries) => (entries === "opened" ? page.hushThread() : page.hushSteps(entries)));
+    const loud = list.getAttribute("aria-live") === "polite";
+    assert.equal(list.getAttribute("aria-busy"), loud ? null : "true");
+    frames.splice(0).forEach((run) => run());
+    assert.deepEqual([list.getAttribute("aria-live"), list.getAttribute("aria-busy")], ["polite", null]);
+    return loud;
+  };
+  const task = (id, now) => ({ id, state: now });
+  const run = (now, ...items) => ({ id: "r1", state: now, items });
+  assert.equal(isRead("opened", [task(1, "done")]), false);
+  assert.deepEqual(["queued", "running", "running", "done", "done"].map((now) => isRead([task(1, "done"), task(2, now)])), [false, false, false, true, false]);
+  const old = [task(1, "done"), task(2, "done")];
+  assert.equal(isRead([...old, run("running", 1)]), false);
+  assert.equal(isRead([...old, run("running", 1, 2)]), false, "every small step of the team");
+  old.push(run("completed", 1, 2));
+  assert.equal(isRead(old), true);
+  assert.equal(isRead([...old, task(3, "needs_confirm")]), false, "a question is said on its own");
+  assert.equal(isRead([...old, task(3, "needs_confirm")], [...old, task(3, "cancelled")], [...old, task(3, "cancelled")]), true, "answered at once: three drawings in one frame");
+  assert.equal(isRead([...old, task(3, "cancelled"), task(4, "failed")]), true, "over before it was ever drawn");
+  assert.equal(isRead([task(4, "failed")]), false, "the older ones were hidden");
+  assert.equal(isRead("opened", [task(5, "running")], [task(5, "done")]), false, "another conversation");
+  assert.match(asset("app.js"), /\n    hushSteps\(entries\);\n    const shown = withTimes\(entries\);/);
 });
 
 test("the time stands once for messages less than ten minutes apart, and at every new day", () => {

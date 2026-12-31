@@ -788,6 +788,10 @@
   color: var(--err);
 }
 
+:root[data-theme="dark"] .confirm-choice-btn.is-danger-choice:not(:hover) {
+  color: #fca5a5;
+}
+
 .confirm-choice-btn.is-danger-choice:hover:not(:disabled) {
   background: var(--err);
   color: #ffffff;

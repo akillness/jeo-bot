@@ -444,6 +444,22 @@ test("a menu opens beside its button, also when that was scrolled out of sight",
   assert.deepEqual([seen, popup.anchor], [["nearest"], opener]);
 });
 
+test("with the colours of a contrast theme a switch still shows whether it is on", () => {
+  const css = asset("app.css");
+  const from = css.indexOf("@media (forced-colors: active) {");
+  assert.ok(from >= 0);
+  const block = css.slice(from, css.indexOf("\n}", from));
+  const rule = (selector) => block.slice(block.indexOf(selector)).match(/\{([^}]*)\}/)[1];
+  assert.match(rule('input[role="switch"]:checked,'), /background: Highlight;\s+forced-color-adjust: none/);
+  assert.match(rule('input[role="switch"]::after,'), /background: ButtonText;\s+forced-color-adjust: none/);
+  assert.match(rule('button[aria-pressed="true"]'), /outline: 2px solid Highlight/);
+});
+
+test("the name of a tick box is big enough for a finger everywhere", () => {
+  // In 130-narrow.css it gets 44 px. A stronger rule elsewhere would take that back.
+  assert.doesNotMatch(asset("app.css"), /[^\s,] \.checkbox-label \{[^}]*min-height/);
+});
+
 test("Tab stops at a fold and not at what is inside a closed one", () => {
   const { page } = pageParts(["getFocusableElements"], {});
   const fold = { summary: null };
@@ -670,7 +686,7 @@ test("a screen reader does not read a whole conversation that was only opened", 
   list.setAttribute("aria-live", "polite");
   let chat = "bot:jeo";
   let frame = null;
-  const state = { hasTasksSnapshot: true, roomDetailLoadingId: null, activeRoomDetail: null, readThread: "" };
+  const state = { hasTasksSnapshot: true, roomDetailLoadingId: null, activeRoomDetail: null, readThread: "", threadHush: 0 };
   const { page } = pageParts(["hushThread", "hushNewThread"], {
     state, dom: { threadList: list }, teamUi: { live: true }, currentChatKey: () => chat, window: { requestAnimationFrame: (run) => { frame = run; } }
   });

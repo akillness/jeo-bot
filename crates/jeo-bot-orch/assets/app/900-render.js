@@ -44,14 +44,30 @@
   }
 
   /* A screen reader reads what is new in the conversation. Another conversation, or messages that were
-     loaded later, are not new: without this it would read all of them. */
-  function hushThread() {
-    dom.threadList.setAttribute("aria-live", "off");
-    dom.threadList.setAttribute("aria-busy", "true");
+     loaded later, are not new: without this it would read all of them. Until the next frame the highest
+     `level` counts: 1 a step of some work is not read, 2 its end is read, 3 nothing is read. */
+  function hushThread(level) {
+    if (state.threadHush >= (level || 3)) return;
+    state.threadHush = level || 3;
+    const quiet = state.threadHush !== 2;
+    dom.threadList.setAttribute("aria-live", quiet ? "off" : "polite");
+    if (quiet) dom.threadList.setAttribute("aria-busy", "true");
+    else dom.threadList.removeAttribute("aria-busy");
     window.requestAnimationFrame(function () {
+      state.threadHush = 0;
       dom.threadList.setAttribute("aria-live", "polite");
       dom.threadList.removeAttribute("aria-busy");
     });
+  }
+
+  /* A message is one part with its question, so every step of its work would be read with the whole
+     question again. Only a drawing in which some work has ended is read. What waits for the owner is
+     said by sayNewQuestions(). */
+  function hushSteps(entries) {
+    const ended = entries.filter(function (entry) { return isTeamRun(entry) ? !isRunOpen(entry) : isTerminalState(entry.state); })
+      .map(function (entry) { return entry.id; });
+    hushThread(ended.every(function (id) { return state.endedIds.has(id); }) ? 1 : 2);
+    state.endedIds = new Set(ended);
   }
 
   function hushNewThread() {
