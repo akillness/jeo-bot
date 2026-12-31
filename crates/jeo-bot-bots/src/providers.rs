@@ -927,7 +927,10 @@ impl BotOrchestrator {
                         .map(|r| r.priority)
                         .min()
                     {
-                        if min_p > 1 && !cfg.routes.iter().any(|r| r.priority == min_p - 1) {
+                        // To save a new model is not to choose this AI as the default.
+                        if min_p > DEFAULT_CHOICE_PRIORITY + 1
+                            && !cfg.routes.iter().any(|r| r.priority == min_p - 1)
+                        {
                             route.priority = min_p - 1;
                         } else {
                             for existing in &mut cfg.routes {
@@ -1721,6 +1724,61 @@ mod tests {
         let dbg = format!("{p:?}");
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("DEBUGSECRET"));
+    }
+
+    #[test]
+    fn a_new_model_does_not_make_an_ai_the_default_and_the_default_keeps_it() {
+        let dir = std::env::temp_dir().join(format!("jeo-bot-prov-def-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let orch = BotOrchestrator::new(home.clone());
+        let save = |provider: &str, model: &str| {
+            orch.provider_set(ProviderSetParams {
+                provider: provider.into(),
+                model: Some(model.into()),
+                auth_source: Some(ApiAuthSource::StoredKey),
+                api_key: Some("sk-proj-MADEUPKEY1234567".into()),
+                api_key_env: None,
+                base_url: None,
+                enabled: Some(true),
+                sync_router: true,
+            })
+            .unwrap();
+        };
+        let default = || {
+            let routes = home.load_router_config().unwrap().unwrap().routes;
+            let mut chosen = routes.into_iter().filter(|r| r.priority <= 1);
+            let first = chosen.next().map(|r| (r.provider, r.model));
+            assert!(chosen.next().is_none());
+            first
+        };
+        save("openai", "model-a");
+        save("anthropic", "model-b");
+        assert_eq!(default(), None);
+        orch.provider_select(ProviderSelectParams {
+            provider: "openai".into(),
+            model: None,
+            bot_slug: None,
+            sync_router: true,
+            claude_config_dir: None,
+        })
+        .unwrap();
+        assert_eq!(default(), Some(("openai".into(), "model-a".into())));
+        save("openai", "model-c");
+        assert_eq!(default(), Some(("openai".into(), "model-c".into())));
+        orch.router_forget_default().unwrap();
+        for at in 0..4 {
+            // Changed by hand, so a new model gets a route of its own before this one.
+            let mut cfg = home.load_router_config().unwrap().unwrap();
+            for r in cfg.routes.iter_mut().filter(|r| r.provider == "openai") {
+                r.profiles = vec![RouterProfile::Default];
+                r.api_key_env = Some("WORK_KEY".into());
+            }
+            home.save_router_config(&cfg).unwrap();
+            save("openai", &format!("model-{at}"));
+            assert_eq!(default(), None, "{at}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
