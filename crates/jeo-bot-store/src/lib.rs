@@ -7625,15 +7625,13 @@ impl StateDb {
         })
     }
 
+    /// Delete a conversation. Its tasks stay and keep its id, like the team runs of it. Without
+    /// the id they would turn up in the first conversation with the bot.
     pub fn delete_session(&self, id: &str) -> Result<bool, StoreError> {
-        self.with_savepoint("sp_delete_session", |conn| {
-            conn.execute(
-                "UPDATE tasks SET session_id = NULL WHERE session_id = ?1",
-                params![id],
-            )?;
-            let count = conn.execute("DELETE FROM bot_sessions WHERE id = ?1", params![id])?;
-            Ok(count > 0)
-        })
+        let count = self
+            .conn
+            .execute("DELETE FROM bot_sessions WHERE id = ?1", params![id])?;
+        Ok(count > 0)
     }
 
     pub fn touch_session_last_task(
@@ -11825,7 +11823,7 @@ mod tests {
 
         // Delete session unlinks task without deleting task
         assert!(db.delete_session("sess-test1").unwrap());
-        assert_eq!(db.get_task(t.id).unwrap().unwrap().session_id, None);
+        assert_eq!(db.get_task(t.id).unwrap().unwrap().session_id, t.session_id);
 
         let _ = fs::remove_dir_all(&base);
     }
