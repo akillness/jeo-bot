@@ -7848,8 +7848,9 @@ impl Conversation<'_> {
             Self::First(_) => "bot_slug = ?1 AND session_id IS NULL",
         };
         // A run that was cleared away leaves its tasks without `delegation_id`; what they were
-        // for still stands in their options. The ids come first, so that a long conversation is
-        // sorted without all its texts.
+        // for still stands in their options. Options that cannot be read hide no message, like in
+        // `map_task_row`. The ids come first, so that a long conversation is sorted without all
+        // its texts.
         format!(
             "SELECT id, bot_slug, title, prompt, state, mode, provider, model,
                     requested_thinking, effective_thinking, thinking_note, stage,
@@ -7861,7 +7862,8 @@ impl Conversation<'_> {
              WHERE id IN (
                  SELECT id FROM tasks
                  WHERE {place} AND (created_at, id) < (?2, ?3) AND delegation_id IS NULL
-                   AND json_extract(options_json, '$.delegation') IS NULL
+                   AND CASE WHEN json_valid(options_json)
+                       THEN json_extract(options_json, '$.delegation') END IS NULL
                  ORDER BY created_at DESC, id DESC
                  LIMIT ?4
              )

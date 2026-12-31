@@ -2582,6 +2582,18 @@ mod tests {
             .unwrap();
         assert_eq!(left, None);
         assert_eq!(of_ann().unwrap().tasks, []);
+
+        // Options that cannot be read hide neither the message nor its conversation.
+        for damaged in ["", "{", "null", "7"] {
+            let mine = db.create_task(task_for("ann")).unwrap();
+            db.conn
+                .execute(
+                    "UPDATE tasks SET options_json = ?2 WHERE id = ?1",
+                    params![mine.id as i64, damaged],
+                )
+                .unwrap();
+            assert_eq!(of_ann().unwrap().tasks[0].id, mine.id, "{damaged:?}");
+        }
     }
 
     #[test]
