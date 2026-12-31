@@ -56,7 +56,7 @@
 
 .btn-danger:hover:not(:disabled) {
   background: var(--err);
-  color: #ffffff;
+  color: var(--bg-surface-solid);
   border-color: transparent;
 }
 
