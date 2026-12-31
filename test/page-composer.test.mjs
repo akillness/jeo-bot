@@ -10,10 +10,10 @@ const PARTS = [
   ...BASICS, "truncate",
   "isAutoMode", "isFixedMode", "hasRouter", "connectedAgents", "modeName", "levelName", "modeGroups", "chosenOptions", "botThinking", "addOptions", "fillSelect", "syncSelectors",
   "choicesOf", "setChoices", "choose", "afterOption", "openChoices", "syncChoices", "setFresh", "canStartFresh", "isWithHost", "canGiveTeam", "channelName", "shortFolder",
-  "composerChips", "renderChips", "buildSendNote", "buildPlusSwitch", "buildFilesMissing", "buildPlusRow", "buildAlways", "buildPostRow", "renderPlus", "replyTo", "callSomebody",
+  "composerChips", "renderChips", "buildSendNote", "buildPlusSwitch", "buildFilesMissing", "buildPlusRow", "buildAlways", "buildPostRow", "renderPlus", "replyTo", "copyMessage", "messageRows", "callSomebody",
   "syncComposerRoleUi", "setSendButton", "defaultCodingWorkspace", "syncCodingWorkspaceDefault", "folderErrorText", "showFolderError", "renderCodingPlanCard",
-  "updateBotConfig", "updateComposerConfig", "keepForBot", "queueConfigUpdate", "beginChat", "titleFromText", "saveNewChat", "setSendNote", "waitForHistory", "lastAnswer", "followedTask",
-  "loadForSending", "sayNotSent", "typedFolderProblem", "submitPrompt", "keepAnswer", "keepFolder", "clearSent", "openCustomPinned", "closeCustomPinned", "applyCustomPinned", "bindComposer",
+  "updateBotConfig", "updateComposerConfig", "keepForBot", "queueConfigUpdate", "beginChat", "startNewChat", "titleFromText", "saveNewChat", "setSendNote", "waitForHistory", "lastAnswer", "followedTask",
+  "loadForSending", "sayNotSent", "typedFolderProblem", "submitPrompt", "sendErrorText", "keepAnswer", "keepFolder", "takeSentText", "takeWaitingText", "clearSent", "openCustomPinned", "closeCustomPinned", "applyCustomPinned", "bindComposer",
   "missingForCode"
 ];
 
@@ -70,6 +70,8 @@ function composer({ lang = "en", chat = "bot:nubi", owner = true, team = {}, nar
   const world = {
     state, dom, currentChatKey, chatInfo, calls, history, bots,
     ...Object.fromEntries(["PROFILE_NAMES", "NOTHING_CHOSEN", "TAKES_OFF", "CUSTOM_PINNED_VALUE", "DEFAULT_PROFILES", "DEFAULT_THINKING"].map((name) => [name, pageConst(name)])),
+    STORAGE_PLACE_KEY: "place", safeStorageSet: (name, value) => { calls.push([name, value]); },
+    waitingText: null, isComposingInside: () => Boolean(state.isComposing), isTerminalState: (now) => ["done", "failed", "cancelled"].includes(now), teamRunList: () => [],
     HISTORY_WAIT_MS: 20, chosenIn: new Map(), sendNotes: new Map(), renderedSigs: new WeakMap(),
     teamUi: { live: { enabled: true, auto_delegate: true, host_slug: "jeo", ...team } },
     window: { setTimeout, clearTimeout },
@@ -151,6 +153,19 @@ test("a post goes out only by a click on the button Post", async () => {
   assert.equal(enter(), false);
   await settle();
   assert.deepEqual(field.sent().map((call) => call[0]), ["tasks"]);
+
+  // What only a bot can do, such as asking first, never stands beside a post that asks nobody.
+  for (const own of [{ ask: true }, { files: true }, { fresh: true }]) {
+    page.choose({ post: true });
+    page.choose(own);
+    assert.equal(page.openChoices().post, false, "the message is for the bot again");
+    assert.equal(dom.sendBtn.classList.contains("is-post"), false);
+    page.choose({ ask: true });
+    page.choose({ post: true });
+    assert.deepEqual([page.openChoices().ask, dom.requireConfirmCheckbox.checked], [false, false]);
+    page.choose({ post: false, files: false });
+  }
+  field.sent();
 
   const phone = composer({ chat: "c1", owner: false });
   assert.equal(phone.row("plus:post"), undefined, "a paired device never speaks in a channel");
@@ -339,11 +354,13 @@ test("what is wrong with the folder stands at the folder, and the text stays", a
       assert.equal(state.page, "plus", "the menu opens at the field");
       return field.sent();
     };
-    assert.deepEqual(await tryFolder("site"), [["at the field", texts.plusErrWhole]], "nothing is sent");
+    // The page shows a folder as "~/site" or ".../site". Such a text never goes back as a path.
+    for (const typed of ["site", "~/site", ".../site"]) assert.deepEqual(await tryFolder(typed), [["at the field", texts.plusErrWhole]], "nothing is sent");
     const at = async (...args) => { const [[path, body], said] = await tryFolder(...args); assert.equal(path, "code"); return [body.workspace, said]; };
     assert.deepEqual(await at("/nope", 400, "invalid coding workspace: cannot canonicalize path: No such file"), ["/nope", ["at the field", texts.botEditFolder_missing]]);
     assert.deepEqual(await at("/a.txt", 400, "invalid coding workspace: workspace path is not a directory"), ["/a.txt", ["at the field", texts.botEditFolder_not_a_folder]]);
     assert.deepEqual(await at("/etc", 400, "invalid coding workspace: workspace overlaps protected system root '/etc'"), ["/etc", ["at the field", texts.botEditFolder_protected]]);
+    assert.deepEqual((await at("\\\\box\\work", 400, "invalid coding workspace: cannot canonicalize path"))[0], "\\\\box\\work", "a folder in the network, on Windows");
     assert.deepEqual(await at("/work", 403, "owner_session_required"), ["/work", ["at the field", texts.plusFolderPhone]]);
     assert.deepEqual(await at("", 400, "invalid coding workspace: cannot canonicalize path: gone"), [undefined, ["at the field", texts.botEditFolder_gone]], "a folder that was not typed is never sent");
 
@@ -415,6 +432,7 @@ test("a message waits until the messages before it are there", async () => {
   page.loadConversation = async () => { history.state = "ready"; };
   await dom.composerChips.action("send-retry").click();
   assert.deepEqual(field.chips(), []);
+  assert.equal(FakeNode.focused, dom.promptInput, "the button is gone, so the keyboard needs a new place");
 
   // Another conversation was opened while it waited.
   history.state = "loading";
@@ -423,6 +441,104 @@ test("a message waits until the messages before it are there", async () => {
   await field.click();
   assert.deepEqual(field.sent(), [["toast", texts.sendLeft.replace("{bot}", "Nubi")]]);
   assert.equal(field.drafts.s1.text, "for nubi");
+
+  const phone = composer({ chat: "s1", narrow: true, loadConversation: async () => {} });
+  await phone.page.loadForSending();
+  assert.equal(FakeNode.focused, phone.dom.plusBtn, "on a phone without the keyboard on the glass");
+});
+
+test("a syllable that is typed while the message is on its way stays whole", async () => {
+  const field = composer();
+  const { page, dom, state } = field;
+  const answers = [];
+  page.apiFetch = (path, opts) => new Promise((done) => { answers.push([opts.body.prompt, () => done({ ok: true, status: 200, data: { task: { id: 20 + answers.length } } })]); });
+  page.choose({ test: true });
+  field.type("안녕");
+  page.submitPrompt(false);
+  await settle();
+  state.isComposing = true;
+  field.type("안녕하");
+  answers[0][1]();
+  await settle();
+  assert.equal(dom.promptInput.value, "안녕하", "nobody writes into the field now");
+  assert.deepEqual(field.chips(), [], "what was only for this message is off all the same");
+  state.isComposing = false;
+  dom.promptInput.listeners.compositionend();
+  await settle();
+  assert.equal(dom.promptInput.value, "하");
+
+  // Some browsers send the Enter key right behind the end of the syllable.
+  page.submitPrompt(false);
+  await settle();
+  state.isComposing = true;
+  field.type("하다");
+  answers[1][1]();
+  await settle();
+  state.isComposing = false;
+  page.submitPrompt(false);
+  await settle();
+  assert.deepEqual(answers.map((answer) => answer[0]), ["안녕", "하", "다"], "nothing is sent twice");
+});
+
+test("what is paused says so, and how it goes on", async () => {
+  for (const lang of ["en", "ko"]) for (const owner of [true, false]) {
+    const field = composer({ chat: "s1", lang, owner });
+    const said = async (error) => {
+      field.answer = () => ({ status: 409, data: { error } });
+      field.type("hello?");
+      await field.click();
+      assert.equal(field.dom.promptInput.value, "hello?");
+      return field.sent().at(-1)[1];
+    };
+    assert.equal(await said("session is paused; restore to 'active' before dispatching"), field.texts.sendChatPaused);
+    assert.equal(await said("bot 'nubi' is paused"), field.texts[owner ? "sendBotPaused" : "sendBotPausedPhone"].replace("{bot}", "Nubi"));
+    assert.equal(await said("something else"), "something else");
+  }
+});
+
+test("a folder is stored in the conversation only where the server allows it", async () => {
+  for (const [slug, stores] of [["nubi", true], ["memo", false]]) {
+    const field = composer({ chat: "s1", answer: () => ({ dry_run: true, result: { plan: { workspace: "~/new" } } }) });
+    field.state.sessions[0].bot_slug = field.state.selectedBot = slug;
+    field.page.choose({ files: true, test: true });
+    field.keepDraft("s1", { folder: "/work/new" });
+    field.type("go");
+    await field.click();
+    await settle();
+    const sent = field.sent();
+    assert.equal(sent[0][1].workspace, "/work/new");
+    assert.equal(sent.some((call) => call[0] === "sessions/s1/update"), stores, "a bot with full access: it goes with each message");
+  }
+});
+
+test("the menu of a message copies right at the tap, and knows old work of the team", async () => {
+  const field = composer({ chat: "bot:jeo" });
+  const { page, state, history, texts } = field;
+  const steps = [];
+  page.closePopup = (then) => { steps.push("closed"); then?.(); };
+  page.navigator = { clipboard: { writeText: async (text) => { steps.push(text); } } };
+  history.runs.set("r1", { id: "r1", request: "Compare", result: "A is lighter" });
+  const rows = page.messageRows("run:r1");
+  assert.deepEqual([...rows].map((row) => row.action), ["msg-copy", "msg-run"], "the list of the newest runs does not have it any more");
+  rows[0].open();
+  await settle();
+  assert.deepEqual(steps, ["A is lighter", "closed"], "an iPhone does not copy when the menu closed first");
+  assert.deepEqual(field.sent(), [["toast", texts.msgCopied]]);
+  page.navigator = {};
+  rows[0].open();
+  await settle();
+  assert.deepEqual(field.sent(), [["toast", texts.msgCopyFailed]], "no copying at all on a plain http address");
+
+  const actions = (task, status) => {
+    state.sessions[0].status = status ?? "active";
+    state.tasksById.set(5, { id: 5, bot_slug: "nubi", session_id: "s1", ...task });
+    return [...page.messageRows("task:5")].map((row) => row.action);
+  };
+  page.taskById = (id) => state.tasksById.get(Number(id)) ?? null;
+  assert.deepEqual(actions({ state: "done" }), ["msg-reply", "msg-copy", "msg-details"]);
+  assert.deepEqual(actions({ state: "running" }), ["msg-copy", "msg-details"], "nothing follows what is not finished");
+  assert.deepEqual(actions({ state: "done" }, "archived"), ["msg-copy", "msg-details"]);
+  assert.deepEqual([...page.messageRows("task:77")], []);
 });
 
 test("a new conversation is stored with its first message, once", async () => {
@@ -442,6 +558,18 @@ test("a new conversation is stored with its first message, once", async () => {
   field.answer = () => ({ task: { id: 11 } });
   await field.click();
   assert.deepEqual(field.sent().map((call) => call[0]), ["tasks"], "the next try goes there");
+
+  // What is typed before the first message is in sight again after a reload.
+  page.startNewChat("nubi");
+  assert.deepEqual(field.sent(), [["place", '{"key":"new:nubi"}']]);
+
+  // The conversation of a channel was made, but the page could not load it: nothing goes to another one.
+  const lost = composer({ chat: "channel:ops", ensureChannelSession: async () => "c9" });
+  lost.type("what is new?");
+  await lost.click();
+  assert.deepEqual(lost.sent(), [["toast", lost.texts.networkError]]);
+  assert.equal(lost.dom.promptInput.value, "what is new?");
+  field.set("s9");
   field.answer = () => ({ task: { id: 12 }, notice: "The team is busy." });
   field.type("and a bus?");
   await field.click();

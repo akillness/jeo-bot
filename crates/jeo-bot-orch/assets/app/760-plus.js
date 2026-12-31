@@ -5,13 +5,18 @@
       fieldNobody: "Message",
       fieldGroup: "Write to the group. @ calls a bot.",
       fieldChannel: "Ask {bot}. Only you see the answer.",
-      fieldFiles: "What should change in the files?",
+      fieldFiles: "What should change?",
       fieldPost: "Text for everybody in {channel}",
       send: "Send",
       sendStart: "Start",
       sendPost: "Post",
       sendWaits: "Loading this conversation first…",
       sendLeft: "Not sent, because another conversation was opened. Your text is still in the one with {bot}.",
+      sendChatPaused: "This conversation is paused. Tap the name on top, then Resume.",
+      sendBotPaused: "{bot} is paused. Tap the name on top, then Resume.",
+      sendBotPausedPhone: "{bot} is paused. Resume it on the computer that runs JeoBts.",
+      toastEmptyPrompt: "Write something first.",
+      sessionArchivedReadOnly: "This conversation is archived. Restore it to write here.",
       olderFailed: "Older messages could not be loaded.",
       tryAgain: "Try again",
       plusStay: "For this conversation",
@@ -73,20 +78,26 @@
       msgReply: "Reply",
       msgCopy: "Copy text",
       msgDetails: "Details",
-      msgCopied: "Copied."
+      msgCopied: "Copied.",
+      msgCopyFailed: "This browser did not copy the text. Select it and copy it yourself."
     },
     ko: {
       fieldBot: "{bot}에게 메시지 보내기",
       fieldNobody: "메시지 쓰기",
       fieldGroup: "단체 대화에 쓰기. @로 봇을 부르세요.",
       fieldChannel: "{bot}에게 묻기. 답변은 나만 봅니다.",
-      fieldFiles: "파일에서 무엇을 바꿀까요?",
+      fieldFiles: "무엇을 바꿀까요?",
       fieldPost: "{channel}의 모든 사람에게 보일 글",
       send: "보내기",
       sendStart: "시작",
       sendPost: "올리기",
       sendWaits: "이 대화를 먼저 불러오는 중…",
       sendLeft: "다른 대화를 열어서 보내지 않았습니다. 쓴 글은 {bot} 봇과의 대화에 그대로 있습니다.",
+      sendChatPaused: "이 대화는 일시정지되어 있습니다. 위의 이름을 누르고 재개를 누르세요.",
+      sendBotPaused: "{bot} 봇이 일시정지되어 있습니다. 위의 이름을 누르고 재개를 누르세요.",
+      sendBotPausedPhone: "{bot} 봇이 일시정지되어 있습니다. JeoBts가 실행 중인 컴퓨터에서 재개하세요.",
+      toastEmptyPrompt: "먼저 메시지를 쓰세요.",
+      sessionArchivedReadOnly: "보관된 대화입니다. 여기에 쓰려면 복원하세요.",
       olderFailed: "이전 메시지를 불러오지 못했습니다.",
       tryAgain: "다시 시도",
       plusStay: "이 대화에서 계속",
@@ -148,7 +159,8 @@
       msgReply: "답장",
       msgCopy: "글 복사",
       msgDetails: "자세히",
-      msgCopied: "복사했습니다."
+      msgCopied: "복사했습니다.",
+      msgCopyFailed: "브라우저가 글을 복사하지 못했습니다. 글을 직접 선택해서 복사하세요."
     }
   };
   Object.assign(I18N.en, WRITE_I18N.en);
@@ -159,14 +171,15 @@
   // "ask me" and "test only". These here are off again after a reload, which is the safe side: nobody
   // changes files or posts because of something that was chosen an hour ago.
   const NOTHING_CHOSEN = { files: false, post: false, team: false, reply: null, fresh: false, after: 0 };
-  // What cannot be true at the same time.
+  // What cannot be true at the same time. A post goes to the channel as it is: whoever chooses something
+  // that only a bot can do, such as asking first, writes to the bot again.
   const TAKES_OFF = {
     files: { post: false, team: false },
-    post: { team: false },
+    post: { team: false, ask: false, reply: null, fresh: false, after: 0 },
     team: { files: false, post: false, ask: false, reply: null, fresh: false, after: 0 },
-    ask: { team: false },
+    ask: { post: false, team: false },
     reply: { post: false, team: false, fresh: false, after: 0 },
-    fresh: { team: false, reply: null }
+    fresh: { post: false, team: false, reply: null }
   };
   const chosenIn = new Map();
   // Why the message of a chat is not sent yet: the key of a text.
@@ -374,7 +387,11 @@
 
   /* The lists count for this conversation. One tap makes the choice the setting of the bot. */
   function buildAlways(name, bot) {
-    return makeButton("plus:always-" + name, "btn-ghost btn-sm", tf("plusAlways", { bot: botName(bot.slug) }), function () { keepForBot(name); });
+    const text = tf("plusAlways", { bot: botName(bot.slug) });
+    const button = makeButton("plus:always-" + name, "btn-ghost btn-sm", text, function () { keepForBot(name); });
+    // There may be two of them. A screen reader does not see the list above.
+    button.setAttribute("aria-label", text + ": " + t(name === "mode" ? "plusModel" : "plusThink"));
+    return button;
   }
 
   function renderPlus() {
@@ -466,39 +483,45 @@
     showChat(function () { dom.promptInput.focus(); });
   }
 
+  /* It is copied right at the tap: an iPhone does not let the page do that once the menu has closed. */
   async function copyMessage(text) {
+    const copying = (async function () { await navigator.clipboard.writeText(text); })();
+    closePopup();
     try {
-      await navigator.clipboard.writeText(text);
+      await copying;
       showToast(t("msgCopied"), "success");
     } catch (_err) {
-      copyText(text);
+      showToast(t("msgCopyFailed"), "error");
     }
+  }
+
+  /* What can be done with a message: "task:12" or "run:abc". */
+  function messageRows(arg) {
+    const at = safeStr(arg).indexOf(":");
+    const id = safeStr(arg).slice(at + 1);
+    const copy = function (text) { return { action: "msg-copy", icon: "tasks", label: t("msgCopy"), open: function () { copyMessage(text); } }; };
+    if (safeStr(arg).slice(0, at) === "run") {
+      // The conversation knows more runs than the list of the newest ones, and their whole texts.
+      const run = historyOf(currentChatKey()).runs.get(id) || teamRunList().find(function (item) { return item.id === id; });
+      return run ? [copy(safeStr(run.result || run.request)), { action: "msg-run", icon: "team", label: t("pageRun"), open: function () { openPopup("run", id); } }] : [];
+    }
+    const task = taskById(id);
+    if (!task) return [];
+    const rows = [];
+    const sess = task.session_id ? getSessionById(task.session_id) : null;
+    // Nothing can be written in an archived conversation, and nothing follows what is not finished.
+    if (isTerminalState(task.state) && (!sess || sess.status !== "archived")) {
+      rows.push({ action: "msg-reply", icon: "chat", label: t("msgReply"), open: function () { closePopup(function () { replyTo(task.id); }); } });
+    }
+    rows.push(copy(safeStr(task.result_text || task.error_text || task.prompt)));
+    rows.push({ action: "msg-details", icon: "info", label: t("msgDetails"), open: function () { openPopup("details", task.id); } });
+    return rows;
   }
 
   PAGES.msg = {
     size: "menu", node: "pg-menu", marks: [],
     title: function () { return t("pageMsg"); },
-    open: function (arg) {
-      const at = safeStr(arg).indexOf(":");
-      const id = safeStr(arg).slice(at + 1);
-      const run = safeStr(arg).slice(0, at) === "run" ? teamRunList().find(function (item) { return item.id === id; }) : null;
-      const task = run ? null : taskById(id);
-      const rows = [];
-      if (run) {
-        rows.push({ action: "msg-copy", icon: "tasks", label: t("msgCopy"), open: function () { closePopup(function () { copyMessage(safeStr(run.result || run.request)); }); } });
-        rows.push({ action: "msg-run", icon: "team", label: t("pageRun"), open: function () { openPopup("run", run.id); } });
-      } else if (task) {
-        const sess = task.session_id ? getSessionById(task.session_id) : null;
-        const text = safeStr(task.result_text || task.error_text || task.prompt);
-        // Nothing can be written in an archived conversation.
-        if (!sess || sess.status !== "archived") {
-          rows.push({ action: "msg-reply", icon: "chat", label: t("msgReply"), open: function () { closePopup(function () { replyTo(task.id); }); } });
-        }
-        rows.push({ action: "msg-copy", icon: "tasks", label: t("msgCopy"), open: function () { closePopup(function () { copyMessage(text); }); } });
-        rows.push({ action: "msg-details", icon: "info", label: t("msgDetails"), open: function () { openPopup("details", task.id); } });
-      }
-      buildMenu(rows);
-    }
+    open: function (arg) { buildMenu(messageRows(arg)); }
   };
 
   function bindPlus() {

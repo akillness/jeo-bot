@@ -115,6 +115,8 @@
   function startNewChat(slug) {
     if (!findBot(slug)) return;
     beginChat(slug, "");
+    // Also the place of a new conversation is kept: what is typed there must be in sight after a reload.
+    if (state.authenticated) safeStorageSet(STORAGE_PLACE_KEY, JSON.stringify({ key: currentChatKey() }));
     showChat(function () {
       flushRender();
       dom.promptInput.focus();
@@ -156,6 +158,8 @@
       if (!getSessionById(id)) state.sessions = [res.data.session].concat(state.sessions);
     }
     if (!id) return false;
+    // The list of conversations could not be loaded. Without it the message would go to another one.
+    if (!getSessionById(id)) { showToast(t("networkError"), "error"); return false; }
     // Another chat may have been opened in the meantime.
     if (state.newChat !== chat) { sayNotSent(key); return false; }
     // Text and choices move with it; model and thinking time are in the conversation now.
@@ -221,7 +225,8 @@
     if (!(await waitForHistory(key))) setSendNote(key, "olderFailed");
     markDirty({ chat: true });
     flushRender();
-    if (currentChatKey() === key && !isNarrow()) dom.promptInput.focus();
+    // The pressed button is gone. On a phone the field would bring the keyboard up over the answers.
+    if (currentChatKey() === key) (isNarrow() ? dom.plusBtn : dom.promptInput).focus();
   }
 
   function sayNotSent(key) {
@@ -234,12 +239,21 @@
      never looked at. */
   function typedFolderProblem(key, bot) {
     const typed = safeStr(draftOf(key).folder);
-    if (typed) return /^(\/|[A-Za-z]:[\\/])/.test(typed) ? "" : t("plusErrWhole");
+    if (typed) return /^(\/|\\\\|[A-Za-z]:[\\/])/.test(typed) ? "" : t("plusErrWhole");
     return defaultCodingWorkspace(bot) ? "" : t("codingWorkspaceRequired");
+  }
+
+  /* What the server says to a message it does not take. Who paused something goes on with it in About. */
+  function sendErrorText(res, bot) {
+    const said = safeStr(res.data && res.data.error);
+    if (/^session is paused/.test(said)) return t("sendChatPaused");
+    if (/^bot '.*' is paused/.test(said)) return tf(state.isOwner ? "sendBotPaused" : "sendBotPausedPhone", { bot: botName(bot) });
+    return extractErrMsg(res.data, res.status);
   }
 
   /* Sends what stands in the field. `clicked`: with the button, not with the Enter key. */
   async function submitPrompt(clicked) {
+    takeWaitingText();
     if (state.composerBusy) return;
     let key = currentChatKey();
     const mine = openChoices();
@@ -327,7 +341,7 @@
     if (!res.ok) {
       const problem = mine.files ? folderErrorText(res, newFolder) : "";
       if (problem) showFolderError(key, problem);
-      else showToast(extractErrMsg(res.data, res.status), "error");
+      else showToast(sendErrorText(res, chatInfo(key) ? chatInfo(key).bot : state.selectedBot), "error");
       return;
     }
     clearSent(key, typed);
@@ -361,7 +375,9 @@
   /* The folder works, so the conversation keeps it. For a bot with full access the server refuses that:
      there the folder stays beside the typed text and goes with each message. */
   async function keepFolder(key, folder) {
-    if (!getSessionById(key)) return;
+    const chat = getSessionById(key);
+    const bot = chat ? findBot(chat.bot_slug) : null;
+    if (!bot || bot.access_mode === "full") return;
     const res = await apiFetch("/api/ui/sessions/" + encodeURIComponent(key) + "/update", { method: "POST", body: { workspace: folder } });
     const sess = getSessionById(key);
     if (!res.ok || !sess || !res.data || !res.data.session || draftOf(key).folder !== folder) return;
@@ -371,12 +387,29 @@
   }
 
   /* The message is on its way. Its text goes, also when another chat was opened in the meantime; what
-     was typed behind it is the next message. "Only for the next message" switches itself off. */
-  function clearSent(key, typed) {
+     was typed behind it is the next message. */
+  function takeSentText(key, typed) {
     const now = state.draftKey === key ? dom.promptInput.value : safeStr(draftOf(key).text);
     const rest = now.indexOf(typed) === 0 ? now.slice(typed.length).replace(/^\s+/, "") : now;
     if (state.draftKey === key) setPromptText(rest);
     else keepDraft(key, { text: rest });
+  }
+
+  // While a Korean syllable is being typed, the field must stay as it is: a new value would cut the
+  // syllable into its letters. The text that was sent goes right after it: [key, text] or null.
+  let waitingText = null;
+
+  function takeWaitingText() {
+    if (!waitingText || isComposingInside(dom.composerForm)) return;
+    const sent = waitingText;
+    waitingText = null;
+    takeSentText(sent[0], sent[1]);
+  }
+
+  /* "Only for the next message" switches itself off. */
+  function clearSent(key, typed) {
+    waitingText = [key, typed];
+    takeWaitingText();
     setChoices(key, { ask: false, test: false, reply: null, fresh: false, team: false, post: false });
     afterOption();
   }
@@ -416,6 +449,8 @@
 
   function bindComposer() {
     dom.composerForm.addEventListener("submit", function (e) { e.preventDefault(); submitPrompt(true); });
+    // Some keyboards write the syllable only after this event.
+    dom.promptInput.addEventListener("compositionend", function () { window.setTimeout(takeWaitingText, 0); });
     dom.promptInput.addEventListener("keydown", function (e) {
       if (e.isComposing || e.keyCode === 229) return;
       // With the chip "Post" it makes a new line, like in every other text.
