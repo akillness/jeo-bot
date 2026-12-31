@@ -48,8 +48,8 @@ use jeo_bot_types::{
     home_as_tilde, mask_email_in_text, parse_execution_mode, redact_workspace_display,
     sanitize_agent_text, AccessMode, AgentRole, BotConfig, BotSessionRecord, ChannelKind,
     ChannelListenerSnapshot, CliAgentKind, DelegationOrigin, ExecutionMode, JevRuntimeMode,
-    LoginRouterSnapshot, RequestOrigin, RouterConfig, RouterProfile, SessionKind, SessionStatus,
-    TaskEventRecord, TaskRecord, TaskState, ThinkingLevel,
+    LoginRouterSnapshot, RequestOrigin, RoomMessage, RoomState, RouterConfig, RouterProfile,
+    SessionKind, SessionStatus, TaskEventRecord, TaskRecord, TaskState, ThinkingLevel,
 };
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
@@ -82,6 +82,8 @@ pub const MIN_LOOPBACK_TOKEN_LEN: usize = 16;
 pub const UI_SESSION_COOKIE_NAME: &str = "jeo_ui_session";
 pub const UI_CSRF_HEADER_NAME: &str = "x-jeo-csrf-token";
 pub const UI_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
+/// Longest text of the newest message in the short form of a room.
+const ROOM_LINE_CHARS: usize = 120;
 
 const EVOLVE_HASH_FIELDS: &[&str] = &[
     "content_sha256",
@@ -7799,7 +7801,46 @@ fn build_bots_list_json(home: &BotHome, ui_state: &UiServerState) -> Vec<Value> 
     build_bots_list_json_with_context(home, ui_state, &bots, router_cfg.as_ref(), &memory_counts)
 }
 
-fn build_room_summary_json(room: &jeo_bot_types::RoomState, counts: (u64, u64, u64)) -> Value {
+/// The newest message of each of `newest` for the list of chats, by room: one line, cleaned like
+/// the messages of `GET /api/ui/rooms/<id>`. It is cut last, or half a secret or half a folder
+/// could be left, which nobody recognizes any more.
+fn build_last_messages_json(
+    home: &BotHome,
+    newest: Vec<RoomMessage>,
+    active_token: Option<&str>,
+) -> BTreeMap<String, Value> {
+    if newest.is_empty() {
+        return BTreeMap::new();
+    }
+    let lines: Vec<String> = newest
+        .iter()
+        .map(|m| {
+            let clean = sanitize_and_redact_text(&m.text, active_token);
+            clean.split_whitespace().collect::<Vec<_>>().join(" ")
+        })
+        .collect();
+    // All rooms at once, because this reads the settings of every bot.
+    let lines = reader::without_folders(home, &lines.join("\n"));
+    newest
+        .into_iter()
+        .zip(lines.split('\n'))
+        .map(|(m, line)| {
+            let text = match line.char_indices().nth(ROOM_LINE_CHARS) {
+                Some(_) => line.chars().take(ROOM_LINE_CHARS - 1).collect::<String>() + "…",
+                None => line.to_string(),
+            };
+            let last = json!({ "sender": m.sender, "text": text, "created_at": m.created_at });
+            (m.room_id, last)
+        })
+        .collect()
+}
+
+/// `last_message` is `null` for a room without messages.
+fn build_room_summary_json(
+    room: &RoomState,
+    counts: (u64, u64, u64),
+    last_message: Option<Value>,
+) -> Value {
     json!({
         "id": room.id,
         "name": room.name,
@@ -7811,7 +7852,20 @@ fn build_room_summary_json(room: &jeo_bot_types::RoomState, counts: (u64, u64, u
         "message_count": counts.0,
         "handoff_count": counts.1,
         "active_handoff_count": counts.2,
+        "last_message": last_message,
     })
+}
+
+fn load_room_summary_json(
+    home: &BotHome,
+    db: &StateDb,
+    room: &RoomState,
+    active_token: Option<&str>,
+) -> Value {
+    let counts = db.room_summary_counts(&room.id).unwrap_or((0, 0, 0));
+    let newest = db.recent_room_messages(&room.id, 1).unwrap_or_default();
+    let last = build_last_messages_json(home, newest, active_token).remove(&room.id);
+    build_room_summary_json(room, counts, last)
 }
 
 fn build_session_enriched_json(
@@ -7853,23 +7907,24 @@ fn build_session_enriched_json(
     })
 }
 
-fn build_rooms_list_json_with_db(db: &StateDb) -> Vec<Value> {
+/// The short forms of all rooms with their ids, newest room first.
+fn load_room_summaries(
+    home: &BotHome,
+    db: &StateDb,
+    active_token: Option<&str>,
+) -> Vec<(String, Value)> {
     let rooms = db.list_rooms().unwrap_or_default();
     let counts_map = db.room_summary_counts_all().unwrap_or_default();
+    let newest = db.newest_room_messages().unwrap_or_default();
+    let mut last_messages = build_last_messages_json(home, newest, active_token);
     rooms
         .iter()
         .map(|r| {
             let counts = counts_map.get(&r.id).copied().unwrap_or((0, 0, 0));
-            build_room_summary_json(r, counts)
+            let last = last_messages.remove(&r.id);
+            (r.id.clone(), build_room_summary_json(r, counts, last))
         })
         .collect()
-}
-
-fn build_rooms_list_json(home: &BotHome) -> Vec<Value> {
-    let Ok(db) = home.open_db() else {
-        return Vec::new();
-    };
-    build_rooms_list_json_with_db(&db)
 }
 
 /// The bots of a channel that cannot answer strangers, with the reasons. The page shows them,
@@ -7946,25 +8001,9 @@ fn build_sessions_list_json_with_db(
     bot_slug: Option<&str>,
     kind: Option<SessionKind>,
     include_archived: bool,
-    preloaded_rooms: Option<&BTreeMap<String, Value>>,
+    rooms_by_id: &BTreeMap<String, Value>,
 ) -> Vec<Value> {
     let listeners = ui_state.all_listener_snapshots();
-    let owned_rooms;
-    let rooms_by_id: &BTreeMap<String, Value> = match preloaded_rooms {
-        Some(map) => map,
-        None => {
-            let rooms = db.list_rooms().unwrap_or_default();
-            let counts_map = db.room_summary_counts_all().unwrap_or_default();
-            owned_rooms = rooms
-                .iter()
-                .map(|r| {
-                    let counts = counts_map.get(&r.id).copied().unwrap_or((0, 0, 0));
-                    (r.id.clone(), build_room_summary_json(r, counts))
-                })
-                .collect();
-            &owned_rooms
-        }
-    };
     let sessions = db
         .list_sessions(bot_slug, kind, include_archived)
         .unwrap_or_default();
@@ -7988,7 +8027,17 @@ fn build_sessions_list_json(
     let Ok(db) = home.open_db() else {
         return Vec::new();
     };
-    build_sessions_list_json_with_db(&db, ui_state, bot_slug, kind, include_archived, None)
+    let rooms_by_id = load_room_summaries(home, &db, ui_state.active_token_scrub.as_deref())
+        .into_iter()
+        .collect();
+    build_sessions_list_json_with_db(
+        &db,
+        ui_state,
+        bot_slug,
+        kind,
+        include_archived,
+        &rooms_by_id,
+    )
 }
 
 fn build_orch_payload_with_db(
@@ -7998,18 +8047,10 @@ fn build_orch_payload_with_db(
     orch: &OrchStatus,
     backends: &[BackendDescriptor],
 ) -> Value {
-    let rooms_raw = db.list_rooms().unwrap_or_default();
-    let room_counts = db.room_summary_counts_all().unwrap_or_default();
-    let mut rooms_by_id = BTreeMap::new();
-    let mut rooms = Vec::with_capacity(rooms_raw.len());
-    for r in &rooms_raw {
-        let counts = room_counts.get(&r.id).copied().unwrap_or((0, 0, 0));
-        let summary = build_room_summary_json(r, counts);
-        rooms_by_id.insert(r.id.clone(), summary.clone());
-        rooms.push(summary);
-    }
-    let sessions =
-        build_sessions_list_json_with_db(db, ui_state, None, None, false, Some(&rooms_by_id));
+    let summaries = load_room_summaries(home, db, ui_state.active_token_scrub.as_deref());
+    let rooms: Vec<Value> = summaries.iter().map(|(_, room)| room.clone()).collect();
+    let rooms_by_id = summaries.into_iter().collect();
+    let sessions = build_sessions_list_json_with_db(db, ui_state, None, None, false, &rooms_by_id);
     let channels = build_channels_list_json_with_db(home, db, ui_state);
     json!({
         "orch": orch,
@@ -8628,8 +8669,8 @@ fn load_enriched_session_json(
             let mut map = BTreeMap::new();
             if let Some(ref rid) = session.room_id {
                 if let Ok(room) = db.get_room(rid) {
-                    let counts = db.room_summary_counts(rid).unwrap_or((0, 0, 0));
-                    map.insert(rid.clone(), build_room_summary_json(&room, counts));
+                    let token = ui_state.active_token_scrub.as_deref();
+                    map.insert(rid.clone(), load_room_summary_json(home, &db, &room, token));
                 }
             }
             (stats, map)
@@ -10891,7 +10932,13 @@ fn handle_ui_rooms_list(
     stream: &UiStream,
     server_token: &str,
 ) -> Result<(), std::io::Error> {
-    let rooms = build_rooms_list_json(home);
+    let rooms: Vec<Value> = home.open_db().map_or_else(
+        |_| Vec::new(),
+        |db| {
+            let rooms = load_room_summaries(home, &db, Some(server_token));
+            rooms.into_iter().map(|(_, room)| room).collect()
+        },
+    );
     write_ui_json_scrub(
         stream,
         200,
@@ -10998,7 +11045,7 @@ fn handle_ui_rooms_create(
                 stream,
                 201,
                 "Created",
-                &json!({ "room": build_room_summary_json(&room, (0, 0, 0)) }),
+                &json!({ "room": build_room_summary_json(&room, (0, 0, 0), None) }),
                 &[],
                 Some(server_token),
             )
@@ -11041,12 +11088,14 @@ fn handle_ui_rooms_get(
                 .ok()
                 .and_then(|db| db.room_summary_counts(room_id).ok())
                 .unwrap_or((messages.len() as u64, handoffs.len() as u64, 0));
+            let newest = messages.last().cloned().into_iter().collect();
+            let last = build_last_messages_json(home, newest, Some(server_token)).remove(room_id);
             write_ui_json_scrub(
                 stream,
                 200,
                 "OK",
                 &json!({
-                    "room": build_room_summary_json(&room, counts),
+                    "room": build_room_summary_json(&room, counts, last),
                     "messages": messages,
                     "handoffs": handoffs,
                 }),
@@ -11256,8 +11305,7 @@ fn handle_ui_rooms_stop(
                 .ok()
                 .and_then(|db| {
                     let room = db.get_room(room_id).ok()?;
-                    let counts = db.room_summary_counts(room_id).unwrap_or((0, 0, 0));
-                    Some(build_room_summary_json(&room, counts))
+                    Some(load_room_summary_json(home, &db, &room, Some(server_token)))
                 })
                 .unwrap_or_else(
                     || json!({ "id": res.room_id, "stopped_through_seq": res.stopped_through_seq }),

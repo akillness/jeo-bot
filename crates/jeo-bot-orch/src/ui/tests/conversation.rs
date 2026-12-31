@@ -1,4 +1,5 @@
-//! One conversation page by page and what is left of a deleted conversation, over HTTP.
+//! One conversation page by page, the newest message of a group and what is left of a deleted
+//! conversation, over HTTP.
 
 use super::*;
 use jeo_bot_policy::sha256_hex;
@@ -357,6 +358,61 @@ fn the_answer_of_a_run_is_whole_in_its_conversation_and_its_parts_are_cut() {
     assert_eq!(got["cut"], true);
     let shown = got["items"][0]["result"].as_str().unwrap();
     assert_eq!(shown, &part[..2_000]);
+}
+
+#[test]
+fn a_group_says_its_newest_message_in_one_clean_line() {
+    let s = Server::start("conversation-group");
+    let room = |name: &str| {
+        let members = ["sec".to_string(), "nubi".to_string()];
+        s.db.create_room(name, &members, 4, 12).unwrap().id
+    };
+    let (quiet, busy) = (room("Quiet"), room("Busy"));
+    let say = |text: &str| {
+        s.db.post_human_message_and_reserve(&busy, "human", text, &[])
+            .unwrap();
+    };
+    say("an older one");
+    say("  Two\n\n lines,\tone   row ");
+    let path = |room: &str| format!("/api/ui/rooms/{room}");
+    let last_in_list = |room: &str| {
+        let rooms = s.ok("/api/ui/rooms");
+        let rooms = rooms["rooms"].as_array().unwrap();
+        let found = rooms.iter().find(|r| r["id"] == room).unwrap();
+        found["last_message"].clone()
+    };
+    assert_eq!(last_in_list(&quiet), Value::Null);
+    let empty = s.ok(&path(&quiet));
+    assert_eq!(empty["room"].get("last_message"), Some(&Value::Null));
+
+    let opened = s.ok(&path(&busy));
+    let last = last_in_list(&busy);
+    assert_eq!(last["text"], "Two lines, one row");
+    assert_eq!(last["sender"], "human");
+    assert_eq!(last["created_at"], opened["messages"][1]["created_at"]);
+    assert_eq!(opened["room"]["last_message"], last);
+    // What all open pages get says the same.
+    let live = s.ok("/api/ui/orch");
+    let live = live["rooms"].as_array().unwrap();
+    let found = live.iter().find(|r| r["id"] == busy.as_str()).unwrap();
+    assert_eq!(found["last_message"], last);
+
+    // Cut, but never through a secret or a folder.
+    say(&"가".repeat(500));
+    let text = last_in_list(&busy)["text"].as_str().unwrap().to_string();
+    assert_eq!(text.chars().count(), 120);
+    assert!(text.ends_with("가…"), "{text}");
+    say(&"b".repeat(120));
+    assert_eq!(last_in_list(&busy)["text"], "b".repeat(120));
+    let key = format!("sk-ant-api03-{}", "Ab1".repeat(20));
+    let folder = s.home.root.display().to_string();
+    for hidden in [key.as_str(), &s.token, &folder] {
+        // The start of it stands before the cut and its end behind.
+        say(&format!("{} {hidden} and more", "x".repeat(100)));
+        let shown = s.ok("/api/ui/orch").to_string();
+        let start: String = hidden.chars().take(12).collect();
+        assert!(!shown.contains(&start), "{shown}");
+    }
 }
 
 #[test]
