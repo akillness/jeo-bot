@@ -17,3 +17,4 @@ Repository instructions for AI agents working on `JeoBts`:
    - `node scripts/check-rattle-parity.mjs`
    - `node scripts/check-package.mjs`
    - `npm test` (npm, Bun, Web UI, launcher and packaging tests)
+8. The web page is one script and one style sheet, cut into parts in `crates/jeo-bot-orch/assets/app/` and `assets/css/`. A new part also needs its line in `crates/jeo-bot-orch/src/ui/page_files.rs`, in the order of the names. A new test file in `test/` runs only when it is named in `scripts.test` of `package.json` and in `.github/workflows/ci.yml` (write the name out; `*` does not work on Windows).
