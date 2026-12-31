@@ -1,4 +1,9 @@
   /* Task Actions */
+  function dropGoneTask(taskId) {
+    dropTask(taskId);
+    dropStoredTask(taskId);
+  }
+
   async function selectTask(taskId) {
     state.selectedTaskId = taskId;
     const seq = ++state.taskDetailFetchSeq;
@@ -9,7 +14,7 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) {
       showToast(extractErrMsg(res.data, res.status), "error");
-      if (isTaskGone(res)) { dropTask(taskId); renderAll(false); }
+      if (isTaskGone(res)) { dropGoneTask(taskId); renderAll(false); }
       return;
     }
     if (res.data && res.data.task) upsertTask(res.data.task);
@@ -34,7 +39,7 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) {
       showToast(extractErrMsg(res.data, res.status), "error");
-      if (isTaskGone(res)) dropTask(taskId);
+      if (isTaskGone(res)) dropGoneTask(taskId);
       renderAll(false);
       return;
     }
@@ -61,13 +66,14 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) {
       showToast(extractErrMsg(res.data, res.status), "error");
-      if (isTaskGone(res)) dropTask(taskId);
+      if (isTaskGone(res)) dropGoneTask(taskId);
       renderAll(false);
       return;
     }
     if (res.data && res.data.task) upsertTask(res.data.task);
     applyCounts(null);
-    showToast(t("toastTaskCancelled") + taskId, "success");
+    // In the conversation the word stands at the message, which is read by itself.
+    if (state.page) say(t("stStopped"));
     renderAll(false);
   }
 

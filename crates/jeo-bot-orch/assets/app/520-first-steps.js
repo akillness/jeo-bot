@@ -6,7 +6,7 @@
     return card;
   }
 
-  /* --- First steps, on top of the first page --- */
+  /* --- First steps, under an empty conversation --- */
   function anAiIsConnected() {
     const agents = state.agents && Array.isArray(state.agents.agents) ? state.agents.agents : [];
     return agents.some(function (a) { return a && a.logged_in; }) ||
@@ -35,7 +35,7 @@
       {
         id: "talk", done: hasRealAnswer(), blocked: !bot,
         title: tf("startTalk", { name: bot ? botName(bot) : t("startHostName") }),
-        hint: t(bot ? "startTalkHint" : "toastNoBot"),
+        hint: bot ? "" : t("toastNoBot"),
         button: t("startTalkBtn"),
         open: function () { openChatWith(bot); }
       }
@@ -58,16 +58,14 @@
     clearNode(box);
     if (!open) return;
     const head = el("div", "card-head");
-    const copy = el("div", "");
     const title = el("h3", "card-title", t("startTitle"));
     title.id = "start-steps-title";
-    copy.appendChild(title);
-    copy.appendChild(el("p", "view-subtitle", t("startSubtitle")));
-    head.appendChild(copy);
+    head.appendChild(title);
     head.appendChild(makeButton("start-hide", "btn-ghost btn-xs", t("startHide"), function () {
       safeStorageSet(STORAGE_START_KEY, "hidden");
       renderStartSteps();
-      dom.promptInput.focus();
+      // On a phone the field would open the keyboard.
+      (isNarrow() ? dom.chatNameBtn : dom.promptInput).focus();
     }));
     box.appendChild(head);
     const list = el("ol", "start-list");
@@ -82,7 +80,7 @@
       const text = el("div", "start-text");
       text.appendChild(el("span", "sr-only", tf(s.done ? "startStepDone" : "startStep", { n: i + 1 }) + ": "));
       text.appendChild(el("strong", "", s.title));
-      text.appendChild(el("span", "form-hint", s.hint));
+      if (s.hint) text.appendChild(el("span", "form-hint", s.hint));
       row.appendChild(text);
       row.appendChild(makeButton("start-" + s.id, (s === next ? "btn-primary" : "btn-ghost") + " btn-sm", s.button, s.open, s.blocked));
       list.appendChild(row);
@@ -94,8 +92,11 @@
   /* They stand under an empty conversation with a bot and go away with its first message. */
   function syncStartSteps() {
     renderStartSteps();
-    const chat = chatInfo(currentChatKey());
-    if (dom.threadList.querySelector(".thread-turn") || (chat && chat.kind !== "bot")) dom.startSteps.hidden = true;
+    const key = currentChatKey();
+    const chat = chatInfo(key);
+    // While the messages are on their way, nobody knows yet whether there are some.
+    const known = !chat || (chat.kind === "bot" && historyOf(key).state === "ready");
+    if (!known || dom.threadList.querySelector(".thread-turn")) dom.startSteps.hidden = true;
   }
 
   function openAiSetup() {
