@@ -92,6 +92,57 @@ test("every state of phone access has a title, a sentence and a next step in bot
   }
 });
 
+test("the device that has just come stands first, then the way out, then the rest", () => {
+  const device = (id, label) => ({ id, label, last_seen_at: "2026-01-01T09:00:00Z", expires_at: "2026-01-31T09:00:00Z" });
+  const phoneUi = { arrived: { id: "d2", label: "iPhone" }, serviceOpen: false, askOff: false };
+  const hostingUi = { data: { devices: [device("d1", "iPad")], config: { phone: {} }, service: { supported: true, install_command: "jbs service install" } }, revokeAsk: null, tries: 0 };
+  const { page, texts } = pageParts([...BASICS, "connectedBlocks", "phoneFootBlocks", "buildDevice", "buildDeviceList", "phoneButton", "phoneDay", "makeActRow", "makeLinkRow", "makeLinkList", "hostingPart", "explain", "staysVisible", "serviceNodes", "makeHostCommand"], {
+    phoneUi, hostingUi, state: { lang: "en" }, STAYS: pageConst("STAYS"), STAYS_LIKE: pageConst("STAYS_LIKE"), bubbleCount: 0
+  });
+  const data = { running_as_service: false, only_me: true, only_me_possible: true };
+  const draw = () => {
+    const blocks = [];
+    const add = (key, _sig, build) => blocks.push([key, build()]);
+    page.connectedBlocks(data, add);
+    page.phoneFootBlocks("connected", data, add);
+    return Object.fromEntries(blocks);
+  };
+  let shown = draw();
+  assert.deepEqual(Object.keys(shown), ["arrived", "done", "next", "only-me", "devices", "other", "off"]);
+  assert.match(shown.arrived.textContent, /^iPhoneLoading/, "at first only its name is known");
+  hostingUi.data.devices.push(device("d2", "iPhone"));
+  shown = draw();
+  assert.match(shown.arrived.textContent, /^iPhoneLast used .* until 31 Jan/);
+  assert.ok(shown.devices.textContent.includes("iPad") && !shown.devices.textContent.includes("iPhone"), "no device stands there twice");
+  assert.equal(shown.next.textContent, texts.phone_connected_more + texts.phoneKeepRunning + texts.phoneStops);
+  phoneUi.serviceOpen = true;
+  assert.ok(draw().next.textContent.includes("jbs service install"));
+  hostingUi.data.devices.shift();
+  data.running_as_service = true;
+  shown = draw();
+  assert.equal(shown.devices, undefined);
+  assert.equal(shown.next.textContent, texts.phone_connected_more, "the service goes on by itself");
+});
+
+test("while the phone page loads it has the shape of what comes, and nothing below that", () => {
+  const drawn = [];
+  const phoneUi = { body: new FakeNode("div"), title: new FakeNode("h3"), data: null, failed: "", busy: "", timer: 1, here: true, arrived: null };
+  const hostingUi = { data: null, failed: false, revokeAsk: null };
+  const { page, texts } = pageParts([...BASICS, "renderPhone", "loadingBlocks", "phoneView", "phoneTitle", "phoneVars", "withoutScheme", "phoneFootBlocks", "makeWaitLine"], {
+    phoneUi, hostingUi, dom: {}, state: { isOwner: true }, PHONE_ALARMS: [], drawBlocks: (_box, blocks) => drawn.push(blocks.map((block) => block.key).join())
+  });
+  const draw = () => { page.renderPhone(); return [phoneUi.title.textContent, phoneUi.title.className.includes("sr-only"), drawn.pop()]; };
+  assert.deepEqual(draw(), [texts.hostLoading, true, ""], "nobody knows yet what comes");
+  hostingUi.data = { config: { phone: null }, devices: [{}] };
+  assert.deepEqual(draw(), [texts.hostLoading, true, "art,text"]);
+  hostingUi.data.config.phone = {};
+  assert.deepEqual(draw(), [texts.hostLoading, false, "code"]);
+  phoneUi.busy = "start";
+  assert.deepEqual(draw(), [texts.phone_working_title, false, "text"]);
+  Object.assign(phoneUi, { busy: "", failed: "no answer" });
+  assert.equal(draw()[2], "failed,devices,other", "the other ways are there when this one does not answer");
+});
+
 test("a refusal of the server has words of the page in both languages", () => {
   for (const lang of ["en", "ko"]) {
     const { page } = pageParts([...BASICS, "isTaskGone", "extractErrMsg", "hostingRefusal"], {}, lang);
@@ -377,7 +428,7 @@ test("a press waits for the change before it and is not lost", async () => {
   const answers = [];
   const hostingUi = { data: { config: { updated_at: "one" } }, busy: null, fetchSeq: 0, revokeAsk: "dev-1", askedAt: 0 };
   const { page } = pageParts([...BASICS, "postHosting", "saveHosting", "askPairCode", "revokeDevice"], {
-    hostingUi, state: { authenticated: true }, currentChatKey: () => "bot:jeo", showToast: () => {}, redrawHosting: () => {}, loadHosting: () => {},
+    hostingUi, phoneUi: { arrived: null }, state: { authenticated: true }, currentChatKey: () => "bot:jeo", showToast: () => {}, redrawHosting: () => {}, loadHosting: () => {},
     apiFetch: (path, options) => { sent.push([path.replace("/api/ui/hosting", ""), options.body]); return new Promise((done) => answers.push(done)); }
   });
   const answer = async (data) => { answers.shift()({ ok: true, status: 200, data }); for (let i = 0; i < 20; i += 1) await null; };

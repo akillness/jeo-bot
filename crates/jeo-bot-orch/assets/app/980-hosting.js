@@ -704,6 +704,7 @@
     const data = await postHosting("/devices/" + encodeURIComponent(id) + "/revoke", function () { return {}; });
     if (!data) return;
     if (own) { clearSessionData(); showAuthOverlay(""); }
+    if (phoneUi.arrived && phoneUi.arrived.id === id) phoneUi.arrived = null;
     showToast(t("hostRevoked"), "success");
     if (!own) loadHosting();
   }

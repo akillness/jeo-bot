@@ -26,6 +26,11 @@
   .do-row.is-asking:hover {
     background: var(--err);
   }
+
+  /* The line below it belongs to the row. A grey half would cut it in two. */
+  .do-row:not(.is-asking):has(+ .form-hint):hover {
+    background: none;
+  }
 }
 
 /* The line that says what the row above it does. */

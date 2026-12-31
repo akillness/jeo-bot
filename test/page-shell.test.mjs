@@ -9,6 +9,18 @@ test("the parts of the script are one valid script together", () => {
   assert.doesNotThrow(() => new vm.Script(asset("app.js"), { filename: "app.js" }));
 });
 
+test("the script calls only functions that are there", () => {
+  // Texts, comments and patterns away: they hold words that only look like a call.
+  const code = asset("app.js").replace(/\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|(^|[\s(,=:!&|?])\/\/.*$|(?<=[[(=,:!&|?]\s*)\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n[])+\/[a-z]*/gm, " ");
+  const known = new Set([...code.matchAll(/\bfunction\s+(\w+)/g), ...code.matchAll(/\b(?:const|let|var)\s+(\w+)/g)].map(([, name]) => name));
+  for (const [, given] of code.matchAll(/\bfunction\s*\w*\(([^)]*)\)/g)) for (const name of given.match(/\w+/g) ?? []) known.add(name);
+  const called = new Set([...code.matchAll(/(?<![\w.$])(\w+)\s*\(/g)].map(([, name]) => name));
+  for (const word of ["function", "if", "for", "while", "switch", "catch", "return", "typeof", "await", "of", "in", "delete", "void", "throw", "else", "async"]) known.add(word);
+  const ofBrowser = ["MutationObserver", "Notification", "EventSource", "Image", "Audio", "FileReader", "ResizeObserver", "IntersectionObserver"];
+  assert.ok(called.size > 500, `${called.size} calls`);
+  assert.deepEqual([...called].filter((name) => !known.has(name) && !(name in globalThis) && !ofBrowser.includes(name)), []);
+});
+
 test("names for screen readers and tooltips follow the language of the page", () => {
   const html = asset("index.html");
   const table = (name) => vm.runInNewContext(`${asset("app.js").match(new RegExp(`^  const ${name} = \\[[\\s\\S]*?^  \\];`, "m"))[0]}\n${name}`);
@@ -508,6 +520,18 @@ test("every explanation has a text in both languages", () => {
   }
   // Each "i" of the page itself belongs to a control.
   for (const [tag] of html.matchAll(/<span[^>]* data-tip="[^>]*>/g)) assert.ok(html.includes(` id="${tag.match(/data-for="([^"]+)"/)?.[1]}"`), tag);
+});
+
+test("the i at the end of a sentence keeps the last words with it", () => {
+  const { page } = pageParts([...BASICS, "textWithDot"], { infoDot: () => Object.assign(new FakeNode("button"), { text: "(i)" }) });
+  for (const [text, end] of [["Nobody can open JeoBts with it.", "JeoBts with it."], ["Two words", "Two words"]]) {
+    const line = page.textWithDot("phone-text", text, "Phone", "aTip");
+    assert.equal(line.textContent, `${text}(i)`);
+    assert.equal(line.lastChild.textContent, `${end}(i)`);
+    assert.equal(line.lastChild.className, "text-end");
+  }
+  assert.match(cssRule(".text-end"), /white-space: nowrap/);
+  assert.match(cssRule(".text-end .tip"), /white-space: normal/, "the bubble stands in it");
 });
 
 test("Escape closes only the bubble, then only the page", () => {

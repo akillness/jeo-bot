@@ -91,7 +91,8 @@
     const note = el("div", "alert-banner is-warn team-banner");
     if (ch.problems.length > 0) {
       const first = ch.problems[0];
-      note.appendChild(el("span", "", channelProblemText(ch.problems)));
+      const text = channelProblemText(ch.problems);
+      note.appendChild(first.agents.length > 0 ? textWithDot("banner-text", text, t("rowCannot"), "channelFilesTip", { agents: aiNames(first.agents) }) : el("div", "banner-text", text));
       // A paired device may change neither.
       if (state.isOwner) {
         const inBot = isFixedInBot(first);

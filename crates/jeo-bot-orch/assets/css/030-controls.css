@@ -532,6 +532,21 @@ input[role="switch"]:disabled {
   color: var(--text-secondary);
 }
 
+/* Something is on its way. */
+.wait-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 120px;
+  font-size: 15px;
+  color: var(--text-secondary);
+}
+
+.banner-text {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
 /* Form Grids & Creators */
 
 .creator-form {

@@ -26,8 +26,8 @@
       phone_ready_all: "Every device in your Tailscale network can open the sign-in page. Only a device with your code gets in.",
       phone_ready_do: "Connect my phone",
       phone_ready_adopt: "Tailscale already leads to JeoBts at {name}. Nothing changes there, and connected devices stay connected.",
-      phone_public_name: "The name {name} is written into a public list, like the name of every secure website. It cannot be taken back. Nobody can open JeoBts with it.",
-      phone_public_name_tip: "The list is called Certificate Transparency. If the name tells too much, rename this computer in Tailscale first.",
+      phone_public_name: "The name {name} becomes public for good, like the name of every secure website. Nobody can open JeoBts with it.",
+      phone_public_name_tip: "It goes into the public list Certificate Transparency. If the name tells too much, rename this computer in Tailscale first.",
       phone_https_off_title: "One click at Tailscale is missing",
       phone_https_off_text: "Your network does not allow secure addresses yet. Open the page and agree. You need this only once. You can switch off \"Funnel\" there: JeoBts never uses it.",
       phone_https_off_do: "Open the Tailscale page",
@@ -52,7 +52,6 @@
       phone_phone_missing_do: "My phone is ready",
       phone_on_title: "Scan this with your phone",
       phone_connected_title: "{device} is connected",
-      phone_connected_text: "It stays signed in for {days} days. You can close this window.",
       phone_connected_do: "Done",
       phone_connected_more: "Connect another device",
       phone_address_changed_title: "This computer has a new name",
@@ -205,8 +204,8 @@
       phone_ready_all: "Tailscale 네트워크의 모든 기기가 로그인 화면을 열 수 있습니다. 코드를 받은 기기만 들어올 수 있습니다.",
       phone_ready_do: "내 휴대폰 연결",
       phone_ready_adopt: "Tailscale이 이미 {name} 주소로 JeoBts에 연결되어 있습니다. 설정은 바뀌지 않고, 연결된 기기도 그대로입니다.",
-      phone_public_name: "모든 보안 웹사이트처럼 {name} 이름이 공개 목록에 기록됩니다. 되돌릴 수 없습니다. 이 이름만으로는 아무도 JeoBts를 열 수 없습니다.",
-      phone_public_name_tip: "이 목록은 인증서 투명성(Certificate Transparency) 로그입니다. 이름에 알리고 싶지 않은 내용이 있으면 먼저 Tailscale에서 이 컴퓨터의 이름을 바꾸세요.",
+      phone_public_name: "모든 보안 웹사이트처럼 {name} 이름이 공개되고, 되돌릴 수 없습니다. 이 이름만으로는 아무도 JeoBts를 열 수 없습니다.",
+      phone_public_name_tip: "공개 목록인 Certificate Transparency에 기록됩니다. 알리고 싶지 않은 이름이라면 먼저 Tailscale에서 이 컴퓨터의 이름을 바꾸세요.",
       phone_https_off_title: "Tailscale에서 한 번만 허용하면 됩니다",
       phone_https_off_text: "아직 이 네트워크에서 보안 주소를 쓸 수 없습니다. 페이지를 열고 동의하세요. 한 번만 하면 됩니다. 그 페이지의 'Funnel'은 꺼도 됩니다. JeoBts는 쓰지 않습니다.",
       phone_https_off_do: "Tailscale 페이지 열기",
@@ -231,7 +230,6 @@
       phone_phone_missing_do: "휴대폰 준비 완료",
       phone_on_title: "휴대폰으로 스캔하세요",
       phone_connected_title: "{device} 연결됨",
-      phone_connected_text: "{days}일 동안 로그인이 유지됩니다. 이 창을 닫아도 됩니다.",
       phone_connected_do: "완료",
       phone_connected_more: "다른 기기 연결",
       phone_address_changed_title: "이 컴퓨터의 이름이 바뀌었습니다",
@@ -689,11 +687,10 @@
 
   function phoneVars() {
     const data = phoneUi.data || {};
-    const config = hostingUi.data ? hostingUi.data.config : {};
     return {
       version: safeStr(data.version), name: safeStr(data.name), old: safeStr(data.old_name), old_port: safeStr(data.old_port),
       other: withoutScheme(data.other), port: safeStr(data.port), busy: safeStr(data.busy_port), message: safeStr(data.message),
-      device: phoneUi.arrived ? safeStr(phoneUi.arrived.label) : "", days: safeStr(config.device_ttl_days)
+      device: phoneUi.arrived ? safeStr(phoneUi.arrived.label) : ""
     };
   }
 
@@ -706,10 +703,8 @@
 
   /* A sentence, with an "i" at its end when there is more to say. */
   function phoneLine(key, vars, tip) {
-    const line = el("div", "phone-text");
-    line.appendChild(el("span", "", tf(key, vars || {})));
-    if (tip) line.appendChild(infoDot(t("navPhone"), tip));
-    return line;
+    const text = tf(key, vars || {});
+    return tip ? textWithDot("phone-text", text, t("navPhone"), tip) : el("p", "phone-text", text);
   }
 
   function phoneButton(action, className, key, run) {
@@ -837,24 +832,45 @@
     addPortNote(data, vars, add);
   }
 
-  function connectedBlocks(data, vars, add) {
-    add("text", vars.days, function () { return el("p", "phone-text", tf("phone_connected_text", vars)); });
-    if (!data.running_as_service) {
-      const service = hostingUi.data && hostingUi.data.service;
-      add("service", phoneUi.serviceOpen + JSON.stringify(service), function () {
-        const box = el("div", "phone-part");
-        box.appendChild(el("p", "phone-text", t("phoneStops")));
-        if (phoneUi.serviceOpen) serviceNodes(service).forEach(function (node) { box.appendChild(node); });
-        else box.appendChild(makeButton("phone:service", "btn-ghost btn-sm", t("phoneKeepRunning"), function () { phoneUi.serviceOpen = true; redrawPhone(); }));
+  /* The new device stands under its title, and the way out. What else can be done comes after that. */
+  function connectedBlocks(data, add) {
+    const arrived = phoneUi.arrived;
+    const device = (hostingUi.data ? hostingUi.data.devices : []).find(function (item) { return item.id === arrived.id; }) || arrived;
+    add("arrived", hostingUi.revokeAsk + JSON.stringify(device), function () { return buildDeviceList([device]); });
+    add("done", "", function () { return phoneButton("phone:done", "btn-primary", "phone_connected_do", function () { closePopup(); }); });
+    const service = hostingUi.data && hostingUi.data.service;
+    add("next", data.running_as_service + "|" + phoneUi.serviceOpen + JSON.stringify(service), function () {
+      const list = makeLinkList([makeActRow("phone:more", t("phone_connected_more"), newPhoneCode)]);
+      if (data.running_as_service) return list;
+      const keep = makeActRow("phone:service", t("phoneKeepRunning"), function () { phoneUi.serviceOpen = !phoneUi.serviceOpen; redrawPhone(); });
+      keep.setAttribute("aria-expanded", phoneUi.serviceOpen ? "true" : "false");
+      list.appendChild(keep);
+      list.appendChild(explain(keep, t("phoneKeepRunning"), "phoneStops"));
+      if (phoneUi.serviceOpen) {
+        const how = el("div", "phone-part list-part");
+        serviceNodes(service).forEach(function (node) { how.appendChild(node); });
+        list.appendChild(how);
+      }
+      return list;
+    });
+  }
+
+  /* While the state is asked for, the page has the shape that it will most likely have: the code, or the
+     first step. So nothing jumps when the answer is here. */
+  function loadingBlocks(add) {
+    if (!hostingUi.data && !hostingUi.failed) return;
+    if (hostingUi.data && hostingUi.data.config.phone) {
+      add("code", "loading", function () {
+        const box = el("div", "code-box");
+        const holder = el("div", "code-qr is-empty");
+        holder.appendChild(el("span", "spinner"));
+        box.appendChild(holder);
         return box;
       });
+      return;
     }
-    add("done", "", function () {
-      const box = el("div", "phone-actions");
-      box.appendChild(makeButton("phone:done", "btn-primary", t("phone_connected_do"), function () { closePopup(); }));
-      box.appendChild(makeButton("phone:more", "btn-ghost", t("phone_connected_more"), newPhoneCode));
-      return box;
-    });
+    add("art", "", function () { return makeArt("phone", 360, 203); });
+    add("text", "loading", function () { return makeWaitLine(t("hostLoading")); });
   }
 
   /* "29 Jan", and for today only the time when `clock` is asked for. */
@@ -870,7 +886,9 @@
     const row = el("li", "device-row");
     const info = el("div", "device-info");
     info.appendChild(el("span", "device-name", device.label));
-    info.appendChild(el("span", "form-hint", tf("hostLastSeen", { time: phoneDay(device.last_seen_at, true) }) + " · " + tf("hostExpires", { date: phoneDay(device.expires_at) })));
+    // Of a device that has just come only the name is known at first.
+    info.appendChild(el("span", "form-hint", device.expires_at
+      ? tf("hostLastSeen", { time: phoneDay(device.last_seen_at, true) }) + " · " + tf("hostExpires", { date: phoneDay(device.expires_at) }) : t("hostLoading")));
     row.appendChild(info);
     const sure = hostingUi.revokeAsk === device.id;
     const remove = makeButton("device:" + device.id, (sure ? "btn-danger" : "btn-ghost") + " btn-sm", t(sure ? "hostRevokeSure" : "hostRevoke"), function () { revokeDevice(device.id); });
@@ -879,24 +897,25 @@
     return row;
   }
 
+  function buildDeviceList(devices) {
+    const list = el("ul", "device-list");
+    devices.forEach(function (device) { list.appendChild(buildDevice(device)); });
+    return list;
+  }
+
   /* What stays below every state: who may come in, the devices, the other ways, and "off". */
   function phoneFootBlocks(view, data, add) {
     const hosting = hostingUi.data;
-    const isOn = Boolean(hosting && hosting.config.phone) && Boolean(data) && ["working", "stopping", "loading"].indexOf(view) < 0;
+    const isOn = Boolean(hosting && hosting.config.phone) && Boolean(data);
+    const devices = hosting ? hosting.devices.filter(function (device) { return view !== "connected" || device.id !== phoneUi.arrived.id; }) : [];
     if (isOn) {
       const locked = !data.only_me && !data.only_me_possible;
       add("only-me", [data.only_me, locked, hostingUi.tries].join("|"), function () {
         return makeSwitch("phone:only-me", t("phoneOnlyMe"), locked ? "phoneOnlyMeNot" : "phoneOnlyMeTip", data.only_me, switchOnlyMe, locked);
       });
     }
-    if (hosting && hosting.devices.length > 0) {
-      add("devices", hostingUi.revokeAsk + JSON.stringify(hosting.devices), function () {
-        const part = hostingPart("phoneDevices", []);
-        const list = el("ul", "device-list");
-        hosting.devices.forEach(function (device) { list.appendChild(buildDevice(device)); });
-        part.appendChild(list);
-        return part;
-      });
+    if (devices.length > 0) {
+      add("devices", hostingUi.revokeAsk + JSON.stringify(devices), function () { return hostingPart("phoneDevices", [buildDeviceList(devices)]); });
     }
     add("other", "", function () { return makeLinkList([makeLinkRow("phone:other", t("phoneOther"), "", openOtherWays)]); });
     if (isOn) add("off", phoneUi.askOff, buildPhoneOff);
@@ -1053,25 +1072,23 @@
     const title = phoneTitle(view, vars);
     if (phoneUi.title.textContent !== title) phoneUi.title.textContent = title;
     // The head of the popup says it already.
-    phoneUi.title.className = "phone-title" + (view === "ready" || view === "loading" ? " sr-only" : (PHONE_ALARMS.indexOf(view) >= 0 ? " is-alarm" : ""));
+    const isSaid = view === "ready" || (view === "loading" && !(hostingUi.data && hostingUi.data.config.phone));
+    phoneUi.title.className = "phone-title" + (isSaid ? " sr-only" : (PHONE_ALARMS.indexOf(view) >= 0 ? " is-alarm" : ""));
     const blocks = [];
     const add = function (key, sig, build) { blocks.push({ key: key, sig: String(sig), build: build }); };
     if (phoneUi.failed) add("failed", phoneUi.failed, function () { return el("p", "alert-banner is-warn", phoneUi.failed); });
     if (view === "device") deviceBlocks(add);
     else if (view === "elsewhere") add("text", view, function () { return el("p", "phone-text", t("phoneElsewhere")); });
-    else if (view === "loading") { if (!phoneUi.failed) add("text", view, function () { return el("p", "form-hint", t("hostLoading")); }); }
+    else if (view === "loading") { if (!phoneUi.failed) loadingBlocks(add); }
     else if (view === "stopping" || view === "working") {
-      add("text", view, function () {
-        const line = el("div", "phone-working");
-        line.appendChild(el("span", "spinner"));
-        if (view === "working") line.appendChild(el("span", "", t("phone_working_text")));
-        return line;
-      });
-    } else if (view === "connected") connectedBlocks(data, vars, add);
+      add("text", view, function () { return makeWaitLine(view === "working" ? t("phone_working_text") : ""); });
+    } else if (view === "connected") connectedBlocks(data, add);
     else if (view === "phone_missing") phoneMissingBlocks(data, vars, add);
     else if (view === "on") phoneCodeBlocks(data, vars, add);
     else phoneStep(view, data, vars, add);
-    if (state.isOwner) phoneFootBlocks(view, data, add);
+    // What stands below waits until it is known what stands above it.
+    const waits = ["working", "stopping"].indexOf(view) >= 0 || (view === "loading" && !phoneUi.failed);
+    if (state.isOwner && !waits) phoneFootBlocks(view, data, add);
     drawBlocks(phoneUi.body, blocks, title ? phoneUi.title : dom.popupTitle);
   }
 

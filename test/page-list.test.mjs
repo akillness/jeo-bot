@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { BASICS, FakeNode, HANGUL, asset, cssRule, pageConst, pageParts } from "./page-parts.mjs";
 
+/* How the page calls an AI that the server names by its id. */
+const AI_NAMES = ["aiNames", "aiName", "apiName", "agentList", "hasChannelAi", "apiWorks", "isFixedInBot", "shortAiName"];
 /* What draws the soft lists of page "about". */
 const CARDS = [...BASICS, "makeActRow", "makeLossRow", "makeLinkRow", "makeLinkList", "aboutSection"];
 /* What draws page "earlier" in place. */
@@ -92,8 +94,8 @@ test("conversations keep their cards and their places while one of them is used"
 
 test("a channel that will not answer says why and leads to the setting", () => {
   const opened = [];
-  const state = { channelPollDrafts: {}, executor: {}, lang: "en", isOwner: true };
-  const { page, texts } = pageParts([...CARDS, "buildChannelCard", "buildChannelProblem", "buildChannelTimes", "buildChannelMore", "channelWord", "isChannelConnected", "channelProblemText", "isFixedInBot"], {
+  const state = { channelPollDrafts: {}, executor: {}, lang: "en", isOwner: true, agents: null, apiProviders: [] };
+  const { page, texts } = pageParts([...CARDS, "buildChannelCard", "buildChannelProblem", "buildChannelTimes", "buildChannelMore", "channelWord", "isChannelConnected", "channelProblemText", "textWithDot", ...AI_NAMES], {
     state, botName: (slug) => slug, formatTimestamp: (at) => at,
     openBotEditor: (...args) => opened.push(args), openAiSetup: () => opened.push(["ai"])
   });
@@ -104,15 +106,24 @@ test("a channel that will not answer says why and leads to the setting", () => {
     return opened.splice(0)[0];
   };
   const pinned = card(problem("agent_not_allowed", ["codex"]));
-  assert.match(pinned.textContent, /codex/);
+  assert.match(pinned.textContent, /set to Codex/);
   assert.deepEqual(fix(pinned), ["jeo", "mode"]);
+  // When it is known that nothing else is connected, the bot has nothing to be set to.
+  state.agents = { agents: [{ agent: "codex", display_name: "Codex CLI", logged_in: true }, { agent: "claude", display_name: "Claude", logged_in: false }] };
+  const only = card(problem("agent_not_allowed", ["codex"]));
+  assert.match(only.textContent, /set to Codex\./);
+  assert.deepEqual(fix(only), ["ai"]);
+  state.agents.agents[1].logged_in = true;
+  assert.deepEqual(fix(card(problem("agent_not_allowed", ["codex"]))), ["jeo", "mode"]);
   const none = card(problem("no_provider"));
   assert.equal(none.action("channel-fix:news").textContent, texts.channelFixAi);
   assert.deepEqual(fix(none), ["ai"]);
   // With an AI that may answer already connected, connecting one is a dead end.
-  assert.deepEqual(fix(card(problem("routes_not_allowed", ["codex"]))), ["ai"]);
+  const refused = card(problem("routes_not_allowed", ["codex"]));
+  assert.ok(refused.textContent.startsWith(`To answer here, jeo needs another AI than Codex: ${texts.channelAllowedAis}.`), "one sentence, and the button");
+  assert.deepEqual(fix(refused), ["ai"]);
   const chosen = card(problem("routes_not_allowed", ["codex"], ["claude"]));
-  assert.match(chosen.textContent, /Choose claude for this bot/);
+  assert.match(chosen.textContent, /than Codex: Claude\./);
   assert.deepEqual(fix(chosen), ["jeo", "mode"]);
   for (const code of ["webhook_needs_ai", "no_routes"]) {
     const text = card(problem(code, [], ["claude"])).textContent;
@@ -190,20 +201,32 @@ test("changing a bot warns about the channels it answers in, also through a room
       { name: "other", bot_slug: "tok", problems: [problem("tok")] }
     ]
   };
-  const { page } = pageParts([...BASICS, "checkChannelsOf", "getRoomById", "warnAboutChannel", "channelProblemText", "isFixedInBot"], {
-    state, botName: (slug) => slug, loadOrch: async () => {}, showToast: (text) => toasts.push(text)
+  const { page } = pageParts([...BASICS, "checkChannelsOf", "getRoomById", "warnAboutChannel", "channelProblemText", ...AI_NAMES], {
+    state: Object.assign(state, { agents: null, apiProviders: [] }), botName: (slug) => slug, loadOrch: async () => {}, showToast: (text) => toasts.push(text)
   });
   await page.checkChannelsOf("helper");
   assert.equal(toasts.length, 1);
-  assert.match(toasts[0], /^news: helper cannot.*Also not ready here: ops/);
+  assert.match(toasts[0], /^news: helper is set to Codex\..*Also not ready here: ops/);
   // Now ops is repaired, but helper still cannot answer.
   toasts.length = 0;
   state.channels[0].problems.shift();
   await page.checkChannelsOf("ops");
-  assert.match(toasts[0], /^news: helper cannot/);
+  assert.match(toasts[0], /^news: helper is set to Codex/);
   toasts.length = 0;
   await page.checkChannelsOf("nubi");
   assert.deepEqual(toasts, []);
+});
+
+test("the form for an own bot waits for the starter bots above it", () => {
+  const dom = { starterBots: new FakeNode("div"), botCreateForm: new FakeNode("form") };
+  const teamUi = { page: null, loadError: "" };
+  const { page, texts } = pageParts([...BASICS, "renderNewBot", "makeWaitLine"], { dom, teamUi, renderedSigs: new Map(), renderStarterBots: () => page.clearNode(dom.starterBots) });
+  const draw = () => { page.renderNewBot(); return [dom.starterBots.textContent, dom.botCreateForm.hidden]; };
+  assert.deepEqual([draw(), draw()], [[texts.teamLoading, true], [texts.teamLoading, true]]);
+  teamUi.loadError = "no answer";
+  assert.deepEqual(draw(), ["", false], "without the starter bots it can be used all the same");
+  Object.assign(teamUi, { page: {}, loadError: "" });
+  assert.deepEqual(draw(), ["", false]);
 });
 
 test("a slug that cannot be used is explained at its field", async () => {
@@ -400,6 +423,33 @@ test("what the server would refuse is said at its field, and a token is not sent
   assert.deepEqual(await says({ ccName: "ops", ccBot: "" }), ["ccBot", texts.noBotErr]);
 });
 
+test("after a connection is saved there is one message: that it works, or what is missing", async () => {
+  const names = ["ccName", "ccBot", "ccRoom", "ccChannelId", "ccWebhookEnv", "ccTokenEnv", "ccSigningEnv", "ccPubkeyEnv", "ccAllowedChannels", "ccAllowedUsers", "ccRequireMention"];
+  const dom = Object.fromEntries(names.map((id) => [id, Object.assign(new FakeNode("input"), { id, value: "" })]));
+  Object.assign(dom, { channelCreateForm: Object.assign(new FakeNode("form"), { elements: [], reset() {} }), channelCreateSubmit: new FakeNode("button") });
+  const state = { channelCreateKind: "slack", editingChannelName: null };
+  const done = [];
+  let page_ = "newchannel";
+  let env = {};
+  const { page, texts } = pageParts([...BASICS, "saveChannel", "isChannelConnected", "chatKey"], {
+    state, dom, wrongChannelField: () => null, parseCsv: () => [], apiFetch: async () => ({ ok: true, status: 201, data: {} }), isPage: (name) => name === page_, backPopup: () => { page_ = "about"; },
+    loadOrch: async () => {}, findChannel: () => ({ name: "ops", channel_id: "C1", env_status: env, problems: [] }),
+    showToast: (text) => done.push(text), openChat: (key) => { page_ = ""; done.push(`chat ${key}`); }, openPopup: (name, arg) => done.push(`page ${name} ${arg ?? ""}`)
+  });
+  const save = async (editing, value) => {
+    Object.assign(state, { editingChannelName: editing });
+    page_ = "newchannel";
+    dom.ccName.value = "ops";
+    env = value;
+    await page.saveChannel({ preventDefault() {} });
+    return done.splice(0);
+  };
+  assert.deepEqual(await save(null, { token_env_set: true }), [`${texts.channelToastSaved}ops`, "chat channel:ops"]);
+  assert.deepEqual(await save(null, {}), ["chat channel:ops", "page about "], "its page says what is missing");
+  assert.deepEqual(await save("ops", { token_env_set: true }), [`${texts.channelToastSaved}ops`]);
+  assert.deepEqual(await save("ops", {}), [], "the page below says it already");
+});
+
 test("a bot that a channel still needs stays, and which channel it is stands there", async () => {
   const toasts = [];
   const state = { bots: [{ slug: "bot" }], channels: [{ name: "news", kind: "slack", bot_slug: "bot" }, { name: "ops", kind: "discord", bot_slug: "jeo" }], pendingConfirmKey: "del_bot:bot" };
@@ -476,7 +526,7 @@ test("the search finds names, titles and messages, and the kinds choose among th
   };
   const world = { state, ...HANGUL_PARTS, listFilter: "all", botName: (slug) => slug, getSessionById: () => null, getActiveSession: () => null };
   const names = ["safeStr", "chatKey", "rowsToShow", "foundRows", "foundInGroup", "foundPiece", "searchRule", "openEnd", "storedArchive", "newestFirst", "kindOfRow", "sessionRow", "plainLine", "getRoomById", "channelTitle", "kindLabel", "sessionOfRoom"];
-  const { page, texts } = pageParts(names, world);
+  const { page } = pageParts(names, world);
   const all = [
     { key: "bot:jeo", kind: "bot", name: "Jeo", more: "jeo", text: "", open: "bot:jeo" }, { key: "room:r1", kind: "room", name: "Trip", more: "jeo", text: "Nubi: pack the tent", open: "room:r1" },
     { key: "channel:ops", kind: "slack", name: "Slack #ops", more: "jeo", text: "", open: "channel:ops" }
@@ -490,8 +540,8 @@ test("the search finds names, titles and messages, and the kinds choose among th
     return page.rowsToShow(all, messages, query).map((row) => [row.open, row.name, row.text, row.message ?? ""].join("|"));
   };
   assert.equal(find("").length, 3);
-  assert.deepEqual(find("release"), ["s2|Other|jeo: The release is on Friday, right after lunch|turn:2", "s1|Release questions|jeo|"]);
-  assert.deepEqual(find("tent"), ["room:r1|Trip|Nubi: pack the tent|", `bot:jeo|${texts.firstChat}|jeo: Is the tent dry?|turn:1`]);
+  assert.deepEqual(find("release"), ["s2|jeo|The release is on Friday, right after lunch|turn:2", "s1|jeo|Release questions|"]);
+  assert.deepEqual(find("tent"), ["room:r1|Trip|Nubi: pack the tent|", "bot:jeo|jeo|Is the tent dry?|turn:1"], "whose conversation it is stands first");
   assert.deepEqual(find("zebra"), []);
   assert.deepEqual([find("", "bots").length, find("", "groups").length, find("", "channels").length], [1, 1, 1]);
   assert.deepEqual(find("release", "groups"), []);
@@ -660,7 +710,7 @@ test("the page of earlier conversations has no English words left in Korean, and
   const archived = () => dom.sessionsFilterBar.action("session-filter:archived").all((n) => n.className === "filter-tab-count").map((n) => n.textContent);
   page.renderSessionsView();
   const shown = dom.sessionsGrid.all(() => true).flatMap((n) => [n.text, n.placeholder ?? "", n.getAttribute("aria-label") ?? ""]).join("|");
-  assert.match(shown, /회의.*잠시 멈춤.*회의실 · 요청 7건.*더 보기: 회의.*재개.*보관.*삭제/s);
+  assert.match(shown, /회의실.*잠시 멈춤.*회의 · 요청 7건.*더 보기: 회의.*재개.*보관.*삭제/s);
   assert.doesNotMatch(shown, /[A-Za-z]/);
   assert.deepEqual(archived(), []);
   state.archivedSessionsLoaded = true;
@@ -735,12 +785,19 @@ test("Settings counts a channel as connected only when its bot can hear and answ
 test("Look goes to the question, and never loses the focus", () => {
   const card = new FakeNode("div");
   const promptInput = new FakeNode("textarea");
+  const seen = [];
+  card.scrollIntoView = ({ block }) => seen.push(`card ${block}`);
   let inside = card;
-  const turn = { getAttribute: () => "turn:7", scrollIntoView() {}, querySelector: () => inside };
-  const { page } = pageParts(["showMessage"], { dom: { threadList: { children: [turn] }, promptInput }, isNarrow: () => false });
+  const turn = { getAttribute: () => "turn:7", scrollIntoView: ({ block }) => seen.push(`turn ${block}`), querySelector: () => inside, offsetHeight: 300 };
+  const { page } = pageParts(["showMessage"], { dom: { threadList: { children: [turn] }, threadScroll: { clientHeight: 500 }, promptInput }, isNarrow: () => false });
   page.showMessage("turn:7");
   assert.equal(FakeNode.focused, card);
+  // Of a question that is higher than the window the beginning is shown, not its middle.
+  card.offsetHeight = 900;
+  page.showMessage("turn:7");
   inside = null;
+  page.showMessage("turn:7");
+  assert.deepEqual(seen, ["card center", "card start", "turn center"]);
   for (const id of ["turn:7", "turn:9"]) {
     FakeNode.focused = null;
     page.showMessage(id);

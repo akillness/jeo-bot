@@ -37,8 +37,7 @@
   font-size: 13.5px;
 }
 
-/* The "i" stands in the line, right after the last word. */
-.phone-text .info {
+.phone-text > .info {
   vertical-align: middle;
 }
 
@@ -73,13 +72,9 @@
   align-self: stretch;
 }
 
-.phone-working {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 120px;
-  font-size: 15px;
-  color: var(--text-secondary);
+/* What an open row of a list shows. */
+.list-part {
+  padding: 0 14px 14px;
 }
 
 .code-qr.is-empty {

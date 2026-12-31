@@ -98,7 +98,21 @@
   }
 
   function makeAllRow(chat) {
-    return makeLinkRow("about-all", tf("aboutAll", { n: countEarlier(chat.row) }), "", function () { openPopup("earlier", chat.row); });
+    return makeLinkRow("about-all", t("aboutAll"), "", function () { openPopup("earlier", chat.row); });
+  }
+
+  /* The others with this bot that the page shows, and whether there are more: older or archived ones. */
+  function otherSessions(chat) {
+    const mine = sessionsOfBot(chat.bot);
+    const others = mine.filter(function (s) { return String(s.id) !== chat.key; });
+    return { shown: others.slice(0, 5), hasMore: others.length > 5 || countEarlier(chat.row) > mine.length };
+  }
+
+  /* When the first conversation was used last. It is not stored as one, so its messages have to tell. */
+  function firstChatTime(slug) {
+    const key = chatKey("bot", slug);
+    const last = loadedMessages().find(function (item) { return item.key === key; });
+    return last ? last.at : "";
   }
 
   function buildEarlier(chat) {
@@ -106,11 +120,12 @@
     const first = makeLinkRow("about-new", t("newChat"), "", function () { startNewChat(chat.bot); });
     first.insertBefore(makeSvgIcon("pencil", "is-sm"), first.firstChild);
     const list = makeLinkList([first]);
-    if (chat.key !== chatKey("bot", chat.bot)) list.appendChild(makeLinkRow("about-first", t("firstChat"), "", go(chatKey("bot", chat.bot))));
-    sessionsOfBot(chat.bot).filter(function (s) { return String(s.id) !== chat.key; }).slice(0, 5).forEach(function (s) {
+    if (chat.key !== chatKey("bot", chat.bot)) list.appendChild(makeLinkRow("about-first", t("firstChat"), rowTime(firstChatTime(chat.bot)), go(chatKey("bot", chat.bot))));
+    const others = otherSessions(chat);
+    others.shown.forEach(function (s) {
       list.appendChild(makeLinkRow("about-chat:" + s.id, safeStr(s.title), rowTime(s.updated_at), go(String(s.id))));
     });
-    if (countEarlier(chat.row) > 0) list.appendChild(makeAllRow(chat));
+    if (others.hasMore) list.appendChild(makeAllRow(chat));
     return list;
   }
 
@@ -161,7 +176,7 @@
     if (chat.kind === "bot") {
       const bot = findBot(chat.bot);
       const live = teamUi.live;
-      parts.push(["earlier", [chat.key, sessionsOfBot(chat.bot), countEarlier(chat.row)], function () { return aboutSection(t("aboutEarlier"), [buildEarlier(chat)]); }]);
+      parts.push(["earlier", [chat.key, otherSessions(chat), firstChatTime(chat.bot)], function () { return aboutSection(t("aboutEarlier"), [buildEarlier(chat)]); }]);
       here();
       const history = historyOf(chat.key);
       if (chat.key === chatKey("bot", chat.bot) && history.tasks.size + history.runs.size > 0) {
@@ -176,7 +191,7 @@
       here();
     } else {
       const ch = chat.channel;
-      if (ch) parts.push(["channel", [ch, confirm, getRoomById(ch.room_id)], function () { return aboutSection(t("aboutChannel"), [buildChannelCard(ch)]); }]);
+      if (ch) parts.push(["channel", [ch, confirm, getRoomById(ch.room_id), ch.problems.length > 0 && [channelProblemText(ch.problems), isFixedInBot(ch.problems[0])]], function () { return aboutSection(t("aboutChannel"), [buildChannelCard(ch)]); }]);
       here();
     }
     // A group or a channel has one conversation. There are more when it was archived, or for single threads.
@@ -225,6 +240,8 @@
       loadOrch();
       loadArchivedSessions();
       loadTeam();
+      // What a channel needs names the AIs.
+      loadProviders(false).then(function () { if (isPage("about")) scheduleRender({ page: true }); });
     },
     draw: renderAbout
   };

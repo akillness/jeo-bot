@@ -62,6 +62,18 @@
     return both;
   }
 
+  /* A sentence with an "i" at its end. The last words and the "i" stay on one line: alone it would belong to
+     nothing. */
+  function textWithDot(className, text, nameText, key, vars) {
+    const line = el("div", className);
+    const words = text.split(" ");
+    const end = el("span", "text-end", words.splice(-3).join(" "));
+    end.appendChild(infoDot(nameText, key, vars));
+    line.appendChild(el("span", "", words.length > 0 ? words.join(" ") + " " : ""));
+    line.appendChild(end);
+    return line;
+  }
+
   function staysVisible(key) {
     return STAYS.has(key) || STAYS_LIKE.test(key);
   }
@@ -78,11 +90,28 @@
     return made;
   }
 
-  /* A browser that cannot place the bubble beside its button shows a box above the message field,
-     or at the top when the button is down there. */
+  /* The bubble stands above its button. It stands below when it would cover the head of the page there, or
+     the heading that its word belongs to. A browser that cannot place it beside its button shows a box
+     above the message field, or below the head of the page when the button is down there. */
   function placeBubble(button, bubble) {
-    if (window.CSS && CSS.supports && CSS.supports("position-area", "top")) return;
-    bubble.classList.toggle("is-high", button.getBoundingClientRect().top > window.innerHeight / 2);
+    bubble.classList.add("is-measured");
+    const height = bubble.offsetHeight + 16;
+    bubble.classList.remove("is-measured");
+    const at = button.getBoundingClientRect();
+    if (!(window.CSS && CSS.supports && CSS.supports("position-area", "top"))) {
+      bubble.classList.toggle("is-high", at.bottom > window.innerHeight - 84 - height);
+      return;
+    }
+    const isInHead = Boolean(button.closest(".popup-head, .list-head"));
+    const page = button.closest(".popup-page");
+    const ends = page ? [dom.popupBody.getBoundingClientRect().top] : [0];
+    if (page) {
+      page.querySelectorAll("h3, .menu-group-title").forEach(function (heading) {
+        const end = heading.getBoundingClientRect().bottom;
+        if (end > 0 && end <= at.top + at.height / 2) ends.push(end);
+      });
+    }
+    bubble.classList.toggle("is-below", isInHead || at.top - height < Math.max.apply(null, ends));
   }
 
   function openBubble() {

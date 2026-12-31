@@ -290,6 +290,19 @@
   min-width: 0;
 }
 
+/* The "i" of a sentence stays on the line of its last words. */
+.text-end {
+  white-space: nowrap;
+}
+
+.text-end .info {
+  vertical-align: middle;
+}
+
+.text-end .tip {
+  white-space: normal;
+}
+
 /* The name of a field or a switch, and its "i" beside it. */
 .field-name {
   position: relative;
@@ -348,8 +361,14 @@
   overflow: visible;
 }
 
-/* Above its button, or below when there is no room. All of it stands in here: a browser that knows only
-   a part of these rules would put the bubble far away. */
+/* Shown for a moment only to know its height. */
+.tip.is-measured {
+  display: block;
+  visibility: hidden;
+}
+
+/* Above its button, or below when something would be covered there that has to be seen. All of it stands
+   in here: a browser that knows only a part of these rules would put the bubble far away. */
 @supports (position-area: top) {
   .info:has(+ .tip:popover-open) {
     anchor-name: --tip;
@@ -361,6 +380,10 @@
     justify-self: anchor-center;
     position-try-fallbacks: flip-block;
     position-visibility: anchors-visible;
+  }
+
+  .tip.is-below {
+    position-area: bottom span-all;
   }
 
   /* The tail: a square on its corner, half behind the bubble. It has its own place beside the button and
@@ -382,8 +405,8 @@
   }
 }
 
-/* Older iPhones cannot place it beside its button: a box above the message field, or at the top when the
-   button is in the lower half. */
+/* Older iPhones cannot place it beside its button: a box above the message field, or below the head of the
+   page when the button is down there. */
 @supports not (position-area: top) {
   .tip {
     inset: auto 12px calc(84px + env(safe-area-inset-bottom)) 12px;
@@ -395,6 +418,19 @@
 
   .tip.is-high {
     inset: calc(12px + env(safe-area-inset-top)) 12px auto 12px;
+  }
+
+  .popup[data-size="page"] .tip.is-high {
+    top: calc(96px + env(safe-area-inset-top));
+  }
+
+  @media (min-width: 1024px) {
+    /* On the popup, which stands at the right edge. */
+    .popup[data-size="page"] .tip {
+      left: auto;
+      right: 24px;
+      width: 420px;
+    }
   }
 }
 
@@ -409,6 +445,8 @@
   inset: 100% 0 auto;
   z-index: 5;
   width: auto;
+  /* The row beside a short word is narrow. */
+  min-width: 220px;
   margin: 4px 0;
 }
 

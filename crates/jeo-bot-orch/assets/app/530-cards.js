@@ -87,8 +87,11 @@
   function earlierRow(s) {
     const count = s.task_count > 0 ? tf("aboutTasks", { n: s.task_count }) : "";
     const row = sessionRow(s, "");
-    // On the page of one bot its name stands in the title.
-    if (count) row.text = (topLayer() || {}).arg ? count : row.text + " · " + count;
+    if ((topLayer() || {}).arg) {
+      // On the page of one bot, group or channel its name stands in the title.
+      if (row.text === safeStr(s.title)) row.name = row.text;
+      row.text = count;
+    } else if (count) row.text += " · " + count;
     row.key = "earlier:" + s.id;
     row.clock = rowTime(s.updated_at);
     row.paused = s.status === "paused";
