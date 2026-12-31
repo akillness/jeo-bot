@@ -182,7 +182,6 @@ fn resolve_repo_root(repo_dir: &Path) -> Result<PathBuf, String> {
 
 const MAX_SUBMODULE_DEPTH: u8 = 4;
 const MAX_GITMODULES_BYTES: u64 = 1_048_576;
-const MAX_SHARED_INDEX_FILES: usize = 16;
 
 fn validate_submodule_rel_path(rel: &str) -> Result<(), String> {
     if rel.is_empty()
@@ -1054,6 +1053,26 @@ pub fn worktree_remove(
     }
 
     let repo_root = PathBuf::from(&wt.repo_root);
+    if wt_path.is_dir() {
+        // R4-L5: Never remove a locked worktree on a single `--force` (matching git & Pass 3).
+        if let Ok((_canon_wt, wt_git_dir, _common_dir)) = resolve_git_dirs_no_symlinks(&wt_path) {
+            let lock_file = wt_git_dir.join("locked");
+            if fs::symlink_metadata(&lock_file).is_ok() {
+                let reason = fs::read(&lock_file)
+                    .ok()
+                    .map(|b| {
+                        let cap = b.len().min(512);
+                        String::from_utf8_lossy(&b[..cap]).trim().to_string()
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "locked".to_string());
+                return Err(format!(
+                    "refusing to remove locked worktree '{}' ({reason}); unlock it first with `git worktree unlock`",
+                    wt.name
+                ));
+            }
+        }
+    }
     let archive_hook = if run_archive_hook && wt_path.is_dir() {
         match load_repo_hook_config(&repo_root).map_err(|e| e.to_string())? {
             Some(cfg) => match cfg.archive_command {
@@ -1075,20 +1094,10 @@ pub fn worktree_remove(
     };
 
     if wt_path.exists() {
-        // R2-H1: `dirty` and `live_workers` were already checked safely above via SanitizedGitDir.
-        // Pass `--force` and run with `safe_git_cmd` so git never executes filters/fsmonitor during remove.
-        let args = if force {
-            vec![
-                "worktree",
-                "remove",
-                "--force",
-                "--force",
-                "--",
-                &wt.worktree_path,
-            ]
-        } else {
-            vec!["worktree", "remove", "--force", "--", &wt.worktree_path]
-        };
+        // R2-H1 + R4-L5: `dirty`, `live_workers`, submodules, and `locked` were already checked
+        // safely above via SanitizedGitDir. Pass a single `--force` under `safe_git_cmd` so git
+        // never executes filters/fsmonitor during remove and never bypasses worktree locks.
+        let args = vec!["worktree", "remove", "--force", "--", &wt.worktree_path];
         let rm_out = safe_git_cmd(&repo_root, &args)?;
         if !rm_out.status.success() {
             return Err(format!(
@@ -1527,9 +1536,34 @@ fn parse_safe_eol(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// R2-H1 + R2-M5 + R2-L1 + R3-L1: Generates a minimal config containing ONLY allow-listed
+fn default_global_git_configs() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let xdg_cfg = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+    if let Some(xdg) = xdg_cfg {
+        out.push(xdg.join("git").join("config"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        out.push(PathBuf::from(home).join(".gitconfig"));
+    }
+    out
+}
+
+/// R2-H1 + R2-M5 + R2-L1 + R3-L1 + R4-L3: Generates a minimal config containing ONLY allow-listed
 /// non-executable format keys parsed in pure Rust (never invoking `git config` on untrusted files).
+/// Reads only `core.autocrlf` and `core.eol` from non-symlink global git config as fallback.
 fn build_safe_git_config(common_dir: &Path, git_dir: &Path) -> Result<String, String> {
+    let globals = default_global_git_configs();
+    build_safe_git_config_with_globals(common_dir, git_dir, &globals)
+}
+
+fn build_safe_git_config_with_globals(
+    common_dir: &Path,
+    git_dir: &Path,
+    global_cfgs: &[PathBuf],
+) -> Result<String, String> {
     let cfg_path = common_dir.join("config");
     reject_if_symlink(&cfg_path, "config")?;
     let mut filemode: Option<&'static str> = None;
@@ -1543,6 +1577,7 @@ fn build_safe_git_config(common_dir: &Path, git_dir: &Path) -> Result<String, St
     let mut refstorage: Option<&'static str> = None;
 
     let parse_file = |path: &Path,
+                      global_crlf_only: bool,
                       allow_extensions: bool,
                       filemode: &mut Option<&'static str>,
                       ignorecase: &mut Option<&'static str>,
@@ -1557,7 +1592,14 @@ fn build_safe_git_config(common_dir: &Path, git_dir: &Path) -> Result<String, St
         let meta =
             fs::symlink_metadata(path).map_err(|e| format!("failed to stat git config: {e}"))?;
         if meta.file_type().is_symlink() {
-            return Err("refusing symlinked git config".into());
+            return if global_crlf_only {
+                Ok(())
+            } else {
+                Err("refusing symlinked git config".into())
+            };
+        }
+        if !meta.is_file() {
+            return Ok(());
         }
         let file = fs::File::open(path).map_err(|e| format!("failed to open git config: {e}"))?;
         let reader = BufReader::new(file.take(GIT_SNAP_MAX_CONFIG_BYTES));
@@ -1592,6 +1634,22 @@ fn build_safe_git_config(common_dir: &Path, git_dir: &Path) -> Result<String, St
             };
             let key = k_raw.trim().to_ascii_lowercase();
             let val_clean = strip_git_cfg_inline_comment(v_raw).trim_matches('"');
+            if global_crlf_only {
+                match (section.as_str(), key.as_str()) {
+                    ("core", "autocrlf") => {
+                        if let Some(v) = parse_safe_autocrlf(val_clean) {
+                            *autocrlf = Some(v);
+                        }
+                    }
+                    ("core", "eol") => {
+                        if let Some(v) = parse_safe_eol(val_clean) {
+                            *eol = Some(v);
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             match (section.as_str(), key.as_str()) {
                 ("core", "filemode") => *filemode = parse_safe_bool(val_clean),
                 ("core", "ignorecase") => *ignorecase = parse_safe_bool(val_clean),
@@ -1622,9 +1680,29 @@ fn build_safe_git_config(common_dir: &Path, git_dir: &Path) -> Result<String, St
         Ok(())
     };
 
+    for gpath in global_cfgs {
+        if fs::symlink_metadata(gpath).is_ok() {
+            let _ = parse_file(
+                gpath,
+                true,
+                false,
+                &mut filemode,
+                &mut ignorecase,
+                &mut precompose,
+                &mut autocrlf,
+                &mut eol,
+                &mut splitindex,
+                &mut worktree_cfg_enabled,
+                &mut objectformat,
+                &mut refstorage,
+            );
+        }
+    }
+
     if cfg_path.is_file() {
         parse_file(
             &cfg_path,
+            false,
             true,
             &mut filemode,
             &mut ignorecase,
@@ -1643,6 +1721,7 @@ fn build_safe_git_config(common_dir: &Path, git_dir: &Path) -> Result<String, St
         if wt_cfg.is_file() {
             parse_file(
                 &wt_cfg,
+                false,
                 false,
                 &mut filemode,
                 &mut ignorecase,
@@ -1693,7 +1772,115 @@ fn build_safe_git_config(common_dir: &Path, git_dir: &Path) -> Result<String, St
     Ok(out)
 }
 
+/// R4-L4: Pure-Rust parser for Git binary index (`DIRC` v2/v3/v4) `link` extension.
+/// Returns `Ok(Some("sharedindex.<hex>"))` for the exact active shared index file referenced by `index`.
+fn parse_git_index_shared_link(data: &[u8], hash_len: usize) -> Result<Option<String>, String> {
+    if data.len() < 12 || &data[..4] != b"DIRC" {
+        return Ok(None);
+    }
+    let version = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    if !matches!(version, 2..=4) {
+        return Ok(None);
+    }
+    let entry_count = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+    let mut pos = 12usize;
+    let fixed_len = 40usize
+        .checked_add(hash_len)
+        .and_then(|v| v.checked_add(2))
+        .ok_or_else(|| "invalid git index hash length".to_string())?;
+    for _ in 0..entry_count {
+        let entry_start = pos;
+        let Some(flags_end) = pos.checked_add(fixed_len) else {
+            return Err("truncated git index entry".into());
+        };
+        if flags_end > data.len() {
+            return Err("truncated git index entry".into());
+        }
+        let flags = u16::from_be_bytes([data[flags_end - 2], data[flags_end - 1]]);
+        pos = flags_end;
+        if version >= 3 && (flags & 0x4000) != 0 {
+            if pos + 2 > data.len() {
+                return Err("truncated git index extended flags".into());
+            }
+            pos += 2;
+        }
+        if version == 4 {
+            // Skip Git variable-length prefix-compression offset
+            let Some(&first) = data.get(pos) else {
+                return Err("truncated git index v4 prefix length".into());
+            };
+            pos += 1;
+            let mut b = first;
+            while (b & 0x80) != 0 {
+                let Some(&next) = data.get(pos) else {
+                    return Err("truncated git index v4 prefix length".into());
+                };
+                pos += 1;
+                b = next;
+            }
+        }
+        let Some(nul_rel) = data[pos..].iter().position(|&b| b == 0) else {
+            return Err("unterminated git index path".into());
+        };
+        pos += nul_rel + 1;
+        if version < 4 {
+            let entry_len = pos - entry_start;
+            let pad = (8 - (entry_len % 8)) % 8;
+            pos = pos
+                .checked_add(pad)
+                .ok_or_else(|| "git index padding overflow".to_string())?;
+            if pos > data.len() {
+                return Err("truncated git index padding".into());
+            }
+        }
+    }
+    // Walk index extensions until `link` signature (stop before trailing index checksum).
+    let limit = data.len().saturating_sub(hash_len);
+    while pos.saturating_add(8) <= limit {
+        let sig = &data[pos..pos + 4];
+        if sig.iter().any(|&b| !b.is_ascii_alphabetic()) {
+            break;
+        }
+        let ext_size =
+            u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+                as usize;
+        let ext_start = pos + 8;
+        let Some(ext_end) = ext_start.checked_add(ext_size) else {
+            return Err("git index extension size overflow".into());
+        };
+        if ext_end > limit {
+            return Err("truncated git index extension".into());
+        }
+        if sig == b"link" {
+            if ext_size < hash_len {
+                return Err("truncated git index link extension".into());
+            }
+            let oid = &data[ext_start..ext_start + hash_len];
+            if oid.iter().all(|&b| b == 0) {
+                return Ok(None);
+            }
+            let mut hex = String::with_capacity(hash_len * 2);
+            for &byte in oid {
+                hex.push_str(&format!("{byte:02x}"));
+            }
+            return Ok(Some(format!("sharedindex.{hex}")));
+        }
+        pos = ext_end;
+    }
+    Ok(None)
+}
+
 fn copy_regular_capped(src: &Path, dst: &Path, max_bytes: u64, label: &str) -> Result<(), String> {
+    let _ = copy_regular_capped_bytes(src, dst, max_bytes, label)?;
+    Ok(())
+}
+
+fn copy_regular_capped_bytes(
+    src: &Path,
+    dst: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
     let meta = fs::symlink_metadata(src).map_err(|e| format!("failed to stat git {label}: {e}"))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(format!("refusing non-regular or symlinked git {label}"));
@@ -1727,7 +1914,7 @@ fn copy_regular_capped(src: &Path, dst: &Path, max_bytes: u64, label: &str) -> R
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o600));
     }
-    Ok(())
+    Ok(buf)
 }
 
 fn link_git_entry(src: &Path, dst: &Path, label: &str) -> Result<(), String> {
@@ -1792,48 +1979,34 @@ fn build_sanitized_git_dir(
     )?;
     let idx_src = git_dir.join("index");
     if fs::symlink_metadata(&idx_src).is_ok() {
-        copy_regular_capped(
+        let idx_bytes = copy_regular_capped_bytes(
             &idx_src,
             &guard.dir.join("index"),
             GIT_SNAP_MAX_INDEX_BYTES,
             "index",
         )?;
-        // R3-L2: Copy split-index `sharedindex.*` files so split-index repos inspect cleanly.
-        let mut copied_shared: BTreeSet<String> = BTreeSet::new();
-        let mut scan_dirs = vec![git_dir];
-        if common_dir != git_dir {
-            scan_dirs.push(common_dir);
-        }
-        for sdir in scan_dirs {
-            if let Ok(entries) = fs::read_dir(sdir) {
-                for ent in entries.flatten() {
-                    if copied_shared.len() >= MAX_SHARED_INDEX_FILES {
-                        break;
-                    }
-                    let fname_os = ent.file_name();
-                    let Some(fname) = fname_os.to_str() else {
-                        continue;
-                    };
-                    let Some(suffix) = fname.strip_prefix("sharedindex.") else {
-                        continue;
-                    };
-                    if suffix.is_empty()
-                        || !suffix
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                        || copied_shared.contains(fname)
-                    {
-                        continue;
-                    }
-                    copy_regular_capped(
-                        &ent.path(),
-                        &guard.dir.join(fname),
-                        GIT_SNAP_MAX_INDEX_BYTES,
-                        "sharedindex",
-                    )?;
-                    copied_shared.insert(fname.to_string());
-                }
-            }
+        // R4-L4: Copy the exact `sharedindex.<hex>` named by the index binary `link` extension
+        // (no arbitrary 16-file directory scan limit).
+        let hash_len = if safe_cfg.contains("objectformat = sha256") {
+            32
+        } else {
+            20
+        };
+        if let Some(shared_fname) = parse_git_index_shared_link(&idx_bytes, hash_len)? {
+            let primary = git_dir.join(&shared_fname);
+            let src = if fs::symlink_metadata(&primary).is_ok() {
+                primary
+            } else if common_dir != git_dir {
+                common_dir.join(&shared_fname)
+            } else {
+                primary
+            };
+            copy_regular_capped(
+                &src,
+                &guard.dir.join(&shared_fname),
+                GIT_SNAP_MAX_INDEX_BYTES,
+                "sharedindex",
+            )?;
         }
     }
 
@@ -3213,6 +3386,140 @@ mod tests {
             !hook_canary.exists(),
             "R3-L3 reference-transaction hook executed!"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r4_l3_l4_l5_global_autocrlf_41_sharedindex_and_locked_worktree() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-wt-r4-{}-{}",
+            std::process::id(),
+            random_hex(4).unwrap()
+        ));
+        let jhome = base.join("jhome");
+        let fake_global = base.join("global.gitconfig");
+        let repo_g = base.join("repo_global");
+        let repo_sp = base.join("repo_split41");
+        let repo_lk = base.join("repo_locked");
+        for d in [&jhome, &repo_g, &repo_sp, &repo_lk] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let home = BotHome::new(jhome.clone());
+        home.init().unwrap();
+
+        let run_g = |dir: &Path, args: &[&str]| {
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        };
+        let init_repo = |dir: &Path| {
+            run_g(dir, &["init", "-b", "main"]);
+            run_g(dir, &["config", "user.email", "t@e.invalid"]);
+            run_g(dir, &["config", "user.name", "T"]);
+        };
+
+        // 1. R4-L3: pure-Rust global gitconfig fallback reads only core.autocrlf & core.eol
+        init_repo(&repo_g);
+        fs::write(
+            &fake_global,
+            "[core]\n\tautocrlf = true\n\teol = crlf\n\tfsmonitor = /bin/false\n[filter \"evil\"]\n\tclean = /bin/false\n",
+        )
+        .unwrap();
+        let safe_cfg = build_safe_git_config_with_globals(
+            &repo_g.join(".git"),
+            &repo_g.join(".git"),
+            &[fake_global],
+        )
+        .unwrap();
+        assert!(safe_cfg.contains("autocrlf = true"), "cfg:\n{safe_cfg}");
+        assert!(safe_cfg.contains("eol = crlf"), "cfg:\n{safe_cfg}");
+        assert!(!safe_cfg.contains("fsmonitor") && !safe_cfg.contains("filter"));
+
+        // 2. R4-L4: split-index with 41 sharedindex.* files (40 decoy files sorting before active)
+        init_repo(&repo_sp);
+        fs::write(repo_sp.join("f.txt"), "hello\n").unwrap();
+        run_g(&repo_sp, &["add", "."]);
+        run_g(&repo_sp, &["commit", "-m", "init"]);
+        run_g(&repo_sp, &["update-index", "--split-index"]);
+        let c_sp = worktree_create(
+            &home,
+            &WorktreeCreateRequest {
+                name: "r4-sp41".into(),
+                repo_dir: repo_sp.clone(),
+                managed_root: None,
+                branch: None,
+                base_branch: None,
+                placement: WorktreePlacement::NewChild,
+                parent_worktree_id: None,
+                bot_slug: None,
+                setup_mode: WorktreeSetupMode::Skip,
+            },
+        )
+        .unwrap();
+        let wt_sp = PathBuf::from(&c_sp.worktree.worktree_path);
+        run_g(&wt_sp, &["update-index", "--split-index"]);
+        let (_cw, wt_gd, _cd) = resolve_git_dirs_no_symlinks(&wt_sp).unwrap();
+        for idx in 0..40u8 {
+            let fake_hex = format!("00000000000000000000000000000000000000{idx:02x}");
+            fs::write(wt_gd.join(format!("sharedindex.{fake_hex}")), b"decoy").unwrap();
+        }
+        let listed_sp = worktree_list(&home, Some(&repo_sp)).unwrap();
+        let sp_ent = listed_sp
+            .iter()
+            .find(|e| e.managed.as_ref().is_some_and(|m| m.id == c_sp.worktree.id))
+            .unwrap();
+        assert!(!sp_ent.dirty, "R4-L4 41-sharedindex wt must be clean");
+        let _ = worktree_diff(&home, &c_sp.worktree.id, None).unwrap();
+        worktree_remove(&home, &c_sp.worktree.id, false, false, false).unwrap();
+
+        // 3. R4-L5: single --force refuses locked worktree; unlock allows removal
+        init_repo(&repo_lk);
+        fs::write(repo_lk.join("k.txt"), "keep\n").unwrap();
+        run_g(&repo_lk, &["add", "."]);
+        run_g(&repo_lk, &["commit", "-m", "init"]);
+        let c_lk = worktree_create(
+            &home,
+            &WorktreeCreateRequest {
+                name: "r4-locked".into(),
+                repo_dir: repo_lk.clone(),
+                managed_root: None,
+                branch: None,
+                base_branch: None,
+                placement: WorktreePlacement::NewChild,
+                parent_worktree_id: None,
+                bot_slug: None,
+                setup_mode: WorktreeSetupMode::Skip,
+            },
+        )
+        .unwrap();
+        let wt_lk = PathBuf::from(&c_lk.worktree.worktree_path);
+        run_g(
+            &repo_lk,
+            &[
+                "worktree",
+                "lock",
+                "--reason",
+                "keep safe",
+                &wt_lk.to_string_lossy(),
+            ],
+        );
+        let lock_err = worktree_remove(&home, &c_lk.worktree.id, true, false, false).unwrap_err();
+        assert!(
+            lock_err.contains("locked worktree") && lock_err.contains("keep safe"),
+            "unexpected R4-L5 lock error: {lock_err}"
+        );
+        assert!(wt_lk.join("k.txt").is_file());
+        run_g(&repo_lk, &["worktree", "unlock", &wt_lk.to_string_lossy()]);
+        worktree_remove(&home, &c_lk.worktree.id, true, false, false).unwrap();
 
         let _ = fs::remove_dir_all(&base);
     }
