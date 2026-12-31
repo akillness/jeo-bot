@@ -278,6 +278,11 @@ fn phone_access_keeps_everybody_else_out() {
             ("GET", "/api/ui/state"),
             ("POST", "/api/ui/auth"),
             ("POST", "/api/ui/pair"),
+            // The error of these would tell which program it is.
+            ("GET", "/v1/models"),
+            ("GET", "/v1/channels/slack/events"),
+            ("POST", "/rpc"),
+            ("GET", "/no-such-page"),
         ] {
             // Not even with the sign-in of a paired phone or the token of the owner.
             let mut headers = stranger.clone();
@@ -298,9 +303,18 @@ fn phone_access_keeps_everybody_else_out() {
             assert_eq!(http_status(&resp), 401, "{stranger:?} {path}: {resp}");
             assert!(resp.contains("signature_headers"), "{resp}");
         }
-        let resp = s.call("GET", "/v1/models", stranger, None);
-        assert_eq!(http_status(&resp), 403, "{resp}");
-        assert!(resp.contains("public_origin_forbidden"), "{resp}");
+    }
+    let own = through_tailscale(Some(OWNER));
+    let resp = s.call("GET", "/v1/models", &own, None);
+    assert!(resp.contains("public_origin_forbidden"), "{resp}");
+    // Tailscale sends one account. With two of them nobody knows which one is true.
+    for other in ["mina@example.com", OWNER] {
+        for at in [0, own.len()] {
+            let mut headers = own.clone();
+            headers.insert(at, ("tailscale-user-LOGIN", other));
+            let resp = s.call("GET", "/", &headers, None);
+            assert_eq!(http_status(&resp), 400, "{resp}");
+        }
     }
     // A large message gets the same answer, not a connection that breaks: Tailscale would tell the
     // phone then that nothing runs here.
@@ -352,6 +366,56 @@ fn a_stranger_cannot_use_up_the_attempts_of_the_owner() {
     let own = through_tailscale(Some(OWNER));
     let resp = s.call("POST", "/api/ui/pair", &own, Some(&json!({ "code": code })));
     assert_eq!(http_status(&resp), 200, "{resp}");
+    s.stop();
+}
+
+/// The two webhooks are open to the internet, also when phone access keeps strangers out.
+#[test]
+fn a_stranger_at_the_webhooks_does_not_lock_the_owner_out() {
+    let s = Server::start("phone-webhooks");
+    let owner = s.owner();
+    switch_on(&s, &owner, true);
+    let mut stranger = through_tailscale(None);
+    stranger.push(("Tailscale-Funnel-Request", "?1"));
+    let path = "/v1/channels/slack/events";
+    let mut last = 0;
+    // One more than the limit of a minute.
+    for _ in 0..301 {
+        last = http_status(&s.call("POST", path, &stranger, None));
+    }
+    assert_eq!(last, 429);
+    let resp = s.call("GET", "/api/ui/state", &[], None);
+    assert_eq!(http_status(&resp), 401, "the sign-in page: {resp}");
+
+    // Requests that never end.
+    let open: Vec<TcpStream> = (0..crate::MAX_CONNS)
+        .map(|_| {
+            let mut stream = connect_loopback_with_retry(s.addr);
+            write!(
+                stream,
+                "POST {path} HTTP/1.1\r\nHost: {PUBLIC_HOST}\r\nX-Slack-Signature: v0=0\r\nX-Slack-Request-Timestamp: 1\r\nContent-Length: 9\r\n\r\n{{"
+            )
+            .unwrap();
+            stream
+        })
+        .collect();
+    // Those that are too many get their answer; the others are still waited for.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut refused = BTreeSet::new();
+    while refused.len() < crate::MAX_CONNS - crate::MAX_WEBHOOK_READS {
+        assert!(Instant::now() < deadline, "{} refused", refused.len());
+        for (n, mut stream) in open.iter().enumerate() {
+            stream.set_nonblocking(true).unwrap();
+            let mut start = [0; 12];
+            if !refused.contains(&n) && stream.read(&mut start).is_ok() {
+                assert_eq!(&start, b"HTTP/1.1 503");
+                refused.insert(n);
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(http_status(&s.call("GET", "/", &[], None)), 200);
+    drop(open);
     s.stop();
 }
 

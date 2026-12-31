@@ -50,6 +50,9 @@ pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub const MAX_RATE_BUCKETS: usize = 1024;
 pub const MAX_CONNS: usize = 32;
 pub const MAX_PROXY_CONNS: usize = 16;
+/// Slack and Discord send a webhook at once. The whole internet may call these two routes, so
+/// requests that never end must not take the place of the owner.
+const MAX_WEBHOOK_READS: usize = 8;
 pub const MIN_NON_LOOPBACK_TOKEN_LEN: usize = 32;
 pub const REQUEST_READ_DEADLINE_SECS: u64 = 10;
 pub const DRAIN_REJECT_DEADLINE_SECS: u64 = 1;
@@ -307,6 +310,8 @@ struct RateLimiters {
     unauth: Mutex<RateLimiter>,
     verified: Mutex<RateLimiter>,
     proxy: Mutex<RateLimiter>,
+    /// Webhooks that are still being sent.
+    webhooks: Arc<Mutex<usize>>,
 }
 
 impl RateLimiters {
@@ -315,6 +320,7 @@ impl RateLimiters {
             unauth: Mutex::new(RateLimiter::new(limit_per_min)),
             verified: Mutex::new(RateLimiter::new(limit_per_min)),
             proxy: Mutex::new(RateLimiter::new(limit_per_min)),
+            webhooks: Arc::default(),
         }
     }
 
@@ -1247,6 +1253,7 @@ fn handle_connection(
                 | "sec-fetch-site"
                 | "x-jeo-csrf-token"
                 | "x-csrf-token"
+                | "tailscale-user-login"
                 | "content-type"
                 | "x-slack-signature"
                 | "x-slack-request-timestamp"
@@ -1304,10 +1311,17 @@ fn handle_connection(
         );
     }
 
-    // The public origin reaches the Web UI, /healthz and signed webhooks. Nothing else, whatever
-    // credential the request carries.
     let public = runtime.public_origin();
     let is_public = public.is_public_request(&headers);
+
+    // Before anything that answers or counts, so that a stranger in the network of the owner
+    // neither learns what runs here nor uses up the attempts of the owner.
+    if is_public && ui::hosting::visitor_refused(public, method, path, &headers) {
+        return ui::hosting::refuse_visitor(&stream, &headers, runtime.drain_deadline);
+    }
+
+    // The public origin reaches the Web UI, /healthz and signed webhooks. Nothing else, whatever
+    // credential the request carries.
     if is_public && !ui::hosting::is_public_route(method, path) {
         let payload = if is_proxy_route {
             proxy::proxy_error_payload(
@@ -1320,12 +1334,6 @@ fn handle_connection(
             json!({ "error": "public_origin_forbidden" })
         };
         return write_http_json_and_close(&stream, 403, "Forbidden", &payload, None, false);
-    }
-
-    // Before anything that answers or counts, so that a stranger in the network of the owner
-    // neither learns what runs here nor uses up the attempts of the owner.
-    if is_public && ui::hosting::visitor_refused(public, method, path, &headers) {
-        return ui::hosting::refuse_visitor(&stream, &headers, runtime.drain_deadline);
     }
 
     // Unauthenticated liveness probe (never reads request body, never rate-limited)
@@ -1427,6 +1435,12 @@ fn handle_connection(
     let is_slack_ingress = method == "POST" && path == "/v1/channels/slack/events";
     let is_discord_ingress = method == "POST" && path == "/v1/channels/discord/interactions";
     if is_slack_ingress || is_discord_ingress {
+        // Whoever calls from outside must not use up the attempts of the owner either.
+        let peer_ip = if is_public {
+            "public webhook".to_string()
+        } else {
+            peer_ip
+        };
         let has_sig_headers = if is_slack_ingress {
             headers.contains_key("x-slack-request-timestamp")
                 && headers.contains_key("x-slack-signature")
@@ -1471,6 +1485,17 @@ fn handle_connection(
                 runtime.drain_deadline,
             );
         }
+        let Some(reading) = try_acquire_slot(&limiters.webhooks, MAX_WEBHOOK_READS) else {
+            return write_http_json_reject_and_drain(
+                &stream,
+                503,
+                "Service Unavailable",
+                &json!({ "error": "webhooks_busy" }),
+                Some(("Retry-After", "5")),
+                &mut conn_guard,
+                runtime.drain_deadline,
+            );
+        };
         let body = match read_exact_body_with_deadline(&mut reader, content_len, deadline) {
             Ok(b) => b,
             Err(e) => {
@@ -1487,6 +1512,7 @@ fn handle_connection(
                 return Err(e);
             }
         };
+        drop(reading);
         if is_slack_ingress {
             return handle_slack_events(
                 home, &stream, &peer_ip, limiters, pool, runtime, &headers, &body,
