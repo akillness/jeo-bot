@@ -12,7 +12,7 @@ use crate::host::Service;
 use crate::{flag_value, has_flag, host, positionals, validate_flags};
 use client::{page_status, request, Reply};
 use jeo_bot_orch::home_proof::has_key;
-use jeo_bot_orch::tailscale::{close, Left, Own, Tailscale, DOWNLOAD_PAGE, NO_PROGRAM};
+use jeo_bot_orch::tailscale::{close, Left, Own, PhoneState, Tailscale, DOWNLOAD_PAGE, NO_PROGRAM};
 use jeo_bot_orch::{qr, ui_token_path, ui_token_ports, DEFAULT_PORT, DEFAULT_UI_PORT};
 use jeo_bot_store::{now_iso, BotHome};
 use jeo_bot_types::HostingConfigFile;
@@ -1096,6 +1096,9 @@ impl Job<'_> {
         }
         if phone.is_null() && !leads_to_tailscale(origin) {
             let mut status = status;
+            if status["adopt"] == true {
+                self.look_again(&mut status, port);
+            }
             status["left"] = json!(false);
             self.give_json(screen, &status)?;
             return self.off_already(screen, origin, &status).map(|()| None);
@@ -1129,6 +1132,24 @@ impl Job<'_> {
         let devices = answer["devices"].as_u64().unwrap_or_default();
         self.say_what_stays(screen, left, made_at, devices as usize)?;
         Ok(None)
+    }
+
+    /// JeoBts reuses an answer of Tailscale for a moment, so an entry that it speaks of can be
+    /// gone already. Its word stays if Tailscale does not answer here.
+    fn look_again(&self, status: &mut Value, port: u16) {
+        let config = self.home.load_hosting_config().ok().flatten();
+        let now = Tailscale::from_env().status(&Own {
+            home: self.home,
+            port,
+            config: &config.unwrap_or_default(),
+            fixed: None,
+        });
+        if now.state != PhoneState::Ready {
+            return;
+        }
+        if let (Some(status), Value::Object(now)) = (status.as_object_mut(), json!(now)) {
+            status.extend(now);
+        }
     }
 
     /// The same three steps as in the server. One that runs after all looks at the settings

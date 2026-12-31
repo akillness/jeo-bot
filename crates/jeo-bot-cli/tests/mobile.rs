@@ -530,6 +530,9 @@ fn off_works_whoever_answers(root: &Root) {
     let s = Server::start(&c, "ui --token-env MY_TOKEN", &env);
     for args in ["off", "off --token-env MY_TOKEN"] {
         c.was_on(s.1, true);
+        // JeoBts has just seen the entry, and nobody tells it that the entry is removed.
+        let (ok, said) = c.mobile_with(s.1, "status --token-env MY_TOKEN", &env);
+        assert!(ok, "{said}");
         let wrong = [("MY_TOKEN", "a-wrong-token-0123456789")];
         let (ok, said) = c.mobile_with(s.1, args, &wrong);
         assert!(ok, "{said}");
