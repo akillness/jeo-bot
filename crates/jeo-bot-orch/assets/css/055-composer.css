@@ -45,7 +45,8 @@
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  max-height: 25vh;
+  /* Five rows on the smallest phone. More than that scrolls. */
+  max-height: 36vh;
   overflow-y: auto;
 }
 
@@ -454,6 +455,12 @@
   .chip-off {
     width: 44px;
     height: 44px;
+    margin-block: -5px;
+  }
+
+  /* Room for the buttons, that are higher than their chips: without it there is always something to scroll. */
+  .composer-chips {
+    padding-block: 5px;
     margin-block: -5px;
   }
 
