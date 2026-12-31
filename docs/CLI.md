@@ -366,7 +366,7 @@ jbs create coder --agent claude --role coding --access worktree-write --coding-w
 
 ## Groups
 
-In a group, only the bots that are called with `@` answer: by their short name, such as `@nubi`, or by the name that you see, such as `@Nubi`. Bots call each other the same way. If two members have the same name, it calls neither of them, and `jbs` says so. In the terminal a group is called a room.
+In a group, only the bots that are called with `@` answer: by their short name, such as `@nubi`, or by the name that you see, such as `@Nubi`. A Korean ending may follow the name directly, as in `@제오야` or `@누비한테`. Bots call each other the same way. If two members have the same name, it calls neither of them, and `jbs` says so. In the terminal a group is called a room.
 
 | Command | What it does |
 |---|---|

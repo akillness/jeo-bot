@@ -182,6 +182,64 @@ fn slug_in_front(rest: &str) -> Option<String> {
     is_whole.then(|| slug.to_ascii_lowercase())
 }
 
+/// What Korean writes directly behind a name, such as 제오야 or 제오에게. A title comes first:
+/// 제오님께. A name that ends in a consonant may take 이 in between: 꼼이한테.
+const KOREAN_TITLES: [&str; 3] = ["님", "씨", "이"];
+const KOREAN_ENDINGS: [&str; 30] = [
+    "야",
+    "아",
+    "이",
+    "가",
+    "은",
+    "는",
+    "을",
+    "를",
+    "에게",
+    "에게서",
+    "한테",
+    "한테서",
+    "께",
+    "께서",
+    "와",
+    "과",
+    "랑",
+    "하고",
+    "도",
+    "의",
+    "로",
+    "으로",
+    "만",
+    "부터",
+    "까지",
+    "보고",
+    "처럼",
+    "보다",
+    "나",
+    "라고",
+];
+
+/// Whether `tail` starts a new word, or holds only Korean endings of the word before it. Two
+/// endings may follow each other, as in 누비한테도.
+fn ends_the_name(tail: &str) -> bool {
+    fn after<'a>(tail: &'a str, endings: &'static [&'static str]) -> impl Iterator<Item = &'a str> {
+        endings.iter().filter_map(move |end| tail.strip_prefix(end))
+    }
+    let is_over = |tail: &&str| {
+        let next = tail.chars().next();
+        !next.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-')
+    };
+    let mut tails = vec![tail];
+    tails.extend(after(tail, &KOREAN_TITLES));
+    for _ in 0..2 {
+        let more: Vec<&str> = tails
+            .iter()
+            .flat_map(|t| after(t, &KOREAN_ENDINGS))
+            .collect();
+        tails.extend(more);
+    }
+    tails.iter().any(is_over)
+}
+
 /// How much of `rest` the shown name takes, if it stands there and is no part of a longer word.
 fn shown_name_in_front(rest: &str, name: &str) -> Option<usize> {
     let mut chars = rest.char_indices();
@@ -191,9 +249,8 @@ fn shown_name_in_front(rest: &str, name: &str) -> Option<usize> {
             return None;
         }
     }
-    let next = chars.next();
-    let goes_on = next.is_some_and(|(_, c)| c.is_alphanumeric() || c == '_' || c == '-');
-    (!name.is_empty() && !goes_on).then(|| next.map_or(rest.len(), |(end, _)| end))
+    let end = chars.next().map_or(rest.len(), |(end, _)| end);
+    (!name.is_empty() && ends_the_name(&rest[end..])).then_some(end)
 }
 
 fn drop_blockquotes(text: &str) -> String {
@@ -510,7 +567,7 @@ Also ask (@beta-ops) and @alpha again and @nonexistent.\n";
             ("@번역 봇 두 개", &["bot"]),
             ("@JEO hi @OPS", &["jeo", "ops"]),
             // The sender, a part of a word, an address, code and quotes call nobody.
-            ("@누비 @제오님 @제 mail@제오 `@제오`\n> @제오", &[]),
+            ("@누비 @제오나라 @제 mail@제오 `@제오`\n> @제오", &[]),
             ("@bot-22 @bot_1 @-bot", &[]),
         ] {
             assert_eq!(calls(text).called, called, "{text}");
@@ -528,6 +585,49 @@ Also ask (@beta-ops) and @alpha again and @nonexistent.\n";
                 .called
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_name_may_have_a_korean_ending() {
+        let members = [
+            ("jeo", "제오"),
+            ("nubi", "누비"),
+            ("memo", "메모"),
+            ("kkom", "꼼"),
+            ("jeonim", "제오님"),
+            ("two", "Bot Two"),
+        ];
+        let members = members.map(|(slug, name)| (slug.to_string(), name.to_string()));
+        let called = |text: &str| find_room_calls(text, &members, None).called;
+        for (text, bot) in [
+            ("@제오야 안녕", "jeo"),
+            ("@누비한테 물어봐", "nubi"),
+            ("@메모에게, 적어 줘", "memo"),
+            ("@누비씨!", "nubi"),
+            ("@누비님께서", "nubi"),
+            ("@메모한테도 알려 줘", "memo"),
+            ("(@꼼이가) 봐 줘", "kkom"),
+            ("@꼼아", "kkom"),
+            ("@nubi야", "nubi"),
+            ("@nubi님께 물어봐", "nubi"),
+            ("@bot two랑 같이", "two"),
+            // The longest name counts, as without an ending.
+            ("@제오님 안녕", "jeonim"),
+            ("@제오님이 해 줘", "jeonim"),
+        ] {
+            assert_eq!(called(text), [bot], "{text}");
+        }
+        // Another word that starts with the name calls nobody.
+        for text in [
+            "@메모장",
+            "@메모장에",
+            "@제오가구",
+            "@누비야호",
+            "@누비한테_1",
+            "@누비2",
+        ] {
+            assert!(called(text).is_empty(), "{text}");
+        }
     }
 
     #[test]
