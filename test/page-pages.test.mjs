@@ -316,7 +316,8 @@ test("an AI with a wrong key is not called connected, and the key does not stay 
   aiUi.failed.openai = "HTTP 401";
   await page.removeApiProvider("openai");
   assert.deepEqual({ ...aiUi.failed }, {}, "a new key starts anew");
-  for (const [said, shown] of [["missing API key env MY_KEY", texts.aiNoVariable.replace("{name}", "MY_KEY")], ["ollama configured but unreachable", texts.aiNoAnswer], ["disabled", "disabled"]]) assert.equal(page.aiTrouble(said), shown);
+  const noVariable = texts.aiNoVariable.replace("{name}", "MY_KEY");
+  for (const [said, shown] of [["missing API key env MY_KEY", noVariable], ["missing stored key or env MY_KEY", noVariable], ["ollama configured but unreachable", texts.aiNoAnswer], ["disabled", "disabled"]]) assert.equal(page.aiTrouble(said), shown);
 });
 
 test("only the button that was pressed says that it works", () => {

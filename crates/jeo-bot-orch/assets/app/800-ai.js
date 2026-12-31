@@ -52,7 +52,7 @@
 
   /* Why it does not answer, in the words of this page. What nobody foresaw stays as the server says it. */
   function aiTrouble(text) {
-    const missing = /missing api key env (\S+)/i.exec(text);
+    const missing = /missing (?:api key|stored key or) env (\S+)/i.exec(text);
     if (missing) return tf("aiNoVariable", { name: missing[1] });
     if (/\bHTTP 40[13]\b/.test(text)) return t("aiKeyRefused");
     return /unreachable|connect|timed out|timeout|dns/i.test(text) ? t("aiNoAnswer") : text;
