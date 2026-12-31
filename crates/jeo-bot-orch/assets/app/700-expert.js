@@ -333,10 +333,12 @@
     const isEmpty = Number(drift.entities || 0) === 0;
     if (isEmpty) card.appendChild(el("p", "ev-about", t("evMemoryEmpty")));
     else {
-      card.appendChild(makeFacts([
+      const counts = makeFacts([
         [tipWord(t("evThings"), "evTipThings"), Number(drift.entities).toLocaleString()],
         [tipWord(t("evLinks"), "evTipLinks"), Number(drift.relations || 0).toLocaleString()]
-      ]));
+      ]);
+      counts.className += " ev-counts";
+      card.appendChild(counts);
     }
     if (!isOdd && !isEmpty) card.appendChild(toneLine(["ok", t("evMemoryFine")]));
     if (full >= 80) card.appendChild(toneLine(["warn", tf("evMemoryFull", { p: Math.round(full) })]));

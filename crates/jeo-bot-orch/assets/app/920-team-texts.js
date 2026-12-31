@@ -234,7 +234,7 @@
       teamAsked: "What you asked",
       teamAdvanced: "Advanced",
       teamJevMode: "How JEV counts",
-      teamJevMode_shadow: "Watch only",
+      teamJevMode_shadow: "Watch",
       teamJevMode_advisory: "Assist",
       teamJevMode_enforce: "Strict",
       teamJevModeHint_shadow: "JEV is asked, but its answer changes nothing. Good for a first comparison.",

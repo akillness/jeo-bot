@@ -337,7 +337,7 @@
       setQuiet: "Nothing waits",
       setFine: "No problems",
       setLookAt: "Needs a look",
-      setShadow: "Watch only",
+      setShadow: "Watch",
       setAdvisory: "Assist",
       setEnforce: "Strict",
       loadAgain: "Load again",

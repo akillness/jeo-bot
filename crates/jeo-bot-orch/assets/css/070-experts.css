@@ -106,6 +106,9 @@
   gap: 16px;
 }
 
+.ev-details .fact { grid-template-columns: minmax(96px, 44%) minmax(0, 1fr); }
+.ev-counts .fact { grid-template-columns: minmax(0, 1fr) auto; }
+
 .ev-words {
   display: flex;
   flex-wrap: wrap;
