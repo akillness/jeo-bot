@@ -91,6 +91,22 @@ test("the first steps show what is left, lead there and can be hidden", () => {
   assert.equal(box.hidden, true, "a paired device cannot do these steps");
 });
 
+test("the first steps stand under an empty conversation with a bot, and nowhere else", () => {
+  const dom = { startSteps: new FakeNode("section"), threadList: { querySelector: () => null } };
+  let key = "";
+  const { page } = pageParts(["syncStartSteps"], {
+    dom, renderStartSteps: () => { dom.startSteps.hidden = false; }, currentChatKey: () => key,
+    chatInfo: (of) => (of.startsWith("bot:") ? { kind: "bot" } : of === "room:r1" ? { kind: "room" } : null),
+    historyOf: (of) => ({ state: of === "bot:slow" ? "loading" : "ready" })
+  });
+  const shown = (of) => { key = of; page.syncStartSteps(); return !dom.startSteps.hidden; };
+  assert.equal(shown(""), true, "no bot at all");
+  assert.equal(shown("bot:jeo"), true);
+  assert.equal(shown("bot:slow"), false);
+  assert.equal(shown("room:r1"), false);
+  assert.equal(shown("room:lost"), false, "a group that could not be loaded");
+});
+
 test("the question before files are changed is in the language of the page", () => {
   const world = { state: { pendingConfirm: new Set() } };
   const shown = (task, lang) => pageParts([...BASICS, "isChannelTask", "confirmText", "confirmChoiceText"], world, lang).page.confirmText(task);

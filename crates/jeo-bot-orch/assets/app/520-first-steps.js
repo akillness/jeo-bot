@@ -96,8 +96,9 @@
     renderStartSteps();
     const key = currentChatKey();
     const chat = chatInfo(key);
-    // While the messages are on their way, nobody knows yet whether there are some.
-    const known = !chat || (chat.kind === "bot" && historyOf(key).state === "ready");
+    // While the messages are on their way, nobody knows yet whether there are some. A group that is not
+    // loaded has no `chat` either.
+    const known = chat ? chat.kind === "bot" && historyOf(key).state === "ready" : key.indexOf("room:") !== 0;
     if (!known || dom.threadList.querySelector(".thread-turn")) dom.startSteps.hidden = true;
   }
 
