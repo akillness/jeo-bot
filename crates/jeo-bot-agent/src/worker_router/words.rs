@@ -8,6 +8,7 @@ use crate::skill_router::{
     tokenize_parts, STOPWORDS,
 };
 use jeo_bot_jev::clip_head_tail;
+use jeo_bot_store::{is_hangul_char, strip_ko_particle};
 use jeo_bot_types::{team_templates, RequestLang, TeamWorker};
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -39,6 +40,81 @@ const NOT_A_JOIN: [&str; 8] = [
 const VERB_SYLLABLES: [char; 7] = ['하', '해', '했', '할', '한', '합', '함'];
 /// What follows a noun that is asked for without a space: "요약좀", "번역부탁드려요".
 const ASKED_FOR: [&str; 4] = ["좀", "부탁", "바랍", "바람"];
+/// How a Korean request ends: "비교해 줘", "검토 부탁드립니다", "요약".
+const KO_ASKS: [&str; 24] = [
+    "줘",
+    "줘요",
+    "주세요",
+    "주십시오",
+    "줄래",
+    "줄래요",
+    "봐",
+    "봐요",
+    "좀",
+    "부탁",
+    "부탁해",
+    "부탁해요",
+    "부탁드려요",
+    "바랍니다",
+    "부탁드립니다",
+    "비교",
+    "요약",
+    "정리",
+    "추천",
+    "번역",
+    "리뷰",
+    "검토",
+    "분석",
+    "설명",
+];
+/// How any other Korean sentence ends: "뭐가 나아?", "어떤 게 좋을까".
+const KO_SAYS: [&str; 13] = [
+    "요", "죠", "까", "다", "해", "야", "냐", "지", "워", "어", "아", "래", "것",
+];
+/// Small words that make a sentence English. Written with a capital letter they may belong to a
+/// name.
+const ENGLISH: [&str; 40] = [
+    "a",
+    "an",
+    "the",
+    "to",
+    "is",
+    "are",
+    "was",
+    "of",
+    "in",
+    "on",
+    "at",
+    "as",
+    "for",
+    "with",
+    "and",
+    "or",
+    "by",
+    "from",
+    "me",
+    "my",
+    "you",
+    "your",
+    "it",
+    "this",
+    "that",
+    "how",
+    "what",
+    "do",
+    "does",
+    "can",
+    "would",
+    "like",
+    "near",
+    "about",
+    "called",
+    "write",
+    "spell",
+    "pronounce",
+    "means",
+    "saying",
+];
 /// Thanks and greetings the approval words do not cover.
 const SMALL_TALK: [&str; 24] = [
     "you",
@@ -576,19 +652,92 @@ pub fn has_content_words(text: &str, least: usize) -> bool {
     })
 }
 
-/// `Ko` when at least 30% of the letters are Hangul.
+/// `Ko` when at least 30% of the letters are Hangul, and also when a request full of foreign
+/// names or with a foreign text below it is Korean: "Notion, Obsidian, Apple Notes 비교해 줘".
+/// "How do I say 사랑해" is not: there the Korean words are only what the question is about.
 pub fn request_lang(text: &str) -> RequestLang {
-    let is_hangul =
-        |c: char| matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '가'..='힣');
-    let (mut hangul, mut letters) = (0usize, 0usize);
-    for c in text.chars().filter(|c| c.is_alphabetic()) {
-        letters += 1;
-        hangul += usize::from(is_hangul(c));
+    // An address says nothing about the language.
+    let letters = |w: &str| w.chars().filter(|c| c.is_alphabetic()).count();
+    let hangul = |w: &str| w.chars().filter(|c| is_hangul_char(*c)).count();
+    let (mut all, mut korean) = (0usize, 0usize);
+    for word in text.split_whitespace().filter(|w| !w.contains("://")) {
+        all += letters(word);
+        korean += hangul(word);
     }
-    if letters > 0 && hangul * 10 >= letters * 3 {
+    let first_line = text.trim().lines().next().unwrap_or("");
+    let is_korean = korean > 0
+        && (korean * 10 >= all * 3
+            || Sentence::new(text).is_korean()
+            || Sentence::new(first_line).asks_in_korean());
+    if is_korean {
         RequestLang::Ko
     } else {
         RequestLang::Other
+    }
+}
+
+/// The words of a sentence without signs, for a look at how it is built.
+struct Sentence<'a> {
+    words: Vec<&'a str>,
+    /// It ends inside quotation marks.
+    quoted: bool,
+}
+
+impl<'a> Sentence<'a> {
+    fn new(text: &'a str) -> Self {
+        // Addresses, emoji and ㅎㅎ may follow the last word.
+        let is_sign = |c: char| !c.is_alphanumeric() || matches!(c, 'ㄱ'..='ㆎ');
+        let mut words: Vec<&str> = text.split_whitespace().collect();
+        words.retain(|w| !w.contains("://") && !w.chars().all(is_sign));
+        let quoted = words.last().is_some_and(|w| {
+            let end = w.trim_end_matches(is_sign).len();
+            w[end..].contains(['"', '\'', '`', '\u{201D}', '\u{2019}'])
+        });
+        for word in &mut words {
+            *word = word.trim_matches(is_sign);
+        }
+        Self { words, quoted }
+    }
+
+    /// "Translate ...", "How do I say ...".
+    fn is_about_words(&self) -> bool {
+        let names_it = |w: &str| matches!(w, "translate" | "say");
+        self.words.iter().any(|w| names_it(w))
+            || self
+                .words
+                .first()
+                .is_some_and(|w| names_it(&w.to_lowercase()))
+    }
+
+    fn ends_with(&self, endings: &[&str]) -> bool {
+        !self.quoted
+            && !self.is_about_words()
+            && self
+                .words
+                .last()
+                .is_some_and(|w| endings.iter().any(|e| w.ends_with(e)))
+    }
+
+    /// The request may follow an English title or error message, but not a word such as "to",
+    /// which needs the Korean words for itself.
+    fn asks_in_korean(&self) -> bool {
+        let foreign = self
+            .words
+            .iter()
+            .rev()
+            .find(|w| !w.contains(is_hangul_char));
+        self.ends_with(&KO_ASKS) && foreign.is_none_or(|w| !ENGLISH.contains(w))
+    }
+
+    fn is_korean(&self) -> bool {
+        // "Python으로", "GitHub에서는".
+        let has_particle = |w: &&str| {
+            let name = strip_ko_particle(strip_ko_particle(w));
+            name.len() < w.len() && name.ends_with(|c: char| c.is_ascii_alphanumeric())
+        };
+        self.asks_in_korean()
+            || (self.ends_with(&KO_SAYS) && !self.words.iter().any(|w| ENGLISH.contains(w)))
+            || (!self.is_about_words() && self.words.iter().any(has_particle))
     }
 }
 

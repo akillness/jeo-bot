@@ -71,7 +71,7 @@ The number keys `1` to `9` still open the same things, and `0` is new: `1` the l
 - **Others cannot use up all connections**: Sign-ins that never end no longer keep you out. At most 8 are open at once, and more get `503 too_many_connections`. Webhooks have a limit of their own.
 - **Changes count at once**: If you switch phone access off in one window or in the terminal, every running JeoBts with the same data follows immediately.
 - **Another public address**: Saving one also removes the entry that JeoBts made in Tailscale.
-- **Korean reasons for a Korean request**: When the team stops or cannot go on, JeoBts says why in the language of your request. Some reasons were always English.
+- **Korean reasons for a Korean request**: When the team stops or cannot go on, JeoBts says why in the language of your request. Some reasons were always English. A Korean request counts as Korean also when most of it is foreign, such as "Notion, Obsidian, Apple Notes 비교해 줘". The team answered those in English.
 - **One damaged task no longer closes its conversation.**
 - **Small phones, the keyboard and screen readers**: Buttons are big enough for a finger, long names no longer push anything out of sight, and the keyboard keeps its place when new messages arrive.
 
