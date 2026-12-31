@@ -114,19 +114,6 @@
     }
   }
 
-  /* Take the text of a channel session to the chat, where only the owner sees the answer. */
-  function askInSession(sessionId, text) {
-    openSessionInChat(sessionId);
-    if (state.composerRole !== "chat") dom.roleChatBtn.click();
-    if (text) {
-      dom.promptInput.value = text;
-      keepDraft(currentChatKey(), { text: text });
-      const draft = state.sessionDrafts[String(sessionId)];
-      if (draft) delete draft.dispatch;
-    }
-    dom.promptInput.focus();
-  }
-
   /* Orch API Calls */
   async function loadArchivedSessions(opts) {
     const force = Boolean(opts && opts.force);
@@ -146,7 +133,7 @@
       state.archivedSessions = all.filter(function (s) { return s.status === "archived"; });
       state.archivedSessionsLoaded = true;
       state.lastArchivedAt = Date.now();
-      scheduleRender({ sessions: true });
+      scheduleRender({ sidebar: true, sessions: true });
     })();
     state.archivedInFlight = p;
     try {
@@ -167,7 +154,8 @@
     const seq = ++state.orchFetchSeq;
     const p = (async function () {
       const res = await apiFetch("/api/ui/orch");
-      if (seq !== state.orchFetchSeq) return;
+      // Something newer was asked for meanwhile. Who waits for the list needs that answer.
+      if (seq !== state.orchFetchSeq) return state.orchInFlight;
       if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
       if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
       state.lastOrchAt = Date.now();
@@ -204,19 +192,17 @@
     if (model) payload.model = model;
     if (thinking) payload.thinking = thinking;
 
+    clearMarks(dom.botCreateForm);
     dom.botCreateSubmit.disabled = true;
     const res = await apiFetch("/api/ui/bots", { method: "POST", body: payload });
     dom.botCreateSubmit.disabled = false;
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) {
       const why = res.data && res.data.field === "slug" ? "botSlugErr_" + res.data.reason : "";
-      if (!I18N.en[why]) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
-      clearMark(dom.botCreateSlug);
-      markField(dom.botCreateForm, dom.botCreateSlug, t(why));
-      dom.botCreateSlug.focus();
+      if (I18N.en[why]) refuseField(dom.botCreateSlug, t(why));
+      else showToast(extractErrMsg(res.data, res.status), "error");
       return;
     }
-    clearMark(dom.botCreateSlug);
     if (res.data && Array.isArray(res.data.bots)) setBots(res.data.bots);
     const created = res.data && res.data.bot ? res.data.bot : null;
     dom.botCreateForm.reset();
@@ -225,7 +211,7 @@
       state.selectedSessionId = null;
       switchBot(created.slug, false);
       keepPlace();
-      showToast(t("botToastCreated") + created.slug, "success");
+      showToast(t("botToastCreated") + botName(created.slug), "success");
     }
     syncFormOptions();
     syncSelectors();
@@ -245,7 +231,7 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     if (res.data && Array.isArray(res.data.bots)) setBots(res.data.bots);
-    showToast(t(paused ? "botToastPaused" : "botToastResumed") + slug, "success");
+    showToast(t(paused ? "botToastPaused" : "botToastResumed") + botName(slug), "success");
     renderAll(false);
   }
 
@@ -258,10 +244,24 @@
     return out.join(" ");
   }
 
+  /* The server keeps a bot and a group as long as a channel needs them. Which one it is stands here. */
+  function toastStillUsed(res, used, key, name) {
+    const names = used.map(function (ch) { return channelTitle(ch.kind, ch.name); }).join(", ");
+    showToast(res.status === 409 && names ? tf(key, { bot: name, channels: names }) : extractErrMsg(res.data, res.status), "error");
+    // It does not work, so the row does not ask any longer.
+    state.pendingConfirmKey = null;
+    redrawCards();
+  }
+
   async function removeBot(slug) {
+    const name = botName(slug);
+    goingRow = chatKey("bot", slug);
     const res = await apiFetch("/api/ui/bots/" + encodeURIComponent(slug) + "/remove", { method: "POST", body: {} });
+    if (!res.ok) goingRow = "";
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    if (!res.ok) { toastStillUsed(res, state.channels.filter(function (ch) { return ch.bot_slug === slug; }), "botUsedErr", name); return; }
+    // Before another bot takes its place in the chat.
+    leaveAbout();
     if (res.data && Array.isArray(res.data.bots)) setBots(res.data.bots);
     state.pendingConfirmKey = null;
     if (state.selectedBot === slug) {
@@ -276,8 +276,7 @@
         connectSse();
       }
     }
-    if (isPage("about")) closePopup();
-    showToast(t("botToastRemoved") + slug, "success");
+    showToast(t("botToastRemoved") + name, "success");
     syncFormOptions();
     syncSelectors();
     renderAll(false);
@@ -292,6 +291,11 @@
     if (!title || !channel) return;
     const payload = { title: title, kind: channel.kind, channel_name: channel.name, bot_slug: channel.bot_slug || state.selectedBot };
     const threadId = dom.scThread.value.trim();
+    clearMarks(dom.sessionCreateForm);
+    if (threadId && !(channel.kind === "slack" ? /^\d{1,16}\.\d{1,10}$/ : /^\d{5,32}$/).test(threadId)) {
+      refuseField(dom.scThread, tf("scThreadErr", { name: dom.scThread.placeholder }));
+      return;
+    }
     if (threadId) payload.external_thread_id = threadId;
     if (dom.scMode.value.trim()) payload.mode = dom.scMode.value.trim();
     if (dom.scThinking.value) payload.thinking = dom.scThinking.value;
@@ -301,8 +305,10 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     dom.sessionCreateForm.reset();
+    const sess = res.data && res.data.session;
     await loadOrch({ force: true });
-    if (res.data && res.data.session) openChat(String(res.data.session.id));
+    keepNewSession(sess);
+    if (sess) openChat(String(sess.id));
     else showChat();
   }
 
@@ -314,9 +320,15 @@
      the server does not refuse a second one. Returns its id, or null. */
   const channelSessionsAsked = new Map();
 
+  /* Not the one of a single thread: that one stands among the earlier conversations. */
   function channelSession(name) {
-    const mine = state.sessions.filter(function (s) { return s.channel_name === name && s.kind !== "room"; });
-    return mine.find(function (s) { return !s.external_thread_id; }) || mine[0] || null;
+    return state.sessions.find(function (s) { return s.channel_name === name && s.kind !== "room" && !s.external_thread_id; }) || null;
+  }
+
+  /* A conversation that was just made is known, also when the new list could not be loaded. Otherwise the
+     first message would go somewhere else, and a second conversation would be made. */
+  function keepNewSession(sess) {
+    if (sess && !getSessionById(sess.id)) state.sessions = [sess].concat(state.sessions);
   }
 
   async function ensureChannelSession(name) {
@@ -340,8 +352,12 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return null; }
     if (!res.ok || !res.data || !res.data.session) { showToast(extractErrMsg(res.data, res.status), "error"); return null; }
     await loadOrch({ force: true });
+    keepNewSession(res.data.session);
     return String(res.data.session.id);
   }
+
+  /* What a change of a conversation means, for the ones that are more than "Saved". */
+  const SESSION_TOASTS = { active: "aboutResumed", paused: "aboutPaused", archived: "aboutArchived" };
 
   async function updateSession(sessionId, patch) {
     const res = await apiFetch("/api/ui/sessions/" + encodeURIComponent(String(sessionId)) + "/update", {
@@ -350,17 +366,16 @@
     });
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
-    const sid = String(sessionId);
-    if (state.sessionDrafts[sid] && typeof state.sessionDrafts[sid].dispatch === "string" && state.sessionDrafts[sid].dispatch) {
-      state.sessionDrafts[sid] = { dispatch: state.sessionDrafts[sid].dispatch };
-    } else {
-      delete state.sessionDrafts[sid];
-    }
-    showToast(t("sessionToastUpdated"), "success");
+    const was = getSessionById(sessionId);
+    if (patch.title !== undefined) delete state.sessionDrafts[String(sessionId)];
+    showToast(t(was && was.status === "archived" && patch.status === "active" ? "aboutRestored" : (SESSION_TOASTS[patch.status] || "sessionToastUpdated")), "success");
+    // First the archive: an open conversation that moves there must not be gone in between.
+    if (patch.status || (was && was.status === "archived")) await loadArchivedSessions({ force: true });
     await loadOrch({ force: true });
     return true;
   }
 
+  /* On its page, and at once in the list. The chat goes to the main conversation of its row. */
   async function deleteSession(sessionId) {
     const res = await apiFetch("/api/ui/sessions/" + encodeURIComponent(String(sessionId)) + "/delete", {
       method: "POST",
@@ -370,12 +385,17 @@
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     state.pendingConfirmKey = null;
     delete state.sessionDrafts[String(sessionId)];
+    const sess = getSessionById(sessionId);
+    const isOther = function (s) { return String(s.id) !== String(sessionId); };
+    state.sessions = state.sessions.filter(isOther);
+    state.archivedSessions = state.archivedSessions.filter(isOther);
     if (String(state.selectedSessionId) === String(sessionId)) {
       state.selectedSessionId = null;
       leaveRoom();
+      if (sess && isPage("about")) openChat(rowOfSession(sess));
     }
-    if (isPage("about")) closePopup();
     showToast(t("sessionToastDeleted"), "success");
+    scheduleRender({ sidebar: true, topbar: true, sessions: true, chat: true });
     await loadOrch({ force: true });
   }
 
@@ -418,6 +438,23 @@
     return true;
   }
 
+  function noBotText() {
+    return t(state.bots.length > 0 ? "sessionRoomMembersErr" : "noBotErr");
+  }
+
+  /* A group without bots: said where they are chosen, until one is. */
+  function refuseMembers() {
+    const box = dom.rcMembersChecks;
+    const old = byId("error-members");
+    if (old) old.remove();
+    const note = el("span", "msg-error", noBotText());
+    note.id = "error-members";
+    note.setAttribute("role", "alert");
+    box.parentNode.insertBefore(note, box.nextSibling);
+    box.addEventListener("change", function () { note.remove(); }, { once: true });
+    (box.querySelector("input, button") || dom.roomCreateSubmit).focus();
+  }
+
   async function createRoom(e) {
     e.preventDefault();
     const name = dom.rcName.value.trim();
@@ -425,10 +462,7 @@
     const members = [];
     const boxes = dom.rcMembersChecks.querySelectorAll("input[type='checkbox']:checked");
     for (let i = 0; i < boxes.length; i += 1) members.push(boxes[i].value);
-    if (members.length === 0) {
-      showToast(t("sessionRoomMembersErr"), "warn");
-      return;
-    }
+    if (members.length === 0) { refuseMembers(); return; }
     dom.roomCreateSubmit.disabled = true;
     const res = await apiFetch("/api/ui/rooms", {
       method: "POST",
@@ -512,13 +546,13 @@
     });
     if (!res.ok) state.removingRoomId = "";
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
+    if (!res.ok) { toastStillUsed(res, state.channels.filter(function (ch) { return String(ch.room_id) === String(roomId); }), "roomUsedErr", ""); return; }
     state.pendingConfirmKey = null;
     if (state.activeRoomDetail && state.activeRoomDetail.room && String(state.activeRoomDetail.room.id) === String(roomId)) {
       leaveRoom();
       state.selectedSessionId = null;
     }
-    if (isPage("about")) closePopup();
+    leaveAbout();
     showToast(t("roomToastRemoved"), "success");
     await loadOrch({ force: true });
   }
@@ -552,13 +586,36 @@
       dom.ccName.disabled = false;
       if (state.selectedBot) dom.ccBot.value = state.selectedBot;
     }
+    dom.channelCreateSubmit.textContent = t(state.editingChannelName ? "sessionSave" : "channelSaveBtn");
     syncChannelCreateKindFields();
+    // What is set must be in sight.
+    const folded = [dom.ccRoom, dom.ccWebhookEnv, dom.ccPubkeyEnv, dom.ccSigningEnv, dom.ccAllowedChannels];
+    if (folded.some(function (field) { return Boolean(field.value); })) showFormField(dom.ccWebhookEnv, true);
+  }
+
+  /* The first field that the server would refuse, and why: [field, text]. A token that was typed instead
+     of the name of its variable must not even be sent. */
+  function wrongChannelField(isSlack, isNew) {
+    const name = dom.ccName.value.trim();
+    const id = dom.ccChannelId.value.trim();
+    if (isNew && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) return [dom.ccName, t("ccNameErr")];
+    if (isNew && findChannel(name)) return [dom.ccName, t("ccNameTakenErr")];
+    if (!dom.ccBot.value) return [dom.ccBot, noBotText()];
+    if (id && !(isSlack ? /^[A-Z0-9]{4,32}$/ : /^\d{5,32}$/).test(id)) return [dom.ccChannelId, t(isSlack ? "ccIdErr_slack" : "ccIdErr_discord")];
+    const secret = [dom.ccTokenEnv, dom.ccWebhookEnv, isSlack ? dom.ccSigningEnv : dom.ccPubkeyEnv].find(function (field) {
+      const text = field.value.trim();
+      return text && (!/^[A-Z][A-Z0-9_]{1,63}$/.test(text) || /^(?:[0-9A-F]{32}|[0-9A-F]{64})$/.test(text));
+    });
+    return secret ? [secret, tf("ccEnvErr", { name: secret.placeholder })] : null;
   }
 
   async function saveChannel(e) {
     e.preventDefault();
     const editingName = state.editingChannelName;
     const isSlack = state.channelCreateKind === "slack";
+    clearMarks(dom.channelCreateForm);
+    const wrong = wrongChannelField(isSlack, !editingName);
+    if (wrong) { refuseField(wrong[0], wrong[1]); return; }
     const chIdVal = dom.ccChannelId.value.trim();
     const whVal = dom.ccWebhookEnv.value.trim();
     const tokVal = dom.ccTokenEnv.value.trim();
@@ -566,7 +623,7 @@
     const pubVal = dom.ccPubkeyEnv.value.trim();
     const payload = {
       kind: isSlack ? "slack" : "discord",
-      bot_slug: dom.ccBot.value || state.selectedBot,
+      bot_slug: dom.ccBot.value,
       allowed_channels: parseCsv(dom.ccAllowedChannels.value),
       allowed_users: parseCsv(dom.ccAllowedUsers.value),
       require_mention: Boolean(dom.ccRequireMention.checked)
@@ -603,10 +660,12 @@
     state.editingChannelName = null;
     dom.ccName.disabled = false;
     dom.channelCreateForm.reset();
-    if (isPage("newchannel")) backPopup();
+    if (editingName && isPage("newchannel")) backPopup();
     showToast(t(editingName ? "channelToastUpdated" : "channelToastSaved") + label, "success");
     warnAboutChannel(label, res.data && res.data.problems);
     await loadOrch({ force: true });
+    // Like a new bot and a new group, a new channel opens.
+    if (!editingName) openChat(chatKey("channel", label));
   }
 
   /* The bot itself has to be changed. Otherwise an AI has to be connected first. */
@@ -649,11 +708,18 @@
     });
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
-    const dry = (suffix === "/send" || suffix === "/test") && Boolean(res.data && res.data.result && res.data.result.dry_run);
-    showToast(dry ? t("channelToastDry") : okMsg, dry ? "warn" : "success");
+    const dry = suffix === "/test" && Boolean(res.data && res.data.result && res.data.result.dry_run);
+    if (dry || okMsg) showToast(dry ? t("channelToastDry") : okMsg, dry ? "warn" : "success");
     if (suffix === "/listen/start") warnAboutChannel(name, res.data && res.data.problems);
     await loadOrch({ force: true });
     return true;
+  }
+
+  async function removeChannel(name) {
+    state.pendingConfirmKey = null;
+    goingRow = chatKey("channel", name);
+    if (await channelAction(name, "/remove", {}, t("channelToastRemoved") + name)) leaveAbout();
+    else goingRow = "";
   }
 
   async function setJevMode(mode) {
@@ -685,7 +751,7 @@
     size: "page", node: "pg-newbot", owner: true, marks: ["team"],
     title: function () { return t("pageNewBot"); },
     open: function () {
-      clearMark(dom.botCreateSlug);
+      arrangeBotForm();
       syncFormOptions();
       teamUi.open.add("starters");
       loadTeam();
@@ -696,7 +762,10 @@
   PAGES.newgroup = {
     size: "page", node: "pg-newgroup",
     title: function () { return t("pageNewGroup"); },
-    open: syncFormOptions
+    open: function () {
+      arrangeGroupForm();
+      syncFormOptions();
+    }
   };
 
   PAGES.newchannel = {
@@ -710,6 +779,7 @@
     title: function () { return t("pageThread"); },
     open: function (name) {
       threadChannel = name || "";
+      arrangeThreadForm();
       syncFormOptions();
     }
   };
@@ -720,6 +790,10 @@
     dom.sessionCreateForm.addEventListener("submit", createSession);
     dom.roomCreateForm.addEventListener("submit", createRoom);
     dom.channelCreateForm.addEventListener("submit", saveChannel);
+    // The browser cannot show a problem in a field that is folded away.
+    [dom.botCreateForm, dom.sessionCreateForm, dom.roomCreateForm, dom.channelCreateForm].forEach(function (form) {
+      form.addEventListener("invalid", function (e) { showFormField(e.target, true); }, true);
+    });
     dom.channelCreateToggle.addEventListener("click", function () { openChannelCreateForm(null); });
     dom.ccKindDiscord.addEventListener("click", function () { state.channelCreateKind = "discord"; syncChannelCreateKindFields(); });
     dom.ccKindSlack.addEventListener("click", function () { state.channelCreateKind = "slack"; syncChannelCreateKindFields(); });

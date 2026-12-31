@@ -22,83 +22,61 @@
     return s.channel_name && findChannel(s.channel_name) ? chatKey("channel", s.channel_name) : chatKey("bot", s.bot_slug);
   }
 
-  /* Page "earlier": all conversations, also the archived ones. With a row of the list as its arg, only
-     the conversations of that row. */
+  /* --- Page "earlier": all conversations, also the archived ones. With a row of the list as its arg, only
+     the conversations of that row. --- */
+  // Whose name and buttons stand open below their row.
+  const openEarlier = new Set();
+
   function renderSessionsView() {
     const own = isPage("earlier") ? safeStr(topLayer().arg) : "";
     const isShown = function (s) { return !own || rowOfSession(s) === own; };
     const active = state.sessions.filter(function (s) { return isShown(s) && s.status !== "archived"; });
-    const archived = (state.archivedSessionsLoaded ? state.archivedSessions : state.sessions.filter(function (s) { return s.status === "archived"; })).filter(isShown);
-    // Filter Tabs
-    const restoreTabFocus = captureActionFocus(dom.sessionsFilterBar);
-    clearNode(dom.sessionsFilterBar);
-    const filters = own ? ["all", "archived"] : SESSION_FILTERS;
-    for (let i = 0; i < filters.length; i += 1) {
-      const f = filters[i];
-      const count = f === "archived" ? archived.length : active.filter(function (s) { return f === "all" || s.kind === f; }).length;
-      const lbl = f === "all" ? t("filterAll") : (f === "archived" ? t("filterArchived") : kindLabel(f));
-      const btn = el("button", "filter-tab-btn" + (state.sessionFilter === f ? " is-active" : ""));
-      btn.type = "button";
-      btn.setAttribute("role", "tab");
-      btn.setAttribute("aria-selected", state.sessionFilter === f ? "true" : "false");
-      btn.setAttribute("data-action", "session-filter:" + f);
-      btn.appendChild(el("span", "", lbl));
-      // Until the archived sessions are loaded, nobody knows how many there are.
-      if (f !== "archived" || state.archivedSessionsLoaded) btn.appendChild(el("span", "filter-tab-count", String(count)));
-      btn.addEventListener("click", (function (fk) {
-        return function () {
-          state.sessionFilter = fk;
-          renderSessionsView();
-          if (fk === "archived") loadArchivedSessions({ force: true });
-        };
-      })(f));
-      dom.sessionsFilterBar.appendChild(btn);
-    }
-    restoreTabFocus();
-
-    // Sessions Grid (skip replacing a held card to preserve active typing)
-    const filtered = state.sessionFilter === "archived"
-      ? archived
-      : active.filter(function (s) { return state.sessionFilter === "all" || s.kind === state.sessionFilter; });
-    const restoreFocus = captureActionFocus(dom.sessionsGrid);
-
-    if (filtered.length === 0) {
-      clearNode(dom.sessionsGrid);
-      const none = state.sessionFilter === "all" && state.sessions.length === 0;
-      const empty = el("div", "empty-state", t(none ? "sessionsNone" : "sessionsEmpty"));
-      if (state.selectedBot) empty.appendChild(makeButton("sessions-new", "btn-primary btn-sm", t("newChat"), function () { startNewChat(state.selectedBot); }));
-      dom.sessionsGrid.appendChild(empty);
-    } else {
-      const existingById = Object.create(null);
-      const oldNodes = Array.prototype.slice.call(dom.sessionsGrid.children);
-      for (let i = 0; i < oldNodes.length; i += 1) {
-        const sid = oldNodes[i].getAttribute("data-session-card");
-        if (sid) existingById[sid] = oldNodes[i];
-        else dom.sessionsGrid.removeChild(oldNodes[i]);
-      }
-      const desiredIds = new Set();
-      const inOrder = [];
-      let held = false;
-      for (let i = 0; i < filtered.length; i += 1) {
-        const s = filtered[i];
-        const sid = String(s.id);
-        desiredIds.add(sid);
-        const existing = existingById[sid] || null;
-        if (existing && isCardHeld(existing)) { held = true; state.dirty.sessions = true; continue; }
-        const card = buildSessionCard(s);
-        if (existing) dom.sessionsGrid.replaceChild(card, existing);
-        else dom.sessionsGrid.appendChild(card);
-        inOrder.push(card);
-      }
-      Object.keys(existingById).forEach(function (sid) {
-        if (!desiredIds.has(sid) && existingById[sid].parentNode === dom.sessionsGrid) {
-          dom.sessionsGrid.removeChild(existingById[sid]);
-        }
+    const archived = storedArchive().filter(isShown);
+    reconcileChildren(dom.sessionsFilterBar, [["all", "listAll", active], ["archived", "listArchived", archived]], function (item) { return item[0]; }, function (item) {
+      return JSON.stringify([state.lang, state.sessionFilter === item[0], item[2].length, state.archivedSessionsLoaded]);
+    }, function (item) {
+      const name = item[0];
+      const btn = makeButton("session-filter:" + name, "", "", function () {
+        state.sessionFilter = name;
+        renderSessionsView();
+        if (name === "archived") loadArchivedSessions({ force: true });
       });
-      // New cards were added at the end. A held card stays where it is, and so do the others.
-      if (!held) inOrder.forEach(function (card) { dom.sessionsGrid.appendChild(card); });
-      restoreFocus();
+      btn.className = "filter-tab-btn" + (state.sessionFilter === name ? " is-active" : "");
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", state.sessionFilter === name ? "true" : "false");
+      btn.appendChild(el("span", "", t(item[1])));
+      // Until the archived sessions are loaded, nobody knows how many there are.
+      if (name !== "archived" || state.archivedSessionsLoaded) btn.appendChild(el("span", "filter-tab-count", String(item[2].length)));
+      return btn;
+    });
+
+    // The newest first. A card in which something is being typed or pressed stays as it is, and all keep
+    // their places while one of them is used.
+    const cards = Array.from(dom.sessionsGrid.children);
+    const places = new Map(cards.map(function (card, i) { return [card.getAttribute("data-node-key"), i]; }));
+    const heldCard = function (id) {
+      const existing = cards[places.get(id)];
+      return existing && isCardHeld(existing) ? existing : null;
+    };
+    const items = (state.sessionFilter === "archived" ? archived : active).slice().sort(lastUsedFirst).map(function (s) {
+      return { id: String(s.id), session: s, row: earlierRow(s), held: heldCard(String(s.id)) };
+    });
+    const isHeld = items.some(function (item) { return item.held; });
+    if (isHeld) state.dirty.sessions = true;
+    if (isHeld || isInUse(dom.sessionsGrid)) {
+      const place = function (item) { return places.has(item.id) ? places.get(item.id) : cards.length; };
+      items.sort(function (a, b) { return place(a) - place(b); });
     }
+    if (items.length === 0) items.push({ id: "none" });
+    const words = state.sessionFilter === "archived" ? (state.archivedSessionsLoaded ? "listNoArchived" : "listLoading") : "aboutNoEarlier";
+    reconcileChildren(dom.sessionsGrid, items, function (item) { return item.id; }, function (item) {
+      if (item.held) return renderedSigs.get(item.held);
+      const isOpen = openEarlier.has(item.id);
+      return JSON.stringify(item.session ? [
+        state.lang, state.isOwner, item.session, item.row, item.row.faces.map(function (slug) { return (findBot(slug) || {}).avatar; }),
+        isOpen && [state.pendingConfirmKey === "del_session:" + item.id, state.modeSelectSig]
+      ] : [state.lang, words]);
+    }, function (item) { return item.session ? buildEarlierRow(item.session, item.row) : el("div", "empty-state", t(words)); });
   }
 
   PAGES.earlier = {
@@ -109,6 +87,7 @@
     },
     open: function (row) {
       if (row) state.sessionFilter = "all";
+      openEarlier.clear();
       loadOrch();
       if (row || state.sessionFilter === "archived") loadArchivedSessions();
     },
@@ -121,283 +100,211 @@
     flushRender();
   }
 
+  /* What the row of a stored conversation says. */
+  function earlierRow(s) {
+    const count = s.task_count > 0 ? tf("aboutTasks", { n: s.task_count }) : "";
+    const row = sessionRow(s, "");
+    // On the page of one bot its name stands in the title.
+    if (count) row.text = (topLayer() || {}).arg ? count : row.text + " · " + count;
+    row.key = "earlier:" + s.id;
+    row.clock = rowTime(s.updated_at);
+    row.paused = s.status === "paused";
+    return row;
+  }
+
+  /* One conversation: a tap opens it, and "..." unfolds its name and what can be done with it. The messages
+     of a group that was removed are gone, so there is nothing to open. */
+  function buildEarlierRow(s, row) {
+    const sid = String(s.id);
+    const box = el("div", "earlier-item");
+    box.setAttribute("data-session-card", sid);
+    const line = el("div", "earlier-line");
+    const isOpen = openEarlier.has(sid);
+    const unfold = function () {
+      if (isOpen) openEarlier.delete(sid);
+      else openEarlier.add(sid);
+      redrawCards();
+    };
+    line.appendChild(makeChatButton(row, s.kind === "room" && !getRoomById(s.room_id) ? unfold : function () { openChat(sid); }));
+    const more = makeButton("session-more:" + sid, "", "", unfold);
+    more.className = "icon-btn earlier-more";
+    more.setAttribute("aria-label", tf("rowMore", { name: safeStr(s.title) }));
+    more.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    more.appendChild(makeSvgIcon("more", ""));
+    line.appendChild(more);
+    box.appendChild(line);
+    if (isOpen) box.appendChild(buildSessionCard(s));
+    return box;
+  }
+
+  /* The name of a conversation. It is saved with the button or with Enter. */
+  function buildSessionName(s) {
+    const sid = String(s.id);
+    // While the field has the focus the card stays, also after the name was saved.
+    const stored = function () { return safeStr((getSessionById(sid) || s).title); };
+    const typed = (state.sessionDrafts[sid] || {}).title;
+    const canSave = function () { return Boolean(input.value.trim()) && input.value.trim() !== stored(); };
+    const save = async function () {
+      if (!canSave()) return;
+      saveBtn.disabled = true;
+      const isSaved = await updateSession(s.id, { title: input.value.trim() });
+      saveBtn.disabled = !canSave();
+      // The button is off now and has lost the focus.
+      if (isSaved) goOnAt((s.status === "archived" ? "session-restore:" : "session-pause:") + sid);
+    };
+    const input = makeText("session-name:" + sid, typed === undefined ? stored() : typed, 120, "", function (text) {
+      if (text === stored()) delete state.sessionDrafts[sid];
+      else state.sessionDrafts[sid] = { title: text };
+      saveBtn.disabled = !canSave();
+    });
+    const saveBtn = makeButton("session-save:" + sid, "btn-ghost btn-sm", t("sessionSave"), save, !canSave());
+    // The page "about" keeps its card while page "earlier" shows another one of the same conversation.
+    input.id = safeStr(state.page) + "-name-" + sid;
+    input.addEventListener("keydown", function (e) {
+      if (isImeKey(e) || e.key !== "Enter") return;
+      e.preventDefault();
+      save();
+    });
+    const field = makeField(t("aboutName"), input);
+    field.classList.add("card-field");
+    const line = el("div", "name-line");
+    line.appendChild(input);
+    line.appendChild(saveBtn);
+    field.appendChild(line);
+    return field;
+  }
+
+  /* What answers in a group: the same for all its bots, or as each of them is set. Saved at once. */
+  function buildGroupChoices(s) {
+    const sid = String(s.id);
+    const box = el("div", "card-field card-choices");
+    const mode = makeModeChoice("session-mode:" + sid, t("aboutAsSet"), safeStr(s.mode), function (value) { updateSession(s.id, { mode: value || null }); });
+    const thinking = makeSelect("session-thinking:" + sid, [["", t("aboutAsSet")]].concat(thinkingChoices()), safeStr(s.thinking), function (value) {
+      updateSession(s.id, { thinking: value || null });
+    });
+    mode.id = safeStr(state.page) + "-mode-" + sid;
+    thinking.id = safeStr(state.page) + "-thinking-" + sid;
+    box.appendChild(makeField(t("formModel"), mode));
+    box.appendChild(makeField(t("formThink"), thinking));
+    return box;
+  }
+
+  /* What can be done with a conversation. A paired phone may not delete. */
   function buildSessionCard(s) {
     const sid = String(s.id);
-    const draft = state.sessionDrafts[sid] || {};
-    const card = el("div", "session-card is-active-kind-" + safeStr(s.kind || "direct"));
+    const card = el("div", "link-list");
     card.setAttribute("data-session-card", sid);
-
-    const head = el("div", "card-head");
-    const left = el("div", "confirm-card-idline");
-    left.appendChild(makeKindBadge(s.kind));
-    left.appendChild(el("span", "status-pill status-" + safeStr(s.status || "active"), knownText("sessionStatus_", s.status || "active")));
-    if (s.listener && s.listener.running) {
-      left.appendChild(el("span", "badge badge-live", t("pollRunning")));
+    const change = function (action, label, status, next) {
+      card.appendChild(makeActRow(action + ":" + sid, t(label), async function () {
+        if (await updateSession(s.id, { status: status })) goOnAt((next || action) + ":" + sid);
+      }));
+    };
+    card.appendChild(buildSessionName(s));
+    if (s.kind === "room" && getRoomById(s.room_id)) card.appendChild(buildGroupChoices(s));
+    if (s.status === "archived") change("session-restore", "sessionRestore", "active", "session-archive");
+    else {
+      if (s.status === "paused") change("session-pause", "sessionResume", "active");
+      else change("session-pause", "sessionPause", "paused");
+      change("session-archive", "sessionArchive", "archived", "session-restore");
     }
-    if (s.pending_confirm_count > 0) {
-      left.appendChild(el("span", "badge badge-confirm", s.pending_confirm_count + " " + t("needsYou")));
-    }
-    head.appendChild(left);
-    head.appendChild(el("span", "task-time", formatTimestamp(s.updated_at || s.created_at, true)));
-    card.appendChild(head);
-
-    card.appendChild(el(isPage("about") ? "h4" : "h3", "session-title", safeStr(s.title)));
-
-    const meta = el("div", "session-meta-row");
-    if (s.bot_slug) meta.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(s.bot_slug)));
-    if (s.channel_name) meta.appendChild(el("span", "meta-pill", "#" + safeStr(s.channel_name)));
-    if (s.room && s.room.name) meta.appendChild(el("span", "meta-pill", t("kindRoom") + ": " + safeStr(s.room.name)));
-    if (s.task_count > 0) meta.appendChild(el("span", "meta-pill", tf("sessionTasks", { n: s.task_count })));
-    if (s.room && s.room.active_handoff_count > 0) {
-      meta.appendChild(el("span", "meta-pill is-warn", s.room.active_handoff_count + " " + t("roomActiveLabel")));
-    }
-    card.appendChild(meta);
-
-    // Inline Bot / Mode / Thinking controls
-    const cfg = el("div", "session-config-grid");
-    const botSel = el("select", "select-input input-sm");
-    botSel.setAttribute("aria-label", safeStr(s.title) + " " + t("ccBot"));
-    for (let i = 0; i < state.bots.length; i += 1) {
-      const opt = el("option", "", "@" + state.bots[i].slug);
-      opt.value = state.bots[i].slug;
-      if (state.bots[i].slug === (draft.bot_slug || s.bot_slug)) opt.selected = true;
-      botSel.appendChild(opt);
-    }
-    const modeInp = el("input", "text-input input-sm mono-input");
-    modeInp.type = "text";
-    modeInp.placeholder = t("labelMode");
-    modeInp.setAttribute("aria-label", safeStr(s.title) + " " + t("labelMode"));
-    modeInp.value = draft.mode !== undefined ? draft.mode : safeStr(s.mode);
-    const thinkSel = el("select", "select-input input-sm");
-    thinkSel.setAttribute("aria-label", safeStr(s.title) + " " + t("labelThinking"));
-    const levels = state.thinkingLevels.length > 0 ? state.thinkingLevels : DEFAULT_THINKING;
-    const defOpt = el("option", "", t("defaultOption"));
-    defOpt.value = "";
-    thinkSel.appendChild(defOpt);
-    for (let i = 0; i < levels.length; i += 1) {
-      const opt = el("option", "", levels[i]);
-      opt.value = levels[i];
-      if (levels[i] === (draft.thinking !== undefined ? draft.thinking : safeStr(s.thinking))) opt.selected = true;
-      thinkSel.appendChild(opt);
-    }
-    const saveDraft = function () {
-      const prev = state.sessionDrafts[sid] || {};
-      state.sessionDrafts[sid] = Object.assign({}, prev, {
-        bot_slug: botSel.value,
-        mode: modeInp.value,
-        thinking: thinkSel.value
+    if (state.isOwner) {
+      const remove = makeLossRow("session-delete:" + sid, "del_session:" + sid, "sessionDelete", "sessionConfirmDelete", async function () {
+        await deleteSession(s.id);
+        goOnAt("session-filter:" + state.sessionFilter);
       });
-    };
-    botSel.addEventListener("change", saveDraft);
-    modeInp.addEventListener("input", saveDraft);
-    thinkSel.addEventListener("change", saveDraft);
-    if (s.kind !== "room") cfg.appendChild(botSel);
-    cfg.appendChild(modeInp);
-    cfg.appendChild(thinkSel);
-    card.appendChild(cfg);
-
-    // Write to the bot or the room, or post in the channel
-    const isChannel = s.kind === "discord" || s.kind === "slack";
-    const writeLabel = tf("sessionWrite_" + (isChannel ? "channel" : (s.kind === "room" ? "room" : "direct")), { bot: roomCallExample(getRoomById(s.room_id)) });
-    const dispRow = el("div", "session-dispatch-row" + (isChannel ? " is-channel" : ""));
-    const dispInp = el("input", "text-input input-sm");
-    dispInp.type = "text";
-    dispInp.placeholder = writeLabel;
-    dispInp.setAttribute("aria-label", safeStr(s.title) + " " + writeLabel);
-    dispInp.value = typeof draft.dispatch === "string" ? draft.dispatch : "";
-    dispInp.addEventListener("input", function () {
-      const prev = state.sessionDrafts[sid] || {};
-      state.sessionDrafts[sid] = Object.assign({}, prev, { dispatch: dispInp.value });
-    });
-    const dispBtn = el("button", "btn " + (isChannel ? "btn-ghost" : "btn-primary") + " btn-xs", t(isChannel ? "sessionPostBtn" : "sessionDispatchBtn"));
-    dispBtn.type = "button";
-    dispBtn.setAttribute("data-action", "session-dispatch:" + sid);
-    const submitDispatch = async function () {
-      if (dispBtn.disabled) return;
-      const prompt = dispInp.value.trim();
-      if (!prompt) { showToast(t("toastEmptyPrompt"), "warn"); return; }
-      dispBtn.disabled = true;
-      card.setAttribute("data-busy", "1");
-      let ok = false;
-      try {
-        ok = await dispatchSession(s.id, prompt, "send");
-      } finally {
-        dispBtn.disabled = false;
-        card.removeAttribute("data-busy");
-        scheduleRender({ sessions: true });
-      }
-      if (ok) {
-        dispInp.value = "";
-        if (state.sessionDrafts[sid]) {
-          delete state.sessionDrafts[sid].dispatch;
-          if (Object.keys(state.sessionDrafts[sid]).length === 0) delete state.sessionDrafts[sid];
-        }
-      }
-    };
-    const ask = function () { askInSession(s.id, dispInp.value.trim()); };
-    dispBtn.addEventListener("click", submitDispatch);
-    dispInp.addEventListener("keydown", function (e) {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key !== "Enter") return;
-      e.preventDefault();
-      // In a channel, Enter must not publish a question that was meant for the bot.
-      if (isChannel && dispInp.value.trim()) ask();
-      else submitDispatch();
-    });
-    dispRow.appendChild(dispInp);
-    // What a button does stands below, because a touch screen shows no tooltip.
-    const hints = el("div", "session-hints");
-    const addButton = function (btn, hint) {
-      dispRow.appendChild(btn);
-      if (!hint) return;
-      const line = el("p", "form-hint");
-      line.id = "hint-" + hint + "-" + sid;
-      line.appendChild(el("strong", "", btn.textContent + ": "));
-      line.appendChild(el("span", "", t(hint)));
-      hints.appendChild(line);
-      btn.setAttribute("aria-describedby", line.id);
-    };
-    if (isChannel) addButton(makeButton("session-ask:" + sid, "btn-primary btn-xs", t("sessionAskBtn"), ask), "sessionAskHint");
-    // Only the owner speaks and listens in a channel.
-    if (!isChannel || state.isOwner) addButton(dispBtn, isChannel ? "sessionPostHint" : "");
-    if (isChannel && state.isOwner) {
-      addButton(makeButton("session-poll:" + sid, "btn-ghost btn-xs", t("sessionPollOnceBtn"), function () {
-        dispatchSession(s.id, "", "poll_once");
-      }), "sessionPollOnceHint");
+      card.appendChild(remove);
+      card.appendChild(explain(remove, t("sessionDelete"), "aboutDeleteNote"));
     }
-    card.appendChild(dispRow);
-    if (isChannel) card.appendChild(hints);
-
-    // Actions Row
-    const actions = el("div", "session-actions");
-    const leftActs = el("div", "session-actions-group");
-    const openBtn = el("button", "btn btn-accent btn-xs", t("sessionOpen"));
-    openBtn.type = "button";
-    openBtn.setAttribute("data-action", "session-open:" + sid);
-    openBtn.addEventListener("click", function () { openSessionInChat(s.id); });
-    leftActs.appendChild(openBtn);
-
-    const saveBtn = el("button", "btn btn-ghost btn-xs", t("sessionSave"));
-    saveBtn.type = "button";
-    saveBtn.setAttribute("data-action", "session-save:" + sid);
-    saveBtn.addEventListener("click", function () {
-      const patch = { mode: modeInp.value.trim() || null, thinking: thinkSel.value || null };
-      if (s.kind !== "room" && botSel.value) patch.bot_slug = botSel.value;
-      updateSession(s.id, patch);
-    });
-    leftActs.appendChild(saveBtn);
-    actions.appendChild(leftActs);
-
-    const rightActs = el("div", "session-actions-group");
-    if (s.status === "archived") {
-      const resBtn = el("button", "btn btn-ghost btn-xs", t("sessionRestore"));
-      resBtn.type = "button";
-      resBtn.setAttribute("data-action", "session-restore:" + sid);
-      resBtn.addEventListener("click", function () { updateSession(s.id, { status: "active" }); });
-      rightActs.appendChild(resBtn);
-    } else {
-      const pBtn = el("button", "btn btn-ghost btn-xs", s.status === "paused" ? t("sessionResume") : t("sessionPause"));
-      pBtn.type = "button";
-      pBtn.setAttribute("data-action", "session-pause:" + sid);
-      pBtn.addEventListener("click", function () {
-        updateSession(s.id, { status: s.status === "paused" ? "active" : "paused" });
-      });
-      rightActs.appendChild(pBtn);
-      const archBtn = el("button", "btn btn-ghost btn-xs", t("sessionArchive"));
-      archBtn.type = "button";
-      archBtn.setAttribute("data-action", "session-archive:" + sid);
-      archBtn.addEventListener("click", function () { updateSession(s.id, { status: "archived" }); });
-      rightActs.appendChild(archBtn);
-    }
-    const delKey = "del_session:" + sid;
-    const isConfirmDel = state.pendingConfirmKey === delKey;
-    const delBtn = el("button", "btn btn-danger btn-xs", isConfirmDel ? t("sessionConfirmDelete") : t("sessionDelete"));
-    delBtn.type = "button";
-    delBtn.setAttribute("data-action", "session-delete:" + sid);
-    delBtn.addEventListener("click", function () {
-      if (isConfirmDel) deleteSession(s.id);
-      else { state.pendingConfirmKey = delKey; redrawCards(); }
-    });
-    // A paired phone may not delete.
-    if (state.isOwner) rightActs.appendChild(delBtn);
-    actions.appendChild(rightActs);
-    card.appendChild(actions);
     return card;
+  }
+
+  /* The name of the AI that answers for a bot, with the words of the list of models. */
+  function botAiName(bot) {
+    const mode = safeStr(bot.execution_mode);
+    const fixed = [bot.provider, bot.model].filter(Boolean).join("/");
+    if (!mode || mode === "auto" || mode === "router:default") return fixed || t("modelAuto");
+    const known = Array.from(dom.modeSelect.options).find(function (option) { return option.value === mode; });
+    return known ? known.textContent : mode.slice(mode.indexOf(":") + 1);
   }
 
   /* What a bot is set to, and what can be done with it. */
   function buildFleetBotCard(b) {
-    const card = el("div", "glass-card");
-    const head = el("div", "card-head");
-    const left = el("div", "confirm-card-idline");
-    left.appendChild(makeBotAvatar(b, ""));
-    const titles = el("div");
-    titles.appendChild(el("div", "agent-name", safeStr(b.name || b.slug)));
-    titles.appendChild(el("div", "mono-cell agent-slug", "@" + safeStr(b.slug)));
-    left.appendChild(titles);
-    head.appendChild(left);
-    if (b.paused) head.appendChild(el("span", "badge badge-danger", t("botPaused")));
-    card.appendChild(head);
-
-    const meta = el("div", "session-meta-row");
-    if (b.access_mode) meta.appendChild(el("span", "meta-pill", safeStr(b.access_mode)));
-    const rt = [b.provider, b.model].filter(Boolean).join("/") || "auto";
-    meta.appendChild(el("span", "meta-pill", truncate(rt, 28)));
-    if (b.effective_thinking) meta.appendChild(el("span", "meta-pill is-thinking", safeStr(b.effective_thinking)));
-    card.appendChild(meta);
-    if (b.description) card.appendChild(el("div", "confirm-context", truncate(botDescription(b), 100)));
-
-    const acts = el("div", "session-actions-group");
-    if (state.isOwner) acts.appendChild(makeButton("bot-pause:" + b.slug, "btn-ghost btn-sm", b.paused ? t("botResume") : t("botPause"), function () { toggleBotPause(b.slug, !b.paused); }));
-    acts.appendChild(makeButton("bot-edit-open:" + b.slug, "btn-ghost btn-sm", t("botEdit") + (hasBotEdits(b.slug) ? " · " + t("notSaved") : ""), function () { openBotEditor(b.slug); }));
-
+    const card = el("div", "link-list");
+    card.appendChild(el("p", "card-facts", [
+      "@" + safeStr(b.slug), b.access_mode ? t("aboutAccess_" + safeStr(b.access_mode).replace(/-/g, "_")) : "",
+      tf("aboutAi", { model: botAiName(b) }), tf("aboutThink", { level: thinkingWord(b.effective_thinking || "auto") })
+    ].filter(Boolean).join(" · ")));
+    // A paired phone may change nothing here.
+    if (!state.isOwner) return card;
+    card.appendChild(makeLinkRow("bot-edit-open:" + b.slug, tf("aboutEdit", { bot: safeStr(b.name || b.slug) }), hasBotEdits(b.slug) ? t("notSaved") : "", function () { openBotEditor(b.slug); }));
+    card.appendChild(makeActRow("bot-pause:" + b.slug, t(b.paused ? "botResume" : "botPause"), function () { toggleBotPause(b.slug, !b.paused); }));
     const key = "del_bot:" + b.slug;
-    const confirming = state.pendingConfirmKey === key;
-    const remove = makeButton("bot-remove:" + b.slug, "btn-danger btn-sm", confirming ? t("botConfirmRemove") : t("botRemove"), function () {
-      if (confirming) removeBot(b.slug);
-      else { state.pendingConfirmKey = key; redrawCards(); }
-    });
-    if (state.isOwner) acts.appendChild(remove);
-    const loss = confirming ? teamLossText(b.slug) : "";
+    const remove = makeLossRow("bot-remove:" + b.slug, key, "botRemove", "botConfirmRemove", function () { removeBot(b.slug); });
+    const loss = state.pendingConfirmKey === key ? teamLossText(b.slug) : "";
     if (loss) {
-      const warning = el("div", "alert-banner is-warn", loss);
+      const warning = el("div", "alert-banner is-warn card-banner", loss);
       warning.id = "bot-remove-loss";
       remove.setAttribute("aria-describedby", warning.id);
       card.appendChild(warning);
     }
-    card.appendChild(acts);
+    card.appendChild(remove);
     return card;
   }
 
-  /* The members and the limits of a group, and what can be done with it. */
+  /* What the bots of a group did since your last message, counted as the server does it: a pass that was
+     stopped does not count. Null while the group is not loaded. */
+  function groupWork(room) {
+    const detail = state.activeRoomDetail;
+    if (!detail || String(detail.room.id) !== String(room.id)) return null;
+    const asked = detail.messages.filter(function (m) { return m.root_human_seq === m.sequence; }).pop();
+    const passes = asked ? detail.handoffs.filter(function (h) { return h.root_human_seq === asked.sequence; }) : [];
+    const counted = passes.filter(function (h) { return h.status !== "capped" && h.status !== "cancelled_by_stop"; });
+    return {
+      hops: counted.reduce(function (most, h) { return Math.max(most, Number(h.hop || 0)); }, 0),
+      turns: counted.length,
+      passes: passes.map(function (h) { return [safeStr(h.to_bot), safeStr(h.status)]; })
+    };
+  }
+
+  function buildMemberChip(slug) {
+    const chip = makeButton("group-member:" + slug, "", "", function () { openChat(chatKey("bot", slug)); });
+    chip.className = "member-chip";
+    chip.disabled = !findBot(slug);
+    chip.appendChild(makeBotAvatar(slug, ""));
+    chip.appendChild(el("span", "", botName(slug)));
+    return chip;
+  }
+
+  /* The members of a group, how far they went, and what can be done with it. */
   function buildFleetRoomCard(rm) {
-    const card = el("div", "glass-card");
-    const head = el("div", "card-head");
-    const left = el("div", "confirm-card-idline");
-    left.appendChild(makeKindBadge("room"));
-    left.appendChild(el("h4", "card-title", safeStr(rm.name)));
-    head.appendChild(left);
-    if (rm.active_handoff_count > 0) {
-      head.appendChild(el("span", "badge badge-confirm", rm.active_handoff_count + " " + t("roomActiveLabel")));
+    const box = el("div", "about-parts");
+    const members = el("div", "member-chips");
+    rm.members.forEach(function (slug) { members.appendChild(buildMemberChip(slug)); });
+    box.appendChild(aboutSection(t("aboutMembers"), [members]));
+
+    const work = groupWork(rm);
+    const card = el("div", "link-list");
+    if (work) {
+      const facts = el("div", "card-facts");
+      facts.appendChild(el("p", "", tf("aboutHops", { a: work.hops, b: Number(rm.max_hops || 4) })));
+      facts.appendChild(el("p", "", tf("aboutTurns", { a: work.turns, b: Number(rm.max_turns || 8) })));
+      const pills = el("div", "session-meta-row");
+      work.passes.slice(-8).forEach(function (pass) {
+        pills.appendChild(el("span", "status-pill status-" + pass[1].replace(/[^a-z0-9_]/gi, ""), botName(pass[0]) + ": " + knownText("pass_", pass[1])));
+      });
+      if (work.passes.length > 0) facts.appendChild(pills);
+      card.appendChild(facts);
     }
-    card.appendChild(head);
-
-    const meta = el("div", "session-meta-row");
-    (Array.isArray(rm.members) ? rm.members : []).forEach(function (slug) { meta.appendChild(el("span", "meta-pill is-bot", "@" + slug)); });
-    meta.appendChild(el("span", "meta-pill", Number(rm.message_count || 0) + " " + t("roomMessagesLabel")));
-    meta.appendChild(el("span", "meta-pill", Number(rm.handoff_count || 0) + " " + t("roomHandoffsLabel")));
-    meta.appendChild(el("span", "meta-pill", tf("roomLimits", { hops: Number(rm.max_hops || 4), turns: Number(rm.max_turns || 8) })));
-    card.appendChild(meta);
-
-    const acts = el("div", "session-actions-group");
-    acts.appendChild(makeButton("room-stop:" + rm.id, "btn-confirm btn-sm", t("roomStop"), function () { stopRoom(rm.id); }));
-    const key = "del_room:" + rm.id;
-    const confirming = state.pendingConfirmKey === key;
-    const remove = makeButton("room-remove:" + rm.id, "btn-danger btn-sm", confirming ? t("roomConfirmRemove") : t("roomRemove"), function () {
-      if (confirming) removeRoom(rm.id);
-      else { state.pendingConfirmKey = key; redrawCards(); }
-    });
-    if (state.isOwner) acts.appendChild(remove);
-    card.appendChild(acts);
-    return card;
+    card.appendChild(makeActRow("room-stop:" + rm.id, t("aboutStopGroup"), function () { stopRoom(rm.id); }));
+    if (state.isOwner) {
+      card.appendChild(makeLossRow("room-remove:" + rm.id, "del_room:" + rm.id, "roomRemove", "roomConfirmRemove", function () { removeRoom(rm.id); }));
+    }
+    const part = aboutSection("", [card]);
+    const name = el("div", "field-name");
+    const title = el("h3", "menu-group-title", t("aboutLimits"));
+    name.appendChild(title);
+    name.appendChild(explain(title, t("aboutLimits"), "aboutLimitsTip"));
+    part.insertBefore(name, card);
+    box.appendChild(part);
+    return box;
   }

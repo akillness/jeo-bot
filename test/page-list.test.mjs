@@ -1,8 +1,22 @@
-// The lists of sessions, channels, bots and rooms, and the actions on them.
+// The list of chats, page "about", the pages that add something, and the actions on them.
 import assert from "node:assert/strict";
 import test from "node:test";
-import vm from "node:vm";
-import { BASICS, FakeNode, asset, cssRule, pageParts } from "./page-parts.mjs";
+import { BASICS, FakeNode, HANGUL, asset, cssRule, pageConst, pageParts } from "./page-parts.mjs";
+
+/* What draws the soft lists of page "about". */
+const CARDS = [...BASICS, "makeActRow", "makeLossRow", "makeLinkRow", "makeLinkList", "aboutSection"];
+/* What draws page "earlier" in place. A real node that moves leaves its old place. */
+const IN_PLACE = ["renderSessionsView", "reconcileChildren", "storedArchive", "lastUsedFirst"];
+const HANGUL_PARTS = Object.fromEntries(["HANGUL_FIRST", "HANGUL_LAST", "HANGUL_VOWELS"].map((name) => [name, pageConst(name)]));
+class Grid extends FakeNode {
+  insertBefore(node, next) {
+    if (node.parentNode === this) this.children.splice(this.children.indexOf(node), 1);
+    return super.insertBefore(node, next);
+  }
+}
+const grids = () => Object.fromEntries(["sessionsFilterBar", "sessionsGrid"].map((n) => [n, new Grid("div")]));
+const cardOf = (s) => Object.assign(new FakeNode("div"), { sid: String(s.id) });
+const buttons = (node) => node.all((n) => n.tag === "button").map((n) => n.getAttribute("data-action").split(":")[0]);
 
 test("the toast after a session action says what really happened", async () => {
   const toasts = [];
@@ -31,45 +45,49 @@ test("the toast after a session action says what really happened", async () => {
   assert.match(text, /nobody answers.*@nubi/);
 });
 
-test("session cards keep the order of the list when one is added", () => {
-  const dom = Object.fromEntries(["sessionsKpiBar", "sessionsFilterBar", "sessionsGrid"].map((n) => [n, new FakeNode("div")]));
-  const session = (id) => ({ id, kind: "direct", status: "active" });
-  const state = {
-    channels: [], bots: [], rooms: [], sessions: [session(2), session(1)],
-    sessionFilter: "all", archivedSessions: [], dirty: {}
-  };
+test("conversations keep their cards and their places while one of them is used", () => {
+  const dom = grids();
+  const session = (id, title = "") => ({ id, title, kind: "direct", status: "active", updated_at: `2026-01-0${id}` });
+  const state = { channels: [], bots: [], rooms: [], sessions: [session(2), session(1)], sessionFilter: "all", archivedSessions: [], dirty: {} };
   let held = "";
-  const { page } = pageParts([...BASICS, "renderSessionsView"], {
-    state, dom, SESSION_FILTERS: ["all"],
-    captureActionFocus: () => () => {},
-    isCardHeld: (card) => card.getAttribute("data-session-card") === held,
-    buildSessionCard: (s) => {
-      const card = new FakeNode("div");
-      card.setAttribute("data-session-card", s.id);
-      return card;
-    }
+  let used = false;
+  let built = [];
+  const { page } = pageParts([...BASICS, ...IN_PLACE], {
+    state, dom, renderedSigs: new WeakMap(), openEarlier: new Set(), captureActionFocus: () => () => {}, isInUse: () => used, isCardHeld: (card) => card.sid === held,
+    earlierRow: (s) => ({ name: s.title, faces: [] }), buildEarlierRow: (s) => { built.push(s.id); return cardOf(s); }
   });
-  const order = () => dom.sessionsGrid.children.map((c) => c.getAttribute("data-session-card")).join();
-  page.renderSessionsView();
-  assert.equal(order(), "2,1");
-  state.sessions.unshift(session(3));
+  const draw = () => { built = []; page.renderSessionsView(); return dom.sessionsGrid.children.map((c) => c.sid).join(); };
+  assert.equal(draw(), "2,1");
+  const first = dom.sessionsGrid.children[1];
+  state.sessions = [session(2), session(1), session(3)];
   held = "1";
-  page.renderSessionsView();
-  assert.equal(order(), "2,1,3", "nothing jumps while the owner writes in a card");
+  assert.equal(draw(), "2,1,3", "nothing jumps while the owner writes in a card");
+  assert.equal(state.dirty.sessions, true, "it is drawn later");
   held = "";
-  page.renderSessionsView();
-  assert.equal(order(), "3,2,1");
+  used = true;
+  assert.equal(draw(), "2,1,3", "nor under the mouse or while the focus is there");
+  assert.deepEqual(built, []);
+  used = false;
+  assert.equal(draw(), "3,2,1", "the newest one first");
+  assert.deepEqual(built, [], "a card that says the same is not built again");
+  assert.equal(dom.sessionsGrid.children[2], first);
+  state.sessions = [session(1, "New name"), session(3)];
+  assert.equal(draw(), "3,1");
+  assert.deepEqual(built, [1]);
+  state.sessions = [];
+  assert.equal(draw(), "");
+  assert.equal(dom.sessionsGrid.children.length, 1, "one line says that there is none");
 });
 
 test("a channel that will not answer says why and leads to the setting", () => {
   const opened = [];
-  const state = { channelPollDrafts: {}, channelDrafts: {}, expandedChannelAudit: new Set(), lang: "en", isOwner: true };
-  const { page, texts } = pageParts([...BASICS, "buildChannelCard", "channelProblemText", "isFixedInBot"], {
-    state, botName: (slug) => slug,
+  const state = { channelPollDrafts: {}, executor: {}, lang: "en", isOwner: true };
+  const { page, texts } = pageParts([...CARDS, "buildChannelCard", "buildChannelProblem", "buildChannelTimes", "buildChannelMore", "channelWord", "isChannelConnected", "channelProblemText", "isFixedInBot"], {
+    state, botName: (slug) => slug, formatTimestamp: (at) => at,
     openBotEditor: (...args) => opened.push(args), openAiSetup: () => opened.push(["ai"])
   });
   const problem = (code, agents = [], ready = [], bot = "jeo") => ({ code, bot, agents, ready });
-  const card = (...problems) => page.buildChannelCard({ name: "news", kind: "slack", bot_slug: "jeo", problems });
+  const card = (...problems) => page.buildChannelCard({ name: "news", kind: "slack", bot_slug: "jeo", problems, token_env: "NEWS_TOKEN", listener: { last_poll_at: "today" } });
   const fix = (node) => {
     node.action("channel-fix:news").click();
     return opened.splice(0)[0];
@@ -94,10 +112,61 @@ test("a channel that will not answer says why and leads to the setting", () => {
   assert.equal(card().action("channel-fix:news"), undefined);
   state.isOwner = false;
   assert.equal(card(problem("no_provider")).action("channel-fix:news"), undefined, "a paired device can do neither");
-  // What the server refuses there is not drawn. What only shows something is.
-  const actions = card().all((n) => n.tag === "button").map((n) => n.getAttribute("data-action")).sort();
-  assert.deepEqual(actions, ["channel-audit:news", "channel-session:news"]);
+  // What the server refuses there is not drawn. How the channel is stays.
+  assert.deepEqual(buttons(card()), []);
   assert.equal(card().all((n) => n.tag === "input").length, 0);
+  assert.ok(card().textContent.includes("NEWS_TOKEN") && card().textContent.includes("today"));
+  state.isOwner = true;
+  for (const action of ["channel-poll", "channel-edit", "channel-test", "channel-cursor", "channel-remove", "about-thread"]) assert.ok(buttons(card()).includes(action), action);
+});
+
+test("what is chosen for a channel runs one after the other, and a double tap counts once", async () => {
+  const running = { interval_secs: 15, dry_run: false, running: true };
+  const ch = { name: "news", kind: "slack", bot_slug: "jeo", problems: [], token_env: "NEWS_TOKEN", channel_id: "C0123456789", env_status: { token_env_set: true }, listener: running };
+  const state = { channelPollDrafts: {}, executor: {}, isOwner: true, channels: [ch] };
+  const calls = [];
+  let open = 0;
+  const { page, texts } = pageParts([...CARDS, "buildChannelCard", "buildListening", "buildChannelMore", "channelPoll", "listenToChannel", "isChannelConnected", "findChannel", "whyNotRead", "whyNotPost"], {
+    state, renderedSigs: new WeakMap(), buildChannelProblem: () => new FakeNode("div"),
+    document: { createElement: (tag) => Object.assign(new FakeNode(tag), { closest: () => null }) },
+    makeField: (_label, control) => { const field = new FakeNode("div"); field.appendChild(control); return field; },
+    makeSwitch: (action, _label, _tip, checked, onChange) => page.makeButton(action, "", "", () => onChange(!checked)),
+    makeNumber: (action, value) => Object.assign(page.makeButton(action, "", "", () => {}), { value }),
+    channelAction: async (_name, path, body) => {
+      open += 1;
+      assert.equal(open, 1, "never two at the same time");
+      calls.push(path + (body.interval_secs ? ` ${body.interval_secs} ${body.dry_run}` : ""));
+      await new Promise((done) => setTimeout(done, 2));
+      open -= 1;
+      ch.listener = { ...running, ...body, running: path === "/listen/start" };
+      return true;
+    },
+    ensureChannelSession: async () => "s1", dispatchSession: async () => { calls.push("look"); await new Promise((done) => setTimeout(done, 2)); return true; }, showToast: (text) => calls.push(text)
+  });
+  const draw = () => { const box = new FakeNode("div"); box.appendChild(page.buildChannelCard(ch)); return box; };
+  const settle = async () => { for (let i = 0; i < 12; i += 1) await new Promise((done) => setTimeout(done, 2)); return calls.splice(0); };
+  let card = draw();
+  assert.equal(card.action("channel-poll:news"), undefined, "while it listens the server refuses another look");
+  // The number is left with a click on the switch below it.
+  const secs = card.action("channel-secs:news");
+  secs.value = "7";
+  secs.listeners.change();
+  card.action("channel-dry:news").click();
+  assert.deepEqual(await settle(), ["/listen/stop", "/listen/start 7 true"], "one start has both");
+  assert.deepEqual({ ...state.channelPollDrafts }, {});
+  card = draw();
+  card.action("channel-listen:news").click();
+  assert.deepEqual(await settle(), ["/listen/stop"]);
+  card = draw();
+  card.action("channel-poll:news").click();
+  card.action("channel-poll:news").click();
+  assert.deepEqual(await settle(), ["look"]);
+  // Without a token nothing is asked of the server, and the reason stands there.
+  ch.env_status = {};
+  card = draw();
+  card.action("channel-poll:news").click();
+  card.action("channel-listen:news").click();
+  assert.deepEqual(await settle(), [1, 2].map(() => texts.channelMissing.replace("{names}", "NEWS_TOKEN")));
 });
 
 test("changing a bot warns about the channels it answers in, also through a room", async () => {
@@ -137,8 +206,9 @@ test("a slug that cannot be used is explained at its field", async () => {
   dom.botCreateForm.reset = () => {};
   let answer = {};
   const toasts = [];
-  const { page, texts } = pageParts([...BASICS, "createBot", "markField", "clearMark"], {
-    dom, state: {}, Event: class { constructor(type) { this.type = type; } },
+  dom.botCreateForm.elements = [dom.botCreateSlug];
+  const { page, texts } = pageParts([...BASICS, "createBot", "markField", "clearMark", "clearMarks", "refuseField"], {
+    dom, state: {}, showFormField: (field) => field.focus(), Event: class { constructor(type) { this.type = type; } },
     apiFetch: async () => answer, extractErrMsg: (data) => data.error, showToast: (text) => toasts.push(text)
   }, "ko");
   const submit = () => page.createBot({ preventDefault() {} });
@@ -162,61 +232,319 @@ test("a slug that cannot be used is explained at its field", async () => {
   assert.equal(dom.botCreateSlug.getAttribute("aria-invalid"), null);
 });
 
-test("an open room has its own entry in the list of the chat", () => {
-  const select = new FakeNode("select");
-  Object.defineProperty(select, "options", { get: () => select.children });
-  const dom = { chatSessionSelect: select, chatSessionKindPill: new FakeNode("span") };
-  const session = { id: 4, kind: "direct", status: "open", title: "notes" };
-  const state = { lang: "en", sessions: [session], selectedSessionId: null, activeRoomDetail: null };
-  const { page, texts } = pageParts([...BASICS, "renderChatSessionBar", "kindLabel", "getActiveSession"], {
-    state, dom, getSessionById: (id) => state.sessions.find((s) => String(s.id) === String(id)) ?? null
+test("each bot, group and channel has its row, and the row leads to it", () => {
+  const calls = [];
+  const task = (id, at, more) => ({ id, bot_slug: "jeo", state: "done", prompt: "Hello", updated_at: at, ...more });
+  const state = {
+    bots: [{ slug: "jeo" }, { slug: "nubi", paused: true }], selectedSessionId: null, newChat: null,
+    rooms: [{ id: "r1", name: "Trip", members: ["jeo", "nubi"], active_handoff_count: 0, last_message: { sender: "human", text: "@jeo hi", created_at: "2026-01-05" } }],
+    channels: [{ name: "ops", kind: "slack", bot_slug: "jeo", problems: [], recent_events: [] }],
+    sessions: [{ id: "s1", kind: "direct", status: "active", bot_slug: "jeo", title: "Release" }, { id: "s9", kind: "direct", status: "archived", bot_slug: "jeo" }],
+    tasksById: new Map([task(1, "2026-01-01", { result_text: "**First** answer" }), task(2, "2026-01-03", { session_id: "s1", result_text: "# Newest\nanswer" }), task(3, "2026-01-09", { session_id: "s9" })].map((t) => [t.id, t]))
+  };
+  let waits = [];
+  let open = null;
+  const { page, texts } = pageParts([
+    "safeStr", "chatKey", "chatRows", "loadedMessages", "newestFirst", "plainLine", "firstLine", "chatOf", "chatInfo", "channelTitle", "kindLabel", "channelWord", "isChannelConnected", "sessionOfRoom", "rowOfSession",
+    "getRoomById", "findChannel", "getSessionById", "openChat", "openRow", "currentChatKey"
+  ], {
+    state, waitingItems: () => waits, teamHostSlug: () => "jeo", teamRunList: () => [], sessionsOfBot: () => [], botDescription: (bot) => `about ${bot.slug}`,
+    botName: (slug) => slug, findBot: (slug) => state.bots.find((b) => b.slug === slug), isTeamTask: () => false, getActiveSession: () => state.sessions.find((s) => s.id === open) ?? null,
+    openSessionInChat: (id) => calls.push(`session ${id}`), openRoomInChat: (id) => calls.push(`room ${id}`), startChannelChat: (name) => calls.push(`channel ${name}`),
+    switchBot: (slug) => calls.push(`bot ${slug}`), channelSession: () => null, isTeamQuestion: () => false, isRunOpen: () => false
   });
-  const shown = () => { page.renderChatSessionBar(); return select.children.map((o) => o.value); };
-  assert.deepEqual(shown(), ["", "4"]);
-  assert.equal(select.value, "");
-
-  state.activeRoomDetail = { room: { id: "r1", name: "war-room" } };
-  assert.deepEqual(shown(), ["", "room:r1", "4"]);
-  assert.equal(select.value, "room:r1", "the direct thread is not chosen, so it can be chosen");
-  assert.equal(select.children[1].textContent, `[${texts.kindRoom}] war-room`);
-
-  state.activeRoomDetail = null;
-  assert.deepEqual(shown(), ["", "4"]);
-  assert.equal(select.value, "");
-  // The room of a session is that session.
-  state.activeRoomDetail = { room: { id: "r1", name: "war-room" } };
-  state.selectedSessionId = 4;
-  assert.deepEqual(shown(), ["", "4"]);
-  assert.equal(select.value, "4");
+  const rows = (isSeen = () => true) => page.chatRows(page.loadedMessages(), isSeen);
+  const line = (row) => [row.key, row.name, row.text, row.tag, row.isNew, row.waits].join("|");
+  assert.deepEqual(rows().map(line), [
+    "room:r1|Trip|@jeo hi||false|0",
+    `bot:jeo|jeo|Newest answer|${texts.rowLeads}|false|0`,
+    "bot:nubi|nubi|about nubi||false|0",
+    `channel:ops|Slack #ops|${texts.rowOff}||false|0`
+  ], "an archived conversation is not in it, and your own words stand without a name");
+  const tap = (row) => { calls.length = 0; page.openRow(row); return calls.join(); };
+  assert.deepEqual(rows().map(tap), ["room r1", "session s1", "bot nubi", "channel ops"], "the newest conversation of a bot");
+  state.rooms[0].last_message = { sender: "nubi", text: "Hi", created_at: "2026-01-05" };
+  assert.equal(line(rows(() => false)[0]), "room:r1|Trip|nubi: Hi||true|0");
+  waits = [{ key: "bot:jeo", title: "May I?" }];
+  assert.equal(line(rows()[0]), `bot:jeo|jeo|May I?|${texts.rowLeads}|false|1`, "a question comes first");
+  assert.equal(tap(rows()[0]), "bot jeo", "and the row leads to it");
+  const news = rows((key) => key !== "bot:jeo").find((row) => row.key === "bot:jeo");
+  assert.deepEqual([news.isNew, news.waits], [true, 1]);
+  // What is archived is not in the list, and neither is its question. Its bot shows the newest one that is.
+  waits = [{ key: "s9", title: "Old question" }];
+  state.sessions[1].title = "Archived";
+  assert.equal(line(rows().find((row) => row.key === "bot:jeo")), `bot:jeo|jeo|Newest answer|${texts.rowLeads}|false|0`);
+  open = "s9";
+  assert.equal(tap(rows().find((row) => row.key === "bot:jeo")), "session s1", "an archived conversation is left with a tap on its bot");
+  // The channel of a conversation was removed. Its question stands at the bot, where the conversation is now.
+  state.sessions.push({ id: "s4", kind: "slack", status: "active", bot_slug: "nubi", channel_name: "gone", title: "gone" });
+  waits = [{ key: "s4", title: "In the channel" }];
+  assert.equal(line(rows()[0]), "bot:nubi|nubi|In the channel||false|1");
+  assert.equal(tap(rows()[0]), "session s4");
 });
 
-test("choosing the direct thread or the room in that list goes there", () => {
-  const source = asset("app.js");
-  const from = source.indexOf('dom.chatSessionSelect.addEventListener("change", ');
-  const handler = source.slice(from, source.indexOf("\n    });", from) + 8);
-  const calls = [];
-  const select = new FakeNode("select");
-  const state = { selectedSessionId: null, activeRoomDetail: { room: { id: "r1" } }, roomFetchSeq: 0 };
-  const { page } = pageParts(["leaveRoom", "openRoomInChat"], {
-    dom: { chatSessionSelect: select }, state, setActiveView: (view) => calls.push(view),
-    loadRoomDetail: (id) => calls.push(`room ${id}`), openSessionInChat: (id) => calls.push(`session ${id}`)
+test("a chosen answer stays with its conversation, also when the next one is with the same bot", () => {
+  const state = { bots: [{ slug: "jeo" }] };
+  let key = "s1";
+  const { page } = pageParts(["safeStr", "openChat"], { state, currentChatKey: () => key, isNarrow: () => true });
+  const reply = () => { page.openChat("bot:jeo"); return state.replyParentId; };
+  state.replyParentId = 14;
+  assert.equal(reply(), null);
+  key = "bot:jeo";
+  state.replyParentId = 15;
+  assert.equal(reply(), 15, "the open conversation is opened again");
+});
+
+test("what page about was about is gone: the page is left, once, and shows no other chat", () => {
+  const state = { dirty: {}, page: "about" };
+  const done = [];
+  let chat = { row: "bot:mina" };
+  const { page, texts } = pageParts(["leaveAbout", "renderAbout"], {
+    state, aboutRow: "bot:mina", dom: {}, aboutKey: () => "", chatInfo: (key) => (key === "bot:mina" ? null : (key === "bot:tok" ? {} : chat)), goingRow: "", isAboutInUse: () => false, isPage: (name) => name === state.page, topLayer: () => ({}),
+    reconcileChildren: () => done.push("drawn"), closePopup: () => done.push("left"), showToast: (text) => done.push(text), aboutParts: () => []
   });
-  vm.runInContext(handler, page);
-  const choose = (value) => { select.value = value; select.listeners.change(); };
-  choose("");
-  assert.equal(state.activeRoomDetail, null);
-  assert.deepEqual(calls, []);
-  choose("room:r1");
-  choose("4");
-  assert.deepEqual(calls, ["chat", "room r1", "session 4"]);
+  page.renderAbout();
+  chat = { row: "bot:mina", key: "sess-2" };
+  page.renderAbout();
+  assert.deepEqual(done.splice(0), ["drawn", "drawn"]);
+  chat = { row: "bot:jeo" };
+  page.renderAbout();
+  page.renderAbout();
+  assert.deepEqual(done.splice(0), [texts.aboutGone, "left"]);
+  // The live connection may tell it before the answer to this device is here.
+  Object.assign(page, { aboutRow: "bot:mina", goingRow: "bot:mina" });
+  page.renderAbout();
+  assert.deepEqual(done.splice(0), ["left"]);
+  // It is still there, and only another chat is opening.
+  Object.assign(page, { aboutRow: "bot:tok", goingRow: "" });
+  page.renderAbout();
+  assert.deepEqual(done, ["left"]);
+});
+
+test("the empty chat of a channel goes with its channel, and who removed it here is not told", () => {
+  const state = { channels: [{ name: "news" }], newChat: { bot: "tok", channel: "news" }, dirty: { topbar: false, chat: false } };
+  const said = [];
+  const { page, texts } = pageParts(["safeStr", "chatKey", "leaveGoneChannel", "findChannel", "markDirty"], { state, goingRow: "", showToast: (text) => said.push(text) });
+  page.leaveGoneChannel();
+  assert.equal(state.newChat.channel, "news");
+  state.channels = [];
+  page.leaveGoneChannel();
+  page.leaveGoneChannel();
+  assert.deepEqual([state.newChat, state.dirty.chat, said.splice(0)], [null, true, [texts.aboutGone]]);
+  Object.assign(state, { newChat: { bot: "tok", channel: "news" } });
+  page.goingRow = "channel:news";
+  page.leaveGoneChannel();
+  assert.deepEqual([state.newChat, said], [null, []]);
+});
+
+test("what the server would refuse is said at its field, and a token is not sent", async () => {
+  const names = ["ccName", "ccBot", "ccRoom", "ccChannelId", "ccWebhookEnv", "ccTokenEnv", "ccSigningEnv", "ccPubkeyEnv", "ccAllowedChannels", "ccAllowedUsers", "ccRequireMention"];
+  const dom = Object.fromEntries(names.map((id) => [id, Object.assign(new FakeNode("input"), { id })]));
+  dom.channelCreateForm = Object.assign(new FakeNode("form"), { elements: names.map((id) => dom[id]), reset() {} });
+  names.forEach((id) => dom.channelCreateForm.appendChild(dom[id]));
+  dom.channelCreateSubmit = new FakeNode("button");
+  dom.ccTokenEnv.placeholder = "SLACK_BOT_TOKEN";
+  const state = { channelCreateKind: "slack", editingChannelName: null, bots: [] };
+  const sent = [];
+  const { page, texts } = pageParts([...BASICS, "saveChannel", "wrongChannelField", "noBotText", "clearMarks", "clearMark", "markField", "refuseField", "chatKey"], {
+    state, dom, findChannel: (name) => (name === "news" ? {} : null), showFormField: (field) => field.focus(), Event: class { constructor(type) { this.type = type; } }, parseCsv: () => [],
+    apiFetch: async (path, options) => { sent.push([path, options.body]); return { ok: true, status: 201, data: {} }; }
+  });
+  dom.ccBot.value = "jeo";
+  const says = async (values) => {
+    for (const [id, value] of Object.entries(values)) dom[id].value = value;
+    sent.length = 0;
+    await page.saveChannel({ preventDefault() {} });
+    const notes = dom.channelCreateForm.all((n) => n.className === "msg-error");
+    assert.ok(notes.length <= 1, "one message at a time");
+    if (notes.length > 0) assert.equal(sent.length, 0);
+    return notes.length > 0 ? [FakeNode.focused.id, notes[0].textContent] : sent[0];
+  };
+  for (const name of ["Team News", "뉴스", "news-", "a--b"]) assert.deepEqual(await says({ ccName: name }), ["ccName", texts.ccNameErr]);
+  assert.deepEqual(await says({ ccName: "news" }), ["ccName", texts.ccNameTakenErr]);
+  assert.deepEqual(await says({ ccName: "ops", ccChannelId: "#general" }), ["ccChannelId", texts.ccIdErr_slack]);
+  for (const secret of ["xoxb-1234-abcd", "https://hooks.slack.com/x", "slack_token", "ABCDEF0123456789ABCDEF0123456789"]) {
+    assert.deepEqual(await says({ ccChannelId: "C0123456789", ccTokenEnv: secret }), ["ccTokenEnv", texts.ccEnvErr.replace("{name}", "SLACK_BOT_TOKEN")]);
+  }
+  // The field of the other platform is not in sight, and does not count.
+  const [path, body] = await says({ ccTokenEnv: "SLACK_BOT_TOKEN", ccPubkeyEnv: "typed for Discord" });
+  assert.deepEqual([path, body.name, body.token_env, body.public_key_env], ["/api/ui/channels", "ops", "SLACK_BOT_TOKEN", undefined]);
+  state.channelCreateKind = "discord";
+  assert.deepEqual(await says({ ccName: "ops", ccPubkeyEnv: "" }), ["ccChannelId", texts.ccIdErr_discord]);
+  // The name of a connection that is there cannot be changed.
+  state.editingChannelName = "news";
+  assert.equal((await says({ ccName: "news", ccChannelId: "123456789012345678" }))[0], "/api/ui/channels/news/update");
+  state.editingChannelName = null;
+  assert.deepEqual(await says({ ccName: "ops", ccBot: "" }), ["ccBot", texts.noBotErr]);
+});
+
+test("a bot that a channel still needs stays, and which channel it is stands there", async () => {
+  const toasts = [];
+  const state = { bots: [{ slug: "bot" }], channels: [{ name: "news", kind: "slack", bot_slug: "bot" }, { name: "ops", kind: "discord", bot_slug: "jeo" }], pendingConfirmKey: "del_bot:bot" };
+  const { page, texts } = pageParts([...BASICS, "removeBot", "toastStillUsed", "channelTitle", "kindLabel", "chatKey"], {
+    state, botName: () => "미나", extractErrMsg: (data) => data.error, showToast: (text) => toasts.push(text), apiFetch: async () => ({ ok: false, status: 409, data: { error: "still referenced" } })
+  }, "ko");
+  await page.removeBot("bot");
+  assert.deepEqual(toasts.splice(0), [texts.botUsedErr.replace("{bot}", "미나").replace("{channels}", "Slack #news")]);
+  assert.equal(state.pendingConfirmKey, null);
+  // Nobody here knows of a channel: then the words of the server.
+  state.channels = [];
+  await page.removeBot("bot");
+  assert.deepEqual(toasts, ["still referenced"]);
+});
+
+test("the rows keep their places while they are used, and nothing is replaced under a finger", () => {
+  const dom = { chatRows: new FakeNode("ul"), listNote: new FakeNode("p"), listSearch: Object.assign(new FakeNode("input"), { value: "" }) };
+  const state = { lang: "en", rooms: [], bots: [{}], dirty: {} };
+  let shown = [];
+  let names = ["a", "b"];
+  let used = false;
+  let held = false;
+  const { page } = pageParts(["renderChatRows"], {
+    state, dom, rowOrder: [], listFilter: "all", isCardHeld: () => held, isInUse: () => used, chatInfo: () => null, loadedMessages: () => [], chatRows: () => [],
+    rowsToShow: () => names.map((key) => ({ key, faces: [] })), reconcileChildren: (_box, rows) => { shown = rows.map((row) => row.key); }
+  });
+  const draw = () => { page.renderChatRows(); return shown.join(); };
+  assert.equal(draw(), "a,b");
+  names = ["b", "c", "a"];
+  used = true;
+  assert.equal(draw(), "a,b,c", "a new row comes last");
+  used = false;
+  assert.equal(draw(), "b,c,a");
+  held = true;
+  names = ["a"];
+  assert.equal(draw(), "b,c,a");
+  assert.equal(state.dirty.sidebar, true, "it is drawn later");
+});
+
+test("an answer that was not seen gets a dot, and only once it was in sight it goes", () => {
+  let store = null;
+  const state = { hasTasksSnapshot: false };
+  let open = "bot:jeo";
+  const { page } = pageParts(["safeStr", "readSeen", "writeSeen", "trackSeen"], {
+    state, teamUi: { live: {} }, STORAGE_SEEN_KEY: "seen", SEEN_MAX: 3, currentChatKey: () => open,
+    safeStorageGet: () => store, safeStorageSet: (_key, value) => { store = value; }
+  });
+  const isNew = (news, isShown = true) => {
+    const isSeen = page.trackSeen(news.map(([key, at]) => ({ key, at })), isShown);
+    return news.filter(([key, at]) => !isSeen(key, at)).map(([key]) => key).join();
+  };
+  assert.equal(isNew([["bot:tok", "1"]]), "", "before the messages are loaded nothing is known");
+  assert.equal(store, null);
+  state.hasTasksSnapshot = true;
+  assert.equal(isNew([["bot:tok", "1"], ["bot:jeo", "2"]]), "", "the first time everything counts as seen");
+  assert.equal(isNew([["bot:tok", "3"], ["bot:jeo", "3"]], false), "bot:tok,bot:jeo", "the list covers the open one");
+  assert.equal(isNew([["bot:tok", "3"], ["bot:jeo", "3"]]), "bot:tok");
+  assert.equal(isNew([["bot:tok", "3"], ["bot:jeo", "3"]], false), "bot:tok", "it stays seen");
+  open = "bot:tok";
+  assert.equal(isNew([["bot:tok", "3"]]), "");
+  for (const at of ["4", "5", "6"]) { open = `s${at}`; isNew([[open, at]]); }
+  assert.ok(Object.keys(JSON.parse(store)).length <= 3, "the oldest ones make room");
+  assert.equal(isNew([["bot:jeo", "3"], ["bot:tok", "3"]], false), "", "and stay seen");
+  store = "broken";
+  assert.equal(isNew([["bot:jeo", "9"]], false), "", "a broken note is like none");
+});
+
+test("the search finds names, titles and messages, and the kinds choose among them", () => {
+  const session = (id, title, more) => ({ id, title, kind: "direct", status: "active", bot_slug: "jeo", updated_at: "1", ...more });
+  const state = {
+    bots: [{ slug: "jeo" }], rooms: [{ id: "r1", name: "Trip", members: ["jeo"] }], activeRoomDetail: null,
+    sessions: [session("s1", "Release questions"), session("s2", "Other"), session("s3", "Trip", { kind: "room", room_id: "r1" })],
+    archivedSessions: [session("s8", "Old release")]
+  };
+  const world = { state, ...HANGUL_PARTS, listFilter: "all", botName: (slug) => slug, getSessionById: () => null, getActiveSession: () => null };
+  const names = ["safeStr", "chatKey", "rowsToShow", "foundRows", "foundInGroup", "foundPiece", "searchRule", "openEnd", "storedArchive", "newestFirst", "kindOfRow", "sessionRow", "plainLine", "getRoomById", "channelTitle", "kindLabel", "sessionOfRoom"];
+  const { page, texts } = pageParts(names, world);
+  const all = [
+    { key: "bot:jeo", kind: "bot", name: "Jeo", more: "jeo", text: "", open: "bot:jeo" }, { key: "room:r1", kind: "room", name: "Trip", more: "jeo", text: "Nubi: pack the tent", open: "room:r1" },
+    { key: "channel:ops", kind: "slack", name: "Slack #ops", more: "jeo", text: "", open: "channel:ops" }
+  ];
+  const messages = [
+    { at: "9", key: "s2", row: "bot:jeo", id: "turn:2", said: "The **release** is on Friday, right after lunch", asked: "" },
+    { at: "8", key: "bot:jeo", row: "bot:jeo", id: "turn:1", said: "", asked: "Is the tent dry?" }, { at: "7", key: "s7", row: "", id: "turn:7", said: "release", asked: "" }
+  ];
+  const find = (query, filter = "all") => {
+    page.listFilter = filter;
+    return page.rowsToShow(all, messages, query).map((row) => [row.open, row.name, row.text, row.message ?? ""].join("|"));
+  };
+  assert.equal(find("").length, 3);
+  assert.deepEqual(find("release"), ["s2|Other|jeo: The release is on Friday, right after lunch|turn:2", "s1|Release questions|jeo|"]);
+  assert.deepEqual(find("tent"), ["room:r1|Trip|Nubi: pack the tent|", `bot:jeo|${texts.firstChat}|jeo: Is the tent dry?|turn:1`]);
+  assert.deepEqual(find("zebra"), []);
+  assert.deepEqual([find("", "bots").length, find("", "groups").length, find("", "channels").length], [1, 1, 1]);
+  assert.deepEqual(find("release", "groups"), []);
+  assert.deepEqual([find("", "archived").length, find("old", "archived").length, find("new", "archived").length], [1, 1, 0]);
+});
+
+test("a Korean word is found while it is being typed", () => {
+  const { page } = pageParts(["searchRule", "openEnd"], HANGUL_PARTS);
+  const finds = (query, name) => page.searchRule(query).test(name);
+  // All that stands in the field on the way to each of them.
+  const steps = {
+    미나: ["ㅁ", "미", "민", "미나"], 민지: ["ㅁ", "미", "민", "민ㅈ", "민지"], 과제: ["ㄱ", "고", "과", "괒", "과제"], 닭집: ["ㄷ", "다", "달", "닭", "닭ㅈ", "닭지", "닭집"],
+    달기: ["달", "닭", "달기"], 의사: ["ㅇ", "으", "의", "읫", "의사"], "회의 요약": ["호", "회", "횡", "회으", "회의", "회의 ", "회의 ㅇ", "회의 요", "회의 용", "회의 요야", "회의 요약"], 까치: ["ㄲ", "까", "깣", "까치"], 없음: ["어", "업", "없", "없으", "없음"]
+  };
+  for (const [name, typed] of Object.entries(steps)) for (const query of typed) assert.ok(finds(query, `새 ${name}`), `${query} finds ${name}`);
+  for (const [query, name] of [["미나", "민지"], ["민", "미지"], ["닭", "달비"], ["ㄴ", "가"], ["고", "가"], ["회", "호"]]) assert.ok(!finds(query, name), `${query} does not find ${name}`);
+  // Everything else is found as it is written, in small or capital letters, and no sign means anything.
+  assert.ok(finds("JEO", "Jeo") && finds("a.b (c", "x A.B (C)") && finds("c++", "C++") && finds("🌸", "봇 🌸") && finds("\\", "a\\b"));
+  assert.ok(!finds("a.b", "axb") && !finds(".", "abc"));
+});
+
+test("a channel gets one conversation, however often it is asked for", async () => {
+  const state = { sessions: [], archivedSessions: [], selectedBot: "jeo" };
+  const posts = [];
+  let isDown = false;
+  const { page } = pageParts(["safeStr", "ensureChannelSession", "makeChannelSession", "channelSession", "keepNewSession", "getSessionById"], {
+    state, channelSessionsAsked: new Map(), findChannel: (name) => (name === "ops" ? { name, kind: "slack", bot_slug: "tok" } : null),
+    apiFetch: async (_path, options) => { posts.push(options.body); return { ok: true, status: 201, data: { session: { id: "s1", kind: "slack", channel_name: "ops" } } }; },
+    loadOrch: async () => { if (!isDown) state.sessions = [{ id: "s1", kind: "slack", channel_name: "ops" }]; }
+  });
+  // The first message, "Post" and "Look for new messages now" at the same time.
+  assert.deepEqual(await Promise.all([1, 2, 3].map(() => page.ensureChannelSession("ops"))), ["s1", "s1", "s1"]);
+  assert.equal(await page.ensureChannelSession("ops"), "s1");
+  assert.deepEqual(posts.map((body) => ({ ...body })), [{ title: "ops", kind: "slack", channel_name: "ops", bot_slug: "tok" }]);
+  assert.equal(await page.ensureChannelSession("gone"), null);
+  // The conversation of one thread is not the one of the channel.
+  state.sessions = [{ id: "s7", kind: "slack", channel_name: "ops", external_thread_id: "1.2" }];
+  assert.equal(page.channelSession("ops"), null);
+  // The new list does not come. The first message goes to the new conversation all the same, and so does the next one.
+  isDown = true;
+  posts.length = 0;
+  assert.deepEqual([await page.ensureChannelSession("ops"), await page.ensureChannelSession("ops"), posts.length], ["s1", "s1", 1]);
+});
+
+test("the last place opens again, else the bot that leads the team", async () => {
+  let stored = "";
+  let known = [];
+  const opened = [];
+  const state = { authenticated: true, bots: [{ slug: "tok" }], page: "" };
+  let key = "";
+  let host = "";
+  let isDown = false;
+  const { page } = pageParts(["safeStr", "chatKey", "openLastPlace"], {
+    state, STORAGE_PLACE_KEY: "place", safeStorageGet: () => stored, currentChatKey: () => key, teamHostSlug: () => host,
+    chatInfo: (name) => known.includes(name), isPlaceKnown: false, listFilter: "archived", loadOrch: async () => { known = ["room:r1", "bot:jeo", "bot:tok"]; host = "jeo"; if (isDown) throw new Error("no answer"); },
+    openChat: (name) => opened.push(name)
+  });
+  const comeBack = async (place) => { known = ["bot:jeo", "bot:tok"]; host = ""; stored = place; await page.openLastPlace(); return opened.splice(0).join(); };
+  assert.equal(await comeBack('{"key":"room:r1"}'), "room:r1", "a group is only known after the lists are loaded");
+  assert.equal(await comeBack('{"key":"bot:tok"}'), "bot:tok");
+  assert.equal(await comeBack('{"key":"sess-gone"}'), "bot:jeo");
+  assert.equal(await comeBack("broken"), "bot:jeo");
+  isDown = true;
+  assert.equal(await comeBack("{}"), "bot:jeo", "also when the lists cannot be loaded");
+  const slow = comeBack("");
+  key = "bot:tok";
+  assert.equal(await slow, "", "not when the owner opened something meanwhile");
 });
 
 test("removing a bot says what the team loses with it", () => {
   const box = new FakeNode("div");
-  const state = { isOwner: true, bots: [{ slug: "jeo" }, { slug: "nubi", description: "Slack 채널 요약 봇" }], pendingConfirmKey: "", dirty: {} };
+  const state = { isOwner: true, bots: [{ slug: "jeo" }, { slug: "nubi", access_mode: "worktree-write", execution_mode: "router:coding", effective_thinking: "high" }], pendingConfirmKey: "", dirty: {} };
   const teamUi = { live: null };
-  const { page, texts } = pageParts([...BASICS, "buildFleetBotCard", "teamLossText", "truncate", "localHalf", "botDescription"], {
-    state, teamUi, hasBotEdits: () => false, redrawCards: () => draw()
+  const { page, texts } = pageParts([...CARDS, "buildFleetBotCard", "teamLossText", "botAiName", "thinkingWord"], {
+    state, teamUi, knownText: (prefix, word) => texts[prefix + word], dom: { modeSelect: { options: [{ value: "router:coding", textContent: "Coding" }] } }, hasBotEdits: () => false, redrawCards: () => draw()
   });
   const draw = () => {
     box.textContent = "";
@@ -233,7 +561,7 @@ test("removing a bot says what the team loses with it", () => {
   };
   const runs = (n) => texts.botRemoveRuns.replace("{n}", n);
   assert.equal(warning("jeo"), "", "without a team");
-  assert.ok(box.textContent.includes("Slack 채널 요약 봇"), "the owner's own words stay whole");
+  assert.ok(box.textContent.includes(`@nubi · ${texts.aboutAccess_worktree_write} · AI: Coding · ${texts.aboutThink.replace("{level}", texts.thinkHigh)}`));
   teamUi.live = { enabled: true, host_slug: "jeo", led_runs: { jeo: 3 } };
   assert.equal(warning("nubi"), "", "any other bot goes alone");
   assert.equal(warning("jeo"), `${texts.botRemoveHost} ${runs(3)}`);
@@ -244,7 +572,53 @@ test("removing a bot says what the team loses with it", () => {
   assert.equal(warning("jeo"), texts.botRemoveRun, "a team that is off cannot be turned off");
   state.isOwner = false;
   draw();
-  assert.deepEqual([box.action("bot-pause:nubi"), button("nubi")], [undefined, undefined], "a paired device may not");
+  assert.deepEqual(buttons(box), [], "a paired device may change nothing");
+  assert.ok(box.textContent.includes("@nubi"));
+});
+
+test("what can be done with a conversation, also on a paired phone", () => {
+  const state = { isOwner: true, pendingConfirmKey: "", page: "about", sessionDrafts: {}, archivedSessions: [], sessions: [] };
+  const patches = [];
+  const { page, texts } = pageParts([...CARDS, "buildSessionCard", "buildSessionName", "makeText", "nameControl", "getSessionById"], {
+    state, updateSession: async (_id, patch) => { patches.push({ ...patch }); }, isImeKey: () => false,
+    explain: (_control, _name, key) => Object.assign(new FakeNode("p"), { text: texts[key] })
+  });
+  const card = (status) => page.buildSessionCard({ id: "s1", kind: "direct", status, title: "Trip" });
+  assert.deepEqual(buttons(card("active")), ["session-save", "session-pause", "session-archive", "session-delete"]);
+  assert.deepEqual(buttons(card("archived")), ["session-save", "session-restore", "session-delete"]);
+  assert.ok(card("active").textContent.includes(texts.aboutDeleteNote), "what is lost stands there before the tap");
+  state.isOwner = false;
+  assert.deepEqual(buttons(card("paused")), ["session-save", "session-pause", "session-archive"]);
+  card("paused").action("session-pause:s1").click();
+  card("active").action("session-pause:s1").click();
+  card("active").action("session-archive:s1").click();
+  card("archived").action("session-restore:s1").click();
+  assert.deepEqual(patches.splice(0), [{ status: "active" }, { status: "paused" }, { status: "archived" }, { status: "active" }]);
+  // The name is saved only when it is another one, and stays while the card is drawn again.
+  const name = (node) => node.all((n) => n.tag === "input")[0];
+  const type = (node, text) => { name(node).value = text; name(node).listeners.input(); return node.action("session-save:s1").disabled; };
+  const first = card("active");
+  assert.deepEqual([first.action("session-save:s1").disabled, type(first, "  "), type(first, "Trip to Busan")], [true, true, false]);
+  assert.equal(name(card("active")).value, "Trip to Busan");
+  first.action("session-save:s1").click();
+  assert.deepEqual(patches, [{ title: "Trip to Busan" }]);
+});
+
+test("a group shows how far its bots went since your last message", () => {
+  const message = (sequence, root) => ({ sequence, root_human_seq: root });
+  const pass = (root, hop, status) => ({ root_human_seq: root, hop, status, to_bot: "tok" });
+  const room = { id: "r1", members: ["tok"], max_hops: 4, max_turns: 12 };
+  const state = { isOwner: false, activeRoomDetail: { room, messages: [message(1, 1), message(2, 1), message(3, 3), message(4, 3)], handoffs: [pass(1, 3, "done"), pass(3, 1, "done"), pass(3, 2, "running"), pass(3, 3, "capped")] } };
+  const { page, texts } = pageParts([...CARDS, "groupWork", "buildFleetRoomCard", "buildMemberChip"], { state, knownText: (prefix, word) => texts[prefix + word], findBot: () => ({}), botName: (slug) => slug });
+  const card = page.buildFleetRoomCard(room);
+  assert.ok(card.textContent.includes(texts.aboutHops.replace("{a}", 2).replace("{b}", 4)));
+  assert.ok(card.textContent.includes(texts.aboutTurns.replace("{a}", 2).replace("{b}", 12)), "a pass over the limit is no answer");
+  assert.ok(card.textContent.includes(`tok: ${texts.pass_capped}`));
+  assert.deepEqual(buttons(card), ["group-member", "room-stop"], "a paired phone may stop it, not remove it");
+  state.isOwner = true;
+  assert.ok(buttons(page.buildFleetRoomCard(room)).includes("room-remove"));
+  state.activeRoomDetail = null;
+  assert.equal(page.groupWork(room), null);
 });
 
 test("the two fields for the AI of a new bot stay inside the form", () => {
@@ -252,23 +626,21 @@ test("the two fields for the AI of a new bot stay inside the form", () => {
   assert.match(cssRule(".sidebar-create-row", "  "), /grid-template-columns: minmax\(0, 1fr\);/);
 });
 
-test("the sessions page has no English words left in Korean, and no count that nobody knows", () => {
-  const dom = Object.fromEntries(["sessionsKpiBar", "sessionsFilterBar", "sessionsGrid"].map((n) => [n, new FakeNode("div")]));
-  const session = { id: 1, kind: "room", status: "active", title: "회의", bot_slug: "nubi", task_count: 7, room: { name: "회의실" } };
+test("the page of earlier conversations has no English words left in Korean, and no count that nobody knows", () => {
+  const dom = { ...grids(), sessionsKpiBar: new FakeNode("div") };
+  const session = { id: 1, kind: "room", room_id: "r1", status: "paused", title: "회의", bot_slug: "nubi", task_count: 7 };
   const state = {
-    channels: [{}], bots: [], rooms: [], sessions: [session], sessionFilter: "all", archivedSessions: [], dirty: {},
-    thinkingLevels: [], sessionDrafts: {}
+    channels: [{}], bots: [], rooms: [{ id: "r1", name: "회의실", members: [] }], sessions: [session], sessionFilter: "all", archivedSessions: [], dirty: {}, sessionDrafts: {}, isOwner: true
   };
-  const { page } = pageParts([...BASICS, "renderSessionsView", "renderKpiTiles", "buildSessionCard", "knownText", "kindLabel", "makeStatCard"], {
-    state, dom, SESSION_FILTERS: ["all", "archived"], DEFAULT_THINKING: [], captureActionFocus: () => () => {}, isCardHeld: () => false,
-    formatTimestamp: () => "", roomCallExample: () => "@nubi"
+  const { page } = pageParts([...CARDS, ...IN_PLACE, "renderKpiTiles", "earlierRow", "buildEarlierRow", "sessionRow", "makeChatButton", "truncate", "buildSessionCard", "getRoomById", "makeStatCard"], {
+    state, dom, openEarlier: new Set(["1"]), renderedSigs: new WeakMap(), topLayer: () => null, isInUse: () => false, captureActionFocus: () => () => {}, isCardHeld: () => false, isPage: () => false, rowTime: () => ""
   }, "ko");
   const archived = () => dom.sessionsFilterBar.action("session-filter:archived").all((n) => n.className === "filter-tab-count").map((n) => n.textContent);
   page.renderSessionsView();
   page.renderKpiTiles();
-  const shown = dom.sessionsGrid.all((n) => n.children.length === 0).flatMap((n) => [n.textContent, n.placeholder ?? ""]).join("|");
-  assert.match(shown, /활성.*룸: 회의실.*작업 7개.*모드.*기본값/s);
-  assert.doesNotMatch(shown.replaceAll("@nubi", ""), /[A-Za-z]/);
+  const shown = dom.sessionsGrid.all(() => true).flatMap((n) => [n.text, n.placeholder ?? "", n.getAttribute("aria-label") ?? ""]).join("|");
+  assert.match(shown, /회의.*잠시 멈춤.*회의실 · 요청 7건.*더 보기: 회의.*재개.*보관.*삭제/s);
+  assert.doesNotMatch(shown, /[A-Za-z]/);
   assert.ok(dom.sessionsKpiBar.textContent.includes("채널 1개"));
   assert.deepEqual(archived(), []);
   state.archivedSessionsLoaded = true;
@@ -277,7 +649,7 @@ test("the sessions page has no English words left in Korean, and no count that n
 });
 
 test("Show all in a chat shows the conversations of that chat only, also the archived ones", () => {
-  const dom = Object.fromEntries(["sessionsFilterBar", "sessionsGrid"].map((n) => [n, new FakeNode("div")]));
+  const dom = grids();
   const session = (id, more) => ({ id, kind: "direct", status: "active", bot_slug: "jeo", ...more });
   const state = {
     sessions: [session(1), session(2, { bot_slug: "nubi" }), session(3, { kind: "room", room_id: "r1" }), session(4, { kind: "slack", channel_name: "news" })],
@@ -286,22 +658,26 @@ test("Show all in a chat shows the conversations of that chat only, also the arc
     archivedSessionsLoaded: true, sessionFilter: "all", selectedBot: "jeo", dirty: {}
   };
   let row;
-  const { page } = pageParts([...BASICS, "renderSessionsView", "rowOfSession", "chatKey", "countEarlier", "getRoomById", "findChannel"], {
-    state, dom, SESSION_FILTERS: ["all", "direct", "archived"], captureActionFocus: () => () => {}, isCardHeld: () => false, isPage: () => true, topLayer: () => ({ arg: row }),
-    buildSessionCard: (s) => { const card = new FakeNode("div"); card.setAttribute("data-session-card", s.id); return card; }
+  const { page } = pageParts([...BASICS, ...IN_PLACE, "rowOfSession", "chatKey", "countEarlier", "getRoomById", "findChannel"], {
+    state, dom, renderedSigs: new WeakMap(), openEarlier: new Set(), captureActionFocus: () => () => {}, isCardHeld: () => false, isInUse: () => false, isPage: () => true, topLayer: () => ({ arg: row }),
+    earlierRow: () => ({ faces: [] }), buildEarlierRow: cardOf
   });
   const shown = (filter) => {
     state.sessionFilter = filter;
     page.renderSessionsView();
-    return dom.sessionsGrid.children.map((card) => card.getAttribute("data-session-card")).join();
+    return dom.sessionsGrid.children.map((card) => card.sid).join();
   };
   const tabs = () => dom.sessionsFilterBar.children.map((tab) => tab.getAttribute("data-action").split(":")[1]).join();
-  assert.deepEqual([shown("all"), shown("archived"), tabs()], ["1,2,3,4", "5,6,7", "all,direct,archived"]);
+  assert.deepEqual([shown("all"), shown("archived"), tabs()], ["1,2,3,4", "5,6,7", "all,archived"]);
   row = "bot:jeo";
   assert.deepEqual([shown("all"), shown("archived"), tabs(), page.countEarlier(row)], ["1", "5,7", "all,archived", 3], "also the one of a channel that was removed");
   row = "room:r1";
   assert.deepEqual([shown("all"), shown("archived"), page.countEarlier(row)], ["3", "6", 2]);
   assert.equal(page.countEarlier("channel:news"), 1);
+  // Restored on another device: the archive that was loaded before still has it.
+  state.sessions.push(session(5));
+  row = "bot:jeo";
+  assert.deepEqual([shown("all"), shown("archived"), page.countEarlier(row)], ["1,5", "7", 3], "each conversation counts once");
 });
 
 test("a group that was removed on another device is left, and said so once", () => {
@@ -351,4 +727,18 @@ test("Look goes to the question, and never loses the focus", () => {
   inBanner = null;
   page.showMessage("turn:9");
   assert.equal(FakeNode.focused, promptInput);
+});
+
+test("each text of this part of the page has a Korean one, and is used", () => {
+  const words = pageConst("LIST_I18N");
+  assert.deepEqual(Object.keys(words.ko), Object.keys(words.en));
+  for (const [key, text] of Object.entries(words.ko)) {
+    assert.doesNotMatch(text, /[이가은는을를과와]\([이가은는을를과와]\)/, key);
+    if (/ [a-z]{3,}/.test(words.en[key]) && !/^(ingress|env)/.test(key)) assert.match(text, HANGUL, key);
+  }
+  const page = asset("app.js");
+  const code = page.slice(0, page.indexOf("  const LIST_I18N = {")) + page.slice(page.indexOf("  Object.assign(I18N.en, LIST_I18N.en);"));
+  const made = /^(aboutAccess_|pass_|think[A-Z]|ccChannelIdTip_|botSlugErr_|channelProblem_)/;
+  const unused = Object.keys(words.en).filter((key) => !made.test(key) && !new RegExp(`"${key}"`).test(code));
+  assert.deepEqual(unused, []);
 });

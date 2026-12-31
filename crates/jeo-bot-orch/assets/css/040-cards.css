@@ -1,27 +1,128 @@
-/* Session Card */
-.session-card {
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  padding: 14px 16px;
-  box-shadow: var(--shadow-card);
+/* What belongs to a chat: soft lists of facts, fields and rows, one below the other */
+.about-parts {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 16px;
   min-width: 0;
 }
 
-.session-card.is-active-kind-discord { border-left: 3px solid var(--discord-fg); }
-.session-card.is-active-kind-slack { border-left: 3px solid var(--slack-fg); }
-.session-card.is-active-kind-room { border-left: 3px solid var(--violet); }
-.session-card.is-active-kind-direct { border-left: 3px solid var(--accent); }
+/* A row that does something at once, or takes something away. */
+.act-row {
+  justify-content: flex-start;
+  font-weight: 400;
+}
 
-.session-title {
+.act-row.is-loss {
+  color: var(--err);
+}
+
+.act-row.is-asking {
+  background: var(--err);
+  color: var(--bg-surface-solid);
+  font-weight: 650;
+}
+
+@media (hover: hover) {
+  .act-row.is-asking:hover {
+    background: var(--err);
+  }
+}
+
+/* The line that says what the row above it does. */
+.link-list > .form-hint {
+  margin: -8px 14px 12px;
+  font-size: 13px;
+}
+
+/* The red row fills its whole height. */
+.act-row.is-asking + .form-hint {
+  margin-top: 8px;
+}
+
+.card-note {
   margin: 0;
-  font-size: 14.5px;
-  font-weight: 700;
-  color: var(--text);
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.card-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 12px 14px;
+  font-size: 14px;
+  color: var(--text-secondary);
   overflow-wrap: anywhere;
+}
+
+.card-facts p {
+  margin: 0;
+}
+
+.card-facts .msg-error {
+  font-family: inherit;
+}
+
+.card-field {
+  display: flex;
+  flex-direction: column;
+  padding: 12px 14px 14px;
+}
+
+.card-field + .card-field,
+.card-field + .card-facts,
+.card-facts + .card-field {
+  border-top: 1px solid var(--border);
+}
+
+.card-choices,
+.card-listen {
+  gap: 14px;
+}
+
+.card-listen .team-switch-label,
+.card-listen .compact-label {
+  font-size: 15px;
+  font-weight: 400;
+  color: var(--text);
+}
+
+.card-listen > .team-switch:first-child .team-switch-label {
+  font-weight: 650;
+}
+
+.card-listen .team-switch {
+  align-items: center;
+  min-height: 32px;
+}
+
+/* A name and a small field in one line. */
+.team-field.is-inline {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.team-field.is-inline .text-input {
+  width: 84px;
+  flex-shrink: 0;
+  text-align: right;
+}
+
+.card-banner {
+  margin: 0 14px 12px;
+}
+
+.name-line {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.name-line .text-input {
+  flex: 1 1 auto;
 }
 
 .session-meta-row {
@@ -31,66 +132,151 @@
   gap: 5px;
 }
 
-.session-config-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
+/* The bots of a group */
+.member-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
-.session-dispatch-row {
+.member-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 4px 14px 4px 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+@media (max-width: 1023px) {
+  .member-chip {
+    min-height: 44px;
+  }
+}
+
+.member-chip .bot-avatar {
+  width: 30px;
+  height: 30px;
+}
+
+/* A long name is cut, and the chip stays on the page. */
+.member-chip,
+.member-checks .member-check-pill {
+  max-width: 100%;
+}
+
+.member-chip > span:last-child,
+.member-check-pill > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.member-check-pill > input {
+  flex-shrink: 0;
+}
+
+/* Page "earlier" */
+.earlier-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.earlier-line {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding-top: 6px;
-  border-top: 1px solid var(--border);
+  gap: 2px;
 }
 
-.session-dispatch-row .text-input {
+.earlier-line .chat-row {
   flex: 1 1 auto;
   min-width: 0;
 }
 
-/* Three buttons leave no room, so the text gets a line of its own. */
-.session-dispatch-row.is-channel {
-  flex-wrap: wrap;
+.earlier-item .link-list {
+  margin-bottom: 8px;
 }
 
-.session-dispatch-row.is-channel .text-input {
-  flex-basis: 100%;
+#sessions-grid {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
 }
 
-.session-hints {
+/* A part that few need, with its "i" at the end of the line */
+.fold-line {
+  position: relative;
+}
+
+.fold-line > .info {
+  position: absolute;
+  top: 0;
+  right: 0;
+  margin-block: 0;
+}
+
+.fold-body {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 12px;
+  min-width: 0;
 }
 
-.session-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+.creator-form .fold-body {
+  gap: 14px;
 }
 
-.session-actions-group {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
+.creator-form .checkbox-label {
+  min-height: 32px;
 }
 
-/* Ingress Banner */
-.ingress-card {
-  background: var(--bg-surface-2);
+#cc-kind-tabs .role-btn {
+  flex: 1 1 0;
 }
 
-.ingress-grid {
+/* In the dark the chosen one had the colour of the page. */
+#cc-kind-tabs .role-btn.is-active {
+  background: var(--bg-active);
+  box-shadow: 0 0 0 1px var(--border-strong);
+}
+
+.member-checks .member-check-pill {
+  font-family: inherit;
+  font-size: 14px;
+}
+
+.form-pair {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: end;
   gap: 10px;
+}
+
+/* Page "channels" */
+.channel-row {
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+
+.channel-row > .svg-icon {
+  color: var(--text-muted);
+}
+
+.chat-row-text.is-bad {
+  color: var(--confirm);
+}
+
+.ingress-card {
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
 }
 
 .ingress-item {
@@ -127,17 +313,12 @@
   border: 1px solid var(--border);
   background: var(--bg-surface-2);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text);
   overflow-x: auto;
   overflow-wrap: normal;
   word-break: normal;
   white-space: nowrap;
-}
-
-/* Channel Card */
-.channel-card {
-  gap: 12px;
 }
 
 .channel-env-matrix {
@@ -153,8 +334,9 @@
   padding: 4px 9px;
   border-radius: var(--radius-xs);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
+  overflow-wrap: anywhere;
   border: 1px solid var(--border);
   background: var(--bg-surface-2);
   color: var(--text-muted);
@@ -170,85 +352,6 @@
   background: var(--err-soft);
   border-color: var(--err-border);
   color: var(--err);
-}
-
-.poll-box {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 11px 12px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border);
-  background: var(--bg-surface-2);
-}
-
-.poll-box-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.poll-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 7px;
-}
-
-.compact-control {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-}
-
-.poll-interval-input {
-  width: 68px;
-  padding: 4px 7px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-}
-
-.poll-dot {
-  display: inline-block;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--text-muted);
-}
-
-.poll-dot.is-running {
-  background: var(--ok);
-  animation: pulse 1.6s ease-in-out infinite;
-}
-
-.poll-counters {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--text-secondary);
-}
-
-.channel-send-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.channel-send-row .text-input {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.channel-audit-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
 }
 
 /* Live JEV Mode Switcher */
