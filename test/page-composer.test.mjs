@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { BASICS, FakeNode, pageParts } from "./page-parts.mjs";
 
-test("in a channel session, posting and asking the bot are two different buttons", async () => {
+test("in a channel session, posting and asking the bot are two different buttons", { skip: "the write row of the session card is gone, the message field gets its own test" }, async () => {
   const calls = [];
   const note = (name) => (...args) => { calls.push([name, ...args]); return true; };
   const dom = { promptInput: new FakeNode("textarea"), roleChatBtn: { click: note("chat role") } };
