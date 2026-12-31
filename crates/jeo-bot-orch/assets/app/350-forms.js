@@ -22,7 +22,7 @@
         sel.appendChild(empty);
       }
       for (let i = 0; i < levels.length; i += 1) {
-        const opt = el("option", "", levels[i]);
+        const opt = el("option", "", thinkingWord(levels[i]));
         opt.value = levels[i];
         sel.appendChild(opt);
       }
@@ -81,7 +81,7 @@
       }
       clearNode(container);
       if (state.bots.length === 0) {
-        container.appendChild(el("span", "form-hint", t("fleetBotsEmpty")));
+        container.appendChild(el("p", "card-note", t("listNobody")));
         state.formSigs[sigKey] = sig;
         return;
       }
@@ -103,17 +103,149 @@
     renderMemberChecks(dom.rcMembersChecks, "rcMembers", "rc");
   }
 
+  /* --- Words of the choices --- */
+  function thinkingWord(level) {
+    const word = safeStr(level);
+    return knownText("think", word.charAt(0).toUpperCase() + word.slice(1));
+  }
+
+  function thinkingChoices() {
+    return (state.thinkingLevels.length > 0 ? state.thinkingLevels : DEFAULT_THINKING).map(function (level) { return [level, thinkingWord(level)]; });
+  }
+
+  /* A list of the models, as the message field has it. `none`: the words for "nothing chosen here". */
+  function makeModeChoice(action, none, value, onChange) {
+    const select = makeSelect(action, [["", none], ["router:default", t("modelAuto")]], "", onChange);
+    copyModeOptions(select, value && value !== "router:default" ? value : "auto");
+    // Automatic stands above already.
+    Array.from(select.querySelectorAll("optgroup option[value='router:default']")).forEach(function (option) { option.remove(); });
+    select.value = safeStr(value);
+    return select;
+  }
+
+  /* --- The forms that make something new ---
+     The page brings the fields. Their names, their explanations and their order come from here, each
+     time their page is opened: then the words are in the right language, and what was typed stays. */
+  function fillForm(submit, parts) {
+    const actions = submit.parentNode;
+    const form = actions.parentNode;
+    parts.forEach(function (part) { form.insertBefore(part, actions); });
+    Array.from(form.children).forEach(function (child) { if (child !== actions && parts.indexOf(child) < 0) child.remove(); });
+  }
+
+  function formField(label, control, hint) {
+    // Its name stands above it now, not only in the field.
+    control.removeAttribute("aria-label");
+    control.classList.remove("input-sm");
+    return makeField(t(label), control, hint);
+  }
+
+  /* What only few need. */
+  function formFold(key, label, parts) {
+    const fold = makeFold("form:" + key, el("summary", "team-fold-head", t(label)), "team-fold");
+    const body = el("div", "fold-body");
+    parts.forEach(function (part) { body.appendChild(part); });
+    fold.appendChild(body);
+    return fold;
+  }
+
+  function formPair(one, two) {
+    const row = el("div", "form-pair");
+    row.appendChild(one);
+    row.appendChild(two);
+    return row;
+  }
+
+  /* A field in a closed fold must be seen before it can be used. */
+  function showFormField(control, stay) {
+    const fold = control.closest("details");
+    if (fold) fold.open = true;
+    if (!stay) control.focus();
+  }
+
+  function arrangeBotForm() {
+    Array.from(dom.botCreateAccess.options).forEach(function (option) { option.textContent = t("botEditAccess_" + option.value.replace("-", "_")); });
+    fillForm(dom.botCreateSubmit, [
+      dom.botCreateTitle,
+      formField("formName", dom.botCreateName),
+      formField("formGoodAt", dom.botCreateDesc),
+      formField("botAccessLabel", dom.botCreateAccess, "botAccessHint"),
+      formFold("bot", "more", [
+        formField("formShort", dom.botCreateSlug, "formShortTip"),
+        formPair(formField("formAi", dom.botCreateProvider, "formAiTip"), formField("formAiModel", dom.botCreateModel)),
+        formField("formThink", dom.botCreateThinking)
+      ])
+    ]);
+  }
+
+  function arrangeGroupForm() {
+    dom.rcName.placeholder = t("rcNameExample");
+    const members = el("div", "team-field");
+    const name = el("div", "field-name");
+    name.appendChild(el("span", "compact-label", t("rcMembers")));
+    name.appendChild(explain(dom.rcMembersChecks, t("rcMembers"), "rcMembersTip"));
+    dom.rcMembersChecks.setAttribute("role", "group");
+    dom.rcMembersChecks.setAttribute("aria-label", t("rcMembers"));
+    members.appendChild(name);
+    members.appendChild(dom.rcMembersChecks);
+    fillForm(dom.roomCreateSubmit, [
+      formField("rcName", dom.rcName),
+      members,
+      formFold("group", "rcLimits", [
+        formField("scMaxHops", dom.rcMaxHops, "rcHopsTip"),
+        formField("scMaxTurns", dom.rcMaxTurns, "rcTurnsTip")
+      ])
+    ]);
+  }
+
+  function arrangeChannelForm() {
+    const isDiscord = state.channelCreateKind === "discord";
+    const mention = dom.ccRequireMention.closest("label");
+    const key = formField("ccPubkeyEnv", dom.ccPubkeyEnv, "ccPubkeyTip");
+    const signing = formField("ccSigningEnv", dom.ccSigningEnv, "ccSigningTip");
+    key.hidden = !isDiscord;
+    signing.hidden = isDiscord;
+    dom.ccName.placeholder = "team-news";
+    dom.ccChannelId.placeholder = isDiscord ? "123456789012345678" : "C0123456789";
+    dom.ccAllowedUsers.placeholder = t("ccAllowedUsersPlaceholder");
+    dom.ccAllowedChannels.placeholder = t("ccAllowedChannelsPlaceholder");
+    fillForm(dom.channelCreateSubmit, [
+      formField("ccName", dom.ccName, "ccNameTip"),
+      formField("ccBot", dom.ccBot),
+      formField("ccChannelId", dom.ccChannelId, "ccChannelIdTip_" + state.channelCreateKind),
+      formField("ccTokenEnv", dom.ccTokenEnv, "ccTokenTip"),
+      formField("ccAllowedUsers", dom.ccAllowedUsers),
+      mention,
+      formFold("channel", "ccMore", [
+        formField("ccWebhookEnv", dom.ccWebhookEnv, "ccWebhookTip"),
+        key,
+        signing,
+        formField("ccRoom", dom.ccRoom, "ccRoomTip"),
+        formField("ccAllowedChannels", dom.ccAllowedChannels)
+      ])
+    ]);
+  }
+
+  function arrangeThreadForm() {
+    dom.scTitle.placeholder = t("scTitleExample");
+    dom.scThread.placeholder = (findChannel(threadChannel) || {}).kind === "slack" ? "1700000000.123456" : "123456789012345678";
+    dom.scMode.hidden = true;
+    fillForm(dom.sessionCreateSubmit, [
+      formField("scTitle", dom.scTitle),
+      formField("scThread", dom.scThread, "scThreadTip"),
+      formField("formModel", makeModeChoice("thread-mode", t("defaultOption"), dom.scMode.value, function (value) { dom.scMode.value = value; })),
+      formField("formThink", dom.scThinking),
+      dom.scMode
+    ]);
+  }
+
   function syncChannelCreateKindFields() {
     const isDiscord = state.channelCreateKind === "discord";
     dom.ccKindDiscord.classList.toggle("is-active", isDiscord);
     dom.ccKindDiscord.setAttribute("aria-pressed", isDiscord ? "true" : "false");
     dom.ccKindSlack.classList.toggle("is-active", !isDiscord);
     dom.ccKindSlack.setAttribute("aria-pressed", isDiscord ? "false" : "true");
-    dom.ccPubkeyWrap.hidden = !isDiscord;
-    dom.ccSigningWrap.hidden = isDiscord;
-    if (!state.editingChannelName) {
-      dom.ccWebhookEnv.placeholder = isDiscord ? "DISCORD_WEBHOOK_URL" : "SLACK_WEBHOOK_URL";
-      dom.ccTokenEnv.placeholder = isDiscord ? "DISCORD_BOT_TOKEN" : "SLACK_BOT_TOKEN";
-    }
+    dom.ccWebhookEnv.placeholder = isDiscord ? "DISCORD_WEBHOOK_URL" : "SLACK_WEBHOOK_URL";
+    dom.ccTokenEnv.placeholder = isDiscord ? "DISCORD_BOT_TOKEN" : "SLACK_BOT_TOKEN";
+    arrangeChannelForm();
   }
-
