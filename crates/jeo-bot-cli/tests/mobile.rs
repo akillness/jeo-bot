@@ -363,6 +363,7 @@ fn three_ways_to_a_token(root: &Root) {
             said.starts_with("This JeoBts was started with a token of its own. Add the same --token-file or --token-env here.\n"),
             "{said}"
         );
+        assert_eq!(said.matches("a token of its own").count(), 1, "{said}");
     }
     let (ok, said) = c.mobile_with(s.1, "status --token-env MY_TOKEN", &env);
     assert!(ok, "{said}");
@@ -448,10 +449,9 @@ fn off_without_a_server(root: &Root) {
 
     c.was_on(port, true);
     let said = c.left(port, "status");
-    assert!(
-        said.starts_with("Phone access: on, but no phone gets in while JeoBts is not running\n"),
-        "{said}"
-    );
+    let first = "Phone access: on, but no phone gets in right now\nJeoBts is not running. ";
+    assert!(said.starts_with(first), "{said}");
+    assert_eq!(said.matches("not running").count(), 1, "{said}");
     let said = c.done(port, "off");
     assert!(
         said.contains("Tailscale: the entry of JeoBts was removed."),
