@@ -515,11 +515,16 @@
   }
 
   /* After signing in: the chat that came with the code, else where this device was last. */
-  function openFirstPlace() {
+  async function openFirstPlace() {
     const key = signIn.open;
     signIn.open = "";
-    if (key && chatInfo(key)) openChat(key);
-    else openLastPlace();
+    if (key) {
+      safeStorageSet(STORAGE_PLACE_KEY, JSON.stringify({ key: key }));
+      // The first answer of the server has the bots only: groups and stored conversations come with this one.
+      if (!chatInfo(key)) await loadOrch().catch(function () {});
+      if (!state.authenticated) return;
+    }
+    openLastPlace();
   }
 
   /* --- Page "hosting" --- */

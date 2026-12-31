@@ -167,6 +167,26 @@ const CONNECTION = ["askState", "markConnection", "scheduleSseReconnect", "loseC
 const LIMITS = Object.fromEntries(["ANSWER_WAIT_MS", "REFRESH_WAIT_MS", "CHANGE_CHECK_MS", "MESSAGE_PATHS", "GIVE_UP_MS", "SHORT_MS", "SSE_WATCHDOG_MS", "SSE_BASE_BACKOFF_MS", "SSE_MAX_BACKOFF_MS"].map((name) => [name, pageConst(name)]));
 const lostAt = () => ({ since: 0, why: "", words: "", heard: false, attempt: 0, probed: false, seq: 0, asking: null, openTimer: null, tellTimer: null, giveUpTimer: null, openedAt: 0, hiddenAt: 0, starting: false, unsure: [] });
 
+test("a phone that scans the code opens the chat of the computer, also a group and a stored conversation", async () => {
+  // The answer about the state has the bots only.
+  for (const [key, loads] of [["bot:memo", 0], ["sess-1", 1], ["room:room-1", 1]]) {
+    const known = new Set(["bot:memo"]);
+    const kept = new Map([["place", JSON.stringify({ key: "bot:jeo" })]]);
+    const signIn = { open: key };
+    let asked = 0;
+    let opened = "";
+    const { page } = pageParts(["openFirstPlace"], {
+      signIn, state: { authenticated: true }, STORAGE_PLACE_KEY: "place", safeStorageSet: (name, value) => kept.set(name, value),
+      chatInfo: (one) => known.has(one), loadOrch: async () => { asked += 1; known.add("sess-1").add("room:room-1"); },
+      openLastPlace: () => { const last = JSON.parse(kept.get("place")).key; opened = known.has(last) ? last : ""; }
+    });
+    await page.openFirstPlace();
+    assert.equal(opened, key, "the chat of the computer, not the one of last time");
+    assert.equal(asked, loads);
+    assert.equal(signIn.open, "", "only once");
+  }
+});
+
 test("the start of the page goes on trying until the computer answers", async () => {
   const clock = pretendTime();
   const asked = [];
