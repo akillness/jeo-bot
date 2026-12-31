@@ -18,6 +18,9 @@ use std::net::{IpAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[path = "phone/server.rs"]
+mod server;
+
 const PROGRAM: &str = if cfg!(windows) {
     "tailscale.exe"
 } else {
@@ -71,6 +74,7 @@ fn misbehave(dir: &Path, how: &Value) {
     match how.as_str() {
         None => {}
         Some("wait") => beat(dir, false),
+        Some("slow") => std::thread::sleep(Duration::from_millis(1500)),
         Some("chatter") => beat(dir, true),
         // Like the script in /usr/local/bin on macOS: the work is in a second program.
         Some("child") => {
@@ -1169,6 +1173,10 @@ fn main() {
     if me.file_stem().is_some_and(|name| name == "tailscale") {
         stand_in(me.parent().unwrap());
     }
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == server::FLAG) {
+        server::serve(Path::new(&args.next().unwrap()));
+    }
 
     let root = Root(std::env::temp_dir().join(format!("jeobts-phone-{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&root.0);
@@ -1207,6 +1215,31 @@ fn main() {
         ("owner", what_the_owner_decided_is_not_changed),
         ("off", switching_off_removes_only_what_is_still_ours),
         ("search", only_safe_places_are_searched),
+        ("server_on_off", server::on_a_phone_and_off),
+        (
+            "server_no_phone",
+            server::a_network_without_a_phone_shows_where_to_get_tailscale,
+        ),
+        ("server_busy", server::one_job_at_a_time),
+        (
+            "server_failure",
+            server::a_failure_stays_until_the_next_press,
+        ),
+        ("server_link", server::the_link_comes_through_whole),
+        ("server_by_hand", server::the_entry_of_the_owner_stays),
+        (
+            "server_stays",
+            server::phones_are_out_also_when_tailscale_does_not_help,
+        ),
+        (
+            "server_other",
+            server::another_address_is_replaced_only_if_the_owner_says_so,
+        ),
+        (
+            "server_list",
+            server::the_list_shows_what_changed_while_jeobts_was_off,
+        ),
+        ("server_account", server::the_own_account_is_the_one_of_now),
     ];
     // `cargo test <name>` hands the name to every test program.
     let wanted: Vec<String> = std::env::args()
