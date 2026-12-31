@@ -2,10 +2,12 @@
 //! on this computer, so nobody but the owner gets one: every answer and every live event is written
 //! to a `UiStream`, and that is where the folders go.
 
+use super::once::Answer;
 use super::{replace_folders, scrub_ui_text_with_workspaces};
 use jeo_bot_store::BotHome;
 use serde_json::Value;
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::net::TcpStream;
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
@@ -16,6 +18,9 @@ pub(crate) struct UiStream<'a> {
     tcp: &'a TcpStream,
     home: &'a BotHome,
     hides_folders: bool,
+    /// The answer, for a request that may come a second time.
+    answer: RefCell<Option<Answer>>,
+    keeps_answer: Cell<bool>,
 }
 
 impl<'a> UiStream<'a> {
@@ -24,7 +29,27 @@ impl<'a> UiStream<'a> {
             tcp,
             home,
             hides_folders,
+            answer: RefCell::new(None),
+            keeps_answer: Cell::new(false),
         }
+    }
+
+    pub(super) fn keep_answer(&self) {
+        self.keeps_answer.set(true);
+    }
+
+    pub(super) fn answered(&self, status: u16, reason: &str, body: &[u8]) {
+        if self.keeps_answer.get() {
+            *self.answer.borrow_mut() = Some(Answer {
+                status,
+                reason: reason.to_string(),
+                body: body.to_vec(),
+            });
+        }
+    }
+
+    pub(super) fn take_answer(&self) -> Option<Answer> {
+        self.answer.borrow_mut().take()
     }
 
     /// `payload` as this reader may see it.

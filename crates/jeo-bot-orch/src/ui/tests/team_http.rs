@@ -823,6 +823,12 @@ fn a_bot_without_a_typed_slug_gets_the_next_free_one() {
         assert_eq!(got["bot"]["slug"], slug);
         assert_eq!(got["bot"]["name"], name);
     }
+    // The first character text is in the language of the page.
+    let soul = |slug: &str| server.home.read_soul(slug).unwrap();
+    assert!(soul("bot").starts_with("# 내 비서\nYou are"));
+    let (status, got) = create(json!({ "name": "모나", "slug": "mona", "lang": "ko" }));
+    assert_eq!(status, 201, "{got}");
+    assert!(soul("mona").starts_with("# 모나\n당신은"));
     // A slug that was typed is the owner's choice, so it is not changed.
     let (status, got) = create(json!({ "name": "번역 봇", "slug": "bot" }));
     assert_eq!(status, 409, "{got}");
