@@ -55,7 +55,8 @@
   max-width: 100%;
   min-height: 34px;
   padding-left: 14px;
-  border-radius: var(--radius-pill);
+  /* Also with two lines it is no egg. */
+  border-radius: 17px;
   background: var(--accent-soft);
   color: var(--accent-on-soft);
   font-size: 13.5px;
@@ -68,17 +69,34 @@
   color: var(--confirm);
 }
 
-.chip-text {
+/* Who answers goes into a second line when both do not fit. */
+.chip-words {
+  display: flex;
+  flex-wrap: wrap;
   min-width: 0;
+  padding-block: 5px;
+  line-height: 1.4;
+}
+
+.chip-text {
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-/* Who answers must stay readable when the text before it is cut. */
+/* That files change, or that everybody can read it, stands at the end in Korean. */
+.chip.is-files .chip-text,
+.chip.is-post .chip-text {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* This is never cut, however long the name of the bot is. */
 .chip-more {
-  flex-shrink: 0;
-  white-space: pre;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   font-weight: 400;
 }
 
@@ -270,7 +288,9 @@
 }
 
 .plus-slot .btn {
-  border-radius: var(--radius-pill);
+  max-width: 100%;
+  border-radius: 22px;
+  white-space: normal;
 }
 
 .plus-missing {

@@ -310,8 +310,10 @@
     reconcileChildren(dom.composerChips, chips, function (chip) { return chip.name; }, function (chip) { return state.lang + chip.text + chip.more; }, function (chip) {
       if (!chip.off) return buildSendNote(chip.text);
       const box = el("span", "chip is-" + chip.name);
-      box.appendChild(el("span", "chip-text", chip.text));
-      if (chip.more) box.appendChild(el("span", "chip-more", chip.more));
+      const words = el("span", "chip-words");
+      words.appendChild(el("span", "chip-text", chip.text));
+      if (chip.more) words.appendChild(el("span", "chip-more", chip.more));
+      box.appendChild(words);
       const off = makeButton("chip:" + chip.name, "", "", function () {
         chip.off();
         // On a phone the field would open the keyboard.
