@@ -16,7 +16,7 @@ You need a working sign-in or API key first. If you have none yet, run `jbs logi
 
 1. Run `jbs ui` and open the address it prints.
 2. Press **+** next to **Chats** and choose **Add a bot**. Under **Starter bots**, tick the bots you want and press **Add the chosen bots**. In a new JeoBts, all of them are ticked already. If you have no host bot yet, include Jeo.
-3. Open **Settings**, then **Team**. The key `9` opens it too.
+3. The page **Team** opens. Later you find it under **Settings**, and the key `9` opens it too.
 4. Turn on **Use the team** and press **Save**.
 5. Type a request under **Try it** and press **Show who takes it**. Nothing runs yet. You see which bot would get the work, and why.
 6. Press **Run with the team**, or close the page and write to the host bot.

@@ -136,7 +136,7 @@ jbs ui
 Open the address it prints and sign in with the token below it. **Get started** then leads you through three steps:
 
 1. **Connect an AI**: press **Choose an AI**, open one of them and follow its steps.
-2. **Add the starter bots**: press **Choose bots**, then **Add the chosen bots (8)**. After that open **Settings** > **Team**, switch on **Use the team** and press **Save**.
+2. **Add the starter bots**: press **Choose bots**, then **Add the chosen bots (8)**. The page **Team** opens: switch on **Use the team** and press **Save**.
 3. **Talk to Jeo**: press **Open the chat** and write what you need.
 
 Bots cannot answer before an AI is connected. `jbs doctor` shows what is ready. If you prefer the terminal, follow [First start in the terminal](./docs/CLI.md#first-start-in-the-terminal).

@@ -110,7 +110,7 @@ In a group, only the bots that you call with `@` answer. The names of the bots a
 As long as something is missing, an empty conversation shows **Get started**:
 
 1. **Connect an AI**. Your bots need one to answer.
-2. **Add the starter bots**. Press **Choose bots**. All of them are ticked at first. Untick the ones you do not want and press **Add the chosen bots**. Then open **Settings**, **Team**, turn on **Use the team** and press **Save**.
+2. **Add the starter bots**. Press **Choose bots**. All of them are ticked at first. Untick the ones you do not want and press **Add the chosen bots**. The page **Team** opens. Turn on **Use the team** and press **Save**.
 3. **Talk to Jeo**. Write what you need.
 
 The steps go away when all three are done, or when you press **Hide these steps**.

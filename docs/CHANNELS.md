@@ -51,7 +51,7 @@ The part **Webhooks and groups** is only for [signed webhooks](#two-ways-to-rece
 
 ### 4. Let the bot answer
 
-The channel now has its own row in the list and opens. Press its name at the top. This opens everything that belongs to the channel:
+The channel now has its own row in the list and opens. Press its name at the top to see everything that belongs to the channel. If something is still missing, this page opens by itself:
 
 | What you see | What it does |
 |---|---|
