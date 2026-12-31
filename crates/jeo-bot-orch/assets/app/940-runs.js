@@ -136,13 +136,13 @@
       return task ? [task.state, state.pendingConfirm.has(task.id), state.pendingCancel.has(task.id)] : null;
     });
     const busy = Array.from(teamUi.busy).filter(function (key) { return key.indexOf(run.id) === 0; });
-    // The bots on the card, and those offered as "Should have been".
+    // The bots on the card, and those that can be chosen as the better one.
     const slugs = [run.host_slug].concat(run.items.map(function (item) { return item.worker_slug; }), runRoster(run));
     const faces = slugs.map(function (slug) {
       const bot = slug ? findBot(slug) : null;
       return bot ? [slug, bot.name, bot.avatar] : slug;
     });
-    return JSON.stringify([state.lang, where, run, tasks, busy, faces, teamUi.cancelAsk === run.id, run.cut ? wholeState(run) : ""]);
+    return JSON.stringify([state.lang, where, run, tasks, busy, faces, teamUi.cancelAsk === run.id, run.cut ? wholeState(run) : "", isCheckingOn(), isJevSetUp()]);
   }
 
   /* The list cuts long texts. Whether the whole ones are on their way: "asked", "lost" or "". */
@@ -155,35 +155,63 @@
     return list.filter(function (value, at) { return value && list.indexOf(value) === at; });
   }
 
-  /* What happened at each stop between the request and the answer: [name, value, tone]. */
-  function runSteps(run) {
+  /* Does JEV check a finished part now? Nobody knows it before the data of JEV is there. */
+  function isCheckingOn() {
+    const jev = (state.evolve && !state.evolve.error && state.evolve.jev) || {};
+    const mode = safeStr((jev.op_modes || {})["evaluate-run"] || jev.mode);
+    return !jev.config_error && mode !== "" && mode !== "off";
+  }
+
+  /* What is said about the check of a part: "holds", "does_not_hold", "unverified", or "" for nothing.
+     The server keeps "unverified" also where nobody wanted a check. */
+  function checkOf(run, item) {
+    const found = run.dry_run ? "" : safeStr(item.acceptance);
+    return found === "unverified" && !isCheckingOn() ? "" : found;
+  }
+
+  /* What decided, in short: [name, value]. */
+  function runFacts(run) {
     const routes = run.items.map(function (item) { return item.route; }).filter(Boolean);
+    if (routes.length === 0) return [];
     const jevs = routes.map(function (route) { return route.jev; }).filter(Boolean);
     const sure = jevs.filter(function (jev) { return jev.note !== "unavailable"; }).map(function (jev) { return Number(jev.p) || 0; });
     if (run.gate && typeof run.gate.parts === "number") sure.push(run.gate.parts);
-    // Until the plan exists nothing is known about the parts.
-    const planning = run.items.length === 0 && isRunOpen(run);
-    const jev = sure.length > 0 ? asPercent(Math.max.apply(null, sure)) + "%" : (jevs.length > 0 ? t("teamStepNoAnswer") : (planning ? "" : t("teamStepNotAsked")));
+    const quiet = isJevSetUp() ? t(jevs.length > 0 ? "teamStepNoAnswer" : "teamStepNotAsked") : "";
     const rules = unique(routes.map(function (route) { return route.rule; }));
     const groups = unique(routes.map(function (route) { return route.pool; })).filter(function (pool) {
       return pool !== "team" && pool !== "host" && pool.charAt(0) !== "@";
     });
-    const bots = runBots(run);
-    const count = run.items.length;
-    const done = run.items.filter(function (item) { return item.state === "done"; }).length;
-    const over = !isRunOpen(run);
-    const waits = runWaits(run);
-    const steps = [["teamStepRequest", "", "done"]];
-    steps.push(["teamStepJev", jev, sure.length > 0 ? "done" : "off"]);
-    steps.push(["teamStepRule", rules.join(", ") || (planning ? "" : t("teamStepNone")), rules.length > 0 ? "done" : "off"]);
-    steps.push(["teamStepGroup", groups.join(", ") || (planning ? "" : t("teamStepWhole")), groups.length > 0 ? "done" : "off"]);
-    const names = bots.length > 2 ? tf("teamStepMany", { n: bots.length }) : bots.map(botName).join(", ");
-    steps.push(["teamStepBot", names || (over ? t("teamStepNone") : t("teamStepPlanning")), names ? "done" : (over ? "off" : "now")]);
-    steps.push(["teamStepParts", count > 0 ? tf("teamStepOf", { done: done, all: count }) : "", count === 0 ? "off" : (done === count ? "done" : (over ? (run.state === "cancelled" ? "off" : "bad") : (waits ? "you" : "now")))]);
-    const answerTone = { done: "done", synthesizing: "now", failed: "bad", cancelled: "off" }[run.state] || "off";
-    const answer = run.state === "done" ? (run.partial ? "partial" : "done") : run.state;
-    steps.push(["teamStepAnswer", over || run.state === "synthesizing" ? t("teamRun_" + answer) : "", answerTone]);
-    return steps;
+    return [
+      [t("teamStepJev"), sure.length > 0 ? tf("teamStepSure", { p: asPercent(Math.max.apply(null, sure)) }) : quiet],
+      [t("teamStepRule"), rules.join(", ") || t("teamStepNone")],
+      [t("teamStepGroup"), groups.join(", ") || t("teamStepWhole")]
+    ];
+  }
+
+  /* Work that was not cut into parts: what was asked is not said once more at its only part. */
+  function isWholeRequest(run, item) {
+    const flat = function (text) { return safeStr(text).replace(/\s+/g, " ").trim(); };
+    const title = flat(item.title).replace(/\s*(\u2026|\.\.\.)$/, "");
+    return run.items.length === 1 && flat(run.request).indexOf(title) === 0;
+  }
+
+  /* Why each bot was picked, for who wants to know it. */
+  function buildWhyFold(run) {
+    const reasons = run.items.map(function (item) { return [item.title, teamWhy(item.route, item.worker_slug, run.host_slug, true)]; })
+      .filter(function (reason) { return reason[1] !== ""; });
+    const gate = gateText(run.gate);
+    if (!gate && reasons.length === 0) return null;
+    const fold = makeFold("why:" + run.id, el("summary", "team-fold-head", t("teamWhyFold")), "team-fold team-why-fold");
+    if (gate) fold.appendChild(el("p", "team-why", gate));
+    reasons.forEach(function (reason) {
+      const part = el("div", "team-why-part");
+      if (run.items.length > 1) part.appendChild(el("strong", "", reason[0]));
+      part.appendChild(el("p", "team-why", reason[1]));
+      fold.appendChild(part);
+    });
+    const facts = runFacts(run);
+    if (facts.length > 0) fold.appendChild(makeFacts(facts));
+    return fold;
   }
 
   function dayAndTime(raw) {
@@ -211,21 +239,6 @@
     card.appendChild(head);
     if (where === "page") card.appendChild(el("div", "msg-body team-run-asked", run.request));
 
-    const steps = el("ol", "team-steps");
-    runSteps(run).forEach(function (step) {
-      const item = el("li", "team-step is-" + step[2]);
-      item.appendChild(el("span", "team-step-name", t(step[0])));
-      if (step[1]) {
-        const value = el("span", "team-step-value", step[1]);
-        value.title = step[1];
-        item.appendChild(value);
-      }
-      steps.appendChild(item);
-    });
-    card.appendChild(steps);
-    const gate = gateText(run.gate);
-    if (gate) card.appendChild(el("p", "team-why", gate));
-
     const question = hostQuestion(run);
     if (question) card.appendChild(buildConfirmCard(question, false));
 
@@ -243,6 +256,8 @@
     // A reason that a part already shows is not repeated.
     const said = run.items.some(function (item) { return item.error === run.error; });
     if (run.error && !said) appendEndReason(card, run);
+    const why = buildWhyFold(run);
+    if (why) card.appendChild(why);
 
     const actions = el("div", "creator-actions");
     const busy = teamUi.busy.has(run.id);
@@ -313,11 +328,12 @@
     head.appendChild(el("strong", "", slug ? botName(slug) : t("teamItemNoBot")));
     head.appendChild(makeTeamPill("teamItem", item.state));
     if (item.attempt > 1) head.appendChild(el("span", "meta-pill", tf("teamItemTry", { n: item.attempt })));
-    if (item.acceptance) head.appendChild(el("span", "meta-pill" + (item.acceptance === "does_not_hold" ? " is-fallback" : ""), t("teamChecks_" + item.acceptance)));
+    const check = checkOf(run, item);
+    if (check) head.appendChild(el("span", "meta-pill" + ({ holds: " is-ok", does_not_hold: " is-paused" }[check] || ""), t("teamChecks_" + check)));
     main.appendChild(head);
-    main.appendChild(el("div", "team-item-title", item.title));
-    const why = teamWhy(item.route, slug, run.host_slug, true);
-    if (why) main.appendChild(el("p", "team-why", why));
+    if (!isWholeRequest(run, item)) main.appendChild(el("div", "team-item-title", item.title));
+    const notes = pickNotes(item.route, run.host_slug).join(" ");
+    if (notes) main.appendChild(el("p", "team-why", notes));
     const before = item.depends_on.filter(function (n) {
       const other = run.items.find(function (i) { return i.ordinal === n; });
       return other && other.state !== "done";
@@ -385,7 +401,7 @@
     return box;
   }
 
-  /* "Should have been ...": teaches the report, and runs nothing again. */
+  /* "Was another bot better for this?" teaches the report, and runs nothing again. */
   function buildCorrection(run, item) {
     const own = item.worker_slug === run.host_slug ? "host" : item.worker_slug;
     const options = [["", t("teamShouldPick")], ["host", botName(run.host_slug) + " (" + t("teamToHost") + ")"]]

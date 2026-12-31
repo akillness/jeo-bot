@@ -50,7 +50,8 @@
       }
       state.evolve = payload;
       state.lastEvolveAt = Date.now();
-      scheduleRender({ sidebar: true, topbar: true, jev: true, skills: true, ontology: true, cua: true });
+      // Work of the team says something about the check only when JEV checks.
+      scheduleRender({ sidebar: true, topbar: true, chat: true, team: true, jev: true, skills: true, ontology: true, cua: true });
       return;
     }
     if (eventName === "ping") {
@@ -404,6 +405,8 @@
     connectSse();
     loadProviders(false);
     openFirstPlace();
+    // So that the settings and the page of the team are complete when they are opened.
+    loadTeam();
     if (isPage("hosting") || isPage("channels")) loadHosting();
     if (state.sessionFilter === "archived") loadArchivedSessions();
   }

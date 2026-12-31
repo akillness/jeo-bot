@@ -1,8 +1,11 @@
   /* --- Page "settings": one row each with name, state in words and arrow ---
-     What the server has not told yet is not said: an empty state, and never "off" or "none". */
+     What the server has not told yet is not said: never "off" or "none" for a moment. Three dots as long
+     as it is on its way, and nothing when it did not come. */
+  const ON_ITS_WAY = "\u2026";
+
   function aiState() {
     if (state.providersVaultError) return t("setLookAt");
-    if (!state.agents) return "";
+    if (!state.agents) return state.providersInFlight ? ON_ITS_WAY : "";
     const names = connectedAis();
     if (names.length === 0) return t("setAiNone");
     return names.length === 1 ? tf("setAiOne", { name: names[0] }) : tf("setAiMany", { name: names[0], n: names.length - 1 });
@@ -11,8 +14,8 @@
   function teamState() {
     if (isTeamDirty() || isAnyBotDirty()) return t("notSaved");
     const live = teamUi.live;
-    if (!live) return "";
-    if (!live.enabled) return t("setOff");
+    if (live && !live.enabled) return t("setOff");
+    if (!live || (!teamUi.base && !teamUi.loadError)) return teamUi.loadError ? "" : ON_ITS_WAY;
     const n = teamUi.base ? teamUi.base.workers.length : 0;
     if (n === 0) return t("setOn");
     return tf(n === 1 ? "setTeamOnOne" : "setTeamOn", { bot: botName(live.host_slug), n: n });
@@ -56,18 +59,19 @@
   /* The last value says whether the owner has something to do there. */
   function renderSettings() {
     const evolve = state.evolve && !state.evolve.error ? state.evolve : null;
-    const waiting = evolve ? skillState(evolve) : "";
-    const memory = evolve ? memoryState(evolve) : "";
-    const jev = evolve ? jevState(evolve) : "";
+    const none = state.evolveInFlight && !state.evolve ? ON_ITS_WAY : "";
+    const waiting = evolve ? skillState(evolve) : none;
+    const memory = evolve ? memoryState(evolve) : none;
+    const jev = evolve ? jevState(evolve) : none;
     [
       ["nav-jev-state", aiState(), Boolean(state.providersVaultError || state.agents) && connectedAis().length === 0],
       ["nav-team-state", teamState(), isTeamDirty() || isAnyBotDirty()],
       ["nav-channels-state", channelState(), state.channels.some(function (ch) { return !isChannelConnected(ch); })],
       ["nav-look-state", lookState()],
       ["nav-status-state", runState()],
-      ["nav-skills-state", waiting, waiting !== "" && waiting !== t("setQuiet")],
+      ["nav-skills-state", waiting, waiting !== none && waiting !== t("setQuiet")],
       ["nav-ontology-state", memory, memory === t("setLookAt")],
-      ["nav-cua-state", evolve ? t(evolve.cua && evolve.cua.enabled ? "setOn" : "setOff") : ""],
+      ["nav-cua-state", evolve ? t(evolve.cua && evolve.cua.enabled ? "setOn" : "setOff") : none],
       ["nav-jev-mode-state", jev, jev === t("setLookAt")]
     ].forEach(function (row) {
       const box = byId(row[0]);

@@ -693,7 +693,34 @@
     return atBot(slug === "host" ? hostSlug : slug);
   }
 
-  /* One or two sentences from fixed templates that say why `worker` was picked. */
+  /* The bots the owner asked for could not take the work: a sentence, or "". */
+  function askedAwayText(route, hostSlug) {
+    // The router keeps no more than its log line about why the host steps in.
+    const asked = safeStr(route.source) === "fallback_host" ? askedAway(safeStr(route.detail)) : [];
+    if (asked.length === 0) return "";
+    if (asked.length === 1) return tf("teamWhyAskedAway", { asked: asked[0].bot, why: asked[0].why, bot: atBot(hostSlug) });
+    const all = asked.map(function (one) { return tf("teamWhyAskedOne", one); });
+    const last = all.pop();
+    return tf("teamWhyAskedAwayAll", { asked: all.join(", ") + t("teamAnd") + last, bot: atBot(hostSlug) });
+  }
+
+  /* Another bot had the work first. */
+  function movedText(route) {
+    const tried = (route.candidates || []).filter(function (c) { return c.reason === "already tried"; });
+    if (tried.length > 0) return tf("teamWhyMoved", { bots: tried.map(function (c) { return atBot(c.slug); }).join(", ") });
+    return (route.flags || []).indexOf("rerouted") >= 0 ? t("teamFlag_rerouted") : "";
+  }
+
+  /* What did not go as it was asked. A run says this at the part itself, see teamWhy(). */
+  const PICK_NOTES = ["coding_as_text", "nobody"];
+  function pickNotes(route, hostSlug) {
+    if (!route) return [];
+    const flags = PICK_NOTES.filter(function (flag) { return (route.flags || []).indexOf(flag) >= 0; });
+    return [askedAwayText(route, hostSlug), movedText(route)].concat(flags.map(function (flag) { return t("teamFlag_" + flag); })).filter(Boolean);
+  }
+
+  /* One or two sentences from fixed templates that say why `worker` was picked. `inRun`: without what
+     pickNotes() says. */
   function teamWhy(route, worker, hostSlug, inRun) {
     if (!route || !worker) return "";
     const bot = pickText(worker, hostSlug);
@@ -703,15 +730,9 @@
     const jevSays = jev ? { bot: bot, p: asPercent(jev.p), pick: jev.pick && jev.pick !== "none" ? pickText(jev.pick, hostSlug) : "" } : null;
     const source = safeStr(route.source);
     const toHost = source === "fallback_host";
-    // The router keeps no more than its log line about why the host steps in.
     const log = safeStr(route.detail);
-    const asked = toHost ? askedAway(log) : [];
-    if (asked.length === 1) return tf("teamWhyAskedAway", { asked: asked[0].bot, why: asked[0].why, bot: atBot(hostSlug) });
-    if (asked.length > 1) {
-      const all = asked.map(function (one) { return tf("teamWhyAskedOne", one); });
-      const last = all.pop();
-      return tf("teamWhyAskedAwayAll", { asked: all.join(", ") + t("teamAnd") + last, bot: atBot(hostSlug) });
-    }
+    const asked = askedAwayText(route, hostSlug);
+    if (asked) return inRun ? "" : asked;
     if (route.rule && toHost) {
       const direct = log.indexOf("rule '") === 0;
       out.push(direct ? tf("teamWhyRule", { rule: route.rule, to: t("teamToHost") }) : tf("teamWhyRuleHost", { rule: route.rule, bot: atBot(hostSlug) }));
@@ -748,15 +769,14 @@
       else if (jev.note === "unsure") out.push(t("teamJevUnsure"));
       else if (jev.note === "not_available" && jevSays.pick) out.push(tf("teamJevNotAvailable", jevSays));
       else if (jev.note === "watched" && jevSays.pick) out.push(tf("teamJevWatched", jevSays));
-      // A run says so once, in its row of steps.
-      else if (jev.note === "unavailable" && !inRun) out.push(t("teamJevNoAnswer"));
+      // A run says so once, in its facts. Who never set up JEV did not ask it.
+      else if (jev.note === "unavailable" && !inRun && isJevSetUp()) out.push(t("teamJevNoAnswer"));
     }
-    const tried = (route.candidates || []).filter(function (c) { return c.reason === "already tried"; });
-    if (tried.length > 0) out.push(tf("teamWhyMoved", { bots: tried.map(function (c) { return atBot(c.slug); }).join(", ") }));
+    if (!inRun) out.push(movedText(route));
     (route.flags || []).forEach(function (flag) {
-      if (TEAM_I18N.en["teamFlag_" + flag] && (flag !== "rerouted" || tried.length === 0)) out.push(t("teamFlag_" + flag));
+      if (flag !== "rerouted" && TEAM_I18N.en["teamFlag_" + flag] && !(inRun && PICK_NOTES.indexOf(flag) >= 0)) out.push(t("teamFlag_" + flag));
     });
-    return out.join(" ");
+    return out.filter(Boolean).join(" ");
   }
 
   /* The bots the owner named, none of which can work: `@nubi: bot is paused, @tok: not on the team, so @jeo answers`. */
@@ -1044,7 +1064,7 @@
     renderTeamSaveBar();
     if (!page) return;
     const bots = state.bots.map(function (b) { return [b.slug, b.name, b.avatar, b.access_mode, b.paused]; });
-    renderTeamPart("team-settings", [cfg.enabled, teamUi.base.enabled, cfg.host_slug, cfg.auto_delegate, cfg.use_jev, cfg.jev_mode, cfg.approval, page.jev_elsewhere_off, bots, runsThatEnd(cfg), teamNoAiKeys()], mine, buildTeamSettings);
+    renderTeamPart("team-settings", [cfg.enabled, teamUi.base.enabled, cfg.host_slug, cfg.auto_delegate, cfg.use_jev, cfg.jev_mode, cfg.approval, bots, runsThatEnd(cfg), teamNoAiKeys()], mine, buildTeamSettings);
     renderJevStatus();
     renderTeamPart("team-members", [cfg.workers.length, cfg.host_slug, freeBots(cfg), openStarters(cfg).length, state.isOwner], mine, buildTeamMembers);
     renderMemberList(mine);
@@ -1056,7 +1076,7 @@
     renderTeamPart("team-adv-groups", [cfg.pools, cfg.workers, bots], mine, buildTeamGroups);
     renderTeamPart("team-adv-limits", [cfg.routing, cfg.max_items, cfg.max_parallel, cfg.max_retries, cfg.item_timeout_secs, cfg.outlier, cfg.planner, cfg.synthesize, cfg.fallback_to_host, cfg.save_to_memory], mine, buildTeamLimits);
     renderTeamPart("team-adv-words", [cfg.host_instructions, cfg.synthesis_instructions], mine, buildTeamWords);
-    renderTeamPart("team-adv-report", [page.route_report], mine, buildTeamReport);
+    renderTeamPart("team-adv-report", [page.route_report, isJevSetUp()], mine, buildTeamReport);
   }
 
   function buildTeamNotice(box) {
@@ -1094,12 +1114,25 @@
     discard.disabled = teamUi.saving;
   }
 
-  /* Whether JEV is really helping, in one line: [tone, text]. */
+  /* Has somebody set up JEV here? The team asks it from the start, so the switch alone says nothing.
+     JEV was switched on in the settings, or it has answered. */
+  function isJevSetUp() {
+    const page = teamUi.page || {};
+    const report = page.route_report || {};
+    const own = (state.evolve && !state.evolve.error && state.evolve.jev) || {};
+    return page.jev_elsewhere_off === false || Boolean(own.mode && own.mode !== "off") || Boolean(page.jev && page.jev.reachable) || report.decisions > report.unavailable;
+  }
+
+  function isJevInTeam(cfg) {
+    return cfg.use_jev && cfg.jev_mode !== "off";
+  }
+
+  /* Whether JEV is really helping, in one line: [tone, text]. Without JEV nothing is wrong. */
   function jevStatus(cfg) {
     const jev = teamUi.page.jev || {};
-    if (!cfg.use_jev || cfg.jev_mode === "off") return ["off", t("teamJevOff")];
-    if (jev.reachable === false) return ["bad", t("teamJevDown")];
+    if (!isJevInTeam(cfg)) return ["off", ""];
     if (jev.reachable === true) return ["ok", tf("teamJevWorking", { ms: Math.round(jev.latency_ms || 0) })];
+    if (jev.reachable === false) return isJevSetUp() ? ["warn", t("teamJevDown")] : ["off", t("teamJevMissing")];
     return ["off", t("teamJevReady")];
   }
 
@@ -1111,6 +1144,7 @@
     if (!line) return;
     if (line.className !== look) line.className = look;
     if (line.textContent !== status[1]) line.textContent = status[1];
+    line.hidden = status[1] === "";
   }
 
   /* Work that ends when the team is saved as off. */
@@ -1180,9 +1214,8 @@
     box.appendChild(makeSwitch("team-auto", t("teamAuto"), "teamAutoHint", cfg.auto_delegate, function (on) {
       editTeam(function (c) { c.auto_delegate = on; });
     }));
-    const jevOn = cfg.use_jev && cfg.jev_mode !== "off";
     const jevRow = el("div", "team-jev-row");
-    jevRow.appendChild(makeSwitch("team-jev", t("teamJev"), "teamJevHint", jevOn, function (on) {
+    jevRow.appendChild(makeSwitch("team-jev", t("teamJev"), "teamJevHint", isJevInTeam(cfg), function (on) {
       editTeam(function (c) {
         c.use_jev = on;
         if (on && c.jev_mode === "off") c.jev_mode = "advisory";
@@ -1190,8 +1223,8 @@
     }));
     const status = toneLine(jevStatus(cfg));
     status.id = "team-jev-status";
+    status.hidden = status.textContent === "";
     jevRow.appendChild(status);
-    if (jevOn && teamUi.page.jev_elsewhere_off) jevRow.appendChild(el("p", "form-hint", t("teamJevElsewhere")));
     box.appendChild(jevRow);
     box.appendChild(makeField(t("teamApproval"), makeSelect("team-approval", ["coding_only", "plan", "every_item"].map(function (v) {
       return [v, t("teamApproval_" + v)];
@@ -1545,7 +1578,7 @@
   /* --- Advanced --- */
   function buildTeamJev(box) {
     const cfg = teamConfig();
-    const on = cfg.use_jev && cfg.jev_mode !== "off";
+    const on = isJevInTeam(cfg);
     const mode = on ? cfg.jev_mode : "advisory";
     const pick = makeSelect("team-jev-mode", ["shadow", "advisory", "enforce"].map(function (v) {
       return [v, t("teamJevMode_" + v)];
@@ -1851,7 +1884,8 @@
     const r = teamUi.page.route_report || {};
     box.appendChild(cardHead(t("teamReport")));
     const lines = [];
-    if (r.decisions > 0) {
+    const compared = r.decisions > 0 && isJevSetUp();
+    if (compared) {
       lines.push(tf("teamReportAsked", { n: r.decisions, days: r.days, agreed: r.agreed, down: r.unavailable }));
       if (r.p95_ms) lines.push(tf("teamReportSlow", { ms: r.p95_ms }));
     }
@@ -1859,7 +1893,7 @@
     if (r.corrected > 0) lines.push(tf("teamReportFixed", { n: r.corrected, rules: r.rules_right, jev: r.jev_right, asked: r.corrected_with_jev }));
     if (lines.length === 0) lines.push(t("teamReportEmpty"));
     lines.forEach(function (line) { box.appendChild(el("p", "team-report-line", line)); });
-    box.appendChild(el("p", "form-hint", t("teamReportNote")));
+    if (compared) box.appendChild(el("p", "form-hint", t("teamReportNote")));
     if (r.suggest_strict) box.appendChild(el("div", "alert-banner is-info", t("teamReportStrict")));
   }
 

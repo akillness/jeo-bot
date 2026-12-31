@@ -86,6 +86,12 @@
   font-weight: 600;
 }
 
+/* The chosen one looks chosen under the mouse too. */
+.jev-mode-card .jev-mode-btn.is-active {
+  background: var(--primary);
+  color: var(--primary-fg);
+}
+
 .jev-mode-means {
   flex: 1 1 100%;
   margin: 0;
@@ -93,7 +99,117 @@
   color: var(--text-secondary);
 }
 
-.jev-numbers { padding: 4px 0 16px; }
+/* What only experts want to know: names with an "i", and one block for each thing. */
+.ev-details {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.ev-details .fact { grid-template-columns: minmax(96px, 44%) minmax(0, 1fr); }
+.ev-counts .fact { grid-template-columns: minmax(0, 1fr) auto; }
+
+.ev-words {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.ev-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.ev-details > .ev-block:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.ev-block h4 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+/* Rows with quiet lines between them */
+.ev-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ev-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  min-width: 0;
+  padding: 10px 0;
+}
+
+.ev-row + .ev-row { border-top: 1px solid var(--border); }
+.ev-list > .ev-row:first-child { padding-top: 0; }
+.ev-list > .ev-row:last-child { padding-bottom: 0; }
+
+.ev-row-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 10px;
+  width: 100%;
+  font-size: 14px;
+}
+
+.ev-row-top strong {
+  min-width: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+/* A long name gets a second line, and its button stays beside it. */
+.ev-state-name {
+  display: flex;
+  flex: 1 1 120px;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ev-quiet {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.ev-about,
+.ev-wish {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.ev-wish {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ev-raw {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
 
 /* Numbers */
 .kpi-grid {
@@ -107,12 +223,6 @@
 
 .kpi-grid > .stat-card:first-child:nth-last-child(4),
 .kpi-grid > .stat-card:first-child:nth-last-child(4) ~ .stat-card { flex-basis: 120px; }
-
-.hero-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-  gap: 10px;
-}
 
 .stat-card {
   background: var(--bg-surface);
@@ -171,42 +281,6 @@
   overflow-wrap: anywhere;
 }
 
-/* Skills / Metrics */
-.metric-bars {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-  gap: 10px;
-}
-
-.metric-bar-item {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding: 9px 11px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--bg-surface-2);
-}
-
-.metric-bar-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-}
-
-.metric-bar-label {
-  font-weight: 600;
-  color: var(--text-secondary);
-}
-
-.metric-bar-val {
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  color: var(--text);
-}
-
 .hash-row {
   display: flex;
   flex-wrap: wrap;
@@ -237,47 +311,6 @@
   color: var(--confirm);
 }
 
-/* Ontology Snapshots */
-.snapshot-timeline {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-}
-
-.snapshot-row {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  padding: 12px 14px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border);
-  background: var(--bg-surface-2);
-}
-
-.snapshot-row-top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.snapshot-title-group {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 7px;
-  flex: 1 1 160px;
-  min-width: 0;
-}
-
-.snapshot-version {
-  font-family: var(--font-mono);
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--accent);
-}
-
 .rollback-confirm-box {
   display: flex;
   flex-wrap: wrap;
@@ -298,42 +331,6 @@
   gap: 6px;
 }
 
-/* Tables */
-.table-wrap {
-  width: 100%;
-  overflow-x: auto;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-}
-
-.data-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12.5px;
-}
-
-.data-table th {
-  text-align: left;
-  padding: 8px 11px;
-  font-size: 10.5px;
-  font-weight: 700;
-  color: var(--text-muted);
-  background: var(--bg-surface-2);
-  border-bottom: 1px solid var(--border);
-  white-space: nowrap;
-}
-
-.data-table td {
-  padding: 9px 11px;
-  border-bottom: 1px solid var(--border);
-  color: var(--text-secondary);
-  vertical-align: middle;
-  font-variant-numeric: tabular-nums;
-}
-
-.data-table tbody tr:last-child td { border-bottom: none; }
-.data-table tbody tr:hover { background: var(--bg-hover); }
-
 .mono-cell {
   font-family: var(--font-mono);
   font-size: 12px;
@@ -341,21 +338,12 @@
   white-space: nowrap;
 }
 
-/* CUA Hero */
-.cua-hero {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
+/* Screen control */
 .cua-hero-left {
   display: flex;
   align-items: flex-start;
   gap: 12px;
   min-width: 0;
-  flex: 1 1 260px;
 }
 
 .cua-shield-box {

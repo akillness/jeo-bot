@@ -194,7 +194,7 @@ test("the choices of a confirmation are translated and keep their numbers", () =
   }, false);
   const buttons = card.all((n) => n.tag === "button" && /^\d/.test(n.textContent));
   assert.equal(buttons.length, 4);
-  const labels = ["요청대로 진행", "파일은 바꾸지 않고 시험 실행", "이 작업만 취소", "Ask @kim"];
+  const labels = ["요청대로 진행", "바꾸지 않고 시험만 하기", "이 작업만 취소", "Ask @kim"];
   buttons.forEach((button, i) => {
     assert.ok(button.textContent.includes(labels[i]), button.textContent);
     assert.ok(button.textContent.includes(String(i + 1)));
@@ -331,7 +331,7 @@ test("a message from a channel does not stand on the side of the owner", () => {
 test("a test run is marked, alone and in a group, and a real answer stays as it is", () => {
   const { page, texts } = pageParts([
     ...BASICS, "buildTaskAnswer", "isTestLine", "isTestOnly", "stateWord", "buildReason", "makeErrorNote", "noAiKeys", "connectAiButton", "stopReason", "makeDots",
-    "buildRoomMessage", "buildTeamAnswer", "buildTeamLine", "buildTeamWork", "unique"
+    "buildRoomMessage", "buildTeamAnswer", "buildTeamLine", "buildTeamWork", "checkOf", "isCheckingOn", "unique"
   ], {
     state: { lang: "en", isOwner: true, pendingCancel: new Set() }, buildSaid: (_slug, _at, nodes) => nodes.at(-1), botName: (slug) => slug,
     makeSvgIcon: () => new FakeNode("svg"), makeBotAvatar: () => new FakeNode("span"), openAiSetup: () => {}, teamUi: { busy: new Set(), cancelAsk: null },
@@ -340,6 +340,7 @@ test("a test run is marked, alone and in a group, and a real answer stays as it 
   const words = (node) => node.children.map((n) => [n.className, n.textContent]);
   const task = { id: 1, bot_slug: "ops", state: "done", dry_run: true, result_text: "[dry-run:ops] acknowledged: hello" };
   assert.deepEqual(words(page.buildTaskAnswer(task)), [["msg-word", texts.testDone]]);
+  assert.deepEqual(words(page.buildTaskAnswer({ ...task, result_text: "[dry-run] Planned coding run: codex-cli (gpt-5.4) in .../website" })), [["msg-word", texts.testDone]]);
   assert.deepEqual(words(page.buildTaskAnswer({ ...task, dry_run: false, confirm_choice_label: "Run read-only / dry-run instead", result_text: "I only looked." })),
     [["msg-body", "I only looked."], ["msg-word", texts.testDone]]);
   assert.deepEqual(words(page.buildTaskAnswer({ ...task, dry_run: false, result_text: "[dry-run: what is it?]" })), [["msg-body", "[dry-run: what is it?]"]]);
@@ -366,7 +367,12 @@ test("a test run is marked, alone and in a group, and a real answer stays as it 
   assert.deepEqual(words(page.buildTeamAnswer(run)), [["msg-word", texts.testDone]]);
   assert.equal(page.buildTeamLine(run).getAttribute("aria-label"), texts.howDone);
   assert.deepEqual(words(page.buildTeamAnswer({ ...run, dry_run: false, result: "Done." })), [["msg-body", "Done."]]);
-  assert.match(page.buildTeamLine({ ...run, dry_run: false }).getAttribute("aria-label"), new RegExp(texts.uncheckedNote));
+  // The server says "unverified" also where nobody wanted a check, so nothing is said about it then.
+  const line = (more) => page.buildTeamLine({ ...run, dry_run: false, items: [{ ...run.items[0], acceptance: "unverified" }], ...more }).getAttribute("aria-label");
+  assert.ok(!line().includes(texts.uncheckedNote), line());
+  page.state.evolve = { jev: { mode: "off", op_modes: { "evaluate-run": "shadow" } } };
+  assert.ok(line().includes(texts.uncheckedNote), line());
+  assert.ok(!line({ dry_run: true }).includes(texts.uncheckedNote));
   assert.match(page.buildTeamAnswer({ ...run, state: "failed", result: "" }).textContent, new RegExp(`${texts.testOnly} · ${texts.stFailed}`));
   assert.match(page.buildTeamWork({ ...run, state: "running" }).textContent, new RegExp(texts.testOnly));
 });
