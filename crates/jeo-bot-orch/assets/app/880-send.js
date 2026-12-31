@@ -78,7 +78,8 @@
     state.replyParentId = null;
     state.parentCleared = false;
     state.parentClearedAfterId = 0;
-    renderThread(false);
+    markDirty({ chat: true });
+    flushRender();
     showToast(t("toastChatReset") + bot.reset_after_task_id, "success");
   }
 
@@ -260,22 +261,20 @@
         state.selectedTaskId = res.data.task.id;
         state.lastCodingPlan = null;
         applyCounts(null);
-        showToast(t("codingNeedsConfirmToast") + res.data.task.id, "warn");
       } else if (res.data && res.data.dry_run && res.data.result) {
         state.lastCodingPlan = res.data.result;
-        showToast(t("codingDryRunToast"), "success");
       } else {
         state.lastCodingPlan = null;
         showToast(t("codingDoneToast"), "success");
       }
     } else if (res.data && res.data.run) {
       keepRun(res.data.run);
-      showToast(t("teamRunStarted"), "success");
     } else if (res.data && res.data.task) {
       upsertTask(res.data.task);
       state.selectedTaskId = res.data.task.id;
       applyCounts(null);
-      showToast(res.data.notice || t("toastTaskCreated") + res.data.task.id, res.data.notice ? "warn" : "success");
+      // Why the team did not take it. It stands under the message.
+      if (res.data.notice) state.notices.set(res.data.task.id, res.data.notice);
     }
     renderAll(true);
     dom.promptInput.focus();

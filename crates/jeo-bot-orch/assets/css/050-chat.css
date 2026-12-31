@@ -262,6 +262,16 @@
   overflow-wrap: break-word;
 }
 
+/* Why the team did not take a message. It belongs to the message above it. */
+.msg-notice {
+  align-self: flex-end;
+  max-width: 88%;
+  margin: -2px 4px 0;
+  font-size: 13px;
+  text-align: right;
+  color: var(--text-secondary);
+}
+
 .msg-confirm-note {
   margin-top: 8px;
   padding: 8px 11px;

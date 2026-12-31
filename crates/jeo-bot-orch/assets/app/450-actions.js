@@ -301,7 +301,6 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     dom.sessionCreateForm.reset();
-    showToast(t("sessionToastCreated") + title, "success");
     await loadOrch({ force: true });
     if (res.data && res.data.session) openChat(String(res.data.session.id));
     else showChat();
@@ -394,11 +393,14 @@
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
     if (res.data && res.data.run) {
       keepRun(res.data.run);
-      showToast(t("teamRunStarted"), "success");
     } else if (res.data && res.data.task) {
       upsertTask(res.data.task);
       applyCounts(null);
-      showToast(res.data.notice || t("toastTaskCreated") + res.data.task.id, res.data.notice ? "warn" : "success");
+      if (res.data.notice) {
+        state.notices.set(res.data.task.id, res.data.notice);
+        // It was sent from a card, and the message itself is not in sight.
+        showToast(res.data.notice, "warn");
+      }
     } else if (action === "poll_once") {
       const report = (res.data && res.data.report) || {};
       const done = tf("sessionToastPolled", { done: Number(report.messages_processed || 0), skipped: Number(report.messages_skipped || 0) });
@@ -456,7 +458,8 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     state.activeRoomDetail = res.data;
-    renderThread(false);
+    markDirty({ chat: true });
+    flushRender();
   }
 
   function toastRoomPosted(roomId, data) {

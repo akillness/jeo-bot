@@ -374,28 +374,87 @@
     return pill;
   }
 
+  /* --- Short messages: one at a time, in a place of their own, so that they never cover a question --- */
+  // Errors that wait until the one that is shown was closed.
+  let laterErrors = [];
+
+  /* An error stays until it is closed. Any other message goes by itself, and it takes the place of an
+     error too: it answers something the owner did after that. */
   function showToast(message, kind) {
-    while (dom.toastContainer.children.length >= MAX_VISIBLE_TOASTS) {
-      dom.toastContainer.removeChild(dom.toastContainer.firstChild);
-    }
-    const toast = el("div", "toast" + (kind ? " is-" + kind : ""), message);
+    const shown = dom.toastContainer.firstChild;
+    if (kind !== "error" || !shown || shown.getAttribute("role") !== "alert") { drawToast(message, kind); return; }
+    if (laterErrors.concat(shown.firstChild.textContent).indexOf(message) < 0) laterErrors.push(message);
+  }
+
+  function drawToast(message, kind) {
+    const toast = el("div", "toast" + (kind ? " is-" + kind : ""));
     toast.setAttribute("role", kind === "error" ? "alert" : "status");
-    const dismiss = function () {
-      if (toast.parentNode) toast.parentNode.removeChild(toast);
-    };
-    toast.addEventListener("click", dismiss);
-    dom.toastContainer.appendChild(toast);
-    window.setTimeout(dismiss, TOAST_TTL_MS);
+    toast.appendChild(el("span", "toast-text", message));
+    const close = el("button", "icon-btn toast-close");
+    close.type = "button";
+    close.setAttribute("aria-label", t("popupClose"));
+    close.appendChild(makeSvgIcon("close", ""));
+    close.addEventListener("click", function () { endToast(toast); });
+    toast.appendChild(close);
+    keepThreadEnd(function () {
+      clearNode(dom.toastContainer);
+      placeToasts();
+      dom.toastContainer.appendChild(toast);
+    });
+    if (kind !== "error") window.setTimeout(function () { fadeToast(toast); }, TOAST_TTL_MS + 30 * message.length);
+  }
+
+  function endToast(toast) {
+    if (!toast.isConnected) return;
+    const hadFocus = toast.contains(document.activeElement);
+    keepThreadEnd(function () { toast.remove(); });
+    if (laterErrors.length > 0) drawToast(laterErrors.shift(), "error");
+    if (hadFocus) (dom.toastContainer.querySelector("button") || (state.page ? dom.popupTitle : (isNarrow() ? dom.chatNameBtn : dom.promptInput))).focus({ preventScroll: true });
+  }
+
+  /* The time is over. While somebody reads it or is on its button, it stays a little longer. The answers
+     to a question must not move under a finger, so beside one its place is only given back after the
+     next click. */
+  function fadeToast(toast) {
+    if (!toast.isConnected) return;
+    if (toast.matches(":hover, :focus-within")) { window.setTimeout(function () { fadeToast(toast); }, 1000); return; }
+    const near = state.page ? byId(PAGES[state.page].node) : dom.mainColumn;
+    if (!near.querySelector(".confirm-card")) { endToast(toast); return; }
+    toast.classList.add("is-gone");
+    document.addEventListener("click", function () { endToast(toast); }, { once: true });
+  }
+
+  /* Above the message field, or above the foot of what lies over it. */
+  function placeToasts() {
+    const signIn = !dom.authOverlay.hidden;
+    const list = !state.page && state.drawerOpen;
+    const box = signIn ? dom.authForm.parentNode : (state.page ? dom.popup : (list ? dom.navSidebar : dom.composerForm.parentNode));
+    const next = signIn ? null : (state.page ? dom.popupFoot : (list ? dom.listNote : box.querySelector(":scope > :not(#toast-container)")));
+    if (dom.toastContainer.parentNode === box && dom.toastContainer.nextElementSibling === next) return;
+    box.insertBefore(dom.toastContainer, next);
+  }
+
+  function clearToasts() {
+    laterErrors = [];
+    clearNode(dom.toastContainer);
+  }
+
+  /* Something below the messages grows or shrinks: whoever read the last ones still sees them. */
+  function keepThreadEnd(change) {
+    const box = dom.threadScroll;
+    const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 96;
+    change();
+    if (atEnd) box.scrollTop = box.scrollHeight;
   }
 
   function copyText(text) {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
       navigator.clipboard.writeText(text).then(
         function () { showToast(t("agentsCopied"), "success"); },
-        function () { showToast(t("agentsCopyFallback") + text, "warn"); }
+        function () { showToast(t("agentsCopyFallback") + text, "error"); }
       );
     } else {
-      showToast(t("agentsCopyFallback") + text, "warn");
+      showToast(t("agentsCopyFallback") + text, "error");
     }
   }
 

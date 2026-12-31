@@ -219,7 +219,7 @@ test("only as many waiting cards stand above the chat as fit there, also after t
 test("a message from a channel does not stand under the name of the owner", () => {
   const dom = Object.fromEntries(["roomStatusBar", "roomMentionChips", "threadScroll", "chatConfirmBanner", "threadHeaderMeta", "threadList"].map((n) => [n, new FakeNode("div")]));
   for (const lang of ["en", "ko"]) {
-    const state = { tasksById: new Map(), lang };
+    const state = { tasksById: new Map(), notices: new Map(), lang };
     ["queued", "running", "needs_confirm", "done", "failed", "cancelled"].forEach((name, i) => {
       state.tasksById.set(i + 1, { id: i + 1, bot_slug: "ops", state: name, prompt: "rename it", execution_options: { origin: "channel" } });
     });

@@ -1,33 +1,57 @@
-/* Toasts */
+/* Short messages. They have their own place above the message field or above the foot of the popup, so
+   they never cover a question. */
 .toast-container {
-  position: fixed;
-  top: calc(64px + env(safe-area-inset-top));
-  right: calc(16px + env(safe-area-inset-right));
-  z-index: 110;
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  max-width: min(360px, calc(100vw - 32px));
-  pointer-events: none;
+  flex-shrink: 0;
+}
+
+.toast-container:empty {
+  display: none;
+}
+
+.popup > .toast-container {
+  padding: 8px 16px;
+}
+
+.popup > .toast-container:has(+ .popup-foot[hidden]) {
+  padding-bottom: calc(8px + env(safe-area-inset-bottom));
+}
+
+.chat-list > .toast-container {
+  padding: 8px 12px;
 }
 
 .toast {
-  pointer-events: auto;
-  cursor: pointer;
-  padding: 9px 13px;
-  border-radius: var(--radius-md);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 4px 4px 4px 14px;
   border: 1px solid var(--border-strong);
+  border-left: 4px solid var(--text-muted);
+  border-radius: var(--radius-md);
   background: var(--bg-surface-solid);
   color: var(--text);
-  box-shadow: var(--shadow-modal);
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 500;
+  line-height: 1.4;
   animation: toast-in 150ms ease;
 }
 
-.toast.is-success { border-left: 3px solid var(--ok); }
-.toast.is-error { border-left: 3px solid var(--err); }
-.toast.is-warn { border-left: 3px solid var(--confirm); }
+.toast-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-height: 30vh;
+  padding-block: 5px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.toast.is-success { border-left-color: var(--ok); }
+.toast.is-error { border-left-color: var(--err); }
+.toast.is-warn { border-left-color: var(--confirm); }
+
+/* Its time is over, but the answers beside it must not move under a finger. */
+.toast.is-gone { visibility: hidden; }
 
 @keyframes toast-in {
   from { opacity: 0; transform: translateY(6px); }

@@ -23,7 +23,6 @@
   const SSE_MAX_BACKOFF_MS = 15000;
   const SSE_WATCHDOG_MS = 35000;
   const TOAST_TTL_MS = 4200;
-  const MAX_VISIBLE_TOASTS = 4;
   const STALE_AFTER_MS = 3000;
   const SEARCH_DEBOUNCE_MS = 120;
   const MAX_TERMINAL_TASKS = 500;
@@ -1396,6 +1395,10 @@
     pendingConfirm: new Set(),
     pendingCancel: new Set(),
     notifiedConfirmIds: new Set(),
+    knowsQuestions: false,
+    notices: new Map(),
+    readThread: "",
+    snapshotBot: "",
     composerBusy: false,
     pendingConfigPromise: Promise.resolve(),
     pendingConfigCount: 0,

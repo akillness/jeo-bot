@@ -3,6 +3,8 @@
     let payload = null;
     try { payload = JSON.parse(rawData); } catch (_err) { return; }
     if (eventName === "snapshot") {
+      // The stream of another bot brings the messages that were not loaded yet.
+      if (state.snapshotBot !== state.selectedBot) { state.snapshotBot = state.selectedBot; state.readThread = ""; }
       applySnapshot(payload, true);
       if (!Array.isArray(payload.tasks) && !state.hasTasksSnapshot) loadTasksInitial();
       // The stream replays nothing written while it was down, so refetch what the snapshot leaves out.
@@ -15,10 +17,6 @@
       if (payload.task && payload.event) appendTaskEvent(payload.task.id, payload.event);
       if (payload.counts) applyCounts(payload.counts);
       else applyCounts(null);
-      if (eventName === "needs_confirm" && payload.task && !state.notifiedConfirmIds.has(payload.task.id)) {
-        state.notifiedConfirmIds.add(payload.task.id);
-        showToast(t("toastNeedsConfirm") + payload.task.id, "warn");
-      }
       scheduleRender({
         sidebar: true,
         topbar: true,

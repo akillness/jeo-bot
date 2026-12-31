@@ -171,6 +171,9 @@
     state.pendingConfirm.clear();
     state.pendingCancel.clear();
     state.notifiedConfirmIds.clear();
+    state.knowsQuestions = false;
+    state.notices.clear();
+    clearToasts();
     state.counts = { queued: 0, running: 0, needs_confirm: 0, done: 0, failed: 0, cancelled: 0 };
     state.modeSelectSig = "";
     state.thinkingSelectSig = "";

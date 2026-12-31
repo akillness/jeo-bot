@@ -531,6 +531,8 @@
       userBubble.appendChild(el("div", "msg-body", safeStr(task.prompt || task.title)));
       userRow.appendChild(userBubble);
       turn.appendChild(userRow);
+      const notice = state.notices.get(task.id);
+      if (notice) turn.appendChild(el("p", "msg-notice", notice));
 
       const botRow = el("div", "msg-row is-assistant" + (task.id === state.selectedTaskId ? " is-selected" : ""));
       const botBubble = el("div", "msg-bubble");
@@ -581,7 +583,7 @@
         state.lang, (findBot(task.bot_slug) || {}).avatar, task.id === state.selectedTaskId, task.state, task.stage, task.bot_slug, task.dry_run,
         task.parent_task_id, formatTimestamp(task.created_at, true), task.prompt || task.title,
         task.result_text, task.error_text, task.confirm_question, routeBadgeText(task),
-        thinkingBadgeText(task), task.fallback_count, task.latency_ms
+        thinkingBadgeText(task), task.fallback_count, task.latency_ms, state.notices.get(task.id)
       ]);
     }, buildTurn);
 

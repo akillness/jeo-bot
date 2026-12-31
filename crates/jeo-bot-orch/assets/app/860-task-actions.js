@@ -40,7 +40,6 @@
     }
     if (res.data && res.data.task) upsertTask(res.data.task);
     applyCounts(null);
-    showToast(t("toastConfirmSent") + taskId, "success");
     renderAll(false);
     if (state.selectedTaskId === taskId) selectTask(taskId);
   }
