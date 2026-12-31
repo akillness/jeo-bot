@@ -383,9 +383,18 @@ test("Settings says nothing about what the server has not told yet, and nothing 
   const teamUi = { live: null, base: null };
   let dirtyBot = false;
   const { page, texts } = pageParts([...BASICS, "aiState", "teamState", "runState", "jevState", "jevModeName", "jevExceptions", "connectedAis", "agentList", "apiWorks", "aiName"], {
-    state, teamUi, aiUi: { failed: {} }, isTeamDirty: () => false, isAnyBotDirty: () => dirtyBot
+    state, teamUi, aiUi: { failed: {} }, isTeamDirty: () => false, isAnyBotDirty: () => dirtyBot, ON_ITS_WAY: pageConst("ON_ITS_WAY")
   });
-  assert.deepEqual([page.aiState(), page.teamState(), page.runState(), page.jevState({})], ["", "", "", ""]);
+  assert.deepEqual([page.aiState(), page.teamState(), page.runState(), page.jevState({})], ["", "\u2026", "", ""]);
+  // While it is on its way the place is held, so the arrow and the names do not jump.
+  state.providersInFlight = Promise.resolve();
+  assert.equal(page.aiState(), "\u2026");
+  state.providersInFlight = null;
+  teamUi.live = { enabled: true, host_slug: "jeo" };
+  assert.equal(page.teamState(), "\u2026", "on, but how many bots is not known yet");
+  teamUi.loadError = "The disk is full";
+  assert.equal(page.teamState(), texts.setOn);
+  teamUi.loadError = null;
   Object.assign(state, { agents: { agents: [] }, executor: { enabled: false } });
   teamUi.live = { enabled: false };
   assert.deepEqual([page.aiState(), page.teamState(), page.runState(), page.jevState({ jev: { mode: "off" } })], [texts.setAiNone, texts.setOff, texts.setWatching, texts.setOff]);
