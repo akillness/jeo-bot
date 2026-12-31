@@ -2,19 +2,30 @@
 
 `jbs` (and `jbs tui`) launches a full `ratatui` + `crossterm` terminal UI when attached to an interactive TTY, with automatic plain REPL fallback when non-TTY or when `--plain` / `--no-tui` is passed.
 
-![JeoBts terminal UI recording: chat, six views, and switching to Korean](./assets/tui-workflow.gif)
+![JeoBts in the terminal: a chat with an answer, the six views one after the other, and the switch to Korean](./assets/tui-workflow.gif)
 
 ## Layout (6 Views)
 
-`jbs tui` has six views (`Alt+1..6`, `F1..F6`, or `/view <1..6|chat|tasks|skills|ontology|agents|cua>`) that show the same data as the views of that name on the web page. The settings of the team, channels, rooms and access from other devices are only on the page and in the `jbs` commands. `/lang en|ko` switches the language at once; some short notices and the help of the slash commands stay in English.
+`jbs tui` has six views (`Alt+1..6`, `F1..F6`, or `/view <1..6|chat|tasks|skills|ontology|agents|cua>`) with the same data as the web page. `/lang en|ko` switches the language at once; some short notices and the help of the slash commands stay in English.
+
+| View | Where it is on the web page |
+|---|---|
+| Chat | The conversation |
+| Tasks | **Activity** |
+| Skills | **Settings**, then **Skills** |
+| Ontology | **Settings**, then **Memory** |
+| Agents·JEV | **Settings**, then **AI accounts** and **JEV** |
+| CUA | **Settings**, then **Screen control** |
+
+The team, Slack and Discord channels, groups and your phone are set up on the web page or with `jbs team`, `jbs channel`, `jbs room` and `jbs mobile`.
 
 - **Top status header & 6-view tab strip**: active `@bot` (`[dry-run]` / `[code]`), mode, `think:<level>`, live task counters, and the tab bar (`[1] Chat  [2] Tasks  [3] Skills  [4] Ontology  [5] Agents·JEV  [6] CUA`). A terminal of 80 columns gets shorter names and counters (`R:`, `C:`, `D:`); the memory summary needs 100 columns.
-- **View 1 — Chat & Coding Agent (`대화`)**: dual-pane `Tasks & Inbox` sidebar + correlated answer/confirmation pane with scrubbed workspace (`redact_workspace_display`), a confirmation card with numbered answers, and non-clobbering UTF-8/CJK input bar. A task that changes files has three answers (go ahead, only read, cancel); any other task has two (go ahead, cancel). The message that you have just sent is selected, so its answer appears here. A card that starts to wait comes up by itself too, unless you have chosen an older task, are writing or have another card or a picker open. The notice line then names the keys that open it.
-- **View 2 — Tasks & Queue (`작업·확인함`)**: filter bar (`f` cycles `All | Needs Confirm | Running | Done`), task list, detail inspector, and `x` cancel. The keys `1` to `3` give the answer with that number at once, and `Up`/`Down` choose the task.
-- **View 3 — Skills HITL (`스킬 승인`)**: pending approval queue (`skill_name`, SHA-256 verification badge, `D3 Stage-2` bps, `rubric` bps, `PASS`/`FAIL`) + quarantined list with `[a]` approve, `[d]` reject, and `[u]` restore (all enforced by server `skill_lifecycle_fsm` / SHA-256 gates).
-- **View 4 — Knowledge & Ontology (`지식·온톨로지`)**: KG counts, drift vs threshold, storage budget, violations, snapshots `v1..vN`, and **two-step confirmed rollback** (`r` arms rollback; `y` executes; `n`/`Esc` cancels).
-- **View 5 — OAuth & API Providers / JEV (`에이전트·계정·JEV`)**: all 7 CLI agents tagged `[OAuth]` with login state, masked active managed account, `Discovered`/`Catalog` model counts, inline managed-account switcher (`Left`/`Right` or `h`/`l`, then `Enter`), `[r]` refresh, `[s]` sync router, PLUS all 7 API/local providers tagged `[API]` / `[Local]` (`openai`, `anthropic`, `gemini`, `openrouter`, `ollama`, `llama-cpp`, `vllm` with `auth_source`, `ON`/`CFG`/`OFF` state, default/custom model), `/login` menu, `[c]`/`[e]` (or `[l]` on API rows) provider config modal, `[t]` live connectivity test, and JEV mode, breakers, P2 eval counters, RTK savings, and Receipt v2 hashes.
-- **View 6 — Browser & CUA Gate (`브라우저·CUA`)**: opt-in status (`DISABLED (Opt-in Required)` / `ENABLED`), rate/step/repeat limits, Receipt v2 coverage %, counts, and recent allow/deny audit entries.
+- **View 1: Chat & Coding Agent (`대화`)**: dual-pane `Tasks & Inbox` sidebar + correlated answer/confirmation pane with scrubbed workspace (`redact_workspace_display`), a confirmation card with numbered answers, and non-clobbering UTF-8/CJK input bar. A task that changes files has three answers (go ahead, only read, cancel); any other task has two (go ahead, cancel). The message that you have just sent is selected, so its answer appears here. A card that starts to wait comes up by itself too, unless you have chosen an older task, are writing or have another card or a picker open. The notice line then names the keys that open it.
+- **View 2: Tasks & Queue (`작업·확인함`)**: filter bar (`f` cycles `All | Needs Confirm | Running | Done`), task list, detail inspector, and `x` cancel. The keys `1` to `3` give the answer with that number at once, and `Up`/`Down` choose the task.
+- **View 3: Skills HITL (`스킬 승인`)**: pending approval queue (`skill_name`, SHA-256 verification badge, `D3 Stage-2` bps, `rubric` bps, `PASS`/`FAIL`) + quarantined list with `[a]` approve, `[d]` reject, and `[u]` restore (all enforced by server `skill_lifecycle_fsm` / SHA-256 gates).
+- **View 4: Knowledge & Ontology (`지식·온톨로지`)**: KG counts, drift vs threshold, storage budget, violations, snapshots `v1..vN`, and **two-step confirmed rollback** (`r` arms rollback; `y` executes; `n`/`Esc` cancels).
+- **View 5: OAuth & API Providers / JEV (`에이전트·계정·JEV`)**: all 7 CLI agents tagged `[OAuth]` with login state, masked active managed account, `Discovered`/`Catalog` model counts, inline managed-account switcher (`Left`/`Right` or `h`/`l`, then `Enter`), `[r]` refresh, `[s]` sync router, PLUS all 7 API/local providers tagged `[API]` / `[Local]` (`openai`, `anthropic`, `gemini`, `openrouter`, `ollama`, `llama-cpp`, `vllm` with `auth_source`, `ON`/`CFG`/`OFF` state, default/custom model), `/login` menu, `[c]`/`[e]` (or `[l]` on API rows) provider config modal, `[t]` live connectivity test, and JEV mode, breakers, P2 eval counters, RTK savings, and Receipt v2 hashes.
+- **View 6: Browser & CUA Gate (`브라우저·CUA`)**: opt-in status (`DISABLED (Opt-in Required)` / `ENABLED`), rate/step/repeat limits, Receipt v2 coverage %, counts, and recent allow/deny audit entries.
 - **Privacy parity**: every rendered task result, error, workspace, account label, and audit row passes through ANSI/BiDi stripping, secret redaction, email masking (`a***@example.test`), and host-path scrubbing (`~/...` / `.../<basename>`).
 
 ## Keybindings
