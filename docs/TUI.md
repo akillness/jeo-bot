@@ -17,7 +17,7 @@
 | AI accounts | **Settings**, then **AI accounts** and **JEV** |
 | Screen control | **Settings**, then **Screen control** |
 
-Two things have other names here. The modes of JEV are called Shadow, Advisory and Enforce; on the web page they are **Watch**, **Assist** and **Strict**. The answers to a question are longer, for example "Proceed as requested" for **Go ahead**, but their numbers are the same.
+The answers to a question have longer names here, for example "Proceed as requested" for **Go ahead**, but their numbers are the same.
 
 The team, Slack and Discord channels, groups and your phone are set up on the web page or with `jbs team`, `jbs channel`, `jbs room` and `jbs mobile`.
 

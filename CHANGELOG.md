@@ -75,6 +75,8 @@ The number keys `1` to `9` still open the same things, and `0` is new: `1` the l
 - **Changes count at once**: If you switch phone access off in one window or in the terminal, every running JeoBts with the same data follows immediately.
 - **Another public address**: Saving one also removes the entry that JeoBts made in Tailscale.
 - **Korean reasons for a Korean request**: When the team stops or cannot go on, JeoBts says why in the language of your request. Some reasons were always English. JeoBts now also recognises most Korean requests that are full of foreign names, such as "Notion, Obsidian, Apple Notes 비교해 줘". The team answered those in English.
+- **What was removed elsewhere is said once**: If you remove the open bot, group or channel in another window or on your phone, the page names it and goes on to a chat that exists.
+- **Why something stopped** is said in plain words, in the language of the page. Changed files are always mentioned.
 - **More hidden characters are removed from messages**: Some of them could still carry a whole sentence that only the bot reads.
 - **One damaged task no longer closes its conversation.**
 - **Small phones, the keyboard and screen readers**: Buttons are big enough for a finger, long names no longer push anything out of sight, and the keyboard keeps its place when new messages arrive.

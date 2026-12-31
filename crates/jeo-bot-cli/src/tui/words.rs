@@ -90,9 +90,9 @@ pub fn provider_word(
 pub fn jev_mode_word(mode: &str, lang: TuiLang) -> &str {
     match mode {
         "off" => lang.pick("Off", "꺼짐"),
-        "shadow" => lang.pick("Shadow", "관찰만"),
-        "advisory" => lang.pick("Advisory", "의견만"),
-        "enforce" => lang.pick("Enforce", "적용"),
+        "shadow" => lang.pick("Watch", "지켜보기만"),
+        "advisory" => lang.pick("Assist", "돕기"),
+        "enforce" => lang.pick("Strict", "엄격하게"),
         other => other,
     }
 }

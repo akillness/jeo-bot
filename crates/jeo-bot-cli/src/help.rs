@@ -741,7 +741,7 @@ const COMMANDS: &[Command] = &[
         "",
         "The page in the browser",
         &[&[
-            "--bot <bot>  Open this bot first",
+            "--bot <bot>  The bot for requests of other programs that name no bot",
             "--port <n>  Its port (4789)",
             "--host <address>  Where it listens (127.0.0.1)",
             "--token-file <path>  Your own token, from a file that only you can read",
