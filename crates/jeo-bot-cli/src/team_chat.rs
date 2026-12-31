@@ -7,8 +7,8 @@ use crate::tui::state::TuiLang;
 use crate::tui::TuiApp;
 use crate::ReplHistory;
 use jeo_bot_bots::{
-    AskOptions, BotOrchestrator, BotsError, ChatOutcome, ChatSubmission, SubmitTaskOptions,
-    TaskExecutor, TeamTry,
+    team_not_started, AskOptions, BotOrchestrator, BotsError, ChatOutcome, ChatSubmission,
+    SubmitTaskOptions, TaskExecutor, TeamTry,
 };
 use jeo_bot_store::StoreError;
 use jeo_bot_types::{
@@ -442,7 +442,7 @@ impl PlainTeam {
             match TaskExecutor::start_with_options(engine, None, ask.dry_run) {
                 Ok(exec) => self.exec = Some(exec),
                 Err(e) => {
-                    let _ = orch.cancel_team_run(&run.id, Some("the team could not start"));
+                    let _ = orch.cancel_team_run(&run.id, Some(team_not_started(&run)));
                     let _ = writeln!(out, "  The team could not start: {e}");
                     return false;
                 }

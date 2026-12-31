@@ -1048,6 +1048,15 @@ fn a_chat_says_that_the_settings_of_the_team_are_broken() {
     );
     // Whoever chose a model did not want the team.
     assert_eq!(ask(HOST, Some("gpt")), None);
+    let chat = chat_to_host("조석에 대해 조사해 줘");
+    let ChatOutcome::Task { notice, .. } = t.orch.submit_chat_or_team(None, chat).unwrap() else {
+        panic!("no team without settings");
+    };
+    let notice = notice.unwrap();
+    assert!(
+        notice.starts_with("팀에 맡기지 못해서 @boss 봇이 직접 답합니다. (team.json 파일을 쓸 수 없습니다 (key must"),
+        "{notice}"
+    );
 
     let error = t.orch.team_config().unwrap_err().to_string();
     assert!(error.starts_with("team.json cannot be used ("), "{error}");

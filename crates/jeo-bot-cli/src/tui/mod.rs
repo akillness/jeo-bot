@@ -757,6 +757,16 @@ mod tests {
             assert!(screen.contains("작업 #1 · 작업 중"), "{screen}");
             assert!(screen.contains("단계: AI 호출"), "{screen}");
         }
+        // The host's own two tasks of a team run have an English word in front of the request.
+        let mut plan = sample_task(2, "Plan: Plan: 여행", TaskState::Done);
+        plan.execution_options.delegation = Some(DelegationProvenance {
+            run_id: "run-1".to_string(),
+            kind: DelegationTaskKind::Plan,
+            item_ordinal: None,
+        });
+        app.show_sent(&plan);
+        let screen = render_to_string(&app, 100, 30);
+        assert!(screen.contains("#2 계획: Plan: 여행"), "{screen}");
         assert_eq!(state::TuiView::Cua.title(app.lang), "화면 조작");
         for (name, view) in [
             ("activity", state::TuiView::Tasks),

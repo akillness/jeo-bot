@@ -3,7 +3,7 @@ use super::state::{
     matching_slash_commands, thinking_level_detail, ActiveModal, BodySeen, FocusPane,
     LoginMenuItem, ProviderConfigField, ProviderConfigModal, TaskFilter, TuiApp, TuiLang, TuiView,
 };
-use super::words::{agent_word, jev_mode_word, provider_word, state_word, step_word};
+use super::words::{agent_word, jev_mode_word, provider_word, state_word, step_word, title_word};
 use crate::team_chat::answer_words;
 use jeo_bot_policy::{clean_written_text, redact_secrets, strip_ansi_bidi_and_controls};
 use jeo_bot_types::{
@@ -418,7 +418,7 @@ fn render_task_row(
         + Span::raw(pill_text).width()
         + 1;
     let title_budget = inner_width.saturating_sub(prefix_width);
-    let title = truncate_width(&text_of(task, &task.title), title_budget);
+    let title = truncate_width(&text_of(task, &title_word(task, lang)), title_budget);
 
     let line1 = Line::from(vec![
         Span::styled(id_text, Style::default().add_modifier(Modifier::BOLD)),
@@ -653,7 +653,7 @@ fn draw_answer_header(frame: &mut Frame<'_>, area: Rect, task: &TaskRecord, lang
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                text_of(task, &task.title),
+                text_of(task, &title_word(task, lang)),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
         ]),

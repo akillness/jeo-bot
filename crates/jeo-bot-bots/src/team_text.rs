@@ -5,9 +5,12 @@
 //! nothing in it can name a bot outside the team, a right, a workspace or a mode.
 
 use crate::chat_history::cut;
+use crate::tasks::STOPPED_WITH_JEOBTS;
 use crate::team_router::{named_by_owner, team_mentions};
 use crate::team_trouble::plain_error;
-use jeo_bot_agent::worker_router::{list_items, FLAG_CODING_AS_TEXT, NO_FILE_CHANGES};
+use jeo_bot_agent::worker_router::{
+    list_items, request_lang, FLAG_CODING_AS_TEXT, NO_FILE_CHANGES,
+};
 use jeo_bot_ai::{parse_first_json_object, CLI_LIMIT, CLI_LOGIN};
 use jeo_bot_policy::{
     clean_written_text, escape_prompt_fence, escape_xml_attr, extract_room_mentions,
@@ -26,7 +29,8 @@ const MAX_CHECKS: usize = 4;
 const MAX_CHECK_CHARS: usize = 160;
 const MAX_OUTPUT_CHARS: usize = 200;
 const MAX_ITEM_SKILLS: usize = 6;
-const DEFAULT_CHECK: &str = "Answers the objective";
+/// Why nobody can start a run while the team is off.
+pub(crate) const TEAM_IS_OFF: &str = "team mode is off; turn it on first";
 /// Shared by all results one prompt quotes. A CLI agent gets the whole prompt as one
 /// argument, and Linux allows 128 KiB for that.
 const QUOTED_RESULTS_CHARS: usize = 24_000;
@@ -106,6 +110,8 @@ pub(crate) mod reason {
         NO_FOLDER: "nothing was changed, because this project folder cannot be used: ",
             "프로젝트 폴더를 쓸 수 없어 아무것도 바꾸지 않았습니다: ";
         CANCELLED: "cancelled", "취소했습니다";
+        RECOVERED: "JeoBts was restarted before the answer came",
+            "답이 오기 전에 JeoBts가 다시 시작되었습니다";
         NOT_RECORDED: "its attempt was not recorded", "실행 기록이 남아 있지 않습니다";
         ECHO: "the answer only repeated the task", "답이 맡긴 내용을 되풀이하기만 했습니다";
         EMPTY: "the answer was empty", "답이 비어 있었습니다";
@@ -115,6 +121,10 @@ pub(crate) mod reason {
         PLAN_WAS_DRY: "you chose a dry run for the planning step, so nothing was planned",
             "계획 단계에서 시험 실행을 고르셔서 계획을 세우지 않았습니다";
         DRY_RUN: "not done, because you chose a dry run", "시험 실행을 고르셔서 하지 않았습니다";
+        RUN_IS_OVER: "the team run has ended", "팀 작업이 이미 끝났습니다";
+        NO_CODING: "this bot is no longer allowed to change files for the team",
+            "이 봇은 이제 팀에서 파일을 바꿀 수 없습니다";
+        OFF_TEAM: "this bot no longer works for the team", "이 봇은 이제 팀에서 일하지 않습니다";
         ALL_CANCELLED: "every part was cancelled", "모든 작업이 취소되었습니다";
         ALL_CANCELLED_AT_WORK:
             "every part was cancelled; a coding task was running, so files may have changed",
@@ -374,7 +384,7 @@ fn parse_item(
         .map(|c| cut(c, MAX_CHECK_CHARS))
         .collect();
     if done_when.is_empty() {
-        done_when.push(DEFAULT_CHECK.to_string());
+        done_when.push(default_check(&objective).to_string());
     }
     let mut skills = strings("skills");
     skills.retain(|s| s.chars().count() <= MAX_TEAM_SKILL_CHARS);
@@ -399,6 +409,14 @@ fn parse_item(
         done_when,
     };
     Ok((item, one_line(&objective), stranger))
+}
+
+/// The check of an item for which the planner named none.
+fn default_check(objective: &str) -> &'static str {
+    match request_lang(objective) {
+        RequestLang::Ko => "맡긴 일에 답합니다",
+        RequestLang::Other => "Answers the objective",
+    }
 }
 
 /// The whole request as one piece of work, word for word, or as one for every bot that the
@@ -536,7 +554,7 @@ fn reply_language(run: &DelegationRun, other: &'static str) -> &'static str {
 }
 
 fn lang(run: &DelegationRun) -> RequestLang {
-    jeo_bot_agent::worker_router::request_lang(&run.request)
+    request_lang(&run.request)
 }
 
 /// The prompt for the final answer (design 5.7), built from the finished items.
@@ -613,16 +631,54 @@ pub(crate) fn summary_failed(run: &DelegationRun) -> &'static str {
 pub(crate) fn cancelled_with_changes(run: &DelegationRun, reason: Option<&str>) -> String {
     let reason = reason.map(str::trim).filter(|r| !r.is_empty());
     match lang(run) {
-        RequestLang::Ko => format!(
-            "{}. 코딩 작업이 진행 중이었으므로 파일이 바뀌었을 수 있습니다",
-            reason
-                .unwrap_or("팀 작업이 취소되었습니다")
-                .trim_end_matches('.')
-        ),
+        RequestLang::Ko => {
+            let reason = match reason {
+                None => "팀 작업이 취소되었습니다",
+                Some(STOPPED_WITH_JEOBTS) => "JeoBts가 종료되어 취소되었습니다",
+                // What the page and the terminal send, whatever language they show.
+                Some(
+                    "cancelled"
+                    | "cancelled by the owner"
+                    | "cancelled by the submitter"
+                    | "cancelled from Web UI"
+                    | "cancelled from TUI"
+                    | "cancelled from REPL"
+                    | "cancelled via confirmation choice",
+                ) => "취소되었습니다",
+                Some(own) => own.trim_end_matches('.'),
+            };
+            format!("{reason}. 코딩 작업이 진행 중이었으므로 파일이 바뀌었을 수 있습니다")
+        }
         RequestLang::Other => format!(
             "{}; a coding task was running, so files may have changed",
             reason.unwrap_or("team run cancelled")
         ),
+    }
+}
+
+/// The reason of a run that ends at once, because this program could not start the bots.
+pub fn team_not_started(run: &DelegationRun) -> &'static str {
+    match lang(run) {
+        RequestLang::Ko => "팀을 시작하지 못했습니다",
+        RequestLang::Other => "the team could not start",
+    }
+}
+
+/// An error about the team itself, without the technical words in front of it and in the language
+/// of `request`. What stands in brackets are the words of a file or of a program.
+pub(crate) fn team_error(request: &str, error: &str) -> String {
+    let error = plain_error(error);
+    if request_lang(request) != RequestLang::Ko {
+        return error.to_string();
+    }
+    if error == TEAM_IS_OFF {
+        return "팀 모드가 꺼져 있습니다. 먼저 켜 주세요".to_string();
+    }
+    match error.split_once(" cannot be used (") {
+        Some((file @ ("team.json" | "router.json"), why)) => {
+            format!("{file} 파일을 쓸 수 없습니다 ({why}")
+        }
+        _ => error.to_string(),
     }
 }
 
@@ -679,7 +735,7 @@ pub(crate) struct ChatNotice<'a> {
 
 impl ChatNotice<'_> {
     fn say(&self, ko: String, other: String) -> String {
-        match jeo_bot_agent::worker_router::request_lang(self.request) {
+        match request_lang(self.request) {
             RequestLang::Ko => ko,
             RequestLang::Other => other,
         }
@@ -729,7 +785,7 @@ impl ChatNotice<'_> {
     }
 
     pub(crate) fn team_cannot(&self, why: &str) -> String {
-        let why = plain_error(why);
+        let why = team_error(self.request, why);
         self.say(
             format!(
                 "팀에 맡기지 못해서 @{} 봇이 직접 답합니다. ({why})",

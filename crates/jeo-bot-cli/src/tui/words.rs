@@ -2,7 +2,8 @@
 //! the web page, so that nobody has to learn two names for one thing.
 
 use super::state::TuiLang;
-use jeo_bot_types::TaskState;
+use jeo_bot_types::{DelegationTaskKind, TaskRecord, TaskState};
+use std::borrow::Cow;
 
 /// How a task stands. Without `room` a shorter word takes its place.
 pub fn state_word(state: TaskState, lang: TuiLang, room: bool) -> &'static str {
@@ -15,6 +16,21 @@ pub fn state_word(state: TaskState, lang: TuiLang, room: bool) -> &'static str {
         (TaskState::Done, _) => lang.pick("Done", "완료"),
         (TaskState::Failed, _) => lang.pick("Failed", "실패"),
         (TaskState::Cancelled, _) => lang.pick("Stopped", "멈춤"),
+    }
+}
+
+/// The title of a task. The host's own two tasks of a team run are named after the request, with
+/// an English word in front of it.
+pub fn title_word(task: &TaskRecord, lang: TuiLang) -> Cow<'_, str> {
+    let kind = task.execution_options.delegation.as_ref().map(|d| d.kind);
+    let (stored, shown) = match kind {
+        Some(DelegationTaskKind::Plan) => ("Plan: ", "계획: "),
+        Some(DelegationTaskKind::Synthesis) => ("Summary: ", "요약: "),
+        _ => return Cow::from(&task.title),
+    };
+    match task.title.strip_prefix(stored) {
+        Some(request) if lang == TuiLang::Ko => Cow::from(format!("{shown}{request}")),
+        _ => Cow::from(&task.title),
     }
 }
 

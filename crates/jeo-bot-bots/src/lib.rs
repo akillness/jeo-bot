@@ -36,6 +36,7 @@ pub mod team_routing;
 pub use team_routing::*;
 mod team_run;
 mod team_text;
+pub use team_text::team_not_started;
 mod team_trouble;
 
 use chrono::{DateTime, TimeZone, Utc};
