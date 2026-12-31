@@ -24,7 +24,7 @@
       plusFiles: "Change files in a project",
       plusFolder: "Folder",
       plusFolderPhone: "This phone can only use folders that the bot already has. Choose another one on the computer.",
-      plusErrWhole: "Write the whole path, starting with /.",
+      plusErrWhole: "Write the whole path, starting with / or ~/.",
       plusModel: "Model",
       plusThink: "Thinking time",
       plusAlways: "Always for {bot}",
@@ -51,6 +51,7 @@
       customPinnedInvalid: "Write the AI and the model with a slash between them, like openai/gpt-4.1.",
       codingWorkspaceRequired: "Enter the folder of the project.",
       toastConfigUpdated: "Saved for this bot.",
+      toastChatReset: "The older messages are hidden here. They come back when JeoBts restarts.",
       thinkAuto: "Automatic",
       thinkOff: "Off",
       thinkLow: "Short",
@@ -105,7 +106,7 @@
       plusFiles: "프로젝트 파일 바꾸기",
       plusFolder: "폴더",
       plusFolderPhone: "휴대폰에서는 봇에 이미 지정된 폴더만 쓸 수 있습니다. 다른 폴더는 컴퓨터에서 고르세요.",
-      plusErrWhole: "/로 시작하는 전체 경로를 입력하세요.",
+      plusErrWhole: "/ 또는 ~/로 시작하는 전체 경로를 입력하세요.",
       plusModel: "모델",
       plusThink: "생각하는 시간",
       plusAlways: "{bot} 봇에 항상 쓰기",
@@ -132,6 +133,7 @@
       customPinnedInvalid: "AI와 모델 사이에 /를 넣어 입력하세요. 예: openai/gpt-4.1",
       codingWorkspaceRequired: "프로젝트 폴더를 입력하세요.",
       toastConfigUpdated: "이 봇에 저장했습니다.",
+      toastChatReset: "이전 메시지를 숨겼습니다. JeoBts를 다시 시작하면 다시 보입니다.",
       thinkAuto: "자동",
       thinkOff: "끔",
       thinkLow: "짧게",
@@ -342,10 +344,11 @@
 
   /* Why a message is not sent yet. It stands where the chips are, right above the field. */
   function buildSendNote(key) {
-    const line = el("div", "send-note" + (key === "olderFailed" ? " is-bad" : ""));
-    line.setAttribute("role", key === "olderFailed" ? "alert" : "status");
+    const failed = key !== "sendWaits";
+    const line = el("div", "send-note" + (failed ? " is-bad" : ""));
+    line.setAttribute("role", failed ? "alert" : "status");
     line.appendChild(el("span", "send-note-text", t(key)));
-    if (key === "olderFailed") line.appendChild(makeButton("send-retry", "btn-ghost btn-sm", t("tryAgain"), loadForSending));
+    if (failed) line.appendChild(makeButton("send-retry", "btn-ghost btn-sm", t("tryAgain"), loadForSending));
     return line;
   }
 
@@ -501,8 +504,7 @@
     const id = safeStr(arg).slice(at + 1);
     const copy = function (text) { return { action: "msg-copy", icon: "tasks", label: t("msgCopy"), open: function () { copyMessage(text); } }; };
     if (safeStr(arg).slice(0, at) === "run") {
-      // The conversation knows more runs than the list of the newest ones, and their whole texts.
-      const run = historyOf(currentChatKey()).runs.get(id) || teamRunList().find(function (item) { return item.id === id; });
+      const run = runById(id);
       return run ? [copy(safeStr(run.result || run.request)), { action: "msg-run", icon: "team", label: t("pageRun"), open: function () { openPopup("run", id); } }] : [];
     }
     const task = taskById(id);
@@ -528,9 +530,5 @@
     dom.plusBtn.addEventListener("click", function () { openPopup("plus", undefined, { from: dom.plusBtn }); });
     dom.dryRunCheckbox.addEventListener("change", function () { choose({ test: dom.dryRunCheckbox.checked }); });
     dom.requireConfirmCheckbox.addEventListener("change", function () { choose({ ask: dom.requireConfirmCheckbox.checked }); });
-    // The names above the field write into it: what was begun with "Call a bot" becomes one word.
-    dom.roomMentionChips.addEventListener("click", function () {
-      setPromptText(dom.promptInput.value.replace(/(^|\s)@\s+(?=@)/g, "$1"));
-    });
     bindFolder();
   }

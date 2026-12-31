@@ -37,19 +37,10 @@
     return getSessionById(state.selectedSessionId);
   }
 
-  // The open session whose own mode, thinking and workspace the composer shows and edits. A new
-  // conversation is stored with its first message; until then its choices are in `state.newOptions`.
+  // The open session whose own folder the message field shows. A new conversation has none yet.
   function getComposerSession() {
-    if (state.newChat) return Object.assign({ id: "", kind: "direct", mode: null, thinking: null, workspace: "" }, state.newOptions);
     const s = getActiveSession();
     return s && s.kind !== "room" ? s : null;
-  }
-
-  function composerMode() {
-    const sess = getComposerSession();
-    if (sess) return safeStr(sess.mode);
-    const bot = getSelectedBotObj();
-    return bot ? safeStr(bot.execution_mode) : "";
   }
 
   // Forget the open room and any load still in flight for it.

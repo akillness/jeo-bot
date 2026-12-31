@@ -8,9 +8,7 @@
 
   /* --- First steps, under an empty conversation --- */
   function anAiIsConnected() {
-    const agents = state.agents && Array.isArray(state.agents.agents) ? state.agents.agents : [];
-    return agents.some(function (a) { return a && a.logged_in; }) ||
-      state.apiProviders.some(function (p) { return p && p.available; });
+    return connectedAis().length > 0;
   }
 
   /* An answer of a real AI. A dry run and the stand-in of a home without an AI do not count. */
@@ -108,7 +106,6 @@
 
   /* A home without members gets the starter bots. Later the team is switched on there. */
   async function openStarterBots() {
-    teamUi.open.add("starters");
     await loadTeam();
     const cfg = teamConfig();
     if (cfg && cfg.host_slug && cfg.workers.length > 0) {

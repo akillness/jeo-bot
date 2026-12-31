@@ -11,11 +11,12 @@ test("the first steps show what is left, lead there and can be hidden", () => {
     lang: "en", isOwner: true, agents: null, apiProviders: [], selectedBot: "", bots: [], tasksById: new Map()
   };
   const teamUi = { live: null };
+  const aiUi = { failed: {}, doing: "" };
   const { bots } = state;
   let addBots = null;
   const dom = { startSteps: new FakeNode("section"), promptInput: new FakeNode("textarea"), threadList: { querySelector: () => addBots } };
-  const { page } = pageParts([...BASICS, "anAiIsConnected", "teamHostSlug", "hasRealAnswer", "startSteps", "renderStartSteps"], {
-    state, teamUi, dom, STORAGE_START_KEY: "steps",
+  const { page } = pageParts([...BASICS, "anAiIsConnected", "connectedAis", "agentList", "apiWorks", "aiName", "teamHostSlug", "hasRealAnswer", "startSteps", "renderStartSteps"], {
+    state, teamUi, dom, aiUi, STORAGE_START_KEY: "steps",
     safeStorageGet: (key) => store[key] ?? null, safeStorageSet: (key, value) => { store[key] = value; },
     captureActionFocus: () => () => {}, isNarrow: () => false,
     findBot: (slug) => bots.find((b) => b === slug), botName: (slug) => slug.toUpperCase(),
@@ -31,6 +32,16 @@ test("the first steps show what is left, lead there and can be hidden", () => {
   assert.equal(box.action("start-talk").disabled, true, "there is nobody to talk to yet");
   box.action("start-ai").click();
   box.action("start-bots").click();
+
+  // A key that was tried and does not work is no connected AI, here as little as on the page AI.
+  state.apiProviders = [{ provider: "openai", available: true }];
+  aiUi.failed.openai = "wrong key";
+  page.renderStartSteps();
+  assert.deepEqual(done(), [false, false, false]);
+  delete aiUi.failed.openai;
+  page.renderStartSteps();
+  assert.deepEqual(done(), [true, false, false]);
+  state.apiProviders = [];
 
   state.agents = { agents: [{ agent: "codex", logged_in: true }] };
   bots.push("jeo");
@@ -197,7 +208,7 @@ test("the choices of a confirmation are translated and keep their numbers", () =
   assert.ok(readme.includes(`[1] = ${labels[0]}`));
 });
 
-test("the answers to a question are never in the part that scrolls", () => {
+test("a question is shown whole, with its answers below it", () => {
   const world = {
     state: { pendingConfirm: new Set(), pendingCancel: new Set() },
     makeFold: (_key, head) => { const fold = new FakeNode("details"); fold.appendChild(head); return fold; }
@@ -222,21 +233,34 @@ test("the answers to a question are never in the part that scrolls", () => {
         if (execution_options.delegation) assert.ok(text.textContent.includes(texts.teamConfirmBrief), "what the bot is told is there too");
         assert.equal(choices.parentNode, card);
         assert.ok(card.children.indexOf(choices) > card.children.indexOf(text));
-        // The keyboard scrolls the part that has the focus: it must be the one that scrolls.
-        const scrolls = part(card, "confirm-question");
-        assert.equal(scrolls.getAttribute("tabindex"), "0", "the keyboard can scroll it");
-        assert.ok(scrolls.getAttribute("aria-label"));
-        assert.equal(text.getAttribute("tabindex"), null, "one stop, not two");
+        // Nothing in it scrolls by itself, so it is no stop for the keyboard.
+        for (const quiet of [text, part(card, "confirm-question")]) assert.equal(quiet.getAttribute("tabindex"), null);
         assert.equal(Boolean(card.action("confirm-detail:5")), !compact, "in the conversation the details are in the menu of the message");
         if (!compact) assert.equal(card.lastChild, card.action("confirm-detail:5"), "the details come after the answers and take no room from the question");
       }
-      const short = page.buildConfirmCard({ ...task, confirm_card: { kind: "run", title: "Fix it" } }, true);
-      assert.equal(part(short, "confirm-question").getAttribute("tabindex"), null, "no stop for the keyboard where nothing scrolls");
     }
   }
-  assert.match(cssRule(".confirm-question"), /max-height: 40d?vh;[\s\S]*overflow-y: auto/);
+  assert.doesNotMatch(cssRule(".confirm-question"), /max-height|overflow(-y)?:/, "the whole question is read before it is answered");
   assert.match(cssRule(".confirm-choices"), /flex-direction: column/);
   assert.match(cssRule(".confirm-choices", "  "), /flex-direction: row/);
+});
+
+test("a new question that is higher than the window is read from its beginning", () => {
+  const box = { scrollHeight: 3000, scrollTop: 0, clientHeight: 600, getBoundingClientRect: () => ({ top: 100 }) };
+  const ask = (key, top, height) => {
+    const turn = { getAttribute: () => key, querySelector: () => (height ? card : null) };
+    const card = { parentNode: turn, offsetHeight: height, getBoundingClientRect: () => ({ top: 100 + top - box.scrollTop }) };
+    return turn;
+  };
+  const threadList = { lastElementChild: null, children: [], querySelector: () => null };
+  const { page } = pageParts(["holdPlace", "lastQuestion", "threadNode"], { dom: { threadScroll: box, threadList }, state: {} });
+  const draw = (turn, toEnd = false) => { page.holdPlace(toEnd, () => { threadList.lastElementChild = turn; }); return box.scrollTop; };
+  assert.equal(draw(ask("turn:4", 2000, 0), true), 3000, "an answer: the end");
+  assert.equal(draw(ask("turn:5", 1800, 1100)), 1792, "its first line is in sight");
+  assert.equal(draw(ask("turn:5", 1800, 1100), true), 1792, "also when the chat is opened with it");
+  box.scrollTop = 2400;
+  assert.equal(draw(ask("turn:5", 1800, 1100)), 3000, "whoever read on to the answers stays there");
+  assert.equal(draw(ask("turn:6", 2700, 250)), 3000, "a short one is there with its answers");
 });
 
 test("a question has the whole width of a phone, with the name and the menu above it", () => {
@@ -329,6 +353,11 @@ test("a test run is marked, alone and in a group, and a real answer stays as it 
   // Without an AI the way out stands beside "Details".
   const failed = page.buildTaskAnswer({ ...task, state: "failed", dry_run: false, result_text: "", error_text: "no AI is connected" });
   assert.deepEqual(failed.all((n) => n.className === "msg-buttons")[0].children.map((n) => n.textContent), [texts.teamNoAiGo, texts.msgDetails]);
+  // Whatever else belongs to the reason stays at it.
+  page.makeErrorNote = () => { const note = page.el("div", "note"); note.appendChild(page.el("details", "")); note.appendChild(page.makeButton("go", "", "Go", () => {})); return note; };
+  const folded = page.buildTaskAnswer({ ...task, state: "failed", dry_run: false, result_text: "", error_text: "odd" });
+  assert.deepEqual(folded.all((n) => n.className === "note")[0].children.map((n) => n.tag), ["details"]);
+  assert.deepEqual(folded.all((n) => n.className === "msg-buttons")[0].children.map((n) => n.textContent), ["Go", texts.msgDetails]);
 
   // The host passes on the line of another bot, and nobody helped.
   const run = { id: "r", host_slug: "jeo", state: "done", dry_run: true, items: [{ state: "done", worker_slug: "ops" }], result: "[dry-run:ops] acknowledged: hello" };
@@ -570,5 +599,111 @@ test("a task that the server does not have leaves the page", async () => {
         if (!stays) assert.match(toasts.at(-1), sentence);
       }
     }
+  }
+});
+
+test("an answer or a stop asks for no new count, and the reason is the same in both languages", async () => {
+  for (const lang of ["en", "ko"]) {
+    const sent = [];
+    const state = { pendingConfirm: new Set(), pendingCancel: new Set(), selectedTaskId: null, tasksById: new Map(), page: "" };
+    const { page } = pageParts([...BASICS, "confirmTask", "cancelTask"], {
+      state, apiFetch: async (path, opts) => { sent.push(opts.body); return { ok: true, status: 200, data: { task: { id: 4 } } }; },
+      // The list holds the newest 150 tasks. A count of those is not the count of the server.
+      applyCounts: () => { throw new Error("the server sends the numbers"); }
+    }, lang);
+    await page.confirmTask(4, 0);
+    await page.cancelTask(4);
+    assert.deepEqual(sent.map((body) => ({ ...body })), [{ choice_index: 0 }, { reason: "cancelled from Web UI" }]);
+  }
+});
+
+test("what was stopped shows a reason only when it says more than that", () => {
+  const { texts: ko } = pageParts([], {}, "ko");
+  const { reasonCancelledUi, teamCancelReason } = ko;
+  const { page } = pageParts([...BASICS, "stopReason"], { I18N: { ko } });
+  // The last ones are what the page and the team wrote in earlier versions.
+  for (const text of ["", undefined, null, "cancelled", "cancelled from Web UI", "cancelled by the owner", "team run cancelled", "every part was cancelled", reasonCancelledUi, teamCancelReason]) {
+    assert.equal(page.stopReason(text), "", text);
+  }
+  for (const text of ["cancelled by the owner. Files may have changed", "The bot was removed"]) assert.equal(page.stopReason(text), text);
+});
+
+test("a cut text is asked for whole: what waits for an OK, and an answer", () => {
+  const asked = [];
+  const { page, texts } = pageParts([...BASICS, "askCutTexts", "hasWholeTexts", "isRunOpen", "runWaits", "hostQuestion", "buildTeamAnswer", "wholeButton", "isTestLine", "stateWord"], {
+    askWholeRun: (id) => asked.push(id), wholeRuns: new WeakSet(), teamUi: { lost: new Map() }, state: { lang: "en" }, OPEN_RUN_STATES: pageConst("OPEN_RUN_STATES")
+  });
+  const run = (id, now, more) => ({ id, state: now, cut: true, items: [], request: "r", ...more });
+  page.askCutTexts(run("plan", "awaiting_approval"));
+  page.askCutTexts(run("busy", "running"));
+  page.askCutTexts(run("short", "done", { result: "done" }));
+  const long = run("long", "done", { result: "x".repeat(2000) });
+  page.askCutTexts(long);
+  assert.deepEqual(asked, ["plan", "long"]);
+  assert.equal(page.buildTeamAnswer(long).action("run-all:long"), undefined, "it is on its way");
+  page.teamUi.lost.set("long", "no answer");
+  const answer = page.buildTeamAnswer(long);
+  assert.match(answer.textContent, /no answer/);
+  assert.equal(answer.action("run-all:long").textContent, texts.teamRetry);
+});
+
+test("a bare word of the server is told in words, in a group as well", () => {
+  for (const lang of ["en", "ko"]) {
+    const { page, texts } = pageParts([...BASICS, "extractErrMsg", "isTaskGone", "buildRoomMessage"], {
+      buildSaid: (_slug, _at, nodes) => nodes.at(-1), botName: (slug) => slug,
+      buildReason: (text) => Object.assign(new FakeNode("div"), { textContent: `AI: ${text}` })
+    }, lang);
+    for (const [error, status, key] of [
+      ["rate_limited", 429, "rate_limited"], [undefined, 429, "rate_limited"], ["body_too_large", 413, "body_too_large"], ["session not found: 12", 404, "session_not_found"],
+      ["bot 'nubi' is paused", 409, "bot_is_paused"], ["bot not found: nubi", 404, "bot_not_found"]
+    ]) assert.equal(page.extractErrMsg({ error }, status), texts[`serverErr_${key}`], error);
+    assert.equal(page.extractErrMsg({ error: "The disk is full" }, 500), "The disk is full");
+    const said = (error) => page.buildRoomMessage({ handoff: "h1", slug: "ops", error }).textContent;
+    assert.equal(said("room_run_interrupted"), texts.stFailed + texts.serverErr_room_run_interrupted);
+    assert.equal(said("no AI is connected"), `${texts.stFailed}AI: no AI is connected`);
+    assert.equal(said(""), texts.stFailed);
+  }
+});
+
+test("a conversation that did not come says so, with a way to try again", () => {
+  for (const lang of ["en", "ko"]) {
+    const again = [];
+    const { page, texts } = pageParts([...BASICS, "buildNoHistory"], { tryHistoryAgain: (key) => again.push(key) }, lang);
+    const box = page.buildNoHistory("s1", true);
+    assert.equal(box.textContent, texts.chatFailed + texts.tryAgain);
+    box.action("history-again").click();
+    assert.deepEqual(again, ["s1"]);
+    assert.equal(page.buildNoHistory("s1", false).textContent, texts.loading);
+  }
+});
+
+test("one button leads the keyboard past the menus of all messages", () => {
+  const made = {};
+  let menus = 0;
+  const dom = { promptInput: new FakeNode("textarea"), threadScroll: { before: (node) => { made[node.id] = node; } }, threadList: { querySelectorAll: () => ({ length: menus }) } };
+  const { page, texts } = pageParts([...BASICS, "renderSkip"], { dom, byId: (id) => made[id] ?? null });
+  page.renderSkip();
+  const skip = made["skip-messages"];
+  assert.equal(skip.hidden, true, "there is nothing to skip");
+  menus = 2;
+  page.renderSkip();
+  assert.equal(made["skip-messages"], skip, "the same button, so the focus stays in it");
+  assert.deepEqual([skip.hidden, skip.textContent], [false, texts.skipMessages]);
+  skip.click();
+  assert.equal(FakeNode.focused, dom.promptInput);
+  assert.match(cssRule(".skip-link:not(:focus)"), /clip-path/, "seen only with the keyboard on it");
+});
+
+test("a tap on a name of a group writes it into the message", () => {
+  const dom = { roomMentionChips: new FakeNode("div"), promptInput: new FakeNode("textarea") };
+  const { page } = pageParts([...BASICS, "renderMentionChips", "atBot"], {
+    dom, state: { lang: "en" }, findBot: () => null, setPromptText: (text) => { dom.promptInput.value = text; },
+    reconcileChildren: (box, items, keyOf, sigOf, build) => { box.children = []; items.forEach((item) => box.appendChild(build(item))); }
+  });
+  page.renderMentionChips({ members: ["ops", "tok"] });
+  for (const [before, after] of [["", "@ops "], ["dinner @", "dinner @ops "], ["dinner @ ", "dinner @ops "], ["@tok ", "@tok @ops "], ["me@", "me@ @ops "]]) {
+    dom.promptInput.value = before;
+    dom.roomMentionChips.action("room-mention:ops").click();
+    assert.equal(dom.promptInput.value, after);
   }
 });

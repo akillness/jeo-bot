@@ -5,6 +5,30 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
+  position: relative;
+}
+
+/* For the keyboard: past all messages at once */
+.skip-link {
+  position: absolute;
+  z-index: 1;
+  top: 8px;
+  left: 50%;
+  translate: -50% 0;
+  min-height: 40px;
+  padding: 0 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface-solid);
+  color: var(--text);
+  box-shadow: var(--shadow-card);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.skip-link:not(:focus) {
+  clip-path: inset(50%);
+  pointer-events: none;
 }
 
 /* Only while the bots of a group talk */
@@ -713,12 +737,11 @@
   font-size: 14.5px;
   line-height: 1.5;
   color: var(--text);
-  /* The question can hold the whole brief of a team item. */
+  /* It can hold the whole brief of a team item. It is never cut and does not scroll in itself: nobody
+     says yes to a part of it. */
   white-space: pre-wrap;
   word-break: keep-all;
   overflow-wrap: anywhere;
-  max-height: 40vh;
-  overflow-y: auto;
 }
 
 .confirm-question strong {
@@ -740,6 +763,7 @@
 @container (min-width: 448px) {
   .confirm-choices {
     flex-direction: row;
+    flex-wrap: wrap;
   }
 
   .confirm-choices > .confirm-choice-btn {

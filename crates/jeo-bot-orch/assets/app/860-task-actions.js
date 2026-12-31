@@ -44,7 +44,6 @@
       return;
     }
     if (res.data && res.data.task) upsertTask(res.data.task);
-    applyCounts(null);
     renderAll(false);
     if (state.selectedTaskId === taskId) selectTask(taskId);
   }
@@ -58,7 +57,8 @@
     try {
       res = await apiFetch("/api/ui/tasks/" + encodeURIComponent(String(taskId)) + "/cancel", {
         method: "POST",
-        body: { reason: t("reasonCancelledUi") }
+        // The server keeps it for ever, also when the page speaks another language later. See stopReason().
+        body: { reason: "cancelled from Web UI" }
       });
     } finally {
       state.pendingCancel.delete(taskId);
@@ -71,7 +71,6 @@
       return;
     }
     if (res.data && res.data.task) upsertTask(res.data.task);
-    applyCounts(null);
     // In the conversation the word stands at the message, which is read by itself.
     if (state.page) say(t("stStopped"));
     renderAll(false);

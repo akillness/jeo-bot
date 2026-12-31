@@ -8,12 +8,13 @@
       sayWaits: "{bot}: waits for your OK",
       fromChannel: "From somebody in Slack or Discord",
       channelEmpty: "Here you talk with {bot} alone. Messages from {channel} and the answers there are not shown here.",
-      noAiPhone: "No AI is connected. Connect one on the computer that runs JeoBts.",
       sendWaits: "Loading this conversation first…",
       loading: "Loading…",
       older: "Older messages",
       olderFailed: "Older messages could not be loaded.",
+      chatFailed: "This conversation could not be loaded.",
       tryAgain: "Try again",
+      skipMessages: "To the message field",
       emptyHost: "{bot} shares your request with the team.",
       emptyTry: "For example:",
       emptyTry1: "Compare two laptops for me",
@@ -40,7 +41,24 @@
       talking: "{n} bots are talking",
       talkingOne: "{bot} is writing…",
       roomEmpty: "Nobody has written here yet. Write @ and the name of a bot, for example {bot}. Only the bots you call answer.",
-      roomToastStopped: "The bots of this group stopped."
+      roomToastStopped: "The bots of this group stopped.",
+      serverErr_rate_limited: "Too many requests. Please wait a minute.",
+      serverErr_body_too_large: "This is too long to send. Please make it shorter.",
+      serverErr_request_timeout: "The connection was too slow, so nothing arrived. Please try again.",
+      serverErr_server_overloaded: "JeoBts is very busy right now. Please try again in a moment.",
+      serverErr_room_worker_queue_full: "JeoBts is very busy right now. Please try again in a moment.",
+      serverErr_channel_worker_queue_full: "JeoBts is very busy right now. Please try again in a moment.",
+      serverErr_session_not_found: "This conversation does not exist any more.",
+      serverErr_room_not_found: "This group does not exist any more.",
+      serverErr_channel_not_found: "This channel is not connected any more.",
+      serverErr_bot_not_found: "This bot does not exist any more.",
+      serverErr_bot_removed: "This bot was removed.",
+      serverErr_bot_is_paused: "This bot is paused.",
+      serverErr_bot_busy_lease_held: "This bot was busy with something else for too long.",
+      serverErr_room_run_interrupted: "This was interrupted before the bot could answer.",
+      serverErr_room_post_aborted: "This was interrupted before the bot could answer.",
+      serverErr_stale_queued_handoff_reaped: "This was interrupted before the bot could answer.",
+      serverErr_stale_running_handoff_reaped: "This was interrupted before the bot could answer."
     },
     ko: {
       newChat: "새 대화",
@@ -50,12 +68,13 @@
       sayWaits: "{bot}: 승인을 기다립니다",
       fromChannel: "Slack이나 Discord의 다른 사람이 보냄",
       channelEmpty: "여기서는 {bot} 봇과 둘이서만 이야기합니다. {channel}의 메시지와 답변은 여기에 나오지 않습니다.",
-      noAiPhone: "연결된 AI가 없습니다. JeoBts가 실행 중인 컴퓨터에서 연결하세요.",
       sendWaits: "이 대화를 먼저 불러오는 중…",
       loading: "불러오는 중…",
       older: "이전 메시지",
       olderFailed: "이전 메시지를 불러오지 못했습니다.",
+      chatFailed: "이 대화를 불러오지 못했습니다.",
       tryAgain: "다시 시도",
+      skipMessages: "메시지 입력 칸으로",
       emptyHost: "{bot} 봇이 요청을 팀에 나눠 맡깁니다.",
       emptyTry: "예를 들면:",
       emptyTry1: "노트북 두 종류를 비교해 줘",
@@ -82,7 +101,24 @@
       talking: "봇 {n}개가 이야기 중",
       talkingOne: "{bot} 봇이 쓰는 중…",
       roomEmpty: "아직 아무도 쓰지 않았습니다. {bot}처럼 @\u2060와 봇 이름을 쓰세요. 부른 봇만 답합니다.",
-      roomToastStopped: "이 단체 대화의 봇들이 멈췄습니다."
+      roomToastStopped: "이 단체 대화의 봇들이 멈췄습니다.",
+      serverErr_rate_limited: "요청이 너무 많습니다. 1분 뒤에 다시 시도하세요.",
+      serverErr_body_too_large: "너무 길어서 보낼 수 없습니다. 짧게 줄여 주세요.",
+      serverErr_request_timeout: "연결이 느려서 전달되지 않았습니다. 다시 시도하세요.",
+      serverErr_server_overloaded: "지금 JeoBts가 처리할 일이 많습니다. 잠시 뒤에 다시 시도하세요.",
+      serverErr_room_worker_queue_full: "지금 JeoBts가 처리할 일이 많습니다. 잠시 뒤에 다시 시도하세요.",
+      serverErr_channel_worker_queue_full: "지금 JeoBts가 처리할 일이 많습니다. 잠시 뒤에 다시 시도하세요.",
+      serverErr_session_not_found: "이 대화는 더 이상 없습니다.",
+      serverErr_room_not_found: "이 단체 대화는 더 이상 없습니다.",
+      serverErr_channel_not_found: "이 채널은 더 이상 연결되어 있지 않습니다.",
+      serverErr_bot_not_found: "이 봇은 더 이상 없습니다.",
+      serverErr_bot_removed: "이 봇은 삭제되었습니다.",
+      serverErr_bot_is_paused: "이 봇은 일시정지되어 있습니다.",
+      serverErr_bot_busy_lease_held: "봇이 다른 일을 하느라 답하지 못했습니다.",
+      serverErr_room_run_interrupted: "봇이 답하기 전에 중단되었습니다.",
+      serverErr_room_post_aborted: "봇이 답하기 전에 중단되었습니다.",
+      serverErr_stale_queued_handoff_reaped: "봇이 답하기 전에 중단되었습니다.",
+      serverErr_stale_running_handoff_reaped: "봇이 답하기 전에 중단되었습니다."
     }
   };
   Object.assign(I18N.en, CHAT_I18N.en);
@@ -201,16 +237,9 @@
     }
     if (task.dry_run) card.appendChild(el("p", "msg-word", t("testOnly")));
 
-    // Only this part scrolls when it is long, so that the answers below it are always in sight.
     const text = el("div", "confirm-card-text");
     const lines = confirmText(task).split("\n");
     const question = el("div", "confirm-question");
-    if (lines.length > 8 || lines.join("").length > 600) {
-      question.setAttribute("tabindex", "0");
-      question.setAttribute("role", "group");
-      question.setAttribute("aria-label", t("secConfirm"));
-      question.setAttribute("data-action", "confirm-text:" + task.id);
-    }
     question.appendChild(el("strong", "", lines[0]));
     if (lines.length > 1) question.appendChild(el("span", "", "\n" + lines.slice(1).join("\n")));
     text.appendChild(question);
@@ -362,12 +391,13 @@
     return el("div", "msg-error", t(keys[0] === "teamNoAi" ? "noAiPhone" : keys[0]));
   }
 
-  /* Why something was stopped. "" when the owner did it: that says nothing new. Only whole sentences:
-     "Files may have changed" after such a word has to be read. */
+  /* Why something was stopped. "" when the text only says that it was stopped: that is nothing new. Only
+     whole sentences: "Files may have changed" after such a word has to be read. */
   function stopReason(error) {
     const text = safeStr(error);
-    const own = [I18N.en.reasonCancelledUi, I18N.ko.reasonCancelledUi, I18N.en.teamCancelReason, I18N.ko.teamCancelReason];
-    return own.indexOf(text) >= 0 || /^cancelled (from (TUI|REPL)|via confirmation choice|by the submitter|before execution|during eval)$/.test(text) ? "" : text;
+    // The page sent the first two in its own language before 0.0.5. The others are of the team.
+    const own = [I18N.ko.reasonCancelledUi, I18N.ko.teamCancelReason, "team run cancelled", "every part was cancelled", "취소했습니다", "모든 작업이 취소되었습니다"];
+    return own.indexOf(text) >= 0 || /^cancelled( (from (TUI|REPL|Web UI)|via confirmation choice|by the (owner|submitter)|before execution|during eval))?$/.test(text) ? "" : text;
   }
 
   /* "Test only", as it was sent or as it was answered. */
@@ -407,7 +437,7 @@
       else if (task.error_text) botBubble.appendChild(makeErrorNote(task.error_text));
       const row = el("div", "msg-buttons");
       // "Connect an AI" stands beside "Details".
-      Array.from(botBubble.lastChild.children).forEach(function (button) { row.appendChild(button); });
+      Array.from(botBubble.lastChild.children).forEach(function (part) { if (part.localName === "button") row.appendChild(part); });
       const details = makeButton("task-details:" + task.id, "btn-ghost btn-xs", t("msgDetails"), function () { openInspector(task.id, details); });
       row.appendChild(details);
       botBubble.appendChild(row);
@@ -477,7 +507,8 @@
     buttons.appendChild(makeButton("run-cancel:" + run.id, (asked ? "btn-danger" : "btn-ghost") + " btn-xs", t(asked ? "teamCancelSure" : "stop"), function () {
       if (!asked) { teamUi.cancelAsk = run.id; refreshRuns(); return; }
       teamUi.cancelAsk = null;
-      postRun(runPath(run.id, "/cancel"), { reason: t("teamCancelReason") }, run.id, "");
+      // Kept for ever by the server, see stopReason().
+      postRun(runPath(run.id, "/cancel"), { reason: "cancelled by the owner" }, run.id, "");
     }, busy));
     if (asked) {
       buttons.appendChild(makeButton("run-keep:" + run.id, "btn-ghost btn-xs", t("teamCancelKeep"), function () {
@@ -495,6 +526,11 @@
   function buildTeamAnswer(run) {
     const bubble = el("div", "msg-bubble");
     if (run.result && !(run.dry_run && isTestLine(run.result))) bubble.appendChild(el("div", "msg-body", run.result));
+    // The list of the team cuts a long answer, and the rest did not come.
+    if (!hasWholeTexts(run) && teamUi.lost.has(run.id)) {
+      bubble.appendChild(el("p", "msg-error", teamUi.lost.get(run.id)));
+      bubble.appendChild(wholeButton(run.id, "teamRetry"));
+    }
     if (run.state === "failed") bubble.appendChild(el("strong", "msg-word is-bad", stateWord("stFailed", run.dry_run)));
     else if (run.state === "cancelled") bubble.appendChild(el("strong", "msg-word", stateWord("stStopped", run.dry_run)));
     else if (run.partial) bubble.appendChild(el("strong", "msg-word is-warn", t("teamRun_partial")));
@@ -539,14 +575,10 @@
     return turn;
   }
 
-  /* The list of the team cuts long texts. An answer in the open conversation is asked for once, and
-     again only when it did not come. */
-  const askedWhole = new Map();
-  function askWholeAnswer(run) {
-    const mark = run.id + " " + runStamp(run);
-    if (isRunOpen(run) || hasWholeTexts(run) || Date.now() < (askedWhole.get(mark) || 0)) return;
-    askedWhole.set(mark, Date.now() + HISTORY_AGAIN_MS);
-    loadWholeRun(run.id, true);
+  /* The list of the team cuts long texts. An answer is shown whole, and nothing of a plan may be missing
+     before it gets its OK. */
+  function askCutTexts(run) {
+    if (runWaits(run) || (!isRunOpen(run) && !hasWholeTexts(run))) askWholeRun(run.id, run);
   }
 
   /* "...": what else can be done with a message. `arg`: "task:12" or "run:abc". */
@@ -596,7 +628,7 @@
   /* While the messages are on their way, or when they did not come. Never "No messages". */
   function buildNoHistory(key, failed) {
     const box = el("div", "chat-empty" + (failed ? "" : " is-loading"));
-    box.appendChild(el("p", "chat-empty-text", t(failed ? "olderFailed" : "loading")));
+    box.appendChild(el("p", "chat-empty-text", t(failed ? "chatFailed" : "loading")));
     if (failed) box.appendChild(makeButton("history-again", "btn-ghost btn-sm", t("tryAgain"), function () { tryHistoryAgain(key); }));
     return box;
   }
@@ -615,18 +647,35 @@
      seen stays where it is, also when older ones come in before it. */
   function holdPlace(toEnd, change) {
     const box = dom.threadScroll;
+    const known = toEnd ? null : lastQuestion();
+    const knownKey = known ? known.parentNode.getAttribute("data-node-key") : "";
     const atEnd = toEnd || box.scrollHeight - box.scrollTop - box.clientHeight < 96;
     const edge = box.getBoundingClientRect().top;
-    const seen = atEnd ? null : Array.from(dom.threadList.children).find(function (node) {
-      return node.getBoundingClientRect().bottom > edge && !node.classList.contains("thread-time");
-    });
+    const inSight = function (node) { return node.getBoundingClientRect().bottom > edge && !node.classList.contains("thread-time"); };
+    const seen = atEnd ? null : Array.from(dom.threadList.children).find(inSight);
     const key = seen ? seen.getAttribute("data-node-key") : "";
-    const from = seen ? seen.getBoundingClientRect().top : 0;
+    // What was asked stands in the same turn as the answer, and it grows when its whole text comes. So the
+    // place is that of the part that is read, counted from the end of the turn.
+    const partOf = function (node, n) { return node.children[node.children.length - n] || node; };
+    const nth = seen ? seen.children.length - Array.from(seen.children).findIndex(inSight) : 0;
+    const from = seen ? partOf(seen, nth).getBoundingClientRect().top : 0;
     change();
     if (atEnd) box.scrollTop = dom.threadList.querySelector(".chat-empty") ? 0 : box.scrollHeight;
+    // A new question that is higher than the window begins at its top: nobody says yes to what was never
+    // in sight. The line above the field leads to its answers.
+    const question = atEnd ? lastQuestion() : null;
+    if (question && question.offsetHeight > box.clientHeight && question.parentNode.getAttribute("data-node-key") !== knownKey) {
+      box.scrollTop += question.getBoundingClientRect().top - edge - 8;
+    }
     const now = key ? threadNode(key) : null;
-    if (now) box.scrollTop += now.getBoundingClientRect().top - from;
+    if (now) box.scrollTop += partOf(now, nth).getBoundingClientRect().top - from;
     state.threadAtEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 96;
+  }
+
+  /* The question that waits at the end, with the face and the name above it. */
+  function lastQuestion() {
+    const last = dom.threadList.lastElementChild;
+    return last ? last.querySelector(".is-card") : null;
   }
 
   function threadNode(key) {
@@ -659,10 +708,25 @@
       });
       renderHistory(cut);
     });
+    renderSkip();
     if (!focusedKey || dom.threadList.contains(document.activeElement)) return;
     const node = threadNode(focusedKey);
     const next = (node && node.querySelector(".msg-more")) || (isNarrow() ? dom.chatNameBtn : dom.promptInput);
     if (document.activeElement === document.body || !document.activeElement) next.focus({ preventScroll: true });
+  }
+
+  /* For the keyboard and a screen reader: every message has its "...", and they stand between the head and
+     the field. This one button before them leads past all of them. It is seen only while it has the focus. */
+  function renderSkip() {
+    let skip = byId("skip-messages");
+    if (!skip) {
+      skip = makeButton("skip-messages", "", "", function () { dom.promptInput.focus(); });
+      skip.id = "skip-messages";
+      skip.className = "skip-link";
+      dom.threadScroll.before(skip);
+    }
+    if (skip.textContent !== t("skipMessages")) skip.textContent = t("skipMessages");
+    skip.hidden = dom.threadList.querySelectorAll(".msg-more").length < 2;
   }
 
   /* "Hide older messages" hides what is older than the task `resetAfter`, and finished runs of the team
@@ -712,7 +776,7 @@
       if (a.created_at !== b.created_at) return a.created_at < b.created_at ? -1 : 1;
       return Number(a.id) - Number(b.id) || 0;
     });
-    entries.forEach(function (entry) { if (isTeamRun(entry)) askWholeAnswer(entry); });
+    entries.forEach(function (entry) { if (isTeamRun(entry)) askCutTexts(entry); });
 
     const shown = withTimes(entries);
     if (shown.length === 0) shown.push({ empty: history.state });
@@ -795,7 +859,9 @@
     const bubble = el("div", "msg-bubble");
     if (m.handoff) {
       bubble.appendChild(el("strong", "msg-word is-bad", t("stFailed")));
-      if (m.error) bubble.appendChild(buildReason(m.error));
+      // Some reasons have nothing to do with an AI: the bot is paused, or was removed.
+      const why = m.error ? extractErrMsg({ error: m.error }, 0) : "";
+      if (why) bubble.appendChild(why === m.error ? buildReason(m.error) : el("div", "msg-error", why));
     } else if (isTestLine(safeStr(m.text), sender)) bubble.appendChild(el("p", "msg-word", t("testDone")));
     else bubble.appendChild(el("div", "msg-body", safeStr(m.text)));
     return buildSaid(sender, m.created_at, [name, bubble], null);
@@ -819,7 +885,8 @@
       return JSON.stringify([state.lang, findBot(slug)]);
     }, function (slug) {
       const chip = makeButton("room-mention:" + slug, "", "", function () {
-        const text = dom.promptInput.value;
+        // What was begun with "Call a bot" becomes one word.
+        const text = dom.promptInput.value.replace(/(^|\s)@\s*$/, "$1");
         setPromptText(text + (text && !/\s$/.test(text) ? " " : "") + "@" + slug + " ");
         dom.promptInput.focus();
       });
