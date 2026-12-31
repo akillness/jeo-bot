@@ -8,7 +8,7 @@ const settle = () => new Promise((done) => setTimeout(done, 5));
 
 const PARTS = [
   ...BASICS, "truncate",
-  "isAutoMode", "isFixedMode", "connectedAgents", "modeName", "levelName", "modeGroups", "chosenOptions", "botThinking", "addOptions", "fillSelect", "syncSelectors",
+  "isAutoMode", "isFixedMode", "hasRouter", "connectedAgents", "modeName", "levelName", "modeGroups", "chosenOptions", "botThinking", "addOptions", "fillSelect", "syncSelectors",
   "choicesOf", "setChoices", "choose", "afterOption", "openChoices", "syncChoices", "setFresh", "canStartFresh", "isWithHost", "canGiveTeam", "channelName", "shortFolder",
   "composerChips", "renderChips", "buildSendNote", "buildPlusSwitch", "buildFilesMissing", "buildPlusRow", "buildAlways", "buildPostRow", "renderPlus", "replyTo", "callSomebody",
   "syncComposerRoleUi", "setSendButton", "defaultCodingWorkspace", "syncCodingWorkspaceDefault", "folderErrorText", "showFolderError", "renderCodingPlanCard",
@@ -177,6 +177,19 @@ test("the list of models begins with how the bot is set, and lists only what is 
   page.afterOption();
   assert.deepEqual([dom.modeSelect.value, dom.thinkingSelect.value], ["pinned:gemini/pro", "high"], "what the conversation has is shown, also when its AI is gone");
   assert.deepEqual(options(dom.modeSelect).slice(-3), ["Chosen now", ["pinned:gemini/pro", "pro"], ["__custom_pinned__", "Other model…"]]);
+});
+
+test("without a router the list offers nothing that needs one", () => {
+  const { page, state, dom, options, set, texts, drafts } = composer({ chat: "bot:pixel" });
+  const offered = () => options(dom.modeSelect).filter((option) => String(option[0]).startsWith("router:")).map((option) => option[0]);
+  const show = (router) => { state.router = router; page.syncSelectors(); return offered(); };
+  assert.deepEqual(show({ configured: false, routes: [] }), []);
+  assert.equal(options(dom.modeSelect).includes(texts.groupProfiles), false, "and no empty heading");
+  assert.deepEqual(show({ configured: true, routes: [] }), ["router:default", "router:fast", "router:cheap", "router:night"]);
+  show({ configured: false });
+  set("bot:memo");
+  drafts["bot:memo"] = { text: "", mode: "router:cheap" };
+  assert.deepEqual(show({ configured: false }), ["router:cheap"], "what is chosen stays in sight");
 });
 
 test("a list that is in use is not drawn again, unless the chosen model is missing in it", () => {

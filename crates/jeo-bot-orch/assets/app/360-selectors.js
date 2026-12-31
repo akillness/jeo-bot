@@ -35,6 +35,12 @@
     return t(key) === key ? level : t(key);
   }
 
+  /* Without a router every message with "Fast" or "Coding" fails, and so does a real "Automatic". That
+     is so for everybody who connected an AI on the page and never ran the setup in the terminal. */
+  function hasRouter() {
+    return !(state.router && state.router.configured === false);
+  }
+
   /* Every choice but the first: by purpose, then the models of each AI that is connected. `coding`: with
      the agents that only change files. */
   function modeGroups(coding) {
@@ -53,7 +59,7 @@
       });
       if (fresh.length > 0) groups.push({ label: label, options: fresh });
     };
-    const profiles = state.profiles.length > 0 ? state.profiles : DEFAULT_PROFILES;
+    const profiles = !hasRouter() ? [] : (state.profiles.length > 0 ? state.profiles : DEFAULT_PROFILES);
     const routes = (state.router && Array.isArray(state.router.routes) ? state.router.routes : []).filter(function (r) {
       return r && r.enabled !== false && r.provider && r.model;
     });
@@ -138,7 +144,7 @@
 
     const botMode = bot ? safeStr(bot.execution_mode) : "";
     const modes = [["", isAutoMode(botMode) ? t("modelAuto") : asSet(modeName(botMode))]];
-    if (!isAutoMode(botMode)) modes.push(["router:default", t("modelAuto")]);
+    if (!isAutoMode(botMode) && hasRouter()) modes.push(["router:default", t("modelAuto")]);
     const groups = modeGroups(state.composerRole === "coding");
     const listed = modes.concat.apply(modes, groups.map(function (group) { return group.options; }));
     // Its AI may not be connected any more, or it was typed under "Other model".
