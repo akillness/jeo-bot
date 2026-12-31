@@ -216,7 +216,7 @@
     drawParts(dom.skillsKpiBar, [
       ["evolvePending", pending.length, "", pending.length > 0 ? "is-confirm" : ""],
       ["evolveQuarantined", quarantined.length, "", ""],
-      ["evolveAllSkills", allSkills.length, activeCount + " " + t("evolveActiveSuffix"), ""]
+      ["evolveAllSkills", allSkills.length, tf("evInUse", { n: activeCount }), ""]
     ].map(function (card) {
       return { key: card[0], sig: card, build: function () { return makeStatCard(t(card[0]), card[1], card[2], card[3]); } };
     }));
@@ -402,7 +402,7 @@
     heroes.appendChild(makeStatCard(
       t("evolveRtkSaved"),
       formatBytes(rtk.total_omitted_bytes),
-      "~" + Number(rtk.estimated_tokens_saved || 0).toLocaleString() + " " + t("evolveRtkTokens") + " · " + Number(rtk.savings_percent || 0) + "% (" + Number(rtk.total_runs || 0) + " " + t("evolveRtkRuns") + ")",
+      tf("evSaved", { k: Number(rtk.estimated_tokens_saved || 0).toLocaleString(), p: Number(rtk.savings_percent || 0), n: Number(rtk.total_runs || 0) }),
       ""
     ));
     heroes.appendChild(makeStatCard(

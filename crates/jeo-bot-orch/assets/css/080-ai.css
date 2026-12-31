@@ -70,7 +70,7 @@
   margin-left: 0;
 }
 
-.ai-row > .ai-body {
+.ai-list > .ai-row > .ai-body {
   margin-bottom: 0;
   padding: 2px 0 16px;
 }

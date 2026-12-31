@@ -118,6 +118,8 @@
       evolveQuarantined: "Set aside",
       evolveAllSkills: "All skills",
       evolveActiveSuffix: "in use",
+      evInUse: "{n} in use",
+      evSaved: "About {k} tokens, {p}% in {n} runs",
       evolveCandidates: "{n} more suggested",
       evolveDrift: "Drift",
       evolveDriftThreshold: "Limit",
@@ -342,6 +344,8 @@
       evolveQuarantined: "따로 빼 둔 스킬",
       evolveAllSkills: "모든 스킬",
       evolveActiveSuffix: "사용 중",
+      evInUse: "{n}개 사용 중",
+      evSaved: "토큰 약 {k}개, {n}번 실행에 {p}%",
       evolveCandidates: "제안 {n}개",
       evolveDrift: "변화 정도",
       evolveDriftThreshold: "한도",
@@ -913,7 +917,11 @@
   PAGES.activity = {
     size: "page", node: "view-tasks", tip: "tipActivity", marks: ["tasks", "team", "skills"],
     title: function () { return t("navActivity"); },
-    open: function () { loadTeam(); },
+    open: function () {
+      loadTeam();
+      // The skills that wait.
+      loadEvolveOverview();
+    },
     draw: function () { renderTaskList(); }
   };
 
