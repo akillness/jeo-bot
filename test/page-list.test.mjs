@@ -4,7 +4,7 @@ import test from "node:test";
 import { BASICS, FakeNode, HANGUL, asset, cssRule, pageConst, pageParts } from "./page-parts.mjs";
 
 /* How the page calls an AI that the server names by its id. */
-const AI_NAMES = ["aiNames", "aiName", "apiName", "agentList", "hasChannelAi", "apiWorks", "isFixedInBot"];
+const AI_NAMES = ["aiNames", "aiName", "apiName", "agentList", "hasChannelAi", "apiWorks", "isFixedInBot", "shortAiName"];
 /* What draws the soft lists of page "about". */
 const CARDS = [...BASICS, "makeActRow", "makeLossRow", "makeLinkRow", "makeLinkList", "aboutSection"];
 /* What draws page "earlier" in place. */
@@ -106,7 +106,7 @@ test("a channel that will not answer says why and leads to the setting", () => {
     return opened.splice(0)[0];
   };
   const pinned = card(problem("agent_not_allowed", ["codex"]));
-  assert.match(pinned.textContent, /set to codex/);
+  assert.match(pinned.textContent, /set to Codex/);
   assert.deepEqual(fix(pinned), ["jeo", "mode"]);
   // When it is known that nothing else is connected, the bot has nothing to be set to.
   state.agents = { agents: [{ agent: "codex", display_name: "Codex CLI", logged_in: true }, { agent: "claude", display_name: "Claude", logged_in: false }] };
@@ -206,12 +206,12 @@ test("changing a bot warns about the channels it answers in, also through a room
   });
   await page.checkChannelsOf("helper");
   assert.equal(toasts.length, 1);
-  assert.match(toasts[0], /^news: helper is set to codex\..*Also not ready here: ops/);
+  assert.match(toasts[0], /^news: helper is set to Codex\..*Also not ready here: ops/);
   // Now ops is repaired, but helper still cannot answer.
   toasts.length = 0;
   state.channels[0].problems.shift();
   await page.checkChannelsOf("ops");
-  assert.match(toasts[0], /^news: helper is set to codex/);
+  assert.match(toasts[0], /^news: helper is set to Codex/);
   toasts.length = 0;
   await page.checkChannelsOf("nubi");
   assert.deepEqual(toasts, []);

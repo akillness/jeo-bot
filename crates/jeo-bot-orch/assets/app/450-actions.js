@@ -664,11 +664,12 @@
     return state.apiProviders.some(apiWorks) || agentList().some(function (ag) { return ag.logged_in && ["claude", "pi", "jeo"].indexOf(ag.agent) >= 0; });
   }
 
-  /* The names of these AIs, as page "ai" has them. */
+  /* The names of these AIs, as page "ai" has them. Before its list is loaded a good guess. */
   function aiNames(ids) {
     return ids.map(function (id) {
       const agent = agentList().find(function (ag) { return ag.agent === id; });
-      return agent ? aiName(agent) : apiName(id);
+      const name = agent ? aiName(agent) : apiName(id);
+      return name === id ? shortAiName(id) : name;
     }).join(", ");
   }
 
