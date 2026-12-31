@@ -735,6 +735,7 @@ pub fn serve_ui_with(
             "live"
         }
     );
+    phone::TokenFile::tidy_up(&home, addr.port());
     // `jbs mobile` finds a token there that nobody else knows. It goes away with this server.
     let _token_file = generated
         .then(|| phone::TokenFile::write(&home, addr.port(), &token))

@@ -876,12 +876,24 @@ fn only_a_token_of_its_own_is_left_for_the_command_line() {
         (shutdown, server)
     };
 
+    // What closed windows left behind goes with the next start, but not the file of a server that
+    // still runs.
+    let listen = || TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port_of = |listener: &TcpListener| listener.local_addr().unwrap().port();
+    let (one, other) = (listen(), listen());
+    let (running, gone) = (port_of(&one), port_of(&other));
+    drop(other);
+    let left = |port: u16| crate::ui_token_path(&home, port);
+    for port in [running, gone] {
+        fs::write(left(port), "x".repeat(64)).unwrap();
+    }
     let (shutdown, server) = serve(None);
     let deadline = Instant::now() + Duration::from_secs(30);
-    while token_files().is_empty() {
-        assert!(Instant::now() < deadline, "no token file");
+    while token_files().len() != 2 || left(gone).exists() {
+        assert!(Instant::now() < deadline, "{:?}", token_files());
         thread::sleep(Duration::from_millis(10));
     }
+    fs::remove_file(left(running)).unwrap();
     let names = token_files();
     let port = names[0].strip_prefix("ui-").unwrap().strip_suffix(".token");
     let port: u16 = port.unwrap().parse().unwrap();

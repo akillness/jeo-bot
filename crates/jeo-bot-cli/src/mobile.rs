@@ -12,7 +12,7 @@ use crate::host::Service;
 use crate::{flag_value, has_flag, host, positionals, validate_flags};
 use client::{page_status, request, Reply};
 use jeo_bot_orch::tailscale::{close, Own, Tailscale, DOWNLOAD_PAGE};
-use jeo_bot_orch::{qr, ui_token_path, DEFAULT_PORT, DEFAULT_UI_PORT};
+use jeo_bot_orch::{qr, ui_token_path, ui_token_ports, DEFAULT_PORT, DEFAULT_UI_PORT};
 use jeo_bot_store::{now_iso, BotHome};
 use jeo_bot_types::HostingConfigFile;
 use serde_json::{json, Value};
@@ -406,17 +406,7 @@ impl Job<'_> {
         let mut ports: Vec<u16> = self.saved_port().into_iter().collect();
         ports.extend(self.service_port());
         // A plain `jbs ui` puts its port into the name of the file with its token.
-        let files = std::fs::read_dir(&self.home.root).into_iter().flatten();
-        let mut plain: Vec<u16> = files
-            .flatten()
-            .filter_map(|file| {
-                let name = file.file_name();
-                let port = name.to_str()?.strip_prefix("ui-")?.strip_suffix(".token")?;
-                port.parse().ok()
-            })
-            .collect();
-        plain.sort_unstable();
-        ports.extend(plain);
+        ports.extend(ui_token_ports(self.home));
         ports.extend([DEFAULT_UI_PORT, DEFAULT_PORT]);
         let mut seen = BTreeSet::new();
         ports.retain(|port| seen.insert(*port));

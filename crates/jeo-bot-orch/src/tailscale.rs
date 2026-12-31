@@ -1580,7 +1580,7 @@ pub fn close(home: &BotHome) -> Result<Option<PhoneAccess>, StoreError> {
     Ok(block)
 }
 
-fn something_answers(ip: IpAddr, port: u16) -> bool {
+pub(crate) fn something_answers(ip: IpAddr, port: u16) -> bool {
     TcpStream::connect_timeout(&SocketAddr::new(ip, port), PROBE_LIMIT).is_ok()
 }
 

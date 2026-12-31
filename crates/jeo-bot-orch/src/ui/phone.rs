@@ -5,7 +5,9 @@
 //! one ended, and adds what only the server knows.
 
 use super::*;
-use crate::tailscale::{close, Ask, Own, PhoneState, PhoneStatus, Tailscale, DOWNLOAD_PAGE};
+use crate::tailscale::{
+    close, something_answers, Ask, Own, PhoneState, PhoneStatus, Tailscale, DOWNLOAD_PAGE,
+};
 use jeo_bot_store::write_private_file;
 use jeo_bot_types::{HostingConfigFile, PhoneAccess};
 use std::sync::MutexGuard;
@@ -507,14 +509,39 @@ pub fn ui_token_path(home: &BotHome, port: u16) -> PathBuf {
     home.root.join(format!("ui-{port}.token"))
 }
 
-/// Only the owner can read it. A file that a crash leaves behind opens nothing: no other server
-/// takes this token.
+/// The ports that such files name.
+pub fn ui_token_ports(home: &BotHome) -> Vec<u16> {
+    let files = std::fs::read_dir(&home.root).into_iter().flatten();
+    let mut ports: Vec<u16> = files
+        .flatten()
+        .filter_map(|file| {
+            let name = file.file_name();
+            let port = name.to_str()?.strip_prefix("ui-")?.strip_suffix(".token")?;
+            port.parse().ok()
+        })
+        .collect();
+    ports.sort_unstable();
+    ports
+}
+
+/// Only the owner can read it. A file that a crash or a closed window leaves behind opens nothing:
+/// no other server takes this token.
 pub(super) struct TokenFile {
     path: PathBuf,
     token: String,
 }
 
 impl TokenFile {
+    /// Removes what servers left behind that are gone. `own_port` belongs to this one now.
+    pub(super) fn tidy_up(home: &BotHome, own_port: u16) {
+        let here = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for port in ui_token_ports(home) {
+            if port == own_port || !something_answers(here, port) {
+                let _ = std::fs::remove_file(ui_token_path(home, port));
+            }
+        }
+    }
+
     pub(super) fn write(home: &BotHome, port: u16, token: &str) -> Option<Self> {
         let path = ui_token_path(home, port);
         if let Err(e) = write_private_file(&path, token.as_bytes()) {
