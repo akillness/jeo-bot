@@ -8,6 +8,7 @@
 //! with `JEO_BOT_TAILSCALE` or looks only in folders of its own.
 
 use jeo_bot_orch::home_proof::home_proof;
+use jeo_bot_orch::load_or_create_token;
 use jeo_bot_orch::tailscale::{close, Ask, Left, Os, Own, PhoneState, PhoneStatus, Tailscale};
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{HostingConfigFile, PhoneAccess};
@@ -680,6 +681,10 @@ fn a_later_change_is_noticed_and_repaired(root: &Root) {
     let old_port = server.local_addr().unwrap().port();
     let ours = c.home.clone();
     std::thread::spawn(move || {
+        // Every JeoBts does that when it starts.
+        for home in [&ours, &elsewhere] {
+            load_or_create_token(home, None).unwrap();
+        }
         for (n, stream) in server.incoming().enumerate() {
             let mut stream = stream.unwrap();
             let mut part = [0; 512];

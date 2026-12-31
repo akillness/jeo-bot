@@ -11,6 +11,7 @@ pub(crate) use client::{who_answers, Who};
 use crate::host::Service;
 use crate::{flag_value, has_flag, host, positionals, validate_flags};
 use client::{page_status, request, Reply};
+use jeo_bot_orch::home_proof::has_key;
 use jeo_bot_orch::tailscale::{close, Own, Tailscale, DOWNLOAD_PAGE};
 use jeo_bot_orch::{qr, ui_token_path, ui_token_ports, DEFAULT_PORT, DEFAULT_UI_PORT};
 use jeo_bot_store::{now_iso, BotHome};
@@ -440,8 +441,35 @@ impl Job<'_> {
         Err((own_port, instead))
     }
 
+    /// Why the own JeoBts cannot prove that it is one, if that is so.
+    fn broken_key(&self) -> Option<String> {
+        let path = self.home.token_path();
+        let there = std::fs::symlink_metadata(&path);
+        if has_key(self.home) || there.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            return None;
+        }
+        let shown = path.display();
+        Some(host::read_token(&path).err().unwrap_or_else(|| {
+            self.lang().of(
+                format!("The token in {shown} has fewer than 32 characters. That is too short to recognise your JeoBts by it. If JeoBts was started with that file, add --token-file with its path here."),
+                format!("{shown} 파일의 토큰이 32자보다 짧아서 내 JeoBts인지 확인할 수 없습니다. JeoBts를 이 파일로 시작했다면 여기에도 --token-file과 경로를 붙이세요."),
+            )
+        }))
+    }
+
+    /// A file with a token cannot be used.
+    fn broken_file<T>(&self, why: &str) -> Done<T> {
+        self.unasked(
+            format!("{why}\nIf that does not help, delete the file and start JeoBts again: it makes a new one."),
+            format!("{why}\n해결되지 않으면 그 파일을 지우고 JeoBts를 다시 시작하세요. 새 파일이 만들어집니다."),
+        )
+    }
+
     fn not_here<T>(&self, port: u16, who: Who) -> Done<T> {
         let start = words::how_to_start(self.lang());
+        if let Some(why) = self.broken_key().filter(|_| who == Who::Older) {
+            return self.broken_file(&why);
+        }
         match who {
             Who::Another => self.halt(
                 format!("Port {port} belongs to another program, or to the JeoBts of another folder. It got no token.\nIf JeoBts runs on another port, add it: --port <n>\nIf it does not run, start it on a free port: jbs service install --port <n>"),
@@ -541,10 +569,7 @@ impl Job<'_> {
             );
         }
         if let Some(why) = broken {
-            return self.unasked(
-                format!("{why}\nIf that does not help, delete the file and start JeoBts again: it makes a new one."),
-                format!("{why}\n해결되지 않으면 그 파일을 지우고 JeoBts를 다시 시작하세요. 새 파일이 만들어집니다."),
-            );
+            return self.broken_file(&why);
         }
         self.unasked(
             "This JeoBts was started with a token of its own. Add the same --token-file or --token-env here.\nIf you gave it none, end it and start it again.",

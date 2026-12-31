@@ -631,7 +631,8 @@ pub fn load_or_create_token(home: &BotHome, explicit: Option<&str>) -> Result<St
         }
     }
     let path = home.token_path();
-    if path.exists() {
+    let is_new = !path.exists();
+    if !is_new {
         let meta = fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err(OrchError::Io(std::io::Error::new(
@@ -645,6 +646,21 @@ pub fn load_or_create_token(home: &BotHome, explicit: Option<&str>) -> Result<St
         }
     }
     let generated = random_hex(32)?;
+    if is_new {
+        // Whole and in one step: of two that start at the same moment, both use the first one.
+        let made = path.with_extension(format!("new.{}", random_hex(6)?));
+        write_private_file(&made, generated.as_bytes())?;
+        let placed = fs::hard_link(&made, &path);
+        let _ = fs::remove_file(&made);
+        match placed {
+            Ok(()) => return Ok(generated),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && path.exists() => {
+                return load_or_create_token(home, None);
+            }
+            // Not every file system knows such links.
+            Err(_) => {}
+        }
+    }
     write_private_file(&path, generated.as_bytes())?;
     Ok(generated)
 }
@@ -799,6 +815,7 @@ fn serve_with_runtime(
     max_requests: Option<usize>,
     runtime: RuntimeIngressConfig,
 ) -> Result<(), OrchError> {
+    home_proof::make_key(&home);
     let limiters = Arc::new(RateLimiters::new(rate_limit_per_min));
     let pool = Arc::new(ChannelWorkerPool::new(
         MAX_CHANNEL_BG_WORKERS,

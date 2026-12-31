@@ -375,11 +375,36 @@ fn three_ways_to_a_token(root: &Root) {
     assert!(!ok && said.contains("does not accept this token"), "{said}");
     assert!(!c.said.lock().unwrap().contains(OWN_TOKEN));
 
-    // A plain `jbs ui` has a token file of its own, so a broken one of the service is no matter.
-    let s = Server::start(&c, "ui", &[]);
-    std::fs::write(&daemon, "").unwrap();
-    c.done(s.1, "status");
+    // With a file that is no key nobody can prove anything, and that is said. A question leaves
+    // the file alone, whoever asks.
+    let short = "my-own-token-20-long";
+    for (content, says) in [("", "is empty"), (short, "fewer than 32 characters")] {
+        std::fs::write(&daemon, content).unwrap();
+        let s = Server::start(&c, "ui", &[]);
+        for args in ["--yes", "status"] {
+            let said = c.left(s.1, args);
+            assert!(
+                said.contains(says) && said.contains("daemon.token"),
+                "{said}"
+            );
+            assert!(
+                !said.contains("older than") && !said.contains(short),
+                "{said}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&daemon).unwrap(), content);
+    }
+    let args = format!(
+        "ui --token-file {}/../daemon.token",
+        c.home.root.join("x").display()
+    );
+    std::fs::create_dir_all(c.home.root.join("x")).unwrap();
+    let s = Server::start(&c, &args, &[]);
+    c.done(s.1, &format!("status --token-file {}", daemon.display()));
+    // Without the file, the next start makes one.
     std::fs::remove_file(&daemon).unwrap();
+    let s = Server::start(&c, "ui", &[]);
+    c.done(s.1, "status");
 
     // Without the page there is nothing to open on a phone.
     let s = Server::start(&c, "serve", &[]);
