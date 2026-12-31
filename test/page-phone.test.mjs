@@ -453,17 +453,22 @@ test("a new address is saved although its old entry in Tailscale stays, and the 
     let answer = { ok: false, status: 409, data: { error: "phone_entry_left", message: "words of the server", command } };
     const hostingUi = { data: { config: { updated_at: "one" }, can_manage: true }, busy: null, fetchSeq: 0, addressDraft: "bots.example.com", section: new FakeNode("div") };
     const phoneUi = { left: null };
+    const ends = new FakeNode("p");
     const { page, texts } = pageParts([...BASICS, "postHosting", "saveHosting", "renderHosting", "addLeft", "makeHostCommand"], {
-      hostingUi, phoneUi, dom: {}, state: { authenticated: true }, showToast: (text, kind) => toasts.push([text, kind]), apiFetch: async () => answer,
+      hostingUi, phoneUi, dom: {}, byId: () => ends, state: { authenticated: true }, showToast: (text, kind) => toasts.push([text, kind]), apiFetch: async () => answer,
       loadHosting: async () => { hostingUi.data = { config: { updated_at: "two" }, can_manage: true }; },
       drawBlocks: (_box, blocks) => { const left = blocks.find((block) => block.key === "left"); drawn.push(left ? left.build() : null); }
     }, lang);
+    hostingUi.data.config.phone = {};
+    page.renderHosting();
+    assert.deepEqual([drawn.pop(), ends.hidden], [null, false], "another address ends phone access");
     await page.saveHosting({ public_origin: "https://bots.example.com" });
     assert.deepEqual(toasts.splice(0), [[texts.hostSaved, "success"]]);
     assert.deepEqual([hostingUi.addressDraft, hostingUi.busy, hostingUi.data.config.updated_at], [null, null, "two"]);
     page.renderHosting();
     assert.ok(drawn[0].textContent.startsWith(texts.phoneLeftFailed + command));
     assert.ok(drawn[0].action(`copy:${command}`), "it can be copied");
+    assert.equal(ends.hidden, true, "it has ended, also while the address is still being typed");
     // A switch changes nothing about it, the next address does.
     answer = { ok: true, status: 200, data: { config: { updated_at: "three" }, can_manage: true } };
     await page.saveHosting({ run_schedules: true });

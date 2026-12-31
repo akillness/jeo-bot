@@ -788,9 +788,11 @@
       const full = /\/\//.test(typed) ? typed : "https:" + "//" + typed;
       saveHosting({ public_origin: typed ? full : null });
     });
+    const ends = el("p", "form-hint", t("hostEndsPhone"));
+    ends.id = "hosting-ends-phone";
     return hostingPart("hostStep1", [
       form,
-      data.config.phone && !byFlag ? el("p", "form-hint", t("hostEndsPhone")) : null,
+      byFlag ? null : ends,
       el("p", "form-hint", t("hostTunnelHint")),
       makeHostCommand("tailscale serve --bg " + safeStr(data.bound).split(":").pop())
     ]);
@@ -897,7 +899,7 @@
     if (data && data.can_manage) {
       const pair = hostingUi.pair;
       addLeft(add);
-      add("address", [data.public_origin, data.public_origin_source, Boolean(data.config.phone)].join("|"), function () { return buildAddress(data); });
+      add("address", [data.public_origin, data.public_origin_source].join("|"), function () { return buildAddress(data); });
       add("pairing", [pair ? pair.code : "", Boolean(pair) && secondsLeft(pair) > 0, hostingUi.arrived].join("|"), function () { return buildPairing(pair); });
       add("days", data.config.device_ttl_days + "|" + hostingUi.tries, function () { return buildDays(data); });
       add("background", [data.config.run_schedules, data.config.resume_channels, hostingUi.tries].join("|"), function () { return buildBackground(data); });
@@ -905,6 +907,9 @@
     }
     if (data) add("guides", Boolean(hostingUi.installPrompt), buildGuides);
     drawBlocks(hostingUi.section, blocks, dom.popupTitle);
+    // Also while the address above it is being typed.
+    const ends = byId("hosting-ends-phone");
+    if (ends) ends.hidden = !(data && data.config.phone);
     focusAddress();
   }
 
