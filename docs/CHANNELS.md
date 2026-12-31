@@ -40,9 +40,9 @@ The [background service](./HOSTING.md#variables-for-the-service) does not see th
 
 ### 3. Fill in the form
 
-1. Press **+** above the list and choose **Connect Slack or Discord**. The same button is under **Settings**, then **Slack and Discord** (key `2`).
+1. Press **+** above the list and choose **Connect Slack or Discord**. The same button is under **Settings**, then **Slack and Discord**.
 2. Choose **Slack** or **Discord**.
-3. Fill in **Name of the connection**, **Bot that answers**, **Channel ID** and **Variable with the bot token**, for example `SLACK_BOT_TOKEN`.
+3. Fill in **Name of the connection**, for example `ops-slack` (small letters, digits and dashes), **Bot that answers**, **Channel ID** and **Variable with the bot token**, for example `SLACK_BOT_TOKEN`.
 4. If only some people may use the bot, write their IDs into **Who may ask**. Empty means everyone in the channel.
 5. If the bot should not answer everything, switch on **Answer only messages with an @mention (of anyone)**.
 6. Press **Connect**.

@@ -30,14 +30,14 @@ JeoBts on the phone is a web page with its own icon. It is not in the App Store 
 
 ### Connect a phone
 
-1. On the computer, open JeoBts and press **Use on your phone** in the list, or press the key `0`.
+1. On the computer, open JeoBts and press **Use on your phone** in the list.
 2. Read the line about the name of your computer. It is explained in [Who can see what](#who-can-see-what).
 3. Press **Connect my phone**. JeoBts makes the address. This takes a few seconds.
 4. If Tailscale is not on your phone yet, a first code leads to its download page. Install it, sign in with the same account, then press **My phone is ready** on the computer.
 5. Point the camera of the phone at the QR code and open the link.
 6. The computer shows that the phone is connected. Press **Done**.
 
-A code connects one device and is valid for 5 minutes. After that, a new one appears by itself. If you wait very long, press **New code**. If the camera does not help, type the address and the code that stand below the picture.
+A code connects one device and is valid for 5 minutes. After that, a new one appears by itself. If you wait very long, press **New code**. If the camera does not help, type the address and the code that are shown with the picture. Capital letters and the dash do not matter.
 
 The first time can take a minute until the page opens on the phone. The phone stays signed in for 30 days.
 
@@ -57,7 +57,7 @@ The code was copied for you. If the phone cannot paste it, type it. It is valid 
 
 **Just open it here** connects Safari and shows your bots at once.
 
-The icon on the home screen can show how many things wait for you. Open **This phone** in the list and switch on **Show the number on the icon**. The number changes only while JeoBts is open.
+The icon on the home screen can show how many things wait for you. Open JeoBts from the home screen, then **This phone** in the list (**This device** on an iPad), and switch on **Show the number on the icon**. When you are asked about notifications, allow them: the number needs this. It changes only while JeoBts is open.
 
 ### Android
 
@@ -86,7 +86,7 @@ This also works on the computer that runs JeoBts, with `http://127.0.0.1:4789`.
 jbs mobile
 ```
 
-It tells you about the name of the computer and asks before it goes on. Then you see something like this, with a QR code below it:
+It tells you about the name of the computer and asks before it goes on. Type `y` and press Enter. Then you see something like this, with a QR code below it:
 
 ```text
 Making the address... This takes a few seconds.
@@ -147,7 +147,7 @@ The devices stay in the list. They work again when you switch on the same addres
 
 ### When it does not work
 
-**On the computer.** The page always names one problem and one next step, and the row **Use on your phone** shows "Needs a look". `jbs mobile` says the same in the terminal.
+**On the computer.** The page always names one problem and one next step. `jbs mobile` says the same in the terminal. If phone access was on and its address does not fit any more, for example because the computer has a new name, the row **Use on your phone** shows "Needs a look".
 
 | What the page says | What to do |
 |---|---|
@@ -169,17 +169,17 @@ The devices stay in the list. They work again when you switch on the same addres
 | Phones use the other JeoBts window | JeoBts is open twice. Press **Open it** to go to the other one. |
 | The address was removed from Tailscale | Press **Switch it on again**. |
 | This address is open to the whole internet | Tailscale Funnel is on. Press **Make it private**, or do what is shown there. |
-| Tailscale hides who is visiting | Somebody set up plain forwarding to JeoBts. Remove it with the command that is shown. |
+| Tailscale hides who is visiting | Tailscale also passes visitors on in a way that hides their account. Do what is shown there. |
 | That did not work | Read the message of Tailscale and press **Try again**. |
 
 When Tailscale itself has to be changed, leave the page open. It goes on by itself.
 
-**On the phone.**
+**On the phone.** A tablet or another computer says "device" instead of "phone".
 
 | What you see | What to do |
 |---|---|
 | The page does not open after the scan | Switch Tailscale on, on the phone. Check that it uses the same account. The first time can take a minute. |
-| "This page is private." | The phone uses another Tailscale account than the computer. Sign in with the same one. |
+| "This page is private.", or "Tailscale on this phone uses another account than your computer." | Sign in to Tailscale on the phone with the account of the computer. |
 | "This phone is offline." | The phone has no internet connection. |
 | "Your computer does not answer." | Wake the computer. Check Tailscale on the phone, and that phone access is still on. |
 | "Your computer is on, but JeoBts is not running there." | Start JeoBts on the computer. |
@@ -197,21 +197,21 @@ Use this part if you do not want the button: you have your own domain, you use a
 Every way works the same. JeoBts listens only on `127.0.0.1`, so no other device reaches it directly. A tunnel on the same computer takes the requests of your devices and passes them on. It needs two things:
 
 - **HTTPS.** The tunnel does that, not JeoBts. Browsers install the page as an app only over HTTPS.
-- **The address in JeoBts.** Without it, JeoBts refuses what comes through the tunnel.
+- **The address in JeoBts.** Without it, JeoBts refuses what comes through the tunnel. Only signed [Slack and Discord webhooks](./CHANNELS.md#two-ways-to-receive-messages) work without it.
 
 Choose a private tunnel if you can, where only your own devices can open the address. If everybody on the internet can open it, the sign-in is the only thing that protects JeoBts. Then put a login of the tunnel provider in front of it.
 
 ### Save the address and connect a device
 
-1. Set up the tunnel. The parts below show how.
-2. On the computer that runs JeoBts, open **Use on your phone** (key `0`) and press **Other ways to connect** at the bottom.
+1. Set up the tunnel. The parts below show how. Any tunnel works that offers HTTPS and leads to `http://127.0.0.1:4789`.
+2. On the computer that runs JeoBts, open **Use on your phone** and press **Other ways to connect** at the bottom.
 3. Under **Your own address**, type the host name into **Address of your tunnel**, for example `bots.example.com`, and press **Save**. It works at once, without a restart.
 4. Under **Connect a device**, press **Create pairing code**. You see a code like `ABCDE-FGHJK` and a QR code.
 5. Scan the QR code with the new device. Or open the address there, type the code and a name, and press **Connect**.
 
 The address looks like `https://bots.example.com` or `https://bots.example.com:8443`. Not accepted are `http://`, a path, an IP address, `localhost` and wildcards.
 
-JeoBts has one address at a time. If phone access through Tailscale is on, saving another address here switches it off. The rule "only my Tailscale account" then ends too.
+JeoBts has one address at a time. If phone access through Tailscale is on, [switch it off](#switch-it-off) first, so that JeoBts also removes its entry in Tailscale. Saving another address ends phone access too, but the entry stays there. The rule **Only my Tailscale account** does not hold for an address that you save here.
 
 ### Tailscale by hand
 
@@ -221,7 +221,7 @@ Run this once on the computer that runs JeoBts. Use your own port if you changed
 tailscale serve --bg 4789
 ```
 
-Tailscale prints an address such as `https://my-mac.example.ts.net`. Save it as described above. If you press **Connect my phone** later, JeoBts finds this entry and uses it.
+If Tailscale asks you to turn on HTTPS, open the link it shows and agree. It then prints an address such as `https://my-mac.example.ts.net`. Save it as described above. If you press **Connect my phone** later, JeoBts finds this entry and uses it.
 
 Do not use `tailscale funnel`. It opens the address to everybody on the internet.
 
@@ -267,7 +267,7 @@ Settings and pairing codes are only available on the computer that runs JeoBts. 
 ssh -L 4789:127.0.0.1:4789 you@server
 ```
 
-Keep that terminal open and go to `http://127.0.0.1:4789` in your browser. Sign in with the token from `~/.jeo-bot/daemon.token` on the server. You now have all rights, as if you sat in front of the server.
+Keep that terminal open and go to `http://127.0.0.1:4789` in your browser. Sign in with the token of the server. The [background service](#keep-jeobts-running) keeps it in `~/.jeo-bot/daemon.token`; `jbs ui` shows its own in the terminal when it starts. You now have all rights, as if you sat in front of the server.
 
 To connect only a phone, you do not need this. Run `jbs mobile` on the server and scan the code in the terminal.
 
@@ -408,7 +408,7 @@ Pages that a phone may only read say so: "You can look here. Changes need the co
 
 On the computer that runs JeoBts, open **Use on your phone**. The part **Your devices** shows when each device was last used and until when it stays signed in. Press **Remove**, then **Remove for good**. The device is signed out at once, also if JeoBts is open on it.
 
-On the phone itself, open **This phone** in the list and tap **Remove this phone**.
+On the phone itself, open **This phone** in the list, tap **Remove this phone** and then **Remove**. **Sign out** in **Settings** does the same. After that, the phone needs a new code.
 
 **If you lose a phone:** remove it in JeoBts first. Then remove the phone in Tailscale too, on the [list of your devices](https://login.tailscale.com/admin/machines).
 
@@ -463,11 +463,16 @@ This guide was checked with a stand-in for Tailscale. The steps for Windows and 
 
 ## Remove everything
 
-```bash
-jbs mobile off
-jbs service uninstall
-```
+1. While JeoBts is running, [remove the devices](#remove-a-device) that should not come back.
+2. If you saved the address of another tunnel than Tailscale, empty **Address of your tunnel** and press **Save**. Then stop the tunnel.
+3. Run both commands:
 
-The first command shuts out your phones, forgets the saved address and removes the entry of JeoBts in Tailscale. The second one stops the background service. If you may use JeoBts again later, first [remove the devices](#remove-a-device) that should not come back. On the phone, delete JeoBts from the home screen like any other app.
+   ```bash
+   jbs mobile off
+   jbs service uninstall
+   ```
 
-If you set up an entry in Tailscale by hand, JeoBts leaves it there and shows you the command that removes it. Your bots stay in `~/.jeo-bot`.
+   The first one shuts out your phones and removes the address that JeoBts made in Tailscale. If you set up an entry in Tailscale by hand, JeoBts leaves it there and shows you the command that removes it. The second one stops the background service and removes its files.
+4. On the phone, delete JeoBts from the home screen like any other app.
+
+Your bots stay in `~/.jeo-bot`. To remove the program too, see [Update and uninstall](./CLI.md#update-and-uninstall).

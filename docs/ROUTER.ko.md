@@ -8,7 +8,7 @@
 
 ## 아키텍처
 
-![라우터가 AI를 고르는 방법: 검사, 분류, 순서 정하기, 실패하는 곳 건너뛰기, 시도하고 다음으로](./assets/diagram-router-flow.ko.svg)
+![라우터가 AI를 고르는 방법: 요청을 검사하고, 분류하고, 순서를 정하고, 실패하는 곳은 건너뛰고, 답이 없으면 다음 AI로 넘어갑니다](./assets/diagram-router-flow.ko.svg)
 
 ## 정책 상수 (Rattle 명세 1:1 미러)
 
