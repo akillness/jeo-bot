@@ -70,7 +70,10 @@ fn free_port() -> u16 {
     loop {
         let next = first.wrapping_add(TAKEN.fetch_add(1, Ordering::Relaxed));
         let port = 20_000 + next % 10_000;
-        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+        let place = (Ipv4Addr::LOCALHOST, port);
+        // A program that another test starts at this moment has the listener for a while too, and
+        // the server would not get the port. Then somebody still takes connections there.
+        if TcpListener::bind(place).is_ok() && TcpStream::connect(place).is_err() {
             return port;
         }
     }
