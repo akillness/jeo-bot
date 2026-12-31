@@ -10,26 +10,12 @@ import { asset, pageConst, partAt } from "./page-parts.mjs";
    takes the thing out also takes its line out: a line without a finding fails too. A finished page has
    none, and then this list goes away. */
 const STILL_THERE = `
-  function composerMode   app/200-chat-state.js
   function routeBadgeText   app/200-chat-state.js
   function thinkingBadgeText   app/200-chat-state.js
-  function runById   app/340-history.js
   function renderChatSessionBar   app/600-chat.js
-  function withTeamRuns   app/940-runs.js
-  function buildRunTurn   app/940-runs.js
   text chatNoSessionOpt   app/050-head-texts.js
   text filterArchived   app/050-head-texts.js
-  text providersSetPrimaryBtn   app/050-head-texts.js
-  text agentsSetDefault   app/050-head-texts.js
-  text noAiPhone, which a later block replaces   app/600-chat.js
-  text sendWaits, which a later block replaces   app/600-chat.js
-  text olderFailed, which a later block replaces   app/600-chat.js
-  text tryAgain, which a later block replaces   app/600-chat.js
-  text msgDetails, which a later block replaces   app/600-chat.js
-  text testDone, which a later block replaces   app/600-chat.js
-  text toastTaskCancelled   app/650-activity.js
   text modelRouter   app/760-plus.js
-  text botEdit   app/920-team-texts.js
   field dom.designToggleLabel   app/100-state.js
   field dom.ccPubkeyWrap   app/100-state.js
   field dom.ccSigningWrap   app/100-state.js
@@ -42,7 +28,6 @@ const STILL_THERE = `
   style .msg-actions   css/050-chat.css
   style .coding-plan-grid   css/050-chat.css
   style .is-accent   css/070-experts.css
-  style .team-run-row   css/110-team.css
   id cc-pubkey-wrap   index.html
   id cc-signing-wrap   index.html
   id old-parts   index.html
@@ -58,7 +43,6 @@ const STILL_THERE = `
   field state.expandedChannelAudit   app/050-head-texts.js
   field state.channelDrafts   app/050-head-texts.js
   field state.schemaVersion   app/050-head-texts.js
-  field state.sseAttempt   app/050-head-texts.js
   field state.sseProbing   app/050-head-texts.js
   field state.sessionsBarSig   app/050-head-texts.js
   field state.lastRenderedDetailTaskId   app/050-head-texts.js
@@ -72,6 +56,8 @@ const BUILT_TEXTS = [
   [/^confirmAsk_/, '"confirmAsk_" + ', "the kind of a question, from the server"],
   [/^channelProblem_/, '"channelProblem_" + ', "why a channel cannot answer, from the server"],
   [/^botSlugErr_/, '"botSlugErr_" + ', "why a short name is refused, from the server"],
+  [/^serverErr_/, '"serverErr_" + ', "why something failed, from the server"],
+  [/^jevAsk_/, '"jevAsk_" + ', "what JEV was asked"],
   [/^aboutAccess_/, '"aboutAccess_" + ', "what a bot may do"],
   [/^pass_/, '"pass_", ', "how a pass between two bots stands, from the server"],
   [/^ccChannelIdTip_/, '"ccChannelIdTip_" + ', "slack or discord"],
@@ -125,7 +111,7 @@ const OTHER_MEANINGS = [
   ["called a session", "the word of the terminal, said once"], ["세션이라고 부릅니다", "the same in Korean"],
   ["home screen", "of a phone"], ["홈 화면", "of a phone"],
   ["Screen control", "the name of a page"], ["화면 조작", "the name of a page"], ["화면과 언어", "the name of a page"],
-  ["the screen", "what a bot would click on"], ["your screen", "what a bot would click on"], ["브라우저나 화면", "what a bot would click on"],
+  ["the screen", "what a bot would click on"], ["on a screen", "what a bot would click on"], ["your screen", "what a bot would click on"], ["브라우저나 화면", "what a bot would click on"],
   ["밝은 화면 또는 어두운 화면", "light or dark"],
   ["Tailscale page", "at Tailscale"], ["Tailscale 페이지", "at Tailscale"], ["Open the page and agree", "at Tailscale"], ["페이지를 열고 동의", "at Tailscale"],
   ["그 페이지", "at Tailscale"], ["download page", "at Tailscale"], ["다운로드 페이지", "at Tailscale"],
