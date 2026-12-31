@@ -1099,6 +1099,7 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                 println!("{}", serde_json::to_string_pretty(&out).unwrap());
             } else {
                 let said = &out.human_message;
+                let nobody_called = out.handoffs.is_empty();
                 let label = format!("[#{} {}]: ", said.sequence, said.sender);
                 println!("{}", tui::render::question_text(&label, &said.text));
                 for m in out.bot_messages {
@@ -1111,6 +1112,29 @@ fn handle_room(orch: &BotOrchestrator, args: &[String]) -> Result<(), String> {
                         let error = h.error.unwrap_or_default();
                         println!("{}", tui::render::question_text(&label, &error));
                     }
+                }
+                if out.shared_names.is_empty() && !nobody_called {
+                    return Ok(());
+                }
+                let rooms = orch.room_list().map_err(|e| e.to_string())?;
+                let room = rooms.into_iter().find(|r| r.id == pos[0]);
+                let members = room.map(|r| r.members).unwrap_or_default();
+                let members: Vec<_> = members.iter().flat_map(|m| orch.show_bot(m)).collect();
+                for name in &out.shared_names {
+                    let same = members.iter().filter(|b| is_named(b, name));
+                    let slugs: Vec<_> = same.map(|b| format!("@{}", b.slug)).collect();
+                    println!(
+                        "{} have the name {}, so it called nobody. Use the short name.",
+                        slugs.join(" and "),
+                        tui::render::written_text(name)
+                    );
+                }
+                if out.shared_names.is_empty() {
+                    let members: Vec<_> = members.iter().map(called).collect();
+                    println!(
+                        "No bot was called, so nobody answers. Name a member: {}",
+                        members.join(", ")
+                    );
                 }
             }
             Ok(())
@@ -4410,13 +4434,19 @@ fn ask_bot_name<R: BufRead, W: Write>(
     }
 }
 
+fn is_named(bot: &BotConfig, name: &str) -> bool {
+    bot.name.trim().to_lowercase() == name.trim().to_lowercase()
+}
+
 /// The bot that the owner means, by its slug or, if that cannot be one, by its name.
 fn known_bot(orch: &BotOrchestrator, name: &str) -> Option<BotConfig> {
     if let Some(slug) = typed_slug(name) {
         return orch.show_bot(&slug).ok();
     }
-    let same_name = |b: &BotConfig| b.name.to_lowercase() == name.to_lowercase();
-    orch.list_bots().ok()?.into_iter().find(same_name)
+    orch.list_bots()
+        .ok()?
+        .into_iter()
+        .find(|b| is_named(b, name))
 }
 
 /// A bot of this name exists, or a new bot can have it.

@@ -66,11 +66,11 @@ use jeo_bot_mcp::{
 };
 use jeo_bot_policy::{
     build_bot_child_env, can_session_transition, clean_written_text, effective_due_timestamp,
-    extract_room_mentions, hash_normalized_output, is_mcp_allowed, is_minute_bucket_fresh,
+    find_room_calls, hash_normalized_output, is_mcp_allowed, is_minute_bucket_fresh,
     is_never_read_import_path, is_quiet_reply, numbered_bot_slug, plan_tick_batch,
     redact_and_collapse_single_line, redact_secrets, scan_risk_findings, should_deliver,
     slugify_bot_name, transition_after_failure, validate_env_var_name, CandidateJob,
-    ChannelPolicyError, CronExpr, CuaSecurityContext, RiskFinding, CATCHUP_WINDOW_SECS,
+    ChannelPolicyError, CronExpr, CuaSecurityContext, RiskFinding, RoomCalls, CATCHUP_WINDOW_SECS,
     DEFAULT_CORE_MEMORY_BUDGET_CHARS, DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_RECALL_TOP_K,
     DEFAULT_SCHEDULER_MAX_CONCURRENT, MAX_SESSION_TITLE_CHARS, MIN_INTERVAL_MS,
 };
@@ -341,6 +341,9 @@ pub struct RoomPostOutcome {
     /// Handoffs that failed during this call, with the kind of failure.
     #[serde(skip)]
     pub failures: Vec<RoomHandoffFailure>,
+    /// Names in the message that more than one member has, so they called nobody.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1874,6 +1877,13 @@ impl BotOrchestrator {
         Ok(db.delete_session(id)?)
     }
 
+    /// Which of `members` a message in their room calls, by the short or the shown name.
+    pub fn room_calls(&self, members: &[String], text: &str, sender: &str) -> RoomCalls {
+        let shown = |slug: &String| self.home.load_bot(slug).map_or(String::new(), |b| b.name);
+        let members: Vec<_> = members.iter().map(|m| (m.clone(), shown(m))).collect();
+        find_room_calls(text, &members, Some(sender))
+    }
+
     pub fn room_post(
         &self,
         room_id: &str,
@@ -1921,11 +1931,13 @@ impl BotOrchestrator {
             None => None,
         };
         let is_repeat = earlier.is_some();
+        let mut shared_names = Vec::new();
         let human_msg = match earlier {
             Some(msg) => msg,
             None => {
-                let mentions = extract_room_mentions(text, &room.members, Some(sender));
-                db.post_human_message_and_reserve(room_id, sender, text, &mentions)?
+                let calls = self.room_calls(&room.members, text, sender);
+                shared_names = calls.shared;
+                db.post_human_message_and_reserve(room_id, sender, text, &calls.called)?
                     .0
             }
         };
@@ -2189,7 +2201,8 @@ impl BotOrchestrator {
                     let followups = if quiet {
                         Vec::new()
                     } else {
-                        extract_room_mentions(&reply_text, &active_members, Some(&handoff.to_bot))
+                        self.room_calls(&active_members, &reply_text, &handoff.to_bot)
+                            .called
                     };
                     let (final_status, maybe_msg, reserved) = match db
                         .append_bot_reply_and_reserve_followups(
@@ -2254,6 +2267,7 @@ impl BotOrchestrator {
             handoffs: all_handoffs,
             router_traces,
             failures,
+            shared_names,
         })
     }
 

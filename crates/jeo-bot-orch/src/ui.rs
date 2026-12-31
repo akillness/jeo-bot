@@ -33,11 +33,11 @@ use jeo_bot_bots::{
 };
 use jeo_bot_policy::env_filter::{is_invisible_or_bidi_char, REDACTED_LINE_MARKER};
 use jeo_bot_policy::{
-    can_dispatch_in_session, clean_written_text, constant_time_eq, extract_room_mentions,
-    is_valid_channel_poll_interval, redact_secrets, redact_secrets_and_pii,
-    validate_agent_model_id, validate_bot_slug, validate_channel_id, validate_channel_name,
-    validate_cli_agent_name, validate_coding_workspace_path, validate_env_var_name,
-    validate_orca_account_selector, CHANNEL_POLL_MAX_INTERVAL_SECS, CHANNEL_POLL_MIN_INTERVAL_SECS,
+    can_dispatch_in_session, clean_written_text, constant_time_eq, is_valid_channel_poll_interval,
+    redact_secrets, redact_secrets_and_pii, validate_agent_model_id, validate_bot_slug,
+    validate_channel_id, validate_channel_name, validate_cli_agent_name,
+    validate_coding_workspace_path, validate_env_var_name, validate_orca_account_selector,
+    RoomCalls, CHANNEL_POLL_MAX_INTERVAL_SECS, CHANNEL_POLL_MIN_INTERVAL_SECS,
     MAX_CHANNEL_LISTENERS,
 };
 use jeo_bot_store::{
@@ -9563,7 +9563,7 @@ fn handle_ui_sessions_dispatch(
                     Some(server_token),
                 );
             }
-            let called = called_in_room(home, &room_id, &sender, &prompt);
+            let calls = called_in_room(home, &room_id, &sender, &prompt);
             let bg_orch = make_orch(home, ui_state);
             let room_bg = room_id.clone();
             let orch_ver = Arc::clone(&ui_state.orch_state_version);
@@ -9617,7 +9617,8 @@ fn handle_ui_sessions_dispatch(
                     "session": sess_json,
                     "room_id": room_id,
                     "queued": true,
-                    "called": called,
+                    "called": calls.called,
+                    "shared": calls.shared,
                 }),
                 &[],
                 Some(server_token),
@@ -11190,12 +11191,13 @@ fn handle_ui_rooms_get(
 }
 
 #[allow(clippy::too_many_arguments)]
-/// The bots that a room message calls. Without one nobody answers, and the page says so.
-fn called_in_room(home: &BotHome, room_id: &str, sender: &str, text: &str) -> Vec<String> {
+/// Whom a room message calls. Without a bot nobody answers, and the page says so.
+fn called_in_room(home: &BotHome, room_id: &str, sender: &str, text: &str) -> RoomCalls {
     let room = home.open_db().and_then(|db| db.get_room(room_id));
+    let orch = BotOrchestrator::new(home.clone());
     room.map_or_else(
-        |_| Vec::new(),
-        |r| extract_room_mentions(text, &r.members, Some(sender)),
+        |_| RoomCalls::default(),
+        |r| orch.room_calls(&r.members, text, sender),
     )
 }
 
@@ -11290,7 +11292,7 @@ fn handle_ui_rooms_post(
             Some(server_token),
         );
     }
-    let called = called_in_room(home, room_id, &sender, &text);
+    let calls = called_in_room(home, room_id, &sender, &text);
     let bg_orch = make_orch(home, ui_state);
     let room_bg = room_id.to_string();
     let orch_ver = Arc::clone(&ui_state.orch_state_version);
@@ -11345,7 +11347,13 @@ fn handle_ui_rooms_post(
         stream,
         202,
         "Accepted",
-        &json!({ "ok": true, "room_id": room_id, "queued": true, "called": called }),
+        &json!({
+            "ok": true,
+            "room_id": room_id,
+            "queued": true,
+            "called": calls.called,
+            "shared": calls.shared,
+        }),
         &[],
         Some(server_token),
     )

@@ -64,3 +64,54 @@ fn a_bot_may_be_named_with_an_at_sign_everywhere() {
     let rooms = jbs.json(&["room", "list", "--json"]);
     assert_eq!(rooms["rooms"][0]["members"][0], "secretary");
 }
+
+#[test]
+fn a_group_knows_its_members_by_both_names() {
+    let jbs = Jbs::new("names-room");
+    jbs.ok(&["init"]);
+    for (slug, name) in [
+        ("jeo", "제오"),
+        ("bot", "번역 봇"),
+        ("bot-2", "번역 봇"),
+        ("x", "바깥"),
+    ] {
+        jbs.ok(&["create", slug, "--name", name]);
+    }
+    let room = jbs.json(&[
+        "room",
+        "create",
+        "우리",
+        "--members",
+        "jeo,bot,bot-2",
+        "--json",
+    ]);
+    let id = room["id"].as_str().unwrap();
+    let post = |text: &str| {
+        let mock = [
+            "--mock-reply",
+            "jeo=네, @번역 봇 말고 @bot-2 불러요",
+            "--mock-reply",
+            "bot-2=여기요",
+        ];
+        jbs.ok(&[&["room", "post", id, text, "--dry-run"][..], &mock].concat())
+    };
+    // The answer of a bot calls the next one by the same rule.
+    let said = post("@제오 안녕?");
+    assert!(
+        said.contains(" jeo hop=1]: 네") && said.contains(" bot-2 hop=2]: 여기요"),
+        "{said}"
+    );
+    assert!(!said.contains(" bot hop"), "{said}");
+    let said = post("@번역 봇 안녕?");
+    assert!(!said.contains("hop="), "{said}");
+    let says = "@bot and @bot-2 have the name 번역 봇, so it called nobody. Use the short name.\n";
+    assert!(said.ends_with(says), "{said}");
+    // Somebody who is no member is not called, by neither name.
+    for text in ["@바깥 안녕?", "@x hello", "안녕?"] {
+        let said = post(text);
+        assert!(
+            !said.contains("hop=") && said.contains("No bot was called"),
+            "{said}"
+        );
+    }
+}

@@ -58,10 +58,13 @@ fn a_room_message_says_which_bots_it_calls() {
     let (status, body) = server.post("/api/ui/sessions", &session);
     assert_eq!(status, 201, "{body}");
     let session = body["session"]["id"].as_str().unwrap().to_string();
-    // The shown name does not call a bot, only the short one does.
+    let name = server.get("/api/ui/state").1["bots"][0]["name"].clone();
+    let shown = format!("@{} hello", name.as_str().unwrap());
+    // The short name and the one that the page shows both call a bot.
     for (text, called) in [
-        ("@Security hello", json!([])),
-        ("@sec hello", json!(["sec"])),
+        ("@Sec hello", json!(["sec"])),
+        (&*shown, json!(["sec"])),
+        ("sec hello", json!([])),
     ] {
         let body = json!({ "text": text, "dry_run": true });
         let (status, got) = server.post(&format!("/api/ui/rooms/{id}/post"), &body);
