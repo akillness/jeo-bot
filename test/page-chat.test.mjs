@@ -344,6 +344,30 @@ test("the line above the field counts what cannot be seen, and leads to it", () 
   assert.deepEqual(looked, ["here 2", "bot:tok turn:7", "activity"]);
 });
 
+test("a group that could not be loaded stays open and is asked for again", async () => {
+  const answers = [];
+  const asked = [];
+  const state = { selectedBot: "tok", rooms: [], sessions: [], roomFetchSeq: 0, roomDetailLoadingId: null, activeRoomDetail: null };
+  const { page } = pageParts([...BASICS, "leaveRoom", "reloadActiveRoom", "loadRoomDetail", "groupNotLoaded", "isGroupFailed", "currentChatKey", "chatKey"], {
+    state, getActiveSession: () => null, apiFetch: async (path) => { asked.push(path); return answers.shift(); }, markDirty: () => {}, flushRender: () => {}, showHistory: () => {},
+    showToast: () => { throw new Error("the page says it itself"); }
+  });
+  const detail = { room: { id: "r1" }, messages: [], handoffs: [] };
+  answers.push({ ok: false, status: 500, data: {} }, { ok: true, status: 200, data: detail });
+  await page.loadRoomDetail("r1");
+  assert.equal(page.isGroupFailed(), true);
+  assert.equal(page.currentChatKey(), "room:r1", "the next message does not go to another chat");
+  const again = page.reloadActiveRoom();
+  assert.equal(page.isGroupFailed(), false, "it is loading");
+  await again;
+  assert.equal(state.activeRoomDetail, detail);
+  assert.deepEqual(asked, ["/api/ui/rooms/r1", "/api/ui/rooms/r1"]);
+  page.leaveRoom();
+  assert.equal(page.currentChatKey(), "bot:tok");
+  await page.reloadActiveRoom();
+  assert.equal(asked.length, 2, "a group that was left is not asked for");
+});
+
 test("the time stands once for messages less than ten minutes apart, and at every new day", () => {
   const { page } = pageParts(["needsTime"], {});
   const at = (day, hour, minute) => new Date(2026, 0, day, hour, minute).toISOString();
