@@ -7801,9 +7801,43 @@ fn build_bots_list_json(home: &BotHome, ui_state: &UiServerState) -> Vec<Value> 
     build_bots_list_json_with_context(home, ui_state, &bots, router_cfg.as_ref(), &memory_counts)
 }
 
+/// `clean` in one line of at most `ROOM_LINE_CHARS` characters.
+fn room_line(clean: &str) -> String {
+    let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = line.chars().take(ROOM_LINE_CHARS + 1).collect();
+    if chars.len() <= ROOM_LINE_CHARS {
+        return line;
+    }
+    let last = ROOM_LINE_CHARS - 1;
+    let end = (last - 20..=last)
+        .rev()
+        .find(|&end| !continues_sign(chars[end - 1], chars[end]))
+        .unwrap_or(last);
+    chars[..end].iter().collect::<String>() + "…"
+}
+
+/// Whether `next` is a part of the sign that `before` belongs to. A Korean syllable from a file
+/// name on a Mac has up to three parts, and a flag, a family or a skin colour has several, too.
+/// Cut in between, another syllable or another picture would be left.
+fn continues_sign(before: char, next: char) -> bool {
+    let half_flag = |c| matches!(c, '\u{1F1E6}'..='\u{1F1FF}');
+    before == '\u{200D}'
+        || (half_flag(before) && half_flag(next))
+        || matches!(
+            next,
+            '\u{0300}'..='\u{036F}'
+                | '\u{1160}'..='\u{11FF}'
+                | '\u{200C}'
+                | '\u{200D}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{1F3FB}'..='\u{1F3FF}'
+        )
+}
+
 /// The newest message of each of `newest` for the list of chats, by room: one line, cleaned like
-/// the messages of `GET /api/ui/rooms/<id>`. It is cut last, or half a secret or half a folder
-/// could be left, which nobody recognizes any more.
+/// the messages of `GET /api/ui/rooms/<id>`. Cleaned first: in the line or behind its cut, half a
+/// secret, half a folder or a folder with other spaces could be left, which nobody recognizes.
 fn build_last_messages_json(
     home: &BotHome,
     newest: Vec<RoomMessage>,
@@ -7812,23 +7846,12 @@ fn build_last_messages_json(
     if newest.is_empty() {
         return BTreeMap::new();
     }
-    let lines: Vec<String> = newest
-        .iter()
-        .map(|m| {
-            let clean = sanitize_and_redact_text(&m.text, active_token);
-            clean.split_whitespace().collect::<Vec<_>>().join(" ")
-        })
-        .collect();
-    // All rooms at once, because this reads the settings of every bot.
-    let lines = reader::without_folders(home, &lines.join("\n"));
+    let without_folders = reader::folder_scrubber(home);
     newest
         .into_iter()
-        .zip(lines.split('\n'))
-        .map(|(m, line)| {
-            let text = match line.char_indices().nth(ROOM_LINE_CHARS) {
-                Some(_) => line.chars().take(ROOM_LINE_CHARS - 1).collect::<String>() + "…",
-                None => line.to_string(),
-            };
+        .map(|m| {
+            let clean = without_folders(&sanitize_and_redact_text(&m.text, active_token));
+            let text = room_line(&clean);
             let last = json!({ "sender": m.sender, "text": text, "created_at": m.created_at });
             (m.room_id, last)
         })

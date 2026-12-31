@@ -294,6 +294,8 @@ fn a_wrong_request_for_a_conversation_is_refused_with_its_reason() {
             &format!("conversation={of_sec}&limit=many"),
             "invalid_limit",
         ),
+        (&format!("conversation={of_sec}&limit=-1"), "invalid_limit"),
+        (&format!("conversation={of_sec}&limit=1.5"), "invalid_limit"),
     ] {
         let (status, body) = s.get(&format!("/api/ui/tasks?{query}"));
         assert_eq!(
@@ -412,6 +414,40 @@ fn a_group_says_its_newest_message_in_one_clean_line() {
         let shown = s.ok("/api/ui/orch").to_string();
         let start: String = hidden.chars().take(12).collect();
         assert!(!shown.contains(&start), "{shown}");
+    }
+    // A folder is known by its name with all its spaces.
+    let mut nubi = s.home.load_bot("nubi").unwrap();
+    nubi.coding_workspace = Some("/srv/mina  kim/app".into());
+    s.home.save_bot(&nubi).unwrap();
+    say("read /srv/mina  kim/app/a.txt\nplease");
+    assert_eq!(last_in_list(&busy)["text"], "read .../app/a.txt please");
+}
+
+#[test]
+fn the_line_of_a_group_ends_between_two_signs() {
+    // A Korean syllable from a file name on a Mac: 히 without its last part is another one.
+    let hih = "\u{1112}\u{1175}\u{11C2}";
+    for sign in [
+        hih,
+        "👩\u{200D}👩\u{200D}👧",
+        "🇰🇷",
+        "👍🏽",
+        "❤\u{FE0F}",
+        "e\u{0301}",
+    ] {
+        let parts = sign.chars().count();
+        for inside in 1..parts {
+            let before = "x".repeat(ROOM_LINE_CHARS - 1 - inside);
+            let line = room_line(&format!("{before}{sign} and more"));
+            assert_eq!(line, before + "…", "{sign:?} cut after {inside}");
+        }
+        let before = "x".repeat(ROOM_LINE_CHARS - 1 - parts);
+        let whole = room_line(&format!("{before}{sign} and more"));
+        assert_eq!(whole, format!("{before}{sign}…"));
+    }
+    // Nothing but flags, or a sign without an end, is cut anywhere.
+    for endless in ["🇰".repeat(300), format!("a{}", "\u{0301}".repeat(300))] {
+        assert_eq!(room_line(&endless).chars().count(), ROOM_LINE_CHARS);
     }
 }
 
