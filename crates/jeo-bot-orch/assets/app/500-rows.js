@@ -81,7 +81,7 @@
       aboutLastErr: "Last error: {text}",
       aboutPollOnce: "Look for new messages now",
       aboutThread: "Conversation for one thread",
-      aboutCounts: "{polls} looks · {seen} messages · {done} handled · {answers} answers · {errors} errors",
+      aboutCounts: "Checks: {polls} · Messages: {seen} · Handled: {done} · Answers: {answers} · Errors: {errors}",
       aboutLog: "Events and log",
       aboutMention: "Answers only messages with an @mention",
       aboutChannelId: "Channel ID: {id}",

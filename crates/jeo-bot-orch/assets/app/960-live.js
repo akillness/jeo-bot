@@ -263,6 +263,7 @@
   /* "Try now", the network is back, or the page is seen again: at once, without waiting for the next try. */
   function connectNow() {
     Object.assign(net, { attempt: 0, probed: false, heard: false });
+    if (!isPhoneOffline()) dropToast(deviceText("phoneNoNet"));
     if (state.authenticated) connectSse();
     else if (net.starting) { forgetLoss(); bootstrapSession(); }
   }
@@ -311,8 +312,7 @@
 
   function keepUnsure(message) {
     net.unsure = net.unsure.concat(message);
-    // More important than a question of the page that found nobody.
-    dropToast(t("phoneNoAnswer"));
+    setSendNote(message.key, "phoneMaybeSent");
   }
 
   /* The server shows a message a little otherwise than it was typed: addresses and folders are masked,
@@ -345,17 +345,16 @@
   /* Each message is looked for in its own conversation. The warning goes when all of them are there. */
   async function findUnsure() {
     if (net.unsure.length === 0) return;
-    const found = await Promise.all(net.unsure.map(async function (message) {
+    await Promise.all(net.unsure.map(async function (message) {
       const arrived = await hasArrived(message);
-      if (arrived === null || net.unsure.indexOf(message) < 0) return false;
+      if (arrived === null || net.unsure.indexOf(message) < 0) return;
       net.unsure = net.unsure.filter(function (other) { return other !== message; });
-      if (!arrived) return false;
+      if (!arrived) return;
+      setSendNote(message.key, "");
       // Meanwhile something else may have been typed.
       const typed = safeStr(state.draftKey === message.key ? dom.promptInput.value : draftOf(message.key).text);
       if (typed.trim() === message.text) clearSent(message.key, typed);
-      return true;
     }));
-    if (found.every(Boolean)) dropToast(t("phoneMaybeSent"));
   }
 
   /* Takes a short message away, also one that waits for its turn. */

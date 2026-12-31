@@ -196,6 +196,7 @@
       renderPopupHead(true);
       dom.popupBody.scrollTop = open.scroll;
     }
+    placeConnectionLine();
     renderPopupFoot();
     onPageDrawn();
     syncModalInert();

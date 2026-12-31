@@ -178,7 +178,9 @@
     if (!name) return;
     const payload = {
       name: name,
-      access_mode: dom.botCreateAccess.value || "readonly"
+      access_mode: dom.botCreateAccess.value || "readonly",
+      // The language of its first character text.
+      lang: state.lang
     };
     const slug = dom.botCreateSlug.value.trim();
     const desc = dom.botCreateDesc.value.trim();
@@ -238,7 +240,7 @@
   function teamLossText(slug) {
     const live = teamUi.live || {};
     const runs = (live.led_runs || {})[slug];
-    const out = live.enabled && live.host_slug === slug ? [t("botRemoveHost")] : [];
+    const out = live.enabled && live.host_slug === slug ? [t("botRemoveHost")] : (isInTeam(slug) ? [t("botRemoveMember")] : []);
     if (runs > 0) out.push(tf(runs === 1 ? "botRemoveRun" : "botRemoveRuns", { n: runs }));
     return out.join(" ");
   }
@@ -502,7 +504,10 @@
       body: body
     });
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return false; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return false; }
+    if (!res.ok) {
+      if (!res.unsure) showToast(extractErrMsg(res.data, res.status), "error");
+      return false;
+    }
     warnIfNobodyCalled(roomId, res.data);
     await reloadActiveRoom();
     loadOrch({ force: true });

@@ -53,10 +53,15 @@ pub(super) const NO_PUBLIC_ADDRESS: &str = "This request came through a tunnel o
 
 /// What somebody gets who may not open the page of phone access. It is the only 403 without JSON;
 /// the page of a paired phone knows by that what happened.
+/// Without the viewport line a phone shows it in tiny letters.
 const PRIVATE_PAGE: &str = "\
-This page is private. If it is yours: open the Tailscale app on this device and sign in
-with the account that your computer uses.
-비공개 페이지입니다. 내 페이지라면 이 기기의 Tailscale 앱에서 컴퓨터와 같은 계정으로 로그인하세요.
+<!doctype html>
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<title>Private page</title>
+<p>This page is private. If it is yours: open the Tailscale app on this device and sign in
+with the account that your computer uses.</p>
+<p lang=\"ko\">비공개 페이지입니다. 내 페이지라면 이 기기의 Tailscale 앱에서 컴퓨터와 같은 계정으로 로그인하세요.</p>
 ";
 
 /// When a file was written and how long it is. Every save makes another one.
@@ -276,8 +281,8 @@ pub(crate) fn refuse_visitor(
     headers: &BTreeMap<String, String>,
     drain_deadline: Duration,
 ) -> Result<(), std::io::Error> {
-    let text = "text/plain; charset=utf-8";
-    write_ui_bytes(stream, 403, "Forbidden", text, PRIVATE_PAGE.as_bytes(), &[])?;
+    let html = "text/html; charset=utf-8";
+    write_ui_bytes(stream, 403, "Forbidden", html, PRIVATE_PAGE.as_bytes(), &[])?;
     // Closing a connection with something unread in it can take the answer away from Tailscale,
     // and the phone would be told that JeoBts is not running.
     if parse_content_length(headers) != Ok(0) {

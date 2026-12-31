@@ -284,6 +284,8 @@
     dom.olderBtn.addEventListener("click", function () { tryHistoryAgain(currentChatKey()); });
     dom.promptInput.addEventListener("input", function () {
       keepDraft(state.draftKey, { text: dom.promptInput.value });
+      // Another text is another message.
+      if (sendNotes.get(state.draftKey) === "phoneMaybeSent") setSendNote(state.draftKey, "");
       fitPromptInput();
     });
   }

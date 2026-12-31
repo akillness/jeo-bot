@@ -176,7 +176,7 @@
     fresh: { post: false, team: false, reply: null }
   };
   const chosenIn = new Map();
-  // Why the message of a chat is not sent yet: the key of a text.
+  // Why the message of a chat is not sent yet, or that nobody knows whether it was: the key of a text.
   const sendNotes = new Map();
 
   function choicesOf(key) {
@@ -336,7 +336,8 @@
     const line = el("div", "send-note" + (failed ? " is-bad" : ""));
     line.setAttribute("role", failed ? "alert" : "status");
     line.appendChild(el("span", "send-note-text", t(key)));
-    if (failed) line.appendChild(makeButton("send-retry", "btn-ghost btn-sm", t("tryAgain"), loadForSending));
+    // What may have arrived is looked for by itself, and sent again only by the owner.
+    if (failed && key !== "phoneMaybeSent") line.appendChild(makeButton("send-retry", "btn-ghost btn-sm", t("tryAgain"), loadForSending));
     return line;
   }
 

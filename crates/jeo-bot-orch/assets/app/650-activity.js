@@ -344,6 +344,7 @@
       setAdvisory: "Assist",
       setEnforce: "Strict",
       loadAgain: "Load again",
+      loadedAgain: "Everything is up to date.",
       lookTheme: "Colours",
       lookLayout: "Layout",
       lookLang: "Language",
@@ -705,6 +706,7 @@
       setAdvisory: "돕기",
       setEnforce: "엄격하게",
       loadAgain: "다시 불러오기",
+      loadedAgain: "최신 상태입니다.",
       lookTheme: "색",
       lookLayout: "간격",
       lookLang: "언어",
@@ -806,11 +808,16 @@
     return hay.indexOf(q) >= 0;
   }
 
+  /* Work of the team belongs to the bot that leads it. */
+  function runsOfBot() {
+    return teamRunList().filter(function (run) { return run.host_slug === state.selectedBot; });
+  }
+
   /* What the list "Show" offers: value, name, number. The numbers count all tasks of the server. How many
      a single bot has is only known when all of them are here: `true` says that there are more. */
   function activityChoices() {
     const c = state.counts;
-    const mine = activityTasks().filter(function (task) { return task.bot_slug === state.selectedBot; }).length;
+    const mine = activityTasks().filter(function (task) { return task.bot_slug === state.selectedBot; }).length + runsOfBot().length;
     const whole = state.tasksById.size >= countAllTasks() || (state.filter === "bot" && olderTasks.of === shownTasks() && olderTasks.whole);
     return [
       ["all", t("actAll"), countAllTasks()],
@@ -940,9 +947,14 @@
   function renderTaskRowsOnly() {
     const team = state.filter === "team";
     const sorted = activityTasks();
-    const shown = team ? teamRunList().filter(matchesRunSearch) : sorted.filter(function (task) { return matchesFilter(task) && matchesSearch(task); });
+    const runs = team ? teamRunList() : (state.filter === "bot" ? runsOfBot() : []);
+    const tasks = team ? [] : sorted.filter(function (task) { return matchesFilter(task) && matchesSearch(task); });
     const searching = Boolean(state.searchQuery.trim());
-    const rows = shown.map(function (item) { return team ? { run: item } : { task: item }; });
+    const rows = tasks.map(function (task) { return { task: task, at: task.created_at }; });
+    runs.filter(matchesRunSearch).forEach(function (run) {
+      const at = rows.findIndex(function (row) { return row.at < run.created_at; });
+      rows.splice(at < 0 ? rows.length : at, 0, { run: run, at: run.created_at });
+    });
     const note = team || !isShownCut(sorted) ? "" : t({ loading: "detLoading", failed: "actMissing" }[olderTasks.state] || (searching ? "actSearched" : "actNewest"));
     if (rows.length > 0) {
       if (note) rows.push({ note: note });

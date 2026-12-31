@@ -24,6 +24,9 @@ test("the first steps show what is left, lead there and can be hidden", () => {
     openChatWith: (slug) => opened.push(slug), flushRender: () => page.renderStartSteps()
   });
   const box = dom.startSteps;
+  page.renderStartSteps();
+  assert.equal(box.hidden, true, "step 1 would look open until the list of AIs is here");
+  state.agents = { agents: [] };
   const done = () => box.all((n) => n.tag === "li").map((n) => n.className.includes("is-done"));
 
   page.renderStartSteps();
@@ -77,11 +80,6 @@ test("the first steps show what is left, lead there and can be hidden", () => {
   page.renderStartSteps();
   assert.deepEqual(done(), [true, true, false]);
   state.tasksById.set(9, real);
-  state.agents = null;
-  page.renderStartSteps();
-  assert.equal(box.hidden, true, "no flash before the list of AIs is here");
-  assert.equal(store.steps, undefined);
-  state.agents = { agents: [{ agent: "codex", logged_in: true }] };
   page.renderStartSteps();
   assert.equal(box.hidden, true, "all three are done");
   teamUi.live.enabled = false;
@@ -331,7 +329,7 @@ test("a message from a channel does not stand on the side of the owner", () => {
 test("a test run is marked, alone and in a group, and a real answer stays as it is", () => {
   const { page, texts } = pageParts([
     ...BASICS, "buildTaskAnswer", "isTestLine", "isTestOnly", "stateWord", "buildReason", "makeErrorNote", "noAiKeys", "connectAiButton", "stopReason", "makeDots",
-    "buildRoomMessage", "buildTeamAnswer", "buildTeamLine", "buildTeamWork", "checkOf", "unique"
+    "buildRoomMessage", "buildTeamAnswer", "buildTeamLine", "buildTeamWork", "checkOf", "unique", "spokenText"
   ], {
     state: { lang: "en", isOwner: true, pendingCancel: new Set() }, buildSaid: (_slug, _at, nodes) => nodes.at(-1), botName: (slug) => slug,
     makeSvgIcon: () => new FakeNode("svg"), makeBotAvatar: () => new FakeNode("span"), openAiSetup: () => {}, teamUi: { busy: new Set(), cancelAsk: null },
@@ -346,6 +344,9 @@ test("a test run is marked, alone and in a group, and a real answer stays as it 
   assert.deepEqual(words(page.buildTaskAnswer({ ...task, dry_run: false, result_text: "[dry-run: what is it?]" })), [["msg-body", "[dry-run: what is it?]"]]);
   assert.deepEqual(words(page.buildRoomMessage({ sender: "ops", text: task.result_text })), [["msg-word", texts.testDone]]);
   assert.deepEqual(words(page.buildRoomMessage({ sender: "ops", text: "Hello" })), [["msg-body", "Hello"]]);
+  assert.deepEqual(words(page.buildRoomMessage({ slug: "ops", handoff: "h", stopped: true, error: "" })), [["msg-word", texts.stStopped]], "a stopped bot does not go away without a word");
+  // The button "..." reads what the bubble shows.
+  assert.deepEqual([page.spokenText(task.result_text, "ops"), page.spokenText("Hello", "ops"), page.spokenText(null, "ops")], [texts.testDone, "Hello", ""]);
 
   // Not only at the end: a test that works, was stopped or failed says so as well.
   for (const [name, key] of [["queued", "stWaiting"], ["running", "stWorking"], ["cancelled", "stStopped"], ["failed", "stFailed"]]) {
@@ -641,6 +642,22 @@ test("an answer or a stop asks for no new count, and the reason is the same in b
     await page.confirmTask(4, 0);
     await page.cancelTask(4);
     assert.deepEqual(sent.map((body) => ({ ...body })), [{ choice_index: 0 }, { reason: "cancelled from Web UI" }]);
+  }
+});
+
+test("a question that somebody answered elsewhere is told in plain words that go away again", async () => {
+  for (const lang of ["en", "ko"]) {
+    const toasts = [];
+    let error = "";
+    const { page, texts } = pageParts([...BASICS, ...GONE, "confirmTask"], {
+      state: { pendingConfirm: new Set(), selectedTaskId: null, tasksById: new Map() }, showToast: (...toast) => toasts.push(toast),
+      apiFetch: async () => ({ ok: false, status: 409, data: { error } }), extractErrMsg: (data) => data.error
+    }, lang);
+    for (error of ["task 18 is in state 'cancelled', expected 'needs_confirm'", "task 18 was already confirmed or transitioned"]) await page.confirmTask(18, 0);
+    assert.deepEqual(toasts.splice(0), [[texts.confirmLate, "warn"], [texts.confirmLate, "warn"]]);
+    error = "task queue depth limit reached (64/64)";
+    await page.confirmTask(18, 0);
+    assert.deepEqual(toasts, [[error, "error"]], "that one can be answered again");
   }
 });
 

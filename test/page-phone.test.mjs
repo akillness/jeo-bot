@@ -86,6 +86,13 @@ test("every state of phone access has a title, a sentence and a next step in bot
       assert.deepEqual(pressed, presses[view] ?? [], view);
       if (!pressed.length && !["fixed", "unsafe_forward"].includes(view)) assert.ok(box.textContent.includes(texts.phoneGoesOn), view);
     }
+    // Who can open the address, told as it will be: with devices on an address that Tailscale has already, everybody of the network.
+    const said = (more) => {
+      const box = new FakeNode("div");
+      page.phoneStep("ready", { ...data, ...more }, page.phoneVars(), (_key, _sig, build) => box.appendChild(build()));
+      return box.textContent.includes(texts.phone_ready_text) ? "mine" : (box.textContent.includes(texts.phone_ready_all) ? "all" : "");
+    };
+    assert.deepEqual([said({}), said({ adopt: true, devices: 0 }), said({ adopt: true, devices: 1 }), said({ devices: 1 }), said({ only_me_possible: false })], ["mine", "mine", "all", "mine", "all"]);
     // An error of Tailscale and no answer of Tailscale have the same title.
     assert.equal(seen.size, states.length - 3);
     for (const view of ["on", "working", "stopping", "phone_missing", "connected"]) assert.ok(texts[`phone_${view}_title`], view);
@@ -271,7 +278,7 @@ test("a question without an answer ends after 8 seconds, a message is sent once 
   const checked = [];
   const { page, texts } = pageParts([...BASICS, "apiFetch", "giveUpChanges"], {
     ...clock.world, ...LIMITS, openChanges: new Map(), state: { authenticated: true }, isPhoneOffline: () => false, readCsrfToken: () => "token",
-    fetch: (path, options) => new Promise((_done, fail) => { sent.push([options.method, path]); options.signal.addEventListener("abort", () => fail(new Error("aborted"))); }),
+    fetch: (path, options) => new Promise((_done, fail) => { sent.push([options.method, path, options.headers]); options.signal.addEventListener("abort", () => fail(new Error("aborted"))); }),
     sentMessage: (path, body) => ({ key: "bot:memo", text: body.prompt }), keepUnsure: (message) => unsure.push(message.text),
     checkConnection: (stop) => checked.push([Boolean(stop), clock.now - 1_000_000]), deviceText: (key) => texts[key]
   });
@@ -293,10 +300,37 @@ test("a question without an answer ends after 8 seconds, a message is sent once 
   assert.equal(message.at, null, "a change may take minutes");
   page.giveUpChanges();
   await clock.pass(0);
-  assert.deepEqual([message.res.status, message.res.data.error], [0, texts.phoneMaybeSent]);
+  assert.deepEqual([message.res.status, message.res.data.error, message.res.unsure], [0, texts.phoneMaybeSent, true]);
   assert.deepEqual(unsure, ["Remember the milk"]);
   await clock.pass(300_000);
-  assert.deepEqual(sent.filter(([method]) => method === "POST"), [["POST", "/api/ui/tasks"]]);
+  assert.deepEqual(sent.filter(([method]) => method === "POST").map(([method, path]) => [method, path]), [["POST", "/api/ui/tasks"]]);
+  // The browser itself may repeat it when the connection is cut. The server knows it by its id.
+  page.apiFetch("/api/ui/tasks", { method: "POST", body: { prompt: "Remember the milk" } });
+  const ids = sent.map(([method, , headers]) => [method, headers["X-Jeo-Once"]]);
+  assert.ok(ids.every(([method, id]) => (method === "GET" ? id === undefined : /^[a-z0-9]{8,64}$/.test(id))), ids.join());
+  assert.equal(new Set(ids.filter(([method]) => method === "POST").map(([, id]) => id)).size, 2, "a second tap is another message");
+});
+
+test("a lost connection is told where a phone shows something: over the chat, the list or a page", () => {
+  const connectionLine = { name: "line" };
+  const state = { page: "", drawerOpen: false };
+  const connection = { state: "no_computer", shown: true };
+  let narrow = true;
+  let at = "topbar-title";
+  const head = (id) => ({ closest: () => ({ get nextElementSibling() { return at === id ? connectionLine : null; }, after: () => { at = id; } }) });
+  const { page } = pageParts(["placeConnectionLine"], {
+    dom: { connectionLine }, state, connection, isNarrow: () => narrow, byId: head, PAGES: { activity: { size: "page" }, plus: { size: "menu" } }
+  });
+  const place = (more) => { Object.assign(state, { page: "", drawerOpen: false }, more); page.placeConnectionLine(); return at; };
+  assert.equal(place({}), "topbar-title");
+  assert.equal(place({ drawerOpen: true }), "list-title");
+  assert.equal(place({ drawerOpen: true, page: "activity" }), "popup-title");
+  assert.equal(place({ page: "plus" }), "topbar-title", "a small menu leaves the chat in sight");
+  narrow = false;
+  assert.equal(place({ page: "activity" }), "topbar-title");
+  narrow = true;
+  connection.shown = false;
+  assert.equal(place({ page: "activity" }), "topbar-title", "nothing else is worth a line there");
 });
 
 test("a message whose answer was lost leaves the field only when it is in the conversation", async () => {
@@ -311,15 +345,15 @@ test("a message whose answer was lost leaves the field only when it is in the co
     const message = { key: "bot:memo", text, task: 4, runs: new Set() };
     const net = { unsure: [message] };
     const gone = [];
-    const dropped = [];
-    const { page, texts } = pageParts([...BASICS, "findUnsure", "hasArrived", "isSameText", "safeStr"], {
-      net, state: { draftKey: "bot:memo" }, dom: { promptInput: { value: text } }, clearSent: (key) => gone.push(key), dropToast: (one) => dropped.push(one),
+    const notes = new Map([["bot:memo", "phoneMaybeSent"]]);
+    const { page } = pageParts([...BASICS, "findUnsure", "hasArrived", "isSameText", "safeStr"], {
+      net, state: { draftKey: "bot:memo" }, dom: { promptInput: { value: text } }, clearSent: (key) => gone.push(key), setSendNote: (key, note) => notes.set(key, note),
       CUT_TEXT_CHARS: pageConst("CUT_TEXT_CHARS"),
       loadConversation: async () => ({ state: "ready", runs: new Map(), tasks: new Map([[4, { id: 4, prompt: text }], [5, { id: 5, prompt: shown }]]) }),
       apiFetch: () => assert.fail("nothing is sent")
     });
     await page.findUnsure();
-    assert.deepEqual([gone, net.unsure, dropped], [arrived ? ["bot:memo"] : [], [], arrived ? [texts.phoneMaybeSent] : []], shown);
+    assert.deepEqual([gone, net.unsure, notes.get("bot:memo")], [arrived ? ["bot:memo"] : [], [], arrived ? "" : "phoneMaybeSent"], shown);
   }
 });
 
@@ -327,17 +361,17 @@ test("two messages whose answers were lost are looked for in their own chats", a
   const net = { unsure: [] };
   const drafts = { "bot:tok": { text: "First" }, "bot:pixel": { text: "Second" } };
   const gone = [];
-  const dropped = [];
-  const { page, texts } = pageParts([...BASICS, "keepUnsure", "findUnsure", "hasArrived", "isSameText", "safeStr"], {
+  const notes = [];
+  const { page } = pageParts([...BASICS, "keepUnsure", "findUnsure", "hasArrived", "isSameText", "safeStr"], {
     net, state: { draftKey: "bot:memo" }, dom: { promptInput: { value: "" } }, draftOf: (key) => drafts[key], clearSent: (key) => gone.push(key),
-    dropToast: (one) => dropped.push(one), CUT_TEXT_CHARS: pageConst("CUT_TEXT_CHARS"), apiFetch: () => assert.fail("nothing is sent"),
+    setSendNote: (...one) => notes.push(one), CUT_TEXT_CHARS: pageConst("CUT_TEXT_CHARS"), apiFetch: () => assert.fail("nothing is sent"),
     loadConversation: async (key) => ({ state: "ready", runs: new Map(), tasks: new Map(key === "bot:tok" ? [[5, { id: 5, prompt: "First" }]] : []) })
   });
   page.keepUnsure({ key: "bot:tok", text: "First", task: 4, runs: new Set() });
   page.keepUnsure({ key: "bot:pixel", text: "Second", task: 4, runs: new Set() });
-  assert.deepEqual(dropped.splice(0), [texts.phoneNoAnswer, texts.phoneNoAnswer], "the warning must not wait behind a smaller one");
+  assert.deepEqual(notes.splice(0), [["bot:tok", "phoneMaybeSent"], ["bot:pixel", "phoneMaybeSent"]], "each chat has its own warning");
   await page.findUnsure();
-  assert.deepEqual([gone, net.unsure, dropped], [["bot:tok"], [], []], "the warning stays for the one that is not there");
+  assert.deepEqual([gone, net.unsure, notes], [["bot:tok"], [], [["bot:tok", ""]]], "the warning stays for the one that is not there");
 });
 
 test("a stream that ends as soon as it is open is asked for less and less, a refused one is no silence", async () => {

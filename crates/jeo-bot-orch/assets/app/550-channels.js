@@ -5,9 +5,11 @@
       return JSON.stringify([state.lang, state.isOwner, ch && [ch.name, ch.kind, ch.bot_slug, channelWord(ch), botName(ch.bot_slug)]]);
     }, function (ch) { return ch ? buildChannelRow(ch) : el("p", "empty-state", t("channelsEmpty")); });
     const hosting = hostingUi.data;
-    reconcileChildren(dom.ingressBanner, [hosting], function () { return "addresses"; }, function () {
+    const canKeep = state.channels.length > 0 && Boolean(hosting && hosting.can_manage);
+    reconcileChildren(dom.ingressBanner, canKeep ? ["again", "addresses"] : ["addresses"], function (name) { return name; }, function (name) {
+      if (name === "again") return JSON.stringify([state.lang, hosting.config.resume_channels, hostingUi.tries]);
       return JSON.stringify([state.lang, state.isOwner, hosting && hosting.public_origin, state.ingressPaths]);
-    }, buildIngress);
+    }, function (name) { return name === "again" ? makeKeepSwitch("resume_channels", "hostChannels") : buildIngress(hosting); });
   }
 
   function buildChannelRow(ch) {

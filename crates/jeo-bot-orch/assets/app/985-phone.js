@@ -43,7 +43,7 @@
       phone_other_address_do: "Change to Tailscale",
       phone_other_address_keep: "Keep it and show the code",
       phone_fixed_title: "The address was set at the start",
-      phone_fixed_text: "JeoBts was started with --public-origin {other}. Start it without that to use this button.",
+      phone_fixed_text: "JeoBts was started with --public-origin {other}. Start it without that to connect your phone here.",
       phone_working_title: "Making the address…",
       phone_working_text: "This takes a few seconds.",
       phone_stopping_title: "Switching off…",
@@ -221,7 +221,7 @@
       phone_other_address_do: "Tailscale로 바꾸기",
       phone_other_address_keep: "그대로 두고 코드 보기",
       phone_fixed_title: "시작할 때 주소가 정해졌습니다",
-      phone_fixed_text: "JeoBts가 --public-origin {other}로 시작되었습니다. 이 버튼을 쓰려면 그 옵션 없이 다시 시작하세요.",
+      phone_fixed_text: "JeoBts가 --public-origin {other}로 시작되었습니다. 휴대폰을 여기서 연결하려면 그 옵션 없이 다시 시작하세요.",
       phone_working_title: "주소를 만드는 중…",
       phone_working_text: "몇 초 걸립니다.",
       phone_stopping_title: "끄는 중…",
@@ -422,11 +422,20 @@
     return ex.dry_run ? ["test", t("testMode")] : null;
   }
 
+  /* On a phone the list and the pages cover the chat, so a lost connection is told there. */
+  function placeConnectionLine() {
+    const covers = isNarrow() && connection.state && connection.shown;
+    const page = state.page && PAGES[state.page].size !== "menu";
+    const head = byId(covers && page ? "popup-title" : (covers && state.drawerOpen ? "list-title" : "topbar-title")).closest("header");
+    if (head.nextElementSibling !== dom.connectionLine) head.after(dom.connectionLine);
+  }
+
   function renderConnectionLine() {
     // Nothing was loaded yet: the sentence stands in the middle of the empty page.
     if (net.starting && connection.shown && !(signIn.screen === "connecting" && connection.state === "lost")) showSignIn("wait");
     const box = dom.connectionLine;
     const note = connectionNote();
+    placeConnectionLine();
     // A question that failed for the same reason has said it already.
     if (note && note[0] === "lost") dropToast(note[1]);
     const sig = note ? note.slice(0, 3).join("|") : "";
@@ -743,7 +752,9 @@
     addLeft(add);
     // On Linux a command does it; elsewhere there is an app with a menu.
     const runs = ["not_running", "off"].indexOf(view) >= 0 && data.command;
-    const text = runs ? "phoneRunThis" : (view === "ready" && !data.only_me_possible ? "phone_ready_all" : "phone_" + view + "_text");
+    // An address that Tailscale has already, with devices on it, is taken over without "Only my Tailscale account".
+    const forAll = view === "ready" && (!data.only_me_possible || (data.adopt && data.devices > 0));
+    const text = runs ? "phoneRunThis" : (forAll ? "phone_ready_all" : "phone_" + view + "_text");
     const said = view === "failed" && !data.message ? "phone_timeout_text" : text;
     const tip = PHONE_I18N.en["phone_" + view + "_tip"] ? "phone_" + view + "_tip" : "";
     add("text", view + said + JSON.stringify(vars), function () { return phoneLine(said, vars, tip); });
@@ -922,7 +933,8 @@
     if (devices.length > 0) {
       add("devices", hostingUi.revokeAsk + JSON.stringify(devices), function () { return hostingPart("phoneDevices", [buildDeviceList(devices)]); });
     }
-    add("other", "", function () { return makeLinkList([makeLinkRow("phone:other", t("phoneOther"), "", openOtherWays)]); });
+    // Without a free port it is the button of the page.
+    if (view !== "no_port") add("other", "", function () { return makeLinkList([makeLinkRow("phone:other", t("phoneOther"), "", openOtherWays)]); });
     if (isOn) add("off", phoneUi.askOff, buildPhoneOff);
   }
 

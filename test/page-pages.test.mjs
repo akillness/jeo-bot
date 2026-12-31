@@ -72,7 +72,7 @@ function pageEntry(name, world) {
 
 const ROWS = [
   ...BASICS, ...LISTS, "renderTaskRowsOnly", "taskRowTexts", "taskRowSig", "buildActivityRow", "buildTaskRow", "makeStopButton", "makeRowNote", "renderTasksKpiBar",
-  "activityChoices", "matchesFilter", "matchesSearch", "taskTitle", "isTeamTask", "isTerminalState", "activityTasks", "shownTasks", "countAllTasks", "isShownCut",
+  "activityChoices", "runsOfBot", "runRowTexts", "runRowSig", "buildRunRow", "matchesRunSearch", "matchesFilter", "matchesSearch", "taskTitle", "isTeamTask", "isTerminalState", "activityTasks", "shownTasks", "countAllTasks", "isShownCut",
   "loadOlderTasks"
 ];
 function activity(tasks, more) {
@@ -160,6 +160,18 @@ test("older tasks than the page holds are asked for when they are to be shown", 
   state.searchQuery = "nothing like that";
   page.renderTaskRowsOnly();
   assert.equal(dom.taskList.textContent, `${texts.actNothing} ${texts.actSearched}`, "the older ones were not searched");
+});
+
+test("work of the team counts for the bot that leads it", () => {
+  const at = (id, day, more) => ({ id, created_at: `2026-01-0${day}T00:00:00Z`, ...more });
+  const run = (id, day, slug) => at(id, day, { host_slug: slug, request: `Run ${id}`, state: "done", items: [] });
+  const { state, dom, page } = activity([at(3, 3, { bot_slug: "nubi", state: "done", prompt: "x" }), at(1, 1, { bot_slug: "nubi", state: "done", prompt: "y" })], {
+    teamRunList: () => [run("c", 4, "nubi"), run("b", 2, "nubi"), run("a", 2, "tok")], runWaits: () => false, isRunOpen: () => false, knownText: () => ""
+  });
+  state.filter = "bot";
+  page.renderTaskRowsOnly();
+  assert.deepEqual(dom.taskList.children.map((row) => row.getAttribute("data-action")), ["run-row:c", "task:3", "run-row:b", "task:1"], "the newest first");
+  assert.equal(page.activityChoices()[6][2], 4);
 });
 
 test("a search knows how a task stands, in the words of the page", () => {

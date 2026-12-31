@@ -1445,7 +1445,7 @@
 
     const actions = el("div", "creator-actions");
     if (seen && seen.paused) actions.appendChild(resumeButton(act + "resume", slug, "fold:member:" + slug));
-    actions.appendChild(makeButton(act + "edit", "btn-ghost btn-sm", t("teamEditBot") + (hasBotEdits(slug) ? " · " + t("notSaved") : ""), function () { openBotEditor(slug); }));
+    actions.appendChild(makeButton(act + "edit", "btn-ghost btn-sm", t(state.isOwner ? "teamEditBot" : "teamLookBot") + (hasBotEdits(slug) ? " · " + t("notSaved") : ""), function () { openBotEditor(slug); }));
     actions.appendChild(makeButton(act + "remove", "btn-danger btn-sm", t("teamRemove"), function () {
       editTeam(function (c) { dropMember(c, slug); });
       focusAction("team-add-bot");

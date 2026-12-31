@@ -93,6 +93,7 @@
 
   /* Big enough for a finger */
   .btn,
+  .det-foot .btn,
   .btn-sm,
   .btn-xs,
   .text-input,

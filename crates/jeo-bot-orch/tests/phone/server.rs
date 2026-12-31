@@ -262,7 +262,7 @@ pub fn on_a_phone_and_off(root: &Root) {
     );
     let (status, page) = s.visit("GET", "/", "mina@example.com", "");
     assert_eq!(status, 403);
-    assert!(page.as_str().unwrap().starts_with("This page is private."));
+    assert!(page.as_str().unwrap().contains("This page is private."));
 
     // Pressing twice changes nothing.
     assert_eq!(s.press(press())["state"], "on");

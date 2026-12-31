@@ -61,8 +61,9 @@ fn assert_kept_out(resp: &str) {
     assert_eq!(http_status(resp), 403, "{resp}");
     assert_eq!(
         http_header(resp, "content-type"),
-        Some("text/plain; charset=utf-8")
+        Some("text/html; charset=utf-8")
     );
+    assert!(resp.contains("width=device-width"), "{resp}");
     assert!(serde_json::from_str::<Value>(http_body(resp)).is_err());
     let words = ["This page is private.", "비공개 페이지입니다."];
     assert!(words.iter().all(|w| resp.contains(w)), "{resp}");
