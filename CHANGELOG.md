@@ -10,7 +10,7 @@ The page of JeoBts is one screen now, like a messenger, and your phone connects 
 
 - **One screen**: The page shows your chats and the conversation beside them. Everything else, such as Activity, Settings or the editor of a bot, opens on top of the conversation. Back or `Escape` goes one step back and in the end to the conversation, and what you have typed there is still in the field.
 - **Use on your phone**: Press **Use on your phone** and **Connect my phone**, then scan the QR code. JeoBts makes the private connection through Tailscale itself. The page says in plain words what is missing, for example that Tailscale is not installed, and goes on by itself when it is done. The code works once and for 5 minutes, and the phone stays signed in for 30 days. With **Only my Tailscale account**, other people in your Tailscale network do not get in. See [`docs/HOSTING.md`](./docs/HOSTING.md).
-- **`jbs mobile`**: The same from the terminal, with the QR code in the terminal window. `jbs mobile status` shows what is on, and `jbs mobile off` stops it, also while JeoBts is not running.
+- **`jbs mobile`**: The same from the terminal, with the QR code in the terminal window. `jbs mobile status` shows what is on, and `jbs mobile off` stops it, also while JeoBts is not running or does not answer. Your token goes only to a JeoBts that belongs to you.
 - **Help where you need it**: Explanations are behind a small "i" and open as a speech bubble, so the page itself has much less text.
 - **A list of chats**: Search for names and the newest messages, show only bots, groups, channels or archived conversations, and see at a glance who works, who has a new answer and where something waits for you. The `+` above the list makes a new group, adds a bot or connects Slack or Discord.
 - **A conversation that reads like a messenger**: Older messages come page by page. A question of a bot appears at its message, with the same answers everywhere. When the team worked on an answer, press the line below it, such as "3 bots helped", to see who did what.
@@ -59,13 +59,16 @@ The number keys `1` to `9` still open the same things, and `0` is new: `1` the l
 - **Deleted conversations**: `GET /api/ui/tasks` still lists the tasks of a deleted conversation, and each keeps its `session_id`. A script must not expect that a conversation with this id exists.
 - **`jbs mobile --json`** prints the state for a script, asks nothing and does not wait. Exit code `0` means done, `1` means that something is left to do. `start` needs `--yes`, because the name of your computer becomes public. The routes behind it are `GET /api/ui/hosting/phone` and `POST /api/ui/hosting/phone/start` and `/stop`, for the owner at this computer only.
 - **Pairing codes**: `POST /api/ui/hosting/pair-code` takes `open`, such as `{"open": {"key": "bot:jeo"}}`, for the chat that the phone shows first, and answers with `qr`, the picture of the code. `POST /api/ui/pair` gives `open` back to the phone.
-- **The token of `jbs ui`**: While `jbs ui` runs with a token that it made itself, the token is in `~/.jeo-bot/ui-<port>.token`, readable only by you, so that `jbs mobile` finds it. The file goes away when `jbs ui` ends. With `--token-file` or `--token-env` nothing is written.
+- **The token of `jbs ui`**: While `jbs ui` runs with a token that it made itself, the token is in `~/.jeo-bot/ui-<port>.token`, readable only by you, so that `jbs mobile` finds it. The file goes away when you end `jbs ui` with `Ctrl+C`. One that a closed window leaves behind opens nothing, and the next start removes it. With `--token-file` or `--token-env` nothing is written.
+- **Whose JeoBts is it?** `GET /healthz?nonce=<64 hex digits>` at `127.0.0.1` also answers with `proof`. Only a JeoBts with the same `~/.jeo-bot/daemon.token` can give it. Without `nonce` the answer is the same as in `0.0.4`.
 - **`jbs schedule tick --json`** has a new list `waiting`: the jobs that did not start again, because their last task is still open.
 
 ### Fixed
 
 - **A lost connection loses no message**: If the connection breaks off while you send, your text stays in the field and the page tells you to look before you send it again. When JeoBts is back, the page looks for the message itself and empties the field if it arrived.
 - **Strangers get nothing**: Over the Tailscale address, everybody whom you did not let in gets the same page for every path. Only signed Slack and Discord webhooks pass.
+- **A phone cannot move a conversation with Slack or Discord** to another channel or thread. Your next message from the computer would have gone there.
+- **A cookie of another website no longer signs your phone out**, for example one of another computer in your Tailscale network.
 - **Others cannot use up all connections**: Sign-ins that never end no longer keep you out. At most 8 are open at once, and more get `503 too_many_connections`. Webhooks have a limit of their own.
 - **Changes count at once**: If you switch phone access off in one window or in the terminal, every running JeoBts with the same data follows immediately.
 - **Another public address**: Saving one also removes the entry that JeoBts made in Tailscale.

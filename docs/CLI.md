@@ -111,7 +111,7 @@ The thinking level comes from the command or the conversation first, then from t
 | `jbs ui` | Starts the page at `http://127.0.0.1:4789/` and prints a token to sign in |
 | `jbs mobile` | Switches phone access on and shows a QR code |
 | `jbs mobile status` | Says whether it is on, at which address, and which devices use it |
-| `jbs mobile off` | Shuts the phones out, also while JeoBts is not running |
+| `jbs mobile off` | Shuts the phones out, also while JeoBts is not running or does not answer |
 | `jbs service install` | Starts the page in the background now and at every login |
 | `jbs service status`, `start`, `stop`, `uninstall` | Look after the background service |
 | `jbs service logs [--lines <n>]` | The last lines of its log |
