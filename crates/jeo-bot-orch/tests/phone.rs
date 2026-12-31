@@ -52,7 +52,21 @@ fn beat(dir: &Path, chatter: bool) -> ! {
     std::process::exit(1)
 }
 
+/// Prints after a while until nobody listens any more, and leaves a note then.
+fn talk(dir: &Path) -> ! {
+    std::thread::sleep(Duration::from_millis(500));
+    for _ in 0..3000 {
+        if std::io::stdout().write_all(b"still here\n").is_err() {
+            append(&dir.join("unheard.txt"), ".");
+            std::process::exit(1)
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::process::exit(1)
+}
+
 /// What a command does instead of its work, if `state.json` says so.
+#[allow(clippy::zombie_processes)] // "stray" is there to be left behind
 fn misbehave(dir: &Path, how: &Value) {
     match how.as_str() {
         None => {}
@@ -63,10 +77,27 @@ fn misbehave(dir: &Path, how: &Value) {
             let me = std::env::current_exe().unwrap();
             let _ = std::process::Command::new(me).arg("beat").status();
         }
+        // The second program is out of reach: it is in a group of its own and keeps the pipes.
+        #[cfg(unix)]
+        Some("stray") => {
+            use std::os::unix::process::CommandExt;
+            let mut other = std::process::Command::new(std::env::current_exe().unwrap());
+            other.arg("talk").process_group(0).spawn().unwrap();
+        }
         Some("flood") => {
             let mut out = std::io::stdout().lock();
             while out.write_all(b"y\n").is_ok() {}
             std::process::exit(1)
+        }
+        Some("one line") => {
+            let mut out = std::io::stdout().lock();
+            while out.write_all(&[b'y'; 4096]).is_ok() {}
+            beat(dir, false)
+        }
+        Some("complaints") => {
+            let mut out = std::io::stderr().lock();
+            while out.write_all(&[b'y'; 4096]).is_ok() {}
+            beat(dir, false)
         }
         Some("nothing") => std::process::exit(0),
         Some(text) => {
@@ -79,8 +110,10 @@ fn misbehave(dir: &Path, how: &Value) {
 fn stand_in(dir: &Path) -> ! {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    if args == ["beat"] {
-        beat(dir, false);
+    match args[..] {
+        ["beat"] => beat(dir, false),
+        ["talk"] => talk(dir),
+        _ => {}
     }
     let file = dir.join("state.json");
     let mut s: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
@@ -101,6 +134,10 @@ fn stand_in(dir: &Path) -> ! {
     if let Some(text) = s["refuses"].as_str() {
         fail(text)
     }
+    // The computer gets another name just before the address is made.
+    if args.contains(&"--bg") && !s["renamed"].is_null() {
+        s["status"] = s["renamed"].take();
+    }
     let host = s["status"]["Self"]["DNSName"].as_str().unwrap_or_default();
     let host = host.trim_end_matches('.').to_string();
     match args.as_slice() {
@@ -111,6 +148,15 @@ fn stand_in(dir: &Path) -> ! {
         ["serve", "status", "--json"] => {
             misbehave(dir, &s["on_serve_status"]);
             print!("{}", s["serve"]);
+            if s["added"] == true && s["hiccup"].take() == true {
+                std::fs::write(&file, s.to_string()).unwrap();
+                fail("no answer just now");
+            }
+            // The owner changes the settings right after JeoBts has looked at its new entry.
+            if s["added"] == true && !s["then"].is_null() {
+                s["serve"] = s["then"].take();
+                std::fs::write(&file, s.to_string()).unwrap();
+            }
         }
         ["serve", "--bg", https, target] => {
             let https_on = s["status"]["CertDomains"]
@@ -136,7 +182,7 @@ fn stand_in(dir: &Path) -> ! {
             s["serve"]["Web"][&place]["Handlers"]["/"] = json!({ "Proxy": target });
             remove(&mut s["serve"], "AllowFunnel", &place);
             // Somebody else changes something at the same moment.
-            for part in ["TCP", "Web"] {
+            for part in ["TCP", "Web", "AllowFunnel"] {
                 for (key, value) in s["meanwhile"][part]
                     .as_object()
                     .cloned()
@@ -148,7 +194,11 @@ fn stand_in(dir: &Path) -> ! {
             if let Some(path) = s["overwrites"]["file"].as_str() {
                 std::fs::write(path, s["overwrites"]["text"].as_str().unwrap()).unwrap();
             }
+            s["added"] = json!(true);
             std::fs::write(&file, s.to_string()).unwrap();
+            if let Some(text) = s["warns"].as_str() {
+                eprintln!("{text}");
+            }
             println!("Available within your tailnet:\n\nhttps://{host}/\n|-- proxy {target}\n\nServe started and running in the background.");
         }
         ["serve", https, "--set-path=/", "off"] => {
@@ -581,6 +631,14 @@ fn a_good_exit_code_is_not_enough(root: &Root) {
     assert_eq!(c.changes(), [ADD, OFF]);
     assert_eq!(c.state()["serve"], blog);
 
+    // The new address is open to the whole internet: undone.
+    let c = root.case("funnel-meanwhile", state(json!({})));
+    let funnel = json!({ "AllowFunnel": { "my-mac.example.ts.net:443": true } });
+    c.change(|s| s["meanwhile"] = funnel.clone());
+    c.refuses(&c.ts, &ask(), PhoneState::Failed);
+    assert_eq!(c.changes(), [ADD, OFF]);
+    assert_eq!(c.state()["serve"], json!({}));
+
     // The address could not be saved: undone.
     let c = root.case("not-saved", state(json!({})));
     c.look(PORT);
@@ -598,6 +656,99 @@ fn a_good_exit_code_is_not_enough(root: &Root) {
     );
 }
 
+/// Saving takes a moment, and the owner uses the port for something else by then.
+fn an_undo_leaves_what_the_owner_changed_meanwhile(root: &Root) {
+    let c = root.case("undo", state(json!({})));
+    c.home.init().unwrap();
+    let theirs = web(443, "/", "http://127.0.0.1:3000");
+    let other = json!({ "version": 1, "public_origin": "https://bots.example.com" }).to_string();
+    c.change(|s| {
+        s["overwrites"] = json!({ "file": c.home.hosting_config_path(), "text": other });
+        s["then"] = theirs.clone();
+    });
+    let status = *c.ts.start(&c.home, &ask()).unwrap_err();
+    assert_eq!(status.state, PhoneState::Failed, "{status:?}");
+    assert_eq!(c.state()["serve"], theirs);
+    assert_eq!(c.changes(), [ADD]);
+}
+
+/// An answer without a word is not the same as "nothing is set".
+fn silence_about_the_settings_is_no_free_port(root: &Root) {
+    let theirs = web(443, "/", "http://127.0.0.1:3000");
+    let c = root.case("silent-settings", state(theirs.clone()));
+    c.change(|s| s["on_serve_status"] = json!("nothing"));
+    let status = *c.ts.start(&c.home, &ask()).unwrap_err();
+    assert_eq!(c.state()["serve"], theirs);
+    assert_eq!(status.state, PhoneState::Failed, "{status:?}");
+    assert!(c.changes().is_empty());
+}
+
+/// The computer gets another name between the look and the command. The owner has only seen the
+/// old one in the line about the public list.
+fn a_new_name_at_the_same_moment_is_not_used(root: &Root) {
+    let c = root.case("renamed-meanwhile", state(json!({})));
+    let mut renamed = status_json();
+    renamed["Self"]["DNSName"] = json!("new-mac.example.ts.net.");
+    renamed["CertDomains"] = json!(["new-mac.example.ts.net"]);
+    c.change(|s| s["renamed"] = renamed.clone());
+    c.refuses(&c.ts, &ask(), PhoneState::Failed);
+    assert_eq!(c.changes(), [ADD, OFF]);
+    assert_eq!(c.state()["serve"], json!({}));
+}
+
+/// Somebody edited the file and made a mistake. The message says where.
+fn a_broken_file_is_named_and_left_alone(root: &Root) {
+    let c = root.case("broken-file", state(json!({})));
+    c.home.init().unwrap();
+    for (phone, about) in [
+        (json!({ "host": NAME }), "https_port"),
+        (
+            json!({
+                "host": "other.example.ts.net", "https_port": 443, "local_port": PORT,
+                "made_here": true, "only_me": true, "owner": "",
+            }),
+            "public_origin",
+        ),
+    ] {
+        let text = json!({ "public_origin": URL, "phone": phone }).to_string();
+        std::fs::write(c.home.hosting_config_path(), &text).unwrap();
+        let status = *c.ts.start(&c.home, &ask()).unwrap_err();
+        assert_eq!(status.state, PhoneState::Failed);
+        let message = status.message.unwrap();
+        assert!(
+            message.starts_with("hosting.json: ") && message.contains(about),
+            "{message}"
+        );
+        let now = std::fs::read_to_string(c.home.hosting_config_path()).unwrap();
+        assert_eq!(now, text);
+    }
+    assert!(c.calls().is_empty());
+}
+
+/// If the look after the change fails, nobody knows any more who made the entry.
+fn one_look_that_fails_leaves_nothing_behind(root: &Root) {
+    let c = root.case("hiccup", state(json!({})));
+    c.change(|s| s["hiccup"] = json!(true));
+    assert!(c.switch_on(&ask()).made_here);
+    assert_eq!(c.switch_off(), None);
+    assert_eq!(c.state()["serve"], json!({}));
+}
+
+/// Made by hand on a port that `hosting.json` does not take.
+fn an_entry_on_an_unusual_port_is_no_dead_end(root: &Root) {
+    let c = root.case("unusual-port", state(mine(4443)));
+    let phone = c.switch_on(&ask());
+    assert_eq!((phone.https_port, phone.made_here), (443, true));
+    assert_eq!(c.switch_off(), None);
+    assert_eq!(c.state()["serve"], mine(4443));
+}
+
+fn a_warning_is_no_refusal(root: &Root) {
+    let c = root.case("warning", state(json!({})));
+    c.change(|s| s["warns"] = json!("could not write the log: permission denied"));
+    c.switch_on(&ask());
+}
+
 fn a_program_that_never_ends_is_ended(root: &Root) {
     let limit = Duration::from_millis(1500);
     let short = |c: &Case| tailscale_at(&c.program).for_tests(limit, nobody_answers);
@@ -607,6 +758,8 @@ fn a_program_that_never_ends_is_ended(root: &Root) {
         ("on_serve_status", "wait", PhoneState::Timeout),
         ("on_add", "wait", PhoneState::Timeout),
         ("on_add", "child", PhoneState::Timeout),
+        ("on_status", "one line", PhoneState::NotRunning),
+        ("on_serve_status", "complaints", PhoneState::Timeout),
     ] {
         if cfg!(windows) && how == "child" {
             continue; // only the program itself is ended there
@@ -622,6 +775,20 @@ fn a_program_that_never_ends_is_ended(root: &Root) {
             start.elapsed()
         );
         c.is_quiet();
+    }
+
+    // A program that is out of reach hears that nobody listens to it any more.
+    if cfg!(unix) {
+        let c = root.case("stray", state(json!({})));
+        c.change(|s| s["on_status"] = json!("stray"));
+        assert_eq!(c.look(PORT).state, PhoneState::Ready);
+        let note = c.dir().join("unheard.txt");
+        for _ in 0..100 {
+            if !note.exists() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        assert!(note.exists(), "still listened to");
     }
 
     let c = root.case("flood", state(json!({})));
@@ -649,7 +816,8 @@ fn an_answer_that_makes_no_sense_has_a_state(root: &Root) {
             json!("{\"BackendState\":\"Stopped\"}"),
             PhoneState::Off,
         ),
-        ("on_serve_status", json!("nothing"), PhoneState::Ready),
+        ("on_serve_status", json!("nothing"), PhoneState::Failed),
+        ("on_serve_status", json!("null"), PhoneState::Ready),
         ("on_serve_status", json!("[1]"), PhoneState::Failed),
         (
             "refuses",
@@ -823,6 +991,28 @@ fn switching_off_removes_only_what_is_still_ours(root: &Root) {
     assert_eq!(c.switch_off(), None);
     assert_eq!(c.changes(), [ADD]);
 
+    // JeoBts moved to another port, and the owner led the entry there by hand.
+    let c = root.case("off-moved", state(json!({})));
+    c.switch_on(&Ask {
+        port: 4800,
+        ..ask()
+    });
+    c.change(|s| s["serve"] = mine(443));
+    assert_eq!(c.look(PORT).state, PhoneState::On);
+    let left = c.switch_off().expect("it still leads to JeoBts");
+    assert_eq!(
+        (left.command, left.message),
+        (format!("tailscale {OFF}"), None)
+    );
+    assert_eq!(c.state()["serve"], mine(443));
+
+    // Tailscale is switched off.
+    let c = root.case("off-stopped", state(json!({})));
+    c.switch_on(&ask());
+    c.change(|s| s["status"]["BackendState"] = json!("Stopped"));
+    let left = c.switch_off().unwrap();
+    assert_eq!(left.message.as_deref(), Some("Tailscale is not connected"));
+
     // Tailscale does not answer: the address is forgotten all the same.
     let c = root.case("off-silent", state(json!({})));
     c.switch_on(&ask());
@@ -896,11 +1086,33 @@ fn only_safe_places_are_searched(root: &Root) {
         let program = at("open-file").join("tailscale.exe");
         std::fs::copy(root.0.join("original"), &program).unwrap();
         std::fs::set_permissions(&program, open).unwrap();
-        assert_eq!(
-            search(&[at("open-dir"), at("open-file")]),
-            PhoneState::NotInstalled
-        );
+        // Links in good places that lead there, one of them by way of another.
+        let link = |place: &str, to: PathBuf| {
+            std::fs::create_dir_all(at(place)).unwrap();
+            std::os::unix::fs::symlink(to, at(place).join("tailscale.exe")).unwrap();
+        };
+        link("link", at("open-dir").join("tailscale.exe"));
+        link("link-to-link", PathBuf::from("../link/tailscale.exe"));
+        // Not a program at all.
+        std::fs::create_dir_all(at("dir").join("tailscale.exe")).unwrap();
+        std::fs::create_dir_all(at("plain")).unwrap();
+        std::fs::write(at("plain").join("tailscale.exe"), "x").unwrap();
+        let places = [
+            "open-dir",
+            "open-file",
+            "link",
+            "link-to-link",
+            "dir",
+            "plain",
+        ];
+        assert_eq!(search(&places.map(at)), PhoneState::NotInstalled);
         assert!(!was_asked("open-dir") && !was_asked("open-file"));
+        // A link into a folder that is safe too, as Homebrew makes it.
+        install("cellar", &stopped);
+        link("brew", PathBuf::from("../cellar/tailscale.exe"));
+        // The stand-in looks next to the link on macOS and next to itself on Linux.
+        std::fs::write(at("brew").join("state.json"), stopped.to_string()).unwrap();
+        assert_eq!(search(&[at("brew")]), PhoneState::Off);
     }
 
     // The first that is running wins, else the first that answers.
@@ -912,6 +1124,27 @@ fn only_safe_places_are_searched(root: &Root) {
     let path = [at("silent"), at("running"), at("never")];
     assert_eq!(search(&path), PhoneState::Ready);
     assert!(was_asked("files/Tailscale") && was_asked("silent") && !was_asked("never"));
+}
+
+/// Asks from many places at once start no more programs than one does.
+fn many_at_once_ask_one_after_the_other(root: &Root) {
+    let c = root.case("many", state(json!({})));
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        for _ in 0..30 {
+            scope.spawn(|| {
+                let own = Own {
+                    port: PORT,
+                    config: &HostingConfigFile::default(),
+                    fixed: None,
+                };
+                assert_eq!(c.ts.status(&own).state, PhoneState::Ready);
+            });
+        }
+    });
+    if start.elapsed() < Duration::from_secs(2) {
+        assert_eq!(c.calls().len(), 2);
+    }
 }
 
 /// The variable names a file that is not there. Nothing else may be tried then.
@@ -954,11 +1187,19 @@ fn main() {
         ),
         ("on_and_off", on_and_off),
         ("one_answer", one_answer_is_enough_for_two_seconds),
+        ("many", many_at_once_ask_one_after_the_other),
         ("busy_port", the_port_of_somebody_else_stays_as_it_is),
         ("made_by_hand", an_entry_made_by_hand_is_used_and_stays),
         ("link", the_link_for_https_is_found_at_once),
         ("no_link", without_a_usable_link_the_fixed_page_is_shown),
         ("exit_code", a_good_exit_code_is_not_enough),
+        ("undo", an_undo_leaves_what_the_owner_changed_meanwhile),
+        ("silent", silence_about_the_settings_is_no_free_port),
+        ("new_name", a_new_name_at_the_same_moment_is_not_used),
+        ("hiccup", one_look_that_fails_leaves_nothing_behind),
+        ("broken_file", a_broken_file_is_named_and_left_alone),
+        ("unusual_port", an_entry_on_an_unusual_port_is_no_dead_end),
+        ("warning", a_warning_is_no_refusal),
         ("never_ends", a_program_that_never_ends_is_ended),
         ("nonsense", an_answer_that_makes_no_sense_has_a_state),
         ("permission", a_user_without_permission_gets_the_command),

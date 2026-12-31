@@ -2209,4 +2209,109 @@ mod tests {
         drop(server);
         assert!(!something_answers(here, port));
     }
+
+    #[test]
+    fn a_funnel_for_the_webhooks_alone_is_no_danger() {
+        let funnel = |handlers: Value| {
+            json!({
+                "TCP": { "443": { "HTTPS": true } },
+                "Web": { "my-mac.example.ts.net:443": { "Handlers": handlers } },
+                "AllowFunnel": { "my-mac.example.ts.net:443": true },
+            })
+        };
+        let slack = "/v1/channels/slack/events";
+        let discord = "/v1/channels/discord/interactions";
+        let to = |path: &str| json!({ "Proxy": format!("http://127.0.0.1:4789{path}") });
+        let hooks = json!({ slack: to(slack), discord: to(discord) });
+        let status = Case::new(funnel(hooks.clone())).gives(PhoneState::Ready);
+        assert_eq!((status.port, status.busy_port), (Some(8443), Some(443)));
+        for handlers in [
+            json!({ "/": to("") }),
+            json!({ slack: to("") }),
+            json!({ slack: to(slack), "/v1": to("/v1") }),
+        ] {
+            Case::new(funnel(handlers)).gives(PhoneState::FunnelOn);
+        }
+        // The page is on another port, and all is well.
+        let mut both = funnel(hooks);
+        both["TCP"]["8443"] = json!({ "HTTPS": true });
+        both["Web"]["my-mac.example.ts.net:8443"] =
+            mine(8443)["Web"]["my-mac.example.ts.net:8443"].clone();
+        Case::saved(both, |b| b.https_port = 8443).gives(PhoneState::On);
+    }
+
+    /// The page asks again every 3 seconds. The link must not go away while somebody agrees on
+    /// the page behind it, whatever `start` was pressed for.
+    #[test]
+    fn the_link_stays_until_https_is_on() {
+        let link = "https://login.tailscale.com/f/serve?node=n1";
+        let old = "old-name.example.ts.net";
+        for case in [
+            Case::new(json!({})),
+            Case::by_hand(json!({}), "https://bots.example.com"),
+            Case::saved(json!({}), |_| {}),
+            Case::saved(json!({}), |b| b.host = old.into()),
+        ] {
+            let mut off = case.net("/CertDomains", json!([]));
+            assert_ne!(off.judge(&off.seen()).state, PhoneState::HttpsOff);
+            off.link = Some(link);
+            let status = off.judge(&off.seen());
+            assert_eq!(status.state, PhoneState::HttpsOff, "{status:?}");
+            assert_eq!(status.link.as_deref(), Some(link));
+            // The other address is still not replaced without a word.
+            let objection = status.other.as_ref().map(|_| "address_exists");
+            assert_eq!(status.objection(NAME, None), objection);
+            assert_eq!(status.objection(NAME, status.other.as_deref()), None);
+        }
+    }
+
+    #[test]
+    fn a_repair_keeps_the_address_of_the_phones() {
+        let mut two = web(NAME, 443, "http://127.0.0.1:4800");
+        two["TCP"]["8443"] = json!({ "HTTPS": true });
+        two["Web"]["my-mac.example.ts.net:8443"] =
+            mine(8443)["Web"]["my-mac.example.ts.net:8443"].clone();
+        let status = Case::saved(two, |b| b.local_port = 4800).gives(PhoneState::PortMoved);
+        assert_eq!((status.port, status.adopt), (Some(443), false));
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_saved_is_no_name() {
+        let long = format!("{}.example.ts.net", "a.".repeat(200));
+        for odd in ["a..b.ts.net", "-x.ts.net", "192.0.2.1", "localhost", &long] {
+            let status = Case::new(json!({})).net("/Self/DNSName", json!(odd)).status;
+            assert_eq!(read_net(&status.to_string()).unwrap().name, "", "{odd}");
+        }
+    }
+
+    #[test]
+    fn an_odd_service_name_is_not_put_into_a_command() {
+        let raw = json!({ "TCP": { "8443": { "TCPForward": "127.0.0.1:4789" } } });
+        for odd in [
+            "svc:a; rm -rf ~",
+            "svc:<b>",
+            "svc:\u{1b}[2J",
+            "svc:$(x)",
+            "",
+        ] {
+            let status =
+                Case::new(json!({ "Services": { odd: raw } })).gives(PhoneState::UnsafeForward);
+            assert_eq!(status.command, None, "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn a_slow_neighbour_does_not_hold_up_the_answer() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            while stream.write_all(b"x").is_ok() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let start = Instant::now();
+        assert!(!jeobts_answers(port));
+        assert!(start.elapsed() < HEALTH_LIMIT * 2, "{:?}", start.elapsed());
+    }
 }
