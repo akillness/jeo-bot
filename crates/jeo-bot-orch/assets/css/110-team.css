@@ -963,6 +963,7 @@
   .team-starter,
   .team-check,
   .team-fold-head {
+    min-width: 44px;
     min-height: 44px;
   }
 
