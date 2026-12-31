@@ -5,7 +5,7 @@
       skillReadGone: "The files of this skill are not there any more.",
       skillReadHidden: "This file also has characters that nobody can see. The bot reads them. Approve it only if you know who wrote it.",
       skillReadLong: "This skill is too long to be shown here. Look at its files on this computer before you approve it.",
-      skillReadMasked: "[redacted] stands for a line that looks like a key or a password. The bot reads the whole line.",
+      skillReadMasked: "A line that looks like a key or a password is not shown whole. The bot reads all of it.",
       skillReadNoText: "This file is not a text, so it is not shown here."
     },
     ko: {
@@ -13,7 +13,7 @@
       skillReadGone: "이 스킬의 파일이 더는 없습니다.",
       skillReadHidden: "이 파일에는 눈에 보이지 않는 글자도 있습니다. 봇은 그 글자도 읽습니다. 누가 썼는지 알 때만 승인하세요.",
       skillReadLong: "너무 길어서 여기에 보여 줄 수 없습니다. 승인하기 전에 이 컴퓨터에서 파일을 직접 확인하세요.",
-      skillReadMasked: "[redacted]는 키나 비밀번호처럼 보여서 가린 줄입니다. 봇은 그 줄을 그대로 읽습니다.",
+      skillReadMasked: "키나 비밀번호처럼 보이는 줄은 일부나 전부를 가렸습니다. 봇은 그 줄을 모두 읽습니다.",
       skillReadNoText: "글이 아닌 파일이라 여기에 보여 줄 수 없습니다."
     }
   };
@@ -109,7 +109,7 @@
     if (res.ok && res.data.on_disk_sha256 !== insp.on_disk_sha256) loadEvolveAgain();
   }
 
-  /* A yes is only for the files that were suggested, not for others that stand there now. */
+  /* Whether other files stand there now than the ones that were suggested. */
   function isSkillChanged(rec, insp, key) {
     const seen = skillTexts.get(key);
     return [insp.on_disk_sha256, seen && seen.data && seen.data.on_disk_sha256].some(function (sha) {
@@ -121,7 +121,7 @@
     const box = el("section", "ev-file");
     box.appendChild(el("h5", "hash-label", safeStr(file.name)));
     if (file.hidden) box.appendChild(el("p", "msg-error", t("skillReadHidden")));
-    if (/\[redacted/i.test(safeStr(file.text))) box.appendChild(el("p", "ev-quiet", t("skillReadMasked")));
+    if (file.masked) box.appendChild(el("p", "ev-quiet", t("skillReadMasked")));
     box.appendChild(file.is_text ? el("div", "ev-file-text", safeStr(file.text)) : el("p", "ev-quiet", t("skillReadNoText")));
     return box;
   }
@@ -225,13 +225,14 @@
 
     const actions = el("div", "skill-actions");
     const busy = state.evolveBusy.has(checkKey);
+    // A yes to use a skill is only for the files that were suggested. One that goes for good may go with whatever is there.
     const approveAllowed = wanted === "permanent_retire"
       ? cardData.can_approve_retire !== false
-      : cardData.can_approve_promote !== false;
+      : cardData.can_approve_promote !== false && !isChanged;
     [["approve", "evolveApprove", "btn-primary"], ["reject", "evolveReject", "btn-danger"], ["defer", "evolveDefer", "btn-ghost"]].forEach(function (spec) {
       actions.appendChild(makeButton("skill-" + spec[0] + ":" + rec.name, spec[2] + " btn-sm", t(spec[1]), function () {
         submitSkillDecision(safeStr(rec.bot_slug), safeStr(rec.name), safeStr(rec.content_sha256), spec[0], checkKey);
-      }, busy || (spec[0] === "approve" && (!approveAllowed || isChanged))));
+      }, busy || (spec[0] === "approve" && !approveAllowed)));
     });
     card.appendChild(actions);
     return card;

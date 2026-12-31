@@ -2,7 +2,7 @@
 
 use super::hosting::{remote_may_post, Caller};
 use super::reader::UiStream;
-use super::{map_evolve_error, write_ui_json_scrub};
+use super::{map_evolve_error, sanitize_and_redact_text, write_ui_json_scrub};
 use jeo_bot_bots::BotOrchestrator;
 use jeo_bot_policy::clean_written_text;
 use jeo_bot_store::BotHome;
@@ -52,11 +52,16 @@ pub(super) fn handle(
     let shown = files.iter().filter(|_| !too_long).map(|file| {
         let raw = file.text.as_deref().unwrap_or("").replace("\r\n", "\n");
         let text = clean_written_text(&raw);
+        // What can stay in a text for the form of a Han character or of a Persian word.
+        let form =
+            |c| matches!(c, '\u{200C}' | '\u{FE00}'..='\u{FE02}' | '\u{E0100}'..='\u{E01EF}');
         json!({
             "name": file.name,
             "is_text": file.text.is_some(),
             // Characters that nobody sees, but a bot reads.
-            "hidden": text != raw,
+            "hidden": text != raw || text.contains(form),
+            // Words that a bot reads and this answer leaves out.
+            "masked": sanitize_and_redact_text(&text, Some(server_token)) != text,
             "text": text,
         })
     });

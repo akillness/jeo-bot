@@ -492,8 +492,8 @@ test("the pages for experts speak plainly, and what only the program knows is in
 test("a skill can be read whole before the yes, and the yes is only for that text", async () => {
   const rec = { bot_slug: "memo", name: "mail list", content_sha256: "aa", confirm_intent: "promote_to_active", quarantine_batch_id: "q1" };
   const card = { record: rec, inspection: { on_disk_sha256: "aa" }, can_approve_promote: true };
-  const file = (name, text, more) => ({ name, text, is_text: true, hidden: false, ...more });
-  const whole = { on_disk_sha256: "aa", too_long: false, files: [file("SKILL.md", "# Mail\n<b>Be</b> kind\n[redacted]\n"), file("more/a.md", "Be brief", { hidden: true }), file("x.png", "", { is_text: false })] };
+  const file = (name, text, more) => ({ name, text, is_text: true, hidden: false, masked: false, ...more });
+  const whole = { on_disk_sha256: "aa", too_long: false, files: [file("SKILL.md", "# Mail\n<b>Be</b> kind\n[line left out]\n", { masked: true }), file("more/a.md", "Be brief", { hidden: true }), file("x.png", "", { is_text: false })] };
   for (const lang of ["en", "ko"]) {
     const state = { lang, isOwner: true, evolveBusy: new Set(), evolveOwnerChecks: new Map() };
     const skillTexts = new Map();
@@ -543,6 +543,14 @@ test("a skill can be read whole before the yes, and the yes is only for that tex
     shut(node);
     node = await open(aside, { ...whole, on_disk_sha256: "bb" });
     assert.ok(node.action("skill-restore:q1:mail list").disabled && node.textContent.includes(texts.evolveHashMismatch));
+    shut(node);
+    // One that shall go for good: the note is there, and the yes stays.
+    Object.assign(card, { can_approve_retire: true, record: { ...rec, confirm_intent: "permanent_retire" } });
+    node = await open(waits, { ...whole, on_disk_sha256: "bb" });
+    assert.ok(node.textContent.includes(texts.evolveHashMismatch) && !node.action("skill-approve:mail list").disabled);
+    card.can_approve_retire = false;
+    assert.ok(waits().action("skill-approve:mail list").disabled, "too early");
+    card.record = rec;
     shut(node);
     assert.ok(!aside().action("skill-restore:q1:mail list").disabled);
 

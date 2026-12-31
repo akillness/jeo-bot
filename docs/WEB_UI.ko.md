@@ -496,7 +496,7 @@ AI마다 한 줄이 있고 연결된 AI가 먼저 나옵니다. 줄을 누르면
 | `GET /api/ui/evolve/skills` | `NeedsConfirm` 승격/은퇴 승인 카드(`content_sha256`, 린트 결과, 평가 지표, 유예 일수) 및 `.quarantine/` 목록 조회. |
 | `GET /api/ui/evolve/cua` | 옵트인 CUA 게이트 상태(기본 `enabled = false`), `Receipt v2` 커버리지(`evaluated_count = 0`일 때 `null`), 최근 영수증 및 거부 로그 조회. `?bot=<slug>&limit=<n>` 선택 지원. |
 | `POST /api/ui/evolve/ontology/rollback` | CSRF 보호 원자적 온톨로지 스냅샷 롤백(`{bot?, version}`, `version > 0`; `GET`은 `405`). SSE `evolve_update` 발행. |
-| `GET /api/ui/evolve/skills/text?bot=&skill=` | 소유자에게 스킬 하나의 모든 파일(`files`: `name`, `is_text`, `hidden`, `text`)과 그 파일들의 지문 `on_disk_sha256`을 반환합니다. 비밀 값은 가려지고, 256 KiB를 넘으면 `too_long: true`만, 연결된 기기에는 `403 owner_session_required`를 반환합니다. |
+| `GET /api/ui/evolve/skills/text?bot=&skill=` | 소유자에게 스킬 하나의 모든 파일(`files`: `name`, `is_text`, `hidden`, `masked`, `text`)과 그 파일들의 지문 `on_disk_sha256`을 반환합니다. 비밀 값은 가려지며 그런 파일은 `masked`, 보이지 않는 문자가 있는 파일은 `hidden`이 `true`입니다. 256 KiB를 넘으면 `too_long: true`만, 연결된 기기에는 `403 owner_session_required`를 반환합니다. |
 | `POST /api/ui/evolve/skills/decision` | CSRF 보호 스킬 HITL 결정(`approve\|reject\|defer`). `owner_confirmed: true` 및 `expected_content_sha256` 필수, `jeo-bot-policy::skill_lifecycle_fsm` 및 `jeo-bot-kg` 경유. SSE `evolve_update` 발행. |
 | `POST /api/ui/evolve/skills/restore` | CSRF 보호 `.quarantine/` 복원(`owner_confirmed: true` 및 `expected_content_sha256` 필수). SSE `evolve_update` 발행. |
 | `GET /api/ui/agents` | 정제된 `LoginRouterSnapshot`(`?refresh=1` 선택) 조회. `agy`/`claude`/`codex`/`jeo`(+ 확장 어댑터), `Discovered` vs `Catalog` vs 잠긴 모델, 마스킹된 Orca 계정 요약(원본 이메일 생략), `orca_selection_applies_to_direct_cli: false`, 안전한 CLI `login_hint` 명령 및 준비된 라우터 프로필 반환. |
