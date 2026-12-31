@@ -3783,6 +3783,10 @@ fn handle_bot_create(orch: &BotOrchestrator, rest: &[String]) -> Result<(), Stri
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let template_id = flag_value(rest, "--template");
+    if let Some(id) = &template_id {
+        // Also with --soul-file, which would hide a wrong name.
+        jeo_bot_bots::starter_soul(id, &name).map_err(|e| e.to_string())?;
+    }
     let model = flag_value(rest, "--model");
     let provider = flag_value(rest, "--provider");
     let agent = flag_value(rest, "--agent")

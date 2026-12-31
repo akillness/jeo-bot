@@ -383,23 +383,25 @@ pub struct ImportReport {
     pub imported: Vec<String>,
 }
 
-pub fn starter_soul(template_id: &str, name: &str) -> String {
-    match template_id {
-        "coding-reviewer" => format!(
-            "# {name}\nYou are a focused read-only code review secretary. Highlight bugs, security risks, and missing tests concisely.\n"
-        ),
-        "release-ops" => format!(
-            "# {name}\nYou are a release operations secretary. Track release checklists, changelogs, CI checks, and rollback readiness.\n"
-        ),
-        "research-analyst" => format!(
-            "# {name}\nYou are a research analyst secretary. Synthesize cited facts, trade-offs, and concise decision briefs.\n"
-        ),
-        "triage-assistant" => format!(
-            "# {name}\nYou are a triage secretary. Classify incoming tasks by priority, owner, and concrete next action.\n"
-        ),
-        _ => format!(
-            "# {name}\nYou are a helpful, disciplined SuperAgent secretary. Be concise, accurate, and protect user secrets.\n"
-        ),
+/// The ready-made personalities for `jbs create --template`: name and what the bot is.
+const STARTER_SOULS: [(&str, &str); 5] = [
+    ("secretary", "You are a helpful, disciplined SuperAgent secretary. Be concise, accurate, and protect user secrets."),
+    ("coding-reviewer", "You are a focused read-only code review secretary. Highlight bugs, security risks, and missing tests concisely."),
+    ("release-ops", "You are a release operations secretary. Track release checklists, changelogs, CI checks, and rollback readiness."),
+    ("research-analyst", "You are a research analyst secretary. Synthesize cited facts, trade-offs, and concise decision briefs."),
+    ("triage-assistant", "You are a triage secretary. Classify incoming tasks by priority, owner, and concrete next action."),
+];
+
+/// The `SOUL.md` of a new bot. An unknown template is an error that lists the names.
+pub fn starter_soul(template_id: &str, name: &str) -> Result<String, BotsError> {
+    match STARTER_SOULS.iter().find(|(id, _)| *id == template_id) {
+        Some((_, text)) => Ok(format!("# {name}\n{text}\n")),
+        None => {
+            let known = STARTER_SOULS.map(|(id, _)| id).join(", ");
+            Err(BotsError::InvalidArg(format!(
+                "no template '{template_id}'. Choose one of: {known}"
+            )))
+        }
     }
 }
 
@@ -766,9 +768,10 @@ impl BotOrchestrator {
         let template_id = params
             .template_id
             .unwrap_or_else(|| "secretary".to_string());
-        let soul = params
-            .soul
-            .unwrap_or_else(|| starter_soul(&template_id, &params.name));
+        let soul = match params.soul {
+            Some(soul) => soul,
+            None => starter_soul(&template_id, &params.name)?,
+        };
         let provider = match params.provider {
             Some(p) => Some(
                 ProviderKind::from_str(&p)
@@ -3206,7 +3209,7 @@ impl BotOrchestrator {
                     });
                 jeo_bot_store::ensure_private_dir(&ws_target)?;
                 let final_soul = if soul.trim().is_empty() {
-                    starter_soul("secretary", &dir_name)
+                    starter_soul("secretary", &dir_name)?
                 } else {
                     soul
                 };

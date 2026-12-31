@@ -115,3 +115,33 @@ fn a_group_knows_its_members_by_both_names() {
         );
     }
 }
+
+#[test]
+fn an_unknown_template_stops_and_names_the_known_ones() {
+    let jbs = Jbs::new("template-names");
+    jbs.ok(&["init"]);
+    let known = [
+        "secretary",
+        "coding-reviewer",
+        "release-ops",
+        "research-analyst",
+        "triage-assistant",
+    ];
+    let soul = jbs.base.join("soul.md");
+    std::fs::write(&soul, "You are Kim.").unwrap();
+    let with_soul = ["--soul-file", soul.to_str().unwrap()];
+    for more in [&[][..], &with_soul] {
+        let create = ["create", "helper", "--template", "poet"];
+        let said = jbs.fails(&[&create[..], more].concat());
+        let names = format!("no template 'poet'. Choose one of: {}", known.join(", "));
+        assert!(said.contains(&names), "{said}");
+    }
+    assert!(jbs.json(&["list", "--json"])["bots"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    for (number, name) in known.iter().enumerate() {
+        let bot = format!("bot{number}");
+        jbs.ok(&["create", &bot, "--template", name]);
+    }
+}
