@@ -476,8 +476,8 @@ impl Job<'_> {
                 format!("{port}번 포트에서는 다른 프로그램이나 다른 폴더의 JeoBts가 실행 중입니다. 토큰은 보내지 않았습니다.\nJeoBts가 다른 포트에서 실행 중이면 포트를 지정하세요: --port <n>\n실행 중이 아니면 빈 포트에서 시작하세요: jbs service install --port <n>"),
             ),
             Who::Older => self.halt(
-                format!("The JeoBts on port {port} is older than this command, so it cannot show that it is yours. It got no token.\nStart it again: with `jbs service install` if it runs in the background, else end it and run `jbs ui`.\nIf it is not yours, start your own on a free port: jbs service install --port <n>"),
-                format!("{port}번 포트의 JeoBts는 이 명령보다 오래된 버전이라 내 것인지 확인할 수 없습니다. 토큰은 보내지 않았습니다.\n다시 시작하세요. 백그라운드에서 실행 중이면 `jbs service install`, 아니면 종료한 다음 `jbs ui`입니다.\n내 것이 아니면 빈 포트에서 시작하세요: jbs service install --port <n>"),
+                format!("The program on port {port} calls itself JeoBts, but it cannot show that it is yours. It got no token.\nIf it is your JeoBts, it is older than this command. Start it again: with `jbs service install` if it runs in the background, else end it and run `jbs ui`.\nIf not, start your own on a free port: jbs service install --port <n>"),
+                format!("{port}번 포트의 프로그램은 JeoBts라고 하지만 내 것인지 확인할 수 없습니다. 토큰은 보내지 않았습니다.\n내 JeoBts라면 이 명령보다 오래된 버전입니다. 다시 시작하세요. 백그라운드에서 실행 중이면 `jbs service install`, 아니면 종료한 다음 `jbs ui`입니다.\n내 것이 아니면 빈 포트에서 시작하세요: jbs service install --port <n>"),
             ),
             Who::Silent => self.halt(
                 format!("Something listens on port {port}, but it does not answer. If it is JeoBts, it is just ending or very busy: try again in a moment."),

@@ -184,6 +184,9 @@ pub(crate) fn handle_proxy_key(home: &BotHome, args: &[String]) -> Result<(), St
     Ok(())
 }
 
+/// How long the service may take until it answers.
+const ANSWER_LIMIT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 15_000 });
+
 const SERVICE_USAGE: &str =
     "usage: jbs service install|uninstall|start|stop|status|logs [--dry-run] [--port N] [--lines N]";
 
@@ -522,17 +525,23 @@ fn prepare_log(bot_home: &Path) -> Result<(), String> {
     result.map_err(|e| format!("cannot prepare {}: {e}", path.display()))
 }
 
-fn answers(port: u16) -> bool {
-    who_answers(port, None) == Who::JeoBts
-}
-
+/// Only with a proof is the owner sent there with the token: another program can take the port
+/// and call itself JeoBts.
 fn report_answer(home: &BotHome, port: u16) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !answers(port) {
+    let deadline = Instant::now() + ANSWER_LIMIT;
+    loop {
+        let who = who_answers(port, Some(home));
+        if who == Who::JeoBts {
+            break;
+        }
         if Instant::now() >= deadline {
-            return Err(format!(
-                "the service does not answer on port {port} yet; see `jbs service logs`"
-            ));
+            return Err(match who {
+                Who::Older | Who::Another => format!(
+                    "port {port}: {}. Do not give it your token. End it and run `jbs service install` again, or add `--port <n>` for another port.",
+                    answers(who)
+                ),
+                _ => format!("the service does not answer on port {port} yet; see `jbs service logs`"),
+            });
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -541,6 +550,15 @@ fn report_answer(home: &BotHome, port: u16) -> Result<(), String> {
         home.token_path().display()
     );
     Ok(())
+}
+
+fn answers(who: Who) -> &'static str {
+    match who {
+        Who::JeoBts => "answering",
+        Who::Older => "another program answers, or an older JeoBts",
+        Who::Another => "another program answers",
+        Who::Silent | Who::Nobody => "not answering",
+    }
 }
 
 fn print_status(home: &BotHome, spec: &ServiceSpec, installed: Option<&str>) {
@@ -561,11 +579,7 @@ fn print_status(home: &BotHome, spec: &ServiceSpec, installed: Option<&str>) {
     println!(
         "Address:   http://127.0.0.1:{} ({})",
         spec.port,
-        if answers(spec.port) {
-            "answering"
-        } else {
-            "not answering"
-        }
+        answers(who_answers(spec.port, Some(home)))
     );
     println!("Log:       {}", log_path(&home.root).display());
     if !spec.names_this_binary(unit) {
@@ -618,6 +632,7 @@ fn print_log(home: &BotHome, lines: usize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn service_env_lines_are_parsed_without_echoing_values() {
@@ -659,6 +674,38 @@ mod tests {
         let err = install(&home, &npx, true).unwrap_err();
         assert!(err.contains("/jeo-bot#installation"), "{err}");
         assert!(!err.contains("npm install"), "{err}");
+    }
+
+    #[test]
+    fn nobody_is_sent_to_a_program_that_only_calls_itself_jeobts() {
+        let id = jeo_bot_store::random_hex(6).unwrap();
+        let home = BotHome::new(std::env::temp_dir().join(format!("jeo-bot-answer-{id}")));
+        load_or_create_token(&home, None).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let is_real = Arc::new(AtomicBool::new(false));
+        let (real, ours) = (Arc::clone(&is_real), home.clone());
+        std::thread::spawn(move || {
+            use std::io::Read;
+            for mut stream in listener.incoming().flatten() {
+                let mut part = [0; 1024];
+                let n = stream.read(&mut part).unwrap_or(0);
+                let request = String::from_utf8_lossy(&part[..n]);
+                let nonce = request.split_once("nonce=").unwrap().1;
+                let mut says = serde_json::json!({ "service": "jeo-bot" });
+                if real.load(Ordering::SeqCst) {
+                    says["proof"] =
+                        jeo_bot_orch::home_proof::home_proof(&ours, port, &nonce[..64]).into();
+                }
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\n\r\n{says}");
+            }
+        });
+        let err = report_answer(&home, port).unwrap_err();
+        assert!(err.contains("another program answers"), "{err}");
+        assert!(err.contains("Do not give it your token"), "{err}");
+        is_real.store(true, Ordering::SeqCst);
+        assert_eq!(report_answer(&home, port), Ok(()));
+        let _ = fs::remove_dir_all(&home.root);
     }
 
     #[test]
