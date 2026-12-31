@@ -2,7 +2,11 @@
 
 mod proxy;
 mod proxy_key;
+#[doc(hidden)]
+pub mod qr;
 pub mod service;
+#[doc(hidden)]
+pub mod tailscale;
 mod ui;
 
 pub use proxy_key::{load_or_create_proxy_key, proxy_key_path, rotate_proxy_key, PROXY_KEY_FILE};

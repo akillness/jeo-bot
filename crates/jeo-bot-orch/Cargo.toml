@@ -10,6 +10,11 @@ description = "Standalone native orchestration backend resolver and loopback HTT
 [lints]
 workspace = true
 
+# Its program is also the stand-in for `tailscale`, so it has a main() of its own.
+[[test]]
+name = "phone"
+harness = false
+
 [dependencies]
 jeo-bot-ai.workspace = true
 jeo-bot-bots.workspace = true
