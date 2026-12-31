@@ -9,7 +9,7 @@
     "sessionPostHint", "sessionPollOnceHint", "chipPost", "teamJevHint", "teamMemoryHint", "teamJevElsewhere",
     "channelSecurityNote", "aiKeyNote", "providersVaultErrorHint",
     "hostPairHint", "hostPairLocalOnly", "hostPairIosHint", "hostPairSubtitle", "hostTunnelHint", "hostNoAddress", "authSubtitle",
-    "botRemoveHost", "botRemoveRun", "botRemoveRuns", "teamRemoveAlso", "teamRemovedNote", "teamOffWarn",
+    "botRemoveHost", "botRemoveMember", "botRemoveRun", "botRemoveRuns", "teamRemoveAlso", "teamRemovedNote", "teamOffWarn",
     "hideOlderNote", "startAgainNote", "aboutDeleteNote",
     "uncheckedNote", "teamReportNote", "evolveCuaDisabledDesc", "evolveCuaEnabledDesc",
     "teamJevStrictNote", "testDone", "lookOnly", "channelEmpty", "noAiLine",

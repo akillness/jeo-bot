@@ -394,7 +394,9 @@ pub(crate) fn resolve_task_target_and_mode(
             }
             None => {
                 let prof = ask.router_profile.unwrap_or_default();
-                if orch.home.load_router_config()?.is_some() {
+                // As in `complete_chat`: a file without a route in use names no AI.
+                let routes = orch.home.load_router_config()?.map(|cfg| cfg.routes);
+                if routes.is_some_and(|routes| routes.iter().any(|r| r.enabled)) {
                     format!("router:{prof}")
                 } else {
                     "auto".to_string()
@@ -2687,6 +2689,28 @@ mod tests {
             ]
         );
         exec.shutdown_and_join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The last AI was removed, so its route is gone and the file stays. Work for the team is
+    /// then stored like without the file, or no AI could take it.
+    #[test]
+    fn a_router_file_without_a_route_in_use_leaves_the_choice_open() {
+        let (dir, orch) = setup_orch("no_route");
+        let mut bot = orch.home.load_bot("sec").unwrap();
+        bot.provider = None;
+        let mode = |cfg: &jeo_bot_types::RouterConfig| {
+            orch.home.save_router_config(cfg).unwrap();
+            resolve_task_target_and_mode(&orch, &bot, &mut AskOptions::default(), None).unwrap()
+        };
+        let mut cfg = jeo_bot_types::RouterConfig::default();
+        assert_eq!(mode(&cfg), "auto");
+        let mut route = jeo_bot_ai::default_route_for_provider("codex-cli").unwrap();
+        route.enabled = false;
+        cfg.routes = vec![route];
+        assert_eq!(mode(&cfg), "auto");
+        cfg.routes[0].enabled = true;
+        assert_eq!(mode(&cfg), "router:default");
         let _ = fs::remove_dir_all(&dir);
     }
 

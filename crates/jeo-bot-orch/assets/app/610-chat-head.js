@@ -49,7 +49,7 @@
     }
     if (working > 0) return [working === 1 ? t("rowWorking") : tf("headWorkingBots", { n: working }), " is-working"];
     const bot = chat.kind === "bot" ? findBot(chat.bot) : null;
-    if (bot && bot.paused) return [t("rowPaused"), " is-paused"];
+    if ((bot && bot.paused) || isChatPaused(key)) return [t("rowPaused"), " is-paused"];
     if (key.indexOf("new:") === 0) return [t("newChat"), ""];
     return [chat.title, ""];
   }
@@ -88,11 +88,19 @@
     const n = others.length + unseen;
     const words = function (item) { return { n: n, bot: botName(item.face), title: item.title }; };
     if (others.length > 0) return { text: tf(n === 1 ? "waitOne" : "waitMany", words(others[0])), button: t("look"), look: function () { lookAtWaiting(n); } };
-    if (unseen === 0) return null;
+    if (unseen === 0) return closedLine(here);
     return {
       text: at[0] < 0 ? t("waitHere") : tf("waitOne", words(places[0].item)), button: t("look"),
       look: function () { lookHere(places[0].item); }
     };
+  }
+
+  /* Nobody can write here now: that it is so, and the way back. */
+  function closedLine(key) {
+    const sess = (chatInfo(key) || {}).session;
+    const words = { paused: ["chatPaused", "sessionResume"], archived: ["chatArchived", "sessionRestore"] }[sess ? sess.status : ""];
+    if (!words) return null;
+    return { text: t(words[0]), button: t(words[1]), look: function () { updateSession(sess.id, { status: "active" }); } };
   }
 
   function renderWaitingLine() {

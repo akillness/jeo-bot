@@ -67,6 +67,7 @@ mod bot_folders;
 mod chat_links;
 mod host_loops;
 pub(crate) mod hosting;
+mod once;
 mod page_files;
 pub(crate) mod phone;
 pub(crate) mod reader;
@@ -348,6 +349,7 @@ pub(crate) struct UiServerState {
     pub(crate) agent_bins: AgentBinaryOverrides,
     pub(crate) hosting: hosting::HostingState,
     pub(crate) phone: phone::Phone,
+    once: once::Once,
     /// Stops agents that answer outside of tasks: rooms, channels, schedules, requests.
     pub(crate) work: CancelToken,
 }
@@ -402,6 +404,7 @@ impl UiServerState {
             agent_bins,
             hosting: hosting::HostingState::default(),
             phone: phone::Phone::from_env(),
+            once: once::Once::default(),
             work: CancelToken::new(),
         }
     }
@@ -2399,6 +2402,7 @@ fn write_ui_json_scrub(
 ) -> Result<(), std::io::Error> {
     let sanitized = stream.readable(sanitize_and_redact_json(payload, active_token));
     let body = serde_json::to_vec(&sanitized).unwrap_or_else(|_| b"{}".to_vec());
+    stream.answered(status, reason, &body);
     write_ui_bytes(
         stream,
         status,
@@ -3132,6 +3136,23 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         );
     }
     let peer_is_loopback = stream.peer_addr().is_ok_and(|a| a.ip().is_loopback());
+
+    let turn = once::key(method, path, headers).map(|key| ui_state.once.turn(key, stream));
+    match &turn {
+        Some(once::Turn::Again(first)) => {
+            return write_ui_bytes(
+                stream,
+                first.status,
+                &first.reason,
+                "application/json; charset=utf-8",
+                &first.body,
+                &[],
+            );
+        }
+        // Without an answer the page tells its owner to look before sending again.
+        Some(once::Turn::Unknown) => return Ok(()),
+        Some(once::Turn::First(_)) | None => {}
+    }
 
     // 11. REST route dispatch
     match (method, path) {
@@ -8389,6 +8410,10 @@ fn handle_ui_bot_create(
         None => None,
     };
 
+    // Says the same as the first character text of `starter_soul`.
+    let soul = (parsed.get("lang").and_then(Value::as_str) == Some("ko")).then(|| {
+        format!("# {name}\n당신은 친절하고 꼼꼼한 비서입니다. 짧고 정확하게 답하고, 비밀 정보를 지키세요.\n")
+    });
     let orch = make_orch(home, ui_state);
     let result = orch.with_free_slug(&name, slug.as_deref(), |slug| {
         let workspace = match &typed_workspace {
@@ -8410,7 +8435,7 @@ fn handle_ui_bot_create(
             coding_workspace: None,
             thinking,
             template_id: None,
-            soul: None,
+            soul: soul.clone(),
             tools_allow: None,
             skills_allow: None,
             skills_dirs: None,

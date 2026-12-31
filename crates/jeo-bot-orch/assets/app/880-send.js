@@ -264,6 +264,7 @@
     if (!prompt) { showToast(t("toastEmptyPrompt"), "warn"); return; }
     const opened = getActiveSession();
     if (opened && opened.status === "archived") { showToast(t("sessionArchivedReadOnly"), "warn"); return; }
+    if (opened && opened.status === "paused") { showToast(t("sendChatPaused"), "warn"); return; }
     const isRoom = key.indexOf("room:") === 0;
     if (!isRoom && !getSelectedBotObj()) { showToast(t("toastNoBot"), "warn"); return; }
     const folderProblem = mine.files ? typedFolderProblem(key, getSelectedBotObj()) : "";
@@ -341,7 +342,7 @@
     if (!res.ok) {
       const problem = mine.files ? folderErrorText(res, newFolder) : "";
       if (problem) showFolderError(key, problem);
-      else showToast(sendErrorText(res, chatInfo(key) ? chatInfo(key).bot : state.selectedBot), "error");
+      else if (!res.unsure) showToast(sendErrorText(res, chatInfo(key) ? chatInfo(key).bot : state.selectedBot), "error");
       return;
     }
     clearSent(key, typed);
@@ -407,6 +408,7 @@
 
   /* "Only for the next message" switches itself off. */
   function clearSent(key, typed) {
+    setSendNote(key, "");
     waitingText = [key, typed];
     takeWaitingText();
     setChoices(key, { ask: false, test: false, reply: null, fresh: false, team: false, post: false });

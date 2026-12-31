@@ -38,7 +38,9 @@
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) {
-      showToast(extractErrMsg(res.data, res.status), "error");
+      const isLate = res.status === 409 && /'needs_confirm'|already confirmed/.test(safeStr(res.data && res.data.error));
+      if (isLate) showToast(t("confirmLate"), "warn");
+      else showToast(extractErrMsg(res.data, res.status), "error");
       if (isTaskGone(res)) dropGoneTask(taskId);
       renderAll(false);
       return;

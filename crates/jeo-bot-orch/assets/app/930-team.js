@@ -661,6 +661,8 @@
       return note;
     }
     const text = safeStr(error);
+    // Nobody worked on it any longer, see recover_stale_running_tasks() of the server. Its words stand in the steps.
+    if (text.indexOf("recovered stale task") >= 0) return el("div", "msg-error", t("errClosed"));
     const failure = aiFailure(text);
     if (!failure) return el("div", "msg-error", text);
     // Before it may stand that the work goes on: "trying again: ".
@@ -1443,7 +1445,7 @@
 
     const actions = el("div", "creator-actions");
     if (seen && seen.paused) actions.appendChild(resumeButton(act + "resume", slug, "fold:member:" + slug));
-    actions.appendChild(makeButton(act + "edit", "btn-ghost btn-sm", t("teamEditBot") + (hasBotEdits(slug) ? " · " + t("notSaved") : ""), function () { openBotEditor(slug); }));
+    actions.appendChild(makeButton(act + "edit", "btn-ghost btn-sm", t(state.isOwner ? "teamEditBot" : "teamLookBot") + (hasBotEdits(slug) ? " · " + t("notSaved") : ""), function () { openBotEditor(slug); }));
     actions.appendChild(makeButton(act + "remove", "btn-danger btn-sm", t("teamRemove"), function () {
       editTeam(function (c) { dropMember(c, slug); });
       focusAction("team-add-bot");

@@ -341,11 +341,12 @@ test("a slug that cannot be used is explained at its field", async () => {
   dom.botCreateForm.appendChild(dom.botCreateSlug);
   dom.botCreateForm.reset = () => {};
   let answer = {};
+  const sent = [];
   const toasts = [];
   dom.botCreateForm.elements = [dom.botCreateSlug];
   const { page, texts } = pageParts([...BASICS, "createBot", "markField", "clearMark", "clearMarks", "refuseField"], {
-    dom, state: {}, showFormField: (field) => field.focus(), Event: class { constructor(type) { this.type = type; } },
-    apiFetch: async () => answer, extractErrMsg: (data) => data.error, showToast: (text) => toasts.push(text)
+    dom, state: { lang: "ko" }, showFormField: (field) => field.focus(), Event: class { constructor(type) { this.type = type; } },
+    apiFetch: async (_path, opts) => { sent.push(opts.body); return answer; }, extractErrMsg: (data) => data.error, showToast: (text) => toasts.push(text)
   }, "ko");
   const submit = () => page.createBot({ preventDefault() {} });
   const notes = () => dom.botCreateForm.all((n) => n.className === "msg-error").map((n) => n.textContent);
@@ -357,6 +358,7 @@ test("a slug that cannot be used is explained at its field", async () => {
     assert.equal(FakeNode.focused, dom.botCreateSlug);
   }
   assert.deepEqual(toasts, []);
+  assert.equal(sent[0].lang, "ko", "the first character text is in the language of the page");
 
   answer = { ok: false, status: 400, data: { error: "no such agent" } };
   await submit();
@@ -519,9 +521,9 @@ test("after a connection is saved there is one message: that it works, or what i
   const done = [];
   let page_ = "newchannel";
   let env = {};
-  const { page, texts } = pageParts([...BASICS, "saveChannel", "isChannelConnected", "chatKey"], {
+  const { page, texts } = pageParts([...BASICS, "saveChannel", "isChannelConnected", "whyNotRead", "chatKey"], {
     state, dom, wrongChannelField: () => null, parseCsv: () => [], apiFetch: async () => ({ ok: true, status: 201, data: {} }), isPage: (name) => name === page_, backPopup: () => { page_ = "about"; },
-    loadOrch: async () => {}, findChannel: () => ({ name: "ops", channel_id: "C1", env_status: env, problems: [] }),
+    loadOrch: async () => {}, findChannel: () => ({ name: "ops", channel_id: "C1", token_env: "SLACK_BOT_TOKEN", env_status: env, problems: [] }),
     showToast: (text) => done.push(text), openChat: (key) => { page_ = ""; done.push(`chat ${key}`); }, openPopup: (name, arg) => done.push(`page ${name} ${arg ?? ""}`)
   });
   const save = async (editing, value) => {
@@ -532,7 +534,9 @@ test("after a connection is saved there is one message: that it works, or what i
     await page.saveChannel({ preventDefault() {} });
     return done.splice(0);
   };
-  assert.deepEqual(await save(null, { token_env_set: true }), [`${texts.channelToastSaved}ops`, "chat channel:ops"]);
+  const next = texts.channelToastNext.replace("{name}", "ops");
+  assert.ok(next.includes(texts.aboutListen), "the switch by its name");
+  assert.deepEqual(await save(null, { token_env_set: true }), [next, "chat channel:ops", "page about "], "the switch that lets the bot answer is still off");
   assert.deepEqual(await save(null, {}), ["chat channel:ops", "page about "], "its page says what is missing");
   assert.deepEqual(await save("ops", { token_env_set: true }), [`${texts.channelToastSaved}ops`]);
   assert.deepEqual(await save("ops", {}), [], "the page below says it already");
@@ -703,8 +707,10 @@ test("removing a bot says what the team loses with it", () => {
   const box = new FakeNode("div");
   const state = { isOwner: true, bots: [{ slug: "jeo" }, { slug: "nubi", access_mode: "worktree-write", execution_mode: "router:coding", effective_thinking: "high" }], pendingConfirmKey: "", dirty: {} };
   const teamUi = { live: null };
-  const { page, texts } = pageParts([...CARDS, "buildFleetBotCard", "teamLossText", "botAiName", "modeName", "isAutoMode", "thinkingWord"], {
-    state, teamUi, knownText: (prefix, word) => texts[prefix + word], PROFILE_NAMES: pageConst("PROFILE_NAMES"), hasBotEdits: () => false, redrawCards: () => draw()
+  const told = [];
+  state.channels = [];
+  const { page, texts } = pageParts([...CARDS, "buildFleetBotCard", "teamLossText", "isInTeam", "botAiName", "modeName", "isAutoMode", "thinkingWord"], {
+    state, teamUi, toastStillUsed: (res, used, key, name) => told.push([res.status, used.length, key, name]), botName: (slug) => slug, knownText: (prefix, word) => texts[prefix + word], PROFILE_NAMES: pageConst("PROFILE_NAMES"), hasBotEdits: () => false, redrawCards: () => draw()
   });
   const draw = () => {
     box.textContent = "";
@@ -724,12 +730,18 @@ test("removing a bot says what the team loses with it", () => {
   assert.ok(box.textContent.includes(`@nubi · ${texts.aboutAccess_worktree_write} · AI: Coding · ${texts.aboutThink.replace("{level}", texts.thinkHigh)}`));
   teamUi.live = { enabled: true, host_slug: "jeo", led_runs: { jeo: 3 } };
   assert.equal(warning("nubi"), "", "any other bot goes alone");
+  teamUi.page = { config: { workers: [{ slug: "nubi" }] } };
+  assert.equal(warning("nubi"), texts.botRemoveMember);
   assert.equal(warning("jeo"), `${texts.botRemoveHost} ${runs(3)}`);
   teamUi.live = { enabled: true, host_slug: "nubi", led_runs: { jeo: 3 } };
   assert.equal(warning("jeo"), runs(3), "its runs go too when another bot leads now");
   assert.equal(warning("nubi"), texts.botRemoveHost);
   teamUi.live = { enabled: false, host_slug: "jeo", led_runs: { jeo: 1 } };
   assert.equal(warning("jeo"), texts.botRemoveRun, "a team that is off cannot be turned off");
+  state.channels = [{ kind: "slack", name: "picnic", bot_slug: "nubi" }];
+  assert.equal(warning("nubi"), "");
+  assert.equal(state.pendingConfirmKey, "", "the server keeps a bot that answers in a channel, so nobody is asked");
+  assert.deepEqual(told, [[409, 1, "botUsedErr", "nubi"]]);
   state.isOwner = false;
   draw();
   assert.deepEqual(buttons(box), [], "a paired device may change nothing");

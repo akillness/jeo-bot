@@ -458,7 +458,7 @@
     size: "page", node: "bot-editor", foot: "bot-editor-bar", marks: ["sidebar"],
     // The long text can only be scrolled while its field is on. It is read-only there.
     looks: /^bot-edit:soul$/,
-    title: function (slug) { return tf("pageBotEdit", { bot: botName(slug) }); },
+    title: function (slug) { return tf(state.isOwner ? "pageBotEdit" : "pageBotLook", { bot: botName(slug) }); },
     draw: function (slug) {
       // It was saved, and the way back is not finished yet.
       if (popup.target !== null) return;

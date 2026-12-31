@@ -8,7 +8,7 @@ const settle = () => new Promise((done) => setTimeout(done, 5));
 
 const PARTS = [
   ...BASICS, "truncate",
-  "isAutoMode", "isFixedMode", "hasRouter", "connectedAgents", "modeName", "levelName", "modeGroups", "chosenOptions", "botThinking", "addOptions", "fillSelect", "syncSelectors",
+  "isAutoMode", "isFixedMode", "usedRoutes", "hasRouter", "connectedAgents", "modeName", "levelName", "modeGroups", "chosenOptions", "botThinking", "addOptions", "fillSelect", "syncSelectors",
   "choicesOf", "setChoices", "choose", "afterOption", "openChoices", "syncChoices", "setFresh", "canStartFresh", "isWithHost", "canGiveTeam", "channelName", "shortFolder",
   "composerChips", "renderChips", "isTestLine", "buildSendNote", "buildPlusSwitch", "buildFilesMissing", "buildPlusRow", "buildAlways", "buildPostRow", "renderPlus", "replyTo", "copyMessage", "messageRows", "callSomebody",
   "syncComposerRoleUi", "setSendButton", "defaultCodingWorkspace", "syncCodingWorkspaceDefault", "folderErrorText", "showFolderError", "renderCodingPlanCard",
@@ -224,7 +224,9 @@ test("without a router the list offers nothing that needs one", () => {
   const show = (router) => { state.router = router; page.syncSelectors(); return offered(); };
   assert.deepEqual(show({ configured: false, routes: [] }), []);
   assert.equal(options(dom.modeSelect).includes(texts.groupProfiles), false, "and no empty heading");
-  assert.deepEqual(show({ configured: true, routes: [] }), ["router:default", "router:fast", "router:cheap", "router:night"]);
+  const route = (enabled) => ({ configured: true, routes: [{ provider: "codex-cli", model: "gpt-x", enabled }] });
+  assert.deepEqual([show({ configured: true, routes: [] }), show(route(false))], [[], []], "after the last AI was removed");
+  assert.deepEqual(show(route(true)), ["router:default", "router:fast", "router:cheap", "router:night"]);
   const bubble = () => { page.renderPlus(); return dom["plus-model-info"].textContent; };
   assert.equal(bubble(), texts.tipModel);
   show({ configured: false });
@@ -512,6 +514,39 @@ test("a syllable that is typed while the message is on its way stays whole", asy
   page.submitPrompt(false);
   await settle();
   assert.deepEqual(answers.map((answer) => answer[0]), ["안녕", "하", "다"], "nothing is sent twice");
+});
+
+test("a message whose answer was lost warns above the field of its own chat, and only as long as it is true", async () => {
+  const lost = () => { field.page.setSendNote("bot:nubi", "phoneMaybeSent"); return { status: 599, unsure: true, data: { error: "lost" } }; };
+  const field = composer({ chat: "bot:nubi", answer: lost });
+  field.type("Remember the milk");
+  await field.click();
+  assert.deepEqual(field.chips(), [field.texts.phoneMaybeSent], "without a button: nobody knows yet whether it is there");
+  assert.deepEqual(field.sent().map(([what]) => what), ["tasks"], "and nothing that follows into other chats and pages");
+  assert.equal(field.dom.promptInput.value, "Remember the milk");
+  field.set("bot:tok");
+  field.page.syncComposerRoleUi();
+  assert.deepEqual(field.chips(), []);
+  field.set("bot:nubi");
+  field.page.syncComposerRoleUi();
+  assert.deepEqual(field.chips(), [field.texts.phoneMaybeSent]);
+  field.answer = () => ({ task: { id: 9, state: "queued" } });
+  await field.click();
+  assert.deepEqual(field.chips(), [], "the second try went out");
+
+  // Another text is another message.
+  const notes = new Map([["bot:nubi", "phoneMaybeSent"], ["bot:tok", "chatFailed"]]);
+  const promptInput = new FakeNode("textarea");
+  const state = { draftKey: "bot:nubi" };
+  const { page } = pageParts(["bindHistory"], {
+    dom: { promptInput, olderBtn: new FakeNode("button") }, state, sendNotes: notes, keepDraft: () => {}, fitPromptInput: () => {},
+    setSendNote: (key, note) => { assert.equal(note, ""); notes.delete(key); }
+  });
+  page.bindHistory();
+  promptInput.listeners.input();
+  state.draftKey = "bot:tok";
+  promptInput.listeners.input();
+  assert.deepEqual([...notes.keys()], ["bot:tok"], "why it is not sent yet stays");
 });
 
 test("what is paused says so, and how it goes on", async () => {

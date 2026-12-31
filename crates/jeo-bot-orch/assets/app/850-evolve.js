@@ -25,6 +25,21 @@
     return state.evolve && state.evolve.error ? safeStr(state.evolve.error) : evolveError;
   }
 
+  /* The skills of all bots that wait for the owner. The rest of the state is only about one bot. */
+  function waitingSkills() {
+    const skills = state.evolve && state.evolve.skills;
+    return skills && Array.isArray(skills.waiting) ? skills.waiting : [];
+  }
+
+  /* Page "skills" begins with `bot`, or where something waits when that is not so for the bot of the chat. */
+  function openSkills(bot) {
+    openEvolve();
+    const waits = waitingSkills();
+    const isMine = waits.some(function (skill) { return skill.bot_slug === state.selectedBot; });
+    const slug = safeStr(bot) || (waits.length > 0 && !isMine ? waits[0].bot_slug : "");
+    if (slug && slug !== state.selectedBot) showEvolveOf(slug);
+  }
+
   function openEvolve() {
     evolvePick.bot = "";
     loadEvolveOverview();
@@ -117,11 +132,11 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderSkillsView(); return; }
     state.evolveOwnerChecks.delete(key);
-    showToast(t("evolveToastSkillDone") + skillName + " (" + t({ approve: "evolveApprove", reject: "evolveReject" }[action] || "evolveDefer") + ")", "success");
+    showToast(t("evolveToastSkillDone") + skillName + " (" + t(action === "approve" ? "evolveApprove" : "evolveReject") + ")", "success");
     await loadEvolveAgain();
   }
 
-  async function submitSkillRestore(botSlug, batchId, expectedSha, key) {
+  async function submitSkillRestore(botSlug, batchId, expectedSha, key, name) {
     if (!state.evolveOwnerChecks.get(key)) { showToast(t("evolveOwnerConfirmRequired"), "warn"); return; }
     if (state.evolveBusy.has(key)) return;
     state.evolveBusy.add(key);
@@ -138,7 +153,7 @@
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderSkillsView(); return; }
     state.evolveOwnerChecks.delete(key);
-    showToast(t("evolveToastRestored") + batchId, "success");
+    showToast(t("evolveToastRestored") + name, "success");
     await loadEvolveAgain();
   }
 

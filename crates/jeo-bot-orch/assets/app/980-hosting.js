@@ -394,6 +394,11 @@
       dom.authTitle.tabIndex = -1;
       dom.authTitle.setAttribute("aria-live", "polite");
       dom.authTitle.setAttribute("aria-describedby", "auth-subtitle");
+      const line = el("div", "auth-title-line");
+      dom.authTitle.parentNode.insertBefore(line, dom.authTitle);
+      line.appendChild(dom.authTitle);
+      signIn.tip = el("span", "auth-title-tip");
+      line.appendChild(signIn.tip);
       signIn.more = el("div", "sign-in-more");
       dom.authSubtitle.parentNode.insertBefore(signIn.more, dom.authSubtitle.nextSibling);
       signIn.note = el("p", "form-hint");
@@ -412,16 +417,15 @@
     clearNode(dom.authLogoSlot);
     dom.authLogoSlot.appendChild(screen === "wait" ? makeArt("sleep", 140, 112) : makeArt("hello", 120, 135));
     clearNode(box);
+    clearNode(signIn.tip);
     const add = function (action, className, key, run) { box.appendChild(makeButton(action, "auth-submit " + className, t(key), run)); };
     if (screen === "wait") add("sign-in:try", "btn-primary", "phoneTryNow", connectNow);
     if (screen === "code" && isIos() && isInstalled()) add("sign-in:paste", "btn-primary", "phonePaste", pasteCode);
     if (screen === "ios") {
       add("sign-in:home", "btn-primary", "phoneIosApp", goToHomeScreen);
       add("sign-in:here", "btn-ghost", "phoneIosHere", openHere);
-      const soon = el("div", "sign-in-note");
-      soon.appendChild(el("span", "", t("phoneSoon")));
-      soon.appendChild(infoDot(signInTitle(screen), "phoneIosTip"));
-      box.appendChild(soon);
+      box.appendChild(el("p", "sign-in-note", t("phoneSoon")));
+      signIn.tip.appendChild(infoDot(signInTitle(screen), "phoneIosTip"));
     }
     if (screen === "steps") {
       box.appendChild(makeHomeSteps(["phoneIosStep1", "phoneIosStep2", "phoneIosStep3"]));
@@ -537,11 +541,10 @@
     hostingUi.failed = !res.ok;
     if (res.ok) hostingUi.data = res.data;
     redrawHosting();
-    if (isPage("channels")) renderChannelsView();
   }
 
   function redrawHosting() {
-    if (!isPage("hosting") && !isPage("phone")) return;
+    if (!isPage("hosting") && !isPage("phone") && !isPage("channels")) return;
     state.dirty.page = true;
     flushRender();
   }
@@ -839,14 +842,13 @@
     return box;
   }
 
-  function buildBackground(data) {
-    return hostingPart("hostBackground", [["run_schedules", "hostSchedules"], ["resume_channels", "hostChannels"]].map(function (item) {
-      return makeSwitch("hosting:" + item[0], t(item[1]), "", data.config[item[0]] === true, function (on) {
-        const change = {};
-        change[item[0]] = on;
-        saveHosting(change);
-      });
-    }));
+  /* What goes on by itself: "run_schedules" here, "resume_channels" on the page of the channels. */
+  function makeKeepSwitch(name, key) {
+    return makeSwitch("hosting:" + name, t(key), "", hostingUi.data.config[name] === true, function (on) {
+      const change = {};
+      change[name] = on;
+      saveHosting(change);
+    });
   }
 
   /* Whether JeoBts goes on without its terminal window, and the command for it. */
@@ -902,7 +904,7 @@
       add("address", [data.public_origin, data.public_origin_source].join("|"), function () { return buildAddress(data); });
       add("pairing", [pair ? pair.code : "", Boolean(pair) && secondsLeft(pair) > 0, hostingUi.arrived].join("|"), function () { return buildPairing(pair); });
       add("days", data.config.device_ttl_days + "|" + hostingUi.tries, function () { return buildDays(data); });
-      add("background", [data.config.run_schedules, data.config.resume_channels, hostingUi.tries].join("|"), function () { return buildBackground(data); });
+      add("background", [data.config.run_schedules, hostingUi.tries].join("|"), function () { return hostingPart("hostBackground", [makeKeepSwitch("run_schedules", "hostSchedules")]); });
       add("service", JSON.stringify(data.service), function () { return hostingPart("hostService", serviceNodes(data.service)); });
     }
     if (data) add("guides", Boolean(hostingUi.installPrompt), buildGuides);

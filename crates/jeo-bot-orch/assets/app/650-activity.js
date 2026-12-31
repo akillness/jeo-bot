@@ -85,6 +85,11 @@
       aiAddressOther: "Another address (optional)",
       aiUseFor: "Use for {bot}",
       aiDefault: "Use as the default",
+      aiFirst: "Default",
+      aiRemoveLast: "No other AI is connected. Without it no bot can answer.",
+      aiRemoveUsed: "Set to this AI: {names}. They cannot answer without it.",
+      aiRemoveKey: "The saved key is deleted.",
+      aiRemoveSettings: "Its settings are deleted.",
       aiAccount: "Account",
       aiAccountNow: "Signed in as",
       aiModels: "Models that can be used",
@@ -130,7 +135,6 @@
       jevModeToastUpdated: "JEV: ",
       evHeadUse: "In use",
       evNoneUsed: "No skill is in use yet.",
-      evolveDefer: "Later",
       evFrom_human_authored: "written by a person",
       evFrom_external_readonly: "from a skill folder",
       evFrom_auto_learned: "learned by itself",
@@ -251,6 +255,7 @@
       evolveNoReceipts: "No receipts yet.",
       evolveDriftHalted: "The memory has changed too much, so new kinds of notes are not approved by themselves. Look at the problems, and go back to a saved state if needed.",
       evolveOwnerConfirm: "I have looked at it myself",
+      evolveOnComputer: "Decide this on the computer that runs JeoBts.",
       evolveOwnerConfirmRequired: "First tick the box that says you have looked at it.",
       evolveRollback: "Go back to this",
       evolvePending: "Waits for you",
@@ -339,6 +344,7 @@
       setAdvisory: "Assist",
       setEnforce: "Strict",
       loadAgain: "Load again",
+      loadedAgain: "Everything is up to date.",
       lookTheme: "Colours",
       lookLayout: "Layout",
       lookLang: "Language",
@@ -441,6 +447,11 @@
       aiAddressOther: "다른 주소 (선택)",
       aiUseFor: "{bot} 봇에 쓰기",
       aiDefault: "기본으로 쓰기",
+      aiFirst: "기본",
+      aiRemoveLast: "연결된 다른 AI가 없습니다. 제거하면 어떤 봇도 답할 수 없습니다.",
+      aiRemoveUsed: "이 AI로 정해 둔 곳: {names}. 제거하면 답할 수 없습니다.",
+      aiRemoveKey: "저장한 키가 지워집니다.",
+      aiRemoveSettings: "저장한 설정이 지워집니다.",
       aiAccount: "계정",
       aiAccountNow: "로그인한 계정",
       aiModels: "쓸 수 있는 모델",
@@ -486,7 +497,6 @@
       jevModeToastUpdated: "JEV: ",
       evHeadUse: "사용 중인 스킬",
       evNoneUsed: "아직 사용 중인 스킬이 없습니다.",
-      evolveDefer: "나중에",
       evFrom_human_authored: "사람이 씀",
       evFrom_external_readonly: "스킬 폴더에서 가져옴",
       evFrom_auto_learned: "스스로 배움",
@@ -607,6 +617,7 @@
       evolveNoReceipts: "영수증이 아직 없습니다.",
       evolveDriftHalted: "기억이 너무 많이 바뀌어 새 항목을 자동으로 승인하지 않습니다. 문제를 확인하고, 필요하면 저장된 상태로 되돌리세요.",
       evolveOwnerConfirm: "직접 확인했습니다",
+      evolveOnComputer: "JeoBts가 실행 중인 컴퓨터에서 결정해 주세요.",
       evolveOwnerConfirmRequired: "먼저 ‘직접 확인했습니다’에 체크하세요.",
       evolveRollback: "이 상태로 되돌리기",
       evolvePending: "확인할 스킬",
@@ -695,6 +706,7 @@
       setAdvisory: "돕기",
       setEnforce: "엄격하게",
       loadAgain: "다시 불러오기",
+      loadedAgain: "최신 상태입니다.",
       lookTheme: "색",
       lookLayout: "간격",
       lookLang: "언어",
@@ -774,7 +786,7 @@
   /* A task that waits stands above as a card with its buttons. The list shows it only to a search. */
   function matchesFilter(task) {
     if (task.state === "needs_confirm" && !state.searchQuery.trim()) return false;
-    if (state.filter === "bot") return task.bot_slug === state.selectedBot;
+    if (state.filter === "bot") return isOfBot(task);
     return state.filter === "all" || task.state === state.filter;
   }
 
@@ -796,11 +808,22 @@
     return hay.indexOf(q) >= 0;
   }
 
+  /* Work of the team belongs to the bot that leads it. */
+  function runsOfBot() {
+    return teamRunList().filter(function (run) { return run.host_slug === state.selectedBot; });
+  }
+
+  /* The tasks of the open bot. What it did for a request that it led itself stands in the row of that one. */
+  function isOfBot(task) {
+    if (task.bot_slug !== state.selectedBot) return false;
+    return !isTeamTask(task) || !runsOfBot().some(function (run) { return run.id === task.execution_options.delegation.run_id; });
+  }
+
   /* What the list "Show" offers: value, name, number. The numbers count all tasks of the server. How many
      a single bot has is only known when all of them are here: `true` says that there are more. */
   function activityChoices() {
     const c = state.counts;
-    const mine = activityTasks().filter(function (task) { return task.bot_slug === state.selectedBot; }).length;
+    const mine = activityTasks().filter(isOfBot).length + runsOfBot().length;
     const whole = state.tasksById.size >= countAllTasks() || (state.filter === "bot" && olderTasks.of === shownTasks() && olderTasks.whole);
     return [
       ["all", t("actAll"), countAllTasks()],
@@ -930,9 +953,14 @@
   function renderTaskRowsOnly() {
     const team = state.filter === "team";
     const sorted = activityTasks();
-    const shown = team ? teamRunList().filter(matchesRunSearch) : sorted.filter(function (task) { return matchesFilter(task) && matchesSearch(task); });
+    const runs = team ? teamRunList() : (state.filter === "bot" ? runsOfBot() : []);
+    const tasks = team ? [] : sorted.filter(function (task) { return matchesFilter(task) && matchesSearch(task); });
     const searching = Boolean(state.searchQuery.trim());
-    const rows = shown.map(function (item) { return team ? { run: item } : { task: item }; });
+    const rows = tasks.map(function (task) { return { task: task, at: task.created_at }; });
+    runs.filter(matchesRunSearch).forEach(function (run) {
+      const at = rows.findIndex(function (row) { return row.at < run.created_at; });
+      rows.splice(at < 0 ? rows.length : at, 0, { run: run, at: run.created_at });
+    });
     const note = team || !isShownCut(sorted) ? "" : t({ loading: "detLoading", failed: "actMissing" }[olderTasks.state] || (searching ? "actSearched" : "actNewest"));
     if (rows.length > 0) {
       if (note) rows.push({ note: note });
@@ -964,8 +992,7 @@
       .map(function (item) { return state.tasksById.get(item.id); }).filter(Boolean);
     const skills = waits.filter(function (item) { return item.kind === "skill"; });
     // A paired phone cannot approve a skill. It says so, and does not count it.
-    const own = state.isOwner || !state.evolve || !state.evolve.skills ? [] : state.evolve.skills.pending_confirm;
-    const elsewhere = Array.isArray(own) ? own.length : 0;
+    const elsewhere = state.isOwner ? 0 : waitingSkills().length;
     dom.tasksConfirmSection.hidden = waits.length + elsewhere === 0;
     dom.confirmSectionCount.hidden = waits.length === 0;
     dom.confirmSectionCount.textContent = String(waits.length);
@@ -977,11 +1004,11 @@
       });
     }
     const rows = skills.map(function (item) { return { skill: item }; }).concat(elsewhere > 0 ? [{ n: elsewhere }] : []);
-    reconcileChildren(byId("waits-skills"), rows, function (row) { return row.skill ? "skill:" + row.skill.id : "elsewhere"; }, function (row) {
+    reconcileChildren(byId("waits-skills"), rows, function (row) { return row.skill ? "skill:" + row.skill.face + ":" + row.skill.id : "elsewhere"; }, function (row) {
       return JSON.stringify([state.lang, row, row.skill ? botName(row.skill.face) : ""]);
     }, function (row) {
       if (!row.skill) return el("p", "act-elsewhere", tf("actOnComputer", { n: row.n }));
-      return makeLinkRow("skill-waits:" + row.skill.id, tf("actSkill", { name: row.skill.id }), botName(row.skill.face), function () { openPopup("skills"); });
+      return makeLinkRow("skill-waits:" + row.skill.face + ":" + row.skill.id, tf("actSkill", { name: row.skill.id }), botName(row.skill.face), function () { openPopup("skills", row.skill.face); });
     });
     return tasks;
   }
@@ -1156,7 +1183,7 @@
     const stopped = task.state === "cancelled";
     const why = stopped ? stopReason(task.error_text) : safeStr(task.error_text);
     if (why) {
-      parts.push({ key: "why", sig: [why, stopped], build: function () {
+      parts.push({ key: "why", sig: [why, stopped, Boolean(state.agents)], build: function () {
         return stopped ? makeSection(t("detStopped"), el("div", "msg-body det-text", why)) : makeSection(t("detError"), makeErrorNote(why));
       } });
     }

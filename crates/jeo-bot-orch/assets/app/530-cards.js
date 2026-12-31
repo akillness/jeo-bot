@@ -77,9 +77,9 @@
     draw: renderSessionsView
   };
 
-  /* The same card stands on page "earlier" and under the name of the chat. */
+  /* The same card stands on page "earlier" and under the name of the chat. An AI can be removed too. */
   function redrawCards() {
-    markDirty({ sessions: true, channels: true });
+    markDirty({ sessions: true, channels: true, page: isPage("ai") });
     flushRender();
   }
 
@@ -94,7 +94,6 @@
     } else if (count) row.text += " · " + count;
     row.key = "earlier:" + s.id;
     row.clock = rowTime(s.updated_at);
-    row.paused = s.status === "paused";
     return row;
   }
 
@@ -224,7 +223,12 @@
     card.appendChild(makeLinkRow("bot-edit-open:" + b.slug, tf("aboutEdit", { bot: safeStr(b.name || b.slug) }), hasBotEdits(b.slug) ? t("notSaved") : "", function () { openBotEditor(b.slug); }));
     card.appendChild(makeActRow("bot-pause:" + b.slug, t(b.paused ? "botResume" : "botPause"), function () { toggleBotPause(b.slug, !b.paused); }));
     const key = "del_bot:" + b.slug;
-    const remove = makeLossRow("bot-remove:" + b.slug, key, "botRemove", "botConfirmRemove", function () { removeBot(b.slug); });
+    const used = state.channels.filter(function (ch) { return ch.bot_slug === b.slug; });
+    // The server keeps a bot that answers in a channel, so nobody is asked whether it may go.
+    const remove = used.length > 0
+      ? makeActRow("bot-remove:" + b.slug, t("botRemove"), function () { toastStillUsed({ status: 409 }, used, "botUsedErr", botName(b.slug)); })
+      : makeLossRow("bot-remove:" + b.slug, key, "botRemove", "botConfirmRemove", function () { removeBot(b.slug); });
+    if (used.length > 0) remove.classList.add("is-loss");
     const loss = state.pendingConfirmKey === key ? teamLossText(b.slug) : "";
     if (loss) {
       const warning = el("div", "alert-banner is-warn card-banner", loss);

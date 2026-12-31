@@ -45,6 +45,12 @@
   width: 140px;
 }
 
+.auth-title-line {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
 .auth-title {
   margin: 0;
   font-size: 20px;

@@ -17,6 +17,8 @@
     const headers = { Accept: "application/json" };
     if (isChange && path !== "/api/ui/auth" && path !== "/api/ui/pair") {
       headers["X-Jeo-Csrf-Token"] = readCsrfToken();
+      // A browser repeats a request by itself when the connection is cut. The server knows it by this.
+      headers["X-Jeo-Once"] = Date.now().toString(36) + Math.random().toString(36).slice(2);
     }
     let body = undefined;
     if (opts.body !== undefined) {
@@ -50,7 +52,8 @@
       if (message && !wasOffline) keepUnsure(message);
       // Only a change has to be tried again by hand; the page asks its questions again by itself.
       const why = wasOffline ? "phoneNoNet" : (message ? "phoneMaybeSent" : (isChange ? "networkError" : "phoneNoAnswer"));
-      return { ok: false, status: 0, data: { error: deviceText(why) } };
+      // `unsure`: it stands above the field of its chat already.
+      return { ok: false, status: 0, data: { error: deviceText(why) }, unsure: why === "phoneMaybeSent" };
     } finally {
       timers.forEach(function (timer) { window.clearTimeout(timer); });
       openChanges.delete(stop);

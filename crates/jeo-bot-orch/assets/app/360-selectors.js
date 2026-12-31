@@ -35,10 +35,17 @@
     return t(key) === key ? level : t(key);
   }
 
+  /* What answers when nobody chose an AI: a list of the server, called routes. */
+  function usedRoutes() {
+    const routes = state.router && Array.isArray(state.router.routes) ? state.router.routes : [];
+    return routes.filter(function (r) { return r && r.enabled !== false; });
+  }
+
   /* Without a router every message with "Fast" or "Coding" fails, and so does a real "Automatic". That
-     is so for everybody who connected an AI on the page and never ran the setup in the terminal. */
+     is so for everybody who connected an AI on the page and never ran the setup in the terminal, and
+     after the last AI was removed. */
   function hasRouter() {
-    return !(state.router && state.router.configured === false);
+    return !state.router || usedRoutes().length > 0;
   }
 
   /* Every choice but the first: by purpose, then the models of each AI that is connected. `coding`: with
@@ -60,9 +67,7 @@
       if (fresh.length > 0) groups.push({ label: label, options: fresh });
     };
     const profiles = !hasRouter() ? [] : (state.profiles.length > 0 ? state.profiles : DEFAULT_PROFILES);
-    const routes = (state.router && Array.isArray(state.router.routes) ? state.router.routes : []).filter(function (r) {
-      return r && r.enabled !== false && r.provider && r.model;
-    });
+    const routes = usedRoutes().filter(function (r) { return r.provider && r.model; });
     const routesOf = function (provider) {
       return routes.filter(function (r) { return r.provider === provider; }).map(function (r) { return "pinned:" + r.provider + "/" + r.model; });
     };

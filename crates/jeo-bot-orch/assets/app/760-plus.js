@@ -15,6 +15,8 @@
       sendBotPaused: "{bot} is paused. Tap the name on top, then Resume.",
       sendBotPausedPhone: "{bot} is paused. Resume it on the computer that runs JeoBts.",
       toastEmptyPrompt: "Write something first.",
+      chatPaused: "This conversation is paused.",
+      chatArchived: "This conversation is archived.",
       sessionArchivedReadOnly: "This conversation is archived. Restore it to write here.",
       plusStay: "For this conversation",
       plusNext: "Only for the next message",
@@ -91,6 +93,8 @@
       sendBotPaused: "{bot} 봇이 일시정지되어 있습니다. 위의 이름을 누르고 재개를 누르세요.",
       sendBotPausedPhone: "{bot} 봇이 일시정지되어 있습니다. JeoBts가 실행 중인 컴퓨터에서 재개하세요.",
       toastEmptyPrompt: "먼저 메시지를 쓰세요.",
+      chatPaused: "일시정지한 대화입니다.",
+      chatArchived: "보관된 대화입니다.",
       sessionArchivedReadOnly: "보관된 대화입니다. 여기에 쓰려면 복원하세요.",
       plusStay: "이 대화에서 계속",
       plusNext: "다음 메시지 하나만",
@@ -172,7 +176,7 @@
     fresh: { post: false, team: false, reply: null }
   };
   const chosenIn = new Map();
-  // Why the message of a chat is not sent yet: the key of a text.
+  // Why the message of a chat is not sent yet, or that nobody knows whether it was: the key of a text.
   const sendNotes = new Map();
 
   function choicesOf(key) {
@@ -332,7 +336,8 @@
     const line = el("div", "send-note" + (failed ? " is-bad" : ""));
     line.setAttribute("role", failed ? "alert" : "status");
     line.appendChild(el("span", "send-note-text", t(key)));
-    if (failed) line.appendChild(makeButton("send-retry", "btn-ghost btn-sm", t("tryAgain"), loadForSending));
+    // What may have arrived is looked for by itself, and sent again only by the owner.
+    if (failed && key !== "phoneMaybeSent") line.appendChild(makeButton("send-retry", "btn-ghost btn-sm", t("tryAgain"), loadForSending));
     return line;
   }
 

@@ -194,7 +194,7 @@ What happens to a message that was not answered in time depends on how it came i
 - **Polling:** the message is not marked as done, so the next listener reads it again and answers it.
 - **Signed webhooks:** the answer is lost. Discord or Slack already got `200` and does not send the message again. Ask again in the channel.
 
-JeoBts can go on with the same channels after a restart. Open **Use on your phone**, then **Other ways to connect**, and switch on **Listen to the same channels again after a restart**. More in [Schedules and channels in the background](./HOSTING.md#schedules-and-channels-in-the-background).
+JeoBts can go on with the same channels after a restart. Open **Settings**, then **Slack and Discord**, and switch on **Listen to the same channels again after a restart**. More in [Schedules and channels in the background](./HOSTING.md#schedules-and-channels-in-the-background).
 
 ## Two ways to receive messages
 

@@ -37,6 +37,7 @@
       stWaiting: "Waiting",
       stWorking: "Working",
       stStopped: "Stopped",
+      confirmLate: "This was already answered somewhere else.",
       stFailed: "Failed",
       partNext: "Next",
       testOnly: "Test only",
@@ -108,6 +109,7 @@
       stWaiting: "대기",
       stWorking: "작업 중",
       stStopped: "멈춤",
+      confirmLate: "다른 곳에서 이미 답했습니다.",
       stFailed: "실패",
       partNext: "다음 차례",
       testOnly: "시험만",
@@ -457,6 +459,11 @@
     return Boolean(hit) && (slug === undefined || hit[1] === slug);
   }
 
+  /* What stands in the bubble for this answer. */
+  function spokenText(text, slug) {
+    return isTestLine(safeStr(text), slug) ? t("testDone") : safeStr(text);
+  }
+
   function buildTaskAnswer(task) {
     if (task.state === "needs_confirm") return buildConfirmCard(task, true);
     const botBubble = el("div", "msg-bubble");
@@ -497,7 +504,7 @@
     if (notice) turn.appendChild(el("p", "msg-notice", notice));
     const end = isTerminalState(task.state) ? task.finished_at || task.updated_at : "";
     if (end && needsTime(task.created_at, end)) turn.appendChild(buildTimeRow(end));
-    const more = makeMoreButton("task:" + task.id, safeStr(task.result_text || task.prompt) || taskTitle(task));
+    const more = makeMoreButton("task:" + task.id, spokenText(task.result_text, task.bot_slug) || safeStr(task.prompt) || taskTitle(task));
     turn.appendChild(task.state === "needs_confirm" ? buildCardSaid(task.bot_slug, buildTaskAnswer(task), more) : buildSaid(task.bot_slug, end, [buildTaskAnswer(task)], more));
     return turn;
   }
@@ -508,7 +515,9 @@
     return JSON.stringify([
       state.lang, state.isOwner, bot.avatar, bot.name, task.state, task.dry_run, task.confirm_choice_label, task.prompt || task.title,
       task.result_text, task.error_text, chatTime(task.created_at), isTerminalState(task.state) ? task.finished_at || task.updated_at : "",
-      asks, state.notices.get(task.id), state.pendingConfirm.has(task.id), state.pendingCancel.has(task.id)
+      asks, state.notices.get(task.id), state.pendingConfirm.has(task.id), state.pendingCancel.has(task.id),
+      // An error names the AI as its page does, once that is known.
+      Boolean(task.error_text && state.agents)
     ]);
   }
 
@@ -604,7 +613,7 @@
   function buildTeamTurn(run) {
     const turn = el("div", "thread-turn");
     turn.appendChild(buildAsked(run.request, run.created_at, false));
-    const more = makeMoreButton("run:" + run.id, run.result || run.request);
+    const more = makeMoreButton("run:" + run.id, spokenText(run.result) || run.request);
     if (runWaits(run)) {
       const card = el("div", "msg-bubble team-run-bubble");
       card.appendChild(buildRunCard(run, "chat"));
@@ -826,7 +835,7 @@
       return (isTeamRun(entry) ? "run:" : "turn:") + entry.id;
     }, function (entry) {
       if (entry.empty) return JSON.stringify([state.lang, entry.empty, bot.name, bot.avatar, botDescription(bot), sharesWithTeam(bot)]);
-      return isTeamRun(entry) ? state.isOwner + runSig(entry, "chat") : taskSig(entry);
+      return isTeamRun(entry) ? JSON.stringify([state.isOwner, Boolean(state.agents)]) + runSig(entry, "chat") : taskSig(entry);
     }, function (entry) {
       if (entry.empty) return entry.empty === "ready" ? buildEmptyChat(chatInfo(key), bot) : buildNoHistory(key, entry.empty === "failed");
       return isTeamRun(entry) ? buildTeamTurn(entry) : buildTaskTurn(entry);
@@ -870,11 +879,12 @@
     }
     renderMentionChips(room);
 
-    // A bot that was called and could not answer.
-    const failed = handoffs.filter(function (h) { return h.status === "dead_mail"; }).map(function (h) {
-      return { handoff: h.id, id: h.id, created_at: h.updated_at || h.created_at, slug: h.to_bot, error: safeStr(h.error) };
+    // A bot that was called and could not answer, or was stopped.
+    const silent = handoffs.filter(function (h) { return h.status === "dead_mail" || h.status === "cancelled_by_stop"; }).map(function (h) {
+      const stopped = h.status === "cancelled_by_stop";
+      return { handoff: h.id, id: h.id, created_at: h.updated_at || h.created_at, slug: h.to_bot, stopped: stopped, error: stopped ? "" : safeStr(h.error) };
     });
-    const entries = messages.concat(failed).sort(function (a, b) {
+    const entries = messages.concat(silent).sort(function (a, b) {
       return a.created_at === b.created_at ? 0 : (a.created_at < b.created_at ? -1 : 1);
     });
     const shown = withTimes(entries);
@@ -898,7 +908,8 @@
     const name = el("span", "msg-name", botName(sender));
     name.setAttribute("aria-hidden", "true");
     const bubble = el("div", "msg-bubble");
-    if (m.handoff) {
+    if (m.stopped) bubble.appendChild(el("strong", "msg-word", t("stStopped")));
+    else if (m.handoff) {
       bubble.appendChild(el("strong", "msg-word is-bad", t("stFailed")));
       // Some reasons have nothing to do with an AI: the bot is paused, or was removed.
       const why = m.error ? extractErrMsg({ error: m.error }, 0) : "";

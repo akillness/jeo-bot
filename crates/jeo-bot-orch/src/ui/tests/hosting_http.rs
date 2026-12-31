@@ -1,5 +1,6 @@
 //! Public origin, pairing, paired-device scope, proxy key and owner confirmation, over HTTP.
 
+mod message_twice;
 mod remote_reader;
 mod skill_text;
 

@@ -33,8 +33,8 @@
     return t(!ex.enabled ? "setWatching" : (ex.dry_run ? "setTest" : "setRunning"));
   }
 
-  function skillState(evolve) {
-    const waiting = evolve.skills && Array.isArray(evolve.skills.pending_confirm) ? evolve.skills.pending_confirm.length : 0;
+  function skillState() {
+    const waiting = waitingSkills().length;
     return waiting > 0 ? tf("setWaits", { n: waiting }) : t("setQuiet");
   }
 
@@ -60,7 +60,7 @@
   function renderSettings() {
     const evolve = state.evolve && !state.evolve.error ? state.evolve : null;
     const none = state.evolveInFlight && !state.evolve ? ON_ITS_WAY : "";
-    const waiting = evolve ? skillState(evolve) : none;
+    const waiting = evolve ? skillState() : none;
     const memory = evolve ? memoryState(evolve) : none;
     const jev = evolve ? jevState(evolve) : none;
     [
@@ -177,7 +177,9 @@
     if (!state.authenticated) return;
     dom.globalRefreshBtn.disabled = true;
     try {
-      await loadEverything();
+      const res = await loadEverything();
+      if (res.ok) showToast(t("loadedAgain"), "success");
+      else if (res.status !== 401) showToast(extractErrMsg(res.data, res.status), "error");
     } finally {
       dom.globalRefreshBtn.disabled = false;
       if (isPage("status")) focusAction("load-again");
@@ -186,7 +188,7 @@
 
   async function loadEverything() {
     const res = await apiFetch("/api/ui/state");
-    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return res; }
     if (res.ok && res.data) {
       applySnapshot(res.data, false);
       if (!state.sseSource) connectSse();
@@ -194,6 +196,7 @@
     await Promise.all([
       loadTasksInitial(), loadOrch({ force: true }), loadEvolveOverview({ force: true }), loadProviders(false, { force: true }), reloadActiveRoom()
     ]);
+    return res;
   }
 
   function bindSettings() {

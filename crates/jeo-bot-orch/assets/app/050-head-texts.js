@@ -48,6 +48,7 @@
       botResume: "Resume",
       botRemove: "Remove",
       botRemoveHost: "This bot is the host of the team. Deleting it turns the team off.",
+      botRemoveMember: "This bot is on the team and leaves it too.",
       botRemoveRun: "This bot has led team work: 1 team run and its answer will be deleted.",
       botRemoveRuns: "This bot has led team work: {n} team runs and their answers will be deleted.",
       scThinking: "Thinking (optional)",
@@ -173,7 +174,7 @@
       agentsCopied: "Copied to clipboard.",
       agentsCopyFallback: "Copy manually: ",
       codingWorkspacePlaceholder: "/path/to/project",
-      codingModeHint: "A run that may change files waits for your choice first: run it, only show the plan, or cancel.",
+      codingModeHint: "Before files may change, you are asked: go ahead, only test it, or cancel.",
       codingDoneToast: "Coding run finished."
     },
     ko: {
@@ -204,6 +205,7 @@
       botResume: "재개",
       botRemove: "제거",
       botRemoveHost: "이 봇은 팀의 대표 봇입니다. 삭제하면 팀이 꺼집니다.",
+      botRemoveMember: "이 봇은 팀에 들어 있습니다. 제거하면 팀에서도 빠집니다.",
       botRemoveRun: "이 봇이 이끈 팀 실행 기록 1개와 그 답변도 함께 삭제됩니다.",
       botRemoveRuns: "이 봇이 이끈 팀 실행 기록 {n}개와 그 답변도 함께 삭제됩니다.",
       scThinking: "사고 수준 (선택)",
@@ -329,7 +331,7 @@
       agentsCopied: "클립보드에 복사했습니다.",
       agentsCopyFallback: "직접 복사하세요: ",
       codingWorkspacePlaceholder: "/path/to/project",
-      codingModeHint: "파일을 바꿀 수 있는 실행은 먼저 선택을 기다립니다: 실행, 계획만 보기, 취소.",
+      codingModeHint: "파일을 바꾸기 전에 먼저 묻습니다. 그대로 진행하거나, 시험만 하거나, 취소할 수 있습니다.",
       codingDoneToast: "코딩 작업이 완료되었습니다."
     }
   };

@@ -213,6 +213,10 @@
   border-radius: var(--radius-pill);
 }
 
+.connection-line + .list-search {
+  margin-top: 10px;
+}
+
 /* Android: whether JeoBts goes to the home screen. */
 .install-ask {
   display: flex;

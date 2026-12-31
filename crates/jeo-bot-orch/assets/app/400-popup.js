@@ -172,7 +172,10 @@
     const top = topLayer();
     const open = top && top.name !== LIST_LAYER ? top : null;
     state.page = open ? open.name : "";
+    const wasOpen = state.drawerOpen;
     state.drawerOpen = listLayers() === 1;
+    // Whoever opens the list again looks for a chat, not for what was filtered last time.
+    if (wasOpen && !state.drawerOpen && isNarrow()) chooseListFilter("all");
     dom.navSidebar.classList.toggle("is-open", state.drawerOpen);
     dom.mobileMenuBtn.setAttribute("aria-expanded", state.drawerOpen ? "true" : "false");
     dom.popup.hidden = !open;
@@ -193,6 +196,7 @@
       renderPopupHead(true);
       dom.popupBody.scrollTop = open.scroll;
     }
+    placeConnectionLine();
     renderPopupFoot();
     onPageDrawn();
     syncModalInert();

@@ -37,10 +37,9 @@
     // Only the owner at this computer can do these steps. Hidden or done once, they stay away.
     const steps = state.isOwner && !safeStorageGet(STORAGE_START_KEY) ? startSteps() : [];
     if (steps.length > 0 && steps.every(function (s) { return s.done; })) safeStorageSet(STORAGE_START_KEY, "done");
-    // The list of AIs comes a moment later: until then, step 1 alone does not open the block.
-    const aiKnown = Boolean(state.agents);
-    const open = steps.some(function (s) { return !s.done && (aiKnown || s.id !== "ai"); });
-    const sig = open ? JSON.stringify([state.lang, aiKnown, steps]) : "";
+    // The list of AIs comes a moment later. Before that, step 1 would look open and then get its tick.
+    const open = Boolean(state.agents) && steps.some(function (s) { return !s.done; });
+    const sig = open ? JSON.stringify([state.lang, steps]) : "";
     box.hidden = !open;
     if (box.getAttribute("data-sig") === sig) return;
     box.setAttribute("data-sig", sig);
@@ -61,7 +60,7 @@
     }));
     box.appendChild(head);
     const list = el("ol", "start-list");
-    const next = aiKnown ? steps.find(function (s) { return !s.done; }) : null;
+    const next = steps.find(function (s) { return !s.done; });
     steps.forEach(function (s, i) {
       const row = el("li", "start-step" + (s.done ? " is-done" : ""));
       const mark = el("span", "start-mark");

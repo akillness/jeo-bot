@@ -350,6 +350,9 @@
   /* An error stays until it is closed. Any other message goes by itself, and it takes the place of an
      error too: it answers something the owner did after that. */
   function showToast(message, kind) {
+    const line = connectionNote();
+    // The line about the lost connection says it already.
+    if (line && line[0] === "lost" && line[1] === message) return;
     const shown = dom.toastContainer.firstChild;
     if (kind !== "error" || !shown || shown.getAttribute("role") !== "alert") { drawToast(message, kind); return; }
     if (laterErrors.concat(shown.firstChild.textContent).indexOf(message) < 0) laterErrors.push(message);
