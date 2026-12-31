@@ -76,6 +76,8 @@ jbs router reset-health --provider openai
 jbs router remove --provider openai --model gpt-4o-mini
 ```
 
+우선순위가 `1`인 라우트가 기본 AI입니다. 전략과 상관없이 가장 먼저 쓰지만, `--profile fast`처럼 용도를 정한 메시지는 예외입니다. `jbs provider select <name>`이나 웹 화면의 **기본으로 쓰기**로 정합니다.
+
 ### CLI, 룸, 스케줄러, 채널 연동
 
 ```bash

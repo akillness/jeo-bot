@@ -21,6 +21,7 @@ use jeo_bot_types::{
     http_call, ApiAuthSource, CliAgentKind, CostTier, ManagedAccountsFile, ProviderRouteEntry,
     RouteCandidateInfo, RouteDecision, RouterAttemptRecord, RouterConfig, RouterExecutionTrace,
     RouterHealthRow, RouterProfile, RoutingStrategy, TaskKind, TaskProgressSignal, ThinkingLevel,
+    DEFAULT_CHOICE_PRIORITY,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -558,9 +559,20 @@ pub fn probe_openai_compat_models(
     api_key: Option<&str>,
     timeout_ms: u64,
 ) -> (bool, Vec<String>) {
+    let asked = ask_openai_compat_models(provider, base_url, api_key, timeout_ms);
+    (asked.is_ok(), asked.unwrap_or_default())
+}
+
+/// The models of a server on this computer. An error has its HTTP status, if it answered at all.
+pub fn ask_openai_compat_models(
+    provider: &str,
+    base_url: &str,
+    api_key: Option<&str>,
+    timeout_ms: u64,
+) -> Result<Vec<String>, Option<u16>> {
     let normalized = normalize_openai_compat_base_url(base_url);
     if normalized.is_empty() || validate_provider_base_url(provider, &normalized).is_err() {
-        return (false, Vec::new());
+        return Err(None);
     }
     let trimmed = normalized.trim_end_matches('/');
     let url = if let Some(prefix) = trimmed.strip_suffix("/chat/completions") {
@@ -579,17 +591,20 @@ pub fn probe_openai_compat_models(
     if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
         req = req.set("authorization", &format!("Bearer {k}"));
     }
-    let Ok(resp) = http_call(|| req.call()) else {
-        return (false, Vec::new());
+    let resp = match http_call(|| req.call()) {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(code, _)) => return Err(Some(code)),
+        Err(_) => return Err(None),
     };
+    let status = Some(resp.status());
     if !(200..300).contains(&resp.status()) {
-        return (false, Vec::new());
+        return Err(status);
     }
     let Ok(parsed) = resp.into_json::<serde_json::Value>() else {
-        return (false, Vec::new());
+        return Err(status);
     };
     let Some(arr) = parsed.get("data").and_then(|v| v.as_array()) else {
-        return (false, Vec::new());
+        return Err(status);
     };
     let mut models = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -598,7 +613,7 @@ pub fn probe_openai_compat_models(
             push_valid_model_id(&mut models, &mut seen, id);
         }
     }
-    (true, models)
+    Ok(models)
 }
 
 pub(crate) fn cloud_probe_models_url(provider: &str, base_url: &str) -> Result<String, String> {
@@ -1664,12 +1679,17 @@ impl SmartRouterProvider {
 
         // Rank routes by effective strategy + profile + task kind.
         let effective_strategy = cfg.strategy;
+        // The one that the owner chose as the default comes before what the strategy would take.
+        let after_choice = |route: &ProviderRouteEntry| {
+            profile != RouterProfile::Default || route.priority > DEFAULT_CHOICE_PRIORITY
+        };
         evaluated.sort_by(|a, b| {
             let a_prof = profile_match_rank(&a.entry, profile);
             let b_prof = profile_match_rank(&b.entry, profile);
             let key_a = ranking_key(&a.entry, effective_strategy, profile, task_kind, a_prof);
             let key_b = ranking_key(&b.entry, effective_strategy, profile, task_kind, b_prof);
             (
+                after_choice(&a.entry),
                 key_a.0,
                 key_a.1,
                 key_a.2,
@@ -1679,6 +1699,7 @@ impl SmartRouterProvider {
                 &key_a.5,
             )
                 .cmp(&(
+                    after_choice(&b.entry),
                     key_b.0,
                     key_b.1,
                     key_b.2,
@@ -3069,6 +3090,49 @@ mod tests {
     }
 
     #[test]
+    fn the_default_of_the_owner_is_asked_first_whatever_the_strategy_prefers() {
+        let (dir, home) = make_temp_home("chosen");
+        let mut env = BTreeMap::new();
+        env.insert("OPENAI_API_KEY".into(), "test-openai-key".into());
+        env.insert("ANTHROPIC_API_KEY".into(), "test-anthropic-key".into());
+        let router = SmartRouterProvider::new(home)
+            .with_test_env(env)
+            .with_test_probes(Some(false), Some(true));
+        let first = |strategy, openai, profile, prompt: &str| {
+            let sonnet = "claude-sonnet-4-20250514";
+            let ollama = Some("http://127.0.0.1:11434".into());
+            let cfg = RouterConfig {
+                strategy,
+                routes: vec![
+                    make_route("anthropic", sonnet, None, 10, CostTier::Medium, 200_000),
+                    make_route("openai", "gpt-5", None, openai, CostTier::High, 128_000),
+                    make_route("ollama", "llama3.2", ollama, 30, CostTier::Free, 32_768),
+                ],
+                ..Default::default()
+            };
+            let (d, _) = router
+                .plan_routes(&cfg, prompt, profile, true, None)
+                .unwrap();
+            d.selected_provider.unwrap()
+        };
+        for strategy in [
+            RoutingStrategy::TaskAuto,
+            RoutingStrategy::Priority,
+            RoutingStrategy::Cost,
+            RoutingStrategy::LocalFirst,
+        ] {
+            for prompt in ["hi", "Refactor this Rust function and fix the bug"] {
+                assert_eq!(first(strategy, 1, None, prompt), "openai", "{strategy:?}");
+                assert_ne!(first(strategy, 40, None, prompt), "openai", "{strategy:?}");
+            }
+            // Somebody who asks for the cheapest gets the cheapest.
+            let cheap = Some(RouterProfile::Cheap);
+            assert_eq!(first(strategy, 1, cheap, "hi"), "ollama", "{strategy:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn fallback_chain_handles_429_503_500_401_and_respects_max_hops() {
         let (dir, home) = make_temp_home("fb");
         let (u1, c1, h1) = spawn_mock_http(vec![(
@@ -4422,6 +4486,26 @@ mod tests {
         assert_eq!(resp.text, "local-llama-route-ok");
         handle.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_local_server_that_refuses_the_key_is_told_from_one_that_is_off() {
+        let ask = |port: u16| {
+            let base = format!("http://127.0.0.1:{port}/v1");
+            ask_openai_compat_models("vllm", &base, Some("wrong"), 1000)
+        };
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = srv.accept().unwrap();
+            let _ = read_http_request(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            );
+        });
+        assert_eq!(ask(port), Err(Some(401)));
+        handle.join().unwrap();
+        assert_eq!(ask(port), Err(None), "nobody listens there any more");
     }
 
     #[test]

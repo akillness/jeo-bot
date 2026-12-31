@@ -1,5 +1,6 @@
 //! Orca-style Agent Login & Model Router orchestration and dual-role Coding Agent execution.
 
+use crate::providers::put_route_first;
 use crate::{BotOrchestrator, BotsError, SubmitTaskOptions, ToolGate};
 use jeo_bot_ai::{
     default_route_for_provider, prompt_with_history, AgentBinaryOverrides, AgentLoginManager,
@@ -87,6 +88,8 @@ pub struct AuthSelectParams {
     pub model: Option<String>,
     pub role: AuthSelectRole,
     pub claude_config_dir: Option<String>,
+    /// Ask this agent before all others when a message has no purpose of its own.
+    pub as_default: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1610,6 +1613,13 @@ impl BotOrchestrator {
                 cfg.routes.push(entry);
                 updated_routes = 1;
             }
+            // One that only changes files never answers a message.
+            if params.as_default && status.supports_chat {
+                if let Some(at) = cfg.routes.iter().position(|r| r.provider == prov_name) {
+                    let chosen = cfg.routes.remove(at);
+                    put_route_first(&mut cfg.routes, chosen);
+                }
+            }
 
             validate_router_config(&cfg).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
             self.home.save_router_config(&cfg)?;
@@ -2495,6 +2505,7 @@ fi"#,
                     model: Some("sonnet".into()),
                     role: AuthSelectRole::Coding,
                     claude_config_dir: None,
+                    as_default: false,
                 },
             )
             .unwrap();
@@ -2752,6 +2763,7 @@ fi"#,
                     model: Some("nonexistent-model-99".into()),
                     role: AuthSelectRole::Both,
                     claude_config_dir: None,
+                    as_default: false,
                 },
             )
             .unwrap();
@@ -2769,6 +2781,7 @@ fi"#,
                 model: Some("gemini-4-neon-high".into()),
                 role: AuthSelectRole::Chat,
                 claude_config_dir: None,
+                as_default: false,
             },
         )
         .unwrap();
@@ -2809,6 +2822,7 @@ fi"#,
                 model: Some("gemini-4-neon-high".into()),
                 role: AuthSelectRole::Both,
                 claude_config_dir: None,
+                as_default: false,
             },
         )
         .unwrap();
@@ -4318,6 +4332,7 @@ esac"#,
                 role: AuthSelectRole::Both,
                 account: None,
                 claude_config_dir: None,
+                as_default: false,
             })
             .unwrap();
         assert_eq!(sel.selected_model.as_deref(), Some("claude-opus-5-6"));

@@ -3254,7 +3254,7 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             handle_ui_agents_select(home, stream, ui_state, &body, server_token)
         }
         ("POST", "/api/ui/agents/sync-router") => {
-            handle_ui_agents_sync_router(home, stream, ui_state, server_token)
+            handle_ui_agents_sync_router(home, stream, ui_state, &body, server_token)
         }
         ("POST", "/api/ui/code") => handle_ui_code(home, stream, ui_state, &body, server_token),
         ("GET", "/api/ui/evolve/overview") => {
@@ -5044,6 +5044,20 @@ fn handle_ui_agents_select(
         }
     };
 
+    let as_default = match parse_optional_bool_field(&parsed, "default", false) {
+        Ok(v) => v,
+        Err(msg) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
+
     let orch = make_orch(home, ui_state);
     match orch.auth_select(AuthSelectParams {
         agent,
@@ -5051,6 +5065,7 @@ fn handle_ui_agents_select(
         model,
         role,
         claude_config_dir: None,
+        as_default,
     }) {
         Ok(sel) => {
             ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
@@ -5095,14 +5110,36 @@ fn handle_ui_agents_select(
     }
 }
 
+/// `forget_default` in the body: no AI is asked before the others any more, JeoBts chooses.
 fn handle_ui_agents_sync_router(
     home: &BotHome,
     stream: &UiStream,
     ui_state: &UiServerState,
+    body: &[u8],
     server_token: &str,
 ) -> Result<(), std::io::Error> {
+    let parsed = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+    let forget_default = match parse_optional_bool_field(&parsed, "forget_default", false) {
+        Ok(v) => v,
+        Err(msg) => {
+            return write_ui_json_scrub(
+                stream,
+                400,
+                "Bad Request",
+                &json!({ "error": msg }),
+                &[],
+                Some(server_token),
+            );
+        }
+    };
     let orch = make_orch(home, ui_state);
-    match orch.auth_sync_router(None) {
+    let synced = orch.auth_sync_router(None).and_then(|sync| {
+        if forget_default {
+            orch.router_forget_default()?;
+        }
+        Ok(sync)
+    });
+    match synced {
         Ok(sync) => {
             ui_state.bot_state_version.fetch_add(1, Ordering::SeqCst);
             let snap = orch.auth_status(false, None);
@@ -15650,6 +15687,42 @@ esac"#,
         let sel_json: Value = serde_json::from_str(http_body(&r_sel)).unwrap();
         assert_eq!(sel_json["selection"]["selected_model"], "gemini-4-flash");
         assert_eq!(sel_json["selection"]["orca_applies_to_direct_cli"], false);
+
+        // "Use as the default" puts this AI before the others, and "Use all" takes that back.
+        let agents = |action: &str, body: &str| {
+            let r = send_http(
+                addr,
+                &format!(
+                    "POST /api/ui/agents/{action} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nX-Jeo-Csrf-Token: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            let json: Value = serde_json::from_str(http_body(&r)).unwrap();
+            (http_status(&r), json)
+        };
+        let chosen = |json: &Value| -> Vec<Value> {
+            let routes = json["router"]["routes"].as_array().unwrap().iter();
+            routes
+                .filter(|r| r["priority"].as_u64().unwrap() <= 1)
+                .map(|r| json!([r["provider"], r["model"]]))
+                .collect()
+        };
+        assert!(chosen(&sel_json).is_empty(), "{sel_json}");
+        let (status, json) = agents(
+            "select",
+            r#"{"agent":"agy","model":"gemini-4-flash","role":"both","default":true}"#,
+        );
+        assert_eq!(status, 200, "{json}");
+        assert_eq!(chosen(&json), [json!(["agy-cli", "gemini-4-flash"])]);
+        let (_, json) = agents("sync-router", "{}");
+        assert_eq!(chosen(&json).len(), 1, "{json}");
+        let (status, json) = agents("sync-router", r#"{"forget_default":true}"#);
+        assert_eq!((status, chosen(&json).len()), (200, 0), "{json}");
+        let routes = json["router"]["routes"].as_array().unwrap();
+        let first = routes.iter().min_by_key(|r| r["priority"].as_u64());
+        assert_eq!(first.unwrap()["provider"], "agy-cli", "the order stays");
+        assert_eq!(agents("sync-router", r#"{"forget_default":1}"#).0, 400);
+        assert_eq!(agents("select", r#"{"agent":"agy","default":"x"}"#).0, 400);
 
         let r_sync = send_http(
             addr,

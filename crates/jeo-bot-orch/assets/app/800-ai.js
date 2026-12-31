@@ -58,10 +58,17 @@
     return /unreachable|connect|timed out|timeout|dns/i.test(text) ? t("aiNoAnswer") : text;
   }
 
-  /* The one that is asked first. "" while the list is empty: then the server takes any that is connected. */
-  function defaultAi() {
-    const first = usedRoutes().sort(function (a, b) { return Number(a.priority) - Number(b.priority); })[0];
-    return first ? safeStr(first.provider) : "";
+  /* The owner chose this one: the server gives it the number 1. */
+  function isChosen(route) {
+    return Number(route.priority) <= 1;
+  }
+
+  /* The one that is asked first, or null when JeoBts takes the one that suits the message: nobody chose
+     one of several, or the list is empty. */
+  function firstRoute() {
+    const routes = usedRoutes().sort(function (a, b) { return Number(a.priority) - Number(b.priority); });
+    const alone = routes.every(function (r) { return r.provider === routes[0].provider; });
+    return routes.length > 0 && (isChosen(routes[0]) || alone || state.router.strategy === "priority") ? routes[0] : null;
   }
 
   function agentList() {
@@ -76,19 +83,20 @@
 
   /* All of them: connected first, then those that need only a sign-in, a key, an address, a program. */
   function aiRows() {
-    const first = defaultAi();
+    const route = firstRoute();
+    const first = route ? route.provider : "";
     const rows = agentList().map(function (ag) {
       const at = ag.logged_in ? 0 : (ag.installed ? 1 : 4);
       return {
         key: "agent:" + ag.agent, id: safeStr(ag.agent), agent: ag, name: aiName(ag), rank: at,
-        state: ["aiOn", "aiSignIn", "", "", "aiMissing"][at], on: at === 0, first: Boolean(first) && ag.provider === first
+        state: ["aiOn", "aiSignIn", "", "", "aiMissing"][at], on: at === 0, first: at === 0 && ag.provider === first
       };
     }).concat(state.apiProviders.filter(Boolean).map(function (ap) {
       const local = ap.kind === "local";
       const works = apiWorks(ap);
       const at = works ? 0 : (local ? 3 : 2);
       const word = works ? "aiOn" : (ap.configured ? "aiNotReady" : (local ? "aiNotSet" : "aiNeedsKey"));
-      return { key: "api:" + ap.provider, id: safeStr(ap.provider), api: ap, name: aiName(ap), rank: at, state: word, on: at === 0, first: ap.provider === first };
+      return { key: "api:" + ap.provider, id: safeStr(ap.provider), api: ap, name: aiName(ap), rank: at, state: word, on: at === 0, first: at === 0 && ap.provider === first };
     }));
     if (aiUi.order.length === 0) {
       aiUi.order = rows.slice().sort(function (a, b) { return a.rank - b.rank; }).map(function (row) { return row.key; });
@@ -198,7 +206,7 @@
           updateBotConfig({ mode: "agent:" + name + "/" + list.value });
         }, !bot),
         makeButton("ai-default:" + name, "btn-ghost btn-sm", t("aiDefault"), function () {
-          selectAgentOption({ agent: name, model: list.value, role: "both" });
+          selectAgentOption({ agent: name, model: list.value, role: "both", default: true });
         }, state.agentsBusy)
       ]));
     } else if (ag.logged_in) body.appendChild(el("p", "form-hint", t("aiNoModels")));
@@ -406,7 +414,8 @@
     state.providersBusy = doing !== "";
     dom.agentsRouterSection.querySelectorAll("[data-provider-action]").forEach(function (button) {
       const text = providerButtonText(button.getAttribute("data-provider-action"), button.closest("[data-provider-card]").getAttribute("data-provider-card"));
-      button.disabled = state.providersBusy;
+      // A button that is switched off loses the focus. The pressed one keeps it, and does nothing meanwhile.
+      button.disabled = state.providersBusy && button !== document.activeElement;
       if (text) button.textContent = text;
     });
   }
@@ -550,7 +559,8 @@
   function takeProvidersError(res, opts) {
     const text = extractErrMsg(res.data, res.status);
     const data = res.data && typeof res.data === "object" ? res.data : {};
-    showToast(text, "error");
+    // A lost connection is told by the line at the top already.
+    if (res.status !== 0 || isPage("ai")) showToast(text, "error");
     if (data.vault_error || data.oauth_providers || Array.isArray(data.oauth_agents)) {
       applyProvidersPayload(Object.assign({}, data, { vault_error: safeStr(data.vault_error || text), api_providers: [] }), opts);
     } else if (!state.agents) {
@@ -604,25 +614,41 @@
     return Boolean(state.router && Array.isArray(state.router.routes)) && state.router.routes.some(function (r) { return r && r.provider === id; });
   }
 
-  /* While the list of routes is empty the bots use what is connected. The first entry gets every message,
-     so what has answered until now goes in before `id`. Returns what the server refused, or null. */
+  /* The AI that has answered until now stays the first choice when `id` is added. While the list of
+     routes is empty that is one of those that are connected: a key, else a model here, else a sign-in. */
   async function keepUsedAis(id) {
-    if (usedRoutes().length > 0) return null;
-    const steps = agentList().some(function (ag) { return ag.logged_in; }) ? [["/api/ui/agents/sync-router", {}]] : [];
-    // Without the list the server asks a key first, then a model on this computer. Each call puts one on top.
-    const others = state.apiProviders.filter(function (ap) { return ap.provider !== id && apiWorks(ap); }).reverse();
-    others.sort(function (a, b) { return Number(b.kind === "local") - Number(a.kind === "local"); });
-    for (let i = 0; i < others.length; i += 1) {
-      const test = await askApiProvider(others[i].provider);
-      takeTest(others[i].provider, test);
-      if (apiWorks(others[i])) steps.push(["/api/ui/providers/select", { provider: others[i].provider, sync_router: true }]);
+    // Refused, because this AI is not ready now: no reason not to save the new one.
+    const choose = async function (provider, model) {
+      const res = await apiFetch("/api/ui/providers/select", { method: "POST", body: { provider: provider, model: model, sync_router: true } });
+      if (res.ok && res.data && res.data.router) state.router = res.data.router;
+      return res.ok;
+    };
+    if (usedRoutes().length > 0) {
+      const first = firstRoute();
+      const works = first && (state.apiProviders.some(function (ap) { return ap.provider === first.provider && apiWorks(ap); })
+        || agentList().some(function (ag) { return ag.provider === first.provider && ag.logged_in; }));
+      if (works && first.provider !== id && !isChosen(first)) await choose(first.provider, first.model);
+      return;
     }
-    for (let i = 0; i < steps.length; i += 1) {
-      const res = await apiFetch(steps[i][0], { method: "POST", body: steps[i][1] });
-      if (!res.ok) return res;
-      if (res.data && res.data.router) state.router = res.data.router;
+    const signedIn = agentList().filter(function (ag) { return ag.logged_in; });
+    if (signedIn.length > 0) {
+      const res = await apiFetch("/api/ui/agents/sync-router", { method: "POST", body: {} });
+      if (res.ok && res.data && res.data.router) state.router = res.data.router;
     }
-    return null;
+    // One on this computer that was only found, not saved, has not answered anybody.
+    const others = state.apiProviders.filter(function (ap) {
+      return ap.provider !== id && apiWorks(ap) && (ap.kind !== "local" || ap.updated_at || ap.base_url);
+    });
+    others.sort(function (a, b) { return Number(a.kind === "local") - Number(b.kind === "local"); });
+    let kept = false;
+    // From the last to the first: each call puts one on top.
+    for (let i = others.length - 1; i >= 0; i -= 1) {
+      takeTest(others[i].provider, await askApiProvider(others[i].provider));
+      if (apiWorks(others[i])) kept = await choose(others[i].provider) || kept;
+    }
+    const talks = signedIn.filter(function (ag) { return ag.supports_chat !== false; });
+    const agent = talks.find(function (ag) { return readyModels(ag).length > 0; }) || talks[0];
+    if (!kept && agent) await choose(agent.provider);
   }
 
   /* Asks the AI, and lets the bots use it when it has answered: a wrong key must not get their messages.
@@ -643,9 +669,9 @@
     let test = null;
     let last = null;
     try {
-      res = await keepUsedAis(id);
+      await keepUsedAis(id);
       const known = isRouted(id);
-      if (!res) res = await apiFetch("/api/ui/providers/configure", { method: "POST", body: Object.assign({}, payload, { sync_router: known }) });
+      res = await apiFetch("/api/ui/providers/configure", { method: "POST", body: Object.assign({}, payload, { sync_router: known }) });
       if (res.ok) [test, last] = await tryApiProvider(id, !known);
     } finally {
       setProvidersBusy("");
@@ -665,9 +691,15 @@
 
   /* `id`: the AI that was saved, tested or removed. Its form shows what the server says now. */
   async function showProviders(res, id) {
+    const key = "api:" + id;
+    const before = findAiRow(key);
+    const focused = Boolean(before) && before.contains(document.activeElement);
     if (res.data && res.data.router) state.router = res.data.router;
     if (res.data && res.data.providers) applyProvidersPayload(res.data.providers, { forceCard: id });
     else await loadProviders(false, { forceCard: id });
+    // The button that was pressed can be gone now: Remove is.
+    const row = findAiRow(key);
+    if (focused && row && !row.contains(document.activeElement)) row.querySelector("summary").focus({ preventScroll: true });
   }
 
   async function removeApiProvider(id) {
@@ -697,8 +729,8 @@
     try {
       // It was saved with a key that did not work then, or while its program was off.
       const isNew = saved && !isRouted(id);
-      res = isNew ? await keepUsedAis(id) : null;
-      if (!res) [res, last] = await tryApiProvider(id, isNew);
+      if (isNew) await keepUsedAis(id);
+      [res, last] = await tryApiProvider(id, isNew);
     } finally {
       setProvidersBusy("");
     }
@@ -754,7 +786,8 @@
     renderAgentsSection();
     let res = null;
     try {
-      res = await apiFetch("/api/ui/agents/sync-router", { method: "POST", body: {} });
+      // JeoBts chooses among all of them, so none stays the default.
+      res = await apiFetch("/api/ui/agents/sync-router", { method: "POST", body: { forget_default: true } });
       if (res.ok && res.data && res.data.router) state.router = res.data.router;
       // The server adds only the ones with a sign-in.
       const rest = res.ok ? state.apiProviders.filter(function (ap) { return ap.configured && apiWorks(ap) && !isRouted(ap.provider); }) : [];
@@ -774,7 +807,7 @@
     renderAgentsSection();
     renderSidebar();
     // Without a connected AI there was nothing to take in.
-    if (usedRoutes().length > 0) showToast(t("agentsToastSynced"), "success");
+    if (usedRoutes().length > 0 && connectedAis().length > 0) showToast(t("agentsToastSynced"), "success");
     else showToast(t("aiStart"), "warn");
   }
 

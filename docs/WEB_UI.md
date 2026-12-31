@@ -291,7 +291,7 @@ One row for each AI, the connected ones first. Press a row to open it.
 - For an AI with a key, choose where the key is: saved in JeoBts, or in an environment variable. Press **Save**. A saved key stays on this computer and is never shown again. **Test** asks the AI once.
 - An AI on this computer, such as Ollama, needs no key. Check its address and press **Save**.
 
-**Use as the default** makes an AI the first choice for all bots that are set to **Automatic**. **Use for ...** gives it to the open bot only. **Use all connected AIs** lets JeoBts choose among them. A new AI changes nothing for the others: the one that says **Default** is still asked first. **Remove** asks a second time and says who used that AI.
+**Use as the default** makes an AI the first choice for all bots that are set to **Automatic**. The others help when it cannot answer. **Use for ...** gives it to the open bot only. **Use all connected AIs** lets JeoBts choose the one that suits the message, and then none of them says **Default**. A new AI does not take over: the one that says **Default** is still asked first. **Remove** asks a second time and says who used that AI.
 
 #### Team Page
 
@@ -509,8 +509,8 @@ All `/api/ui/*` routes enforce Host/Origin/CSRF checks and authentication (excep
 | `POST /api/ui/providers/select` | CSRF-protected selection of any ready OAuth or API/local provider + model for a specific `bot` or as the primary router route (`sync_router: true`). Preserves custom model IDs. |
 | `GET /api/ui/accounts` · `POST /api/ui/accounts/select` | Lists the CLI accounts that `JeoBts` manages, or chooses the one to use. |
 | `POST /api/ui/agents/refresh` | CSRF-protected re-probe of installed CLI agents, official login statuses, and discovered models. Never spawns interactive TTY logins. |
-| `POST /api/ui/agents/select` | CSRF-protected selection of an Orca account and/or default model/role (`chat\|coding\|both`) in `router.json` with strict policy validation. |
-| `POST /api/ui/agents/sync-router` | CSRF-protected non-destructive sync of logged-in CLI agents and models into `router.json` (`default` and `coding` profiles). |
+| `POST /api/ui/agents/select` | CSRF-protected selection of an Orca account and/or default model/role (`chat\|coding\|both`) in `router.json` with strict policy validation. With `"default": true` this agent is asked first. |
+| `POST /api/ui/agents/sync-router` | CSRF-protected non-destructive sync of logged-in CLI agents and models into `router.json` (`default` and `coding` profiles). With `"forget_default": true` no AI is asked before the others any more. |
 | `POST /api/ui/code` | CSRF-protected Coding Agent runner (`bot`, `prompt`, optional `agent`, `model`, `workspace`, `thinking`, `dry_run`, `parent_task_id`). Enforces `validate_coding_workspace_path`, `ToolGate`, and `Receipt v2`; always ignores client-supplied `confirm_owner` and requires HITL confirmation (`NeedsConfirm` `[1]`/`[2]`/`[3]`) on **every** HTTP-origin non-dry-run coding run (even on `full` bots; setting `role=coding` on `full` bots over HTTP is forbidden with `403`). Raw host workspace paths are redacted in REST/SSE responses and `bot_audit_events`. |
 
 #### Messages of One Conversation

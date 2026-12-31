@@ -291,7 +291,7 @@ AI마다 한 줄이 있고 연결된 AI가 먼저 나옵니다. 줄을 누르면
 - 키를 쓰는 AI는 키가 있는 곳을 고릅니다. JeoBts에 저장하거나 환경 변수에 둡니다. 그다음 **저장**을 누릅니다. 저장한 키는 이 컴퓨터에만 있고 다시 표시되지 않습니다. **시험**을 누르면 AI에게 한 번 물어봅니다.
 - Ollama처럼 이 컴퓨터에서 실행하는 AI에는 키가 필요 없습니다. 주소를 확인하고 **저장**을 누르세요.
 
-**기본으로 쓰기**를 누르면 모델이 **자동**인 모든 봇이 그 AI를 먼저 씁니다. **... 봇에 쓰기**는 열어 둔 봇에만 적용됩니다. **연결된 AI 모두 쓰기**를 누르면 JeoBts가 연결된 AI 중에서 고릅니다. AI를 새로 추가해도 전에 쓰던 AI는 바뀌지 않습니다. **기본**이라고 나오는 AI가 계속 먼저 답합니다. **제거**를 누르면 그 AI를 쓰던 곳을 알려 주고 한 번 더 묻습니다.
+**기본으로 쓰기**를 누르면 모델이 **자동**인 모든 봇이 그 AI를 먼저 씁니다. 그 AI가 답할 수 없을 때는 다른 AI가 돕습니다. **... 봇에 쓰기**는 열어 둔 봇에만 적용됩니다. **연결된 AI 모두 쓰기**를 누르면 JeoBts가 메시지에 알맞은 AI를 고르고, **기본**이라는 표시는 사라집니다. AI를 새로 추가해도 **기본**이라고 나오는 AI가 계속 먼저 답합니다. **제거**를 누르면 그 AI를 쓰던 곳을 알려 주고 한 번 더 묻습니다.
 
 #### 팀 화면
 
@@ -509,8 +509,8 @@ AI마다 한 줄이 있고 연결된 AI가 먼저 나옵니다. 줄을 누르면
 | `POST /api/ui/providers/select` | CSRF 보호 준비된 OAuth 또는 API/로컬 프로바이더·모델 선택(`bot` 지정 또는 기본 라우트 승격). 유효한 커스텀 모델 ID를 보존합니다. |
 | `GET /api/ui/accounts` · `POST /api/ui/accounts/select` | `JeoBts`가 관리하는 CLI 계정을 조회하거나 사용할 계정을 고릅니다. |
 | `POST /api/ui/agents/refresh` | CSRF 보호 CLI 에이전트·공식 로그인 상태·탐색 모델 재점검. 대화형 TTY 로그인을 절대 실행하지 않습니다. |
-| `POST /api/ui/agents/select` | CSRF 보호 Orca 계정 및/또는 기본 모델·역할(`chat\|coding\|both`) 선택을 엄격한 정책 검증과 함께 `router.json`에 반영. |
-| `POST /api/ui/agents/sync-router` | CSRF 보호 비파괴 동기화로 로그인된 CLI 에이전트와 모델을 `router.json`(`default`, `coding` 프로필)에 추가. |
+| `POST /api/ui/agents/select` | CSRF 보호 Orca 계정 및/또는 기본 모델·역할(`chat\|coding\|both`) 선택을 엄격한 정책 검증과 함께 `router.json`에 반영. `"default": true`를 함께 보내면 이 에이전트를 가장 먼저 씁니다. |
+| `POST /api/ui/agents/sync-router` | CSRF 보호 비파괴 동기화로 로그인된 CLI 에이전트와 모델을 `router.json`(`default`, `coding` 프로필)에 추가. `"forget_default": true`를 함께 보내면 먼저 쓰는 AI를 따로 두지 않습니다. |
 | `POST /api/ui/code` | CSRF 보호 코딩 에이전트 실행기(`bot`, `prompt`, 선택 `agent`, `model`, `workspace`, `thinking`, `dry_run`, `parent_task_id`). `validate_coding_workspace_path`, `ToolGate`, `Receipt v2`를 강제하고 클라이언트의 `confirm_owner`를 항상 무시하며, **모든** HTTP 출처 비드라이런 코딩 실행(`full` 봇 포함)에 HITL 승인(`NeedsConfirm` `[1]`/`[2]`/`[3]`)을 요구합니다(`full` 봇에 대한 HTTP `role=coding` 설정은 `403`으로 거부). 호스트 절대 워크스페이스 경로는 REST/SSE 응답 및 `bot_audit_events`에서 마스킹됩니다. |
 
 #### 대화 하나의 메시지

@@ -253,6 +253,7 @@ pub fn handle_auth(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
                     model,
                     role,
                     claude_config_dir: flag_value(rest, "--claude-config-dir"),
+                    as_default: false,
                 })
                 .map_err(|e| e.to_string())?;
             if has_flag(rest, "--json") {

@@ -313,7 +313,7 @@ test("the AIs that can answer come first, and no row walks away while the page i
     apiProviders: [{ provider: "key", kind: "remote" }, { provider: "local", kind: "local" }]
   };
   const aiUi = { ...pageConst("aiUi"), failed: {} };
-  const { page } = pageParts(["aiRows", "inAiOrder", "aiName", "agentList", "safeStr", "apiWorks", "usedRoutes", "defaultAi"], { state, aiUi });
+  const { page } = pageParts(["aiRows", "inAiOrder", "aiName", "agentList", "safeStr", "apiWorks", "usedRoutes", "firstRoute", "isChosen"], { state, aiUi });
   const names = () => page.aiRows().map((row) => row.id);
   assert.deepEqual(names(), ["ready", "signed-out", "key", "local", "missing"]);
   state.agents.agents[0] = agent("missing", { installed: true, logged_in: true });
@@ -324,35 +324,45 @@ test("the AIs that can answer come first, and no row walks away while the page i
 
 const AI_CALLS = [
   "configureApiProvider", "removeApiProvider", "testApiProvider", "askApiProvider", "takeTest", "showProviders", "aiTrouble", "apiName", "aiName", "apiWorks", "connectedAis", "agentList",
-  "clearProviderDraft", "usedRoutes", "isRouted", "keepUsedAis", "tryApiProvider"
+  "clearProviderDraft", "usedRoutes", "firstRoute", "isChosen", "readyModels", "isRouted", "keepUsedAis", "tryApiProvider"
 ];
 
 test("a new key does not take the messages of the AIs that have answered until now", async () => {
   // What the page asks the server for, one after the other, when the key works and when it does not.
-  const save = async (works, { routes = [], local = false, signedIn = true } = {}) => {
-    const providers = [{ provider: "openai", kind: "remote", available: false, configured: false }];
-    if (local) providers.unshift({ provider: "ollama", kind: "local", available: true, configured: true });
-    const state = { apiProviders: providers, agents: { agents: [{ agent: "codex", logged_in: signedIn }] }, providersBusy: false, providerDrafts: {}, router: { routes } };
+  const save = async (works, { routes = [], local = null, signedIn = true, refuse = false } = {}) => {
+    const providers = [{ provider: "openai", kind: "remote", available: false, configured: false }, { provider: "gemini", kind: "remote", available: routes.some((r) => r.provider === "gemini") }];
+    if (local) providers.unshift({ provider: "ollama", kind: "local", available: true, configured: true, ...local });
+    const agent = (name, more) => ({ agent: name, provider: `${name}-cli`, logged_in: signedIn, models: [{ id: "m", available: true }], ...more });
+    const agents = [agent("opencode", { supports_chat: false }), agent("jeo", { models: [] }), agent("codex")];
+    const state = { apiProviders: providers, agents: { agents }, providersBusy: false, providerDrafts: {}, router: { routes, strategy: "task_auto" } };
     const asked = [];
     const { page } = pageParts([...BASICS, ...AI_CALLS], {
       state, aiUi: { ...pageConst("aiUi"), failed: {} }, findAiRow: () => null, showToast: () => {}, applyProvidersPayload: () => {},
       apiFetch: async (path, { body }) => {
         const name = path.split("/").pop();
-        asked.push([name, body.provider, body.sync_router].filter((part) => part !== undefined).join(" "));
+        asked.push([name, body.provider, body.model, body.sync_router].filter((part) => part !== undefined).join(" "));
         if (name === "sync-router") state.router = { routes: [{ provider: "codex-cli", enabled: true, priority: 12 }] };
+        if (name === "select" && refuse) return { ok: false, status: 400, data: { error: "not ready" } };
         return { ok: true, status: 200, data: { ok: name !== "test" || body.provider !== "openai" || works, providers: {} } };
       }
     });
     await page.configureApiProvider({ provider: "openai", api_key: "made-up-key" });
     return asked;
   };
-  assert.deepEqual(await save(true), ["sync-router", "configure openai false", "test openai", "configure openai true"], "Codex stands in the list before the new one");
-  assert.deepEqual(await save(false), ["sync-router", "configure openai false", "test openai"], "a wrong key gets no messages");
-  assert.deepEqual((await save(true, { local: true })).slice(0, 3), ["test ollama", "sync-router", "select ollama true"]);
+  const added = ["configure openai false", "test openai", "configure openai true"];
+  assert.deepEqual(await save(true), ["sync-router", "select codex-cli true", ...added], "Codex answered until now, so it is the default before the new one is there");
+  assert.deepEqual(await save(false), ["sync-router", "select codex-cli true", "configure openai false", "test openai"], "a wrong key gets no messages");
+  assert.deepEqual(await save(true, { local: { updated_at: "2026-12-31T00:00:00Z" } }), ["sync-router", "test ollama", "select ollama true", ...added], "a model here was asked before Codex");
+  assert.deepEqual(await save(true, { local: {} }), ["sync-router", "select codex-cli true", ...added], "one that was only found has answered nobody");
+  assert.deepEqual(await save(true, { refuse: true }), ["sync-router", "select codex-cli true", ...added], "a refusal for another AI does not lose this key");
   assert.deepEqual(await save(false, { signedIn: false }), ["configure openai false", "test openai"]);
-  const known = [{ provider: "codex-cli", enabled: true }];
-  assert.deepEqual(await save(true, { routes: known }), ["configure openai false", "test openai", "configure openai true"], "the list is there already");
-  assert.deepEqual(await save(true, { routes: [...known, { provider: "openai", enabled: true }] }), ["configure openai true", "test openai"], "only the key is a new one");
+
+  const route = (provider, priority) => ({ provider, priority, model: `${provider}-model`, enabled: true });
+  assert.deepEqual(await save(true, { routes: [route("gemini", 40)] }), ["select gemini gemini-model true", ...added], "OpenAI has a smaller number, but Gemini was first");
+  assert.deepEqual(await save(true, { routes: [route("gemini", 1)] }), added, "the owner chose Gemini already");
+  assert.deepEqual(await save(true, { routes: [route("anthropic", 20)] }), added, "one that does not work is no default");
+  assert.deepEqual(await save(true, { routes: [route("codex-cli", 12), route("gemini", 40)] }), added, "JeoBts chooses among them");
+  assert.deepEqual(await save(true, { routes: [route("codex-cli", 1), route("openai", 30)] }), ["configure openai true", "test openai"], "only the key is a new one");
 });
 
 test("an AI is removed with a second tap, and the page says first what stops", () => {
@@ -385,13 +395,25 @@ test("the AI that is asked first is marked as the default", () => {
     agents: { agents: [{ agent: "codex", provider: "codex-cli", logged_in: true, installed: true }] }, apiProviders: [{ provider: "openai", kind: "remote", available: true, configured: true }],
     router: { routes: [{ provider: "openai", priority: 30, enabled: true }, { provider: "codex-cli", priority: 12, enabled: true }, { provider: "gemini", priority: 1, enabled: false }] }
   };
-  const { page, texts } = pageParts([...BASICS, "aiRows", "inAiOrder", "aiName", "agentList", "apiWorks", "usedRoutes", "defaultAi", "paintAiState"], { state, aiUi: { ...pageConst("aiUi"), failed: {}, order: [] } });
+  const { page, texts } = pageParts([...BASICS, "aiRows", "inAiOrder", "aiName", "agentList", "apiWorks", "usedRoutes", "firstRoute", "isChosen", "paintAiState"], { state, aiUi: { ...pageConst("aiUi"), failed: {}, order: [] } });
   const said = () => page.aiRows().map((item) => {
     const word = new PageNode("span");
     page.paintAiState({ querySelector: () => word }, item);
     return word.textContent;
   });
-  assert.deepEqual(said(), [`${texts.aiOn} · ${texts.aiFirst}`, texts.aiOn]);
+  assert.deepEqual(said(), [texts.aiOn, texts.aiOn], "JeoBts takes the one that suits the message");
+  state.router.strategy = "priority";
+  assert.deepEqual(said(), [`${texts.aiOn} · ${texts.aiFirst}`, texts.aiOn], "in this order, as set in the terminal");
+  state.router.strategy = "task_auto";
+  state.router.routes[0].priority = 1;
+  assert.deepEqual(said(), [texts.aiOn, `${texts.aiOn} · ${texts.aiFirst}`], "the owner chose it");
+  Object.assign(state.router.routes[0], { priority: 30 });
+  Object.assign(state.router.routes[1], { priority: 1 });
+  state.agents.agents[0].logged_in = false;
+  assert.deepEqual(said(), [texts.aiSignIn, texts.aiOn], "signed out, it is asked for nothing");
+  state.agents.agents[0].logged_in = true;
+  state.router.routes = [{ provider: "openai", priority: 30, enabled: true }];
+  assert.deepEqual(said(), [texts.aiOn, `${texts.aiOn} · ${texts.aiFirst}`], "there is no other");
   state.router.routes = [];
   assert.deepEqual(said(), [texts.aiOn, texts.aiOn], "nobody chose one yet");
 });
@@ -457,8 +479,10 @@ test("only the button that was pressed says that it works", () => {
 test("a key file that cannot be read is told on top of the page, also after Look again", async () => {
   const state = { agentsBusy: false, agents: { agents: [] } };
   const applied = [];
+  const toasts = [];
+  let open = true;
   const { page } = pageParts([...BASICS, "refreshAgents", "takeProvidersError"], {
-    state, aiUi: { lost: false }, applyProvidersPayload: (data) => applied.push(data), extractErrMsg: (data) => (data ? data.error : "no network"),
+    state, aiUi: { lost: false }, applyProvidersPayload: (data) => applied.push(data), isPage: (name) => open && name === "ai", showToast: (text) => toasts.push(text), extractErrMsg: (data) => (data ? data.error : "no network"),
     apiFetch: async () => ({ ok: false, status: 500, data: { error: "broken", vault_error: "line 1", oauth_agents: [] } })
   });
   await page.refreshAgents();
@@ -466,6 +490,10 @@ test("a key file that cannot be read is told on top of the page, also after Look
   state.agents = null;
   page.takeProvidersError({ ok: false, status: 0, data: null });
   assert.equal(applied.length, 1, "no answer says nothing about the key file");
+  assert.deepEqual(toasts, ["broken", "no network"]);
+  open = false;
+  page.takeProvidersError({ ok: false, status: 0, data: null });
+  assert.equal(toasts.length, 2, "the line at the top says already that the connection is lost");
 });
 
 test("Look again names the AI that can answer now, or says that there is none", async () => {
@@ -488,16 +516,19 @@ test("Look again names the AI that can answer now, or says that there is none", 
 });
 
 test("using all connected AIs is told as done only if there is one", async () => {
-  const state = { agentsBusy: false, agents: { agents: [] }, apiProviders: [], router: null };
+  const state = { agentsBusy: false, agents: { agents: [{ agent: "codex", logged_in: false }] }, apiProviders: [], router: null };
   const toasts = [];
   let routes = [];
-  const { page, texts } = pageParts([...BASICS, "syncAgentsRouter", "usedRoutes", "apiWorks", "isRouted"], {
+  const { page, texts } = pageParts([...BASICS, "syncAgentsRouter", "usedRoutes", "apiWorks", "isRouted", "connectedAis", "agentList", "aiName"], {
     state, aiUi: { failed: {} }, showToast: (text, kind) => toasts.push([text, kind]),
     apiFetch: async () => ({ ok: true, status: 200, data: { router: { routes } } })
   });
   await page.syncAgentsRouter();
   assert.deepEqual(toasts.pop(), [texts.aiStart, "warn"]);
   routes = [{ provider: "codex-cli", enabled: true, priority: 10 }];
+  await page.syncAgentsRouter();
+  assert.deepEqual(toasts.pop(), [texts.aiStart, "warn"], "the list is from before, but Codex is signed out now");
+  state.agents.agents[0].logged_in = true;
   await page.syncAgentsRouter();
   assert.deepEqual(toasts.pop(), [texts.agentsToastSynced, "success"]);
 });

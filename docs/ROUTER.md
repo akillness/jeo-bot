@@ -76,6 +76,8 @@ jbs router reset-health --provider openai
 jbs router remove --provider openai --model gpt-4o-mini
 ```
 
+A route with priority `1` is the default. It is asked first with every strategy, unless the message asks for a purpose such as `--profile fast`. `jbs provider select <name>` and **Use as the default** on the web page set it.
+
 ### Routing Across CLI, Rooms, Schedules & Channels
 
 ```bash

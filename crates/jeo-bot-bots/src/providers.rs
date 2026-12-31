@@ -2,9 +2,9 @@
 
 use crate::{BotOrchestrator, BotsError, EditBotParams};
 use jeo_bot_ai::{
-    default_route_for_provider, normalize_openai_compat_base_url, probe_cloud_provider_models,
-    probe_ollama_models, probe_openai_compat_models, AiRouter, DEFAULT_LOCAL_PROBE_TIMEOUT_MS,
-    DEFAULT_OLLAMA_HOST, DEFAULT_OLLAMA_PROBE_TIMEOUT_MS,
+    ask_openai_compat_models, default_route_for_provider, normalize_openai_compat_base_url,
+    probe_cloud_provider_models, probe_ollama_models, probe_openai_compat_models, AiRouter,
+    DEFAULT_LOCAL_PROBE_TIMEOUT_MS, DEFAULT_OLLAMA_HOST, DEFAULT_OLLAMA_PROBE_TIMEOUT_MS,
 };
 use jeo_bot_policy::{
     default_api_key_env_for_provider, redact_secrets, validate_api_key_secret_format,
@@ -17,7 +17,7 @@ use jeo_bot_types::{
     curated_models_for_api_provider, is_local_api_provider, provider_supports_api_key,
     provider_supports_keyless_local, AgentRole, ApiAuthSource, ApiProviderStatus, CliAgentKind,
     LoginRouterSnapshot, ProviderCredentialEntry, ProviderRouteEntry, RouterConfig, RouterProfile,
-    RoutingStrategy, ThinkingLevel, API_PROVIDER_NAMES,
+    RoutingStrategy, ThinkingLevel, API_PROVIDER_NAMES, DEFAULT_CHOICE_PRIORITY,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::RandomState;
@@ -241,6 +241,19 @@ fn key_mark(base_url: &str, key: &str) -> u64 {
 fn is_key_refused(provider: &str, message: &str) -> bool {
     let status = |code: u16| message == format!("HTTP {code} from provider '{provider}'");
     status(401) || (provider == "gemini" && status(400))
+}
+
+/// Makes `chosen` the default. The others keep their order: by priority, and by place when equal.
+pub(crate) fn put_route_first(
+    routes: &mut Vec<ProviderRouteEntry>,
+    mut chosen: ProviderRouteEntry,
+) {
+    chosen.priority = DEFAULT_CHOICE_PRIORITY;
+    routes.sort_by_key(|r| r.priority);
+    for (pos, r) in routes.iter_mut().enumerate() {
+        r.priority = ((pos + 1) as u32).saturating_mul(10);
+    }
+    routes.insert(0, chosen);
 }
 
 impl BotOrchestrator {
@@ -1008,6 +1021,24 @@ impl BotOrchestrator {
         })
     }
 
+    /// Takes the mark off the AI that was chosen as the default, so the strategy decides again.
+    /// The order stays.
+    pub fn router_forget_default(&self) -> Result<(), BotsError> {
+        self.with_router_config_lease(|| {
+            let Some(mut cfg) = self.home.load_router_config()? else {
+                return Ok(());
+            };
+            let first = cfg.routes.iter().map(|r| r.priority).min();
+            if first.is_some_and(|p| p <= DEFAULT_CHOICE_PRIORITY) {
+                for r in &mut cfg.routes {
+                    r.priority = r.priority.saturating_add(DEFAULT_CHOICE_PRIORITY + 1);
+                }
+                self.home.save_router_config(&cfg)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn provider_select(
         &self,
         params: ProviderSelectParams,
@@ -1143,16 +1174,9 @@ impl BotOrchestrator {
                     .routes
                     .iter()
                     .position(|r| r.provider == norm_c && r.model == model_c);
-                let mut indexed: Vec<(usize, jeo_bot_types::ProviderRouteEntry)> =
-                    cfg.routes.into_iter().enumerate().collect();
-                let mut selected = if let Some(idx) = match_idx {
-                    let pos = indexed
-                        .iter()
-                        .position(|(orig_idx, _)| *orig_idx == idx)
-                        .expect("match index exists");
-                    let (_, mut r) = indexed.remove(pos);
+                let selected = if let Some(idx) = match_idx {
+                    let mut r = cfg.routes.remove(idx);
                     r.enabled = true;
-                    r.priority = 1;
                     if !r.profiles.contains(&RouterProfile::Default) {
                         r.profiles.push(RouterProfile::Default);
                     }
@@ -1178,7 +1202,6 @@ impl BotOrchestrator {
                     })?;
                     route.model = model_c.clone();
                     route.enabled = true;
-                    route.priority = 1;
                     if !route.profiles.contains(&RouterProfile::Default) {
                         route.profiles.push(RouterProfile::Default);
                     }
@@ -1195,17 +1218,7 @@ impl BotOrchestrator {
                     }
                     route
                 };
-                selected.priority = 1;
-                // Sort ALL remaining routes (siblings + other providers) by (current_priority, original_index)
-                // before renumbering so higher-priority routes always stay ahead of lower-priority ones.
-                indexed.sort_by_key(|(orig_idx, r)| (r.priority, *orig_idx));
-                let mut reordered = Vec::with_capacity(indexed.len() + 1);
-                reordered.push(selected);
-                for (pos, (_, mut r)) in indexed.into_iter().enumerate() {
-                    r.priority = ((pos + 1) as u32).saturating_mul(10);
-                    reordered.push(r);
-                }
-                cfg.routes = reordered;
+                put_route_first(&mut cfg.routes, selected);
                 validate_router_config(&cfg).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
                 self.home.save_router_config(&cfg)?;
                 Ok(())
@@ -1508,13 +1521,17 @@ impl BotOrchestrator {
                     latency_ms: start.elapsed().as_millis() as u64,
                 });
             }
-            let (ok, models) =
-                probe_openai_compat_models(&norm, &norm_base, key_opt.as_deref(), eff_timeout);
-            let msg = if ok {
-                format!("{norm} reachable ({} model(s))", models.len())
-            } else {
-                format!("{norm} unreachable or rejected request at {norm_base}")
+            let asked =
+                ask_openai_compat_models(&norm, &norm_base, key_opt.as_deref(), eff_timeout);
+            let msg = match &asked {
+                Ok(models) => format!("{norm} reachable ({} model(s))", models.len()),
+                Err(None) => format!("{norm} unreachable at {norm_base}"),
+                Err(Some(status)) => {
+                    format!("{norm} unreachable or rejected request at {norm_base} (HTTP {status})")
+                }
             };
+            let ok = asked.is_ok();
+            let models = asked.unwrap_or_default();
             return Ok(ProviderTestResult {
                 provider: norm,
                 kind: "local".to_string(),

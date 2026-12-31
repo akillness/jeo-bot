@@ -917,6 +917,10 @@ const fn default_max_context_tokens() -> u32 {
     128_000
 }
 
+/// The priority of the route that the owner chose as the default. Up to this number a route is asked
+/// first by every strategy, when a message has no purpose of its own.
+pub const DEFAULT_CHOICE_PRIORITY: u32 = 1;
+
 const fn default_route_priority() -> u32 {
     100
 }
