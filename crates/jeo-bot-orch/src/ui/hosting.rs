@@ -728,16 +728,20 @@ impl HostingState {
         Ok(revoked)
     }
 
-    /// The device that this browser is so far.
-    fn previous(&self, home: &BotHome, headers: &BTreeMap<String, String>) -> Option<String> {
-        let secret = extract_cookie(headers, UI_DEVICE_COOKIE_NAME).ok()??;
-        Some(self.authenticate(home, &secret)?.id)
+    /// The paired device that sent this.
+    pub(crate) fn device_of(
+        &self,
+        home: &BotHome,
+        headers: &BTreeMap<String, String>,
+    ) -> Option<DeviceAuth> {
+        cookie_values(headers, UI_DEVICE_COOKIE_NAME)
+            .find_map(|secret| self.authenticate(home, secret))
     }
 
     /// Drop the device a browser was using before it signed in another way.
     pub(crate) fn revoke_previous(&self, home: &BotHome, headers: &BTreeMap<String, String>) {
-        if let Some(old) = self.previous(home, headers) {
-            let _ = self.revoke(home, &old);
+        if let Some(old) = self.device_of(home, headers) {
+            let _ = self.revoke(home, &old.id);
         }
     }
 }
@@ -1181,8 +1185,8 @@ pub(super) fn handle_pair<R: BufRead>(
         let _one_at_a_time = ui_state.hosting.naming.lock();
         let mut others = valid_devices(home).ok()?;
         // The device that this browser was before goes away below.
-        let previous = ui_state.hosting.previous(home, headers);
-        others.retain(|d| Some(&d.id) != previous.as_ref());
+        let previous = ui_state.hosting.device_of(home, headers);
+        others.retain(|d| previous.as_ref().is_none_or(|p| d.id != p.id));
         let db = home.open_db().ok()?;
         let label = free_label(label, &others);
         let device = db.add_paired_device(&label, &hash, ttl_days).ok()?;
@@ -1192,9 +1196,9 @@ pub(super) fn handle_pair<R: BufRead>(
         return error(500, "Internal Server Error", "pairing_failed");
     };
     ui_state.hosting.revoke_previous(home, headers);
-    if let Ok(Some(sid)) = extract_cookie(headers, UI_SESSION_COOKIE_NAME) {
+    for sid in cookie_values(headers, UI_SESSION_COOKIE_NAME) {
         let mut store = ui_state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        store.revoke(&sid);
+        store.revoke(sid);
     }
     let device_cookie = cookie_header(
         UI_DEVICE_COOKIE_NAME,

@@ -791,6 +791,63 @@ fn a_phone_cannot_lead_a_channel_conversation_to_another_channel_or_thread() {
     s.stop();
 }
 
+/// A page of another computer in the same network can set cookies for the whole network.
+#[test]
+fn a_cookie_of_somebody_else_signs_no_phone_out() {
+    let s = Server::start("foreign-cookie");
+    let owner = s.owner();
+    s.set_public(&owner, Some(PUBLIC));
+    let (phone, _) = s.pair(&owner, "phone");
+    let device = format!("{}=x", hosting::UI_DEVICE_COOKIE_NAME);
+    let session = format!("{UI_SESSION_COOKIE_NAME}=x");
+    let good = |cookie: &str| {
+        let headers = [("Host", PUBLIC_HOST), ("Cookie", cookie)];
+        http_status(&s.call("GET", "/api/ui/state", &headers, None))
+    };
+    let own = &phone.cookie;
+    for with in [
+        format!("{device}; {own}"),
+        format!("{own}; {device}"),
+        format!("{device}{}; {own}", "0".repeat(63)),
+        format!("{session}; {session}y; {own}"),
+        format!("{session}; {session}y; {}", owner.cookie),
+    ] {
+        assert_eq!(good(&with), 200, "{with}");
+    }
+    for without in [
+        format!("{device}; {device}y"),
+        format!("{session}; {session}y; {device}"),
+    ] {
+        assert_eq!(good(&without), 401, "{without}");
+    }
+
+    // Pairing once more and signing out find the own device among them too.
+    let devices = || hosting::valid_devices(&s.home).unwrap().len();
+    let code = s.pair_code(&owner)["code"].as_str().unwrap().to_string();
+    let cookie = format!("{device}; {own}");
+    let resp = s.call(
+        "POST",
+        "/api/ui/pair",
+        &[
+            ("Host", PUBLIC_HOST),
+            ("Origin", PUBLIC),
+            ("Cookie", &cookie),
+        ],
+        Some(&json!({ "code": code, "label": "phone" })),
+    );
+    let again = browser_from(&resp);
+    assert_eq!(good(own), 401, "the old one");
+    assert_eq!(devices(), 1);
+    let again = Browser {
+        cookie: format!("{device}; {}", again.cookie),
+        csrf: again.csrf,
+    };
+    let resp = s.public("POST", "/api/ui/logout", Some(&again), Some(&json!({})));
+    assert_eq!(http_status(&resp), 200, "{resp}");
+    assert_eq!(devices(), 0);
+    s.stop();
+}
+
 #[test]
 fn a_session_that_is_not_active_takes_no_work() {
     let s = Server::start("archived");
