@@ -1,5 +1,6 @@
-//! Opt-in background work of a live `jbs ui`: due schedules, and channel listeners that were
-//! running before a restart. Both switches live in `hosting.json` and are off by default.
+//! Background work of a live `jbs ui`: due schedules, and channel listeners that were running
+//! before a restart. Both switches live in `hosting.json` and are off by default. While phone
+//! access is on, it also looks now and then whether the address still fits.
 
 use super::*;
 use jeo_bot_store::write_private_file;
@@ -25,6 +26,7 @@ pub(super) fn spawn(home: BotHome, ui_state: Arc<UiServerState>) -> Option<threa
                 }
                 last = Instant::now();
                 run_due_schedules(&home, &ui_state);
+                phone::look_again(&home, &ui_state, Instant::now());
             }
         })
         .ok()

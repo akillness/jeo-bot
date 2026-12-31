@@ -163,6 +163,21 @@ impl PhoneState {
         )
     }
 
+    /// Tailscale cannot say yet whether the address still fits.
+    pub const fn is_not_ready(self) -> bool {
+        matches!(
+            self,
+            Self::NotInstalled
+                | Self::NotRunning
+                | Self::Off
+                | Self::SignedOut
+                | Self::NeedsApproval
+                | Self::OtherUser
+                | Self::Failed
+                | Self::Timeout
+        )
+    }
+
     /// The states that `start` can do something about. For `funnel_on` it depends.
     const fn can_start(self) -> bool {
         matches!(

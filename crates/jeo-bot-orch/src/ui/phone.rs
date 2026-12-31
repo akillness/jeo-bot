@@ -17,13 +17,17 @@ pub(super) const STOP: &str = "/api/ui/hosting/phone/stop";
 /// How long a failure is shown after the last time somebody asked. An open page asks every
 /// 3 seconds, so the failure is gone soon after the page was closed.
 const FAILURE_KEPT: Duration = Duration::from_secs(60);
+/// How old the last look may get while nobody opens the page.
+const LOOK_AGAIN: Duration = Duration::from_secs(60 * 60);
+/// The same while Tailscale was not ready: a service often starts before it.
+const LOOK_AGAIN_SOON: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Desk {
     /// `start` or `stop` is at work.
     is_busy: bool,
-    /// The last known state.
-    last: Option<PhoneStatus>,
+    /// When somebody looked last, and what the state was.
+    last: Option<(Instant, PhoneStatus)>,
     /// How the last `start` ended, if only the next one can change that, and when somebody asked
     /// for it.
     failure: Option<(Instant, PhoneStatus)>,
@@ -52,7 +56,8 @@ impl Phone {
     /// Should the owner look at phone access? From memory; nothing is started for it.
     pub(super) fn needs_look(&self) -> bool {
         let desk = self.desk();
-        desk.last.as_ref().is_some_and(|s| s.state.needs_look())
+        let last = desk.last.as_ref();
+        last.is_some_and(|(_, status)| status.state.needs_look())
     }
 
     /// The owner changed something by hand, so what went wrong before does not count any more.
@@ -222,7 +227,7 @@ fn look(home: &BotHome, ui_state: &UiServerState, config: &HostingConfigFile) ->
         config,
         fixed: ui_state.hosting.public.flag(),
     });
-    ui_state.phone.desk().last = Some(status.clone());
+    ui_state.phone.desk().last = Some((Instant::now(), status.clone()));
     status
 }
 
@@ -239,7 +244,7 @@ fn at_work(status: PhoneStatus) -> PhoneStatus {
 fn current(home: &BotHome, ui_state: &UiServerState) -> Result<PhoneStatus, StoreError> {
     {
         let mut desk = ui_state.phone.desk();
-        if let Some(last) = desk.last.clone().filter(|_| desk.is_busy) {
+        if let Some((_, last)) = desk.last.clone().filter(|_| desk.is_busy) {
             return Ok(at_work(last));
         }
         desk.failure = desk
@@ -251,6 +256,10 @@ fn current(home: &BotHome, ui_state: &UiServerState) -> Result<PhoneStatus, Stor
             return Ok(status.clone());
         }
     }
+    look_now(home, ui_state)
+}
+
+fn look_now(home: &BotHome, ui_state: &UiServerState) -> Result<PhoneStatus, StoreError> {
     let config = load(home)?;
     let status = look(home, ui_state, &config);
     // A job may have changed the settings while this waited for its turn.
@@ -350,7 +359,7 @@ fn switch_on(
                 PhoneState::Failed | PhoneState::Timeout | PhoneState::NoPermission
             );
             desk.failure = is_failure.then(|| (Instant::now(), (*status).clone()));
-            desk.last = Some(*status);
+            desk.last = Some((Instant::now(), *status));
         }
     }
 }
@@ -456,8 +465,8 @@ pub(super) fn account_for(
     })
 }
 
-/// Reads the state once in the background, for the mark in the list of chats. Without a saved
-/// phone access nothing is started.
+/// Reads the state in the background, for the mark in the list of chats. Without a saved phone
+/// access nothing is started.
 pub(crate) fn look_at_start(home: &BotHome, ui_state: &Arc<UiServerState>) {
     let Some(config) = load(home).ok().filter(|c| c.phone.is_some()) else {
         return;
@@ -466,6 +475,27 @@ pub(crate) fn look_at_start(home: &BotHome, ui_state: &Arc<UiServerState>) {
     let _ = thread::Builder::new()
         .name("jbs-phone-look".to_string())
         .spawn(move || look(&home, &ui_state, &config));
+}
+
+/// The same again at `now`, if the last look is too old by then.
+pub(super) fn look_again(home: &BotHome, ui_state: &UiServerState, now: Instant) {
+    let is_due = |(at, last): &(Instant, PhoneStatus)| {
+        let kept = if last.state.is_not_ready() {
+            LOOK_AGAIN_SOON
+        } else {
+            LOOK_AGAIN
+        };
+        now.saturating_duration_since(*at) >= kept
+    };
+    {
+        let desk = ui_state.phone.desk();
+        if desk.is_busy || !desk.last.as_ref().is_none_or(is_due) {
+            return;
+        }
+    }
+    if load(home).is_ok_and(|config| config.phone.is_some()) {
+        let _ = look_now(home, ui_state);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -508,5 +538,86 @@ impl Drop for TokenFile {
         if std::fs::read_to_string(&self.path).is_ok_and(|token| token == self.token) {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A computer that gets a new name in Tailscale while JeoBts runs, and nobody opens the page.
+    #[test]
+    fn a_change_is_noticed_without_a_question_of_the_page() {
+        let dir = std::env::temp_dir().join(format!("jbs-look-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let program = dir.join("tailscale");
+        let script = r#"#!/bin/sh
+here=${0%/*}
+echo "$@" >> "$here/calls"
+case "$1" in serve) echo '{}' ;; *) cat "$here/status.json" ;; esac
+"#;
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let tailscale_says = |backend: &str, name: &str| {
+            let status = json!({
+                "Version": "1.98.0", "BackendState": backend,
+                "Self": { "DNSName": format!("{name}.example.ts.net."), "Online": true },
+                "CertDomains": [format!("{name}.example.ts.net")],
+            });
+            std::fs::write(dir.join("status.json"), status.to_string()).unwrap();
+        };
+        let calls = || {
+            let calls = std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+            calls.lines().count()
+        };
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 4789));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut ui_state = UiServerState::with_token_scrub(address, None, true, None, stop, None);
+        ui_state.phone.tailscale = Tailscale::new(crate::tailscale::Os::current(), |name| {
+            (name == "JEO_BOT_TAILSCALE").then(|| program.clone().into())
+        });
+        let start = Instant::now();
+        let after = |secs: u64| {
+            look_again(&home, &ui_state, start + Duration::from_secs(secs));
+            (calls(), ui_state.phone.needs_look())
+        };
+
+        // The service of a computer that has just started.
+        tailscale_says("NoState", "my-mac");
+        assert_eq!(after(2 * 3600), (0, false), "no phone access is saved");
+        home.update_hosting_config(|config| {
+            config.public_origin = Some("https://my-mac.example.ts.net".into());
+            config.phone = Some(PhoneAccess {
+                host: "my-mac.example.ts.net".into(),
+                https_port: 443,
+                local_port: 4789,
+                made_here: true,
+                only_me: false,
+                owner: String::new(),
+            });
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(after(0), (1, false));
+        // Tailscale is there now, with another name. Its last answer counts for 2 seconds.
+        tailscale_says("Running", "new-mac");
+        thread::sleep(Duration::from_millis(2100));
+        assert_eq!(after(30), (1, false), "not every time");
+        assert_eq!(after(70), (3, true));
+
+        // From here on once an hour is enough, and never while the owner changes something.
+        let looked_at = || ui_state.phone.desk().last.as_ref().map(|(at, _)| *at);
+        let last = looked_at();
+        after(1800);
+        assert_eq!(looked_at(), last);
+        ui_state.phone.desk().is_busy = true;
+        after(3700);
+        assert_eq!(looked_at(), last);
+        ui_state.phone.desk().is_busy = false;
+        after(3700);
+        assert!(looked_at() > last);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
