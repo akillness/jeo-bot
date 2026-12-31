@@ -111,7 +111,7 @@ jbs ask secretary "안녕하세요" --provider claude-cli
 | `jbs ui` | `http://127.0.0.1:4789/`에서 화면을 시작하고 로그인 토큰을 출력합니다 |
 | `jbs mobile` | 휴대폰 접속을 켜고 QR 코드를 보여 줍니다 |
 | `jbs mobile status` | 켜져 있는지, 주소가 무엇인지, 어떤 기기가 쓰는지 보여 줍니다 |
-| `jbs mobile off` | 휴대폰 접속을 끊습니다. JeoBts가 꺼져 있어도 됩니다 |
+| `jbs mobile off` | 휴대폰 접속을 끊습니다. JeoBts가 꺼져 있거나 응답하지 않아도 됩니다 |
 | `jbs service install` | 지금 백그라운드에서 화면을 시작하고, 로그인할 때마다 다시 시작합니다 |
 | `jbs service status`, `start`, `stop`, `uninstall` | 백그라운드 서비스를 관리합니다 |
 | `jbs service logs [--lines <n>]` | 로그의 마지막 줄을 보여 줍니다 |

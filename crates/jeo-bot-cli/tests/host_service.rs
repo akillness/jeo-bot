@@ -501,6 +501,7 @@ fn service_install_start_stop_and_uninstall() {
     let answer = thread::spawn({
         let calls = calls.clone();
         let installed = Arc::clone(&installed);
+        let ours = jeo_bot_store::BotHome::new(home.bot_home());
         move || {
             wait_until("service load", || {
                 fs::read_to_string(&calls)
@@ -512,8 +513,15 @@ fn service_install_start_stop_and_uninstall() {
                 if installed.load(Ordering::SeqCst) {
                     break;
                 }
-                let _ = s.read(&mut [0u8; 1024]);
-                let body = r#"{"service":"jeo-bot","status":"ok"}"#;
+                let mut part = [0u8; 1024];
+                let n = s.read(&mut part).unwrap();
+                let request = String::from_utf8_lossy(&part[..n]);
+                let nonce = request.split_once("nonce=").unwrap().1;
+                let proof = jeo_bot_orch::home_proof::home_proof(&ours, port, &nonce[..64]);
+                let body = format!(
+                    r#"{{"service":"jeo-bot","status":"ok","proof":"{}"}}"#,
+                    proof.unwrap()
+                );
                 let _ = write!(
                     s,
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -560,6 +568,16 @@ fn service_install_start_stop_and_uninstall() {
         "{status}"
     );
     assert!(!status.contains("another jbs"), "{status}");
+    // Somebody else on the port is not taken for the service.
+    let other = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let says = thread::spawn(move || {
+        let (mut s, _) = other.accept().unwrap();
+        let _ = s.read(&mut [0u8; 1024]);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n{\"service\":\"jeo-bot\"}");
+    });
+    let status = text(&service(&home, &["status"]));
+    assert!(status.contains("(another program answers, or"), "{status}");
+    says.join().unwrap();
 
     fs::write(home.bot_home().join("logs/host.log"), "one\ntwo\nthree\n").unwrap();
     let logs = service(&home, &["logs", "--lines", "2"]);

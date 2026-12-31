@@ -1,5 +1,7 @@
 //! Requests to a program on this computer, and who it is that answers there.
 
+use jeo_bot_orch::home_proof::{is_home_proof, question};
+use jeo_bot_store::{random_hex, BotHome};
 use serde_json::Value;
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -20,6 +22,9 @@ pub(crate) struct Reply {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Who {
     JeoBts,
+    /// Says that it is JeoBts and knows nothing of a proof: JeoBts 0.0.4, or a program that only
+    /// calls itself so.
+    Older,
     Another,
     /// Somebody listens and says nothing, such as a JeoBts that is just ending.
     Silent,
@@ -31,12 +36,26 @@ fn connect(port: u16) -> Result<TcpStream> {
     TcpStream::connect_timeout(&address, CONNECT_LIMIT)
 }
 
-pub(crate) fn who_answers(port: u16) -> Who {
+/// With a `home`, only a JeoBts that proves that it belongs there is `JeoBts`. Without one, the
+/// name is enough.
+pub(crate) fn who_answers(port: u16, home: Option<&BotHome>) -> Who {
     let Ok(stream) = connect(port) else {
         return Who::Nobody;
     };
-    match exchange(stream, "GET", "/healthz", &[], None, HEALTH_LIMIT) {
-        Ok(reply) if reply.status == 200 && reply.body["service"] == "jeo-bot" => Who::JeoBts,
+    let Ok(nonce) = random_hex(32) else {
+        return Who::Silent;
+    };
+    let reply = exchange(stream, "GET", &question(&nonce), &[], None, HEALTH_LIMIT);
+    match reply {
+        Ok(reply) if reply.status == 200 && reply.body["service"] == "jeo-bot" => {
+            match (home, reply.body["proof"].as_str()) {
+                (None, _) => Who::JeoBts,
+                (_, None) => Who::Older,
+                (Some(home), Some(said)) if is_home_proof(home, port, &nonce, said) => Who::JeoBts,
+                // The one of another folder.
+                _ => Who::Another,
+            }
+        }
         // Too many connections: that is what a JeoBts says too.
         Ok(reply) if reply.status == 503 => Who::Silent,
         Err(e) if e.kind() != ErrorKind::InvalidData => Who::Silent,

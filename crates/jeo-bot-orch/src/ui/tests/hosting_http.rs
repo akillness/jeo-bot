@@ -283,6 +283,38 @@ fn public_origin_is_off_by_default_and_reaches_only_the_ui_health_and_webhooks()
     s.stop();
 }
 
+/// The proof is for `jbs mobile` on this computer. Nobody outside gets one.
+#[test]
+fn only_a_question_from_this_computer_gets_a_proof() {
+    let s = Server::start("proof");
+    let owner = s.owner();
+    s.set_public(&owner, Some(PUBLIC));
+    let nonce = random_hex(32).unwrap();
+    let path = crate::home_proof::question(&nonce);
+    let proof = |headers: &[(&str, &str)], path: &str| {
+        let resp = s.call("GET", path, headers, None);
+        assert_eq!(http_status(&resp), 200, "{resp}");
+        let says = http_json_body(&resp);
+        assert_eq!(says["service"], "jeo-bot");
+        says["proof"].as_str().map(str::to_string)
+    };
+    let ours = proof(&[], &path).unwrap();
+    let port = s.addr.port();
+    assert!(crate::home_proof::is_home_proof(
+        &s.home, port, &nonce, &ours
+    ));
+    assert_eq!(proof(&[], "/healthz"), None);
+    assert_eq!(proof(&[], "/healthz?nonce=1"), None);
+    for headers in [
+        &[("Host", PUBLIC_HOST)][..],
+        &[("X-Forwarded-For", "192.0.2.8")],
+        &[("Origin", PUBLIC)],
+    ] {
+        assert_eq!(proof(headers, &path), None, "{headers:?}");
+    }
+    s.stop();
+}
+
 #[test]
 fn hosting_config_updates_are_partial_and_conflict_checked() {
     let s = Server::start("hosting-config");
@@ -406,8 +438,9 @@ fn pairing_creates_a_persistent_device_with_a_strict_cookie() {
     // The session works, and works after a restart: nothing about it is in memory only.
     let state = s.public("GET", "/api/ui/state", Some(&phone), None);
     assert_eq!(http_status(&state), 200, "{state}");
+    let headers = BTreeMap::from([("cookie".to_string(), phone.cookie.clone())]);
     let other = hosting::HostingState::default();
-    assert!(other.authenticate(&s.home, &secret).is_some());
+    assert!(other.device_of(&s.home, &headers).is_some());
     let hosting = http_json_body(&s.public("GET", "/api/ui/hosting", Some(&phone), None));
     assert_eq!(hosting["current_device_id"], paired["device"]["id"]);
     assert_eq!(hosting["can_manage"], false);
@@ -696,6 +729,138 @@ fn only_the_owner_here_can_post_to_slack_or_discord() {
     s.stop();
 }
 
+/// What a phone may not write to, it may not aim at another place either.
+#[test]
+fn a_phone_cannot_lead_a_channel_conversation_to_another_channel_or_thread() {
+    let s = Server::start("re-aim");
+    let owner = s.owner();
+    s.set_public(&owner, Some(PUBLIC));
+    let (phone, _) = s.pair(&owner, "phone");
+    for (name, id) in [("board", "C0BOARD001"), ("everyone", "C0EVERYONE")] {
+        let made = s.local(
+            "POST",
+            "/api/ui/channels",
+            &owner,
+            Some(&json!({
+                "name": name, "kind": "slack", "bot_slug": "sec",
+                "token_env": "JEO_TEST_NO_SUCH_TOKEN", "channel_id": id,
+            })),
+        );
+        assert_eq!(http_status(&made), 201, "{made}");
+    }
+    let talk = json!({ "bot": "sec", "title": "t", "kind": "slack", "channel_name": "board" });
+    let id = create_session(&s, &owner, talk.clone());
+    let path = format!("/api/ui/sessions/{id}/update");
+    let aim = || {
+        let session = s.home.open_db().unwrap().get_session(&id).unwrap();
+        let session = session.unwrap();
+        (session.channel_name, session.external_thread_id)
+    };
+    let before = aim();
+    assert_eq!(before.0.as_deref(), Some("board"));
+
+    for change in [
+        json!({ "channel_name": "everyone" }),
+        json!({ "channel_name": null }),
+        json!({ "external_thread_id": "1700000000.000100" }),
+        json!({ "title": "t", "channel_name": "board" }),
+    ] {
+        for resp in [
+            s.public("POST", &path, Some(&phone), Some(&change)),
+            s.local("POST", &path, &phone, Some(&change)),
+        ] {
+            assert_eq!(http_status(&resp), 403, "{change}: {resp}");
+            assert!(resp.contains("owner_session_required"), "{resp}");
+        }
+        assert_eq!(aim(), before, "{change}");
+    }
+    // The rest works from a phone: its name, and a new conversation with the bot of a channel.
+    for change in [json!({ "title": "new" }), json!({ "thinking": "high" })] {
+        let resp = s.public("POST", &path, Some(&phone), Some(&change));
+        assert_eq!(http_status(&resp), 200, "{change}: {resp}");
+    }
+    let resp = s.public("POST", "/api/ui/sessions", Some(&phone), Some(&talk));
+    assert_eq!(http_status(&resp), 201, "{resp}");
+    let body = json!({ "bot": "sec", "prompt": "hi", "session_id": id });
+    let resp = s.public("POST", "/api/ui/tasks", Some(&phone), Some(&body));
+    assert!(matches!(http_status(&resp), 200..=202), "{resp}");
+
+    let change = json!({ "channel_name": "everyone", "external_thread_id": "1700000000.000100" });
+    let resp = s.local("POST", &path, &owner, Some(&change));
+    assert_eq!(http_status(&resp), 200, "{resp}");
+    let after = (Some("everyone".into()), Some("1700000000.000100".into()));
+    assert_eq!(aim(), after);
+    s.stop();
+}
+
+/// A page of another computer in the same network can set cookies for the whole network.
+#[test]
+fn a_cookie_of_somebody_else_signs_no_phone_out() {
+    let s = Server::start("foreign-cookie");
+    let owner = s.owner();
+    s.set_public(&owner, Some(PUBLIC));
+    let (phone, _) = s.pair(&owner, "phone");
+    let device = format!("{}=x", hosting::UI_DEVICE_COOKIE_NAME);
+    let session = format!("{UI_SESSION_COOKIE_NAME}=x");
+    // Cookies with a longer path come first, and nothing limits how many somebody sets.
+    let many = |name: &str| {
+        let cookies = (0..80).map(|n| format!("{name}={n:064x}; "));
+        cookies.collect::<String>()
+    };
+    let devices_first = many(hosting::UI_DEVICE_COOKIE_NAME);
+    let sessions_first = many(UI_SESSION_COOKIE_NAME);
+    let good = |cookie: &str| {
+        let headers = [("Host", PUBLIC_HOST), ("Cookie", cookie)];
+        http_status(&s.call("GET", "/api/ui/state", &headers, None))
+    };
+    let own = &phone.cookie;
+    for with in [
+        format!("{device}; {own}"),
+        format!("{own}; {device}"),
+        format!("{device}{}; {own}", "0".repeat(63)),
+        format!("{session}; {session}y; {own}"),
+        format!("{session}; {session}y; {}", owner.cookie),
+        format!("{}{own}", format!("{device}; ").repeat(40)),
+        format!("{devices_first}{own}"),
+        format!("{sessions_first}{own}"),
+        format!("{sessions_first}{}", owner.cookie),
+    ] {
+        assert_eq!(good(&with), 200, "{with}");
+    }
+    for without in [
+        format!("{device}; {device}y"),
+        format!("{session}; {session}y; {device}"),
+    ] {
+        assert_eq!(good(&without), 401, "{without}");
+    }
+
+    // Pairing once more and signing out find the own device among them too.
+    let devices = || hosting::valid_devices(&s.home).unwrap().len();
+    let code = s.pair_code(&owner)["code"].as_str().unwrap().to_string();
+    let cookie = format!("{devices_first}{own}");
+    let resp = s.call(
+        "POST",
+        "/api/ui/pair",
+        &[
+            ("Host", PUBLIC_HOST),
+            ("Origin", PUBLIC),
+            ("Cookie", &cookie),
+        ],
+        Some(&json!({ "code": code, "label": "phone" })),
+    );
+    let again = browser_from(&resp);
+    assert_eq!(good(own), 401, "the old one");
+    assert_eq!(devices(), 1);
+    let again = Browser {
+        cookie: format!("{devices_first}{}", again.cookie),
+        csrf: again.csrf,
+    };
+    let resp = s.public("POST", "/api/ui/logout", Some(&again), Some(&json!({})));
+    assert_eq!(http_status(&resp), 200, "{resp}");
+    assert_eq!(devices(), 0);
+    s.stop();
+}
+
 #[test]
 fn a_session_that_is_not_active_takes_no_work() {
     let s = Server::start("archived");
@@ -902,13 +1067,13 @@ fn a_cookie_alone_never_reveals_the_csrf_token() {
     assert_eq!(http_status(&resp), 403, "{resp}");
     // The device cookie reaches every port of the host name, so its token must not be something
     // a reader of the cookie can work out: it depends on a key that only this host has.
-    let secret = phone.cookie.split('=').nth(1).unwrap();
+    let headers = BTreeMap::from([("cookie".to_string(), phone.cookie.clone())]);
     let restarted = hosting::HostingState::default();
-    let same_host = restarted.authenticate(&s.home, secret).unwrap();
+    let same_host = restarted.device_of(&s.home, &headers).unwrap();
     assert_eq!(same_host.csrf, phone.csrf, "stable across a restart");
     fs::write(s.home.token_path(), "f".repeat(64)).unwrap();
     let other_key = hosting::HostingState::default();
-    let other_key = other_key.authenticate(&s.home, secret).unwrap();
+    let other_key = other_key.device_of(&s.home, &headers).unwrap();
     assert_ne!(other_key.csrf, phone.csrf, "derived from the cookie alone");
     // Bearer clients cannot sign in with a form, so they still read it from the state.
     assert!(!fetch_csrf_bearer(s.addr, &s.token).is_empty());

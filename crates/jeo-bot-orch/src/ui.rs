@@ -735,6 +735,7 @@ pub fn serve_ui_with(
             "live"
         }
     );
+    phone::TokenFile::tidy_up(&home, addr.port());
     // `jbs mobile` finds a token there that nobody else knows. It goes away with this server.
     let _token_file = generated
         .then(|| phone::TokenFile::write(&home, addr.port(), &token))
@@ -992,39 +993,19 @@ fn has_forbidden_query_token(params: &BTreeMap<String, String>) -> bool {
     })
 }
 
-fn extract_session_cookie(headers: &BTreeMap<String, String>) -> Result<Option<String>, ()> {
-    extract_cookie(headers, UI_SESSION_COOKIE_NAME)
-}
-
-fn extract_cookie(headers: &BTreeMap<String, String>, name: &str) -> Result<Option<String>, ()> {
-    let Some(raw) = headers.get("cookie") else {
-        return Ok(None);
-    };
-    let mut found = Vec::new();
-    for part in raw.split(';') {
-        let trimmed = part.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some((k, v)) = trimmed.split_once('=') else {
-            continue;
-        };
-        if k.trim() == name {
-            found.push(v.trim().to_string());
-        }
-    }
-    match found.len() {
-        0 => Ok(None),
-        1 => {
-            let val = found.into_iter().next().unwrap_or_default();
-            if val.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(val))
-            }
-        }
-        _ => Err(()),
-    }
+/// Every value that this browser sent for the cookie `name`. A page on another computer of the
+/// same network can add cookies of that name, so each one is checked and none takes the place of
+/// the own one. JeoBts gives out 64 hex digits; nothing else is worth a look.
+fn cookie_values<'a>(
+    headers: &'a BTreeMap<String, String>,
+    name: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    let raw = headers.get("cookie").map_or("", String::as_str);
+    raw.split(';')
+        .filter_map(|part| part.split_once('='))
+        .filter(move |(k, _)| k.trim() == name)
+        .map(|(_, v)| v.trim())
+        .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn is_json_content_type(headers: &BTreeMap<String, String>) -> bool {
@@ -2708,16 +2689,15 @@ fn verify_ui_auth(
         return constant_time_eq(bearer.as_bytes(), server_token.as_bytes())
             .then_some(UiAuthKind::Bearer);
     }
-    if let Some(sid) = extract_session_cookie(headers).ok()? {
+    for sid in cookie_values(headers, UI_SESSION_COOKIE_NAME) {
         let mut store = ui_state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if store.verify_constant_time(&sid) {
-            return Some(UiAuthKind::Cookie(sid));
+        if store.verify_constant_time(sid) {
+            return Some(UiAuthKind::Cookie(sid.to_string()));
         }
     }
-    let secret = extract_cookie(headers, hosting::UI_DEVICE_COOKIE_NAME).ok()??;
     ui_state
         .hosting
-        .authenticate(home, &secret)
+        .device_of(home, headers)
         .map(UiAuthKind::Device)
 }
 
@@ -3025,9 +3005,9 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
 
     // 8. Logout endpoint (`POST /api/ui/logout`)
     if method == "POST" && path == "/api/ui/logout" {
-        if let Ok(Some(sid)) = extract_session_cookie(headers) {
+        for sid in cookie_values(headers, UI_SESSION_COOKIE_NAME) {
             let mut store = ui_state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            store.revoke(&sid);
+            store.revoke(sid);
         }
         ui_state.hosting.revoke_previous(home, headers);
         let clear_cookie = hosting::cookie_header(UI_SESSION_COOKIE_NAME, "", Some(0), public);
@@ -3122,6 +3102,19 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         }
     };
 
+    if !caller.is_owner() && method == "POST" && hosting::re_aims_channel(path, &body) {
+        return write_ui_json_scrub(
+            stream,
+            403,
+            "Forbidden",
+            &json!({
+                "error": "owner_session_required",
+                "message": "Choosing another channel or thread needs the computer that runs JeoBts.",
+            }),
+            &[],
+            Some(server_token),
+        );
+    }
     if !caller.is_owner()
         && method == "POST"
         && !hosting::remote_workspace_allowed(home, ui_state.active_bot.as_deref(), path, &body)

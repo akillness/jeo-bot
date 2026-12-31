@@ -5,7 +5,9 @@
 //! one ended, and adds what only the server knows.
 
 use super::*;
-use crate::tailscale::{close, Ask, Own, PhoneState, PhoneStatus, Tailscale, DOWNLOAD_PAGE};
+use crate::tailscale::{
+    close, something_answers, Ask, Own, PhoneState, PhoneStatus, Tailscale, DOWNLOAD_PAGE,
+};
 use jeo_bot_store::write_private_file;
 use jeo_bot_types::{HostingConfigFile, PhoneAccess};
 use std::sync::MutexGuard;
@@ -17,13 +19,17 @@ pub(super) const STOP: &str = "/api/ui/hosting/phone/stop";
 /// How long a failure is shown after the last time somebody asked. An open page asks every
 /// 3 seconds, so the failure is gone soon after the page was closed.
 const FAILURE_KEPT: Duration = Duration::from_secs(60);
+/// How old the last look may get while nobody opens the page.
+const LOOK_AGAIN: Duration = Duration::from_secs(60 * 60);
+/// The same while Tailscale was not ready: a service often starts before it.
+const LOOK_AGAIN_SOON: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Desk {
     /// `start` or `stop` is at work.
     is_busy: bool,
-    /// The last known state.
-    last: Option<PhoneStatus>,
+    /// When somebody looked last, and what the state was.
+    last: Option<(Instant, PhoneStatus)>,
     /// How the last `start` ended, if only the next one can change that, and when somebody asked
     /// for it.
     failure: Option<(Instant, PhoneStatus)>,
@@ -52,7 +58,8 @@ impl Phone {
     /// Should the owner look at phone access? From memory; nothing is started for it.
     pub(super) fn needs_look(&self) -> bool {
         let desk = self.desk();
-        desk.last.as_ref().is_some_and(|s| s.state.needs_look())
+        let last = desk.last.as_ref();
+        last.is_some_and(|(_, status)| status.state.needs_look())
     }
 
     /// The owner changed something by hand, so what went wrong before does not count any more.
@@ -126,6 +133,14 @@ impl Refusal {
         Self::conflict(
             "phone_busy",
             "Phone access is being changed right now. Try again in a moment.",
+        )
+    }
+
+    /// `--public-origin` keeps its address open, whatever is saved.
+    fn fixed() -> Self {
+        Self::conflict(
+            "address_fixed",
+            "JeoBts was started with --public-origin, so it keeps this address open until you end it. Start it again without that.",
         )
     }
 
@@ -215,13 +230,14 @@ fn load(home: &BotHome) -> Result<HostingConfigFile, StoreError> {
 }
 
 /// Asks Tailscale. This waits for a job that is at work.
-fn look(ui_state: &UiServerState, config: &HostingConfigFile) -> PhoneStatus {
+fn look(home: &BotHome, ui_state: &UiServerState, config: &HostingConfigFile) -> PhoneStatus {
     let status = ui_state.phone.tailscale.status(&Own {
+        home,
         port: ui_state.bound_addr.port(),
         config,
         fixed: ui_state.hosting.public.flag(),
     });
-    ui_state.phone.desk().last = Some(status.clone());
+    ui_state.phone.desk().last = Some((Instant::now(), status.clone()));
     status
 }
 
@@ -238,7 +254,7 @@ fn at_work(status: PhoneStatus) -> PhoneStatus {
 fn current(home: &BotHome, ui_state: &UiServerState) -> Result<PhoneStatus, StoreError> {
     {
         let mut desk = ui_state.phone.desk();
-        if let Some(last) = desk.last.clone().filter(|_| desk.is_busy) {
+        if let Some((_, last)) = desk.last.clone().filter(|_| desk.is_busy) {
             return Ok(at_work(last));
         }
         desk.failure = desk
@@ -250,14 +266,18 @@ fn current(home: &BotHome, ui_state: &UiServerState) -> Result<PhoneStatus, Stor
             return Ok(status.clone());
         }
     }
+    look_now(home, ui_state)
+}
+
+fn look_now(home: &BotHome, ui_state: &UiServerState) -> Result<PhoneStatus, StoreError> {
     let config = load(home)?;
-    let status = look(ui_state, &config);
+    let status = look(home, ui_state, &config);
     // A job may have changed the settings while this waited for its turn.
     let now = load(home)?;
     if now == config {
         return Ok(status);
     }
-    Ok(look(ui_state, &now))
+    Ok(look(home, ui_state, &now))
 }
 
 /// Tailscale leads to `127.0.0.1`. If this server does not listen there, another program could.
@@ -285,7 +305,7 @@ fn start(home: &BotHome, ui_state: &Arc<UiServerState>, body: &[u8]) -> Answer {
     }
 
     let job = Job::begin(ui_state)?;
-    let status = look(ui_state, &load(home)?);
+    let status = look(home, ui_state, &load(home)?);
     if let Some(error) = status.objection(&name, replace.as_deref()) {
         let message = match error {
             "name_changed" => "This computer has another name in Tailscale now.",
@@ -339,7 +359,7 @@ fn switch_on(
     public.follow(home);
     match done {
         Ok(config) => {
-            look(ui_state, &config);
+            look(home, ui_state, &config);
         }
         Err(status) => {
             let mut desk = ui_state.phone.desk();
@@ -349,14 +369,18 @@ fn switch_on(
                 PhoneState::Failed | PhoneState::Timeout | PhoneState::NoPermission
             );
             desk.failure = is_failure.then(|| (Instant::now(), (*status).clone()));
-            desk.last = Some(*status);
+            desk.last = Some((Instant::now(), *status));
         }
     }
 }
 
 fn stop(home: &BotHome, ui_state: &Arc<UiServerState>) -> Answer {
     let _job = Job::begin(ui_state)?;
-    refuse_if_fixed(ui_state, load(home)?.phone.as_ref())?;
+    let saved = load(home)?.phone;
+    let is_fixed = is_fixed(ui_state, saved.as_ref());
+    if is_fixed && saved.is_none() {
+        return Err(Refusal::fixed());
+    }
     let public = &ui_state.hosting.public;
     let block = close(home)?;
     // From here on nobody gets in, whatever Tailscale does, and open live connections end.
@@ -365,10 +389,14 @@ fn stop(home: &BotHome, ui_state: &Arc<UiServerState>) -> Answer {
     let left = phone
         .tailscale
         .remove(block.as_ref(), ui_state.bound_addr.port());
-    let mut status = look(ui_state, &load(home)?);
+    let mut status = look(home, ui_state, &load(home)?);
+    // Only now: else the saved one would let phones in again after the next start.
+    if is_fixed {
+        return Err(Refusal::fixed());
+    }
     let stays = left.is_some();
     if let Some(left) = left {
-        status.command = Some(left.command);
+        status.command = left.command;
         status.message = left.message;
     }
     let mut payload = payload(home, status)?;
@@ -376,15 +404,10 @@ fn stop(home: &BotHome, ui_state: &Arc<UiServerState>) -> Answer {
     Ok((200, payload))
 }
 
-/// `--public-origin` keeps its address open, whatever is saved.
-fn refuse_if_fixed(ui_state: &UiServerState, saved: Option<&PhoneAccess>) -> Result<(), Refusal> {
-    match ui_state.hosting.public.flag() {
-        Some(flag) if saved.is_none_or(|phone| phone.origin() == flag) => Err(Refusal::conflict(
-            "address_fixed",
-            "JeoBts was started with --public-origin, so this address stays open until you start it without that.",
-        )),
-        _ => Ok(()),
-    }
+/// Phones come in at the address of `--public-origin`, and not only at one that is saved.
+fn is_fixed(ui_state: &UiServerState, saved: Option<&PhoneAccess>) -> bool {
+    let flag = ui_state.hosting.public.flag();
+    flag.is_some_and(|flag| saved.is_none_or(|phone| phone.origin() == flag))
 }
 
 /// Before `origin` is saved by hand: if that ends phone access, no `start` or `stop` gets in
@@ -398,7 +421,9 @@ pub(super) fn before_other_address(
     let Some(phone) = saved.filter(|phone| Some(phone.origin().as_str()) != origin) else {
         return Ok(None);
     };
-    refuse_if_fixed(ui_state, Some(&phone))?;
+    if is_fixed(ui_state, Some(&phone)) {
+        return Err(Refusal::fixed());
+    }
     Job::begin(ui_state).map(Some)
 }
 
@@ -410,17 +435,16 @@ pub(super) fn after_other_address(
 ) -> Result<(), Refusal> {
     let own = phone.made_here.then_some(phone);
     let port = ui_state.bound_addr.port();
-    let Some(left) = own.and_then(|own| ui_state.phone.tailscale.remove(Some(own), port)) else {
+    let left = own.and_then(|own| ui_state.phone.tailscale.remove(Some(own), port));
+    // One without a command leads nowhere any more.
+    let Some((command, why)) = left.and_then(|left| Some((left.command?, left.message))) else {
         return Ok(());
     };
-    let why = left
-        .message
-        .unwrap_or_else(|| "somebody has changed it since".to_string());
+    let why = why.unwrap_or_else(|| "somebody has changed it since".to_string());
     let message = format!(
-        "The address is saved, and phone access through Tailscale is off. But the entry that JeoBts made in Tailscale is still there ({why}). To remove it yourself: {}",
-        left.command
+        "The address is saved, and phone access through Tailscale is off. But JeoBts could not remove its entry in Tailscale ({why}). To remove it yourself: {command}"
     );
-    let error = json!({ "error": "phone_entry_left", "message": message, "command": left.command });
+    let error = json!({ "error": "phone_entry_left", "message": message, "command": command });
     Err(Refusal::Because(409, error))
 }
 
@@ -444,7 +468,7 @@ pub(super) fn account_for(
     if !on || phone.only_me {
         return Ok(None);
     }
-    look(ui_state, &config);
+    look(home, ui_state, &config);
     // Without an account to compare with, every phone would be shut out.
     let owner = ui_state.phone.tailscale.owner();
     owner.map(Some).ok_or_else(|| {
@@ -455,16 +479,37 @@ pub(super) fn account_for(
     })
 }
 
-/// Reads the state once in the background, for the mark in the list of chats. Without a saved
-/// phone access nothing is started.
+/// Reads the state in the background, for the mark in the list of chats. Without a saved phone
+/// access nothing is started.
 pub(crate) fn look_at_start(home: &BotHome, ui_state: &Arc<UiServerState>) {
     let Some(config) = load(home).ok().filter(|c| c.phone.is_some()) else {
         return;
     };
-    let ui_state = Arc::clone(ui_state);
+    let (home, ui_state) = (home.clone(), Arc::clone(ui_state));
     let _ = thread::Builder::new()
         .name("jbs-phone-look".to_string())
-        .spawn(move || look(&ui_state, &config));
+        .spawn(move || look(&home, &ui_state, &config));
+}
+
+/// The same again at `now`, if the last look is too old by then.
+pub(super) fn look_again(home: &BotHome, ui_state: &UiServerState, now: Instant) {
+    let is_due = |(at, last): &(Instant, PhoneStatus)| {
+        let kept = if last.state.is_not_ready() {
+            LOOK_AGAIN_SOON
+        } else {
+            LOOK_AGAIN
+        };
+        now.saturating_duration_since(*at) >= kept
+    };
+    {
+        let desk = ui_state.phone.desk();
+        if desk.is_busy || !desk.last.as_ref().is_none_or(is_due) {
+            return;
+        }
+    }
+    if load(home).is_ok_and(|config| config.phone.is_some()) {
+        let _ = look_now(home, ui_state);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -476,14 +521,39 @@ pub fn ui_token_path(home: &BotHome, port: u16) -> PathBuf {
     home.root.join(format!("ui-{port}.token"))
 }
 
-/// Only the owner can read it. A file that a crash leaves behind opens nothing: no other server
-/// takes this token.
+/// The ports that such files name.
+pub fn ui_token_ports(home: &BotHome) -> Vec<u16> {
+    let files = std::fs::read_dir(&home.root).into_iter().flatten();
+    let mut ports: Vec<u16> = files
+        .flatten()
+        .filter_map(|file| {
+            let name = file.file_name();
+            let port = name.to_str()?.strip_prefix("ui-")?.strip_suffix(".token")?;
+            port.parse().ok()
+        })
+        .collect();
+    ports.sort_unstable();
+    ports
+}
+
+/// Only the owner can read it. A file that a crash or a closed window leaves behind opens nothing:
+/// no other server takes this token.
 pub(super) struct TokenFile {
     path: PathBuf,
     token: String,
 }
 
 impl TokenFile {
+    /// Removes what servers left behind that are gone. `own_port` belongs to this one now.
+    pub(super) fn tidy_up(home: &BotHome, own_port: u16) {
+        let here = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for port in ui_token_ports(home) {
+            if port == own_port || !something_answers(here, port) {
+                let _ = std::fs::remove_file(ui_token_path(home, port));
+            }
+        }
+    }
+
     pub(super) fn write(home: &BotHome, port: u16, token: &str) -> Option<Self> {
         let path = ui_token_path(home, port);
         if let Err(e) = write_private_file(&path, token.as_bytes()) {
@@ -507,5 +577,90 @@ impl Drop for TokenFile {
         if std::fs::read_to_string(&self.path).is_ok_and(|token| token == self.token) {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A computer that gets a new name in Tailscale while JeoBts runs, and nobody opens the page.
+    #[test]
+    fn a_change_is_noticed_without_a_question_of_the_page() {
+        let dir = std::env::temp_dir().join(format!("jbs-look-{}", random_hex(6).unwrap()));
+        let home = BotHome::new(dir.join("home"));
+        home.init().unwrap();
+        let program = dir.join("tailscale");
+        let script = r#"#!/bin/sh
+here=${0%/*}
+echo "$@" >> "$here/calls"
+case "$1" in serve) echo '{}' ;; *) cat "$here/status.json" ;; esac
+"#;
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let tailscale_says = |backend: &str, name: &str| {
+            let status = json!({
+                "Version": "1.98.0", "BackendState": backend,
+                "Self": { "DNSName": format!("{name}.example.ts.net."), "Online": true },
+                "CertDomains": [format!("{name}.example.ts.net")],
+            });
+            std::fs::write(dir.join("status.json"), status.to_string()).unwrap();
+        };
+        let calls = || {
+            let calls = std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+            calls.lines().count()
+        };
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 4789));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut ui_state = UiServerState::with_token_scrub(address, None, true, None, stop, None);
+        ui_state.phone.tailscale = Tailscale::new(crate::tailscale::Os::current(), |name| {
+            (name == "JEO_BOT_TAILSCALE").then(|| program.clone().into())
+        });
+        let start = Instant::now();
+        let after = |secs: u64| {
+            look_again(&home, &ui_state, start + Duration::from_secs(secs));
+            (calls(), ui_state.phone.needs_look())
+        };
+
+        // The service of a computer that has just started.
+        tailscale_says("Starting", "my-mac");
+        assert_eq!(after(2 * 3600), (0, false), "no phone access is saved");
+        home.update_hosting_config(|config| {
+            config.public_origin = Some("https://my-mac.example.ts.net".into());
+            config.phone = Some(PhoneAccess {
+                host: "my-mac.example.ts.net".into(),
+                https_port: 443,
+                local_port: 4789,
+                made_here: true,
+                only_me: false,
+                owner: String::new(),
+            });
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(after(0), (1, false));
+        // It takes a while. The last answer of Tailscale counts for 2 seconds.
+        tailscale_says("NoState", "my-mac");
+        thread::sleep(Duration::from_millis(2100));
+        assert_eq!(after(30), (1, false), "not every time");
+        assert_eq!(after(70), (2, false));
+        // Tailscale is there now, with another name.
+        tailscale_says("Running", "new-mac");
+        thread::sleep(Duration::from_millis(2100));
+        assert_eq!(after(140), (4, true));
+
+        // From here on once an hour is enough, and never while the owner changes something.
+        let looked_at = || ui_state.phone.desk().last.as_ref().map(|(at, _)| *at);
+        let last = looked_at();
+        after(1800);
+        assert_eq!(looked_at(), last);
+        ui_state.phone.desk().is_busy = true;
+        after(3700);
+        assert_eq!(looked_at(), last);
+        ui_state.phone.desk().is_busy = false;
+        after(3700);
+        assert!(looked_at() > last);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

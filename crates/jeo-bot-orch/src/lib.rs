@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[doc(hidden)]
+pub mod home_proof;
 mod proxy;
 mod proxy_key;
 #[doc(hidden)]
@@ -11,9 +13,10 @@ mod ui;
 
 pub use proxy_key::{load_or_create_proxy_key, proxy_key_path, rotate_proxy_key, PROXY_KEY_FILE};
 pub use ui::{
-    bind_ui_server, phone::ui_token_path, serve_ui_forever, serve_ui_with, serve_ui_with_listener,
-    UiServeConfig, DEFAULT_UI_PORT, MAX_SSE_CONNS, UI_CSP_HEADER, UI_CSRF_HEADER_NAME,
-    UI_SESSION_COOKIE_NAME,
+    bind_ui_server,
+    phone::{ui_token_path, ui_token_ports},
+    serve_ui_forever, serve_ui_with, serve_ui_with_listener, UiServeConfig, DEFAULT_UI_PORT,
+    MAX_SSE_CONNS, UI_CSP_HEADER, UI_CSRF_HEADER_NAME, UI_SESSION_COOKIE_NAME,
 };
 
 use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator, BotsError, CancelToken};
@@ -628,7 +631,8 @@ pub fn load_or_create_token(home: &BotHome, explicit: Option<&str>) -> Result<St
         }
     }
     let path = home.token_path();
-    if path.exists() {
+    let is_new = !path.exists();
+    if !is_new {
         let meta = fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err(OrchError::Io(std::io::Error::new(
@@ -642,6 +646,21 @@ pub fn load_or_create_token(home: &BotHome, explicit: Option<&str>) -> Result<St
         }
     }
     let generated = random_hex(32)?;
+    if is_new {
+        // Whole and in one step: of two that start at the same moment, both use the first one.
+        let made = path.with_extension(format!("new.{}", random_hex(6)?));
+        write_private_file(&made, generated.as_bytes())?;
+        let placed = fs::hard_link(&made, &path);
+        let _ = fs::remove_file(&made);
+        match placed {
+            Ok(()) => return Ok(generated),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && path.exists() => {
+                return load_or_create_token(home, None);
+            }
+            // Not every file system knows such links.
+            Err(_) => {}
+        }
+    }
     write_private_file(&path, generated.as_bytes())?;
     Ok(generated)
 }
@@ -796,6 +815,7 @@ fn serve_with_runtime(
     max_requests: Option<usize>,
     runtime: RuntimeIngressConfig,
 ) -> Result<(), OrchError> {
+    home_proof::make_key(&home);
     let limiters = Arc::new(RateLimiters::new(rate_limit_per_min));
     let pool = Arc::new(ChannelWorkerPool::new(
         MAX_CHANNEL_BG_WORKERS,
@@ -1284,6 +1304,16 @@ fn handle_connection(
         }
     }
 
+    let public = runtime.public_origin();
+    public.keep_up(home);
+    let is_public = public.is_public_request(&headers);
+
+    // Before anything that answers or counts, so that a stranger in the network of the owner
+    // neither learns what runs here nor uses up the attempts of the owner.
+    if is_public && ui::hosting::visitor_refused(public, method, path, &headers) {
+        return ui::hosting::refuse_visitor(&stream, &headers, runtime.drain_deadline);
+    }
+
     if duplicate_cl || duplicate_auth_or_host {
         let payload = if is_proxy_route {
             proxy::proxy_error_payload(
@@ -1319,16 +1349,6 @@ fn handle_connection(
         );
     }
 
-    let public = runtime.public_origin();
-    public.keep_up(home);
-    let is_public = public.is_public_request(&headers);
-
-    // Before anything that answers or counts, so that a stranger in the network of the owner
-    // neither learns what runs here nor uses up the attempts of the owner.
-    if is_public && ui::hosting::visitor_refused(public, method, path, &headers) {
-        return ui::hosting::refuse_visitor(&stream, &headers, runtime.drain_deadline);
-    }
-
     // The public origin reaches the Web UI, /healthz and signed webhooks. Nothing else, whatever
     // credential the request carries.
     if is_public && !ui::hosting::is_public_route(method, path) {
@@ -1347,14 +1367,21 @@ fn handle_connection(
 
     // Unauthenticated liveness probe (never reads request body, never rate-limited)
     if method == "GET" && path == "/healthz" {
-        return write_http_json_and_close(
-            &stream,
-            200,
-            "OK",
-            &json!({ "status": "ok", "service": "jeo-bot" }),
-            None,
-            false,
-        );
+        let mut says = json!({ "status": "ok", "service": "jeo-bot" });
+        // The proof is for programs on this computer, and those ask at 127.0.0.1. At another
+        // address somebody else may have the same port.
+        let here = stream
+            .local_addr()
+            .ok()
+            .filter(|addr| !is_public && addr.ip().to_canonical() == std::net::Ipv4Addr::LOCALHOST);
+        let nonce = query.strip_prefix("nonce=");
+        let proof = here
+            .zip(nonce)
+            .and_then(|(addr, nonce)| home_proof::home_proof(home, addr.port(), nonce));
+        if let Some(proof) = proof {
+            says["proof"] = json!(proof);
+        }
+        return write_http_json_and_close(&stream, 200, "OK", &says, None, false);
     }
 
     // Embedded local Web Dashboard routes (opt-in via `jbs ui` or `serve --ui`)

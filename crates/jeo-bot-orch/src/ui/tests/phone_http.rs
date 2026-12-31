@@ -216,6 +216,16 @@ fn without_tailscale_every_field_is_there_and_nothing_is_saved() {
     assert_eq!(stopped["left"], false);
     assert_eq!(stopped["state"], "not_installed");
     assert_eq!(s.home.load_hosting_config().unwrap(), None);
+
+    // The entry of JeoBts is there as before. Nobody could look, so nobody says that it is gone.
+    switch_on(&s, &owner, true);
+    let stopped = read(s.local("POST", phone::STOP, &owner, Some(&json!({}))));
+    assert_eq!(stopped["left"], true, "{stopped}");
+    let command = "tailscale serve --https=443 --set-path=/ off";
+    assert_eq!(stopped["command"], command);
+    assert_eq!(stopped["message"], "the Tailscale program was not found");
+    let config = s.home.load_hosting_config().unwrap().unwrap();
+    assert_eq!((config.public_origin, config.phone), (None, None));
     s.stop();
 }
 
@@ -313,8 +323,27 @@ fn phone_access_keeps_everybody_else_out() {
             let mut headers = own.clone();
             headers.insert(at, ("tailscale-user-LOGIN", other));
             let resp = s.call("GET", "/", &headers, None);
-            assert_eq!(http_status(&resp), 400, "{resp}");
+            assert!(matches!(http_status(&resp), 400 | 403), "{resp}");
         }
+    }
+    // Nor does a request that JeoBts cannot read tell a stranger which program this is.
+    let closed = s.call("GET", "/", &strangers[2], None);
+    let twice = [("Authorization", "Bearer a"), ("Authorization", "Bearer b")];
+    let chunked = [("Transfer-Encoding", "chunked")];
+    let chunks = json!({ "a": "x".repeat(40_000) });
+    for (method, odd, body, status) in [
+        ("GET", &twice[..], None, 400),
+        ("POST", &chunked[..], Some(&chunks), 501),
+    ] {
+        let mut headers = strangers[2].clone();
+        headers.extend(odd);
+        let resp = s.call(method, "/api/ui/state", &headers, body);
+        assert_kept_out(&resp);
+        assert_eq!(resp, closed);
+        let mut headers = own.clone();
+        headers.extend(odd);
+        let resp = s.call(method, "/api/ui/state", &headers, body);
+        assert_eq!(http_status(&resp), status, "{resp}");
     }
     // A large message gets the same answer, not a connection that breaks: Tailscale would tell the
     // phone then that nothing runs here.
@@ -553,8 +582,13 @@ fn the_switch_for_the_own_account_never_locks_everybody_out() {
     assert_eq!(http_status(&s.set_public(&owner, Some(PUBLIC))), 200);
     assert_eq!(only_me(), Some(false));
     let other = "https://bots.example.com";
-    assert_eq!(http_status(&s.set_public(&owner, Some(other))), 200);
+    let resp = s.set_public(&owner, Some(other));
     assert_eq!(only_me(), None);
+    // It is saved, but without Tailscale the entry for the old address stays.
+    assert_eq!(http_status(&resp), 409, "{resp}");
+    assert_eq!(error_of(&resp), "phone_entry_left");
+    let config = s.home.load_hosting_config().unwrap().unwrap();
+    assert_eq!(config.public_origin.as_deref(), Some(other));
     s.stop();
 }
 
@@ -714,12 +748,14 @@ fn open_streams_end_when_their_reader_is_shut_out() {
 fn an_address_from_the_command_line_has_its_own_rules() {
     let base = std::env::temp_dir().join(format!("jeo-bot-phone-flag-{}", random_hex(6).unwrap()));
     let home = BotHome::new(base.join("home"));
-    let saved = home.update_hosting_config(|config| {
-        config.public_origin = Some(PUBLIC.into());
-        config.phone = Some(block(true));
-        Ok(true)
-    });
-    saved.unwrap();
+    let saved = || {
+        home.update_hosting_config(|config| {
+            config.public_origin = Some(PUBLIC.into());
+            config.phone = Some(block(true));
+            Ok(true)
+        })
+    };
+    saved().unwrap();
     let stranger = hosting::Visitor::of(&BTreeMap::new());
     for (flag, address, is_shut_out) in [
         (None, PUBLIC, true),
@@ -735,7 +771,8 @@ fn an_address_from_the_command_line_has_its_own_rules() {
         assert_eq!(public.shuts_out(&stranger), is_shut_out, "{flag:?}");
     }
 
-    // It stays open until JeoBts is started without it, so "off" does not pretend anything.
+    // It stays open until JeoBts is started without it, so "off" does not pretend anything. But
+    // what is saved goes: else the phones would be back right after that start.
     let off = |flag: &str| {
         let public = hosting::PublicOrigin::resolve(&home, Some(flag)).unwrap();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 4789));
@@ -748,7 +785,10 @@ fn an_address_from_the_command_line_has_its_own_rules() {
         panic!("{PUBLIC} is still open");
     };
     assert_eq!(error["error"], "address_fixed");
-    assert!(home.load_hosting_config().unwrap().unwrap().phone.is_some());
+    let next = hosting::PublicOrigin::resolve(&home, None).unwrap();
+    assert_eq!(next.current(), None);
+    assert_eq!(home.load_hosting_config().unwrap().unwrap().phone, None);
+    saved().unwrap();
     assert!(off("https://bots.example.com").is_ok());
     assert_eq!(home.load_hosting_config().unwrap().unwrap().phone, None);
     let _ = fs::remove_dir_all(base);
@@ -842,12 +882,24 @@ fn only_a_token_of_its_own_is_left_for_the_command_line() {
         (shutdown, server)
     };
 
+    // What closed windows left behind goes with the next start, but not the file of a server that
+    // still runs.
+    let listen = || TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port_of = |listener: &TcpListener| listener.local_addr().unwrap().port();
+    let (one, other) = (listen(), listen());
+    let (running, gone) = (port_of(&one), port_of(&other));
+    drop(other);
+    let left = |port: u16| crate::ui_token_path(&home, port);
+    for port in [running, gone] {
+        fs::write(left(port), "x".repeat(64)).unwrap();
+    }
     let (shutdown, server) = serve(None);
     let deadline = Instant::now() + Duration::from_secs(30);
-    while token_files().is_empty() {
-        assert!(Instant::now() < deadline, "no token file");
+    while token_files().len() != 2 || left(gone).exists() {
+        assert!(Instant::now() < deadline, "{:?}", token_files());
         thread::sleep(Duration::from_millis(10));
     }
+    fs::remove_file(left(running)).unwrap();
     let names = token_files();
     let port = names[0].strip_prefix("ui-").unwrap().strip_suffix(".token");
     let port: u16 = port.unwrap().parse().unwrap();

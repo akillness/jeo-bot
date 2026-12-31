@@ -445,6 +445,33 @@ test("a press waits for the change before it and is not lost", async () => {
   assert.equal(hostingUi.busy, null);
 });
 
+test("switching phone access off says what is still open", async () => {
+  for (const lang of ["en", "ko"]) {
+    const toasts = [];
+    let answer, asked = 0;
+    const phoneUi = { busy: "", seq: 0, left: null };
+    const { page, texts } = pageParts([...BASICS, "stopPhone", "addLeft", "makeHostCommand"], {
+      phoneUi, PHONE_PATH: "/phone", PHONE_STOP_WAIT_MS: 1, apiFetch: async () => answer, showToast: (text, kind) => toasts.push([text, kind]),
+      askPhone: () => { asked += 1; }, askPhoneLater: () => {}, takePhone: () => {}, dropPhoneCode: () => {}, redrawPhone: () => {}, loadHosting: () => {}
+    }, lang);
+    const shown = () => { let box = null; page.addLeft((_key, _sig, build) => { box = build(); }); return box; };
+    const old = { left: true, command: null, message: "it belongs to the old name old-mac.example.ts.net" };
+    answer = { ok: true, status: 200, data: old };
+    await page.stopPhone();
+    assert.equal(shown().textContent, texts.phoneLeftOld, "no command helps here, and none is offered");
+    answer = { ok: true, status: 200, data: { left: true, command: "tailscale serve --https=443 off" } };
+    await page.stopPhone();
+    assert.ok(shown().action("copy:tailscale serve --https=443 off"));
+    answer = { ok: true, status: 200, data: { left: false, command: null } };
+    await page.stopPhone();
+    assert.equal(shown(), null);
+    // What was saved is cleared, the address of the command line stays open.
+    answer = { ok: false, status: 409, data: { error: "address_fixed", message: "words of the server" } };
+    await page.stopPhone();
+    assert.deepEqual([toasts, asked], [[[texts.phoneStillFixed, "error"]], 1]);
+  }
+});
+
 test("a new address is saved although its old entry in Tailscale stays, and the command to remove it is there", async () => {
   const command = "tailscale serve --https=443 off";
   for (const lang of ["en", "ko"]) {

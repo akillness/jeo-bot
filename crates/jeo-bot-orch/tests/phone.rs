@@ -7,7 +7,11 @@
 //! The Tailscale of the person who runs this is never started: every case names its stand-in
 //! with `JEO_BOT_TAILSCALE` or looks only in folders of its own.
 
-use jeo_bot_orch::tailscale::{close, Ask, Left, Os, Own, PhoneState, PhoneStatus, Tailscale};
+use jeo_bot_orch::home_proof::home_proof;
+use jeo_bot_orch::load_or_create_token;
+use jeo_bot_orch::tailscale::{
+    close, Ask, Left, Os, Own, PhoneState, PhoneStatus, Tailscale, NO_PROGRAM,
+};
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{HostingConfigFile, PhoneAccess};
 use serde_json::{json, Value};
@@ -155,6 +159,7 @@ impl Case {
     /// Asks again, without a remembered answer.
     fn look(&self, port: u16) -> PhoneStatus {
         let own = Own {
+            home: &self.home,
             port,
             config: &self.config(),
             fixed: None,
@@ -252,6 +257,7 @@ fn on_and_off(root: &Root) {
 fn one_answer_is_enough_for_two_seconds(root: &Root) {
     let c = root.case("cache", state(json!({})));
     let own = Own {
+        home: &c.home,
         port: PORT,
         config: &HostingConfigFile::default(),
         fixed: None,
@@ -306,13 +312,28 @@ fn an_entry_made_by_hand_is_used_and_stays(root: &Root) {
         });
         assert_eq!((phone.made_here, phone.only_me), (false, !has_devices));
         let left = c.switch_off().unwrap();
-        assert_eq!(left.command, format!("tailscale {OFF}"));
+        assert_eq!(left.command, Some(format!("tailscale {OFF}")));
         assert_eq!(left.message, None);
         assert_eq!(c.changes(), [""; 0], "no command that changes something");
         assert_eq!(c.state()["serve"], mine(443));
         // Somebody who never pressed the button is told about it too.
         assert!(c.ts.remove(None, PORT).is_some());
         assert_eq!(c.ts.remove(None, 4800), None);
+    }
+}
+
+fn an_entry_that_nobody_could_look_at_is_not_called_removed(root: &Root) {
+    for (name, entry) in [("own", json!({})), ("hand", mine(443))] {
+        let c = root.case(&format!("no-program-{name}"), state(entry));
+        let phone = c.switch_on(&ask());
+        std::fs::rename(&c.program, c.dir().join("away")).unwrap();
+        let left = c.switch_off();
+        let expected = phone.made_here.then(|| Left {
+            command: Some(format!("tailscale {OFF}")),
+            message: Some(NO_PROGRAM.to_string()),
+        });
+        assert_eq!((left, phone.made_here), (expected, name == "own"));
+        assert_eq!(c.state()["serve"], mine(443), "it is still there");
     }
 }
 
@@ -331,6 +352,7 @@ fn the_link_for_https_is_found_at_once(root: &Root) {
     // It stays the state until somebody has agreed there.
     let config = c.config();
     let own = Own {
+        home: &c.home,
         port: PORT,
         config: &config,
         fixed: None,
@@ -651,16 +673,34 @@ fn a_later_change_is_noticed_and_repaired(root: &Root) {
     assert!(second.made_here && second.only_me);
     assert_eq!(c.changes(), [ADD], "the entry was right already");
 
-    // Another port of JeoBts, while something that is no JeoBts answers on the old one.
+    // Another port of JeoBts, while something else answers on the old one: a program, one that
+    // calls itself JeoBts, the JeoBts of another folder, and then the other window.
     let c = root.case("moved", state(json!({})));
+    c.home.init().unwrap();
+    let elsewhere = BotHome::new(c.dir().join("elsewhere"));
+    elsewhere.init().unwrap();
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let old_port = server.local_addr().unwrap().port();
+    let ours = c.home.clone();
     std::thread::spawn(move || {
+        // Every JeoBts does that when it starts.
+        for home in [&ours, &elsewhere] {
+            load_or_create_token(home, None).unwrap();
+        }
         for (n, stream) in server.incoming().enumerate() {
             let mut stream = stream.unwrap();
-            let _ = stream.read(&mut [0; 512]);
-            let name = if n == 0 { "blog" } else { "jeo-bot" };
-            let body = json!({ "status": "ok", "service": name }).to_string();
+            let mut part = [0; 512];
+            let len = stream.read(&mut part).unwrap();
+            let request = String::from_utf8_lossy(&part[..len]);
+            let nonce = request.split_once("nonce=").unwrap().1;
+            let proof = |home| home_proof(home, old_port, &nonce[..64]);
+            let (name, proof) = match n {
+                0 => ("blog", None),
+                1 => ("jeo-bot", None),
+                2 => ("jeo-bot", proof(&elsewhere)),
+                _ => ("jeo-bot", proof(&ours)),
+            };
+            let body = json!({ "status": "ok", "service": name, "proof": proof }).to_string();
             let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
             let _ = stream.write_all((head + &body).as_bytes());
         }
@@ -669,11 +709,14 @@ fn a_later_change_is_noticed_and_repaired(root: &Root) {
         port: old_port,
         ..ask()
     });
-    let status = c.look(PORT);
-    assert_eq!(
-        (status.state, status.old_port),
-        (PhoneState::PortMoved, Some(old_port))
-    );
+    for who in ["a program", "one that says so", "another folder"] {
+        let status = c.look(PORT);
+        assert_eq!(
+            (status.state, status.old_port, status.link),
+            (PhoneState::PortMoved, Some(old_port), None),
+            "{who}"
+        );
+    }
     assert_eq!(c.look(PORT).state, PhoneState::OtherWindow);
     c.refuses(&c.ts, &ask(), PhoneState::OtherWindow);
     // That window is closed now.
@@ -767,7 +810,7 @@ fn switching_off_removes_only_what_is_still_ours(root: &Root) {
     let left = c.switch_off().expect("it still leads to JeoBts");
     assert_eq!(
         (left.command, left.message),
-        (format!("tailscale {OFF}"), None)
+        (Some(format!("tailscale {OFF}")), None)
     );
     assert_eq!(c.state()["serve"], mine(443));
 
@@ -784,7 +827,23 @@ fn switching_off_removes_only_what_is_still_ours(root: &Root) {
     c.change(|s| s["refuses"] = json!("is Tailscale running?"));
     let left = c.switch_off().unwrap();
     assert_eq!(left.message.as_deref(), Some("is Tailscale running?"));
-    assert_eq!(left.command, format!("tailscale {OFF}"));
+    assert_eq!(left.command, Some(format!("tailscale {OFF}")));
+
+    // The computer has another name by now. Nothing under the old one can be removed alone.
+    let c = root.case("off-renamed", state(json!({})));
+    c.switch_on(&ask());
+    let new_name = "new-mac.example.ts.net";
+    c.change(|s| {
+        s["status"]["Self"]["DNSName"] = json!(format!("{new_name}."));
+        s["status"]["CertDomains"] = json!([new_name]);
+    });
+    let left = c.switch_off().expect("it is still there");
+    assert_eq!(left.command, None);
+    assert!(left.message.unwrap().contains(NAME));
+    assert_eq!(
+        (c.changes(), c.state()["serve"].clone()),
+        (vec![ADD.to_string()], mine(443))
+    );
 
     // It says yes and does nothing.
     let c = root.case("off-nothing", state(json!({})));
@@ -817,6 +876,7 @@ fn only_safe_places_are_searched(root: &Root) {
         });
         let config = HostingConfigFile::default();
         let own = Own {
+            home: &BotHome::new(at("home")),
             port: PORT,
             config: &config,
             fixed: None,
@@ -899,6 +959,7 @@ fn many_at_once_ask_one_after_the_other(root: &Root) {
         for _ in 0..30 {
             scope.spawn(|| {
                 let own = Own {
+                    home: &c.home,
                     port: PORT,
                     config: &HostingConfigFile::default(),
                     fixed: None,
@@ -915,6 +976,7 @@ fn many_at_once_ask_one_after_the_other(root: &Root) {
 /// The variable names a file that is not there. Nothing else may be tried then.
 fn a_missing_stand_in_is_no_reason_to_look_elsewhere(root: &Root) {
     let own = Own {
+        home: &BotHome::new(root.0.join("missing")),
         port: PORT,
         config: &HostingConfigFile::default(),
         fixed: None,
@@ -959,6 +1021,10 @@ fn main() {
         ("many", many_at_once_ask_one_after_the_other),
         ("busy_port", the_port_of_somebody_else_stays_as_it_is),
         ("made_by_hand", an_entry_made_by_hand_is_used_and_stays),
+        (
+            "no_program",
+            an_entry_that_nobody_could_look_at_is_not_called_removed,
+        ),
         ("link", the_link_for_https_is_found_at_once),
         ("no_link", without_a_usable_link_the_fixed_page_is_shown),
         ("exit_code", a_good_exit_code_is_not_enough),

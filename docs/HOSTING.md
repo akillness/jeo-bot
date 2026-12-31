@@ -103,7 +103,7 @@ The command waits until the phone is there and prints `Connected: iPhone`. `Ctrl
 |---|---|
 | `jbs mobile` | Switches phone access on and shows a code. Run it again for every further device. |
 | `jbs mobile status` | Shows whether it is on, the address and the devices |
-| `jbs mobile off` | Shuts the phones out at once. Works also while JeoBts is not running. |
+| `jbs mobile off` | Shuts the phones out at once. Works also while JeoBts is not running or does not answer. |
 
 `jbs mobile status` prints, for example:
 
@@ -143,11 +143,17 @@ jbs mobile off
 
 Your phones are shut out at once. JeoBts removes only the entry that it made in Tailscale. Other addresses that you offer with Tailscale stay as they are, so do not use `tailscale serve reset` for this. That command deletes all of them.
 
+`jbs mobile off` also works when another program answers in place of JeoBts, or when JeoBts was started with another token. The command says what it could not do:
+
+- If the entry in Tailscale could not be removed, it shows you the command for that.
+- An entry under an earlier name of your computer stays in Tailscale. It leads nowhere.
+- A JeoBts that was started with `--public-origin` keeps that address open until you end it. Start it again without that option.
+
 The devices stay in the list. They work again when you switch on the same address. To keep a device out for good, [remove it](#remove-a-device).
 
 ### When it does not work
 
-**On the computer.** The page always names one problem and one next step. `jbs mobile` says the same in the terminal. If phone access was on and its address does not fit any more, for example because the computer has a new name, the row **Use on your phone** shows "Needs a look".
+**On the computer.** The page always names one problem and one next step. `jbs mobile` says the same in the terminal. If phone access was on and its address does not fit any more, for example because the computer has a new name, the row **Use on your phone** shows "Needs a look". JeoBts checks this when it starts, when you open the page, and about once an hour. While Tailscale is not ready yet, it looks once a minute.
 
 | What the page says | What to do |
 |---|---|
@@ -393,6 +399,7 @@ A connected phone can use your bots. It cannot change how JeoBts is set up.
 | AI accounts, API keys, JEV | No | Yes |
 | Post to Slack or Discord, or fetch new messages from there | No | Yes |
 | Connect, change, test or start Slack and Discord channels | No | Yes |
+| Move a conversation with Slack or Discord to another channel or thread | No | Yes |
 | Approve or restore skills, go back to a saved state of the memory | No | Yes |
 | Phone access, addresses, pairing codes, background work | No | Yes |
 | Remove a device | Only itself | Every device |
@@ -438,7 +445,7 @@ They work with the service and with `jbs ui`, but not with `jbs ui --dry-run`, `
 - **Do not open a port in your router**, and do not use `--allow-non-loopback` for this.
 - **Never send the access token or the file `daemon.token` to anybody.** A new device gets a code.
 - **Other services on the same address:** if you offer another service with Tailscale under the same name and another port, your browser sends it the sign-in cookie of JeoBts too. With it, that service could read your conversations, but not change anything. Offer only services there that you trust.
-- **A computer that you share:** while JeoBts is not running, a program of another user could take its port and receive what your phone sends. On a shared computer, switch phone access off when you do not need it.
+- **A computer that you share:** while JeoBts is not running, a program of another user could take its port and receive what your phone sends. On a shared computer, switch phone access off when you do not need it. `jbs mobile` does not give such a program your token: JeoBts must first prove that it belongs to you. With `--token-file` or `--token-env` there is no such check. `jbs service` checks it too, before it sends you to the page.
 - **Other apps that use `jbs serve`** get the key from `jbs proxy-key`, not the access token. `jbs proxy-key rotate` replaces that key.
 
 ## Problems and what to do
@@ -449,6 +456,7 @@ For the phone, see [When it does not work](#when-it-does-not-work).
 |---|---|
 | `port 4789 is already in use` | Stop the `jbs ui` that is still open, or install with `--port 4800`. |
 | `the service does not answer on port 4789 yet` | Wait a moment and run `jbs service status`. Then read `jbs service logs`. |
+| `another program answers` | Another program uses the port of JeoBts, or it is an older JeoBts. Do not type your token there. End it and run `jbs service install` again, or choose another port: `jbs service install --port 4800`. |
 | `the JeoBts service is not installed` | Run `jbs service install`. |
 | `service.env can be read by other users` in the log | Run `chmod 600 ~/.jeo-bot/service.env`, then `jbs service start`. |
 | The service still runs the old version | Run `jbs service install` again. |

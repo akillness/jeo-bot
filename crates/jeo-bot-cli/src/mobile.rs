@@ -11,8 +11,9 @@ pub(crate) use client::{who_answers, Who};
 use crate::host::Service;
 use crate::{flag_value, has_flag, host, positionals, validate_flags};
 use client::{page_status, request, Reply};
-use jeo_bot_orch::tailscale::{close, Own, Tailscale, DOWNLOAD_PAGE};
-use jeo_bot_orch::{qr, ui_token_path, DEFAULT_PORT, DEFAULT_UI_PORT};
+use jeo_bot_orch::home_proof::has_key;
+use jeo_bot_orch::tailscale::{close, Left, Own, Tailscale, DOWNLOAD_PAGE, NO_PROGRAM};
+use jeo_bot_orch::{qr, ui_token_path, ui_token_ports, DEFAULT_PORT, DEFAULT_UI_PORT};
 use jeo_bot_store::{now_iso, BotHome};
 use jeo_bot_types::HostingConfigFile;
 use serde_json::{json, Value};
@@ -191,6 +192,8 @@ impl Screen<'_> {
 enum Halt {
     /// Says what is left to do.
     Say(String),
+    /// The same, because JeoBts could not be asked. `off` does not need it.
+    Unasked(String),
     Io(io::Error),
 }
 
@@ -201,6 +204,25 @@ impl From<io::Error> for Halt {
 }
 
 type Done<T = ()> = Result<T, Halt>;
+
+/// No JeoBts with a page was found.
+struct Absent {
+    /// Where it belongs, and who is there instead.
+    port: u16,
+    who: Who,
+    /// The first port where it may be all the same: who listens there did not show who it is.
+    unsure: Option<u16>,
+}
+
+/// What `off` knows about the JeoBts on the port after it did the work without it.
+enum Rest {
+    /// None of ours is there.
+    Nobody,
+    /// It could not be asked. The text says what that means.
+    Unasked(String),
+    /// It lets phones in whatever is saved. The text says where.
+    StaysOpen(String),
+}
 
 fn lang(args: &[String]) -> Lang {
     match has_flag(args, "--korean") {
@@ -247,7 +269,7 @@ pub(crate) fn handle_mobile(home: &BotHome, args: &[String]) -> Result<(), Strin
     match job.run(&mut screen) {
         Ok(()) => Ok(()),
         Err(Halt::Io(e)) => Err(e.to_string()),
-        Err(Halt::Say(text)) => {
+        Err(Halt::Say(text) | Halt::Unasked(text)) => {
             let size = window(io::stderr().is_terminal());
             eprintln!("{}", fitted(&text, size));
             Err(String::new())
@@ -308,6 +330,10 @@ impl Job<'_> {
 
     fn halt<T>(&self, en: impl Into<String>, ko: impl Into<String>) -> Done<T> {
         Err(Halt::Say(self.lang().of(en.into(), ko.into())))
+    }
+
+    fn unasked<T>(&self, en: impl Into<String>, ko: impl Into<String>) -> Done<T> {
+        Err(Halt::Unasked(self.lang().of(en.into(), ko.into())))
     }
 
     /// For a person. A script gets one JSON and nothing else.
@@ -400,29 +426,29 @@ impl Job<'_> {
         let mut ports: Vec<u16> = self.saved_port().into_iter().collect();
         ports.extend(self.service_port());
         // A plain `jbs ui` puts its port into the name of the file with its token.
-        let files = std::fs::read_dir(&self.home.root).into_iter().flatten();
-        let mut plain: Vec<u16> = files
-            .flatten()
-            .filter_map(|file| {
-                let name = file.file_name();
-                let port = name.to_str()?.strip_prefix("ui-")?.strip_suffix(".token")?;
-                port.parse().ok()
-            })
-            .collect();
-        plain.sort_unstable();
-        ports.extend(plain);
+        ports.extend(ui_token_ports(self.home));
         ports.extend([DEFAULT_UI_PORT, DEFAULT_PORT]);
         let mut seen = BTreeSet::new();
         ports.retain(|port| seen.insert(*port));
         ports
     }
 
+    /// Only the JeoBts of this home gets its token. Who gives a token has named the server too.
+    fn who(&self, port: u16) -> Who {
+        let must_prove = self.wish.token.is_none();
+        who_answers(port, must_prove.then_some(self.home))
+    }
+
     /// The JeoBts with a page, or who answers instead where it belongs.
-    fn find(&self) -> Result<u16, (u16, Who)> {
+    fn find(&self) -> Result<u16, Absent> {
+        self.find_on(self.ports())
+    }
+
+    fn find_on(&self, ports: Vec<u16>) -> Result<u16, Absent> {
         let own_port = self.own_port();
-        let mut instead = Who::Nobody;
-        for port in self.ports() {
-            let mut who = who_answers(port);
+        let (mut instead, mut unsure) = (Who::Nobody, None);
+        for port in ports {
+            let mut who = self.who(port);
             if who == Who::JeoBts {
                 match page_status(port) {
                     Some(200) => return Ok(port),
@@ -434,16 +460,54 @@ impl Job<'_> {
             if port == own_port {
                 instead = who;
             }
+            if matches!(who, Who::Older | Who::Silent) {
+                unsure.get_or_insert(port);
+            }
         }
-        Err((own_port, instead))
+        Err(Absent {
+            port: own_port,
+            who: instead,
+            unsure,
+        })
+    }
+
+    /// Why the own JeoBts cannot prove that it is one, if that is so.
+    fn broken_key(&self) -> Option<String> {
+        let path = self.home.token_path();
+        let there = std::fs::symlink_metadata(&path);
+        if has_key(self.home) || there.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            return None;
+        }
+        let shown = path.display();
+        Some(host::read_token(&path).err().unwrap_or_else(|| {
+            self.lang().of(
+                format!("The token in {shown} has fewer than 32 characters. That is too short to recognise your JeoBts by it. If JeoBts was started with that file, add --token-file with its path here."),
+                format!("{shown} 파일의 토큰이 32자보다 짧아서 내 JeoBts인지 확인할 수 없습니다. JeoBts를 이 파일로 시작했다면 여기에도 --token-file과 경로를 붙이세요."),
+            )
+        }))
+    }
+
+    /// A file with a token cannot be used.
+    fn broken_file<T>(&self, why: &str) -> Done<T> {
+        self.unasked(
+            format!("{why}\nIf that does not help, delete the file and start JeoBts again: it makes a new one."),
+            format!("{why}\n해결되지 않으면 그 파일을 지우고 JeoBts를 다시 시작하세요. 새 파일이 만들어집니다."),
+        )
     }
 
     fn not_here<T>(&self, port: u16, who: Who) -> Done<T> {
         let start = words::how_to_start(self.lang());
+        if let Some(why) = self.broken_key().filter(|_| who == Who::Older) {
+            return self.broken_file(&why);
+        }
         match who {
             Who::Another => self.halt(
-                format!("Port {port} belongs to another program, not to JeoBts. It got no token.\nIf JeoBts runs on another port, add it: --port <n>\nIf it does not run, start it on a free port: jbs service install --port <n>"),
-                format!("{port}번 포트에서는 JeoBts가 아닌 다른 프로그램이 실행 중입니다. 토큰은 보내지 않았습니다.\nJeoBts가 다른 포트에서 실행 중이면 포트를 지정하세요: --port <n>\n실행 중이 아니면 빈 포트에서 시작하세요: jbs service install --port <n>"),
+                format!("Port {port} belongs to another program, or to the JeoBts of another folder. It got no token.\nIf JeoBts runs on another port, add it: --port <n>\nIf it does not run, start it on a free port: jbs service install --port <n>"),
+                format!("{port}번 포트에서는 다른 프로그램이나 다른 폴더의 JeoBts가 실행 중입니다. 토큰은 보내지 않았습니다.\nJeoBts가 다른 포트에서 실행 중이면 포트를 지정하세요: --port <n>\n실행 중이 아니면 빈 포트에서 시작하세요: jbs service install --port <n>"),
+            ),
+            Who::Older => self.halt(
+                format!("The program on port {port} calls itself JeoBts, but it cannot show that it is yours. It got no token.\nIf it is your JeoBts, it is older than this command. Start it again: with `jbs service install` if it runs in the background, else end it and run `jbs ui`.\nIf not, start your own on a free port: jbs service install --port <n>"),
+                format!("{port}번 포트의 프로그램은 JeoBts라고 하지만 내 것인지 확인할 수 없습니다. 토큰은 보내지 않았습니다.\n내 JeoBts라면 이 명령보다 오래된 버전입니다. 다시 시작하세요. 백그라운드에서 실행 중이면 `jbs service install`, 아니면 종료한 다음 `jbs ui`입니다.\n내 것이 아니면 빈 포트에서 시작하세요: jbs service install --port <n>"),
             ),
             Who::Silent => self.halt(
                 format!("Something listens on port {port}, but it does not answer. If it is JeoBts, it is just ending or very busy: try again in a moment."),
@@ -470,9 +534,9 @@ impl Job<'_> {
 
     /// The port of a JeoBts that runs. In a terminal the owner may start one.
     fn find_or_start(&self, screen: &mut Screen<'_>) -> Done<u16> {
-        let (port, who) = match self.find() {
+        let Absent { port, who, .. } = match self.find() {
             Ok(port) => return Ok(port),
-            Err(found) => found,
+            Err(absent) => absent,
         };
         let is_taken = self.service == Service::OfAnotherHome;
         if who != Who::Nobody || !self.asks(screen) || is_taken {
@@ -529,20 +593,17 @@ impl Job<'_> {
             }
         }
         if self.wish.token.is_some() {
-            return self.halt(
+            return self.unasked(
                 format!("The JeoBts on port {port} does not accept this token. It needs the one that it was started with."),
                 format!("{port}번 포트의 JeoBts가 이 토큰을 받지 않습니다. JeoBts를 시작할 때 쓴 토큰이 필요합니다."),
             );
         }
         if let Some(why) = broken {
-            return self.halt(
-                format!("{why}\nIf that does not help, delete the file and start JeoBts again: it makes a new one."),
-                format!("{why}\n해결되지 않으면 그 파일을 지우고 JeoBts를 다시 시작하세요. 새 파일이 만들어집니다."),
-            );
+            return self.broken_file(&why);
         }
-        self.halt(
-            "This JeoBts was started with a token of its own. Add the same --token-file or --token-env here.\nIf you gave it none, it is older than this command or belongs to another folder: end it and start it again.",
-            "이 JeoBts는 직접 정한 토큰으로 시작되었습니다. 여기에도 같은 --token-file 또는 --token-env를 붙이세요.\n토큰을 정한 적이 없으면 이 명령보다 오래된 버전이거나 다른 폴더의 JeoBts입니다. 종료한 다음 다시 시작하세요.",
+        self.unasked(
+            "This JeoBts was started with a token of its own. Add the same --token-file or --token-env here.\nIf you gave it none, end it and start it again.",
+            "이 JeoBts는 직접 정한 토큰으로 시작되었습니다. 여기에도 같은 --token-file 또는 --token-env를 붙이세요.\n토큰을 정한 적이 없으면 종료한 다음 다시 시작하세요.",
         )
     }
 
@@ -849,7 +910,7 @@ impl Job<'_> {
                 Ok(reply) if reply.status == 401 => missed += 1,
                 // Too much to do right now.
                 Ok(_) => {}
-                Err(_) if who_answers(server.port) == Who::JeoBts => {}
+                Err(_) if self.who(server.port) == Who::JeoBts => {}
                 Err(_) => missed += 1,
             }
             if missed >= MAX_MISSED {
@@ -884,7 +945,11 @@ impl Job<'_> {
         let lang = self.lang();
         let port = match self.find() {
             Ok(port) => port,
-            Err((port, Who::Nobody)) => {
+            Err(Absent {
+                port,
+                who: Who::Nobody,
+                ..
+            }) => {
                 let saved = self.home.load_hosting_config().ok().flatten();
                 if saved.is_some_and(|config| is_on(&config)) {
                     self.tell(
@@ -895,7 +960,7 @@ impl Job<'_> {
                 }
                 return self.not_here(port, Who::Nobody);
             }
-            Err((port, who)) => return self.not_here(port, who),
+            Err(Absent { port, who, .. }) => return self.not_here(port, who),
         };
         let (server, status) = self.sign_in(port)?;
         let status = self.once_settled(screen, &server, status)?;
@@ -1003,27 +1068,41 @@ impl Job<'_> {
     // -----------------------------------------------------------------------
 
     fn off(&self, screen: &mut Screen<'_>) -> Done {
-        match self.find() {
-            Ok(port) => self.off_by_server(screen, port),
+        let (port, rest) = match self.find() {
+            Ok(port) => match self.off_by_server(screen, port) {
+                Ok(None) => return Ok(()),
+                Ok(Some(address)) => (port, Rest::StaysOpen(self.stays_open(&address))),
+                Err(Halt::Unasked(_)) => (port, Rest::Unasked(self.doubt(port))),
+                Err(halt) => return Err(halt),
+            },
             // Whoever answers there instead: phones must not reach that program either.
-            Err((port, _)) => self.off_without_server(screen, port),
-        }
+            Err(Absent { port, unsure, .. }) => (
+                port,
+                unsure.map_or(Rest::Nobody, |unsure| Rest::Unasked(self.doubt(unsure))),
+            ),
+        };
+        self.off_without_server(screen, port, rest)
     }
 
-    fn off_by_server(&self, screen: &mut Screen<'_>, port: u16) -> Done {
+    /// Gives an address of `--public-origin`: JeoBts keeps that one whatever it is asked, so
+    /// nothing is done yet.
+    fn off_by_server(&self, screen: &mut Screen<'_>, port: u16) -> Done<Option<String>> {
         let (server, status) = self.sign_in(port)?;
         let hosting = server.accept(server.send("GET", HOSTING, None, ASK_LIMIT)?)?;
         let origin = hosting["public_origin"].as_str();
         let phone = &hosting["config"]["phone"];
-        // JeoBts itself says why an address of --public-origin stays.
-        let is_fixed = hosting["public_origin_source"] == "flag";
-        if phone.is_null() && !is_fixed && !leads_to_tailscale(origin) {
+        if hosting["public_origin_source"] == "flag" {
+            return Ok(Some(text(&hosting["public_origin"])));
+        }
+        if phone.is_null() && !leads_to_tailscale(origin) {
             let mut status = status;
             status["left"] = json!(false);
             self.give_json(screen, &status)?;
-            return self.off_already(screen, origin, &status);
+            return self.off_already(screen, origin, &status).map(|()| None);
         }
-        let had_entry = phone["made_here"] == true;
+        let made_at = phone["host"]
+            .as_str()
+            .filter(|_| phone["made_here"] == true);
         if screen.is_terminal {
             // A Tailscale that hangs takes a while.
             self.tell(
@@ -1041,18 +1120,20 @@ impl Job<'_> {
             std::thread::sleep(WORK_PAUSE);
         };
         self.give_json(screen, &answer)?;
-        self.say_off(screen)?;
-        let left = (answer["left"] == true).then(|| {
-            let message = answer["message"].as_str().map(str::to_string);
-            (text(&answer["command"]), message)
+        self.say_off(screen, &Rest::Nobody)?;
+        let said = |key: &str| answer[key].as_str().map(str::to_string);
+        let left = (answer["left"] == true).then(|| Left {
+            command: said("command"),
+            message: said("message"),
         });
         let devices = answer["devices"].as_u64().unwrap_or_default();
-        self.say_what_stays(screen, left, had_entry, devices as usize)
+        self.say_what_stays(screen, left, made_at, devices as usize)?;
+        Ok(None)
     }
 
     /// The same three steps as in the server. One that runs after all looks at the settings
     /// before it lets the next phone in.
-    fn off_without_server(&self, screen: &mut Screen<'_>, port: u16) -> Done {
+    fn off_without_server(&self, screen: &mut Screen<'_>, port: u16, rest: Rest) -> Done {
         let broken = |e: jeo_bot_store::StoreError| {
             let says = self.broken_settings(&e.to_string());
             Halt::Say(self.lang().of(
@@ -1068,7 +1149,7 @@ impl Job<'_> {
             false => None,
         };
         if is_on {
-            self.say_off(screen)?;
+            self.say_off(screen, &rest)?;
             screen.out.flush()?;
         }
         let tailscale = Tailscale::from_env();
@@ -1081,6 +1162,7 @@ impl Job<'_> {
         if self.wish.json || !is_on {
             let now = self.home.load_hosting_config().map_err(broken)?;
             let own = Own {
+                home: self.home,
                 port,
                 config: &now.unwrap_or_default(),
                 fixed: None,
@@ -1090,16 +1172,33 @@ impl Job<'_> {
                 status["command"] = json!(left.command);
                 status["message"] = json!(left.message);
             }
+            if let (Value::Null, Rest::Unasked(says) | Rest::StaysOpen(says)) =
+                (&status["message"], &rest)
+            {
+                status["message"] = json!(says);
+            }
             status["left"] = json!(left.is_some());
             status["devices"] = json!(devices);
             self.give_json(screen, &status)?;
         }
-        if !is_on {
-            return self.off_already(screen, config.public_origin.as_deref(), &status);
+        let done = if is_on {
+            let made = block.as_ref().filter(|block| block.made_here);
+            let made_at = made.map(|block| block.host.as_str());
+            self.say_what_stays(screen, left, made_at, devices)
+        } else {
+            let done = self.off_already(screen, config.public_origin.as_deref(), &status);
+            if let Rest::Unasked(says) = &rest {
+                self.show(screen, says)?;
+            }
+            done
+        };
+        match (rest, done) {
+            (Rest::StaysOpen(says), Ok(())) => Err(Halt::Say(says)),
+            (Rest::StaysOpen(says), Err(Halt::Say(more))) => {
+                Err(Halt::Say(format!("{more}\n\n{says}")))
+            }
+            (_, done) => done,
         }
-        let left = left.map(|left| (left.command, left.message));
-        let had_entry = block.is_some_and(|block| block.made_here);
-        self.say_what_stays(screen, left, had_entry, devices)
     }
 
     /// `hosting.json` cannot be read or saved.
@@ -1151,26 +1250,61 @@ impl Job<'_> {
         )
     }
 
-    fn say_off(&self, screen: &mut Screen<'_>) -> Done {
-        self.tell(
-            screen,
-            "Phone access is off. Phones are shut out now.",
-            "휴대폰 접속을 껐습니다. 이제 휴대폰에서 들어올 수 없습니다.",
+    /// The settings are changed, but the program on `port` could not be asked.
+    fn doubt(&self, port: u16) -> String {
+        self.lang().of(
+            format!("The program on port {port} could not be asked. If it is your JeoBts, it follows this by itself. But if it is older than this command or was started with --public-origin, phones still get in there until you end it."),
+            format!("{port}번 포트의 프로그램에는 직접 요청하지 못했습니다. 내 JeoBts라면 바뀐 설정을 스스로 따릅니다. 다만 이 명령보다 오래된 버전이거나 --public-origin으로 시작했다면 종료할 때까지 휴대폰에서 계속 들어올 수 있습니다."),
         )
     }
 
-    /// `left`: the command that removes an entry which is still there, and why JeoBts could not
-    /// remove one of its own.
+    fn stays_open(&self, address: &str) -> String {
+        self.lang().of(
+            format!("But JeoBts was started with `--public-origin {address}`, so it lets phones in at that address until you end it. Start it again without that."),
+            format!("하지만 JeoBts가 `--public-origin {address}`로 시작되어, 종료할 때까지 이 주소로 오는 휴대폰을 계속 받습니다. 종료한 다음 그 옵션 없이 다시 시작하세요."),
+        )
+    }
+
+    fn say_off(&self, screen: &mut Screen<'_>, rest: &Rest) -> Done {
+        match rest {
+            Rest::Nobody => self.tell(
+                screen,
+                "Phone access is off. Phones are shut out now.",
+                "휴대폰 접속을 껐습니다. 이제 휴대폰에서 들어올 수 없습니다.",
+            ),
+            Rest::Unasked(says) => {
+                self.tell(screen, "Phone access is off.", "휴대폰 접속을 껐습니다.")?;
+                self.show(screen, says)
+            }
+            // What is still open comes last, with the exit code 1.
+            Rest::StaysOpen(_) => self.tell(
+                screen,
+                "The saved phone access is off.",
+                "저장된 휴대폰 접속을 껐습니다.",
+            ),
+        }
+    }
+
+    /// `left` is still in Tailscale. `made_at`: JeoBts had made an entry for this name.
     fn say_what_stays(
         &self,
         screen: &mut Screen<'_>,
-        left: Option<(String, Option<String>)>,
-        had_entry: bool,
+        left: Option<Left>,
+        made_at: Option<&str>,
         devices: usize,
     ) -> Done {
         let lang = self.lang();
-        let failure = match &left {
-            Some((command, None)) => {
+        let failure = match left.map(|left| (left.command, left.message)) {
+            Some((None, _)) => {
+                let name = made_at.unwrap_or_default();
+                self.tell(
+                    screen,
+                    &format!("Tailscale: the entry of JeoBts stays under {name}, an old name of this computer. It leads nowhere now. Only `tailscale serve reset` removes it, together with all your other entries."),
+                    &format!("Tailscale: JeoBts가 만든 설정이 이 컴퓨터의 예전 이름 {name} 아래에 남아 있습니다. 지금은 어디로도 이어지지 않습니다. 지우는 방법은 `tailscale serve reset`뿐이며, 다른 설정도 모두 지워집니다."),
+                )?;
+                None
+            }
+            Some((Some(command), None)) => {
                 self.tell(
                     screen,
                     &format!("Tailscale: the entry was made by hand, so it stays. To remove it:\n\n  {command}\n"),
@@ -1178,14 +1312,18 @@ impl Job<'_> {
                 )?;
                 None
             }
-            Some((command, Some(why))) => {
-                let why = text(&json!(why));
+            Some((Some(command), Some(why))) => {
+                let (command, why) = (text(&json!(command)), text(&json!(why)));
+                let why = match why.as_str() {
+                    NO_PROGRAM => lang.of(NO_PROGRAM, "Tailscale 프로그램을 찾지 못했습니다"),
+                    why => why,
+                };
                 Some(lang.of(
                     format!("Tailscale: JeoBts could not remove its entry ({why}). To remove it yourself:\n\n  {command}"),
                     format!("Tailscale: JeoBts가 만든 설정을 지우지 못했습니다 ({why}). 직접 지우려면:\n\n  {command}"),
                 ))
             }
-            None if had_entry => {
+            None if made_at.is_some() => {
                 self.tell(
                     screen,
                     "Tailscale: the entry of JeoBts was removed.",
@@ -1233,28 +1371,36 @@ struct Server<'a> {
 
 impl Server<'_> {
     fn send(&self, method: &str, path: &str, body: Option<&Value>, limit: Duration) -> Done<Reply> {
+        let gone = || {
+            self.job.unasked(
+                format!("JeoBts on port {} does not answer any more.", self.port),
+                format!("{}번 포트의 JeoBts가 더 이상 응답하지 않습니다.", self.port),
+            )
+        };
+        let late = || {
+            self.job.unasked(
+                "JeoBts did not answer in time. Try again in a moment.",
+                "JeoBts가 제때 응답하지 않았습니다. 잠시 후 다시 시도하세요.",
+            )
+        };
+        // JeoBts may have ended since the last request, and another program has its port now.
+        if self.job.wish.token.is_none() {
+            match self.job.who(self.port) {
+                Who::JeoBts => {}
+                Who::Silent => return late(),
+                Who::Older | Who::Another | Who::Nobody => return gone(),
+            }
+        }
         let bearer = format!("Bearer {}", self.token);
         let headers = [
             ("Authorization", bearer.as_str()),
             ("X-Jeo-Csrf-Token", self.csrf.as_str()),
         ];
+        use io::ErrorKind::{TimedOut, WouldBlock};
         match request(self.port, method, path, &headers, body, limit) {
             Ok(reply) => Ok(reply),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                self.job.halt(
-                    "JeoBts did not answer in time. Try again in a moment.",
-                    "JeoBts가 제때 응답하지 않았습니다. 잠시 후 다시 시도하세요.",
-                )
-            }
-            Err(_) => self.job.halt(
-                format!("JeoBts on port {} does not answer any more.", self.port),
-                format!("{}번 포트의 JeoBts가 더 이상 응답하지 않습니다.", self.port),
-            ),
+            Err(e) if matches!(e.kind(), TimedOut | WouldBlock) => late(),
+            Err(_) => gone(),
         }
     }
 
@@ -1268,10 +1414,6 @@ impl Server<'_> {
                 "Phone access is being changed right now. Try again in a moment.".into(),
                 "휴대폰 접속 설정을 바꾸는 중입니다. 잠시 후 다시 시도하세요.".into(),
             ),
-            "address_fixed" => (
-                "JeoBts was started with --public-origin, so this address stays open until you start it without that.".into(),
-                "JeoBts가 --public-origin으로 시작되어 이 주소는 계속 열려 있습니다. 닫으려면 그 옵션 없이 다시 시작하세요.".into(),
-            ),
             "not_on_local_address" => (
                 "Tailscale leads to 127.0.0.1. Start JeoBts without --host to use it on a phone.".into(),
                 "Tailscale은 127.0.0.1로 연결됩니다. 휴대폰에서 쓰려면 --host 없이 JeoBts를 시작하세요.".into(),
@@ -1281,20 +1423,23 @@ impl Server<'_> {
                 let says = self.job.broken_settings(why);
                 (format!("Nothing was changed. {says}"), format!("아무것도 바뀌지 않았습니다. {says}"))
             }
-            _ if reply.status == 429 => (
-                "JeoBts gets too many requests right now. Try again in a minute.".into(),
-                "지금 JeoBts에 요청이 너무 많습니다. 1분 뒤에 다시 시도하세요.".into(),
+            _ if reply.status == 429 => return self.job.unasked(
+                "JeoBts gets too many requests right now. Try again in a minute.",
+                "지금 JeoBts에 요청이 너무 많습니다. 1분 뒤에 다시 시도하세요.",
             ),
-            _ if reply.status == 404 => (
-                "The JeoBts that is running is older than this command. Start it again: with `jbs service install` if it runs in the background, else `jbs ui`.".into(),
-                "실행 중인 JeoBts가 이 명령보다 오래된 버전입니다. 다시 시작하세요. 백그라운드에서 실행 중이면 `jbs service install`, 아니면 `jbs ui`입니다.".into(),
+            _ if reply.status == 404 => return self.job.unasked(
+                "The JeoBts that is running is older than this command. Start it again: with `jbs service install` if it runs in the background, else `jbs ui`.",
+                "실행 중인 JeoBts가 이 명령보다 오래된 버전입니다. 다시 시작하세요. 백그라운드에서 실행 중이면 `jbs service install`, 아니면 `jbs ui`입니다.",
             ),
             error => {
                 let said = match reply.body["message"].as_str() {
                     Some(message) => text(&json!(message)),
                     None => text(&json!(format!("{} {error}", reply.status))),
                 };
-                (format!("JeoBts refused: {said}"), format!("JeoBts가 거절했습니다: {said}"))
+                return self.job.unasked(
+                    format!("JeoBts refused: {said}"),
+                    format!("JeoBts가 거절했습니다: {said}"),
+                );
             }
         };
         self.job.halt::<Value>(en, ko)

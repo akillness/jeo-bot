@@ -108,6 +108,8 @@
       phoneOffNo: "Keep it on",
       phoneLeft: "The entry in Tailscale was made by hand, so it stays. To remove it:",
       phoneLeftFailed: "Phone access is off, but the entry in Tailscale could not be removed. To remove it:",
+      phoneLeftOld: "Phone access is off. An entry under an old name of this computer stays in Tailscale. It leads nowhere now.",
+      phoneStillFixed: "The saved phone access is off. But JeoBts was started with --public-origin, so phones can use that address until you end JeoBts. Start it again without that.",
       phoneQrLabel: "QR code with the link for your phone",
       phoneInstallQr: "QR code with the download page of Tailscale",
       phoneNeedsLook: "Needs a look",
@@ -286,6 +288,8 @@
       phoneOffNo: "그대로 두기",
       phoneLeft: "Tailscale 설정은 직접 만든 것이라 그대로 둡니다. 지우려면:",
       phoneLeftFailed: "휴대폰 접속은 꺼졌지만 Tailscale 설정을 지우지 못했습니다. 지우려면:",
+      phoneLeftOld: "휴대폰 접속은 꺼졌습니다. 이 컴퓨터의 옛 이름으로 만든 Tailscale 설정은 남아 있지만, 이제 아무 데로도 연결되지 않습니다.",
+      phoneStillFixed: "저장된 휴대폰 접속은 껐습니다. 하지만 JeoBts가 --public-origin으로 시작되어, 종료할 때까지 휴대폰이 그 주소를 쓸 수 있습니다. 그 옵션 없이 다시 시작하세요.",
       phoneQrLabel: "휴대폰용 링크가 담긴 QR 코드",
       phoneInstallQr: "Tailscale 다운로드 페이지가 담긴 QR 코드",
       phoneNeedsLook: "확인 필요",
@@ -580,11 +584,12 @@
     phoneUi.busy = "";
     if (res.status === 401) { showAuthOverlay(t("hostSignInAgain")); return; }
     if (res.ok) {
-      phoneUi.left = res.data.left && res.data.command ? { command: res.data.command, failed: Boolean(res.data.message) } : null;
+      phoneUi.left = res.data.left ? { command: safeStr(res.data.command), failed: Boolean(res.data.message) } : null;
       takePhone(res.data);
       askPhoneLater();
     } else {
-      showToast(hostingRefusal(res), "error");
+      const isFixed = res.data && res.data.error === "address_fixed";
+      showToast(isFixed ? t("phoneStillFixed") : hostingRefusal(res), "error");
       askPhone();
     }
     loadHosting();
@@ -725,14 +730,16 @@
   const PHONE_PUBLIC = ["ready", "address_changed", "other_address"];
   const PHONE_ALARMS = ["funnel_on", "unsafe_forward"];
 
-  /* What is still in Tailscale after phone access ended, and the command that takes it away. */
+  /* What is still in Tailscale after phone access ended, and the command that takes it away. For an entry
+     under an old name of this computer there is none. */
   function addLeft(add) {
     const left = phoneUi.left;
     if (!left) return;
     add("left", left.command, function () {
       const box = el("div", "phone-part");
-      box.appendChild(el("p", "phone-text", t(left.failed ? "phoneLeftFailed" : "phoneLeft")));
-      box.appendChild(makeHostCommand(left.command));
+      const text = left.command ? (left.failed ? "phoneLeftFailed" : "phoneLeft") : "phoneLeftOld";
+      box.appendChild(el("p", "phone-text", t(text)));
+      if (left.command) box.appendChild(makeHostCommand(left.command));
       return box;
     });
   }
