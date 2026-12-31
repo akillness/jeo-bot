@@ -2921,9 +2921,11 @@ fn scrub_cookie_and_prose_labels_line(line: &str) -> String {
         "api-key",
         "api_key",
         "passphrase",
+        "passwd",
         "secret",
         "token",
         "password",
+        "pwd",
     ];
     const TABLE_HEADER_WORDS: &[&str] = &[
         "description",
@@ -2947,6 +2949,22 @@ fn scrub_cookie_and_prose_labels_line(line: &str) -> String {
     const BENIGN_PROSE_WORDS: &[&str] = &[
         "required",
         "optional",
+        "available",
+        "placeholder",
+        "string",
+        "number",
+        "boolean",
+        "object",
+        "array",
+        "integer",
+        "bearer",
+        "basic",
+        "json",
+        "yaml",
+        "toml",
+        "path",
+        "file",
+        "env",
         "provided",
         "needed",
         "used",
@@ -3175,9 +3193,50 @@ fn scrub_cookie_and_prose_labels_line(line: &str) -> String {
                     | "BASIC"
                     | "OAUTH"
             );
+            let is_password_label = matches!(
+                *name,
+                "password"
+                    | "passwd"
+                    | "passphrase"
+                    | "pwd"
+                    | "db password"
+                    | "db_password"
+                    | "database password"
+                    | "root password"
+                    | "admin password"
+            );
+            let after_word =
+                val_tail[word_end..].trim_start_matches(['`', '"', '\'', '*', '_', ' ', '\t']);
+            let is_single_token_val = if is_table_sep {
+                after_word.is_empty() || after_word.starts_with('|')
+            } else {
+                after_word.is_empty() || after_word.starts_with([',', ';', ')', ']', '}', '|'])
+            };
+            let is_digit_key_secret =
+                first_word_raw.len() >= 8 && first_word_raw.bytes().all(|b| b.is_ascii_digit());
+            let is_single_pw_secret = is_password_label
+                && is_single_token_val
+                && first_word_raw.len() >= 4
+                && !BENIGN_PROSE_WORDS.contains(&first_word_low.as_str())
+                && !TABLE_HEADER_WORDS.contains(&first_word_low.as_str())
+                && !is_benign_upper_acronym
+                && !is_placeholder_or_env_ref(first_word_raw, false)
+                && !(*name == "pwd"
+                    && (first_word_raw.starts_with('/') || first_word_raw.starts_with("./")));
+            let is_single_alpha_key_secret = !is_password_label
+                && !is_sep_word
+                && is_single_token_val
+                && first_word_raw.len() >= 8
+                && first_word_raw.bytes().all(|b| b.is_ascii_alphabetic())
+                && !BENIGN_PROSE_WORDS.contains(&first_word_low.as_str())
+                && !TABLE_HEADER_WORDS.contains(&first_word_low.as_str())
+                && !is_benign_upper_acronym;
             let looks_labeled_secret = !first_word_raw.is_empty()
                 && !is_benign_upper_acronym
                 && (matches_known_secret_prefix(first_word_raw)
+                    || is_digit_key_secret
+                    || is_single_pw_secret
+                    || is_single_alpha_key_secret
                     || (first_word_raw.len() >= 6
                         && first_word_raw.bytes().any(|b| b.is_ascii_digit())
                         && first_word_raw.bytes().any(|b| {
@@ -3196,11 +3255,13 @@ fn scrub_cookie_and_prose_labels_line(line: &str) -> String {
                         && !is_lower_or_title_alpha(first_word_raw)
                         && !BENIGN_PROSE_WORDS.contains(&first_word_low.as_str())));
             if is_sep_word {
-                let looks_secret_tok = first_word_raw.len() >= 8
+                let looks_secret_tok = (first_word_raw.len() >= 8
                     && first_word_raw.bytes().any(|b| b.is_ascii_digit())
                     && first_word_raw.bytes().any(|b| {
                         b.is_ascii_alphabetic() || matches!(b, b'_' | b'-' | b'+' | b'/' | b'=')
-                    });
+                    }))
+                    || is_digit_key_secret
+                    || (is_single_pw_secret && first_word_raw.len() >= 6);
                 if !looks_secret_tok {
                     search_from = val_start + word_end;
                     continue;
@@ -3212,6 +3273,8 @@ fn scrub_cookie_and_prose_labels_line(line: &str) -> String {
                         .bytes()
                         .all(|b| matches!(b, b'-' | b':' | b' '))
                     || (is_lower_or_title_alpha(first_word_raw)
+                        && !is_single_pw_secret
+                        && !is_single_alpha_key_secret
                         && (TABLE_HEADER_WORDS.contains(&first_word_low.as_str())
                             || BENIGN_PROSE_WORDS.contains(&first_word_low.as_str())))
                     || !looks_labeled_secret)
@@ -3220,6 +3283,7 @@ fn scrub_cookie_and_prose_labels_line(line: &str) -> String {
                 continue;
             }
             let skip_benign_word = is_lower_or_title_alpha(first_word_raw)
+                && !is_single_pw_secret
                 && (BENIGN_PROSE_WORDS.contains(&first_word_low.as_str())
                     || (is_sep_word && BENIGN_AUTH_PROSE_WORDS.contains(&first_word_low.as_str())));
             let skip_non_secret_prose =
@@ -4084,15 +4148,24 @@ fn matches_known_secret_prefix(clean: &str) -> bool {
     if let Some(rest) = clean.strip_prefix("sbp_") {
         return rest.len() >= 32 && is_alnum(rest);
     }
-    // R5-M2: Additional vendor prefixes checked BEFORE any identifier heuristic skip
+    // R5-M2 + R6-L3(b): Additional vendor prefixes checked BEFORE any identifier heuristic skip,
+    // while requiring random/token-like bodies so plain model/identifier names stay intact.
+    let has_token_mix = |s: &str| {
+        s.bytes().any(|b| b.is_ascii_digit())
+            || (s.bytes().any(|b| b.is_ascii_uppercase())
+                && s.bytes().any(|b| b.is_ascii_lowercase()))
+    };
     if let Some(rest) = clean.strip_prefix("figd_") {
-        return rest.len() >= 20 && is_urlb64(rest);
+        return rest.len() >= 20
+            && is_urlb64(rest)
+            && has_token_mix(rest)
+            && !is_plain_snake_case_identifier(clean);
     }
     if let Some(rest) = clean.strip_prefix("ntn_") {
-        return rest.len() >= 20 && is_alnum(rest);
+        return rest.len() >= 20 && is_alnum(rest) && has_token_mix(rest);
     }
     if let Some(rest) = clean.strip_prefix("r8_") {
-        return rest.len() >= 20 && is_alnum(rest);
+        return rest.len() >= 20 && is_alnum(rest) && has_token_mix(rest);
     }
     if let Some(rest) = clean.strip_prefix("ATATT3") {
         return rest.len() >= 20
@@ -4101,19 +4174,19 @@ fn matches_known_secret_prefix(clean: &str) -> bool {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'=' | b'-'));
     }
     if let Some(rest) = clean.strip_prefix("ak_") {
-        let has_digit = rest.bytes().any(|b| b.is_ascii_digit());
-        let has_upper = rest.bytes().any(|b| b.is_ascii_uppercase());
-        let has_lower = rest.bytes().any(|b| b.is_ascii_lowercase());
         return rest.len() >= 16
             && is_urlb64(rest)
-            && (has_digit || (has_upper && has_lower))
+            && has_token_mix(rest)
             && !is_plain_snake_case_identifier(clean);
     }
     if let Some(rest) = clean.strip_prefix("pplx-") {
-        return rest.len() >= 20 && is_alnum(rest);
+        return rest.len() >= 20 && is_alnum(rest) && has_token_mix(rest);
     }
     if let Some(rest) = clean.strip_prefix("xai-") {
-        return rest.len() >= 20 && is_urlb64(rest);
+        return rest.len() >= 20
+            && is_urlb64(rest)
+            && has_token_mix(rest)
+            && !is_plain_kebab_case_identifier(rest);
     }
     for p in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
         if let Some(rest) = clean.strip_prefix(p) {
@@ -4187,8 +4260,61 @@ fn matches_known_secret_prefix(clean: &str) -> bool {
     false
 }
 
+fn is_pascal_or_camel_word_segment(seg: &str) -> bool {
+    if seg.is_empty() || seg.len() > 32 || !seg.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let b = seg.as_bytes();
+    let mut alpha_end = b.len();
+    while alpha_end > 0 && b[alpha_end - 1].is_ascii_digit() {
+        alpha_end -= 1;
+    }
+    if b.len() - alpha_end > 2 || alpha_end == 0 {
+        return false;
+    }
+    let alpha = &b[..alpha_end];
+    if !alpha.iter().all(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    let mut chunks = 0usize;
+    let mut pos = 0usize;
+    while pos < alpha.len() {
+        if chunks == 0 && alpha[pos].is_ascii_lowercase() {
+            let start = pos;
+            while pos < alpha.len() && alpha[pos].is_ascii_lowercase() {
+                pos += 1;
+            }
+            if pos - start < 3 {
+                return false;
+            }
+        } else {
+            if !alpha[pos].is_ascii_uppercase() {
+                return false;
+            }
+            pos += 1;
+            let lower_start = pos;
+            while pos < alpha.len() && alpha[pos].is_ascii_lowercase() {
+                pos += 1;
+            }
+            if pos - lower_start < 2 {
+                return false;
+            }
+        }
+        chunks += 1;
+    }
+    chunks >= 2
+}
+
 fn is_plain_ident_segment(seg: &str) -> bool {
-    if seg.is_empty() || seg.len() > 15 {
+    if seg.is_empty() || seg.len() > 32 {
+        return false;
+    }
+    // R6-L3(b): Allow PascalCase/camelCase identifier words with optional trailing digits
+    // (e.g. `ReleaseCandidate3` inside `Build_2025_12_31_ReleaseCandidate3_Final`).
+    if is_pascal_or_camel_word_segment(seg) {
+        return true;
+    }
+    if seg.len() > 15 {
         return false;
     }
     let b = seg.as_bytes();
@@ -5371,6 +5497,146 @@ mytool login --token flagsecret_zz9982
         ] {
             let out = scrub_skill_doc_secrets(raw);
             assert!(!out.contains(leaked), "R5-L3 leaked {leaked} in: {out}");
+        }
+    }
+
+    #[test]
+    fn wave5b_r6_l3_labelled_secrets_plain_names_and_100x10_tokens() {
+        // R6-L3(a): letter-only and digit-only labelled secrets MUST be scrubbed
+        for (raw, leaked) in [
+            ("API key: 482917346552", "482917346552"),
+            ("| API key | 482917346552 |", "482917346552"),
+            ("Your password is: letmein", "letmein"),
+            ("| password | letmein |", "letmein"),
+            ("Password: huntertwo", "huntertwo"),
+            ("DB password: 12345678", "12345678"),
+            ("Admin password: secretpass", "secretpass"),
+            ("Root password: myrootpass", "myrootpass"),
+            ("passwd: changeme", "changeme"),
+            ("pwd: onlyletters", "onlyletters"),
+            ("passphrase: openupnow", "openupnow"),
+            ("Access key: 987654321012", "987654321012"),
+            ("Secret key: supersecretvalue", "supersecretvalue"),
+            ("Auth token: 112233445566", "112233445566"),
+            ("Your password is letmein", "letmein"),
+            (
+                "Use ak_pbigfriq7Rpxlzl7JB3BqdiN here.",
+                "ak_pbigfriq7Rpxlzl7JB3BqdiN",
+            ),
+            (
+                "```sh\nmytool run ak_pbigfriq7Rpxlzl7JB3BqdiN\n```",
+                "ak_pbigfriq7Rpxlzl7JB3BqdiN",
+            ),
+        ] {
+            let out = scrub_skill_doc_secrets(raw);
+            assert!(!out.contains(leaked), "R6-L3(a) leaked {leaked} in: {out}");
+        }
+
+        // R6-L3(b) + R4-M1 + R5-L3 benign examples MUST stay 100% intact
+        for clean in [
+            "Build_2025_12_31_ReleaseCandidate3_Final",
+            "xai-grok-beta-fast-reasoning-model",
+            "from huggingface_hub import hf_hub_download",
+            "pip install hf_transfer",
+            "npm_config_registry=https://registry.npmjs.org",
+            "echo $npm_package_version",
+            "The token is 32 bytes long",
+            "API key is available from the dashboard",
+            "sha256-AbCdEf1234567890+/AbCdEf1234567890==",
+            "sha384-AbCdEf1234567890+/AbCdEf1234567890==",
+            "sha512-AbCdEf1234567890+/AbCdEf1234567890==",
+            "sqlcmd -P 1433 -S db.example",
+            "EnableOAuth2V3TokenRefreshV4Handler",
+            "ak_test",
+            "| token | Bearer token used for auth |",
+            "| password | min 8 characters |",
+            "Access key: ask your admin",
+            "Service account key: download the JSON file",
+        ] {
+            assert_eq!(
+                scrub_skill_doc_secrets(clean),
+                clean,
+                "R6-L3 corrupted benign: {clean}"
+            );
+        }
+
+        // R6-L3: 100 distinct deterministic PRNG tokens x 10 shapes in fence + prose -> 100/100 each
+        let mut seed: u64 = 0xCAFE_BABE_2026_1231;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut gen = |alphabet: &[u8], len: usize| -> String {
+            (0..len)
+                .map(|_| alphabet[(next_u64() as usize) % alphabet.len()] as char)
+                .collect()
+        };
+        const ALNUM: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        const URLB64: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+        const ATLB64: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_=-";
+        const DIGITS: &[u8] = b"0123456789";
+        let shapes: Vec<(&str, Vec<String>)> = vec![
+            (
+                "figd",
+                (0..100)
+                    .map(|_| format!("figd_{}", gen(URLB64, 34)))
+                    .collect(),
+            ),
+            (
+                "ntn",
+                (0..100)
+                    .map(|_| format!("ntn_{}", gen(ALNUM, 36)))
+                    .collect(),
+            ),
+            (
+                "r8",
+                (0..100).map(|_| format!("r8_{}", gen(ALNUM, 36))).collect(),
+            ),
+            (
+                "ATATT3",
+                (0..100)
+                    .map(|_| format!("ATATT3{}", gen(ATLB64, 36)))
+                    .collect(),
+            ),
+            (
+                "ak",
+                (0..100)
+                    .map(|_| format!("ak_{}", gen(URLB64, 24)))
+                    .collect(),
+            ),
+            (
+                "pplx",
+                (0..100)
+                    .map(|_| format!("pplx-{}", gen(ALNUM, 36)))
+                    .collect(),
+            ),
+            (
+                "xai",
+                (0..100)
+                    .map(|_| format!("xai-{}", gen(URLB64, 36)))
+                    .collect(),
+            ),
+            (
+                "telegram",
+                (0..100)
+                    .map(|_| format!("{}:AA{}", gen(DIGITS, 10), gen(URLB64, 33)))
+                    .collect(),
+            ),
+            ("b64url43", (0..100).map(|_| gen(URLB64, 43)).collect()),
+            ("alnum64", (0..100).map(|_| gen(ALNUM, 64)).collect()),
+        ];
+        for (name, toks) in shapes {
+            let mut hits = 0usize;
+            for t in &toks {
+                let sample = format!("```sh\nmytool run {t}\n```\nUse {t} here.\n");
+                let out = scrub_skill_doc_secrets(&sample);
+                if !out.contains(t) {
+                    hits += 1;
+                }
+            }
+            assert_eq!(hits, 100, "R6-L3 shape '{name}' only scrubbed {hits}/100");
         }
     }
 }

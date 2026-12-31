@@ -1718,7 +1718,11 @@ fn parse_global_git_config_crlf(
         return;
     }
     *budget = budget.saturating_sub(1);
-    let base_dir = canon.parent().unwrap_or_else(|| Path::new("."));
+    // R6-L5: Resolve relative `[include]` paths from the symlink's own directory (matching Git).
+    let base_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| canon.parent().unwrap_or_else(|| Path::new(".")));
     let reader = BufReader::new(file.take(GIT_SNAP_MAX_CONFIG_BYTES));
     let mut section = String::new();
     for line_res in reader.lines() {
@@ -3789,9 +3793,9 @@ mod tests {
             run_g(dir, &["config", "user.name", "Tester"]);
         };
 
-        // 1. Symlinked global gitconfig + relative & cycle-safe [include] setting core.autocrlf = true
-        let inc_a = dot_dir.join("inc-a.gitconfig");
-        let inc_b = dot_dir.join("inc-b.gitconfig");
+        // 1. Symlinked global gitconfig + relative & cycle-safe [include] resolved from symlink dir
+        let inc_a = fake_home.join("inc-a.gitconfig");
+        let inc_b = fake_home.join("inc-b.gitconfig");
         let real_gc = dot_dir.join("real.gitconfig");
         fs::write(&inc_a, "[include]\n\tpath = inc-b.gitconfig\n").unwrap();
         fs::write(
@@ -3812,7 +3816,21 @@ mod tests {
             build_safe_git_config_with_globals(&cd, &cd, std::slice::from_ref(&sym_gc)).unwrap();
         assert!(
             safe_cfg.contains("autocrlf = true"),
-            "R5-L4 symlink+[include] global gitconfig should set autocrlf=true:\n{safe_cfg}"
+            "R5-L4/R6-L5 symlink+[include] global gitconfig should set autocrlf=true:\n{safe_cfg}"
+        );
+
+        // 1b. R6-L5: `~/.gitconfig -> ~/dotfiles/.gitconfig` with relative `path = .gitconfig.local`
+        fs::write(
+            fake_home.join(".gitconfig.local"),
+            "[core]\n\tautocrlf = true\n",
+        )
+        .unwrap();
+        fs::write(&real_gc, "[include]\n\tpath = .gitconfig.local\n").unwrap();
+        let safe_cfg_r6 =
+            build_safe_git_config_with_globals(&cd, &cd, std::slice::from_ref(&sym_gc)).unwrap();
+        assert!(
+            safe_cfg_r6.contains("autocrlf = true"),
+            "R6-L5 relative [include] beside symlink must resolve from symlink parent:\n{safe_cfg_r6}"
         );
 
         // 2. Locked worktree whose folder is missing MUST be refused on --force with DB record intact
