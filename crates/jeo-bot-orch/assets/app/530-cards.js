@@ -141,7 +141,7 @@
     head.appendChild(el("span", "task-time", formatTimestamp(s.updated_at || s.created_at, true)));
     card.appendChild(head);
 
-    card.appendChild(el("h4", "session-title", safeStr(s.title)));
+    card.appendChild(el(isPage("about") ? "h4" : "h3", "session-title", safeStr(s.title)));
 
     const meta = el("div", "session-meta-row");
     if (s.bot_slug) meta.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(s.bot_slug)));

@@ -127,7 +127,7 @@
     card.setAttribute("tabindex", "-1");
     card.setAttribute("data-action", "run:" + run.id);
     const head = el("div", "team-run-head");
-    const title = el(where === "chat" ? "span" : "h4", "team-run-title", where === "chat" ? t("navTeam") : run.request);
+    const title = el(where === "chat" ? "span" : (where === "page" ? "h3" : "h4"), "team-run-title", where === "chat" ? t("navTeam") : run.request);
     head.appendChild(title);
     const side = el("div", "team-run-side");
     if (run.dry_run) side.appendChild(el("span", "meta-pill is-dry", t("teamDry")));

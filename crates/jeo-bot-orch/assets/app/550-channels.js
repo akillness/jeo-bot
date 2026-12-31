@@ -107,7 +107,7 @@
     const head = el("div", "card-head");
     const left = el("div", "confirm-card-idline");
     left.appendChild(makeKindBadge(ch.kind));
-    left.appendChild(el("h4", "card-title", safeStr(ch.name)));
+    left.appendChild(el(isPage("about") ? "h4" : "h3", "card-title", safeStr(ch.name)));
     if (ch.bot_slug) left.appendChild(el("span", "meta-pill is-bot", "@" + safeStr(ch.bot_slug)));
     if (ch.room_id) {
       const rm = getRoomById(ch.room_id);

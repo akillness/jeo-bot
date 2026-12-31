@@ -69,6 +69,8 @@
     ["global-refresh-btn", "loadAgain"], ["sessions-filter-bar", "ariaSessionFilter"], ["cc-kind-tabs", "ariaChannelKind"],
     ["chat-session-select", "ariaOpenChat"], ["composer-role-switch", "roleSwitchAria"], ["composer-parent-clear", "parentClearAria"],
     ["custom-pinned-input", "ariaCustomPinned"],
+    ["bot-create-name", "botNamePlaceholder"], ["bot-create-slug", "botSlugPlaceholder"], ["bot-create-desc", "botDescPlaceholder"],
+    ["bot-create-provider", "botProviderPlaceholder"], ["bot-create-model", "botModelPlaceholder"],
     ["tasks-kpi-bar", "ariaTaskFilter"], ["tasks-confirm-section", "needsConfirmTitle"], ["send-btn", "send"]
   ];
   /* Buttons that are only a picture: the name is shown to the mouse too. */
