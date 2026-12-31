@@ -212,6 +212,7 @@ test("the answers to a question are never in the part that scrolls", () => {
         assert.ok(scrolls.getAttribute("aria-label"));
         assert.equal(text.getAttribute("tabindex"), null, "one stop, not two");
         assert.equal(Boolean(card.action("confirm-detail:5")), !compact, "in the conversation the details are in the menu of the message");
+        if (!compact) assert.equal(card.lastChild, card.action("confirm-detail:5"), "the details come after the answers and take no room from the question");
       }
       const short = page.buildConfirmCard({ ...task, confirm_card: { kind: "run", title: "Fix it" } }, true);
       assert.equal(part(short, "confirm-question").getAttribute("tabindex"), null, "no stop for the keyboard where nothing scrolls");
@@ -220,6 +221,23 @@ test("the answers to a question are never in the part that scrolls", () => {
   assert.match(cssRule(".confirm-question"), /max-height: 40d?vh;[\s\S]*overflow-y: auto/);
   assert.match(cssRule(".confirm-choices"), /flex-direction: column/);
   assert.match(cssRule(".confirm-choices", "  "), /flex-direction: row/);
+});
+
+test("a question has the whole width of a phone, with the name and the menu above it", () => {
+  const { page } = pageParts([...BASICS, "buildSaid", "buildCardSaid"], {
+    botName: (slug) => slug.toUpperCase(),
+    withAvatar: (_slug, row) => { const wrap = new FakeNode("div"); wrap.className = "msg-row-with-avatar"; wrap.appendChild(new FakeNode("img")); wrap.appendChild(row); return wrap; }
+  });
+  const more = new FakeNode("button");
+  const row = page.buildCardSaid("ops", new FakeNode("div"), more);
+  assert.ok(row.className.split(" ").includes("is-card"));
+  assert.equal(row.lastChild, more);
+  const name = row.children.find((n) => n.className === "msg-name");
+  assert.equal(name.textContent, "OPS");
+  assert.equal(name.getAttribute("aria-hidden"), "true", "the row says the name to a screen reader already");
+  assert.match(cssRule(".is-card > .msg-name"), /display: none/);
+  assert.match(cssRule(".thread-list .is-card > .msg-name", "  "), /display: block/);
+  assert.match(cssRule(".thread-list .is-card > .msg-row", "  "), /grid-column: 1 \/ -1/);
 });
 
 test("a question that has just appeared does not take a tap that was meant for something else", () => {

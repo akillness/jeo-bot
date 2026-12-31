@@ -124,12 +124,17 @@
 }
 
 /* The card of the team and a question need the room. */
-.msg-row-with-avatar:has(.confirm-card, .team-run, .team-work) {
+.msg-row-with-avatar.is-card,
+.msg-row-with-avatar:has(.team-work) {
   max-width: 100%;
 }
 
-.msg-row-with-avatar:has(.confirm-card, .team-run) .msg-row {
+.msg-row-with-avatar.is-card .msg-row {
   flex: 1 1 auto;
+}
+
+.is-card > .msg-name {
+  display: none;
 }
 
 .msg-row-with-avatar > .bot-avatar {
@@ -585,6 +590,33 @@
   background: var(--bg-hover);
 }
 
+@media (max-width: 768px) {
+  .thread-list .msg-row-with-avatar {
+    max-width: 100%;
+  }
+
+  .thread-list .msg-row-with-avatar.is-card {
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    align-items: center;
+    gap: 0 8px;
+  }
+
+  .thread-list .is-card > .bot-avatar {
+    margin: 0;
+  }
+
+  .thread-list .is-card > .msg-name {
+    display: block;
+    margin: 0;
+  }
+
+  .thread-list .is-card > .msg-row {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+}
+
 /* Big enough for a finger */
 @media (max-width: 768px), (pointer: coarse) {
   .team-line,
@@ -654,12 +686,13 @@
 
 /* The page is the details already, and the part of a run shows who asks. */
 #detail-content .confirm-card-head,
-.team-item .confirm-card-idline {
+#detail-content .confirm-more,
+.team-item .confirm-card-head {
   display: none;
 }
 
-.team-item .confirm-card-head {
-  justify-content: flex-end;
+.confirm-more {
+  align-self: flex-start;
 }
 
 .msg-row > .confirm-card {

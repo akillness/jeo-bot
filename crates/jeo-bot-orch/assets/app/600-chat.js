@@ -197,8 +197,6 @@
       who.appendChild(makeBotAvatar(safeStr(task.bot_slug), "is-sm"));
       who.appendChild(el("strong", "", botName(task.bot_slug)));
       head.appendChild(who);
-      const details = makeButton("confirm-detail:" + task.id, "btn-ghost btn-xs", t("msgDetails"), function () { openInspector(task.id, details); });
-      head.appendChild(details);
       card.appendChild(head);
     }
     if (task.dry_run) card.appendChild(el("p", "msg-word", t("testOnly")));
@@ -248,6 +246,10 @@
       choices.appendChild(btn);
     }
     card.appendChild(choices);
+    if (!compactMode) {
+      const details = makeButton("confirm-detail:" + task.id, "btn-ghost btn-xs confirm-more", t("msgDetails"), function () { openInspector(task.id, details); });
+      card.appendChild(details);
+    }
     return card;
   }
 
@@ -335,6 +337,17 @@
     return wrap;
   }
 
+  /* A question or the card of the team. On a phone it needs the whole width: the face, the name and "..."
+     stand above it there. */
+  function buildCardSaid(slug, card, more) {
+    const wrap = buildSaid(slug, "", [card], more);
+    wrap.className += " is-card";
+    const name = el("span", "msg-name", botName(slug));
+    name.setAttribute("aria-hidden", "true");
+    wrap.insertBefore(name, wrap.lastChild);
+    return wrap;
+  }
+
   function makeDots() {
     const dots = el("span", "msg-dots");
     dots.setAttribute("aria-hidden", "true");
@@ -413,7 +426,8 @@
     if (notice) turn.appendChild(el("p", "msg-notice", notice));
     const end = isTerminalState(task.state) ? task.finished_at || task.updated_at : "";
     if (end && needsTime(task.created_at, end)) turn.appendChild(buildTimeRow(end));
-    turn.appendChild(buildSaid(task.bot_slug, end, [buildTaskAnswer(task)], makeMoreButton("task:" + task.id, safeStr(task.result_text || task.prompt || task.title))));
+    const more = makeMoreButton("task:" + task.id, safeStr(task.result_text || task.prompt || task.title));
+    turn.appendChild(task.state === "needs_confirm" ? buildCardSaid(task.bot_slug, buildTaskAnswer(task), more) : buildSaid(task.bot_slug, end, [buildTaskAnswer(task)], more));
     return turn;
   }
 
@@ -515,7 +529,7 @@
     if (runWaits(run)) {
       const card = el("div", "msg-bubble team-run-bubble");
       card.appendChild(buildRunCard(run, "chat"));
-      turn.appendChild(buildSaid(run.host_slug, "", [card], more));
+      turn.appendChild(buildCardSaid(run.host_slug, card, more));
     } else if (isRunOpen(run)) turn.appendChild(buildSaid(run.host_slug, "", [buildTeamWork(run)], more));
     else {
       if (needsTime(run.created_at, run.finished_at || run.updated_at)) turn.appendChild(buildTimeRow(run.finished_at || run.updated_at));
