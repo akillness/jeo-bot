@@ -560,3 +560,41 @@ test("a part that asks what became of it says the reported trouble once", () => 
     assert.equal(buttons(box).length, 3);
   }
 });
+
+test("a moved rule keeps the focus, also when it arrives at the end of the list", () => {
+  const rule = (name) => ({ name, enabled: true, when: { keywords: ["a"], skills: [], wants_coding: null, lang: null }, send_to: ["team"] });
+  const cfg = { rules: [rule("One"), rule("Two"), rule("Three")], pools: [], workers: [] };
+  const box = new FakeNode("div");
+  const { page } = pageParts([...BASICS, "buildTeamRules", "buildRule", "moveEntry", "isCatchAll", "makeFold", "nameControl"], {
+    state: { lang: "en", isOwner: true }, teamUi: { open: new Set() }, TEAM_MAX: { rules: 12 }, teamConfig: () => cfg, ruleText: () => "",
+    editTeam: (change) => { change(cfg); draw(); }
+  });
+  page.document.querySelector = (selector) => box.action(selector.match(/'(.*)'/)[1]);
+  const draw = () => { box.textContent = ""; page.buildTeamRules(box); };
+  draw();
+  const press = () => FakeNode.focused.click?.();
+  box.action("rule:2:up").focus();
+  press();
+  assert.deepEqual([cfg.rules.map((r) => r.name).join(), FakeNode.focused.getAttribute("data-action")], ["One,Three,Two", "rule:1:up"]);
+  press();
+  assert.deepEqual([cfg.rules.map((r) => r.name).join(), FakeNode.focused.getAttribute("data-action")], ["Three,One,Two", "rule-fold:0"]);
+});
+
+test("a word that was typed when its field is left is drawn after the focus has gone on", async () => {
+  const drawn = [];
+  const teamUi = { base: { workers: [] }, draft: null, page: {} };
+  const state = { isOwner: true, dirty: {}, pressedTarget: null };
+  const { page } = pageParts([...BASICS, "makeChips", "isImeKey", "editTeam", "nameControl", "cloneJson"], {
+    state, teamUi, TEAM_MAX: { word: 40 }, window: { setTimeout }, renderTeamView: (mine) => drawn.push(mine)
+  });
+  const chips = page.makeChips("words", "Words", [], 8, "Add", (list, left) => page.editTeam((c) => { c.words = list; }, left));
+  const field = chips.action("words:add");
+  field.value = "mail";
+  field.listeners.change();
+  assert.deepEqual([teamUi.draft.words.join(), drawn.length], ["mail", 0], "the word counts at once, as Save may be next");
+  await new Promise((done) => setTimeout(done, 5));
+  assert.deepEqual(drawn, [true]);
+  field.value = "logo";
+  field.listeners.keydown({ key: "Enter", preventDefault() {} });
+  assert.deepEqual([teamUi.draft.words.join(), drawn.length], ["mail,logo", 2], "with Enter the focus stays, so it is drawn at once");
+});

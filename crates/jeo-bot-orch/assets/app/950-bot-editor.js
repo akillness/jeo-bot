@@ -213,7 +213,9 @@
 
   function editBot(key, value, rebuild) {
     botEditor.draft[key] = value;
-    if (rebuild) rebuildBotEditor();
+    // The focus goes on to the next control first, see editTeam().
+    if (rebuild === "left") window.setTimeout(rebuildBotEditor, 0);
+    else if (rebuild) rebuildBotEditor();
     renderEditorBar();
   }
 
@@ -337,7 +339,7 @@
     });
     box.appendChild(makeField(t(title), select, hint));
     if (kind === "only") {
-      box.appendChild(makeChips("bot-edit:" + key + ":word", t(title), list, 64, t(addLabel), function (next) { editBot(key, next, true); }));
+      box.appendChild(makeChips("bot-edit:" + key + ":word", t(title), list, 64, t(addLabel), function (next, left) { editBot(key, next, left || true); }));
     }
     body.appendChild(box);
   }

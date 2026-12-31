@@ -146,17 +146,20 @@
     };
   }
 
-  /* Change the draft. Text fields pass `false`: the page already shows what was typed. */
+  /* Change the draft. Text fields pass `false`: the page already shows what was typed. "left" comes from
+     a field while the focus goes on to the next control. The page is drawn when it has arrived there,
+     or it would be lost. */
   function editTeam(change, rebuild) {
     if (!teamUi.base) return;
     if (!teamUi.draft) teamUi.draft = cloneJson(teamUi.base);
     change(teamUi.draft);
     dropTryResult();
-    if (rebuild !== false && !state.pressedTarget) renderTeamView(true);
+    if (rebuild !== false && rebuild !== "left" && !state.pressedTarget) renderTeamView(true);
     else {
       state.dirty.team = true;
       renderTeamSaveBar();
     }
+    if (rebuild === "left") window.setTimeout(function () { if (!state.pressedTarget && teamUi.page) renderTeamView(true); }, 0);
   }
 
   /* The first thing the server would refuse, in plain words. */
@@ -860,14 +863,15 @@
     return e.isComposing || e.keyCode === 229;
   }
 
-  /* A list of words: each can be removed, Enter or a comma adds the typed one. */
+  /* A list of words: each can be removed, Enter or a comma adds the typed one. `onChange(list, left)`:
+     "left" when the field was left with a word in it, see editTeam(). */
   function makeChips(action, label, list, max, addLabel, onChange) {
     const wrap = el("div", "team-chips");
     wrap.setAttribute("role", "group");
     wrap.setAttribute("aria-label", label);
     // Leaving the field adds a typed word before a click on another one arrives here.
     let now = list;
-    const update = function (next) { now = next; onChange(next); };
+    const update = function (next, left) { now = next; onChange(next, left); };
     list.forEach(function (word) {
       const chip = el("span", "team-chip", word);
       const remove = el("button", "team-chip-x", "×");
@@ -891,7 +895,7 @@
     input.placeholder = addLabel;
     input.setAttribute("aria-label", label + ": " + addLabel);
     nameControl(input, action + ":add");
-    const add = function () {
+    const add = function (left) {
       const known = now.map(function (w) { return w.toLowerCase(); });
       const fresh = [];
       input.value.split(",").forEach(function (raw) {
@@ -901,14 +905,14 @@
         fresh.push(word);
       });
       input.value = "";
-      if (fresh.length > 0) update(now.concat(fresh).slice(0, max));
+      if (fresh.length > 0) update(now.concat(fresh).slice(0, max), left);
     };
     input.addEventListener("keydown", function (e) {
       if (isImeKey(e) || (e.key !== "Enter" && e.key !== ",")) return;
       e.preventDefault();
       add();
     });
-    input.addEventListener("change", add);
+    input.addEventListener("change", function () { add("left"); });
     wrap.appendChild(input);
     return wrap;
   }
@@ -1300,8 +1304,8 @@
     }
 
     const skills = el("div", "team-field");
-    const own = makeChips(act + "skill", t("teamSkills"), worker.skills, TEAM_MAX.skills, t("teamSkillAdd"), function (list) {
-      editMember(slug, function (w) { w.skills = list; });
+    const own = makeChips(act + "skill", t("teamSkills"), worker.skills, TEAM_MAX.skills, t("teamSkillAdd"), function (list, left) {
+      editMember(slug, function (w) { w.skills = list; }, left);
     });
     own.id = "words-" + slug;
     skills.appendChild(withTip(el("span", "compact-label", t("teamSkills")), t("teamSkills"), "teamSkillsHint", own));
@@ -1555,9 +1559,10 @@
     const arrow = function (key, sign, to) {
       const btn = makeButton(act + key, "btn-ghost btn-xs team-arrow", sign, function () {
         editTeam(function (c) { moveEntry(c.rules, at, to); });
-        // Follow the rule to its new place.
+        // Follow the rule to its new place. At the end of the list this arrow is off, so go to the rule itself:
+        // the same arrow of its neighbor would take it back.
         const moved = document.querySelector("[data-action='rule:" + to + ":" + key + "']");
-        if (moved && !moved.disabled) moved.focus();
+        (moved && !moved.disabled ? moved : document.querySelector("[data-action='rule-fold:" + to + "']")).focus();
       }, to < 0 || to >= cfg.rules.length);
       btn.setAttribute("aria-label", tf(key === "up" ? "teamRuleUp" : "teamRuleDown", { name: rule.name }));
       return btn;
@@ -1585,8 +1590,8 @@
     const words = function (key, label) {
       const wrap = el("div", "team-field");
       wrap.appendChild(el("span", "compact-label", t(label)));
-      wrap.appendChild(makeChips(act + key, t(label), rule.when[key], TEAM_MAX.terms, t("teamSkillAdd"), function (next) {
-        edit(function (r) { r.when[key] = next; });
+      wrap.appendChild(makeChips(act + key, t(label), rule.when[key], TEAM_MAX.terms, t("teamSkillAdd"), function (next, left) {
+        edit(function (r) { r.when[key] = next; }, left);
       }));
       body.appendChild(wrap);
     };
@@ -1691,7 +1696,7 @@
         c.rules.forEach(function (rule) {
           rule.send_to = rule.send_to.map(function (to) { return to === old ? next : to; });
         });
-      });
+      }, "left");
     });
     body.appendChild(makeField(t("teamRuleName"), name));
     const members = el("fieldset", "team-checks");
