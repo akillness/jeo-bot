@@ -377,7 +377,7 @@ test("a press waits for the change before it and is not lost", async () => {
   const answers = [];
   const hostingUi = { data: { config: { updated_at: "one" } }, busy: null, fetchSeq: 0, revokeAsk: "dev-1", askedAt: 0 };
   const { page } = pageParts([...BASICS, "postHosting", "saveHosting", "askPairCode", "revokeDevice"], {
-    hostingUi, state: { authenticated: true }, currentChatKey: () => "bot:jeo", showToast: () => {}, redrawHosting: () => {}, loadHosting: () => {},
+    hostingUi, phoneUi: { arrived: null }, state: { authenticated: true }, currentChatKey: () => "bot:jeo", showToast: () => {}, redrawHosting: () => {}, loadHosting: () => {},
     apiFetch: (path, options) => { sent.push([path.replace("/api/ui/hosting", ""), options.body]); return new Promise((done) => answers.push(done)); }
   });
   const answer = async (data) => { answers.shift()({ ok: true, status: 200, data }); for (let i = 0; i < 20; i += 1) await null; };

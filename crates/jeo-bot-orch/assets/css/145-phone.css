@@ -37,9 +37,17 @@
   font-size: 13.5px;
 }
 
-/* The "i" stands in the line, right after the last word. */
+/* The "i" stands in the line, right after the last words, and never without them. */
 .phone-text .info {
   vertical-align: middle;
+}
+
+.phone-text-end {
+  white-space: nowrap;
+}
+
+.phone-text-end .tip {
+  white-space: normal;
 }
 
 .phone-body > .form-hint {
@@ -71,6 +79,11 @@
 .phone-part > .command-row,
 .phone-part > .team-switch {
   align-self: stretch;
+}
+
+/* What an open row of a list shows. */
+.list-part {
+  padding: 0 14px 14px;
 }
 
 .phone-working {
