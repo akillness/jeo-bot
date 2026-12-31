@@ -712,7 +712,7 @@
       teamRemovedNote: "저장하면서 정리했습니다: {list}",
       teamConflict: "그사이 다른 곳에서 팀을 저장했습니다. 내 변경은 아직 저장되지 않았습니다. 최신 설정에 내 변경을 합쳐 두었으니, 확인하고 다시 저장하세요.",
       teamMerged: "다른 곳에서 팀이 바뀌었습니다. 저장하지 않은 내 변경은 그대로 있습니다.",
-      teamClash: "양쪽에서 바뀌어 내 것을 보여 줍니다: {list}.",
+      teamClash: "양쪽에서 모두 바뀐 항목은 내 변경을 보여 줍니다: {list}.",
       teamBadHost: "팀을 켜려면 먼저 대표 봇을 고르세요.",
       teamBadNoBot: "팀을 켜려면 먼저 봇을 추가하세요.",
       teamBadRange: "{field}: {min}~{max} 사이 숫자를 넣으세요.",
