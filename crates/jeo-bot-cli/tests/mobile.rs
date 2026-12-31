@@ -479,6 +479,14 @@ fn off_without_a_server(root: &Root) {
         (&json!("ready"), &json!(0))
     );
     assert_eq!((c.changes().len(), c.config().phone), (1, None));
+    // The next time it is still named.
+    let said = c.done(port, "off");
+    assert!(
+        said.starts_with("Phone access is off already.\nTailscale still has an entry")
+            && said.ends_with(&format!("\n  tailscale {OFF}\n")),
+        "{said}"
+    );
+    assert_eq!(c.changes().len(), 1);
 
     // Tailscale does not help. Phones are out all the same, and that comes first.
     c.was_on(port, true);
@@ -553,6 +561,11 @@ fn the_guide_of_0_0_4_is_taken_over(root: &Root) {
         "{said}"
     );
     assert_eq!(c.config().public_origin, None);
+    let said = c.done(s.1, "off");
+    assert!(
+        said.contains("off already") && said.contains("still has an entry") && said.contains(OFF),
+        "{said}"
+    );
     // Nothing becomes public that was not so before: no question.
     let said = c.done(s.1, "--no-wait");
     assert!(said.contains("connected devices stay connected"), "{said}");
