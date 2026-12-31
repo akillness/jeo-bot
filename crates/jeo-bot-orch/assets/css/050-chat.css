@@ -366,8 +366,9 @@
 .checkbox-label {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12px;
+  gap: 8px;
+  min-height: 32px;
+  font-size: 13px;
   color: var(--text-secondary);
   cursor: pointer;
   user-select: none;
@@ -376,8 +377,8 @@
 
 .checkbox-label input[type="checkbox"] {
   accent-color: var(--accent);
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
 }
 
 /* "...": what else can be done with a message */
@@ -429,6 +430,7 @@
 .chat-empty-text {
   max-width: 46ch;
   margin: 0;
+  text-wrap: balance;
   font-size: 15px;
   color: var(--text-muted);
 }

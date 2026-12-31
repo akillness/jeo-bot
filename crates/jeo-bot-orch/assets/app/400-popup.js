@@ -6,7 +6,8 @@
        open   (arg) => load what it needs      draw   (arg) => called by flushRender()
        marks  what makes it draw again: names in state.dirty; without them it draws every time
        dirty  () => are there unsaved edits    drop   () => throw them away
-       foot   id of its bar in the foot, which the page itself shows and hides */
+       foot   id of its bar in the foot
+       looks  true: a paired device may only look here, and a line at the top says so */
   const PAGES = Object.create(null);
 
   // `layers` is what lies on top of the conversation: the list (only on a phone) and the pages. Each
@@ -197,6 +198,8 @@
       clearNode(dom.popupInfo);
       if (page.tip) dom.popupInfo.appendChild(infoDot(title, page.tip));
     }
+    dom.popupLook.hidden = state.isOwner || !page.looks;
+    dom.popupLook.textContent = t("lookOnly");
     const waiting = waitingItems().length;
     dom.popupWaiting.hidden = waiting === 0 || page.size === "menu" || state.page === "activity";
     dom.popupWaiting.textContent = String(waiting);
@@ -250,10 +253,14 @@
     }) || null;
   }
 
+  function isNoInfoDot(node) {
+    return !node.classList.contains("info");
+  }
+
   function focusOpened() {
     const page = PAGES[state.page];
     if (!page) return;
-    const first = page.size === "menu" ? getFocusableElements(byId(page.node))[0] : null;
+    const first = page.size === "menu" ? getFocusableElements(byId(page.node)).find(isNoInfoDot) : null;
     (first || dom.popupTitle).focus({ preventScroll: true });
   }
 

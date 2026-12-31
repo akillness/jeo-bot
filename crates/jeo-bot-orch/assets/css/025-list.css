@@ -333,6 +333,7 @@
 .about-text {
   max-width: 42ch;
   margin: 0;
+  text-wrap: balance;
   color: var(--text-muted);
 }
 

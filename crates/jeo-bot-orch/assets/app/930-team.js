@@ -1674,7 +1674,7 @@
   }
 
   PAGES.team = {
-    size: "page", node: "view-team", tip: "tipTeam", marks: ["team"], foot: "team-savebar",
+    size: "page", node: "view-team", tip: "tipTeam", marks: ["team"], foot: "team-savebar", looks: true,
     title: function () { return t("pageTeam"); },
     open: function () { loadTeam(); },
     draw: function () { renderTeamView(false); },

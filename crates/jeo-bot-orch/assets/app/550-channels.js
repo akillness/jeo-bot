@@ -363,11 +363,14 @@
   }
 
   PAGES.channels = {
-    size: "page", node: "view-channels", tip: "tipChannels", marks: ["channels"],
+    size: "page", node: "view-channels", tip: "tipChannels", marks: ["channels"], looks: true,
     title: function () { return t("pageChannels"); },
     open: function () {
       loadOrch();
       loadHosting();
     },
-    draw: renderChannelsView
+    draw: function () {
+      dom.channelCreateToggle.hidden = !state.isOwner;
+      renderChannelsView();
+    }
   };

@@ -161,6 +161,10 @@ test("every page has a place and a title in both languages, and the old names st
     if (!["about", "jev", "channels"].includes(name)) assert.match(ko[name].title("jeo"), HANGUL, name);
   }
   assert.equal(ko.about.title(), "Jeo");
+  assert.deepEqual(
+    Object.keys(en).filter((name) => en[name].looks).sort(),
+    ["ai", "botedit", "channels", "jev", "memory", "screen", "skills", "team"], "a paired device only looks there"
+  );
 
   const opened = [];
   const { page } = registeredPages({ ...world, openPopup: (name) => opened.push(name), showChat: () => opened.push("chat") }, "en");

@@ -194,6 +194,7 @@
     popupWaiting: byId("popup-waiting"),
     popupClose: byId("popup-close"),
     popupBody: byId("popup-body"),
+    popupLook: byId("popup-look"),
     popupFoot: byId("popup-foot"),
     popupAsk: byId("popup-ask"),
     popupAskText: byId("popup-ask-text"),

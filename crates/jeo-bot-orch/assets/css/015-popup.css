@@ -63,12 +63,12 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 26px;
-  height: 26px;
-  padding: 0 8px;
-  border: 0;
+  min-width: 32px;
+  height: 32px;
+  padding: 0 6px;
+  border: 3px solid transparent;
   border-radius: var(--radius-pill);
-  background: var(--confirm);
+  background: var(--confirm) padding-box;
   color: var(--confirm-ink);
   font-size: 13px;
   font-weight: 700;
@@ -93,6 +93,11 @@
   flex-direction: column;
   gap: 16px;
   min-width: 0;
+}
+
+/* What the bar at the top of a page says is not a part of the page. */
+.popup-look {
+  margin: 0 0 16px;
 }
 
 .popup-page > .badge,
@@ -127,6 +132,17 @@
 
 .popup-bar-text.is-problem {
   color: var(--err);
+}
+
+/* The words above, the buttons side by side below them. */
+@media (max-width: 560px) {
+  .popup-bar-text {
+    flex-basis: 100%;
+  }
+
+  .popup-bar .btn {
+    flex: 1 1 auto;
+  }
 }
 
 /* The size "menu": as high as its rows. */
@@ -387,8 +403,7 @@
   .popup-waiting {
     min-width: 44px;
     height: 44px;
-    border: 8px solid transparent;
-    background-clip: padding-box;
+    border-width: 8px;
   }
 }
 

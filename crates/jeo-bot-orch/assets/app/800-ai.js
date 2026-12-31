@@ -882,7 +882,7 @@
   }
 
   PAGES.ai = {
-    size: "page", node: "pg-ai", tip: "tipAi", marks: ["jev"],
+    size: "page", node: "pg-ai", tip: "tipAi", marks: ["jev"], looks: true,
     title: function () { return t("pageAi"); },
     open: function () { loadProviders(false); },
     draw: function () {

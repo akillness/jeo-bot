@@ -542,28 +542,28 @@
 
   /* --- The pages for experts --- */
   PAGES.skills = {
-    size: "page", node: "view-skills", tip: "tipSkills", marks: ["skills"],
+    size: "page", node: "view-skills", tip: "tipSkills", marks: ["skills"], looks: true,
     title: function () { return t("pageSkills"); },
     open: function () { loadEvolveOverview(); },
     draw: function () { renderSkillsView(state.evolve); }
   };
 
   PAGES.memory = {
-    size: "page", node: "view-ontology", tip: "tipMemory", marks: ["ontology"],
+    size: "page", node: "view-ontology", tip: "tipMemory", marks: ["ontology"], looks: true,
     title: function () { return t("pageMemory"); },
     open: function () { loadEvolveOverview(); },
     draw: function () { renderOntologyView(state.evolve); }
   };
 
   PAGES.screen = {
-    size: "page", node: "view-cua", tip: "tipScreen", marks: ["cua"],
+    size: "page", node: "view-cua", tip: "tipScreen", marks: ["cua"], looks: true,
     title: function () { return t("pageScreen"); },
     open: function () { loadEvolveOverview(); },
     draw: function () { renderCuaView(state.evolve); }
   };
 
   PAGES.jev = {
-    size: "page", node: "view-jev", tip: "tipJev", marks: ["jev"],
+    size: "page", node: "view-jev", tip: "tipJev", marks: ["jev"], looks: true,
     title: function () { return t("pageJev"); },
     open: function () { loadEvolveOverview(); },
     draw: function () { renderJevView(state.evolve); }

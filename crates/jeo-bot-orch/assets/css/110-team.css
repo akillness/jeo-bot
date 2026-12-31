@@ -217,8 +217,8 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  min-height: 28px;
-  font-size: 12.5px;
+  min-height: 32px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text-secondary);
 }

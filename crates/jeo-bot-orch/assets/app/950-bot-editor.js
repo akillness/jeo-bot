@@ -135,7 +135,6 @@
     const d = botEditor.draft;
     const act = "bot-edit:";
     clearNode(body);
-    if (!state.isOwner) body.appendChild(el("div", "alert-banner is-warn", t("hostOwnerOnly")));
     const pair = el("div", "form-grid-2");
     pair.appendChild(makeField(t("botEditName"), makeText(act + "name", d.name, 64, "", function (v) { editBot("name", v); })));
     pair.appendChild(makeField(t("botEditDesc"), makeText(act + "description", d.description, 500, "", function (v) { editBot("description", v); })));
@@ -301,7 +300,7 @@
   }
 
   PAGES.botedit = {
-    size: "page", node: "bot-editor", foot: "bot-editor-bar", marks: [],
+    size: "page", node: "bot-editor", foot: "bot-editor-bar", marks: [], looks: true,
     title: function (slug) { return tf("pageBotEdit", { bot: botName(slug) }); },
     // Back to the editor of one bot after the editor of another one was open.
     draw: function (slug) { if (botEditor.slug !== slug) openBotEditor(slug); },

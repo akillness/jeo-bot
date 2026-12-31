@@ -119,9 +119,18 @@
   outline-offset: -1px;
 }
 
+/* One line while nothing is typed: a long hint is cut and does not make the field higher. */
+.composer-input:placeholder-shown {
+  field-sizing: fixed;
+  overflow: hidden;
+}
+
 .composer-input::placeholder {
   color: var(--text-muted);
   opacity: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .composer-round {
