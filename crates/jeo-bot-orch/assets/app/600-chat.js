@@ -401,12 +401,11 @@
     if (answer && !isTestLine(answer, task.bot_slug)) botBubble.appendChild(el("div", "msg-body", answer));
     if (task.state === "failed") {
       botBubble.appendChild(el("strong", "msg-word is-bad", stateWord("stFailed", test)));
+      if (!state.isOwner && noAiKeys(task.error_text)) botBubble.appendChild(buildReason(task.error_text));
+      else if (task.error_text) botBubble.appendChild(makeErrorNote(task.error_text));
       const row = el("div", "msg-buttons");
-      if (task.error_text) {
-        const reason = botBubble.appendChild(buildReason(task.error_text));
-        // "Connect an AI" stands beside "Details".
-        Array.from(reason.children).forEach(function (button) { row.appendChild(button); });
-      }
+      // "Connect an AI" stands beside "Details".
+      Array.from(botBubble.lastChild.children).forEach(function (button) { row.appendChild(button); });
       const details = makeButton("task-details:" + task.id, "btn-ghost btn-xs", t("msgDetails"), function () { openInspector(task.id, details); });
       row.appendChild(details);
       botBubble.appendChild(row);
