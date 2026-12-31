@@ -249,11 +249,28 @@ pub(crate) fn put_route_first(
     mut chosen: ProviderRouteEntry,
 ) {
     chosen.priority = DEFAULT_CHOICE_PRIORITY;
+    renumber_routes(routes);
+    routes.insert(0, chosen);
+}
+
+/// The same for an agent that only changes files: it comes first for that work, and the default for
+/// messages stays, because this one never answers them.
+fn put_coding_route_first(routes: &mut Vec<ProviderRouteEntry>, mut chosen: ProviderRouteEntry) {
+    let default = routes
+        .iter()
+        .position(|r| r.priority == DEFAULT_CHOICE_PRIORITY)
+        .map(|at| routes.remove(at));
+    renumber_routes(routes);
+    routes.splice(0..0, default);
+    chosen.priority = DEFAULT_CHOICE_PRIORITY - 1;
+    routes.insert(0, chosen);
+}
+
+fn renumber_routes(routes: &mut [ProviderRouteEntry]) {
     routes.sort_by_key(|r| r.priority);
     for (pos, r) in routes.iter_mut().enumerate() {
         r.priority = ((pos + 1) as u32).saturating_mul(10);
     }
-    routes.insert(0, chosen);
 }
 
 impl BotOrchestrator {
@@ -1087,6 +1104,7 @@ impl BotOrchestrator {
                 .map(|r| r.model.clone())
         });
 
+        let mut answers_messages = true;
         let (kind, chosen_model, api_cred_entry) = if let Some(agent) =
             CliAgentKind::from_provider_name(&norm)
         {
@@ -1098,6 +1116,7 @@ impl BotOrchestrator {
                         agent.as_str()
                     )));
             }
+            answers_messages = st.is_none_or(|a| a.supports_chat);
             let model = explicit_model
                 .or(existing_route_model)
                 .or_else(|| st.and_then(|a| a.default_model.clone()))
@@ -1221,7 +1240,11 @@ impl BotOrchestrator {
                     }
                     route
                 };
-                put_route_first(&mut cfg.routes, selected);
+                if answers_messages {
+                    put_route_first(&mut cfg.routes, selected);
+                } else {
+                    put_coding_route_first(&mut cfg.routes, selected);
+                }
                 validate_router_config(&cfg).map_err(|e| BotsError::InvalidArg(e.to_string()))?;
                 self.home.save_router_config(&cfg)?;
                 Ok(())
@@ -1779,6 +1802,32 @@ mod tests {
             assert_eq!(default(), None, "{at}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_agent_that_only_changes_files_leaves_the_default_for_messages() {
+        let route = |provider: &str, priority| {
+            let mut r = default_route_for_provider(provider).unwrap();
+            r.priority = priority;
+            r
+        };
+        let order = |routes: &[ProviderRouteEntry]| -> Vec<(String, u32)> {
+            let name = |r: &ProviderRouteEntry| (r.provider.clone(), r.priority);
+            routes.iter().map(name).collect()
+        };
+        let mut routes = vec![
+            route("openai", 1),
+            route("gemini", 30),
+            route("codex-cli", 20),
+        ];
+        put_coding_route_first(&mut routes, route("opencode-cli", 18));
+        let expected = [("opencode-cli", 0), ("openai", 1), ("codex-cli", 10)];
+        for (at, (provider, priority)) in expected.into_iter().enumerate() {
+            assert_eq!(order(&routes)[at], (provider.to_string(), priority));
+        }
+        let mut routes = vec![route("openai", 30)];
+        put_coding_route_first(&mut routes, route("opencode-cli", 18));
+        assert!(routes.iter().all(|r| r.priority != DEFAULT_CHOICE_PRIORITY));
     }
 
     #[test]

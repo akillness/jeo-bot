@@ -291,7 +291,7 @@ One row for each AI, the connected ones first. Press a row to open it.
 - For an AI with a key, choose where the key is: saved in JeoBts, or in an environment variable. Press **Save**. A saved key stays on this computer and is never shown again. **Test** asks the AI once.
 - An AI on this computer, such as Ollama, needs no key. Check its address and press **Save**.
 
-**Use as the default** makes an AI the first choice for all bots that are set to **Automatic**. The others help when it cannot answer. **Use for ...** gives it to the open bot only. **Use all connected AIs** lets JeoBts choose the one that suits the message, and then none of them says **Default**. A new AI does not take over: the one that says **Default** is still asked first. **Remove** asks a second time and says who used that AI.
+**Use as the default** makes an AI the first choice for all bots that are set to **Automatic**. The others help when it cannot answer. **Use for ...** gives it to the open bot only. **Use all connected AIs** lets JeoBts choose the one that suits the message. Then none of them says **Default**, unless there is only one or `jbs setup` has set a fixed order. A new AI does not take over: the one that says **Default** is still asked first. If JeoBts chooses, the new one is one more to choose from. **Remove** asks a second time and says who used that AI.
 
 #### Team Page
 

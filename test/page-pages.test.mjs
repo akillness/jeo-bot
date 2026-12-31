@@ -412,6 +412,11 @@ test("the AI that is asked first is marked as the default", () => {
   state.agents.agents[0].logged_in = false;
   assert.deepEqual(said(), [texts.aiSignIn, texts.aiOn], "signed out, it is asked for nothing");
   state.agents.agents[0].logged_in = true;
+  state.agents.agents.push({ agent: "opencode", provider: "opencode-cli", logged_in: true, installed: true, supports_chat: false });
+  state.router.routes = [{ provider: "opencode-cli", priority: 0, enabled: true }, { provider: "openai", priority: 1, enabled: true }];
+  assert.deepEqual(said().filter((word) => word.includes(texts.aiFirst)).length, 1);
+  assert.equal(page.firstRoute().provider, "openai", "OpenCode only changes files");
+  state.agents.agents.pop();
   state.router.routes = [{ provider: "openai", priority: 30, enabled: true }];
   assert.deepEqual(said(), [texts.aiOn, `${texts.aiOn} · ${texts.aiFirst}`], "there is no other");
   state.router.routes = [];

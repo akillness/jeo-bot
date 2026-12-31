@@ -66,7 +66,10 @@
   /* The one that is asked first, or null when JeoBts takes the one that suits the message: nobody chose
      one of several, or the list is empty. */
   function firstRoute() {
-    const routes = usedRoutes().sort(function (a, b) { return Number(a.priority) - Number(b.priority); });
+    // One that only changes files never answers a message.
+    const routes = usedRoutes().filter(function (r) {
+      return !agentList().some(function (ag) { return ag.provider === r.provider && ag.supports_chat === false; });
+    }).sort(function (a, b) { return Number(a.priority) - Number(b.priority); });
     const alone = routes.every(function (r) { return r.provider === routes[0].provider; });
     return routes.length > 0 && (isChosen(routes[0]) || alone || state.router.strategy === "priority") ? routes[0] : null;
   }
@@ -205,10 +208,10 @@
         makeButton("ai-use:" + name, "btn-primary btn-sm", tf("aiUseFor", { bot: botName(state.selectedBot) }), function () {
           updateBotConfig({ mode: "agent:" + name + "/" + list.value });
         }, !bot),
-        makeButton("ai-default:" + name, "btn-ghost btn-sm", t("aiDefault"), function () {
+        ag.supports_chat === false ? null : makeButton("ai-default:" + name, "btn-ghost btn-sm", t("aiDefault"), function () {
           selectAgentOption({ agent: name, model: list.value, role: "both", default: true });
         }, state.agentsBusy)
-      ]));
+      ].filter(Boolean)));
     } else if (ag.logged_in) body.appendChild(el("p", "form-hint", t("aiNoModels")));
 
     const accounts = Array.isArray(ag.managed_accounts) ? ag.managed_accounts : [];
