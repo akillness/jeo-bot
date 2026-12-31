@@ -40,9 +40,9 @@ function loadWorker(network) {
     handlers[name]({ waitUntil: (promise) => (work = promise) });
     await work;
   };
-  const get = (path, method = "GET", origin = self.location.origin) => {
+  const get = (path, method = "GET", origin = self.location.origin, ids = {}) => {
     let answer;
-    handlers.fetch({ request: { url: origin + path, method }, respondWith: (promise) => (answer = promise) });
+    handlers.fetch({ request: { url: origin + path, method }, respondWith: (promise) => (answer = promise), ...ids });
     return answer;
   };
   return { run, get, stores };
@@ -95,4 +95,24 @@ test("a phone with another account sees the page of JeoBts, not a bare refusal",
   // Without a stored copy the refusal itself is all there is.
   worker.stores.get("jbs-shell-new").delete("/");
   assert.equal((await worker.get("/")).status, 403);
+});
+
+test("a page that was opened from the store gets its script from there too, not the one of a newer version", async () => {
+  let version = "one";
+  let isUp = true;
+  const worker = loadWorker(async (path) => {
+    if (!isUp) throw new TypeError("offline");
+    return page(`${path} ${version}`);
+  });
+  await worker.run("install");
+  const origin = "https://host.example";
+  const open = (id) => worker.get("/", "GET", origin, { clientId: "", resultingClientId: id });
+  const script = (id) => worker.get("/assets/app.js", "GET", origin, { clientId: id, resultingClientId: "" });
+  isUp = false;
+  version = "two";
+  assert.equal((await open("page-1")).body, "net / one");
+  isUp = true;
+  assert.equal((await script("page-1")).body, "net /assets/app.js one");
+  assert.equal((await open("page-2")).body, "net / two");
+  assert.equal((await script("page-2")).body, "net /assets/app.js two");
 });

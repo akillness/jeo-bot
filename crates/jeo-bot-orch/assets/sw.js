@@ -26,11 +26,9 @@ const SHELL = [
   "/assets/art/hello.webp"
 ];
 const NETWORK_WAIT_MS = 5000;
-// The page and its parts are asked for one after the other. When the computer has just let one of
-// them wait, the next one gets this long: a start without the computer must not add up the waits.
-const NEXT_WAIT_MS = 400;
-const SLOW_FOR_MS = 30000;
-let slowAt = 0;
+// The pages that were opened from the store. Their parts come from there too: a page of the version of
+// yesterday with the script of today would not run, and nobody waits a second time for the computer.
+const storedPages = new Set();
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -60,14 +58,14 @@ self.addEventListener("activate", (event) => {
   );
 });
 
-async function fresh(request, path) {
+/* `opens`: the page that this answer becomes. `asks`: the page that wants one of its parts. */
+async function fresh(request, path, opens, asks) {
   const cache = await caches.open(CACHE);
+  const stored = await cache.match(path);
+  if (stored && storedPages.has(asks)) return stored;
   let timer;
   const late = new Promise((resolve) => {
-    timer = setTimeout(() => {
-      slowAt = Date.now();
-      resolve();
-    }, Date.now() - slowAt < SLOW_FOR_MS ? NEXT_WAIT_MS : NETWORK_WAIT_MS);
+    timer = setTimeout(resolve, NETWORK_WAIT_MS);
   });
   const stop = new AbortController();
   const network = fetch(request, { signal: stop.signal });
@@ -75,7 +73,6 @@ async function fresh(request, path) {
   network.catch(() => {});
   try {
     const response = await Promise.race([network, late]);
-    if (response) slowAt = 0;
     // Tunnels answer 502 to 504 while the host is off, and 403 when this device uses an account that
     // may not come in. The stored page says so; a bare answer has not even a button to try again.
     if (response && response.status < 500 && response.status !== 403) return response;
@@ -84,8 +81,8 @@ async function fresh(request, path) {
   } finally {
     clearTimeout(timer);
   }
-  const stored = await cache.match(path);
   if (!stored) return network;
+  if (opens) storedPages.add(opens);
   // A question that hangs would keep a connection that the page needs to try again.
   stop.abort();
   return stored;
@@ -96,5 +93,5 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (request.method !== "GET" || url.origin !== self.location.origin) return;
   if (!SHELL.includes(url.pathname) || url.search) return;
-  event.respondWith(fresh(request, url.pathname));
+  event.respondWith(fresh(request, url.pathname, event.resultingClientId, event.clientId));
 });

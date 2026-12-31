@@ -397,8 +397,10 @@
       dom.authSubtitle.parentNode.insertBefore(signIn.more, dom.authSubtitle.nextSibling);
       signIn.note = el("p", "form-hint");
       signIn.note.id = "pair-no-code";
-      hostingUi.pairCode.setAttribute("aria-describedby", "pair-no-code");
+      // What is wrong with the code stands below the code, not below the name of the device.
+      hostingUi.pairCode.setAttribute("aria-describedby", "pair-error pair-no-code");
       hostingUi.pairForm.insertBefore(signIn.note, hostingUi.pairCode.nextSibling);
+      hostingUi.pairForm.insertBefore(hostingUi.pairError, signIn.note);
     }
     signIn.note.textContent = t("phoneNoCode");
     const sig = [state.lang, screen, signIn.code, signIn.copied, isIos() && isInstalled()].join("|");

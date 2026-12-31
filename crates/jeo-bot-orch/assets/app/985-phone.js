@@ -642,6 +642,8 @@
     const known = new Set(phoneUi.known || []);
     const pair = await askPairCode();
     phoneUi.making = false;
+    // Refused, and said so. Asking again at once would get the same answer.
+    if (!pair) phoneUi.codes = CODES_BY_ITSELF;
     if (pair && phoneView() === "on") phoneUi.pair = Object.assign(pair, { before: known, shownAt: Date.now() });
     redrawPhone();
   }
@@ -780,7 +782,7 @@
     if (!pair) {
       holder.classList.add("is-empty");
       const waits = phoneUi.making || phoneUi.codes < CODES_BY_ITSELF;
-      holder.appendChild(el("p", "form-hint", t(waits ? "phoneMakingCode" : "phoneCodeOver")));
+      if (waits || phoneUi.pair) holder.appendChild(el("p", "form-hint", t(waits ? "phoneMakingCode" : "phoneCodeOver")));
       if (!waits) holder.appendChild(makeButton("phone:code", "btn-primary btn-sm", t("phoneNewCode"), newPhoneCode));
     } else if (pair.qr) holder.appendChild(makeQrSvg(pair.qr, "phoneQrLabel"));
     else holder.remove();

@@ -114,6 +114,19 @@ test("phone access is only switched on by a press, and goes on after the page of
   assert.equal(starts, 1);
 });
 
+test("a pairing code that the server refuses is not asked for again by itself", async () => {
+  let asked = 0;
+  const phoneUi = { codes: 0, pair: null, making: false, fresh: true, known: [], data: {} };
+  const { page } = pageParts(["tendPhoneCode", "makePhoneCode"], {
+    phoneUi, hostingUi: {}, CODES_BY_ITSELF: pageConst("CODES_BY_ITSELF"), phoneView: () => "on", isPhoneWatched: () => true,
+    askPairCode: async () => { asked += 1; return null; }, redrawPhone: () => page.tendPhoneCode()
+  });
+  page.tendPhoneCode();
+  for (let i = 0; i < 40; i += 1) await null;
+  assert.equal(asked, 1);
+  assert.equal(phoneUi.making, false);
+});
+
 test("a phone that is connected does not use up a code, another one uses it once", async () => {
   const world = (known) => {
     const sent = [];
