@@ -73,12 +73,40 @@
   .start-step .btn { grid-column: 2; justify-self: start; }
 }
 
+/* The bot that a page for experts is about */
+.ev-bot .team-field { max-width: 360px; }
+
+.jev-mode-card .jev-mode-segmented,
+.jev-mode-card .facts { flex: 1 1 100%; }
+
+.jev-mode-card .jev-mode-btn {
+  flex: 1 1 0;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.jev-mode-means {
+  flex: 1 1 100%;
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.jev-numbers { padding: 4px 0 16px; }
+
 /* Numbers */
 .kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(156px, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 10px;
 }
+
+/* The last row is filled too, however many there are. */
+.kpi-grid > .stat-card { flex: 1 1 92px; }
+
+.kpi-grid > .stat-card:first-child:nth-last-child(4),
+.kpi-grid > .stat-card:first-child:nth-last-child(4) ~ .stat-card { flex-basis: 120px; }
 
 .hero-grid {
   display: grid;
@@ -89,8 +117,8 @@
 .stat-card {
   background: var(--bg-surface);
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: 13px 15px;
+  border-radius: 16px;
+  padding: 12px 14px;
   box-shadow: var(--shadow-card);
   display: flex;
   flex-direction: column;
@@ -125,7 +153,6 @@
 }
 
 .stat-card-value {
-  font-family: var(--font-mono);
   font-size: 21px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
@@ -175,7 +202,6 @@
 }
 
 .metric-bar-val {
-  font-family: var(--font-mono);
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   color: var(--text);
@@ -241,6 +267,8 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 7px;
+  flex: 1 1 160px;
+  min-width: 0;
 }
 
 .snapshot-version {
@@ -337,9 +365,9 @@
   width: 40px;
   height: 40px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--confirm-border);
-  background: var(--confirm-soft);
-  color: var(--confirm);
+  border: 1px solid var(--border);
+  background: var(--bg-muted);
+  color: var(--text-secondary);
   flex-shrink: 0;
 }
 
@@ -349,17 +377,11 @@
   color: var(--ok);
 }
 
-.cua-hero-title {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 700;
-  color: var(--text);
-}
-
 .cua-hero-desc {
-  margin: 2px 0 0;
-  font-size: 12.5px;
-  color: var(--text-muted);
+  margin: 0;
+  align-self: center;
+  font-size: 13.5px;
+  color: var(--text);
 }
 
 .audit-list {

@@ -1,4 +1,65 @@
-  /* Evolve API Actions */
+  /* --- What the pages for experts know: of the bot of the chat, or of the one chosen on such a page --- */
+  /* Choosing a bot there does not open its chat. The choice ends when the page is opened again
+     or when another chat is opened. */
+  const evolvePick = { bot: "", base: "", data: null, error: "", loading: false, at: 0, seq: 0 };
+  let evolveError = "";
+
+  function isPicked() {
+    return evolvePick.bot !== "" && evolvePick.base === state.selectedBot && evolvePick.bot !== state.selectedBot;
+  }
+
+  function evolveBot() {
+    return isPicked() ? evolvePick.bot : (state.selectedBot || safeStr(state.evolve && state.evolve.bot));
+  }
+
+  function evolveShown() {
+    return isPicked() ? evolvePick.data : state.evolve;
+  }
+
+  function isEvolveLoading() {
+    return isPicked() ? evolvePick.loading : Boolean(state.evolveInFlight);
+  }
+
+  function evolveTrouble() {
+    if (isPicked()) return evolvePick.error;
+    return state.evolve && state.evolve.error ? safeStr(state.evolve.error) : evolveError;
+  }
+
+  function openEvolve() {
+    evolvePick.bot = "";
+    loadEvolveOverview();
+  }
+
+  function showEvolveOf(slug) {
+    Object.assign(evolvePick, { bot: slug, base: state.selectedBot, data: null, error: "", at: 0 });
+    state.pendingRollbackConfirmKey = null;
+    scheduleRender({ skills: true, ontology: true, cua: true });
+    if (isPicked()) loadPick();
+    else loadEvolveOverview();
+  }
+
+  async function loadPick() {
+    const seq = evolvePick.seq += 1;
+    evolvePick.loading = true;
+    const res = await apiFetch("/api/ui/evolve/overview?bot=" + encodeURIComponent(evolvePick.bot));
+    if (seq !== evolvePick.seq) return;
+    evolvePick.loading = false;
+    evolvePick.at = Date.now();
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    evolvePick.error = res.ok ? "" : extractErrMsg(res.data, res.status);
+    if (res.ok) evolvePick.data = res.data;
+    scheduleRender({ skills: true, ontology: true, cua: true });
+  }
+
+  /* The live data is only about the bot of the chat, so the other one is asked again when something happens. */
+  function keepPickFresh() {
+    if (isPicked() && !evolvePick.loading && Date.now() - evolvePick.at > STALE_AFTER_MS) loadPick();
+  }
+
+  function loadEvolveAgain() {
+    return isPicked() ? loadPick() : loadEvolveOverview({ force: true });
+  }
+
   async function loadEvolveOverview(opts) {
     const force = Boolean(opts && opts.force);
     const targetBot = state.selectedBot;
@@ -16,12 +77,14 @@
       if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
       if (!res.ok) {
         state.evolve = null;
+        evolveError = extractErrMsg(res.data, res.status);
         scheduleRender({ sidebar: true, topbar: true, jev: true, skills: true, ontology: true, cua: true });
         showToast(extractErrMsg(res.data, res.status), "error");
         return;
       }
       if (targetBot && res.data && res.data.bot && res.data.bot !== targetBot) return;
       state.evolve = res.data;
+      evolveError = "";
       state.lastEvolveAt = Date.now();
       scheduleRender({ sidebar: true, topbar: true, jev: true, skills: true, ontology: true, cua: true });
     })();
@@ -41,7 +104,7 @@
     if (!state.evolveOwnerChecks.get(key)) { showToast(t("evolveOwnerConfirmRequired"), "warn"); return; }
     if (state.evolveBusy.has(key)) return;
     state.evolveBusy.add(key);
-    renderSkillsView(state.evolve);
+    renderSkillsView();
     let res = null;
     try {
       res = await apiFetch("/api/ui/evolve/skills/decision", {
@@ -52,17 +115,17 @@
       state.evolveBusy.delete(key);
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderSkillsView(state.evolve); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderSkillsView(); return; }
     state.evolveOwnerChecks.delete(key);
-    showToast(t("evolveToastSkillDone") + skillName + " (" + action + ")", "success");
-    await loadEvolveOverview({ force: true });
+    showToast(t("evolveToastSkillDone") + skillName + " (" + t({ approve: "evolveApprove", reject: "evolveReject" }[action] || "evolveDefer") + ")", "success");
+    await loadEvolveAgain();
   }
 
   async function submitSkillRestore(botSlug, batchId, expectedSha, key) {
     if (!state.evolveOwnerChecks.get(key)) { showToast(t("evolveOwnerConfirmRequired"), "warn"); return; }
     if (state.evolveBusy.has(key)) return;
     state.evolveBusy.add(key);
-    renderSkillsView(state.evolve);
+    renderSkillsView();
     let res = null;
     try {
       res = await apiFetch("/api/ui/evolve/skills/restore", {
@@ -73,16 +136,16 @@
       state.evolveBusy.delete(key);
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderSkillsView(state.evolve); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderSkillsView(); return; }
     state.evolveOwnerChecks.delete(key);
     showToast(t("evolveToastRestored") + batchId, "success");
-    await loadEvolveOverview({ force: true });
+    await loadEvolveAgain();
   }
 
   async function submitOntologyRollback(botSlug, version, key) {
     if (state.evolveBusy.has(key)) return;
     state.evolveBusy.add(key);
-    renderOntologyView(state.evolve);
+    renderOntologyView();
     let res = null;
     try {
       res = await apiFetch("/api/ui/evolve/ontology/rollback", { method: "POST", body: { bot: botSlug, version: version } });
@@ -91,8 +154,8 @@
       state.pendingRollbackConfirmKey = null;
     }
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
-    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderOntologyView(state.evolve); return; }
+    if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); renderOntologyView(); return; }
     showToast(t("evolveToastRollback") + version, "success");
-    await loadEvolveOverview({ force: true });
+    await loadEvolveAgain();
   }
 

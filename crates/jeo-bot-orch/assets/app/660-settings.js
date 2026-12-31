@@ -1,94 +1,9 @@
-  /* --- Pages "settings", "look" and "status" --- */
-  const SETTINGS_I18N = {
-    en: {
-      setExperts: "For experts",
-      setAiNone: "No AI yet",
-      setAiOne: "{name} is connected",
-      setAiMany: "{name} and {n} more",
-      setTeamOn: "On · {bot} leads {n} bots",
-      setTeamOnOne: "On · {bot} leads 1 bot",
-      setOff: "Off",
-      setOn: "On",
-      setNone: "None",
-      setConnected: "{n} connected",
-      setCannot: "{n} cannot answer yet",
-      setRunning: "Running",
-      setWatching: "Only watching",
-      setTest: "Test mode",
-      setWaits: "{n} waits for you",
-      setQuiet: "Nothing waits",
-      setFine: "No problems",
-      setLookAt: "Needs a look",
-      setShadow: "Shadow",
-      setAdvisory: "Advisory",
-      setEnforce: "Enforce",
-      loadAgain: "Load again",
-      lookTheme: "Colours",
-      lookLayout: "Layout",
-      lookLang: "Language",
-      lookWide: "Roomy",
-      lookTight: "Compact",
-      langToggle: "한국어로 바꾸기",
-      langNow: "English",
-      keysTitle: "Keys",
-      keysNote: "They work while no field is being written in.",
-      keyList: "The list of chats",
-      keyField: "Back to the conversation",
-      keyBack: "One step back",
-      keySend: "Send",
-      keyLine: "New line",
-      keyEnter: "Enter",
-      keyShiftEnter: "Shift + Enter"
-    },
-    ko: {
-      setExperts: "전문가용",
-      setAiNone: "아직 AI가 없음",
-      setAiOne: "{name} 연결됨",
-      setAiMany: "{name} 외 {n}개",
-      setTeamOn: "켜짐 · 대표 {bot}, 봇 {n}개",
-      setTeamOnOne: "켜짐 · 대표 {bot}, 봇 1개",
-      setOff: "꺼짐",
-      setOn: "켜짐",
-      setNone: "없음",
-      setConnected: "{n}개 연결됨",
-      setCannot: "{n}개가 아직 답할 수 없음",
-      setRunning: "실행 중",
-      setWatching: "보기만 함",
-      setTest: "시험 모드",
-      setWaits: "확인할 일 {n}건",
-      setQuiet: "확인할 일 없음",
-      setFine: "문제 없음",
-      setLookAt: "확인 필요",
-      setShadow: "관찰만",
-      setAdvisory: "의견만",
-      setEnforce: "적용",
-      loadAgain: "다시 불러오기",
-      lookTheme: "색",
-      lookLayout: "간격",
-      lookLang: "언어",
-      lookWide: "넓게",
-      lookTight: "좁게",
-      langToggle: "Switch to English",
-      langNow: "한국어",
-      keysTitle: "단축키",
-      keysNote: "입력란에 글을 쓰고 있지 않을 때 작동합니다.",
-      keyList: "대화 목록",
-      keyField: "대화로 돌아가기",
-      keyBack: "한 단계 뒤로",
-      keySend: "보내기",
-      keyLine: "줄 바꿈",
-      keyEnter: "Enter",
-      keyShiftEnter: "Shift + Enter"
-    }
-  };
-  Object.assign(I18N.en, SETTINGS_I18N.en);
-  Object.assign(I18N.ko, SETTINGS_I18N.ko);
-
-  /* --- One row each: name, state in words, arrow --- */
+  /* --- Page "settings": one row each with name, state in words and arrow ---
+     What the server has not told yet is not said: an empty state, and never "off" or "none". */
   function aiState() {
-    const agents = state.agents && Array.isArray(state.agents.agents) ? state.agents.agents : [];
-    const names = agents.filter(function (a) { return a && a.logged_in; }).map(function (a) { return safeStr(a.display_name || a.agent); })
-      .concat(state.apiProviders.filter(function (p) { return p && p.available; }).map(function (p) { return safeStr(p.display_name || p.provider); }));
+    if (state.providersVaultError) return t("setLookAt");
+    if (!state.agents) return "";
+    const names = connectedAis();
     if (names.length === 0) return t("setAiNone");
     return names.length === 1 ? tf("setAiOne", { name: names[0] }) : tf("setAiMany", { name: names[0], n: names.length - 1 });
   }
@@ -96,7 +11,8 @@
   function teamState() {
     if (isTeamDirty()) return t("notSaved");
     const live = teamUi.live;
-    if (!live || !live.enabled) return t("setOff");
+    if (!live) return "";
+    if (!live.enabled) return t("setOff");
     const n = teamUi.base ? teamUi.base.workers.length : 0;
     if (n === 0) return t("setOn");
     return tf(n === 1 ? "setTeamOnOne" : "setTeamOn", { bot: botName(live.host_slug), n: n });
@@ -109,7 +25,8 @@
   }
 
   function runState() {
-    const ex = state.executor || {};
+    const ex = state.executor;
+    if (!ex) return "";
     return t(!ex.enabled ? "setWatching" : (ex.dry_run ? "setTest" : "setRunning"));
   }
 
@@ -125,8 +42,10 @@
   }
 
   function jevState(evolve) {
-    const mode = safeStr(evolve.jev && evolve.jev.mode) || "off";
-    return { off: t("setOff"), shadow: t("setShadow"), advisory: t("setAdvisory"), enforce: t("setEnforce") }[mode] || mode;
+    const jev = evolve.jev || {};
+    if (jev.config_error) return t("setLookAt");
+    const mode = jevModeName(safeStr(jev.mode));
+    return jevExceptions(jev).length > 0 ? tf("setJevExcept", { mode: mode }) : mode;
   }
 
   function lookState() {
@@ -134,31 +53,54 @@
     return theme + " · " + t("langNow");
   }
 
+  /* The last value says whether the owner has something to do there. */
   function renderSettings() {
     const evolve = state.evolve && !state.evolve.error ? state.evolve : null;
+    const waiting = evolve ? skillState(evolve) : "";
+    const memory = evolve ? memoryState(evolve) : "";
+    const jev = evolve ? jevState(evolve) : "";
     [
-      ["nav-jev-state", aiState()],
-      ["nav-team-state", teamState()],
-      ["nav-channels-state", channelState()],
+      ["nav-jev-state", aiState(), Boolean(state.providersVaultError || state.agents) && connectedAis().length === 0],
+      ["nav-team-state", teamState(), isTeamDirty()],
+      ["nav-channels-state", channelState(), state.channels.some(function (ch) { return !isChannelConnected(ch); })],
       ["nav-look-state", lookState()],
       ["nav-status-state", runState()],
-      ["nav-skills-state", evolve ? skillState(evolve) : ""],
-      ["nav-ontology-state", evolve ? memoryState(evolve) : ""],
+      ["nav-skills-state", waiting, waiting !== "" && waiting !== t("setQuiet")],
+      ["nav-ontology-state", memory, memory === t("setLookAt")],
       ["nav-cua-state", evolve ? t(evolve.cua && evolve.cua.enabled ? "setOn" : "setOff") : ""],
-      ["nav-jev-mode-state", evolve ? jevState(evolve) : ""]
+      ["nav-jev-mode-state", jev, jev === t("setLookAt")]
     ].forEach(function (row) {
       const box = byId(row[0]);
       if (box.textContent !== row[1]) box.textContent = row[1];
+      box.classList.toggle("is-todo", Boolean(row[2]));
     });
   }
 
-  /* --- Look and language --- */
+  /* --- Page "look" --- */
   function hasMouse() {
     return Boolean(window.matchMedia) && window.matchMedia("(hover: hover) and (pointer: fine)").matches;
   }
 
+  /* Two choices side by side, like the colours above them. */
+  function renderDensity() {
+    const box = byId("density-segmented");
+    reconcileChildren(box, [["framed", "lookWide"], ["compact", "lookTight"]], function (choice) { return choice[0]; }, function (choice) {
+      return t(choice[1]) + (state.designMode === choice[0]);
+    }, function (choice) {
+      const active = state.designMode === choice[0];
+      const button = makeButton("density:" + choice[0], "", t(choice[1]), function () {
+        applyDesignMode(choice[0], true);
+        renderDensity();
+      });
+      button.className = "theme-seg-btn" + (active ? " is-active" : "");
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+      return button;
+    });
+  }
+
   /* The keys, only where there is a keyboard to press them. */
   function renderLook() {
+    renderDensity();
     const box = dom.keyList;
     box.hidden = !hasMouse();
     if (box.hidden || renderedSigs.get(box) === state.lang) return;
@@ -182,6 +124,27 @@
     box.appendChild(list);
   }
 
+  /* --- Page "status" --- */
+  function linkText() {
+    if (state.sseStatus === "live") return t("stLive");
+    return t(state.sseStatus === "connecting" ? "stLinking" : "stLost");
+  }
+
+  function renderStatus() {
+    const orch = state.orch || {};
+    const place = safeStr(orch.resolved || orch.configured || "headless");
+    const listening = state.channels.filter(function (ch) { return ch.listener && ch.listener.running; }).length;
+    const rows = [
+      [t("stLink"), linkText()],
+      [t("stNow"), String((state.executor && state.executor.in_flight) || 0)],
+      [t("stBots"), String(state.bots.length)],
+      [t("stGroups"), String(state.rooms.length)],
+      [t("stChannels"), state.channels.length === 0 ? t("setNone") : tf("stOf", { a: listening, n: state.channels.length })],
+      [t("stPlace"), place === "headless" ? t("stQuietPlace") : place]
+    ];
+    reconcileChildren(dom.sessionsKpiBar, [rows], function () { return "facts"; }, function (item) { return JSON.stringify(item); }, makeFacts);
+  }
+
   PAGES.settings = {
     size: "page", node: "pg-settings", marks: ["sidebar", "channels", "team", "jev", "skills", "ontology", "cua"],
     title: function () { return t("navSettings"); },
@@ -199,15 +162,25 @@
   };
 
   PAGES.status = {
-    size: "page", node: "pg-status", marks: ["sessions", "sidebar"],
+    size: "page", node: "pg-status", marks: ["sessions", "sidebar", "channels"],
     title: function () { return t("pageStatus"); },
     open: function () { loadOrch(); },
-    draw: renderKpiTiles
+    draw: renderStatus
   };
 
   /* Read everything anew from the server. */
   async function loadAllAgain() {
     if (!state.authenticated) return;
+    dom.globalRefreshBtn.disabled = true;
+    try {
+      await loadEverything();
+    } finally {
+      dom.globalRefreshBtn.disabled = false;
+      if (isPage("status")) focusAction("load-again");
+    }
+  }
+
+  async function loadEverything() {
     const res = await apiFetch("/api/ui/state");
     if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
     if (res.ok && res.data) {
@@ -229,10 +202,12 @@
         applyThemeMode(this.getAttribute("data-theme-mode"), true);
       });
     });
-    // Design mode toggle (framed | compact)
-    dom.designToggle.addEventListener("click", function () {
-      applyDesignMode(state.designMode === "compact" ? "framed" : "compact", true);
-    });
+    const density = el("div", "theme-segmented");
+    density.id = "density-segmented";
+    density.setAttribute("role", "group");
+    density.setAttribute("aria-labelledby", dom.lookDensityLabel.id);
+    dom.designToggle.parentNode.insertBefore(density, dom.designToggle);
+    dom.designToggle.hidden = true;
     dom.langToggle.addEventListener("click", function () {
       state.lang = state.lang === "en" ? "ko" : "en";
       safeStorageSet(STORAGE_LANG_KEY, state.lang);
@@ -241,6 +216,9 @@
       renderAll(false);
       renderAgentsSection({ forceAll: true });
     });
+    // What could not be drawn while a field of an AI was in use can be drawn now.
+    dom.agentsRouterSection.addEventListener("focusout", function (e) { if (isEditableElement(e.target)) flushHeldCards(); });
+    dom.globalRefreshBtn.setAttribute("data-action", "load-again");
     dom.globalRefreshBtn.addEventListener("click", loadAllAgain);
   }
 

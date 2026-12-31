@@ -48,7 +48,6 @@
     state.designMode = next;
     document.documentElement.setAttribute("data-design", next);
     if (persist) safeStorageSet(STORAGE_DESIGN_KEY, next);
-    dom.designToggleLabel.textContent = t(next === "compact" ? "lookTight" : "lookWide");
   }
 
   function initDesignMode() {
@@ -71,7 +70,7 @@
     ["custom-pinned-input", "ariaCustomPinned"],
     ["bot-create-name", "botNamePlaceholder"], ["bot-create-slug", "botSlugPlaceholder"], ["bot-create-desc", "botDescPlaceholder"],
     ["bot-create-provider", "botProviderPlaceholder"], ["bot-create-model", "botModelPlaceholder"],
-    ["tasks-kpi-bar", "ariaTaskFilter"], ["tasks-confirm-section", "needsConfirmTitle"], ["send-btn", "send"]
+    ["tasks-kpi-bar", "ariaTaskFilter"], ["tasks-confirm-section", "actWaits"], ["send-btn", "send"]
   ];
   /* Buttons that are only a picture: the name is shown to the mouse too. */
   const ICON_LABELS = [
@@ -138,10 +137,8 @@
     dom.themeOptLight.textContent = t("themeLight");
     dom.themeOptDark.textContent = t("themeDark");
     dom.themeOptSystem.textContent = t("themeAuto");
-    dom.designToggleLabel.textContent = t(state.designMode === "compact" ? "lookTight" : "lookWide");
     dom.langToggle.textContent = t("langToggle");
     dom.logoutLabel.textContent = t("signOut");
-    dom.detailEmpty.textContent = t("detailEmpty");
     dom.globalRefreshLabel.textContent = t("loadAgain");
     dom.scTitleLabel.textContent = t("scTitle");
     dom.scThreadLabel.textContent = t("scThread");
@@ -184,7 +181,7 @@
     dom.resetChatBtn.textContent = t("resetChat");
     dom.composerOptionsToggle.textContent = state.composerOptionsOpen ? t("chatOptionsHide") : t("chatOptionsToggle");
     dom.taskSearchInput.setAttribute("placeholder", t("searchPlaceholder"));
-    dom.confirmSectionTitle.textContent = t("needsConfirmTitle");
+    dom.confirmSectionTitle.textContent = t("actWaits");
     updateSseBadge(state.sseStatus);
     updateExecutorUi();
     syncComposerRoleUi();
@@ -197,7 +194,9 @@
 
   /* What the live connection is doing. Only a loss that lasts is worth a line. */
   function updateSseBadge(status) {
+    const changed = state.sseStatus !== status;
     state.sseStatus = status;
+    if (changed && isPage("status")) { state.dirty.page = true; scheduleRender({}); }
     setConnection(status === "reconnecting" || status === "disconnected" ? "lost" : "");
   }
 
@@ -212,6 +211,7 @@
     dom.dryRunCheckbox.disabled = Boolean(ex.dry_run);
     dom.dryRunWrap.classList.toggle("is-forced", Boolean(ex.dry_run));
     dom.dryRunLabel.textContent = t(ex.dry_run ? "plusTestFixed" : "plusTest");
+    if (isPage("status")) { state.dirty.page = true; scheduleRender({}); }
     setConnection();
   }
 
