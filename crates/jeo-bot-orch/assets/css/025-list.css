@@ -54,10 +54,22 @@
 
 .list-filters {
   display: flex;
-  gap: 6px;
+  gap: 1px;
   margin: 0 12px 8px;
-  overflow-x: auto;
   flex-shrink: 0;
+}
+
+/* All five stand in one line. */
+.list-filters .filter-tab-btn {
+  flex: 1 1 auto;
+  justify-content: center;
+  padding-inline: 4px;
+  border-color: transparent;
+  font-size: 12.5px;
+}
+
+.list-filters .filter-tab-btn:not(.is-active) {
+  background: none;
 }
 
 .list-scroll {
@@ -258,6 +270,21 @@
   flex-shrink: 0;
 }
 
+/* An answer that was not seen yet */
+.chat-row-dot {
+  width: 10px;
+  height: 10px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.chat-row.is-new .chat-row-text {
+  font-weight: 600;
+  color: var(--text);
+}
+
 .chat-list-empty {
   display: flex;
   flex-direction: column;
@@ -270,8 +297,8 @@
 
 /* Beside the list there is the same picture and the same button, only bigger. */
 @media (min-width: 1024px) {
-  .chat-list-empty .page-art,
-  .chat-list-empty .btn {
+  .chat-list-empty.is-start .page-art,
+  .chat-list-empty.is-start .btn {
     display: none;
   }
 }
@@ -334,6 +361,14 @@
   text-align: center;
 }
 
+.about-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
 .about-name {
   font-size: 19px;
 }
@@ -389,5 +424,23 @@
   .list-foot-row {
     min-height: 46px;
     font-size: 16px;
+  }
+
+  .list-filters {
+    margin-inline: 14px;
+  }
+
+  .list-filters .filter-tab-btn {
+    font-size: 14px;
+  }
+
+  .name-line .btn,
+  .fold-body .btn,
+  .member-chip {
+    min-height: 44px;
+  }
+
+  .team-field.is-inline .text-input {
+    min-height: 44px;
   }
 }
