@@ -65,7 +65,8 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 9px;
+  min-height: 32px;
+  padding: 3px 11px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border);
   background: var(--bg-surface-2);
@@ -110,7 +111,7 @@
 /* An open message box is tall on a phone. It scrolls before the answers leave the screen. */
 .inline-confirm-banner:not([hidden]) ~ .composer-dock {
   flex: 0 10 auto;
-  min-height: 88px;
+  min-height: calc(62px + env(safe-area-inset-bottom));
   overflow-y: auto;
 }
 
@@ -382,7 +383,6 @@
   color: var(--text-secondary);
   cursor: pointer;
   user-select: none;
-  white-space: nowrap;
 }
 
 .checkbox-label input[type="checkbox"] {
@@ -561,7 +561,7 @@
 .confirm-choice-btn.is-neutral-choice:hover:not(:disabled) {
   border-color: var(--border-active);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-on-soft);
 }
 
 .confirm-choice-btn.is-danger-choice {

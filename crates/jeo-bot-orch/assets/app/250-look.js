@@ -65,10 +65,10 @@
 
   /* Names for screen readers in the markup: element id and text. */
   const ARIA_LABELS = [
-    ["list-search", "listSearch"], ["theme-segmented", "ariaTheme"], ["design-toggle", "ariaDensity"], ["lang-toggle", "ariaLang"],
+    ["list-search", "listSearch"], ["theme-segmented", "ariaTheme"],
     ["global-refresh-btn", "loadAgain"], ["sessions-filter-bar", "ariaSessionFilter"], ["cc-kind-tabs", "ariaChannelKind"],
     ["chat-session-select", "ariaOpenChat"], ["composer-role-switch", "roleSwitchAria"], ["composer-parent-clear", "parentClearAria"],
-    ["mode-select", "ariaMode"], ["custom-pinned-input", "ariaCustomPinned"], ["thinking-select", "ariaThinking"],
+    ["custom-pinned-input", "ariaCustomPinned"],
     ["tasks-kpi-bar", "ariaTaskFilter"], ["tasks-confirm-section", "needsConfirmTitle"], ["send-btn", "send"]
   ];
   /* Buttons that are only a picture: the name is shown to the mouse too. */
@@ -87,7 +87,6 @@
     ARIA_LABELS.concat(ICON_LABELS).forEach(function (item) { byId(item[0]).setAttribute("aria-label", t(item[1])); });
     ICON_LABELS.forEach(function (item) { byId(item[0]).setAttribute("title", t(item[1])); });
     byId("chat-session-select-label").textContent = t("ariaOpenChat");
-    byId("prompt-input-label").textContent = t("secPrompt");
     byId("task-search-label").textContent = t("ariaSearchTasks");
     NAV_LABELS.forEach(function (item) {
       const btn = byId(item[0]);

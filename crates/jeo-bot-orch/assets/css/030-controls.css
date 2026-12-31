@@ -99,6 +99,18 @@
   border-color: var(--border-strong);
 }
 
+.text-input::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}
+
+/* Such as everything a paired device may only read. */
+.text-input:disabled,
+.select-input:disabled {
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+}
+
 .search-input {
   flex: 1 1 200px;
   min-width: 0;
@@ -164,7 +176,7 @@ input[role="switch"]:disabled {
 .badge-bot {
   background: var(--accent-soft);
   border: 1px solid rgba(37, 99, 235, 0.25);
-  color: var(--accent);
+  color: var(--accent-on-soft);
 }
 
 .badge-live {
@@ -176,7 +188,7 @@ input[role="switch"]:disabled {
 .badge-dry {
   background: var(--accent-soft);
   border: 1px solid rgba(37, 99, 235, 0.25);
-  color: var(--accent);
+  color: var(--accent-on-soft);
 }
 
 .badge-neutral {
@@ -211,7 +223,7 @@ input[role="switch"]:disabled {
 
 .kind-badge.is-direct {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-on-soft);
   border-color: rgba(37, 99, 235, 0.25);
 }
 
@@ -258,7 +270,7 @@ input[role="switch"]:disabled {
 .status-running,
 .status-active {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-on-soft);
 }
 
 .status-needs_confirm,
@@ -296,7 +308,7 @@ input[role="switch"]:disabled {
 }
 
 .meta-pill.is-bot {
-  color: var(--accent);
+  color: var(--accent-on-soft);
   border-color: rgba(37, 99, 235, 0.25);
   background: var(--accent-soft);
 }

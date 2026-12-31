@@ -12,6 +12,8 @@
     const chat = chatInfo(key);
     const name = chat ? chat.name : t("title");
     if (dom.topbarTitle.textContent !== name) dom.topbarTitle.textContent = name;
+    // The name on top is a button. For a screen reader the conversation has a heading as well.
+    if (dom.chatHeading.textContent !== name) dom.chatHeading.textContent = name;
     const face = JSON.stringify([chat && chat.kind, chat && chat.row, chat ? chat.faces.map(function (slug) { return [slug, (findBot(slug) || {}).avatar, botName(slug)]; }) : []]);
     if (renderedSigs.get(dom.chatFace) !== face) {
       renderedSigs.set(dom.chatFace, face);

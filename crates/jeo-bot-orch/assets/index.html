@@ -125,6 +125,7 @@
       <div id="connection-line" class="connection-line" role="status" hidden></div>
 
       <section id="view-chat" class="view-chat" aria-labelledby="topbar-title">
+        <h2 id="chat-heading" class="sr-only"></h2>
         <div id="room-status-bar" class="room-status-bar" hidden></div>
         <div id="chat-confirm-banner" class="inline-confirm-banner" hidden></div>
 
@@ -192,7 +193,7 @@
             <label id="label-mode-select" class="field-label" for="mode-select">Model</label>
             <span id="plus-model-info" class="info-slot"></span>
           </div>
-          <select id="mode-select" class="select-input mode-select" aria-label="Execution mode and model"></select>
+          <select id="mode-select" class="select-input mode-select"></select>
           <div id="custom-pinned-wrap" class="custom-pinned-wrap" hidden>
             <input
               id="custom-pinned-input"
@@ -213,7 +214,7 @@
             <label id="label-thinking-select" class="field-label" for="thinking-select">Thinking time</label>
             <span class="info-slot" data-tip="tipThink" data-name="plusThink" data-for="thinking-select"></span>
           </div>
-          <select id="thinking-select" class="select-input thinking-select" aria-label="Thinking level"></select>
+          <select id="thinking-select" class="select-input thinking-select"></select>
           <div id="plus-think-slot" class="plus-slot"></div>
         </div>
         <p id="plus-next-title" class="menu-group-title">Only for the next message</p>
@@ -588,13 +589,13 @@
         </div>
         <div class="look-row">
           <span id="look-density-label" class="field-label">Layout</span>
-          <button id="design-toggle" class="btn btn-ghost" type="button" aria-label="Toggle layout density">
+          <button id="design-toggle" class="btn btn-ghost" type="button" aria-labelledby="look-density-label design-toggle-label">
             <span id="design-toggle-label">Framed</span>
           </button>
         </div>
         <div class="look-row">
           <span id="look-lang-label" class="field-label">Language</span>
-          <button id="lang-toggle" class="btn btn-ghost" type="button" aria-label="Switch language">KO</button>
+          <button id="lang-toggle" class="btn btn-ghost" type="button" aria-labelledby="look-lang-label lang-toggle">KO</button>
         </div>
         <div id="key-list" class="key-list"></div>
       </div>

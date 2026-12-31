@@ -19,11 +19,14 @@
     dom.requireConfirmWrap.hidden = isRoom || isCoding;
     if (isCoding) syncCodingWorkspaceDefault();
     const readOnly = Boolean(sess && sess.status === "archived");
-    const bot = botName(state.selectedBot);
-    dom.promptInput.setAttribute("placeholder", readOnly ? t("sessionArchivedReadOnly")
+    const hint = readOnly ? t("sessionArchivedReadOnly")
       : isRoom ? t("fieldGroup")
         : isCoding ? t("fieldFiles")
-          : tf(chat && chat.kind === "channel" ? "fieldChannel" : "fieldBot", { bot: bot }));
+          : !findBot(state.selectedBot) ? t("fieldNobody")
+            : tf(chat && chat.kind === "channel" ? "fieldChannel" : "fieldBot", { bot: botName(state.selectedBot) });
+    dom.promptInput.setAttribute("placeholder", hint);
+    dom.promptInputLabel.textContent = hint;
+    fitPromptInput();
     dom.promptInput.readOnly = readOnly;
     dom.sendBtn.disabled = readOnly || state.composerBusy;
     setSendButton(isCoding ? "sendStart" : "send");

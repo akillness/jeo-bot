@@ -7,7 +7,7 @@ test("in a channel session, posting and asking the bot are two different buttons
   const calls = [];
   const note = (name) => (...args) => { calls.push([name, ...args]); return true; };
   const dom = { promptInput: new FakeNode("textarea"), roleChatBtn: { click: note("chat role") } };
-  const state = { bots: [], rooms: [{ id: "r1", members: ["nubi", "tok"] }], sessionDrafts: {}, thinkingLevels: [], composerRole: "coding", lang: "en" };
+  const state = { isOwner: true, bots: [], rooms: [{ id: "r1", members: ["nubi", "tok"] }], sessionDrafts: {}, thinkingLevels: [], composerRole: "coding", lang: "en" };
   const { page, texts } = pageParts([...BASICS, "buildSessionCard", "askInSession", "getRoomById", "roomCallExample", "atBot"], {
     state, dom, DEFAULT_THINKING: [],
     dispatchSession: note("dispatch"), openSessionInChat: note("open"), showToast: note("toast")
@@ -58,7 +58,32 @@ test("in a channel session, posting and asking the bot are two different buttons
   enter(talk);
   assert.deepEqual(calls, [["dispatch", 8, "hello", "send"]], "there Enter still sends");
 
+  state.isOwner = false;
+  const phone = page.buildSessionCard({ id: 7, kind: "slack", title: "news", bot_slug: "jeo" });
+  assert.deepEqual(["ask", "dispatch", "poll"].map((name) => Boolean(phone.action(`session-${name}:7`))), [true, false, false], "a paired device never speaks in a channel");
+
   // Only the short name calls a bot, so the field shows one.
   const room = page.buildSessionCard({ id: 9, kind: "room", title: "war room", room_id: "r1" });
   assert.ok(room.all((n) => /@nubi/.test(n.placeholder))[0]);
+});
+
+test("the message field says to whom it goes, also to a screen reader", () => {
+  for (const lang of ["en", "ko"]) {
+    const dom = new Proxy({}, { get: (all, name) => (all[name] ??= new FakeNode("div")) });
+    const state = { composerRole: "chat", selectedBot: "", activeRoomDetail: null, roomDetailLoadingId: null };
+    let chat = null;
+    const { page, texts } = pageParts([...BASICS, "syncComposerRoleUi"], {
+      dom, state, getActiveSession: () => null, chatInfo: () => chat, currentChatKey: () => "", findBot: (slug) => (slug ? { slug } : null), botName: () => "Nubi"
+    }, lang);
+    const said = () => {
+      page.syncComposerRoleUi();
+      assert.equal(dom.promptInputLabel.textContent, dom.promptInput.getAttribute("placeholder"));
+      return dom.promptInputLabel.textContent;
+    };
+    assert.equal(said(), texts.fieldNobody, "no bot, no name with a hole in it");
+    state.selectedBot = "nubi";
+    assert.equal(said(), texts.fieldBot.replace("{bot}", "Nubi"));
+    chat = { kind: "channel" };
+    assert.equal(said(), texts.fieldChannel.replace("{bot}", "Nubi"));
+  }
 });

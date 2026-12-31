@@ -129,7 +129,9 @@
   .confirm-choice-btn,
   .role-btn,
   .jev-mode-btn,
-  .theme-seg-btn {
+  .theme-seg-btn,
+  .mention-chip,
+  .member-check-pill {
     min-height: 44px;
   }
 
@@ -190,6 +192,10 @@
 
   .inline-confirm-banner:not([hidden]) ~ .composer-dock .composer-input {
     height: 44px;
+  }
+
+  .inline-confirm-banner:not([hidden]) ~ .composer-dock .composer-input::placeholder {
+    white-space: nowrap;
   }
 }
 

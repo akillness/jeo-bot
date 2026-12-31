@@ -2,6 +2,7 @@
   const WRITE_I18N = {
     en: {
       fieldBot: "Message {bot}",
+      fieldNobody: "Message",
       fieldGroup: "Write to the group. @ calls a bot.",
       fieldChannel: "Ask {bot}. Only you see the answer.",
       fieldFiles: "What should change in the files?",
@@ -33,6 +34,7 @@
     },
     ko: {
       fieldBot: "{bot}에게 메시지 보내기",
+      fieldNobody: "메시지 쓰기",
       fieldGroup: "단체 대화에 쓰기. @로 봇을 부르세요.",
       fieldChannel: "{bot}에게 묻기. 답변은 나만 봅니다.",
       fieldFiles: "파일에서 무엇을 바꿀까요?",

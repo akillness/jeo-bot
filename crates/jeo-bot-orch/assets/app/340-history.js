@@ -78,7 +78,12 @@
   /* One line, and more while writing. Most browsers do it by themselves with `field-sizing`. */
   function fitPromptInput() {
     if (window.CSS && CSS.supports && CSS.supports("field-sizing", "content")) return;
-    dom.promptInput.rows = Math.min(6, Math.max(1, dom.promptInput.value.split("\n").length));
+    const field = dom.promptInput;
+    // The hint says who sees the answer. On a phone it may need a second line.
+    const hint = field.value || !isNarrow() ? 0 : Array.from(safeStr(field.placeholder)).reduce(function (width, c) {
+      return width + (c > "\u1100" ? 15 : 8);
+    }, 36);
+    field.rows = hint > field.clientWidth && field.clientWidth > 0 ? 2 : Math.min(6, Math.max(1, field.value.split("\n").length));
   }
 
   function clearHistory() {

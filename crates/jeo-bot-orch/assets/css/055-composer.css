@@ -54,7 +54,7 @@
   padding-left: 14px;
   border-radius: var(--radius-pill);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-on-soft);
   font-size: 13.5px;
   font-weight: 600;
 }
@@ -119,7 +119,8 @@
   outline-offset: -1px;
 }
 
-/* One line while nothing is typed: a long hint is cut and does not make the field higher. */
+/* One line while nothing is typed: a long hint is cut and does not make the field higher. On a phone
+   it goes on in a second line, because it says who sees the answer. */
 .composer-input:placeholder-shown {
   field-sizing: fixed;
   overflow: hidden;
@@ -197,9 +198,22 @@
 }
 
 .plus-switch {
+  position: relative;
   display: flex;
   align-items: center;
   min-height: 40px;
+}
+
+/* A click anywhere in the row switches it, except on the "i". */
+.plus-switch-label::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+
+.plus-switch .info {
+  position: relative;
+  z-index: 1;
 }
 
 .plus-switch.is-forced {
@@ -241,6 +255,14 @@
 
   .composer-form {
     gap: 6px;
+  }
+
+  .composer-input:placeholder-shown {
+    field-sizing: content;
+  }
+
+  .composer-input::placeholder {
+    white-space: normal;
   }
 
   .chip-off {
