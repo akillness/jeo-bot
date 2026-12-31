@@ -112,6 +112,13 @@ fn the_other_pages_have_the_same_strings_in_both_languages_and_use_no_unknown_on
     for name in ["I18N", "TEAM_I18N", "HOSTING_I18N"] {
         assert!(blocks.contains(&name), "no block {name}");
     }
+    // Without these lines the page shows the name of the key, or English on the Korean page.
+    for name in blocks.iter().filter(|name| **name != "I18N") {
+        for lang in ["en", "ko"] {
+            let line = format!("\n  Object.assign(I18N.{lang}, {name}.{lang});\n");
+            assert!(UI_APP_JS.contains(&line), "missing:{line}");
+        }
+    }
     let mut known = BTreeSet::new();
     for name in blocks {
         let en = strings_of(name, "en");
