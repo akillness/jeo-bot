@@ -478,7 +478,7 @@ AI마다 한 줄이 있고 연결된 AI가 먼저 나옵니다. 줄을 누르면
 | `POST /api/ui/channels/<name>/update` · `/remove` · `/test` · `/send` · `/reset-cursor` | 커서 보존 제자리 수정, 제거, 연결 테스트, 메시지 전송, 커서 초기화. |
 | `POST /api/ui/channels/<name>/listen/start` · `/listen/stop` | 취소 가능한 백그라운드 `channel_listen_with_stop` 폴링 스레드 시작/중지. |
 | `GET\|POST /api/ui/rooms` · `GET /api/ui/rooms/<id>` | 멀티봇 룸 조회·생성 및 상세(`room`, `messages`, `handoffs`). 화면에서는 단체 대화라고 부릅니다. 목록의 룸에는 `last_message`가 있으며 `sender`, `text`(한 줄, 최대 120자), `created_at`이 들어 있거나 `null`입니다. |
-| `POST /api/ui/rooms/<id>/post` · `/stop` · `/remove` | 비동기 룸별 FIFO 전송(`202`), 중지(일하고 있는 에이전트도 함께 멈춤), 참조 보호 제거(채널 연결 시 `409`). |
+| `POST /api/ui/rooms/<id>/post` · `/stop` · `/remove` | 비동기 룸별 FIFO 전송(`202`. `called`는 답할 봇, `shared`는 둘 이상의 봇이 함께 써서 아무도 부르지 않은 이름), 중지(일하고 있는 에이전트도 함께 멈춤), 참조 보호 제거(채널 연결 시 `409`). |
 | `GET /api/ui/team` | 팀 설정, 팀원과 상태, 기본 봇, JEV 상태, 통계, 최근 실행을 조회합니다. |
 | `POST /api/ui/team/config` | 팀을 저장합니다. 그사이 다른 곳에서 저장했다면 `409`를 반환합니다. |
 | `POST /api/ui/team/templates` | 기본 봇을 만들어 팀에 넣습니다. |
@@ -487,7 +487,7 @@ AI마다 한 줄이 있고 연결된 AI가 먼저 나옵니다. 줄을 누르면
 | `GET /api/ui/team/runs/<id>` · `POST .../approve` · `POST .../cancel` | 실행을 조회, 승인, 취소합니다. |
 | `POST /api/ui/team/runs/<id>/items/<n>/resolve` · `/worker` | 부분 작업에 대한 질문에 답하거나, 맡았어야 할 봇을 기록합니다. |
 | `GET /api/ui/hosting` | 공개 주소, 기기, 서비스 상태를 조회합니다. 연결한 기기에는 자기 자신만 보입니다. |
-| `POST /api/ui/hosting/config` · `/pair-code` | 호스팅 설정을 저장하거나 연결 코드(`code`, `url`, `qr`, `expires_at`)를 만듭니다. `{"open": {"key": "bot:jeo"}}`를 함께 보내면 새 기기에서 그 대화가 먼저 열립니다. `JeoBts`가 실행 중인 컴퓨터에서만 할 수 있습니다. 거부된 설정에는 `reason`이 담긴 `400`을 반환합니다. |
+| `POST /api/ui/hosting/config` · `/pair-code` | 호스팅 설정을 저장하거나 연결 코드(`code`, `url`, `qr`, `expires_at`)를 만듭니다. `{"open": {"key": "bot:jeo"}}`를 함께 보내면 새 기기에서 그 대화가 먼저 열립니다. `JeoBts`가 실행 중인 컴퓨터에서만 할 수 있습니다. 거부된 설정에는 `reason`이 담긴 `400`을 반환합니다. `phone_entry_left`가 담긴 `409`는 새 주소를 저장하고 휴대폰 접속을 껐지만 `JeoBts`가 만든 설정이 Tailscale에 남았다는 뜻입니다. 지우는 방법은 `message`와 `command`에 있습니다. |
 | `GET /api/ui/hosting/phone` | Tailscale을 통한 휴대폰 접속 상태입니다. `state`(예: `ready`, `on`, `not_installed`), 주소, 소유자가 다음에 할 일이 들어 있습니다. 이 컴퓨터의 소유자만 조회할 수 있습니다. |
 | `POST /api/ui/hosting/phone/start` · `/stop` | 휴대폰 접속을 켜거나 끕니다. 켤 때는 `GET`이 돌려준 이름이 필요합니다. 예: `{"name": "my-mac.example.ts.net"}`. `202`로 답하며, 상태가 바뀔 때까지 `GET`으로 확인합니다. 다른 주소가 저장되어 있으면 `replace`가 필요합니다. |
 | `POST /api/ui/hosting/devices/<id>/revoke` | 기기를 제거합니다. 연결한 기기는 자기 자신만 제거할 수 있습니다. |

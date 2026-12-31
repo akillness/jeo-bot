@@ -211,7 +211,7 @@ Tailscale에서 무언가를 바꿔야 할 때는 페이지를 열어 두세요.
 
 주소는 `https://bots.example.com`이나 `https://bots.example.com:8443` 같은 형식입니다. `http://`, 경로, IP 주소, `localhost`, 와일드카드는 쓸 수 없습니다.
 
-JeoBts에는 주소를 하나만 저장할 수 있습니다. Tailscale로 휴대폰 접속이 켜져 있다면 먼저 [끄세요](#휴대폰-접속-끄기). 그래야 JeoBts가 Tailscale에 만든 설정도 지웁니다. 다른 주소를 저장하기만 해도 휴대폰 접속은 꺼지지만, 그 설정은 Tailscale에 남습니다. 여기서 저장한 주소에는 **내 Tailscale 계정만** 규칙이 적용되지 않습니다.
+JeoBts에는 주소를 하나만 저장할 수 있습니다. Tailscale로 휴대폰 접속이 켜져 있을 때 다른 주소를 저장하면 휴대폰 접속이 꺼지고, JeoBts가 Tailscale에 만든 설정도 지워집니다. 지우지 못하면 그렇다고 알리고, 직접 지우는 명령어를 보여 줍니다. 여기서 저장한 주소에는 **내 Tailscale 계정만** 규칙이 적용되지 않습니다.
 
 ### Tailscale을 직접 설정하기
 
