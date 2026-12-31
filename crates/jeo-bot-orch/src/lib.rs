@@ -2,13 +2,18 @@
 
 mod proxy;
 mod proxy_key;
+#[doc(hidden)]
+pub mod qr;
 pub mod service;
+#[doc(hidden)]
+pub mod tailscale;
 mod ui;
 
 pub use proxy_key::{load_or_create_proxy_key, proxy_key_path, rotate_proxy_key, PROXY_KEY_FILE};
 pub use ui::{
-    bind_ui_server, serve_ui_forever, serve_ui_with, serve_ui_with_listener, UiServeConfig,
-    DEFAULT_UI_PORT, MAX_SSE_CONNS, UI_CSP_HEADER, UI_CSRF_HEADER_NAME, UI_SESSION_COOKIE_NAME,
+    bind_ui_server, phone::ui_token_path, serve_ui_forever, serve_ui_with, serve_ui_with_listener,
+    UiServeConfig, DEFAULT_UI_PORT, MAX_SSE_CONNS, UI_CSP_HEADER, UI_CSRF_HEADER_NAME,
+    UI_SESSION_COOKIE_NAME,
 };
 
 use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator, BotsError, CancelToken};
@@ -45,6 +50,11 @@ pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub const MAX_RATE_BUCKETS: usize = 1024;
 pub const MAX_CONNS: usize = 32;
 pub const MAX_PROXY_CONNS: usize = 16;
+/// Slack and Discord send a webhook at once. The whole internet may call these two routes, so
+/// requests that never end must not take the place of the owner.
+const MAX_WEBHOOK_READS: usize = 8;
+/// The same for sign-ins through the public address, which need no session yet.
+const MAX_PUBLIC_SIGN_INS: usize = 8;
 pub const MIN_NON_LOOPBACK_TOKEN_LEN: usize = 32;
 pub const REQUEST_READ_DEADLINE_SECS: u64 = 10;
 pub const DRAIN_REJECT_DEADLINE_SECS: u64 = 1;
@@ -302,6 +312,10 @@ struct RateLimiters {
     unauth: Mutex<RateLimiter>,
     verified: Mutex<RateLimiter>,
     proxy: Mutex<RateLimiter>,
+    /// Webhooks that are still being sent.
+    webhooks: Arc<Mutex<usize>>,
+    /// Sign-ins through the public address that are not answered yet.
+    sign_ins: Arc<Mutex<usize>>,
 }
 
 impl RateLimiters {
@@ -310,6 +324,8 @@ impl RateLimiters {
             unauth: Mutex::new(RateLimiter::new(limit_per_min)),
             verified: Mutex::new(RateLimiter::new(limit_per_min)),
             proxy: Mutex::new(RateLimiter::new(limit_per_min)),
+            webhooks: Arc::default(),
+            sign_ins: Arc::default(),
         }
     }
 
@@ -703,7 +719,9 @@ pub fn serve_with(home: BotHome, cfg: ServeConfig, host: HostOptions) -> Result<
             host.shutdown,
             Some(token.clone()),
         );
-        runtime.ui = Some(Arc::new(ui_state.with_public_origin(public)));
+        let ui_state = Arc::new(ui_state.with_public_origin(public));
+        ui::phone::look_at_start(&home, &ui_state);
+        runtime.ui = Some(ui_state);
         return serve_with_runtime(home, listener, token, cfg.rate_limit_per_min, None, runtime);
     }
     runtime.public_origin = Arc::new(public);
@@ -925,6 +943,9 @@ fn serve_with_runtime(
     }
     // Refuse new connections while the open ones finish.
     drop(listener);
+    if let Some(ref ui) = runtime.ui {
+        ui.phone.end_soon();
+    }
     let stop_grace = runtime.stop_grace;
     if stop_grace.is_some() {
         if let Some(ref ui) = runtime.ui {
@@ -943,6 +964,7 @@ fn serve_with_runtime(
         }
         if let Some(ref ui_state) = runtime.ui {
             ui_state.shutdown_channel_listeners();
+            ui_state.phone.finish();
         }
         // Dropping `pool` closes the bounded queue and joins all background channel workers.
         drop(pool);
@@ -1239,6 +1261,7 @@ fn handle_connection(
                 | "sec-fetch-site"
                 | "x-jeo-csrf-token"
                 | "x-csrf-token"
+                | "tailscale-user-login"
                 | "content-type"
                 | "x-slack-signature"
                 | "x-slack-request-timestamp"
@@ -1296,11 +1319,19 @@ fn handle_connection(
         );
     }
 
+    let public = runtime.public_origin();
+    public.keep_up(home);
+    let is_public = public.is_public_request(&headers);
+
+    // Before anything that answers or counts, so that a stranger in the network of the owner
+    // neither learns what runs here nor uses up the attempts of the owner.
+    if is_public && ui::hosting::visitor_refused(public, method, path, &headers) {
+        return ui::hosting::refuse_visitor(&stream, &headers, runtime.drain_deadline);
+    }
+
     // The public origin reaches the Web UI, /healthz and signed webhooks. Nothing else, whatever
     // credential the request carries.
-    if runtime.public_origin().is_public_request(&headers)
-        && !ui::hosting::is_public_route(method, path)
-    {
+    if is_public && !ui::hosting::is_public_route(method, path) {
         let payload = if is_proxy_route {
             proxy::proxy_error_payload(
                 path,
@@ -1413,6 +1444,12 @@ fn handle_connection(
     let is_slack_ingress = method == "POST" && path == "/v1/channels/slack/events";
     let is_discord_ingress = method == "POST" && path == "/v1/channels/discord/interactions";
     if is_slack_ingress || is_discord_ingress {
+        // Whoever calls from outside must not use up the attempts of the owner either.
+        let peer_ip = if is_public {
+            "public webhook".to_string()
+        } else {
+            peer_ip
+        };
         let has_sig_headers = if is_slack_ingress {
             headers.contains_key("x-slack-request-timestamp")
                 && headers.contains_key("x-slack-signature")
@@ -1457,6 +1494,17 @@ fn handle_connection(
                 runtime.drain_deadline,
             );
         }
+        let Some(reading) = try_acquire_slot(&limiters.webhooks, MAX_WEBHOOK_READS) else {
+            return write_http_json_reject_and_drain(
+                &stream,
+                503,
+                "Service Unavailable",
+                &json!({ "error": "webhooks_busy" }),
+                Some(("Retry-After", "5")),
+                &mut conn_guard,
+                runtime.drain_deadline,
+            );
+        };
         let body = match read_exact_body_with_deadline(&mut reader, content_len, deadline) {
             Ok(b) => b,
             Err(e) => {
@@ -1473,6 +1521,7 @@ fn handle_connection(
                 return Err(e);
             }
         };
+        drop(reading);
         if is_slack_ingress {
             return handle_slack_events(
                 home, &stream, &peer_ip, limiters, pool, runtime, &headers, &body,

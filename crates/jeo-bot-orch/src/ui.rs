@@ -40,13 +40,16 @@ use jeo_bot_policy::{
     validate_orca_account_selector, CHANNEL_POLL_MAX_INTERVAL_SECS, CHANNEL_POLL_MIN_INTERVAL_SECS,
     MAX_CHANNEL_LISTENERS,
 };
-use jeo_bot_store::{now_iso, random_hex, BotHome, StateDb, StoreError, SCHEMA_VERSION};
+use jeo_bot_store::{
+    now_iso, random_hex, BotHome, Conversation, ConversationMark, StateDb, StoreError,
+    SCHEMA_VERSION,
+};
 use jeo_bot_types::{
     home_as_tilde, mask_email_in_text, parse_execution_mode, redact_workspace_display,
     sanitize_agent_text, AccessMode, AgentRole, BotConfig, BotSessionRecord, ChannelKind,
     ChannelListenerSnapshot, CliAgentKind, DelegationOrigin, ExecutionMode, JevRuntimeMode,
-    LoginRouterSnapshot, RequestOrigin, RouterConfig, RouterProfile, SessionKind, SessionStatus,
-    TaskEventRecord, TaskRecord, TaskState, ThinkingLevel,
+    LoginRouterSnapshot, RequestOrigin, RoomMessage, RoomState, RouterConfig, RouterProfile,
+    SessionKind, SessionStatus, TaskEventRecord, TaskRecord, TaskState, ThinkingLevel,
 };
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
@@ -65,6 +68,7 @@ mod chat_links;
 mod host_loops;
 pub(crate) mod hosting;
 mod page_files;
+pub(crate) mod phone;
 pub(crate) mod reader;
 pub(crate) mod static_assets;
 pub(crate) mod team;
@@ -79,6 +83,8 @@ pub const MIN_LOOPBACK_TOKEN_LEN: usize = 16;
 pub const UI_SESSION_COOKIE_NAME: &str = "jeo_ui_session";
 pub const UI_CSRF_HEADER_NAME: &str = "x-jeo-csrf-token";
 pub const UI_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
+/// Longest text of the newest message in the short form of a room.
+const ROOM_LINE_CHARS: usize = 120;
 
 const EVOLVE_HASH_FIELDS: &[&str] = &[
     "content_sha256",
@@ -205,6 +211,7 @@ enum UiAuthKind {
 struct StreamAuth {
     who: UiAuthKind,
     address: Option<String>,
+    visitor: hosting::Visitor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,6 +346,7 @@ pub(crate) struct UiServerState {
     pub(crate) active_token_scrub: Option<String>,
     pub(crate) agent_bins: AgentBinaryOverrides,
     pub(crate) hosting: hosting::HostingState,
+    pub(crate) phone: phone::Phone,
     /// Stops agents that answer outside of tasks: rooms, channels, schedules, requests.
     pub(crate) work: CancelToken,
 }
@@ -392,6 +400,7 @@ impl UiServerState {
             active_token_scrub,
             agent_bins,
             hosting: hosting::HostingState::default(),
+            phone: phone::Phone::from_env(),
             work: CancelToken::new(),
         }
     }
@@ -578,7 +587,10 @@ impl UiServerState {
     }
 
     fn is_sse_auth_still_valid(&self, auth: &StreamAuth) -> bool {
-        if auth.address.is_some() && auth.address != self.hosting.public.current() {
+        let public = &self.hosting.public;
+        if auth.address.is_some()
+            && (auth.address != public.current() || public.shuts_out(&auth.visitor))
+        {
             return false;
         }
         match &auth.who {
@@ -722,6 +734,10 @@ pub fn serve_ui_with(
             "live"
         }
     );
+    // `jbs mobile` finds a token there that nobody else knows. It goes away with this server.
+    let _token_file = generated
+        .then(|| phone::TokenFile::write(&home, addr.port(), &token))
+        .flatten();
     if generated {
         eprintln!("Auth token (printed once): {token}");
     } else if let Some(ref env_name) = cfg.token_env_name {
@@ -754,6 +770,7 @@ pub fn serve_ui_with(
         )
         .with_public_origin(public),
     );
+    phone::look_at_start(&home, &ui_state);
     let host_loop = (executor.is_some() && !cfg.dry_run)
         .then(|| host_loops::spawn(home.clone(), Arc::clone(&ui_state)))
         .flatten();
@@ -2483,6 +2500,8 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
             | "/api/ui/evolve/skills/restore"
             | "/api/ui/hosting/config"
             | "/api/ui/hosting/pair-code"
+            | phone::START
+            | phone::STOP
     ) || (path.starts_with("/api/ui/hosting/devices/") && path.ends_with("/revoke"))
         || (path.starts_with("/api/ui/tasks/")
             && (path.ends_with("/confirm") || path.ends_with("/cancel")))
@@ -2530,6 +2549,8 @@ fn is_post_only_route(path: &str) -> bool {
             | "/api/ui/evolve/skills/restore"
             | "/api/ui/hosting/config"
             | "/api/ui/hosting/pair-code"
+            | phone::START
+            | phone::STOP
     ) || (path.starts_with("/api/ui/hosting/devices/") && path.ends_with("/revoke"))
         || (path.starts_with("/api/ui/bots/")
             && (path.ends_with("/config")
@@ -2568,6 +2589,7 @@ fn is_get_only_evolve_route(path: &str) -> bool {
             | "/api/ui/evolve/skills"
             | "/api/ui/evolve/cua"
             | "/api/ui/hosting"
+            | phone::STATUS
     ) || path
         .strip_prefix("/api/ui/rooms/")
         .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
@@ -2618,7 +2640,12 @@ fn write_ui_reject_and_drain(
     s.write_all(&body)?;
     s.flush()?;
     let _ = stream.shutdown(Shutdown::Write);
+    drain(stream, drain_deadline);
+    Ok(())
+}
 
+/// Reads for a moment what the caller still sends, so that the answer gets through.
+fn drain(stream: &TcpStream, drain_deadline: Duration) {
     let deadline = Instant::now() + drain_deadline.min(Duration::from_millis(150));
     let mut drained = 0usize;
     let mut buf = [0u8; 4096];
@@ -2639,7 +2666,6 @@ fn write_ui_reject_and_drain(
             Err(_) => break,
         }
     }
-    Ok(())
 }
 
 fn respond_ui_unauth_rate_limited(
@@ -2870,6 +2896,19 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             &[("Allow", "POST")],
         );
     }
+    let signs_in = method == "POST" && matches!(path, "/api/ui/pair" | "/api/ui/auth");
+    let place = (signs_in && public)
+        .then(|| try_acquire_slot(&limiters.sign_ins, crate::MAX_PUBLIC_SIGN_INS));
+    if let Some(None) = place {
+        return write_ui_reject_and_drain(
+            stream,
+            503,
+            "Service Unavailable",
+            &json!({ "error": "too_many_connections" }),
+            Some(("Retry-After", "5")),
+            runtime.drain_deadline,
+        );
+    }
     if path == "/api/ui/pair" {
         return hosting::handle_pair(
             home, stream, reader, deadline, headers, peer_ip, limiters, runtime, ui_state, public,
@@ -3024,6 +3063,7 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         let auth = StreamAuth {
             who: auth_kind,
             address: public_address.filter(|_| public),
+            visitor: hosting::Visitor::of(headers),
         };
         return handle_ui_sse(
             home, stream, runtime, active_sse, conn_guard, ui_state, auth, sse_bot,
@@ -3118,7 +3158,17 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             server_token,
         ),
         ("POST", "/api/ui/hosting/pair-code") => {
-            hosting::handle_pair_code(stream, ui_state, server_token)
+            hosting::handle_pair_code(home, stream, ui_state, &body, server_token)
+        }
+        (_, phone::STATUS | phone::START | phone::STOP) => {
+            let answer = if caller.is_owner() && peer_is_loopback {
+                // For a program with the bearer token, as in `/api/ui/state`.
+                let csrf = matches!(auth_kind, UiAuthKind::Bearer).then_some(expected_csrf);
+                phone::answer(home, ui_state, path, &body, csrf)
+            } else {
+                Err(phone::Refusal::not_here())
+            };
+            phone::write(stream, answer, server_token)
         }
         ("POST", p) if p.starts_with("/api/ui/hosting/devices/") => {
             let id = p["/api/ui/hosting/devices/".len()..]
@@ -3139,6 +3189,10 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
                         obj.insert("csrf_header".to_string(), json!("X-Jeo-Csrf-Token"));
                         // A paired device hides what only the computer with JeoBts may change.
                         obj.insert("is_owner".to_string(), json!(caller.is_owner()));
+                        if caller.is_owner() && peer_is_loopback {
+                            let needs_look = ui_state.phone.needs_look();
+                            obj.insert("phone_needs_look".to_string(), json!(needs_look));
+                        }
                     }
                     write_ui_json_scrub(stream, 200, "OK", &v, &[], Some(server_token))
                 }
@@ -5785,6 +5839,13 @@ fn handle_ui_list_tasks(
     query: &BTreeMap<String, String>,
     server_token: &str,
 ) -> Result<(), std::io::Error> {
+    if let Some(key) = query.get("conversation") {
+        let (status, reason, payload) = match read_ui_conversation(home, query, key, server_token) {
+            Ok(payload) => (200, "OK", payload),
+            Err((status, reason, error)) => (status, reason, json!({ "error": error })),
+        };
+        return write_ui_json_scrub(stream, status, reason, &payload, &[], Some(server_token));
+    }
     let bot = query
         .get("bot")
         .map(String::as_str)
@@ -5809,20 +5870,14 @@ fn handle_ui_list_tasks(
             }
         },
     };
-    let limit = match query.get("limit").filter(|s| !s.trim().is_empty()) {
-        None => 50usize,
-        Some(raw) => match raw.parse::<usize>() {
-            Ok(n) => n.clamp(1, 200),
-            Err(_) => {
-                return write_ui_json(
-                    stream,
-                    400,
-                    "Bad Request",
-                    &json!({ "error": "invalid_limit" }),
-                    &[],
-                );
-            }
-        },
+    let Some(limit) = parse_tasks_limit(query) else {
+        return write_ui_json(
+            stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_limit" }),
+            &[],
+        );
     };
 
     let res = {
@@ -5853,6 +5908,69 @@ fn handle_ui_list_tasks(
             Some(server_token),
         ),
     }
+}
+
+/// `None` if the limit is not a number.
+fn parse_tasks_limit(query: &BTreeMap<String, String>) -> Option<usize> {
+    match query.get("limit").filter(|s| !s.trim().is_empty()) {
+        None => Some(50),
+        Some(raw) => raw.parse::<usize>().ok().map(|n| n.clamp(1, 200)),
+    }
+}
+
+/// `sess-...` is everything with this session, `bot:<slug>` the first conversation with a bot.
+fn parse_conversation<'k>(key: &'k str, server_token: &str) -> Option<Conversation<'k>> {
+    if contains_active_token(key, server_token) {
+        return None;
+    }
+    if let Some(slug) = key.strip_prefix("bot:") {
+        let known_form = validate_bot_slug(slug).is_ok();
+        return known_form.then_some(Conversation::First(slug));
+    }
+    let id = key.strip_prefix("sess-").filter(|id| !id.is_empty());
+    (id.is_some() && is_safe_path_id(key)).then_some(Conversation::Session(key))
+}
+
+/// The answer to `GET /api/ui/tasks?conversation=<key>`: one page of a conversation, the newest or
+/// the one older than `before`. `next` is the `before` of the page after it.
+fn read_ui_conversation(
+    home: &BotHome,
+    query: &BTreeMap<String, String>,
+    key: &str,
+    server_token: &str,
+) -> Result<Value, (u16, &'static str, String)> {
+    let bad = |error: &str| (400, "Bad Request", error.to_string());
+    let of = parse_conversation(key, server_token).ok_or_else(|| bad("invalid_conversation"))?;
+    let given = |name: &str| query.get(name).is_some_and(|v| !v.trim().is_empty());
+    if given("bot") || given("state") {
+        return Err(bad("conversation_filter_alone"));
+    }
+    let before = query.get("before").map(|raw| raw.parse());
+    let before: Option<ConversationMark> = before.transpose().map_err(|_| bad("invalid_before"))?;
+    let limit = parse_tasks_limit(query).ok_or_else(|| bad("invalid_limit"))?;
+
+    let read = || {
+        let db = home.open_db()?;
+        let page = db.conversation_page(of, before.as_ref(), limit)?;
+        Ok((page, db.task_counts()?))
+    };
+    let (page, counts) =
+        read().map_err(|e: StoreError| (500, "Internal Server Error", e.to_string()))?;
+    let tasks: Vec<Value> = page
+        .tasks
+        .iter()
+        .map(|t| sanitize_task_for_ui_with_home(home, t))
+        .collect();
+    let mut answer = json!({
+        "tasks": tasks,
+        "runs": team::runs_of_conversation(home, &page.runs),
+        "more": page.next.is_some(),
+        "counts": counts,
+    });
+    if let Some(next) = page.next {
+        answer["next"] = json!(next.to_string());
+    }
+    Ok(answer)
 }
 
 fn handle_ui_show_task(
@@ -7732,7 +7850,69 @@ fn build_bots_list_json(home: &BotHome, ui_state: &UiServerState) -> Vec<Value> 
     build_bots_list_json_with_context(home, ui_state, &bots, router_cfg.as_ref(), &memory_counts)
 }
 
-fn build_room_summary_json(room: &jeo_bot_types::RoomState, counts: (u64, u64, u64)) -> Value {
+/// `clean` in one line of at most `ROOM_LINE_CHARS` characters.
+fn room_line(clean: &str) -> String {
+    let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = line.chars().take(ROOM_LINE_CHARS + 1).collect();
+    if chars.len() <= ROOM_LINE_CHARS {
+        return line;
+    }
+    let last = ROOM_LINE_CHARS - 1;
+    let end = (last - 20..=last)
+        .rev()
+        .find(|&end| !continues_sign(chars[end - 1], chars[end]))
+        .unwrap_or(last);
+    chars[..end].iter().collect::<String>() + "…"
+}
+
+/// Whether `next` is a part of the sign that `before` belongs to. A Korean syllable from a file
+/// name on a Mac has up to three parts, and a flag, a family or a skin colour has several, too.
+/// Cut in between, another syllable or another picture would be left.
+fn continues_sign(before: char, next: char) -> bool {
+    let half_flag = |c| matches!(c, '\u{1F1E6}'..='\u{1F1FF}');
+    before == '\u{200D}'
+        || (half_flag(before) && half_flag(next))
+        || matches!(
+            next,
+            '\u{0300}'..='\u{036F}'
+                | '\u{1160}'..='\u{11FF}'
+                | '\u{200C}'
+                | '\u{200D}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{1F3FB}'..='\u{1F3FF}'
+        )
+}
+
+/// The newest message of each of `newest` for the list of chats, by room: one line, cleaned like
+/// the messages of `GET /api/ui/rooms/<id>`. Cleaned first: in the line or behind its cut, half a
+/// secret, half a folder or a folder with other spaces could be left, which nobody recognizes.
+fn build_last_messages_json(
+    home: &BotHome,
+    newest: Vec<RoomMessage>,
+    active_token: Option<&str>,
+) -> BTreeMap<String, Value> {
+    if newest.is_empty() {
+        return BTreeMap::new();
+    }
+    let without_folders = reader::folder_scrubber(home);
+    newest
+        .into_iter()
+        .map(|m| {
+            let clean = without_folders(&sanitize_and_redact_text(&m.text, active_token));
+            let text = room_line(&clean);
+            let last = json!({ "sender": m.sender, "text": text, "created_at": m.created_at });
+            (m.room_id, last)
+        })
+        .collect()
+}
+
+/// `last_message` is `null` for a room without messages.
+fn build_room_summary_json(
+    room: &RoomState,
+    counts: (u64, u64, u64),
+    last_message: Option<Value>,
+) -> Value {
     json!({
         "id": room.id,
         "name": room.name,
@@ -7744,7 +7924,20 @@ fn build_room_summary_json(room: &jeo_bot_types::RoomState, counts: (u64, u64, u
         "message_count": counts.0,
         "handoff_count": counts.1,
         "active_handoff_count": counts.2,
+        "last_message": last_message,
     })
+}
+
+fn load_room_summary_json(
+    home: &BotHome,
+    db: &StateDb,
+    room: &RoomState,
+    active_token: Option<&str>,
+) -> Value {
+    let counts = db.room_summary_counts(&room.id).unwrap_or((0, 0, 0));
+    let newest = db.recent_room_messages(&room.id, 1).unwrap_or_default();
+    let last = build_last_messages_json(home, newest, active_token).remove(&room.id);
+    build_room_summary_json(room, counts, last)
 }
 
 fn build_session_enriched_json(
@@ -7786,23 +7979,24 @@ fn build_session_enriched_json(
     })
 }
 
-fn build_rooms_list_json_with_db(db: &StateDb) -> Vec<Value> {
+/// The short forms of all rooms with their ids, newest room first.
+fn load_room_summaries(
+    home: &BotHome,
+    db: &StateDb,
+    active_token: Option<&str>,
+) -> Vec<(String, Value)> {
     let rooms = db.list_rooms().unwrap_or_default();
     let counts_map = db.room_summary_counts_all().unwrap_or_default();
+    let newest = db.newest_room_messages().unwrap_or_default();
+    let mut last_messages = build_last_messages_json(home, newest, active_token);
     rooms
         .iter()
         .map(|r| {
             let counts = counts_map.get(&r.id).copied().unwrap_or((0, 0, 0));
-            build_room_summary_json(r, counts)
+            let last = last_messages.remove(&r.id);
+            (r.id.clone(), build_room_summary_json(r, counts, last))
         })
         .collect()
-}
-
-fn build_rooms_list_json(home: &BotHome) -> Vec<Value> {
-    let Ok(db) = home.open_db() else {
-        return Vec::new();
-    };
-    build_rooms_list_json_with_db(&db)
 }
 
 /// The bots of a channel that cannot answer strangers, with the reasons. The page shows them,
@@ -7879,25 +8073,9 @@ fn build_sessions_list_json_with_db(
     bot_slug: Option<&str>,
     kind: Option<SessionKind>,
     include_archived: bool,
-    preloaded_rooms: Option<&BTreeMap<String, Value>>,
+    rooms_by_id: &BTreeMap<String, Value>,
 ) -> Vec<Value> {
     let listeners = ui_state.all_listener_snapshots();
-    let owned_rooms;
-    let rooms_by_id: &BTreeMap<String, Value> = match preloaded_rooms {
-        Some(map) => map,
-        None => {
-            let rooms = db.list_rooms().unwrap_or_default();
-            let counts_map = db.room_summary_counts_all().unwrap_or_default();
-            owned_rooms = rooms
-                .iter()
-                .map(|r| {
-                    let counts = counts_map.get(&r.id).copied().unwrap_or((0, 0, 0));
-                    (r.id.clone(), build_room_summary_json(r, counts))
-                })
-                .collect();
-            &owned_rooms
-        }
-    };
     let sessions = db
         .list_sessions(bot_slug, kind, include_archived)
         .unwrap_or_default();
@@ -7921,7 +8099,17 @@ fn build_sessions_list_json(
     let Ok(db) = home.open_db() else {
         return Vec::new();
     };
-    build_sessions_list_json_with_db(&db, ui_state, bot_slug, kind, include_archived, None)
+    let rooms_by_id = load_room_summaries(home, &db, ui_state.active_token_scrub.as_deref())
+        .into_iter()
+        .collect();
+    build_sessions_list_json_with_db(
+        &db,
+        ui_state,
+        bot_slug,
+        kind,
+        include_archived,
+        &rooms_by_id,
+    )
 }
 
 fn build_orch_payload_with_db(
@@ -7931,18 +8119,10 @@ fn build_orch_payload_with_db(
     orch: &OrchStatus,
     backends: &[BackendDescriptor],
 ) -> Value {
-    let rooms_raw = db.list_rooms().unwrap_or_default();
-    let room_counts = db.room_summary_counts_all().unwrap_or_default();
-    let mut rooms_by_id = BTreeMap::new();
-    let mut rooms = Vec::with_capacity(rooms_raw.len());
-    for r in &rooms_raw {
-        let counts = room_counts.get(&r.id).copied().unwrap_or((0, 0, 0));
-        let summary = build_room_summary_json(r, counts);
-        rooms_by_id.insert(r.id.clone(), summary.clone());
-        rooms.push(summary);
-    }
-    let sessions =
-        build_sessions_list_json_with_db(db, ui_state, None, None, false, Some(&rooms_by_id));
+    let summaries = load_room_summaries(home, db, ui_state.active_token_scrub.as_deref());
+    let rooms: Vec<Value> = summaries.iter().map(|(_, room)| room.clone()).collect();
+    let rooms_by_id = summaries.into_iter().collect();
+    let sessions = build_sessions_list_json_with_db(db, ui_state, None, None, false, &rooms_by_id);
     let channels = build_channels_list_json_with_db(home, db, ui_state);
     json!({
         "orch": orch,
@@ -8561,8 +8741,8 @@ fn load_enriched_session_json(
             let mut map = BTreeMap::new();
             if let Some(ref rid) = session.room_id {
                 if let Ok(room) = db.get_room(rid) {
-                    let counts = db.room_summary_counts(rid).unwrap_or((0, 0, 0));
-                    map.insert(rid.clone(), build_room_summary_json(&room, counts));
+                    let token = ui_state.active_token_scrub.as_deref();
+                    map.insert(rid.clone(), load_room_summary_json(home, &db, &room, token));
                 }
             }
             (stats, map)
@@ -10824,7 +11004,13 @@ fn handle_ui_rooms_list(
     stream: &UiStream,
     server_token: &str,
 ) -> Result<(), std::io::Error> {
-    let rooms = build_rooms_list_json(home);
+    let rooms: Vec<Value> = home.open_db().map_or_else(
+        |_| Vec::new(),
+        |db| {
+            let rooms = load_room_summaries(home, &db, Some(server_token));
+            rooms.into_iter().map(|(_, room)| room).collect()
+        },
+    );
     write_ui_json_scrub(
         stream,
         200,
@@ -10931,7 +11117,7 @@ fn handle_ui_rooms_create(
                 stream,
                 201,
                 "Created",
-                &json!({ "room": build_room_summary_json(&room, (0, 0, 0)) }),
+                &json!({ "room": build_room_summary_json(&room, (0, 0, 0), None) }),
                 &[],
                 Some(server_token),
             )
@@ -10974,12 +11160,14 @@ fn handle_ui_rooms_get(
                 .ok()
                 .and_then(|db| db.room_summary_counts(room_id).ok())
                 .unwrap_or((messages.len() as u64, handoffs.len() as u64, 0));
+            let newest = messages.last().cloned().into_iter().collect();
+            let last = build_last_messages_json(home, newest, Some(server_token)).remove(room_id);
             write_ui_json_scrub(
                 stream,
                 200,
                 "OK",
                 &json!({
-                    "room": build_room_summary_json(&room, counts),
+                    "room": build_room_summary_json(&room, counts, last),
                     "messages": messages,
                     "handoffs": handoffs,
                 }),
@@ -11189,8 +11377,7 @@ fn handle_ui_rooms_stop(
                 .ok()
                 .and_then(|db| {
                     let room = db.get_room(room_id).ok()?;
-                    let counts = db.room_summary_counts(room_id).unwrap_or((0, 0, 0));
-                    Some(build_room_summary_json(&room, counts))
+                    Some(load_room_summary_json(home, &db, &room, Some(server_token)))
                 })
                 .unwrap_or_else(
                     || json!({ "id": res.room_id, "stopped_through_seq": res.stopped_through_seq }),
@@ -11522,6 +11709,7 @@ fn handle_ui_sse(
 
     let mut last_ping = Instant::now();
     loop {
+        ui_state.hosting.public.keep_up(home);
         if ui_state.shutdown.load(Ordering::Relaxed)
             || !ui_state.is_sse_auth_still_valid(&auth)
             || is_stream_disconnected(stream)
@@ -11777,6 +11965,7 @@ mod tests {
     mod chat_links;
     mod chat_to_team;
     mod confirm_text;
+    mod conversation;
     mod hosting_http;
     mod page_pins_chat;
     mod page_pins_composer;
@@ -11784,6 +11973,7 @@ mod tests {
     mod page_pins_live;
     mod page_pins_pages;
     mod page_static;
+    mod phone_http;
     mod team_demo;
     mod team_http;
     mod team_page;

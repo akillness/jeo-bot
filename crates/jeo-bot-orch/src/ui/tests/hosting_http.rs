@@ -5,27 +5,27 @@ mod remote_reader;
 use super::*;
 use jeo_bot_types::HostingConfigFile;
 
-const PUBLIC: &str = "https://team.example.ts.net";
-const PUBLIC_HOST: &str = "team.example.ts.net";
+pub(super) const PUBLIC: &str = "https://team.example.ts.net";
+pub(super) const PUBLIC_HOST: &str = "team.example.ts.net";
 
-struct Server {
+pub(super) struct Server {
     base: PathBuf,
-    home: BotHome,
-    addr: SocketAddr,
-    token: String,
+    pub(super) home: BotHome,
+    pub(super) addr: SocketAddr,
+    pub(super) token: String,
     shutdown: Arc<AtomicBool>,
     handle: thread::JoinHandle<()>,
     exec: Arc<TaskExecutor>,
 }
 
 /// A signed-in browser: its cookies and CSRF token.
-struct Browser {
-    cookie: String,
-    csrf: String,
+pub(super) struct Browser {
+    pub(super) cookie: String,
+    pub(super) csrf: String,
 }
 
 impl Server {
-    fn start(tag: &str) -> Self {
+    pub(super) fn start(tag: &str) -> Self {
         let (base, home, addr, token, shutdown, handle, exec) = setup_ui_home(tag);
         Self {
             base,
@@ -38,14 +38,14 @@ impl Server {
         }
     }
 
-    fn stop(self) {
+    pub(super) fn stop(self) {
         self.shutdown.store(true, Ordering::Relaxed);
         self.handle.join().unwrap();
         self.exec.shutdown_and_join();
         let _ = fs::remove_dir_all(&self.base);
     }
 
-    fn call(
+    pub(super) fn call(
         &self,
         method: &str,
         path: &str,
@@ -70,7 +70,7 @@ impl Server {
     }
 
     /// Like a browser that opened the public address.
-    fn public(
+    pub(super) fn public(
         &self,
         method: &str,
         path: &str,
@@ -88,7 +88,13 @@ impl Server {
         self.call(method, path, &headers, body)
     }
 
-    fn local(&self, method: &str, path: &str, who: &Browser, body: Option<&Value>) -> String {
+    pub(super) fn local(
+        &self,
+        method: &str,
+        path: &str,
+        who: &Browser,
+        body: Option<&Value>,
+    ) -> String {
         let headers = [
             ("Cookie", who.cookie.as_str()),
             ("X-Jeo-Csrf-Token", who.csrf.as_str()),
@@ -96,7 +102,7 @@ impl Server {
         self.call(method, path, &headers, body)
     }
 
-    fn owner(&self) -> Browser {
+    pub(super) fn owner(&self) -> Browser {
         let resp = self.call(
             "POST",
             "/api/ui/auth",
@@ -106,7 +112,7 @@ impl Server {
         browser_from(&resp)
     }
 
-    fn set_public(&self, owner: &Browser, origin: Option<&str>) -> String {
+    pub(super) fn set_public(&self, owner: &Browser, origin: Option<&str>) -> String {
         self.local(
             "POST",
             "/api/ui/hosting/config",
@@ -115,13 +121,13 @@ impl Server {
         )
     }
 
-    fn pair_code(&self, owner: &Browser) -> Value {
+    pub(super) fn pair_code(&self, owner: &Browser) -> Value {
         let resp = self.local("POST", "/api/ui/hosting/pair-code", owner, Some(&json!({})));
         assert_eq!(http_status(&resp), 200, "{resp}");
         http_json_body(&resp)
     }
 
-    fn pair(&self, owner: &Browser, label: &str) -> (Browser, String) {
+    pub(super) fn pair(&self, owner: &Browser, label: &str) -> (Browser, String) {
         let code = self.pair_code(owner)["code"].as_str().unwrap().to_string();
         let resp = self.public(
             "POST",
@@ -146,7 +152,7 @@ fn set_cookies(resp: &str) -> Vec<&str> {
         .collect()
 }
 
-fn browser_from(resp: &str) -> Browser {
+pub(super) fn browser_from(resp: &str) -> Browser {
     assert_eq!(http_status(resp), 200, "{resp}");
     let cookie = set_cookies(resp)
         .iter()
@@ -1298,7 +1304,7 @@ fn a_paired_device_neither_sees_nor_changes_the_folders_of_a_bot() {
 }
 
 /// Reads what is still coming, and says whether the server ends the stream within a minute.
-fn server_closes(stream: &mut TcpStream) -> bool {
+pub(super) fn server_closes(stream: &mut TcpStream) -> bool {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();

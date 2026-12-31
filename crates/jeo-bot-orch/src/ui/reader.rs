@@ -109,7 +109,13 @@ fn is_from_channel(card: &Value) -> bool {
 
 /// `text` for somebody who is not at this computer, for example for everybody in a channel.
 pub(crate) fn without_folders(home: &BotHome, text: &str) -> String {
-    scrub_ui_text_with_workspaces(text, &own_folders(home))
+    folder_scrubber(home)(text)
+}
+
+/// `without_folders` for many texts: it reads the settings of every bot, but only once.
+pub(super) fn folder_scrubber(home: &BotHome) -> impl Fn(&str) -> String {
+    let folders = own_folders(home);
+    move |text| scrub_ui_text_with_workspaces(text, &folders)
 }
 
 /// The folder of JeoBts and all folders that bots were given, also under the names that they have

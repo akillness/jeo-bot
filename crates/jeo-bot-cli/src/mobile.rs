@@ -1,0 +1,1107 @@
+//! `jbs mobile`: phone access from the terminal.
+//!
+//! It asks the running JeoBts through the routes that the page uses, so what is allowed and what
+//! happens in Tailscale is decided in one place. Only `off` also works without a server.
+
+mod client;
+mod words;
+
+pub(crate) use client::{who_answers, Who};
+
+use crate::{has_flag, host, positionals, validate_flags, wants_help};
+use client::{has_page, request, Reply};
+use jeo_bot_orch::tailscale::{close, Own, Tailscale, DOWNLOAD_PAGE};
+use jeo_bot_orch::{qr, ui_token_path, DEFAULT_PORT, DEFAULT_UI_PORT};
+use jeo_bot_store::{now_iso, BotHome};
+use jeo_bot_types::HostingConfigFile;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::time::{Duration, Instant};
+use words::{text, Lang};
+
+const USAGE: &str = "usage: jbs mobile [start|status|off] [--port N] [--token-file <path> | --token-env <VAR>] [--yes] [--no-wait] [--plain] [--korean] [--json]";
+
+const STATUS: &str = "/api/ui/hosting/phone";
+const START: &str = "/api/ui/hosting/phone/start";
+const STOP: &str = "/api/ui/hosting/phone/stop";
+const HOSTING: &str = "/api/ui/hosting";
+const PAIR_CODE: &str = "/api/ui/hosting/pair-code";
+
+/// JeoBts itself waits for Tailscale while it answers.
+const ASK_LIMIT: Duration = Duration::from_secs(20);
+const STOP_LIMIT: Duration = Duration::from_secs(45);
+/// How long `start` may take, with all looks before and after the command.
+const WORK_LIMIT: Duration = Duration::from_secs(60);
+/// How long to wait for somebody else who changes phone access right now.
+const BUSY_LIMIT: Duration = Duration::from_secs(30);
+/// JeoBts takes 120 requests in a minute, from the page and from here together.
+const WORK_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 1000 });
+const PHONE_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 30 } else { 3000 });
+/// When a phone that does not come gets a hint.
+const HINT_AFTER: Duration = Duration::from_secs(45);
+/// After so many looks at which JeoBts was not there it has ended.
+const MAX_MISSED: u32 = 3;
+/// Light modules on both sides of the QR code.
+const QR_EDGE: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Start,
+    Status,
+    Off,
+}
+
+struct Wish {
+    action: Action,
+    port: Option<u16>,
+    token: Option<String>,
+    yes: bool,
+    no_wait: bool,
+    json: bool,
+    lang: Lang,
+}
+
+impl Wish {
+    fn read(args: &[String], lang: Lang) -> Result<Self, String> {
+        validate_flags(
+            args,
+            &["--yes", "--no-wait", "--plain", "--korean", "--json"],
+            &["--port", "--token-file", "--token-env"],
+        )?;
+        let words = positionals(args);
+        let action = match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            [] | ["start"] => Action::Start,
+            ["status"] => Action::Status,
+            ["off"] => Action::Off,
+            _ => return Err(USAGE.to_string()),
+        };
+        let token = host::token_from_args(args, host::read_token)?;
+        if token
+            .as_ref()
+            .is_some_and(|t| t.contains(char::is_whitespace))
+        {
+            return Err("the token must be one word on one line".to_string());
+        }
+        Ok(Self {
+            action,
+            port: host::port_from_args(args)?,
+            token,
+            yes: has_flag(args, "--yes"),
+            no_wait: has_flag(args, "--no-wait"),
+            json: has_flag(args, "--json"),
+            lang,
+        })
+    }
+}
+
+/// The terminal, or what stands in for it.
+struct Screen<'a> {
+    input: &'a mut dyn BufRead,
+    out: &'a mut dyn Write,
+    /// A person sees the questions and types the answers. Text from a pipe is no answer.
+    is_terminal: bool,
+    has_colours: bool,
+    columns: usize,
+}
+
+impl Screen<'_> {
+    fn say(&mut self, text: &str) -> io::Result<()> {
+        writeln!(self.out, "{text}")
+    }
+
+    fn agrees(&mut self, question: &str, default: bool) -> io::Result<bool> {
+        let choice = if default { "[Y/n]" } else { "[y/N]" };
+        write!(self.out, "{question} {choice} ")?;
+        self.out.flush()?;
+        let mut answer = String::new();
+        if self.input.read_line(&mut answer)? == 0 {
+            self.say("")?;
+            return Ok(false);
+        }
+        Ok(match answer.trim().to_lowercase().as_str() {
+            "" => default,
+            "y" | "yes" | "예" | "네" => true,
+            _ => false,
+        })
+    }
+}
+
+/// Why the command ends before everything is done.
+enum Halt {
+    /// Says what is left to do.
+    Say(String),
+    Io(io::Error),
+}
+
+impl From<io::Error> for Halt {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+type Done<T = ()> = Result<T, Halt>;
+
+pub(crate) fn handle_mobile(home: &BotHome, args: &[String]) -> Result<(), String> {
+    let lang = match has_flag(args, "--korean") {
+        true => Lang::Ko,
+        false => Lang::En,
+    };
+    if wants_help(args) {
+        println!("{}", words::help(lang));
+        return Ok(());
+    }
+    let wish = Wish::read(args, lang)?;
+    let (stdin, stdout) = (io::stdin(), io::stdout());
+    let shows = stdout.is_terminal();
+    let mut screen = Screen {
+        is_terminal: stdin.is_terminal() && shows,
+        has_colours: shows && !has_flag(args, "--plain") && takes_colours(),
+        columns: match crossterm::terminal::size() {
+            Ok((columns, _)) if shows && columns > 0 => columns.into(),
+            _ => usize::MAX,
+        },
+        input: &mut stdin.lock(),
+        out: &mut stdout.lock(),
+    };
+    let start_service = |port: u16| {
+        let args = ["install", "--port", &port.to_string()].map(str::to_string);
+        host::handle_service(home, &args)
+    };
+    let job = Job {
+        home,
+        wish: &wish,
+        start_service: &start_service,
+    };
+    match job.run(&mut screen) {
+        Ok(()) => Ok(()),
+        Err(Halt::Io(e)) => Err(e.to_string()),
+        Err(Halt::Say(text)) => {
+            eprintln!("{text}");
+            Err(String::new())
+        }
+    }
+}
+
+/// An old window on Windows shows the codes for colours as text.
+#[cfg(windows)]
+fn takes_colours() -> bool {
+    crossterm::ansi_support::supports_ansi()
+}
+
+#[cfg(not(windows))]
+fn takes_colours() -> bool {
+    true
+}
+
+/// Phone access is on. A saved address of another tunnel is no phone access of ours.
+fn is_on(config: &HostingConfigFile) -> bool {
+    config.phone.is_some() || leads_to_tailscale(config.public_origin.as_deref())
+}
+
+/// Somebody who followed the guide of JeoBts 0.0.4 ran `tailscale serve` and saved the address by
+/// hand.
+fn leads_to_tailscale(origin: Option<&str>) -> bool {
+    let host = origin.and_then(|o| o.strip_prefix("https://"));
+    let name = host.and_then(|h| h.split(':').next());
+    name.is_some_and(|name| name.ends_with(".ts.net"))
+}
+
+struct Job<'a> {
+    home: &'a BotHome,
+    wish: &'a Wish,
+    /// Does what `jbs service install` does.
+    start_service: &'a dyn Fn(u16) -> Result<(), String>,
+}
+
+impl Job<'_> {
+    fn run(&self, screen: &mut Screen<'_>) -> Done {
+        match self.wish.action {
+            Action::Start => self.start(screen),
+            Action::Status => self.status(screen),
+            Action::Off => self.off(screen),
+        }
+    }
+
+    fn lang(&self) -> Lang {
+        self.wish.lang
+    }
+
+    fn halt<T>(&self, en: impl Into<String>, ko: impl Into<String>) -> Done<T> {
+        Err(Halt::Say(self.lang().of(en.into(), ko.into())))
+    }
+
+    /// For a person. A script gets one JSON and nothing else.
+    fn tell(&self, screen: &mut Screen<'_>, en: &str, ko: &str) -> Done {
+        if !self.wish.json {
+            screen.say(self.lang().of(en, ko))?;
+        }
+        Ok(())
+    }
+
+    fn show(&self, screen: &mut Screen<'_>, text: &str) -> Done {
+        self.tell(screen, text, text)
+    }
+
+    fn give_json(&self, screen: &mut Screen<'_>, status: &Value) -> Done {
+        if self.wish.json {
+            let mut status = status.clone();
+            if let Some(status) = status.as_object_mut() {
+                status.remove("csrf_token");
+            }
+            screen.say(&serde_json::to_string_pretty(&status).unwrap_or_default())?;
+        }
+        Ok(())
+    }
+
+    /// Ends the command, because the owner has to do something first.
+    fn stuck<T>(&self, screen: &mut Screen<'_>, status: &Value) -> Done<T> {
+        self.give_json(screen, status)?;
+        let state = status["state"].as_str().unwrap_or_default();
+        let mut says = words::problem(self.lang(), status);
+        let again = words::again(self.lang(), state);
+        if !again.is_empty() {
+            says.push_str(&format!("\n\n{again}"));
+        }
+        Err(Halt::Say(says))
+    }
+
+    // -----------------------------------------------------------------------
+    // Which JeoBts
+    // -----------------------------------------------------------------------
+
+    fn saved_port(&self) -> Option<u16> {
+        let config = self.home.load_hosting_config().ok()??;
+        config.phone.map(|phone| phone.local_port)
+    }
+
+    /// Where JeoBts may listen, the most likely place first.
+    fn ports(&self) -> Vec<u16> {
+        if let Some(port) = self.wish.port {
+            return vec![port];
+        }
+        let mut ports: Vec<u16> = self.saved_port().into_iter().collect();
+        ports.extend(host::installed_port(self.home));
+        // A plain `jbs ui` puts its port into the name of the file with its token.
+        let files = std::fs::read_dir(&self.home.root).into_iter().flatten();
+        let mut plain: Vec<u16> = files
+            .flatten()
+            .filter_map(|file| {
+                let name = file.file_name();
+                let port = name.to_str()?.strip_prefix("ui-")?.strip_suffix(".token")?;
+                port.parse().ok()
+            })
+            .collect();
+        plain.sort_unstable();
+        ports.extend(plain);
+        ports.extend([DEFAULT_UI_PORT, DEFAULT_PORT]);
+        let mut seen = BTreeSet::new();
+        ports.retain(|port| seen.insert(*port));
+        ports
+    }
+
+    /// The JeoBts with a page, or who answers instead at the first place.
+    fn find(&self) -> Result<u16, (u16, Who)> {
+        let mut first = None;
+        for port in self.ports() {
+            let who = who_answers(port);
+            if who == Who::JeoBts && has_page(port) {
+                return Ok(port);
+            }
+            first.get_or_insert((port, who));
+        }
+        Err(first.unwrap_or((DEFAULT_UI_PORT, Who::Nobody)))
+    }
+
+    fn not_here<T>(&self, port: u16, who: Who) -> Done<T> {
+        let start = words::how_to_start(self.lang());
+        match who {
+            Who::Another => self.halt(
+                format!("Port {port} belongs to another program, not to JeoBts. It got no token.\nIf JeoBts runs on another port, add it: --port <n>"),
+                format!("{port}번 포트에서는 JeoBts가 아닌 다른 프로그램이 실행 중입니다. 토큰은 보내지 않았습니다.\nJeoBts가 다른 포트에서 실행 중이면 포트를 지정하세요: --port <n>"),
+            ),
+            Who::Silent => self.halt(
+                format!("Something listens on port {port}, but it does not answer. If it is JeoBts, it is just ending\nor very busy: try again in a moment."),
+                format!("{port}번 포트에서 응답이 없습니다. JeoBts라면 종료 중이거나 매우 바쁜 상태입니다.\n잠시 후 다시 시도하세요."),
+            ),
+            Who::JeoBts => self.halt(
+                format!("The JeoBts on port {port} runs without its page, and phones need the page.\nStart it with `jbs serve --ui`, or use `jbs ui`."),
+                format!("{port}번 포트의 JeoBts는 웹 페이지 없이 실행 중입니다. 휴대폰에서는 웹 페이지가 필요합니다.\n`jbs serve --ui`로 시작하거나 `jbs ui`를 쓰세요."),
+            ),
+            Who::Nobody => self.halt(
+                format!("JeoBts is not running. {start}"),
+                format!("JeoBts가 실행 중이 아닙니다. {start}"),
+            ),
+        }
+    }
+
+    /// The port of a JeoBts that runs. In a terminal the owner may start one.
+    fn find_or_start(&self, screen: &mut Screen<'_>) -> Done<u16> {
+        let (port, who) = match self.find() {
+            Ok(port) => return Ok(port),
+            Err(found) => found,
+        };
+        if who != Who::Nobody || !self.asks(screen) {
+            return self.not_here(port, who);
+        }
+        let question = self.lang().of(
+            "JeoBts is not running. Start it in the background now?",
+            "JeoBts가 실행 중이 아닙니다. 지금 백그라운드에서 시작할까요?",
+        );
+        if !screen.agrees(question, true)? {
+            return Err(Halt::Say(words::how_to_start(self.lang()).to_string()));
+        }
+        // A service that is installed already keeps its port.
+        let service = host::installed_port(self.home);
+        let port = self.wish.port.or(service).unwrap_or(port);
+        (self.start_service)(port).map_err(Halt::Say)?;
+        self.show(screen, "")?;
+        Ok(port)
+    }
+
+    fn asks(&self, screen: &Screen<'_>) -> bool {
+        screen.is_terminal && !self.wish.json
+    }
+
+    /// The first answer about phone access also shows which token is the right one.
+    fn sign_in(&self, port: u16) -> Done<(Server<'_>, Value)> {
+        let tokens = match &self.wish.token {
+            Some(token) => vec![token.clone()],
+            None => [self.home.token_path(), ui_token_path(self.home, port)]
+                .iter()
+                .filter(|path| path.exists())
+                .map(|path| host::read_token(path))
+                .collect::<Result<_, _>>()
+                .map_err(Halt::Say)?,
+        };
+        for token in tokens {
+            let mut server = Server {
+                job: self,
+                port,
+                token,
+                csrf: String::new(),
+            };
+            let reply = server.send("GET", STATUS, None, ASK_LIMIT)?;
+            if reply.status != 401 {
+                let status = server.accept(reply)?;
+                server.csrf = text(&status["csrf_token"]);
+                return Ok((server, status));
+            }
+        }
+        if self.wish.token.is_some() {
+            return self.halt(
+                format!("The JeoBts on port {port} does not accept this token. It needs the one that it was started with."),
+                format!("{port}번 포트의 JeoBts가 이 토큰을 받지 않습니다. JeoBts를 시작할 때 쓴 토큰이 필요합니다."),
+            );
+        }
+        self.halt(
+            "This JeoBts was started with a token of its own. Add the same --token-file or --token-env here.",
+            "이 JeoBts는 직접 정한 토큰으로 시작되었습니다. 여기에도 같은 --token-file 또는 --token-env를 붙이세요.",
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // start
+    // -----------------------------------------------------------------------
+
+    fn start(&self, screen: &mut Screen<'_>) -> Done {
+        let port = self.find_or_start(screen)?;
+        let (server, status) = self.sign_in(port)?;
+        let mut status = server.settled(status)?;
+        // The name or the address can change while the owner reads the question.
+        for _ in 0..3 {
+            if status["state"] == "on" {
+                break;
+            }
+            if !may_start(&status) {
+                return self.stuck(screen, &status);
+            }
+            let Some(replace) = self.agree(screen, &status)? else {
+                // The owner keeps the address of another tunnel. The code works there too.
+                return self.connect_phone(screen, &server, &status);
+            };
+            let wish = json!({ "name": status["name"], "replace": replace });
+            let reply = server.send("POST", START, Some(&wish), ASK_LIMIT)?;
+            let is_outdated = ["name_changed", "address_exists", "phone_busy"]
+                .iter()
+                .any(|error| reply.body["error"] == *error);
+            if is_outdated {
+                std::thread::sleep(WORK_PAUSE);
+                let now = server.accept(server.send("GET", STATUS, None, ASK_LIMIT)?)?;
+                status = server.settled(now)?;
+                continue;
+            }
+            let at_work = server.accept(reply)?;
+            self.tell(
+                screen,
+                "Making the address... This takes a few seconds.",
+                "주소를 만드는 중... 몇 초 걸립니다.",
+            )?;
+            status = server.settled(at_work)?;
+            break;
+        }
+        if status["state"] != "on" {
+            return self.stuck(screen, &status);
+        }
+        self.connect_phone(screen, &server, &status)
+    }
+
+    /// Says what will happen, and asks where that cannot be taken back. Gives the address to
+    /// replace, or `None` if the owner keeps that one.
+    fn agree(&self, screen: &mut Screen<'_>, status: &Value) -> Done<Option<Value>> {
+        let lang = self.lang();
+        let other = status["other"].clone();
+        let state = status["state"].as_str().unwrap_or_default();
+        let name = text(&status["name"]);
+
+        // `--yes` is about the public list only: these two decide who can still get in.
+        let question = if other.is_string() {
+            Some(lang.of("Change it to Tailscale?", "Tailscale로 바꿀까요?"))
+        } else if state == "account_changed" {
+            Some(lang.of("Use this account?", "이 계정을 쓸까요?"))
+        } else {
+            None
+        };
+        if let Some(question) = question {
+            let mut about = status.clone();
+            if other.is_string() {
+                // `https_off` and a failure keep the other address too.
+                about["state"] = json!("other_address");
+            }
+            let says = words::problem(lang, &about);
+            if !self.asks(screen) {
+                self.give_json(screen, status)?;
+                return self.halt(
+                    format!("{says}\n\nRun `jbs mobile` in a terminal to decide."),
+                    format!("{says}\n\n터미널에서 `jbs mobile`을 실행해 결정하세요."),
+                );
+            }
+            self.show(screen, &says)?;
+            let agreed = screen.agrees(question, false)?;
+            self.show(screen, "")?;
+            if !agreed && other.is_string() {
+                return Ok(None);
+            }
+            if !agreed {
+                return self.unchanged();
+            }
+        } else if matches!(
+            state,
+            "address_changed" | "port_moved" | "gone" | "funnel_on"
+        ) {
+            self.show(screen, &words::problem(lang, status))?;
+            self.show(screen, "")?;
+        }
+
+        if status["adopt"] == true {
+            self.show(screen, &words::adopted(lang, &name))?;
+            return Ok(Some(other));
+        }
+        // The name of these is in the list already.
+        if matches!(
+            state,
+            "account_changed" | "port_moved" | "gone" | "funnel_on"
+        ) {
+            return Ok(Some(other));
+        }
+        if status["only_me_possible"] == false {
+            self.show(screen, words::everybody_sees_the_page(lang))?;
+        }
+        let says = words::public_name(lang, &name);
+        if !self.wish.yes && !self.asks(screen) {
+            self.give_json(screen, status)?;
+            return self.halt(
+                format!("{says}\n\nAdd --yes to agree to that."),
+                format!("{says}\n\n동의하면 --yes를 붙여 다시 실행하세요."),
+            );
+        }
+        self.show(screen, &says)?;
+        if !self.wish.yes && !screen.agrees(lang.of("Continue?", "계속할까요?"), false)? {
+            return self.unchanged();
+        }
+        Ok(Some(other))
+    }
+
+    fn unchanged<T>(&self) -> Done<T> {
+        self.halt("Nothing was changed.", "아무것도 바꾸지 않았습니다.")
+    }
+
+    /// Shows a code, and waits until a device has used it.
+    fn connect_phone(&self, screen: &mut Screen<'_>, server: &Server<'_>, status: &Value) -> Done {
+        let lang = self.lang();
+        let is_ours = status["state"] == "on";
+        if is_ours && !status["install_qr"].is_null() {
+            self.get_tailscale(screen, &status["install_qr"])?;
+        }
+        let known: Vec<Value> = server.devices()?.iter().map(|d| d["id"].clone()).collect();
+        let code = server.accept(server.send("POST", PAIR_CODE, Some(&json!({})), ASK_LIMIT)?)?;
+        let ends = Instant::now()
+            + Duration::from_secs(code["expires_in_secs"].as_u64().unwrap_or_default());
+        if self.wish.json {
+            let mut status = status.clone();
+            status["code"] = code["code"].clone();
+            status["url"] = code["url"].clone();
+            return self.give_json(screen, &status);
+        }
+
+        self.show(screen, "")?;
+        if let Some(note) = words::busy_port(lang, status) {
+            self.show(screen, &note)?;
+        }
+        let address = text(&status[if is_ours { "url" } else { "other" }]);
+        let minutes = code["expires_in_secs"].as_u64().unwrap_or_default() / 60;
+        let (typed, link) = (text(&code["code"]), text(&code["url"]));
+        self.show(
+            screen,
+            &lang.of(
+                format!("Address:  {address}\nCode:     {typed}   (valid for {minutes} minutes, works once)"),
+                format!("주소:  {address}\n코드:  {typed}   ({minutes}분 동안 유효, 한 번만 사용)"),
+            ),
+        )?;
+        let tailscale = match (is_ours, status["only_me"] == true) {
+            (false, _) => "",
+            (_, true) => lang.of(
+                " Tailscale must be on there, with the same account.",
+                " 휴대폰에서 같은 계정의 Tailscale이 켜져 있어야 합니다.",
+            ),
+            (_, false) => lang.of(
+                " Tailscale must be on there.",
+                " 휴대폰에서 Tailscale이 켜져 있어야 합니다.",
+            ),
+        };
+        if self.draw(screen, &code["qr"])? {
+            self.show(
+                screen,
+                &lang.of(
+                    format!("Scan the code with the camera of your phone.{tailscale}"),
+                    format!("휴대폰 카메라로 코드를 스캔하세요.{tailscale}"),
+                ),
+            )?;
+        } else {
+            self.show(
+                screen,
+                &lang.of(
+                    format!("Link:     {link}\n\nOpen the link on your phone.{tailscale}"),
+                    format!("링크:  {link}\n\n휴대폰에서 링크를 여세요.{tailscale}"),
+                ),
+            )?;
+            // A very long address has no picture at all.
+            if !code["qr"].is_null() {
+                self.tell(
+                    screen,
+                    "A wider window also shows a QR code.",
+                    "창을 넓히면 QR 코드도 나옵니다.",
+                )?;
+            }
+        }
+        if is_ours && status["phones"] != 0 && status["phones_online"] == 0 {
+            self.tell(
+                screen,
+                "Tailscale is switched off on your phone. Open the Tailscale app there and switch it on.",
+                "휴대폰의 Tailscale이 꺼져 있습니다. 휴대폰에서 Tailscale 앱을 열고 켜세요.",
+            )?;
+        }
+        if self.wish.no_wait {
+            return Ok(());
+        }
+        self.tell(
+            screen,
+            "Waiting for your phone ...  (Ctrl+C stops the waiting, not the phone access)",
+            "휴대폰을 기다리는 중 ...  (Ctrl+C를 눌러도 기다리기만 끝나고 휴대폰 접속은 그대로입니다)",
+        )?;
+        screen.out.flush()?;
+        let status = self.wait_for_phone(screen, server, &known, ends)?;
+        let label = text(&status["newest_device"]["label"]);
+        self.show(
+            screen,
+            &lang.of(format!("Connected: {label}"), format!("연결됨: {label}")),
+        )?;
+        if status["running_as_service"] == false {
+            self.tell(
+                screen,
+                "JeoBts stops when you close its terminal window. To keep it running, end it there and\nrun: jbs service install",
+                "JeoBts의 터미널 창을 닫으면 JeoBts도 꺼집니다. 계속 켜 두려면 그 창에서 끝낸 다음\n실행하세요: jbs service install",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// No phone is in the network yet, so the link with the code could not be opened there.
+    fn get_tailscale(&self, screen: &mut Screen<'_>, qr: &Value) -> Done {
+        self.tell(
+            screen,
+            "\nNow Tailscale on your phone\nInstall Tailscale there and sign in with the same account as on this computer:",
+            "\n이제 휴대폰에 Tailscale을 설치하세요\n휴대폰에 Tailscale을 설치하고 이 컴퓨터와 같은 계정으로 로그인하세요:",
+        )?;
+        self.show(screen, &format!("\n  {DOWNLOAD_PAGE}"))?;
+        if self.wish.no_wait || !self.asks(screen) {
+            return Ok(());
+        }
+        // One code at a time: a camera that sees two of them takes the wrong one.
+        self.draw(screen, qr)?;
+        write!(
+            screen.out,
+            "{} ",
+            self.lang().of(
+                "Press Enter when the phone is ready.",
+                "휴대폰 준비가 끝나면 Enter를 누르세요."
+            )
+        )?;
+        screen.out.flush()?;
+        screen.input.read_line(&mut String::new())?;
+        Ok(())
+    }
+
+    /// Draws a QR code if the window is wide enough.
+    fn draw(&self, screen: &mut Screen<'_>, rows: &Value) -> Done<bool> {
+        let rows: Vec<String> = serde_json::from_value(rows.clone()).unwrap_or_default();
+        if rows.is_empty() || self.wish.json || screen.columns < rows.len() + QR_EDGE {
+            return Ok(false);
+        }
+        let code = qr::terminal(&rows, screen.has_colours);
+        write!(screen.out, "\n{code}\n")?;
+        Ok(true)
+    }
+
+    fn wait_for_phone(
+        &self,
+        screen: &mut Screen<'_>,
+        server: &Server<'_>,
+        known: &[Value],
+        ends: Instant,
+    ) -> Done<Value> {
+        let hint_at = Instant::now() + HINT_AFTER;
+        let mut has_hint = false;
+        let mut missed = 0;
+        loop {
+            // The last look is after the end: the phone may have come in between.
+            let is_last = Instant::now() >= ends;
+            match server.send("GET", STATUS, None, ASK_LIMIT) {
+                Ok(reply) if reply.status == 200 => {
+                    missed = 0;
+                    let status = reply.body;
+                    let newest = &status["newest_device"]["id"];
+                    if newest.is_string() && !known.contains(newest) {
+                        return Ok(status);
+                    }
+                    if status["state"] == "ready" {
+                        return self.halt(
+                            "Phone access was switched off meanwhile.",
+                            "그 사이에 휴대폰 접속이 꺼졌습니다.",
+                        );
+                    }
+                }
+                // Another JeoBts is there now, with another token and without this code.
+                Ok(reply) if reply.status == 401 => missed += 1,
+                // Too much to do right now.
+                Ok(_) => {}
+                Err(_) if who_answers(server.port) == Who::JeoBts => {}
+                Err(_) => missed += 1,
+            }
+            if missed >= MAX_MISSED {
+                return self.halt(
+                    "JeoBts has ended, and this code with it. Start JeoBts and run this command again.",
+                    "JeoBts가 종료되어 이 코드도 쓸 수 없습니다. JeoBts를 시작한 다음 이 명령을 다시 실행하세요.",
+                );
+            }
+            if is_last {
+                return self.halt(
+                    "The code is over and no phone has come. For a new one, run this command again.",
+                    "코드가 만료될 때까지 연결된 휴대폰이 없습니다. 새 코드를 받으려면 이 명령을 다시 실행하세요.",
+                );
+            }
+            if !has_hint && Instant::now() >= hint_at {
+                has_hint = true;
+                self.tell(
+                    screen,
+                    "Does the page not open? Check that Tailscale is on, on the phone, with the same account.\nThe very first time can take a minute.",
+                    "페이지가 열리지 않나요? 휴대폰에서 Tailscale이 켜져 있고 같은 계정인지 확인하세요.\n맨 처음에는 1분쯤 걸릴 수 있습니다.",
+                )?;
+            }
+            std::thread::sleep(PHONE_PAUSE.min(ends.saturating_duration_since(Instant::now())));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // status
+    // -----------------------------------------------------------------------
+
+    fn status(&self, screen: &mut Screen<'_>) -> Done {
+        let lang = self.lang();
+        let port = match self.find() {
+            Ok(port) => port,
+            Err((port, Who::Nobody)) => {
+                let saved = self.home.load_hosting_config().ok().flatten();
+                if saved.is_some_and(|config| is_on(&config)) {
+                    self.tell(
+                        screen,
+                        "Phone access: on, but no phone gets in while JeoBts is not running",
+                        "휴대폰 접속: 켜짐. 하지만 JeoBts가 꺼져 있는 동안에는 휴대폰에서 열 수 없습니다",
+                    )?;
+                }
+                return self.not_here(port, Who::Nobody);
+            }
+            Err((port, who)) => return self.not_here(port, who),
+        };
+        let (server, status) = self.sign_in(port)?;
+        let status = server.settled(status)?;
+        let hosting = server.accept(server.send("GET", HOSTING, None, ASK_LIMIT)?)?;
+        self.give_json(screen, &status)?;
+
+        let state = status["state"].as_str().unwrap_or_default();
+        let by_jeobts = !hosting["config"]["phone"].is_null();
+        let address = hosting["public_origin"].as_str();
+        let is_on = by_jeobts || leads_to_tailscale(address);
+        let needs_step = !matches!(state, "on" | "ready" | "other_address" | "fixed");
+        let (en, ko) = match (is_on, address.is_some(), needs_step) {
+            (true, _, true) => ("on, but something is wrong", "켜짐, 하지만 문제가 있습니다"),
+            (true, ..) => ("on", "켜짐"),
+            (_, true, _) => (
+                "on, but not through Tailscale",
+                "켜짐, Tailscale이 아닌 주소",
+            ),
+            _ => ("off", "꺼짐"),
+        };
+        self.tell(
+            screen,
+            &format!("Phone access: {en}"),
+            &format!("휴대폰 접속: {ko}"),
+        )?;
+        if let Some(address) = address {
+            let address = text(&json!(address));
+            self.show(
+                screen,
+                &lang.of(
+                    format!("Address:      {address}"),
+                    format!("주소: {address}"),
+                ),
+            )?;
+        }
+        if is_on {
+            let (en, ko) = match status["only_me"] == true {
+                true => ("yes", "예"),
+                false => ("no", "아니요"),
+            };
+            self.tell(
+                screen,
+                &format!("Only my Tailscale account: {en}"),
+                &format!("내 Tailscale 계정만: {ko}"),
+            )?;
+        }
+        let devices = hosting["devices"].as_array().cloned().unwrap_or_default();
+        let devices: Vec<String> = devices.iter().map(|d| words::device(lang, d)).collect();
+        if !devices.is_empty() {
+            self.show(
+                screen,
+                &lang.of(
+                    format!("Devices:      {}", devices.join("\n              ")),
+                    format!("기기: {}", devices.join("\n      ")),
+                ),
+            )?;
+        }
+        if needs_step {
+            let mut says = words::problem(lang, &status);
+            if is_on && may_start(&status) {
+                says.push_str(lang.of("\n\nTo repair it: jbs mobile", "\n\n고치려면: jbs mobile"));
+            }
+            let gap = if self.wish.json { "" } else { "\n" };
+            return Err(Halt::Say(format!("{gap}{says}")));
+        }
+        if !is_on && address.is_none() {
+            self.tell(screen, "To switch it on: jbs mobile", "켜려면: jbs mobile")?;
+        } else if devices.is_empty() {
+            self.tell(
+                screen,
+                "No device is connected yet. To connect one: jbs mobile",
+                "아직 연결된 기기가 없습니다. 연결하려면: jbs mobile",
+            )?;
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // off
+    // -----------------------------------------------------------------------
+
+    fn off(&self, screen: &mut Screen<'_>) -> Done {
+        match self.find() {
+            Ok(port) => self.off_by_server(screen, port),
+            // Whoever answers there instead: phones must not reach that program either.
+            Err((port, _)) => self.off_without_server(screen, port),
+        }
+    }
+
+    fn off_by_server(&self, screen: &mut Screen<'_>, port: u16) -> Done {
+        let (server, status) = self.sign_in(port)?;
+        let hosting = server.accept(server.send("GET", HOSTING, None, ASK_LIMIT)?)?;
+        let origin = hosting["public_origin"].as_str();
+        let phone = &hosting["config"]["phone"];
+        // JeoBts itself says why an address of --public-origin stays.
+        let is_fixed = hosting["public_origin_source"] == "flag";
+        if phone.is_null() && !is_fixed && !leads_to_tailscale(origin) {
+            let mut status = status;
+            status["left"] = json!(false);
+            self.give_json(screen, &status)?;
+            return self.off_already(screen, origin);
+        }
+        let had_entry = phone["made_here"] == true;
+        let end = Instant::now() + BUSY_LIMIT;
+        let answer = loop {
+            let reply = server.send("POST", STOP, Some(&json!({})), STOP_LIMIT)?;
+            if reply.body["error"] != "phone_busy" || Instant::now() >= end {
+                break server.accept(reply)?;
+            }
+            std::thread::sleep(WORK_PAUSE);
+        };
+        self.give_json(screen, &answer)?;
+        self.say_off(screen)?;
+        let left = (answer["left"] == true).then(|| {
+            let message = answer["message"].as_str().map(str::to_string);
+            (text(&answer["command"]), message)
+        });
+        let devices = answer["devices"].as_u64().unwrap_or_default();
+        self.say_what_stays(screen, left, had_entry, devices as usize)
+    }
+
+    /// The same three steps as in the server. One that runs after all looks at the settings
+    /// before it lets the next phone in.
+    fn off_without_server(&self, screen: &mut Screen<'_>, port: u16) -> Done {
+        let broken = |e: jeo_bot_store::StoreError| {
+            let e = text(&json!(e.to_string()));
+            Halt::Say(self.lang().of(
+                format!("Phone access could NOT be switched off. {e}"),
+                format!("휴대폰 접속을 끄지 못했습니다. {e}"),
+            ))
+        };
+        let config = self.home.load_hosting_config().map_err(broken)?;
+        let config = config.unwrap_or_default();
+        let is_on = is_on(&config);
+        let block = match is_on {
+            true => close(self.home).map_err(broken)?,
+            false => None,
+        };
+        if is_on {
+            self.say_off(screen)?;
+            screen.out.flush()?;
+        }
+        let tailscale = Tailscale::from_env();
+        let left = match is_on {
+            true => tailscale.remove(block.as_ref(), port),
+            false => None,
+        };
+        let devices = self.devices();
+        if self.wish.json {
+            let now = self.home.load_hosting_config().map_err(broken)?;
+            let own = Own {
+                port,
+                config: &now.unwrap_or_default(),
+                fixed: None,
+            };
+            let mut status = json!(tailscale.status(&own));
+            if let Some(left) = &left {
+                status["command"] = json!(left.command);
+                status["message"] = json!(left.message);
+            }
+            status["left"] = json!(left.is_some());
+            status["devices"] = json!(devices);
+            self.give_json(screen, &status)?;
+        }
+        if !is_on {
+            return self.off_already(screen, config.public_origin.as_deref());
+        }
+        let left = left.map(|left| (left.command, left.message));
+        let had_entry = block.is_some_and(|block| block.made_here);
+        self.say_what_stays(screen, left, had_entry, devices)
+    }
+
+    /// How many devices are paired.
+    fn devices(&self) -> usize {
+        let Ok(devices) = self.home.open_db().and_then(|db| db.list_paired_devices()) else {
+            return 0;
+        };
+        let now = now_iso();
+        let is_valid = |d: &&_| {
+            let d: &jeo_bot_types::PairedDevice = d;
+            d.revoked_at.is_none() && d.expires_at > now
+        };
+        devices.iter().filter(is_valid).count()
+    }
+
+    fn off_already(&self, screen: &mut Screen<'_>, other: Option<&str>) -> Done {
+        let Some(other) = other.map(|other| text(&json!(other))) else {
+            return self.tell(
+                screen,
+                "Phone access is off already.",
+                "휴대폰 접속은 이미 꺼져 있습니다.",
+            );
+        };
+        self.tell(
+            screen,
+            &format!("Phone access with Tailscale is off already.\nThe address {other} stays: it does not lead through Tailscale. You can remove it on\nthe page of JeoBts, under \"Other ways to connect\"."),
+            &format!("Tailscale을 통한 휴대폰 접속은 이미 꺼져 있습니다.\n{other} 주소는 Tailscale 주소가 아니라서 그대로 둡니다. JeoBts 페이지의\n'다른 연결 방법'에서 지울 수 있습니다."),
+        )
+    }
+
+    fn say_off(&self, screen: &mut Screen<'_>) -> Done {
+        self.tell(
+            screen,
+            "Phone access is off. Phones are shut out now.",
+            "휴대폰 접속을 껐습니다. 이제 휴대폰에서 들어올 수 없습니다.",
+        )
+    }
+
+    /// `left`: the command that removes an entry which is still there, and why JeoBts could not
+    /// remove one of its own.
+    fn say_what_stays(
+        &self,
+        screen: &mut Screen<'_>,
+        left: Option<(String, Option<String>)>,
+        had_entry: bool,
+        devices: usize,
+    ) -> Done {
+        let lang = self.lang();
+        let failure = match &left {
+            Some((command, None)) => {
+                self.tell(
+                    screen,
+                    &format!("Tailscale: the entry was made by hand, so it stays. To remove it:\n\n  {command}\n"),
+                    &format!("Tailscale: 직접 만든 설정이라 그대로 둡니다. 지우려면:\n\n  {command}\n"),
+                )?;
+                None
+            }
+            Some((command, Some(why))) => {
+                let why = text(&json!(why));
+                Some(lang.of(
+                    format!("Tailscale: JeoBts could not remove its entry ({why}). To remove it yourself:\n\n  {command}"),
+                    format!("Tailscale: JeoBts가 만든 설정을 지우지 못했습니다 ({why}). 직접 지우려면:\n\n  {command}"),
+                ))
+            }
+            None if had_entry => {
+                self.tell(
+                    screen,
+                    "Tailscale: the entry of JeoBts was removed.",
+                    "Tailscale: JeoBts가 만든 설정을 지웠습니다.",
+                )?;
+                None
+            }
+            None => None,
+        };
+        if let Some(stay) = words::devices_stay(lang, devices) {
+            self.show(screen, &stay)?;
+        }
+        match failure {
+            Some(failure) => Err(Halt::Say(failure)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// `start` can do something about this state.
+fn may_start(status: &Value) -> bool {
+    let is_repair = status["command"].is_null() && status["in_terminal"] != true;
+    match status["state"].as_str().unwrap_or_default() {
+        "ready" | "https_off" | "other_address" | "address_changed" | "account_changed"
+        | "port_moved" | "gone" | "failed" | "timeout" | "no_permission" => {
+            status["name"].is_string()
+        }
+        "funnel_on" => is_repair && status["name"].is_string(),
+        _ => false,
+    }
+}
+
+/// The running JeoBts, with a token that it accepts.
+struct Server<'a> {
+    job: &'a Job<'a>,
+    port: u16,
+    token: String,
+    csrf: String,
+}
+
+impl Server<'_> {
+    fn send(&self, method: &str, path: &str, body: Option<&Value>, limit: Duration) -> Done<Reply> {
+        let bearer = format!("Bearer {}", self.token);
+        let headers = [
+            ("Authorization", bearer.as_str()),
+            ("X-Jeo-Csrf-Token", self.csrf.as_str()),
+        ];
+        match request(self.port, method, path, &headers, body, limit) {
+            Ok(reply) => Ok(reply),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                self.job.halt(
+                    "JeoBts did not answer in time. Try again in a moment.",
+                    "JeoBts가 제때 응답하지 않았습니다. 잠시 후 다시 시도하세요.",
+                )
+            }
+            Err(_) => self.job.halt(
+                format!("JeoBts on port {} does not answer any more.", self.port),
+                format!("{}번 포트의 JeoBts가 더 이상 응답하지 않습니다.", self.port),
+            ),
+        }
+    }
+
+    /// The JSON of a good answer, or why JeoBts refused.
+    fn accept(&self, reply: Reply) -> Done<Value> {
+        if (200..300).contains(&reply.status) {
+            return Ok(reply.body);
+        }
+        let file = self.job.home.hosting_config_path();
+        let (en, ko) = match reply.body["error"].as_str().unwrap_or_default() {
+            "phone_busy" => (
+                "Phone access is being changed right now. Try again in a moment.".into(),
+                "휴대폰 접속 설정을 바꾸는 중입니다. 잠시 후 다시 시도하세요.".into(),
+            ),
+            "address_fixed" => (
+                "JeoBts was started with --public-origin, so this address stays open until you start it\nwithout that.".into(),
+                "JeoBts가 --public-origin으로 시작되어 이 주소는 계속 열려 있습니다.\n닫으려면 그 옵션 없이 다시 시작하세요.".into(),
+            ),
+            "not_on_local_address" => (
+                "Tailscale leads to 127.0.0.1. Start JeoBts without --host to use it on a phone.".into(),
+                "Tailscale은 127.0.0.1로 연결됩니다. 휴대폰에서 쓰려면 --host 없이 JeoBts를 시작하세요.".into(),
+            ),
+            "invalid_hosting_config" | "hosting_store_error" => (
+                format!("JeoBts cannot read or save its settings in {}.\nNothing was changed.", file.display()),
+                format!("JeoBts가 {} 설정 파일을 읽거나 저장할 수 없습니다.\n아무것도 바뀌지 않았습니다.", file.display()),
+            ),
+            _ if reply.status == 429 => (
+                "JeoBts gets too many requests right now. Try again in a minute.".into(),
+                "지금 JeoBts에 요청이 너무 많습니다. 1분 뒤에 다시 시도하세요.".into(),
+            ),
+            _ if reply.status == 404 => (
+                "The JeoBts that is running is older than this command. Start it again: with\n`jbs service install` if it runs in the background, else `jbs ui`.".into(),
+                "실행 중인 JeoBts가 이 명령보다 오래된 버전입니다. 다시 시작하세요.\n백그라운드에서 실행 중이면 `jbs service install`, 아니면 `jbs ui`입니다.".into(),
+            ),
+            error => {
+                let said = match reply.body["message"].as_str() {
+                    Some(message) => text(&json!(message)),
+                    None => text(&json!(format!("{} {error}", reply.status))),
+                };
+                (format!("JeoBts refused: {said}"), format!("JeoBts가 거절했습니다: {said}"))
+            }
+        };
+        self.job.halt::<Value>(en, ko)
+    }
+
+    /// Waits until JeoBts, or Tailscale, has done what it is at.
+    fn settled(&self, mut status: Value) -> Done<Value> {
+        let end = Instant::now() + WORK_LIMIT;
+        while status["state"] == "working" && Instant::now() < end {
+            std::thread::sleep(WORK_PAUSE);
+            status = self.accept(self.send("GET", STATUS, None, ASK_LIMIT)?)?;
+        }
+        Ok(status)
+    }
+
+    /// The paired devices, the newest first.
+    fn devices(&self) -> Done<Vec<Value>> {
+        let hosting = self.accept(self.send("GET", HOSTING, None, ASK_LIMIT)?)?;
+        Ok(hosting["devices"].as_array().cloned().unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests;

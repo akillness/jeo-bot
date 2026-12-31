@@ -160,6 +160,24 @@ jobs:
       - name: Pairing code and offline shell
         run: node --test test/web-ui-hosting.test.mjs test/page-shell.test.mjs test/page-chat.test.mjs test/page-composer.test.mjs test/page-list.test.mjs test/page-pages.test.mjs test/page-team.test.mjs test/page-phone.test.mjs
 
+  # Paths, process ending and pipes differ there. The test brings its own stand-in for Tailscale.
+  phone-windows:
+    name: phone access tests (windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust 1.87
+        uses: dtolnay/rust-toolchain@1.87.0
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Switch phone access on and off
+        run: cargo test -p jeo-bot-orch --test phone --locked
+
   verify-macos:
     name: verify (macos-15)
     runs-on: macos-15

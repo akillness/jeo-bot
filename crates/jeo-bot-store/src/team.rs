@@ -3,7 +3,7 @@
 
 use super::{
     fetch_task_in_conn, now_iso, random_hex, redact_json_value, table_exists, table_has_column,
-    write_private_file, BotHome, NewTaskInput, StateDb, StoreError,
+    write_private_file, BotHome, Conversation, ConversationMark, NewTaskInput, StateDb, StoreError,
 };
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use jeo_bot_policy::{
@@ -520,6 +520,37 @@ impl StateDb {
             .query_map(params![capped], map_run_row)?
             .collect::<Result<Vec<_>, _>>()?;
         runs.into_iter().map(|r| self.with_items(r)).collect()
+    }
+
+    /// The runs of a conversation that are older than `before`, newest first, items included.
+    /// With each comes its `rowid`, which a `ConversationMark` needs.
+    pub fn list_conversation_delegations(
+        &self,
+        of: Conversation<'_>,
+        before: Option<&ConversationMark>,
+        limit: usize,
+    ) -> Result<Vec<(DelegationRun, i64)>, StoreError> {
+        let place = match of {
+            Conversation::Session(_) => "session_id = ?1",
+            Conversation::First(_) => "host_bot_slug = ?1 AND session_id IS NULL",
+        };
+        let sql = format!(
+            "SELECT {RUN_COLUMNS}, rowid FROM delegations
+             WHERE {place} AND (created_at, rowid) < (?2, ?3)
+             ORDER BY created_at DESC, rowid DESC LIMIT ?4"
+        );
+        let (at, below) = ConversationMark::run_bound(before);
+        let capped = limit.min(500) as i64;
+        let runs = self
+            .conn
+            .prepare(&sql)?
+            .query_map(params![of.id(), at, below, capped], |r| {
+                Ok((map_run_row(r)?, r.get(16)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        runs.into_iter()
+            .map(|(run, rowid)| Ok((self.with_items(run)?, rowid)))
+            .collect()
     }
 
     /// How many runs each bot has led, open or finished. They go with the bot when it is removed.
@@ -1219,16 +1250,10 @@ impl StateDb {
                 "device lifetime must be {MIN_DEVICE_TTL_DAYS} to {MAX_DEVICE_TTL_DAYS} days"
             )));
         }
-        let label = redact_and_collapse_single_line(&strip_ansi_bidi_and_controls(label));
-        let label: String = label.trim().chars().take(MAX_DEVICE_LABEL_CHARS).collect();
         let now = Utc::now();
         let device = PairedDevice {
             id: format!("dev-{}", random_hex(8)?),
-            label: if label.is_empty() {
-                "device".to_string()
-            } else {
-                label
-            },
+            label: device_label(label),
             created_at: iso(now),
             last_seen_at: iso(now),
             expires_at: iso(now + Duration::days(i64::from(ttl_days))),
@@ -1328,6 +1353,16 @@ impl StateDb {
         self.append_audit_event("hosting", action, None, None, json!({ "device": id }))?;
         Ok(())
     }
+}
+
+/// The name of a device the way it is stored.
+pub fn device_label(raw: &str) -> String {
+    let label = redact_and_collapse_single_line(&strip_ansi_bidi_and_controls(raw));
+    let label: String = label.trim().chars().take(MAX_DEVICE_LABEL_CHARS).collect();
+    if label.is_empty() {
+        return "device".to_string();
+    }
+    label
 }
 
 fn iso(t: DateTime<Utc>) -> String {
@@ -1461,7 +1496,7 @@ fn map_device_row(r: &Row<'_>) -> rusqlite::Result<PairedDevice> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CompleteTaskInput, SCHEMA_VERSION};
+    use crate::{CompleteTaskInput, CONVERSATION_PAGE_BYTES, SCHEMA_VERSION};
     use jeo_bot_types::{
         AccessMode, BotConfig, TaskExecutionOptions, TeamApproval, TeamWorker, ThinkingLevel,
     };
@@ -2420,6 +2455,203 @@ mod tests {
         assert!(db
             .create_delegated_task(&run.id, link, task_for("ann"), None, Some("s-host"))
             .is_err());
+    }
+
+    /// Names of the tasks and runs of a conversation, newest first, read in pages of `size`.
+    fn pages_of(
+        db: &StateDb,
+        of: Conversation<'_>,
+        size: usize,
+        names: &BTreeMap<String, &str>,
+    ) -> Vec<Vec<String>> {
+        let mut pages = Vec::new();
+        let mut before = None;
+        loop {
+            let page = db.conversation_page(of, before.as_ref(), size).unwrap();
+            // What a page has to put back in order: at the same time, tasks stand before runs.
+            let mut row: Vec<(String, u8, String)> = Vec::new();
+            for t in &page.tasks {
+                row.push((t.created_at.clone(), 1, names[&t.id.to_string()].into()));
+            }
+            for r in &page.runs {
+                row.push((r.created_at.clone(), 0, names[&r.id].into()));
+            }
+            row.sort_by(|a, b| (&b.0, b.1).cmp(&(&a.0, a.1)));
+            pages.push(row.into_iter().map(|(_, _, name)| name).collect());
+            match page.next {
+                // As the text that goes to the page and back.
+                Some(next) => before = Some(next.to_string().parse().unwrap()),
+                None => return pages,
+            }
+        }
+    }
+
+    #[test]
+    fn a_conversation_is_read_page_by_page_with_tasks_and_runs_in_one_row_of_time() {
+        let t = TempHome::with_team("conversation");
+        let db = t.home.open_db().unwrap();
+        db.conn
+            .execute_batch(
+                "INSERT INTO bot_sessions(id, title, kind, status, bot_slug, created_at, updated_at)
+                 VALUES ('s-host', 'chat', 'direct', 'active', 'host', '2026-01-01', '2026-01-01');",
+            )
+            .unwrap();
+        let mut names = BTreeMap::new();
+        let mut set_time = |table: &str, id: String, name: &'static str, second: u32| {
+            let at = format!("2026-01-02T03:04:{second:02}.000Z");
+            let sql = format!("UPDATE {table} SET created_at = ?2 WHERE id = ?1");
+            assert_eq!(db.conn.execute(&sql, params![id, at]).unwrap(), 1);
+            names.insert(id, name);
+        };
+        let task = |bot: &str, session: Option<&str>| {
+            let task = db.create_task_in_session(task_for(bot), session).unwrap();
+            task.id.to_string()
+        };
+        let run = |session: Option<&str>| {
+            let mut input = run_input("plan");
+            input.session_id = session.map(str::to_string);
+            let run = db.create_delegation(input).unwrap();
+            db.cancel_delegation(&run.id, None).unwrap();
+            run.id
+        };
+        // The clock may have been set back, so ids need not follow the time.
+        set_time("tasks", task("host", None), "t5", 5);
+        set_time("tasks", task("host", None), "t1", 1);
+        set_time("tasks", task("host", None), "t2a", 2);
+        set_time("tasks", task("host", None), "t2b", 2);
+        set_time("delegations", run(None), "r2a", 2);
+        set_time("delegations", run(None), "r2b", 2);
+        set_time("delegations", run(None), "r4", 4);
+        // Not in it: another bot and another conversation.
+        set_time("tasks", task("ann", None), "ann", 3);
+        set_time("tasks", task("host", Some("s-host")), "session t", 3);
+        set_time("delegations", run(Some("s-host")), "session r", 3);
+
+        let all = ["t5", "r4", "t2b", "t2a", "r2b", "r2a", "t1"];
+        for size in 1..=8 {
+            let pages = pages_of(&db, Conversation::First("host"), size, &names);
+            assert_eq!(pages.concat(), all, "pages of {size}");
+            assert!(pages.iter().rev().skip(1).all(|p| p.len() == size));
+            assert_eq!(pages.len(), all.len().div_ceil(size), "no empty last page");
+        }
+        let in_session = pages_of(&db, Conversation::Session("s-host"), 1, &names);
+        assert_eq!(in_session, [["session t"], ["session r"]]);
+        let ann = pages_of(&db, Conversation::First("ann"), 50, &names);
+        assert_eq!(ann, [["ann"]]);
+        for empty in [
+            Conversation::First("bob"),
+            Conversation::First("s-host"),
+            Conversation::Session("host"),
+        ] {
+            assert_eq!(
+                pages_of(&db, empty, 50, &names),
+                [Vec::<String>::new()],
+                "{empty:?}"
+            );
+        }
+
+        // A deleted conversation does not fall into the first one, and can still be read.
+        assert!(db.delete_session("s-host").unwrap());
+        let first = pages_of(&db, Conversation::First("host"), 50, &names);
+        assert_eq!(first.concat(), all);
+        let gone = pages_of(&db, Conversation::Session("s-host"), 50, &names);
+        assert_eq!(gone, [["session t", "session r"]]);
+    }
+
+    #[test]
+    fn very_long_answers_end_a_page_earlier_and_none_is_left_out() {
+        let t = TempHome::with_team("conversation-long");
+        let db = t.home.open_db().unwrap();
+        let mut names = BTreeMap::new();
+        let mut entry = |name: &'static str, second: u32, bytes: usize| {
+            let table = match name.starts_with('r') {
+                true => "delegations",
+                false => "tasks",
+            };
+            let id = if table == "tasks" {
+                db.create_task(task_for("host")).unwrap().id.to_string()
+            } else {
+                let run = db.create_delegation(run_input("plan")).unwrap();
+                db.insert_delegation_items(&run.id, &[item("a", &[])])
+                    .unwrap();
+                // The page shows only the start of what a part said.
+                db.conn
+                    .execute(
+                        "UPDATE delegation_items SET result_text = ?2 WHERE delegation_id = ?1",
+                        params![run.id, "p".repeat(CONVERSATION_PAGE_BYTES)],
+                    )
+                    .unwrap();
+                db.cancel_delegation(&run.id, None).unwrap();
+                run.id
+            };
+            let sql = format!("UPDATE {table} SET created_at = ?2, result_text = ?3 WHERE id = ?1");
+            let at = format!("2026-01-02T03:04:{second:02}.000Z");
+            db.conn
+                .execute(&sql, params![id, at, "a".repeat(bytes)])
+                .unwrap();
+            names.insert(id, name);
+        };
+        const PAGE: usize = CONVERSATION_PAGE_BYTES;
+        entry("t1", 1, 10);
+        entry("t2", 2, 3 * PAGE);
+        entry("r3", 3, PAGE / 4);
+        entry("t4", 4, PAGE / 4);
+        entry("r5", 5, PAGE / 4);
+        entry("t6", 6, PAGE / 2);
+        entry("t7", 7, 2 * PAGE);
+        let pages = pages_of(&db, Conversation::First("host"), 50, &names);
+        assert_eq!(
+            pages,
+            [
+                vec!["t7"],
+                vec!["t6", "r5"],
+                vec!["t4", "r3"],
+                vec!["t2"],
+                vec!["t1"]
+            ]
+        );
+    }
+
+    #[test]
+    fn what_a_team_run_did_is_in_no_conversation_even_after_the_run_is_cleared_away() {
+        let t = TempHome::with_team("conversation-parts");
+        let db = t.home.open_db().unwrap();
+        let run = running(&db, &[item("a", &[])]);
+        let part = start_item(&db, &run, 0);
+        assert_eq!(part.session_id, None);
+        let of_ann = || db.conversation_page(Conversation::First("ann"), None, 50);
+        assert_eq!(of_ann().unwrap().tasks, []);
+        let of_host = db.conversation_page(Conversation::First("host"), None, 50);
+        let of_host = of_host.unwrap();
+        assert_eq!(of_host.tasks, []);
+        assert_eq!(of_host.runs.len(), 1);
+        assert_eq!(of_host.runs[0].items[0].title, "a", "with its parts");
+
+        db.conn
+            .execute("DELETE FROM delegations WHERE id = ?1", [&run.id])
+            .unwrap();
+        let left: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT delegation_id FROM tasks WHERE id = ?1",
+                [part.id as i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, None);
+        assert_eq!(of_ann().unwrap().tasks, []);
+
+        // Options that cannot be read hide neither the message nor its conversation.
+        for damaged in ["", "{", "null", "7"] {
+            let mine = db.create_task(task_for("ann")).unwrap();
+            db.conn
+                .execute(
+                    "UPDATE tasks SET options_json = ?2 WHERE id = ?1",
+                    params![mine.id as i64, damaged],
+                )
+                .unwrap();
+            assert_eq!(of_ann().unwrap().tasks[0].id, mine.id, "{damaged:?}");
+        }
     }
 
     #[test]

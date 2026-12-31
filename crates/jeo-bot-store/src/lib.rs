@@ -5,7 +5,7 @@ pub use engine_state::*;
 mod team;
 pub use team::*;
 
-use chrono::Utc;
+use chrono::{DateTime, Local, Utc};
 use jeo_bot_policy::{
     assert_no_raw_bot_secrets, available_task_slots, can_enqueue, can_session_transition,
     can_transition, check_transition, clamp_fallback_hops, clamp_max_hops, clamp_max_turns,
@@ -23,7 +23,7 @@ use jeo_bot_policy::{
 };
 use jeo_bot_types::{
     redact_workspace_display, AuditEvent, BotConfig, BotSessionRecord, ChannelConfig, ChannelKind,
-    CliAgentKind, DeliveryMode, HandoffStatus, ManagedAccountsFile, MemoryEntry,
+    CliAgentKind, DelegationRun, DeliveryMode, HandoffStatus, ManagedAccountsFile, MemoryEntry,
     ProviderCredentialEntry, ProviderCredentialsFile, RoomHandoff, RoomMessage, RoomState,
     RouterAuditRow, RouterConfig, RouterHealthRow, ScheduleKind, ScheduleRule, ScheduleRun,
     SessionKind, SessionStatus, TaskCounts, TaskEventRecord, TaskExecutionOptions, TaskRecord,
@@ -153,6 +153,27 @@ pub enum StoreError {
 
 pub fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// A saved time as the clock of this computer shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalTime {
+    /// `2026-12-31`
+    pub day: String,
+    /// `09:12`
+    pub clock: String,
+    pub days_ago: i64,
+}
+
+pub fn local_time(iso: &str) -> Option<LocalTime> {
+    let at = DateTime::parse_from_rfc3339(iso)
+        .ok()?
+        .with_timezone(&Local);
+    Some(LocalTime {
+        day: at.format("%Y-%m-%d").to_string(),
+        clock: at.format("%H:%M").to_string(),
+        days_ago: (Local::now().date_naive() - at.date_naive()).num_days(),
+    })
 }
 
 pub fn now_ms() -> i64 {
@@ -4101,6 +4122,13 @@ impl StateDb {
         Ok(out)
     }
 
+    /// The newest message of each room that has one, in one request for all rooms.
+    pub fn newest_room_messages(&self) -> Result<Vec<RoomMessage>, StoreError> {
+        let mut stmt = self.conn.prepare(NEWEST_ROOM_MESSAGES_SQL)?;
+        let rows = stmt.query_map([], map_room_message_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     pub fn room_messages_since(
         &self,
         room_id: &str,
@@ -4115,17 +4143,7 @@ impl StateDb {
              ORDER BY sequence ASC
              LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![room_id, after_seq, capped], |r| {
-            Ok(RoomMessage {
-                sequence: r.get(0)?,
-                room_id: r.get(1)?,
-                sender: r.get(2)?,
-                text: r.get(3)?,
-                root_human_seq: r.get(4)?,
-                hop: r.get(5)?,
-                created_at: r.get(6)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![room_id, after_seq, capped], map_room_message_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -4520,17 +4538,7 @@ impl StateDb {
              LIMIT ?2",
         )?;
         let mut rows = stmt
-            .query_map(params![room_id, limit as i64], |r| {
-                Ok(RoomMessage {
-                    sequence: r.get(0)?,
-                    room_id: r.get(1)?,
-                    sender: r.get(2)?,
-                    text: r.get(3)?,
-                    root_human_seq: r.get(4)?,
-                    hop: r.get(5)?,
-                    created_at: r.get(6)?,
-                })
-            })?
+            .query_map(params![room_id, limit as i64], map_room_message_row)?
             .collect::<Result<Vec<_>, _>>()?;
         rows.reverse();
         Ok(rows)
@@ -7398,6 +7406,77 @@ impl StateDb {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// The tasks of a conversation that are older than `before`, newest first. What a team run
+    /// did is not among them: `list_conversation_delegations` has the run itself.
+    pub fn list_conversation_tasks(
+        &self,
+        of: Conversation<'_>,
+        before: Option<&ConversationMark>,
+        limit: usize,
+    ) -> Result<Vec<TaskRecord>, StoreError> {
+        let (at, below) = ConversationMark::task_bound(before);
+        let capped = limit.min(500) as i64;
+        let mut stmt = self.conn.prepare(&of.tasks_sql())?;
+        let rows = stmt.query_map(params![of.id(), at, below, capped], map_task_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// The newest `limit` entries of a conversation that are older than `before`, tasks and team
+    /// runs in one row of time. `limit` is kept within `1..=CONVERSATION_PAGE_MAX`. Very long
+    /// answers end the page earlier, see `CONVERSATION_PAGE_BYTES`.
+    pub fn conversation_page(
+        &self,
+        of: Conversation<'_>,
+        before: Option<&ConversationMark>,
+        limit: usize,
+    ) -> Result<ConversationPage, StoreError> {
+        let limit = limit.clamp(1, CONVERSATION_PAGE_MAX);
+        // One more of each than is kept, to know whether anything is left.
+        let mut tasks = self.list_conversation_tasks(of, before, limit + 1)?;
+        let (mut runs, rowids): (Vec<_>, Vec<_>) = self
+            .list_conversation_delegations(of, before, limit + 1)?
+            .into_iter()
+            .unzip();
+        let mut row: Vec<ConversationMark> = tasks
+            .iter()
+            .map(|t| ConversationMark::new(&t.created_at, ConversationEntry::Task(t.id as i64)))
+            .collect();
+        row.extend(
+            runs.iter()
+                .zip(rowids)
+                .map(|(r, id)| ConversationMark::new(&r.created_at, ConversationEntry::Run(id))),
+        );
+        row.sort_by(|a, b| b.cmp(a));
+        // Both lists have the same order as the row, so what is left out stands at their ends.
+        let (mut next_task, mut next_run) = (tasks.iter(), runs.iter());
+        let mut bytes = 0;
+        let kept = row
+            .iter()
+            .take(limit)
+            .take_while(|m| {
+                bytes += match m.entry {
+                    ConversationEntry::Task(_) => next_task.next().map_or(0, task_text_bytes),
+                    ConversationEntry::Run(_) => next_run.next().map_or(0, run_text_bytes),
+                };
+                bytes <= CONVERSATION_PAGE_BYTES
+            })
+            .count()
+            .max(1);
+        let more = row.len() > kept;
+        row.truncate(kept);
+        let kept_runs = row
+            .iter()
+            .filter(|m| matches!(m.entry, ConversationEntry::Run(_)))
+            .count();
+        tasks.truncate(row.len() - kept_runs);
+        runs.truncate(kept_runs);
+        Ok(ConversationPage {
+            tasks,
+            runs,
+            next: row.pop().filter(|_| more),
+        })
+    }
+
     pub fn set_task_session(&self, task_id: u64, session_id: &str) -> Result<bool, StoreError> {
         validate_session_id(session_id)?;
         let id_i64 = i64::try_from(task_id)
@@ -7625,15 +7704,13 @@ impl StateDb {
         })
     }
 
+    /// Delete a conversation. Its tasks stay and keep its id, like the team runs of it. Without
+    /// the id they would turn up in the first conversation with the bot.
     pub fn delete_session(&self, id: &str) -> Result<bool, StoreError> {
-        self.with_savepoint("sp_delete_session", |conn| {
-            conn.execute(
-                "UPDATE tasks SET session_id = NULL WHERE session_id = ?1",
-                params![id],
-            )?;
-            let count = conn.execute("DELETE FROM bot_sessions WHERE id = ?1", params![id])?;
-            Ok(count > 0)
-        })
+        let count = self
+            .conn
+            .execute("DELETE FROM bot_sessions WHERE id = ?1", params![id])?;
+        Ok(count > 0)
     }
 
     pub fn touch_session_last_task(
@@ -7779,6 +7856,171 @@ impl StateDb {
         }
         Ok(counts)
     }
+}
+
+/// Most entries that `conversation_page` returns.
+pub const CONVERSATION_PAGE_MAX: usize = 200;
+
+/// A page of a conversation holds about this much text, or one entry that is longer. The answers
+/// are whole, and 50 of the longest would be 100 MB for a phone.
+pub const CONVERSATION_PAGE_BYTES: usize = 1024 * 1024;
+
+fn task_text_bytes(task: &TaskRecord) -> usize {
+    let texts = [&task.result_text, &task.error_text, &task.confirm_question];
+    task.prompt.len() + texts.into_iter().flatten().map(String::len).sum::<usize>()
+}
+
+fn run_text_bytes(run: &DelegationRun) -> usize {
+    // The browser gets no more than the start of a text of a part.
+    const PART: usize = 6_000;
+    let whole = |text: &Option<String>| text.as_ref().map_or(0, String::len);
+    let parts = run.items.iter().map(|item| {
+        item.prompt.len().min(PART) + whole(&item.result).min(PART) + whole(&item.error).min(PART)
+    });
+    run.request.len() + whole(&run.result) + whole(&run.error) + parts.sum::<usize>()
+}
+
+/// One conversation of the owner with a bot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Conversation<'a> {
+    /// Everything with this `session_id`, also when the session was deleted.
+    Session(&'a str),
+    /// The first conversation with this bot: everything without a session.
+    First(&'a str),
+}
+
+impl Conversation<'_> {
+    /// What `?1` is in the statements.
+    fn id(&self) -> &str {
+        match self {
+            Self::Session(id) | Self::First(id) => id,
+        }
+    }
+
+    fn tasks_sql(&self) -> String {
+        let place = match self {
+            Self::Session(_) => "session_id = ?1",
+            Self::First(_) => "bot_slug = ?1 AND session_id IS NULL",
+        };
+        // A run that was cleared away leaves its tasks without `delegation_id`; what they were
+        // for still stands in their options. Options that cannot be read hide no message, like in
+        // `map_task_row`. The ids come first, so that a long conversation is sorted without all
+        // its texts.
+        format!(
+            "SELECT id, bot_slug, title, prompt, state, mode, provider, model,
+                    requested_thinking, effective_thinking, thinking_note, stage,
+                    route_summary, fallback_count, latency_ms, result_text, error_text,
+                    confirm_question, confirm_options_json, confirm_choice_index,
+                    confirm_choice_label, parent_task_id, created_at, started_at,
+                    updated_at, finished_at, options_json, session_id
+             FROM tasks
+             WHERE id IN (
+                 SELECT id FROM tasks
+                 WHERE {place} AND (created_at, id) < (?2, ?3) AND delegation_id IS NULL
+                   AND CASE WHEN json_valid(options_json)
+                       THEN json_extract(options_json, '$.delegation') END IS NULL
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?4
+             )
+             ORDER BY created_at DESC, id DESC"
+        )
+    }
+}
+
+/// What a `ConversationMark` stands at. At the same time a task is newer than a run, so runs come
+/// first here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ConversationEntry {
+    /// `rowid` of the run; its own id is random.
+    Run(i64),
+    Task(i64),
+}
+
+/// A place in a conversation; the newer one is greater. As text it is
+/// `<created_at>~t<task id>` or `<created_at>~r<rowid>`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ConversationMark {
+    pub created_at: String,
+    pub entry: ConversationEntry,
+}
+
+impl ConversationMark {
+    /// Greater than every time stamp.
+    const END: &'static str = "~";
+
+    fn new(created_at: &str, entry: ConversationEntry) -> Self {
+        Self {
+            created_at: created_at.to_string(),
+            entry,
+        }
+    }
+
+    /// `(created_at, id)` of the tasks older than `before` is below this.
+    fn task_bound(before: Option<&Self>) -> (&str, i64) {
+        match before {
+            None => (Self::END, 0),
+            Some(mark) => match mark.entry {
+                ConversationEntry::Task(id) => (&mark.created_at, id),
+                ConversationEntry::Run(_) => (&mark.created_at, 0),
+            },
+        }
+    }
+
+    /// `(created_at, rowid)` of the runs older than `before` is below this.
+    fn run_bound(before: Option<&Self>) -> (&str, i64) {
+        match before {
+            None => (Self::END, 0),
+            Some(mark) => match mark.entry {
+                ConversationEntry::Task(_) => (&mark.created_at, i64::MAX),
+                ConversationEntry::Run(rowid) => (&mark.created_at, rowid),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for ConversationMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, id) = match self.entry {
+            ConversationEntry::Task(id) => ('t', id),
+            ConversationEntry::Run(id) => ('r', id),
+        };
+        write!(f, "{}~{kind}{id}", self.created_at)
+    }
+}
+
+impl FromStr for ConversationMark {
+    type Err = StoreError;
+
+    fn from_str(raw: &str) -> Result<Self, StoreError> {
+        let parse = || {
+            let (at, entry) = raw.split_once('~')?;
+            // Time stamps are compared as text, so only the form of `now_iso` will do.
+            let time = chrono::DateTime::parse_from_rfc3339(at).ok()?;
+            let time = time.with_timezone(&Utc);
+            if time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true) != at {
+                return None;
+            }
+            let number = |digits: &str| {
+                let only_digits = digits.bytes().all(|b| b.is_ascii_digit());
+                digits.parse().ok().filter(|id| only_digits && *id > 0)
+            };
+            let entry = match entry.strip_prefix('t') {
+                Some(id) => ConversationEntry::Task(number(id)?),
+                None => ConversationEntry::Run(number(entry.strip_prefix('r')?)?),
+            };
+            Some(Self::new(at, entry))
+        };
+        parse().ok_or_else(|| StoreError::InvalidArg("invalid place in a conversation".into()))
+    }
+}
+
+/// A piece of a conversation, both lists newest first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConversationPage {
+    pub tasks: Vec<TaskRecord>,
+    pub runs: Vec<DelegationRun>,
+    /// The oldest entry of the page, if there are older ones.
+    pub next: Option<ConversationMark>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7947,6 +8189,23 @@ fn insert_task_event_in_conn(
         message: message.to_string(),
         payload_json: payload.cloned(),
         created_at: created_at.to_string(),
+    })
+}
+
+const NEWEST_ROOM_MESSAGES_SQL: &str =
+    "SELECT m.sequence, m.room_id, m.sender, m.text, m.root_human_seq, m.hop, m.created_at
+     FROM bot_rooms r JOIN bot_room_messages m ON m.sequence =
+         (SELECT MAX(sequence) FROM bot_room_messages WHERE room_id = r.id)";
+
+fn map_room_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RoomMessage> {
+    Ok(RoomMessage {
+        sequence: r.get(0)?,
+        room_id: r.get(1)?,
+        sender: r.get(2)?,
+        text: r.get(3)?,
+        root_human_seq: r.get(4)?,
+        hop: r.get(5)?,
+        created_at: r.get(6)?,
     })
 }
 
@@ -8665,6 +8924,25 @@ fn map_router_health_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RouterHealth
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_time_is_shown_on_the_clock_of_this_computer() {
+        // The same instant, written in two ways. Which hour it is depends on this computer.
+        let noon = local_time("2020-01-15T12:00:00.000Z").unwrap();
+        assert_eq!(
+            Some(&noon),
+            local_time("2020-01-15T21:00:00+09:00").as_ref()
+        );
+        assert!(
+            noon.days_ago > 0 && noon.day.starts_with("2020-01-1"),
+            "{noon:?}"
+        );
+        assert_eq!((noon.clock.len(), &noon.clock[2..3]), (5, ":"));
+        assert_eq!(local_time("yesterday"), None);
+        let today = local_time(&now_iso()).unwrap();
+        // Unless midnight has just passed.
+        assert!((0..=1).contains(&today.days_ago), "{today:?}");
+    }
 
     #[test]
     fn a_test_cannot_use_the_real_home() {
@@ -11825,7 +12103,7 @@ mod tests {
 
         // Delete session unlinks task without deleting task
         assert!(db.delete_session("sess-test1").unwrap());
-        assert_eq!(db.get_task(t.id).unwrap().unwrap().session_id, None);
+        assert_eq!(db.get_task(t.id).unwrap().unwrap().session_id, t.session_id);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -12027,6 +12305,82 @@ mod tests {
             p_handoff.contains("idx_bot_room_handoffs_room_root"),
             "{p_handoff}"
         );
+    }
+
+    #[test]
+    fn a_page_of_a_conversation_and_the_newest_room_messages_are_found_by_an_index() {
+        let db = StateDb::open_in_memory().unwrap();
+        let plan = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> String {
+            let sql = format!("EXPLAIN QUERY PLAN {sql}");
+            let mut stmt = db.conn.prepare(&sql).unwrap();
+            let lines = stmt.query_map(params, |r| r.get::<_, String>(3)).unwrap();
+            lines.collect::<Result<Vec<_>, _>>().unwrap().join(" | ")
+        };
+        let page: &[&dyn rusqlite::ToSql] = &[&"x", &"2026-01-02T03:04:05.678Z", &9, &51];
+
+        // The index has the order of time; what is sorted at the end is only the page.
+        let first = plan(&Conversation::First("sec").tasks_sql(), page);
+        assert!(
+            first.contains("idx_tasks_bot_created (bot_slug=? AND created_at<?)"),
+            "{first}"
+        );
+        assert_eq!(first.matches("USE TEMP B-TREE").count(), 1, "{first}");
+        // Only the rows of this conversation are read.
+        let session = plan(&Conversation::Session("sess-1").tasks_sql(), page);
+        assert!(session.contains("INDEX idx_tasks_session"), "{session}");
+        assert!(session.contains("(session_id=?)"), "{session}");
+        let rooms = plan(NEWEST_ROOM_MESSAGES_SQL, &[]);
+        assert!(
+            rooms.contains("idx_bot_room_messages_room (room_id=?)"),
+            "{rooms}"
+        );
+        assert!(!rooms.contains("SCAN m"), "{rooms}");
+    }
+
+    #[test]
+    fn a_place_in_a_conversation_is_read_back_from_its_text() {
+        for text in [
+            "2026-01-02T03:04:05.678Z~t12",
+            "2026-01-02T03:04:05.000Z~r7",
+        ] {
+            assert_eq!(text.parse::<ConversationMark>().unwrap().to_string(), text);
+        }
+        for wrong in [
+            "",
+            "~",
+            "12",
+            "2026-01-02T03:04:05.678Z",
+            "2026-01-02T03:04:05.678Z~",
+            "2026-01-02T03:04:05.678Z~t",
+            "2026-01-02T03:04:05.678Z~x1",
+            "2026-01-02T03:04:05.678Z~t0",
+            "2026-01-02T03:04:05.678Z~t-1",
+            "2026-01-02T03:04:05.678Z~t+1",
+            "2026-01-02T03:04:05.678Z~t99999999999999999999",
+            "2026-01-02T03:04:05.678Z~t1~t2",
+            "2026-01-02T03:04:05Z~t1",
+            "2026-01-02T03:04:05.678+09:00~t1",
+            "2026-13-02T03:04:05.678Z~t1",
+            "yesterday~t1",
+        ] {
+            assert!(wrong.parse::<ConversationMark>().is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn the_newest_message_of_every_room_comes_in_one_request() {
+        let db = StateDb::open_in_memory().unwrap();
+        let room = |name: &str| db.create_room(name, &["sec".into()], 4, 12).unwrap().id;
+        let (a, b, _empty) = (room("A"), room("B"), room("Empty"));
+        for (room, text) in [(&a, "old"), (&b, "hello"), (&a, "new")] {
+            db.post_human_message_and_reserve(room, "human", text, &[])
+                .unwrap();
+        }
+        let mut newest = db.newest_room_messages().unwrap();
+        newest.sort_by_key(|m| m.sequence);
+        let texts: Vec<_> = newest.iter().map(|m| (&m.room_id, &*m.text)).collect();
+        assert_eq!(texts, [(&b, "hello"), (&a, "new")]);
+        assert_eq!(newest[1..], db.recent_room_messages(&a, 1).unwrap());
     }
 
     #[test]

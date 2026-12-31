@@ -494,7 +494,8 @@ pub fn default_path_dirs() -> &'static [&'static str] {
     }
 }
 
-fn is_trusted_dir(dir: &Path) -> bool {
+/// A folder that not every user of this computer can write to.
+pub(crate) fn is_trusted_dir(dir: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(dir) else {
         return false;
     };

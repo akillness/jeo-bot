@@ -7,11 +7,14 @@
 //! no header and sends a local `Host` cannot be told from a program on this computer.
 
 use super::*;
+use crate::tailscale::account_key;
 use jeo_bot_policy::{
     hmac_sha256, normalize_public_origin, sha256_hex, validate_hosting_config, TeamPolicyError,
 };
-use jeo_bot_types::{HostingConfigFile, PairedDevice};
-use std::sync::{OnceLock, RwLock};
+use jeo_bot_store::{device_label, MAX_DEVICE_LABEL_CHARS};
+use jeo_bot_types::{HostingConfigFile, PairedDevice, PhoneAccess};
+use std::sync::{OnceLock, RwLock, RwLockReadGuard};
+use std::time::SystemTime;
 
 pub(crate) const UI_DEVICE_COOKIE_NAME: &str = "jeo_ui_device";
 
@@ -48,16 +51,71 @@ const FORWARDING_HEADERS: [&str; 7] = [
 /// The answer of the Web UI to a forwarded request while no public address is saved.
 const NO_PUBLIC_ADDRESS: &str = "This request came through a tunnel or proxy, but no public address is saved yet: on the computer that runs JeoBts, open the local address, go to Providers & JEV, then Devices & hosting, and save the public address first.";
 
+/// What somebody gets who may not open the page of phone access. It is the only 403 without JSON;
+/// the page of a paired phone knows by that what happened.
+const PRIVATE_PAGE: &str = "\
+This page is private. If it is yours: open the Tailscale app on this device and sign in
+with the account that your computer uses.
+비공개 페이지입니다. 내 페이지라면 이 기기의 Tailscale 앱에서 컴퓨터와 같은 계정으로 로그인하세요.
+";
+
+/// When a file was written and how long it is. Every save makes another one.
+type Stamp = Option<(SystemTime, u64)>;
+
+/// The part of `hosting.json` that decides who gets in.
+#[derive(Debug, Default)]
+struct SavedAddress {
+    origin: Option<String>,
+    phone: Option<PhoneAccess>,
+    /// Of the file that this comes from.
+    stamp: Stamp,
+}
+
+impl SavedAddress {
+    /// With a broken `hosting.json` there is no public address, so forwarded requests are refused.
+    fn read(home: &BotHome) -> Self {
+        // First the stamp: a file that is replaced right now is read again next time.
+        let stamp = Self::stamp(home).unwrap_or_default();
+        match home.load_hosting_config() {
+            Ok(config) => {
+                let config = config.unwrap_or_default();
+                Self {
+                    origin: config.public_origin,
+                    phone: config.phone,
+                    stamp,
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "Ignoring hosting.json: {}",
+                    sanitize_agent_text(&e.to_string())
+                );
+                Self {
+                    stamp,
+                    ..Self::default()
+                }
+            }
+        }
+    }
+
+    fn stamp(home: &BotHome) -> std::io::Result<Stamp> {
+        match std::fs::metadata(home.hosting_config_path()) {
+            Ok(meta) => Ok(Some((meta.modified()?, meta.len()))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// The one https origin that may reach this host besides the bind address.
 #[derive(Debug, Default)]
 pub(crate) struct PublicOrigin {
     from_flag: Option<String>,
-    from_config: RwLock<Option<String>>,
+    saved: RwLock<SavedAddress>,
 }
 
 impl PublicOrigin {
-    /// `--public-origin` wins over `hosting.json`. With a broken `hosting.json` there is no public
-    /// address, so forwarded requests are refused.
+    /// `--public-origin` wins over `hosting.json`.
     pub(crate) fn resolve(home: &BotHome, flag: Option<&str>) -> Result<Self, OrchError> {
         let from_flag = match flag {
             Some(raw) => {
@@ -71,19 +129,9 @@ impl PublicOrigin {
             }
             None => None,
         };
-        let from_config = match home.load_hosting_config() {
-            Ok(cfg) => cfg.and_then(|c| c.public_origin),
-            Err(e) => {
-                eprintln!(
-                    "Ignoring hosting.json: {}",
-                    sanitize_agent_text(&e.to_string())
-                );
-                None
-            }
-        };
         Ok(Self {
             from_flag,
-            from_config: RwLock::new(from_config),
+            saved: RwLock::new(SavedAddress::read(home)),
         })
     }
 
@@ -91,21 +139,52 @@ impl PublicOrigin {
     pub(crate) fn fixed(origin: &str) -> Self {
         Self {
             from_flag: Some(origin.to_string()),
-            from_config: RwLock::new(None),
+            ..Self::default()
         }
     }
 
-    pub(crate) fn current(&self) -> Option<String> {
-        self.from_flag.clone().or_else(|| {
-            self.from_config
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        })
+    fn saved(&self) -> RwLockReadGuard<'_, SavedAddress> {
+        self.saved.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn set_from_config(&self, origin: Option<String>) {
-        *self.from_config.write().unwrap_or_else(|e| e.into_inner()) = origin;
+    pub(crate) fn current(&self) -> Option<String> {
+        self.from_flag
+            .clone()
+            .or_else(|| self.saved().origin.clone())
+    }
+
+    /// `--public-origin`.
+    pub(super) fn flag(&self) -> Option<&str> {
+        self.from_flag.as_deref()
+    }
+
+    /// Takes over what is saved now. It is read under the lock: of two changes at the same time,
+    /// the one that comes later here finds both.
+    pub(super) fn follow(&self, home: &BotHome) {
+        let mut saved = self.saved.write().unwrap_or_else(|e| e.into_inner());
+        *saved = SavedAddress::read(home);
+    }
+
+    /// Another JeoBts of the same home may have switched phone access off, and nobody tells this
+    /// one. So it looks at the file before it lets somebody in.
+    pub(crate) fn keep_up(&self, home: &BotHome) {
+        if SavedAddress::stamp(home).is_ok_and(|now| now != self.saved().stamp) {
+            self.follow(home);
+        }
+    }
+
+    /// Phone access is for devices of the owner's own Tailscale network, and with `only_me` for
+    /// those of the owner's account. An address of another tunnel has no such rule.
+    pub(crate) fn shuts_out(&self, visitor: &Visitor) -> bool {
+        let saved = self.saved();
+        let Some(phone) = &saved.phone else {
+            return false;
+        };
+        if self.flag().is_some_and(|flag| flag != phone.origin()) {
+            return false;
+        }
+        // Without a saved account nobody has the right one.
+        visitor.funnel || phone.only_me && visitor.account.as_ref() != Some(&phone.owner)
     }
 
     fn source(&self) -> &'static str {
@@ -161,6 +240,52 @@ impl PublicOrigin {
     }
 }
 
+/// What Tailscale adds about the person behind a request. It only ever keeps somebody out, so a
+/// program that writes these headers itself gains nothing.
+pub(crate) struct Visitor {
+    /// Came from the internet, through Tailscale Funnel.
+    funnel: bool,
+    /// The account in the form of `hosting.json`.
+    account: Option<String>,
+}
+
+impl Visitor {
+    pub(crate) fn of(headers: &BTreeMap<String, String>) -> Self {
+        Self {
+            funnel: headers.contains_key("tailscale-funnel-request"),
+            account: headers
+                .get("tailscale-user-login")
+                .and_then(|login| account_key(login)),
+        }
+    }
+}
+
+/// Does phone access keep the sender of this public request out? Slack and Discord call their
+/// signed webhooks from the internet and have no account.
+pub(crate) fn visitor_refused(
+    public: &PublicOrigin,
+    method: &str,
+    path: &str,
+    headers: &BTreeMap<String, String>,
+) -> bool {
+    !is_signed_webhook(method, path) && public.shuts_out(&Visitor::of(headers))
+}
+
+pub(crate) fn refuse_visitor(
+    stream: &TcpStream,
+    headers: &BTreeMap<String, String>,
+    drain_deadline: Duration,
+) -> Result<(), std::io::Error> {
+    let text = "text/plain; charset=utf-8";
+    write_ui_bytes(stream, 403, "Forbidden", text, PRIVATE_PAGE.as_bytes(), &[])?;
+    // Closing a connection with something unread in it can take the answer away from Tailscale,
+    // and the phone would be told that JeoBts is not running.
+    if parse_content_length(headers) != Ok(0) {
+        drain(stream, drain_deadline);
+    }
+    Ok(())
+}
+
 /// Refuses a request from outside while the owner has not saved where people may come in. Without
 /// an address, no cookie and no token counts on the way through a proxy.
 pub(super) fn refuse_without_address(stream: &UiStream) -> Result<(), std::io::Error> {
@@ -171,13 +296,15 @@ pub(super) fn refuse_without_address(stream: &UiStream) -> Result<(), std::io::E
 /// Everything the public origin can reach. The rest of the server answers 403 there, even with
 /// a valid token.
 pub(crate) fn is_public_route(method: &str, path: &str) -> bool {
-    is_ui_route(path)
-        || matches!(
-            (method, path),
-            ("GET", "/healthz")
-                | ("POST", "/v1/channels/slack/events")
-                | ("POST", "/v1/channels/discord/interactions")
-        )
+    is_ui_route(path) || (method, path) == ("GET", "/healthz") || is_signed_webhook(method, path)
+}
+
+fn is_signed_webhook(method: &str, path: &str) -> bool {
+    let is_webhook = matches!(
+        path,
+        "/v1/channels/slack/events" | "/v1/channels/discord/interactions"
+    );
+    method == "POST" && is_webhook
 }
 
 // ---------------------------------------------------------------------------
@@ -357,11 +484,14 @@ fn owner_gave_folder(home: &BotHome, slug: &str, folder: &str) -> bool {
 struct PairingCode {
     hash: String,
     expires_at: Instant,
+    /// The chat that was open on the computer; the new device opens the same one.
+    open: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Redeem {
-    Accepted,
+    /// With the `open` of the code.
+    Accepted(Option<String>),
     Invalid,
     TooManyAttempts,
 }
@@ -398,7 +528,7 @@ fn new_pair_code() -> Result<String, OrchError> {
 }
 
 impl PairingCodes {
-    fn create(&mut self, now: Instant) -> Result<String, OrchError> {
+    fn create(&mut self, now: Instant, open: Option<String>) -> Result<String, OrchError> {
         let shown = new_pair_code()?;
         self.live.retain(|c| c.expires_at > now);
         while self.live.len() >= MAX_LIVE_PAIR_CODES {
@@ -407,6 +537,7 @@ impl PairingCodes {
         self.live.push_back(PairingCode {
             hash: hash_pair_code(&normalize_pair_code(&shown)),
             expires_at: now + PAIR_CODE_TTL,
+            open,
         });
         Ok(shown)
     }
@@ -426,11 +557,8 @@ impl PairingCodes {
                 hit = Some(i);
             }
         }
-        match hit {
-            Some(i) => {
-                self.live.remove(i);
-                Redeem::Accepted
-            }
+        match hit.and_then(|i| self.live.remove(i)) {
+            Some(code) => Redeem::Accepted(code.open),
             None => Redeem::Invalid,
         }
     }
@@ -467,6 +595,8 @@ pub(crate) struct HostingState {
     /// database on every poll.
     checks: Mutex<DeviceChecks>,
     csrf_key: OnceLock<String>,
+    /// Two devices that arrive at the same moment do not get the same name.
+    naming: Mutex<()>,
 }
 
 impl HostingState {
@@ -582,14 +712,45 @@ impl HostingState {
         Ok(revoked)
     }
 
+    /// The device that this browser is so far.
+    fn previous(&self, home: &BotHome, headers: &BTreeMap<String, String>) -> Option<String> {
+        let secret = extract_cookie(headers, UI_DEVICE_COOKIE_NAME).ok()??;
+        Some(self.authenticate(home, &secret)?.id)
+    }
+
     /// Drop the device a browser was using before it signed in another way.
     pub(crate) fn revoke_previous(&self, home: &BotHome, headers: &BTreeMap<String, String>) {
-        if let Ok(Some(secret)) = extract_cookie(headers, UI_DEVICE_COOKIE_NAME) {
-            if let Some(old) = self.authenticate(home, &secret) {
-                let _ = self.revoke(home, &old.id);
-            }
+        if let Some(old) = self.previous(home, headers) {
+            let _ = self.revoke(home, &old);
         }
     }
+}
+
+/// The devices that can still sign in, the newest first.
+pub(super) fn valid_devices(home: &BotHome) -> Result<Vec<PairedDevice>, StoreError> {
+    let now = now_iso();
+    let mut devices = home.open_db()?.list_paired_devices()?;
+    devices.retain(|d| d.revoked_at.is_none() && d.expires_at > now);
+    Ok(devices)
+}
+
+/// `label`, or `label 2` and so on if one of `others` is called so already: in a list with two
+/// "Android" nobody could tell which one to remove.
+fn free_label(label: &str, others: &[PairedDevice]) -> String {
+    let label = device_label(label);
+    let is_free = |name: &String| others.iter().all(|d| d.label != *name);
+    let numbered = (2..).map(|n| {
+        let end = format!(" {n}");
+        let start: String = label
+            .chars()
+            .take(MAX_DEVICE_LABEL_CHARS - end.len())
+            .collect();
+        format!("{}{end}", start.trim_end())
+    });
+    std::iter::once(label.clone())
+        .chain(numbered)
+        .find(is_free)
+        .unwrap_or(label)
 }
 
 /// `Set-Cookie` value for a UI cookie. `Secure` whenever the request came over https.
@@ -613,7 +774,7 @@ fn respond(
     write_ui_json_scrub(stream, status, reason, payload, &[], Some(server_token))
 }
 
-fn respond_store_error(
+pub(super) fn respond_store_error(
     stream: &UiStream,
     err: &StoreError,
     server_token: &str,
@@ -643,15 +804,14 @@ fn hosting_payload(
     caller: &Caller,
     peer_is_loopback: bool,
 ) -> Result<Value, StoreError> {
-    let config = home.load_hosting_config()?.unwrap_or_default();
-    let now = now_iso();
-    let mut devices = home.open_db()?.list_paired_devices()?;
-    devices.retain(|d| {
-        d.revoked_at.is_none()
-            && d.expires_at > now
-            // A device sees itself; the full list belongs to the owner.
-            && (caller.is_owner() || caller.device_id.as_deref() == Some(d.id.as_str()))
-    });
+    let mut config = json!(home.load_hosting_config()?.unwrap_or_default());
+    // Which account it is stays in the file, also in this form.
+    if let Some(phone) = config.get_mut("phone").and_then(Value::as_object_mut) {
+        phone.remove("owner");
+    }
+    let mut devices = valid_devices(home)?;
+    // A device sees itself; the full list belongs to the owner.
+    devices.retain(|d| caller.is_owner() || caller.device_id.as_deref() == Some(d.id.as_str()));
     let public = &ui_state.hosting.public;
     Ok(json!({
         "config": config,
@@ -723,10 +883,11 @@ pub(super) fn handle_config(
             }
         },
     };
-    let mut switches = [None, None];
-    for (slot, key) in switches
-        .iter_mut()
-        .zip(["run_schedules", "resume_channels"])
+    let mut switches = [None; 3];
+    for (slot, key) in
+        switches
+            .iter_mut()
+            .zip(["run_schedules", "resume_channels", "phone_only_me"])
     {
         *slot = match parsed.get(key) {
             None => None,
@@ -739,6 +900,12 @@ pub(super) fn handle_config(
         Some(Value::String(s)) => Some(s.as_str()),
         Some(_) => return bad("invalid_expected_updated_at"),
     };
+    let changes_phone = public_origin.is_some() || switches[2].is_some();
+    let owner = match switches[2].map(|on| phone::account_for(home, ui_state, on)) {
+        None => None,
+        Some(Ok(owner)) => owner,
+        Some(Err(refusal)) => return phone::write(stream, Err(refusal), server_token),
+    };
     let saved = home.update_hosting_config(|cfg| {
         if expected.is_some_and(|e| e != cfg.updated_at) {
             return Err(StoreError::Conflict(
@@ -746,6 +913,10 @@ pub(super) fn handle_config(
             ));
         }
         if let Some(origin) = public_origin {
+            // What is known about phone access belongs to its own address.
+            if cfg.public_origin != origin {
+                cfg.phone = None;
+            }
             cfg.public_origin = origin;
         }
         if let Some(days) = device_ttl_days {
@@ -757,11 +928,23 @@ pub(super) fn handle_config(
         if let Some(on) = switches[1] {
             cfg.resume_channels = on;
         }
+        if let Some(on) = switches[2] {
+            let phone = cfg.phone.as_mut().ok_or_else(|| {
+                StoreError::Conflict("phone access was switched off just now".to_string())
+            })?;
+            phone.only_me = on;
+            if let Some(owner) = owner {
+                phone.owner = owner;
+            }
+        }
         Ok(true)
     });
     match saved {
         Ok(cfg) => {
-            ui_state.hosting.public.set_from_config(cfg.public_origin);
+            ui_state.hosting.public.follow(home);
+            if changes_phone {
+                ui_state.phone.forget(&cfg);
+            }
             handle_get(
                 home,
                 stream,
@@ -775,17 +958,40 @@ pub(super) fn handle_config(
     }
 }
 
+/// Is this the key of a chat that the page could open? `bot:<slug>`, `sess-...` or `room:<id>`.
+pub(super) fn is_known_chat(home: &BotHome, key: &str, server_token: &str) -> bool {
+    if let Some(id) = key.strip_prefix("room:") {
+        let room = || home.open_db()?.get_room(id);
+        return is_safe_path_id(id) && room().is_ok();
+    }
+    match parse_conversation(key, server_token) {
+        Some(Conversation::First(slug)) => home.load_bot(slug).is_ok(),
+        Some(Conversation::Session(id)) => {
+            let session = home.open_db().and_then(|db| db.get_session(id));
+            session.is_ok_and(|s| s.is_some())
+        }
+        None => false,
+    }
+}
+
 pub(super) fn handle_pair_code(
+    home: &BotHome,
     stream: &UiStream,
     ui_state: &UiServerState,
+    body: &[u8],
     server_token: &str,
 ) -> Result<(), std::io::Error> {
+    let parsed = parse_json_object(body).unwrap_or(Value::Null);
+    // A chat that is not there is no reason to have no code.
+    let open = parsed["open"]["key"]
+        .as_str()
+        .filter(|key| is_known_chat(home, key, server_token));
     let created = ui_state
         .hosting
         .codes
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .create(Instant::now());
+        .create(Instant::now(), open.map(str::to_string));
     let Ok(code) = created else {
         return respond(
             stream,
@@ -797,9 +1003,12 @@ pub(super) fn handle_pair_code(
     };
     let public = ui_state.hosting.public.current();
     let origin = public.clone().unwrap_or_else(|| bound_origin(ui_state));
+    let url = format!("{origin}/#pair={code}");
     let payload = json!({
         "code": code,
-        "url": format!("{origin}/#pair={code}"),
+        "url": url,
+        // One text per row. A longer link has no picture.
+        "qr": crate::qr::rows(&url),
         "expires_at": iso_utc(unix_now_secs() + PAIR_CODE_TTL.as_secs() as i64),
         "expires_in_secs": PAIR_CODE_TTL.as_secs(),
         // Without a public address the link only opens where this host is directly reachable.
@@ -916,11 +1125,11 @@ pub(super) fn handle_pair<R: BufRead>(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .redeem(code, Instant::now());
-    match redeemed {
+    let open = match redeemed {
         Redeem::TooManyAttempts => return too_many(),
         Redeem::Invalid => return error(401, "Unauthorized", "invalid_or_expired_code"),
-        Redeem::Accepted => {}
-    }
+        Redeem::Accepted(open) => open,
+    };
 
     let label = parsed.get("label").and_then(Value::as_str).unwrap_or("");
     // Someone may paste the code into the name field; the name is stored and shown.
@@ -938,8 +1147,14 @@ pub(super) fn handle_pair<R: BufRead>(
     let added = random_hex(32).ok().and_then(|secret| {
         let csrf = ui_state.hosting.device_csrf(home, &secret)?;
         let hash = sha256_hex(secret.as_bytes());
+        let _one_at_a_time = ui_state.hosting.naming.lock();
+        let mut others = valid_devices(home).ok()?;
+        // The device that this browser was before goes away below.
+        let previous = ui_state.hosting.previous(home, headers);
+        others.retain(|d| Some(&d.id) != previous.as_ref());
         let db = home.open_db().ok()?;
-        let device = db.add_paired_device(label, &hash, ttl_days).ok()?;
+        let label = free_label(label, &others);
+        let device = db.add_paired_device(&label, &hash, ttl_days).ok()?;
         Some((secret, csrf, device))
     });
     let Some((secret, csrf, device)) = added else {
@@ -967,6 +1182,7 @@ pub(super) fn handle_pair<R: BufRead>(
             "csrf_token": csrf,
             "csrf_header": "X-Jeo-Csrf-Token",
             "device": device,
+            "open": open.map(|key| json!({ "key": key })),
         }),
         &[
             ("Set-Cookie", device_cookie.as_str()),
@@ -1003,7 +1219,7 @@ mod tests {
     fn pairing_codes_are_readable_single_use_and_short_lived() {
         let mut codes = PairingCodes::default();
         let now = Instant::now();
-        let first = codes.create(now).unwrap();
+        let first = codes.create(now, None).unwrap();
         assert_eq!(first.len(), 11, "{first}");
         assert!(first.bytes().enumerate().all(|(i, b)| if i == 5 {
             b == b'-'
@@ -1017,10 +1233,10 @@ mod tests {
 
         assert_eq!(codes.redeem("AAAAA-AAAAA", now), Redeem::Invalid);
         let typed = format!(" {} ", first.to_ascii_lowercase().replace('-', " "));
-        assert_eq!(codes.redeem(&typed, now), Redeem::Accepted);
+        assert_eq!(codes.redeem(&typed, now), Redeem::Accepted(None));
         assert_eq!(codes.redeem(&first, now), Redeem::Invalid, "single use");
 
-        let late = codes.create(now).unwrap();
+        let late = codes.create(now, None).unwrap();
         let after = now + PAIR_CODE_TTL;
         assert_eq!(codes.redeem(&late, after), Redeem::Invalid, "expired");
     }
@@ -1029,7 +1245,7 @@ mod tests {
     fn only_three_codes_are_live_and_attempts_are_limited_globally() {
         let mut codes = PairingCodes::default();
         let now = Instant::now();
-        let made: Vec<String> = (0..4).map(|_| codes.create(now).unwrap()).collect();
+        let made: Vec<String> = (0..4).map(|_| codes.create(now, None).unwrap()).collect();
         assert_eq!(codes.live.len(), MAX_LIVE_PAIR_CODES);
         assert_eq!(codes.redeem(&made[0], now), Redeem::Invalid, "evicted");
         for _ in 1..MAX_PAIR_ATTEMPTS {
@@ -1038,7 +1254,7 @@ mod tests {
         assert_eq!(codes.redeem(&made[3], now), Redeem::TooManyAttempts);
         assert_eq!(
             codes.redeem(&made[3], now + PAIR_ATTEMPT_WINDOW),
-            Redeem::Accepted
+            Redeem::Accepted(None)
         );
     }
 
