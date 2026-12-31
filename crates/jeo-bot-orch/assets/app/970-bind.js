@@ -240,7 +240,7 @@
       e.preventDefault();
       field.value = "";
       field.dispatchEvent(new Event("input", { bubbles: true }));
-    } else if (state.customPinnedOpen) closeCustomPinned();
+    } else if (state.customPinnedOpen && isPage("plus")) closeCustomPinned();
     else if (state.pendingRollbackConfirmKey) { state.pendingRollbackConfirmKey = null; renderOntologyView(state.evolve); }
     else if (state.pendingConfirmKey) { state.pendingConfirmKey = null; redrawCards(); }
     else if (popup.layers.length > 0) { e.preventDefault(); stepBack(); }

@@ -5,7 +5,8 @@
        tip    key of the bubble at the title   node   id of the container
        open   (arg) => load what it needs      draw   (arg) => called by flushRender()
        marks  what makes it draw again: names in state.dirty; without them it draws every time
-       dirty  () => are there unsaved edits    drop   () => throw them away
+       dirty  (arg) => are there unsaved edits, without arg on the open page
+       drop   () => throw them away
        foot   id of its bar in the foot
        looks  true: a paired device may only look here, and a line at the top says so */
   const PAGES = Object.create(null);
@@ -64,6 +65,8 @@
       state.dirty.page = true;
       flushRender();
       focusAfterClosing(gone[0]);
+      // The window grew while the list was open below the page. A list beside the chat is no layer.
+      if (popup.layers.length > 0 && popup.layers.length === listLayers() && !isNarrow()) goTo(0);
     }
     runAfter();
   }
@@ -161,6 +164,9 @@
   /* --- Drawing the frame --- */
   function paintLayers() {
     closeBubble();
+    // A last question before removing belongs to the page it was asked on.
+    state.pendingConfirmKey = null;
+    state.pendingRollbackConfirmKey = null;
     const top = topLayer();
     const open = top && top.name !== LIST_LAYER ? top : null;
     state.page = open ? open.name : "";
@@ -273,6 +279,7 @@
 
   function focusAfterClosing(layer) {
     if (state.page) { focusOpened(); return; }
+    if (layer.name === LIST_LAYER && !isNarrow()) return;
     if (layer.name === "plus") { (isNarrow() ? dom.plusBtn : dom.promptInput).focus(); return; }
     const back = layer.name === LIST_LAYER ? dom.mobileMenuBtn : findOpener(layer.from);
     if (back) back.focus({ preventScroll: true });
@@ -341,23 +348,73 @@
     if (isPage("details")) backPopup();
   }
 
+  /* --- The second click of a double click ---
+     It often lands on something that is there only because of the first one: a question of a bot,
+     "Sign out", the X. Such a click does nothing. A second click on the same control counts, unless
+     its words are others now, as when "Remove" turns into the last question before removing. */
+  let lastClick = null;
+
+  function controlOf(node) {
+    const found = node && node.closest ? node.closest("button, a, input, select, textarea, summary, label") : null;
+    // A click on the name of a switch is one on the switch.
+    const control = found && found.control ? found.control : found;
+    if (!control) return { node: node, key: "", words: "" };
+    return { node: control, key: control.id || control.getAttribute("data-action") || "", words: control.textContent };
+  }
+
+  function isSameControl(a, b) {
+    return (a.node === b.node || (a.key !== "" && a.key === b.key)) && a.words === b.words;
+  }
+
+  /* Keys, screen readers and scripts click with `detail` 0. An iPhone calls every tap the first one,
+     so the time counts as well. */
+  function isStrayClick(e) {
+    const last = lastClick;
+    if (!last || e.detail === 0 || (e.detail === 1 && Date.now() - last.at > 500)) return false;
+    if (Math.abs(e.clientX - last.x) > 24 || Math.abs(e.clientY - last.y) > 24) return false;
+    return !isSameControl(controlOf(e.target), last.control)
+      && !isSameControl(controlOf(document.elementFromPoint(last.x, last.y)), last.control);
+  }
+
+  function onAnyClick(e) {
+    if (isStrayClick(e)) { e.preventDefault(); e.stopImmediatePropagation(); return; }
+    if (e.detail > 0) lastClick = { control: controlOf(e.target), x: e.clientX, y: e.clientY, at: Date.now() };
+    popup.clicked = e.target && e.target.closest ? e.target.closest("button, summary, a, [tabindex]") : null;
+  }
+
   /* --- Clicks and keys --- */
   function stepBack() {
     if (popup.asked) keepEditing();
     else leavePage(backPopup);
   }
 
+  /* Which layer below the open page has unsaved edits, counted from 1. */
+  function unsavedBelow() {
+    for (let at = popup.layers.length - 1; at > 0; at -= 1) {
+      const layer = popup.layers[at - 1];
+      const page = PAGES[layer.name];
+      if (page && page.dirty && page.dirty(layer.arg)) return at;
+    }
+    return 0;
+  }
+
+  /* X and a click beside the popup leave all its pages. One of them that has unsaved edits comes back
+     and asks. */
   function closeByOwner() {
-    leavePage(closePopup);
+    leavePage(function () {
+      const depth = unsavedBelow();
+      if (depth > 0) goTo(depth, closeByOwner);
+      else closePopup();
+    });
   }
 
   function bindPopup() {
     window.addEventListener("popstate", onPopState);
     // Entries that are left over from before a reload.
     if (window.history.state && window.history.state.jbs) travel(0, -window.history.state.jbs);
-    document.addEventListener("click", function (e) {
-      popup.clicked = e.target && e.target.closest ? e.target.closest("button, summary, a, [tabindex]") : null;
-    }, true);
+    document.addEventListener("click", onAnyClick, true);
+    // The keyboard of a phone and the list of a select come up before the click.
+    document.addEventListener("mousedown", function (e) { if (isStrayClick(e)) e.preventDefault(); }, true);
     dom.popupBack.addEventListener("click", stepBack);
     dom.popupClose.addEventListener("click", closeByOwner);
     dom.popupBackdrop.addEventListener("click", closeByOwner);

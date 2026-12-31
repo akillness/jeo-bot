@@ -183,8 +183,13 @@ function popupWorld() {
     replaceState: (entry) => { entries[at] = entry; },
     go: (steps) => trips.push(steps)
   };
-  const { page } = pageParts(["goTo", "travel", "runAfter", "arriveAt", "onPopState", "pushLayer", "backPopup", "lowestLayer", "listLayers", "closePopup", "showChat", "isNarrow"], {
-    popup, state: { dirty: {} }, LIST_LAYER: "list:", window: { innerWidth: 1280, history, setTimeout: () => 1, clearTimeout: () => {} }
+  const state = { dirty: {}, page: "" };
+  const { page } = pageParts([
+    "goTo", "travel", "runAfter", "arriveAt", "onPopState", "pushLayer", "backPopup", "lowestLayer", "listLayers", "closePopup", "showChat", "isNarrow",
+    "leavePage", "unsavedBelow", "closeByOwner"
+  ], {
+    popup, state, LIST_LAYER: "list:", window: { innerWidth: 1280, history, setTimeout: () => 1, clearTimeout: () => {} },
+    PAGES: {}, dom: { popupAskKeep: new FakeNode("button") }, isEditableElement: () => false, paintLayers: () => { state.page = popup.layers.at(-1)?.name ?? ""; }
   });
   const arrive = () => {
     at += trips.shift();
@@ -246,6 +251,88 @@ test("Back takes one page away, and Forward does not open it again", () => {
   page.showChat();
   arrive();
   assert.deepEqual([names(), place()], [[], 0]);
+});
+
+test("a list that is below the pages goes away when the window has grown", () => {
+  const { page, trips, arrive, open, names, place } = popupWorld();
+  open("list:", "activity");
+  trips.push(-1);
+  arrive();
+  assert.deepEqual([names(), trips], [["list:"], [-1]], "it would only be a dead step back");
+  arrive();
+  assert.deepEqual([names(), place(), trips], [[], 0, []]);
+  // On a phone it stays.
+  page.window.innerWidth = 390;
+  open("list:", "activity");
+  trips.push(-1);
+  arrive();
+  assert.deepEqual([names(), trips], [["list:"], []]);
+});
+
+test("X over a page with unsaved edits comes back to it and asks", () => {
+  const { page, popup, trips, arrive, open, names } = popupWorld();
+  let dirty = true;
+  page.PAGES.team = { dirty: () => dirty };
+  page.PAGES.activity = {};
+  open("settings", "team", "activity");
+  page.state.page = "activity";
+  page.closeByOwner();
+  assert.deepEqual(trips, [-1]);
+  arrive();
+  assert.deepEqual([names(), typeof popup.asked, trips], [["settings", "team"], "function", []]);
+  // Thrown away: now it leaves as it was asked to.
+  dirty = false;
+  popup.asked();
+  arrive();
+  assert.deepEqual(names(), []);
+});
+
+test("the second click of a double click does not hit what the first one brought up", () => {
+  let now = 1000;
+  let seen = null;
+  const popup = {};
+  const { page } = pageParts(["controlOf", "isSameControl", "isStrayClick", "onAnyClick"], {
+    popup, lastClick: null, Date: { now: () => now }, document: { elementFromPoint: () => seen }
+  });
+  const button = (id, textContent) => ({ id, textContent, localName: "button", getAttribute: () => null, closest() { return this; } });
+  /* Clicks on `node` after `wait` ms while `screen` lies at that point. Tells whether the click counts. */
+  const click = (node, { wait = 100, detail = 1, x = 50, screen = node } = {}) => {
+    now += wait;
+    seen = screen;
+    let stopped = 0;
+    page.onAnyClick({ target: node, detail, clientX: x, clientY: 50, preventDefault: () => { stopped += 1; }, stopImmediatePropagation: () => { stopped += 1; } });
+    assert.ok(stopped === 0 || stopped === 2, "stopped as a whole");
+    return stopped === 0;
+  };
+  const activity = button("nav-tasks", "Activity");
+  const confirm = button("yes", "Go on");
+  assert.ok(click(activity));
+  assert.ok(!click(confirm), "a question that came up under the finger is not answered");
+  assert.ok(!click(confirm, { detail: 2, wait: 700 }), "nor by a slow double click of the system");
+  assert.equal(popup.clicked, activity, "it is not remembered as the opener");
+  assert.ok(click(confirm, { wait: 600 }), "a click on purpose counts");
+
+  assert.ok(click(activity, { wait: 900 }));
+  assert.ok(click(confirm, { x: 90, screen: confirm }), "quick clicks at two places count");
+  assert.ok(click(activity, { wait: 900 }));
+  assert.ok(click(confirm, { x: 60, screen: activity }), "two buttons side by side");
+  assert.ok(click(activity, { wait: 900 }));
+  assert.ok(click(confirm, { detail: 0 }), "keys and screen readers");
+
+  const more = button("more", "Show more");
+  assert.ok(click(more, { wait: 900 }));
+  assert.ok(click(button("more", "Show more")), "the same button, drawn again");
+  const remove = button("remove", "Remove");
+  assert.ok(click(remove, { wait: 900 }));
+  remove.textContent = "Delete it";
+  assert.ok(!click(remove), "the last question before removing needs a click of its own");
+
+  // The name of a switch clicks the switch by itself.
+  const box = button("dry", "");
+  const name = { ...button("", "Only a test"), localName: "label", control: box, closest() { return this; } };
+  assert.ok(click(name, { wait: 900 }));
+  assert.ok(click(box, { wait: 0, screen: name }));
+  assert.ok(click(name));
 });
 
 test("Tab stops at a fold and not at what is inside a closed one", () => {
@@ -396,6 +483,14 @@ test("Escape closes only the bubble, then only the page", () => {
   assert.equal(steps, 0, "a held key and Korean input close nothing");
   page.onEscape(key);
   assert.equal(steps, 1);
+  // The field for a model of one's own stands in "+". What was left open there takes no Escape away.
+  let own = 0;
+  Object.assign(page, { state: { customPinnedOpen: true }, isPage: (name) => name === popup.layers[0].name, closeCustomPinned: () => { own += 1; } });
+  page.onEscape(key);
+  assert.deepEqual([steps, own], [2, 0]);
+  popup.layers = [{ name: "plus" }];
+  page.onEscape(key);
+  assert.deepEqual([steps, own], [2, 1]);
 });
 
 test("an error stays until it is closed, and the next one waits for that", () => {
