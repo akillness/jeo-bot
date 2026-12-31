@@ -302,9 +302,19 @@ fn phone_access_keeps_everybody_else_out() {
         assert_eq!(http_status(&resp), 403, "{resp}");
         assert!(resp.contains("public_origin_forbidden"), "{resp}");
     }
-    // A large message gets the same answer, not a connection that breaks.
-    let body = json!({ "prompt": "x".repeat(200_000) });
-    assert_kept_out(&s.call("POST", "/api/ui/tasks", &strangers[2], Some(&body)));
+    // A large message gets the same answer, not a connection that breaks: Tailscale would tell the
+    // phone then that nothing runs here.
+    let mut stream = TcpStream::connect(s.addr).unwrap();
+    let size = 40_000;
+    let head = format!(
+        "POST /api/ui/tasks HTTP/1.1\r\nHost: {PUBLIC_HOST}\r\nContent-Length: {size}\r\n\r\n"
+    );
+    stream
+        .write_all((head + &"x".repeat(size)).as_bytes())
+        .unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    assert_kept_out(&resp);
     // On this computer nothing changes.
     assert_eq!(http_status(&s.call("GET", "/", &[], None)), 200);
 

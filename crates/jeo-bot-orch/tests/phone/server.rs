@@ -83,7 +83,9 @@ impl<'c> Server<'c> {
         };
         // As `jbs mobile` does it.
         server.token = std::fs::read_to_string(ui_token_path(&case.home, server.port)).unwrap();
-        server.csrf = server.status()["csrf_token"].as_str().unwrap().to_string();
+        // Not from the phone access: some cases are about who looks there first.
+        let (_, state) = server.here("GET", "/api/ui/state", "");
+        server.csrf = state["csrf_token"].as_str().unwrap().to_string();
         server
     }
 
@@ -438,10 +440,10 @@ pub fn the_list_shows_what_changed_while_jeobts_was_off(root: &Root) {
     // Without phone access nobody asks Tailscale anything.
     let c = root.case("server-quiet", state(json!({})));
     let mut s = Server::start(&c);
-    let asked = c.calls().len();
+    std::thread::sleep(Duration::from_millis(300));
     assert_eq!(needs_look(&s), false);
-    assert_eq!(c.calls().len(), asked);
     s.stop();
+    assert!(!c.dir().join("calls.txt").exists());
 
     let c = root.case("server-gone", state(json!({})));
     was_on(&c, |phone| phone.only_me = false);
