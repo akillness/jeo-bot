@@ -393,14 +393,28 @@
   font-size: 15px;
 }
 
+/* A dot between two words. At the start of a line it lies outside the box and is not seen. */
+.team-member-state,
+.work-under {
+  column-gap: 17px;
+  overflow: hidden;
+}
+
+.team-member-state .team-member-title,
+.work-word {
+  position: relative;
+}
+
 .team-member-title {
   font-size: 13px;
   color: var(--text-muted);
 }
 
-.team-member-state .team-member-title::before {
+.team-member-state .team-member-title::before,
+.work-word + .work-word::before {
   content: "\00b7";
-  margin-right: 8px;
+  position: absolute;
+  left: -10px;
 }
 
 .team-member-body {
@@ -462,7 +476,7 @@
 .team-field .team-chip-input {
   flex: 1 1 130px;
   width: auto;
-  min-height: 30px;
+  min-height: 32px;
   padding: 3px 9px;
 }
 
@@ -518,6 +532,12 @@
 
 .team-try-out:empty {
   display: none;
+}
+
+/* Plain words, not a line of the terminal. */
+.team-try-out .msg-error {
+  font-family: inherit;
+  font-size: 13px;
 }
 
 .team-pick {
@@ -621,14 +641,9 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 2px 8px;
+  row-gap: 2px;
   font-size: 13px;
   color: var(--text-muted);
-}
-
-.work-word + .work-word::before {
-  content: "\00b7";
-  margin-right: 8px;
 }
 
 .team-run-head {
@@ -826,6 +841,17 @@
   width: 100%;
 }
 
+/* All of a request is there to read before the answer. */
+.team-run.is-waiting .team-run-title {
+  display: block;
+  white-space: pre-wrap;
+}
+
+.team-run .confirm-question {
+  max-height: none;
+  overflow: visible;
+}
+
 .team-run:focus:not(:focus-visible) {
   outline: none;
 }
@@ -880,6 +906,12 @@
 .team-target {
   display: flex;
   gap: 6px;
+}
+
+/* A long choice ends before the arrow. */
+#view-team .select-input,
+#bot-editor .select-input {
+  text-overflow: ellipsis;
 }
 
 .team-target .select-input {
@@ -1010,6 +1042,12 @@
   outline-offset: 7px;
 }
 
+/* A text that is locked here looks like one that is only there to read. */
+#bot-editor .text-input:read-only {
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+}
+
 .team-soul {
   font-family: var(--font-mono);
   font-size: 12px;
@@ -1028,8 +1066,8 @@
   }
 
   .team-step-value {
-    /* The arrow sits next to the name, so the value may use the space below it. */
-    margin-right: -16px;
+    /* The arrow sits next to the name, so the value may use some of the space below it. */
+    margin-right: -10px;
     white-space: normal;
     word-break: keep-all;
     overflow-wrap: anywhere;
@@ -1056,13 +1094,18 @@
   }
 
   .team-chip-x {
-    min-width: 36px;
-    min-height: 36px;
-    margin-block: -8px;
+    min-width: 44px;
+    min-height: 44px;
+    margin: -12px -14px -12px -6px;
   }
 
   .team-chip {
     padding-block: 5px;
+  }
+
+  /* So that no two of these buttons lie on each other. */
+  .team-chips {
+    row-gap: 12px;
   }
 
   .team-arrow,
