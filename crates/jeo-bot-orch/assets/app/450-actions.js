@@ -478,7 +478,7 @@
     state.roomDetailLoadingId = null;
     if (!res.ok) { showToast(extractErrMsg(res.data, res.status), "error"); return; }
     state.activeRoomDetail = res.data;
-    markDirty({ chat: true });
+    markDirty({ topbar: true, chat: true });
     flushRender();
   }
 

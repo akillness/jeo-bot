@@ -37,8 +37,10 @@
   function chatStatus(key, chat) {
     if (waitingItems().some(function (item) { return item.key === key; })) return [t("headWaits"), " is-waiting"];
     let working = 0;
-    if (chat.kind === "room") working = Number(chat.room.active_handoff_count || 0);
-    else if (key.indexOf("new:") !== 0) {
+    if (chat.kind === "room") {
+      const open = state.activeRoomDetail;
+      working = open && open.room.id === chat.room.id ? talkingBots(open.handoffs || []).length : Number(chat.room.active_handoff_count || 0);
+    } else if (key.indexOf("new:") !== 0) {
       const history = historyOf(key);
       // Bots, not messages: one bot can have several of them to answer.
       const busy = new Set();

@@ -847,13 +847,18 @@
     return !state.activeRoomDetail && state.roomFailed === state.roomFetchSeq;
   }
 
+  /* The bots that write or will write next. One of them can be called several times. */
+  function talkingBots(handoffs) {
+    return unique(handoffs.filter(function (h) { return h.status === "running" || h.status === "queued"; }).map(function (h) { return h.to_bot; }));
+  }
+
   function renderRoomThread(roomDetail, forceScrollBottom) {
     const room = roomDetail ? roomDetail.room : {};
     const messages = roomDetail && Array.isArray(roomDetail.messages) ? roomDetail.messages : [];
     const handoffs = roomDetail && Array.isArray(roomDetail.handoffs) ? roomDetail.handoffs : [];
 
     // One line, and only while the bots talk. The numbers are in "About".
-    const talking = unique(handoffs.filter(function (h) { return h.status === "running" || h.status === "queued"; }).map(function (h) { return h.to_bot; }));
+    const talking = talkingBots(handoffs);
     // The button to stop them goes away with the line.
     if (talking.length === 0 && dom.roomStatusBar.contains(document.activeElement)) (isNarrow() ? dom.chatNameBtn : dom.promptInput).focus();
     dom.roomStatusBar.hidden = talking.length === 0;

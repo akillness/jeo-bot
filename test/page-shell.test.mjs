@@ -81,7 +81,7 @@ test("the head says who you talk to, also before the bots are there", () => {
   let chat = null;
   let waiting = [];
   const history = { tasks: new Map([[1, { state: "running", bot_slug: "jeo" }]]), runs: new Map() };
-  const { page, texts } = pageParts([...BASICS, "renderChatHead", "chatStatus"], {
+  const { page, texts } = pageParts([...BASICS, "renderChatHead", "chatStatus", "talkingBots", "unique"], {
     state, dom, renderedSigs: new WeakMap(), currentChatKey: () => "bot:jeo", chatInfo: () => chat, waitingItems: () => waiting,
     historyOf: () => history, isRunOpen: (run) => run.state === "running", findBot: () => ({ slug: "jeo" }), botName: (slug) => slug
   });
@@ -104,6 +104,15 @@ test("the head says who you talk to, also before the bots are there", () => {
   history.runs.set("r2", { ...parts(["tok", "running"]), state: "completed" });
   page.renderChatHead();
   assert.equal(dom.chatStatus.textContent, texts.rowWorking, "the host plans, and a run that has ended does not count");
+  // In a group, too: two bots called the same one.
+  const bots = chat;
+  chat = { ...bots, kind: "room", room: { id: "g1", active_handoff_count: 2 } };
+  page.renderChatHead();
+  assert.equal(dom.chatStatus.textContent, texts.headWorkingBots.replace("{n}", "2"), "its messages are not there yet");
+  state.activeRoomDetail = { room: { id: "g1" }, handoffs: [["nubi", "done"], ["kkom", "running"], ["kkom", "queued"]].map(([to_bot, status]) => ({ to_bot, status })) };
+  page.renderChatHead();
+  assert.equal(dom.chatStatus.textContent, texts.rowWorking);
+  chat = bots;
   waiting = [{ key: "bot:jeo" }, { key: "bot:nubi" }];
   page.renderChatHead();
   assert.equal(dom.chatStatus.textContent, texts.headWaits, "a question goes before work");
