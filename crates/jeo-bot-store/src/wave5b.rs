@@ -4,11 +4,13 @@
 
 use crate::{now_iso, table_exists, table_has_column, StateDb, StoreError};
 use jeo_bot_types::{
-    BotChatKind, BotChatRecord, BotConnectorGrant, BotSkillRecord, BotSkillSourceType,
-    BotSkillVettedStatus, ComposioConnectionRecord, ComposioConnectionState, MemoryFileHashRecord,
-    MilestoneLinkRecord, MilestoneLinkType, MilestoneRecord, MilestoneStatus, RegisteredRepoRecord,
+    ApprovalDecisionStatus, BotChatKind, BotChatRecord, BotConnectorGrant, BotSkillRecord,
+    BotSkillSourceType, BotSkillVettedStatus, ComposioConnectionRecord, ComposioConnectionState,
+    ItemState, MemoryFileHashRecord, MilestoneLinkRecord, MilestoneLinkType, MilestoneRecord,
+    MilestoneStatus, ProviderSessionRecord, ProviderSessionState, RegisteredRepoRecord,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::collections::BTreeSet;
 use std::str::FromStr;
 
 pub const SCHEMA_V11_SQL: &str = "
@@ -61,6 +63,7 @@ CREATE TABLE IF NOT EXISTS bot_skills (
     enabled INTEGER NOT NULL DEFAULT 1,
     pinned INTEGER NOT NULL DEFAULT 0,
     pending_steps_json TEXT NOT NULL DEFAULT '[]',
+    pending_mcp_specs_json TEXT NOT NULL DEFAULT '[]',
     install_path TEXT NOT NULL,
     installed_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -157,6 +160,18 @@ pub(crate) fn ensure_v11_columns(conn: &Connection) -> Result<(), StoreError> {
             )?;
         }
     }
+    if table_exists(conn, "peer_acl_tokens")?
+        && !table_has_column(conn, "peer_acl_tokens", "bot_slug")?
+    {
+        conn.execute_batch("ALTER TABLE peer_acl_tokens ADD COLUMN bot_slug TEXT;")?;
+    }
+    if table_exists(conn, "bot_skills")?
+        && !table_has_column(conn, "bot_skills", "pending_mcp_specs_json")?
+    {
+        conn.execute_batch(
+            "ALTER TABLE bot_skills ADD COLUMN pending_mcp_specs_json TEXT NOT NULL DEFAULT '[]';",
+        )?;
+    }
     Ok(())
 }
 
@@ -212,9 +227,10 @@ fn row_to_bot_skill(row: &Row<'_>) -> rusqlite::Result<BotSkillRecord> {
         enabled: row.get::<_, i64>(6)? != 0,
         pinned: row.get::<_, i64>(7)? != 0,
         pending_steps_json: row.get(8)?,
-        install_path: row.get(9)?,
-        installed_at: row.get(10)?,
-        updated_at: row.get(11)?,
+        pending_mcp_specs_json: row.get(9)?,
+        install_path: row.get(10)?,
+        installed_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
 }
 
@@ -487,34 +503,87 @@ impl StateDb {
         rec: &ComposioConnectionRecord,
     ) -> Result<(), StoreError> {
         let triggers_j = serde_json::to_string(&rec.trigger_slugs)?;
-        self.conn.execute(
-            "INSERT INTO composio_connections(
-                id, app_slug, bot_slug, user_id, trigger_slugs_json,
-                auth_config_id, connected_account_id, state, webhook_hook_id,
-                created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT(app_slug, bot_slug, user_id) DO UPDATE SET
-                trigger_slugs_json = excluded.trigger_slugs_json,
-                auth_config_id = COALESCE(excluded.auth_config_id, composio_connections.auth_config_id),
-                connected_account_id = COALESCE(excluded.connected_account_id, composio_connections.connected_account_id),
-                state = excluded.state,
-                webhook_hook_id = COALESCE(excluded.webhook_hook_id, composio_connections.webhook_hook_id),
-                updated_at = excluded.updated_at",
-            params![
-                rec.id,
-                rec.app_slug,
-                rec.bot_slug,
-                rec.user_id,
-                triggers_j,
-                rec.auth_config_id,
-                rec.connected_account_id,
-                rec.state.as_str(),
-                rec.webhook_hook_id,
-                rec.created_at,
-                rec.updated_at,
-            ],
-        )?;
-        Ok(())
+        self.with_savepoint("sp_upsert_composio_conn", |conn| {
+            // M7: Enforce unique (user_id, trigger_slug) across ALL bots so one bot cannot hijack
+            // or duplicate delivery for another bot's trigger.
+            if !rec.trigger_slugs.is_empty() {
+                let mut stmt = conn.prepare(
+                    "SELECT bot_slug, trigger_slugs_json FROM composio_connections
+                     WHERE user_id = ?1 AND bot_slug != ?2",
+                )?;
+                let rows = stmt.query_map(params![rec.user_id, rec.bot_slug], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (other_bot, other_json) = row?;
+                    let other_trigs: Vec<String> =
+                        serde_json::from_str(&other_json).unwrap_or_default();
+                    for t in &rec.trigger_slugs {
+                        let tl = t.trim().to_ascii_lowercase();
+                        if !tl.is_empty()
+                            && other_trigs
+                                .iter()
+                                .any(|ot| ot.trim().eq_ignore_ascii_case(&tl))
+                        {
+                            return Err(StoreError::InvalidArg(format!(
+                                "composio trigger '{}' for user '{}' is already registered to bot '@{}'",
+                                t.trim(),
+                                rec.user_id,
+                                other_bot
+                            )));
+                        }
+                    }
+                }
+            }
+            conn.execute(
+                "INSERT INTO composio_connections(
+                    id, app_slug, bot_slug, user_id, trigger_slugs_json,
+                    auth_config_id, connected_account_id, state, webhook_hook_id,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(app_slug, bot_slug, user_id) DO UPDATE SET
+                    trigger_slugs_json = excluded.trigger_slugs_json,
+                    auth_config_id = COALESCE(excluded.auth_config_id, composio_connections.auth_config_id),
+                    connected_account_id = COALESCE(excluded.connected_account_id, composio_connections.connected_account_id),
+                    state = excluded.state,
+                    webhook_hook_id = COALESCE(excluded.webhook_hook_id, composio_connections.webhook_hook_id),
+                    updated_at = excluded.updated_at",
+                params![
+                    rec.id,
+                    rec.app_slug,
+                    rec.bot_slug,
+                    rec.user_id,
+                    triggers_j,
+                    rec.auth_config_id,
+                    rec.connected_account_id,
+                    rec.state.as_str(),
+                    rec.webhook_hook_id,
+                    rec.created_at,
+                    rec.updated_at,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_composio_connection(
+        &self,
+        app_slug: &str,
+        bot_slug: &str,
+        user_id: &str,
+    ) -> Result<Option<ComposioConnectionRecord>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, app_slug, bot_slug, user_id, trigger_slugs_json,
+                        auth_config_id, connected_account_id, state, webhook_hook_id,
+                        created_at, updated_at
+                 FROM composio_connections
+                 WHERE app_slug = ?1 AND bot_slug = ?2 AND user_id = ?3",
+                params![app_slug, bot_slug, user_id],
+                row_to_composio_conn,
+            )
+            .optional()?)
     }
 
     pub fn list_composio_connections(
@@ -577,8 +646,9 @@ impl StateDb {
         self.conn.execute(
             "INSERT INTO bot_skills(
                 bot_slug, skill_name, source_type, source_ref, sha256, vetted_status,
-                enabled, pinned, pending_steps_json, install_path, installed_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                enabled, pinned, pending_steps_json, pending_mcp_specs_json,
+                install_path, installed_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(bot_slug, skill_name) DO UPDATE SET
                 source_type = excluded.source_type,
                 source_ref = excluded.source_ref,
@@ -587,6 +657,7 @@ impl StateDb {
                 enabled = excluded.enabled,
                 pinned = excluded.pinned,
                 pending_steps_json = excluded.pending_steps_json,
+                pending_mcp_specs_json = excluded.pending_mcp_specs_json,
                 install_path = excluded.install_path,
                 updated_at = excluded.updated_at",
             params![
@@ -599,6 +670,7 @@ impl StateDb {
                 if rec.enabled { 1i64 } else { 0i64 },
                 if rec.pinned { 1i64 } else { 0i64 },
                 rec.pending_steps_json,
+                rec.pending_mcp_specs_json,
                 rec.install_path,
                 rec.installed_at,
                 rec.updated_at,
@@ -616,7 +688,8 @@ impl StateDb {
             .conn
             .query_row(
                 "SELECT bot_slug, skill_name, source_type, source_ref, sha256, vetted_status,
-                        enabled, pinned, pending_steps_json, install_path, installed_at, updated_at
+                        enabled, pinned, pending_steps_json, pending_mcp_specs_json,
+                        install_path, installed_at, updated_at
                  FROM bot_skills WHERE bot_slug = ?1 AND skill_name = ?2",
                 params![bot_slug, skill_name],
                 row_to_bot_skill,
@@ -632,7 +705,8 @@ impl StateDb {
         if let Some(b) = bot_slug.map(str::trim).filter(|s| !s.is_empty()) {
             let mut stmt = self.conn.prepare(
                 "SELECT bot_slug, skill_name, source_type, source_ref, sha256, vetted_status,
-                        enabled, pinned, pending_steps_json, install_path, installed_at, updated_at
+                        enabled, pinned, pending_steps_json, pending_mcp_specs_json,
+                        install_path, installed_at, updated_at
                  FROM bot_skills WHERE bot_slug = ?1 ORDER BY pinned DESC, skill_name ASC",
             )?;
             let rows = stmt.query_map(params![b], row_to_bot_skill)?;
@@ -642,7 +716,8 @@ impl StateDb {
         } else {
             let mut stmt = self.conn.prepare(
                 "SELECT bot_slug, skill_name, source_type, source_ref, sha256, vetted_status,
-                        enabled, pinned, pending_steps_json, install_path, installed_at, updated_at
+                        enabled, pinned, pending_steps_json, pending_mcp_specs_json,
+                        install_path, installed_at, updated_at
                  FROM bot_skills ORDER BY bot_slug ASC, pinned DESC, skill_name ASC",
             )?;
             let rows = stmt.query_map([], row_to_bot_skill)?;
@@ -651,6 +726,76 @@ impl StateDb {
             }
         }
         Ok(out)
+    }
+
+    /// H4: Return lowercased skill names explicitly disabled for `bot_slug`.
+    pub fn list_disabled_bot_skill_names(
+        &self,
+        bot_slug: &str,
+    ) -> Result<BTreeSet<String>, StoreError> {
+        if !table_exists(&self.conn, "bot_skills")? {
+            return Ok(BTreeSet::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT skill_name FROM bot_skills WHERE bot_slug = ?1 AND enabled = 0")?;
+        let rows = stmt.query_map(params![bot_slug], |r| r.get::<_, String>(0))?;
+        let mut out = BTreeSet::new();
+        for r in rows {
+            out.insert(r?.to_ascii_lowercase());
+        }
+        Ok(out)
+    }
+
+    /// L6: Deduplicate pending/approved `skill_setup` approval rows on reinstall.
+    pub fn find_skill_approval(
+        &self,
+        bot_slug: &str,
+        session_id: &str,
+        resource_digest: &str,
+    ) -> Result<Option<(String, ApprovalDecisionStatus)>, StoreError> {
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, status FROM sentinel_approvals
+                 WHERE category = 'skill_setup'
+                   AND bot_slug = ?1
+                   AND session_id = ?2
+                   AND resource_digest = ?3
+                   AND status IN ('pending', 'approved')
+                   AND consumed = 0
+                 ORDER BY created_at DESC LIMIT 1",
+                params![bot_slug, session_id, resource_digest],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(id, st)| {
+            let status =
+                ApprovalDecisionStatus::from_str(&st).unwrap_or(ApprovalDecisionStatus::Pending);
+            (id, status)
+        }))
+    }
+
+    /// L6: Dismiss pending capture requests and expire pending setup approvals when a skill is removed.
+    pub fn cancel_pending_skill_queues(
+        &self,
+        bot_slug: &str,
+        skill_name: &str,
+    ) -> Result<(usize, usize), StoreError> {
+        let peer_id = format!("host:skill:{bot_slug}:{skill_name}");
+        let sess_id = format!("skill:{skill_name}");
+        let ts = now_iso();
+        let cap_n = self.dismiss_pending_peer_capture_requests_for_peer(&peer_id)?;
+        let apr_n = self.conn.execute(
+            "UPDATE sentinel_approvals
+             SET status = 'expired', updated_at = ?3
+             WHERE category = 'skill_setup'
+               AND bot_slug = ?1
+               AND session_id = ?2
+               AND status = 'pending'",
+            params![bot_slug, sess_id, ts],
+        )?;
+        Ok((cap_n, apr_n))
     }
 
     pub fn set_bot_skill_flags(
@@ -695,7 +840,7 @@ impl StateDb {
     // ---------- milestones & milestone_links ----------
 
     pub fn insert_milestone(&self, m: &MilestoneRecord) -> Result<(), StoreError> {
-        self.conn.execute(
+        let res = self.conn.execute(
             "INSERT INTO milestones(
                 id, slug, title, description, status, due_at, owner_bot_slug,
                 created_at, updated_at, closed_at
@@ -712,8 +857,19 @@ impl StateDb {
                 m.updated_at,
                 m.closed_at,
             ],
-        )?;
-        Ok(())
+        );
+        match res {
+            Ok(_) => Ok(()),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Err(StoreError::InvalidArg(format!(
+                    "milestone slug '{}' already exists",
+                    m.slug
+                )))
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn get_milestone(&self, id_or_slug: &str) -> Result<Option<MilestoneRecord>, StoreError> {
@@ -952,27 +1108,133 @@ impl StateDb {
     ) -> Result<Option<BotChatRecord>, StoreError> {
         let ts = now_iso();
         let closed_at = if active { None } else { Some(ts.clone()) };
-        let n = self.conn.execute(
-            "UPDATE bot_chats
-             SET is_active = ?2, closed_at = ?3, last_activity_at = ?4
-             WHERE id = ?1",
-            params![id, if active { 1i64 } else { 0i64 }, closed_at, ts],
+        self.with_savepoint("sp_set_bot_chat_active", |conn| {
+            let meta: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT bot_slug, kind FROM bot_chats WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((bot_slug, kind)) = meta else {
+                return Ok(None);
+            };
+            // M9: Atomically archive any other active Home Chat for this bot before reopening one.
+            if active && kind == "home" {
+                conn.execute(
+                    "UPDATE bot_chats
+                     SET is_active = 0, closed_at = COALESCE(closed_at, ?2), last_activity_at = ?2
+                     WHERE bot_slug = ?1 AND kind = 'home' AND is_active = 1 AND id != ?3",
+                    params![bot_slug, ts, id],
+                )?;
+            }
+            conn.execute(
+                "UPDATE bot_chats
+                 SET is_active = ?2, closed_at = ?3, last_activity_at = ?4
+                 WHERE id = ?1",
+                params![id, if active { 1i64 } else { 0i64 }, closed_at, ts],
+            )?;
+            Ok(Some(()))
+        })?
+        .map(|_| self.get_bot_chat(id))
+        .transpose()
+        .map(Option::flatten)
+    }
+
+    // ---------- M11: Uncapped SQL COUNT(*) & full session list for topology ----------
+
+    pub fn count_items_by_bot_and_state(
+        &self,
+        bot_slug: &str,
+        state: ItemState,
+    ) -> Result<usize, StoreError> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM items WHERE bot_slug = ?1 AND status = ?2",
+            params![bot_slug, state.as_str()],
+            |r| r.get(0),
         )?;
-        if n == 0 {
-            return Ok(None);
-        }
-        self.get_bot_chat(id)
+        Ok(n.max(0) as usize)
+    }
+
+    pub fn count_active_peer_tokens(&self) -> Result<usize, StoreError> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM peer_acl_tokens WHERE revoked = 0",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
+
+    pub fn count_registered_repos(&self) -> Result<usize, StoreError> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM registered_repos", [], |r| r.get(0))?;
+        Ok(n.max(0) as usize)
+    }
+
+    pub fn count_milestones(&self) -> Result<usize, StoreError> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM milestones", [], |r| r.get(0))?;
+        Ok(n.max(0) as usize)
+    }
+
+    pub fn list_all_provider_sessions(&self) -> Result<Vec<ProviderSessionRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, bot_slug, provider, model, account_id, worktree_path, native_session_id,
+                    state, turn_count, parent_session_id, compacted_summary, capabilities_json,
+                    created_at, updated_at, stopped_at, live_preamble_delivered, parent_bot_slug
+             FROM provider_sessions
+             ORDER BY updated_at DESC, id DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let st_s: String = row.get(7)?;
+                Ok(ProviderSessionRecord {
+                    id: row.get(0)?,
+                    bot_slug: row.get(1)?,
+                    provider: row.get(2)?,
+                    model: row.get(3)?,
+                    account_id: row.get(4)?,
+                    worktree_path: row.get(5)?,
+                    native_session_id: row.get(6)?,
+                    state: ProviderSessionState::from_str(&st_s)
+                        .unwrap_or(ProviderSessionState::Active),
+                    turn_count: row.get::<_, i64>(8)?.max(0) as u32,
+                    parent_session_id: row.get(9)?,
+                    compacted_summary: row.get(10)?,
+                    capabilities_json: row.get(11)?,
+                    created_at: row.get(12)?,
+                    updated_at: row.get(13)?,
+                    stopped_at: row.get(14)?,
+                    live_preamble_delivered: row.get::<_, i64>(15)? != 0,
+                    parent_bot_slug: row.get(16)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     // ---------- registered_repos ----------
 
     pub fn insert_registered_repo(&self, rec: &RegisteredRepoRecord) -> Result<(), StoreError> {
-        self.conn.execute(
+        let res = self.conn.execute(
             "INSERT INTO registered_repos(id, path, name, default_branch, added_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![rec.id, rec.path, rec.name, rec.default_branch, rec.added_at],
-        )?;
-        Ok(())
+        );
+        match res {
+            Ok(_) => Ok(()),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Err(StoreError::InvalidArg(format!(
+                    "repository '{}' is already registered",
+                    rec.path
+                )))
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn get_registered_repo(

@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS peer_acl_tokens (
     role TEXT NOT NULL,
     scope TEXT NOT NULL DEFAULT 'default',
     space_slug TEXT NOT NULL DEFAULT 'main',
+    bot_slug TEXT,
     label TEXT NOT NULL DEFAULT '',
     revoked INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
@@ -161,6 +162,7 @@ fn row_to_peer_token(row: &Row<'_>) -> rusqlite::Result<PeerTokenRecord> {
         created_at: row.get(7)?,
         expires_at: row.get(8)?,
         revoked_at: row.get(9)?,
+        bot_slug: row.get(10)?,
     })
 }
 
@@ -229,8 +231,8 @@ impl StateDb {
         self.conn.execute(
             "INSERT INTO peer_acl_tokens(
                 id, token_sha256, role, scope, space_slug, label,
-                revoked, created_at, expires_at, revoked_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                revoked, created_at, expires_at, revoked_at, bot_slug
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 rec.id,
                 rec.token_sha256,
@@ -242,6 +244,7 @@ impl StateDb {
                 rec.created_at,
                 rec.expires_at,
                 rec.revoked_at,
+                rec.bot_slug,
             ],
         )?;
         Ok(())
@@ -255,7 +258,7 @@ impl StateDb {
             .conn
             .query_row(
                 "SELECT id, token_sha256, role, scope, space_slug, label,
-                        revoked, created_at, expires_at, revoked_at
+                        revoked, created_at, expires_at, revoked_at, bot_slug
                  FROM peer_acl_tokens
                  WHERE token_sha256 = ?1",
                 params![digest],
@@ -270,12 +273,12 @@ impl StateDb {
     ) -> Result<Vec<PeerTokenRecord>, StoreError> {
         let sql = if include_revoked {
             "SELECT id, token_sha256, role, scope, space_slug, label,
-                    revoked, created_at, expires_at, revoked_at
+                    revoked, created_at, expires_at, revoked_at, bot_slug
              FROM peer_acl_tokens
              ORDER BY created_at DESC"
         } else {
             "SELECT id, token_sha256, role, scope, space_slug, label,
-                    revoked, created_at, expires_at, revoked_at
+                    revoked, created_at, expires_at, revoked_at, bot_slug
              FROM peer_acl_tokens
              WHERE revoked = 0
              ORDER BY created_at DESC"
@@ -341,6 +344,38 @@ impl StateDb {
             ],
         )?;
         Ok(())
+    }
+
+    /// L6: Find an existing pending capture request for `(peer_id, scope)` to avoid duplicates on reinstall.
+    pub fn find_pending_peer_capture_request(
+        &self,
+        peer_id: &str,
+        scope: &str,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM peer_capture_requests
+                 WHERE peer_id = ?1 AND scope = ?2 AND status = 'pending'
+                 ORDER BY created_at DESC LIMIT 1",
+                params![peer_id, scope],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// L6: Dismiss all pending capture requests belonging to a removed skill or peer.
+    pub fn dismiss_pending_peer_capture_requests_for_peer(
+        &self,
+        peer_id: &str,
+    ) -> Result<usize, StoreError> {
+        let ts = now_iso();
+        Ok(self.conn.execute(
+            "UPDATE peer_capture_requests
+             SET status = 'dismissed', resolved_at = COALESCE(resolved_at, ?2)
+             WHERE peer_id = ?1 AND status = 'pending'",
+            params![peer_id, ts],
+        )?)
     }
 
     pub fn expire_stale_peer_capture_requests(&self) -> Result<usize, StoreError> {
@@ -1040,6 +1075,7 @@ mod tests {
             role: PeerRole::Readonly,
             scope: "default".into(),
             space_slug: "main".into(),
+            bot_slug: None,
             label: "test".into(),
             revoked: false,
             created_at: now_iso(),

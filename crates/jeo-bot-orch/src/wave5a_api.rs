@@ -9,8 +9,8 @@
 //!   `GET /api/ui/files/download`, `POST /api/ui/files/delete`
 
 use crate::uds_host::{
-    default_host_uds_path, issue_peer_token, list_peer_tokens, resolve_peer_capture_request,
-    revoke_peer_token,
+    default_host_uds_path, issue_peer_token_for_bot, list_peer_tokens,
+    resolve_peer_capture_request, revoke_peer_token,
 };
 use jeo_bot_bots::{ArtifactCreateRequest, BotOrchestrator, SelfUpdateRequest};
 use jeo_bot_policy::{
@@ -318,12 +318,13 @@ pub(crate) fn handle_wave5a_request(
             };
             let scope = s_opt(&v, "scope").unwrap_or("default");
             let space = s_opt(&v, "space_slug").unwrap_or("main");
+            let bot_slug = s_opt(&v, "bot_slug").or_else(|| s_opt(&v, "bot"));
             let label = s_opt(&v, "label").unwrap_or("ui_issued");
             let ttl = v
                 .get("ttl_secs")
                 .and_then(Value::as_u64)
                 .unwrap_or(UDS_DEFAULT_TTL_SECS);
-            match issue_peer_token(home, role, scope, space, label, ttl) {
+            match issue_peer_token_for_bot(home, role, scope, space, bot_slug, label, ttl) {
                 Ok((raw_token, summary)) => Wave5aOutcome::Json(
                     200,
                     "OK",

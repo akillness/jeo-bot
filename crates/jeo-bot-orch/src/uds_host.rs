@@ -101,6 +101,19 @@ pub fn issue_peer_token(
     label: &str,
     ttl_secs: u64,
 ) -> Result<(String, PeerTokenSummary), OrchError> {
+    issue_peer_token_for_bot(home, role, scope, space_slug, None, label, ttl_secs)
+}
+
+/// M1: Issues a PeerACL token optionally bound strictly to `bot_slug`.
+pub fn issue_peer_token_for_bot(
+    home: &BotHome,
+    role: PeerRole,
+    scope: &str,
+    space_slug: &str,
+    bot_slug: Option<&str>,
+    label: &str,
+    ttl_secs: u64,
+) -> Result<(String, PeerTokenSummary), OrchError> {
     let clean_scope = scope.trim();
     if clean_scope.is_empty() || clean_scope.len() > 128 {
         return Err(OrchError::InvalidArg(
@@ -115,6 +128,15 @@ pub fn issue_peer_token(
     // L-6: Strictly validate space_slug (rejects `../../x`, slashes, control chars).
     validate_bot_slug(&clean_space)
         .map_err(|e| OrchError::InvalidArg(format!("invalid peer token space_slug: {e}")))?;
+    let clean_bot = match bot_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) => {
+            let bl = b.to_ascii_lowercase();
+            validate_bot_slug(&bl)
+                .map_err(|e| OrchError::InvalidArg(format!("invalid peer token bot_slug: {e}")))?;
+            Some(bl)
+        }
+        None => None,
+    };
     let secret = random_hex(UDS_TOKEN_MIN_BYTES as usize)?;
     let id = format!("peer_{}", random_hex(6)?);
     let raw_token = format!("jeo_cell_{id}_{secret}");
@@ -138,6 +160,7 @@ pub fn issue_peer_token(
         role,
         scope: clean_scope.to_string(),
         space_slug: clean_space.clone(),
+        bot_slug: clean_bot,
         label: redact_secrets(label.trim()).text,
         revoked: false,
         created_at: now_iso(),
@@ -1379,50 +1402,142 @@ mod unix_impl {
                                 json!({ "error": "connector_grant_denied:missing_bot_slug" }),
                             );
                         };
-                        let bot_slug = bot_raw.trim().to_string();
+                        let bot_slug = bot_raw.trim().to_ascii_lowercase();
                         if validate_bot_slug(&bot_slug).is_err() {
                             return (false, json!({ "error": "invalid_bot_slug" }));
                         }
-                        let inferred = op.split('.').next().unwrap_or("");
-                        let connector_id = params
+                        if home.load_bot(&bot_slug).is_err() {
+                            return (
+                                false,
+                                json!({
+                                    "error": "connector_grant_denied:unknown_bot",
+                                    "bot_slug": bot_slug,
+                                    "granted": false,
+                                    "host_executed": false,
+                                    "secret_exposed": false,
+                                }),
+                            );
+                        }
+                        // M1(d): Bind peer tokens to `bot_slug`; deny unbound or mismatched claims.
+                        match token.bot_slug.as_deref() {
+                            Some(bound) if bound == bot_slug => {}
+                            _ => {
+                                return (
+                                    false,
+                                    json!({
+                                        "error": "connector_grant_denied:token_bot_mismatch",
+                                        "bot_slug": bot_slug,
+                                        "op": op,
+                                        "granted": false,
+                                        "host_executed": false,
+                                        "secret_exposed": false,
+                                    }),
+                                );
+                            }
+                        }
+                        // M1(a): Derive canonical service and sub-scope from `op` and reject conflicting `connector`.
+                        let op_parts: Vec<&str> = op.split('.').collect();
+                        let derived_svc: Option<&str> =
+                            if matches!(op_parts[0], "google" | "canva" | "composio") {
+                                Some(op_parts[0])
+                            } else {
+                                None
+                            };
+                        let derived_sub: Option<&str> = if derived_svc.is_some()
+                            && op_parts.len() >= 3
+                            && op_parts[1] != "describe"
+                        {
+                            Some(op_parts[1])
+                        } else {
+                            None
+                        };
+                        let caller_conn = params
                             .get("connector")
                             .or_else(|| params.get("connector_id"))
                             .and_then(Value::as_str)
                             .map(|s| s.trim().to_ascii_lowercase())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| {
-                                if matches!(inferred, "google" | "canva" | "composio") {
-                                    inferred.to_string()
-                                } else {
-                                    token.scope.to_ascii_lowercase()
+                            .filter(|s| !s.is_empty());
+                        let (target_service, target_connector) = match derived_svc {
+                            Some(svc) => {
+                                let canonical = match derived_sub {
+                                    Some(sub) => format!("{svc}:{sub}"),
+                                    None => svc.to_string(),
+                                };
+                                if let Some(ref cc) = caller_conn {
+                                    let (cc_svc, cc_sub) = cc
+                                        .split_once(':')
+                                        .map(|(a, b)| (a, Some(b)))
+                                        .unwrap_or((cc.as_str(), None));
+                                    if cc_svc != svc
+                                        || (derived_sub.is_some()
+                                            && cc_sub.is_some()
+                                            && cc_sub != derived_sub)
+                                    {
+                                        return (
+                                            false,
+                                            json!({
+                                                "error": "connector_grant_denied:connector_op_mismatch",
+                                                "bot_slug": bot_slug,
+                                                "connector": cc,
+                                                "op": op,
+                                                "granted": false,
+                                                "host_executed": false,
+                                                "secret_exposed": false,
+                                            }),
+                                        );
+                                    }
                                 }
-                            });
-                        if connector_id.is_empty() || connector_id == "default" {
+                                (svc.to_string(), canonical)
+                            }
+                            None => {
+                                let cc =
+                                    caller_conn.unwrap_or_else(|| token.scope.to_ascii_lowercase());
+                                let svc = cc.split(':').next().unwrap_or(&cc).to_string();
+                                (svc, cc)
+                            }
+                        };
+                        if target_connector.is_empty() || target_connector == "default" {
                             return (
                                 false,
                                 json!({ "error": "connector_grant_denied:missing_connector" }),
+                            );
+                        }
+                        // M1(b): Enforce issued peer token scope just like `list` does.
+                        let tok_scope = token.scope.trim().to_ascii_lowercase();
+                        let scope_ok = tok_scope == "default"
+                            || tok_scope == target_connector
+                            || tok_scope == target_service;
+                        if !scope_ok {
+                            return (
+                                false,
+                                json!({
+                                    "error": "connector_grant_denied:token_scope_mismatch",
+                                    "bot_slug": bot_slug,
+                                    "connector": target_connector,
+                                    "op": op,
+                                    "granted": false,
+                                    "host_executed": false,
+                                    "secret_exposed": false,
+                                }),
                             );
                         }
                         let db = match home.open_db() {
                             Ok(d) => d,
                             Err(e) => return (false, json!({ "error": e.to_string() })),
                         };
-                        let service_prefix =
-                            connector_id.split(':').next().unwrap_or(&connector_id);
+                        // M1(c): Match sub-scopes strictly (`google:calendar` MUST deny `google:gmail`).
                         let granted = db
                             .list_bot_connectors(Some(&bot_slug))
                             .unwrap_or_default()
                             .into_iter()
                             .find(|g| {
                                 g.enabled
-                                    && (g.connector_id == connector_id
-                                        || g.connector_id == service_prefix
-                                        || (matches!(
-                                            service_prefix,
-                                            "google" | "canva" | "composio"
-                                        ) && g
-                                            .connector_id
-                                            .starts_with(&format!("{service_prefix}:"))))
+                                    && (g.connector_id == target_connector
+                                        || g.connector_id == target_service
+                                        || (derived_sub.is_none()
+                                            && op.ends_with(".describe")
+                                            && g.connector_id
+                                                .starts_with(&format!("{target_service}:"))))
                             });
                         let Some(grant) = granted else {
                             let _ = db.append_activity_log(&NewActivityEvent {
@@ -1434,7 +1549,7 @@ mod unix_impl {
                                 provenance_tier: "external_tool".to_string(),
                                 safety_verdict: "deny".to_string(),
                                 summary: cap_chars(
-                                    &format!("denied privsep op={op} connector={connector_id} for @{bot_slug}"),
+                                    &format!("denied privsep op={op} connector={target_connector} for @{bot_slug}"),
                                     MAX_HOST_ACTIVITY_SUMMARY_CHARS,
                                 ),
                                 receipt_hash: None,
@@ -1444,13 +1559,15 @@ mod unix_impl {
                                 json!({
                                     "error": "connector_grant_denied",
                                     "bot_slug": bot_slug,
-                                    "connector": connector_id,
+                                    "connector": target_connector,
                                     "op": op,
                                     "granted": false,
+                                    "host_executed": false,
                                     "secret_exposed": false,
                                 }),
                             );
                         };
+                        // M1(e): Report host_executed=false honestly (no external connector I/O runs yet).
                         (
                             true,
                             json!({
@@ -1459,7 +1576,7 @@ mod unix_impl {
                                 "connector": grant.connector_id,
                                 "acting_identity": grant.acting_identity,
                                 "scope": serde_json::from_str::<Value>(&grant.scope_json).unwrap_or_else(|_| json!({})),
-                                "host_executed": true,
+                                "host_executed": false,
                                 "granted": true,
                                 "secret_exposed": false,
                             }),
@@ -2870,8 +2987,29 @@ mod unix_impl {
 
             let sock_path = base.join("host.sock");
             let (listener, canon_sock) = bind_host_uds_listener(&sock_path).unwrap();
-            let (conn_tok, _) =
-                issue_peer_token(&home, PeerRole::Connector, "google", "main", "pc", 3600).unwrap();
+            let (conn_tok, _) = issue_peer_token_for_bot(
+                &home,
+                PeerRole::Connector,
+                "google",
+                "main",
+                Some("alpha"),
+                "pc",
+                3600,
+            )
+            .unwrap();
+            let (unbound_tok, _) =
+                issue_peer_token(&home, PeerRole::Connector, "default", "main", "unb", 3600)
+                    .unwrap();
+            let (slack_tok, _) = issue_peer_token_for_bot(
+                &home,
+                PeerRole::Connector,
+                "slack",
+                "main",
+                Some("alpha"),
+                "sl",
+                3600,
+            )
+            .unwrap();
             let shutdown = Arc::new(AtomicBool::new(false));
             let sd_srv = Arc::clone(&shutdown);
             let h_srv = home.clone();
@@ -2900,7 +3038,51 @@ mod unix_impl {
                 "expected connector_grant_denied activity log"
             );
 
-            // Grant -> succeeds with secret_exposed=false
+            // M1 bypass checks:
+            // (a) only slack granted; op=google.gmail.search, connector=slack -> DENY
+            orch.bot_connectors_grant("alpha", "slack", None, None)
+                .unwrap();
+            let b_a = uds_rpc_call(
+                &canon_sock,
+                &conn_tok,
+                "privsep.connector_call",
+                json!({ "bot_slug": "alpha", "op": "google.gmail.search", "connector": "slack" }),
+            )
+            .unwrap();
+            assert_eq!(b_a["ok"], false, "M1(a) bypass: {b_a}");
+            // (b) slack-scoped token calling google op -> DENY
+            let b_b = uds_rpc_call(
+                &canon_sock,
+                &slack_tok,
+                "privsep.connector_call",
+                json!({ "bot_slug": "alpha", "op": "google.gmail.search" }),
+            )
+            .unwrap();
+            assert_eq!(b_b["ok"], false, "M1(b) bypass: {b_b}");
+            // (c) only google:calendar granted; asks google.gmail.search -> DENY
+            orch.bot_connectors_grant("alpha", "google:calendar", None, None)
+                .unwrap();
+            let b_c = uds_rpc_call(
+                &canon_sock,
+                &conn_tok,
+                "privsep.connector_call",
+                json!({ "bot_slug": "alpha", "op": "google.gmail.search" }),
+            )
+            .unwrap();
+            assert_eq!(b_c["ok"], false, "M1(c) bypass: {b_c}");
+            // (d) unbound peer token claiming bot_slug=alpha -> DENY
+            let b_d = uds_rpc_call(
+                &canon_sock,
+                &unbound_tok,
+                "privsep.connector_call",
+                json!({ "bot_slug": "alpha", "op": "google.calendar.list" }),
+            )
+            .unwrap();
+            assert_eq!(b_d["ok"], false, "M1(d) bypass: {b_d}");
+            orch.bot_connectors_revoke("alpha", "google:calendar")
+                .unwrap();
+
+            // Grant -> succeeds with host_executed=false & secret_exposed=false (M1(e))
             orch.bot_connectors_grant("alpha", "google", Some(r#"{"read":true}"#), None)
                 .unwrap();
             let allowed = uds_rpc_call(
@@ -2912,6 +3094,7 @@ mod unix_impl {
             .unwrap();
             assert_eq!(allowed["ok"], true, "{allowed}");
             assert_eq!(allowed["result"]["granted"], true);
+            assert_eq!(allowed["result"]["host_executed"], false);
             assert_eq!(allowed["result"]["secret_exposed"], false);
 
             // Revoke -> fails closed again

@@ -174,17 +174,28 @@ fn str_vec(v: &Value, k: &str) -> Vec<String> {
 }
 
 fn read_allowed_key_env(env_name: &str) -> Result<String, ApiResp> {
-    jeo_bot_policy::validate_env_var_name("key_env", env_name)
-        .map_err(|_| (400, "Bad Request", json!({ "error": "invalid_key_env" })))?;
-    if matches!(
-        env_name,
-        "JEO_BOT_DB_KEY" | "JEO_BOT_UI_TOKEN" | "JEO_BOT_DB_PASSPHRASE"
-    ) {
-        return Err((400, "Bad Request", json!({ "error": "forbidden_key_env" })));
-    }
+    jeo_bot_policy::validate_connector_key_env(env_name).map_err(|_| {
+        (
+            400,
+            "Bad Request",
+            json!({ "error": "forbidden_or_invalid_key_env" }),
+        )
+    })?;
     match std::env::var(env_name) {
         Ok(val) if !val.trim().is_empty() => Ok(val),
         _ => Err((400, "Bad Request", json!({ "error": "key_env_unset" }))),
+    }
+}
+
+fn map_conflict_or_bad_req(e: impl ToString) -> ApiResp {
+    let msg = e.to_string();
+    if msg.contains("already exists")
+        || msg.contains("already registered")
+        || msg.contains("already registered to bot")
+    {
+        (409, "Conflict", json!({ "error": msg }))
+    } else {
+        (400, "Bad Request", json!({ "error": msg }))
     }
 }
 
@@ -456,7 +467,7 @@ pub(crate) fn handle_wave5b_request(
                 state_ov,
             ) {
                 Ok(rec) => (200, "OK", json!({ "connection": rec })),
-                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+                Err(e) => map_conflict_or_bad_req(e),
             }
         }
         ("POST", "/composio/events") => {
@@ -649,7 +660,7 @@ pub(crate) fn handle_wave5b_request(
                 s_opt(&v, "owner_bot_slug").or_else(|| s_opt(&v, "owner")),
             ) {
                 Ok(det) => (200, "OK", json!(det)),
-                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+                Err(e) => map_conflict_or_bad_req(e),
             }
         }
         ("POST", "/milestones/update") => {
@@ -792,12 +803,13 @@ pub(crate) fn handle_wave5b_request(
             let Some(id) = s_opt(&v, "id") else {
                 return (400, "Bad Request", json!({ "error": "missing_id" }));
             };
+            let bot = s_opt(&v, "bot").or_else(|| s_opt(&v, "bot_slug"));
             let active = match s_opt(&v, "state") {
                 Some("open") | Some("active") => true,
                 Some("close") | Some("closed") => false,
                 _ => v.get("is_active").and_then(Value::as_bool).unwrap_or(true),
             };
-            match orch.bot_chats_set_state(id, active) {
+            match orch.bot_chats_set_state(bot, id, active) {
                 Ok(Some(chat)) => (200, "OK", json!({ "chat": chat })),
                 Ok(None) => (404, "Not Found", json!({ "error": "chat_not_found" })),
                 Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
@@ -829,7 +841,7 @@ pub(crate) fn handle_wave5b_request(
             };
             match orch.repo_add(&PathBuf::from(path), s_opt(&v, "name")) {
                 Ok(repo) => (200, "OK", json!({ "repo": repo })),
-                Err(e) => (400, "Bad Request", json!({ "error": e.to_string() })),
+                Err(e) => map_conflict_or_bad_req(e),
             }
         }
         ("POST", "/repos/rm") => {

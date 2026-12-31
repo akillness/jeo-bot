@@ -11,9 +11,9 @@
 use crate::{flag_value, has_flag, positionals, validate_flags};
 use jeo_bot_bots::{ArtifactCreateRequest, BotOrchestrator, SelfUpdateRequest};
 use jeo_bot_orch::uds_host::{
-    default_host_uds_path, issue_peer_token, list_peer_tokens, resolve_peer_capture_request,
-    revoke_peer_token, run_cell_command, serve_host_uds_forever, uds_rpc_call, CellRunConfig,
-    HostServeConfig,
+    default_host_uds_path, issue_peer_token_for_bot, list_peer_tokens,
+    resolve_peer_capture_request, revoke_peer_token, run_cell_command, serve_host_uds_forever,
+    uds_rpc_call, CellRunConfig, HostServeConfig,
 };
 use jeo_bot_policy::{
     validate_env_var_name, CONNECTOR_PEER_METHODS, READONLY_PEER_METHODS, UDS_DEFAULT_TTL_SECS,
@@ -93,7 +93,7 @@ pub(crate) fn handle_host(home: &BotHome, args: &[String]) -> Result<(), String>
             println!("  serve [--uds <path>] [--allow-peer-uid <uid>] [--dry-run]");
             println!("  status [--uds <path>] [--token-env <VAR>] [--json]");
             println!("  acl show [--include-revoked] [--json]");
-            println!("  acl issue [--role <readonly|worker|connector>] [--scope <s>] [--space <sp>] [--ttl-secs <n>] [--json]");
+            println!("  acl issue [--role <readonly|worker|connector>] [--scope <s>] [--space <sp>] [--bot <slug>] [--ttl-secs <n>] [--json]");
             println!("  acl revoke --id <peer_id> [--json]");
             println!("  capture-resolve <id> [--dismiss] [--json]");
             println!("  delegate --to-bot <slug> --title <...> [--description <...>] [--milestone <id>] [--worktree <sel>] [--dry-run] [--json]");
@@ -215,7 +215,7 @@ pub(crate) fn handle_host(home: &BotHome, args: &[String]) -> Result<(), String>
                     validate_flags(
                         acl_rest,
                         &["--json"],
-                        &["--role", "--scope", "--space", "--label", "--ttl-secs"],
+                        &["--role", "--scope", "--space", "--bot", "--label", "--ttl-secs"],
                     )?;
                     let role = flag_value(acl_rest, "--role")
                         .map(|s| PeerRole::from_str(&s))
@@ -223,6 +223,7 @@ pub(crate) fn handle_host(home: &BotHome, args: &[String]) -> Result<(), String>
                         .unwrap_or(PeerRole::Readonly);
                     let scope = flag_value(acl_rest, "--scope").unwrap_or_else(|| "default".into());
                     let space = flag_value(acl_rest, "--space").unwrap_or_else(|| "main".into());
+                    let bot_slug = flag_value(acl_rest, "--bot");
                     let label =
                         flag_value(acl_rest, "--label").unwrap_or_else(|| "cli_issued".into());
                     let ttl_secs = flag_value(acl_rest, "--ttl-secs")
@@ -232,9 +233,16 @@ pub(crate) fn handle_host(home: &BotHome, args: &[String]) -> Result<(), String>
                         })
                         .transpose()?
                         .unwrap_or(UDS_DEFAULT_TTL_SECS);
-                    let (raw_token, summary) =
-                        issue_peer_token(home, role, &scope, &space, &label, ttl_secs)
-                            .map_err(|e| e.to_string())?;
+                    let (raw_token, summary) = issue_peer_token_for_bot(
+                        home,
+                        role,
+                        &scope,
+                        &space,
+                        bot_slug.as_deref(),
+                        &label,
+                        ttl_secs,
+                    )
+                    .map_err(|e| e.to_string())?;
                     if has_flag(acl_rest, "--json") {
                         println!(
                             "{}",

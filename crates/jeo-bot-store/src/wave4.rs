@@ -1405,6 +1405,29 @@ impl StateDb {
         })
     }
 
+    /// H2: Records the actual routed target bot/state/reason for a shared Composio webhook call.
+    pub fn update_webhook_call_routing(
+        &self,
+        call_id: &str,
+        bot_slug: &str,
+        state: WebhookCallState,
+        reason: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let ts = now_iso();
+        self.with_savepoint("sp_upd_wh_call_routing", |conn| {
+            let changed = conn.execute(
+                "UPDATE webhook_calls
+                 SET bot_slug = ?2,
+                     state = ?3,
+                     reason = ?4,
+                     updated_at = ?5
+                 WHERE call_id = ?1",
+                params![call_id, bot_slug, state.as_str(), reason, ts],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
     pub fn list_webhook_calls_by_state(
         &self,
         state: WebhookCallState,

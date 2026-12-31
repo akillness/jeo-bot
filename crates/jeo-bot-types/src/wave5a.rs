@@ -122,6 +122,8 @@ pub struct PeerTokenRecord {
     pub role: PeerRole,
     pub scope: String,
     pub space_slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_slug: Option<String>,
     pub label: String,
     pub revoked: bool,
     pub created_at: String,
@@ -138,6 +140,8 @@ pub struct PeerTokenSummary {
     pub role: PeerRole,
     pub scope: String,
     pub space_slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_slug: Option<String>,
     pub label: String,
     pub revoked: bool,
     pub created_at: String,
@@ -156,6 +160,7 @@ impl From<PeerTokenRecord> for PeerTokenSummary {
             role: r.role,
             scope: r.scope,
             space_slug: r.space_slug,
+            bot_slug: r.bot_slug,
             label: r.label,
             revoked: r.revoked,
             created_at: r.created_at,

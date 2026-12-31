@@ -13,7 +13,7 @@
 use crate::{flag_value, has_flag, positionals, validate_flags};
 use jeo_bot_bots::{BotOrchestrator, BotSkillSource, HostDelegateRequest};
 use jeo_bot_orch::uds_host::default_host_uds_path;
-use jeo_bot_policy::validate_env_var_name;
+use jeo_bot_policy::validate_connector_key_env;
 use jeo_bot_store::BotHome;
 use jeo_bot_types::{BotChatKind, ComposioConnectionState, MilestoneLinkType, MilestoneStatus};
 use serde_json::{json, Value};
@@ -32,7 +32,7 @@ fn split_csv(raw: Option<String>) -> Vec<String> {
 }
 
 fn read_secret_env_required(var: &str) -> Result<String, String> {
-    validate_env_var_name("--key-env", var).map_err(|e| e.to_string())?;
+    validate_connector_key_env(var)?;
     let val = std::env::var(var)
         .map_err(|_| format!("environment variable '{var}' is not set or not valid UTF-8"))?;
     let trimmed = val.trim();
@@ -993,10 +993,13 @@ pub(crate) fn handle_bot_chats_v2(
             validate_flags(rest, &["--json"], &["--id", "--bot"])?;
             let id = flag_value(rest, "--id")
                 .or_else(|| positionals(rest).into_iter().next())
-                .ok_or_else(|| format!("usage: jeo-bot bot chats {sub} --id <chat_id> [--json]"))?;
+                .ok_or_else(|| {
+                    format!("usage: jeo-bot bot chats {sub} --id <chat_id> [--bot <slug>] [--json]")
+                })?;
+            let bot = flag_value(rest, "--bot");
             let active = sub == "open";
             let chat = orch
-                .bot_chats_set_state(&id, active)
+                .bot_chats_set_state(bot.as_deref(), &id, active)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("bot chat '{id}' not found"))?;
             println!("{}", serde_json::to_string_pretty(&chat).unwrap());

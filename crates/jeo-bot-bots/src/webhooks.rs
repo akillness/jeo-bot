@@ -1039,14 +1039,37 @@ impl BotOrchestrator {
             json!(match_res.picked)
         })
         .unwrap_or_default();
-        let webhook_sess = format!("bot:{}", hook.bot_slug);
+        let webhook_sess = if hook.name.eq_ignore_ascii_case("Composio events") {
+            "connector:composio".to_string()
+        } else {
+            format!("bot:{}", hook.bot_slug)
+        };
+        let is_shared_composio = {
+            let meta_hook_id = db
+                .get_state_meta("composio_broker_v1")
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| {
+                    v.get("webhook_hook_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+            meta_hook_id.as_deref() == Some(hook.hook_id.as_str())
+                || hook.name.eq_ignore_ascii_case("Composio events")
+        };
+        let screen_bot = if is_shared_composio {
+            None
+        } else {
+            Some(hook.bot_slug.as_str())
+        };
         drop(db);
         let screen = self.safety_screen(
             &preview_raw,
             jeo_bot_types::SafetySource::Webhook,
             Some(&webhook_sess),
             None,
-            Some(&hook.bot_slug),
+            screen_bot,
             None,
         )?;
         if screen.verdict == jeo_bot_types::SafetyVerdict::Deny {
@@ -1235,6 +1258,83 @@ impl BotOrchestrator {
                 });
             }
         };
+
+        // H2: Shared "Composio events" webhook dispatches strictly via `composio_route_event`
+        // (trigger_slug + user_id) and NEVER writes an envelope or dispatches to the hook owner bot!
+        if is_shared_composio {
+            let fenced_preview = fence_untrusted_webhook_text(&screen.fenced_text);
+            if initial_state != WebhookCallState::Started {
+                return Ok(WebhookIngestResult {
+                    status_code,
+                    call_id: Some(call_id),
+                    state: initial_state,
+                    reason,
+                    run_id: None,
+                    envelope_file: None,
+                    fenced_preview: None,
+                });
+            }
+            let route =
+                self.composio_route_event_with_payload(&clean_body, Some(&fenced_preview))?;
+            if route.routed {
+                let target_label = route.matched_bots.join(",");
+                let primary_bot = route
+                    .matched_bots
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("composio:routed");
+                let route_reason = format!("composio_routed:{target_label}");
+                let db = self.home.open_db()?;
+                let _ = db.update_webhook_call_routing(
+                    &call_id,
+                    primary_bot,
+                    WebhookCallState::Completed,
+                    Some(&route_reason),
+                );
+                return Ok(WebhookIngestResult {
+                    status_code: 200,
+                    call_id: Some(call_id),
+                    state: WebhookCallState::Completed,
+                    reason: route_reason,
+                    run_id: None,
+                    envelope_file: None,
+                    fenced_preview: None,
+                });
+            }
+            let miss_reason = route
+                .reason
+                .unwrap_or_else(|| "no_matching_connected_bot".to_string());
+            let db = self.home.open_db()?;
+            let _ = db.update_webhook_call_routing(
+                &call_id,
+                "composio:unmatched",
+                WebhookCallState::Refused,
+                Some(&miss_reason),
+            );
+            let _ = db.append_activity_log(&jeo_bot_store::NewActivityEvent {
+                space_slug: None,
+                bot_slug: None,
+                actor: "webhook:composio".to_string(),
+                category: "webhook".to_string(),
+                action: "composio_event_unmatched".to_string(),
+                provenance_tier: "untrusted".to_string(),
+                safety_verdict: "deny".to_string(),
+                summary: format!(
+                    "hook={} call={} status=422 reason={miss_reason}",
+                    hook.hook_id, call_id
+                ),
+                receipt_hash: Some(screen.receipt_sha256),
+            });
+            return Ok(WebhookIngestResult {
+                status_code: 422,
+                call_id: Some(call_id),
+                state: WebhookCallState::Refused,
+                reason: miss_reason,
+                run_id: None,
+                envelope_file: None,
+                fenced_preview: None,
+            });
+        }
 
         // Write scrubbed 0600 envelope strictly AFTER atomic admission (M4, M6).
         let rel_file = format!("{call_id}.json");

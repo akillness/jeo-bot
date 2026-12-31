@@ -1865,6 +1865,15 @@ impl BotHome {
         let mut skipped: Vec<SkippedSkill> = Vec::new();
         let forbidden = self.forbidden_roots();
         let forbidden_refs: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
+        // H4: Exclude any skill marked enabled = 0 in bot_skills.
+        let disabled_skills: std::collections::BTreeSet<String> = if self.db_path().is_file() {
+            self.open_db()
+                .ok()
+                .and_then(|db| db.list_disabled_bot_skill_names(slug).ok())
+                .unwrap_or_default()
+        } else {
+            std::collections::BTreeSet::new()
+        };
 
         // 1. Scan optional external directories first (read-only, lower precedence than local bot skills)
         for dir in extra_dirs {
@@ -1887,6 +1896,13 @@ impl BotHome {
             );
             skipped.append(&mut dir_skipped);
             for doc in docs {
+                if disabled_skills.contains(&doc.name.to_ascii_lowercase()) {
+                    skipped.push(SkippedSkill {
+                        name: doc.name,
+                        reason: "disabled in bot_skills".to_string(),
+                    });
+                    continue;
+                }
                 by_name.entry(doc.name.clone()).or_insert(doc);
             }
         }
@@ -1906,6 +1922,14 @@ impl BotHome {
                 );
                 skipped.append(&mut dir_skipped);
                 for doc in docs {
+                    if disabled_skills.contains(&doc.name.to_ascii_lowercase()) {
+                        by_name.remove(&doc.name);
+                        skipped.push(SkippedSkill {
+                            name: doc.name,
+                            reason: "disabled in bot_skills".to_string(),
+                        });
+                        continue;
+                    }
                     by_name.insert(doc.name.clone(), doc);
                 }
             }

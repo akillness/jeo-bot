@@ -8092,7 +8092,29 @@ mod tests {
 
     #[test]
     fn dedicated_sse_budget_isolates_healthz_api_and_proxy_and_releases_on_disconnect() {
-        let base = std::env::temp_dir().join(format!("jeo-bot-ui-sse-{}", random_hex(6).unwrap()));
+        // L12: RAII guard ensures shutdown & temp dir cleanup even on assertion panic.
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        struct ShutdownGuard {
+            flag: Arc<AtomicBool>,
+            handle: Option<thread::JoinHandle<()>>,
+        }
+        impl Drop for ShutdownGuard {
+            fn drop(&mut self) {
+                self.flag.store(true, Ordering::Relaxed);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+        let base_dir =
+            std::env::temp_dir().join(format!("jeo-bot-ui-sse-{}", random_hex(6).unwrap()));
+        let _dir_guard = TempDirGuard(base_dir.clone());
+        let base = base_dir;
         let home = BotHome::new(base.join("home"));
         home.init().unwrap();
         let token = "sse-budget-token-0123456789abcdef0123456789abcdef".to_string();
@@ -8125,9 +8147,13 @@ mod tests {
             };
             let _ = crate::serve_with_runtime(home_c, listener, tok_c, 300, None, runtime);
         });
+        let _shut_guard = ShutdownGuard {
+            flag: Arc::clone(&shutdown),
+            handle: Some(handle),
+        };
         wait_for_ui_ready(addr);
 
-        let open_sse = || {
+        let try_open_sse = || -> Result<TcpStream, String> {
             let mut s = connect_loopback_with_retry(addr);
             s.write_all(
                 format!(
@@ -8138,10 +8164,13 @@ mod tests {
             .unwrap();
             s.flush().unwrap();
             let got = read_sse_until(&mut s, "data: {", Duration::from_secs(8));
-            assert!(got.starts_with("HTTP/1.1 200 OK"), "{got}");
-            assert!(got.contains("event: snapshot"), "{got}");
-            s
+            if got.starts_with("HTTP/1.1 200 OK") && got.contains("event: snapshot") {
+                Ok(s)
+            } else {
+                Err(got)
+            }
         };
+        let open_sse = || try_open_sse().unwrap_or_else(|e| panic!("{e}"));
 
         let s1 = open_sse();
         let s2 = open_sse();
@@ -8178,16 +8207,20 @@ mod tests {
         );
         assert_eq!(http_status(&models), 200);
 
-        // Drop 1 SSE client and verify RAII slot release lets a new tab connect
+        // L12: Drop 1 SSE client and poll with bounded deadline until RAII slot release lets a new tab connect.
         drop(s1);
-        thread::sleep(Duration::from_millis(160));
-        let s4 = open_sse();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let s4 = loop {
+            match try_open_sse() {
+                Ok(stream) => break stream,
+                Err(resp) if resp.contains("503") && std::time::Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(30));
+                }
+                Err(resp) => panic!("SSE slot did not release before deadline: {resp}"),
+            }
+        };
         drop(s4);
         drop(s2);
-
-        shutdown.store(true, Ordering::Relaxed);
-        let _ = handle.join();
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

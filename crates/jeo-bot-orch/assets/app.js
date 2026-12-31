@@ -240,7 +240,7 @@ async function reloadState() {
   state.authed = true;
   state.csrfToken = data.csrf_token || state.csrfToken;
   state.bots = data.bots || [];
-  state.schemaVersion = data.schema_version || 10;
+  state.schemaVersion = data.schema_version || 11;
   state.executor = data.executor || state.executor;
   if (!state.selectedBot) {
     state.selectedBot = data.active_bot || (state.bots[0] && state.bots[0].slug) || null;

@@ -730,14 +730,130 @@ impl BotOrchestrator {
             return (
                 true,
                 Some(format!(
-                    "[dry-run] automation '{}' ({trigger_detail}) would run for @{}: {}",
-                    rule.name, rule.bot_slug, rule.prompt
+                    "[dry-run] automation '{}' ({trigger_detail}) would run for @{} (chat_target={}, results_to={}): {}",
+                    rule.name, rule.bot_slug, rule.chat_target, rule.results_to, rule.prompt
                 )),
                 None,
             );
         }
+        // L9: Resolve target bot chat per `rule.chat_target` (`home_chat|new_chat|thread`).
+        let target_chat_id = match rule.chat_target.as_str() {
+            "new_chat" => self
+                .bot_chats_create(
+                    &rule.bot_slug,
+                    jeo_bot_types::BotChatKind::Job,
+                    Some(&format!("automation:{} ({trigger_detail})", rule.name)),
+                    None,
+                )
+                .ok()
+                .map(|c| c.id),
+            "thread" => {
+                let thread_title = format!("automation:{}", rule.id);
+                let existing = self
+                    .bot_chats_list(Some(&rule.bot_slug), false)
+                    .ok()
+                    .and_then(|list| {
+                        list.into_iter().find(|c| {
+                            c.kind == jeo_bot_types::BotChatKind::Thread && c.title == thread_title
+                        })
+                    });
+                existing.map(|c| c.id).or_else(|| {
+                    self.bot_chats_create(
+                        &rule.bot_slug,
+                        jeo_bot_types::BotChatKind::Thread,
+                        Some(&thread_title),
+                        None,
+                    )
+                    .ok()
+                    .map(|c| c.id)
+                })
+            }
+            _ => {
+                let existing = self
+                    .bot_chats_list(Some(&rule.bot_slug), false)
+                    .ok()
+                    .and_then(|list| {
+                        list.into_iter()
+                            .find(|c| c.kind == jeo_bot_types::BotChatKind::Home)
+                    });
+                existing.map(|c| c.id).or_else(|| {
+                    self.bot_chats_new_home(&rule.bot_slug, None)
+                        .ok()
+                        .map(|r| r.chat.id)
+                })
+            }
+        };
         match self.ask(&rule.bot_slug, &rule.prompt, ask_opts) {
-            Ok(resp) => (true, Some(resp.text), None),
+            Ok(resp) => {
+                let clean_snippet: String =
+                    redact_secrets(&resp.text).text.chars().take(400).collect();
+                // L9: Route automation result per `rule.results_to` (`chat|slack|item|webhook`).
+                match rule.results_to.as_str() {
+                    "item" => {
+                        if let Some(item_id) = rule.item_id {
+                            if let Ok(db) = self.home.open_db() {
+                                let _ = db.append_item_event(
+                                    item_id,
+                                    "automation_result",
+                                    "system:automation",
+                                    &format!("Automation '{}' result: {clean_snippet}", rule.name),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    dest @ ("chat" | "slack" | "webhook") => {
+                        if let Ok(db) = self.home.open_db() {
+                            let _ = db.insert_agent_mail(&jeo_bot_store::NewAgentMailInput {
+                                run_id: None,
+                                task_id: None,
+                                dispatch_id: None,
+                                item_id: rule.item_id,
+                                chat_id: target_chat_id.clone(),
+                                thread_id: Some(format!("automation:{}", rule.id)),
+                                reply_to_id: None,
+                                from_addr: "system:automation".to_string(),
+                                to_addr: format!("bot:{}", rule.bot_slug),
+                                resolved_targets: vec![rule.bot_slug.clone()],
+                                kind: AgentMailKind::Status,
+                                priority: MailPriority::Normal,
+                                subject: format!("[Automation -> {dest}] {}", rule.name),
+                                body: clean_snippet.clone(),
+                                payload_json: Some(
+                                    serde_json::json!({
+                                        "automation_id": rule.id,
+                                        "chat_target": rule.chat_target,
+                                        "results_to": dest,
+                                        "target_chat_id": target_chat_id,
+                                    })
+                                    .to_string(),
+                                ),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                if let Ok(db) = self.home.open_db() {
+                    let _ = db.append_activity_log(&jeo_bot_store::NewActivityEvent {
+                        space_slug: Some("main".to_string()),
+                        bot_slug: Some(rule.bot_slug.clone()),
+                        actor: "system:automation".to_string(),
+                        category: "automation".to_string(),
+                        action: "route_result".to_string(),
+                        provenance_tier: "system_internal".to_string(),
+                        safety_verdict: "allow".to_string(),
+                        summary: format!(
+                            "automation={} chat_target={} results_to={} chat_id={}",
+                            rule.id,
+                            rule.chat_target,
+                            rule.results_to,
+                            target_chat_id.as_deref().unwrap_or("-")
+                        ),
+                        receipt_hash: None,
+                    });
+                }
+                (true, Some(resp.text), None)
+            }
             Err(e) => (false, None, Some(redact_secrets(&e.to_string()).text)),
         }
     }
@@ -1750,5 +1866,126 @@ mod tests {
         event_rule.kind = AutomationKind::Event;
         event_rule.cron_expr = None;
         assert_eq!(compute_next_run_at(&event_rule, now), None);
+    }
+
+    #[test]
+    fn wave5b_l9_automation_chat_target_and_results_to_routing() {
+        let base = std::env::temp_dir().join(format!("jeo-w5b-l9-{}", random_hex(6).unwrap()));
+        let home_dir = base.join("home");
+        let ws = base.join("ws");
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(home_dir);
+        let orch = BotOrchestrator::new(home.clone());
+        orch.init().unwrap();
+        orch.create_bot(crate::CreateBotParams {
+            name: "Alpha".into(),
+            slug: Some("alpha".into()),
+            description: None,
+            access_mode: jeo_bot_types::AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: None,
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let db = home.open_db().unwrap();
+        let item = db
+            .create_item("alpha", "Auto target", ItemState::Working, "", "", "owner")
+            .unwrap();
+        let ts = now_iso();
+        let mk_rule = |id: &str, ct: &str, rt: &str, iid: Option<u64>| AutomationRule {
+            id: id.into(),
+            bot_slug: "alpha".into(),
+            name: format!("rule-{id}"),
+            kind: AutomationKind::Schedule,
+            status: AutomationStatus::Active,
+            cron_expr: Some("0 9 * * *".into()),
+            every_ms: None,
+            precheck_cmd: None,
+            precheck_timeout_secs: 15,
+            event_trigger: None,
+            once: false,
+            deadline_at: None,
+            prompt: "ping".into(),
+            item_id: iid,
+            worktree_id: None,
+            chat_target: ct.into(),
+            results_to: rt.into(),
+            last_run_at: None,
+            run_count: 0,
+            consecutive_failures: 0,
+            max_failures: 5,
+            pause_reason: None,
+            created_at: ts.clone(),
+            updated_at: ts.clone(),
+        };
+        drop(db);
+
+        let mut mock = BTreeMap::new();
+        mock.insert("alpha".into(), "pong-routed".into());
+        let opts = AskOptions {
+            dry_run: false,
+            provider: Some(jeo_bot_ai::ProviderKind::Mock),
+            mock_replies: mock,
+            ..Default::default()
+        };
+
+        let (ok1, _, _) = orch.execute_automation_prompt(
+            &mk_rule("r1", "home_chat", "chat", None),
+            &opts,
+            "test",
+        );
+        assert!(ok1);
+        let (ok2, _, _) = orch.execute_automation_prompt(
+            &mk_rule("r2", "new_chat", "slack", None),
+            &opts,
+            "test",
+        );
+        assert!(ok2);
+        let (ok3, _, _) = orch.execute_automation_prompt(
+            &mk_rule("r3", "thread", "item", Some(item.id)),
+            &opts,
+            "test",
+        );
+        assert!(ok3);
+
+        let chats = orch.bot_chats_list(Some("alpha"), true).unwrap();
+        assert!(chats
+            .iter()
+            .any(|c| c.kind == jeo_bot_types::BotChatKind::Home));
+        assert!(chats
+            .iter()
+            .any(|c| c.kind == jeo_bot_types::BotChatKind::Job));
+        assert!(chats
+            .iter()
+            .any(|c| c.kind == jeo_bot_types::BotChatKind::Thread && c.title == "automation:r3"));
+
+        let db = home.open_db().unwrap();
+        let det = db.get_item_detail(item.id).unwrap().unwrap();
+        assert!(det
+            .events
+            .iter()
+            .any(|e| e.kind == "automation_result" && e.message.contains("pong-routed")));
+        let mail = db.list_agent_mail(None, Some("alpha"), false, 20).unwrap();
+        assert!(mail
+            .iter()
+            .any(|m| m.subject.contains("[Automation -> chat]") && m.chat_id.is_some()));
+        assert!(mail
+            .iter()
+            .any(|m| m.subject.contains("[Automation -> slack]") && m.chat_id.is_some()));
+        let _ = fs::remove_dir_all(&base);
     }
 }

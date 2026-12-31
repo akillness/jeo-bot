@@ -822,7 +822,6 @@ fn handle_channel(orch: &BotOrchestrator, args: &[String]) -> Result<(), String>
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let rest = if args.is_empty() { args } else { &args[1..] };
     match sub {
-        "bind-file" | "stale" => wave5b::handle_memory_file_hash(orch, sub, rest),
         "add" => {
             validate_flags(
                 rest,
@@ -1314,7 +1313,6 @@ fn handle_schedule(orch: &BotOrchestrator, args: &[String]) -> Result<(), String
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let rest = if args.is_empty() { args } else { &args[1..] };
     match sub {
-        "bind-file" | "stale" => wave5b::handle_memory_file_hash(orch, sub, rest),
         "add" => {
             validate_flags(
                 rest,

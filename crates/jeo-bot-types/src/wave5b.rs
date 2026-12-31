@@ -120,6 +120,14 @@ pub struct MemoryStaleReport {
     pub entries: Vec<MemoryStaleEntry>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpScopeBudget {
+    pub max_servers: usize,
+    pub used_servers: usize,
+    pub write_policy: String,
+    pub max_write_tools: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpCatalogEntry {
     pub server_name: String,
@@ -133,6 +141,10 @@ pub struct McpCatalogEntry {
     pub enabled: bool,
     #[serde(default)]
     pub tools: Vec<Value>,
+    #[serde(default)]
+    pub tools_discovered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_budget: Option<McpScopeBudget>,
     pub secret_exposed: bool,
 }
 
@@ -141,6 +153,8 @@ pub struct McpCatalogReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_slug: Option<String>,
     pub write_policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_budget: Option<McpScopeBudget>,
     pub servers: Vec<McpCatalogEntry>,
     pub secret_exposed: bool,
 }
@@ -456,6 +470,8 @@ pub struct BotSkillRecord {
     pub enabled: bool,
     pub pinned: bool,
     pub pending_steps_json: String,
+    #[serde(default)]
+    pub pending_mcp_specs_json: String,
     pub install_path: String,
     pub installed_at: String,
     pub updated_at: String,

@@ -147,9 +147,12 @@ fn is_worktree_dirty(wt_path: &Path) -> bool {
     if !wt_path.is_dir() {
         return false;
     }
-    git_cmd(wt_path, &["status", "--porcelain", "--"])
-        .map(|o| o.status.success() && !o.stdout.is_empty())
-        .unwrap_or(false)
+    git_cmd(
+        wt_path,
+        &["status", "--porcelain", "--ignore-submodules=all", "--"],
+    )
+    .map(|o| o.status.success() && !o.stdout.is_empty())
+    .unwrap_or(false)
 }
 
 struct PorcelainWorktree {
@@ -910,162 +913,184 @@ pub fn worktree_prune(
     })
 }
 
-/// Discovers `[filter "<name>"]` and `[diff "<name>"]` sections directly from a repo's
-/// `.git/config` in pure Rust so we can explicitly blank every custom clean/smudge/process/
-/// command/textconv hook before running `git`.
-fn collect_git_config_blank_overrides(repo_dir: &Path) -> Vec<String> {
+/// H1: Enumerates effective git config keys with `git config --null --list --includes --show-origin`
+/// (with system and global config disabled, refusing symlinks in `.git`/config/worktree/includes)
+/// and blanks every discovered `filter.<name>.*`, `diff.<name>.*`, and `merge.<name>.*` driver.
+/// Fails closed if config inspection fails, any config file is a symlink, or any driver key cannot
+/// be safely expressed via `-c` (contains `=`, NUL, or control chars).
+fn reject_if_symlink(path: &Path, label: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "refusing symlinked git metadata/config file ({label}): {}",
+            path.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn check_git_dir_no_symlinks(repo_dir: &Path) -> Result<(), String> {
+    let dot_git = repo_dir.join(".git");
+    reject_if_symlink(&dot_git, ".git")?;
+    let mut cfg_dirs = Vec::new();
+    if dot_git.is_dir() {
+        cfg_dirs.push(dot_git);
+    } else if dot_git.is_file() {
+        let raw = fs::read_to_string(&dot_git)
+            .map_err(|e| format!("failed to read .git pointer: {e}"))?;
+        if let Some(gd) = raw.lines().find_map(|l| l.trim().strip_prefix("gitdir:")) {
+            let gd_path = PathBuf::from(gd.trim());
+            let resolved = if gd_path.is_absolute() {
+                gd_path
+            } else {
+                repo_dir.join(gd_path)
+            };
+            reject_if_symlink(&resolved, "gitdir")?;
+            cfg_dirs.push(resolved.clone());
+            let cd_file = resolved.join("commondir");
+            reject_if_symlink(&cd_file, "commondir")?;
+            if let Ok(cd) = fs::read_to_string(&cd_file) {
+                let cd_trim = cd.trim();
+                if !cd_trim.is_empty() {
+                    let common = resolved.join(cd_trim);
+                    reject_if_symlink(&common, "commondir target")?;
+                    cfg_dirs.push(common);
+                }
+            }
+        }
+    }
+    for dir in cfg_dirs {
+        reject_if_symlink(&dir.join("config"), "config")?;
+        reject_if_symlink(&dir.join("config.worktree"), "config.worktree")?;
+        reject_if_symlink(&dir.join("info").join("attributes"), "info/attributes")?;
+    }
+    reject_if_symlink(&repo_dir.join(".gitattributes"), ".gitattributes")?;
+    Ok(())
+}
+
+fn collect_git_config_blank_overrides(repo_dir: &Path) -> Result<Vec<String>, String> {
+    check_git_dir_no_symlinks(repo_dir)?;
     let mut out: Vec<String> = vec![
         "core.fsmonitor=false".into(),
         "core.sshCommand=false".into(),
         "core.pager=cat".into(),
+        "core.editor=false".into(),
         "core.hooksPath=/dev/null".into(),
         "core.attributesFile=/dev/null".into(),
         "core.autocrlf=false".into(),
+        "credential.helper=".into(),
         "diff.external=".into(),
         "diff.textconv=".into(),
+        "diff.ignoreSubmodules=all".into(),
+        "status.submoduleSummary=false".into(),
+        "submodule.recurse=false".into(),
         "filter.lfs.clean=".into(),
         "filter.lfs.smudge=".into(),
         "filter.lfs.process=".into(),
+        "filter.lfs.required=false".into(),
         "protocol.ext.allow=never".into(),
         "protocol.allow=never".into(),
     ];
-    let mut cfg_paths = Vec::new();
-    let mut attr_paths = vec![repo_dir.join(".gitattributes")];
-    let dot_git = repo_dir.join(".git");
-    if dot_git.is_dir() {
-        cfg_paths.push(dot_git.join("config"));
-        attr_paths.push(dot_git.join("info").join("attributes"));
-    } else if dot_git.is_file() {
-        if let Ok(raw) = fs::read_to_string(&dot_git) {
-            if let Some(gd) = raw.lines().find_map(|l| l.trim().strip_prefix("gitdir:")) {
-                let gd_path = PathBuf::from(gd.trim());
-                let resolved = if gd_path.is_absolute() {
-                    gd_path
-                } else {
-                    repo_dir.join(gd_path)
-                };
-                cfg_paths.push(resolved.join("config"));
-                attr_paths.push(resolved.join("info").join("attributes"));
-                if let Ok(cd) = fs::read_to_string(resolved.join("commondir")) {
-                    let cd_trim = cd.trim();
-                    if !cd_trim.is_empty() {
-                        let common = resolved.join(cd_trim);
-                        cfg_paths.push(common.join("config"));
-                        attr_paths.push(common.join("info").join("attributes"));
-                    }
-                }
-            }
-        }
+
+    let list_out = Command::new("git")
+        .env_clear()
+        .envs(scrubbed_git_env())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_EXTERNAL_DIFF", "")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.sshCommand=false",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "protocol.allow=never",
+            "-C",
+        ])
+        .arg(repo_dir)
+        .args(["config", "--null", "--list", "--includes", "--show-origin"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to inspect git config: {e}"))?;
+    if !list_out.status.success() {
+        return Err(format!(
+            "refusing git operation: git config --list failed ({})",
+            String::from_utf8_lossy(&list_out.stderr).trim()
+        ));
     }
+
     let mut seen_filters = BTreeSet::new();
     let mut seen_diffs = BTreeSet::new();
-    let mut included_count = 0usize;
-    let mut cfg_idx = 0usize;
-    while cfg_idx < cfg_paths.len() {
-        let cfg = cfg_paths[cfg_idx].clone();
-        cfg_idx += 1;
-        let Ok(meta) = fs::symlink_metadata(&cfg) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 * 1024 {
+    let mut seen_merges = BTreeSet::new();
+    let mut parts = list_out.stdout.split(|&b| b == 0);
+    while let Some(origin_bytes) = parts.next() {
+        if origin_bytes.is_empty() {
             continue;
         }
-        let Ok(text) = fs::read_to_string(&cfg) else {
+        let Some(entry_bytes) = parts.next() else {
+            break;
+        };
+        let origin = String::from_utf8_lossy(origin_bytes);
+        if let Some(cfg_file) = origin.strip_prefix("file:") {
+            let p = PathBuf::from(cfg_file);
+            let resolved = if p.is_absolute() { p } else { repo_dir.join(p) };
+            reject_if_symlink(&resolved, "included git config")?;
+        }
+        let key_bytes = entry_bytes
+            .split(|&b| b == b'\n')
+            .next()
+            .unwrap_or(entry_bytes);
+        let Ok(key) = std::str::from_utf8(key_bytes) else {
+            return Err("refusing git operation: non-UTF-8 key in git config".into());
+        };
+        let Some((sec_raw, rest)) = key.split_once('.') else {
             continue;
         };
-        let mut in_include_section = false;
-        let cfg_parent = cfg.parent().map(Path::to_path_buf);
-        for line in text.lines() {
-            let t = line.trim();
-            if t.starts_with('[') && t.ends_with(']') {
-                let inner = &t[1..t.len() - 1];
-                let sec_head = inner.split_whitespace().next().unwrap_or("");
-                in_include_section = sec_head.eq_ignore_ascii_case("include")
-                    || sec_head.eq_ignore_ascii_case("includeif");
-                let Some((section, rest)) = inner.split_once(char::is_whitespace) else {
-                    continue;
-                };
-                let sec_l = section.trim().to_ascii_lowercase();
-                let name = rest.trim().trim_matches('"').trim();
-                if name.is_empty() || name.contains(['=', '\n', '\r', '\0']) {
-                    continue;
-                }
-                if sec_l == "filter" && seen_filters.insert(name.to_string()) {
-                    out.push(format!("filter.{name}.clean="));
-                    out.push(format!("filter.{name}.smudge="));
-                    out.push(format!("filter.{name}.process="));
-                    out.push(format!("filter.{name}.required=false"));
-                } else if sec_l == "diff" && seen_diffs.insert(name.to_string()) {
-                    out.push(format!("diff.{name}.command="));
-                    out.push(format!("diff.{name}.textconv="));
-                }
-                continue;
+        let sec_l = sec_raw.to_ascii_lowercase();
+        if !matches!(sec_l.as_str(), "filter" | "diff" | "merge") {
+            continue;
+        }
+        if key.contains('=') || key.chars().any(char::is_control) {
+            return Err(format!(
+                "refusing git operation: unblankable {sec_l} config key cannot be blanked via -c"
+            ));
+        }
+        if let Some((subsec, _leaf)) = rest.rsplit_once('.') {
+            if subsec.is_empty() || subsec.contains(['=', '\n', '\r', '\0']) {
+                return Err(format!(
+                    "refusing git operation: unblankable {sec_l} driver name cannot be blanked via -c"
+                ));
             }
-            if in_include_section && included_count < 4 {
-                if let Some((k, v)) = t.split_once('=') {
-                    if k.trim().eq_ignore_ascii_case("path") {
-                        let raw_inc = v.trim().trim_matches('"').trim();
-                        if !raw_inc.is_empty() && !raw_inc.starts_with('~') {
-                            let inc_p = PathBuf::from(raw_inc);
-                            let resolved_inc = if inc_p.is_absolute() {
-                                inc_p
-                            } else if let Some(ref parent) = cfg_parent {
-                                parent.join(inc_p)
-                            } else {
-                                repo_dir.join(inc_p)
-                            };
-                            if !cfg_paths.contains(&resolved_inc) {
-                                cfg_paths.push(resolved_inc);
-                                included_count += 1;
-                            }
-                        }
-                    }
+            match sec_l.as_str() {
+                "filter" if seen_filters.insert(subsec.to_string()) => {
+                    out.push(format!("filter.{subsec}.clean="));
+                    out.push(format!("filter.{subsec}.smudge="));
+                    out.push(format!("filter.{subsec}.process="));
+                    out.push(format!("filter.{subsec}.required=false"));
                 }
+                "diff" if seen_diffs.insert(subsec.to_string()) => {
+                    out.push(format!("diff.{subsec}.command="));
+                    out.push(format!("diff.{subsec}.textconv="));
+                    out.push(format!("diff.{subsec}.cachetextconv=false"));
+                    out.push(format!("diff.{subsec}.external="));
+                }
+                "merge" if seen_merges.insert(subsec.to_string()) => {
+                    out.push(format!("merge.{subsec}.driver="));
+                    out.push(format!("merge.{subsec}.recursive="));
+                }
+                _ => {}
             }
         }
     }
-    // Also scan .gitattributes and .git/info/attributes for filter=<name> and diff=<name>
-    for attr in attr_paths {
-        let Ok(meta) = fs::symlink_metadata(&attr) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 * 1024 {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(&attr) else {
-            continue;
-        };
-        for line in text.lines() {
-            let t = line.trim();
-            if t.is_empty() || t.starts_with('#') {
-                continue;
-            }
-            for tok in t.split_whitespace().skip(1) {
-                if let Some(name) = tok.strip_prefix("filter=") {
-                    let clean = name.trim();
-                    if !clean.is_empty()
-                        && !clean.contains(['=', '\n', '\r', '\0'])
-                        && seen_filters.insert(clean.to_string())
-                    {
-                        out.push(format!("filter.{clean}.clean="));
-                        out.push(format!("filter.{clean}.smudge="));
-                        out.push(format!("filter.{clean}.process="));
-                        out.push(format!("filter.{clean}.required=false"));
-                    }
-                } else if let Some(name) = tok.strip_prefix("diff=") {
-                    let clean = name.trim();
-                    if !clean.is_empty()
-                        && !clean.contains(['=', '\n', '\r', '\0'])
-                        && seen_diffs.insert(clean.to_string())
-                    {
-                        out.push(format!("diff.{clean}.command="));
-                        out.push(format!("diff.{clean}.textconv="));
-                    }
-                }
-            }
-        }
-    }
-    out
+    Ok(out)
 }
 
 fn safe_git_cmd(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
@@ -1073,7 +1098,7 @@ fn safe_git_cmd(repo: &Path, args: &[&str]) -> Result<std::process::Output, Stri
     let _io_write = jeo_bot_ai::test_http_spawn_rwlock()
         .write()
         .unwrap_or_else(|e| e.into_inner());
-    let overrides = collect_git_config_blank_overrides(repo);
+    let overrides = collect_git_config_blank_overrides(repo)?;
     let mut cmd = Command::new("git");
     cmd.env_clear()
         .envs(scrubbed_git_env())
@@ -1098,18 +1123,21 @@ fn dirty_file_count(wt_path: &Path) -> usize {
     if !wt_path.is_dir() {
         return 0;
     }
-    safe_git_cmd(wt_path, &["status", "--porcelain", "--"])
-        .map(|o| {
-            if o.status.success() {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .count()
-            } else {
-                0
-            }
-        })
-        .unwrap_or(0)
+    safe_git_cmd(
+        wt_path,
+        &["status", "--porcelain", "--ignore-submodules=all", "--"],
+    )
+    .map(|o| {
+        if o.status.success() {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count()
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
 }
 
 pub fn worktree_ps(
@@ -1350,6 +1378,7 @@ pub fn worktree_diff(
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
+        "--ignore-submodules=all",
         "HEAD",
         "--",
     ];
@@ -1364,20 +1393,26 @@ pub fn worktree_diff(
         ));
     }
     let raw = out.stdout;
-    let truncated = raw.len() > WORKTREE_DIFF_MAX_BYTES;
-    let slice = if truncated {
-        &raw[..WORKTREE_DIFF_MAX_BYTES]
-    } else {
-        &raw[..]
-    };
-    let text = String::from_utf8_lossy(slice).to_string();
+    // L1: Apply the 128 KiB cap AFTER lossy UTF-8 conversion and secret redaction (on a valid char boundary).
+    let pre_len = raw.len().min(WORKTREE_DIFF_MAX_BYTES.saturating_mul(2));
+    let text = String::from_utf8_lossy(&raw[..pre_len]).into_owned();
     let redacted = redact_secrets(&text).text;
-    let bytes = redacted.len();
+    let truncated = raw.len() > WORKTREE_DIFF_MAX_BYTES || redacted.len() > WORKTREE_DIFF_MAX_BYTES;
+    let final_diff = if redacted.len() > WORKTREE_DIFF_MAX_BYTES {
+        let mut end = WORKTREE_DIFF_MAX_BYTES;
+        while end > 0 && !redacted.is_char_boundary(end) {
+            end -= 1;
+        }
+        redacted[..end].to_string()
+    } else {
+        redacted
+    };
+    let bytes = final_diff.len();
     Ok(WorktreeDiffResult {
         worktree_id: wt.id,
         worktree_path: wt_canon.to_string_lossy().to_string(),
         path: clean_rel,
-        diff: redacted,
+        diff: final_diff,
         bytes,
         truncated,
     })
@@ -1696,7 +1731,7 @@ mod tests {
             assert!(worktree_diff(&home, &c.worktree.id, Some("sym.txt")).is_err());
         }
 
-        // Enforce 128 KiB diff cap
+        // Enforce 128 KiB diff cap (including non-UTF-8 bytes expanded by from_utf8_lossy -> L1)
         fs::write(
             wt.join("note.txt"),
             "A".repeat(WORKTREE_DIFF_MAX_BYTES + 20_000),
@@ -1705,6 +1740,219 @@ mod tests {
         let capped = worktree_diff(&home, &c.worktree.id, Some("note.txt")).unwrap();
         assert!(capped.truncated);
         assert!(capped.bytes <= WORKTREE_DIFF_MAX_BYTES);
+
+        let non_utf8: Vec<u8> = vec![0xffu8; WORKTREE_DIFF_MAX_BYTES + 500];
+        fs::write(wt.join("note.txt"), non_utf8).unwrap();
+        let capped_utf8 = worktree_diff(&home, &c.worktree.id, Some("note.txt")).unwrap();
+        assert!(capped_utf8.truncated);
+        assert!(capped_utf8.bytes <= WORKTREE_DIFF_MAX_BYTES);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn h1_all_eight_git_config_rce_variants_never_execute() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-wt-h1-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let home_dir = base.join("home");
+        fs::create_dir_all(&home_dir).unwrap();
+        init_temp_git_repo(&repo);
+        let home = BotHome::new(home_dir);
+        home.init().unwrap();
+        let c = worktree_create(
+            &home,
+            &WorktreeCreateRequest {
+                name: "h1".into(),
+                repo_dir: repo.clone(),
+                managed_root: None,
+                branch: None,
+                base_branch: None,
+                placement: WorktreePlacement::NewChild,
+                parent_worktree_id: None,
+                bot_slug: None,
+                setup_mode: WorktreeSetupMode::Skip,
+            },
+        )
+        .unwrap();
+        let wt = PathBuf::from(&c.worktree.worktree_path);
+        fs::create_dir_all(wt.join("sub")).unwrap();
+        fs::write(wt.join("sub").join(".gitattributes"), "*.txt filter=one\n*.txt filter=cmt\n*.txt filter=wtcfg\n*.txt filter=inc5\n*.txt filter=big\n").unwrap();
+        fs::write(wt.join("sub").join("a.txt"), "base\n").unwrap();
+        let run_g = |dir: &Path, args: &[&str]| {
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        };
+        run_g(&wt, &["add", "."]);
+        run_g(&wt, &["commit", "-m", "sub"]);
+        fs::write(wt.join("sub").join("a.txt"), "mod\n").unwrap();
+
+        let canary = |name: &str| base.join(format!("CANARY_{name}"));
+        let orig_cfg = fs::read_to_string(repo.join(".git").join("config")).unwrap();
+
+        // Variant 1: Single-line [filter "one"] clean = ...
+        let c1 = canary("one");
+        fs::write(
+            repo.join(".git").join("config"),
+            format!(
+                "{orig_cfg}\n[filter \"one\"] clean = \"sh -c 'touch {} && cat'\"\n",
+                c1.display()
+            ),
+        )
+        .unwrap();
+        let _ = worktree_diff(&home, &c.worktree.id, None).unwrap();
+        assert!(!c1.exists(), "variant 1 executed");
+
+        // Variant 2: [filter "cmt"] # comment
+        let c2 = canary("cmt");
+        fs::write(
+            repo.join(".git").join("config"),
+            format!(
+                "{orig_cfg}\n[filter \"cmt\"] # comment\n\tclean = sh -c 'touch {} && cat'\n",
+                c2.display()
+            ),
+        )
+        .unwrap();
+        let _ = worktree_diff(&home, &c.worktree.id, None).unwrap();
+        assert!(!c2.exists(), "variant 2 executed");
+
+        // Variant 3: Filter name containing '=' -> MUST fail closed!
+        let c3 = canary("eq");
+        fs::write(
+            repo.join(".git").join("config"),
+            format!(
+                "{orig_cfg}\n[filter \"a=b\"]\n\tclean = sh -c 'touch {} && cat'\n",
+                c3.display()
+            ),
+        )
+        .unwrap();
+        assert!(
+            worktree_diff(&home, &c.worktree.id, None).is_err(),
+            "variant 3 must fail closed"
+        );
+        assert!(!c3.exists(), "variant 3 executed");
+
+        // Variant 4: config.worktree
+        let c4 = canary("wtcfg");
+        let wt_gitdir_raw = fs::read_to_string(wt.join(".git")).unwrap();
+        let wt_gitdir = PathBuf::from(wt_gitdir_raw.trim().strip_prefix("gitdir:").unwrap().trim());
+        fs::write(
+            repo.join(".git").join("config"),
+            format!("{orig_cfg}\n[extensions]\n\tworktreeConfig = true\n"),
+        )
+        .unwrap();
+        fs::write(
+            wt_gitdir.join("config.worktree"),
+            format!(
+                "[filter \"wtcfg\"]\n\tclean = sh -c 'touch {} && cat'\n",
+                c4.display()
+            ),
+        )
+        .unwrap();
+        let _ = worktree_diff(&home, &c.worktree.id, None).unwrap();
+        assert!(!c4.exists(), "variant 4 executed");
+
+        // Variant 5: > 4 includes
+        let c5 = canary("inc5");
+        let mut inc_block = String::new();
+        for idx in 1..=5 {
+            let inc_p = repo.join(".git").join(format!("inc{idx}.cfg"));
+            let body = if idx == 5 {
+                format!(
+                    "[filter \"inc5\"]\n\tclean = sh -c 'touch {} && cat'\n",
+                    c5.display()
+                )
+            } else {
+                String::new()
+            };
+            fs::write(&inc_p, body).unwrap();
+            inc_block.push_str(&format!("[include]\n\tpath = {}\n", inc_p.display()));
+        }
+        fs::write(
+            repo.join(".git").join("config"),
+            format!("{orig_cfg}\n{inc_block}"),
+        )
+        .unwrap();
+        let _ = worktree_diff(&home, &c.worktree.id, None).unwrap();
+        assert!(!c5.exists(), "variant 5 executed");
+
+        // Variant 6: Config > 256 KiB
+        let c6 = canary("big");
+        let pad = "# padding line\n".repeat(20_000);
+        fs::write(
+            repo.join(".git").join("config"),
+            format!(
+                "{orig_cfg}\n{pad}\n[filter \"big\"]\n\tclean = sh -c 'touch {} && cat'\n",
+                c6.display()
+            ),
+        )
+        .unwrap();
+        let _ = worktree_diff(&home, &c.worktree.id, None).unwrap();
+        assert!(!c6.exists(), "variant 6 executed");
+
+        // Variant 7: Symlinked config -> MUST fail closed!
+        #[cfg(unix)]
+        {
+            let c7 = canary("sym");
+            let real_cfg = base.join("real_cfg");
+            fs::write(
+                &real_cfg,
+                format!(
+                    "{orig_cfg}\n[filter \"one\"]\n\tclean = sh -c 'touch {} && cat'\n",
+                    c7.display()
+                ),
+            )
+            .unwrap();
+            let _ = fs::remove_file(repo.join(".git").join("config"));
+            std::os::unix::fs::symlink(&real_cfg, repo.join(".git").join("config")).unwrap();
+            assert!(
+                worktree_diff(&home, &c.worktree.id, None).is_err(),
+                "variant 7 must fail closed"
+            );
+            assert!(!c7.exists(), "variant 7 executed");
+            let _ = fs::remove_file(repo.join(".git").join("config"));
+        }
+
+        // Variant 8: Nested gitlink repo with its own config + nested .gitattributes (diff AND ps)
+        fs::write(repo.join(".git").join("config"), &orig_cfg).unwrap();
+        let _ = fs::remove_file(wt_gitdir.join("config.worktree"));
+        let nested = wt.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        init_temp_git_repo(&nested);
+        let c8 = canary("nested");
+        fs::write(nested.join(".gitattributes"), "*.txt filter=nest\n").unwrap();
+        fs::write(nested.join("x.txt"), "one\n").unwrap();
+        run_g(&nested, &["add", "."]);
+        run_g(&nested, &["commit", "-m", "nest"]);
+        fs::write(nested.join("x.txt"), "two\n").unwrap();
+        let ncfg = fs::read_to_string(nested.join(".git").join("config")).unwrap();
+        fs::write(
+            nested.join(".git").join("config"),
+            format!(
+                "{ncfg}\n[filter \"nest\"]\n\tclean = sh -c 'touch {} && cat'\n",
+                c8.display()
+            ),
+        )
+        .unwrap();
+        run_g(&wt, &["add", "nested"]);
+        run_g(&wt, &["commit", "-m", "gitlink"]);
+        let _ = worktree_diff(&home, &c.worktree.id, None).unwrap();
+        let _ = worktree_ps(&home, None, Some(&repo)).unwrap();
+        assert!(!c8.exists(), "variant 8 executed via diff or ps");
 
         let _ = fs::remove_dir_all(&base);
     }
