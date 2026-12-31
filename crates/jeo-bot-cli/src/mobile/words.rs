@@ -3,6 +3,7 @@
 
 use jeo_bot_policy::strip_ansi_bidi_and_controls;
 use jeo_bot_store::local_time;
+use ratatui::text::Span;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +34,45 @@ pub(super) fn text(value: &Value) -> String {
         .join(" ")
 }
 
+/// `text` in lines of at most `width` columns, broken at spaces. A word is never cut: half an
+/// address cannot be copied. A line that starts with a space is a command and stays whole; what
+/// stands behind it in a second column goes below it.
+pub(super) fn fold(text: &str, width: usize) -> String {
+    let columns = |text: &str| Span::raw(text).width();
+    let fill = |line: &str, indent: &str| {
+        let (mut rows, mut row) = (String::new(), indent.to_string());
+        for word in line.split(' ') {
+            let is_first = row.len() == indent.len();
+            if !is_first && columns(&row) + 1 + columns(word) > width {
+                rows += row.trim_end();
+                rows.push('\n');
+                row = indent.to_string();
+            } else if !is_first {
+                row.push(' ');
+            }
+            row += word;
+        }
+        rows + &row
+    };
+    let lines = text.split('\n').map(|line| {
+        if columns(line) <= width {
+            return line.to_string();
+        }
+        if !line.starts_with(' ') {
+            return fill(line, "");
+        }
+        let start = line.len() - line.trim_start().len();
+        match line[start..].split_once("   ") {
+            Some((command, about)) => {
+                let about = fill(about.trim_start(), "      ");
+                format!("{}{command}\n{about}", &line[..start])
+            }
+            None => line.to_string(),
+        }
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 /// What stands in the way: title, text and the one next step.
 pub(super) fn problem(lang: Lang, status: &Value) -> String {
     let get = |key: &str| text(&status[key]);
@@ -48,11 +88,11 @@ pub(super) fn problem(lang: Lang, status: &Value) -> String {
         "not_installed" => lang.of(
             (
                 "Tailscale is missing on this computer".into(),
-                "Tailscale connects your own devices privately. Install it here and on your phone,\nand sign in with the same account on both.".into(),
+                "Tailscale connects your own devices privately. Install it here and on your phone, and sign in with the same account on both.".into(),
             ),
             (
                 "이 컴퓨터에 Tailscale이 없습니다".into(),
-                "Tailscale은 내 기기끼리만 안전하게 이어 주는 앱입니다.\n이 컴퓨터와 휴대폰에 설치하고 같은 계정으로 로그인하세요.".into(),
+                "Tailscale은 내 기기끼리만 안전하게 이어 주는 앱입니다. 이 컴퓨터와 휴대폰에 설치하고 같은 계정으로 로그인하세요.".into(),
             ),
         ),
         "too_old" => {
@@ -133,51 +173,51 @@ pub(super) fn problem(lang: Lang, status: &Value) -> String {
         "https_off" => lang.of(
             (
                 "One click at Tailscale is missing".into(),
-                "Your network does not allow secure addresses yet. Open this page and agree. You need\nthis only once, and only an owner or admin of the network can do it. You can switch off\n\"Funnel\" there: JeoBts never uses it.".into(),
+                "Your network does not allow secure addresses yet. Open this page and agree. You need this only once, and only an owner or admin of the network can do it. You can switch off \"Funnel\" there: JeoBts never uses it.".into(),
             ),
             (
                 "Tailscale에서 한 번만 허용하면 됩니다".into(),
-                "아직 이 네트워크에서 보안 주소를 쓸 수 없습니다. 이 페이지를 열고 동의하세요.\n한 번만 하면 되고, 네트워크의 소유자나 관리자만 할 수 있습니다.\n그 페이지의 'Funnel'은 꺼도 됩니다. JeoBts는 쓰지 않습니다.".into(),
+                "아직 이 네트워크에서 보안 주소를 쓸 수 없습니다. 이 페이지를 열고 동의하세요. 한 번만 하면 되고, 네트워크의 소유자나 관리자만 할 수 있습니다. 그 페이지의 'Funnel'은 꺼도 됩니다. JeoBts는 쓰지 않습니다.".into(),
             ),
         ),
         "no_permission" => lang.of(
             (
                 "Tailscale does not listen to this user".into(),
-                "Run this once on this computer. After that, this user can manage Tailscale here without\na password.".into(),
+                "Run this once on this computer. After that, this user can manage Tailscale here without a password.".into(),
             ),
             (
                 "이 사용자는 Tailscale을 바꿀 수 없습니다".into(),
-                "이 컴퓨터에서 한 번 실행하세요. 이후 이 사용자는 비밀번호 없이\n이 컴퓨터의 Tailscale을 관리할 수 있습니다.".into(),
+                "이 컴퓨터에서 한 번 실행하세요. 이후 이 사용자는 비밀번호 없이 이 컴퓨터의 Tailscale을 관리할 수 있습니다.".into(),
             ),
         ),
         "no_port" => lang.of(
             (
                 "No free port".into(),
-                "The ports 443, 8443, 9443 and 10443 are all in use. Free one of them, or type an address\nyourself on the page of JeoBts, under \"Other ways to connect\".".into(),
+                "The ports 443, 8443, 9443 and 10443 are all in use. Free one of them, or type an address yourself on the page of JeoBts, under \"Other ways to connect\".".into(),
             ),
             (
                 "빈 포트가 없습니다".into(),
-                "443, 8443, 9443, 10443번 포트를 모두 쓰고 있습니다. 하나를 비우거나,\nJeoBts 페이지의 '다른 연결 방법'에서 주소를 직접 입력하세요.".into(),
+                "443, 8443, 9443, 10443번 포트를 모두 쓰고 있습니다. 하나를 비우거나, JeoBts 페이지의 '다른 연결 방법'에서 주소를 직접 입력하세요.".into(),
             ),
         ),
         "other_address" => lang.of(
             (
                 "JeoBts already has an address".into(),
-                format!("It is {other}. JeoBts can have only one. If you change it,\nthe devices that use it have to connect again."),
+                format!("It is {other}. JeoBts can have only one. If you change it, the devices that use it have to connect again."),
             ),
             (
                 "이미 저장된 주소가 있습니다".into(),
-                format!("현재 주소는 {other}입니다. 주소는 하나만 쓸 수 있습니다.\n바꾸면 그 주소를 쓰던 기기는 다시 연결해야 합니다."),
+                format!("현재 주소는 {other}입니다. 주소는 하나만 쓸 수 있습니다. 바꾸면 그 주소를 쓰던 기기는 다시 연결해야 합니다."),
             ),
         ),
         "fixed" => lang.of(
             (
                 "The address was set at the start".into(),
-                format!("JeoBts was started with `--public-origin {other}`.\nStart it without that to use `jbs mobile`."),
+                format!("JeoBts was started with `--public-origin {other}`. Start it without that to use `jbs mobile`."),
             ),
             (
                 "시작할 때 주소가 정해졌습니다".into(),
-                format!("JeoBts가 `--public-origin {other}`로 시작되었습니다.\n`jbs mobile`을 쓰려면 그 옵션 없이 다시 시작하세요."),
+                format!("JeoBts가 `--public-origin {other}`로 시작되었습니다. `jbs mobile`을 쓰려면 그 옵션 없이 다시 시작하세요."),
             ),
         ),
         "working" => lang.of(
@@ -193,11 +233,11 @@ pub(super) fn problem(lang: Lang, status: &Value) -> String {
         "address_changed" => lang.of(
             (
                 "This computer has a new name".into(),
-                format!("It was {old_name}. Now it is {name}.\nYour phones have to scan a new code."),
+                format!("It was {old_name}. Now it is {name}. Your phones have to scan a new code."),
             ),
             (
                 "이 컴퓨터의 이름이 바뀌었습니다".into(),
-                format!("이전 이름은 {old_name}, 지금은 {name}입니다.\n휴대폰에서 새 코드를 스캔해야 합니다."),
+                format!("이전 이름은 {old_name}, 지금은 {name}입니다. 휴대폰에서 새 코드를 스캔해야 합니다."),
             ),
         ),
         "account_changed" => lang.of(
@@ -221,7 +261,7 @@ pub(super) fn problem(lang: Lang, status: &Value) -> String {
             ),
         ),
         "other_window" => {
-            command = format!("jbs mobile --port {old_port}");
+            command = format!("jbs mobile --port {old_port}{}", lang.of("", " --korean"));
             lang.of(
                 (
                     "Phones use the other JeoBts window".into(),
@@ -246,8 +286,8 @@ pub(super) fn problem(lang: Lang, status: &Value) -> String {
         "funnel_on" | "unsafe_forward" => {
             let step = match (status["in_terminal"] == true, command.is_empty()) {
                 (true, _) => lang.of(
-                    " It was started in a terminal window\nand ends when you close that window.",
-                    "\n터미널 창에서 시작한 설정이라 그 창을 닫으면 사라집니다.",
+                    " It was started in a terminal window and ends when you close that window.",
+                    " 터미널 창에서 시작한 설정이라 그 창을 닫으면 사라집니다.",
                 ),
                 (_, false) => lang.of(" Run this first:", " 먼저 실행하세요:"),
                 (_, true) => "",
@@ -307,13 +347,22 @@ pub(super) fn problem(lang: Lang, status: &Value) -> String {
 }
 
 /// The last line behind a problem that stopped the command.
-pub(super) fn again(lang: Lang, state: &str) -> &'static str {
-    match state {
+pub(super) fn again(lang: Lang, status: &Value) -> &'static str {
+    let has_step = !status["command"].is_null() || status["in_terminal"] == true;
+    match status["state"].as_str().unwrap_or_default() {
         "fixed" | "other_window" => "",
         "failed" | "timeout" | "working" | "ready" => lang.of(
             "Run this command again to try once more.",
             "이 명령을 다시 실행하면 한 번 더 시도합니다.",
         ),
+        "gone" | "address_changed" | "account_changed" | "port_moved" | "funnel_on"
+            if !has_step =>
+        {
+            lang.of(
+                "Run this command again to repair it.",
+                "이 명령을 다시 실행하면 고칩니다.",
+            )
+        }
         _ => lang.of(
             "Then run this command again.",
             "그런 다음 이 명령을 다시 실행하세요.",
@@ -323,22 +372,22 @@ pub(super) fn again(lang: Lang, state: &str) -> &'static str {
 
 pub(super) fn public_name(lang: Lang, name: &str) -> String {
     lang.of(
-        format!("The name {name} is written into a public list, like the name of every\nsecure website. It cannot be taken back. Nobody can open JeoBts with it."),
-        format!("모든 보안 웹사이트처럼 {name} 이름이 공개 목록에 기록됩니다.\n되돌릴 수 없습니다. 이 이름만으로는 아무도 JeoBts를 열 수 없습니다."),
+        format!("The name {name} is written into a public list, like the name of every secure website. It cannot be taken back. Nobody can open JeoBts with it."),
+        format!("모든 보안 웹사이트처럼 {name} 이름이 공개 목록에 기록됩니다. 되돌릴 수 없습니다. 이 이름만으로는 아무도 JeoBts를 열 수 없습니다."),
     )
 }
 
 pub(super) fn adopted(lang: Lang, name: &str) -> String {
     lang.of(
-        format!("Tailscale already leads to JeoBts at {name}. Nothing changes there, and\nconnected devices stay connected."),
-        format!("Tailscale이 이미 {name} 주소로 JeoBts에 연결되어 있습니다.\n설정은 바뀌지 않고, 연결된 기기도 그대로입니다."),
+        format!("Tailscale already leads to JeoBts at {name}. Nothing changes there, and connected devices stay connected."),
+        format!("Tailscale이 이미 {name} 주소로 JeoBts에 연결되어 있습니다. 설정은 바뀌지 않고, 연결된 기기도 그대로입니다."),
     )
 }
 
 pub(super) fn everybody_sees_the_page(lang: Lang) -> &'static str {
     lang.of(
-        "Every device in your Tailscale network can open the sign-in page. Only a device with\nyour code gets in.",
-        "Tailscale 네트워크의 모든 기기가 로그인 화면을 열 수 있습니다.\n코드를 받은 기기만 들어올 수 있습니다.",
+        "Every device in your Tailscale network can open the sign-in page. Only a device with your code gets in.",
+        "Tailscale 네트워크의 모든 기기가 로그인 화면을 열 수 있습니다. 코드를 받은 기기만 들어올 수 있습니다.",
     )
 }
 
@@ -404,25 +453,28 @@ pub(super) fn help(lang: Lang) -> &'static str {
         "jbs mobile — Use JeoBts on your phone
 
 USAGE:
-  jbs mobile [start]     Switch phone access on and show a QR code for the phone
-  jbs mobile status      Is it on, at which address, and which devices use it
-  jbs mobile off         Shut the phones out; also works while JeoBts is not running
+  jbs mobile [start]   Switch phone access on and show a QR code for the phone
+  jbs mobile status    Is it on, at which address, and which devices use it
+  jbs mobile off       Shut the phones out; also while JeoBts is not running
 
 You need Tailscale on this computer and on the phone, with the same account:
 https://tailscale.com/download
 Your bots and files stay on this computer.
 
 OPTIONS:
-  --yes                  Agree that the name of this computer goes into the public list of
-                         secure websites; needed where nobody can answer a question
-  --no-wait              Show the code and end, without waiting for the phone
-  --plain                No colours; some phones read the QR code then only on a dark background
-  --json                 For scripts: the state as JSON, and after `start` also `code` and `url`
-                         (the link with the code). Asks nothing and does not wait
-  --korean               Texts in Korean
-  --port <n>             Port of JeoBts, if it is not found without that
-  --token-file <path>    The token that JeoBts was started with, if it is one of your own
-  --token-env <VAR>      The same, from an environment variable
+  --yes                Agree that the name of this computer goes into the public
+                       list of secure websites; needed where nobody can answer
+  --no-wait            Show the code and end, without waiting for the phone
+  --plain              No colours, as with NO_COLOR; some phones read the QR
+                       code then only on a dark background
+  --json               For scripts: the state as JSON, and after `start` also
+                       `code` and `url` (the link with the code). Asks nothing
+                       and does not wait. If no JeoBts answers there is no JSON,
+                       only the reason on stderr
+  --korean             Texts in Korean
+  --port <n>           Port of JeoBts, if it is not found without that
+  --token-file <path>  The token that JeoBts was started with, if it is your own
+  --token-env <VAR>    The same, from an environment variable
 
 EXIT CODE:
   0  done
@@ -430,25 +482,28 @@ EXIT CODE:
         "jbs mobile — 휴대폰에서 JeoBts 쓰기
 
 사용법:
-  jbs mobile [start]     휴대폰 접속을 켜고 QR 코드를 보여 줍니다
-  jbs mobile status      켜져 있는지, 주소와 연결된 기기를 보여 줍니다
-  jbs mobile off         휴대폰 접속을 끊습니다. JeoBts가 꺼져 있어도 됩니다
+  jbs mobile [start]   휴대폰 접속을 켜고 QR 코드를 보여 줍니다
+  jbs mobile status    켜져 있는지, 주소와 연결된 기기를 보여 줍니다
+  jbs mobile off       휴대폰 접속을 끊습니다. JeoBts가 꺼져 있어도 됩니다
 
 이 컴퓨터와 휴대폰에 Tailscale을 설치하고 같은 계정으로 로그인해야 합니다:
 https://tailscale.com/download
 봇과 파일은 이 컴퓨터에 그대로 있습니다.
 
 옵션:
-  --yes                  이 컴퓨터의 이름이 보안 웹사이트의 공개 목록에 기록되는 데 동의합니다.
-                         질문에 답할 수 없는 곳에서 필요합니다
-  --no-wait              코드만 보여 주고 휴대폰을 기다리지 않습니다
-  --plain                색을 쓰지 않습니다. 배경이 밝으면 QR 코드를 못 읽는 휴대폰이 있습니다
-  --json                 스크립트용: 상태를 JSON으로 출력하고, start 뒤에는 code와 url(코드가 담긴
-                         링크)을 더합니다. 질문하지 않고 기다리지도 않습니다
-  --korean               한국어로 표시
-  --port <n>             JeoBts를 찾지 못할 때 쓰는 포트 번호
-  --token-file <path>    JeoBts를 직접 정한 토큰으로 시작했을 때 그 토큰 파일
-  --token-env <VAR>      같은 토큰을 환경 변수에서 읽기
+  --yes                이 컴퓨터의 이름이 보안 웹사이트의 공개 목록에 기록되는
+                       데 동의합니다. 질문에 답할 수 없는 곳에서 필요합니다
+  --no-wait            코드만 보여 주고 휴대폰을 기다리지 않습니다
+  --plain              NO_COLOR처럼 색을 쓰지 않습니다. 배경이 밝으면 QR 코드를
+                       못 읽는 휴대폰이 있습니다
+  --json               스크립트용: 상태를 JSON으로 출력하고, start 뒤에는 code와
+                       url(코드가 담긴 링크)을 더합니다. 질문하지 않고
+                       기다리지도 않습니다. 응답하는 JeoBts가 없으면 JSON 없이
+                       이유만 stderr에 나옵니다
+  --korean             한국어로 표시
+  --port <n>           JeoBts를 찾지 못할 때 쓰는 포트 번호
+  --token-file <path>  JeoBts를 직접 정한 토큰으로 시작했을 때 그 토큰 파일
+  --token-env <VAR>    같은 토큰을 환경 변수에서 읽기
 
 종료 코드:
   0  완료

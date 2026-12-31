@@ -25,6 +25,9 @@ struct Desk {
     /// The tokens that came.
     tokens: Vec<String>,
     expires_in_secs: u64,
+    /// The status of a file of the page.
+    page: u16,
+    hosting: Value,
 }
 
 struct Stand {
@@ -74,6 +77,12 @@ impl Stand {
             posts: Vec::new(),
             tokens: Vec::new(),
             expires_in_secs: 300,
+            page: 200,
+            hosting: json!({
+                "config": { "phone": { "made_here": true } },
+                "public_origin": URL,
+                "devices": [{ "id": "dev-1", "label": "Old iPhone" }],
+            }),
         }));
         let answers = Arc::clone(&desk);
         std::thread::spawn(move || {
@@ -135,7 +144,7 @@ fn answer(mut stream: std::net::TcpStream, desk: &Mutex<Desk>) -> io::Result<()>
     }
     let (status, answer) = match path {
         "/healthz" => (200, json!({ "status": "ok", "service": "jeo-bot" })),
-        "/sw.js" => (200, Value::Null),
+        "/sw.js" => (desk.page, Value::Null),
         _ if token != Some(desk.token) => (401, json!({ "error": "unauthorized" })),
         // A JeoBts of an earlier version.
         STATUS if desk.phone.is_null() => (404, json!({ "error": "not_found" })),
@@ -156,14 +165,7 @@ fn answer(mut stream: std::net::TcpStream, desk: &Mutex<Desk>) -> io::Result<()>
                 "expires_in_secs": desk.expires_in_secs, "is_public": true });
             (200, code)
         }
-        HOSTING => {
-            let known = json!([{ "id": "dev-1", "label": "Old iPhone" }]);
-            let config = json!({ "phone": { "made_here": true } });
-            (
-                200,
-                json!({ "config": config, "public_origin": URL, "devices": known }),
-            )
-        }
+        HOSTING => (200, desk.hosting.clone()),
         _ => (404, json!({ "error": "not_found" })),
     };
     let body = answer.to_string();
@@ -175,6 +177,7 @@ fn answer(mut stream: std::net::TcpStream, desk: &Mutex<Desk>) -> io::Result<()>
 }
 
 /// One run of the command. `typed` is what comes in: from a person, or through a pipe.
+#[derive(Debug)]
 struct Run {
     says: String,
     /// What is left to do, if something is.
@@ -183,6 +186,16 @@ struct Run {
 }
 
 fn call_with(stand: &Stand, args: &str, typed: &str, set: impl Fn(&mut Screen<'_>)) -> Run {
+    call_next_to(Service::Missing, stand, args, typed, set)
+}
+
+fn call_next_to(
+    service: Service,
+    stand: &Stand,
+    args: &str,
+    typed: &str,
+    set: impl Fn(&mut Screen<'_>),
+) -> Run {
     let mut args: Vec<String> = args.split_whitespace().map(str::to_string).collect();
     if !args.iter().any(|a| a == "--port") {
         args.extend(["--port".to_string(), stand.port.to_string()]);
@@ -200,6 +213,7 @@ fn call_with(stand: &Stand, args: &str, typed: &str, set: impl Fn(&mut Screen<'_
     let job = Job {
         home: &stand.home,
         wish: &wish,
+        service,
         start_service: &start_service,
     };
     let mut out = Vec::new();
@@ -208,7 +222,7 @@ fn call_with(stand: &Stand, args: &str, typed: &str, set: impl Fn(&mut Screen<'_
         out: &mut out,
         is_terminal: true,
         has_colours: true,
-        columns: 80,
+        size: None,
     };
     set(&mut screen);
     let left = match job.run(&mut screen) {
@@ -231,7 +245,7 @@ fn call(stand: &Stand, args: &str, typed: &str) -> Run {
 fn the_name_goes_public_only_after_a_yes() {
     let s = Stand::new(phone("ready"));
     for no in ["n\n", "\n", "", "what?\n"] {
-        let run = call(&s, "", no);
+        let run = call(&s, "--no-wait", no);
         assert!(run.says.contains(NAME), "{}", run.says);
         assert!(run.says.contains("Continue? [y/N] "), "{}", run.says);
         assert_eq!(run.left.as_deref(), Some("Nothing was changed."), "{no:?}");
@@ -248,7 +262,9 @@ fn the_name_goes_public_only_after_a_yes() {
 fn text_from_a_pipe_is_no_answer() {
     for phone in [phone("ready"), with("ready", json!({ "other": OTHER }))] {
         let s = Stand::new(phone);
-        let run = call_with(&s, "", "y\ny\n", |screen| screen.is_terminal = false);
+        let run = call_with(&s, "--no-wait", "y\ny\n", |screen| {
+            screen.is_terminal = false;
+        });
         assert!(run.left.is_some());
         assert!(!run.says.contains("[y/N]"), "{}", run.says);
         assert_eq!(s.starts(), [json!(null); 0]);
@@ -320,6 +336,7 @@ fn another_account_is_a_question_and_a_repair_is_none() {
     let run = call_with(&adopt, "--no-wait", "", |screen| screen.is_terminal = false);
     assert_eq!((run.left, adopt.starts().len()), (None, 1));
     assert!(run.says.contains("connected devices stay connected"));
+    assert!(!run.says.contains("Making the address"), "{}", run.says);
 }
 
 #[test]
@@ -368,10 +385,12 @@ fn a_step_of_the_owner_is_shown_and_nothing_is_started() {
         ("unsafe_forward", json!({}), "looks like this computer"),
     ] {
         let s = Stand::new(with(state, more));
-        let run = call(&s, "--yes", "y\ny\n");
+        let run = call(&s, "--yes --no-wait", "y\ny\n");
         let left = run.left.unwrap();
         let shown = shown.replace("looks", "look");
         assert!(left.contains(&shown), "{state}: {left}");
+        let has_end = left.ends_with("\n\nThen run this command again.");
+        assert_eq!(has_end, !matches!(state, "fixed" | "other_window"));
         assert_eq!(s.starts().len(), 0, "{state}");
     }
     // One that comes out of the start itself.
@@ -409,23 +428,96 @@ fn the_window_decides_how_the_code_is_shown() {
     let link = format!("{URL}/#pair=ABCDE-FGHJK");
     let rows = qr::rows(&link).unwrap();
     let width = rows.len() + QR_EDGE;
-    let shown = |columns: usize, has_colours: bool| {
+    let shown = |columns: usize, lines: usize, has_colours: bool| {
         let run = call_with(&s, "--no-wait", "", |screen| {
-            screen.columns = columns;
+            screen.size = Some((columns, lines));
             screen.has_colours = has_colours;
         });
         assert_eq!(run.left, None);
         run.says
     };
     for colours in [true, false] {
-        let wide = shown(width, colours);
-        assert!(wide.contains(&qr::terminal(&rows, colours)), "{wide}");
+        // The usual window has 24 lines. The code is the last thing in it, and stays in sight
+        // with the line below it.
+        let wide = shown(width, 24, colours);
+        assert!(wide.ends_with(&qr::terminal(&rows, colours)), "{wide}");
         assert!(!wide.contains(&link));
         assert_eq!(wide.contains('\u{1b}'), colours);
     }
-    let narrow = shown(width - 1, true);
-    assert!(narrow.contains(&link) && narrow.contains("ABCDE-FGHJK   ("));
-    assert!(!narrow.contains('\u{2588}') && !narrow.contains('\u{1b}'));
+    let lines = width.div_ceil(2);
+    for (columns, lines) in [(width - 1, 24), (80, lines)] {
+        let small = shown(columns, lines, true);
+        assert!(small.contains(&link) && small.contains("ABCDE-FGHJK   ("));
+        assert!(!small.contains('\u{2588}') && !small.contains('\u{1b}'));
+        assert!(small.contains("A larger window"), "{small}");
+    }
+}
+
+#[test]
+fn lines_break_at_spaces_and_commands_stay_whole() {
+    let text =
+        "Tailscale is switched off on it. Open it:\n\n  sudo tailscale set --operator=$USER\n";
+    assert_eq!(words::fold(text, 80), text);
+    assert_eq!(
+        words::fold(text, 20),
+        "Tailscale is\nswitched off on it.\nOpen it:\n\n  sudo tailscale set --operator=$USER\n"
+    );
+    // Hangul takes two columns.
+    assert_eq!(
+        words::fold("주소를 만드는 중... 몇 초", 14),
+        "주소를 만드는\n중... 몇 초"
+    );
+    assert_eq!(
+        words::fold(&format!("Address:  {URL}/"), 20),
+        format!("Address:\n{URL}/")
+    );
+    // Commands with what they do next to them.
+    let start = words::fold(words::how_to_start(Lang::En), 40);
+    let below = "\n  jbs ui\n      in a terminal window that stays\n      open";
+    assert!(start.ends_with(below), "{start}");
+
+    // A whole run in a narrow window, questions too. Outside of a window a sentence stays on one
+    // line, so that a script finds it.
+    let sentence = "Nobody can open JeoBts with it.";
+    for (korean, install) in [("", Value::Null), (" --korean", json!(["1"]))] {
+        let s = Stand::new(phone("ready"));
+        let on = json!({ "install_qr": install, "phones_online": 0 });
+        s.change(|desk| desk.after = with("on", on));
+        let run = call_with(&s, &format!("--no-wait{korean}"), "y\n", |screen| {
+            screen.size = Some((40, 10));
+        });
+        assert_eq!(run.left, None);
+        // The terminal shows the Enter of the owner behind a question.
+        let says = run.says.replace("] ", "]\n");
+        for line in says.lines().filter(|line| line.contains(' ')) {
+            let columns = ratatui::text::Span::raw(line).width();
+            assert!(columns <= 40, "{columns}: {line}");
+        }
+    }
+    let s = Stand::new(phone("ready"));
+    let run = call(&s, "--no-wait", "y\n");
+    assert!(run.says.lines().any(|line| line.ends_with(sentence)));
+}
+
+#[test]
+fn colours_are_left_out_where_nobody_wants_them() {
+    let is = |text: &str| Some(OsString::from(text));
+    assert!(takes_colours(None, is("xterm-256color")) && takes_colours(is(""), None));
+    assert!(!takes_colours(is("1"), is("xterm")) && !takes_colours(None, is("dumb")));
+}
+
+#[test]
+fn half_a_letter_is_no_answer_and_no_failure() {
+    let mut out = Vec::new();
+    let mut screen = Screen {
+        input: &mut &b"\xeb\x84\n y \n"[..],
+        out: &mut out,
+        is_terminal: true,
+        has_colours: false,
+        size: None,
+    };
+    assert!(!screen.agrees("Continue?", false).unwrap());
+    assert!(screen.agrees("Continue?", false).unwrap());
 }
 
 #[test]
@@ -466,6 +558,90 @@ fn it_waits_until_a_device_comes_or_the_code_ends() {
 }
 
 #[test]
+fn what_breaks_while_it_waits_is_said() {
+    let breaks = |s: &Stand, phone: Value| {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                s.change(|desk| desk.phone = phone);
+            });
+            call(s, "", "n\n")
+        })
+    };
+    let s = Stand::new(phone("on"));
+    s.change(|desk| desk.expires_in_secs = 10);
+    let left = breaks(&s, phone("gone")).left.unwrap();
+    assert!(left.starts_with("The address was removed"), "{left}");
+    assert!(left.ends_with("Run this command again to repair it."));
+    // Another tunnel does not need Tailscale.
+    let s = Stand::new(with("other_address", json!({ "other": OTHER })));
+    s.change(|desk| desk.expires_in_secs = 1);
+    let run = breaks(&s, with("off", json!({ "other": OTHER })));
+    assert!(run.left.unwrap().contains("The code is over"));
+}
+
+#[test]
+fn a_tailscale_that_is_just_starting_is_waited_for() {
+    let s = Stand::new(phone("working"));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            s.change(|desk| desk.phone = phone("on"));
+        });
+        let says = call(&s, "status", "").says;
+        let first = "Tailscale is still busy. Waiting for it ...\nPhone access: on\n";
+        assert!(says.starts_with(first), "{says}");
+    });
+}
+
+#[test]
+fn status_names_the_next_step() {
+    let hosting = json!({ "config": {}, "public_origin": null, "devices": [] });
+    let nameless = with("timeout", json!({ "name": null }));
+    for (phone, is_on, step) in [
+        (nameless, true, "To look again: jbs mobile status"),
+        (phone("off"), false, "After that, switch it on: jbs mobile"),
+        (
+            phone("no_permission"),
+            false,
+            "After that, switch it on: jbs mobile",
+        ),
+        (phone("failed"), false, "To try again: jbs mobile"),
+        (phone("gone"), true, "To repair it: jbs mobile"),
+        (phone("failed"), true, "To repair it: jbs mobile"),
+    ] {
+        let s = Stand::new(phone);
+        if !is_on {
+            s.change(|desk| desk.hosting = hosting.clone());
+        }
+        let run = call(&s, "status", "");
+        // With the way to this JeoBts that the owner had to give.
+        let step = format!("\n\n{step} --port {}", s.port);
+        assert!(run.left.as_ref().unwrap().ends_with(&step), "{run:?}");
+    }
+    let s = Stand::new(phone("on"));
+    let file = s.home.root.join("my token");
+    save_token(&file, TOKEN);
+    let shown = file.display().to_string();
+    let args = ["--token-file".to_string(), shown.clone()];
+    let given = Wish::read(&args, Lang::Ko).unwrap().given;
+    assert_eq!(given, format!(" --token-file {} --korean", quoted(&shown)));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shell_takes_a_repeated_option_back_as_it_was() {
+    for value in ["/a/b_1.token", "my token", "it's $HOME", "a;b\\c", "*"] {
+        let line = format!("printf %s {}", quoted(value));
+        let run = std::process::Command::new("sh")
+            .args(["-c", &line])
+            .output();
+        assert_eq!(String::from_utf8(run.unwrap().stdout).unwrap(), value);
+    }
+    assert_eq!(quoted("/a/b_1.token"), "/a/b_1.token");
+}
+
+#[test]
 fn off_waits_for_its_turn_and_says_what_stays() {
     let s = Stand::new(phone("on"));
     let busy = (json!({ "error": "phone_busy" }), phone("working"));
@@ -475,17 +651,21 @@ fn off_waits_for_its_turn_and_says_what_stays() {
         desk.after = with("ready", stays);
     });
     let run = call(&s, "off", "");
-    assert_eq!(run.says, "Phone access is off. Phones are shut out now.\n");
+    let says = "Switching phone access off ...\nPhone access is off. Phones are shut out now.\n";
+    assert_eq!(run.says, says);
     let left = run.left.unwrap();
     assert!(left.contains("(no answer)") && left.contains("\n  tailscale x off"));
     s.change(|desk| assert_eq!(desk.posts.len(), 3));
 
     // Nobody may believe that it is off when it is not.
-    let refused = (json!({ "error": "hosting_store_error" }), phone("on"));
-    s.change(|desk| desk.refusals = vec![refused]);
+    let error = json!({ "error": "hosting_store_error", "message": "json error: x" });
+    s.change(|desk| desk.refusals = vec![(error, phone("on"))]);
     let run = call(&s, "off", "");
-    assert_eq!(run.says, "");
-    assert!(run.left.unwrap().contains("Nothing was changed."));
+    assert!(!run.says.contains("is off"), "{}", run.says);
+    let left = run.left.unwrap();
+    let file = s.home.hosting_config_path();
+    let what = format!("Nothing was changed. JeoBts cannot read or save its settings in {} (json error: x).\nRepair that file", file.display());
+    assert!(left.starts_with(&what), "{left}");
 }
 
 #[test]
@@ -517,14 +697,19 @@ fn a_network_without_a_phone_gets_tailscale_first() {
         json!({ "phones": 0, "phones_online": 0, "install_qr": install }),
     ));
     let run_in = |is_terminal| {
-        let set = |screen: &mut Screen<'_>| screen.is_terminal = is_terminal;
+        let set = |screen: &mut Screen<'_>| {
+            screen.is_terminal = is_terminal;
+            screen.size = is_terminal.then_some((80, 60));
+        };
         call_with(&s, if is_terminal { "" } else { "--no-wait" }, "\n", set).says
     };
     s.change(|desk| desk.expires_in_secs = 0);
     let asked = run_in(true);
     let first = asked.find(&qr::terminal(&install, true)).unwrap();
     assert!(first < asked.find("Press Enter").unwrap());
-    assert!(asked.find("Press Enter") < asked.find("ABCDE-FGHJK"));
+    // The camera sees only one of the two: the first is out of the window by then.
+    let between = asked.find("Press Enter").unwrap()..asked.find("ABCDE-FGHJK").unwrap();
+    assert!(asked[between].lines().count() > 60);
     // Nobody presses Enter there, and two codes at once would only confuse.
     let shown = run_in(false);
     assert!(shown.contains(DOWNLOAD_PAGE) && !shown.contains("Press Enter"));
@@ -563,6 +748,16 @@ fn a_jeobts_that_does_not_run_is_started_only_after_a_yes() {
         assert_eq!((run.says.as_str(), run.started_on.len()), ("", 0));
     }
     assert_eq!(no.started_on.len(), 0);
+
+    // The service of another folder is not replaced by a press on Enter.
+    let set = |_: &mut Screen<'_>| {};
+    for args in [args.clone(), format!("status --port {port}")] {
+        let run = call_next_to(Service::OfAnotherHome, &s, &args, "\n", set);
+        let left = run.left.unwrap();
+        assert!(left.contains("belongs to another folder"), "{left}");
+        assert!(!left.contains("service install"), "{left}");
+        assert_eq!((run.says.as_str(), run.started_on.len()), ("", 0));
+    }
 }
 
 #[test]
@@ -592,6 +787,14 @@ fn who_is_on_a_port() {
     assert_eq!(who_answers(port), Who::Silent);
     let left = call(&s, &format!("--port {port}"), "y\n").left.unwrap();
     assert!(left.contains("does not answer"), "{left}");
+
+    // `jbs serve` has no page. One that has too much to do has one all the same.
+    for (page, says) in [(401, "runs without its page"), (503, "does not answer")] {
+        s.change(|desk| desk.page = page);
+        let left = call(&s, "status", "").left.unwrap();
+        assert!(left.contains(says), "{page}: {left}");
+    }
+    s.change(|desk| assert_eq!(desk.tokens, [""; 0]));
 }
 
 #[test]
@@ -609,7 +812,17 @@ fn the_token_of_the_service_comes_first_and_then_that_of_a_plain_jbs_ui() {
     for args in ["", "status", "off"] {
         let left = call(&s, args, "").left.unwrap();
         assert!(left.contains("Add the same --token-file or --token-env here."));
+        // Such as a plain `jbs ui` of 0.0.4 that runs on after an update.
+        assert!(left.contains("If you gave it none, it is older than this command"));
     }
+    // The one of the service is broken, which a plain `jbs ui` does not care about.
+    save_token(&s.home.token_path(), "");
+    s.change(|desk| desk.token = plain);
+    assert_eq!(call(&s, "--no-wait", "").left, None);
+    s.change(|desk| desk.token = "one-that-the-owner-chose");
+    let left = call(&s, "status", "").left.unwrap();
+    assert!(left.contains("daemon.token is empty\n"), "{left}");
+    save_token(&s.home.token_path(), TOKEN);
     // The one that the owner gives is the only one that is sent.
     let file = s.home.root.join("mine.txt");
     save_token(&file, "wrong-token-0123456");
@@ -625,35 +838,31 @@ fn the_token_of_the_service_comes_first_and_then_that_of_a_plain_jbs_ui() {
 #[test]
 fn the_places_to_look_at() {
     let s = Stand::new(phone("on"));
-    let ports = |args: &[&str]| {
+    // The places, and where JeoBts belongs.
+    let ports = |service: Service, args: &[&str]| {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let job = Job {
             home: &s.home,
             wish: &Wish::read(&args, Lang::En).unwrap(),
+            service,
             start_service: &|_| Ok(()),
         };
-        job.ports()
+        (job.ports(), job.own_port())
     };
-    // The service of the person who runs this may be in between.
-    let (service, defaults) = (
-        host::installed_port(&s.home),
-        [DEFAULT_UI_PORT, DEFAULT_PORT],
-    );
-    let expected = |first: &[u16], plain: &[u16]| {
-        let mut all = first.to_vec();
-        for port in service.iter().chain(plain).chain(&defaults) {
-            if !all.contains(port) {
-                all.push(*port);
-            }
-        }
-        all
-    };
-    assert_eq!(ports(&[]), expected(&[], &[]));
-    for port in [5002, 5001, DEFAULT_UI_PORT] {
-        save_token(&ui_token_path(&s.home, port), "x");
-    }
-    let plain = [DEFAULT_UI_PORT, 5001, 5002];
-    assert_eq!(ports(&[]), expected(&[], &plain));
+    let none = Service::Missing;
+    let (ui, serve) = (DEFAULT_UI_PORT, DEFAULT_PORT);
+    assert_eq!(ports(none, &[]), (vec![ui, serve], ui));
+    let save = |port| save_token(&ui_token_path(&s.home, port), "x");
+    [4002, 4001].map(save);
+    // Such a file outlives a window that was closed. It must not choose the port of a service.
+    assert_eq!(ports(none, &[]), (vec![4001, 4002, ui, serve], ui));
+    save(ui);
+    assert_eq!(ports(none, &[]), (vec![4001, 4002, ui, serve], ui));
+    let service = Service::Ours(Some(5000));
+    let places = vec![5000, 4001, 4002, ui, serve];
+    assert_eq!(ports(service, &[]), (places, 5000));
+    let another = Service::OfAnotherHome;
+    assert_eq!(ports(another, &[]), ports(none, &[]));
     let saved = s.home.update_hosting_config(|config| {
         config.public_origin = Some(URL.into());
         config.phone = Some(jeo_bot_types::PhoneAccess {
@@ -667,8 +876,10 @@ fn the_places_to_look_at() {
         Ok(true)
     });
     saved.unwrap();
-    assert_eq!(ports(&[]), expected(&[5003], &plain));
-    assert_eq!(ports(&["off", "--port", "5004"]), [5004]);
+    let places = vec![5003, 5000, 4001, 4002, ui, serve];
+    assert_eq!(ports(service, &[]), (places, 5003));
+    let given = ["off", "--port", "5004"];
+    assert_eq!(ports(service, &given), (vec![5004], 5004));
 }
 
 #[test]
@@ -713,7 +924,11 @@ fn every_state_has_words_in_both_languages() {
                 assert!(is_korean(line), "{state}: {ko}");
             }
         }
-        let (en, ko) = (words::again(Lang::En, state), words::again(Lang::Ko, state));
+        let status = phone(state);
+        let (en, ko) = (
+            words::again(Lang::En, &status),
+            words::again(Lang::Ko, &status),
+        );
         assert_eq!(
             (en.is_empty(), is_korean(ko)),
             (ko.is_empty(), !ko.is_empty())
@@ -727,6 +942,11 @@ fn every_state_has_words_in_both_languages() {
         for line in text.lines() {
             let is_picture = line.is_empty() || line.contains("\u{1b}[");
             assert!(is_picture || is_korean(line), "{line}");
+        }
+    }
+    for lang in [Lang::En, Lang::Ko] {
+        for line in words::help(lang).lines() {
+            assert!(ratatui::text::Span::raw(line).width() <= 80, "{line}");
         }
     }
     let count = |lang| {
