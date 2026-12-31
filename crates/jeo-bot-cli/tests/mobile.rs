@@ -592,6 +592,21 @@ fn off_without_a_server(root: &Root) {
     let config = c.config();
     assert_eq!((config.phone, config.public_origin), (None, None));
 
+    // Nor may anybody believe that the entry is gone when nobody could look.
+    c.was_on(port, true);
+    let program = c.dir.join("bin").join(PROGRAM);
+    let away = c.dir.join("away");
+    std::fs::rename(&program, &away).unwrap();
+    let said = c.left(port, "off");
+    std::fs::rename(&away, &program).unwrap();
+    assert!(
+        said.contains("the Tailscale program was not found")
+            && said.contains(&format!("tailscale {OFF}"))
+            && !said.contains("was removed"),
+        "{said}"
+    );
+    assert_eq!(c.config().phone, None);
+
     // Nobody may believe that it is off when it is not.
     std::fs::write(c.home.hosting_config_path(), "{ broken").unwrap();
     let said = c.left(port, "off");

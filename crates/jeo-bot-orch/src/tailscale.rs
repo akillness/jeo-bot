@@ -1522,9 +1522,13 @@ impl Tailscale {
         let seen = self.look(&mut memory);
         let (Ok(net), Ok(serve)) = (&seen.net, &seen.serve) else {
             // An entry made by hand is there or not; only one of JeoBts is sure to be there.
-            let block = block.filter(|b| b.made_here && seen.program.is_some())?;
+            let block = block.filter(|b| b.made_here)?;
             let trouble = seen.net.as_ref().err().or(seen.serve.as_ref().err());
-            return left(block.https_port, trouble.map(Trouble::message));
+            let message = match seen.program {
+                None => Some("the Tailscale program was not found".to_string()),
+                Some(_) => trouble.map(Trouble::message),
+            };
+            return left(block.https_port, message);
         };
         let leads_here = |e: &&Entry| {
             let root = e.targets.iter().find(|(path, _)| path == "/");

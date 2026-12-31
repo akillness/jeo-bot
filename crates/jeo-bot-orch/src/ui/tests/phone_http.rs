@@ -216,6 +216,16 @@ fn without_tailscale_every_field_is_there_and_nothing_is_saved() {
     assert_eq!(stopped["left"], false);
     assert_eq!(stopped["state"], "not_installed");
     assert_eq!(s.home.load_hosting_config().unwrap(), None);
+
+    // The entry of JeoBts is there as before. Nobody could look, so nobody says that it is gone.
+    switch_on(&s, &owner, true);
+    let stopped = read(s.local("POST", phone::STOP, &owner, Some(&json!({}))));
+    assert_eq!(stopped["left"], true, "{stopped}");
+    let command = "tailscale serve --https=443 --set-path=/ off";
+    assert_eq!(stopped["command"], command);
+    assert_eq!(stopped["message"], "the Tailscale program was not found");
+    let config = s.home.load_hosting_config().unwrap().unwrap();
+    assert_eq!((config.public_origin, config.phone), (None, None));
     s.stop();
 }
 
@@ -553,8 +563,13 @@ fn the_switch_for_the_own_account_never_locks_everybody_out() {
     assert_eq!(http_status(&s.set_public(&owner, Some(PUBLIC))), 200);
     assert_eq!(only_me(), Some(false));
     let other = "https://bots.example.com";
-    assert_eq!(http_status(&s.set_public(&owner, Some(other))), 200);
+    let resp = s.set_public(&owner, Some(other));
     assert_eq!(only_me(), None);
+    // It is saved, but without Tailscale the entry for the old address stays.
+    assert_eq!(http_status(&resp), 409, "{resp}");
+    assert_eq!(error_of(&resp), "phone_entry_left");
+    let config = s.home.load_hosting_config().unwrap().unwrap();
+    assert_eq!(config.public_origin.as_deref(), Some(other));
     s.stop();
 }
 

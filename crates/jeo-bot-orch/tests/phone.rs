@@ -319,6 +319,21 @@ fn an_entry_made_by_hand_is_used_and_stays(root: &Root) {
     }
 }
 
+fn an_entry_that_nobody_could_look_at_is_not_called_removed(root: &Root) {
+    for (name, entry) in [("own", json!({})), ("hand", mine(443))] {
+        let c = root.case(&format!("no-program-{name}"), state(entry));
+        let phone = c.switch_on(&ask());
+        std::fs::rename(&c.program, c.dir().join("away")).unwrap();
+        let left = c.switch_off();
+        let expected = phone.made_here.then(|| Left {
+            command: format!("tailscale {OFF}"),
+            message: Some("the Tailscale program was not found".to_string()),
+        });
+        assert_eq!((left, phone.made_here), (expected, name == "own"));
+        assert_eq!(c.state()["serve"], mine(443), "it is still there");
+    }
+}
+
 fn the_link_for_https_is_found_at_once(root: &Root) {
     let c = root.case("link", https_off());
     assert_eq!(c.look(PORT).state, PhoneState::Ready);
@@ -983,6 +998,10 @@ fn main() {
         ("many", many_at_once_ask_one_after_the_other),
         ("busy_port", the_port_of_somebody_else_stays_as_it_is),
         ("made_by_hand", an_entry_made_by_hand_is_used_and_stays),
+        (
+            "no_program",
+            an_entry_that_nobody_could_look_at_is_not_called_removed,
+        ),
         ("link", the_link_for_https_is_found_at_once),
         ("no_link", without_a_usable_link_the_fixed_page_is_shown),
         ("exit_code", a_good_exit_code_is_not_enough),

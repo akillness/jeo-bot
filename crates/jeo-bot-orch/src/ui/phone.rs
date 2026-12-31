@@ -418,7 +418,7 @@ pub(super) fn after_other_address(
         .message
         .unwrap_or_else(|| "somebody has changed it since".to_string());
     let message = format!(
-        "The address is saved, and phone access through Tailscale is off. But the entry that JeoBts made in Tailscale is still there ({why}). To remove it yourself: {}",
+        "The address is saved, and phone access through Tailscale is off. But JeoBts could not remove its entry in Tailscale ({why}). To remove it yourself: {}",
         left.command
     );
     let error = json!({ "error": "phone_entry_left", "message": message, "command": left.command });
