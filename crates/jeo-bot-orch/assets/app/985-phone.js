@@ -92,9 +92,9 @@
     clearNode(dom.pgPhone);
     dom.pgPhone.appendChild(makeArt("phone", 360, 203));
     dom.pgPhone.appendChild(el("p", "page-lead", t(state.isOwner ? "phoneLead" : "phoneHere")));
-    const list = el("div", "link-list");
-    list.appendChild(makeLinkRow("phone-hosting", t(state.isOwner ? "phoneSetUp" : "pageHosting"), "", function () { openPopup("hosting"); }));
-    dom.pgPhone.appendChild(list);
+    dom.pgPhone.appendChild(makeLinkList([
+      makeLinkRow("phone-hosting", t(state.isOwner ? "phoneSetUp" : "pageHosting"), "", function () { openPopup("hosting"); })
+    ]));
     restoreFocus();
   }
 

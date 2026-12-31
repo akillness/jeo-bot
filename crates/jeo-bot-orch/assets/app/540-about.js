@@ -9,6 +9,12 @@
     return row;
   }
 
+  function makeLinkList(rows) {
+    const list = el("div", "link-list");
+    rows.forEach(function (row) { list.appendChild(row); });
+    return list;
+  }
+
   function aboutSection(title, nodes) {
     const box = el("section", "about-part");
     if (title) box.appendChild(el("h3", "menu-group-title", title));
@@ -81,7 +87,7 @@
         const leads = chat.bot === live.host_slug;
         parts.push(["team", [leads], function () {
           const row = makeLinkRow("about-team", t(leads ? "aboutTeam" : "aboutTeamRole"), leads ? t("rowLeads") : "", function () { openPopup("team"); });
-          return aboutSection("", [row]);
+          return aboutSection("", [makeLinkList([row])]);
         }]);
       }
     } else if (chat.kind === "room") {
@@ -93,7 +99,8 @@
         parts.push(["channel", [ch, confirm, state.expandedChannelAudit.has(ch.name)], function () { return aboutSection(t("aboutChannel"), [buildChannelCard(ch)]); }]);
         if (state.isOwner) {
           parts.push(["thread", [ch.name], function () {
-            return aboutSection("", [makeLinkRow("about-thread", t("aboutThread"), "", function () { openPopup("thread", ch.name); })]);
+            const row = makeLinkRow("about-thread", t("aboutThread"), "", function () { openPopup("thread", ch.name); });
+            return aboutSection("", [makeLinkList([row])]);
           }]);
         }
       }

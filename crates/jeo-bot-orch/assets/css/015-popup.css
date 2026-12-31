@@ -100,6 +100,11 @@
   margin: 0 0 16px;
 }
 
+/* Such as the starter bots when all of them are there. */
+.popup-page > :empty:not(img, input, select, textarea) {
+  display: none;
+}
+
 .popup-page > .badge,
 .popup-page > .meta-pill {
   align-self: flex-start;
