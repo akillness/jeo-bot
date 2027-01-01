@@ -34,6 +34,7 @@ pub(crate) const UI_APP_JS: &str = concat!(
     include_str!("../../assets/app/850-evolve.js"),
     include_str!("../../assets/app/860-task-actions.js"),
     include_str!("../../assets/app/870-superagent.js"),
+    include_str!("../../assets/app/875-stage3.js"),
     include_str!("../../assets/app/880-send.js"),
     include_str!("../../assets/app/900-render.js"),
     include_str!("../../assets/app/920-team-texts.js"),

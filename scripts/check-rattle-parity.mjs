@@ -14,7 +14,17 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const errors = [];
 
 const EXPECTED_COMMIT = "3237c1496bb7566637d2bacf51c67d8c984d4e56";
-const RATTLE_CRATES = ["policy_gate", "room_fsm", "env_filter", "scheduler_fsm", "task_fsm", "skill_lifecycle_fsm"];
+const RATTLE_CRATES = [
+  "policy_gate",
+  "room_fsm",
+  "env_filter",
+  "scheduler_fsm",
+  "task_fsm",
+  "skill_lifecycle_fsm",
+  "plugin_lifecycle_fsm",
+  "agent_steer_fsm",
+  "sandbox_mode_fsm",
+];
 
 function read(rel) {
   return fs.readFileSync(path.join(root, rel), "utf8");
@@ -251,6 +261,50 @@ const constantChecks = [
   ["crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs", "pub fn can_quarantine_skill(", "can_quarantine_skill"],
   ["rattle/crates/skill_lifecycle_fsm/src/lib.rt", "pub fn resolve_quarantine_restore_state(", "resolve_quarantine_restore_state"],
   ["crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs", "pub fn resolve_quarantine_restore_state(", "resolve_quarantine_restore_state"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "PLUGIN_MANIFEST_VERSION: u32 = 2;", "PLUGIN_MANIFEST_VERSION"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "PLUGIN_MANIFEST_VERSION: u32 = 2;", "PLUGIN_MANIFEST_VERSION"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "MAX_PLUGIN_CAPABILITIES: u32 = 4;", "MAX_PLUGIN_CAPABILITIES"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "MAX_PLUGIN_CAPABILITIES: u32 = 4;", "MAX_PLUGIN_CAPABILITIES"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "MAX_PLUGIN_MANIFEST_BYTES: u32 = 65536;", "MAX_PLUGIN_MANIFEST_BYTES"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "MAX_PLUGIN_MANIFEST_BYTES: u32 = 65536;", "MAX_PLUGIN_MANIFEST_BYTES"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "MAX_PLUGIN_FILE_BYTES: u32 = 262144;", "MAX_PLUGIN_FILE_BYTES"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "MAX_PLUGIN_FILE_BYTES: u32 = 262144;", "MAX_PLUGIN_FILE_BYTES"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "MAX_PLUGIN_FILES: u32 = 64;", "MAX_PLUGIN_FILES"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "MAX_PLUGIN_FILES: u32 = 64;", "MAX_PLUGIN_FILES"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "pub enum PluginLifecycleState", "PluginLifecycleState enum"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "pub enum PluginLifecycleState", "PluginLifecycleState enum"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "pub fn can_plugin_transition(", "can_plugin_transition"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "pub fn can_plugin_transition(", "can_plugin_transition"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "pub fn can_activate_plugin(", "can_activate_plugin"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "pub fn can_activate_plugin(", "can_activate_plugin"],
+  ["rattle/crates/agent_steer_fsm/src/lib.rt", "MAX_STEER_RETRIES: u32 = 5;", "MAX_STEER_RETRIES"],
+  ["crates/jeo-bot-policy/src/agent_steer_fsm.rs", "MAX_STEER_RETRIES: u32 = 5;", "MAX_STEER_RETRIES"],
+  ["rattle/crates/agent_steer_fsm/src/lib.rt", "MAX_STEER_SKIP_STEPS: u32 = 8;", "MAX_STEER_SKIP_STEPS"],
+  ["crates/jeo-bot-policy/src/agent_steer_fsm.rs", "MAX_STEER_SKIP_STEPS: u32 = 8;", "MAX_STEER_SKIP_STEPS"],
+  ["rattle/crates/agent_steer_fsm/src/lib.rt", "MAX_STEER_REROUTES: u32 = 3;", "MAX_STEER_REROUTES"],
+  ["crates/jeo-bot-policy/src/agent_steer_fsm.rs", "MAX_STEER_REROUTES: u32 = 3;", "MAX_STEER_REROUTES"],
+  ["rattle/crates/agent_steer_fsm/src/lib.rt", "MAX_AGENT_STEPS_PER_RUN: u32 = 32;", "MAX_AGENT_STEPS_PER_RUN"],
+  ["crates/jeo-bot-policy/src/agent_steer_fsm.rs", "MAX_AGENT_STEPS_PER_RUN: u32 = 32;", "MAX_AGENT_STEPS_PER_RUN"],
+  ["rattle/crates/agent_steer_fsm/src/lib.rt", "pub enum AgentRunFsmState", "AgentRunFsmState enum"],
+  ["crates/jeo-bot-policy/src/agent_steer_fsm.rs", "pub enum AgentRunFsmState", "AgentRunFsmState enum"],
+  ["rattle/crates/agent_steer_fsm/src/lib.rt", "pub enum AgentSteerAction", "AgentSteerAction enum"],
+  ["crates/jeo-bot-policy/src/agent_steer_fsm.rs", "pub enum AgentSteerAction", "AgentSteerAction enum"],
+  ["rattle/crates/agent_steer_fsm/src/lib.rt", "pub fn can_steer_run(", "can_steer_run"],
+  ["crates/jeo-bot-policy/src/agent_steer_fsm.rs", "pub fn can_steer_run(", "can_steer_run"],
+  ["rattle/crates/sandbox_mode_fsm/src/lib.rt", "SANDBOX_DEFAULT_TIMEOUT_SECS: u64 = 60;", "SANDBOX_DEFAULT_TIMEOUT_SECS"],
+  ["crates/jeo-bot-policy/src/sandbox_mode_fsm.rs", "SANDBOX_DEFAULT_TIMEOUT_SECS: u64 = 60;", "SANDBOX_DEFAULT_TIMEOUT_SECS"],
+  ["rattle/crates/sandbox_mode_fsm/src/lib.rt", "SANDBOX_MAX_TIMEOUT_SECS: u64 = 600;", "SANDBOX_MAX_TIMEOUT_SECS"],
+  ["crates/jeo-bot-policy/src/sandbox_mode_fsm.rs", "SANDBOX_MAX_TIMEOUT_SECS: u64 = 600;", "SANDBOX_MAX_TIMEOUT_SECS"],
+  ["rattle/crates/sandbox_mode_fsm/src/lib.rt", "SANDBOX_MAX_OUTPUT_BYTES: u32 = 65536;", "SANDBOX_MAX_OUTPUT_BYTES"],
+  ["crates/jeo-bot-policy/src/sandbox_mode_fsm.rs", "SANDBOX_MAX_OUTPUT_BYTES: u32 = 65536;", "SANDBOX_MAX_OUTPUT_BYTES"],
+  ["rattle/crates/sandbox_mode_fsm/src/lib.rt", "SANDBOX_SECRET_SCAN_MAX_DEPTH: u32 = 4;", "SANDBOX_SECRET_SCAN_MAX_DEPTH"],
+  ["crates/jeo-bot-policy/src/sandbox_mode_fsm.rs", "SANDBOX_SECRET_SCAN_MAX_DEPTH: u32 = 4;", "SANDBOX_SECRET_SCAN_MAX_DEPTH"],
+  ["rattle/crates/sandbox_mode_fsm/src/lib.rt", "pub enum SandboxPolicyMode", "SandboxPolicyMode enum"],
+  ["crates/jeo-bot-policy/src/sandbox_mode_fsm.rs", "pub enum SandboxPolicyMode", "SandboxPolicyMode enum"],
+  ["rattle/crates/sandbox_mode_fsm/src/lib.rt", "pub fn decide_sandbox_execution(", "decide_sandbox_execution"],
+  ["crates/jeo-bot-policy/src/sandbox_mode_fsm.rs", "pub fn decide_sandbox_execution(", "decide_sandbox_execution"],
+  ["rattle/crates/sandbox_mode_fsm/src/lib.rt", "pub fn is_sandbox_enforced(", "is_sandbox_enforced"],
+  ["crates/jeo-bot-policy/src/sandbox_mode_fsm.rs", "pub fn is_sandbox_enforced(", "is_sandbox_enforced"],
 ];
 for (const [file, needle, label] of constantChecks) {
   assertIncludes(file, needle, label);
@@ -660,7 +714,100 @@ const bodyParityTargets = [
   ["next_failure_state", "rattle/crates/scheduler_fsm/src/lib.rt", "crates/jeo-bot-policy/src/scheduler_fsm.rs", "next_failure_state"],
   ["clamp_max_hops", "rattle/crates/room_fsm/src/lib.rt", "crates/jeo-bot-policy/src/room_fsm.rs", "expr"],
   ["clamp_max_turns", "rattle/crates/room_fsm/src/lib.rt", "crates/jeo-bot-policy/src/room_fsm.rs", "expr"],
+  ["clamp_sandbox_timeout_secs", "rattle/crates/sandbox_mode_fsm/src/lib.rt", "crates/jeo-bot-policy/src/sandbox_mode_fsm.rs", "expr"],
+  ["is_plugin_manifest_size_allowed", "rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "expr"],
+  ["is_plugin_file_count_allowed", "rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "expr"],
+  ["can_retry_steer", "rattle/crates/agent_steer_fsm/src/lib.rt", "crates/jeo-bot-policy/src/agent_steer_fsm.rs", "expr"],
+  ["can_reroute_steer", "rattle/crates/agent_steer_fsm/src/lib.rt", "crates/jeo-bot-policy/src/agent_steer_fsm.rs", "expr"],
 ];
+
+// 8b. Exact `can_plugin_transition` (36 pairs) and `can_steer_run` (72 pairs) matrix parity.
+function parseTwoEnumMatrix(relPath, fnName, outerEnum, outerStates, innerEnum, innerStates) {
+  const src = read(relPath);
+  const fnIdx = src.indexOf(`pub fn ${fnName}(`);
+  if (fnIdx < 0) {
+    errors.push(`${relPath}: missing pub fn ${fnName}`);
+    return null;
+  }
+  const bodySlice = src.slice(fnIdx, src.indexOf("\n}\n", fnIdx) + 3);
+  const map = new Map();
+  const outerRe = new RegExp(`${outerEnum}::(\\w+)\\s*=>\\s*(true|false|match\\s+\\w+\\s*\\{([^}]*)\\})`, "g");
+  let outer;
+  while ((outer = outerRe.exec(bodySlice)) !== null) {
+    const fromState = outer[1];
+    if (outer[2] === "true" || outer[2] === "false") {
+      const val = outer[2] === "true";
+      for (const toState of innerStates) map.set(`${fromState}->${toState}`, val);
+    } else {
+      const innerRe = new RegExp(`${innerEnum}::(\\w+)\\s*=>\\s*(true|false)`, "g");
+      let inner;
+      while ((inner = innerRe.exec(outer[3])) !== null) {
+        map.set(`${fromState}->${inner[1]}`, inner[2] === "true");
+      }
+    }
+  }
+  const expected = outerStates.length * innerStates.length;
+  if (map.size !== expected) {
+    errors.push(`${relPath}: expected ${expected} ${fnName} pairs, parsed ${map.size}`);
+    return null;
+  }
+  return map;
+}
+
+const PLUGIN_STATES = ["Registered", "Verified", "Active", "Disabled", "Revoked", "Quarantined"];
+const rtPluginT = parseTwoEnumMatrix(
+  "rattle/crates/plugin_lifecycle_fsm/src/lib.rt",
+  "can_plugin_transition",
+  "PluginLifecycleState",
+  PLUGIN_STATES,
+  "PluginLifecycleState",
+  PLUGIN_STATES,
+);
+const rsPluginT = parseTwoEnumMatrix(
+  "crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs",
+  "can_plugin_transition",
+  "PluginLifecycleState",
+  PLUGIN_STATES,
+  "PluginLifecycleState",
+  PLUGIN_STATES,
+);
+let pluginTransitionChecks = 0;
+if (rtPluginT && rsPluginT) {
+  for (const [edge, rtVal] of rtPluginT.entries()) {
+    pluginTransitionChecks += 1;
+    if (rsPluginT.get(edge) !== rtVal) {
+      errors.push(`plugin_lifecycle_fsm can_plugin_transition mismatch on ${edge}: .rt=${rtVal} vs .rs=${rsPluginT.get(edge)}`);
+    }
+  }
+}
+
+const AGENT_FSM_STATES = ["Queued", "Running", "Paused", "NeedsConfirm", "Blocked", "Completed", "Failed", "Cancelled"];
+const AGENT_STEER_ACTIONS = ["Retry", "FallbackModel", "FallbackTool", "SkipStep", "RerouteBot", "Pause", "Resume", "Cancel", "ApplyOwnerDecision"];
+const rtSteerT = parseTwoEnumMatrix(
+  "rattle/crates/agent_steer_fsm/src/lib.rt",
+  "can_steer_run",
+  "AgentRunFsmState",
+  AGENT_FSM_STATES,
+  "AgentSteerAction",
+  AGENT_STEER_ACTIONS,
+);
+const rsSteerT = parseTwoEnumMatrix(
+  "crates/jeo-bot-policy/src/agent_steer_fsm.rs",
+  "can_steer_run",
+  "AgentRunFsmState",
+  AGENT_FSM_STATES,
+  "AgentSteerAction",
+  AGENT_STEER_ACTIONS,
+);
+let agentSteerChecks = 0;
+if (rtSteerT && rsSteerT) {
+  for (const [edge, rtVal] of rtSteerT.entries()) {
+    agentSteerChecks += 1;
+    if (rsSteerT.get(edge) !== rtVal) {
+      errors.push(`agent_steer_fsm can_steer_run mismatch on ${edge}: .rt=${rtVal} vs .rs=${rsSteerT.get(edge)}`);
+    }
+  }
+}
 let bodyParityChecks = 0;
 for (const [fnName, rtPath, rsPath, mode] of bodyParityTargets) {
   if (verifyBodyParity(fnName, rtPath, rsPath, mode)) {
@@ -701,6 +848,8 @@ console.log(
       constantChecks: constantChecks.length,
       transitionChecks,
       sessionTransitionChecks,
+      pluginTransitionChecks,
+      agentSteerChecks,
       anttSpecChecks,
       bodyParityChecks,
       rattleCompilerExecuted: false,

@@ -957,7 +957,7 @@ mod tests {
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 13);
+        assert_eq!(SCHEMA_VERSION, 14);
         let conns = db.list_connectors_v2().unwrap();
         assert_eq!(conns.len(), 8);
 
@@ -1065,7 +1065,7 @@ mod tests {
                 .conn
                 .query_row("PRAGMA user_version;", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver, 13);
+            assert_eq!(ver, SCHEMA_VERSION);
             assert_eq!(upgraded.list_connectors_v2().unwrap().len(), 8);
             if start_ver == 12 {
                 assert_eq!(upgraded.list_todo_items(Some("sec"), 10).unwrap().len(), 1);

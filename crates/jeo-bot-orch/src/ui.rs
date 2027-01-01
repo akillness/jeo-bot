@@ -74,6 +74,7 @@ mod page_files;
 pub(crate) mod phone;
 pub(crate) mod reader;
 mod skill_text;
+mod stage3_api;
 pub(crate) mod static_assets;
 mod superagent_api;
 pub(crate) mod team;
@@ -2581,6 +2582,7 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
     if team::is_post_route(path)
         || agent_api::is_csrf_post_route(path)
         || superagent_api::is_csrf_post_route(path)
+        || stage3_api::is_csrf_post_route(path)
     {
         return true;
     }
@@ -2637,6 +2639,7 @@ fn is_post_only_route(path: &str) -> bool {
     if team::is_post_route(path)
         || agent_api::is_post_only_route(path)
         || superagent_api::is_post_only_route(path)
+        || stage3_api::is_post_only_route(path)
     {
         return true;
     }
@@ -2687,6 +2690,7 @@ fn is_get_only_evolve_route(path: &str) -> bool {
     if team::is_get_route(path)
         || agent_api::is_get_only_route(path)
         || superagent_api::is_get_only_route(path)
+        || stage3_api::is_get_only_route(path)
     {
         return true;
     }
@@ -3430,6 +3434,14 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         ("POST", p) if superagent_api::is_csrf_post_route(p) => {
             superagent_api::handle_post(home, stream, ui_state, p, &body, server_token)
                 .expect("matched POST superagent route")
+        }
+        ("GET", p) if stage3_api::is_get_only_route(p) => {
+            stage3_api::handle_get(home, stream, &caller, p, server_token)
+                .expect("matched GET stage3 route")
+        }
+        ("POST", p) if stage3_api::is_csrf_post_route(p) => {
+            stage3_api::handle_post(home, stream, &caller, p, &body, server_token)
+                .expect("matched POST stage3 route")
         }
         ("POST", "/api/ui/code") => handle_ui_code(home, stream, ui_state, &body, server_token),
         ("GET", "/api/ui/evolve/overview") => {

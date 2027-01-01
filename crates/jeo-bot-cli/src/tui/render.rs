@@ -1063,6 +1063,29 @@ fn draw_skills_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
+    if !app.plugins_v2.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            if app.lang == TuiLang::Ko {
+                format!("플러그인 ({})", app.plugins_v2.len())
+            } else {
+                format!("Plugins ({})", app.plugins_v2.len())
+            },
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+        let max_w = area.width.saturating_sub(4) as usize;
+        for plg in &app.plugins_v2 {
+            let row = format!(
+                "  {} v{} [{}] {}",
+                sanitize_tui_text(&plg.slug),
+                sanitize_tui_text(&plg.version),
+                sanitize_tui_text(&plg.state),
+                if plg.enabled { "on" } else { "off" }
+            );
+            lines.push(Line::from(truncate_width(&row, max_w)));
+        }
+    }
+
     let scroll_y = scroll_offset_for_row(selected_line, area.height.saturating_sub(2), lines.len());
     frame.render_widget(
         Paragraph::new(lines).scroll((scroll_y, 0)).block(block),
@@ -1546,6 +1569,24 @@ fn draw_cua_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         Line::from(app.lang.pick(
             format!("Allowed {allowed} · Refused {refused} · Asked you first {asked} · With a receipt {cov}"),
             format!("허용 {allowed} · 거절 {refused} · 먼저 물어봄 {asked} · 영수증이 있는 요청 {cov}"),
+        )),
+        Line::from(app.lang.pick(
+            format!(
+                "Sandbox: {}",
+                if app.sandbox_summary.is_empty() {
+                    "observe"
+                } else {
+                    app.sandbox_summary.as_str()
+                }
+            ),
+            format!(
+                "샌드박스: {}",
+                if app.sandbox_summary.is_empty() {
+                    "observe"
+                } else {
+                    app.sandbox_summary.as_str()
+                }
+            ),
         )),
         Line::from(""),
         Line::from(Span::styled(

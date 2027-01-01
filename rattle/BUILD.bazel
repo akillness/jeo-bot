@@ -3,9 +3,12 @@
 filegroup(
     name = "all_policy_crates",
     srcs = [
+        "//crates/agent_steer_fsm:agent_steer_fsm_files",
         "//crates/env_filter:env_filter_files",
+        "//crates/plugin_lifecycle_fsm:plugin_lifecycle_fsm_files",
         "//crates/policy_gate:policy_gate_files",
         "//crates/room_fsm:room_fsm_files",
+        "//crates/sandbox_mode_fsm:sandbox_mode_fsm_files",
         "//crates/scheduler_fsm:scheduler_fsm_files",
         "//crates/skill_lifecycle_fsm:skill_lifecycle_fsm_files",
         "//crates/task_fsm:task_fsm_files",

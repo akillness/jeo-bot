@@ -1,0 +1,60 @@
+-- SPDX-License-Identifier: MIT
+-- Specification for jeo-bot agent_steer_fsm (mirrors crates/jeo-bot-policy/src/agent_steer_fsm.rs)
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, false, ltb, true
+from Rattle.agent_steer_fsm.types use AgentRunFsmState, AgentSteerAction, ApplyOwnerDecision, Blocked, Cancel, Cancelled, Completed, Failed, FallbackModel, FallbackTool, NeedsConfirm, Pause, Paused, Queued, RerouteBot, Resume, Retry, Running, SkipStep
+
+abbrev pub max_steer_retries : ℕ
+max_steer_retries = 5
+
+abbrev pub max_steer_skip_steps : ℕ
+max_steer_skip_steps = 8
+
+abbrev pub max_steer_reroutes : ℕ
+max_steer_reroutes = 3
+
+abbrev pub max_agent_steps_per_run : ℕ
+max_agent_steps_per_run = 32
+
+abbrev pub is_terminal_agent_run_state_spec : AgentRunFsmState → Bool
+is_terminal_agent_run_state_spec Completed = true
+is_terminal_agent_run_state_spec Cancelled = true
+is_terminal_agent_run_state_spec Queued = false
+is_terminal_agent_run_state_spec Running = false
+is_terminal_agent_run_state_spec Paused = false
+is_terminal_agent_run_state_spec NeedsConfirm = false
+is_terminal_agent_run_state_spec Blocked = false
+is_terminal_agent_run_state_spec Failed = false
+
+abbrev pub can_steer_run_spec : AgentRunFsmState → AgentSteerAction → Bool
+can_steer_run_spec Queued Pause = true
+can_steer_run_spec Queued Cancel = true
+can_steer_run_spec Queued RerouteBot = true
+can_steer_run_spec Running Pause = true
+can_steer_run_spec Running Cancel = true
+can_steer_run_spec Running FallbackModel = true
+can_steer_run_spec Running FallbackTool = true
+can_steer_run_spec Running SkipStep = true
+can_steer_run_spec Paused Resume = true
+can_steer_run_spec Paused SkipStep = true
+can_steer_run_spec Paused Cancel = true
+can_steer_run_spec NeedsConfirm ApplyOwnerDecision = true
+can_steer_run_spec NeedsConfirm Cancel = true
+can_steer_run_spec Blocked Retry = true
+can_steer_run_spec Blocked FallbackModel = true
+can_steer_run_spec Blocked FallbackTool = true
+can_steer_run_spec Blocked SkipStep = true
+can_steer_run_spec Blocked RerouteBot = true
+can_steer_run_spec Blocked Cancel = true
+can_steer_run_spec Failed Retry = true
+can_steer_run_spec Failed FallbackModel = true
+can_steer_run_spec Failed FallbackTool = true
+can_steer_run_spec Failed RerouteBot = true
+can_steer_run_spec _ _ = false
+
+abbrev pub can_retry_steer_spec : ℕ → Bool
+can_retry_steer_spec retry_count = ltb retry_count max_steer_retries
+
+abbrev pub can_reroute_steer_spec : ℕ → Bool
+can_reroute_steer_spec reroute_count = ltb reroute_count max_steer_reroutes

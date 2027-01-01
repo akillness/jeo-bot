@@ -4,6 +4,11 @@
 //! It does NOT claim formal proof checking by the `rattle` or `antt` compilers,
 //! which require x86-64 Linux with Bazel.
 
+use crate::agent_steer_fsm::{
+    can_reroute_steer, can_retry_steer, can_steer_run, is_terminal_agent_run_state,
+    AgentRunFsmState, AgentSteerAction, MAX_AGENT_STEPS_PER_RUN, MAX_STEER_REROUTES,
+    MAX_STEER_RETRIES, MAX_STEER_SKIP_STEPS,
+};
 use crate::channels::{
     neutralize_slack_mentions, validate_discord_webhook_url, validate_env_var_name,
     validate_slack_webhook_url, verify_ed25519_raw, verify_slack_signature,
@@ -22,6 +27,12 @@ use crate::kg_policy::{
 use crate::output_compress::{
     is_compress_bypass_env_val, is_compress_bypass_flags, is_do_not_distort_command,
     looks_like_structured_or_hash_payload,
+};
+use crate::plugin_lifecycle_fsm::{
+    can_activate_plugin, can_plugin_transition, check_plugin_transition,
+    is_plugin_file_count_allowed, is_plugin_manifest_size_allowed, is_terminal_plugin_state,
+    PluginLifecycleState, PluginTransitionDecision, MAX_PLUGIN_CAPABILITIES, MAX_PLUGIN_FILES,
+    MAX_PLUGIN_FILE_BYTES, MAX_PLUGIN_MANIFEST_BYTES, PLUGIN_MANIFEST_VERSION,
 };
 use crate::policy_gate::{
     assert_no_raw_bot_secrets, clamp_fallback_hops, clamp_router_cooldown_secs, is_mcp_allowed,
@@ -43,6 +54,11 @@ use crate::room_fsm::{
     MAX_ROOM_HOPS_LIMIT, MAX_ROOM_TURNS_LIMIT, MAX_SESSION_TITLE_CHARS,
 };
 use crate::router::{classify_prompt_task, validate_provider_base_url};
+use crate::sandbox_mode_fsm::{
+    clamp_sandbox_timeout_secs, decide_sandbox_execution, is_sandbox_enforced, SandboxBackendState,
+    SandboxExecDecision, SandboxPolicyMode, SANDBOX_DEFAULT_TIMEOUT_SECS, SANDBOX_MAX_OUTPUT_BYTES,
+    SANDBOX_MAX_TIMEOUT_SECS, SANDBOX_SECRET_SCAN_MAX_DEPTH,
+};
 use crate::scheduler_fsm::{
     available_slots, effective_due_timestamp, is_minute_bucket_fresh, next_failure_state,
     transition_after_failure, FailureAction, DEFAULT_MAX_CONSECUTIVE_FAILURES, MIN_INTERVAL_MS,
@@ -508,6 +524,79 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         passed: compress_ok,
         detail: "compression bypass flags/env, do-not-distort commands, structured/hash detection"
             .to_string(),
+    });
+
+    // 13. plugin_lifecycle_fsm
+    let plugin_fsm_ok = PLUGIN_MANIFEST_VERSION == 2
+        && MAX_PLUGIN_CAPABILITIES == 4
+        && MAX_PLUGIN_MANIFEST_BYTES == 65536
+        && MAX_PLUGIN_FILE_BYTES == 262144
+        && MAX_PLUGIN_FILES == 64
+        && is_terminal_plugin_state(PluginLifecycleState::Revoked)
+        && !can_plugin_transition(PluginLifecycleState::Revoked, PluginLifecycleState::Active)
+        && check_plugin_transition(
+            PluginLifecycleState::Registered,
+            PluginLifecycleState::Verified,
+        ) == PluginTransitionDecision::Allow
+        && check_plugin_transition(
+            PluginLifecycleState::Registered,
+            PluginLifecycleState::Active,
+        ) == PluginTransitionDecision::RejectInvalidTransition
+        && can_activate_plugin(PluginLifecycleState::Verified, true, true)
+        && !can_activate_plugin(PluginLifecycleState::Verified, false, true)
+        && is_plugin_manifest_size_allowed(512)
+        && !is_plugin_manifest_size_allowed(0)
+        && is_plugin_file_count_allowed(1)
+        && !is_plugin_file_count_allowed(MAX_PLUGIN_FILES + 1);
+    checks.push(PolicyCheckResult {
+        crate_name: "plugin_lifecycle_fsm".to_string(),
+        passed: plugin_fsm_ok,
+        detail:
+            "plugin lifecycle states, terminal revocation, activation gates, manifest/file bounds"
+                .to_string(),
+    });
+
+    // 14. agent_steer_fsm
+    let steer_fsm_ok = MAX_STEER_RETRIES == 5
+        && MAX_STEER_SKIP_STEPS == 8
+        && MAX_STEER_REROUTES == 3
+        && MAX_AGENT_STEPS_PER_RUN == 32
+        && is_terminal_agent_run_state(AgentRunFsmState::Completed)
+        && is_terminal_agent_run_state(AgentRunFsmState::Cancelled)
+        && !can_steer_run(AgentRunFsmState::Completed, AgentSteerAction::Retry)
+        && can_steer_run(
+            AgentRunFsmState::NeedsConfirm,
+            AgentSteerAction::ApplyOwnerDecision,
+        )
+        && can_steer_run(AgentRunFsmState::Blocked, AgentSteerAction::FallbackTool)
+        && can_retry_steer(0)
+        && !can_retry_steer(MAX_STEER_RETRIES)
+        && can_reroute_steer(0)
+        && !can_reroute_steer(MAX_STEER_REROUTES);
+    checks.push(PolicyCheckResult {
+        crate_name: "agent_steer_fsm".to_string(),
+        passed: steer_fsm_ok,
+        detail: "agent steering transition matrix, terminal guard, retry and reroute caps"
+            .to_string(),
+    });
+
+    // 15. sandbox_mode_fsm
+    let sandbox_fsm_ok = SANDBOX_DEFAULT_TIMEOUT_SECS == 60
+        && SANDBOX_MAX_TIMEOUT_SECS == 600
+        && SANDBOX_MAX_OUTPUT_BYTES == 65536
+        && SANDBOX_SECRET_SCAN_MAX_DEPTH == 4
+        && decide_sandbox_execution(SandboxPolicyMode::Observe, SandboxBackendState::Unavailable)
+            == SandboxExecDecision::WarnAndFallback
+        && decide_sandbox_execution(SandboxPolicyMode::Enforce, SandboxBackendState::Unavailable)
+            == SandboxExecDecision::DenyFailClosed
+        && clamp_sandbox_timeout_secs(0) == SANDBOX_DEFAULT_TIMEOUT_SECS
+        && clamp_sandbox_timeout_secs(9999) == SANDBOX_MAX_TIMEOUT_SECS
+        && is_sandbox_enforced(SandboxPolicyMode::Enforce)
+        && !is_sandbox_enforced(SandboxPolicyMode::Observe);
+    checks.push(PolicyCheckResult {
+        crate_name: "sandbox_mode_fsm".to_string(),
+        passed: sandbox_fsm_ok,
+        detail: "sandbox off/observe/enforce decision table and timeout clamping".to_string(),
     });
 
     let all_passed = checks.iter().all(|c| c.passed);

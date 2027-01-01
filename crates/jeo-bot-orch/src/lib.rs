@@ -6,6 +6,7 @@ mod proxy;
 mod proxy_key;
 #[doc(hidden)]
 pub mod qr;
+pub mod sandbox;
 pub mod service;
 #[doc(hidden)]
 pub mod tailscale;

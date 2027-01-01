@@ -7,6 +7,7 @@ mod help;
 mod host;
 mod mobile;
 mod provider;
+mod stage3;
 mod superagent;
 mod team;
 mod team_chat;
@@ -489,6 +490,8 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
         "milestone" => superagent::run_milestone(&orch, rest),
         "workspace" => superagent::run_workspace(&orch, rest),
         "safety" => superagent::run_safety(rest),
+        "plugin" => stage3::run_plugin(&home, rest),
+        "sandbox" => stage3::run_sandbox(&home, rest),
         "orch" => handle_orch(&home, rest),
         "ui" => {
             validate_flags(
@@ -2036,6 +2039,16 @@ fn refresh_tui_evolve(orch: &BotOrchestrator, app: &mut tui::TuiApp) {
     app.bot_skills_v2 = orch
         .bot_skill_list(Some(&app.active_bot))
         .unwrap_or_default();
+    if let Ok(db) = orch.home.open_db() {
+        app.plugins_v2 = jeo_bot_plugins::PluginManager::new(&db)
+            .list()
+            .unwrap_or_default();
+        let mode = db
+            .get_sandbox_mode_setting()
+            .unwrap_or(jeo_bot_policy::SandboxPolicyMode::Observe);
+        let st = jeo_bot_orch::sandbox::detect_sandbox_status(mode);
+        app.sandbox_summary = format!("{} ({})", st.backend.as_str(), st.mode.as_str());
+    }
 }
 
 fn apply_tui_account_switch(

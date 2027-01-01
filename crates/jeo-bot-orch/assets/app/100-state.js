@@ -188,7 +188,8 @@
     connectorsCatalog: byId("connectors-catalog"),
     skillsV2Panel: byId("skills-v2-panel"),
     milestonesStrip: byId("milestones-strip"),
-    workspacesDrawer: byId("workspaces-drawer")
+    workspacesDrawer: byId("workspaces-drawer"),
+    pluginsSandboxDrawer: byId("plugins-sandbox-drawer")
   };
 
   function t(key) {

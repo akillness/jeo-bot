@@ -25,6 +25,9 @@
 | `crates/scheduler_fsm` | `crates/jeo-bot-policy/src/scheduler_fsm.rs` | Minute-bucket dedupe, `pending_due` preservation, concurrency slot clamp, `DEFAULT_MAX_CONSECUTIVE_FAILURES = 5`, `MIN_INTERVAL_MS = 1000`, `FailureAction`, `next_failure_state` |
 | `crates/task_fsm` | `crates/jeo-bot-policy/src/task_fsm.rs` | `MAX_CONCURRENT_TASKS = 4`, `MAX_TASK_QUEUE_DEPTH = 64`, `MAX_TASK_TITLE_CHARS = 120`, `MAX_CONFIRM_OPTIONS = 6`, strict task transition graph & confirm option bounds |
 | `crates/skill_lifecycle_fsm` | `crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs` | Draft/lint/eval/confirm/stale/retire gates, `can_quarantine_skill` protection guard, `resolve_quarantine_restore_state` anti-promotion invariant, quarantine grace bounds (`14..=30` days) |
+| `crates/plugin_lifecycle_fsm` | `crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs` | `PLUGIN_MANIFEST_VERSION = 2`, `MAX_PLUGIN_CAPABILITIES = 4`, `MAX_PLUGIN_MANIFEST_BYTES = 65536`, `MAX_PLUGIN_FILE_BYTES = 262144`, `MAX_PLUGIN_FILES = 64`, 36-pair `can_plugin_transition` matrix, terminal `Revoked`, activation gate |
+| `crates/agent_steer_fsm` | `crates/jeo-bot-policy/src/agent_steer_fsm.rs` | `MAX_STEER_RETRIES = 5`, `MAX_STEER_SKIP_STEPS = 8`, `MAX_STEER_REROUTES = 3`, `MAX_AGENT_STEPS_PER_RUN = 32`, 72-pair `can_steer_run` matrix, terminal `Completed`/`Cancelled` guard |
+| `crates/sandbox_mode_fsm` | `crates/jeo-bot-policy/src/sandbox_mode_fsm.rs` | `SANDBOX_DEFAULT_TIMEOUT_SECS = 60`, `SANDBOX_MAX_TIMEOUT_SECS = 600`, `SANDBOX_MAX_OUTPUT_BYTES = 65536`, `SANDBOX_SECRET_SCAN_MAX_DEPTH = 4`, `decide_sandbox_execution` (`Observe` fallback vs `Enforce` fail-closed), `clamp_sandbox_timeout_secs` |
 
 ## Checking Proofs on x86-64 Linux
 
