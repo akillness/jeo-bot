@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::thread;
@@ -345,26 +345,65 @@ fn is_macos_system_root_symlink(prefix: &Path) -> bool {
     }
 }
 
+fn strip_verbatim_disk_prefix(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix(r"\\?\")?;
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return Some(&rest[2..]);
+    }
+    None
+}
+
 fn is_unc_or_root_path(raw: &str, path: &Path) -> bool {
+    if let Some(rest) = strip_verbatim_disk_prefix(raw) {
+        return rest.trim_start_matches(['\\', '/']).is_empty();
+    }
     if raw.starts_with("\\\\") || raw.starts_with("//") {
         return true;
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let rest = &raw[2..];
+        if rest.trim_start_matches(['\\', '/']).is_empty() {
+            return true;
+        }
     }
     let mut normal_count = 0usize;
     let mut has_root = false;
     for comp in path.components() {
         match comp {
-            Component::Prefix(p) => {
-                let ps = p.as_os_str().to_string_lossy();
-                if ps.starts_with("\\\\?\\UNC") || ps.starts_with("\\\\") {
+            Component::Prefix(p) => match p.kind() {
+                Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_) => {
                     return true;
                 }
-            }
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::Verbatim(_) => {}
+            },
             Component::RootDir => has_root = true,
             Component::Normal(_) => normal_count += 1,
             Component::CurDir | Component::ParentDir => {}
         }
     }
     has_root && normal_count == 0
+}
+
+fn is_bwrap_env_unavailable_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    if !lower.contains("bwrap:") {
+        return false;
+    }
+    [
+        "namespace",
+        "uid map",
+        "permission denied",
+        "operation not permitted",
+        "setns",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 #[cfg(unix)]
@@ -1048,6 +1087,76 @@ fn kill_process_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+struct CapturedProcess {
+    exit_code: Option<i32>,
+    timed_out: bool,
+    duration_ms: u64,
+    stdout_raw: String,
+    stderr_raw: String,
+}
+
+fn spawn_and_capture(
+    program: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    timeout: Duration,
+    os_name: &str,
+) -> Result<CapturedProcess, SandboxError> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .env_clear()
+        .envs(env)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let start = Instant::now();
+    let mut child = cmd.spawn().map_err(|e| SandboxError::DriverUnavailable {
+        os: os_name.to_string(),
+        reason: format!("spawn '{program}' failed: {e}"),
+    })?;
+    let cap = SANDBOX_MAX_OUTPUT_BYTES as usize;
+    let out_rx = child.stdout.take().map(|r| read_pipe_bounded(r, cap));
+    let err_rx = child.stderr.take().map(|r| read_pipe_bounded(r, cap));
+
+    let mut timed_out = false;
+    let exit_status = loop {
+        match child.try_wait()? {
+            Some(st) => break Some(st),
+            None => {
+                if start.elapsed() >= timeout {
+                    timed_out = true;
+                    kill_process_tree(&mut child);
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+    let duration_ms = start.elapsed().as_millis() as u64;
+    let stdout_raw = out_rx
+        .and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok())
+        .unwrap_or_default();
+    let stderr_raw = err_rx
+        .and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok())
+        .unwrap_or_default();
+    let exit_code = exit_status.and_then(|s| s.code());
+    Ok(CapturedProcess {
+        exit_code,
+        timed_out,
+        duration_ms,
+        stdout_raw,
+        stderr_raw,
+    })
+}
+
 pub fn run_sandboxed(
     req: &SandboxRunRequest,
     audit_db: Option<&StateDb>,
@@ -1059,7 +1168,7 @@ pub fn run_sandboxed(
         SandboxBackendState::Unavailable
     };
     let decision = decide_sandbox_execution(req.mode, backend_state);
-    let decision_str = match decision {
+    let mut decision_str = match decision {
         SandboxExecDecision::RunUnsandboxed => "run_unsandboxed",
         SandboxExecDecision::RunSandboxed => "run_sandboxed",
         SandboxExecDecision::WarnAndFallback => "warn_and_fallback",
@@ -1166,53 +1275,48 @@ pub fn run_sandboxed(
     // Re-check workspace inode chain right before spawn to eliminate symlink swap TOCTOU.
     recheck_workspace_no_toctou(&validated)?;
 
-    let mut cmd = Command::new(&eff_program);
-    cmd.args(&eff_args)
-        .env_clear()
-        .envs(&env)
-        .current_dir(&validated.canonical)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
+    let mut cap_res = spawn_and_capture(
+        &eff_program,
+        &eff_args,
+        &env,
+        &validated.canonical,
+        timeout,
+        &status.os,
+    )?;
+
+    if status.backend == SandboxBackendKind::Bubblewrap
+        && req.mode == SandboxPolicyMode::Observe
+        && !enforced
+        && !cap_res.timed_out
+        && cap_res.exit_code != Some(0)
+        && cap_res.stdout_raw.is_empty()
+        && is_bwrap_env_unavailable_stderr(&cap_res.stderr_raw)
     {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+        recheck_workspace_no_toctou(&validated)?;
+        warning = Some(
+            "bwrap could not create a user namespace on this Linux host; ran unsandboxed in observe mode"
+                .to_string(),
+        );
+        decision_str = "warn_and_fallback";
+        cap_res = spawn_and_capture(
+            &req.program,
+            &req.args,
+            &env,
+            &validated.canonical,
+            timeout,
+            &status.os,
+        )?;
     }
 
-    let start = Instant::now();
-    let mut child = cmd.spawn().map_err(|e| SandboxError::DriverUnavailable {
-        os: status.os.clone(),
-        reason: format!("spawn '{eff_program}' failed: {e}"),
-    })?;
-    let cap = SANDBOX_MAX_OUTPUT_BYTES as usize;
-    let out_rx = child.stdout.take().map(|r| read_pipe_bounded(r, cap));
-    let err_rx = child.stderr.take().map(|r| read_pipe_bounded(r, cap));
-
-    let mut timed_out = false;
-    let exit_status = loop {
-        match child.try_wait()? {
-            Some(st) => break Some(st),
-            None => {
-                if start.elapsed() >= timeout {
-                    timed_out = true;
-                    kill_process_tree(&mut child);
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-        }
-    };
-    let duration_ms = start.elapsed().as_millis() as u64;
-    let stdout_raw = out_rx
-        .and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok())
-        .unwrap_or_default();
-    let stderr_raw = err_rx
-        .and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok())
-        .unwrap_or_default();
+    let CapturedProcess {
+        exit_code,
+        timed_out,
+        duration_ms,
+        stdout_raw,
+        stderr_raw,
+    } = cap_res;
     let stdout = redact_secrets(&stdout_raw).text;
     let stderr = redact_secrets(&stderr_raw).text;
-    let exit_code = exit_status.and_then(|s| s.code());
 
     if let Some(db) = audit_db {
         let _ = db.append_sandbox_audit(&NewSandboxAudit {
@@ -1401,7 +1505,25 @@ mod tests {
             r"\\server\share",
             Path::new(r"\\server\share")
         ));
+        assert!(is_unc_or_root_path(
+            r"\\?\UNC\server\share",
+            Path::new(r"\\?\UNC\server\share")
+        ));
+        assert!(is_unc_or_root_path(r"\\?\C:\", Path::new(r"\\?\C:\")));
+        assert!(is_unc_or_root_path(r"C:\", Path::new(r"C:\")));
         assert!(is_unc_or_root_path("/", Path::new("/")));
+        assert!(!is_unc_or_root_path(
+            r"\\?\C:\Users\alice\ws",
+            Path::new(r"\\?\C:\Users\alice\ws")
+        ));
+        assert!(!is_unc_or_root_path(
+            r"C:\Users\alice\ws",
+            Path::new(r"C:\Users\alice\ws")
+        ));
+        assert!(is_bwrap_env_unavailable_stderr(
+            "bwrap: setting up uid map: Permission denied"
+        ));
+        assert!(!is_bwrap_env_unavailable_stderr("echo: command failed"));
         let mut secrets = SecretDenySet::default();
         secrets
             .files
@@ -1418,6 +1540,20 @@ mod tests {
             false
         )
         .is_ok());
+    }
+
+    #[test]
+    fn validate_workspace_accepts_real_temp_dir_on_all_platforms() {
+        let root = mk_tmp("xplat-ws");
+        let jh = root.join("jh");
+        let uh = root.join("uh");
+        let ws = root.join("workspace");
+        fs::create_dir_all(&jh).unwrap();
+        fs::create_dir_all(&uh).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let val = validate_workspace_for_sandbox(&ws, &jh, Some(&uh)).unwrap();
+        assert!(recheck_workspace_no_toctou(&val).is_ok());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

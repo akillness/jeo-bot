@@ -180,7 +180,9 @@ pub(crate) fn run_sandbox(home: &BotHome, args: &[String]) -> Result<(), String>
                     d
                 }
             };
-            let uh = std::env::var_os("HOME").map(PathBuf::from);
+            let uh = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from);
             let report = run_sandbox_self_check(&home.root, &ws, uh.as_deref(), mode, Some(&db));
             if as_json {
                 return emit_json(&json!(report));
@@ -230,7 +232,9 @@ pub(crate) fn run_sandbox(home: &BotHome, args: &[String]) -> Result<(), String>
                 Some(p) => PathBuf::from(p),
                 None => std::env::current_dir().map_err(|e| e.to_string())?,
             };
-            let uh = std::env::var_os("HOME").map(PathBuf::from);
+            let uh = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from);
             let req = SandboxRunRequest {
                 mode,
                 egress,

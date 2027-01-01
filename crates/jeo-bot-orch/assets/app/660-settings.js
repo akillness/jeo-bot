@@ -79,6 +79,7 @@
       box.classList.toggle("is-todo", Boolean(row[2]));
     });
     renderWorkspacesDrawer();
+    renderPluginsSandboxDrawer();
   }
 
   /* --- Page "look" --- */
@@ -213,6 +214,11 @@
       state.dirty.page = true;
       renderAll(false);
       renderAgentsSection({ forceAll: true });
+      renderConnectorsCatalog();
+      renderSkillsV2Panel();
+      renderMilestonesStrip();
+      renderWorkspacesDrawer();
+      renderPluginsSandboxDrawer();
     });
     // What could not be drawn while a field of an AI was in use can be drawn now.
     dom.agentsRouterSection.addEventListener("focusout", function (e) { if (isEditableElement(e.target)) flushHeldCards(); });

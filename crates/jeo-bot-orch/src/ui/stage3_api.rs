@@ -321,7 +321,9 @@ pub(super) fn handle_post(
                 let _ = std::fs::create_dir_all(&fallback);
                 fallback
             });
-        let user_home = std::env::var_os("HOME").map(PathBuf::from);
+        let user_home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
         let report = run_sandbox_self_check(&home.root, &ws, user_home.as_deref(), mode, Some(&db));
         return Some(write_ui_json_scrub(
             stream,
