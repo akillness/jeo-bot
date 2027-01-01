@@ -232,6 +232,19 @@ fn parse_tasklist_pid_alive(stdout: &str, pid: u32) -> bool {
     false
 }
 
+#[cfg(windows)]
+fn windows_tasklist_pid_alive(pid: u32) -> Option<bool> {
+    let out = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    Some(parse_tasklist_pid_alive(&stdout, pid))
+}
+
 fn is_process_definitely_dead(pid: u32) -> bool {
     if pid == 0 {
         return true;
@@ -255,14 +268,8 @@ fn is_process_definitely_dead(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        if let Ok(out) = std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .output()
-        {
-            if out.status.success() {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                return !parse_tasklist_pid_alive(&stdout, pid);
-            }
+        if let Some(alive) = windows_tasklist_pid_alive(pid) {
+            return !alive;
         }
     }
     false
@@ -529,6 +536,8 @@ where
 }
 
 pub fn ensure_private_dir(path: &Path) -> Result<(), StoreError> {
+    #[cfg(windows)]
+    let existed = path.exists();
     fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
@@ -537,7 +546,11 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), StoreError> {
     }
     #[cfg(windows)]
     {
-        apply_windows_private_acl(path, true);
+        // Only apply ACL on directory creation; re-running icacls on an existing shared directory
+        // races with concurrent lockfile opens and triggers transient ERROR_ACCESS_DENIED (os error 5).
+        if !existed {
+            apply_windows_private_acl(path, true);
+        }
     }
     Ok(())
 }
@@ -8871,6 +8884,12 @@ impl Drop for LockFileGuard {
     }
 }
 
+fn is_windows_transient_lock_err(err: &std::io::Error) -> bool {
+    cfg!(windows)
+        && err.kind() == std::io::ErrorKind::PermissionDenied
+        && matches!(err.raw_os_error(), Some(5 | 32))
+}
+
 fn with_lease_epoch_lock<T, F>(lock_path: &Path, f: F) -> Result<T, StoreError>
 where
     F: FnOnce() -> Result<T, StoreError>,
@@ -8949,6 +8968,15 @@ where
                     match fs::remove_file(lock_path) {
                         Ok(()) => continue,
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) if is_windows_transient_lock_err(&err) => {
+                            let now = std::time::Instant::now();
+                            if now >= deadline {
+                                return Err(err.into());
+                            }
+                            let dur = std::time::Duration::from_millis(5).min(deadline - now);
+                            std::thread::sleep(dur);
+                            continue;
+                        }
                         Err(err) => return Err(err.into()),
                     }
                 }
@@ -8970,6 +8998,18 @@ where
                         % 11);
                 attempt = attempt.saturating_add(1);
                 let sleep_dur = std::time::Duration::from_millis(backoff_ms).min(deadline - now);
+                std::thread::sleep(sleep_dur);
+            }
+            // On Windows, opening a lockfile in DELETE_PENDING state returns ERROR_ACCESS_DENIED (5)
+            // or ERROR_SHARING_VIOLATION (32) briefly while the previous holder closes/unlinks it.
+            Err(e) if is_windows_transient_lock_err(&e) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(e.into());
+                }
+                attempt = attempt.saturating_add(1);
+                let sleep_dur =
+                    std::time::Duration::from_millis(5 + (attempt % 11)).min(deadline - now);
                 std::thread::sleep(sleep_dur);
             }
             Err(e) => return Err(e.into()),
@@ -9071,7 +9111,11 @@ pub fn is_pid_alive(pid: u32) -> bool {
             Err(_) => true,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_tasklist_pid_alive(pid).unwrap_or(true)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         true
     }
