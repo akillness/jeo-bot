@@ -10150,16 +10150,37 @@ mod tests {
         let stale_ts = (now - chrono::Duration::seconds(600))
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let now_ms_val = now.timestamp_millis();
-        let current_pid = 1000u32;
+        #[cfg(any(unix, windows))]
+        struct ChildKillGuard(std::process::Child);
+        #[cfg(any(unix, windows))]
+        impl Drop for ChildKillGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
         #[cfg(unix)]
-        let mut live_child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        #[cfg(unix)]
-        let other_pid = live_child.id();
-        #[cfg(not(unix))]
+        let _live_child = ChildKillGuard(
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        #[cfg(windows)]
+        let _live_child = ChildKillGuard(
+            std::process::Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        #[cfg(any(unix, windows))]
+        let other_pid = _live_child.0.id();
+        #[cfg(not(any(unix, windows)))]
         let other_pid = 9999u32;
+        let current_pid = if other_pid == 1000 { 1001u32 } else { 1000u32 };
 
         let make = |title: &str| {
             db.create_task(NewTaskInput {
@@ -10277,11 +10298,6 @@ mod tests {
             .optional()
             .unwrap();
         assert_eq!(live_lease, Some(other_pid as i64));
-        #[cfg(unix)]
-        {
-            let _ = live_child.kill();
-            let _ = live_child.wait();
-        }
     }
 
     #[test]
