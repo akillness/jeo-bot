@@ -178,17 +178,25 @@ test("install.ps1 prints a PATH command that works for every directory", { skip:
   t.after(() => server.close());
 
   // Neither a relative directory nor a user called O'Brien may break the printed command.
+  const drop = new Set([
+    "HOME",
+    "USERPROFILE",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_ARCHITEW6432",
+    "JEO_BOT_HOME",
+    "JEO_BOT_DOWNLOAD_BASE",
+  ]);
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => !drop.has(k.toUpperCase())),
+  );
+  env.HOME = dir;
+  env.USERPROFILE = dir;
+  env.PROCESSOR_ARCHITECTURE = "AMD64";
+  env.JEO_BOT_HOME = "O'Brien";
+  env.JEO_BOT_DOWNLOAD_BASE = `http://127.0.0.1:${server.address().port}`;
   const proc = spawn("pwsh", ["-NoProfile", "-File", path.join(dir, "install.ps1")], {
     cwd: dir,
-    env: {
-      ...process.env,
-      HOME: dir,
-      USERPROFILE: dir,
-      PROCESSOR_ARCHITECTURE: "AMD64",
-      PROCESSOR_ARCHITEW6432: "",
-      JEO_BOT_HOME: "O'Brien",
-      JEO_BOT_DOWNLOAD_BASE: `http://127.0.0.1:${server.address().port}`,
-    },
+    env,
   });
   let output = "";
   proc.stdout.on("data", (chunk) => (output += chunk));
