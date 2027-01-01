@@ -485,6 +485,10 @@
       const row = el("div", "msg-buttons");
       // "Connect an AI" stands beside "Details".
       Array.from(botBubble.lastChild.children).forEach(function (part) { if (part.localName === "button") row.appendChild(part); });
+      if (state.isOwner) {
+        row.appendChild(makeButton("task-retry:" + task.id, "btn-primary btn-xs", t("steerRetry"), function () { steerTask(task.id, "retry"); }));
+        row.appendChild(makeButton("task-fallback:" + task.id, "btn-ghost btn-xs", t("steerFallback"), function () { steerTask(task.id, "fallback_model"); }));
+      }
       const details = makeButton("task-details:" + task.id, "btn-ghost btn-xs", t("msgDetails"), function () { openInspector(task.id, details); });
       row.appendChild(details);
       botBubble.appendChild(row);

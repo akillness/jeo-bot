@@ -635,7 +635,7 @@
       [tipWord(t("evolveRtkSaved"), "evTipRtk"), formatBytes(rtk.total_omitted_bytes) + " · " + tf("evSaved", {
         k: Number(rtk.estimated_tokens_saved || 0).toLocaleString(), p: Number(rtk.savings_percent || 0), n: Number(rtk.total_runs || 0)
       })],
-      [t("evolveBulkhead"), t(jev.bulkhead_in_flight ? "evolveBulkheadBusy" : "evolveBulkheadIdle") + " · " + t("evolveBulkheadQueue") + ": " + Number(jev.bulkhead_high_waiters || 0)],
+      [t("evolveBulkhead"), t(jev.bulkhead_in_flight ? "evolveBulkheadBusy" : "evolveBulkheadIdle") + " (" + Number(jev.bulkhead_in_flight_count || 0) + "/" + Number(jev.bulkhead_max_in_flight || 1) + ") · " + t("evolveBulkheadQueue") + ": " + Number(jev.bulkhead_high_waiters || 0) + " · shed: " + Number(jev.shed_count || 0) + " · off: " + Number(jev.unreachable_count || 0)],
       [tipWord(t("evolveCache"), "evTipCache"), String(Number(jev.cache_entries || 0))],
       [tipWord(t("evolveP2Eval"), "evTipP2"), [
         t("evolveP2Ok") + ": " + Number(p2.completed || 0), t("evolveP2Yield") + ": " + Number(p2.yielded_busy || 0), t("evolveP2Def") + ": " + Number(p2.deferred || 0)

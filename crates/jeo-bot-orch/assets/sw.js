@@ -21,6 +21,10 @@ const SHELL = [
   "/assets/avatars/jaekkak.webp",
   "/assets/avatars/memo.webp",
   "/assets/avatars/pixel.webp",
+  "/assets/mascot/mascot-idle.png",
+  "/assets/mascot/mascot-thinking.png",
+  "/assets/mascot/mascot-responding-1.png",
+  "/assets/mascot/mascot-responding-2.png",
   // What is seen while the computer does not answer.
   "/assets/art/sleep.webp",
   "/assets/art/hello.webp"

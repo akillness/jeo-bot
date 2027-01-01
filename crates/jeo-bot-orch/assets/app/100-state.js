@@ -177,7 +177,14 @@
     keyList: byId("key-list"),
     say: byId("say"),
     detailEmpty: byId("detail-empty"),
-    detailContent: byId("detail-content")
+    detailContent: byId("detail-content"),
+    mascotDock: byId("mascot-dock"),
+    mascotImg: byId("mascot-img"),
+    mascotLine: byId("mascot-line"),
+    mascotActions: byId("mascot-actions"),
+    todosSectionTitle: byId("todos-section-title"),
+    todosSectionCount: byId("todos-section-count"),
+    todosList: byId("todos-list")
   };
 
   function t(key) {

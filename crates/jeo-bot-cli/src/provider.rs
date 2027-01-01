@@ -809,7 +809,7 @@ pub fn handle_login_io<R: BufRead, W: Write>(
             return Err("unknown login target (do not pass raw API keys on argv)".to_string());
         }
         return Err(
-            "unknown login target (expected: agy, claude, codex, jeo, gemini-cli, opencode, pi, openai, anthropic, gemini, openrouter, ollama, llama-cpp, vllm)"
+            "unknown login target (expected: agy, claude, codex, jeo, gemini-cli, opencode, pi, kimi, openai, anthropic, gemini, openrouter, ollama, llama-cpp, vllm)"
                 .to_string(),
         );
     };
@@ -852,7 +852,7 @@ pub fn handle_logout(orch: &BotOrchestrator, args: &[String]) -> Result<(), Stri
     reject_argv_secrets(args)?;
     validate_provider_flags(args, &["--json"], &[])?;
     let target_raw = first_positional(args).ok_or_else(|| {
-        "usage: jbs logout <agy|claude|codex|jeo|gemini-cli|opencode|pi|openai|anthropic|gemini|openrouter|ollama|llama-cpp|vllm> [--json]"
+        "usage: jbs logout <agy|claude|codex|jeo|gemini-cli|opencode|pi|kimi|openai|anthropic|gemini|openrouter|ollama|llama-cpp|vllm> [--json]"
             .to_string()
     })?;
     let Some(target) = classify_login_target(&target_raw) else {
@@ -909,6 +909,35 @@ pub fn handle_provider_set_io<R: BufRead, W: Write>(
             "provider set accepts exactly one provider positional argument (do not pass raw API keys on argv; use --api-key-stdin or --api-key-env <VAR>)"
                 .to_string(),
         );
+    }
+    if matches!(
+        pos[0].trim().to_ascii_lowercase().as_str(),
+        "kimi" | "kimi-cli" | "kimi_cli"
+    ) {
+        if has_flag(rest, "--api-key-stdin") || flag_value(rest, "--api-key-env").is_some() {
+            return Err("kimi uses OAuth/CLI credentials via jbs auth login kimi".to_string());
+        }
+        let res = orch
+            .provider_select(ProviderSelectParams {
+                provider: "kimi-cli".to_string(),
+                model: flag_value(rest, "--model"),
+                bot_slug: None,
+                sync_router: true,
+                claude_config_dir: None,
+            })
+            .map_err(|e| e.to_string())?;
+        if has_flag(rest, "--json") {
+            writeln!(writer, "{}", serde_json::to_string_pretty(&res).unwrap())
+                .map_err(|e| e.to_string())?;
+        } else {
+            writeln!(
+                writer,
+                "Configured provider '{}' (auth_source=oauth, default_model={}, synced_router={})",
+                res.provider, res.model, res.updated_router
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        return Ok(());
     }
     let norm = validate_api_vault_provider_name(&pos[0]).map_err(|e| e.to_string())?;
     let api_key_env = flag_value(rest, "--api-key-env");

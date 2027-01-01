@@ -583,6 +583,11 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
             serve_with(home, cfg, options).map_err(|e| e.to_string())
         }
         "mobile" => mobile::handle_mobile(&home, rest),
+        "status" => {
+            let mut svc_args = vec!["status".to_string()];
+            svc_args.extend(rest.iter().cloned());
+            host::handle_service(&home, &svc_args)
+        }
         "service" => host::handle_service(&home, rest),
         "proxy-key" => host::handle_proxy_key(&home, rest),
         "import" => {
@@ -2093,10 +2098,19 @@ fn run_tui_session(
         thinking_src,
     );
     app.available_bots = bots_to_talk_to(orch);
-    let agents_snap = orch.auth_status(false, default_opts.claude_config_dir.as_deref());
-    let api_providers = orch.list_api_providers(false);
-    let rcfg = orch.home.load_router_config().ok().flatten();
-    app.apply_providers_snapshot(agents_snap, api_providers, rcfg.as_ref());
+    // Defer slow CLI/provider probes off the startup path so the first PTY frame paints immediately.
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+    let probe_home = orch.home.clone();
+    let probe_claude_dir = default_opts.claude_config_dir.clone();
+    let _ = std::thread::Builder::new()
+        .name("jbs-tui-probe".to_string())
+        .spawn(move || {
+            let probe_orch = BotOrchestrator::new(probe_home);
+            let snap = probe_orch.auth_status(false, probe_claude_dir.as_deref());
+            let api = probe_orch.list_api_providers(false);
+            let rcfg = probe_orch.home.load_router_config().ok().flatten();
+            let _ = probe_tx.send((snap, api, rcfg));
+        });
     if let Ok(bot) = orch.show_bot(&active_bot) {
         if let Some(r) = bot.role {
             app.role = r;
@@ -2127,10 +2141,6 @@ fn run_tui_session(
     if let Ok(ov) = orch.evolve_overview(Some(&app.active_bot)) {
         app.evolve_overview = Some(ov);
     }
-    let init_snap = orch.auth_status(false, default_opts.claude_config_dir.as_deref());
-    let init_api = orch.list_api_providers(false);
-    let init_rcfg = orch.home.load_router_config().ok().flatten();
-    app.apply_providers_snapshot(init_snap, init_api, init_rcfg.as_ref());
     app.managed_account = default_opts.managed_account.clone();
     let mut last_evolve_wm = orch.evolve_poll_watermark();
 
@@ -2202,6 +2212,18 @@ fn run_tui_session(
                 .cancel_task(task_id, Some("cancelled from TUI"))
                 .map_err(|e| e.to_string())?;
             app.notice = Some(app.state_notice(&updated));
+            Ok(())
+        }
+        tui::TuiAction::SteerTask { task_id, command } => {
+            let updated = exec
+                .steer_task(task_id, &command)
+                .map_err(|e| e.to_string())?;
+            app.notice = Some(format!(
+                "#{} steer:{}: {}",
+                updated.id,
+                command.action_name(),
+                updated.state
+            ));
             Ok(())
         }
         tui::TuiAction::Team { arg } => {
@@ -2291,6 +2313,9 @@ fn run_tui_session(
             Ok(())
         }
         tui::TuiAction::SyncExternal => {
+            if let Ok((snap, api, rcfg)) = probe_rx.try_recv() {
+                app.apply_providers_snapshot(snap, api, rcfg.as_ref());
+            }
             let _ = tui::sync_external_db_events(&orch.home, app, &mut last_seen_event_id);
             chat.runs.refresh(orch, app);
             let wm = orch.evolve_poll_watermark();

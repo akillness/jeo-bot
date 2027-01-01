@@ -25,7 +25,7 @@ pub(super) fn spawn(home: BotHome, ui_state: Arc<UiServerState>) -> Option<threa
                     continue;
                 }
                 last = Instant::now();
-                run_due_schedules(&home, &ui_state);
+                enqueue_due_schedules(&home, &ui_state);
                 phone::look_again(&home, &ui_state, Instant::now());
             }
         })
@@ -39,8 +39,40 @@ fn hosting_config(home: &BotHome) -> jeo_bot_types::HostingConfigFile {
         .unwrap_or_default()
 }
 
-/// Read the switch every time, so turning it on or off needs no restart. Returns the number of
-/// jobs that ran.
+/// Read the switch every time, so turning it on or off needs no restart.
+/// Strictly enqueue-only on `jbs-host-loops`: executes on `ui_state.automation_exec`.
+pub(super) fn enqueue_due_schedules(home: &BotHome, ui_state: &Arc<UiServerState>) -> bool {
+    if !hosting_config(home).run_schedules {
+        return false;
+    }
+    if ui_state
+        .schedule_tick_in_flight
+        .swap(true, Ordering::AcqRel)
+    {
+        return false;
+    }
+    let home_bg = home.clone();
+    let ui_bg = Arc::clone(ui_state);
+    let queued = ui_state.automation_exec.try_enqueue(move || {
+        struct ResetFlag<'a>(&'a AtomicBool);
+        impl Drop for ResetFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _reset = ResetFlag(&ui_bg.schedule_tick_in_flight);
+        let _ = run_due_schedules(&home_bg, &ui_bg);
+    });
+    if !queued {
+        ui_state
+            .schedule_tick_in_flight
+            .store(false, Ordering::Release);
+        return false;
+    }
+    true
+}
+
+/// Synchronous schedule tick helper (used by `AutomationExecutor` workers and tests).
 pub(super) fn run_due_schedules(home: &BotHome, ui_state: &UiServerState) -> usize {
     if !hosting_config(home).run_schedules {
         return 0;

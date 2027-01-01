@@ -16,7 +16,7 @@ use jeo_bot_types::{
 use std::net::IpAddr;
 use thiserror::Error;
 
-pub const SUPPORTED_ROUTER_PROVIDERS: [&str; 15] = [
+pub const SUPPORTED_ROUTER_PROVIDERS: [&str; 16] = [
     "anthropic",
     "openai",
     "gemini",
@@ -28,6 +28,7 @@ pub const SUPPORTED_ROUTER_PROVIDERS: [&str; 15] = [
     "gemini-cli",
     "opencode-cli",
     "pi-cli",
+    "kimi-cli",
     "ollama",
     "llama-cpp",
     "vllm",
@@ -51,7 +52,7 @@ pub const MAX_ROUTER_TIMEOUT_SECS: u64 = 600;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RouterPolicyError {
-    #[error("unsupported router provider (expected one of: anthropic, openai, gemini, openrouter, claude-cli, agy-cli, codex-cli, jeo-cli, gemini-cli, opencode-cli, pi-cli, ollama, llama-cpp, vllm, mock)")]
+    #[error("unsupported router provider (expected one of: anthropic, openai, gemini, openrouter, claude-cli, agy-cli, codex-cli, jeo-cli, gemini-cli, opencode-cli, pi-cli, kimi-cli, ollama, llama-cpp, vllm, mock)")]
     UnsupportedProvider,
     #[error("invalid model identifier: must be 1..=128 safe characters without leading '-' or path traversal")]
     InvalidModel,
@@ -78,6 +79,7 @@ pub fn validate_router_provider_name(provider: &str) -> Result<String, RouterPol
         "gemini-cli" | "gemini_cli" => "gemini-cli",
         "opencode" | "opencode-cli" | "opencode_cli" => "opencode-cli",
         "pi" | "pi-cli" | "pi_cli" => "pi-cli",
+        "kimi" | "kimi-cli" | "kimi_cli" => "kimi-cli",
         "ollama" | "local" => "ollama",
         "llama-cpp" | "llamacpp" | "llama.cpp" | "llama_cpp" | "llama-server" => "llama-cpp",
         "vllm" | "vllm-server" | "vllm_server" => "vllm",

@@ -266,6 +266,7 @@ mod tests {
             latency_ms: Some(120),
             result_text: None,
             error_text: None,
+            error_code: None,
             confirm_question: None,
             confirm_options: Vec::new(),
             confirm_choice_index: None,
@@ -1242,8 +1243,12 @@ mod tests {
                 bge_reranker_url: "http://127.0.0.1:18019".into(),
                 config_error: None,
                 bulkhead_in_flight: false,
+                bulkhead_in_flight_count: 0,
+                bulkhead_max_in_flight: 2,
                 bulkhead_high_waiters: 0,
                 bulkhead_wait_cap_ms: 500,
+                shed_count: 0,
+                unreachable_count: 0,
                 cache_entries: 1,
                 breakers: Vec::new(),
                 recent_decisions: Vec::new(),
@@ -1576,8 +1581,12 @@ mod tests {
                 bge_reranker_url: "http://127.0.0.1:18019".into(),
                 config_error: None,
                 bulkhead_in_flight: false,
+                bulkhead_in_flight_count: 0,
+                bulkhead_max_in_flight: 2,
                 bulkhead_high_waiters: 0,
                 bulkhead_wait_cap_ms: 500,
+                shed_count: 0,
+                unreachable_count: 0,
                 cache_entries: 0,
                 breakers: Vec::new(),
                 recent_decisions: Vec::new(),
@@ -2003,7 +2012,8 @@ mod tests {
         app.apply_providers_snapshot(snap, api_providers, None);
         app.switch_view(state::TuiView::AgentsJev);
 
-        let total_rows = 7 + jeo_bot_types::API_PROVIDER_NAMES.len();
+        let oauth_count = jeo_bot_types::CliAgentKind::ALL.len();
+        let total_rows = oauth_count + jeo_bot_types::API_PROVIDER_NAMES.len();
         for (w, h) in [(80u16, 24u16), (110u16, 30u16)] {
             app.agent_cursor = 0;
             let mut seen_providers = std::collections::BTreeSet::new();
@@ -2032,8 +2042,8 @@ mod tests {
             }
         }
 
-        // Pressing Enter on available API row (openai, idx 7) emits SelectProvider without panicking.
-        app.agent_cursor = 7;
+        // Pressing Enter on available API row (openai, idx oauth_count) emits SelectProvider without panicking.
+        app.agent_cursor = oauth_count;
         let acts = app.handle_key(key(KeyCode::Enter));
         assert_eq!(
             acts,
@@ -2042,8 +2052,8 @@ mod tests {
                 model: Some("gpt-4o-mini".into()),
             }]
         );
-        // Pressing Enter on unavailable API row (anthropic, idx 8) opens ProviderConfig modal.
-        app.agent_cursor = 8;
+        // Pressing Enter on unavailable API row (anthropic, idx oauth_count + 1) opens ProviderConfig modal.
+        app.agent_cursor = oauth_count + 1;
         let acts2 = app.handle_key(key(KeyCode::Enter));
         assert!(acts2.is_empty());
         assert!(matches!(
@@ -2071,7 +2081,11 @@ mod tests {
         assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
         match &app.modal {
             state::ActiveModal::LoginMenu { items, .. } => {
-                assert_eq!(items.len(), 7 + jeo_bot_types::API_PROVIDER_NAMES.len());
+                assert_eq!(
+                    items.len(),
+                    jeo_bot_types::CliAgentKind::ALL.len()
+                        + jeo_bot_types::API_PROVIDER_NAMES.len()
+                );
                 assert!(items.iter().any(|i| i.id == "llama-cpp"));
                 assert!(items.iter().any(|i| i.id == "vllm"));
             }

@@ -219,12 +219,13 @@ pub enum CliAgentKind {
     Gemini,
     OpenCode,
     Pi,
+    Kimi,
 }
 
 impl CliAgentKind {
     pub const FIRST_CLASS: [Self; 4] = [Self::Agy, Self::Claude, Self::Codex, Self::Jeo];
 
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Agy,
         Self::Claude,
         Self::Codex,
@@ -232,6 +233,7 @@ impl CliAgentKind {
         Self::Gemini,
         Self::OpenCode,
         Self::Pi,
+        Self::Kimi,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -243,6 +245,7 @@ impl CliAgentKind {
             Self::Gemini => "gemini",
             Self::OpenCode => "opencode",
             Self::Pi => "pi",
+            Self::Kimi => "kimi",
         }
     }
 
@@ -255,6 +258,7 @@ impl CliAgentKind {
             Self::Gemini => "Gemini CLI",
             Self::OpenCode => "OpenCode CLI",
             Self::Pi => "Pi CLI",
+            Self::Kimi => "Kimi CLI",
         }
     }
 
@@ -267,6 +271,7 @@ impl CliAgentKind {
             Self::Gemini => "gemini-cli",
             Self::OpenCode => "opencode-cli",
             Self::Pi => "pi-cli",
+            Self::Kimi => "kimi-cli",
         }
     }
 
@@ -279,6 +284,7 @@ impl CliAgentKind {
             "gemini-cli" => Some(Self::Gemini),
             "opencode-cli" => Some(Self::OpenCode),
             "pi-cli" => Some(Self::Pi),
+            "kimi-cli" => Some(Self::Kimi),
             _ => None,
         }
     }
@@ -289,7 +295,7 @@ impl CliAgentKind {
             Self::Claude => Some("claude"),
             Self::Codex => Some("codex"),
             Self::OpenCode => Some("opencode"),
-            Self::Jeo | Self::Gemini | Self::Pi => None,
+            Self::Jeo | Self::Gemini | Self::Pi | Self::Kimi => None,
         }
     }
 
@@ -306,6 +312,7 @@ impl CliAgentKind {
             Self::Gemini => "gemini",
             Self::OpenCode => "opencode auth login",
             Self::Pi => "pi",
+            Self::Kimi => "kimi login",
         }
     }
 }
@@ -330,8 +337,9 @@ impl FromStr for CliAgentKind {
             "gemini" | "gemini-cli" | "gemini_cli" => Ok(Self::Gemini),
             "opencode" | "opencode-cli" | "opencode_cli" => Ok(Self::OpenCode),
             "pi" | "pi-cli" | "pi_cli" => Ok(Self::Pi),
+            "kimi" | "kimi-cli" | "kimi_cli" => Ok(Self::Kimi),
             _ => Err(
-                "invalid agent (expected: agy, claude, codex, jeo, gemini, opencode, pi)"
+                "invalid agent (expected: agy, claude, codex, jeo, gemini, opencode, pi, kimi)"
                     .to_string(),
             ),
         }

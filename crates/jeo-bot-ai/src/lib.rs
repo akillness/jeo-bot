@@ -70,6 +70,8 @@ pub enum ProviderKind {
     OpenCodeCli,
     #[serde(rename = "pi-cli")]
     PiCli,
+    #[serde(rename = "kimi-cli")]
+    KimiCli,
     OpenAi,
     Gemini,
     OpenRouter,
@@ -93,6 +95,7 @@ impl ProviderKind {
             Self::GeminiCli => "gemini-cli",
             Self::OpenCodeCli => "opencode-cli",
             Self::PiCli => "pi-cli",
+            Self::KimiCli => "kimi-cli",
             Self::OpenAi => "openai",
             Self::Gemini => "gemini",
             Self::OpenRouter => "openrouter",
@@ -112,6 +115,7 @@ impl ProviderKind {
             Self::GeminiCli => Some(CliAgentKind::Gemini),
             Self::OpenCodeCli => Some(CliAgentKind::OpenCode),
             Self::PiCli => Some(CliAgentKind::Pi),
+            Self::KimiCli => Some(CliAgentKind::Kimi),
             _ => None,
         }
     }
@@ -125,6 +129,7 @@ impl ProviderKind {
             CliAgentKind::Gemini => Self::GeminiCli,
             CliAgentKind::OpenCode => Self::OpenCodeCli,
             CliAgentKind::Pi => Self::PiCli,
+            CliAgentKind::Kimi => Self::KimiCli,
         }
     }
 }
@@ -143,6 +148,7 @@ impl FromStr for ProviderKind {
             "gemini-cli" | "gemini_cli" => Ok(Self::GeminiCli),
             "opencode" | "opencode-cli" | "opencode_cli" => Ok(Self::OpenCodeCli),
             "pi" | "pi-cli" | "pi_cli" => Ok(Self::PiCli),
+            "kimi" | "kimi-cli" | "kimi_cli" => Ok(Self::KimiCli),
             "openai" | "codex" | "openai-compat" => Ok(Self::OpenAi),
             "gemini" | "google" => Ok(Self::Gemini),
             "openrouter" => Ok(Self::OpenRouter),
@@ -154,7 +160,7 @@ impl FromStr for ProviderKind {
             "router" | "smart-router" | "auto" => Ok(Self::Router),
             other => {
                 let _ = other;
-                Err("unknown provider (expected: mock, anthropic, claude-cli, agy-cli, codex-cli, jeo-cli, gemini-cli, opencode-cli, pi-cli, openai, gemini, openrouter, ollama, llama-cpp, vllm, router)".to_string())
+                Err("unknown provider (expected: mock, anthropic, claude-cli, agy-cli, codex-cli, jeo-cli, gemini-cli, opencode-cli, pi-cli, kimi-cli, openai, gemini, openrouter, ollama, llama-cpp, vllm, router)".to_string())
             }
         }
     }
@@ -1360,6 +1366,8 @@ impl AiRouter {
             ProviderKind::PiCli => {
                 AgentLoginManager::new(self.agent_bins.clone()).execute_chat(CliAgentKind::Pi, req)
             }
+            ProviderKind::KimiCli => AgentLoginManager::new(self.agent_bins.clone())
+                .execute_chat(CliAgentKind::Kimi, req),
             ProviderKind::OpenAi => self.complete_openai(req),
             ProviderKind::Gemini => self.complete_gemini(req),
             ProviderKind::OpenRouter => self.complete_openrouter(req),
@@ -2990,6 +2998,11 @@ impl ChildGuard {
                     let _ = signal_process_group(pid, "KILL");
                     process_tree::kill_all(resolve_kill_bin(), &left);
                 }
+            }
+            #[cfg(windows)]
+            {
+                let pid = child.id();
+                process_tree::kill_tree_windows(pid);
             }
             let _ = child.kill();
             let _ = child.wait();

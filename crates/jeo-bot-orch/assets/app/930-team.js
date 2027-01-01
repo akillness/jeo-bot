@@ -640,7 +640,14 @@
     }
     const words = found[0].replace(/[\u2018\u2019]/g, "'").toLowerCase();
     const kind = AI_ERROR_KINDS.find(function (item) { return item[1].test(words); });
-    return { at: text.slice(0, found.index).replace(/ai error: $/, "").length, key: kind ? kind[0] : "errAi", ai: found[1] };
+    const aiId = found[1];
+    let key = kind ? kind[0] : "errAi";
+    if (key === "errAiKey" && ["llama-cpp", "vllm", "ollama"].indexOf(aiId) >= 0) {
+      const apiList = Array.isArray(state.apiProviders) ? state.apiProviders : [];
+      const ap = apiList.find(function (p) { return p && p.provider === aiId; });
+      if (!ap || (!ap.has_stored_key && !ap.env_key_present)) key = "errAiLocalAuth";
+    }
+    return { at: text.slice(0, found.index).replace(/ai error: $/, "").length, key: key, ai: aiId };
   }
 
   /* "codex-cli" is "OpenAI Codex", and "Codex" as long as the list of the AIs is not loaded. */
@@ -1138,6 +1145,7 @@
   function jevStatus(cfg) {
     const jev = teamUi.page.jev || {};
     if (!isJevInTeam(cfg)) return ["off", ""];
+    if (jev.busy || jev.shed) return ["ok", t("teamJevBusy")];
     if (jev.reachable === true) return ["ok", tf("teamJevWorking", { ms: Math.round(jev.latency_ms || 0) })];
     if (jev.reachable === false) return isJevSetUp() ? ["warn", t("teamJevDown")] : ["off", t("teamJevMissing")];
     return ["off", t("teamJevReady")];
@@ -1295,7 +1303,7 @@
     const cfg = teamConfig();
     const count = el("span", "group-count-pill", tf("teamMembersCount", { n: cfg.workers.length }));
     box.appendChild(cardHead(t("teamMembers"), cfg.workers.length > 0 ? count : null));
-    if (cfg.workers.length === 0) box.appendChild(el("p", "form-hint", t("teamMembersEmpty")));
+    if (cfg.workers.length === 0) box.appendChild(infoDot(t("teamMembers"), "teamMembersEmpty"));
     const list = el("div", "team-member-list");
     list.id = "team-member-list";
     box.appendChild(list);
@@ -1538,9 +1546,9 @@
     run.id = "team-run-btn";
     row.appendChild(run);
     box.appendChild(row);
-    if (!teamUi.base.enabled) box.appendChild(el("p", "form-hint", t("teamRunNeedsOn")));
-    else if (isTeamDirty()) box.appendChild(el("p", "form-hint", t("teamRunUsesSaved")));
-    if (!teamUi.page.executor_live) box.appendChild(el("p", "form-hint", t("teamRunNoEngine")));
+    if (!teamUi.base.enabled) row.appendChild(infoDot(t("teamRunButton"), "teamRunNeedsOn"));
+    else if (isTeamDirty()) row.appendChild(infoDot(t("teamRunButton"), "teamRunUsesSaved"));
+    if (!teamUi.page.executor_live) row.appendChild(infoDot(t("teamRunButton"), "teamRunNoEngine"));
     const out = el("div", "team-try-out");
     out.setAttribute("aria-live", "polite");
     if (teamUi.tryError) out.appendChild(el("div", "msg-error", teamUi.tryError));
@@ -1629,7 +1637,7 @@
   function buildTeamRules(box) {
     const cfg = teamConfig();
     box.appendChild(cardHead(t("teamRules"), null, "teamRulesHint"));
-    if (cfg.rules.length === 0) box.appendChild(el("p", "form-hint", t("teamRulesEmpty")));
+    if (cfg.rules.length === 0) box.appendChild(infoDot(t("teamRules"), "teamRulesEmpty"));
     const list = el("ol", "team-rule-list");
     cfg.rules.forEach(function (rule, at) { list.appendChild(buildRule(cfg, rule, at)); });
     if (cfg.rules.length > 0) box.appendChild(list);
@@ -1761,7 +1769,7 @@
   function buildTeamGroups(box) {
     const cfg = teamConfig();
     box.appendChild(cardHead(t("teamGroups"), null, "teamGroupsHint"));
-    if (cfg.pools.length === 0) box.appendChild(el("p", "form-hint", t("teamGroupsEmpty")));
+    if (cfg.pools.length === 0) box.appendChild(infoDot(t("teamGroups"), "teamGroupsEmpty"));
     cfg.pools.forEach(function (pool, at) { box.appendChild(buildGroup(cfg, pool, at)); });
     box.appendChild(makeButton("group-add", "btn-ghost btn-sm team-inline-btn", t("teamGroupAdd"), function () {
       let place = 0;

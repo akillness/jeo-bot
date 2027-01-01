@@ -356,12 +356,12 @@ test("a test run is marked, alone and in a group, and a real answer stays as it 
   }
   // Without an AI the way out stands beside "Details".
   const failed = page.buildTaskAnswer({ ...task, state: "failed", dry_run: false, result_text: "", error_text: "no AI is connected" });
-  assert.deepEqual(failed.all((n) => n.className === "msg-buttons")[0].children.map((n) => n.textContent), [texts.teamNoAiGo, texts.msgDetails]);
+  assert.deepEqual(failed.all((n) => n.className === "msg-buttons")[0].children.map((n) => n.textContent), [texts.teamNoAiGo, texts.steerRetry, texts.steerFallback, texts.msgDetails]);
   // Whatever else belongs to the reason stays at it.
   page.makeErrorNote = () => { const note = page.el("div", "note"); note.appendChild(page.el("details", "")); note.appendChild(page.makeButton("go", "", "Go", () => {})); return note; };
   const folded = page.buildTaskAnswer({ ...task, state: "failed", dry_run: false, result_text: "", error_text: "odd" });
   assert.deepEqual(folded.all((n) => n.className === "note")[0].children.map((n) => n.tag), ["details"]);
-  assert.deepEqual(folded.all((n) => n.className === "msg-buttons")[0].children.map((n) => n.textContent), ["Go", texts.msgDetails]);
+  assert.deepEqual(folded.all((n) => n.className === "msg-buttons")[0].children.map((n) => n.textContent), ["Go", texts.steerRetry, texts.steerFallback, texts.msgDetails]);
 
   // The host passes on the line of another bot, and nobody helped.
   const run = { id: "r", host_slug: "jeo", state: "done", dry_run: true, items: [{ state: "done", worker_slug: "ops" }], result: "[dry-run:ops] acknowledged: hello" };

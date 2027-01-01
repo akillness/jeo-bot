@@ -28,6 +28,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+/// Dedicated interactive task executor pool size (default 8 workers).
+pub const INTERACTIVE_EXECUTOR_WORKERS: usize = 8;
+/// Dedicated automation/schedule executor pool size (default 4 workers).
+pub const AUTOMATION_EXECUTOR_WORKERS: usize = 4;
+const AUTOMATION_QUEUE_CAP: usize = 64;
+
 /// Kind of the event that names why a task failed, `{"code": ..}`.
 pub const TASK_FAILURE_EVENT: &str = "failure";
 pub const DEFAULT_STALE_TASK_SECS: i64 = 120;
@@ -474,6 +480,7 @@ struct ExecutorShared {
     shutdown: AtomicBool,
     owner_pid: u32,
     executor_dry_run: bool,
+    worker_count: usize,
     in_flight: AtomicUsize,
     idle_poll_active: AtomicBool,
     pending_wake: AtomicBool,
@@ -489,10 +496,81 @@ struct ExecutorShared {
 struct ExecutorState {
     runtime_opts: BTreeMap<u64, TaskRuntimeOptions>,
     cancelled: BTreeSet<u64>,
+    paused: BTreeSet<u64>,
     /// Cancel tokens of the runs in this process.
     running: BTreeMap<u64, CancelToken>,
     #[cfg(test)]
     panic_tasks: BTreeSet<u64>,
+}
+
+type AutomationJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Dedicated bounded worker pool for background automation/schedule execution so the
+/// scheduler loop (`jbs-host-loops`) remains strictly enqueue-only and non-blocking.
+pub struct AutomationExecutor {
+    tx: Mutex<Option<mpsc::SyncSender<AutomationJob>>>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl AutomationExecutor {
+    pub fn start(worker_count: usize) -> Result<Self, std::io::Error> {
+        let count = worker_count.clamp(1, 16);
+        let (tx, rx) = mpsc::sync_channel::<AutomationJob>(AUTOMATION_QUEUE_CAP);
+        let rx = Arc::new(Mutex::new(rx));
+        let mut workers = Vec::with_capacity(count);
+        for idx in 0..count {
+            let rx_clone = Arc::clone(&rx);
+            let h = thread::Builder::new()
+                .name(format!("jeo-bot-auto-{idx}"))
+                .spawn(move || loop {
+                    let job = {
+                        let guard = rx_clone.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv()
+                    };
+                    match job {
+                        Ok(f) => {
+                            let _ = catch_unwind(AssertUnwindSafe(f));
+                        }
+                        Err(_) => break,
+                    }
+                })?;
+            workers.push(h);
+        }
+        Ok(Self {
+            tx: Mutex::new(Some(tx)),
+            workers: Mutex::new(workers),
+        })
+    }
+
+    pub fn try_enqueue(&self, job: impl FnOnce() + Send + 'static) -> bool {
+        let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref tx) = *guard else {
+            return false;
+        };
+        tx.try_send(Box::new(job)).is_ok()
+    }
+
+    pub fn shutdown_and_join(&self) {
+        {
+            let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = guard.take();
+        }
+        let handles: Vec<JoinHandle<()>> = {
+            let mut w = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *w)
+        };
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for AutomationExecutor {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.tx.lock() {
+            let _ = guard.take();
+        }
+    }
 }
 
 struct TaskLeaseGuard<'a> {
@@ -568,6 +646,23 @@ impl TaskExecutor {
             orch,
             event_tx,
             executor_dry_run,
+            INTERACTIVE_EXECUTOR_WORKERS,
+            DEFAULT_STALE_TASK_SECS,
+            Duration::from_secs(TASK_HEARTBEAT_INTERVAL_SECS),
+        )
+    }
+
+    pub fn start_with_workers(
+        orch: BotOrchestrator,
+        event_tx: Option<Sender<TaskActivityEvent>>,
+        executor_dry_run: bool,
+        worker_count: usize,
+    ) -> Result<Self, BotsError> {
+        Self::start_internal(
+            orch,
+            event_tx,
+            executor_dry_run,
+            worker_count.clamp(1, 32),
             DEFAULT_STALE_TASK_SECS,
             Duration::from_secs(TASK_HEARTBEAT_INTERVAL_SECS),
         )
@@ -585,6 +680,7 @@ impl TaskExecutor {
             orch,
             event_tx,
             executor_dry_run,
+            MAX_CONCURRENT_TASKS as usize,
             stale_task_secs,
             recovery_interval,
         )
@@ -594,6 +690,7 @@ impl TaskExecutor {
         orch: BotOrchestrator,
         event_tx: Option<Sender<TaskActivityEvent>>,
         executor_dry_run: bool,
+        worker_count: usize,
         stale_task_secs: i64,
         recovery_interval: Duration,
     ) -> Result<Self, BotsError> {
@@ -617,6 +714,7 @@ impl TaskExecutor {
             shutdown: AtomicBool::new(false),
             owner_pid: std::process::id(),
             executor_dry_run,
+            worker_count: worker_count.max(1),
             in_flight: AtomicUsize::new(0),
             idle_poll_active: AtomicBool::new(false),
             pending_wake: AtomicBool::new(false),
@@ -628,8 +726,8 @@ impl TaskExecutor {
             last_idle_checkpoint: Mutex::new(Instant::now()),
         });
 
-        let mut workers = Vec::with_capacity(MAX_CONCURRENT_TASKS as usize);
-        for idx in 0..MAX_CONCURRENT_TASKS {
+        let mut workers = Vec::with_capacity(worker_count.max(1));
+        for idx in 0..worker_count.max(1) {
             let shared_clone = Arc::clone(&shared);
             let handle = thread::Builder::new()
                 .name(format!("jeo-bot-task-{idx}"))
@@ -836,6 +934,160 @@ impl TaskExecutor {
         self.emit(TaskActivityEvent::Cancelled(cancelled.clone()));
         self.shared.cv.notify_all();
         Ok(cancelled)
+    }
+
+    /// Apply a live recovery [`jeo_bot_agent::SteerCommand`] to a task.
+    pub fn steer_task(
+        &self,
+        task_id: u64,
+        cmd: &jeo_bot_agent::SteerCommand,
+    ) -> Result<TaskRecord, BotsError> {
+        use jeo_bot_agent::SteerCommand;
+        match cmd {
+            SteerCommand::Cancel => self.cancel_task(task_id, Some("cancelled via steer")),
+            SteerCommand::ApplyOwnerDecision { choice_index, .. } => {
+                self.confirm_task(task_id, *choice_index)
+            }
+            SteerCommand::Pause => {
+                let db = self.shared.orch.home.open_db()?;
+                {
+                    let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.paused.insert(task_id);
+                    st.runtime_opts.remove(&task_id);
+                    if let Some(tok) = st.running.get(&task_id) {
+                        tok.cancel();
+                    }
+                }
+                let updated = db.pause_task_for_steer(task_id, "Task paused via steer")?;
+                self.emit(TaskActivityEvent::Cancelled(updated.clone()));
+                Ok(updated)
+            }
+            SteerCommand::Resume => {
+                let db = self.shared.orch.home.open_db()?;
+                {
+                    let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.paused.remove(&task_id);
+                    st.cancelled.remove(&task_id);
+                    st.runtime_opts.remove(&task_id);
+                }
+                let updated = db.requeue_task_for_steer(
+                    task_id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "Task resumed via steer",
+                )?;
+                self.emit(TaskActivityEvent::Updated(updated.clone()));
+                self.shared.pending_wake.store(true, Ordering::Release);
+                self.shared.cv.notify_one();
+                Ok(updated)
+            }
+            SteerCommand::SkipStep => {
+                let db = self.shared.orch.home.open_db()?;
+                {
+                    let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.paused.remove(&task_id);
+                    st.cancelled.remove(&task_id);
+                    st.runtime_opts.remove(&task_id);
+                    if let Some(tok) = st.running.get(&task_id) {
+                        tok.cancel();
+                    }
+                }
+                let updated = db.skip_task_for_steer(task_id, "Step skipped via steer")?;
+                self.emit(TaskActivityEvent::Completed(updated.clone()));
+                Ok(updated)
+            }
+            SteerCommand::Retry => {
+                let db = self.shared.orch.home.open_db()?;
+                {
+                    let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.paused.remove(&task_id);
+                    st.cancelled.remove(&task_id);
+                    st.runtime_opts.remove(&task_id);
+                }
+                let updated = db.requeue_task_for_steer(
+                    task_id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "Task retried via steer",
+                )?;
+                self.emit(TaskActivityEvent::Updated(updated.clone()));
+                self.shared.pending_wake.store(true, Ordering::Release);
+                self.shared.cv.notify_one();
+                Ok(updated)
+            }
+            SteerCommand::FallbackModel { model, provider } => {
+                let db = self.shared.orch.home.open_db()?;
+                {
+                    let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.paused.remove(&task_id);
+                    st.cancelled.remove(&task_id);
+                    st.runtime_opts.remove(&task_id);
+                }
+                let new_model = model.as_deref().map(Some);
+                let new_provider = provider.as_deref().map(Some);
+                let note = format!(
+                    "Task steered to fallback model {}",
+                    model.as_deref().unwrap_or("default")
+                );
+                let updated =
+                    db.requeue_task_for_steer(task_id, None, None, new_model, new_provider, &note)?;
+                self.emit(TaskActivityEvent::Updated(updated.clone()));
+                self.shared.pending_wake.store(true, Ordering::Release);
+                self.shared.cv.notify_one();
+                Ok(updated)
+            }
+            SteerCommand::FallbackTool { tool } => {
+                let db = self.shared.orch.home.open_db()?;
+                let existing = db
+                    .get_task(task_id)?
+                    .ok_or(BotsError::Store(StoreError::TaskNotFound(task_id)))?;
+                let mut opts = existing.execution_options.clone();
+                if let Some(ref t) = tool {
+                    if t.eq_ignore_ascii_case("readonly") || t.eq_ignore_ascii_case("dry_run") {
+                        opts.dry_run = true;
+                    }
+                }
+                {
+                    let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.paused.remove(&task_id);
+                    st.cancelled.remove(&task_id);
+                    st.runtime_opts.remove(&task_id);
+                }
+                let updated = db.requeue_task_for_steer(
+                    task_id,
+                    Some(&opts),
+                    None,
+                    None,
+                    None,
+                    "Task steered to fallback tool",
+                )?;
+                self.emit(TaskActivityEvent::Updated(updated.clone()));
+                self.shared.pending_wake.store(true, Ordering::Release);
+                self.shared.cv.notify_one();
+                Ok(updated)
+            }
+            SteerCommand::RerouteBot { bot_slug } => {
+                let _ = self.shared.orch.home.load_bot(bot_slug)?;
+                let db = self.shared.orch.home.open_db()?;
+                {
+                    let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.paused.remove(&task_id);
+                    st.cancelled.remove(&task_id);
+                    st.runtime_opts.remove(&task_id);
+                }
+                let note = format!("Task rerouted to @{bot_slug}");
+                let updated =
+                    db.requeue_task_for_steer(task_id, None, Some(bot_slug), None, None, &note)?;
+                self.emit(TaskActivityEvent::Updated(updated.clone()));
+                self.shared.pending_wake.store(true, Ordering::Release);
+                self.shared.cv.notify_one();
+                Ok(updated)
+            }
+        }
     }
 
     pub fn list_tasks(
@@ -1067,10 +1319,11 @@ fn worker_loop(shared: Arc<ExecutorShared>) {
             shared.claim_attempts.fetch_add(1, Ordering::Relaxed);
             let claimed = match shared.orch.home.open_db() {
                 Ok(db) => db
-                    .claim_next_queued_task_with_lease(
+                    .claim_next_queued_task_with_lease_limit(
                         shared.owner_pid,
                         TASK_LEASE_TTL_MS,
                         shared.executor_dry_run,
+                        shared.worker_count as u32,
                     )
                     .ok()
                     .flatten()
@@ -1249,7 +1502,7 @@ fn fail_claimed_task(
     let payload = json!({ "code": code });
     let _ = db.append_task_event(task_id, TASK_FAILURE_EVENT, None, code, Some(&payload));
     let msg = redact_secrets(message).text;
-    if let Ok(failed) = db.fail_task(task_id, &msg, elapsed_ms) {
+    if let Ok(failed) = db.fail_task_with_code(task_id, &msg, Some(code), elapsed_ms) {
         emit_shared(shared, TaskActivityEvent::Failed(failed));
     }
 }
@@ -1492,6 +1745,19 @@ fn run_claimed_task(
 
     if ask_opts.history.is_empty() {
         ask_opts.history = load_chat_history(db, &task);
+    }
+
+    // Enforce `timeout_secs` / `ask_timeout_secs` strictly via `ask_opts.ask_timeout_secs`
+    // so `AskOptions::run_control` bounds the whole answer and releases the worker slot promptly.
+    if let Some(secs) = ask_opts
+        .ask_timeout_secs
+        .or(ask_opts.timeout_secs)
+        .or(task.execution_options.ask_timeout_secs)
+        .or(task.execution_options.timeout_secs)
+    {
+        let clamped = secs.clamp(1, jeo_bot_ai::MAX_CLI_TIMEOUT_SECS);
+        ask_opts.timeout_secs = Some(ask_opts.timeout_secs.unwrap_or(clamped).min(clamped));
+        ask_opts.ask_timeout_secs = Some(clamped);
     }
 
     // A child token, so that cancelling this task does not stop other tasks that were
@@ -3022,6 +3288,7 @@ mod tests {
             shutdown: AtomicBool::new(false),
             owner_pid: std::process::id(),
             executor_dry_run: true,
+            worker_count: MAX_CONCURRENT_TASKS as usize,
             in_flight: AtomicUsize::new(0),
             idle_poll_active: AtomicBool::new(false),
             pending_wake: AtomicBool::new(false),
@@ -3128,6 +3395,7 @@ mod tests {
             shutdown: AtomicBool::new(false),
             owner_pid: std::process::id(),
             executor_dry_run: false,
+            worker_count: MAX_CONCURRENT_TASKS as usize,
             in_flight: AtomicUsize::new(0),
             idle_poll_active: AtomicBool::new(false),
             pending_wake: AtomicBool::new(false),
@@ -3269,6 +3537,7 @@ echo '{{\"result\":\"first draft answer\"}}'\n",
             shutdown: AtomicBool::new(false),
             owner_pid: std::process::id(),
             executor_dry_run: false,
+            worker_count: MAX_CONCURRENT_TASKS as usize,
             in_flight: AtomicUsize::new(0),
             idle_poll_active: AtomicBool::new(false),
             pending_wake: AtomicBool::new(false),

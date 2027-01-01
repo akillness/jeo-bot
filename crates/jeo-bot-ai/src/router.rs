@@ -284,6 +284,23 @@ pub fn default_route_for_provider(provider: &str) -> Option<ProviderRouteEntry> 
             managed_account: None,
             coding_workspace: None,
         },
+        "kimi-cli" => ProviderRouteEntry {
+            provider: "kimi-cli".to_string(),
+            model: "kimi-k2".to_string(),
+            api_key_env: None,
+            base_url: None,
+            cost_tier: CostTier::Free,
+            max_context_tokens: 128_000,
+            priority: 19,
+            enabled: true,
+            cooldown_secs: 60,
+            profiles: vec![RouterProfile::Default, RouterProfile::Coding],
+            agent: Some(CliAgentKind::Kimi),
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+        },
         "anthropic" => ProviderRouteEntry {
             provider: "anthropic".to_string(),
             model: "claude-sonnet-4-6".to_string(),
@@ -1184,7 +1201,8 @@ impl SmartRouterProvider {
                     .to_string(),
                 )
             }
-            "agy-cli" | "codex-cli" | "jeo-cli" | "gemini-cli" | "opencode-cli" | "pi-cli" => {
+            "agy-cli" | "codex-cli" | "jeo-cli" | "gemini-cli" | "opencode-cli" | "pi-cli"
+            | "kimi-cli" => {
                 let kind = CliAgentKind::from_provider_name(&route.provider)
                     .expect("known cli agent provider");
                 #[cfg(any(test, feature = "test-loopback"))]
@@ -2407,7 +2425,8 @@ impl SmartRouterProvider {
                 req.provider = Some(ProviderKind::ClaudeCli);
                 ai.complete(&req)
             }
-            "agy-cli" | "codex-cli" | "jeo-cli" | "gemini-cli" | "opencode-cli" | "pi-cli" => {
+            "agy-cli" | "codex-cli" | "jeo-cli" | "gemini-cli" | "opencode-cli" | "pi-cli"
+            | "kimi-cli" => {
                 let kind = CliAgentKind::from_provider_name(&route.provider)
                     .expect("known cli agent provider");
                 let accounts = self
@@ -2603,7 +2622,7 @@ fn task_affinity_rank(route: &ProviderRouteEntry, task: TaskKind) -> u8 {
         },
         TaskKind::Coding => match route.provider.as_str() {
             "agy-cli" | "claude-cli" | "codex-cli" | "jeo-cli" | "gemini-cli" | "opencode-cli"
-            | "pi-cli" | "anthropic" => 0,
+            | "pi-cli" | "kimi-cli" | "anthropic" => 0,
             "openai" | "openrouter" => 1,
             "gemini" | "vllm" => 2,
             "ollama" | "llama-cpp" => 3,

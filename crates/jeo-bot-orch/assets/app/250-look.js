@@ -152,6 +152,8 @@
     dom.requireConfirmLabel.textContent = t("plusAsk");
     dom.taskSearchInput.setAttribute("placeholder", t("searchPlaceholder"));
     dom.confirmSectionTitle.textContent = t("actWaits");
+    renderMascot();
+    renderTodos();
     updateSseBadge(state.sseStatus);
     updateExecutorUi();
     syncComposerRoleUi();

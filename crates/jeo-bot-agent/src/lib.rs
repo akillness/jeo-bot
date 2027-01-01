@@ -3,11 +3,13 @@
 pub mod code_search;
 pub mod cua;
 pub mod hooks;
+pub mod orchestrator;
 pub mod skill_router;
 pub mod worker_router;
 pub use code_search::*;
 pub use cua::*;
 pub use hooks::*;
+pub use orchestrator::*;
 pub use skill_router::*;
 
 use jeo_bot_jev::{jev_decide_cua_action, jev_gate_tool, JevRouter};

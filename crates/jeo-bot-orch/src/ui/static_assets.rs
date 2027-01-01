@@ -106,6 +106,31 @@ const IMAGES: &[(&str, &str, &[u8])] = &[
         WEBP,
         include_bytes!("../../assets/avatars/pixel.webp"),
     ),
+    (
+        "/assets/mascot/mascot-idle.png",
+        PNG,
+        include_bytes!("../../assets/mascot/mascot-idle.png"),
+    ),
+    (
+        "/assets/mascot/mascot-thinking.png",
+        PNG,
+        include_bytes!("../../assets/mascot/mascot-thinking.png"),
+    ),
+    (
+        "/assets/mascot/mascot-responding-1.png",
+        PNG,
+        include_bytes!("../../assets/mascot/mascot-responding-1.png"),
+    ),
+    (
+        "/assets/mascot/mascot-responding-2.png",
+        PNG,
+        include_bytes!("../../assets/mascot/mascot-responding-2.png"),
+    ),
+    (
+        "/assets/mascot/mascot-sprite-strip.png",
+        PNG,
+        include_bytes!("../../assets/mascot/mascot-sprite-strip.png"),
+    ),
 ];
 
 /// Content type and body of an embedded file, or `None` when `path` is not on the list.
@@ -228,5 +253,22 @@ mod tests {
             );
         }
         assert!(entries > 10, "{entries}");
+    }
+
+    #[test]
+    fn mascot_sprites_are_served_as_png() {
+        for name in [
+            "mascot-idle.png",
+            "mascot-thinking.png",
+            "mascot-responding-1.png",
+            "mascot-responding-2.png",
+            "mascot-sprite-strip.png",
+        ] {
+            let path = format!("/assets/mascot/{name}");
+            let (content_type, body) = lookup(&path).unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(content_type, PNG);
+            assert_eq!(&body[..8], b"\x89PNG\r\n\x1a\n", "{path}");
+        }
+        assert!(lookup("/assets/mascot/mascot-qa-preview.png").is_none());
     }
 }

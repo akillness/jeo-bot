@@ -135,6 +135,13 @@
         </div>
 
         <div class="composer-dock">
+          <div id="mascot-dock" class="mascot-dock" data-mascot-state="idle">
+            <img id="mascot-img" class="mascot-img" src="/assets/mascot/mascot-idle.png" alt="" width="40" height="40" decoding="async">
+            <div class="mascot-bubble" role="status" aria-live="polite">
+              <span id="mascot-line" class="mascot-line"></span>
+              <span id="mascot-actions" class="mascot-actions"></span>
+            </div>
+          </div>
           <div id="waiting-line" class="waiting-line" hidden>
             <span id="waiting-text" class="waiting-text" role="status"></span>
             <button id="waiting-look" class="btn btn-sm btn-confirm" type="button">Look</button>
@@ -346,6 +353,14 @@
             <span id="confirm-section-count" class="badge badge-confirm">0</span>
           </div>
           <div id="tasks-confirm-list" class="confirm-list"></div>
+        </section>
+
+        <section class="todos-section" aria-labelledby="todos-section-title">
+          <div class="todos-head">
+            <h3 id="todos-section-title" class="section-label">Todos</h3>
+            <span id="todos-section-count" class="badge badge-neutral">0</span>
+          </div>
+          <div id="todos-list" class="todos-list"></div>
         </section>
 
         <div id="task-list" class="task-rows-list" role="list"></div>

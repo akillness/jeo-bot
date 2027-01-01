@@ -488,6 +488,9 @@ mod tests {
             reachable: None,
             tier: None,
             latency_ms: None,
+            busy: false,
+            shed_count: 0,
+            unreachable_count: 0,
         };
         let mut log = TeamRouteReport {
             days: 30,

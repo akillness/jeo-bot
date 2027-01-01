@@ -124,6 +124,7 @@
       jevAsk_route_skills: "Choosing the skills",
       jevAsk_route_model: "Choosing the AI model",
       jevAsk_route_worker: "Choosing the bot in a team",
+      jevAsk_route_intent: "Routing an assistant request",
       jevAsk_rerank: "Choosing what fits from the memory",
       jevAsk_prune_context: "Leaving out old text",
       jevAsk_evaluate_run: "Judging a finished task",
@@ -486,6 +487,7 @@
       jevAsk_route_skills: "스킬 고르기",
       jevAsk_route_model: "AI 모델 고르기",
       jevAsk_route_worker: "팀에서 봇 고르기",
+      jevAsk_route_intent: "어시스턴트 요청 분류",
       jevAsk_rerank: "기억에서 맞는 내용 고르기",
       jevAsk_prune_context: "오래된 내용 덜어 내기",
       jevAsk_evaluate_run: "끝난 작업 평가하기",
@@ -908,6 +910,12 @@
     if (task.dry_run) texts.more = t("actTest");
     const row = buildActivityRow("task:" + task.id, "task-detail:" + task.id, safeStr(task.bot_slug), texts, task.state, function (button) { openInspector(task.id, button); });
     if (!isTerminalState(task.state)) row.appendChild(makeStopButton("task-cancel:", task));
+    else if (task.state === "failed" && state.isOwner) {
+      const steer = el("span", "act-steer");
+      steer.appendChild(makeButton("act-retry:" + task.id, "btn-primary btn-xs", t("steerRetry"), function () { steerTask(task.id, "retry"); }));
+      steer.appendChild(makeButton("act-fallback:" + task.id, "btn-ghost btn-xs", t("steerFallback"), function () { steerTask(task.id, "fallback_model"); }));
+      row.appendChild(steer);
+    }
     return row;
   }
 
@@ -954,8 +962,17 @@
     const team = state.filter === "team";
     const sorted = activityTasks();
     const runs = team ? teamRunList() : (state.filter === "bot" ? runsOfBot() : []);
-    const tasks = team ? [] : sorted.filter(function (task) { return matchesFilter(task) && matchesSearch(task); });
     const searching = Boolean(state.searchQuery.trim());
+    const seenPlans = new Set();
+    const tasks = team ? [] : sorted.filter(function (task) {
+      if (!matchesFilter(task) || !matchesSearch(task)) return false;
+      const del = task.execution_options && task.execution_options.delegation;
+      if (!searching && del && del.kind === "plan" && del.run_id) {
+        if (seenPlans.has(del.run_id)) return false;
+        seenPlans.add(del.run_id);
+      }
+      return true;
+    });
     const rows = tasks.map(function (task) { return { task: task, at: task.created_at }; });
     runs.filter(matchesRunSearch).forEach(function (run) {
       const at = rows.findIndex(function (row) { return row.at < run.created_at; });
@@ -1027,6 +1044,7 @@
     keepFocusIn(view, function () {
       renderTasksKpiBar();
       syncConfirmCards(dom.tasksConfirmList, renderWaits(), false);
+      renderTodos();
       renderTaskRowsOnly();
     });
   }
@@ -1294,6 +1312,7 @@
       // The skills that wait.
       loadEvolveOverview();
       loadOlderTasks();
+      loadTodos();
     },
     draw: function () { renderTaskList(); }
   };

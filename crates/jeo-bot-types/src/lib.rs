@@ -1637,6 +1637,8 @@ pub struct TaskRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_question: Option<String>,
     #[serde(default)]
     pub confirm_options: Vec<String>,

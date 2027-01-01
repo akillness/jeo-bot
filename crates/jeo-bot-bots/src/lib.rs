@@ -2,6 +2,8 @@
 
 pub mod agent_auth;
 pub use agent_auth::*;
+pub mod agent_host;
+pub use agent_host::*;
 pub mod channels;
 pub use channels::*;
 mod chat_history;
@@ -43,9 +45,10 @@ use chrono::{DateTime, TimeZone, Utc};
 use jeo_bot_agent::hooks::SkillOutcomeHook;
 pub use jeo_bot_agent::{
     assemble_secretary_prompt_with_budget, assemble_secretary_prompt_with_kg,
-    assemble_secretary_prompt_with_kg_and_blocked_skills, estimate_tokens, AgentError,
-    CuaActionRequest, CuaActionVerdict, CuaExecutionPipeline, CuaGateStage, HookPipeline,
-    LoopGuard, PromptAssemblyContext, ToolGate, TurnHookEvent, TurnHookPhase, TurnRuntimeGuard,
+    assemble_secretary_prompt_with_kg_and_blocked_skills, estimate_tokens, AgentDispatchRequest,
+    AgentError, AgentTelemetryEvent, CuaActionRequest, CuaActionVerdict, CuaExecutionPipeline,
+    CuaGateStage, HookPipeline, LoopGuard, PromptAssemblyContext, SteerCommand,
+    StepTelemetryPublisher, ToolGate, TurnHookEvent, TurnHookPhase, TurnRuntimeGuard,
     DEFAULT_MAX_REPEATS,
 };
 pub use jeo_bot_ai::{
@@ -55,6 +58,7 @@ pub use jeo_bot_ai::{
 };
 use jeo_bot_ai::{AiError, AiRouter, ChatRequest, ChatResponse};
 pub use jeo_bot_ai::{CancelToken, RunControl};
+pub use jeo_bot_jev::IntentCapability;
 pub use jeo_bot_jev::{
     CompressedCommandOutput, IdleP2EvalOutcome, IdleP2EvalRunner, IdleP2EvalSnapshot,
     JevRouterStatusSnapshot, OutputCompressor, RawCommandOutput,
@@ -2506,7 +2510,7 @@ impl BotOrchestrator {
             let _ = db.set_pending_due_at(&deferred.id, due_iso.as_deref());
         }
 
-        let mut runs = Vec::new();
+        let mut jobs_to_run = Vec::new();
         let mut loop_guard = LoopGuard::new(plan.run.len().max(1) as u32, DEFAULT_MAX_REPEATS);
         for job in &plan.run {
             let Some(candidate_rule) = by_id.get(&job.id) else {
@@ -2523,130 +2527,166 @@ impl BotOrchestrator {
                 skipped_leased += 1;
                 continue;
             }
-            // M5: atomically claim + re-verify enabled state under BEGIN IMMEDIATE and hold lease until commit.
-            let Some(rule) =
-                db.claim_schedule_rule_for_tick(&job.id, now_ms_u as i64, 10 * 60 * 1_000)?
-            else {
-                skipped_leased += 1;
-                continue;
-            };
-            let lease_key = format!("auto:{}", rule.id);
-            let _lease = LeaseGuard::new(&db, lease_key);
-            let still_due =
-                match_rule_due(&rule, now, now_ms_u).is_some() || rule.pending_due_at.is_some();
-            if !still_due {
-                skipped_leased += 1;
-                continue;
-            }
-            let matched_due_at = Utc
-                .timestamp_millis_opt(job.due_ms as i64)
-                .single()
-                .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-                .unwrap_or_else(now_iso);
+            jobs_to_run.push(job.clone());
+        }
+        drop(db);
 
-            let mut asks = None;
-            let res = self.ask_or_wait(&rule.slug, &rule.prompt, opts, &mut asks);
-            match res {
-                Ok(mut resp) => {
-                    if let Some(task) = asks {
-                        resp.text = format!("{ASKS_WITH_TASK}{task} asks for your OK first.");
-                    }
-                    let quiet = is_quiet_reply(&resp.text);
-                    let hash = if quiet {
-                        rule.last_output_hash.clone().unwrap_or_default()
-                    } else {
-                        hash_normalized_output(&resp.text)
-                    };
-                    let (mut delivered, mut delivery_status) = should_deliver(
-                        rule.delivery_mode,
-                        &resp.text,
-                        &hash,
-                        rule.last_output_hash.as_deref(),
-                        false,
-                    );
-                    if delivered
-                        && matches!(
-                            rule.delivery_mode,
-                            DeliveryMode::Discord | DeliveryMode::Slack
-                        )
-                    {
-                        let mode_kind = match rule.delivery_mode {
-                            DeliveryMode::Discord => ChannelKind::Discord,
-                            DeliveryMode::Slack => ChannelKind::Slack,
-                            _ => unreachable!(),
+        let outcomes: Vec<(bool, Option<ScheduleRun>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = jobs_to_run
+                .into_iter()
+                .map(|job| {
+                    let opts_clone = opts.clone();
+                    scope.spawn(move || -> (bool, Option<ScheduleRun>) {
+                        let Ok(tdb) = self.home.open_db() else {
+                            return (true, None);
                         };
-                        if let Some(target) = &rule.delivery_target {
-                            let transport = ChannelTransport::production();
-                            if let Err(err) = self.deliver_scheduled_channel(
-                                mode_kind,
-                                target,
-                                &resp.text,
-                                opts.dry_run,
-                                &transport,
-                            ) {
-                                delivered = false;
-                                delivery_status = "channel_error";
-                                let _ = db.append_audit_event(
-                                    "schedule",
-                                    "channel_delivery_error",
-                                    Some(&rule.slug),
-                                    None,
-                                    json!({ "rule_id": rule.id, "target": target, "error": err.to_string() }),
-                                );
-                            }
-                        } else {
-                            delivered = false;
-                            delivery_status = "missing_channel_target";
+                        // M5: atomically claim + re-verify enabled state under BEGIN IMMEDIATE and hold lease until commit.
+                        let Ok(Some(rule)) = tdb.claim_schedule_rule_for_tick(
+                            &job.id,
+                            now_ms_u as i64,
+                            10 * 60 * 1_000,
+                        ) else {
+                            return (true, None);
+                        };
+                        let lease_key = format!("auto:{}", rule.id);
+                        let _lease = LeaseGuard::new(&tdb, lease_key);
+                        let still_due = match_rule_due(&rule, now, now_ms_u).is_some()
+                            || rule.pending_due_at.is_some();
+                        if !still_due {
+                            return (true, None);
                         }
-                    }
-                    let status = match asks {
-                        Some(_) => TaskState::NeedsConfirm.as_str(),
-                        None if quiet => "quiet",
-                        None => "ok",
-                    };
-                    let disable_after = rule.schedule_kind == ScheduleKind::Once;
-                    let pause_reason = if disable_after {
-                        Some("completed_once")
-                    } else {
-                        None
-                    };
-                    let mut run = db.record_schedule_run_success(
-                        &rule.id,
-                        &rule.slug,
-                        status,
-                        &resp.text,
-                        &hash,
-                        delivered,
-                        delivery_status,
-                        &matched_due_at,
-                        disable_after,
-                        pause_reason,
-                    )?;
-                    run.router_trace = resp.router_trace;
-                    runs.push(run);
-                }
-                Err(BotsError::Ai(AiError::Cancelled { .. })) => {
-                    // The host is stopping. The job was not done, so it stays due.
-                    db.set_pending_due_at(&rule.id, Some(&matched_due_at))?;
-                    break;
-                }
-                Err(err) => {
-                    let trans = transition_after_failure(
-                        rule.schedule_kind,
-                        rule.consecutive_failures,
-                        rule.max_failures,
-                        rule.pause_reason.as_deref(),
-                    );
-                    runs.push(db.record_schedule_run_failure(
-                        &rule.id,
-                        &rule.slug,
-                        &err.to_string(),
-                        &matched_due_at,
-                        trans.consecutive_failures,
-                        trans.enabled,
-                        trans.pause_reason.as_deref(),
-                    )?);
-                }
+                        let matched_due_at = Utc
+                            .timestamp_millis_opt(job.due_ms as i64)
+                            .single()
+                            .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                            .unwrap_or_else(now_iso);
+
+                        let mut asks = None;
+                        let res = self.ask_or_wait(&rule.slug, &rule.prompt, &opts_clone, &mut asks);
+                        match res {
+                            Ok(mut resp) => {
+                                if let Some(task) = asks {
+                                    resp.text = format!("{ASKS_WITH_TASK}{task} asks for your OK first.");
+                                }
+                                let quiet = is_quiet_reply(&resp.text);
+                                let hash = if quiet {
+                                    rule.last_output_hash.clone().unwrap_or_default()
+                                } else {
+                                    hash_normalized_output(&resp.text)
+                                };
+                                let (mut delivered, mut delivery_status) = should_deliver(
+                                    rule.delivery_mode,
+                                    &resp.text,
+                                    &hash,
+                                    rule.last_output_hash.as_deref(),
+                                    false,
+                                );
+                                if delivered
+                                    && matches!(
+                                        rule.delivery_mode,
+                                        DeliveryMode::Discord | DeliveryMode::Slack
+                                    )
+                                {
+                                    let mode_kind = match rule.delivery_mode {
+                                        DeliveryMode::Discord => ChannelKind::Discord,
+                                        DeliveryMode::Slack => ChannelKind::Slack,
+                                        _ => unreachable!(),
+                                    };
+                                    if let Some(target) = &rule.delivery_target {
+                                        let transport = ChannelTransport::production();
+                                        if let Err(err) = self.deliver_scheduled_channel(
+                                            mode_kind,
+                                            target,
+                                            &resp.text,
+                                            opts_clone.dry_run,
+                                            &transport,
+                                        ) {
+                                            delivered = false;
+                                            delivery_status = "channel_error";
+                                            let _ = tdb.append_audit_event(
+                                                "schedule",
+                                                "channel_delivery_error",
+                                                Some(&rule.slug),
+                                                None,
+                                                json!({ "rule_id": rule.id, "target": target, "error": err.to_string() }),
+                                            );
+                                        }
+                                    } else {
+                                        delivered = false;
+                                        delivery_status = "missing_channel_target";
+                                    }
+                                }
+                                let status = match asks {
+                                    Some(_) => TaskState::NeedsConfirm.as_str(),
+                                    None if quiet => "quiet",
+                                    None => "ok",
+                                };
+                                let disable_after = rule.schedule_kind == ScheduleKind::Once;
+                                let pause_reason = if disable_after {
+                                    Some("completed_once")
+                                } else {
+                                    None
+                                };
+                                match tdb.record_schedule_run_success(
+                                    &rule.id,
+                                    &rule.slug,
+                                    status,
+                                    &resp.text,
+                                    &hash,
+                                    delivered,
+                                    delivery_status,
+                                    &matched_due_at,
+                                    disable_after,
+                                    pause_reason,
+                                ) {
+                                    Ok(mut run) => {
+                                        run.router_trace = resp.router_trace;
+                                        (false, Some(run))
+                                    }
+                                    Err(_) => (true, None),
+                                }
+                            }
+                            Err(BotsError::Ai(AiError::Cancelled { .. })) => {
+                                let _ = tdb.set_pending_due_at(&rule.id, Some(&matched_due_at));
+                                (false, None)
+                            }
+                            Err(err) => {
+                                let trans = transition_after_failure(
+                                    rule.schedule_kind,
+                                    rule.consecutive_failures,
+                                    rule.max_failures,
+                                    rule.pause_reason.as_deref(),
+                                );
+                                let run = tdb
+                                    .record_schedule_run_failure(
+                                        &rule.id,
+                                        &rule.slug,
+                                        &err.to_string(),
+                                        &matched_due_at,
+                                        trans.consecutive_failures,
+                                        trans.enabled,
+                                        trans.pause_reason.as_deref(),
+                                    )
+                                    .ok();
+                                (false, run)
+                            }
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or((true, None)))
+                .collect()
+        });
+
+        let mut runs = Vec::new();
+        for (skipped, run_opt) in outcomes {
+            if skipped {
+                skipped_leased += 1;
+            }
+            if let Some(r) = run_opt {
+                runs.push(r);
             }
         }
 

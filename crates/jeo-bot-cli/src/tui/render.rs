@@ -328,12 +328,27 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             row(truncate_width(&mode, room), counts(), None)
         });
 
+    let mascot_glyph = if app.counts.needs_confirm > 0 {
+        ("🦞 !", Color::Yellow)
+    } else if app.counts.running > 0 {
+        ("🦞 ⠋", Color::LightRed)
+    } else if app.counts.failed > 0 {
+        ("🦞 ×", Color::Red)
+    } else {
+        ("🦞 ●", Color::LightRed)
+    };
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::DarkGray))
         .title_top(Line::from(vec![
             Span::styled(" JeoBts ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("{} ", mascot_glyph.0),
+                Style::default()
+                    .fg(mascot_glyph.1)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 format!("({}) ", app.thinking_source),
                 Style::default().fg(Color::DarkGray),
@@ -823,10 +838,10 @@ fn draw_tasks_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         filter_spans.push(Span::raw(" "));
     }
     let hint = match (app.lang, compact) {
-        (TuiLang::Ko, true) => "[f]필터 [1-3]승인 [x]취소 [r]갱신",
-        (TuiLang::Ko, false) => "[f] 필터  [1/2/3] 답하기  [x] 취소  [r] 새로고침",
-        (TuiLang::En, true) => "[f]Filter [1-3]OK [x]Cancel [r]Ref",
-        (TuiLang::En, false) => "[f] Filter  [1/2/3] Answer  [x] Cancel  [r] Refresh",
+        (TuiLang::Ko, true) => "[r]갱신 [F]대체 [s]스킵 [p]정지 [x]취소",
+        (TuiLang::Ko, false) => "[f]필터 [1-3]승인 [r]재시도 [F]대체 [s]건너뜀 [p]일시정지 [x]취소",
+        (TuiLang::En, true) => "[r]Retry [F]Fall [s]Skip [p]Pause [x]Cancel [f]Flt",
+        (TuiLang::En, false) => "[f]Filter [1-3]OK [r]Retry [F]Fallback [s]Skip [p]Pause [x]Cancel",
     };
     filter_spans.push(Span::styled(hint, Style::default().fg(Color::DarkGray)));
     let filter_bar = Paragraph::new(Line::from(filter_spans)).block(
@@ -1422,13 +1437,13 @@ fn draw_cua_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let c = &ov.cua;
     let state_txt = if c.enabled {
         app.lang.pick(
-            "On. Every request passes the risk rules, the guard against repeating and the receipt log. This version has no driver, so nothing is clicked.",
-            "켜짐. 모든 요청은 위험 규칙, 반복 방지, 영수증 기록을 거칩니다. 이 버전에는 조작 기능이 없어 실제로 클릭하지는 않습니다.",
+            "ON · Policy gate active (driver pending Stage 2)",
+            "켜짐 · 정책 검사 활성 (드라이버 2단계 예정)",
         )
     } else {
         app.lang.pick(
-            "Off. Bots cannot use a browser or your screen. This version has no driver for them.",
-            "꺼짐. 봇은 브라우저나 화면을 쓸 수 없습니다. 이 버전에는 조작 기능이 없습니다.",
+            "OFF · Browser/screen blocked",
+            "꺼짐 · 브라우저/화면 차단됨",
         )
     };
     let cov = c

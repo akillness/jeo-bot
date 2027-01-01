@@ -501,6 +501,7 @@ struct RuntimeIngressConfig {
     max_conns: usize,
     max_proxy_conns: usize,
     max_sse_conns: usize,
+    #[allow(dead_code)]
     sse_poll_interval: Duration,
     sse_ping_interval: Duration,
     ui: Option<Arc<ui::UiServerState>>,

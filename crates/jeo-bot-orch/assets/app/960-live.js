@@ -17,6 +17,7 @@
       if (payload.task) upsertTask(payload.task);
       if (payload.task && payload.event) appendTaskEvent(payload.task.id, payload.event);
       applyCounts(payload.counts);
+      syncMascotFromTasks();
       scheduleRender({
         sidebar: true,
         topbar: true,
@@ -56,6 +57,10 @@
     if (eventName === "ping") {
       // Somebody is being asked right now: that answer says more.
       if (state.sseStatus !== "live" && !net.asking) endLoss("live");
+      return;
+    }
+    if (eventName.indexOf("agent_") === 0 || eventName === "todo_update") {
+      handleAgentSseEvent(eventName, payload);
     }
   }
 
@@ -239,7 +244,9 @@
       endLoss("live");
     });
 
-    ["snapshot", "task_update", "needs_confirm", "bot_update", "orch_update", "evolve_update", "ping"].forEach(function (evtName) {
+    ["snapshot", "task_update", "needs_confirm", "bot_update", "orch_update", "evolve_update", "ping",
+      "agent_step_started", "agent_step_progress", "agent_tool_call", "agent_blocked", "agent_recovery_applied",
+      "agent_heartbeat", "agent_completed", "todo_update"].forEach(function (evtName) {
       source.addEventListener(evtName, function (e) {
         if (state.sseSource !== source) return;
         markSseActivity();
@@ -387,6 +394,11 @@
     if (state.sseRetryTimer !== null) { window.clearTimeout(state.sseRetryTimer); state.sseRetryTimer = null; }
     loseConnection();
     const hadToken = Boolean(readCsrfToken());
+    if (!hadToken) {
+      endLoss("auth");
+      askToSignIn(false);
+      return;
+    }
     const res = await askState();
     if (!res) return;
     // A cookie without a token for changes is of no use either.
@@ -405,6 +417,8 @@
     openFirstPlace();
     // So that the settings and the page of the team are complete when they are opened.
     loadTeam();
+    loadTodos();
+    syncMascotFromTasks();
     if (isPage("hosting") || isPage("channels")) loadHosting();
     if (state.sessionFilter === "archived") loadArchivedSessions();
   }

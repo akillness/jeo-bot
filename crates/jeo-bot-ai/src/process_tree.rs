@@ -58,6 +58,29 @@ pub(crate) fn kill_all(kill_bin: &str, pids: &[u32]) {
         .status();
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn taskkill_args(pid: u32) -> [String; 4] {
+    [
+        "/T".to_string(),
+        "/F".to_string(),
+        "/PID".to_string(),
+        pid.to_string(),
+    ]
+}
+
+#[cfg(windows)]
+pub(crate) fn kill_tree_windows(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let _ = Command::new("taskkill")
+        .args(taskkill_args(pid))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 fn below(root: u32, all: &[Process]) -> Vec<Process> {
     let mut found: Vec<Process> = Vec::new();
     let mut parents = BTreeSet::from([root]);
@@ -125,5 +148,10 @@ mod tests {
         let pids: Vec<u32> = below(50, &all).iter().map(|p| p.pid).collect();
         assert_eq!(pids, [60, 61]);
         assert!(below(70, &all).is_empty());
+    }
+
+    #[test]
+    fn windows_taskkill_args_target_full_tree_forcefully() {
+        assert_eq!(taskkill_args(4242), ["/T", "/F", "/PID", "4242"]);
     }
 }
