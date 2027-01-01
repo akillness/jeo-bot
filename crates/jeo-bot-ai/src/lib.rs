@@ -4,7 +4,6 @@ pub mod cli_agents;
 mod control;
 mod history;
 pub mod orca_bridge;
-#[cfg(unix)]
 mod process_tree;
 pub mod router;
 mod toolless;
