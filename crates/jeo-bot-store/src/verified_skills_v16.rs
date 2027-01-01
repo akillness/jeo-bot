@@ -891,7 +891,7 @@ mod tests {
                 .query_row("PRAGMA user_version;", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(ver, SCHEMA_VERSION);
-            assert_eq!(SCHEMA_VERSION, 17);
+            assert_eq!(SCHEMA_VERSION, 18);
             let runs: i64 = reopened
                 .conn
                 .query_row(

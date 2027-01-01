@@ -1,0 +1,183 @@
+/* Phase S4-D Delta Approval Cards, Trust Ladder (L0-L3), Companion Preferences & Mascot Popover */
+.s4d-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.s4d-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.s4d-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.s4d-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.s4d-field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.s4d-field-lbl {
+  color: var(--muted);
+}
+
+.s4d-input,
+.s4d-select {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.s4d-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.s4d-row-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.s4d-meta {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.s4d-subhead {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.s4d-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.delta-card,
+.delta-inline {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+
+.delta-intent {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.delta-preview {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.delta-why {
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.delta-tech {
+  font-size: 12px;
+}
+
+.s4d-blast-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+}
+
+.s4d-blast-low {
+  color: var(--ok, #16a34a);
+}
+
+.s4d-blast-med {
+  color: var(--warn, #d97706);
+}
+
+.s4d-blast-high {
+  color: var(--err, #dc2626);
+  border-color: var(--err, #dc2626);
+}
+
+.s4d-receipt-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.mascot-bubble {
+  cursor: pointer;
+}
+
+.mascot-brief-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  margin-bottom: 6px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-elevated, var(--bg-surface));
+  font-size: 12px;
+}
+
+.s4d-brief-head {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.mascot-dock[data-mascot-state="listening"] .mascot-bubble,
+.mascot-dock[data-mascot-state="tip"] .mascot-bubble {
+  border-color: var(--accent);
+}
+
+.mascot-dock[data-mascot-state="celebrating"] .mascot-bubble {
+  border-color: var(--ok, var(--accent));
+}

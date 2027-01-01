@@ -8,6 +8,9 @@
       mascotDone: "Done",
       mascotAlert: "Action needed",
       mascotBlocked: "Waiting · confirm needed",
+      mascotListening: "Listening quietly…",
+      mascotCelebrating: "Nice milestone!",
+      mascotTip: "Quick tip ready",
       steerRetry: "Retry",
       steerFallback: "Fallback",
       steerSkip: "Skip",
@@ -34,6 +37,9 @@
       mascotDone: "완료",
       mascotAlert: "조치 필요",
       mascotBlocked: "확인 필요",
+      mascotListening: "조용히 듣고 있어요…",
+      mascotCelebrating: "잘 마쳤어요!",
+      mascotTip: "도움이 될 팁이 있어요",
       steerRetry: "다시 시도",
       steerFallback: "대체 모델",
       steerSkip: "건너뛰기",
@@ -95,10 +101,36 @@
     dom.mascotDock.setAttribute("data-mascot-state", mascotUi.mode);
     const nextSrc = mascotFrameFor(mascotUi.mode);
     if (dom.mascotImg.getAttribute("src") !== nextSrc) dom.mascotImg.setAttribute("src", nextSrc);
-    const text = mascotUi.line || t(mascotUi.mode === "alert" ? "mascotAlert" : (mascotUi.mode === "done" ? "mascotDone" : (mascotUi.mode === "thinking" ? "mascotThinking" : (mascotUi.mode === "responding" ? "mascotResponding" : "mascotIdle"))));
+    const text = mascotUi.line || t(
+      mascotUi.mode === "alert" ? "mascotAlert"
+        : (mascotUi.mode === "done" ? "mascotDone"
+          : (mascotUi.mode === "thinking" ? "mascotThinking"
+            : (mascotUi.mode === "responding" ? "mascotResponding"
+              : (mascotUi.mode === "listening" ? "mascotListening"
+                : (mascotUi.mode === "celebrating" ? "mascotCelebrating"
+                  : (mascotUi.mode === "tip" ? "mascotTip" : "mascotIdle"))))))
+    );
     if (dom.mascotLine.textContent !== text) dom.mascotLine.textContent = text;
     clearNode(dom.mascotActions);
     const target = mascotUi.target;
+    if (dom.mascotBubble && !dom.mascotBubble.getAttribute("data-s4d-bound")) {
+      dom.mascotBubble.setAttribute("data-s4d-bound", "1");
+      const toggleBrief = function () {
+        s4dUi.briefOpen = !s4dUi.briefOpen;
+        if (s4dUi.briefOpen) loadMascotBrief();
+        else renderMascotBriefPopover();
+      };
+      dom.mascotBubble.addEventListener("click", function (ev) {
+        if (ev.target && ev.target.closest && ev.target.closest("button")) return;
+        toggleBrief();
+      });
+      dom.mascotBubble.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          toggleBrief();
+        }
+      });
+    }
     if (mascotUi.mode !== "alert" || !state.isOwner || !target) return;
     const actions = target.kind === "agent"
       ? [["retry", "steerRetry"], ["fallback_model", "steerFallback"], ["skip_step", "steerSkip"], ["cancel", "steerCancel"]]
@@ -114,7 +146,7 @@
   }
 
   function setMascot(mode, line, target) {
-    const nextMode = ["idle", "thinking", "responding", "alert", "done"].indexOf(mode) >= 0 ? mode : "idle";
+    const nextMode = ["idle", "listening", "celebrating", "tip", "thinking", "responding", "alert", "done"].indexOf(mode) >= 0 ? mode : "idle";
     mascotUi.mode = nextMode;
     mascotUi.line = safeStr(line);
     mascotUi.target = target || null;

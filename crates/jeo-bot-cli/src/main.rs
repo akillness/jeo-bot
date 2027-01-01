@@ -10,6 +10,7 @@ mod mobile;
 mod provider;
 mod s4a;
 mod s4b;
+mod s4d;
 mod stage3;
 mod superagent;
 mod team;
@@ -500,6 +501,8 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
         "central" => s4a::run_central(&home, rest),
         "verified-skills" => s4b::run_verified_skills(&home, rest),
         "link" => link_cmd::run_link(&home, rest),
+        "trust" => s4d::run_trust(&home, rest),
+        "companion" => s4d::run_companion(&home, rest),
         "orch" => handle_orch(&home, rest),
         "ui" => {
             validate_flags(

@@ -95,6 +95,13 @@ use crate::task_fsm::{
     is_terminal_state, is_valid_confirm_choice, TransitionDecision, MAX_CONCURRENT_TASKS,
     MAX_CONFIRM_OPTIONS, MAX_TASK_QUEUE_DEPTH, MAX_TASK_TITLE_CHARS,
 };
+use crate::trust_ladder::{
+    approval_guard_ms_for_blast, can_trust_level_transition, demote_trust_level_on_incident,
+    is_hard_gate_action_class, is_hard_gate_trust_level, next_trust_level_after_clean_approval,
+    BlastRadius, CompanionPreferencesInput, TrustLevel, HIGH_BLAST_APPROVAL_GUARD_MS,
+    MAX_CALLSIGN_CHARS, MAX_TRUST_PROFILE_SCOPE_CHARS, MIN_APPROVAL_GUARD_MS,
+    MIN_CONSECUTIVE_CLEAN_APPROVALS,
+};
 use crate::verified_skill_contract::{
     can_promote_verified_skill_to_central, can_verified_skill_transition,
     is_terminal_verified_skill_state, should_quarantine_for_skill_debt, VerifiedSkillState,
@@ -735,6 +742,37 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         crate_name: "pc_link_fsm".to_string(),
         passed: pc_link_ok,
         detail: "PC companion device/job FSMs, strict permissions, URL & pair-code bounds"
+            .to_string(),
+    });
+
+    // 19. trust_ladder_fsm
+    let trust_ladder_ok = MIN_CONSECUTIVE_CLEAN_APPROVALS == 5
+        && MIN_APPROVAL_GUARD_MS == 400
+        && HIGH_BLAST_APPROVAL_GUARD_MS == 1200
+        && MAX_TRUST_PROFILE_SCOPE_CHARS == 120
+        && MAX_CALLSIGN_CHARS == 40
+        && is_hard_gate_trust_level(TrustLevel::L3HardGate)
+        && !is_hard_gate_trust_level(TrustLevel::L2RoutineAutonomous)
+        && is_hard_gate_action_class("file_delete")
+        && is_hard_gate_action_class("prod_push")
+        && can_trust_level_transition(TrustLevel::L0PreviewOnly, TrustLevel::L2RoutineAutonomous)
+        && !can_trust_level_transition(TrustLevel::L3HardGate, TrustLevel::L0PreviewOnly)
+        && approval_guard_ms_for_blast(BlastRadius::Low) == 400
+        && approval_guard_ms_for_blast(BlastRadius::High) == 1200
+        && next_trust_level_after_clean_approval(TrustLevel::L1SafeReadAuto, true, false, 5, 0)
+            == TrustLevel::L2RoutineAutonomous
+        && next_trust_level_after_clean_approval(TrustLevel::L3HardGate, true, true, 100, 0)
+            == TrustLevel::L3HardGate
+        && demote_trust_level_on_incident(TrustLevel::L2RoutineAutonomous, false)
+            == TrustLevel::L0PreviewOnly
+        && CompanionPreferencesInput::from_strict_json(
+            r#"{"display_callsign":"x","tone_style":"","quiet_hours_json":"{}","briefing_cadence_json":"{}","mascot_proactive_tips":true}"#,
+        )
+        .is_err();
+    checks.push(PolicyCheckResult {
+        crate_name: "trust_ladder_fsm".to_string(),
+        passed: trust_ladder_ok,
+        detail: "L0-L3 progressive trust ladder, permanent L3 hard-gate, anti-misclick guard, strict companion prefs"
             .to_string(),
     });
 

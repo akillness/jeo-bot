@@ -276,6 +276,7 @@
       text.appendChild(el("div", "confirm-context", about));
     }
     card.appendChild(text);
+    appendDeltaCardDetails(text, task);
     appendTeamBrief(text, task);
 
     const choices = el("div", "confirm-choices");

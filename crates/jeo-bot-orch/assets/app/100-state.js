@@ -180,6 +180,8 @@
     detailContent: byId("detail-content"),
     mascotDock: byId("mascot-dock"),
     mascotImg: byId("mascot-img"),
+    mascotBubble: byId("mascot-bubble"),
+    mascotBriefPopover: byId("mascot-brief-popover"),
     mascotLine: byId("mascot-line"),
     mascotActions: byId("mascot-actions"),
     todosSectionTitle: byId("todos-section-title"),
@@ -192,7 +194,8 @@
     pluginsSandboxDrawer: byId("plugins-sandbox-drawer"),
     s4aIntelPanel: byId("s4a-intel-panel"),
     s4bSkillsPanel: byId("s4b-skills-panel"),
-    pcLinkPanel: byId("pc-link-panel")
+    pcLinkPanel: byId("pc-link-panel"),
+    s4dCompanionPanel: byId("s4d-companion-panel")
   };
 
   function t(key) {

@@ -51,8 +51,9 @@ use chrono::{DateTime, TimeZone, Utc};
 use jeo_bot_agent::hooks::SkillOutcomeHook;
 pub use jeo_bot_agent::{
     assemble_secretary_prompt_with_budget, assemble_secretary_prompt_with_central_skills,
-    assemble_secretary_prompt_with_kg, assemble_secretary_prompt_with_kg_and_blocked_skills,
-    assemble_secretary_prompt_with_tiers, distill_verified_trajectories, estimate_tokens,
+    assemble_secretary_prompt_with_companion, assemble_secretary_prompt_with_kg,
+    assemble_secretary_prompt_with_kg_and_blocked_skills, assemble_secretary_prompt_with_tiers,
+    distill_verified_trajectories, estimate_tokens, format_companion_prefs_prompt_block,
     AgentDispatchRequest, AgentError, AgentTelemetryEvent, CuaActionRequest, CuaActionVerdict,
     CuaExecutionPipeline, CuaGateStage, DistillOutcome, DistillRequest, HookPipeline, LoopGuard,
     PromptAssemblyContext, SteerCommand, StepTelemetryPublisher, ToolGate, TurnHookEvent,
@@ -1290,7 +1291,12 @@ impl BotOrchestrator {
             .into_iter()
             .map(|c| (c.skill_slug, c.skill_toon))
             .collect();
-        let assembled = assemble_secretary_prompt_with_central_skills(
+        let companion_block = self.home.open_db().ok().and_then(|db| {
+            db.get_companion_preferences().ok().map(|p| {
+                format_companion_prefs_prompt_block(p.display_callsign.as_deref(), &p.tone_style)
+            })
+        });
+        let assembled = assemble_secretary_prompt_with_companion(
             &self.home,
             &bot,
             PromptAssemblyContext {
@@ -1305,6 +1311,7 @@ impl BotOrchestrator {
             tier2_core_blocks.as_deref(),
             tier3_central_block.as_deref(),
             (!central_verified_skills.is_empty()).then_some(central_verified_skills.as_slice()),
+            companion_block.as_deref(),
         )?;
         let effective_role = opts.role.or(bot.role);
         let explicit_agent = opts.agent.or(bot.agent);
@@ -2954,6 +2961,10 @@ impl BotOrchestrator {
             if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
                 let _ = db.forget_pc_companion_data_matching(&raw_norm)?;
             }
+            let _ = db.forget_trust_and_companion_matching(&entry.normalized_key)?;
+            if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
+                let _ = db.forget_trust_and_companion_matching(&raw_norm)?;
+            }
             self.home
                 .record_forgotten_tombstone(&entry.bot_slug, &entry.normalized_key)?;
             if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
@@ -3033,6 +3044,10 @@ impl BotOrchestrator {
         if !raw_norm.is_empty() && raw_norm != norm_key {
             let _ = db.forget_pc_companion_data_matching(&raw_norm)?;
         }
+        let _ = db.forget_trust_and_companion_matching(&norm_key)?;
+        if !raw_norm.is_empty() && raw_norm != norm_key {
+            let _ = db.forget_trust_and_companion_matching(&raw_norm)?;
+        }
         self.home.record_forgotten_tombstone(&slug, &norm_key)?;
         if !raw_norm.is_empty() && raw_norm != norm_key {
             self.home.record_forgotten_tombstone(&slug, &raw_norm)?;
@@ -3087,6 +3102,7 @@ impl BotOrchestrator {
         db.forget_subagent_traces_for_bot(slug, &norm_key)?;
         db.forget_verified_skill_contracts_for_bot(slug, &norm_key)?;
         let _ = db.forget_pc_companion_data_matching(&norm_key)?;
+        let _ = db.forget_trust_and_companion_matching(&norm_key)?;
         self.home.record_forgotten_tombstone(slug, &norm_key)?;
         self.home.remove_memory_lines_matching(slug, &norm_key)?;
         db.clear_pending_kg_forget(&pending_key)?;

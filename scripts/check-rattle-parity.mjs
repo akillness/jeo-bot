@@ -27,6 +27,7 @@ const RATTLE_CRATES = [
   "promotion_gate_fsm",
   "verified_skill_fsm",
   "pc_link_fsm",
+  "trust_ladder_fsm",
 ];
 
 function read(rel) {
@@ -396,6 +397,28 @@ const constantChecks = [
   ["crates/jeo-bot-policy/src/pc_boundary.rs", "pub fn can_pc_job_transition(", "can_pc_job_transition"],
   ["rattle/crates/pc_link_fsm/src/lib.rt", "pub fn clamp_poll_hold_secs(", "clamp_poll_hold_secs"],
   ["crates/jeo-bot-policy/src/pc_boundary.rs", "pub fn clamp_poll_hold_secs(", "clamp_poll_hold_secs"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "MIN_CONSECUTIVE_CLEAN_APPROVALS: u32 = 5;", "MIN_CONSECUTIVE_CLEAN_APPROVALS"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "MIN_CONSECUTIVE_CLEAN_APPROVALS: u32 = 5;", "MIN_CONSECUTIVE_CLEAN_APPROVALS"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "MIN_APPROVAL_GUARD_MS: u64 = 400;", "MIN_APPROVAL_GUARD_MS"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "MIN_APPROVAL_GUARD_MS: u64 = 400;", "MIN_APPROVAL_GUARD_MS"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "HIGH_BLAST_APPROVAL_GUARD_MS: u64 = 1200;", "HIGH_BLAST_APPROVAL_GUARD_MS"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "HIGH_BLAST_APPROVAL_GUARD_MS: u64 = 1200;", "HIGH_BLAST_APPROVAL_GUARD_MS"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "MAX_TRUST_PROFILE_SCOPE_CHARS: u32 = 120;", "MAX_TRUST_PROFILE_SCOPE_CHARS"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "MAX_TRUST_PROFILE_SCOPE_CHARS: u32 = 120;", "MAX_TRUST_PROFILE_SCOPE_CHARS"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "MAX_CALLSIGN_CHARS: u32 = 40;", "MAX_CALLSIGN_CHARS"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "MAX_CALLSIGN_CHARS: u32 = 40;", "MAX_CALLSIGN_CHARS"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "pub enum TrustLevel", "TrustLevel enum"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "pub enum TrustLevel", "TrustLevel enum"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "pub enum BlastRadius", "BlastRadius enum"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "pub enum BlastRadius", "BlastRadius enum"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "pub fn can_trust_level_transition(", "can_trust_level_transition"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "pub fn can_trust_level_transition(", "can_trust_level_transition"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "pub fn approval_guard_ms_for_blast(", "approval_guard_ms_for_blast"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "pub fn approval_guard_ms_for_blast(", "approval_guard_ms_for_blast"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "pub fn next_trust_level_after_clean_approval(", "next_trust_level_after_clean_approval"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "pub fn next_trust_level_after_clean_approval(", "next_trust_level_after_clean_approval"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "pub fn demote_trust_level_on_incident(", "demote_trust_level_on_incident"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "pub fn demote_trust_level_on_incident(", "demote_trust_level_on_incident"],
 ];
 for (const [file, needle, label] of constantChecks) {
   assertIncludes(file, needle, label);
@@ -819,6 +842,9 @@ const bodyParityTargets = [
   ["clamp_poll_hold_secs", "rattle/crates/pc_link_fsm/src/lib.rt", "crates/jeo-bot-policy/src/pc_boundary.rs", "expr"],
   ["can_enqueue_pc_job", "rattle/crates/pc_link_fsm/src/lib.rt", "crates/jeo-bot-policy/src/pc_boundary.rs", "expr"],
   ["is_pair_attempt_allowed", "rattle/crates/pc_link_fsm/src/lib.rt", "crates/jeo-bot-policy/src/pc_boundary.rs", "expr"],
+  ["approval_guard_ms_for_blast", "rattle/crates/trust_ladder_fsm/src/lib.rt", "crates/jeo-bot-policy/src/trust_ladder.rs", "expr"],
+  ["next_trust_level_after_clean_approval", "rattle/crates/trust_ladder_fsm/src/lib.rt", "crates/jeo-bot-policy/src/trust_ladder.rs", "expr"],
+  ["demote_trust_level_on_incident", "rattle/crates/trust_ladder_fsm/src/lib.rt", "crates/jeo-bot-policy/src/trust_ladder.rs", "expr"],
 ];
 
 // 8b. Exact `can_plugin_transition` (36 pairs) and `can_steer_run` (72 pairs) matrix parity.
@@ -1016,6 +1042,33 @@ if (rtPcJobT && rsPcJobT) {
     }
   }
 }
+
+const TRUST_LEVEL_STATES = ["L0PreviewOnly", "L1SafeReadAuto", "L2RoutineAutonomous", "L3HardGate"];
+const rtTrustT = parseTwoEnumMatrix(
+  "rattle/crates/trust_ladder_fsm/src/lib.rt",
+  "can_trust_level_transition",
+  "TrustLevel",
+  TRUST_LEVEL_STATES,
+  "TrustLevel",
+  TRUST_LEVEL_STATES,
+);
+const rsTrustT = parseTwoEnumMatrix(
+  "crates/jeo-bot-policy/src/trust_ladder.rs",
+  "can_trust_level_transition",
+  "TrustLevel",
+  TRUST_LEVEL_STATES,
+  "TrustLevel",
+  TRUST_LEVEL_STATES,
+);
+let trustLadderTransitionChecks = 0;
+if (rtTrustT && rsTrustT) {
+  for (const [edge, rtVal] of rtTrustT.entries()) {
+    trustLadderTransitionChecks += 1;
+    if (rsTrustT.get(edge) !== rtVal) {
+      errors.push(`trust_ladder_fsm can_trust_level_transition mismatch on ${edge}: .rt=${rtVal} vs .rs=${rsTrustT.get(edge)}`);
+    }
+  }
+}
 let bodyParityChecks = 0;
 for (const [fnName, rtPath, rsPath, mode] of bodyParityTargets) {
   if (verifyBodyParity(fnName, rtPath, rsPath, mode)) {
@@ -1062,6 +1115,7 @@ console.log(
       verifiedSkillTransitionChecks,
       pcDeviceTransitionChecks,
       pcJobTransitionChecks,
+      trustLadderTransitionChecks,
       anttSpecChecks,
       bodyParityChecks,
       rattleCompilerExecuted: false,

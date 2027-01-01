@@ -81,6 +81,7 @@
     renderWorkspacesDrawer();
     renderPluginsSandboxDrawer();
     renderPcLinkPanel();
+    renderS4dCompanionPanel();
   }
 
   /* --- Page "look" --- */
@@ -159,6 +160,7 @@
       loadTeam();
       loadEvolveOverview();
       loadPcLinkData();
+      loadS4dData();
     },
     draw: renderSettings
   };
@@ -198,7 +200,7 @@
       if (!state.sseSource) connectSse();
     }
     await Promise.all([
-      loadTasksInitial(), loadOrch({ force: true }), loadEvolveOverview({ force: true }), loadProviders(false, { force: true }), reloadActiveRoom(), loadSuperagentData(), loadPcLinkData()
+      loadTasksInitial(), loadOrch({ force: true }), loadEvolveOverview({ force: true }), loadProviders(false, { force: true }), reloadActiveRoom(), loadSuperagentData(), loadPcLinkData(), loadS4dData(), loadMascotBrief()
     ]);
     return res;
   }
@@ -224,6 +226,8 @@
       renderS4aIntelPanel();
       renderS4bSkillsPanel();
       renderPcLinkPanel();
+      renderS4dCompanionPanel();
+      renderMascotBriefPopover();
     });
     // What could not be drawn while a field of an AI was in use can be drawn now.
     dom.agentsRouterSection.addEventListener("focusout", function (e) { if (isEditableElement(e.target)) flushHeldCards(); });

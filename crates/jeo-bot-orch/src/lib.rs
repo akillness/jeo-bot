@@ -1939,6 +1939,9 @@ fn handle_connection(
         (m, p) if ui::pc_link_api::is_v1_route(p) => {
             ui::pc_link_api::handle_v1(home, &stream, m, p, &body)
         }
+        (m, p) if ui::trust_api::is_v1_route(p) => {
+            ui::trust_api::handle_v1(home, &stream, m, p, query, &body)
+        }
         ("POST", "/rpc") => {
             let parsed = match serde_json::from_slice::<Value>(&body) {
                 Ok(v) if v.is_object() => v,

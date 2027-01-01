@@ -8,6 +8,8 @@ mod plugins_v14;
 pub use plugins_v14::*;
 mod pc_link_v17;
 pub use pc_link_v17::*;
+mod trust_companion_v18;
+pub use trust_companion_v18::*;
 mod subagent_v15;
 pub use subagent_v15::*;
 mod verified_skills_v16;
@@ -55,7 +57,7 @@ pub const BOT_MEMORY_LINE_CAP: usize = 200;
 /// Matches the largest persona file `jbs import` accepts.
 pub const MAX_SOUL_BYTES: usize = 512 * 1024;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 pub const DEAD_LETTER_EVENTS_MAX_ROWS: usize = 500;
 pub const CHANNEL_EVENTS_MAX_PER_CHANNEL: usize = 5000;
 pub const ROUTER_AUDIT_MAX_ROWS: usize = 2000;
@@ -3482,6 +3484,17 @@ impl StateDb {
                 }
                 pc_link_v17::create_v17_schema(conn)?;
                 conn.execute_batch("PRAGMA user_version = 17;")?;
+                Ok(())
+            })?;
+        }
+        if version < 18 {
+            self.with_savepoint("sp_migrate_v18", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 18 {
+                    return Ok(());
+                }
+                trust_companion_v18::create_v18_schema(conn)?;
+                conn.execute_batch("PRAGMA user_version = 18;")?;
                 Ok(())
             })?;
         }
@@ -12623,7 +12636,7 @@ mod tests {
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 17);
+        assert_eq!(SCHEMA_VERSION, 18);
 
         let expected_indexes = [
             "idx_tasks_created",

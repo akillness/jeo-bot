@@ -24,6 +24,7 @@ pub mod skill_lifecycle_fsm;
 pub mod skill_scrub;
 pub mod task_fsm;
 pub mod team;
+pub mod trust_ladder;
 pub mod verified_skill_contract;
 pub mod verify;
 
@@ -51,6 +52,7 @@ pub use skill_lifecycle_fsm::*;
 pub use skill_scrub::*;
 pub use task_fsm::*;
 pub use team::*;
+pub use trust_ladder::*;
 pub use verified_skill_contract::*;
 pub use verify::*;
 

@@ -137,11 +137,12 @@
         <div class="composer-dock">
           <div id="mascot-dock" class="mascot-dock" data-mascot-state="idle">
             <img id="mascot-img" class="mascot-img" src="/assets/mascot/mascot-idle.png" alt="" width="40" height="40" decoding="async">
-            <div class="mascot-bubble" role="status" aria-live="polite">
+            <div id="mascot-bubble" class="mascot-bubble" role="button" tabindex="0" aria-expanded="false" aria-controls="mascot-brief-popover">
               <span id="mascot-line" class="mascot-line"></span>
               <span id="mascot-actions" class="mascot-actions"></span>
             </div>
           </div>
+          <div id="mascot-brief-popover" class="mascot-brief-popover" role="region" hidden></div>
           <div id="waiting-line" class="waiting-line" hidden>
             <span id="waiting-text" class="waiting-text" role="status"></span>
             <button id="waiting-look" class="btn btn-sm btn-confirm" type="button">Look</button>
@@ -438,6 +439,7 @@
         <div id="workspaces-drawer" class="sa-drawer"></div>
         <div id="plugins-sandbox-drawer" class="sa-drawer"></div>
         <div id="pc-link-panel" class="pcl-panel"></div>
+        <div id="s4d-companion-panel" class="s4d-panel"></div>
         <div class="settings-group">
           <button id="logout-btn" class="settings-row is-logout" type="button">
             <span id="logout-icon" class="nav-item-icon" aria-hidden="true"></span>

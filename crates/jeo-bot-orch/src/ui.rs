@@ -81,6 +81,7 @@ mod stage3_api;
 pub(crate) mod static_assets;
 mod superagent_api;
 pub(crate) mod team;
+pub(crate) mod trust_api;
 
 pub const DEFAULT_UI_PORT: u16 = 4789;
 pub const MAX_SSE_CONNS: usize = 16;
@@ -2589,6 +2590,7 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
         || s4a_api::is_csrf_post_route(path)
         || s4b_api::is_csrf_post_route(path)
         || pc_link_api::is_csrf_post_route(path)
+        || trust_api::is_csrf_post_route(path)
     {
         return true;
     }
@@ -2649,6 +2651,7 @@ fn is_post_only_route(path: &str) -> bool {
         || s4a_api::is_post_only_route(path)
         || s4b_api::is_post_only_route(path)
         || pc_link_api::is_post_only_route(path)
+        || trust_api::is_post_only_route(path)
     {
         return true;
     }
@@ -2703,6 +2706,7 @@ fn is_get_only_evolve_route(path: &str) -> bool {
         || s4a_api::is_get_only_route(path)
         || s4b_api::is_get_only_route(path)
         || pc_link_api::is_get_only_route(path)
+        || trust_api::is_get_only_route(path)
     {
         return true;
     }
@@ -2731,6 +2735,7 @@ fn is_get_or_post_collection_route(path: &str) -> bool {
         "/api/ui/sessions" | "/api/ui/channels" | "/api/ui/rooms" | "/api/ui/todos"
     ) || superagent_api::is_get_or_post_collection_route(path)
         || s4a_api::is_get_or_post_collection_route(path)
+        || trust_api::is_get_or_post_collection_route(path)
 }
 
 fn is_safe_path_id(raw: &str) -> bool {
@@ -3481,6 +3486,24 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         (m, p) if pc_link_api::is_get_only_route(p) || pc_link_api::is_post_only_route(p) => {
             pc_link_api::handle_ui(home, stream, ui_state, &caller, m, p, &body, server_token)
                 .expect("matched PC-link route")
+        }
+        (m, p)
+            if trust_api::is_get_only_route(p)
+                || trust_api::is_post_only_route(p)
+                || trust_api::is_get_or_post_collection_route(p) =>
+        {
+            trust_api::handle_ui(
+                home,
+                stream,
+                ui_state,
+                &caller,
+                m,
+                p,
+                &query_params,
+                &body,
+                server_token,
+            )
+            .expect("matched trust/companion route")
         }
         ("POST", "/api/ui/code") => handle_ui_code(home, stream, ui_state, &body, server_token),
         ("GET", "/api/ui/evolve/overview") => {
