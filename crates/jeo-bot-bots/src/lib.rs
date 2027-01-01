@@ -2950,6 +2950,10 @@ impl BotOrchestrator {
             if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
                 db.forget_verified_skill_contracts_for_bot(&entry.bot_slug, &raw_norm)?;
             }
+            let _ = db.forget_pc_companion_data_matching(&entry.normalized_key)?;
+            if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
+                let _ = db.forget_pc_companion_data_matching(&raw_norm)?;
+            }
             self.home
                 .record_forgotten_tombstone(&entry.bot_slug, &entry.normalized_key)?;
             if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
@@ -3025,6 +3029,10 @@ impl BotOrchestrator {
         if !raw_norm.is_empty() && raw_norm != norm_key {
             db.forget_verified_skill_contracts_for_bot(&slug, &raw_norm)?;
         }
+        let _ = db.forget_pc_companion_data_matching(&norm_key)?;
+        if !raw_norm.is_empty() && raw_norm != norm_key {
+            let _ = db.forget_pc_companion_data_matching(&raw_norm)?;
+        }
         self.home.record_forgotten_tombstone(&slug, &norm_key)?;
         if !raw_norm.is_empty() && raw_norm != norm_key {
             self.home.record_forgotten_tombstone(&slug, &raw_norm)?;
@@ -3078,6 +3086,7 @@ impl BotOrchestrator {
         db.forget_memories_by_normalized_key(slug, &norm_key)?;
         db.forget_subagent_traces_for_bot(slug, &norm_key)?;
         db.forget_verified_skill_contracts_for_bot(slug, &norm_key)?;
+        let _ = db.forget_pc_companion_data_matching(&norm_key)?;
         self.home.record_forgotten_tombstone(slug, &norm_key)?;
         self.home.remove_memory_lines_matching(slug, &norm_key)?;
         db.clear_pending_kg_forget(&pending_key)?;

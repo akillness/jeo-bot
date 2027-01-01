@@ -11,8 +11,9 @@
 use crate::cua::CuaActionVerdict;
 use jeo_bot_jev::serde_json::{self, json, Value};
 use jeo_bot_policy::{
-    extract_dom_snapshot, is_password_or_secret_field, redact_secrets, redact_secrets_and_pii,
-    validate_browser_url, validate_resolved_browser_addrs,
+    extract_dom_snapshot, is_password_or_secret_field, is_reserved_bot_slug, redact_secrets,
+    redact_secrets_and_pii, validate_bot_slug, validate_browser_url,
+    validate_resolved_browser_addrs,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -347,9 +348,92 @@ pub fn discover_browser_binary() -> Option<BrowserBinaryInfo> {
         .or_else(find_playwright_chromium_fallback)
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum BrowserProfileMode {
+    #[default]
+    Ephemeral,
+    Persistent {
+        jeo_bot_home: PathBuf,
+        bot_slug: String,
+    },
+}
+
+/// Resolve an isolated per-bot persistent Chrome profile directory under
+/// `$JEO_BOT_HOME/browser-profiles/<bot_slug>/`, strictly separated from the user's
+/// default OS Chrome profile and rejecting traversal or reserved slugs.
+pub fn resolve_bot_browser_profile_dir(
+    jeo_bot_home: &Path,
+    bot_slug: &str,
+) -> Result<PathBuf, String> {
+    validate_bot_slug(bot_slug).map_err(|e| format!("invalid browser profile bot slug: {e}"))?;
+    if is_reserved_bot_slug(bot_slug) {
+        return Err(format!(
+            "reserved bot slug '{bot_slug}' cannot own a browser profile"
+        ));
+    }
+    let dir = jeo_bot_home.join("browser-profiles").join(bot_slug);
+    Ok(dir)
+}
+
+pub fn cdp_deny_downloads_command() -> (&'static str, Value) {
+    ("Browser.setDownloadBehavior", json!({ "behavior": "deny" }))
+}
+
+pub fn cdp_fetch_enable_command() -> (&'static str, Value) {
+    (
+        "Fetch.enable",
+        json!({
+            "patterns": [{ "urlPattern": "*", "requestStage": "Request" }]
+        }),
+    )
+}
+
+pub fn cdp_create_isolated_world_command(frame_id: &str) -> (&'static str, Value) {
+    (
+        "Page.createIsolatedWorld",
+        json!({
+            "frameId": frame_id,
+            "worldName": "jeobts_isolated",
+            "grantUniversalAccess": false
+        }),
+    )
+}
+
+/// Evaluate a CDP `Fetch.requestPaused` event fail-closed against redirect/target SSRF.
+/// Returns `Some((method, params))` with either `Fetch.continueRequest` or `Fetch.failRequest`.
+pub fn evaluate_cdp_fetch_paused_event(
+    event: &Value,
+    allow_loopback: bool,
+) -> Option<(&'static str, Value)> {
+    if event.get("method").and_then(Value::as_str) != Some("Fetch.requestPaused") {
+        return None;
+    }
+    let params = event.get("params")?;
+    let request_id = params.get("requestId")?.as_str()?;
+    let url = params
+        .get("request")
+        .and_then(|r| r.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let allowed = if url == "about:blank" {
+        true
+    } else {
+        validate_url_and_dns(url, allow_loopback).is_ok()
+    };
+    if allowed {
+        Some(("Fetch.continueRequest", json!({ "requestId": request_id })))
+    } else {
+        Some((
+            "Fetch.failRequest",
+            json!({ "requestId": request_id, "errorReason": "BlockedByClient" }),
+        ))
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct BrowserCdpDriver {
     explicit_binary: Option<PathBuf>,
+    profile_mode: BrowserProfileMode,
 }
 
 impl BrowserCdpDriver {
@@ -360,7 +444,23 @@ impl BrowserCdpDriver {
     pub fn with_binary(path: PathBuf) -> Self {
         Self {
             explicit_binary: Some(path),
+            profile_mode: BrowserProfileMode::Ephemeral,
         }
+    }
+
+    pub fn with_persistent_profile(jeo_bot_home: PathBuf, bot_slug: String) -> Self {
+        Self {
+            explicit_binary: None,
+            profile_mode: BrowserProfileMode::Persistent {
+                jeo_bot_home,
+                bot_slug,
+            },
+        }
+    }
+
+    pub fn with_profile_mode(mut self, mode: BrowserProfileMode) -> Self {
+        self.profile_mode = mode;
+        self
     }
 
     pub fn detect_status() -> CuaDriverStatus {
@@ -502,12 +602,28 @@ impl CuaDriver for BrowserCdpDriver {
         };
 
         fs::create_dir_all(artifact_dir).map_err(|e| format!("create artifact_dir: {e}"))?;
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let profile_dir = artifact_dir.join(format!("cdp-profile-{nonce}"));
+        let (profile_dir, remove_profile_on_exit) = match &self.profile_mode {
+            BrowserProfileMode::Ephemeral => {
+                let nonce = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                (artifact_dir.join(format!("cdp-profile-{nonce}")), true)
+            }
+            BrowserProfileMode::Persistent {
+                jeo_bot_home,
+                bot_slug,
+            } => (
+                resolve_bot_browser_profile_dir(jeo_bot_home, bot_slug)?,
+                false,
+            ),
+        };
         fs::create_dir_all(&profile_dir).map_err(|e| format!("create cdp profile: {e}"))?;
+        #[cfg(unix)]
+        if !remove_profile_on_exit {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&profile_dir, fs::Permissions::from_mode(0o700));
+        }
 
         let mut cmd = Command::new(&bin.path);
         cmd.args([
@@ -546,6 +662,22 @@ impl CuaDriver for BrowserCdpDriver {
 
             let _ = ws.call("Page.enable", json!({}))?;
             let _ = ws.call("Runtime.enable", json!({}))?;
+            let (dl_method, dl_params) = cdp_deny_downloads_command();
+            let _ = ws.call(dl_method, dl_params)?;
+            let (fetch_method, fetch_params) = cdp_fetch_enable_command();
+            let _ = ws.call(fetch_method, fetch_params)?;
+            if let Ok(tree) = ws.call("Page.getFrameTree", json!({})) {
+                if let Some(frame_id) = tree
+                    .get("frameTree")
+                    .and_then(|t| t.get("frame"))
+                    .and_then(|f| f.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    let (iso_method, iso_params) = cdp_create_isolated_world_command(frame_id);
+                    let _ = ws.call(iso_method, iso_params);
+                }
+            }
+            ws.set_fetch_guard(Some(allow_loopback));
             let _ = ws.call("Page.navigate", json!({ "url": target_url }))?;
             wait_for_page_ready(&mut ws, Duration::from_secs(8))?;
 
@@ -664,7 +796,9 @@ impl CuaDriver for BrowserCdpDriver {
             })
         })();
 
-        let _ = fs::remove_dir_all(&profile_dir);
+        if remove_profile_on_exit {
+            let _ = fs::remove_dir_all(&profile_dir);
+        }
         result
     }
 }
@@ -787,9 +921,14 @@ struct CdpWsClient {
     stream: TcpStream,
     next_id: u64,
     mask_seed: u32,
+    fetch_guard_allow_loopback: Option<bool>,
 }
 
 impl CdpWsClient {
+    fn set_fetch_guard(&mut self, allow_loopback: Option<bool>) {
+        self.fetch_guard_allow_loopback = allow_loopback;
+    }
+
     fn connect(port: u16, ws_path: &str) -> Result<Self, String> {
         let addr = format!("127.0.0.1:{port}");
         let mut stream = TcpStream::connect_timeout(
@@ -836,6 +975,7 @@ impl CdpWsClient {
             stream,
             next_id: 1,
             mask_seed: seed | 1,
+            fetch_guard_allow_loopback: None,
         })
     }
 
@@ -942,6 +1082,18 @@ impl CdpWsClient {
             let Ok(val) = serde_json::from_slice::<Value>(&data) else {
                 continue;
             };
+            if let Some(allow_loopback) = self.fetch_guard_allow_loopback {
+                if let Some((f_method, f_params)) =
+                    evaluate_cdp_fetch_paused_event(&val, allow_loopback)
+                {
+                    let fid = self.next_id;
+                    self.next_id += 1;
+                    let fmsg =
+                        json!({ "id": fid, "method": f_method, "params": f_params }).to_string();
+                    let _ = self.send_frame(0x1, fmsg.as_bytes());
+                    continue;
+                }
+            }
             if val.get("id").and_then(Value::as_u64) == Some(id) {
                 if let Some(err) = val.get("error") {
                     return Err(format!("CDP {method} error: {err}"));
@@ -1294,5 +1446,56 @@ mod tests {
             "http_loopback_request blocked on keep-alive socket: {elapsed:?}"
         );
         let _ = server.join();
+    }
+
+    #[test]
+    fn persistent_profile_isolation_and_cdp_ssrf_download_deny_shapes() {
+        let jbh = PathBuf::from("fake-jbh");
+        let dir = resolve_bot_browser_profile_dir(&jbh, "alpha-bot").unwrap();
+        assert_eq!(dir, jbh.join("browser-profiles").join("alpha-bot"));
+        assert!(resolve_bot_browser_profile_dir(&jbh, "__central__").is_err());
+        assert!(resolve_bot_browser_profile_dir(&jbh, "../escape").is_err());
+        assert!(resolve_bot_browser_profile_dir(&jbh, "bad/slug").is_err());
+
+        let (dl_m, dl_p) = cdp_deny_downloads_command();
+        assert_eq!(dl_m, "Browser.setDownloadBehavior");
+        assert_eq!(dl_p["behavior"], "deny");
+
+        let (fm, fp) = cdp_fetch_enable_command();
+        assert_eq!(fm, "Fetch.enable");
+        assert_eq!(fp["patterns"][0]["requestStage"], "Request");
+
+        let (im, ip) = cdp_create_isolated_world_command("frame-1");
+        assert_eq!(im, "Page.createIsolatedWorld");
+        assert_eq!(ip["frameId"], "frame-1");
+        assert_eq!(ip["grantUniversalAccess"], false);
+
+        for blocked in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/secret",
+            "file:///etc/passwd",
+            "http://127.0.0.1:47911/v1/status",
+        ] {
+            let ev = json!({
+                "method": "Fetch.requestPaused",
+                "params": {
+                    "requestId": "req-1",
+                    "request": { "url": blocked }
+                }
+            });
+            let (m, p) = evaluate_cdp_fetch_paused_event(&ev, false).unwrap();
+            assert_eq!(m, "Fetch.failRequest", "expected failRequest for {blocked}");
+            assert_eq!(p["errorReason"], "BlockedByClient");
+        }
+
+        let loopback_ev = json!({
+            "method": "Fetch.requestPaused",
+            "params": {
+                "requestId": "req-2",
+                "request": { "url": "http://127.0.0.1:8080/ok" }
+            }
+        });
+        let (m, _) = evaluate_cdp_fetch_paused_event(&loopback_ev, true).unwrap();
+        assert_eq!(m, "Fetch.continueRequest");
     }
 }

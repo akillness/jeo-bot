@@ -80,6 +80,7 @@
     });
     renderWorkspacesDrawer();
     renderPluginsSandboxDrawer();
+    renderPcLinkPanel();
   }
 
   /* --- Page "look" --- */
@@ -157,6 +158,7 @@
     open: function () {
       loadTeam();
       loadEvolveOverview();
+      loadPcLinkData();
     },
     draw: renderSettings
   };
@@ -196,7 +198,7 @@
       if (!state.sseSource) connectSse();
     }
     await Promise.all([
-      loadTasksInitial(), loadOrch({ force: true }), loadEvolveOverview({ force: true }), loadProviders(false, { force: true }), reloadActiveRoom(), loadSuperagentData()
+      loadTasksInitial(), loadOrch({ force: true }), loadEvolveOverview({ force: true }), loadProviders(false, { force: true }), reloadActiveRoom(), loadSuperagentData(), loadPcLinkData()
     ]);
     return res;
   }
@@ -221,6 +223,7 @@
       renderPluginsSandboxDrawer();
       renderS4aIntelPanel();
       renderS4bSkillsPanel();
+      renderPcLinkPanel();
     });
     // What could not be drawn while a field of an AI was in use can be drawn now.
     dom.agentsRouterSection.addEventListener("focusout", function (e) { if (isEditableElement(e.target)) flushHeldCards(); });

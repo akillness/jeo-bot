@@ -2,6 +2,7 @@
 
 #[doc(hidden)]
 pub mod home_proof;
+pub(crate) mod pc_link;
 mod proxy;
 mod proxy_key;
 #[doc(hidden)]
@@ -1470,6 +1471,22 @@ fn handle_connection(
         }
     }
 
+    // Remote PC companion pull-only device protocol runs AFTER Host & browser-Origin guards
+    // and BEFORE owner Bearer token auth. Each endpoint enforces constant-time device Bearer
+    // auth except `/api/pc-link/pair` (8-char Crockford pair code + attempt cap + TTL).
+    if pc_link::is_device_route(path) {
+        return pc_link::handle_device_request(
+            home,
+            &stream,
+            &mut reader,
+            deadline,
+            method,
+            path,
+            &headers,
+            &mut conn_guard,
+        );
+    }
+
     // Signed channel webhook ingress routes run BEFORE internal bearer-token auth
     // and enforce a stricter 256 KiB payload cap plus isolated unauth/verified rate buckets.
     let is_slack_ingress = method == "POST" && path == "/v1/channels/slack/events";
@@ -1918,6 +1935,9 @@ fn handle_connection(
         }
         (m, p) if ui::s4b_api::is_v1_route(p) => {
             ui::s4b_api::handle_v1(home, &stream, &orch, m, p, &body)
+        }
+        (m, p) if ui::pc_link_api::is_v1_route(p) => {
+            ui::pc_link_api::handle_v1(home, &stream, m, p, &body)
         }
         ("POST", "/rpc") => {
             let parsed = match serde_json::from_slice::<Value>(&body) {

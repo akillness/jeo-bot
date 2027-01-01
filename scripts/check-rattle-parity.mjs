@@ -26,6 +26,7 @@ const RATTLE_CRATES = [
   "sandbox_mode_fsm",
   "promotion_gate_fsm",
   "verified_skill_fsm",
+  "pc_link_fsm",
 ];
 
 function read(rel) {
@@ -371,6 +372,30 @@ const constantChecks = [
   ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "pub fn can_promote_verified_skill_to_central(", "can_promote_verified_skill_to_central"],
   ["rattle/crates/verified_skill_fsm/src/lib.rt", "pub fn should_quarantine_for_skill_debt(", "should_quarantine_for_skill_debt"],
   ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "pub fn should_quarantine_for_skill_debt(", "should_quarantine_for_skill_debt"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "PAIR_CODE_LEN: u32 = 8;", "PAIR_CODE_LEN"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "PAIR_CODE_LEN: u32 = 8;", "PAIR_CODE_LEN"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "PAIR_CODE_TTL_SECS: u64 = 600;", "PAIR_CODE_TTL_SECS"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "PAIR_CODE_TTL_SECS: u64 = 600;", "PAIR_CODE_TTL_SECS"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "MAX_PAIR_ATTEMPTS: u32 = 5;", "MAX_PAIR_ATTEMPTS"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "MAX_PAIR_ATTEMPTS: u32 = 5;", "MAX_PAIR_ATTEMPTS"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "MAX_PARTED_DEVICES: u32 = 200;", "MAX_PARTED_DEVICES"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "MAX_PARTED_DEVICES: u32 = 200;", "MAX_PARTED_DEVICES"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "POLL_HOLD_MAX_SECS: u64 = 25;", "POLL_HOLD_MAX_SECS"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "POLL_HOLD_MAX_SECS: u64 = 25;", "POLL_HOLD_MAX_SECS"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "MAX_PENDING_JOBS_PER_DEVICE: u32 = 16;", "MAX_PENDING_JOBS_PER_DEVICE"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "MAX_PENDING_JOBS_PER_DEVICE: u32 = 16;", "MAX_PENDING_JOBS_PER_DEVICE"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "MAX_COMPANION_URL_LEN: u32 = 120;", "MAX_COMPANION_URL_LEN"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "MAX_COMPANION_URL_LEN: u32 = 120;", "MAX_COMPANION_URL_LEN"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "pub enum PcDeviceState", "PcDeviceState enum"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "pub enum PcDeviceState", "PcDeviceState enum"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "pub enum PcJobState", "PcJobState enum"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "pub enum PcJobState", "PcJobState enum"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "pub fn can_pc_device_transition(", "can_pc_device_transition"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "pub fn can_pc_device_transition(", "can_pc_device_transition"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "pub fn can_pc_job_transition(", "can_pc_job_transition"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "pub fn can_pc_job_transition(", "can_pc_job_transition"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "pub fn clamp_poll_hold_secs(", "clamp_poll_hold_secs"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "pub fn clamp_poll_hold_secs(", "clamp_poll_hold_secs"],
 ];
 for (const [file, needle, label] of constantChecks) {
   assertIncludes(file, needle, label);
@@ -791,6 +816,9 @@ const bodyParityTargets = [
   ["is_lease_epoch_fenced", "rattle/crates/promotion_gate_fsm/src/lib.rt", "crates/jeo-bot-policy/src/capability_token.rs", "expr"],
   ["can_promote_verified_skill_to_central", "rattle/crates/verified_skill_fsm/src/lib.rt", "crates/jeo-bot-policy/src/verified_skill_contract.rs", "expr"],
   ["should_quarantine_for_skill_debt", "rattle/crates/verified_skill_fsm/src/lib.rt", "crates/jeo-bot-policy/src/verified_skill_contract.rs", "expr"],
+  ["clamp_poll_hold_secs", "rattle/crates/pc_link_fsm/src/lib.rt", "crates/jeo-bot-policy/src/pc_boundary.rs", "expr"],
+  ["can_enqueue_pc_job", "rattle/crates/pc_link_fsm/src/lib.rt", "crates/jeo-bot-policy/src/pc_boundary.rs", "expr"],
+  ["is_pair_attempt_allowed", "rattle/crates/pc_link_fsm/src/lib.rt", "crates/jeo-bot-policy/src/pc_boundary.rs", "expr"],
 ];
 
 // 8b. Exact `can_plugin_transition` (36 pairs) and `can_steer_run` (72 pairs) matrix parity.
@@ -934,6 +962,60 @@ if (rtVerifiedT && rsVerifiedT) {
     }
   }
 }
+
+const PC_DEVICE_STATES = ["Pairing", "Online", "Offline", "Revoked"];
+const rtPcDevT = parseTwoEnumMatrix(
+  "rattle/crates/pc_link_fsm/src/lib.rt",
+  "can_pc_device_transition",
+  "PcDeviceState",
+  PC_DEVICE_STATES,
+  "PcDeviceState",
+  PC_DEVICE_STATES,
+);
+const rsPcDevT = parseTwoEnumMatrix(
+  "crates/jeo-bot-policy/src/pc_boundary.rs",
+  "can_pc_device_transition",
+  "PcDeviceState",
+  PC_DEVICE_STATES,
+  "PcDeviceState",
+  PC_DEVICE_STATES,
+);
+let pcDeviceTransitionChecks = 0;
+if (rtPcDevT && rsPcDevT) {
+  for (const [edge, rtVal] of rtPcDevT.entries()) {
+    pcDeviceTransitionChecks += 1;
+    if (rsPcDevT.get(edge) !== rtVal) {
+      errors.push(`pc_link_fsm can_pc_device_transition mismatch on ${edge}: .rt=${rtVal} vs .rs=${rsPcDevT.get(edge)}`);
+    }
+  }
+}
+
+const PC_JOB_STATES = ["Queued", "Leased", "Done", "Failed", "Cancelled"];
+const rtPcJobT = parseTwoEnumMatrix(
+  "rattle/crates/pc_link_fsm/src/lib.rt",
+  "can_pc_job_transition",
+  "PcJobState",
+  PC_JOB_STATES,
+  "PcJobState",
+  PC_JOB_STATES,
+);
+const rsPcJobT = parseTwoEnumMatrix(
+  "crates/jeo-bot-policy/src/pc_boundary.rs",
+  "can_pc_job_transition",
+  "PcJobState",
+  PC_JOB_STATES,
+  "PcJobState",
+  PC_JOB_STATES,
+);
+let pcJobTransitionChecks = 0;
+if (rtPcJobT && rsPcJobT) {
+  for (const [edge, rtVal] of rtPcJobT.entries()) {
+    pcJobTransitionChecks += 1;
+    if (rsPcJobT.get(edge) !== rtVal) {
+      errors.push(`pc_link_fsm can_pc_job_transition mismatch on ${edge}: .rt=${rtVal} vs .rs=${rsPcJobT.get(edge)}`);
+    }
+  }
+}
 let bodyParityChecks = 0;
 for (const [fnName, rtPath, rsPath, mode] of bodyParityTargets) {
   if (verifyBodyParity(fnName, rtPath, rsPath, mode)) {
@@ -978,6 +1060,8 @@ console.log(
       agentSteerChecks,
       subagentTransitionChecks,
       verifiedSkillTransitionChecks,
+      pcDeviceTransitionChecks,
+      pcJobTransitionChecks,
       anttSpecChecks,
       bodyParityChecks,
       rattleCompilerExecuted: false,

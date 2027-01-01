@@ -32,6 +32,13 @@ use crate::output_compress::{
     is_compress_bypass_env_val, is_compress_bypass_flags, is_do_not_distort_command,
     looks_like_structured_or_hash_payload,
 };
+use crate::pc_boundary::{
+    can_enqueue_pc_job, can_pc_device_transition, can_pc_job_transition, clamp_poll_hold_secs,
+    is_pair_attempt_allowed, is_terminal_pc_device_state, is_terminal_pc_job_state,
+    validate_companion_server_url, PcDeviceState, PcJobState, PcPermissions, MAX_COMPANION_URL_LEN,
+    MAX_PAIR_ATTEMPTS, MAX_PARTED_DEVICES, MAX_PENDING_JOBS_PER_DEVICE, PAIR_CODE_LEN,
+    PAIR_CODE_TTL_SECS, POLL_HOLD_MAX_SECS,
+};
 use crate::plugin_lifecycle_fsm::{
     can_activate_plugin, can_plugin_transition, check_plugin_transition,
     is_plugin_file_count_allowed, is_plugin_manifest_size_allowed, is_terminal_plugin_state,
@@ -696,6 +703,38 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         crate_name: "verified_skill_fsm".to_string(),
         passed: verified_skill_ok,
         detail: "verified skill contract FSM, central promotion gate, and debt pruning bounds"
+            .to_string(),
+    });
+
+    // 18. pc_link_fsm
+    let pc_link_ok = PAIR_CODE_LEN == 8
+        && PAIR_CODE_TTL_SECS == 600
+        && MAX_PAIR_ATTEMPTS == 5
+        && MAX_PARTED_DEVICES == 200
+        && POLL_HOLD_MAX_SECS == 25
+        && MAX_PENDING_JOBS_PER_DEVICE == 16
+        && MAX_COMPANION_URL_LEN == 120
+        && can_pc_device_transition(PcDeviceState::Pairing, PcDeviceState::Online)
+        && !can_pc_device_transition(PcDeviceState::Revoked, PcDeviceState::Online)
+        && is_terminal_pc_device_state(PcDeviceState::Revoked)
+        && can_pc_job_transition(PcJobState::Queued, PcJobState::Leased)
+        && !can_pc_job_transition(PcJobState::Queued, PcJobState::Done)
+        && is_terminal_pc_job_state(PcJobState::Cancelled)
+        && clamp_poll_hold_secs(99) == POLL_HOLD_MAX_SECS
+        && can_enqueue_pc_job(15)
+        && !can_enqueue_pc_job(16)
+        && is_pair_attempt_allowed(4, 5)
+        && !is_pair_attempt_allowed(5, 5)
+        && PcPermissions::from_strict_json(
+            r#"{"browser":"","share_folder":false,"show_status":true,"approval_channel":"here_only","autostart":false}"#,
+        )
+        .is_err()
+        && validate_companion_server_url("https://bot.example.com", false).is_ok()
+        && validate_companion_server_url("http://127.0.0.1:47911", false).is_err();
+    checks.push(PolicyCheckResult {
+        crate_name: "pc_link_fsm".to_string(),
+        passed: pc_link_ok,
+        detail: "PC companion device/job FSMs, strict permissions, URL & pair-code bounds"
             .to_string(),
     });
 

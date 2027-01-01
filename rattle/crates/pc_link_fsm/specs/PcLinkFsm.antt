@@ -1,0 +1,67 @@
+-- SPDX-License-Identifier: MIT
+-- Specification for jeo-bot pc_link_fsm (mirrors crates/jeo-bot-policy/src/pc_boundary.rs)
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, cond, false, ltb, true
+from Rattle.pc_link_fsm.types use Cancelled, Done, Failed, Leased, Offline, Online, Pairing, PcDeviceState, PcJobState, Queued, Revoked
+
+abbrev pub pair_code_len : ℕ
+pair_code_len = 8
+
+abbrev pub pair_code_ttl_secs : ℕ
+pair_code_ttl_secs = 600
+
+abbrev pub max_pair_attempts : ℕ
+max_pair_attempts = 5
+
+abbrev pub max_parted_devices : ℕ
+max_parted_devices = 200
+
+abbrev pub poll_hold_max_secs : ℕ
+poll_hold_max_secs = 25
+
+abbrev pub max_pending_jobs_per_device : ℕ
+max_pending_jobs_per_device = 16
+
+abbrev pub max_companion_url_len : ℕ
+max_companion_url_len = 120
+
+abbrev pub is_terminal_pc_device_state_spec : PcDeviceState → Bool
+is_terminal_pc_device_state_spec Revoked = true
+is_terminal_pc_device_state_spec _ = false
+
+abbrev pub can_pc_device_transition_spec : PcDeviceState → PcDeviceState → Bool
+can_pc_device_transition_spec Pairing Online = true
+can_pc_device_transition_spec Pairing Offline = true
+can_pc_device_transition_spec Pairing Revoked = true
+can_pc_device_transition_spec Online Offline = true
+can_pc_device_transition_spec Online Revoked = true
+can_pc_device_transition_spec Offline Online = true
+can_pc_device_transition_spec Offline Revoked = true
+can_pc_device_transition_spec _ _ = false
+
+abbrev pub is_terminal_pc_job_state_spec : PcJobState → Bool
+is_terminal_pc_job_state_spec Done = true
+is_terminal_pc_job_state_spec Failed = true
+is_terminal_pc_job_state_spec Cancelled = true
+is_terminal_pc_job_state_spec _ = false
+
+abbrev pub can_pc_job_transition_spec : PcJobState → PcJobState → Bool
+can_pc_job_transition_spec Queued Leased = true
+can_pc_job_transition_spec Queued Cancelled = true
+can_pc_job_transition_spec Leased Done = true
+can_pc_job_transition_spec Leased Failed = true
+can_pc_job_transition_spec Leased Cancelled = true
+can_pc_job_transition_spec _ _ = false
+
+abbrev pub clamp_poll_hold_secs_spec : ℕ → ℕ
+clamp_poll_hold_secs_spec requested =
+  cond (ltb poll_hold_max_secs requested) poll_hold_max_secs requested
+
+abbrev pub can_enqueue_pc_job_spec : ℕ → Bool
+can_enqueue_pc_job_spec pending_jobs =
+  ltb pending_jobs max_pending_jobs_per_device
+
+abbrev pub is_pair_attempt_allowed_spec : ℕ → ℕ → Bool
+is_pair_attempt_allowed_spec attempts max_attempts =
+  ltb attempts max_attempts

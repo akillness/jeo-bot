@@ -5,6 +5,7 @@ mod bot_profile;
 mod evolve;
 mod help;
 mod host;
+mod link_cmd;
 mod mobile;
 mod provider;
 mod s4a;
@@ -498,6 +499,7 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
         "memory-blocks" => s4a::run_memory_blocks(&home, rest),
         "central" => s4a::run_central(&home, rest),
         "verified-skills" => s4b::run_verified_skills(&home, rest),
+        "link" => link_cmd::run_link(&home, rest),
         "orch" => handle_orch(&home, rest),
         "ui" => {
             validate_flags(

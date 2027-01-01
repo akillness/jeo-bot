@@ -191,7 +191,8 @@
     workspacesDrawer: byId("workspaces-drawer"),
     pluginsSandboxDrawer: byId("plugins-sandbox-drawer"),
     s4aIntelPanel: byId("s4a-intel-panel"),
-    s4bSkillsPanel: byId("s4b-skills-panel")
+    s4bSkillsPanel: byId("s4b-skills-panel"),
+    pcLinkPanel: byId("pc-link-panel")
   };
 
   function t(key) {

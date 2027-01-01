@@ -47,6 +47,7 @@ pub(crate) const UI_APP_JS: &str = concat!(
     include_str!("../../assets/app/970-bind.js"),
     include_str!("../../assets/app/980-hosting.js"),
     include_str!("../../assets/app/985-phone.js"),
+    include_str!("../../assets/app/988-pc-link.js"),
     include_str!("../../assets/app/990-start.js"),
 );
 
@@ -73,4 +74,5 @@ pub(crate) const UI_APP_CSS: &str = concat!(
     include_str!("../../assets/css/148-superagent.css"),
     include_str!("../../assets/css/149-s4a-intel.css"),
     include_str!("../../assets/css/150-s4b-skills.css"),
+    include_str!("../../assets/css/151-pc-link.css"),
 );

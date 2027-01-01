@@ -5,6 +5,7 @@ filegroup(
     srcs = [
         "//crates/agent_steer_fsm:agent_steer_fsm_files",
         "//crates/env_filter:env_filter_files",
+        "//crates/pc_link_fsm:pc_link_fsm_files",
         "//crates/plugin_lifecycle_fsm:plugin_lifecycle_fsm_files",
         "//crates/policy_gate:policy_gate_files",
         "//crates/promotion_gate_fsm:promotion_gate_fsm_files",

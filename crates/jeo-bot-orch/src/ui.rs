@@ -71,6 +71,7 @@ mod host_loops;
 pub(crate) mod hosting;
 mod once;
 mod page_files;
+pub(crate) mod pc_link_api;
 pub(crate) mod phone;
 pub(crate) mod reader;
 pub(crate) mod s4a_api;
@@ -2587,6 +2588,7 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
         || stage3_api::is_csrf_post_route(path)
         || s4a_api::is_csrf_post_route(path)
         || s4b_api::is_csrf_post_route(path)
+        || pc_link_api::is_csrf_post_route(path)
     {
         return true;
     }
@@ -2646,6 +2648,7 @@ fn is_post_only_route(path: &str) -> bool {
         || stage3_api::is_post_only_route(path)
         || s4a_api::is_post_only_route(path)
         || s4b_api::is_post_only_route(path)
+        || pc_link_api::is_post_only_route(path)
     {
         return true;
     }
@@ -2699,6 +2702,7 @@ fn is_get_only_evolve_route(path: &str) -> bool {
         || stage3_api::is_get_only_route(path)
         || s4a_api::is_get_only_route(path)
         || s4b_api::is_get_only_route(path)
+        || pc_link_api::is_get_only_route(path)
     {
         return true;
     }
@@ -3473,6 +3477,10 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         (m, p) if s4b_api::is_get_only_route(p) || s4b_api::is_post_only_route(p) => {
             s4b_api::handle_ui(home, stream, ui_state, &caller, m, p, &body, server_token)
                 .expect("matched S4-B route")
+        }
+        (m, p) if pc_link_api::is_get_only_route(p) || pc_link_api::is_post_only_route(p) => {
+            pc_link_api::handle_ui(home, stream, ui_state, &caller, m, p, &body, server_token)
+                .expect("matched PC-link route")
         }
         ("POST", "/api/ui/code") => handle_ui_code(home, stream, ui_state, &body, server_token),
         ("GET", "/api/ui/evolve/overview") => {
