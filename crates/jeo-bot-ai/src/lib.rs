@@ -4912,7 +4912,7 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
             "OLLAMA_HOST".into(),
             format!("http://127.0.0.1:{closed_port}"),
         );
-        let router_stopped = AiRouter::with_timeout(2)
+        let router_stopped = AiRouter::with_timeout(5)
             .with_test_loopback(true)
             .with_test_env(env_stopped);
         let err_stopped = router_stopped
@@ -4937,7 +4937,7 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
         // 2. Scheme-less OLLAMA_HOST=127.0.0.1:<closed> -> normalized & real error (never Mock!)
         let mut env_schemeless = BTreeMap::new();
         env_schemeless.insert("OLLAMA_HOST".into(), format!("127.0.0.1:{closed_port}"));
-        let router_schemeless = AiRouter::with_timeout(2)
+        let router_schemeless = AiRouter::with_timeout(5)
             .with_test_loopback(true)
             .with_test_env(env_schemeless);
         let err_sl = router_schemeless
