@@ -71,6 +71,7 @@
 
   const mascotUi = {
     mode: "idle",
+    fromBrief: false,
     frameTimer: null,
     frameToggle: false,
     line: "",
@@ -101,7 +102,10 @@
     dom.mascotDock.setAttribute("data-mascot-state", mascotUi.mode);
     const nextSrc = mascotFrameFor(mascotUi.mode);
     if (dom.mascotImg.getAttribute("src") !== nextSrc) dom.mascotImg.setAttribute("src", nextSrc);
-    const text = mascotUi.line || t(
+    const briefLine = (mascotUi.fromBrief && typeof s4dUi === "object" && s4dUi && s4dUi.brief)
+      ? (state.lang === "ko" ? safeStr(s4dUi.brief.headline_ko) : safeStr(s4dUi.brief.headline_en))
+      : "";
+    const text = briefLine || mascotUi.line || t(
       mascotUi.mode === "alert" ? "mascotAlert"
         : (mascotUi.mode === "done" ? "mascotDone"
           : (mascotUi.mode === "thinking" ? "mascotThinking"
@@ -148,6 +152,7 @@
   function setMascot(mode, line, target) {
     const nextMode = ["idle", "listening", "celebrating", "tip", "thinking", "responding", "alert", "done"].indexOf(mode) >= 0 ? mode : "idle";
     mascotUi.mode = nextMode;
+    mascotUi.fromBrief = false;
     mascotUi.line = safeStr(line);
     mascotUi.target = target || null;
     stopMascotFrames();
@@ -227,7 +232,7 @@
       const errLabel = failed.error_code === "timeout" ? t("errAiSlow").replace("{ai}", shortAiName(safeStr(failed.provider || "AI"))) : t("mascotAlert");
       setMascot("alert", errLabel, { kind: "task", id: failed.id });
     } else if (mascotUi.mode === "responding" || mascotUi.mode === "thinking") {
-      setMascot("idle", t("mascotIdle"), null);
+      setMascot("idle", "", null);
     }
   }
 

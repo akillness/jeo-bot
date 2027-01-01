@@ -127,6 +127,18 @@
     renderS4dCompanionPanel();
   }
 
+  function syncMascotBriefUi() {
+    const b = s4dUi.brief;
+    if (b && (mascotUi.mode === "idle" || mascotUi.mode === "listening" || mascotUi.mode === "tip" || mascotUi.mode === "celebrating")) {
+      const line = state.lang === "ko" ? safeStr(b.headline_ko) : safeStr(b.headline_en);
+      setMascot(safeStr(b.mood) || "listening", line, null);
+      mascotUi.fromBrief = true;
+    } else {
+      renderMascot();
+    }
+    renderMascotBriefPopover();
+  }
+
   async function loadMascotBrief() {
     if (!state.authenticated) return null;
     const bot = state.selectedBot || "";
@@ -134,11 +146,7 @@
     const res = await apiFetch(url);
     if (res.ok && res.data) {
       s4dUi.brief = res.data;
-      if (mascotUi.mode === "idle" || mascotUi.mode === "listening" || mascotUi.mode === "tip" || mascotUi.mode === "celebrating") {
-        const line = state.lang === "ko" ? safeStr(res.data.headline_ko) : safeStr(res.data.headline_en);
-        setMascot(safeStr(res.data.mood) || "listening", line, null);
-      }
-      renderMascotBriefPopover();
+      syncMascotBriefUi();
       return res.data;
     }
     return null;

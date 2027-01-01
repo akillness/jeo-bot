@@ -574,7 +574,23 @@ pub fn parse_jeobts_link_uri(raw: &str, allow_loopback: bool) -> Result<ParsedJe
     Ok(ParsedJeobtsLink { server, pair_code })
 }
 
+fn strip_windows_verbatim_disk_prefix(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix(r"\\?\")?;
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return Some(rest);
+    }
+    None
+}
+
 fn is_unc_path_str(raw: &str) -> bool {
+    if strip_windows_verbatim_disk_prefix(raw).is_some() {
+        return false;
+    }
     raw.starts_with("\\\\") || raw.starts_with("//")
 }
 
@@ -583,8 +599,10 @@ fn is_windows_drive_prefix(s: &str) -> bool {
     b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
-/// Normalize path slashes and case, stripping macOS `/System/Volumes/Data` firmlink prefix.
+/// Normalize path slashes and case, stripping Windows verbatim disk prefix (`\\?\C:\...`)
+/// and macOS `/System/Volumes/Data` firmlink prefix.
 pub fn normalize_boundary_path_str(raw: &str) -> String {
+    let raw = strip_windows_verbatim_disk_prefix(raw).unwrap_or(raw);
     let mut s = raw.replace('\\', "/");
     while s.contains("//") && !s.starts_with("//") {
         s = s.replace("//", "/");
@@ -783,6 +801,9 @@ fn is_macos_system_firmlink(_path: &Path) -> bool {
 fn reject_links_along_ancestors(path: &Path, stop_at: Option<&Path>) -> Result<(), String> {
     let mut cur = path.to_path_buf();
     loop {
+        if cur.parent().is_none() {
+            break;
+        }
         if let Some(stop) = stop_at {
             if cur == stop {
                 break;
@@ -901,14 +922,56 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn unique_tmp_dir(tag: &str) -> PathBuf {
+    struct TempDirGuard(PathBuf);
+
+    impl std::ops::Deref for TempDirGuard {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TempDirGuard {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn unique_tmp_dir(tag: &str) -> TempDirGuard {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("jeobts-pc-boundary-{tag}-{nanos}"));
+        let pid = std::process::id();
+        let name = format!("jeobts-pc-boundary-{tag}-{pid}-{nanos}");
+        let mut candidates = Vec::new();
+        if let Some(rt) = std::env::var_os("RUNNER_TEMP") {
+            candidates.push(PathBuf::from(rt));
+        }
+        candidates.push(std::env::temp_dir());
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                candidates.push(parent.to_path_buf());
+            }
+        }
+        let base_root = candidates
+            .iter()
+            .find(|cand| {
+                cand.to_str()
+                    .is_some_and(|s| check_normalized_path_policy(s, None, None).is_ok())
+            })
+            .cloned()
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base_root.join(name);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        TempDirGuard(dir)
     }
 
     #[test]
@@ -1010,6 +1073,10 @@ mod tests {
             "C:\\Users\\alice\\AppData\\Roaming",
             "C:\\ProgramData\\Secrets",
             "\\\\server\\share\\docs",
+            "\\\\?\\C:\\",
+            "\\\\?\\C:\\Windows\\System32",
+            "\\\\?\\UNC\\server\\share\\docs",
+            "\\\\.\\PhysicalDrive0",
         ] {
             assert!(
                 check_normalized_path_policy(blocked, Some(mac_home), Some(mac_jbh)).is_err(),
@@ -1030,6 +1097,12 @@ mod tests {
         .is_ok());
         assert!(check_normalized_path_policy(
             "C:\\Users\\alice\\Documents\\Shared",
+            Some("C:\\Users\\alice"),
+            Some("C:\\Users\\alice\\.jeo-bot")
+        )
+        .is_ok());
+        assert!(check_normalized_path_policy(
+            "\\\\?\\C:\\Users\\alice\\Documents\\Shared",
             Some("C:\\Users\\alice"),
             Some("C:\\Users\\alice\\.jeo-bot")
         )
@@ -1091,8 +1164,6 @@ mod tests {
             )
             .is_err());
         }
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
