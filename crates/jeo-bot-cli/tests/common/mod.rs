@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -29,6 +30,7 @@ impl Jbs {
     fn stand_in(&self, app: &str, script: &str) {
         let path = self.base.join("bin").join(app);
         fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 

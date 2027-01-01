@@ -2608,6 +2608,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn n4_n5_gate_tool_tail_reject_and_receipt_persist_fail_closed() {
         use std::os::unix::fs::PermissionsExt;

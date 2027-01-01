@@ -9,7 +9,7 @@ pub use channels::*;
 mod chat_history;
 pub use chat_history::turns_of_task;
 pub mod evolve;
-#[cfg(all(test, feature = "test-loopback"))]
+#[cfg(all(test, unix, feature = "test-loopback"))]
 mod no_ai_tests;
 pub use evolve::*;
 pub mod orchestrate;

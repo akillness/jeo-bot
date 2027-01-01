@@ -1923,13 +1923,13 @@ mod tests {
             .quarantine_skill("sec", &skills_root, "flaky-draft", "quality_failures")
             .unwrap();
         assert!(!skills_root.join("flaky-draft").exists());
-        let manifest_path = skills_root
-            .join(".quarantine")
-            .join(&manifest.batch_id)
-            .join("manifest.json");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let manifest_path = skills_root
+                .join(".quarantine")
+                .join(&manifest.batch_id)
+                .join("manifest.json");
             let mode = fs::metadata(&manifest_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }

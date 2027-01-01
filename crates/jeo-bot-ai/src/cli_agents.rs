@@ -4306,8 +4306,10 @@ fn merge_probe_and_orca(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(unix)]
     fn make_stub_dir(name: &str) -> PathBuf {
         let id = jeo_bot_store::random_hex(6).unwrap();
         let dir = std::env::temp_dir().join(format!("jeo-bot-cli-agents-{name}-{id}"));
@@ -4315,6 +4317,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn write_exec(dir: &Path, name: &str, body: &str) -> String {
         let p = dir.join(name);
         fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -5467,6 +5470,7 @@ exit 1"#,
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn agy_gemini_pi_probes_reject_empty_or_signed_out_exit_zero() {
         let base = make_stub_dir("pos-auth-probes-adapters");
