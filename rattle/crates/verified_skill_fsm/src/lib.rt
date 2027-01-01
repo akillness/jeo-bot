@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: MIT
+// Mirrors crates/jeo-bot-policy/src/verified_skill_contract.rs
+// Target: anthropics/rattle @ 3237c1496bb7566637d2bacf51c67d8c984d4e56
+
+#![targets("x86_64-linux")]
+
+pub const MIN_BOT_LOCAL_ACTIVE_TURNS: u32 = 5;
+pub const MAX_BOT_LOCAL_QUALITY_FAILURE_BPS: u32 = 1500;
+pub const MIN_CONTRACT_EVAL_CASES: u32 = 3;
+pub const MAX_CONTRACT_DRAFT_REVISIONS: u32 = 3;
+pub const CONTRACT_OVERLAP_WARN_BPS: u32 = 5000;
+pub const CONTRACT_OVERLAP_HARD_REJECT_BPS: u32 = 7500;
+pub const CONTRACT_STALE_IDLE_DAYS: u32 = 30;
+pub const CONTRACT_STALE_DECAY_MILLI: u32 = 500;
+pub const CONTRACT_HIGH_FAILURE_RATE_BPS: u32 = 6000;
+pub const MIN_DEBT_FAILURE_SAMPLE: u32 = 5;
+pub const CONTRACT_COOLDOWN_DAYS: u32 = 14;
+
+#[derive(Drop, Copy)]
+pub enum VerifiedSkillState {
+    Drafted,
+    Replaying,
+    NeedsConfirm,
+    Active,
+    CentralVerified,
+    Quarantined,
+    Retired,
+}
+
+#[derive(Drop, Copy)]
+pub enum VerifiedSkillScope {
+    BotLocal,
+    Central,
+}
+
+#[total]
+pub fn is_terminal_verified_skill_state(state: VerifiedSkillState) -> bool
+    ensures {
+        result ≡ specs.is_terminal_verified_skill_state_spec state
+    }
+{
+    match state {
+        VerifiedSkillState::Retired => true,
+        VerifiedSkillState::Drafted
+        | VerifiedSkillState::Replaying
+        | VerifiedSkillState::NeedsConfirm
+        | VerifiedSkillState::Active
+        | VerifiedSkillState::CentralVerified
+        | VerifiedSkillState::Quarantined => false,
+    }
+}
+
+#[total]
+pub fn can_verified_skill_transition(from: VerifiedSkillState, to: VerifiedSkillState) -> bool
+    ensures {
+        result ≡ specs.can_verified_skill_transition_spec from to
+    }
+{
+    match from {
+        VerifiedSkillState::Drafted => match to {
+            VerifiedSkillState::Drafted => false,
+            VerifiedSkillState::Replaying => true,
+            VerifiedSkillState::NeedsConfirm => false,
+            VerifiedSkillState::Active => false,
+            VerifiedSkillState::CentralVerified => false,
+            VerifiedSkillState::Quarantined => true,
+            VerifiedSkillState::Retired => true,
+        },
+        VerifiedSkillState::Replaying => match to {
+            VerifiedSkillState::Drafted => true,
+            VerifiedSkillState::Replaying => false,
+            VerifiedSkillState::NeedsConfirm => true,
+            VerifiedSkillState::Active => false,
+            VerifiedSkillState::CentralVerified => false,
+            VerifiedSkillState::Quarantined => true,
+            VerifiedSkillState::Retired => true,
+        },
+        VerifiedSkillState::NeedsConfirm => match to {
+            VerifiedSkillState::Drafted => true,
+            VerifiedSkillState::Replaying => false,
+            VerifiedSkillState::NeedsConfirm => false,
+            VerifiedSkillState::Active => true,
+            VerifiedSkillState::CentralVerified => false,
+            VerifiedSkillState::Quarantined => true,
+            VerifiedSkillState::Retired => true,
+        },
+        VerifiedSkillState::Active => match to {
+            VerifiedSkillState::Drafted => false,
+            VerifiedSkillState::Replaying => false,
+            VerifiedSkillState::NeedsConfirm => false,
+            VerifiedSkillState::Active => false,
+            VerifiedSkillState::CentralVerified => true,
+            VerifiedSkillState::Quarantined => true,
+            VerifiedSkillState::Retired => true,
+        },
+        VerifiedSkillState::CentralVerified => match to {
+            VerifiedSkillState::Drafted => false,
+            VerifiedSkillState::Replaying => false,
+            VerifiedSkillState::NeedsConfirm => false,
+            VerifiedSkillState::Active => false,
+            VerifiedSkillState::CentralVerified => false,
+            VerifiedSkillState::Quarantined => true,
+            VerifiedSkillState::Retired => true,
+        },
+        VerifiedSkillState::Quarantined => match to {
+            VerifiedSkillState::Drafted => true,
+            VerifiedSkillState::Replaying => false,
+            VerifiedSkillState::NeedsConfirm => false,
+            VerifiedSkillState::Active => true,
+            VerifiedSkillState::CentralVerified => false,
+            VerifiedSkillState::Quarantined => false,
+            VerifiedSkillState::Retired => true,
+        },
+        VerifiedSkillState::Retired => false,
+    }
+}
+
+#[total]
+pub fn can_promote_verified_skill_to_central(
+    active_turns: u32,
+    quality_failure_rate_bps: u32,
+    portability_replay_ok: bool,
+    owner_confirmed: bool,
+) -> bool
+    ensures {
+        result ≡ specs.can_promote_verified_skill_to_central_spec active_turns quality_failure_rate_bps portability_replay_ok owner_confirmed
+    }
+{
+    active_turns >= MIN_BOT_LOCAL_ACTIVE_TURNS
+        && quality_failure_rate_bps < MAX_BOT_LOCAL_QUALITY_FAILURE_BPS
+        && portability_replay_ok
+        && owner_confirmed
+}
+
+#[total]
+pub fn should_quarantine_for_skill_debt(
+    overlap_bps: u32,
+    idle_days: u32,
+    decayed_score_milli: u32,
+    quality_sample_count: u32,
+    quality_failure_rate_bps: u32,
+) -> bool
+    ensures {
+        result ≡ specs.should_quarantine_for_skill_debt_spec overlap_bps idle_days decayed_score_milli quality_sample_count quality_failure_rate_bps
+    }
+{
+    overlap_bps >= CONTRACT_OVERLAP_HARD_REJECT_BPS
+        || (idle_days >= CONTRACT_STALE_IDLE_DAYS && decayed_score_milli < CONTRACT_STALE_DECAY_MILLI)
+        || (quality_sample_count >= MIN_DEBT_FAILURE_SAMPLE
+            && quality_failure_rate_bps >= CONTRACT_HIGH_FAILURE_RATE_BPS)
+}

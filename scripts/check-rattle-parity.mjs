@@ -25,6 +25,7 @@ const RATTLE_CRATES = [
   "agent_steer_fsm",
   "sandbox_mode_fsm",
   "promotion_gate_fsm",
+  "verified_skill_fsm",
 ];
 
 function read(rel) {
@@ -338,6 +339,38 @@ const constantChecks = [
   ["crates/jeo-bot-policy/src/capability_token.rs", "pub fn is_valid_capability_ttl(", "is_valid_capability_ttl"],
   ["rattle/crates/promotion_gate_fsm/src/lib.rt", "pub fn is_lease_epoch_fenced(", "is_lease_epoch_fenced"],
   ["crates/jeo-bot-policy/src/capability_token.rs", "pub fn is_lease_epoch_fenced(", "is_lease_epoch_fenced"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "MIN_BOT_LOCAL_ACTIVE_TURNS: u32 = 5;", "MIN_BOT_LOCAL_ACTIVE_TURNS"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "MIN_BOT_LOCAL_ACTIVE_TURNS: u32 = 5;", "MIN_BOT_LOCAL_ACTIVE_TURNS"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "MAX_BOT_LOCAL_QUALITY_FAILURE_BPS: u32 = 1500;", "MAX_BOT_LOCAL_QUALITY_FAILURE_BPS"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "MAX_BOT_LOCAL_QUALITY_FAILURE_BPS: u32 = 1500;", "MAX_BOT_LOCAL_QUALITY_FAILURE_BPS"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "MIN_CONTRACT_EVAL_CASES: u32 = 3;", "MIN_CONTRACT_EVAL_CASES"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "MIN_CONTRACT_EVAL_CASES: u32 = 3;", "MIN_CONTRACT_EVAL_CASES"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "MAX_CONTRACT_DRAFT_REVISIONS: u32 = 3;", "MAX_CONTRACT_DRAFT_REVISIONS"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "MAX_CONTRACT_DRAFT_REVISIONS: u32 = 3;", "MAX_CONTRACT_DRAFT_REVISIONS"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "CONTRACT_OVERLAP_WARN_BPS: u32 = 5000;", "CONTRACT_OVERLAP_WARN_BPS"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "CONTRACT_OVERLAP_WARN_BPS: u32 = 5000;", "CONTRACT_OVERLAP_WARN_BPS"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "CONTRACT_OVERLAP_HARD_REJECT_BPS: u32 = 7500;", "CONTRACT_OVERLAP_HARD_REJECT_BPS"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "CONTRACT_OVERLAP_HARD_REJECT_BPS: u32 = 7500;", "CONTRACT_OVERLAP_HARD_REJECT_BPS"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "CONTRACT_STALE_IDLE_DAYS: u32 = 30;", "CONTRACT_STALE_IDLE_DAYS"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "CONTRACT_STALE_IDLE_DAYS: u32 = 30;", "CONTRACT_STALE_IDLE_DAYS"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "CONTRACT_STALE_DECAY_MILLI: u32 = 500;", "CONTRACT_STALE_DECAY_MILLI"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "CONTRACT_STALE_DECAY_MILLI: u32 = 500;", "CONTRACT_STALE_DECAY_MILLI"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "CONTRACT_HIGH_FAILURE_RATE_BPS: u32 = 6000;", "CONTRACT_HIGH_FAILURE_RATE_BPS"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "CONTRACT_HIGH_FAILURE_RATE_BPS: u32 = 6000;", "CONTRACT_HIGH_FAILURE_RATE_BPS"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "MIN_DEBT_FAILURE_SAMPLE: u32 = 5;", "MIN_DEBT_FAILURE_SAMPLE"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "MIN_DEBT_FAILURE_SAMPLE: u32 = 5;", "MIN_DEBT_FAILURE_SAMPLE"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "CONTRACT_COOLDOWN_DAYS: u32 = 14;", "CONTRACT_COOLDOWN_DAYS"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "CONTRACT_COOLDOWN_DAYS: u32 = 14;", "CONTRACT_COOLDOWN_DAYS"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "pub enum VerifiedSkillState", "VerifiedSkillState enum"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "pub enum VerifiedSkillState", "VerifiedSkillState enum"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "pub enum VerifiedSkillScope", "VerifiedSkillScope enum"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "pub enum VerifiedSkillScope", "VerifiedSkillScope enum"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "pub fn can_verified_skill_transition(", "can_verified_skill_transition"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "pub fn can_verified_skill_transition(", "can_verified_skill_transition"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "pub fn can_promote_verified_skill_to_central(", "can_promote_verified_skill_to_central"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "pub fn can_promote_verified_skill_to_central(", "can_promote_verified_skill_to_central"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "pub fn should_quarantine_for_skill_debt(", "should_quarantine_for_skill_debt"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "pub fn should_quarantine_for_skill_debt(", "should_quarantine_for_skill_debt"],
 ];
 for (const [file, needle, label] of constantChecks) {
   assertIncludes(file, needle, label);
@@ -756,6 +789,8 @@ const bodyParityTargets = [
   ["available_subagent_slots", "rattle/crates/promotion_gate_fsm/src/lib.rt", "crates/jeo-bot-policy/src/promotion_gate.rs", "expr"],
   ["is_valid_capability_ttl", "rattle/crates/promotion_gate_fsm/src/lib.rt", "crates/jeo-bot-policy/src/capability_token.rs", "expr"],
   ["is_lease_epoch_fenced", "rattle/crates/promotion_gate_fsm/src/lib.rt", "crates/jeo-bot-policy/src/capability_token.rs", "expr"],
+  ["can_promote_verified_skill_to_central", "rattle/crates/verified_skill_fsm/src/lib.rt", "crates/jeo-bot-policy/src/verified_skill_contract.rs", "expr"],
+  ["should_quarantine_for_skill_debt", "rattle/crates/verified_skill_fsm/src/lib.rt", "crates/jeo-bot-policy/src/verified_skill_contract.rs", "expr"],
 ];
 
 // 8b. Exact `can_plugin_transition` (36 pairs) and `can_steer_run` (72 pairs) matrix parity.
@@ -872,6 +907,33 @@ if (rtSubagentT && rsSubagentT) {
     }
   }
 }
+
+const VERIFIED_SKILL_STATES = ["Drafted", "Replaying", "NeedsConfirm", "Active", "CentralVerified", "Quarantined", "Retired"];
+const rtVerifiedT = parseTwoEnumMatrix(
+  "rattle/crates/verified_skill_fsm/src/lib.rt",
+  "can_verified_skill_transition",
+  "VerifiedSkillState",
+  VERIFIED_SKILL_STATES,
+  "VerifiedSkillState",
+  VERIFIED_SKILL_STATES,
+);
+const rsVerifiedT = parseTwoEnumMatrix(
+  "crates/jeo-bot-policy/src/verified_skill_contract.rs",
+  "can_verified_skill_transition",
+  "VerifiedSkillState",
+  VERIFIED_SKILL_STATES,
+  "VerifiedSkillState",
+  VERIFIED_SKILL_STATES,
+);
+let verifiedSkillTransitionChecks = 0;
+if (rtVerifiedT && rsVerifiedT) {
+  for (const [edge, rtVal] of rtVerifiedT.entries()) {
+    verifiedSkillTransitionChecks += 1;
+    if (rsVerifiedT.get(edge) !== rtVal) {
+      errors.push(`verified_skill_fsm can_verified_skill_transition mismatch on ${edge}: .rt=${rtVal} vs .rs=${rsVerifiedT.get(edge)}`);
+    }
+  }
+}
 let bodyParityChecks = 0;
 for (const [fnName, rtPath, rsPath, mode] of bodyParityTargets) {
   if (verifyBodyParity(fnName, rtPath, rsPath, mode)) {
@@ -915,6 +977,7 @@ console.log(
       pluginTransitionChecks,
       agentSteerChecks,
       subagentTransitionChecks,
+      verifiedSkillTransitionChecks,
       anttSpecChecks,
       bodyParityChecks,
       rattleCompilerExecuted: false,

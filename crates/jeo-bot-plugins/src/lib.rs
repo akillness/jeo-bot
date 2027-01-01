@@ -1,9 +1,15 @@
 #![forbid(unsafe_code)]
 
+pub mod contract_bridge;
 pub mod integrity;
 pub mod linter;
 pub mod manager;
 pub mod manifest;
+
+pub use contract_bridge::{
+    project_unified_skill_registry, sync_verified_contract_projection, KgSkillSnapshot,
+    UnifiedRegistryProjection, UnifiedSkillEntry,
+};
 
 pub use integrity::{compute_plugin_dir_sha256, compute_plugin_manifest_sha256, PluginDirDigest};
 pub use linter::{lint_plugin_content, PluginLintFinding, PluginLintResult};

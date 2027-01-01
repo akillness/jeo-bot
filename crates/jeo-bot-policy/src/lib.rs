@@ -23,6 +23,7 @@ pub mod skill_lifecycle_fsm;
 pub mod skill_scrub;
 pub mod task_fsm;
 pub mod team;
+pub mod verified_skill_contract;
 pub mod verify;
 
 pub use agent_login::*;
@@ -48,6 +49,7 @@ pub use skill_lifecycle_fsm::*;
 pub use skill_scrub::*;
 pub use task_fsm::*;
 pub use team::*;
+pub use verified_skill_contract::*;
 pub use verify::*;
 
 pub const RATTLE_UPSTREAM_COMMIT: &str = "3237c1496bb7566637d2bacf51c67d8c984d4e56";

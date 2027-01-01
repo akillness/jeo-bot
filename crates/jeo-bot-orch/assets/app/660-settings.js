@@ -220,6 +220,7 @@
       renderWorkspacesDrawer();
       renderPluginsSandboxDrawer();
       renderS4aIntelPanel();
+      renderS4bSkillsPanel();
     });
     // What could not be drawn while a field of an AI was in use can be drawn now.
     dom.agentsRouterSection.addEventListener("focusout", function (e) { if (isEditableElement(e.target)) flushHeldCards(); });

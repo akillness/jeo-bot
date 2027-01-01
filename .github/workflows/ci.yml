@@ -79,7 +79,7 @@ jobs:
         run: bun scripts/check-package.mjs
 
       - name: E2E npm CLI test (isolated standalone HOME)
-        run: node --test test/npm-cli.test.mjs test/web-ui-hosting.test.mjs test/page-shell.test.mjs test/page-limits.test.mjs test/page-chat.test.mjs test/page-composer.test.mjs test/page-list.test.mjs test/page-pages.test.mjs test/page-team.test.mjs test/page-phone.test.mjs test/page-s4a-intel.test.mjs
+        run: node --test test/npm-cli.test.mjs test/web-ui-hosting.test.mjs test/page-shell.test.mjs test/page-limits.test.mjs test/page-chat.test.mjs test/page-composer.test.mjs test/page-list.test.mjs test/page-pages.test.mjs test/page-team.test.mjs test/page-phone.test.mjs test/page-s4a-intel.test.mjs test/page-s4b-skills.test.mjs
 
       - name: E2E Bun CLI & global install test (isolated BUN_INSTALL)
         run: node --test test/bun-cli.test.mjs
@@ -158,7 +158,7 @@ jobs:
           node-version: "22"
 
       - name: Pairing code and offline shell
-        run: node --test test/web-ui-hosting.test.mjs test/page-shell.test.mjs test/page-limits.test.mjs test/page-chat.test.mjs test/page-composer.test.mjs test/page-list.test.mjs test/page-pages.test.mjs test/page-team.test.mjs test/page-phone.test.mjs test/page-s4a-intel.test.mjs
+        run: node --test test/web-ui-hosting.test.mjs test/page-shell.test.mjs test/page-limits.test.mjs test/page-chat.test.mjs test/page-composer.test.mjs test/page-list.test.mjs test/page-pages.test.mjs test/page-team.test.mjs test/page-phone.test.mjs test/page-s4a-intel.test.mjs test/page-s4b-skills.test.mjs
 
   # Paths, process ending and pipes differ there. The test brings its own stand-in for Tailscale.
   phone-windows:
@@ -250,7 +250,7 @@ jobs:
         run: bun scripts/check-package.mjs
 
       - name: E2E npm CLI test (isolated standalone HOME)
-        run: node --test test/npm-cli.test.mjs test/web-ui-hosting.test.mjs test/page-shell.test.mjs test/page-limits.test.mjs test/page-chat.test.mjs test/page-composer.test.mjs test/page-list.test.mjs test/page-pages.test.mjs test/page-team.test.mjs test/page-phone.test.mjs test/page-s4a-intel.test.mjs
+        run: node --test test/npm-cli.test.mjs test/web-ui-hosting.test.mjs test/page-shell.test.mjs test/page-limits.test.mjs test/page-chat.test.mjs test/page-composer.test.mjs test/page-list.test.mjs test/page-pages.test.mjs test/page-team.test.mjs test/page-phone.test.mjs test/page-s4a-intel.test.mjs test/page-s4b-skills.test.mjs
 
       - name: E2E Bun CLI & global install test (isolated BUN_INSTALL)
         run: node --test test/bun-cli.test.mjs

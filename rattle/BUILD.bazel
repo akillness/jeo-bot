@@ -13,6 +13,7 @@ filegroup(
         "//crates/scheduler_fsm:scheduler_fsm_files",
         "//crates/skill_lifecycle_fsm:skill_lifecycle_fsm_files",
         "//crates/task_fsm:task_fsm_files",
+        "//crates/verified_skill_fsm:verified_skill_fsm_files",
     ],
     visibility = ["//visibility:public"],
 )

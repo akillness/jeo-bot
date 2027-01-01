@@ -327,6 +327,7 @@
 
   function drawSkills() {
     renderSkillsV2Panel();
+    renderS4bSkillsPanel();
     const ev = evolveShown();
     renderBotChoice(dom.skillsBotPill, "evolve-bot:skills");
     if (!ev || ev.error) {

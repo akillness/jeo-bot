@@ -146,6 +146,7 @@
     renderWorkspacesDrawer();
     loadStage3Data();
     loadS4aData();
+    loadS4bData();
   }
 
   function saHeaderWithTip(titleText, tipKey) {

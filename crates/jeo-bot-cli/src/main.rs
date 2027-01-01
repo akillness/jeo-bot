@@ -8,6 +8,7 @@ mod host;
 mod mobile;
 mod provider;
 mod s4a;
+mod s4b;
 mod stage3;
 mod superagent;
 mod team;
@@ -496,6 +497,7 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
         "subagents" => s4a::run_subagents(&home, rest),
         "memory-blocks" => s4a::run_memory_blocks(&home, rest),
         "central" => s4a::run_central(&home, rest),
+        "verified-skills" => s4b::run_verified_skills(&home, rest),
         "orch" => handle_orch(&home, rest),
         "ui" => {
             validate_flags(

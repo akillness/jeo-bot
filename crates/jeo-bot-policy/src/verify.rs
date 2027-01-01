@@ -88,6 +88,14 @@ use crate::task_fsm::{
     is_terminal_state, is_valid_confirm_choice, TransitionDecision, MAX_CONCURRENT_TASKS,
     MAX_CONFIRM_OPTIONS, MAX_TASK_QUEUE_DEPTH, MAX_TASK_TITLE_CHARS,
 };
+use crate::verified_skill_contract::{
+    can_promote_verified_skill_to_central, can_verified_skill_transition,
+    is_terminal_verified_skill_state, should_quarantine_for_skill_debt, VerifiedSkillState,
+    CONTRACT_COOLDOWN_DAYS, CONTRACT_HIGH_FAILURE_RATE_BPS, CONTRACT_OVERLAP_HARD_REJECT_BPS,
+    CONTRACT_OVERLAP_WARN_BPS, CONTRACT_STALE_DECAY_MILLI, CONTRACT_STALE_IDLE_DAYS,
+    MAX_BOT_LOCAL_QUALITY_FAILURE_BPS, MAX_CONTRACT_DRAFT_REVISIONS, MIN_BOT_LOCAL_ACTIVE_TURNS,
+    MIN_CONTRACT_EVAL_CASES, MIN_DEBT_FAILURE_SAMPLE,
+};
 use crate::RATTLE_UPSTREAM_COMMIT;
 use jeo_bot_types::{
     AccessMode, JevAttestationTier, JevBackendKind, JevGateVerdict, ScheduleKind, SessionStatus,
@@ -653,6 +661,42 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         detail:
             "capability TTL/epoch fencing, subagent FSM/slots, and 5-layer promotion gate bounds"
                 .to_string(),
+    });
+
+    // 17. verified_skill_fsm
+    let verified_skill_ok = MIN_BOT_LOCAL_ACTIVE_TURNS == 5
+        && MAX_BOT_LOCAL_QUALITY_FAILURE_BPS == 1500
+        && MIN_CONTRACT_EVAL_CASES == 3
+        && MAX_CONTRACT_DRAFT_REVISIONS == 3
+        && CONTRACT_OVERLAP_WARN_BPS == 5000
+        && CONTRACT_OVERLAP_HARD_REJECT_BPS == 7500
+        && CONTRACT_STALE_IDLE_DAYS == 30
+        && CONTRACT_STALE_DECAY_MILLI == 500
+        && CONTRACT_HIGH_FAILURE_RATE_BPS == 6000
+        && MIN_DEBT_FAILURE_SAMPLE == 5
+        && CONTRACT_COOLDOWN_DAYS == 14
+        && can_verified_skill_transition(
+            VerifiedSkillState::Drafted,
+            VerifiedSkillState::Replaying,
+        )
+        && can_verified_skill_transition(
+            VerifiedSkillState::Active,
+            VerifiedSkillState::CentralVerified,
+        )
+        && !can_verified_skill_transition(
+            VerifiedSkillState::Drafted,
+            VerifiedSkillState::CentralVerified,
+        )
+        && is_terminal_verified_skill_state(VerifiedSkillState::Retired)
+        && can_promote_verified_skill_to_central(5, 1499, true, true)
+        && !can_promote_verified_skill_to_central(4, 0, true, true)
+        && should_quarantine_for_skill_debt(7500, 0, 1000, 0, 0)
+        && !should_quarantine_for_skill_debt(0, 1, 900, 0, 0);
+    checks.push(PolicyCheckResult {
+        crate_name: "verified_skill_fsm".to_string(),
+        passed: verified_skill_ok,
+        detail: "verified skill contract FSM, central promotion gate, and debt pruning bounds"
+            .to_string(),
     });
 
     let all_passed = checks.iter().all(|c| c.passed);

@@ -24,6 +24,10 @@ use room_run::{
 };
 pub mod router;
 pub use router::*;
+pub mod skill_debt;
+pub use skill_debt::*;
+pub mod skill_verifier;
+pub use skill_verifier::*;
 mod slack_threads;
 pub mod superagent;
 pub use superagent::*;
@@ -46,10 +50,11 @@ mod team_trouble;
 use chrono::{DateTime, TimeZone, Utc};
 use jeo_bot_agent::hooks::SkillOutcomeHook;
 pub use jeo_bot_agent::{
-    assemble_secretary_prompt_with_budget, assemble_secretary_prompt_with_kg,
-    assemble_secretary_prompt_with_kg_and_blocked_skills, assemble_secretary_prompt_with_tiers,
-    estimate_tokens, AgentDispatchRequest, AgentError, AgentTelemetryEvent, CuaActionRequest,
-    CuaActionVerdict, CuaExecutionPipeline, CuaGateStage, HookPipeline, LoopGuard,
+    assemble_secretary_prompt_with_budget, assemble_secretary_prompt_with_central_skills,
+    assemble_secretary_prompt_with_kg, assemble_secretary_prompt_with_kg_and_blocked_skills,
+    assemble_secretary_prompt_with_tiers, distill_verified_trajectories, estimate_tokens,
+    AgentDispatchRequest, AgentError, AgentTelemetryEvent, CuaActionRequest, CuaActionVerdict,
+    CuaExecutionPipeline, CuaGateStage, DistillOutcome, DistillRequest, HookPipeline, LoopGuard,
     PromptAssemblyContext, SteerCommand, StepTelemetryPublisher, ToolGate, TurnHookEvent,
     TurnHookPhase, TurnRuntimeGuard, DEFAULT_MAX_REPEATS,
 };
@@ -1269,7 +1274,23 @@ impl BotOrchestrator {
             )
             .ok()
         });
-        let assembled = assemble_secretary_prompt_with_tiers(
+        let central_verified_skills: Vec<(String, String)> = self
+            .home
+            .open_db()
+            .ok()
+            .and_then(|db| {
+                db.list_verified_skill_contracts(
+                    Some(jeo_bot_policy::VerifiedSkillScope::Central),
+                    None,
+                    Some(jeo_bot_policy::VerifiedSkillState::CentralVerified),
+                )
+                .ok()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.skill_slug, c.skill_toon))
+            .collect();
+        let assembled = assemble_secretary_prompt_with_central_skills(
             &self.home,
             &bot,
             PromptAssemblyContext {
@@ -1283,6 +1304,7 @@ impl BotOrchestrator {
             Some(&blocked_skills),
             tier2_core_blocks.as_deref(),
             tier3_central_block.as_deref(),
+            (!central_verified_skills.is_empty()).then_some(central_verified_skills.as_slice()),
         )?;
         let effective_role = opts.role.or(bot.role);
         let explicit_agent = opts.agent.or(bot.agent);
@@ -2924,6 +2946,10 @@ impl BotOrchestrator {
             if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
                 db.forget_subagent_traces_for_bot(&entry.bot_slug, &raw_norm)?;
             }
+            db.forget_verified_skill_contracts_for_bot(&entry.bot_slug, &entry.normalized_key)?;
+            if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
+                db.forget_verified_skill_contracts_for_bot(&entry.bot_slug, &raw_norm)?;
+            }
             self.home
                 .record_forgotten_tombstone(&entry.bot_slug, &entry.normalized_key)?;
             if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
@@ -2995,6 +3021,10 @@ impl BotOrchestrator {
         if !raw_norm.is_empty() && raw_norm != norm_key {
             db.forget_subagent_traces_for_bot(&slug, &raw_norm)?;
         }
+        db.forget_verified_skill_contracts_for_bot(&slug, &norm_key)?;
+        if !raw_norm.is_empty() && raw_norm != norm_key {
+            db.forget_verified_skill_contracts_for_bot(&slug, &raw_norm)?;
+        }
         self.home.record_forgotten_tombstone(&slug, &norm_key)?;
         if !raw_norm.is_empty() && raw_norm != norm_key {
             self.home.record_forgotten_tombstone(&slug, &raw_norm)?;
@@ -3047,6 +3077,7 @@ impl BotOrchestrator {
         }
         db.forget_memories_by_normalized_key(slug, &norm_key)?;
         db.forget_subagent_traces_for_bot(slug, &norm_key)?;
+        db.forget_verified_skill_contracts_for_bot(slug, &norm_key)?;
         self.home.record_forgotten_tombstone(slug, &norm_key)?;
         self.home.remove_memory_lines_matching(slug, &norm_key)?;
         db.clear_pending_kg_forget(&pending_key)?;
@@ -3138,6 +3169,88 @@ impl BotOrchestrator {
     ) -> Result<Vec<CentralPromotionLogEntry>, BotsError> {
         let kg = self.open_kg()?;
         Ok(kg.list_central_promotion_log(limit)?)
+    }
+
+    pub fn list_verified_skills(
+        &self,
+        bot_slug: &str,
+    ) -> Result<Vec<jeo_bot_store::VerifiedSkillContractRecord>, BotsError> {
+        let _ = self.home.load_bot(bot_slug)?;
+        let db = self.home.open_db()?;
+        Ok(db.list_verified_skill_contracts(
+            Some(jeo_bot_policy::VerifiedSkillScope::BotLocal),
+            Some(bot_slug),
+            None,
+        )?)
+    }
+
+    pub fn list_central_verified_skills(
+        &self,
+    ) -> Result<Vec<jeo_bot_store::VerifiedSkillContractRecord>, BotsError> {
+        let db = self.home.open_db()?;
+        Ok(db.list_verified_skill_contracts(
+            Some(jeo_bot_policy::VerifiedSkillScope::Central),
+            None,
+            Some(jeo_bot_policy::VerifiedSkillState::CentralVerified),
+        )?)
+    }
+
+    pub fn distill_verified_skill(
+        &self,
+        req: &DistillRequest,
+    ) -> Result<DistillOutcome, BotsError> {
+        let _ = self.home.load_bot(&req.bot_slug)?;
+        let db = self.home.open_db()?;
+        distill_verified_trajectories(&db, req).map_err(BotsError::InvalidArg)
+    }
+
+    pub fn replay_verified_skill(
+        &self,
+        runner: &dyn SkillSandboxRunner,
+        contract_id: &str,
+    ) -> Result<SkillReplayReport, BotsError> {
+        SandboxReplayVerifier::replay_contract(self, runner, contract_id, None, false)
+    }
+
+    pub fn confirm_verified_skill(
+        &self,
+        contract_id: &str,
+        owner_confirmed: bool,
+    ) -> Result<jeo_bot_store::VerifiedSkillContractRecord, BotsError> {
+        confirm_verified_skill(self, contract_id, owner_confirmed)
+    }
+
+    pub fn promote_verified_skill_to_central(
+        &self,
+        runner: &dyn SkillSandboxRunner,
+        contract_id: &str,
+        secondary_bot_slug: &str,
+        owner_confirmed: bool,
+    ) -> Result<CentralSkillPromotionReport, BotsError> {
+        promote_verified_skill_to_central(
+            self,
+            runner,
+            contract_id,
+            secondary_bot_slug,
+            owner_confirmed,
+        )
+    }
+
+    pub fn record_verified_skill_execution(
+        &self,
+        contract_id: &str,
+        succeeded: bool,
+        error_text: Option<&str>,
+    ) -> Result<jeo_bot_store::VerifiedSkillContractRecord, BotsError> {
+        SkillDebtPruner::record_execution(self, contract_id, succeeded, error_text)
+    }
+
+    pub fn prune_verified_skill(
+        &self,
+        contract_id: &str,
+        idle_days_override: Option<u32>,
+    ) -> Result<SkillDebtReport, BotsError> {
+        SkillDebtPruner::evaluate_and_prune(self, contract_id, idle_days_override)
     }
 
     pub fn memory_stats(&self, slug: &str) -> Result<MemoryStats, BotsError> {

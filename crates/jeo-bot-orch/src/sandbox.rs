@@ -1455,6 +1455,66 @@ pub fn run_sandbox_self_check(
     SandboxSelfCheckReport { ok, status, probes }
 }
 
+/// Phase S4-B live OS sandbox runner plugging `sandbox.rs` (macOS Seatbelt `enforce` /
+/// Linux `bwrap` / Windows `WindowsGuard`) directly into `jeo_bot_bots::SandboxReplayVerifier`.
+pub struct OrchSandboxRunner;
+
+impl jeo_bot_bots::SkillSandboxRunner for OrchSandboxRunner {
+    fn backend_name(&self) -> &'static str {
+        detect_sandbox_status(SandboxPolicyMode::Enforce)
+            .backend
+            .as_str()
+    }
+
+    fn run_probe(
+        &self,
+        req: &jeo_bot_bots::ReplaySandboxRequest,
+        audit_db: Option<&StateDb>,
+    ) -> Result<jeo_bot_bots::ReplaySandboxOutcome, String> {
+        let target_path = req.workspace.join(&req.check_filename);
+        let safe_name = req.check_filename.replace('\'', "");
+        #[cfg(unix)]
+        let (program, args) = (
+            "/bin/sh".to_string(),
+            vec![
+                "-c".to_string(),
+                format!(
+                    "cat '{}'",
+                    target_path.display().to_string().replace('\'', "'\\''")
+                ),
+            ],
+        );
+        #[cfg(windows)]
+        let (program, args) = (
+            "cmd.exe".to_string(),
+            vec!["/C".to_string(), format!("type \"{}\"", safe_name)],
+        );
+        let _ = (&target_path, &safe_name);
+
+        let sb_req = SandboxRunRequest {
+            mode: SandboxPolicyMode::Enforce,
+            egress: SandboxEgressMode::Deny,
+            workspace: req.workspace.clone(),
+            jeo_bot_home: req.jeo_bot_home.clone(),
+            user_home: req.user_home.clone(),
+            program,
+            args,
+            env: BTreeMap::new(),
+            timeout_secs: req.timeout_secs.max(5),
+        };
+        let res = run_sandboxed(&sb_req, audit_db).map_err(|e| e.to_string())?;
+        Ok(jeo_bot_bots::ReplaySandboxOutcome {
+            backend: res.backend.as_str().to_string(),
+            enforced: res.enforced,
+            exit_code: res.exit_code,
+            timed_out: res.timed_out,
+            duration_ms: res.duration_ms,
+            stdout: res.stdout,
+            stderr: res.stderr,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
