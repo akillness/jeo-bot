@@ -626,7 +626,8 @@
     ["errAiLimit", /^http 429 from|hit your limit|(session|usage|spend|5-hour|rate)[ _]limit|limit reached|usage credits|credit balance|quota exceeded|exceeded your current quota|insufficient_quota|too many requests/],
     ["errAiKey", /(invalid|incorrect) api key|api key not valid/],
     ["errAiSignIn", /^cli error [\s\S]*(token expired|invalid_grant|re-authenticate|unauthorized|not (signed|logged) in|signed out|sign in|log in|\/login|login required|(auth|session) expired|authentication failed|unauthenticated|no credential for)/],
-    ["errAiNoNetwork", /^cli error [\s\S]*(fetch failed|enotfound|econnrefused|eai_again|getaddrinfo|network is unreachable|could not resolve host)/]
+    ["errAiNoNetwork", /^cli error [\s\S]*(fetch failed|enotfound|econnrefused|eai_again|getaddrinfo|network is unreachable|could not resolve host)/],
+    ["errAiSlow", /^cli error [\s\S]*(timed out|request timeout|deadline exceeded|execution timed out)/]
   ];
 
   /* The part of an error that comes from an AI, its key and the id of the AI. `null`: it comes from
@@ -1302,8 +1303,11 @@
   function buildTeamMembers(box) {
     const cfg = teamConfig();
     const count = el("span", "group-count-pill", tf("teamMembersCount", { n: cfg.workers.length }));
-    box.appendChild(cardHead(t("teamMembers"), cfg.workers.length > 0 ? count : null));
-    if (cfg.workers.length === 0) box.appendChild(infoDot(t("teamMembers"), "teamMembersEmpty"));
+    box.appendChild(cardHead(
+      t("teamMembers"),
+      cfg.workers.length > 0 ? count : null,
+      cfg.workers.length === 0 ? "teamMembersEmpty" : null
+    ));
     const list = el("div", "team-member-list");
     list.id = "team-member-list";
     box.appendChild(list);

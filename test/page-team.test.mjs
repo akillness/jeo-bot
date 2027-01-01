@@ -499,10 +499,14 @@ test("an error of an AI is told in one plain sentence, and only what is sure", (
   // The words by which the server itself sorts what a program says.
   const words = (code) => [...code.matchAll(/^\s+"([^"]+)",$/gm)].map((found) => found[1]).filter((word) => !/^\d+$/.test(word));
   const sorts = rust("router.rs").match(/pub fn cli_failure_code[\s\S]*?\n\}/)[0].split("is_cli_auth_error_raw");
+  const [loginSort, timeoutSort = ""] = sorts[1].split('return "timeout"');
   const signIn = rust("lib.rs").match(/fn is_cli_auth_error_raw[\s\S]*?\n\}/)[0];
   assert.ok(words(sorts[0]).length > 8 && words(signIn).length > 8);
   for (const word of words(sorts[0])) assert.equal(kind(real("Cli", `Error: ${word}.`)), "errAiLimit", word);
-  for (const word of words(sorts[1]).concat(words(signIn))) assert.match(kind(real("Cli", `Error: ${word}.`)), /^errAi(SignIn|Key)$/, word);
+  const [loginWords, timeoutWords] = loginSort.split("if says(&[");
+  for (const word of words(loginWords).concat(words(signIn))) assert.match(kind(real("Cli", `Error: ${word}.`)), /^errAi(SignIn|Key)$/, word);
+  assert.ok(words(timeoutWords).length >= 4 && timeoutSort.length >= 0);
+  for (const word of words(timeoutWords)) assert.equal(kind(real("Cli", `Error: ${word}.`)), "errAiSlow", word);
 
   const raw = real("Cli", "it crashed");
   const note = page.makeErrorNote(raw);

@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::process::{Command, Stdio};
 
+#[cfg_attr(windows, allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Process {
     pid: u32,
@@ -16,11 +17,13 @@ struct Process {
 }
 
 /// The processes below an agent at one moment.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) struct ProcessTree {
     root: u32,
     below: Vec<Process>,
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 impl ProcessTree {
     pub fn of(root: u32) -> Self {
         Self {
@@ -45,6 +48,7 @@ impl ProcessTree {
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn kill_all(kill_bin: &str, pids: &[u32]) {
     if pids.is_empty() {
         return;
@@ -81,6 +85,7 @@ pub(crate) fn kill_tree_windows(pid: u32) {
         .status();
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn below(root: u32, all: &[Process]) -> Vec<Process> {
     let mut found: Vec<Process> = Vec::new();
     let mut parents = BTreeSet::from([root]);
@@ -101,6 +106,7 @@ fn below(root: u32, all: &[Process]) -> Vec<Process> {
 
 /// Every process of this machine. Empty when `ps` is missing or does not know these columns;
 /// then only the process group of the agent is stopped.
+#[cfg_attr(windows, allow(dead_code))]
 fn list() -> Vec<Process> {
     let out = Command::new("ps")
         .env("LC_ALL", "C")
@@ -114,6 +120,7 @@ fn list() -> Vec<Process> {
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn parse(text: &str) -> Vec<Process> {
     text.lines()
         .filter_map(|line| {

@@ -167,8 +167,8 @@ test("install.sh installs the pinned binary and refuses anything else", { skip }
 
 const pwsh = spawnSync("pwsh", ["-NoProfile", "-Command", "1"]).status === 0;
 
-test("install.ps1 prints a PATH command that works for every directory", { skip: skip || (pwsh ? false : "needs PowerShell") }, async (t) => {
-  const dir = fs.realpathSync(makeTempDir(t, "install-ps1"));
+test("install.ps1 prints a PATH command that works for every directory", { skip: pwsh ? false : "needs PowerShell" }, async (t) => {
+  const dir = fs.realpathSync.native(makeTempDir(t, "install-ps1"));
   const body = "a Windows binary";
   const assets = { "win32-x64": { sha256: sha256(body) } };
   fs.writeFileSync(path.join(dir, "native-manifest.json"), JSON.stringify({ version: "9.8.7", assets }));
@@ -181,9 +181,11 @@ test("install.ps1 prints a PATH command that works for every directory", { skip:
   const proc = spawn("pwsh", ["-NoProfile", "-File", path.join(dir, "install.ps1")], {
     cwd: dir,
     env: {
-      PATH: process.env.PATH,
+      ...process.env,
       HOME: dir,
+      USERPROFILE: dir,
       PROCESSOR_ARCHITECTURE: "AMD64",
+      PROCESSOR_ARCHITEW6432: "",
       JEO_BOT_HOME: "O'Brien",
       JEO_BOT_DOWNLOAD_BASE: `http://127.0.0.1:${server.address().port}`,
     },
@@ -192,8 +194,9 @@ test("install.ps1 prints a PATH command that works for every directory", { skip:
   proc.stdout.on("data", (chunk) => (output += chunk));
   proc.stderr.on("data", (chunk) => (output += chunk));
   assert.equal(await new Promise((resolve) => proc.on("close", resolve)), 0, output);
-  assert.equal(fs.readFileSync(path.join(dir, "O'Brien/bin/jbs.exe"), "utf8"), body);
-  assert.ok(output.includes(` + ';${dir}/O''Brien/bin', 'User')`), output);
+  assert.equal(fs.readFileSync(path.join(dir, "O'Brien", "bin", "jbs.exe"), "utf8"), body);
+  const expectedBin = path.join(dir, "O''Brien", "bin");
+  assert.ok(output.includes(`'${expectedBin}'`) && output.includes(`+ ';${expectedBin}')`), output);
 });
 
 // Stands in for the GitHub CLI: a release is a folder, "draft" is a file next to it. The file
@@ -500,7 +503,7 @@ test("check-version.mjs names the tag that a skipped release left out", (t) => {
   assert.equal(check("--release-tag", "v0.0.4").status, 0);
 });
 
-const readWorkflow = (name) => fs.readFileSync(path.join(root, ".github/workflows", name), "utf8");
+const readWorkflow = (name) => fs.readFileSync(path.join(root, ".github/workflows", name), "utf8").replaceAll("\r\n", "\n");
 
 function jobsOf(workflow) {
   const [, ...parts] = workflow.slice(workflow.indexOf("\njobs:\n")).split(/^ {2}([\w-]+):\n/m);
@@ -720,7 +723,7 @@ test("a release started by hand is a dry run unless it says otherwise", () => {
   const workflow = readWorkflow("npm-publish.yml");
   const input = workflow.split(/^ {6}dry_run:\n/m)[1].split(/^\S/m)[0];
   assert.match(input, /^ {8}type: boolean\n {8}default: true$/m);
-  const guide = fs.readFileSync(path.join(root, "docs/NPM_RELEASE.md"), "utf8");
+  const guide = fs.readFileSync(path.join(root, "docs/NPM_RELEASE.md"), "utf8").replaceAll("\r\n", "\n");
   const commands = guide.match(/gh workflow run npm-publish\.yml.*/g);
   assert.ok(commands.length >= 2);
   for (const command of commands) {

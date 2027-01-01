@@ -2043,6 +2043,7 @@ impl SmartRouterProvider {
 
         let mut attempts: Vec<RouterAttemptRecord> = Vec::new();
         let mut last_err: Option<AiError> = None;
+        let mut primary_timeout: Option<(&'static str, u64)> = None;
         let mut hop_count = 0usize;
         let mut idx = 0usize;
 
@@ -2127,6 +2128,15 @@ impl SmartRouterProvider {
                     return Ok((resp, decision));
                 }
                 Err(err) => {
+                    if attempts.is_empty() {
+                        if let AiError::Timeout {
+                            provider,
+                            timeout_secs,
+                        } = &err
+                        {
+                            primary_timeout = Some((*provider, *timeout_secs));
+                        }
+                    }
                     let lat_ms = attempt_start.elapsed().as_millis() as u64;
                     let action = classify_failure_for_route(&err, route, decision.profile);
                     let err_code = failure_code(&err);
@@ -2241,8 +2251,23 @@ impl SmartRouterProvider {
                 Some(audit_thinking.as_str()),
             );
         }
-        Err(last_err
-            .unwrap_or_else(|| AiError::Router("all router fallback attempts failed".to_string())))
+        let final_err = match last_err {
+            Some(err @ AiError::Cancelled { .. }) | Some(err @ AiError::Timeout { .. }) => err,
+            _ if Instant::now() >= deadline => AiError::Timeout {
+                provider: "router",
+                timeout_secs: total_timeout_secs,
+            },
+            _ if primary_timeout.is_some() => {
+                let (provider, timeout_secs) = primary_timeout.unwrap();
+                AiError::Timeout {
+                    provider,
+                    timeout_secs,
+                }
+            }
+            Some(err) => err,
+            None => AiError::Router("all router fallback attempts failed".to_string()),
+        };
+        Err(final_err)
     }
 
     pub fn complete_explicit_route(
@@ -2836,6 +2861,14 @@ pub fn cli_failure_code(message: &str, retryable: bool) -> &'static str {
         ])
     {
         return CLI_LOGIN;
+    }
+    if says(&[
+        "timed out",
+        "request timeout",
+        "deadline exceeded",
+        "execution timed out",
+    ]) {
+        return "timeout";
     }
     if retryable {
         "cli_retryable"
@@ -5007,9 +5040,78 @@ mod tests {
             ("Rate limit reached, try again in 2s", "cli_retryable"),
             ("503 overloaded", "cli_retryable"),
             ("fetch failed", "cli_retryable"),
+            ("deadline exceeded", "timeout"),
+            ("execution timed out after 5s", "timeout"),
         ] {
             assert_eq!(cli_failure_code(message, true), code, "{message}");
         }
+        assert_eq!(
+            cli_failure_code("request timed out after 2s", false),
+            "timeout"
+        );
         assert_eq!(cli_failure_code("it crashed", false), "cli_error");
+        assert_eq!(cli_failure_code("temporary error", true), "cli_retryable");
+        assert_eq!(
+            cli_failure_code("mention of timeout config flag", false),
+            "cli_error"
+        );
+    }
+
+    #[test]
+    fn primary_timeout_is_preserved_when_fallback_fails_with_non_timeout() {
+        let (dir, home) = make_temp_home("primary-to");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hang_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let hang_srv = thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf);
+                thread::sleep(Duration::from_secs(3));
+            }
+        });
+        let (fb_url, fb_calls, fb_handle) = spawn_mock_http(vec![(
+            400,
+            "Bad Request",
+            r#"{"error":"bad_request"}"#.into(),
+        )]);
+
+        let mut env = BTreeMap::new();
+        env.insert("OPENAI_API_KEY".into(), "test-key-openai".into());
+        let cfg = RouterConfig {
+            strategy: RoutingStrategy::Priority,
+            max_fallback_hops: 2,
+            routes: vec![
+                make_route(
+                    "openai",
+                    "m-hang",
+                    Some(hang_url),
+                    1,
+                    CostTier::Low,
+                    128_000,
+                ),
+                make_route("openai", "m-fb", Some(fb_url), 2, CostTier::Low, 128_000),
+            ],
+            ..Default::default()
+        };
+        let router = SmartRouterProvider::new(home)
+            .with_test_loopback(true)
+            .with_test_env(env);
+        let err = router
+            .complete_with_config(
+                &cfg,
+                &ChatRequest {
+                    bot_slug: "sec".into(),
+                    user_prompt: "hang test".into(),
+                    timeout_secs: Some(2),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(failure_code(&err), "timeout", "got err: {err}");
+        assert!(*fb_calls.lock().unwrap() >= 1);
+        let _ = fb_handle.join();
+        let _ = hang_srv.join();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

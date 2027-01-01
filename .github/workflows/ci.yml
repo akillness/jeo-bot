@@ -175,8 +175,22 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Setup Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Check workspace compiles on Windows
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Test Windows CLI and store helpers
+        run: cargo test -p jeo-bot-ai -p jeo-bot-store --lib --locked
+
       - name: Switch phone access on and off
         run: cargo test -p jeo-bot-orch --test phone --locked
+
+      - name: Launcher download and release tooling tests (incl. PowerShell install.ps1)
+        run: npm run test:packaging
 
   verify-macos:
     name: verify (macos-15)
