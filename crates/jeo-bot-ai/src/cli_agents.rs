@@ -4820,21 +4820,22 @@ exit 1"#,
     #[test]
     fn windows_command_candidate_prefers_cmd_over_posix_shim_and_wraps_ps1() {
         let dir = Path::new("/fake/npm");
+        let norm = |p: &Path| p.to_string_lossy().replace('\\', "/");
         let found = resolve_windows_command_candidate(dir, "codex", ".COM;.EXE;.BAT;.CMD", |p| {
-            let s = p.to_string_lossy();
+            let s = norm(p);
             s.ends_with("/codex") || s.ends_with("/codex.cmd")
         });
         assert_eq!(found, Some(dir.join("codex.cmd")));
 
         let exe_wins =
             resolve_windows_command_candidate(dir, "claude", ".COM;.EXE;.BAT;.CMD", |p| {
-                let s = p.to_string_lossy();
+                let s = norm(p);
                 s.ends_with("/claude.cmd") || s.ends_with("/claude.exe")
             });
         assert_eq!(exe_wins, Some(dir.join("claude.exe")));
 
         let ps1_found = resolve_windows_command_candidate(dir, "kimi", ".COM;.EXE", |p| {
-            p.to_string_lossy().ends_with("/kimi.ps1")
+            norm(p).ends_with("/kimi.ps1")
         });
         assert_eq!(ps1_found, Some(dir.join("kimi.ps1")));
         let (prog, argv) = wrap_windows_ps1_command(&dir.join("kimi.ps1"), &["login".to_string()]);

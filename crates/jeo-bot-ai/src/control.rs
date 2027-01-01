@@ -249,7 +249,7 @@ fn send_json_blocking(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            Err(e) if crate::is_io_timeout(&e) => {
                 return Err(AiError::Timeout {
                     provider,
                     timeout_secs,
