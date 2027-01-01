@@ -181,6 +181,18 @@ pub(super) fn handle_agent_dispatch(
             .get("allow_loopback")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        step_budget: parsed
+            .get("step_budget")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        subagent_roles: parsed
+            .get("subagent_roles")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            }),
     };
 
     let telemetry = Arc::new(BroadcastTelemetry {

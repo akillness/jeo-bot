@@ -24,6 +24,7 @@ const RATTLE_CRATES = [
   "plugin_lifecycle_fsm",
   "agent_steer_fsm",
   "sandbox_mode_fsm",
+  "promotion_gate_fsm",
 ];
 
 function read(rel) {
@@ -305,6 +306,38 @@ const constantChecks = [
   ["crates/jeo-bot-policy/src/sandbox_mode_fsm.rs", "pub fn decide_sandbox_execution(", "decide_sandbox_execution"],
   ["rattle/crates/sandbox_mode_fsm/src/lib.rt", "pub fn is_sandbox_enforced(", "is_sandbox_enforced"],
   ["crates/jeo-bot-policy/src/sandbox_mode_fsm.rs", "pub fn is_sandbox_enforced(", "is_sandbox_enforced"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "MIN_PROMOTION_SESSIONS: u32 = 2;", "MIN_PROMOTION_SESSIONS"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "MIN_PROMOTION_SESSIONS: u32 = 2;", "MIN_PROMOTION_SESSIONS"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "MIN_PROMOTION_BOTS: u32 = 2;", "MIN_PROMOTION_BOTS"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "MIN_PROMOTION_BOTS: u32 = 2;", "MIN_PROMOTION_BOTS"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "MIN_PROMOTION_CONFIDENCE_BPS: u32 = 8000;", "MIN_PROMOTION_CONFIDENCE_BPS"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "MIN_PROMOTION_CONFIDENCE_BPS: u32 = 8000;", "MIN_PROMOTION_CONFIDENCE_BPS"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "DEFAULT_SUBAGENT_STEP_BUDGET: u32 = 16;", "DEFAULT_SUBAGENT_STEP_BUDGET"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "DEFAULT_SUBAGENT_STEP_BUDGET: u32 = 16;", "DEFAULT_SUBAGENT_STEP_BUDGET"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "MAX_SUBAGENT_STEP_BUDGET: u32 = 32;", "MAX_SUBAGENT_STEP_BUDGET"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "MAX_SUBAGENT_STEP_BUDGET: u32 = 32;", "MAX_SUBAGENT_STEP_BUDGET"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "MAX_CONCURRENT_SUBAGENTS_PER_BOT: u32 = 4;", "MAX_CONCURRENT_SUBAGENTS_PER_BOT"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "MAX_CONCURRENT_SUBAGENTS_PER_BOT: u32 = 4;", "MAX_CONCURRENT_SUBAGENTS_PER_BOT"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "DEFAULT_EPHEMERAL_TRACE_TTL_DAYS: u32 = 7;", "DEFAULT_EPHEMERAL_TRACE_TTL_DAYS"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "DEFAULT_EPHEMERAL_TRACE_TTL_DAYS: u32 = 7;", "DEFAULT_EPHEMERAL_TRACE_TTL_DAYS"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "MAX_CAPABILITY_TOKEN_TTL_SECS: u64 = 900;", "MAX_CAPABILITY_TOKEN_TTL_SECS"],
+  ["crates/jeo-bot-policy/src/capability_token.rs", "MAX_CAPABILITY_TOKEN_TTL_SECS: u64 = 900;", "MAX_CAPABILITY_TOKEN_TTL_SECS"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "MAX_CAPABILITY_ACTIONS: u32 = 32;", "MAX_CAPABILITY_ACTIONS"],
+  ["crates/jeo-bot-policy/src/capability_token.rs", "MAX_CAPABILITY_ACTIONS: u32 = 32;", "MAX_CAPABILITY_ACTIONS"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "MAX_CAPABILITY_PATHS: u32 = 32;", "MAX_CAPABILITY_PATHS"],
+  ["crates/jeo-bot-policy/src/capability_token.rs", "MAX_CAPABILITY_PATHS: u32 = 32;", "MAX_CAPABILITY_PATHS"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "pub enum MemorySensitivity", "MemorySensitivity enum"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "pub enum MemorySensitivity", "MemorySensitivity enum"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "pub enum PromotionGateVerdict", "PromotionGateVerdict enum"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "pub enum PromotionGateVerdict", "PromotionGateVerdict enum"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "pub enum SubagentRunState", "SubagentRunState enum"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "pub enum SubagentRunState", "SubagentRunState enum"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "pub fn can_subagent_transition(", "can_subagent_transition"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "pub fn can_subagent_transition(", "can_subagent_transition"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "pub fn is_valid_capability_ttl(", "is_valid_capability_ttl"],
+  ["crates/jeo-bot-policy/src/capability_token.rs", "pub fn is_valid_capability_ttl(", "is_valid_capability_ttl"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "pub fn is_lease_epoch_fenced(", "is_lease_epoch_fenced"],
+  ["crates/jeo-bot-policy/src/capability_token.rs", "pub fn is_lease_epoch_fenced(", "is_lease_epoch_fenced"],
 ];
 for (const [file, needle, label] of constantChecks) {
   assertIncludes(file, needle, label);
@@ -719,6 +752,10 @@ const bodyParityTargets = [
   ["is_plugin_file_count_allowed", "rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "expr"],
   ["can_retry_steer", "rattle/crates/agent_steer_fsm/src/lib.rt", "crates/jeo-bot-policy/src/agent_steer_fsm.rs", "expr"],
   ["can_reroute_steer", "rattle/crates/agent_steer_fsm/src/lib.rt", "crates/jeo-bot-policy/src/agent_steer_fsm.rs", "expr"],
+  ["clamp_subagent_step_budget", "rattle/crates/promotion_gate_fsm/src/lib.rt", "crates/jeo-bot-policy/src/promotion_gate.rs", "expr"],
+  ["available_subagent_slots", "rattle/crates/promotion_gate_fsm/src/lib.rt", "crates/jeo-bot-policy/src/promotion_gate.rs", "expr"],
+  ["is_valid_capability_ttl", "rattle/crates/promotion_gate_fsm/src/lib.rt", "crates/jeo-bot-policy/src/capability_token.rs", "expr"],
+  ["is_lease_epoch_fenced", "rattle/crates/promotion_gate_fsm/src/lib.rt", "crates/jeo-bot-policy/src/capability_token.rs", "expr"],
 ];
 
 // 8b. Exact `can_plugin_transition` (36 pairs) and `can_steer_run` (72 pairs) matrix parity.
@@ -808,6 +845,33 @@ if (rtSteerT && rsSteerT) {
     }
   }
 }
+
+const SUBAGENT_STATES = ["Queued", "Running", "WaitingConfirm", "Done", "Failed", "Killed"];
+const rtSubagentT = parseTwoEnumMatrix(
+  "rattle/crates/promotion_gate_fsm/src/lib.rt",
+  "can_subagent_transition",
+  "SubagentRunState",
+  SUBAGENT_STATES,
+  "SubagentRunState",
+  SUBAGENT_STATES,
+);
+const rsSubagentT = parseTwoEnumMatrix(
+  "crates/jeo-bot-policy/src/promotion_gate.rs",
+  "can_subagent_transition",
+  "SubagentRunState",
+  SUBAGENT_STATES,
+  "SubagentRunState",
+  SUBAGENT_STATES,
+);
+let subagentTransitionChecks = 0;
+if (rtSubagentT && rsSubagentT) {
+  for (const [edge, rtVal] of rtSubagentT.entries()) {
+    subagentTransitionChecks += 1;
+    if (rsSubagentT.get(edge) !== rtVal) {
+      errors.push(`promotion_gate_fsm can_subagent_transition mismatch on ${edge}: .rt=${rtVal} vs .rs=${rsSubagentT.get(edge)}`);
+    }
+  }
+}
 let bodyParityChecks = 0;
 for (const [fnName, rtPath, rsPath, mode] of bodyParityTargets) {
   if (verifyBodyParity(fnName, rtPath, rsPath, mode)) {
@@ -850,6 +914,7 @@ console.log(
       sessionTransitionChecks,
       pluginTransitionChecks,
       agentSteerChecks,
+      subagentTransitionChecks,
       anttSpecChecks,
       bodyParityChecks,
       rattleCompilerExecuted: false,

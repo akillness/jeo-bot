@@ -73,6 +73,7 @@ mod once;
 mod page_files;
 pub(crate) mod phone;
 pub(crate) mod reader;
+pub(crate) mod s4a_api;
 mod skill_text;
 mod stage3_api;
 pub(crate) mod static_assets;
@@ -2583,6 +2584,7 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
         || agent_api::is_csrf_post_route(path)
         || superagent_api::is_csrf_post_route(path)
         || stage3_api::is_csrf_post_route(path)
+        || s4a_api::is_csrf_post_route(path)
     {
         return true;
     }
@@ -2640,6 +2642,7 @@ fn is_post_only_route(path: &str) -> bool {
         || agent_api::is_post_only_route(path)
         || superagent_api::is_post_only_route(path)
         || stage3_api::is_post_only_route(path)
+        || s4a_api::is_post_only_route(path)
     {
         return true;
     }
@@ -2691,6 +2694,7 @@ fn is_get_only_evolve_route(path: &str) -> bool {
         || agent_api::is_get_only_route(path)
         || superagent_api::is_get_only_route(path)
         || stage3_api::is_get_only_route(path)
+        || s4a_api::is_get_only_route(path)
     {
         return true;
     }
@@ -2718,6 +2722,7 @@ fn is_get_or_post_collection_route(path: &str) -> bool {
         path,
         "/api/ui/sessions" | "/api/ui/channels" | "/api/ui/rooms" | "/api/ui/todos"
     ) || superagent_api::is_get_or_post_collection_route(path)
+        || s4a_api::is_get_or_post_collection_route(path)
 }
 
 fn is_safe_path_id(raw: &str) -> bool {
@@ -3442,6 +3447,24 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         ("POST", p) if stage3_api::is_csrf_post_route(p) => {
             stage3_api::handle_post(home, stream, &caller, p, &body, server_token)
                 .expect("matched POST stage3 route")
+        }
+        (m, p)
+            if s4a_api::is_get_only_route(p)
+                || s4a_api::is_post_only_route(p)
+                || s4a_api::is_get_or_post_collection_route(p) =>
+        {
+            s4a_api::handle_ui(
+                home,
+                stream,
+                ui_state,
+                &caller,
+                m,
+                p,
+                &query_params,
+                &body,
+                server_token,
+            )
+            .expect("matched S4-A route")
         }
         ("POST", "/api/ui/code") => handle_ui_code(home, stream, ui_state, &body, server_token),
         ("GET", "/api/ui/evolve/overview") => {

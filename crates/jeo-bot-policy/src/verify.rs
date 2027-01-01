@@ -9,6 +9,10 @@ use crate::agent_steer_fsm::{
     AgentRunFsmState, AgentSteerAction, MAX_AGENT_STEPS_PER_RUN, MAX_STEER_REROUTES,
     MAX_STEER_RETRIES, MAX_STEER_SKIP_STEPS,
 };
+use crate::capability_token::{
+    is_attenuated_expiry_valid, is_lease_epoch_fenced, is_valid_capability_ttl,
+    MAX_CAPABILITY_ACTIONS, MAX_CAPABILITY_PATHS, MAX_CAPABILITY_TOKEN_TTL_SECS,
+};
 use crate::channels::{
     neutralize_slack_mentions, validate_discord_webhook_url, validate_env_var_name,
     validate_slack_webhook_url, verify_ed25519_raw, verify_slack_signature,
@@ -46,6 +50,14 @@ use crate::policy_gate::{
     MAX_ROUTER_COOLDOWN_SECS, MAX_ROUTER_FALLBACK_HOPS, READONLY_BOT_TOOLS, READONLY_TOOL_COUNT,
     ROUTER_CIRCUIT_BREAKER_COOLDOWN_SECS, ROUTER_CIRCUIT_BREAKER_THRESHOLD, SKILL_TOON_MAX_BYTES,
     SLACK_MAX_MESSAGE_CHARS, WEBHOOK_REPLAY_WINDOW_SECS,
+};
+use crate::promotion_gate::{
+    available_subagent_slots, can_subagent_transition, clamp_subagent_step_budget,
+    decide_promotion_gate_core, is_reserved_bot_slug, is_terminal_subagent_state,
+    MemorySensitivity, PromotionGateVerdict, SubagentRunState, DEFAULT_EPHEMERAL_TRACE_TTL_DAYS,
+    DEFAULT_SUBAGENT_STEP_BUDGET, MAX_CONCURRENT_SUBAGENTS_PER_BOT, MAX_SUBAGENT_STEP_BUDGET,
+    MIN_PROMOTION_BOTS, MIN_PROMOTION_CONFIDENCE_BPS, MIN_PROMOTION_SESSIONS,
+    RESERVED_CENTRAL_BOT_SLUG,
 };
 use crate::room_fsm::{
     can_dispatch_in_session, can_session_transition, clamp_max_hops, clamp_max_turns,
@@ -597,6 +609,50 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         crate_name: "sandbox_mode_fsm".to_string(),
         passed: sandbox_fsm_ok,
         detail: "sandbox off/observe/enforce decision table and timeout clamping".to_string(),
+    });
+
+    // 16. promotion_gate_fsm + capability_token bounds
+    let promo_cap_ok = MIN_PROMOTION_SESSIONS == 2
+        && MIN_PROMOTION_BOTS == 2
+        && MIN_PROMOTION_CONFIDENCE_BPS == 8000
+        && DEFAULT_SUBAGENT_STEP_BUDGET == 16
+        && MAX_SUBAGENT_STEP_BUDGET == 32
+        && MAX_CONCURRENT_SUBAGENTS_PER_BOT == 4
+        && DEFAULT_EPHEMERAL_TRACE_TTL_DAYS == 7
+        && RESERVED_CENTRAL_BOT_SLUG == "__central__"
+        && MAX_CAPABILITY_TOKEN_TTL_SECS == 900
+        && MAX_CAPABILITY_ACTIONS == 32
+        && MAX_CAPABILITY_PATHS == 32
+        && is_reserved_bot_slug(RESERVED_CENTRAL_BOT_SLUG)
+        && is_valid_capability_ttl(100, 1000)
+        && !is_valid_capability_ttl(100, 1001)
+        && is_attenuated_expiry_valid(1000, 900, 100)
+        && !is_attenuated_expiry_valid(1000, 1001, 100)
+        && is_lease_epoch_fenced(2, 2)
+        && !is_lease_epoch_fenced(0, 0)
+        && clamp_subagent_step_budget(0) == DEFAULT_SUBAGENT_STEP_BUDGET
+        && clamp_subagent_step_budget(99) == MAX_SUBAGENT_STEP_BUDGET
+        && available_subagent_slots(4) == 0
+        && can_subagent_transition(SubagentRunState::Queued, SubagentRunState::Running)
+        && !can_subagent_transition(SubagentRunState::Queued, SubagentRunState::Done)
+        && is_terminal_subagent_state(SubagentRunState::Killed)
+        && decide_promotion_gate_core(MemorySensitivity::BotLocal, true, 2, 2, 9000, true, true)
+            == PromotionGateVerdict::RejectPrivacy
+        && decide_promotion_gate_core(
+            MemorySensitivity::ShareableDomain,
+            true,
+            2,
+            1,
+            8000,
+            true,
+            true,
+        ) == PromotionGateVerdict::Approve;
+    checks.push(PolicyCheckResult {
+        crate_name: "promotion_gate_fsm".to_string(),
+        passed: promo_cap_ok,
+        detail:
+            "capability TTL/epoch fencing, subagent FSM/slots, and 5-layer promotion gate bounds"
+                .to_string(),
     });
 
     let all_passed = checks.iter().all(|c| c.passed);

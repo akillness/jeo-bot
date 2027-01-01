@@ -1913,6 +1913,9 @@ fn handle_connection(
                 ),
             }
         }
+        (m, p) if ui::s4a_api::is_v1_route(p) => {
+            ui::s4a_api::handle_v1(home, &stream, &orch, m, p, query, &body)
+        }
         ("POST", "/rpc") => {
             let parsed = match serde_json::from_slice::<Value>(&body) {
                 Ok(v) if v.is_object() => v,

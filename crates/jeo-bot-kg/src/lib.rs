@@ -1,17 +1,23 @@
 #![forbid(unsafe_code)]
 
 pub mod cache_recall;
+pub mod central_ontology;
 pub mod code_index;
 pub mod graph;
+pub mod memory_blocks;
 pub mod ontology;
+pub mod promotion_engine;
 pub mod retrieval;
 pub mod skills;
 pub mod vectors;
 
 pub use cache_recall::*;
+pub use central_ontology::*;
 pub use code_index::*;
 pub use graph::*;
+pub use memory_blocks::*;
 pub use ontology::*;
+pub use promotion_engine::*;
 pub use retrieval::*;
 pub use skills::*;
 pub use vectors::*;
@@ -28,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
-pub const KG_SCHEMA_VERSION: i64 = 1;
+pub const KG_SCHEMA_VERSION: i64 = 2;
 pub const KG_MAX_PAGE_COUNT: u64 = 65_536; // 256 MiB hard cap at 4 KiB page size
 pub const KG_WAL_AUTOCHECKPOINT: i64 = 1000;
 pub const KG_JOURNAL_SIZE_LIMIT: i64 = 8_388_608; // 8 MiB WAL cap
@@ -308,11 +314,101 @@ impl KgDb {
             )
             .ok()
             .is_some_and(|v| v == "1");
-        if cols_ensured && self.v1_health_ok_readonly() {
-            return Ok(());
+        if !(cols_ensured && self.v1_health_ok_readonly()) {
+            self.ensure_v1_columns()?;
         }
-        self.ensure_v1_columns()?;
+        let cur_ver: i64 = self
+            .conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+        if cur_ver < 2 {
+            self.migrate_v1_to_v2()?;
+        }
         Ok(())
+    }
+
+    /// Idempotent additive `kg.db` v1 -> v2 migration for Phase S4-A:
+    /// - Tier 2 `bot_memory_blocks`
+    /// - Bitemporal & sensitivity columns on `kg_entities`
+    /// - Tier 3 `central_promotion_log`
+    fn migrate_v1_to_v2(&self) -> Result<(), KgError> {
+        let has_col = |conn: &Connection, table: &str, col: &str| -> Result<bool, KgError> {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let names: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(names.iter().any(|n| n == col))
+        };
+        let entity_alters: &[(&str, &str)] = &[
+            (
+                "valid_from",
+                "ALTER TABLE kg_entities ADD COLUMN valid_from TEXT;",
+            ),
+            (
+                "valid_until",
+                "ALTER TABLE kg_entities ADD COLUMN valid_until TEXT;",
+            ),
+            (
+                "superseded_by",
+                "ALTER TABLE kg_entities ADD COLUMN superseded_by TEXT;",
+            ),
+            (
+                "sensitivity",
+                "ALTER TABLE kg_entities ADD COLUMN sensitivity TEXT NOT NULL DEFAULT 'bot_local';",
+            ),
+            (
+                "canonical_central_id",
+                "ALTER TABLE kg_entities ADD COLUMN canonical_central_id TEXT;",
+            ),
+        ];
+        self.with_immediate("sp_kg_migrate_v2", |conn| {
+            let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+            if inner_ver >= 2 {
+                return Ok(());
+            }
+            for &(col, ddl) in entity_alters {
+                if !has_col(conn, "kg_entities", col)? {
+                    conn.execute_batch(ddl)?;
+                }
+            }
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_kg_entities_bot_norm;
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_kg_entities_bot_norm
+                     ON kg_entities(bot_slug, normalized_name)
+                     WHERE tombstoned_at IS NULL AND canonical_redirect_id IS NULL AND valid_until IS NULL;
+                 CREATE INDEX IF NOT EXISTS idx_kg_entities_valid
+                     ON kg_entities(bot_slug, valid_until);
+                 CREATE INDEX IF NOT EXISTS idx_kg_entities_central
+                     ON kg_entities(canonical_central_id);
+
+                 CREATE TABLE IF NOT EXISTS bot_memory_blocks (
+                     bot_slug TEXT NOT NULL,
+                     block_key TEXT NOT NULL,
+                     sensitivity TEXT NOT NULL DEFAULT 'bot_local',
+                     content TEXT NOT NULL,
+                     char_cap INTEGER NOT NULL DEFAULT 1500,
+                     version INTEGER NOT NULL DEFAULT 1,
+                     updated_at TEXT NOT NULL,
+                     PRIMARY KEY (bot_slug, block_key)
+                 );
+
+                 CREATE TABLE IF NOT EXISTS central_promotion_log (
+                     id TEXT PRIMARY KEY,
+                     central_entity_id TEXT NOT NULL,
+                     source_bot_slugs_json TEXT NOT NULL,
+                     source_session_count INTEGER NOT NULL,
+                     provenance_tier TEXT NOT NULL,
+                     confidence_bps INTEGER NOT NULL,
+                     schema_check_verdict TEXT NOT NULL,
+                     superseded_entity_id TEXT,
+                     receipt_sha256 TEXT NOT NULL,
+                     created_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_central_promo_created
+                     ON central_promotion_log(created_at DESC);
+                 PRAGMA user_version = 2;",
+            )?;
+            Ok(())
+        })
     }
 
     /// Pure read-only check verifying that FTS5 tables/triggers and bootstrap ontology snapshots
@@ -1916,7 +2012,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 1);
+        assert_eq!(ver, KG_SCHEMA_VERSION);
 
         let all_fts = [
             "code_chunks_fts",
@@ -2239,7 +2335,7 @@ END;
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 1);
+        assert_eq!(ver, KG_SCHEMA_VERSION);
 
         // Verify all base rows survived intact.
         for (tbl, expected) in [

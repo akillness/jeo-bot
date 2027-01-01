@@ -28,6 +28,7 @@
 | `crates/plugin_lifecycle_fsm` | `crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs` | `PLUGIN_MANIFEST_VERSION = 2`, `MAX_PLUGIN_CAPABILITIES = 4`, `MAX_PLUGIN_MANIFEST_BYTES = 65536`, `MAX_PLUGIN_FILE_BYTES = 262144`, `MAX_PLUGIN_FILES = 64`, 36-pair `can_plugin_transition` matrix, terminal `Revoked`, activation gate |
 | `crates/agent_steer_fsm` | `crates/jeo-bot-policy/src/agent_steer_fsm.rs` | `MAX_STEER_RETRIES = 5`, `MAX_STEER_SKIP_STEPS = 8`, `MAX_STEER_REROUTES = 3`, `MAX_AGENT_STEPS_PER_RUN = 32`, 72-pair `can_steer_run` matrix, terminal `Completed`/`Cancelled` guard |
 | `crates/sandbox_mode_fsm` | `crates/jeo-bot-policy/src/sandbox_mode_fsm.rs` | `SANDBOX_DEFAULT_TIMEOUT_SECS = 60`, `SANDBOX_MAX_TIMEOUT_SECS = 600`, `SANDBOX_MAX_OUTPUT_BYTES = 65536`, `SANDBOX_SECRET_SCAN_MAX_DEPTH = 4`, `decide_sandbox_execution` (`Observe` fallback vs `Enforce` fail-closed), `clamp_sandbox_timeout_secs` |
+| `crates/promotion_gate_fsm` | `crates/jeo-bot-policy/src/promotion_gate.rs`, `capability_token.rs` | `MIN_PROMOTION_SESSIONS = 2`, `MIN_PROMOTION_BOTS = 2`, `MIN_PROMOTION_CONFIDENCE_BPS = 8000`, `DEFAULT_SUBAGENT_STEP_BUDGET = 16`, `MAX_SUBAGENT_STEP_BUDGET = 32`, `MAX_CONCURRENT_SUBAGENTS_PER_BOT = 4`, `DEFAULT_EPHEMERAL_TRACE_TTL_DAYS = 7`, `MAX_CAPABILITY_TOKEN_TTL_SECS = 900`, `MAX_CAPABILITY_ACTIONS = 32`, `MAX_CAPABILITY_PATHS = 32`, 36-pair `can_subagent_transition`, TTL & `lease_epoch` fencing |
 
 ## Checking Proofs on x86-64 Linux
 

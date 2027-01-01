@@ -47,11 +47,11 @@ use chrono::{DateTime, TimeZone, Utc};
 use jeo_bot_agent::hooks::SkillOutcomeHook;
 pub use jeo_bot_agent::{
     assemble_secretary_prompt_with_budget, assemble_secretary_prompt_with_kg,
-    assemble_secretary_prompt_with_kg_and_blocked_skills, estimate_tokens, AgentDispatchRequest,
-    AgentError, AgentTelemetryEvent, CuaActionRequest, CuaActionVerdict, CuaExecutionPipeline,
-    CuaGateStage, HookPipeline, LoopGuard, PromptAssemblyContext, SteerCommand,
-    StepTelemetryPublisher, ToolGate, TurnHookEvent, TurnHookPhase, TurnRuntimeGuard,
-    DEFAULT_MAX_REPEATS,
+    assemble_secretary_prompt_with_kg_and_blocked_skills, assemble_secretary_prompt_with_tiers,
+    estimate_tokens, AgentDispatchRequest, AgentError, AgentTelemetryEvent, CuaActionRequest,
+    CuaActionVerdict, CuaExecutionPipeline, CuaGateStage, HookPipeline, LoopGuard,
+    PromptAssemblyContext, SteerCommand, StepTelemetryPublisher, ToolGate, TurnHookEvent,
+    TurnHookPhase, TurnRuntimeGuard, DEFAULT_MAX_REPEATS,
 };
 pub use jeo_bot_ai::{
     default_route_for_provider, probe_claude_cli, probe_ollama_reachable, AgentBinaryOverrides,
@@ -66,6 +66,10 @@ pub use jeo_bot_jev::{
     JevRouterStatusSnapshot, OutputCompressor, RawCommandOutput,
 };
 use jeo_bot_jev::{JevRouter, LocalBgeM3Http, LocalBgeRerankerClient};
+pub use jeo_bot_kg::{
+    BotMemoryBlock, CentralEntityRecord, CentralPromotionLogEntry, CentralPromotionRequest,
+    CentralPromotionResult, Mem0DistillOp, Mem0DistillRequest, Mem0DistillResult,
+};
 pub use jeo_bot_kg::{KgDb, KgError};
 use jeo_bot_mcp::{
     call_http_tool, call_stdio_tool, list_bot_mcp_summaries, load_bot_tools, qualify_mcp_tool,
@@ -779,6 +783,16 @@ impl BotOrchestrator {
     }
 
     pub fn create_bot(&self, params: CreateBotParams) -> Result<BotConfig, BotsError> {
+        if jeo_bot_policy::is_reserved_bot_slug(&params.name)
+            || params
+                .slug
+                .as_deref()
+                .is_some_and(jeo_bot_policy::is_reserved_bot_slug)
+        {
+            return Err(BotsError::InvalidArg(
+                "bot slug/name '__central__' and '__*'-prefixed names are reserved".to_string(),
+            ));
+        }
         let make = |slug: &str| self.create_bot_as(slug, params.clone());
         self.with_free_slug(&params.name, params.slug.as_deref(), make)
     }
@@ -1241,7 +1255,21 @@ impl BotOrchestrator {
                 }
             }
         }
-        let assembled = assemble_secretary_prompt_with_kg_and_blocked_skills(
+        let tier2_core_blocks = kg_db_opt.as_ref().and_then(|kg| {
+            kg.pack_memory_blocks_for_prompt(
+                &bot.slug,
+                jeo_bot_policy::DEFAULT_CORE_MEMORY_BUDGET_CHARS as usize,
+            )
+            .ok()
+        });
+        let tier3_central_block = kg_db_opt.as_ref().and_then(|kg| {
+            kg.pack_central_context_for_prompt(
+                prompt,
+                jeo_bot_policy::DEFAULT_KG_MEMORY_BUDGET_CHARS / 2,
+            )
+            .ok()
+        });
+        let assembled = assemble_secretary_prompt_with_tiers(
             &self.home,
             &bot,
             PromptAssemblyContext {
@@ -1253,6 +1281,8 @@ impl BotOrchestrator {
             },
             kg_packed.as_ref(),
             Some(&blocked_skills),
+            tier2_core_blocks.as_deref(),
+            tier3_central_block.as_deref(),
         )?;
         let effective_role = opts.role.or(bot.role);
         let explicit_agent = opts.agent.or(bot.agent);
@@ -2890,6 +2920,10 @@ impl BotOrchestrator {
             if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
                 let _ = db.forget_memories_by_normalized_key(&entry.bot_slug, &raw_norm)?;
             }
+            db.forget_subagent_traces_for_bot(&entry.bot_slug, &entry.normalized_key)?;
+            if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
+                db.forget_subagent_traces_for_bot(&entry.bot_slug, &raw_norm)?;
+            }
             self.home
                 .record_forgotten_tombstone(&entry.bot_slug, &entry.normalized_key)?;
             if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
@@ -2957,6 +2991,10 @@ impl BotOrchestrator {
         if !raw_norm.is_empty() && raw_norm != norm_key {
             removed_count += db.forget_memories_by_normalized_key(&slug, &raw_norm)?;
         }
+        db.forget_subagent_traces_for_bot(&slug, &norm_key)?;
+        if !raw_norm.is_empty() && raw_norm != norm_key {
+            db.forget_subagent_traces_for_bot(&slug, &raw_norm)?;
+        }
         self.home.record_forgotten_tombstone(&slug, &norm_key)?;
         if !raw_norm.is_empty() && raw_norm != norm_key {
             self.home.record_forgotten_tombstone(&slug, &raw_norm)?;
@@ -2972,6 +3010,134 @@ impl BotOrchestrator {
             state_db_removed_count: removed_count,
             additional_state_db_removed: removed_count.saturating_sub(1),
         })
+    }
+
+    /// Fail-closed atomic forget across all 3 memory tiers (Tier 1 traces, Tier 2 blocks/KG/MEMORY.md,
+    /// and Tier 3 `__central__` + `central_promotion_log`) plus `state.db` `bot_memories` and tombstones.
+    pub fn forget_fact_across_all_tiers(
+        &self,
+        slug: &str,
+        raw_fact: &str,
+    ) -> Result<jeo_bot_kg::ForgetKgReport, BotsError> {
+        let norm_key = jeo_bot_store::normalize_memory_fact(raw_fact);
+        if norm_key.is_empty() {
+            return Err(BotsError::InvalidArg(
+                "fact to forget cannot be empty".into(),
+            ));
+        }
+        let db = self.home.open_db()?;
+        let mem_lease = format!("memory:{slug}");
+        if db.try_acquire_lease_fenced(&mem_lease, 30_000)?.is_none() {
+            return Err(BotsError::InvalidArg(format!(
+                "memory operation already in progress for bot '{slug}'"
+            )));
+        }
+        let _guard = LeaseGuard::new(&db, mem_lease);
+        let pending_key = db.record_pending_kg_forget(slug, &norm_key, raw_fact, None)?;
+        let kg = self.open_kg()?;
+        let report = kg.forget_by_normalized_key(slug, &norm_key)?;
+        let skills_root = self.home.bot_dir(slug).join("skills");
+        if skills_root.is_dir() {
+            let _ = kg.quarantine_derived_drafts_for_key(
+                slug,
+                &report.tombstone_key_hash,
+                &skills_root,
+            )?;
+            let _ = kg.scrub_quarantine_files_for_key(slug, &skills_root, &norm_key)?;
+        }
+        db.forget_memories_by_normalized_key(slug, &norm_key)?;
+        db.forget_subagent_traces_for_bot(slug, &norm_key)?;
+        self.home.record_forgotten_tombstone(slug, &norm_key)?;
+        self.home.remove_memory_lines_matching(slug, &norm_key)?;
+        db.clear_pending_kg_forget(&pending_key)?;
+        let _ = db.try_checkpoint_truncate_or_mark_pending();
+        Ok(report)
+    }
+
+    pub fn list_bot_subagents(
+        &self,
+        bot_slug: &str,
+        limit: usize,
+    ) -> Result<Vec<jeo_bot_store::SubagentRunRecord>, BotsError> {
+        let _ = self.home.load_bot(bot_slug)?;
+        let db = self.home.open_db()?;
+        Ok(db.list_subagent_runs_for_bot(bot_slug, limit)?)
+    }
+
+    pub fn get_subagent_detail(
+        &self,
+        subagent_id: &str,
+    ) -> Result<
+        Option<(
+            jeo_bot_store::SubagentRunRecord,
+            Vec<jeo_bot_store::SubagentTraceRecord>,
+        )>,
+        BotsError,
+    > {
+        let db = self.home.open_db()?;
+        let Some(run) = db.get_subagent_run(subagent_id)? else {
+            return Ok(None);
+        };
+        let traces = db.list_subagent_traces(subagent_id, 100)?;
+        Ok(Some((run, traces)))
+    }
+
+    pub fn purge_expired_subagent_traces(
+        &self,
+        cutoff_iso: Option<&str>,
+    ) -> Result<usize, BotsError> {
+        let db = self.home.open_db()?;
+        Ok(db.purge_expired_subagent_traces(cutoff_iso)?)
+    }
+
+    pub fn list_bot_memory_blocks(&self, bot_slug: &str) -> Result<Vec<BotMemoryBlock>, BotsError> {
+        let _ = self.home.load_bot(bot_slug)?;
+        let kg = self.open_kg()?;
+        Ok(kg.list_memory_blocks(bot_slug)?)
+    }
+
+    pub fn update_bot_memory_block(
+        &self,
+        bot_slug: &str,
+        block_key: &str,
+        content: &str,
+        append: bool,
+        sensitivity: Option<jeo_bot_policy::MemorySensitivity>,
+        char_cap: Option<usize>,
+    ) -> Result<BotMemoryBlock, BotsError> {
+        let _ = self.home.load_bot(bot_slug)?;
+        let kg = self.open_kg()?;
+        if append {
+            Ok(kg.memory_block_append(bot_slug, block_key, content, sensitivity)?)
+        } else {
+            Ok(kg.memory_block_replace(bot_slug, block_key, content, sensitivity, char_cap)?)
+        }
+    }
+
+    pub fn query_central_ontology(
+        &self,
+        query: Option<&str>,
+        as_of: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CentralEntityRecord>, BotsError> {
+        let kg = self.open_kg()?;
+        Ok(kg.query_central_ontology(query, as_of, limit)?)
+    }
+
+    pub fn promote_to_central_ontology(
+        &self,
+        req: &CentralPromotionRequest,
+    ) -> Result<CentralPromotionResult, BotsError> {
+        let kg = self.open_kg()?;
+        Ok(kg.promote_to_central(req)?)
+    }
+
+    pub fn list_central_promotions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<CentralPromotionLogEntry>, BotsError> {
+        let kg = self.open_kg()?;
+        Ok(kg.list_central_promotion_log(limit)?)
     }
 
     pub fn memory_stats(&self, slug: &str) -> Result<MemoryStats, BotsError> {

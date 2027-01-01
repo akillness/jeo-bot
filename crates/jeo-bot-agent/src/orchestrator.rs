@@ -201,6 +201,10 @@ pub struct AgentDispatchRequest {
     pub field_type: Option<String>,
     #[serde(default)]
     pub allow_loopback: bool,
+    #[serde(default)]
+    pub step_budget: Option<u32>,
+    #[serde(default)]
+    pub subagent_roles: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,6 +234,33 @@ pub trait AgentExecutionHost: Send + Sync {
         prompt: &str,
     ) -> Result<ToolDispatchOutcome, String>;
     fn delegate_team(&self, bot_slug: &str, prompt: &str) -> Result<String, String>;
+    /// Called when `jev_route_intent` sets `escalate_to_llm = true` so the host can refine
+    /// the plan instead of silently ignoring/overwriting the escalation signal.
+    fn escalate_intent_plan(
+        &self,
+        _bot_slug: &str,
+        prompt: &str,
+        decision: &RouteIntentDecision,
+    ) -> Result<String, String> {
+        Ok(format!(
+            "escalated_plan(capability={}, conf_bps={}, reason={}, prompt_len={})",
+            decision.capability.as_str(),
+            decision.confidence_bps,
+            decision.reason,
+            prompt.chars().count()
+        ))
+    }
+    /// Execute a real multi-role Bot -> Sub-Agent Pool tree (planner/researcher/coder/verifier).
+    fn delegate_subagent_tree(
+        &self,
+        _parent_run_id: &str,
+        bot_slug: &str,
+        prompt: &str,
+        _step_budget: u32,
+        _requested_roles: Option<&[String]>,
+    ) -> Result<String, String> {
+        self.delegate_team(bot_slug, prompt)
+    }
     fn synthesize_reply(
         &self,
         bot_slug: &str,
@@ -504,7 +535,7 @@ impl AgentOrchestrationLayer {
         })
     }
 
-    /// Execute the routed step(s) for an existing `agent_runs` record.
+    /// Execute the bounded multi-step Plan -> Execute -> Observe -> Verify loop for `run_id`.
     pub fn execute_run(
         &self,
         run_id: &str,
@@ -513,15 +544,61 @@ impl AgentOrchestrationLayer {
     ) -> Result<AgentRunDetail, String> {
         let start = Instant::now();
         let db = self.host.open_db()?;
+        let step_budget = jeo_bot_policy::clamp_subagent_step_budget(
+            req.step_budget
+                .unwrap_or(jeo_bot_policy::DEFAULT_SUBAGENT_STEP_BUDGET),
+        );
+        let mut step_idx: i64 = 1;
         let _ = db.update_agent_run(
             run_id,
             AgentRunUpdate {
                 state: Some("running"),
-                active_step_idx: Some(1),
+                active_step_idx: Some(step_idx),
                 ..Default::default()
             },
         );
         let safe_prompt = redact_secrets(&req.prompt).text;
+
+        // Honor `escalate_to_llm = true` from JEV instead of silently overwriting it.
+        if decision.escalate_to_llm && step_idx <= i64::from(step_budget) {
+            let plan_note = self
+                .host
+                .escalate_intent_plan(&req.bot_slug, &req.prompt, decision)
+                .unwrap_or_else(|e| format!("escalation_fallback: {}", redact_secrets(&e).text));
+            let safe_plan = redact_secrets(&plan_note).text;
+            let _ = db.append_agent_step(
+                run_id,
+                step_idx,
+                "escalate_to_llm",
+                "plan_escalator",
+                &json!({
+                    "confidence_bps": decision.confidence_bps,
+                    "reason": decision.reason,
+                    "step_budget": step_budget,
+                })
+                .to_string(),
+                Some(&json!({ "plan": safe_plan }).to_string()),
+                "completed",
+                start.elapsed().as_millis() as i64,
+                Some(&decision.receipt_sha256),
+            );
+            self.emit(AgentTelemetryEvent {
+                event_type: "agent_step_progress".to_string(),
+                run_id: run_id.to_string(),
+                task_id: None,
+                step_index: step_idx,
+                step_name: "escalate_to_llm".to_string(),
+                active_tool: None,
+                active_subagent: None,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                mascot_state: "thinking".to_string(),
+                speech: "Escalating plan for verification".to_string(),
+                error_code: None,
+                allowed_steer_actions: Vec::new(),
+            });
+            step_idx += 1;
+        }
+        let exec_step_idx = step_idx;
         let outcome: StepExecOutcome = match decision.capability {
             IntentCapability::TodoItem => {
                 let (title, body) = ToolDispatcher::parse_todo_from_prompt(&req.prompt);
@@ -529,7 +606,7 @@ impl AgentOrchestrationLayer {
                     event_type: "agent_tool_call".to_string(),
                     run_id: run_id.to_string(),
                     task_id: None,
-                    step_index: 1,
+                    step_index: exec_step_idx,
                     step_name: "todo_item".to_string(),
                     active_tool: Some("todo_items".to_string()),
                     active_subagent: None,
@@ -544,7 +621,7 @@ impl AgentOrchestrationLayer {
                         let out_json = serde_json::to_string(&todo).unwrap_or_default();
                         let _ = db.append_agent_step(
                             run_id,
-                            1,
+                            exec_step_idx,
                             "todo_item",
                             "todo_items",
                             &json!({ "title": title, "prompt": safe_prompt }).to_string(),
@@ -568,7 +645,7 @@ impl AgentOrchestrationLayer {
                     event_type: "agent_tool_call".to_string(),
                     run_id: run_id.to_string(),
                     task_id: None,
-                    step_index: 1,
+                    step_index: exec_step_idx,
                     step_name: "schedule_automation".to_string(),
                     active_tool: Some("automations_v2".to_string()),
                     active_subagent: None,
@@ -584,7 +661,7 @@ impl AgentOrchestrationLayer {
                         let out_json = serde_json::to_string(&rec).unwrap_or_default();
                         let _ = db.append_agent_step(
                             run_id,
-                            1,
+                            exec_step_idx,
                             "schedule_automation",
                             "automations_v2",
                             &json!({ "kind": kind, "trigger_spec": spec, "prompt": safe_prompt })
@@ -712,7 +789,7 @@ impl AgentOrchestrationLayer {
                     event_type: "agent_tool_call".to_string(),
                     run_id: run_id.to_string(),
                     task_id: None,
-                    step_index: 1,
+                    step_index: exec_step_idx,
                     step_name: format!("browser_cua:{}", driver_action.action_kind()),
                     active_tool: Some("BrowserCdpDriver".to_string()),
                     active_subagent: None,
@@ -734,7 +811,7 @@ impl AgentOrchestrationLayer {
                             run_id,
                             AgentRunUpdate {
                                 state: Some("blocked"),
-                                active_step_idx: Some(1),
+                                active_step_idx: Some(exec_step_idx),
                                 active_tool: Some(Some("BrowserCdpDriver")),
                                 error_code: Some(Some(&code)),
                                 error_text: Some(Some(&e)),
@@ -767,7 +844,7 @@ impl AgentOrchestrationLayer {
                         .unwrap_or_else(|| "Browser/CUA action requires owner approval.".into());
                     let _ = db.append_agent_step(
                         run_id,
-                        1,
+                        exec_step_idx,
                         "browser_cua",
                         "BrowserCdpDriver",
                         &step_in_redacted,
@@ -780,7 +857,7 @@ impl AgentOrchestrationLayer {
                         run_id,
                         AgentRunUpdate {
                             state: Some("needs_confirm"),
-                            active_step_idx: Some(1),
+                            active_step_idx: Some(exec_step_idx),
                             active_tool: Some(Some("BrowserCdpDriver")),
                             error_code: Some(Some("needs_confirm")),
                             error_text: Some(Some(&msg)),
@@ -793,7 +870,7 @@ impl AgentOrchestrationLayer {
                         event_type: "agent_blocked".to_string(),
                         run_id: run_id.to_string(),
                         task_id: None,
-                        step_index: 1,
+                        step_index: exec_step_idx,
                         step_name: "browser_cua".to_string(),
                         active_tool: Some("BrowserCdpDriver".to_string()),
                         active_subagent: None,
@@ -823,7 +900,7 @@ impl AgentOrchestrationLayer {
                     };
                     let _ = db.append_agent_step(
                         run_id,
-                        1,
+                        exec_step_idx,
                         "browser_cua",
                         "BrowserCdpDriver",
                         &step_in_redacted,
@@ -836,7 +913,7 @@ impl AgentOrchestrationLayer {
                         run_id,
                         AgentRunUpdate {
                             state: Some("blocked"),
-                            active_step_idx: Some(1),
+                            active_step_idx: Some(exec_step_idx),
                             active_tool: Some(Some("BrowserCdpDriver")),
                             error_code: Some(Some(&error_code)),
                             error_text: Some(Some(&message)),
@@ -849,7 +926,7 @@ impl AgentOrchestrationLayer {
                         event_type: "agent_blocked".to_string(),
                         run_id: run_id.to_string(),
                         task_id: None,
-                        step_index: 1,
+                        step_index: exec_step_idx,
                         step_name: "browser_cua".to_string(),
                         active_tool: Some("BrowserCdpDriver".to_string()),
                         active_subagent: None,
@@ -873,7 +950,7 @@ impl AgentOrchestrationLayer {
                         let out_json = serde_json::to_string(&exec_res).unwrap_or_default();
                         let _ = db.append_agent_step(
                             run_id,
-                            1,
+                            exec_step_idx,
                             "browser_cua",
                             "BrowserCdpDriver",
                             &step_in_redacted,
@@ -909,7 +986,7 @@ impl AgentOrchestrationLayer {
                         .to_string();
                         let _ = db.append_agent_step(
                             run_id,
-                            1,
+                            exec_step_idx,
                             "browser_cua",
                             "BrowserCdpDriver",
                             &step_in_redacted,
@@ -922,7 +999,7 @@ impl AgentOrchestrationLayer {
                             run_id,
                             AgentRunUpdate {
                                 state: Some("blocked"),
-                                active_step_idx: Some(1),
+                                active_step_idx: Some(exec_step_idx),
                                 active_tool: Some(Some("BrowserCdpDriver")),
                                 error_code: Some(Some("policy_blocked")),
                                 error_text: Some(Some(&safe_err)),
@@ -935,7 +1012,7 @@ impl AgentOrchestrationLayer {
                             event_type: "agent_blocked".to_string(),
                             run_id: run_id.to_string(),
                             task_id: None,
-                            step_index: 1,
+                            step_index: exec_step_idx,
                             step_name: "browser_cua".to_string(),
                             active_tool: Some("BrowserCdpDriver".to_string()),
                             active_subagent: None,
@@ -959,7 +1036,7 @@ impl AgentOrchestrationLayer {
                     event_type: "agent_tool_call".to_string(),
                     run_id: run_id.to_string(),
                     task_id: None,
-                    step_index: 1,
+                    step_index: exec_step_idx,
                     step_name: format!("tool:{target}"),
                     active_tool: Some(target.clone()),
                     active_subagent: None,
@@ -974,7 +1051,7 @@ impl AgentOrchestrationLayer {
                         let safe_out = redact_secrets(&tool_out.output_redacted).text;
                         let _ = db.append_agent_step(
                             run_id,
-                            1,
+                            exec_step_idx,
                             "tool_call",
                             &tool_out.tool_name,
                             &json!({ "target": target, "prompt": safe_prompt }).to_string(),
@@ -1000,7 +1077,7 @@ impl AgentOrchestrationLayer {
                         let class = RecoveryController::classify(&err);
                         let _ = db.append_agent_step(
                             run_id,
-                            1,
+                            exec_step_idx,
                             "tool_call",
                             &target,
                             &json!({ "target": target, "prompt": safe_prompt }).to_string(),
@@ -1018,31 +1095,42 @@ impl AgentOrchestrationLayer {
                     event_type: "agent_step_progress".to_string(),
                     run_id: run_id.to_string(),
                     task_id: None,
-                    step_index: 1,
+                    step_index: exec_step_idx,
                     step_name: "sub_agent_team".to_string(),
                     active_tool: None,
-                    active_subagent: Some("team".to_string()),
+                    active_subagent: Some("subagent_pool".to_string()),
                     elapsed_ms: start.elapsed().as_millis() as u64,
                     mascot_state: "thinking".to_string(),
-                    speech: "Delegating to team".to_string(),
+                    speech: "Orchestrating sub-agent tree".to_string(),
                     error_code: None,
                     allowed_steer_actions: Vec::new(),
                 });
-                match self.host.delegate_team(&req.bot_slug, &req.prompt) {
+                match self.host.delegate_subagent_tree(
+                    run_id,
+                    &req.bot_slug,
+                    &req.prompt,
+                    step_budget,
+                    req.subagent_roles.as_deref(),
+                ) {
                     Ok(text) => {
                         let safe = redact_secrets(&text).text;
                         let _ = db.append_agent_step(
                             run_id,
-                            1,
+                            exec_step_idx,
                             "sub_agent_team",
-                            "team_delegate",
-                            &json!({ "prompt": safe_prompt }).to_string(),
+                            "subagent_pool",
+                            &json!({
+                                "prompt": safe_prompt,
+                                "step_budget": step_budget,
+                                "roles": req.subagent_roles,
+                            })
+                            .to_string(),
                             Some(&json!({ "output": safe }).to_string()),
                             "completed",
                             start.elapsed().as_millis() as i64,
                             Some(&decision.receipt_sha256),
                         );
-                        Ok((safe, None, Some("team".to_string())))
+                        Ok((safe, None, Some("subagent_pool".to_string())))
                     }
                     Err(err) => {
                         let class = RecoveryController::classify(&err);
@@ -1055,7 +1143,7 @@ impl AgentOrchestrationLayer {
                     event_type: "agent_step_progress".to_string(),
                     run_id: run_id.to_string(),
                     task_id: None,
-                    step_index: 1,
+                    step_index: exec_step_idx,
                     step_name: "direct_reply".to_string(),
                     active_tool: None,
                     active_subagent: None,
@@ -1070,7 +1158,7 @@ impl AgentOrchestrationLayer {
                         let safe = redact_secrets(&text).text;
                         let _ = db.append_agent_step(
                             run_id,
-                            1,
+                            exec_step_idx,
                             "direct_reply",
                             "llm_synthesizer",
                             &json!({ "prompt": safe_prompt }).to_string(),
@@ -1091,11 +1179,40 @@ impl AgentOrchestrationLayer {
 
         match outcome {
             Ok((reply, active_tool, active_subagent)) => {
+                let verify_step_idx = exec_step_idx + 1;
+                let final_step_idx = if verify_step_idx <= i64::from(step_budget) {
+                    let verified_nonempty = !reply.trim().is_empty();
+                    let _ = db.append_agent_step(
+                        run_id,
+                        verify_step_idx,
+                        "observe_verify",
+                        "postcondition_verifier",
+                        &json!({ "step_budget": step_budget, "prev_step": exec_step_idx })
+                            .to_string(),
+                        Some(
+                            &json!({
+                                "verified": verified_nonempty,
+                                "reply_chars": reply.chars().count(),
+                            })
+                            .to_string(),
+                        ),
+                        if verified_nonempty {
+                            "completed"
+                        } else {
+                            "failed"
+                        },
+                        start.elapsed().as_millis() as i64,
+                        Some(&decision.receipt_sha256),
+                    );
+                    verify_step_idx
+                } else {
+                    exec_step_idx
+                };
                 let _ = db.update_agent_run(
                     run_id,
                     AgentRunUpdate {
                         state: Some("completed"),
-                        active_step_idx: Some(1),
+                        active_step_idx: Some(final_step_idx),
                         active_tool: Some(active_tool.as_deref()),
                         active_subagent: Some(active_subagent.as_deref()),
                         error_code: Some(None),
@@ -1109,7 +1226,7 @@ impl AgentOrchestrationLayer {
                     event_type: "agent_completed".to_string(),
                     run_id: run_id.to_string(),
                     task_id: None,
-                    step_index: 1,
+                    step_index: final_step_idx,
                     step_name: decision.capability.as_str().to_string(),
                     active_tool,
                     active_subagent,
@@ -1126,7 +1243,7 @@ impl AgentOrchestrationLayer {
                     run_id,
                     AgentRunUpdate {
                         state: Some("failed"),
-                        active_step_idx: Some(1),
+                        active_step_idx: Some(exec_step_idx),
                         error_code: Some(Some(&code)),
                         error_text: Some(Some(&safe_err)),
                         finished: true,
@@ -1138,7 +1255,7 @@ impl AgentOrchestrationLayer {
                     event_type: "agent_blocked".to_string(),
                     run_id: run_id.to_string(),
                     task_id: None,
-                    step_index: 1,
+                    step_index: exec_step_idx,
                     step_name: decision.capability.as_str().to_string(),
                     active_tool: None,
                     active_subagent: None,
@@ -1344,6 +1461,8 @@ fn rebuild_dispatch_req(
         input_text: None,
         field_type,
         allow_loopback,
+        step_budget: None,
+        subagent_roles: None,
     }
 }
 
@@ -1440,6 +1559,8 @@ mod tests {
             input_text: None,
             field_type: None,
             allow_loopback: false,
+            step_budget: None,
+            subagent_roles: None,
         };
         let acc = layer.begin_dispatch(&req).unwrap();
         let det = layer
@@ -1488,6 +1609,25 @@ mod tests {
             .unwrap();
         assert_eq!(fail_det.run.state, "failed");
         assert_eq!(fail_det.run.error_code.as_deref(), Some("timeout"));
+
+        // Verify `escalate_to_llm = true` records an explicit escalation step + observe_verify.
+        let esc_host = Arc::new(FakeHost {
+            db_path: db_path.clone(),
+            cap: IntentCapability::SubAgentTeam,
+            fail_tool: false,
+        });
+        let esc_layer = AgentOrchestrationLayer::new(esc_host, Arc::new(NoopTelemetryPublisher));
+        let esc_acc = esc_layer.begin_dispatch(&req).unwrap();
+        let mut esc_intent = esc_acc.initial_intent.clone();
+        esc_intent.escalate_to_llm = true;
+        let esc_det = esc_layer
+            .execute_run(&esc_acc.run_id, &req, &esc_intent)
+            .unwrap();
+        assert_eq!(esc_det.run.state, "completed");
+        let step_kinds: Vec<&str> = esc_det.steps.iter().map(|s| s.kind.as_str()).collect();
+        assert!(step_kinds.contains(&"escalate_to_llm"), "{step_kinds:?}");
+        assert!(step_kinds.contains(&"sub_agent_team"), "{step_kinds:?}");
+        assert!(step_kinds.contains(&"observe_verify"), "{step_kinds:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

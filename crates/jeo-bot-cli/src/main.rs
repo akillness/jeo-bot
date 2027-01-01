@@ -7,6 +7,7 @@ mod help;
 mod host;
 mod mobile;
 mod provider;
+mod s4a;
 mod stage3;
 mod superagent;
 mod team;
@@ -492,6 +493,9 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
         "safety" => superagent::run_safety(rest),
         "plugin" => stage3::run_plugin(&home, rest),
         "sandbox" => stage3::run_sandbox(&home, rest),
+        "subagents" => s4a::run_subagents(&home, rest),
+        "memory-blocks" => s4a::run_memory_blocks(&home, rest),
+        "central" => s4a::run_central(&home, rest),
         "orch" => handle_orch(&home, rest),
         "ui" => {
             validate_flags(

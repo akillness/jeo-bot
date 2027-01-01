@@ -170,6 +170,9 @@ pub fn is_within_replay_window(delta_secs: u64) -> bool {
 }
 
 pub fn validate_bot_slug(slug: &str) -> Result<(), PolicyGateError> {
+    if crate::promotion_gate::is_reserved_bot_slug(slug) {
+        return Err(PolicyGateError::InvalidSlug(slug.to_string()));
+    }
     if slug.is_empty() || slug.len() > MAX_BOT_SLUG_LEN {
         return Err(PolicyGateError::InvalidSlug(slug.to_string()));
     }

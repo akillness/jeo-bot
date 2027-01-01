@@ -59,7 +59,7 @@
     "check:rattle": "node scripts/check-rattle-parity.mjs",
     "check:package": "node scripts/check-package.mjs",
     "prepublishOnly": "node scripts/check-package.mjs --release",
-    "test": "node --test test/npm-cli.test.mjs test/bun-cli.test.mjs test/web-ui-hosting.test.mjs test/page-shell.test.mjs test/page-limits.test.mjs test/page-chat.test.mjs test/page-composer.test.mjs test/page-list.test.mjs test/page-pages.test.mjs test/page-team.test.mjs test/page-phone.test.mjs test/launcher-download.test.mjs test/bun-only.test.mjs test/packaging.test.mjs",
+    "test": "node --test test/npm-cli.test.mjs test/bun-cli.test.mjs test/web-ui-hosting.test.mjs test/page-shell.test.mjs test/page-limits.test.mjs test/page-chat.test.mjs test/page-composer.test.mjs test/page-list.test.mjs test/page-pages.test.mjs test/page-team.test.mjs test/page-phone.test.mjs test/page-s4a-intel.test.mjs test/launcher-download.test.mjs test/bun-only.test.mjs test/packaging.test.mjs",
     "test:bun": "node --test test/bun-cli.test.mjs",
     "test:packaging": "node --test test/launcher-download.test.mjs test/bun-only.test.mjs test/packaging.test.mjs"
   }

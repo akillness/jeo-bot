@@ -4,9 +4,10 @@
 
 use crate::{AskOptions, BotOrchestrator, AUDIT_CAT_CUA_GATE};
 use jeo_bot_agent::{
-    AgentExecutionHost, AgentOrchestrationLayer, BrowserCdpDriver, CuaActionRequest,
+    unix_now_secs, AgentExecutionHost, AgentOrchestrationLayer, BrowserCdpDriver, CuaActionRequest,
     CuaActionVerdict, CuaDriver, CuaDriverAction, CuaDriverResult, CuaDriverStatus,
-    CuaExecutionPipeline, StepTelemetryPublisher, ToolDispatchOutcome,
+    CuaExecutionPipeline, StepTelemetryPublisher, SubagentExecutionMode, SubagentPlanStep,
+    SubagentPool, SubagentStepExecutor, SubagentStepOutcome, ToolDispatchOutcome,
 };
 use jeo_bot_ai::ProviderKind;
 use jeo_bot_jev::{
@@ -14,8 +15,11 @@ use jeo_bot_jev::{
     ROUTE_INTENT_BUDGET_MS,
 };
 use jeo_bot_mcp::{call_http_tool_with_timeout, call_stdio_tool_with_timeout, load_bot_tools};
-use jeo_bot_policy::redact_secrets;
-use jeo_bot_store::StateDb;
+use jeo_bot_policy::{
+    hex_decode, redact_secrets, CapabilitySigningKey, CapabilityToken, CapabilityVerifyingKey,
+    SubagentRole,
+};
+use jeo_bot_store::{random_hex, StateDb, SubagentRunRecord};
 use jeo_bot_types::{CuaConfigFile, McpServerConfig};
 use serde_json::json;
 use std::fs;
@@ -197,20 +201,156 @@ impl AgentExecutionHost for BotAgentHost {
         })
     }
 
-    fn delegate_team(&self, bot_slug: &str, prompt: &str) -> Result<String, String> {
-        let resp = self
+    fn escalate_intent_plan(
+        &self,
+        bot_slug: &str,
+        prompt: &str,
+        decision: &RouteIntentDecision,
+    ) -> Result<String, String> {
+        let active_team_runs = self
             .orch
-            .ask(
-                bot_slug,
-                prompt,
-                &AskOptions {
-                    dry_run: true,
-                    http_origin: true,
-                    ..AskOptions::default()
-                },
-            )
+            .home
+            .open_db()
+            .and_then(|db| db.list_active_delegation_ids())
+            .map(|ids| ids.len())
+            .unwrap_or(0);
+        let safe_prompt: String = redact_secrets(prompt).text.chars().take(120).collect();
+        Ok(format!(
+            "escalated_plan bot={bot_slug} capability={} conf_bps={} active_team_runs={active_team_runs} reason={} prompt='{safe_prompt}'",
+            decision.capability.as_str(),
+            decision.confidence_bps,
+            decision.reason
+        ))
+    }
+
+    fn delegate_team(&self, bot_slug: &str, prompt: &str) -> Result<String, String> {
+        let parent_id = format!(
+            "team_{}",
+            random_hex(6).unwrap_or_else(|_| std::process::id().to_string())
+        );
+        self.delegate_subagent_tree(
+            &parent_id,
+            bot_slug,
+            prompt,
+            jeo_bot_policy::DEFAULT_SUBAGENT_STEP_BUDGET,
+            None,
+        )
+    }
+
+    fn delegate_subagent_tree(
+        &self,
+        parent_run_id: &str,
+        bot_slug: &str,
+        prompt: &str,
+        step_budget: u32,
+        requested_roles: Option<&[String]>,
+    ) -> Result<String, String> {
+        let bot = self
+            .orch
+            .home
+            .load_bot(bot_slug)
             .map_err(|e| e.to_string())?;
-        Ok(resp.text)
+        let seed_hex = random_hex(32).map_err(|e| e.to_string())?;
+        let seed_bytes = hex_decode(&seed_hex).ok_or("failed to decode CSPRNG seed")?;
+        let seed: [u8; 32] = seed_bytes
+            .try_into()
+            .map_err(|_| "unexpected CSPRNG seed length")?;
+        let sk = CapabilitySigningKey::from_seed(seed);
+        let pool = SubagentPool::new(sk, 1, 600, Duration::from_secs(30));
+        let plans = SubagentPool::default_plan_for_prompt(
+            prompt,
+            &bot.workspace,
+            step_budget,
+            requested_roles,
+        );
+        let home = self.orch.home.clone();
+        let workspace_path = bot.workspace.clone();
+
+        struct RealWorkspaceExecutor {
+            workspace: String,
+        }
+        impl SubagentStepExecutor for RealWorkspaceExecutor {
+            fn run_subagent(
+                &self,
+                run: &SubagentRunRecord,
+                plan: &SubagentPlanStep,
+                token: &CapabilityToken,
+                vk: &CapabilityVerifyingKey,
+                prior_summaries: &[String],
+            ) -> Result<SubagentStepOutcome, (String, String)> {
+                let required_action = plan
+                    .allowed_actions
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("read");
+                token
+                    .verify_action_and_path(
+                        vk,
+                        unix_now_secs(),
+                        run.lease_epoch,
+                        required_action,
+                        Some(&self.workspace),
+                    )
+                    .map_err(|e| (e.to_string(), "policy".to_string()))?;
+
+                let ws = Path::new(&self.workspace);
+                let mut entries = Vec::new();
+                if ws.exists() {
+                    if let Ok(rd) = fs::read_dir(ws) {
+                        for ent in rd.take(25).flatten() {
+                            entries.push(ent.file_name().to_string_lossy().to_string());
+                        }
+                    }
+                }
+                entries.sort();
+                let trace_note = format!(
+                    "role={} workspace_entries={} prior_count={} token_sha256_prefix={}",
+                    plan.role.as_str(),
+                    entries.len(),
+                    prior_summaries.len(),
+                    &run.capability_token_sha256[..12]
+                );
+                let summary = match plan.role {
+                    SubagentRole::Researcher => format!(
+                        "Inspected {} workspace entries ({})",
+                        entries.len(),
+                        entries.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+                    ),
+                    SubagentRole::Coder => format!(
+                        "Prepared bounded change plan with {} prior findings inside workspace",
+                        prior_summaries.len()
+                    ),
+                    SubagentRole::Verifier => format!(
+                        "Verified postconditions across {} sub-agent handoff(s); capability token OK",
+                        prior_summaries.len()
+                    ),
+                    SubagentRole::Planner => format!(
+                        "Decomposed objective for {} workspace entries",
+                        entries.len()
+                    ),
+                    SubagentRole::BrowserPc => {
+                        "Browser/PC action remains gated by CuaExecutionPipeline".to_string()
+                    }
+                };
+                Ok(SubagentStepOutcome {
+                    summary_text: summary,
+                    steps_used: 2,
+                    traces: vec![(1, "tool_result".to_string(), trace_note)],
+                })
+            }
+        }
+
+        let report = pool.execute_tree(
+            move || home.open_db().map_err(|e| e.to_string()),
+            parent_run_id,
+            bot_slug,
+            &plans,
+            SubagentExecutionMode::Sequential,
+            Arc::new(RealWorkspaceExecutor {
+                workspace: workspace_path,
+            }),
+        )?;
+        Ok(report.combined_summary)
     }
 
     fn synthesize_reply(

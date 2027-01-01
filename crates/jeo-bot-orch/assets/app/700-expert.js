@@ -535,6 +535,7 @@
     if (snaps.length > 0) parts.push({ key: "snapshots", sig: [snaps, targetBot, state.pendingRollbackConfirmKey, Array.from(state.evolveBusy)], build: function () { return buildSnapshots(snaps, targetBot); } });
     parts.push({ key: "numbers", sig: [drift, storage], build: function () { return buildMemoryDetails(drift, storage, violations, snaps); } });
     drawParts(dom.ontologyContent, parts);
+    renderS4aIntelPanel();
   }
 
   function jevModeName(mode) {

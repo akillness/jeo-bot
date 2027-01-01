@@ -6,6 +6,7 @@ pub mod cua_driver;
 pub mod hooks;
 pub mod orchestrator;
 pub mod skill_router;
+pub mod subagent_pool;
 pub mod worker_router;
 pub use code_search::*;
 pub use cua::*;
@@ -13,6 +14,7 @@ pub use cua_driver::*;
 pub use hooks::*;
 pub use orchestrator::*;
 pub use skill_router::*;
+pub use subagent_pool::*;
 
 use jeo_bot_jev::{jev_decide_cua_action, jev_gate_tool, JevRouter};
 use jeo_bot_kg::KgPackedContext;
@@ -170,6 +172,20 @@ pub fn assemble_secretary_prompt_with_kg_and_blocked_skills(
     kg_context: Option<&KgPackedContext>,
     blocked_skills: Option<&BTreeSet<String>>,
 ) -> Result<AssembledPrompt, AgentError> {
+    assemble_secretary_prompt_with_tiers(home, bot, ctx, kg_context, blocked_skills, None, None)
+}
+
+/// Full S4-A static-to-dynamic prompt assembly:
+/// `persona -> core -> core-blocks (Tier 2) -> central (Tier 3 read-only) -> skills -> kg -> recall -> room`.
+pub fn assemble_secretary_prompt_with_tiers(
+    home: &BotHome,
+    bot: &BotConfig,
+    ctx: PromptAssemblyContext<'_>,
+    kg_context: Option<&KgPackedContext>,
+    blocked_skills: Option<&BTreeSet<String>>,
+    tier2_core_blocks: Option<&str>,
+    tier3_central_block: Option<&str>,
+) -> Result<AssembledPrompt, AgentError> {
     let soul = escape_prompt_fence(&home.read_soul(&bot.slug)?);
     let raw_core_lines = home.read_memory_md_lines(&bot.slug)?;
     // Defense in depth (H1 + L3): filter Core memory against active 14-day tombstones; fail closed on corrupt file.
@@ -264,6 +280,20 @@ pub fn assemble_secretary_prompt_with_kg_and_blocked_skills(
         let core_body = escape_prompt_fence(&chosen_core.join("\n"));
         prompt.push_str(core_body.trim());
         prompt.push_str("\n</bot-memory>\n");
+    }
+
+    // 2b. <bot-memory tier="core-blocks"> (Tier 2 Letta self-editing blocks, bot-local only)
+    if let Some(blocks) = tier2_core_blocks.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push('\n');
+        prompt.push_str(blocks);
+        prompt.push('\n');
+    }
+
+    // 2c. <bot-memory tier="central"> (Tier 3 read-only shared central ontology, DATA ONLY)
+    if let Some(central) = tier3_central_block.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push('\n');
+        prompt.push_str(central);
+        prompt.push('\n');
     }
 
     // 3. <bot-skills> (query-routed Tier-1 compact summaries)

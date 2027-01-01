@@ -145,6 +145,7 @@
     renderMilestonesStrip();
     renderWorkspacesDrawer();
     loadStage3Data();
+    loadS4aData();
   }
 
   function saHeaderWithTip(titleText, tipKey) {

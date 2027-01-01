@@ -189,7 +189,8 @@
     skillsV2Panel: byId("skills-v2-panel"),
     milestonesStrip: byId("milestones-strip"),
     workspacesDrawer: byId("workspaces-drawer"),
-    pluginsSandboxDrawer: byId("plugins-sandbox-drawer")
+    pluginsSandboxDrawer: byId("plugins-sandbox-drawer"),
+    s4aIntelPanel: byId("s4a-intel-panel")
   };
 
   function t(key) {

@@ -51,6 +51,7 @@
     scheduleRender({ skills: true, ontology: true, cua: true });
     if (isPicked()) loadPick();
     else loadEvolveOverview();
+    loadS4aData();
   }
 
   async function loadPick() {
