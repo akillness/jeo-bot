@@ -326,6 +326,7 @@
   }
 
   function drawSkills() {
+    renderSkillsV2Panel();
     const ev = evolveShown();
     renderBotChoice(dom.skillsBotPill, "evolve-bot:skills");
     if (!ev || ev.error) {
@@ -698,13 +699,23 @@
     ]);
   }
 
-  function buildScreenState(enabled) {
+  function buildScreenState(enabled, cua) {
     const card = el("div", "glass-card" + (enabled ? " is-hero-ok" : ""));
     const row = el("div", "cua-hero-left");
     const shieldBox = el("div", "cua-shield-box" + (enabled ? " is-enabled" : ""));
     shieldBox.appendChild(makeSvgIcon("shield", ""));
     row.appendChild(shieldBox);
-    row.appendChild(el("p", "cua-hero-desc", t(enabled ? "evolveCuaEnabledDesc" : "evolveCuaDisabledDesc")));
+    const info = el("div", "");
+    info.appendChild(el("p", "cua-hero-desc", t(enabled ? "evolveCuaEnabledDesc" : "evolveCuaDisabledDesc")));
+    const drv = cua || {};
+    const line = el("div", "sa-driver-line");
+    const drvName = safeStr(drv.driver_name || "BrowserCdpDriver");
+    const drvBin = safeStr(drv.driver_binary);
+    line.appendChild(el("span", drv.driver_available ? "badge badge-live" : "badge badge-neutral", drv.driver_available ? (t("saDriverOn") + " · " + drvName + (drvBin ? " (" + drvBin + ")" : "")) : t("saDriverOff")));
+    const guards = Array.isArray(drv.policy_guardrails) ? drv.policy_guardrails : [];
+    if (guards.length > 0) line.appendChild(el("span", "ev-quiet", t("saDriverGuards") + ": " + guards.join(" · ")));
+    info.appendChild(line);
+    row.appendChild(info);
     card.appendChild(row);
     return card;
   }
@@ -764,7 +775,7 @@
     const cua = ev.cua || {};
     const entries = Array.isArray(cua.recent_denials) ? cua.recent_denials : [];
     const enabled = Boolean(cua.enabled);
-    const parts = [{ key: "state", sig: enabled, build: function () { return buildScreenState(enabled); } }];
+    const parts = [{ key: "state", sig: [enabled, cua.driver_available, cua.driver_binary], build: function () { return buildScreenState(enabled, cua); } }];
     if (entries.length > 0) {
       parts.push(headingPart("evolveDenials"));
       parts.push({ key: "stops", sig: [enabled, entries.slice(0, 5)], build: function () { return buildStops(entries, enabled); } });

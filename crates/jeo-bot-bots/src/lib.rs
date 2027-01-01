@@ -25,6 +25,8 @@ use room_run::{
 pub mod router;
 pub use router::*;
 mod slack_threads;
+pub mod superagent;
+pub use superagent::*;
 pub mod tasks;
 pub use tasks::*;
 mod team_coding;
@@ -1219,8 +1221,9 @@ impl BotOrchestrator {
             )
             .ok()
         });
-        // R2-M6 + R3-L6: Block any skill registered in a non-active lifecycle state; fail closed on kg.db error.
-        let blocked_skills: BTreeSet<String> = match kg_db_opt.as_ref() {
+        // R2-M6 + R3-L6 + S2-C: Block any skill registered in a non-active lifecycle state OR
+        // disabled in `bot_skills_v2`; fail closed on kg.db error.
+        let mut blocked_skills: BTreeSet<String> = match kg_db_opt.as_ref() {
             Some(kg) => kg
                 .list_skills(Some(&bot.slug))?
                 .into_iter()
@@ -1229,6 +1232,15 @@ impl BotOrchestrator {
                 .collect(),
             None => BTreeSet::new(),
         };
+        if let Ok(db) = self.home.open_db() {
+            if let Ok(v2_skills) = db.list_bot_skills_v2(Some(&bot.slug)) {
+                for sk in v2_skills {
+                    if !sk.enabled {
+                        blocked_skills.insert(sk.slug);
+                    }
+                }
+            }
+        }
         let assembled = assemble_secretary_prompt_with_kg_and_blocked_skills(
             &self.home,
             &bot,
@@ -2800,19 +2812,30 @@ impl BotOrchestrator {
         Ok(db.search_memories(query, slug, limit)?)
     }
 
-    /// R3-L6: Return non-`active` skill names for prompt exclusion. Fails closed if an
-    /// existing `kg.db` cannot be opened or queried (never silently allowing drafted skills).
+    /// R3-L6 + S2-C: Return non-`active` skill names AND disabled `bot_skills_v2` slugs for
+    /// prompt exclusion. Fails closed if an existing `kg.db` cannot be opened or queried.
     pub fn blocked_skills_for_prompt(&self, slug: &str) -> Result<BTreeSet<String>, BotsError> {
-        if !self.home.kg_db_path().exists() {
-            return Ok(BTreeSet::new());
+        let mut blocked = if self.home.kg_db_path().exists() {
+            let kg = self.open_kg()?;
+            let skills = kg.list_skills(Some(slug))?;
+            skills
+                .into_iter()
+                .filter(|s| s.state != "active")
+                .map(|s| s.name)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        if let Ok(db) = self.home.open_db() {
+            if let Ok(v2_skills) = db.list_bot_skills_v2(Some(slug)) {
+                for sk in v2_skills {
+                    if !sk.enabled {
+                        blocked.insert(sk.slug);
+                    }
+                }
+            }
         }
-        let kg = self.open_kg()?;
-        let skills = kg.list_skills(Some(slug))?;
-        Ok(skills
-            .into_iter()
-            .filter(|s| s.state != "active")
-            .map(|s| s.name)
-            .collect())
+        Ok(blocked)
     }
 
     /// H1 + R2-M1: Drain durable `pending_kg_forget:*` markers persisted in `state.db` `state_meta`.

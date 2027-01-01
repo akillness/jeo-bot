@@ -47,7 +47,8 @@ const BUILT_TEXTS = [
   [/^evVerdict_/, 'knownText("evVerdict_", ', "what the check of the memory said, from the server"],
   [/^evOdd_/, '"evOdd_" + ', "what is odd in the memory, from the server"],
   [/^evDid_/, 'knownText("evDid_", ', "what a bot did in a program, from the server"],
-  [/^evWhy_/, '"evWhy_" + ', "why that was refused, from the server"]
+  [/^evWhy_/, '"evWhy_" + ', "why that was refused, from the server"],
+  [/^saMs_/, '"saMs_" + ', "a status of a milestone, from the server"]
 ];
 /* [the ids, what stands in the script, why] */
 const BUILT_IDS = [
@@ -78,8 +79,8 @@ const OTHER_MEANINGS = [
   ["called a session", "the word of the terminal, said once"], ["세션이라고 부릅니다", "the same in Korean"],
   ["home screen", "of a phone"], ["홈 화면", "of a phone"],
   ["Screen control", "the name of a page"], ["화면 조작", "the name of a page"], ["화면과 언어", "the name of a page"],
-  ["the screen", "what a bot would click on"], ["on a screen", "what a bot would click on"], ["your screen", "what a bot would click on"], ["브라우저나 화면", "what a bot would click on"], ["화면 사진 찍기", "what a bot would click on"],
-  ["화면 크기 보기", "what a bot would click on"], ["봇은 화면을 쓸 수", "what a bot would click on"], ["화면에서는 아무 일도", "what a bot would click on"],
+  ["the screen", "what a bot would click on"], ["on a screen", "what a bot would click on"], ["브라우저나 화면", "what a bot would click on"], ["화면 사진 찍기", "what a bot would click on"],
+  ["화면 크기 보기", "what a bot would click on"], ["봇은 화면을 쓸 수", "what a bot would click on"],
   ["밝은 화면 또는 어두운 화면", "light or dark"],
   ["Tailscale page", "at Tailscale"], ["Tailscale 페이지", "at Tailscale"], ["Open the page and agree", "at Tailscale"], ["페이지를 열고 동의", "at Tailscale"],
   ["그 페이지", "at Tailscale"], ["download page", "at Tailscale"], ["다운로드 페이지", "at Tailscale"],

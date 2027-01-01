@@ -238,6 +238,14 @@ pub struct CuaStatusView {
     pub needs_confirm_count: u64,
     pub recent_receipts: Vec<Value>,
     pub recent_denials: Vec<Value>,
+    #[serde(default)]
+    pub driver_available: bool,
+    #[serde(default)]
+    pub driver_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_binary: Option<String>,
+    #[serde(default)]
+    pub policy_guardrails: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1111,6 +1119,7 @@ impl BotOrchestrator {
         } else {
             Some(((receipt_count * 100) / evaluated_count).min(100) as u8)
         };
+        let drv = jeo_bot_agent::BrowserCdpDriver::detect_status();
         Ok(CuaStatusView {
             enabled: cua_cfg.enabled,
             allowed_actions: cua_cfg.allowed_actions,
@@ -1128,6 +1137,10 @@ impl BotOrchestrator {
             needs_confirm_count,
             recent_receipts,
             recent_denials,
+            driver_available: drv.available,
+            driver_name: drv.driver_name,
+            driver_binary: drv.binary_name,
+            policy_guardrails: drv.policy_guardrails,
         })
     }
 

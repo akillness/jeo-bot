@@ -2,10 +2,14 @@
 //! from tool execution, CUA gating, todo/schedule persistence, live step telemetry,
 //! failure classification, recovery steering, and grounded response synthesis.
 
-use crate::cua::{CuaActionRequest, CuaExecutionPipeline};
+use crate::cua::{CuaActionRequest, CuaActionVerdict, CuaExecutionPipeline};
+use crate::cua_driver::{BrowserCdpDriver, CuaDriverAction, CuaDriverResult, CuaDriverStatus};
 use jeo_bot_jev::serde_json::{self, json, Value};
 use jeo_bot_jev::{IntentCapability, RouteIntentDecision};
-use jeo_bot_policy::{redact_secrets, CuaSecurityContext};
+use jeo_bot_policy::{
+    is_oauth_or_payment_url, is_password_or_secret_field, redact_secrets, BrowserActionContext,
+    CuaSecurityContext,
+};
 use jeo_bot_store::{
     AgentRecoveryActionRecord, AgentRunRecord, AgentRunUpdate, AgentStepRecord, StateDb,
 };
@@ -185,6 +189,18 @@ pub struct AgentDispatchRequest {
     pub dry_run: bool,
     #[serde(default)]
     pub owner_confirmed: bool,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub cua_action: Option<String>,
+    #[serde(default)]
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub input_text: Option<String>,
+    #[serde(default)]
+    pub field_type: Option<String>,
+    #[serde(default)]
+    pub allow_loopback: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,7 +243,61 @@ pub trait AgentExecutionHost: Send + Sync {
         CuaConfigFile::default()
     }
     fn bot_cua_attached(&self) -> bool {
-        false
+        BrowserCdpDriver::detect_status().available
+    }
+    fn cua_driver_status(&self) -> CuaDriverStatus {
+        BrowserCdpDriver::detect_status()
+    }
+    fn evaluate_cua_action(
+        &self,
+        bot_slug: &str,
+        req: &CuaActionRequest,
+    ) -> Result<CuaActionVerdict, String> {
+        let cua_cfg = self.cua_config();
+        let mut pipeline =
+            CuaExecutionPipeline::new(cua_cfg.max_steps.max(1), cua_cfg.max_repeats.max(1));
+        let bot_stub = jeo_bot_types::BotConfig {
+            version: 1,
+            slug: bot_slug.to_string(),
+            name: bot_slug.to_string(),
+            description: String::new(),
+            avatar: None,
+            access_mode: jeo_bot_types::AccessMode::Readonly,
+            workspace: String::new(),
+            model: None,
+            provider: None,
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+            paused: false,
+            template_id: None,
+            imported_from: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        Ok(pipeline.evaluate_action(
+            &bot_stub,
+            &cua_cfg,
+            req,
+            None,
+            Instant::now() + std::time::Duration::from_millis(250),
+        ))
+    }
+    fn execute_cua_action(
+        &self,
+        _run_id: &str,
+        _action: &CuaDriverAction,
+        _verdict: &CuaActionVerdict,
+        _allow_loopback: bool,
+    ) -> Result<CuaDriverResult, String> {
+        Err("no CUA driver bound on host".to_string())
     }
 }
 
@@ -389,13 +459,21 @@ impl AgentOrchestrationLayer {
             .map_err(|e| e.to_string())?;
         let elapsed_ms = start.elapsed().as_millis() as u64;
         let safe_prompt = redact_secrets(&req.prompt).text;
+        let step0_in = json!({
+            "prompt": safe_prompt,
+            "url": req.url,
+            "cua_action": req.cua_action,
+            "selector": req.selector,
+            "field_type": req.field_type,
+            "allow_loopback": req.allow_loopback,
+        });
         let step0 = db
             .append_agent_step(
                 &run.id,
                 0,
                 "route_intent",
                 decision.capability.as_str(),
-                &json!({ "prompt": safe_prompt }).to_string(),
+                &step0_in.to_string(),
                 Some(&intent_json),
                 "completed",
                 elapsed_ms as i64,
@@ -523,112 +601,353 @@ impl AgentOrchestrationLayer {
                 }
             }
             IntentCapability::BrowserCua => {
-                let cua_cfg = self.host.cua_config();
-                let mut pipeline =
-                    CuaExecutionPipeline::new(cua_cfg.max_steps.max(1), cua_cfg.max_repeats.max(1));
+                let target_url = req
+                    .url
+                    .clone()
+                    .or_else(|| extract_first_url(&req.prompt))
+                    .unwrap_or_default();
+                let kind_raw = req
+                    .cua_action
+                    .as_deref()
+                    .unwrap_or("read_dom")
+                    .trim()
+                    .to_ascii_lowercase();
+                let selector = req.selector.clone().unwrap_or_default();
+                let driver_action = match kind_raw.as_str() {
+                    "navigate" => CuaDriverAction::Navigate {
+                        url: target_url.clone(),
+                    },
+                    "extract_text" => CuaDriverAction::ExtractText {
+                        url: target_url.clone(),
+                        selector: (!selector.is_empty()).then_some(selector.clone()),
+                    },
+                    "click" => CuaDriverAction::Click {
+                        url: target_url.clone(),
+                        selector: selector.clone(),
+                    },
+                    "type" | "type_text" => CuaDriverAction::TypeText {
+                        url: target_url.clone(),
+                        selector: selector.clone(),
+                        text: req.input_text.clone().unwrap_or_default(),
+                        field_type: req.field_type.clone(),
+                    },
+                    "screenshot" => CuaDriverAction::Screenshot {
+                        url: target_url.clone(),
+                        filename: None,
+                    },
+                    _ => CuaDriverAction::ReadDom {
+                        url: target_url.clone(),
+                    },
+                };
+
+                // Ensure a linked todo_item exists for this BrowserCua run.
+                let linked_todo_id = db
+                    .list_todo_items(Some(&req.bot_slug), 50)
+                    .ok()
+                    .and_then(|items| {
+                        items
+                            .into_iter()
+                            .find(|t| t.source_run_id.as_deref() == Some(run_id))
+                            .map(|t| t.id)
+                    })
+                    .or_else(|| {
+                        let todo_title = if target_url.is_empty() {
+                            format!("Browser CUA: {}", driver_action.action_kind())
+                        } else {
+                            format!("Browser {}: {}", driver_action.action_kind(), target_url)
+                        };
+                        let short_title: String = todo_title.chars().take(120).collect();
+                        db.create_todo_item(
+                            &req.bot_slug,
+                            &short_title,
+                            &format!("Linked to agent run {run_id}"),
+                            None,
+                            Some(run_id),
+                        )
+                        .ok()
+                        .map(|t| t.id)
+                    });
+
+                let is_pw = matches!(driver_action, CuaDriverAction::TypeText { .. })
+                    && is_password_or_secret_field(
+                        driver_action.action_kind(),
+                        &selector,
+                        req.field_type.as_deref(),
+                    );
+                let is_oauth = is_oauth_or_payment_url(&target_url);
+                let is_pay = target_url.to_ascii_lowercase().contains("/checkout")
+                    || target_url.to_ascii_lowercase().contains("/payment")
+                    || target_url.to_ascii_lowercase().contains("/billing/pay");
+
+                let safe_input_for_policy = if is_pw {
+                    Some("[REDACTED_PASSWORD_INPUT]".to_string())
+                } else {
+                    req.input_text
+                        .as_deref()
+                        .map(|t| redact_secrets(t).text)
+                        .or_else(|| Some(safe_prompt.clone()))
+                };
+
                 let cua_req = CuaActionRequest {
-                    action: "browser_inspect".to_string(),
+                    action: driver_action.policy_action_name().to_string(),
                     chord: None,
-                    text: Some(safe_prompt.clone()),
-                    target_fingerprint: None,
-                    ctx: CuaSecurityContext::default(),
+                    text: safe_input_for_policy,
+                    target_fingerprint: (!selector.is_empty()).then_some(selector.clone()),
+                    ctx: CuaSecurityContext {
+                        browser: Some(BrowserActionContext {
+                            url: (!target_url.is_empty()).then_some(target_url.clone()),
+                            page_origin: jeo_bot_policy::canonical_url_origin(&target_url),
+                            form_action_origin: None,
+                            target_is_password_input: is_pw,
+                            is_oauth_or_consent_flow: is_oauth && !is_pay,
+                            is_payment_flow: is_pay,
+                        }),
+                        ..Default::default()
+                    },
                     owner_confirmed: req.owner_confirmed,
                     session_id: req.session_id.clone().unwrap_or_else(|| run_id.to_string()),
                 };
-                let bot_stub = jeo_bot_types::BotConfig {
-                    version: 1,
-                    slug: req.bot_slug.clone(),
-                    name: req.bot_slug.clone(),
-                    description: String::new(),
-                    avatar: None,
-                    access_mode: jeo_bot_types::AccessMode::Readonly,
-                    workspace: String::new(),
-                    model: None,
-                    provider: None,
-                    agent: None,
-                    role: None,
-                    orca_account: None,
-                    managed_account: None,
-                    coding_workspace: None,
-                    thinking: None,
-                    tools_allow: None,
-                    skills_allow: None,
-                    skills_dirs: None,
-                    allow_mcp_in_readonly: false,
-                    paused: false,
-                    template_id: None,
-                    imported_from: None,
-                    created_at: String::new(),
-                    updated_at: String::new(),
-                };
-                let verdict = pipeline.evaluate_action(
-                    &bot_stub,
-                    &cua_cfg,
-                    &cua_req,
-                    None,
-                    Instant::now() + std::time::Duration::from_millis(250),
-                );
-                let driver_attached = self.host.bot_cua_attached();
-                let (error_code, message) = if !cua_cfg.enabled || !driver_attached {
-                    (
-                            "cua_driver_unattached",
-                            "Browser/CUA request gated by CuaExecutionPipeline and parked (no Stage-2 driver attached).",
-                        )
-                } else if verdict.needs_confirm {
-                    (
-                        "needs_confirm",
-                        "Browser/CUA action requires explicit owner approval.",
-                    )
-                } else {
-                    (
-                        "policy_blocked",
-                        "Browser/CUA action blocked by security policy.",
-                    )
-                };
-                let verdict_json = serde_json::to_string(&verdict).unwrap_or_default();
-                let _ = db.append_agent_step(
-                    run_id,
-                    1,
-                    "browser_cua",
-                    "cua_pipeline",
-                    &json!({ "prompt": safe_prompt }).to_string(),
-                    Some(&verdict_json),
-                    "blocked",
-                    start.elapsed().as_millis() as i64,
-                    if verdict.receipt_sha256.len() == 64 {
-                        Some(verdict.receipt_sha256.as_str())
-                    } else {
-                        Some(decision.receipt_sha256.as_str())
-                    },
-                );
-                let _ = db.update_agent_run(
-                    run_id,
-                    AgentRunUpdate {
-                        state: Some("blocked"),
-                        active_step_idx: Some(1),
-                        active_tool: Some(Some("cua_pipeline")),
-                        error_code: Some(Some(error_code)),
-                        error_text: Some(Some(message)),
-                        finished: false,
-                        ..Default::default()
-                    },
-                );
-                let allowed = RecoveryController::allowed_actions_for("blocked");
+
                 self.emit(AgentTelemetryEvent {
-                    event_type: "agent_blocked".to_string(),
+                    event_type: "agent_tool_call".to_string(),
                     run_id: run_id.to_string(),
                     task_id: None,
                     step_index: 1,
-                    step_name: "browser_cua".to_string(),
-                    active_tool: Some("cua_pipeline".to_string()),
+                    step_name: format!("browser_cua:{}", driver_action.action_kind()),
+                    active_tool: Some("BrowserCdpDriver".to_string()),
                     active_subagent: None,
                     elapsed_ms: start.elapsed().as_millis() as u64,
-                    mascot_state: "alert".to_string(),
-                    speech: message.to_string(),
-                    error_code: Some(error_code.to_string()),
-                    allowed_steer_actions: allowed,
+                    mascot_state: "thinking".to_string(),
+                    speech: format!("Checking CUA policy · {}", driver_action.action_kind()),
+                    error_code: None,
+                    allowed_steer_actions: Vec::new(),
                 });
-                return self.get_run_detail(run_id);
+
+                let verdict = self
+                    .host
+                    .evaluate_cua_action(&req.bot_slug, &cua_req)
+                    .map_err(|e| (e, "policy_blocked".to_string()));
+                let verdict = match verdict {
+                    Ok(v) => v,
+                    Err((e, code)) => {
+                        let _ = db.update_agent_run(
+                            run_id,
+                            AgentRunUpdate {
+                                state: Some("blocked"),
+                                active_step_idx: Some(1),
+                                active_tool: Some(Some("BrowserCdpDriver")),
+                                error_code: Some(Some(&code)),
+                                error_text: Some(Some(&e)),
+                                finished: false,
+                                ..Default::default()
+                            },
+                        );
+                        return self.get_run_detail(run_id);
+                    }
+                };
+                let verdict_receipt = if verdict.receipt_sha256.len() == 64 {
+                    verdict.receipt_sha256.clone()
+                } else {
+                    decision.receipt_sha256.clone()
+                };
+                let step_in_redacted = json!({
+                    "url": target_url,
+                    "cua_action": driver_action.action_kind(),
+                    "selector": selector,
+                    "field_type": req.field_type,
+                    "linked_todo_id": linked_todo_id,
+                    "allow_loopback": req.allow_loopback,
+                })
+                .to_string();
+
+                if verdict.needs_confirm && !req.owner_confirmed {
+                    let msg = verdict
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "Browser/CUA action requires owner approval.".into());
+                    let _ = db.append_agent_step(
+                        run_id,
+                        1,
+                        "browser_cua",
+                        "BrowserCdpDriver",
+                        &step_in_redacted,
+                        Some(&serde_json::to_string(&verdict).unwrap_or_default()),
+                        "needs_confirm",
+                        start.elapsed().as_millis() as i64,
+                        Some(&verdict_receipt),
+                    );
+                    let _ = db.update_agent_run(
+                        run_id,
+                        AgentRunUpdate {
+                            state: Some("needs_confirm"),
+                            active_step_idx: Some(1),
+                            active_tool: Some(Some("BrowserCdpDriver")),
+                            error_code: Some(Some("needs_confirm")),
+                            error_text: Some(Some(&msg)),
+                            finished: false,
+                            ..Default::default()
+                        },
+                    );
+                    let allowed = RecoveryController::allowed_actions_for("needs_confirm");
+                    self.emit(AgentTelemetryEvent {
+                        event_type: "agent_blocked".to_string(),
+                        run_id: run_id.to_string(),
+                        task_id: None,
+                        step_index: 1,
+                        step_name: "browser_cua".to_string(),
+                        active_tool: Some("BrowserCdpDriver".to_string()),
+                        active_subagent: None,
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                        mascot_state: "alert".to_string(),
+                        speech: "Approval needed for browser action".to_string(),
+                        error_code: Some("needs_confirm".to_string()),
+                        allowed_steer_actions: allowed,
+                    });
+                    return self.get_run_detail(run_id);
+                }
+
+                if !verdict.allowed || !self.host.bot_cua_attached() {
+                    let (error_code, message) = if !self.host.bot_cua_attached() {
+                        (
+                            "cua_driver_unattached".to_string(),
+                            "Browser/CUA request gated by CuaExecutionPipeline (no browser binary detected).".to_string(),
+                        )
+                    } else {
+                        (
+                            "policy_blocked".to_string(),
+                            verdict
+                                .reason
+                                .clone()
+                                .unwrap_or_else(|| "Browser/CUA action blocked by policy.".into()),
+                        )
+                    };
+                    let _ = db.append_agent_step(
+                        run_id,
+                        1,
+                        "browser_cua",
+                        "BrowserCdpDriver",
+                        &step_in_redacted,
+                        Some(&serde_json::to_string(&verdict).unwrap_or_default()),
+                        "blocked",
+                        start.elapsed().as_millis() as i64,
+                        Some(&verdict_receipt),
+                    );
+                    let _ = db.update_agent_run(
+                        run_id,
+                        AgentRunUpdate {
+                            state: Some("blocked"),
+                            active_step_idx: Some(1),
+                            active_tool: Some(Some("BrowserCdpDriver")),
+                            error_code: Some(Some(&error_code)),
+                            error_text: Some(Some(&message)),
+                            finished: false,
+                            ..Default::default()
+                        },
+                    );
+                    let allowed = RecoveryController::allowed_actions_for("blocked");
+                    self.emit(AgentTelemetryEvent {
+                        event_type: "agent_blocked".to_string(),
+                        run_id: run_id.to_string(),
+                        task_id: None,
+                        step_index: 1,
+                        step_name: "browser_cua".to_string(),
+                        active_tool: Some("BrowserCdpDriver".to_string()),
+                        active_subagent: None,
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                        mascot_state: "alert".to_string(),
+                        speech: message.clone(),
+                        error_code: Some(error_code),
+                        allowed_steer_actions: allowed,
+                    });
+                    return self.get_run_detail(run_id);
+                }
+
+                // Permitted verdict + Receipt v2 + driver attached -> execute live via BrowserCdpDriver!
+                match self.host.execute_cua_action(
+                    run_id,
+                    &driver_action,
+                    &verdict,
+                    req.allow_loopback,
+                ) {
+                    Ok(exec_res) => {
+                        let out_json = serde_json::to_string(&exec_res).unwrap_or_default();
+                        let _ = db.append_agent_step(
+                            run_id,
+                            1,
+                            "browser_cua",
+                            "BrowserCdpDriver",
+                            &step_in_redacted,
+                            Some(&out_json),
+                            "completed",
+                            start.elapsed().as_millis() as i64,
+                            Some(&verdict_receipt),
+                        );
+                        if let Some(tid) = linked_todo_id.as_deref() {
+                            if let Ok(Some(t)) = db.get_todo_item(tid) {
+                                if t.state == "open" {
+                                    let _ = db.toggle_todo_item(tid);
+                                }
+                            }
+                        }
+                        let summary = format!(
+                            "Browser {} on '{}' completed (title='{}', secret_leaked={}).",
+                            exec_res.action,
+                            exec_res.final_url,
+                            exec_res.title,
+                            exec_res.secret_leaked
+                        );
+                        Ok((summary, Some("BrowserCdpDriver".to_string()), None))
+                    }
+                    Err(err) => {
+                        let safe_err = redact_secrets(&err).text;
+                        let err_out = json!({
+                            "ok": false,
+                            "error": safe_err,
+                            "secret_leaked": false,
+                            "receipt_sha256": verdict_receipt,
+                        })
+                        .to_string();
+                        let _ = db.append_agent_step(
+                            run_id,
+                            1,
+                            "browser_cua",
+                            "BrowserCdpDriver",
+                            &step_in_redacted,
+                            Some(&err_out),
+                            "blocked",
+                            start.elapsed().as_millis() as i64,
+                            Some(&verdict_receipt),
+                        );
+                        let _ = db.update_agent_run(
+                            run_id,
+                            AgentRunUpdate {
+                                state: Some("blocked"),
+                                active_step_idx: Some(1),
+                                active_tool: Some(Some("BrowserCdpDriver")),
+                                error_code: Some(Some("policy_blocked")),
+                                error_text: Some(Some(&safe_err)),
+                                finished: false,
+                                ..Default::default()
+                            },
+                        );
+                        let allowed = RecoveryController::allowed_actions_for("blocked");
+                        self.emit(AgentTelemetryEvent {
+                            event_type: "agent_blocked".to_string(),
+                            run_id: run_id.to_string(),
+                            task_id: None,
+                            step_index: 1,
+                            step_name: "browser_cua".to_string(),
+                            active_tool: Some("BrowserCdpDriver".to_string()),
+                            active_subagent: None,
+                            elapsed_ms: start.elapsed().as_millis() as u64,
+                            mascot_state: "alert".to_string(),
+                            speech: safe_err,
+                            error_code: Some("policy_blocked".to_string()),
+                            allowed_steer_actions: allowed,
+                        });
+                        return self.get_run_detail(run_id);
+                    }
+                }
             }
             IntentCapability::ToolCall => {
                 let target = req
@@ -874,103 +1193,34 @@ impl AgentOrchestrationLayer {
             SteerCommand::SkipStep => ("completed", true, "skipped_step", None),
             SteerCommand::Resume | SteerCommand::Retry => {
                 let steps = db.list_agent_steps(run_id).unwrap_or_default();
-                let prompt = steps
-                    .first()
-                    .and_then(|s| serde_json::from_str::<Value>(&s.input_redacted_json).ok())
-                    .and_then(|v| v.get("prompt").and_then(Value::as_str).map(str::to_string))
-                    .unwrap_or_default();
-                (
-                    "running",
-                    false,
-                    "requeued",
-                    Some(AgentDispatchRequest {
-                        bot_slug: run.bot_slug.clone(),
-                        prompt,
-                        session_id: run.session_id.clone(),
-                        tool_override: None,
-                        model_override: None,
-                        provider_override: None,
-                        force_capability: None,
-                        dry_run: false,
-                        owner_confirmed: false,
-                    }),
-                )
+                let req = rebuild_dispatch_req(&run, &steps, false);
+                ("running", false, "requeued", Some(req))
             }
             SteerCommand::FallbackModel { model, provider } => {
                 let steps = db.list_agent_steps(run_id).unwrap_or_default();
-                let prompt = steps
-                    .first()
-                    .and_then(|s| serde_json::from_str::<Value>(&s.input_redacted_json).ok())
-                    .and_then(|v| v.get("prompt").and_then(Value::as_str).map(str::to_string))
-                    .unwrap_or_default();
-                (
-                    "running",
-                    false,
-                    "fallback_model_applied",
-                    Some(AgentDispatchRequest {
-                        bot_slug: run.bot_slug.clone(),
-                        prompt,
-                        session_id: run.session_id.clone(),
-                        tool_override: None,
-                        model_override: model.clone(),
-                        provider_override: provider.clone(),
-                        force_capability: None,
-                        dry_run: false,
-                        owner_confirmed: false,
-                    }),
-                )
+                let mut req = rebuild_dispatch_req(&run, &steps, false);
+                req.model_override = model.clone();
+                req.provider_override = provider.clone();
+                ("running", false, "fallback_model_applied", Some(req))
             }
             SteerCommand::FallbackTool { tool } => {
                 let steps = db.list_agent_steps(run_id).unwrap_or_default();
-                let prompt = steps
-                    .first()
-                    .and_then(|s| serde_json::from_str::<Value>(&s.input_redacted_json).ok())
-                    .and_then(|v| v.get("prompt").and_then(Value::as_str).map(str::to_string))
-                    .unwrap_or_default();
-                (
-                    "running",
-                    false,
-                    "fallback_tool_applied",
-                    Some(AgentDispatchRequest {
-                        bot_slug: run.bot_slug.clone(),
-                        prompt,
-                        session_id: run.session_id.clone(),
-                        tool_override: tool.clone(),
-                        model_override: None,
-                        provider_override: None,
-                        force_capability: Some(IntentCapability::ToolCall),
-                        dry_run: false,
-                        owner_confirmed: false,
-                    }),
-                )
+                let mut req = rebuild_dispatch_req(&run, &steps, false);
+                req.tool_override = tool.clone();
+                req.force_capability = Some(IntentCapability::ToolCall);
+                ("running", false, "fallback_tool_applied", Some(req))
             }
             SteerCommand::RerouteBot { bot_slug } => {
                 let steps = db.list_agent_steps(run_id).unwrap_or_default();
-                let prompt = steps
-                    .first()
-                    .and_then(|s| serde_json::from_str::<Value>(&s.input_redacted_json).ok())
-                    .and_then(|v| v.get("prompt").and_then(Value::as_str).map(str::to_string))
-                    .unwrap_or_default();
-                (
-                    "running",
-                    false,
-                    "rerouted_bot",
-                    Some(AgentDispatchRequest {
-                        bot_slug: bot_slug.clone(),
-                        prompt,
-                        session_id: run.session_id.clone(),
-                        tool_override: None,
-                        model_override: None,
-                        provider_override: None,
-                        force_capability: None,
-                        dry_run: false,
-                        owner_confirmed: false,
-                    }),
-                )
+                let mut req = rebuild_dispatch_req(&run, &steps, false);
+                req.bot_slug = bot_slug.clone();
+                ("running", false, "rerouted_bot", Some(req))
             }
             SteerCommand::ApplyOwnerDecision { approved, .. } => {
                 if *approved {
-                    ("completed", true, "owner_approved", None)
+                    let steps = db.list_agent_steps(run_id).unwrap_or_default();
+                    let req = rebuild_dispatch_req(&run, &steps, true);
+                    ("running", false, "owner_approved_resumed", Some(req))
                 } else {
                     ("cancelled", true, "owner_rejected", None)
                 }
@@ -1026,6 +1276,74 @@ impl AgentOrchestrationLayer {
             }
         }
         self.get_run_detail(run_id)
+    }
+}
+
+fn extract_first_url(text: &str) -> Option<String> {
+    for tok in text.split_whitespace() {
+        let clean =
+            tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '"' | '\'' | ',' | ';'));
+        if clean.starts_with("http://")
+            || clean.starts_with("https://")
+            || clean.starts_with("chrome://")
+            || clean.starts_with("file://")
+            || clean.starts_with("javascript:")
+        {
+            return Some(clean.to_string());
+        }
+    }
+    None
+}
+
+fn rebuild_dispatch_req(
+    run: &AgentRunRecord,
+    steps: &[AgentStepRecord],
+    owner_confirmed: bool,
+) -> AgentDispatchRequest {
+    let step0 = steps
+        .first()
+        .and_then(|s| serde_json::from_str::<Value>(&s.input_redacted_json).ok());
+    let prompt = step0
+        .as_ref()
+        .and_then(|v| v.get("prompt").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    let url = step0
+        .as_ref()
+        .and_then(|v| v.get("url").and_then(Value::as_str))
+        .map(str::to_string);
+    let cua_action = step0
+        .as_ref()
+        .and_then(|v| v.get("cua_action").and_then(Value::as_str))
+        .map(str::to_string);
+    let selector = step0
+        .as_ref()
+        .and_then(|v| v.get("selector").and_then(Value::as_str))
+        .map(str::to_string);
+    let field_type = step0
+        .as_ref()
+        .and_then(|v| v.get("field_type").and_then(Value::as_str))
+        .map(str::to_string);
+    let allow_loopback = step0
+        .as_ref()
+        .and_then(|v| v.get("allow_loopback").and_then(Value::as_bool))
+        .unwrap_or(false);
+    AgentDispatchRequest {
+        bot_slug: run.bot_slug.clone(),
+        prompt,
+        session_id: run.session_id.clone(),
+        tool_override: None,
+        model_override: None,
+        provider_override: None,
+        force_capability: None,
+        dry_run: false,
+        owner_confirmed,
+        url,
+        cua_action,
+        selector,
+        input_text: None,
+        field_type,
+        allow_loopback,
     }
 }
 
@@ -1116,6 +1434,12 @@ mod tests {
             force_capability: None,
             dry_run: true,
             owner_confirmed: false,
+            url: None,
+            cua_action: None,
+            selector: None,
+            input_text: None,
+            field_type: None,
+            allow_loopback: false,
         };
         let acc = layer.begin_dispatch(&req).unwrap();
         let det = layer
@@ -1140,10 +1464,10 @@ mod tests {
             .execute_run(&cua_acc.run_id, &req, &cua_acc.initial_intent)
             .unwrap();
         assert_eq!(cua_det.run.state, "blocked");
-        assert_eq!(
+        assert!(matches!(
             cua_det.run.error_code.as_deref(),
-            Some("cua_driver_unattached")
-        );
+            Some("cua_driver_unattached" | "policy_blocked")
+        ));
         let steered = cua_layer
             .steer_run(&cua_acc.run_id, &SteerCommand::SkipStep, "owner")
             .unwrap();

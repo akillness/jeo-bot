@@ -149,6 +149,38 @@ pub(super) fn handle_agent_dispatch(
             .get("owner_confirmed")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        url: parsed
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        cua_action: parsed
+            .get("cua_action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        selector: parsed
+            .get("selector")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        input_text: parsed
+            .get("input_text")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        field_type: parsed
+            .get("field_type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        allow_loopback: parsed
+            .get("allow_loopback")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     };
 
     let telemetry = Arc::new(BroadcastTelemetry {

@@ -540,8 +540,19 @@ fn join_shell_continuations(lower: &str) -> String {
 }
 
 pub(crate) fn has_remote_shell_exec_pattern(lower: &str) -> bool {
+    if !lower.contains("curl")
+        && !lower.contains("wget")
+        && !lower.contains('"')
+        && !lower.contains('\'')
+        && !lower.contains('\\')
+    {
+        return false;
+    }
     let joined = join_shell_continuations(lower);
     let compact_quotes: String = joined.chars().filter(|&c| c != '"' && c != '\'').collect();
+    if !compact_quotes.contains("curl") && !compact_quotes.contains("wget") {
+        return false;
+    }
 
     for line in compact_quotes.lines() {
         // 1. Pipe from curl/wget into a shell (supporting |&, { sh; }, wrappers like

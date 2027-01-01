@@ -257,6 +257,7 @@
 
   function renderTodos() {
     if (!dom.todosList || !dom.todosSectionCount || !dom.todosSectionTitle) return;
+    renderMilestonesStrip();
     dom.todosSectionTitle.textContent = t("todosTitle");
     const items = Array.isArray(state.todos) ? state.todos : [];
     const openCount = items.filter(function (item) { return item && item.state !== "done"; }).length;

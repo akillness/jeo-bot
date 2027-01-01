@@ -15,6 +15,8 @@ pub mod jev;
 pub use jev::*;
 pub mod request_origin;
 pub use request_origin::RequestOrigin;
+pub mod safety;
+pub use safety::*;
 pub mod team;
 pub use team::*;
 

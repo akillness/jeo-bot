@@ -7,6 +7,7 @@ mod help;
 mod host;
 mod mobile;
 mod provider;
+mod superagent;
 mod team;
 mod team_chat;
 mod tui;
@@ -483,6 +484,11 @@ fn run_in(home: BotHome, args: &[String]) -> Result<(), String> {
         "mcp" => handle_mcp(&orch, rest),
         "team" => team::handle_team(&orch, rest),
         "evolve" => evolve::handle_evolve(&orch, rest),
+        "connector" => superagent::run_connector(&orch, rest),
+        "skill" => superagent::run_skill(&orch, rest),
+        "milestone" => superagent::run_milestone(&orch, rest),
+        "workspace" => superagent::run_workspace(&orch, rest),
+        "safety" => superagent::run_safety(rest),
         "orch" => handle_orch(&home, rest),
         "ui" => {
             validate_flags(
@@ -2023,6 +2029,15 @@ fn refresh_tui_memory(orch: &BotOrchestrator, app: &mut tui::TuiApp) {
     }
 }
 
+fn refresh_tui_evolve(orch: &BotOrchestrator, app: &mut tui::TuiApp) {
+    if let Ok(ov) = orch.evolve_overview(Some(&app.active_bot)) {
+        app.evolve_overview = Some(ov);
+    }
+    app.bot_skills_v2 = orch
+        .bot_skill_list(Some(&app.active_bot))
+        .unwrap_or_default();
+}
+
 fn apply_tui_account_switch(
     orch: &BotOrchestrator,
     app: &mut tui::TuiApp,
@@ -2138,9 +2153,7 @@ fn run_tui_session(
     if let Ok(existing) = exec.list_tasks(None, None, 50) {
         app.replace_tasks(existing);
     }
-    if let Ok(ov) = orch.evolve_overview(Some(&app.active_bot)) {
-        app.evolve_overview = Some(ov);
-    }
+    refresh_tui_evolve(orch, &mut app);
     app.managed_account = default_opts.managed_account.clone();
     let mut last_evolve_wm = orch.evolve_poll_watermark();
 
@@ -2283,6 +2296,7 @@ fn run_tui_session(
                     app.thinking = th;
                     app.thinking_source = src;
                     refresh_tui_memory(orch, app);
+                    refresh_tui_evolve(orch, app);
                     app.notice = Some(format!("Switched to @{}", app.active_bot));
                 }
                 Err(why_not) => app.notice = Some(why_not),
@@ -2309,6 +2323,7 @@ fn run_tui_session(
                 app.replace_tasks(list);
             }
             refresh_tui_memory(orch, app);
+            refresh_tui_evolve(orch, app);
             app.notice = Some(app.lang.pick("Up to date", "새로 고쳤습니다").to_string());
             Ok(())
         }
@@ -2321,9 +2336,7 @@ fn run_tui_session(
             let wm = orch.evolve_poll_watermark();
             if wm != last_evolve_wm {
                 last_evolve_wm = wm;
-                if let Ok(ov) = orch.evolve_overview(Some(&app.active_bot)) {
-                    app.evolve_overview = Some(ov);
-                }
+                refresh_tui_evolve(orch, app);
             }
             Ok(())
         }
@@ -2332,6 +2345,9 @@ fn run_tui_session(
             match orch.evolve_overview(Some(&app.active_bot)) {
                 Ok(ov) => {
                     app.evolve_overview = Some(ov);
+                    app.bot_skills_v2 = orch
+                        .bot_skill_list(Some(&app.active_bot))
+                        .unwrap_or_default();
                     app.notice = Some(app.lang.pick("Up to date", "새로 고쳤습니다").to_string());
                 }
                 Err(e) => {
@@ -2416,6 +2432,9 @@ fn run_tui_session(
             if let Ok(ov) = orch.evolve_overview(Some(&app.active_bot)) {
                 app.evolve_overview = Some(ov);
             }
+            app.bot_skills_v2 = orch
+                .bot_skill_list(Some(&app.active_bot))
+                .unwrap_or_default();
             last_evolve_wm = orch.evolve_poll_watermark();
             Ok(())
         }
@@ -2439,6 +2458,9 @@ fn run_tui_session(
             if let Ok(ov) = orch.evolve_overview(Some(&app.active_bot)) {
                 app.evolve_overview = Some(ov);
             }
+            app.bot_skills_v2 = orch
+                .bot_skill_list(Some(&app.active_bot))
+                .unwrap_or_default();
             last_evolve_wm = orch.evolve_poll_watermark();
             Ok(())
         }
@@ -2460,6 +2482,9 @@ fn run_tui_session(
             if let Ok(ov) = orch.evolve_overview(Some(&app.active_bot)) {
                 app.evolve_overview = Some(ov);
             }
+            app.bot_skills_v2 = orch
+                .bot_skill_list(Some(&app.active_bot))
+                .unwrap_or_default();
             last_evolve_wm = orch.evolve_poll_watermark();
             Ok(())
         }

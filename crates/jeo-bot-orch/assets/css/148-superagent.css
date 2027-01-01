@@ -1,0 +1,133 @@
+/* Stage 2 Superagent compact UI: Connectors, Skills v2, Milestones, Workspaces */
+.sa-strip,
+.sa-catalog,
+.sa-skills-v2,
+.sa-drawer {
+  margin-top: 0.75rem;
+}
+
+.sa-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.sa-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.45rem;
+}
+
+.sa-conn-grid,
+.sa-ms-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(11.5rem, 1fr));
+  gap: 0.5rem;
+}
+
+.sa-conn-card,
+.sa-ms-card {
+  border: 1px solid var(--border);
+  border-radius: 0.6rem;
+  padding: 0.5rem 0.6rem;
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.sa-conn-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+  font-size: 0.85rem;
+}
+
+.sa-conn-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  align-items: center;
+}
+
+.sa-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin-bottom: 0.6rem;
+}
+
+.sa-tabs {
+  display: flex;
+  gap: 0.3rem;
+}
+
+.sa-textarea {
+  min-height: 4.5rem;
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8rem;
+}
+
+.sa-foot {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.sa-inline-form {
+  display: flex;
+  gap: 0.4rem;
+  margin-bottom: 0.5rem;
+}
+
+.sa-inline-form .text-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.sa-progress {
+  width: 100%;
+  height: 0.45rem;
+  border-radius: 999px;
+}
+
+.sa-ws-body {
+  padding-top: 0.45rem;
+}
+
+.sa-skill-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.sa-ws-fold {
+  margin-top: 0.25rem;
+}
+
+.cua-hero-left > div {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.sa-driver-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin-top: 0.4rem;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sa-driver-line .badge,
+.sa-driver-line .ev-quiet {
+  white-space: normal;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: left;
+}

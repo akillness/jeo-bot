@@ -1361,6 +1361,10 @@ mod tests {
                 needs_confirm_count: 0,
                 recent_receipts: Vec::new(),
                 recent_denials: Vec::new(),
+                driver_available: false,
+                driver_name: "BrowserCdpDriver".into(),
+                driver_binary: None,
+                policy_guardrails: Vec::new(),
             },
             rattle_compiler_executed: false,
         };
@@ -1674,6 +1678,10 @@ mod tests {
                 needs_confirm_count: 0,
                 recent_receipts: Vec::new(),
                 recent_denials: Vec::new(),
+                driver_available: false,
+                driver_name: "BrowserCdpDriver".into(),
+                driver_binary: None,
+                policy_guardrails: Vec::new(),
             },
             rattle_compiler_executed: false,
         });

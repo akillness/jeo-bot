@@ -75,6 +75,7 @@ pub(crate) mod phone;
 pub(crate) mod reader;
 mod skill_text;
 pub(crate) mod static_assets;
+mod superagent_api;
 pub(crate) mod team;
 
 pub const DEFAULT_UI_PORT: u16 = 4789;
@@ -2577,7 +2578,10 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
     if method != "POST" {
         return false;
     }
-    if team::is_post_route(path) || agent_api::is_csrf_post_route(path) {
+    if team::is_post_route(path)
+        || agent_api::is_csrf_post_route(path)
+        || superagent_api::is_csrf_post_route(path)
+    {
         return true;
     }
     matches!(
@@ -2630,7 +2634,10 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
 }
 
 fn is_post_only_route(path: &str) -> bool {
-    if team::is_post_route(path) || agent_api::is_post_only_route(path) {
+    if team::is_post_route(path)
+        || agent_api::is_post_only_route(path)
+        || superagent_api::is_post_only_route(path)
+    {
         return true;
     }
     matches!(
@@ -2677,7 +2684,10 @@ fn is_post_only_route(path: &str) -> bool {
 }
 
 fn is_get_only_evolve_route(path: &str) -> bool {
-    if team::is_get_route(path) || agent_api::is_get_only_route(path) {
+    if team::is_get_route(path)
+        || agent_api::is_get_only_route(path)
+        || superagent_api::is_get_only_route(path)
+    {
         return true;
     }
     matches!(
@@ -2703,7 +2713,7 @@ fn is_get_or_post_collection_route(path: &str) -> bool {
     matches!(
         path,
         "/api/ui/sessions" | "/api/ui/channels" | "/api/ui/rooms" | "/api/ui/todos"
-    )
+    ) || superagent_api::is_get_or_post_collection_route(path)
 }
 
 fn is_safe_path_id(raw: &str) -> bool {
@@ -3401,6 +3411,25 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         ("POST", p) if p.starts_with("/api/ui/todos/") && p.ends_with("/rm") => {
             let id = &p["/api/ui/todos/".len()..p.len() - "/rm".len()];
             agent_api::handle_todo_rm(home, stream, ui_state, id, server_token)
+        }
+        ("GET", p)
+            if superagent_api::is_get_only_route(p)
+                || superagent_api::is_get_or_post_collection_route(p) =>
+        {
+            superagent_api::handle_get(
+                home,
+                stream,
+                ui_state,
+                &caller,
+                p,
+                &query_params,
+                server_token,
+            )
+            .expect("matched GET superagent route")
+        }
+        ("POST", p) if superagent_api::is_csrf_post_route(p) => {
+            superagent_api::handle_post(home, stream, ui_state, p, &body, server_token)
+                .expect("matched POST superagent route")
         }
         ("POST", "/api/ui/code") => handle_ui_code(home, stream, ui_state, &body, server_token),
         ("GET", "/api/ui/evolve/overview") => {

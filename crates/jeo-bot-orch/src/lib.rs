@@ -22,14 +22,16 @@ pub use ui::{
 use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator, BotsError, CancelToken};
 use jeo_bot_policy::{
     clean_written_text, constant_time_eq, is_quiet_reply, redact_secrets, run_policy_verification,
-    validate_discord_application_id, validate_discord_interaction_token, verify_discord_signature,
-    verify_slack_signature, MAX_CHANNEL_WEBHOOK_BODY_BYTES, MAX_PROXY_REQUEST_BODY_BYTES,
+    screen_layer1, validate_discord_application_id, validate_discord_interaction_token,
+    verify_discord_signature, verify_slack_signature, MAX_CHANNEL_WEBHOOK_BODY_BYTES,
+    MAX_PROXY_REQUEST_BODY_BYTES,
 };
 use jeo_bot_store::{
     random_hex, write_private_file, BotHome, StateDb, StoreError, CHANNEL_EVENTS_MAX_PER_CHANNEL,
 };
 use jeo_bot_types::{
-    sanitize_agent_text, ChannelConfig, ChannelKind, OrchBackendKind, RequestOrigin,
+    sanitize_agent_text, ChannelConfig, ChannelKind, OrchBackendKind, RequestOrigin, SafetySource,
+    SafetyVerdict,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -2604,6 +2606,25 @@ fn handle_slack_events(
                     false,
                 )
             };
+            let slack_screen = screen_layer1(&text_bg, SafetySource::Webhook, None);
+            if slack_screen.verdict == SafetyVerdict::Deny {
+                if let Ok(db) = home_bg.open_db() {
+                    let _ = db.append_audit_event(
+                        "safety_screen",
+                        "webhook_deny",
+                        Some(&ch_bg.bot_slug),
+                        Some(&ch_bg.name),
+                        json!({
+                            "source": "slack_webhook",
+                            "verdict": slack_screen.verdict.as_str(),
+                            "risk_bps": slack_screen.risk_bps,
+                            "receipt_sha256": slack_screen.receipt_sha256,
+                        }),
+                    );
+                }
+                let _ = send_slack("Blocked by safety policy.");
+                return;
+            }
             let raw_reply = match dispatch_channel_prompt(
                 &orch,
                 &ch_bg,
@@ -2973,6 +2994,25 @@ fn handle_discord_interactions(
                 }
                 orch.deliver_discord_interaction_reply(&app_id_bg, &tok_bg, reply)
             };
+            let discord_screen = screen_layer1(&prompt, SafetySource::Webhook, None);
+            if discord_screen.verdict == SafetyVerdict::Deny {
+                if let Ok(db) = home_bg.open_db() {
+                    let _ = db.append_audit_event(
+                        "safety_screen",
+                        "webhook_deny",
+                        Some(&ch_bg.bot_slug),
+                        Some(&ch_bg.name),
+                        json!({
+                            "source": "discord_webhook",
+                            "verdict": discord_screen.verdict.as_str(),
+                            "risk_bps": discord_screen.risk_bps,
+                            "receipt_sha256": discord_screen.receipt_sha256,
+                        }),
+                    );
+                }
+                let _ = deliver("Blocked by safety policy.");
+                return;
+            }
             match dispatch_channel_prompt(
                 &orch,
                 &ch_bg,

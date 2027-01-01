@@ -10,6 +10,7 @@
       if (name === "again") return JSON.stringify([state.lang, hosting.config.resume_channels, hostingUi.tries]);
       return JSON.stringify([state.lang, state.isOwner, hosting && hosting.public_origin, state.ingressPaths]);
     }, function (name) { return name === "again" ? makeKeepSwitch("resume_channels", "hostChannels") : buildIngress(hosting); });
+    renderConnectorsCatalog();
   }
 
   function buildChannelRow(ch) {

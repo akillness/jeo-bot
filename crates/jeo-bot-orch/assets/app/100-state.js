@@ -184,7 +184,11 @@
     mascotActions: byId("mascot-actions"),
     todosSectionTitle: byId("todos-section-title"),
     todosSectionCount: byId("todos-section-count"),
-    todosList: byId("todos-list")
+    todosList: byId("todos-list"),
+    connectorsCatalog: byId("connectors-catalog"),
+    skillsV2Panel: byId("skills-v2-panel"),
+    milestonesStrip: byId("milestones-strip"),
+    workspacesDrawer: byId("workspaces-drawer")
   };
 
   function t(key) {

@@ -2,12 +2,14 @@
 
 pub mod code_search;
 pub mod cua;
+pub mod cua_driver;
 pub mod hooks;
 pub mod orchestrator;
 pub mod skill_router;
 pub mod worker_router;
 pub use code_search::*;
 pub use cua::*;
+pub use cua_driver::*;
 pub use hooks::*;
 pub use orchestrator::*;
 pub use skill_router::*;

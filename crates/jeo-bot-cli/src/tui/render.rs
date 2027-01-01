@@ -1035,6 +1035,34 @@ fn draw_skills_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         )));
     }
 
+    if !app.bot_skills_v2.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            if app.lang == TuiLang::Ko {
+                format!("설치된 스킬 v2 ({})", app.bot_skills_v2.len())
+            } else {
+                format!("Installed v2 skills ({})", app.bot_skills_v2.len())
+            },
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+        let max_w = area.width.saturating_sub(4) as usize;
+        for sk in &app.bot_skills_v2 {
+            let st = if sk.enabled {
+                app.lang.pick("on", "켜짐")
+            } else {
+                app.lang.pick("off", "꺼짐")
+            };
+            let row = format!(
+                "  {} [{}] {} ({})",
+                sanitize_tui_text(&sk.slug),
+                st,
+                sanitize_tui_text(&sk.source_kind),
+                sanitize_tui_text(&sk.lint_status)
+            );
+            lines.push(Line::from(truncate_width(&row, max_w)));
+        }
+    }
+
     let scroll_y = scroll_offset_for_row(selected_line, area.height.saturating_sub(2), lines.len());
     frame.render_widget(
         Paragraph::new(lines).scroll((scroll_y, 0)).block(block),
@@ -1160,6 +1188,34 @@ fn draw_ontology_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 Style::default()
             },
         )));
+    }
+
+    if !app.bot_skills_v2.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            if app.lang == TuiLang::Ko {
+                format!("설치된 스킬 v2 ({})", app.bot_skills_v2.len())
+            } else {
+                format!("Installed v2 skills ({})", app.bot_skills_v2.len())
+            },
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+        let max_w = area.width.saturating_sub(4) as usize;
+        for sk in &app.bot_skills_v2 {
+            let st = if sk.enabled {
+                app.lang.pick("on", "켜짐")
+            } else {
+                app.lang.pick("off", "꺼짐")
+            };
+            let row = format!(
+                "  {} [{}] {} ({})",
+                sanitize_tui_text(&sk.slug),
+                st,
+                sanitize_tui_text(&sk.source_kind),
+                sanitize_tui_text(&sk.lint_status)
+            );
+            lines.push(Line::from(truncate_width(&row, max_w)));
+        }
     }
 
     let scroll_y = scroll_offset_for_row(selected_line, area.height.saturating_sub(2), lines.len());
@@ -1435,25 +1491,40 @@ fn draw_cua_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         return;
     };
     let c = &ov.cua;
-    let state_txt = if c.enabled {
-        app.lang.pick(
-            "ON · Policy gate active (driver pending Stage 2)",
-            "켜짐 · 정책 검사 활성 (드라이버 2단계 예정)",
+    let drv_txt = if c.driver_available {
+        format!(
+            "{} ({})",
+            if c.driver_name.is_empty() {
+                "BrowserCdpDriver"
+            } else {
+                c.driver_name.as_str()
+            },
+            c.driver_binary.as_deref().unwrap_or("detected")
         )
     } else {
-        app.lang.pick(
-            "OFF · Browser/screen blocked",
-            "꺼짐 · 브라우저/화면 차단됨",
-        )
+        app.lang
+            .pick(
+                "BrowserCdpDriver (no browser binary)",
+                "BrowserCdpDriver (브라우저 없음)",
+            )
+            .to_string()
+    };
+    let state_txt = if c.enabled {
+        app.lang
+            .pick(format!("ON · {drv_txt}"), format!("켜짐 · {drv_txt}"))
+    } else {
+        app.lang
+            .pick(format!("OFF · {drv_txt}"), format!("꺼짐 · {drv_txt}"))
     };
     let cov = c
         .receipt_coverage_pct
         .map(|p| format!("{p}%"))
         .unwrap_or_else(|| "—".to_string());
     let (allowed, refused, asked) = (c.allowed_count, c.denied_count, c.needs_confirm_count);
+    let max_w = area.width.saturating_sub(4) as usize;
     let mut lines = vec![
         Line::from(Span::styled(
-            state_txt,
+            truncate_width(&state_txt, max_w),
             Style::default()
                 .fg(if c.enabled {
                     Color::Green
@@ -1482,7 +1553,6 @@ fn draw_cua_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             Style::default().add_modifier(Modifier::BOLD),
         )),
     ];
-    let max_w = area.width.saturating_sub(4) as usize;
     for entry in c.recent_denials.iter().take(6) {
         let s = serde_json::to_string(entry).unwrap_or_default();
         lines.push(Line::from(Span::styled(

@@ -4,6 +4,8 @@ mod agent_layer;
 pub use agent_layer::*;
 mod engine_state;
 pub use engine_state::*;
+mod superagent_v13;
+pub use superagent_v13::*;
 mod team;
 pub use team::*;
 
@@ -45,7 +47,7 @@ pub const BOT_MEMORY_LINE_CAP: usize = 200;
 /// Matches the largest persona file `jbs import` accepts.
 pub const MAX_SOUL_BYTES: usize = 512 * 1024;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 pub const DEAD_LETTER_EVENTS_MAX_ROWS: usize = 500;
 pub const CHANNEL_EVENTS_MAX_PER_CHANNEL: usize = 5000;
 pub const ROUTER_AUDIT_MAX_ROWS: usize = 2000;
@@ -3417,6 +3419,17 @@ impl StateDb {
                 }
                 agent_layer::create_v12_schema(conn)?;
                 conn.execute_batch("PRAGMA user_version = 12;")?;
+                Ok(())
+            })?;
+        }
+        if version < 13 {
+            self.with_savepoint("sp_migrate_v13", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 13 {
+                    return Ok(());
+                }
+                superagent_v13::create_v13_schema(conn)?;
+                conn.execute_batch("PRAGMA user_version = 13;")?;
                 Ok(())
             })?;
         }
@@ -12558,7 +12571,7 @@ mod tests {
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 12);
+        assert_eq!(SCHEMA_VERSION, 13);
 
         let expected_indexes = [
             "idx_tasks_created",
@@ -13396,7 +13409,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 12);
+        assert_eq!(ver, SCHEMA_VERSION);
         let marker: String = upgraded
             .conn
             .query_row(

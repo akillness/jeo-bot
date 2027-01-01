@@ -418,6 +418,7 @@
     // So that the settings and the page of the team are complete when they are opened.
     loadTeam();
     loadTodos();
+    loadSuperagentData();
     syncMascotFromTasks();
     if (isPage("hosting") || isPage("channels")) loadHosting();
     if (state.sessionFilter === "archived") loadArchivedSessions();

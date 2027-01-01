@@ -78,6 +78,7 @@
       if (box.textContent !== row[1]) box.textContent = row[1];
       box.classList.toggle("is-todo", Boolean(row[2]));
     });
+    renderWorkspacesDrawer();
   }
 
   /* --- Page "look" --- */
@@ -194,7 +195,7 @@
       if (!state.sseSource) connectSse();
     }
     await Promise.all([
-      loadTasksInitial(), loadOrch({ force: true }), loadEvolveOverview({ force: true }), loadProviders(false, { force: true }), reloadActiveRoom()
+      loadTasksInitial(), loadOrch({ force: true }), loadEvolveOverview({ force: true }), loadProviders(false, { force: true }), reloadActiveRoom(), loadSuperagentData()
     ]);
     return res;
   }

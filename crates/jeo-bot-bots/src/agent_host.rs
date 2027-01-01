@@ -2,9 +2,11 @@
 //! `AgentOrchestrationLayer`, wiring JEV `RouteIntent`, MCP/workspace tool execution,
 //! team delegation, and grounded LLM reply synthesis.
 
-use crate::{AskOptions, BotOrchestrator};
+use crate::{AskOptions, BotOrchestrator, AUDIT_CAT_CUA_GATE};
 use jeo_bot_agent::{
-    AgentExecutionHost, AgentOrchestrationLayer, StepTelemetryPublisher, ToolDispatchOutcome,
+    AgentExecutionHost, AgentOrchestrationLayer, BrowserCdpDriver, CuaActionRequest,
+    CuaActionVerdict, CuaDriver, CuaDriverAction, CuaDriverResult, CuaDriverStatus,
+    CuaExecutionPipeline, StepTelemetryPublisher, ToolDispatchOutcome,
 };
 use jeo_bot_ai::ProviderKind;
 use jeo_bot_jev::{
@@ -244,6 +246,9 @@ impl AgentExecutionHost for BotAgentHost {
     }
 
     fn cua_config(&self) -> CuaConfigFile {
+        if let Ok(jev_cfg) = self.orch.load_jev_config() {
+            return jev_cfg.cua;
+        }
         std::fs::read_to_string(self.orch.home.root.join("cua.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<CuaConfigFile>(&s).ok())
@@ -251,7 +256,73 @@ impl AgentExecutionHost for BotAgentHost {
     }
 
     fn bot_cua_attached(&self) -> bool {
-        // Stage 1 has no native Stage-2 browser/GUI driver attached yet.
-        false
+        BrowserCdpDriver::detect_status().available
+    }
+
+    fn cua_driver_status(&self) -> CuaDriverStatus {
+        BrowserCdpDriver::detect_status()
+    }
+
+    fn evaluate_cua_action(
+        &self,
+        bot_slug: &str,
+        req: &CuaActionRequest,
+    ) -> Result<CuaActionVerdict, String> {
+        let bot = self
+            .orch
+            .home
+            .load_bot(bot_slug)
+            .map_err(|e| e.to_string())?;
+        let jev_cfg = self.orch.load_jev_config().unwrap_or_default();
+        let cua_cfg = jev_cfg.cua.clone();
+        let router = self
+            .orch
+            .shared_jev_router(&jev_cfg)
+            .or_else(|| Some(self.orch.team_jev_router(&jev_cfg).1));
+        let mut pipeline =
+            CuaExecutionPipeline::new(cua_cfg.max_steps.max(1), cua_cfg.max_repeats.max(1));
+        let verdict = pipeline.evaluate_action(
+            &bot,
+            &cua_cfg,
+            req,
+            router.as_deref(),
+            Instant::now() + Duration::from_millis(2000),
+        );
+        if let Ok(db) = self.orch.home.open_db() {
+            let _ = db.append_audit_event(
+                AUDIT_CAT_CUA_GATE,
+                "evaluate",
+                Some(bot_slug),
+                Some(&req.session_id),
+                json!({
+                    "action": verdict.action,
+                    "allowed": verdict.allowed,
+                    "needs_confirm": verdict.needs_confirm,
+                    "tier": serde_json::to_value(verdict.tier).unwrap_or(json!("safe")),
+                    "stage": verdict.stage.as_str(),
+                    "jev_verdict": verdict.jev_verdict.as_str(),
+                    "receipt_sha256": verdict.receipt_sha256,
+                    "backend": verdict.backend,
+                    "model": verdict.model,
+                    "shed": verdict.shed,
+                    "fallback_used": verdict.fallback_used,
+                    "latency_ms": verdict.latency_ms,
+                    "reason": verdict.reason,
+                }),
+            );
+        }
+        Ok(verdict)
+    }
+
+    fn execute_cua_action(
+        &self,
+        run_id: &str,
+        action: &CuaDriverAction,
+        verdict: &CuaActionVerdict,
+        allow_loopback: bool,
+    ) -> Result<CuaDriverResult, String> {
+        let driver = BrowserCdpDriver::new();
+        let art_dir = self.orch.home.root.join("cua-artifacts").join(run_id);
+        driver.execute(action, verdict, &art_dir, allow_loopback)
     }
 }
