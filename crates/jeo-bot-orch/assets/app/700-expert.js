@@ -339,6 +339,10 @@
     const setAside = listOf("quarantined");
     const all = listOf("all_skills");
     const used = all.filter(function (skill) { return skill.state === "active"; });
+    const bot = evolveBot();
+    const hasV2 = Array.isArray(saUi.skillsV2) && saUi.skillsV2.some(function (sk) {
+      return !bot || !sk.bot_slug || sk.bot_slug === bot;
+    });
 
     const parts = [];
     if (pending.length > 0) parts.push(headingPart("evolvePending"));
@@ -349,7 +353,7 @@
     if (used.length > 0) {
       parts.push(headingPart("evHeadUse"));
       parts.push({ key: "used", sig: used.map(function (skill) { return [skill.name, skill.description, skill.origin]; }), build: function () { return buildSkillList(used); } });
-    } else {
+    } else if (!hasV2 || pending.length + setAside.length > 0) {
       const none = pending.length + setAside.length === 0 ? "evolveNoSkills" : "evNoneUsed";
       parts.push({ key: "none", sig: none, build: function () { return el("div", "empty-state", t(none)); } });
     }

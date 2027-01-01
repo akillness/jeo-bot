@@ -140,7 +140,8 @@
       saUi.worktrees = Array.isArray(wRes.data.worktrees) ? wRes.data.worktrees : [];
     }
     renderConnectorsCatalog();
-    renderSkillsV2Panel();
+    if (isPage("skills")) renderSkillsView();
+    else renderSkillsV2Panel();
     renderMilestonesStrip();
     renderWorkspacesDrawer();
   }

@@ -109,9 +109,14 @@
   margin-top: 0.25rem;
 }
 
-.cua-hero-left > div {
+.cua-hero-left > div:not(.cua-shield-box) {
   min-width: 0;
   flex: 1 1 auto;
+}
+
+.cua-hero-left > .cua-shield-box {
+  flex: 0 0 40px;
+  flex-shrink: 0;
 }
 
 .sa-driver-line {
