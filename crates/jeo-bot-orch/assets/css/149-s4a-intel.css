@@ -1,0 +1,91 @@
+/* Phase S4-A compact UI: Sub-agent tree, Tier 2 Core blocks, Tier 3 Central knowledge */
+.s4a-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  margin-top: 0.75rem;
+  min-width: 0;
+}
+
+.s4a-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.s4a-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr));
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.s4a-block-item {
+  border: 1px solid var(--border);
+  border-radius: 0.6rem;
+  padding: 0.5rem 0.6rem;
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  min-width: 0;
+}
+
+.s4a-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.s4a-row-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.s4a-summary {
+  margin: 0;
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.s4a-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.s4a-editor .sa-tabs {
+  flex-wrap: wrap;
+}
+
+.s4a-input {
+  min-height: 3.5rem;
+  resize: vertical;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.s4a-filter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+  min-width: 0;
+}
+
+.s4a-filter .text-input {
+  flex: 1 1 10rem;
+  min-width: 0;
+}
+
+.s4a-subhead {
+  margin: 0.35rem 0 0;
+  font-size: 0.82rem;
+  opacity: 0.85;
+}

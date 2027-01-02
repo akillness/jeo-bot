@@ -1,0 +1,68 @@
+-- SPDX-License-Identifier: MIT
+-- Specification for jeo-bot plugin_lifecycle_fsm (mirrors crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs)
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, cond, false, leb, ltb, true, ◌&&◌
+from Rattle.plugin_lifecycle_fsm.types use Active, Allow, Disabled, PluginLifecycleState, PluginTransitionDecision, Quarantined, Registered, RejectInvalidTransition, RejectTerminal, Revoked, Verified
+
+abbrev pub plugin_manifest_version : ℕ
+plugin_manifest_version = 2
+
+abbrev pub max_plugin_capabilities : ℕ
+max_plugin_capabilities = 4
+
+abbrev pub max_plugin_manifest_bytes : ℕ
+max_plugin_manifest_bytes = 65536
+
+abbrev pub max_plugin_file_bytes : ℕ
+max_plugin_file_bytes = 262144
+
+abbrev pub max_plugin_files : ℕ
+max_plugin_files = 64
+
+abbrev pub is_terminal_plugin_state_spec : PluginLifecycleState → Bool
+is_terminal_plugin_state_spec Revoked = true
+is_terminal_plugin_state_spec Registered = false
+is_terminal_plugin_state_spec Verified = false
+is_terminal_plugin_state_spec Active = false
+is_terminal_plugin_state_spec Disabled = false
+is_terminal_plugin_state_spec Quarantined = false
+
+abbrev pub can_plugin_transition_spec : PluginLifecycleState → PluginLifecycleState → Bool
+can_plugin_transition_spec Registered Verified = true
+can_plugin_transition_spec Registered Quarantined = true
+can_plugin_transition_spec Registered Revoked = true
+can_plugin_transition_spec Verified Active = true
+can_plugin_transition_spec Verified Disabled = true
+can_plugin_transition_spec Verified Quarantined = true
+can_plugin_transition_spec Verified Revoked = true
+can_plugin_transition_spec Active Disabled = true
+can_plugin_transition_spec Active Quarantined = true
+can_plugin_transition_spec Active Revoked = true
+can_plugin_transition_spec Disabled Active = true
+can_plugin_transition_spec Disabled Quarantined = true
+can_plugin_transition_spec Disabled Revoked = true
+can_plugin_transition_spec Quarantined Verified = true
+can_plugin_transition_spec Quarantined Disabled = true
+can_plugin_transition_spec Quarantined Revoked = true
+can_plugin_transition_spec _ _ = false
+
+abbrev pub check_plugin_transition_spec : PluginLifecycleState → PluginLifecycleState → PluginTransitionDecision
+check_plugin_transition_spec from to =
+  cond (is_terminal_plugin_state_spec from)
+    RejectTerminal
+    (cond (can_plugin_transition_spec from to)
+      Allow
+      RejectInvalidTransition)
+
+abbrev pub can_activate_plugin_spec : PluginLifecycleState → Bool → Bool → Bool
+can_activate_plugin_spec Verified hash_verified lint_clean = hash_verified && lint_clean
+can_activate_plugin_spec Disabled hash_verified lint_clean = hash_verified && lint_clean
+can_activate_plugin_spec Active hash_verified lint_clean = hash_verified && lint_clean
+can_activate_plugin_spec _ _ _ = false
+
+abbrev pub is_plugin_manifest_size_allowed_spec : ℕ → Bool
+is_plugin_manifest_size_allowed_spec bytes = ltb 0 bytes && leb bytes max_plugin_manifest_bytes
+
+abbrev pub is_plugin_file_count_allowed_spec : ℕ → Bool
+is_plugin_file_count_allowed_spec files = ltb 0 files && leb files max_plugin_files

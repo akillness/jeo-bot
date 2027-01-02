@@ -211,10 +211,18 @@ impl KgDb {
                  JOIN kg_entities e ON e.rowid_id = f.rowid
                  WHERE kg_fts MATCH ?1 AND e.bot_slug = ?2
                    AND e.tombstoned_at IS NULL AND e.canonical_redirect_id IS NULL
+                   AND (
+                       (?3 IS NULL AND e.valid_until IS NULL)
+                       OR (?3 IS NOT NULL
+                           AND (e.valid_from IS NULL OR e.valid_from <= ?3)
+                           AND (e.valid_until IS NULL OR e.valid_until > ?3))
+                   )
                  ORDER BY bm25(kg_fts)
                  LIMIT 40",
             )?;
-            let rows = stmt.query_map(params![fts_q, bot_slug], |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map(params![fts_q, bot_slug, query_time_iso], |r| {
+                r.get::<_, String>(0)
+            })?;
             for (rank, row) in rows.enumerate() {
                 lex_ranks.entry(row?).or_insert(rank + 1);
             }
@@ -276,12 +284,23 @@ impl KgDb {
         }
 
         let query_lower = query.to_ascii_lowercase();
+        type CandRow = (
+            String,
+            String,
+            f64,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
         let mut cands = Vec::new();
         for eid in all_ids {
-            let row: Option<(String, String, f64, String, String, Option<String>)> = self
+            let row: Option<CandRow> = self
                 .conn
                 .query_row(
-                    "SELECT canonical_name, summary, confidence, provenance_tier, updated_at, canonical_redirect_id
+                    "SELECT canonical_name, summary, confidence, provenance_tier, updated_at,
+                            canonical_redirect_id, valid_from, valid_until
                      FROM kg_entities WHERE id = ?1 AND bot_slug = ?2 AND tombstoned_at IS NULL",
                     params![eid, bot_slug],
                     |r| {
@@ -292,15 +311,30 @@ impl KgDb {
                             r.get(3)?,
                             r.get(4)?,
                             r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
                         ))
                     },
                 )
                 .ok();
-            let Some((name, summary, confidence, prov_s, updated_at, redirect)) = row else {
+            let Some((name, summary, confidence, prov_s, updated_at, redirect, vf, vt)) = row
+            else {
                 continue;
             };
             if redirect.is_some() {
                 continue;
+            }
+            match query_time_iso {
+                None => {
+                    if vt.is_some() {
+                        continue;
+                    }
+                }
+                Some(qt) => {
+                    if !temporal_valid(vf.as_deref(), vt.as_deref(), qt) {
+                        continue;
+                    }
+                }
             }
             // Deterministic negative polarity filter applied unconditionally.
             if has_negated_term_match(&query_lower, &summary) {

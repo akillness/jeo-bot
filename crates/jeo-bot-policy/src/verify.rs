@@ -4,6 +4,15 @@
 //! It does NOT claim formal proof checking by the `rattle` or `antt` compilers,
 //! which require x86-64 Linux with Bazel.
 
+use crate::agent_steer_fsm::{
+    can_reroute_steer, can_retry_steer, can_steer_run, is_terminal_agent_run_state,
+    AgentRunFsmState, AgentSteerAction, MAX_AGENT_STEPS_PER_RUN, MAX_STEER_REROUTES,
+    MAX_STEER_RETRIES, MAX_STEER_SKIP_STEPS,
+};
+use crate::capability_token::{
+    is_attenuated_expiry_valid, is_lease_epoch_fenced, is_valid_capability_ttl,
+    MAX_CAPABILITY_ACTIONS, MAX_CAPABILITY_PATHS, MAX_CAPABILITY_TOKEN_TTL_SECS,
+};
 use crate::channels::{
     neutralize_slack_mentions, validate_discord_webhook_url, validate_env_var_name,
     validate_slack_webhook_url, verify_ed25519_raw, verify_slack_signature,
@@ -23,6 +32,19 @@ use crate::output_compress::{
     is_compress_bypass_env_val, is_compress_bypass_flags, is_do_not_distort_command,
     looks_like_structured_or_hash_payload,
 };
+use crate::pc_boundary::{
+    can_enqueue_pc_job, can_pc_device_transition, can_pc_job_transition, clamp_poll_hold_secs,
+    is_pair_attempt_allowed, is_terminal_pc_device_state, is_terminal_pc_job_state,
+    validate_companion_server_url, PcDeviceState, PcJobState, PcPermissions, MAX_COMPANION_URL_LEN,
+    MAX_PAIR_ATTEMPTS, MAX_PARTED_DEVICES, MAX_PENDING_JOBS_PER_DEVICE, PAIR_CODE_LEN,
+    PAIR_CODE_TTL_SECS, POLL_HOLD_MAX_SECS,
+};
+use crate::plugin_lifecycle_fsm::{
+    can_activate_plugin, can_plugin_transition, check_plugin_transition,
+    is_plugin_file_count_allowed, is_plugin_manifest_size_allowed, is_terminal_plugin_state,
+    PluginLifecycleState, PluginTransitionDecision, MAX_PLUGIN_CAPABILITIES, MAX_PLUGIN_FILES,
+    MAX_PLUGIN_FILE_BYTES, MAX_PLUGIN_MANIFEST_BYTES, PLUGIN_MANIFEST_VERSION,
+};
 use crate::policy_gate::{
     assert_no_raw_bot_secrets, clamp_fallback_hops, clamp_router_cooldown_secs, is_mcp_allowed,
     is_valid_channel_poll_interval, is_within_replay_window, next_channel_poll_backoff_secs,
@@ -36,6 +58,14 @@ use crate::policy_gate::{
     ROUTER_CIRCUIT_BREAKER_COOLDOWN_SECS, ROUTER_CIRCUIT_BREAKER_THRESHOLD, SKILL_TOON_MAX_BYTES,
     SLACK_MAX_MESSAGE_CHARS, WEBHOOK_REPLAY_WINDOW_SECS,
 };
+use crate::promotion_gate::{
+    available_subagent_slots, can_subagent_transition, clamp_subagent_step_budget,
+    decide_promotion_gate_core, is_reserved_bot_slug, is_terminal_subagent_state,
+    MemorySensitivity, PromotionGateVerdict, SubagentRunState, DEFAULT_EPHEMERAL_TRACE_TTL_DAYS,
+    DEFAULT_SUBAGENT_STEP_BUDGET, MAX_CONCURRENT_SUBAGENTS_PER_BOT, MAX_SUBAGENT_STEP_BUDGET,
+    MIN_PROMOTION_BOTS, MIN_PROMOTION_CONFIDENCE_BPS, MIN_PROMOTION_SESSIONS,
+    RESERVED_CENTRAL_BOT_SLUG,
+};
 use crate::room_fsm::{
     can_dispatch_in_session, can_session_transition, clamp_max_hops, clamp_max_turns,
     compute_stop_cutoff, decide_handoff, escape_prompt_fence, extract_room_mentions,
@@ -43,6 +73,11 @@ use crate::room_fsm::{
     MAX_ROOM_HOPS_LIMIT, MAX_ROOM_TURNS_LIMIT, MAX_SESSION_TITLE_CHARS,
 };
 use crate::router::{classify_prompt_task, validate_provider_base_url};
+use crate::sandbox_mode_fsm::{
+    clamp_sandbox_timeout_secs, decide_sandbox_execution, is_sandbox_enforced, SandboxBackendState,
+    SandboxExecDecision, SandboxPolicyMode, SANDBOX_DEFAULT_TIMEOUT_SECS, SANDBOX_MAX_OUTPUT_BYTES,
+    SANDBOX_MAX_TIMEOUT_SECS, SANDBOX_SECRET_SCAN_MAX_DEPTH,
+};
 use crate::scheduler_fsm::{
     available_slots, effective_due_timestamp, is_minute_bucket_fresh, next_failure_state,
     transition_after_failure, FailureAction, DEFAULT_MAX_CONSECUTIVE_FAILURES, MIN_INTERVAL_MS,
@@ -59,6 +94,21 @@ use crate::task_fsm::{
     available_task_slots, can_enqueue, can_transition, check_transition, clamp_task_title,
     is_terminal_state, is_valid_confirm_choice, TransitionDecision, MAX_CONCURRENT_TASKS,
     MAX_CONFIRM_OPTIONS, MAX_TASK_QUEUE_DEPTH, MAX_TASK_TITLE_CHARS,
+};
+use crate::trust_ladder::{
+    approval_guard_ms_for_blast, can_trust_level_transition, demote_trust_level_on_incident,
+    is_hard_gate_action_class, is_hard_gate_trust_level, next_trust_level_after_clean_approval,
+    BlastRadius, CompanionPreferencesInput, TrustLevel, HIGH_BLAST_APPROVAL_GUARD_MS,
+    MAX_CALLSIGN_CHARS, MAX_TRUST_PROFILE_SCOPE_CHARS, MIN_APPROVAL_GUARD_MS,
+    MIN_CONSECUTIVE_CLEAN_APPROVALS,
+};
+use crate::verified_skill_contract::{
+    can_promote_verified_skill_to_central, can_verified_skill_transition,
+    is_terminal_verified_skill_state, should_quarantine_for_skill_debt, VerifiedSkillState,
+    CONTRACT_COOLDOWN_DAYS, CONTRACT_HIGH_FAILURE_RATE_BPS, CONTRACT_OVERLAP_HARD_REJECT_BPS,
+    CONTRACT_OVERLAP_WARN_BPS, CONTRACT_STALE_DECAY_MILLI, CONTRACT_STALE_IDLE_DAYS,
+    MAX_BOT_LOCAL_QUALITY_FAILURE_BPS, MAX_CONTRACT_DRAFT_REVISIONS, MIN_BOT_LOCAL_ACTIVE_TURNS,
+    MIN_CONTRACT_EVAL_CASES, MIN_DEBT_FAILURE_SAMPLE,
 };
 use crate::RATTLE_UPSTREAM_COMMIT;
 use jeo_bot_types::{
@@ -507,6 +557,222 @@ pub fn run_policy_verification() -> PolicyVerificationReport {
         crate_name: "output_compress".to_string(),
         passed: compress_ok,
         detail: "compression bypass flags/env, do-not-distort commands, structured/hash detection"
+            .to_string(),
+    });
+
+    // 13. plugin_lifecycle_fsm
+    let plugin_fsm_ok = PLUGIN_MANIFEST_VERSION == 2
+        && MAX_PLUGIN_CAPABILITIES == 4
+        && MAX_PLUGIN_MANIFEST_BYTES == 65536
+        && MAX_PLUGIN_FILE_BYTES == 262144
+        && MAX_PLUGIN_FILES == 64
+        && is_terminal_plugin_state(PluginLifecycleState::Revoked)
+        && !can_plugin_transition(PluginLifecycleState::Revoked, PluginLifecycleState::Active)
+        && check_plugin_transition(
+            PluginLifecycleState::Registered,
+            PluginLifecycleState::Verified,
+        ) == PluginTransitionDecision::Allow
+        && check_plugin_transition(
+            PluginLifecycleState::Registered,
+            PluginLifecycleState::Active,
+        ) == PluginTransitionDecision::RejectInvalidTransition
+        && can_activate_plugin(PluginLifecycleState::Verified, true, true)
+        && !can_activate_plugin(PluginLifecycleState::Verified, false, true)
+        && is_plugin_manifest_size_allowed(512)
+        && !is_plugin_manifest_size_allowed(0)
+        && is_plugin_file_count_allowed(1)
+        && !is_plugin_file_count_allowed(MAX_PLUGIN_FILES + 1);
+    checks.push(PolicyCheckResult {
+        crate_name: "plugin_lifecycle_fsm".to_string(),
+        passed: plugin_fsm_ok,
+        detail:
+            "plugin lifecycle states, terminal revocation, activation gates, manifest/file bounds"
+                .to_string(),
+    });
+
+    // 14. agent_steer_fsm
+    let steer_fsm_ok = MAX_STEER_RETRIES == 5
+        && MAX_STEER_SKIP_STEPS == 8
+        && MAX_STEER_REROUTES == 3
+        && MAX_AGENT_STEPS_PER_RUN == 32
+        && is_terminal_agent_run_state(AgentRunFsmState::Completed)
+        && is_terminal_agent_run_state(AgentRunFsmState::Cancelled)
+        && !can_steer_run(AgentRunFsmState::Completed, AgentSteerAction::Retry)
+        && can_steer_run(
+            AgentRunFsmState::NeedsConfirm,
+            AgentSteerAction::ApplyOwnerDecision,
+        )
+        && can_steer_run(AgentRunFsmState::Blocked, AgentSteerAction::FallbackTool)
+        && can_retry_steer(0)
+        && !can_retry_steer(MAX_STEER_RETRIES)
+        && can_reroute_steer(0)
+        && !can_reroute_steer(MAX_STEER_REROUTES);
+    checks.push(PolicyCheckResult {
+        crate_name: "agent_steer_fsm".to_string(),
+        passed: steer_fsm_ok,
+        detail: "agent steering transition matrix, terminal guard, retry and reroute caps"
+            .to_string(),
+    });
+
+    // 15. sandbox_mode_fsm
+    let sandbox_fsm_ok = SANDBOX_DEFAULT_TIMEOUT_SECS == 60
+        && SANDBOX_MAX_TIMEOUT_SECS == 600
+        && SANDBOX_MAX_OUTPUT_BYTES == 65536
+        && SANDBOX_SECRET_SCAN_MAX_DEPTH == 4
+        && decide_sandbox_execution(SandboxPolicyMode::Observe, SandboxBackendState::Unavailable)
+            == SandboxExecDecision::WarnAndFallback
+        && decide_sandbox_execution(SandboxPolicyMode::Enforce, SandboxBackendState::Unavailable)
+            == SandboxExecDecision::DenyFailClosed
+        && clamp_sandbox_timeout_secs(0) == SANDBOX_DEFAULT_TIMEOUT_SECS
+        && clamp_sandbox_timeout_secs(9999) == SANDBOX_MAX_TIMEOUT_SECS
+        && is_sandbox_enforced(SandboxPolicyMode::Enforce)
+        && !is_sandbox_enforced(SandboxPolicyMode::Observe);
+    checks.push(PolicyCheckResult {
+        crate_name: "sandbox_mode_fsm".to_string(),
+        passed: sandbox_fsm_ok,
+        detail: "sandbox off/observe/enforce decision table and timeout clamping".to_string(),
+    });
+
+    // 16. promotion_gate_fsm + capability_token bounds
+    let promo_cap_ok = MIN_PROMOTION_SESSIONS == 2
+        && MIN_PROMOTION_BOTS == 2
+        && MIN_PROMOTION_CONFIDENCE_BPS == 8000
+        && DEFAULT_SUBAGENT_STEP_BUDGET == 16
+        && MAX_SUBAGENT_STEP_BUDGET == 32
+        && MAX_CONCURRENT_SUBAGENTS_PER_BOT == 4
+        && DEFAULT_EPHEMERAL_TRACE_TTL_DAYS == 7
+        && RESERVED_CENTRAL_BOT_SLUG == "__central__"
+        && MAX_CAPABILITY_TOKEN_TTL_SECS == 900
+        && MAX_CAPABILITY_ACTIONS == 32
+        && MAX_CAPABILITY_PATHS == 32
+        && is_reserved_bot_slug(RESERVED_CENTRAL_BOT_SLUG)
+        && is_valid_capability_ttl(100, 1000)
+        && !is_valid_capability_ttl(100, 1001)
+        && is_attenuated_expiry_valid(1000, 900, 100)
+        && !is_attenuated_expiry_valid(1000, 1001, 100)
+        && is_lease_epoch_fenced(2, 2)
+        && !is_lease_epoch_fenced(0, 0)
+        && clamp_subagent_step_budget(0) == DEFAULT_SUBAGENT_STEP_BUDGET
+        && clamp_subagent_step_budget(99) == MAX_SUBAGENT_STEP_BUDGET
+        && available_subagent_slots(4) == 0
+        && can_subagent_transition(SubagentRunState::Queued, SubagentRunState::Running)
+        && !can_subagent_transition(SubagentRunState::Queued, SubagentRunState::Done)
+        && is_terminal_subagent_state(SubagentRunState::Killed)
+        && decide_promotion_gate_core(MemorySensitivity::BotLocal, true, 2, 2, 9000, true, true)
+            == PromotionGateVerdict::RejectPrivacy
+        && decide_promotion_gate_core(
+            MemorySensitivity::ShareableDomain,
+            true,
+            2,
+            1,
+            8000,
+            true,
+            true,
+        ) == PromotionGateVerdict::Approve;
+    checks.push(PolicyCheckResult {
+        crate_name: "promotion_gate_fsm".to_string(),
+        passed: promo_cap_ok,
+        detail:
+            "capability TTL/epoch fencing, subagent FSM/slots, and 5-layer promotion gate bounds"
+                .to_string(),
+    });
+
+    // 17. verified_skill_fsm
+    let verified_skill_ok = MIN_BOT_LOCAL_ACTIVE_TURNS == 5
+        && MAX_BOT_LOCAL_QUALITY_FAILURE_BPS == 1500
+        && MIN_CONTRACT_EVAL_CASES == 3
+        && MAX_CONTRACT_DRAFT_REVISIONS == 3
+        && CONTRACT_OVERLAP_WARN_BPS == 5000
+        && CONTRACT_OVERLAP_HARD_REJECT_BPS == 7500
+        && CONTRACT_STALE_IDLE_DAYS == 30
+        && CONTRACT_STALE_DECAY_MILLI == 500
+        && CONTRACT_HIGH_FAILURE_RATE_BPS == 6000
+        && MIN_DEBT_FAILURE_SAMPLE == 5
+        && CONTRACT_COOLDOWN_DAYS == 14
+        && can_verified_skill_transition(
+            VerifiedSkillState::Drafted,
+            VerifiedSkillState::Replaying,
+        )
+        && can_verified_skill_transition(
+            VerifiedSkillState::Active,
+            VerifiedSkillState::CentralVerified,
+        )
+        && !can_verified_skill_transition(
+            VerifiedSkillState::Drafted,
+            VerifiedSkillState::CentralVerified,
+        )
+        && is_terminal_verified_skill_state(VerifiedSkillState::Retired)
+        && can_promote_verified_skill_to_central(5, 1499, true, true)
+        && !can_promote_verified_skill_to_central(4, 0, true, true)
+        && should_quarantine_for_skill_debt(7500, 0, 1000, 0, 0)
+        && !should_quarantine_for_skill_debt(0, 1, 900, 0, 0);
+    checks.push(PolicyCheckResult {
+        crate_name: "verified_skill_fsm".to_string(),
+        passed: verified_skill_ok,
+        detail: "verified skill contract FSM, central promotion gate, and debt pruning bounds"
+            .to_string(),
+    });
+
+    // 18. pc_link_fsm
+    let pc_link_ok = PAIR_CODE_LEN == 8
+        && PAIR_CODE_TTL_SECS == 600
+        && MAX_PAIR_ATTEMPTS == 5
+        && MAX_PARTED_DEVICES == 200
+        && POLL_HOLD_MAX_SECS == 25
+        && MAX_PENDING_JOBS_PER_DEVICE == 16
+        && MAX_COMPANION_URL_LEN == 120
+        && can_pc_device_transition(PcDeviceState::Pairing, PcDeviceState::Online)
+        && !can_pc_device_transition(PcDeviceState::Revoked, PcDeviceState::Online)
+        && is_terminal_pc_device_state(PcDeviceState::Revoked)
+        && can_pc_job_transition(PcJobState::Queued, PcJobState::Leased)
+        && !can_pc_job_transition(PcJobState::Queued, PcJobState::Done)
+        && is_terminal_pc_job_state(PcJobState::Cancelled)
+        && clamp_poll_hold_secs(99) == POLL_HOLD_MAX_SECS
+        && can_enqueue_pc_job(15)
+        && !can_enqueue_pc_job(16)
+        && is_pair_attempt_allowed(4, 5)
+        && !is_pair_attempt_allowed(5, 5)
+        && PcPermissions::from_strict_json(
+            r#"{"browser":"","share_folder":false,"show_status":true,"approval_channel":"here_only","autostart":false}"#,
+        )
+        .is_err()
+        && validate_companion_server_url("https://bot.example.com", false).is_ok()
+        && validate_companion_server_url("http://127.0.0.1:47911", false).is_err();
+    checks.push(PolicyCheckResult {
+        crate_name: "pc_link_fsm".to_string(),
+        passed: pc_link_ok,
+        detail: "PC companion device/job FSMs, strict permissions, URL & pair-code bounds"
+            .to_string(),
+    });
+
+    // 19. trust_ladder_fsm
+    let trust_ladder_ok = MIN_CONSECUTIVE_CLEAN_APPROVALS == 5
+        && MIN_APPROVAL_GUARD_MS == 400
+        && HIGH_BLAST_APPROVAL_GUARD_MS == 1200
+        && MAX_TRUST_PROFILE_SCOPE_CHARS == 120
+        && MAX_CALLSIGN_CHARS == 40
+        && is_hard_gate_trust_level(TrustLevel::L3HardGate)
+        && !is_hard_gate_trust_level(TrustLevel::L2RoutineAutonomous)
+        && is_hard_gate_action_class("file_delete")
+        && is_hard_gate_action_class("prod_push")
+        && can_trust_level_transition(TrustLevel::L0PreviewOnly, TrustLevel::L2RoutineAutonomous)
+        && !can_trust_level_transition(TrustLevel::L3HardGate, TrustLevel::L0PreviewOnly)
+        && approval_guard_ms_for_blast(BlastRadius::Low) == 400
+        && approval_guard_ms_for_blast(BlastRadius::High) == 1200
+        && next_trust_level_after_clean_approval(TrustLevel::L1SafeReadAuto, true, false, 5, 0)
+            == TrustLevel::L2RoutineAutonomous
+        && next_trust_level_after_clean_approval(TrustLevel::L3HardGate, true, true, 100, 0)
+            == TrustLevel::L3HardGate
+        && demote_trust_level_on_incident(TrustLevel::L2RoutineAutonomous, false)
+            == TrustLevel::L0PreviewOnly
+        && CompanionPreferencesInput::from_strict_json(
+            r#"{"display_callsign":"x","tone_style":"","quiet_hours_json":"{}","briefing_cadence_json":"{}","mascot_proactive_tips":true}"#,
+        )
+        .is_err();
+    checks.push(PolicyCheckResult {
+        crate_name: "trust_ladder_fsm".to_string(),
+        passed: trust_ladder_ok,
+        detail: "L0-L3 progressive trust ladder, permanent L3 hard-gate, anti-misclick guard, strict companion prefs"
             .to_string(),
     });
 

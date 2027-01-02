@@ -319,13 +319,22 @@ WantedBy=default.target
             .map(|(k, v)| format!("set {}\n", quoted(&format!("{k}={v}"))))
             .collect();
         let args: Vec<String> = self.arguments().iter().map(|a| quoted(a)).collect();
+        let log_file = log_path(&self.bot_home);
+        let log_dir = log_file
+            .parent()
+            .map(text)
+            .unwrap_or_else(|| text(&self.bot_home));
         format!(
             "@echo off\nrem Written by \"jbs service install\". Contains no secrets.\n\
-             chcp 65001 >nul\ntitle JeoBts host\n{env}{exe} {args} >> {log} 2>&1\n\
+             chcp 65001 >nul\ntitle JeoBts host\n\
+             set \"logdir={log_dir_esc}\"\n\
+             if not exist \"%logdir%\" mkdir \"%logdir%\"\n\
+             {env}{exe} {args} >> {log} 2>&1\n\
              exit /b %ERRORLEVEL%\n",
+            log_dir_esc = log_dir.replace('%', "%%"),
             exe = quoted(&text(&self.exe)),
             args = args.join(" "),
-            log = quoted(&text(&log_path(&self.bot_home))),
+            log = quoted(&text(&log_file)),
         )
         .replace('\n', "\r\n")
     }
@@ -488,10 +497,20 @@ pub fn safe_path_env(raw: Option<OsString>, defaults: &[&str]) -> String {
         .unwrap_or_default()
 }
 
+/// Resolve Windows system folders from `%SystemRoot%` instead of hardcoding `C:\Windows`.
+pub fn resolve_windows_system_dirs(system_root: Option<&str>) -> Vec<String> {
+    let root = system_root
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("C:\\Windows")
+        .trim_end_matches('\\');
+    vec![format!("{root}\\System32"), root.to_string()]
+}
+
 /// System folders of the platform this binary was built for.
 pub fn default_path_dirs() -> &'static [&'static str] {
     if cfg!(windows) {
-        &["C:\\Windows\\System32", "C:\\Windows"]
+        &["%SystemRoot%\\System32", "%SystemRoot%"]
     } else if cfg!(target_os = "macos") {
         &[
             "/opt/homebrew/bin",
@@ -696,8 +715,13 @@ mod tests {
         assert!(xml.contains("JeoBts.cmd\"\"</Arguments>"), "{xml}");
         let script = String::from_utf8(files[1].1.clone()).unwrap();
         assert!(script.contains("chcp 65001 >nul\r\n"));
+        assert!(script.contains("if not exist \"%logdir%\" mkdir \"%logdir%\"\r\n"));
         assert!(script.contains("set \"JEO_BOT_HOME=C:\\Users\\홍 길동\\.jeobts\"\r\n"));
         assert!(script.contains("set \"PATH=C:\\Windows\\System32;C:\\도구 & bin\"\r\n"));
+        assert_eq!(
+            resolve_windows_system_dirs(Some("D:\\WINNT")),
+            vec!["D:\\WINNT\\System32", "D:\\WINNT"]
+        );
         assert!(script.contains(
             "\"C:\\Program Files\\JeoBts 100%%\\jbs.exe\" \"ui\" \"--port\" \"4790\" \"--token-file\""
         ));

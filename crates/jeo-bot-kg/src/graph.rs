@@ -168,6 +168,12 @@ pub struct ForgetKgReport {
     pub episodic_turns_deleted: usize,
     pub tool_recalls_deleted: usize,
     pub cache_entries_deleted: usize,
+    #[serde(default)]
+    pub memory_blocks_scrubbed: usize,
+    #[serde(default)]
+    pub central_entities_deleted: usize,
+    #[serde(default)]
+    pub promotion_logs_deleted: usize,
     pub tombstone_key_hash: String,
     pub wal_checkpoint_clean: bool,
 }
@@ -505,7 +511,8 @@ impl KgDb {
                      FROM kg_entities e
                      LEFT JOIN kg_episodes ep ON ep.id = e.provenance_id
                      WHERE e.bot_slug = ?1 AND e.normalized_name = ?2
-                       AND e.tombstoned_at IS NULL AND e.canonical_redirect_id IS NULL",
+                       AND e.tombstoned_at IS NULL AND e.canonical_redirect_id IS NULL
+                       AND e.valid_until IS NULL",
                     params![bot_slug, norm_name],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
@@ -1685,6 +1692,129 @@ impl KgDb {
                 conn.execute(
                     "DELETE FROM code_chunks WHERE bot_slug = ?1 AND id = ?2",
                     params![bot_slug, cid],
+                )?;
+            }
+
+            // 11b. Scrub Tier 2 `bot_memory_blocks` for `bot_slug`.
+            let block_rows: Vec<(String, String)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT block_key, content FROM bot_memory_blocks WHERE bot_slug = ?1",
+                )?;
+                let rows = stmt.query_map(params![bot_slug], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for (bkey, content) in block_rows {
+                if text_matches_forgotten_key(&content, &norm) {
+                    let kept: Vec<&str> = content
+                        .lines()
+                        .filter(|line| !text_matches_forgotten_key(line, &norm))
+                        .collect();
+                    let next = kept.join("\n");
+                    if next != content {
+                        conn.execute(
+                            "UPDATE bot_memory_blocks
+                             SET content = ?1, version = version + 1, updated_at = ?2
+                             WHERE bot_slug = ?3 AND block_key = ?4",
+                            params![next, ts, bot_slug, bkey],
+                        )?;
+                        report.memory_blocks_scrubbed += 1;
+                    }
+                }
+            }
+
+            // 11c. Scrub matching Tier 3 `__central__` entities & `central_promotion_log` entries.
+            let central_slug = jeo_bot_policy::RESERVED_CENTRAL_BOT_SLUG;
+            let central_ent_ids: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, canonical_name, normalized_name, aliases_text, summary
+                     FROM kg_entities WHERE bot_slug = ?1",
+                )?;
+                let rows = stmt.query_map(params![central_slug], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?;
+                let mut matched = Vec::new();
+                for row in rows {
+                    let (id, cname, nname, atext, summ) = row?;
+                    if nname == norm
+                        || text_matches_forgotten_key(&cname, &norm)
+                        || text_matches_forgotten_key(&nname, &norm)
+                        || text_matches_forgotten_key(&atext, &norm)
+                        || text_matches_forgotten_key(&summ, &norm)
+                    {
+                        matched.push(id);
+                    }
+                }
+                matched
+            };
+            let central_set: BTreeSet<&str> = central_ent_ids.iter().map(String::as_str).collect();
+            for cid in &central_ent_ids {
+                report.vectors_deleted += conn.execute(
+                    "DELETE FROM kg_vectors WHERE bot_slug = ?1 AND target_kind = 'entity' AND target_id = ?2",
+                    params![central_slug, cid],
+                )?;
+                report.central_entities_deleted += conn.execute(
+                    "DELETE FROM kg_entities WHERE bot_slug = ?1 AND id = ?2",
+                    params![central_slug, cid],
+                )?;
+            }
+            if !central_ent_ids.is_empty() {
+                let (c_key_hash, c_tok_hash, c_tok_count, c_allow_sub) =
+                    tombstone_descriptor(&norm);
+                conn.execute(
+                    "INSERT INTO kg_tombstones(bot_slug, key_hash, token_hash, token_count, allow_subspan_match, expires_at_ms, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(bot_slug, key_hash) DO UPDATE SET
+                       token_hash = excluded.token_hash,
+                       token_count = excluded.token_count,
+                       allow_subspan_match = excluded.allow_subspan_match,
+                       expires_at_ms = excluded.expires_at_ms",
+                    params![
+                        central_slug,
+                        c_key_hash,
+                        c_tok_hash,
+                        c_tok_count,
+                        c_allow_sub,
+                        expires_at_ms,
+                        ts
+                    ],
+                )?;
+            }
+
+            let promo_ids: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, central_entity_id, superseded_entity_id
+                     FROM central_promotion_log",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })?;
+                let mut matched = Vec::new();
+                for row in rows {
+                    let (pid, cent_id, sup_id) = row?;
+                    let matches_central = central_set.contains(cent_id.as_str())
+                        || sup_id.as_deref().is_some_and(|s| central_set.contains(s));
+                    if matches_central {
+                        matched.push(pid);
+                    }
+                }
+                matched
+            };
+            for pid in promo_ids {
+                report.promotion_logs_deleted += conn.execute(
+                    "DELETE FROM central_promotion_log WHERE id = ?1",
+                    params![pid],
                 )?;
             }
 

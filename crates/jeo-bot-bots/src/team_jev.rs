@@ -37,6 +37,7 @@ pub(crate) struct TeamHub {
     /// their breakers. The one JEV slot is shared.
     pub(crate) router: Mutex<Option<(String, Arc<JevRouter>)>>,
     last_call: Mutex<Option<LastCall>>,
+    pub(crate) last_shed: Mutex<bool>,
     watch: Mutex<VecDeque<WatchJob>>,
     log: Mutex<VecDeque<LogRow>>,
     logins: Mutex<Option<(Instant, Arc<LoginRouterSnapshot>)>>,
@@ -206,6 +207,7 @@ impl BotOrchestrator {
         };
         match jev_route_worker(&router, &ask, Instant::now() + ROUTE_WORKER_DEADLINE) {
             Ok(answer) => {
+                *lock(&hub.team.last_shed) = false;
                 let tier = answer.tier.as_str();
                 remember(fingerprint, Some(tier.to_string()), answer.latency_ms);
                 let unit = |who| JevUnit {
@@ -220,7 +222,10 @@ impl BotOrchestrator {
                 }
             }
             Err(miss) => {
-                if !miss.not_asked {
+                if miss.not_asked {
+                    *lock(&hub.team.last_shed) = true;
+                } else {
+                    *lock(&hub.team.last_shed) = false;
                     remember(fingerprint, None, miss.latency_ms);
                 }
                 none(miss.latency_ms)
@@ -315,12 +320,25 @@ impl BotOrchestrator {
             }
             other => other,
         };
+        let shed_count = hub.bulkhead.shed_count();
+        let unreachable_count = lock(&hub.team.router)
+            .as_ref()
+            .map_or(0, |(_, r)| r.status_snapshot().unreachable_count);
+        let busy = *lock(&hub.team.last_shed) || hub.bulkhead.in_flight_count() > 0;
+        let reachable = if busy && last.is_none() {
+            None
+        } else {
+            last.map(|l| l.reachable)
+        };
         TeamJevStatus {
             mode: cfg.jev_mode,
             effective,
-            reachable: last.map(|l| l.reachable),
+            reachable,
             tier,
             latency_ms: last.map(|l| l.latency_ms),
+            busy,
+            shed_count,
+            unreachable_count,
         }
     }
 }

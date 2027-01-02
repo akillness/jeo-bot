@@ -78,6 +78,10 @@
       if (box.textContent !== row[1]) box.textContent = row[1];
       box.classList.toggle("is-todo", Boolean(row[2]));
     });
+    renderWorkspacesDrawer();
+    renderPluginsSandboxDrawer();
+    renderPcLinkPanel();
+    renderS4dCompanionPanel();
   }
 
   /* --- Page "look" --- */
@@ -155,6 +159,8 @@
     open: function () {
       loadTeam();
       loadEvolveOverview();
+      loadPcLinkData();
+      loadS4dData();
     },
     draw: renderSettings
   };
@@ -194,7 +200,7 @@
       if (!state.sseSource) connectSse();
     }
     await Promise.all([
-      loadTasksInitial(), loadOrch({ force: true }), loadEvolveOverview({ force: true }), loadProviders(false, { force: true }), reloadActiveRoom()
+      loadTasksInitial(), loadOrch({ force: true }), loadEvolveOverview({ force: true }), loadProviders(false, { force: true }), reloadActiveRoom(), loadSuperagentData(), loadPcLinkData(), loadS4dData(), loadMascotBrief()
     ]);
     return res;
   }
@@ -212,6 +218,16 @@
       state.dirty.page = true;
       renderAll(false);
       renderAgentsSection({ forceAll: true });
+      renderConnectorsCatalog();
+      renderSkillsV2Panel();
+      renderMilestonesStrip();
+      renderWorkspacesDrawer();
+      renderPluginsSandboxDrawer();
+      renderS4aIntelPanel();
+      renderS4bSkillsPanel();
+      renderPcLinkPanel();
+      renderS4dCompanionPanel();
+      syncMascotBriefUi();
     });
     // What could not be drawn while a field of an AI was in use can be drawn now.
     dom.agentsRouterSection.addEventListener("focusout", function (e) { if (isEditableElement(e.target)) flushHeldCards(); });

@@ -2,6 +2,8 @@
 //! (`route-worker`), run evaluation (`evaluate-run`), tool gating (`gate-tool`), and CUA action
 //! decisions (`decide-action`).
 
+mod route_intent;
+pub use route_intent::*;
 mod route_worker;
 pub use route_worker::*;
 

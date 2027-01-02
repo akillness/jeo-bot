@@ -46,10 +46,33 @@ pub(crate) fn stop_flag() -> Result<Arc<AtomicBool>, String> {
     Ok(stop)
 }
 
-/// Windows ends the process on Ctrl+C or `schtasks /End`.
+/// Windows ends the process on Ctrl+C or `schtasks /End`. We also poll an optional stop
+/// sentinel file (`JEO_BOT_STOP_FILE`) so graceful shutdown works without FFI/`unsafe`.
 #[cfg(not(unix))]
 pub(crate) fn stop_flag() -> Result<Arc<AtomicBool>, String> {
-    Ok(Arc::new(AtomicBool::new(false)))
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Ok(path) = std::env::var("JEO_BOT_STOP_FILE") {
+        let trimmed = path.trim().to_string();
+        if !trimmed.is_empty() {
+            spawn_stop_sentinel_watcher(PathBuf::from(trimmed), Arc::clone(&stop));
+        }
+    }
+    Ok(stop)
+}
+
+#[cfg(any(not(unix), test))]
+pub(crate) fn spawn_stop_sentinel_watcher(path: PathBuf, stop: Arc<AtomicBool>) {
+    let _ = std::thread::Builder::new()
+        .name("jbs-stop-sentinel".to_string())
+        .spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if path.exists() {
+                    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
 }
 
 /// Contents of a file only its owner can read, or `None` when it does not exist.
@@ -191,11 +214,13 @@ const SERVICE_USAGE: &str =
     "usage: jbs service install|uninstall|start|stop|status|logs [--dry-run] [--port N] [--lines N]";
 
 pub(crate) fn handle_service(home: &BotHome, args: &[String]) -> Result<(), String> {
-    validate_flags(args, &["--dry-run"], &["--port", "--lines"])?;
+    validate_flags(args, &["--dry-run", "--json"], &["--port", "--lines"])?;
     let pos = positionals(args);
-    let [action] = pos.as_slice() else {
+    let action_owned = pos.first().cloned().unwrap_or_else(|| "status".to_string());
+    if pos.len() > 1 {
         return Err(SERVICE_USAGE.to_string());
-    };
+    }
+    let action = &action_owned;
     let port = port_from_args(args)?;
     let lines = flag_value(args, "--lines")
         .map(|s| {
@@ -286,7 +311,11 @@ pub(crate) fn handle_service(home: &BotHome, args: &[String]) -> Result<(), Stri
             Ok(())
         }
         "status" => {
-            print_status(home, &spec, installed.as_deref());
+            if has_flag(args, "--json") {
+                print_status_json(home, &spec, installed.as_deref());
+            } else {
+                print_status(home, &spec, installed.as_deref());
+            }
             Ok(())
         }
         _ => Err(SERVICE_USAGE.to_string()),
@@ -561,6 +590,41 @@ fn answers(who: Who) -> &'static str {
     }
 }
 
+fn print_status_json(home: &BotHome, spec: &ServiceSpec, installed: Option<&str>) {
+    let (state, binary_matches) = if let Some(unit) = installed {
+        let cmd = spec.status_command();
+        let out = Command::new(&cmd.argv[0])
+            .args(&cmd.argv[1..])
+            .stdin(Stdio::null())
+            .output();
+        let text = out
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        (
+            summarize_state(spec.platform, &text),
+            spec.names_this_binary(unit),
+        )
+    } else {
+        ("not_installed".to_string(), false)
+    };
+    let who = who_answers(spec.port, Some(home));
+    let payload = serde_json::json!({
+        "installed": installed.is_some(),
+        "unit_path": spec.unit_path().to_string_lossy(),
+        "platform": spec.platform.as_str(),
+        "state": state,
+        "port": spec.port,
+        "address": format!("http://127.0.0.1:{}", spec.port),
+        "reachable": answers(who),
+        "log_path": log_path(&home.root).to_string_lossy(),
+        "binary_matches": binary_matches,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+    );
+}
+
 fn print_status(home: &BotHome, spec: &ServiceSpec, installed: Option<&str>) {
     let Some(unit) = installed else {
         println!("Installed: no (run `jbs service install`)");
@@ -765,6 +829,26 @@ mod tests {
         assert!(err.contains("chmod 600"), "{err}");
         assert!(!err.contains("sekret"), "{err}");
         assert!(token_from_file(&home, &base.join("missing")).is_err());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn stop_sentinel_watcher_sets_atomic_flag() {
+        let base = std::env::temp_dir().join(format!(
+            "jeo-bot-stop-{}",
+            jeo_bot_store::random_hex(6).unwrap()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let flag_file = base.join("stop.flag");
+        let stop = Arc::new(AtomicBool::new(false));
+        spawn_stop_sentinel_watcher(flag_file.clone(), Arc::clone(&stop));
+        assert!(!stop.load(std::sync::atomic::Ordering::SeqCst));
+        fs::write(&flag_file, b"stop").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
         let _ = fs::remove_dir_all(base);
     }
 }

@@ -362,14 +362,16 @@ fn a_taken_slot_does_not_delay_the_chat_or_look_like_an_outage() {
     use_gateway(&t, &gateway.url);
     let soon = std::time::Instant::now() + Duration::from_secs(5);
     let hub = t.orch.runtime_hub();
-    let slot = hub.bulkhead.try_acquire(JevPriorityLane::P1, soon).unwrap();
+    let slots: Vec<_> = (0..hub.bulkhead.max_in_flight())
+        .map(|_| hub.bulkhead.try_acquire(JevPriorityLane::P1, soon).unwrap())
+        .collect();
     let got = t.orch.decide_team_gate(UNCLEAR, None).unwrap();
     assert_eq!(got.shape, RequestShape::Direct);
     assert_eq!(evidence(&got).note, "unavailable");
     assert!(evidence(&got).latency_ms < 200);
     assert_eq!(gateway.calls(), 0);
     assert_eq!(t.orch.team_jev_status().unwrap().reachable, None);
-    drop(slot);
+    drop(slots);
     let got = t.orch.decide_team_gate(UNCLEAR, None).unwrap();
     assert_eq!(got.shape, RequestShape::Single);
 }

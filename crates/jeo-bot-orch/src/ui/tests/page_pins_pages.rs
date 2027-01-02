@@ -22,6 +22,7 @@ fn every_question_of_jev_has_a_name() {
         RouteSkills,
         RouteModel,
         RouteWorker,
+        RouteIntent,
         Rerank,
         PruneContext,
         EvaluateRun,

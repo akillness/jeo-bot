@@ -3,12 +3,19 @@
 filegroup(
     name = "all_policy_crates",
     srcs = [
+        "//crates/agent_steer_fsm:agent_steer_fsm_files",
         "//crates/env_filter:env_filter_files",
+        "//crates/pc_link_fsm:pc_link_fsm_files",
+        "//crates/plugin_lifecycle_fsm:plugin_lifecycle_fsm_files",
         "//crates/policy_gate:policy_gate_files",
+        "//crates/promotion_gate_fsm:promotion_gate_fsm_files",
         "//crates/room_fsm:room_fsm_files",
+        "//crates/sandbox_mode_fsm:sandbox_mode_fsm_files",
         "//crates/scheduler_fsm:scheduler_fsm_files",
         "//crates/skill_lifecycle_fsm:skill_lifecycle_fsm_files",
         "//crates/task_fsm:task_fsm_files",
+        "//crates/trust_ladder_fsm:trust_ladder_fsm_files",
+        "//crates/verified_skill_fsm:verified_skill_fsm_files",
     ],
     visibility = ["//visibility:public"],
 )

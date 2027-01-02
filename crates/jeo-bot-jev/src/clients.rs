@@ -877,7 +877,10 @@ impl JevClient for OfflineFallbackClient {
         ctx: &JevCallContext<'_>,
     ) -> Result<JevRawResponse, JevError> {
         let start = Instant::now();
-        let is_routing_op = matches!(ctx.op, JevOperation::RouteSkills | JevOperation::RouteModel);
+        let is_routing_op = matches!(
+            ctx.op,
+            JevOperation::RouteSkills | JevOperation::RouteModel | JevOperation::RouteIntent
+        );
         let state_lower = serde_json::to_string(state)
             .unwrap_or_default()
             .to_ascii_lowercase();

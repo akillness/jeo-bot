@@ -177,7 +177,25 @@
     keyList: byId("key-list"),
     say: byId("say"),
     detailEmpty: byId("detail-empty"),
-    detailContent: byId("detail-content")
+    detailContent: byId("detail-content"),
+    mascotDock: byId("mascot-dock"),
+    mascotImg: byId("mascot-img"),
+    mascotBubble: byId("mascot-bubble"),
+    mascotBriefPopover: byId("mascot-brief-popover"),
+    mascotLine: byId("mascot-line"),
+    mascotActions: byId("mascot-actions"),
+    todosSectionTitle: byId("todos-section-title"),
+    todosSectionCount: byId("todos-section-count"),
+    todosList: byId("todos-list"),
+    connectorsCatalog: byId("connectors-catalog"),
+    skillsV2Panel: byId("skills-v2-panel"),
+    milestonesStrip: byId("milestones-strip"),
+    workspacesDrawer: byId("workspaces-drawer"),
+    pluginsSandboxDrawer: byId("plugins-sandbox-drawer"),
+    s4aIntelPanel: byId("s4a-intel-panel"),
+    s4bSkillsPanel: byId("s4b-skills-panel"),
+    pcLinkPanel: byId("pc-link-panel"),
+    s4dCompanionPanel: byId("s4d-companion-panel")
   };
 
   function t(key) {

@@ -33,7 +33,28 @@
   // `failed`: why an AI with a key or an address did not answer the last test. A key that is saved can
   // still be a wrong one, and the server does not know. `doing`: what is saved, tested or removed now.
   // `lost`: the list could not be loaded.
-  const aiUi = { open: "", order: [], layer: null, failed: {}, doing: "", lost: false };
+  const aiUi = { open: "", order: [], layer: null, failed: {}, doing: "", lost: false, loginNotes: {} };
+
+  const LOGIN_ALLOW = ["claude", "codex", "agy", "gemini", "kimi", "opencode", "pi"];
+
+  async function triggerAgentLogin(agentName) {
+    const res = await apiFetch("/api/ui/agents/login", { method: "POST", body: { agent: agentName } });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) {
+      aiUi.loginNotes[agentName] = { ok: false, text: extractErrMsg(res.data, res.status), url: "" };
+      showToast(t("aiLoginFailed"), "error");
+      renderAgentsSection({ forceCard: agentName });
+      return;
+    }
+    const d = res.data || {};
+    aiUi.loginNotes[agentName] = {
+      ok: Boolean(d.ok),
+      text: safeStr(d.instructions || t("aiLoginStarted")),
+      url: /^https:\/\//.test(safeStr(d.auth_url)) ? safeStr(d.auth_url) : ""
+    };
+    showToast(t("aiLoginStarted"), d.ok ? "success" : "warn");
+    renderAgentsSection({ forceCard: agentName });
+  }
 
   function aiName(item) {
     return safeStr(item.display_name || item.agent || item.provider).replace(/ (CLI|\(Local\))$/, "");
@@ -51,9 +72,10 @@
   }
 
   /* Why it does not answer, in the words of this page. What nobody foresaw stays as the server says it. */
-  function aiTrouble(text) {
+  function aiTrouble(text, localNoKey) {
     const missing = /missing (?:api key|stored key or) env (\S+)/i.exec(text);
     if (missing) return tf("aiNoVariable", { name: missing[1] });
+    if (/\bHTTP 401\b/.test(text) && localNoKey) return tf("errAiLocalAuth", { ai: "Server" });
     if (/\bHTTP 40[13]\b/.test(text)) return t("aiKeyRefused");
     return /unreachable|connect|timed out|timeout|dns/i.test(text) ? t("aiNoAnswer") : text;
   }
@@ -195,8 +217,28 @@
     const body = el("div", "ai-body");
     const name = safeStr(ag.agent);
     const bot = getSelectedBotObj();
+    if (!ag.logged_in && LOGIN_ALLOW.indexOf(name) >= 0) {
+      const loginRow = el("div", "provider-actions-row");
+      loginRow.appendChild(makeButton("ai-login:" + name, "btn-primary btn-sm", t("aiLoginNow"), function () { triggerAgentLogin(name); }, state.agentsBusy));
+      body.appendChild(loginRow);
+      const note = aiUi.loginNotes[name];
+      if (note) {
+        const box = el("div", "ai-login-note");
+        box.appendChild(el("span", "", note.text));
+        if (note.url) {
+          const link = el("a", "text-link", t("aiLoginOpen"));
+          link.href = note.url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          box.appendChild(link);
+        }
+        body.appendChild(box);
+      }
+    }
     if (!ag.logged_in && ag.login_hint) {
-      body.appendChild(makeCommand(t(ag.installed ? "aiSignInHow" : "aiInstallHow"), safeStr(ag.login_hint), "copy:login:" + name));
+      const fold = makeFold("ai-cmd:" + name, el("summary", "page-fold-head", t("aiLoginCmds")), "page-fold");
+      fold.appendChild(makeCommand(t(ag.installed ? "aiSignInHow" : "aiInstallHow"), safeStr(ag.login_hint), "copy:login:" + name));
+      body.appendChild(fold);
     }
 
     const models = readyModels(ag);
@@ -276,7 +318,8 @@
     const form = el("form", "ai-body");
     form.noValidate = true;
     const trouble = safeStr(aiUi.failed[id] || (ap.available ? "" : ap.availability_reason));
-    if (ap.configured && trouble) form.appendChild(el("p", "ai-trouble", aiTrouble(trouble)));
+    const localNoKey = local && !ap.has_stored_key && !ap.env_key_present;
+    if (ap.configured && trouble) form.appendChild(el("p", "ai-trouble", aiTrouble(trouble, localNoKey)));
 
     const known = (Array.isArray(ap.models) && ap.models.length > 0 ? ap.models : [ap.default_model]).map(safeStr);
     const model = makeTextInput("ai-model-name:" + id, "text", kept("model", ap.default_model), t("aiModelName"), function (value) { saveProviderDraft(id, { model: value }); });
@@ -448,7 +491,7 @@
       }
       const sig = JSON.stringify([
         state.lang, item.state, item.first, item.agent || [item.api, aiUi.failed[item.id], isRemoving(item.id)], state.isOwner, state.selectedBot, botName(state.selectedBot),
-        item.agent ? [state.agentsBusy, state.agents.orca_available] : ""
+        item.agent ? [state.agentsBusy, state.agents.orca_available, aiUi.loginNotes[item.id]] : ""
       ]);
       const row = findAiRow(item.key);
       if (!row || renderedSigs.get(row) === sig) return sig;

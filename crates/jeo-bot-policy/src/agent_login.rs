@@ -17,7 +17,9 @@ pub const JEO_UPSTREAM_PROVIDERS: [&str; 5] =
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AgentLoginPolicyError {
-    #[error("invalid CLI agent name (expected: agy, claude, codex, jeo, gemini, opencode, pi)")]
+    #[error(
+        "invalid CLI agent name (expected: agy, claude, codex, jeo, gemini, opencode, pi, kimi)"
+    )]
     InvalidAgent,
     #[error("invalid agent model identifier: must be 1..=128 safe characters without leading '-' or path traversal")]
     InvalidModel,

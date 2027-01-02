@@ -56,10 +56,19 @@
         Set-Content (Join-Path $dir "$alias.cmd") '@"%~dp0jbs.exe" %*' -Encoding Ascii
     }
 
-    Write-Host "Installed JeoBts v$version to $exe"
+    $bytes = [System.IO.File]::ReadAllBytes($exe)
+    if ($bytes.Length -ge 2 -and $bytes[0] -eq 0x4D -and $bytes[1] -eq 0x5A) {
+        $verOut = & $exe --version 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            throw "Installed binary smoke check failed (jbs.exe --version exited with $LASTEXITCODE): $verOut"
+        }
+        Write-Host "Installed JeoBts v$version to $exe ($verOut)"
+    } else {
+        Write-Host "Installed JeoBts v$version to $exe"
+    }
     if (($env:Path -split ';') -notcontains $dir) {
         $quoted = $dir.Replace("'", "''")
         Write-Host "To run it as 'jbs', add it to your PATH and open a new terminal:"
-        Write-Host "  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ';$quoted', 'User')"
+        Write-Host "  `$cur = [Environment]::GetEnvironmentVariable('Path', 'User'); `$next = if ([string]::IsNullOrWhiteSpace(`$cur)) { '$quoted' } else { (`$cur.TrimEnd(';') + ';$quoted') }; [Environment]::SetEnvironmentVariable('Path', `$next, 'User')"
     }
 }

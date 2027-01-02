@@ -14,7 +14,21 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const errors = [];
 
 const EXPECTED_COMMIT = "3237c1496bb7566637d2bacf51c67d8c984d4e56";
-const RATTLE_CRATES = ["policy_gate", "room_fsm", "env_filter", "scheduler_fsm", "task_fsm", "skill_lifecycle_fsm"];
+const RATTLE_CRATES = [
+  "policy_gate",
+  "room_fsm",
+  "env_filter",
+  "scheduler_fsm",
+  "task_fsm",
+  "skill_lifecycle_fsm",
+  "plugin_lifecycle_fsm",
+  "agent_steer_fsm",
+  "sandbox_mode_fsm",
+  "promotion_gate_fsm",
+  "verified_skill_fsm",
+  "pc_link_fsm",
+  "trust_ladder_fsm",
+];
 
 function read(rel) {
   return fs.readFileSync(path.join(root, rel), "utf8");
@@ -251,6 +265,160 @@ const constantChecks = [
   ["crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs", "pub fn can_quarantine_skill(", "can_quarantine_skill"],
   ["rattle/crates/skill_lifecycle_fsm/src/lib.rt", "pub fn resolve_quarantine_restore_state(", "resolve_quarantine_restore_state"],
   ["crates/jeo-bot-policy/src/skill_lifecycle_fsm.rs", "pub fn resolve_quarantine_restore_state(", "resolve_quarantine_restore_state"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "PLUGIN_MANIFEST_VERSION: u32 = 2;", "PLUGIN_MANIFEST_VERSION"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "PLUGIN_MANIFEST_VERSION: u32 = 2;", "PLUGIN_MANIFEST_VERSION"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "MAX_PLUGIN_CAPABILITIES: u32 = 4;", "MAX_PLUGIN_CAPABILITIES"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "MAX_PLUGIN_CAPABILITIES: u32 = 4;", "MAX_PLUGIN_CAPABILITIES"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "MAX_PLUGIN_MANIFEST_BYTES: u32 = 65536;", "MAX_PLUGIN_MANIFEST_BYTES"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "MAX_PLUGIN_MANIFEST_BYTES: u32 = 65536;", "MAX_PLUGIN_MANIFEST_BYTES"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "MAX_PLUGIN_FILE_BYTES: u32 = 262144;", "MAX_PLUGIN_FILE_BYTES"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "MAX_PLUGIN_FILE_BYTES: u32 = 262144;", "MAX_PLUGIN_FILE_BYTES"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "MAX_PLUGIN_FILES: u32 = 64;", "MAX_PLUGIN_FILES"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "MAX_PLUGIN_FILES: u32 = 64;", "MAX_PLUGIN_FILES"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "pub enum PluginLifecycleState", "PluginLifecycleState enum"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "pub enum PluginLifecycleState", "PluginLifecycleState enum"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "pub fn can_plugin_transition(", "can_plugin_transition"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "pub fn can_plugin_transition(", "can_plugin_transition"],
+  ["rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "pub fn can_activate_plugin(", "can_activate_plugin"],
+  ["crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "pub fn can_activate_plugin(", "can_activate_plugin"],
+  ["rattle/crates/agent_steer_fsm/src/lib.rt", "MAX_STEER_RETRIES: u32 = 5;", "MAX_STEER_RETRIES"],
+  ["crates/jeo-bot-policy/src/agent_steer_fsm.rs", "MAX_STEER_RETRIES: u32 = 5;", "MAX_STEER_RETRIES"],
+  ["rattle/crates/agent_steer_fsm/src/lib.rt", "MAX_STEER_SKIP_STEPS: u32 = 8;", "MAX_STEER_SKIP_STEPS"],
+  ["crates/jeo-bot-policy/src/agent_steer_fsm.rs", "MAX_STEER_SKIP_STEPS: u32 = 8;", "MAX_STEER_SKIP_STEPS"],
+  ["rattle/crates/agent_steer_fsm/src/lib.rt", "MAX_STEER_REROUTES: u32 = 3;", "MAX_STEER_REROUTES"],
+  ["crates/jeo-bot-policy/src/agent_steer_fsm.rs", "MAX_STEER_REROUTES: u32 = 3;", "MAX_STEER_REROUTES"],
+  ["rattle/crates/agent_steer_fsm/src/lib.rt", "MAX_AGENT_STEPS_PER_RUN: u32 = 32;", "MAX_AGENT_STEPS_PER_RUN"],
+  ["crates/jeo-bot-policy/src/agent_steer_fsm.rs", "MAX_AGENT_STEPS_PER_RUN: u32 = 32;", "MAX_AGENT_STEPS_PER_RUN"],
+  ["rattle/crates/agent_steer_fsm/src/lib.rt", "pub enum AgentRunFsmState", "AgentRunFsmState enum"],
+  ["crates/jeo-bot-policy/src/agent_steer_fsm.rs", "pub enum AgentRunFsmState", "AgentRunFsmState enum"],
+  ["rattle/crates/agent_steer_fsm/src/lib.rt", "pub enum AgentSteerAction", "AgentSteerAction enum"],
+  ["crates/jeo-bot-policy/src/agent_steer_fsm.rs", "pub enum AgentSteerAction", "AgentSteerAction enum"],
+  ["rattle/crates/agent_steer_fsm/src/lib.rt", "pub fn can_steer_run(", "can_steer_run"],
+  ["crates/jeo-bot-policy/src/agent_steer_fsm.rs", "pub fn can_steer_run(", "can_steer_run"],
+  ["rattle/crates/sandbox_mode_fsm/src/lib.rt", "SANDBOX_DEFAULT_TIMEOUT_SECS: u64 = 60;", "SANDBOX_DEFAULT_TIMEOUT_SECS"],
+  ["crates/jeo-bot-policy/src/sandbox_mode_fsm.rs", "SANDBOX_DEFAULT_TIMEOUT_SECS: u64 = 60;", "SANDBOX_DEFAULT_TIMEOUT_SECS"],
+  ["rattle/crates/sandbox_mode_fsm/src/lib.rt", "SANDBOX_MAX_TIMEOUT_SECS: u64 = 600;", "SANDBOX_MAX_TIMEOUT_SECS"],
+  ["crates/jeo-bot-policy/src/sandbox_mode_fsm.rs", "SANDBOX_MAX_TIMEOUT_SECS: u64 = 600;", "SANDBOX_MAX_TIMEOUT_SECS"],
+  ["rattle/crates/sandbox_mode_fsm/src/lib.rt", "SANDBOX_MAX_OUTPUT_BYTES: u32 = 65536;", "SANDBOX_MAX_OUTPUT_BYTES"],
+  ["crates/jeo-bot-policy/src/sandbox_mode_fsm.rs", "SANDBOX_MAX_OUTPUT_BYTES: u32 = 65536;", "SANDBOX_MAX_OUTPUT_BYTES"],
+  ["rattle/crates/sandbox_mode_fsm/src/lib.rt", "SANDBOX_SECRET_SCAN_MAX_DEPTH: u32 = 4;", "SANDBOX_SECRET_SCAN_MAX_DEPTH"],
+  ["crates/jeo-bot-policy/src/sandbox_mode_fsm.rs", "SANDBOX_SECRET_SCAN_MAX_DEPTH: u32 = 4;", "SANDBOX_SECRET_SCAN_MAX_DEPTH"],
+  ["rattle/crates/sandbox_mode_fsm/src/lib.rt", "pub enum SandboxPolicyMode", "SandboxPolicyMode enum"],
+  ["crates/jeo-bot-policy/src/sandbox_mode_fsm.rs", "pub enum SandboxPolicyMode", "SandboxPolicyMode enum"],
+  ["rattle/crates/sandbox_mode_fsm/src/lib.rt", "pub fn decide_sandbox_execution(", "decide_sandbox_execution"],
+  ["crates/jeo-bot-policy/src/sandbox_mode_fsm.rs", "pub fn decide_sandbox_execution(", "decide_sandbox_execution"],
+  ["rattle/crates/sandbox_mode_fsm/src/lib.rt", "pub fn is_sandbox_enforced(", "is_sandbox_enforced"],
+  ["crates/jeo-bot-policy/src/sandbox_mode_fsm.rs", "pub fn is_sandbox_enforced(", "is_sandbox_enforced"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "MIN_PROMOTION_SESSIONS: u32 = 2;", "MIN_PROMOTION_SESSIONS"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "MIN_PROMOTION_SESSIONS: u32 = 2;", "MIN_PROMOTION_SESSIONS"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "MIN_PROMOTION_BOTS: u32 = 2;", "MIN_PROMOTION_BOTS"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "MIN_PROMOTION_BOTS: u32 = 2;", "MIN_PROMOTION_BOTS"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "MIN_PROMOTION_CONFIDENCE_BPS: u32 = 8000;", "MIN_PROMOTION_CONFIDENCE_BPS"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "MIN_PROMOTION_CONFIDENCE_BPS: u32 = 8000;", "MIN_PROMOTION_CONFIDENCE_BPS"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "DEFAULT_SUBAGENT_STEP_BUDGET: u32 = 16;", "DEFAULT_SUBAGENT_STEP_BUDGET"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "DEFAULT_SUBAGENT_STEP_BUDGET: u32 = 16;", "DEFAULT_SUBAGENT_STEP_BUDGET"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "MAX_SUBAGENT_STEP_BUDGET: u32 = 32;", "MAX_SUBAGENT_STEP_BUDGET"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "MAX_SUBAGENT_STEP_BUDGET: u32 = 32;", "MAX_SUBAGENT_STEP_BUDGET"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "MAX_CONCURRENT_SUBAGENTS_PER_BOT: u32 = 4;", "MAX_CONCURRENT_SUBAGENTS_PER_BOT"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "MAX_CONCURRENT_SUBAGENTS_PER_BOT: u32 = 4;", "MAX_CONCURRENT_SUBAGENTS_PER_BOT"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "DEFAULT_EPHEMERAL_TRACE_TTL_DAYS: u32 = 7;", "DEFAULT_EPHEMERAL_TRACE_TTL_DAYS"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "DEFAULT_EPHEMERAL_TRACE_TTL_DAYS: u32 = 7;", "DEFAULT_EPHEMERAL_TRACE_TTL_DAYS"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "MAX_CAPABILITY_TOKEN_TTL_SECS: u64 = 900;", "MAX_CAPABILITY_TOKEN_TTL_SECS"],
+  ["crates/jeo-bot-policy/src/capability_token.rs", "MAX_CAPABILITY_TOKEN_TTL_SECS: u64 = 900;", "MAX_CAPABILITY_TOKEN_TTL_SECS"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "MAX_CAPABILITY_ACTIONS: u32 = 32;", "MAX_CAPABILITY_ACTIONS"],
+  ["crates/jeo-bot-policy/src/capability_token.rs", "MAX_CAPABILITY_ACTIONS: u32 = 32;", "MAX_CAPABILITY_ACTIONS"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "MAX_CAPABILITY_PATHS: u32 = 32;", "MAX_CAPABILITY_PATHS"],
+  ["crates/jeo-bot-policy/src/capability_token.rs", "MAX_CAPABILITY_PATHS: u32 = 32;", "MAX_CAPABILITY_PATHS"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "pub enum MemorySensitivity", "MemorySensitivity enum"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "pub enum MemorySensitivity", "MemorySensitivity enum"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "pub enum PromotionGateVerdict", "PromotionGateVerdict enum"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "pub enum PromotionGateVerdict", "PromotionGateVerdict enum"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "pub enum SubagentRunState", "SubagentRunState enum"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "pub enum SubagentRunState", "SubagentRunState enum"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "pub fn can_subagent_transition(", "can_subagent_transition"],
+  ["crates/jeo-bot-policy/src/promotion_gate.rs", "pub fn can_subagent_transition(", "can_subagent_transition"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "pub fn is_valid_capability_ttl(", "is_valid_capability_ttl"],
+  ["crates/jeo-bot-policy/src/capability_token.rs", "pub fn is_valid_capability_ttl(", "is_valid_capability_ttl"],
+  ["rattle/crates/promotion_gate_fsm/src/lib.rt", "pub fn is_lease_epoch_fenced(", "is_lease_epoch_fenced"],
+  ["crates/jeo-bot-policy/src/capability_token.rs", "pub fn is_lease_epoch_fenced(", "is_lease_epoch_fenced"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "MIN_BOT_LOCAL_ACTIVE_TURNS: u32 = 5;", "MIN_BOT_LOCAL_ACTIVE_TURNS"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "MIN_BOT_LOCAL_ACTIVE_TURNS: u32 = 5;", "MIN_BOT_LOCAL_ACTIVE_TURNS"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "MAX_BOT_LOCAL_QUALITY_FAILURE_BPS: u32 = 1500;", "MAX_BOT_LOCAL_QUALITY_FAILURE_BPS"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "MAX_BOT_LOCAL_QUALITY_FAILURE_BPS: u32 = 1500;", "MAX_BOT_LOCAL_QUALITY_FAILURE_BPS"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "MIN_CONTRACT_EVAL_CASES: u32 = 3;", "MIN_CONTRACT_EVAL_CASES"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "MIN_CONTRACT_EVAL_CASES: u32 = 3;", "MIN_CONTRACT_EVAL_CASES"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "MAX_CONTRACT_DRAFT_REVISIONS: u32 = 3;", "MAX_CONTRACT_DRAFT_REVISIONS"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "MAX_CONTRACT_DRAFT_REVISIONS: u32 = 3;", "MAX_CONTRACT_DRAFT_REVISIONS"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "CONTRACT_OVERLAP_WARN_BPS: u32 = 5000;", "CONTRACT_OVERLAP_WARN_BPS"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "CONTRACT_OVERLAP_WARN_BPS: u32 = 5000;", "CONTRACT_OVERLAP_WARN_BPS"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "CONTRACT_OVERLAP_HARD_REJECT_BPS: u32 = 7500;", "CONTRACT_OVERLAP_HARD_REJECT_BPS"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "CONTRACT_OVERLAP_HARD_REJECT_BPS: u32 = 7500;", "CONTRACT_OVERLAP_HARD_REJECT_BPS"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "CONTRACT_STALE_IDLE_DAYS: u32 = 30;", "CONTRACT_STALE_IDLE_DAYS"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "CONTRACT_STALE_IDLE_DAYS: u32 = 30;", "CONTRACT_STALE_IDLE_DAYS"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "CONTRACT_STALE_DECAY_MILLI: u32 = 500;", "CONTRACT_STALE_DECAY_MILLI"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "CONTRACT_STALE_DECAY_MILLI: u32 = 500;", "CONTRACT_STALE_DECAY_MILLI"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "CONTRACT_HIGH_FAILURE_RATE_BPS: u32 = 6000;", "CONTRACT_HIGH_FAILURE_RATE_BPS"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "CONTRACT_HIGH_FAILURE_RATE_BPS: u32 = 6000;", "CONTRACT_HIGH_FAILURE_RATE_BPS"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "MIN_DEBT_FAILURE_SAMPLE: u32 = 5;", "MIN_DEBT_FAILURE_SAMPLE"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "MIN_DEBT_FAILURE_SAMPLE: u32 = 5;", "MIN_DEBT_FAILURE_SAMPLE"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "CONTRACT_COOLDOWN_DAYS: u32 = 14;", "CONTRACT_COOLDOWN_DAYS"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "CONTRACT_COOLDOWN_DAYS: u32 = 14;", "CONTRACT_COOLDOWN_DAYS"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "pub enum VerifiedSkillState", "VerifiedSkillState enum"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "pub enum VerifiedSkillState", "VerifiedSkillState enum"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "pub enum VerifiedSkillScope", "VerifiedSkillScope enum"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "pub enum VerifiedSkillScope", "VerifiedSkillScope enum"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "pub fn can_verified_skill_transition(", "can_verified_skill_transition"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "pub fn can_verified_skill_transition(", "can_verified_skill_transition"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "pub fn can_promote_verified_skill_to_central(", "can_promote_verified_skill_to_central"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "pub fn can_promote_verified_skill_to_central(", "can_promote_verified_skill_to_central"],
+  ["rattle/crates/verified_skill_fsm/src/lib.rt", "pub fn should_quarantine_for_skill_debt(", "should_quarantine_for_skill_debt"],
+  ["crates/jeo-bot-policy/src/verified_skill_contract.rs", "pub fn should_quarantine_for_skill_debt(", "should_quarantine_for_skill_debt"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "PAIR_CODE_LEN: u32 = 8;", "PAIR_CODE_LEN"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "PAIR_CODE_LEN: u32 = 8;", "PAIR_CODE_LEN"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "PAIR_CODE_TTL_SECS: u64 = 600;", "PAIR_CODE_TTL_SECS"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "PAIR_CODE_TTL_SECS: u64 = 600;", "PAIR_CODE_TTL_SECS"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "MAX_PAIR_ATTEMPTS: u32 = 5;", "MAX_PAIR_ATTEMPTS"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "MAX_PAIR_ATTEMPTS: u32 = 5;", "MAX_PAIR_ATTEMPTS"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "MAX_PARTED_DEVICES: u32 = 200;", "MAX_PARTED_DEVICES"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "MAX_PARTED_DEVICES: u32 = 200;", "MAX_PARTED_DEVICES"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "POLL_HOLD_MAX_SECS: u64 = 25;", "POLL_HOLD_MAX_SECS"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "POLL_HOLD_MAX_SECS: u64 = 25;", "POLL_HOLD_MAX_SECS"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "MAX_PENDING_JOBS_PER_DEVICE: u32 = 16;", "MAX_PENDING_JOBS_PER_DEVICE"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "MAX_PENDING_JOBS_PER_DEVICE: u32 = 16;", "MAX_PENDING_JOBS_PER_DEVICE"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "MAX_COMPANION_URL_LEN: u32 = 120;", "MAX_COMPANION_URL_LEN"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "MAX_COMPANION_URL_LEN: u32 = 120;", "MAX_COMPANION_URL_LEN"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "pub enum PcDeviceState", "PcDeviceState enum"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "pub enum PcDeviceState", "PcDeviceState enum"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "pub enum PcJobState", "PcJobState enum"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "pub enum PcJobState", "PcJobState enum"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "pub fn can_pc_device_transition(", "can_pc_device_transition"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "pub fn can_pc_device_transition(", "can_pc_device_transition"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "pub fn can_pc_job_transition(", "can_pc_job_transition"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "pub fn can_pc_job_transition(", "can_pc_job_transition"],
+  ["rattle/crates/pc_link_fsm/src/lib.rt", "pub fn clamp_poll_hold_secs(", "clamp_poll_hold_secs"],
+  ["crates/jeo-bot-policy/src/pc_boundary.rs", "pub fn clamp_poll_hold_secs(", "clamp_poll_hold_secs"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "MIN_CONSECUTIVE_CLEAN_APPROVALS: u32 = 5;", "MIN_CONSECUTIVE_CLEAN_APPROVALS"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "MIN_CONSECUTIVE_CLEAN_APPROVALS: u32 = 5;", "MIN_CONSECUTIVE_CLEAN_APPROVALS"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "MIN_APPROVAL_GUARD_MS: u64 = 400;", "MIN_APPROVAL_GUARD_MS"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "MIN_APPROVAL_GUARD_MS: u64 = 400;", "MIN_APPROVAL_GUARD_MS"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "HIGH_BLAST_APPROVAL_GUARD_MS: u64 = 1200;", "HIGH_BLAST_APPROVAL_GUARD_MS"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "HIGH_BLAST_APPROVAL_GUARD_MS: u64 = 1200;", "HIGH_BLAST_APPROVAL_GUARD_MS"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "MAX_TRUST_PROFILE_SCOPE_CHARS: u32 = 120;", "MAX_TRUST_PROFILE_SCOPE_CHARS"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "MAX_TRUST_PROFILE_SCOPE_CHARS: u32 = 120;", "MAX_TRUST_PROFILE_SCOPE_CHARS"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "MAX_CALLSIGN_CHARS: u32 = 40;", "MAX_CALLSIGN_CHARS"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "MAX_CALLSIGN_CHARS: u32 = 40;", "MAX_CALLSIGN_CHARS"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "pub enum TrustLevel", "TrustLevel enum"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "pub enum TrustLevel", "TrustLevel enum"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "pub enum BlastRadius", "BlastRadius enum"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "pub enum BlastRadius", "BlastRadius enum"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "pub fn can_trust_level_transition(", "can_trust_level_transition"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "pub fn can_trust_level_transition(", "can_trust_level_transition"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "pub fn approval_guard_ms_for_blast(", "approval_guard_ms_for_blast"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "pub fn approval_guard_ms_for_blast(", "approval_guard_ms_for_blast"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "pub fn next_trust_level_after_clean_approval(", "next_trust_level_after_clean_approval"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "pub fn next_trust_level_after_clean_approval(", "next_trust_level_after_clean_approval"],
+  ["rattle/crates/trust_ladder_fsm/src/lib.rt", "pub fn demote_trust_level_on_incident(", "demote_trust_level_on_incident"],
+  ["crates/jeo-bot-policy/src/trust_ladder.rs", "pub fn demote_trust_level_on_incident(", "demote_trust_level_on_incident"],
 ];
 for (const [file, needle, label] of constantChecks) {
   assertIncludes(file, needle, label);
@@ -660,7 +828,247 @@ const bodyParityTargets = [
   ["next_failure_state", "rattle/crates/scheduler_fsm/src/lib.rt", "crates/jeo-bot-policy/src/scheduler_fsm.rs", "next_failure_state"],
   ["clamp_max_hops", "rattle/crates/room_fsm/src/lib.rt", "crates/jeo-bot-policy/src/room_fsm.rs", "expr"],
   ["clamp_max_turns", "rattle/crates/room_fsm/src/lib.rt", "crates/jeo-bot-policy/src/room_fsm.rs", "expr"],
+  ["clamp_sandbox_timeout_secs", "rattle/crates/sandbox_mode_fsm/src/lib.rt", "crates/jeo-bot-policy/src/sandbox_mode_fsm.rs", "expr"],
+  ["is_plugin_manifest_size_allowed", "rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "expr"],
+  ["is_plugin_file_count_allowed", "rattle/crates/plugin_lifecycle_fsm/src/lib.rt", "crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs", "expr"],
+  ["can_retry_steer", "rattle/crates/agent_steer_fsm/src/lib.rt", "crates/jeo-bot-policy/src/agent_steer_fsm.rs", "expr"],
+  ["can_reroute_steer", "rattle/crates/agent_steer_fsm/src/lib.rt", "crates/jeo-bot-policy/src/agent_steer_fsm.rs", "expr"],
+  ["clamp_subagent_step_budget", "rattle/crates/promotion_gate_fsm/src/lib.rt", "crates/jeo-bot-policy/src/promotion_gate.rs", "expr"],
+  ["available_subagent_slots", "rattle/crates/promotion_gate_fsm/src/lib.rt", "crates/jeo-bot-policy/src/promotion_gate.rs", "expr"],
+  ["is_valid_capability_ttl", "rattle/crates/promotion_gate_fsm/src/lib.rt", "crates/jeo-bot-policy/src/capability_token.rs", "expr"],
+  ["is_lease_epoch_fenced", "rattle/crates/promotion_gate_fsm/src/lib.rt", "crates/jeo-bot-policy/src/capability_token.rs", "expr"],
+  ["can_promote_verified_skill_to_central", "rattle/crates/verified_skill_fsm/src/lib.rt", "crates/jeo-bot-policy/src/verified_skill_contract.rs", "expr"],
+  ["should_quarantine_for_skill_debt", "rattle/crates/verified_skill_fsm/src/lib.rt", "crates/jeo-bot-policy/src/verified_skill_contract.rs", "expr"],
+  ["clamp_poll_hold_secs", "rattle/crates/pc_link_fsm/src/lib.rt", "crates/jeo-bot-policy/src/pc_boundary.rs", "expr"],
+  ["can_enqueue_pc_job", "rattle/crates/pc_link_fsm/src/lib.rt", "crates/jeo-bot-policy/src/pc_boundary.rs", "expr"],
+  ["is_pair_attempt_allowed", "rattle/crates/pc_link_fsm/src/lib.rt", "crates/jeo-bot-policy/src/pc_boundary.rs", "expr"],
+  ["approval_guard_ms_for_blast", "rattle/crates/trust_ladder_fsm/src/lib.rt", "crates/jeo-bot-policy/src/trust_ladder.rs", "expr"],
+  ["next_trust_level_after_clean_approval", "rattle/crates/trust_ladder_fsm/src/lib.rt", "crates/jeo-bot-policy/src/trust_ladder.rs", "expr"],
+  ["demote_trust_level_on_incident", "rattle/crates/trust_ladder_fsm/src/lib.rt", "crates/jeo-bot-policy/src/trust_ladder.rs", "expr"],
 ];
+
+// 8b. Exact `can_plugin_transition` (36 pairs) and `can_steer_run` (72 pairs) matrix parity.
+function parseTwoEnumMatrix(relPath, fnName, outerEnum, outerStates, innerEnum, innerStates) {
+  const src = read(relPath);
+  const fnIdx = src.indexOf(`pub fn ${fnName}(`);
+  if (fnIdx < 0) {
+    errors.push(`${relPath}: missing pub fn ${fnName}`);
+    return null;
+  }
+  const bodySlice = src.slice(fnIdx, src.indexOf("\n}\n", fnIdx) + 3);
+  const map = new Map();
+  const outerRe = new RegExp(`${outerEnum}::(\\w+)\\s*=>\\s*(true|false|match\\s+\\w+\\s*\\{([^}]*)\\})`, "g");
+  let outer;
+  while ((outer = outerRe.exec(bodySlice)) !== null) {
+    const fromState = outer[1];
+    if (outer[2] === "true" || outer[2] === "false") {
+      const val = outer[2] === "true";
+      for (const toState of innerStates) map.set(`${fromState}->${toState}`, val);
+    } else {
+      const innerRe = new RegExp(`${innerEnum}::(\\w+)\\s*=>\\s*(true|false)`, "g");
+      let inner;
+      while ((inner = innerRe.exec(outer[3])) !== null) {
+        map.set(`${fromState}->${inner[1]}`, inner[2] === "true");
+      }
+    }
+  }
+  const expected = outerStates.length * innerStates.length;
+  if (map.size !== expected) {
+    errors.push(`${relPath}: expected ${expected} ${fnName} pairs, parsed ${map.size}`);
+    return null;
+  }
+  return map;
+}
+
+const PLUGIN_STATES = ["Registered", "Verified", "Active", "Disabled", "Revoked", "Quarantined"];
+const rtPluginT = parseTwoEnumMatrix(
+  "rattle/crates/plugin_lifecycle_fsm/src/lib.rt",
+  "can_plugin_transition",
+  "PluginLifecycleState",
+  PLUGIN_STATES,
+  "PluginLifecycleState",
+  PLUGIN_STATES,
+);
+const rsPluginT = parseTwoEnumMatrix(
+  "crates/jeo-bot-policy/src/plugin_lifecycle_fsm.rs",
+  "can_plugin_transition",
+  "PluginLifecycleState",
+  PLUGIN_STATES,
+  "PluginLifecycleState",
+  PLUGIN_STATES,
+);
+let pluginTransitionChecks = 0;
+if (rtPluginT && rsPluginT) {
+  for (const [edge, rtVal] of rtPluginT.entries()) {
+    pluginTransitionChecks += 1;
+    if (rsPluginT.get(edge) !== rtVal) {
+      errors.push(`plugin_lifecycle_fsm can_plugin_transition mismatch on ${edge}: .rt=${rtVal} vs .rs=${rsPluginT.get(edge)}`);
+    }
+  }
+}
+
+const AGENT_FSM_STATES = ["Queued", "Running", "Paused", "NeedsConfirm", "Blocked", "Completed", "Failed", "Cancelled"];
+const AGENT_STEER_ACTIONS = ["Retry", "FallbackModel", "FallbackTool", "SkipStep", "RerouteBot", "Pause", "Resume", "Cancel", "ApplyOwnerDecision"];
+const rtSteerT = parseTwoEnumMatrix(
+  "rattle/crates/agent_steer_fsm/src/lib.rt",
+  "can_steer_run",
+  "AgentRunFsmState",
+  AGENT_FSM_STATES,
+  "AgentSteerAction",
+  AGENT_STEER_ACTIONS,
+);
+const rsSteerT = parseTwoEnumMatrix(
+  "crates/jeo-bot-policy/src/agent_steer_fsm.rs",
+  "can_steer_run",
+  "AgentRunFsmState",
+  AGENT_FSM_STATES,
+  "AgentSteerAction",
+  AGENT_STEER_ACTIONS,
+);
+let agentSteerChecks = 0;
+if (rtSteerT && rsSteerT) {
+  for (const [edge, rtVal] of rtSteerT.entries()) {
+    agentSteerChecks += 1;
+    if (rsSteerT.get(edge) !== rtVal) {
+      errors.push(`agent_steer_fsm can_steer_run mismatch on ${edge}: .rt=${rtVal} vs .rs=${rsSteerT.get(edge)}`);
+    }
+  }
+}
+
+const SUBAGENT_STATES = ["Queued", "Running", "WaitingConfirm", "Done", "Failed", "Killed"];
+const rtSubagentT = parseTwoEnumMatrix(
+  "rattle/crates/promotion_gate_fsm/src/lib.rt",
+  "can_subagent_transition",
+  "SubagentRunState",
+  SUBAGENT_STATES,
+  "SubagentRunState",
+  SUBAGENT_STATES,
+);
+const rsSubagentT = parseTwoEnumMatrix(
+  "crates/jeo-bot-policy/src/promotion_gate.rs",
+  "can_subagent_transition",
+  "SubagentRunState",
+  SUBAGENT_STATES,
+  "SubagentRunState",
+  SUBAGENT_STATES,
+);
+let subagentTransitionChecks = 0;
+if (rtSubagentT && rsSubagentT) {
+  for (const [edge, rtVal] of rtSubagentT.entries()) {
+    subagentTransitionChecks += 1;
+    if (rsSubagentT.get(edge) !== rtVal) {
+      errors.push(`promotion_gate_fsm can_subagent_transition mismatch on ${edge}: .rt=${rtVal} vs .rs=${rsSubagentT.get(edge)}`);
+    }
+  }
+}
+
+const VERIFIED_SKILL_STATES = ["Drafted", "Replaying", "NeedsConfirm", "Active", "CentralVerified", "Quarantined", "Retired"];
+const rtVerifiedT = parseTwoEnumMatrix(
+  "rattle/crates/verified_skill_fsm/src/lib.rt",
+  "can_verified_skill_transition",
+  "VerifiedSkillState",
+  VERIFIED_SKILL_STATES,
+  "VerifiedSkillState",
+  VERIFIED_SKILL_STATES,
+);
+const rsVerifiedT = parseTwoEnumMatrix(
+  "crates/jeo-bot-policy/src/verified_skill_contract.rs",
+  "can_verified_skill_transition",
+  "VerifiedSkillState",
+  VERIFIED_SKILL_STATES,
+  "VerifiedSkillState",
+  VERIFIED_SKILL_STATES,
+);
+let verifiedSkillTransitionChecks = 0;
+if (rtVerifiedT && rsVerifiedT) {
+  for (const [edge, rtVal] of rtVerifiedT.entries()) {
+    verifiedSkillTransitionChecks += 1;
+    if (rsVerifiedT.get(edge) !== rtVal) {
+      errors.push(`verified_skill_fsm can_verified_skill_transition mismatch on ${edge}: .rt=${rtVal} vs .rs=${rsVerifiedT.get(edge)}`);
+    }
+  }
+}
+
+const PC_DEVICE_STATES = ["Pairing", "Online", "Offline", "Revoked"];
+const rtPcDevT = parseTwoEnumMatrix(
+  "rattle/crates/pc_link_fsm/src/lib.rt",
+  "can_pc_device_transition",
+  "PcDeviceState",
+  PC_DEVICE_STATES,
+  "PcDeviceState",
+  PC_DEVICE_STATES,
+);
+const rsPcDevT = parseTwoEnumMatrix(
+  "crates/jeo-bot-policy/src/pc_boundary.rs",
+  "can_pc_device_transition",
+  "PcDeviceState",
+  PC_DEVICE_STATES,
+  "PcDeviceState",
+  PC_DEVICE_STATES,
+);
+let pcDeviceTransitionChecks = 0;
+if (rtPcDevT && rsPcDevT) {
+  for (const [edge, rtVal] of rtPcDevT.entries()) {
+    pcDeviceTransitionChecks += 1;
+    if (rsPcDevT.get(edge) !== rtVal) {
+      errors.push(`pc_link_fsm can_pc_device_transition mismatch on ${edge}: .rt=${rtVal} vs .rs=${rsPcDevT.get(edge)}`);
+    }
+  }
+}
+
+const PC_JOB_STATES = ["Queued", "Leased", "Done", "Failed", "Cancelled"];
+const rtPcJobT = parseTwoEnumMatrix(
+  "rattle/crates/pc_link_fsm/src/lib.rt",
+  "can_pc_job_transition",
+  "PcJobState",
+  PC_JOB_STATES,
+  "PcJobState",
+  PC_JOB_STATES,
+);
+const rsPcJobT = parseTwoEnumMatrix(
+  "crates/jeo-bot-policy/src/pc_boundary.rs",
+  "can_pc_job_transition",
+  "PcJobState",
+  PC_JOB_STATES,
+  "PcJobState",
+  PC_JOB_STATES,
+);
+let pcJobTransitionChecks = 0;
+if (rtPcJobT && rsPcJobT) {
+  for (const [edge, rtVal] of rtPcJobT.entries()) {
+    pcJobTransitionChecks += 1;
+    if (rsPcJobT.get(edge) !== rtVal) {
+      errors.push(`pc_link_fsm can_pc_job_transition mismatch on ${edge}: .rt=${rtVal} vs .rs=${rsPcJobT.get(edge)}`);
+    }
+  }
+}
+
+const TRUST_LEVEL_STATES = ["L0PreviewOnly", "L1SafeReadAuto", "L2RoutineAutonomous", "L3HardGate"];
+const rtTrustT = parseTwoEnumMatrix(
+  "rattle/crates/trust_ladder_fsm/src/lib.rt",
+  "can_trust_level_transition",
+  "TrustLevel",
+  TRUST_LEVEL_STATES,
+  "TrustLevel",
+  TRUST_LEVEL_STATES,
+);
+const rsTrustT = parseTwoEnumMatrix(
+  "crates/jeo-bot-policy/src/trust_ladder.rs",
+  "can_trust_level_transition",
+  "TrustLevel",
+  TRUST_LEVEL_STATES,
+  "TrustLevel",
+  TRUST_LEVEL_STATES,
+);
+let trustLadderTransitionChecks = 0;
+if (rtTrustT && rsTrustT) {
+  for (const [edge, rtVal] of rtTrustT.entries()) {
+    trustLadderTransitionChecks += 1;
+    if (rsTrustT.get(edge) !== rtVal) {
+      errors.push(`trust_ladder_fsm can_trust_level_transition mismatch on ${edge}: .rt=${rtVal} vs .rs=${rsTrustT.get(edge)}`);
+    }
+  }
+}
 let bodyParityChecks = 0;
 for (const [fnName, rtPath, rsPath, mode] of bodyParityTargets) {
   if (verifyBodyParity(fnName, rtPath, rsPath, mode)) {
@@ -701,6 +1109,13 @@ console.log(
       constantChecks: constantChecks.length,
       transitionChecks,
       sessionTransitionChecks,
+      pluginTransitionChecks,
+      agentSteerChecks,
+      subagentTransitionChecks,
+      verifiedSkillTransitionChecks,
+      pcDeviceTransitionChecks,
+      pcJobTransitionChecks,
+      trustLadderTransitionChecks,
       anttSpecChecks,
       bodyParityChecks,
       rattleCompilerExecuted: false,

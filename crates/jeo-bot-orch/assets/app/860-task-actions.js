@@ -78,3 +78,21 @@
     renderAll(false);
   }
 
+  async function steerTask(taskId, action) {
+    const res = await apiFetch("/api/ui/tasks/" + encodeURIComponent(String(taskId)) + "/steer", {
+      method: "POST",
+      body: { action: action }
+    });
+    if (res.status === 401) { showAuthOverlay(t("authErr401")); return; }
+    if (!res.ok) {
+      showToast(extractErrMsg(res.data, res.status), "error");
+      if (isTaskGone(res)) dropGoneTask(taskId);
+      renderAll(false);
+      return;
+    }
+    if (res.data && res.data.task) upsertTask(res.data.task);
+    showToast(tf("steerApplied", { action: action }), "success");
+    syncMascotFromTasks();
+    renderAll(false);
+  }
+

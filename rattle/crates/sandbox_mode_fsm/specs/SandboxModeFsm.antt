@@ -1,0 +1,38 @@
+-- SPDX-License-Identifier: MIT
+-- Specification for jeo-bot sandbox_mode_fsm (mirrors crates/jeo-bot-policy/src/sandbox_mode_fsm.rs)
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, cond, eqb, false, ltb, true
+from Rattle.sandbox_mode_fsm.types use Available, DenyFailClosed, Enforce, Observe, Off, RunSandboxed, RunUnsandboxed, SandboxBackendState, SandboxExecDecision, SandboxPolicyMode, Unavailable, WarnAndFallback
+
+abbrev pub sandbox_default_timeout_secs : ℕ
+sandbox_default_timeout_secs = 60
+
+abbrev pub sandbox_max_timeout_secs : ℕ
+sandbox_max_timeout_secs = 600
+
+abbrev pub sandbox_max_output_bytes : ℕ
+sandbox_max_output_bytes = 65536
+
+abbrev pub sandbox_secret_scan_max_depth : ℕ
+sandbox_secret_scan_max_depth = 4
+
+abbrev pub decide_sandbox_execution_spec : SandboxPolicyMode → SandboxBackendState → SandboxExecDecision
+decide_sandbox_execution_spec Off _ = RunUnsandboxed
+decide_sandbox_execution_spec Observe Available = RunSandboxed
+decide_sandbox_execution_spec Observe Unavailable = WarnAndFallback
+decide_sandbox_execution_spec Enforce Available = RunSandboxed
+decide_sandbox_execution_spec Enforce Unavailable = DenyFailClosed
+
+abbrev pub clamp_sandbox_timeout_secs_spec : ℕ → ℕ
+clamp_sandbox_timeout_secs_spec requested =
+  cond (eqb requested 0)
+    sandbox_default_timeout_secs
+    (cond (ltb sandbox_max_timeout_secs requested)
+      sandbox_max_timeout_secs
+      requested)
+
+abbrev pub is_sandbox_enforced_spec : SandboxPolicyMode → Bool
+is_sandbox_enforced_spec Enforce = true
+is_sandbox_enforced_spec Observe = false
+is_sandbox_enforced_spec Off = false

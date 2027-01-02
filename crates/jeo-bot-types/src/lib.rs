@@ -15,6 +15,8 @@ pub mod jev;
 pub use jev::*;
 pub mod request_origin;
 pub use request_origin::RequestOrigin;
+pub mod safety;
+pub use safety::*;
 pub mod team;
 pub use team::*;
 
@@ -1636,6 +1638,8 @@ pub struct TaskRecord {
     pub result_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_question: Option<String>,
     #[serde(default)]

@@ -1,0 +1,57 @@
+-- SPDX-License-Identifier: MIT
+-- Specification for jeo-bot trust_ladder_fsm (mirrors crates/jeo-bot-policy/src/trust_ladder.rs)
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, cond, eqb, false, ltb, true
+from Rattle.trust_ladder_fsm.types use BlastRadius, High, L0PreviewOnly, L1SafeReadAuto, L2RoutineAutonomous, L3HardGate, Low, Medium, TrustLevel
+
+abbrev pub min_consecutive_clean_approvals : ℕ
+min_consecutive_clean_approvals = 5
+
+abbrev pub min_approval_guard_ms : ℕ
+min_approval_guard_ms = 400
+
+abbrev pub high_blast_approval_guard_ms : ℕ
+high_blast_approval_guard_ms = 1200
+
+abbrev pub max_trust_profile_scope_chars : ℕ
+max_trust_profile_scope_chars = 120
+
+abbrev pub max_callsign_chars : ℕ
+max_callsign_chars = 40
+
+abbrev pub is_hard_gate_trust_level_spec : TrustLevel → Bool
+is_hard_gate_trust_level_spec L3HardGate = true
+is_hard_gate_trust_level_spec _ = false
+
+abbrev pub can_trust_level_transition_spec : TrustLevel → TrustLevel → Bool
+can_trust_level_transition_spec L0PreviewOnly L1SafeReadAuto = true
+can_trust_level_transition_spec L0PreviewOnly L2RoutineAutonomous = true
+can_trust_level_transition_spec L0PreviewOnly L3HardGate = true
+can_trust_level_transition_spec L1SafeReadAuto L0PreviewOnly = true
+can_trust_level_transition_spec L1SafeReadAuto L2RoutineAutonomous = true
+can_trust_level_transition_spec L1SafeReadAuto L3HardGate = true
+can_trust_level_transition_spec L2RoutineAutonomous L0PreviewOnly = true
+can_trust_level_transition_spec L2RoutineAutonomous L1SafeReadAuto = true
+can_trust_level_transition_spec L2RoutineAutonomous L3HardGate = true
+can_trust_level_transition_spec _ _ = false
+
+abbrev pub approval_guard_ms_for_blast_spec : BlastRadius → ℕ
+approval_guard_ms_for_blast_spec High = high_blast_approval_guard_ms
+approval_guard_ms_for_blast_spec _ = min_approval_guard_ms
+
+abbrev pub next_trust_level_after_clean_approval_spec : TrustLevel → Bool → Bool → ℕ → ℕ → TrustLevel
+next_trust_level_after_clean_approval_spec current reversible hard_gated next_clean_approvals undos_since_demotion =
+  cond hard_gated L3HardGate
+    (cond reversible
+      (cond (eqb undos_since_demotion 0)
+        (cond (ltb next_clean_approvals min_consecutive_clean_approvals)
+          (cond (ltb next_clean_approvals 2) current L1SafeReadAuto)
+          L2RoutineAutonomous)
+        (cond (ltb next_clean_approvals 2) current L1SafeReadAuto))
+      L0PreviewOnly)
+
+abbrev pub demote_trust_level_on_incident_spec : TrustLevel → Bool → TrustLevel
+demote_trust_level_on_incident_spec L3HardGate _ = L3HardGate
+demote_trust_level_on_incident_spec _ true = L3HardGate
+demote_trust_level_on_incident_spec _ false = L0PreviewOnly

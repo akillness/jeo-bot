@@ -17,6 +17,7 @@ use jeo_bot_types::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -49,8 +50,16 @@ pub struct JevBreakerSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JevRouterStatusSnapshot {
     pub bulkhead_in_flight: bool,
+    #[serde(default)]
+    pub bulkhead_in_flight_count: usize,
+    #[serde(default)]
+    pub bulkhead_max_in_flight: usize,
     pub bulkhead_high_waiters: usize,
     pub bulkhead_wait_cap_ms: u64,
+    #[serde(default)]
+    pub shed_count: u64,
+    #[serde(default)]
+    pub unreachable_count: u64,
     pub cache_entries: usize,
     pub breakers: Vec<JevBreakerSnapshot>,
     pub recent_decisions: Vec<JevDecisionTraceEntry>,
@@ -72,6 +81,7 @@ pub struct JevRouter {
     breakers: Mutex<BTreeMap<JevBackendKind, CircuitBreaker>>,
     cache: Mutex<BoundedLruCache>,
     recent_decisions: Mutex<VecDeque<JevDecisionTraceEntry>>,
+    unreachable_count: AtomicU64,
     max_pre_llm_budget: Duration,
 }
 
@@ -91,6 +101,19 @@ impl JevRouter {
             clients,
             Arc::new(OfflineFallbackClient::new()),
             PriorityBulkhead::new(wait_cap),
+            BoundedLruCache::default(),
+            Duration::from_millis(JEV_PRE_LLM_BUDGET_MS),
+        )
+    }
+
+    pub fn with_multi_slot_bulkhead(
+        clients: Vec<Arc<dyn JevClient>>,
+        max_in_flight: usize,
+    ) -> Self {
+        Self::with_options(
+            clients,
+            Arc::new(OfflineFallbackClient::new()),
+            PriorityBulkhead::multi_slot(max_in_flight),
             BoundedLruCache::default(),
             Duration::from_millis(JEV_PRE_LLM_BUDGET_MS),
         )
@@ -116,6 +139,7 @@ impl JevRouter {
             breakers: Mutex::new(breakers),
             cache: Mutex::new(cache),
             recent_decisions: Mutex::new(VecDeque::new()),
+            unreachable_count: AtomicU64::new(0),
             max_pre_llm_budget,
         }
     }
@@ -147,8 +171,12 @@ impl JevRouter {
             .collect();
         JevRouterStatusSnapshot {
             bulkhead_in_flight,
+            bulkhead_in_flight_count: self.bulkhead.in_flight_count(),
+            bulkhead_max_in_flight: self.bulkhead.max_in_flight(),
             bulkhead_high_waiters,
             bulkhead_wait_cap_ms: self.bulkhead.wait_cap().as_millis() as u64,
+            shed_count: self.bulkhead.shed_count(),
+            unreachable_count: self.unreachable_count.load(Ordering::Relaxed),
             cache_entries: self.cache_len(),
             breakers,
             recent_decisions,
@@ -333,6 +361,7 @@ impl JevRouter {
                     drop(permit);
                 }
                 Err(_) => {
+                    self.unreachable_count.fetch_add(1, Ordering::Relaxed);
                     {
                         let breakers = lock_unpoison(&self.breakers);
                         if let Some(cb) = breakers.get(&kind) {
@@ -407,6 +436,7 @@ fn finalize_outcome(
             JevOperation::RouteSkills
                 | JevOperation::RouteModel
                 | JevOperation::RouteWorker
+                | JevOperation::RouteIntent
                 | JevOperation::PruneContext
         ) {
             verdict = JevGateVerdict::ProposalOnly;

@@ -90,6 +90,8 @@ pub enum JevOperation {
     RouteModel,
     /// Which bot of a hosted team takes a request or a planned item.
     RouteWorker,
+    /// Classify a prompt into a capability for the dedicated agent orchestration layer.
+    RouteIntent,
     Rerank,
     PruneContext,
     EvaluateRun,
@@ -107,6 +109,7 @@ impl JevOperation {
             Self::RouteSkills => "route-skills",
             Self::RouteModel => "route-model",
             Self::RouteWorker => "route-worker",
+            Self::RouteIntent => "route-intent",
             Self::Rerank => "rerank",
             Self::PruneContext => "prune-context",
             Self::EvaluateRun => "evaluate-run",
@@ -131,6 +134,7 @@ impl JevOperation {
             "route-skills" => Some(Self::RouteSkills),
             "route-model" => Some(Self::RouteModel),
             "route-worker" => Some(Self::RouteWorker),
+            "route-intent" => Some(Self::RouteIntent),
             "rerank" => Some(Self::Rerank),
             "prune-context" => Some(Self::PruneContext),
             "evaluate-run" => Some(Self::EvaluateRun),

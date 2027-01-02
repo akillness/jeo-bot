@@ -1,0 +1,74 @@
+-- SPDX-License-Identifier: MIT
+-- Specification for jeo-bot promotion_gate_fsm (mirrors crates/jeo-bot-policy/src/promotion_gate.rs & capability_token.rs)
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, cond, eqb, false, ltb, true
+from Rattle.promotion_gate_fsm.types use Done, Failed, Killed, Queued, Running, SubagentRunState, WaitingConfirm
+
+abbrev pub min_promotion_sessions : ℕ
+min_promotion_sessions = 2
+
+abbrev pub min_promotion_bots : ℕ
+min_promotion_bots = 2
+
+abbrev pub min_promotion_confidence_bps : ℕ
+min_promotion_confidence_bps = 8000
+
+abbrev pub default_subagent_step_budget : ℕ
+default_subagent_step_budget = 16
+
+abbrev pub max_subagent_step_budget : ℕ
+max_subagent_step_budget = 32
+
+abbrev pub max_concurrent_subagents_per_bot : ℕ
+max_concurrent_subagents_per_bot = 4
+
+abbrev pub default_ephemeral_trace_ttl_days : ℕ
+default_ephemeral_trace_ttl_days = 7
+
+abbrev pub max_capability_token_ttl_secs : ℕ
+max_capability_token_ttl_secs = 900
+
+abbrev pub max_capability_actions : ℕ
+max_capability_actions = 32
+
+abbrev pub max_capability_paths : ℕ
+max_capability_paths = 32
+
+abbrev pub clamp_subagent_step_budget_spec : ℕ → ℕ
+clamp_subagent_step_budget_spec requested =
+  cond (eqb requested 0)
+    default_subagent_step_budget
+    (cond (ltb max_subagent_step_budget requested)
+      max_subagent_step_budget
+      requested)
+
+abbrev pub available_subagent_slots_spec : ℕ → ℕ
+available_subagent_slots_spec active =
+  cond (ltb active max_concurrent_subagents_per_bot)
+    (max_concurrent_subagents_per_bot - active)
+    0
+
+abbrev pub is_valid_capability_ttl_spec : ℕ → ℕ → Bool
+is_valid_capability_ttl_spec issued_at expires_at =
+  cond (ltb issued_at expires_at)
+    (cond (ltb max_capability_token_ttl_secs (expires_at - issued_at)) false true)
+    false
+
+abbrev pub is_lease_epoch_fenced_spec : ℕ → ℕ → Bool
+is_lease_epoch_fenced_spec token_epoch current_epoch =
+  cond (ltb 0 token_epoch) (eqb token_epoch current_epoch) false
+
+abbrev pub can_subagent_transition_spec : SubagentRunState → SubagentRunState → Bool
+can_subagent_transition_spec Queued Running = true
+can_subagent_transition_spec Queued Failed = true
+can_subagent_transition_spec Queued Killed = true
+can_subagent_transition_spec Running WaitingConfirm = true
+can_subagent_transition_spec Running Done = true
+can_subagent_transition_spec Running Failed = true
+can_subagent_transition_spec Running Killed = true
+can_subagent_transition_spec WaitingConfirm Running = true
+can_subagent_transition_spec WaitingConfirm Done = true
+can_subagent_transition_spec WaitingConfirm Failed = true
+can_subagent_transition_spec WaitingConfirm Killed = true
+can_subagent_transition_spec _ _ = false

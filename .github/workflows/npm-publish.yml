@@ -149,7 +149,7 @@ jobs:
           npm test
 
   build-macos:
-    name: Build macOS (arm64, x64, .pkg)
+    name: Build macOS (arm64, x64, .pkg, smoke test)
     needs: plan
     runs-on: macos-15
     timeout-minutes: 35
@@ -218,6 +218,47 @@ jobs:
           xcrun notarytool submit dist/jeobts-macos.pkg --wait \
             --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"
           xcrun stapler staple dist/jeobts-macos.pkg
+
+      - name: Remove signing keychain
+        if: ${{ always() && !inputs.dry_run && env.SIGN == 'true' }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          [ -f "$keychain" ] && security delete-keychain "$keychain" || true
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+          no-cache: true
+
+      - name: Smoke test (install script, bun add -g, .pkg)
+        env:
+          EXPECTED: JeoBts v${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          smoke_dir=$(mktemp -d)
+          npm_cache=$(mktemp -d)
+          trap 'rm -rf "$smoke_dir" "$npm_cache" bin/native-manifest.json' EXIT
+
+          cp dist/* "$smoke_dir/"
+          node scripts/write-native-manifest.mjs "$smoke_dir" --allow-missing
+          node packaging/render-install-scripts.mjs "$smoke_dir"
+          npm_config_cache="$npm_cache" npm pack --pack-destination "$smoke_dir"
+          node scripts/write-native-manifest.mjs "$smoke_dir" --sums-only
+
+          SUMS_SHA256=$(shasum -a 256 "$smoke_dir/SHA256SUMS" | cut -d ' ' -f 1)
+          SUMS_SHA256="$SUMS_SHA256" node packaging/smoke-test.mjs "$smoke_dir"
+
+          sudo installer -pkg dist/jeobts-macos.pkg -target /
+          test "$(/usr/local/bin/jeobts --version)" = "$EXPECTED"
+          test "$(arch -x86_64 /usr/local/bin/jbs --version)" = "$EXPECTED" # the Intel half, with Rosetta
+          test -z "$(find /usr/local/bin -name '._j*')"
 
       - name: Upload build
         uses: actions/upload-artifact@v7
@@ -499,7 +540,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-latest, windows-11-arm]
+        # macOS smoke testing runs inside build-macos so a release acquires macos-15 only once.
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-latest, windows-11-arm]
     env:
       EXPECTED: JeoBts v${{ needs.plan.outputs.version }}
       SUMS_SHA256: ${{ needs.assemble.outputs.sums_sha256 }}
@@ -539,15 +581,6 @@ jobs:
           test "$(/usr/bin/jeobts --version)" = "$EXPECTED"
           tar -xzf "dist/jeobts-linux-$arch.tar.gz" -C "$RUNNER_TEMP" --strip-components=1
           test "$("$RUNNER_TEMP/jbs" --version)" = "$EXPECTED"
-
-      - name: Install the .pkg
-        if: ${{ runner.os == 'macOS' }}
-        run: |
-          set -euo pipefail
-          sudo installer -pkg dist/jeobts-macos.pkg -target /
-          test "$(/usr/local/bin/jeobts --version)" = "$EXPECTED"
-          test "$(arch -x86_64 /usr/local/bin/jbs --version)" = "$EXPECTED" # the Intel half, with Rosetta
-          test -z "$(find /usr/local/bin -name '._j*')"
 
       - name: Install and uninstall with the Windows installer
         if: ${{ runner.os == 'Windows' }}

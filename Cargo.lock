@@ -698,6 +698,7 @@ dependencies = [
  "jeo-bot-jev",
  "jeo-bot-kg",
  "jeo-bot-orch",
+ "jeo-bot-plugins",
  "jeo-bot-policy",
  "jeo-bot-store",
  "jeo-bot-types",
@@ -754,6 +755,19 @@ dependencies = [
  "ed25519-dalek",
  "jeo-bot-ai",
  "jeo-bot-bots",
+ "jeo-bot-plugins",
+ "jeo-bot-policy",
+ "jeo-bot-store",
+ "jeo-bot-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "jeo-bot-plugins"
+version = "0.0.6"
+dependencies = [
  "jeo-bot-policy",
  "jeo-bot-store",
  "jeo-bot-types",

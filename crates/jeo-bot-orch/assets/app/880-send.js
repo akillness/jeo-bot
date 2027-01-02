@@ -316,6 +316,11 @@
           if (slashIdx > 0) codePayload.model = rest.slice(slashIdx + 1);
         }
         res = await apiFetch("/api/ui/code", { method: "POST", body: codePayload });
+      } else if (!mine.post && !mine.team && !mine.files && !mine.ask && /(투두|할\s?일|\btodos?\b|스케줄|예약|매일|매주|\bschedule\b|\bcron\b|mcp\s*도구|\bmcp\b|워크스페이스\s*파일|브라우저|\bbrowser\b|화면\s*조작)/i.test(prompt)) {
+        const dispatchPayload = { bot: bot.slug, prompt: prompt, dry_run: dryRun };
+        if (activeSess) dispatchPayload.session_id = activeSess.id;
+        setMascot("thinking", t("mascotRouting"), null);
+        res = await apiFetch("/api/ui/agent/dispatch", { method: "POST", body: dispatchPayload });
       } else {
         const payload = { bot: bot.slug, prompt: prompt, dry_run: dryRun };
         if (activeSess) payload.session_id = activeSess.id;
@@ -359,6 +364,9 @@
     if (mine.post) {
       showToast(t(result.dry_run ? "channelToastDry" : "sessionToastDispatched"), result.dry_run ? "warn" : "success");
       loadOrch({ force: true });
+    } else if (data.run_id && data.initial_intent) {
+      setMascot("thinking", t("mascotRouting"), { kind: "agent", id: data.run_id });
+      window.setTimeout(loadTodos, 600);
     } else if (data.run) {
       keepRun(data.run);
     } else if (data.task) {

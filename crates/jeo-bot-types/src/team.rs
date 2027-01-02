@@ -852,6 +852,12 @@ pub struct TeamJevStatus {
     pub tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub busy: bool,
+    #[serde(default)]
+    pub shed_count: u64,
+    #[serde(default)]
+    pub unreachable_count: u64,
 }
 
 /// How JEV and the word rules compare. Agreement is not accuracy: only items the owner

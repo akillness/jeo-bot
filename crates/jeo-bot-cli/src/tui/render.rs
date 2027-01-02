@@ -328,12 +328,27 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             row(truncate_width(&mode, room), counts(), None)
         });
 
+    let mascot_glyph = if app.counts.needs_confirm > 0 {
+        ("🦞 !", Color::Yellow)
+    } else if app.counts.running > 0 {
+        ("🦞 ⠋", Color::LightRed)
+    } else if app.counts.failed > 0 {
+        ("🦞 ×", Color::Red)
+    } else {
+        ("🦞 ●", Color::LightRed)
+    };
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::DarkGray))
         .title_top(Line::from(vec![
             Span::styled(" JeoBts ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("{} ", mascot_glyph.0),
+                Style::default()
+                    .fg(mascot_glyph.1)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 format!("({}) ", app.thinking_source),
                 Style::default().fg(Color::DarkGray),
@@ -823,10 +838,10 @@ fn draw_tasks_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         filter_spans.push(Span::raw(" "));
     }
     let hint = match (app.lang, compact) {
-        (TuiLang::Ko, true) => "[f]필터 [1-3]승인 [x]취소 [r]갱신",
-        (TuiLang::Ko, false) => "[f] 필터  [1/2/3] 답하기  [x] 취소  [r] 새로고침",
-        (TuiLang::En, true) => "[f]Filter [1-3]OK [x]Cancel [r]Ref",
-        (TuiLang::En, false) => "[f] Filter  [1/2/3] Answer  [x] Cancel  [r] Refresh",
+        (TuiLang::Ko, true) => "[r]갱신 [F]대체 [s]스킵 [p]정지 [x]취소",
+        (TuiLang::Ko, false) => "[f]필터 [1-3]승인 [r]재시도 [F]대체 [s]건너뜀 [p]일시정지 [x]취소",
+        (TuiLang::En, true) => "[r]Retry [F]Fall [s]Skip [p]Pause [x]Cancel [f]Flt",
+        (TuiLang::En, false) => "[f]Filter [1-3]OK [r]Retry [F]Fallback [s]Skip [p]Pause [x]Cancel",
     };
     filter_spans.push(Span::styled(hint, Style::default().fg(Color::DarkGray)));
     let filter_bar = Paragraph::new(Line::from(filter_spans)).block(
@@ -1020,6 +1035,57 @@ fn draw_skills_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         )));
     }
 
+    if !app.bot_skills_v2.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            if app.lang == TuiLang::Ko {
+                format!("설치된 스킬 v2 ({})", app.bot_skills_v2.len())
+            } else {
+                format!("Installed v2 skills ({})", app.bot_skills_v2.len())
+            },
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+        let max_w = area.width.saturating_sub(4) as usize;
+        for sk in &app.bot_skills_v2 {
+            let st = if sk.enabled {
+                app.lang.pick("on", "켜짐")
+            } else {
+                app.lang.pick("off", "꺼짐")
+            };
+            let row = format!(
+                "  {} [{}] {} ({})",
+                sanitize_tui_text(&sk.slug),
+                st,
+                sanitize_tui_text(&sk.source_kind),
+                sanitize_tui_text(&sk.lint_status)
+            );
+            lines.push(Line::from(truncate_width(&row, max_w)));
+        }
+    }
+
+    if !app.plugins_v2.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            if app.lang == TuiLang::Ko {
+                format!("플러그인 ({})", app.plugins_v2.len())
+            } else {
+                format!("Plugins ({})", app.plugins_v2.len())
+            },
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+        let max_w = area.width.saturating_sub(4) as usize;
+        for plg in &app.plugins_v2 {
+            let row = format!(
+                "  {} v{} [{}] {}",
+                sanitize_tui_text(&plg.slug),
+                sanitize_tui_text(&plg.version),
+                sanitize_tui_text(&plg.state),
+                if plg.enabled { "on" } else { "off" }
+            );
+            lines.push(Line::from(truncate_width(&row, max_w)));
+        }
+    }
+
     let scroll_y = scroll_offset_for_row(selected_line, area.height.saturating_sub(2), lines.len());
     frame.render_widget(
         Paragraph::new(lines).scroll((scroll_y, 0)).block(block),
@@ -1145,6 +1211,34 @@ fn draw_ontology_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 Style::default()
             },
         )));
+    }
+
+    if !app.bot_skills_v2.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            if app.lang == TuiLang::Ko {
+                format!("설치된 스킬 v2 ({})", app.bot_skills_v2.len())
+            } else {
+                format!("Installed v2 skills ({})", app.bot_skills_v2.len())
+            },
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+        let max_w = area.width.saturating_sub(4) as usize;
+        for sk in &app.bot_skills_v2 {
+            let st = if sk.enabled {
+                app.lang.pick("on", "켜짐")
+            } else {
+                app.lang.pick("off", "꺼짐")
+            };
+            let row = format!(
+                "  {} [{}] {} ({})",
+                sanitize_tui_text(&sk.slug),
+                st,
+                sanitize_tui_text(&sk.source_kind),
+                sanitize_tui_text(&sk.lint_status)
+            );
+            lines.push(Line::from(truncate_width(&row, max_w)));
+        }
     }
 
     let scroll_y = scroll_offset_for_row(selected_line, area.height.saturating_sub(2), lines.len());
@@ -1420,25 +1514,40 @@ fn draw_cua_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         return;
     };
     let c = &ov.cua;
-    let state_txt = if c.enabled {
-        app.lang.pick(
-            "On. Every request passes the risk rules, the guard against repeating and the receipt log. This version has no driver, so nothing is clicked.",
-            "켜짐. 모든 요청은 위험 규칙, 반복 방지, 영수증 기록을 거칩니다. 이 버전에는 조작 기능이 없어 실제로 클릭하지는 않습니다.",
+    let drv_txt = if c.driver_available {
+        format!(
+            "{} ({})",
+            if c.driver_name.is_empty() {
+                "BrowserCdpDriver"
+            } else {
+                c.driver_name.as_str()
+            },
+            c.driver_binary.as_deref().unwrap_or("detected")
         )
     } else {
-        app.lang.pick(
-            "Off. Bots cannot use a browser or your screen. This version has no driver for them.",
-            "꺼짐. 봇은 브라우저나 화면을 쓸 수 없습니다. 이 버전에는 조작 기능이 없습니다.",
-        )
+        app.lang
+            .pick(
+                "BrowserCdpDriver (no browser binary)",
+                "BrowserCdpDriver (브라우저 없음)",
+            )
+            .to_string()
+    };
+    let state_txt = if c.enabled {
+        app.lang
+            .pick(format!("ON · {drv_txt}"), format!("켜짐 · {drv_txt}"))
+    } else {
+        app.lang
+            .pick(format!("OFF · {drv_txt}"), format!("꺼짐 · {drv_txt}"))
     };
     let cov = c
         .receipt_coverage_pct
         .map(|p| format!("{p}%"))
         .unwrap_or_else(|| "—".to_string());
     let (allowed, refused, asked) = (c.allowed_count, c.denied_count, c.needs_confirm_count);
+    let max_w = area.width.saturating_sub(4) as usize;
     let mut lines = vec![
         Line::from(Span::styled(
-            state_txt,
+            truncate_width(&state_txt, max_w),
             Style::default()
                 .fg(if c.enabled {
                     Color::Green
@@ -1461,13 +1570,30 @@ fn draw_cua_view(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             format!("Allowed {allowed} · Refused {refused} · Asked you first {asked} · With a receipt {cov}"),
             format!("허용 {allowed} · 거절 {refused} · 먼저 물어봄 {asked} · 영수증이 있는 요청 {cov}"),
         )),
+        Line::from(app.lang.pick(
+            format!(
+                "Sandbox: {}",
+                if app.sandbox_summary.is_empty() {
+                    "observe"
+                } else {
+                    app.sandbox_summary.as_str()
+                }
+            ),
+            format!(
+                "샌드박스: {}",
+                if app.sandbox_summary.is_empty() {
+                    "observe"
+                } else {
+                    app.sandbox_summary.as_str()
+                }
+            ),
+        )),
         Line::from(""),
         Line::from(Span::styled(
             app.lang.pick("Refused lately, and receipts", "최근 거절과 영수증"),
             Style::default().add_modifier(Modifier::BOLD),
         )),
     ];
-    let max_w = area.width.saturating_sub(4) as usize;
     for entry in c.recent_denials.iter().take(6) {
         let s = serde_json::to_string(entry).unwrap_or_default();
         lines.push(Line::from(Span::styled(

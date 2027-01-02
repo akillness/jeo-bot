@@ -767,6 +767,7 @@ const COMMANDS: &[Command] = &[
             "--port <n>  Its port (4789)",
             "--lines <n>  How many lines of the log (100)",
             "--dry-run  Show what would be written or run",
+            "--json  Output status as JSON",
         ]],
     ),
     command(

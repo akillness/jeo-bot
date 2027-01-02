@@ -1,0 +1,87 @@
+-- SPDX-License-Identifier: MIT
+-- Specification for jeo-bot verified_skill_fsm (mirrors crates/jeo-bot-policy/src/verified_skill_contract.rs)
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, cond, false, ltb, true
+from Rattle.verified_skill_fsm.types use Active, CentralVerified, Drafted, NeedsConfirm, Quarantined, Replaying, Retired, VerifiedSkillState
+
+abbrev pub min_bot_local_active_turns : ℕ
+min_bot_local_active_turns = 5
+
+abbrev pub max_bot_local_quality_failure_bps : ℕ
+max_bot_local_quality_failure_bps = 1500
+
+abbrev pub min_contract_eval_cases : ℕ
+min_contract_eval_cases = 3
+
+abbrev pub max_contract_draft_revisions : ℕ
+max_contract_draft_revisions = 3
+
+abbrev pub contract_overlap_warn_bps : ℕ
+contract_overlap_warn_bps = 5000
+
+abbrev pub contract_overlap_hard_reject_bps : ℕ
+contract_overlap_hard_reject_bps = 7500
+
+abbrev pub contract_stale_idle_days : ℕ
+contract_stale_idle_days = 30
+
+abbrev pub contract_stale_decay_milli : ℕ
+contract_stale_decay_milli = 500
+
+abbrev pub contract_high_failure_rate_bps : ℕ
+contract_high_failure_rate_bps = 6000
+
+abbrev pub min_debt_failure_sample : ℕ
+min_debt_failure_sample = 5
+
+abbrev pub contract_cooldown_days : ℕ
+contract_cooldown_days = 14
+
+abbrev pub is_terminal_verified_skill_state_spec : VerifiedSkillState → Bool
+is_terminal_verified_skill_state_spec Retired = true
+is_terminal_verified_skill_state_spec _ = false
+
+abbrev pub can_verified_skill_transition_spec : VerifiedSkillState → VerifiedSkillState → Bool
+can_verified_skill_transition_spec Drafted Replaying = true
+can_verified_skill_transition_spec Drafted Quarantined = true
+can_verified_skill_transition_spec Drafted Retired = true
+can_verified_skill_transition_spec Replaying NeedsConfirm = true
+can_verified_skill_transition_spec Replaying Drafted = true
+can_verified_skill_transition_spec Replaying Quarantined = true
+can_verified_skill_transition_spec Replaying Retired = true
+can_verified_skill_transition_spec NeedsConfirm Active = true
+can_verified_skill_transition_spec NeedsConfirm Drafted = true
+can_verified_skill_transition_spec NeedsConfirm Quarantined = true
+can_verified_skill_transition_spec NeedsConfirm Retired = true
+can_verified_skill_transition_spec Active CentralVerified = true
+can_verified_skill_transition_spec Active Quarantined = true
+can_verified_skill_transition_spec Active Retired = true
+can_verified_skill_transition_spec CentralVerified Quarantined = true
+can_verified_skill_transition_spec CentralVerified Retired = true
+can_verified_skill_transition_spec Quarantined Drafted = true
+can_verified_skill_transition_spec Quarantined Active = true
+can_verified_skill_transition_spec Quarantined Retired = true
+can_verified_skill_transition_spec _ _ = false
+
+abbrev pub can_promote_verified_skill_to_central_spec : ℕ → ℕ → Bool → Bool → Bool
+can_promote_verified_skill_to_central_spec active_turns quality_failure_rate_bps portability_replay_ok owner_confirmed =
+  cond (ltb active_turns min_bot_local_active_turns)
+    false
+    (cond (ltb quality_failure_rate_bps max_bot_local_quality_failure_bps)
+      (cond portability_replay_ok owner_confirmed false)
+      false)
+
+abbrev pub should_quarantine_for_skill_debt_spec : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+should_quarantine_for_skill_debt_spec overlap_bps idle_days decayed_score_milli quality_sample_count quality_failure_rate_bps =
+  cond (ltb overlap_bps contract_overlap_hard_reject_bps)
+    (cond (ltb idle_days contract_stale_idle_days)
+      (cond (ltb quality_sample_count min_debt_failure_sample)
+        false
+        (cond (ltb quality_failure_rate_bps contract_high_failure_rate_bps) false true))
+      (cond (ltb decayed_score_milli contract_stale_decay_milli)
+        true
+        (cond (ltb quality_sample_count min_debt_failure_sample)
+          false
+          (cond (ltb quality_failure_rate_bps contract_high_failure_rate_bps) false true))))
+    true

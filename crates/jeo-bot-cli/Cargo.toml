@@ -25,6 +25,7 @@ jeo-bot-bots.workspace = true
 jeo-bot-jev.workspace = true
 jeo-bot-kg.workspace = true
 jeo-bot-orch.workspace = true
+jeo-bot-plugins.workspace = true
 jeo-bot-policy.workspace = true
 jeo-bot-store.workspace = true
 jeo-bot-types.workspace = true

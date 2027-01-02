@@ -367,6 +367,7 @@
     sessionDrafts: Object.create(null),
     pendingConfirmKey: null,
     tasksById: new Map(),
+    todos: [],
     goneBots: new Set(),
     taskEventsById: new Map(),
     counts: { queued: 0, running: 0, needs_confirm: 0, done: 0, failed: 0, cancelled: 0 },

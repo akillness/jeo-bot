@@ -21,7 +21,7 @@ use jeo_bot_kg::{
 use jeo_bot_policy::{
     can_activate_from_confirm, can_permanently_retire, redact_secrets_and_pii,
     sanitize_for_storage_and_display, strip_url_credentials_and_query, ConfirmIntent, SkillOrigin,
-    SkillState, JEV_BULKHEAD_WAIT_MS, MIN_QUARANTINE_GRACE_DAYS,
+    SkillState, MIN_QUARANTINE_GRACE_DAYS,
 };
 use jeo_bot_store::CrossProcessTurnGuard;
 use jeo_bot_types::{CuaConfigFile, JevConfigFile, JevRuntimeMode};
@@ -128,7 +128,7 @@ pub(crate) struct JevRuntimeHub {
 impl JevRuntimeHub {
     fn new() -> Self {
         Self {
-            bulkhead: PriorityBulkhead::new(Duration::from_millis(JEV_BULKHEAD_WAIT_MS)),
+            bulkhead: PriorityBulkhead::multi_slot(jeo_bot_jev::JEV_MULTI_SLOT_DEFAULT),
             active_interactive_turns: Arc::new(AtomicUsize::new(0)),
             p2_completed: AtomicU64::new(0),
             p2_yielded: AtomicU64::new(0),
@@ -177,8 +177,16 @@ pub struct JevOverviewView {
     pub bge_reranker_url: String,
     pub config_error: Option<String>,
     pub bulkhead_in_flight: bool,
+    #[serde(default)]
+    pub bulkhead_in_flight_count: usize,
+    #[serde(default)]
+    pub bulkhead_max_in_flight: usize,
     pub bulkhead_high_waiters: usize,
     pub bulkhead_wait_cap_ms: u64,
+    #[serde(default)]
+    pub shed_count: u64,
+    #[serde(default)]
+    pub unreachable_count: u64,
     pub cache_entries: usize,
     pub breakers: Vec<JevBreakerSnapshot>,
     pub recent_decisions: Vec<JevDecisionTraceEntry>,
@@ -257,6 +265,14 @@ pub struct CuaStatusView {
     pub needs_confirm_count: u64,
     pub recent_receipts: Vec<Value>,
     pub recent_denials: Vec<Value>,
+    #[serde(default)]
+    pub driver_available: bool,
+    #[serde(default)]
+    pub driver_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_binary: Option<String>,
+    #[serde(default)]
+    pub policy_guardrails: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1186,6 +1202,7 @@ impl BotOrchestrator {
         } else {
             Some(((receipt_count * 100) / evaluated_count).min(100) as u8)
         };
+        let drv = jeo_bot_agent::BrowserCdpDriver::detect_status();
         Ok(CuaStatusView {
             enabled: cua_cfg.enabled,
             allowed_actions: cua_cfg.allowed_actions,
@@ -1203,6 +1220,10 @@ impl BotOrchestrator {
             needs_confirm_count,
             recent_receipts,
             recent_denials,
+            driver_available: drv.available,
+            driver_name: drv.driver_name,
+            driver_binary: drv.binary_name,
+            policy_guardrails: drv.policy_guardrails,
         })
     }
 
@@ -1226,7 +1247,7 @@ impl BotOrchestrator {
             ),
         };
         let hub = self.runtime_hub();
-        let router_snap = hub
+        let shared_snap = hub
             .shared_router
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1238,7 +1259,19 @@ impl BotOrchestrator {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
             });
+        let team_snap = hub
+            .team
+            .router
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, r)| r.status_snapshot());
         let (bulkhead_in_flight, bulkhead_high_waiters) = hub.bulkhead.active_and_queued();
+        let bulkhead_in_flight_count = hub.bulkhead.in_flight_count();
+        let bulkhead_max_in_flight = hub.bulkhead.max_in_flight();
+        let shed_count = hub.bulkhead.shed_count();
+        let unreachable_count = shared_snap.as_ref().map_or(0, |s| s.unreachable_count)
+            + team_snap.as_ref().map_or(0, |s| s.unreachable_count);
         let ext_active = self.home.count_active_cross_process_turns();
         let deferred_len = hub
             .p2_deferred
@@ -1451,10 +1484,29 @@ impl BotOrchestrator {
             ((rtk_omit.saturating_mul(100)) / rtk_orig).min(100) as u8
         };
         let cua = self.evolve_cua_status(effective_bot.as_deref(), 40)?;
-        let (cache_entries, breakers, recent_decisions) = match router_snap {
-            Some(s) => (s.cache_entries, s.breakers, s.recent_decisions),
-            None => (0, Vec::new(), Vec::new()),
-        };
+        let mut cache_entries = 0usize;
+        let mut breakers_map: BTreeMap<String, JevBreakerSnapshot> = BTreeMap::new();
+        let mut recent_decisions: Vec<JevDecisionTraceEntry> = Vec::new();
+        for snap in [shared_snap, team_snap].into_iter().flatten() {
+            cache_entries = cache_entries.saturating_add(snap.cache_entries);
+            for b in snap.breakers {
+                breakers_map
+                    .entry(b.backend.clone())
+                    .and_modify(|cur| {
+                        if b.state == "open" || (b.state == "half_open" && cur.state == "closed") {
+                            cur.state = b.state.clone();
+                        }
+                        cur.consecutive_failures =
+                            cur.consecutive_failures.max(b.consecutive_failures);
+                        cur.backoff_step = cur.backoff_step.max(b.backoff_step);
+                    })
+                    .or_insert(b);
+            }
+            recent_decisions.extend(snap.recent_decisions);
+        }
+        recent_decisions.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        recent_decisions.truncate(jeo_bot_jev::JEV_DECISION_TRACE_CAP);
+        let breakers: Vec<JevBreakerSnapshot> = breakers_map.into_values().collect();
 
         Ok(EvolveOverview {
             bot: effective_bot.clone(),
@@ -1466,8 +1518,12 @@ impl BotOrchestrator {
                 bge_reranker_url: strip_url_credentials_and_query(&jev_cfg.bge_reranker_url),
                 config_error: jev_config_error,
                 bulkhead_in_flight,
+                bulkhead_in_flight_count,
+                bulkhead_max_in_flight,
                 bulkhead_high_waiters,
                 bulkhead_wait_cap_ms: hub.bulkhead.wait_cap().as_millis() as u64,
+                shed_count,
+                unreachable_count,
                 cache_entries,
                 breakers,
                 recent_decisions,
@@ -2027,10 +2083,13 @@ mod tests {
         );
 
         // 2. Shed fails closed with Receipt v2.
-        let held = hub
-            .bulkhead
-            .try_acquire(JevPriorityLane::P0, Instant::now() + Duration::from_secs(1))
-            .unwrap();
+        let held: Vec<_> = (0..hub.bulkhead.max_in_flight())
+            .map(|_| {
+                hub.bulkhead
+                    .try_acquire(JevPriorityLane::P0, Instant::now() + Duration::from_secs(1))
+                    .unwrap()
+            })
+            .collect();
         let v_shed = orch
             .evaluate_cua_action_gated_with_router(
                 "cua-bot",
@@ -2645,6 +2704,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn n4_n5_gate_tool_tail_reject_and_receipt_persist_fail_closed() {
         use std::os::unix::fs::PermissionsExt;

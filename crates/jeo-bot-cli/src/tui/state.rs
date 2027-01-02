@@ -550,6 +550,10 @@ pub enum TuiAction {
     CancelTask {
         task_id: u64,
     },
+    SteerTask {
+        task_id: u64,
+        command: jeo_bot_bots::SteerCommand,
+    },
     /// `/team` and what follows it.
     Team {
         arg: String,
@@ -646,6 +650,11 @@ impl fmt::Debug for TuiAction {
             Self::CancelTask { task_id } => f
                 .debug_struct("CancelTask")
                 .field("task_id", task_id)
+                .finish(),
+            Self::SteerTask { task_id, command } => f
+                .debug_struct("SteerTask")
+                .field("task_id", task_id)
+                .field("action", &command.action_name())
                 .finish(),
             Self::Team { arg } => f.debug_struct("Team").field("arg", arg).finish(),
             Self::SetMode(m) => f.debug_tuple("SetMode").field(m).finish(),
@@ -780,6 +789,9 @@ pub struct TuiApp {
     pub agents_snapshot: Option<LoginRouterSnapshot>,
     pub api_providers: Vec<ApiProviderStatus>,
     pub evolve_overview: Option<EvolveOverview>,
+    pub bot_skills_v2: Vec<jeo_bot_store::BotSkillV2Record>,
+    pub plugins_v2: Vec<jeo_bot_store::PluginV2Record>,
+    pub sandbox_summary: String,
     pub active_view: TuiView,
     pub lang: TuiLang,
     pub task_filter: TaskFilter,
@@ -855,6 +867,9 @@ impl TuiApp {
             agents_snapshot: None,
             api_providers: Vec::new(),
             evolve_overview: None,
+            bot_skills_v2: Vec::new(),
+            plugins_v2: Vec::new(),
+            sandbox_summary: String::new(),
             active_view: TuiView::Chat,
             lang: TuiLang::En,
             task_filter: TaskFilter::All,
@@ -1866,7 +1881,7 @@ impl TuiApp {
 
     fn handle_tasks_view_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
         match key.code {
-            KeyCode::Char('f' | 'F') => {
+            KeyCode::Char('f') => {
                 self.task_filter = self.task_filter.next();
                 (self.tasks_view_idx, self.tasks_view_moved) = (0, false);
                 self.confirm_cursor = 0;
@@ -1907,7 +1922,55 @@ impl TuiApp {
                     }
                 }
             }
+            KeyCode::Char('F') => {
+                if let Some(task) = self.selected_task() {
+                    if task.state == TaskState::Failed {
+                        return vec![TuiAction::SteerTask {
+                            task_id: task.id,
+                            command: jeo_bot_bots::SteerCommand::FallbackModel {
+                                provider: None,
+                                model: None,
+                            },
+                        }];
+                    }
+                }
+            }
+            KeyCode::Char('s' | 'S') => {
+                if let Some(task) = self.selected_task() {
+                    if matches!(task.state, TaskState::Failed | TaskState::NeedsConfirm) {
+                        return vec![TuiAction::SteerTask {
+                            task_id: task.id,
+                            command: jeo_bot_bots::SteerCommand::SkipStep,
+                        }];
+                    }
+                }
+            }
+            KeyCode::Char('p' | 'P') => {
+                if let Some(task) = self.selected_task() {
+                    let cmd = if matches!(task.state, TaskState::Queued | TaskState::Running) {
+                        Some(jeo_bot_bots::SteerCommand::Pause)
+                    } else if task.state == TaskState::NeedsConfirm {
+                        Some(jeo_bot_bots::SteerCommand::Resume)
+                    } else {
+                        None
+                    };
+                    if let Some(command) = cmd {
+                        return vec![TuiAction::SteerTask {
+                            task_id: task.id,
+                            command,
+                        }];
+                    }
+                }
+            }
             KeyCode::Char('r' | 'R') => {
+                if let Some(task) = self.selected_task() {
+                    if task.state == TaskState::Failed {
+                        return vec![TuiAction::SteerTask {
+                            task_id: task.id,
+                            command: jeo_bot_bots::SteerCommand::Retry,
+                        }];
+                    }
+                }
                 return vec![TuiAction::RefreshTasks];
             }
             _ => {}

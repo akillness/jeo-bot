@@ -8,6 +8,7 @@ use jeo_bot_store::{BotHome, CompleteTaskInput, NewTaskInput};
 use jeo_bot_types::{AgentRole, RequestOrigin, TaskExecutionOptions, ThinkingLevel};
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Output, Stdio};
 
@@ -163,6 +164,7 @@ fn a_chat_that_follows_a_channel_task_says_whose_words_it_has() {
     let codex = jbs.base.join("bin").join("codex");
     let script = "#!/bin/sh\n[ \"$1\" = login ] && echo 'Logged in using ChatGPT' && exit 0\n[ \"$1\" = --version ] && echo 'codex 1.0' && exit 0\ncat >> \"$HOME/../asked\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && echo 'Yes.' > \"$2\"; shift; done\n";
     fs::write(&codex, script).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
     fs::create_dir_all(jbs.base.join("user")).unwrap();
     let id = stored(&jbs, "secretary", Some(RequestOrigin::Channel));

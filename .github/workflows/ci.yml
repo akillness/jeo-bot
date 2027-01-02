@@ -79,7 +79,7 @@ jobs:
         run: bun scripts/check-package.mjs
 
       - name: E2E npm CLI test (isolated standalone HOME)
-        run: node --test test/npm-cli.test.mjs test/web-ui-hosting.test.mjs test/page-shell.test.mjs test/page-limits.test.mjs test/page-chat.test.mjs test/page-composer.test.mjs test/page-list.test.mjs test/page-pages.test.mjs test/page-team.test.mjs test/page-phone.test.mjs
+        run: node --test test/npm-cli.test.mjs test/web-ui-hosting.test.mjs test/page-shell.test.mjs test/page-limits.test.mjs test/page-chat.test.mjs test/page-composer.test.mjs test/page-list.test.mjs test/page-pages.test.mjs test/page-team.test.mjs test/page-phone.test.mjs test/page-s4a-intel.test.mjs test/page-s4b-skills.test.mjs test/page-pc-link.test.mjs test/page-s4d-companion.test.mjs
 
       - name: E2E Bun CLI & global install test (isolated BUN_INSTALL)
         run: node --test test/bun-cli.test.mjs
@@ -158,7 +158,7 @@ jobs:
           node-version: "22"
 
       - name: Pairing code and offline shell
-        run: node --test test/web-ui-hosting.test.mjs test/page-shell.test.mjs test/page-limits.test.mjs test/page-chat.test.mjs test/page-composer.test.mjs test/page-list.test.mjs test/page-pages.test.mjs test/page-team.test.mjs test/page-phone.test.mjs
+        run: node --test test/web-ui-hosting.test.mjs test/page-shell.test.mjs test/page-limits.test.mjs test/page-chat.test.mjs test/page-composer.test.mjs test/page-list.test.mjs test/page-pages.test.mjs test/page-team.test.mjs test/page-phone.test.mjs test/page-s4a-intel.test.mjs test/page-s4b-skills.test.mjs test/page-pc-link.test.mjs test/page-s4d-companion.test.mjs
 
   # Paths, process ending and pipes differ there. The test brings its own stand-in for Tailscale.
   phone-windows:
@@ -175,8 +175,22 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Setup Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Check workspace compiles on Windows
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Test Windows CLI, store, policy, agent and plugin helpers
+        run: cargo test -p jeo-bot-ai -p jeo-bot-store -p jeo-bot-policy -p jeo-bot-agent -p jeo-bot-plugins --lib --locked
+
       - name: Switch phone access on and off
         run: cargo test -p jeo-bot-orch --test phone --locked
+
+      - name: Launcher download and release tooling tests (incl. PowerShell install.ps1)
+        run: npm run test:packaging
 
   verify-macos:
     name: verify (macos-15)
@@ -236,7 +250,7 @@ jobs:
         run: bun scripts/check-package.mjs
 
       - name: E2E npm CLI test (isolated standalone HOME)
-        run: node --test test/npm-cli.test.mjs test/web-ui-hosting.test.mjs test/page-shell.test.mjs test/page-limits.test.mjs test/page-chat.test.mjs test/page-composer.test.mjs test/page-list.test.mjs test/page-pages.test.mjs test/page-team.test.mjs test/page-phone.test.mjs
+        run: node --test test/npm-cli.test.mjs test/web-ui-hosting.test.mjs test/page-shell.test.mjs test/page-limits.test.mjs test/page-chat.test.mjs test/page-composer.test.mjs test/page-list.test.mjs test/page-pages.test.mjs test/page-team.test.mjs test/page-phone.test.mjs test/page-s4a-intel.test.mjs test/page-s4b-skills.test.mjs test/page-pc-link.test.mjs test/page-s4d-companion.test.mjs
 
       - name: E2E Bun CLI & global install test (isolated BUN_INSTALL)
         run: node --test test/bun-cli.test.mjs

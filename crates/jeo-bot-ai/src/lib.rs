@@ -4,7 +4,6 @@ pub mod cli_agents;
 mod control;
 mod history;
 pub mod orca_bridge;
-#[cfg(unix)]
 mod process_tree;
 pub mod router;
 mod toolless;
@@ -70,6 +69,8 @@ pub enum ProviderKind {
     OpenCodeCli,
     #[serde(rename = "pi-cli")]
     PiCli,
+    #[serde(rename = "kimi-cli")]
+    KimiCli,
     OpenAi,
     Gemini,
     OpenRouter,
@@ -93,6 +94,7 @@ impl ProviderKind {
             Self::GeminiCli => "gemini-cli",
             Self::OpenCodeCli => "opencode-cli",
             Self::PiCli => "pi-cli",
+            Self::KimiCli => "kimi-cli",
             Self::OpenAi => "openai",
             Self::Gemini => "gemini",
             Self::OpenRouter => "openrouter",
@@ -112,6 +114,7 @@ impl ProviderKind {
             Self::GeminiCli => Some(CliAgentKind::Gemini),
             Self::OpenCodeCli => Some(CliAgentKind::OpenCode),
             Self::PiCli => Some(CliAgentKind::Pi),
+            Self::KimiCli => Some(CliAgentKind::Kimi),
             _ => None,
         }
     }
@@ -125,6 +128,7 @@ impl ProviderKind {
             CliAgentKind::Gemini => Self::GeminiCli,
             CliAgentKind::OpenCode => Self::OpenCodeCli,
             CliAgentKind::Pi => Self::PiCli,
+            CliAgentKind::Kimi => Self::KimiCli,
         }
     }
 }
@@ -143,6 +147,7 @@ impl FromStr for ProviderKind {
             "gemini-cli" | "gemini_cli" => Ok(Self::GeminiCli),
             "opencode" | "opencode-cli" | "opencode_cli" => Ok(Self::OpenCodeCli),
             "pi" | "pi-cli" | "pi_cli" => Ok(Self::PiCli),
+            "kimi" | "kimi-cli" | "kimi_cli" => Ok(Self::KimiCli),
             "openai" | "codex" | "openai-compat" => Ok(Self::OpenAi),
             "gemini" | "google" => Ok(Self::Gemini),
             "openrouter" => Ok(Self::OpenRouter),
@@ -154,7 +159,7 @@ impl FromStr for ProviderKind {
             "router" | "smart-router" | "auto" => Ok(Self::Router),
             other => {
                 let _ = other;
-                Err("unknown provider (expected: mock, anthropic, claude-cli, agy-cli, codex-cli, jeo-cli, gemini-cli, opencode-cli, pi-cli, openai, gemini, openrouter, ollama, llama-cpp, vllm, router)".to_string())
+                Err("unknown provider (expected: mock, anthropic, claude-cli, agy-cli, codex-cli, jeo-cli, gemini-cli, opencode-cli, pi-cli, kimi-cli, openai, gemini, openrouter, ollama, llama-cpp, vllm, router)".to_string())
             }
         }
     }
@@ -1360,6 +1365,8 @@ impl AiRouter {
             ProviderKind::PiCli => {
                 AgentLoginManager::new(self.agent_bins.clone()).execute_chat(CliAgentKind::Pi, req)
             }
+            ProviderKind::KimiCli => AgentLoginManager::new(self.agent_bins.clone())
+                .execute_chat(CliAgentKind::Kimi, req),
             ProviderKind::OpenAi => self.complete_openai(req),
             ProviderKind::Gemini => self.complete_gemini(req),
             ProviderKind::OpenRouter => self.complete_openrouter(req),
@@ -2667,6 +2674,59 @@ pub(crate) fn is_cli_auth_error_raw(raw: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+pub(crate) fn is_timeout_error_message(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("deadline")
+        || lower.contains("os error 10060")
+        || lower.contains("did not properly respond after a period of time")
+}
+
+pub(crate) fn is_io_timeout(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::TimedOut
+        || err.raw_os_error() == Some(10060)
+        || is_timeout_error_message(&err.to_string())
+}
+
+fn error_chain_has_timeout(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+            if is_io_timeout(io_err) {
+                return true;
+            }
+        }
+        cur = e.source();
+    }
+    false
+}
+
+fn classify_transport_err(
+    provider: &'static str,
+    err: &(dyn std::error::Error + 'static),
+    raw: String,
+    key: Option<&str>,
+    timeout_secs: Option<u64>,
+) -> AiError {
+    let is_timeout = is_timeout_error_message(&raw) || error_chain_has_timeout(err);
+    let scrubbed = match key {
+        Some(k) => scrub_key(&raw, k),
+        None => raw,
+    };
+    if is_timeout {
+        AiError::Timeout {
+            provider,
+            timeout_secs: timeout_secs.unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS),
+        }
+    } else {
+        AiError::Http {
+            provider,
+            message: redact_secrets(&scrubbed).text,
+        }
+    }
+}
+
 fn map_ureq_err(
     provider: &'static str,
     err: ureq::Error,
@@ -2697,26 +2757,7 @@ fn map_ureq_err(
             }
         }
         ureq::Error::Transport(tr) => {
-            let raw = tr.to_string();
-            let lower = raw.to_ascii_lowercase();
-            let scrubbed = match key {
-                Some(k) => scrub_key(&raw, k),
-                None => raw,
-            };
-            if lower.contains("timed out")
-                || lower.contains("timeout")
-                || lower.contains("deadline")
-            {
-                AiError::Timeout {
-                    provider,
-                    timeout_secs: timeout_secs.unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS),
-                }
-            } else {
-                AiError::Http {
-                    provider,
-                    message: redact_secrets(&scrubbed).text,
-                }
-            }
+            classify_transport_err(provider, &tr, tr.to_string(), key, timeout_secs)
         }
     }
 }
@@ -2990,6 +3031,11 @@ impl ChildGuard {
                     let _ = signal_process_group(pid, "KILL");
                     process_tree::kill_all(resolve_kill_bin(), &left);
                 }
+            }
+            #[cfg(windows)]
+            {
+                let pid = child.id();
+                process_tree::kill_tree_windows(pid);
             }
             let _ = child.kill();
             let _ = child.wait();
@@ -4866,7 +4912,7 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
             "OLLAMA_HOST".into(),
             format!("http://127.0.0.1:{closed_port}"),
         );
-        let router_stopped = AiRouter::with_timeout(2)
+        let router_stopped = AiRouter::with_timeout(5)
             .with_test_loopback(true)
             .with_test_env(env_stopped);
         let err_stopped = router_stopped
@@ -4891,7 +4937,7 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
         // 2. Scheme-less OLLAMA_HOST=127.0.0.1:<closed> -> normalized & real error (never Mock!)
         let mut env_schemeless = BTreeMap::new();
         env_schemeless.insert("OLLAMA_HOST".into(), format!("127.0.0.1:{closed_port}"));
-        let router_schemeless = AiRouter::with_timeout(2)
+        let router_schemeless = AiRouter::with_timeout(5)
             .with_test_loopback(true)
             .with_test_env(env_schemeless);
         let err_sl = router_schemeless
@@ -5493,5 +5539,85 @@ printf '{"is_error":false,"result":"DEGRADED_OK"}\n'
         let calls = fs::read_to_string(&count_file).unwrap().lines().count();
         assert_eq!(calls, 1, "must not spawn flag-fallback retry past deadline");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_winsock_10060_transport_maps_to_timeout() {
+        #[derive(Debug)]
+        struct WrapperError {
+            source: std::io::Error,
+        }
+        impl std::fmt::Display for WrapperError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "opaque transport wrapper")
+            }
+        }
+        impl std::error::Error for WrapperError {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.source)
+            }
+        }
+
+        let winsock_msg = "http://127.0.0.1:62865/v1/chat/completions: Network Error: Error encountered in the status line: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond. (os error 10060)".to_string();
+        let plain_io = std::io::Error::other("transport failure");
+        let err = classify_transport_err("openai", &plain_io, winsock_msg, None, Some(2));
+        assert!(
+            matches!(
+                err,
+                AiError::Timeout {
+                    provider: "openai",
+                    timeout_secs: 2
+                }
+            ),
+            "expected Timeout for Winsock 10060, got {err:?}"
+        );
+
+        let wrapped = WrapperError {
+            source: std::io::Error::new(std::io::ErrorKind::TimedOut, "socket read"),
+        };
+        let err_wrapped = classify_transport_err(
+            "openai",
+            &wrapped,
+            "opaque transport wrapper".to_string(),
+            None,
+            Some(3),
+        );
+        assert!(
+            matches!(
+                err_wrapped,
+                AiError::Timeout {
+                    provider: "openai",
+                    timeout_secs: 3
+                }
+            ),
+            "expected Timeout for wrapped io::ErrorKind::TimedOut, got {err_wrapped:?}"
+        );
+
+        assert!(is_io_timeout(&std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out"
+        )));
+        assert!(is_io_timeout(&std::io::Error::other(
+            "socket failed (os error 10060)"
+        )));
+        assert!(!is_io_timeout(&std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused (os error 10061)"
+        )));
+
+        let err_http = classify_transport_err(
+            "openai",
+            &plain_io,
+            "connection refused with key sk-test-secret-value".to_string(),
+            Some("sk-test-secret-value"),
+            Some(2),
+        );
+        match err_http {
+            AiError::Http { provider, message } => {
+                assert_eq!(provider, "openai");
+                assert!(!message.contains("sk-test-secret-value"), "{message}");
+            }
+            other => panic!("expected Http error for non-timeout, got {other:?}"),
+        }
     }
 }

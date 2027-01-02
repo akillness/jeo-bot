@@ -135,6 +135,14 @@
         </div>
 
         <div class="composer-dock">
+          <div id="mascot-dock" class="mascot-dock" data-mascot-state="idle">
+            <img id="mascot-img" class="mascot-img" src="/assets/mascot/mascot-idle.png" alt="" width="40" height="40" decoding="async">
+            <div id="mascot-bubble" class="mascot-bubble" role="button" tabindex="0" aria-expanded="false" aria-controls="mascot-brief-popover">
+              <span id="mascot-line" class="mascot-line"></span>
+              <span id="mascot-actions" class="mascot-actions"></span>
+            </div>
+          </div>
+          <div id="mascot-brief-popover" class="mascot-brief-popover" role="region" hidden></div>
           <div id="waiting-line" class="waiting-line" hidden>
             <span id="waiting-text" class="waiting-text" role="status"></span>
             <button id="waiting-look" class="btn btn-sm btn-confirm" type="button">Look</button>
@@ -348,6 +356,16 @@
           <div id="tasks-confirm-list" class="confirm-list"></div>
         </section>
 
+        <div id="milestones-strip" class="sa-strip"></div>
+
+        <section class="todos-section" aria-labelledby="todos-section-title">
+          <div class="todos-head">
+            <h3 id="todos-section-title" class="section-label">Todos</h3>
+            <span id="todos-section-count" class="badge badge-neutral">0</span>
+          </div>
+          <div id="todos-list" class="todos-list"></div>
+        </section>
+
         <div id="task-list" class="task-rows-list" role="list"></div>
       </section>
 
@@ -418,6 +436,10 @@
             <span id="nav-jev-mode-state" class="settings-state"></span>
           </button>
         </div>
+        <div id="workspaces-drawer" class="sa-drawer"></div>
+        <div id="plugins-sandbox-drawer" class="sa-drawer"></div>
+        <div id="pc-link-panel" class="pcl-panel"></div>
+        <div id="s4d-companion-panel" class="s4d-panel"></div>
         <div class="settings-group">
           <button id="logout-btn" class="settings-row is-logout" type="button">
             <span id="logout-icon" class="nav-item-icon" aria-hidden="true"></span>
@@ -476,12 +498,15 @@
           <button id="channel-create-toggle" class="btn btn-primary btn-sm" type="button" aria-haspopup="dialog">Connect Slack or Discord</button>
         </div>
         <div id="channels-grid" class="stack-lg"></div>
+        <div id="connectors-catalog" class="sa-catalog"></div>
         <div id="ingress-banner" class="glass-card ingress-card"></div>
       </section>
 
       <!-- skills -->
       <section id="view-skills" class="popup-page" hidden>
         <span id="skills-bot-pill" class="meta-pill is-bot" hidden></span>
+        <div id="skills-v2-panel" class="sa-skills-v2"></div>
+        <div id="s4b-skills-panel" class="s4b-panel"></div>
         <div id="skills-content" class="stack-lg"></div>
       </section>
 
@@ -490,6 +515,7 @@
         <span id="ontology-bot-pill" class="meta-pill is-bot" hidden></span>
         <div id="ontology-drift-banner" class="alert-banner is-danger" role="alert" hidden></div>
         <div id="ontology-content" class="stack-lg"></div>
+        <div id="s4a-intel-panel" class="s4a-panel"></div>
       </section>
 
       <!-- screen -->

@@ -2,10 +2,12 @@
 
 #[doc(hidden)]
 pub mod home_proof;
+pub(crate) mod pc_link;
 mod proxy;
 mod proxy_key;
 #[doc(hidden)]
 pub mod qr;
+pub mod sandbox;
 pub mod service;
 #[doc(hidden)]
 pub mod tailscale;
@@ -22,14 +24,16 @@ pub use ui::{
 use jeo_bot_bots::{dispatch_channel_prompt, AskOptions, BotOrchestrator, BotsError, CancelToken};
 use jeo_bot_policy::{
     clean_written_text, constant_time_eq, is_quiet_reply, redact_secrets, run_policy_verification,
-    validate_discord_application_id, validate_discord_interaction_token, verify_discord_signature,
-    verify_slack_signature, MAX_CHANNEL_WEBHOOK_BODY_BYTES, MAX_PROXY_REQUEST_BODY_BYTES,
+    screen_layer1, validate_discord_application_id, validate_discord_interaction_token,
+    verify_discord_signature, verify_slack_signature, MAX_CHANNEL_WEBHOOK_BODY_BYTES,
+    MAX_PROXY_REQUEST_BODY_BYTES,
 };
 use jeo_bot_store::{
     random_hex, write_private_file, BotHome, StateDb, StoreError, CHANNEL_EVENTS_MAX_PER_CHANNEL,
 };
 use jeo_bot_types::{
-    sanitize_agent_text, ChannelConfig, ChannelKind, OrchBackendKind, RequestOrigin,
+    sanitize_agent_text, ChannelConfig, ChannelKind, OrchBackendKind, RequestOrigin, SafetySource,
+    SafetyVerdict,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -501,6 +505,7 @@ struct RuntimeIngressConfig {
     max_conns: usize,
     max_proxy_conns: usize,
     max_sse_conns: usize,
+    #[allow(dead_code)]
     sse_poll_interval: Duration,
     sse_ping_interval: Duration,
     ui: Option<Arc<ui::UiServerState>>,
@@ -1466,6 +1471,22 @@ fn handle_connection(
         }
     }
 
+    // Remote PC companion pull-only device protocol runs AFTER Host & browser-Origin guards
+    // and BEFORE owner Bearer token auth. Each endpoint enforces constant-time device Bearer
+    // auth except `/api/pc-link/pair` (8-char Crockford pair code + attempt cap + TTL).
+    if pc_link::is_device_route(path) {
+        return pc_link::handle_device_request(
+            home,
+            &stream,
+            &mut reader,
+            deadline,
+            method,
+            path,
+            &headers,
+            &mut conn_guard,
+        );
+    }
+
     // Signed channel webhook ingress routes run BEFORE internal bearer-token auth
     // and enforce a stricter 256 KiB payload cap plus isolated unauth/verified rate buckets.
     let is_slack_ingress = method == "POST" && path == "/v1/channels/slack/events";
@@ -1908,6 +1929,18 @@ fn handle_connection(
                     None,
                 ),
             }
+        }
+        (m, p) if ui::s4a_api::is_v1_route(p) => {
+            ui::s4a_api::handle_v1(home, &stream, &orch, m, p, query, &body)
+        }
+        (m, p) if ui::s4b_api::is_v1_route(p) => {
+            ui::s4b_api::handle_v1(home, &stream, &orch, m, p, &body)
+        }
+        (m, p) if ui::pc_link_api::is_v1_route(p) => {
+            ui::pc_link_api::handle_v1(home, &stream, m, p, &body)
+        }
+        (m, p) if ui::trust_api::is_v1_route(p) => {
+            ui::trust_api::handle_v1(home, &stream, m, p, query, &body)
         }
         ("POST", "/rpc") => {
             let parsed = match serde_json::from_slice::<Value>(&body) {
@@ -2603,6 +2636,25 @@ fn handle_slack_events(
                     false,
                 )
             };
+            let slack_screen = screen_layer1(&text_bg, SafetySource::Webhook, None);
+            if slack_screen.verdict == SafetyVerdict::Deny {
+                if let Ok(db) = home_bg.open_db() {
+                    let _ = db.append_audit_event(
+                        "safety_screen",
+                        "webhook_deny",
+                        Some(&ch_bg.bot_slug),
+                        Some(&ch_bg.name),
+                        json!({
+                            "source": "slack_webhook",
+                            "verdict": slack_screen.verdict.as_str(),
+                            "risk_bps": slack_screen.risk_bps,
+                            "receipt_sha256": slack_screen.receipt_sha256,
+                        }),
+                    );
+                }
+                let _ = send_slack("Blocked by safety policy.");
+                return;
+            }
             let raw_reply = match dispatch_channel_prompt(
                 &orch,
                 &ch_bg,
@@ -2972,6 +3024,25 @@ fn handle_discord_interactions(
                 }
                 orch.deliver_discord_interaction_reply(&app_id_bg, &tok_bg, reply)
             };
+            let discord_screen = screen_layer1(&prompt, SafetySource::Webhook, None);
+            if discord_screen.verdict == SafetyVerdict::Deny {
+                if let Ok(db) = home_bg.open_db() {
+                    let _ = db.append_audit_event(
+                        "safety_screen",
+                        "webhook_deny",
+                        Some(&ch_bg.bot_slug),
+                        Some(&ch_bg.name),
+                        json!({
+                            "source": "discord_webhook",
+                            "verdict": discord_screen.verdict.as_str(),
+                            "risk_bps": discord_screen.risk_bps,
+                            "receipt_sha256": discord_screen.receipt_sha256,
+                        }),
+                    );
+                }
+                let _ = deliver("Blocked by safety policy.");
+                return;
+            }
             match dispatch_channel_prompt(
                 &orch,
                 &ch_bg,

@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MIT
+// Mirrors crates/jeo-bot-policy/src/trust_ladder.rs
+// Target: anthropics/rattle @ 3237c1496bb7566637d2bacf51c67d8c984d4e56
+
+#![targets("x86_64-linux")]
+
+pub const MIN_CONSECUTIVE_CLEAN_APPROVALS: u32 = 5;
+pub const MIN_APPROVAL_GUARD_MS: u64 = 400;
+pub const HIGH_BLAST_APPROVAL_GUARD_MS: u64 = 1200;
+pub const MAX_TRUST_PROFILE_SCOPE_CHARS: u32 = 120;
+pub const MAX_CALLSIGN_CHARS: u32 = 40;
+
+#[derive(Drop, Copy)]
+pub enum TrustLevel {
+    L0PreviewOnly,
+    L1SafeReadAuto,
+    L2RoutineAutonomous,
+    L3HardGate,
+}
+
+#[derive(Drop, Copy)]
+pub enum BlastRadius {
+    Low,
+    Medium,
+    High,
+}
+
+#[total]
+pub fn is_hard_gate_trust_level(level: TrustLevel) -> bool
+    ensures {
+        result ≡ specs.is_hard_gate_trust_level_spec level
+    }
+{
+    match level {
+        TrustLevel::L3HardGate => true,
+        TrustLevel::L0PreviewOnly | TrustLevel::L1SafeReadAuto | TrustLevel::L2RoutineAutonomous => {
+            false
+        }
+    }
+}
+
+#[total]
+pub fn can_trust_level_transition(from: TrustLevel, to: TrustLevel) -> bool
+    ensures {
+        result ≡ specs.can_trust_level_transition_spec from to
+    }
+{
+    match from {
+        TrustLevel::L0PreviewOnly => match to {
+            TrustLevel::L0PreviewOnly => false,
+            TrustLevel::L1SafeReadAuto => true,
+            TrustLevel::L2RoutineAutonomous => true,
+            TrustLevel::L3HardGate => true,
+        },
+        TrustLevel::L1SafeReadAuto => match to {
+            TrustLevel::L0PreviewOnly => true,
+            TrustLevel::L1SafeReadAuto => false,
+            TrustLevel::L2RoutineAutonomous => true,
+            TrustLevel::L3HardGate => true,
+        },
+        TrustLevel::L2RoutineAutonomous => match to {
+            TrustLevel::L0PreviewOnly => true,
+            TrustLevel::L1SafeReadAuto => true,
+            TrustLevel::L2RoutineAutonomous => false,
+            TrustLevel::L3HardGate => true,
+        },
+        TrustLevel::L3HardGate => false,
+    }
+}
+
+#[total]
+pub fn approval_guard_ms_for_blast(blast: BlastRadius) -> u64
+    ensures {
+        result ≡ specs.approval_guard_ms_for_blast_spec blast
+    }
+{
+    match blast {
+        BlastRadius::High => HIGH_BLAST_APPROVAL_GUARD_MS,
+        BlastRadius::Low | BlastRadius::Medium => MIN_APPROVAL_GUARD_MS,
+    }
+}
+
+#[total]
+pub fn next_trust_level_after_clean_approval(
+    current: TrustLevel,
+    reversible: bool,
+    hard_gated: bool,
+    next_clean_approvals: u32,
+    undos_since_demotion: u32,
+) -> TrustLevel
+    ensures {
+        result ≡ specs.next_trust_level_after_clean_approval_spec current reversible hard_gated next_clean_approvals undos_since_demotion
+    }
+{
+    if hard_gated {
+        TrustLevel::L3HardGate
+    } else if !reversible {
+        TrustLevel::L0PreviewOnly
+    } else if undos_since_demotion == 0 && next_clean_approvals >= MIN_CONSECUTIVE_CLEAN_APPROVALS {
+        TrustLevel::L2RoutineAutonomous
+    } else if next_clean_approvals >= 2 {
+        TrustLevel::L1SafeReadAuto
+    } else {
+        current
+    }
+}
+
+#[total]
+pub fn demote_trust_level_on_incident(current: TrustLevel, hard_gated: bool) -> TrustLevel
+    ensures {
+        result ≡ specs.demote_trust_level_on_incident_spec current hard_gated
+    }
+{
+    if hard_gated {
+        TrustLevel::L3HardGate
+    } else {
+        match current {
+            TrustLevel::L3HardGate => TrustLevel::L3HardGate,
+            TrustLevel::L0PreviewOnly
+            | TrustLevel::L1SafeReadAuto
+            | TrustLevel::L2RoutineAutonomous => TrustLevel::L0PreviewOnly,
+        }
+    }
+}

@@ -126,16 +126,86 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Pure, cross-platform Windows command resolution honoring `PATHEXT` (default
+/// `.COM;.EXE;.BAT;.CMD`), preferring Windows executables/shims over extensionless POSIX shims,
+/// and supporting `.ps1` scripts.
+pub fn resolve_windows_command_candidate(
+    dir: &Path,
+    name: &str,
+    pathext: &str,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let raw_exts: Vec<String> = if pathext.trim().is_empty() {
+        vec![".COM", ".EXE", ".BAT", ".CMD"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    } else {
+        pathext
+            .split(';')
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty() && e.starts_with('.'))
+            .collect()
+    };
+    let mut ordered = Vec::new();
+    for preferred in [".exe", ".cmd", ".bat", ".com"] {
+        if raw_exts.iter().any(|e| e == preferred) && !ordered.contains(&preferred.to_string()) {
+            ordered.push(preferred.to_string());
+        }
+    }
+    for ext in raw_exts {
+        if !ordered.contains(&ext) {
+            ordered.push(ext);
+        }
+    }
+    if !ordered.iter().any(|e| e == ".ps1") {
+        ordered.push(".ps1".to_string());
+    }
+    for ext in &ordered {
+        let candidate = dir.join(format!("{name}{ext}"));
+        if exists(&candidate) {
+            return Some(candidate);
+        }
+    }
+    // Only fall back to an extensionless POSIX shim if no Windows extension matched.
+    let bare = dir.join(name);
+    exists(&bare).then_some(bare)
+}
+
+#[cfg(windows)]
+fn windows_extra_fallback_dirs() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        out.push(PathBuf::from(appdata).join("npm"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        out.push(PathBuf::from(local).join("Programs"));
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        out.push(PathBuf::from(profile).join("scoop").join("shims"));
+    }
+    out
+}
+
+/// Build argv wrapping a `.ps1` script for safe invocation on Windows without shell interpolation.
+#[cfg(any(windows, test))]
+pub fn wrap_windows_ps1_command(script: &Path, args: &[String]) -> (String, Vec<String>) {
+    let mut full = vec![
+        "-NoProfile".to_string(),
+        "-ExecutionPolicy".to_string(),
+        "Bypass".to_string(),
+        "-File".to_string(),
+        script.to_string_lossy().into_owned(),
+    ];
+    full.extend(args.iter().cloned());
+    ("powershell.exe".to_string(), full)
+}
+
 fn find_exec_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        for ext in ["", ".exe", ".cmd", ".bat"] {
-            let candidate = dir.join(format!("{name}{ext}"));
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-        None
+        let pathext = std::env::var("PATHEXT").unwrap_or_default();
+        resolve_windows_command_candidate(dir, name, &pathext, is_executable_file)
     }
     #[cfg(not(windows))]
     {
@@ -153,6 +223,7 @@ fn home_fallback_rel_dirs(kind: CliAgentKind) -> &'static [&'static str] {
         CliAgentKind::Gemini => &[".gemini/bin", ".local/bin", ".bun/bin"],
         CliAgentKind::OpenCode => &[".opencode/bin", ".local/bin", ".bun/bin"],
         CliAgentKind::Pi => &[".local/bin", ".bun/bin"],
+        CliAgentKind::Kimi => &[".kimi/bin", ".local/bin", ".bun/bin"],
     }
 }
 
@@ -258,15 +329,21 @@ pub fn resolve_cli_agent_binary(kind: CliAgentKind, override_bin: Option<&str>) 
         .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
     let home_path = home_os.as_deref().map(Path::new);
     #[cfg(unix)]
-    let system_dirs: &[&Path] = &[Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")];
-    #[cfg(not(unix))]
-    let system_dirs: &[&Path] = &[];
+    let system_dirs: Vec<PathBuf> = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    #[cfg(windows)]
+    let system_dirs: Vec<PathBuf> = windows_extra_fallback_dirs();
+    #[cfg(not(any(unix, windows)))]
+    let system_dirs: Vec<PathBuf> = Vec::new();
+    let system_refs: Vec<&Path> = system_dirs.iter().map(PathBuf::as_path).collect();
     resolve_cli_agent_binary_in(
         kind,
         override_bin,
         path_env.as_deref(),
         home_path,
-        system_dirs,
+        &system_refs,
     )
 }
 
@@ -370,6 +447,7 @@ pub fn adapter_for(kind: CliAgentKind) -> Box<dyn CliAgentAdapter> {
         CliAgentKind::Gemini => Box::new(GeminiAdapter),
         CliAgentKind::OpenCode => Box::new(OpenCodeAdapter),
         CliAgentKind::Pi => Box::new(PiAdapter),
+        CliAgentKind::Kimi => Box::new(KimiAdapter),
     }
 }
 
@@ -432,6 +510,12 @@ pub fn build_cli_agent_env_with_profile(
             CliAgentKind::Pi => {
                 filtered.insert("HOME".to_string(), clean.clone());
                 filtered.insert("PI_CODING_AGENT_DIR".to_string(), clean);
+                filtered.insert("XDG_CONFIG_HOME".to_string(), cfg_home);
+                filtered.insert("XDG_DATA_HOME".to_string(), data_home);
+                filtered.insert("XDG_STATE_HOME".to_string(), state_home);
+            }
+            CliAgentKind::Kimi => {
+                filtered.insert("HOME".to_string(), clean.clone());
                 filtered.insert("XDG_CONFIG_HOME".to_string(), cfg_home);
                 filtered.insert("XDG_DATA_HOME".to_string(), data_home);
                 filtered.insert("XDG_STATE_HOME".to_string(), state_home);
@@ -3324,6 +3408,132 @@ impl CliAgentAdapter for PiAdapter {
     }
 }
 
+pub struct KimiAdapter;
+
+impl CliAgentAdapter for KimiAdapter {
+    fn kind(&self) -> CliAgentKind {
+        CliAgentKind::Kimi
+    }
+
+    fn default_catalog_models(&self) -> &'static [(&'static str, &'static str, bool)] {
+        &[("kimi-k2", "Kimi K2", true)]
+    }
+
+    fn default_model_hint(&self) -> &'static str {
+        "kimi-k2"
+    }
+
+    /// Strictly read-only probe: checks `--version` + local config/credential file presence or
+    /// `$KIMI_API_KEY`. NEVER invokes a paid Kimi prompt!
+    fn probe_with_profile(
+        &self,
+        bin: &str,
+        _claude_config_dir: Option<&str>,
+        profile_dir: Option<&Path>,
+    ) -> AgentProbeResult {
+        let Ok(env) = build_cli_agent_env_with_profile(CliAgentKind::Kimi, None, profile_dir)
+        else {
+            return unavailable_probe(true, true, false);
+        };
+        let Ok(version) = probe_version("kimi-cli", bin, &env) else {
+            return unavailable_probe(true, true, false);
+        };
+        let home = env
+            .get("HOME")
+            .or_else(|| env.get("USERPROFILE"))
+            .map(PathBuf::from);
+        let has_local_creds = home.as_ref().is_some_and(|h| {
+            h.join(".kimi/config.toml").is_file() || h.join(".kimi/credentials.json").is_file()
+        });
+        let has_env_key = std::env::var("KIMI_API_KEY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        let logged_in = has_local_creds || has_env_key;
+        AgentProbeResult {
+            installed: true,
+            version,
+            cli_session_logged_in: has_local_creds,
+            auth_source: if has_local_creds {
+                AuthSource::CliSession
+            } else if has_env_key {
+                AuthSource::ApiKey
+            } else {
+                AuthSource::None
+            },
+            auth_method: logged_in.then(|| {
+                if has_local_creds {
+                    "cli_session".to_string()
+                } else {
+                    "api_key".to_string()
+                }
+            }),
+            account_label: None,
+            default_model: Some("kimi-k2".to_string()),
+            models: build_catalog_models(
+                CliAgentKind::Kimi,
+                self.default_catalog_models(),
+                logged_in,
+                Some("kimi-k2"),
+            ),
+            supports_chat: true,
+            supports_coding: true,
+            supports_model_discovery: false,
+            auth_note: Some(
+                "Kimi CLI probe checks local credentials/version only and never sends prompts"
+                    .to_string(),
+            ),
+        }
+    }
+
+    fn login_argv(&self, _device_auth: bool) -> Vec<String> {
+        vec!["login".to_string()]
+    }
+
+    fn logout_argv(&self) -> Vec<String> {
+        vec!["logout".to_string()]
+    }
+
+    fn build_coding_argv(
+        &self,
+        model: Option<&str>,
+        workspace: &Path,
+        _prompt: &str,
+        _thinking: ThinkingLevel,
+        _prompt_file: Option<&Path>,
+        _output_file: Option<&Path>,
+    ) -> (Vec<String>, bool) {
+        let mut args = vec![
+            "--work-dir".to_string(),
+            workspace.to_string_lossy().into_owned(),
+        ];
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+            args.push("--model".to_string());
+            args.push(m.to_string());
+        }
+        (args, false)
+    }
+
+    fn chat(&self, _bin: &str, _req: &ChatRequest) -> Result<ChatResponse, AiError> {
+        Err(AiError::Cli {
+            provider: "kimi-cli",
+            message:
+                "Kimi CLI session prompts are disabled unless explicitly enabled; run `kimi login`"
+                    .to_string(),
+            retryable: false,
+        })
+    }
+
+    fn coding(&self, _bin: &str, _req: &CliCodingRequest) -> Result<CliCodingOutput, AiError> {
+        Err(AiError::Cli {
+            provider: "kimi-cli",
+            message:
+                "Kimi CLI coding prompts are disabled unless explicitly enabled; run `kimi login`"
+                    .to_string(),
+            retryable: false,
+        })
+    }
+}
+
 fn unavailable_probe(
     supports_chat: bool,
     supports_coding: bool,
@@ -4096,8 +4306,10 @@ fn merge_probe_and_orca(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(unix)]
     fn make_stub_dir(name: &str) -> PathBuf {
         let id = jeo_bot_store::random_hex(6).unwrap();
         let dir = std::env::temp_dir().join(format!("jeo-bot-cli-agents-{name}-{id}"));
@@ -4105,6 +4317,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn write_exec(dir: &Path, name: &str, body: &str) -> String {
         let p = dir.join(name);
         fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -4566,15 +4779,17 @@ exit 1"#,
         };
         for kind in CliAgentKind::ALL {
             let adapter = adapter_for(kind);
-            if kind == CliAgentKind::OpenCode {
+            if kind == CliAgentKind::OpenCode || kind == CliAgentKind::Kimi {
                 assert!(
                     adapter.build_chat_argv(&req, None, None).is_none(),
-                    "opencode must not expose chat argv"
+                    "{kind} must not expose chat argv"
                 );
-                let err = adapter.chat("missing-opencode", &req).unwrap_err();
+                let err = adapter.chat("missing-cli", &req).unwrap_err();
                 assert!(
-                    err.to_string().contains("read-only"),
-                    "unexpected opencode chat err: {err}"
+                    err.to_string().contains("read-only")
+                        || err.to_string().contains("disabled")
+                        || err.to_string().contains("kimi login"),
+                    "unexpected {kind} chat err: {err}"
                 );
                 continue;
             }
@@ -4597,9 +4812,36 @@ exit 1"#,
                 CliAgentKind::Jeo => assert_eq!(argv.first().map(String::as_str), Some("chat")),
                 CliAgentKind::Gemini => assert!(joined.contains("--approval-mode plan")),
                 CliAgentKind::Pi => assert!(joined.contains("--no-tools")),
-                CliAgentKind::OpenCode => unreachable!(),
+                CliAgentKind::OpenCode | CliAgentKind::Kimi => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn windows_command_candidate_prefers_cmd_over_posix_shim_and_wraps_ps1() {
+        let dir = Path::new("/fake/npm");
+        let norm = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        let found = resolve_windows_command_candidate(dir, "codex", ".COM;.EXE;.BAT;.CMD", |p| {
+            let s = norm(p);
+            s.ends_with("/codex") || s.ends_with("/codex.cmd")
+        });
+        assert_eq!(found, Some(dir.join("codex.cmd")));
+
+        let exe_wins =
+            resolve_windows_command_candidate(dir, "claude", ".COM;.EXE;.BAT;.CMD", |p| {
+                let s = norm(p);
+                s.ends_with("/claude.cmd") || s.ends_with("/claude.exe")
+            });
+        assert_eq!(exe_wins, Some(dir.join("claude.exe")));
+
+        let ps1_found = resolve_windows_command_candidate(dir, "kimi", ".COM;.EXE", |p| {
+            norm(p).ends_with("/kimi.ps1")
+        });
+        assert_eq!(ps1_found, Some(dir.join("kimi.ps1")));
+        let (prog, argv) = wrap_windows_ps1_command(&dir.join("kimi.ps1"), &["login".to_string()]);
+        assert_eq!(prog, "powershell.exe");
+        assert!(argv.contains(&"-File".to_string()));
+        assert_eq!(argv.last().map(String::as_str), Some("login"));
     }
 
     #[test]
@@ -5229,6 +5471,7 @@ exit 1"#,
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn agy_gemini_pi_probes_reject_empty_or_signed_out_exit_zero() {
         let base = make_stub_dir("pos-auth-probes-adapters");

@@ -326,6 +326,8 @@
   }
 
   function drawSkills() {
+    renderSkillsV2Panel();
+    renderS4bSkillsPanel();
     const ev = evolveShown();
     renderBotChoice(dom.skillsBotPill, "evolve-bot:skills");
     if (!ev || ev.error) {
@@ -338,6 +340,10 @@
     const setAside = listOf("quarantined");
     const all = listOf("all_skills");
     const used = all.filter(function (skill) { return skill.state === "active"; });
+    const bot = evolveBot();
+    const hasV2 = Array.isArray(saUi.skillsV2) && saUi.skillsV2.some(function (sk) {
+      return !bot || !sk.bot_slug || sk.bot_slug === bot;
+    });
 
     const parts = [];
     if (pending.length > 0) parts.push(headingPart("evolvePending"));
@@ -348,7 +354,7 @@
     if (used.length > 0) {
       parts.push(headingPart("evHeadUse"));
       parts.push({ key: "used", sig: used.map(function (skill) { return [skill.name, skill.description, skill.origin]; }), build: function () { return buildSkillList(used); } });
-    } else {
+    } else if (!hasV2 || pending.length + setAside.length > 0) {
       const none = pending.length + setAside.length === 0 ? "evolveNoSkills" : "evNoneUsed";
       parts.push({ key: "none", sig: none, build: function () { return el("div", "empty-state", t(none)); } });
     }
@@ -530,6 +536,7 @@
     if (snaps.length > 0) parts.push({ key: "snapshots", sig: [snaps, targetBot, state.pendingRollbackConfirmKey, Array.from(state.evolveBusy)], build: function () { return buildSnapshots(snaps, targetBot); } });
     parts.push({ key: "numbers", sig: [drift, storage], build: function () { return buildMemoryDetails(drift, storage, violations, snaps); } });
     drawParts(dom.ontologyContent, parts);
+    renderS4aIntelPanel();
   }
 
   function jevModeName(mode) {
@@ -635,7 +642,7 @@
       [tipWord(t("evolveRtkSaved"), "evTipRtk"), formatBytes(rtk.total_omitted_bytes) + " · " + tf("evSaved", {
         k: Number(rtk.estimated_tokens_saved || 0).toLocaleString(), p: Number(rtk.savings_percent || 0), n: Number(rtk.total_runs || 0)
       })],
-      [t("evolveBulkhead"), t(jev.bulkhead_in_flight ? "evolveBulkheadBusy" : "evolveBulkheadIdle") + " · " + t("evolveBulkheadQueue") + ": " + Number(jev.bulkhead_high_waiters || 0)],
+      [t("evolveBulkhead"), t(jev.bulkhead_in_flight ? "evolveBulkheadBusy" : "evolveBulkheadIdle") + " (" + Number(jev.bulkhead_in_flight_count || 0) + "/" + Number(jev.bulkhead_max_in_flight || 1) + ") · " + t("evolveBulkheadQueue") + ": " + Number(jev.bulkhead_high_waiters || 0) + " · shed: " + Number(jev.shed_count || 0) + " · off: " + Number(jev.unreachable_count || 0)],
       [tipWord(t("evolveCache"), "evTipCache"), String(Number(jev.cache_entries || 0))],
       [tipWord(t("evolveP2Eval"), "evTipP2"), [
         t("evolveP2Ok") + ": " + Number(p2.completed || 0), t("evolveP2Yield") + ": " + Number(p2.yielded_busy || 0), t("evolveP2Def") + ": " + Number(p2.deferred || 0)
@@ -698,13 +705,23 @@
     ]);
   }
 
-  function buildScreenState(enabled) {
+  function buildScreenState(enabled, cua) {
     const card = el("div", "glass-card" + (enabled ? " is-hero-ok" : ""));
     const row = el("div", "cua-hero-left");
     const shieldBox = el("div", "cua-shield-box" + (enabled ? " is-enabled" : ""));
     shieldBox.appendChild(makeSvgIcon("shield", ""));
     row.appendChild(shieldBox);
-    row.appendChild(el("p", "cua-hero-desc", t(enabled ? "evolveCuaEnabledDesc" : "evolveCuaDisabledDesc")));
+    const info = el("div", "");
+    info.appendChild(el("p", "cua-hero-desc", t(enabled ? "evolveCuaEnabledDesc" : "evolveCuaDisabledDesc")));
+    const drv = cua || {};
+    const line = el("div", "sa-driver-line");
+    const drvName = safeStr(drv.driver_name || "BrowserCdpDriver");
+    const drvBin = safeStr(drv.driver_binary);
+    line.appendChild(el("span", drv.driver_available ? "badge badge-live" : "badge badge-neutral", drv.driver_available ? (t("saDriverOn") + " · " + drvName + (drvBin ? " (" + drvBin + ")" : "")) : t("saDriverOff")));
+    const guards = Array.isArray(drv.policy_guardrails) ? drv.policy_guardrails : [];
+    if (guards.length > 0) line.appendChild(el("span", "ev-quiet", t("saDriverGuards") + ": " + guards.join(" · ")));
+    info.appendChild(line);
+    row.appendChild(info);
     card.appendChild(row);
     return card;
   }
@@ -764,7 +781,7 @@
     const cua = ev.cua || {};
     const entries = Array.isArray(cua.recent_denials) ? cua.recent_denials : [];
     const enabled = Boolean(cua.enabled);
-    const parts = [{ key: "state", sig: enabled, build: function () { return buildScreenState(enabled); } }];
+    const parts = [{ key: "state", sig: [enabled, cua.driver_available, cua.driver_binary], build: function () { return buildScreenState(enabled, cua); } }];
     if (entries.length > 0) {
       parts.push(headingPart("evolveDenials"));
       parts.push({ key: "stops", sig: [enabled, entries.slice(0, 5)], build: function () { return buildStops(entries, enabled); } });

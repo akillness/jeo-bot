@@ -2334,6 +2334,7 @@ mod tests {
     use jeo_bot_store::{random_hex, BotHome};
     use jeo_bot_types::AccessMode;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -2378,6 +2379,7 @@ mod tests {
         AgentEnvGuard { _lock: lock, saved }
     }
 
+    #[cfg(unix)]
     fn write_exec(dir: &Path, name: &str, body: &str) -> String {
         let p = dir.join(name);
         fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -3069,6 +3071,7 @@ fi"#,
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn phase3_managed_accounts_isolate_env_across_probe_chat_coding_and_failover() {
         let _env_guard = clear_agent_env_vars();

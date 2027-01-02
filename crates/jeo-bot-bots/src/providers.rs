@@ -720,15 +720,44 @@ impl BotOrchestrator {
             let prev_default_model = prev
                 .map(|e| e.default_model.trim().to_string())
                 .filter(|m| !m.is_empty());
-            let default_model = explicit_model.clone().unwrap_or_else(|| {
-                prev_default_model
-                    .clone()
-                    .unwrap_or_else(|| api_provider_default_model(&norm).to_string())
-            });
             let base_url = match explicit_base_url_opt.clone() {
                 Some(b) => b,
                 None => prev.and_then(|e| e.base_url.clone()),
             };
+            let discovered_local_model = if explicit_model.is_none()
+                && is_local_api_provider(&norm)
+                && prev_default_model
+                    .as_deref()
+                    .is_none_or(|m| m == api_provider_default_model(&norm))
+            {
+                let probe_url = base_url.as_deref().unwrap_or(match norm.as_str() {
+                    "ollama" => "http://127.0.0.1:11434",
+                    "vllm" => "http://127.0.0.1:8000/v1",
+                    _ => "http://127.0.0.1:8080/v1",
+                });
+                if norm == "ollama" {
+                    let (ok, models) = jeo_bot_ai::probe_ollama_models(probe_url, 1500);
+                    ok.then(|| models.into_iter().next()).flatten()
+                } else {
+                    let (ok, models) = jeo_bot_ai::probe_openai_compat_models(
+                        &norm,
+                        probe_url,
+                        explicit_key.as_deref(),
+                        1500,
+                    );
+                    ok.then(|| models.into_iter().next()).flatten()
+                }
+            } else {
+                None
+            };
+            let default_model = explicit_model
+                .clone()
+                .or(discovered_local_model)
+                .unwrap_or_else(|| {
+                    prev_default_model
+                        .clone()
+                        .unwrap_or_else(|| api_provider_default_model(&norm).to_string())
+                });
             let enabled = params
                 .enabled
                 .unwrap_or_else(|| prev.is_none_or(|e| e.enabled));
@@ -1090,7 +1119,7 @@ impl BotOrchestrator {
                 && CliAgentKind::from_provider_name(&norm).is_none()
             {
                 return Err(BotsError::InvalidArg(format!(
-                    "bot '@{slug}' has role 'coding' and requires a logged-in coding CLI agent (agy, claude, codex, jeo, gemini, opencode, pi); API provider '{norm}' cannot run coding tasks — select a coding CLI agent or switch the bot role to 'chat' (`jbs edit {slug} --role chat`)"
+                    "bot '@{slug}' has role 'coding' and requires a logged-in coding CLI agent (agy, claude, codex, jeo, gemini, opencode, pi, kimi); API provider '{norm}' cannot run coding tasks — select a coding CLI agent or switch the bot role to 'chat' (`jbs edit {slug} --role chat`)"
                 )));
             }
         }
@@ -1145,7 +1174,29 @@ impl BotOrchestrator {
                 };
                 return Err(BotsError::InvalidArg(hint));
             }
+            let discovered_select = if explicit_model.is_none() && is_local_api_provider(&norm) {
+                let probe_url = cred_entry
+                    .as_ref()
+                    .and_then(|e| e.base_url.as_deref())
+                    .unwrap_or(match norm.as_str() {
+                        "ollama" => "http://127.0.0.1:11434",
+                        "vllm" => "http://127.0.0.1:8000/v1",
+                        _ => "http://127.0.0.1:8080/v1",
+                    });
+                if norm == "ollama" {
+                    let (ok, models) = jeo_bot_ai::probe_ollama_models(probe_url, 1500);
+                    ok.then(|| models.into_iter().next()).flatten()
+                } else {
+                    let key_opt = cred_entry.as_ref().and_then(|e| e.api_key.as_deref());
+                    let (ok, models) =
+                        jeo_bot_ai::probe_openai_compat_models(&norm, probe_url, key_opt, 1500);
+                    ok.then(|| models.into_iter().next()).flatten()
+                }
+            } else {
+                None
+            };
             let model = explicit_model
+                .or(discovered_select)
                 .or_else(|| {
                     cred_entry
                         .as_ref()

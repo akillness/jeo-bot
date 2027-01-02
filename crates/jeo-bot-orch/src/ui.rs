@@ -63,17 +63,25 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod agent_api;
 mod bot_folders;
+mod broadcast;
 mod chat_links;
 mod host_loops;
 pub(crate) mod hosting;
 mod once;
 mod page_files;
+pub(crate) mod pc_link_api;
 pub(crate) mod phone;
 pub(crate) mod reader;
+pub(crate) mod s4a_api;
+pub(crate) mod s4b_api;
 mod skill_text;
+mod stage3_api;
 pub(crate) mod static_assets;
+mod superagent_api;
 pub(crate) mod team;
+pub(crate) mod trust_api;
 mod workspace_view;
 
 pub const DEFAULT_UI_PORT: u16 = 4789;
@@ -346,6 +354,9 @@ pub(crate) struct UiServerState {
     pub(crate) channel_listeners: Mutex<BTreeMap<String, ManagedChannelListener>>,
     pub(crate) listener_generation: AtomicU64,
     pub(crate) shutdown: Arc<AtomicBool>,
+    pub(crate) broadcast: broadcast::BroadcastHub,
+    pub(crate) automation_exec: Arc<jeo_bot_bots::AutomationExecutor>,
+    pub(crate) schedule_tick_in_flight: AtomicBool,
     pub(crate) active_token_scrub: Option<String>,
     pub(crate) agent_bins: AgentBinaryOverrides,
     pub(crate) hosting: hosting::HostingState,
@@ -401,6 +412,12 @@ impl UiServerState {
             channel_listeners: Mutex::new(BTreeMap::new()),
             listener_generation: AtomicU64::new(0),
             shutdown,
+            broadcast: broadcast::BroadcastHub::new(),
+            automation_exec: Arc::new(
+                jeo_bot_bots::AutomationExecutor::start(jeo_bot_bots::AUTOMATION_EXECUTOR_WORKERS)
+                    .expect("automation executor threads"),
+            ),
+            schedule_tick_in_flight: AtomicBool::new(false),
             active_token_scrub,
             agent_bins,
             hosting: hosting::HostingState::default(),
@@ -753,12 +770,14 @@ pub fn serve_ui_with(
         eprintln!("Also reachable through your tunnel at {origin}");
     }
 
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<jeo_bot_types::TaskActivityEvent>();
     let executor = if cfg.no_executor {
+        drop(ev_tx);
         None
     } else {
         let exec = TaskExecutor::start_with_options(
             BotOrchestrator::new(home.clone()),
-            None,
+            Some(ev_tx),
             cfg.dry_run,
         )?;
         Some(Arc::new(exec))
@@ -776,11 +795,110 @@ pub fn serve_ui_with(
         )
         .with_public_origin(public),
     );
+    let bridge_hub = ui_state.broadcast.clone();
+    let bridge_home = home.clone();
+    let bridge_scrub = ui_state.active_token_scrub.clone();
+    let bridge_shutdown = Arc::clone(&shutdown);
+    let bridge_thread = executor
+        .is_some()
+        .then(|| {
+            thread::Builder::new()
+                .name("jbs-bcast-bridge".to_string())
+                .spawn(move || {
+                    let mut hb_seq = 0u64;
+                    loop {
+                        let ev = match ev_rx.recv_timeout(Duration::from_millis(50)) {
+                            Ok(ev) => ev,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                if bridge_shutdown.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        };
+                        hb_seq = hb_seq.wrapping_add(1);
+                        let counts = bridge_home
+                            .open_db_readonly()
+                            .ok()
+                            .and_then(|db| db.task_counts().ok())
+                            .unwrap_or_default();
+                        let queue_depth = counts.queued;
+                        let (task_opt, ev_opt, is_confirm) = match ev {
+                            jeo_bot_types::TaskActivityEvent::Submitted(t)
+                            | jeo_bot_types::TaskActivityEvent::Updated(t)
+                            | jeo_bot_types::TaskActivityEvent::Completed(t)
+                            | jeo_bot_types::TaskActivityEvent::Failed(t)
+                            | jeo_bot_types::TaskActivityEvent::Cancelled(t) => {
+                                (Some(t), None, false)
+                            }
+                            jeo_bot_types::TaskActivityEvent::NeedsConfirm(t) => {
+                                (Some(t), None, true)
+                            }
+                            jeo_bot_types::TaskActivityEvent::Event(e) => (None, Some(e), false),
+                        };
+                        let task_id = task_opt
+                            .as_ref()
+                            .map(|t| t.id)
+                            .or_else(|| ev_opt.as_ref().map(|e| e.task_id))
+                            .unwrap_or(0);
+                        let (step_name, mascot_state, elapsed_ms) = if let Some(ref t) = task_opt {
+                            let ms = match t.state {
+                                TaskState::Queued => "thinking",
+                                TaskState::Running => "responding",
+                                TaskState::Done => "done",
+                                TaskState::Failed | TaskState::NeedsConfirm => "alert",
+                                TaskState::Cancelled => "idle",
+                            };
+                            (t.stage.clone(), ms, t.latency_ms.unwrap_or(0))
+                        } else if let Some(ref e) = ev_opt {
+                            (
+                                e.stage.clone().unwrap_or_else(|| e.event_kind.clone()),
+                                "thinking",
+                                0,
+                            )
+                        } else {
+                            ("update".to_string(), "idle", 0)
+                        };
+                        let safe_task = task_opt
+                            .as_ref()
+                            .map(|t| sanitize_task_for_ui_with_home(&bridge_home, t));
+                        let safe_ev = ev_opt.as_ref().map(|e| sanitize_task_event_for_ui(e, &[]));
+                        let payload = json!({
+                            "run_id": format!("task-{task_id}"),
+                            "task_id": task_id,
+                            "step_index": 0,
+                            "step_name": step_name,
+                            "active_tool": Value::Null,
+                            "active_subagent": Value::Null,
+                            "queue_position": 0,
+                            "queue_depth": queue_depth,
+                            "elapsed_ms": elapsed_ms,
+                            "heartbeat_seq": hb_seq,
+                            "mascot_state": mascot_state,
+                            "task": safe_task,
+                            "event": safe_ev,
+                            "counts": counts,
+                        });
+                        let scrub = bridge_scrub.as_deref();
+                        let encoded =
+                            Arc::<str>::from(encode_ui_sse_data(&payload, scrub).as_str());
+                        if is_confirm {
+                            bridge_hub.publish_raw("needs_confirm", Arc::clone(&encoded));
+                        }
+                        bridge_hub.publish_raw("task_update", encoded);
+                    }
+                })
+                .ok()
+        })
+        .flatten();
     phone::look_at_start(&home, &ui_state);
     let host_loop = (executor.is_some() && !cfg.dry_run)
         .then(|| host_loops::spawn(home.clone(), Arc::clone(&ui_state)))
         .flatten();
     let work = ui_state.work.clone();
+    let bcast_close = ui_state.broadcast.clone();
+    let auto_exec = Arc::clone(&ui_state.automation_exec);
     let runtime = RuntimeIngressConfig {
         ui: Some(ui_state),
         shutdown: Some(shutdown),
@@ -789,9 +907,14 @@ pub fn serve_ui_with(
     };
     let serve_res =
         crate::serve_with_runtime(home, listener, token, cfg.rate_limit_per_min, None, runtime);
+    bcast_close.close();
     let deadline = Instant::now() + crate::STOP_GRACE;
     if let Some(exec) = executor {
         crate::finish_or_cancel_tasks(&exec, crate::STOP_GRACE);
+    }
+    auto_exec.shutdown_and_join();
+    if let Some(h) = bridge_thread {
+        let _ = h.join();
     }
     // A scheduled job gets the same time.
     let wait_for_jobs = |until: Instant| {
@@ -2461,7 +2584,15 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
     if method != "POST" {
         return false;
     }
-    if team::is_post_route(path) {
+    if team::is_post_route(path)
+        || agent_api::is_csrf_post_route(path)
+        || superagent_api::is_csrf_post_route(path)
+        || stage3_api::is_csrf_post_route(path)
+        || s4a_api::is_csrf_post_route(path)
+        || s4b_api::is_csrf_post_route(path)
+        || pc_link_api::is_csrf_post_route(path)
+        || trust_api::is_csrf_post_route(path)
+    {
         return true;
     }
     matches!(
@@ -2514,7 +2645,15 @@ fn is_csrf_protected_mutation(method: &str, path: &str) -> bool {
 }
 
 fn is_post_only_route(path: &str) -> bool {
-    if team::is_post_route(path) {
+    if team::is_post_route(path)
+        || agent_api::is_post_only_route(path)
+        || superagent_api::is_post_only_route(path)
+        || stage3_api::is_post_only_route(path)
+        || s4a_api::is_post_only_route(path)
+        || s4b_api::is_post_only_route(path)
+        || pc_link_api::is_post_only_route(path)
+        || trust_api::is_post_only_route(path)
+    {
         return true;
     }
     matches!(
@@ -2561,7 +2700,16 @@ fn is_post_only_route(path: &str) -> bool {
 }
 
 fn is_get_only_evolve_route(path: &str) -> bool {
-    if team::is_get_route(path) || workspace_view::is_route(path) {
+    if team::is_get_route(path)
+        || workspace_view::is_route(path)
+        || agent_api::is_get_only_route(path)
+        || superagent_api::is_get_only_route(path)
+        || stage3_api::is_get_only_route(path)
+        || s4a_api::is_get_only_route(path)
+        || s4b_api::is_get_only_route(path)
+        || pc_link_api::is_get_only_route(path)
+        || trust_api::is_get_only_route(path)
+    {
         return true;
     }
     matches!(
@@ -2586,8 +2734,10 @@ fn is_get_only_evolve_route(path: &str) -> bool {
 fn is_get_or_post_collection_route(path: &str) -> bool {
     matches!(
         path,
-        "/api/ui/sessions" | "/api/ui/channels" | "/api/ui/rooms"
-    )
+        "/api/ui/sessions" | "/api/ui/channels" | "/api/ui/rooms" | "/api/ui/todos"
+    ) || superagent_api::is_get_or_post_collection_route(path)
+        || s4a_api::is_get_or_post_collection_route(path)
+        || trust_api::is_get_or_post_collection_route(path)
 }
 
 fn is_safe_path_id(raw: &str) -> bool {
@@ -3015,6 +3165,7 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
             store.revoke(sid);
         }
         ui_state.hosting.revoke_previous(home, headers);
+        ui_state.broadcast.notify_all();
         let clear_cookie = hosting::cookie_header(UI_SESSION_COOKIE_NAME, "", Some(0), public);
         let clear_device =
             hosting::cookie_header(hosting::UI_DEVICE_COOKIE_NAME, "", Some(0), public);
@@ -3257,6 +3408,105 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         ("POST", "/api/ui/agents/sync-router") => {
             handle_ui_agents_sync_router(home, stream, ui_state, &body, server_token)
         }
+        ("POST", "/api/ui/agents/login") => {
+            agent_api::handle_agents_login(home, stream, ui_state, &body, server_token)
+        }
+        ("POST", "/api/ui/agent/dispatch") => {
+            agent_api::handle_agent_dispatch(home, stream, ui_state, &body, server_token)
+        }
+        ("GET", p) if p.starts_with("/api/ui/agent/runs/") => {
+            let id = &p["/api/ui/agent/runs/".len()..];
+            agent_api::handle_agent_run_get(home, stream, ui_state, id, server_token)
+        }
+        ("POST", p) if p.starts_with("/api/ui/agent/runs/") && p.ends_with("/steer") => {
+            let id = &p["/api/ui/agent/runs/".len()..p.len() - "/steer".len()];
+            agent_api::handle_agent_run_steer(home, stream, ui_state, id, &body, server_token)
+        }
+        ("GET", "/api/ui/todos") => {
+            agent_api::handle_todos_list(home, stream, &query_params, server_token)
+        }
+        ("POST", "/api/ui/todos") => {
+            agent_api::handle_todos_create(home, stream, ui_state, &body, server_token)
+        }
+        ("POST", p) if p.starts_with("/api/ui/todos/") && p.ends_with("/toggle") => {
+            let id = &p["/api/ui/todos/".len()..p.len() - "/toggle".len()];
+            agent_api::handle_todo_toggle(home, stream, ui_state, id, server_token)
+        }
+        ("POST", p) if p.starts_with("/api/ui/todos/") && p.ends_with("/rm") => {
+            let id = &p["/api/ui/todos/".len()..p.len() - "/rm".len()];
+            agent_api::handle_todo_rm(home, stream, ui_state, id, server_token)
+        }
+        ("GET", p)
+            if superagent_api::is_get_only_route(p)
+                || superagent_api::is_get_or_post_collection_route(p) =>
+        {
+            superagent_api::handle_get(
+                home,
+                stream,
+                ui_state,
+                &caller,
+                p,
+                &query_params,
+                server_token,
+            )
+            .expect("matched GET superagent route")
+        }
+        ("POST", p) if superagent_api::is_csrf_post_route(p) => {
+            superagent_api::handle_post(home, stream, ui_state, p, &body, server_token)
+                .expect("matched POST superagent route")
+        }
+        ("GET", p) if stage3_api::is_get_only_route(p) => {
+            stage3_api::handle_get(home, stream, &caller, p, server_token)
+                .expect("matched GET stage3 route")
+        }
+        ("POST", p) if stage3_api::is_csrf_post_route(p) => {
+            stage3_api::handle_post(home, stream, &caller, p, &body, server_token)
+                .expect("matched POST stage3 route")
+        }
+        (m, p)
+            if s4a_api::is_get_only_route(p)
+                || s4a_api::is_post_only_route(p)
+                || s4a_api::is_get_or_post_collection_route(p) =>
+        {
+            s4a_api::handle_ui(
+                home,
+                stream,
+                ui_state,
+                &caller,
+                m,
+                p,
+                &query_params,
+                &body,
+                server_token,
+            )
+            .expect("matched S4-A route")
+        }
+        (m, p) if s4b_api::is_get_only_route(p) || s4b_api::is_post_only_route(p) => {
+            s4b_api::handle_ui(home, stream, ui_state, &caller, m, p, &body, server_token)
+                .expect("matched S4-B route")
+        }
+        (m, p) if pc_link_api::is_get_only_route(p) || pc_link_api::is_post_only_route(p) => {
+            pc_link_api::handle_ui(home, stream, ui_state, &caller, m, p, &body, server_token)
+                .expect("matched PC-link route")
+        }
+        (m, p)
+            if trust_api::is_get_only_route(p)
+                || trust_api::is_post_only_route(p)
+                || trust_api::is_get_or_post_collection_route(p) =>
+        {
+            trust_api::handle_ui(
+                home,
+                stream,
+                ui_state,
+                &caller,
+                m,
+                p,
+                &query_params,
+                &body,
+                server_token,
+            )
+            .expect("matched trust/companion route")
+        }
         ("POST", "/api/ui/code") => handle_ui_code(home, stream, ui_state, &body, server_token),
         ("GET", "/api/ui/evolve/overview") => {
             handle_ui_evolve_overview(home, stream, &query_params, server_token)
@@ -3419,6 +3669,25 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
                     Some(id) => {
                         handle_ui_confirm_task(home, stream, ui_state, id, &body, server_token)
                     }
+                    None => write_ui_json_scrub(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": "invalid_task_id" }),
+                        &[],
+                        Some(server_token),
+                    ),
+                }
+            } else if let Some(id_s) = rest.strip_suffix("/steer") {
+                match parse_strict_task_id(id_s) {
+                    Some(id) => agent_api::handle_task_steer(
+                        home,
+                        stream,
+                        ui_state,
+                        id,
+                        &body,
+                        server_token,
+                    ),
                     None => write_ui_json_scrub(
                         stream,
                         400,
@@ -6963,12 +7232,20 @@ fn handle_ui_submit_task(
         }
     };
 
+    let timeout_secs = parsed
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .filter(|&s| s > 0)
+        .map(|s| s.clamp(1, jeo_bot_ai::MAX_CLI_TIMEOUT_SECS));
+
     let mut ask = AskOptions {
         dry_run: effective_dry_run,
         thinking,
         agent: parsed_agent,
         role: parsed_role,
         origin: RequestOrigin::OwnerWebUi,
+        timeout_secs,
+        ask_timeout_secs: timeout_secs,
         ..Default::default()
     };
     // A request that names no target of its own runs on the session's configured mode.
@@ -11716,7 +11993,7 @@ fn handle_ui_sse(
     sse_bot: Option<String>,
 ) -> Result<(), std::io::Error> {
     // Dedicated SSE slot budget completely separate from MAX_CONNS and MAX_PROXY_CONNS.
-    let Some(_sse_guard) = try_acquire_slot(active_sse, runtime.max_sse_conns) else {
+    let Some(sse_guard) = try_acquire_slot(active_sse, runtime.max_sse_conns) else {
         return write_ui_json(
             stream,
             503,
@@ -11730,6 +12007,7 @@ fn handle_ui_sse(
     conn_guard.release();
 
     if !ui_state.is_sse_auth_still_valid(&auth) {
+        drop(sse_guard);
         let _ = stream.shutdown(Shutdown::Both);
         return Ok(());
     }
@@ -11753,6 +12031,7 @@ fn handle_ui_sse(
             if ui_state.is_sse_auth_still_valid(&auth) {
                 let _ = write_ui_sse_frame(stream, "ping", None, &json!({ "error": e }), scrub);
             }
+            drop(sse_guard);
             let _ = stream.shutdown(Shutdown::Both);
             return Ok(());
         }
@@ -11767,8 +12046,10 @@ fn handle_ui_sse(
     let mut last_evolve_wm = BotOrchestrator::new(home.clone()).evolve_poll_watermark();
     let mut last_evolve_scan = Instant::now();
     let mut last_orch_ver = ui_state.orch_state_version.load(Ordering::SeqCst);
-    let (mut last_room_seq, mut last_team_mark) = home.open_db().map_or_else(
-        |_| (0, String::new()),
+    // Single reused read-only WAL connection for snapshot & reconnect replay (no 200ms open_db churn).
+    let ro_db = home.open_db_readonly().ok();
+    let (mut last_room_seq, mut last_team_mark) = ro_db.as_ref().map_or_else(
+        || (0, String::new()),
         |db| {
             (
                 db.latest_room_sequence().unwrap_or(0),
@@ -11777,13 +12058,16 @@ fn handle_ui_sse(
         },
     );
     let mut last_orch_scan = Instant::now();
+    let mut bcast_seq = ui_state.broadcast.current_seq();
     if !ui_state.is_sse_auth_still_valid(&auth) {
+        drop(sse_guard);
         let _ = stream.shutdown(Shutdown::Both);
         return Ok(());
     }
     write_ui_sse_frame_evolve(stream, "snapshot", Some(cursor_id), &snapshot, scrub)?;
 
     let mut last_ping = Instant::now();
+    let mut last_db_replay = Instant::now();
     loop {
         ui_state.hosting.public.keep_up(home);
         if ui_state.shutdown.load(Ordering::Relaxed)
@@ -11793,65 +12077,98 @@ fn handle_ui_sse(
             break;
         }
 
-        // Short WAL read only: `db` drops strictly before writing frames or sleeping.
-        let batch = {
-            match home.open_db() {
-                Ok(db) => {
-                    let events = db.list_all_task_events_since(cursor_id, 100).ok();
-                    match events {
-                        Some(evs) if !evs.is_empty() => {
-                            let mut tasks_by_id: BTreeMap<u64, Option<TaskRecord>> =
-                                BTreeMap::new();
-                            for ev in &evs {
-                                tasks_by_id
-                                    .entry(ev.task_id)
-                                    .or_insert_with(|| db.get_task(ev.task_id).ok().flatten());
-                            }
-                            let counts = db.task_counts().ok().unwrap_or_default();
-                            Some((evs, tasks_by_id, counts))
-                        }
-                        _ => None,
-                    }
-                }
-                Err(_) => None,
+        // Immediate wakeup via in-process BroadcastHub (Condvar); periodic 1s wake only for
+        // cross-process CLI updates and keepalive checks.
+        let wait_for = runtime.sse_ping_interval.min(Duration::from_secs(1));
+        let (bcast_events, bcast_closed) = ui_state.broadcast.wait_since(bcast_seq, wait_for);
+        if bcast_closed
+            || ui_state.shutdown.load(Ordering::Relaxed)
+            || !ui_state.is_sse_auth_still_valid(&auth)
+            || is_stream_disconnected(stream)
+        {
+            break;
+        }
+        let mut saw_bcast_task = false;
+        for env in bcast_events {
+            bcast_seq = bcast_seq.max(env.seq);
+            if env.event == "task_update" || env.event == "needs_confirm" {
+                saw_bcast_task = true;
             }
-        };
+            if !ui_state.is_sse_auth_still_valid(&auth) {
+                break;
+            }
+            if write_ui_sse_raw_data(stream, &env.event, Some(env.seq), &env.data).is_err() {
+                break;
+            }
+        }
+        if saw_bcast_task {
+            if let Some(ref db) = ro_db {
+                cursor_id = cursor_id.max(db.latest_task_event_id().unwrap_or(cursor_id));
+            }
+        }
 
-        let mut drain_more = false;
-        if let Some((evs, tasks_by_id, counts)) = batch {
-            drain_more = evs.len() == 100;
-            let loaded_bots = home.list_bots().unwrap_or_default();
-            let bots_by_slug: HashMap<&str, &BotConfig> =
-                loaded_bots.iter().map(|b| (b.slug.as_str(), b)).collect();
-            for ev in evs {
-                if !ui_state.is_sse_auth_still_valid(&auth) {
-                    let _ = stream.shutdown(Shutdown::Both);
-                    return Ok(());
-                }
-                cursor_id = cursor_id.max(ev.id);
-                let task_opt = tasks_by_id.get(&ev.task_id).and_then(|t| t.as_ref());
-                let workspaces = task_opt
-                    .map(|t| collect_task_workspaces_from_bots(&bots_by_slug, t))
-                    .unwrap_or_default();
-                let safe_task =
-                    task_opt.map(|t| sanitize_task_for_ui_with_workspaces(t, &workspaces));
-                let safe_ev = sanitize_task_event_for_ui(&ev, &workspaces);
-                let payload = json!({
-                    "task": safe_task,
-                    "event": safe_ev,
-                    "counts": counts,
-                });
-                let is_confirm = ev.event_kind == "needs_confirm"
-                    && task_opt.is_some_and(|t| t.state == TaskState::NeedsConfirm);
-                if is_confirm
-                    && write_ui_sse_frame(stream, "needs_confirm", Some(ev.id), &payload, scrub)
-                        .is_err()
-                {
-                    return Ok(());
-                }
-                if write_ui_sse_frame(stream, "task_update", Some(ev.id), &payload, scrub).is_err()
-                {
-                    return Ok(());
+        // Reconnect / cross-process fallback check at most once per second using reused read-only WAL handle.
+        if last_db_replay.elapsed() >= Duration::from_secs(1) {
+            last_db_replay = Instant::now();
+            if let Some(ref db) = ro_db {
+                if let Ok(evs) = db.list_all_task_events_since(cursor_id, 100) {
+                    if !evs.is_empty() {
+                        let mut tasks_by_id: BTreeMap<u64, Option<TaskRecord>> = BTreeMap::new();
+                        for ev in &evs {
+                            tasks_by_id
+                                .entry(ev.task_id)
+                                .or_insert_with(|| db.get_task(ev.task_id).ok().flatten());
+                        }
+                        let counts = db.task_counts().ok().unwrap_or_default();
+                        let loaded_bots = home.list_bots().unwrap_or_default();
+                        let bots_by_slug: HashMap<&str, &BotConfig> =
+                            loaded_bots.iter().map(|b| (b.slug.as_str(), b)).collect();
+                        for ev in evs {
+                            if !ui_state.is_sse_auth_still_valid(&auth) {
+                                drop(sse_guard);
+                                let _ = stream.shutdown(Shutdown::Both);
+                                return Ok(());
+                            }
+                            cursor_id = cursor_id.max(ev.id);
+                            let task_opt = tasks_by_id.get(&ev.task_id).and_then(|t| t.as_ref());
+                            let workspaces = task_opt
+                                .map(|t| collect_task_workspaces_from_bots(&bots_by_slug, t))
+                                .unwrap_or_default();
+                            let safe_task = task_opt
+                                .map(|t| sanitize_task_for_ui_with_workspaces(t, &workspaces));
+                            let safe_ev = sanitize_task_event_for_ui(&ev, &workspaces);
+                            let payload = json!({
+                                "task": safe_task,
+                                "event": safe_ev,
+                                "counts": counts,
+                            });
+                            let is_confirm = ev.event_kind == "needs_confirm"
+                                && task_opt.is_some_and(|t| t.state == TaskState::NeedsConfirm);
+                            if is_confirm
+                                && write_ui_sse_frame(
+                                    stream,
+                                    "needs_confirm",
+                                    Some(ev.id),
+                                    &payload,
+                                    scrub,
+                                )
+                                .is_err()
+                            {
+                                return Ok(());
+                            }
+                            if write_ui_sse_frame(
+                                stream,
+                                "task_update",
+                                Some(ev.id),
+                                &payload,
+                                scrub,
+                            )
+                            .is_err()
+                            {
+                                return Ok(());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -11863,12 +12180,10 @@ fn handle_ui_sse(
             if cur_bots_fp != last_bots_fp {
                 last_bots_fp = cur_bots_fp;
                 if !ui_state.is_sse_auth_still_valid(&auth) {
-                    let _ = stream.shutdown(Shutdown::Both);
-                    return Ok(());
+                    break;
                 }
-                let latest_ev_id = home
-                    .open_db()
-                    .ok()
+                let latest_ev_id = ro_db
+                    .as_ref()
                     .and_then(|db| db.latest_task_event_id().ok())
                     .unwrap_or(0);
                 let cached = ui_state
@@ -11923,8 +12238,7 @@ fn handle_ui_sse(
                 last_evolve_ver = evolve_ver;
                 last_evolve_wm = cur_wm;
                 if !ui_state.is_sse_auth_still_valid(&auth) {
-                    let _ = stream.shutdown(Shutdown::Both);
-                    return Ok(());
+                    break;
                 }
                 let evolve_payload = match BotOrchestrator::new(home.clone())
                     .evolve_overview(effective_evolve_bot)
@@ -11933,8 +12247,7 @@ fn handle_ui_sse(
                     Err(e) => json!({ "bot": effective_evolve_bot, "error": e.to_string() }),
                 };
                 if !ui_state.is_sse_auth_still_valid(&auth) {
-                    let _ = stream.shutdown(Shutdown::Both);
-                    return Ok(());
+                    break;
                 }
                 if write_ui_sse_frame_evolve(stream, "evolve_update", None, &evolve_payload, scrub)
                     .is_err()
@@ -11947,15 +12260,14 @@ fn handle_ui_sse(
         let orch_ver = ui_state.orch_state_version.load(Ordering::SeqCst);
         if orch_ver != last_orch_ver || last_orch_scan.elapsed() >= Duration::from_secs(1) {
             last_orch_scan = Instant::now();
-            // Team runs may also be moved by the CLI or another process.
-            let (cur_room_seq, cur_team_mark) = home
-                .open_db()
-                .map(|db| {
+            let (cur_room_seq, cur_team_mark) = ro_db.as_ref().map_or_else(
+                || (last_room_seq, last_team_mark.clone()),
+                |db| {
                     let room = db.latest_room_sequence().unwrap_or(last_room_seq);
                     let team = db.latest_delegation_watermark();
                     (room, team.unwrap_or_else(|_| last_team_mark.clone()))
-                })
-                .unwrap_or_else(|_| (last_room_seq, last_team_mark.clone()));
+                },
+            );
             if orch_ver != last_orch_ver
                 || cur_room_seq != last_room_seq
                 || cur_team_mark != last_team_mark
@@ -11964,8 +12276,7 @@ fn handle_ui_sse(
                 last_room_seq = cur_room_seq;
                 last_team_mark = cur_team_mark;
                 if !ui_state.is_sse_auth_still_valid(&auth) {
-                    let _ = stream.shutdown(Shutdown::Both);
-                    return Ok(());
+                    break;
                 }
                 let cached = ui_state
                     .sse_cache
@@ -11998,8 +12309,7 @@ fn handle_ui_sse(
 
         if last_ping.elapsed() >= runtime.sse_ping_interval {
             if !ui_state.is_sse_auth_still_valid(&auth) {
-                let _ = stream.shutdown(Shutdown::Both);
-                return Ok(());
+                break;
             }
             last_ping = Instant::now();
             if write_ui_sse_frame(
@@ -12011,26 +12321,11 @@ fn handle_ui_sse(
             )
             .is_err()
             {
-                return Ok(());
+                break;
             }
-        }
-
-        if drain_more {
-            continue;
-        }
-
-        let mut remaining = runtime.sse_poll_interval;
-        while !remaining.is_zero() {
-            if ui_state.shutdown.load(Ordering::Relaxed) || !ui_state.is_sse_auth_still_valid(&auth)
-            {
-                let _ = stream.shutdown(Shutdown::Both);
-                return Ok(());
-            }
-            let step = remaining.min(Duration::from_millis(50));
-            thread::sleep(step);
-            remaining = remaining.saturating_sub(step);
         }
     }
+    drop(sse_guard);
     let _ = stream.shutdown(Shutdown::Both);
     Ok(())
 }
@@ -16414,6 +16709,7 @@ exit 0
                 "read /Volumes/WorkSSD/repo/src/lib.rs and /opt/homebrew/bin/node.".into(),
             ),
             error_text: Some("missing /opt/custom/tool".into()),
+            error_code: None,
             confirm_question: None,
             confirm_options: vec![],
             confirm_choice_index: None,
@@ -16989,14 +17285,14 @@ exit 0
         );
         assert_eq!(
             corrupt_json["oauth_agents"].as_array().map(|a| a.len()),
-            Some(7),
+            Some(jeo_bot_types::CliAgentKind::ALL.len()),
             "{corrupt_json}"
         );
         assert_eq!(
             corrupt_json["oauth_providers"]["agents"]
                 .as_array()
                 .map(|a| a.len()),
-            Some(7),
+            Some(jeo_bot_types::CliAgentKind::ALL.len()),
             "{corrupt_json}"
         );
         assert_eq!(

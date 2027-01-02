@@ -5,6 +5,7 @@ members = [
     "crates/jeo-bot-policy",
     "crates/jeo-bot-jev",
     "crates/jeo-bot-kg",
+    "crates/jeo-bot-plugins",
     "crates/jeo-bot-store",
     "crates/jeo-bot-ai",
     "crates/jeo-bot-mcp",
@@ -37,6 +38,7 @@ jeo-bot-types = { path = "crates/jeo-bot-types" }
 jeo-bot-policy = { path = "crates/jeo-bot-policy" }
 jeo-bot-jev = { path = "crates/jeo-bot-jev" }
 jeo-bot-kg = { path = "crates/jeo-bot-kg" }
+jeo-bot-plugins = { path = "crates/jeo-bot-plugins" }
 jeo-bot-store = { path = "crates/jeo-bot-store" }
 jeo-bot-ai = { path = "crates/jeo-bot-ai" }
 jeo-bot-mcp = { path = "crates/jeo-bot-mcp" }

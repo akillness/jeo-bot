@@ -2,12 +2,14 @@
 
 pub mod agent_auth;
 pub use agent_auth::*;
+pub mod agent_host;
+pub use agent_host::*;
 pub mod channels;
 pub use channels::*;
 mod chat_history;
 pub use chat_history::turns_of_task;
 pub mod evolve;
-#[cfg(all(test, feature = "test-loopback"))]
+#[cfg(all(test, unix, feature = "test-loopback"))]
 mod no_ai_tests;
 pub use evolve::*;
 pub mod orchestrate;
@@ -22,7 +24,13 @@ use room_run::{
 };
 pub mod router;
 pub use router::*;
+pub mod skill_debt;
+pub use skill_debt::*;
+pub mod skill_verifier;
+pub use skill_verifier::*;
 mod slack_threads;
+pub mod superagent;
+pub use superagent::*;
 pub mod tasks;
 pub use tasks::*;
 mod team_coding;
@@ -42,11 +50,14 @@ mod team_trouble;
 use chrono::{DateTime, TimeZone, Utc};
 use jeo_bot_agent::hooks::SkillOutcomeHook;
 pub use jeo_bot_agent::{
-    assemble_secretary_prompt_with_budget, assemble_secretary_prompt_with_kg,
-    assemble_secretary_prompt_with_kg_and_blocked_skills, estimate_tokens, AgentError,
-    CuaActionRequest, CuaActionVerdict, CuaExecutionPipeline, CuaGateStage, HookPipeline,
-    LoopGuard, PromptAssemblyContext, ToolGate, TurnHookEvent, TurnHookPhase, TurnRuntimeGuard,
-    DEFAULT_MAX_REPEATS,
+    assemble_secretary_prompt_with_budget, assemble_secretary_prompt_with_central_skills,
+    assemble_secretary_prompt_with_companion, assemble_secretary_prompt_with_kg,
+    assemble_secretary_prompt_with_kg_and_blocked_skills, assemble_secretary_prompt_with_tiers,
+    distill_verified_trajectories, estimate_tokens, format_companion_prefs_prompt_block,
+    AgentDispatchRequest, AgentError, AgentTelemetryEvent, CuaActionRequest, CuaActionVerdict,
+    CuaExecutionPipeline, CuaGateStage, DistillOutcome, DistillRequest, HookPipeline, LoopGuard,
+    PromptAssemblyContext, SteerCommand, StepTelemetryPublisher, ToolGate, TurnHookEvent,
+    TurnHookPhase, TurnRuntimeGuard, DEFAULT_MAX_REPEATS,
 };
 pub use jeo_bot_ai::{
     default_route_for_provider, probe_claude_cli, probe_ollama_reachable, AgentBinaryOverrides,
@@ -55,11 +66,16 @@ pub use jeo_bot_ai::{
 };
 use jeo_bot_ai::{AiError, AiRouter, ChatRequest, ChatResponse};
 pub use jeo_bot_ai::{CancelToken, RunControl};
+pub use jeo_bot_jev::IntentCapability;
 pub use jeo_bot_jev::{
     CompressedCommandOutput, IdleP2EvalOutcome, IdleP2EvalRunner, IdleP2EvalSnapshot,
     JevRouterStatusSnapshot, OutputCompressor, RawCommandOutput,
 };
 use jeo_bot_jev::{JevRouter, LocalBgeM3Http, LocalBgeRerankerClient};
+pub use jeo_bot_kg::{
+    BotMemoryBlock, CentralEntityRecord, CentralPromotionLogEntry, CentralPromotionRequest,
+    CentralPromotionResult, Mem0DistillOp, Mem0DistillRequest, Mem0DistillResult,
+};
 pub use jeo_bot_kg::{KgDb, KgError};
 use jeo_bot_mcp::{
     call_http_tool, call_stdio_tool, list_bot_mcp_summaries, load_bot_tools, qualify_mcp_tool,
@@ -773,6 +789,16 @@ impl BotOrchestrator {
     }
 
     pub fn create_bot(&self, params: CreateBotParams) -> Result<BotConfig, BotsError> {
+        if jeo_bot_policy::is_reserved_bot_slug(&params.name)
+            || params
+                .slug
+                .as_deref()
+                .is_some_and(jeo_bot_policy::is_reserved_bot_slug)
+        {
+            return Err(BotsError::InvalidArg(
+                "bot slug/name '__central__' and '__*'-prefixed names are reserved".to_string(),
+            ));
+        }
         let make = |slug: &str| self.create_bot_as(slug, params.clone());
         self.with_free_slug(&params.name, params.slug.as_deref(), make)
     }
@@ -1215,8 +1241,9 @@ impl BotOrchestrator {
             )
             .ok()
         });
-        // R2-M6 + R3-L6: Block any skill registered in a non-active lifecycle state; fail closed on kg.db error.
-        let blocked_skills: BTreeSet<String> = match kg_db_opt.as_ref() {
+        // R2-M6 + R3-L6 + S2-C: Block any skill registered in a non-active lifecycle state OR
+        // disabled in `bot_skills_v2`; fail closed on kg.db error.
+        let mut blocked_skills: BTreeSet<String> = match kg_db_opt.as_ref() {
             Some(kg) => kg
                 .list_skills(Some(&bot.slug))?
                 .into_iter()
@@ -1225,7 +1252,51 @@ impl BotOrchestrator {
                 .collect(),
             None => BTreeSet::new(),
         };
-        let assembled = assemble_secretary_prompt_with_kg_and_blocked_skills(
+        if let Ok(db) = self.home.open_db() {
+            if let Ok(v2_skills) = db.list_bot_skills_v2(Some(&bot.slug)) {
+                for sk in v2_skills {
+                    if !sk.enabled {
+                        blocked_skills.insert(sk.slug);
+                    }
+                }
+            }
+        }
+        let tier2_core_blocks = kg_db_opt.as_ref().and_then(|kg| {
+            kg.pack_memory_blocks_for_prompt(
+                &bot.slug,
+                jeo_bot_policy::DEFAULT_CORE_MEMORY_BUDGET_CHARS as usize,
+            )
+            .ok()
+        });
+        let tier3_central_block = kg_db_opt.as_ref().and_then(|kg| {
+            kg.pack_central_context_for_prompt(
+                prompt,
+                jeo_bot_policy::DEFAULT_KG_MEMORY_BUDGET_CHARS / 2,
+            )
+            .ok()
+        });
+        let central_verified_skills: Vec<(String, String)> = self
+            .home
+            .open_db()
+            .ok()
+            .and_then(|db| {
+                db.list_verified_skill_contracts(
+                    Some(jeo_bot_policy::VerifiedSkillScope::Central),
+                    None,
+                    Some(jeo_bot_policy::VerifiedSkillState::CentralVerified),
+                )
+                .ok()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.skill_slug, c.skill_toon))
+            .collect();
+        let companion_block = self.home.open_db().ok().and_then(|db| {
+            db.get_companion_preferences().ok().map(|p| {
+                format_companion_prefs_prompt_block(p.display_callsign.as_deref(), &p.tone_style)
+            })
+        });
+        let assembled = assemble_secretary_prompt_with_companion(
             &self.home,
             &bot,
             PromptAssemblyContext {
@@ -1237,6 +1308,10 @@ impl BotOrchestrator {
             },
             kg_packed.as_ref(),
             Some(&blocked_skills),
+            tier2_core_blocks.as_deref(),
+            tier3_central_block.as_deref(),
+            (!central_verified_skills.is_empty()).then_some(central_verified_skills.as_slice()),
+            companion_block.as_deref(),
         )?;
         let effective_role = opts.role.or(bot.role);
         let explicit_agent = opts.agent.or(bot.agent);
@@ -2506,7 +2581,7 @@ impl BotOrchestrator {
             let _ = db.set_pending_due_at(&deferred.id, due_iso.as_deref());
         }
 
-        let mut runs = Vec::new();
+        let mut jobs_to_run = Vec::new();
         let mut loop_guard = LoopGuard::new(plan.run.len().max(1) as u32, DEFAULT_MAX_REPEATS);
         for job in &plan.run {
             let Some(candidate_rule) = by_id.get(&job.id) else {
@@ -2523,130 +2598,166 @@ impl BotOrchestrator {
                 skipped_leased += 1;
                 continue;
             }
-            // M5: atomically claim + re-verify enabled state under BEGIN IMMEDIATE and hold lease until commit.
-            let Some(rule) =
-                db.claim_schedule_rule_for_tick(&job.id, now_ms_u as i64, 10 * 60 * 1_000)?
-            else {
-                skipped_leased += 1;
-                continue;
-            };
-            let lease_key = format!("auto:{}", rule.id);
-            let _lease = LeaseGuard::new(&db, lease_key);
-            let still_due =
-                match_rule_due(&rule, now, now_ms_u).is_some() || rule.pending_due_at.is_some();
-            if !still_due {
-                skipped_leased += 1;
-                continue;
-            }
-            let matched_due_at = Utc
-                .timestamp_millis_opt(job.due_ms as i64)
-                .single()
-                .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-                .unwrap_or_else(now_iso);
+            jobs_to_run.push(job.clone());
+        }
+        drop(db);
 
-            let mut asks = None;
-            let res = self.ask_or_wait(&rule.slug, &rule.prompt, opts, &mut asks);
-            match res {
-                Ok(mut resp) => {
-                    if let Some(task) = asks {
-                        resp.text = format!("{ASKS_WITH_TASK}{task} asks for your OK first.");
-                    }
-                    let quiet = is_quiet_reply(&resp.text);
-                    let hash = if quiet {
-                        rule.last_output_hash.clone().unwrap_or_default()
-                    } else {
-                        hash_normalized_output(&resp.text)
-                    };
-                    let (mut delivered, mut delivery_status) = should_deliver(
-                        rule.delivery_mode,
-                        &resp.text,
-                        &hash,
-                        rule.last_output_hash.as_deref(),
-                        false,
-                    );
-                    if delivered
-                        && matches!(
-                            rule.delivery_mode,
-                            DeliveryMode::Discord | DeliveryMode::Slack
-                        )
-                    {
-                        let mode_kind = match rule.delivery_mode {
-                            DeliveryMode::Discord => ChannelKind::Discord,
-                            DeliveryMode::Slack => ChannelKind::Slack,
-                            _ => unreachable!(),
+        let outcomes: Vec<(bool, Option<ScheduleRun>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = jobs_to_run
+                .into_iter()
+                .map(|job| {
+                    let opts_clone = opts.clone();
+                    scope.spawn(move || -> (bool, Option<ScheduleRun>) {
+                        let Ok(tdb) = self.home.open_db() else {
+                            return (true, None);
                         };
-                        if let Some(target) = &rule.delivery_target {
-                            let transport = ChannelTransport::production();
-                            if let Err(err) = self.deliver_scheduled_channel(
-                                mode_kind,
-                                target,
-                                &resp.text,
-                                opts.dry_run,
-                                &transport,
-                            ) {
-                                delivered = false;
-                                delivery_status = "channel_error";
-                                let _ = db.append_audit_event(
-                                    "schedule",
-                                    "channel_delivery_error",
-                                    Some(&rule.slug),
-                                    None,
-                                    json!({ "rule_id": rule.id, "target": target, "error": err.to_string() }),
-                                );
-                            }
-                        } else {
-                            delivered = false;
-                            delivery_status = "missing_channel_target";
+                        // M5: atomically claim + re-verify enabled state under BEGIN IMMEDIATE and hold lease until commit.
+                        let Ok(Some(rule)) = tdb.claim_schedule_rule_for_tick(
+                            &job.id,
+                            now_ms_u as i64,
+                            10 * 60 * 1_000,
+                        ) else {
+                            return (true, None);
+                        };
+                        let lease_key = format!("auto:{}", rule.id);
+                        let _lease = LeaseGuard::new(&tdb, lease_key);
+                        let still_due = match_rule_due(&rule, now, now_ms_u).is_some()
+                            || rule.pending_due_at.is_some();
+                        if !still_due {
+                            return (true, None);
                         }
-                    }
-                    let status = match asks {
-                        Some(_) => TaskState::NeedsConfirm.as_str(),
-                        None if quiet => "quiet",
-                        None => "ok",
-                    };
-                    let disable_after = rule.schedule_kind == ScheduleKind::Once;
-                    let pause_reason = if disable_after {
-                        Some("completed_once")
-                    } else {
-                        None
-                    };
-                    let mut run = db.record_schedule_run_success(
-                        &rule.id,
-                        &rule.slug,
-                        status,
-                        &resp.text,
-                        &hash,
-                        delivered,
-                        delivery_status,
-                        &matched_due_at,
-                        disable_after,
-                        pause_reason,
-                    )?;
-                    run.router_trace = resp.router_trace;
-                    runs.push(run);
-                }
-                Err(BotsError::Ai(AiError::Cancelled { .. })) => {
-                    // The host is stopping. The job was not done, so it stays due.
-                    db.set_pending_due_at(&rule.id, Some(&matched_due_at))?;
-                    break;
-                }
-                Err(err) => {
-                    let trans = transition_after_failure(
-                        rule.schedule_kind,
-                        rule.consecutive_failures,
-                        rule.max_failures,
-                        rule.pause_reason.as_deref(),
-                    );
-                    runs.push(db.record_schedule_run_failure(
-                        &rule.id,
-                        &rule.slug,
-                        &err.to_string(),
-                        &matched_due_at,
-                        trans.consecutive_failures,
-                        trans.enabled,
-                        trans.pause_reason.as_deref(),
-                    )?);
-                }
+                        let matched_due_at = Utc
+                            .timestamp_millis_opt(job.due_ms as i64)
+                            .single()
+                            .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                            .unwrap_or_else(now_iso);
+
+                        let mut asks = None;
+                        let res = self.ask_or_wait(&rule.slug, &rule.prompt, &opts_clone, &mut asks);
+                        match res {
+                            Ok(mut resp) => {
+                                if let Some(task) = asks {
+                                    resp.text = format!("{ASKS_WITH_TASK}{task} asks for your OK first.");
+                                }
+                                let quiet = is_quiet_reply(&resp.text);
+                                let hash = if quiet {
+                                    rule.last_output_hash.clone().unwrap_or_default()
+                                } else {
+                                    hash_normalized_output(&resp.text)
+                                };
+                                let (mut delivered, mut delivery_status) = should_deliver(
+                                    rule.delivery_mode,
+                                    &resp.text,
+                                    &hash,
+                                    rule.last_output_hash.as_deref(),
+                                    false,
+                                );
+                                if delivered
+                                    && matches!(
+                                        rule.delivery_mode,
+                                        DeliveryMode::Discord | DeliveryMode::Slack
+                                    )
+                                {
+                                    let mode_kind = match rule.delivery_mode {
+                                        DeliveryMode::Discord => ChannelKind::Discord,
+                                        DeliveryMode::Slack => ChannelKind::Slack,
+                                        _ => unreachable!(),
+                                    };
+                                    if let Some(target) = &rule.delivery_target {
+                                        let transport = ChannelTransport::production();
+                                        if let Err(err) = self.deliver_scheduled_channel(
+                                            mode_kind,
+                                            target,
+                                            &resp.text,
+                                            opts_clone.dry_run,
+                                            &transport,
+                                        ) {
+                                            delivered = false;
+                                            delivery_status = "channel_error";
+                                            let _ = tdb.append_audit_event(
+                                                "schedule",
+                                                "channel_delivery_error",
+                                                Some(&rule.slug),
+                                                None,
+                                                json!({ "rule_id": rule.id, "target": target, "error": err.to_string() }),
+                                            );
+                                        }
+                                    } else {
+                                        delivered = false;
+                                        delivery_status = "missing_channel_target";
+                                    }
+                                }
+                                let status = match asks {
+                                    Some(_) => TaskState::NeedsConfirm.as_str(),
+                                    None if quiet => "quiet",
+                                    None => "ok",
+                                };
+                                let disable_after = rule.schedule_kind == ScheduleKind::Once;
+                                let pause_reason = if disable_after {
+                                    Some("completed_once")
+                                } else {
+                                    None
+                                };
+                                match tdb.record_schedule_run_success(
+                                    &rule.id,
+                                    &rule.slug,
+                                    status,
+                                    &resp.text,
+                                    &hash,
+                                    delivered,
+                                    delivery_status,
+                                    &matched_due_at,
+                                    disable_after,
+                                    pause_reason,
+                                ) {
+                                    Ok(mut run) => {
+                                        run.router_trace = resp.router_trace;
+                                        (false, Some(run))
+                                    }
+                                    Err(_) => (true, None),
+                                }
+                            }
+                            Err(BotsError::Ai(AiError::Cancelled { .. })) => {
+                                let _ = tdb.set_pending_due_at(&rule.id, Some(&matched_due_at));
+                                (false, None)
+                            }
+                            Err(err) => {
+                                let trans = transition_after_failure(
+                                    rule.schedule_kind,
+                                    rule.consecutive_failures,
+                                    rule.max_failures,
+                                    rule.pause_reason.as_deref(),
+                                );
+                                let run = tdb
+                                    .record_schedule_run_failure(
+                                        &rule.id,
+                                        &rule.slug,
+                                        &err.to_string(),
+                                        &matched_due_at,
+                                        trans.consecutive_failures,
+                                        trans.enabled,
+                                        trans.pause_reason.as_deref(),
+                                    )
+                                    .ok();
+                                (false, run)
+                            }
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or((true, None)))
+                .collect()
+        });
+
+        let mut runs = Vec::new();
+        for (skipped, run_opt) in outcomes {
+            if skipped {
+                skipped_leased += 1;
+            }
+            if let Some(r) = run_opt {
+                runs.push(r);
             }
         }
 
@@ -2760,19 +2871,30 @@ impl BotOrchestrator {
         Ok(db.search_memories(query, slug, limit)?)
     }
 
-    /// R3-L6: Return non-`active` skill names for prompt exclusion. Fails closed if an
-    /// existing `kg.db` cannot be opened or queried (never silently allowing drafted skills).
+    /// R3-L6 + S2-C: Return non-`active` skill names AND disabled `bot_skills_v2` slugs for
+    /// prompt exclusion. Fails closed if an existing `kg.db` cannot be opened or queried.
     pub fn blocked_skills_for_prompt(&self, slug: &str) -> Result<BTreeSet<String>, BotsError> {
-        if !self.home.kg_db_path().exists() {
-            return Ok(BTreeSet::new());
+        let mut blocked = if self.home.kg_db_path().exists() {
+            let kg = self.open_kg()?;
+            let skills = kg.list_skills(Some(slug))?;
+            skills
+                .into_iter()
+                .filter(|s| s.state != "active")
+                .map(|s| s.name)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        if let Ok(db) = self.home.open_db() {
+            if let Ok(v2_skills) = db.list_bot_skills_v2(Some(slug)) {
+                for sk in v2_skills {
+                    if !sk.enabled {
+                        blocked.insert(sk.slug);
+                    }
+                }
+            }
         }
-        let kg = self.open_kg()?;
-        let skills = kg.list_skills(Some(slug))?;
-        Ok(skills
-            .into_iter()
-            .filter(|s| s.state != "active")
-            .map(|s| s.name)
-            .collect())
+        Ok(blocked)
     }
 
     /// H1 + R2-M1: Drain durable `pending_kg_forget:*` markers persisted in `state.db` `state_meta`.
@@ -2826,6 +2948,22 @@ impl BotOrchestrator {
             let _ = db.forget_memories_by_normalized_key(&entry.bot_slug, &entry.normalized_key)?;
             if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
                 let _ = db.forget_memories_by_normalized_key(&entry.bot_slug, &raw_norm)?;
+            }
+            db.forget_subagent_traces_for_bot(&entry.bot_slug, &entry.normalized_key)?;
+            if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
+                db.forget_subagent_traces_for_bot(&entry.bot_slug, &raw_norm)?;
+            }
+            db.forget_verified_skill_contracts_for_bot(&entry.bot_slug, &entry.normalized_key)?;
+            if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
+                db.forget_verified_skill_contracts_for_bot(&entry.bot_slug, &raw_norm)?;
+            }
+            let _ = db.forget_pc_companion_data_matching(&entry.normalized_key)?;
+            if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
+                let _ = db.forget_pc_companion_data_matching(&raw_norm)?;
+            }
+            let _ = db.forget_trust_and_companion_matching(&entry.normalized_key)?;
+            if !raw_norm.is_empty() && raw_norm != entry.normalized_key {
+                let _ = db.forget_trust_and_companion_matching(&raw_norm)?;
             }
             self.home
                 .record_forgotten_tombstone(&entry.bot_slug, &entry.normalized_key)?;
@@ -2894,6 +3032,22 @@ impl BotOrchestrator {
         if !raw_norm.is_empty() && raw_norm != norm_key {
             removed_count += db.forget_memories_by_normalized_key(&slug, &raw_norm)?;
         }
+        db.forget_subagent_traces_for_bot(&slug, &norm_key)?;
+        if !raw_norm.is_empty() && raw_norm != norm_key {
+            db.forget_subagent_traces_for_bot(&slug, &raw_norm)?;
+        }
+        db.forget_verified_skill_contracts_for_bot(&slug, &norm_key)?;
+        if !raw_norm.is_empty() && raw_norm != norm_key {
+            db.forget_verified_skill_contracts_for_bot(&slug, &raw_norm)?;
+        }
+        let _ = db.forget_pc_companion_data_matching(&norm_key)?;
+        if !raw_norm.is_empty() && raw_norm != norm_key {
+            let _ = db.forget_pc_companion_data_matching(&raw_norm)?;
+        }
+        let _ = db.forget_trust_and_companion_matching(&norm_key)?;
+        if !raw_norm.is_empty() && raw_norm != norm_key {
+            let _ = db.forget_trust_and_companion_matching(&raw_norm)?;
+        }
         self.home.record_forgotten_tombstone(&slug, &norm_key)?;
         if !raw_norm.is_empty() && raw_norm != norm_key {
             self.home.record_forgotten_tombstone(&slug, &raw_norm)?;
@@ -2909,6 +3063,219 @@ impl BotOrchestrator {
             state_db_removed_count: removed_count,
             additional_state_db_removed: removed_count.saturating_sub(1),
         })
+    }
+
+    /// Fail-closed atomic forget across all 3 memory tiers (Tier 1 traces, Tier 2 blocks/KG/MEMORY.md,
+    /// and Tier 3 `__central__` + `central_promotion_log`) plus `state.db` `bot_memories` and tombstones.
+    pub fn forget_fact_across_all_tiers(
+        &self,
+        slug: &str,
+        raw_fact: &str,
+    ) -> Result<jeo_bot_kg::ForgetKgReport, BotsError> {
+        let norm_key = jeo_bot_store::normalize_memory_fact(raw_fact);
+        if norm_key.is_empty() {
+            return Err(BotsError::InvalidArg(
+                "fact to forget cannot be empty".into(),
+            ));
+        }
+        let db = self.home.open_db()?;
+        let mem_lease = format!("memory:{slug}");
+        if db.try_acquire_lease_fenced(&mem_lease, 30_000)?.is_none() {
+            return Err(BotsError::InvalidArg(format!(
+                "memory operation already in progress for bot '{slug}'"
+            )));
+        }
+        let _guard = LeaseGuard::new(&db, mem_lease);
+        let pending_key = db.record_pending_kg_forget(slug, &norm_key, raw_fact, None)?;
+        let kg = self.open_kg()?;
+        let report = kg.forget_by_normalized_key(slug, &norm_key)?;
+        let skills_root = self.home.bot_dir(slug).join("skills");
+        if skills_root.is_dir() {
+            let _ = kg.quarantine_derived_drafts_for_key(
+                slug,
+                &report.tombstone_key_hash,
+                &skills_root,
+            )?;
+            let _ = kg.scrub_quarantine_files_for_key(slug, &skills_root, &norm_key)?;
+        }
+        db.forget_memories_by_normalized_key(slug, &norm_key)?;
+        db.forget_subagent_traces_for_bot(slug, &norm_key)?;
+        db.forget_verified_skill_contracts_for_bot(slug, &norm_key)?;
+        let _ = db.forget_pc_companion_data_matching(&norm_key)?;
+        let _ = db.forget_trust_and_companion_matching(&norm_key)?;
+        self.home.record_forgotten_tombstone(slug, &norm_key)?;
+        self.home.remove_memory_lines_matching(slug, &norm_key)?;
+        db.clear_pending_kg_forget(&pending_key)?;
+        let _ = db.try_checkpoint_truncate_or_mark_pending();
+        Ok(report)
+    }
+
+    pub fn list_bot_subagents(
+        &self,
+        bot_slug: &str,
+        limit: usize,
+    ) -> Result<Vec<jeo_bot_store::SubagentRunRecord>, BotsError> {
+        let _ = self.home.load_bot(bot_slug)?;
+        let db = self.home.open_db()?;
+        Ok(db.list_subagent_runs_for_bot(bot_slug, limit)?)
+    }
+
+    pub fn get_subagent_detail(
+        &self,
+        subagent_id: &str,
+    ) -> Result<
+        Option<(
+            jeo_bot_store::SubagentRunRecord,
+            Vec<jeo_bot_store::SubagentTraceRecord>,
+        )>,
+        BotsError,
+    > {
+        let db = self.home.open_db()?;
+        let Some(run) = db.get_subagent_run(subagent_id)? else {
+            return Ok(None);
+        };
+        let traces = db.list_subagent_traces(subagent_id, 100)?;
+        Ok(Some((run, traces)))
+    }
+
+    pub fn purge_expired_subagent_traces(
+        &self,
+        cutoff_iso: Option<&str>,
+    ) -> Result<usize, BotsError> {
+        let db = self.home.open_db()?;
+        Ok(db.purge_expired_subagent_traces(cutoff_iso)?)
+    }
+
+    pub fn list_bot_memory_blocks(&self, bot_slug: &str) -> Result<Vec<BotMemoryBlock>, BotsError> {
+        let _ = self.home.load_bot(bot_slug)?;
+        let kg = self.open_kg()?;
+        Ok(kg.list_memory_blocks(bot_slug)?)
+    }
+
+    pub fn update_bot_memory_block(
+        &self,
+        bot_slug: &str,
+        block_key: &str,
+        content: &str,
+        append: bool,
+        sensitivity: Option<jeo_bot_policy::MemorySensitivity>,
+        char_cap: Option<usize>,
+    ) -> Result<BotMemoryBlock, BotsError> {
+        let _ = self.home.load_bot(bot_slug)?;
+        let kg = self.open_kg()?;
+        if append {
+            Ok(kg.memory_block_append(bot_slug, block_key, content, sensitivity)?)
+        } else {
+            Ok(kg.memory_block_replace(bot_slug, block_key, content, sensitivity, char_cap)?)
+        }
+    }
+
+    pub fn query_central_ontology(
+        &self,
+        query: Option<&str>,
+        as_of: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CentralEntityRecord>, BotsError> {
+        let kg = self.open_kg()?;
+        Ok(kg.query_central_ontology(query, as_of, limit)?)
+    }
+
+    pub fn promote_to_central_ontology(
+        &self,
+        req: &CentralPromotionRequest,
+    ) -> Result<CentralPromotionResult, BotsError> {
+        let kg = self.open_kg()?;
+        Ok(kg.promote_to_central(req)?)
+    }
+
+    pub fn list_central_promotions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<CentralPromotionLogEntry>, BotsError> {
+        let kg = self.open_kg()?;
+        Ok(kg.list_central_promotion_log(limit)?)
+    }
+
+    pub fn list_verified_skills(
+        &self,
+        bot_slug: &str,
+    ) -> Result<Vec<jeo_bot_store::VerifiedSkillContractRecord>, BotsError> {
+        let _ = self.home.load_bot(bot_slug)?;
+        let db = self.home.open_db()?;
+        Ok(db.list_verified_skill_contracts(
+            Some(jeo_bot_policy::VerifiedSkillScope::BotLocal),
+            Some(bot_slug),
+            None,
+        )?)
+    }
+
+    pub fn list_central_verified_skills(
+        &self,
+    ) -> Result<Vec<jeo_bot_store::VerifiedSkillContractRecord>, BotsError> {
+        let db = self.home.open_db()?;
+        Ok(db.list_verified_skill_contracts(
+            Some(jeo_bot_policy::VerifiedSkillScope::Central),
+            None,
+            Some(jeo_bot_policy::VerifiedSkillState::CentralVerified),
+        )?)
+    }
+
+    pub fn distill_verified_skill(
+        &self,
+        req: &DistillRequest,
+    ) -> Result<DistillOutcome, BotsError> {
+        let _ = self.home.load_bot(&req.bot_slug)?;
+        let db = self.home.open_db()?;
+        distill_verified_trajectories(&db, req).map_err(BotsError::InvalidArg)
+    }
+
+    pub fn replay_verified_skill(
+        &self,
+        runner: &dyn SkillSandboxRunner,
+        contract_id: &str,
+    ) -> Result<SkillReplayReport, BotsError> {
+        SandboxReplayVerifier::replay_contract(self, runner, contract_id, None, false)
+    }
+
+    pub fn confirm_verified_skill(
+        &self,
+        contract_id: &str,
+        owner_confirmed: bool,
+    ) -> Result<jeo_bot_store::VerifiedSkillContractRecord, BotsError> {
+        confirm_verified_skill(self, contract_id, owner_confirmed)
+    }
+
+    pub fn promote_verified_skill_to_central(
+        &self,
+        runner: &dyn SkillSandboxRunner,
+        contract_id: &str,
+        secondary_bot_slug: &str,
+        owner_confirmed: bool,
+    ) -> Result<CentralSkillPromotionReport, BotsError> {
+        promote_verified_skill_to_central(
+            self,
+            runner,
+            contract_id,
+            secondary_bot_slug,
+            owner_confirmed,
+        )
+    }
+
+    pub fn record_verified_skill_execution(
+        &self,
+        contract_id: &str,
+        succeeded: bool,
+        error_text: Option<&str>,
+    ) -> Result<jeo_bot_store::VerifiedSkillContractRecord, BotsError> {
+        SkillDebtPruner::record_execution(self, contract_id, succeeded, error_text)
+    }
+
+    pub fn prune_verified_skill(
+        &self,
+        contract_id: &str,
+        idle_days_override: Option<u32>,
+    ) -> Result<SkillDebtReport, BotsError> {
+        SkillDebtPruner::evaluate_and_prune(self, contract_id, idle_days_override)
     }
 
     pub fn memory_stats(&self, slug: &str) -> Result<MemoryStats, BotsError> {

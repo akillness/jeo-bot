@@ -1,7 +1,21 @@
 #![forbid(unsafe_code)]
 
+mod agent_layer;
+pub use agent_layer::*;
 mod engine_state;
 pub use engine_state::*;
+mod plugins_v14;
+pub use plugins_v14::*;
+mod pc_link_v17;
+pub use pc_link_v17::*;
+mod trust_companion_v18;
+pub use trust_companion_v18::*;
+mod subagent_v15;
+pub use subagent_v15::*;
+mod verified_skills_v16;
+pub use verified_skills_v16::*;
+mod superagent_v13;
+pub use superagent_v13::*;
 mod team;
 pub use team::*;
 
@@ -43,7 +57,7 @@ pub const BOT_MEMORY_LINE_CAP: usize = 200;
 /// Matches the largest persona file `jbs import` accepts.
 pub const MAX_SOUL_BYTES: usize = 512 * 1024;
 pub const BOT_READD_GUARD_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 18;
 pub const DEAD_LETTER_EVENTS_MAX_ROWS: usize = 500;
 pub const CHANNEL_EVENTS_MAX_PER_CHANNEL: usize = 5000;
 pub const ROUTER_AUDIT_MAX_ROWS: usize = 2000;
@@ -210,6 +224,39 @@ fn parse_credentials_lock(raw: &str) -> ParsedLockInfo {
     info
 }
 
+#[cfg(any(windows, test))]
+fn parse_tasklist_pid_alive(stdout: &str, pid: u32) -> bool {
+    let target = pid.to_string();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("INFO:") {
+            continue;
+        }
+        // CSV format: "image.exe","1234","Console","1","12,345 K"
+        let mut fields = trimmed.split("\",\"");
+        let _image = fields.next();
+        if let Some(pid_col) = fields.next() {
+            if pid_col.trim_matches('"').trim() == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn windows_tasklist_pid_alive(pid: u32) -> Option<bool> {
+    let out = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    Some(parse_tasklist_pid_alive(&stdout, pid))
+}
+
 fn is_process_definitely_dead(pid: u32) -> bool {
     if pid == 0 {
         return true;
@@ -229,6 +276,12 @@ fn is_process_definitely_dead(pid: u32) -> bool {
                     return true;
                 }
             }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(alive) = windows_tasklist_pid_alive(pid) {
+            return !alive;
         }
     }
     false
@@ -450,12 +503,66 @@ pub fn validate_soul(soul: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn apply_windows_private_acl(path: &Path, is_dir: bool) {
+    let Ok(user) = std::env::var("USERNAME") else {
+        return;
+    };
+    if user.trim().is_empty() {
+        return;
+    }
+    let grant = if is_dir {
+        format!("{user}:(OI)(CI)F")
+    } else {
+        format!("{user}:F")
+    };
+    let _ = std::process::Command::new("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r", &grant])
+        .output();
+}
+
+fn rename_with_retry_impl<F>(
+    max_attempts: usize,
+    delay_step: std::time::Duration,
+    mut op: F,
+) -> Result<(), std::io::Error>
+where
+    F: FnMut() -> Result<(), std::io::Error>,
+{
+    let attempts = max_attempts.max(1);
+    let mut last_err = None;
+    for attempt in 0..attempts {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt + 1 < attempts => {
+                last_err = Some(e);
+                if !delay_step.is_zero() {
+                    std::thread::sleep(delay_step.saturating_mul((attempt + 1) as u32));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
 pub fn ensure_private_dir(path: &Path) -> Result<(), StoreError> {
+    #[cfg(windows)]
+    let existed = path.exists();
     fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(windows)]
+    {
+        // Only apply ACL on directory creation; re-running icacls on an existing shared directory
+        // races with concurrent lockfile opens and triggers transient ERROR_ACCESS_DENIED (os error 5).
+        if !existed {
+            apply_windows_private_acl(path, true);
+        }
     }
     Ok(())
 }
@@ -483,7 +590,13 @@ pub fn write_private_file(path: &Path, content: &[u8]) -> Result<(), StoreError>
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
     }
-    if let Err(err) = fs::rename(&tmp, path) {
+    let max_attempts = if cfg!(windows) { 10 } else { 1 };
+    let delay_step = if cfg!(windows) {
+        std::time::Duration::from_millis(10)
+    } else {
+        std::time::Duration::ZERO
+    };
+    if let Err(err) = rename_with_retry_impl(max_attempts, delay_step, || fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
     }
@@ -491,6 +604,10 @@ pub fn write_private_file(path: &Path, content: &[u8]) -> Result<(), StoreError>
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    {
+        apply_windows_private_acl(path, false);
     }
     Ok(())
 }
@@ -531,15 +648,44 @@ impl BotHome {
     }
 
     fn default_from(var: impl Fn(&str) -> Option<String>) -> PathBuf {
+        let has_override = ["JEO_BOT_HOME", "JEO_BOTS_HOME"]
+            .iter()
+            .any(|k| var(k).is_some_and(|v| !v.trim().is_empty()));
+        if !has_override {
+            assert!(
+                !is_test_program(),
+                "this test would use the real home of the person who runs it: set JEO_BOT_HOME to a temporary folder first"
+            );
+        }
+        Self::default_home_for_platform(cfg!(windows), var, |p| p.exists())
+    }
+
+    fn default_home_for_platform(
+        is_windows: bool,
+        var: impl Fn(&str) -> Option<String>,
+        path_exists: impl Fn(&Path) -> bool,
+    ) -> PathBuf {
         for key in ["JEO_BOT_HOME", "JEO_BOTS_HOME"] {
             if let Some(v) = var(key).filter(|v| !v.trim().is_empty()) {
                 return PathBuf::from(v);
             }
         }
-        assert!(
-            !is_test_program(),
-            "this test would use the real home of the person who runs it: set JEO_BOT_HOME to a temporary folder first"
-        );
+        if is_windows {
+            let legacy = var("USERPROFILE")
+                .or_else(|| var("HOME"))
+                .map(|h| PathBuf::from(h).join(".jeo-bot"));
+            if let Some(ref leg) = legacy {
+                if path_exists(leg) {
+                    return leg.clone();
+                }
+            }
+            if let Some(local) = var("LOCALAPPDATA").filter(|v| !v.trim().is_empty()) {
+                return PathBuf::from(local).join("JeoBts");
+            }
+            if let Some(leg) = legacy {
+                return leg;
+            }
+        }
         let home = var("HOME")
             .or_else(|| var("USERPROFILE"))
             .unwrap_or_else(|| ".".to_string());
@@ -1181,6 +1327,14 @@ impl BotHome {
             }
         }
         Ok(db)
+    }
+
+    pub fn open_db_readonly(&self) -> Result<StateDb, StoreError> {
+        let db_path = self.db_path();
+        if !db_path.exists() {
+            return self.open_db();
+        }
+        StateDb::open_readonly(&db_path)
     }
 
     pub fn forbidden_roots(&self) -> Vec<PathBuf> {
@@ -2731,6 +2885,23 @@ impl StateDb {
         Ok(db)
     }
 
+    /// Open an existing WAL database with `PRAGMA query_only = ON` for reused SSE read connections.
+    pub fn open_readonly(path: &Path) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 10000;
+             PRAGMA query_only = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -8000;",
+        )?;
+        let canonical_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        Ok(Self {
+            conn,
+            db_path: Some(canonical_path.clone()),
+            instance_key: canonical_path,
+        })
+    }
+
     pub fn open_in_memory() -> Result<Self, StoreError> {
         static NEXT_MEM_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let conn = Connection::open_in_memory()?;
@@ -3247,6 +3418,83 @@ impl StateDb {
                 }
                 team::create_v11_schema(conn)?;
                 conn.execute_batch("PRAGMA user_version = 11;")?;
+                Ok(())
+            })?;
+        }
+        if version < 12 {
+            self.with_savepoint("sp_migrate_v12", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 12 {
+                    return Ok(());
+                }
+                agent_layer::create_v12_schema(conn)?;
+                conn.execute_batch("PRAGMA user_version = 12;")?;
+                Ok(())
+            })?;
+        }
+        if version < 13 {
+            self.with_savepoint("sp_migrate_v13", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 13 {
+                    return Ok(());
+                }
+                superagent_v13::create_v13_schema(conn)?;
+                conn.execute_batch("PRAGMA user_version = 13;")?;
+                Ok(())
+            })?;
+        }
+        if version < 14 {
+            self.with_savepoint("sp_migrate_v14", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 14 {
+                    return Ok(());
+                }
+                plugins_v14::create_v14_schema(conn)?;
+                conn.execute_batch("PRAGMA user_version = 14;")?;
+                Ok(())
+            })?;
+        }
+        if version < 15 {
+            self.with_savepoint("sp_migrate_v15", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 15 {
+                    return Ok(());
+                }
+                subagent_v15::create_v15_schema(conn)?;
+                conn.execute_batch("PRAGMA user_version = 15;")?;
+                Ok(())
+            })?;
+        }
+        if version < 16 {
+            self.with_savepoint("sp_migrate_v16", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 16 {
+                    return Ok(());
+                }
+                verified_skills_v16::create_v16_schema(conn)?;
+                conn.execute_batch("PRAGMA user_version = 16;")?;
+                Ok(())
+            })?;
+        }
+        if version < 17 {
+            self.with_savepoint("sp_migrate_v17", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 17 {
+                    return Ok(());
+                }
+                pc_link_v17::create_v17_schema(conn)?;
+                conn.execute_batch("PRAGMA user_version = 17;")?;
+                Ok(())
+            })?;
+        }
+        if version < 18 {
+            self.with_savepoint("sp_migrate_v18", |conn| {
+                let inner_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if inner_ver >= 18 {
+                    return Ok(());
+                }
+                trust_companion_v18::create_v18_schema(conn)?;
+                conn.execute_batch("PRAGMA user_version = 18;")?;
                 Ok(())
             })?;
         }
@@ -6367,9 +6615,25 @@ impl StateDb {
         lease_ttl_ms: i64,
         only_dry_run: bool,
     ) -> Result<Option<TaskRecord>, StoreError> {
+        self.claim_next_queued_task_with_lease_limit(
+            owner_pid,
+            lease_ttl_ms,
+            only_dry_run,
+            MAX_CONCURRENT_TASKS,
+        )
+    }
+
+    pub fn claim_next_queued_task_with_lease_limit(
+        &self,
+        owner_pid: u32,
+        lease_ttl_ms: i64,
+        only_dry_run: bool,
+        max_concurrent: u32,
+    ) -> Result<Option<TaskRecord>, StoreError> {
         let ts = now_iso();
         let expires_at = now_ms().saturating_add(lease_ttl_ms.max(1_000));
         let me = std::thread::current().id();
+        let effective_limit = max_concurrent.max(1);
         let mut inserted_lease: Option<(PathBuf, String)> = None;
         let res = self.with_savepoint("sp_claim_next_task_leased", |conn| {
             let running_count: u32 = conn.query_row(
@@ -6377,7 +6641,7 @@ impl StateDb {
                 [],
                 |r| r.get::<_, i64>(0),
             )? as u32;
-            if available_task_slots(MAX_CONCURRENT_TASKS, running_count) == 0 {
+            if available_task_slots(effective_limit, running_count) == 0 {
                 return Ok(None);
             }
             if !can_transition(TaskState::Queued, TaskState::Running) {
@@ -7083,6 +7347,16 @@ impl StateDb {
         error_text: &str,
         latency_ms: Option<u64>,
     ) -> Result<TaskRecord, StoreError> {
+        self.fail_task_with_code(task_id, error_text, None, latency_ms)
+    }
+
+    pub fn fail_task_with_code(
+        &self,
+        task_id: u64,
+        error_text: &str,
+        error_code: Option<&str>,
+        latency_ms: Option<u64>,
+    ) -> Result<TaskRecord, StoreError> {
         let id_i64 = i64::try_from(task_id)
             .map_err(|_| StoreError::InvalidArg("task_id out of range".into()))?;
         let ts = now_iso();
@@ -7107,12 +7381,20 @@ impl StateDb {
                 "UPDATE tasks
                  SET state = 'failed', stage = 'failed',
                      error_text = ?1,
-                     latency_ms = COALESCE(?2, latency_ms),
+                     error_code = ?2,
+                     latency_ms = COALESCE(?3, latency_ms),
                      owner_pid = NULL,
-                     updated_at = ?3,
-                     finished_at = ?3
-                 WHERE id = ?4 AND state = ?5",
-                params![safe_err, lat_i64, ts, id_i64, current.state.as_str()],
+                     updated_at = ?4,
+                     finished_at = ?4
+                 WHERE id = ?5 AND state = ?6",
+                params![
+                    safe_err,
+                    error_code,
+                    lat_i64,
+                    ts,
+                    id_i64,
+                    current.state.as_str()
+                ],
             )?;
             if changed == 0 {
                 return Err(StoreError::Conflict(format!(
@@ -7125,6 +7407,164 @@ impl StateDb {
                 "failed",
                 Some("failed"),
                 &safe_err,
+                error_code.map(|c| json!({ "error_code": c })).as_ref(),
+                &ts,
+            )?;
+            fetch_task_in_conn(conn, id_i64)?.ok_or(StoreError::TaskNotFound(task_id))
+        })
+    }
+
+    /// Requeue a task for live recovery steering (`retry`, `fallback_model`, `fallback_tool`,
+    /// `reroute_bot`, `resume`), clearing prior error state and preserving audit history.
+    pub fn requeue_task_for_steer(
+        &self,
+        task_id: u64,
+        updated_options: Option<&TaskExecutionOptions>,
+        new_bot_slug: Option<&str>,
+        new_model: Option<Option<&str>>,
+        new_provider: Option<Option<&str>>,
+        note: &str,
+    ) -> Result<TaskRecord, StoreError> {
+        let id_i64 = i64::try_from(task_id)
+            .map_err(|_| StoreError::InvalidArg("task_id out of range".into()))?;
+        let ts = now_iso();
+        let safe_note = redact_secrets(note).text;
+
+        self.with_savepoint("sp_requeue_task_steer", |conn| {
+            let Some(current) = fetch_task_in_conn(conn, id_i64)? else {
+                return Err(StoreError::TaskNotFound(task_id));
+            };
+            let bot_slug = new_bot_slug.unwrap_or(&current.bot_slug);
+            let options_json = if let Some(opts) = updated_options {
+                Some(serde_json::to_string(opts)?)
+            } else {
+                conn.query_row(
+                    "SELECT options_json FROM tasks WHERE id = ?1",
+                    params![id_i64],
+                    |r| r.get::<_, Option<String>>(0),
+                )?
+            };
+            let model_val = match new_model {
+                Some(v) => v.map(str::to_string),
+                None => current.model.clone(),
+            };
+            let provider_val = match new_provider {
+                Some(v) => v.map(str::to_string),
+                None => current.provider.clone(),
+            };
+            let mode_val = match (&new_model, &new_provider) {
+                (None, None) => current.mode.clone(),
+                _ => match (provider_val.as_deref(), model_val.as_deref()) {
+                    (Some(p), Some(m)) if !p.trim().is_empty() && !m.trim().is_empty() => {
+                        format!("pinned:{p}:{m}")
+                    }
+                    _ => "auto".to_string(),
+                },
+            };
+            conn.execute(
+                "UPDATE tasks
+                 SET state = 'queued', stage = 'queued',
+                     bot_slug = ?1,
+                     mode = ?2,
+                     provider = ?3,
+                     model = ?4,
+                     options_json = ?5,
+                     error_text = NULL,
+                     error_code = NULL,
+                     result_text = NULL,
+                     owner_pid = NULL,
+                     finished_at = NULL,
+                     updated_at = ?6
+                 WHERE id = ?7",
+                params![
+                    bot_slug,
+                    mode_val,
+                    provider_val,
+                    model_val,
+                    options_json,
+                    ts,
+                    id_i64
+                ],
+            )?;
+            let _ = conn.execute(
+                "DELETE FROM bot_leases WHERE lease_key = ?1",
+                params![format!("task-run:{id_i64}")],
+            );
+            insert_task_event_in_conn(
+                conn,
+                id_i64,
+                "steer_requeued",
+                Some("queued"),
+                &safe_note,
+                None,
+                &ts,
+            )?;
+            fetch_task_in_conn(conn, id_i64)?.ok_or(StoreError::TaskNotFound(task_id))
+        })
+    }
+
+    pub fn pause_task_for_steer(&self, task_id: u64, note: &str) -> Result<TaskRecord, StoreError> {
+        let id_i64 = i64::try_from(task_id)
+            .map_err(|_| StoreError::InvalidArg("task_id out of range".into()))?;
+        let ts = now_iso();
+        let safe_note = redact_secrets(note).text;
+        self.with_savepoint("sp_pause_task_steer", |conn| {
+            let Some(_current) = fetch_task_in_conn(conn, id_i64)? else {
+                return Err(StoreError::TaskNotFound(task_id));
+            };
+            conn.execute(
+                "UPDATE tasks
+                 SET state = 'cancelled', stage = 'paused',
+                     error_text = ?1, owner_pid = NULL,
+                     updated_at = ?2, finished_at = ?2
+                 WHERE id = ?3",
+                params![safe_note, ts, id_i64],
+            )?;
+            let _ = conn.execute(
+                "DELETE FROM bot_leases WHERE lease_key = ?1",
+                params![format!("task-run:{id_i64}")],
+            );
+            insert_task_event_in_conn(
+                conn,
+                id_i64,
+                "steer_paused",
+                Some("paused"),
+                &safe_note,
+                None,
+                &ts,
+            )?;
+            fetch_task_in_conn(conn, id_i64)?.ok_or(StoreError::TaskNotFound(task_id))
+        })
+    }
+
+    pub fn skip_task_for_steer(&self, task_id: u64, note: &str) -> Result<TaskRecord, StoreError> {
+        let id_i64 = i64::try_from(task_id)
+            .map_err(|_| StoreError::InvalidArg("task_id out of range".into()))?;
+        let ts = now_iso();
+        let safe_note = redact_secrets(note).text;
+        self.with_savepoint("sp_skip_task_steer", |conn| {
+            let Some(_current) = fetch_task_in_conn(conn, id_i64)? else {
+                return Err(StoreError::TaskNotFound(task_id));
+            };
+            conn.execute(
+                "UPDATE tasks
+                 SET state = 'done', stage = 'skipped',
+                     result_text = COALESCE(result_text, ?1),
+                     error_text = NULL, error_code = NULL,
+                     owner_pid = NULL, updated_at = ?2, finished_at = ?2
+                 WHERE id = ?3",
+                params![safe_note, ts, id_i64],
+            )?;
+            let _ = conn.execute(
+                "DELETE FROM bot_leases WHERE lease_key = ?1",
+                params![format!("task-run:{id_i64}")],
+            );
+            insert_task_event_in_conn(
+                conn,
+                id_i64,
+                "steer_skipped",
+                Some("skipped"),
+                &safe_note,
                 None,
                 &ts,
             )?;
@@ -7349,7 +7789,7 @@ impl StateDb {
                             route_summary, fallback_count, latency_ms, result_text, error_text,
                             confirm_question, confirm_options_json, confirm_choice_index,
                             confirm_choice_label, parent_task_id, created_at, started_at,
-                            updated_at, finished_at, options_json, session_id
+                            updated_at, finished_at, options_json, session_id, error_code
                      FROM tasks
                      WHERE bot_slug = ?1 AND state = ?2
                      ORDER BY created_at DESC, id DESC
@@ -7365,7 +7805,7 @@ impl StateDb {
                             route_summary, fallback_count, latency_ms, result_text, error_text,
                             confirm_question, confirm_options_json, confirm_choice_index,
                             confirm_choice_label, parent_task_id, created_at, started_at,
-                            updated_at, finished_at, options_json, session_id
+                            updated_at, finished_at, options_json, session_id, error_code
                      FROM tasks
                      WHERE bot_slug = ?1
                      ORDER BY created_at DESC, id DESC
@@ -7381,7 +7821,7 @@ impl StateDb {
                             route_summary, fallback_count, latency_ms, result_text, error_text,
                             confirm_question, confirm_options_json, confirm_choice_index,
                             confirm_choice_label, parent_task_id, created_at, started_at,
-                            updated_at, finished_at, options_json, session_id
+                            updated_at, finished_at, options_json, session_id, error_code
                      FROM tasks
                      WHERE state = ?1
                      ORDER BY created_at DESC, id DESC
@@ -7397,7 +7837,7 @@ impl StateDb {
                             route_summary, fallback_count, latency_ms, result_text, error_text,
                             confirm_question, confirm_options_json, confirm_choice_index,
                             confirm_choice_label, parent_task_id, created_at, started_at,
-                            updated_at, finished_at, options_json, session_id
+                            updated_at, finished_at, options_json, session_id, error_code
                      FROM tasks
                      ORDER BY created_at DESC, id DESC
                      LIMIT ?1",
@@ -7423,7 +7863,7 @@ impl StateDb {
                     route_summary, fallback_count, latency_ms, result_text, error_text,
                     confirm_question, confirm_options_json, confirm_choice_index,
                     confirm_choice_label, parent_task_id, created_at, started_at,
-                    updated_at, finished_at, options_json, session_id
+                    updated_at, finished_at, options_json, session_id, error_code
              FROM tasks
              WHERE session_id = ?1
              ORDER BY id DESC
@@ -7939,7 +8379,7 @@ impl Conversation<'_> {
                     route_summary, fallback_count, latency_ms, result_text, error_text,
                     confirm_question, confirm_options_json, confirm_choice_index,
                     confirm_choice_label, parent_task_id, created_at, started_at,
-                    updated_at, finished_at, options_json, session_id
+                    updated_at, finished_at, options_json, session_id, error_code
              FROM tasks
              WHERE id IN (
                  SELECT id FROM tasks
@@ -8184,7 +8624,7 @@ fn fetch_task_in_conn(conn: &Connection, task_id: i64) -> Result<Option<TaskReco
                     route_summary, fallback_count, latency_ms, result_text, error_text,
                     confirm_question, confirm_options_json, confirm_choice_index,
                     confirm_choice_label, parent_task_id, created_at, started_at,
-                    updated_at, finished_at, options_json, session_id
+                    updated_at, finished_at, options_json, session_id, error_code
              FROM tasks WHERE id = ?1",
             params![task_id],
             map_task_row,
@@ -8284,6 +8724,7 @@ fn map_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
         latency_ms: latency_ms.map(|v| v.max(0) as u64),
         result_text: r.get(15)?,
         error_text: r.get(16)?,
+        error_code: r.get(28).ok().flatten(),
         confirm_question,
         confirm_options,
         confirm_choice_index: choice_index.and_then(|v| usize::try_from(v).ok()),
@@ -8548,6 +8989,12 @@ impl Drop for LockFileGuard {
     }
 }
 
+fn is_windows_transient_lock_err(err: &std::io::Error) -> bool {
+    cfg!(windows)
+        && err.kind() == std::io::ErrorKind::PermissionDenied
+        && matches!(err.raw_os_error(), Some(5 | 32))
+}
+
 fn with_lease_epoch_lock<T, F>(lock_path: &Path, f: F) -> Result<T, StoreError>
 where
     F: FnOnce() -> Result<T, StoreError>,
@@ -8626,6 +9073,15 @@ where
                     match fs::remove_file(lock_path) {
                         Ok(()) => continue,
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) if is_windows_transient_lock_err(&err) => {
+                            let now = std::time::Instant::now();
+                            if now >= deadline {
+                                return Err(err.into());
+                            }
+                            let dur = std::time::Duration::from_millis(5).min(deadline - now);
+                            std::thread::sleep(dur);
+                            continue;
+                        }
                         Err(err) => return Err(err.into()),
                     }
                 }
@@ -8647,6 +9103,18 @@ where
                         % 11);
                 attempt = attempt.saturating_add(1);
                 let sleep_dur = std::time::Duration::from_millis(backoff_ms).min(deadline - now);
+                std::thread::sleep(sleep_dur);
+            }
+            // On Windows, opening a lockfile in DELETE_PENDING state returns ERROR_ACCESS_DENIED (5)
+            // or ERROR_SHARING_VIOLATION (32) briefly while the previous holder closes/unlinks it.
+            Err(e) if is_windows_transient_lock_err(&e) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(e.into());
+                }
+                attempt = attempt.saturating_add(1);
+                let sleep_dur =
+                    std::time::Duration::from_millis(5 + (attempt % 11)).min(deadline - now);
                 std::thread::sleep(sleep_dur);
             }
             Err(e) => return Err(e.into()),
@@ -8748,7 +9216,11 @@ pub fn is_pid_alive(pid: u32) -> bool {
             Err(_) => true,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_tasklist_pid_alive(pid).unwrap_or(true)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         true
     }
@@ -9783,16 +10255,37 @@ mod tests {
         let stale_ts = (now - chrono::Duration::seconds(600))
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let now_ms_val = now.timestamp_millis();
-        let current_pid = 1000u32;
+        #[cfg(any(unix, windows))]
+        struct ChildKillGuard(std::process::Child);
+        #[cfg(any(unix, windows))]
+        impl Drop for ChildKillGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
         #[cfg(unix)]
-        let mut live_child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        #[cfg(unix)]
-        let other_pid = live_child.id();
-        #[cfg(not(unix))]
+        let _live_child = ChildKillGuard(
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        #[cfg(windows)]
+        let _live_child = ChildKillGuard(
+            std::process::Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        #[cfg(any(unix, windows))]
+        let other_pid = _live_child.0.id();
+        #[cfg(not(any(unix, windows)))]
         let other_pid = 9999u32;
+        let current_pid = if other_pid == 1000 { 1001u32 } else { 1000u32 };
 
         let make = |title: &str| {
             db.create_task(NewTaskInput {
@@ -9910,11 +10403,6 @@ mod tests {
             .optional()
             .unwrap();
         assert_eq!(live_lease, Some(other_pid as i64));
-        #[cfg(unix)]
-        {
-            let _ = live_child.kill();
-            let _ = live_child.wait();
-        }
     }
 
     #[test]
@@ -12175,7 +12663,7 @@ mod tests {
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 11);
+        assert_eq!(SCHEMA_VERSION, 18);
 
         let expected_indexes = [
             "idx_tasks_created",
@@ -12981,5 +13469,178 @@ mod tests {
         assert_eq!(only_a.first().unwrap().message_id, "msg-504");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v11_to_v12_migration_is_lossless_and_idempotent() {
+        let dir = std::env::temp_dir().join(format!("jeo-bot-v12-{}", random_hex(6).unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        {
+            let db = StateDb::open(&db_path).unwrap();
+            db.conn
+                .execute_batch(
+                    "DROP TABLE IF EXISTS automations_v2;
+                     DROP TABLE IF EXISTS todo_items;
+                     DROP TABLE IF EXISTS agent_recovery_actions;
+                     DROP TABLE IF EXISTS agent_steps;
+                     DROP TABLE IF EXISTS agent_runs;
+                     PRAGMA user_version = 11;",
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO state_meta(key, value, updated_at) VALUES ('v11_marker', 'preserved', '2026-12-01T00:00:00Z')
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [],
+                )
+                .unwrap();
+        }
+        let upgraded = StateDb::open(&db_path).unwrap();
+        let ver: i64 = upgraded
+            .conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        let marker: String = upgraded
+            .conn
+            .query_row(
+                "SELECT value FROM state_meta WHERE key = 'v11_marker'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(marker, "preserved");
+        for tbl in [
+            "agent_runs",
+            "agent_steps",
+            "agent_recovery_actions",
+            "todo_items",
+            "automations_v2",
+        ] {
+            let count: i64 = upgraded
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![tbl],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "missing table {tbl}");
+        }
+        let integrity: String = upgraded
+            .conn
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let fk_issues: i64 = upgraded
+            .conn
+            .prepare("PRAGMA foreign_key_check;")
+            .unwrap()
+            .query_map([], |_| Ok(1i64))
+            .unwrap()
+            .count() as i64;
+        assert_eq!(fk_issues, 0);
+
+        let run = upgraded
+            .create_agent_run(
+                Some("s1"),
+                "sec",
+                "running",
+                r#"{"capability":"todo_item"}"#,
+            )
+            .unwrap();
+        let step = upgraded
+            .append_agent_step(
+                &run.id,
+                0,
+                "todo_item",
+                "todo_items",
+                "{}",
+                Some("{}"),
+                "completed",
+                5,
+                None,
+            )
+            .unwrap();
+        assert_eq!(step.run_id, run.id);
+        let todo = upgraded
+            .create_todo_item("sec", "Buy milk", "2%", None, Some(&run.id))
+            .unwrap();
+        let toggled = upgraded.toggle_todo_item(&todo.id).unwrap();
+        assert_eq!(toggled.state, "done");
+        assert!(upgraded.delete_todo_item(&todo.id).unwrap());
+        let auto = upgraded
+            .create_automation_v2("sec", "interval", "1h", None, "check status", None)
+            .unwrap();
+        assert_eq!(
+            upgraded.list_automations_v2(Some("sec"), 10).unwrap().len(),
+            1
+        );
+        assert_eq!(auto.kind, "interval");
+
+        drop(upgraded);
+        // Reopen idempotently
+        let reopened = StateDb::open(&db_path).unwrap();
+        assert_eq!(reopened.list_agent_runs(Some("sec"), 10).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_store_helpers_parse_tasklist_retry_rename_and_resolve_home() {
+        assert!(parse_tasklist_pid_alive(
+            "\"jbs.exe\",\"1234\",\"Console\",\"1\",\"12,000 K\"\r\n",
+            1234
+        ));
+        assert!(!parse_tasklist_pid_alive(
+            "INFO: No tasks are running which match the specified criteria.\r\n",
+            1234
+        ));
+        assert!(!parse_tasklist_pid_alive(
+            "\"jbs.exe\",\"12345\",\"Console\",\"1\",\"12,000 K\"\r\n",
+            1234
+        ));
+
+        let mut tries = 0usize;
+        rename_with_retry_impl(5, std::time::Duration::ZERO, || {
+            tries += 1;
+            if tries < 3 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "locked",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(tries, 3);
+
+        let win_new = BotHome::default_home_for_platform(
+            true,
+            |k| match k {
+                "USERPROFILE" => Some("C:\\Users\\Alice".to_string()),
+                "LOCALAPPDATA" => Some("C:\\Users\\Alice\\AppData\\Local".to_string()),
+                _ => None,
+            },
+            |_| false,
+        );
+        assert_eq!(
+            win_new,
+            PathBuf::from("C:\\Users\\Alice\\AppData\\Local").join("JeoBts")
+        );
+        let win_legacy = BotHome::default_home_for_platform(
+            true,
+            |k| match k {
+                "USERPROFILE" => Some("C:\\Users\\Alice".to_string()),
+                "LOCALAPPDATA" => Some("C:\\Users\\Alice\\AppData\\Local".to_string()),
+                _ => None,
+            },
+            |p| p.ends_with(".jeo-bot"),
+        );
+        assert_eq!(
+            win_legacy,
+            PathBuf::from("C:\\Users\\Alice").join(".jeo-bot")
+        );
     }
 }
