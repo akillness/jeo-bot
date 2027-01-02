@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -7,6 +9,7 @@ import '../l10n/strings.dart';
 import '../models/models.dart';
 import '../services/demo_backend.dart';
 import '../services/jeobts_api.dart';
+import '../theme/viewport_profile.dart';
 
 /// Transient notification item rendered by the UI shell.
 @immutable
@@ -37,7 +40,11 @@ class AppController extends ChangeNotifier {
   static const String _prefLang = 'jeobts.lang';
   static const String _prefCompactDensity = 'jeobts.compact_density';
   static const String _prefLastBaseUrl = 'jeobts.last_base_url';
+  static const String _prefViewportMode = 'jeobts.viewport_mode';
+  static const String _prefMobilePreset = 'jeobts.mobile_preset';
+  static const String _prefSavedHosts = 'jeobts.saved_hosts';
   static const int _maxToasts = 4;
+  static const int _maxSavedHosts = 20;
 
   final JeoBtsApi _api;
   final DemoBackend _demo;
@@ -51,6 +58,13 @@ class AppController extends ChangeNotifier {
   ThemeMode _themeMode = ThemeMode.system;
   AppLang _lang = AppLang.ko;
   bool _compactDensity = false;
+  ViewportMode _viewportMode = ViewportMode.auto;
+  MobileResolutionPreset _mobilePreset = MobileResolutionPreset.iphone15Pro;
+  List<SavedHostEnvironment> _savedHosts = const [];
+  PairOffer? _pairOffer;
+  List<PairedDeviceInfo> _pairedDevices = const [];
+  bool _pairingBusy = false;
+  String? _pairingError;
 
   List<BotInfo> _bots = const [];
   List<RoomInfo> _rooms = const [];
@@ -85,6 +99,26 @@ class AppController extends ChangeNotifier {
   AppLang get lang => _lang;
   AppStrings get strings => AppStrings.of(_lang);
   bool get compactDensity => _compactDensity;
+  ViewportMode get viewportMode => _viewportMode;
+  MobileResolutionPreset get mobilePreset => _mobilePreset;
+  List<SavedHostEnvironment> get savedHosts =>
+      List<SavedHostEnvironment>.unmodifiable(_savedHosts);
+  PairOffer? get pairOffer => _pairOffer;
+  List<PairedDeviceInfo> get pairedDevices =>
+      List<PairedDeviceInfo>.unmodifiable(_pairedDevices);
+  bool get pairingBusy => _pairingBusy;
+  String? get pairingError => _pairingError;
+
+  /// Detects the local host OS when running on desktop platforms.
+  static HostOsKind localHostOs() {
+    if (kIsWeb) return HostOsKind.other;
+    return switch (defaultTargetPlatform) {
+      TargetPlatform.macOS => HostOsKind.macos,
+      TargetPlatform.windows => HostOsKind.windows,
+      TargetPlatform.linux => HostOsKind.linux,
+      _ => HostOsKind.other,
+    };
+  }
 
   List<BotInfo> get bots => List<BotInfo>.unmodifiable(_bots);
   List<RoomInfo> get rooms => List<RoomInfo>.unmodifiable(_rooms);
@@ -258,6 +292,36 @@ class AppController extends ChangeNotifier {
         );
       }
 
+      final rawViewport = prefs.getString(_prefViewportMode);
+      if (rawViewport != null) {
+        _viewportMode = ViewportMode.fromWire(rawViewport);
+      }
+
+      final rawPreset = prefs.getString(_prefMobilePreset);
+      if (rawPreset != null) {
+        _mobilePreset = MobileResolutionPreset.fromWire(rawPreset);
+      }
+
+      final rawHosts = prefs.getString(_prefSavedHosts);
+      if (rawHosts != null && rawHosts.trim().isNotEmpty) {
+        try {
+          final decoded = jsonDecode(rawHosts);
+          if (decoded is List) {
+            _savedHosts = decoded
+                .whereType<Map<String, dynamic>>()
+                .map(SavedHostEnvironment.fromJson)
+                .where(
+                  (h) =>
+                      h.baseUrl.isNotEmpty &&
+                      JeoBtsApi.isValidBaseUrl(h.baseUrl),
+                )
+                .toList(growable: false);
+          }
+        } catch (_) {
+          // Ignore malformed saved host cache.
+        }
+      }
+
       if (_connection.isDemo) {
         _syncFromDemo();
       }
@@ -287,12 +351,14 @@ class AppController extends ChangeNotifier {
     _notify();
   }
 
-  /// Connects to a local or HTTPS JeoBts host with an owner access token.
+  /// Connects to a local, private LAN/Tailscale, or HTTPS JeoBts host with an owner access token.
   ///
   /// The token is never persisted in `SharedPreferences`.
   Future<String?> connectLocal({
     required String baseUrl,
     required String token,
+    HostOsKind? hostOs,
+    String? hostName,
   }) async {
     final validationError = _validateUrlInput(baseUrl);
     if (validationError != null) return validationError;
@@ -305,6 +371,20 @@ class AppController extends ChangeNotifier {
       _stopSse();
       await _api.loginWithToken(normalized, token.trim());
       await _saveLastBaseUrl(normalized);
+      final resolvedOs = hostOs ?? localHostOs();
+      await saveHostEnvironment(
+        SavedHostEnvironment(
+          id: _hostIdForUrl(normalized),
+          name: (hostName != null && hostName.trim().isNotEmpty)
+              ? hostName.trim()
+              : _defaultHostName(normalized, resolvedOs),
+          baseUrl: normalized,
+          osKind: resolvedOs,
+          transport: JeoBtsApi.classifyTransport(normalized),
+          mode: ConnectionMode.localToken,
+          lastConnectedAt: DateTime.now().toUtc().toIso8601String(),
+        ),
+      );
       _connection = ConnectionConfig(
         baseUrl: normalized,
         mode: ConnectionMode.localToken,
@@ -330,11 +410,13 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  /// Pairs this device using a host URL or `#pair=` link and a 5-minute code.
+  /// Pairs this device using a host URL, `#pair=` link, or `jeobts://pair?...` URI and a 5-minute code.
   Future<String?> pairDevice({
     required String urlOrLink,
     required String code,
     String label = '',
+    HostOsKind? hostOs,
+    String? hostName,
   }) async {
     final parsed = JeoBtsApi.parsePairingInput(urlOrLink);
     final effectiveCode = code.trim().isNotEmpty
@@ -359,6 +441,24 @@ class AppController extends ChangeNotifier {
       final returnedLabel = deviceRaw is Map<String, dynamic>
           ? (deviceRaw['label'] ?? label).toString()
           : label.trim();
+      final resolvedOs = hostOs ?? parsed.hostOs ?? HostOsKind.other;
+      final resolvedHostName = (hostName != null && hostName.trim().isNotEmpty)
+          ? hostName.trim()
+          : ((parsed.hostName != null && parsed.hostName!.trim().isNotEmpty)
+              ? parsed.hostName!.trim()
+              : _defaultHostName(normalized, resolvedOs));
+      await saveHostEnvironment(
+        SavedHostEnvironment(
+          id: _hostIdForUrl(normalized),
+          name: resolvedHostName,
+          baseUrl: normalized,
+          osKind: resolvedOs,
+          transport: JeoBtsApi.classifyTransport(normalized),
+          mode: ConnectionMode.pairedDevice,
+          deviceLabel: returnedLabel,
+          lastConnectedAt: DateTime.now().toUtc().toIso8601String(),
+        ),
+      );
       _connection = ConnectionConfig(
         baseUrl: normalized,
         mode: ConnectionMode.pairedDevice,
@@ -598,6 +698,182 @@ class AppController extends ChangeNotifier {
     _compactDensity = compact;
     _notify();
     unawaited(_saveBool(_prefCompactDensity, compact));
+  }
+
+  void setViewportMode(ViewportMode mode) {
+    if (_viewportMode == mode) return;
+    _viewportMode = mode;
+    _notify();
+    unawaited(_saveString(_prefViewportMode, mode.wireName));
+  }
+
+  void setMobilePreset(MobileResolutionPreset preset) {
+    if (_mobilePreset == preset) return;
+    _mobilePreset = preset;
+    _notify();
+    unawaited(_saveString(_prefMobilePreset, preset.wireName));
+  }
+
+  /// Persists non-sensitive host metadata (never tokens, cookies, or CSRF).
+  Future<void> saveHostEnvironment(SavedHostEnvironment host) async {
+    final normalized = JeoBtsApi.normalizeBaseUrl(host.baseUrl);
+    if (normalized.isEmpty || !JeoBtsApi.isValidBaseUrl(normalized)) return;
+    final sanitized = host.copyWith(
+      id: host.id.isNotEmpty ? host.id : _hostIdForUrl(normalized),
+      baseUrl: normalized,
+      transport: JeoBtsApi.classifyTransport(normalized),
+    );
+    final updated = <SavedHostEnvironment>[
+      sanitized,
+      ..._savedHosts.where(
+        (h) => h.id != sanitized.id && h.baseUrl != sanitized.baseUrl,
+      ),
+    ];
+    _savedHosts = updated.length > _maxSavedHosts
+        ? updated.sublist(0, _maxSavedHosts)
+        : updated;
+    _notify();
+    await _persistSavedHosts();
+  }
+
+  Future<void> removeSavedHost(String id) async {
+    final before = _savedHosts.length;
+    _savedHosts = _savedHosts.where((h) => h.id != id).toList(growable: false);
+    if (_savedHosts.length != before) {
+      _notify();
+      await _persistSavedHosts();
+    }
+  }
+
+  Future<void> loadPairingStatus() async {
+    if (_disposed) return;
+    if (_connection.isDemo) {
+      _pairingError = null;
+      _notify();
+      return;
+    }
+    _pairingBusy = true;
+    _pairingError = null;
+    _notify();
+    try {
+      final res = await _api.fetchHostingStatus();
+      final currentId = res['current_device_id']?.toString();
+      final rawDevices = res['devices'];
+      if (rawDevices is List) {
+        _pairedDevices = rawDevices
+            .whereType<Map<String, dynamic>>()
+            .map(
+              (d) => PairedDeviceInfo.fromJson(
+                d,
+                currentDeviceId: currentId,
+              ),
+            )
+            .toList(growable: false);
+      } else {
+        _pairedDevices = const [];
+      }
+    } on JeoApiException catch (e) {
+      _pairingError = _formatApiError(e);
+    } catch (e) {
+      _pairingError = e.toString();
+    } finally {
+      _pairingBusy = false;
+      _notify();
+    }
+  }
+
+  Future<void> generatePairOffer({
+    HostOsKind? hostOs,
+    String? hostName,
+  }) async {
+    if (_disposed) return;
+    final effectiveOs = hostOs ?? localHostOs();
+    final effectiveName = (hostName != null && hostName.trim().isNotEmpty)
+        ? hostName.trim()
+        : 'JeoBts ${effectiveOs.displayLabel}';
+    _pairingBusy = true;
+    _pairingError = null;
+    _notify();
+    try {
+      if (_connection.isDemo) {
+        final baseUrl = _connection.baseUrl.isNotEmpty
+            ? JeoBtsApi.normalizeBaseUrl(_connection.baseUrl)
+            : 'http://127.0.0.1:4789';
+        const code = 'JEO24-LINK7';
+        _pairOffer = PairOffer(
+          code: code,
+          url: '$baseUrl/#pair=$code',
+          jeobtsUri: JeoBtsApi.buildJeobtsPairUri(
+            baseUrl: baseUrl,
+            code: code,
+            name: effectiveName,
+            os: effectiveOs,
+          ),
+          qrRows: _sampleDemoQrRows(code),
+          expiresAt: DateTime.now()
+              .toUtc()
+              .add(const Duration(minutes: 5))
+              .toIso8601String(),
+          expiresInSecs: 300,
+          isPublic: false,
+        );
+        if (_pairedDevices.isEmpty) {
+          _pairedDevices = const [
+            PairedDeviceInfo(
+              id: 'demo-iphone',
+              label: 'iPhone 16 Pro (Demo)',
+              lastSeen: 'just now',
+              expiresAt: '30d',
+            ),
+          ];
+        }
+        return;
+      }
+
+      _pairOffer = await _api.createPairOffer(
+        hostOs: effectiveOs,
+        hostName: effectiveName,
+      );
+      await loadPairingStatus();
+    } on JeoApiException catch (e) {
+      _pairingError = _formatApiError(e);
+      showToast(_pairingError!, isError: true);
+    } catch (e) {
+      _pairingError = e.toString();
+      showToast(_pairingError!, isError: true);
+    } finally {
+      _pairingBusy = false;
+      _notify();
+    }
+  }
+
+  Future<void> revokePairedDevice(String deviceId) async {
+    if (_disposed || deviceId.trim().isEmpty) return;
+    if (_connection.isDemo) {
+      _pairedDevices = _pairedDevices
+          .where((d) => d.id != deviceId)
+          .toList(growable: false);
+      _notify();
+      return;
+    }
+    _pairingBusy = true;
+    _pairingError = null;
+    _notify();
+    try {
+      await _api.revokeDevice(deviceId);
+      _pairedDevices = _pairedDevices
+          .where((d) => d.id != deviceId)
+          .toList(growable: false);
+    } on JeoApiException catch (e) {
+      _pairingError = _formatApiError(e);
+      showToast(_pairingError!, isError: true);
+    } catch (e) {
+      _pairingError = e.toString();
+      showToast(_pairingError!, isError: true);
+    } finally {
+      _pairingBusy = false;
+      _notify();
+    }
   }
 
   void setComposerOptions({
@@ -940,7 +1216,8 @@ class AppController extends ChangeNotifier {
     final uri = Uri.tryParse(normalized);
     if (uri != null &&
         uri.scheme.toLowerCase() == 'http' &&
-        !JeoBtsApi.isLoopbackUrl(normalized)) {
+        !JeoBtsApi.isLoopbackUrl(normalized) &&
+        !JeoBtsApi.isPrivateNetworkUrl(normalized)) {
       return strings.errCleartextRemote;
     }
     if (!JeoBtsApi.isValidBaseUrl(trimmed)) {
@@ -959,6 +1236,74 @@ class AppController extends ChangeNotifier {
 
   Future<void> _saveLastBaseUrl(String url) async {
     await _saveString(_prefLastBaseUrl, url);
+  }
+
+  Future<void> _persistSavedHosts() async {
+    final encoded = jsonEncode(
+      _savedHosts.map((h) => h.toJson()).toList(growable: false),
+    );
+    await _saveString(_prefSavedHosts, encoded);
+  }
+
+  static String _hostIdForUrl(String url) {
+    final cleaned = url.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '-');
+    return cleaned.isEmpty ? 'host' : cleaned;
+  }
+
+  static String _defaultHostName(String url, HostOsKind os) {
+    final uri = Uri.tryParse(url);
+    if (uri != null && uri.host.isNotEmpty) {
+      return uri.host;
+    }
+    return 'JeoBts ${os.displayLabel}';
+  }
+
+  /// Generates a valid 21x21 QR-style matrix with standard finder/timing
+  /// patterns for offline Demo Mode preview without any external package.
+  static List<String> _sampleDemoQrRows(String seed) {
+    const n = 21;
+    final grid = List.generate(n, (_) => List<bool>.filled(n, false));
+
+    void drawFinder(int r0, int c0) {
+      for (var r = 0; r < 7; r++) {
+        for (var c = 0; c < 7; c++) {
+          final isBorder = r == 0 || r == 6 || c == 0 || c == 6;
+          final isCore = r >= 2 && r <= 4 && c >= 2 && c <= 4;
+          grid[r0 + r][c0 + c] = isBorder || isCore;
+        }
+      }
+    }
+
+    drawFinder(0, 0);
+    drawFinder(0, n - 7);
+    drawFinder(n - 7, 0);
+
+    for (var i = 8; i < n - 8; i++) {
+      grid[6][i] = i.isEven;
+      grid[i][6] = i.isEven;
+    }
+
+    var hash = 0x811c9dc5;
+    for (final cu in seed.codeUnits) {
+      hash ^= cu;
+      hash = (hash * 0x01000193) & 0xffffffff;
+    }
+    for (var r = 0; r < n; r++) {
+      for (var c = 0; c < n; c++) {
+        final inTopLeft = r < 8 && c < 8;
+        final inTopRight = r < 8 && c >= n - 8;
+        final inBottomLeft = r >= n - 8 && c < 8;
+        final isTiming = r == 6 || c == 6;
+        if (inTopLeft || inTopRight || inBottomLeft || isTiming) continue;
+        hash ^= (r * 31 + c * 17 + 7);
+        hash = (hash * 1103515245 + 12345) & 0x7fffffff;
+        grid[r][c] = ((hash >> 16) & 1) == 1;
+      }
+    }
+
+    return grid
+        .map((row) => row.map((dark) => dark ? '1' : '0').join())
+        .toList(growable: false);
   }
 
   Future<void> _saveString(String key, String value) async {

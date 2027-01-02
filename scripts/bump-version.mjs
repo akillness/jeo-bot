@@ -10,6 +10,8 @@ const noLock = process.argv.includes("--no-lock");
 
 const pkgPath = path.join(root, "package.json");
 const cargoPath = path.join(root, "Cargo.toml");
+const pubspecPath = path.join(root, "app", "pubspec.yaml");
+const downloadsPath = path.join(root, "docs", "downloads.json");
 
 const pkgRaw = fs.readFileSync(pkgPath, "utf8");
 const pkg = JSON.parse(pkgRaw);
@@ -78,8 +80,62 @@ if (!replacedCargo) {
   process.exit(1);
 }
 
+let nextBuild = null;
+let appPubspecVersion = null;
+let updatedPubspecRaw = null;
+if (fs.existsSync(pubspecPath)) {
+  const pubspecRaw = fs.readFileSync(pubspecPath, "utf8");
+  const match = /^version:\s*([0-9]+\.[0-9]+\.[0-9]+)(?:\+([0-9]+))?\s*$/m.exec(pubspecRaw);
+  if (!match) {
+    console.error("Failed to parse version line in app/pubspec.yaml");
+    process.exit(1);
+  }
+  const currentBuild = match[2] ? Number(match[2]) : 0;
+  nextBuild = currentBuild + 1;
+  appPubspecVersion = `${next}+${nextBuild}`;
+  updatedPubspecRaw = pubspecRaw.replace(
+    /^version:\s*[0-9]+\.[0-9]+\.[0-9]+(?:\+[0-9]+)?\s*$/m,
+    `version: ${appPubspecVersion}`,
+  );
+  if (updatedPubspecRaw === pubspecRaw) {
+    console.error("Failed to update version line in app/pubspec.yaml");
+    process.exit(1);
+  }
+}
+
+let updatedDownloadsRaw = null;
+if (fs.existsSync(downloadsPath)) {
+  const downloadsRaw = fs.readFileSync(downloadsPath, "utf8");
+  const downloads = JSON.parse(downloadsRaw);
+  if (!downloads.host || !downloads.app) {
+    console.error("docs/downloads.json must contain host and app objects");
+    process.exit(1);
+  }
+  if (nextBuild === null) {
+    const existingBuild = Number.isInteger(downloads.app.build) ? downloads.app.build : 0;
+    nextBuild = existingBuild + 1;
+    appPubspecVersion = `${next}+${nextBuild}`;
+  }
+  downloads.host.version = next;
+  downloads.host.tag = `v${next}`;
+  downloads.host.releaseUrl = `https://github.com/akillness/jeoBts/releases/tag/v${next}`;
+  downloads.app.version = next;
+  downloads.app.build = nextBuild;
+  downloads.app.pubspecVersion = appPubspecVersion;
+  downloads.app.versionedTag = `app-v${next}-b${nextBuild}`;
+  downloads.updatedAt = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  const trailingNewline = downloadsRaw.endsWith("\n") ? "\n" : "";
+  updatedDownloadsRaw = `${JSON.stringify(downloads, null, 2)}${trailingNewline}`;
+}
+
 fs.writeFileSync(pkgPath, updatedPkgRaw);
 fs.writeFileSync(cargoPath, updatedCargoLines.join("\n"));
+if (updatedPubspecRaw !== null) {
+  fs.writeFileSync(pubspecPath, updatedPubspecRaw);
+}
+if (updatedDownloadsRaw !== null) {
+  fs.writeFileSync(downloadsPath, updatedDownloadsRaw);
+}
 
 if (!noLock) {
   execFileSync("cargo", ["check", "--workspace", "--quiet"], {
@@ -95,6 +151,8 @@ console.log(
       previous: pkg.version,
       next,
       tag: `v${next}`,
+      nextBuild,
+      appPubspecVersion,
     },
     null,
     2,

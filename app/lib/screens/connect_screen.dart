@@ -73,6 +73,7 @@ class _ConnectScreenState extends State<ConnectScreen>
   final TextEditingController _pairUrlCtrl = TextEditingController();
   final TextEditingController _pairCodeCtrl = TextEditingController();
   final TextEditingController _deviceLabelCtrl = TextEditingController();
+  HostOsKind _selectedHostOs = HostOsKind.macos;
   String? _pairError;
   bool _pairLoading = false;
 
@@ -132,22 +133,38 @@ class _ConnectScreenState extends State<ConnectScreen>
 
   void _onPairUrlChanged(String raw) {
     if (_suppressAutoSplit) return;
-    if (!raw.contains('#pair=') && !raw.contains('pair=')) {
+    final lower = raw.toLowerCase();
+    if (!lower.startsWith('jeobts://') &&
+        !raw.contains('#pair=') &&
+        !raw.contains('pair=')) {
       if (_pairError != null) setState(() => _pairError = null);
       return;
     }
     final parsed = JeoBtsApi.parsePairingInput(raw);
     final code = parsed.code;
-    if (parsed.baseUrl.isNotEmpty && code != null && code.isNotEmpty) {
+    if (parsed.baseUrl.isNotEmpty) {
       _suppressAutoSplit = true;
       _pairUrlCtrl.value = TextEditingValue(
         text: parsed.baseUrl,
         selection: TextSelection.collapsed(offset: parsed.baseUrl.length),
       );
-      _pairCodeCtrl.value = TextEditingValue(
-        text: code,
-        selection: TextSelection.collapsed(offset: code.length),
-      );
+      if (code != null && code.isNotEmpty) {
+        _pairCodeCtrl.value = TextEditingValue(
+          text: code,
+          selection: TextSelection.collapsed(offset: code.length),
+        );
+      }
+      if (parsed.hostName != null &&
+          parsed.hostName!.isNotEmpty &&
+          _deviceLabelCtrl.text.trim().isEmpty) {
+        _deviceLabelCtrl.value = TextEditingValue(
+          text: parsed.hostName!,
+          selection: TextSelection.collapsed(offset: parsed.hostName!.length),
+        );
+      }
+      if (parsed.hostOs != null && parsed.hostOs != HostOsKind.other) {
+        _selectedHostOs = parsed.hostOs!;
+      }
       _suppressAutoSplit = false;
       setState(() => _pairError = null);
     }
@@ -155,7 +172,28 @@ class _ConnectScreenState extends State<ConnectScreen>
 
   bool _isCleartextRemote(String url) {
     final trimmed = url.trim().toLowerCase();
-    return trimmed.startsWith('http://') && !JeoBtsApi.isLoopbackUrl(trimmed);
+    return trimmed.startsWith('http://') &&
+        !JeoBtsApi.isLoopbackUrl(trimmed) &&
+        !JeoBtsApi.isPrivateNetworkUrl(trimmed);
+  }
+
+  void _applySavedHost(SavedHostEnvironment host) {
+    _suppressAutoSplit = true;
+    _pairUrlCtrl.text = host.baseUrl;
+    _localUrlCtrl.text = host.baseUrl;
+    if (host.deviceLabel.isNotEmpty) {
+      _deviceLabelCtrl.text = host.deviceLabel;
+    } else if (host.name.isNotEmpty && _deviceLabelCtrl.text.trim().isEmpty) {
+      _deviceLabelCtrl.text = host.name;
+    }
+    if (host.osKind != HostOsKind.other) {
+      _selectedHostOs = host.osKind;
+    }
+    _suppressAutoSplit = false;
+    setState(() {
+      _pairError = null;
+      _localError = null;
+    });
   }
 
   Future<void> _submitPair() async {
@@ -163,7 +201,9 @@ class _ConnectScreenState extends State<ConnectScreen>
     final rawUrl = _pairUrlCtrl.text.trim();
     var code = _pairCodeCtrl.text.trim();
 
-    if (rawUrl.contains('#pair=') || rawUrl.contains('pair=')) {
+    if (rawUrl.toLowerCase().startsWith('jeobts://') ||
+        rawUrl.contains('#pair=') ||
+        rawUrl.contains('pair=')) {
       final parsed = JeoBtsApi.parsePairingInput(rawUrl);
       if (parsed.baseUrl.isNotEmpty) {
         _pairUrlCtrl.text = parsed.baseUrl;
@@ -172,6 +212,14 @@ class _ConnectScreenState extends State<ConnectScreen>
       if (code.isEmpty && parsedCode != null && parsedCode.isNotEmpty) {
         code = parsedCode;
         _pairCodeCtrl.text = code;
+      }
+      if (parsed.hostOs != null && parsed.hostOs != HostOsKind.other) {
+        _selectedHostOs = parsed.hostOs!;
+      }
+      if (parsed.hostName != null &&
+          parsed.hostName!.isNotEmpty &&
+          _deviceLabelCtrl.text.trim().isEmpty) {
+        _deviceLabelCtrl.text = parsed.hostName!;
       }
     }
 
@@ -197,6 +245,7 @@ class _ConnectScreenState extends State<ConnectScreen>
       urlOrLink: url,
       code: code,
       label: _deviceLabelCtrl.text.trim(),
+      hostOs: _selectedHostOs,
     );
     if (!mounted) return;
     setState(() => _pairLoading = false);
@@ -235,6 +284,7 @@ class _ConnectScreenState extends State<ConnectScreen>
     final err = await widget.controller.connectLocal(
       baseUrl: url,
       token: token,
+      hostOs: _selectedHostOs,
     );
     if (!mounted) return;
     setState(() => _localLoading = false);
@@ -416,11 +466,45 @@ class _ConnectScreenState extends State<ConnectScreen>
     );
   }
 
+  Widget _buildSavedHostsSection(JeoPalette palette, AppStrings s) {
+    final hosts = widget.controller.savedHosts;
+    if (hosts.isEmpty) return const SizedBox.shrink();
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            s.savedHostsTitle,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              color: palette.textSecondary,
+            ),
+          ),
+          const SizedBox(height: 6),
+          for (var i = 0; i < hosts.length; i++) ...[
+            _SavedHostTile(
+              host: hosts[i],
+              palette: palette,
+              removeTooltip: s.removeHostTooltip,
+              onTap: () => _applySavedHost(hosts[i]),
+              onDelete: () => widget.controller.removeSavedHost(hosts[i].id),
+            ),
+            if (i < hosts.length - 1) const SizedBox(height: 6),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget _buildPairTab(JeoPalette palette, AppStrings s) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
+        _buildSavedHostsSection(palette, s),
         TextField(
           controller: _pairUrlCtrl,
           onChanged: _onPairUrlChanged,
@@ -451,6 +535,41 @@ class _ConnectScreenState extends State<ConnectScreen>
             hintText: s.deviceLabelHint,
             prefixIcon: const Icon(Icons.devices_rounded, size: 19),
           ),
+        ),
+        const SizedBox(height: 12),
+        Text(
+          s.hostOsLabel,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            color: palette.textSecondary,
+          ),
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            for (final os in const [
+              HostOsKind.macos,
+              HostOsKind.windows,
+              HostOsKind.linux,
+            ])
+              ChoiceChip(
+                label: Text(os.displayLabel),
+                selected: _selectedHostOs == os,
+                onSelected: (_) => setState(() => _selectedHostOs = os),
+                avatar: Icon(
+                  switch (os) {
+                    HostOsKind.macos => Icons.laptop_mac_rounded,
+                    HostOsKind.windows => Icons.desktop_windows_rounded,
+                    HostOsKind.linux => Icons.terminal_rounded,
+                    HostOsKind.other => Icons.computer_rounded,
+                  },
+                  size: 16,
+                ),
+              ),
+          ],
         ),
         const SizedBox(height: 10),
         Text(
@@ -492,6 +611,7 @@ class _ConnectScreenState extends State<ConnectScreen>
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
+        _buildSavedHostsSection(palette, s),
         TextField(
           controller: _localUrlCtrl,
           keyboardType: TextInputType.url,
@@ -647,6 +767,117 @@ class _ConnectScreenState extends State<ConnectScreen>
           ),
         ),
       ],
+    );
+  }
+}
+
+class _SavedHostTile extends StatelessWidget {
+  const _SavedHostTile({
+    required this.host,
+    required this.palette,
+    required this.removeTooltip,
+    required this.onTap,
+    required this.onDelete,
+  });
+
+  final SavedHostEnvironment host;
+  final JeoPalette palette;
+  final String removeTooltip;
+  final VoidCallback onTap;
+  final VoidCallback onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    final osIcon = switch (host.osKind) {
+      HostOsKind.macos => Icons.laptop_mac_rounded,
+      HostOsKind.windows => Icons.desktop_windows_rounded,
+      HostOsKind.linux => Icons.terminal_rounded,
+      HostOsKind.other => Icons.computer_rounded,
+    };
+    return Material(
+      color: palette.surface2,
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(10),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(10, 7, 4, 7),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: palette.border),
+          ),
+          child: Row(
+            children: [
+              Icon(osIcon, size: 18, color: palette.accent),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            host.name.isNotEmpty ? host.name : host.baseUrl,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: palette.text,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 1.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: palette.accentSoft,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            host.transport.displayLabel,
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                              color: palette.accent,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    Text(
+                      host.baseUrl,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontFamily: 'monospace',
+                        color: palette.textMuted,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: removeTooltip,
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                padding: EdgeInsets.zero,
+                onPressed: onDelete,
+                icon: Icon(
+                  Icons.close_rounded,
+                  size: 16,
+                  color: palette.textMuted,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

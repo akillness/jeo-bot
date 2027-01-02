@@ -5,6 +5,8 @@ import '../l10n/strings.dart';
 import '../models/models.dart';
 import '../state/app_controller.dart';
 import '../theme/jeobts_theme.dart';
+import '../theme/viewport_profile.dart';
+import '../widgets/mobile_link_panel.dart';
 import 'connect_screen.dart';
 
 /// Host connection, AI account readiness, appearance/language preferences,
@@ -45,6 +47,8 @@ class SettingsScreen extends StatelessWidget {
                   ),
                   SizedBox(height: gap),
                   _buildConnectionCard(context, s, p, compact),
+                  SizedBox(height: gap),
+                  MobileLinkPanel(controller: controller),
                   SizedBox(height: gap),
                   _buildProvidersCard(s, p, compact),
                   SizedBox(height: gap),
@@ -248,6 +252,66 @@ class SettingsScreen extends StatelessWidget {
             ],
           ),
           SizedBox(height: compact ? 12 : 14),
+          _SettingLabel(s.displayModeLabel),
+          const SizedBox(height: 6),
+          SegmentedButton<ViewportMode>(
+            showSelectedIcon: false,
+            segments: [
+              ButtonSegment<ViewportMode>(
+                value: ViewportMode.auto,
+                label: Text(
+                  s.viewportAuto,
+                  key: const Key('viewport_auto'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              ButtonSegment<ViewportMode>(
+                value: ViewportMode.mobileLinked,
+                label: Text(
+                  s.viewportMobile,
+                  key: const Key('viewport_mobile'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              ButtonSegment<ViewportMode>(
+                value: ViewportMode.desktop,
+                label: Text(
+                  s.viewportDesktop,
+                  key: const Key('viewport_desktop'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+            selected: <ViewportMode>{controller.viewportMode},
+            onSelectionChanged: (selection) {
+              if (selection.isNotEmpty) {
+                controller.setViewportMode(selection.first);
+              }
+            },
+          ),
+          SizedBox(height: compact ? 10 : 12),
+          _SettingLabel(s.mobilePresetLabel),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final preset in MobileResolutionPreset.values)
+                ChoiceChip(
+                  key: Key('preset_${preset.name}'),
+                  label: Text(
+                    preset.label,
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  selected: controller.mobilePreset == preset,
+                  onSelected: (_) => controller.setMobilePreset(preset),
+                ),
+            ],
+          ),
+          SizedBox(height: compact ? 12 : 14),
           _SettingLabel(s.languageLabel),
           const SizedBox(height: 6),
           _OptionSelector<AppLang>(
@@ -280,7 +344,7 @@ class SettingsScreen extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _InfoRow(label: s.versionLabel, value: '0.0.7+4'),
+          _InfoRow(label: s.versionLabel, value: '0.0.7+5'),
           const SizedBox(height: 6),
           _InfoRow(label: s.platformLabel, value: _platformName()),
           SizedBox(height: compact ? 10 : 12),

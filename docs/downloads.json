@@ -3,7 +3,7 @@
   "product": "JeoBts",
   "repo": "akillness/jeoBts",
   "productPage": "https://akillness.github.io/jeobts/",
-  "updatedAt": "2027-01-02T04:08:25Z",
+  "updatedAt": "2027-01-02T04:59:15Z",
   "host": {
     "version": "0.0.7",
     "tag": "v0.0.7",
@@ -24,10 +24,10 @@
   },
   "app": {
     "version": "0.0.7",
-    "build": 4,
-    "pubspecVersion": "0.0.7+4",
+    "build": 5,
+    "pubspecVersion": "0.0.7+5",
     "tag": "app-latest",
-    "versionedTag": "app-v0.0.7-b4",
+    "versionedTag": "app-v0.0.7-b5",
     "releaseUrl": "https://github.com/akillness/jeoBts/releases/tag/app-latest",
     "manifestUrl": "https://github.com/akillness/jeoBts/releases/download/app-latest/app-manifest.json",
     "sha256SumsUrl": "https://github.com/akillness/jeoBts/releases/download/app-latest/SHA256SUMS",

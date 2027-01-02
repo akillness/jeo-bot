@@ -529,6 +529,44 @@ jobs:
           publish_tag "app-latest" "JeoBts App Latest (${APP_VER}+${APP_BUILD})"
           publish_tag "$VERSIONED_TAG" "JeoBts App ${APP_VER}+${APP_BUILD}"
 
+      - name: Build release feed downloads.json
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/release-feed
+          mkdir -p /tmp/release-feed
+          node packaging/build-downloads-feed.mjs \
+            --manifest release-dist/app-manifest.json \
+            --out /tmp/release-feed/downloads.json
+
+      - name: Publish orphan release-feed branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' \
+            '# JeoBts Release Feed' \
+            '' \
+            'Auto-generated orphan branch containing `downloads.json` for product-page sync.' \
+            'Do not edit manually and never merge into `main`, `v*`, or `backup/*`.' \
+            > /tmp/release-feed/README.md
+
+          ASKPASS="$(mktemp)"
+          trap 'rm -f "$ASKPASS"' EXIT
+          printf '#!/bin/sh\ncase "$1" in\n  *Username*) echo x-access-token ;;\n  *) echo "$GH_TOKEN" ;;\nesac\n' > "$ASKPASS"
+          chmod 700 "$ASKPASS"
+
+          cd /tmp/release-feed
+          rm -rf .git
+          git init -b release-feed
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add downloads.json README.md
+          git commit -m "chore(release-feed): update downloads.json"
+          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS" \
+            git push --force "https://github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/release-feed
+
       - name: Dispatch product page sync
         env:
           PORTFOLIO_DISPATCH_TOKEN: ${{ secrets.PORTFOLIO_DISPATCH_TOKEN }}

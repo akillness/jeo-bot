@@ -111,16 +111,17 @@ class AppStrings {
   String get tabLocal => isKo ? '로컬 호스트' : 'Local Host';
   String get tabDemo => isKo ? '데모 체험' : 'Demo';
   String get hostUrlLabel => isKo ? '호스트 URL 또는 페어링 링크' : 'Host URL or Pairing Link';
-  String get hostUrlHint =>
-      isKo ? 'https://my-mac.ts.net 또는 #pair= 링크 붙여넣기' : 'https://my-mac.ts.net or paste #pair= link';
+  String get hostUrlHint => isKo
+      ? 'https://my-mac.ts.net 또는 jeobts:// · #pair= 붙여넣기'
+      : 'https://my-mac.ts.net or paste jeobts:// / #pair=';
   String get pairCodeLabel => isKo ? '페어링 코드 (10자리)' : 'Pairing code (10 chars)';
   String get pairCodeHint => 'ABCDE-FGHIJ';
   String get deviceLabelField => isKo ? '기기 이름 (선택)' : 'Device label (optional)';
   String get deviceLabelHint => isKo ? '내 아이폰 / 맥북' : 'My iPhone / MacBook';
   String get pairSubmit => isKo ? '페어링하고 시작' : 'Pair & Connect';
   String get pairHelp => isKo
-      ? '컴퓨터의 JeoBts → "휴대폰에서 사용"에서 발급한 5분 1회용 코드를 입력하세요.'
-      : 'Enter the 5-minute single-use code from JeoBts → "Use on your phone".';
+      ? '컴퓨터의 JeoBts → 모바일 연결에서 발급한 5분 1회용 코드나 jeobts://pair?... 링크를 붙여넣으세요.'
+      : 'Paste the 5-minute single-use code or jeobts://pair?... link from your desktop JeoBts host.';
   String get localUrlLabel => isKo ? '로컬 서버 주소' : 'Local server URL';
   String get localTokenLabel => isKo ? '액세스 토큰' : 'Access token';
   String get localTokenHint =>
@@ -135,8 +136,8 @@ class AppStrings {
       : 'Try all 8 starter bots, multi-bot team runs, confirmation cards, and the control plane without running a server.';
   String get demoSubmit => isKo ? '데모로 시작하기' : 'Open Demo Workspace';
   String get errCleartextRemote => isKo
-      ? '원격 서버는 반드시 https:// 주소여야 합니다. (로컬 루프백만 http:// 허용)'
-      : 'Remote hosts must use https:// (http:// is allowed only for loopback).';
+      ? '공개 서버는 반드시 https:// 주소여야 합니다. (루프백·사설 LAN·Tailscale만 http:// 허용)'
+      : 'Public hosts must use https:// (http:// is allowed only for loopback, private LAN, or Tailscale).';
   String get errInvalidUrl =>
       isKo ? '올바른 서버 URL을 입력하세요.' : 'Enter a valid server URL.';
   String get errMissingCode =>
@@ -216,6 +217,41 @@ class AppStrings {
   String get densityLabel => isKo ? '레이아웃 밀도' : 'Layout density';
   String get densityRoomy => isKo ? '여유롭게' : 'Roomy';
   String get densityCompact => isKo ? '촘촘하게' : 'Compact';
+  String get displayModeLabel =>
+      isKo ? '화면 모드 및 모바일 해상도' : 'Display & Mobile Resolution';
+  String get viewportAuto => isKo ? '자동' : 'Auto';
+  String get viewportMobile => isKo ? '모바일' : 'Mobile';
+  String get viewportDesktop => isKo ? '데스크톱' : 'Desktop';
+  String get mobilePresetLabel => isKo ? '모바일 해상도 프리셋' : 'Mobile resolution preset';
+  String get mobileLinkedLabel => isKo ? '모바일 연결 뷰' : 'Mobile Linked';
+  String get fullDesktopBtn => isKo ? '전체 데스크톱' : 'Full Desktop';
+  String get mobileViewTooltip => isKo ? '모바일 해상도로 보기' : 'Switch to Mobile View';
+  String get savedHostsTitle => isKo ? '저장된 데스크톱 호스트' : 'Saved Desktop Hosts';
+  String get hostOsLabel => isKo ? '호스트 OS' : 'Host OS';
+  String get removeHostTooltip => isKo ? '저장된 호스트 삭제' : 'Remove saved host';
+  String get mobileLinkTitle =>
+      isKo ? '모바일 ↔ macOS/Windows 연결' : 'Mobile ↔ macOS/Windows Link';
+  String get mobileLinkSubtitle => isKo
+      ? 'QR 코드 또는 jeobts:// 딥링크로 휴대폰과 데스크톱을 안전하게 페어링합니다.'
+      : 'Pair a phone with your desktop host using a QR code or jeobts:// deep link.';
+  String get generatePairQr => isKo ? 'QR 페어링 코드 발급' : 'Generate Pair QR';
+  String get rotatePairQr => isKo ? '코드 새로 발급' : 'Rotate Code';
+  String get copyJeobtsUri => isKo ? 'jeobts:// 복사' : 'Copy jeobts://';
+  String get copyPairUrl => isKo ? '웹 링크 복사' : 'Copy URL';
+  String get copyPairCode => isKo ? '코드 복사' : 'Copy Code';
+  String expiresInMinutes(int mins) =>
+      isKo ? '약 $mins분 후 만료 (1회용)' : 'Expires in ~$mins min (single-use)';
+  String get pairedDevicesTitle => isKo ? '페어링된 기기' : 'Paired Devices';
+  String get noPairedDevices =>
+      isKo ? '연결된 모바일 기기가 없습니다.' : 'No paired devices yet.';
+  String get currentDeviceBadge => isKo ? '현재 기기' : 'Current';
+  String get revokeDevice => isKo ? '연결 해제' : 'Revoke';
+  String get demoQrHint => isKo
+      ? '데모 미리보기용 샘플 QR입니다. 실제 연결은 로컬/HTTPS 호스트에서 발급하세요.'
+      : 'Sample QR for offline Demo preview. Generate on a live host for real pairing.';
+  String get localOnlyNote => isKo
+      ? '새 코드 발급은 로컬 소유자 세션에서 가능합니다.'
+      : 'Generating codes requires a local owner session.';
   String get languageLabel => isKo ? '언어' : 'Language';
   String get aboutTitle => isKo ? '정보 및 보안' : 'About & Safety';
   String get versionLabel => isKo ? '버전' : 'Version';

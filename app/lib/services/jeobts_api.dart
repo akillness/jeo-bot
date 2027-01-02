@@ -5,15 +5,19 @@ import 'dart:math';
 
 import '../models/models.dart';
 
-/// Result of parsing a JeoBts host URL or pairing link (`#pair=` or `?pair=`).
+/// Result of parsing a JeoBts host URL, `#pair=` link, or `jeobts://pair?...` URI.
 class ParsedPairingUrl {
   const ParsedPairingUrl({
     required this.baseUrl,
     this.code,
+    this.hostName,
+    this.hostOs,
   });
 
   final String baseUrl;
   final String? code;
+  final String? hostName;
+  final HostOsKind? hostOs;
 }
 
 /// One parsed Server-Sent Event frame from `/api/ui/events`.
@@ -44,7 +48,9 @@ class JeoApiException implements Exception {
 /// Security invariants:
 /// - Never puts tokens, session IDs, or pairing codes in URL query parameters.
 /// - Allows cleartext `http://` only for loopback hosts (`127.0.0.1`,
-///   `localhost`, `[::1]`, `10.0.2.2`); all remote hosts must use `https://`.
+///   `localhost`, `[::1]`, `10.0.2.2`), RFC1918 LAN, Tailscale CGNAT
+///   (`100.64.0.0/10`), and IPv6 link-local/ULA (`fe80::/10`, `fc00::/7`);
+///   all public hosts must use `https://`.
 /// - Keeps session cookies and CSRF tokens strictly in memory.
 class JeoBtsApi {
   JeoBtsApi({HttpClient? client})
@@ -79,16 +85,35 @@ class JeoBtsApi {
       _cookieValue != null &&
       _cookieValue!.isNotEmpty;
 
-  /// Parses a plain host URL or pairing link such as
-  /// `https://my-mac.ts.net/#pair=ABCDE-FGHIJ` or `?pair=ABCDE-FGHIJ`.
+  /// Parses a plain host URL, `#pair=` / `?pair=` link, or deep-link URI such as
+  /// `jeobts://pair?server=https://my-mac.ts.net&code=ABCDE-FGHIJ&name=Mac&os=macos`.
   static ParsedPairingUrl parsePairingInput(String input) {
     final trimmed = input.trim();
     if (trimmed.isEmpty) {
       return const ParsedPairingUrl(baseUrl: '');
     }
 
-    String? code;
     final uri = Uri.tryParse(trimmed);
+    if (uri != null && uri.scheme.toLowerCase() == 'jeobts') {
+      final serverParam = _extractParam(
+        uri.query,
+        const ['server', 'host'],
+      );
+      final code = _extractParam(uri.query, const ['code', 'pair']);
+      final name = _extractParam(uri.query, const ['name', 'label']);
+      final osRaw = _extractParam(uri.query, const ['os']);
+      return ParsedPairingUrl(
+        baseUrl: serverParam != null ? normalizeBaseUrl(serverParam) : '',
+        code: (code != null && code.trim().isNotEmpty) ? code.trim() : null,
+        hostName:
+            (name != null && name.trim().isNotEmpty) ? name.trim() : null,
+        hostOs: (osRaw != null && osRaw.trim().isNotEmpty)
+            ? HostOsKind.fromWire(osRaw)
+            : null,
+      );
+    }
+
+    String? code;
     if (uri != null) {
       code = _extractPairCodeFromFragment(uri.fragment);
       code ??= _extractPairCodeFromQuery(uri.query);
@@ -130,8 +155,92 @@ class JeoBtsApi {
         host == '10.0.2.2';
   }
 
+  /// True for loopback, RFC1918 private LAN, Tailscale CGNAT (`100.64.0.0/10`),
+  /// IPv6 link-local (`fe80::/10`), and IPv6 ULA (`fc00::/7`).
+  static bool isPrivateNetworkUrl(String url) {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null) return false;
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') return false;
+    if (isLoopbackUrl(url)) return true;
+
+    final host = _stripIpv6Zone(_stripIpv6Brackets(uri.host.toLowerCase()));
+    if (host.isEmpty) return false;
+
+    final ipv4 = _parseIpv4Octets(host);
+    if (ipv4 != null) {
+      final a = ipv4[0];
+      final b = ipv4[1];
+      if (a == 10) return true; // 10.0.0.0/8
+      if (a == 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+      if (a == 192 && b == 168) return true; // 192.168.0.0/16
+      if (a == 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10
+      return false;
+    }
+
+    final firstHextet = _parseIpv6FirstHextet(host);
+    if (firstHextet != null) {
+      // fe80::/10 (link-local) and fc00::/7 (ULA, incl. fd7a:115c:a1e0::/48)
+      if (firstHextet >= 0xfe80 && firstHextet <= 0xfebf) return true;
+      if (firstHextet >= 0xfc00 && firstHextet <= 0xfdff) return true;
+    }
+    return false;
+  }
+
+  /// Classifies the network transport used to reach [url].
+  static HostTransportKind classifyTransport(String url) {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null) return HostTransportKind.https;
+    if (isLoopbackUrl(url)) return HostTransportKind.local;
+
+    final host = _stripIpv6Zone(_stripIpv6Brackets(uri.host.toLowerCase()));
+    final ipv4 = _parseIpv4Octets(host);
+    if (ipv4 != null) {
+      if (ipv4[0] == 100 && ipv4[1] >= 64 && ipv4[1] <= 127) {
+        return HostTransportKind.tailscale;
+      }
+      if (ipv4[0] == 10 ||
+          (ipv4[0] == 172 && ipv4[1] >= 16 && ipv4[1] <= 31) ||
+          (ipv4[0] == 192 && ipv4[1] == 168)) {
+        return HostTransportKind.lan;
+      }
+    } else if (_isTailscaleIpv6(host) || host.endsWith('.ts.net')) {
+      return HostTransportKind.tailscale;
+    } else if (isPrivateNetworkUrl(url) &&
+        uri.scheme.toLowerCase() == 'http') {
+      return HostTransportKind.lan;
+    }
+
+    if (uri.scheme.toLowerCase() == 'https') {
+      return HostTransportKind.https;
+    }
+    return isPrivateNetworkUrl(url)
+        ? HostTransportKind.lan
+        : HostTransportKind.https;
+  }
+
+  /// Builds a canonical `jeobts://pair?...` deep-link URI for QR/clipboard pairing.
+  static String buildJeobtsPairUri({
+    required String baseUrl,
+    required String code,
+    String? name,
+    HostOsKind? os,
+  }) {
+    final params = <String, String>{
+      'server': normalizeBaseUrl(baseUrl),
+      'code': code.trim(),
+      if (name != null && name.trim().isNotEmpty) 'name': name.trim(),
+      if (os != null && os != HostOsKind.other) 'os': os.wireName,
+    };
+    return Uri(
+      scheme: 'jeobts',
+      host: 'pair',
+      queryParameters: params,
+    ).toString();
+  }
+
   /// Validates that [url] is a parseable `http`/`https` base URL with a host,
-  /// rejecting non-loopback `http://`, embedded userinfo, and any remaining
+  /// rejecting public cleartext `http://`, embedded userinfo, and any remaining
   /// query/fragment after stripping.
   static bool isValidBaseUrl(String url) {
     final trimmed = url.trim();
@@ -161,7 +270,9 @@ class JeoBtsApi {
     if (uri.hasPort && (uri.port < 1 || uri.port > 65535)) {
       return false;
     }
-    if (scheme == 'http' && !isLoopbackUrl(normalized)) {
+    if (scheme == 'http' &&
+        !isLoopbackUrl(normalized) &&
+        !isPrivateNetworkUrl(normalized)) {
       return false;
     }
     return true;
@@ -458,6 +569,61 @@ class JeoBtsApi {
       'POST',
       '/api/ui/evolve/jev/mode',
       body: {'mode': mode},
+      includeMutationHeaders: true,
+    );
+  }
+
+  /// Fetches hosting configuration and paired devices from `GET /api/ui/hosting`.
+  Future<Map<String, dynamic>> fetchHostingStatus() =>
+      _authedRequest('GET', '/api/ui/hosting');
+
+  /// Requests a 5-minute single-use pairing code and QR matrix from the host.
+  Future<PairOffer> createPairOffer({
+    HostOsKind? hostOs,
+    String? hostName,
+  }) async {
+    final res = await _authedRequest(
+      'POST',
+      '/api/ui/hosting/pair-code',
+      body: const {},
+      includeMutationHeaders: true,
+    );
+    final code = (res['code'] ?? '').toString().trim();
+    final url = (res['url'] ?? '').toString().trim();
+    final effectiveBase = url.isNotEmpty
+        ? normalizeBaseUrl(url)
+        : (_baseUrl ?? '');
+    final rawQr = res['qr'];
+    final qrRows = rawQr is List
+        ? rawQr.map((e) => e.toString()).toList(growable: false)
+        : const <String>[];
+    final rawExp = res['expires_in_secs'];
+    final expiresInSecs = rawExp is int
+        ? rawExp
+        : (rawExp is num ? rawExp.toInt() : 300);
+    return PairOffer(
+      code: code,
+      url: url,
+      jeobtsUri: buildJeobtsPairUri(
+        baseUrl: effectiveBase,
+        code: code,
+        name: hostName,
+        os: hostOs,
+      ),
+      qrRows: qrRows,
+      expiresAt: (res['expires_at'] ?? '').toString(),
+      expiresInSecs: expiresInSecs,
+      isPublic: res['is_public'] == true,
+    );
+  }
+
+  /// Revokes a paired device session by ID.
+  Future<void> revokeDevice(String deviceId) async {
+    final encodedId = Uri.encodeComponent(deviceId.trim());
+    await _authedRequest(
+      'POST',
+      '/api/ui/hosting/devices/$encodedId/revoke',
+      body: const {},
       includeMutationHeaders: true,
     );
   }
@@ -817,11 +983,12 @@ class JeoBtsApi {
     final uri = Uri.tryParse(normalized);
     if (uri != null &&
         uri.scheme.toLowerCase() == 'http' &&
-        !isLoopbackUrl(normalized)) {
+        !isLoopbackUrl(normalized) &&
+        !isPrivateNetworkUrl(normalized)) {
       throw const JeoApiException(
         0,
         'insecure_url',
-        'Remote hosts must use https:// (http:// is allowed only for loopback).',
+        'Public hosts must use https:// (http:// is allowed only for loopback, private LAN, or Tailscale).',
       );
     }
     if (!isValidBaseUrl(trimmed)) {
@@ -941,7 +1108,7 @@ class JeoBtsApi {
       final val = segment.substring(eq + 1).trim();
       if (val.isEmpty) continue;
       try {
-        return Uri.decodeComponent(val);
+        return Uri.decodeQueryComponent(val);
       } catch (_) {
         return val;
       }
@@ -954,6 +1121,53 @@ class JeoBtsApi {
       return host.substring(1, host.length - 1);
     }
     return host;
+  }
+
+  static String _stripIpv6Zone(String host) {
+    final pct = host.indexOf('%');
+    if (pct > 0) return host.substring(0, pct);
+    return host;
+  }
+
+  static List<int>? _parseIpv4Octets(String host) {
+    final parts = host.split('.');
+    if (parts.length != 4) return null;
+    final octets = <int>[];
+    for (final part in parts) {
+      if (part.isEmpty || part.length > 3) return null;
+      final value = int.tryParse(part);
+      if (value == null || value < 0 || value > 255) return null;
+      octets.add(value);
+    }
+    return octets;
+  }
+
+  static int? _parseIpv6FirstHextet(String host) {
+    if (!host.contains(':')) return null;
+    final parsed = InternetAddress.tryParse(host);
+    if (parsed == null || parsed.type != InternetAddressType.IPv6) {
+      return null;
+    }
+    final bytes = parsed.rawAddress;
+    if (bytes.length != 16) return null;
+    return (bytes[0] << 8) | bytes[1];
+  }
+
+  static bool _isTailscaleIpv6(String host) {
+    if (!host.contains(':')) return false;
+    final parsed = InternetAddress.tryParse(host);
+    if (parsed == null || parsed.type != InternetAddressType.IPv6) {
+      return false;
+    }
+    final b = parsed.rawAddress;
+    // fd7a:115c:a1e0::/48
+    return b.length == 16 &&
+        b[0] == 0xfd &&
+        b[1] == 0x7a &&
+        b[2] == 0x11 &&
+        b[3] == 0x5c &&
+        b[4] == 0xa1 &&
+        b[5] == 0xe0;
   }
 
   static bool _containsWhitespaceOrControl(String value) {
