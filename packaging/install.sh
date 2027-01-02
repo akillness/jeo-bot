@@ -1,10 +1,10 @@
 #!/bin/sh
-# Installs the JeoBts native binary for macOS or Linux into ~/.jeo-bot/bin.
+# Installs the JeoBts native binary for macOS or Linux into ~/.jeobts/bin.
 #
-#   curl -fsSL https://github.com/akillness/jeo-bot/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/akillness/jeoBts/releases/latest/download/install.sh | sh
 #
-# Settings: JEO_BOT_HOME            state directory (default: ~/.jeo-bot)
-#           JEO_BOT_DOWNLOAD_BASE   mirror of https://github.com/akillness/jeo-bot/releases/download
+# Settings: JEO_BOT_HOME            state directory (default: ~/.jeobts)
+#           JEO_BOT_DOWNLOAD_BASE   mirror of https://github.com/akillness/jeoBts/releases/download
 #
 # render-install-scripts.mjs fills in the version and the hashes for each release.
 set -eu
@@ -36,13 +36,13 @@ main() {
     *) die "there is no prebuilt binary for $os $arch; build from source with cargo" ;;
   esac
 
-  base=${JEO_BOT_DOWNLOAD_BASE:-https://github.com/akillness/jeo-bot/releases/download}
+  base=${JEO_BOT_DOWNLOAD_BASE:-https://github.com/akillness/jeoBts/releases/download}
   case "$base" in
     https://* | http://localhost[:/]* | http://127.0.0.1[:/]*) ;;
     *) die "JEO_BOT_DOWNLOAD_BASE must start with https://" ;;
   esac
   url="${base%/}/v$VERSION/jbs-$target"
-  dir="${JEO_BOT_HOME:-$HOME/.jeo-bot}/bin"
+  dir="${JEO_BOT_HOME:-$HOME/.jeobts}/bin"
 
   (umask 077 && mkdir -p "$dir")
   dir=$(unset CDPATH && cd -- "$dir" && pwd) # a relative directory must not get into PATH

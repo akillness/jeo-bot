@@ -41,7 +41,7 @@ Section: utils
 Priority: optional
 Depends: libc6 (>= $glibc), libgcc-s1
 Installed-Size: $(du -sk "$deb/usr" | cut -f1)
-Homepage: https://github.com/akillness/jeo-bot
+Homepage: https://github.com/akillness/jeoBts
 Description: JeoBts multi-bot secretary for the terminal and the browser
  Installs the jbs command, with jb and jeobts as aliases.
 CONTROL

@@ -1,52 +1,68 @@
 flowchart LR
-    subgraph Surfaces["사용자 및 연동 표면"]
-        CLI["CLI & ratatui TUI (jbs / jb)"]
-        WebUI["Orca 3-영역 웹 대시보드 · PWA (jbs ui / serve --ui)"]
+    subgraph Surfaces["클라이언트 및 연동 표면"]
+        CLI["터미널 (jbs / jb CLI · ratatui TUI)"]
+        WebUI["웹 화면 (워크스페이스 인스펙터, 마스코트 · L0-L3 신뢰 UX)"]
+        NativeApp["4-플랫폼 네이티브 앱 (app/: macOS, iOS, Windows, Android)"]
+        Channels["Discord & Slack 채널 (서명된 웹훅, 폴링)"]
         Proxy["OpenAI & Anthropic 텍스트 프록시 (jbs serve)"]
-        Channels["Discord & Slack 채널 (Ed25519 / HMAC-SHA256)"]
+        PCLink["원격 PC 컴패니언 링크 (pull 전용)"]
     end
 
-    subgraph Runtime["Rust 코어"]
-        Orch["jeo-bot-orch (HTTP / SSE / RPC 데몬)"]
-        Bots["jeo-bot-bots (TaskExecutor, 팀 코디네이터, 룸, 스케줄러, 자가진화)"]
-        Agent["jeo-bot-agent (프롬프트, 스킬, 팀 라우터, LoopGuard, ToolGate)"]
-        AI["jeo-bot-ai (스마트 라우터, ureq + rustls, claude-cli)"]
-        MCP["jeo-bot-mcp (스코프 제한 Stdio & HTTP JSON-RPC 2.0)"]
+    subgraph Runtime["Rust 코어 (크레이트 12개, #![forbid(unsafe_code)])"]
+        Orch["jeo-bot-orch (HTTP / SSE / RPC, 호스팅, 인스펙터)"]
+        Bots["jeo-bot-bots (3계층 팀, 작업, 룸, 스케줄러, PC 링크)"]
+        Agent["jeo-bot-agent (프롬프트, 스킬, 도구 관문, 스티어링)"]
+        AI["jeo-bot-ai (스마트 라우터, ureq + rustls, 제공자)"]
+        MCP["jeo-bot-mcp (봇별 제한된 Stdio & HTTP JSON-RPC 2.0)"]
+        Plugins["jeo-bot-plugins (플러그인 수명주기와 검증된 확장)"]
+        KGStore["jeo-bot-kg · jeo-bot-store (온톨로지, WAL 저장소, 평가 큐)"]
+        TypesCLI["jeo-bot-types · jeo-bot-cli (공용 타입, jbs / TUI)"]
+        Sandbox["크로스 OS 샌드박스 (Off / Observe / Enforce)"]
     end
 
-    subgraph Governance["정책 · System-1"]
-        Policy["jeo-bot-policy (Rattle 1:1 미러: 6개 크레이트)"]
-        JEV["jeo-bot-jev (qev-gateway, BGE-M3, RTK, 벌크헤드)"]
-        CUA["옵트인 CUA 정책 파이프라인 (기본 enabled=false)"]
+    subgraph Governance["규칙, 정책과 관문"]
+        Policy["jeo-bot-policy (Rattle 13개 크레이트: 상수 336, AnTT 107, 본문 25; rattleCompilerExecuted: false)"]
+        JEV["jeo-bot-jev (qev-gateway, BGE-M3, RTK, RouteIntent)"]
+        CUA["CDP CUA 관문 (옵트인, 기본 enabled=false)"]
+        Trust["L0-L3 신뢰 사다리 (델타 승인 · 리플레이 검증)"]
     end
 
-    subgraph Storage["분리된 SQLite WAL 저장소"]
-        StateDB["state.db v11 (작업, 팀 실행, 연결 기기, 룸, 메모리, 감사)"]
-        KgDB["kg.db v1 (온톨로지, Ring-16, 스킬 HITL, 코드 인덱스)"]
+    subgraph Storage["로컬 SQLite WAL 저장소 (~/.jeobts/)"]
+        StateDB["state.db v18 (작업, 실행, 스킬, PC 링크, 신뢰, 감사)"]
+        KgDB["kg.db v2 (이중시간 중앙 온톨로지, 코드 인덱스)"]
     end
 
-    CLI --> Bots
+    CLI --> TypesCLI
+    TypesCLI --> Bots
     WebUI --> Orch
+    NativeApp --> Orch
     Proxy --> Orch
     Channels --> Bots
+    PCLink --> Bots
     Orch --> Bots
     Orch --> AI
     Bots --> Agent
     Bots --> AI
     Bots --> MCP
+    Bots --> Plugins
+    Bots --> Sandbox
     Agent --> Policy
     Agent --> CUA
+    Agent --> Trust
     AI --> JEV
     Bots --> JEV
     CUA --> JEV
-    Bots --> StateDB
-    Bots --> KgDB
+    Trust --> Policy
+    Sandbox --> Policy
+    Bots --> KGStore
+    KGStore --> StateDB
+    KGStore --> KgDB
 
     classDef surface fill:#e0f2fe,stroke:#38bdf8,color:#0c4a6e
     classDef core fill:#ffedd5,stroke:#fb923c,color:#7c2d12
     classDef policy fill:#dcfce7,stroke:#4ade80,color:#14532d
     classDef store fill:#f3e8ff,stroke:#c084fc,color:#581c87
-    class CLI,WebUI,Proxy,Channels surface
-    class Orch,Bots,Agent,AI,MCP core
-    class Policy,JEV,CUA policy
+    class CLI,WebUI,NativeApp,Channels,Proxy,PCLink surface
+    class Orch,Bots,Agent,AI,MCP,Plugins,KGStore,TypesCLI,Sandbox core
+    class Policy,JEV,CUA,Trust policy
     class StateDB,KgDB store

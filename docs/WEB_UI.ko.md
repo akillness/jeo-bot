@@ -22,7 +22,7 @@ jbs ui
 시작할 때마다 토큰이 바뀌는 것이 불편하면 JeoBts가 만들어 주는 토큰 파일을 쓰세요.
 
 ```bash
-jbs ui --token-file ~/.jeo-bot/daemon.token
+jbs ui --token-file ~/.jeobts/daemon.token
 ```
 
 JeoBts를 백그라운드에서 계속 실행하는 방법은 [HOSTING.ko.md](./HOSTING.ko.md)에 있습니다.
@@ -37,7 +37,7 @@ jbs ui [--bot <slug>] [--host 127.0.0.1] [--port 4789] [--token-env <VAR> | --to
 | 옵션 | 하는 일 |
 |---|---|
 | `--port <n>` | 4789 대신 다른 포트를 씁니다. |
-| `--token-file <path>` | 나만 읽을 수 있는 파일(`chmod 600`)에서 토큰을 읽습니다. `~/.jeo-bot/daemon.token`은 없으면 만들어 줍니다. |
+| `--token-file <path>` | 나만 읽을 수 있는 파일(`chmod 600`)에서 토큰을 읽습니다. `~/.jeobts/daemon.token`은 없으면 만들어 줍니다. |
 | `--token-env <VAR>` | 환경 변수에서 토큰을 읽습니다. `--token-file`과 둘 중 하나만 쓰세요. |
 | `--dry-run` | 시험 모드입니다. AI에게 묻지 않고 아무것도 바꾸지 않습니다. |
 | `--no-executor` | 보기만 하는 화면입니다. 여기서는 아무 일도 시작하지 않습니다. |
@@ -446,7 +446,7 @@ AI마다 한 줄이 있고 연결된 AI가 먼저 나옵니다. 줄을 누르면
 | 연결 예산 | 전용 `MAX_SSE_CONNS = 16` 예산(`MAX_CONNS = 32`, `MAX_PROXY_CONNS = 16`과 완전 분리). 연결 종료·오류·패닉 시 RAII drop guard로 즉시 반환. |
 | Host, Origin 및 CSRF | 엄격한 `Host` 검증(DNS 리바인딩 방어), 정확한 루프백 `Origin`(`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`) 또는 사용자가 설정한 공개 `https` origin 하나, `Sec-Fetch-Site` 검사 및 모든 변경 `POST /api/ui/*` 경로(`POST /api/ui/auth`, `POST /api/ui/pair` 제외)의 상수 시간 세션별 `X-Jeo-Csrf-Token` 헤더 검증을 강제합니다. 외부/유사/다른 포트 `Origin` 및 누락·불일치 CSRF는 HTTP `403`, 변경 경로의 `GET` 요청은 HTTP `405`를 반환합니다. 와일드카드 `*` CORS는 없습니다. |
 | 공개 주소와 연결한 기기 | 공개 origin으로 들어온 요청은 웹 화면, `/healthz`, 서명된 Slack·Discord 웹훅에만 닿으며, 나머지는 `403 public_origin_forbidden`을 반환합니다. 저장된 공개 주소가 없으면 터널이나 프록시를 거쳐 온 요청은 서명된 웹훅을 빼고 `403 public_address_not_saved`를 받습니다. 연결한 기기는 별도의 `jeo_ui_device` 쿠키(`HttpOnly; SameSite=Strict`, 공개 origin에서는 `Secure` 추가)를 받고, SQLite에는 그 비밀값의 SHA-256만 저장합니다. 연결한 기기와 공개 origin에서 로그인한 사용자는 메시지 쓰기, 일 시작과 중지, 질문에 답하기, 대화와 단체 대화 만들기와 변경만 할 수 있습니다([연결한 휴대폰에서](#연결한-휴대폰에서)). 그 밖의 변경은 `403 owner_session_required`를 반환합니다. 대화의 `channel_name`과 `external_thread_id`도 마찬가지입니다. **내 Tailscale 계정만**이 켜져 있으면 다른 계정의 방문자는 서명된 웹훅을 뺀 모든 경로에서 `403`을 받습니다. |
-| 인증 및 세션 쿠키 | 시작 시 한 번 출력되는 CSPRNG 토큰(`getrandom`), 또는 `--token-env <VAR>`나 `--token-file <path>`로 지정한 토큰을 사용합니다(상수 시간 비교). JeoBts가 만든 토큰은 `jbs mobile`이 실행 중인 JeoBts를 찾을 수 있도록 나만 읽을 수 있는 `~/.jeo-bot/ui-<port>.token`에도 들어 있습니다. `Ctrl+C`로 끝내면 이 파일도 지워집니다. 터미널 창을 닫아서 남은 파일로는 아무것도 열 수 없고, 다음에 시작할 때 지워집니다. 토큰을 직접 지정하지 않으면 `jbs mobile`은 `127.0.0.1`의 `GET /healthz?nonce=<16진수 64자리>`가 `~/.jeo-bot/daemon.token`이 있어야 만들 수 있는 `proof`로 답한 뒤에만 토큰을 보냅니다. 파일이 없으면 JeoBts가 시작할 때 만듭니다. 직접 정한 토큰을 이 파일에 넣었다면 32자 이상이어야 `proof`를 만들 수 있습니다. 토큰 로그인은 24시간 동안, 또는 `JeoBts`를 멈출 때까지 유지됩니다. `Authorization: Bearer <token>`(유효하지 않은 `Authorization` 헤더는 쿠키 폴백 없이 fail-closed 거부) 및 `POST /api/ui/auth`가 설정하는 `jeo_ui_session` 쿠키(`HttpOnly; SameSite=Strict; Path=/`)를 지원하여 브라우저 `EventSource`가 URL 쿼리 토큰 없이 인증합니다. 쿼리 문자열 `token`/`auth`/`api_key`/`api-key`/`x-api-key`/`apikey`/`access_token`/`authorization`/`bearer`/`jeo_ui_session`/`session`/`key`는 HTTP `400`으로 거부됩니다. |
+| 인증 및 세션 쿠키 | 시작 시 한 번 출력되는 CSPRNG 토큰(`getrandom`), 또는 `--token-env <VAR>`나 `--token-file <path>`로 지정한 토큰을 사용합니다(상수 시간 비교). JeoBts가 만든 토큰은 `jbs mobile`이 실행 중인 JeoBts를 찾을 수 있도록 나만 읽을 수 있는 `~/.jeobts/ui-<port>.token`에도 들어 있습니다. `Ctrl+C`로 끝내면 이 파일도 지워집니다. 터미널 창을 닫아서 남은 파일로는 아무것도 열 수 없고, 다음에 시작할 때 지워집니다. 토큰을 직접 지정하지 않으면 `jbs mobile`은 `127.0.0.1`의 `GET /healthz?nonce=<16진수 64자리>`가 `~/.jeobts/daemon.token`이 있어야 만들 수 있는 `proof`로 답한 뒤에만 토큰을 보냅니다. 파일이 없으면 JeoBts가 시작할 때 만듭니다. 직접 정한 토큰을 이 파일에 넣었다면 32자 이상이어야 `proof`를 만들 수 있습니다. 토큰 로그인은 24시간 동안, 또는 `JeoBts`를 멈출 때까지 유지됩니다. `Authorization: Bearer <token>`(유효하지 않은 `Authorization` 헤더는 쿠키 폴백 없이 fail-closed 거부) 및 `POST /api/ui/auth`가 설정하는 `jeo_ui_session` 쿠키(`HttpOnly; SameSite=Strict; Path=/`)를 지원하여 브라우저 `EventSource`가 URL 쿼리 토큰 없이 인증합니다. 쿼리 문자열 `token`/`auth`/`api_key`/`api-key`/`x-api-key`/`apikey`/`access_token`/`authorization`/`bearer`/`jeo_ui_session`/`session`/`key`는 HTTP `400`으로 거부됩니다. |
 | 응답 헤더 | 정적, UI API, UI 오류, SSE 응답 전체에 적용: `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`. (UI 라우팅 전 전송 계층 오류는 최소 JSON 오류로 즉시 종료됩니다.) |
 | 에셋 및 페이로드 안전 | `include_str!` 내장 에셋(외부 CDN·폰트·Node 빌드 없음), `textContent` 전용 DOM 및 `createElementNS` SVG 아이콘(zero `innerHTML`/`outerHTML`/`insertAdjacentHTML`/인라인 JS/인라인 스타일), `redact_secrets` **이전**에 ANSI/C1/비가시·폭 없는 문자·BiDi(`is_invisible_or_bidi_char`)/OSC 52 제거(자가진화 REST/SSE 페이로드에는 `redact_secrets_and_pii` 추가 적용, 활성 토큰이 아닌 64자리 hex 해시 필드는 보존), REST·SSE 전반의 개행 분할 시크릿 및 활성 UI 토큰 마스킹, `bot.json`/`state.db` 저장 전 활성 UI 토큰 거부 적용. |
 

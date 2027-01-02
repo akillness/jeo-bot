@@ -5,7 +5,7 @@
 <h1 align="center">JeoBts</h1>
 
 <p align="center">
-  <strong>내 컴퓨터에서 일하는 AI 봇 팀. 브라우저, 휴대폰, 터미널에서 씁니다.</strong>
+  <strong>내 컴퓨터에서 일하는 AI 봇 팀. 브라우저, 네이티브 앱, 휴대폰, 터미널에서 씁니다.</strong>
 </p>
 
 <p align="center">
@@ -13,25 +13,28 @@
 </p>
 
 <p align="center">
-  <a href="#소개">소개</a> · <a href="#한-화면">한 화면</a> · <a href="#휴대폰에서-쓰기">휴대폰에서 쓰기</a> · <a href="#설치">설치</a> · <a href="#봇-팀">봇 팀</a> · <a href="#안전">안전</a> · <a href="#명령어">명령어</a> · <a href="#구조">구조</a> · <a href="#문서">문서</a>
+  <a href="#소개">소개</a> · <a href="#한-화면">한 화면</a> · <a href="#휴대폰에서-쓰기">휴대폰에서 쓰기</a> · <a href="#네이티브-앱">네이티브 앱</a> · <a href="#설치">설치</a> · <a href="#봇-팀">봇 팀</a> · <a href="#안전">안전</a> · <a href="#명령어">명령어</a> · <a href="#구조">구조</a> · <a href="#문서">문서</a>
 </p>
 
 ## 소개
 
-JeoBts(**Jeo Bots**의 줄임말, 명령어 `jbs`)는 내 컴퓨터에서 AI 봇을 실행합니다. 봇마다 성격, 기억, 권한이 따로 있습니다. 봇 하나가 다른 봇들을 팀으로 이끌 수도 있습니다.
+JeoBts(**Jeo Bots**의 줄임말, 명령어 `jbs`)는 내 컴퓨터에서 AI 봇을 실행하는 로컬 에이전트 오케스트레이터입니다. 봇마다 성격, 기억, 권한이 따로 있으며, 봇 하나가 다른 봇들을 팀으로 이끌 수 있습니다.
 
-- **메신저처럼 말을 겁니다**: 브라우저, 휴대폰, 터미널에서, 또는 Slack과 Discord에서 봇과 대화합니다.
+- **라우터와 워커 두 가지 역할**: 요청과 작업에 맞는 AI·모델·봇을 배분(폴백 포함)하는 **라우터** 역할과, 로그인된 CLI·API 키·로컬 모델로 실제 작업을 수행하는 **워커** 역할을 함께 수행합니다.
+- **팀 단위 설정과 워크스페이스별 봇 관리**: 팀 단위 설정과 워크스페이스별 봇 관리로 프로젝트·도메인마다 역할, 권한, 스킬, 기억을 특화할 수 있습니다.
+- **수정 적용까지 되는 시각화 모니터링(관제)**: 로그, 동작 이력, 문제점을 추적·시각화하고, 모니터링 화면을 관제탑처럼 사용해 바로 수정·적용할 수 있습니다.
+- **메신저처럼 말을 겁니다**: 브라우저, 네이티브 Flutter 앱, 휴대폰, 터미널에서, 또는 Slack과 Discord에서 봇과 대화합니다.
 - **이미 쓰는 AI를 그대로 씁니다**: 로그인해 둔 `claude`, `codex`, `agy` 같은 프로그램, API 키, Ollama처럼 내 컴퓨터에서 도는 모델을 쓸 수 있습니다. 첫 번째 AI가 답하지 않으면 다른 AI로 넘어갈 수 있습니다.
-- **데이터는 내 컴퓨터에 있습니다**: 봇, 설정, 기억, 대화는 `~/.jeo-bot` 폴더에 남습니다. 고른 AI에는 보낸 메시지와 관련 기억처럼 답변에 필요한 내용만 전달됩니다.
+- **데이터는 내 컴퓨터에 있습니다**: 봇, 설정, 기억, 대화는 `~/.jeobts` 폴더에 남습니다. 고른 AI에는 보낸 메시지와 관련 기억처럼 답변에 필요한 내용만 전달됩니다.
 - **결정은 내가 합니다**: 새 봇은 읽기만 할 수 있습니다. 봇은 파일을 바꾸기 전에 먼저 묻습니다.
 
-`0.0.6`에서 새로워진 점: 브라우저 CDP CUA 드라이버와 크로스 OS 샌드박스, `jeo-bot-plugins` 크레이트, 3계층 봇 오케스트레이션 및 이시제 중앙 온톨로지(`kg.db` v2), 폐쇄 루프 스킬 증류·검증, 원격 PC 컴패니언 링크, L0–L3 점진적 신뢰 사다리와 델타 승인 카드(`state.db` v18)가 추가되었습니다. 전체 목록은 [`CHANGELOG.md`](./CHANGELOG.md)에 있습니다.
+**`0.0.6`에서 달라진 점**: Stage 1–4d 통합(기본 꺼짐 옵트인 브라우저 CDP CUA 드라이버, `jeo-bot-plugins` 크레이트, 크로스 OS 샌드박스, 3계층 오케스트레이션과 이시제 중앙 온톨로지 `kg.db` v2, 검증된 스킬 증류, 풀 전용 PC 컴패니언 링크, L0–L3 점진적 신뢰 사다리와 마스코트 UX, `state.db` v18), 읽기 전용 Orca 패리티 **워크스페이스 인스펙터**, 내구성 P2 평가 큐, `~/.jeobts` 및 `akillness/jeoBts` 명칭 정리, 4개 플랫폼 네이티브 Flutter 앱(`app/`), `work-brench`/Jev 기여 워크플로 규칙이 반영되었습니다. 전체 변경 이력은 [`CHANGELOG.md`](./CHANGELOG.md)에 있습니다.
 
 ## 한 화면
 
 `jbs ui`로 JeoBts를 시작하고, 터미널에 나온 주소를 브라우저에서 엽니다. 화면은 하나입니다. 왼쪽에 **대화** 목록이 있고 그 옆에 대화가 있습니다. 나머지는 모두 대화 위에 열리고, 뒤로 가면 대화로 돌아옵니다.
 
-![JeoBts에서 톡에게 메시지를 보내면 답이 오고, + 메뉴에서 작은 i를 누르면 말풍선 설명이 열립니다](./docs/assets/ui-chat.gif)
+![JeoBts 0.0.6에서 컴패니언 마스코트와 함께 봇에게 메시지를 보내고 답을 받은 뒤, + 메뉴와 말풍선 설명을 여는 화면](./docs/assets/ui-chat.gif)
 
 *이 문서의 녹화 화면에서는 실제 AI 대신 시험용 프로그램이 답을 썼습니다. 실제 AI의 답은 이와 다릅니다.*
 
@@ -43,6 +46,18 @@ JeoBts(**Jeo Bots**의 줄임말, 명령어 `jbs`)는 내 컴퓨터에서 AI 봇
 - **작은 "i"**: 더 알고 싶을 때 누르면 설명이 말풍선으로 나옵니다.
 
 화면은 한국어와 영어로, 밝은 색이나 어두운 색으로 볼 수 있습니다. 화면의 모든 부분은 [`docs/WEB_UI.ko.md`](./docs/WEB_UI.ko.md)에서 설명합니다.
+
+### 워크스페이스 인스펙터 (읽기 전용 Orca 패리티)
+
+대화를 벗어나지 않고 웹 화면에서 바로 봇의 저장소를 확인합니다. 읽기 전용 **워크스페이스 인스펙터**는 **Workspace & Worktrees**, **Files**, **Diff**(unstaged/staged), **PR**, **Orca** 표면 상태를 제공합니다. API 계약과 명시적 읽기 전용 제외 항목은 [`docs/ORCA_PARITY.md`](./docs/ORCA_PARITY.md)(영문)를 참고하세요.
+
+![워크스페이스 정보, 워크트리, 파일 브라우저, Diff, PR 상세, Orca 표면 상태를 차례로 보여 주는 JeoBts 읽기 전용 워크스페이스 인스펙터](./docs/assets/ui-workspace.gif)
+
+### 컨트롤 플레인 (Stage 2–4d)
+
+검증된 스킬, 서브에이전트, 메모리 블록, 이시제 중앙 온톨로지와 함께 L0–L3 **신뢰 사다리(Trust Ladder)**, 설치된 **플러그인(Plugins)**, 크로스 OS **샌드박스(Sandbox)** 모드, 페어링된 **컴패니언 PC(Companion PCs)**를 한 컨트롤 플레인에서 관리합니다.
+
+![신뢰 사다리, 플러그인, 샌드박스 모드, 페어링된 컴패니언 PC를 보여 주는 JeoBts Stage 2–4d 컨트롤 플레인](./docs/assets/ui-superagent.gif)
 
 ## 휴대폰에서 쓰기
 
@@ -65,6 +80,18 @@ JeoBts는 계속 컴퓨터에서 실행됩니다. 휴대폰에서는 [Tailscale]
 
 모든 순서, 다른 연결 방법, 문제가 생겼을 때의 해결 방법은 [`docs/HOSTING.ko.md`](./docs/HOSTING.ko.md)에 있습니다.
 
+## 네이티브 앱
+
+[`app/`](./app/)의 Flutter 컴패니언 앱은 단일 코드베이스로 **macOS, iOS, Windows, Android**를 지원합니다([`app/README.md`](./app/README.md) 참고).
+
+![macOS, iOS, Windows, Android 화면 구성으로 동작하는 JeoBts 네이티브 Flutter 앱](./docs/assets/ui-app-4platform.gif)
+
+- **오프라인 데모 모드**: 실행 중인 `jbs` 데몬에 연결하지 않고도 화면, 봇, 예시 대화를 바로 둘러볼 수 있습니다.
+- **로컬 / Tailscale `#pair=` 페어링**: 로컬 호스트나 비공개 Tailnet URL(예: `https://my-mac.ts.net/#pair=ABCDE-FGHIJ`)을 입력하거나 `#pair=` 링크를 붙여 넣어 내 JeoBts 인스턴스와 페어링합니다.
+- **빌드 및 스토어 현황**: [`.github/workflows/app-builds.yml`](./.github/workflows/app-builds.yml)이 `app/**` 변경 시 4개 플랫폼 릴리스 산출물을 빌드합니다. 현재는 Android(APK/AAB), Windows(x64 zip), macOS(`.app` zip), iOS(`--no-codesign`) 모두 **비서명/로컬 CI 아티팩트**입니다. App Store Connect **TestFlight**(`ASC_ISSUER_ID`, `ASC_KEY_ID`, `ASC_PRIVATE_KEY_P8` 시크릿 필요) 및 **Google Play 스토어**(Play App Signing, `assetlinks.json`, 업로드 키스토어) 정식 배포 파이프라인은 준비되어 있으나 개발자 계정 활성화가 필요합니다.
+
+4개 플랫폼 릴리스 체크리스트는 [`docs/MOBILE_RELEASE.ko.md`](./docs/MOBILE_RELEASE.ko.md)에, PWA·래퍼 템플릿은 [`mobile/README.md`](./mobile/README.md)에 있습니다.
+
 ## 설치
 
 아래 방법 중 하나를 고르세요. 어느 방법이든 `jbs`, `jb`, `jeobts` 명령이 설치됩니다.
@@ -73,10 +100,10 @@ JeoBts는 계속 컴퓨터에서 실행됩니다. 휴대폰에서는 [Tailscale]
 
 | 시스템 | 내려받기 |
 |---|---|
-| macOS (Apple Silicon, Intel) | [jeobts-macos.pkg](https://github.com/akillness/jeo-bot/releases/latest/download/jeobts-macos.pkg) |
-| Windows (x64, ARM64) | [jeobts-windows-setup.exe](https://github.com/akillness/jeo-bot/releases/latest/download/jeobts-windows-setup.exe) |
-| Debian, Ubuntu | [x64 .deb](https://github.com/akillness/jeo-bot/releases/latest/download/jeobts-linux-x64.deb) 또는 [arm64 .deb](https://github.com/akillness/jeo-bot/releases/latest/download/jeobts-linux-arm64.deb) |
-| 그 밖의 Linux (glibc 2.35 이상) | [x64 .tar.gz](https://github.com/akillness/jeo-bot/releases/latest/download/jeobts-linux-x64.tar.gz) 또는 [arm64 .tar.gz](https://github.com/akillness/jeo-bot/releases/latest/download/jeobts-linux-arm64.tar.gz) |
+| macOS (Apple Silicon, Intel) | [jeobts-macos.pkg](https://github.com/akillness/jeoBts/releases/latest/download/jeobts-macos.pkg) |
+| Windows (x64, ARM64) | [jeobts-windows-setup.exe](https://github.com/akillness/jeoBts/releases/latest/download/jeobts-windows-setup.exe) |
+| Debian, Ubuntu | [x64 .deb](https://github.com/akillness/jeoBts/releases/latest/download/jeobts-linux-x64.deb) 또는 [arm64 .deb](https://github.com/akillness/jeoBts/releases/latest/download/jeobts-linux-arm64.deb) |
+| 그 밖의 Linux (glibc 2.35 이상) | [x64 .tar.gz](https://github.com/akillness/jeoBts/releases/latest/download/jeobts-linux-x64.tar.gz) 또는 [arm64 .tar.gz](https://github.com/akillness/jeoBts/releases/latest/download/jeobts-linux-arm64.tar.gz) |
 
 아직 서명되지 않은 설치 프로그램이라 처음 열 때 시스템이 확인을 요청합니다.
 
@@ -88,21 +115,21 @@ JeoBts는 계속 컴퓨터에서 실행됩니다. 휴대폰에서는 [Tailscale]
 macOS와 Linux:
 
 ```bash
-curl -fsSL https://github.com/akillness/jeo-bot/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/akillness/jeoBts/releases/latest/download/install.sh | sh
 ```
 
 Windows PowerShell:
 
 ```powershell
-irm https://github.com/akillness/jeo-bot/releases/latest/download/install.ps1 | iex
+irm https://github.com/akillness/jeoBts/releases/latest/download/install.ps1 | iex
 ```
 
-스크립트는 내려받은 파일의 SHA-256을 확인하고 `~/.jeo-bot/bin`에 설치한 뒤, PATH에 추가할 명령을 보여 줍니다. Bun이나 Node.js는 필요 없습니다.
+스크립트는 내려받은 파일의 SHA-256을 확인하고 `~/.jeobts/bin`에 설치한 뒤, PATH에 추가할 명령을 보여 줍니다. Bun이나 Node.js는 필요 없습니다.
 
 ### Bun 또는 npm
 
 ```bash
-bun add -g https://github.com/akillness/jeo-bot/releases/download/v0.0.6/jeobts-0.0.6.tgz
+bun add -g https://github.com/akillness/jeoBts/releases/download/v0.0.6/jeobts-0.0.6.tgz
 ```
 
 `jbs`를 처음 실행하면 시스템에 맞는 프로그램을 한 번만 내려받고 SHA-256을 확인합니다. 이 패키지에는 `postinstall` 스크립트가 없습니다. Node.js 20 이상이 있으면 같은 주소로 `npm install -g`를 써도 됩니다.
@@ -120,12 +147,12 @@ bun --env-file=/dev/null --config=/dev/null ~/.bun/bin/jbs --version
 Rust 1.87 이상이 필요합니다.
 
 ```bash
-git clone https://github.com/akillness/jeo-bot.git
-cd jeo-bot
+git clone https://github.com/akillness/jeoBts.git
+cd jeoBts
 cargo install --path crates/jeo-bot-cli   # ~/.cargo/bin에 jbs 설치
 ```
 
-방법별 순서는 [업데이트와 삭제](./docs/CLI.ko.md#업데이트와-삭제)에 있습니다. `~/.jeo-bot`에 있는 봇, 설정, 기억은 그대로 남습니다.
+방법별 순서는 [업데이트와 삭제](./docs/CLI.ko.md#업데이트와-삭제)에 있습니다. `~/.jeobts`에 있는 봇, 설정, 기억은 그대로 남습니다.
 
 ### 처음 시작하기
 
@@ -185,7 +212,11 @@ AI를 연결하기 전에는 봇이 답할 수 없습니다. `jbs doctor`를 실
 - **모르는 사람은 도구를 쓸 수 없습니다.** Slack과 Discord에서 쓴 글에는 도구를 쓸 수 없는 AI로만 답합니다.
 - **글로는 권한을 얻을 수 없습니다.** 봇이나 다른 사람, 문서가 무엇을 쓰든 봇이 할 수 있는 일은 늘어나지 않습니다.
 - **키는 이 컴퓨터에만 있습니다.** 한 번 저장한 키는 다시 표시되지 않습니다. Slack과 Discord는 환경 변수 이름만 저장하며, 봇이 실행하는 에이전트에는 그 토큰을 넘기지 않습니다.
-- **화면을 조작하지 않습니다.** 브라우저와 화면 조작은 꺼져 있고, 이 버전에는 조작하는 드라이버도 없습니다. 그런 동작을 검사할 규칙만 있습니다.
+- **브라우저 CDP CUA 드라이버 (옵트인, 기본 꺼짐).** 브라우저 자동화는 직접 켜기 전까지 꺼져 있습니다. CDP 드라이버는 브라우저 프로필을 격리하고 다운로드를 차단하며, `Fetch.requestPaused` SSRF 검사, 강화된 **R7-H1** 프롬프트 인젝션 선별 및 **R7-L1** 비밀 값 마스킹을 실행합니다.
+- **크로스 OS 샌드박스 (`Off` / `Observe` / `Enforce`).** 명령과 플러그인은 `jbs sandbox`를 통해 워크스페이스 범위와 타임아웃을 지정한 샌드박스 프로필(`deny`, `loopback_only`, `allow` 이그레스) 안에서 실행할 수 있습니다.
+- **풀 전용 PC 컴패니언 링크.** 연결된 PC는 아웃바운드로 작업을 가져올 뿐 원격 호스트에 인바운드 포트를 열지 않습니다. 페어링된 각 PC는 `jbs link permissions`로 설정한 엄격한 폴더·브라우저 경계를 지킵니다.
+- **L0–L3 점진적 신뢰 사다리.** 작업은 봇의 신뢰 단계에 따라 평가되며, 바뀔 내용을 보여 주는 델타 승인 카드와 되돌릴 수 있는 작업용 **원클릭 실행 취소** 영수증(`jbs trust undo --id <receipt_id>`)을 제공합니다.
+- **읽기 전용 워크스페이스 인스펙터.** Orca 패리티 인스펙터는 워크스페이스를 변경하지 않으며 **`browser eval` / `browser exec` / `browser cookie`**, **`terminal send`**, **`plugin test` / `plugin check` / `plugin install`**을 명시적으로 차단합니다.
 
 ## 명령어
 
@@ -195,7 +226,7 @@ AI를 연결하기 전에는 봇이 답할 수 없습니다. `jbs doctor`를 실
 |---|---|
 | `jbs ui` | JeoBts를 시작하고 화면 주소를 보여 줍니다 |
 | `jbs mobile` | QR 코드로 휴대폰을 연결합니다. `jbs mobile off`는 접속을 끊습니다 |
-| `jbs service install` | JeoBts를 백그라운드에서 계속 실행하고 로그인할 때마다 시작합니다 |
+| `jbs service install` / `jbs status` | JeoBts를 백그라운드에서 실행하고 서비스 상태를 확인합니다 |
 | `jbs` | 터미널에서 대화합니다. 옆에 작업 목록이 있습니다 |
 | `jbs ask <bot> "<text>"` | 한 번 묻고 답을 받습니다. `--dry-run`은 AI 없이 시험합니다 |
 | `jbs login` | AI를 연결합니다: 로그인, 키 입력, 로컬 모델 |
@@ -208,6 +239,20 @@ AI를 연결하기 전에는 봇이 답할 수 없습니다. `jbs doctor`를 실
 | `jbs schedule add` | 봇이 정해진 시간에 일하게 합니다 |
 | `jbs channel add` | Slack이나 Discord를 연결합니다 |
 | `jbs serve` | 다른 프로그램이 내 AI를 OpenAI나 Anthropic API처럼 쓰게 합니다 |
+| `jbs plugin` (`list\|install\|verify\|enable\|disable\|remove`) | 매니페스트 린팅·SHA-256 검증을 거친 샌드박스 플러그인을 관리합니다 |
+| `jbs sandbox` (`status\|check\|run`) | 샌드박스 백엔드를 점검하고 `off\|observe\|enforce` 모드로 명령을 실행합니다 |
+| `jbs connector` (`list\|offer\|configure\|assign\|ingest`) | 슈퍼에이전트 커넥터를 설정하고 입력 스트림을 수집합니다 |
+| `jbs skill` (`list\|install\|toggle\|rm`) | 워크스페이스 스킬을 설치·전환·삭제합니다 |
+| `jbs verified-skills` (`list\|distill\|replay\|confirm\|promote\|prune\|central`) | 폐쇄 루프 검증 스킬을 증류·재실행 검증·승격·정리합니다 |
+| `jbs milestone` (`list\|create\|update\|link\|rm`) | 프로젝트 마일스톤을 관리하고 작업을 연결합니다 |
+| `jbs workspace` (`add\|list\|ps\|assign-bot\|rm`) | 워크스페이스를 관리하고 봇을 배정합니다 |
+| `jbs safety` (`screen`) | 텍스트에 R7-H1 프롬프트 인젝션 선별 검사를 실행합니다 |
+| `jbs subagents` (`list\|show`) | 3계층 오케스트레이션의 서브에이전트 실행 기록을 봅니다 |
+| `jbs memory-blocks` (`list\|set`) | 봇 메모리 블록을 조회하고 수정합니다 |
+| `jbs central` (`list\|promotions`) | 이시제 중앙 온톨로지와 승격 내역을 확인합니다 |
+| `jbs link` (`pair\|daemon\|status\|permissions\|leave\|scheme-install`) | 풀 전용 원격 PC 컴패니언 링크를 페어링하고 권한을 설정합니다 |
+| `jbs trust` (`list\|eval\|undo`) | L0–L3 신뢰 상태를 조회·평가하고 되돌릴 수 있는 영수증을 취소합니다 |
+| `jbs companion` (`show\|set\|reset`) | 컴패니언 마스코트 UX 설정을 관리합니다 |
 
 `jbs --help`를 실행하면 모든 명령이 나옵니다. 명령과 옵션은 [`docs/CLI.ko.md`](./docs/CLI.ko.md)에 하는 일별로 정리되어 있습니다.
 
@@ -215,30 +260,33 @@ AI를 연결하기 전에는 봇이 답할 수 없습니다. `jbs doctor`를 실
 
 ![JeoBts의 구조: 터미널, 웹 화면, 채널, 다른 프로그램이 Rust 코어를 사용하고, 모든 동작은 규칙을 거치며, 데이터는 로컬 데이터베이스 두 개에 남습니다](./docs/assets/diagram-architecture.ko.svg)
 
-JeoBts는 `unsafe` 코드 없이 Rust로 만든 프로그램 하나입니다. 웹 화면도 이 프로그램에 들어 있고, 다른 서버에서 아무것도 불러오지 않습니다. 화면, 터미널, 백그라운드 서비스는 같은 데이터를 씁니다. `state.db`에는 대화와 작업이, `kg.db`에는 봇이 배운 내용이 있습니다. 11개 크레이트는 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)(영문)에서 설명합니다.
+JeoBts는 `unsafe` 코드 없이(`#![forbid(unsafe_code)]`, 12개 크레이트 전체) Rust로 만든 프로그램 하나와 [`app/`](./app/)의 Flutter 컴패니언 클라이언트로 구성됩니다. 웹 화면도 바이너리에 포함되어 다른 서버에서 아무것도 불러오지 않습니다. 화면, 터미널, 백그라운드 서비스는 같은 데이터를 씁니다. `state.db`(**v18**)에는 대화·작업·플러그인·검증 스킬·컴패니언 링크·신뢰 영수증이, `kg.db`(**v2**)에는 이시제 중앙 온톨로지·배운 내용·코드 색인이 있습니다. 크레이트 구조는 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)(영문)에서 설명합니다.
 
 <details>
-<summary>JeoBts는 <code>jeo-code</code>의 구조를 따릅니다: 어느 부분이 어느 크레이트인지</summary>
+<summary>JeoBts는 <code>jeo-code</code>의 구조를 따릅니다: 어느 부분이 어느 크레이트인지 (12개 크레이트)</summary>
 
 | [`jeo-code`](https://github.com/akillness/jeo-code) | 크레이트 | 하는 일 |
 |---|---|---|
 | `src/types/` | `crates/jeo-bot-types` | 함께 쓰는 데이터 타입 |
-| `src/bots/rooms.ts`, `runner.ts`, `redact.ts`, `scheduler*.ts`, `src/agent/cua/risk-policy.ts` | `crates/jeo-bot-policy` | `rattle/crates/*`의 Rust 미러: 권한, 단체 대화, 비밀 값, 예약, 스킬, 화면 조작 |
-| `src/bots/state-db.ts`, `store.ts`, `packages/jeo-mem/` | `crates/jeo-bot-store` | 데이터베이스, 기억, 봇 폴더, 기록 |
+| `src/bots/rooms.ts`, `runner.ts`, `redact.ts`, `scheduler*.ts`, `src/agent/cua/risk-policy.ts` | `crates/jeo-bot-policy` | `rattle/crates/*`의 Rust 미러: 권한, 단체 대화, 비밀 값, 예약, 스킬, 화면 조작, 샌드박스, 신뢰 사다리 |
+| `src/bots/state-db.ts`, `store.ts`, `packages/jeo-mem/` | `crates/jeo-bot-store` | `state.db` v18, 기억, 봇 폴더, 기록 |
 | (새로 추가) | `crates/jeo-bot-jev` | 선택 사항인 도우미 JEV의 클라이언트 |
-| (새로 추가) | `crates/jeo-bot-kg` | `kg.db`: 배운 내용, 버전, 스킬, 코드 색인 |
+| (새로 추가) | `crates/jeo-bot-kg` | `kg.db` v2: 이시제 중앙 온톨로지, 배운 내용, 버전, 스킬, 코드 색인 |
+| (새로 추가) | `crates/jeo-bot-plugins` | 플러그인 매니페스트, 정적 보안 린팅, SHA-256 무결성, 검증 스킬 프로젝션 |
 | `src/ai/`, `src/auth/` | `crates/jeo-bot-ai` | AI 연결, 로그인, 라우터 |
 | `src/mcp/`, `src/bots/mcp-*` | `crates/jeo-bot-mcp` | 봇의 MCP 도구 |
-| `src/agent/`, `src/prompts/`, `src/skills/` | `crates/jeo-bot-agent` | 프롬프트, 스킬, 팀에서 일할 봇 선택, 한도 |
+| `src/agent/`, `src/prompts/`, `src/skills/` | `crates/jeo-bot-agent` | 프롬프트, CDP CUA 드라이버, 스킬 증류기, 팀 라우팅, 한도 |
 | `src/bots/`, `src/bot/`, `src/messenger/` | `crates/jeo-bot-bots` | 작업, 팀, 단체 대화, 예약, Slack과 Discord |
-| `src/orch/`, `src/server/` | `crates/jeo-bot-orch` | 웹 화면, 기기, 다른 프로그램용 API, 백그라운드 서비스 |
+| `src/orch/`, `src/server/` | `crates/jeo-bot-orch` | 웹 화면, 워크스페이스 인스펙터, 기기, 다른 프로그램용 API, 백그라운드 서비스 |
 | `src/cli/`, `src/commands/`, `src/tui/` | `crates/jeo-bot-cli` | `jbs` 명령과 터미널 화면 |
 
 </details>
 
-**Rattle에 대해**: 같은 규칙을 증명용 언어 [Rattle](https://github.com/anthropics/rattle)로도 적어 두었습니다. 크레이트는 `policy_gate`, `room_fsm`, `env_filter`, `scheduler_fsm`, `task_fsm`, `skill_lifecycle_fsm` 6개입니다. Rattle 컴파일러는 x86-64 Linux가 필요해서 이 증명은 컴파일러로 **검사하지 않았습니다**(`rattleCompilerExecuted: false`). 스크립트가 상수와 시그니처 `182`개, 작업 상태 전이 `36`개, 세션 상태 전이 `9`개, 그 밖의 상수 `61`개를 Rust 코드와 비교할 뿐이며, Rust 테스트가 같은 규칙을 실행합니다. 자세한 내용은 [`docs/RATTLE_VERIFICATION.md`](./docs/RATTLE_VERIFICATION.md)(영문)에 있습니다.
+**Rattle에 대해**: 같은 규칙을 증명용 언어 [Rattle](https://github.com/anthropics/rattle)로도 **13개 크레이트**에 적어 두었습니다: `policy_gate`, `room_fsm`, `env_filter`, `scheduler_fsm`, `task_fsm`, `skill_lifecycle_fsm`, `plugin_lifecycle_fsm`, `agent_steer_fsm`, `sandbox_mode_fsm`, `promotion_gate_fsm`, `verified_skill_fsm`, `pc_link_fsm`, `trust_ladder_fsm`. Rattle 컴파일러는 x86-64 Linux + Bazel이 필요해서 이 증명은 컴파일러로 **검사하지 않았습니다**(macOS `arm64`에서 `rattleCompilerExecuted: false`). 대신 `node scripts/check-rattle-parity.mjs`가 Rust 코드와의 정적 패리티를 비교합니다: `constantChecks: 336`, `anttSpecChecks: 107`, `bodyParityChecks: 25`, `task: 36`, `session: 9`, `plugin: 36`, `agentSteer: 72`, `subagent: 36`, `verifiedSkill: 49`, `pcDevice: 16`, `pcJob: 25`, `trustLadder: 16`. Rust 테스트도 같은 규칙을 실행합니다. 자세한 내용은 [`docs/RATTLE_VERIFICATION.md`](./docs/RATTLE_VERIFICATION.md)(영문)에 있습니다.
 
 **측정한 수치**: 실제 Claude 계정에 질문 하나를 보냈을 때 2.2초가 걸렸습니다. 요청 하나에서 짧은 스킬 파일은 프롬프트를 약 96% 줄였습니다(글 길이로 추정한 값). AI 없이 한 시험에서, 프로세스 40개가 동시에 한 단체 대화에 글을 썼을 때 실패는 없었습니다. 모두 이전 버전에서 한 번씩 해 본 시험입니다. 측정 방법과 이 수치로 알 수 없는 점은 [`docs/EVALUATION.ko.md`](./docs/EVALUATION.ko.md)에 있습니다.
+
+기여 안내: 개발은 [`AGENTS.md`](./AGENTS.md) 및 [`.agents/rules/jeo-branch-workflow.md`](./.agents/rules/jeo-branch-workflow.md)의 `work-brench`·Jev 리뷰 워크플로를 따릅니다.
 
 ## 문서
 
@@ -246,6 +294,9 @@ JeoBts는 `unsafe` 코드 없이 Rust로 만든 프로그램 하나입니다. �
 |---|---|
 | [WEB_UI](./docs/WEB_UI.ko.md) ([English](./docs/WEB_UI.md)) | 화면의 모든 부분 |
 | [HOSTING](./docs/HOSTING.ko.md) ([English](./docs/HOSTING.md)) | 휴대폰, 다른 컴퓨터, 백그라운드 서비스 |
+| [MOBILE_RELEASE](./docs/MOBILE_RELEASE.ko.md) ([English](./docs/MOBILE_RELEASE.md)) | 4개 플랫폼 릴리스 체크리스트 (macOS, Windows, iOS, Android) |
+| [CLOUD_HYBRID](./docs/CLOUD_HYBRID.ko.md) ([English](./docs/CLOUD_HYBRID.md)) | 클라우드 / 하이브리드 아키텍처 설계 및 보안 계약 |
+| [ORCA_PARITY](./docs/ORCA_PARITY.md) (영문 전용) | 읽기 전용 Orca 패리티 매트릭스, API 엔드포인트, 제외 항목 |
 | [TEAM](./docs/TEAM.ko.md) ([English](./docs/TEAM.md)) | 봇 팀과 그 규칙, 설정 |
 | [CLI](./docs/CLI.ko.md) ([English](./docs/CLI.md)) | 하는 일별로 정리한 모든 명령 |
 | [TUI](./docs/TUI.ko.md) ([English](./docs/TUI.md)) | 터미널 화면의 단축키와 명령 |
@@ -253,6 +304,7 @@ JeoBts는 `unsafe` 코드 없이 Rust로 만든 프로그램 하나입니다. �
 | [ROUTER](./docs/ROUTER.ko.md) ([English](./docs/ROUTER.md)) | AI를 고르는 방법, 다른 프로그램용 API |
 | [SELF_EVOLVING](./docs/SELF_EVOLVING.ko.md) ([English](./docs/SELF_EVOLVING.md)) | 스킬, 배운 내용, JEV, 화면 조작 규칙 |
 | [EVALUATION](./docs/EVALUATION.ko.md) ([English](./docs/EVALUATION.md)) | 측정 결과와 그 한계 |
+| [app/README.md](./app/README.md), [mobile/README.md](./mobile/README.md) | Flutter 네이티브 클라이언트 및 PWA·래퍼 패키징 템플릿 |
 | [ARCHITECTURE](./docs/ARCHITECTURE.md), [RATTLE_VERIFICATION](./docs/RATTLE_VERIFICATION.md), [NPM_RELEASE](./docs/NPM_RELEASE.md) | 개발자용 (영문) |
 
 바뀐 점: [`CHANGELOG.md`](./CHANGELOG.md). 라이선스: [`LICENSE`](./LICENSE), [`NOTICE`](./NOTICE).

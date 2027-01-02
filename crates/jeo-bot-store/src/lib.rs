@@ -689,7 +689,7 @@ impl BotHome {
         let home = var("HOME")
             .or_else(|| var("USERPROFILE"))
             .unwrap_or_else(|| ".".to_string());
-        PathBuf::from(home).join(".jeo-bot")
+        PathBuf::from(home).join(".jeobts")
     }
 
     pub fn new(root: PathBuf) -> Self {
@@ -5414,6 +5414,33 @@ impl StateDb {
     pub fn clear_pending_kg_forget(&self, meta_key: &str) -> Result<(), StoreError> {
         self.conn
             .execute("DELETE FROM state_meta WHERE key = ?1", params![meta_key])?;
+        Ok(())
+    }
+
+    pub fn get_state_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT value FROM state_meta WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_state_meta(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        let ts = now_iso();
+        self.conn.execute(
+            "INSERT INTO state_meta(key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_state_meta(&self, key: &str) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM state_meta WHERE key = ?1", params![key])?;
         Ok(())
     }
 

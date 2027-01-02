@@ -49,7 +49,7 @@ function envFor(name) {
     ...env,
     HOME: home,
     USERPROFILE: home,
-    JEO_BOT_HOME: path.join(home, ".jeo-bot"),
+    JEO_BOT_HOME: path.join(home, ".jeobts"),
     JEO_BOT_DOWNLOAD_BASE: `http://127.0.0.1:${server.address().port}`,
     BUN_INSTALL: path.join(home, ".bun"),
     BUN_INSTALL_CACHE_DIR: path.join(home, "bun-cache"),

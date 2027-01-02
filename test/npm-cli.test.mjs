@@ -358,10 +358,10 @@ exit 2
       assert.equal(ccLive.status, 0, ccLive.stderr);
       assert.equal(JSON.parse(ccLive.stdout).text, "CFG_OK");
 
-      // R3-L1: When JEO_BOT_HOME is unset, shared ~/.jeo-bot/tmp is used and stale prompt files are swept.
+      // R3-L1: When JEO_BOT_HOME is unset, shared ~/.jeobts/tmp is used and stale prompt files are swept.
       const unsetHomeEnv = { ...cliEnv };
       delete unsetHomeEnv.JEO_BOT_HOME;
-      const defaultSharedTmp = path.join(unsetHomeEnv.HOME, ".jeo-bot", "tmp");
+      const defaultSharedTmp = path.join(unsetHomeEnv.HOME, ".jeobts", "tmp");
       fs.mkdirSync(defaultSharedTmp, { recursive: true });
       const stalePrompt = path.join(defaultSharedTmp, "prompt-999999-stale.txt");
       fs.writeFileSync(stalePrompt, "stale secret memory");
@@ -1369,15 +1369,16 @@ test("Phase C E2E: evolve status/cua-status, R4-L1/L3 memory forget, and R4-L5 R
     assert.ok(!left.includes("비번GIRAFFE77"));
     assert.ok(!left.includes("암호는GIRAFFE77입니다"));
 
-    // R4-L5 & L7: README and EVALUATION docs reflect 11 crates, kg.db v1, and all 6 Rattle spec crates
+    // R4-L5 & L7: README and EVALUATION docs reflect 12 crates, kg.db v2, and all 13 Rattle spec crates
     for (const file of ["README.md", "README.ko.md"]) {
       const content = fs.readFileSync(path.join(root, file), "utf8");
       assert.ok(!content.includes("9-Crate"), `${file} still mentions 9-Crate`);
       assert.ok(!content.includes("all 9 crates"), `${file} still mentions all 9 crates`);
       assert.ok(content.includes("skill_lifecycle_fsm"), `${file} missing skill_lifecycle_fsm`);
+      assert.ok(content.includes("trust_ladder_fsm"), `${file} missing trust_ladder_fsm`);
       assert.ok(content.includes("kg.db"), `${file} missing kg.db`);
       assert.ok(content.includes("rattleCompilerExecuted: false"), `${file} missing honesty note`);
-      assert.ok(content.includes("182"), `${file} missing 182 parity count`);
+      assert.ok(content.includes("336"), `${file} missing 336 parity count`);
       assert.ok(content.includes("36"), `${file} missing 36 transitions count`);
       assert.ok(content.includes("9"), `${file} missing 9 session transitions count`);
     }

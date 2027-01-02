@@ -4,14 +4,14 @@
 
 ## Storage Isolation (`state.db` v11 + `kg.db` v1)
 
-- `~/.jeo-bot/state.db` (`user_version = 11`) stores tasks and queue events (`tasks`, `task_events`, `options_json`) alongside `bot_leases.lease_epoch`, `state_meta.pending_wal_scrub`, `bot_audit_events.task_id`, `tasks.kg_episode_id`, chat sessions, team runs and paired devices. Older databases are upgraded when JeoBts opens them. See [Architecture](./ARCHITECTURE.md) for the team tables.
-- `~/.jeo-bot/kg.db` (`user_version = 1`) is physically isolated with strict pragma ordering (`busy_timeout = 10000` before `journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, `secure_delete = ON`, `auto_vacuum = INCREMENTAL`, `wal_autocheckpoint = 1000`, `journal_size_limit = 8388608`, `max_page_count = 65536` / 256 MiB hard cap).
+- `~/.jeobts/state.db` (`user_version = 11`) stores tasks and queue events (`tasks`, `task_events`, `options_json`) alongside `bot_leases.lease_epoch`, `state_meta.pending_wal_scrub`, `bot_audit_events.task_id`, `tasks.kg_episode_id`, chat sessions, team runs and paired devices. Older databases are upgraded when JeoBts opens them. See [Architecture](./ARCHITECTURE.md) for the team tables.
+- `~/.jeobts/kg.db` (`user_version = 1`) is physically isolated with strict pragma ordering (`busy_timeout = 10000` before `journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, `secure_delete = ON`, `auto_vacuum = INCREMENTAL`, `wal_autocheckpoint = 1000`, `journal_size_limit = 8388608`, `max_page_count = 65536` / 256 MiB hard cap).
 - All FTS5 indexes (`kg_fts`, `episodic_fts`, `code_chunks_fts`, `skill_catalog_fts`) are synchronized exclusively by SQLite triggers (`AFTER INSERT/UPDATE/DELETE`) with zero direct `DELETE FROM <fts>` statements in Rust.
 - `jeo-bot-kg` depends only on `rusqlite` (bundled) and has zero `ureq` dependency; embedding and reranking are injected via `EmbeddingProvider` and `RerankClient` traits.
 
 ## Optional Local Daemon Assumptions
 
-The model router, tool gates and retrieval make no JEV calls by default (`~/.jeo-bot/jev.json`, `mode: "off"`). [The bot team](./TEAM.md) has its own switch: when you turn the team on, it asks `qev-gateway` which bot fits, unless you run `jbs team jev off`. Everything degrades cleanly offline:
+The model router, tool gates and retrieval make no JEV calls by default (`~/.jeobts/jev.json`, `mode: "off"`). [The bot team](./TEAM.md) has its own switch: when you turn the team on, it asks `qev-gateway` which bot fits, unless you run `jbs team jev off`. Everything degrades cleanly offline:
 - `qev-gateway`: `http://127.0.0.1:8017/v1/systemone` (`--concurrency 1`, guarded by single-flight priority bulkhead)
 - `bge-m3-embed`: `http://127.0.0.1:18018/v1/embeddings` (`-np 2` semaphore, head-65%/tail-35% compression, HTTP 400 single half-budget retry)
 - `bge-reranker-v2-m3`: `http://127.0.0.1:18019/v1/rerank` (logit sigmoid calibration + deterministic negative-polarity filter)

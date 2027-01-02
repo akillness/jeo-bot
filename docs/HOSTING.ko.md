@@ -273,7 +273,7 @@ curl -H 'Host: 127.0.0.1:4789' https://<공개 주소>/v1/models
 ssh -L 4789:127.0.0.1:4789 you@server
 ```
 
-그 터미널을 열어 둔 채 브라우저에서 `http://127.0.0.1:4789`를 여세요. 서버의 토큰으로 로그인합니다. [백그라운드 서비스](#jeobts-계속-켜-두기)의 토큰은 `~/.jeo-bot/daemon.token` 파일에 있습니다. `jbs ui`는 시작할 때 자신의 토큰을 터미널에 보여 줍니다. 이제 서버 앞에 앉아 있는 것처럼 모든 권한을 가집니다.
+그 터미널을 열어 둔 채 브라우저에서 `http://127.0.0.1:4789`를 여세요. 서버의 토큰으로 로그인합니다. [백그라운드 서비스](#jeobts-계속-켜-두기)의 토큰은 `~/.jeobts/daemon.token` 파일에 있습니다. `jbs ui`는 시작할 때 자신의 토큰을 터미널에 보여 줍니다. 이제 서버 앞에 앉아 있는 것처럼 모든 권한을 가집니다.
 
 휴대폰만 연결하려면 이 과정이 필요 없습니다. 서버에서 `jbs mobile`을 실행하고 터미널에 나온 코드를 스캔하세요.
 
@@ -312,7 +312,7 @@ jbs service install
 ```text
 Wrote /Users/you/Library/LaunchAgents/com.jeobts.host.plist
 JeoBts is running at http://127.0.0.1:4789
-Sign in with the token in /Users/you/.jeo-bot/daemon.token
+Sign in with the token in /Users/you/.jeobts/daemon.token
 ```
 
 같은 컴퓨터의 브라우저에서 이 주소를 여세요. 액세스 토큰을 묻는 화면이 나옵니다. 마지막 줄에 나온 파일에서 토큰을 복사하세요. 이 파일은 절대 공유하지 마세요.
@@ -328,7 +328,7 @@ Sign in with the token in /Users/you/.jeo-bot/daemon.token
 
 - **다른 포트:** `jbs service install --port 4800`. `--port`가 없으면 4789번 포트 또는 이전에 설치할 때 쓴 포트를 씁니다. 포트를 바꾼 뒤에는 **휴대폰에서 쓰기**를 한 번 열고 **고치기**를 누르세요.
 - **`--dry-run`** 옵션은 `uninstall`, `start`, `stop`, `status`에도 쓸 수 있습니다. 명령어만 출력합니다.
-- **로그**는 `~/.jeo-bot/logs/host.log`에 저장됩니다. `jbs service logs`로 출력하면 키나 비밀번호처럼 보이는 값은 가려집니다.
+- **로그**는 `~/.jeobts/logs/host.log`에 저장됩니다. `jbs service logs`로 출력하면 키나 비밀번호처럼 보이는 값은 가려집니다.
 
 macOS와 Linux에서 `stop`은 먼저 처리 중인 요청을 최대 10초, 실행 중인 작업을 최대 10초까지 기다립니다. 그 뒤에도 실행 중인 작업은 취소됩니다.
 
@@ -340,7 +340,7 @@ macOS와 Linux에서 `stop`은 먼저 처리 중인 요청을 최대 10초, 실�
 
 ### Windows
 
-- 파일: `%USERPROFILE%\.jeo-bot\service\JeoBts.xml`, `JeoBts.cmd`, 그리고 `JeoBts`라는 이름의 예약 작업
+- 파일: `%USERPROFILE%\.jeobts\service\JeoBts.xml`, `JeoBts.cmd`, 그리고 `JeoBts`라는 이름의 예약 작업
 - 관리자 권한은 필요하지 않습니다. 로그인할 때 시작되며, 오류가 나면 Windows가 다시 시작합니다.
 - 실행 중에는 "JeoBts host"라는 창이 열려 있습니다. 최소화해 두세요. 창을 닫으면 JeoBts가 멈춥니다.
 - `jbs service stop`은 실행 중인 작업을 기다리지 않고 바로 종료합니다. 먼저 목록에서 **활동**을 확인하세요.
@@ -358,7 +358,7 @@ macOS와 Linux에서 `stop`은 먼저 처리 중인 요청을 최대 10초, 실�
 
 ### 서비스 환경 변수
 
-서비스는 셸 프로필을 읽지 않으므로 거기에 설정한 `SLACK_BOT_TOKEN` 같은 변수를 알지 못합니다. `~/.jeo-bot/service.env` 파일에 한 줄에 하나씩 쓰세요.
+서비스는 셸 프로필을 읽지 않으므로 거기에 설정한 `SLACK_BOT_TOKEN` 같은 변수를 알지 못합니다. `~/.jeobts/service.env` 파일에 한 줄에 하나씩 쓰세요.
 
 ```text
 # 백그라운드 서비스에서만 사용
@@ -368,7 +368,7 @@ SLACK_BOT_TOKEN=<내 토큰>
 macOS와 Linux에서는 이 파일을 본인만 읽을 수 있게 하세요. 그렇지 않으면 JeoBts가 시작되지 않습니다.
 
 ```bash
-chmod 600 ~/.jeo-bot/service.env
+chmod 600 ~/.jeobts/service.env
 ```
 
 그런 다음 `jbs service stop`과 `jbs service start`를 실행하세요.
@@ -423,7 +423,7 @@ JeoBts가 실행 중인 컴퓨터에서 **휴대폰에서 쓰기**를 여세요.
 
 - 연결한 날부터 **30일** 동안 유지됩니다. 그 뒤에는 새 코드를 스캔하세요. 앞으로 연결할 기기의 기간은 **다른 연결 방법**의 **새 기기의 로그인 유지 일수**에서 바꿀 수 있습니다(1~90일).
 - **JeoBts를 다시 시작해도** 연결한 기기는 로그아웃되지 않습니다.
-- **액세스 토큰을 바꿔도 기기가 막히지 않습니다.** `~/.jeo-bot/daemon.token`을 바꾸고 JeoBts를 다시 시작해도 연결한 기기는 여전히 모든 내용을 읽을 수 있습니다. 무언가를 바꾸려고 할 때만 다시 연결해야 합니다. 기기를 막으려면 반드시 **제거**를 쓰세요.
+- **액세스 토큰을 바꿔도 기기가 막히지 않습니다.** `~/.jeobts/daemon.token`을 바꾸고 JeoBts를 다시 시작해도 연결한 기기는 여전히 모든 내용을 읽을 수 있습니다. 무언가를 바꾸려고 할 때만 다시 연결해야 합니다. 기기를 막으려면 반드시 **제거**를 쓰세요.
 - **주소를 바꾸거나 비우면** 이전 주소의 기기는 쓸 수 없게 되지만 목록에는 남습니다. 같은 주소가 돌아오면 다시 쓸 수 있습니다. 이전 터널도 멈추세요. 터널에 따라서는 기기가 이전 주소로 계속 내용을 읽을 수 있습니다.
 
 JeoBts가 실행 중인 컴퓨터에서 토큰으로 로그인한 브라우저는 24시간 동안, 또는 JeoBts를 다시 시작할 때까지 로그인이 유지됩니다.
@@ -458,7 +458,7 @@ JeoBts가 실행 중인 컴퓨터에서 토큰으로 로그인한 브라우저�
 | `the service does not answer on port 4789 yet` | 잠시 기다린 뒤 `jbs service status`를 실행하세요. 그다음 `jbs service logs`를 확인하세요. |
 | `another program answers` | 다른 프로그램이 JeoBts의 포트를 쓰고 있거나, 이전 버전의 JeoBts가 실행 중입니다. 그 페이지에 토큰을 입력하지 마세요. 그 프로그램을 종료한 뒤 `jbs service install`을 다시 실행하거나, `jbs service install --port 4800`처럼 다른 포트를 쓰세요. |
 | `the JeoBts service is not installed` | `jbs service install`을 실행하세요. |
-| 로그에 `service.env can be read by other users` 표시 | `chmod 600 ~/.jeo-bot/service.env`를 실행한 뒤 `jbs service start`를 실행하세요. |
+| 로그에 `service.env can be read by other users` 표시 | `chmod 600 ~/.jeobts/service.env`를 실행한 뒤 `jbs service start`를 실행하세요. |
 | 서비스가 여전히 이전 버전으로 실행됨 | `jbs service install`을 다시 실행하세요. |
 | `public_address_not_saved` 또는 "휴대폰 접속이 꺼져 있어서 외부에서 접속할 수 없습니다." | 터널은 동작하지만 JeoBts에 저장된 주소가 없습니다. 휴대폰 접속을 켜거나 주소를 저장하세요. [주소를 저장하고 기기 연결하기](#주소를-저장하고-기기-연결하기)를 참고하세요. |
 | `invalid_host` 또는 "이 페이지의 주소가 JeoBts에 저장된 주소와 다릅니다." | 터널에 표시된 호스트 이름을 그대로 저장하세요. |
@@ -467,7 +467,7 @@ JeoBts가 실행 중인 컴퓨터에서 토큰으로 로그인한 브라우저�
 | "이 변경은 JeoBts가 실행 중인 컴퓨터에서만 할 수 있습니다." | 그 컴퓨터에서 `http://127.0.0.1:4789`를 열고 바꾸세요. |
 | 다시 시작한 뒤 채널이나 예약 작업이 멈춤 | [스위치 두 개](#백그라운드에서-예약-작업과-채널-사용하기)를 켜고 `service.env`를 확인하세요. |
 
-이 안내는 Tailscale을 흉내 내는 시험용 프로그램으로 확인했습니다. Windows와 다른 터널에서 하는 단계는 실제 기기에서 직접 시험하지 않았습니다. 다르게 보이는 점이 있으면 [이슈를 등록해 주세요](https://github.com/akillness/jeo-bot/issues).
+이 안내는 Tailscale을 흉내 내는 시험용 프로그램으로 확인했습니다. Windows와 다른 터널에서 하는 단계는 실제 기기에서 직접 시험하지 않았습니다. 다르게 보이는 점이 있으면 [이슈를 등록해 주세요](https://github.com/akillness/jeoBts/issues).
 
 ## 모두 제거하기
 
@@ -483,4 +483,4 @@ JeoBts가 실행 중인 컴퓨터에서 토큰으로 로그인한 브라우저�
    첫 번째 명령어는 휴대폰 접속을 끊고, JeoBts가 Tailscale에 만든 주소를 지웁니다. Tailscale 설정을 직접 만들었다면 그대로 두고, 지우는 명령어를 알려 줍니다. 두 번째 명령어는 백그라운드 서비스를 멈추고 서비스 파일을 지웁니다.
 4. 휴대폰에서는 다른 앱처럼 홈 화면에서 JeoBts를 삭제합니다.
 
-봇은 `~/.jeo-bot`에 그대로 남습니다. 프로그램도 지우려면 [업데이트와 삭제](./CLI.ko.md#업데이트와-삭제)를 참고하세요.
+봇은 `~/.jeobts`에 그대로 남습니다. 프로그램도 지우려면 [업데이트와 삭제](./CLI.ko.md#업데이트와-삭제)를 참고하세요.

@@ -1,0 +1,22 @@
+{
+  "applinks": {
+    "details": [
+      {
+        "appIDs": [
+          "TEAM_ID.app.jeobts"
+        ],
+        "components": [
+          {
+            "/": "/*",
+            "comment": "Open JeoBts host URLs directly in the installed iOS wrapper app"
+          }
+        ]
+      }
+    ]
+  },
+  "webcredentials": {
+    "apps": [
+      "TEAM_ID.app.jeobts"
+    ]
+  }
+}

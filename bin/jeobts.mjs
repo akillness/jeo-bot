@@ -20,9 +20,9 @@ const pkgRoot = path.resolve(__dirname, "..");
 const ext = process.platform === "win32" ? ".exe" : "";
 const platArch = `${process.platform}-${process.arch}`;
 const assetName = `jbs-${platArch}${ext}`;
-const releasesUrl = "https://github.com/akillness/jeo-bot/releases";
+const releasesUrl = "https://github.com/akillness/jeoBts/releases";
 const binHome = path.join(
-  process.env.JEO_BOT_HOME?.trim() || path.join(os.homedir(), ".jeo-bot"),
+  process.env.JEO_BOT_HOME?.trim() || path.join(os.homedir(), ".jeobts"),
   "bin",
 );
 const downloadIdleMs = 30_000;
@@ -63,8 +63,8 @@ function localBinary() {
     candidates.push(
       path.join(pkgRoot, "dist", `${name}-${platArch}${ext}`),
       path.join(pkgRoot, "dist", `${name}${ext}`),
-      path.join(os.homedir(), ".jeo-bot", "bin", `${name}-${platArch}${ext}`),
-      path.join(os.homedir(), ".jeo-bot", "bin", `${name}${ext}`),
+      path.join(os.homedir(), ".jeobts", "bin", `${name}-${platArch}${ext}`),
+      path.join(os.homedir(), ".jeobts", "bin", `${name}${ext}`),
       path.join(pkgRoot, "target", "release", `${name}${ext}`),
       path.join(pkgRoot, "target", "debug", `${name}${ext}`),
     );
@@ -279,7 +279,7 @@ function pinnedPath(manifest) {
 }
 
 // With a manifest the version-pinned binary always wins over unversioned files such as
-// ~/.jeo-bot/bin/jbs, which stay behind from older installs.
+// ~/.jeobts/bin/jbs, which stay behind from older installs.
 async function resolveBinary() {
   const explicit = explicitBinary();
   if (explicit) return explicit;

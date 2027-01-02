@@ -242,6 +242,14 @@
     const act = "bot-edit:";
     clearNode(body);
     if (botEditor.notice) body.appendChild(el("div", "alert-banner is-warn", botEditor.notice));
+    if (state.isOwner && typeof openWorkspacePanel === "function") {
+      const wsBar = el("div", "team-inline-actions");
+      const wsLabel = state.lang === "ko" ? "워크스페이스 탐색기 (파일 · Diff · PR · Orca)" : "Workspace Inspector (Files · Diff · PR · Orca)";
+      wsBar.appendChild(makeButton("bot-edit:workspace-inspector", "btn-ghost btn-sm team-inline-btn", wsLabel, function () {
+        openWorkspacePanel(botEditor.slug, "info");
+      }));
+      body.appendChild(wsBar);
+    }
     body.appendChild(makeField(t("botEditName"), makeText(act + "name", d.name, 64, "", function (v) { editBot("name", v); })));
     body.appendChild(makeField(t("botEditDesc"), makeText(act + "description", d.description, 500, "", function (v) { editBot("description", v); })));
 

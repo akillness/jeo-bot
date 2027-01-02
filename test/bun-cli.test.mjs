@@ -294,7 +294,7 @@ test("isolated bun add -g from packed tarball (no --trust, jbs + jeobts + jb, re
     });
     assert.equal(missingRes.status, 1, `expected exit 1, got ${missingRes.status}`);
     assert.match(missingRes.stderr, /JeoBts native binary not found/);
-    assert.match(missingRes.stderr, /https:\/\/github\.com\/akillness\/jeo-bot\/releases\/latest/);
+    assert.match(missingRes.stderr, /https:\/\/github\.com\/akillness\/jeoBts\/releases\/latest/);
 
     // 8. Bun-only PATH check (POSIX)
     if (process.platform !== "win32") {

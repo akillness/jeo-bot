@@ -129,7 +129,7 @@ test("install.sh installs the pinned binary and refuses anything else", { skip }
     const status = await new Promise((resolve) => proc.on("close", resolve));
     return { status, output };
   };
-  const binDir = path.join(home, ".jeo-bot/bin");
+  const binDir = path.join(home, ".jeobts/bin");
 
   render(sha256(good));
   const first = await install();
@@ -254,7 +254,7 @@ function makeRelease(t, tag = "v9.8.7") {
     const res = spawnSync("bash", [path.join(root, "packaging/release-assets.sh"), command, tag, dist], {
       env: {
         PATH: `${dir}/bin:${process.env.PATH}`,
-        GH_REPO: "akillness/jeo-bot",
+        GH_REPO: "akillness/jeoBts",
         GH_STATE: state,
         GITHUB_OUTPUT: output,
         COMMIT: "commit-a",
@@ -298,7 +298,7 @@ test("release-assets.sh resumes a release and never replaces an uploaded asset",
   assert.deepEqual(fs.readdirSync(uploaded).sort(), fs.readdirSync(dist).sort());
   assert.match(
     fs.readFileSync(`${uploaded}.draft`, "utf8"),
-    /bun add -g https:\/\/github\.com\/akillness\/jeo-bot\/releases\/download\/v9\.8\.7\/jeobts-9\.8\.7\.tgz/,
+    /bun add -g https:\/\/github\.com\/akillness\/jeoBts\/releases\/download\/v9\.8\.7\/jeobts-9\.8\.7\.tgz/,
   );
 
   // Pretend that it died after one binary, in the middle of the second.
@@ -445,7 +445,7 @@ esac
         TMPDIR: dir,
         REMOTE: remote,
         STATE: state,
-        GH_REPO: "akillness/jeo-bot",
+        GH_REPO: "akillness/jeoBts",
         SUMS_SHA256: sha256(sums),
         NODE_AUTH_TOKEN: "good",
         ...env,
@@ -760,7 +760,7 @@ esac
     fs.writeFileSync(path.join(dir, "jobs"), JSON.stringify({ jobs }));
     fs.writeFileSync(path.join(dir, "annotations"), JSON.stringify([{ message: annotation }]));
     const res = spawnSync(process.execPath, [path.join(dir, "retry.cjs")], {
-      env: { PATH: `${dir}:${process.env.PATH}`, STATE: dir, REPO: "akillness/jeo-bot", RUN_ID: "1" },
+      env: { PATH: `${dir}:${process.env.PATH}`, STATE: dir, REPO: "akillness/jeoBts", RUN_ID: "1" },
       encoding: "utf8",
     });
     assert.equal(res.status, 0, res.stderr);

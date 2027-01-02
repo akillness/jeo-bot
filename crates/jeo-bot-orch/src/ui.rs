@@ -82,6 +82,7 @@ pub(crate) mod static_assets;
 mod superagent_api;
 pub(crate) mod team;
 pub(crate) mod trust_api;
+mod workspace_view;
 
 pub const DEFAULT_UI_PORT: u16 = 4789;
 pub const MAX_SSE_CONNS: usize = 16;
@@ -2700,6 +2701,7 @@ fn is_post_only_route(path: &str) -> bool {
 
 fn is_get_only_evolve_route(path: &str) -> bool {
     if team::is_get_route(path)
+        || workspace_view::is_route(path)
         || agent_api::is_get_only_route(path)
         || superagent_api::is_get_only_route(path)
         || stage3_api::is_get_only_route(path)
@@ -3520,6 +3522,9 @@ pub(crate) fn handle_ui_connection<R: BufRead>(
         }
         ("GET", skill_text::ROUTE) => {
             skill_text::handle(home, stream, &query_params, &caller, server_token)
+        }
+        ("GET", p) if workspace_view::is_route(p) => {
+            workspace_view::handle(home, stream, p, &query_params, &caller, server_token)
         }
         ("GET", "/api/ui/evolve/cua") => {
             handle_ui_evolve_cua(home, stream, &query_params, server_token)

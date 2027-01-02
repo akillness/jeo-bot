@@ -36,7 +36,7 @@ export SLACK_BOT_TOKEN="xoxb-<token>"
 jbs ui
 ```
 
-The [background service](./HOSTING.md#variables-for-the-service) does not see the variables of your terminal. Write them into `~/.jeo-bot/service.env` instead. JeoBts reads this file only when it runs as the service.
+The [background service](./HOSTING.md#variables-for-the-service) does not see the variables of your terminal. Write them into `~/.jeobts/service.env` instead. JeoBts reads this file only when it runs as the service.
 
 ### 3. Fill in the form
 

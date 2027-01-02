@@ -32,7 +32,7 @@ jbs setup
 
 마법사는 시크릿 값을 절대 출력하지 않고 불리언 상태만 탐지(`claude auth status`, `ANTHROPIC_API_KEY`/`OPENAI_API_KEY`/`GEMINI_API_KEY`/`OPENROUTER_API_KEY` 존재 여부, 선택적 Ollama 루프백 점검, Discord/Slack 환경 변수 존재 여부)한 뒤 아래 단계를 안내합니다.
 
-1. `$JEO_BOT_HOME` (`~/.jeo-bot`) 초기화
+1. `$JEO_BOT_HOME` (`~/.jeobts`) 초기화
 2. 라우팅 전략(`task_auto`, `priority`, `cost`, `local_first`) 및 기본/폴백 프로바이더 선택
 3. 대화할 봇 선택. 팀의 대표 봇을, 없으면 `secretary`를 추천합니다. 새 이름을 입력하면 라우터를 사용하는 읽기 전용 봇을 만들고 프로젝트 폴더를 묻습니다. 쓸 수 없는 이름이나 폴더를 입력하면 이유를 알려 주고 다시 묻습니다. `none`을 입력하면 건너뜁니다
 4. 선택적으로 환경 변수 이름만으로 Discord/Slack 채널 연결

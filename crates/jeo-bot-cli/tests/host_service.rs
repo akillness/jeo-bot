@@ -26,7 +26,7 @@ impl TempHome {
     }
 
     fn bot_home(&self) -> PathBuf {
-        self.0.join("home/.jeo-bot")
+        self.0.join("home/.jeobts")
     }
 
     fn jbs(&self) -> Command {

@@ -76,6 +76,33 @@ impl std::str::FromStr for SkillHitlAction {
 }
 
 const MAX_CUA_PIPELINES: usize = 256;
+const STATE_META_P2_DEFERRED_QUEUE: &str = "p2_eval_deferred_queue";
+const P2_EVAL_SNIPPET_MAX_BYTES: usize = 16 * 1024;
+
+fn truncate_utf8_bytes(s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = s;
+    out.truncate(end);
+    out
+}
+
+fn sanitize_p2_eval_job(mut job: PendingP2EvalJob) -> PendingP2EvalJob {
+    job.prompt = truncate_utf8_bytes(
+        sanitize_for_storage_and_display(&job.prompt),
+        P2_EVAL_SNIPPET_MAX_BYTES,
+    );
+    job.output = truncate_utf8_bytes(
+        sanitize_for_storage_and_display(&job.output),
+        P2_EVAL_SNIPPET_MAX_BYTES,
+    );
+    job
+}
 
 pub struct BotInteractiveTurnGuard {
     _in_proc: InteractiveTurnGuard,
@@ -324,10 +351,61 @@ impl BotOrchestrator {
     pub(crate) fn runtime_hub(&self) -> Arc<JevRuntimeHub> {
         let key = fs::canonicalize(&self.home.root).unwrap_or_else(|_| self.home.root.clone());
         let mut map = runtime_hubs().lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            map.entry(key)
-                .or_insert_with(|| Arc::new(JevRuntimeHub::new())),
-        )
+        Arc::clone(map.entry(key).or_insert_with(|| {
+            let hub = Arc::new(JevRuntimeHub::new());
+            let loaded = self.load_p2_deferred_queue();
+            if !loaded.is_empty() {
+                *hub.p2_deferred.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+            }
+            hub
+        }))
+    }
+
+    fn load_p2_deferred_queue(&self) -> VecDeque<PendingP2EvalJob> {
+        if !self.home.db_path().exists() {
+            return VecDeque::new();
+        }
+        let raw = match self
+            .home
+            .open_db()
+            .and_then(|db| db.get_state_meta(STATE_META_P2_DEFERRED_QUEUE))
+        {
+            Ok(Some(v)) if !v.trim().is_empty() => v,
+            _ => return VecDeque::new(),
+        };
+        let mut items: Vec<PendingP2EvalJob> = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(_) => return VecDeque::new(),
+        };
+        if items.len() > P2_EVAL_QUEUE_CAP {
+            let drop_count = items.len() - P2_EVAL_QUEUE_CAP;
+            items.drain(0..drop_count);
+        }
+        items.into_iter().map(sanitize_p2_eval_job).collect()
+    }
+
+    fn persist_p2_deferred_queue(&self, q: &VecDeque<PendingP2EvalJob>) {
+        let Ok(db) = self.home.open_db() else {
+            return;
+        };
+        if q.is_empty() {
+            let _ = db.delete_state_meta(STATE_META_P2_DEFERRED_QUEUE);
+            return;
+        }
+        let skip = q.len().saturating_sub(P2_EVAL_QUEUE_CAP);
+        let bounded: Vec<&PendingP2EvalJob> = q.iter().skip(skip).collect();
+        if let Ok(payload) = serde_json::to_string(&bounded) {
+            let _ = db.set_state_meta(STATE_META_P2_DEFERRED_QUEUE, &payload);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reload_p2_deferred_from_db(&self) -> usize {
+        let hub = self.runtime_hub();
+        let loaded = self.load_p2_deferred_queue();
+        let len = loaded.len();
+        *hub.p2_deferred.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+        len
     }
 
     pub fn enter_interactive_turn_guard(&self) -> BotInteractiveTurnGuard {
@@ -751,14 +829,15 @@ impl BotOrchestrator {
             while q.len() >= P2_EVAL_QUEUE_CAP {
                 q.pop_front();
             }
-            q.push_back(PendingP2EvalJob {
+            q.push_back(sanitize_p2_eval_job(PendingP2EvalJob {
                 bot_slug: bot_slug.to_string(),
                 session_id: session_id.to_string(),
                 prompt: prompt.to_string(),
                 output: output.to_string(),
                 exit_ok,
                 loop_ok,
-            });
+            }));
+            self.persist_p2_deferred_queue(&q);
         }
         self.record_p2_eval_outcome(bot_slug, &outcome);
         Ok(outcome)
@@ -777,12 +856,14 @@ impl BotOrchestrator {
         if in_flight || high_waiters > 0 {
             return Ok(None);
         }
-        let Some(job) = hub
-            .p2_deferred
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front()
-        else {
+        let Some(job) = ({
+            let mut q = hub.p2_deferred.lock().unwrap_or_else(|e| e.into_inner());
+            let job = q.pop_front();
+            if job.is_some() {
+                self.persist_p2_deferred_queue(&q);
+            }
+            job
+        }) else {
             return Ok(None);
         };
         let jev_cfg = self.load_jev_config()?;
@@ -795,6 +876,7 @@ impl BotOrchestrator {
             let mut q = hub.p2_deferred.lock().unwrap_or_else(|e| e.into_inner());
             if q.len() < P2_EVAL_QUEUE_CAP {
                 q.push_front(job);
+                self.persist_p2_deferred_queue(&q);
             }
             return Ok(None);
         };
@@ -816,6 +898,7 @@ impl BotOrchestrator {
             let mut q = hub.p2_deferred.lock().unwrap_or_else(|e| e.into_inner());
             if q.len() < P2_EVAL_QUEUE_CAP {
                 q.push_front(job);
+                self.persist_p2_deferred_queue(&q);
             }
         }
         self.record_p2_eval_outcome(&bot_slug, &outcome);
@@ -3085,6 +3168,199 @@ mod tests {
                 "secret leaked to state.db audit: {needle}"
             );
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p2_deferred_queue_persists_across_restart_and_sanitizes_secrets() {
+        let base =
+            std::env::temp_dir().join(format!("jeo-bot-p2persist-{}", random_hex(6).unwrap()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home);
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Persist".into(),
+            slug: Some("pbot".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: Some("secretary".into()),
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let hub = orch.runtime_hub();
+        let router = JevRouter::with_options(
+            vec![Arc::new(OfflineFallbackClient::new())],
+            Arc::new(OfflineFallbackClient::new()),
+            hub.bulkhead.clone(),
+            jeo_bot_jev::BoundedLruCache::default(),
+            Duration::from_secs(1),
+        );
+        let secret = "sk-ant-api03-TESTSECRETKEYVALUE1234567890abcdef";
+        let prompt = format!("check token {secret}");
+        let output = format!("done \x1b[31m{secret}\x1b[0m");
+
+        let permit = hub
+            .bulkhead
+            .try_acquire(JevPriorityLane::P0, Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        let yielded = orch
+            .run_idle_only_p2_eval_for_bot(
+                "pbot",
+                "sess-1",
+                &prompt,
+                &output,
+                true,
+                true,
+                Some(&router),
+            )
+            .unwrap();
+        assert!(matches!(yielded, IdleP2EvalOutcome::YieldedBusy { .. }));
+        drop(permit);
+
+        // Verify persisted JSON in state_meta does not leak raw secrets or ANSI codes.
+        let raw_meta = orch
+            .home
+            .open_db()
+            .unwrap()
+            .get_state_meta(STATE_META_P2_DEFERRED_QUEUE)
+            .unwrap()
+            .expect("persisted queue row must exist");
+        assert!(!raw_meta.contains(secret), "secret leaked into state_meta");
+        assert!(
+            !raw_meta.contains('\x1b'),
+            "ANSI code leaked into state_meta"
+        );
+
+        // Simulate daemon restart by removing the cached hub and recreating it via runtime_hub().
+        let key = fs::canonicalize(&orch.home.root).unwrap_or_else(|_| orch.home.root.clone());
+        runtime_hubs().lock().unwrap().remove(&key);
+        drop(hub);
+
+        let restarted_hub = orch.runtime_hub();
+        let q = restarted_hub.p2_deferred.lock().unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].bot_slug, "pbot");
+        assert_eq!(q[0].session_id, "sess-1");
+        assert!(!q[0].prompt.contains(secret));
+        assert!(!q[0].output.contains(secret));
+        drop(q);
+
+        // Also verify explicit reload_p2_deferred_from_db().
+        restarted_hub.p2_deferred.lock().unwrap().clear();
+        assert_eq!(orch.reload_p2_deferred_from_db(), 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p2_deferred_queue_enforces_cap_and_drain_clears_persisted_state() {
+        let base = std::env::temp_dir().join(format!("jeo-bot-p2cap-{}", random_hex(6).unwrap()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let home = BotHome::new(base.join("home"));
+        let orch = BotOrchestrator::new(home);
+        orch.init().unwrap();
+        orch.create_bot(CreateBotParams {
+            name: "Cap".into(),
+            slug: Some("cbot".into()),
+            description: None,
+            access_mode: AccessMode::Readonly,
+            workspace: ws,
+            model: None,
+            provider: Some("mock".into()),
+            agent: None,
+            role: None,
+            orca_account: None,
+            managed_account: None,
+            coding_workspace: None,
+            thinking: None,
+            template_id: Some("secretary".into()),
+            soul: None,
+            tools_allow: None,
+            skills_allow: None,
+            skills_dirs: None,
+            allow_mcp_in_readonly: false,
+        })
+        .unwrap();
+
+        let hub = orch.runtime_hub();
+        let router = JevRouter::with_options(
+            vec![Arc::new(OfflineFallbackClient::new())],
+            Arc::new(OfflineFallbackClient::new()),
+            hub.bulkhead.clone(),
+            jeo_bot_jev::BoundedLruCache::default(),
+            Duration::from_secs(1),
+        );
+
+        let permit = hub
+            .bulkhead
+            .try_acquire(JevPriorityLane::P0, Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        let total = P2_EVAL_QUEUE_CAP + 5;
+        for i in 0..total {
+            let sid = format!("s-{i}");
+            let out = orch
+                .run_idle_only_p2_eval_for_bot(
+                    "cbot",
+                    &sid,
+                    "prompt",
+                    "output",
+                    true,
+                    true,
+                    Some(&router),
+                )
+                .unwrap();
+            assert!(matches!(out, IdleP2EvalOutcome::YieldedBusy { .. }));
+        }
+        drop(permit);
+
+        // In-memory and persisted queue must both be capped at P2_EVAL_QUEUE_CAP.
+        let mem_len = hub.p2_deferred.lock().unwrap().len();
+        assert_eq!(mem_len, P2_EVAL_QUEUE_CAP);
+        hub.p2_deferred.lock().unwrap().clear();
+        assert_eq!(orch.reload_p2_deferred_from_db(), P2_EVAL_QUEUE_CAP);
+        {
+            let q = hub.p2_deferred.lock().unwrap();
+            assert_eq!(q.front().unwrap().session_id, "s-5");
+            assert_eq!(q.back().unwrap().session_id, format!("s-{}", total - 1));
+        }
+
+        // Drain all jobs and verify state_meta row is cleared.
+        for _ in 0..P2_EVAL_QUEUE_CAP {
+            let drained = orch.drain_deferred_p2_eval_if_idle(Some(&router)).unwrap();
+            assert!(matches!(drained, Some(IdleP2EvalOutcome::Evaluated(_))));
+        }
+        assert!(orch
+            .drain_deferred_p2_eval_if_idle(Some(&router))
+            .unwrap()
+            .is_none());
+        let raw_meta = orch
+            .home
+            .open_db()
+            .unwrap()
+            .get_state_meta(STATE_META_P2_DEFERRED_QUEUE)
+            .unwrap();
+        assert!(
+            raw_meta.is_none(),
+            "drained queue must clear state_meta row"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
