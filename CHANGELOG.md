@@ -4,13 +4,13 @@ All notable changes to `JeoBts` (formerly `jeo-bot`) are documented in this file
 
 ## [0.0.6] - 2027-01-02
 
-This release ships Stages 1–3 and Phases S4-A..D: browser CDP CUA control, the `jeo-bot-plugins` crate, cross-OS sandboxing, unified 3-tier bot orchestration with a bitemporal central ontology, closed-loop verified skill distillation, pull-only remote PC companion link, and an L0–L3 progressive trust ladder with delta approval cards and companion mascot UX. **Before you update:** `state.db` advances from schema version 11 to 18 and `kg.db` advances from version 1 to 2 via additive migrations. Copy `~/.jeo-bot` first if you may want to roll back to `0.0.5`.
+This release ships Stages 1–3 and Phases S4-A..D integrated with the Orca-parity read-only Workspace Inspector, durable P2 evaluation queue, `.jeobts` / `akillness/jeoBts` rename, 4-platform Flutter client (`app/`), `work-brench` / Jev workflow rules, expanded 13-crate Rattle static parity, and refreshed documentation, GIFs, and architecture diagrams. **Before you update:** `state.db` advances from schema version 11 to 18 and `kg.db` advances from version 1 to 2 via additive migrations. Data now defaults to `~/.jeobts/`. Copy `~/.jeo-bot` first if you may want to roll back to `0.0.5`.
 
 ### Stages 1–3
 
 - **Stage 1 (Agent layer & cross-platform fixes)**: Added the Stage 1 agent layer, JEV `RouteIntent`, parallel execution, agent steering, mascot UI, and Windows CI, OAuth, CLI, and router-timeout normalization fixes (`process_tree` compilation, `tasklist` `is_pid_alive`, Winsock timeout mapping, and `install.ps1` test env handling).
-- **Stage 2 (Browser CDP CUA & superagent data plane)**: Added the browser CDP CUA driver, hardened R7-H1/R7-L1 safety checks, and introduced the additive superagent data plane (`state.db` v13), plus UI polish and expanded Windows CI tests.
-- **Stage 3 (`jeo-bot-plugins` & cross-OS sandbox)**: Added the `jeo-bot-plugins` crate (12 workspace crates, all `#![forbid(unsafe_code)]`), cross-OS sandbox, expanded static Rattle FSM parity (`13` crates, `336` constant checks; `rattleCompilerExecuted: false` — formal proofs require x86-64 Linux + Bazel), Web/TUI controls, soak suite, and Windows verbatim-path plus Linux `bwrap` observe-fallback hardening (`state.db` v14).
+- **Stage 2 (Browser CDP CUA & superagent data plane)**: Added the opt-in browser CDP CUA driver (`enabled=false` default), hardened R7-H1/R7-L1 safety checks, and introduced the additive superagent data plane (`state.db` v13), plus UI polish and expanded Windows CI tests.
+- **Stage 3 (`jeo-bot-plugins` & cross-OS sandbox)**: Added the `jeo-bot-plugins` crate (12 workspace crates, all `#![forbid(unsafe_code)]`), cross-OS sandbox (`Off` / `Observe` / `Enforce` across Seatbelt, Linux `bwrap` observe-fallback, and Windows verbatim-path hardening), expanded static Rattle FSM parity (`13` crates, `336` constant checks, `107` antt spec checks, `25` body parity checks, `task: 36`, `session: 9`, `plugin: 36`, `agentSteer: 72`, `subagent: 36`, `verifiedSkill: 49`, `pcDevice: 16`, `pcJob: 25`, `trustLadder: 16`; `rattleCompilerExecuted: false` on macOS `arm64` — formal proofs require x86-64 Linux + Bazel), Web/TUI controls, soak suite (`state.db` v14).
 
 ### Phases S4-A..D
 
@@ -18,6 +18,15 @@ This release ships Stages 1–3 and Phases S4-A..D: browser CDP CUA control, the
 - **S4-B (Closed-loop verified skills)**: Added sandbox skill distillation, Seatbelt replay verification, central verified skill registry, and skill debt pruner (`state.db` v16).
 - **S4-C (Remote PC companion link)**: Added the pull-only remote PC companion link and strict boundary policy (`state.db` v17).
 - **S4-D (Progressive trust & companion UX)**: Added the L0–L3 progressive trust ladder, delta approval cards, and companion mascot UX with language-toggle refresh (`state.db` v18).
+
+### Added & Changed
+
+- **Orca parity read-only Workspace Inspector**: Added a read-only Workspace Inspector view inside the Web UI for inspecting workspace context, files, diffs, PRs, and Orca surfaces safely.
+- **Durable P2 eval queue**: Added persistent P2 evaluation queue backing for reliable scheduling and inspection.
+- **`.jeobts` / `akillness/jeoBts` rename**: Standardized default local data directory (`~/.jeobts/`), package metadata, and repository references to `akillness/jeoBts`.
+- **4-platform Flutter app (`app/`)**: Added native Flutter client for macOS, iOS, Windows, and Android with offline Demo Mode, Local Host support, Tailscale `#pair=` pairing, `.github/workflows/app-builds.yml`, `app/scripts/upload-testflight.sh`, and updated [`app/README.md`](./app/README.md).
+- **`work-brench` / Jev workflow rules**: Added `.agents/rules/jeo-branch-workflow.md` and `.agents/scripts/push-with-backup.sh` enforcing Jev-assisted subagent workflows on `work-brench`, verified merges to `main`, and versioned `backup/*` branches.
+- **Refreshed docs & visuals**: Updated English and Korean READMEs, demo GIFs (`ui-chat.gif`, `ui-workspace.gif`, `ui-superagent.gif`, `ui-app-4platform.gif`), architecture SVGs (`docs/assets/diagram-architecture*.svg`), and Mermaid diagrams (`docs/diagrams/architecture*.mmd`).
 
 ## [0.0.5] - 2026-12-31
 

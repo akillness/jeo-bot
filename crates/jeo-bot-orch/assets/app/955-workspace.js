@@ -97,6 +97,8 @@
       wsOrcaUnavailable: "사용 불가"
     }
   };
+  Object.assign(I18N.en, WORKSPACE_I18N.en);
+  Object.assign(I18N.ko, WORKSPACE_I18N.ko);
 
   const WS_TABS = ["info", "files", "diff", "pr", "orca"];
   const workspaceUi = {

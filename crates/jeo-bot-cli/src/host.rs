@@ -736,7 +736,7 @@ mod tests {
         let home = BotHome::new("/nonexistent/jeo-bot".into());
         let npx = spec(ServicePlatform::Launchd, "/home/2 b/.npm/_npx/1/jbs");
         let err = install(&home, &npx, true).unwrap_err();
-        assert!(err.contains("/jeo-bot#installation"), "{err}");
+        assert!(err.contains("/jeoBts#installation"), "{err}");
         assert!(!err.contains("npm install"), "{err}");
     }
 

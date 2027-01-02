@@ -127,10 +127,6 @@
   line-height: 1.45;
 }
 
-.ws-notice.is-muted {
-  color: var(--text-muted);
-}
-
 .ws-notice.is-info {
   border-color: var(--border-active);
   background: var(--accent-soft);

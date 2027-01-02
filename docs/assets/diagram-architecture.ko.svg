@@ -1,64 +1,83 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680" role="img" aria-labelledby="t d">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" width="1200" height="760" role="img" aria-labelledby="t d">
 <title id="t">JeoBts의 구조</title>
-<desc id="d">사람과 프로그램은 터미널, 웹 화면, 채널, 모델 API로 JeoBts를 사용합니다. Rust 크레이트가 봇을 실행하고, 모든 동작은 규칙을 거치며, 데이터는 로컬 데이터베이스 두 개에만 남습니다.</desc>
+<desc id="d">사람과 프로그램은 터미널, 웹 화면, 4-플랫폼 Flutter 앱, 채널·모델 API, pull 전용 원격 PC 링크로 JeoBts를 사용합니다. unsafe 코드가 없는 Rust 크레이트 12개가 봇을 실행하고, 모든 동작은 Rattle 13개 크레이트 정책 미러, 샌드박스, 옵트인 CDP CUA 관문, L0–L3 신뢰 사다리를 거치며 데이터는 ~/.jeobts/의 state.db (v18)와 kg.db (v2)에만 남습니다.</desc>
 <style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",sans-serif}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"D2Coding",monospace}</style>
 <defs><marker id="h" viewBox="0 0 12 12" refX="9" refY="6" markerWidth="4.6" markerHeight="4.6" orient="auto-start-reverse"><path d="M2 1.5L10 6L2 10.5" fill="none" stroke="#5B3A34" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
-<rect width="1200" height="680" rx="28" fill="#FFF9F3"/>
-<text x="44" y="58" font-size="17" font-weight="700" fill="#4A332E">사용하는 곳</text>
-<rect x="40" y="72" width="265" height="84" rx="20" fill="#DDF0FF" stroke="#5B3A34" stroke-width="2.5"/>
-<text x="60" y="106" font-size="17" font-weight="700" fill="#4A332E">터미널</text>
-<text x="60" y="133" font-size="14.5" fill="#7A5F58">jbs, 명령어와 TUI</text>
-<rect x="325" y="72" width="265" height="84" rx="20" fill="#DDF0FF" stroke="#5B3A34" stroke-width="2.5"/>
-<text x="345" y="106" font-size="17" font-weight="700" fill="#4A332E">웹 화면</text>
-<text x="345" y="133" font-size="14.5" fill="#7A5F58">컴퓨터와 휴대폰</text>
-<rect x="610" y="72" width="265" height="84" rx="20" fill="#DDF0FF" stroke="#5B3A34" stroke-width="2.5"/>
-<text x="630" y="106" font-size="17" font-weight="700" fill="#4A332E">Discord와 Slack</text>
-<text x="630" y="133" font-size="14.5" fill="#7A5F58">서명된 웹훅, 폴링</text>
-<rect x="895" y="72" width="265" height="84" rx="20" fill="#DDF0FF" stroke="#5B3A34" stroke-width="2.5"/>
-<text x="915" y="106" font-size="17" font-weight="700" fill="#4A332E">다른 프로그램</text>
-<text x="915" y="133" font-size="14.5" fill="#7A5F58">OpenAI와 Anthropic 형식</text>
-<path d="M600 158 L600 186" fill="none" stroke="#5B3A34" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#h)"/>
-<rect x="40" y="192" width="850" height="272" rx="26" fill="#FFFFFF" stroke="#5B3A34" stroke-width="2.5"/>
-<text x="64" y="226" font-size="17" font-weight="700" fill="#4A332E">내 컴퓨터의 JeoBts (Rust, unsafe 코드 없음)</text>
-<rect x="60" y="244" width="400" height="60" rx="16" fill="#EEE6FF" stroke="#5B3A34" stroke-width="2"/>
-<text x="76" y="270" font-size="15.5" font-weight="700" class="m" fill="#4A332E">jeo-bot-orch</text>
-<text x="76" y="292" font-size="14" fill="#7A5F58">웹 서버, 실시간 이벤트, 호스팅</text>
-<rect x="470" y="244" width="400" height="60" rx="16" fill="#EEE6FF" stroke="#5B3A34" stroke-width="2"/>
-<text x="486" y="270" font-size="15.5" font-weight="700" class="m" fill="#4A332E">jeo-bot-bots</text>
-<text x="486" y="292" font-size="14" fill="#7A5F58">팀, 작업, 룸, 스케줄</text>
-<rect x="60" y="314" width="400" height="60" rx="16" fill="#DDF6EA" stroke="#5B3A34" stroke-width="2"/>
-<text x="76" y="340" font-size="15.5" font-weight="700" class="m" fill="#4A332E">jeo-bot-agent</text>
-<text x="76" y="362" font-size="14" fill="#7A5F58">프롬프트, 스킬, 도구 관문</text>
-<rect x="470" y="314" width="400" height="60" rx="16" fill="#DDF6EA" stroke="#5B3A34" stroke-width="2"/>
-<text x="486" y="340" font-size="15.5" font-weight="700" class="m" fill="#4A332E">jeo-bot-ai</text>
-<text x="486" y="362" font-size="14" fill="#7A5F58">라우터와 AI 제공자</text>
-<rect x="60" y="384" width="400" height="60" rx="16" fill="#FFE8D6" stroke="#5B3A34" stroke-width="2"/>
-<text x="76" y="410" font-size="15.5" font-weight="700" class="m" fill="#4A332E">jeo-bot-mcp</text>
-<text x="76" y="432" font-size="14" fill="#7A5F58">봇별로 제한된 MCP 도구</text>
-<rect x="470" y="384" width="400" height="60" rx="16" fill="#FFE8D6" stroke="#5B3A34" stroke-width="2"/>
-<text x="486" y="410" font-size="15.5" font-weight="700" class="m" fill="#4A332E">jeo-bot-kg · store</text>
-<text x="486" y="432" font-size="14" fill="#7A5F58">지식과 데이터 접근</text>
-<rect x="920" y="192" width="240" height="272" rx="26" fill="#FFE1EE" stroke="#5B3A34" stroke-width="2.5"/>
-<text x="944" y="226" font-size="17" font-weight="700" fill="#4A332E">규칙과 검사</text>
-<rect x="936" y="244" width="208" height="60" rx="16" fill="#FFFFFF" stroke="#5B3A34" stroke-width="2"/>
-<text x="950" y="270" font-size="14.5" font-weight="700" class="m" fill="#4A332E">jeo-bot-policy</text>
-<text x="950" y="292" font-size="13.5" fill="#7A5F58">봇이 할 수 있는 일</text>
-<rect x="936" y="314" width="208" height="60" rx="16" fill="#FFFFFF" stroke="#5B3A34" stroke-width="2"/>
-<text x="950" y="340" font-size="14.5" font-weight="700" class="m" fill="#4A332E">jeo-bot-jev</text>
-<text x="950" y="362" font-size="13.5" fill="#7A5F58">빠른 판단</text>
-<rect x="936" y="384" width="208" height="60" rx="16" fill="#FFFFFF" stroke="#5B3A34" stroke-width="2"/>
-<text x="950" y="410" font-size="14.5" font-weight="700" class="m" fill="#4A332E">CUA</text>
-<text x="950" y="432" font-size="13.5" fill="#7A5F58">허용하기 전까지 꺼짐</text>
-<path d="M916 328 L896 328" fill="none" stroke="#5B3A34" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#h)"/>
-<path d="M465 466 L465 496" fill="none" stroke="#5B3A34" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#h)"/>
-<rect x="40" y="502" width="850" height="142" rx="26" fill="#FFF3CC" stroke="#5B3A34" stroke-width="2.5"/>
-<text x="64" y="536" font-size="17" font-weight="700" fill="#4A332E">내 컴퓨터에만 남는 데이터</text>
-<rect x="60" y="552" width="400" height="74" rx="16" fill="#FFFFFF" stroke="#5B3A34" stroke-width="2"/>
-<text x="76" y="583" font-size="16" font-weight="700" class="m" fill="#4A332E">state.db</text>
-<text x="76" y="608" font-size="14" fill="#7A5F58">작업, 실행, 기기, 메모리, 감사 기록</text>
-<rect x="470" y="552" width="400" height="74" rx="16" fill="#FFFFFF" stroke="#5B3A34" stroke-width="2"/>
-<text x="486" y="583" font-size="16" font-weight="700" class="m" fill="#4A332E">kg.db</text>
-<text x="486" y="608" font-size="14" fill="#7A5F58">지식, 스킬, 코드 인덱스</text>
-<g transform="translate(990 580) scale(1.35)" stroke="#5B3A34" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M-28 -24L16 -24L28 -12L28 34L-28 34ZM-12 34L-12 44M12 34L12 44M16 -24L16 -12L28 -12" fill="#FFF6DC"/><g stroke="none"><circle cx="-10" cy="2" r="3.4" fill="#5B3A34"/><circle cx="10" cy="2" r="3.4" fill="#5B3A34"/><circle cx="-9" cy="1" r="1.1" fill="#fff"/><circle cx="11" cy="1" r="1.1" fill="#fff"/><ellipse cx="-17" cy="8" rx="4" ry="2.6" fill="#FF9DA0" opacity=".75"/><ellipse cx="17" cy="8" rx="4" ry="2.6" fill="#FF9DA0" opacity=".75"/></g><path d="M-4 7C-2 10 2 10 4 7" fill="none" stroke-width="2"/></g>
-<g transform="translate(1090 580) scale(1.35)" stroke="#5B3A34" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M-9 -20C-12 -34 -18 -38 -24 -38M9 -20C12 -34 18 -38 24 -38" fill="none"/><circle cx="-24" cy="-38" r="4" fill="#FF7468"/><circle cx="24" cy="-38" r="4" fill="#FF7468"/><path d="M-27 20C-38 18 -44 10 -40 2C-36 4 -36 7 -34 8C-34 4 -32 2 -29 2C-28 10 -28 14 -27 20ZM27 20C38 18 44 10 40 2C36 4 36 7 34 8C34 4 32 2 29 2C28 10 28 14 27 20Z" fill="#FF7468"/><path d="M-26 18C-34 -30 34 -30 26 18C30 34 24 44 14 44L10 44L8 38L-8 38L-10 44L-14 44C-24 44 -30 34 -26 18Z" fill="#FF7468"/><g stroke="none"><circle cx="-10" cy="2" r="3.4" fill="#5B3A34"/><circle cx="10" cy="2" r="3.4" fill="#5B3A34"/><circle cx="-9" cy="1" r="1.1" fill="#fff"/><circle cx="11" cy="1" r="1.1" fill="#fff"/><ellipse cx="-17" cy="8" rx="4" ry="2.6" fill="#FF9DA0" opacity=".75"/><ellipse cx="17" cy="8" rx="4" ry="2.6" fill="#FF9DA0" opacity=".75"/></g><circle cx="-10" cy="2" r="9" fill="none" stroke-width="2"/><circle cx="10" cy="2" r="9" fill="none" stroke-width="2"/><path d="M-4 7C-2 10 2 10 4 7" fill="none" stroke-width="2"/></g>
+<rect width="1200" height="760" rx="28" fill="#FFF9F3"/>
+<text x="44" y="54" font-size="17" font-weight="700" fill="#4A332E">사용하는 곳</text>
+<rect x="40" y="68" width="206" height="92" rx="20" fill="#DDF0FF" stroke="#5B3A34" stroke-width="2.5"/>
+<text x="58" y="102" font-size="15.5" font-weight="700" fill="#4A332E">터미널</text>
+<text x="58" y="126" font-size="12.5" fill="#7A5F58">jbs, 명령어와 TUI</text>
+<text x="58" y="145" font-size="12" fill="#7A5F58">로컬 제어와 상태 확인</text>
+<rect x="262" y="68" width="216" height="92" rx="20" fill="#DDF0FF" stroke="#5B3A34" stroke-width="2.5"/>
+<text x="280" y="102" font-size="15.5" font-weight="700" fill="#4A332E">웹 화면</text>
+<text x="280" y="126" font-size="12.5" fill="#7A5F58">워크스페이스 인스펙터</text>
+<text x="280" y="145" font-size="12" fill="#7A5F58">마스코트 · L0–L3 신뢰 UX</text>
+<rect x="494" y="68" width="218" height="92" rx="20" fill="#DDF0FF" stroke="#5B3A34" stroke-width="2.5"/>
+<text x="512" y="102" font-size="15.5" font-weight="700" fill="#4A332E">네이티브 앱 (app/)</text>
+<text x="512" y="126" font-size="12.5" fill="#7A5F58">4-플랫폼 Flutter 앱</text>
+<text x="512" y="145" font-size="12" fill="#7A5F58">macOS · iOS · Win · Android</text>
+<rect x="728" y="68" width="212" height="92" rx="20" fill="#DDF0FF" stroke="#5B3A34" stroke-width="2.5"/>
+<text x="746" y="102" font-size="15.5" font-weight="700" fill="#4A332E">채널과 API</text>
+<text x="746" y="126" font-size="12.5" fill="#7A5F58">Slack · Discord 웹훅</text>
+<text x="746" y="145" font-size="12" fill="#7A5F58">OpenAI / Anthropic 형식</text>
+<rect x="956" y="68" width="204" height="92" rx="20" fill="#DDF0FF" stroke="#5B3A34" stroke-width="2.5"/>
+<text x="974" y="102" font-size="15" font-weight="700" fill="#4A332E">원격 PC 링크</text>
+<text x="974" y="126" font-size="12.5" fill="#7A5F58">pull 전용 원격 워커</text>
+<text x="974" y="145" font-size="12" fill="#7A5F58">엄격한 경계 정책 적용</text>
+<path d="M600 162 L600 188" fill="none" stroke="#5B3A34" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#h)"/>
+<rect x="40" y="194" width="800" height="352" rx="26" fill="#FFFFFF" stroke="#5B3A34" stroke-width="2.5"/>
+<text x="64" y="227" font-size="16.5" font-weight="700" fill="#4A332E">JeoBts 코어 — Rust 크레이트 12개 (#![forbid(unsafe_code)])</text>
+<rect x="60" y="246" width="374" height="60" rx="16" fill="#EEE6FF" stroke="#5B3A34" stroke-width="2"/>
+<text x="76" y="272" font-size="15" font-weight="700" class="m" fill="#4A332E">jeo-bot-orch</text>
+<text x="76" y="294" font-size="13.5" fill="#7A5F58">웹 서버, 이벤트, 호스팅, 인스펙터</text>
+<rect x="446" y="246" width="374" height="60" rx="16" fill="#EEE6FF" stroke="#5B3A34" stroke-width="2"/>
+<text x="462" y="272" font-size="15" font-weight="700" class="m" fill="#4A332E">jeo-bot-bots</text>
+<text x="462" y="294" font-size="13.5" fill="#7A5F58">3계층 팀, 작업, 룸, PC 링크</text>
+<rect x="60" y="316" width="374" height="60" rx="16" fill="#DDF6EA" stroke="#5B3A34" stroke-width="2"/>
+<text x="76" y="342" font-size="15" font-weight="700" class="m" fill="#4A332E">jeo-bot-agent</text>
+<text x="76" y="364" font-size="13.5" fill="#7A5F58">프롬프트, 스킬, 도구 관문, 스티어링</text>
+<rect x="446" y="316" width="374" height="60" rx="16" fill="#DDF6EA" stroke="#5B3A34" stroke-width="2"/>
+<text x="462" y="342" font-size="15" font-weight="700" class="m" fill="#4A332E">jeo-bot-ai</text>
+<text x="462" y="364" font-size="13.5" fill="#7A5F58">스마트 라우터와 AI 제공자</text>
+<rect x="60" y="386" width="374" height="60" rx="16" fill="#FFE8D6" stroke="#5B3A34" stroke-width="2"/>
+<text x="76" y="412" font-size="15" font-weight="700" class="m" fill="#4A332E">jeo-bot-mcp</text>
+<text x="76" y="434" font-size="13.5" fill="#7A5F58">봇별 제한된 stdio / HTTP MCP 도구</text>
+<rect x="446" y="386" width="374" height="60" rx="16" fill="#FFE8D6" stroke="#5B3A34" stroke-width="2"/>
+<text x="462" y="412" font-size="15" font-weight="700" class="m" fill="#4A332E">jeo-bot-plugins</text>
+<text x="462" y="434" font-size="13.5" fill="#7A5F58">플러그인 수명주기와 검증된 스킬</text>
+<rect x="60" y="456" width="374" height="60" rx="16" fill="#E5F2FF" stroke="#5B3A34" stroke-width="2"/>
+<text x="76" y="482" font-size="15" font-weight="700" class="m" fill="#4A332E">jeo-bot-kg · store</text>
+<text x="76" y="504" font-size="13.5" fill="#7A5F58">온톨로지, WAL 저장소, 평가 큐</text>
+<rect x="446" y="456" width="374" height="60" rx="16" fill="#E5F2FF" stroke="#5B3A34" stroke-width="2"/>
+<text x="462" y="482" font-size="15" font-weight="700" class="m" fill="#4A332E">jeo-bot-types · cli</text>
+<text x="462" y="504" font-size="13.5" fill="#7A5F58">공용 타입, jbs CLI · ratatui TUI</text>
+<text x="440" y="534" text-anchor="middle" font-size="11.5" fill="#7A5F58">크로스 OS 샌드박스: Off / Observe / Enforce (Seatbelt · bwrap · Windows) · 오른쪽 policy · jev 포함 12개</text>
+<rect x="870" y="194" width="290" height="352" rx="26" fill="#FFE1EE" stroke="#5B3A34" stroke-width="2.5"/>
+<text x="890" y="227" font-size="16.5" font-weight="700" fill="#4A332E">규칙, 정책과 관문</text>
+<rect x="886" y="246" width="258" height="60" rx="16" fill="#FFFFFF" stroke="#5B3A34" stroke-width="2"/>
+<text x="902" y="272" font-size="14.5" font-weight="700" class="m" fill="#4A332E">jeo-bot-policy</text>
+<text x="902" y="294" font-size="12.5" fill="#7A5F58">Rattle 13개 크레이트 (상수 336)</text>
+<rect x="886" y="316" width="258" height="60" rx="16" fill="#FFFFFF" stroke="#5B3A34" stroke-width="2"/>
+<text x="902" y="342" font-size="14.5" font-weight="700" class="m" fill="#4A332E">jeo-bot-jev</text>
+<text x="902" y="364" font-size="12.5" fill="#7A5F58">빠른 라우팅과 System-1 검사</text>
+<rect x="886" y="386" width="258" height="60" rx="16" fill="#FFFFFF" stroke="#5B3A34" stroke-width="2"/>
+<text x="902" y="412" font-size="14.5" font-weight="700" class="m" fill="#4A332E">CDP CUA 관문</text>
+<text x="902" y="434" font-size="12.5" fill="#7A5F58">옵트인, 기본값 꺼짐</text>
+<rect x="886" y="456" width="258" height="60" rx="16" fill="#FFFFFF" stroke="#5B3A34" stroke-width="2"/>
+<text x="902" y="482" font-size="14.5" font-weight="700" class="m" fill="#4A332E">L0–L3 신뢰 사다리</text>
+<text x="902" y="504" font-size="12.5" fill="#7A5F58">델타 승인 카드와 샌드박스</text>
+<text x="1015" y="534" text-anchor="middle" font-size="10.5" class="m" fill="#7A5F58">rattleCompilerExecuted: false</text>
+<path d="M866 370 L844 370" fill="none" stroke="#5B3A34" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#h)"/>
+<path d="M440 548 L440 578" fill="none" stroke="#5B3A34" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#h)"/>
+<rect x="40" y="584" width="800" height="140" rx="26" fill="#FFF3CC" stroke="#5B3A34" stroke-width="2.5"/>
+<text x="64" y="618" font-size="16.5" font-weight="700" fill="#4A332E">내 컴퓨터에만 남는 데이터 (~/.jeobts/)</text>
+<rect x="60" y="634" width="374" height="74" rx="16" fill="#FFFFFF" stroke="#5B3A34" stroke-width="2"/>
+<text x="76" y="665" font-size="15.5" font-weight="700" class="m" fill="#4A332E">state.db (v18)</text>
+<text x="76" y="690" font-size="13" fill="#7A5F58">작업, 실행, 스킬, PC 링크, 신뢰, 감사</text>
+<rect x="446" y="634" width="374" height="74" rx="16" fill="#FFFFFF" stroke="#5B3A34" stroke-width="2"/>
+<text x="462" y="665" font-size="15.5" font-weight="700" class="m" fill="#4A332E">kg.db (v2)</text>
+<text x="462" y="690" font-size="13" fill="#7A5F58">이중시간 중앙 온톨로지 · 코드 인덱스</text>
+<g transform="translate(958 656) scale(1.35)" stroke="#5B3A34" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M-28 -24L16 -24L28 -12L28 34L-28 34ZM-12 34L-12 44M12 34L12 44M16 -24L16 -12L28 -12" fill="#FFF6DC"/><g stroke="none"><circle cx="-10" cy="2" r="3.4" fill="#5B3A34"/><circle cx="10" cy="2" r="3.4" fill="#5B3A34"/><circle cx="-9" cy="1" r="1.1" fill="#fff"/><circle cx="11" cy="1" r="1.1" fill="#fff"/><ellipse cx="-17" cy="8" rx="4" ry="2.6" fill="#FF9DA0" opacity=".75"/><ellipse cx="17" cy="8" rx="4" ry="2.6" fill="#FF9DA0" opacity=".75"/></g><path d="M-4 7C-2 10 2 10 4 7" fill="none" stroke-width="2"/></g>
+<g transform="translate(1070 656) scale(1.35)" stroke="#5B3A34" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M-9 -20C-12 -34 -18 -38 -24 -38M9 -20C12 -34 18 -38 24 -38" fill="none"/><circle cx="-24" cy="-38" r="4" fill="#FF7468"/><circle cx="24" cy="-38" r="4" fill="#FF7468"/><path d="M-27 20C-38 18 -44 10 -40 2C-36 4 -36 7 -34 8C-34 4 -32 2 -29 2C-28 10 -28 14 -27 20ZM27 20C38 18 44 10 40 2C36 4 36 7 34 8C34 4 32 2 29 2C28 10 28 14 27 20Z" fill="#FF7468"/><path d="M-26 18C-34 -30 34 -30 26 18C30 34 24 44 14 44L10 44L8 38L-8 38L-10 44L-14 44C-24 44 -30 34 -26 18Z" fill="#FF7468"/><g stroke="none"><circle cx="-10" cy="2" r="3.4" fill="#5B3A34"/><circle cx="10" cy="2" r="3.4" fill="#5B3A34"/><circle cx="-9" cy="1" r="1.1" fill="#fff"/><circle cx="11" cy="1" r="1.1" fill="#fff"/><ellipse cx="-17" cy="8" rx="4" ry="2.6" fill="#FF9DA0" opacity=".75"/><ellipse cx="17" cy="8" rx="4" ry="2.6" fill="#FF9DA0" opacity=".75"/></g><circle cx="-10" cy="2" r="9" fill="none" stroke-width="2"/><circle cx="10" cy="2" r="9" fill="none" stroke-width="2"/><path d="M-4 7C-2 10 2 10 4 7" fill="none" stroke-width="2"/></g>
 </svg>

@@ -1,52 +1,68 @@
 flowchart LR
-    subgraph Surfaces["Surfaces"]
-        CLI["CLI & ratatui TUI (jbs / jb)"]
-        WebUI["Orca 3-Zone Web Dashboard and PWA (jbs ui / serve --ui)"]
+    subgraph Surfaces["Clients & Surfaces"]
+        CLI["Terminal (jbs / jb CLI & ratatui TUI)"]
+        WebUI["Web UI (Workspace Inspector, Mascot & L0-L3 Trust UX)"]
+        NativeApp["4-Platform Native App (app/: macOS, iOS, Windows, Android)"]
+        Channels["Discord & Slack Channels (signed webhooks, polling)"]
         Proxy["OpenAI & Anthropic Text Proxy (jbs serve)"]
-        Channels["Discord & Slack Channels (Ed25519 / HMAC-SHA256)"]
+        PCLink["Remote PC Companion Link (pull-only)"]
     end
 
-    subgraph Runtime["Rust Core"]
-        Orch["jeo-bot-orch (HTTP / SSE / RPC Daemon)"]
-        Bots["jeo-bot-bots (TaskExecutor, Team Coordinator, Rooms, Scheduler, Evolve)"]
-        Agent["jeo-bot-agent (Prompts, Skills, Team Router, LoopGuard, ToolGate)"]
-        AI["jeo-bot-ai (Smart Router, ureq + rustls, claude-cli)"]
+    subgraph Runtime["Rust Core (12 crates, #![forbid(unsafe_code)])"]
+        Orch["jeo-bot-orch (HTTP / SSE / RPC, Hosting, Inspector)"]
+        Bots["jeo-bot-bots (3-Tier Teams, Tasks, Rooms, Scheduler, PC Link)"]
+        Agent["jeo-bot-agent (Prompts, Skills, ToolGate, Steering)"]
+        AI["jeo-bot-ai (Smart Router, ureq + rustls, Providers)"]
         MCP["jeo-bot-mcp (Scoped Stdio & HTTP JSON-RPC 2.0)"]
+        Plugins["jeo-bot-plugins (Plugin Lifecycle & Verified Extensions)"]
+        KGStore["jeo-bot-kg & jeo-bot-store (Ontology, WAL Repos, Eval Queue)"]
+        TypesCLI["jeo-bot-types & jeo-bot-cli (Shared Types, jbs / TUI)"]
+        Sandbox["Cross-OS Sandbox (Off / Observe / Enforce)"]
     end
 
-    subgraph Governance["Policy & System-1"]
-        Policy["jeo-bot-policy (1:1 Rattle Mirror: 6 crates)"]
-        JEV["jeo-bot-jev (qev-gateway, BGE-M3, RTK, Bulkhead)"]
-        CUA["Gated CUA Policy Pipeline (enabled=false default)"]
+    subgraph Governance["Rules, Policy & Gates"]
+        Policy["jeo-bot-policy (13 Rattle crates: 336 const, 107 AnTT, 25 body; rattleCompilerExecuted: false)"]
+        JEV["jeo-bot-jev (qev-gateway, BGE-M3, RTK, RouteIntent)"]
+        CUA["CDP CUA Gate (opt-in, enabled=false default)"]
+        Trust["L0-L3 Trust Ladder (Delta Approvals & Replay)"]
     end
 
-    subgraph Storage["SQLite WAL Stores"]
-        StateDB["state.db v11 (Tasks, Team Runs, Paired Devices, Rooms, Memory, Audits)"]
-        KgDB["kg.db v1 (Ontology, Ring-16, Skill HITL, Code Index)"]
+    subgraph Storage["Local SQLite WAL Stores (~/.jeobts/)"]
+        StateDB["state.db v18 (Tasks, Runs, Skills, PC Link, Trust, Audits)"]
+        KgDB["kg.db v2 (Bitemporal Central Ontology, Code Index)"]
     end
 
-    CLI --> Bots
+    CLI --> TypesCLI
+    TypesCLI --> Bots
     WebUI --> Orch
+    NativeApp --> Orch
     Proxy --> Orch
     Channels --> Bots
+    PCLink --> Bots
     Orch --> Bots
     Orch --> AI
     Bots --> Agent
     Bots --> AI
     Bots --> MCP
+    Bots --> Plugins
+    Bots --> Sandbox
     Agent --> Policy
     Agent --> CUA
+    Agent --> Trust
     AI --> JEV
     Bots --> JEV
     CUA --> JEV
-    Bots --> StateDB
-    Bots --> KgDB
+    Trust --> Policy
+    Sandbox --> Policy
+    Bots --> KGStore
+    KGStore --> StateDB
+    KGStore --> KgDB
 
     classDef surface fill:#e0f2fe,stroke:#38bdf8,color:#0c4a6e
     classDef core fill:#ffedd5,stroke:#fb923c,color:#7c2d12
     classDef policy fill:#dcfce7,stroke:#4ade80,color:#14532d
     classDef store fill:#f3e8ff,stroke:#c084fc,color:#581c87
-    class CLI,WebUI,Proxy,Channels surface
-    class Orch,Bots,Agent,AI,MCP core
-    class Policy,JEV,CUA policy
+    class CLI,WebUI,NativeApp,Channels,Proxy,PCLink surface
+    class Orch,Bots,Agent,AI,MCP,Plugins,KGStore,TypesCLI,Sandbox core
+    class Policy,JEV,CUA,Trust policy
     class StateDB,KgDB store

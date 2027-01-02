@@ -1,7 +1,7 @@
 name: jeobts_app
 description: "JeoBts cross-platform client for macOS, iOS, Windows, and Android."
 publish_to: 'none'
-version: 0.0.5+1
+version: 0.0.6+2
 
 environment:
   sdk: ^3.7.2
