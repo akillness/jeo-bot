@@ -30,3 +30,25 @@ rattle/user.bazelrc
 *.swp
 *.swo
 *~
+
+# Flutter & mobile/desktop app build artifacts & signing material
+app/build/
+app/.dart_tool/
+app/.flutter-plugins*
+app/ios/Pods/
+app/ios/.symlinks/
+app/macos/Pods/
+app/macos/Flutter/ephemeral/
+app/windows/flutter/ephemeral/
+app/android/.gradle/
+app/android/local.properties
+*.ipa
+*.apk
+*.aab
+*.xcarchive
+*.jks
+*.keystore
+*.p8
+*.p12
+*.pfx
+*.mobileprovision
