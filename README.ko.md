@@ -25,7 +25,7 @@ JeoBts(**Jeo Bots**의 줄임말, 명령어 `jbs`)는 내 컴퓨터에서 AI 봇
 - **데이터는 내 컴퓨터에 있습니다**: 봇, 설정, 기억, 대화는 `~/.jeo-bot` 폴더에 남습니다. 고른 AI에는 보낸 메시지와 관련 기억처럼 답변에 필요한 내용만 전달됩니다.
 - **결정은 내가 합니다**: 새 봇은 읽기만 할 수 있습니다. 봇은 파일을 바꾸기 전에 먼저 묻습니다.
 
-`0.0.5`에서 새로워진 점: 모든 것이 한 화면에 있고, 버튼 하나와 QR 코드로 휴대폰을 연결하며, 그림도 새로 그렸습니다. 전체 목록은 [`CHANGELOG.md`](./CHANGELOG.md)에 있습니다.
+`0.0.6`에서 새로워진 점: 브라우저 CDP CUA 드라이버와 크로스 OS 샌드박스, `jeo-bot-plugins` 크레이트, 3계층 봇 오케스트레이션 및 이시제 중앙 온톨로지(`kg.db` v2), 폐쇄 루프 스킬 증류·검증, 원격 PC 컴패니언 링크, L0–L3 점진적 신뢰 사다리와 델타 승인 카드(`state.db` v18)가 추가되었습니다. 전체 목록은 [`CHANGELOG.md`](./CHANGELOG.md)에 있습니다.
 
 ## 한 화면
 
@@ -102,7 +102,7 @@ irm https://github.com/akillness/jeo-bot/releases/latest/download/install.ps1 | 
 ### Bun 또는 npm
 
 ```bash
-bun add -g https://github.com/akillness/jeo-bot/releases/download/v0.0.5/jeobts-0.0.5.tgz
+bun add -g https://github.com/akillness/jeo-bot/releases/download/v0.0.6/jeobts-0.0.6.tgz
 ```
 
 `jbs`를 처음 실행하면 시스템에 맞는 프로그램을 한 번만 내려받고 SHA-256을 확인합니다. 이 패키지에는 `postinstall` 스크립트가 없습니다. Node.js 20 이상이 있으면 같은 주소로 `npm install -g`를 써도 됩니다.

@@ -2,6 +2,23 @@
 
 All notable changes to `JeoBts` (formerly `jeo-bot`) are documented in this file.
 
+## [0.0.6] - 2027-01-02
+
+This release ships Stages 1–3 and Phases S4-A..D: browser CDP CUA control, the `jeo-bot-plugins` crate, cross-OS sandboxing, unified 3-tier bot orchestration with a bitemporal central ontology, closed-loop verified skill distillation, pull-only remote PC companion link, and an L0–L3 progressive trust ladder with delta approval cards and companion mascot UX. **Before you update:** `state.db` advances from schema version 11 to 18 and `kg.db` advances from version 1 to 2 via additive migrations. Copy `~/.jeo-bot` first if you may want to roll back to `0.0.5`.
+
+### Stages 1–3
+
+- **Stage 1 (Agent layer & cross-platform fixes)**: Added the Stage 1 agent layer, JEV `RouteIntent`, parallel execution, agent steering, mascot UI, and Windows CI, OAuth, CLI, and router-timeout normalization fixes (`process_tree` compilation, `tasklist` `is_pid_alive`, Winsock timeout mapping, and `install.ps1` test env handling).
+- **Stage 2 (Browser CDP CUA & superagent data plane)**: Added the browser CDP CUA driver, hardened R7-H1/R7-L1 safety checks, and introduced the additive superagent data plane (`state.db` v13), plus UI polish and expanded Windows CI tests.
+- **Stage 3 (`jeo-bot-plugins` & cross-OS sandbox)**: Added the `jeo-bot-plugins` crate (12 workspace crates, all `#![forbid(unsafe_code)]`), cross-OS sandbox, expanded static Rattle FSM parity (`13` crates, `336` constant checks; `rattleCompilerExecuted: false` — formal proofs require x86-64 Linux + Bazel), Web/TUI controls, soak suite, and Windows verbatim-path plus Linux `bwrap` observe-fallback hardening (`state.db` v14).
+
+### Phases S4-A..D
+
+- **S4-A (Unified 3-tier orchestration & central ontology)**: Added unified 3-tier bot orchestration and the central bitemporal ontology (`kg.db` v2, `state.db` v15).
+- **S4-B (Closed-loop verified skills)**: Added sandbox skill distillation, Seatbelt replay verification, central verified skill registry, and skill debt pruner (`state.db` v16).
+- **S4-C (Remote PC companion link)**: Added the pull-only remote PC companion link and strict boundary policy (`state.db` v17).
+- **S4-D (Progressive trust & companion UX)**: Added the L0–L3 progressive trust ladder, delta approval cards, and companion mascot UX with language-toggle refresh (`state.db` v18).
+
 ## [0.0.5] - 2026-12-31
 
 The page of JeoBts is one screen now, like a messenger, and your phone connects with one press and a QR code. Your bots, settings and conversations stay as they are: `state.db` keeps its schema version 11, so `0.0.4` can still open it. If JeoBts runs in the background, run `jbs service install` once more after the update. **If you go back to `0.0.4`:** if you connected a phone with **Connect my phone** or `jbs mobile`, run `jbs mobile off` first, because `0.0.4` does not know the setting **Only my Tailscale account**. If you had saved your own address in `0.0.4`, enter it again there afterwards. In all other cases there is nothing to do.

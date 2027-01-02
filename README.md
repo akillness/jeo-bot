@@ -25,7 +25,7 @@ JeoBts (short for **Jeo Bots**, command `jbs`) runs AI bots on your own computer
 - **Keep your data at home**: bots, settings, memory and conversations stay in the folder `~/.jeo-bot`. The AI you choose gets only what a bot needs for its answer, such as your message and related memories.
 - **Stay in charge**: new bots can only read. Before a bot changes files, it asks you.
 
-New in `0.0.5`: one screen for everything, your phone connected with one press and a QR code, and new drawings. [`CHANGELOG.md`](./CHANGELOG.md) has the full list.
+New in `0.0.6`: browser CDP CUA driver & cross-OS sandbox, `jeo-bot-plugins` crate, unified 3-tier bot orchestration & bitemporal ontology (`kg.db` v2), closed-loop verified skill distillation, remote PC companion link, and L0–L3 progressive trust ladder with delta approval cards (`state.db` v18). [`CHANGELOG.md`](./CHANGELOG.md) has the full list.
 
 ## One screen
 
@@ -102,7 +102,7 @@ The script checks the SHA-256 of the download, installs to `~/.jeo-bot/bin` and 
 ### Bun or npm
 
 ```bash
-bun add -g https://github.com/akillness/jeo-bot/releases/download/v0.0.5/jeobts-0.0.5.tgz
+bun add -g https://github.com/akillness/jeo-bot/releases/download/v0.0.6/jeobts-0.0.6.tgz
 ```
 
 The first `jbs` downloads the program for your system once and checks its SHA-256. The package has no `postinstall` script. With Node.js 20 or newer, `npm install -g` and the same URL work too.
