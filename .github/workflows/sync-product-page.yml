@@ -1,0 +1,67 @@
+name: Sync product page
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "docs/downloads.json"
+  release:
+    types:
+      - published
+      - edited
+      - released
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    name: Validate downloads.json and dispatch site sync
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Validate docs/downloads.json
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const raw = fs.readFileSync("docs/downloads.json", "utf8");
+            if (/testflight\.apple\.com\/v1\/invite\//i.test(raw)) {
+              throw new Error("Personal TestFlight invite URL must not be committed");
+            }
+            const data = JSON.parse(raw);
+            if (data.schemaVersion !== 1) throw new Error("schemaVersion must be 1");
+            if (data.product !== "JeoBts") throw new Error("product must be JeoBts");
+            if (!data.host || !data.host.installers) throw new Error("host.installers missing");
+            if (!data.app || !data.app.installers || !data.app.apple) {
+              throw new Error("app.installers or app.apple missing");
+            }
+            console.log("docs/downloads.json valid:", data.host.tag, data.app.versionedTag);
+          '
+
+      - name: Dispatch jeobts-release to akillness.github.io
+        env:
+          PORTFOLIO_DISPATCH_TOKEN: ${{ secrets.PORTFOLIO_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$PORTFOLIO_DISPATCH_TOKEN" ]]; then
+            echo "::notice::PORTFOLIO_DISPATCH_TOKEN is not set; skipping akillness.github.io dispatch."
+            exit 0
+          fi
+          curl -fsSL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${PORTFOLIO_DISPATCH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            https://api.github.com/repos/akillness/akillness.github.io/dispatches \
+            -d '{"event_type":"jeobts-release"}'

@@ -2,6 +2,8 @@ name: App builds
 
 on:
   push:
+    branches:
+      - main
     paths:
       - "app/**"
       - ".github/workflows/app-builds.yml"
@@ -15,6 +17,14 @@ on:
         description: "Upload signed iOS build to TestFlight (requires ASC_ISSUER_ID, ASC_KEY_ID, ASC_PRIVATE_KEY_P8 secrets)"
         type: boolean
         default: false
+      publish_release:
+        description: "Publish direct app installers to app-latest and versioned app-v* prerelease tags"
+        type: boolean
+        default: true
+
+concurrency:
+  group: app-builds-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -99,17 +109,92 @@ jobs:
       - name: Build release Windows app
         run: flutter build windows --release
 
-      - name: Package JeoBts-windows-x64.zip
+      - name: Install Inno Setup 6.7.1 if missing
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path build/windows/dist | Out-Null
-          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath build/windows/dist/JeoBts-windows-x64.zip -Force
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --version=6.7.1 -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "ISCC.exe not found at $iscc"
+          }
 
-      - name: Upload Windows artifact
+      - name: Build JeoBts-App-Setup-x64.exe
+        shell: pwsh
+        run: |
+          $pubspec = Get-Content -Raw pubspec.yaml
+          if ($pubspec -notmatch '(?m)^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)\s*$') {
+            throw "Could not parse version: X.Y.Z+B from pubspec.yaml"
+          }
+          $appVer = $Matches[1]
+          $buildNum = $Matches[2]
+          $winVer = "$appVer.$buildNum"
+          $releaseDir = (Resolve-Path build\windows\x64\runner\Release).Path
+          $outDir = Join-Path $PWD "build\windows\dist"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          & $iscc /Qp `
+            "/DAppVersion=$appVer" `
+            "/DVersionInfoVersion=$winVer" `
+            "/DReleaseDir=$releaseDir" `
+            "/DOutDir=$outDir" `
+            windows\installer\jeobts-app.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $setupExe = Join-Path $outDir "JeoBts-App-Setup-x64.exe"
+          if (-not (Test-Path $setupExe) -or (Get-Item $setupExe).Length -le 0) {
+            throw "Installer missing or empty: $setupExe"
+          }
+
+      - name: Smoke test silent install and uninstall
+        shell: pwsh
+        run: |
+          $setupExe = Join-Path $PWD "build\windows\dist\JeoBts-App-Setup-x64.exe"
+          $installDir = Join-Path $env:LOCALAPPDATA "Programs\JeoBts App"
+          $exe = Join-Path $installDir "JeoBts.exe"
+          $dll = Join-Path $installDir "flutter_windows.dll"
+          $appSo = Join-Path $installDir "data\app.so"
+          $startMenuShortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\JeoBts.lnk"
+
+          $install = Start-Process -FilePath $setupExe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/SP-" -Wait -PassThru
+          if ($install.ExitCode -ne 0) {
+            throw "Silent install failed with exit code $($install.ExitCode)"
+          }
+
+          foreach ($required in @($exe, $dll, $appSo, $startMenuShortcut)) {
+            if (-not (Test-Path $required)) {
+              throw "Expected installed path missing: $required"
+            }
+          }
+
+          $uninstaller = Join-Path $installDir "unins000.exe"
+          if (-not (Test-Path $uninstaller)) {
+            throw "Uninstaller missing: $uninstaller"
+          }
+          $uninstall = Start-Process -FilePath $uninstaller -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0) {
+            throw "Silent uninstall failed with exit code $($uninstall.ExitCode)"
+          }
+
+          $removed = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            if (-not (Test-Path $exe)) {
+              $removed = $true
+              break
+            }
+            Start-Sleep -Seconds 1
+          }
+          if (-not $removed) {
+            throw "JeoBts.exe still present after silent uninstall: $exe"
+          }
+
+      - name: Upload Windows setup artifact
         uses: actions/upload-artifact@v7
         with:
-          name: JeoBts-windows-x64
-          path: app/build/windows/dist/JeoBts-windows-x64.zip
+          name: JeoBts-windows-setup
+          path: app/build/windows/dist/JeoBts-App-Setup-x64.exe
           if-no-files-found: error
 
   macos:
@@ -135,16 +220,14 @@ jobs:
       - name: Build release macOS app
         run: flutter build macos --release
 
-      - name: Zip JeoBts.app
-        run: |
-          mkdir -p build/macos/dist
-          ditto -c -k --sequesterRsrc --keepParent build/macos/Build/Products/Release/JeoBts.app build/macos/dist/JeoBts-macos.zip
+      - name: Package JeoBts-App-macOS.dmg
+        run: ./scripts/make-macos-dmg.sh build/macos/Build/Products/Release/JeoBts.app build/macos/dist/JeoBts-App-macOS.dmg "JeoBts"
 
-      - name: Upload macOS artifact
+      - name: Upload macOS DMG artifact
         uses: actions/upload-artifact@v7
         with:
-          name: JeoBts-macos
-          path: app/build/macos/dist/JeoBts-macos.zip
+          name: JeoBts-macos-dmg
+          path: app/build/macos/dist/JeoBts-App-macOS.dmg
           if-no-files-found: error
 
   ios:
@@ -212,3 +295,252 @@ jobs:
           if [[ -n "${ASC_KEY_ID:-}" ]]; then
             rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
           fi
+
+  publish-app-release:
+    name: Publish app prereleases (app-latest & app-v*)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [android, windows, macos]
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_release)) }}
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: .
+    concurrency:
+      group: publish-app-release
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Download Windows setup artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: JeoBts-windows-setup
+          path: downloaded/windows
+
+      - name: Download macOS DMG artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: JeoBts-macos-dmg
+          path: downloaded/macos
+
+      - name: Download Android APK artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: JeoBts-android-apk
+          path: downloaded/android-apk
+
+      - name: Download Android AAB artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: JeoBts-android-aab
+          path: downloaded/android-aab
+
+      - name: Stage and normalize release assets
+        run: |
+          set -euo pipefail
+          rm -rf release-dist
+          mkdir -p release-dist
+          cp downloaded/windows/JeoBts-App-Setup-x64.exe release-dist/JeoBts-App-Setup-x64.exe
+          cp downloaded/macos/JeoBts-App-macOS.dmg release-dist/JeoBts-App-macOS.dmg
+          cp downloaded/android-apk/app-release.apk release-dist/JeoBts-Android.apk
+          cp downloaded/android-aab/app-release.aab release-dist/JeoBts-Android.aab
+
+          for f in \
+            release-dist/JeoBts-App-Setup-x64.exe \
+            release-dist/JeoBts-App-macOS.dmg \
+            release-dist/JeoBts-Android.apk \
+            release-dist/JeoBts-Android.aab; do
+            test -s "$f"
+          done
+          ls -lh release-dist
+
+      - name: Generate app-manifest.json
+        id: manifest
+        env:
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          node --input-type=module <<'EOF'
+          import crypto from "node:crypto";
+          import fs from "node:fs";
+          import path from "node:path";
+
+          const pubspec = fs.readFileSync("app/pubspec.yaml", "utf8");
+          const match = pubspec.match(/^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)\s*$/m);
+          if (!match) {
+            throw new Error("Could not parse version: X.Y.Z+B from app/pubspec.yaml");
+          }
+
+          const appVer = match[1];
+          const appBuild = Number(match[2]);
+          const pubspecVersion = `${appVer}+${appBuild}`;
+          const versionedTag = `app-v${appVer}-b${appBuild}`;
+          const repo = process.env.REPO;
+          const commit = process.env.COMMIT;
+
+          function describeAsset(name) {
+            const filePath = path.join("release-dist", name);
+            const buf = fs.readFileSync(filePath);
+            const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+            return {
+              name,
+              size: buf.length,
+              sha256,
+              url: `https://github.com/${repo}/releases/download/app-latest/${name}`,
+            };
+          }
+
+          const manifest = {
+            schemaVersion: 1,
+            product: "JeoBts",
+            version: appVer,
+            build: appBuild,
+            pubspecVersion,
+            tag: "app-latest",
+            versionedTag,
+            commit,
+            publishedAt: new Date().toISOString(),
+            assets: {
+              windows: describeAsset("JeoBts-App-Setup-x64.exe"),
+              macos: describeAsset("JeoBts-App-macOS.dmg"),
+              androidApk: describeAsset("JeoBts-Android.apk"),
+              androidAab: describeAsset("JeoBts-Android.aab"),
+            },
+          };
+
+          fs.writeFileSync(
+            path.join("release-dist", "app-manifest.json"),
+            `${JSON.stringify(manifest, null, 2)}\n`,
+          );
+          fs.appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            `app_ver=${appVer}\napp_build=${appBuild}\nversioned_tag=${versionedTag}\n`,
+          );
+          EOF
+
+      - name: Generate and verify SHA256SUMS
+        run: |
+          set -euo pipefail
+          (
+            cd release-dist
+            sha256sum \
+              JeoBts-App-Setup-x64.exe \
+              JeoBts-App-macOS.dmg \
+              JeoBts-Android.apk \
+              JeoBts-Android.aab \
+              app-manifest.json | LC_ALL=C sort -k2 > SHA256SUMS
+            sha256sum --check --strict SHA256SUMS
+          )
+          cat release-dist/SHA256SUMS
+
+      - name: Write release notes
+        env:
+          APP_VER: ${{ steps.manifest.outputs.app_ver }}
+          APP_BUILD: ${{ steps.manifest.outputs.app_build }}
+          VERSIONED_TAG: ${{ steps.manifest.outputs.versioned_tag }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          cat > release-notes.md <<EOF
+          # JeoBts App ${APP_VER}+${APP_BUILD}
+
+          Direct client installers built from commit \`${COMMIT}\` (\`${VERSIONED_TAG}\`).
+
+          ## Downloads
+          - **Windows (x64)**: \`JeoBts-App-Setup-x64.exe\` (per-user installer, no admin rights required)
+          - **macOS**: \`JeoBts-App-macOS.dmg\` (drag \`JeoBts.app\` to \`Applications\`)
+          - **Android (APK)**: \`JeoBts-Android.apk\`
+          - **Android (AAB)**: \`JeoBts-Android.aab\`
+          - **Metadata**: \`app-manifest.json\` and \`SHA256SUMS\`
+
+          ## iOS & macOS (TestFlight)
+          Apple beta builds are distributed separately via TestFlight (bundle ID \`com.akillness.jeobts\`).
+
+          Product page: https://akillness.github.io/jeobts/
+          EOF
+
+      - name: Publish app-latest and versioned prereleases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          APP_VER: ${{ steps.manifest.outputs.app_ver }}
+          APP_BUILD: ${{ steps.manifest.outputs.app_build }}
+          VERSIONED_TAG: ${{ steps.manifest.outputs.versioned_tag }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            release-dist/JeoBts-App-Setup-x64.exe
+            release-dist/JeoBts-App-macOS.dmg
+            release-dist/JeoBts-Android.apk
+            release-dist/JeoBts-Android.aab
+            release-dist/app-manifest.json
+            release-dist/SHA256SUMS
+          )
+
+          publish_tag() {
+            local tag="$1"
+            local title="$2"
+
+            case "$tag" in
+              app-*) ;;
+              *)
+                echo "Error: refusing to publish non-app tag '$tag'" >&2
+                exit 1
+                ;;
+            esac
+
+            if gh api "repos/${GH_REPO}/git/ref/tags/${tag}" >/dev/null 2>&1; then
+              gh api --method PATCH "repos/${GH_REPO}/git/refs/tags/${tag}" \
+                -f sha="$COMMIT" \
+                -F force=true >/dev/null
+            else
+              gh api --method POST "repos/${GH_REPO}/git/refs" \
+                -f ref="refs/tags/${tag}" \
+                -f sha="$COMMIT" >/dev/null
+            fi
+
+            if gh release view "$tag" >/dev/null 2>&1; then
+              gh release upload "$tag" "${ASSETS[@]}" --clobber
+              gh release edit "$tag" \
+                --title "$title" \
+                --notes-file release-notes.md \
+                --prerelease \
+                --latest=false
+            else
+              gh release create "$tag" "${ASSETS[@]}" \
+                --title "$title" \
+                --notes-file release-notes.md \
+                --verify-tag \
+                --prerelease \
+                --latest=false
+            fi
+          }
+
+          publish_tag "app-latest" "JeoBts App Latest (${APP_VER}+${APP_BUILD})"
+          publish_tag "$VERSIONED_TAG" "JeoBts App ${APP_VER}+${APP_BUILD}"
+
+      - name: Dispatch product page sync
+        env:
+          PORTFOLIO_DISPATCH_TOKEN: ${{ secrets.PORTFOLIO_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$PORTFOLIO_DISPATCH_TOKEN" ]]; then
+            echo "::notice::PORTFOLIO_DISPATCH_TOKEN is not set; skipping akillness.github.io dispatch."
+            exit 0
+          fi
+          curl -fsSL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${PORTFOLIO_DISPATCH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            https://api.github.com/repos/akillness/akillness.github.io/dispatches \
+            -d '{"event_type":"jeobts-release"}'

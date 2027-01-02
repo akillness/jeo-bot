@@ -45,6 +45,7 @@ app/android/local.properties
 *.ipa
 *.apk
 *.aab
+*.dmg
 *.xcarchive
 *.jks
 *.keystore

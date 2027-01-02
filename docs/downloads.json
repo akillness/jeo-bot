@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "product": "JeoBts",
+  "repo": "akillness/jeoBts",
+  "productPage": "https://akillness.github.io/jeobts/",
+  "updatedAt": "2027-01-02T03:47:39Z",
+  "host": {
+    "version": "0.0.7",
+    "tag": "v0.0.7",
+    "npmPackage": "jeobts",
+    "releaseUrl": "https://github.com/akillness/jeoBts/releases/tag/v0.0.7",
+    "latestReleaseUrl": "https://github.com/akillness/jeoBts/releases/latest",
+    "sha256SumsUrl": "https://github.com/akillness/jeoBts/releases/latest/download/SHA256SUMS",
+    "installers": {
+      "windowsExe": "https://github.com/akillness/jeoBts/releases/latest/download/jeobts-windows-setup.exe",
+      "macosPkg": "https://github.com/akillness/jeoBts/releases/latest/download/jeobts-macos.pkg",
+      "linuxDebX64": "https://github.com/akillness/jeoBts/releases/latest/download/jeobts-linux-x64.deb",
+      "linuxDebArm64": "https://github.com/akillness/jeoBts/releases/latest/download/jeobts-linux-arm64.deb",
+      "linuxTarX64": "https://github.com/akillness/jeoBts/releases/latest/download/jeobts-linux-x64.tar.gz",
+      "linuxTarArm64": "https://github.com/akillness/jeoBts/releases/latest/download/jeobts-linux-arm64.tar.gz",
+      "installSh": "https://github.com/akillness/jeoBts/releases/latest/download/install.sh",
+      "installPs1": "https://github.com/akillness/jeoBts/releases/latest/download/install.ps1"
+    }
+  },
+  "app": {
+    "version": "0.0.7",
+    "build": 4,
+    "pubspecVersion": "0.0.7+4",
+    "tag": "app-latest",
+    "versionedTag": "app-v0.0.7-b4",
+    "releaseUrl": "https://github.com/akillness/jeoBts/releases/tag/app-latest",
+    "manifestUrl": "https://github.com/akillness/jeoBts/releases/download/app-latest/app-manifest.json",
+    "sha256SumsUrl": "https://github.com/akillness/jeoBts/releases/download/app-latest/SHA256SUMS",
+    "installers": {
+      "windowsExe": "https://github.com/akillness/jeoBts/releases/download/app-latest/JeoBts-App-Setup-x64.exe",
+      "macosDmg": "https://github.com/akillness/jeoBts/releases/download/app-latest/JeoBts-App-macOS.dmg",
+      "androidApk": "https://github.com/akillness/jeoBts/releases/download/app-latest/JeoBts-Android.apk",
+      "androidAab": "https://github.com/akillness/jeoBts/releases/download/app-latest/JeoBts-Android.aab"
+    },
+    "apple": {
+      "channel": "testflight",
+      "bundleId": "com.akillness.jeobts",
+      "minIos": "14.0",
+      "minMacos": "13.0",
+      "testFlightAppUrl": "https://apps.apple.com/app/testflight/id899247664",
+      "publicBetaUrl": "",
+      "requestInviteUrl": "https://akillness.github.io/contact/"
+    }
+  }
+}
