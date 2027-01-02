@@ -3,7 +3,7 @@
   "product": "JeoBts",
   "repo": "akillness/jeoBts",
   "productPage": "https://akillness.github.io/jeobts/",
-  "updatedAt": "2027-01-02T03:47:39Z",
+  "updatedAt": "2027-01-02T04:08:25Z",
   "host": {
     "version": "0.0.7",
     "tag": "v0.0.7",
@@ -40,7 +40,7 @@
     "apple": {
       "channel": "testflight",
       "bundleId": "com.akillness.jeobts",
-      "minIos": "14.0",
+      "minIos": "15.0",
       "minMacos": "13.0",
       "testFlightAppUrl": "https://apps.apple.com/app/testflight/id899247664",
       "publicBetaUrl": "",
