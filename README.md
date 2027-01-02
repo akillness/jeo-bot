@@ -28,13 +28,13 @@ JeoBts (short for **Jeo Bots**, command `jbs`) is a local agent orchestrator tha
 - **Keep your data at home**: bots, settings, memory and conversations stay in the folder `~/.jeobts`. The AI you choose gets only what a bot needs for its answer, such as your message and related memories.
 - **Stay in charge**: new bots can only read. Before a bot changes files, it asks you.
 
-**New in `0.0.6`**: integrates Stages 1–4d (opt-in browser CDP CUA driver disabled by default, `jeo-bot-plugins` crate, cross-OS sandbox, 3-tier orchestration with bitemporal central ontology `kg.db` v2, verified skill distillation, pull-only PC Companion Link, L0–L3 progressive trust ladder and mascot UX, `state.db` v18), read-only Orca parity **Workspace Inspector**, durable P2 eval queue, standardized `~/.jeobts` and `akillness/jeoBts` naming, the 4-platform native Flutter app (`app/`), and `work-brench`/Jev contributor workflow rules. [`CHANGELOG.md`](./CHANGELOG.md) has the full release history.
+**New in `0.0.7`**: integrates Stages 1–4d (opt-in browser CDP CUA driver disabled by default, `jeo-bot-plugins` crate, cross-OS sandbox, 3-tier orchestration with bitemporal central ontology `kg.db` v2, verified skill distillation, pull-only PC Companion Link, L0–L3 progressive trust ladder and mascot UX, `state.db` v18), read-only Orca parity **Workspace Inspector**, durable P2 eval queue, standardized `~/.jeobts` and `akillness/jeoBts` naming, the 4-platform native Flutter app (`app/`), and `work-brench`/Jev contributor workflow rules. [`CHANGELOG.md`](./CHANGELOG.md) has the full release history.
 
 ## One screen
 
 Start JeoBts with `jbs ui` and open the address it prints in your browser. You see one screen: the list **Chats** on the left and the conversation beside it. Everything else opens on top of the conversation, and Back leads you back to it.
 
-![Writing to a bot in JeoBts 0.0.6 with the companion mascot, receiving the answer, and opening the + menu with its info bubble](./docs/assets/ui-chat.gif)
+![Writing to a bot in JeoBts 0.0.7 with the companion mascot, receiving the answer, and opening the + menu with its info bubble](./docs/assets/ui-chat.gif)
 
 *In the recordings here, a stand-in program wrote the answers. Answers of a real AI look different.*
 
@@ -129,7 +129,7 @@ The script checks the SHA-256 of the download, installs to `~/.jeobts/bin` and p
 ### Bun or npm
 
 ```bash
-bun add -g https://github.com/akillness/jeoBts/releases/download/v0.0.6/jeobts-0.0.6.tgz
+bun add -g https://github.com/akillness/jeoBts/releases/download/v0.0.7/jeobts-0.0.7.tgz
 ```
 
 The first `jbs` downloads the program for your system once and checks its SHA-256. The package has no `postinstall` script. With Node.js 20 or newer, `npm install -g` and the same URL work too.

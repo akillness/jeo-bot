@@ -28,13 +28,13 @@ JeoBts(**Jeo Bots**의 줄임말, 명령어 `jbs`)는 내 컴퓨터에서 AI 봇
 - **데이터는 내 컴퓨터에 있습니다**: 봇, 설정, 기억, 대화는 `~/.jeobts` 폴더에 남습니다. 고른 AI에는 보낸 메시지와 관련 기억처럼 답변에 필요한 내용만 전달됩니다.
 - **결정은 내가 합니다**: 새 봇은 읽기만 할 수 있습니다. 봇은 파일을 바꾸기 전에 먼저 묻습니다.
 
-**`0.0.6`에서 달라진 점**: Stage 1–4d 통합(기본 꺼짐 옵트인 브라우저 CDP CUA 드라이버, `jeo-bot-plugins` 크레이트, 크로스 OS 샌드박스, 3계층 오케스트레이션과 이시제 중앙 온톨로지 `kg.db` v2, 검증된 스킬 증류, 풀 전용 PC 컴패니언 링크, L0–L3 점진적 신뢰 사다리와 마스코트 UX, `state.db` v18), 읽기 전용 Orca 패리티 **워크스페이스 인스펙터**, 내구성 P2 평가 큐, `~/.jeobts` 및 `akillness/jeoBts` 명칭 정리, 4개 플랫폼 네이티브 Flutter 앱(`app/`), `work-brench`/Jev 기여 워크플로 규칙이 반영되었습니다. 전체 변경 이력은 [`CHANGELOG.md`](./CHANGELOG.md)에 있습니다.
+**`0.0.7`에서 달라진 점**: Stage 1–4d 통합(기본 꺼짐 옵트인 브라우저 CDP CUA 드라이버, `jeo-bot-plugins` 크레이트, 크로스 OS 샌드박스, 3계층 오케스트레이션과 이시제 중앙 온톨로지 `kg.db` v2, 검증된 스킬 증류, 풀 전용 PC 컴패니언 링크, L0–L3 점진적 신뢰 사다리와 마스코트 UX, `state.db` v18), 읽기 전용 Orca 패리티 **워크스페이스 인스펙터**, 내구성 P2 평가 큐, `~/.jeobts` 및 `akillness/jeoBts` 명칭 정리, 4개 플랫폼 네이티브 Flutter 앱(`app/`), `work-brench`/Jev 기여 워크플로 규칙이 반영되었습니다. 전체 변경 이력은 [`CHANGELOG.md`](./CHANGELOG.md)에 있습니다.
 
 ## 한 화면
 
 `jbs ui`로 JeoBts를 시작하고, 터미널에 나온 주소를 브라우저에서 엽니다. 화면은 하나입니다. 왼쪽에 **대화** 목록이 있고 그 옆에 대화가 있습니다. 나머지는 모두 대화 위에 열리고, 뒤로 가면 대화로 돌아옵니다.
 
-![JeoBts 0.0.6에서 컴패니언 마스코트와 함께 봇에게 메시지를 보내고 답을 받은 뒤, + 메뉴와 말풍선 설명을 여는 화면](./docs/assets/ui-chat.gif)
+![JeoBts 0.0.7에서 컴패니언 마스코트와 함께 봇에게 메시지를 보내고 답을 받은 뒤, + 메뉴와 말풍선 설명을 여는 화면](./docs/assets/ui-chat.gif)
 
 *이 문서의 녹화 화면에서는 실제 AI 대신 시험용 프로그램이 답을 썼습니다. 실제 AI의 답은 이와 다릅니다.*
 
@@ -129,7 +129,7 @@ irm https://github.com/akillness/jeoBts/releases/latest/download/install.ps1 | i
 ### Bun 또는 npm
 
 ```bash
-bun add -g https://github.com/akillness/jeoBts/releases/download/v0.0.6/jeobts-0.0.6.tgz
+bun add -g https://github.com/akillness/jeoBts/releases/download/v0.0.7/jeobts-0.0.7.tgz
 ```
 
 `jbs`를 처음 실행하면 시스템에 맞는 프로그램을 한 번만 내려받고 SHA-256을 확인합니다. 이 패키지에는 `postinstall` 스크립트가 없습니다. Node.js 20 이상이 있으면 같은 주소로 `npm install -g`를 써도 됩니다.

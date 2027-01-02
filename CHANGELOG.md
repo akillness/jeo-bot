@@ -2,6 +2,19 @@
 
 All notable changes to `JeoBts` (formerly `jeo-bot`) are documented in this file.
 
+## [0.0.7] - 2027-01-02
+
+This release publishes the unified integration commit (`cb8f9772`) combining Stages 1–4D with the `.jeobts` rename, durable P2 evaluation queue, read-only Orca parity Workspace Inspector, mobile packaging templates, 4-platform native Flutter client (`app/`), refreshed documentation/visuals, and merge test parity updates.
+
+### Added & Changed
+
+- **`.jeobts` / `akillness/jeoBts` rename compatibility**: Standardized default local data directory (`~/.jeobts/`), package metadata, installers, and repository URLs to `akillness/jeoBts`, keeping `~/.jeo-bot` compatibility and additive `state.db` v18 / `kg.db` v2 migrations.
+- **Durable P2 evaluation queue**: Added persistent P2 evaluation queue backing for reliable scheduling and inspection.
+- **Read-only Orca parity Workspace Inspector**: Added the read-only Workspace Inspector surface covering workspace/worktrees, files, unstaged/staged diffs, pull requests, and Orca status with explicit read-only exclusions.
+- **Mobile prep & 4-platform Flutter app (`app/`)**: Added `mobile/` PWA/Capacitor templates, release and cloud-hybrid guides, and the native Flutter companion app (`app/` for macOS, iOS, Windows, Android, bumped to `0.0.7+3`) with `.github/workflows/app-builds.yml` and `app/scripts/upload-testflight.sh`.
+- **Refreshed EN/KO docs & visuals**: Updated English and Korean READMEs, demo GIFs (`ui-chat.gif`, `ui-workspace.gif`, `ui-superagent.gif`, `ui-app-4platform.gif`), architecture SVGs, and Mermaid diagrams.
+- **Unified Stages 1–4D & verification parity**: Aligned merge test parity across 12 workspace crates (all `#![forbid(unsafe_code)]`) and 13 static Rattle parity crates (`336` constant checks; `rattleCompilerExecuted: false` on macOS `arm64`).
+
 ## [0.0.6] - 2027-01-02
 
 This release ships Stages 1–3 and Phases S4-A..D integrated with the Orca-parity read-only Workspace Inspector, durable P2 evaluation queue, `.jeobts` / `akillness/jeoBts` rename, 4-platform Flutter client (`app/`), `work-brench` / Jev workflow rules, expanded 13-crate Rattle static parity, and refreshed documentation, GIFs, and architecture diagrams. **Before you update:** `state.db` advances from schema version 11 to 18 and `kg.db` advances from version 1 to 2 via additive migrations. Data now defaults to `~/.jeobts/`. Copy `~/.jeo-bot` first if you may want to roll back to `0.0.5`.
