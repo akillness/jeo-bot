@@ -280,7 +280,7 @@ class SettingsScreen extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _InfoRow(label: s.versionLabel, value: '0.0.7+3'),
+          _InfoRow(label: s.versionLabel, value: '0.0.7+4'),
           const SizedBox(height: 6),
           _InfoRow(label: s.platformLabel, value: _platformName()),
           SizedBox(height: compact ? 10 : 12),
