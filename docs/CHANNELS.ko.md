@@ -36,7 +36,7 @@ export SLACK_BOT_TOKEN="xoxb-<token>"
 jbs ui
 ```
 
-[백그라운드 서비스](./HOSTING.ko.md#서비스-환경-변수)는 터미널의 변수를 알지 못합니다. 대신 `~/.jeo-bot/service.env`에 쓰세요. JeoBts는 서비스로 실행될 때만 이 파일을 읽습니다.
+[백그라운드 서비스](./HOSTING.ko.md#서비스-환경-변수)는 터미널의 변수를 알지 못합니다. 대신 `~/.jeobts/service.env`에 쓰세요. JeoBts는 서비스로 실행될 때만 이 파일을 읽습니다.
 
 ### 3. 양식 채우기
 

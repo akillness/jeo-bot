@@ -569,7 +569,7 @@ mod tests {
         ServiceSpec {
             platform,
             exe: "/opt/제오 봇/50% & <b>/jbs".into(),
-            bot_home: "/Users/홍 길동/my $HOME \"q\"/.jeo-bot".into(),
+            bot_home: "/Users/홍 길동/my $HOME \"q\"/.jeobts".into(),
             user_home: "/Users/홍 길동".into(),
             config_home: None,
             port: 4790,
@@ -582,7 +582,7 @@ mod tests {
     fn windows_spec() -> ServiceSpec {
         ServiceSpec {
             exe: "C:\\Program Files\\JeoBts 100%\\jbs.exe".into(),
-            bot_home: "C:\\Users\\홍 길동\\.jeo-bot".into(),
+            bot_home: "C:\\Users\\홍 길동\\.jeobts".into(),
             user_home: "C:\\Users\\홍 길동".into(),
             path_env: "C:\\Windows\\System32;C:\\도구 & bin".into(),
             ..spec(ServicePlatform::WindowsTask)
@@ -603,12 +603,12 @@ mod tests {
         let plist = unit_text(&spec);
         assert!(plist.contains("<string>/opt/제오 봇/50% &amp; &lt;b&gt;/jbs</string>"));
         assert!(plist.contains(
-            "<string>/Users/홍 길동/my $HOME &quot;q&quot;/.jeo-bot/daemon.token</string>"
+            "<string>/Users/홍 길동/my $HOME &quot;q&quot;/.jeobts/daemon.token</string>"
         ));
         assert!(plist.contains("<string>ui</string>"));
         assert!(plist.contains("<string>4790</string>"));
         assert!(plist.contains("<string>/usr/bin:/opt/도구 bin</string>"));
-        assert!(plist.contains("/.jeo-bot/logs/host.log</string>"));
+        assert!(plist.contains("/.jeobts/logs/host.log</string>"));
 
         // The real parser on macOS, in a folder with a space in its name.
         #[cfg(target_os = "macos")]
@@ -658,15 +658,15 @@ mod tests {
         let unit = unit_text(&spec);
         assert!(
             unit.contains(
-                r#"ExecStart="/opt/제오 봇/50%% & <b>/jbs" "ui" "--port" "4790" "--token-file" "/Users/홍 길동/my $$HOME \"q\"/.jeo-bot/daemon.token""#
+                r#"ExecStart="/opt/제오 봇/50%% & <b>/jbs" "ui" "--port" "4790" "--token-file" "/Users/홍 길동/my $$HOME \"q\"/.jeobts/daemon.token""#
             ),
             "{unit}"
         );
         assert!(
-            unit.contains(r#"Environment="JEO_BOT_HOME=/Users/홍 길동/my $HOME \"q\"/.jeo-bot""#)
+            unit.contains(r#"Environment="JEO_BOT_HOME=/Users/홍 길동/my $HOME \"q\"/.jeobts""#)
         );
         assert!(unit.contains(
-            "StandardOutput=append:/Users/홍 길동/my $HOME \"q\"/.jeo-bot/logs/host.log\n"
+            "StandardOutput=append:/Users/홍 길동/my $HOME \"q\"/.jeobts/logs/host.log\n"
         ));
         assert!(unit.contains("Restart=on-failure\n"));
         let custom = ServiceSpec {
@@ -696,7 +696,7 @@ mod tests {
         assert!(xml.contains("JeoBts.cmd\"\"</Arguments>"), "{xml}");
         let script = String::from_utf8(files[1].1.clone()).unwrap();
         assert!(script.contains("chcp 65001 >nul\r\n"));
-        assert!(script.contains("set \"JEO_BOT_HOME=C:\\Users\\홍 길동\\.jeo-bot\"\r\n"));
+        assert!(script.contains("set \"JEO_BOT_HOME=C:\\Users\\홍 길동\\.jeobts\"\r\n"));
         assert!(script.contains("set \"PATH=C:\\Windows\\System32;C:\\도구 & bin\"\r\n"));
         assert!(script.contains(
             "\"C:\\Program Files\\JeoBts 100%%\\jbs.exe\" \"ui\" \"--port\" \"4790\" \"--token-file\""
@@ -720,7 +720,7 @@ mod tests {
             // A folder above that one, and one next to it with a longer name.
             for home in [
                 "/Users/홍 길동/my $HOME \"q\"",
-                "/Users/홍 길동/my $HOME \"q\"/.jeo-bot-2",
+                "/Users/홍 길동/my $HOME \"q\"/.jeobts-2",
             ] {
                 other.bot_home = home.into();
                 assert!(!other.names_this_binary(&unit) && !other.names_this_home(&unit));

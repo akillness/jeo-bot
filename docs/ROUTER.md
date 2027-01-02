@@ -32,7 +32,7 @@ jbs setup
 
 The wizard performs safe boolean-only local detection (`claude auth status`, presence of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, optional Ollama loopback probe, and Discord/Slack env presence; never printing secret values), then guides you through:
 
-1. Initializing `$JEO_BOT_HOME` (`~/.jeo-bot`).
+1. Initializing `$JEO_BOT_HOME` (`~/.jeobts`).
 2. Selecting routing strategy (`task_auto`, `priority`, `cost`, `local_first`) and primary/fallback providers.
 3. Choosing the bot to talk to. It suggests the host of your team, else `secretary`. A new name creates a readonly bot that uses the router, and asks for its project folder. If a name or a folder cannot be used, the wizard says why and asks again. `none` skips this step.
 4. Optionally binding a Discord or Slack channel using env-var names only.

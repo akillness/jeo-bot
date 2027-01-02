@@ -1,9 +1,9 @@
-# Installs the JeoBts native binary for Windows into ~\.jeo-bot\bin.
+# Installs the JeoBts native binary for Windows into ~\.jeobts\bin.
 #
-#   irm https://github.com/akillness/jeo-bot/releases/latest/download/install.ps1 | iex
+#   irm https://github.com/akillness/jeoBts/releases/latest/download/install.ps1 | iex
 #
-# Settings: JEO_BOT_HOME            state directory (default: ~\.jeo-bot)
-#           JEO_BOT_DOWNLOAD_BASE   mirror of https://github.com/akillness/jeo-bot/releases/download
+# Settings: JEO_BOT_HOME            state directory (default: ~\.jeobts)
+#           JEO_BOT_DOWNLOAD_BASE   mirror of https://github.com/akillness/jeoBts/releases/download
 #
 # render-install-scripts.mjs fills in the version and the hashes for each release.
 # Errors use throw, because exit would close the window of someone who ran this through iex.
@@ -28,12 +28,12 @@
     }
 
     $base = if ($env:JEO_BOT_DOWNLOAD_BASE) { $env:JEO_BOT_DOWNLOAD_BASE.TrimEnd('/') }
-            else { 'https://github.com/akillness/jeo-bot/releases/download' }
+            else { 'https://github.com/akillness/jeoBts/releases/download' }
     if ($base -notmatch '^(https://|http://(localhost|127\.0\.0\.1)[:/])') {
         throw 'JEO_BOT_DOWNLOAD_BASE must start with https://'
     }
     $url = "$base/v$version/jbs-$target.exe"
-    $stateDir = if ($env:JEO_BOT_HOME) { $env:JEO_BOT_HOME } else { Join-Path $HOME '.jeo-bot' }
+    $stateDir = if ($env:JEO_BOT_HOME) { $env:JEO_BOT_HOME } else { Join-Path $HOME '.jeobts' }
     # The full path, because a relative directory must not get into PATH.
     $dir = (New-Item -ItemType Directory -Force (Join-Path $stateDir 'bin')).FullName
     $exe = Join-Path $dir 'jbs.exe'

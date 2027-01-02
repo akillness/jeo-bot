@@ -82,7 +82,7 @@ function makeUser(t) {
     },
     // Puts the native binary where a finished download would be.
     addNative(version, native) {
-      const file = path.join(home, ".jeo-bot/bin", version, `jbs-${platArch}`);
+      const file = path.join(home, ".jeobts/bin", version, `jbs-${platArch}`);
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, native, { mode: 0o755 });
     },

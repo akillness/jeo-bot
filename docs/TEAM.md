@@ -194,7 +194,7 @@ A bot changes files only when all of this is true:
 2. The bot itself is not read-only.
 3. **You confirm the part.** This step is always there. No setting turns it off.
 
-A starter bot such as Dalkak is read-only and has no project folder. Its own folder, `~/.jeo-bot-workspaces/team`, is only for chatting and is refused for code. So give it one of your projects. The folder must exist.
+A starter bot such as Dalkak is read-only and has no project folder. Its own folder, `~/.jeobts-workspaces/team`, is only for chatting and is refused for code. So give it one of your projects. The folder must exist.
 
 **In the Web UI**, on the computer that runs JeoBts:
 
@@ -410,7 +410,7 @@ A run needs a JeoBts process that does the work: `jbs ui`, the terminal UI, or a
 
 ## The Settings File
 
-All settings on the page **Team** are stored in `team.json` in the JeoBts folder, normally `~/.jeo-bot/team.json`. The page is the easier way to change them. Rules, groups, limits, instructions and the "Ask me first" setting have no command, so without the Web UI you edit them here.
+All settings on the page **Team** are stored in `team.json` in the JeoBts folder, normally `~/.jeobts/team.json`. The page is the easier way to change them. Rules, groups, limits, instructions and the "Ask me first" setting have no command, so without the Web UI you edit them here.
 
 Fields you leave out get their default value. A shortened example:
 

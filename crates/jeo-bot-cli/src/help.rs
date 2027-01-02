@@ -922,7 +922,7 @@ const COMMANDS: &[Command] = &[
     command(
         "init",
         "",
-        "Create the folder ~/.jeo-bot and list the next steps",
+        "Create the folder ~/.jeobts and list the next steps",
         ONLY_JSON,
     ),
     command(

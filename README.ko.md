@@ -18,11 +18,14 @@
 
 ## 소개
 
-JeoBts(**Jeo Bots**의 줄임말, 명령어 `jbs`)는 내 컴퓨터에서 AI 봇을 실행합니다. 봇마다 성격, 기억, 권한이 따로 있습니다. 봇 하나가 다른 봇들을 팀으로 이끌 수도 있습니다.
+JeoBts(**Jeo Bots**의 줄임말, 명령어 `jbs`)는 내 컴퓨터에서 AI 봇을 실행하는 로컬 에이전트 오케스트레이터입니다. 봇마다 성격, 기억, 권한이 따로 있으며, 봇 하나가 다른 봇들을 팀으로 이끌 수 있습니다.
 
+- **라우터와 워커 두 가지 역할**: 요청과 작업에 맞는 AI·모델·봇을 배분(폴백 포함)하는 **라우터** 역할과, 로그인된 CLI·API 키·로컬 모델로 실제 작업을 수행하는 **워커** 역할을 함께 수행합니다.
+- **팀 단위 설정과 워크스페이스별 봇 관리**: 팀 단위 설정과 워크스페이스별 봇 관리로 프로젝트·도메인마다 역할, 권한, 스킬, 기억을 특화할 수 있습니다.
+- **수정 적용까지 되는 시각화 모니터링(관제)**: 로그, 동작 이력, 문제점을 추적·시각화하고, 모니터링 화면을 관제탑처럼 사용해 바로 수정·적용할 수 있습니다.
 - **메신저처럼 말을 겁니다**: 브라우저, 휴대폰, 터미널에서, 또는 Slack과 Discord에서 봇과 대화합니다.
 - **이미 쓰는 AI를 그대로 씁니다**: 로그인해 둔 `claude`, `codex`, `agy` 같은 프로그램, API 키, Ollama처럼 내 컴퓨터에서 도는 모델을 쓸 수 있습니다. 첫 번째 AI가 답하지 않으면 다른 AI로 넘어갈 수 있습니다.
-- **데이터는 내 컴퓨터에 있습니다**: 봇, 설정, 기억, 대화는 `~/.jeo-bot` 폴더에 남습니다. 고른 AI에는 보낸 메시지와 관련 기억처럼 답변에 필요한 내용만 전달됩니다.
+- **데이터는 내 컴퓨터에 있습니다**: 봇, 설정, 기억, 대화는 `~/.jeobts` 폴더에 남습니다. 고른 AI에는 보낸 메시지와 관련 기억처럼 답변에 필요한 내용만 전달됩니다.
 - **결정은 내가 합니다**: 새 봇은 읽기만 할 수 있습니다. 봇은 파일을 바꾸기 전에 먼저 묻습니다.
 
 `0.0.5`에서 새로워진 점: 모든 것이 한 화면에 있고, 버튼 하나와 QR 코드로 휴대폰을 연결하며, 그림도 새로 그렸습니다. 전체 목록은 [`CHANGELOG.md`](./CHANGELOG.md)에 있습니다.
@@ -73,10 +76,10 @@ JeoBts는 계속 컴퓨터에서 실행됩니다. 휴대폰에서는 [Tailscale]
 
 | 시스템 | 내려받기 |
 |---|---|
-| macOS (Apple Silicon, Intel) | [jeobts-macos.pkg](https://github.com/akillness/jeo-bot/releases/latest/download/jeobts-macos.pkg) |
-| Windows (x64, ARM64) | [jeobts-windows-setup.exe](https://github.com/akillness/jeo-bot/releases/latest/download/jeobts-windows-setup.exe) |
-| Debian, Ubuntu | [x64 .deb](https://github.com/akillness/jeo-bot/releases/latest/download/jeobts-linux-x64.deb) 또는 [arm64 .deb](https://github.com/akillness/jeo-bot/releases/latest/download/jeobts-linux-arm64.deb) |
-| 그 밖의 Linux (glibc 2.35 이상) | [x64 .tar.gz](https://github.com/akillness/jeo-bot/releases/latest/download/jeobts-linux-x64.tar.gz) 또는 [arm64 .tar.gz](https://github.com/akillness/jeo-bot/releases/latest/download/jeobts-linux-arm64.tar.gz) |
+| macOS (Apple Silicon, Intel) | [jeobts-macos.pkg](https://github.com/akillness/jeoBts/releases/latest/download/jeobts-macos.pkg) |
+| Windows (x64, ARM64) | [jeobts-windows-setup.exe](https://github.com/akillness/jeoBts/releases/latest/download/jeobts-windows-setup.exe) |
+| Debian, Ubuntu | [x64 .deb](https://github.com/akillness/jeoBts/releases/latest/download/jeobts-linux-x64.deb) 또는 [arm64 .deb](https://github.com/akillness/jeoBts/releases/latest/download/jeobts-linux-arm64.deb) |
+| 그 밖의 Linux (glibc 2.35 이상) | [x64 .tar.gz](https://github.com/akillness/jeoBts/releases/latest/download/jeobts-linux-x64.tar.gz) 또는 [arm64 .tar.gz](https://github.com/akillness/jeoBts/releases/latest/download/jeobts-linux-arm64.tar.gz) |
 
 아직 서명되지 않은 설치 프로그램이라 처음 열 때 시스템이 확인을 요청합니다.
 
@@ -88,21 +91,21 @@ JeoBts는 계속 컴퓨터에서 실행됩니다. 휴대폰에서는 [Tailscale]
 macOS와 Linux:
 
 ```bash
-curl -fsSL https://github.com/akillness/jeo-bot/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/akillness/jeoBts/releases/latest/download/install.sh | sh
 ```
 
 Windows PowerShell:
 
 ```powershell
-irm https://github.com/akillness/jeo-bot/releases/latest/download/install.ps1 | iex
+irm https://github.com/akillness/jeoBts/releases/latest/download/install.ps1 | iex
 ```
 
-스크립트는 내려받은 파일의 SHA-256을 확인하고 `~/.jeo-bot/bin`에 설치한 뒤, PATH에 추가할 명령을 보여 줍니다. Bun이나 Node.js는 필요 없습니다.
+스크립트는 내려받은 파일의 SHA-256을 확인하고 `~/.jeobts/bin`에 설치한 뒤, PATH에 추가할 명령을 보여 줍니다. Bun이나 Node.js는 필요 없습니다.
 
 ### Bun 또는 npm
 
 ```bash
-bun add -g https://github.com/akillness/jeo-bot/releases/download/v0.0.5/jeobts-0.0.5.tgz
+bun add -g https://github.com/akillness/jeoBts/releases/download/v0.0.5/jeobts-0.0.5.tgz
 ```
 
 `jbs`를 처음 실행하면 시스템에 맞는 프로그램을 한 번만 내려받고 SHA-256을 확인합니다. 이 패키지에는 `postinstall` 스크립트가 없습니다. Node.js 20 이상이 있으면 같은 주소로 `npm install -g`를 써도 됩니다.
@@ -120,12 +123,12 @@ bun --env-file=/dev/null --config=/dev/null ~/.bun/bin/jbs --version
 Rust 1.87 이상이 필요합니다.
 
 ```bash
-git clone https://github.com/akillness/jeo-bot.git
+git clone https://github.com/akillness/jeoBts.git
 cd jeo-bot
 cargo install --path crates/jeo-bot-cli   # ~/.cargo/bin에 jbs 설치
 ```
 
-방법별 순서는 [업데이트와 삭제](./docs/CLI.ko.md#업데이트와-삭제)에 있습니다. `~/.jeo-bot`에 있는 봇, 설정, 기억은 그대로 남습니다.
+방법별 순서는 [업데이트와 삭제](./docs/CLI.ko.md#업데이트와-삭제)에 있습니다. `~/.jeobts`에 있는 봇, 설정, 기억은 그대로 남습니다.
 
 ### 처음 시작하기
 

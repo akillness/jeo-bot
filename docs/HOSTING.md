@@ -273,7 +273,7 @@ Settings and pairing codes are only available on the computer that runs JeoBts. 
 ssh -L 4789:127.0.0.1:4789 you@server
 ```
 
-Keep that terminal open and go to `http://127.0.0.1:4789` in your browser. Sign in with the token of the server. The [background service](#keep-jeobts-running) keeps it in `~/.jeo-bot/daemon.token`; `jbs ui` shows its own in the terminal when it starts. You now have all rights, as if you sat in front of the server.
+Keep that terminal open and go to `http://127.0.0.1:4789` in your browser. Sign in with the token of the server. The [background service](#keep-jeobts-running) keeps it in `~/.jeobts/daemon.token`; `jbs ui` shows its own in the terminal when it starts. You now have all rights, as if you sat in front of the server.
 
 To connect only a phone, you do not need this. Run `jbs mobile` on the server and scan the code in the terminal.
 
@@ -312,7 +312,7 @@ After a few seconds you see something like this:
 ```text
 Wrote /Users/you/Library/LaunchAgents/com.jeobts.host.plist
 JeoBts is running at http://127.0.0.1:4789
-Sign in with the token in /Users/you/.jeo-bot/daemon.token
+Sign in with the token in /Users/you/.jeobts/daemon.token
 ```
 
 Open the address in a browser on the same computer. It asks for the access token. Copy it from the file named in the last line, and never share that file.
@@ -328,7 +328,7 @@ Open the address in a browser on the same computer. It asks for the access token
 
 - **Another port:** `jbs service install --port 4800`. Without `--port` the service uses 4789, or the port from the last installation. After a new port, open **Use on your phone** once and press **Repair**.
 - **`--dry-run`** also works with `uninstall`, `start`, `stop` and `status`. It only prints the commands.
-- **The log** is `~/.jeo-bot/logs/host.log`. Things that look like keys or passwords are hidden when you print it with `jbs service logs`.
+- **The log** is `~/.jeobts/logs/host.log`. Things that look like keys or passwords are hidden when you print it with `jbs service logs`.
 
 On macOS and Linux, `stop` first waits up to 10 seconds for open requests and up to 10 seconds for running tasks. Tasks that are still running after that are cancelled.
 
@@ -340,7 +340,7 @@ On macOS and Linux, `stop` first waits up to 10 seconds for open requests and up
 
 ### Windows
 
-- Files: `%USERPROFILE%\.jeo-bot\service\JeoBts.xml` and `JeoBts.cmd`, and a scheduled task named `JeoBts`
+- Files: `%USERPROFILE%\.jeobts\service\JeoBts.xml` and `JeoBts.cmd`, and a scheduled task named `JeoBts`
 - You do not need administrator rights. The task starts when you log in, and Windows starts it again after a failure.
 - A window named "JeoBts host" is open while it runs. Minimize it; closing it stops JeoBts.
 - `jbs service stop` ends JeoBts at once and does not wait for running tasks. Look at **Activity** in the list first.
@@ -358,7 +358,7 @@ On macOS and Linux, `stop` first waits up to 10 seconds for open requests and up
 
 ### Variables for the service
 
-A service does not read your shell profile, so it does not see variables such as `SLACK_BOT_TOKEN` that you set there. Write them into `~/.jeo-bot/service.env`, one per line:
+A service does not read your shell profile, so it does not see variables such as `SLACK_BOT_TOKEN` that you set there. Write them into `~/.jeobts/service.env`, one per line:
 
 ```text
 # used only by the background service
@@ -368,7 +368,7 @@ SLACK_BOT_TOKEN=<your token>
 On macOS and Linux, make the file private. JeoBts refuses to start with it otherwise:
 
 ```bash
-chmod 600 ~/.jeo-bot/service.env
+chmod 600 ~/.jeobts/service.env
 ```
 
 Then run `jbs service stop` and `jbs service start`.
@@ -423,7 +423,7 @@ On the phone itself, open **This phone** in the list, tap **Remove this phone** 
 
 - **30 days** after you connected it. After that, scan a new code. You can change this for new devices under **Other ways to connect**, with **Days a new device stays signed in** (1 to 90).
 - **A restart of JeoBts** does not sign out connected devices.
-- **A new access token does not lock out a device.** If you replace `~/.jeo-bot/daemon.token` and restart JeoBts, connected devices can still read everything. They only have to connect again before they can change something. To shut out a device, always use **Remove**.
+- **A new access token does not lock out a device.** If you replace `~/.jeobts/daemon.token` and restart JeoBts, connected devices can still read everything. They only have to connect again before they can change something. To shut out a device, always use **Remove**.
 - **If you change or clear the address**, devices of the old address stop working, but they stay in the list. They work again when the same address comes back. Stop the old tunnel too: depending on the tunnel, a device could otherwise still read through it.
 
 The browser on the computer itself, where you signed in with the token, stays signed in for 24 hours or until JeoBts restarts.
@@ -458,7 +458,7 @@ For the phone, see [When it does not work](#when-it-does-not-work).
 | `the service does not answer on port 4789 yet` | Wait a moment and run `jbs service status`. Then read `jbs service logs`. |
 | `another program answers` | Another program uses the port of JeoBts, or it is an older JeoBts. Do not type your token there. End it and run `jbs service install` again, or choose another port: `jbs service install --port 4800`. |
 | `the JeoBts service is not installed` | Run `jbs service install`. |
-| `service.env can be read by other users` in the log | Run `chmod 600 ~/.jeo-bot/service.env`, then `jbs service start`. |
+| `service.env can be read by other users` in the log | Run `chmod 600 ~/.jeobts/service.env`, then `jbs service start`. |
 | The service still runs the old version | Run `jbs service install` again. |
 | `public_address_not_saved`, or "Phone access is switched off, so nobody can come in from outside." | Your tunnel works, but no address is saved in JeoBts. Switch on phone access, or save the address, see [Save the address](#save-the-address-and-connect-a-device). |
 | `invalid_host`, or "The address of this page is not the one saved in JeoBts." | Save the host name exactly as the tunnel shows it. |
@@ -467,7 +467,7 @@ For the phone, see [When it does not work](#when-it-does-not-work).
 | "This change needs the computer that runs JeoBts." | Make this change at `http://127.0.0.1:4789` on that computer. |
 | Channels or schedules stopped after a restart | Turn on the [two switches](#schedules-and-channels-in-the-background), and check `service.env`. |
 
-This guide was checked with a stand-in for Tailscale. The steps for Windows and for other tunnels were not tried by hand on real devices. If something looks different on yours, please [open an issue](https://github.com/akillness/jeo-bot/issues).
+This guide was checked with a stand-in for Tailscale. The steps for Windows and for other tunnels were not tried by hand on real devices. If something looks different on yours, please [open an issue](https://github.com/akillness/jeoBts/issues).
 
 ## Remove everything
 
@@ -483,4 +483,4 @@ This guide was checked with a stand-in for Tailscale. The steps for Windows and 
    The first one shuts out your phones and removes the address that JeoBts made in Tailscale. If you set up an entry in Tailscale by hand, JeoBts leaves it there and shows you the command that removes it. The second one stops the background service and removes its files.
 4. On the phone, delete JeoBts from the home screen like any other app.
 
-Your bots stay in `~/.jeo-bot`. To remove the program too, see [Update and uninstall](./CLI.md#update-and-uninstall).
+Your bots stay in `~/.jeobts`. To remove the program too, see [Update and uninstall](./CLI.md#update-and-uninstall).

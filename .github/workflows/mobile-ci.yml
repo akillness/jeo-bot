@@ -1,0 +1,179 @@
+# Signing-free readiness CI for JeoBts mobile thin-wrapper templates and PWA manifest.
+#
+# Desktop unsigned dry-run note:
+# To validate macOS (.pkg) and Windows (jeobts-windows-setup.exe) unsigned builds right now,
+# run `.github/workflows/npm-publish.yml` via workflow_dispatch with `dry_run: true`.
+name: Mobile readiness CI
+
+on:
+  pull_request:
+    paths:
+      - "mobile/**"
+      - "crates/jeo-bot-orch/assets/manifest.webmanifest"
+      - "docs/MOBILE_RELEASE.md"
+      - "docs/MOBILE_RELEASE.ko.md"
+      - ".github/workflows/mobile-ci.yml"
+  workflow_dispatch:
+    inputs:
+      run_native_build_checks:
+        description: "Run signing-free native build readiness checks (Android debug APK / iOS simulator) when wrapper projects exist"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate-templates:
+    name: Validate PWA manifest & mobile templates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Validate JSON files & required fields
+        run: |
+          node - <<'NODE'
+          import fs from "node:fs";
+
+          const readJson = (path) => {
+            const raw = fs.readFileSync(path, "utf8");
+            return JSON.parse(raw);
+          };
+
+          const manifest = readJson("crates/jeo-bot-orch/assets/manifest.webmanifest");
+          for (const key of ["id", "name", "short_name", "start_url", "scope", "display", "icons"]) {
+            if (!(key in manifest)) throw new Error(`manifest.webmanifest missing key: ${key}`);
+          }
+          if (manifest.display !== "standalone") {
+            throw new Error(`Expected display=standalone, got ${manifest.display}`);
+          }
+          if (!Array.isArray(manifest.icons) || manifest.icons.length < 3) {
+            throw new Error("manifest.webmanifest must list at least 3 icons");
+          }
+
+          const cap = readJson("mobile/capacitor.config.json");
+          for (const key of ["appId", "appName", "webDir", "server"]) {
+            if (!(key in cap)) throw new Error(`capacitor.config.json missing key: ${key}`);
+          }
+          if (cap.server?.cleartext !== false) {
+            throw new Error("capacitor.config.json must keep server.cleartext=false");
+          }
+          if (cap.android?.allowMixedContent !== false) {
+            throw new Error("capacitor.config.json must keep android.allowMixedContent=false");
+          }
+          if (cap.android?.webContentsDebuggingEnabled !== false) {
+            throw new Error("capacitor.config.json must keep android.webContentsDebuggingEnabled=false");
+          }
+
+          const assetlinks = readJson("mobile/android/assetlinks.json.template");
+          if (!Array.isArray(assetlinks) || assetlinks.length === 0) {
+            throw new Error("assetlinks.json.template must be a non-empty array");
+          }
+          if (assetlinks[0]?.target?.package_name !== cap.appId) {
+            throw new Error("assetlinks.json.template package_name must match capacitor.config.json appId");
+          }
+
+          const aasa = readJson("mobile/ios/apple-app-site-association.template");
+          const appIds = aasa?.applinks?.details?.[0]?.appIDs ?? [];
+          if (!Array.isArray(appIds) || appIds.length === 0 || !appIds[0].endsWith(`.${cap.appId}`)) {
+            throw new Error("apple-app-site-association.template appIDs must end with .<appId>");
+          }
+
+          console.log("All mobile templates and manifest.webmanifest are valid.");
+          NODE
+
+      - name: Check referenced manifest icon files exist
+        run: |
+          node - <<'NODE'
+          import fs from "node:fs";
+          import path from "node:path";
+
+          const manifest = JSON.parse(
+            fs.readFileSync("crates/jeo-bot-orch/assets/manifest.webmanifest", "utf8"),
+          );
+          for (const icon of manifest.icons) {
+            const rel = icon.src.replace(/^\//, "");
+            const file = path.join("crates/jeo-bot-orch", rel);
+            if (!fs.existsSync(file)) {
+              throw new Error(`Missing manifest icon asset: ${file}`);
+            }
+          }
+          console.log("All referenced manifest icons exist.");
+          NODE
+
+  android-debug-readiness:
+    name: Android debug APK readiness (unsigned)
+    needs: validate-templates
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_native_build_checks }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check for Android Gradle wrapper
+        id: check
+        run: |
+          if [ -x "mobile/android/gradlew" ]; then
+            echo "present=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "present=false" >>"$GITHUB_OUTPUT"
+            echo "::notice::No mobile/android/gradlew yet. Template-only mode verified; add a Capacitor/TWA Android project to run ./gradlew assembleDebug."
+          fi
+
+      - name: Setup Java 17
+        if: ${{ steps.check.outputs.present == 'true' }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build unsigned debug APK
+        if: ${{ steps.check.outputs.present == 'true' }}
+        working-directory: mobile/android
+        run: ./gradlew assembleDebug --no-daemon
+
+  ios-simulator-readiness:
+    name: iOS simulator build readiness (CODE_SIGNING_ALLOWED=NO)
+    needs: validate-templates
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_native_build_checks }}
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check for iOS Xcode workspace/project
+        id: check
+        run: |
+          if [ -d "mobile/ios/App/App.xcworkspace" ] || [ -d "mobile/ios/App/App.xcodeproj" ]; then
+            echo "present=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "present=false" >>"$GITHUB_OUTPUT"
+            echo "::notice::No mobile/ios/App Xcode project yet. Template-only mode verified; add a Capacitor/WKWebView iOS project to run xcodebuild with CODE_SIGNING_ALLOWED=NO."
+          fi
+
+      - name: Build iOS Simulator (unsigned)
+        if: ${{ steps.check.outputs.present == 'true' }}
+        working-directory: mobile/ios/App
+        run: |
+          if [ -d "App.xcworkspace" ]; then
+            xcodebuild -workspace App.xcworkspace -scheme App -sdk iphonesimulator \
+              -configuration Debug CODE_SIGNING_ALLOWED=NO build
+          else
+            xcodebuild -project App.xcodeproj -scheme App -sdk iphonesimulator \
+              -configuration Debug CODE_SIGNING_ALLOWED=NO build
+          fi

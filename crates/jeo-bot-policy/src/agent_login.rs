@@ -510,7 +510,7 @@ mod tests {
             ".pi",
             ".agents",
             ".cargo/bin",
-            ".jeo-bot",
+            ".jeobts",
             ".ssh",
             "Library/Keychains",
             "Library/LaunchAgents",

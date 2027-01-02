@@ -442,7 +442,7 @@ fn run_all(commands: &[ServiceCommand]) -> Result<(), String> {
 fn install(home: &BotHome, spec: &ServiceSpec, replaces_older: bool) -> Result<(), String> {
     if spec.exe.components().any(|c| c.as_os_str() == "_npx") {
         return Err(
-            "this copy of jbs lives in the npx cache and can disappear; install JeoBts first (https://github.com/akillness/jeo-bot#installation), then run `jbs service install`"
+            "this copy of jbs lives in the npx cache and can disappear; install JeoBts first (https://github.com/akillness/jeoBts#installation), then run `jbs service install`"
                 .to_string(),
         );
     }
@@ -657,7 +657,7 @@ mod tests {
         ServiceSpec {
             platform,
             exe: exe.into(),
-            bot_home: "/home/2 b/.jeo-bot".into(),
+            bot_home: "/home/2 b/.jeobts".into(),
             user_home: "/home/2 b".into(),
             config_home: None,
             port: 5123,

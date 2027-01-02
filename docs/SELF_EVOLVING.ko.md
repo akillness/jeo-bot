@@ -4,14 +4,14 @@
 
 ## 저장소 분리 (`state.db` v11 + `kg.db` v1)
 
-- `~/.jeo-bot/state.db` (`user_version = 11`)에는 작업과 대기열 이벤트(`tasks`, `task_events`, `options_json`)가 저장됩니다. `bot_leases.lease_epoch`, `state_meta.pending_wal_scrub`, `bot_audit_events.task_id`, `tasks.kg_episode_id`와 채팅 세션, 팀 실행, 연결한 기기 정보도 함께 저장됩니다. 이전 버전 데이터베이스는 JeoBts가 열 때 업그레이드됩니다. 팀 테이블은 [아키텍처](./ARCHITECTURE.md)에서 확인할 수 있습니다.
-- `~/.jeo-bot/kg.db` (`user_version = 1`)는 물리적으로 분리된 WAL 저장소로 `busy_timeout = 10000` → `journal_mode = WAL` → `synchronous = NORMAL`, `foreign_keys = ON`, `secure_delete = ON`, `auto_vacuum = INCREMENTAL`, `wal_autocheckpoint = 1000`, `journal_size_limit = 8388608`, `max_page_count = 65536`(256 MiB 하드 상한) 순서로 열립니다.
+- `~/.jeobts/state.db` (`user_version = 11`)에는 작업과 대기열 이벤트(`tasks`, `task_events`, `options_json`)가 저장됩니다. `bot_leases.lease_epoch`, `state_meta.pending_wal_scrub`, `bot_audit_events.task_id`, `tasks.kg_episode_id`와 채팅 세션, 팀 실행, 연결한 기기 정보도 함께 저장됩니다. 이전 버전 데이터베이스는 JeoBts가 열 때 업그레이드됩니다. 팀 테이블은 [아키텍처](./ARCHITECTURE.md)에서 확인할 수 있습니다.
+- `~/.jeobts/kg.db` (`user_version = 1`)는 물리적으로 분리된 WAL 저장소로 `busy_timeout = 10000` → `journal_mode = WAL` → `synchronous = NORMAL`, `foreign_keys = ON`, `secure_delete = ON`, `auto_vacuum = INCREMENTAL`, `wal_autocheckpoint = 1000`, `journal_size_limit = 8388608`, `max_page_count = 65536`(256 MiB 하드 상한) 순서로 열립니다.
 - 모든 FTS5 인덱스(`kg_fts`, `episodic_fts`, `code_chunks_fts`, `skill_catalog_fts`)는 SQLite 트리거 전용으로 동기화되며 Rust 코드에서 직접 `DELETE FROM <fts>`를 실행하지 않습니다.
 - `jeo-bot-kg`는 `rusqlite`(bundled)만 의존하며 `ureq` 의존성이 전혀 없습니다. 임베딩·리랭크는 trait(`EmbeddingProvider`, `RerankClient`)으로 주입합니다.
 
 ## 선택적 로컬 데몬 가정
 
-모델 라우터, 툴 게이트, 검색 기능은 기본적으로 JEV를 호출하지 않습니다(`~/.jeo-bot/jev.json`, `mode: "off"`). [봇 팀](./TEAM.ko.md)에는 별도 스위치가 있습니다. 팀을 켜면 `jbs team jev off`를 실행하지 않는 한 어떤 봇이 맞는지 `qev-gateway`에 묻습니다. JEV가 없는 오프라인 환경에서도 정상 폴백합니다.
+모델 라우터, 툴 게이트, 검색 기능은 기본적으로 JEV를 호출하지 않습니다(`~/.jeobts/jev.json`, `mode: "off"`). [봇 팀](./TEAM.ko.md)에는 별도 스위치가 있습니다. 팀을 켜면 `jbs team jev off`를 실행하지 않는 한 어떤 봇이 맞는지 `qev-gateway`에 묻습니다. JEV가 없는 오프라인 환경에서도 정상 폴백합니다.
 - `qev-gateway`: `http://127.0.0.1:8017/v1/systemone` (`--concurrency 1`, 단일-플라이트 우선순위 벌크헤드 보호)
 - `bge-m3-embed`: `http://127.0.0.1:18018/v1/embeddings` (`-np 2` 세마포어, head 65% / tail 35% 압축, HTTP 400 절반 예산 1회 재시도)
 - `bge-reranker-v2-m3`: `http://127.0.0.1:18019/v1/rerank` (logit 시그모이드 보정 + 결정론적 부정 극성 필터)

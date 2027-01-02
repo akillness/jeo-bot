@@ -1,7 +1,7 @@
 {
   "name": "jeobts",
-  "version": "0.0.5",
-  "description": "JeoBts: a team of AI bots on your computer. Rust program with policy rules that mirror Rattle specs (static parity), and a thin npm launcher",
+  "version": "0.0.6",
+  "description": "JeoBts: local agent orchestrator with router+worker bots, team/workspace specialization, and visual monitoring control plane. Rust program with Rattle parity checks and a thin npm launcher",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -30,11 +30,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/akillness/jeo-bot.git"
+    "url": "git+https://github.com/akillness/jeoBts.git"
   },
-  "homepage": "https://github.com/akillness/jeo-bot#readme",
+  "homepage": "https://github.com/akillness/jeoBts#readme",
   "bugs": {
-    "url": "https://github.com/akillness/jeo-bot/issues"
+    "url": "https://github.com/akillness/jeoBts/issues"
   },
   "keywords": [
     "jeobts",

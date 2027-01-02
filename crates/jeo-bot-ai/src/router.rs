@@ -996,7 +996,7 @@ impl SmartRouterProvider {
                 return Ok(Some((val, format!("api key env {env_name} set"))));
             }
         }
-        // 2. Secure local ~/.jeo-bot/credentials.json stored key (or entry api_key_env)
+        // 2. Secure local ~/.jeobts/credentials.json stored key (or entry api_key_env)
         let file = self.home.load_provider_credentials().map_err(|e| {
             AiError::Router(format!(
                 "failed to load credentials.json: {}",

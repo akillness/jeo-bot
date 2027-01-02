@@ -80,7 +80,7 @@ function makeInstall(t, { manifest = true, pinned = FAKE_BINARY } = {}) {
       JSON.stringify({ version: VERSION, assets: { [platArch]: entry } }),
     );
   }
-  const versionDir = path.join(home, ".jeo-bot", "bin", VERSION);
+  const versionDir = path.join(home, ".jeobts", "bin", VERSION);
   return {
     dir,
     home,
@@ -215,8 +215,8 @@ test("a stale unversioned binary never wins over the pinned one", { skip }, asyn
   const server = await startServer(t, serveBinary());
   const install = makeInstall(t);
   const stale = "#!/bin/sh\necho 'JeoBts v0.0.1'\n";
-  writeExecutable(path.join(install.home, ".jeo-bot/bin/jbs"), stale);
-  writeExecutable(path.join(install.home, `.jeo-bot/bin/${asset}`), stale);
+  writeExecutable(path.join(install.home, ".jeobts/bin/jbs"), stale);
+  writeExecutable(path.join(install.home, `.jeobts/bin/${asset}`), stale);
   const res = await run(install, ["--version"], { JEO_BOT_DOWNLOAD_BASE: server.base });
   assert.equal(res.stdout, `JeoBts v${VERSION}\n`, res.stderr);
 
@@ -232,7 +232,7 @@ test("a stale unversioned binary never wins over the pinned one", { skip }, asyn
   assert.equal(moved.stdout, `JeoBts v${VERSION}\n`, moved.stderr);
   assert.ok(fs.existsSync(path.join(other, "bin", VERSION, asset)));
   const explicit = await run(install, ["--version"], {
-    JEO_BOT_BIN: path.join(install.home, ".jeo-bot/bin/jbs"),
+    JEO_BOT_BIN: path.join(install.home, ".jeobts/bin/jbs"),
   });
   assert.equal(explicit.stdout, "JeoBts v0.0.1\n");
 });
@@ -251,7 +251,7 @@ test("JEO_BOT_NO_DOWNLOAD=1 stays offline and points at the versioned release", 
   assert.ok(!missing.stderr.includes("releases/latest"));
 
   // A binary the user installed by hand is used, with a warning when it is another version.
-  writeExecutable(path.join(install.home, ".jeo-bot/bin/jbs"), "#!/bin/sh\necho 'JeoBts v0.0.1'\n");
+  writeExecutable(path.join(install.home, ".jeobts/bin/jbs"), "#!/bin/sh\necho 'JeoBts v0.0.1'\n");
   const manual = await run(install, ["--version"], env);
   assert.equal(manual.status, 0);
   assert.equal(manual.stdout, "JeoBts v0.0.1\n");
@@ -266,7 +266,7 @@ test("without a manifest the launcher never uses the network", { skip }, async (
   const missing = await run(install, ["--version"], env);
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /releases\/latest\/download/);
-  writeExecutable(path.join(install.home, ".jeo-bot/bin/jbs"), FAKE_BINARY);
+  writeExecutable(path.join(install.home, ".jeobts/bin/jbs"), FAKE_BINARY);
   const found = await run(install, ["--version"], env);
   assert.equal(found.stdout, `JeoBts v${VERSION}\n`);
   assert.equal(found.stderr, "");

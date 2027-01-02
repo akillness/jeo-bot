@@ -1,6 +1,6 @@
 # Releasing JeoBts
 
-One tag push builds, tests and publishes everything. The npm package is **`jeobts`** (commands `jbs`, `jeobts`, `jb`). The GitHub repository `akillness/jeo-bot`, the Cargo crates `jeo-bot-*`, the `JEO_BOT_*` variables and `~/.jeo-bot` keep their old names for compatibility.
+One tag push builds, tests and publishes everything. The npm package is **`jeobts`** (commands `jbs`, `jeobts`, `jb`). The GitHub repository `akillness/jeoBts`, the Cargo crates `jeo-bot-*`, the `JEO_BOT_*` variables and `~/.jeobts` keep their old names for compatibility.
 
 ## Release steps
 
@@ -99,7 +99,7 @@ npm trusted publishing (OIDC) does not work for this repository because of its i
 
 ```bash
 npm login
-npm publish https://github.com/akillness/jeo-bot/releases/download/v0.0.5/jeobts-0.0.5.tgz --access public
+npm publish https://github.com/akillness/jeoBts/releases/download/v0.0.5/jeobts-0.0.5.tgz --access public
 ```
 
 Always publish that tarball. A checkout has no manifest, so a package made from it could not download its binary, and an npm version can never be replaced. `prepublishOnly` refuses such a publish.
@@ -107,8 +107,8 @@ Always publish that tarball. A checkout has no manifest, so a package made from 
 **From the workflow**: create a granular access token on npmjs.com (read and write, bypass 2FA). For the first version choose "All packages", because `jeobts` does not exist yet and cannot be selected. Afterwards, replace the token with one for `jeobts` only. Store it and [run the release again](#running-a-release-again) for the tag:
 
 ```bash
-gh secret set NPM_TOKEN -R akillness/jeo-bot
-gh workflow run npm-publish.yml -R akillness/jeo-bot --ref v0.0.5 -f ref=v0.0.5 -f dry_run=false
+gh secret set NPM_TOKEN -R akillness/jeoBts
+gh workflow run npm-publish.yml -R akillness/jeoBts --ref v0.0.5 -f ref=v0.0.5 -f dry_run=false
 ```
 
 ## Signing
@@ -129,12 +129,12 @@ What users of an unsigned installer see:
 
 ## How the npm launcher finds the binary
 
-`bin/jeobts.mjs` has no install hook. On the first run it downloads the binary for its own version, checks size and SHA-256 against `bin/native-manifest.json`, and keeps it in `~/.jeo-bot/bin/<version>/`. Later runs are offline.
+`bin/jeobts.mjs` has no install hook. On the first run it downloads the binary for its own version, checks size and SHA-256 against `bin/native-manifest.json`, and keeps it in `~/.jeobts/bin/<version>/`. Later runs are offline.
 
 | Variable | Effect |
 |---|---|
 | `JEO_BOT_BIN` | Use this binary and nothing else |
-| `JEO_BOT_HOME` | State directory instead of `~/.jeo-bot` |
+| `JEO_BOT_HOME` | State directory instead of `~/.jeobts` |
 | `JEO_BOT_NO_DOWNLOAD=1` | Never download; use a binary installed by hand |
 | `JEO_BOT_DOWNLOAD_BASE` | Mirror that serves `v<version>/<asset>`; `https`, or `http` on localhost |
 

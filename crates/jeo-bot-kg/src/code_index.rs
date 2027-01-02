@@ -63,7 +63,7 @@ pub fn is_excluded_code_path(rel_path: &str) -> bool {
         {
             return true;
         }
-        if seg == "target" || seg == "dist" || seg == ".jeo-bot" {
+        if seg == "target" || seg == "dist" || seg == ".jeobts" || seg == ".jeo-bot" {
             return true;
         }
     }

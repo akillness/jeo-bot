@@ -56,7 +56,7 @@ exit 0
             "--json",
         ])
         .env("HOME", &home_dir)
-        .env("JEO_BOT_HOME", home_dir.join(".jeo-bot"))
+        .env("JEO_BOT_HOME", home_dir.join(".jeobts"))
         .env("PATH", &path_env)
         .output()
         .expect("run jbs account add");
@@ -85,7 +85,7 @@ exit 0
     let rm_denied = Command::new(bin)
         .args(["account", "rm", "--agent", "jeo", "--account", &acct_id])
         .env("HOME", &home_dir)
-        .env("JEO_BOT_HOME", home_dir.join(".jeo-bot"))
+        .env("JEO_BOT_HOME", home_dir.join(".jeobts"))
         .env("PATH", &path_env)
         .output()
         .expect("run account rm without confirm");
@@ -103,7 +103,7 @@ exit 0
             "--json",
         ])
         .env("HOME", &home_dir)
-        .env("JEO_BOT_HOME", home_dir.join(".jeo-bot"))
+        .env("JEO_BOT_HOME", home_dir.join(".jeobts"))
         .env("PATH", &path_env)
         .output()
         .expect("run account rm with confirm");

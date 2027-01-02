@@ -18,11 +18,14 @@
 
 ## What it is
 
-JeoBts (short for **Jeo Bots**, command `jbs`) runs AI bots on your own computer. Each bot has its own personality, memory and rights. One bot can lead the others as a team.
+JeoBts (short for **Jeo Bots**, command `jbs`) is a local agent orchestrator that runs AI bots on your own computer. Each bot has its own personality, memory and rights. One bot can lead the others as a team.
 
+- **Both router and worker**: JeoBts acts as both the **router** (choosing the right AI, model and bot for each task, with automatic fallback) and the **worker** (executing tasks directly through signed-in CLIs, API keys or local models).
+- **Specialize by team and workspace**: configure teams and manage bots per workspace so each project has tailored roles, permissions, skills and memory.
+- **Visual monitoring as a live control plane**: trace logs, action history and issues visually, and apply fixes or configuration changes directly from the monitoring view.
 - **Write to your bots like in a messenger**: in the browser, on your phone, in the terminal, or through Slack and Discord.
 - **Use the AI you already have**: a program you are signed in to, such as `claude`, `codex` or `agy`, an API key, or a model on your computer, such as Ollama. If the first one does not answer, JeoBts can go on with another.
-- **Keep your data at home**: bots, settings, memory and conversations stay in the folder `~/.jeo-bot`. The AI you choose gets only what a bot needs for its answer, such as your message and related memories.
+- **Keep your data at home**: bots, settings, memory and conversations stay in the folder `~/.jeobts`. The AI you choose gets only what a bot needs for its answer, such as your message and related memories.
 - **Stay in charge**: new bots can only read. Before a bot changes files, it asks you.
 
 New in `0.0.5`: one screen for everything, your phone connected with one press and a QR code, and new drawings. [`CHANGELOG.md`](./CHANGELOG.md) has the full list.
@@ -73,10 +76,10 @@ Choose one way. Each gives you the commands `jbs`, `jb` and `jeobts`.
 
 | System | Download |
 |---|---|
-| macOS (Apple Silicon and Intel) | [jeobts-macos.pkg](https://github.com/akillness/jeo-bot/releases/latest/download/jeobts-macos.pkg) |
-| Windows (x64 and ARM64) | [jeobts-windows-setup.exe](https://github.com/akillness/jeo-bot/releases/latest/download/jeobts-windows-setup.exe) |
-| Debian, Ubuntu | [x64 .deb](https://github.com/akillness/jeo-bot/releases/latest/download/jeobts-linux-x64.deb) or [arm64 .deb](https://github.com/akillness/jeo-bot/releases/latest/download/jeobts-linux-arm64.deb) |
-| Other Linux (glibc 2.35 or newer) | [x64 .tar.gz](https://github.com/akillness/jeo-bot/releases/latest/download/jeobts-linux-x64.tar.gz) or [arm64 .tar.gz](https://github.com/akillness/jeo-bot/releases/latest/download/jeobts-linux-arm64.tar.gz) |
+| macOS (Apple Silicon and Intel) | [jeobts-macos.pkg](https://github.com/akillness/jeoBts/releases/latest/download/jeobts-macos.pkg) |
+| Windows (x64 and ARM64) | [jeobts-windows-setup.exe](https://github.com/akillness/jeoBts/releases/latest/download/jeobts-windows-setup.exe) |
+| Debian, Ubuntu | [x64 .deb](https://github.com/akillness/jeoBts/releases/latest/download/jeobts-linux-x64.deb) or [arm64 .deb](https://github.com/akillness/jeoBts/releases/latest/download/jeobts-linux-arm64.deb) |
+| Other Linux (glibc 2.35 or newer) | [x64 .tar.gz](https://github.com/akillness/jeoBts/releases/latest/download/jeobts-linux-x64.tar.gz) or [arm64 .tar.gz](https://github.com/akillness/jeoBts/releases/latest/download/jeobts-linux-arm64.tar.gz) |
 
 The installers are not signed yet, so the system asks before the first start:
 
@@ -88,21 +91,21 @@ The installers are not signed yet, so the system asks before the first start:
 macOS and Linux:
 
 ```bash
-curl -fsSL https://github.com/akillness/jeo-bot/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/akillness/jeoBts/releases/latest/download/install.sh | sh
 ```
 
 Windows PowerShell:
 
 ```powershell
-irm https://github.com/akillness/jeo-bot/releases/latest/download/install.ps1 | iex
+irm https://github.com/akillness/jeoBts/releases/latest/download/install.ps1 | iex
 ```
 
-The script checks the SHA-256 of the download, installs to `~/.jeo-bot/bin` and prints the line that adds it to PATH. It needs neither Bun nor Node.js.
+The script checks the SHA-256 of the download, installs to `~/.jeobts/bin` and prints the line that adds it to PATH. It needs neither Bun nor Node.js.
 
 ### Bun or npm
 
 ```bash
-bun add -g https://github.com/akillness/jeo-bot/releases/download/v0.0.5/jeobts-0.0.5.tgz
+bun add -g https://github.com/akillness/jeoBts/releases/download/v0.0.5/jeobts-0.0.5.tgz
 ```
 
 The first `jbs` downloads the program for your system once and checks its SHA-256. The package has no `postinstall` script. With Node.js 20 or newer, `npm install -g` and the same URL work too.
@@ -120,12 +123,12 @@ bun --env-file=/dev/null --config=/dev/null ~/.bun/bin/jbs --version
 You need Rust 1.87 or newer.
 
 ```bash
-git clone https://github.com/akillness/jeo-bot.git
+git clone https://github.com/akillness/jeoBts.git
 cd jeo-bot
 cargo install --path crates/jeo-bot-cli   # installs jbs to ~/.cargo/bin
 ```
 
-[Update and uninstall](./docs/CLI.md#update-and-uninstall) has the steps for each way. Your bots, settings and memory in `~/.jeo-bot` stay.
+[Update and uninstall](./docs/CLI.md#update-and-uninstall) has the steps for each way. Your bots, settings and memory in `~/.jeobts` stay.
 
 ### First start
 

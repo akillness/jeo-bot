@@ -358,10 +358,10 @@ exit 2
       assert.equal(ccLive.status, 0, ccLive.stderr);
       assert.equal(JSON.parse(ccLive.stdout).text, "CFG_OK");
 
-      // R3-L1: When JEO_BOT_HOME is unset, shared ~/.jeo-bot/tmp is used and stale prompt files are swept.
+      // R3-L1: When JEO_BOT_HOME is unset, shared ~/.jeobts/tmp is used and stale prompt files are swept.
       const unsetHomeEnv = { ...cliEnv };
       delete unsetHomeEnv.JEO_BOT_HOME;
-      const defaultSharedTmp = path.join(unsetHomeEnv.HOME, ".jeo-bot", "tmp");
+      const defaultSharedTmp = path.join(unsetHomeEnv.HOME, ".jeobts", "tmp");
       fs.mkdirSync(defaultSharedTmp, { recursive: true });
       const stalePrompt = path.join(defaultSharedTmp, "prompt-999999-stale.txt");
       fs.writeFileSync(stalePrompt, "stale secret memory");

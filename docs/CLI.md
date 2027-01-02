@@ -35,7 +35,7 @@ Everything that JeoBts can do in the terminal, sorted by task. For the page in t
 - `--dry-run` is a test. It asks no AI. A bot then answers with sample text that starts with `[dry-run:`, and a team run says that it was only a test.
 - A command ends with exit code 0, or with 1 and a line that says what went wrong.
 - Keys of an AI are never accepted as an option, because other programs on the computer could see them there.
-- Your data is in `~/.jeo-bot`. With `JEO_BOT_HOME` you choose another folder.
+- Your data is in `~/.jeobts`. With `JEO_BOT_HOME` you choose another folder.
 
 ## First start in the terminal
 
@@ -53,12 +53,12 @@ If you want only one bot, use `jbs setup` instead of the two lines about the tea
 | `jbs setup` | Asks for the order of your AIs, the thinking time, a bot and, if you like, a channel. `Enter` takes what it suggests |
 | `jbs setup --yes --default-bot secretary` | The same without questions |
 | `jbs setup --dry-run` | Shows what it finds and writes nothing |
-| `jbs init` | Creates only the folder `~/.jeo-bot` and lists the next steps |
+| `jbs init` | Creates only the folder `~/.jeobts` and lists the next steps |
 | `jbs doctor` | Checks the folder, the database, sign-ins, keys and rules |
 
 Options of `jbs setup`: `--strategy task_auto|priority|cost|local_first`, `--providers <a,b>`, `--thinking <level>`, `--default-bot <name>`, `--workspace <dir>`, `--force`, `--dry-run`, `--yes` (also `-y` or `--non-interactive`), `--skip-ollama-probe`, `--claude-config-dir <dir>`, `--json`.
 
-- **A new bot needs a project folder.** Run `jbs setup` in it, type its path when you are asked, or add `--workspace <dir>`. Your home folder cannot be one, because it contains `~/.jeo-bot`. If a folder cannot be used, setup says why. With `--yes` it then stops and saves nothing.
+- **A new bot needs a project folder.** Run `jbs setup` in it, type its path when you are asked, or add `--workspace <dir>`. Your home folder cannot be one, because it contains `~/.jeobts`. If a folder cannot be used, setup says why. With `--yes` it then stops and saves nothing.
 - **Setup keeps an existing `router.json`.** `--force` replaces it. `jbs login` writes this file too, so sign in with `--no-sync` if you want to run setup afterwards: `jbs login claude --no-sync`.
 - **Without a terminal**, in a script, setup needs `--yes` or `--dry-run`.
 
@@ -147,7 +147,7 @@ jbs ui --bot secretary --token-env JEO_BOT_UI_TOKEN
 
 Exit code 0 means done. 1 means that something is left to do, and the text says what. [`HOSTING.md`](./HOSTING.md) has all steps.
 
-**`jbs service`** uses launchd on macOS, a systemd user unit on Linux and a scheduled task on Windows. `--port <n>` changes the port, and `--dry-run` only shows what would be written. The service has a lasting token in `~/.jeo-bot/daemon.token`.
+**`jbs service`** uses launchd on macOS, a systemd user unit on Linux and a scheduled task on Windows. `--port <n>` changes the port, and `--dry-run` only shows what would be written. The service has a lasting token in `~/.jeobts/daemon.token`.
 
 ## Work that runs and waits
 
@@ -206,7 +206,7 @@ jbs edit reviewer --thinking high --description "Reads changes before I send the
 
 **Be careful with `--access full`.** A coding bot with full access does not ask before it changes files in its own coding folder when you give it work in the terminal. In the browser, in the team, in channels and in [jobs at fixed times](#fixed-times) it still asks.
 
-Each bot has a folder `~/.jeo-bot/bots/<bot>/` with `SOUL.md` (its personality), `MEMORY.md` (what it always remembers), `skills/` and `bot.json` (its settings).
+Each bot has a folder `~/.jeobts/bots/<bot>/` with `SOUL.md` (its personality), `MEMORY.md` (what it always remembers), `skills/` and `bot.json` (its settings).
 
 ## The bot team
 
@@ -300,7 +300,7 @@ jbs provider select agy-cli --bot secretary
 
 `--sync-router` puts the AI into the list that the router uses, or takes it out. `list` and `models` also know `--refresh` (ask again) and `--skip-local-probe` or `--skip-ollama-probe` (leave out the servers on this computer). `list`, `models` and `select` know `--claude-config-dir <dir>`.
 
-Keys are stored in `~/.jeo-bot/credentials.json`, which only you can read, and are never shown again. JeoBts looks for a key in this order:
+Keys are stored in `~/.jeobts/credentials.json`, which only you can read, and are never shown again. JeoBts looks for a key in this order:
 
 1. in the variable that the entry of the router names,
 2. in `credentials.json`,
@@ -308,7 +308,7 @@ Keys are stored in `~/.jeo-bot/credentials.json`, which only you can read, and a
 
 ### Agents and several accounts
 
-`jbs auth` (also `jbs agents`) looks after the programs you sign in to, `jbs account` after several accounts of one program. Each account has a folder of its own in `~/.jeo-bot/accounts/`.
+`jbs auth` (also `jbs agents`) looks after the programs you sign in to, `jbs account` after several accounts of one program. Each account has a folder of its own in `~/.jeobts/accounts/`.
 
 | Command | What it does |
 |---|---|
@@ -333,7 +333,7 @@ Accounts made with `jbs account` count at once for chats and for work on files. 
 
 ### Order of the AIs
 
-The router tries your AIs in an order and leaves out one that fails for a while. JeoBts itself prefers none of them. The order is in `~/.jeo-bot/router.json`.
+The router tries your AIs in an order and leaves out one that fails for a while. JeoBts itself prefers none of them. The order is in `~/.jeobts/router.json`.
 
 | Command | What it does |
 |---|---|
@@ -448,7 +448,7 @@ People in a channel never chat with an agent that has tools. Bots answer them th
 
 ## Tools from other programs (MCP)
 
-MCP is a common way to give tools to an AI. You list the tools of a bot in `~/.jeo-bot/bots/<bot>/tools.json`:
+MCP is a common way to give tools to an AI. You list the tools of a bot in `~/.jeobts/bots/<bot>/tools.json`:
 
 ```json
 {
@@ -503,7 +503,7 @@ Set them only in the terminal in which the other program runs. JeoBts reads the 
 
 | Command | What it does |
 |---|---|
-| `jbs serve` | Start the server. `--host`, `--port <n>`, `--rate-limit <n>` (default 60), `--public-origin`, `--allow-non-loopback`. `--token` replaces the token in `~/.jeo-bot/daemon.token`; better leave it out, because other programs on the computer can see it |
+| `jbs serve` | Start the server. `--host`, `--port <n>`, `--rate-limit <n>` (default 60), `--public-origin`, `--allow-non-loopback`. `--token` replaces the token in `~/.jeobts/daemon.token`; better leave it out, because other programs on the computer can see it |
 | `jbs serve --ui` | The page on the same port. It shows work but runs none, so use `jbs ui` for that |
 | `jbs proxy-key` | Show the key for other programs |
 | `jbs proxy-key rotate` | Make a new key. The old one stops working |
@@ -537,7 +537,7 @@ A skill is a way of working that a bot can keep, in a file `SKILL.md` or, shorte
 
 `cua-eval` describes the step with `--url`, `--app`, `--bundle-id`, `--text`, `--chord`, `--page-origin`, `--form-action-origin`, `--target-fingerprint`, `--session`, `--password-input`, `--oauth-flow`, `--payment-flow`, `--secure-input`, `--probe-failed`, `--confirm-owner`, or all at once with `--input-json <json>`.
 
-Screen control is switched off at first (`cua.enabled` in `~/.jeo-bot/jev.json`), and this version has no driver that could move a mouse or type. Only the rules are there. [`SELF_EVOLVING.md`](./SELF_EVOLVING.md) explains all of this.
+Screen control is switched off at first (`cua.enabled` in `~/.jeobts/jev.json`), and this version has no driver that could move a mouse or type. Only the rules are there. [`SELF_EVOLVING.md`](./SELF_EVOLVING.md) explains all of this.
 
 ## Checks and import
 
@@ -561,19 +561,19 @@ Screen control is switched off at first (`cua.enabled` in `~/.jeo-bot/jev.json`)
 | Windows installer | Run the new installer | Settings > Apps > Installed apps > JeoBts |
 | `.deb` | Install the new `.deb` | `sudo apt remove jeobts` |
 | `.tar.gz` | Replace the files | Delete the files |
-| Script | Run the script again | Delete `jbs`, `jb` and `jeobts` in `~/.jeo-bot/bin`, and the PATH line |
+| Script | Run the script again | Delete `jbs`, `jb` and `jeobts` in `~/.jeobts/bin`, and the PATH line |
 | Bun | `bun remove -g jeobts`, then `bun add -g` with the URL of the new version | `bun remove -g jeobts` |
 | npm | `npm install -g` with the URL of the new version | `npm uninstall -g jeobts` |
 
-The URLs are on the [releases page](https://github.com/akillness/jeo-bot/releases). If you use the background service, run `jbs service uninstall` before you uninstall, and `jbs service install` again after an update.
+The URLs are on the [releases page](https://github.com/akillness/jeoBts/releases). If you use the background service, run `jbs service uninstall` before you uninstall, and `jbs service install` again after an update.
 
-None of this deletes `~/.jeo-bot`, which holds your bots, settings and memory, or `~/.jeo-bot-workspaces`, the project folders of the starter bots. With Bun or npm, each version also leaves its program in `~/.jeo-bot/bin/<version>/`. You can delete the folders of old versions.
+None of this deletes `~/.jeobts`, which holds your bots, settings and memory, or `~/.jeobts-workspaces`, the project folders of the starter bots. With Bun or npm, each version also leaves its program in `~/.jeobts/bin/<version>/`. You can delete the folders of old versions.
 
 ### Which program runs
 
 The installers and the script install the program itself. With Bun or npm, `jbs` is a small launcher that takes the first of these:
 
 1. `JEO_BOT_BIN`, if you set it: this file and nothing else.
-2. The program of its own version in `~/.jeo-bot/bin/<version>/`. If it is missing, the launcher downloads it from the GitHub release and keeps it only if size and SHA-256 are right.
+2. The program of its own version in `~/.jeobts/bin/<version>/`. If it is missing, the launcher downloads it from the GitHub release and keeps it only if size and SHA-256 are right.
 
-With `JEO_BOT_NO_DOWNLOAD=1`, and in a source checkout, the launcher never downloads. If the program from step 2 is missing, it looks for one that you installed or built yourself: in `$JEO_BOT_HOME/bin/`, `dist/`, `~/.jeo-bot/bin/`, `target/release/` and `target/debug/`. If there is none, it stops and prints what to do. [`NPM_RELEASE.md`](./NPM_RELEASE.md#how-the-npm-launcher-finds-the-binary) lists all variables of the launcher.
+With `JEO_BOT_NO_DOWNLOAD=1`, and in a source checkout, the launcher never downloads. If the program from step 2 is missing, it looks for one that you installed or built yourself: in `$JEO_BOT_HOME/bin/`, `dist/`, `~/.jeobts/bin/`, `target/release/` and `target/debug/`. If there is none, it stops and prints what to do. [`NPM_RELEASE.md`](./NPM_RELEASE.md#how-the-npm-launcher-finds-the-binary) lists all variables of the launcher.

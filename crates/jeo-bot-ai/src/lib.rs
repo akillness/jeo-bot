@@ -424,7 +424,7 @@ fn resolve_prompt_tmp_dir(
         return PathBuf::from(home).join("tmp");
     }
     if let Some(home) = user_home.filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join(".jeo-bot").join("tmp");
+        return PathBuf::from(home).join(".jeobts").join("tmp");
     }
     std::env::temp_dir().join("jeo-bot-tmp")
 }
@@ -2023,7 +2023,7 @@ impl AiRouter {
         let http_req = agent
             .post(&url)
             .set("authorization", &format!("Bearer {key}"))
-            .set("http-referer", "https://github.com/akillness/jeo-bot")
+            .set("http-referer", "https://github.com/akillness/jeoBts")
             .set("x-title", "JeoBts")
             .set("content-type", "application/json");
         let parsed = send_json_controlled(
@@ -3888,7 +3888,7 @@ exit 3"#,
                 jeo_bot_store::random_hex(6).unwrap()
             ));
             let resolved = resolve_prompt_tmp_dir(None, Some(fake_home.clone().into_os_string()));
-            assert_eq!(resolved, fake_home.join(".jeo-bot").join("tmp"));
+            assert_eq!(resolved, fake_home.join(".jeobts").join("tmp"));
             assert!(
                 !resolved
                     .file_name()

@@ -35,7 +35,7 @@ JeoBts가 터미널에서 할 수 있는 모든 일을 목적별로 정리했습
 - `--dry-run`은 시험입니다. AI에게 묻지 않습니다. 봇의 답은 `[dry-run:`으로 시작하는 예시 문구이고, 팀 실행은 시험이었다고만 알려 줍니다.
 - 명령이 잘 끝나면 종료 코드는 0입니다. 문제가 있으면 1이고 무엇이 잘못되었는지 한 줄로 나옵니다.
 - AI 키는 옵션으로 받지 않습니다. 컴퓨터의 다른 프로그램이 볼 수 있기 때문입니다.
-- 데이터는 `~/.jeo-bot`에 있습니다. `JEO_BOT_HOME`으로 다른 폴더를 정할 수 있습니다.
+- 데이터는 `~/.jeobts`에 있습니다. `JEO_BOT_HOME`으로 다른 폴더를 정할 수 있습니다.
 
 ## 터미널에서 처음 시작하기
 
@@ -53,12 +53,12 @@ jbs                                          # 제오에게 말 걸기
 | `jbs setup` | AI 순서, 생각하는 시간, 봇, 그리고 원하면 채널을 묻습니다. `Enter`를 누르면 추천 값을 씁니다 |
 | `jbs setup --yes --default-bot secretary` | 질문 없이 같은 설정을 합니다 |
 | `jbs setup --dry-run` | 찾은 것만 보여 주고 아무것도 쓰지 않습니다 |
-| `jbs init` | `~/.jeo-bot` 폴더만 만들고 다음에 할 일을 보여 줍니다 |
+| `jbs init` | `~/.jeobts` 폴더만 만들고 다음에 할 일을 보여 줍니다 |
 | `jbs doctor` | 폴더, 데이터베이스, 로그인, 키, 규칙을 점검합니다 |
 
 `jbs setup`의 옵션: `--strategy task_auto|priority|cost|local_first`, `--providers <a,b>`, `--thinking <level>`, `--default-bot <name>`, `--workspace <dir>`, `--force`, `--dry-run`, `--yes`(`-y`, `--non-interactive`와 같음), `--skip-ollama-probe`, `--claude-config-dir <dir>`, `--json`.
 
-- **새 봇에는 프로젝트 폴더가 필요합니다.** 그 폴더에서 `jbs setup`을 실행하거나, 물어볼 때 경로를 입력하거나, `--workspace <dir>`을 붙입니다. 홈 폴더에는 `~/.jeo-bot`이 있으므로 쓸 수 없습니다. 쓸 수 없는 폴더면 이유가 나옵니다. `--yes`를 붙였다면 아무것도 저장하지 않고 끝납니다.
+- **새 봇에는 프로젝트 폴더가 필요합니다.** 그 폴더에서 `jbs setup`을 실행하거나, 물어볼 때 경로를 입력하거나, `--workspace <dir>`을 붙입니다. 홈 폴더에는 `~/.jeobts`이 있으므로 쓸 수 없습니다. 쓸 수 없는 폴더면 이유가 나옵니다. `--yes`를 붙였다면 아무것도 저장하지 않고 끝납니다.
 - **이미 있는 `router.json`은 그대로 둡니다.** `--force`를 붙이면 새로 씁니다. `jbs login`도 이 파일을 만듭니다. 나중에 setup을 실행할 생각이면 `--no-sync`를 붙여 로그인합니다: `jbs login claude --no-sync`.
 - **터미널이 없는 스크립트에서는** `--yes`나 `--dry-run`이 필요합니다.
 
@@ -147,7 +147,7 @@ jbs ui --bot secretary --token-env JEO_BOT_UI_TOKEN
 
 종료 코드 0은 완료, 1은 아직 할 일이 있다는 뜻이며 무엇인지는 화면에 나옵니다. 모든 순서는 [`HOSTING.ko.md`](./HOSTING.ko.md)에 있습니다.
 
-`jbs service`는 macOS에서는 launchd, Linux에서는 systemd 사용자 유닛, Windows에서는 예약 작업을 씁니다. `--port <n>`은 포트를 바꾸고, `--dry-run`은 무엇을 쓸지만 보여 줍니다. 서비스는 `~/.jeo-bot/daemon.token`에 있는, 바뀌지 않는 토큰을 씁니다.
+`jbs service`는 macOS에서는 launchd, Linux에서는 systemd 사용자 유닛, Windows에서는 예약 작업을 씁니다. `--port <n>`은 포트를 바꾸고, `--dry-run`은 무엇을 쓸지만 보여 줍니다. 서비스는 `~/.jeobts/daemon.token`에 있는, 바뀌지 않는 토큰을 씁니다.
 
 ## 실행 중이거나 기다리는 작업
 
@@ -206,7 +206,7 @@ jbs edit reviewer --thinking high --description "보내기 전에 바뀐 내용�
 
 **`--access full`은 신중하게 쓰세요.** 전체 권한이 있는 코딩 봇은 터미널에서 일을 맡기면 자기 작업 폴더의 파일을 묻지 않고 바꿉니다. 브라우저, 팀, 채널, [예약 작업](#정해진-시간에-실행)에서는 그대로 묻습니다.
 
-봇마다 `~/.jeo-bot/bots/<bot>/` 폴더가 있습니다. `SOUL.md`는 성격, `MEMORY.md`는 늘 기억하는 내용, `skills/`는 스킬, `bot.json`은 설정입니다.
+봇마다 `~/.jeobts/bots/<bot>/` 폴더가 있습니다. `SOUL.md`는 성격, `MEMORY.md`는 늘 기억하는 내용, `skills/`는 스킬, `bot.json`은 설정입니다.
 
 ## 봇 팀
 
@@ -300,7 +300,7 @@ jbs provider select agy-cli --bot secretary
 
 `--sync-router`는 라우터가 쓰는 목록에 AI를 넣거나 뺍니다. `list`와 `models`에는 `--refresh`(다시 확인)와 `--skip-local-probe` 또는 `--skip-ollama-probe`(이 컴퓨터의 서버는 빼기)도 쓸 수 있습니다. `--claude-config-dir <dir>`은 `list`, `models`, `select`에서 쓸 수 있습니다.
 
-키는 나만 읽을 수 있는 `~/.jeo-bot/credentials.json`에 저장되고 다시 표시되지 않습니다. JeoBts는 다음 순서로 키를 찾습니다.
+키는 나만 읽을 수 있는 `~/.jeobts/credentials.json`에 저장되고 다시 표시되지 않습니다. JeoBts는 다음 순서로 키를 찾습니다.
 
 1. 라우터 항목에 적힌 환경 변수
 2. `credentials.json`
@@ -308,7 +308,7 @@ jbs provider select agy-cli --bot secretary
 
 ### 에이전트와 여러 계정
 
-`jbs auth`(`jbs agents`와 같음)는 로그인해서 쓰는 프로그램을, `jbs account`는 한 프로그램의 여러 계정을 관리합니다. 계정마다 `~/.jeo-bot/accounts/` 안에 폴더가 따로 있습니다.
+`jbs auth`(`jbs agents`와 같음)는 로그인해서 쓰는 프로그램을, `jbs account`는 한 프로그램의 여러 계정을 관리합니다. 계정마다 `~/.jeobts/accounts/` 안에 폴더가 따로 있습니다.
 
 | 명령어 | 하는 일 |
 |---|---|
@@ -333,7 +333,7 @@ jbs ask secretary "우선순위를 요약해 줘" --agent claude --account work
 
 ### AI 순서
 
-라우터는 정해진 순서대로 AI를 쓰고, 실패한 AI는 잠시 건너뜁니다. JeoBts가 특정 AI를 우선하지는 않습니다. 순서는 `~/.jeo-bot/router.json`에 있습니다.
+라우터는 정해진 순서대로 AI를 쓰고, 실패한 AI는 잠시 건너뜁니다. JeoBts가 특정 AI를 우선하지는 않습니다. 순서는 `~/.jeobts/router.json`에 있습니다.
 
 | 명령어 | 하는 일 |
 |---|---|
@@ -448,7 +448,7 @@ jbs channel listen ops-slack --once
 
 ## 다른 프로그램의 도구 (MCP)
 
-MCP는 AI에게 도구를 주는 공통 방식입니다. 봇이 쓸 도구는 `~/.jeo-bot/bots/<bot>/tools.json`에 적습니다.
+MCP는 AI에게 도구를 주는 공통 방식입니다. 봇이 쓸 도구는 `~/.jeobts/bots/<bot>/tools.json`에 적습니다.
 
 ```json
 {
@@ -503,7 +503,7 @@ export ANTHROPIC_API_KEY="$JEO_BOT_TOKEN"
 
 | 명령어 | 하는 일 |
 |---|---|
-| `jbs serve` | 서버를 시작합니다. `--host`, `--port <n>`, `--rate-limit <n>`(기본값 60), `--public-origin`, `--allow-non-loopback`. `--token`은 `~/.jeo-bot/daemon.token`의 토큰을 대신하지만, 컴퓨터의 다른 프로그램이 볼 수 있으니 쓰지 않는 편이 낫습니다 |
+| `jbs serve` | 서버를 시작합니다. `--host`, `--port <n>`, `--rate-limit <n>`(기본값 60), `--public-origin`, `--allow-non-loopback`. `--token`은 `~/.jeobts/daemon.token`의 토큰을 대신하지만, 컴퓨터의 다른 프로그램이 볼 수 있으니 쓰지 않는 편이 낫습니다 |
 | `jbs serve --ui` | 같은 포트에 화면도 엽니다. 작업을 보여 주기만 하고 실행하지는 않으므로, 화면은 `jbs ui`로 쓰세요 |
 | `jbs proxy-key` | 다른 프로그램에 줄 키를 보여 줍니다 |
 | `jbs proxy-key rotate` | 새 키를 만듭니다. 이전 키는 더 이상 작동하지 않습니다 |
@@ -537,7 +537,7 @@ OpenAI와 Anthropic 라이브러리 설정, 더 많은 예시, 모든 제한은 
 
 `cua-eval`에서는 `--url`, `--app`, `--bundle-id`, `--text`, `--chord`, `--page-origin`, `--form-action-origin`, `--target-fingerprint`, `--session`, `--password-input`, `--oauth-flow`, `--payment-flow`, `--secure-input`, `--probe-failed`, `--confirm-owner`로 동작을 설명하거나, `--input-json <json>`으로 한꺼번에 넘깁니다.
 
-화면 조작은 처음에 꺼져 있고(`~/.jeo-bot/jev.json`의 `cua.enabled`), 이 버전에는 마우스나 키보드를 움직이는 드라이버가 없습니다. 규칙만 있습니다. 모두 [`SELF_EVOLVING.ko.md`](./SELF_EVOLVING.ko.md)에서 설명합니다.
+화면 조작은 처음에 꺼져 있고(`~/.jeobts/jev.json`의 `cua.enabled`), 이 버전에는 마우스나 키보드를 움직이는 드라이버가 없습니다. 규칙만 있습니다. 모두 [`SELF_EVOLVING.ko.md`](./SELF_EVOLVING.ko.md)에서 설명합니다.
 
 ## 점검과 가져오기
 
@@ -561,19 +561,19 @@ OpenAI와 Anthropic 라이브러리 설정, 더 많은 예시, 모든 제한은 
 | Windows 설치 프로그램 | 새 설치 프로그램 실행 | 설정 > 앱 > 설치된 앱 > JeoBts |
 | `.deb` | 새 `.deb` 설치 | `sudo apt remove jeobts` |
 | `.tar.gz` | 파일 교체 | 파일 삭제 |
-| 스크립트 | 스크립트 다시 실행 | `~/.jeo-bot/bin`의 `jbs`, `jb`, `jeobts`와 PATH 설정 삭제 |
+| 스크립트 | 스크립트 다시 실행 | `~/.jeobts/bin`의 `jbs`, `jb`, `jeobts`와 PATH 설정 삭제 |
 | Bun | `bun remove -g jeobts` 실행 후 새 버전 주소로 `bun add -g` | `bun remove -g jeobts` |
 | npm | 새 버전 주소로 `npm install -g` | `npm uninstall -g jeobts` |
 
-주소는 [릴리스 페이지](https://github.com/akillness/jeo-bot/releases)에 있습니다. 백그라운드 서비스를 쓴다면 삭제하기 전에 `jbs service uninstall`을, 업데이트한 뒤에는 `jbs service install`을 다시 실행합니다.
+주소는 [릴리스 페이지](https://github.com/akillness/jeoBts/releases)에 있습니다. 백그라운드 서비스를 쓴다면 삭제하기 전에 `jbs service uninstall`을, 업데이트한 뒤에는 `jbs service install`을 다시 실행합니다.
 
-어떤 방법으로 삭제해도 봇, 설정, 기억이 들어 있는 `~/.jeo-bot`과 기본 봇의 프로젝트 폴더인 `~/.jeo-bot-workspaces`는 남습니다. Bun이나 npm으로 설치했다면 버전마다 내려받은 프로그램도 `~/.jeo-bot/bin/<버전>/`에 남습니다. 이전 버전 폴더는 지워도 됩니다.
+어떤 방법으로 삭제해도 봇, 설정, 기억이 들어 있는 `~/.jeobts`과 기본 봇의 프로젝트 폴더인 `~/.jeobts-workspaces`는 남습니다. Bun이나 npm으로 설치했다면 버전마다 내려받은 프로그램도 `~/.jeobts/bin/<버전>/`에 남습니다. 이전 버전 폴더는 지워도 됩니다.
 
 ### 실행되는 프로그램
 
 설치 프로그램과 스크립트는 프로그램 자체를 설치합니다. Bun이나 npm으로 설치한 `jbs`는 작은 실행기이며, 아래에서 먼저 해당하는 것을 실행합니다.
 
 1. `JEO_BOT_BIN`을 설정했다면 그 파일만 사용합니다.
-2. `~/.jeo-bot/bin/<버전>/`에 있는 같은 버전의 프로그램을 사용합니다. 없으면 GitHub 릴리스에서 내려받고, 크기와 SHA-256이 맞을 때만 설치합니다.
+2. `~/.jeobts/bin/<버전>/`에 있는 같은 버전의 프로그램을 사용합니다. 없으면 GitHub 릴리스에서 내려받고, 크기와 SHA-256이 맞을 때만 설치합니다.
 
-`JEO_BOT_NO_DOWNLOAD=1`을 설정했거나 소스 체크아웃에서 실행하면 아무것도 내려받지 않습니다. 이때 2번 프로그램이 없으면 직접 설치하거나 빌드한 프로그램을 `$JEO_BOT_HOME/bin/`, `dist/`, `~/.jeo-bot/bin/`, `target/release/`, `target/debug/`에서 찾습니다. 그래도 없으면 해결 방법을 보여 주고 멈춥니다. 실행기의 모든 환경 변수는 [`NPM_RELEASE.md`](./NPM_RELEASE.md#how-the-npm-launcher-finds-the-binary)(영문)에 있습니다.
+`JEO_BOT_NO_DOWNLOAD=1`을 설정했거나 소스 체크아웃에서 실행하면 아무것도 내려받지 않습니다. 이때 2번 프로그램이 없으면 직접 설치하거나 빌드한 프로그램을 `$JEO_BOT_HOME/bin/`, `dist/`, `~/.jeobts/bin/`, `target/release/`, `target/debug/`에서 찾습니다. 그래도 없으면 해결 방법을 보여 주고 멈춥니다. 실행기의 모든 환경 변수는 [`NPM_RELEASE.md`](./NPM_RELEASE.md#how-the-npm-launcher-finds-the-binary)(영문)에 있습니다.
